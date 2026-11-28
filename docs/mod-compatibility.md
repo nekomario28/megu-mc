@@ -230,9 +230,12 @@ is normally one-way data loss. Megu keeps the bytes:
   targets — 1.21.1 (`DataVersion` 3955, the native write format) and 26.3
   (`DataVersion` 5023). Per chunk, a palette cell whose block the registry
   cannot interpret is kept as an exact NBT tombstone and merged back on
-  re-encode; unknown root members (`Heightmaps`, `structures`,
-  `neoforge:attachments`, `ForgeData`, `ForgeCaps`, `fabric:attachments`,
-  `cardinal_components`, …) pass straight back through.
+  re-encode; unknown root members (`structures`, `neoforge:attachments`,
+  `ForgeData`, `ForgeCaps`, `fabric:attachments`, `cardinal_components`, …)
+  pass straight back through. Heightmaps are no longer copied blindly: the
+  writer recomputes the vanilla `WORLD_SURFACE`/`OCEAN_FLOOR`/`MOTION_BLOCKING`
+  families from the sections it writes, falling back to the preserved source
+  arrays only when no block registry is loaded.
 - **Custom dimensions round-trip.** `dimensions/<namespace>/<path>/region/*.mca`
   is recognised on import and written back to the same layout, with a depth
   bound and per-segment validation (`src/anvil_io.rs`).

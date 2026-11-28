@@ -167,9 +167,9 @@ MEGU_MODS_DIR=./mods ./megu --port 25565
 - **Anvil compatibility.** `--import-anvil <dir>` / `--export-anvil <dir>`
   convert a Vanilla 1.21.1 world once; `MEGU_ANVIL_WORLD_DIR=<dir>` keeps a
   Vanilla/NeoForge world live. Root NBT the server does not interpret
-  (`Heightmaps`, `structures`, `neoforge:attachments`, `ForgeData`,
-  `fabric:attachments`, `block_ticks`, …) is preserved and merged back on
-  re-encode. Palette entries the registry cannot resolve (mod blocks)
+  (`structures`, `neoforge:attachments`, `ForgeData`, `fabric:attachments`,
+  `block_ticks`, …) is preserved and merged back on re-encode. Heightmaps
+  are recomputed from the written sections rather than copied stale. Palette entries the registry cannot resolve (mod blocks)
   decode as air but keep a per-cell **tombstone** of the original
   `{Name, Properties}` compound, so a load → save cycle restores the mod
   block instead of erasing it.
