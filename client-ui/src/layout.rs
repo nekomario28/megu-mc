@@ -951,22 +951,40 @@ impl Ctx<'_> {
             return;
         }
         let (x, y, w, h) = (r.x, r.y, r.w as i32, r.h as i32);
-        self.fill(x, y, w, h, UiColor::rgb(10, 11, 14));
-        self.border(
-            x,
-            y,
-            w,
-            h,
-            if focused {
-                pal::BUTTON_BORDER_HOVER
-            } else {
-                pal::PANEL_BORDER
-            },
-        );
-        let pad = 3;
+        // Vanilla edit-box chrome: `widget/text_field[_highlighted]` when
+        // the host atlas is packed, otherwise the recessed procedural box.
+        let sprite = if focused {
+            megu_core::ui_contract::SpriteId::TextFieldHighlighted
+        } else {
+            megu_core::ui_contract::SpriteId::TextField
+        };
+        let textured = self.gui_atlas.is_some_and(|atlas| atlas.has(sprite));
+        if textured {
+            if let Some(v) = self.vis(lr(x, y, w, h)) {
+                self.list.sprite(self.phys(v), sprite);
+            }
+        } else {
+            self.fill(x, y, w, h, UiColor::rgb(10, 11, 14));
+            self.border(
+                x,
+                y,
+                w,
+                h,
+                if focused {
+                    pal::BUTTON_BORDER_HOVER
+                } else {
+                    pal::PANEL_BORDER
+                },
+            );
+        }
+        // The sprite's border eats the first pixel columns; procedural
+        // chrome is flush enough for a 3-px caret inset.
+        let pad = if textured { 6 } else { 3 };
         let ty = y + (h - 8) / 2;
         if content.is_empty() && !focused {
-            self.text(x + pad, ty, 1, pal::TEXT_DIM, placeholder);
+            if !placeholder.is_empty() {
+                self.text(x + pad, ty, 1, pal::TEXT_DIM, placeholder);
+            }
         } else {
             let shown = if focused {
                 format!("{content}_")
@@ -1035,6 +1053,21 @@ impl Ctx<'_> {
             self.list
                 .progress_bar(self.phys(r), frac, fill, back, border);
         }
+    }
+
+    /// One stone-tile slot: the `container/slot` sprite when the host
+    /// atlas is packed, otherwise the same recessed square drawn
+    /// procedurally. The world list's 32×32 icon cell uses it.
+    fn slot_tile(&mut self, x: i32, y: i32, size: i32) {
+        let sprite = megu_core::ui_contract::SpriteId::Slot;
+        if self.gui_atlas.is_some_and(|atlas| atlas.has(sprite)) {
+            if let Some(r) = self.vis(lr(x, y, size, size)) {
+                self.list.sprite(self.phys(r), sprite);
+            }
+            return;
+        }
+        self.fill(x, y, size, size, pal::SLOT);
+        self.border(x, y, size, size, pal::PANEL_BORDER);
     }
 }
 
@@ -1310,34 +1343,94 @@ fn icon_btn(ctx: &mut Ctx, id: WidgetId, r: UiRect, label: &str) {
 // Singleplayer: world select + Create New World
 // ---------------------------------------------------------------------------
 
+/// Vanilla 1.21.1 world-select list metrics, in logical pixels.
+///
+/// `SelectWorldScreen` builds its `WorldSelectionList` at `y = 48` with
+/// `height - 112` (bottom `h - 64`), 36-px entries (`itemHeight`) and
+/// `getRowWidth() = 270`; rows are centered on the list with the 2-px
+/// `getRowLeft` offset, and the first row sits 4 px below the list top
+/// (`getRowTop`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WorldListLayout {
+    /// List-viewport top.
+    top: i32,
+    /// List-viewport bottom.
+    bottom: i32,
+    /// Left edge of every row.
+    row_x: i32,
+    /// Row width, clamped to the viewport.
+    row_w: i32,
+}
+
+impl WorldListLayout {
+    /// Vanilla `WorldSelectionList` entry height.
+    const ROW_H: i32 = 36;
+    /// Vanilla `WorldSelectionList#getRowWidth`.
+    const ROW_W: i32 = 270;
+    /// Vanilla `AbstractSelectionList#getRowTop` first-row inset.
+    const TOP_INSET: i32 = 4;
+
+    /// Center the vanilla 270-px rows in `logical_w` between `top` and
+    /// `bottom`, keeping an 8-px gutter on narrow viewports.
+    fn new(logical_w: i32, top: i32, bottom: i32) -> Self {
+        let row_w = Self::ROW_W.min((logical_w - 16).max(24));
+        Self {
+            top,
+            bottom,
+            row_x: logical_w / 2 - row_w / 2 + 2,
+            row_w,
+        }
+    }
+
+    /// Whole rows the list viewport holds.
+    fn visible(&self) -> usize {
+        ((self.bottom - self.top - Self::TOP_INSET) / Self::ROW_H).max(0) as usize
+    }
+
+    /// Rect of the `index`-th visible row.
+    fn row_rect(&self, index: usize) -> UiRect {
+        lr(
+            self.row_x,
+            self.top + Self::TOP_INSET + index as i32 * Self::ROW_H,
+            self.row_w,
+            Self::ROW_H,
+        )
+    }
+}
+
+/// Vanilla `CreateWorldScreen` column width: its Game tab is one 210-px
+/// column of 20-px controls.
+const CREATE_COLUMN_W: i32 = 210;
+/// Vanilla cycle-button / edit-box height.
+const CREATE_ROW_H: i32 = 20;
+/// Inline height reserved for the embedded create block.
+///
+/// `UiState::active_menu_scroll_limit` mirrors this value: it anchors the
+/// block at `band_top - 104` and measures a 96-px form, so the wheel
+/// clamp and the painted form only agree while the two stay in step.
+const CREATE_BLOCK_H: i32 = 96;
+
 fn singleplayer(ctx: &mut Ctx) {
     ctx.menu_background();
     let lang = ctx.lang;
     let cx = ctx.w / 2;
 
+    // Vanilla centers the screen title at y=8 in the regular font.
     ctx.ctext(
         cx,
         8,
-        2,
+        1,
         pal::TEXT,
         tr(lang, "Select World", "ワールドを選択"),
     );
 
-    // Reserve the footer strip (status line + Back): list and create
-    // widgets that would reach it are dropped by the helpers instead of
-    // painting under the chrome.
+    // Footer chrome (status line + button row) keeps its own band.
     ctx.band_top = ctx.h - 44;
 
-    let pw = 340.min(ctx.w - 8).max(40);
-    let px = cx - pw / 2;
-
-    // The create block anchors to the footer: label + name field + seed
-    // field + mode row + commands row + button. The world list owns
-    // what remains.
-    let create_h = 122;
-    let create_anchor = (ctx.band_top - 4 - create_h).max(36);
-    let list_top = 34;
-    let list_bottom = create_anchor - 4;
+    // The create block shares this surface with the list, so it anchors
+    // above the footer and only scrolls on viewports too short to hold
+    // it — through the slot `UiState::scroll_menu` already drives.
+    let create_anchor = (ctx.band_top - 4 - CREATE_BLOCK_H).max(36);
     let create_scroll = ctx
         .state
         .menu_scroll
@@ -1345,16 +1438,24 @@ fn singleplayer(ctx: &mut Ctx) {
         .min(ctx.state.active_menu_scroll_limit(ctx.w, ctx.h)) as i32;
     let create_top = create_anchor - create_scroll;
 
-    // --- Saved worlds ------------------------------------------------
+    // --- Saved worlds -------------------------------------------------
+    // Vanilla: title at 8, search box at 22, list from 48 to h - 64.
+    let list_top = 48;
+    let list_bottom = (create_top - 8).max(list_top);
     let worlds = &ctx.state.singleplayer.worlds;
-    ctx.panel(px, list_top, pw, (list_bottom - list_top).max(10));
-    let row_h = 20;
-    // Overflow reserves a one-row pager strip at the panel's bottom.
-    let body_h = (list_bottom - list_top - 6).max(0);
-    let mut visible = (body_h / row_h) as usize;
-    if worlds.len() > visible {
-        visible = ((body_h - 18) / row_h).max(0) as usize;
+    let mut list = WorldListLayout::new(ctx.w, list_top, list_bottom);
+    // Overflow reserves a pager strip under the rows. Vanilla scrolls
+    // this list with the wheel; the pager is the pointer path this host
+    // keeps until the wheel owns the list again.
+    let mut pager_top = None;
+    if worlds.len() > list.visible() {
+        let candidate = WorldListLayout::new(ctx.w, list_top, list_bottom - 18);
+        if candidate.visible() > 0 && list_bottom - 18 >= list_top + WorldListLayout::ROW_H {
+            list = candidate;
+            pager_top = Some(list_bottom - 16);
+        }
     }
+    let visible = list.visible();
     let scroll = ctx
         .state
         .singleplayer
@@ -1363,78 +1464,126 @@ fn singleplayer(ctx: &mut Ctx) {
     if worlds.is_empty() {
         ctx.ctext(
             cx,
-            list_top + 6,
+            list_top + 8,
             1,
             pal::TEXT_DIM,
             tr(lang, "No saved worlds yet", "ワールドはまだありません"),
         );
     }
     for row in 0..visible {
-        let i = scroll + row;
-        let Some(name) = worlds.get(i) else { break };
-        ctx.btn(
-            WidgetId::SingleplayerWorld(i),
-            lr(px + 4, list_top + 4 + row as i32 * row_h, pw - 8, row_h - 2),
-            &hud_str(name, ((pw - 20) / 8).max(4) as usize),
-        );
+        let Some(name) = worlds.get(scroll + row) else {
+            break;
+        };
+        let id = WidgetId::SingleplayerWorld(scroll + row);
+        let rect = list.row_rect(row);
+        if rect.bottom() > ctx.band_top {
+            break;
+        }
+        // Vanilla rows carry no button chrome: a 32×32 world-icon tile
+        // and the name sit straight on the backdrop, with a wash on the
+        // pointed row.
+        if ctx.hovered(id) {
+            ctx.fill(
+                rect.x - 2,
+                rect.y,
+                (rect.w + 4) as i32,
+                rect.h as i32,
+                UiColor::rgba(255, 255, 255, 28),
+            );
+        }
+        ctx.slot_tile(rect.x, rect.y, 32);
+        let row_name = crate::draw::first_px(name, (list.row_w - 39).max(0) as usize);
+        ctx.text(rect.x + 35, rect.y + 1, 1, pal::TEXT, row_name);
+        ctx.region(id, rect);
     }
-    // The pager needs real width (Up + Down + the range label) and a
-    // full strip inside the list area; otherwise it is dropped — the
-    // rows themselves stay clickable at any size.
-    let py = list_top + 4 + visible as i32 * row_h;
-    if worlds.len() > visible && pw >= 176 && py + 16 <= list_bottom {
-        ctx.tr_btn(
-            WidgetId::SingleplayerListUp,
-            lr(px + 4, py, 60, 16),
-            "Up",
-            "上",
-        );
-        ctx.ctext(
-            cx,
-            py + 4,
-            1,
-            pal::TEXT_DIM,
-            &format!("{}-{}", scroll + 1, (scroll + visible).min(worlds.len())),
-        );
-        ctx.tr_btn(
-            WidgetId::SingleplayerListDown,
-            lr(px + pw - 64, py, 60, 16),
-            "Down",
-            "下",
-        );
+    if let Some(py) = pager_top {
+        if ctx.w >= 176 {
+            ctx.tr_btn(
+                WidgetId::SingleplayerListUp,
+                lr(cx - 84, py, 60, 16),
+                "Up",
+                "上",
+            );
+            ctx.ctext(
+                cx,
+                py + 4,
+                1,
+                pal::TEXT_DIM,
+                &format!("{}-{}", scroll + 1, (scroll + visible).min(worlds.len())),
+            );
+            ctx.tr_btn(
+                WidgetId::SingleplayerListDown,
+                lr(cx + 24, py, 60, 16),
+                "Down",
+                "下",
+            );
+        }
     }
 
-    // --- Create New World --------------------------------------------
-    // Compact viewports scroll the create form beneath the fixed world
-    // list/header. Widgets that cross the footer remain dropped until a
-    // scroll step brings them fully into the safe band.
-    ctx.clip_top = 30;
+    // --- Create New World ---------------------------------------------
+    // Vanilla renders this as a second screen; the host keeps one screen
+    // state, so the Game tab stays inline above the footer with the same
+    // 210-px column, 20-px rows and labels. Its heading sits in the 8-px
+    // gap the list leaves above the form.
     ctx.ctext(
         cx,
+        create_top - 8,
+        1,
+        pal::TEXT,
+        tr(lang, "Create New World", "新しいワールド"),
+    );
+    ctx.clip_top = create_top.max(0);
+    let bw = CREATE_COLUMN_W.min(ctx.w - 16).max(120);
+    let half = (bw - 8) / 2;
+    let left = cx - bw / 2;
+    let right = left + half + 8;
+    let label = pal::TEXT_DIM;
+    ctx.text(
+        left,
         create_top,
         1,
-        pal::ACCENT,
-        tr(lang, "Create New World", "新しいワールド"),
+        label,
+        tr(lang, "World Name", "ワールド名"),
+    );
+    ctx.text(
+        right,
+        create_top,
+        1,
+        label,
+        tr(lang, "Game Mode", "ゲームモード"),
     );
     ctx.textfield(
         WidgetId::SingleplayerNameField,
-        lr(px, create_top + 12, pw, 18),
+        lr(left, create_top + 10, half, CREATE_ROW_H),
         &ctx.state.singleplayer.new_name,
         ctx.state.world_name_field_active(),
-        tr(lang, "World Name", "ワールド名"),
-    );
-    ctx.textfield(
-        WidgetId::SingleplayerSeedField,
-        lr(px, create_top + 34, pw, 18),
-        &ctx.state.singleplayer.seed_text,
-        ctx.state.world_seed_field_active(),
-        tr(lang, "Seed (optional)", "シード（オプション）"),
+        "",
     );
     let mode = match ctx.state.singleplayer.game_mode {
         crate::state::SingleplayerGameMode::Survival => tr(lang, "Survival", "サバイバル"),
         crate::state::SingleplayerGameMode::Creative => tr(lang, "Creative", "クリエイティブ"),
         crate::state::SingleplayerGameMode::Hardcore => tr(lang, "Hardcore", "ハードコア"),
     };
+    ctx.btn(
+        WidgetId::SingleplayerGameMode,
+        lr(right, create_top + 10, half, CREATE_ROW_H),
+        mode,
+    );
+    ctx.text(left, create_top + 34, 1, label, tr(lang, "Seed", "シード"));
+    ctx.text(
+        right,
+        create_top + 34,
+        1,
+        label,
+        tr(lang, "Difficulty", "難易度"),
+    );
+    ctx.textfield(
+        WidgetId::SingleplayerSeedField,
+        lr(left, create_top + 44, half, CREATE_ROW_H),
+        &ctx.state.singleplayer.seed_text,
+        ctx.state.world_seed_field_active(),
+        "",
+    );
     let difficulty = match ctx.state.singleplayer.difficulty {
         crate::state::SingleplayerDifficulty::Peaceful => tr(lang, "Peaceful", "ピースフル"),
         crate::state::SingleplayerDifficulty::Easy => tr(lang, "Easy", "イージー"),
@@ -1442,52 +1591,47 @@ fn singleplayer(ctx: &mut Ctx) {
         crate::state::SingleplayerDifficulty::Hard => tr(lang, "Hard", "ハード"),
     };
     ctx.btn(
-        WidgetId::SingleplayerGameMode,
-        lr(px, create_top + 56, pw / 2 - 2, 18),
-        &format!("{}: {mode}", tr(lang, "Game Mode", "ゲームモード")),
-    );
-    ctx.btn(
         WidgetId::SingleplayerDifficulty,
-        lr(px + pw / 2 + 2, create_top + 56, pw / 2 - 2, 18),
-        &format!("{}: {difficulty}", tr(lang, "Difficulty", "難易度")),
+        lr(right, create_top + 44, half, CREATE_ROW_H),
+        difficulty,
     );
     // Vanilla's "Allow Commands" toggle — locked off (disabled chrome,
     // no hit region) while Hardcore is selected.
-    let hardcore = ctx.state.singleplayer.game_mode
-        == crate::state::SingleplayerGameMode::Hardcore;
+    let hardcore = ctx.state.singleplayer.game_mode == crate::state::SingleplayerGameMode::Hardcore;
     ctx.button(
         WidgetId::SingleplayerAllowCommands,
-        lr(px, create_top + 78, pw, 18),
+        lr(left, create_top + 68, bw, CREATE_ROW_H),
         &format!(
             "{}: {}",
             tr(lang, "Allow Commands", "コマンドを許可"),
-            if ctx.state.singleplayer.effective_allow_commands() {
-                "ON"
-            } else {
-                "OFF"
-            }
+            onoff(ctx.state.singleplayer.effective_allow_commands())
         ),
         !hardcore,
-    );
-    ctx.tr_btn(
-        WidgetId::SingleplayerCreate,
-        lr(px, create_top + 100, pw, 18),
-        "Create & Play",
-        "作成してプレイ",
     );
     ctx.clip_top = 0;
     ctx.band_top = i32::MAX;
 
     // Status/errors (failed launches, validation rejections) render
-    // right above Back — never silently dropped.
+    // right above the footer — never silently dropped.
     if let Some(status) = &ctx.state.title_status {
         ctx.hud_ctext(cx, ctx.h - 41, 1, pal::WARNING, status, 56);
     }
+    // Vanilla SelectWorldScreen's Cancel row: Cancel is the 72-px chip at
+    // `w/2 + 82`; "Create New World" takes the 150-px slot on the same
+    // row (vanilla's action row) because the list has no selection state
+    // to drive Play/Edit/Delete/Re-Create. "Cancel" leaves the screen
+    // (the host's historical Back action).
+    ctx.tr_button_unchecked(
+        WidgetId::SingleplayerCreate,
+        lr(cx - 154, ctx.h - 28, 150, CREATE_ROW_H),
+        "Create New World",
+        "新しいワールド",
+    );
     ctx.tr_button_unchecked(
         WidgetId::SingleplayerBack,
-        lr(cx - 50, ctx.h - 30, 100, 20),
-        "Back",
-        "戻る",
+        lr(cx + 82, ctx.h - 28, 72, CREATE_ROW_H),
+        "Cancel",
+        "キャンセル",
     );
 }
 
@@ -6619,6 +6763,123 @@ mod tests {
         ui.hud.show_player_list = false;
         ui.hud.hud_hidden = true;
         assert!(held_map_viewport(&ui, 800, 480).is_none());
+    }
+
+    #[test]
+    fn world_rows_match_vanilla_1211_list_geometry() {
+        // WorldSelectionList: 270-px rows on a 36-px pitch, centered with
+        // the 2-px getRowLeft offset, 4 px below the list top.
+        let list = WorldListLayout::new(640, 48, 208);
+        assert_eq!(list.visible(), 4);
+        assert_eq!(list.row_rect(0), UiRect::new(187, 52, 270, 36));
+        assert_eq!(list.row_rect(3), UiRect::new(187, 160, 270, 36));
+        // Narrow viewports keep an 8-px gutter instead of overflowing.
+        let narrow = WorldListLayout::new(200, 48, 208);
+        assert_eq!(narrow.row_w, 184);
+        assert_eq!(narrow.row_rect(0), UiRect::new(10, 52, 184, 36));
+    }
+
+    #[test]
+    fn singleplayer_renders_vanilla_1211_world_select() {
+        let mut ui = UiState::default();
+        // Pin scale 2 so 1280×720 is a 640×360 logical viewport.
+        ui.ui_scale = 2;
+        ui.screen = Screen::Singleplayer;
+        ui.singleplayer.worlds = vec!["Alpha".into(), "Beta".into()];
+        let (draw, regions) = layout_screen(&ui, 1280, 720);
+        let rect = |id: WidgetId| {
+            regions
+                .iter()
+                .find(|r| r.id == id)
+                .unwrap_or_else(|| panic!("missing {id:?}"))
+                .rect
+        };
+        // Vanilla title row: centered at y = 8 in the regular font.
+        assert!(draw.commands.iter().any(|c| matches!(
+            c,
+            UiCommand::Text { text, y, .. } if text == "Select World" && *y == 16
+        )));
+        // Vanilla Cancel: the 72-px chip at w/2 + 82 on the h - 28 row;
+        // the 150-px create action sits on the same row's left slot.
+        assert_eq!(
+            rect(WidgetId::SingleplayerCreate),
+            UiRect::new(12, 664, 300, 40)
+        );
+        assert_eq!(
+            rect(WidgetId::SingleplayerBack),
+            UiRect::new(804, 664, 144, 40)
+        );
+        // Vanilla list rows: 270×36, first top at 48 + 4.
+        assert_eq!(
+            rect(WidgetId::SingleplayerWorld(0)),
+            UiRect::new(374, 104, 540, 72)
+        );
+        assert_eq!(
+            rect(WidgetId::SingleplayerWorld(1)),
+            UiRect::new(374, 176, 540, 72)
+        );
+        // The custom caption is gone; the vanilla labels are back.
+        let texts: Vec<&str> = draw
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                UiCommand::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(!texts.iter().any(|t| t.contains("Create & Play")));
+        assert!(texts.contains(&"Create New World"));
+        assert!(texts.contains(&"Cancel"));
+        assert!(texts.contains(&"World Name"));
+        assert!(texts.contains(&"Game Mode"));
+    }
+
+    #[test]
+    fn singleplayer_create_form_matches_create_world_screen() {
+        let mut ui = UiState::default();
+        ui.ui_scale = 2;
+        ui.screen = Screen::Singleplayer;
+        let (_draw, regions) = layout_screen(&ui, 1280, 720);
+        let rect = |id: WidgetId| {
+            regions
+                .iter()
+                .find(|r| r.id == id)
+                .unwrap_or_else(|| panic!("missing {id:?}"))
+                .rect
+        };
+        // CreateWorldScreen's Game tab: one 210-px column of 20-px rows,
+        // split into 101-px cells with an 8-px gutter, anchored above the
+        // footer at 360 - 44 - 4 - 96 = 216 logical px.
+        assert_eq!(
+            rect(WidgetId::SingleplayerNameField),
+            UiRect::new(430, 452, 202, 40)
+        );
+        assert_eq!(
+            rect(WidgetId::SingleplayerGameMode),
+            UiRect::new(648, 452, 202, 40)
+        );
+        assert_eq!(
+            rect(WidgetId::SingleplayerSeedField),
+            UiRect::new(430, 520, 202, 40)
+        );
+        assert_eq!(
+            rect(WidgetId::SingleplayerDifficulty),
+            UiRect::new(648, 520, 202, 40)
+        );
+        // "Allow Commands" spans the full column, no hit region in Hardcore.
+        assert_eq!(
+            rect(WidgetId::SingleplayerAllowCommands),
+            UiRect::new(430, 568, 420, 40)
+        );
+        drop(rect);
+        ui.singleplayer.game_mode = crate::state::SingleplayerGameMode::Hardcore;
+        let (_draw, hardcore) = layout_screen(&ui, 1280, 720);
+        assert!(
+            !hardcore
+                .iter()
+                .any(|r| r.id == WidgetId::SingleplayerAllowCommands),
+            "Hardcore must lock the Allow Commands row"
+        );
     }
 
     #[test]
