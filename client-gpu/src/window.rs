@@ -18948,16 +18948,21 @@ mod viewmodel_wiring_tests {
         });
         assert!((half_scale - 1.075).abs() < 1e-6);
 
-        // Degenerate inputs stay finite and neutral.
+        // Degenerate numeric inputs stay finite and neutral when no valid
+        // gameplay modifier is active. A valid sprint still applies to the
+        // neutralized base; the bad attribute row is not a license to drop it.
         let nan = compute_vanilla_fov_modifier(&FovModifierInputs {
             movement_speed_ratio: f32::NAN,
-            sprinting: true,
-            bow_drawn: true,
-            bow_draw_ticks: f32::INFINITY,
             fov_effect_scale: f32::NAN,
             ..FovModifierInputs::default()
         });
         assert!((nan - 1.0).abs() < 1e-6, "degenerate row: {nan}");
+        let sprint_nan_base = compute_vanilla_fov_modifier(&FovModifierInputs {
+            movement_speed_ratio: f32::NAN,
+            sprinting: true,
+            ..FovModifierInputs::default()
+        });
+        assert!((sprint_nan_base - 1.15).abs() < 1e-6);
 
         // Water and lava share `GameRenderer.getFov`'s `6/7` pull-in, folded
         // through `screenEffectScale`.
