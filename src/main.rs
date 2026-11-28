@@ -39,6 +39,12 @@ mod trace_env;
 mod tree;
 mod world_rng;
 mod worldgen;
+// The award and the tick are live in `xp_orb_tick`/`xp_award_dim`. The movement
+// half of the model (`follow_impulse`, `orbs_mut`) and the touch half
+// (`pick_up`, `PickupCooldown`) still wait for the lanes that own them —
+// `drop_tick` in `menus_and_items.rs`, and the orb physics pass.
+#[allow(dead_code)]
+mod xp_orbs;
 use megu_server_files::server_tui::*;
 include!("paletted.rs");
 include!("server_config.rs");
@@ -2444,52 +2450,33 @@ fn tick_environment_snowballs(region: &Region, env_clients: &[Arc<Client>]) {
 
 fn tick_environment_xp_orbs(region: &Region) {
     {
-        // despawn xp orbs after 300s — plus the same hard cap as drops:
-        // a farm can out-spawn the despawn window.
+        // `ExperienceOrb#tick` over the whole store: the 20-tick scan and its
+        // merge, the follow refresh, and the age count that ends at the vanilla
+        // lifetime. A farm can still out-spawn that window, so the hard cap runs
+        // in front of the tick.
         //
-        // Split under `MEGU_TICK_PROFILE=1`: this block is most of `env/rest`
-        // once a fixture has orbs, and the merge walks 27 cells per orb, so "rest"
-        // alone cannot say whether the despawn pass or the merge is the cost.
+        // Split under `MEGU_TICK_PROFILE=1`: a fixture with orbs shows the cap
+        // pass and the model tick as two costs, and "rest" alone cannot tell
+        // them apart. `env/xp_merge` still names the region that lands the
+        // scan, the age count and the merge; the destroy broadcasts ride in it.
         let __prof = tickprof::enabled();
         let mut __t = __prof.then(std::time::Instant::now);
-        let mut xl = xps().lock().unwrap_or_else(|e| e.into_inner());
-        let life = server_ticks(XP_LIFE_GT) as i32;
-        for x in xl.iter_mut() {
-            if region.is_hot(x.x as i32, x.z as i32) {
-                x.age += 1;
-            }
+        {
+            let mut xl = xps().lock().unwrap_or_else(|e| e.into_inner());
+            evict_oldest_front(&mut xl, XP_CAP, |x| broadcast_seen_destroy(x.eid));
         }
-        let exp: Vec<i32> = xl
-            .iter()
-            .filter(|x| x.age >= life && region.is_hot(x.x as i32, x.z as i32))
-            .map(|x| x.eid)
-            .collect();
-        if !exp.is_empty() {
-            let gone: std::collections::HashSet<i32> = exp.iter().copied().collect();
-            xl.retain(|x| !gone.contains(&x.eid));
-            for eid in &exp {
-                broadcast_seen_destroy(*eid);
-            }
-        }
-        evict_oldest_front(&mut xl, XP_CAP, |x| broadcast_seen_destroy(x.eid));
         if let Some(t) = __t {
-            tickprof::add("env/xp_age", t.elapsed());
+            tickprof::add("env/xp_cap", t.elapsed());
         }
         __t = __prof.then(std::time::Instant::now);
-        // vanilla merges nearby orbs into a single higher-value orb
-        let merged = merge_xp_orbs(&mut xl);
+        let gone = xp_orb_tick(|orb| region.is_hot(orb.x as i32, orb.z as i32));
+        for eid in gone {
+            broadcast_seen_destroy(eid);
+        }
         if let Some(t) = __t {
             tickprof::add("env/xp_merge", t.elapsed());
         }
-        __t = __prof.then(std::time::Instant::now);
-        for eid in &merged {
-            broadcast_seen_destroy(*eid);
-        }
-        let gone: std::collections::HashSet<i32> = merged.iter().copied().collect();
-        xl.retain(|x| !gone.contains(&x.eid));
-        if let Some(t) = __t {
-            tickprof::add("env/xp_destroy", t.elapsed());
-        }
+        let mut xl = xps().lock().unwrap_or_else(|e| e.into_inner());
         shrink_if_sparse(&mut xl);
     }
 }

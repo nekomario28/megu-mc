@@ -3482,12 +3482,15 @@ enum SpawnDescriptor {
         y: f64,
         z: f64,
     },
+    /// `ClientboundAddExperienceOrbPacket` carries `ExperienceOrb.value`, the
+    /// amount one unit pays, not the entity's point total: `getIcon` sizes the
+    /// orb from it, and a merged orb still reports its own value once per unit.
     ExperienceOrb {
         eid: i32,
         x: f64,
         y: f64,
         z: f64,
-        val: i16,
+        value: i16,
     },
     Typed {
         eid: i32,
@@ -3576,9 +3579,15 @@ impl SpawnDescriptor {
                 y,
                 z,
             } => vec![(0x01, spawn_falling_pkt(*eid, *state, *x, *y, *z))],
-            Self::ExperienceOrb { eid, x, y, z, val } => {
-                let (id, body) = encode_play_add_experience_orb(*eid, *x, *y, *z, *val);
-                debug_assert_eq!(body, xp_orb_pkt(*eid, *x, *y, *z, *val));
+            Self::ExperienceOrb {
+                eid,
+                x,
+                y,
+                z,
+                value,
+            } => {
+                let (id, body) = encode_play_add_experience_orb(*eid, *x, *y, *z, *value);
+                debug_assert_eq!(body, xp_orb_pkt(*eid, *x, *y, *z, *value));
                 vec![(id, body)]
             }
             Self::Typed {
@@ -3963,22 +3972,32 @@ fn interest_tick() {
             },
         );
     }
-    for o in xps().lock().unwrap_or_else(|e| e.into_inner()).iter() {
-        let (eid, x, y, z, val) = (o.eid, o.x, o.y, o.z, o.val);
-        queue(
-            entity_dim_of(eid),
-            name_to_etype("experience_orb").unwrap(),
-            eid,
-            x,
-            z,
-            SpawnDescriptor::ExperienceOrb {
+    {
+        let xs = xps().lock().unwrap_or_else(|e| e.into_inner());
+        // The wire value is `ExperienceOrb.value`, which the row only carries
+        // while the orb is one unit; the model table has the rest.
+        let model = xp_orb_model().lock().unwrap_or_else(|e| e.into_inner());
+        for o in xs.iter() {
+            let (eid, x, y, z) = (o.eid, o.x, o.y, o.z);
+            let value = model
+                .get(&eid)
+                .and_then(|orb| i16::try_from(orb.value).ok())
+                .unwrap_or(o.val);
+            queue(
+                entity_dim_of(eid),
+                name_to_etype("experience_orb").unwrap(),
                 eid,
                 x,
-                y,
                 z,
-                val,
-            },
-        );
+                SpawnDescriptor::ExperienceOrb {
+                    eid,
+                    x,
+                    y,
+                    z,
+                    value,
+                },
+            );
+        }
     }
     // P2-3-S4: a player is only interested in players sharing their dimension. Two players
     // at the same coordinates in different worlds must not spawn for one another; on a
@@ -13295,19 +13314,19 @@ fn drop_player_items_on_death(player: &Arc<Client>) {
         .world_scatter(death_dim);
         spawn_drop_in_dim(d, death_dim);
     }
-    let mut experience = take_dropped_experience(player);
-    let mut spawned = xps().lock().unwrap_or_else(|e| e.into_inner());
-    while experience > 0 {
-        let count = experience.min(10) as i16;
-        experience -= i64::from(count);
-        spawned.push(Xp {
-            eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
-            x: dx,
-            y: dy + 0.5,
-            z: dz,
-            val: count,
-            age: 0,
-        });
+    // `Player#dropExperience`: one award for the whole `getBaseExperienceReward`
+    // (already capped at 100), so the ladder decides the entities and each one
+    // carries the player whose death produced it.
+    let experience = take_dropped_experience(player);
+    if experience > 0 {
+        xp_spawn_owned_dim(
+            death_dim,
+            dx,
+            dy + 0.5,
+            dz,
+            experience.min(i64::from(i32::MAX)) as i32,
+            player.uuid,
+        );
     }
 }
 

@@ -304,43 +304,212 @@ pub(crate) fn clear_entity_dim(eid: i32) {
         .remove(&eid);
 }
 
-// ---------- fresh-orb merge on spawn/tick (MEGA-SCALE §3.2) ----------
-// Orbs spawned through `xp_spawn` since the last `drop_tick` merge pass. The
-// per-eid marker lets a spawn storm collapse inside the tick it lands in —
-// before the O(pool) env merge or the pickup scan ever sees 2,000 fresh
-// entities — while orbs that already existed keep the env pass's pinned
-// keep/eat decision.
-static XP_PENDING: OnceLock<Mutex<HashSet<i32>>> = OnceLock::new();
-fn xp_pending() -> &'static Mutex<HashSet<i32>> {
-    XP_PENDING.get_or_init(|| Mutex::new(HashSet::new()))
+// ---------- xp orbs: the vanilla model over the row store ----------
+// `Xp` is built with struct literals in lanes this one does not own, so the
+// `ExperienceOrb` state the model carries beyond the row — Value, Count,
+// Health, the entity clock, the followed player and the death-drop owner —
+// lives in `XP_ORB_MODEL`, keyed by entity id. `Xp.val` stays the orb's points
+// (`Value * Count`): the touch lane, the save record and the wire reader all
+// treat it as the award total. The add-entity packet reads the unit Value from
+// the model instead, because a merged orb reports its own value once per unit
+// and not the total.
+static XP_ORB_MODEL: OnceLock<Mutex<HashMap<i32, xp_orbs::XpOrb>>> = OnceLock::new();
+fn xp_orb_model() -> &'static Mutex<HashMap<i32, xp_orbs::XpOrb>> {
+    XP_ORB_MODEL.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// The pool size at which merging fresh spawns pays. Below it the per-tick
-/// env merge is already cheap, so staying inert there adds nothing and keeps
-/// this path unobservable to the pinned save-payload fixture.
-const XP_MERGE_FLOOR: usize = 256;
-/// One orb may not exceed the `i16` wire value; an over-valued survivor emits
-/// the conserved remainder as additional bounded orbs instead of overflowing.
-const XP_ORB_MAX_VAL: u64 = i16::MAX as u64;
+/// The largest point total one row can carry: `Xp.val` is an `i16`.
+const XP_ROW_MAX_POINTS: i32 = i16::MAX as i32;
 
-/// Spawn an experience orb in `dim`, marking it merge-pending so the next
-/// `drop_tick` pass can collapse a spawn burst inside the same tick. The
-/// orb's dimension is the side-table entry because `Xp` carries no `dim`
-/// field (it is built with struct literals outside this lane).
-fn xp_spawn_dim(dim: DimId, x: f64, y: f64, z: f64, val: i16) -> i32 {
-    let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
-    lk(xps()).push(Xp {
-        eid,
-        x,
-        y,
-        z,
-        val,
-        age: 0,
+/// The model entity a row projects. A row another lane pushed has no model
+/// entry yet and is one unit of its own value, which is exactly what the
+/// `ExperienceOrb(Level, x, y, z, value)` constructor makes.
+fn xp_orb_of(row: &Xp, model: &HashMap<i32, xp_orbs::XpOrb>) -> xp_orbs::XpOrb {
+    let mut orb = model.get(&row.eid).copied().unwrap_or_else(|| {
+        xp_orbs::XpOrb::new(row.eid, [row.x, row.y, row.z], i32::from(row.val))
     });
-    set_entity_dim(eid, dim);
-    lk(xp_pending())
-        .insert(eid);
-    eid
+    // The movement lane owns the position and the save owns the age; the model
+    // owns everything the row cannot carry.
+    orb.x = row.x;
+    orb.y = row.y;
+    orb.z = row.z;
+    orb.age = row.age;
+    orb
+}
+
+/// Project one model orb back onto the row store and the model table. A count
+/// that outgrew the row's `i16` points keeps as many units as fit and the
+/// remainder continues as fresh entities at the same position, so a merge never
+/// loses experience where clamping the total would.
+fn xp_project_orb(
+    orb: &xp_orbs::XpOrb,
+    dim: DimId,
+    rows: &mut Vec<Xp>,
+    index: &HashMap<i32, usize>,
+    model: &mut HashMap<i32, xp_orbs::XpOrb>,
+) {
+    let value = orb.value.max(1);
+    let fit = (XP_ROW_MAX_POINTS / value).max(1);
+    let mut part = *orb;
+    let mut left = orb.count.max(1);
+    while left > 0 {
+        let take = left.min(fit);
+        left -= take;
+        part.count = take;
+        // Points, because that is what every reader of the row has always read
+        // `val` as; `value * take <= XP_ROW_MAX_POINTS` holds by `fit`.
+        let points = value * take;
+        match index.get(&part.id) {
+            Some(&at) => {
+                let row = &mut rows[at];
+                row.x = part.x;
+                row.y = part.y;
+                row.z = part.z;
+                row.val = points as i16;
+                row.age = part.age;
+            }
+            None => {
+                rows.push(Xp {
+                    eid: part.id,
+                    x: part.x,
+                    y: part.y,
+                    z: part.z,
+                    val: points as i16,
+                    age: part.age,
+                });
+                set_entity_dim(part.id, dim);
+            }
+        }
+        model.insert(part.id, part);
+        if left > 0 {
+            part.id = NEXT_EID.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// The model fields the 34-byte save row cannot carry: `(eid, value, count,
+/// health)`. Only an orb that is more than one unit — or that took damage —
+/// needs a record, so a world with no merges writes the same bytes it always
+/// did.
+type XpOrbModelRecord = (i32, i32, i32, i32);
+
+/// The `XPO1` footer's records for the model table, in eid order. Only an orb
+/// the row store still holds is written: a merged-away entity's entry can
+/// outlive it until the next tick rebuilds the table.
+fn xp_orb_model_records(rows: &[Xp]) -> Vec<XpOrbModelRecord> {
+    let model = lk(xp_orb_model());
+    let mut out: Vec<XpOrbModelRecord> = model
+        .values()
+        .filter(|orb| orb.count != 1 || orb.health != xp_orbs::SPAWN_HEALTH)
+        .filter(|orb| rows.iter().any(|row| row.eid == orb.id))
+        .map(|orb| (orb.id, orb.value, orb.count, orb.health))
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+/// Install the `XPO1` footer's records through `readAdditionalSaveData`'s own
+/// conversion, with the position and age the row record already carried. A save
+/// without the footer leaves every orb one unit of its value.
+fn xp_orb_model_restore(records: &[XpOrbModelRecord], rows: &[Xp]) {
+    if records.is_empty() {
+        return;
+    }
+    let mut model = lk(xp_orb_model());
+    for &(eid, value, count, health) in records {
+        let Some(row) = rows.iter().find(|row| row.eid == eid) else {
+            continue;
+        };
+        model.insert(
+            eid,
+            xp_orbs::XpOrb::from_saved(eid, [row.x, row.y, row.z], value, count, row.age, health),
+        );
+    }
+}
+
+/// The two services `ExperienceOrb.award` asks of the level.
+struct XpAwardWorld;
+
+impl xp_orbs::OrbWorld for XpAwardWorld {
+    fn next_entity_id(&mut self) -> i32 {
+        NEXT_EID.fetch_add(1, Ordering::SeqCst)
+    }
+
+    fn next_int(&mut self, bound: i32) -> i32 {
+        if bound <= 0 {
+            0
+        } else {
+            (world_rng::next_u64() % bound as u64) as i32
+        }
+    }
+}
+
+/// `ExperienceOrb.award` over the row store: split `amount` at the vanilla
+/// ladder and let the model join each unit into a same-value orb of the id group
+/// it draws. `owner` is the death the drop fell out of, carried for attribution;
+/// no merge or pickup rule consults it. Returns the first entity created, or `0`
+/// when every unit joined an existing orb.
+///
+/// Only an orb whose hitbox can meet the award's one-block query box can join,
+/// so the candidate pool holds those and keeps row order: the first match is the
+/// orb a whole-dimension pool would have taken. Finding them is one linear pass
+/// over the store — the pin resolves the same query through a section index, and
+/// the store is capped at `XP_CAP` — and an empty store skips it entirely.
+fn xp_award_dim(
+    dim: DimId,
+    x: f64,
+    y: f64,
+    z: f64,
+    amount: i32,
+    owner: Option<xp_orbs::PlayerId>,
+) -> i32 {
+    if amount <= 0 {
+        return 0;
+    }
+    let mut rows = lk(xps());
+    let mut model = lk(xp_orb_model());
+    let mut index: HashMap<i32, usize> = HashMap::new();
+    let mut candidates: Vec<xp_orbs::XpOrb> = Vec::new();
+    if !rows.is_empty() {
+        index.extend(rows.iter().enumerate().map(|(at, row)| (row.eid, at)));
+        candidates.extend(
+            rows.iter()
+                .filter(|row| {
+                    entity_dim_of(row.eid) == dim
+                        && (row.x - x).abs() <= 1.0
+                        && (row.y - y).abs() <= 1.0
+                        && (row.z - z).abs() <= 1.0
+                })
+                .map(|row| xp_orb_of(row, &model)),
+        );
+    }
+    let mut pool = xp_orbs::XpOrbPool::from_orbs(candidates);
+    let created = pool.award([x, y, z], amount, owner, &mut XpAwardWorld);
+    for orb in pool.orbs() {
+        xp_project_orb(orb, dim, &mut rows, &index, &mut model);
+    }
+    created.first().copied().unwrap_or(0)
+}
+
+/// Spawn experience worth `val` at `pos` in `dim` through the award, so a total
+/// is paid out at the vanilla thresholds instead of as one entity. Returns the
+/// first entity created.
+fn xp_spawn_dim(dim: DimId, x: f64, y: f64, z: f64, val: i16) -> i32 {
+    xp_award_dim(dim, x, y, z, i32::from(val), None)
+}
+
+/// The death-drop form of [`xp_spawn_dim`]: vanilla `Player#dropExperience`
+/// awards the total once, and every orb carries the player whose death produced
+/// it.
+fn xp_spawn_owned_dim(
+    dim: DimId,
+    x: f64,
+    y: f64,
+    z: f64,
+    amount: i32,
+    owner: xp_orbs::PlayerId,
+) -> i32 {
+    xp_award_dim(dim, x, y, z, amount, Some(owner))
 }
 
 /// `xp_spawn` for callers that predate per-entity dimensions: the orb lands in
@@ -349,207 +518,94 @@ fn xp_spawn(x: f64, y: f64, z: f64, val: i16) -> i32 {
     xp_spawn_dim(DimId::Overworld, x, y, z, val)
 }
 
-/// The merge kernel over one partitioned pool (keepers first, donors after,
-/// both in `xps` order, parallel `vals`). Under `mod-suite` this is
-/// `mod_offload::entity_spatial::merge_xp_orbs` directly; the local build runs
-/// the same cell-bucketed scan — cell size 2.0, radius 1.0, every orb feeding
-/// its whole value to the earliest surviving candidate — so both builds agree.
-#[cfg(feature = "mod-suite")]
-fn xp_merge_run(pool: &[usize], xs: &[Xp], vals: &mut [u64]) {
-    let mut orbs: Vec<mod_offload::entity_spatial::XpOrb> = pool
+/// Retired seam. Fresh orbs used to collapse here once the pool outgrew a floor,
+/// under a distance-only rule that ignored the value and id-group gates the
+/// model applies. The award draws its own group and joins inside
+/// `ExperienceOrb.award` now, so there is nothing left to sweep; this stub and
+/// its call in `drop_tick` (`menus_and_items.rs`) go together.
+fn xp_merge_pending() {}
+
+/// The retired seam's marker set. Nothing inserts into it any more — the award
+/// joins in place instead — but the MEGA-SCALE fixture in `menus_and_items.rs`
+/// saves and restores it, so it goes with that fixture.
+static XP_PENDING: OnceLock<Mutex<HashSet<i32>>> = OnceLock::new();
+#[allow(dead_code)]
+fn xp_pending() -> &'static Mutex<HashSet<i32>> {
+    XP_PENDING.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// The live clients as the orb rules see them, tagged with their dimension: a
+/// pool holds one dimension's orbs, so a player only follows or refreshes an orb
+/// they share a level with.
+fn xp_orb_players() -> Vec<(DimId, xp_orbs::OrbPlayer)> {
+    client_snapshot()
+        .iter()
+        .map(|client| {
+            let (x, y, z) = {
+                let pos = client.pos.lock().unwrap_or_else(|e| e.into_inner());
+                (pos.0, pos.1, pos.2)
+            };
+            let dim = *client.dim.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                dim,
+                xp_orbs::OrbPlayer {
+                    id: client.uuid,
+                    x,
+                    y,
+                    z,
+                    height: xp_orbs::PLAYER_HEIGHT,
+                    spectator: client.is_spectator(),
+                    removed: false,
+                },
+            )
+        })
+        .collect()
+}
+
+/// `ExperienceOrb#tick` for every orb the caller reports loaded, one dimension
+/// at a time: the 20-tick scan, the follow refresh, the age count that ends at
+/// `LIFETIME` and the merge. Returns the entities to destroy, in merge order.
+fn xp_orb_tick(loaded: impl Fn(&xp_orbs::XpOrb) -> bool) -> Vec<i32> {
+    let players = xp_orb_players();
+    let mut rows = lk(xps());
+    let mut model = lk(xp_orb_model());
+    let index: HashMap<i32, usize> = rows
         .iter()
         .enumerate()
-        .map(|(k, &i)| mod_offload::entity_spatial::XpOrb {
-            id: k as u32,
-            pos: [xs[i].x, xs[i].y, xs[i].z],
-            vel: [0.0; 3],
-            value: vals[k],
-        })
+        .map(|(at, row)| (row.eid, at))
         .collect();
-    mod_offload::entity_spatial::merge_xp_orbs(&mut orbs);
-    for o in &orbs {
-        vals[o.id as usize] = o.value;
-    }
-}
-
-#[cfg(not(feature = "mod-suite"))]
-fn xp_merge_run(pool: &[usize], xs: &[Xp], vals: &mut [u64]) {
-    const CELL: f64 = 2.0;
-    let mut cells: HashMap<(i32, i32, i32), Vec<usize>> = HashMap::with_capacity(vals.len());
-    let mut candidates: Vec<usize> = Vec::new();
-    for i in 0..vals.len() {
-        if vals[i] == 0 {
-            continue;
-        }
-        let (px, py, pz) = (xs[pool[i]].x, xs[pool[i]].y, xs[pool[i]].z);
-        let (cx, cy, cz) = (
-            (px / CELL).floor() as i32,
-            (py / CELL).floor() as i32,
-            (pz / CELL).floor() as i32,
-        );
-        candidates.clear();
-        for dx in -1..=1i32 {
-            for dy in -1..=1i32 {
-                for dz in -1..=1i32 {
-                    if let (Some(kx), Some(ky), Some(kz)) = (
-                        cx.checked_add(dx),
-                        cy.checked_add(dy),
-                        cz.checked_add(dz),
-                    ) {
-                        if let Some(list) = cells.get(&(kx, ky, kz)) {
-                            candidates.extend_from_slice(list);
-                        }
-                    }
-                }
-            }
-        }
-        candidates.sort_unstable();
-        let mut merged = false;
-        for &j in &candidates {
-            let (qx, qy, qz) = (xs[pool[j]].x, xs[pool[j]].y, xs[pool[j]].z);
-            if (px - qx).powi(2) + (py - qy).powi(2) + (pz - qz).powi(2) <= 1.0 {
-                vals[j] = vals[j].saturating_add(vals[i]);
-                vals[i] = 0;
-                merged = true;
-                break;
-            }
-        }
-        if !merged {
-            cells.entry((cx, cy, cz)).or_default().push(i);
+    let mut groups: Vec<(DimId, Vec<xp_orbs::XpOrb>)> = Vec::new();
+    for row in rows.iter() {
+        let dim = entity_dim_of(row.eid);
+        let orb = xp_orb_of(row, &model);
+        match groups.iter_mut().find(|(group, _)| *group == dim) {
+            Some((_, orbs)) => orbs.push(orb),
+            None => groups.push((dim, vec![orb])),
         }
     }
-}
-
-/// Merge `pending` donor eids into the locked orb pool. Keepers (pre-existing
-/// orbs) precede donors in the pool, so a fresh orb feeds the earliest
-/// surviving neighbour within 1.0 and donors collapse left-to-right when none
-/// is in range. Tombstoned orbs are removed in one `retain` pass; an
-/// over-valued survivor is clamped to `i16::MAX` and the conserved remainder
-/// respawns as fresh bounded orbs. Returns the absorbed eids in merge order,
-/// which is the order the destroy packets go out in.
-fn xp_merge_pending_locked(xs: &mut Vec<Xp>, pending: &HashSet<i32>) -> Vec<i32> {
-    // The keeper/donor index staging rides `sim_graph`'s retained tick scratch
-    // instead of a fresh `Vec` every merge pass.
-    let mut pool = XP_POOL_SCRATCH.with(|s| std::mem::take(&mut s.borrow_mut().indices));
-    pool.extend(
-        xs.iter()
-            .enumerate()
-            .filter(|(_, x)| !pending.contains(&x.eid) && x.val > 0)
-            .map(|(i, _)| i),
-    );
-    pool.extend(
-        xs.iter()
-            .enumerate()
-            .filter(|(_, x)| pending.contains(&x.eid) && x.val > 0)
-            .map(|(i, _)| i),
-    );
-    if pool.len() < 2 {
-        XP_POOL_SCRATCH.with(|s| {
-            pool.clear();
-            s.borrow_mut().indices = pool;
-        });
-        return Vec::new();
-    }
-    // Merge only within a dimension: two orbs at the same coordinates in
-    // different dimensions are 1.0 apart in no world, so each dimension's
-    // slice of the pool runs the kernel on its own.
-    let mut groups: Vec<(DimId, Vec<usize>)> = Vec::new();
-    for &i in &pool {
-        let dim = entity_dim_of(xs[i].eid);
-        if let Some((_, group)) = groups.iter_mut().find(|(d, _)| *d == dim) {
-            group.push(i);
-        } else {
-            groups.push((dim, vec![i]));
+    let mut next: HashMap<i32, xp_orbs::XpOrb> = HashMap::with_capacity(rows.len());
+    let mut gone: Vec<i32> = Vec::new();
+    for (dim, orbs) in groups {
+        let views: Vec<xp_orbs::OrbPlayer> = players
+            .iter()
+            .filter(|(player_dim, _)| *player_dim == dim)
+            .map(|(_, player)| *player)
+            .collect();
+        let mut pool = xp_orbs::XpOrbPool::from_orbs(orbs);
+        gone.extend(pool.tick(&views, &loaded));
+        for orb in pool.orbs() {
+            xp_project_orb(orb, dim, &mut rows, &index, &mut next);
         }
     }
-    let mut eaten = HashSet::new();
-    let mut order = Vec::new();
-    let mut spill = Vec::new();
-    for (dim, gpool) in groups {
-        let mut vals: Vec<u64> = gpool.iter().map(|&i| xs[i].val as u64).collect();
-        xp_merge_run(&gpool, xs, &mut vals);
-        for (k, &i) in gpool.iter().enumerate() {
-            if vals[k] == 0 {
-                if eaten.insert(xs[i].eid) {
-                    order.push(xs[i].eid);
-                }
-            } else {
-                let keep = vals[k].min(XP_ORB_MAX_VAL);
-                let excess = vals[k] - keep;
-                xs[i].val = keep as i16;
-                if excess > 0 {
-                    spill.push((xs[i].x, xs[i].y, xs[i].z, excess, dim));
-                }
-            }
-        }
+    // A merged or expired orb leaves both stores: the projection above wrote
+    // only the survivors, and the model table is rebuilt from them so an entry
+    // another lane retired cannot outlive its row.
+    rows.retain(|row| next.contains_key(&row.eid));
+    for eid in &gone {
+        clear_entity_dim(*eid);
     }
-    if !eaten.is_empty() {
-        xs.retain(|x| !eaten.contains(&x.eid));
-        for &eid in &eaten {
-            clear_entity_dim(eid);
-        }
-    }
-    for (x, y, z, mut left, dim) in spill {
-        while left > 0 {
-            let take = left.min(XP_ORB_MAX_VAL) as i16;
-            let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
-            xs.push(Xp {
-                eid,
-                x,
-                y,
-                z,
-                val: take,
-                age: 0,
-            });
-            set_entity_dim(eid, dim);
-            left -= u64::from(take as u16);
-        }
-    }
-    XP_POOL_SCRATCH.with(|s| {
-        pool.clear();
-        s.borrow_mut().indices = pool;
-    });
-    order
-}
-
-thread_local! {
-    /// `xp_merge_pending_locked`'s keeper/donor index list: one retained
-    /// `sim_graph` tick scratch instead of a `Vec` allocated per merge pass.
-    static XP_POOL_SCRATCH: std::cell::RefCell<megu_core::sim_graph::TickScratch> =
-        const {
-            std::cell::RefCell::new(megu_core::sim_graph::TickScratch {
-                indices: Vec::new(),
-            })
-        };
-}
-
-/// Collapse freshly spawned orbs into their older neighbours — the merge the
-/// env pass would do, done the same tick the storm lands so a farm's 2,000
-/// orbs reach the pickup scan as a handful. Runs only once `xps()` outgrows
-/// `XP_MERGE_FLOOR`: below it the env merge is already cheap, and the pinned
-/// save-payload fixture — which never routes a spawn through `xp_spawn` —
-/// cannot observe this path at all.
-///
-/// The `xps` store mixes dimensions now, so `xp_merge_pending_locked`
-/// partitions the pool by `entity_dim_of` first — the 1.0-block radius is the
-/// only spatial gate inside a same-dimension group.
-fn xp_merge_pending() {
-    let pending: HashSet<i32> = {
-        let mut p = lk(xp_pending());
-        if p.is_empty() {
-            return;
-        }
-        std::mem::take(&mut *p)
-    };
-    let mut xs = lk(xps());
-    if xs.len() <= XP_MERGE_FLOOR {
-        return;
-    }
-    let eaten = xp_merge_pending_locked(&mut xs, &pending);
-    drop(xs);
-    for eid in eaten {
-        broadcast_seen_destroy(eid);
-    }
+    *model = next;
+    gone
 }
 
 // ---------- extension registry plumbing (weapons, attributes, effects) ----------
@@ -3604,7 +3660,13 @@ fn armor_pts_of(inv: &HashMap<i16, Stack>) -> i32 {
     apply_item_attribute_modifiers(f64::from(pts), &pairs, ATTR_ARMOR).round() as i32
 }
 
-/// Vanilla merges xp orbs closer than one block into a single higher-value orb.
+/// The pre-model merge kernel, kept only as the differential's oracle: a
+/// distance-only scan (`dist^2 < 1.0`) that ignores `ExperienceOrb`'s value and
+/// id-group gates and picks its survivor by age.
+///
+/// The environment pass is `xp_orb_tick` now, so nothing in production calls
+/// this. `merge_tests` still holds it to its verbatim full-pairwise reference
+/// until that lane is re-pinned against the model.
 ///
 /// Returns the eaten eids in the order the merge produced them, which is the order
 /// the destroy packet goes out in, so it is part of the contract rather than an
@@ -3620,6 +3682,7 @@ fn armor_pts_of(inv: &HashMap<i16, Stack>) -> i32 {
 /// order and breaking on the first match is the same sequence of comparisons the
 /// full pairwise scan made, so which orb is eaten does not change. Sorting the orbs
 /// first, or visiting candidates in any other order, *would* change it.
+#[cfg(test)]
 fn merge_xp_orbs(xl: &mut [Xp]) -> Vec<i32> {
     // Nothing to pair: an idle world must not pay even the merger borrow.
     if xl.len() < 2 {
@@ -9417,7 +9480,6 @@ mod mega_scale_t1t3_tests {
         drops: Vec<Drop>,
         drop_pending: HashSet<i32>,
         xps: Vec<Xp>,
-        xp_pending: HashSet<i32>,
         queue: std::collections::VecDeque<MegaBlastJob>,
         clients: Vec<Arc<Client>>,
         forced: HashSet<(i32, i32)>,
@@ -9438,9 +9500,6 @@ mod mega_scale_t1t3_tests {
                     &mut *lk(drop_pending()),
                 ),
                 xps: std::mem::take(&mut *lk(xps())),
-                xp_pending: std::mem::take(
-                    &mut *lk(xp_pending()),
-                ),
                 queue: std::mem::take(
                     &mut *lk(mega_blast_queue()),
                 ),
@@ -9467,8 +9526,6 @@ mod mega_scale_t1t3_tests {
             *lk(drop_pending()) =
                 std::mem::take(&mut self.drop_pending);
             *lk(xps()) = std::mem::take(&mut self.xps);
-            *lk(xp_pending()) =
-                std::mem::take(&mut self.xp_pending);
             *lk(mega_blast_queue()) =
                 std::mem::take(&mut self.queue);
             *lk(clients()) = std::mem::take(&mut self.clients);
@@ -9753,7 +9810,6 @@ mod dim_entity_tests {
         drops: Vec<Drop>,
         drop_pending: HashSet<i32>,
         xps: Vec<Xp>,
-        xp_pending: HashSet<i32>,
         entity_dims: HashMap<i32, DimId>,
         queue: std::collections::VecDeque<MegaBlastJob>,
         clients: Vec<Arc<Client>>,
@@ -9789,9 +9845,6 @@ mod dim_entity_tests {
                     &mut *lk(drop_pending()),
                 ),
                 xps: std::mem::take(&mut *lk(xps())),
-                xp_pending: std::mem::take(
-                    &mut *lk(xp_pending()),
-                ),
                 entity_dims: std::mem::take(
                     &mut *wr(entity_dims()),
                 ),
@@ -9836,8 +9889,6 @@ mod dim_entity_tests {
             *lk(drop_pending()) =
                 std::mem::take(&mut self.drop_pending);
             *lk(xps()) = std::mem::take(&mut self.xps);
-            *lk(xp_pending()) =
-                std::mem::take(&mut self.xp_pending);
             *wr(entity_dims()) =
                 std::mem::take(&mut self.entity_dims);
             *lk(mega_blast_queue()) =
@@ -10310,19 +10361,18 @@ mod explosion_parity_tests {
 }
 
 // ---------- per-entity dimension tests, no-registry lane (H1) ----------
-// The side table and both merge partitions run without the vanilla fixture
-// set, so these tests also run on strict-public exports that gate the
-// `megu_vanilla_data` modules out.
+// The side table, the award's ladder split and the model tick's dimension
+// partition run without the vanilla fixture set, so these tests also run on
+// strict-public exports that gate the `megu_vanilla_data` modules out.
 #[cfg(test)]
 mod dim_entity_pure_tests {
     use super::*;
 
-    /// Save/restore the orb pool, the merge-pending marks and the eid->DimId
-    /// table so each test starts from empty stores even after a failed
-    /// assertion.
+    /// Save/restore the orb rows, the model table and the eid->DimId table so
+    /// each test starts from empty stores even after a failed assertion.
     struct OrbStores {
         xps: Vec<Xp>,
-        xp_pending: HashSet<i32>,
+        model: HashMap<i32, xp_orbs::XpOrb>,
         entity_dims: HashMap<i32, DimId>,
     }
 
@@ -10330,8 +10380,8 @@ mod dim_entity_pure_tests {
         fn take() -> Self {
             Self {
                 xps: std::mem::take(&mut *lk(xps())),
-                xp_pending: std::mem::take(
-                    &mut *lk(xp_pending()),
+                model: std::mem::take(
+                    &mut *lk(xp_orb_model()),
                 ),
                 entity_dims: std::mem::take(
                     &mut *wr(entity_dims()),
@@ -10343,8 +10393,8 @@ mod dim_entity_pure_tests {
     impl std::ops::Drop for OrbStores {
         fn drop(&mut self) {
             *lk(xps()) = std::mem::take(&mut self.xps);
-            *lk(xp_pending()) =
-                std::mem::take(&mut self.xp_pending);
+            *lk(xp_orb_model()) =
+                std::mem::take(&mut self.model);
             *wr(entity_dims()) =
                 std::mem::take(&mut self.entity_dims);
         }
@@ -10386,61 +10436,52 @@ mod dim_entity_pure_tests {
     }
 
     #[test]
-    fn xp_pending_merge_partitions_by_dimension() {
+    fn xp_award_splits_a_total_at_the_vanilla_ladder() {
         let _guard = world_guard();
         let _s = OrbStores::take();
-        // Coincident donors in two dimensions: neither may absorb the other.
-        xp_spawn_dim(DimId::Nether, 4.0, 60.0, 4.0, 10);
-        let b = xp_spawn_dim(DimId::from_raw(3), 4.0, 60.0, 4.0, 10);
-        let eaten = {
-            let mut xs = std::mem::take(&mut *lk(xps()));
-            let pending = lk(xp_pending()).clone();
-            let eaten = xp_merge_pending_locked(&mut xs, &pending);
-            *lk(xps()) = xs;
-            eaten
-        };
-        assert!(eaten.is_empty(), "cross-dimension orbs must never merge");
-        let xs = lk(xps());
-        assert_eq!(xs.len(), 2);
-        assert_eq!(xs.iter().map(|x| x.val as i64).sum::<i64>(), 20);
-        drop(xs);
-        // Same-dimension donors still collapse into one orb.
-        clear_entity_dim(b);
-        set_entity_dim(b, DimId::Nether);
-        let eaten = {
-            let mut xs = std::mem::take(&mut *lk(xps()));
-            let pending = lk(xp_pending()).clone();
-            let eaten = xp_merge_pending_locked(&mut xs, &pending);
-            *lk(xps()) = xs;
-            eaten
-        };
-        assert_eq!(eaten.len(), 1, "same-dimension donors merge");
-        let xs = lk(xps());
-        assert_eq!(xs.len(), 1);
-        assert_eq!(xs[0].val, 20);
-        assert_eq!(entity_dim_of(xs[0].eid), DimId::Nether);
+        xp_award_dim(DimId::Overworld, 4.0, 60.0, 4.0, 100, None);
+        // 100 pays out as 73 + 17 + 7 + 3, not as one entity of 100.
+        let mut values: Vec<i16> = lk(xps()).iter().map(|x| x.val).collect();
+        values.sort_unstable();
+        assert_eq!(values, vec![3, 7, 17, 73]);
+        // The award total is conserved and every unit is one entity.
+        assert_eq!(lk(xps()).iter().map(|x| i64::from(x.val)).sum::<i64>(), 100);
+        assert!(lk(xp_orb_model())
+            .values()
+            .all(|orb| orb.count == 1));
     }
 
     #[test]
-    fn env_merge_partitions_by_dimension() {
+    fn xp_model_tick_merges_only_within_one_dimension() {
         let _guard = world_guard();
         let _s = OrbStores::take();
-        let mut xs = vec![
+        *lk(xps()) = vec![
             Xp { eid: 1, x: 4.0, y: 60.0, z: 4.0, val: 10, age: 0 },
-            Xp { eid: 2, x: 4.0, y: 60.0, z: 4.0, val: 10, age: 0 },
+            // Same value and the same id group (1 and 41 are one residue
+            // class), one dimension apart from the first.
+            Xp { eid: 41, x: 4.0, y: 60.0, z: 4.0, val: 10, age: 0 },
         ];
-        set_entity_dim(2, DimId::Nether);
+        set_entity_dim(41, DimId::Nether);
         assert!(
-            merge_xp_orbs(&mut xs).is_empty(),
+            xp_orb_tick(|_| true).is_empty(),
             "coincident orbs in different dimensions must not merge"
         );
-        // Same dimension: the earlier orb absorbs the later one; the eaten
-        // slot keeps its stale value until the caller retains it out, so the
-        // assertion reads the reported eid and the survivor.
-        set_entity_dim(2, DimId::Overworld);
-        let merged = merge_xp_orbs(&mut xs);
-        assert_eq!(merged, vec![2]);
-        assert_eq!(xs[0].val, 20);
+        assert_eq!(lk(xps()).len(), 2);
+        // Same dimension: the first scan of the first tick takes the later orb.
+        *lk(xps()) = vec![
+            Xp { eid: 1, x: 4.0, y: 60.0, z: 4.0, val: 10, age: 0 },
+            Xp { eid: 41, x: 4.0, y: 60.0, z: 4.0, val: 10, age: 0 },
+        ];
+        xp_orb_model()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        set_entity_dim(41, DimId::Overworld);
+        assert_eq!(xp_orb_tick(|_| true), vec![41]);
+        assert_eq!(lk(xps()).len(), 1);
+        // Two units of ten points: the row keeps the total, the model the count.
+        assert_eq!(lk(xps())[0].val, 20);
+        assert_eq!(lk(xp_orb_model()).get(&1).map(|orb| orb.count), Some(2));
     }
 }
 

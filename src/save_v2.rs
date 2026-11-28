@@ -3265,6 +3265,9 @@ fn save_world_into_impl(f: &mut Vec<u8>, companion_sink: Option<&mut WorldCompan
     // MET4 = stacks carry component blobs and entity ages are server ticks.
     // MET2/MET3 stored those ages in milliseconds, which the loader converts.
     let mut drop_owners: Vec<DropOwnerRecord> = Vec::new();
+    // XPO1: the model fields the orb rows cannot carry, written only when an
+    // orb holds more than one unit of its value.
+    let mut xp_orb_models: Vec<XpOrbModelRecord> = Vec::new();
     // Non-Overworld signs and player dimensions ride in a footer (see `append_dim_footer`), so the
     // legacy sections below stay byte-for-byte identical for an Overworld-only save.
     let dim_signs: Vec<DimSignRecord>;
@@ -3539,6 +3542,10 @@ fn save_world_into_impl(f: &mut Vec<u8>, companion_sink: Option<&mut WorldCompan
                 (*f).extend_from_slice(&x.val.to_be_bytes());
                 (*f).extend_from_slice(&x.age.to_be_bytes());
             }
+            // `Value`, `Count` and `Health` ride in the XPO1 footer: the row's
+            // `val` is the point total, which cannot tell 3 units of 17 from
+            // one unit of 51.
+            xp_orb_models = xp_orb_model_records(xs.as_slice());
         }
         // drop despawn-budget residue: elapsed ms per drop, by order
         for a in drop_ages {
@@ -3801,6 +3808,9 @@ fn save_world_into_impl(f: &mut Vec<u8>, companion_sink: Option<&mut WorldCompan
     append_raid_totals_footer(f);
     if !drop_owners.is_empty() {
         append_drop_owners_footer(f, &drop_owners);
+    }
+    if !xp_orb_models.is_empty() {
+        append_xp_orb_model_footer(f, &xp_orb_models);
     }
     let mut block_loot: Vec<(BlockPos, PendingBlockLoot)> = Vec::new();
     for (&(dim, x, y, z), entry) in pending_block_loot().lock().unwrap_or_else(|e| e.into_inner()).iter() {
@@ -5404,6 +5414,72 @@ fn append_drop_owners_footer(out: &mut Vec<u8>, owners: &[DropOwnerRecord]) {
     out.extend_from_slice(&size.to_be_bytes());
     out.extend_from_slice(DROP_OWNERS_MAGIC);
 }
+const XP_ORB_MODEL_FOOTER_LEN: usize = 12;
+const XP_ORB_MODEL_MAGIC: &[u8; 4] = b"XPO1";
+/// `XPO1`: the `ExperienceOrb` fields the 34-byte orb row cannot carry —
+/// `Value`, `Count` and `Health` — one record per orb that needs them. A world
+/// with no merges writes no footer, so its bytes stay what they always were,
+/// and a save without the footer loads every orb as one unit of its value.
+fn append_xp_orb_model_footer(out: &mut Vec<u8>, records: &[XpOrbModelRecord]) {
+    let start = out.len();
+    out.extend_from_slice(&(records.len() as u32).to_be_bytes());
+    for &(eid, value, count, health) in records {
+        out.extend_from_slice(&eid.to_be_bytes());
+        out.extend_from_slice(&value.to_be_bytes());
+        out.extend_from_slice(&count.to_be_bytes());
+        out.extend_from_slice(&health.to_be_bytes());
+    }
+    let size = (out.len() - start) as u64;
+    out.extend_from_slice(&size.to_be_bytes());
+    out.extend_from_slice(XP_ORB_MODEL_MAGIC);
+}
+fn read_xp_orb_model_footer(
+    payload: &[u8],
+) -> Result<(&[u8], Vec<XpOrbModelRecord>), &'static str> {
+    if !payload.ends_with(XP_ORB_MODEL_MAGIC) {
+        return Ok((payload, Vec::new()));
+    }
+    let end = payload
+        .len()
+        .checked_sub(XP_ORB_MODEL_FOOTER_LEN)
+        .ok_or("truncated xp orb model footer")?;
+    let size = usize::try_from(u64::from_be_bytes(
+        payload[end..end + 8].try_into().unwrap_or_default(),
+    ))
+    .map_err(|_| "invalid xp orb model size")?;
+    if size == 0 {
+        return Err("invalid xp orb model size");
+    }
+    let start = end.checked_sub(size).ok_or("invalid xp orb model size")?;
+    let mut input = &payload[start..end];
+    if input.len() < 4 {
+        return Err("truncated xp orb model count");
+    }
+    let count = u32::from_be_bytes(input[..4].try_into().unwrap_or_default()) as usize;
+    input = &input[4..];
+    if count > input.len() / 16 {
+        return Err("invalid xp orb model count");
+    }
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        if input.len() < 16 {
+            return Err("truncated xp orb model entry");
+        }
+        let eid = i32::from_be_bytes(input[0..4].try_into().unwrap_or_default());
+        let value = i32::from_be_bytes(input[4..8].try_into().unwrap_or_default());
+        let held = i32::from_be_bytes(input[8..12].try_into().unwrap_or_default());
+        let health = i32::from_be_bytes(input[12..16].try_into().unwrap_or_default());
+        input = &input[16..];
+        if value <= 0 || held <= 0 || health <= 0 {
+            return Err("invalid xp orb model row");
+        }
+        out.push((eid, value, held, health));
+    }
+    if !input.is_empty() {
+        return Err("invalid xp orb model tail");
+    }
+    Ok((&payload[..start], out))
+}
 fn read_drop_owners_footer(
     payload: &[u8],
 ) -> Result<(&[u8], Vec<DropOwnerIndex>), &'static str> {
@@ -5660,6 +5736,7 @@ fn decode_legacy_meta(
     mob_dimension_count: usize,
     state: Option<&SaveState>,
     drop_owners: &[DropOwnerIndex],
+    xp_orb_models: &[XpOrbModelRecord],
 ) -> Result<LegacyMetaSections, &'static str> {
     let b = payload;
     let rv = rv_varint;
@@ -5983,6 +6060,10 @@ fn decode_legacy_meta(
                     mx = eid;
                 }
             }
+            // `Value`, `Count` and `Health` come back through
+            // `readAdditionalSaveData`; a save written before XPO1 leaves every
+            // orb one unit of its value, which is the same total.
+            xp_orb_model_restore(xp_orb_models, xs.as_slice());
             if mx > 0 {
                 NEXT_EID.fetch_max(mx + 1, Ordering::SeqCst);
             }
@@ -6569,6 +6650,7 @@ fn decode_world_payload(payload: &[u8]) -> Result<(), &'static str> {
     let (payload, dim2) = read_dim2_footer(payload)?;
     let (payload, dim_signs, dim_players) = read_dim_footer(payload)?;
     let (payload, block_loot) = read_block_loot_footer(payload)?;
+    let (payload, xp_orb_models) = read_xp_orb_model_footer(payload)?;
     let (payload, drop_owners) = read_drop_owners_footer(payload)?;
     let (payload, raid_totals) = read_raid_totals_footer(payload)?;
     let (payload, dim_fluids) = read_dim_fluid_footer(payload)?;
@@ -6617,6 +6699,7 @@ fn decode_world_payload(payload: &[u8]) -> Result<(), &'static str> {
         mob_dimensions.len(),
         state.as_ref(),
         &drop_owners,
+        &xp_orb_models,
     )?;
     let mut p = meta.offset;
     let restored_mobs = meta.mobs;
