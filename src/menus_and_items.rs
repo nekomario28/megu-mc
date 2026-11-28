@@ -13856,6 +13856,43 @@ fn drop_live_stack(pos: (f64, f64, f64), stack: Stack) {
     drop_live_stack_dim(DimId::Overworld, pos, stack);
 }
 
+/// `Player.drop(stack, true)` from a container click: vanilla spawns the entity
+/// at eye height - 0.3, records the thrower and gives it
+/// `ItemEntity.setPickUpDelay(40)`. The drop pool carries no velocity, so the
+/// aimed throw and its `0.02 * random` jitter cannot be expressed; position,
+/// thrower and delay are, and the delay is the negative age the drop pass
+/// already reads (30 ticks of offset plus `PICKUP_DELAY_GT`'s 10).
+fn throw_live_stack(dim: DimId, thrower: [u8; 16], (x, y, z): (f64, f64, f64), stack: Stack) {
+    if stack.1 == 0 {
+        return;
+    }
+    drop_spawn_in_dim(
+        dim,
+        DropSpawn {
+            x,
+            y: y + 1.3,
+            z,
+            item: stack.0,
+            cnt: stack.1,
+            comps: stack.2,
+            age: -(server_ticks(30) as i32),
+            target: None,
+            thrower: Some(thrower),
+        },
+    );
+}
+
+/// The same drop at the clicking player's own position, which is what every
+/// `doClick` arm that throws uses (`THROW`, the outside click, `SWAP` overflow).
+fn throw_from_player(c: &Client, stack: Stack) {
+    if stack.1 == 0 {
+        return;
+    }
+    let (x, y, z, ..) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
+    throw_live_stack(dim, c.uuid, (x, y, z), stack);
+}
+
 fn return_live_inputs(c: &Client, stacks: impl IntoIterator<Item = Stack>) {
     let (x, y, z, ..) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
     let dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
@@ -14110,6 +14147,281 @@ fn click_live_input(target: &mut Stack, cursor: &mut Stack, button: i8, limit: u
 const CRAFTER_GRID_SLOTS: i16 = 9;
 const CRAFTER_OUTPUT_SLOT: i16 = CRAFTER_GRID_SLOTS + 36;
 
+/// 1.21.1 `ClickType` (`AbstractContainerMenu`): the `mode` field of
+/// `ServerboundContainerClickPacket`, sent as the enum's ordinal. The order
+/// below is vanilla's declaration order, so `from_mode` is the whole wire
+/// decode and an ordinal outside it is a packet vanilla would have rejected.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ClickType {
+    Pickup,
+    QuickMove,
+    Swap,
+    Clone,
+    Throw,
+    QuickCraft,
+    PickupAll,
+}
+
+impl ClickType {
+    fn from_mode(mode: i64) -> Option<Self> {
+        Some(match mode {
+            0 => Self::Pickup,
+            1 => Self::QuickMove,
+            2 => Self::Swap,
+            3 => Self::Clone,
+            4 => Self::Throw,
+            5 => Self::QuickCraft,
+            6 => Self::PickupAll,
+            _ => return None,
+        })
+    }
+
+    /// The button guards `doClick` puts on each click type: the primary and
+    /// secondary arms accept 0 or 1, `SWAP` reads the button as a hotbar index
+    /// or as the offhand slot (40), and `CLONE` ignores it. `QUICK_CRAFT`
+    /// buttons are drag headers owned by the drag path, so they never reach a
+    /// slot click here.
+    fn button_allowed(self, button: i8) -> bool {
+        match self {
+            Self::Pickup | Self::QuickMove | Self::Throw | Self::PickupAll => {
+                matches!(button, 0 | 1)
+            }
+            Self::Swap => (0..9).contains(&button) || button == 40,
+            Self::Clone => true,
+            Self::QuickCraft => false,
+        }
+    }
+}
+
+/// The 36 player slots a block menu syncs: main inventory 9..36, hotbar 36..45.
+/// That is vanilla's `3..39` of a three-slot menu, and the offhand (45) stays
+/// outside every transfer range below because these menus never contain it.
+const LIVE_PLAYER_SLOTS: std::ops::Range<i16> = 9..45;
+/// The halves `quickMoveStack` moves between: main `3..30`, hotbar `30..39`.
+const LIVE_MAIN_SLOTS: std::ops::Range<i16> = 9..36;
+const LIVE_HOTBAR_SLOTS: std::ops::Range<i16> = 36..45;
+
+/// 1.21.1 `AbstractContainerMenu.moveItemStackTo`: merge `source` into every
+/// compatible stack of `range` (`reverse` walks it from the high end), then put
+/// the remainder into the first empty slot of the same range and stop there.
+/// Returns vanilla's `flag` — whether anything moved — which is what lets a
+/// caller treat a refused transfer as a no-op instead of a partial one.
+fn move_item_stack_to(
+    map: &mut HashMap<i16, Stack>,
+    source: &mut Stack,
+    range: std::ops::Range<i16>,
+    reverse: bool,
+) -> bool {
+    if source.1 == 0 {
+        return false;
+    }
+    let order: Vec<i16> = if reverse {
+        range.rev().collect()
+    } else {
+        range.collect()
+    };
+    let mut moved = false;
+    // `ItemStack.isStackable`: a stack capped at one item never merges.
+    if stack_max_of(source) > 1 {
+        for slot in &order {
+            if source.1 == 0 {
+                break;
+            }
+            if map.get(slot).is_some_and(|st| st.1 > 0) {
+                let before = source.1;
+                insert_into_slot(map, *slot, source, u8::MAX);
+                moved |= source.1 != before;
+            }
+        }
+    }
+    if source.1 > 0 {
+        for slot in &order {
+            if map.get(slot).is_none_or(|st| st.1 == 0) {
+                let amount = source.1;
+                insert_into_slot(map, *slot, source, amount);
+                moved = true;
+                break;
+            }
+        }
+    }
+    moved
+}
+
+/// The player-inventory slot a `SWAP` button names: hotbar 0..8 or the offhand
+/// (40), which is exactly vanilla's `doClick` guard on that arm.
+fn swap_source_slot(button: i8) -> Option<i16> {
+    match button {
+        0..=8 => Some(36 + i16::from(button)),
+        40 => Some(45),
+        _ => None,
+    }
+}
+
+/// `doClick`'s single-slot click types (`SWAP`, `CLONE`, `THROW`) on one menu or
+/// inventory slot. `limit` is the slot's `getMaxStackSize(stack)` as
+/// `live_input_limit` reports it: 0 refuses the item, 1 caps a beacon payment,
+/// anything else is the item's own cap. `drop_item` performs vanilla's
+/// `Player.drop(stack, true)` while the caller keeps position, dimension and
+/// thrower. Returns whether the slot, the cursor or the inventory changed.
+#[allow(clippy::too_many_arguments)]
+fn live_slot_click(
+    target: &mut Stack,
+    cursor: &mut Stack,
+    inventory: &mut HashMap<i16, Stack>,
+    click: ClickType,
+    button: i8,
+    limit: u8,
+    creative: bool,
+    selected: i16,
+    drop_item: &mut dyn FnMut(Stack),
+) -> bool {
+    match click {
+        // Creative middle-click copies the slot's stack onto an empty cursor at
+        // the item's own max; vanilla ignores the button on this arm.
+        ClickType::Clone => {
+            if !creative || cursor.1 != 0 || target.1 == 0 {
+                return false;
+            }
+            *cursor = (target.0, stack_max_of(target) as u8, target.2.clone());
+            true
+        }
+        // `Q`/`Ctrl-Q` over an empty cursor throws one or the whole stack out of
+        // the slot. A carried stack makes the arm do nothing, as in vanilla.
+        ClickType::Throw => {
+            if cursor.1 != 0 || target.1 == 0 {
+                return false;
+            }
+            let count = if button == 0 { 1 } else { target.1 };
+            let thrown = (target.0, count, target.2.clone());
+            target.1 -= count;
+            if target.1 == 0 {
+                *target = (0, 0, Vec::new());
+            }
+            drop_item(thrown);
+            true
+        }
+        // Hotbar/offhand swap: three cases, all keyed on the hotbar stack.
+        ClickType::Swap => {
+            let Some(source_slot) = swap_source_slot(button) else {
+                return false;
+            };
+            let mut carried = inventory.get(&source_slot).cloned().unwrap_or_default();
+            if carried.1 == 0 && target.1 == 0 {
+                return false;
+            }
+            if carried.1 == 0 {
+                let moved = std::mem::take(target);
+                inventory.insert(source_slot, moved);
+                return true;
+            }
+            if target.1 == 0 {
+                if limit == 0 {
+                    return false;
+                }
+                // Fill what fits and keep the rest in the hotbar slot.
+                *target = (carried.0, limit.min(carried.1), carried.2.clone());
+                if carried.1 > limit {
+                    carried.1 -= limit;
+                    inventory.insert(source_slot, carried);
+                } else {
+                    inventory.remove(&source_slot);
+                }
+                return true;
+            }
+            if limit == 0 {
+                return false;
+            }
+            let previous = std::mem::take(target);
+            if carried.1 > limit {
+                // The hotbar stack does not fit whole: place a capped copy and
+                // let `Slot.onTake` plus `Inventory.add` take the displaced
+                // stack, which leaves the inventory as a throw when it is full.
+                *target = (carried.0, limit, carried.2.clone());
+                carried.1 -= limit;
+                inventory.insert(source_slot, carried);
+                let mut leftover = previous;
+                pickup_into_inventory(inventory, selected, false, &mut leftover);
+                if leftover.1 != 0 {
+                    drop_item(leftover);
+                }
+            } else {
+                inventory.insert(source_slot, previous);
+                *target = carried;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// One `PICKUP_ALL` take: `Slot.safeTake` bounded by the room left in the
+/// carried stack. The first pass skips full stacks so a gather tops up partial
+/// ones before it empties a full one, which is `doClick`'s two-pass loop.
+fn pickup_all_take(target: &mut Stack, cursor: &mut Stack, full_pass: bool) -> bool {
+    if target.1 == 0 || cursor.1 == 0 || target.0 != cursor.0 || target.2 != cursor.2 {
+        return false;
+    }
+    let room = stack_max_of(cursor) - i64::from(cursor.1);
+    if room <= 0 {
+        return false;
+    }
+    if !full_pass && i64::from(target.1) >= stack_max_of(target) {
+        return false;
+    }
+    let take = target.1.min(room.min(i64::from(u8::MAX)) as u8);
+    if take == 0 {
+        return false;
+    }
+    cursor.1 += take;
+    target.1 -= take;
+    if target.1 == 0 {
+        *target = (0, 0, Vec::new());
+    }
+    true
+}
+
+/// `doClick`'s `PICKUP_ALL` arm: a double-click gathers every stack matching the
+/// carried one into the cursor. `button == 0` walks the menu slots and then the
+/// player inventory forwards, `button == 1` walks both backwards.
+fn pickup_all_into_cursor(
+    menu_slots: &mut [&mut Stack],
+    inventory: &mut HashMap<i16, Stack>,
+    cursor: &mut Stack,
+    button: i8,
+) -> bool {
+    if cursor.1 == 0 {
+        return false;
+    }
+    let cap = stack_max_of(cursor);
+    let mut changed = false;
+    for pass in 0..2 {
+        if i64::from(cursor.1) >= cap {
+            break;
+        }
+        let full_pass = pass == 1;
+        if button == 0 {
+            for slot in menu_slots.iter_mut() {
+                changed |= pickup_all_take(slot, cursor, full_pass);
+            }
+            for key in LIVE_PLAYER_SLOTS {
+                if let Some(slot) = inventory.get_mut(&key) {
+                    changed |= pickup_all_take(slot, cursor, full_pass);
+                }
+            }
+        } else {
+            for key in LIVE_PLAYER_SLOTS.rev() {
+                if let Some(slot) = inventory.get_mut(&key) {
+                    changed |= pickup_all_take(slot, cursor, full_pass);
+                }
+            }
+            for slot in menu_slots.iter_mut().rev() {
+                changed |= pickup_all_take(slot, cursor, full_pass);
+            }
+        }
+    }
+    changed
+}
+
 fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
     let Some(connection) = live_menu_connection(c) else {
         return;
@@ -14123,10 +14435,18 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
         close_live_menu(c, true, true);
         return;
     }
-    if !matches!(button, 0 | 1) || !matches!(mode, 0 | 1) {
+    // An out-of-vocabulary mode or a button the click type does not use is a
+    // packet the vanilla server would have dropped at the enum decode or in
+    // `doClick`'s per-arm guard: resync the authoritative state and stop.
+    let Some(click) = ClickType::from_mode(mode) else {
+        sync_live_menu(c, session, false);
+        return;
+    };
+    if !click.button_allowed(button) {
         sync_live_menu(c, session, false);
         return;
     }
+    let pick_or_move = matches!(click, ClickType::Pickup | ClickType::QuickMove);
     let slots = match session.menu {
         LiveMenu::Anvil(_) | LiveMenu::Merchant(..) => 3,
         LiveMenu::Enchanting(_) => 2,
@@ -14162,15 +14482,106 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
     let mut grind_xp = 0i64;
     let mut carto_state = None;
 
-    if slot == output_slot && slot >= 0 {
-        let mut quick_move_inventory = None;
+    // `SWAP`, `CLONE`, `THROW` and `PICKUP_ALL` never reach the region chain
+    // below: that chain is `PICKUP`/`QUICK_MOVE`'s take-and-place path, whose
+    // menu-specific plumbing (result slots, brewing stands, crafters) these
+    // one-slot click types must not disturb. The arms cover the player inventory
+    // and the menus whose slots `input_slots` exposes, so a result slot or a
+    // store-backed slot stays on the existing pickup/quick-move rules.
+    if matches!(click, ClickType::Swap | ClickType::Clone | ClickType::Throw) {
+        let creative = *c.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
         let selected = *c.held.lock().unwrap_or_else(|e| e.into_inner());
+        let mut drop_item = |stack: Stack| throw_from_player(c, stack);
+        // `limit` only matters for `SWAP`: `CLONE` sizes the copy from the item
+        // itself and `THROW` only reads the button.
+        if (slots..slots + 36).contains(&slot) {
+            let inv_slot = slot - slots + 9;
+            let mut target = inventory.get(&inv_slot).cloned().unwrap_or_default();
+            let source = inventory
+                .get(&swap_source_slot(button).unwrap_or(-1))
+                .cloned()
+                .unwrap_or_default();
+            let limit = stack_max_of(&source) as u8;
+            let changed = live_slot_click(
+                &mut target,
+                &mut cursor,
+                &mut inventory,
+                click,
+                button,
+                limit,
+                creative,
+                selected,
+                &mut drop_item,
+            );
+            // A `SWAP` whose button names the clicked slot is vanilla's no-op,
+            // and it is the one arm that also stores into the map entry the
+            // clone came from, so a write-back would undo it.
+            let self_swap = click == ClickType::Swap && swap_source_slot(button) == Some(inv_slot);
+            if changed && !self_swap {
+                if target.1 == 0 {
+                    inventory.remove(&inv_slot);
+                } else {
+                    inventory.insert(inv_slot, target);
+                }
+            }
+        } else if (0..slots).contains(&slot) {
+            let index = slot as usize;
+            let source = inventory
+                .get(&swap_source_slot(button).unwrap_or(-1))
+                .cloned()
+                .unwrap_or_default();
+            let limit = live_input_limit(&session.menu, index, &source);
+            let mut inputs = session.menu.input_slots();
+            if let Some(target) = inputs.get_mut(index) {
+                live_slot_click(
+                    target,
+                    &mut cursor,
+                    &mut inventory,
+                    click,
+                    button,
+                    limit,
+                    creative,
+                    selected,
+                    &mut drop_item,
+                );
+            }
+        }
+    } else if click == ClickType::PickupAll && !matches!(session.menu, LiveMenu::Merchant(..)) {
+        // Vanilla only gathers when the clicked slot is empty or unpickable;
+        // every slot reachable here is pickable, so an occupied click is a no-op.
+        // `MerchantMenu.canTakeItemForPickAll` returns false, so a trade window
+        // never gathers at all, and a result slot is outside `input_slots` here —
+        // it would only be reachable through `Slot.onTake`, which this path does
+        // not run.
+        if (slots..slots + 36).contains(&slot) {
+            let inv_slot = slot - slots + 9;
+            if inventory.get(&inv_slot).is_none_or(|st| st.1 == 0) {
+                let mut inputs = session.menu.input_slots();
+                pickup_all_into_cursor(&mut inputs, &mut inventory, &mut cursor, button);
+            }
+        } else if (0..slots).contains(&slot) {
+            let index = slot as usize;
+            let clicked_empty = session
+                .menu
+                .input_slots()
+                .get(index)
+                .is_none_or(|st| st.1 == 0);
+            if clicked_empty {
+                let mut inputs = session.menu.input_slots();
+                pickup_all_into_cursor(&mut inputs, &mut inventory, &mut cursor, button);
+            }
+        }
+    } else if pick_or_move && slot == output_slot && slot >= 0 {
+        let mut quick_move_inventory = None;
         let mut receive = |result: &Stack| {
-            if mode == 1 {
+            if click == ClickType::QuickMove {
+                // Vanilla's result-slot arm is `moveItemStackTo(stack, 3, 39,
+                // true)`: a reversed scan of the thirty-six player slots, hotbar
+                // first and offhand excluded. The trial clone only replaces the
+                // inventory once the menu's own take of the result succeeds.
                 let mut trial = inventory.clone();
                 let mut remainder = result.clone();
-                pickup_into_inventory(&mut trial, selected, false, &mut remainder);
-                if remainder.1 == 0 {
+                if move_item_stack_to(&mut trial, &mut remainder, LIVE_PLAYER_SLOTS, true) {
                     quick_move_inventory = Some(trial);
                     return true;
                 }
@@ -14301,7 +14712,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
             };
             let mut stands = live_brewing_stands().lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = stands.get_mut(&anchor) {
-                brewing_changed = if mode == 0 {
+                brewing_changed = if click == ClickType::Pickup {
                     entry.menu.click_slot(slot, button, &mut cursor)
                 } else {
                     let stack = &mut entry.menu.slots[slot as usize];
@@ -14331,7 +14742,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                         .as_ref()
                         .and_then(BlockEntityItem::to_stack)
                         .unwrap_or_default();
-                    if mode == 0 {
+                    if click == ClickType::Pickup {
                         let limit = stack_max_of(&cursor) as u8;
                         click_live_input(&mut target, &mut cursor, button, limit);
                     } else {
@@ -14356,7 +14767,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
             let limit = live_input_limit(&session.menu, slot as usize, &cursor);
             let mut inputs = session.menu.input_slots();
             let target = &mut inputs[slot as usize];
-            if mode == 0 {
+            if click == ClickType::Pickup {
                 click_live_input(target, &mut cursor, button, limit);
             } else {
                 pickup_into_inventory(&mut inventory, *c.held.lock().unwrap_or_else(|e| e.into_inner()), false, target);
@@ -14376,7 +14787,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
             LiveMenu::Stonecutter(menu) => Some(menu.input.0),
             _ => None,
         };
-        if mode == 0 {
+        if click == ClickType::Pickup {
             click_slot(&mut inventory, &mut cursor, inv_slot, button);
         } else if let Some(mut source) = inventory.remove(&inv_slot) {
             if let LiveMenu::Brewing = session.menu {
@@ -14427,6 +14838,19 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                     }
                 }
             }
+            // Vanilla `quickMoveStack`'s player-inventory arms send a main slot
+            // to the hotbar (`moveItemStackTo(30, 39, false)`) and a hotbar slot
+            // to the main inventory (`3, 30`). The menu-input push above runs
+            // first, so the existing slot rules keep priority and only what is
+            // still left reaches the sibling half.
+            if source.1 != 0 {
+                let range = if LIVE_HOTBAR_SLOTS.contains(&inv_slot) {
+                    LIVE_MAIN_SLOTS
+                } else {
+                    LIVE_HOTBAR_SLOTS
+                };
+                move_item_stack_to(&mut inventory, &mut source, range, false);
+            }
             if source.1 != 0 {
                 inventory.insert(inv_slot, source);
             }
@@ -14438,17 +14862,20 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                 menu.selected_recipe = None;
             }
         }
-    } else if slot == -999 && mode == 0 && cursor.1 != 0 {
-        let (x, y, z, ..) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
-        let dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
+    } else if pick_or_move && slot == -999 && cursor.1 != 0 {
+        // `doClick`'s outside click: primary drops the whole carried stack and
+        // empties the cursor, secondary drops one, and `QUICK_MOVE` shares the
+        // arm. The drop is `Player.drop(stack, true)`, so it leaves at eye
+        // height - 0.3 with the thrower recorded and the 40-tick pickup delay
+        // `throw_live_stack` reproduces.
         let count = if button == 0 { cursor.1 } else { 1 };
-        drop_live_stack_dim(dim, (x, y + 1.3, z), (cursor.0, count, cursor.2.clone()));
+        throw_from_player(c, (cursor.0, count, cursor.2.clone()));
         consume_menu_stack(&mut cursor, count);
     }
 
     drop(cursor);
     drop(inventory);
-    if (0..2).contains(&slot) || mode == 1 {
+    if (0..2).contains(&slot) || click == ClickType::QuickMove {
         refresh_live_enchanting(&connection, session);
     }
     sync_live_menu(c, session, offer_changed);
@@ -25529,5 +25956,389 @@ mod stage12_lane2_cap_preferred_tests {
         hopper_clear(dim, hpos);
         hopper_clear(dim, dst);
         live_cap_reset();
+    }
+}
+
+/// A3 click vocabulary and quickmove ordering: the halves of the
+/// `AbstractContainerMenu` click contract that need no live menu, so they pin
+/// the wire decode, the per-click button guards and the transfer order without
+/// a world fixture.
+#[cfg(test)]
+mod a3_click_type_parity_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// A stack with `max_stack_size` pinned to 64 (a one-byte varint), so the
+    /// caps under test never depend on which items a fixture maps.
+    fn stack(item: i64, count: u8) -> Stack {
+        (item, count, vec![(COMP_MAX_STACK_SIZE, vec![64])])
+    }
+
+    #[test]
+    fn click_type_decode_matches_vanilla_ordinals() {
+        assert_eq!(ClickType::from_mode(0), Some(ClickType::Pickup));
+        assert_eq!(ClickType::from_mode(1), Some(ClickType::QuickMove));
+        assert_eq!(ClickType::from_mode(2), Some(ClickType::Swap));
+        assert_eq!(ClickType::from_mode(3), Some(ClickType::Clone));
+        assert_eq!(ClickType::from_mode(4), Some(ClickType::Throw));
+        assert_eq!(ClickType::from_mode(5), Some(ClickType::QuickCraft));
+        assert_eq!(ClickType::from_mode(6), Some(ClickType::PickupAll));
+        assert_eq!(ClickType::from_mode(7), None);
+        assert_eq!(ClickType::from_mode(-1), None);
+    }
+
+    #[test]
+    fn click_type_button_guards_follow_do_click() {
+        for click in [
+            ClickType::Pickup,
+            ClickType::QuickMove,
+            ClickType::Throw,
+            ClickType::PickupAll,
+        ] {
+            assert!(click.button_allowed(0), "{click:?}");
+            assert!(click.button_allowed(1), "{click:?}");
+            assert!(!click.button_allowed(2), "{click:?}");
+            assert!(!click.button_allowed(40), "{click:?}");
+        }
+        assert!(ClickType::Swap.button_allowed(0));
+        assert!(ClickType::Swap.button_allowed(8));
+        assert!(ClickType::Swap.button_allowed(40));
+        assert!(!ClickType::Swap.button_allowed(9));
+        assert!(!ClickType::Swap.button_allowed(39));
+        // `CLONE` never reads the button; drag headers never reach a slot click.
+        assert!(ClickType::Clone.button_allowed(0));
+        assert!(ClickType::Clone.button_allowed(5));
+        assert!(!ClickType::QuickCraft.button_allowed(0));
+    }
+
+    #[test]
+    fn swap_source_slot_maps_hotbar_and_offhand() {
+        assert_eq!(swap_source_slot(0), Some(36));
+        assert_eq!(swap_source_slot(8), Some(44));
+        assert_eq!(swap_source_slot(40), Some(45));
+        assert_eq!(swap_source_slot(9), None);
+        assert_eq!(swap_source_slot(39), None);
+    }
+
+    #[test]
+    fn move_item_stack_to_reverse_scan_fills_the_hotbar_first() {
+        let mut map = HashMap::new();
+        let mut source = stack(1, 5);
+        assert!(move_item_stack_to(
+            &mut map,
+            &mut source,
+            LIVE_PLAYER_SLOTS,
+            true
+        ));
+        // Reversed: the highest key wins the first empty slot, which is hotbar
+        // index 8 — vanilla's `moveItemStackTo(3, 39, true)` on a three-slot menu.
+        assert_eq!(map.get(&44), Some(&stack(1, 5)));
+        assert_eq!(source.1, 0);
+        assert!(!map.contains_key(&45), "the offhand is outside every range");
+        assert!(!map.contains_key(&9));
+    }
+
+    #[test]
+    fn move_item_stack_to_forward_scan_starts_at_the_low_end() {
+        let mut map = HashMap::new();
+        let mut source = stack(1, 3);
+        assert!(move_item_stack_to(
+            &mut map,
+            &mut source,
+            LIVE_MAIN_SLOTS,
+            false
+        ));
+        assert_eq!(map.get(&9), Some(&stack(1, 3)));
+        assert_eq!(source.1, 0);
+    }
+
+    #[test]
+    fn move_item_stack_to_merges_before_using_an_empty_slot() {
+        let mut map = HashMap::new();
+        map.insert(10, stack(1, 32));
+        map.insert(11, stack(2, 5));
+        let mut source = stack(1, 64);
+        assert!(move_item_stack_to(
+            &mut map,
+            &mut source,
+            LIVE_MAIN_SLOTS,
+            true
+        ));
+        // The merge pass tops up the matching stack and skips the foreign item;
+        // only the remainder takes the first empty slot of the scan.
+        assert_eq!(map.get(&10), Some(&stack(1, 64)));
+        assert_eq!(source.1, 0);
+        assert_eq!(map.get(&35), Some(&stack(1, 32)));
+        assert_eq!(map.get(&11), Some(&stack(2, 5)));
+    }
+
+    #[test]
+    fn move_item_stack_to_reports_no_move_when_the_range_is_full() {
+        let mut map = HashMap::new();
+        for key in LIVE_MAIN_SLOTS {
+            map.insert(key, stack(9, 64));
+        }
+        let mut source = stack(1, 5);
+        assert!(!move_item_stack_to(
+            &mut map,
+            &mut source,
+            LIVE_MAIN_SLOTS,
+            false
+        ));
+        assert_eq!(source.1, 5, "a refused transfer keeps the whole stack");
+    }
+
+    #[test]
+    fn live_slot_click_throw_takes_one_or_all() {
+        let mut inventory: HashMap<i16, Stack> = HashMap::new();
+        let mut cursor = Stack::default();
+        let thrown = RefCell::new(Vec::new());
+        let mut drop_item = |stack: Stack| thrown.borrow_mut().push(stack);
+        let mut target = stack(4, 5);
+        assert!(live_slot_click(
+            &mut target,
+            &mut cursor,
+            &mut inventory,
+            ClickType::Throw,
+            0,
+            64,
+            false,
+            0,
+            &mut drop_item,
+        ));
+        assert_eq!(target.1, 4);
+        assert_eq!(*thrown.borrow(), vec![stack(4, 1)]);
+        assert!(live_slot_click(
+            &mut target,
+            &mut cursor,
+            &mut inventory,
+            ClickType::Throw,
+            1,
+            64,
+            false,
+            0,
+            &mut drop_item,
+        ));
+        assert_eq!(target.1, 0);
+        assert_eq!(thrown.borrow()[1], stack(4, 4));
+        // A carried stack blocks the throw entirely.
+        let mut carried = stack(7, 2);
+        let mut reserved = stack(4, 5);
+        assert!(!live_slot_click(
+            &mut reserved,
+            &mut carried,
+            &mut inventory,
+            ClickType::Throw,
+            0,
+            64,
+            false,
+            0,
+            &mut drop_item,
+        ));
+        assert_eq!(reserved.1, 5);
+        assert_eq!(carried.1, 2);
+        assert_eq!(thrown.borrow().len(), 2);
+    }
+
+    #[test]
+    fn live_slot_click_clone_needs_creative_and_an_empty_cursor() {
+        let mut inventory: HashMap<i16, Stack> = HashMap::new();
+        let mut cursor = Stack::default();
+        let dropped = RefCell::new(Vec::new());
+        let mut drop_item = |stack: Stack| dropped.borrow_mut().push(stack);
+        let mut target = stack(2, 7);
+        assert!(!live_slot_click(
+            &mut target,
+            &mut cursor,
+            &mut inventory,
+            ClickType::Clone,
+            0,
+            64,
+            false,
+            0,
+            &mut drop_item,
+        ));
+        assert_eq!(cursor.1, 0);
+        assert!(live_slot_click(
+            &mut target,
+            &mut cursor,
+            &mut inventory,
+            ClickType::Clone,
+            1,
+            64,
+            true,
+            0,
+            &mut drop_item,
+        ));
+        assert_eq!(cursor, stack(2, 64));
+        assert_eq!(target.1, 7, "a clone copies, it does not take");
+        assert!(dropped.borrow().is_empty());
+        // A carried stack blocks the clone.
+        assert!(!live_slot_click(
+            &mut target,
+            &mut cursor,
+            &mut inventory,
+            ClickType::Clone,
+            0,
+            64,
+            true,
+            0,
+            &mut drop_item,
+        ));
+    }
+
+    #[test]
+    fn live_slot_click_swap_moves_the_hotbar_stack_both_ways() {
+        let mut inventory: HashMap<i16, Stack> = HashMap::new();
+        inventory.insert(37, stack(3, 12));
+        let mut cursor = Stack::default();
+        let dropped = RefCell::new(Vec::new());
+        let mut drop_item = |stack: Stack| dropped.borrow_mut().push(stack);
+        // Into an empty slot capped at one (a beacon payment slot): one lands and
+        // the eleven left stay in the hotbar.
+        let mut target = Stack::default();
+        assert!(live_slot_click(
+            &mut target,
+            &mut cursor,
+            &mut inventory,
+            ClickType::Swap,
+            1,
+            1,
+            false,
+            0,
+            &mut drop_item,
+        ));
+        assert_eq!(target, stack(3, 1));
+        assert_eq!(inventory.get(&37), Some(&stack(3, 11)));
+        // Back out through a hotbar slot that is still empty.
+        assert!(live_slot_click(
+            &mut target,
+            &mut cursor,
+            &mut inventory,
+            ClickType::Swap,
+            0,
+            1,
+            false,
+            0,
+            &mut drop_item,
+        ));
+        assert_eq!(target.1, 0);
+        assert_eq!(inventory.get(&36), Some(&stack(3, 1)));
+        assert!(dropped.borrow().is_empty());
+        // A refused slot leaves both sides alone.
+        let mut payment = Stack::default();
+        inventory.insert(38, stack(8, 1));
+        assert!(!live_slot_click(
+            &mut payment,
+            &mut cursor,
+            &mut inventory,
+            ClickType::Swap,
+            2,
+            0,
+            false,
+            0,
+            &mut drop_item,
+        ));
+        assert_eq!(payment.1, 0);
+        assert_eq!(inventory.get(&38), Some(&stack(8, 1)));
+        assert!(dropped.borrow().is_empty());
+    }
+
+    #[test]
+    fn live_slot_click_swap_exchanges_two_occupied_slots() {
+        let mut inventory: HashMap<i16, Stack> = HashMap::new();
+        inventory.insert(38, stack(5, 4));
+        let mut cursor = Stack::default();
+        let dropped = RefCell::new(Vec::new());
+        let mut drop_item = |stack: Stack| dropped.borrow_mut().push(stack);
+        let mut target = stack(3, 2);
+        assert!(live_slot_click(
+            &mut target,
+            &mut cursor,
+            &mut inventory,
+            ClickType::Swap,
+            2,
+            64,
+            false,
+            0,
+            &mut drop_item,
+        ));
+        assert_eq!(target, stack(5, 4));
+        assert_eq!(inventory.get(&38), Some(&stack(3, 2)));
+        assert!(dropped.borrow().is_empty());
+    }
+
+    #[test]
+    fn live_slot_click_swap_drops_the_displaced_stack_when_full() {
+        // A full inventory cannot take the displaced stack, so vanilla's
+        // `Inventory.add` failure turns into `Player.drop`.
+        let mut inventory: HashMap<i16, Stack> = HashMap::new();
+        for key in LIVE_PLAYER_SLOTS {
+            inventory.insert(key, stack(99, 64));
+        }
+        inventory.insert(45, stack(99, 64));
+        inventory.insert(39, stack(5, 20));
+        let mut cursor = Stack::default();
+        let dropped = RefCell::new(Vec::new());
+        let mut drop_item = |stack: Stack| dropped.borrow_mut().push(stack);
+        let mut target = stack(3, 2);
+        assert!(live_slot_click(
+            &mut target,
+            &mut cursor,
+            &mut inventory,
+            ClickType::Swap,
+            3,
+            1,
+            false,
+            0,
+            &mut drop_item,
+        ));
+        assert_eq!(target, stack(5, 1));
+        assert_eq!(inventory.get(&39), Some(&stack(5, 19)));
+        assert_eq!(*dropped.borrow(), vec![stack(3, 2)]);
+    }
+
+    #[test]
+    fn pickup_all_gathers_matching_stacks_and_skips_foreign_ones() {
+        let mut inventory: HashMap<i16, Stack> = HashMap::new();
+        inventory.insert(20, stack(6, 3));
+        inventory.insert(21, stack(9, 7));
+        inventory.insert(40, stack(6, 4));
+        let mut cursor = stack(6, 10);
+        let mut menu: Vec<Stack> = vec![stack(6, 2)];
+        let mut views: Vec<&mut Stack> = menu.iter_mut().collect();
+        assert!(pickup_all_into_cursor(
+            &mut views,
+            &mut inventory,
+            &mut cursor,
+            0
+        ));
+        // 10 carried + 2 menu + 3 at key 20 + 4 at key 40.
+        assert_eq!(cursor, stack(6, 19));
+        assert_eq!(menu[0].1, 0);
+        assert_eq!(inventory.get(&20).map(|st| st.1), Some(0));
+        assert_eq!(inventory.get(&40).map(|st| st.1), Some(0));
+        assert_eq!(inventory.get(&21), Some(&stack(9, 7)));
+    }
+
+    #[test]
+    fn pickup_all_walks_backwards_on_the_secondary_button() {
+        let mut inventory: HashMap<i16, Stack> = HashMap::new();
+        inventory.insert(20, stack(6, 3));
+        inventory.insert(40, stack(6, 4));
+        let mut cursor = stack(6, 50);
+        let mut menu: Vec<Stack> = vec![stack(6, 2)];
+        let mut views: Vec<&mut Stack> = menu.iter_mut().collect();
+        assert!(pickup_all_into_cursor(
+            &mut views,
+            &mut inventory,
+            &mut cursor,
+            1
+        ));
+        // Backwards: the high player key drains first, the menu slot last.
+        assert_eq!(cursor.1, 59);
+        assert_eq!(inventory.get(&40).map(|st| st.1), Some(0));
+        assert_eq!(inventory.get(&20).map(|st| st.1), Some(0));
+        assert_eq!(menu[0].1, 0);
     }
 }
