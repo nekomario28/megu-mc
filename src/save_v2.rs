@@ -10039,7 +10039,7 @@ fn reload_unticketed_chunk_overlay(
     flush_dir: Option<&std::path::Path>,
 ) -> Result<bool, String> {
     match flush_dir {
-        Some(dir) => reload_single_chunk_from_anvil_dir(dir, dim, cx, cz),
+        Some(dir) => anvil_chunk_reload_testsupport::reload_single_chunk_from_anvil_dir(dir, dim, cx, cz),
         None => Ok(rehydrate_evicted_chunk(dim, cx, cz)),
     }
 }
@@ -10164,7 +10164,7 @@ mod p8b4_issue105_tests {
         // Re-hydrate from the flushed Anvil dir: every edited block returns
         // byte-for-byte and the chest gets its slots back.
         assert!(
-            reload_single_chunk_from_anvil_dir(&dir, DimId::Overworld, 50, 50).unwrap()
+            anvil_chunk_reload_testsupport::reload_single_chunk_from_anvil_dir(&dir, DimId::Overworld, 50, 50).unwrap()
         );
         for ((x, y, z), st) in &edits {
             assert_eq!(
