@@ -2521,6 +2521,12 @@ pub struct LiveSession {
     /// (sneak edge prevention runs inside `step_player_physics`).
     physics_state: PlayerPhysicsState,
     physics_accumulator: f32,
+    /// Latched `START_FALL_FLYING` request from [`Self::try_start_elytra`],
+    /// consumed by the next 20 Hz step. Vanilla
+    /// `Player.tryToStartFallFlying` sets the local shared flag (7) before the
+    /// packet leaves, so the glide is predicted here instead of waiting for
+    /// the server's entity data to come back.
+    start_elytra_requested: bool,
     prev_pose: Option<PlayerPose>,
     prev_eye_height: f32,
     prev_walk_bob_phase: f32,
@@ -3866,6 +3872,7 @@ impl LiveSession {
             sneaking: false,
             physics_state: PlayerPhysicsState::default(),
             physics_accumulator: 0.0,
+            start_elytra_requested: false,
             prev_pose: None,
             prev_eye_height: 1.62,
             prev_walk_bob_phase: 0.0,
@@ -5892,8 +5899,9 @@ impl LiveSession {
 
     /// Advance one frame of server-authoritative survival movement with the
     /// canonical 20 Hz physics step. This is the stable API the window/input
-    /// lane drives; creative flight and offline camera motion remain available
-    /// through the existing lower-level methods.
+    /// lane drives; creative flight rides the same step through
+    /// [`Self::player_abilities`], and offline camera motion stays available
+    /// through [`Self::send_movement`].
     pub fn step_live_survival_movement(
         &mut self,
         dt_secs: f32,
@@ -5935,48 +5943,30 @@ impl LiveSession {
         // Minecraft physics uses positive values for left.
         let minecraft_strafe = -strafe;
         const STEP: f32 = 0.05;
+        // `Player.getFlyingSpeed()` is `Abilities.getFlyingSpeed()` (0.05,
+        // doubled while sprinting) fed into the ordinary friction branch, and
+        // `Player.travel` re-damps the vertical to the pre-tick value times
+        // 0.6. The kernel's creative-fly branch already owns those two drags
+        // (0.91 horizontal, 0.6 vertical) but its impulse is 0.1/0.2, so the
+        // horizontal input is halved to reach vanilla's 0.05/0.1. Its vertical
+        // ±0.15 is already `flyingSpeed * 3.0`, the impulse
+        // `LocalPlayer.aiStep` applies while ascending/descending; the kernel
+        // assigns it instead of accumulating it, so a held jump holds 0.09
+        // blocks/tick where vanilla converges on 0.225. Collision, drag and
+        // the horizontal speed this lane owns are exact.
         let dt = dt_secs.min(4.0 * STEP);
         let base = self.pose?;
         self.physics_accumulator = (self.physics_accumulator + dt).min(4.0 * STEP);
-        if self.player_abilities.flying() {
-            let yaw_rad = f64::from(yaw.to_radians());
-            let speed = if sprint { 10.92 } else { 7.0 } * f64::from(dt);
-            let f = f64::from(forward.clamp(-1.0, 1.0));
-            let s = f64::from(minecraft_strafe.clamp(-1.0, 1.0));
-            let mut feet = base.feet;
-            feet[0] += -yaw_rad.sin() * f * speed + yaw_rad.cos() * s * speed;
-            feet[2] += yaw_rad.cos() * f * speed + yaw_rad.sin() * s * speed;
-            feet[1] += f64::from(jump as i8 - sneak as i8) * speed;
-            self.physics_state.pos = feet;
-            self.physics_state.vel = [0.0; 3];
-            self.physics_state.is_creative_flying = true;
-            self.physics_state.on_ground = false;
-            self.physics_state.in_water = false;
-            self.physics_state.in_lava = false;
-            let pose = PlayerPose { feet, yaw, pitch };
-            let movement = PlayerMovement {
-                pose,
-                strafe,
-                forward,
-                jump,
-                sneak,
-            };
-            self.eye_height = 1.62;
-            self.apply_local_movement(movement);
-            self.snapshot_physics_pose();
-            if self.physics_accumulator >= STEP {
-                self.physics_accumulator %= STEP;
-                self.queue_movement(movement);
-            }
-            return Some(LocalPhysicsOutput {
-                pose,
-                eye_height: self.eye_height,
-                walk_bob: (0.0, 0.0),
-                on_ground: false,
-                submerged: false,
-            });
-        }
-        self.physics_state.is_creative_flying = false;
+        // `Player.travel` runs its flying branch on `abilities.flying` while
+        // `!this.isPassenger()`: a ridden player is moved by the vehicle, so
+        // riding never turns the local player into a flyer.
+        let creative_flying = self.player_abilities.flying() && self.riding_vehicle.is_none();
+        self.physics_state.is_creative_flying = creative_flying;
+        let (physics_forward, physics_strafe) = if creative_flying {
+            creative_fly_input(forward, minecraft_strafe)
+        } else {
+            (forward, minecraft_strafe)
+        };
         self.sneaking = sneak;
         while self.physics_accumulator >= STEP {
             self.physics_accumulator -= STEP;
@@ -5986,7 +5976,13 @@ impl LiveSession {
             let previous_fall_velocity_y = self.physics_state.vel[1] as f32;
             let old = self.pose.unwrap_or(base);
             if let Some(pose) = self.predict_movement(
-                minecraft_strafe, forward, jump, sneak, sprint, yaw, pitch,
+                physics_strafe,
+                physics_forward,
+                jump,
+                sneak,
+                sprint,
+                yaw,
+                pitch,
             ) {
                 let dx = pose.feet[0] - old.feet[0];
                 let dz = pose.feet[2] - old.feet[2];
@@ -6006,7 +6002,11 @@ impl LiveSession {
                     });
                 }
                 self.was_submerged = wet;
-                if !was_ground && self.physics_state.on_ground {
+                // `Player.travel` calls `resetFallDistance()` on every flying
+                // tick, so touching down mid-flight is not a landing: vanilla
+                // never reaches `checkFallDamage` with a non-zero distance
+                // there, and the footing/landing effects stay silent.
+                if !was_ground && self.physics_state.on_ground && !creative_flying {
                     let speed = (-self.fall_velocity_y).max(0.0);
                     let under = [
                         pose.feet[0].floor() as i32,
@@ -6032,8 +6032,12 @@ impl LiveSession {
                     }
                 }
                 self.was_on_ground = self.physics_state.on_ground;
-                self.eye_height = if self.physics_state.swimming || self.physics_state.elytra_flying
-                {
+                self.eye_height = if creative_flying {
+                    // `Player.updatePlayerPose` skips CROUCHING while
+                    // `abilities.flying`, so shift is a pure descent input and
+                    // the eye keeps the standing height.
+                    1.62
+                } else if self.physics_state.swimming || self.physics_state.elytra_flying {
                     0.4
                 } else if sneak {
                     1.27
@@ -6802,14 +6806,40 @@ impl LiveSession {
         });
     }
 
-    /// `START_FLYING_WITH_ELYTRA` — the vanilla mid-air jump press: sent
-    /// only while airborne, not already gliding, and with an elytra in
-    /// the chest armor slot (window-0 container slot 6).
+    /// `START_FLYING_WITH_ELYTRA` — the vanilla mid-air jump press, gated by
+    /// `LocalPlayer.aiStep`'s `!abilities.flying && !isPassenger() &&
+    /// !onClimbable()` and `Player.tryToStartFallFlying`'s `!onGround &&
+    /// !isFallFlying && !isInWater && !hasEffect(LEVITATION)`, plus the
+    /// elytra in the chest armor slot (window-0 container slot 6).
+    /// `tryToStartFallFlying` sets the local shared flag before the packet
+    /// leaves, so the deployment is predicted here and
+    /// [`Self::predict_movement`] consumes the request on the next 20 Hz step
+    /// instead of waiting for the server's entity data.
     pub fn try_start_elytra(&mut self) {
-        if !matches!(self.status, SessionStatus::Playing)
-            || self.death.is_dead()
-            || self.physics_state.on_ground
+        if !matches!(self.status, SessionStatus::Playing) || self.death.is_dead() {
+            return;
+        }
+        // Vanilla `MobEffects.LEVITATION` network id, from the same table the
+        // HUD effect row uses.
+        const LEVITATION_EFFECT_ID: i32 = 24;
+        let levitating = self
+            .player_entity_id
+            .and_then(|id| self.mob_effects.get(&id))
+            .is_some_and(|effects| effects.contains_key(&LEVITATION_EFFECT_ID));
+        let on_climbable = match self.pose {
+            Some(pose) => matches!(
+                surface_kind(&self.world, pose.feet.map(|axis| axis.floor() as i32)),
+                SurfaceKind::Ladder | SurfaceKind::Vine | SurfaceKind::Scaffolding
+            ),
+            None => false,
+        };
+        if self.physics_state.on_ground
+            || self.physics_state.in_water
             || self.physics_state.elytra_flying
+            || self.player_abilities.flying()
+            || self.riding_vehicle.is_some()
+            || levitating
+            || on_climbable
         {
             return;
         }
@@ -6821,6 +6851,7 @@ impl LiveSession {
                 crate::recipe_ingest::item_name_for_id(stack.item_id as u32).ends_with("elytra")
             });
         if wearing_elytra {
+            self.start_elytra_requested = true;
             self.player_command(8);
         }
     }
@@ -7633,6 +7664,10 @@ impl LiveSession {
                 ],
             )
         };
+        // One-shot deployment request from `try_start_elytra`; the kernel
+        // re-checks the airborne/not-wet gate, which is vanilla's
+        // `isFallFlying` = `!onGround() && shared flag 7`.
+        let start_elytra = std::mem::take(&mut self.start_elytra_requested);
         let state = PlayerPhysicsState {
             pos: base.feet,
             ultra_warm: self.world.dimension.name == "minecraft:the_nether",
@@ -7649,7 +7684,7 @@ impl LiveSession {
                 sprint,
                 yaw_deg: yaw,
                 pitch_deg: pitch,
-                ..PlayerInputState::default()
+                start_elytra,
             },
             surface,
             &shapes,
@@ -10169,10 +10204,18 @@ impl LiveSession {
                 }
             }
             PlayEvent::SetEntityData { eid, raw_entries } => {
+                // Only an entry this packet actually carries may reconcile the
+                // local prediction: `ClientboundSetEntityDataPacket` assigns by
+                // index, so an unrelated health/air update must not re-apply a
+                // stale shared-flags byte over a fresh `try_start_elytra`.
+                let mut shared_flags = None;
                 let meta = self.entity_metadata.entry(eid).or_default();
                 for (index, _ty, value) in parse_entity_metadata(&raw_entries) {
                     match (index, value) {
-                        (0, EntityMetaValue::Byte(flags)) => meta.flags = Some(flags),
+                        (0, EntityMetaValue::Byte(flags)) => {
+                            meta.flags = Some(flags);
+                            shared_flags = Some(flags);
+                        }
                         (1, EntityMetaValue::VarInt(air)) => meta.air = Some(air),
                         (2, EntityMetaValue::OptionalText(Some(name)))
                         | (2, EntityMetaValue::Text(name)) => {
@@ -10209,6 +10252,15 @@ impl LiveSession {
                         self.entity_metadata.get(&eid).and_then(|m| m.absorption)
                     {
                         self.hud.absorption = absorption.max(0.0);
+                    }
+                    // Shared flag 7 (0x80) is `Entity.setSharedFlag(7)`, the
+                    // authoritative half of `LivingEntity.isFallFlying()`:
+                    // the server's entity data confirms the local
+                    // `try_start_elytra` prediction or drops a deployment it
+                    // rejected. The `!onGround()` half is applied by the next
+                    // physics step, which clears the flag on ground contact.
+                    if let Some(flags) = shared_flags {
+                        self.physics_state.elytra_flying = flags & 0x80 != 0;
                     }
                 }
                 self.bump_hud_revision();
@@ -11007,13 +11059,16 @@ impl LiveSession {
                 // revoke `may_fly` (game-mode change) and force-drop
                 // `flying`, so fold the whole byte in and mirror the
                 // flying bit into the local physics prediction.
+                // `Abilities.flying` is the movement gate (`Player.travel`
+                // and `Player.getFlyingSpeed` read only that bit); `may_fly`
+                // only licenses the double-jump toggle in `toggle_flight`.
                 self.player_abilities = LivePlayerAbilities {
                     flags,
                     flying_speed,
                     walking_speed,
                 };
                 self.physics_state.is_creative_flying =
-                    self.player_abilities.may_fly() && self.player_abilities.flying();
+                    self.player_abilities.flying() && self.riding_vehicle.is_none();
             }
             PlayEvent::ResourcePackPush {
                 uuid, forced, url, ..
@@ -11489,6 +11544,10 @@ impl LiveSession {
         self.physics_state.eye_in_water = false;
         self.physics_state.swimming = false;
         self.physics_state.elytra_flying = false;
+        // `ClientPacketListener.handleRespawn` replaces the local player, so a
+        // glider request latched before death must not survive into the new
+        // life.
+        self.start_elytra_requested = false;
         self.was_on_ground = false;
         self.was_submerged = false;
         self.fall_velocity_y = 0.0;
@@ -14395,6 +14454,25 @@ fn preferred_harvest_tool(block_id: &str) -> Option<HarvestTool> {
     None
 }
 
+/// Rescale normalized flying input to vanilla's creative-flight acceleration.
+///
+/// `Player.getFlyingSpeed` returns `Abilities.getFlyingSpeed` (0.05, doubled
+/// while sprinting), while `step_player_physics`'s flying branch adds
+/// 0.1/0.2 through `Entity.getInputVector`. Both sides normalize first, so
+/// the direction is halved here rather than the raw axes: halving the raw
+/// axes would leave the kernel's `lengthSqr <= 1` branch unnormalized and make
+/// diagonal flight 41% faster than vanilla.
+fn creative_fly_input(forward: f32, strafe: f32) -> (f32, f32) {
+    const SCALE: f32 = 0.5;
+    let length_sq = forward * forward + strafe * strafe;
+    if length_sq <= 1.0 {
+        (forward * SCALE, strafe * SCALE)
+    } else {
+        let scale = SCALE / length_sq.sqrt();
+        (forward * scale, strafe * scale)
+    }
+}
+
 /// Resolve the vanilla `SurfaceKind` for the block at `pos`, consulting the
 /// version-pack registry name first and falling back to the built-in 1.21.1
 /// state-id table — the same two-tier rule `sim.rs` applies.
@@ -14605,18 +14683,140 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
+    /// Vanilla 1.21.1 `Player.travel` sends a flying tick through
+    /// `LivingEntity.travel`'s land branch: `Player.getFlyingSpeed` (0.05,
+    /// doubled while sprinting) is the horizontal acceleration, the drag is
+    /// 0.91, and the vertical is the `flyingSpeed * 3.0` impulse (±0.15)
+    /// re-damped to the pre-tick value times 0.6.
     #[test]
-    fn creative_flight_updates_every_frame_and_queues_at_twenty_hertz() {
-        let (_tx, incoming) = mpsc::sync_channel(1);
-        let (outgoing, rx) = mpsc::sync_channel(8);
-        let mut live = LiveSession::with_channels(incoming, outgoing);
+    fn creative_flight_runs_the_physics_tick_with_vanilla_fly_semantics() {
+        let (mut live, _tx, _rx) = session_with_commands();
         live.status = SessionStatus::Playing;
+        live.player_abilities.flags = 0x06; // flying + may_fly
+        let feet = [0.5, 64.0, 0.5];
+        // One 0.05 s frame is exactly one tick. `strafe` is window
+        // right-positive, which lands on +x at yaw 180.
         live.pose = Some(PlayerPose {
-            feet: [0.0, 64.0, 0.0],
+            feet,
+            yaw: 180.0,
+            pitch: 0.0,
+        });
+        live.step_local_player_physics(0.05, 0.0, 1.0, false, false, false, 180.0, 0.0)
+            .expect("flying tick");
+        assert!(live.physics_state.is_creative_flying);
+        assert!(
+            !live.physics_state.on_ground,
+            "flight must not report a ground contact"
+        );
+        let moved = live.pose.expect("pose").feet;
+        assert!(
+            (moved[0] - (feet[0] + 0.05)).abs() < 1e-6,
+            "0.05 blocks on the first flying tick, got {moved:?}"
+        );
+        assert!(
+            (live.physics_state.vel[0] - 0.0455).abs() < 1e-6,
+            "the impulse is dragged by 0.91, got {:?}",
+            live.physics_state.vel
+        );
+
+        // Sprinting doubles `Abilities.getFlyingSpeed`.
+        live.pose = Some(PlayerPose {
+            feet,
+            yaw: 180.0,
+            pitch: 0.0,
+        });
+        live.physics_state.vel = [0.0; 3];
+        live.step_local_player_physics(0.05, 0.0, 1.0, false, false, true, 180.0, 0.0)
+            .expect("sprinting flight tick");
+        let sprinted = live.pose.expect("pose").feet;
+        assert!(
+            (sprinted[0] - (feet[0] + 0.1)).abs() < 1e-6,
+            "sprint doubles the flying speed to 0.1, got {sprinted:?}"
+        );
+
+        // Jump ascends by the `flyingSpeed * 3.0` impulse and keeps 0.6 of it.
+        live.pose = Some(PlayerPose {
+            feet,
+            yaw: 180.0,
+            pitch: 0.0,
+        });
+        live.physics_state.vel = [0.0; 3];
+        live.step_local_player_physics(0.05, 0.0, 0.0, true, false, false, 180.0, 0.0)
+            .expect("ascending flight tick");
+        let ascended = live.pose.expect("pose").feet;
+        assert!(
+            (ascended[1] - (feet[1] + 0.15)).abs() < 1e-6,
+            "the ascent impulse is 0.15, got {ascended:?}"
+        );
+        assert!(
+            (live.physics_state.vel[1] - 0.09).abs() < 1e-6,
+            "the ascent carries 0.6 of the impulse, got {:?}",
+            live.physics_state.vel
+        );
+
+        // Shift descends, but `Player.updatePlayerPose` skips CROUCHING while
+        // flying, so the eye stays at the standing height.
+        live.pose = Some(PlayerPose {
+            feet,
+            yaw: 180.0,
+            pitch: 0.0,
+        });
+        live.physics_state.vel = [0.0; 3];
+        live.step_local_player_physics(0.05, 0.0, 0.0, false, true, false, 180.0, 0.0)
+            .expect("descending flight tick");
+        let descended = live.pose.expect("pose").feet;
+        assert!(
+            (descended[1] - (feet[1] - 0.15)).abs() < 1e-6,
+            "shift descends by 0.15, got {descended:?}"
+        );
+        assert!(
+            (live.eye_height - 1.62).abs() < 1e-6,
+            "flying keeps the standing eye height, got {}",
+            live.eye_height
+        );
+    }
+
+    /// The regression this guards: creative flight used to add its input
+    /// straight to the feet, so a descending player sank through the floor.
+    /// Vanilla flies through `Entity.move`, so the sweep stops on the block.
+    #[test]
+    fn creative_flight_collides_with_terrain_instead_of_teleporting() {
+        let mut live = live_flat_session();
+        live.status = SessionStatus::Playing;
+        live.player_abilities.flags = 0x06;
+        live.pose = Some(PlayerPose {
+            feet: [0.5, 20.0, 0.5],
             yaw: 0.0,
             pitch: 0.0,
         });
+        for _ in 0..80 {
+            live.step_local_player_physics(0.05, 0.0, 0.0, false, true, false, 0.0, 0.0)
+                .expect("descending flight tick");
+        }
+        let feet = live.pose.expect("pose").feet;
+        assert!(
+            (feet[1] - 16.0).abs() < 1e-6,
+            "flight must stop on the 0..16 floor, got {feet:?}"
+        );
+        assert!(
+            live.physics_state.on_ground,
+            "the floor must register as ground"
+        );
+    }
+
+    /// Flights that used to bypass the tick now share its 20 Hz packet cadence
+    /// and the tick-velocity drag: 2 s of forward flight is 40 ticks whose
+    /// displacement matches `0.05` acceleration into `0.91` drag.
+    #[test]
+    fn creative_flight_queues_at_twenty_hertz_and_accelerates_to_vanilla_speed() {
+        let (mut live, _tx, rx) = session_with_commands();
+        live.status = SessionStatus::Playing;
         live.player_abilities.flags = 0x06;
+        live.pose = Some(PlayerPose {
+            feet: [0.5, 64.0, 0.5],
+            yaw: 180.0,
+            pitch: 0.0,
+        });
         let mut packets = 0;
         let mut previous_x = 0.0;
         for _ in 0..125 {
@@ -14628,7 +14828,112 @@ mod tests {
             packets += rx.try_iter().count();
         }
         assert_eq!(packets, 40);
-        assert!((previous_x - 14.0).abs() < 1e-5);
+        // 40 ticks of `v = (v + 0.05) * 0.91`, each moving `v + 0.05`.
+        let (mut velocity, mut expected) = (0.0f64, 0.5f64);
+        for _ in 0..40 {
+            expected += velocity + 0.05;
+            velocity = (velocity + 0.05) * 0.91;
+        }
+        let travelled = live.pose.expect("pose").feet[0];
+        assert!(
+            (travelled - expected).abs() < 1e-6,
+            "vanilla flight travels {expected}, got {travelled}"
+        );
+    }
+
+    /// Vanilla `Player.tryToStartFallFlying` sets shared flag 7 locally, so the
+    /// glide starts before the server answers; the server's entity data stays
+    /// authoritative and reconciles the prediction.
+    #[test]
+    fn elytra_deploy_is_predicted_locally_and_reconciled_by_entity_data() {
+        let (mut live, _tx, rx) = session_with_commands();
+        live.status = SessionStatus::Playing;
+        live.player_entity_id = Some(11);
+        live.pose = Some(PlayerPose {
+            feet: [0.5, 70.0, 0.5],
+            yaw: 0.0,
+            pitch: 0.0,
+        });
+        assert_eq!(
+            crate::recipe_ingest::item_name_for_id(432),
+            "minecraft:elytra"
+        );
+        live.player_inventory.insert(
+            6,
+            ItemStackComponents {
+                count: 1,
+                item_id: 432,
+                added: Vec::new(),
+                removed: Vec::new(),
+            },
+        );
+
+        // Grounded: vanilla's `!onGround()` gate refuses the deployment.
+        live.physics_state.on_ground = true;
+        live.try_start_elytra();
+        assert!(!live.start_elytra_requested);
+        assert!(rx.try_recv().is_err());
+
+        // Riding and levitation are the other two vanilla gates.
+        live.physics_state.on_ground = false;
+        live.riding_vehicle = Some(21);
+        live.try_start_elytra();
+        assert!(!live.start_elytra_requested);
+        live.riding_vehicle = None;
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::UpdateMobEffect {
+            eid: 11,
+            effect_id: 24,
+            amplifier: 0,
+            duration: 200,
+            flags: 0,
+        }))
+        .unwrap();
+        live.try_start_elytra();
+        assert!(!live.start_elytra_requested);
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::RemoveMobEffect {
+            eid: 11,
+            effect_id: 24,
+        }))
+        .unwrap();
+
+        // Airborne: the command still leaves and the next tick deploys the
+        // glider locally.
+        live.try_start_elytra();
+        assert!(live.start_elytra_requested);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WorkerCommand::PlayerCommand { action: 8, .. })
+        ));
+        live.step_local_player_physics(0.05, 0.0, 0.0, false, false, false, 0.0, 0.0)
+            .expect("glide tick");
+        assert!(live.physics_state.elytra_flying);
+        assert!(!live.start_elytra_requested);
+
+        // An entry the packet does not carry must not re-apply a stale flags
+        // byte over the fresh prediction.
+        let mut health_only = vec![0x09, 0x03]; // index 9 float: living health
+        health_only.extend_from_slice(&20.0f32.to_be_bytes());
+        health_only.push(0xFF);
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::SetEntityData {
+            eid: 11,
+            raw_entries: health_only,
+        }))
+        .unwrap();
+        assert!(live.physics_state.elytra_flying);
+
+        // The server's shared flags win: 0x00 ends the glide, 0x80 confirms it.
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::SetEntityData {
+            eid: 11,
+            raw_entries: vec![0x00, 0x00, 0x00, 0xFF],
+        }))
+        .unwrap();
+        assert!(!live.physics_state.elytra_flying);
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::SetEntityData {
+            eid: 11,
+            raw_entries: vec![0x00, 0x00, 0x80, 0xFF],
+        }))
+        .unwrap();
+        assert!(live.physics_state.elytra_flying);
     }
 
     #[test]
