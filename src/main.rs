@@ -24167,8 +24167,8 @@ fn main() {
                 std::process::exit(2);
             });
         println!(
-            "exported {} chunk(s) into {} region file(s) (level.dat written: {})",
-            report.chunks_written, report.region_files, report.level_written
+            "exported {} chunk(s) into {} region file(s) (level.dat written: {}, playerdata written: {})",
+            report.chunks_written, report.region_files, report.level_written, report.players_written
         );
         return;
     }

@@ -1985,8 +1985,8 @@ struct AnvilExportReport {
     region_files: usize,
     chunks_written: usize,
     /// `playerdata/<uuid>.dat` records written for the live players. Diagnostic:
-    /// `--export-anvil`'s summary line predates the playerdata pass.
-    #[allow(dead_code)]
+    /// `--export-anvil`'s summary line reports how many live player records
+    /// reached `playerdata/`.
     players_written: usize,
 }
 
@@ -4742,40 +4742,6 @@ fn snapshot_pending_loot_records(
     }
 }
 
-/// A live brewing stand rebuilt from its vanilla `Items`/`BrewTime`/`Fuel`
-/// record: the menu keeps the raw stacks and the stand state is re-derived
-/// from them exactly the way `LiveBrewingStand::tick` derives it each pass.
-#[cfg(test)]
-fn live_brewing_stand_from_nbt(entity: &AnvilNbt, slots: &HashMap<i16, Stack>) -> LiveBrewingStand {
-    let mut menu_slots: [Stack; 5] = Default::default();
-    for (&slot, stack) in slots {
-        if let Ok(index) = usize::try_from(slot) {
-            if let Some(target) = menu_slots.get_mut(index) {
-                *target = stack.clone();
-            }
-        }
-    }
-    let ingredient = item_to_name(menu_slots[3].0)
-        .and_then(BrewingIngredient::from_item)
-        .filter(|_| menu_slots[3].1 > 0)
-        .map(|item| (item, menu_slots[3].1));
-    LiveBrewingStand {
-        stand: BrewingStand {
-            bottles: [
-                live_potion_stack(&menu_slots[0]),
-                live_potion_stack(&menu_slots[1]),
-                live_potion_stack(&menu_slots[2]),
-            ],
-            ingredient,
-            blaze_powder: menu_slots[4].1,
-            fuel: anvil_num(entity, "Fuel", 0).clamp(0, i64::from(u8::MAX)) as u8,
-            brew_time: anvil_num(entity, "BrewTime", 0).clamp(0, i64::from(u16::MAX)) as u16,
-            active_ingredient: None,
-        },
-        menu: BrewingMenu { slots: menu_slots },
-    }
-}
-
 /// Flush exactly one chunk's live state into `dir`'s vanilla region file: the
 /// overlay edits land on the generated base (`anvil_export_sections`) and the
 /// merged live block entities ride in `block_entities`, merged into the
@@ -4861,174 +4827,6 @@ fn flush_single_chunk_to_anvil_dir_outcome(
         hashes.insert(key, fresh_hash);
     }
     Ok(outcome)
-}
-
-/// Re-home one flushed chunk's `block_entities` into the live stores: `Items`
-/// records go to `chests()`/`furnaces()`/`live_brewing_stands()` by the
-/// record's container kind, sign text to `signs()`, an unspent `LootTable` back
-/// to `pending_block_loot()`, and store-owned kinds (beacon, decorated pot, …)
-/// to `live_block_entities()`. Every record also lands in
-/// `anvil_block_entities()`: what no live store owns is still re-exported
-/// verbatim, so a flush -> reload -> flush cycle loses no tag — the same
-/// treatment `apply_anvil_import` gives an imported chunk.
-#[cfg(test)]
-fn apply_chunk_block_entities(dim: DimId, entities: &[AnvilNbt]) {
-    for entity in entities {
-        let (Some(x), Some(y), Some(z)) = (
-            anvil_i32(entity, "x"),
-            anvil_i32(entity, "y"),
-            anvil_i32(entity, "z"),
-        ) else {
-            continue;
-        };
-        let key: DimBlockPos = (dim, x, y, z);
-        let id = anvil_str(entity, "id").unwrap_or_default();
-        anvil_lock(anvil_block_entities()).insert(key, entity.clone());
-        if id.ends_with(":sign") || id.ends_with(":hanging_sign") {
-            apply_chunk_sign(key, entity);
-        }
-        let _ = restore_live_block_entity(key, entity);
-        // A `LootTable` next to materialized `Items` was already rolled: the
-        // live container owns the cell, so only an Items-less record restores
-        // a pending roll.
-        if !apply_chunk_container(key, &id, entity) {
-            apply_chunk_loot(key, &id, entity);
-        }
-    }
-}
-
-/// Re-home one sign/hanging-sign record's front/back text and flags.
-#[cfg(test)]
-fn apply_chunk_sign(key: DimBlockPos, entity: &AnvilNbt) {
-    let (dim, x, y, z) = key;
-    // Captured before any store guard is taken, so the extras lock is never held
-    // beside the sign-text or meta locks.
-    anvil_remember_block_entity_extras(key, entity);
-    let mut sign_map = anvil_lock(signs());
-    let front = anvil_sign_lines(entity.get("front_text"));
-    if front.iter().any(|line| !line.is_empty()) {
-        sign_map.insert((dim, x, y, z, 1), front);
-    }
-    let back = anvil_sign_lines(entity.get("back_text"));
-    if back.iter().any(|line| !line.is_empty()) {
-        sign_map.insert((dim, x, y, z, 0), back);
-    }
-    drop(sign_map);
-    let side_meta = |side: Option<&AnvilNbt>| SignSideMeta {
-        color: side
-            .and_then(|s| anvil_str(s, "color"))
-            .unwrap_or_else(|| "black".to_string()),
-        has_glowing_text: side
-            .map(|s| anvil_num(s, "has_glowing_text", 0))
-            .unwrap_or(0)
-            != 0,
-    };
-    let meta = SignBlockMeta {
-        front: side_meta(entity.get("front_text")),
-        back: side_meta(entity.get("back_text")),
-        is_waxed: anvil_num(entity, "is_waxed", 0) != 0,
-    };
-    anvil_lock(sign_meta()).insert((dim, x, y, z), meta);
-}
-
-/// Hand one record's `Items` to the store its container kind owns; `false` when
-/// no store took them (an unknown kind or no parseable `Items`).
-#[cfg(test)]
-fn apply_chunk_container(key: DimBlockPos, id: &str, entity: &AnvilNbt) -> bool {
-    use crate::generation_payload::ContainerKind;
-    let Some(items) = entity.get("Items") else {
-        return false;
-    };
-    let Ok(slots) = items_nbt_to_stacks(items) else {
-        return false;
-    };
-    match ContainerKind::for_block(id) {
-        Some(ContainerKind::Furnace) => {
-            anvil_lock(furnaces()).insert(
-                key,
-                Furnace {
-                    input: slots.get(&0).cloned().unwrap_or_default(),
-                    fuel: slots.get(&1).cloned().unwrap_or_default(),
-                    output: slots.get(&2).cloned().unwrap_or_default(),
-                    burn_left: anvil_num(entity, "BurnTime", 0) as i32,
-                    progress: anvil_num(entity, "CookTime", 0) as i32,
-                    dirty: false,
-                    xp: 0.0,
-                    recipe_cache: CachedLookup::default(),
-                    fuel_cache: CachedLookup::default(),
-                },
-            );
-            wake_furnace_at(key.0, key.1, key.2, key.3);
-            true
-        }
-        Some(_) => {
-            anvil_lock(chests()).insert(ContainerKey::Block(key), slots);
-            true
-        }
-        None if id == "minecraft:brewing_stand" => {
-            anvil_lock(live_brewing_stands())
-                .insert(key, live_brewing_stand_from_nbt(entity, &slots));
-            true
-        }
-        None => false,
-    }
-}
-
-/// Restore one unspent `LootTable` for a position no live container owns.
-#[cfg(test)]
-fn apply_chunk_loot(key: DimBlockPos, id: &str, entity: &AnvilNbt) {
-    use crate::generation_payload::ContainerKind;
-    let Some(table) = anvil_str(entity, "LootTable") else {
-        return;
-    };
-    anvil_lock(pending_block_loot()).insert(
-        key,
-        PendingBlockLoot {
-            kind: ContainerKind::for_block(id).unwrap_or(ContainerKind::Chest),
-            loot_table: table,
-            loot_seed: anvil_i64(entity, "LootTableSeed"),
-        },
-    );
-}
-
-/// Re-hydrate one chunk from `dir`'s vanilla region file: the stored sections
-/// become the live overlay (generated terrain included, which is what a flush
-/// wrote) and the block entities return to the stores that own them via
-/// `apply_chunk_block_entities`. `Ok(false)` when the region file or the chunk
-/// record does not exist — a chunk that was never flushed is a miss, not an
-/// error.
-#[cfg(test)]
-fn reload_single_chunk_from_anvil_dir(
-    dir: &std::path::Path,
-    dim: DimId,
-    cx: i32,
-    cz: i32,
-) -> Result<bool, String> {
-    let Some(rel) = anvil_dim_region_dir(dim) else {
-        return Err(format!("dimension {dim:?} has no anvil region directory"));
-    };
-    let region_path =
-        dir.join(rel)
-            .join(format!("r.{}.{}.mca", cx.div_euclid(32), cz.div_euclid(32)));
-    if !region_path.is_file() {
-        return Ok(false);
-    }
-    let region = read_region_file(&region_path)?;
-    let Some(record) = region.chunks.get(&(cx, cz)) else {
-        return Ok(false);
-    };
-    let chunk = anvil_chunk_from_nbt(&record.nbt, (cx, cz))?;
-    anvil_remember_chunk(dim, &chunk, &record.nbt);
-    let edits = anvil_chunk_edits(&chunk, dim);
-    let mut w = world().write(&(dim, cx, cz));
-    if edits.is_empty() {
-        w.remove(&(dim, cx, cz));
-    } else {
-        w.insert((dim, cx, cz), edits);
-    }
-    drop(w);
-    apply_chunk_block_entities(dim, &chunk.block_entities);
-    Ok(true)
 }
 
 #[cfg(test)]
