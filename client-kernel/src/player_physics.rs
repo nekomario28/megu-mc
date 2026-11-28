@@ -28,16 +28,48 @@ const FRICTION_SPEED_COEFFICIENT: f32 = 0.21600002;
 // `LivingEntity.handleRelativeFrictionAndCalculateMovement`: the upward velocity a
 // climbable block grants on a collision, before the ground drag is applied.
 const CLIMBABLE_VELOCITY: f64 = 0.2;
-// `LocalPlayer.aiStep` adds `flyingSpeed * 3.0` to the vertical velocity of a
-// flying tick before `travel` runs. `Abilities.getFlyingSpeed` defaults to 0.05F
-// and the scale is the float constant 3.0, so the impulse is the widened
-// single-precision product.
-const FLY_VERTICAL_IMPULSE: f64 = (0.05f32 * 3.0) as f64;
+// `Abilities.getFlyingSpeed()` (`cmu.a()`) defaults to this float. Both the
+// `LocalPlayer.aiStep` ascent impulse and `Player.getFlyingSpeed()`'s
+// acceleration scale with it, so a caller that changes the ability speed (the
+// creative `/fly speed` command, a mod) moves the same way vanilla does.
+const DEFAULT_FLYING_SPEED: f32 = 0.05;
+// `LocalPlayer.aiStep`: `deltaMovement.add(0.0, i * flyingSpeed * 3.0F, 0.0)`
+// with `i` = +1 for jump, -1 for sneak, 0 for both or neither.
+const FLY_VERTICAL_IMPULSE_SCALE: f32 = 3.0;
+// `Player.getFlyingSpeed()`: sprinting doubles the abilities flying speed.
+const FLY_SPRINT_SCALE: f32 = 2.0;
 // `Player.travel` replaces the flying vertical velocity with the value the tick
 // started with times 0.6, after `super.travel` has moved the player.
 const FLY_VERTICAL_RETENTION: f64 = 0.6;
 // `LivingEntity.getFluidJumpThreshold` bounds.
 const EYE_HEIGHT_JUMP_THRESHOLD: f64 = 0.4;
+// `Attributes.SNEAKING_SPEED` (`buw.z`) default. `KeyboardInput.tick` multiplies
+// the raw impulses by it *before* `Entity.getInputVector` normalizes, so a
+// crouched diagonal keeps the full `0.3 * sqrt(2)` length.
+const SNEAKING_SPEED: f32 = 0.3;
+// `Player.travel`'s swim branch: the vertical velocity is blended towards the
+// look vector's y by 0.085 while diving steeply and 0.06 otherwise.
+const SWIM_DIVE_THRESHOLD: f64 = -0.2;
+const SWIM_DIVE_BLEND: f64 = 0.085;
+const SWIM_BLEND: f64 = 0.06;
+// `LivingEntity.travel`'s water branch: `getWaterSlowDown()`, the sprint
+// override, the depth-strider blend target and Dolphin's Grace's flat drag.
+const WATER_SLOW_DOWN: f32 = 0.8;
+const WATER_SPRINT_SLOW_DOWN: f32 = 0.9;
+const WATER_MOVEMENT_EFFICIENCY_SLOW_DOWN: f32 = 0.54600006;
+const DOLPHINS_GRACE_SLOW_DOWN: f32 = 0.96;
+// `getFluidFallingAdjustedMovement(double gravity, boolean falling, Vec3)`:
+// `y - gravity / 16`, with the `-0.003` terminal frame that keeps a sinking
+// entity hovering instead of accelerating without bound.
+const FLUID_FALLING_DIVISOR: f64 = 16.0;
+const FLUID_FALLING_PROBE: f64 = 0.005;
+const FLUID_FALLING_TERMINAL: f64 = 0.003;
+// Lava below the fluid-jump threshold sinks with `-gravity / 4` and no snap.
+const LAVA_GRAVITY_DIVISOR: f64 = 4.0;
+// The fluid branches' climb-out: a blocked horizontal move that clears `0.6`
+// blocks of headroom snaps the vertical velocity to `0.3`.
+const FLUID_FREE_PROBE: f64 = 0.6000000238418579;
+const FLUID_FREE_LIFT: f64 = 0.30000001192092896;
 
 // Minecraft 1.21.1's Mth.sin/cos index into a 65,536-entry float table.
 // Build the same table once so movement directions use the game's float angles.
@@ -140,6 +172,15 @@ pub struct PlayerPhysicsState {
     pub ultra_warm: bool,
     /// The Slow Falling effect is active; it caps downward gravity to 0.01.
     pub slow_falling: bool,
+    /// `Abilities.getFlyingSpeed()`: both the creative-flight acceleration and
+    /// the `LocalPlayer.aiStep` ascent impulse scale with it, so a caller may
+    /// supply the ability the player actually has instead of vanilla's default.
+    pub flying_speed: f32,
+    /// `Attributes.WATER_MOVEMENT_EFFICIENCY`: Depth Strider grants a third per
+    /// level, so `0.0` is the unenchanted behaviour.
+    pub water_movement_efficiency: f32,
+    /// The Dolphin's Grace effect is active; it overrides the water drag to 0.96.
+    pub dolphins_grace: bool,
 }
 
 impl Default for PlayerPhysicsState {
@@ -160,6 +201,9 @@ impl Default for PlayerPhysicsState {
             is_creative_flying: false,
             ultra_warm: false,
             slow_falling: false,
+            flying_speed: DEFAULT_FLYING_SPEED,
+            water_movement_efficiency: 0.0,
+            dolphins_grace: false,
         }
     }
 }
@@ -214,6 +258,91 @@ fn moved_aabb(bounds: Aabb, dx: f64, dz: f64) -> Aabb {
         min: [bounds.min[0] + dx, bounds.min[1], bounds.min[2] + dz],
         max: [bounds.max[0] + dx, bounds.max[1], bounds.max[2] + dz],
     }
+}
+
+/// `AABB.move(Vec3)`: the box displaced on all three axes.
+fn offset_aabb(bounds: Aabb, delta: [f64; 3]) -> Aabb {
+    Aabb {
+        min: std::array::from_fn(|axis| bounds.min[axis] + delta[axis]),
+        max: std::array::from_fn(|axis| bounds.max[axis] + delta[axis]),
+    }
+}
+
+/// `Level.noCollision(entity, box)`: no supplied shape intersects the box. This
+/// is the shape half of `Entity.isFree`, which is all the kernel owns.
+fn is_free(bounds: Aabb, shapes: &[Aabb]) -> bool {
+    !shapes.iter().any(|shape| {
+        (0..3).all(|i| bounds.min[i] + 1e-7 < shape.max[i] && bounds.max[i] - 1e-7 > shape.min[i])
+    })
+}
+
+/// `Entity.calculateViewVector(xRot, yRot)`: the unit look vector, built from the
+/// same 65,536-entry float table so the game's float angles are reproduced.
+fn look_vector(yaw: f32, pitch: f32) -> [f64; 3] {
+    let (sin_yaw, cos_yaw) = yaw_sin_cos(yaw);
+    let (sin_pitch, cos_pitch) = yaw_sin_cos(pitch);
+    [-sin_yaw * cos_pitch, -sin_pitch, cos_yaw * cos_pitch]
+}
+
+/// `LivingEntity.travel`'s water slow-down and `moveRelative` amount.
+///
+/// The depth-strider blend is the 1.21.1 `WATER_MOVEMENT_EFFICIENCY` attribute —
+/// a third per Depth Strider level — which halves while the entity is airborne
+/// and fades both the `0.8F` drag towards `0.54600006F` and the `0.02F` amount
+/// towards the movement speed. Dolphin's Grace overrides the drag afterwards.
+fn water_movement(state: &PlayerPhysicsState, sprinting: bool) -> (f32, f32) {
+    let mut drag = if sprinting {
+        WATER_SPRINT_SLOW_DOWN
+    } else {
+        WATER_SLOW_DOWN
+    };
+    let mut amount = AIR_MOVE_SPEED;
+    let mut efficiency = state.water_movement_efficiency;
+    if !state.on_ground {
+        efficiency *= 0.5;
+    }
+    if efficiency > 0.0 {
+        drag += (WATER_MOVEMENT_EFFICIENCY_SLOW_DOWN - drag) * efficiency;
+        amount += (BASE_MOVEMENT_SPEED - amount) * efficiency;
+    }
+    if state.dolphins_grace {
+        drag = DOLPHINS_GRACE_SLOW_DOWN;
+    }
+    (drag, amount)
+}
+
+/// 1.21.1 `LivingEntity.getFluidFallingAdjustedMovement(double, boolean, Vec3)`:
+/// no adjustment for zero gravity or a sprinting entity; otherwise
+/// `y - gravity / 16`, with the `-0.003` terminal frame.
+fn fluid_falling_adjusted(vel_y: f64, gravity: f64, falling: bool, sprinting: bool) -> f64 {
+    if gravity == 0.0 || sprinting {
+        return vel_y;
+    }
+    let adjusted = vel_y - gravity / FLUID_FALLING_DIVISOR;
+    if falling
+        && (vel_y - FLUID_FALLING_PROBE).abs() >= FLUID_FALLING_TERMINAL
+        && adjusted.abs() < FLUID_FALLING_TERMINAL
+    {
+        -FLUID_FALLING_TERMINAL
+    } else {
+        adjusted
+    }
+}
+
+/// How a branch's `Entity.move` result is turned back into the stored vertical
+/// velocity, because `LivingEntity.travel` rebuilds it differently per branch.
+#[derive(Clone, Copy, Debug)]
+enum VerticalPost {
+    /// `(delta.y - gravity) * 0.98F`: the walking and airborne branch.
+    Falls,
+    /// `delta.y * 0.8F`, then `getFluidFallingAdjustedMovement`.
+    Fluid,
+    /// `delta.y * 0.5F - gravity / 4`: lava deeper than the fluid-jump threshold.
+    LavaSinks,
+    /// `Player.travel`'s creative-flight `pre-move y * 0.6`.
+    FlyRetains,
+    /// The drag already scaled the displacement, so the stored value is the move.
+    AlreadyDragged,
 }
 
 // Entity.maybeBackOffFromEdge uses 0.05-block decrements while the displaced
@@ -313,18 +442,30 @@ pub fn step_player_physics(
         || ![input.forward, input.strafe, input.yaw_deg, input.pitch_deg]
             .into_iter()
             .all(f32::is_finite)
+        || ![state.flying_speed, state.water_movement_efficiency]
+            .into_iter()
+            .all(f32::is_finite)
+        || state.flying_speed < 0.0
     {
         return Err(Error::InvalidArgument);
     }
     let forward = input.forward.clamp(-1.0, 1.0);
     let strafe = input.strafe.clamp(-1.0, 1.0);
+    // `KeyboardInput.tick` multiplies the raw impulses by
+    // `Attributes.SNEAKING_SPEED` *before* `Entity.getInputVector` normalizes, so
+    // a crouched diagonal keeps its full `0.3 * sqrt(2)` length. Scaling the
+    // speed after normalization instead made every crouched diagonal 41.4 %
+    // slower than vanilla.
+    let (forward, strafe) = if input.sneak {
+        (forward * SNEAKING_SPEED, strafe * SNEAKING_SPEED)
+    } else {
+        (forward, strafe)
+    };
     let yaw = input.yaw_deg.rem_euclid(360.0);
     let pitch = input.pitch_deg.clamp(-90.0, 90.0);
     let fits = |pose: PlayerPoseKind| {
         let (min, max) = pose.dimensions().bounds(state.pos);
-        !shapes.iter().any(|shape| {
-            (0..3).all(|i| min[i] + 1e-7 < shape.max[i] && max[i] - 1e-7 > shape.min[i])
-        })
+        is_free(Aabb { min, max }, shapes)
     };
     let was_swimming = state.swimming;
     let was_flying = state.elytra_flying;
@@ -454,21 +595,81 @@ pub fn step_player_physics(
         state.vel[1] = -0.05;
     }
 
+    // `Player.travel`'s swim branch: a swimming player steers the vertical
+    // velocity towards the look vector's y, but only while the block above the
+    // feet holds fluid — looking up in open water keeps the last velocity so the
+    // player coasts out of the surface instead of stalling inside it.
+    if state.swimming {
+        let look_y = look_vector(yaw, pitch)[1];
+        let cell = |v: f64| i32::try_from(v.floor() as i64).ok();
+        let head_in_fluid = match (
+            cell(state.pos[0]),
+            cell(state.pos[1] + 1.0 - 0.1),
+            cell(state.pos[2]),
+        ) {
+            (Some(x), Some(y), Some(z)) => fluid_at(x, y, z)?.kind.is_some(),
+            _ => false,
+        };
+        if look_y <= 0.0 || input.jump || head_in_fluid {
+            // `d1` blends harder through a steep dive; both bounds are doubles.
+            let blend = if look_y < SWIM_DIVE_THRESHOLD {
+                SWIM_DIVE_BLEND
+            } else {
+                SWIM_BLEND
+            };
+            state.vel[1] += (look_y - state.vel[1]) * blend;
+        }
+    }
+
+    // `LivingEntity.travel` samples `deltaMovement.y <= 0` once, at branch
+    // entry, and both the Slow Falling cap and the fluid adjustment read it.
+    let falling = state.vel[1] <= 0.0;
+    let gravity = if state.slow_falling && falling {
+        GRAVITY.min(SLOW_FALLING_GRAVITY)
+    } else {
+        GRAVITY
+    };
     let mut delta = state.vel;
-    let (horizontal_drag, vertical_drag, fluid_gravity) = if state.is_creative_flying {
-        let fly_speed = if input.sprint { 0.2 } else { 0.1 };
-        let horizontal = relative_input(strafe, forward, fly_speed, yaw);
+    let (horizontal_drag, vertical_drag, vertical_post) = if state.is_creative_flying {
+        // `Player.getFlyingSpeed` is `Abilities.getFlyingSpeed` in the air,
+        // doubled while sprinting. `getFrictionInfluencedSpeed` keeps the walking
+        // acceleration while the flying player still touches the ground, where
+        // `travel` also drags by the block friction instead of the flat 0.91.
+        let friction = surface.friction();
+        let (amount, horizontal_drag) = if state.on_ground {
+            // On the ground `getFrictionInfluencedSpeed` still returns the walking
+            // acceleration, sprint modifier included, and `travel` drags by the
+            // block friction instead of the flat 0.91.
+            let mut speed = BASE_MOVEMENT_SPEED
+                * (FRICTION_SPEED_COEFFICIENT / (friction * friction * friction));
+            if input.sprint {
+                speed *= 1.3;
+            }
+            (
+                speed,
+                f64::from(friction) * GROUND_DRAG * surface.speed_factor(),
+            )
+        } else {
+            let sprint = if input.sprint { FLY_SPRINT_SCALE } else { 1.0 };
+            (state.flying_speed * sprint, GROUND_DRAG)
+        };
+        let horizontal = relative_input(strafe, forward, amount, yaw);
         delta[0] += horizontal[0];
         delta[2] += horizontal[2];
         // `LocalPlayer.aiStep` adds the ascent/descent impulse to the velocity the
         // tick starts with rather than replacing it, so a held jump accumulates
-        // towards 0.225 and a held sneak towards -0.225 instead of a flat 0.15.
+        // towards `3 * flyingSpeed / (1 - 0.6)` instead of a flat impulse.
+        let impulse = f64::from(state.flying_speed * FLY_VERTICAL_IMPULSE_SCALE);
         delta[1] += match (input.jump, input.sneak) {
-            (true, false) => FLY_VERTICAL_IMPULSE,
-            (false, true) => -FLY_VERTICAL_IMPULSE,
+            (true, false) => impulse,
+            (false, true) => -impulse,
             _ => 0.0,
         };
-        (0.91, FLY_VERTICAL_RETENTION, 0.0)
+        (
+            horizontal_drag,
+            FLY_VERTICAL_RETENTION,
+            VerticalPost::FlyRetains,
+        )
     } else if state.elytra_flying {
         // `Entity.limitFallDistance` runs before the glide math: a shallow
         // glide caps the stored fall distance at 1.0, while a steep dive
@@ -508,27 +709,32 @@ pub fn step_player_physics(
             delta[0] += (look_x / look_horiz_len * horizontal_velocity - delta[0]) * 0.1;
             delta[2] += (look_z / look_horiz_len * horizontal_velocity - delta[2]) * 0.1;
         }
-        (0.9900000095367432, 0.9800000190734863, 0.0)
+        // `LivingEntity.travel` multiplies the glide vector by (0.99, 0.98, 0.99)
+        // *before* `Entity.move`, so the sweep, the step-up probe and the stored
+        // velocity all see the dragged displacement; there is no second drag.
+        delta[0] *= f64::from(0.99f32);
+        delta[1] *= f64::from(0.98f32);
+        delta[2] *= f64::from(0.99f32);
+        (1.0, 1.0, VerticalPost::AlreadyDragged)
     } else if state.in_water || state.in_lava {
-        let amount = AIR_MOVE_SPEED;
+        let (amount, drag, vertical_drag, vertical_post) = if state.in_water {
+            let (drag, amount) = water_movement(&state, input.sprint);
+            (amount, drag, WATER_VERTICAL_DRAG, VerticalPost::Fluid)
+        } else if lava.max_height <= fluid_jump_threshold {
+            // Shallow lava reuses the water vertical drag and the fluid snap.
+            (
+                AIR_MOVE_SPEED,
+                0.5,
+                WATER_VERTICAL_DRAG,
+                VerticalPost::Fluid,
+            )
+        } else {
+            (AIR_MOVE_SPEED, 0.5, 0.5, VerticalPost::LavaSinks)
+        };
         let horizontal = relative_input(strafe, forward, amount, yaw);
         delta[0] += horizontal[0];
         delta[2] += horizontal[2];
-        if state.in_water {
-            (
-                if input.sprint { 0.9 } else { 0.8 },
-                WATER_VERTICAL_DRAG,
-                if input.sprint { 0.0 } else { GRAVITY / 16.0 },
-            )
-        } else if lava.max_height <= fluid_jump_threshold {
-            (
-                0.5,
-                WATER_VERTICAL_DRAG,
-                if input.sprint { 0.0 } else { GRAVITY / 16.0 },
-            )
-        } else {
-            (0.5, 0.5, GRAVITY / 4.0)
-        }
+        (f64::from(drag), vertical_drag, vertical_post)
     } else {
         // `LivingEntity.travel` separates two frictions that used to be conflated:
         // the raw block friction `f` feeds the acceleration, while `f * 0.91` is the
@@ -548,20 +754,10 @@ pub fn step_player_physics(
         if input.sprint {
             speed *= 1.3;
         }
-        if input.sneak {
-            speed *= 0.3;
-        }
         let horizontal = relative_input(strafe, forward, speed, yaw);
         delta[0] += horizontal[0];
         delta[2] += horizontal[2];
-        // Slow Falling only lightens the fall, so the cap is read from the velocity
-        // the tick started with, exactly like `deltaMovement.y <= 0` before travel.
-        let gravity = if state.slow_falling && state.vel[1] <= 0.0 {
-            GRAVITY.min(SLOW_FALLING_GRAVITY)
-        } else {
-            GRAVITY
-        };
-        (horizontal_drag, VERTICAL_DRAG, gravity)
+        (horizontal_drag, VERTICAL_DRAG, VerticalPost::Falls)
     };
     // `Player.travel` samples this before `super.travel`, so the flying branch's
     // 0.6 retention carries the pre-move value and ignores whatever the collision
@@ -581,17 +777,10 @@ pub fn step_player_physics(
         }
     }
 
-    let col = collide(
-        bounds,
-        delta,
-        was_grounded,
-        if state.elytra_flying {
-            0.0
-        } else {
-            STEP_HEIGHT
-        },
-        shapes,
-    )?;
+    // `Entity.collide` gates the step-up on `maxUpStep() > 0`, which is the
+    // player's `STEP_HEIGHT` attribute whether or not they are gliding, so an
+    // elytra flight steps up a slab like a walk does.
+    let col = collide(bounds, delta, was_grounded, STEP_HEIGHT, shapes)?;
     for axis in 0..3 {
         state.pos[axis] += col.delta[axis];
     }
@@ -631,15 +820,32 @@ pub fn step_player_physics(
     } else {
         delta[2] * horizontal_drag
     };
-    state.vel[1] = if state.is_creative_flying {
-        pre_move_vertical * vertical_drag
-    } else if state.elytra_flying {
-        delta[1] * vertical_drag
-    } else if state.in_water || state.in_lava {
-        delta[1] * vertical_drag - fluid_gravity
-    } else {
-        (delta[1] - fluid_gravity) * vertical_drag
+    state.vel[1] = match vertical_post {
+        VerticalPost::Falls => (delta[1] - gravity) * vertical_drag,
+        VerticalPost::Fluid => {
+            fluid_falling_adjusted(delta[1] * vertical_drag, gravity, falling, input.sprint)
+        }
+        VerticalPost::LavaSinks => delta[1] * vertical_drag - gravity / LAVA_GRAVITY_DIVISOR,
+        VerticalPost::FlyRetains => pre_move_vertical * vertical_drag,
+        VerticalPost::AlreadyDragged => delta[1],
     };
+    // `LivingEntity.travel`'s fluid branches: a blocked horizontal move that
+    // clears 0.6 blocks of headroom snaps the vertical velocity to 0.3 so the
+    // player climbs out of the water instead of sticking to the wall. A flying
+    // player's `Player.travel` override rewrites this value afterwards.
+    if (state.in_water || state.in_lava) && !state.is_creative_flying && col.horizontal_collision {
+        let probe = offset_aabb(
+            state.aabb(),
+            [
+                state.vel[0],
+                state.vel[1] + FLUID_FREE_PROBE - col.delta[1],
+                state.vel[2],
+            ],
+        );
+        if is_free(probe, shapes) {
+            state.vel[1] = FLUID_FREE_LIFT;
+        }
+    }
 
     let mut landed_fall_distance = 0.0;
     if state.on_ground && !was_grounded {
@@ -921,6 +1127,11 @@ mod creative_flight_tests {
         .expect("flying tick")
     }
 
+    /// `LocalPlayer.aiStep`'s ascent impulse for a given abilities flying speed.
+    fn impulse(flying_speed: f32) -> f64 {
+        f64::from(flying_speed * FLY_VERTICAL_IMPULSE_SCALE)
+    }
+
     /// `LocalPlayer.aiStep` adds `flyingSpeed * 3.0` (0.05 * 3 = 0.15) to the
     /// velocity the tick starts with, and `Player.travel` keeps 0.6 of that sum.
     /// The stored velocity therefore follows `v <- 0.6 * (v + 0.15)` and
@@ -935,10 +1146,10 @@ mod creative_flight_tests {
             let outcome = tick(state, true, false, &[]);
             let moved = outcome.state.pos[1] - start;
             assert!(
-                (moved - (carried + FLY_VERTICAL_IMPULSE)).abs() < 1e-9,
+                (moved - (carried + impulse(DEFAULT_FLYING_SPEED))).abs() < 1e-9,
                 "the tick moves the pre-retention value {carried} + impulse, got {moved}"
             );
-            carried = (carried + FLY_VERTICAL_IMPULSE) * FLY_VERTICAL_RETENTION;
+            carried = (carried + impulse(DEFAULT_FLYING_SPEED)) * FLY_VERTICAL_RETENTION;
             last_moved = moved;
             state = outcome.state;
             assert!((state.vel[1] - carried).abs() < 1e-9);
@@ -1006,12 +1217,109 @@ mod creative_flight_tests {
         let first = tick(state, true, false, &ceiling);
         state = first.state;
         assert!(state.pos[1] < 1e-6, "the ceiling blocks the ascent");
-        assert!((state.vel[1] - FLY_VERTICAL_IMPULSE * FLY_VERTICAL_RETENTION).abs() < 1e-12);
+        let expected = impulse(DEFAULT_FLYING_SPEED) * FLY_VERTICAL_RETENTION;
+        assert!((state.vel[1] - expected).abs() < 1e-12);
         assert!(!state.on_ground);
         let second = tick(state, true, false, &ceiling);
         assert!(second.state.pos[1] < 1e-6);
-        let expected = (FLY_VERTICAL_IMPULSE * FLY_VERTICAL_RETENTION + FLY_VERTICAL_IMPULSE)
+        let expected = (impulse(DEFAULT_FLYING_SPEED) * FLY_VERTICAL_RETENTION
+            + impulse(DEFAULT_FLYING_SPEED))
             * FLY_VERTICAL_RETENTION;
         assert!((second.state.vel[1] - expected).abs() < 1e-12);
+    }
+
+    /// `Player.getFlyingSpeed` doubles the *abilities* flying speed while
+    /// sprinting and `LocalPlayer.aiStep` scales the ascent impulse by the same
+    /// value, so a caller that hands in the ability the player really has moves
+    /// the way vanilla does. The previous hardcoded 0.1/0.2 acceleration and the
+    /// fixed 0.15 impulse ignored it entirely.
+    #[test]
+    fn abilities_flying_speed_scales_the_acceleration_and_the_impulse() {
+        let state = PlayerPhysicsState {
+            is_creative_flying: true,
+            flying_speed: 0.1,
+            ..Default::default()
+        };
+        let outcome = step_player_physics(
+            state,
+            PlayerInputState {
+                forward: 1.0,
+                jump: true,
+                ..Default::default()
+            },
+            SurfaceKind::Normal,
+            &[],
+            no_fluid,
+        )
+        .expect("flying tick");
+        // Yaw 0 faces +z; the air acceleration is `flying_speed`, then 0.91 drag.
+        assert!((outcome.state.vel[2] - f64::from(0.1f32) * 0.91).abs() < 1e-9);
+        // The ascent impulse is `flying_speed * 3.0`, retained at 0.6.
+        let impulse = f64::from(0.1f32 * FLY_VERTICAL_IMPULSE_SCALE);
+        assert!(
+            (outcome.state.vel[1] - impulse * FLY_VERTICAL_RETENTION).abs() < 1e-9,
+            "expected 0.6 * (0.1 * 3.0), got {}",
+            outcome.state.vel[1]
+        );
+        assert!((outcome.state.pos[1] - impulse).abs() < 1e-9);
+    }
+
+    /// Vanilla's air acceleration is the abilities flying speed (0.05), doubled
+    /// by sprint. The kernel used to add 0.1/0.2 — exactly twice vanilla.
+    #[test]
+    fn air_acceleration_is_the_abilities_speed_not_its_double() {
+        for (sprint, expected) in [(false, 0.05), (true, 0.1)] {
+            let outcome = step_player_physics(
+                flying(),
+                PlayerInputState {
+                    forward: 1.0,
+                    sprint,
+                    ..Default::default()
+                },
+                SurfaceKind::Normal,
+                &[],
+                no_fluid,
+            )
+            .expect("flying tick");
+            assert!(
+                (outcome.state.vel[2] - f64::from(expected as f32) * 0.91).abs() < 1e-9,
+                "sprint={sprint}: expected {expected} * 0.91, got {}",
+                outcome.state.vel[2]
+            );
+        }
+    }
+
+    /// `LivingEntity.getFrictionInfluencedSpeed` keeps the walking acceleration
+    /// while the flying player is still on the ground, and `travel` drags by the
+    /// block friction instead of the flat 0.91. Flying on the ground used to be
+    /// dragged by 0.91 like open air.
+    #[test]
+    fn flying_on_the_ground_drags_by_the_block_friction() {
+        let outcome = step_player_physics(
+            PlayerPhysicsState {
+                is_creative_flying: true,
+                on_ground: true,
+                ..Default::default()
+            },
+            PlayerInputState {
+                forward: 1.0,
+                ..Default::default()
+            },
+            SurfaceKind::Normal,
+            &[],
+            no_fluid,
+        )
+        .expect("flying tick");
+        // 0.6F friction cubes to the 0.21600002F numerator, so the walking
+        // acceleration stays 0.1 and only the drag changes: 0.6 * 0.91.
+        assert!(
+            (outcome.state.vel[2] - 0.1 * 0.6 * 0.91).abs() < 1e-6,
+            "expected the ground drag 0.6 * 0.91, got {}",
+            outcome.state.vel[2]
+        );
+        assert!(
+            (outcome.state.vel[2] - 0.1 * 0.91).abs() > 1e-3,
+            "the flat 0.91 air drag must not be used on the ground"
+        );
     }
 }

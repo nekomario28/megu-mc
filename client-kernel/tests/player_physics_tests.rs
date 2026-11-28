@@ -376,11 +376,19 @@ fn level_elytra_glide_matches_1211_lift_and_float_drag() {
     };
     let result = tick(state, PlayerInputState::default(), SurfaceKind::Normal, &[]);
     // LivingEntity.travel at zero pitch: -0.02 gravity, +0.002 sinking lift,
-    // +0.002 forward lift, then 10% horizontal look alignment.
-    assert!((result.state.pos[1] - 49.982).abs() < 1e-9);
-    assert!((result.state.pos[2] - 1.0018).abs() < 1e-9);
-    assert!((result.state.vel[1] + 0.018 * 0.9800000190734863).abs() < 1e-9);
-    assert!((result.state.vel[2] - 1.0018 * 0.9900000095367432).abs() < 1e-9);
+    // +0.002 forward lift, then 10% horizontal look alignment. The glide vector
+    // is multiplied by (0.99, 0.98, 0.99) *before* `Entity.move`, so the tick
+    // moves the dragged displacement and stores it unchanged.
+    let dragged_y = -0.018 * 0.9800000190734863;
+    let dragged_z = 1.0018 * 0.9900000095367432;
+    assert!((result.state.pos[1] - (50.0 + dragged_y)).abs() < 1e-9);
+    assert!((result.state.pos[2] - dragged_z).abs() < 1e-9);
+    assert!((result.state.vel[1] - dragged_y).abs() < 1e-9);
+    assert!((result.state.vel[2] - dragged_z).abs() < 1e-9);
+    // With no collision the stored velocity *is* the displacement; dragging
+    // after the move instead flew 1-2 % further each tick than it stored.
+    assert!((result.state.pos[1] - 50.0 - result.state.vel[1]).abs() < 1e-12);
+    assert!((result.state.pos[2] - result.state.vel[2]).abs() < 1e-12);
 }
 
 #[test]
@@ -771,4 +779,330 @@ fn lava_splits_shallow_and_deep_drag_at_the_fluid_jump_threshold() {
     assert!(deep.in_lava && shallow.in_lava);
     // Deep lava: `(0 - 0.08 / 4) * ...`; shallow: `(0 - 0.08 / 16)` under water drag.
     assert!(deep.vel[1] < shallow.vel[1], "{:?} {:?}", deep.vel, shallow.vel);
+}
+
+/// Water in exactly the listed block rows of every column. Horizontal
+/// neighbours agree, so `FlowingFluid.getFlow` is zero and the fluid current
+/// cannot move the player: only the travel branch under test changes the
+/// velocity.
+fn water_rows(rows: &'static [i32]) -> impl FnMut(i32, i32, i32) -> Result<FluidCell, Error> {
+    move |_, y, _| {
+        let wet = rows.contains(&y);
+        Ok(FluidCell {
+            kind: wet.then_some(FluidKind::Water),
+            amount: if wet { 8 } else { 0 },
+            ..FluidCell::default()
+        })
+    }
+}
+
+/// `Mth.sin` table value for 45 degrees: sin(45°) widened from the table's f32.
+const LOOK_45: f64 = 0.707_106_769_084_930_4;
+
+#[test]
+fn crouched_diagonal_is_not_1414x_slow() {
+    // `KeyboardInput.tick` multiplies the raw impulses by
+    // `Attributes.SNEAKING_SPEED` (0.3) *before* `Entity.getInputVector`
+    // normalizes, and a 0.3-length input stays under the `lengthSqr > 1` gate.
+    // Vanilla's crouched diagonal therefore keeps the same per-axis speed as a
+    // straight crouch and is 41.4 % longer. Scaling the speed after the
+    // normalization instead made every crouched diagonal 41.4 % slow.
+    let ground = floor();
+    let straight = tick(
+        grounded(),
+        PlayerInputState {
+            forward: 1.0,
+            sneak: true,
+            ..PlayerInputState::default()
+        },
+        SurfaceKind::Normal,
+        &ground,
+    )
+    .state;
+    let diagonal = tick(
+        grounded(),
+        PlayerInputState {
+            forward: 1.0,
+            strafe: 1.0,
+            sneak: true,
+            ..PlayerInputState::default()
+        },
+        SurfaceKind::Normal,
+        &ground,
+    )
+    .state;
+    // Yaw 0 faces +z, so the straight crouch is a pure z move and the diagonal
+    // repeats that z component and adds an equal x component.
+    assert!(
+        (diagonal.vel[2] - straight.vel[2]).abs() < 1e-12,
+        "diagonal z {} vs straight z {}",
+        diagonal.vel[2],
+        straight.vel[2]
+    );
+    assert!(
+        diagonal.vel[0] > 0.0,
+        "the diagonal needs a lateral component"
+    );
+    let ratio = diagonal.vel[0].hypot(diagonal.vel[2]) / straight.vel[2].abs();
+    assert!(
+        (ratio - 2.0f64.sqrt()).abs() < 1e-6,
+        "crouched diagonal should be sqrt(2) longer, got {ratio}"
+    );
+    // The normalize-after-scaling variant would land on 1.0 here.
+    assert!((ratio - 1.0).abs() > 0.3);
+}
+
+#[test]
+fn swim_vertical_control_needs_fluid_above_or_a_jump() {
+    // `Player.travel`'s swim branch steers only while the look vector points
+    // down, the jump key is held, or the block 0.9 above the feet holds fluid.
+    // Looking up out of open water has to keep the velocity so the player can
+    // break the surface.
+    let swim = |rows: &'static [i32], jump: bool| {
+        step_player_physics(
+            PlayerPhysicsState {
+                pos: [0.0, 0.5, 0.0],
+                swimming: true,
+                ..PlayerPhysicsState::default()
+            },
+            PlayerInputState {
+                jump,
+                pitch_deg: -45.0,
+                ..PlayerInputState::default()
+            },
+            SurfaceKind::Normal,
+            &[],
+            water_rows(rows),
+        )
+        .unwrap()
+        .state
+    };
+    // Only row 0 is wet, so the gate block (floor(0.5 + 0.9) = 1) is air while
+    // the feet still sit inside the source block's 8/9 height.
+    let gate_closed = swim(&[0], false);
+    assert!(
+        (gate_closed.vel[1] + 0.005).abs() < 1e-9,
+        "the swim blend must not fire without fluid above, got {}",
+        gate_closed.vel[1]
+    );
+    // Fluid at the gate block lets the same look pull the velocity up.
+    let gate_open = swim(&[0, 1], false);
+    let expected = LOOK_45 * 0.06 * 0.8 - 0.005;
+    assert!(
+        (gate_open.vel[1] - expected).abs() < 1e-7,
+        "expected {expected}, got {}",
+        gate_open.vel[1]
+    );
+    // Holding jump opens the gate even with air above the feet.
+    let jumping = swim(&[0], true);
+    assert!(
+        jumping.vel[1] > 0.02 && jumping.vel[1] > gate_closed.vel[1] + 0.02,
+        "jump should open the swim gate, got {}",
+        jumping.vel[1]
+    );
+}
+
+#[test]
+fn swim_dive_blends_harder_than_the_ascent() {
+    // `Player.travel`: `d1 = look.y < -0.2 ? 0.085 : 0.06`.
+    let step = |pitch| {
+        step_player_physics(
+            PlayerPhysicsState {
+                pos: [0.0, 0.95, 0.0],
+                swimming: true,
+                ..PlayerPhysicsState::default()
+            },
+            PlayerInputState {
+                pitch_deg: pitch,
+                ..PlayerInputState::default()
+            },
+            SurfaceKind::Normal,
+            &[],
+            water_rows(&[0, 1]),
+        )
+        .unwrap()
+        .state
+    };
+    // Positive pitch looks down, so `look.y` is negative and the dive blend is
+    // 0.085; looking up uses 0.06. Both then take the 0.8 water drag and the
+    // `gravity / 16` sink term.
+    let dive = step(45.0);
+    let rise = step(-45.0);
+    let expected_dive = (-LOOK_45 * 0.085) * 0.8 - 0.005;
+    let expected_rise = (LOOK_45 * 0.06) * 0.8 - 0.005;
+    assert!(
+        (dive.vel[1] - expected_dive).abs() < 1e-7,
+        "dive {}",
+        dive.vel[1]
+    );
+    assert!(
+        (rise.vel[1] - expected_rise).abs() < 1e-7,
+        "rise {}",
+        rise.vel[1]
+    );
+}
+
+#[test]
+fn depth_strider_and_dolphins_grace_blend_the_water_drag() {
+    // `Attributes.WATER_MOVEMENT_EFFICIENCY` (a third per Depth Strider level)
+    // fades both the 0.8 drag towards 0.54600006 and the 0.02 amount towards the
+    // movement speed, halved while airborne; Dolphin's Grace overrides the drag
+    // to 0.96. The kernel used to ignore both.
+    let run = |efficiency: f32, grace: bool| {
+        step_player_physics(
+            PlayerPhysicsState {
+                pos: [0.0, 0.95, 0.0],
+                water_movement_efficiency: efficiency,
+                dolphins_grace: grace,
+                ..PlayerPhysicsState::default()
+            },
+            PlayerInputState {
+                forward: 1.0,
+                ..PlayerInputState::default()
+            },
+            SurfaceKind::Normal,
+            &[],
+            water_rows(&[0, 1]),
+        )
+        .unwrap()
+        .state
+    };
+    let plain = run(0.0, false);
+    let enchanted = run(1.0, false);
+    let grace = run(1.0, true);
+    assert!((plain.vel[2] - 0.02 * 0.8).abs() < 1e-9);
+    // Airborne efficiency halves: 1.0 -> 0.5.
+    let amount = 0.02 + (0.1 - 0.02) * 0.5;
+    let drag = 0.8 + (0.54600006 - 0.8) * 0.5;
+    assert!(
+        (enchanted.vel[2] - amount * drag).abs() < 1e-6,
+        "expected {amount} * {drag}, got {}",
+        enchanted.vel[2]
+    );
+    assert!(
+        (grace.vel[2] - amount * 0.96).abs() < 1e-6,
+        "dolphins grace should drag 0.96, got {}",
+        grace.vel[2]
+    );
+    assert!(enchanted.vel[2] > plain.vel[2] * 2.0);
+}
+
+#[test]
+fn slow_falling_in_water_snaps_to_the_fluid_terminal_frame() {
+    // `getFluidFallingAdjustedMovement` snaps the sink rate to -0.003 when it
+    // lands within 0.003 of `gravity / 16`. Under Slow Falling the capped
+    // gravity is 0.01, so a stationary swimmer snaps instead of drifting by
+    // -0.000625.
+    let swim = |slow_falling: bool, sprint: bool| {
+        step_player_physics(
+            PlayerPhysicsState {
+                pos: [0.0, 0.95, 0.0],
+                slow_falling,
+                ..PlayerPhysicsState::default()
+            },
+            PlayerInputState {
+                sprint,
+                ..PlayerInputState::default()
+            },
+            SurfaceKind::Normal,
+            &[],
+            water_rows(&[0, 1]),
+        )
+        .unwrap()
+        .state
+    };
+    let snapped = swim(true, false);
+    assert!(
+        (snapped.vel[1] + 0.003).abs() < 1e-12,
+        "expected the -0.003 terminal frame, got {}",
+        snapped.vel[1]
+    );
+    // Without the effect the sink term is the 0.005 probe itself, outside the band.
+    let plain = swim(false, false);
+    assert!((plain.vel[1] + 0.005).abs() < 1e-12);
+    // Sprinting skips the whole adjustment.
+    let sprinting = swim(true, true);
+    assert_eq!(sprinting.vel[1], 0.0);
+}
+
+#[test]
+fn blocked_swim_with_clearance_climbs_out_at_three_tenths() {
+    // `LivingEntity.travel`'s fluid branches: after a blocked horizontal move,
+    // a box shifted 0.6 up that is collision free snaps the vertical velocity to
+    // 0.3 so the player climbs out of the water instead of sticking to the wall.
+    let wall = [bounds([0.4, 0.0, -2.0], [3.0, 2.0, 2.0])];
+    let swum = |shapes: &[Aabb]| {
+        step_player_physics(
+            PlayerPhysicsState {
+                pos: [0.0, 0.0, 0.0],
+                vel: [0.2, 0.0, 0.0],
+                ..PlayerPhysicsState::default()
+            },
+            PlayerInputState::default(),
+            SurfaceKind::Normal,
+            shapes,
+            water_rows(&[0, 1]),
+        )
+        .unwrap()
+    };
+    let open = swum(&wall);
+    assert!(open.collided_horizontal, "the wall must block the swim");
+    // The lift is the widened `0.3F` float, not the double 0.3.
+    assert!(
+        (open.state.vel[1] - f64::from(0.3f32)).abs() < 1e-12,
+        "expected the 0.3 climb-out, got {}",
+        open.state.vel[1]
+    );
+    // A ceiling inside the 0.6 probe leaves no clearance, so nothing snaps.
+    let mut capped = wall.to_vec();
+    capped.push(bounds([-3.0, 2.0, -3.0], [3.0, 3.0, 3.0]));
+    let blocked = swum(&capped);
+    assert!(blocked.collided_horizontal);
+    assert!(
+        (blocked.state.vel[1] + 0.005).abs() < 1e-12,
+        "no clearance means no climb-out, got {}",
+        blocked.state.vel[1]
+    );
+}
+
+#[test]
+fn gliding_steps_up_onto_a_slab() {
+    // `Entity.collide` gates the step-up on `maxUpStep() > 0` — the player's
+    // STEP_HEIGHT attribute — and has no fall-flying exemption, so a descending
+    // glide steps onto a slab like a walk does. The kernel passed a zero step
+    // height while gliding, which stopped elytra flight dead against any lip.
+    let mut shapes = floor();
+    shapes.push(bounds([1.0, 0.0, -1.0], [10.0, 0.5, 1.0]));
+    // One tick of glide reaches the slab lip while the descent is still blocked
+    // by the floor, so the state is gliding for the whole sweep: the step-up
+    // gate, not a cleared elytra flag, is what this pins.
+    let mut state = PlayerPhysicsState {
+        pos: [0.5, 0.0, 0.0],
+        vel: [0.3, -0.02, 0.0],
+        elytra_flying: true,
+        ..PlayerPhysicsState::default()
+    };
+    let mut stepped = false;
+    for _ in 0..20 {
+        let outcome = tick(
+            state,
+            PlayerInputState {
+                yaw_deg: -90.0,
+                ..PlayerInputState::default()
+            },
+            SurfaceKind::Normal,
+            &shapes,
+        );
+        stepped |= outcome.stepped_up;
+        state = outcome.state;
+        if state.pos[1] > 0.4 {
+            break;
+        }
+    }
+    assert!(stepped, "gliding never stepped up onto the slab");
+    assert!(
+        (state.pos[1] - 0.5).abs() < 1e-6,
+        "expected the slab top, got {}",
+        state.pos[1]
+    );
 }
