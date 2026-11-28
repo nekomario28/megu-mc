@@ -20,6 +20,7 @@ import tempfile
 from threading import Thread
 import time
 import unittest
+from unittest import mock
 import zipfile
 import tomllib
 
@@ -1205,6 +1206,218 @@ Path(os.environ['TEST_NATIVE_LOG']).write_text(json.dumps(sys.argv[1:]))
                               "--bootstrap-jar", str(oversized), check=False)
         self.assertNotEqual(too_big.returncode, 0)
         self.assertIn("32 KiB", too_big.stderr)
+
+
+# Independent copy of the native client's REQUIRED_RUNTIME_ASSETS: the exporter
+# must mirror it, not be the source of truth for it.
+RUNTIME_ASSETS_1211 = (
+    "block_states_1211.json",
+    "blocks_1211.json",
+    "block_predicates_1211.bin",
+    "block_state_facts_1211.bin",
+    "collision_shape_full_1211.bin",
+    "mineshaft_support_1211.bin",
+    "multiface_support_1211.bin",
+    "structure_state_transforms_1211.bin",
+    "template_solid_1211.bin",
+    "feature_order_1211.json",
+)
+PAYLOAD_PREFIX = ".minecraft/megu-runtime/megu-1.21.1-local"
+
+
+class PrismLocalRuntimeTest(unittest.TestCase):
+    """Select World -> Create&Play needs the native server beside the Prism client."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.temporary = tempfile.TemporaryDirectory(prefix="megu-prism-local-")
+        cls.addClassCleanup(cls.temporary.cleanup)
+        cls.root = Path(cls.temporary.name)
+        cls.native = cls.root / "fake native"
+        cls.native.write_text("#!/bin/sh\nexit 0\n")
+        cls.native.chmod(0o755)
+        cls.server = cls.root / "megu-server"
+        cls.server.write_text("#!/bin/sh\nexit 0\n")
+        cls.server.chmod(0o755)
+        cls.payload = cls.root / "payload"
+        (cls.payload / "assets").mkdir(parents=True)
+        (cls.payload / "config_packets.bin").write_bytes(b"CFG1")
+        for name in RUNTIME_ASSETS_1211:
+            (cls.payload / "assets" / name).write_bytes(b"payload:" + name.encode())
+        vanilla = cls.payload / "datapacks/vanilla"
+        (vanilla / "data/minecraft").mkdir(parents=True)
+        (vanilla / "pack.mcmeta").write_text('{"pack": {"pack_format": 48}}\n')
+        (vanilla / "data/minecraft/plains.json").write_text('{"biome": "plains"}\n')
+        cls.jar = cls.root / "stub-bootstrapper.jar"
+        cls.jar.write_bytes(b"stub")
+
+    def export(self, destination, *arguments, env=None, check=True):
+        # A developer shell must not silently satisfy the discovery paths.
+        environ = {key: value for key, value in os.environ.items()
+                   if key not in ("MEGU_SERVER_BIN", "MEGU_SERVER_HOME")}
+        environ.update(env or {})
+        return subprocess.run(
+            [sys.executable, str(TOOLS / "export_launcher_bundle.py"),
+             "--out-dir", str(destination), *arguments],
+            capture_output=True, text=True, check=check, env=environ, timeout=120)
+
+    def expected_payload_names(self):
+        return sorted([
+            f"{PAYLOAD_PREFIX}/config_packets.bin",
+            *(f"{PAYLOAD_PREFIX}/assets/{name}" for name in RUNTIME_ASSETS_1211),
+            f"{PAYLOAD_PREFIX}/datapacks/vanilla/pack.mcmeta",
+            f"{PAYLOAD_PREFIX}/datapacks/vanilla/data/minecraft/plains.json",
+        ])
+
+    def test_wrapper_mode_zip_bundles_server_beside_client(self):
+        output = self.root / "local wrapper"
+        arguments = ("--format", "prism", "--client-bin", str(self.native),
+                     "--server-bin", str(self.server), "--runtime-dir", str(self.payload),
+                     "--prism-zip")
+        result = self.export(output, *arguments)
+        self.assertNotIn("--local-runtime", result.stderr)
+        archive_path = output / "megu-prism-1.21.1.zip"
+        with zipfile.ZipFile(archive_path) as archive:
+            names = archive.namelist()
+            self.assertEqual(names, sorted(names))
+            self.assertEqual(names, sorted([
+                "bin/megu", "bin/megu-client", "instance.cfg", "megu-wrapper", "mmc-pack.json",
+                *self.expected_payload_names()]))
+            modes = {info.filename: info.external_attr >> 16 for info in archive.infolist()}
+            self.assertEqual(modes["bin/megu"], 0o100755)
+            self.assertEqual(modes["bin/megu-client"], 0o100755)
+            self.assertEqual(modes[f"{PAYLOAD_PREFIX}/config_packets.bin"], 0o100644)
+            self.assertEqual(archive.read("bin/megu"), self.server.read_bytes())
+            self.assertEqual(archive.read(f"{PAYLOAD_PREFIX}/assets/blocks_1211.json"),
+                             b"payload:blocks_1211.json")
+            self.assertEqual(archive.read(
+                f"{PAYLOAD_PREFIX}/datapacks/vanilla/data/minecraft/plains.json"),
+                b'{"biome": "plains"}\n')
+            for info in archive.infolist():
+                self.assertEqual(info.date_time, (1980, 1, 1, 0, 0, 0))
+        # Re-exporting into the same instance stays byte-identical.
+        first = archive_path.read_bytes()
+        self.export(output, *arguments)
+        self.assertEqual(archive_path.read_bytes(), first)
+
+    def test_bootstrap_mode_stages_server_in_game_bin(self):
+        output = self.root / "local bootstrap"
+        self.export(output, "--format", "prism", "--bootstrap-jar", str(self.jar),
+                    "--client-bin", str(self.native), "--server-bin", str(self.server),
+                    "--runtime-dir", str(self.payload), "--prism-zip")
+        with zipfile.ZipFile(output / "megu-prism-1.21.1.zip") as archive:
+            names = archive.namelist()
+        self.assertEqual(names, sorted(names))
+        self.assertIn(".minecraft/bin/megu-client", names)
+        self.assertIn(".minecraft/bin/megu", names)
+        self.assertFalse([name for name in names if name.startswith("bin/")])
+        self.assertEqual([name for name in names if name.startswith(PAYLOAD_PREFIX)],
+                         self.expected_payload_names())
+
+    def test_local_runtime_discovers_env_server_and_home(self):
+        output = self.root / "local env"
+        env = {"MEGU_SERVER_BIN": str(self.server), "MEGU_SERVER_HOME": str(self.payload)}
+        result = self.export(output, "--format", "prism", "--local-runtime", "--prism-zip",
+                             env=env)
+        self.assertIn(f"Prism native server: {output / 'bin/megu'}", result.stdout)
+        self.assertIn(f"Prism server runtime: {output / PAYLOAD_PREFIX}", result.stdout)
+        with zipfile.ZipFile(output / "megu-prism-1.21.1.zip") as archive:
+            names = archive.namelist()
+        self.assertIn("bin/megu", names)
+        self.assertEqual([name for name in names if name.startswith(PAYLOAD_PREFIX)],
+                         self.expected_payload_names())
+
+    def test_local_runtime_repo_discovery_order(self):
+        sys.path.insert(0, str(TOOLS))
+        try:
+            import export_launcher_bundle as exporter
+        finally:
+            sys.path.remove(str(TOOLS))
+        fake = self.root / "fake repo"
+        (fake / "target/release").mkdir(parents=True)
+        (fake / "target/debug").mkdir(parents=True)
+        release = fake / "target/release/megu"
+        release.write_bytes(self.server.read_bytes())
+        release.chmod(0o755)
+        debug = fake / "target/debug/megu"
+        debug.write_bytes(self.server.read_bytes())
+        debug.chmod(0o755)
+        with mock.patch.dict(os.environ):
+            for key in ("MEGU_SERVER_BIN", "MEGU_SERVER_HOME"):
+                os.environ.pop(key, None)
+            self.assertEqual(exporter.discover_server_bin(fake), release)
+            self.assertEqual(exporter.discover_server_bin(fake / "empty"), None)
+            # The repository root only counts once the payload is generated.
+            self.assertEqual(exporter.discover_runtime_dir(fake), None)
+            release.unlink()
+            self.assertEqual(exporter.discover_server_bin(fake), debug)
+            shutil.copytree(self.payload, fake, dirs_exist_ok=True)
+            self.assertEqual(exporter.discover_runtime_dir(fake), fake)
+            # An explicit environment override wins, even when it is unusable:
+            # verify_runtime_dir then names the missing pieces instead of the
+            # export silently falling back to another payload.
+            os.environ["MEGU_SERVER_HOME"] = str(fake / "absent")
+            self.assertEqual(exporter.discover_runtime_dir(fake), fake / "absent")
+            os.environ["MEGU_SERVER_BIN"] = str(fake / "absent-server")
+            self.assertEqual(exporter.discover_server_bin(fake), fake / "absent-server")
+
+    def test_client_only_export_reports_missing_server(self):
+        output = self.root / "client only"
+        result = self.export(output, "--format", "prism", "--client-bin", str(self.native),
+                             "--prism-zip")
+        self.assertIn("--local-runtime", result.stderr)
+        with zipfile.ZipFile(output / "megu-prism-1.21.1.zip") as archive:
+            names = archive.namelist()
+        self.assertIn("bin/megu-client", names)
+        self.assertNotIn("bin/megu", names)
+
+    def test_local_runtime_fails_closed(self):
+        incomplete = self.root / "incomplete payload"
+        (incomplete / "assets").mkdir(parents=True)
+        (incomplete / "datapacks").mkdir()
+        shutil.copyfile(self.payload / "config_packets.bin", incomplete / "config_packets.bin")
+        shutil.copyfile(self.payload / "assets/blocks_1211.json",
+                        incomplete / "assets/blocks_1211.json")
+        refused = self.export(self.root / "incomplete", "--format", "prism",
+                              "--runtime-dir", str(incomplete), check=False)
+        self.assertEqual(refused.returncode, 2, refused.stderr)
+        self.assertIn("assets/block_states_1211.json", refused.stderr)
+        self.assertIn("datapacks/vanilla/", refused.stderr)
+        self.assertFalse((self.root / "incomplete").exists())
+
+        plain = self.root / "plain-server"
+        plain.write_bytes(b"not executable")
+        not_exec = self.export(self.root / "plain", "--format", "prism",
+                               "--server-bin", str(plain), check=False)
+        self.assertEqual(not_exec.returncode, 2, not_exec.stderr)
+        self.assertIn("executable native server", not_exec.stderr)
+
+        wrong_format = self.export(self.root / "local mrpack", "--format", "mrpack",
+                                   "--local-runtime", check=False)
+        self.assertEqual(wrong_format.returncode, 2, wrong_format.stderr)
+        self.assertIn("require --format prism or all", wrong_format.stderr)
+
+        newer = self.export(self.root / "local 263", "--format", "prism",
+                            "--mc-version", "26.3", "--local-runtime", check=False)
+        self.assertEqual(newer.returncode, 2, newer.stderr)
+        self.assertIn("bundles the 1.21.1 runtime pack", newer.stderr)
+
+    def test_required_runtime_assets_match_native_client(self):
+        source = (ROOT / "client-app/src/integrated.rs").read_text(encoding="utf-8")
+        pieces = source.split("const REQUIRED_RUNTIME_ASSETS: [&str; 10] = [", 1)
+        self.assertEqual(len(pieces), 2, "native client runtime asset list moved")
+        listed = pieces[1].split("];", 1)[0]
+        names = tuple(line.strip().removesuffix(",").strip('"')
+                      for line in listed.strip().splitlines())
+        self.assertEqual(names, RUNTIME_ASSETS_1211)
+        # Importing the exporter here also keeps its tuple honest: a change on
+        # either side of this contract fails without a fixtures-only update.
+        sys.path.insert(0, str(TOOLS))
+        try:
+            import export_launcher_bundle as exporter
+        finally:
+            sys.path.remove(str(TOOLS))
+        self.assertEqual(exporter.REQUIRED_RUNTIME_ASSETS, names)
 
 
 class IntegratedModTest(unittest.TestCase):
