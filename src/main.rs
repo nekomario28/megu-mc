@@ -39,10 +39,10 @@ mod trace_env;
 mod tree;
 mod world_rng;
 mod worldgen;
-// The award and the tick are live in `xp_orb_tick`/`xp_award_dim`. The movement
-// half of the model (`follow_impulse`, `orbs_mut`) and the touch half
-// (`pick_up`, `PickupCooldown`) still wait for the lanes that own them —
-// `drop_tick` in `menus_and_items.rs`, and the orb physics pass.
+// The award, the tick and the touch are live in `xp_orb_tick`/`xp_award_dim` and
+// in `drop_tick`'s pickup pass. The movement half of the model
+// (`follow_impulse`, `orbs_mut`) still waits for the orb physics pass, and that
+// is what keeps the allowance here.
 #[allow(dead_code)]
 mod xp_orbs;
 use megu_server_files::server_tui::*;

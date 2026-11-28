@@ -40,10 +40,23 @@ pub(crate) const ORB_HEIGHT: f64 = 0.5;
 /// play and this is carried for the save round trip.
 pub(crate) const SPAWN_HEALTH: i32 = 5;
 
-/// `ExperienceOrb.playerTouch` sets `player.takeXpDelay = 2` and `Player#tick`
-/// burns one per player tick, so a player takes at most one orb every three
-/// ticks.
+/// `ExperienceOrb.playerTouch` sets `player.takeXpDelay = 2` as it takes, and
+/// `Player#tick` burns one per player tick before `Player#aiStep` runs the touch
+/// scan, so a take on tick T is followed by the next take on T+2: one orb every
+/// two ticks.
 pub(crate) const PICKUP_COOLDOWN_TICKS: i32 = 2;
+
+/// The pinned pickup reach, squared: 1.6 blocks around the player's feet.
+/// `Player#aiStep` asks its level for the entities inside
+/// `getBoundingBox().inflate(1.0, 0.5, 1.0)` and hands each one to
+/// `playerTouch`; a 1.6-block sphere is the approximation every touch lane here
+/// has used, and this constant names it rather than claiming that box.
+pub(crate) const PICKUP_RADIUS_SQ: f64 = 2.56;
+
+/// `EnchantmentHelper.modifyDurabilityToRepairFromXp`: Mending's
+/// `minecraft:multiply` factor of 2.0, read back as an `int`. Two durability per
+/// point of the take.
+pub(crate) const MENDING_DURABILITY_PER_XP: i32 = 2;
 
 /// The standing `Player#getBbHeight`; callers pass the pose-corrected height.
 pub(crate) const PLAYER_HEIGHT: f64 = 1.8;
@@ -56,6 +69,57 @@ pub(crate) type PlayerId = [u8; 16];
 pub(crate) fn experience_value(amount: i32) -> i32 {
     const LADDER: [i32; 10] = [2477, 1237, 617, 307, 149, 73, 37, 17, 7, 3];
     LADDER.iter().copied().find(|&v| amount >= v).unwrap_or(1)
+}
+
+/// `Util.getRandom(List, RandomSource)`: one index into `len` entries, drawn from
+/// `roll`. An empty list has no element to name, so it answers 0 the way the
+/// caller's `is_empty` guard expects.
+pub(crate) fn pick_index(len: usize, roll: u64) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    (roll % len as u64) as usize
+}
+
+/// `ExperienceOrb#repairPlayerItems(Player, int)`: pick one random damaged
+/// Mending item, repair `min(2 * amount, damage)` of its durability, charge
+/// `repaired / 2` — integer division — and repeat on what is left. The points no
+/// item could spend come back to the caller and are the player's.
+///
+/// `damage` holds each candidate's damage value in a caller-fixed order, so a
+/// `HashMap` walk cannot decide which item a given stream repairs, and `pick` is
+/// called again on every step because vanilla re-rolls its
+/// `getRandomItemWith` per recursion instead of once per take. Returns the points
+/// left for `Player#giveExperiencePoints`.
+pub(crate) fn mending_repair(
+    mut amount: i32,
+    damage: &mut [i32],
+    mut pick: impl FnMut(usize) -> usize,
+) -> i32 {
+    loop {
+        let damaged: Vec<usize> = (0..damage.len()).filter(|&i| damage[i] > 0).collect();
+        if damaged.is_empty() {
+            // Nothing damaged to mend: the whole take is the player's points.
+            return amount;
+        }
+        let slot = damaged[pick(damaged.len()) % damaged.len()];
+        let repaired = amount
+            .saturating_mul(MENDING_DURABILITY_PER_XP)
+            .min(damage[slot]);
+        if repaired <= 0 {
+            // A take worth nothing spends nothing, and vanilla stops here rather
+            // than recursing on the same amount.
+            return 0;
+        }
+        // Every step zeroes the damage it picked or spends a point of the take,
+        // so the loop cannot run longer than the candidate list is long.
+        damage[slot] -= repaired;
+        let rest = amount - repaired / MENDING_DURABILITY_PER_XP;
+        if rest <= 0 {
+            return 0;
+        }
+        amount = rest;
+    }
 }
 
 /// The subset of `net.minecraft.world.phys.AABB` these rules test.
@@ -292,6 +356,13 @@ impl PickupCooldown {
         }
     }
 
+    /// `ExperienceOrb.playerTouch`'s `player.takeXpDelay = 2`, the arming half of
+    /// the gate. `pick_up` arms the counter it is handed; a caller that judged the
+    /// gate itself before granting arms the player's counter through this.
+    pub(crate) fn arm(&mut self) {
+        self.take_xp_delay = PICKUP_COOLDOWN_TICKS;
+    }
+
     /// `ExperienceOrb.playerTouch`'s `player.takeXpDelay == 0`.
     pub(crate) fn ready(&self) -> bool {
         self.take_xp_delay == 0
@@ -432,7 +503,7 @@ impl XpOrbPool {
             return None;
         }
         let index = self.orbs.iter().position(|orb| orb.id == orb_id)?;
-        cooldown.take_xp_delay = PICKUP_COOLDOWN_TICKS;
+        cooldown.arm();
         let points = self.orbs[index].value;
         self.orbs[index].count -= 1;
         let orb_gone = self.orbs[index].count <= 0;
@@ -860,7 +931,7 @@ mod xp_orbs_tests {
     }
 
     #[test]
-    fn pickup_gate_allows_one_orb_every_three_ticks() {
+    fn pickup_gate_allows_one_orb_every_two_ticks() {
         let mut pool =
             XpOrbPool::from_orbs(vec![XpOrb::new(1, [0.0; 3], 7), XpOrb::new(2, [0.0; 3], 7)]);
         let mut cooldown = PickupCooldown::new();
@@ -900,6 +971,84 @@ mod xp_orbs_tests {
             cooldown.tick();
         }
         assert!(pool.pick_up(4, &mut cooldown).is_none());
+    }
+
+    #[test]
+    fn pick_index_is_modulo_the_list_it_is_given() {
+        assert_eq!(pick_index(0, 12_345), 0);
+        assert_eq!(pick_index(1, 12_345), 0);
+        assert_eq!(pick_index(3, 0), 0);
+        assert_eq!(pick_index(3, 1), 1);
+        assert_eq!(pick_index(3, 10), 1);
+        assert_eq!(pick_index(16, 10), 10);
+    }
+
+    /// Vanilla's own worked example: 5 XP on a 7-damage item repairs it fully and
+    /// charges 3, leaving 2 for the player. The `(repaired + 1) / 2` round-up this
+    /// replaces charged 4 and handed the player 1.
+    #[test]
+    fn mending_charges_the_vanilla_share_not_a_rounded_up_half() {
+        let mut damage = [7];
+        assert_eq!(mending_repair(5, &mut damage, |_| 0), 2);
+        assert_eq!(damage, [0]);
+        // 3 XP repairs 6 of the 7 points and is spent doing it.
+        let mut damage = [7];
+        assert_eq!(mending_repair(3, &mut damage, |_| 0), 0);
+        assert_eq!(damage, [1]);
+        // Nothing damaged: every point is the player's.
+        let mut damage = [0];
+        assert_eq!(mending_repair(9, &mut damage, |_| 0), 9);
+        // An empty candidate list answers the same way.
+        assert_eq!(mending_repair(9, &mut [], |_| 0), 9);
+        // A take worth nothing spends nothing.
+        let mut damage = [7];
+        assert_eq!(mending_repair(0, &mut damage, |_| 0), 0);
+        assert_eq!(damage, [7]);
+    }
+
+    /// One repair step per item, the pick re-rolled on every step: 2 XP repairs
+    /// two 1-damage items — each costs nothing at this amount, by vanilla's own
+    /// integer division — and still hands both points to the player.
+    #[test]
+    fn mending_repairs_one_random_item_per_step_and_carries_the_remainder() {
+        let mut damage = [1, 1];
+        let mut order: Vec<usize> = Vec::new();
+        let left = mending_repair(2, &mut damage, |len| {
+            order.push(len);
+            len - 1
+        });
+        assert_eq!(damage, [0, 0], "each step repairs a different item");
+        assert_eq!(order, vec![2, 1], "the second step sees only the item left");
+        assert_eq!(left, 2, "1-damage repairs cost nothing at 2 XP");
+    }
+
+    /// The order a caller hands the candidates in must not decide the outcome:
+    /// the same picks over a reversed list repair the same items.
+    #[test]
+    fn mending_choice_comes_from_the_pick_not_the_candidate_order() {
+        let mut forward = [7, 7];
+        let forward_left = mending_repair(5, &mut forward, |_| 0);
+        let mut backward = [7, 7];
+        let backward_left = mending_repair(5, &mut backward, |len| len - 1);
+        assert_eq!(forward_left, backward_left);
+        forward.sort_unstable();
+        backward.sort_unstable();
+        assert_eq!(forward, backward);
+        // 5 XP repairs 11 of the 14 damage points and is spent doing it.
+        assert_eq!(forward, [0, 3]);
+    }
+
+    /// The take pays one unit's `value` and spends one `count`, so a merged orb
+    /// survives a pickup with its points intact rather than being emptied.
+    #[test]
+    fn pickup_spends_one_unit_not_the_merged_total() {
+        let mut pool =
+            XpOrbPool::from_orbs(vec![XpOrb::from_saved(9, [0.0; 3], 17, 3, 0, SPAWN_HEALTH)]);
+        let mut cooldown = PickupCooldown::new();
+        let pickup = pool.pick_up(9, &mut cooldown).expect("a fresh gate is open");
+        assert_eq!(pickup.points, 17, "one unit of `value`, not `points()`");
+        assert_eq!(pool.orbs()[0].points(), 34, "two units are still on the orb");
+        assert_eq!(cooldown.delay(), PICKUP_COOLDOWN_TICKS);
     }
 
     #[test]

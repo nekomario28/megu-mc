@@ -4011,6 +4011,148 @@ fn live_dispense_dim(dim: DimId, dx: i32, dy: i32, dz: i32) -> bool {
     true
 }
 
+// ---------- xp orb pickup: the touch half of the orb model ----------
+// `xp_orbs` owns `pick_up` and `PickupCooldown`, which are the rules
+// `ExperienceOrb.playerTouch` and `Player#tick` spell; this file owns the stores
+// those rules run against and the tick that feeds them. The counter cannot join
+// `Client`, which fixtures in other lanes build with struct literals, so it lives
+// here keyed by entity id the way `ENTITY_DIMS` and `XP_ORB_MODEL` do.
+static TAKE_XP_DELAYS: OnceLock<Mutex<HashMap<i32, xp_orbs::PickupCooldown>>> = OnceLock::new();
+fn take_xp_delays() -> &'static Mutex<HashMap<i32, xp_orbs::PickupCooldown>> {
+    TAKE_XP_DELAYS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// `Player#tick`'s `if (takeXpDelay > 0) --takeXpDelay` for every online client,
+/// answering the players `ExperienceOrb.playerTouch`'s `takeXpDelay == 0` test
+/// admits this tick. Rows for players that left are dropped here, so the table
+/// cannot grow one entry per connection ever accepted.
+fn xp_take_delay_tick(cls: &[Arc<Client>]) -> HashSet<i32> {
+    let live: HashSet<i32> = cls.iter().map(|c| c.eid).collect();
+    let mut delays = take_xp_delays()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    delays.retain(|eid, _| live.contains(eid));
+    let mut ready = HashSet::with_capacity(live.len());
+    for &eid in &live {
+        let row = delays.entry(eid).or_default();
+        row.tick();
+        if row.ready() {
+            ready.insert(eid);
+        }
+    }
+    ready
+}
+
+/// What one `ExperienceOrb.playerTouch` pays: one unit of the orb's `value`.
+/// `Xp.val` carries the orb's `Value * Count` total, so the row cannot answer
+/// this alone — a merged orb pays its own `value` per touch, not the total.
+/// `None` once the row is gone.
+fn xp_orb_take_points(eid: i32) -> Option<i32> {
+    let rows = xps().lock().unwrap_or_else(|e| e.into_inner());
+    let model = xp_orb_model().lock().unwrap_or_else(|e| e.into_inner());
+    let row = rows.iter().find(|x| x.eid == eid)?;
+    Some(xp_orb_of(row, &model).value)
+}
+
+/// `EnchantmentHelper.getRandomItemWith(MENDING)` over the inventory: every
+/// damaged Mending stack as `(slot, damage)`, sorted by slot so a `HashMap` walk
+/// cannot decide which item a given XP stream repairs. Vanilla draws from
+/// `EquipmentSlot.values()` — main hand, off hand and the four armor slots; this
+/// store has no equipment split, so the candidate set stays every carried stack
+/// and only the draw itself is pinned to the vanilla one.
+fn xp_mending_candidates(c: &Client) -> Vec<(i16, i32)> {
+    let mut cands: Vec<(i16, i32)> = c
+        .inv
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|(_, (it, _, cc))| *it > 0 && enchant_level(cc, 22) > 0)
+        .filter_map(|(&slot, (_, _, cc))| {
+            let damage = comp_varint(cc, COMP_DAMAGE).unwrap_or(0);
+            (damage > 0).then_some((slot, damage as i32))
+        })
+        .collect();
+    cands.sort_unstable_by_key(|&(slot, _)| slot);
+    cands
+}
+
+/// `(the points the repair leaves the player, the damage each repaired slot ends
+/// at)`. The repair runs against a copy, so a grant that never lands cannot leave
+/// mended gear behind for XP that did not arrive.
+type MendingPlan = (i32, Vec<(i16, i32)>);
+
+/// `ExperienceOrb#repairPlayerItems` for one take: re-pick a random damaged
+/// Mending item per step, repair `min(2 * points, damage)` of its durability,
+/// charge `repaired / 2`, and hand back what no item could spend.
+fn xp_mending_plan(c: &Client, points: i32) -> MendingPlan {
+    let cands = xp_mending_candidates(c);
+    if cands.is_empty() {
+        return (points, Vec::new());
+    }
+    let mut damage: Vec<i32> = cands.iter().map(|&(_, d)| d).collect();
+    let left = xp_orbs::mending_repair(points, &mut damage, |len| {
+        xp_orbs::pick_index(len, world_rng::next_u64())
+    });
+    let mut repairs: Vec<(i16, i32)> = Vec::new();
+    for ((slot, before), after) in cands.iter().zip(damage.iter()) {
+        if before != after {
+            repairs.push((*slot, *after));
+        }
+    }
+    (left, repairs)
+}
+
+/// Write a [`MendingPlan`]'s repair back to the inventory. Only the slots the
+/// repair touched are rewritten.
+fn xp_mending_apply(c: &Client, repairs: &[(i16, i32)]) {
+    if repairs.is_empty() {
+        return;
+    }
+    let mut inv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
+    for &(slot, damage) in repairs {
+        if let Some((it, cnt, mut cc)) = inv.remove(&slot) {
+            comp_set_varint(&mut cc, COMP_DAMAGE, i64::from(damage));
+            inv.insert(slot, (it, cnt, cc));
+        }
+    }
+}
+
+/// `ExperienceOrb.playerTouch`'s tail, run only once the player's XP has landed:
+/// spend one unit, arm `takeXpDelay` and discard the orb at zero. The gate itself
+/// is not re-judged — the scan read it from this same table before the grant — so
+/// a take the player was already paid for cannot be refused here. Returns whether
+/// the orb is now gone, in which case its row and model entry are retired with it.
+/// The count is read back out of the row's own projection, so a merge that joined
+/// this orb earlier in the tick is not undone by the take.
+fn xp_orb_spend_unit(eid: i32, player_eid: i32) -> bool {
+    let mut rows = xps().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(at) = rows.iter().position(|x| x.eid == eid) else {
+        return false;
+    };
+    let mut model = xp_orb_model().lock().unwrap_or_else(|e| e.into_inner());
+    let mut pool = xp_orbs::XpOrbPool::from_orbs(vec![xp_orb_of(&rows[at], &model)]);
+    let Some(pickup) = pool.pick_up(eid, &mut xp_orbs::PickupCooldown::new()) else {
+        return false;
+    };
+    take_xp_delays()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(player_eid)
+        .or_default()
+        .arm();
+    if pickup.orb_gone {
+        rows.remove(at);
+        model.remove(&eid);
+        return true;
+    }
+    let left = pool.orbs()[0];
+    // `Xp.val` is points, so the row loses one unit's `value` rather than the
+    // whole total a merged orb carries.
+    rows[at].val = (left.value * left.count) as i16;
+    model.insert(eid, left);
+    false
+}
+
 fn drop_tick() {
     // Split under `MEGU_TICK_PROFILE=1`. The bucketed merge landed without a
     // split, so `drops` could not say whether the residual is the pickup scan, the
@@ -4073,73 +4215,61 @@ fn drop_tick() {
         // A farm's orb burst collapses before the pickup scan — same-tick
         // merging instead of one entity per kill all the way to XP_CAP.
         xp_merge_pending();
-        let mut collected: Vec<(i32, i32, i16)> = vec![];
-        {
+        let cls: Vec<Arc<Client>> = client_snapshot();
+        // `Player#tick` burns one `takeXpDelay` before `Player#aiStep` runs the
+        // touch scan, so this set is exactly the players `playerTouch` admits.
+        let ready = xp_take_delay_tick(&cls);
+        // `Player#aiStep` runs the touch scan player-major, under
+        // `getHealth() > 0 && !isSpectator()`; `Level#getEntities` answers only the
+        // player's own level, so an orb is never reachable across dimensions. The
+        // orb positions are snapshotted because a take locks the store this reads.
+        let orbs: Vec<(i32, DimId, [f64; 3])> = {
             let xs = xps().lock().unwrap_or_else(|e| e.into_inner());
-            let cls: Vec<Arc<Client>> = client_snapshot();
-            // Snapshot positions once instead of locking each player's pos for
-            // every orb-player pair.
-            let player_pos: Vec<(i32, f64, f64, f64)> = cls
-                .iter()
-                .map(|c| {
-                    let p = c.pos.lock().unwrap_or_else(|e| e.into_inner());
-                    (c.eid, p.0, p.1, p.2)
-                })
-                .collect();
-            for x in xs.iter() {
-                for &(eid, px, py, pz) in &player_pos {
-                    if (px - x.x).powi(2) + (py - x.y).powi(2) + (pz - x.z).powi(2) < 2.56 {
-                        collected.push((x.eid, eid, x.val));
-                        break;
-                    }
+            xs.iter()
+                .map(|x| (x.eid, entity_dim_of(x.eid), [x.x, x.y, x.z]))
+                .collect()
+        };
+        if !orbs.is_empty() {
+            for c in &cls {
+                let (pdim, alive, spectator, [px, py, pz]) = {
+                    let p = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+                    let dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
+                    let alive = *c.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0;
+                    (dim, alive, c.is_spectator(), [p.0, p.1, p.2])
+                };
+                if !alive || spectator || !ready.contains(&c.eid) {
+                    continue;
                 }
-            }
-        }
-        if !collected.is_empty() {
-            // One audience snapshot and one retain pass for the whole batch:
-            // the per-orb `retain` + `client_snapshot` pair this replaces was
-            // O(orbs * pool + orbs * clients) on a 2,000-orb farm.
-            let cls: Vec<Arc<Client>> = client_snapshot();
-            let mut picked: HashSet<i32> = HashSet::with_capacity(collected.len());
-            for (xeid, ceid, val) in collected {
-                picked.insert(xeid);
-                let Some(c) = cls.iter().find(|c| c.eid == ceid) else {
+                let reachable = orbs.iter().find(|orb| {
+                    orb.1 == pdim
+                        && (px - orb.2[0]).powi(2) + (py - orb.2[1]).powi(2) + (pz - orb.2[2]).powi(2)
+                            < xp_orbs::PICKUP_RADIUS_SQ
+                });
+                // `Player#aiStep` hands `playerTouch` every entity in reach in level
+                // order and the first take arms `takeXpDelay`, so the orb the store
+                // offers first is the one vanilla takes. (The one random draw in
+                // `aiStep` picks an item entity, not an orb.)
+                let Some(xeid) = reachable.map(|orb| orb.0) else {
                     continue;
                 };
-                // mending: xp first repairs damaged mending gear (2 dur per xp)
-                let mut val = val as i64;
-                {
-                    let mut inv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
-                    let cands: Vec<i16> = inv
-                        .iter()
-                        .filter(|(_, (it, _, cc))| {
-                            *it > 0
-                                && enchant_level(cc, 22) > 0
-                                && comp_varint(cc, COMP_DAMAGE).unwrap_or(0) > 0
-                        })
-                        .map(|(&k, _)| k)
-                        .collect();
-                    for k in cands {
-                        if val <= 0 {
-                            break;
-                        }
-                        let Some((it, cnt, mut cc)) = inv.remove(&k) else {
-                            continue;
-                        };
-                        let cur = comp_varint(&cc, COMP_DAMAGE).unwrap_or(0);
-                        let heal = (val * 2).min(cur);
-                        comp_set_varint(&mut cc, COMP_DAMAGE, cur - heal);
-                        inv.insert(k, (it, cnt, cc));
-                        val -= (heal + 1) / 2;
-                    }
+                let Some(points) = xp_orb_take_points(xeid) else {
+                    continue;
+                };
+                // Mending repairs damaged gear first, and only what the repair does
+                // not charge is the player's XP.
+                let (points, repairs) = xp_mending_plan(c, points);
+                // The orb is only spent once its XP has landed, so a refused grant
+                // leaves it on the ground for the next collector instead of
+                // destroying the points it was carrying.
+                if send_player_xp(c, |xp| add_player_xp_points(xp, points)).is_err() {
+                    continue;
                 }
-                let _ = send_player_xp(c, |xp| add_player_xp_points(xp, val as i32));
-                broadcast_seen_destroy(xeid);
+                xp_mending_apply(c, &repairs);
+                if xp_orb_spend_unit(xeid, c.eid) {
+                    clear_entity_dim(xeid);
+                    broadcast_seen_destroy(xeid);
+                }
             }
-            xps()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|x| !picked.contains(&x.eid));
         }
     }
     if let Some(t) = __t {
@@ -22448,6 +22578,7 @@ mod mega_scale_xp_tests {
         drop_pending: HashSet<i32>,
         xps: Vec<Xp>,
         xp_pending: HashSet<i32>,
+        take_delays: HashMap<i32, xp_orbs::PickupCooldown>,
         sessions: HashMap<i32, PlayerMechanismSession>,
         region: RegionSets,
     }
@@ -22463,6 +22594,9 @@ mod mega_scale_xp_tests {
                 xps: std::mem::take(&mut *xps().lock().unwrap_or_else(|e| e.into_inner())),
                 xp_pending: std::mem::take(
                     &mut *xp_pending().lock().unwrap_or_else(|e| e.into_inner()),
+                ),
+                take_delays: std::mem::take(
+                    &mut *take_xp_delays().lock().unwrap_or_else(|e| e.into_inner()),
                 ),
                 sessions: std::mem::take(
                     &mut *player_mechanism_sessions()
@@ -22483,6 +22617,8 @@ mod mega_scale_xp_tests {
             *xps().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.xps);
             *xp_pending().lock().unwrap_or_else(|e| e.into_inner()) =
                 std::mem::take(&mut self.xp_pending);
+            *take_xp_delays().lock().unwrap_or_else(|e| e.into_inner()) =
+                std::mem::take(&mut self.take_delays);
             *player_mechanism_sessions()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.sessions);
@@ -22492,8 +22628,8 @@ mod mega_scale_xp_tests {
 
     /// 2,000 orbs spawned in one burst merge into the handful the wire cap
     /// allows — over-valued survivors spill bounded remainder orbs — and a
-    /// nearby player then collects the entire conserved total in a single
-    /// `drop_tick` pass.
+    /// nearby player then collects the entire conserved total, one orb per
+    /// `takeXpDelay` window, never losing a point on the way.
     #[test]
     fn mega_scale_xp_2000_orbs_merge_and_collect_conserving_exact_xp() {
         let _guard = world_guard();
@@ -22551,15 +22687,209 @@ mod mega_scale_xp_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(client.clone());
-        drop_tick();
+        // A take spends one unit of one orb and arms a two-tick delay, so the
+        // batch drains at one unit per window instead of in a single pass: the
+        // 200,000 points here are 86 ladder units, which is 172 ticks. The bound
+        // is slack on that count and the loop also proves the pool drains rather
+        // than stalling on a take that never lands.
+        let mut ticks = 0;
+        while !xps().lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            assert!(
+                ticks < 512,
+                "every orb inside pickup reach must be collected, {} left",
+                xps().lock().unwrap_or_else(|e| e.into_inner()).len()
+            );
+            drop_tick();
+            ticks += 1;
+        }
         assert!(
-            xps().lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
-            "every merged orb inside pickup reach must be collected"
+            ticks >= 2,
+            "one take per two ticks, so the batch cannot land in a single pass"
         );
         assert_eq!(
             *client.xp.lock().unwrap_or_else(|e| e.into_inner()),
             total_expected as i64,
             "the player must receive the exact conserved XP total"
+        );
+    }
+
+    /// A live client at `pos`, registered with the session `send_player_xp`
+    /// reports through. `gm` 3 is spectator and an `hp` of 0 is dead, so the two
+    /// refused states are one argument each; `level` moves the player's bar, which
+    /// is what an over-valued `/xp` can do.
+    fn xp_client(
+        eid: i32,
+        pos: (f64, f64, f64),
+        gm: u8,
+        hp: f32,
+        dim: DimId,
+        level: i32,
+    ) -> Arc<Client> {
+        let (mut client, _rx) = client_pair();
+        client.eid = eid;
+        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+            (pos.0, pos.1, pos.2, 0.0, 0.0, true);
+        *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = gm;
+        *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = hp;
+        *client.dim.lock().unwrap_or_else(|e| e.into_inner()) = dim;
+        let client = Arc::new(client);
+        player_mechanism_sessions()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                eid,
+                PlayerMechanismSession {
+                    xp_bar: (level, 0.0),
+                    food_timer: 0,
+                    menus: Arc::new(LiveMenuConnection {
+                        active: Mutex::new(None),
+                        next_id: std::sync::atomic::AtomicU8::new(4),
+                        enchantment_seed: Mutex::new(0),
+                    }),
+                },
+            );
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(client.clone());
+        client
+    }
+
+    /// `takeXpDelay` on top of the touch gate: one orb per player per window, so
+    /// a two-orb pile takes three `drop_tick` passes instead of draining at once.
+    #[test]
+    fn xp_pickup_takes_one_orb_per_take_xp_delay_window() {
+        let _guard = world_guard();
+        let _w = MegaXpWorld::take();
+        let at = (0.0, 70.0, 0.0);
+        let client = xp_client(881_001, at, 0, 20.0, DimId::Overworld, 0);
+        xp_spawn(at.0 + 1.0, at.1, at.2, 3);
+        xp_spawn(at.0 - 1.0, at.1, at.2, 3);
+        drop_tick();
+        assert_eq!(
+            xps().lock().unwrap_or_else(|e| e.into_inner()).len(),
+            1,
+            "one touch per tick, not the whole pile"
+        );
+        assert_eq!(*client.xp.lock().unwrap_or_else(|e| e.into_inner()), 3);
+        drop_tick();
+        assert_eq!(
+            xps().lock().unwrap_or_else(|e| e.into_inner()).len(),
+            1,
+            "takeXpDelay still holds the second orb one tick later"
+        );
+        drop_tick();
+        assert!(
+            xps().lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+            "two ticks after the first take the second orb is admitted"
+        );
+        assert_eq!(*client.xp.lock().unwrap_or_else(|e| e.into_inner()), 6);
+    }
+
+    /// The three ways the orb-major scan handed a player an orb they cannot touch
+    /// in vanilla — spectator, dead, another dimension — all leave it alone, and
+    /// the same orb is then reachable by an ordinary live player.
+    #[test]
+    fn xp_pickup_refuses_spectators_the_dead_and_other_dimensions() {
+        let _guard = world_guard();
+        let _w = MegaXpWorld::take();
+        let at = (4.0, 70.0, 4.0);
+        let refused = [
+            // A spectator standing on the orb.
+            xp_client(880_001, at, 3, 20.0, DimId::Overworld, 0),
+            // A dead player on the orb.
+            xp_client(880_002, at, 0, 0.0, DimId::Overworld, 0),
+            // A live player in another dimension, at the same coordinates.
+            xp_client(880_003, at, 0, 20.0, DimId::Nether, 0),
+        ];
+        xp_spawn(at.0, at.1, at.2, 7);
+        for _ in 0..8 {
+            drop_tick();
+        }
+        assert_eq!(
+            xps().lock().unwrap_or_else(|e| e.into_inner()).len(),
+            1,
+            "an orb only a refused player can reach must survive"
+        );
+        for client in &refused {
+            assert_eq!(
+                *client.xp.lock().unwrap_or_else(|e| e.into_inner()),
+                0,
+                "player {} must not collect XP it cannot touch in vanilla",
+                client.eid
+            );
+        }
+        // The same orb, now reachable by an ordinary live player in its dimension.
+        let live = xp_client(880_004, at, 0, 20.0, DimId::Overworld, 0);
+        drop_tick();
+        assert!(
+            xps().lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+            "the live player in the orb's dimension must take it"
+        );
+        assert_eq!(*live.xp.lock().unwrap_or_else(|e| e.into_inner()), 7);
+    }
+
+    /// `repairPlayerItems` charges the repaired durability's integer half, not a
+    /// rounded-up half: 7 XP on a 7-damage Mending item repairs all of it for 3
+    /// points and hands the player 4. The `(heal + 1) / 2` charge gave 3.
+    #[test]
+    fn xp_pickup_mends_the_vanilla_share_before_the_players_points() {
+        let _guard = world_guard();
+        let _w = MegaXpWorld::take();
+        let at = (6.0, 70.0, 6.0);
+        let client = xp_client(882_001, at, 0, 20.0, DimId::Overworld, 0);
+        let mut comps: Comps = Vec::new();
+        comp_set(&mut comps, COMP_ENCHANTMENTS, enchantments_data(&[(22, 1)], true));
+        comp_set_varint(&mut comps, COMP_DAMAGE, 7);
+        client
+            .inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(36, (name_to_item("diamond_pickaxe").unwrap(), 1, comps));
+        // One orb worth exactly the seven points the take spends.
+        xp_spawn(at.0, at.1, at.2, 7);
+        assert_eq!(xps().lock().unwrap_or_else(|e| e.into_inner())[0].val, 7);
+        drop_tick();
+        assert!(
+            xps().lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+            "the whole take was either repaired or granted"
+        );
+        let inv = client.inv.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, _, repaired) = inv.get(&36).expect("the item stays in its slot");
+        assert_eq!(
+            comp_varint(repaired, COMP_DAMAGE).unwrap_or(0),
+            0,
+            "seven XP repair all seven damage points"
+        );
+        drop(inv);
+        assert_eq!(
+            *client.xp.lock().unwrap_or_else(|e| e.into_inner()),
+            4,
+            "seven points less the three the repair charged"
+        );
+    }
+
+    /// A grant the player's own bar refuses must not spend the orb: the points
+    /// stay on the ground for whoever can take them.
+    #[test]
+    fn xp_pickup_keeps_the_orb_when_the_grant_is_refused() {
+        let _guard = world_guard();
+        let _w = MegaXpWorld::take();
+        let at = (8.0, 70.0, 8.0);
+        // A level past the range in which the bar and its next level both fit in
+        // an `i32` is what `add_player_xp_points` refuses.
+        let client = xp_client(883_001, at, 0, 20.0, DimId::Overworld, i32::MAX);
+        xp_spawn(at.0, at.1, at.2, 7);
+        drop_tick();
+        assert_eq!(
+            xps().lock().unwrap_or_else(|e| e.into_inner()).len(),
+            1,
+            "a refused grant must leave the orb where it was"
+        );
+        assert_eq!(
+            *client.xp.lock().unwrap_or_else(|e| e.into_inner()),
+            0,
+            "the refused grant must not move the stored total"
         );
     }
 }
