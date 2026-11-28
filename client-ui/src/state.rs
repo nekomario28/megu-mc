@@ -1144,7 +1144,13 @@ pub struct UiSettings {
     pub qol: QolSettings,
     /// Camera field of view in degrees (`30..=110`).
     pub fov_deg: u16,
-    /// Mouse sensitivity as a percentage (`10..=200`, where 100 = 1.0).
+    /// Mouse sensitivity as the percent vanilla's options screen prints next
+    /// to the slider (`10..=200`; `100` is the vanilla default). Vanilla
+    /// stores `Options.sensitivity` as `percent / 200` and shows it as
+    /// `option * 200 %`, so this percent is already `2 ×` the raw option;
+    /// vanilla's `0 %` ("too slow") position is floored at `10` here so the
+    /// camera never freezes. The degrees-per-pixel curve itself lives with
+    /// the camera in `megu_client_gpu` (`vanilla_mouse_deg_per_px`).
     pub mouse_sensitivity_pct: u16,
     /// Zoom divisor in tenths (`15..=100`, where 40 = 4.0x).
     pub zoom_divisor_tenths: u16,
@@ -1204,9 +1210,20 @@ impl UiSettings {
         self.fov_deg.clamp(30, 110) as f32
     }
 
-    /// Effective mouse sensitivity multiplier (`0.10..=2.00`).
+    /// Effective mouse sensitivity multiplier (`0.10..=2.00`) — the slider
+    /// percent relative to vanilla's `100 %` default, which is also
+    /// [`Self::mouse_sensitivity_option`]`× 2`. The camera turns it back into
+    /// the raw vanilla option before applying the cubic degrees-per-pixel
+    /// curve.
     pub fn mouse_sensitivity_f32(&self) -> f32 {
         self.mouse_sensitivity_pct.clamp(10, 200) as f32 / 100.0
+    }
+
+    /// Vanilla `Options.sensitivity` value the slider percent stands for
+    /// (`0.05..=1.0`, `100 %` = the vanilla `0.5` default) — the argument
+    /// `megu_client_gpu::vanilla_mouse_deg_per_px` expects.
+    pub fn mouse_sensitivity_option(&self) -> f32 {
+        self.mouse_sensitivity_pct.clamp(10, 200) as f32 / 200.0
     }
 
     /// Effective camera zoom divisor (`1.5..=10.0`).

@@ -494,8 +494,29 @@ fn normalize(v: [f32; 3]) -> [f32; 3] {
     }
 }
 
-/// Degrees of yaw/pitch one mouse-motion pixel turns the camera.
-pub const MOUSE_SENSITIVITY_DEG_PER_PX: f32 = 0.12;
+/// Vanilla `Options.sensitivity` value the `100 %` slider position stores
+/// (`Options` builds the option as a `0.0..=1.0` double, default `0.5`).
+pub const VANILLA_MOUSE_OPTION_DEFAULT: f32 = 0.5;
+/// `MouseHandler.turnPlayer`'s `8.0` scale folded together with the
+/// `0.15F` per-pixel turn factor in `Entity.turn`: `8.0 × 0.15 = 1.2`.
+pub const VANILLA_MOUSE_DEG_PER_PX_SCALE: f32 = 1.2;
+/// Degrees of yaw/pitch one mouse-motion pixel turns the camera at vanilla's
+/// default sensitivity — [`vanilla_mouse_deg_per_px`]`(0.5)`.
+pub const MOUSE_SENSITIVITY_DEG_PER_PX: f32 = 0.15;
+/// Vanilla mouse look, bytecode-verified against the 1.21.1 client:
+/// `MouseHandler.turnPlayer` computes `(option × 0.6F + 0.2F)³ × 8.0` from
+/// `Options.sensitivity` and `Entity.turn` turns by `× 0.15F` per pixel, so
+/// one mouse pixel is `1.2 × (option × 0.6 + 0.2)³` degrees. The option is
+/// vanilla's raw slider value (`0.0..=1.0`); the options screen shows it as
+/// `option × 200 %`, i.e. `0.5` renders as `100 %`.
+pub fn vanilla_mouse_deg_per_px(option: f32) -> f32 {
+    let option = if option.is_finite() {
+        option.clamp(0.0, 1.0)
+    } else {
+        VANILLA_MOUSE_OPTION_DEFAULT
+    };
+    VANILLA_MOUSE_DEG_PER_PX_SCALE * (option * 0.6 + 0.2).powi(3)
+}
 /// Walk speed in blocks per second.
 pub const WALK_SPEED: f32 = 4.3;
 /// Sprint multiplier over [`WALK_SPEED`].
@@ -535,7 +556,8 @@ pub struct Camera {
     pub position: [f32; 3],
     /// `0` looks down -Z; positive yaw turns right (clockwise from above).
     pub yaw_deg: f32,
-    /// Clamped to `(-89.9, 89.9)`; positive looks up.
+    /// Vanilla `Entity.turn`'s `Mth.clamp(xRot, -90.0F, 90.0F)`: `±90°`,
+    /// inclusive; positive looks up.
     pub pitch_deg: f32,
     /// Vertical field of view in degrees.
     pub fov_deg: f32,
@@ -579,9 +601,13 @@ impl Camera {
         ]
     }
 
-    /// Unit right direction (cross of forward with world up).
+    /// Unit right direction. This is `normalize(forward × world up)` reduced
+    /// to its closed form: `cos(pitch)` factors out, so the yaw-only
+    /// `(cos yaw, 0, sin yaw)` stays exact at vanilla's `±90°` pitch limit,
+    /// where the raw cross product degenerates.
     pub fn right_vector(&self) -> [f32; 3] {
-        normalize(cross(self.forward_vector(), [0.0, 1.0, 0.0]))
+        let yaw = self.yaw_deg.to_radians();
+        [yaw.cos(), 0.0, yaw.sin()]
     }
 
     /// Unit up direction — the view matrix's `u` row (cross of right
@@ -666,13 +692,24 @@ impl Camera {
         }
     }
 
-    /// Mouse-look: positive `dx` turns right, positive `dy` looks down
-    /// (screen-space convention), pitch clamped inside ±89.9°.
+    /// Vanilla `Entity.turn`: add the yaw delta, add the pitch delta and pin
+    /// the result to `±90°` (`Mth.clamp(xRot, -90.0F, 90.0F)`). Yaw wraps the
+    /// way `setYRot` does, so a full spin never leaves `0..360`.
+    pub fn turn_deg(&mut self, yaw_delta_deg: f64, pitch_delta_deg: f64) {
+        if !yaw_delta_deg.is_finite() || !pitch_delta_deg.is_finite() {
+            return;
+        }
+        self.yaw_deg = (self.yaw_deg + yaw_delta_deg as f32).rem_euclid(360.0);
+        self.pitch_deg = (self.pitch_deg + pitch_delta_deg as f32).clamp(-90.0, 90.0);
+    }
+
+    /// Mouse-look at vanilla's default sensitivity: positive `dx` turns
+    /// right, positive `dy` looks down (screen-space convention). Callers
+    /// that own the sensitivity slider feed [`Self::turn_deg`] directly with
+    /// [`vanilla_mouse_deg_per_px`] instead.
     pub fn apply_mouse_look(&mut self, dx_px: f64, dy_px: f64) {
-        self.yaw_deg =
-            (self.yaw_deg + dx_px as f32 * MOUSE_SENSITIVITY_DEG_PER_PX).rem_euclid(360.0);
-        self.pitch_deg =
-            (self.pitch_deg - dy_px as f32 * MOUSE_SENSITIVITY_DEG_PER_PX).clamp(-89.9, 89.9);
+        let deg_per_px = f64::from(MOUSE_SENSITIVITY_DEG_PER_PX);
+        self.turn_deg(dx_px * deg_per_px, -dy_px * deg_per_px);
     }
 
     /// Integrate one frame of movement input, dt in seconds.

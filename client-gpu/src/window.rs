@@ -133,7 +133,7 @@ use crate::vanilla_official_extras::VanillaOfficialExtras;
 use crate::{
     Camera, DisplayPresentationPolicy, GpuCliConfig, MoveInput, build_demo_scene,
     detect_display_server_kind, fingerprint_draw_list, preferred_alpha_mode, present_mode_for,
-    select_display_presentation_policy,
+    select_display_presentation_policy, vanilla_mouse_deg_per_px,
 };
 
 /// Window title.
@@ -230,16 +230,32 @@ mod entity_lighting_wiring_tests {
 const THIRD_PERSON_DISTANCE: f32 = 4.0;
 /// Inflated eye AABB of the `getMaxZoom` corner rays (`±0.1` per axis).
 const CAMERA_ZOOM_CORNER_INSET: f32 = 0.1;
-const SPRINT_FOV_BOOST: f32 = 0.10;
-const SPRINT_FOV_SMOOTHING_RATE: f32 = 12.0;
 /// `AbstractClientPlayer.getFieldOfViewModifier` factors, in vanilla order.
 const FLYING_FOV_BOOST: f32 = 1.1;
+/// The vanilla sprint speed modifier (`ADD_MULTIPLIED_TOTAL 0.3` on
+/// `Attributes.MOVEMENT_SPEED`) as a ratio step; sprint is a movement-speed
+/// attribute change, so it rides the speed row instead of a private FOV term.
+const SPRINT_SPEED_RATIO_STEP: f32 = 0.3;
 /// `getTicksUsingItem()` a full bow draw takes.
 const BOW_FOV_DRAW_TICKS: f32 = 20.0;
 /// The bow-draw FOV pull-in at a full draw.
 const BOW_FOV_DRAW_SHRINK: f32 = 0.15;
 /// A first-person spyglass scope pins the FOV modifier to `0.1`.
 const SPYGLASS_FOV_MODIFIER: f32 = 0.1;
+/// `GameRenderer.tick`'s modifier smoothing: `fov += (target - fov) * 0.5F`.
+const FOV_MODIFIER_SMOOTHING_STEP: f32 = 0.5;
+/// `GameRenderer.tick` clamps the smoothed modifier into this range, which
+/// is what bounds the rendered FOV.
+const FOV_MODIFIER_MIN: f32 = 0.1;
+const FOV_MODIFIER_MAX: f32 = 1.5;
+/// `GameRenderer.getFov`'s water/lava pull-in (`0.85714287F`, i.e. `6/7`).
+const WATER_FOV_MODIFIER: f32 = 6.0 / 7.0;
+/// `Math.min(deathTime + partialTick, 20.0F)` in `GameRenderer.getFov`.
+const DEATH_FOV_MAX_TICKS: f32 = 20.0;
+/// The `500.0F` in `GameRenderer.getFov`'s death zoom divisor.
+const DEATH_FOV_DIVISOR_SCALE: f32 = 500.0;
+/// Vanilla `Entity.turn`'s pitch limit (`Mth.clamp(xRot, -90.0F, 90.0F)`).
+const VANILLA_PITCH_LIMIT_DEG: f32 = 90.0;
 /// Vanilla `Options.screenEffectScale` default — `1.0` keeps the full
 /// `getFieldOfViewModifier` swing, `0.0` pins the setting FOV.
 const DEFAULT_FOV_EFFECT_SCALE: f32 = 1.0;
@@ -656,17 +672,23 @@ pub enum CameraMode {
     ThirdPersonFront,
 }
 
-/// `AbstractClientPlayer.getFieldOfViewModifier` inputs, in the order the
-/// vanilla bytecode applies them: creative flight, the movement-speed
-/// attribute (speed/slowness potions), an in-progress bow draw, the
-/// first-person spyglass, and `Options.screenEffectScale`.
+/// The frame's vanilla FOV environment: `AbstractClientPlayer`
+/// `.getFieldOfViewModifier` inputs, plus the two camera-derived terms
+/// `GameRenderer.getFov` applies outside that modifier (the water/lava
+/// pull-in and the death zoom). Rows run in the bytecode's order: creative
+/// flight, the movement-speed attribute (speed/slowness and sprint), an
+/// in-progress bow draw, the first-person spyglass, then the
+/// `screenEffectScale` lerp.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FovModifierInputs {
     /// `Abilities.flying` — the creative-flight `*1.1`.
     pub flying: bool,
-    /// `Attributes.MOVEMENT_SPEED` relative to the ability's walking speed:
-    /// `1.0` is an unmodified player, `1.3` the vanilla sprint boost.
+    /// `Attributes.MOVEMENT_SPEED` relative to the ability's walking speed
+    /// before the sprint modifier: `1.0` is an unmodified player.
     pub movement_speed_ratio: f32,
+    /// `LocalPlayer.isSprinting()` — the `ADD_MULTIPLIED_TOTAL 0.3` speed
+    /// modifier, i.e. the vanilla `1.3` ratio and its `1.15` FOV row.
+    pub sprinting: bool,
     /// `LivingEntity.getTicksUsingItem()` while [`Self::bow_drawn`] holds.
     pub bow_draw_ticks: f32,
     /// A bow is being drawn right now.
@@ -675,6 +697,11 @@ pub struct FovModifierInputs {
     pub spyglass_scoped: bool,
     /// `Options.screenEffectScale`; the modifier is lerped from `1.0`.
     pub fov_effect_scale: f32,
+    /// `Camera.getFluidInCamera()` is water or lava — `GameRenderer.getFov`
+    /// scales the FOV by `6/7` for either.
+    pub submerged: bool,
+    /// `LivingEntity.deathTime` (`0.0` while alive) — the death zoom divisor.
+    pub death_ticks: f32,
 }
 
 impl Default for FovModifierInputs {
@@ -682,10 +709,13 @@ impl Default for FovModifierInputs {
         Self {
             flying: false,
             movement_speed_ratio: 1.0,
+            sprinting: false,
             bow_draw_ticks: 0.0,
             bow_drawn: false,
             spyglass_scoped: false,
             fov_effect_scale: DEFAULT_FOV_EFFECT_SCALE,
+            submerged: false,
+            death_ticks: 0.0,
         }
     }
 }
@@ -693,8 +723,10 @@ impl Default for FovModifierInputs {
 /// Ordered `FovPipeline`: `AbstractClientPlayer.getFieldOfViewModifier`
 /// followed by `GameRenderer`'s screen-effect lerp. Every row multiplies
 /// into the running modifier; a scoped spyglass returns `0.1` before any
-/// other row, and the final `Mth.lerp(fovEffectScale, 1.0, modifier)`
-/// folds the accessibility scale in so `0.0` leaves the FOV untouched.
+/// other row — vanilla returns it ahead of the `screenEffectScale` lerp, so
+/// the accessibility scale never softens the scope — and the final
+/// `Mth.lerp(fovEffectScale, 1.0, modifier)` folds the scale in so `0.0`
+/// leaves the FOV untouched.
 fn compute_vanilla_fov_modifier(inputs: &FovModifierInputs) -> f32 {
     if inputs.spyglass_scoped {
         return SPYGLASS_FOV_MODIFIER;
@@ -703,12 +735,20 @@ fn compute_vanilla_fov_modifier(inputs: &FovModifierInputs) -> f32 {
     if inputs.flying {
         modifier *= FLYING_FOV_BOOST;
     }
-    let speed = if inputs.movement_speed_ratio.is_finite() {
+    let mut speed = if inputs.movement_speed_ratio.is_finite() {
         inputs.movement_speed_ratio.max(0.0)
     } else {
         1.0
     };
+    if inputs.sprinting {
+        speed += SPRINT_SPEED_RATIO_STEP;
+    }
     modifier *= (speed + 1.0) * 0.5;
+    // Vanilla falls back to a neutral modifier when the walking speed is
+    // zero or the row produced a non-finite value.
+    if !modifier.is_finite() {
+        modifier = 1.0;
+    }
     if inputs.bow_drawn {
         let draw = if inputs.bow_draw_ticks.is_finite() {
             (inputs.bow_draw_ticks / BOW_FOV_DRAW_TICKS).clamp(0.0, 1.0)
@@ -718,7 +758,38 @@ fn compute_vanilla_fov_modifier(inputs: &FovModifierInputs) -> f32 {
         modifier *= 1.0 - draw * draw * BOW_FOV_DRAW_SHRINK;
     }
     let scale = finite_clamp(inputs.fov_effect_scale, DEFAULT_FOV_EFFECT_SCALE, 0.0, 1.0);
-    1.0 + (modifier - 1.0) * scale
+    let lerped = 1.0 + (modifier - 1.0) * scale;
+    if lerped.is_finite() {
+        lerped
+    } else {
+        1.0
+    }
+}
+
+/// `GameRenderer.getFov`'s `6/7` water/lava pull-in, folded through
+/// `Options.screenEffectScale` so `0.0` leaves the setting FOV alone.
+fn vanilla_fluid_fov_modifier(submerged: bool, fov_effect_scale: f32) -> f32 {
+    if !submerged {
+        return 1.0;
+    }
+    let scale = finite_clamp(fov_effect_scale, DEFAULT_FOV_EFFECT_SCALE, 0.0, 1.0);
+    1.0 + (WATER_FOV_MODIFIER - 1.0) * scale
+}
+
+/// `GameRenderer.getFov`'s death zoom:
+/// `d /= (1 - 500 / (min(deathTime + partialTick, 20) + 500)) * 2 + 1`.
+/// `0.0` ticks (alive) returns `1.0`.
+fn vanilla_death_fov_divisor(death_ticks: f32) -> f32 {
+    if !death_ticks.is_finite() || death_ticks <= 0.0 {
+        return 1.0;
+    }
+    let ticks = death_ticks.min(DEATH_FOV_MAX_TICKS);
+    let divisor = (1.0 - DEATH_FOV_DIVISOR_SCALE / (ticks + DEATH_FOV_DIVISOR_SCALE)) * 2.0 + 1.0;
+    if divisor.is_finite() && divisor > 0.0 {
+        divisor
+    } else {
+        1.0
+    }
 }
 
 /// `GameRenderer.bobHurt` camera tilt, split onto the two axes a yaw/pitch
@@ -893,8 +964,17 @@ pub struct CameraController {
     mode: CameraMode,
     zoom: ZoomState,
     base_fov_deg: f32,
-    base_sensitivity: f32,
-    sprint_blend: f32,
+    /// Vanilla slider percent / 100: `1.0` is the vanilla `100 %` default,
+    /// i.e. the raw `Options.sensitivity` value `0.5` ([`Self::mouse_option`]).
+    sensitivity_percent: f32,
+    /// `GameRenderer.fov` — `getFieldOfViewModifier` smoothed by
+    /// [`Self::tick`] and clamped to `FOV_MODIFIER_MIN..=FOV_MODIFIER_MAX`.
+    fov_modifier: f32,
+    /// `GameRenderer.oldFov` — the previous tick's value, so the rendered FOV
+    /// can lerp across the current tick's partial time.
+    old_fov_modifier: f32,
+    /// Seconds elapsed inside the current 20 Hz smoothing tick.
+    fov_tick_phase: f32,
     fov_inputs: FovModifierInputs,
 }
 
@@ -905,7 +985,8 @@ impl Default for CameraController {
 }
 
 impl CameraController {
-    /// `sensitivity` multiplies the shared camera mouse-look speed.
+    /// `sensitivity` is the UI slider percent divided by 100 (`1.0` = the
+    /// vanilla `100 %` default); the raw vanilla option is half of it.
     pub fn new(fov_deg: f32, sensitivity: f32, zoom_divisor: f32) -> Self {
         let mut controller = Self {
             mode: CameraMode::FirstPerson,
@@ -913,8 +994,10 @@ impl CameraController {
             // not reset the current interpolated zoom factor.
             zoom: ZoomState::with_zoom_divisor(1.0, zoom_divisor),
             base_fov_deg: 70.0,
-            base_sensitivity: 1.0,
-            sprint_blend: 0.0,
+            sensitivity_percent: 1.0,
+            fov_modifier: 1.0,
+            old_fov_modifier: 1.0,
+            fov_tick_phase: 0.0,
             fov_inputs: FovModifierInputs::default(),
         };
         controller.apply_settings(fov_deg, sensitivity, zoom_divisor);
@@ -935,9 +1018,10 @@ impl CameraController {
     }
 
     /// Apply live settings while retaining the current zoom transition.
+    /// `sensitivity` is the UI slider percent / 100 (see [`Self::new`]).
     pub fn apply_settings(&mut self, fov_deg: f32, sensitivity: f32, zoom_divisor: f32) {
         self.base_fov_deg = finite_clamp(fov_deg, 70.0, 10.0, 120.0);
-        self.base_sensitivity = finite_clamp(sensitivity, 1.0, 0.01, 10.0);
+        self.sensitivity_percent = finite_clamp(sensitivity, 1.0, 0.01, 10.0);
         self.zoom.set_zoom_divisor(zoom_divisor);
     }
 
@@ -946,7 +1030,20 @@ impl CameraController {
     }
 
     pub fn base_sensitivity(&self) -> f32 {
-        self.base_sensitivity
+        self.sensitivity_percent
+    }
+
+    /// Raw vanilla `Options.sensitivity` value behind the slider
+    /// (`0.05..=1.0`): the percent the options screen prints is `2 ×` this,
+    /// so the `100 %` default is `0.5`.
+    pub fn mouse_option(&self) -> f32 {
+        (self.sensitivity_percent * 0.5).clamp(0.0, 1.0)
+    }
+
+    /// Degrees of yaw/pitch one mouse pixel turns the camera — vanilla's
+    /// `1.2 × (option × 0.6 + 0.2)³` curve for this slider position.
+    pub fn mouse_deg_per_px(&self) -> f32 {
+        vanilla_mouse_deg_per_px(self.mouse_option())
     }
 
     pub fn zoom_divisor(&self) -> f32 {
@@ -970,50 +1067,79 @@ impl CameraController {
         self.zoom.is_zoomed()
     }
 
-    /// Advance smooth zoom and the 10% sprint FOV transition using frame dt.
+    /// Advance the smooth zoom and one step of vanilla's 20 Hz FOV
+    /// smoothing (`GameRenderer.tick`), then report this frame's FOV.
     pub fn tick(&mut self, dt: f32, sprinting: bool) -> f32 {
         self.zoom.tick(dt);
         let dt = finite_clamp(dt, 0.0, 0.0, 0.25);
-        let target = if sprinting { 1.0 } else { 0.0 };
-        let blend = 1.0 - (-SPRINT_FOV_SMOOTHING_RATE * dt).exp();
-        self.sprint_blend += (target - self.sprint_blend) * blend;
+        self.fov_inputs.sprinting = sprinting;
+        self.fov_tick_phase += dt;
+        while self.fov_tick_phase >= GAME_TICK_SECS {
+            self.fov_tick_phase -= GAME_TICK_SECS;
+            // `GameRenderer.tick`: remember the old value, then move the
+            // modifier halfway toward this tick's `getFieldOfViewModifier`.
+            self.old_fov_modifier = self.fov_modifier;
+            let target = compute_vanilla_fov_modifier(&self.fov_inputs);
+            self.fov_modifier = (self.fov_modifier
+                + (target - self.fov_modifier) * FOV_MODIFIER_SMOOTHING_STEP)
+                .clamp(FOV_MODIFIER_MIN, FOV_MODIFIER_MAX);
+        }
         self.effective_fov_deg()
     }
 
-    /// Effective vertical projection FOV: the zoom factor, the ordered
-    /// vanilla `FovPipeline`, and the smoothed sprint layer on top.
+    /// Fraction of the current 20 Hz tick already simulated — the
+    /// `partialTick` `GameRenderer.getFov` lerps the modifier with.
+    fn fov_partial_tick(&self) -> f32 {
+        (self.fov_tick_phase / GAME_TICK_SECS).clamp(0.0, 1.0)
+    }
+
+    /// Effective vertical projection FOV: the Megu hold-zoom, vanilla's
+    /// smoothed `getFieldOfViewModifier`, and the two `GameRenderer.getFov`
+    /// camera terms (the water/lava pull-in and the death zoom). Vanilla
+    /// bounds the rendered FOV through the modifier clamp alone, so a sprint
+    /// or speed row can raise it past the setting.
     pub fn effective_fov_deg(&self) -> f32 {
-        let modifier = compute_vanilla_fov_modifier(&self.fov_inputs)
-            * (1.0 + SPRINT_FOV_BOOST * self.sprint_blend);
-        let fov = self.base_fov_deg / self.zoom.zoom_factor() * modifier;
-        if self.fov_inputs.spyglass_scoped {
-            // Vanilla's scoped spyglass sits far below the gameplay FOV
-            // floor (`0.1 ×` the setting), so it bypasses the 10°..120°
-            // safety rail instead of clipping at 10°.
-            return finite_clamp(fov, 10.0, 1.0, 120.0);
+        let partial = self.fov_partial_tick();
+        let modifier =
+            self.old_fov_modifier + (self.fov_modifier - self.old_fov_modifier) * partial;
+        let modifier = modifier
+            * vanilla_fluid_fov_modifier(
+                self.fov_inputs.submerged,
+                self.fov_inputs.fov_effect_scale,
+            );
+        let fov = self.base_fov_deg / self.zoom.zoom_factor() * modifier
+            / vanilla_death_fov_divisor(self.fov_inputs.death_ticks + partial);
+        if fov.is_finite() {
+            fov
+        } else {
+            self.base_fov_deg
         }
-        finite_clamp(fov, self.base_fov_deg, 10.0, 120.0)
     }
 
     /// Refresh the `getFieldOfViewModifier` environment consumed by
     /// [`Self::effective_fov_deg`]; the window samples it once per frame.
+    /// [`Self::tick`] owns [`FovModifierInputs::sprinting`] — vanilla reads
+    /// `LocalPlayer.isSprinting()` on the game clock — so that flag is
+    /// refreshed before the next smoothing step.
     pub fn set_fov_environment(&mut self, inputs: FovModifierInputs) {
         self.fov_inputs = inputs;
     }
 
+    /// Zoom-scaled slider percent (`0.10..=2.00`) — the Megu hold-zoom's
+    /// linear speed factor. Vanilla look uses [`Self::mouse_deg_per_px`]; this
+    /// accessor keeps the zoom scaling observable for non-vanilla consumers.
     pub fn effective_sensitivity(&self) -> f32 {
-        self.zoom.scaled_sensitivity(self.base_sensitivity)
+        self.zoom.scaled_sensitivity(self.sensitivity_percent)
     }
 
-    /// Apply raw device mouse motion to the player's orientation.
+    /// Apply raw device mouse motion to the player's orientation with the
+    /// vanilla cubic sensitivity curve and the hold-zoom speed scaling.
     pub fn apply_mouse_look(&self, camera: &mut Camera, dx: f64, dy: f64) {
         if !dx.is_finite() || !dy.is_finite() {
             return;
         }
-        camera.apply_mouse_look(
-            dx * f64::from(self.effective_sensitivity()),
-            dy * f64::from(self.effective_sensitivity()),
-        );
+        let deg_per_px = f64::from(self.zoom.scaled_sensitivity(self.mouse_deg_per_px()));
+        camera.turn_deg(dx * deg_per_px, -dy * deg_per_px);
     }
 
     /// Derived render camera. Does not change player movement or network pose.
@@ -1947,6 +2073,9 @@ pub struct GpuApp {
     active: Option<ActiveWindow>,
     camera: Camera,
     camera_controller: CameraController,
+    /// `LivingEntity.deathTime` in seconds: the window counts from the frame
+    /// `is_dead()` latches, capped at the vanilla 20-tick death zoom.
+    death_clock_secs: f32,
     spectator_view: Option<SpectatorView>,
     keys: Keys,
     input_router: WindowInputRouter,
@@ -2795,6 +2924,7 @@ impl GpuApp {
             active: None,
             camera,
             camera_controller: CameraController::new(render_config.fov_deg as f32, 1.0, 4.0),
+            death_clock_secs: 0.0,
             spectator_view: None,
             keys: Keys::default(),
             input_router: WindowInputRouter::default(),
@@ -6017,8 +6147,16 @@ impl GpuApp {
         &self.render_config
     }
 
+    /// This frame's effective vertical FOV in degrees — the world camera's
+    /// value, so a later first-person hand pass can project the held item
+    /// with the same FOV instead of pinning its own constant.
+    pub fn effective_fov_deg(&self) -> f32 {
+        self.camera_controller.effective_fov_deg()
+    }
+
     /// Camera values can also be updated by a settings source with FOV,
-    /// sensitivity and zoom-divisor controls.
+    /// sensitivity and zoom-divisor controls; `sensitivity` is the UI slider
+    /// percent / 100 (`1.0` = vanilla's `100 %` default).
     pub fn apply_camera_settings(&mut self, fov_deg: f32, sensitivity: f32, zoom_divisor: f32) {
         self.camera_controller
             .apply_settings(fov_deg, sensitivity, zoom_divisor);
@@ -9125,13 +9263,14 @@ impl GpuApp {
                 .camera_controller
                 .clip_view_camera(&self.camera, |cell| self.camera_cell_is_solid(cell));
             camera.roll_rad += self.hurt_tilt.roll_rad;
-            camera.pitch_deg = (camera.pitch_deg + self.hurt_tilt.pitch_deg).clamp(-89.9, 89.9);
+            camera.pitch_deg = (camera.pitch_deg + self.hurt_tilt.pitch_deg)
+                .clamp(-VANILLA_PITCH_LIMIT_DEG, VANILLA_PITCH_LIMIT_DEG);
             return camera;
         };
         Camera {
             position: view.eye.map(|axis| axis as f32),
             yaw_deg: (view.yaw + 180.0).rem_euclid(360.0),
-            pitch_deg: (-view.pitch).clamp(-89.9, 89.9),
+            pitch_deg: (-view.pitch).clamp(-VANILLA_PITCH_LIMIT_DEG, VANILLA_PITCH_LIMIT_DEG),
             fov_deg: self.camera_controller.effective_fov_deg(),
             roll_rad: 0.0,
             ..self.camera
@@ -9168,26 +9307,50 @@ impl GpuApp {
         } else {
             0.0
         };
+        // `LivingEntity.deathTime`: 20 Hz ticks since the death pose latched,
+        // which is what `GameRenderer.getFov`'s death zoom reads.
+        let dead = self.live.as_ref().is_some_and(LiveSession::is_dead);
+        self.death_clock_secs = if dead {
+            (self.death_clock_secs + dt.clamp(0.0, 0.25))
+                .min(DEATH_FOV_MAX_TICKS * GAME_TICK_SECS)
+        } else {
+            0.0
+        };
         let inputs = self.fov_modifier_inputs();
         self.camera_controller.set_fov_environment(inputs);
         self.hurt_tilt = self.current_hurt_tilt();
     }
 
-    /// `AbstractClientPlayer.getFieldOfViewModifier` inputs the live session
-    /// can supply: creative flight, the speed/slowness effects behind the
-    /// movement-speed attribute, a bow draw, and a first-person spyglass.
+    /// `LivingEntity.deathTime` for the FOV environment (`0.0` while alive).
+    fn death_ticks(&self) -> f32 {
+        self.death_clock_secs / GAME_TICK_SECS
+    }
+
+    /// The frame's vanilla FOV environment: creative flight, the
+    /// speed/slowness effects behind the movement-speed attribute, the
+    /// water/lava pull-in, the death zoom, and — while a use is held — the
+    /// bow draw and the first-person spyglass. Sprint rides
+    /// [`CameraController::tick`]'s flag instead, because vanilla applies it
+    /// as a movement-speed attribute modifier.
     fn fov_modifier_inputs(&self) -> FovModifierInputs {
-        let mut inputs = FovModifierInputs::default();
+        let mut inputs = FovModifierInputs {
+            death_ticks: self.death_ticks(),
+            ..FovModifierInputs::default()
+        };
         let Some(live) = self.live.as_ref() else {
             return inputs;
         };
+        // `Camera.getFluidInCamera()`: water and lava share the `6/7` row.
+        inputs.submerged = live.player_eye_submerged();
         if live.is_dead() {
+            // A dead player holds no item and cannot fly, so every
+            // `getFieldOfViewModifier` row is neutral; the death zoom above
+            // carries the pose.
             return inputs;
         }
         inputs.flying = live.player_abilities.flying();
-        // Speed/slowness attribute modifiers only — the sprint attribute
-        // boost rides the smoothed `SPRINT_FOV_BOOST` layer in
-        // `CameraController::effective_fov_deg`, so it is not counted twice.
+        // Speed/slowness attribute modifiers only — the sprint modifier is
+        // the separate `sprinting` flag, so it is never counted twice.
         inputs.movement_speed_ratio = status_effect_speed_ratio(&live.hud.status_effects);
         let Some(item) = session_use_item_name(live) else {
             return inputs;
@@ -10158,7 +10321,8 @@ impl GpuApp {
                 pose.feet[2] as f32,
             ];
             self.camera.yaw_deg = (pose.yaw + 180.0).rem_euclid(360.0);
-            self.camera.pitch_deg = (-pose.pitch).clamp(-89.9, 89.9);
+            self.camera.pitch_deg =
+                (-pose.pitch).clamp(-VANILLA_PITCH_LIMIT_DEG, VANILLA_PITCH_LIMIT_DEG);
         }
         // Phase-1 seamless transfer: the committed crossfade advances
         // on the monotonic frame delta (Instant — zero SystemTime),
@@ -10188,7 +10352,8 @@ impl GpuApp {
             let pose_pitch = -self.camera.pitch_deg;
             if let Some((yaw, pitch)) = live.poll_player_look_at(pose_yaw, pose_pitch, dt) {
                 self.camera.yaw_deg = (yaw + 180.0).rem_euclid(360.0);
-                self.camera.pitch_deg = (-pitch).clamp(-89.9, 89.9);
+                self.camera.pitch_deg =
+                    (-pitch).clamp(-VANILLA_PITCH_LIMIT_DEG, VANILLA_PITCH_LIMIT_DEG);
             }
             // This frame's look basis, after every camera/look update: the
             // physics step, the render camera, both crosshair raycasts, the
@@ -18691,16 +18856,18 @@ mod viewmodel_wiring_tests {
     }
 
     /// Vanilla `AbstractClientPlayer.getFieldOfViewModifier` rows, in order:
-    /// normal, sprint (speed attribute), speed/slowness, bow draw, scoped
-    /// spyglass, then the `screenEffectScale` lerp.
+    /// normal, sprint (the speed attribute's `+0.3` modifier), speed/slowness,
+    /// bow draw, scoped spyglass, then the `screenEffectScale` lerp — plus the
+    /// two `GameRenderer.getFov` terms the modifier does not carry (water/lava
+    /// and the death zoom) and the per-tick smoothing.
     #[test]
-    fn fov_pipeline_matches_the_five_vanilla_rows() {
+    fn fov_pipeline_matches_the_vanilla_rows() {
         let rows = [
             ("normal", FovModifierInputs::default(), 1.0f32),
             (
                 "sprint",
                 FovModifierInputs {
-                    movement_speed_ratio: 1.3,
+                    sprinting: true,
                     ..FovModifierInputs::default()
                 },
                 1.15,
@@ -18736,6 +18903,7 @@ mod viewmodel_wiring_tests {
                     spyglass_scoped: true,
                     flying: true,
                     movement_speed_ratio: 1.3,
+                    sprinting: true,
                     bow_drawn: true,
                     bow_draw_ticks: BOW_FOV_DRAW_TICKS,
                     ..FovModifierInputs::default()
@@ -18783,6 +18951,7 @@ mod viewmodel_wiring_tests {
         // Degenerate inputs stay finite and neutral.
         let nan = compute_vanilla_fov_modifier(&FovModifierInputs {
             movement_speed_ratio: f32::NAN,
+            sprinting: true,
             bow_drawn: true,
             bow_draw_ticks: f32::INFINITY,
             fov_effect_scale: f32::NAN,
@@ -18790,21 +18959,90 @@ mod viewmodel_wiring_tests {
         });
         assert!((nan - 1.0).abs() < 1e-6, "degenerate row: {nan}");
 
+        // Water and lava share `GameRenderer.getFov`'s `6/7` pull-in, folded
+        // through `screenEffectScale`.
+        assert!((vanilla_fluid_fov_modifier(false, 1.0) - 1.0).abs() < 1e-6);
+        assert!((vanilla_fluid_fov_modifier(true, 1.0) - WATER_FOV_MODIFIER).abs() < 1e-6);
+        assert!((vanilla_fluid_fov_modifier(true, 0.0) - 1.0).abs() < 1e-6);
+
+        // Death zoom divides by `(1 - 500/(ticks + 500)) * 2 + 1`, i.e. `14/13`
+        // at the 20-tick cap.
+        assert_eq!(vanilla_death_fov_divisor(0.0), 1.0);
+        assert!((vanilla_death_fov_divisor(DEATH_FOV_MAX_TICKS) - 14.0 / 13.0).abs() < 1e-6);
+
+        // `GameRenderer.tick` moves the modifier half-way each tick and
+        // `getFov` lerps the last two ticks across the partial tick.
         let mut controller = CameraController::new(70.0, 1.0, 4.0);
         assert_eq!(controller.effective_fov_deg(), 70.0);
         controller.set_fov_environment(FovModifierInputs {
             flying: true,
             ..FovModifierInputs::default()
         });
-        assert!((controller.effective_fov_deg() - 77.0).abs() < 1e-4);
+        for _ in 0..40 {
+            controller.tick(GAME_TICK_SECS * 0.5, false);
+        }
+        assert!((controller.effective_fov_deg() - 77.0).abs() < 1e-3);
         controller.set_fov_environment(FovModifierInputs {
             spyglass_scoped: true,
             ..FovModifierInputs::default()
         });
+        for _ in 0..40 {
+            controller.tick(GAME_TICK_SECS * 0.5, false);
+        }
         assert!(
-            (controller.effective_fov_deg() - 7.0).abs() < 1e-4,
-            "the scoped spyglass must reach vanilla's 0.1x, not the 10 degree floor"
+            (controller.effective_fov_deg() - 7.0).abs() < 1e-3,
+            "the scoped spyglass must reach vanilla's 0.1x, not a 10 degree floor"
         );
+
+        let mut drowned = CameraController::new(70.0, 1.0, 4.0);
+        drowned.set_fov_environment(FovModifierInputs {
+            submerged: true,
+            ..FovModifierInputs::default()
+        });
+        assert!((drowned.effective_fov_deg() - 60.0).abs() < 1e-3);
+
+        let mut dying = CameraController::new(70.0, 1.0, 4.0);
+        dying.set_fov_environment(FovModifierInputs {
+            death_ticks: DEATH_FOV_MAX_TICKS,
+            ..FovModifierInputs::default()
+        });
+        assert!((dying.effective_fov_deg() - 65.0).abs() < 1e-3);
+    }
+
+    /// Vanilla mouse look: `Options.sensitivity` (`0.5` is the `100 %` the
+    /// options screen prints) runs through `MouseHandler`'s cube and
+    /// `Entity.turn`'s `0.15F` per-pixel factor, with the pitch pinned to
+    /// `±90°`.
+    #[test]
+    fn mouse_look_uses_the_vanilla_cubic_curve_and_pitch_limit() {
+        assert!((vanilla_mouse_deg_per_px(0.0) - 0.0096).abs() < 1e-7);
+        assert!((vanilla_mouse_deg_per_px(0.5) - 0.15).abs() < 1e-7);
+        assert!((vanilla_mouse_deg_per_px(1.0) - 0.6144).abs() < 1e-6);
+        // Only the `0.0..=1.0` slider domain is meaningful.
+        assert_eq!(vanilla_mouse_deg_per_px(2.0), vanilla_mouse_deg_per_px(1.0));
+
+        // `UiSettings::mouse_sensitivity_f32()` feeds the controller, so
+        // `100 %` (= `1.0`) is the vanilla option `0.5`.
+        let controller = CameraController::new(70.0, 1.0, 4.0);
+        assert!((controller.mouse_option() - 0.5).abs() < 1e-6);
+        assert!((controller.mouse_deg_per_px() - 0.15).abs() < 1e-6);
+
+        let mut camera = Camera::default();
+        let yaw = camera.yaw_deg;
+        controller.apply_mouse_look(&mut camera, 10.0, 0.0);
+        assert!((camera.yaw_deg - (yaw + 1.5).rem_euclid(360.0)).abs() < 1e-4);
+        let pitch = camera.pitch_deg;
+        controller.apply_mouse_look(&mut camera, 0.0, 10.0);
+        assert!((camera.pitch_deg - (pitch - 1.5)).abs() < 1e-4);
+        // Vanilla `Entity.turn` clamps the pitch to `±90`, inclusive.
+        controller.apply_mouse_look(&mut camera, 0.0, 10_000.0);
+        assert_eq!(camera.pitch_deg, -90.0);
+        controller.apply_mouse_look(&mut camera, 0.0, -20_000.0);
+        assert_eq!(camera.pitch_deg, 90.0);
+        // The view basis stays orthonormal at the pole.
+        let up = camera.up_vector();
+        assert!((up[0] * up[0] + up[1] * up[1] + up[2] * up[2] - 1.0).abs() < 1e-5);
+        assert!(camera.forward_vector()[1] > 0.999);
     }
 
     /// Vanilla `GameRenderer.bobHurt`: `sin(f⁴ · π) · 14°` rises out of the
