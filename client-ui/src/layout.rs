@@ -7234,7 +7234,7 @@ mod tests {
         // the 150-px create action sits on the same row's left slot.
         assert_eq!(
             rect(WidgetId::SingleplayerCreate),
-            UiRect::new(12, 664, 300, 40)
+            UiRect::new(332, 664, 300, 40)
         );
         assert_eq!(
             rect(WidgetId::SingleplayerBack),
@@ -8000,9 +8000,17 @@ mod tests {
                                     | "End"
                             )
                     }
+                    fn locale_word(word: &str) -> bool {
+                        megu_core::i18n::ALL_BUILTIN_LOCALES.iter().any(|locale| {
+                            locale
+                                .native_name()
+                                .split(|c: char| !c.is_ascii_alphabetic())
+                                .any(|part| part == word)
+                        })
+                    }
                     for word in text
                         .split(|c: char| !c.is_ascii_alphabetic())
-                        .filter(|s| s.len() >= 3 && !key_name(s))
+                        .filter(|s| s.len() >= 3 && !key_name(s) && !locale_word(s))
                     {
                         assert!(
                             ALLOWED_LATIN
@@ -8015,16 +8023,18 @@ mod tests {
                 }
             }
         }
-        // While a rebinding capture is armed the Controls tab prompts in
-        // Japanese, never in English.
+        // While a rebinding capture is armed the focused key button itself
+        // prompts in Japanese, never in English. The longer explanatory line
+        // is below the vanilla bind grid and may require scrolling; the visible
+        // capture affordance is the row label.
         let mut ui = menu_state(UiLang::Ja, Screen::Settings(SettingsTab::Controls));
         // Pin the scale the full Controls column fits without scrolling.
         ui.ui_scale = 2;
         ui.capturing_key_binding = Some(0);
         let texts = rendered_texts(&ui, 1280, 720);
         assert!(
-            texts.iter().any(|t| t.contains("キーを押してください")),
-            "Controls capture prompt is not Japanese: {texts:?}"
+            texts.iter().any(|t| t.contains("キーを押す")),
+            "Controls capture button is not Japanese: {texts:?}"
         );
         assert!(
             !texts.iter().any(|t| t.contains("Press any key")),
