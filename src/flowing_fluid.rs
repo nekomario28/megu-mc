@@ -824,9 +824,10 @@ fn run_flow<W: Reader>(
     {
         if other != liquid {
             let reaction = match (liquid, other) {
-                // `LavaFluid.spreadTo(Direction.DOWN)` turns a `LiquidBlock` below into
-                // `minecraft:stone` — whatever fluid that block carried.
-                (Liquid::Vanilla(Kind::Lava), _) => {
+                // `LavaFluid.spreadTo(Direction.DOWN)` turns a water `LiquidBlock`
+                // below into `minecraft:stone`. Another modded fluid is not water,
+                // so it must not take this vanilla stone arm.
+                (Liquid::Vanilla(Kind::Lava), Liquid::Vanilla(Kind::Water)) => {
                     Some(Reaction::Solidification(Solidification::Stone))
                 }
                 // Water spreading down onto lava.
@@ -1821,6 +1822,23 @@ mod tests {
             plan.solidifications,
             vec![((0, -1, 0), Solidification::Stone)]
         );
+    }
+
+    #[test]
+    fn lava_above_a_modded_fluid_does_not_take_the_vanilla_stone_arm() {
+        let mut world = ModWorld::with_floor(2, 0);
+        world.put(
+            (0, 0, 0),
+            LiquidCell::Fluid {
+                liquid: Liquid::Vanilla(Kind::Lava),
+                level: 0,
+            },
+        );
+        world.put((0, -1, 0), ModWorld::custom(7, 0));
+
+        let plan = tick_in_dim(&mut world, (0, 0, 0), Kind::Lava, true, false, 0).unwrap();
+        assert_eq!(plan.solidifications, Vec::new());
+        assert_eq!(plan.writes, Vec::new());
     }
 
     #[test]

@@ -276,7 +276,7 @@ impl NoisePreset {
 /// The constants keep `DimId::Overworld` / `DimId::Nether` / `DimId::End` valid in
 /// expressions AND match patterns, so the enum conversion touches no call-site syntax.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) struct DimId(u32);
+pub struct DimId(u32);
 
 impl DimId {
     /// Vanilla slot 0.
