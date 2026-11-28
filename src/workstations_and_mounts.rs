@@ -654,7 +654,12 @@ impl GrindstoneMenu {
         let left = above_max - comp_varint(&above.2, COMP_DAMAGE).unwrap_or(0);
         let right = below_max - comp_varint(&below.2, COMP_DAMAGE).unwrap_or(0);
         let combined = left + right + max * 5 / 100;
-        let damageable = wm_stack_max_damage(above).is_some();
+        // `ItemStack.isDamageableItem` is `has(MAX_DAMAGE) && !has(UNBREAKABLE)
+        // && has(DAMAGE)`. A component patch cannot take the prototype's DAMAGE
+        // away, so the sparse model only has to honour the UNBREAKABLE override:
+        // an unbreakable item is not damageable and takes the stackable branch.
+        let damageable = wm_stack_max_damage(above).is_some()
+            && comp_get(&above.2, COMP_UNBREAKABLE).is_none();
         let count = if damageable {
             1
         } else {
@@ -2058,6 +2063,32 @@ mod workstations_and_mounts_tests {
             (item("iron_sword"), 2, ench(&[(32, 1)])),
         );
         assert_eq!(stacked_pair.compute(), None);
+    }
+
+    #[test]
+    fn grindstone_does_not_merge_unbreakable_items_as_damageable() {
+        // `isDamageableItem` excludes UNBREAKABLE, so an unbreakable sword takes
+        // `mergeItems`' stackable branch, which needs `getMaxStackSize() >= 2` —
+        // a sword pair produces no result at all instead of a repaired one.
+        let sword = |damage: i64, unbreakable: bool| {
+            let mut comps = ench(&[]);
+            comp_set_varint(&mut comps, COMP_MAX_DAMAGE, 250);
+            comp_set_varint(&mut comps, COMP_DAMAGE, damage);
+            if unbreakable {
+                comp_set(&mut comps, COMP_UNBREAKABLE, Vec::new());
+            }
+            (item("iron_sword"), 1u8, comps)
+        };
+        let mut pair = GrindstoneMenu::default();
+        pair.set_slots(sword(200, true), sword(200, true));
+        assert_eq!(pair.compute(), None);
+        // The same pair without the component merges, so the empty result above
+        // is the UNBREAKABLE override and not the slot contents.
+        let mut plain = GrindstoneMenu::default();
+        plain.set_slots(sword(200, false), sword(200, false));
+        let (out, _) = plain.compute().expect("a damageable pair merges");
+        // remaining = 50 + 50 + floor(250*5/100) = 112 -> damage = 250 - 112.
+        assert_eq!(comp_varint(&out.2, COMP_DAMAGE), Some(138));
     }
 
     #[test]

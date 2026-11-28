@@ -955,6 +955,9 @@ fn read_saved_villager(input: &mut SaveInput<'_>) -> Result<Villager, &'static s
         day,
         restocks_today,
         last_restock,
+        // `lastRestockCheckDayTime` is not in `Villager.addAdditionalSaveData`
+        // (only `LastRestock` and `RestocksToday` are), so it reloads at 0.
+        last_restock_check_day: 0,
         last_gossip,
         last_slept: None,
         golem_detected_until: None,

@@ -4,7 +4,12 @@
 type VillageUuid = [u8; 16];
 
 const VILLAGER_DAY_TICKS: u64 = 24_000;
-const VILLAGER_RESTOCK_COOLDOWN: u64 = 2_000;
+/// `Villager.allowedToRestock`: `gameTime > lastRestockGameTime + 2400L` gates
+/// the second restock of a day.
+const VILLAGER_RESTOCK_COOLDOWN: u64 = 2_400;
+/// `Villager.shouldRestock`: `gameTime > lastRestockGameTime + 12000L` opens the
+/// restock window again even when the day-time clock has not rolled over.
+const VILLAGER_RESTOCK_WINDOW: u64 = 12_000;
 const VILLAGER_GOSSIP_COOLDOWN: u64 = 1_200;
 
 /// One relaxed atomic load guards every mod-villager seam. While no mod has
@@ -977,6 +982,10 @@ struct Villager {
     day: Option<u64>,
     restocks_today: u8,
     last_restock: Option<u64>,
+    /// Vanilla `lastRestockCheckDayTime`: the day-time clock read on the previous
+    /// `shouldRestock`, used only to detect a day boundary (`0` is vanilla's
+    /// "never sampled" sentinel for this field).
+    last_restock_check_day: u64,
     last_gossip: Option<u64>,
     /// Vanilla `LAST_SLEPT` memory: the world time this villager last fell
     /// asleep, feeding `hasRecentlySlept` for golem summons.
@@ -1115,8 +1124,10 @@ impl Villager {
         self.refresh_pois(pois);
     }
 
-    /// Day-boundary bookkeeping shared by the full tick and the LOD sleep
-    /// path: gossip decays and the twice-daily restock budget resets.
+    /// Day-boundary gossip bookkeeping shared by the full tick and the LOD
+    /// sleep path. The restock budget is *not* reset here: vanilla resets it in
+    /// `Villager.shouldRestock`, which is the only place that also owes the
+    /// catch-up demand refill.
     fn roll_day(&mut self, world_time: u64) {
         let day = world_time / VILLAGER_DAY_TICKS;
         if self.day.is_none_or(|previous| day > previous) {
@@ -1124,33 +1135,114 @@ impl Villager {
                 self.gossip.decay(day - previous);
             }
             self.day = Some(day);
-            self.restocks_today = 0;
         }
     }
 
-    /// Vanilla work-station restock: the workstation occupies its block, so the
-    /// villager works from an adjacent block — next to the job site, under two
-    /// restocks per day, `VILLAGER_RESTOCK_COOLDOWN` apart, and only when an
-    /// offer has actually been used. Returns whether a restock happened.
-    fn restock_at_job_site(&mut self, position: BlockPos, world_time: u64) -> bool {
-        if self
-            .job_site
-            .is_some_and(|site| villager_within(position, site, 1))
-            && self.restocks_today < 2
-            && self.last_restock.is_none_or(|last| {
-                world_time.saturating_sub(last) >= VILLAGER_RESTOCK_COOLDOWN
-            })
-            && self.offers.iter().any(|offer| offer.uses > 0)
-        {
+    /// Vanilla `Villager.allowedToRestock`: the first restock of a day needs no
+    /// cooldown (the count is zero), the second waits `VILLAGER_RESTOCK_COOLDOWN`
+    /// after the last one, and a third is refused outright.
+    fn allowed_to_restock(&self, world_time: u64) -> bool {
+        let last = self.last_restock.unwrap_or(0);
+        self.restocks_today == 0
+            || (self.restocks_today < 2
+                && world_time > last.saturating_add(VILLAGER_RESTOCK_COOLDOWN))
+    }
+
+    /// Vanilla `Villager.needsToRestock`: some offer was actually used.
+    fn needs_to_restock(&self) -> bool {
+        self.offers.iter().any(|offer| offer.uses > 0)
+    }
+
+    /// Vanilla `Villager.catchUpDemand`: refill the offers the remaining daily
+    /// budget still owed. `MerchantOffer.resetUses` runs *before* the demand
+    /// updates, so each `updateDemand` folds a zero-use offer back by its max
+    /// uses.
+    fn catch_up_demand(&mut self) {
+        let remaining = 2u8.saturating_sub(self.restocks_today);
+        if remaining > 0 {
             for offer in &mut self.offers {
-                offer.update_demand();
                 offer.uses = 0;
             }
-            self.last_restock = Some(world_time);
-            self.restocks_today += 1;
-            return true;
         }
-        false
+        for _ in 0..remaining {
+            for offer in &mut self.offers {
+                offer.update_demand();
+            }
+        }
+    }
+
+    /// Vanilla `Villager.resetNumberOfRestocks`: catch up the missed demand and
+    /// hand the villager a fresh daily budget.
+    fn reset_number_of_restocks(&mut self) {
+        self.catch_up_demand();
+        self.restocks_today = 0;
+    }
+
+    /// Vanilla `Villager.shouldRestock`, in vanilla's order — it mutates the
+    /// villager before it answers:
+    ///
+    /// 1. the window opens when more than `VILLAGER_RESTOCK_WINDOW` game ticks
+    ///    passed since the last stamp, or when the day-time clock crossed a day
+    ///    boundary (a `/time set` moves day time without matching game time, so
+    ///    the two gates stay separate);
+    /// 2. an open window re-stamps the game time and resets the budget, which is
+    ///    what makes a restock immediate: the count is zero again, so
+    ///    `allowed_to_restock` no longer waits out the cooldown;
+    /// 3. the answer is the cooldown gate *and* a used offer.
+    fn should_restock(&mut self, world_time: u64, day_time: u64) -> bool {
+        let mut window_open = self
+            .last_restock
+            .unwrap_or(0)
+            .saturating_add(VILLAGER_RESTOCK_WINDOW)
+            < world_time;
+        if self.last_restock_check_day > 0 {
+            window_open |= day_time / VILLAGER_DAY_TICKS
+                > self.last_restock_check_day / VILLAGER_DAY_TICKS;
+        }
+        self.last_restock_check_day = day_time;
+        if window_open {
+            self.last_restock = Some(world_time);
+            self.reset_number_of_restocks();
+        }
+        self.allowed_to_restock(world_time) && self.needs_to_restock()
+    }
+
+    /// Vanilla `Villager.restock`: fold the used offers' demand, refill them,
+    /// stamp the game time and spend one of the day's two restocks.
+    fn restock(&mut self, world_time: u64) {
+        for offer in &mut self.offers {
+            offer.update_demand();
+        }
+        for offer in &mut self.offers {
+            offer.uses = 0;
+        }
+        self.last_restock = Some(world_time);
+        self.restocks_today += 1;
+    }
+
+    /// Vanilla `WorkAtPoi`: the workstation occupies its block, so the villager
+    /// works from an adjacent block and only then evaluates `shouldRestock` — a
+    /// villager that never reaches its job site keeps its spent budget.
+    /// Returns whether a restock happened.
+    ///
+    /// `day_time` is `Level.getDayTime`. The clock here tracks it tick-for-tick,
+    /// so callers pass the same tick count until the model gains a separate
+    /// day-time stream.
+    fn restock_at_job_site(
+        &mut self,
+        position: BlockPos,
+        world_time: u64,
+        day_time: u64,
+    ) -> bool {
+        if !self
+            .job_site
+            .is_some_and(|site| villager_within(position, site, 1))
+            || !self.should_restock(world_time, day_time)
+        {
+            return false;
+        }
+        self.restock(world_time);
+        true
     }
 
     #[cfg(test)]
@@ -1180,7 +1272,7 @@ impl Villager {
             VillagerActivity::Meet => self.meeting_point,
             VillagerActivity::Rest | VillagerActivity::Panic => self.home,
             VillagerActivity::Work => {
-                self.restock_at_job_site(position, world_time);
+                self.restock_at_job_site(position, world_time, world_time);
                 self.job_site
             }
         };
@@ -1219,7 +1311,7 @@ impl Villager {
         self.refresh_pois(pois);
         self.roll_day(world_time);
         VillagerActivity::at(world_time) == VillagerActivity::Work
-            && self.restock_at_job_site(position, world_time)
+            && self.restock_at_job_site(position, world_time, world_time)
     }
 
     #[cfg(test)]
@@ -8321,11 +8413,16 @@ mod villager_raid_tests {
             (2_000, BED, 4, 0),
             (2_001, AT_WORK, 0, 1),
             (4_000, AT_WORK, 4, 1),
-            (4_001, AT_WORK, 0, 2),
+            // `allowedToRestock` waits 2400 game ticks, not 2000: 2400 after the
+            // 2001 stamp is 4401, and the comparison is strict.
+            (4_401, AT_WORK, 4, 1),
+            (4_402, AT_WORK, 0, 2),
             (6_001, AT_WORK, 4, 2),
             (8_999, AT_WORK, 4, 2),
             (9_000, AT_WORK, 4, 2),
-            (24_000, AT_WORK, 4, 0),
+            // The day boundary no longer refunds the budget on its own; the
+            // first work tick past the 12000-tick window resets it instead.
+            (24_000, AT_WORK, 4, 2),
             (26_000, AT_WORK, 0, 1),
         ] {
             villager.offers[0].uses = 4;
@@ -8336,6 +8433,103 @@ mod villager_raid_tests {
                 "tick {time}"
             );
         }
+    }
+
+    #[test]
+    fn restock_window_opens_12000_ticks_after_the_last_stamp() {
+        // `Villager.shouldRestock`: `gameTime > lastRestockGameTime + 12000L`
+        // opens the window, and opening it resets the budget, so the same call
+        // restocks immediately instead of waiting out the 2400 cooldown.
+        let (_, mut villager) = village();
+        villager.offers.push(MerchantOffer {
+            uses: 1,
+            ..offer()
+        });
+        villager.restocks_today = 2;
+        villager.last_restock = Some(2_001);
+        // Same day-time day on every call: only the game-time gate can fire.
+        villager.last_restock_check_day = 26_000;
+
+        assert!(!villager.restock_at_job_site(AT_WORK, 14_001, 26_000));
+        assert_eq!((villager.restocks_today, villager.offers[0].uses), (2, 1));
+        assert_eq!(villager.last_restock, Some(2_001));
+
+        assert!(villager.restock_at_job_site(AT_WORK, 14_002, 26_000));
+        assert_eq!(villager.restocks_today, 1, "reset to zero, then spent");
+        assert_eq!(villager.offers[0].uses, 0);
+        assert_eq!(villager.last_restock, Some(14_002));
+        // One `updateDemand` folded the single use: 0 + 1 - (4 - 1).
+        assert_eq!(villager.offers[0].demand, -2);
+    }
+
+    #[test]
+    fn restock_day_time_gate_opens_the_window_without_elapsed_game_time() {
+        // The day-time gate exists for `/time set`: the day-time clock crosses a
+        // 24000 boundary while game time barely moves.
+        let (_, mut villager) = village();
+        villager.offers.push(MerchantOffer {
+            uses: 1,
+            ..offer()
+        });
+        villager.restocks_today = 2;
+        villager.last_restock = Some(2_001);
+        villager.last_restock_check_day = 23_999;
+
+        assert!(
+            !villager.restock_at_job_site(AT_WORK, 3_000, 23_999),
+            "same day, no window"
+        );
+        assert_eq!(villager.restocks_today, 2);
+
+        assert!(
+            villager.restock_at_job_site(AT_WORK, 3_000, 27_000),
+            "the day boundary opens the window"
+        );
+        assert_eq!(villager.restocks_today, 1);
+        assert_eq!(villager.offers[0].uses, 0);
+        assert_eq!(villager.last_restock, Some(3_000));
+    }
+
+    #[test]
+    fn restock_window_catch_up_refills_the_uses_and_demand_it_owes() {
+        // `Villager.catchUpDemand`: `i = 2 - numberOfRestocksToday`; when `i` is
+        // positive every offer's uses are reset first, then `updateDemand` runs
+        // `i` times over all offers.
+        let (_, mut villager) = village();
+        villager.offers.push(MerchantOffer {
+            uses: 5,
+            ..offer()
+        });
+        villager.restocks_today = 1;
+        villager.last_restock = Some(2_001);
+        villager.last_restock_check_day = 26_000;
+
+        // One missed restock: uses reset to 0, then one demand fold of -4.
+        assert!(!villager.restock_at_job_site(AT_WORK, 14_002, 26_000));
+        assert_eq!(villager.restocks_today, 0);
+        assert_eq!(villager.offers[0].uses, 0, "catch-up refilled the offers");
+        assert_eq!(villager.offers[0].demand, -4);
+
+        // The refilled offers need a fresh use before the villager restocks
+        // again; that restock folds the demand of the *pre-reset* uses.
+        villager.offers[0].uses = 3;
+        assert!(villager.restock_at_job_site(AT_WORK, 14_003, 26_000));
+        assert_eq!(villager.restocks_today, 1);
+        assert_eq!(villager.offers[0].uses, 0);
+        assert_eq!(villager.offers[0].demand, -2);
+
+        // Two missed restocks owe two demand folds.
+        let (_, mut twice) = village();
+        twice.offers.push(MerchantOffer {
+            uses: 5,
+            ..offer()
+        });
+        twice.restocks_today = 0;
+        twice.last_restock = Some(2_001);
+        twice.last_restock_check_day = 26_000;
+        assert!(!twice.restock_at_job_site(AT_WORK, 14_002, 26_000));
+        assert_eq!(twice.offers[0].demand, -8);
+        assert_eq!(twice.restocks_today, 0);
     }
 
     fn start_raid(pois: &PoiRegistry, difficulty: RaidDifficulty, level: u8) -> Raid {
@@ -9740,9 +9934,11 @@ fn step_villager_with_lod(
         VillagerAiLodState::Active => {
             lod.stats.active_ticks += 1;
             let (_, target) = villager.tick(pois, position, world_time);
-            // `last_restock` stamped with this tick's time is the restock
-            // itself — a `restocks_today` delta misses the day-rollover case.
-            if villager.last_restock == Some(world_time) {
+            // A restock both stamps this tick's time and spends budget;
+            // `shouldRestock` opening a window also stamps the time but leaves
+            // the count at zero. A `restocks_today` delta alone would miss the
+            // restock that resets the count and then spends it in one tick.
+            if villager.last_restock == Some(world_time) && villager.restocks_today > 0 {
                 lod.stats.restocks_performed += 1;
             }
             (lod.state, target)
@@ -9841,7 +10037,8 @@ mod perf1_villager_lod_tests {
         // the vanilla twice-per-day budget.
         for (pois, villager, lod) in &mut hall {
             villager.offers[0].uses = 1;
-            step_villager_with_lod(villager, lod, pois, CELL, 5_000, confined());
+            // 2400 ticks after the 3000 stamp, strictly greater.
+            step_villager_with_lod(villager, lod, pois, CELL, 5_401, confined());
             assert_eq!(villager.restocks_today, 2);
         }
         for (pois, villager, lod) in &mut hall {

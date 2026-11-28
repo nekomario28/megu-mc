@@ -2084,6 +2084,16 @@ fn anvil_result_with_cost(
     let Ok(item) = item else {
         return (0, Err(AnvilError::InvalidInput));
     };
+    // `createResult` opens with `left.isEmpty() || !canStoreEnchantments(left)`
+    // and refuses everything, so the emptiness test above is the whole guard:
+    // `canStoreEnchantments` is `left.has(enchanted_book ? STORED_ENCHANTMENTS :
+    // ENCHANTMENTS)`, and both component types are always present on a non-empty
+    // stack — `enchantments = EMPTY` sits in `DataComponents`' shared item
+    // component map and the enchanted-book prototype carries
+    // `stored_enchantments = EMPTY`. An already-enchanted book therefore passes,
+    // just like every ordinary item; a sparse component model must not read "no
+    // patch" as "cannot store enchantments", which would refuse to rename or
+    // re-merge anything in the left slot.
     let mut output = left.clone();
     let left_work = comp_varint(&left.2, COMP_PRIOR_WORK).unwrap_or_default() as i32;
     let mut right_work = 0;
@@ -2147,13 +2157,16 @@ fn anvil_result_with_cost(
             }
         }
     }
-    if operation_cost + rename_cost == 0 {
-        return (0, Err(AnvilError::InvalidInput));
-    }
-
     let prior = i64::from(prior_work_cost(left_work)) + i64::from(prior_work_cost(right_work));
     let mut level_cost =
         (prior + operation_cost + rename_cost).clamp(0, i64::from(i32::MAX)) as i32;
+    if operation_cost + rename_cost == 0 {
+        // `createResult` writes the clamped `prior + operation` sum to the
+        // window property *before* `if (i <= 0) result = EMPTY` empties the
+        // output, so a preview with nothing to do still reports the prior-work
+        // sum it would have charged instead of zero.
+        return (level_cost, Err(AnvilError::InvalidInput));
+    }
     if operation_cost == 0 {
         level_cost = level_cost.min(39);
     } else if level_cost >= 40 && !creative {
@@ -3353,6 +3366,85 @@ mod player_mechanisms_tests {
             enchanting_offers(&stack("dirt", 1), 12345, 15).map(|offer| offer.required_level),
             [0; 3]
         );
+    }
+
+    #[test]
+    fn anvil_no_operation_still_reports_the_prior_work_sum() {
+        // `createResult` writes the clamped `prior + operation` sum to the
+        // window property before `if (i <= 0) result = EMPTY` empties the
+        // output, so a preview with nothing to do still shows the price.
+        let mut left = stack("diamond_sword", 1);
+        comp_set_varint(&mut left.2, COMP_PRIOR_WORK, 16);
+        assert_eq!(
+            anvil_result_with_cost(&left, Some(&Stack::default()), None, false),
+            (16, Err(AnvilError::InvalidInput))
+        );
+        // Both inputs contribute, exactly like `l += prior(0) + prior(1)`.
+        let mut right = stack("diamond_sword", 1);
+        comp_set_varint(&mut right.2, COMP_PRIOR_WORK, 5);
+        assert_eq!(anvil_result_with_cost(&left, Some(&right), None, true).0, 21);
+        // A fresh item has nothing to charge, so the window still reads zero.
+        assert_eq!(
+            anvil_result_with_cost(&stack("diamond_sword", 1), None, None, false),
+            (0, Err(AnvilError::InvalidInput))
+        );
+
+        // The menu reports the same property it would charge for a real repair.
+        let mut menu = AnvilMenu {
+            left,
+            right: Stack::default(),
+            ..AnvilMenu::default()
+        };
+        assert_eq!(
+            menu.result_with_cost("Diamond Sword", false),
+            (16, Err(AnvilError::InvalidInput))
+        );
+        assert_eq!(anvil_window_properties(16)[0].value, 16);
+        comp_set_varint(&mut menu.left.2, COMP_DAMAGE, 100);
+        menu.right = stack("diamond", 1);
+        assert_eq!(menu.result_with_cost("Diamond Sword", false).0, 17);
+    }
+
+    #[test]
+    fn anvil_accepts_an_already_enchanted_book_in_the_left_slot() {
+        // `canStoreEnchantments` is `has(enchanted_book ? STORED_ENCHANTMENTS :
+        // ENCHANTMENTS)`, and an enchanted book carries `stored_enchantments`, so
+        // `createResult`'s opening guard cannot refuse it — refusing would take
+        // renaming and book re-merging away from every player.
+        let mut left = enchanted_stack("enchanted_book", &[("mending", 1)]);
+        comp_set_varint(&mut left.2, COMP_PRIOR_WORK, 3);
+        assert_eq!(
+            enchantments_get(&left.2),
+            Vec::new(),
+            "an enchanted book keeps its enchantments in stored_enchantments"
+        );
+
+        let mut menu = AnvilMenu {
+            left: left.clone(),
+            ..AnvilMenu::default()
+        };
+        assert!(menu.rename("Mending"));
+        let result = menu.result("Enchanted Book", false).unwrap();
+        assert_eq!(result.level_cost, 4);
+        assert_eq!(
+            comp_get(&result.stack.2, COMP_CUSTOM_NAME),
+            Some(nbt_string("Mending").as_slice())
+        );
+        assert_eq!(
+            comp_get(&result.stack.2, COMP_STORED_ENCHANTMENTS),
+            comp_get(&left.2, COMP_STORED_ENCHANTMENTS)
+        );
+
+        // Merging a second book into it is likewise not rejected: mending caps at
+        // I, so the merge costs the book weight (`anvil_cost` 4 / 2) for one
+        // level on top of the 3 prior-work levels.
+        let merged = anvil_result(
+            &left,
+            Some(&enchanted_stack("enchanted_book", &[("mending", 1)])),
+            None,
+            false,
+        );
+        assert_eq!(merged.unwrap().level_cost, 3 + 2);
     }
 
     #[test]
