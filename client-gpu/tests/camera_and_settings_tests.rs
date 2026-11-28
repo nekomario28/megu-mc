@@ -12,6 +12,28 @@ fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+/// 60 fps frames one vanilla 20 Hz `GameRenderer.tick` spans.
+const FRAMES_PER_GAME_TICK: usize = 3;
+
+/// Advance `frames` 60 fps frames and report the last frame's FOV.
+///
+/// `GameRenderer.getFov` lerps the last two `getFieldOfViewModifier` ticks by
+/// the partial tick, so a sample taken mid-tick reads the lerp, not the tick
+/// value. Every caller passes a multiple of [`FRAMES_PER_GAME_TICK`] so the
+/// assertion sits on a game-tick boundary.
+fn tick_frames(controller: &mut CameraController, frames: usize, sprinting: bool) -> f32 {
+    assert_eq!(
+        frames % FRAMES_PER_GAME_TICK,
+        0,
+        "sample the FOV on a 20 Hz game-tick boundary"
+    );
+    let mut fov = controller.effective_fov_deg();
+    for _ in 0..frames {
+        fov = controller.tick(1.0 / 60.0, sprinting);
+    }
+    fov
+}
+
 #[test]
 fn f5_cycles_all_three_modes_and_offsets_four_blocks() {
     let mut controller = CameraController::default();
@@ -61,12 +83,10 @@ fn zoom_hold_release_and_mouse_sensitivity_interpolate_together() {
     assert_eq!(controller.effective_sensitivity(), 1.5);
 
     controller.set_zoomed(true);
-    let first_zoom_frame = controller.tick(1.0 / 60.0, false);
+    let first_zoom_frame = tick_frames(&mut controller, FRAMES_PER_GAME_TICK, false);
     assert!(first_zoom_frame < 80.0 && first_zoom_frame > 20.0);
     assert!(controller.effective_sensitivity() < 1.5);
-    for _ in 0..120 {
-        controller.tick(1.0 / 60.0, false);
-    }
+    tick_frames(&mut controller, 120, false);
     assert!((controller.effective_fov_deg() - 20.0).abs() < 0.01);
     assert!((controller.effective_sensitivity() - 0.375).abs() < 0.001);
 
@@ -77,51 +97,65 @@ fn zoom_hold_release_and_mouse_sensitivity_interpolate_together() {
     assert!(zoomed_yaw < 20.0 * 0.12 * 1.5);
 
     controller.set_zoomed(false);
-    let release_frame = controller.tick(1.0 / 60.0, false);
+    let release_frame = tick_frames(&mut controller, FRAMES_PER_GAME_TICK, false);
     assert!(release_frame > 20.0 && release_frame < 80.0);
-    for _ in 0..120 {
-        controller.tick(1.0 / 60.0, false);
-    }
+    tick_frames(&mut controller, 120, false);
     assert!((controller.effective_fov_deg() - 80.0).abs() < 0.01);
     assert!((controller.effective_sensitivity() - 1.5).abs() < 0.001);
 }
 
 #[test]
-fn sprint_boost_is_smoothed_and_fov_is_finite_and_clamped() {
+fn sprint_fov_rides_the_movement_speed_row_without_a_fov_rail() {
     let mut controller = CameraController::new(100.0, 1.0, 4.0);
+    // A non-finite frame delta does not advance the 20 Hz FOV clock.
     assert_eq!(controller.tick(f32::NAN, true), 100.0);
-    let first = controller.tick(1.0 / 60.0, true);
-    assert!(first > 100.0 && first < 110.0);
-    for _ in 0..120 {
-        controller.tick(1.0 / 60.0, true);
-    }
-    assert!((controller.effective_fov_deg() - 110.0).abs() < 0.01);
-    let first_release = controller.tick(1.0 / 60.0, false);
-    assert!(first_release < 110.0 && first_release > 100.0);
+    // `GameRenderer.tick` steps `getFieldOfViewModifier` at 20 Hz, so the
+    // first tick still reports the old modifier; the retired build blended a
+    // private 1.10 sprint boost on every frame.
+    assert_eq!(
+        tick_frames(&mut controller, FRAMES_PER_GAME_TICK, true),
+        100.0
+    );
+    // The second tick moves the modifier half-way: `200 + (115 - 100) * 0.5`.
+    assert!(
+        (tick_frames(&mut controller, FRAMES_PER_GAME_TICK, true) - 107.5).abs() < 0.01,
+        "vanilla halves the sprint modifier per 20 Hz tick"
+    );
+    tick_frames(&mut controller, 120, true);
+    // Sprint is `Attributes.MOVEMENT_SPEED`'s `ADD_MULTIPLIED_TOTAL 0.3`, so
+    // the sprint row is `((1.0 + 0.3) + 1) / 2 = 1.15`, not the private 1.10.
+    assert!((controller.effective_fov_deg() - 115.0).abs() < 0.01);
 
+    let first_release = tick_frames(&mut controller, 2 * FRAMES_PER_GAME_TICK, false);
+    assert!(first_release < 115.0 && first_release > 100.0);
+    tick_frames(&mut controller, 120, false);
+    assert!((controller.effective_fov_deg() - 100.0).abs() < 0.01);
+
+    // No 10°..120° rail: the modifier is the only bound, so a 120° setting
+    // sprints to 138° instead of clipping at 120°.
     controller.apply_settings(120.0, 1.0, 4.0);
-    for _ in 0..120 {
-        controller.tick(1.0 / 60.0, true);
-    }
-    assert_eq!(controller.effective_fov_deg(), 120.0);
+    tick_frames(&mut controller, 120, true);
+    assert!((controller.effective_fov_deg() - 138.0).abs() < 0.01);
+    // The same rule removes the old 10° floor: 10° at the 10x zoom is 1°.
     controller.apply_settings(10.0, 1.0, 10.0);
     controller.set_zoomed(true);
-    for _ in 0..120 {
-        controller.tick(1.0 / 60.0, false);
-    }
-    assert_eq!(controller.effective_fov_deg(), 10.0);
+    tick_frames(&mut controller, 120, false);
+    assert!((controller.effective_fov_deg() - 1.0).abs() < 0.01);
 
     controller.apply_settings(f32::NAN, f32::INFINITY, f32::NEG_INFINITY);
     assert_eq!(controller.base_fov_deg(), 70.0);
     assert_eq!(controller.base_sensitivity(), 1.0);
     assert_eq!(controller.zoom_divisor(), 4.0);
+
+    let mut sanitized = CameraController::default();
+    sanitized.apply_settings(f32::NAN, f32::INFINITY, f32::NEG_INFINITY);
     for dt in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        let fov = controller.tick(dt, true);
-        assert!(fov.is_finite());
-        assert!((10.0..=120.0).contains(&fov));
+        // A non-finite delta freezes the clock instead of producing NaN, so
+        // the frame keeps the setting FOV.
+        assert_eq!(sanitized.tick(dt, true), 70.0);
     }
-    controller.apply_settings(f32::INFINITY, f32::NAN, f32::NAN);
-    assert!((10.0..=120.0).contains(&controller.effective_fov_deg()));
+    sanitized.apply_settings(f32::INFINITY, f32::NAN, f32::NAN);
+    assert_eq!(sanitized.effective_fov_deg(), 70.0);
 }
 
 #[test]
@@ -162,7 +196,7 @@ fn settings_change_updates_active_camera_values_and_pacing_without_window() {
     let mut snap_zoom = CameraController::default();
     snap_zoom.set_smooth_zoom(settings.qol.smooth_zoom);
     snap_zoom.set_zoomed(true);
-    assert!((snap_zoom.tick(1.0 / 60.0, false) - 17.5).abs() < 0.001);
+    assert!((tick_frames(&mut snap_zoom, FRAMES_PER_GAME_TICK, false) - 17.5).abs() < 0.001);
 
     settings.video.fps_cap = 0;
     settings.video.vsync = true;

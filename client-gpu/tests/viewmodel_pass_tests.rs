@@ -5,8 +5,9 @@ use megu_client_gpu::renderer::{
     probe_adapters, request_gpu_device, FirstPersonUseKind, FirstPersonViewmodel,
 };
 use megu_client_gpu::viewmodel_pass::{
-    build_viewmodel_geometry, enchanted_glint_uv_offset, viewmodel_pose, FirstPersonViewmodelPass,
-    ViewmodelGeometryInfo, ViewmodelGeometryKind, ViewmodelVertex, VIEWMODEL_MAX_INDICES,
+    build_viewmodel_geometry, enchanted_glint_uv_offset, viewmodel_pose, viewmodel_transform_chain,
+    ArmModel, FirstPersonViewmodelPass, HandTransformOp, ViewmodelGeometryInfo,
+    ViewmodelGeometryKind, ViewmodelPose, ViewmodelVertex, VIEWMODEL_MAX_INDICES,
     VIEWMODEL_MAX_VERTICES, VIEWMODEL_WGSL,
 };
 use megu_client_mesh::RenderBackendPreference;
@@ -71,11 +72,28 @@ fn build(
     (info, vertices, indices)
 }
 
-fn pose(
-    vm: &FirstPersonViewmodel,
-    time_secs: f32,
-) -> megu_client_gpu::viewmodel_pass::ViewmodelPose {
+fn pose(vm: &FirstPersonViewmodel, time_secs: f32) -> ViewmodelPose {
     viewmodel_pose(vm, 16.0 / 9.0, time_secs)
+}
+
+/// Vanilla writes the hand angles in degrees and records them in radians as
+/// `degrees * PI / 180`.
+fn deg(degrees: f32) -> f32 {
+    degrees * std::f32::consts::PI / 180.0
+}
+
+/// Compare two summary poses, allowing for the float noise the chain's
+/// rotations leave in the Euler decomposition and the column norms.
+fn assert_pose_matches(actual: ViewmodelPose, expected: ViewmodelPose) {
+    assert_eq!(actual.translation, expected.translation);
+    for (actual, expected) in actual
+        .rotation
+        .iter()
+        .chain(actual.scale.iter())
+        .zip(expected.rotation.iter().chain(expected.scale.iter()))
+    {
+        assert!((actual - expected).abs() < 1e-6, "{actual} != {expected}");
+    }
 }
 
 #[test]
@@ -173,11 +191,22 @@ fn swing_animation_dips_forward_and_turns_inward() {
     let rest = pose(&vm, 0.0);
     vm.swing_progress = 0.5;
     let swinging = pose(&vm, 0.0);
+    // `applyItemArmAttackTransform` swings the item by
+    // `(-0.4 sin(√p π), 0.2 sin(√p 2π), -0.2 sin(p π))` around the
+    // `(0.56, -0.52, -0.72)` arm anchor, so mid swing drops the item toward
+    // `-Z` and pulls it toward the off-hand.
     assert!(swinging.translation[2] < rest.translation[2] - 0.10);
-    assert!(swinging.translation[0] < rest.translation[0]);
-    assert!(swinging.rotation[1] < rest.rotation[1]);
-    assert!(swinging.rotation[2] < rest.rotation[2]);
+    assert!(swinging.translation[0] < rest.translation[0] - 0.10);
     assert!(swinging.translation.iter().all(|v| v.is_finite()));
+    // Only the charge tail scales the hand, so a swing keeps unit columns.
+    assert!(
+        swinging.scale.iter().all(|v| (v - 1.0).abs() < 1e-5),
+        "swing must not scale the hand: {:?}",
+        swinging.scale
+    );
+    // Vanilla's swing is `progress`-driven and holds no wall-clock term, so
+    // the same progress instantiated at two times is the same pose.
+    assert_eq!(pose(&vm, 0.0), pose(&vm, 9.5));
 }
 
 #[test]
@@ -198,22 +227,38 @@ fn walk_bob_and_equip_progress_move_the_viewmodel() {
 
 #[test]
 fn eat_and_drink_poses_reach_mouth_with_rhythmic_bob() {
+    let resting = viewmodel(Some("minecraft:bread"), false);
+    let rest = pose(&resting, 0.0);
     for using_kind in [FirstPersonUseKind::Eat, FirstPersonUseKind::Drink] {
         let mut vm = viewmodel(Some("minecraft:bread"), false);
-        let rest = pose(&vm, 0.0);
         vm.using_kind = using_kind;
+        // Nothing consumed yet: `1 - fraction^27` is `0`, so the eat branch
+        // composes to the rest pose.
+        assert_pose_matches(pose(&vm, 0.0), rest);
         vm.use_progress = 0.5;
         let using = pose(&vm, 0.0);
-        assert!(using.translation[0] < rest.translation[0] - 0.08);
-        assert!(using.translation[1] > rest.translation[1] + 0.04);
-        assert!(using.translation[2] > rest.translation[2] + 0.04);
+        // `applyEatTransform` carries the food `0.6` blocks toward the
+        // off-hand and pulls it back toward the mouth.
+        assert!(using.translation[0] < rest.translation[0] - 0.5);
+        assert!(using.translation[2] > rest.translation[2] + 0.10);
 
+        // The chew runs on the remaining use fraction, so two phases of the
+        // bite give different poses.
         vm.use_progress = 0.125;
         let munch_a = pose(&vm, 0.0).translation;
         vm.use_progress = 0.375;
         let munch_b = pose(&vm, 0.0).translation;
         assert_ne!(munch_a, munch_b);
     }
+
+    // `UseAnim.EAT` and `UseAnim.DRINK` share one vanilla branch.
+    let mut eat = viewmodel(Some("minecraft:bread"), false);
+    eat.using_kind = FirstPersonUseKind::Eat;
+    eat.use_progress = 0.5;
+    let mut drink = viewmodel(Some("minecraft:bread"), false);
+    drink.using_kind = FirstPersonUseKind::Drink;
+    drink.use_progress = 0.5;
+    assert_pose_matches(pose(&eat, 0.0), pose(&drink, 0.0));
 }
 
 #[test]
@@ -223,35 +268,75 @@ fn bow_and_crossbow_pull_back_with_charge_tremor() {
         FirstPersonUseKind::CrossbowCharge,
     ] {
         let mut vm = viewmodel(Some("minecraft:bow"), false);
-        let rest = pose(&vm, 0.0);
         vm.using_kind = using_kind;
         vm.use_progress = 1.0;
         let drawn = pose(&vm, 0.0);
-        assert!(drawn.translation[2] > rest.translation[2] + 0.10);
-        assert!(drawn.translation[0] < rest.translation[0]);
-        let tremor_a = pose(&vm, 0.13).translation;
-        let tremor_b = pose(&vm, 0.47).translation;
-        assert_ne!(tremor_a, tremor_b);
+        // The charge tail is `translate(charge * 0.04)` then
+        // `scale(1, 1, 1 + charge * 0.2)` then the closing `Axis.YN` turn —
+        // after the draw tilt and before the cuboid placement.
+        let chain = viewmodel_transform_chain(&vm, ArmModel::Wide);
+        let ops = chain.ops();
+        assert_eq!(ops.len(), 11);
+        assert_eq!(ops[0], HandTransformOp::Translate([0.0, 0.0, 0.0]));
+        assert_eq!(
+            ops[ops.len() - 4],
+            HandTransformOp::Translate([0.0, 0.0, 0.04]),
+            "a full charge pushes the item 0.04 along +Z"
+        );
+        assert_eq!(
+            ops[ops.len() - 3],
+            HandTransformOp::Scale([1.0, 1.0, 1.2]),
+            "a full charge stretches the item 0.2 along Z"
+        );
+        assert!(matches!(ops[ops.len() - 2], HandTransformOp::RotateY(_)));
+        assert_eq!(
+            ops[ops.len() - 1],
+            HandTransformOp::Translate([0.0, 0.28, 0.0])
+        );
+        // The closing `Axis.YN` turn happens *after* the `Z` stretch, so the
+        // column norms are not the per-axis scale: `RotY(45°)` mixes the
+        // stretched `Z` column with the unit `X` column, leaving both at
+        // `√((1² + 1.2²) / 2)` while `Y` stays unit.
+        let stretched = ((1.0 + 1.2 * 1.2) / 2.0_f32).sqrt();
+        assert!(
+            (drawn.scale[0] - stretched).abs() < 1e-4,
+            "drawn X column: {}",
+            drawn.scale[0]
+        );
+        assert!((drawn.scale[2] - stretched).abs() < 1e-4);
+        assert!((drawn.scale[1] - 1.0).abs() < 1e-4, "the stretch keeps Y");
+
+        // The tremor is `use`-tick driven: the wall clock no longer moves the
+        // hand, and a half charge differs from a full one.
+        assert_eq!(pose(&vm, 0.13), pose(&vm, 0.47));
+        vm.use_progress = 0.5;
+        let half = pose(&vm, 0.0);
+        assert_ne!(half.translation, drawn.translation);
+        assert_ne!(half.scale, drawn.scale);
     }
 }
 
 #[test]
-fn shield_and_trident_use_poses_move_in_guard_and_throw_directions() {
+fn shield_guard_keeps_the_hand_and_the_trident_winds_up() {
     let mut shield = viewmodel(Some("minecraft:shield"), false);
     let rest = pose(&shield, 0.0);
     shield.using_kind = FirstPersonUseKind::ShieldBlock;
     shield.use_progress = 1.0;
-    let guard = pose(&shield, 0.0);
-    assert!(guard.translation[0] < rest.translation[0] - 0.25);
-    assert!(guard.rotation[1] > rest.rotation[1] + 0.5);
+    // Vanilla's `BLOCK` branch adds only `applyItemArmTransform`; the raised
+    // shield is drawn from `ShieldModel`, so the hand keeps the rest pose.
+    assert_pose_matches(pose(&shield, 0.0), rest);
 
     let mut trident = viewmodel(Some("minecraft:trident"), false);
     let trident_rest = pose(&trident, 0.0);
     trident.using_kind = FirstPersonUseKind::TridentThrow;
     trident.use_progress = 1.0;
-    let throw = pose(&trident, 0.0);
-    assert!(throw.translation[2] > trident_rest.translation[2] + 0.10);
-    assert!(throw.rotation[0] < trident_rest.rotation[0] - 0.4);
+    let wind_up = pose(&trident, 0.0);
+    // The spear branch raises the trident, pulls it toward the off-hand and
+    // pushes it out along the view axis.
+    assert!(wind_up.translation[1] > trident_rest.translation[1] + 0.5);
+    assert!(wind_up.translation[0] < trident_rest.translation[0] - 0.2);
+    assert!(wind_up.translation[2] < trident_rest.translation[2] - 0.02);
+    assert!(wind_up.rotation[0] < trident_rest.rotation[0] - 0.4);
 }
 
 #[test]
@@ -493,6 +578,55 @@ fn offhand_geometry_reflects_the_held_item_and_preserves_winding() {
         &mut left_indices,
     )
     .unwrap();
-    assert!(raised.pose.translation[0] > left.pose.translation[0]);
-    assert!(raised.pose.translation[1] > left.pose.translation[1]);
+    // Vanilla's `BLOCK` branch adds only `applyItemArmTransform` and draws the
+    // raised shield from `ShieldModel`, so the left-hand chain still lands on
+    // the rest pose instead of an invented raise.
+    assert_pose_matches(raised.pose, left.pose);
+}
+
+/// The pass draws vanilla's ordered `PoseStack` chain, so the pipeline is
+/// `bob → ItemInHandRenderer chain → model placement`, operation for
+/// operation.
+///
+/// Order is the contract: `translate(-1, 3.6, 3.5)` is a translation in the
+/// frame the preceding rotations produce, so a reordered chain is a different
+/// pose even when it flattens to a similar summary.
+#[test]
+fn hand_transform_pipeline_keeps_the_vanilla_operation_order() {
+    let bare = viewmodel(None, false);
+    let bare_chain = viewmodel_transform_chain(&bare, ArmModel::Wide);
+    let ops = bare_chain.ops();
+    // `renderPlayerArm`: root translate, `RotY(45)`, the swing `RotY`/`RotZ`,
+    // `translate(-1, 3.6, 3.5)`, `RotZ(120)`, `RotX(200)`, `RotY(-135)`,
+    // `translate(5.6, 0, 0)`, then the `(-5, 2, 0)` wide-arm pivot.
+    assert_eq!(ops.len(), 11);
+    assert_eq!(ops[0], HandTransformOp::Translate([0.0, 0.0, 0.0]), "bob");
+    assert_eq!(
+        ops[1],
+        HandTransformOp::Translate([0.64000005, -0.6, -0.71999997])
+    );
+    assert_eq!(ops[2], HandTransformOp::RotateY(deg(45.0)));
+    assert_eq!(ops[3], HandTransformOp::RotateY(0.0));
+    assert_eq!(ops[4], HandTransformOp::RotateZ(0.0));
+    assert_eq!(ops[5], HandTransformOp::Translate([-1.0, 3.6, 3.5]));
+    assert_eq!(ops[6], HandTransformOp::RotateZ(deg(120.0)));
+    assert_eq!(ops[7], HandTransformOp::RotateX(deg(200.0)));
+    assert_eq!(ops[8], HandTransformOp::RotateY(deg(-135.0)));
+    assert_eq!(ops[9], HandTransformOp::Translate([5.6, 0.0, 0.0]));
+    assert_eq!(ops[10], HandTransformOp::Translate([-0.375, 0.375, 0.0]));
+
+    // A held item is `bob → swing translate → applyItemArmTransform →
+    // applyItemArmAttackTransform (RotY, RotZ, RotX, RotY) → placement`.
+    let held = viewmodel(Some("minecraft:iron_sword"), false);
+    let held_chain = viewmodel_transform_chain(&held, ArmModel::Wide);
+    let ops = held_chain.ops();
+    assert_eq!(ops.len(), 8);
+    assert_eq!(ops[0], HandTransformOp::Translate([0.0, 0.0, 0.0]), "bob");
+    assert_eq!(ops[1], HandTransformOp::Translate([0.0, 0.0, 0.0]), "swing");
+    assert_eq!(ops[2], HandTransformOp::Translate([0.56, -0.52, -0.72]));
+    assert_eq!(ops[3], HandTransformOp::RotateY(deg(45.0)));
+    assert_eq!(ops[4], HandTransformOp::RotateZ(0.0));
+    assert_eq!(ops[5], HandTransformOp::RotateX(0.0));
+    assert_eq!(ops[6], HandTransformOp::RotateY(deg(-45.0)));
+    assert_eq!(ops[7], HandTransformOp::Translate([0.0, 0.28, 0.0]));
 }

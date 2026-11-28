@@ -111,17 +111,19 @@ fn camera_move_and_look() {
     );
 
     cam.apply_mouse_look(0.0, 100_000.0);
+    // `Entity.turn` is `Mth.clamp(xRot, -90.0F, 90.0F)`, so the limit is
+    // exactly ±90 — the inclusive bound, not the retired ±89.9.
+    assert_eq!(cam.pitch_deg, -90.0, "pitch clamps low: {}", cam.pitch_deg);
+    // The view basis stays orthonormal at the pole: `right_vector` is the
+    // yaw-only closed form instead of a degenerate `forward × up`.
+    let pole_right = cam.right_vector();
     assert!(
-        cam.pitch_deg >= -89.9,
-        "pitch clamps low: {}",
-        cam.pitch_deg
+        (pole_right.iter().map(|v| v * v).sum::<f32>() - 1.0).abs() < 1e-6,
+        "right vector stays unit at the pole: {pole_right:?}"
     );
+    assert!(pole_right[1].abs() < 1e-6, "right vector stays level");
     cam.apply_mouse_look(0.0, -200_000.0);
-    assert!(
-        cam.pitch_deg <= 89.9,
-        "pitch clamps high: {}",
-        cam.pitch_deg
-    );
+    assert_eq!(cam.pitch_deg, 90.0, "pitch clamps high: {}", cam.pitch_deg);
     cam.apply_mouse_look(100.0, 0.0);
     let yaw = cam.yaw_deg;
     assert!((0.0..360.0).contains(&yaw), "yaw wraps: {yaw}");
