@@ -231,6 +231,24 @@ pub mod palette {
     pub const OVERLAY_DIM: UiColor = UiColor::from_rgba8(V.scrim);
 }
 
+/// Vanilla paints a text shadow one logical pixel right and down of the glyph
+/// (`VanillaThemeTokens::TEXT_SHADOW_OFFSET_PX`), before the glyph itself.
+pub const TEXT_SHADOW_OFFSET: [i32; 2] = [1, 1];
+
+/// Vanilla's text shadow color: every channel masked to its top six bits and
+/// shifted down two — `(rgb & 0xFC) >> 2`, not a rounded 25 % division — with
+/// the glyph's alpha kept. [`palette::TEXT`] maps onto [`palette::TEXT_SHADOW`]
+/// exactly (`#FFFFFF → #3F3F3F`), so a shadow is always the same hue as the
+/// label it backs.
+pub fn text_shadow_color(color: UiColor) -> UiColor {
+    UiColor::rgba(
+        (color.r & 0xfc) >> 2,
+        (color.g & 0xfc) >> 2,
+        (color.b & 0xfc) >> 2,
+        color.a,
+    )
+}
+
 /// One recorded draw operation. Text positions are the *top-left* of the
 /// first glyph cell; `scale` multiplies the 8×8 cell, so `scale = 2` yields
 /// 16-px-tall glyphs (full-width glyphs advance [`FULLWIDTH_PX`]×scale px).
@@ -554,6 +572,113 @@ impl UiDrawList {
     pub fn len(&self) -> usize {
         self.commands.len()
     }
+}
+
+// ---------------------------------------------------------------------------
+// Installed vanilla font metrics
+// ---------------------------------------------------------------------------
+
+/// Advance table of the installed Minecraft font, in scale-1 logical pixels.
+///
+/// This is the carrier `megu_client_gpu::vanilla_font::VanillaFontMetrics`
+/// converts into: the exact advances of Vanilla's `font/*.json` provider chain
+/// (a bitmap glyph advances `int(0.5 + (rightmost_ink_col + 1) * scale) + 1`,
+/// which keeps the glyph's leading gutter inside its box) plus the 9-px line
+/// advance. [`install_text_metrics`] publishes one table process-wide and
+/// [`glyph_advance`], [`text_width`] and both renderers read it back, so the
+/// measured pen and the painted pen can never disagree.
+///
+/// [`glyph_advance`] honors the table for printable ASCII only: those are the
+/// glyphs this renderer paints ink-driven inside a single 8×8 cell, exactly the
+/// model Vanilla's `bitmap` provider measures. Full-width glyphs keep the
+/// crate's [`FULLWIDTH_PX`] cell policy instead, because their 16-px art is
+/// squeezed rather than painted 1:1, so a unihex advance would desync pen from
+/// paint.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TextMetrics {
+    advances: std::collections::BTreeMap<u32, u32>,
+    line_height: u32,
+}
+
+impl TextMetrics {
+    /// Empty table carrying Vanilla's 9-px line advance
+    /// ([`crate::vanilla_metrics::FONT_LINE_HEIGHT`]).
+    pub fn vanilla() -> Self {
+        Self::with_line_height(crate::vanilla_metrics::FONT_LINE_HEIGHT)
+    }
+
+    /// Empty table with an explicit line advance (clamped to at least 1 px).
+    pub fn with_line_height(line_height: u32) -> Self {
+        Self {
+            advances: std::collections::BTreeMap::new(),
+            line_height: line_height.max(1),
+        }
+    }
+
+    /// Builder: record `advance` scale-1 pixels for `c`.
+    pub fn with_advance(mut self, c: char, advance: u32) -> Self {
+        self.advances.insert(c as u32, advance);
+        self
+    }
+
+    /// Installed advance for `c`, in scale-1 pixels.
+    pub fn advance(&self, c: char) -> Option<u32> {
+        self.advances.get(&(c as u32)).copied()
+    }
+
+    /// Line advance in scale-1 pixels (never zero, so a default-built table
+    /// cannot collapse stacked lines).
+    pub fn line_height(&self) -> u32 {
+        self.line_height.max(1)
+    }
+
+    /// Number of codepoints carrying an advance.
+    pub fn len(&self) -> usize {
+        self.advances.len()
+    }
+
+    /// `true` when no codepoint carries an advance.
+    pub fn is_empty(&self) -> bool {
+        self.advances.is_empty()
+    }
+}
+
+static TEXT_METRICS: std::sync::RwLock<Option<TextMetrics>> = std::sync::RwLock::new(None);
+
+/// Install `metrics` as the advance table [`glyph_advance`] and both renderers
+/// consume. Replaces any previous table — the same replace-on-install contract
+/// as [`crate::font_cjk::install_external_font`]; [`clear_text_metrics`] hands
+/// the pen back to the built-in estimates.
+pub fn install_text_metrics(metrics: TextMetrics) {
+    *TEXT_METRICS.write().unwrap_or_else(|e| e.into_inner()) = Some(metrics);
+}
+
+/// Remove the installed advance table, restoring the built-in estimates.
+pub fn clear_text_metrics() {
+    *TEXT_METRICS.write().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Installed advance for `c`, in scale-1 pixels, when a table covers it.
+pub fn installed_advance(c: char) -> Option<u32> {
+    TEXT_METRICS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|metrics| metrics.advance(c))
+}
+
+/// Advance between consecutive text lines in scale-1 pixels: the installed
+/// table's line height when there is one, else Vanilla's 9 px
+/// ([`crate::vanilla_metrics::FONT_LINE_HEIGHT`]).
+pub fn line_height() -> u32 {
+    TEXT_METRICS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or(
+            crate::vanilla_metrics::FONT_LINE_HEIGHT,
+            TextMetrics::line_height,
+        )
 }
 
 // ---------------------------------------------------------------------------
@@ -899,6 +1024,10 @@ struct AsciiGlyph {
     left: u32,
     width: u32,
     advance: u32,
+    /// Left bearing of the painted ink in scale-1 pixels: the installed
+    /// Vanilla metric's leading gutter when one drives `c`, otherwise 0 —
+    /// the clean-room estimate is ink-derived, so its ink starts at the pen.
+    bearing: u32,
 }
 
 impl AsciiGlyph {
@@ -906,29 +1035,62 @@ impl AsciiGlyph {
         self.bitmap.iter().enumerate().flat_map(move |(row, bits)| {
             (0..self.width)
                 .filter(move |col| bits & (0x80 >> (self.left + col)) != 0)
-                .map(move |col| (col, row as u32))
+                .map(move |col| (col + self.bearing, row as u32))
         })
     }
 }
 
 fn ascii_glyph(c: char) -> Option<AsciiGlyph> {
+    let metrics = TEXT_METRICS.read().unwrap_or_else(|e| e.into_inner());
+    ascii_glyph_with(c, metrics.as_ref())
+}
+
+/// [`ascii_glyph`] against an explicit advance table — the shape tests drive
+/// without touching the process-wide install.
+fn ascii_glyph_with(c: char, metrics: Option<&TextMetrics>) -> Option<AsciiGlyph> {
     if !(' '..='~').contains(&c) {
         return None;
     }
     let external = crate::font_cjk::external_ascii_glyph(c);
     let bitmap = external.unwrap_or(FONT_8X8[c as usize - ' ' as usize]);
     let (left, width) = ascii_ink_bounds(&bitmap);
+    // A Vanilla bitmap advance counts the glyph's leading gutter plus one
+    // pixel of spacing, so its ink keeps that bearing inside the cell. Without
+    // a table the ink-derived estimate below owns both the pen and the paint.
+    let metric = metrics.and_then(|metrics| metrics.advance(c));
     Some(AsciiGlyph {
         bitmap,
         external: external.is_some(),
         left,
         width,
-        advance: if c == ' ' { 4 } else { width + 1 },
+        advance: metric.unwrap_or_else(|| estimated_ascii_advance(c, width)),
+        bearing: if metric.is_some() { left } else { 0 },
     })
 }
 
-/// Logical pixel advance at scale 1. ASCII uses the active bitmap's ink
-/// width plus one pixel of spacing. Other glyphs keep their width class.
+/// Clean-room ASCII advance at scale 1: the glyph's ink width plus one pixel of
+/// spacing. It is the only advance source for a host without local Minecraft
+/// assets, and the reference an installed [`TextMetrics`] table replaces.
+fn estimated_ascii_advance(c: char, ink_span: u32) -> u32 {
+    if c == ' ' {
+        4
+    } else {
+        ink_span + 1
+    }
+}
+
+/// Logical pixel advance at scale 1.
+///
+/// An installed [`TextMetrics`] table is the single source of truth when the
+/// host loaded the local Minecraft font: its ASCII advances are Vanilla's own
+/// bitmap metrics (`int(0.5 + (rightmost_ink_col + 1) * scale) + 1`), measured
+/// on the source PNG at provider scale with the glyph's leading gutter kept in
+/// the box. The ink-derived estimate below cannot reproduce either term — it
+/// measures the decimated 8×8 cell and trims the gutter — so whenever the
+/// provider chain is available the table wins, and no glyph is measured one
+/// gutter short of its Vanilla box. Without a table, and for every non-ASCII
+/// glyph, the width class decides: [`FULLWIDTH_PX`] when the glyph is
+/// full-width, [`GLYPH_SIZE`] otherwise.
 pub fn glyph_advance(c: char) -> u32 {
     if let Some(glyph) = ascii_glyph(c) {
         glyph.advance
@@ -1080,12 +1242,11 @@ pub fn last_px(text: &str, limit_px: usize) -> &str {
 }
 
 /// Pixel height of `text` rendered at `scale`: one [`GLYPH_SIZE`]-tall line
-/// plus [`crate::vanilla_metrics::FONT_LINE_HEIGHT`] for every additional
-/// line, so stacked vanilla labels never touch — the same 9 px advance the
-/// shipped font uses between lines.
+/// plus [`line_height`] for every additional line, so stacked vanilla labels
+/// never touch — the same 9 px advance the shipped font uses between lines.
 pub fn text_height(text: &str, scale: u32) -> u32 {
     let lines = text.lines().count().max(1) as u32;
-    (GLYPH_SIZE + (lines - 1) * crate::vanilla_metrics::FONT_LINE_HEIGHT) * scale
+    (GLYPH_SIZE + (lines - 1) * line_height()) * scale
 }
 
 // ---------------------------------------------------------------------------
@@ -2143,7 +2304,12 @@ pub fn tessellate_draw_list_full_into(
                                 push_ui_quad_clipped(
                                     vertices,
                                     indices,
-                                    UiRect::new(cx, cy, glyph.width * scale, cell),
+                                    UiRect::new(
+                                        cx + (glyph.bearing * scale) as i32,
+                                        cy,
+                                        glyph.width * scale,
+                                        cell,
+                                    ),
                                     uv,
                                     *color,
                                     clip,
@@ -2601,4 +2767,70 @@ pub fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&png_chunk(b"IDAT", &idat));
     out.extend_from_slice(&png_chunk(b"IEND", &[]));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vanilla_advance_replaces_the_ink_estimate_and_keeps_the_bearing() {
+        // The built-in 'i' inks column 2 only, so the estimate is its 1-px ink
+        // span plus one pixel of spacing and the ink paints flush at the pen.
+        let estimated = ascii_glyph_with('i', None).unwrap();
+        assert_eq!((estimated.left, estimated.width), (2, 1));
+        assert_eq!(estimated.advance, 2);
+        assert_eq!(estimated.bearing, 0);
+
+        // Vanilla's bitmap advance measures ink from the cell origin, so the
+        // same glyph advances 4 px — its 2-px leading gutter plus the ink plus
+        // one pixel of spacing — with the unstuck ink keeping that 2-px bearing
+        // inside the box instead of being trimmed to the pen.
+        let metrics = TextMetrics::vanilla().with_advance('i', 4);
+        let vanilla = ascii_glyph_with('i', Some(&metrics)).unwrap();
+        assert_eq!(vanilla.advance, 4);
+        assert_eq!(vanilla.bearing, 2);
+        let ink_columns: Vec<u32> = vanilla.pixels().map(|(col, _)| col).collect();
+        assert_eq!(ink_columns, [2u32; 6], "every stuck pixel keeps the gutter");
+
+        // A table that does not cover the codepoint leaves the estimate alone.
+        let partial = TextMetrics::vanilla().with_advance('a', 5);
+        assert_eq!(ascii_glyph_with('i', Some(&partial)).unwrap().advance, 2);
+        assert_eq!(ascii_glyph_with(' ', None).unwrap().advance, 4);
+        assert_eq!(estimated_ascii_advance(' ', 0), 4);
+        assert_eq!(estimated_ascii_advance('i', 1), 2);
+    }
+
+    #[test]
+    fn installed_table_drives_measurement_and_clears_back_to_the_estimate() {
+        // 'M' inks column 0, so Vanilla's advance and the ink estimate agree:
+        // installing it is invisible to the rest of this test binary while it
+        // still proves the process-wide install/read/clear plumbing.
+        let builtin = ascii_glyph_with('M', None).unwrap();
+        assert_eq!(builtin.bearing, 0);
+        install_text_metrics(TextMetrics::vanilla().with_advance('M', builtin.advance));
+        assert_eq!(installed_advance('M'), Some(builtin.advance));
+        assert_eq!(installed_advance('i'), None);
+        assert_eq!(glyph_advance('M'), builtin.advance);
+        assert_eq!(text_width("M", 1), builtin.advance);
+        assert_eq!(line_height(), 9);
+        clear_text_metrics();
+        assert_eq!(installed_advance('M'), None);
+        assert_eq!(glyph_advance('M'), builtin.advance);
+    }
+
+    #[test]
+    fn line_height_and_shadow_follow_vanilla() {
+        assert_eq!(line_height(), 9);
+        assert_eq!(line_height(), crate::vanilla_metrics::FONT_LINE_HEIGHT);
+        assert_eq!(text_height("a\nb\nc", 1), GLYPH_SIZE + 2 * 9);
+        assert_eq!(text_height("a", 2), 2 * GLYPH_SIZE);
+
+        assert_eq!(TEXT_SHADOW_OFFSET, [1, 1]);
+        assert_eq!(text_shadow_color(palette::TEXT), palette::TEXT_SHADOW);
+        assert_eq!(
+            text_shadow_color(UiColor::rgba(0xff, 0xaa, 0x7f, 128)),
+            UiColor::rgba(0x3f, 0x2a, 0x1f, 128),
+        );
+    }
 }

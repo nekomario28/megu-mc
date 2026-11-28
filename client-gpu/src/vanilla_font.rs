@@ -381,6 +381,11 @@ pub struct VanillaGlyphMetric {
     pub provider: VanillaFontMetricProvider,
 }
 
+/// Vanilla's `Font` line advance in logical pixels: 9 px per line, so stacked
+/// labels never touch. The UI crate publishes the same value as
+/// [`megu_ui::draw::line_height`] / [`megu_ui::vanilla_metrics::FONT_LINE_HEIGHT`].
+pub const VANILLA_LINE_HEIGHT: u32 = 9;
+
 /// First-provider-wins glyph metric table for one flattened font definition.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VanillaFontMetrics {
@@ -390,6 +395,48 @@ pub struct VanillaFontMetrics {
 impl VanillaFontMetrics {
     pub fn glyph(&self, c: char) -> Option<&VanillaGlyphMetric> { self.glyphs.get(&(c as u32)) }
     pub fn advance(&self, c: char) -> Option<f32> { self.glyph(c).map(|g| g.advance) }
+
+    /// Line advance in logical pixels — always [`VANILLA_LINE_HEIGHT`].
+    pub fn line_height(&self) -> u32 {
+        VANILLA_LINE_HEIGHT
+    }
+
+    /// Convert the metric machine into the UI crate's installed advance table.
+    ///
+    /// This is the bridge that ends the metric table's isolation: the UI
+    /// renders on integer pixels, so a fractional advance rounds here, and a
+    /// bitmap cell with no ink carries no advance of its own in Vanilla (the
+    /// `space` provider supplies it), so those entries are dropped instead of
+    /// installing a zero width that would collapse words.
+    pub fn text_metrics(&self) -> megu_ui::draw::TextMetrics {
+        let mut out = megu_ui::draw::TextMetrics::with_line_height(self.line_height());
+        for (&codepoint, metric) in &self.glyphs {
+            if metric.provider == VanillaFontMetricProvider::Bitmap
+                && metric.ink_box == Some((0, 0))
+            {
+                continue;
+            }
+            let Some(c) = char::from_u32(codepoint) else {
+                continue;
+            };
+            let advance = metric.advance.round();
+            if !advance.is_finite() || !(0.0..=u32::MAX as f32).contains(&advance) {
+                continue;
+            }
+            out = out.with_advance(c, advance as u32);
+        }
+        out
+    }
+
+    /// Publish [`text_metrics`](Self::text_metrics) to
+    /// [`megu_ui::draw::install_text_metrics`] and report how many glyph
+    /// advances went live.
+    pub fn install_text_metrics(&self) -> usize {
+        let metrics = self.text_metrics();
+        let installed = metrics.len();
+        megu_ui::draw::install_text_metrics(metrics);
+        installed
+    }
 }
 
 fn bitmap_ink_width(rgba: &[u8], image_w: u32, cell_w: u32, cell_h: u32, col: u32, row: u32) -> u32 {
@@ -868,8 +915,12 @@ fn bitmap_cell_to_glyph(
 /// Returns `(glyphs_inserted, ascii_png_loaded)`. Bitmaps intentionally load
 /// after Unifont data at the call site and overwrite it: in Vanilla's provider
 /// order the bitmap providers precede Unihex, so their shared codepoints win.
-fn load_vanilla_bitmap_fonts(chain: &AssetPackChain, atlas: &mut GlyphAtlas) -> (usize, bool) {
-    let Some(definition) = load_vanilla_font_definition(chain) else {
+fn load_vanilla_bitmap_fonts(
+    chain: &AssetPackChain,
+    definition: Option<&VanillaFontDefinition>,
+    atlas: &mut GlyphAtlas,
+) -> (usize, bool) {
+    let Some(definition) = definition else {
         return (0, false);
     };
     let mut inserted = 0usize;
@@ -966,7 +1017,12 @@ fn try_load_fonts_from_detailed(
         record_font_component(FONT_READY_UNIFONT);
     }
     let chain = AssetPackChain::for_session(paths);
-    let (bitmap_glyphs, mut ascii_loaded) = load_vanilla_bitmap_fonts(&chain, &mut atlas);
+    // One flattened default-font definition feeds both the glyph atlas and the
+    // exact metric table, so the provider chain is parsed once instead of per
+    // consumer.
+    let definition = load_vanilla_font_definition(&chain);
+    let (bitmap_glyphs, mut ascii_loaded) =
+        load_vanilla_bitmap_fonts(&chain, definition.as_ref(), &mut atlas);
     if bitmap_glyphs == 0 {
         // Compatibility fallback for a partial or pre-flattened synthetic JAR:
         // direct ascii.png loading preserves the historical zero-setup path.
@@ -980,6 +1036,11 @@ fn try_load_fonts_from_detailed(
     }
     if bitmap_glyphs == 0 && !ascii_loaded && !unifont_loaded {
         return None;
+    }
+    if let Some(definition) = &definition {
+        // `megu_ui::draw::glyph_advance` consumes this table: installing it here
+        // is what keeps the vanilla advances live instead of dead metrics.
+        compute_vanilla_font_metrics(definition, &chain).install_text_metrics();
     }
     Some(VanillaFontLoad {
         atlas,
@@ -1136,6 +1197,141 @@ mod tests {
             resource_pack_dir: None,
             server_mods_dir: None,
         }
+    }
+
+    /// `cols` cells of 8 px × `cell_h` px on transparent black, where each
+    /// entry of `ink` lists the fully opaque columns of one cell — the shape a
+    /// Vanilla `bitmap` provider measures its advance from.
+    fn ink_png(cols: usize, cell_h: u32, ink: &[&[u32]]) -> Vec<u8> {
+        let w = cols as u32 * 8;
+        let mut rgba = vec![0u8; (w * cell_h * 4) as usize];
+        for (cell, columns) in ink.iter().enumerate() {
+            for &col in columns.iter() {
+                for y in 0..cell_h {
+                    let x = cell as u32 * 8 + col;
+                    rgba[((y * w + x) * 4) as usize + 3] = 0xff;
+                }
+            }
+        }
+        raw_rgba_png(w, cell_h, &rgba)
+    }
+
+    /// `default.json` with a space provider plus one bitmap provider row.
+    fn bitmap_font_json(height: i32, ascent: i32, chars: &str) -> String {
+        format!(
+            r#"{{"providers":[
+                {{"type":"space","advances":{{" ":4}}}},
+                {{"type":"bitmap","file":"minecraft:font/ascii.png","height":{height},"ascent":{ascent},"chars":["{chars}"]}}
+            ]}}"#
+        )
+    }
+
+    /// Metric table for a synthetic JAR carrying `entries`, resolved through
+    /// the same `AssetPackChain` a real install uses.
+    fn metrics_from_jar(tag: &str, entries: &[(&str, &[u8])]) -> VanillaFontMetrics {
+        let tmp = TempDir::new(tag);
+        let version_dir = tmp.0.join("versions").join("1.21.1");
+        std::fs::create_dir_all(&version_dir).unwrap();
+        std::fs::write(version_dir.join("1.21.1.jar"), stored_zip(entries)).unwrap();
+        let chain = AssetPackChain::for_session(&fake_paths(&tmp.0));
+        let definition = load_vanilla_font_definition(&chain).expect("synthetic font definition");
+        compute_vanilla_font_metrics(&definition, &chain)
+    }
+
+    #[test]
+    fn bitmap_metric_implements_the_vanilla_advance_formula() {
+        // 'a' inks columns 0..=3 and 'i' inks column 2 only. Vanilla measures
+        // the rightmost ink column from the cell origin, adds the gutter pixel
+        // and one pixel of spacing: int(0.5 + (rightmost + 1) * scale) + 1.
+        let png = ink_png(2, 8, &[&[0, 1, 2, 3], &[2]]);
+        let font = bitmap_font_json(8, 7, "ai");
+        let metrics = metrics_from_jar(
+            "metrics-scale1",
+            &[
+                ("assets/minecraft/font/default.json", font.as_bytes()),
+                ("assets/minecraft/textures/font/ascii.png", &png),
+            ],
+        );
+        assert_eq!(metrics.advance('a'), Some(5.0));
+        assert_eq!(metrics.advance('i'), Some(4.0));
+        // The space provider outranks the inkless bitmap cell, like Vanilla.
+        assert_eq!(metrics.advance(' '), Some(4.0));
+    }
+
+    #[test]
+    fn bitmap_metric_truncates_at_provider_scale() {
+        // The same 8 px cells measured by a 16 px provider run at scale 2:
+        // ink 4 becomes int(0.5 + 8) + 1 = 9, so the 0.5 term truncates the
+        // product instead of rounding it up to 10.
+        let png = ink_png(1, 8, &[&[0, 1, 2, 3]]);
+        let font = bitmap_font_json(16, 8, "a");
+        let metrics = metrics_from_jar(
+            "metrics-scale2",
+            &[
+                ("assets/minecraft/font/default.json", font.as_bytes()),
+                ("assets/minecraft/textures/font/ascii.png", &png),
+            ],
+        );
+        assert_eq!(metrics.advance('a'), Some(9.0));
+    }
+
+    #[test]
+    fn draw_metrics_consume_the_vanilla_advance_table() {
+        let png = ink_png(2, 8, &[&[0], &[3]]);
+        let font = bitmap_font_json(8, 7, "ai");
+        let metrics = metrics_from_jar(
+            "metrics-bridge",
+            &[
+                ("assets/minecraft/font/default.json", font.as_bytes()),
+                ("assets/minecraft/textures/font/ascii.png", &png),
+            ],
+        );
+        let table = metrics.text_metrics();
+        // Ink at column 0 advances 2 px; ink at column 3 advances 5 px — the
+        // leading gutter stays inside the glyph's box.
+        assert_eq!(table.advance('a'), Some(2));
+        assert_eq!(table.advance('i'), Some(5));
+        assert_eq!(table.advance(' '), Some(4));
+        assert_eq!(table.line_height(), VANILLA_LINE_HEIGHT);
+        assert_eq!(table.len(), 3);
+
+        // The UI crate publishes the same line advance and shadow semantics.
+        assert_eq!(megu_ui::draw::line_height(), VANILLA_LINE_HEIGHT);
+        assert_eq!(
+            megu_ui::draw::line_height(),
+            megu_ui::vanilla_metrics::FONT_LINE_HEIGHT
+        );
+        assert_eq!(megu_ui::draw::line_height(), 9);
+        assert_eq!(vanilla_text_shadow_color([0xff, 0xff, 0xff]), [0x3f; 3]);
+        assert_eq!(
+            megu_ui::draw::text_shadow_color(megu_ui::draw::UiColor::rgb(0xff, 0xff, 0xff)),
+            megu_ui::draw::palette::TEXT_SHADOW
+        );
+        assert_eq!(
+            VANILLA_TEXT_SHADOW_OFFSET,
+            megu_ui::draw::TEXT_SHADOW_OFFSET
+        );
+    }
+
+    #[test]
+    fn install_publishes_the_table_to_draw_glyph_advance() {
+        // Ink columns 0..=1 advance int(0.5 + 2) + 1 = 3 px, one pixel wider
+        // than the built-in estimate for the same glyph.
+        let png = ink_png(1, 8, &[&[0, 1]]);
+        let font = bitmap_font_json(8, 7, "i");
+        let metrics = metrics_from_jar(
+            "metrics-install",
+            &[
+                ("assets/minecraft/font/default.json", font.as_bytes()),
+                ("assets/minecraft/textures/font/ascii.png", &png),
+            ],
+        );
+        assert_eq!(metrics.install_text_metrics(), 2);
+        assert_eq!(megu_ui::draw::glyph_advance('i'), 3);
+        assert_eq!(megu_ui::draw::text_width("ii", 1), 6);
+        assert_eq!(megu_ui::draw::line_height(), VANILLA_LINE_HEIGHT);
+        megu_ui::draw::clear_text_metrics();
+        assert_eq!(megu_ui::draw::glyph_advance('i'), 2);
     }
 
     #[test]
