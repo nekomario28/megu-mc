@@ -33,6 +33,17 @@ fn legacy_tick_count(raw: u64, legacy: bool) -> u64 {
 
 static WORLD_SEED: AtomicU64 = AtomicU64::new(0);
 
+/// `level.dat` `hardcore`: vanilla fixes a hardcore world's difficulty at hard,
+/// refuses changes to it, and marks the world hardcore wherever it is listed.
+/// The flag is world state, so a save that forgets it demotes a vanilla
+/// hardcore world the next time its `level.dat` is exported. Nothing reads it
+/// for gameplay yet — the Join Game hardcore bit is a separate lane.
+static HARDCORE: AtomicBool = AtomicBool::new(false);
+/// `level.dat` `allowCommands`: whether the world was created with cheats on.
+/// A new Megu world has always exported "cheats on"; this codec only carries
+/// the flag through a save, and nothing gates commands on it yet.
+static ALLOW_COMMANDS: AtomicBool = AtomicBool::new(true);
+
 static INV_STORE: OnceLock<Mutex<HashMap<String, HashMap<i16, Stack>>>> = OnceLock::new();
 fn inv_store() -> &'static Mutex<HashMap<String, HashMap<i16, Stack>>> {
     INV_STORE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -3874,6 +3885,12 @@ fn save_world_into_impl(f: &mut Vec<u8>, companion_sink: Option<&mut WorldCompan
     if let Some(border) = save_world_border_record() {
         append_world_border_footer(f, &border);
     }
+    // WCF1 rides above WBD1 under the same rule: a world still at the new-world
+    // defaults writes not one byte, so its tail stays byte-for-byte the layout
+    // a pre-record build wrote.
+    if let Some(config) = save_world_config_record() {
+        append_world_config_footer(f, &config);
+    }
     // VER1 rides just beneath the seed trailer: `read_world_seed_footer` peels
     // both, so a reader that predates the record still sees its whole frame.
     // A native 1.21.1 save emits nothing, like the other default-only footers.
@@ -4177,12 +4194,13 @@ fn append_world_border_footer(out: &mut Vec<u8>, border: &WorldBorderSave) {
 }
 
 /// The WBD1 record in `payload`, if present. The record sits just beneath the
-/// VER1 record, which itself sits beneath the seed trailer; this only reads —
-/// `read_world_seed_footer` is the strip that hides WBD1 exactly like a
-/// pre-record save does.
+/// WCF1 record, which sits beneath VER1, which itself sits beneath the seed
+/// trailer; this only reads — `read_world_seed_footer` is the strip that hides
+/// WBD1 exactly like a pre-record save does.
 fn read_world_border_footer(payload: &[u8]) -> Result<Option<WorldBorderSave>, &'static str> {
     let (payload, _) = strip_world_seed_footer(payload)?;
     let (payload, _) = split_save_footer(payload, SAVE_VERSION_MAGIC)?;
+    let (payload, _) = split_save_footer(payload, WORLD_CONFIG_MAGIC)?;
     let (_, body) = split_save_footer(payload, WORLD_BORDER_MAGIC)?;
     let Some(body) = body else { return Ok(None) };
     let mut input = SaveInput(body);
@@ -4223,6 +4241,107 @@ fn apply_saved_world_border(border: &WorldBorderSave) {
     };
 }
 
+// ---------- world config record ----------
+//
+// The `level.dat` world settings that are neither a live gameplay counter nor a
+// gamerule: `hardcore`, `DifficultyLocked` and `allowCommands`. Vanilla keeps
+// them in level.dat, so a server hosting a vanilla world must write the same
+// three bytes back — exporting a fresh world's constants instead silently
+// demotes a hardcore world to a normal one with cheats on. Written as a WCF1
+// footer above WBD1 and emitted only when a flag differs from the default a new
+// world starts with, so a default save keeps the exact pre-record tail.
+
+const WORLD_CONFIG_MAGIC: &[u8; 4] = b"WCF1";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WorldConfigSave {
+    hardcore: bool,
+    difficulty_locked: bool,
+    allow_commands: bool,
+}
+
+/// The three values a world that never imported a `level.dat` carries: the
+/// constants this codec emitted before the record existed — a normal, unlocked
+/// world whose operator has commands.
+const WORLD_CONFIG_SAVE_DEFAULT: WorldConfigSave = WorldConfigSave {
+    hardcore: false,
+    difficulty_locked: false,
+    allow_commands: true,
+};
+
+fn live_world_config() -> WorldConfigSave {
+    WorldConfigSave {
+        hardcore: HARDCORE.load(Ordering::Relaxed),
+        difficulty_locked: DIFFICULTY_LOCKED.load(Ordering::Relaxed) != 0,
+        allow_commands: ALLOW_COMMANDS.load(Ordering::Relaxed),
+    }
+}
+
+/// The record new snapshots carry, or `None` when the live settings are already
+/// the new-world default.
+fn save_world_config_record() -> Option<WorldConfigSave> {
+    let record = live_world_config();
+    (record != WORLD_CONFIG_SAVE_DEFAULT).then_some(record)
+}
+
+/// `[schema u8][hardcore u8][difficulty locked u8][allow commands u8]`, framed
+/// `[body][body size u64][WCF1]` like the other save-state footers.
+fn append_world_config_footer(out: &mut Vec<u8>, config: &WorldConfigSave) {
+    let start = out.len();
+    out.push(1); // WCF1 schema version
+    out.push(u8::from(config.hardcore));
+    out.push(u8::from(config.difficulty_locked));
+    out.push(u8::from(config.allow_commands));
+    let size = (out.len() - start) as u64;
+    save_numbers!(out, size);
+    out.extend_from_slice(WORLD_CONFIG_MAGIC);
+}
+
+/// The WCF1 record in `payload`, if present. The record sits just beneath the
+/// VER1 record, which itself sits beneath the seed trailer; this only reads —
+/// `read_world_seed_footer` is the strip that hides WCF1 exactly like a
+/// pre-record save does.
+fn read_world_config_footer(payload: &[u8]) -> Result<Option<WorldConfigSave>, &'static str> {
+    let (payload, _) = strip_world_seed_footer(payload)?;
+    let (payload, _) = split_save_footer(payload, SAVE_VERSION_MAGIC)?;
+    let (_, body) = split_save_footer(payload, WORLD_CONFIG_MAGIC)?;
+    let Some(body) = body else { return Ok(None) };
+    let mut input = SaveInput(body);
+    if input.byte()? != 1 {
+        return Err("unsupported world config footer");
+    }
+    // Vanilla writes each field as a 0/1 byte; anything else is a corrupt
+    // record rather than a truthy flag.
+    let flag = |raw: u8| -> Result<bool, &'static str> {
+        match raw {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err("invalid world config footer flag"),
+        }
+    };
+    let hardcore = flag(input.byte()?)?;
+    let difficulty_locked = flag(input.byte()?)?;
+    let allow_commands = flag(input.byte()?)?;
+    if !input.0.is_empty() {
+        return Err("trailing bytes in world config footer");
+    }
+    Ok(Some(WorldConfigSave {
+        hardcore,
+        difficulty_locked,
+        allow_commands,
+    }))
+}
+
+/// Install a WCF1 record as the live world settings. A save without the record
+/// was written by a build that only knew the constants, so it means exactly
+/// those defaults.
+fn apply_saved_world_config(config: Option<WorldConfigSave>) {
+    let config = config.unwrap_or(WORLD_CONFIG_SAVE_DEFAULT);
+    HARDCORE.store(config.hardcore, Ordering::Relaxed);
+    DIFFICULTY_LOCKED.store(u8::from(config.difficulty_locked), Ordering::Relaxed);
+    ALLOW_COMMANDS.store(config.allow_commands, Ordering::Relaxed);
+}
+
 fn append_world_seed_footer(out: &mut Vec<u8>, seed: u64) {
     out.extend_from_slice(&seed.to_be_bytes());
     out.extend_from_slice(WORLD_SEED_MAGIC);
@@ -4230,10 +4349,11 @@ fn append_world_seed_footer(out: &mut Vec<u8>, seed: u64) {
 
 fn read_world_seed_footer(payload: &[u8]) -> Result<(&[u8], Option<u64>), &'static str> {
     let (payload, seed) = strip_world_seed_footer(payload)?;
-    // The VER1 record rides just beneath the seed trailer and WBD1 beneath
-    // VER1: peel both too, so callers that strip the tail by hand see the same
-    // boundary a pre-record save had.
+    // The VER1 record rides just beneath the seed trailer, WCF1 beneath VER1
+    // and WBD1 beneath WCF1: peel all three too, so callers that strip the tail
+    // by hand see the same boundary a pre-record save had.
     let (payload, _) = split_save_footer(payload, SAVE_VERSION_MAGIC)?;
+    let (payload, _) = split_save_footer(payload, WORLD_CONFIG_MAGIC)?;
     let (payload, _) = split_save_footer(payload, WORLD_BORDER_MAGIC)?;
     Ok((payload, seed))
 }
@@ -6421,11 +6541,16 @@ fn decode_world_payload(payload: &[u8]) -> Result<(), &'static str> {
     // it before the body scan so a BRD1 record in the same save keeps owning
     // the live transition.
     let world_border_save = read_world_border_footer(payload)?;
+    // WCF1 rides above WBD1 under the same rule: read it before the peel, then
+    // install the world's own settings — a save without the record is a
+    // pre-record world and means the defaults.
+    let world_config_save = read_world_config_footer(payload)?;
     // Footers are stripped last-written-first.
     let (payload, _) = read_world_seed_footer(payload)?;
     if let Some(border) = world_border_save {
         apply_saved_world_border(&border);
     }
+    apply_saved_world_config(world_config_save);
     // MOF1/AER1 tuck between WBE1 and WBD1; footers strip last-written-first.
     let (payload, aer1) = read_mod_bridge_trailer(payload, AERONAUTICS_TRAILER_MAGIC)?;
     let (payload, mof1) = read_mod_bridge_trailer(payload, MOD_OFFLOAD_TRAILER_MAGIC)?;
@@ -9108,9 +9233,23 @@ mod p5b_parity_world_border_tests {
         let _guard = world_guard();
         let old = *world_border().lock().unwrap_or_else(|e| e.into_inner());
         *world_border().lock().unwrap_or_else(|e| e.into_inner()) = WorldBorderState::default();
+        // WCF1 rides above WBD1 under the same default-only rule: pin the world
+        // settings at the new-world defaults so this is the default-layout save
+        // the assertion below describes.
+        let old_config = (
+            HARDCORE.load(Ordering::Relaxed),
+            DIFFICULTY_LOCKED.load(Ordering::Relaxed),
+            ALLOW_COMMANDS.load(Ordering::Relaxed),
+        );
+        HARDCORE.store(false, Ordering::Relaxed);
+        DIFFICULTY_LOCKED.store(0, Ordering::Relaxed);
+        ALLOW_COMMANDS.store(true, Ordering::Relaxed);
         let mut payload = Vec::new();
         save_world_into(&mut payload);
         *world_border().lock().unwrap_or_else(|e| e.into_inner()) = old;
+        HARDCORE.store(old_config.0, Ordering::Relaxed);
+        DIFFICULTY_LOCKED.store(old_config.1, Ordering::Relaxed);
+        ALLOW_COMMANDS.store(old_config.2, Ordering::Relaxed);
         assert!(payload.ends_with(WORLD_SEED_MAGIC));
         assert_eq!(read_world_border_footer(&payload).unwrap(), None);
         // A default save is byte-for-byte the pre-record layout: the 12-byte
@@ -11346,3 +11485,158 @@ mod dim_fluid_persistence_tests {
     }
 }
 
+#[cfg(test)]
+mod a1_p0_world_config_tests {
+    use super::*;
+
+    fn custom_config() -> WorldConfigSave {
+        WorldConfigSave {
+            hardcore: true,
+            difficulty_locked: true,
+            allow_commands: false,
+        }
+    }
+
+    fn store_config(config: &WorldConfigSave) {
+        HARDCORE.store(config.hardcore, Ordering::Relaxed);
+        DIFFICULTY_LOCKED.store(u8::from(config.difficulty_locked), Ordering::Relaxed);
+        ALLOW_COMMANDS.store(config.allow_commands, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a1_p0_world_config_footer_round_trips_flags() {
+        let mut payload = b"save-body".to_vec();
+        append_world_config_footer(&mut payload, &custom_config());
+        append_world_seed_footer(&mut payload, 42);
+        assert_eq!(
+            read_world_config_footer(&payload).unwrap(),
+            Some(custom_config())
+        );
+        // The seed strip hides WCF1 completely: the caller sees the frame a
+        // pre-record save would have ended with.
+        let (rest, seed) = read_world_seed_footer(&payload).unwrap();
+        assert_eq!(seed, Some(42));
+        assert_eq!(rest, b"save-body");
+    }
+
+    #[test]
+    fn a1_p0_world_config_default_save_emits_no_footer() {
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
+        let _guard = crate::test_support::global_world_test_guard();
+        store_config(&WORLD_CONFIG_SAVE_DEFAULT);
+        let mut payload = Vec::new();
+        save_world_into(&mut payload);
+        assert!(payload.ends_with(WORLD_SEED_MAGIC));
+        assert_eq!(read_world_config_footer(&payload).unwrap(), None);
+        assert!(
+            !payload.windows(4).any(|w| w == WORLD_CONFIG_MAGIC),
+            "no WCF1 footer in a default save"
+        );
+        // The default tail stays byte-for-byte the pre-record layout: the
+        // 12-byte seed trailer is the only record at the end.
+        let (rest, seed) = read_world_seed_footer(&payload).unwrap();
+        assert!(seed.is_some());
+        assert_eq!(rest.len() + 12, payload.len());
+    }
+
+    #[test]
+    fn a1_p0_world_config_custom_state_round_trips_through_a_save() {
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
+        let _guard = crate::test_support::global_world_test_guard();
+        store_config(&custom_config());
+        let mut payload = Vec::new();
+        save_world_into(&mut payload);
+        assert_eq!(
+            read_world_config_footer(&payload).unwrap(),
+            Some(custom_config())
+        );
+        // A restart starts at the new-world defaults; only the record can bring
+        // the world's own settings back.
+        store_config(&WORLD_CONFIG_SAVE_DEFAULT);
+        load_world_from(&payload).unwrap();
+        assert_eq!(live_world_config(), custom_config());
+    }
+
+    /// A save written before the record existed carries no WCF1, which means the
+    /// new-world defaults — never the previous process's leftover flags.
+    #[test]
+    fn a1_p0_world_config_missing_record_restores_defaults() {
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
+        let _guard = crate::test_support::global_world_test_guard();
+        store_config(&WORLD_CONFIG_SAVE_DEFAULT);
+        let mut payload = Vec::new();
+        save_world_into(&mut payload);
+        assert_eq!(read_world_config_footer(&payload).unwrap(), None);
+        store_config(&custom_config());
+        load_world_from(&payload).unwrap();
+        assert_eq!(live_world_config(), WORLD_CONFIG_SAVE_DEFAULT);
+    }
+
+    #[test]
+    fn a1_p0_world_config_corrupt_footer_fails_closed() {
+        // An honest non-WCF1 tail is simply "no record", never a misparse.
+        let mut payload = b"save-body".to_vec();
+        payload.extend_from_slice(b"XXXX");
+        assert_eq!(read_world_config_footer(&payload).unwrap(), None);
+        // A WCF1 trailer whose declared body cannot exist is an error.
+        let mut bad = b"body".to_vec();
+        bad.extend_from_slice(&999u64.to_be_bytes());
+        bad.extend_from_slice(WORLD_CONFIG_MAGIC);
+        assert!(read_world_config_footer(&bad).is_err());
+        // An unknown footer schema version is an error, not a silent skip.
+        let mut bad = b"body".to_vec();
+        bad.push(9);
+        bad.extend_from_slice(&1u64.to_be_bytes());
+        bad.extend_from_slice(WORLD_CONFIG_MAGIC);
+        assert!(read_world_config_footer(&bad).is_err());
+        // So is a flag byte vanilla never writes.
+        let mut bad = b"body".to_vec();
+        bad.extend_from_slice(&[1, 2, 0, 1]);
+        bad.extend_from_slice(&4u64.to_be_bytes());
+        bad.extend_from_slice(WORLD_CONFIG_MAGIC);
+        assert!(read_world_config_footer(&bad).is_err());
+        // And so is a body with bytes past the three flags.
+        let mut bad = b"body".to_vec();
+        bad.extend_from_slice(&[1, 1, 1, 0, 1]);
+        bad.extend_from_slice(&5u64.to_be_bytes());
+        bad.extend_from_slice(WORLD_CONFIG_MAGIC);
+        assert!(read_world_config_footer(&bad).is_err());
+    }
+
+    /// The record is what keeps a hosted vanilla hardcore world hardcore: the
+    /// three settings the old codec wrote as constants now survive a save.
+    #[test]
+    fn a1_p0_world_config_hardcore_world_writes_the_record() {
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
+        let _guard = crate::test_support::global_world_test_guard();
+        let hardcore_world = WorldConfigSave {
+            hardcore: true,
+            difficulty_locked: true,
+            allow_commands: false,
+        };
+        store_config(&WORLD_CONFIG_SAVE_DEFAULT);
+        assert_eq!(
+            save_world_config_record(),
+            None,
+            "a default world emits no record"
+        );
+        store_config(&hardcore_world);
+        let record = save_world_config_record().expect("a hardcore world writes a record");
+        assert_eq!(record, hardcore_world);
+        let mut payload = b"save-body".to_vec();
+        append_world_config_footer(&mut payload, &record);
+        append_world_seed_footer(&mut payload, 7);
+        assert_eq!(
+            read_world_config_footer(&payload).unwrap(),
+            Some(hardcore_world)
+        );
+    }
+}

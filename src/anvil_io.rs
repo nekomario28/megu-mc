@@ -1453,9 +1453,21 @@ impl AnvilLevelDat {
     fn difficulty(&self) -> i8 {
         anvil_i8(self.data(), "Difficulty").unwrap_or(2)
     }
-    #[cfg(all(test, megu_vanilla_data))]
+    /// Vanilla's `DifficultyLocked`: the difficulty may not be changed again.
     fn difficulty_locked(&self) -> bool {
         anvil_i8(self.data(), "DifficultyLocked").unwrap_or(0) != 0
+    }
+    /// Vanilla's `hardcore`: difficulty is fixed at hard and the world is marked
+    /// hardcore. A world that says so must keep saying so — the value is world
+    /// state, not a creation-time hint.
+    fn hardcore(&self) -> bool {
+        anvil_i8(self.data(), "hardcore").unwrap_or(0) != 0
+    }
+    /// Vanilla's `allowCommands` ("cheats"): absent means off, as
+    /// `PrimaryLevelData` reads the field. Only a world this server creates gets
+    /// the on default, and that lives in the save's world config record.
+    fn allow_commands(&self) -> bool {
+        anvil_i8(self.data(), "allowCommands").unwrap_or(0) != 0
     }
     #[cfg(all(test, megu_vanilla_data))]
     fn game_type(&self) -> i32 {
@@ -1759,11 +1771,12 @@ fn anvil_custom_dim_generator_nbt(spec: &worldgen::DimensionSpec) -> AnvilNbt {
 static ANVIL_WORLD_AGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Snapshot the live world state into a `Data` compound: identity fields, spawn,
-/// time, difficulty, weather, border, gamemode, and all 51 gamerules. The
-/// `DataVersion` stamp follows `data_version`, so `Version.Name` reports the
-/// release that version names. Root entries the loaded `level.dat` carried that
-/// this codec does not model merge back at the end, so nothing vanilla or a mod
-/// wrote is dropped by a save.
+/// time, difficulty and whether it is locked, `hardcore`/`allowCommands`,
+/// weather, border, gamemode, and all 51 gamerules. The `DataVersion` stamp
+/// follows `data_version`, so `Version.Name` reports the release that version
+/// names. Root entries the loaded `level.dat` carried that this codec does not
+/// model merge back at the end, so nothing vanilla or a mod wrote is dropped by
+/// a save.
 fn anvil_level_dat_from_state(level_name: &str, data_version: i32) -> AnvilLevelDat {
     let schema = AnvilSchemaVersion::from_data_version(data_version);
     let spawn = *anvil_lock(&WORLD_SPAWN);
@@ -1812,13 +1825,25 @@ fn anvil_level_dat_from_state(level_name: &str, data_version: i32) -> AnvilLevel
         "Difficulty",
         AnvilNbt::Byte(DIFFICULTY.load(Ordering::Relaxed).min(3) as i8),
     );
-    put("DifficultyLocked", AnvilNbt::Byte(0));
+    // The three world settings vanilla keeps beside `Difficulty` are live state,
+    // not constants: writing a fresh world's values here demotes a hardcore
+    // world and forgets that its difficulty was locked.
+    put(
+        "DifficultyLocked",
+        AnvilNbt::Byte(i8::from(DIFFICULTY_LOCKED.load(Ordering::Relaxed) != 0)),
+    );
     put(
         "GameType",
         AnvilNbt::Int(i32::from(DEFAULT_GAME_MODE.load(Ordering::Relaxed))),
     );
-    put("allowCommands", AnvilNbt::Byte(1));
-    put("hardcore", AnvilNbt::Byte(0));
+    put(
+        "allowCommands",
+        AnvilNbt::Byte(i8::from(ALLOW_COMMANDS.load(Ordering::Relaxed))),
+    );
+    put(
+        "hardcore",
+        AnvilNbt::Byte(i8::from(HARDCORE.load(Ordering::Relaxed))),
+    );
     put("raining", AnvilNbt::Byte((raining > 0) as i8));
     put(
         "rainTime",
@@ -1901,6 +1926,12 @@ fn anvil_apply_level_dat(level: &AnvilLevelDat) {
     // that only grows.
     ANVIL_WORLD_AGE.store(time.max(day_time), Ordering::Relaxed);
     DIFFICULTY.store(level.difficulty().clamp(0, 3) as u8, Ordering::Relaxed);
+    // The three settings `anvil_level_dat_from_state` writes back: vanilla keeps
+    // them in level.dat, so an import that dropped them would demote the world on
+    // the very next export. They land in the same state the save codec persists.
+    HARDCORE.store(level.hardcore(), Ordering::Relaxed);
+    DIFFICULTY_LOCKED.store(u8::from(level.difficulty_locked()), Ordering::Relaxed);
+    ALLOW_COMMANDS.store(level.allow_commands(), Ordering::Relaxed);
     let (raining, rain_time, thundering, thunder_time) = level.weather();
     RAINING.store(
         if raining { rain_time.max(0) as u64 } else { 0 },
@@ -9112,5 +9143,223 @@ mod anvil_mod_extras_tests {
         let merged = anvil_merge_block_entity_extras(key, plain.clone());
         assert_eq!(merged, plain);
         anvil_lock(anvil_block_entity_extras()).clear();
+    }
+}
+
+#[cfg(test)]
+mod a1_p0_level_dat_world_settings_tests {
+    use super::*;
+
+    fn tmp_dir(tag: &str) -> std::path::PathBuf {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "megu-anvil-a1p0-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A vanilla hardcore `level.dat`: hard difficulty, locked, and cheats off.
+    fn vanilla_hardcore_level_dat() -> AnvilLevelDat {
+        AnvilLevelDat {
+            data: anvil_obj(&[
+                ("DataVersion", AnvilNbt::Int(ANVIL_DATA_VERSION)),
+                ("version", AnvilNbt::Int(ANVIL_LEVEL_VERSION)),
+                ("LevelName", anvil_s("hardcore world")),
+                ("Time", AnvilNbt::Long(9_000)),
+                ("DayTime", AnvilNbt::Long(4_000)),
+                ("Difficulty", AnvilNbt::Byte(3)),
+                ("DifficultyLocked", AnvilNbt::Byte(1)),
+                ("hardcore", AnvilNbt::Byte(1)),
+                ("allowCommands", AnvilNbt::Byte(0)),
+            ]),
+        }
+    }
+
+    fn settings(level: &AnvilLevelDat) -> (bool, bool, bool) {
+        (
+            level.hardcore(),
+            level.difficulty_locked(),
+            level.allow_commands(),
+        )
+    }
+
+    /// Every process-global `anvil_apply_level_dat` writes and the export path
+    /// reads, plus the three world settings no other fixture knows about. The
+    /// world guard is the last field so it is released after the restores.
+    struct WorldSettingsFixture {
+        seed: u64,
+        spawn: (f64, f64, f64, f32),
+        time: u64,
+        world_age: u64,
+        difficulty: u8,
+        difficulty_locked: u8,
+        hardcore: bool,
+        allow_commands: bool,
+        raining: u64,
+        thundering: u64,
+        border: WorldBorderState,
+        preserved: std::collections::BTreeMap<crate::nbt::NbtString, AnvilNbt>,
+        _world: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl WorldSettingsFixture {
+        fn take() -> Self {
+            let world = crate::world_guard();
+            WorldSettingsFixture {
+                seed: WORLD_SEED.load(Ordering::Relaxed),
+                spawn: *anvil_lock(&WORLD_SPAWN),
+                time: WORLD_TIME.load(Ordering::Relaxed),
+                world_age: ANVIL_WORLD_AGE.load(Ordering::Relaxed),
+                difficulty: DIFFICULTY.load(Ordering::Relaxed),
+                difficulty_locked: DIFFICULTY_LOCKED.load(Ordering::Relaxed),
+                hardcore: HARDCORE.load(Ordering::Relaxed),
+                allow_commands: ALLOW_COMMANDS.load(Ordering::Relaxed),
+                raining: RAINING.load(Ordering::Relaxed),
+                thundering: THUNDERING.load(Ordering::Relaxed),
+                border: *anvil_lock(world_border()),
+                preserved: anvil_lock(anvil_level_preserved()).clone(),
+                _world: world,
+            }
+        }
+
+        /// Put a world's settings on the live state without a `level.dat`, the
+        /// way a save load or a fresh process leaves them.
+        fn store(&self, hardcore: bool, locked: bool, allow_commands: bool) {
+            HARDCORE.store(hardcore, Ordering::Relaxed);
+            DIFFICULTY_LOCKED.store(u8::from(locked), Ordering::Relaxed);
+            ALLOW_COMMANDS.store(allow_commands, Ordering::Relaxed);
+        }
+    }
+
+    impl std::ops::Drop for WorldSettingsFixture {
+        fn drop(&mut self) {
+            WORLD_SEED.store(self.seed, Ordering::Relaxed);
+            *anvil_lock(&WORLD_SPAWN) = self.spawn;
+            WORLD_TIME.store(self.time, Ordering::Relaxed);
+            ANVIL_WORLD_AGE.store(self.world_age, Ordering::Relaxed);
+            DIFFICULTY.store(self.difficulty, Ordering::Relaxed);
+            DIFFICULTY_LOCKED.store(self.difficulty_locked, Ordering::Relaxed);
+            HARDCORE.store(self.hardcore, Ordering::Relaxed);
+            ALLOW_COMMANDS.store(self.allow_commands, Ordering::Relaxed);
+            RAINING.store(self.raining, Ordering::Relaxed);
+            THUNDERING.store(self.thundering, Ordering::Relaxed);
+            *anvil_lock(world_border()) = self.border;
+            *anvil_lock(anvil_level_preserved()) = std::mem::take(&mut self.preserved);
+        }
+    }
+
+    /// The P0 bug: `level.dat` export stamped `hardcore`, `DifficultyLocked` and
+    /// `allowCommands` from constants, so importing a vanilla hardcore world and
+    /// exporting it quietly produced a normal world with cheats on.
+    #[test]
+    fn a1_p0_vanilla_hardcore_world_survives_import_export_roundtrip() {
+        if test_support::isolated_world_test() {
+            return;
+        }
+        let fixture = WorldSettingsFixture::take();
+        fixture.store(false, false, true);
+        let source = tmp_dir("hardcore-source");
+        write_level_dat_path(&source.join("level.dat"), &vanilla_hardcore_level_dat()).unwrap();
+
+        // A stripped vanilla directory: level.dat only, no region files.
+        let report = import_anvil_world(&source).expect("import reads level.dat");
+        let imported = report.level.as_ref().expect("level.dat imported");
+        assert_eq!(
+            settings(imported),
+            (true, true, false),
+            "the reader sees the world the file describes"
+        );
+
+        apply_anvil_import(&report);
+        assert!(HARDCORE.load(Ordering::Relaxed));
+        assert_eq!(DIFFICULTY_LOCKED.load(Ordering::Relaxed), 1);
+        assert!(!ALLOW_COMMANDS.load(Ordering::Relaxed));
+        assert_eq!(DIFFICULTY.load(Ordering::Relaxed), 3);
+
+        let out = tmp_dir("hardcore-export");
+        export_anvil_world(&out).expect("export writes level.dat");
+        let exported = read_level_dat_path(&out.join("level.dat")).expect("level.dat parses");
+        assert_eq!(
+            settings(&exported),
+            (true, true, false),
+            "an import -> export cycle must not demote a hardcore world"
+        );
+        assert_eq!(exported.difficulty(), 3);
+        assert_eq!(anvil_i8(exported.data(), "hardcore"), Some(1));
+        assert_eq!(anvil_i8(exported.data(), "DifficultyLocked"), Some(1));
+        assert_eq!(anvil_i8(exported.data(), "allowCommands"), Some(0));
+
+        // Re-importing the export answers exactly the same settings, so the
+        // roundtrip is stable rather than merely non-destructive once.
+        let again = import_anvil_world(&out).expect("reimport");
+        assert_eq!(
+            settings(again.level.as_ref().expect("level.dat reimported")),
+            (true, true, false)
+        );
+
+        let _ = std::fs::remove_dir_all(&source);
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    /// A world this server creates keeps the values it always wrote: a normal,
+    /// unlocked world with cheats on.
+    #[test]
+    fn a1_p0_new_world_export_keeps_the_megu_defaults() {
+        if test_support::isolated_world_test() {
+            return;
+        }
+        let fixture = WorldSettingsFixture::take();
+        fixture.store(false, false, true);
+        let level = anvil_level_dat_from_state("fresh", ANVIL_DATA_VERSION);
+        assert_eq!(anvil_i8(level.data(), "hardcore"), Some(0));
+        assert_eq!(anvil_i8(level.data(), "DifficultyLocked"), Some(0));
+        assert_eq!(anvil_i8(level.data(), "allowCommands"), Some(1));
+    }
+
+    /// Vanilla reads each field with `getBoolean`: an absent entry is off, not a
+    /// default-on. Only a world this server creates starts with cheats on.
+    #[test]
+    fn a1_p0_level_dat_without_the_world_settings_reads_vanilla_defaults() {
+        let level = AnvilLevelDat {
+            data: anvil_obj(&[("DataVersion", AnvilNbt::Int(ANVIL_DATA_VERSION))]),
+        };
+        assert_eq!(settings(&level), (false, false, false));
+    }
+
+    /// The settings must survive the native save a restart reads, not just the
+    /// in-process flags: the export that follows a load still writes them.
+    #[test]
+    fn a1_p0_world_settings_ride_the_native_save_between_import_and_export() {
+        if test_support::isolated_world_test() {
+            return;
+        }
+        let fixture = WorldSettingsFixture::take();
+        fixture.store(false, false, true);
+        let source = tmp_dir("native-source");
+        write_level_dat_path(&source.join("level.dat"), &vanilla_hardcore_level_dat()).unwrap();
+        let report = import_anvil_world(&source).expect("import reads level.dat");
+        apply_anvil_import(&report);
+
+        let mut payload = Vec::new();
+        save_world_into(&mut payload);
+        // A restart starts from the new-world defaults; only the record can
+        // bring the imported settings back.
+        fixture.store(false, false, true);
+        load_world_from(&payload).expect("native save loads");
+        assert!(HARDCORE.load(Ordering::Relaxed));
+        assert_eq!(DIFFICULTY_LOCKED.load(Ordering::Relaxed), 1);
+        assert!(!ALLOW_COMMANDS.load(Ordering::Relaxed));
+
+        let out = tmp_dir("native-export");
+        export_anvil_world(&out).expect("export writes level.dat");
+        let exported = read_level_dat_path(&out.join("level.dat")).expect("level.dat parses");
+        assert_eq!(settings(&exported), (true, true, false));
+
+        let _ = std::fs::remove_dir_all(&source);
+        let _ = std::fs::remove_dir_all(&out);
     }
 }
