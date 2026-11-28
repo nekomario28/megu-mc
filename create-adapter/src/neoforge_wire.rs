@@ -4,10 +4,11 @@
 //! [`mod_adapter_core::neoforge_wire`].
 
 pub use mod_adapter_core::neoforge_wire::{
-    build_config_registry_data_0x07, build_neoforge_frozen_registry_frames,
-    decode_config_registry_data_0x07, read_mc_string, read_varint, write_mc_string, write_varint,
-    CHANNEL_FROZEN_REGISTRY, CHANNEL_FROZEN_REGISTRY_SYNC_COMPLETED,
-    CHANNEL_FROZEN_REGISTRY_SYNC_START, CONFIG_REGISTRY_DATA_PACKET_ID, MAX_REGISTRY_DATA_NAME_LEN,
+    build_config_registry_data_0x07, build_neoforge_frozen_registry_sync_frames,
+    decode_config_registry_data_0x07, frozen_registry_snapshot_from_entries, read_mc_string,
+    read_varint, write_mc_string, write_varint, FrozenRegistryPayload, CHANNEL_FROZEN_REGISTRY,
+    CHANNEL_FROZEN_REGISTRY_SYNC_COMPLETED, CHANNEL_FROZEN_REGISTRY_SYNC_START,
+    CONFIG_REGISTRY_DATA_PACKET_ID, MAX_REGISTRY_DATA_NAME_LEN,
 };
 
 use crate::factory::{DimBlockPos, KineticUpdateTag};
@@ -227,23 +228,38 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn frozen_registry_frames_cover_all_expanded_create_states() {
+    fn frozen_registry_frames_carry_one_entry_per_create_block() {
         let reg = core_create_registry(DEFAULT_BASE_STATE_ID);
-        let frames = build_neoforge_frozen_registry_frames(&reg);
+        let block_names: Vec<String> = reg.blocks().iter().map(|b| b.id.clone()).collect();
+        let snapshot =
+            frozen_registry_snapshot_from_entries("minecraft:block", &block_names).unwrap();
+        let frames = build_neoforge_frozen_registry_sync_frames(&[snapshot]).unwrap();
         assert_eq!(frames.len(), 3);
+
+        // The start payload names the one registry being synced:
+        // `VarInt(1)` then `ResourceLocation(minecraft:block)`.
+        assert_eq!(frames[0].1, b"\x01\x0fminecraft:block".to_vec());
+
         let body = &frames[1].1;
         let mut cursor = 0usize;
         assert_eq!(
             read_mc_string(body, &mut cursor, 128).as_deref(),
             Some("minecraft:block")
         );
-        // The snapshot envelope length-prefaces its inner byte array before
-        // the id map begins; the map count is the second VarInt, not the
-        // first one after the registry name.
-        let inner_len = read_varint(body, &mut cursor).unwrap() as usize;
-        assert!(inner_len > 0);
+        // The ids map is the very next VarInt: no byte-array length sits
+        // between the registry name and the map.
         let count = read_varint(body, &mut cursor).unwrap() as usize;
-        assert_eq!(count, reg.state_count());
+        assert_eq!(count, reg.block_count());
+        // Every value is a block ResourceLocation — a registry entry — so no
+        // expanded blockstate (`ns:block[k=v]`) is counted.
+        for (index, block_id) in block_names.iter().enumerate() {
+            assert_eq!(read_varint(body, &mut cursor).unwrap() as usize, index);
+            assert_eq!(
+                read_mc_string(body, &mut cursor, 128).as_deref(),
+                Some(block_id.as_str())
+            );
+        }
+        assert!(reg.state_count() >= reg.block_count());
     }
 
     #[test]
@@ -405,12 +421,24 @@ mod tests {
             Some(("minecraft:item".to_string(), item_names))
         );
 
-        // NeoForge frozen-registry snapshots cover every expanded state of
-        // both tiers under the shared sync channels.
-        for frames in [
-            build_neoforge_frozen_registry_frames(&create_reg),
-            build_neoforge_frozen_registry_frames(uni.registry()),
+        // NeoForge frozen-registry sync: one start listing every registry, one
+        // snapshot per registry, one completion — the shape `SyncRegistries.run`
+        // emits.
+        for block_names in [
+            create_reg
+                .blocks()
+                .iter()
+                .map(|b| b.id.clone())
+                .collect::<Vec<_>>(),
+            uni.registry()
+                .blocks()
+                .iter()
+                .map(|b| b.id.clone())
+                .collect::<Vec<_>>(),
         ] {
+            let snapshot =
+                frozen_registry_snapshot_from_entries("minecraft:block", &block_names).unwrap();
+            let frames = build_neoforge_frozen_registry_sync_frames(&[snapshot]).unwrap();
             assert_eq!(frames.len(), 3);
             assert_eq!(frames[0].0, CHANNEL_FROZEN_REGISTRY_SYNC_START);
             assert_eq!(frames[1].0, CHANNEL_FROZEN_REGISTRY);

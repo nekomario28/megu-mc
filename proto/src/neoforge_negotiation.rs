@@ -41,6 +41,10 @@
 //! | `fabric:registry/sync/direct` | clientbound play | [`FabricDirectRegistryPayload`] |
 //! | `fabric-screen-handler-api-v1:open_screen` | clientbound play | [`FabricOpenScreenPayload`] |
 //!
+//! The first six plus `c:register` are [`BUILTIN_PRE_NEGOTIATION_CHANNELS`]:
+//! NeoForge resolves them before (or around) the modded payload exchange, so
+//! they never appear in a peer's `neoforge:register` query.
+//!
 //! # Negotiation
 //!
 //! [`NeoForgeNegotiation`] is the stateful version of NeoForge's
@@ -48,8 +52,9 @@
 //! the client's `neoforge:register` query is matched against the local payload
 //! table, and the outcome is either a [`ModdedNetworkPayload`] channel setup or
 //! a [`ModdedNetworkSetupFailedPayload`] carrying one plain-text reason per
-//! namespace. A version mismatch on a *required* channel fails the connection;
-//! the same mismatch on an *optional* channel only drops that channel.
+//! failing channel id. A version mismatch on a *required* channel fails the
+//! connection; the same mismatch on an *optional* channel only drops that
+//! channel.
 
 #![deny(unsafe_code)]
 
@@ -140,6 +145,32 @@ pub const LOADER_PROTOCOL_CHANNELS: &[&str] = &[
 /// than to a mod's own gameplay payloads.
 pub fn is_loader_protocol_channel(channel: &str) -> bool {
     LOADER_PROTOCOL_CHANNELS.contains(&channel)
+}
+
+/// Payloads NeoForge keeps in `NetworkRegistry.BUILTIN_PAYLOADS` — "payloads
+/// that may be sent before channel negotiation".
+///
+/// These are handled by their own configuration tasks (`CommonVersionTask`,
+/// `CommonRegisterTask`, `ModdedNetworkQuery`/`Setup` themselves, the vanilla
+/// register/unregister pair), *not* by the `RegisterPayloadHandlersEvent`
+/// table. No NeoForge client therefore lists them in its `neoforge:register`
+/// query, so they must never be required there; `c:version` in particular is
+/// resolved by [`NeoForgeNegotiation::accept_common_version`] before any
+/// query arrives.
+pub const BUILTIN_PRE_NEGOTIATION_CHANNELS: &[&str] = &[
+    "minecraft:register",
+    "minecraft:unregister",
+    COMMON_VERSION_CHANNEL,
+    COMMON_REGISTER_CHANNEL,
+    NEOFORGE_REGISTER_CHANNEL,
+    NEOFORGE_NETWORK_CHANNEL,
+    NEOFORGE_SETUP_FAILED_CHANNEL,
+];
+
+/// `true` when `channel` is a builtin pre-negotiation payload rather than a
+/// negotiated mod payload.
+pub fn is_builtin_pre_negotiation_channel(channel: &str) -> bool {
+    BUILTIN_PRE_NEGOTIATION_CHANNELS.contains(&channel)
 }
 
 /// `c:version` list entries NeoForge accepts from one payload.
@@ -381,13 +412,6 @@ pub fn validate_resource_location(value: &str) -> Result<(), LoaderCodecError> {
         return Err(invalid());
     }
     Ok(())
-}
-
-fn namespace_of(id: &str) -> String {
-    id.split_once(':').map_or_else(
-        || "minecraft".to_owned(),
-        |(namespace, _)| namespace.to_owned(),
-    )
 }
 
 fn write_rl(writer: &mut WireWriter, value: &str) -> Result<(), LoaderCodecError> {
@@ -850,10 +874,18 @@ impl ModdedNetworkPayload {
     }
 }
 
-/// One `modded_network_setup_failed` entry: namespace + NBT-encoded component.
+/// One `modded_network_setup_failed` entry: channel id + NBT-encoded component.
+///
+/// NeoForge builds this map with `failureReasons.put(component.id(), reason)`,
+/// so the key is the *whole payload ResourceLocation* that failed, never a bare
+/// namespace — a namespace alone would not even parse as a resource location on
+/// the reading side.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModdedNetworkFailure {
-    pub namespace: String,
+    pub id: String,
+    /// `ComponentSerialization.TRUSTED_CONTEXT_FREE_STREAM_CODEC` output: one
+    /// complete anonymous NBT tag (`NbtIo.writeAnyTag` — tag id then payload,
+    /// no root name) with no `VarInt` length in front.
     pub reason_nbt: Vec<u8>,
 }
 
@@ -864,21 +896,27 @@ pub struct ModdedNetworkSetupFailedPayload {
 }
 
 impl ModdedNetworkSetupFailedPayload {
-    /// Canonical plain-text component NBT for `text`: a root `TAG_String`.
+    /// Canonical plain-text component NBT for `text`: an anonymous root
+    /// `TAG_String`.
     ///
     /// Vanilla's `ComponentSerialization` accepts both the bare-string root and
     /// a `{text: ...}` compound; megu emits the bare string, which is what a
     /// plain literal component serialises to. Non-ASCII text is rejected because
     /// NBT strings are modified UTF-8 and a six-byte surrogate pair would not
     /// round-trip through this helper.
+    ///
+    /// The root is **anonymous**: `TRUSTED_CONTEXT_FREE_STREAM_CODEC` reaches
+    /// `FriendlyByteBuf.writeNbt`, which calls `NbtIo.writeAnyTag` — a tag id
+    /// then the payload, with no `u16` root name in front. (`NbtIo.writeNamedTag`,
+    /// which writes `writeUTF("")` between the two, is the on-disk form and is
+    /// not what a payload carries.)
     pub fn text_component_nbt(text: &str) -> Result<Vec<u8>, LoaderCodecError> {
         if !text.is_ascii() {
             return Err(LoaderCodecError::UnencodableReason);
         }
         let length = u16::try_from(text.len()).map_err(|_| LoaderCodecError::UnencodableReason)?;
-        let mut nbt = Vec::with_capacity(text.len() + 5);
+        let mut nbt = Vec::with_capacity(text.len() + 3);
         nbt.push(0x08);
-        nbt.extend_from_slice(&[0, 0]);
         nbt.extend_from_slice(&length.to_be_bytes());
         nbt.extend_from_slice(text.as_bytes());
         Ok(nbt)
@@ -906,14 +944,14 @@ impl ModdedNetworkSetupFailedPayload {
         writer.write_varint(self.failures.len() as i32);
         let mut seen = BTreeSet::new();
         for failure in &self.failures {
-            if !seen.insert(failure.namespace.as_str()) {
-                return Err(LoaderCodecError::DuplicateEntry("setup failure namespace"));
+            if !seen.insert(failure.id.as_str()) {
+                return Err(LoaderCodecError::DuplicateEntry("setup failure id"));
             }
-            writer.write_string(&failure.namespace);
+            write_rl(writer, &failure.id)?;
             if failure.reason_nbt.len() > MAX_FAILURE_REASON_NBT_BYTES {
                 return Err(LoaderCodecError::PayloadTooLarge("setup failure reason"));
             }
-            writer.write_bytes(&failure.reason_nbt);
+            writer.raw(&failure.reason_nbt);
         }
         Ok(())
     }
@@ -923,47 +961,140 @@ impl ModdedNetworkSetupFailedPayload {
         let mut failures = Vec::with_capacity(count);
         let mut seen = BTreeSet::new();
         for _ in 0..count {
-            let namespace = read_utf(64, reader)?;
-            if !seen.insert(namespace.clone()) {
-                return Err(LoaderCodecError::DuplicateEntry("setup failure namespace"));
+            let id = read_rl(reader)?;
+            if !seen.insert(id.clone()) {
+                return Err(LoaderCodecError::DuplicateEntry("setup failure id"));
             }
-            let reason_nbt = reader.read_bytes(MAX_FAILURE_REASON_NBT_BYTES)?.to_vec();
-            failures.push(ModdedNetworkFailure {
-                namespace,
-                reason_nbt,
-            });
+            let reason_nbt = read_reason_nbt(reader)?;
+            failures.push(ModdedNetworkFailure { id, reason_nbt });
         }
         Ok(Self { failures })
     }
 }
 
-/// Read back the root `TAG_String` [`ModdedNetworkSetupFailedPayload::text_component_nbt`]
-/// writes; any other shape is lossily rendered instead of being discarded.
+/// Tag nesting a failure-reason component may use before it is rejected.
+const MAX_REASON_NBT_DEPTH: usize = 32;
+
+/// Skip one `u16`-length-prefixed byte run. NBT uses this shape for both a
+/// compound entry's name (`writeUTF`) and a `TAG_String` payload (`writeUTF`).
+fn skip_u16_len_bytes(reader: &mut WireReader<'_>) -> Result<(), LoaderCodecError> {
+    let len = usize::from(reader.read_u16()?);
+    reader.take(len)?;
+    Ok(())
+}
+
+/// Skip one unnamed NBT payload of `tag`, failing closed on unknown tags,
+/// negative or impossible counts and over-deep nesting.
+fn skip_nbt_payload(
+    reader: &mut WireReader<'_>,
+    tag: u8,
+    depth: usize,
+) -> Result<(), LoaderCodecError> {
+    if depth > MAX_REASON_NBT_DEPTH {
+        return Err(ProtoError::Malformed("failure reason NBT nested too deep").into());
+    }
+    match tag {
+        1 => {
+            reader.take(1)?;
+        }
+        2 => {
+            reader.take(2)?;
+        }
+        3 | 5 => {
+            reader.take(4)?;
+        }
+        4 | 6 => {
+            reader.take(8)?;
+        }
+        7 | 11 | 12 => {
+            let count = reader.read_i32()?;
+            let width = match tag {
+                7 => 1,
+                11 => 4,
+                _ => 8,
+            };
+            let len = usize::try_from(count)
+                .ok()
+                .and_then(|count| count.checked_mul(width))
+                .ok_or(ProtoError::Malformed("failure reason NBT array length"))?;
+            reader.take(len)?;
+        }
+        8 => skip_u16_len_bytes(reader)?,
+        9 => {
+            let element = reader.read_u8()?;
+            let count = reader.read_i32()?;
+            let count = usize::try_from(count)
+                .map_err(|_| ProtoError::Malformed("negative failure reason NBT list length"))?;
+            // Every element costs at least one byte, so the remaining body is a
+            // provable ceiling on the declared count.
+            if element > 12 || (element == 0 && count != 0) || count > reader.remaining() {
+                return Err(ProtoError::Malformed("invalid failure reason NBT list").into());
+            }
+            for _ in 0..count {
+                skip_nbt_payload(reader, element, depth + 1)?;
+            }
+        }
+        10 => loop {
+            let child = reader.read_u8()?;
+            if child == 0 {
+                break;
+            }
+            skip_u16_len_bytes(reader)?;
+            skip_nbt_payload(reader, child, depth + 1)?;
+        },
+        _ => return Err(ProtoError::Malformed("unknown failure reason NBT tag").into()),
+    }
+    Ok(())
+}
+
+/// Read one complete `Component` NBT blob, returning its bytes.
+///
+/// `TRUSTED_CONTEXT_FREE_STREAM_CODEC` is `ByteBufCodecs.fromCodecTrusted`, whose
+/// `tagCodec` reaches `FriendlyByteBuf.writeNbt`/`readNbt` and therefore
+/// `NbtIo.writeAnyTag`/`readAnyTag`: a tag id followed immediately by the
+/// payload, with **no** root name and no `VarInt` byte length. Re-parsing the tag
+/// is the only way to find the next map entry, and it is also what bounds a
+/// forged one.
+fn read_reason_nbt(reader: &mut WireReader<'_>) -> Result<Vec<u8>, LoaderCodecError> {
+    let rest = reader.rest();
+    let mut bounded = WireReader::new(&rest[..rest.len().min(MAX_FAILURE_REASON_NBT_BYTES)]);
+    let tag = bounded.read_u8()?;
+    if tag != 0 {
+        skip_nbt_payload(&mut bounded, tag, 0)?;
+    }
+    let consumed = bounded.position();
+    Ok(reader.take(consumed)?.to_vec())
+}
+
+/// Read back the anonymous root `TAG_String` of
+/// [`ModdedNetworkSetupFailedPayload::text_component_nbt`]; any other shape is
+/// lossily rendered instead of being discarded.
 fn decode_text_component_nbt(nbt: &[u8]) -> String {
-    const ROOT_STRING_PREFIX: usize = 5;
+    const ROOT_STRING_PREFIX: usize = 3;
     if nbt.first() == Some(&0x08) && nbt.len() >= ROOT_STRING_PREFIX {
-        let name_len = usize::from(u16::from_be_bytes([nbt[1], nbt[2]]));
-        let length_at = 3 + name_len;
-        if nbt.len() >= length_at + 2 {
-            let text_len = usize::from(u16::from_be_bytes([nbt[length_at], nbt[length_at + 1]]));
-            let start = length_at + 2;
-            if let Some(bytes) = nbt.get(start..start.saturating_add(text_len)) {
-                if let Ok(text) = std::str::from_utf8(bytes) {
-                    return text.to_owned();
-                }
+        let text_len = usize::from(u16::from_be_bytes([nbt[1], nbt[2]]));
+        if let Some(bytes) = nbt.get(ROOT_STRING_PREFIX..ROOT_STRING_PREFIX + text_len) {
+            if let Ok(text) = std::str::from_utf8(bytes) {
+                return text.to_owned();
             }
         }
     }
     String::from_utf8_lossy(nbt).into_owned()
 }
 
-/// `RegistrySnapshot` — an id map plus an alias map, written as one byte blob.
+/// `RegistrySnapshot` — an id map plus an alias map.
 ///
 /// Wire: `VarInt(count) | count * (VarInt id, RL name)` followed by
-/// `VarInt(count) | count * (RL alias, RL target)`; [`FrozenRegistryPayload`]
-/// prefixes the whole blob with its byte length.
+/// `VarInt(count) | count * (RL alias, RL target)`. NeoForge caches exactly
+/// these bytes and hands them to `ByteBuf.writeBytes(byte[])`, so
+/// [`FrozenRegistryPayload`] appends them to the registry name with **no**
+/// length prefix.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RegistrySnapshot {
+    /// Registry-entry runtime id -> entry `ResourceLocation` of that registry.
+    /// NeoForge fills this from `registry.getId(key) -> key`, so a value is a
+    /// whole registry entry (`minecraft:stone`), never a blockstate id or a
+    /// `ns:block[k=v]` descriptor.
     pub ids: BTreeMap<i32, String>,
     pub aliases: BTreeMap<String, String>,
 }
@@ -1014,7 +1145,8 @@ impl RegistrySnapshot {
     }
 }
 
-/// `neoforge:frozen_registry` — `registryName:RL | snapshot:byte[]`.
+/// `neoforge:frozen_registry` — `registryName:RL` immediately followed by the
+/// raw `RegistrySnapshot` bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FrozenRegistryPayload {
     pub registry: String,
@@ -1039,6 +1171,9 @@ impl FrozenRegistryPayload {
 
     pub fn write(&self, writer: &mut WireWriter) -> Result<(), LoaderCodecError> {
         write_rl(writer, &self.registry)?;
+        // `RegistrySnapshot.STREAM_CODEC` writes its cached byte array with
+        // `ByteBuf.writeBytes(byte[])` — raw bytes, no length prefix — so the
+        // maps follow the registry name immediately.
         let mut snapshot = WireWriter::new();
         self.snapshot.write(&mut snapshot)?;
         let snapshot = snapshot.into_vec();
@@ -1047,18 +1182,20 @@ impl FrozenRegistryPayload {
                 "frozen registry snapshot",
             ));
         }
-        writer.write_bytes(&snapshot);
+        writer.raw(&snapshot);
         Ok(())
     }
 
     pub fn read(reader: &mut WireReader<'_>) -> Result<Self, LoaderCodecError> {
         let registry = read_rl(reader)?;
-        let snapshot = reader.read_bytes(MAX_FROZEN_REGISTRY_BYTES)?;
-        let mut nested = WireReader::new(snapshot);
-        let snapshot = RegistrySnapshot::read(&mut nested)?;
-        nested
-            .finish()
-            .map_err(|_| LoaderCodecError::TrailingBytes)?;
+        // Everything left in the body is the snapshot; no length separates the
+        // two, so the packet body itself is the bound.
+        if reader.remaining() > MAX_FROZEN_REGISTRY_BYTES {
+            return Err(LoaderCodecError::PayloadTooLarge(
+                "frozen registry snapshot",
+            ));
+        }
+        let snapshot = RegistrySnapshot::read(reader)?;
         Ok(Self { registry, snapshot })
     }
 }
@@ -1686,7 +1823,7 @@ impl NeoForgeNegotiationResult {
         self.failures.is_none()
     }
 
-    /// Plain-text reasons, one per failed namespace, in deterministic order.
+    /// Plain-text reasons, one per failed channel id, in deterministic order.
     ///
     /// [`ModdedNetworkSetupFailedPayload::text_component_nbt`] writes a root
     /// `TAG_String`, so the text is recovered from that envelope; anything else
@@ -1700,7 +1837,7 @@ impl NeoForgeNegotiationResult {
                     .iter()
                     .map(|failure| {
                         (
-                            failure.namespace.clone(),
+                            failure.id.clone(),
                             decode_text_component_nbt(&failure.reason_nbt),
                         )
                     })
@@ -1758,6 +1895,11 @@ impl NeoForgeNegotiation {
     }
 
     /// The `c:register` body to answer with for `protocol`.
+    ///
+    /// NeoForge fills this from `NetworkRegistry.getCommonPlayChannels`, which
+    /// reads `PAYLOAD_REGISTRATIONS` and keeps only *optional* entries, so a
+    /// builtin (`BUILTIN_PAYLOADS`) or required payload never appears in the
+    /// set — even one registered optional locally.
     pub fn register_payload(
         &self,
         protocol: ConnectionProtocol,
@@ -1766,7 +1908,11 @@ impl NeoForgeNegotiation {
             protocol,
             self.local
                 .iter()
-                .filter(|registration| registration.protocol == protocol)
+                .filter(|registration| {
+                    registration.protocol == protocol
+                        && registration.optional
+                        && !is_builtin_pre_negotiation_channel(&registration.id)
+                })
                 .map(|registration| registration.id.clone()),
         )
     }
@@ -1789,11 +1935,9 @@ impl NeoForgeNegotiation {
                     if component.optional {
                         dropped_optional.push(component.id.clone());
                     } else {
-                        failures
-                            .entry(namespace_of(&component.id))
-                            .or_insert_with(|| {
-                                format!("payload {} is not registered here", component.id)
-                            });
+                        failures.entry(component.id.clone()).or_insert_with(|| {
+                            format!("payload {} is not registered here", component.id)
+                        });
                     }
                     continue;
                 };
@@ -1806,9 +1950,7 @@ impl NeoForgeNegotiation {
                         if local.optional || component.optional {
                             dropped_optional.push(component.id.clone());
                         } else {
-                            failures
-                                .entry(namespace_of(&component.id))
-                                .or_insert(reason);
+                            failures.entry(component.id.clone()).or_insert(reason);
                         }
                         continue;
                     }
@@ -1821,9 +1963,7 @@ impl NeoForgeNegotiation {
                     if local.optional || component.optional {
                         dropped_optional.push(component.id.clone());
                     } else {
-                        failures
-                            .entry(namespace_of(&component.id))
-                            .or_insert(reason);
+                        failures.entry(component.id.clone()).or_insert(reason);
                     }
                     continue;
                 }
@@ -1836,19 +1976,24 @@ impl NeoForgeNegotiation {
         }
 
         // The other half of NeoForge's check: a required local payload the peer
-        // never advertised means the peer silently lacks our channel.
+        // never advertised means the peer silently lacks our channel. Builtin
+        // pre-negotiation payloads are exempt — NeoForge keeps them in
+        // `BUILTIN_PAYLOADS`, not in `PAYLOAD_REGISTRATIONS`, so no client ever
+        // lists `c:version` in its `neoforge:register` query and demanding it
+        // there would reject every real NeoForge peer.
         let spoken: BTreeSet<ConnectionProtocol> =
             query.groups.iter().map(|group| group.protocol).collect();
         for registration in &self.local {
-            if registration.optional || !spoken.contains(&registration.protocol) {
+            if registration.optional
+                || !spoken.contains(&registration.protocol)
+                || is_builtin_pre_negotiation_channel(&registration.id)
+            {
                 continue;
             }
             if !advertised.contains(&(registration.protocol, registration.id.clone())) {
-                failures
-                    .entry(namespace_of(&registration.id))
-                    .or_insert_with(|| {
-                        format!("peer did not offer required payload {}", registration.id)
-                    });
+                failures.entry(registration.id.clone()).or_insert_with(|| {
+                    format!("peer did not offer required payload {}", registration.id)
+                });
             }
         }
 
@@ -1872,8 +2017,8 @@ impl NeoForgeNegotiation {
                 failures: failures
                     .into_iter()
                     .take(MAX_NEGOTIATION_FAILURES)
-                    .map(|(namespace, reason)| ModdedNetworkFailure {
-                        namespace,
+                    .map(|(id, reason)| ModdedNetworkFailure {
+                        id,
                         reason_nbt: ModdedNetworkSetupFailedPayload::text_component_nbt(&reason)
                             .unwrap_or_default(),
                     })
@@ -2166,12 +2311,12 @@ mod tests {
     fn setup_failed_golden_and_nbt_reason() {
         let reason =
             ModdedNetworkSetupFailedPayload::text_component_nbt("missing create").expect("ascii");
+        // Anonymous root `TAG_String`: id, `u16` length, bytes. No root name —
+        // `FriendlyByteBuf.writeNbt` is `NbtIo.writeAnyTag`, and the named form
+        // (`NbtIo.writeNamedTag`, which inserts `00 00`) is the on-disk one.
         assert_eq!(
             reason,
-            concat(&[
-                vec![0x08, 0x00, 0x00, 0x00, 0x0e],
-                b"missing create".to_vec()
-            ])
+            concat(&[vec![0x08, 0x00, 0x0e], b"missing create".to_vec()])
         );
         assert_eq!(
             ModdedNetworkSetupFailedPayload::text_component_nbt("caf\u{e9}"),
@@ -2179,34 +2324,116 @@ mod tests {
         );
         let payload = ModdedNetworkSetupFailedPayload {
             failures: vec![ModdedNetworkFailure {
-                namespace: "create".to_owned(),
+                id: "create:packets".to_owned(),
                 reason_nbt: reason.clone(),
             }],
         };
+        // Hand-written NeoForge layout: `VarInt(count)` then
+        // `ResourceLocation key | Component NBT` pairs. The key is a whole
+        // resource location and the NBT blob carries no length prefix —
+        // `ComponentSerialization.TRUSTED_CONTEXT_FREE_STREAM_CODEC` writes the
+        // bare tag.
         assert_eq!(
             payload.encode().unwrap(),
-            concat(&[vec![1], utf("create"), vec![reason.len() as u8], reason])
+            concat(&[vec![1], utf("create:packets"), reason.clone()])
         );
         assert_eq!(
             ModdedNetworkSetupFailedPayload::decode(&payload.encode().unwrap()).unwrap(),
             payload
         );
+        // A bare namespace is not a resource location and never was the key.
+        assert_eq!(
+            ModdedNetworkSetupFailedPayload::decode(&concat(&[
+                vec![1],
+                utf("create"),
+                reason.clone()
+            ])),
+            Err(LoaderCodecError::InvalidResourceLocation(
+                "create".to_owned()
+            ))
+        );
         let duplicate = ModdedNetworkSetupFailedPayload {
             failures: vec![
                 ModdedNetworkFailure {
-                    namespace: "create".to_owned(),
+                    id: "create:packets".to_owned(),
                     reason_nbt: Vec::new(),
                 },
                 ModdedNetworkFailure {
-                    namespace: "create".to_owned(),
+                    id: "create:packets".to_owned(),
                     reason_nbt: Vec::new(),
                 },
             ],
         };
         assert_eq!(
             duplicate.encode(),
-            Err(LoaderCodecError::DuplicateEntry("setup failure namespace"))
+            Err(LoaderCodecError::DuplicateEntry("setup failure id"))
         );
+        // Two failures sharing a namespace stay two entries: NeoForge keys them
+        // by channel id, not by mod id.
+        let two = ModdedNetworkSetupFailedPayload {
+            failures: vec![
+                ModdedNetworkFailure {
+                    id: "create:packets".to_owned(),
+                    reason_nbt: reason.clone(),
+                },
+                ModdedNetworkFailure {
+                    id: "create:kinetics".to_owned(),
+                    reason_nbt: reason,
+                },
+            ],
+        };
+        assert_eq!(
+            ModdedNetworkSetupFailedPayload::decode(&two.encode().unwrap()).unwrap(),
+            two
+        );
+    }
+
+    #[test]
+    fn setup_failed_reason_reads_a_compound_component_and_fails_closed() {
+        // `{"text": "boom"}`, written out by hand: an anonymous root compound
+        // (`NbtIo.writeAnyTag` emits the tag id then the payload, with no root
+        // name), one named TAG_String field, then the end tag.
+        let mut compound = Vec::new();
+        compound.push(0x0a);
+        compound.push(0x08);
+        compound.extend_from_slice(&[0x00, 0x04]);
+        compound.extend_from_slice(b"text");
+        compound.extend_from_slice(&[0x00, 0x04]);
+        compound.extend_from_slice(b"boom");
+        compound.push(0x00);
+        let payload = ModdedNetworkSetupFailedPayload {
+            failures: vec![ModdedNetworkFailure {
+                id: "create:packets".to_owned(),
+                reason_nbt: compound.clone(),
+            }],
+        };
+        assert_eq!(
+            ModdedNetworkSetupFailedPayload::decode(&payload.encode().unwrap()).unwrap(),
+            payload
+        );
+        // An obsolete length prefix in front of the NBT is not this framing.
+        let mut prefixed = concat(&[vec![1], utf("create:packets")]);
+        prefixed.push(compound.len() as u8);
+        prefixed.extend_from_slice(&compound);
+        assert!(ModdedNetworkSetupFailedPayload::decode(&prefixed).is_err());
+        // A `u16` root name in front of the payload is the on-disk framing, not
+        // the payload one, and must not decode as this component.
+        let mut named = Vec::new();
+        named.push(0x0a);
+        named.extend_from_slice(&[0x00, 0x00]);
+        named.extend_from_slice(&compound[1..]);
+        let named = concat(&[vec![1], utf("create:packets"), named]);
+        assert!(ModdedNetworkSetupFailedPayload::decode(&named).is_err());
+        // A truncated NBT blob fails closed instead of eating the next entry.
+        let truncated = concat(&[vec![1], utf("create:packets"), {
+            let mut cut = compound.clone();
+            cut.pop();
+            cut
+        }]);
+        assert!(ModdedNetworkSetupFailedPayload::decode(&truncated).is_err());
+        // Nesting an unknown tag id is rejected.
+        let unknown = concat(&[vec![1], utf("create:packets"), vec![0x7f, 0x00, 0x00]]);
+        assert!(ModdedNetworkSetupFailedPayload::decode(&unknown).is_err());
     }
 
     #[test]
@@ -2220,6 +2447,9 @@ mod tests {
             registry: "minecraft:block".to_owned(),
             snapshot: RegistrySnapshot { ids, aliases },
         };
+        // Hand-written NeoForge body: `ResourceLocation(registry)` followed
+        // immediately by the raw `RegistrySnapshot` maps. `ByteBuf.writeBytes`
+        // is the Netty raw overload, so nothing length-prefixes the snapshot.
         let snapshot = concat(&[
             vec![2, 0],
             utf("minecraft:air"),
@@ -2229,17 +2459,22 @@ mod tests {
             utf("create:old_shaft"),
             utf("create:shaft"),
         ]);
-        assert!(snapshot.len() < 128, "single-byte length prefix expected");
-        let mut expected = utf("minecraft:block");
-        expected.push(snapshot.len() as u8);
-        expected.extend_from_slice(&snapshot);
+        let expected = concat(&[utf("minecraft:block"), snapshot.clone()]);
         assert_eq!(payload.encode().unwrap(), expected);
         assert_eq!(FrozenRegistryPayload::decode(&expected).unwrap(), payload);
 
-        // Trailing bytes inside the nested snapshot are rejected.
+        // The byte after the registry name is the ids-map count, not a
+        // byte-array length.
+        assert_eq!(expected[utf("minecraft:block").len()], 2);
+        // The previous framing — a VarInt length between registry name and
+        // maps — is read as the ids-map count and fails closed instead of
+        // silently decoding a wrong snapshot.
+        let mut prefixed = utf("minecraft:block");
+        prefixed.push(snapshot.len() as u8);
+        prefixed.extend_from_slice(&snapshot);
+        assert!(FrozenRegistryPayload::decode(&prefixed).is_err());
+        // Trailing bytes after the maps are rejected.
         let mut trailing = expected.clone();
-        let index = trailing.len() - snapshot.len() - 1;
-        trailing[index] += 1;
         trailing.push(0);
         assert_eq!(
             FrozenRegistryPayload::decode(&trailing),
@@ -2253,9 +2488,7 @@ mod tests {
             utf("minecraft:air"),
             vec![0],
         ]);
-        let mut duplicate = utf("minecraft:block");
-        duplicate.push(repeated.len() as u8);
-        duplicate.extend_from_slice(&repeated);
+        let duplicate = concat(&[utf("minecraft:block"), repeated]);
         assert_eq!(
             FrozenRegistryPayload::decode(&duplicate),
             Err(LoaderCodecError::DuplicateEntry("registry snapshot id"))
@@ -2693,10 +2926,10 @@ mod tests {
         assert_eq!(result.accepted_channels, vec!["c:version"]);
         let reasons = result.failure_reasons();
         assert_eq!(reasons.len(), 1);
-        assert_eq!(reasons[0].0, "create");
+        assert_eq!(reasons[0].0, "create:packets");
         assert!(reasons[0].1.contains("version mismatch"));
         let failures = result.failures.expect("required mismatch fails");
-        assert_eq!(failures.failures[0].namespace, "create");
+        assert_eq!(failures.failures[0].id, "create:packets");
         assert_eq!(
             ModdedNetworkSetupFailedPayload::decode(&failures.encode().unwrap()).unwrap(),
             failures
@@ -2711,7 +2944,7 @@ mod tests {
             ),
             Err(LoaderCodecError::UnsupportedCommonVersion)
         );
-        // A required peer channel we lack fails, keyed by its namespace.
+        // A required peer channel we lack fails, keyed by the channel id.
         let missing = negotiate_neoforge_connection(
             registrations(),
             &CommonVersionPayload::supported(),
@@ -2723,7 +2956,7 @@ mod tests {
         )
         .expect("common version 1 is supported");
         assert!(!missing.is_accepted());
-        assert_eq!(missing.failure_reasons()[0].0, "sodium");
+        assert_eq!(missing.failure_reasons()[0].0, "sodium:options");
         assert!(missing.failure_reasons()[0]
             .1
             .contains("not registered here"));
@@ -2736,7 +2969,7 @@ mod tests {
         )
         .expect("common version 1 is supported");
         assert!(!unoffered.is_accepted());
-        assert_eq!(unoffered.failure_reasons()[0].0, "create");
+        assert_eq!(unoffered.failure_reasons()[0].0, "create:packets");
         assert!(unoffered.failure_reasons()[0]
             .1
             .contains("peer did not offer required payload"));
@@ -2753,6 +2986,91 @@ mod tests {
         )
         .expect("common version 1 is supported");
         assert!(optional_absent.is_accepted());
+    }
+
+    #[test]
+    fn builtin_common_version_is_never_a_required_negotiated_channel() {
+        // A real NeoForge client builds its `neoforge:register` query from
+        // `PAYLOAD_REGISTRATIONS`; `c:version` lives in `BUILTIN_PAYLOADS`, so
+        // the query can never mention it. Requiring it there would reject every
+        // genuine peer.
+        let local = vec![
+            LocalPayloadRegistration::required("c:version", "1", ConnectionProtocol::Configuration),
+            LocalPayloadRegistration::required(
+                "c:register",
+                "1",
+                ConnectionProtocol::Configuration,
+            ),
+            LocalPayloadRegistration::required(
+                "create:packets",
+                "3",
+                ConnectionProtocol::Configuration,
+            ),
+        ];
+        let negotiation = NeoForgeNegotiation::new(local).expect("valid local table");
+        let result = negotiation.negotiate(&query(vec![ModdedNetworkQueryComponent::new(
+            "create:packets",
+            "3",
+        )]));
+        assert!(
+            result.is_accepted(),
+            "a query without c:version must negotiate: {:?}",
+            result.failure_reasons()
+        );
+        assert_eq!(result.accepted_channels, vec!["create:packets"]);
+
+        // The same goes for a peer that speaks the protocol but never names the
+        // builtin channel.
+        let play_query = ModdedNetworkQueryPayload {
+            groups: vec![ModdedNetworkQueryGroup {
+                protocol: ConnectionProtocol::Play,
+                components: Vec::new(),
+            }],
+        };
+        let play_local = vec![LocalPayloadRegistration::required(
+            "c:version",
+            "1",
+            ConnectionProtocol::Play,
+        )];
+        let play_negotiation = NeoForgeNegotiation::new(play_local).expect("valid local table");
+        assert!(play_negotiation.negotiate(&play_query).is_accepted());
+
+        // `c:register` advertises only optional channels, matching
+        // `NetworkRegistry.getCommonPlayChannels`.
+        let mixed = NeoForgeNegotiation::new(vec![
+            LocalPayloadRegistration::required("c:version", "1", ConnectionProtocol::Play),
+            LocalPayloadRegistration::required("create:required", "1", ConnectionProtocol::Play),
+            LocalPayloadRegistration::optional("create:optional", "1", ConnectionProtocol::Play),
+        ])
+        .expect("valid local table");
+        assert_eq!(
+            mixed
+                .register_payload(ConnectionProtocol::Play)
+                .unwrap()
+                .channels,
+            vec!["create:optional"]
+        );
+        // A non-builtin required channel is still enforced.
+        assert_eq!(
+            mixed.negotiate(&play_query).failure_reasons()[0].0,
+            "create:required"
+        );
+
+        // A builtin registered *optional* still never reaches `c:register`:
+        // `getCommonPlayChannels` reads `PAYLOAD_REGISTRATIONS`, and builtins
+        // live in `BUILTIN_PAYLOADS`, so the two sets are disjoint upstream.
+        let builtin_optional = NeoForgeNegotiation::new(vec![
+            LocalPayloadRegistration::optional("c:register", "1", ConnectionProtocol::Play),
+            LocalPayloadRegistration::optional("create:optional", "1", ConnectionProtocol::Play),
+        ])
+        .expect("valid local table");
+        assert_eq!(
+            builtin_optional
+                .register_payload(ConnectionProtocol::Play)
+                .unwrap()
+                .channels,
+            vec!["create:optional"]
+        );
     }
 
     #[test]
@@ -2782,12 +3100,15 @@ mod tests {
         );
         let negotiation = NeoForgeNegotiation::new(registrations()).expect("valid registrations");
         assert_eq!(negotiation.common_version(), None);
+        // Only the optional channel is advertised: `c:version` is builtin and
+        // `create:packets` is required, and `getCommonPlayChannels` keeps
+        // neither.
         assert_eq!(
             negotiation
                 .register_payload(ConnectionProtocol::Configuration)
                 .expect("valid register body")
                 .channels,
-            vec!["c:version", "create:packets", "megu:cosmetic"]
+            vec!["megu:cosmetic"]
         );
         assert!(negotiation
             .register_payload(ConnectionProtocol::Play)

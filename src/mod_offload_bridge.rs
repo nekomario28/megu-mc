@@ -691,8 +691,10 @@ impl ModOffloadBridge {
 
     /// Deterministic Configuration-phase packets: one `0x07` Registry Data frame
     /// covering every loaded mod block name (in the same create-then-universal
-    /// canonical order the adapters' own wire test uses), then each active mod
-    /// registry's `neoforge:frozen_registry*` frames as `0x01` custom payloads.
+    /// canonical order the adapters' own wire test uses), then one
+    /// `neoforge:frozen_registry*` sync sequence as `0x01` custom payloads —
+    /// a single start payload naming the registry, its snapshot, and a single
+    /// completion, exactly as NeoForge's `SyncRegistries.run` emits it.
     /// Empty while no mod offload profile is loaded — vanilla joins are
     /// bit-identical to a build without the feature.
 #[cfg(test)]
@@ -721,14 +723,19 @@ impl ModOffloadBridge {
                 out.push((CONFIG_CUSTOM_PAYLOAD_ID, body));
             }
         };
-        if let Some(reg) = self.create_registry() {
-            push_frames(&mut out, create_wire::build_neoforge_frozen_registry_frames(reg));
-        }
-        if let Some(uni) = &self.universal {
-            push_frames(
-                &mut out,
-                create_wire::build_neoforge_frozen_registry_frames(uni.registry()),
-            );
+        // Both adapters share one `minecraft:block` registry, so the merged
+        // entry list is snapshotted once: registry-entry id (the same index the
+        // `0x07` frame above uses) -> block ResourceLocation.
+        if !block_names.is_empty() {
+            if let Ok(snapshot) =
+                create_wire::frozen_registry_snapshot_from_entries("minecraft:block", &block_names)
+            {
+                if let Ok(frames) =
+                    create_wire::build_neoforge_frozen_registry_sync_frames(&[snapshot])
+                {
+                    push_frames(&mut out, frames);
+                }
+            }
         }
         out
     }
@@ -1977,53 +1984,64 @@ mod mod_offload_bridge_tests {
         };
         assert_eq!(entries, expected_names);
 
-        // Then one (start, snapshot, completed) frame triple per active registry.
+        // Then one sync sequence: a single start naming the registry, its
+        // snapshot, and a single completion.
         let channels = [
             create_wire::CHANNEL_FROZEN_REGISTRY_SYNC_START,
             create_wire::CHANNEL_FROZEN_REGISTRY,
             create_wire::CHANNEL_FROZEN_REGISTRY_SYNC_COMPLETED,
         ];
         let frames = &payloads[1..];
-        assert_eq!(frames.len(), 6);
-        fn states_of<R>(
-            reg: &mod_adapter_core::blockstates::BlockRegistry<R>,
-        ) -> (usize, Vec<(u32, String)>) {
-            (
-                reg.state_count(),
-                reg.states()
-                    .iter()
-                    .map(|e| (e.state_id, e.canonical.clone()))
-                    .collect(),
-            )
-        }
-        let registries: Vec<(usize, Vec<(u32, String)>)> = {
-            let b = mod_offload_bridge().lock().unwrap_or_else(|e| e.into_inner());
-            vec![
-                states_of(b.create_registry().unwrap()),
-                states_of(b.universal.as_ref().unwrap().registry()),
-            ]
-        };
+        assert_eq!(frames.len(), 3, "one start, one snapshot, one completion");
+        let mut decoded = Vec::with_capacity(frames.len());
         for (i, (pid, body)) in frames.iter().enumerate() {
             assert_eq!(*pid, CONFIG_CUSTOM_PAYLOAD_ID);
             let mut cursor = 1usize;
             let channel =
                 mod_wire::read_mc_string(body, &mut cursor, mod_wire::MAX_REGISTRY_DATA_NAME_LEN)
                     .unwrap();
-            assert_eq!(channel, channels[i % 3]);
-            if i % 3 != 1 {
-                continue;
-            }
-            // The frozen-registry snapshot round-trips every expanded state in
-            // NeoForge 21.1.x `RegistrySnapshot.STREAM_CODEC` wire order.
-            let snap = &body[cursor..];
-            let payload = mod_wire::FrozenRegistryPayload::decode(snap)
-                .expect("valid NeoForge FrozenRegistryPayload");
-            assert_eq!(payload.registry_id, "minecraft:block");
-            assert!(payload.aliases.is_empty());
-            let (expected_count, expected_states) = &registries[i / 3];
-            assert_eq!(payload.ids.len(), *expected_count);
-            let decoded: Vec<(u32, String)> = payload.ids.into_iter().collect();
-            assert_eq!(&decoded, expected_states);
+            assert_eq!(channel, channels[i]);
+            decoded.push((channel, body[cursor..].to_vec()));
+        }
+
+        // The start payload lists every registry in the stream: exactly one,
+        // `minecraft:block`.
+        let mut start_cursor = 0usize;
+        assert_eq!(
+            mod_wire::read_varint(&decoded[0].1, &mut start_cursor),
+            Some(1)
+        );
+        assert_eq!(
+            mod_wire::read_mc_string(
+                &decoded[0].1,
+                &mut start_cursor,
+                mod_wire::MAX_REGISTRY_DATA_NAME_LEN
+            )
+            .as_deref(),
+            Some("minecraft:block")
+        );
+        assert_eq!(start_cursor, decoded[0].1.len());
+        assert!(decoded[2].1.is_empty(), "completion carries no body");
+
+        // The snapshot maps registry-entry ids to block ResourceLocations — the
+        // same block list the `0x07` frame above carries, in the same order —
+        // not blockstate ids or `ns:block[k=v]` descriptors.
+        let payload = mod_wire::FrozenRegistryPayload::decode(&decoded[1].1)
+            .expect("valid NeoForge FrozenRegistryPayload");
+        assert_eq!(payload.registry_id, "minecraft:block");
+        assert!(payload.aliases.is_empty());
+        let ids: Vec<(u32, String)> = payload.ids.into_iter().collect();
+        assert_eq!(ids.len(), expected_names.len());
+        for (index, (runtime_id, entry)) in ids.iter().enumerate() {
+            assert_eq!(
+                *runtime_id, index as u32,
+                "registry-entry ids are dense and ordered like the 0x07 list"
+            );
+            assert_eq!(entry, &expected_names[index]);
+            assert!(
+                !entry.contains('['),
+                "{entry} is a blockstate descriptor, not a registry entry"
+            );
         }
 
         // Anti-xray tag sync is wired into the load path: `load_profiles` and

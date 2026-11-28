@@ -4016,10 +4016,16 @@ fn live_mod_payload_body(channel: &str, payload: &[u8]) -> Vec<u8> {
 /// runtime is armed. Bundle-declared channels remain bidirectional because a
 /// declarative bundle does not encode directionality; every built-in sync
 /// stream here is server-to-client and optional, so a vanilla client can still
-/// join a server with optional mod support disabled client-side. The common
-/// loader `c:version` configuration payload is required whenever this
-/// negotiator exists at all: omitting it would fail every NeoForge peer before
-/// the optional play-channel table was even considered.
+/// join a server with optional mod support disabled client-side.
+///
+/// `c:version` stays `required` here because megu cannot speak common networking
+/// without it, but it is a *builtin pre-negotiation* payload: NeoForge keeps it
+/// in `NetworkRegistry.BUILTIN_PAYLOADS`, resolves it through `CommonVersionTask`
+/// (megu's [`neoforge_negotiation::NeoForgeNegotiation::accept_common_version`]),
+/// and no client ever lists it in its `neoforge:register` query. The negotiation
+/// layer therefore never demands it from the query — see
+/// [`neoforge_negotiation::BUILTIN_PRE_NEGOTIATION_CHANNELS`] — and `c:register`
+/// advertises only the optional play channels below.
 #[cfg(feature = "mod-suite")]
 pub fn live_mod_loader_payload_registrations() -> Vec<neoforge_negotiation::LocalPayloadRegistration>
 {
@@ -16948,7 +16954,31 @@ mod live_create_tests {
             .channels
             .iter()
             .any(|channel| channel == lmb_sync::MOD_SYNC_CHANNEL));
-        let query = neoforge_negotiation::ModdedNetworkQueryPayload {
+        // `c:register` never advertises the builtin pre-negotiation payloads.
+        assert!(!play_register
+            .channels
+            .iter()
+            .any(|channel| channel == neoforge_negotiation::COMMON_VERSION_CHANNEL));
+
+        // A real NeoForge client builds its query from the modded payload table
+        // only, so `c:version` can never appear in it. Requiring it there would
+        // reject every genuine peer.
+        let client_query = neoforge_negotiation::ModdedNetworkQueryPayload {
+            groups: vec![neoforge_negotiation::ModdedNetworkQueryGroup {
+                protocol: neoforge_negotiation::ConnectionProtocol::Configuration,
+                components: Vec::new(),
+            }],
+        };
+        let outcome = negotiation.negotiate(&client_query);
+        assert!(
+            outcome.is_accepted(),
+            "a query without the builtin c:version must negotiate: {:?}",
+            outcome.failure_reasons()
+        );
+        assert!(outcome.accepted_channels.is_empty());
+
+        // Answering a peer that does advertise it still works and is recorded.
+        let echoing_query = neoforge_negotiation::ModdedNetworkQueryPayload {
             groups: vec![neoforge_negotiation::ModdedNetworkQueryGroup {
                 protocol: neoforge_negotiation::ConnectionProtocol::Configuration,
                 components: vec![neoforge_negotiation::ModdedNetworkQueryComponent::new(
@@ -16957,12 +16987,8 @@ mod live_create_tests {
                 )],
             }],
         };
-        let outcome = negotiation.negotiate(&query);
-        assert!(
-            outcome.is_accepted(),
-            "required loader version channel must negotiate: {:?}",
-            outcome.failure_reasons()
-        );
+        let outcome = negotiation.negotiate(&echoing_query);
+        assert!(outcome.is_accepted());
         assert!(outcome
             .accepted_channels
             .iter()
