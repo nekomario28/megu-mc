@@ -2,10 +2,14 @@
 
 use std::borrow::Cow;
 use std::f32::consts::{PI, TAU};
+use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 
 use crate::gpu_texture::{create_srgb_color_texture, pixel_art_sampler, write_rgba8_subresource};
+use crate::held_item_model::{
+    HeldItemModel, HeldItemModelIndex, HeldModelBox, HeldModelKind, ItemDisplayTransform,
+};
 use crate::renderer::{FirstPersonUseKind, FirstPersonViewmodel};
 
 pub const VIEWMODEL_MAX_VERTICES: usize = 256;
@@ -356,10 +360,15 @@ pub enum HandTransformOp {
     Scale([f32; 3]),
 }
 
-/// Longest chain this pass records: the bare-arm chain is nine operations and
-/// the longest item branch is eight, plus the walk bob and the geometry
-/// placement that follow them.
-pub const HAND_TRANSFORM_CAPACITY: usize = 16;
+/// Longest chain this pass records.
+///
+/// The bare arm is nine operations plus the model part offset; the longest item
+/// branch is the bow's nine (arm transform, offset, three tilts, tremor, charge
+/// push, `Z` scale, closing turn), followed by a five-operation
+/// `firstperson_*` `display` and the cuboid centre, which reaches sixteen with
+/// the walk bob. The bound keeps headroom for the branches that do not reach it
+/// and stays fixed, so a frame never allocates for the chain.
+pub const HAND_TRANSFORM_CAPACITY: usize = 24;
 
 /// Ordered `PoseStack` operations for one first-person hand frame.
 #[derive(Clone, Copy, Debug)]
@@ -640,6 +649,7 @@ pub struct FirstPersonViewmodelPass {
     arm_skin_fallback_pending: bool,
     glint_fallback_pending: bool,
     arm_model: ArmModel,
+    held_item_models: HeldItemModelIndex,
 }
 
 impl FirstPersonViewmodelPass {
@@ -813,6 +823,7 @@ impl FirstPersonViewmodelPass {
             arm_skin_fallback_pending: true,
             glint_fallback_pending: true,
             arm_model: ArmModel::Wide,
+            held_item_models: HeldItemModelIndex::new(),
         }
     }
 
@@ -823,6 +834,9 @@ impl FirstPersonViewmodelPass {
             self.bind_group_layout.clone(),
         );
         offhand.arm_model = self.arm_model;
+        // Each hand keeps its own model index: the two passes never share a
+        // mutable borrow, and a per-hand cache costs at most one archive read
+        // per item the offhand actually draws.
         offhand.use_glint_from(device, self);
         offhand
     }
@@ -830,6 +844,16 @@ impl FirstPersonViewmodelPass {
     /// Arm structure this pass draws.
     pub const fn arm_model(&self) -> ArmModel {
         self.arm_model
+    }
+
+    /// Client JAR the held-item models are read from, once one was found.
+    pub fn held_item_jar_path(&self) -> Option<&std::path::Path> {
+        self.held_item_models.jar_path()
+    }
+
+    /// Number of held-item ids resolved so far, including misses.
+    pub fn resolved_held_item_count(&self) -> usize {
+        self.held_item_models.resolved_len()
     }
 
     /// Select the `player` or `player_slim` arm cuboid.
@@ -988,6 +1012,7 @@ impl FirstPersonViewmodelPass {
         offhand: bool,
         depth_load: wgpu::LoadOp<f32>,
     ) -> bool {
+        let held_model = self.held_item_model(vm);
         let Some(info) = build_hand_geometry(
             vm,
             aspect,
@@ -996,6 +1021,7 @@ impl FirstPersonViewmodelPass {
             &mut self.indices,
             offhand,
             self.arm_model,
+            held_model.as_deref(),
         ) else {
             return false;
         };
@@ -1069,6 +1095,18 @@ impl FirstPersonViewmodelPass {
         );
     }
 
+    /// Held item's resolved model, or `None` when no client JAR could supply
+    /// one.
+    ///
+    /// The first sighting of an item type opens the archive once; every later
+    /// frame is a map lookup, and the model itself is shared rather than copied.
+    /// It stays a separate method so [`Self::encode_hand`] holds no
+    /// allocation-shaped code of its own.
+    fn held_item_model(&mut self, vm: &FirstPersonViewmodel) -> Option<Arc<HeldItemModel>> {
+        self.held_item_models
+            .model_for(vm.held_item_name.as_deref()?)
+    }
+
     fn upload_pending_fallbacks(&mut self, queue: &wgpu::Queue, bare_arm: bool) {
         if self.surface_fallback_pending {
             write_rgba8_subresource(
@@ -1100,6 +1138,12 @@ impl FirstPersonViewmodelPass {
     }
 }
 
+/// Geometry kind from the HUD snapshot alone.
+///
+/// `is_block` is the client's registry-level guess, and it is only the
+/// documented missing-asset fallback for [`classify_held_model`]: whenever the
+/// item's model chain resolved, the model's own elements decide whether the
+/// held thing is block shaped.
 pub fn classify_viewmodel(vm: &FirstPersonViewmodel) -> ViewmodelGeometryKind {
     if vm.held_item_name.is_none() {
         ViewmodelGeometryKind::BareArm
@@ -1107,6 +1151,40 @@ pub fn classify_viewmodel(vm: &FirstPersonViewmodel) -> ViewmodelGeometryKind {
         ViewmodelGeometryKind::HeldBlock
     } else {
         ViewmodelGeometryKind::HeldItem
+    }
+}
+
+/// Geometry kind for the held item, preferring the resolved model.
+///
+/// Vanilla never looks at the item registry here: `ItemRenderer` asks the baked
+/// model for its quads, and a model with `elements` draws as block geometry
+/// while a `item/generated` model draws the sprite plane. The kind therefore
+/// follows [`HeldModelKind`], and `vm.is_block` is consulted only when the
+/// asset pipeline had nothing to resolve.
+pub fn classify_held_model(
+    vm: &FirstPersonViewmodel,
+    model: Option<&HeldItemModel>,
+) -> ViewmodelGeometryKind {
+    match (vm.held_item_name.is_some(), model) {
+        (false, _) => ViewmodelGeometryKind::BareArm,
+        (true, Some(model)) => match model.kind {
+            HeldModelKind::Solid => ViewmodelGeometryKind::HeldBlock,
+            HeldModelKind::Flat => ViewmodelGeometryKind::HeldItem,
+        },
+        (true, None) => classify_viewmodel(vm),
+    }
+}
+
+/// Cuboid the pass draws when no model data resolved for the held item.
+///
+/// Both are vanilla's own geometry, just not this item's: `block/cube` is a
+/// full block and `ItemModelGenerator` draws a generated item as a
+/// 1/16-thick sprite plane. Drawing either is the documented missing-asset
+/// fallback, not a claim about the item.
+fn held_model_fallback_box(kind: ViewmodelGeometryKind) -> HeldModelBox {
+    match kind {
+        ViewmodelGeometryKind::HeldBlock => HeldItemModel::SOLID_BOX,
+        ViewmodelGeometryKind::HeldItem | ViewmodelGeometryKind::BareArm => HeldItemModel::FLAT_BOX,
     }
 }
 
@@ -1393,19 +1471,47 @@ pub fn render_arm_with_item_chain(
 /// the hand on its own projection, so the same offset rides the chain instead.
 const HAND_BOB_SCALE: f32 = 0.58;
 
-/// Engine stand-in for the `firstperson_righthand` `display` transform.
-///
-/// Vanilla reads that transform from the item model JSON to place the drawn
-/// item around the arm origin; with the cuboid this pass draws instead, an item
-/// sitting on the bare arm origin lands just below the frustum at the settled
-/// pose. The item-model lane replaces this offset with the real transform.
-const ITEM_PLACEHOLDER_OFFSET: [f32; 3] = [0.0, 0.28, 0.0];
-
 /// The chain this pass draws: hand bob, the vanilla hand chain for the current
-/// [`ViewmodelGeometryKind`], then the placement of the cuboid it emits.
+/// [`ViewmodelGeometryKind`], then the held model's own placement.
+///
+/// Model data comes from the caller. [`build_viewmodel_geometry`] and
+/// [`viewmodel_pose`] pass `None` because a pure geometry helper has no asset
+/// context; the pass itself resolves the model in
+/// [`FirstPersonViewmodelPass::encode_hand`] and draws vanilla's real
+/// `firstperson_*` placement.
 pub fn viewmodel_transform_chain(
     vm: &FirstPersonViewmodel,
     arm_model: ArmModel,
+) -> HandTransformChain {
+    viewmodel_transform_chain_with(vm, arm_model, false, None)
+}
+
+/// [`viewmodel_transform_chain`] for one hand, with the held model's
+/// `display` placement applied after vanilla's arm chain.
+///
+/// `left_hand` selects the `display` entry only. The arm chain stays the
+/// right-arm one because the offhand pass mirrors its geometry afterwards, and
+/// that mirroring is exactly vanilla's own two reflections: the
+/// `HumanoidArm` sign flip in `renderArmWithItem` and
+/// `ItemTransform.apply`'s left-hand negation of `translation.x`,
+/// `rotation.y` and `rotation.z`. With `M` the `X` reflection, `A_right` the
+/// right-arm chain and `D_left` the `firstperson_lefthand` entry,
+///
+/// ```text
+/// vanilla left hand = M * A_right * D_left * M   (the trailing M is `f = -1`)
+/// this pass         = M * (A_right * D_left)     (mirror the emitted cuboid)
+/// ```
+///
+/// so the entry is recorded with `apply`'s terms unnegated — negating here as
+/// well would cancel the mirror. Selecting the entry per hand keeps the two
+/// genuinely different entries vanilla ships (`item/handheld` names both, the
+/// shield's differ), instead of deriving the left hand from the right one,
+/// which is only equivalent because the emitted cuboid is mirror symmetric.
+pub fn viewmodel_transform_chain_with(
+    vm: &FirstPersonViewmodel,
+    arm_model: ArmModel,
+    left_hand: bool,
+    model: Option<&HeldItemModel>,
 ) -> HandTransformChain {
     let mut chain = HandTransformChain::new();
     chain.push(HandTransformOp::Translate([
@@ -1416,7 +1522,8 @@ pub fn viewmodel_transform_chain(
     let equip_progress = 1.0 - unit_interval(vm.equip_progress);
     let swing_progress = unit_interval(vm.swing_progress);
     let use_progress = unit_interval(vm.use_progress);
-    match classify_viewmodel(vm) {
+    let kind = classify_held_model(vm, model);
+    match kind {
         ViewmodelGeometryKind::BareArm => {
             chain.append(&render_player_arm_chain(
                 HandArm::Right,
@@ -1433,10 +1540,38 @@ pub fn viewmodel_transform_chain(
                 swing_progress,
                 use_progress,
             ));
-            chain.push(HandTransformOp::Translate(ITEM_PLACEHOLDER_OFFSET));
+            push_held_model_placement(
+                &mut chain,
+                model.map_or_else(|| held_model_fallback_box(kind), |model| model.model_box),
+                model.and_then(|model| model.display_for_arm(left_hand)),
+            );
         }
     }
     chain
+}
+
+/// Vanilla `ItemRenderer.renderStatic`'s placement: the model's `display`
+/// transform, then the cuboid centre.
+///
+/// `ItemTransform.apply` pushes translate, `rotationXYZ` (i.e. `Rx * Ry * Rz`)
+/// and scale. Vanilla then translates the model by `(-0.5, -0.5, -0.5)`; that
+/// shift is already folded into [`HeldModelBox::center`], so the cuboid centre
+/// rides the same frame as the display transform and follows its rotations,
+/// exactly as the model quads do.
+fn push_held_model_placement(
+    chain: &mut HandTransformChain,
+    model_box: HeldModelBox,
+    display: Option<ItemDisplayTransform>,
+) {
+    if let Some(display) = display.filter(|display| !display.is_identity()) {
+        let pose = display.for_hand(false);
+        chain.push(HandTransformOp::Translate(pose.translation_blocks));
+        chain.push(HandTransformOp::RotateX(pose.rotation_radians[0]));
+        chain.push(HandTransformOp::RotateY(pose.rotation_radians[1]));
+        chain.push(HandTransformOp::RotateZ(pose.rotation_radians[2]));
+        chain.push(HandTransformOp::Scale(pose.scale));
+    }
+    chain.push(HandTransformOp::Translate(model_box.center));
 }
 
 /// Flattened summary of the hand chain.
@@ -1452,6 +1587,10 @@ pub fn viewmodel_pose(vm: &FirstPersonViewmodel, _aspect: f32, _time_secs: f32) 
 
 /// Generate camera-space geometry with face UVs. Atlas subrects are applied
 /// by the draw pass. The UV rect argument is retained for existing callers.
+///
+/// Model data is not read here: this is the asset-free entry point, so it draws
+/// the documented missing-asset cuboid. [`FirstPersonViewmodelPass::encode_hand`]
+/// is the path that resolves the held item's model and passes it down.
 #[allow(clippy::too_many_arguments)]
 pub fn build_viewmodel_geometry(
     vm: &FirstPersonViewmodel,
@@ -1469,6 +1608,7 @@ pub fn build_viewmodel_geometry(
         indices,
         false,
         ArmModel::Wide,
+        None,
     )
 }
 
@@ -1488,9 +1628,11 @@ pub fn build_offhand_viewmodel_geometry(
         indices,
         true,
         ArmModel::Wide,
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_hand_geometry(
     vm: &FirstPersonViewmodel,
     _aspect: f32,
@@ -1499,12 +1641,16 @@ fn build_hand_geometry(
     indices: &mut [u16],
     offhand: bool,
     arm_model: ArmModel,
+    model: Option<&HeldItemModel>,
 ) -> Option<ViewmodelGeometryInfo> {
     if !vm.visible || (offhand && vm.held_item_name.is_none()) {
         return None;
     }
-    let kind = classify_viewmodel(vm);
-    let transform = viewmodel_transform_chain(vm, arm_model).compose();
+    let kind = classify_held_model(vm, model);
+    let transform = viewmodel_transform_chain_with(vm, arm_model, offhand, model).compose();
+    let half_extents = model
+        .map_or_else(|| held_model_fallback_box(kind), |model| model.model_box)
+        .half_extents;
     let mut writer = GeometryWriter {
         vertices,
         indices,
@@ -1519,32 +1665,17 @@ fn build_hand_geometry(
             arm_model.face_uvs(),
         ),
         ViewmodelGeometryKind::HeldBlock => writer.append_box(
-            [0.15; 3],
+            half_extents,
             [1.0, 0.50, 0.80, 0.60, 0.86, 0.70],
             held_color(vm),
             FULL_FACE_UVS,
         ),
-        ViewmodelGeometryKind::HeldItem => {
-            let name = vm.held_item_name.as_deref().unwrap_or("");
-            let (width, height, depth) = if name.contains("shield") {
-                (0.20, 0.23, 0.018)
-            } else if [
-                "sword", "pickaxe", "axe", "shovel", "hoe", "trident", "bow", "crossbow",
-            ]
-            .iter()
-            .any(|kind| name.contains(kind))
-            {
-                (0.14, 0.24, 0.014)
-            } else {
-                (0.17, 0.17, 0.014)
-            };
-            writer.append_box(
-                [width, height, depth],
-                [0.92, 0.58, 0.72, 0.66, 1.0, 0.78],
-                held_color(vm),
-                FULL_FACE_UVS,
-            )
-        }
+        ViewmodelGeometryKind::HeldItem => writer.append_box(
+            half_extents,
+            [0.92, 0.58, 0.72, 0.66, 1.0, 0.78],
+            held_color(vm),
+            FULL_FACE_UVS,
+        ),
     };
     if !written {
         return None;

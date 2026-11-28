@@ -23,6 +23,7 @@ pub mod crack_overlay_pass;
 pub mod entity_appearance;
 pub mod gpu_hiz;
 pub mod gpu_texture;
+pub mod held_item_model;
 pub mod item_visuals_3d;
 pub mod lightmap;
 pub mod live_session;
