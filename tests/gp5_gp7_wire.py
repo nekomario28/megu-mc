@@ -136,17 +136,44 @@ def scoreboard(game):
                                       0x5E), 1)
 
 
+def advancement_display(reader):
+    title = reader.nbt()
+    description = reader.nbt()
+    count = reader.varint()
+    icon = None
+    if count:
+        require(count == 1, "advancement-icon-count")
+        icon = reader.varint()
+        require(reader.varint() == 0, "advancement-icon-added-components")
+        require(reader.varint() == 0, "advancement-icon-removed-components")
+    frame = reader.varint()
+    flags = reader.number(">i")
+    background = reader.string() if flags & 1 else None
+    x = reader.number(">f")
+    y = reader.number(">f")
+    return {
+        "title": title,
+        "description": description,
+        "icon": icon,
+        "frame": frame,
+        "flags": flags,
+        "background": background,
+        "x": x,
+        "y": y,
+    }
+
+
 def advancement_update(reader):
     reset = bool(reader.number("B"))
     definitions = {}
     for _ in range(reader.varint()):
         name = reader.string()
         parent = reader.string() if reader.number("B") else None
-        require(reader.number("B") == 0, "core-advancement-display-absent")
+        display = advancement_display(reader) if reader.number("B") else None
         requirements = [[reader.string() for _ in range(reader.varint())]
                         for _ in range(reader.varint())]
         require(reader.number("B") == 1, "core-advancement-telemetry")
-        definitions[name] = parent, requirements
+        definitions[name] = parent, requirements, display
     require(reader.varint() == 0, "advancement-empty-removals")
     progress = {}
     for _ in range(reader.varint()):
@@ -165,8 +192,16 @@ def advancements(game):
     with GameplayClient(game, "AdvTester") as client:
         client.login()
         reset, definitions, progress = advancement_update(Reader(client.await_packet(0x74)))
-        require(reset and not progress and definitions[root] == (None, [["crafting_table"]]),
+        require(reset and not progress and definitions[root][:2] == (None, [["crafting_table"]]),
                 "advancement-initial-definitions")
+        root_display = definitions[root][2]
+        require(root_display is not None
+                and root_display["title"].get("translate") == "advancements.story.root.title"
+                and root_display["description"].get("translate") == "advancements.story.root.description"
+                and root_display["frame"] == 0 and root_display["flags"] == 1
+                and root_display["background"] == "minecraft:textures/gui/advancements/backgrounds/stone.png"
+                and root_display["x"] == 0.0 and root_display["y"] == 0.0,
+                "advancement-root-display")
         earliest = int(time.time() * 1000) - 1000
         reader = client.command("advancement grant @s only story/root", "Granted 1 advancement", 0x74)
         reset, definitions, progress = advancement_update(reader)
