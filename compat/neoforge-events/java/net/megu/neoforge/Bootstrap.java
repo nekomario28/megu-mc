@@ -8,9 +8,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.ResourceLocation;
 import com.mojang.brigadier.CommandDispatcher;
@@ -19,6 +21,7 @@ import net.minecraft.world.level.block.Block;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.BusBuilder;
 import net.neoforged.bus.api.IEventBus;
+import net.neoforged.fml.ModContainer;
 import net.neoforged.neoforge.capabilities.RegisterCapabilitiesEvent;
 import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.network.event.RegisterPayloadHandlersEvent;
@@ -30,6 +33,7 @@ public final class Bootstrap {
     private static URLClassLoader modLoader;
     private static final Map<String, Object> instances = new LinkedHashMap<>();
     private static final Map<String, IEventBus> modBuses = new LinkedHashMap<>();
+    private static final Map<String, ModContainer> modContainers = new LinkedHashMap<>();
     private static final List<Class<?>> gameSubscribers = new ArrayList<>();
     private static String frozenRegistry;
     private static boolean initialized;
@@ -77,13 +81,20 @@ public final class Bootstrap {
             DirectBatchBridge.beginRegistration();
             for (ShimCheck.VerifiedJar jar : discovery.jars()) {
                 for (String id : jar.modIds()) {
-                    modBuses.put(id, BusBuilder.builder().startShutdown().build());
+                    // Upstream FMLModContainer builds the mod bus live and hands
+                    // it to the container before constructing the mod class, so
+                    // an event a mod posts from its own constructor reaches the
+                    // listeners that constructor registered.
+                    IEventBus bus = BusBuilder.builder().build();
+                    modBuses.put(id, bus);
+                    modContainers.put(id, new ModContainer(id, bus));
                 }
             }
             for (ShimCheck.VerifiedJar jar : discovery.jars()) {
                 for (ShimCheck.ModEntry entry : jar.entries()) {
                     Class<?> type = Class.forName(entry.className(), false, modLoader);
-                    Object mod = construct(type, entry.modId(), modBuses.get(entry.modId()));
+                    Object mod = construct(type, entry.modId(), modBuses.get(entry.modId()),
+                        modContainers.get(entry.modId()));
                     instances.putIfAbsent(entry.modId(), mod);
                     if (instance == null) instance = mod;
                 }
@@ -99,7 +110,6 @@ public final class Bootstrap {
                     }
                 }
             }
-            for (IEventBus bus : modBuses.values()) bus.start();
             finishRegistration();
             initialized = true;
         } catch (Exception | Error error) {
@@ -187,30 +197,40 @@ public final class Bootstrap {
         }
     }
 
-    private static Object construct(Class<?> type, String modId, IEventBus modBus) throws Exception {
-        List<Constructor<?>> supported = new ArrayList<>();
-        for (Constructor<?> constructor : type.getDeclaredConstructors()) {
-            Class<?>[] parameters = constructor.getParameterTypes();
-            if (parameters.length > 2) continue;
-            boolean bus = false;
-            boolean dist = false;
-            boolean valid = true;
-            for (Class<?> parameter : parameters) {
-                if (parameter == IEventBus.class && !bus) bus = true;
-                else if (parameter == Dist.class && !dist) dist = true;
-                else valid = false;
-            }
-            if (valid) supported.add(constructor);
-        }
-        if (supported.size() != 1) {
+    /**
+     * Mirrors FMLModContainer's constructor contract: exactly one public
+     * constructor, whose parameters are distinct injectable types. Private and
+     * package-private constructors are not candidates, exactly as
+     * {@code Class.getConstructors()} selects upstream.
+     */
+    private static Object construct(Class<?> type, String modId, IEventBus modBus, ModContainer container) throws Exception {
+        Constructor<?>[] constructors = type.getConstructors();
+        if (constructors.length != 1) {
             throw new IllegalStateException("@Mod(" + modId + ") " + type.getName()
-                + " requires exactly one supported constructor (IEventBus and/or Dist): found " + supported.size());
+                + " requires exactly one public constructor: found " + constructors.length);
         }
-        Constructor<?> constructor = supported.getFirst();
-        Object[] arguments = java.util.Arrays.stream(constructor.getParameterTypes()).map(parameter ->
-            parameter == IEventBus.class ? modBus : Dist.DEDICATED_SERVER).toArray();
+        Constructor<?> constructor = constructors[0];
+        Map<Class<?>, Object> injectable = Map.of(
+            IEventBus.class, modBus,
+            ModContainer.class, container,
+            Dist.class, Dist.DEDICATED_SERVER);
+        Class<?>[] parameters = constructor.getParameterTypes();
+        Object[] arguments = new Object[parameters.length];
+        Set<Class<?>> injected = new HashSet<>();
+        for (int index = 0; index < parameters.length; index++) {
+            Object argument = injectable.get(parameters[index]);
+            if (argument == null) {
+                throw new IllegalStateException("@Mod(" + modId + ") " + type.getName()
+                    + " has an unsupported constructor parameter " + parameters[index].getName()
+                    + "; supported parameters are IEventBus, ModContainer and Dist");
+            }
+            if (!injected.add(parameters[index])) {
+                throw new IllegalStateException("@Mod(" + modId + ") " + type.getName()
+                    + " repeats the constructor parameter " + parameters[index].getName());
+            }
+            arguments[index] = argument;
+        }
         try {
-            constructor.setAccessible(true);
             return constructor.newInstance(arguments);
         } catch (InvocationTargetException error) {
             throw new IllegalStateException("@Mod(" + modId + ") constructor failed: " + type.getName(), error.getCause());
@@ -219,6 +239,7 @@ public final class Bootstrap {
 
     public static synchronized Map<String, Object> instances() { return Map.copyOf(instances); }
     public static synchronized IEventBus modBus(String modId) { return modBuses.get(modId); }
+    public static synchronized ModContainer modContainer(String modId) { return modContainers.get(modId); }
 
     /** Release class-loader and event registrations for isolated runtimes/tests. */
     public static synchronized void close() throws java.io.IOException {
@@ -233,6 +254,7 @@ public final class Bootstrap {
         for (Object mod : instances.values()) NeoForge.EVENT_BUS.unregister(mod);
         instances.clear();
         modBuses.clear();
+        modContainers.clear();
         instance = null;
         URLClassLoader loader = modLoader;
         modLoader = null;

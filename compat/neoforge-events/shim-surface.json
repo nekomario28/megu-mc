@@ -77,6 +77,7 @@
     "net/neoforged/fml/common/Mod": {"methods": ["value()Ljava/lang/String;", "dist()[Lnet/neoforged/api/distmarker/Dist;"], "fields": []},
     "net/neoforged/fml/common/EventBusSubscriber": {"methods": ["value()[Lnet/neoforged/api/distmarker/Dist;", "bus()Lnet/neoforged/fml/common/EventBusSubscriber$Bus;", "modid()Ljava/lang/String;"], "fields": []},
     "net/neoforged/fml/common/EventBusSubscriber$Bus": {"methods": [], "fields": ["GAME:Lnet/neoforged/fml/common/EventBusSubscriber$Bus;", "MOD:Lnet/neoforged/fml/common/EventBusSubscriber$Bus;"]},
+    "net/neoforged/fml/ModContainer": {"methods": ["getModId()Ljava/lang/String;", "getNamespace()Ljava/lang/String;", "getEventBus()Lnet/neoforged/bus/api/IEventBus;"], "fields": []},
     "net/neoforged/api/distmarker/Dist": {"methods": ["isClient()Z", "isDedicatedServer()Z"], "fields": ["CLIENT:Lnet/neoforged/api/distmarker/Dist;", "DEDICATED_SERVER:Lnet/neoforged/api/distmarker/Dist;"]},
     "net/neoforged/api/distmarker/OnlyIn": {"methods": ["value()Lnet/neoforged/api/distmarker/Dist;", "_interface()Ljava/lang/Class;"], "fields": []},
     "net/neoforged/neoforge/common/NeoForge": {"methods": [], "fields": ["EVENT_BUS:Lnet/neoforged/bus/api/IEventBus;"]},

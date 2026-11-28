@@ -51,11 +51,11 @@ public final class BootstrapChecks {
     if (args[0].equals("bad-constructor")) {
       try {
         Bootstrap.initialize(args[1]);
-        throw new AssertionError("Accepted unsupported constructor");
+        throw new AssertionError("Accepted unsupported constructor: " + args[2]);
       } catch (IllegalStateException expected) {
-        require(expected.getMessage().contains("supported constructor"), expected.toString());
+        require(expected.getMessage().contains(args[2]), expected.toString());
       }
-      System.out.println("PASS unsupported constructor rejected");
+      System.out.println("PASS constructor rejected for " + args[2]);
       return;
     }
     Bootstrap.initialize(args[1]);
@@ -84,7 +84,23 @@ public final class BootstrapChecks {
       Bootstrap.close();
       require(!NeoForge.EVENT_BUS.post(EventChecks.event()).isCanceled(), "close did not unregister mods");
       require(Bootstrap.instances().isEmpty() && Bootstrap.modBus("secondmod") == null, "close retained state");
+      require(Bootstrap.modContainer("secondmod") == null, "close retained container");
       System.out.println("PASS two mods, per-mod injection, GAME/MOD subscribers, client exclusion, close");
+      return;
+    } else if (args[0].equals("container")) {
+      Map<String, Object> loaded = Bootstrap.instances();
+      require(loaded.size() == 2 && loaded.containsKey("containerctor") && loaded.containsKey("ordenector"),
+          loaded.toString());
+      Class<?> container = loaded.get("containerctor").getClass();
+      require(container.getField("injected").getBoolean(null), "ModContainer injection contract");
+      require(container.getField("constructionEvents").getInt(null) == 1,
+          "Construction-time mod bus event was dropped");
+      require(loaded.get("ordenector").getClass().getField("ok").getBoolean(null), "Three-parameter order");
+      require(Bootstrap.modContainer("containerctor").getEventBus() == Bootstrap.modBus("containerctor"),
+          "Container exposes another bus");
+      Bootstrap.close();
+      require(Bootstrap.modContainer("containerctor") == null, "close retained container");
+      System.out.println("PASS ModContainer injection and construction-time mod bus events");
       return;
     } else if (args[0].equals("constructors")) {
       require(Bootstrap.instances().size() == 4, "Wrong number of mod constructors");
@@ -213,6 +229,56 @@ import net.neoforged.bus.api.IEventBus;
   }
 }
 ''',
+    "nf1/ContainerCtor.java": '''package nf1;
+import net.neoforged.fml.common.Mod;
+import net.neoforged.fml.ModContainer;
+import net.neoforged.bus.api.IEventBus;
+import net.neoforged.bus.api.SubscribeEvent;
+@Mod("containerctor") public class ContainerCtor {
+  public static boolean injected;
+  public static int constructionEvents;
+  public ContainerCtor(IEventBus bus, ModContainer container) {
+    bus.register(this);
+    injected = container.getModId().equals("containerctor")
+        && container.getNamespace().equals("containerctor")
+        && container.getEventBus() == bus
+        && container == net.megu.neoforge.Bootstrap.modContainer("containerctor");
+    bus.post(new ModEvent());
+  }
+  @SubscribeEvent public void on(ModEvent event) { constructionEvents++; }
+}
+''',
+    "nf1/OrderedCtor.java": '''package nf1;
+import net.neoforged.api.distmarker.Dist;
+import net.neoforged.fml.common.Mod;
+import net.neoforged.fml.ModContainer;
+import net.neoforged.bus.api.IEventBus;
+@Mod("ordenector") public class OrderedCtor {
+  public static boolean ok;
+  public OrderedCtor(Dist dist, ModContainer container, IEventBus bus) {
+    ok = dist == Dist.DEDICATED_SERVER && container.getEventBus() == bus
+        && container.getModId().equals("ordenector");
+  }
+}
+''',
+    "nf1/MultipleCtor.java": '''package nf1;
+import net.neoforged.bus.api.IEventBus;
+@net.neoforged.fml.common.Mod("multictor") public class MultipleCtor {
+  public MultipleCtor() { }
+  public MultipleCtor(IEventBus bus) { }
+}
+''',
+    "nf1/RepeatedParamCtor.java": '''package nf1;
+import net.neoforged.fml.ModContainer;
+@net.neoforged.fml.common.Mod("repeatctor") public class RepeatedParamCtor {
+  public RepeatedParamCtor(ModContainer container, ModContainer again) { }
+}
+''',
+    "nf1/PrivateCtor.java": '''package nf1;
+@net.neoforged.fml.common.Mod("privatector") public class PrivateCtor {
+  private PrivateCtor() { }
+}
+''',
 }
 
 
@@ -293,10 +359,36 @@ class NeoForgeBootstrapTests(unittest.TestCase):
         self.assertIn("PASS constructors", self.run_java("net.megu.neoforge.BootstrapChecks",
                                                          "constructors", directory))
 
+    def test_mod_container_injection_and_construction_time_events(self):
+        directory = self.mods(("a-container.jar", "containerctor",
+                               ("nf1/ContainerCtor", "nf1/ModEvent"), ""),
+                              ("z-ordered.jar", "ordenector", ("nf1/OrderedCtor",), ""))
+        self.assertIn("PASS ModContainer injection",
+                      self.run_java("net.megu.neoforge.BootstrapChecks", "container", directory))
+
     def test_unsupported_constructor_fails_closed(self):
         directory = self.mods(("bad.jar", "badctor", ("nf1/BadConstructor",), ""))
-        self.assertIn("PASS unsupported constructor", self.run_java("net.megu.neoforge.BootstrapChecks",
-                                                                     "bad-constructor", directory))
+        self.assertIn("PASS constructor rejected for unsupported constructor parameter",
+                      self.run_java("net.megu.neoforge.BootstrapChecks", "bad-constructor", directory,
+                                    "unsupported constructor parameter"))
+
+    def test_two_public_constructors_fail_closed(self):
+        directory = self.mods(("bad.jar", "multictor", ("nf1/MultipleCtor",), ""))
+        self.assertIn("PASS constructor rejected for exactly one public constructor",
+                      self.run_java("net.megu.neoforge.BootstrapChecks", "bad-constructor", directory,
+                                    "exactly one public constructor"))
+
+    def test_repeated_constructor_parameter_fails_closed(self):
+        directory = self.mods(("bad.jar", "repeatctor", ("nf1/RepeatedParamCtor",), ""))
+        self.assertIn("PASS constructor rejected for repeats the constructor parameter",
+                      self.run_java("net.megu.neoforge.BootstrapChecks", "bad-constructor", directory,
+                                    "repeats the constructor parameter"))
+
+    def test_non_public_constructor_fails_closed(self):
+        directory = self.mods(("bad.jar", "privatector", ("nf1/PrivateCtor",), ""))
+        self.assertIn("PASS constructor rejected for exactly one public constructor",
+                      self.run_java("net.megu.neoforge.BootstrapChecks", "bad-constructor", directory,
+                                    "exactly one public constructor"))
 
     def test_unknown_api_rejected_before_any_class_is_loaded(self):
         directory = self.mods(("a-seedprotect.jar", "", (), ""),
