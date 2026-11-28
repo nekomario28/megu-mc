@@ -118,6 +118,11 @@ impl TerrainVertex {
     }
 
     /// Reserved material-flags byte (`packed_albedo` bits 24..32).
+    ///
+    /// Shaped-terrain vertices spend the same byte on their raw world
+    /// light instead — see [`Self::set_world_light`]; the per-draw
+    /// `CompositeDrawUniforms::params[2]` mode word selects which
+    /// reading `lit_fs` uses.
     pub fn material_flags(&self) -> u8 {
         (self.packed_albedo >> 24) as u8
     }
@@ -126,7 +131,29 @@ impl TerrainVertex {
     pub fn set_material_flags(&mut self, flags: u8) {
         self.packed_albedo = (self.packed_albedo & 0x00ff_ffff) | (u32::from(flags) << 24);
     }
+
+    /// Raw world light for this vertex as `(block_light, sky_light)`
+    /// nibbles — the `UV2` pair Vanilla's terrain vertex carries.
+    pub fn world_light(&self) -> (u8, u8) {
+        let byte = self.material_flags();
+        (byte >> 4, byte & 0x0f)
+    }
+
+    /// Store the raw `(block_light, sky_light)` nibbles this vertex
+    /// samples the light map at, in the flags byte: the 32-byte record
+    /// has no other spare lane, and `lit_fs` only reads the byte as
+    /// material flags for draws that do not opt into vertex lighting.
+    pub fn set_world_light(&mut self, block_light: u8, sky_light: u8) {
+        self.set_material_flags((block_light.min(15) << 4) | sky_light.min(15));
+    }
 }
+
+/// Vanilla `Direction` face-diffuse table in the atlas face-slot order
+/// (Down, Up, North, South, West, East): `{0.5, 1.0, 0.8, 0.8, 0.6, 0.6}`.
+/// The composed-terrain WGSL mirrors it as `FACE_SHADE` (guarded by
+/// `face_shade_is_the_vanilla_direction_table`), and the CPU bake in
+/// [`crate::renderer`] indexes this array directly.
+pub const VANILLA_FACE_SHADE: [f32; 6] = [0.5, 1.0, 0.8, 0.8, 0.6, 0.6];
 
 /// Octahedral-encode a (not necessarily unit) direction into two
 /// `unorm16` lanes packed in one `u32`. The lower hemisphere folds onto
@@ -1989,7 +2016,10 @@ pub struct CompositeDrawUniforms {
     pub mvp: Mat4,
     /// Model matrix for world-space position/normal.
     pub model: Mat4,
-    /// `x` = chunk-fade alpha, `y` = global alpha multiplier.
+    /// `x` = chunk-fade alpha, `y` = global alpha multiplier, `z` = vertex
+    /// light-mode word (`1` = the `packed_albedo` flags byte holds raw
+    /// `(block << 4 | sky)` nibbles and `lit_fs` shades through the 16x16
+    /// light map, `0` = the byte stays material flags).
     pub params: [f32; 4],
     /// `xy` = per-draw dynamic-light mask (bitcast `u64`, `0` =
     /// check-all); `z` = bitcast packed sub-world world-light word
@@ -2324,6 +2354,10 @@ struct AtlasRects { rects: array<SpriteFrame> };
 @group(2) @binding(4) var<storage, read> atlas_rects: AtlasRects;
 struct AtlasStates { sprites: array<u32> };
 @group(2) @binding(5) var<storage, read> atlas_states: AtlasStates;
+// Vanilla `LightTexture`: a 16x16 table indexed by `(block, sky)`, rebuilt
+// on the CPU whenever `sky_darken`, gamma or the dimension ambient moves.
+@group(2) @binding(6) var lightmap_tex: texture_2d<f32>;
+@group(2) @binding(7) var lightmap_sampler: sampler;
 
 struct TerrainVertex {
     @location(0) packed_pos: u32,
@@ -2337,15 +2371,34 @@ struct TerrainFragment {
     @location(0) world: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) albedo: vec3<f32>,
-    @location(3) illum: f32,
+    @location(3) light_uv: vec2<f32>,
     @location(4) uv: vec2<f32>,
     @location(5) @interpolate(flat) atlas_rect: vec4<f32>,
     @location(6) fog: f32,
     @location(7) @interpolate(flat) atlas_anim: vec4<f32>,
 };
 
-const FACE_SHADE = array<f32, 6>(0.45, 1.0, 0.75, 0.85, 0.7, 0.95);
+// Vanilla `Direction.getShade` table (Down, Up, North, South, West,
+// East): mirrored from `VANILLA_FACE_SHADE` in this module.
+const FACE_SHADE = array<f32, 6>(0.5, 1.0, 0.8, 0.8, 0.6, 0.6);
 const AO_SHADE = array<f32, 4>(0.4, 0.6, 0.8, 1.0);
+
+// Vanilla `sample_lightmap` (`minecraft:light.glsl`): UV2 carries
+// `(block_light * 16, sky_light * 16)` and the 16x16 table is sampled at
+// the clamped texel centers, so a quad's four corner lights blend across
+// the face exactly like Vanilla's.
+fn sample_lightmap(uv: vec2<f32>) -> vec3<f32> {
+    return textureSampleLevel(
+        lightmap_tex,
+        lightmap_sampler,
+        clamp(uv / 256.0, vec2<f32>(0.5 / 16.0), vec2<f32>(15.5 / 16.0)),
+        0.0,
+    ).rgb;
+}
+
+fn world_light_uv(block_light: f32, sky_light: f32) -> vec2<f32> {
+    return vec2<f32>(block_light, sky_light) * 16.0;
+}
 
 fn face_normal(dir: u32) -> vec3<f32> {
     switch dir {
@@ -2528,16 +2581,17 @@ fn terrain_vs(in: TerrainVertex) -> TerrainFragment {
     let tint = select(in.tint, 0u, (material & 0x80000000u) != 0u);
     let albedo = terrain_albedo(in.state_id, tint, sprite.rect);
 
-    let light = clamp(max(block_light, sky_light) / 15.0, 0.0, 1.0);
-    let illum = 0.25 + 0.75 * light;
-    let shade = FACE_SHADE[min(direction, 5u)] * AO_SHADE[min(ao, 3u)] * illum;
+    // The light map owns every light-level response: the vertex stage
+    // only carries the raw `(block, sky)` pair and the directional
+    // face/AO shade Vanilla bakes into the vertex color.
+    let shade = FACE_SHADE[min(direction, 5u)] * AO_SHADE[min(ao, 3u)];
 
     var out: TerrainFragment;
     out.clip = frame.view_proj * vec4<f32>(world, 1.0);
     out.world = world;
     out.normal = face_normal(direction);
     out.albedo = albedo * shade;
-    out.illum = shade;
+    out.light_uv = world_light_uv(block_light, sky_light);
     out.uv = tiled_uv(vec3<f32>(lx, ly, lz), direction);
     out.atlas_rect = sprite.rect;
     out.atlas_anim = sprite.anim;
@@ -2562,6 +2616,7 @@ struct TranslucentFragment {
     @location(5) @interpolate(flat) atlas_rect: vec4<f32>,
     @location(6) fog: f32,
     @location(7) @interpolate(flat) atlas_anim: vec4<f32>,
+    @location(8) light_uv: vec2<f32>,
 };
 
 @vertex
@@ -2590,9 +2645,7 @@ fn terrain_translucent_vs(in: TranslucentVertex) -> TranslucentFragment {
         alpha = select(0.75, 0.95, fluid_kind == 2u);
     }
 
-    let light = clamp(max(block_light, sky_light) / 15.0, 0.0, 1.0);
-    let illum = 0.25 + 0.75 * light;
-    let shade = FACE_SHADE[min(direction, 5u)] * AO_SHADE[min(ao, 3u)] * illum;
+    let shade = FACE_SHADE[min(direction, 5u)] * AO_SHADE[min(ao, 3u)];
 
     var out: TranslucentFragment;
     out.clip = frame.view_proj * vec4<f32>(world, 1.0);
@@ -2604,6 +2657,7 @@ fn terrain_translucent_vs(in: TranslucentVertex) -> TranslucentFragment {
     out.atlas_rect = sprite.rect;
     out.atlas_anim = sprite.anim;
     out.fog = fog_factor_at(world);
+    out.light_uv = world_light_uv(block_light, sky_light);
     return out;
 }
 
@@ -2615,8 +2669,9 @@ fn terrain_fs(in: TerrainFragment) -> @location(0) vec4<f32> {
         discard;
     }
     var color = in.albedo;
-    let surface = in.albedo * texel.rgb;
-    color *= texel.rgb;
+    let lightmap = sample_lightmap(in.light_uv);
+    let surface = in.albedo * texel.rgb * lightmap;
+    color *= texel.rgb * lightmap;
     var light_mask = draw_light_mask(min(dyn_lights.light_count.x, 64u));
     loop {
         let i = light_mask_take(&light_mask);
@@ -2650,7 +2705,7 @@ fn terrain_fs(in: TerrainFragment) -> @location(0) vec4<f32> {
 fn terrain_translucent_fs(in: TranslucentFragment) -> @location(0) vec4<f32> {
     let n = normalize(in.normal);
     let texel = atlas_sample_rect(in.atlas_rect, in.atlas_anim, in.uv);
-    let surface = in.albedo * texel.rgb;
+    let surface = in.albedo * texel.rgb * sample_lightmap(in.light_uv);
     var color = surface;
     var light_mask = draw_light_mask(min(dyn_lights.light_count.x, 64u));
     loop {
@@ -2740,6 +2795,10 @@ struct AtlasRects { rects: array<SpriteFrame> };
 @group(2) @binding(2) var atlas_tex: texture_2d<f32>;
 @group(2) @binding(3) var atlas_sampler: sampler;
 @group(2) @binding(4) var<storage, read> atlas_rects: AtlasRects;
+// The 16x16 Vanilla light map the terrain lanes sample instead of a baked
+// per-vertex light scalar.
+@group(2) @binding(6) var lightmap_tex: texture_2d<f32>;
+@group(2) @binding(7) var lightmap_sampler: sampler;
 
 struct LitVertex {
     @location(0) position: vec3<f32>,
@@ -2766,7 +2825,36 @@ struct LitFragment {
     @location(5) @interpolate(flat) atlas_index: u32,
     @location(6) alpha: f32,
     @location(7) @interpolate(flat) mat_flags: u32,
+    @location(8) light_uv: vec2<f32>,
 };
+
+// `draw.params.z` selects the vertex-light mode: `1` = this draw's
+// vertices carry raw `(block, sky)` nibbles in the `packed_albedo` flags
+// byte and shade through the light map (shaped terrain), `0` = the byte
+// stays material flags and the environment/sun model shades as before.
+fn vertex_light_mode() -> bool {
+    return draw.params.z >= 0.5;
+}
+
+// Vanilla `sample_lightmap` (`minecraft:light.glsl`): UV2 is
+// `(block_light * 16, sky_light * 16)` and the table is sampled at the
+// clamped texel centers.
+fn sample_lightmap(uv: vec2<f32>) -> vec3<f32> {
+    return textureSampleLevel(
+        lightmap_tex,
+        lightmap_sampler,
+        clamp(uv / 256.0, vec2<f32>(0.5 / 16.0), vec2<f32>(15.5 / 16.0)),
+        0.0,
+    ).rgb;
+}
+
+// `(block << 4 | sky)` flags byte -> the `(block * 16, sky * 16)` UV2 pair.
+fn packed_world_light_uv(packed_light: u32) -> vec2<f32> {
+    return vec2<f32>(
+        f32((packed_light >> 4u) & 0xfu),
+        f32(packed_light & 0xfu),
+    ) * 16.0;
+}
 
 // GPU-instanced particle billboards: a static unit quad (slot 0) plus
 // per-instance center/axis records (slot 1). The VS expands corners with
@@ -2926,6 +3014,7 @@ fn lit_emit(
     atlas_index: u32,
     alpha: f32,
     mat_flags: u32,
+    light_uv: vec2<f32>,
 ) -> LitFragment {
     var out: LitFragment;
     out.clip = clip;
@@ -2937,6 +3026,7 @@ fn lit_emit(
     out.atlas_index = atlas_index;
     out.alpha = alpha;
     out.mat_flags = mat_flags;
+    out.light_uv = light_uv;
     return out;
 }
 
@@ -2944,6 +3034,10 @@ fn lit_emit(
 fn lit_vs(in: LitVertex) -> LitFragment {
     let world = (draw.model * vec4<f32>(in.position, 1.0)).xyz;
     let nrm = normalize((draw.model * vec4<f32>(unpack_oct_normal(in.packed_normal), 0.0)).xyz);
+    // Shaped terrain spends the flags byte on raw world light; every other
+    // draw keeps it as material flags.
+    let packed = (in.packed_albedo >> 24u) & 0xffu;
+    let vertex_light = vertex_light_mode();
     return lit_emit(
         draw.mvp * vec4<f32>(in.position, 1.0),
         world,
@@ -2953,7 +3047,8 @@ fn lit_vs(in: LitVertex) -> LitFragment {
         in.uv,
         in.atlas_index,
         1.0,
-        (in.packed_albedo >> 24u) & 0xffu,
+        select(packed, 0u, vertex_light),
+        select(vec2<f32>(0.0), packed_world_light_uv(packed), vertex_light),
     );
 }
 
@@ -2977,6 +3072,7 @@ fn inst_vs(in: LitVertex, inst: PartInstance) -> LitFragment {
         in.atlas_index,
         1.0,
         (in.packed_albedo >> 24u) & 0xffu,
+        vec2<f32>(0.0),
     );
 }
 
@@ -2997,6 +3093,7 @@ fn billboard_vs(quad: BillboardQuadVertex, inst: BillboardInstance) -> LitFragme
         0xFFFFFFFFu,
         inst.color.a,
         0u,
+        vec2<f32>(0.0),
     );
 }
 
@@ -3023,23 +3120,31 @@ fn lit_fs(in: LitFragment) -> @location(0) vec4<f32> {
         }
     }
     let surface = in.albedo * texel.rgb;
-    var light = env.ambient.rgb * mix(0.55, 1.0, n.y * 0.5 + 0.5)
-        * env.ambient.w;
-    light += vec3<f32>(env.sun.w) * max(dot(n, normalize(env.sun.xyz)), 0.0);
-    light += vec3<f32>(in.light_add);
-    // Per-sub-world world light: `params2.z` bitcasts to the packed word
-    // (block nibble | sky nibble << 4 | enable bit 8) the CPU writes for
-    // `SubWorldRenderEntry` draws — `0` keeps the legacy env-only
-    // shading. The vanilla `l / (3 - 2l)` brightness ramp scales
-    // ambient+sun; the 64 dynamic lights still accumulate on top below.
-    let wlight = bitcast<u32>(draw.params2.z);
-    if (wlight & 0x100u) != 0u {
-        let wb = f32(wlight & 0xfu) / 15.0;
-        let ws = f32((wlight >> 4u) & 0xfu) / 15.0;
-        let wday = clamp(env.sun.y * 2.0 + 0.2, 0.0, 1.0);
-        let wblock = wb / (3.0 - 2.0 * wb);
-        let wsky = ws / (3.0 - 2.0 * ws) * wday;
-        light *= clamp(max(wblock, wsky), 0.06, 1.0);
+    var light: vec3<f32>;
+    if vertex_light_mode() {
+        // Vanilla terrain: the 16x16 light map is the whole light-level
+        // response, so sky darkness, gamma and the dimension ambient floor
+        // all reach the surface without a CPU re-mesh.
+        light = sample_lightmap(in.light_uv);
+    } else {
+        light = env.ambient.rgb * mix(0.55, 1.0, n.y * 0.5 + 0.5)
+            * env.ambient.w;
+        light += vec3<f32>(env.sun.w) * max(dot(n, normalize(env.sun.xyz)), 0.0);
+        light += vec3<f32>(in.light_add);
+        // Per-sub-world world light: `params2.z` bitcasts to the packed word
+        // (block nibble | sky nibble << 4 | enable bit 8) the CPU writes for
+        // `SubWorldRenderEntry` draws — `0` keeps the legacy env-only
+        // shading. The vanilla `l / (3 - 2l)` brightness ramp scales
+        // ambient+sun; the 64 dynamic lights still accumulate on top below.
+        let wlight = bitcast<u32>(draw.params2.z);
+        if (wlight & 0x100u) != 0u {
+            let wb = f32(wlight & 0xfu) / 15.0;
+            let ws = f32((wlight >> 4u) & 0xfu) / 15.0;
+            let wday = clamp(env.sun.y * 2.0 + 0.2, 0.0, 1.0);
+            let wblock = wb / (3.0 - 2.0 * wb);
+            let wsky = ws / (3.0 - 2.0 * ws) * wday;
+            light *= clamp(max(wblock, wsky), 0.06, 1.0);
+        }
     }
     var color = surface * light;
     var light_mask = draw_light_mask(min(dyn_lights.light_count.x, 64u));
@@ -3148,20 +3253,27 @@ fn lit_fs(in: LitFragment) -> @location(0) vec4<f32> {
         }
     }
     let surface = in.albedo * texel.rgb;
-    var light = env.ambient.rgb * mix(0.55, 1.0, n.y * 0.5 + 0.5)
-        * env.ambient.w;
-    light += vec3<f32>(env.sun.w) * max(dot(n, normalize(env.sun.xyz)), 0.0);
-    light += vec3<f32>(in.light_add);
-    // Same per-sub-world world-light decode as the f32 `lit_fs` —
-    // `params2.z` packs (block | sky << 4 | enable bit 8), `0` disables.
-    let wlight = bitcast<u32>(draw.params2.z);
-    if (wlight & 0x100u) != 0u {
-        let wb = f32(wlight & 0xfu) / 15.0;
-        let ws = f32((wlight >> 4u) & 0xfu) / 15.0;
-        let wday = clamp(env.sun.y * 2.0 + 0.2, 0.0, 1.0);
-        let wblock = wb / (3.0 - 2.0 * wb);
-        let wsky = ws / (3.0 - 2.0 * ws) * wday;
-        light *= clamp(max(wblock, wsky), 0.06, 1.0);
+    var light: vec3<f32>;
+    if vertex_light_mode() {
+        // Same light-map response as the f32 `lit_fs`: shaped terrain reads
+        // the vanilla 16x16 table instead of a baked vertex scalar.
+        light = sample_lightmap(in.light_uv);
+    } else {
+        light = env.ambient.rgb * mix(0.55, 1.0, n.y * 0.5 + 0.5)
+            * env.ambient.w;
+        light += vec3<f32>(env.sun.w) * max(dot(n, normalize(env.sun.xyz)), 0.0);
+        light += vec3<f32>(in.light_add);
+        // Same per-sub-world world-light decode as the f32 `lit_fs` —
+        // `params2.z` packs (block | sky << 4 | enable bit 8), `0` disables.
+        let wlight = bitcast<u32>(draw.params2.z);
+        if (wlight & 0x100u) != 0u {
+            let wb = f32(wlight & 0xfu) / 15.0;
+            let ws = f32((wlight >> 4u) & 0xfu) / 15.0;
+            let wday = clamp(env.sun.y * 2.0 + 0.2, 0.0, 1.0);
+            let wblock = wb / (3.0 - 2.0 * wb);
+            let wsky = ws / (3.0 - 2.0 * ws) * wday;
+            light *= clamp(max(wblock, wsky), 0.06, 1.0);
+        }
     }
     var color = surface * light;
     var light_mask = draw_light_mask(min(dyn_lights.light_count.x, 64u));
@@ -3268,6 +3380,83 @@ pub fn lit_wgsl(shader_f16: bool) -> Cow<'static, str> {
         Cow::Owned(lit_wgsl_f16())
     } else {
         Cow::Borrowed(COMPOSITE_LIT_WGSL)
+    }
+}
+
+#[cfg(test)]
+mod light_parity_tests {
+    use super::*;
+
+    /// The `FACE_SHADE` array literal the terrain WGSL must declare,
+    /// rendered from the shared Rust table so drift fails here.
+    fn face_shade_wgsl() -> String {
+        let values: Vec<String> = VANILLA_FACE_SHADE
+            .iter()
+            .map(|shade| format!("{shade:?}"))
+            .collect();
+        format!("const FACE_SHADE = array<f32, 6>({});", values.join(", "))
+    }
+
+    #[test]
+    fn face_shade_is_the_vanilla_direction_table() {
+        assert_eq!(VANILLA_FACE_SHADE, [0.5, 1.0, 0.8, 0.8, 0.6, 0.6]);
+        assert_eq!(
+            face_shade_wgsl(),
+            "const FACE_SHADE = array<f32, 6>(0.5, 1.0, 0.8, 0.8, 0.6, 0.6);"
+        );
+        // The composed-terrain module mirrors the shared constant verbatim,
+        // so a table edit cannot land in Rust and miss the WGSL.
+        assert!(
+            COMPOSITE_TERRAIN_WGSL.contains(&face_shade_wgsl()),
+            "terrain WGSL drifted from VANILLA_FACE_SHADE"
+        );
+    }
+
+    #[test]
+    fn every_terrain_module_samples_the_uploaded_lightmap() {
+        let lit_f16 = lit_wgsl_f16();
+        for (name, source) in [
+            ("COMPOSITE_TERRAIN_WGSL", COMPOSITE_TERRAIN_WGSL),
+            ("COMPOSITE_LIT_WGSL", COMPOSITE_LIT_WGSL),
+            ("lit_wgsl_f16", lit_f16.as_str()),
+        ] {
+            assert!(
+                source.contains("@group(2) @binding(6) var lightmap_tex: texture_2d<f32>;"),
+                "{name}: light map texture binding missing"
+            );
+            assert!(
+                source.contains("@group(2) @binding(7) var lightmap_sampler: sampler;"),
+                "{name}: light map sampler binding missing"
+            );
+        }
+        // Terrain resolves the raw nibble pair into Vanilla's UV2 and
+        // samples the table instead of baking `max(block, sky)`.
+        let terrain = COMPOSITE_TERRAIN_WGSL;
+        assert!(terrain.contains("fn sample_lightmap(uv: vec2<f32>) -> vec3<f32>"));
+        assert!(terrain.contains("out.light_uv = world_light_uv(block_light, sky_light);"));
+        assert!(terrain.contains("sample_lightmap(in.light_uv)"));
+        assert!(!terrain.contains("0.25 + 0.75 * light"));
+        assert!(!terrain.contains("max(block_light, sky_light)"));
+        // The lit module drives the same lane for shaped terrain.
+        let lit = COMPOSITE_LIT_WGSL;
+        assert!(lit.contains("fn vertex_light_mode() -> bool"));
+        assert!(lit.contains("light = sample_lightmap(in.light_uv);"));
+        assert!(!lit.contains("0.25 + 0.75 * light"));
+    }
+
+    #[test]
+    fn a_vertex_carries_its_raw_world_light_nibbles() {
+        let mut vertex =
+            TerrainVertex::new([1.0, 2.0, 3.0], [0.0, 1.0, 0.0], [1.0; 3], [0.0; 2], 5);
+        assert_eq!(vertex.world_light(), (0, 0));
+        vertex.set_world_light(12, 7);
+        assert_eq!(vertex.world_light(), (12, 7));
+        // Out-of-range nibbles clamp; packed rgb and the sprite index survive.
+        vertex.set_world_light(200, 200);
+        assert_eq!(vertex.world_light(), (15, 15));
+        assert_eq!(vertex.albedo(), [1.0, 1.0, 1.0]);
+        assert_eq!(vertex.atlas_index, 5);
+        assert_eq!(std::mem::size_of::<TerrainVertex>(), 32);
     }
 }
 

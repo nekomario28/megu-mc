@@ -1766,30 +1766,23 @@ fn face_shade_for_normal(normal: [f32; 3], enabled: bool) -> f32 {
         return 1.0;
     }
     // Vanilla's diffuse face shade is axis based: Y+ = 1.0, Y- = 0.5,
-    // Z faces = 0.8 and X faces = 0.6. Model normals can be diagonal after
-    // rotation, so choose the dominant axis exactly like the nearest-face
-    // lighting approximation used by the rest of this renderer.
+    // Z faces = 0.8 and X faces = 0.6 (`VANILLA_FACE_SHADE` in the atlas
+    // face-slot order). Model normals can be diagonal after rotation, so
+    // choose the dominant axis exactly like the nearest-face lighting
+    // approximation used by the rest of this renderer.
+    let shade = crate::subworld_render::VANILLA_FACE_SHADE;
     let abs = [normal[0].abs(), normal[1].abs(), normal[2].abs()];
     if abs[1] >= abs[0] && abs[1] >= abs[2] {
         if normal[1] >= 0.0 {
-            1.0
+            shade[1]
         } else {
-            0.5
+            shade[0]
         }
     } else if abs[2] >= abs[0] {
-        0.8
+        shade[2]
     } else {
-        0.6
+        shade[4]
     }
-}
-
-fn shaped_light_scale(block_light: u8, sky_light: u8, ambient_light: f32) -> f32 {
-    // Vanilla `LightTexture.getBrightness`: the `l / (4 - 3l)` ramp on the
-    // stronger of block and sky light, blended toward `1.0` by the
-    // dimension's ambient floor. Deliberately clock-independent so the
-    // revision-gated terrain mesh stays valid all day; the lit shader's
-    // environment term supplies the day/night response.
-    crate::lightmap::get_brightness(ambient_light, block_light.max(sky_light).min(15))
 }
 
 fn registry_tint_linear(tint: u32) -> [f32; 3] {
@@ -1841,6 +1834,7 @@ impl ShapedTerrainGeometry {
         albedo: [f32; 3],
         uv: [f32; 2],
         atlas_index: u32,
+        light: (u8, u8),
     ) -> u32 {
         let (vertices, _) = if translucent {
             (
@@ -1851,13 +1845,12 @@ impl ShapedTerrainGeometry {
             (&mut self.opaque_vertices, &mut self.opaque_indices)
         };
         let index = vertices.len() as u32;
-        vertices.push(TerrainVertex::new(
-            position,
-            normal,
-            albedo,
-            uv,
-            atlas_index,
-        ));
+        let mut vertex = TerrainVertex::new(position, normal, albedo, uv, atlas_index);
+        // Raw `(block, sky)` nibbles: the lit fragment samples the 16x16
+        // light map with them, so sky darkness, gamma and the dimension
+        // ambient floor reach terrain without re-meshing the section.
+        vertex.set_world_light(light.0, light.1);
+        vertices.push(vertex);
         index
     }
 
@@ -1875,20 +1868,21 @@ fn append_baked_face(
     geometry: &mut ShapedTerrainGeometry,
     face: &BakedTerrainFace,
     atlas_index: impl Fn(&str) -> Option<u32>,
-    ambient_light: f32,
 ) {
     let translucent = face.layer == Layer::Translucent;
     let normal = face.quad.normal;
-    let shade = face_shade_for_normal(normal, face.quad.shade)
-        * shaped_light_scale(face.light.block(), face.light.sky(), ambient_light);
-    let tint = face
+    // Directional shade only: the light-level response belongs to the
+    // fragment stage's light map sample from this vertex's raw
+    // `(block, sky)` pair.
+    let shade = face_shade_for_normal(normal, face.quad.shade);
+    let tile = face
         .biome_tint
         .map(registry_tint_linear)
         .unwrap_or([1.0, 1.0, 1.0]);
     let albedo = [
-        (tint[0] * shade).min(1.0),
-        (tint[1] * shade).min(1.0),
-        (tint[2] * shade).min(1.0),
+        (tile[0] * shade).min(1.0),
+        (tile[1] * shade).min(1.0),
+        (tile[2] * shade).min(1.0),
     ];
     let sprite = atlas_index(face.quad.texture.as_str()).unwrap_or(u32::MAX);
     let base = (if translucent {
@@ -1896,6 +1890,7 @@ fn append_baked_face(
     } else {
         geometry.opaque_vertices.len()
     }) as u32;
+    let light = (face.light.block(), face.light.sky());
     for corner in 0..4 {
         let uv = [
             face.quad.uv[corner][0] / 16.0,
@@ -1908,6 +1903,7 @@ fn append_baked_face(
             albedo,
             uv,
             sprite,
+            light,
         );
     }
     geometry.push_indices(translucent, base, [0, 1, 2, 0, 2, 3]);
@@ -1929,7 +1925,6 @@ fn append_unpacked_quad(
     geometry: &mut ShapedTerrainGeometry,
     quad: &Quad,
     face_material: impl Fn(u32, Direction) -> u32,
-    ambient_light: f32,
 ) {
     let translucent = quad.layer == Layer::Translucent;
     let normal = quad_normal(&quad.positions);
@@ -1958,13 +1953,8 @@ fn append_unpacked_quad(
     }) as u32;
     const AO_SHADE: [f32; 4] = [0.4, 0.6, 0.8, 1.0];
     for corner in 0..4 {
-        let light_scale = shaped_light_scale(
-            quad.block_light[corner],
-            quad.sky_light[corner],
-            ambient_light,
-        );
         let ao = AO_SHADE[usize::from(quad.ao[corner].min(3))];
-        let factor = shade * light_scale * ao;
+        let factor = shade * ao;
         let albedo = [
             (tint[0] * factor).min(1.0),
             (tint[1] * factor).min(1.0),
@@ -1978,6 +1968,7 @@ fn append_unpacked_quad(
             albedo,
             [position[u_axis], position[v_axis]],
             sprite,
+            (quad.block_light[corner], quad.sky_light[corner]),
         );
     }
     geometry.push_indices(translucent, base, quad.indices());
@@ -3140,6 +3131,10 @@ const COMPOSITE_IDENTITY: Mat4 = [
 ];
 
 // Append the per-draw uniform at the dynamic offset the pass records.
+// `vertex_light` selects the light-map lane: shaped terrain stores its raw
+// `(block, sky)` nibbles per vertex, every other lit draw keeps the
+// environment/sun model (`params.z` = 0 in the lit WGSL).
+#[allow(clippy::too_many_arguments)]
 fn push_lit_draw(
     draws: &mut Vec<CompositeDrawUniforms>,
     view_proj: &Mat4,
@@ -3148,12 +3143,13 @@ fn push_lit_draw(
     alpha: f32,
     world_light: u32,
     visual: f32,
+    vertex_light: bool,
 ) -> u32 {
     let offset = draws.len() as u32 * DRAW_UNIFORM_STRIDE;
     draws.push(CompositeDrawUniforms {
         mvp: mat4_mul(view_proj, &model),
         model,
-        params: [fade, alpha, 0.0, 0.0],
+        params: [fade, alpha, if vertex_light { 1.0 } else { 0.0 }, 0.0],
         params2: [0.0, 0.0, f32::from_bits(world_light), visual],
         _stride_pad: [0.0; 24],
     });
@@ -5181,6 +5177,14 @@ struct CompositeGpu {
     lights_ubo: wgpu::Buffer,
     env_bg: wgpu::BindGroup,
     atlas: AtlasGpu,
+    /// Vanilla `LightTexture` on the GPU: the 16x16 `(block, sky)` table
+    /// rebuilt from [`crate::lightmap::LightTextureParams`] and re-uploaded
+    /// when `sky_darken`, gamma or the dimension ambient moves.
+    lightmap_texture: wgpu::Texture,
+    lightmap_view: wgpu::TextureView,
+    /// Linear + clamped like Vanilla's `GL_LINEAR` light map sampler, so a
+    /// quad's interpolated `UV2` blends between texels.
+    lightmap_sampler: wgpu::Sampler,
 }
 
 struct AtlasGpu {
@@ -5284,6 +5288,14 @@ impl AtlasGpu {
                     binding: 5,
                     resource: self.state_sprites.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&composite.lightmap_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::Sampler(&composite.lightmap_sampler),
+                },
             ],
         })
     }
@@ -5323,6 +5335,14 @@ fn visual_env_bind_group(
             wgpu::BindGroupEntry {
                 binding: 5,
                 resource: composite.atlas.state_sprites.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::TextureView(&composite.lightmap_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::Sampler(&composite.lightmap_sampler),
             },
         ],
     })
@@ -5646,8 +5666,9 @@ fn terrain_fs(in: TerrainFragment) -> @location(0) vec4<f32> {
         discard;
     }
     var color = in.albedo;
-    let surface = in.albedo * texel.rgb;
-    color *= texel.rgb;
+    let lightmap = sample_lightmap(in.light_uv);
+    let surface = in.albedo * texel.rgb * lightmap;
+    color *= texel.rgb * lightmap;
     var light_mask = draw_light_mask(min(dyn_lights.light_count.x, 64u));
     var light16 = vec3<f16>(0.0);
     let n16 = vec3<f16>(n);
@@ -5687,7 +5708,7 @@ fn terrain_fs(in: TerrainFragment) -> @location(0) vec4<f32> {
 fn terrain_translucent_fs(in: TranslucentFragment) -> @location(0) vec4<f32> {
     let n = normalize(in.normal);
     let texel = atlas_sample_rect(in.atlas_rect, in.atlas_anim, in.uv);
-    let surface = in.albedo * texel.rgb;
+    let surface = in.albedo * texel.rgb * sample_lightmap(in.light_uv);
     var color = surface;
     var light_mask = draw_light_mask(min(dyn_lights.light_count.x, 64u));
     var light16 = vec3<f16>(0.0);
@@ -9492,6 +9513,25 @@ impl GpuRenderer {
                     },
                     count: None,
                 },
+                // Bindings 6-7 are the Vanilla 16x16 light map the terrain
+                // fragment stages sample with the per-vertex `(block, sky)`
+                // pair — fragment-only, the vertex stages never sample it.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
         let lit_frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -9800,6 +9840,26 @@ impl GpuRenderer {
             animated: Vec::new(),
             anim_tick: None,
         };
+        let lightmap_texture = create_linear_data_texture(
+            device,
+            "vanilla-lightmap",
+            crate::lightmap::LIGHT_TEXTURE_LEN as u32,
+            crate::lightmap::LIGHT_TEXTURE_LEN as u32,
+            1,
+        );
+        write_rgba8_subresource(
+            &ctx.queue,
+            lightmap_texture.as_image_copy(),
+            lightmap_texture.size(),
+            &crate::lightmap::LightTexture::default().upload_bytes(),
+        );
+        let lightmap_view = lightmap_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        // Linear + clamped like Vanilla's light map sampler, so a quad's
+        // interpolated `UV2` blends between table texels.
+        let lightmap_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("vanilla-lightmap-sampler"),
+            ..linear_color_sampler(wgpu::AddressMode::ClampToEdge)
+        });
         let env_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("composite-env-bind-group"),
             layout: &env_layout,
@@ -9827,6 +9887,14 @@ impl GpuRenderer {
                 wgpu::BindGroupEntry {
                     binding: 5,
                     resource: atlas.state_sprites.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&lightmap_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::Sampler(&lightmap_sampler),
                 },
             ],
         });
@@ -9877,6 +9945,9 @@ impl GpuRenderer {
             lights_ubo,
             env_bg,
             atlas,
+            lightmap_texture,
+            lightmap_view,
+            lightmap_sampler,
         }
     }
 
@@ -10493,7 +10564,6 @@ impl GpuRenderer {
         }
 
         let mut geometry = ShapedTerrainGeometry::default();
-        let ambient_light = self.light_texture.params().ambient_light;
         let sprite_indices = &self.composite.atlas.sprite_indices;
         let state_sprites = &self.composite.atlas.state_sprite_indices;
         if use_external {
@@ -10503,7 +10573,6 @@ impl GpuRenderer {
                         &mut geometry,
                         face,
                         |texture| sprite_index_of(sprite_indices, texture),
-                        ambient_light,
                     );
                 }
             }
@@ -10514,7 +10583,6 @@ impl GpuRenderer {
                         &mut geometry,
                         face,
                         |texture| sprite_index_of(sprite_indices, texture),
-                        ambient_light,
                     );
                 }
             }
@@ -10529,7 +10597,6 @@ impl GpuRenderer {
                                 .copied()
                                 .unwrap_or(NO_FACE_SPRITE)
                         },
-                        ambient_light,
                     );
                 }
             }
@@ -14159,10 +14226,19 @@ impl GpuRenderer {
     }
 
     /// Rebuild the light map when the live parameters moved. A steady frame
-    /// compares the parameter key and does nothing.
+    /// compares the parameter key and does nothing; a moved key rewrites all
+    /// 256 texels and re-uploads the 16x16 table the terrain lanes sample.
     fn refresh_light_texture(&mut self, world_time_ticks: u64) {
         let params = self.live_light_texture_params(world_time_ticks);
-        self.light_texture.update(params);
+        if !self.light_texture.update(params) {
+            return;
+        }
+        write_rgba8_subresource(
+            &self.ctx.queue,
+            self.composite.lightmap_texture.as_image_copy(),
+            self.composite.lightmap_texture.size(),
+            &self.light_texture.upload_bytes(),
+        );
     }
 
     /// The live world clock in ticks, recovered from the sun direction the
@@ -16032,7 +16108,7 @@ impl GpuRenderer {
             pass.set_pipeline(&lit_opaque_pipeline);
             pass.set_bind_group(0, &gpu.lit_frame_bg, &[]);
             for entry in entries {
-                self.record_lit_entry(pass, &target.view_proj, draws, entry, 1.0);
+                self.record_lit_entry(pass, &target.view_proj, draws, entry, 1.0, false);
             }
         }
         self.record_shaped_entries(pass, target, draws, false);
@@ -16057,7 +16133,7 @@ impl GpuRenderer {
                 drew_instanced = true;
             }
             let model = batch.transform.model_matrix();
-            let off = push_lit_draw(draws, &target.view_proj, model, 1.0, 1.0, 0, 0.0);
+            let off = push_lit_draw(draws, &target.view_proj, model, 1.0, 1.0, 0, 0.0, false);
             pass.set_bind_group(1, &gpu.draw_bg, &[off]);
             pass.set_vertex_buffer(0, batch.template_vertex_buffer().slice(..));
             pass.set_vertex_buffer(1, batch.instance_buffer().slice(..));
@@ -16083,6 +16159,7 @@ impl GpuRenderer {
                     1.0,
                     0,
                     0.0,
+                    false,
                 );
                 pass.set_bind_group(1, &gpu.draw_bg, &[off]);
                 pass.set_vertex_buffer(0, mesh.vertices.slice(..));
@@ -16139,7 +16216,7 @@ impl GpuRenderer {
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &self.composite.lit_frame_bg, &[]);
         for (entry, fade) in entries {
-            self.record_lit_entry(pass, &target.view_proj, draws, entry, fade);
+            self.record_lit_entry(pass, &target.view_proj, draws, entry, fade, true);
         }
     }
 
@@ -16150,6 +16227,7 @@ impl GpuRenderer {
         draws: &mut Vec<CompositeDrawUniforms>,
         entry: &crate::subworld_render::GpuSubWorldEntry,
         fade: f32,
+        vertex_light: bool,
     ) {
         let model = entry.transform.model_matrix();
         let off = push_lit_draw(
@@ -16160,6 +16238,7 @@ impl GpuRenderer {
             entry.alpha,
             entry.world_light,
             0.0,
+            vertex_light,
         );
         pass.set_bind_group(1, &self.composite.draw_bg, &[off]);
         pass.set_vertex_buffer(0, entry.vertex_buffer().slice(..));
@@ -16224,6 +16303,7 @@ impl GpuRenderer {
                     1.0,
                     0,
                     0.0,
+                    false,
                 );
                 pass.set_bind_group(0, section_bg, &[]);
                 pass.set_bind_group(1, &gpu.draw_bg, &[off]);
@@ -16284,7 +16364,7 @@ impl GpuRenderer {
         pass.set_pipeline(&lit_alpha_pipeline);
         pass.set_bind_group(0, &self.composite.lit_frame_bg, &[]);
         for entry in entries {
-            self.record_lit_entry(pass, &target.view_proj, draws, entry, 1.0);
+            self.record_lit_entry(pass, &target.view_proj, draws, entry, 1.0, false);
         }
     }
 
@@ -16311,7 +16391,16 @@ impl GpuRenderer {
                     );
                     pass.set_bind_group(0, &gpu.lit_frame_bg, &[]);
                     pass.set_bind_group(2, &self.particle_env_bg, &[]);
-                    let off = push_lit_draw(draws, view_proj, COMPOSITE_IDENTITY, 1.0, 1.0, 0, 2.0);
+                    let off = push_lit_draw(
+                        draws,
+                        view_proj,
+                        COMPOSITE_IDENTITY,
+                        1.0,
+                        1.0,
+                        0,
+                        2.0,
+                        false,
+                    );
                     pass.set_bind_group(1, &gpu.draw_bg, &[off]);
                     pass.set_vertex_buffer(0, billboards.quad_vertices.slice(..));
                     pass.set_vertex_buffer(1, ring.buffer.slice(..));
@@ -16332,7 +16421,16 @@ impl GpuRenderer {
             pass.set_vertex_buffer(0, mesh.vertices.slice(..));
             pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
             for (i, &alpha) in self.particle_alphas.iter().enumerate() {
-                let off = push_lit_draw(draws, view_proj, COMPOSITE_IDENTITY, 1.0, alpha, 0, 2.0);
+                let off = push_lit_draw(
+                    draws,
+                    view_proj,
+                    COMPOSITE_IDENTITY,
+                    1.0,
+                    alpha,
+                    0,
+                    2.0,
+                    false,
+                );
                 pass.set_bind_group(1, &gpu.draw_bg, &[off]);
                 pass.draw_indexed((i as u32 * 6)..((i as u32 + 1) * 6), 0, 0..1);
             }

@@ -370,6 +370,20 @@ impl LightTexture {
         f32::from(texel[0].max(texel[1]).max(texel[2])) / 255.0
     }
 
+    /// The whole table in GPU upload order: row `sky_light`, column
+    /// `block_light`, four bytes per texel — the layout a `16x16`
+    /// `Rgba8Unorm` texture samples at `(block, sky) / 16`.
+    pub fn upload_bytes(&self) -> [u8; LIGHT_TEXTURE_LEN * LIGHT_TEXTURE_LEN * 4] {
+        let mut bytes = [0; LIGHT_TEXTURE_LEN * LIGHT_TEXTURE_LEN * 4];
+        for sky in 0..LIGHT_TEXTURE_LEN {
+            for block in 0..LIGHT_TEXTURE_LEN {
+                let texel = self.texels[block * LIGHT_TEXTURE_LEN + sky];
+                let at = (sky * LIGHT_TEXTURE_LEN + block) * 4;
+                bytes[at..at + 4].copy_from_slice(&texel);
+            }
+        }
+        bytes
+    }
 }
 
 #[cfg(test)]
@@ -456,6 +470,23 @@ mod tests {
         assert!(texture.brightness(15, 0) > 0.95);
         // Absolute darkness stays measurable rather than black.
         assert!(texture.brightness(0, 0) > 0.0);
+    }
+
+    #[test]
+    fn upload_bytes_transpose_block_into_columns() {
+        let texture = LightTexture::default();
+        let bytes = texture.upload_bytes();
+        assert_eq!(bytes.len(), 16 * 16 * 4);
+        for sky in [0usize, 7, 15] {
+            for block in [0usize, 3, 15] {
+                let at = (sky * 16 + block) * 4;
+                assert_eq!(
+                    &bytes[at..at + 4],
+                    &texture.texel(block as u8, sky as u8),
+                    "upload texel ({block}, {sky})"
+                );
+            }
+        }
     }
 
     #[test]
