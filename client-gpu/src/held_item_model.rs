@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //! Held-item model selection and `firstperson_*` `display` transforms.
 //!
-//! The first-person hand pass draws one cuboid per held item. Which cuboid, and
-//! where vanilla puts it, both come from the item's model JSON: the `parent`
-//! chain decides whether the held thing is a block-shaped (element) model or a
-//! flat generated sprite, and `display.firstperson_righthand` /
+//! The first-person hand pass draws one cuboid per block-shaped held item, and
+//! a sprite slab plus its silhouette strips for a generated one. Which shape,
+//! and where vanilla puts it, both come from the item's model JSON: the
+//! `parent` chain decides whether the held thing is a block-shaped (element)
+//! model or a flat generated sprite, and `display.firstperson_righthand` /
 //! `display.firstperson_lefthand` place it around the arm origin.
 //!
 //! Evidence: 1.21.1 client JAR, official names from the ProGuard mappings
@@ -29,9 +30,41 @@
 //!   `translate(-0.5F, -0.5F, -0.5F)`, then the model quads. Element
 //!   coordinates are therefore `0..16` pixels of a block whose centre vanilla
 //!   moves to the pose origin.
-//! - `gge` = `ItemModelGenerator`: a generated (flat) item is the sprite box
-//!   from `(minU, minV, 7.5F)` to `(maxU, maxV, 8.5F)` — a 1/16-thick plane,
-//!   with `16.0F` as the sprite extent.
+//! - `gge` = `ItemModelGenerator`. `generateBlockModel` rewrites a generated
+//!   item from its sprite: `processFrames` emits the full-size slab
+//!   `(0,0,7.5F)`-`(16,16,8.5F)` with only its `south` and `north` faces, then
+//!   `createSideElements` appends one quad per opaque sprite span. The slab
+//!   therefore has no side faces at all — the silhouette strips are the sides,
+//!   and a single closed cuboid stretches a whole sprite edge across the
+//!   1/16-thick lip instead.
+//! - `gge.b`/`gge.c` are `MIN_Z = 7.5F`/`MAX_Z = 8.5F`, the slab's `Z` band.
+//! - `gge.a(gqf)` = `getSpans`: for every frame from
+//!   `SpriteContents.getUniqueFrames()` (`gqf.d()`) it scans rows then columns
+//!   and, per texel, `checkTransition` (`gge.a(gge$b,List,gqf,int,int,int,int,
+//!   int,boolean)`) for `UP`, `DOWN`, `LEFT`, `RIGHT` in that order. A
+//!   transition fires when the texel is opaque and its `SpanFacing` neighbour
+//!   (`xOffset`/`yOffset`) is not; `createOrExpandSpan`
+//!   (`gge.a(List,gge$b,int,int)`) then extends the span with the same facing
+//!   and anchor, where the anchor is `y` for the horizontal facings (`UP`,
+//!   `DOWN`) and `x` for the vertical ones.
+//! - `gqf.a(int,int,int)` = `SpriteContents.isTransparent(frame, x, y)`:
+//!   out-of-bounds counts as transparent, and the texel is transparent only
+//!   when its alpha byte is exactly `0`.
+//! - `gge.a(gqf,String,int)` = `createSideElements`: `t = 16/width`,
+//!   `u = 16/height`; `x` is scaled by `t`, `y` by `u` and then negated as
+//!   `16 - y` (model `y` grows up, sprite rows grow down), and both UV axes
+//!   are scaled the same way. The per-facing `from`/`to` and face UV are
+//!   reproduced in [`Span::element`], including vanilla's inverted `from.y >
+//!   to.y` for the vertical spans, which this module stores ordered.
+//! - `gge.a` is the `LAYERS` list `layer0`..`layer4`, and `generateBlockModel`
+//!   stops at the first layer the model does not name. This module reads
+//!   `layer0` only, which is every item whose icon is a single sprite; a
+//!   layered item keeps the layer0 silhouette and its other layers stay
+//!   undrawn, as they already were.
+//!
+//! [`side_elements_for_sprite`] scans one frame rather than
+//! `getUniqueFrames()`' full set: the pass uploads a single static sprite, so
+//! strips for frames nothing can select would only overlap the ones it draws.
 //!
 //! Model text is read from the user's own client JAR; nothing Mojang owns is
 //! shipped here, and every failure path answers `None` so the pass can fall
@@ -47,7 +80,7 @@ use crate::live_session::SessionPaths;
 use crate::vanilla_bootstrap::{
     is_valid_jar_candidate, local_vanilla_jar_candidates, MEGU_VANILLA_JAR_ENV,
 };
-use crate::vanilla_jar::AssetLayer;
+use crate::vanilla_jar::{check_png_budget, decode_asset_png, AssetLayer};
 
 /// One model coordinate unit is 1/16 of a block.
 pub const MODEL_UNITS_PER_BLOCK: f32 = 16.0;
@@ -69,8 +102,31 @@ const MAX_MODEL_COORD: f32 = 32.0;
 /// `parent` links followed before the chain is treated as a cycle.
 const MAX_PARENT_DEPTH: usize = 32;
 
+/// `textures` entries read from one model file. Vanilla items use `layer0`
+/// and at most a handful of named slots.
+const MAX_TEXTURE_ENTRIES: usize = 16;
+
+/// `#name` texture references followed before the slot is treated as a cycle.
+const MAX_TEXTURE_REF_DEPTH: usize = 8;
+
 /// Largest single model JSON read from the JAR.
 const MAX_MODEL_BYTES: usize = 256 * 1024;
+
+/// Largest sprite PNG read from the JAR before decoding.
+const MAX_SPRITE_BYTES: usize = 1024 * 1024;
+
+/// Widest or tallest sprite the silhouette scan accepts. Vanilla item sprites
+/// are 16 or 32 texels wide; the cap keeps a hostile or modded sheet from
+/// turning the scan into an unbounded walk.
+const MAX_SPRITE_DIM: u32 = 64;
+
+/// Most silhouette strips one generated model may carry.
+///
+/// Vanilla emits one element per `getSpans` span, so a noisy sprite produces
+/// hundreds. The pass has a fixed vertex budget, and the strips only fill a
+/// 1/16-thick lip, so the scan stops at this many and the pass draws what it
+/// was given.
+pub const MAX_SIDE_ELEMENTS: usize = 32;
 
 const JSON_LIMITS: JsonLimits = JsonLimits {
     max_depth: 32,
@@ -181,13 +237,60 @@ pub struct HeldModelBox {
     pub half_extents: [f32; 3],
 }
 
-/// One held item's model data, resolved through its `parent` chain.
+/// Which face of the generated item one silhouette strip is drawn on.
+///
+/// This is `SpanFacing.getDirection`, which is *not* the sprite edge the span
+/// marks: vanilla maps `LEFT` to `Direction.EAST` and `RIGHT` to
+/// `Direction.WEST`, so a left or right edge's quad faces into the sprite's
+/// opaque region instead of out of it. The names are kept as vanilla has them
+/// so the pass can shade by direction without guessing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeldSideFace {
+    /// `SpanFacing.UP` -> `Direction.UP`; the strip is a top edge.
+    Up,
+    /// `SpanFacing.DOWN` -> `Direction.DOWN`; the strip is a bottom edge.
+    Down,
+    /// `SpanFacing.LEFT` -> `Direction.EAST`; the strip is a left edge.
+    East,
+    /// `SpanFacing.RIGHT` -> `Direction.WEST`; the strip is a right edge.
+    West,
+}
+
+/// One `ItemModelGenerator.createSideElements` element: a single quad on a
+/// silhouette edge of the item's `layer0` sprite.
+///
+/// Vanilla hands these to `BlockElement` as zero-thickness boxes whose one
+/// face is the strip; a renderer that draws the quad directly gets the same
+/// surface without the degenerate volume.
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeldSideElement {
+    /// Face the quad is built for.
+    pub face: HeldSideFace,
+    /// Quad bounds in model units (`0..16` per block, `y` growing up), per
+    /// axis ordered. The strip is degenerate in `y` for `Up`/`Down` and in
+    /// `x` for `East`/`West`, so that bound has `min == max`.
+    pub min: [f32; 3],
+    /// Quad bound, see [`Self::min`].
+    pub max: [f32; 3],
+    /// Sprite-local UV rect, `[u0, v0, u1, v1]` in `0..1` with `v` running
+    /// down the sprite.
+    pub uv: [f32; 4],
+}
+
+/// One held item's model data, resolved through its `parent` chain.
+#[derive(Clone, Debug, PartialEq)]
 pub struct HeldItemModel {
     /// Element model or generated sprite.
     pub kind: HeldModelKind,
     /// Cuboid the pass draws for it.
     pub model_box: HeldModelBox,
+    /// Silhouette strips `ItemModelGenerator.createSideElements` cuts from the
+    /// generated model's `layer0` sprite.
+    ///
+    /// `None` when no sprite was read, in which case the pass keeps its
+    /// documented single-cuboid fallback. `Some(empty)` means the sprite *was*
+    /// read and has no opaque span, so the generated item is the bare slab.
+    pub side_elements: Option<Vec<HeldSideElement>>,
     /// `display.firstperson_righthand` of the chain, if any ancestor sets it.
     pub firstperson_right: Option<ItemDisplayTransform>,
     /// `display.firstperson_lefthand` of the chain, if any ancestor sets it.
@@ -226,6 +329,223 @@ impl HeldItemModel {
     }
 }
 
+/// `SpanFacing`, in vanilla's declaration order.
+///
+/// The neighbour offsets are the constructor arguments: `UP` looks one texel
+/// up, `LEFT` one texel left, and so on. `UP`/`DOWN` are the *horizontal*
+/// spans — they extend along `x` and are anchored on a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpanFacing {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+impl SpanFacing {
+    /// Declaration order, which is the order `getSpans` tests each texel in.
+    const ALL: [Self; 4] = [Self::Up, Self::Down, Self::Left, Self::Right];
+
+    /// `SpanFacing.getXOffset`.
+    const fn x_offset(self) -> i32 {
+        match self {
+            Self::Up | Self::Down => 0,
+            Self::Left => -1,
+            Self::Right => 1,
+        }
+    }
+
+    /// `SpanFacing.getYOffset`.
+    const fn y_offset(self) -> i32 {
+        match self {
+            Self::Up => -1,
+            Self::Down => 1,
+            Self::Left | Self::Right => 0,
+        }
+    }
+
+    /// `SpanFacing.isHorizontal`: the span extends along `x`.
+    const fn is_horizontal(self) -> bool {
+        matches!(self, Self::Up | Self::Down)
+    }
+
+    /// `SpanFacing.getDirection`, in this module's face names.
+    const fn face(self) -> HeldSideFace {
+        match self {
+            Self::Up => HeldSideFace::Up,
+            Self::Down => HeldSideFace::Down,
+            Self::Left => HeldSideFace::East,
+            Self::Right => HeldSideFace::West,
+        }
+    }
+}
+
+/// One `ItemModelGenerator.Span`: a run of opaque texels with one facing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Span {
+    facing: SpanFacing,
+    /// First coordinate along the span, inclusive.
+    min: i32,
+    /// Last coordinate along the span, inclusive.
+    max: i32,
+    /// Fixed perpendicular coordinate: the row for a horizontal span, the
+    /// column for a vertical one.
+    anchor: i32,
+}
+
+impl Span {
+    /// `Span.expand`: widen the run to cover `pos`.
+    fn expand(&mut self, pos: i32) {
+        if pos < self.min {
+            self.min = pos;
+        } else if pos > self.max {
+            self.max = pos;
+        }
+    }
+
+    /// The element `createSideElements` builds from this span.
+    ///
+    /// Vanilla writes the vertical spans as `from.y = min`, `to.y = max + 1`
+    /// and only afterwards turns both into `16 - y`, so their `from` ends up
+    /// above their `to`; the same inversion shows up in their face UV, which
+    /// vanilla also writes reversed. Both are stored ordered here, which is
+    /// the same quad without the degenerate-box bookkeeping.
+    ///
+    /// The UV rect is sprite-local `0..1`: vanilla builds it in `0..16` model
+    /// units (`gga`, `BlockFaceUV`) and normalizes by `16` when it bakes the
+    /// quad, which is the form the pass samples with.
+    fn element(&self, width: u32, height: u32) -> HeldSideElement {
+        let scale_x = MODEL_UNITS_PER_BLOCK / width as f32;
+        let scale_y = MODEL_UNITS_PER_BLOCK / height as f32;
+        let min = self.min as f32;
+        let max = self.max as f32;
+        let anchor = self.anchor as f32;
+        // Per-facing `from`/`to`, still in texel units and before the negate.
+        let (x0, x1, y0, y1) = match self.facing {
+            SpanFacing::Up => (min, max + 1.0, anchor, anchor),
+            SpanFacing::Down => (min, max + 1.0, anchor + 1.0, anchor + 1.0),
+            SpanFacing::Left => (anchor, anchor, min, max + 1.0),
+            SpanFacing::Right => (anchor + 1.0, anchor + 1.0, min, max + 1.0),
+        };
+        // Per-facing face UV, also in texel units.
+        let (u0, u1, v0, v1) = match self.facing {
+            SpanFacing::Up | SpanFacing::Down => (min, max + 1.0, anchor, anchor + 1.0),
+            SpanFacing::Left | SpanFacing::Right => (anchor, anchor + 1.0, min, max + 1.0),
+        };
+        let (x0, x1) = (x0 * scale_x, x1 * scale_x);
+        let (y0, y1) = (
+            MODEL_UNITS_PER_BLOCK - y0 * scale_y,
+            MODEL_UNITS_PER_BLOCK - y1 * scale_y,
+        );
+        HeldSideElement {
+            face: self.facing.face(),
+            min: [x0.min(x1), y0.min(y1), FLAT_MODEL_MIN_Z],
+            max: [x0.max(x1), y0.max(y1), FLAT_MODEL_MAX_Z],
+            uv: [
+                u0 * scale_x / MODEL_UNITS_PER_BLOCK,
+                v0 * scale_y / MODEL_UNITS_PER_BLOCK,
+                u1 * scale_x / MODEL_UNITS_PER_BLOCK,
+                v1 * scale_y / MODEL_UNITS_PER_BLOCK,
+            ],
+        }
+    }
+}
+
+/// `ItemModelGenerator.createSideElements` for an already decoded `layer0`
+/// sprite: one quad per opaque silhouette span, in vanilla's scan order.
+///
+/// `width`/`height` are the sprite's *frame* size — `SpriteContents.width()`
+/// and `height()`, which for an animated sheet are the frame dimensions, not
+/// the stacked sheet. Only the first frame is read here; the animated item
+/// models vanilla ships as separate `clock_00`-style textures swap models
+/// instead of frames, and per-frame side elements are out of this lane.
+///
+/// Returns `None` when the sprite cannot be scanned at all (zero or oversized
+/// dimensions, or an `rgba` buffer that does not match them), which the caller
+/// reports as "no sprite" so the pass keeps its cuboid fallback. A readable
+/// sprite with no opaque texel answers `Some(empty)`.
+pub fn side_elements_for_sprite(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Option<Vec<HeldSideElement>> {
+    if width == 0 || height == 0 || width > MAX_SPRITE_DIM || height > MAX_SPRITE_DIM {
+        return None;
+    }
+    let pixels = usize::try_from(width).ok()? * usize::try_from(height).ok()?;
+    if rgba.len() != pixels.checked_mul(4)? {
+        return None;
+    }
+    let opaque = |x: i32, y: i32| -> bool {
+        let (x, y) = (x as usize, y as usize);
+        if x >= width as usize || y >= height as usize {
+            return false;
+        }
+        // `SpriteContents.isTransparent` compares the alpha byte with zero.
+        rgba[(y * width as usize + x) * 4 + 3] != 0
+    };
+    let spans = scan_spans(width as i32, height as i32, opaque);
+    Some(
+        spans
+            .iter()
+            .map(|span| span.element(width, height))
+            .collect(),
+    )
+}
+
+/// One `layer0` PNG from the JAR, decoded and scanned for silhouette spans.
+///
+/// The decode is bounded before it allocates: `check_png_budget` reads the
+/// header and refuses a sheet larger than [`MAX_SPRITE_DIM`], so a hostile or
+/// modded 4096² icon never reaches the decoder.
+fn side_elements_from_png(bytes: &[u8]) -> Option<Vec<HeldSideElement>> {
+    check_png_budget(bytes, MAX_SPRITE_DIM as usize * MAX_SPRITE_DIM as usize * 4).ok()?;
+    let (width, height, rgba) = decode_asset_png(bytes).ok()?;
+    side_elements_for_sprite(width, height, &rgba)
+}
+
+/// `getSpans` + `checkTransition`, stopping at [`MAX_SIDE_ELEMENTS`].
+fn scan_spans(width: i32, height: i32, opaque: impl Fn(i32, i32) -> bool) -> Vec<Span> {
+    let mut spans: Vec<Span> = Vec::new();
+    for y in 0..height {
+        for x in 0..width {
+            let here = opaque(x, y);
+            for facing in SpanFacing::ALL {
+                if spans.len() >= MAX_SIDE_ELEMENTS {
+                    return spans;
+                }
+                let neighbour = opaque(x + facing.x_offset(), y + facing.y_offset());
+                if here && !neighbour {
+                    create_or_expand_span(&mut spans, facing, x, y);
+                }
+            }
+        }
+    }
+    spans
+}
+
+/// `createOrExpandSpan`: extend the span with this facing and anchor, or start
+/// one at `x`/`y`.
+fn create_or_expand_span(spans: &mut Vec<Span>, facing: SpanFacing, x: i32, y: i32) {
+    let (anchor, pos) = if facing.is_horizontal() {
+        (y, x)
+    } else {
+        (x, y)
+    };
+    match spans
+        .iter_mut()
+        .find(|span| span.facing == facing && span.anchor == anchor)
+    {
+        Some(span) => span.expand(pos),
+        None => spans.push(Span {
+            facing,
+            min: pos,
+            max: pos,
+            anchor,
+        }),
+    }
+}
+
 /// The fields of one model JSON file this lane reads.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ItemModelJson {
@@ -234,6 +554,11 @@ pub struct ItemModelJson {
     /// `elements`, in `0..16` pixels; `None` inherits the parent's elements and
     /// `Some(empty)` replaces them with nothing, per vanilla semantics.
     pub elements: Option<Option<ElementBounds>>,
+    /// `textures`, as written: values are sprite ids or `#slot` references.
+    ///
+    /// `ItemModelGenerator.generateBlockModel` reads `layer0` from the merged
+    /// map, so the chain is folded key by key and the child wins.
+    pub textures: Option<BTreeMap<String, String>>,
     /// `display.firstperson_righthand`.
     pub firstperson_right: Option<ItemDisplayTransform>,
     /// `display.firstperson_lefthand`.
@@ -275,6 +600,7 @@ impl ItemModelJson {
         Some(Self {
             parent,
             elements,
+            textures: value.get("textures").and_then(texture_map),
             firstperson_right: context("firstperson_righthand"),
             firstperson_left: context("firstperson_lefthand"),
         })
@@ -341,13 +667,33 @@ impl ElementBounds {
 ///
 /// Later links only fill what an earlier one left unset, which is vanilla's
 /// `BlockModel(parent, ...)` contract: a child's `elements` replace the
-/// parent's wholesale, and each `display` context is inherited individually
+/// parent's wholesale, each `textures` entry is overridden by key
+/// (`TextureSlots`), and each `display` context is inherited individually
 /// (`ItemTransforms.copyOf`).
+///
+/// The generated item's silhouette strips are not read here; callers that have
+/// the `layer0` sprite use [`resolve_model_with_spans`].
 pub fn resolve_model(
     model_id: &str,
+    lookup: impl FnMut(&str) -> Option<ItemModelJson>,
+) -> Option<HeldItemModel> {
+    resolve_model_with_spans(model_id, lookup, |_| None)
+}
+
+/// [`resolve_model`] plus the side elements cut from the model's `layer0`
+/// sprite.
+///
+/// `spans` is called at most once, with the namespace-qualified sprite id the
+/// chain resolved (`minecraft:item/apple`), and only for a generated model: a
+/// block-shaped model has its own elements and vanilla never runs
+/// `ItemModelGenerator` on it, so no sprite is requested.
+pub fn resolve_model_with_spans(
+    model_id: &str,
     mut lookup: impl FnMut(&str) -> Option<ItemModelJson>,
+    mut spans: impl FnMut(&str) -> Option<Vec<HeldSideElement>>,
 ) -> Option<HeldItemModel> {
     let mut elements: Option<Option<ElementBounds>> = None;
+    let mut textures: BTreeMap<String, String> = BTreeMap::new();
     let mut firstperson_right = None;
     let mut firstperson_left = None;
     let mut found = false;
@@ -365,6 +711,11 @@ pub fn resolve_model(
         if elements.is_none() {
             elements = model.elements;
         }
+        if let Some(model_textures) = model.textures {
+            for (slot, texture) in model_textures {
+                textures.entry(slot).or_insert(texture);
+            }
+        }
         firstperson_right = firstperson_right.or(model.firstperson_right);
         firstperson_left = firstperson_left.or(model.firstperson_left);
         match model.parent {
@@ -380,6 +731,10 @@ pub fn resolve_model(
         Some(bounds) => bounds.model_box(),
         None => HeldItemModel::FLAT_BOX,
     };
+    let side_elements = match solid {
+        Some(_) => None,
+        None => layer0_sprite(&textures).and_then(|sprite| spans(&sprite)),
+    };
     Some(HeldItemModel {
         kind: if solid.is_some() {
             HeldModelKind::Solid
@@ -387,9 +742,33 @@ pub fn resolve_model(
             HeldModelKind::Flat
         },
         model_box,
+        side_elements,
         firstperson_right,
         firstperson_left,
     })
+}
+
+/// Resolve a texture slot to a sprite id, following `#slot` references.
+///
+/// Vanilla `TextureSlots.getMaterial` walks the references with a cycle guard;
+/// a slot that resolves to nothing, or whose reference chain does not settle in
+/// [`MAX_TEXTURE_REF_DEPTH`] hops, has no sprite.
+fn resolve_texture_slot(textures: &BTreeMap<String, String>, slot: &str) -> Option<String> {
+    let mut current = slot.to_owned();
+    for _ in 0..MAX_TEXTURE_REF_DEPTH {
+        let value = textures.get(&current)?;
+        match value.strip_prefix('#') {
+            Some(reference) => current = reference.to_owned(),
+            None => return Some(qualify(value)),
+        }
+    }
+    None
+}
+
+/// The sprite `ItemModelGenerator` builds a generated item from: the `layer0`
+/// slot, namespace-qualified.
+fn layer0_sprite(textures: &BTreeMap<String, String>) -> Option<String> {
+    resolve_texture_slot(textures, "layer0")
 }
 
 /// The model resource vanilla loads for an item, e.g. `minecraft:stone` ->
@@ -419,17 +798,17 @@ fn qualify(model: &str) -> String {
 }
 
 /// Split `namespace:path` into a namespace and a resource path.
-fn split_model_id(model_id: &str) -> (&str, &str) {
-    match model_id.split_once(':') {
+fn split_resource_id(resource_id: &str) -> (&str, &str) {
+    match resource_id.split_once(':') {
         Some((namespace, path)) => (namespace_or_default(namespace), path),
-        None => ("minecraft", model_id),
+        None => ("minecraft", resource_id),
     }
 }
 
-/// Archive path of a model resource, or `None` when the path is not a plain
-/// relative resource path this reader will load.
-fn model_archive_path(model_id: &str) -> Option<String> {
-    let (namespace, path) = split_model_id(model_id);
+/// Archive path of a resource under one asset folder, or `None` when the id is
+/// not a plain relative resource path this reader will load.
+fn resource_archive_path(resource_id: &str, folder: &str, extension: &str) -> Option<String> {
+    let (namespace, path) = split_resource_id(resource_id);
     let valid = |part: &str| {
         !part.is_empty()
             && part.bytes().all(|byte| {
@@ -441,7 +820,19 @@ fn model_archive_path(model_id: &str) -> Option<String> {
     if !valid(namespace) || path.split('/').any(|part| !valid(part)) {
         return None;
     }
-    Some(format!("assets/{namespace}/models/{path}.json"))
+    Some(format!("assets/{namespace}/{folder}/{path}.{extension}"))
+}
+
+/// Archive path of a model resource, e.g. `minecraft:item/apple` ->
+/// `assets/minecraft/models/item/apple.json`.
+fn model_archive_path(model_id: &str) -> Option<String> {
+    resource_archive_path(model_id, "models", "json")
+}
+
+/// Archive path of a sprite resource, e.g. `minecraft:item/apple` ->
+/// `assets/minecraft/textures/item/apple.png`.
+fn sprite_archive_path(sprite_id: &str) -> Option<String> {
+    resource_archive_path(sprite_id, "textures", "png")
 }
 
 /// Lazily resolved, per-pass cache of held-item models read from the local
@@ -451,7 +842,8 @@ fn model_archive_path(model_id: &str) -> Option<String> {
 /// pass construction: a frame that never holds an item pays nothing, and an
 /// install without a client JAR never touches the file system at all. Each
 /// distinct item costs one archive open (the mount has read-ahead, and the
-/// open is bounded to `assets/*/models/*.json` entries), and the result —
+/// open is bounded to `assets/*/models/*.json` entries) plus, for a generated
+/// item, one more for its `assets/*/textures/*.png` sprite, and the result —
 /// including a negative one — is cached, so the per-frame path is a map
 /// lookup.
 #[derive(Debug, Default)]
@@ -490,23 +882,40 @@ impl HeldItemModelIndex {
 
     fn load(&mut self, model_id: &str) -> Option<HeldItemModel> {
         let jar = self.jar()?.to_owned();
-        let mut layer = AssetLayer::open(&jar, false, |name| {
+        let mut models = AssetLayer::open(&jar, false, |name| {
             name.starts_with("assets/") && name.contains("/models/") && name.ends_with(".json")
         })
         .ok()?;
         let mut cache: BTreeMap<String, Option<ItemModelJson>> = BTreeMap::new();
-        let read = |model_id: &str| -> Option<ItemModelJson> {
+        let mut read = |model_id: &str| -> Option<ItemModelJson> {
             if let Some(cached) = cache.get(model_id) {
                 return cached.clone();
             }
             let parsed = model_archive_path(model_id)
-                .and_then(|name| layer.read(&name, MAX_MODEL_BYTES).ok())
+                .and_then(|name| models.read(&name, MAX_MODEL_BYTES).ok())
                 .and_then(|bytes| String::from_utf8(bytes).ok())
                 .and_then(|text| ItemModelJson::from_text(&text));
             cache.insert(model_id.to_owned(), parsed.clone());
             parsed
         };
-        resolve_model(model_id, read)
+        let mut textures: Option<AssetLayer> = None;
+        let mut sprite = |sprite_id: &str| -> Option<Vec<HeldSideElement>> {
+            if textures.is_none() {
+                textures = Some(
+                    AssetLayer::open(&jar, false, |name| {
+                        name.starts_with("assets/")
+                            && name.contains("/textures/")
+                            && name.ends_with(".png")
+                    })
+                    .ok()?,
+                );
+            }
+            let layer = textures.as_mut()?;
+            let name = sprite_archive_path(sprite_id)?;
+            let bytes = layer.read(&name, MAX_SPRITE_BYTES).ok()?;
+            side_elements_from_png(&bytes)
+        };
+        resolve_model_with_spans(model_id, &mut read, &mut sprite)
     }
 
     fn jar(&mut self) -> Option<&Path> {
@@ -534,6 +943,27 @@ fn discover_client_jar() -> Option<PathBuf> {
     local_vanilla_jar_candidates(&SessionPaths::default())
         .into_iter()
         .find(|jar| is_valid_jar_candidate(jar))
+}
+
+/// `textures`, as a slot -> `sprite id` or `#slot` map.
+///
+/// Only the first [`MAX_TEXTURE_ENTRIES`] string-valued entries are kept; a
+/// non-object `textures` (vanilla rejects the file) and non-string values are
+/// dropped rather than defaulted, so a slot this lane cannot read never
+/// invents a sprite.
+fn texture_map(value: &JsonValue) -> Option<BTreeMap<String, String>> {
+    let entries = value.as_object()?;
+    let mut map = BTreeMap::new();
+    for (slot, texture) in entries {
+        if map.len() >= MAX_TEXTURE_ENTRIES {
+            break;
+        }
+        let Some(texture) = texture.as_str() else {
+            continue;
+        };
+        map.insert(slot.clone(), texture.to_owned());
+    }
+    Some(map)
 }
 
 fn vector3(value: &JsonValue, key: &str, default: [f32; 3]) -> Option<[f32; 3]> {
@@ -581,13 +1011,33 @@ fn clamp_scaled([x, y, z]: [f32; 3], factor: f32, limit: f32) -> [f32; 3] {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::{
-        item_model_id, resolve_model, ElementBounds, HeldItemModel, HeldModelKind,
-        ItemDisplayTransform, ItemModelJson,
+        item_model_id, resolve_model, resolve_model_with_spans, side_elements_for_sprite,
+        ElementBounds, HeldItemModel, HeldItemModelIndex, HeldModelKind, HeldSideElement,
+        HeldSideFace, ItemDisplayTransform, ItemModelJson, MAX_SIDE_ELEMENTS,
     };
 
     fn model(text: &str) -> ItemModelJson {
         ItemModelJson::from_text(text).expect("model parses")
+    }
+
+    /// A `width`x`height` sprite buffer with `opaque` texels listed by
+    /// `(x, y)`; every other texel is fully transparent.
+    fn sprite(width: u32, height: u32, opaque: &[(u32, u32)]) -> Vec<u8> {
+        let mut rgba = vec![0; (width * height * 4) as usize];
+        for &(x, y) in opaque {
+            let offset = ((y * width + x) * 4) as usize;
+            rgba[offset..offset + 4].copy_from_slice(&[200, 120, 60, 255]);
+        }
+        rgba
+    }
+
+    fn strip(face: HeldSideFace, min: [f32; 3], max: [f32; 3], uv: [f32; 4]) -> HeldSideElement {
+        HeldSideElement { face, min, max, uv }
     }
 
     #[test]
@@ -862,5 +1312,407 @@ mod tests {
                 max: [32.0, 16.0, 16.0],
             }
         );
+    }
+
+    #[test]
+    fn one_opaque_texel_emits_the_four_span_walls() {
+        let rgba = sprite(16, 16, &[(8, 8)]);
+        let strips = side_elements_for_sprite(16, 16, &rgba).expect("sprite scans");
+        // `getSpans` checks `UP`, `DOWN`, `LEFT`, `RIGHT` per texel, so the four
+        // walls of a 1x1 island arrive in that order. Every one covers the
+        // texel's edge at `(8, 8)` in model units, inside the slab's Z band.
+        let uv = [8.0 / 16.0, 8.0 / 16.0, 9.0 / 16.0, 9.0 / 16.0];
+        assert_eq!(
+            strips,
+            vec![
+                // `UP`: the row above the texel is transparent, so the strip
+                // sits on the top edge, at model `y = 16 - 8`.
+                strip(HeldSideFace::Up, [8.0, 8.0, 7.5], [9.0, 8.0, 8.5], uv),
+                // `DOWN`: the row below is transparent; the edge is one row
+                // lower, at model `y = 16 - 9`.
+                strip(HeldSideFace::Down, [8.0, 7.0, 7.5], [9.0, 7.0, 8.5], uv),
+                // `LEFT` marks the left edge and stores `Direction.EAST`.
+                strip(HeldSideFace::East, [8.0, 7.0, 7.5], [8.0, 8.0, 8.5], uv),
+                // `RIGHT` stores `Direction.WEST` and sits at `anchor + 1`.
+                strip(HeldSideFace::West, [9.0, 7.0, 7.5], [9.0, 8.0, 8.5], uv),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_run_of_opaque_texels_widens_one_span_per_edge() {
+        // A 2x2 block at x 2..4, y 4..6: `createOrExpandSpan` finds the run's
+        // existing span by facing and anchor, so each edge is one strip.
+        let rgba = sprite(16, 16, &[(2, 4), (3, 4), (2, 5), (3, 5)]);
+        let strips = side_elements_for_sprite(16, 16, &rgba).expect("sprite scans");
+        assert_eq!(
+            strips,
+            vec![
+                // Created on row 4 at x=2, widened to x=3.
+                strip(
+                    HeldSideFace::Up,
+                    [2.0, 12.0, 7.5],
+                    [4.0, 12.0, 8.5],
+                    [0.125, 0.25, 0.25, 0.3125]
+                ),
+                strip(
+                    HeldSideFace::East,
+                    [2.0, 10.0, 7.5],
+                    [2.0, 12.0, 8.5],
+                    [0.125, 0.25, 0.1875, 0.375]
+                ),
+                // Created on row 4 at x=3, where the right neighbour is empty.
+                strip(
+                    HeldSideFace::West,
+                    [4.0, 10.0, 7.5],
+                    [4.0, 12.0, 8.5],
+                    [0.1875, 0.25, 0.25, 0.375]
+                ),
+                // Created on row 5, one row after the top edge.
+                strip(
+                    HeldSideFace::Down,
+                    [2.0, 10.0, 7.5],
+                    [4.0, 10.0, 8.5],
+                    [0.125, 0.3125, 0.25, 0.375]
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_full_sprite_keeps_only_its_four_outer_edges() {
+        // `isTransparent` compares the alpha byte with zero, so alpha `1` is
+        // opaque. A full-bleed sprite has no interior transitions and every
+        // out-of-bounds neighbour reads as transparent.
+        let rgba = vec![1u8; 16 * 16 * 4];
+        let strips = side_elements_for_sprite(16, 16, &rgba).expect("sprite scans");
+        assert_eq!(
+            strips,
+            vec![
+                strip(
+                    HeldSideFace::Up,
+                    [0.0, 16.0, 7.5],
+                    [16.0, 16.0, 8.5],
+                    [0.0, 0.0, 1.0, 0.0625]
+                ),
+                strip(
+                    HeldSideFace::East,
+                    [0.0, 0.0, 7.5],
+                    [0.0, 16.0, 8.5],
+                    [0.0, 0.0, 0.0625, 1.0]
+                ),
+                strip(
+                    HeldSideFace::West,
+                    [16.0, 0.0, 7.5],
+                    [16.0, 16.0, 8.5],
+                    [0.9375, 0.0, 1.0, 1.0]
+                ),
+                strip(
+                    HeldSideFace::Down,
+                    [0.0, 0.0, 7.5],
+                    [16.0, 0.0, 8.5],
+                    [0.0, 0.9375, 1.0, 1.0]
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_fully_transparent_sprite_is_a_readable_sprite_with_no_strips() {
+        let rgba = sprite(16, 16, &[]);
+        assert_eq!(
+            side_elements_for_sprite(16, 16, &rgba),
+            Some(Vec::new()),
+            "no span is `Some(empty)`, not a failed read"
+        );
+    }
+
+    #[test]
+    fn a_noisy_sprite_stops_at_the_side_element_cap() {
+        // A checkerboard makes every texel its own 1x1 island: four spans each,
+        // far past the cap.
+        let opaque: Vec<(u32, u32)> = (0..16)
+            .flat_map(|y| (0..16).map(move |x| (x, y)))
+            .filter(|&(x, y)| (x + y) % 2 == 0)
+            .collect();
+        let rgba = sprite(16, 16, &opaque);
+        let strips = side_elements_for_sprite(16, 16, &rgba).expect("sprite scans");
+        assert_eq!(strips.len(), MAX_SIDE_ELEMENTS);
+    }
+
+    #[test]
+    fn a_sprite_that_cannot_be_scanned_reports_no_strips() {
+        assert_eq!(side_elements_for_sprite(0, 16, &[]), None);
+        assert_eq!(side_elements_for_sprite(16, 0, &[]), None);
+        assert_eq!(
+            side_elements_for_sprite(16, 16, &[0; 4]),
+            None,
+            "a buffer that does not match the sprite is not a sprite"
+        );
+        // `MAX_SPRITE_DIM` keeps a modded sheet from turning the scan into an
+        // unbounded walk.
+        let wide = vec![0; 128 * 128 * 4];
+        assert_eq!(side_elements_for_sprite(128, 128, &wide), None);
+    }
+
+    #[test]
+    fn a_generated_chain_asks_for_its_layer0_sprite_once() {
+        let chain = BTreeMap::from([
+            (
+                "minecraft:item/apple".to_owned(),
+                model(r##"{"parent":"minecraft:item/generated","textures":{"layer0":"#base"}}"##),
+            ),
+            (
+                "minecraft:item/generated".to_owned(),
+                model(r#"{"parent":"builtin/generated","textures":{"base":"item/apple"}}"#),
+            ),
+        ]);
+        let mut asked: Vec<String> = Vec::new();
+        let strips = vec![strip(
+            HeldSideFace::Up,
+            [0.0, 16.0, 7.5],
+            [16.0, 16.0, 8.5],
+            [0.0, 0.0, 1.0, 0.0625],
+        )];
+        let resolved = resolve_model_with_spans(
+            "minecraft:item/apple",
+            |id| chain.get(id).cloned(),
+            |sprite_id| {
+                asked.push(sprite_id.to_owned());
+                Some(strips.clone())
+            },
+        )
+        .expect("chain resolves");
+        assert_eq!(
+            asked,
+            ["minecraft:item/apple"],
+            "`#base` resolves through the child's slot to a qualified sprite id"
+        );
+        assert_eq!(resolved.kind, HeldModelKind::Flat);
+        assert_eq!(resolved.side_elements, Some(strips));
+    }
+
+    #[test]
+    fn a_block_shaped_model_never_asks_for_a_sprite() {
+        let chain = BTreeMap::from([
+            (
+                "minecraft:item/stone".to_owned(),
+                model(r#"{"parent":"minecraft:block/stone","textures":{"all":"block/stone"}}"#),
+            ),
+            (
+                "minecraft:block/stone".to_owned(),
+                model(r#"{"elements":[{"from":[0,0,0],"to":[16,16,16]}]}"#),
+            ),
+        ]);
+        let mut asked = 0;
+        let resolved = resolve_model_with_spans(
+            "minecraft:item/stone",
+            |id| chain.get(id).cloned(),
+            |_| {
+                asked += 1;
+                None
+            },
+        )
+        .expect("chain resolves");
+        assert_eq!(
+            asked, 0,
+            "vanilla never runs `ItemModelGenerator` on a block"
+        );
+        assert_eq!(resolved.kind, HeldModelKind::Solid);
+        assert_eq!(resolved.side_elements, None);
+    }
+
+    #[test]
+    fn a_generated_chain_without_layer0_keeps_the_flat_shape_and_no_strips() {
+        let chain = BTreeMap::from([(
+            "minecraft:item/blank".to_owned(),
+            model(r#"{"parent":"builtin/generated"}"#),
+        )]);
+        let mut asked = 0;
+        let resolved = resolve_model_with_spans(
+            "minecraft:item/blank",
+            |id| chain.get(id).cloned(),
+            |_| {
+                asked += 1;
+                Some(Vec::new())
+            },
+        )
+        .expect("chain resolves");
+        assert_eq!(asked, 0);
+        assert_eq!(resolved.kind, HeldModelKind::Flat);
+        assert_eq!(resolved.side_elements, None);
+    }
+
+    #[test]
+    fn a_texture_slot_reference_cycle_resolves_to_no_sprite() {
+        let chain = BTreeMap::from([(
+            "minecraft:item/loop".to_owned(),
+            model(
+                r##"{"parent":"builtin/generated","textures":{"layer0":"#other","other":"#layer0"}}"##,
+            ),
+        )]);
+        let mut asked = 0;
+        let resolved = resolve_model_with_spans(
+            "minecraft:item/loop",
+            |id| chain.get(id).cloned(),
+            |_| {
+                asked += 1;
+                None
+            },
+        )
+        .expect("chain resolves");
+        assert_eq!(asked, 0);
+        assert_eq!(resolved.side_elements, None);
+    }
+
+    /// A stored-ZIP archive with the given entries, so the JAR reader is
+    /// exercised through its real path instead of a stubbed closure.
+    fn zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, bytes) in entries {
+            let offset = out.len() as u32;
+            let name = name.as_bytes();
+            let crc = megu_core::hash::crc32_ieee(bytes);
+            out.extend_from_slice(&0x04034b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&[0; 2]);
+            out.extend_from_slice(&[0; 2]);
+            out.extend_from_slice(&[0; 4]);
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&[0; 2]);
+            out.extend_from_slice(name);
+            out.extend_from_slice(bytes);
+            central.extend_from_slice(&0x02014b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&[0; 4]);
+            central.extend_from_slice(&[0; 4]);
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            central.extend_from_slice(&[0; 6]);
+            central.extend_from_slice(&[0; 2]);
+            central.extend_from_slice(&[0; 4]);
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name);
+        }
+        let central_start = out.len() as u32;
+        let central_len = central.len() as u32;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(&0x06054b50u32.to_le_bytes());
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&central_len.to_le_bytes());
+        out.extend_from_slice(&central_start.to_le_bytes());
+        out.extend_from_slice(&[0; 2]);
+        out
+    }
+
+    /// A `width`x`height` RGBA PNG with filter type 0 on every scanline.
+    fn png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+        let mut data = Vec::with_capacity((width as usize * 4 + 1) * height as usize);
+        for row in rgba.chunks_exact(width as usize * 4) {
+            data.push(0);
+            data.extend_from_slice(row);
+        }
+        let zlib = megu_core::zip_archive::zlib_compress_stored(&data);
+        fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], bytes: &[u8]) {
+            out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+            let start = out.len();
+            out.extend_from_slice(kind);
+            out.extend_from_slice(bytes);
+            out.extend_from_slice(&megu_core::hash::crc32_ieee(&out[start..]).to_be_bytes());
+        }
+        let mut out = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        let mut ihdr = width.to_be_bytes().to_vec();
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        chunk(&mut out, b"IHDR", &ihdr);
+        chunk(&mut out, b"IDAT", &zlib);
+        chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    #[test]
+    fn the_model_index_reads_a_generated_item_silhouette_from_the_jar() {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let sprite_png = png(16, 16, &sprite(16, 16, &[(2, 4), (3, 4), (2, 5), (3, 5)]));
+        let apple = br#"{"parent":"minecraft:item/generated","textures":{"layer0":"item/apple"}}"#;
+        let generated = br#"{"parent":"builtin/generated","display":{"firstperson_righthand":{"rotation":[0,-90,25],"translation":[1.13,3.2,1.13],"scale":[0.68,0.68,0.68]}}}"#;
+        let stone = br#"{"elements":[{"from":[0,0,0],"to":[16,16,16]}]}"#;
+        let archive = zip(&[
+            ("assets/minecraft/models/item/apple.json", apple),
+            ("assets/minecraft/models/item/generated.json", generated),
+            ("assets/minecraft/models/item/stone.json", stone),
+            ("assets/minecraft/textures/item/apple.png", &sprite_png),
+        ]);
+        let path: PathBuf = std::env::temp_dir().join(format!(
+            "held-item-model-{}-{}.jar",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&path, &archive).expect("write fixture jar");
+        let mut index = HeldItemModelIndex {
+            jar: Some(path.clone()),
+            jar_probed: true,
+            resolved: BTreeMap::new(),
+        };
+        let apple = index.model_for("minecraft:apple").expect("apple resolves");
+        assert_eq!(apple.kind, HeldModelKind::Flat);
+        assert_eq!(apple.model_box, HeldItemModel::FLAT_BOX);
+        assert_eq!(
+            apple
+                .display_for_arm(false)
+                .expect("generated display")
+                .scale,
+            [0.68, 0.68, 0.68]
+        );
+        assert_eq!(
+            apple.side_elements.as_deref().expect("sprite was read"),
+            &[
+                strip(
+                    HeldSideFace::Up,
+                    [2.0, 12.0, 7.5],
+                    [4.0, 12.0, 8.5],
+                    [0.125, 0.25, 0.25, 0.3125]
+                ),
+                strip(
+                    HeldSideFace::East,
+                    [2.0, 10.0, 7.5],
+                    [2.0, 12.0, 8.5],
+                    [0.125, 0.25, 0.1875, 0.375]
+                ),
+                strip(
+                    HeldSideFace::West,
+                    [4.0, 10.0, 7.5],
+                    [4.0, 12.0, 8.5],
+                    [0.1875, 0.25, 0.25, 0.375]
+                ),
+                strip(
+                    HeldSideFace::Down,
+                    [2.0, 10.0, 7.5],
+                    [4.0, 10.0, 8.5],
+                    [0.125, 0.3125, 0.25, 0.375]
+                ),
+            ][..]
+        );
+
+        // A block-shaped item resolves through the same index and asks for no
+        // sprite, so its strips stay `None`.
+        let stone = index.model_for("minecraft:stone").expect("stone resolves");
+        assert_eq!(stone.kind, HeldModelKind::Solid);
+        assert_eq!(stone.side_elements, None);
+        assert_eq!(index.resolved_len(), 2);
+        assert!(
+            std::sync::Arc::ptr_eq(&index.model_for("minecraft:apple").expect("cached"), &apple),
+            "the second lookup answers the cached model, not a re-read"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -8,7 +8,8 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::gpu_texture::{create_srgb_color_texture, pixel_art_sampler, write_rgba8_subresource};
 use crate::held_item_model::{
-    HeldItemModel, HeldItemModelIndex, HeldModelBox, HeldModelKind, ItemDisplayTransform,
+    HeldItemModel, HeldItemModelIndex, HeldModelBox, HeldModelKind, HeldSideElement, HeldSideFace,
+    ItemDisplayTransform, MODEL_UNITS_PER_BLOCK,
 };
 use crate::renderer::{FirstPersonUseKind, FirstPersonViewmodel};
 
@@ -17,6 +18,15 @@ pub const VIEWMODEL_MAX_INDICES: usize = 384;
 
 const ARM_SKIN_SIZE: u32 = 64;
 const FULL_FACE_UVS: [[f32; 4]; 6] = [[0.0, 0.0, 1.0, 1.0]; 6];
+
+/// Per-face shades in [`GeometryWriter::append_box`] order: `up`, `down`,
+/// `east`, `west`, `south`, `north`.
+///
+/// The item tables are also indexed by the generated item's silhouette
+/// strips, so a strip is shaded like the box face it replaces instead of
+/// standing out as a second lighting scheme.
+const HELD_BLOCK_SHADES: [f32; 6] = [1.0, 0.50, 0.80, 0.60, 0.86, 0.70];
+const HELD_ITEM_SHADES: [f32; 6] = [0.92, 0.58, 0.72, 0.66, 1.0, 0.78];
 
 /// Skin sheet column and row where vanilla's arm unwrap starts
 /// (`CubeListBuilder.texOffs(40, 16)` for both the `player` and `player_slim`
@@ -1188,6 +1198,52 @@ fn held_model_fallback_box(kind: ViewmodelGeometryKind) -> HeldModelBox {
     }
 }
 
+/// Model-space geometry for one hand, before [`HandTransformChain`] is applied.
+///
+/// Model space is the centred `0..16` model box vanilla's
+/// `ItemRenderer.renderStatic` draws after its `translate(-0.5, -0.5, -0.5)`,
+/// so the transform chain stays the only thing that poses the hand.
+fn write_hand_model_geometry(
+    writer: &mut GeometryWriter<'_>,
+    kind: ViewmodelGeometryKind,
+    arm_model: ArmModel,
+    vm: &FirstPersonViewmodel,
+    model: Option<&HeldItemModel>,
+) -> bool {
+    let model_box = model
+        .map(|model| model.model_box)
+        .unwrap_or_else(|| held_model_fallback_box(kind));
+    match kind {
+        ViewmodelGeometryKind::BareArm => writer.append_box(
+            arm_model.half_extents(),
+            [1.0, 0.55, 0.82, 0.90, 0.68, 0.78],
+            [1.0; 4],
+            arm_model.face_uvs(),
+        ),
+        ViewmodelGeometryKind::HeldBlock => writer.append_box(
+            model_box.half_extents,
+            HELD_BLOCK_SHADES,
+            held_color(vm),
+            FULL_FACE_UVS,
+        ),
+        ViewmodelGeometryKind::HeldItem => {
+            match model.and_then(|model| model.side_elements.as_deref()) {
+                Some(side_elements) => {
+                    append_generated_item(writer, side_elements, held_color(vm), model_box)
+                }
+                // No sprite was read, so the silhouette is unknown: the
+                // documented fallback is the 1/16-thick sprite cuboid.
+                None => writer.append_box(
+                    model_box.half_extents,
+                    HELD_ITEM_SHADES,
+                    held_color(vm),
+                    FULL_FACE_UVS,
+                ),
+            }
+        }
+    }
+}
+
 /// Vanilla `ItemInHandRenderer.renderPlayerArm`: the bare main hand.
 ///
 /// The chain is the pose stack exactly as vanilla calls it, so the returned
@@ -1648,36 +1704,13 @@ fn build_hand_geometry(
     }
     let kind = classify_held_model(vm, model);
     let transform = viewmodel_transform_chain_with(vm, arm_model, offhand, model).compose();
-    let half_extents = model
-        .map_or_else(|| held_model_fallback_box(kind), |model| model.model_box)
-        .half_extents;
     let mut writer = GeometryWriter {
         vertices,
         indices,
         vertex_count: 0,
         index_count: 0,
     };
-    let written = match kind {
-        ViewmodelGeometryKind::BareArm => writer.append_box(
-            arm_model.half_extents(),
-            [1.0, 0.55, 0.82, 0.90, 0.68, 0.78],
-            [1.0; 4],
-            arm_model.face_uvs(),
-        ),
-        ViewmodelGeometryKind::HeldBlock => writer.append_box(
-            half_extents,
-            [1.0, 0.50, 0.80, 0.60, 0.86, 0.70],
-            held_color(vm),
-            FULL_FACE_UVS,
-        ),
-        ViewmodelGeometryKind::HeldItem => writer.append_box(
-            half_extents,
-            [0.92, 0.58, 0.72, 0.66, 1.0, 0.78],
-            held_color(vm),
-            FULL_FACE_UVS,
-        ),
-    };
-    if !written {
+    if !write_hand_model_geometry(&mut writer, kind, arm_model, vm, model) {
         return None;
     }
     for vertex in &mut writer.vertices[..writer.vertex_count] {
@@ -1747,6 +1780,11 @@ struct GeometryWriter<'a> {
 }
 
 impl GeometryWriter<'_> {
+    /// Whether one more quad fits the vertex and index buffers.
+    fn has_quad_capacity(&self) -> bool {
+        self.vertex_count + 4 <= self.vertices.len() && self.index_count + 6 <= self.indices.len()
+    }
+
     fn append_box(
         &mut self,
         [x, y, z]: [f32; 3],
@@ -1800,6 +1838,106 @@ impl GeometryWriter<'_> {
             self.index_count += 1;
         }
     }
+}
+
+/// Everything `ItemModelGenerator` bakes for a generated item: the sprite slab
+/// and the silhouette strips.
+///
+/// `processFrames` emits the full-size `(0,0,7.5F)`-`(16,16,8.5F)` element
+/// with only its `south` and `north` faces, so the slab has no sides at all;
+/// `createSideElements` supplies them from the sprite's opaque spans. Drawing
+/// the slab as a closed cuboid instead — which is what this pass used to do —
+/// stretches a whole sprite edge across the 1/16-block lip.
+///
+/// `model_box.center` is subtracted from every corner because
+/// [`push_held_model_placement`] re-applies it, so the strips line up with the
+/// slab whatever centre the model reports.
+fn append_generated_item(
+    writer: &mut GeometryWriter<'_>,
+    side_elements: &[HeldSideElement],
+    color: [f32; 4],
+    model_box: HeldModelBox,
+) -> bool {
+    let [x, y, z] = model_box.half_extents;
+    let origin = model_box.center;
+    // `south` then `north`, in `append_box`'s corner order. The north quad
+    // carries vanilla's mirrored `{16, 0, 0, 16}` face UV.
+    let slab = [
+        (
+            [[x, -y, z], [-x, -y, z], [-x, y, z], [x, y, z]],
+            HELD_ITEM_SHADES[4],
+            [0.0, 0.0, 1.0, 1.0],
+        ),
+        (
+            [[-x, -y, -z], [x, -y, -z], [x, y, -z], [-x, y, -z]],
+            HELD_ITEM_SHADES[5],
+            [1.0, 0.0, 0.0, 1.0],
+        ),
+    ];
+    for (corners, shade, uv) in slab {
+        if !writer.has_quad_capacity() {
+            return false;
+        }
+        writer.append_quad(corners, shade, color, uv);
+    }
+    for element in side_elements {
+        let (corners, uv) = generated_item_strip(element, origin);
+        if !writer.has_quad_capacity() {
+            // `MAX_SIDE_ELEMENTS` bounds the strips well inside the buffer, so
+            // exhausting it here means a shorter list was drawn, not a broken
+            // item: keep the slab and the strips already written.
+            break;
+        }
+        writer.append_quad(corners, held_side_shade(element.face), color, uv);
+    }
+    true
+}
+
+/// Shade for one silhouette strip, from the `HeldItem` box table.
+fn held_side_shade(face: HeldSideFace) -> f32 {
+    let index = match face {
+        HeldSideFace::Up => 0,
+        HeldSideFace::Down => 1,
+        HeldSideFace::East => 2,
+        HeldSideFace::West => 3,
+    };
+    HELD_ITEM_SHADES[index]
+}
+
+/// Corners and UV rect for one silhouette strip, in the order
+/// [`GeometryWriter::append_quad`] expects: bottom-left, bottom-right,
+/// top-right, top-left as seen from the face's outside.
+///
+/// The pass never culls (`cull_mode: None`), so the direction vanilla stores on
+/// a span — including its surprising `LEFT`→`EAST` / `RIGHT`→`WEST` mapping —
+/// only picks the strip's shade, not which side draws. The corners still keep
+/// both kinds of strip readable: a horizontal strip carries the sprite's `u`
+/// along `X`, a vertical one carries its `v` along `Y`, so the one texel of
+/// sprite the span selects lands on the strip instead of being stretched over
+/// the whole lip.
+fn generated_item_strip(element: &HeldSideElement, origin: [f32; 3]) -> ([[f32; 3]; 4], [f32; 4]) {
+    let block = |units: [f32; 3]| {
+        [
+            units[0] / MODEL_UNITS_PER_BLOCK - 0.5 - origin[0],
+            units[1] / MODEL_UNITS_PER_BLOCK - 0.5 - origin[1],
+            units[2] / MODEL_UNITS_PER_BLOCK - 0.5 - origin[2],
+        ]
+    };
+    let min = block(element.min);
+    let max = block(element.max);
+    let (x0, x1) = (min[0], max[0]);
+    let (y0, y1) = (min[1], max[1]);
+    let (z0, z1) = (min[2], max[2]);
+    let corners = match element.face {
+        // Horizontal strips run along `X`; the `Z` band is the slab thickness.
+        HeldSideFace::Up | HeldSideFace::Down => {
+            [[x0, y0, z1], [x1, y0, z1], [x1, y0, z0], [x0, y0, z0]]
+        }
+        // Vertical strips run along `Y`, still inside the same `Z` band.
+        HeldSideFace::East => [[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]],
+        HeldSideFace::West => [[x0, y0, z1], [x0, y0, z0], [x0, y1, z0], [x0, y1, z1]],
+    };
+    (corners, element.uv)
 }
 
 fn make_uniforms(
@@ -2546,5 +2684,233 @@ mod tests {
         rx.recv().unwrap().unwrap();
         let mapped = slice.get_mapped_range().unwrap();
         bytemuck::cast_slice(&mapped).to_vec()
+    }
+
+    /// A held sprite model: `item/generated`'s geometry with the strips the
+    /// JAR read produced. `None` is "no sprite was read", the documented
+    /// single-cuboid fallback.
+    fn generated_model(side_elements: Option<Vec<HeldSideElement>>) -> HeldItemModel {
+        HeldItemModel {
+            kind: HeldModelKind::Flat,
+            model_box: HeldItemModel::FLAT_BOX,
+            side_elements,
+            firstperson_right: None,
+            firstperson_left: None,
+        }
+    }
+
+    /// A block-shaped model, which never carries strips.
+    fn solid_model() -> HeldItemModel {
+        HeldItemModel {
+            kind: HeldModelKind::Solid,
+            model_box: HeldItemModel::SOLID_BOX,
+            side_elements: None,
+            firstperson_right: None,
+            firstperson_left: None,
+        }
+    }
+
+    fn held_item_vm() -> FirstPersonViewmodel {
+        FirstPersonViewmodel {
+            visible: true,
+            held_item_name: Some("minecraft:apple".to_owned()),
+            equip_progress: 1.0,
+            ..Default::default()
+        }
+    }
+
+    fn write_model_geometry(
+        vm: &FirstPersonViewmodel,
+        model: &HeldItemModel,
+    ) -> (
+        ViewmodelGeometryInfo,
+        [ViewmodelVertex; VIEWMODEL_MAX_VERTICES],
+        [u16; VIEWMODEL_MAX_INDICES],
+    ) {
+        let mut vertices = [ViewmodelVertex::default(); VIEWMODEL_MAX_VERTICES];
+        let mut indices = [0; VIEWMODEL_MAX_INDICES];
+        let info = build_hand_geometry(
+            vm,
+            16.0 / 9.0,
+            0.0,
+            &mut vertices,
+            &mut indices,
+            false,
+            ArmModel::Wide,
+            Some(model),
+        )
+        .expect("a held sprite emits geometry");
+        (info, vertices, indices)
+    }
+
+    /// Each corner's UV as `append_quad` writes it.
+    fn quad_corner_uvs(vertices: &[ViewmodelVertex], quad: usize) -> [[f32; 2]; 4] {
+        let mut uvs = [[0.0; 2]; 4];
+        for (slot, uv) in uvs.iter_mut().enumerate() {
+            *uv = vertices[quad * 4 + slot].uv;
+        }
+        uvs
+    }
+
+    #[test]
+    fn a_generated_item_draws_the_slab_and_one_quad_per_span() {
+        let strips = vec![
+            HeldSideElement {
+                face: HeldSideFace::Up,
+                min: [2.0, 12.0, 7.5],
+                max: [4.0, 12.0, 8.5],
+                uv: [0.125, 0.25, 0.25, 0.3125],
+            },
+            HeldSideElement {
+                face: HeldSideFace::East,
+                min: [2.0, 11.0, 7.5],
+                max: [2.0, 12.0, 8.5],
+                uv: [0.125, 0.25, 0.1875, 0.375],
+            },
+        ];
+        let (info, vertices, indices) =
+            write_model_geometry(&held_item_vm(), &generated_model(Some(strips)));
+        assert_eq!(info.kind, ViewmodelGeometryKind::HeldItem);
+        // `processFrames` emits the slab's `south` and `north` faces only, so
+        // two quads plus the strips — not the six-face cuboid the pass drew
+        // before.
+        assert_eq!(info.vertex_count, 4 * 4);
+        assert_eq!(info.index_count, 6 * 4);
+        let slab_uvs = quad_corner_uvs(&vertices, 0);
+        assert_eq!(
+            slab_uvs,
+            [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]],
+            "the south face carries the sprite unmirrored"
+        );
+        let back_uvs = quad_corner_uvs(&vertices, 1);
+        assert_eq!(
+            back_uvs,
+            [[1.0, 1.0], [0.0, 1.0], [0.0, 0.0], [1.0, 0.0]],
+            "the north face carries vanilla's `{{16,0,0,16}}` mirrored UV"
+        );
+        for index in &indices[..info.index_count] {
+            assert!((*index as usize) < info.vertex_count);
+        }
+        for vertex in &vertices[..info.vertex_count] {
+            assert!(vertex.position.iter().all(|value| value.is_finite()));
+            assert!(vertex.uv.iter().all(|value| (0.0..=1.0).contains(value)));
+        }
+    }
+
+    #[test]
+    fn a_generated_item_without_a_sprite_keeps_the_closed_cuboid() {
+        let (info, _, _) = write_model_geometry(&held_item_vm(), &generated_model(None));
+        assert_eq!(info.kind, ViewmodelGeometryKind::HeldItem);
+        assert_eq!(info.vertex_count, 24);
+        assert_eq!(info.index_count, 36);
+    }
+
+    #[test]
+    fn a_generated_item_with_no_span_keeps_the_bare_slab() {
+        let (info, _, _) =
+            write_model_geometry(&held_item_vm(), &generated_model(Some(Vec::new())));
+        assert_eq!(
+            info.vertex_count, 8,
+            "a fully transparent sprite leaves the two slab faces and nothing else"
+        );
+        assert_eq!(info.index_count, 12);
+    }
+
+    #[test]
+    fn a_silhouette_strip_lands_on_its_vanilla_span_bounds() {
+        // `(2, 12..12)` on a 16x16 sprite: one texel tall, two wide, in the
+        // slab's `7.5..8.5` Z band. The pass writes model space, where vanilla
+        // has already translated by `-0.5`.
+        let up = HeldSideElement {
+            face: HeldSideFace::Up,
+            min: [2.0, 12.0, 7.5],
+            max: [4.0, 12.0, 8.5],
+            uv: [0.125, 0.25, 0.25, 0.3125],
+        };
+        let (corners, uv) = generated_item_strip(&up, [0.0; 3]);
+        assert_eq!(uv, up.uv);
+        assert_eq!(
+            corners,
+            [
+                [-0.375, 0.25, 0.03125],
+                [-0.25, 0.25, 0.03125],
+                [-0.25, 0.25, -0.03125],
+                [-0.375, 0.25, -0.03125],
+            ]
+        );
+
+        // A vertical strip spans `y` and is degenerate in `x`.
+        let east = HeldSideElement {
+            face: HeldSideFace::East,
+            min: [2.0, 11.0, 7.5],
+            max: [2.0, 12.0, 8.5],
+            uv: [0.125, 0.25, 0.1875, 0.375],
+        };
+        let (corners, _) = generated_item_strip(&east, [0.0; 3]);
+        for [x, _, _] in corners {
+            assert_eq!(x, -0.375);
+        }
+        assert_eq!(corners[0][1], 0.1875);
+        assert_eq!(corners[2][1], 0.25);
+    }
+
+    #[test]
+    fn a_strip_is_shaded_like_the_box_face_it_replaces() {
+        assert_eq!(held_side_shade(HeldSideFace::Up), HELD_ITEM_SHADES[0]);
+        assert_eq!(held_side_shade(HeldSideFace::Down), HELD_ITEM_SHADES[1]);
+        assert_eq!(held_side_shade(HeldSideFace::East), HELD_ITEM_SHADES[2]);
+        assert_eq!(held_side_shade(HeldSideFace::West), HELD_ITEM_SHADES[3]);
+        // The slab keeps the `south`/`north` entries of the same table.
+        assert_eq!(HELD_ITEM_SHADES[4], 1.0);
+        assert_eq!(HELD_ITEM_SHADES[5], 0.78);
+    }
+
+    #[test]
+    fn a_block_shaped_model_ignores_strip_data() {
+        let mut model = solid_model();
+        model.side_elements = Some(vec![HeldSideElement {
+            face: HeldSideFace::Up,
+            min: [0.0, 16.0, 7.5],
+            max: [16.0, 16.0, 8.5],
+            uv: [0.0, 0.0, 1.0, 0.0625],
+        }]);
+        let (info, _, _) = write_model_geometry(&held_item_vm(), &model);
+        assert_eq!(info.kind, ViewmodelGeometryKind::HeldBlock);
+        assert_eq!(
+            info.vertex_count, 24,
+            "`block/cube` is a closed cuboid; amounts are never generated"
+        );
+    }
+
+    #[test]
+    fn the_strip_cap_fits_the_fixed_vertex_and_index_buffers() {
+        use crate::held_item_model::MAX_SIDE_ELEMENTS;
+        const _: () = assert!(4 * (MAX_SIDE_ELEMENTS + 2) <= VIEWMODEL_MAX_VERTICES);
+        const _: () = assert!(6 * (MAX_SIDE_ELEMENTS + 2) <= VIEWMODEL_MAX_INDICES);
+
+        // A writer too small for the strips still draws the slab instead of
+        // failing the whole hand: only the slab's two quads fit here.
+        let mut vertices = [ViewmodelVertex::default(); 8];
+        let mut indices = [0u16; 12];
+        let mut writer = GeometryWriter {
+            vertices: &mut vertices,
+            indices: &mut indices,
+            vertex_count: 0,
+            index_count: 0,
+        };
+        let strips = vec![HeldSideElement {
+            face: HeldSideFace::Up,
+            min: [0.0, 16.0, 7.5],
+            max: [16.0, 16.0, 8.5],
+            uv: [0.0, 0.0, 1.0, 0.0625],
+        }];
+        assert!(append_generated_item(
+            &mut writer,
+            &strips,
+            [1.0; 4],
+            HeldItemModel::FLAT_BOX
+        ));
+        assert_eq!(writer.vertex_count, 8);
+        assert_eq!(writer.index_count, 12);
     }
 }
