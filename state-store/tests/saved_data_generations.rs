@@ -8,10 +8,13 @@
 //! preserved rather than silently dropped or overwritten, and concurrent
 //! writers can never expose a partial document.
 
-use megu_state_store::datafix::DataValue;
+use megu_state_store::anvil_inspect::{encode_data_value_to_nbt, gzip_encode_stored};
+use megu_state_store::datafix::{DataValue, DV_26_3};
 use megu_state_store::saved_data::{
-    SavedDataEnvelope, SavedDataError, SavedDataStore, QUARANTINE_SUFFIX, SAVED_DATA_MANIFEST_FILE,
-    SAVED_DATA_MANIFEST_MAGIC,
+    dimension_storage_root, saved_data_dir_for_dimension, SavedDataEnvelope, SavedDataError,
+    SavedDataLimits, SavedDataStore, GZIP_MAGIC, MAX_SAVED_DATA_ENVELOPE_BYTES,
+    MAX_SAVED_DATA_FILES, MAX_SAVED_DATA_FILES_CEILING, MAX_SAVED_DATA_MANIFEST_BYTES,
+    QUARANTINE_SUFFIX, SAVED_DATA_MANIFEST_FILE, SAVED_DATA_MANIFEST_MAGIC,
 };
 use megu_state_store::vanilla_schema::{unknown_keys_to_preserve, SchemaScope};
 use std::collections::BTreeMap;
@@ -326,5 +329,349 @@ fn concurrent_writers_never_expose_a_partial_document() {
         let name = name.to_string_lossy();
         assert!(!name.contains("saved-data-staging"), "{name}");
         assert!(!name.contains("migrate-tmp"), "{name}");
+    }
+}
+
+#[test]
+fn dimension_data_directories_match_the_vanilla_layout() {
+    let root = Path::new("/world");
+    // `LevelStorageSource.LevelStorage#getDimensionPath`: overworld at the world
+    // root, nether/end at their historical DIM-* directories, everything else
+    // under `dimensions/<namespace>/<path>`.
+    for (dimension, expect) in [
+        ("minecraft:overworld", "/world/data"),
+        ("minecraft:the_nether", "/world/DIM-1/data"),
+        ("minecraft:the_end", "/world/DIM1/data"),
+        ("ad_astra:moon", "/world/dimensions/ad_astra/moon/data"),
+        (
+            "twilightforest:twilight_forest/deep",
+            "/world/dimensions/twilightforest/twilight_forest/deep/data",
+        ),
+    ] {
+        assert_eq!(
+            saved_data_dir_for_dimension(root, dimension).unwrap(),
+            Path::new(expect),
+            "{dimension}"
+        );
+    }
+
+    // Fail-closed: an id that cannot name a directory inside a world never
+    // reaches the filesystem, so it cannot steer a save outside it.
+    for bad in [
+        "",
+        "overworld",
+        "minecraft:",
+        ":moon",
+        "Minecraft:overworld",
+        "minecraft:../evil",
+        "minecraft:the_nether/..",
+        "minecraft:a b",
+        "minecraft:overworld:extra",
+        "a//b",
+    ] {
+        assert!(
+            dimension_storage_root(bad).is_err(),
+            "{bad:?} must not resolve"
+        );
+    }
+    assert_eq!(
+        dimension_storage_root("minecraft:overworld").unwrap(),
+        Path::new("")
+    );
+}
+
+#[test]
+fn per_dimension_stores_do_not_share_documents_or_tombstones() {
+    let world = TestDir::new("dimensions");
+    let mut overworld = SavedDataStore::new();
+    overworld
+        .insert(
+            SavedDataEnvelope::new("scoreboard", 3955, map([("value", DataValue::Int(1))]))
+                .unwrap(),
+        )
+        .unwrap();
+    let mut nether = SavedDataStore::new();
+    nether
+        .insert(
+            SavedDataEnvelope::new("scoreboard", 3955, map([("value", DataValue::Int(2))]))
+                .unwrap(),
+        )
+        .unwrap();
+    overworld
+        .save_dimension(world.path(), "minecraft:overworld")
+        .unwrap();
+    nether
+        .save_dimension(world.path(), "minecraft:the_nether")
+        .unwrap();
+    assert!(world.path().join("data/scoreboard.dat").is_file());
+    assert!(world.path().join("DIM-1/data/scoreboard.dat").is_file());
+
+    // Deleting the overworld document tombstones only the overworld.
+    overworld.remove("scoreboard");
+    overworld
+        .save_dimension(world.path(), "minecraft:overworld")
+        .unwrap();
+    assert!(!world.path().join("data/scoreboard.dat").exists());
+    assert!(world.path().join("DIM-1/data/scoreboard.dat").is_file());
+
+    let reloaded_overworld =
+        SavedDataStore::load_dimension(world.path(), "minecraft:overworld").unwrap();
+    assert!(reloaded_overworld.is_tombstoned("scoreboard"));
+    assert!(reloaded_overworld.get("scoreboard").is_none());
+    let reloaded_nether =
+        SavedDataStore::load_dimension(world.path(), "minecraft:the_nether").unwrap();
+    assert!(!reloaded_nether.is_tombstoned("scoreboard"));
+    assert_eq!(
+        reloaded_nether.get("scoreboard").unwrap().field("value"),
+        Some(&DataValue::Int(2))
+    );
+
+    // A dimension with no directory is an empty store, and one that never
+    // saved has no generation.
+    let end = SavedDataStore::load_dimension(world.path(), "minecraft:the_end").unwrap();
+    assert!(end.is_empty());
+    assert_eq!(end.generation(), 0);
+    assert!(!world.path().join("DIM1/data").exists());
+
+    // An unsafe dimension id is refused before any path is joined.
+    assert!(SavedDataStore::load_dimension(world.path(), "../escape").is_err());
+    assert!(overworld
+        .save_dimension(world.path(), "minecraft/overworld")
+        .is_err());
+}
+
+#[test]
+fn limits_raise_the_file_budget_without_unbounding_it() {
+    let dir = TestDir::new("limits");
+    // The default budget refuses the document past its cap ...
+    let mut store = SavedDataStore::new();
+    for index in 0..MAX_SAVED_DATA_FILES {
+        store
+            .insert(envelope(&format!("file_{index}"), index as i64))
+            .unwrap();
+    }
+    assert!(matches!(
+        store.insert(envelope("one_too_many", 0)),
+        Err(SavedDataError::TooManyFiles { max, .. }) if max == MAX_SAVED_DATA_FILES
+    ));
+
+    // ... and a raised budget admits it, then refuses at *its* cap.
+    let raised = SavedDataLimits::DEFAULT.with_max_files(MAX_SAVED_DATA_FILES + 2);
+    let mut store = SavedDataStore::with_limits(raised).unwrap();
+    for index in 0..MAX_SAVED_DATA_FILES + 2 {
+        store
+            .insert(envelope(&format!("file_{index}"), index as i64))
+            .unwrap();
+    }
+    assert_eq!(store.len(), MAX_SAVED_DATA_FILES + 2);
+    assert!(matches!(
+        store.insert(envelope("one_too_many", 0)),
+        Err(SavedDataError::TooManyFiles { max, .. }) if max == MAX_SAVED_DATA_FILES + 2
+    ));
+
+    // Lowering a budget below the current contents is refused and leaves the
+    // store exactly as it was.
+    let before = store.clone();
+    assert!(matches!(
+        store.set_limits(SavedDataLimits::DEFAULT.with_max_files(2)),
+        Err(SavedDataError::TooManyFiles { .. })
+    ));
+    assert_eq!(store, before);
+    assert_eq!(store.limits().max_files, MAX_SAVED_DATA_FILES + 2);
+
+    // No budget may pass its absolute ceiling, so "configurable" is never
+    // "unbounded"; the store is not created at all.
+    for invalid in [
+        SavedDataLimits::DEFAULT.with_max_files(0),
+        SavedDataLimits::DEFAULT.with_max_files(MAX_SAVED_DATA_FILES_CEILING + 1),
+        SavedDataLimits::default().with_max_tombstones(0),
+        SavedDataLimits::default().with_max_envelope_bytes(0),
+        // The aggregate budget cannot be smaller than one document.
+        SavedDataLimits::DEFAULT
+            .with_max_envelope_bytes(4096)
+            .with_max_store_bytes(1024),
+        SavedDataLimits::DEFAULT.with_max_store_bytes(usize::MAX),
+    ] {
+        assert!(
+            matches!(
+                SavedDataStore::with_limits(invalid),
+                Err(SavedDataError::InvalidLimits { .. })
+            ),
+            "{invalid:?}"
+        );
+        assert!(invalid.validate().is_err());
+    }
+
+    // A raised budget survives a save/load cycle with the same fail-closed
+    // manifest and tombstones.
+    store.remove("file_0");
+    store.save_to_dir(dir.path()).unwrap();
+    let reloaded = SavedDataStore::load_dir_with_limits(dir.path(), raised).unwrap();
+    assert_eq!(reloaded, store);
+    assert_eq!(reloaded.limits(), raised);
+    assert!(reloaded.is_tombstoned("file_0"));
+    // Loading the same directory under the default budget refuses it, instead
+    // of silently dropping the extra documents.
+    assert!(matches!(
+        SavedDataStore::load_dir(dir.path()),
+        Err(SavedDataError::TooManyFiles { max, .. }) if max == MAX_SAVED_DATA_FILES
+    ));
+}
+
+#[test]
+fn a_tighter_document_budget_still_quarantines_rather_than_dropping_bytes() {
+    let dir = TestDir::new("tight-budget");
+    let mut store = SavedDataStore::new();
+    store
+        .insert(
+            SavedDataEnvelope::new(
+                "big",
+                3955,
+                map([("blob", DataValue::Str("x".repeat(4096)))]),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    store.save_to_dir(dir.path()).unwrap();
+    let original = std::fs::read(dir.path().join("big.dat")).unwrap();
+    let tight = SavedDataLimits::DEFAULT.with_max_envelope_bytes(1024);
+    assert!(tight.validate().is_ok());
+
+    // The strict loader refuses the over-budget document ...
+    assert!(matches!(
+        SavedDataStore::load_dir_with_limits(dir.path(), tight),
+        Err(SavedDataError::PayloadTooLarge { max, .. }) if max == 1024
+    ));
+    // ... and the recovery path preserves its exact bytes instead of deleting
+    // or truncating them.
+    let (recovered, quarantined) =
+        SavedDataStore::load_dir_quarantining_with_limits(dir.path(), tight).unwrap();
+    assert!(recovered.is_empty());
+    assert_eq!(quarantined, vec![dir.path().join("big.dat")]);
+    let preserved = dir.path().join(format!("big.dat{QUARANTINE_SUFFIX}"));
+    assert_eq!(std::fs::read(&preserved).unwrap(), original);
+    assert!(!dir.path().join("big.dat").exists());
+}
+
+#[test]
+fn vanilla_documents_are_gzip_envelopes_carrying_the_current_data_version() {
+    let envelope = SavedDataEnvelope::new(
+        "scoreboard",
+        3955,
+        map([("Objectives", DataValue::List(Vec::new()))]),
+    )
+    .unwrap();
+
+    // The writer emits the real vanilla carriage form: a gzip member whose
+    // root has the `data` compound and one integer `DataVersion`.
+    let bytes = envelope.to_nbt_bytes().unwrap();
+    assert_eq!(&bytes[..2], &GZIP_MAGIC);
+    let parsed = SavedDataEnvelope::from_vanilla_document("scoreboard", &bytes).unwrap();
+    assert_eq!(parsed, envelope);
+    assert!(matches!(
+        parsed.to_root().get("data"),
+        Some(DataValue::Map(_))
+    ));
+
+    // A save-time datafixer can stamp the current target version into the
+    // emitted document without mutating the in-memory envelope.
+    let stamped = envelope.to_nbt_bytes_with_data_version(DV_26_3).unwrap();
+    let parsed = SavedDataEnvelope::from_vanilla_document("scoreboard", &stamped).unwrap();
+    assert_eq!(parsed.data_version(), DV_26_3);
+    assert_eq!(parsed.field("Objectives"), envelope.field("Objectives"));
+    assert_eq!(envelope.data_version(), 3955);
+
+    // Raw NBT is accepted by the tolerant loader but not by the strict
+    // vanilla-shape reader (vanilla opens gzip only).
+    let raw = encode_data_value_to_nbt("", &DataValue::Map(envelope.to_root())).unwrap();
+    assert!(SavedDataEnvelope::from_vanilla_document("scoreboard", &raw).is_err());
+    assert_eq!(
+        SavedDataEnvelope::from_nbt_bytes("scoreboard", &raw).unwrap(),
+        envelope
+    );
+
+    // The envelope keys are required, not merely conventional.
+    let mut without_data = envelope.to_root();
+    without_data.remove("data");
+    let mut without_version = envelope.to_root();
+    without_version.remove("DataVersion");
+    for broken in [without_data, without_version] {
+        let document =
+            gzip_encode_stored(&encode_data_value_to_nbt("", &DataValue::Map(broken)).unwrap());
+        assert!(SavedDataEnvelope::from_vanilla_document("scoreboard", &document).is_err());
+    }
+    // A negative stamp is refused before it can reach the bytes.
+    assert_eq!(
+        envelope.to_nbt_bytes_with_data_version(-1).unwrap_err(),
+        SavedDataError::NegativeDataVersion(-1)
+    );
+}
+
+#[test]
+fn an_oversized_manifest_is_refused_and_quarantined() {
+    let dir = TestDir::new("oversized-manifest");
+    let mut store = SavedDataStore::new();
+    store
+        .insert(
+            SavedDataEnvelope::new("scoreboard", 3955, map([("value", DataValue::Int(1))]))
+                .unwrap(),
+        )
+        .unwrap();
+    store.save_to_dir(dir.path()).unwrap();
+
+    // A hostile (or half-written) manifest past the read cap is refused from
+    // its metadata, before the bytes are allocated.
+    let oversized = vec![0u8; MAX_SAVED_DATA_MANIFEST_BYTES + 1];
+    std::fs::write(dir.manifest(), &oversized).unwrap();
+    let quarantined_manifest = dir
+        .path()
+        .join(format!("{SAVED_DATA_MANIFEST_FILE}{QUARANTINE_SUFFIX}"));
+    assert!(matches!(
+        SavedDataStore::load_dir(dir.path()).unwrap_err(),
+        SavedDataError::MalformedManifest { .. }
+    ));
+
+    // The recovery path preserves it verbatim and keeps loading the documents;
+    // the quarantined manifest supplies no trusted generation.
+    let (mut recovered, quarantined) = SavedDataStore::load_dir_quarantining(dir.path()).unwrap();
+    assert_eq!(quarantined, vec![dir.manifest()]);
+    assert_eq!(recovered.generation(), 0);
+    assert!(recovered.get("scoreboard").is_some());
+    assert_eq!(std::fs::read(&quarantined_manifest).unwrap(), oversized);
+
+    // The next save publishes a fresh generation; the quarantined bytes stay.
+    recovered.save_to_dir(dir.path()).unwrap();
+    assert_eq!(recovered.generation(), 1);
+    assert_eq!(SavedDataStore::load_dir(dir.path()).unwrap(), recovered);
+    assert_eq!(std::fs::read(&quarantined_manifest).unwrap(), oversized);
+}
+
+#[test]
+fn the_default_envelope_budget_is_still_the_vanilla_safe_cap() {
+    // The default limit stays the documented constant, so a world saved before
+    // this change loads with exactly the same budget.
+    assert_eq!(
+        SavedDataLimits::DEFAULT.max_envelope_bytes,
+        MAX_SAVED_DATA_ENVELOPE_BYTES
+    );
+    assert_eq!(SavedDataLimits::DEFAULT.max_files, MAX_SAVED_DATA_FILES);
+    assert!(SavedDataLimits::DEFAULT.validate().is_ok());
+    // The legacy root-save import budget (256 files / 8 MiB per document) is a
+    // named preset, so adopting the store is not also a cap change.
+    assert!(SavedDataLimits::ANVIL_IMPORT_COMPAT.validate().is_ok());
+    assert_eq!(
+        SavedDataLimits::ANVIL_IMPORT_COMPAT.max_envelope_bytes,
+        8 * 1024 * 1024
+    );
+    assert_eq!(SavedDataLimits::ANVIL_IMPORT_COMPAT.max_files, 256);
+    // The raised preset is legal and still bounded.
+    assert!(SavedDataLimits::MODDED.validate().is_ok());
+    const {
+        assert!(SavedDataLimits::MODDED.max_files > SavedDataLimits::DEFAULT.max_files);
+        assert!(SavedDataLimits::MODDED.max_files <= MAX_SAVED_DATA_FILES_CEILING);
+        assert!(
+            SavedDataLimits::MODDED.max_envelope_bytes
+                <= megu_state_store::saved_data::MAX_SAVED_DATA_ENVELOPE_BYTES_CEILING
+        );
     }
 }

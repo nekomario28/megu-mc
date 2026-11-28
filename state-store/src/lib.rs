@@ -94,15 +94,20 @@
 //!   [`namespace_guard::guard_world_load_with_snapshot`] seals and verifies a
 //!   [`world_snapshot::WorldSnapshotStore`] rollback before any placeholder
 //!   mutation is written.
-//! * [`saved_data`] — the universal `data/<name>.dat` `SavedData` store:
-//!   [`saved_data::SavedDataEnvelope`] models `data` + `DataVersion` plus every
-//!   root key [`vanilla_schema::unknown_keys_to_preserve`] reports as
-//!   non-vanilla (a Mod's own envelope metadata included) so auxiliary world
-//!   data loads, validates and round-trips losslessly, and
+//! * [`saved_data`] — the universal per-dimension `data/<name>.dat`
+//!   `SavedData` store: [`saved_data::SavedDataEnvelope`] models `data` +
+//!   `DataVersion` plus every root key
+//!   [`vanilla_schema::unknown_keys_to_preserve`] reports as non-vanilla (a
+//!   Mod's own envelope metadata included) so auxiliary world data loads,
+//!   validates and round-trips losslessly, and
 //!   [`saved_data::SavedDataStore`] holds a whole `data/` directory under
-//!   fail-closed file/key/byte caps with atomic per-file saves. On disk it is
-//!   the real Vanilla format — RFC 1952 gzip-compressed binary NBT (raw binary
-//!   NBT is accepted on load) as written to `<world>/data/*.dat` by
+//!   configurable, ceiling-bounded [`saved_data::SavedDataLimits`] with atomic
+//!   staged saves, a sealed generation manifest and tombstones.
+//!   [`saved_data::saved_data_dir_for_dimension`] resolves vanilla's
+//!   per-`ServerLevel` storage directory (`data/`, `DIM-1/data`, `DIM1/data`,
+//!   `dimensions/<ns>/<path>/data`). On disk it is the real Vanilla format —
+//!   RFC 1952 gzip-compressed binary NBT (raw binary NBT is accepted on load)
+//!   with `data` + `DataVersion`, as written to `<world>/data/*.dat` by
 //!   Vanilla/Mod `SavedData::save`, bridged through this crate's own
 //!   [`anvil_inspect`] NBT codec; the JSON front end is debug/inspection only.
 

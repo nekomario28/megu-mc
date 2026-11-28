@@ -229,8 +229,10 @@ pub const VANILLA_1211_SCHEMA: &[SchemaField] = &[
     field(SchemaScope::LevelDat, "BorderCenterZ", NbtTagKind::Double, true),
     field(SchemaScope::LevelDat, "BorderDamagePerBlock", NbtTagKind::Double, true),
     field(SchemaScope::LevelDat, "BorderSafeZone", NbtTagKind::Double, true),
-    field(SchemaScope::LevelDat, "BorderWarningBlocks", NbtTagKind::Int, true),
-    field(SchemaScope::LevelDat, "BorderWarningTime", NbtTagKind::Int, true),
+    // `WorldBorder.Settings` serializes both warning distances with
+    // `Codec.DOUBLE`; an `Int` row reinterprets eight payload bytes as four.
+    field(SchemaScope::LevelDat, "BorderWarningBlocks", NbtTagKind::Double, true),
+    field(SchemaScope::LevelDat, "BorderWarningTime", NbtTagKind::Double, true),
     field(SchemaScope::LevelDat, "BorderSizeLerpTarget", NbtTagKind::Double, true),
     field(SchemaScope::LevelDat, "BorderSizeLerpTime", NbtTagKind::Long, true),
     // ---- level.dat: boss, dragon and trader state -----------------------
@@ -606,7 +608,16 @@ mod tests {
                 "BorderSizeLerpTime",
                 NbtTagKind::Long,
             ),
-            (SchemaScope::LevelDat, "BorderWarningTime", NbtTagKind::Int),
+            (
+                SchemaScope::LevelDat,
+                "BorderWarningTime",
+                NbtTagKind::Double,
+            ),
+            (
+                SchemaScope::LevelDat,
+                "BorderWarningBlocks",
+                NbtTagKind::Double,
+            ),
             (
                 SchemaScope::LevelDat,
                 "WanderingTraderId",
@@ -662,6 +673,47 @@ mod tests {
             let field =
                 lookup_field(scope, key).unwrap_or_else(|| panic!("{scope:?} is missing {key:?}"));
             assert_eq!(field.tag, tag, "{scope:?}/{key:?} has the wrong tag");
+        }
+    }
+
+    /// Regression: `WorldBorder.Settings` carries `BorderWarningBlocks` and
+    /// `BorderWarningTime` as `Codec.DOUBLE` fields (defaults `5.0` and
+    /// `15.0`). An `Int` row misreads the eight-byte payload as a four-byte
+    /// int, truncating a fractional warning distance and desynchronizing the
+    /// NBT tag stream that follows. `src/anvil_io.rs` already reads and writes
+    /// both as `Double`, so the table has to agree with the serializer the
+    /// rest of the save code uses.
+    #[test]
+    fn world_border_warning_rows_are_doubles() {
+        for key in ["BorderWarningBlocks", "BorderWarningTime"] {
+            let field = lookup_field(SchemaScope::LevelDat, key)
+                .unwrap_or_else(|| panic!("level.dat is missing {key}"));
+            assert_eq!(field.tag, NbtTagKind::Double, "{key}");
+            assert!(field.required, "{key}");
+        }
+        // The rest of the world border is `Double` too, except the lerp clock.
+        for key in [
+            "BorderCenterX",
+            "BorderCenterZ",
+            "BorderSize",
+            "BorderSizeLerpTarget",
+            "BorderSafeZone",
+            "BorderDamagePerBlock",
+            "BorderWarningBlocks",
+            "BorderWarningTime",
+        ] {
+            let field = lookup_field(SchemaScope::LevelDat, key).unwrap();
+            assert_eq!(field.tag, NbtTagKind::Double, "{key}");
+        }
+        assert_eq!(
+            lookup_field(SchemaScope::LevelDat, "BorderSizeLerpTime")
+                .unwrap()
+                .tag,
+            NbtTagKind::Long
+        );
+        // No world-border row may regress to an integer tag.
+        for field in fields_for(SchemaScope::LevelDat).filter(|f| f.key.starts_with("Border")) {
+            assert_ne!(field.tag, NbtTagKind::Int, "{}", field.key);
         }
     }
 

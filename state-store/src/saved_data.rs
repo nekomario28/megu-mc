@@ -23,10 +23,24 @@
 //! [`SavedDataStore`] owns a bounded set of envelopes, one per file, and is
 //! **fail-closed** at every cap: an oversized payload, an oversized store, too
 //! many files, too many keys, an over-deep tree, an unsafe file name, or a
-//! malformed document is an error, never a truncated write. Loading and saving
-//! a `data/` directory is a whole-store operation so a hostile `data/` cannot
-//! smuggle a path outside it (only `[A-Za-z0-9_.-]` names are accepted and the
-//! caller supplies the directory).
+//! malformed document is an error, never a truncated write. The file/byte
+//! budgets are a [`SavedDataLimits`] the caller owns — the conservative
+//! defaults, the raised [`SavedDataLimits::MODDED`] preset, or any value up to
+//! the absolute ceilings — so a heavily modded world can raise them without
+//! losing the fail-closed refusal or the bounded-manifest guarantee. Loading
+//! and saving a `data/` directory is a whole-store operation so a hostile
+//! `data/` cannot smuggle a path outside it (only `[A-Za-z0-9_.-]` names are
+//! accepted and the caller supplies the directory).
+//!
+//! Vanilla creates one `DimensionDataStorage` per `ServerLevel`, so `SavedData`
+//! is **per dimension**: `<world>/data` for the overworld,
+//! `<world>/DIM-1/data` for the nether, `<world>/DIM1/data` for the end, and
+//! `<world>/dimensions/<namespace>/<path>/data` for every other dimension.
+//! [`saved_data_dir_for_dimension`] resolves that directory fail-closed, and
+//! [`SavedDataStore::load_dimension`] / [`SavedDataStore::save_dimension`] bind
+//! a store to it. Each dimension's documents are independent: a tombstone in
+//! the nether's directory never hides the overworld's document of the same
+//! name.
 //!
 //! A `data/` directory is persisted as one *generation*: a save stages every
 //! document, installs each staged file with an atomic rename, and publishes the
@@ -55,7 +69,11 @@
 //! bridge is the crate's own [`crate::anvil_inspect`] codec (`gzip_decompress`,
 //! `decode_nbt_to_data_value`, `encode_data_value_to_nbt`,
 //! `gzip_encode_stored`), so a document written here is readable by Vanilla and
-//! a Vanilla/Mod document is readable here.
+//! a Vanilla/Mod document is readable here. [`SavedDataEnvelope::from_vanilla_document`]
+//! is the strict reader (gzip only, `data` + `DataVersion` required) and
+//! [`SavedDataEnvelope::to_nbt_bytes_with_data_version`] is the writer that
+//! stamps the current target `DataVersion` into the emitted bytes, which is the
+//! shape a cross-loader handoff or a save-time datafixer needs.
 //!
 //! The JSON front end ([`SavedDataEnvelope::from_json_text`] /
 //! [`SavedDataEnvelope::to_json_text`]) is **internal debug/inspection only** —
@@ -75,15 +93,18 @@ use megu_core::hash::crc32_ieee;
 
 use crate::anvil_inspect::{
     decode_nbt_to_data_value, encode_data_value_to_nbt, gzip_decompress, gzip_encode_stored,
+    NBT_SIZE_CAP,
 };
 use crate::datafix::DataValue;
 use crate::migrate::{parse_data_json, to_data_json, write_file_atomic};
 use crate::vanilla_schema::{unknown_keys_to_preserve, SchemaScope};
 
-/// Most `data/*.dat` documents one [`SavedDataStore`] may hold.
+/// Most `data/*.dat` documents one [`SavedDataStore`] may hold under the
+/// default [`SavedDataLimits`].
 pub const MAX_SAVED_DATA_FILES: usize = 256;
-/// Most deletion tombstones one store may record. Tombstones outlive the files
-/// they name, so this is a separate budget from [`MAX_SAVED_DATA_FILES`].
+/// Most deletion tombstones one store may record under the default
+/// [`SavedDataLimits`]. Tombstones outlive the files they name, so this is a
+/// separate budget from [`MAX_SAVED_DATA_FILES`].
 pub const MAX_SAVED_DATA_TOMBSTONES: usize = 1024;
 /// Longest accepted file stem (`map_123456789` is 13 bytes).
 pub const MAX_SAVED_DATA_NAME_BYTES: usize = 96;
@@ -91,12 +112,30 @@ pub const MAX_SAVED_DATA_NAME_BYTES: usize = 96;
 /// carry.
 pub const MAX_SAVED_DATA_KEYS: usize = 4096;
 /// Largest single envelope, measured by the deterministic
-/// [`SavedDataEnvelope::envelope_bytes`] estimate.
+/// [`SavedDataEnvelope::envelope_bytes`] estimate, under the default
+/// [`SavedDataLimits`].
 pub const MAX_SAVED_DATA_ENVELOPE_BYTES: usize = 16 * 1024 * 1024;
-/// Largest aggregate of every envelope in one store.
+/// Largest aggregate of every envelope in one store under the default
+/// [`SavedDataLimits`].
 pub const MAX_SAVED_DATA_STORE_BYTES: usize = 64 * 1024 * 1024;
 /// Deepest nested `DataValue` tree one envelope may carry.
 pub const MAX_SAVED_DATA_DEPTH: usize = 32;
+
+// Absolute ceilings on a configured [`SavedDataLimits`]. A store may raise its
+// budgets for a heavily modded world, but never past these bounds: the caps
+// themselves must stay bounded, or a hostile `data/` could turn "configurable"
+// into an unbounded allocation. Every ceiling is enforced at load *and* save.
+/// Most files a configured store may ever accept.
+pub const MAX_SAVED_DATA_FILES_CEILING: usize = 16_384;
+/// Most tombstones a configured store may ever accept. Together with
+/// [`MAX_SAVED_DATA_NAME_BYTES`] this bounds the manifest to
+/// [`MAX_SAVED_DATA_MANIFEST_BYTES`].
+pub const MAX_SAVED_DATA_TOMBSTONES_CEILING: usize = 16_384;
+/// Hard ceiling on one envelope's estimated size: the NBT decoder's own
+/// [`NBT_SIZE_CAP`], so a document that passes this can still be decoded.
+pub const MAX_SAVED_DATA_ENVELOPE_BYTES_CEILING: usize = NBT_SIZE_CAP;
+/// Hard ceiling on a configured aggregate store budget (1 GiB).
+pub const MAX_SAVED_DATA_STORE_BYTES_CEILING: usize = 1024 * 1024 * 1024;
 /// First two bytes of an RFC 1952 gzip member; a `.dat` file starting with
 /// them is inflated before its NBT is decoded, everything else is raw NBT.
 pub const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
@@ -116,9 +155,11 @@ pub const SAVED_DATA_MANIFEST_MAGIC: [u8; 4] = *b"MSD1";
 /// The only manifest schema this implementation reads and writes.
 pub const SAVED_DATA_MANIFEST_SCHEMA: u16 = 1;
 /// Largest accepted manifest document. It holds at most
-/// [`MAX_SAVED_DATA_TOMBSTONES`] tombstones of [`MAX_SAVED_DATA_NAME_BYTES`]
-/// each.
-pub const MAX_SAVED_DATA_MANIFEST_BYTES: usize = 256 * 1024;
+/// [`MAX_SAVED_DATA_TOMBSTONES_CEILING`] tombstones of
+/// [`MAX_SAVED_DATA_NAME_BYTES`] each (`16384 * 98 + 22` bytes), so a store
+/// that raises its tombstone budget to the ceiling still has a bounded,
+/// CRC32-sealed manifest.
+pub const MAX_SAVED_DATA_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
 /// Suffix appended to a document or manifest this crate refuses, so the
 /// refused bytes stay on disk for recovery instead of being overwritten.
 pub const QUARANTINE_SUFFIX: &str = ".corrupt";
@@ -155,14 +196,24 @@ pub enum SavedDataError {
     DataVersionOutOfRange(i64),
     /// More keys than [`MAX_SAVED_DATA_KEYS`].
     TooManyKeys { keys: usize, max: usize },
-    /// One envelope above [`MAX_SAVED_DATA_ENVELOPE_BYTES`].
+    /// One envelope above the store's configured envelope budget, or above the
+    /// absolute [`MAX_SAVED_DATA_ENVELOPE_BYTES_CEILING`].
     PayloadTooLarge { bytes: usize, max: usize },
-    /// The store's total above [`MAX_SAVED_DATA_STORE_BYTES`].
+    /// The store's total above the store's configured `max_store_bytes`.
     StoreTooLarge { bytes: usize, max: usize },
-    /// More files than [`MAX_SAVED_DATA_FILES`].
+    /// More files than the store's configured `max_files`.
     TooManyFiles { files: usize, max: usize },
     /// A `DataValue` tree deeper than [`MAX_SAVED_DATA_DEPTH`].
     TooDeep { max: usize },
+    /// A dimension id that cannot name a directory inside a vanilla world.
+    InvalidDimension(String),
+    /// A [`SavedDataLimits`] value outside its permitted range.
+    InvalidLimits {
+        field: &'static str,
+        value: usize,
+        min: usize,
+        max: usize,
+    },
     /// The caller tried to write a reserved envelope key through
     /// [`SavedDataEnvelope::put_field`].
     ReservedKey(String),
@@ -178,7 +229,7 @@ pub enum SavedDataError {
     /// unsupported schema, truncated body, trailing bytes, unsorted or unsafe
     /// tombstone names, or a CRC32 mismatch.
     MalformedManifest { path: PathBuf, message: String },
-    /// More deletion tombstones than [`MAX_SAVED_DATA_TOMBSTONES`].
+    /// More deletion tombstones than the store's configured `max_tombstones`.
     TooManyTombstones { count: usize, max: usize },
     /// The envelope tree cannot be written as binary NBT: a `Null` value, a
     /// heterogeneous list, or a document past the NBT size cap.
@@ -228,6 +279,19 @@ impl fmt::Display for SavedDataError {
             Self::TooDeep { max } => {
                 write!(f, "SavedData value tree is deeper than {max} levels")
             }
+            Self::InvalidDimension(id) => write!(
+                f,
+                "{id:?} is not a dimension id that names a vanilla world directory"
+            ),
+            Self::InvalidLimits {
+                field,
+                value,
+                min,
+                max,
+            } => write!(
+                f,
+                "SavedData limit `{field}` is {value}, outside the permitted {min}..={max}"
+            ),
             Self::ReservedKey(key) => {
                 write!(f, "SavedData `{key}` is a reserved envelope key")
             }
@@ -262,6 +326,214 @@ impl fmt::Display for SavedDataError {
 }
 
 impl Error for SavedDataError {}
+
+/// Count and size budgets one [`SavedDataStore`] enforces.
+///
+/// The defaults are the crate's conservative, vanilla-safe budgets —
+/// [`MAX_SAVED_DATA_FILES`] documents, [`MAX_SAVED_DATA_ENVELOPE_BYTES`] per
+/// document, [`MAX_SAVED_DATA_STORE_BYTES`] in aggregate — and
+/// [`SavedDataLimits::MODDED`] is a ready-made raised preset for a world with
+/// many mods. Every value is bounded by an absolute ceiling
+/// ([`MAX_SAVED_DATA_FILES_CEILING`], [`MAX_SAVED_DATA_TOMBSTONES_CEILING`],
+/// [`MAX_SAVED_DATA_ENVELOPE_BYTES_CEILING`],
+/// [`MAX_SAVED_DATA_STORE_BYTES_CEILING`]), so raising a budget never removes
+/// the bound: a document or store over the configured cap is still an error,
+/// never a truncated write, and the CRC32-sealed generation manifest and
+/// quarantine path are unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SavedDataLimits {
+    /// Most documents this store may hold.
+    pub max_files: usize,
+    /// Most deletion tombstones this store may record.
+    pub max_tombstones: usize,
+    /// Largest single envelope, by [`SavedDataEnvelope::envelope_bytes`]. The
+    /// same value bounds one document on disk and its inflated NBT.
+    pub max_envelope_bytes: usize,
+    /// Largest aggregate of every envelope this store may hold.
+    pub max_store_bytes: usize,
+}
+
+impl Default for SavedDataLimits {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl SavedDataLimits {
+    /// The crate defaults: the budgets a vanilla world needs, with room for
+    /// auxiliary documents.
+    pub const DEFAULT: Self = Self {
+        max_files: MAX_SAVED_DATA_FILES,
+        max_tombstones: MAX_SAVED_DATA_TOMBSTONES,
+        max_envelope_bytes: MAX_SAVED_DATA_ENVELOPE_BYTES,
+        max_store_bytes: MAX_SAVED_DATA_STORE_BYTES,
+    };
+
+    /// A raised preset for a heavily modded world: 4096 documents and
+    /// tombstones, an envelope budget at the NBT decoder ceiling and a 512 MiB
+    /// store. Still bounded by the absolute ceilings below.
+    pub const MODDED: Self = Self {
+        max_files: 4096,
+        max_tombstones: 4096,
+        max_envelope_bytes: MAX_SAVED_DATA_ENVELOPE_BYTES_CEILING,
+        max_store_bytes: 512 * 1024 * 1024,
+    };
+
+    /// [`SavedDataLimits::MODDED`].
+    pub const fn modded() -> Self {
+        Self::MODDED
+    }
+
+    /// The budgets the legacy root-save `data/` import enforced: 256 documents
+    /// and an 8 MiB per-document read/inflate cap. Kept as a named preset so
+    /// `src/anvil_io.rs` can adopt [`SavedDataLimits`] without changing its
+    /// current limits first; [`SavedDataLimits::MODDED`] is the raised budget a
+    /// heavily modded world should pass instead.
+    pub const ANVIL_IMPORT_COMPAT: Self = Self {
+        max_files: 256,
+        max_tombstones: MAX_SAVED_DATA_TOMBSTONES,
+        max_envelope_bytes: 8 * 1024 * 1024,
+        max_store_bytes: MAX_SAVED_DATA_STORE_BYTES,
+    };
+
+    /// Raise the document-count budget. Validated by
+    /// [`SavedDataLimits::validate`] when the limits are installed.
+    pub const fn with_max_files(mut self, max_files: usize) -> Self {
+        self.max_files = max_files;
+        self
+    }
+
+    /// Raise the tombstone budget.
+    pub const fn with_max_tombstones(mut self, max_tombstones: usize) -> Self {
+        self.max_tombstones = max_tombstones;
+        self
+    }
+
+    /// Raise the per-document budget.
+    pub const fn with_max_envelope_bytes(mut self, max_envelope_bytes: usize) -> Self {
+        self.max_envelope_bytes = max_envelope_bytes;
+        self
+    }
+
+    /// Raise the aggregate store budget.
+    pub const fn with_max_store_bytes(mut self, max_store_bytes: usize) -> Self {
+        self.max_store_bytes = max_store_bytes;
+        self
+    }
+
+    /// Reject a limit that is zero, unordered or past its absolute ceiling.
+    ///
+    /// Fail-closed: a nonsensical budget is refused instead of silently
+    /// clamped, so a caller cannot believe it raised a cap that never took
+    /// effect.
+    pub fn validate(&self) -> Result<(), SavedDataError> {
+        if self.max_files == 0 || self.max_files > MAX_SAVED_DATA_FILES_CEILING {
+            return Err(SavedDataError::InvalidLimits {
+                field: "max_files",
+                value: self.max_files,
+                min: 1,
+                max: MAX_SAVED_DATA_FILES_CEILING,
+            });
+        }
+        if self.max_tombstones == 0 || self.max_tombstones > MAX_SAVED_DATA_TOMBSTONES_CEILING {
+            return Err(SavedDataError::InvalidLimits {
+                field: "max_tombstones",
+                value: self.max_tombstones,
+                min: 1,
+                max: MAX_SAVED_DATA_TOMBSTONES_CEILING,
+            });
+        }
+        if self.max_envelope_bytes == 0
+            || self.max_envelope_bytes > MAX_SAVED_DATA_ENVELOPE_BYTES_CEILING
+        {
+            return Err(SavedDataError::InvalidLimits {
+                field: "max_envelope_bytes",
+                value: self.max_envelope_bytes,
+                min: 1,
+                max: MAX_SAVED_DATA_ENVELOPE_BYTES_CEILING,
+            });
+        }
+        if self.max_store_bytes == 0 || self.max_store_bytes > MAX_SAVED_DATA_STORE_BYTES_CEILING {
+            return Err(SavedDataError::InvalidLimits {
+                field: "max_store_bytes",
+                value: self.max_store_bytes,
+                min: 1,
+                max: MAX_SAVED_DATA_STORE_BYTES_CEILING,
+            });
+        }
+        // One document must always fit the aggregate budget, or the two caps
+        // contradict each other and no save could ever succeed.
+        if self.max_store_bytes < self.max_envelope_bytes {
+            return Err(SavedDataError::InvalidLimits {
+                field: "max_store_bytes",
+                value: self.max_store_bytes,
+                min: self.max_envelope_bytes,
+                max: MAX_SAVED_DATA_STORE_BYTES_CEILING,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// `true` for a segment vanilla accepts as a `dimensions/` namespace or path
+/// segment: the lowercase ResourceLocation character set, never empty, never
+/// `.`/`..`.
+fn valid_dimension_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && segment.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.')
+        })
+}
+
+/// The world-relative directory vanilla keeps one dimension's files in,
+/// mirroring `LevelStorageSource.LevelStorage#getDimensionPath`: the overworld
+/// is the world root, the nether `DIM-1`, the end `DIM1`, and every other
+/// dimension `dimensions/<namespace>/<path>`.
+///
+/// Fail-closed: an id without a `namespace:path` split, an empty segment, a
+/// segment outside the lowercase ResourceLocation set, or `.`/`..` is refused
+/// instead of being spliced into a path, so a crafted dimension id can never
+/// steer a save outside the world directory.
+pub fn dimension_storage_root(dimension: &str) -> Result<PathBuf, SavedDataError> {
+    match dimension {
+        "minecraft:overworld" => Ok(PathBuf::new()),
+        "minecraft:the_nether" => Ok(PathBuf::from("DIM-1")),
+        "minecraft:the_end" => Ok(PathBuf::from("DIM1")),
+        _ => {
+            let (namespace, path) = dimension
+                .split_once(':')
+                .ok_or_else(|| SavedDataError::InvalidDimension(dimension.to_owned()))?;
+            if !valid_dimension_segment(namespace) || path.is_empty() {
+                return Err(SavedDataError::InvalidDimension(dimension.to_owned()));
+            }
+            let mut root = PathBuf::from("dimensions");
+            root.push(namespace);
+            for segment in path.split('/') {
+                if !valid_dimension_segment(segment) {
+                    return Err(SavedDataError::InvalidDimension(dimension.to_owned()));
+                }
+                root.push(segment);
+            }
+            Ok(root)
+        }
+    }
+}
+
+/// The `data/` directory that holds one dimension's `SavedData` documents:
+/// `<world>/data` for the overworld, `<world>/DIM-1/data` for the nether,
+/// `<world>/DIM1/data` for the end, and
+/// `<world>/dimensions/<namespace>/<path>/data` for any other dimension — the
+/// `DimensionDataStorage` directory vanilla creates per `ServerLevel`.
+pub fn saved_data_dir_for_dimension(
+    world_root: &Path,
+    dimension: &str,
+) -> Result<PathBuf, SavedDataError> {
+    Ok(world_root
+        .join(dimension_storage_root(dimension)?)
+        .join("data"))
+}
 
 /// `true` when `name` is a safe `data/<name>.dat` stem.
 fn valid_file_stem(name: &str) -> bool {
@@ -387,9 +659,9 @@ impl SavedDataManifest {
         }
         let count = usize::try_from(manifest_u32(&mut rest)?)
             .map_err(|_| "tombstone count is out of range".to_owned())?;
-        if count > MAX_SAVED_DATA_TOMBSTONES {
+        if count > MAX_SAVED_DATA_TOMBSTONES_CEILING {
             return Err(format!(
-                "tombstone count {count} exceeds the {MAX_SAVED_DATA_TOMBSTONES} cap"
+                "tombstone count {count} exceeds the {MAX_SAVED_DATA_TOMBSTONES_CEILING} cap"
             ));
         }
         let mut tombstones: BTreeSet<String> = BTreeSet::new();
@@ -634,10 +906,11 @@ impl SavedDataEnvelope {
     ///
     /// Accepts both carriage forms Vanilla and Mods produce: an RFC 1952 gzip
     /// member ([`GZIP_MAGIC`]) wrapping binary NBT, and raw uncompressed binary
-    /// NBT. Inflation is capped at [`MAX_SAVED_DATA_ENVELOPE_BYTES`] and the
-    /// NBT decode goes through the crate's bounded
+    /// NBT. Inflation is capped at
+    /// [`MAX_SAVED_DATA_ENVELOPE_BYTES_CEILING`] and the NBT decode goes
+    /// through the crate's bounded
     /// [`crate::anvil_inspect::decode_nbt_to_data_value`] bridge, so a hostile
-    /// document cannot allocate past the envelope cap. The root compound is
+    /// document cannot allocate past the envelope ceiling. The root compound is
     /// then classified by [`SavedDataEnvelope::from_root`]: `data` and
     /// `DataVersion` supply the envelope, every unknown top-level key is
     /// preserved verbatim.
@@ -646,12 +919,28 @@ impl SavedDataEnvelope {
     /// not semantic here — a named root compound is accepted and ignored.
     /// Anything that is not a compound root, or that fails NBT validation,
     /// fails closed.
+    ///
+    /// [`SavedDataStore`]'s loader uses the store's *configured* envelope budget
+    /// instead ([`SavedDataLimits::max_envelope_bytes`]), which may be tighter
+    /// than the ceiling; [`SavedDataEnvelope::from_vanilla_document`] is the
+    /// strict vanilla-only form.
     pub fn from_nbt_bytes(name: impl Into<String>, bytes: &[u8]) -> Result<Self, SavedDataError> {
+        Self::from_nbt_bytes_bounded(name, bytes, MAX_SAVED_DATA_ENVELOPE_BYTES_CEILING)
+    }
+
+    /// [`SavedDataEnvelope::from_nbt_bytes`] under an explicit per-document
+    /// byte budget, which bounds both the file/`inflate` input and the decoded
+    /// NBT tree. Never used to truncate: an over-budget document is an error.
+    fn from_nbt_bytes_bounded(
+        name: impl Into<String>,
+        bytes: &[u8],
+        max_document_bytes: usize,
+    ) -> Result<Self, SavedDataError> {
         let name = name.into();
         let path = PathBuf::from(format!("data/{name}.dat"));
         let inflated;
         let document: &[u8] = if bytes.starts_with(&GZIP_MAGIC) {
-            inflated = gzip_decompress(bytes, MAX_SAVED_DATA_ENVELOPE_BYTES).map_err(|error| {
+            inflated = gzip_decompress(bytes, max_document_bytes).map_err(|error| {
                 SavedDataError::MalformedDocument {
                     path: path.clone(),
                     message: error.to_string(),
@@ -661,10 +950,10 @@ impl SavedDataEnvelope {
         } else {
             bytes
         };
-        if document.len() > MAX_SAVED_DATA_ENVELOPE_BYTES {
+        if document.len() > max_document_bytes {
             return Err(SavedDataError::PayloadTooLarge {
                 bytes: document.len(),
-                max: MAX_SAVED_DATA_ENVELOPE_BYTES,
+                max: max_document_bytes,
             });
         }
         let (_, root) = decode_nbt_to_data_value(document).map_err(|error| {
@@ -677,6 +966,30 @@ impl SavedDataEnvelope {
             return Err(SavedDataError::NotAnObject);
         };
         Self::from_root(name, root)
+    }
+
+    /// Parse one document exactly as vanilla's `DimensionDataStorage` does: an
+    /// RFC 1952 gzip member (never raw NBT) whose root compound carries the
+    /// subclass `data` compound plus an integer `DataVersion`.
+    ///
+    /// [`SavedDataEnvelope::from_nbt_bytes`] is the tolerant loader — it also
+    /// accepts raw binary NBT, which some mods write — while this is the strict
+    /// drop-in form a vanilla-compat import path should use. Fail-closed on a
+    /// raw document, a missing or wrongly typed `data`/`DataVersion`, a
+    /// negative or out-of-range version, or a document past the envelope
+    /// ceiling; callers that hold a tighter budget use a store instead.
+    pub fn from_vanilla_document(
+        name: impl Into<String>,
+        bytes: &[u8],
+    ) -> Result<Self, SavedDataError> {
+        let name = name.into();
+        if !bytes.starts_with(&GZIP_MAGIC) {
+            return Err(SavedDataError::MalformedDocument {
+                path: PathBuf::from(format!("data/{name}.dat")),
+                message: "vanilla SavedData documents are gzip-compressed NBT".to_owned(),
+            });
+        }
+        Self::from_nbt_bytes_bounded(name, bytes, MAX_SAVED_DATA_ENVELOPE_BYTES_CEILING)
     }
 
     /// File stem (`scoreboard`, `map_12`, `mymod_custom`).
@@ -754,7 +1067,8 @@ impl SavedDataEnvelope {
 
     /// Deterministic serialized-size estimate charged against the caps.
     pub fn envelope_bytes(&self) -> usize {
-        self.measure().unwrap_or(MAX_SAVED_DATA_ENVELOPE_BYTES)
+        self.measure()
+            .unwrap_or(MAX_SAVED_DATA_ENVELOPE_BYTES_CEILING)
     }
 
     /// Fallible form of [`SavedDataEnvelope::envelope_bytes`]: an over-deep or
@@ -800,10 +1114,10 @@ impl SavedDataEnvelope {
         // Depth is checked while measuring, so a pathological tree fails as
         // `TooDeep` instead of a byte-cap trip that hid the real problem.
         let bytes = self.measure()?;
-        if bytes > MAX_SAVED_DATA_ENVELOPE_BYTES {
+        if bytes > MAX_SAVED_DATA_ENVELOPE_BYTES_CEILING {
             return Err(SavedDataError::PayloadTooLarge {
                 bytes,
-                max: MAX_SAVED_DATA_ENVELOPE_BYTES,
+                max: MAX_SAVED_DATA_ENVELOPE_BYTES_CEILING,
             });
         }
         Ok(())
@@ -837,12 +1151,37 @@ impl SavedDataEnvelope {
     /// express — `Null` anywhere, a heterogeneous list, or a document past the
     /// NBT size cap.
     pub fn to_nbt_bytes(&self) -> Result<Vec<u8>, SavedDataError> {
+        self.to_nbt_bytes_with_data_version(self.data_version)
+    }
+
+    /// Serialize the envelope as a real `data/<name>.dat` document while
+    /// stamping `data_version` into the emitted bytes, leaving `self`
+    /// untouched. This is the writer seam for "save at the current target
+    /// `DataVersion`": the document is always gzip (RFC 1952, stored deflate
+    /// blocks) binary NBT carrying the `data` compound plus exactly one
+    /// `DataVersion` integer and every preserved root key, which is the shape
+    /// vanilla's `GZIPInputStream`/`NbtIo` pair reads.
+    ///
+    /// Fails closed on a negative version or a tree binary NBT cannot express,
+    /// exactly like [`SavedDataEnvelope::to_nbt_bytes`].
+    pub fn to_nbt_bytes_with_data_version(
+        &self,
+        data_version: i32,
+    ) -> Result<Vec<u8>, SavedDataError> {
         self.validate()?;
-        let root = DataValue::Map(self.to_root());
-        let nbt =
-            encode_data_value_to_nbt("", &root).map_err(|error| SavedDataError::NbtEncode {
+        if data_version < 0 {
+            return Err(SavedDataError::NegativeDataVersion(data_version));
+        }
+        let mut root = self.to_root();
+        root.insert(
+            SAVED_DATA_VERSION_KEY.to_owned(),
+            DataValue::Int(i64::from(data_version)),
+        );
+        let nbt = encode_data_value_to_nbt("", &DataValue::Map(root)).map_err(|error| {
+            SavedDataError::NbtEncode {
                 message: error.to_string(),
-            })?;
+            }
+        })?;
         Ok(gzip_encode_stored(&nbt))
     }
 
@@ -857,7 +1196,11 @@ impl SavedDataEnvelope {
 
 /// One instance-owned set of `data/*.dat` envelopes, capped globally, plus the
 /// durable generation and deletion tombstones of the directory it publishes to.
-#[derive(Clone, Debug, Default, PartialEq)]
+///
+/// Caps come from [`SavedDataLimits`]: the conservative [`SavedDataLimits::DEFAULT`]
+/// unless the store was built with [`SavedDataStore::with_limits`] (or reconfigured
+/// through [`SavedDataStore::set_limits`]). A cap always refuses, never truncates.
+#[derive(Clone, Debug, PartialEq)]
 pub struct SavedDataStore {
     files: BTreeMap<String, SavedDataEnvelope>,
     /// File stems deleted from this store. Monotonic: a tombstone only leaves
@@ -867,12 +1210,50 @@ pub struct SavedDataStore {
     deleted: BTreeSet<String>,
     /// Last generation this store published or loaded, `0` before either.
     generation: u64,
+    /// Count/size budgets this store enforces.
+    limits: SavedDataLimits,
+}
+
+impl Default for SavedDataStore {
+    fn default() -> Self {
+        Self {
+            files: BTreeMap::new(),
+            deleted: BTreeSet::new(),
+            generation: 0,
+            limits: SavedDataLimits::DEFAULT,
+        }
+    }
 }
 
 impl SavedDataStore {
-    /// Empty store.
+    /// Empty store with the default limits.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Empty store with explicit limits. A nonsensical or over-ceiling budget
+    /// is refused by [`SavedDataLimits::validate`].
+    pub fn with_limits(limits: SavedDataLimits) -> Result<Self, SavedDataError> {
+        limits.validate()?;
+        Ok(Self {
+            limits,
+            ..Self::default()
+        })
+    }
+
+    /// The budgets this store enforces.
+    pub fn limits(&self) -> SavedDataLimits {
+        self.limits
+    }
+
+    /// Install new limits after re-checking everything the store already holds
+    /// against them, so a lowered budget can never silently orphan a document
+    /// (its bytes or its tombstone). On error the store is unchanged.
+    pub fn set_limits(&mut self, limits: SavedDataLimits) -> Result<(), SavedDataError> {
+        limits.validate()?;
+        self.validate_with(&limits)?;
+        self.limits = limits;
+        Ok(())
     }
 
     /// Generation this store last published or loaded; `0` for a store that
@@ -907,11 +1288,17 @@ impl SavedDataStore {
         envelope.validate()?;
         let name = envelope.name().to_owned();
         let bytes = envelope.envelope_bytes();
+        if bytes > self.limits.max_envelope_bytes {
+            return Err(SavedDataError::PayloadTooLarge {
+                bytes,
+                max: self.limits.max_envelope_bytes,
+            });
+        }
         let replacing = self.files.contains_key(&name);
-        if !replacing && self.files.len() >= MAX_SAVED_DATA_FILES {
+        if !replacing && self.files.len() >= self.limits.max_files {
             return Err(SavedDataError::TooManyFiles {
                 files: self.files.len() + 1,
-                max: MAX_SAVED_DATA_FILES,
+                max: self.limits.max_files,
             });
         }
         let previous_bytes = self
@@ -919,10 +1306,10 @@ impl SavedDataStore {
             .get(&name)
             .map_or(0, SavedDataEnvelope::envelope_bytes);
         let total = self.total_bytes() - previous_bytes + bytes;
-        if total > MAX_SAVED_DATA_STORE_BYTES {
+        if total > self.limits.max_store_bytes {
             return Err(SavedDataError::StoreTooLarge {
                 bytes: total,
-                max: MAX_SAVED_DATA_STORE_BYTES,
+                max: self.limits.max_store_bytes,
             });
         }
         self.files.insert(name.clone(), envelope);
@@ -975,8 +1362,8 @@ impl SavedDataStore {
     }
 
     /// Aggregate [`SavedDataEnvelope::envelope_bytes`] across the store.
-    /// Recomputed on demand (at most [`MAX_SAVED_DATA_FILES`] envelopes), so a
-    /// `get_mut` edit can never leave stale accounting behind.
+    /// Recomputed on demand (at most `max_files` envelopes), so a `get_mut`
+    /// edit can never leave stale accounting behind.
     pub fn total_bytes(&self) -> usize {
         self.files
             .values()
@@ -984,29 +1371,49 @@ impl SavedDataStore {
             .sum()
     }
 
-    /// Re-check every envelope and the aggregate byte total; fail-closed.
+    /// Re-check every envelope, the aggregate byte total and the tombstone
+    /// count against this store's [`SavedDataLimits`]; fail-closed.
     pub fn validate(&self) -> Result<(), SavedDataError> {
+        self.validate_with(&self.limits)
+    }
+
+    /// [`SavedDataStore::validate`] against explicit limits, used by
+    /// [`SavedDataStore::set_limits`] before the new budgets are installed.
+    fn validate_with(&self, limits: &SavedDataLimits) -> Result<(), SavedDataError> {
+        if self.files.len() > limits.max_files {
+            return Err(SavedDataError::TooManyFiles {
+                files: self.files.len(),
+                max: limits.max_files,
+            });
+        }
         let mut total = 0usize;
         for (name, envelope) in &self.files {
             if envelope.name() != name {
                 return Err(SavedDataError::InvalidName(name.clone()));
             }
             envelope.validate()?;
-            total += envelope.envelope_bytes();
+            let bytes = envelope.envelope_bytes();
+            if bytes > limits.max_envelope_bytes {
+                return Err(SavedDataError::PayloadTooLarge {
+                    bytes,
+                    max: limits.max_envelope_bytes,
+                });
+            }
+            total += bytes;
         }
         for name in &self.deleted {
             validate_file_stem(name)?;
         }
-        if self.deleted.len() > MAX_SAVED_DATA_TOMBSTONES {
+        if self.deleted.len() > limits.max_tombstones {
             return Err(SavedDataError::TooManyTombstones {
                 count: self.deleted.len(),
-                max: MAX_SAVED_DATA_TOMBSTONES,
+                max: limits.max_tombstones,
             });
         }
-        if total > MAX_SAVED_DATA_STORE_BYTES {
+        if total > limits.max_store_bytes {
             return Err(SavedDataError::StoreTooLarge {
                 bytes: total,
-                max: MAX_SAVED_DATA_STORE_BYTES,
+                max: limits.max_store_bytes,
             });
         }
         Ok(())
@@ -1030,7 +1437,17 @@ impl SavedDataStore {
     /// empty store, and a directory without a manifest — a vanilla or
     /// pre-manifest world — loads exactly as before.
     pub fn load_dir(dir: &Path) -> Result<Self, SavedDataError> {
-        Self::load_dir_inner(dir, false).map(|(store, _)| store)
+        Self::load_dir_with_limits(dir, SavedDataLimits::DEFAULT)
+    }
+
+    /// [`SavedDataStore::load_dir`] under explicit limits; the loaded store
+    /// keeps them, so an over-budget directory can be refused at load time
+    /// rather than only on a later save.
+    pub fn load_dir_with_limits(
+        dir: &Path,
+        limits: SavedDataLimits,
+    ) -> Result<Self, SavedDataError> {
+        Self::load_dir_inner(dir, false, limits).map(|(store, _)| store)
     }
 
     /// Recovery variant of [`SavedDataStore::load_dir`] for an operator holding
@@ -1044,18 +1461,56 @@ impl SavedDataStore {
     /// document — so a later [`SavedDataStore::save_to_dir`] cannot bury
     /// recoverable bytes.
     pub fn load_dir_quarantining(dir: &Path) -> Result<(Self, Vec<PathBuf>), SavedDataError> {
-        Self::load_dir_inner(dir, true)
+        Self::load_dir_inner(dir, true, SavedDataLimits::DEFAULT)
+    }
+
+    /// [`SavedDataStore::load_dir_quarantining`] under explicit limits.
+    pub fn load_dir_quarantining_with_limits(
+        dir: &Path,
+        limits: SavedDataLimits,
+    ) -> Result<(Self, Vec<PathBuf>), SavedDataError> {
+        Self::load_dir_inner(dir, true, limits)
+    }
+
+    /// Load the `data/` directory of one dimension inside a vanilla world, per
+    /// [`saved_data_dir_for_dimension`]. A dimension id that cannot name a
+    /// directory is refused; a missing directory is an empty store.
+    pub fn load_dimension(world_root: &Path, dimension: &str) -> Result<Self, SavedDataError> {
+        Self::load_dir(&saved_data_dir_for_dimension(world_root, dimension)?)
+    }
+
+    /// [`SavedDataStore::load_dimension`] under explicit limits.
+    pub fn load_dimension_with_limits(
+        world_root: &Path,
+        dimension: &str,
+        limits: SavedDataLimits,
+    ) -> Result<Self, SavedDataError> {
+        Self::load_dir_with_limits(
+            &saved_data_dir_for_dimension(world_root, dimension)?,
+            limits,
+        )
+    }
+
+    /// Publish this store to one dimension's `data/` directory inside a vanilla
+    /// world, per [`saved_data_dir_for_dimension`].
+    pub fn save_dimension(
+        &mut self,
+        world_root: &Path,
+        dimension: &str,
+    ) -> Result<(), SavedDataError> {
+        self.save_to_dir(&saved_data_dir_for_dimension(world_root, dimension)?)
     }
 
     fn load_dir_inner(
         dir: &Path,
         quarantining: bool,
+        limits: SavedDataLimits,
     ) -> Result<(Self, Vec<PathBuf>), SavedDataError> {
-        let mut store = Self::new();
+        let mut store = Self::with_limits(limits)?;
         let mut quarantined = Vec::new();
         let manifest_path = dir.join(SAVED_DATA_MANIFEST_FILE);
-        match std::fs::read(&manifest_path) {
-            Ok(bytes) => match SavedDataManifest::decode(&bytes) {
+        match read_manifest_bytes(&manifest_path) {
+            Ok(Some(bytes)) => match SavedDataManifest::decode(&bytes) {
                 Ok(manifest) => {
                     store.generation = manifest.generation;
                     store.deleted = manifest.tombstones;
@@ -1071,12 +1526,24 @@ impl SavedDataStore {
                     })
                 }
             },
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Ok(None) => {}
+            // A manifest that cannot be read safely is exactly as untrustworthy
+            // as a corrupt one: preserve it rather than letting every later
+            // save fail, or refuse the load under the strict path.
+            Err(error @ SavedDataError::Io { .. }) => return Err(error),
             Err(error) => {
-                return Err(SavedDataError::Io {
-                    path: manifest_path,
-                    message: error.to_string(),
-                })
+                if quarantining {
+                    quarantine_file(&manifest_path)?;
+                    quarantined.push(manifest_path.clone());
+                } else {
+                    return Err(match error {
+                        error @ SavedDataError::MalformedManifest { .. } => error,
+                        other => SavedDataError::MalformedManifest {
+                            path: manifest_path,
+                            message: other.to_string(),
+                        },
+                    });
+                }
             }
         }
         let entries = match std::fs::read_dir(dir) {
@@ -1116,7 +1583,7 @@ impl SavedDataStore {
             if store.deleted.contains(stem) {
                 continue;
             }
-            let bytes = match read_bounded(&path, MAX_SAVED_DATA_ENVELOPE_BYTES) {
+            let bytes = match read_bounded(&path, store.limits.max_envelope_bytes) {
                 Ok(bytes) => bytes,
                 Err(_) if quarantining => {
                     quarantine_file(&path)?;
@@ -1125,18 +1592,21 @@ impl SavedDataStore {
                 }
                 Err(error) => return Err(error),
             };
-            let parsed = SavedDataEnvelope::from_nbt_bytes(stem, &bytes).map_err(|error| {
-                match error {
-                    // Point the message at the real file, not the synthetic
-                    // `data/<name>.dat` path the envelope builder reports.
-                    SavedDataError::MalformedDocument { message, .. } => {
-                        SavedDataError::MalformedDocument {
-                            path: path.clone(),
-                            message,
-                        }
+            let parsed = SavedDataEnvelope::from_nbt_bytes_bounded(
+                stem,
+                &bytes,
+                store.limits.max_envelope_bytes,
+            )
+            .map_err(|error| match error {
+                // Point the message at the real file, not the synthetic
+                // `data/<name>.dat` path the envelope builder reports.
+                SavedDataError::MalformedDocument { message, .. } => {
+                    SavedDataError::MalformedDocument {
+                        path: path.clone(),
+                        message,
                     }
-                    other => other,
                 }
+                other => other,
             });
             let envelope = match parsed {
                 Ok(envelope) => envelope,
@@ -1206,10 +1676,10 @@ impl SavedDataStore {
         for name in self.files.keys() {
             tombstones.remove(name);
         }
-        if tombstones.len() > MAX_SAVED_DATA_TOMBSTONES {
+        if tombstones.len() > self.limits.max_tombstones {
             return Err(SavedDataError::TooManyTombstones {
                 count: tombstones.len(),
-                max: MAX_SAVED_DATA_TOMBSTONES,
+                max: self.limits.max_tombstones,
             });
         }
         let generation = prior.generation.max(self.generation) + 1;
@@ -1275,23 +1745,58 @@ impl SavedDataStore {
     /// tombstones. A corrupt manifest is preserved as `<manifest>.corrupt` and
     /// treated as absent, so one damaged index can never wedge every later save.
     fn read_manifest_before_save(path: &Path) -> Result<SavedDataManifest, SavedDataError> {
-        match std::fs::read(path) {
-            Ok(bytes) => match SavedDataManifest::decode(&bytes) {
-                Ok(manifest) => Ok(manifest),
-                Err(_) => {
-                    quarantine_file(path)?;
-                    Ok(SavedDataManifest::default())
-                }
-            },
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+        let bytes = match read_manifest_bytes(path) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Ok(SavedDataManifest::default()),
+            Err(error @ SavedDataError::Io { .. }) => return Err(error),
+            // Too large to read: preserve the bytes and treat the directory as
+            // pre-manifest, so one damaged index cannot wedge every later save.
+            Err(_) => {
+                quarantine_file(path)?;
+                return Ok(SavedDataManifest::default());
+            }
+        };
+        match SavedDataManifest::decode(&bytes) {
+            Ok(manifest) => Ok(manifest),
+            Err(_) => {
+                quarantine_file(path)?;
                 Ok(SavedDataManifest::default())
             }
-            Err(error) => Err(SavedDataError::Io {
-                path: path.to_path_buf(),
-                message: error.to_string(),
-            }),
         }
     }
+}
+
+/// Read a sealed generation manifest bounded by
+/// [`MAX_SAVED_DATA_MANIFEST_BYTES`], refusing an over-cap file from its
+/// metadata *before* allocating it. `None` when the manifest is absent (a
+/// vanilla or legacy `data/` directory).
+fn read_manifest_bytes(path: &Path) -> Result<Option<Vec<u8>>, SavedDataError> {
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(SavedDataError::Io {
+                path: path.to_path_buf(),
+                message: error.to_string(),
+            })
+        }
+    };
+    if !metadata.is_file() {
+        return Err(SavedDataError::Io {
+            path: path.to_path_buf(),
+            message: "not a regular file".to_owned(),
+        });
+    }
+    if metadata.len() > MAX_SAVED_DATA_MANIFEST_BYTES as u64 {
+        return Err(SavedDataError::MalformedManifest {
+            path: path.to_path_buf(),
+            message: format!(
+                "manifest is {} bytes, over the {MAX_SAVED_DATA_MANIFEST_BYTES}-byte cap",
+                metadata.len()
+            ),
+        });
+    }
+    Ok(Some(read_bounded(path, MAX_SAVED_DATA_MANIFEST_BYTES)?))
 }
 
 /// Read at most `cap` bytes of one file, refusing anything larger instead of
@@ -1529,13 +2034,20 @@ mod tests {
             Err(SavedDataError::TooManyKeys { .. })
         ));
 
-        // Payload byte cap.
+        // Per-document budget: the NBT ceiling is the absolute envelope bound,
+        // the store's configured budget is what an insert enforces.
         let huge = DataValue::Str("x".repeat(MAX_SAVED_DATA_ENVELOPE_BYTES + 1));
         let mut envelope = SavedDataEnvelope::new("huge", 3955, BTreeMap::new()).unwrap();
         envelope.data.insert("blob".into(), huge);
-        assert!(matches!(
+        assert_eq!(
             envelope.validate(),
-            Err(SavedDataError::PayloadTooLarge { .. })
+            Ok(()),
+            "the envelope itself stays inside the NBT ceiling"
+        );
+        let mut capped = SavedDataStore::new();
+        assert!(matches!(
+            capped.insert(envelope.clone()),
+            Err(SavedDataError::PayloadTooLarge { max, .. }) if max == MAX_SAVED_DATA_ENVELOPE_BYTES
         ));
 
         // File-count cap, and the same name replacing itself is not growth.

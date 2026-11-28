@@ -107,10 +107,26 @@ impl TestWorld {
         );
         self.put(
             "data/scoreboard.dat",
-            &gzip(&map(&[(
-                "data",
-                map(&[("Objectives", DataValue::List(vec![]))]),
-            )])),
+            &gzip(&map(&[
+                ("DataVersion", DataValue::Int(3955)),
+                ("data", map(&[("Objectives", DataValue::List(vec![]))])),
+            ])),
+        );
+        // Vanilla keeps a separate `DimensionDataStorage` per dimension, so a
+        // mod/vanilla auxiliary document lives under `<dimension>/data` too.
+        self.put(
+            "DIM-1/data/raids.dat",
+            &gzip(&map(&[
+                ("DataVersion", DataValue::Int(3955)),
+                ("data", map(&[("Raids", DataValue::List(vec![]))])),
+            ])),
+        );
+        self.put(
+            "dimensions/ad_astra/moon/data/mymod_state.dat",
+            &gzip(&map(&[
+                ("DataVersion", DataValue::Int(3955)),
+                ("data", map(&[("mymod:ticks", DataValue::Int(4))])),
+            ])),
         );
     }
 }
@@ -203,12 +219,38 @@ fn vanilla_1211_and_263_discover_standard_dimensions_and_all_companions() {
         assert_eq!(report.companion_files.playerdata, 1);
         assert_eq!(report.companion_files.advancements, 1);
         assert_eq!(report.companion_files.stats, 1);
-        assert_eq!(report.companion_files.saved_data, 1);
-        assert_eq!(report.dimensions.len(), 3);
-        assert!(report
+        assert_eq!(report.companion_files.saved_data, 3);
+        // The three vanilla dimensions plus the `ad_astra:moon` companion that
+        // carries only a `data/` document.
+        assert_eq!(report.dimensions.len(), 4);
+        let with_regions: Vec<_> = report
             .dimensions
             .iter()
-            .all(|d| d.region_files == 1 && d.entity_files == 1 && d.poi_files == 1));
+            .filter(|d| d.region_files == 1)
+            .collect();
+        assert_eq!(with_regions.len(), 3);
+        assert!(with_regions
+            .iter()
+            .all(|d| d.entity_files == 1 && d.poi_files == 1));
+        let overworld = report
+            .dimensions
+            .iter()
+            .find(|d| d.id == "minecraft:overworld")
+            .unwrap();
+        assert_eq!(overworld.saved_data_files, 1);
+        let nether = report
+            .dimensions
+            .iter()
+            .find(|d| d.id == "minecraft:the_nether")
+            .unwrap();
+        assert_eq!(nether.saved_data_files, 1);
+        let moon = report
+            .dimensions
+            .iter()
+            .find(|d| d.id == "ad_astra:moon")
+            .unwrap();
+        assert_eq!(moon.saved_data_files, 1);
+        assert_eq!(moon.relative_root, Path::new("dimensions/ad_astra/moon"));
         assert_eq!(
             report.data_packs.unwrap().as_map().unwrap()["Enabled"],
             strings(&["vanilla", "file/mod.zip"])
@@ -217,6 +259,39 @@ fn vanilla_1211_and_263_discover_standard_dimensions_and_all_companions() {
             report.world_gen_settings.unwrap().as_map().unwrap()["seed"],
             DataValue::Int(929292)
         );
+    }
+}
+
+#[test]
+fn saved_data_documents_must_be_vanilla_envelopes() {
+    // A raw (uncompressed) NBT compound is not the carriage form vanilla's
+    // `DimensionDataStorage` reads, even when the content is otherwise right.
+    let raw = encode_data_value_to_nbt(
+        "",
+        &map(&[("DataVersion", DataValue::Int(3955)), ("data", map(&[]))]),
+    )
+    .unwrap();
+    let world = TestWorld::new();
+    world.level(DV_1_21_1, &["vanilla"], &[]);
+    world.put("data/scoreboard.dat", &raw);
+    assert!(inspect_world_interop(&world.0).is_err());
+
+    // ... and a gzip NBT compound without both envelope keys is not a
+    // `SavedData` document: vanilla needs the `data` payload and the
+    // `DataVersion` provenance stamp.
+    for broken in [
+        map(&[("DataVersion", DataValue::Int(3955))]),
+        map(&[("data", map(&[("Objectives", DataValue::List(vec![]))]))]),
+        // A string `DataVersion` is not the integer vanilla writes.
+        map(&[
+            ("DataVersion", DataValue::Str("3955".into())),
+            ("data", map(&[])),
+        ]),
+    ] {
+        let world = TestWorld::new();
+        world.level(DV_1_21_1, &["vanilla"], &[]);
+        world.put("data/scoreboard.dat", &gzip(&broken));
+        assert!(inspect_world_interop(&world.0).is_err());
     }
 }
 

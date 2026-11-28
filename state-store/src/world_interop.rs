@@ -15,6 +15,7 @@ use crate::anvil_inspect::{
 use crate::datafix::DataValue;
 use crate::migrate::parse_data_json;
 use crate::namespace_guard::{NamespaceGuardError, NamespaceTombstoneSidecar, UnknownEntry};
+use crate::saved_data::SavedDataEnvelope;
 use crate::world_snapshot::{SnapshotReason, WorldSnapshotError, WorldSnapshotStore};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -123,6 +124,9 @@ pub struct CompanionFileCounts {
     pub playerdata: usize,
     pub advancements: usize,
     pub stats: usize,
+    /// `data/*.dat` documents across **every** dimension's storage directory,
+    /// exactly as vanilla's per-`ServerLevel` `DimensionDataStorage` splits
+    /// them.
     pub saved_data: usize,
 }
 
@@ -133,6 +137,9 @@ pub struct WorldDimensionInfo {
     pub region_files: usize,
     pub entity_files: usize,
     pub poi_files: usize,
+    /// `SavedData` documents in this dimension's `data/` directory. Vanilla
+    /// keeps one storage per dimension, so this is not a world-wide count.
+    pub saved_data_files: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -321,6 +328,33 @@ fn inspect_nbt_file(path: &Path) -> Result<(), InteropError> {
     Ok(())
 }
 
+/// Validate one `data/<name>.dat` document as the `SavedData` envelope vanilla
+/// actually reads: a gzip-compressed binary-NBT compound carrying the `data`
+/// payload plus an integer `DataVersion`.
+///
+/// Vanilla's `DimensionDataStorage` opens exactly this shape
+/// (`NbtIo.readCompressed` plus a `getCompound("data")` reader), so a document
+/// that only happens to be valid NBT would be silently unusable after a
+/// handoff. Unknown root keys are legal (a mod subclass owns them) and are
+/// classified by the same [`SavedDataEnvelope`] the save path uses.
+fn inspect_saved_data_file(path: &Path) -> Result<(), InteropError> {
+    let bytes = safe_read(path, MAX_NBT_FILE_BYTES)?;
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .ok_or_else(|| InteropError::InvalidFile {
+            path: path.to_path_buf(),
+            reason: "SavedData file name is not UTF-8".into(),
+        })?;
+    SavedDataEnvelope::from_vanilla_document(stem, &bytes).map_err(|error| {
+        InteropError::InvalidFile {
+            path: path.to_path_buf(),
+            reason: format!("not a vanilla SavedData envelope: {error}"),
+        }
+    })?;
+    Ok(())
+}
+
 fn inspect_json_file(path: &Path) -> Result<(), InteropError> {
     let bytes = safe_read(path, MAX_JSON_FILE_BYTES)?;
     let json = std::str::from_utf8(&bytes).map_err(|_| InteropError::InvalidFile {
@@ -374,13 +408,13 @@ fn resource_segment(s: &str) -> bool {
 }
 
 fn dimension_path<'a>(parts: &'a [&'a str]) -> Option<(String, PathBuf, &'a str)> {
+    const KINDS: [&str; 4] = ["region", "entities", "poi", "data"];
     if parts.len() < 2 {
         return None;
     }
-    let (id, root, kind) = if parts.len() == 2 && ["region", "entities", "poi"].contains(&parts[0])
-    {
+    let (id, root, kind) = if parts.len() == 2 && KINDS.contains(&parts[0]) {
         ("minecraft:overworld".to_string(), PathBuf::new(), parts[0])
-    } else if parts.len() == 3 && ["region", "entities", "poi"].contains(&parts[1]) {
+    } else if parts.len() == 3 && KINDS.contains(&parts[1]) {
         let dim = match parts[0] {
             "DIM-1" => "minecraft:the_nether",
             "DIM1" => "minecraft:the_end",
@@ -389,7 +423,7 @@ fn dimension_path<'a>(parts: &'a [&'a str]) -> Option<(String, PathBuf, &'a str)
         (dim.to_string(), PathBuf::from(parts[0]), parts[1])
     } else if parts.len() >= 5 && parts[0] == "dimensions" {
         let kind = parts[parts.len() - 2];
-        if !["region", "entities", "poi"].contains(&kind)
+        if !KINDS.contains(&kind)
             || !parts[1..parts.len() - 2]
                 .iter()
                 .all(|s| resource_segment(s))
@@ -872,6 +906,7 @@ pub fn inspect_world_interop(world_root: &Path) -> Result<WorldInteropReport, In
                 region_files: 0,
                 entity_files: 0,
                 poi_files: 0,
+                saved_data_files: 0,
             },
         );
     }
@@ -909,6 +944,28 @@ pub fn inspect_world_interop(world_root: &Path) -> Result<WorldInteropReport, In
             }
             let parts: Vec<&str> = rel_path.iter().map(String::as_str).collect();
             if let Some((id, root, kind)) = dimension_path(&parts) {
+                if kind == "data" {
+                    // One dimension's `SavedData` directory. Only `.dat`
+                    // documents are vanilla storage; other entries are ignored
+                    // exactly as `DimensionDataStorage` ignores them.
+                    if !name.ends_with(".dat") {
+                        continue;
+                    }
+                    inspect_saved_data_file(&path)?;
+                    companion.saved_data += 1;
+                    let dimension = dimensions.entry(id.clone()).or_insert_with(|| {
+                        WorldDimensionInfo {
+                            id,
+                            relative_root: root,
+                            region_files: 0,
+                            entity_files: 0,
+                            poi_files: 0,
+                            saved_data_files: 0,
+                        }
+                    });
+                    dimension.saved_data_files += 1;
+                    continue;
+                }
                 if !region_filename(name) {
                     if name.ends_with(".mca") {
                         return Err(unsafe_path(&path, "invalid region filename"));
@@ -925,6 +982,7 @@ pub fn inspect_world_interop(world_root: &Path) -> Result<WorldInteropReport, In
                             region_files: 0,
                             entity_files: 0,
                             poi_files: 0,
+                            saved_data_files: 0,
                         });
                 match kind {
                     "region" => dimension.region_files += 1,
@@ -950,10 +1008,9 @@ pub fn inspect_world_interop(world_root: &Path) -> Result<WorldInteropReport, In
                         inspect_json_file(&path)?;
                         companion.stats += 1;
                     }
-                    ("data", n) if n.ends_with(".dat") => {
-                        inspect_nbt_file(&path)?;
-                        companion.saved_data += 1;
-                    }
+                    // `data/<name>.dat` never reaches here: it is the
+                    // overworld's `SavedData` directory and `dimension_path`
+                    // handles it above.
                     _ => {}
                 }
             }
