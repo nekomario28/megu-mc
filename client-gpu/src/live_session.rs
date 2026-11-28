@@ -938,17 +938,31 @@ pub type ScoreboardObjectiveMeta = (Option<Vec<u8>>, i32, Option<i32>);
 /// `Abilities`): the flags byte plus fly/walk speeds. `toggle_flight`
 /// flips bit 0x02 only while the server granted bit 0x04, matching
 /// vanilla's double-jump creative flight.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LivePlayerAbilities {
     /// Raw vanilla flags byte: 0x01 invulnerable, 0x02 flying,
     /// 0x04 may-fly, 0x08 instabuild.
     pub flags: u8,
     /// `flying_speed` field of the last `player_abilities` packet
-    /// (vanilla default 0.05).
+    /// (vanilla default 0.05). It is the creative-flight acceleration the
+    /// kernel's `Player.getFlyingSpeed` branch applies, not just a mirror.
     pub flying_speed: f32,
     /// `walking_speed` field of the last `player_abilities` packet
     /// (vanilla default 0.1).
     pub walking_speed: f32,
+}
+
+/// Vanilla `Abilities` is constructed with `flyingSpeed = 0.05F` and
+/// `walkingSpeed = 0.1F` before any `player_abilities` sync lands, so a
+/// derived `Default` would hand the kernel a zero flight acceleration.
+impl Default for LivePlayerAbilities {
+    fn default() -> Self {
+        Self {
+            flags: 0,
+            flying_speed: 0.05,
+            walking_speed: 0.1,
+        }
+    }
 }
 
 impl LivePlayerAbilities {
@@ -6082,17 +6096,14 @@ impl LiveSession {
         // Minecraft physics uses positive values for left.
         let minecraft_strafe = -strafe;
         const STEP: f32 = 0.05;
-        // `Player.getFlyingSpeed()` is `Abilities.getFlyingSpeed()` (0.05,
-        // doubled while sprinting) fed into the ordinary friction branch, and
-        // `Player.travel` re-damps the vertical to the pre-tick value times
-        // 0.6. The kernel's creative-fly branch already owns those two drags
-        // (0.91 horizontal, 0.6 vertical) but its horizontal impulse is 0.1/0.2,
-        // so the horizontal input is halved to reach vanilla's 0.05/0.1. Its
-        // vertical ±0.15 is `flyingSpeed * 3.0`, the impulse `LocalPlayer.aiStep`
-        // adds before travel, and the kernel accumulates it into the carried
-        // velocity exactly like vanilla, so a held jump climbs 0.15, 0.24, ...
-        // and settles at 0.375 blocks/tick (0.225 carried). Collision, drag and
-        // the horizontal speed this lane owns are exact.
+        // `Player.getFlyingSpeed()` is `Abilities.getFlyingSpeed` (0.05,
+        // doubled while sprinting), and the kernel's creative-fly branch adds
+        // exactly that as the horizontal acceleration while dragging by 0.91; it
+        // also owns the vertical `flyingSpeed * 3.0` impulse (`LocalPlayer.aiStep`
+        // adds it before travel) and the 0.6 pre-tick retention, so a held jump
+        // climbs 0.15, 0.24, ... and settles at 0.375 blocks/tick (0.225 carried).
+        // The input therefore crosses unchanged and the ability speed is the one
+        // thing this lane has to hand the kernel.
         let dt = dt_secs.min(4.0 * STEP);
         let base = self.pose?;
         self.physics_accumulator = (self.physics_accumulator + dt).min(4.0 * STEP);
@@ -6101,11 +6112,7 @@ impl LiveSession {
         // riding never turns the local player into a flyer.
         let creative_flying = self.player_abilities.flying() && self.riding_vehicle.is_none();
         self.physics_state.is_creative_flying = creative_flying;
-        let (physics_forward, physics_strafe) = if creative_flying {
-            creative_fly_input(forward, minecraft_strafe)
-        } else {
-            (forward, minecraft_strafe)
-        };
+        self.physics_state.flying_speed = self.player_abilities.flying_speed;
         self.sneaking = sneak;
         while self.physics_accumulator >= STEP {
             self.physics_accumulator -= STEP;
@@ -6114,15 +6121,9 @@ impl LiveSession {
             let was_wet = self.was_submerged;
             let previous_fall_velocity_y = self.physics_state.vel[1] as f32;
             let old = self.pose.unwrap_or(base);
-            if let Some(pose) = self.predict_movement(
-                physics_strafe,
-                physics_forward,
-                jump,
-                sneak,
-                sprint,
-                yaw,
-                pitch,
-            ) {
+            if let Some(pose) =
+                self.predict_movement(minecraft_strafe, forward, jump, sneak, sprint, yaw, pitch)
+            {
                 let dx = pose.feet[0] - old.feet[0];
                 let dz = pose.feet[2] - old.feet[2];
                 let distance = (dx * dx + dz * dz).sqrt() as f32;
@@ -11218,6 +11219,9 @@ impl LiveSession {
                 };
                 self.physics_state.is_creative_flying =
                     self.player_abilities.flying() && self.riding_vehicle.is_none();
+                // `flying_speed` is the kernel's `Player.getFlyingSpeed`
+                // acceleration, so it travels with the flag mirror.
+                self.physics_state.flying_speed = flying_speed;
             }
             PlayEvent::ResourcePackPush {
                 uuid, forced, url, ..
@@ -14651,25 +14655,6 @@ fn preferred_harvest_tool(block_id: &str) -> Option<HarvestTool> {
     None
 }
 
-/// Rescale normalized flying input to vanilla's creative-flight acceleration.
-///
-/// `Player.getFlyingSpeed` returns `Abilities.getFlyingSpeed` (0.05, doubled
-/// while sprinting), while `step_player_physics`'s flying branch adds
-/// 0.1/0.2 through `Entity.getInputVector`. Both sides normalize first, so
-/// the direction is halved here rather than the raw axes: halving the raw
-/// axes would leave the kernel's `lengthSqr <= 1` branch unnormalized and make
-/// diagonal flight 41% faster than vanilla.
-fn creative_fly_input(forward: f32, strafe: f32) -> (f32, f32) {
-    const SCALE: f32 = 0.5;
-    let length_sq = forward * forward + strafe * strafe;
-    if length_sq <= 1.0 {
-        (forward * SCALE, strafe * SCALE)
-    } else {
-        let scale = SCALE / length_sq.sqrt();
-        (forward * scale, strafe * scale)
-    }
-}
-
 /// Resolve the vanilla `SurfaceKind` for the block at `pos`, consulting the
 /// version-pack registry name first and falling back to the built-in 1.21.1
 /// state-id table — the same two-tier rule `sim.rs` applies.
@@ -15057,6 +15042,40 @@ mod tests {
             (live.physics_state.vel[1] - carried * 0.6).abs() < 1e-6,
             "the carried velocity decays by 0.6, got {}",
             live.physics_state.vel[1]
+        );
+    }
+
+    /// The kernel reads the creative acceleration from
+    /// `PlayerPhysicsState.flying_speed` (`Player.getFlyingSpeed`), so the
+    /// `player_abilities` value has to reach it: a boosted or modded flying
+    /// speed is what the tick applies, not a baked-in 0.05.
+    #[test]
+    fn creative_flight_acceleration_follows_the_synced_ability_speed() {
+        let (mut live, _tx, _rx) = session_with_commands();
+        live.status = SessionStatus::Playing;
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::PlayerAbilities {
+            flags: 0x06, // flying + may_fly
+            flying_speed: 0.1,
+            walking_speed: 0.1,
+        }))
+        .unwrap();
+        let feet = [0.5, 64.0, 0.5];
+        live.pose = Some(PlayerPose {
+            feet,
+            yaw: 180.0,
+            pitch: 0.0,
+        });
+        live.step_local_player_physics(0.05, 0.0, 1.0, false, false, false, 180.0, 0.0)
+            .expect("flying tick");
+        let moved = live.pose.expect("pose").feet;
+        assert!(
+            (moved[0] - (feet[0] + 0.1)).abs() < 1e-6,
+            "the synced 0.1 flying speed must reach the kernel, got {moved:?}"
+        );
+        assert!(
+            (live.physics_state.vel[0] - 0.091).abs() < 1e-6,
+            "the impulse is dragged by 0.91, got {:?}",
+            live.physics_state.vel
         );
     }
 
@@ -18065,6 +18084,10 @@ mod tests {
         assert_eq!(live.player_abilities.flying_speed, 0.1);
         assert_eq!(live.player_abilities.walking_speed, 0.2);
         assert!(live.physics_state.is_creative_flying);
+        assert_eq!(
+            live.physics_state.flying_speed, 0.1,
+            "the kernel's creative acceleration tracks the synced ability"
+        );
 
         // A revoke (survival gamemode switch) force-drops flight in the
         // physics mirror too.
@@ -18076,6 +18099,7 @@ mod tests {
         .unwrap();
         assert!(!live.player_abilities.may_fly());
         assert!(!live.physics_state.is_creative_flying);
+        assert_eq!(live.physics_state.flying_speed, 0.05);
     }
 
     #[test]
