@@ -3012,43 +3012,435 @@ fn bed_head_and_foot(
     })
 }
 
-fn bed_stand_position(dim: DimId, head: (i32, i32, i32)) -> Option<(f64, f64, f64)> {
+/// `Direction`'s horizontal step: north/south/east/west as `(dx, dz)`.
+fn horizontal_step(name: &str) -> Option<(i32, i32)> {
+    match name {
+        "north" => Some((0, -1)),
+        "south" => Some((0, 1)),
+        "east" => Some((1, 0)),
+        "west" => Some((-1, 0)),
+        _ => None,
+    }
+}
+
+/// `Direction.getClockWise()` on the horizontal faces — north→east, east→south,
+/// south→west, west→north, which is `(-dz, dx)` on the step.
+fn horizontal_clockwise((dx, dz): (i32, i32)) -> (i32, i32) {
+    (-dz, dx)
+}
+
+/// `Direction.isFacingAngle(float)`: the step has a positive dot product with
+/// the yaw's facing vector, so a player looking along `step` faces it.
+fn direction_is_facing_angle((dx, dz): (i32, i32), yaw: f32) -> bool {
+    let radians = f64::from(yaw) * std::f64::consts::PI / 180.0;
+    f64::from(dx) * -radians.sin() + f64::from(dz) * radians.cos() > 0.0
+}
+
+/// Whether a state is a bed: the `minecraft:beds` tag, with the `<colour>_bed`
+/// name as the fallback while the tag table is not loaded.
+fn is_bed_state(state: u32) -> bool {
+    block_registry::breg().is_some_and(|registry| {
+        registry.in_tag(state, "minecraft:beds") || registry.name_of(state).ends_with("_bed")
+    })
+}
+
+/// Whether a state is the respawn anchor block (`RespawnAnchorBlock`).
+fn is_respawn_anchor_state(state: u32) -> bool {
+    block_registry::breg()
+        .is_some_and(|registry| registry.name_of(state) == "minecraft:respawn_anchor")
+}
+
+/// `Block.isPossibleToRespawnInThis`: a cell that is neither solid nor liquid.
+/// "Solid" here is `BlockState.isSolid` (`dtb$a.e`, the shape heuristic the port
+/// tables as `is_legacy_solid`), not `blocksMotion`: a sign cell has a collision
+/// but is still a legal forced respawn, and vanilla's predicate says so.
+fn possible_to_respawn_in_this(state: u32) -> bool {
+    block_registry::breg().is_some_and(|registry| {
+        !registry.is_legacy_solid(state) && !registry.is_liquid(state)
+    })
+}
+
+/// `RespawnAnchorBlock`'s 25 stand-position offsets in vanilla order: its
+/// eight-entry `RESPAWN_ANCHOR_OFFSETS` ring, the same ring one block up, the
+/// ring one block down, and the cell directly above the anchor **last**.
+///
+/// The order is behaviour, not bookkeeping: a blocked anchor resolves to the
+/// first ring cell that fits, so the cell above the anchor is vanilla's last
+/// choice, not its first. The list comes from `RespawnAnchorBlock.<clinit>`,
+/// which builds it as `ring ++ ring.above() ++ ring.below() ++ {(0, 1, 0)}`.
+const RESPAWN_ANCHOR_STAND_OFFSETS: [(i32, i32, i32); 25] = [
+    (0, 0, -1),
+    (-1, 0, 0),
+    (0, 0, 1),
+    (1, 0, 0),
+    (-1, 0, -1),
+    (1, 0, -1),
+    (-1, 0, 1),
+    (1, 0, 1),
+    (0, 1, -1),
+    (-1, 1, 0),
+    (0, 1, 1),
+    (1, 1, 0),
+    (-1, 1, -1),
+    (1, 1, -1),
+    (-1, 1, 1),
+    (1, 1, 1),
+    (0, -1, -1),
+    (-1, -1, 0),
+    (0, -1, 1),
+    (1, -1, 0),
+    (-1, -1, -1),
+    (1, -1, -1),
+    (-1, -1, 1),
+    (1, -1, 1),
+    (0, 1, 0),
+];
+
+/// `DismountHelper.findSafeDismountLocation` for the player's 0.6 × 1.8 box.
+///
+/// `BlockGetter.getBlockFloorHeight` decides the feet: a cell with its own
+/// collision shape stands the player on that shape's top (the bed-on-a-bed
+/// fallback cell is a bed, so its 0.5625 top is the floor), and an empty cell
+/// only has a floor when the block below is a full cube — anything else is a
+/// hole, vanilla's `-Infinity`. Neither the cell nor the block below may be in
+/// `minecraft:invalid_spawn_inside`, the tag that keeps end portals out.
+///
+/// Vanilla then rejects the cell when any collision intersects the box. The port
+/// asks the cheaper, strictly-safer version of that question: every whole cell
+/// the 1.8-tall box reaches must be collision-empty. Vanilla runs the search
+/// twice, `safe` then not; the two passes differ only in
+/// `EntityType.isBlockDangerous`, so the port's single collision rule stands in
+/// for both.
+fn respawn_stand_cell(dim: DimId, (x, y, z): (i32, i32, i32)) -> Option<(f64, f64, f64)> {
     let registry = block_registry::breg()?;
-    let (x, y, z) = head;
-    for (dx, dz) in [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)] {
-        let (sx, sz) = (x + dx, z + dz);
-        let floor = block_at_dim(dim, sx, y - 1, sz);
-        if registry.is_solid_render(floor)
-            && block_at_dim(dim, sx, y, sz) == 0
-            && block_at_dim(dim, sx, y + 1, sz) == 0
-        {
-            return Some((sx as f64 + 0.5, y as f64, sz as f64 + 0.5));
+    let here = block_at_dim(dim, x, y, z);
+    let below = block_at_dim(dim, x, y - 1, z);
+    if registry.in_tag(here, "minecraft:invalid_spawn_inside")
+        || registry.in_tag(below, "minecraft:invalid_spawn_inside")
+    {
+        return None;
+    }
+    let floor = if registry.is_collision_empty(here) {
+        if !registry.is_collision_shape_full_block(below) {
+            return None;
+        }
+        0.0
+    } else {
+        // `VoxelShape.max(Y)` over the cell's own collision boxes.
+        let top = registry
+            .collision_boxes(here)
+            .map(|(_, max)| max[1])
+            .fold(f64::NEG_INFINITY, f64::max);
+        if !top.is_finite() {
+            return None;
+        }
+        top
+    };
+    let first = y + floor.ceil() as i32;
+    let last = (f64::from(y) + floor + PLAYER_ENTITY_DIMENSIONS.1).ceil() as i32 - 1;
+    for dy in first..=last {
+        if !registry.is_collision_empty(block_at_dim(dim, x, dy, z)) {
+            return None;
         }
     }
-    None
+    Some((f64::from(x) + 0.5, f64::from(y) + floor, f64::from(z) + 0.5))
 }
-/// Resolve the stand position for a respawn anchor. Unlike a bed, the anchor
-/// block itself is the support for the preferred top-center position; only
-/// after that do vanilla's horizontal fallback positions matter.
-fn respawn_anchor_stand_position(dim: DimId, anchor: (i32, i32, i32)) -> Option<(f64, f64, f64)> {
-    let registry = block_registry::breg()?;
-    let (x, y, z) = anchor;
-    let free_pair = |sx, sy, sz| {
-        block_at_dim(dim, sx, sy, sz) == 0 && block_at_dim(dim, sx, sy + 1, sz) == 0
+
+/// `BedBlock.getOffsets(facing, side)` followed by `getOffsets(facing)`: the
+/// ten cells around the side direction, then the bed's own cell and the cell
+/// behind the pillow.
+fn bed_stand_offsets(facing: (i32, i32), side: (i32, i32)) -> [(i32, i32); 12] {
+    let (fx, fz) = facing;
+    let (sx, sz) = side;
+    [
+        (sx, sz),
+        (sx - fx, sz - fz),
+        (sx - 2 * fx, sz - 2 * fz),
+        (-2 * fx, -2 * fz),
+        (-sx - 2 * fx, -sz - 2 * fz),
+        (-sx - fx, -sz - fz),
+        (-sx, -sz),
+        (-sx + fx, -sz + fz),
+        (fx, fz),
+        (sx + fx, sz + fz),
+        (0, 0),
+        (-fx, -fz),
+    ]
+}
+
+/// The ten ring offsets of [`bed_stand_offsets`] — what a bed stacked on another
+/// bed searches around both halves before it tries the bed's own cell.
+fn bed_stand_ring(facing: (i32, i32), side: (i32, i32)) -> [(i32, i32); 10] {
+    let offsets = bed_stand_offsets(facing, side);
+    [
+        offsets[0], offsets[1], offsets[2], offsets[3], offsets[4], offsets[5], offsets[6],
+        offsets[7], offsets[8], offsets[9],
+    ]
+}
+
+/// `BedBlock.findStandUpPosition(EntityType, CollisionGetter, BlockPos, Direction, float)`.
+///
+/// Both bed halves resolve: vanilla reads the block's own `facing` property and
+/// never asks whether the stored position is the head, so a foot position or a
+/// head position both answer the same stand cell. The side direction flips when
+/// the spawn angle faces it, and a bed stacked on a bed (`pos.below()` is a bed)
+/// searches around the lower half as well before falling back to the bed itself.
+fn bed_stand_position(
+    dim: DimId,
+    bed: (i32, i32, i32),
+    facing: (i32, i32),
+    yaw: f32,
+) -> Option<(f64, f64, f64)> {
+    let (x, y, z) = bed;
+    let side = horizontal_clockwise(facing);
+    let side = if direction_is_facing_angle(side, yaw) {
+        (-side.0, -side.1)
+    } else {
+        side
     };
-    if free_pair(x, y + 1, z) {
-        return Some((x as f64 + 0.5, y as f64 + 1.0, z as f64 + 0.5));
-    }
-    for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)] {
-        let (sx, sz) = (x + dx, z + dz);
-        for sy in [y + 1, y] {
-            let floor = block_at_dim(dim, sx, sy - 1, sz);
-            if registry.is_solid_render(floor) && free_pair(sx, sy, sz) {
-                return Some((sx as f64 + 0.5, sy as f64, sz as f64 + 0.5));
+    if is_bed_state(block_at_dim(dim, x, y - 1, z)) {
+        for (dx, dz) in bed_stand_ring(facing, side) {
+            if let Some(stand) = respawn_stand_cell(dim, (x + dx, y, z + dz)) {
+                return Some(stand);
             }
         }
+        for (dx, dz) in bed_stand_ring(facing, side) {
+            if let Some(stand) = respawn_stand_cell(dim, (x + dx, y - 1, z + dz)) {
+                return Some(stand);
+            }
+        }
+        // `getOffsets(facing)`: the bed's own cell first, then the cell behind
+        // the pillow — a player can stand on top of the bed.
+        for (dx, dz) in [(0, 0), (-facing.0, -facing.1)] {
+            if let Some(stand) = respawn_stand_cell(dim, (x + dx, y, z + dz)) {
+                return Some(stand);
+            }
+        }
+        return None;
     }
-    None
+    bed_stand_offsets(facing, side)
+        .iter()
+        .find_map(|&(dx, dz)| respawn_stand_cell(dim, (x + dx, y, z + dz)))
+}
+
+/// `RespawnAnchorBlock.findStandUpPosition`: the 25 offsets in vanilla order.
+fn respawn_anchor_stand_position(dim: DimId, anchor: (i32, i32, i32)) -> Option<(f64, f64, f64)> {
+    let (x, y, z) = anchor;
+    RESPAWN_ANCHOR_STAND_OFFSETS
+        .iter()
+        .find_map(|&(dx, dy, dz)| respawn_stand_cell(dim, (x + dx, y + dy, z + dz)))
+}
+
+/// Which `findRespawnAndUseSpawnBlock` branch matched the stored target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RespawnRole {
+    Anchor,
+    Bed,
+    /// A `forced` target — `/spawnpoint` — where any cell the player fits is
+    /// enough, whatever block the target names.
+    Forced,
+}
+
+/// A resolved respawn: where the player stands, and the block role that decided
+/// it. `role` drives the anchor charge and the deplete sound, and it is read
+/// from the world, never from the stored [`SpawnTargetKind`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RespawnStand {
+    dim: DimId,
+    role: RespawnRole,
+    /// The block the role matched: the anchor, either bed half, or the forced
+    /// fallback cell.
+    block: (i32, i32, i32),
+    position: (f64, f64, f64),
+    angle: f32,
+    /// Charges the anchor held *before* this respawn, and whether the target was
+    /// `forced` — the pair that decides whether a charge is spent.
+    charges: u8,
+    forced: bool,
+}
+
+/// The block a stored target names.
+///
+/// Two encodings reach this function: the bed use path records the head's
+/// *stand* cell (the head block with `y + 1`), while the anchor path and
+/// `/spawnpoint` record the block itself. A non-forced target whose cell holds
+/// no respawn block therefore falls back to the cell below, which is exactly the
+/// bed encoding's inverse.
+fn respawn_target_block(dim: DimId, target: &SpawnTarget) -> (i32, i32, i32) {
+    let (x, y, z) = (
+        target.position.0.floor() as i32,
+        target.position.1.floor() as i32,
+        target.position.2.floor() as i32,
+    );
+    if !target.forced
+        && !is_bed_state(block_at_dim(dim, x, y, z))
+        && is_bed_state(block_at_dim(dim, x, y - 1, z))
+    {
+        return (x, y - 1, z);
+    }
+    (x, y, z)
+}
+
+/// `ServerPlayer.findRespawnAndUseSpawnBlock`: resolve the stored target against
+/// the block that is really there.
+///
+/// The branch order is vanilla's — anchor, bed, forced fallback — and a branch
+/// that matches but finds no stand cell yields `None` instead of falling through
+/// to the next one, because vanilla's `Optional::map` on a matched block decides
+/// the respawn already. `None` is `Optional.empty()`: the caller respawns at the
+/// world spawn and sends `NO_RESPAWN_BLOCK_AVAILABLE`.
+fn resolve_respawn_stand(target: &SpawnTarget) -> Option<RespawnStand> {
+    let dim = target.dim;
+    let block = respawn_target_block(dim, target);
+    let (x, y, z) = block;
+    let state = block_at_dim(dim, x, y, z);
+    let registry = block_registry::breg()?;
+    let stand = |role: RespawnRole, position: (f64, f64, f64), charges: u8| RespawnStand {
+        dim,
+        role,
+        block,
+        position,
+        angle: target.angle,
+        charges,
+        forced: target.forced,
+    };
+    if is_respawn_anchor_state(state) {
+        let charges = registry
+            .get_prop(state, "charges")
+            .and_then(|charges| charges.parse::<u8>().ok())
+            .unwrap_or(0);
+        // A forced target charges past an empty anchor; the anchor still has to
+        // work in this dimension.
+        if (target.forced || charges > 0) && crate::worldgen::dim_respawn_anchor_works(dim) {
+            let position = respawn_anchor_stand_position(dim, block)?;
+            return Some(stand(RespawnRole::Anchor, position, charges));
+        }
+    } else if is_bed_state(state) && crate::worldgen::dim_bed_works(dim) {
+        let facing = registry
+            .get_prop(state, "facing")
+            .and_then(|facing| horizontal_step(&facing))?;
+        let position = bed_stand_position(dim, block, facing, target.angle)?;
+        return Some(stand(RespawnRole::Bed, position, 0));
+    }
+    if !target.forced {
+        return None;
+    }
+    if !possible_to_respawn_in_this(state)
+        || !possible_to_respawn_in_this(block_at_dim(dim, x, y - 1, z))
+    {
+        return None;
+    }
+    Some(stand(
+        RespawnRole::Forced,
+        (f64::from(x) + 0.5, f64::from(y) + 0.1, f64::from(z) + 0.5),
+        0,
+    ))
+}
+
+/// `findRespawnAndUseSpawnBlock`'s anchor charge, spent inside the resolution.
+///
+/// One charge leaves the anchor only when the role is the anchor, the target was
+/// not forced, and the respawn is a death respawn — `keepAllPlayerData` (`bl` in
+/// `PlayerList.respawn`, threaded through as `findRespawnAndUseSpawnBlock`'s
+/// fourth argument) is what the End return sets, and it spends nothing.
+fn spend_respawn_anchor_charge(stand: RespawnStand, keep_all_player_data: bool) {
+    if keep_all_player_data
+        || stand.role != RespawnRole::Anchor
+        || stand.forced
+        || stand.charges == 0
+    {
+        return;
+    }
+    let (bx, by, bz) = stand.block;
+    let state = block_at_dim(stand.dim, bx, by, bz);
+    let next = match block_registry::breg() {
+        Some(registry) => registry.with_prop(
+            state,
+            "charges",
+            &respawn_anchor_consume(stand.charges).to_string(),
+        ),
+        None => return,
+    };
+    if set_block_if_dim(stand.dim, bx, by, bz, next, Some(state)) {
+        note_block_update_dim(stand.dim, bx, by, bz, next);
+    }
+}
+
+/// `PlayerList.respawn`'s tail: the anchor deplete sound. It follows every
+/// non-keep respawn whose *stand cell* holds a respawn anchor — vanilla's
+/// `BlockPos.containing(transition.position())` test — and goes to the
+/// respawning player only, not to the sound radius.
+fn send_respawn_deplete_sound(me: &Client, stand: RespawnStand, keep_all_player_data: bool) {
+    if keep_all_player_data {
+        return;
+    }
+    let Some((dx, dy, dz)) = respawn_deplete_block(&stand) else {
+        return;
+    };
+    let body = sound_pkt_named_ex(
+        "block.respawn_anchor.deplete",
+        SOUND_SOURCE_BLOCKS,
+        f64::from(dx),
+        f64::from(dy),
+        f64::from(dz),
+        1.0,
+        1.0,
+    );
+    let _ = send_packet(
+        &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+        0x68,
+        body,
+    );
+}
+
+/// The block `PlayerList.respawn` plays the anchor deplete sound at: the block
+/// containing the stand position, when that block is a respawn anchor. Vanilla
+/// sends the sound to the respawning player only, not to the radius.
+fn respawn_deplete_block(stand: &RespawnStand) -> Option<(i32, i32, i32)> {
+    let block = (
+        stand.position.0.floor() as i32,
+        stand.position.1.floor() as i32,
+        stand.position.2.floor() as i32,
+    );
+    is_respawn_anchor_state(block_at_dim(stand.dim, block.0, block.1, block.2)).then_some(block)
+}
+
+/// The respawn target a live player carries.
+///
+/// `saved_players` is authoritative: the bed use, anchor use and `/spawnpoint`
+/// paths all write it, and a session restored from disk rebuilds `spawn_pt` from
+/// it. The live `spawn_pt`/`spawn_dim` pair is the fallback for a client that has
+/// not been snapshotted yet (a test client, or the first tick after a join).
+fn player_respawn_target(me: &Client) -> Option<SpawnTarget> {
+    if let Some(target) = saved_players()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&me.uuid)
+        .and_then(|save| save.respawn)
+    {
+        return Some(target);
+    }
+    let (x, y, z, angle) = (*me.spawn_pt.lock().unwrap_or_else(|e| e.into_inner()))?;
+    Some(SpawnTarget {
+        kind: SpawnTargetKind::Legacy,
+        dim: *me.spawn_dim.lock().unwrap_or_else(|e| e.into_inner()),
+        position: (x, y, z),
+        angle,
+        forced: false,
+    })
+}
+
+/// `ServerPlayer.findRespawnPositionAndUseSpawnBlock`: resolve the player's
+/// stored target, spend the anchor charge the resolution owes, and report the
+/// destination and stand angle. `None` means the respawn has no block to stand
+/// on and must fall back to the world spawn with `NO_RESPAWN_BLOCK_AVAILABLE`;
+/// the deplete sound is the respawn's last packet, so the caller sends it with
+/// [`send_respawn_deplete_sound`] once the dimension switch is out.
+fn take_respawn_stand(me: &Client, keep_all_player_data: bool) -> Option<RespawnStand> {
+    let target = player_respawn_target(me)?;
+    let stand = resolve_respawn_stand(&target)?;
+    spend_respawn_anchor_charge(stand, keep_all_player_data);
+    Some(stand)
 }
 
 fn broadcast_in<F: Fn(&Client) -> (i64, Vec<u8>)>(audience: &[Arc<Client>], me_eid: i32, mk: F) {
@@ -10797,6 +11189,13 @@ fn enter_portal(
             live_end_dragon_fight_arrival();
             (DimId::End, landing)
         } else {
+            // `EndPortalBlock.entityInside` → `ServerPlayer.showEndCredits`: the
+            // WIN_GAME event is the first packet of the return, before the
+            // respawn the client then asks for with PERFORM_RESPAWN. That
+            // respawn is `PlayerList.respawn(player, true, CHANGED_DIMENSION)`,
+            // the keep-all-data variant — which is also why it spends no anchor
+            // charge and plays no deplete sound.
+            send_win_game_event(me);
             let (sdim, sx, sy, sz) = {
                 let spawn = *me.spawn_pt.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(pos) = spawn {
@@ -10811,9 +11210,6 @@ fn enter_portal(
                 }
             };
             switch_client_dimension(me, sdim, (sx, sy, sz, yaw, pitch), view);
-            // Leaving the End through the portal triggers vanilla's WIN_GAME:
-            // 1.0 rolls the credits the first time, 0.0 on later exits.
-            send_win_game_event(me);
             (sdim, (sx, sy, sz))
         }
     } else {
@@ -24524,6 +24920,501 @@ mod p5c_live_tests {
                 Some(1),
                 "the blocked eat keeps the fruit"
             );
+        }
+
+        /// `respawn_anchor`'s 25 offsets in `RespawnAnchorBlock.<clinit>` order:
+        /// the eight-neighbour ring, the ring one block up, the ring one block
+        /// down, and the cell above the anchor **last**. With the whole ring
+        /// free a charged anchor stands the player beside itself — never on top.
+        #[test]
+        fn respawn_anchor_stand_position_follows_the_vanilla_offset_order() {
+            crate::test_support::require_vanilla_data();
+            let _guard = world_guard();
+            let mut cells = DimCells::new();
+            let (x, y, z) = (8, 70, 8);
+            for dx in -3..=3 {
+                for dz in -3..=3 {
+                    for dy in -1..=2 {
+                        cells.set(DimId::Nether, x + dx, y + dy, z + dz, 0);
+                    }
+                    cells.set(
+                        DimId::Nether,
+                        x + dx,
+                        y - 1,
+                        z + dz,
+                        name_to_state("netherrack").unwrap(),
+                    );
+                }
+            }
+            cells.set(
+                DimId::Nether,
+                x,
+                y,
+                z,
+                name_to_state("respawn_anchor").unwrap(),
+            );
+            assert_eq!(
+                RESPAWN_ANCHOR_STAND_OFFSETS[24],
+                (0, 1, 0),
+                "the cell above the anchor is the last offset"
+            );
+            assert_eq!(
+                respawn_anchor_stand_position(DimId::Nether, (x, y, z)),
+                Some((f64::from(x) + 0.5, f64::from(y), f64::from(z) - 0.5)),
+                "the first ring offset (0, 0, -1) wins over the free cell above"
+            );
+        }
+
+        /// `BedBlock.findStandUpPosition` reads the block's own `facing` and never
+        /// asks which half the target names — the old head-only restriction
+        /// rejected a foot position outright. The stored encoding the bed use
+        /// path writes (the head's stand cell, one block above the head) resolves
+        /// back to the bed block.
+        #[test]
+        fn bed_stand_position_resolves_either_half_from_the_stored_encoding() {
+            crate::test_support::require_vanilla_data();
+            let _guard = world_guard();
+            let registry = crate::block_registry::breg().unwrap();
+            let bed = name_to_state("red_bed").unwrap();
+            let head_state = registry.with_prop(bed, "part", "head");
+            let mut cells = DimCells::new();
+            let (x, y, z) = (24, 70, 24);
+            // facing=north: the foot is at (x, y, z), the head at (x, y, z - 1).
+            for dx in -1..=2 {
+                for dz in -2..=1 {
+                    cells.set(DimId::Overworld, x + dx, y, z + dz, 0);
+                    cells.set(DimId::Overworld, x + dx, y + 1, z + dz, 0);
+                    cells.set(
+                        DimId::Overworld,
+                        x + dx,
+                        y - 1,
+                        z + dz,
+                        name_to_state("stone").unwrap(),
+                    );
+                }
+            }
+            cells.set(DimId::Overworld, x, y, z, bed);
+            cells.set(DimId::Overworld, x, y, z - 1, head_state);
+            let target = |position: (f64, f64, f64)| SpawnTarget {
+                kind: SpawnTargetKind::Bed,
+                dim: DimId::Overworld,
+                position,
+                angle: 0.0,
+                forced: false,
+            };
+            // The bed use path records the head's stand cell: (head + 0.5, y + 1).
+            let head = resolve_respawn_stand(&target((
+                f64::from(x) + 0.5,
+                f64::from(y) + 1.0,
+                f64::from(z) - 1.0 + 0.5,
+            )))
+            .expect("the head's stand cell resolves");
+            assert_eq!(head.role, RespawnRole::Bed);
+            assert_eq!(head.block, (x, y, z - 1));
+            assert_eq!(
+                head.position,
+                (f64::from(x) + 1.5, f64::from(y), f64::from(z) - 0.5),
+                "side=clockwise(north)=east, so the first offset is +x"
+            );
+            // A target that names the foot block resolves the same bed, from the
+            // foot: vanilla never requires the head.
+            let foot = resolve_respawn_stand(&target((
+                f64::from(x),
+                f64::from(y),
+                f64::from(z),
+            )))
+            .expect("a foot position resolves");
+            assert_eq!(foot.role, RespawnRole::Bed);
+            assert_eq!(foot.block, (x, y, z));
+            assert_eq!(
+                foot.position,
+                (f64::from(x) + 1.5, f64::from(y), f64::from(z) + 0.5)
+            );
+        }
+
+        /// A bed stacked on a bed searches around the lower half as well: with
+        /// every upper ring cell floorless, the lower ring answers. Without the
+        /// lower bed the same layout has no stand cell at all.
+        #[test]
+        fn stacked_bed_searches_the_lower_half() {
+            crate::test_support::require_vanilla_data();
+            let _guard = world_guard();
+            let registry = crate::block_registry::breg().unwrap();
+            let bed = name_to_state("red_bed").unwrap();
+            let head_state = registry.with_prop(bed, "part", "head");
+            let mut cells = DimCells::new();
+            let (x, y, z) = (28, 70, 28);
+            for dx in -2..=2 {
+                for dz in -2..=2 {
+                    for dy in 0..=2 {
+                        cells.set(DimId::Overworld, x + dx, y + dy, z + dz, 0);
+                    }
+                    cells.set(
+                        DimId::Overworld,
+                        x + dx,
+                        y - 1,
+                        z + dz,
+                        name_to_state("stone").unwrap(),
+                    );
+                }
+            }
+            let target = SpawnTarget {
+                kind: SpawnTargetKind::Bed,
+                dim: DimId::Overworld,
+                position: (f64::from(x) + 0.5, f64::from(y) + 2.0, f64::from(z) - 1.0 + 0.5),
+                angle: 0.0,
+                forced: false,
+            };
+            cells.set(DimId::Overworld, x, y + 1, z, bed);
+            cells.set(DimId::Overworld, x, y + 1, z - 1, head_state);
+            assert_eq!(
+                resolve_respawn_stand(&target),
+                None,
+                "the upper bed alone has no floor under any ring cell"
+            );
+            cells.set(DimId::Overworld, x, y, z, bed);
+            cells.set(DimId::Overworld, x, y, z - 1, head_state);
+            let stand = resolve_respawn_stand(&target).expect("the lower bed answers");
+            assert_eq!(stand.role, RespawnRole::Bed);
+            assert_eq!(stand.block, (x, y + 1, z - 1));
+            assert_eq!(
+                stand.position,
+                (f64::from(x) + 1.5, f64::from(y), f64::from(z) - 0.5),
+                "the stand cell comes from the lower half's ring"
+            );
+        }
+
+        /// `findRespawnAndUseSpawnBlock` spends exactly one anchor charge, and
+        /// only on a death respawn of an unforced target: the End return's
+        /// `keepAllPlayerData` respawn and a forced `/spawnpoint` target spend
+        /// nothing.
+        #[test]
+        fn anchor_charge_is_spent_only_by_an_unforced_death_respawn() {
+            crate::test_support::require_vanilla_data();
+            let _guard = world_guard();
+            let registry = crate::block_registry::breg().unwrap();
+            let mut cells = DimCells::new();
+            let (x, y, z) = (12, 70, 12);
+            for dx in -2..=2 {
+                for dz in -2..=2 {
+                    for dy in -1..=1 {
+                        cells.set(DimId::Nether, x + dx, y + dy, z + dz, 0);
+                    }
+                    cells.set(
+                        DimId::Nether,
+                        x + dx,
+                        y - 1,
+                        z + dz,
+                        name_to_state("netherrack").unwrap(),
+                    );
+                }
+            }
+            cells.set(
+                DimId::Nether,
+                x,
+                y,
+                z,
+                registry.with_prop(
+                    name_to_state("respawn_anchor").unwrap(),
+                    "charges",
+                    "2",
+                ),
+            );
+            let charges = || {
+                crate::block_registry::breg().and_then(|registry| {
+                    registry.get_prop(block_at_dim(DimId::Nether, x, y, z), "charges")
+                })
+                .and_then(|charges| charges.parse::<u8>().ok())
+            };
+            let target = SpawnTarget {
+                kind: SpawnTargetKind::Anchor,
+                dim: DimId::Nether,
+                position: (f64::from(x) + 0.5, f64::from(y) + 0.5, f64::from(z) + 0.5),
+                angle: 90.0,
+                forced: false,
+            };
+            let (me, mut peer) = loopback_client("b31banchor", 0x7b02);
+            let stand = resolve_respawn_stand(&target).expect("the anchor resolves");
+            assert_eq!(stand.role, RespawnRole::Anchor);
+            assert_eq!(stand.charges, 2);
+            assert_eq!(stand.angle, 90.0);
+            spend_respawn_anchor_charge(stand, false);
+            assert_eq!(charges(), Some(1), "a death respawn spends one charge");
+            let stand = resolve_respawn_stand(&target).expect("the anchor still resolves");
+            spend_respawn_anchor_charge(stand, true);
+            assert_eq!(charges(), Some(1), "keepAllPlayerData spends nothing");
+            let forced = SpawnTarget {
+                forced: true,
+                ..target
+            };
+            let stand = resolve_respawn_stand(&forced).expect("a forced target resolves");
+            spend_respawn_anchor_charge(stand, false);
+            assert_eq!(charges(), Some(1), "a forced target spends nothing");
+            // The deplete sound is the tail of the respawn, and its rule is the
+            // stand cell's own block — never the anchor the target names. No
+            // stand cell can be the anchor block, so a ring/above respawn sends
+            // nothing; a target whose stand cell *is* an anchor does.
+            send_respawn_deplete_sound(&me, stand, false);
+            assert!(
+                !drain_packets(&mut peer).iter().any(|(id, _)| *id == 0x68),
+                "a ring stand cell is no deplete sound"
+            );
+            let on_anchor = RespawnStand {
+                position: (f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5),
+                ..stand
+            };
+            send_respawn_deplete_sound(&me, on_anchor, false);
+            let sound = drain_packets(&mut peer);
+            assert!(
+                sound.iter().any(|(id, body)| *id == 0x68
+                    && String::from_utf8_lossy(body).contains("block.respawn_anchor.deplete")),
+                "the deplete sound names block.respawn_anchor.deplete, got {sound:?}"
+            );
+            send_respawn_deplete_sound(&me, on_anchor, true);
+            assert!(
+                !drain_packets(&mut peer).iter().any(|(id, _)| *id == 0x68),
+                "keepAllPlayerData plays no deplete sound"
+            );
+        }
+
+        /// An empty anchor refuses an unforced respawn (`charges > 0` gate) and
+        /// accepts a forced one, and a forced `/spawnpoint` over open air lands on
+        /// vanilla's `y + 0.1` centre.
+        #[test]
+        fn forced_targets_use_the_possible_to_respawn_fallback() {
+            crate::test_support::require_vanilla_data();
+            let _guard = world_guard();
+            let mut cells = DimCells::new();
+            let (x, y, z) = (16, 70, 16);
+            for dx in -2..=2 {
+                for dz in -2..=2 {
+                    for dy in -1..=2 {
+                        cells.set(DimId::Nether, x + dx, y + dy, z + dz, 0);
+                    }
+                    cells.set(
+                        DimId::Nether,
+                        x + dx,
+                        y - 1,
+                        z + dz,
+                        name_to_state("netherrack").unwrap(),
+                    );
+                }
+            }
+            cells.set(
+                DimId::Nether,
+                x,
+                y,
+                z,
+                name_to_state("respawn_anchor").unwrap(),
+            );
+            let anchor = SpawnTarget {
+                kind: SpawnTargetKind::Anchor,
+                dim: DimId::Nether,
+                position: (f64::from(x) + 0.5, f64::from(y) + 0.5, f64::from(z) + 0.5),
+                angle: 0.0,
+                forced: false,
+            };
+            assert_eq!(
+                resolve_respawn_stand(&anchor),
+                None,
+                "an empty anchor only works for a forced target"
+            );
+            let forced_anchor = SpawnTarget {
+                forced: true,
+                ..anchor
+            };
+            let stand = resolve_respawn_stand(&forced_anchor).expect("forced anchors work");
+            assert_eq!(stand.role, RespawnRole::Anchor);
+            assert_eq!(
+                stand.position,
+                (f64::from(x) + 0.5, f64::from(y), f64::from(z) - 0.5),
+                "the ring is searched before the cell above"
+            );
+            // `/spawnpoint` over open air: `isPossibleToRespawnInThis` accepts a
+            // cell that is neither solid nor liquid, and the feet sit at y+0.1.
+            let air = SpawnTarget {
+                kind: SpawnTargetKind::Legacy,
+                dim: DimId::Nether,
+                position: (f64::from(x) + 2.5, f64::from(y) + 1.0, f64::from(z) + 2.5),
+                angle: 0.0,
+                forced: true,
+            };
+            let stand = resolve_respawn_stand(&air).expect("a forced air cell works");
+            assert_eq!(stand.role, RespawnRole::Forced);
+            assert_eq!(
+                stand.position,
+                (f64::from(x) + 2.5, f64::from(y) + 1.1, f64::from(z) + 2.5)
+            );
+            assert_eq!(
+                resolve_respawn_stand(&SpawnTarget {
+                    forced: false,
+                    ..air
+                }),
+                None,
+                "an unforced target over open air is the missing-respawn case"
+            );
+        }
+
+        /// The death respawn of a player with no usable respawn block sends
+        /// GameEvent 0 (`NO_RESPAWN_BLOCK_AVAILABLE`, param 0.0) — the packet the
+        /// client turns into `block.minecraft.spawn.not_valid` — and sends no chat
+        /// line of its own. The respawned player keeps no spawn point.
+        #[test]
+        fn death_respawn_without_a_block_sends_the_no_respawn_game_event() {
+            crate::test_support::require_vanilla_data();
+            let _guard = world_guard();
+            let (me, mut peer) = loopback_client("b31bnobed", 0x7b03);
+            saved_players()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&me.uuid);
+            *me.spawn_pt.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *me.hp.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
+            // An unforced target on a solid block: no bed, no anchor, no fallback.
+            let stone = SpawnTarget {
+                kind: SpawnTargetKind::Legacy,
+                dim: DimId::Overworld,
+                position: (0.5, 0.5, 0.5),
+                angle: 0.0,
+                forced: false,
+            };
+            let inventory = me.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let mut snapshot = PlayerSave::capture(&me, client_dim_pos(&me), &inventory);
+            snapshot.respawn = Some(stone);
+            saved_players()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(me.uuid, snapshot);
+            let now = Instant::now();
+            let mut cx = PlayPacketContext {
+                me: &me,
+                retry_chunks: &mut false,
+                keepalive: &mut connection_limits::KeepaliveState::new(now),
+                keepalive_sent_at: &mut None,
+                view: &mut 2,
+                held_slot: &mut 0,
+                chat_throttle: &mut connection_limits::ChatThrottle::new(now),
+                move_guard: &mut ingress_guard::MovementFloodGuard::new(),
+            };
+            assert!(matches!(
+                play_c2s_client_command(&mut cx, &[0x00]),
+                PlayPacketControl::Handled
+            ));
+            let packets = drain_packets(&mut peer);
+            assert!(
+                packets.iter().any(|(id, body)| {
+                    *id == 0x22
+                        && body.len() == 5
+                        && body[0] == 0
+                        && f32::from_be_bytes(body[1..5].try_into().unwrap()) == 0.0
+                }),
+                "GameEvent 0 NO_RESPAWN_BLOCK_AVAILABLE, got {packets:?}"
+            );
+            assert_eq!(
+                *me.spawn_pt.lock().unwrap_or_else(|e| e.into_inner()),
+                None,
+                "the respawned player carries no spawn point"
+            );
+            assert_eq!(
+                saved_players()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&me.uuid)
+                    .and_then(|save| save.respawn),
+                None,
+                "the stored target is cleared, like copyRespawnPosition's skip"
+            );
+            saved_players()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&me.uuid);
+        }
+
+        /// The End return sends WIN_GAME before the respawn packet it triggers,
+        /// and the respawn that follows is the keep-all-data variant: a charged
+        /// anchor at the spawn point keeps its charge.
+        #[test]
+        fn end_return_sends_win_game_before_the_respawn_and_keeps_anchor_charges() {
+            crate::test_support::require_vanilla_data();
+            let _guard = world_guard();
+            let _rules = Rules::take(&[
+                "playersNetherPortalDefaultDelay",
+                "playersNetherPortalCreativeDelay",
+            ]);
+            _rules.set("playersNetherPortalDefaultDelay", 0);
+            let (me, mut peer) = loopback_client("b31bendout", 0x7b04);
+            let registry = crate::block_registry::breg().unwrap();
+            let mut cells = DimCells::new();
+            let (x, y, z) = (32, 70, 32);
+            for dx in -2..=2 {
+                for dz in -2..=2 {
+                    for dy in -1..=1 {
+                        cells.set(DimId::Nether, x + dx, y + dy, z + dz, 0);
+                    }
+                    cells.set(
+                        DimId::Nether,
+                        x + dx,
+                        y - 1,
+                        z + dz,
+                        name_to_state("netherrack").unwrap(),
+                    );
+                }
+            }
+            cells.set(
+                DimId::Nether,
+                x,
+                y,
+                z,
+                registry.with_prop(
+                    name_to_state("respawn_anchor").unwrap(),
+                    "charges",
+                    "3",
+                ),
+            );
+            let inventory = me.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let mut snapshot = PlayerSave::capture(&me, client_dim_pos(&me), &inventory);
+            snapshot.respawn = Some(SpawnTarget {
+                kind: SpawnTargetKind::Anchor,
+                dim: DimId::Nether,
+                position: (f64::from(x) + 0.5, f64::from(y) + 0.5, f64::from(z) + 0.5),
+                angle: 0.0,
+                forced: false,
+            });
+            saved_players()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(me.uuid, snapshot);
+            *me.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::End;
+            *me.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+                (5.5, 61.0, 5.5, 0.0, 0.0, true);
+            *me.lastp.lock().unwrap_or_else(|e| e.into_inner()) = (5.5, 61.0, 5.5);
+            *me.spawn_dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Nether;
+            *me.spawn_pt.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((f64::from(x) + 0.5, f64::from(y), f64::from(z) - 0.5, 0.0));
+            cells.set(DimId::End, 5, 61, 5, end_portal_state());
+            assert!(tick_portal(&me, 2), "the exit portal warps");
+            let packets = drain_packets(&mut peer);
+            let win = packets
+                .iter()
+                .position(|(id, body)| *id == 0x22 && body.len() == 5 && body[0] == 4)
+                .expect("WIN_GAME rides the wire");
+            let respawn = packets
+                .iter()
+                .position(|(id, _)| *id == 0x47)
+                .expect("the respawn packet rides the wire");
+            assert!(
+                win < respawn,
+                "WIN_GAME precedes the respawn packet, got {packets:?}"
+            );
+            assert_eq!(
+                registry.get_prop(block_at_dim(DimId::Nether, x, y, z), "charges"),
+                Some("3".to_string()),
+                "the keepAllPlayerData respawn spends no anchor charge"
+            );
+            saved_players()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&me.uuid);
         }
     }
 

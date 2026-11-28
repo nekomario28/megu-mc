@@ -110,15 +110,13 @@ fn play_c2s_client_command(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPack
             body,
         );
     } else if action == Some(0) && sl.is_empty() {
-        drop_player_items_on_death(&me);
-        let restored_health = max_hp_of(&me.name);
-        {
-            let mut health = me.hp.lock().unwrap_or_else(|e| e.into_inner());
-            if *health > 0.0 {
-                return PlayPacketControl::Skip;
-            }
-            *health = restored_health;
+        // `ServerGamePacketListenerImpl.handleClientCommand`: PERFORM_RESPAWN is
+        // ignored while the player is alive, before any death handling runs.
+        if *me.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0 {
+            return PlayPacketControl::Skip;
         }
+        drop_player_items_on_death(&me);
+        *me.hp.lock().unwrap_or_else(|e| e.into_inner()) = max_hp_of(&me.name);
         // `ServerPlayer.stopRiding` on death: the respawn starts
         // unmounted wherever the death happened.
         player_dismount(&me, false);
@@ -127,129 +125,70 @@ fn play_c2s_client_command(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPack
             .unwrap_or_else(|e| e.into_inner())
             .remove(&me.eid);
         close_live_menu(&me, true, true);
-        let bed_respawn = saved_players()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&me.uuid)
-            .and_then(|save| save.respawn)
-            .filter(|target| target.kind == SpawnTargetKind::Bed);
-        if let Some(target) = bed_respawn {
-            let head = (
-                target.position.0.floor() as i32,
-                target.position.1.floor() as i32 - 1,
-                target.position.2.floor() as i32,
-            );
-            let bed_exists = block_registry::breg().is_some_and(|registry| {
-                let state = block_at_dim(target.dim, head.0, head.1, head.2);
-                let name = registry.name_of(state);
-                (registry.in_tag(state, "minecraft:beds") || name.ends_with("_bed"))
-                    && registry.get_prop(state, "part").as_deref() == Some("head")
-            });
-            if !bed_exists || bed_stand_position(target.dim, head).is_none() {
-                *me.spawn_pt.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                *me.spawn_dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Overworld;
-                if let Some(save) = saved_players()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get_mut(&me.uuid)
-                {
-                    save.respawn = None;
-                }
-                let _ = send_packet(
-                    &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
-                    0x4c,
-                    translate_component_nbt("block.minecraft.spawn.not_valid"),
-                );
-            } else if let Some((sx, sy, sz)) = bed_stand_position(target.dim, head) {
-                *me.spawn_pt.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some((sx, sy, sz, target.angle));
-            }
-        }
-        let anchor_respawn = saved_players()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&me.uuid)
-            .and_then(|save| save.respawn)
-            .filter(|target| target.kind == SpawnTargetKind::Anchor);
-        if let Some(target) = anchor_respawn {
-            let anchor = (
-                target.position.0.floor() as i32,
-                target.position.1.floor() as i32 - 1,
-                target.position.2.floor() as i32,
-            );
-            let state = block_at_dim(target.dim, anchor.0, anchor.1, anchor.2);
-            let charges = block_registry::breg().and_then(|registry| {
-                (registry.name_of(state) == "minecraft:respawn_anchor")
-                    .then(|| registry.get_prop(state, "charges")?.parse::<u8>().ok())
-                    .flatten()
-            });
-            let anchor_works = target.dim == DimId::Nether
-                || crate::worldgen::dimension_spec(target.dim)
-                    .is_some_and(|spec| spec.respawn_anchor_works);
-            let valid = anchor_works && charges.is_some_and(|charges| charges > 0);
-            if !valid || respawn_anchor_stand_position(target.dim, anchor).is_none() {
-                *me.spawn_pt.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                *me.spawn_dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Overworld;
-                if let Some(save) = saved_players()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get_mut(&me.uuid)
-                {
-                    save.respawn = None;
-                }
-                let _ = send_packet(
-                    &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
-                    0x4c,
-                    translate_component_nbt("block.minecraft.spawn.not_valid"),
-                );
-            } else if let (Some(charges), Some((sx, sy, sz))) =
-                (charges, respawn_anchor_stand_position(target.dim, anchor))
-            {
-                // The typed target still names the anchor block;
-                // only the live respawn coordinate is replaced by
-                // the resolved stand position. A successful Nether
-                // anchor respawn spends exactly one charge.
-                if let Some(reg) = block_registry::breg() {
-                    let new_state = reg.with_prop(
-                        state,
-                        "charges",
-                        &respawn_anchor_consume(charges).to_string(),
-                    );
-                    if set_block_if_dim(
-                        target.dim,
-                        anchor.0,
-                        anchor.1,
-                        anchor.2,
-                        new_state,
-                        Some(state),
-                    ) {
-                        note_block_update_dim(target.dim, anchor.0, anchor.1, anchor.2, new_state);
-                    }
-                }
-                *me.spawn_pt.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some((sx, sy, sz, target.angle));
-            }
-        }
+        // `PlayerList.respawn(player, false, KILLED)`: the stored target resolves
+        // against the block that is really there — anchor, bed, or a forced
+        // `/spawnpoint` cell — and a death respawn is the one that spends an
+        // anchor charge and plays the deplete sound.
+        let stand = take_respawn_stand(&me, false);
         // P2-3-S4: respawn in the dimension the spawn point belongs to. A
         // death in the Nether returns to the Overworld bed/world spawn when that
         // is where the spawn point was set, with a full window rebuild.
-        let (sdim, (rx, ry, rz, yaw)) = {
-            let sdim = me.spawn_dim.lock().unwrap_or_else(|e| e.into_inner());
-            let point = *me.spawn_pt.lock().unwrap_or_else(|e| e.into_inner());
-            match point {
-                Some(point) => (*sdim, point),
-                None => {
-                    // `spawnRadius`: a bedless respawn scatters onto safe
-                    // ground inside the radius square around world spawn.
-                    let w = *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+        let (sdim, (rx, ry, rz, yaw)) = match stand {
+            Some(stand) => {
+                *me.spawn_pt.lock().unwrap_or_else(|e| e.into_inner()) = Some((
+                    stand.position.0,
+                    stand.position.1,
+                    stand.position.2,
+                    stand.angle,
+                ));
+                *me.spawn_dim.lock().unwrap_or_else(|e| e.into_inner()) = stand.dim;
+                (
+                    stand.dim,
                     (
-                        DimId::Overworld,
-                        resolve_safe_world_spawn_pos(DimId::Overworld, w),
-                    )
+                        stand.position.0,
+                        stand.position.1,
+                        stand.position.2,
+                        stand.angle,
+                    ),
+                )
+            }
+            None => {
+                // `DimensionTransition.missingRespawnBlock`: the respawned
+                // player carries no respawn point, and the client is told to
+                // print `block.minecraft.spawn.not_valid` by GameEvent 0
+                // (`NO_RESPAWN_BLOCK_AVAILABLE`, param 0.0) — the client owns
+                // that message, so the server sends no chat line for it.
+                *me.spawn_pt.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *me.spawn_dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Overworld;
+                if let Some(save) = saved_players()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(&me.uuid)
+                {
+                    save.respawn = None;
                 }
+                let mut game_event = vec![0u8];
+                game_event.extend_from_slice(&0f32.to_be_bytes());
+                let _ = send_packet(
+                    &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                    0x22,
+                    game_event,
+                );
+                // `spawnRadius`: a bedless respawn scatters onto safe ground
+                // inside the radius square around world spawn.
+                let w = *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    DimId::Overworld,
+                    resolve_safe_world_spawn_pos(DimId::Overworld, w),
+                )
             }
         };
         switch_client_dimension(&me, sdim, (rx, ry, rz, yaw, 0.0), view);
+        // `PlayerList.respawn`'s tail: the anchor deplete sound, for a stand cell
+        // that is itself a respawn anchor.
+        if let Some(stand) = stand {
+            send_respawn_deplete_sound(&me, stand, false);
+        }
         reset_player_food(&me);
         let _ = send_player_xp(&me, |_| Ok(()));
         {

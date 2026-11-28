@@ -8523,9 +8523,30 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                         return "Invalid spawn angle".into();
                     };
                     let dim = cmd_dim(ctx);
-                    let mut spawn_dim = c.spawn_dim.lock().unwrap_or_else(|e| e.into_inner());
+                    // `SetSpawnCommand`: `setRespawnPosition(dimension, pos,
+                    // angle, true, false)` — forced, with the command's own
+                    // success line standing in for vanilla's
+                    // `block.minecraft.set_spawn`. The saved row carries the
+                    // target so a respawn, and the playerdata `Spawn*` tags,
+                    // see it; the bed/anchor role is resolved from the block at
+                    // those coordinates when the player respawns, never stored.
                     *c.spawn_pt.lock().unwrap_or_else(|e| e.into_inner()) = Some((x, y, z, yaw));
-                    *spawn_dim = dim;
+                    *c.spawn_dim.lock().unwrap_or_else(|e| e.into_inner()) = dim;
+                    {
+                        let inventory = c.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        let mut snapshot = PlayerSave::capture(&c, client_dim_pos(&c), &inventory);
+                        snapshot.respawn = Some(SpawnTarget {
+                            kind: SpawnTargetKind::Legacy,
+                            dim,
+                            position: (x, y, z),
+                            angle: yaw,
+                            forced: true,
+                        });
+                        saved_players()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(c.uuid, snapshot);
+                    }
                     format!("Set spawn point to {x}, {y}, {z} facing {yaw} for {}", c.name)
                 }
             }
