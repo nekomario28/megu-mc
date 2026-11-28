@@ -28,6 +28,14 @@ const FRICTION_SPEED_COEFFICIENT: f32 = 0.21600002;
 // `LivingEntity.handleRelativeFrictionAndCalculateMovement`: the upward velocity a
 // climbable block grants on a collision, before the ground drag is applied.
 const CLIMBABLE_VELOCITY: f64 = 0.2;
+// `LocalPlayer.aiStep` adds `flyingSpeed * 3.0` to the vertical velocity of a
+// flying tick before `travel` runs. `Abilities.getFlyingSpeed` defaults to 0.05F
+// and the scale is the float constant 3.0, so the impulse is the widened
+// single-precision product.
+const FLY_VERTICAL_IMPULSE: f64 = (0.05f32 * 3.0) as f64;
+// `Player.travel` replaces the flying vertical velocity with the value the tick
+// started with times 0.6, after `super.travel` has moved the player.
+const FLY_VERTICAL_RETENTION: f64 = 0.6;
 // `LivingEntity.getFluidJumpThreshold` bounds.
 const EYE_HEIGHT_JUMP_THRESHOLD: f64 = 0.4;
 
@@ -452,12 +460,15 @@ pub fn step_player_physics(
         let horizontal = relative_input(strafe, forward, fly_speed, yaw);
         delta[0] += horizontal[0];
         delta[2] += horizontal[2];
-        delta[1] = match (input.jump, input.sneak) {
-            (true, false) => 0.15,
-            (false, true) => -0.15,
+        // `LocalPlayer.aiStep` adds the ascent/descent impulse to the velocity the
+        // tick starts with rather than replacing it, so a held jump accumulates
+        // towards 0.225 and a held sneak towards -0.225 instead of a flat 0.15.
+        delta[1] += match (input.jump, input.sneak) {
+            (true, false) => FLY_VERTICAL_IMPULSE,
+            (false, true) => -FLY_VERTICAL_IMPULSE,
             _ => 0.0,
         };
-        (0.91, 0.6, 0.0)
+        (0.91, FLY_VERTICAL_RETENTION, 0.0)
     } else if state.elytra_flying {
         // `Entity.limitFallDistance` runs before the glide math: a shallow
         // glide caps the stored fall distance at 1.0, while a steep dive
@@ -552,6 +563,10 @@ pub fn step_player_physics(
         };
         (horizontal_drag, VERTICAL_DRAG, gravity)
     };
+    // `Player.travel` samples this before `super.travel`, so the flying branch's
+    // 0.6 retention carries the pre-move value and ignores whatever the collision
+    // sweep or a stuck block did to the y axis.
+    let pre_move_vertical = delta[1];
 
     if was_grounded && input.sneak && !state.in_water && !state.in_lava && !state.is_creative_flying
     {
@@ -616,7 +631,9 @@ pub fn step_player_physics(
     } else {
         delta[2] * horizontal_drag
     };
-    state.vel[1] = if state.elytra_flying {
+    state.vel[1] = if state.is_creative_flying {
+        pre_move_vertical * vertical_drag
+    } else if state.elytra_flying {
         delta[1] * vertical_drag
     } else if state.in_water || state.in_lava {
         delta[1] * vertical_drag - fluid_gravity
@@ -866,5 +883,135 @@ mod elytra_tests {
         assert_eq!(elytra_wall_impact_damage(10.0, 5.0), 47.0);
         assert_eq!(elytra_wall_impact_damage(5.0, 4.9), 0.0);
         assert_eq!(elytra_wall_impact_damage(1.0, 1.0), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod creative_flight_tests {
+    use super::*;
+
+    fn no_fluid(_: i32, _: i32, _: i32) -> Result<FluidCell, Error> {
+        Ok(FluidCell::default())
+    }
+
+    fn flying() -> PlayerPhysicsState {
+        PlayerPhysicsState {
+            is_creative_flying: true,
+            ..Default::default()
+        }
+    }
+
+    fn tick(
+        state: PlayerPhysicsState,
+        jump: bool,
+        sneak: bool,
+        shapes: &[Aabb],
+    ) -> PhysicsStepOutcome {
+        step_player_physics(
+            state,
+            PlayerInputState {
+                jump,
+                sneak,
+                ..Default::default()
+            },
+            SurfaceKind::Normal,
+            shapes,
+            no_fluid,
+        )
+        .expect("flying tick")
+    }
+
+    /// `LocalPlayer.aiStep` adds `flyingSpeed * 3.0` (0.05 * 3 = 0.15) to the
+    /// velocity the tick starts with, and `Player.travel` keeps 0.6 of that sum.
+    /// The stored velocity therefore follows `v <- 0.6 * (v + 0.15)` and
+    /// converges on 0.225 blocks/tick; each tick still moves `v + 0.15` blocks.
+    #[test]
+    fn held_jump_accumulates_to_vanilla_flying_convergence() {
+        let mut state = flying();
+        let mut carried = 0.0f64;
+        let mut last_moved = 0.0f64;
+        for _ in 0..40 {
+            let start = state.pos[1];
+            let outcome = tick(state, true, false, &[]);
+            let moved = outcome.state.pos[1] - start;
+            assert!(
+                (moved - (carried + FLY_VERTICAL_IMPULSE)).abs() < 1e-9,
+                "the tick moves the pre-retention value {carried} + impulse, got {moved}"
+            );
+            carried = (carried + FLY_VERTICAL_IMPULSE) * FLY_VERTICAL_RETENTION;
+            last_moved = moved;
+            state = outcome.state;
+            assert!((state.vel[1] - carried).abs() < 1e-9);
+        }
+        assert!(
+            (state.vel[1] - 0.225).abs() < 1e-6,
+            "vanilla converges on 0.225 blocks/tick, got {}",
+            state.vel[1]
+        );
+        assert!(
+            (last_moved - 0.375).abs() < 1e-3,
+            "the converged tick moves 0.375 blocks, got {last_moved}"
+        );
+    }
+
+    /// A held sneak mirrors the ascent: the same impulse downwards converges on
+    /// -0.225 instead of the flat -0.15 the assignment produced.
+    #[test]
+    fn held_sneak_accumulates_to_the_negative_convergence() {
+        let mut state = flying();
+        for _ in 0..40 {
+            state = tick(state, false, true, &[]).state;
+        }
+        assert!(
+            (state.vel[1] + 0.225).abs() < 1e-6,
+            "vanilla converges on -0.225 blocks/tick, got {}",
+            state.vel[1]
+        );
+        assert!(state.pos[1] < 0.0);
+    }
+
+    /// Neither key carries an impulse, so the stored velocity decays by 0.6 per
+    /// tick and the player hovers instead of being pinned to zero.
+    #[test]
+    fn no_vertical_input_decays_the_flying_velocity() {
+        let mut state = flying();
+        state.vel = [0.0, 0.225, 0.0];
+        for expected in [0.135, 0.081, 0.0486] {
+            state = tick(state, false, false, &[]).state;
+            assert!((state.vel[1] - expected).abs() < 1e-9);
+        }
+    }
+
+    /// `LocalPlayer.aiStep` decrements for sneak and increments for jump, so
+    /// holding both leaves `j = 0` and no impulse at all.
+    #[test]
+    fn jump_and_sneak_together_cancel_the_flying_impulse() {
+        let mut state = flying();
+        state.vel = [0.0, 0.225, 0.0];
+        let outcome = tick(state, true, true, &[]);
+        assert!((outcome.state.vel[1] - 0.135).abs() < 1e-9);
+    }
+
+    /// `Player.travel` assigns `0.6 * d` after `super.travel`, where `d` is
+    /// sampled before the move, so a ceiling cannot clear the retained velocity
+    /// the way `Entity.move` clears the collided displacement.
+    #[test]
+    fn ceiling_contact_keeps_the_retained_flying_velocity() {
+        let mut state = flying();
+        let head = state.aabb().max[1];
+        let ceiling = [Aabb {
+            min: [-1.0, head, -1.0],
+            max: [1.0, head + 1.0, 1.0],
+        }];
+        let first = tick(state, true, false, &ceiling);
+        state = first.state;
+        assert!(state.pos[1] < 1e-6, "the ceiling blocks the ascent");
+        assert!((state.vel[1] - FLY_VERTICAL_IMPULSE * FLY_VERTICAL_RETENTION).abs() < 1e-12);
+        assert!(!state.on_ground);
+        let second = tick(state, true, false, &ceiling);
+        assert!(second.state.pos[1] < 1e-6);
+        let expected = (FLY_VERTICAL_IMPULSE * FLY_VERTICAL_RETENTION + FLY_VERTICAL_IMPULSE)
+            * FLY_VERTICAL_RETENTION;
+        assert!((second.state.vel[1] - expected).abs() < 1e-12);
     }
 }

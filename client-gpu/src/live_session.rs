@@ -5947,12 +5947,12 @@ impl LiveSession {
         // doubled while sprinting) fed into the ordinary friction branch, and
         // `Player.travel` re-damps the vertical to the pre-tick value times
         // 0.6. The kernel's creative-fly branch already owns those two drags
-        // (0.91 horizontal, 0.6 vertical) but its impulse is 0.1/0.2, so the
-        // horizontal input is halved to reach vanilla's 0.05/0.1. Its vertical
-        // ±0.15 is already `flyingSpeed * 3.0`, the impulse
-        // `LocalPlayer.aiStep` applies while ascending/descending; the kernel
-        // assigns it instead of accumulating it, so a held jump holds 0.09
-        // blocks/tick where vanilla converges on 0.225. Collision, drag and
+        // (0.91 horizontal, 0.6 vertical) but its horizontal impulse is 0.1/0.2,
+        // so the horizontal input is halved to reach vanilla's 0.05/0.1. Its
+        // vertical ±0.15 is `flyingSpeed * 3.0`, the impulse `LocalPlayer.aiStep`
+        // adds before travel, and the kernel accumulates it into the carried
+        // velocity exactly like vanilla, so a held jump climbs 0.15, 0.24, ...
+        // and settles at 0.375 blocks/tick (0.225 carried). Collision, drag and
         // the horizontal speed this lane owns are exact.
         let dt = dt_secs.min(4.0 * STEP);
         let base = self.pose?;
@@ -14775,6 +14775,38 @@ mod tests {
             "flying keeps the standing eye height, got {}",
             live.eye_height
         );
+
+        // Held jump accumulates through the session wiring: the carried
+        // velocity settles on vanilla's 0.225 and a released key keeps 0.6 of
+        // it, so the next tick still moves 0.225 blocks.
+        live.pose = Some(PlayerPose {
+            feet,
+            yaw: 180.0,
+            pitch: 0.0,
+        });
+        live.physics_state.vel = [0.0; 3];
+        for _ in 0..40 {
+            live.step_local_player_physics(0.05, 0.0, 0.0, true, false, false, 180.0, 0.0)
+                .expect("ascending flight tick");
+        }
+        let carried = live.physics_state.vel[1];
+        assert!(
+            (carried - 0.225).abs() < 1e-6,
+            "vanilla converges on 0.225 blocks/tick, got {carried}"
+        );
+        let before = live.physics_state.pos[1];
+        live.step_local_player_physics(0.05, 0.0, 0.0, false, false, false, 180.0, 0.0)
+            .expect("hover tick");
+        let hovered = live.physics_state.pos[1] - before;
+        assert!(
+            (hovered - carried).abs() < 1e-6,
+            "the released tick still moves the carried velocity, got {hovered}"
+        );
+        assert!(
+            (live.physics_state.vel[1] - carried * 0.6).abs() < 1e-6,
+            "the carried velocity decays by 0.6, got {}",
+            live.physics_state.vel[1]
+        );
     }
 
     /// The regression this guards: creative flight used to add its input
@@ -14819,16 +14851,35 @@ mod tests {
             pitch: 0.0,
         });
         let mut packets = 0;
-        let mut previous_x = 0.0;
-        for _ in 0..125 {
+        let mut packet_frames = Vec::new();
+        let mut still_frames = Vec::new();
+        let mut previous_x = 0.5;
+        for frame in 0..125 {
             let output = live
                 .step_local_player_physics(0.016, 0.0, 1.0, false, false, false, 180.0, 0.0)
                 .unwrap();
-            assert!(output.pose.feet[0] > previous_x);
-            previous_x = output.pose.feet[0];
-            packets += rx.try_iter().count();
+            let x = output.pose.feet[0];
+            assert!(
+                x >= previous_x,
+                "frame {frame} moved backwards: {previous_x} -> {x}"
+            );
+            if x > previous_x {
+                previous_x = x;
+            } else {
+                still_frames.push(frame);
+            }
+            let queued = rx.try_iter().count();
+            if queued > 0 {
+                packet_frames.push(frame);
+            }
+            packets += queued;
         }
         assert_eq!(packets, 40);
+        assert_eq!(&packet_frames[..3], &[3, 6, 9]);
+        // `0.016 s` of a `0.05 s` tick cannot fill before the fourth frame, and
+        // the rendered pose has no earlier tick to interpolate towards, so those
+        // three frames hold still and every frame after the first tick advances.
+        assert_eq!(still_frames, vec![0, 1, 2]);
         // 40 ticks of `v = (v + 0.05) * 0.91`, each moving `v + 0.05`.
         let (mut velocity, mut expected) = (0.0f64, 0.5f64);
         for _ in 0..40 {
@@ -14855,15 +14906,19 @@ mod tests {
             yaw: 0.0,
             pitch: 0.0,
         });
+        // 432 is the elytra's durability, not its protocol-767 item id; resolve
+        // the registry id so the fixture tracks the shipped table.
+        let elytra_id =
+            megu_proto::item_id_by_name("minecraft:elytra").expect("protocol-767 elytra id");
         assert_eq!(
-            crate::recipe_ingest::item_name_for_id(432),
+            crate::recipe_ingest::item_name_for_id(elytra_id),
             "minecraft:elytra"
         );
         live.player_inventory.insert(
             6,
             ItemStackComponents {
                 count: 1,
-                item_id: 432,
+                item_id: elytra_id as i32,
                 added: Vec::new(),
                 removed: Vec::new(),
             },
@@ -19543,7 +19598,8 @@ mod survival_wiring_tests {
         }
     }
 
-    /// A loaded flat session with one resident column.
+    /// A loaded flat session with one resident column. Shared with the
+    /// `tests` module so collision fixtures do not rebuild the same world.
     pub(crate) fn live_flat_session() -> LiveSession {
         let mut live = LiveSession::offline_with_null_audio();
         live.apply_play(
