@@ -81,34 +81,85 @@ pub fn eligible(
         && width * width * height > 0.512
 }
 
-/// Vanilla 1.21.1 `LivingEntity.calculateFallDamage` safe fall distance. The
-/// player attribute (`generic.safe_fall_distance`) defaults to this value; this
-/// module only owns the landing path, so the default is pinned here rather than
-/// re-reading the attribute table from another module.
-const SAFE_FALL_DISTANCE: f32 = 3.0;
+/// Vanilla 1.21.1 `EntityAttributes` default for
+/// `generic.safe_fall_distance` (`RangedAttribute(name, 3.0, -1024.0, 1024.0)`).
+/// The landing path reads the live attribute total from the shared attribute
+/// table; this value only stands in for an entity the table holds no base for,
+/// because the provider's own default table seeds the three attributes this
+/// server writes at join and answers `0.0` for the rest.
+const VANILLA_SAFE_FALL_DISTANCE: f32 = 3.0;
 
-/// The `generic.fall_damage_multiplier` attribute total, which
-/// `calculateFallDamage` folds in after the `damageMultiplier` argument. Nothing
-/// on the landing path modifies it, so the default is pinned here.
-const FALL_DAMAGE_MULTIPLIER: f32 = 1.0;
+/// Vanilla 1.21.1 default for `generic.fall_damage_multiplier`
+/// (`RangedAttribute(name, 1.0, 0.0, 100.0)`), the second attribute
+/// `calculateFallDamage` multiplies in.
+const VANILLA_FALL_DAMAGE_MULTIPLIER: f32 = 1.0;
 
-/// The three inputs a block's `fallOn` override may change before
+/// Which vanilla `DamageSource` a landing throws at the hurt pipeline.
+///
+/// `PointedDripstoneBlock.fallOn` answers `damageSources().stalagmite()` for an
+/// upward tip and forwards to `Block.fallOn`'s `damageSources().fall()`
+/// otherwise, so the two landings read different registry entries (tag
+/// membership) and different death messages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FallSource {
+    /// `DamageSources.fall()`, the plain fall hit.
+    Fall,
+    /// `DamageSources.stalagmite()`, the upward dripstone tip.
+    Stalagmite,
+}
+
+impl FallSource {
+    /// The 1.21.1 `damage_type` registry id the shared hurt pipeline and the
+    /// death-message formatter both key on.
+    pub fn damage_type(self) -> &'static str {
+        match self {
+            Self::Fall => "fall",
+            Self::Stalagmite => "stalagmite",
+        }
+    }
+}
+
+/// The `calculateFallDamage` attribute totals for one landing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FallAttributes {
+    /// `generic.safe_fall_distance` total. `MobEffects.JUMP_BOOST` carries an
+    /// `ADD_VALUE` modifier of `+1.0` per level on this attribute, so the total
+    /// already folds it in — `calculateFallDamage` subtracts no separate term.
+    pub safe_fall_distance: f32,
+    /// `generic.fall_damage_multiplier`, 1.0 unless something modifies it.
+    pub damage_multiplier: f32,
+}
+
+/// What one landing deals, and as which source.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FallImpact {
+    /// The `damage_type` the hit is thrown as.
+    pub source: FallSource,
+    /// The damage points `calculateFallDamage` rounded up to, or 0.0 when the
+    /// landing is not a hurt.
+    pub damage: f32,
+}
+
+/// The inputs a block's `fallOn` override may change before
 /// `LivingEntity.calculateFallDamage` runs.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct FallOn {
+pub struct FallOn {
     /// Multiplies the fall distance *before* the safe distance is subtracted.
     /// `BedBlock.fallOn` forwards `fallDistance * 0.5` to `Block.fallOn`.
-    distance_scale: f32,
+    pub distance_scale: f32,
     /// Added after the scale, as `PointedDripstoneBlock.fallOn` does.
-    distance_offset: f32,
+    pub distance_offset: f32,
     /// The `damageMultiplier` argument passed to `causeFallDamage`.
-    damage_multiplier: f32,
+    pub damage_multiplier: f32,
+    /// The source the override hands to `causeFallDamage`.
+    pub source: FallSource,
 }
 
 const DEFAULT_FALL_ON: FallOn = FallOn {
     distance_scale: 1.0,
     distance_offset: 0.0,
     damage_multiplier: 1.0,
+    source: FallSource::Fall,
 };
 
 /// Every `BedBlock` color in 1.21.1 shares the vanilla `fallOn` override.
@@ -144,11 +195,15 @@ fn fall_on_for_block(name: &str, suppressing_bounce: bool, dripstone_tip_up: boo
             distance_scale: 1.0,
             distance_offset: 0.0,
             damage_multiplier: 0.2,
+            source: FallSource::Fall,
         },
+        // `PointedDripstoneBlock.fallOn` for an upward tip:
+        // `causeFallDamage(fallDistance + 2.0F, 2.0F, damageSources().stalagmite())`.
         "minecraft:pointed_dripstone" if dripstone_tip_up => FallOn {
             distance_scale: 1.0,
             distance_offset: 2.0,
             damage_multiplier: 2.0,
+            source: FallSource::Stalagmite,
         },
         // `SlimeBlock.fallOn`: a sneak-suppressed bounce delegates to the
         // default `Block.fallOn`, otherwise the landing deals no damage.
@@ -156,6 +211,7 @@ fn fall_on_for_block(name: &str, suppressing_bounce: bool, dripstone_tip_up: boo
             distance_scale: 1.0,
             distance_offset: 0.0,
             damage_multiplier: if suppressing_bounce { 1.0 } else { 0.0 },
+            source: FallSource::Fall,
         },
         // `BedBlock.fallOn` halves the distance it hands to `Block.fallOn`, so
         // the full 3.0 safe distance still comes off the halved value. This is
@@ -165,33 +221,95 @@ fn fall_on_for_block(name: &str, suppressing_bounce: bool, dripstone_tip_up: boo
             distance_scale: 0.5,
             distance_offset: 0.0,
             damage_multiplier: 1.0,
+            source: FallSource::Fall,
         },
         _ => DEFAULT_FALL_ON,
     }
 }
 
-/// `LivingEntity.calculateFallDamage`:
-/// `Mth.ceil((distance - safeFallDistance) * damageMultiplier *
-/// fallDamageMultiplier)`, where `safeFallDistance` is the attribute total
-/// (3.0 by default plus the Jump Boost modifier). `Mth.ceil` yields an integer
-/// that `causeFallDamage` casts back to a float, so the `f32` result here is
-/// that integer; non-positive/NaN results never hurt in vanilla.
-fn calculate_fall_damage(
-    distance: f32,
-    fall_on: FallOn,
-    safe_fall_distance: f32,
-    jump_boost_bonus: f32,
-) -> f32 {
+/// The vanilla fall-on kernel, shared by every landing a block can reshape (the
+/// player path today, a mob path later): the override scales and offsets the
+/// fall distance *first*, the safe distance comes off that result, and
+/// `calculateFallDamage` then multiplies and rounds up. The order is the
+/// contract — scaling after the subtraction would turn a 5-block drop onto a bed
+/// into a hurt even though the bed's halved distance is free.
+///
+/// Vanilla 1.21.1 `LivingEntity.calculateFallDamage`: `Mth.ceil((double)
+/// ((fallDistance - safeFallDistance) * damageMultiplier) *
+/// fallDamageMultiplier)`, with the second product in `f64`. The
+/// `FALL_DAMAGE_IMMUNE` tag check that precedes it is the caller's gate: an
+/// immune entity never reaches this kernel.
+pub fn fall_impact(distance: f32, fall_on: FallOn, attributes: FallAttributes) -> FallImpact {
     let distance = distance * fall_on.distance_scale + fall_on.distance_offset;
-    let damage = ((distance - safe_fall_distance - jump_boost_bonus)
-        * fall_on.damage_multiplier
-        * FALL_DAMAGE_MULTIPLIER)
-        .ceil();
-    if damage.is_finite() && damage > 0.0 {
-        damage
-    } else {
-        0.0
+    let excess = distance - attributes.safe_fall_distance;
+    let damage = (f64::from(excess * fall_on.damage_multiplier)
+        * f64::from(attributes.damage_multiplier))
+    .ceil();
+    FallImpact {
+        source: fall_on.source,
+        damage: if damage.is_finite() && damage > 0.0 {
+            damage as f32
+        } else {
+            0.0
+        },
     }
+}
+
+/// One attribute total for `key`, read through the shared attribute provider.
+///
+/// `attr_of` resolves the stored base together with the equipment modifiers and
+/// the mod clamp, but its answer for an entity with no stored row is the
+/// provider's seed default — `0.0` for everything outside the three attributes
+/// this server writes at join. A vanilla attribute instance starts from the
+/// registry default instead, so an absent row keeps the vanilla value declared
+/// here.
+fn attribute_total(key: &str, name: &str, vanilla_default: f32) -> f32 {
+    // The table guard has to be released first: `attr_of` takes the same lock.
+    let stored = {
+        let table = lk(attrs());
+        table.get(key).and_then(|row| row.get(name)).is_some()
+    };
+    if stored {
+        attr_of(key, name) as f32
+    } else {
+        vanilla_default
+    }
+}
+
+/// The fall attributes vanilla `calculateFallDamage` reads for one entity key
+/// (`p:<name>` for a player, `e:<eid>` for a mob). `jump_boost_bonus` is passed
+/// in rather than read here so the caller owns the effects lock.
+pub fn fall_attributes(key: &str, jump_boost_bonus: f32) -> FallAttributes {
+    FallAttributes {
+        safe_fall_distance: attribute_total(
+            key,
+            "generic.safe_fall_distance",
+            VANILLA_SAFE_FALL_DISTANCE,
+        ) + jump_boost_bonus,
+        damage_multiplier: attribute_total(
+            key,
+            "generic.fall_damage_multiplier",
+            VANILLA_FALL_DAMAGE_MULTIPLIER,
+        ),
+    }
+}
+
+/// One landing end to end: the block at `state` picks the `fallOn` override, the
+/// attribute table for `key` supplies the safe distance and multiplier, and the
+/// kernel answers the damage and the source to throw it as. No lock is taken for
+/// the caller's effects; `jump_boost_bonus` arrives already resolved.
+pub fn landing_impact(
+    state: u32,
+    distance: f32,
+    key: &str,
+    jump_boost_bonus: f32,
+    suppressing_bounce: bool,
+) -> FallImpact {
+    fall_impact(
+        distance,
+        fall_on_at_state(state, suppressing_bounce),
+        fall_attributes(key, jump_boost_bonus),
+    )
 }
 
 /// `MobEffects.JUMP_BOOST` carries an `ADD_VALUE` modifier of `+1.0` per level
@@ -208,7 +326,7 @@ fn jump_boost_bonus(effects: &[Eff]) -> f32 {
 
 /// Reads the block at the landing position and folds its `fallOn` override.
 /// Pointed dripstone only uses its stalagmite branch for an upward tip.
-fn fall_on_at_state(state: u32, suppressing_bounce: bool) -> FallOn {
+pub fn fall_on_at_state(state: u32, suppressing_bounce: bool) -> FallOn {
     let Some(registry) = breg() else {
         return DEFAULT_FALL_ON;
     };
@@ -392,34 +510,40 @@ pub fn player_move(me: &Arc<Client>, previous_ground: bool) {
     {
         let suppressing_bounce = *me.sneaking.lock().unwrap_or_else(|e| e.into_inner());
         // Jump Boost's safe-fall-distance modifier is part of the vanilla
-        // `calculateFallDamage` input, so read it before the damage pipeline
-        // takes any of its own locks.
-        let jump_boost_bonus = {
+        // `calculateFallDamage` attribute total, so read it under the effects
+        // lock and release that lock before the kernel takes an attribute-table
+        // lock.
+        let jump_boost = {
             let effects = me.effs.lock().unwrap_or_else(|e| e.into_inner());
             jump_boost_bonus(effects.as_slice())
         };
-        let damage = calculate_fall_damage(
+        let impact = landing_impact(
+            state,
             distance as f32,
-            fall_on_at_state(state, suppressing_bounce),
-            SAFE_FALL_DISTANCE,
-            jump_boost_bonus,
+            &format!("p:{}", me.name),
+            jump_boost,
+            suppressing_bounce,
         );
-        if damage <= 0.0 {
+        if impact.damage <= 0.0 {
             return;
         }
         let was_alive = *me.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0;
-        // Typed `fall` source: armor is bypassed, Feather Falling EPF applies,
-        // and the hurt/health packets plus Damage Event go out through the
-        // shared pipeline.
-        let current = live_env_damage(me, damage, "fall").unwrap_or_else(|| *lk(&me.hp));
-        // Vanilla `die` on a lethal `fall` source: the death sweep's
+        // Typed source: `stalagmite` for an upward dripstone tip and `fall` for
+        // every other landing, so armor is bypassed, the source's own tag set
+        // drives EPF, and the hurt/health packets plus Damage Event go out
+        // through the shared pipeline.
+        let current = live_env_damage(me, impact.damage, impact.source.damage_type())
+            .unwrap_or_else(|| *lk(&me.hp));
+        // Vanilla `die` on a lethal landing: the death sweep's
         // `lethal_damage_type` never sees this hit (it lands between ticks),
-        // so the landing path broadcasts the vanilla fall message itself —
-        // once, only when this impact actually killed (a totem save or an
-        // already-dead player stays silent).
+        // so the landing path broadcasts the vanilla message itself — once,
+        // only when this impact actually killed (a totem save or an
+        // already-dead player stays silent). The source decides the line:
+        // `fell from a high place` for `fall`, `impaled on a stalagmite` for
+        // the dripstone tip.
         if was_alive && current <= 0.0 {
             drop_player_items_on_death(me);
-            player_death_broadcast(me.name.as_str(), "fall");
+            player_death_broadcast(me.name.as_str(), impact.source.damage_type());
         }
     }
 }
@@ -427,13 +551,21 @@ pub fn player_move(me: &Arc<Client>, previous_ground: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The attribute totals a vanilla player with no stored row lands with.
+    fn vanilla_attributes(jump_boost: f32) -> FallAttributes {
+        FallAttributes {
+            safe_fall_distance: VANILLA_SAFE_FALL_DISTANCE + jump_boost,
+            damage_multiplier: VANILLA_FALL_DAMAGE_MULTIPLIER,
+        }
+    }
+
     fn fall_damage(name: &str, distance: f32, sneaking: bool, dripstone_tip_up: bool) -> f32 {
-        calculate_fall_damage(
+        fall_impact(
             distance,
             fall_on_for_block(name, sneaking, dripstone_tip_up),
-            SAFE_FALL_DISTANCE,
-            0.0,
+            vanilla_attributes(0.0),
         )
+        .damage
     }
 
     fn jump_boost_effect(amplifier: i32) -> Eff {
@@ -483,7 +615,7 @@ mod tests {
         // would round (5 - 3) * 0.5 up to a full point of damage.
         assert_ne!(
             fall_damage("minecraft:red_bed", 5.0, false, false),
-            (5.0f32 - SAFE_FALL_DISTANCE) * 0.5
+            (5.0f32 - VANILLA_SAFE_FALL_DISTANCE) * 0.5
         );
 
         // SlimeBlock.fallOn: no damage unless sneaking suppresses the bounce,
@@ -546,12 +678,12 @@ mod tests {
         );
 
         let stone = |distance: f32, amplifier: i32| {
-            calculate_fall_damage(
+            fall_impact(
                 distance,
                 fall_on_for_block("minecraft:stone", false, false),
-                SAFE_FALL_DISTANCE,
-                jump_boost_bonus(&[jump_boost_effect(amplifier)]),
+                vanilla_attributes(jump_boost_bonus(&[jump_boost_effect(amplifier)])),
             )
+            .damage
         };
         // Level I turns a 4-block drop into a safe one: 4 - 3 - 1 = 0.
         assert_eq!(stone(4.0, 0), 0.0);
@@ -564,24 +696,24 @@ mod tests {
         // drop is ceil(4 - 3 - 1) = 0 and hay's 9-block drop is
         // ceil((9 - 3 - 1) * 0.2) = 1.
         let with_jump_boost = |name: &str, distance: f32| {
-            calculate_fall_damage(
+            fall_impact(
                 distance,
                 fall_on_for_block(name, false, false),
-                SAFE_FALL_DISTANCE,
-                jump_boost_bonus(&[jump_boost_effect(0)]),
+                vanilla_attributes(jump_boost_bonus(&[jump_boost_effect(0)])),
             )
+            .damage
         };
         assert_eq!(with_jump_boost("minecraft:red_bed", 8.0), 0.0);
         assert_eq!(with_jump_boost("minecraft:hay_block", 9.0), 1.0);
         // Stalagmite extra distance and multiplier fold in too:
         // ceil((8 + 2 - 3 - 1) * 2) = 12.
         assert_eq!(
-            calculate_fall_damage(
+            fall_impact(
                 8.0,
                 fall_on_for_block("minecraft:pointed_dripstone", false, true),
-                SAFE_FALL_DISTANCE,
-                jump_boost_bonus(&[jump_boost_effect(0)]),
-            ),
+                vanilla_attributes(jump_boost_bonus(&[jump_boost_effect(0)])),
+            )
+            .damage,
             12.0
         );
     }
@@ -589,32 +721,154 @@ mod tests {
     #[test]
     fn fall_damage_is_never_negative_or_nan() {
         let stone = fall_on_for_block("minecraft:stone", false, false);
-        assert_eq!(
-            calculate_fall_damage(0.0, stone, SAFE_FALL_DISTANCE, 0.0),
-            0.0
-        );
-        assert_eq!(
-            calculate_fall_damage(2.5, stone, SAFE_FALL_DISTANCE, 0.0),
-            0.0
-        );
-        assert_eq!(
-            calculate_fall_damage(f32::NAN, stone, SAFE_FALL_DISTANCE, 0.0),
-            0.0
-        );
-        assert_eq!(
-            calculate_fall_damage(f32::INFINITY, stone, SAFE_FALL_DISTANCE, 0.0),
-            0.0
-        );
+        let at = |distance: f32| fall_impact(distance, stone, vanilla_attributes(0.0)).damage;
+        assert_eq!(at(0.0), 0.0);
+        assert_eq!(at(2.5), 0.0);
+        assert_eq!(at(f32::NAN), 0.0);
+        assert_eq!(at(f32::INFINITY), 0.0);
         // Exactly on the boundary Mth.ceil still returns the safe value, so a
         // 4.0 fall is the first point of damage.
+        assert_eq!(at(VANILLA_SAFE_FALL_DISTANCE), 0.0);
+        assert_eq!(at(VANILLA_SAFE_FALL_DISTANCE + 0.5), 1.0);
+    }
+
+    /// The kernel's order is the parity contract: a `fallOn` override reshapes
+    /// the distance *before* the safe distance comes off, so a bed's halved drop
+    /// can be free even though the same numbers read as a 0.5 damage multiplier
+    /// are a hurt.
+    #[test]
+    fn fall_on_reshapes_the_distance_before_the_safe_distance_comes_off() {
+        // 5 -> 2.5 - 3.0 never reaches a hurt.
         assert_eq!(
-            calculate_fall_damage(SAFE_FALL_DISTANCE, stone, SAFE_FALL_DISTANCE, 0.0),
-            0.0
+            fall_impact(
+                5.0,
+                fall_on_for_block("minecraft:red_bed", false, false),
+                vanilla_attributes(0.0)
+            ),
+            FallImpact {
+                source: FallSource::Fall,
+                damage: 0.0,
+            }
         );
+        // (5 - 3) * 0.5 rounds up to a full point, so the two shapes differ.
         assert_eq!(
-            calculate_fall_damage(SAFE_FALL_DISTANCE + 0.5, stone, SAFE_FALL_DISTANCE, 0.0),
+            fall_impact(
+                5.0,
+                FallOn {
+                    distance_scale: 1.0,
+                    distance_offset: 0.0,
+                    damage_multiplier: 0.5,
+                    source: FallSource::Fall,
+                },
+                vanilla_attributes(0.0)
+            )
+            .damage,
             1.0
         );
+        // The stalagmite offset lands before the subtraction too: 1.5 + 2.0
+        // leaves 0.5 for the 2.0 multiplier to round up into one point.
+        assert_eq!(
+            fall_impact(
+                1.5,
+                fall_on_for_block("minecraft:pointed_dripstone", false, true),
+                vanilla_attributes(0.0)
+            ),
+            FallImpact {
+                source: FallSource::Stalagmite,
+                damage: 1.0,
+            }
+        );
+    }
+
+    /// `PointedDripstoneBlock.fallOn` throws `damageSources().stalagmite()` for
+    /// an upward tip and `Block.fallOn`'s `fall` for every other landing, so a
+    /// lethal dripstone landing reads the stalagmite line rather than "fell from
+    /// a high place".
+    #[test]
+    fn pointed_dripstone_tip_reports_the_stalagmite_source() {
+        let tip_up = fall_on_for_block("minecraft:pointed_dripstone", false, true);
+        assert_eq!(tip_up.source, FallSource::Stalagmite);
+        assert_eq!(tip_up.source.damage_type(), "stalagmite");
+        assert_eq!(
+            format_vanilla_death_message("Steve", tip_up.source.damage_type(), None, None),
+            "Steve was impaled on a stalagmite"
+        );
+        // A downward tip, a non-tip thickness and every other `fallOn` override
+        // keep the plain `fall` source and its death message.
+        for sneak in [false, true] {
+            assert_eq!(
+                fall_on_for_block("minecraft:pointed_dripstone", sneak, false).source,
+                FallSource::Fall
+            );
+            for name in [
+                "minecraft:stone",
+                "minecraft:hay_block",
+                "minecraft:honey_block",
+                "minecraft:slime_block",
+                "minecraft:black_bed",
+            ] {
+                assert_eq!(
+                    fall_on_for_block(name, sneak, false).source,
+                    FallSource::Fall,
+                    "{name}"
+                );
+            }
+        }
+        assert_eq!(FallSource::Fall.damage_type(), "fall");
+    }
+
+    /// `safe_fall_distance` and `fall_damage_multiplier` come from the shared
+    /// attribute table, with the vanilla registry defaults standing in for the
+    /// entity keys that hold no row (the provider's own default is 0.0).
+    #[test]
+    fn fall_attributes_follow_the_shared_attribute_table() {
+        let key = "e:990311";
+        lk(attrs()).remove(key);
+        assert_eq!(
+            fall_attributes(key, 0.0),
+            FallAttributes {
+                safe_fall_distance: VANILLA_SAFE_FALL_DISTANCE,
+                damage_multiplier: VANILLA_FALL_DAMAGE_MULTIPLIER,
+            }
+        );
+        lk(attrs()).insert(
+            key.to_owned(),
+            std::collections::HashMap::from([
+                ("generic.safe_fall_distance".to_owned(), 5.0),
+                ("generic.fall_damage_multiplier".to_owned(), 0.5),
+            ]),
+        );
+        assert_eq!(
+            fall_attributes(key, 0.0),
+            FallAttributes {
+                safe_fall_distance: 5.0,
+                damage_multiplier: 0.5,
+            }
+        );
+        // Jump Boost rides on the same attribute as an ADD_VALUE modifier, so it
+        // is part of the total the kernel subtracts.
+        assert_eq!(fall_attributes(key, 2.0).safe_fall_distance, 7.0);
+        // ceil((9 - 5) * 1.0 * 0.5) through the kernel with the table's totals.
+        assert_eq!(
+            fall_impact(
+                9.0,
+                fall_on_for_block("minecraft:stone", false, false),
+                fall_attributes(key, 0.0)
+            )
+            .damage,
+            2.0
+        );
+        // An explicit zero row wins over the vanilla default.
+        lk(attrs()).insert(
+            key.to_owned(),
+            std::collections::HashMap::from([("generic.fall_damage_multiplier".to_owned(), 0.0)]),
+        );
+        assert_eq!(fall_attributes(key, 0.0).damage_multiplier, 0.0);
+        assert_eq!(
+            fall_attributes(key, 0.0).safe_fall_distance,
+            VANILLA_SAFE_FALL_DISTANCE
+        );
+        lk(attrs()).remove(key);
     }
 
     #[cfg(megu_vanilla_data)]
@@ -643,10 +897,20 @@ mod tests {
                 distance_scale: 1.0,
                 distance_offset: 2.0,
                 damage_multiplier: 2.0,
+                source: FallSource::Stalagmite,
             }
         );
         assert_eq!(fall_on_at_state(tip_down, false), DEFAULT_FALL_ON);
         assert_eq!(fall_on_at_state(frustum_up, false), DEFAULT_FALL_ON);
+        // The whole landing keeps the source and the reshaped distance:
+        // ceil((4 + 2 - 3) * 2) = 6, thrown as `stalagmite`.
+        assert_eq!(
+            landing_impact(tip_up, 4.0, "e:990312", 0.0, false),
+            FallImpact {
+                source: FallSource::Stalagmite,
+                damage: 6.0,
+            }
+        );
     }
 
     #[test]
