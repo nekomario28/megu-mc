@@ -3266,8 +3266,9 @@ fn save_world_into_impl(f: &mut Vec<u8>, companion_sink: Option<&mut WorldCompan
     // MET2/MET3 stored those ages in milliseconds, which the loader converts.
     let mut drop_owners: Vec<DropOwnerRecord> = Vec::new();
     // XPO1: the model fields the orb rows cannot carry, written only when an
-    // orb holds more than one unit of its value.
-    let mut xp_orb_models: Vec<XpOrbModelRecord> = Vec::new();
+    // orb holds more than one unit of its value. The XP section below always
+    // runs, so it performs the single initializing assignment.
+    let xp_orb_models: Vec<XpOrbModelRecord>;
     // Non-Overworld signs and player dimensions ride in a footer (see `append_dim_footer`), so the
     // legacy sections below stay byte-for-byte identical for an Overworld-only save.
     let dim_signs: Vec<DimSignRecord>;

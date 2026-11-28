@@ -4026,7 +4026,7 @@ pub fn live_mod_loader_payload_registrations() -> Vec<neoforge_negotiation::Loca
     use neoforge_negotiation::{ConnectionProtocol, LocalPayloadRegistration, PacketFlow};
 
     let mut channels = BTreeSet::new();
-    let mut suite_has_registry = false;
+    let suite_has_registry;
     {
         let suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
         suite_has_registry = suite.registry_plan.is_some();
