@@ -4885,11 +4885,7 @@ fn run_block_modification(ctx: &CmdCtx, cmd: &str, args: &[&str]) -> Result<Stri
             record_live_block_audit(
                 dim,
                 (x, y, z),
-                &ctx
-                    .me
-                    .as_ref()
-                    .map(|c| c.name.clone())
-                    .unwrap_or_else(|| "Server".to_owned()),
+                &command_source_name(ctx),
                 audit_before,
                 state,
                 TICK.load(Ordering::Relaxed),
@@ -5546,8 +5542,10 @@ pub(crate) struct ModCommandCall {
     pub(crate) arguments: String,
     /// The names of every Brigadier node the walk consumed, root literal first.
     pub(crate) parsed_nodes: Vec<String>,
-    /// The executor's name: the player name, or `"Server"` for console/RCON/function
-    /// frames.
+    /// The executor's name: the player name, `"Server"` for the console, or
+    /// `"CommandBlock"` for a non-player source (a command block or an
+    /// `/execute as` branch), which carries no player identity and never the
+    /// console's.
     pub(crate) executor_name: String,
     /// The executor's permission level (4 for the console, the ops.json level otherwise).
     pub(crate) op_level: u8,
@@ -5727,11 +5725,7 @@ fn run_custom_mod_command(
             .map(|(_, tail)| tail.trim_start().to_owned())
             .unwrap_or_default(),
         parsed_nodes: parsed.path(),
-        executor_name: ctx
-            .me
-            .as_ref()
-            .map(|client| client.name.clone())
-            .unwrap_or_else(|| "Server".to_owned()),
+        executor_name: command_source_name(ctx),
         op_level: level,
         position: (ctx.x, ctx.y, ctx.z),
     };
@@ -7512,20 +7506,91 @@ fn run_loot_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> St
 thread_local! {
     /// Permission level `run_command_ctx_level` pins for the duration of one
     /// dispatch. A pinned source (command block/minecart at exactly OP level
-    /// 2) propagates through nested `run_command_ctx` re-entries —
-    /// `.mcfunction` frames and `execute ... run` tails — the way vanilla's
-    /// `CommandSourceStack` carries its level down the whole chain.
+    /// 2, or the entity an `/execute as` branch selected) propagates through
+    /// nested `run_command_ctx` re-entries — `.mcfunction` frames and
+    /// `execute ... run` tails — the way vanilla's `CommandSourceStack`
+    /// carries its level down the whole chain.
+    ///
+    /// A pinned dispatch is also, by construction, not the console, which is
+    /// what [`command_source`] reads it for: `ctx.me == None` on its own only
+    /// says that no *player* is executing, and a command block or an
+    /// `/execute as <armor stand>` branch has no player either.
     static PINNED_COMMAND_LEVEL: std::cell::Cell<Option<u8>> =
         const { std::cell::Cell::new(None) };
 }
 
-/// The permission level a command source carries into dispatch: a pinned level
-/// wins, the console is level 4, and players use their ops.json level.
+/// Vanilla's console `CommandSource` runs every command at permission level 4.
+/// It is a source in its own right — the stdin console, an RCON line, or a
+/// `#load`/`#tick` function the server itself ran — never a fallback for "no
+/// player executor".
+const CONSOLE_SOURCE_LEVEL: u8 = 4;
+
+/// The identity half of a dispatch's `CommandSourceStack`: the half `CmdCtx`
+/// cannot carry, because `me` records a *player* executor and nothing else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CommandSource {
+    /// The server console, at [`CONSOLE_SOURCE_LEVEL`].
+    Console,
+    /// A live player connection with no frame above it: the executor's ops.json
+    /// level.
+    Player,
+    /// A frame an invocation opened — a command block, a `.mcfunction` call, or
+    /// an `/execute` branch. It runs at the level that invocation pinned and is
+    /// never the console, even when the branch selected a player as executor
+    /// (`/execute as <player>` keeps the invoking level, not the target's).
+    Pinned,
+}
+
+/// The source this dispatch runs under: a pinned frame wins, then a player
+/// executor, and only a stack with neither is the console.
+fn command_source(me: Option<&Arc<Client>>) -> CommandSource {
+    if PINNED_COMMAND_LEVEL.with(std::cell::Cell::get).is_some() {
+        return CommandSource::Pinned;
+    }
+    match me {
+        Some(_) => CommandSource::Player,
+        None => CommandSource::Console,
+    }
+}
+
+/// `true` when the dispatch is the server console — the only source that may
+/// reach a console-only handler. A command block, a `.mcfunction` frame opened
+/// from one and an `/execute as <entity>` branch reach the dispatcher with
+/// `ctx.me == None` too, but they are dispatched through
+/// `run_command_ctx_level`, which pins their level, so they are never mistaken
+/// for the console.
+fn command_source_is_console(ctx: &CmdCtx) -> bool {
+    command_source(ctx.me.as_ref()) == CommandSource::Console
+}
+
+/// The permission level a command source carries into dispatch.
 fn command_permission_level(me: Option<&Arc<Client>>) -> u8 {
-    PINNED_COMMAND_LEVEL
-        .with(std::cell::Cell::get)
-        .map(|pinned| pinned.min(4))
-        .unwrap_or_else(|| me.map_or(4, |player| client_permission_level(player)))
+    match command_source(me) {
+        CommandSource::Console => CONSOLE_SOURCE_LEVEL,
+        CommandSource::Player => match me {
+            Some(player) => client_permission_level(player),
+            None => 0,
+        },
+        // The level of the invocation that opened this source, never the
+        // console's. The `0` arm cannot be reached — a `Pinned` source is
+        // exactly one with a pinned level — and fails closed if it ever is.
+        CommandSource::Pinned => PINNED_COMMAND_LEVEL
+            .with(std::cell::Cell::get)
+            .map_or(0, |pinned| pinned.min(CONSOLE_SOURCE_LEVEL)),
+    }
+}
+
+/// The executor label a source reports to the handlers that record or expose
+/// who ran a command: the player's name, or `"Server"` — only for the console.
+/// A non-player source reports the `"CommandBlock"` name vanilla's
+/// `getTextName` gives such a stack rather than borrowing the console's
+/// identity or a player's.
+fn command_source_name(ctx: &CmdCtx) -> String {
+    match ctx.me.as_ref() {
+        Some(client) => client.name.clone(),
+        None if command_source_is_console(ctx) => "Server".to_owned(),
+        None => "CommandBlock".to_owned(),
+    }
 }
 
 /// Vanilla `TimeCommand` routes through `ServerLevel.setDayTime`, and the
@@ -8402,10 +8467,12 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
         }
         // Console/RCON-only diagnostic (Vanilla has no `status` literal, so it
         // deliberately never enters `command_tree_at_level` — player tab
-        // completion stays 100% Vanilla). The console is the only source that
-        // reaches this arm: it runs at level 4 with `me.is_none()`; a player
-        // who types the word still gets the unknown-command reply.
-        None if cmd == "status" && ctx.me.is_none() => {
+        // completion stays 100% Vanilla). Only the console source reaches this
+        // arm: `me.is_none()` is not the test, because a command block and the
+        // entity `/execute as` selected have no player executor either and must
+        // not inherit the console's diagnostic. They get the same
+        // unknown-command reply a player who types the word gets.
+        None if cmd == "status" && command_source_is_console(ctx) => {
             // RCON carries the reply in its response frame; the stdin console
             // sees it via the shared `[cmd]` echo below.
             format_operator_status(&operator_health_snapshot())
@@ -8891,11 +8958,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             record_live_block_audit(
                 dim,
                 (x, y, z),
-                &ctx
-                    .me
-                    .as_ref()
-                    .map(|c| c.name.clone())
-                    .unwrap_or_else(|| "Server".to_owned()),
+                &command_source_name(ctx),
                 old,
                 st,
                 TICK.load(Ordering::Relaxed),
@@ -9603,11 +9666,16 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
     reply
 }
 
-/// `run_command_ctx` with the source permission level pinned instead of
-/// derived from `ctx.me`. Command blocks pass `Some(2)`: vanilla runs them
-/// through a `CommandSourceStack` at exactly permission level 2, never the
-/// console's 4, so `stop`/`op`/`ban`-class commands stay refused. `None`
-/// keeps the legacy derive (console 4, otherwise the ops.json level).
+/// `run_command_ctx` with the source pinned instead of derived from `ctx.me`.
+///
+/// `Some(level)` declares "this dispatch is a non-console source carrying
+/// `level`": command blocks pass `Some(2)` because vanilla runs them through a
+/// `CommandSourceStack` at exactly permission level 2, and the `/execute` lane
+/// passes the level of the invocation that opened its branches, so neither can
+/// regain the console's 4. `None` keeps the frame the caller already runs in —
+/// a nested re-entry must never clear a pinned level and fall back to the
+/// console — so a top-level call with no frame is the one that derives the
+/// level from the executor (console 4, players their ops.json level).
 fn run_command_ctx_level(
     ctx: &CmdCtx,
     msg: &str,
@@ -9620,7 +9688,11 @@ fn run_command_ctx_level(
             PINNED_COMMAND_LEVEL.with(|cell| cell.set(self.0));
         }
     }
-    let _restore = RestoreLevel(PINNED_COMMAND_LEVEL.with(|cell| cell.replace(source_level)));
+    let previous = PINNED_COMMAND_LEVEL.with(|cell| match source_level {
+        Some(level) => cell.replace(Some(level.min(CONSOLE_SOURCE_LEVEL))),
+        None => cell.get(),
+    });
+    let _restore = RestoreLevel(previous);
     run_command_ctx(ctx, msg, s)
 }
 
@@ -9724,11 +9796,7 @@ fn run_server_ops_command(ctx: &CmdCtx, cmd: &str, args: &[&str]) -> String {
         .chain(args.iter().copied())
         .collect::<Vec<_>>()
         .join(" ");
-    let source = ctx
-        .me
-        .as_ref()
-        .map(|c| c.name.clone())
-        .unwrap_or_else(|| "Server".to_owned());
+    let source = command_source_name(ctx);
     // `created` wants a real timestamp (entries persist across restarts):
     // reuse the advancement lane's epoch read rather than add a clock site.
     let now = advancement_time_ms().to_string();
@@ -9919,6 +9987,206 @@ mod security_command_tests {
             assert!(regular.child(name).is_none(), "{name}");
             assert!(operator.child(name).is_some(), "{name}");
         }
+    }
+}
+
+#[cfg(test)]
+mod command_source_permission_tests {
+    // Lane A9 — a command source carries its permission level *and* its
+    // identity through dispatch. `CmdCtx::me` records only a *player* executor,
+    // so reading `None` as "the console" is what hands a command block, a
+    // `.mcfunction` frame opened from one, or the entity `/execute as` selected
+    // the console's level-4 rights.
+    use super::*;
+
+    fn console() -> CmdCtx {
+        CmdCtx {
+            me: None,
+            x: 0.5,
+            y: 64.0,
+            z: 0.5,
+        }
+    }
+
+    fn pin(level: Option<u8>) {
+        PINNED_COMMAND_LEVEL.with(|cell| cell.set(level));
+    }
+
+    /// A throwaway datapack under a name only these tests use. It is dropped
+    /// with the guard, so a red assertion cannot leave it installed for a
+    /// sibling test's `/datapack list`.
+    struct SourcePack(&'static str);
+
+    impl std::ops::Drop for SourcePack {
+        fn drop(&mut self) {
+            packs()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|installed| installed.name != self.0);
+        }
+    }
+
+    fn source_pack(pack: &'static str, function: &str, lines: &[&str]) -> SourcePack {
+        packs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Datapack {
+                name: pack.to_owned(),
+                functions: [(
+                    format!("a9src:{function}"),
+                    lines.iter().map(|line| (*line).to_owned()).collect(),
+                )]
+                .into_iter()
+                .collect(),
+                load: Vec::new(),
+                tick: Vec::new(),
+            });
+        SourcePack(pack)
+    }
+
+    /// Restore the autosave toggle when the test ends, however it ends.
+    struct Autosave(bool);
+
+    impl std::ops::Drop for Autosave {
+        fn drop(&mut self) {
+            AUTOSAVE_ENABLED.store(self.0, Ordering::Relaxed);
+        }
+    }
+
+    fn autosave_on() -> Autosave {
+        let previous = AUTOSAVE_ENABLED.load(Ordering::Relaxed);
+        AUTOSAVE_ENABLED.store(true, Ordering::Relaxed);
+        Autosave(previous)
+    }
+
+    /// Only a dispatch with no pinned frame is the console. A non-player source
+    /// has no player executor either, so the pin is what keeps the two apart.
+    #[test]
+    fn a_missing_player_executor_is_not_the_console() {
+        let ctx = console();
+        assert_eq!(command_source(None), CommandSource::Console);
+        assert!(command_source_is_console(&ctx));
+        assert_eq!(command_permission_level(None), CONSOLE_SOURCE_LEVEL);
+        pin(Some(2));
+        assert_eq!(command_source(None), CommandSource::Pinned);
+        assert!(!command_source_is_console(&ctx));
+        assert_eq!(
+            command_permission_level(None),
+            2,
+            "the pinned level is the source's"
+        );
+        assert_eq!(command_source_name(&ctx), "CommandBlock");
+        pin(Some(4));
+        assert_eq!(command_permission_level(None), 4);
+        assert!(
+            !command_source_is_console(&ctx),
+            "a level-4 frame is still not the console"
+        );
+        pin(None);
+        assert_eq!(command_source_name(&ctx), "Server");
+    }
+
+    /// `/execute as <entity>` replaces the executor with a non-player entity:
+    /// the invocation's level travels with it, and the console's identity does
+    /// not.
+    #[test]
+    fn execute_as_carries_the_invoking_level_not_the_console_identity() {
+        let _world = world_guard();
+        let _autosave = autosave_on();
+        let ctx = console();
+        // A level-2 source running `/execute as @e[type=armor_stand] run …`
+        // keeps 2: the level-4 command stays refused even though `ctx.me` is
+        // None for the whole branch.
+        let denied = run_command_outcome_level(&ctx, "/save-off", &mut None, Some(2));
+        assert!(!denied.success, "{denied:?}");
+        assert_eq!(
+            denied.message,
+            "You do not have permission to run that command"
+        );
+        assert!(AUTOSAVE_ENABLED.load(Ordering::Relaxed));
+        // The same branch at level 4 keeps level-4 rights…
+        let allowed = run_command_outcome_level(&ctx, "/save-off", &mut None, Some(4));
+        assert!(allowed.success, "{allowed:?}");
+        assert_eq!(allowed.message, "Automatic saving is now disabled");
+        assert!(!AUTOSAVE_ENABLED.load(Ordering::Relaxed));
+        // …but never the console's identity, at any level: the console-only
+        // diagnostic stays unreachable while the console itself still gets it.
+        for level in [2, 4] {
+            assert_eq!(
+                run_command_ctx_level(&ctx, "/status", &mut None, Some(level)),
+                "Unknown command: status",
+                "a non-player source at level {level} must not read the console diagnostic"
+            );
+        }
+        assert!(run_command_ctx(&ctx, "/status", &mut None).starts_with("Status: "));
+    }
+
+    /// A nested re-entry without an explicit level inherits the pinned frame.
+    /// Clearing it would drop a command block or a `.mcfunction` frame back to
+    /// the console's level 4 mid-dispatch.
+    #[test]
+    fn a_nested_dispatch_inherits_the_pinned_source() {
+        let _world = world_guard();
+        let _autosave = autosave_on();
+        let ctx = console();
+        pin(Some(2));
+        assert_eq!(
+            run_command_ctx_level(&ctx, "/save-off", &mut None, None),
+            "You do not have permission to run that command"
+        );
+        assert_eq!(
+            PINNED_COMMAND_LEVEL.with(std::cell::Cell::get),
+            Some(2),
+            "a nested `None` dispatch must keep the pinned level"
+        );
+        pin(None);
+        // With no frame at all the same call is the console's, and the frame is
+        // restored — not left installed — once the dispatch ends.
+        assert!(run_command_ctx_level(&ctx, "/status", &mut None, None).starts_with("Status: "));
+        assert_eq!(PINNED_COMMAND_LEVEL.with(std::cell::Cell::get), None);
+    }
+
+    /// `.mcfunction` frames opened by a non-player source keep its level and
+    /// its identity: each line re-enters the dispatcher through the legacy
+    /// entry point, which carries no level of its own.
+    #[test]
+    fn function_frames_keep_the_opening_source_level() {
+        let _world = world_guard();
+        let _autosave = autosave_on();
+        let _pack = source_pack("a9src-frame", "frame", &["save-off"]);
+        let ctx = console();
+        assert_eq!(
+            run_command_ctx_level(&ctx, "/function a9src:frame", &mut None, Some(2)),
+            "ran 1 commands"
+        );
+        assert!(
+            AUTOSAVE_ENABLED.load(Ordering::Relaxed),
+            "a level-2 function frame must not run a level-4 line"
+        );
+        assert_eq!(
+            run_command_ctx_level(&ctx, "/function a9src:frame", &mut None, Some(4)),
+            "ran 1 commands"
+        );
+        assert!(
+            !AUTOSAVE_ENABLED.load(Ordering::Relaxed),
+            "the level travels into the frame; only the console identity does not"
+        );
+    }
+
+    /// The macro rule the `/execute` lane relies on is untouched by the source
+    /// frame: a `$` function called without `with` instantiates nothing, so no
+    /// line runs — not even one the pinned level would allow.
+    #[test]
+    fn an_uninstantiated_macro_function_runs_no_line_inside_a_pinned_frame() {
+        let _world = world_guard();
+        let _autosave = autosave_on();
+        let _pack = source_pack("a9src-macro", "macro", &["$save-off"]);
+        let ctx = console();
+        assert_eq!(
+            run_command_ctx_level(&ctx, "/function a9src:macro", &mut None, Some(4)),
+            "ran 0 commands"
+        );
+        assert!(AUTOSAVE_ENABLED.load(Ordering::Relaxed));
     }
 }
 
