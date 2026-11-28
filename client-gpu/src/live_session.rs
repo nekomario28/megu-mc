@@ -14517,6 +14517,7 @@ fn surface_kind(world: &WorldState, pos: [i32; 3]) -> SurfaceKind {
 
 #[cfg(test)]
 mod tests {
+    use super::survival_wiring_tests::live_flat_session;
     use super::*;
     use crate::Camera;
     use crate::renderer::{
@@ -19543,7 +19544,7 @@ mod survival_wiring_tests {
     }
 
     /// A loaded flat session with one resident column.
-    fn live_flat_session() -> LiveSession {
+    pub(crate) fn live_flat_session() -> LiveSession {
         let mut live = LiveSession::offline_with_null_audio();
         live.apply_play(
             PlayEvent::JoinGame {
