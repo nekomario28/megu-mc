@@ -121,6 +121,8 @@ public final class FabricRuntimeAdapter {
             }
             stage = "server_stopping";
             ServerLifecycleEvents.SERVER_STOPPING.invoker().onServerStopping(server);
+            stage = "server_stopped";
+            ServerLifecycleEvents.SERVER_STOPPED.invoker().onServerStopped(server);
 
             stage = "cleanup";
             return Map.of("schema", SCHEMA, "status", "OK", "namespace", namespace,
@@ -191,7 +193,11 @@ public final class FabricRuntimeAdapter {
         if (operation.kind.equals("break")) {
             var state = new BlockState();
             boolean allowed = PlayerBlockBreakEvents.BEFORE.invoker().beforeBlockBreak(world, player, pos, state, null);
-            if (allowed) PlayerBlockBreakEvents.AFTER.invoker().afterBlockBreak(world, player, pos, state, null);
+            if (allowed) {
+                PlayerBlockBreakEvents.AFTER.invoker().afterBlockBreak(world, player, pos, state, null);
+            } else {
+                PlayerBlockBreakEvents.CANCELED.invoker().onBlockBreakCanceled(world, player, pos, state, null);
+            }
             return Map.of("kind", "break", "pos", coords, "canceled", !allowed, "mutations", List.of());
         }
         ActionResult result = UseBlockCallback.EVENT.invoker().interact(player, world, Hand.MAIN_HAND,

@@ -12,9 +12,12 @@ The adapter stages private copies of the submitted JARs and checks them with
 [FabricShimCheck](../../compat/fabric-probe/java/net/megu/probe/FabricShimCheck.java)
 and its [policy driver](../../compat/fabric-probe/fabric_shimcheck.py). The runtime
 JAR embeds the [exact symbol surface](../../compat/fabric-probe/shim-surface.json)
-for admission. A plain static audit can report S0 compatibility for a legacy
-surface or a simple Mixin declaration. Runtime admission requires the selected
-namespace and rejects all Mixin and access-widener requests.
+for admission. `tests/fabric_shim_test.py` reconciles that surface against the
+built runtime JARs, so a surface class without a runtime class, a runtime class
+missing from the surface, or a drifted callback descriptor fails the gate. A
+plain static audit can report S0 compatibility for a legacy surface or a simple
+Mixin declaration. Runtime admission requires the selected namespace and rejects
+all Mixin and access-widener requests.
 
 The adapter opens one URL class loader per admitted JAR on the staged bytes.
 All JARs must pass admission and have valid server entrypoint classes and public
@@ -52,13 +55,14 @@ and the callback signatures from
 - `CommandRegistrationCallback.EVENT` receives a dedicated registration
   context and a dispatcher that collects literal names in registration order.
   Lifecycle dispatch then runs `SERVER_STARTING`, `SERVER_STARTED`, the
-  requested batch and `SERVER_STOPPING`.
+  requested batch, `SERVER_STOPPING` and `SERVER_STOPPED`.
 - Listeners run in registration order. A `tick` invokes start and end tick
-  listeners. Block break stops at the first `BEFORE` callback returning false
-  and skips `AFTER` on cancellation. Use block calls `UseBlockCallback.interact`
-  through the Fabric `EVENT` field and stops at the first non-`PASS` result.
-  `FAIL` cancels the operation. An accepted result handles it. The probe passes
-  synthetic positions, a main hand and opaque world and player arguments.
+  listeners. Block break stops at the first `BEFORE` callback returning false,
+  fires `CANCELED` and skips `AFTER` on cancellation. Use block calls
+  `UseBlockCallback.interact` through the Fabric `EVENT` field and stops at the
+  first non-`PASS` result. `FAIL` cancels the operation. An accepted result
+  handles it. The probe passes synthetic positions, a main hand and opaque world
+  and player arguments.
 - A successful batch publishes one JSON record with the surface and mod
   digests, executed entrypoints, commands, frozen registry IDs and ordered
   outcomes. The block outcomes have empty mutation lists. Admission rejection

@@ -31,7 +31,10 @@ JAR was admitted, exit 2 means at least one was rejected, and exit 1 means the
 gate could not process its inputs. This static gate does not prove loader
 startup, runtime callback behavior, or compatibility with Fabric API modules
 outside the declared surface. `python3 tests/fabric_shim_test.py` compiles
-synthetic JARs and exercises the admission and rejection cases.
+synthetic JARs and exercises the admission and rejection cases, and reconciles
+`shim-surface.json` against the built runtime JARs: a declared class or member
+without a runtime counterpart, or a runtime Fabric API class missing from the
+surface, fails the gate instead of surfacing later as `NoClassDefFoundError`.
 
 ## Synthetic S1/S2 runtime
 

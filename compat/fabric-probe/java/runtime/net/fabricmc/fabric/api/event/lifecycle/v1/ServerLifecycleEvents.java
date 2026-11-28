@@ -19,6 +19,10 @@ public final class ServerLifecycleEvents {
         EventFactory.createArrayBacked(ServerStopping.class, listeners -> server -> {
             for (ServerStopping listener : listeners) listener.onServerStopping(server);
         });
+    public static final Event<ServerStopped> SERVER_STOPPED =
+        EventFactory.createArrayBacked(ServerStopped.class, listeners -> server -> {
+            for (ServerStopped listener : listeners) listener.onServerStopped(server);
+        });
 
     @FunctionalInterface
     public interface ServerStarting { void onServerStarting(MinecraftServer server); }
@@ -26,4 +30,6 @@ public final class ServerLifecycleEvents {
     public interface ServerStarted { void onServerStarted(MinecraftServer server); }
     @FunctionalInterface
     public interface ServerStopping { void onServerStopping(MinecraftServer server); }
+    @FunctionalInterface
+    public interface ServerStopped { void onServerStopped(MinecraftServer server); }
 }

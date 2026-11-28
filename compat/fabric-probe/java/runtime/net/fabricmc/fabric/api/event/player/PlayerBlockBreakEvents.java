@@ -22,6 +22,10 @@ public final class PlayerBlockBreakEvents {
         After.class, listeners -> (world, player, pos, state, entity) -> {
             for (After listener : listeners) listener.afterBlockBreak(world, player, pos, state, entity);
         });
+    public static final Event<Canceled> CANCELED = EventFactory.createArrayBacked(
+        Canceled.class, listeners -> (world, player, pos, state, entity) -> {
+            for (Canceled listener : listeners) listener.onBlockBreakCanceled(world, player, pos, state, entity);
+        });
 
     @FunctionalInterface
     public interface Before {
@@ -33,5 +37,11 @@ public final class PlayerBlockBreakEvents {
     public interface After {
         void afterBlockBreak(World world, PlayerEntity player, BlockPos pos, BlockState state,
                              BlockEntity blockEntity);
+    }
+
+    @FunctionalInterface
+    public interface Canceled {
+        void onBlockBreakCanceled(World world, PlayerEntity player, BlockPos pos, BlockState state,
+                                  BlockEntity blockEntity);
     }
 }

@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -161,6 +162,7 @@ public final class Hooks implements ModInitializer {
             System.out.println("started");
         });
         ServerLifecycleEvents.SERVER_STOPPING.register(server -> System.out.println("stopping"));
+        ServerLifecycleEvents.SERVER_STOPPED.register(server -> System.out.println("stopped"));
         ServerTickEvents.START_SERVER_TICK.register(server -> System.out.println("tick-start"));
         ServerTickEvents.END_SERVER_TICK.register(server -> System.out.println("tick-end"));
         PlayerBlockBreakEvents.BEFORE.register((world, player, pos, state, entity) -> {
@@ -173,6 +175,10 @@ public final class Hooks implements ModInitializer {
             return true;
         });
         PlayerBlockBreakEvents.AFTER.register((world, player, pos, state, entity) -> System.out.println("after"));
+        PlayerBlockBreakEvents.CANCELED.register((world, player, pos, state, entity) -> {
+            if (pos.getX() != 1) throw new AssertionError("wrong canceled context");
+            System.out.println("canceled");
+        });
         UseBlockCallback.EVENT.register((player, world, hand, hit) -> {
             if (hand != Hand.MAIN_HAND || world.getRegistryKey() == null) throw new AssertionError("wrong use context");
             System.out.println("use-first");
@@ -262,6 +268,8 @@ public final class Hooks implements ModInitializer {
             world.method_27983() != null && pos.method_10263() > 0);
         UseBlockCallback.EVENT.register((player, world, hand, hit) ->
             hit.method_17777().method_10263() == 5 ? class_1269.field_5812 : class_1269.field_5811);
+        PlayerBlockBreakEvents.CANCELED.register((world, player, pos, state, entity) ->
+            System.out.println("canceled:" + pos.method_10263()));
         CommandRegistrationCallback.EVENT.register((dispatcher, access, environment) -> {
             if (environment != class_2170.class_5364.field_25420) throw new AssertionError("wrong environment");
             dispatcher.register(class_2170.method_9247("intermediary"));
@@ -283,12 +291,134 @@ def compile_runtime_fixture(work, name, sources, runtime):
     return {str(p.relative_to(classes)): p.read_bytes() for p in classes.rglob("*.class")}
 
 
+SURFACE_HEADER = re.compile(r"\b(class|interface|enum|record)\s+([A-Za-z0-9_.$]+)")
+SURFACE_GENERIC = re.compile(r"<[^<>]*>")
+SUPER_TYPES = (" extends ", " implements ")
+SURFACE_SYNTHETIC = {"values", "valueOf", "$VALUES"}
+HOST_PACKAGE = "net/megu/probe/"
+
+
+def classfile_inventory(jar):
+    """Public classes, declared public members and supertypes for every class in a JAR."""
+    with ZipFile(jar) as archive:
+        names = sorted(n[:-6] for n in archive.namelist() if n.endswith(".class"))
+    command = [str(tool_path(JAVA_HOME, "javap")), "-p", "-s", "-cp", str(jar), *names]
+    text = subprocess.run(command, capture_output=True, text=True, check=True).stdout
+    public, declared, supers = set(), {}, {}
+    owner = dotted = pending = None
+    for line in text.splitlines():
+        entry = line.strip()
+        if entry.startswith("descriptor:"):
+            if pending is not None:
+                kind, name = pending
+                separator = "" if kind == "methods" else ":"
+                declared[owner][kind].add(name + separator + entry.split(":", 1)[1].strip())
+            pending = None
+            continue
+        header = SURFACE_HEADER.search(entry) if entry.endswith("{") else None
+        if header:
+            dotted, owner = header.group(2), header.group(2).replace(".", "/")
+            pending = None
+            declared[owner] = {"methods": set(), "fields": set()}
+            supers[owner] = set()
+            if entry.startswith("public"):
+                public.add(owner)
+            plain = SURFACE_GENERIC.sub("", entry).rstrip("{").strip()
+            for keyword in SUPER_TYPES:
+                if keyword not in plain:
+                    continue
+                tail = plain.split(keyword, 1)[1]
+                if keyword == " extends " and " implements " in tail:
+                    tail = tail.split(" implements ", 1)[0]
+                supers[owner].update(part.strip().split()[-1].replace(".", "/")
+                                     for part in tail.split(",") if part.strip())
+            continue
+        if not entry or entry in ("}", "static {};") or entry.startswith("Compiled from"):
+            pending = None
+            continue
+        if "(" in entry:
+            name = entry.split("(")[0].split()[-1]
+            if name in SURFACE_SYNTHETIC:
+                pending = None
+                continue
+            marker = name + "("
+            pending = (("methods", "<init>" if name == dotted else name)
+                       if re.search(r"\bpublic\b", entry[:entry.index(marker)]) else None)
+        elif entry.endswith(";"):
+            name = entry[:-1].split()[-1]
+            pending = None if name in SURFACE_SYNTHETIC else (
+                ("fields", name) if re.search(r"\bpublic\b", entry[:entry.rindex(name)]) else None)
+        else:
+            pending = None
+    return public, declared, supers
+
+
+def visible_members(owner, declared, supers):
+    """Public members declared by the class plus every supertype inside the same JAR."""
+    members = {"methods": set(declared[owner]["methods"]), "fields": set(declared[owner]["fields"])}
+    for parent in supers.get(owner, ()):
+        if parent in declared:
+            inherited = visible_members(parent, declared, supers)
+            for kind, values in members.items():
+                values.update(inherited[kind])
+    return members
+
+
+def reconcile_surface(surface_path, named, intermediary):
+    """Fail when the declared surface and the built runtime JARs disagree.
+
+    A surface class without a runtime class is a false accept that only surfaces
+    as NoClassDefFoundError after admission; a runtime class missing from the
+    surface is a false reject. Members are compared for the Fabric API packages,
+    where exact callback descriptors decide whether a mod lambda links.
+    """
+    surface = json.loads(Path(surface_path).read_text())
+    failures = []
+    for namespace, jar in (("named", named), ("intermediary", intermediary)):
+        profile = surface["runtime"][namespace]
+        public, declared, supers = classfile_inventory(jar)
+        exposed = {name for name in public if not name.startswith(HOST_PACKAGE)}
+        failures += [f"{namespace}: runtime class absent from surface: {name}"
+                     for name in sorted(exposed - set(profile))]
+        failures += [f"{namespace}: surface class absent from runtime: {name}"
+                     for name in sorted(set(profile) - exposed)]
+        for owner, spec in sorted(profile.items()):
+            members = visible_members(owner, declared, supers)
+            for kind in ("methods", "fields"):
+                wanted = set(spec.get(kind, []))
+                runtime = members[kind]
+                if owner.startswith("net/fabricmc/"):
+                    # Constructors are not part of the mod-facing callback surface.
+                    runtime = {entry for entry in runtime if not entry.startswith("<init>")}
+                    if wanted != runtime:
+                        failures.append(f"{namespace}: {owner} {kind} declared={sorted(wanted)} "
+                                        f"runtime={sorted(runtime)}")
+                elif wanted - runtime:
+                    failures.append(f"{namespace}: {owner} {kind} declares absent members "
+                                    f"{sorted(wanted - runtime)}")
+    for owner in sorted(surface["classes"]):
+        if owner not in surface["runtime"]["named"] and owner not in surface["runtime"]["intermediary"]:
+            failures.append(f"static surface class has no runtime class: {owner}")
+    for owner in sorted(name for name in surface["runtime"]["named"] if name.startswith("net/fabricmc/")):
+        if owner not in surface["classes"]:
+            failures.append(f"runtime Fabric class absent from the static surface: {owner}")
+    for owner, spec in sorted(surface["classes"].items()):
+        profile = (surface["runtime"]["named"] if owner in surface["runtime"]["named"]
+                   else surface["runtime"]["intermediary"])
+        for kind in ("methods", "fields"):
+            if owner in profile and set(spec.get(kind, [])) != set(profile[owner].get(kind, [])):
+                failures.append(f"static surface {owner} {kind} disagrees with the runtime profile")
+    assert not failures, "surface/runtime mismatch:\n  " + "\n  ".join(failures)
+    return 1
+
+
 def runtime_checks(work, static_paths):
     build = work / "build"
     subprocess.run([sys.executable, str(ADAPTER / "build.py"), "--java-home", str(JAVA_HOME),
                     "--build-dir", str(build)], check=True, stdout=subprocess.DEVNULL)
     named = build / "fabric-runtime.jar"
     intermediary = build / "fabric-runtime-intermediary.jar"
+    surface_check = reconcile_surface(ADAPTER / "shim-surface.json", named, intermediary)
     compiled = compile_runtime_fixture(work, "named", {
         **RUNTIME_SOURCES,
         "net/minecraft/class_310.java": STUBS["net/minecraft/class_310.java"],
@@ -344,8 +474,8 @@ def runtime_checks(work, static_paths):
         {"kind": "use", "pos": [3, 2, 3], "result": "PASS", "handled": False, "canceled": False, "mutations": []},
     ], report
     assert log == ["empty", "custom-1", "custom-2", "starting", "started", "tick-start", "tick-end",
-                   "before:1", "before:2", "before-second", "after", "use-first", "use-first",
-                   "use-first", "use-last", "stopping"], log
+                   "before:1", "canceled", "before:2", "before-second", "after", "use-first",
+                   "use-first", "use-first", "use-last", "stopping", "stopped"], log
     passed += 1
 
     late = mod("late", {"main": ["synthetic.Late"]}, ["synthetic.Late"])
@@ -356,7 +486,7 @@ def runtime_checks(work, static_paths):
 
     inter = mod("projected", {"main": ["intermediary.Hooks"]}, ["intermediary.Hooks"], source=projected)
     _, report, log = run(intermediary, "break:-1:2:3,use:5:1:0", inter)
-    assert report["namespace"] == "intermediary" and not log, (report, log)
+    assert report["namespace"] == "intermediary" and log == ["canceled:-1"], (report, log)
     assert report["commands"] == ["intermediary"] and report["registry"]["minecraft:block"] == ["test:intermediary"], report
     assert report["batch"][0]["canceled"] and report["batch"][1]["result"] == "SUCCESS", report
     passed += 1
@@ -388,7 +518,7 @@ def runtime_checks(work, static_paths):
     wrong_spi = mod("wrong_spi", {"server": ["synthetic.Hooks"]}, ["synthetic.Hooks"])
     _, report, log = run(named, "-", universal, wrong_spi, exit_code=1)
     assert report["stage"] == "entrypoint_preflight" and not log, (report, log)
-    return passed + 1
+    return passed + 1 + surface_check
 
 
 def main():
