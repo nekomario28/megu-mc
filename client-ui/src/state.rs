@@ -2728,6 +2728,18 @@ pub enum WidgetId {
     TabLanguage,
     TabControls,
     ControlKey(usize),
+    /// Vanilla `Options.sensitivity()`: the percent slider over
+    /// [`UiSettings::mouse_sensitivity_pct`] on the Controls tab. Its track
+    /// is the `10..=200` percent the setting already prints, so a click maps
+    /// its x onto that track through
+    /// [`UiSettings::set_mouse_sensitivity_pct`] and Left/Right step one
+    /// vanilla 2 % stop — the integrated `pct / 200` option mapping and the
+    /// 10 % floor stay with the setting.
+    ///
+    /// `layout::controls_tab` still paints the row through `OptSlot::Inert`;
+    /// the next layout slice swaps it for
+    /// `OptSlot::Live(WidgetId::ControlSensitivity, SettingKey::MouseSensitivityPct)`.
+    ControlSensitivity,
     QolBuiltin(usize),
     CompactDebugHudSegment(usize),
     VideoFullscreen,
@@ -2802,6 +2814,14 @@ pub enum WidgetId {
     // Language tab
     LanguageChoice,
     LanguageDetectOs,
+    /// One `LanguageSelectScreen` row; `0` indexes
+    /// `megu_core::i18n::ALL_BUILTIN_LOCALES` in the order
+    /// `layout::language_tab` paints. Clicking selects that locale through
+    /// [`UiState::set_locale`], exactly like the shipped screen's row click.
+    ///
+    /// That tab still paints the list inert; the next layout slice tags each
+    /// row with [`WidgetId::LanguageLocale`] so the click reaches this arm.
+    LanguageLocale(usize),
     // Telemetry badge (Title/About bottom-right)
     BootBadge,
     // Friends
@@ -2912,6 +2932,7 @@ impl WidgetId {
                 | Self::AudioMaxVolumeCap
                 | Self::AudioMaxConcurrent
                 | Self::AudioSpatial3d
+                | Self::ControlSensitivity
                 | Self::QolSmoothZoom
                 | Self::QolToolWarn
                 | Self::QolPreventBreak
@@ -3650,6 +3671,45 @@ impl Default for UiState {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Vanilla 1.21.1 options-list frame
+// ---------------------------------------------------------------------------
+//
+// `client-ui/src/layout.rs` paints the shipped `HeaderAndFooterLayout` +
+// `OptionsList` frame; these are the same numbers. The wheel clamp and the
+// key-focus edge scroll read them so a row leaves the viewport exactly when
+// the painter clips it — the two files must move together.
+
+/// `HeaderAndFooterLayout` header band: the plain 9px title, and the top of
+/// the Megu tab strip that stands in for vanilla's button grid.
+const OPT_HEADER_H: i32 = 33;
+/// `HeaderAndFooterLayout` footer band holding the `Done` button; the
+/// scrolled options viewport ends on its top edge.
+const OPT_FOOTER_H: i32 = 33;
+/// The `150×20` cell every options row uses; also the tab strip's height.
+const OPT_ROW_H: i32 = 20;
+/// `OptionsList` item pitch: a 25px row slot, 5px of it inter-row gutter.
+const OPT_ROW_PITCH: i32 = 25;
+/// First row's top edge below the viewport top (`getRowTop()`).
+const OPT_ROW_INSET: i32 = 4;
+/// Gutter between the tab strip and the options viewport.
+const OPT_STRIP_GAP: i32 = 4;
+/// `LanguageSelectScreen` row metrics (`itemHeight = 18`).
+const OPT_LANG_ROW_H: i32 = 18;
+/// A status/hint row paints one bitmap-font line this many px below its
+/// row top (the `r.y + 6` the tab builders pass to `ctx.text`).
+const OPT_ROW_LINE_DY: i32 = 6;
+/// Bitmap-font line height the menus paint at scale 1.
+const OPT_LINE_H: i32 = 8;
+/// Top edge of row `0` above any scroll: strip, one button row, the gutter,
+/// then `OptionsList`'s own inset.
+const OPT_FIRST_ROW_Y: i32 = OPT_HEADER_H + OPT_ROW_H + OPT_STRIP_GAP + OPT_ROW_INSET;
+
+/// Unscrolled bottom edge of options row `index` painted `h` px tall.
+fn opt_row_bottom(index: i32, h: i32) -> i32 {
+    OPT_FIRST_ROW_Y + index * OPT_ROW_PITCH + h
+}
+
 impl UiState {
     pub fn set_translations(&mut self, map: HashMap<String, String>) {
         self.translations = map;
@@ -4261,57 +4321,96 @@ impl UiState {
 
     /// Conservative content-overflow limit for the active menu screen.
     /// Layout uses the same helper so input and hit regions agree.
+    ///
+    /// Every settings tab scrolls the vanilla `OptionsList` frame, so its
+    /// limit is how far the last painted row overflows the footer band's
+    /// top edge. Measuring from the painted row rather than a fixed guess
+    /// keeps the wheel from both stranding the bottom row under the footer
+    /// and scrolling into empty space.
     pub fn active_menu_scroll_limit(&self, logical_w: i32, logical_h: i32) -> usize {
-        // Limits are measured from the same un-scrolled bottom edge the
-        // layout painter uses, minus the fixed footer's top (`h - 32`).
-        // This avoids both dead scrolling (too small) and over-scrolling
-        // the bottom-most control above the content viewport (too large).
-        let footer_top = logical_h - 32;
-        let row_step = if logical_h < 300 { 22 } else { 24 };
-        let bottom = match self.screen {
-            Screen::Settings(SettingsTab::Video) => 56 + 9 * row_step + 10,
-            Screen::Settings(SettingsTab::Audio) => 56 + 8 * 24 + 10,
-            Screen::Settings(SettingsTab::Shaders) => {
-                let base = if logical_h < 300 { 76 } else { 82 };
-                base + 92 + 20
-            }
-            Screen::Settings(SettingsTab::Qol) => {
-                let compact = logical_h < 400;
-                let (step, bh) = if compact { (18, 16) } else { (24, 20) };
-                let base = if logical_h < 300 { 76 } else { 82 } - if compact { 2 } else { 0 };
-                let last_row = if self.settings.qol.compact_debug_hud.enabled {
-                    13
-                } else {
-                    10
-                };
-                base + last_row * step + bh
-            }
-            Screen::Settings(SettingsTab::FairPlay) => {
-                let base = if logical_h < 300 { 76 } else { 82 };
-                base + 5 * row_step + 12
-            }
-            Screen::Settings(SettingsTab::Language) => 56 + 2 * row_step + 12,
-            Screen::Settings(SettingsTab::Controls) => {
-                let base = if logical_h < 300 { 76 } else { 82 };
-                base + 9 * 22 + 18 + usize::from(self.capturing_key_binding.is_some()) as i32 * 26
-            }
+        if let Screen::Settings(tab) = self.screen {
+            let footer_top = logical_h - OPT_FOOTER_H;
+            return (self.settings_list_bottom(tab, logical_h) - footer_top).max(0) as usize;
+        }
+        match self.screen {
             Screen::Singleplayer if self.singleplayer.create_expanded() => {
                 // Mirror layout.rs: the create block is anchored above the
                 // footer (`band_top - 104`, minimum y=36) and is 96px tall.
                 let band_top = logical_h - 44;
                 let anchor = (band_top - 104).max(36);
-                return (anchor + 96 - band_top).max(0) as usize;
+                (anchor + 96 - band_top).max(0) as usize
             }
             Screen::Friends => {
-                if logical_w < 360 {
-                    438
-                } else {
-                    292
-                }
+                let bottom = if logical_w < 360 { 438 } else { 292 };
+                (bottom - (logical_h - 32)).max(0) as usize
             }
             _ => 0,
-        };
-        (bottom - footer_top).max(0) as usize
+        }
+    }
+
+    /// Unscrolled bottom edge of the last row `tab` paints.
+    ///
+    /// The row counters mirror the per-tab builders in `crate::layout`
+    /// (`video_tab`, `audio_tab`, `shaders_tab`, `qol_tab`,
+    /// `fairplay_tab`, `language_tab`, `controls_tab`); the row model
+    /// belongs to layout, so both files move together. Control rows fill
+    /// the full 20px cell, status/hint rows paint one 8px line 6px below
+    /// their row top.
+    fn settings_list_bottom(&self, tab: SettingsTab, logical_h: i32) -> i32 {
+        let line_row = OPT_ROW_LINE_DY + OPT_LINE_H;
+        match tab {
+            // 12 vanilla rows, one blank, then the Megu block; the last
+            // row is the custom-FPS scope/error line.
+            SettingsTab::Video => opt_row_bottom(19, line_row),
+            // 7 vanilla rows, one blank, two Megu sliders, then the hint.
+            SettingsTab::Audio => opt_row_bottom(9, line_row),
+            // Current pack, optional profile line, Shaders + Open Options,
+            // optional selection line, visual style, then the four visual
+            // toggles (all wide buttons).
+            SettingsTab::Shaders => {
+                let status = i32::from(!self.active_shaderpack_profile.is_empty())
+                    + i32::from(self.shader_packs.selected().is_some());
+                opt_row_bottom(7 + status, OPT_ROW_H)
+            }
+            // Below 400 logical px the tab tightens to an 18px/16px rhythm
+            // so every toggle plus the Compact Debug HUD chip grid clears
+            // the footer; the 25 Accessibility rows follow on that same
+            // rhythm, two per row.
+            SettingsTab::Qol => {
+                let compact = logical_h < 400;
+                let (step, row_h) = if compact {
+                    (18, 16)
+                } else {
+                    (OPT_ROW_PITCH, OPT_ROW_H)
+                };
+                let top = OPT_FIRST_ROW_Y - if compact { 2 } else { 0 };
+                let last_qol = if self.settings.qol.compact_debug_hud.enabled {
+                    13
+                } else {
+                    10
+                };
+                let last = last_qol + 1 + 12;
+                top + last * step + row_h
+            }
+            // Five opt-in rows, then the scope note under the last one.
+            SettingsTab::FairPlay => opt_row_bottom(3, line_row),
+            // `LanguageSelectScreen`'s 18px locale rows, then the Megu
+            // locale cycle and the detected-locale note one row below it.
+            SettingsTab::Language => {
+                let locales = ALL_BUILTIN_LOCALES.len() as i32;
+                let list_bottom = OPT_FIRST_ROW_Y + locales * OPT_LANG_ROW_H + OPT_ROW_INSET;
+                list_bottom + OPT_ROW_INSET + OPT_ROW_PITCH + line_row
+            }
+            // 17 key binds on two 9-row columns fill rows 5..=13; the
+            // capture prompt claims row 14 while a bind is pending.
+            SettingsTab::Controls => {
+                if self.capturing_key_binding.is_some() {
+                    opt_row_bottom(14, line_row)
+                } else {
+                    opt_row_bottom(13, OPT_ROW_H)
+                }
+            }
+        }
     }
 
     /// One non-redundant menu back transition. `UiAction::Back` remains
@@ -4554,6 +4653,15 @@ impl UiState {
             (self.render_w / scale_u) as i32
         };
         let limit = self.active_menu_scroll_limit(logical_w, logical_h) as i32;
+        // Settings scroll one vanilla `OptionsList` row per step inside the
+        // 33px footer band (`OPT_FIRST_ROW_Y` is the unscrolled first-row
+        // top); the other scrollable menus keep the approximations their own
+        // layouts still use. Resolved before the scroll slot is borrowed
+        // mutably, since both read `self`.
+        let (content_top, content_bottom, step) = match self.screen {
+            Screen::Settings(_) => (OPT_FIRST_ROW_Y, logical_h - OPT_FOOTER_H, OPT_ROW_PITCH),
+            _ => (66, logical_h - 42, 24),
+        };
         let Some(focus) = self
             .focus_index
             .and_then(|i| self.hit_regions.get(i).copied())
@@ -4565,12 +4673,11 @@ impl UiState {
         };
         let y = focus.rect.y / scale;
         let bottom = focus.rect.bottom() / scale;
-        let step = 24;
-        if dir > 0 && *slot < limit as usize && bottom >= logical_h - 42 {
+        if dir > 0 && *slot < limit as usize && bottom >= content_bottom {
             *slot = (*slot as i32 + step).min(limit) as usize;
             return true;
         }
-        if dir < 0 && *slot > 0 && y <= 66 {
+        if dir < 0 && *slot > 0 && y <= content_top {
             *slot = slot.saturating_sub(step as usize);
             return true;
         }
@@ -5329,6 +5436,21 @@ impl UiState {
                 self.capturing_key_binding = (index < 17).then_some(index);
                 Vec::new()
             }
+            WidgetId::ControlSensitivity => {
+                // Slider click: map x onto the 10..=200 percent track the
+                // slider paints, then hand the percent to the integrated
+                // `pct / 200` option mapping.
+                let frac = ((x - rect.x) as f32 / rect.w.max(1) as f32).clamp(0.0, 1.0);
+                let pct = (10.0 + frac * 190.0).round() as u16;
+                let prior = self.settings.clone();
+                self.settings.set_mouse_sensitivity_pct(pct);
+                if self.settings == prior {
+                    Vec::new()
+                } else {
+                    self.push_settings_undo(prior);
+                    vec![UiAction::SettingsChanged]
+                }
+            }
             WidgetId::ShadersOpenOptions => vec![UiAction::OpenShaderOptions],
             WidgetId::SettingsUndo => self.undo_settings(),
             WidgetId::SettingsRedo => self.redo_settings(),
@@ -5344,6 +5466,19 @@ impl UiState {
                     Vec::new()
                 }
             }
+            WidgetId::LanguageLocale(index) => match ALL_BUILTIN_LOCALES.get(index) {
+                Some(&locale) => {
+                    let prior = self.settings.clone();
+                    self.set_locale(locale);
+                    if self.settings == prior {
+                        Vec::new()
+                    } else {
+                        self.push_settings_undo(prior);
+                        vec![UiAction::SettingsChanged]
+                    }
+                }
+                None => Vec::new(),
+            },
             WidgetId::BootBadge => {
                 if self.startup_timeline.is_some() {
                     self.modal = Some(UiModal::StartupTimeline);
@@ -5527,6 +5662,7 @@ impl UiState {
             || self.adjust_audio(id, dir)
             || self.adjust_visual(id, dir)
             || self.adjust_qol(id, dir)
+            || self.adjust_controls(id, dir)
             || self.adjust_fair_play(id, dir);
         if changed {
             self.push_settings_undo(prior);
@@ -5828,6 +5964,22 @@ impl UiState {
                 true
             }
             WidgetId::QolRecipeOverlay => flip(&mut self.settings.qol.recipe_overlay_enabled),
+            _ => false,
+        }
+    }
+
+    /// Controls tab: vanilla's mouse-sensitivity slider.
+    fn adjust_controls(&mut self, id: WidgetId, dir: i32) -> bool {
+        match id {
+            WidgetId::ControlSensitivity => {
+                // Vanilla `Options.sensitivity` steps 0.01 of the raw option
+                // and captions `option * 200 %`, so one key step is 2 %.
+                let before = self.settings.mouse_sensitivity_pct;
+                let pct = before as i32 + 2 * dir;
+                self.settings
+                    .set_mouse_sensitivity_pct(pct.clamp(10, 200) as u16);
+                self.settings.mouse_sensitivity_pct != before
+            }
             _ => false,
         }
     }
