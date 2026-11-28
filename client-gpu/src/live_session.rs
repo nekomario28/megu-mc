@@ -4513,6 +4513,46 @@ impl LiveSession {
         (self.atlas_anim_clock * 20.0) as u64
     }
 
+    /// The three `LightTexture` lanes the local player drives, as
+    /// `(night vision, darkness, darken world)`:
+    ///
+    /// * night vision — `GameRenderer.getNightVisionScale`, the
+    ///   `0.7 + 0.3 sin` fade over the effect's last 200 ticks;
+    /// * darkness — `updateLightTexture`'s `f6` (`darknessEffectScale *
+    ///   DARKNESS.getBlendFactor`); the accessibility scale is not modelled
+    ///   so an active effect reads `1.0`, matching the slider's default;
+    /// * darken world — `GameRenderer.getDarkenWorldAmount`, the boss bars'
+    ///   darken-sky flag (the per-frame lerp is not modelled).
+    pub fn light_effect_lanes(&self) -> (f32, f32, f32) {
+        /// `MobEffects.NIGHT_VISION` registry id.
+        const NIGHT_VISION_ID: i32 = 15;
+        /// `MobEffects.DARKNESS` registry id.
+        const DARKNESS_ID: i32 = 32;
+        /// Vanilla boss-bar flag for "darken sky".
+        const DARKEN_SKY_FLAG: u8 = 0x04;
+        let effects = self
+            .player_entity_id
+            .and_then(|id| self.mob_effects.get(&id));
+        let night_vision = effects
+            .and_then(|effects| effects.get(&NIGHT_VISION_ID))
+            .map_or(0.0, |effect| {
+                crate::lightmap::night_vision_scale(effect.duration, 0.0)
+            });
+        let darkness = effects
+            .and_then(|effects| effects.get(&DARKNESS_ID))
+            .map_or(0.0, |_| 1.0);
+        let darken_world = if self
+            .boss_bars
+            .values()
+            .any(|bar| bar.action != 1 && bar.flags & DARKEN_SKY_FLAG != 0)
+        {
+            1.0
+        } else {
+            0.0
+        };
+        (night_vision, darkness, darken_world)
+    }
+
     /// Current VFX1 dynamic colored lights for the frame's light UBO.
     pub fn dynamic_colored_lights(&self) -> Vec<megu_client_mesh::vfx_engine::DynamicColoredLight> {
         let forward = self.pose.map_or([0.0, 0.0, 1.0], |p| {
@@ -14699,6 +14739,60 @@ mod tests {
         let (tx, incoming) = mpsc::sync_channel(8);
         let (outgoing, _rx) = mpsc::sync_channel(8);
         (LiveSession::with_channels(incoming, outgoing), tx)
+    }
+
+    #[test]
+    fn light_effect_lanes_read_the_player_effects_and_boss_flags() {
+        let (mut live, _tx) = session();
+        // Nothing to read before a player and a boss bar exist.
+        assert_eq!(live.light_effect_lanes(), (0.0, 0.0, 0.0));
+        let player = 7;
+        live.player_entity_id = Some(player);
+        let effects = live.mob_effects.entry(player).or_default();
+        // Registry id 15 = Night Vision, 32 = Darkness.
+        effects.insert(
+            15,
+            LiveMobEffect {
+                amplifier: 0,
+                duration: -1,
+                flags: 0,
+            },
+        );
+        effects.insert(
+            32,
+            LiveMobEffect {
+                amplifier: 0,
+                duration: 400,
+                flags: 0,
+            },
+        );
+        let darken_sky = [4u8; 16];
+        live.boss_bars.insert(
+            darken_sky,
+            LiveBossBar {
+                action: 0,
+                raw_payload: Vec::new(),
+                title: String::new(),
+                health: 1.0,
+                color: 0,
+                divisions: 0,
+                flags: 0x04,
+            },
+        );
+        let (night_vision, darkness, darken_world) = live.light_effect_lanes();
+        // An infinite Night Vision effect never enters its fade window.
+        assert!((night_vision - 1.0).abs() < 1.0e-6);
+        assert!((darkness - 1.0).abs() < 1.0e-6);
+        assert!((darken_world - 1.0).abs() < 1.0e-6);
+        // Only the darken-sky bit (0x04) darkens the world; the fog bit
+        // (0x02) alone does not.
+        live.boss_bars.get_mut(&darken_sky).unwrap().flags = 0x02;
+        assert!(live.light_effect_lanes().2.abs() < 1.0e-6);
+        // A finite Night Vision effect inside its last 200 ticks fades.
+        let effects = live.mob_effects.get_mut(&player).unwrap();
+        effects.get_mut(&15).unwrap().duration = 100;
+        let faded = live.light_effect_lanes().0;
+        assert!(faded < 1.0, "night vision did not fade: {faded}");
     }
 
     #[test]

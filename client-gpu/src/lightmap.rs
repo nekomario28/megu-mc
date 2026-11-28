@@ -13,8 +13,11 @@
 //! * [`gamma_curve`] — `c(x) = 1 - (1 - x)^4`, the shoulder the gamma
 //!   setting lerps against.
 //! * [`LightTexture`] — the 16×16 table: `x` is block light, `y` is sky
-//!   light, and each texel carries Vanilla's per-channel sky ramp plus the
-//!   End constant-ambient matrix.
+//!   light, and each texel carries Vanilla's per-channel *block* ramp (the
+//!   torch-orange one) plus the sky light tinted by `getSkyDarken`.
+//! * [`night_vision_scale`], [`darkness_pulse`], [`block_flicker_step`] —
+//!   the live status-effect and torch-flicker lanes that feed the table's
+//!   parameters.
 //!
 //! Everything is pure and deterministic; [`LightTextureParams`] is the whole
 //! key, so an unchanged parameter set rebuilds nothing.
@@ -97,6 +100,65 @@ pub fn vanilla_sky_darken(world_time_ticks: u64, rain_level: f32, thunder_level:
     brightness * 0.8 + 0.2
 }
 
+/// `GameRenderer.getNightVisionScale(player, partialTicks)` — `1.0` until the
+/// effect is within its last 200 ticks, then a `0.7 + 0.3 sin` fade so the
+/// world does not snap back to full dark. `duration_ticks < 0` is the
+/// protocol's infinite sentinel and never fades.
+pub fn night_vision_scale(duration_ticks: i32, partial_ticks: f32) -> f32 {
+    if !(0..=200).contains(&duration_ticks) {
+        return 1.0;
+    }
+    let partial = if partial_ticks.is_finite() {
+        partial_ticks
+    } else {
+        0.0
+    };
+    let remaining = duration_ticks as f32 - partial;
+    0.7 + 0.3 * (remaining * std::f32::consts::PI * 0.2).sin()
+}
+
+/// `calculateDarknessScale`'s cosine gate: `max(0, cos((tickCount -
+/// partialTicks) * π * 0.025))`. The cosine's period is exactly 80 ticks, so
+/// the phase reduces modulo that before the float conversion and stays exact
+/// however long the session runs.
+pub fn darkness_pulse(tick_count: u64, partial_ticks: f32) -> f32 {
+    const PULSE_PERIOD_TICKS: u64 = 80;
+    let partial = if partial_ticks.is_finite() {
+        partial_ticks.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let phase = (tick_count % PULSE_PERIOD_TICKS) as f32 - partial;
+    (phase * std::f32::consts::PI * 0.025).cos().max(0.0)
+}
+
+/// One client tick of `LightTexture.blockLightRedFlicker`:
+/// `(f + (rand - rand) * rand * rand * 0.1) * 0.9`. Vanilla draws the four
+/// samples from `Math.random`; this derives them from the tick number so the
+/// flicker is a pure function of the clock and reproducible in tests.
+pub fn block_flicker_step(flicker: f32, tick: u64) -> f32 {
+    let current = if flicker.is_finite() { flicker } else { 0.0 };
+    let [a, b, c, d] = flicker_samples(tick);
+    (current + (a - b) * c * d * 0.1) * 0.9
+}
+
+/// Four `0.0..1.0` samples for one tick — a splitmix64 stream keyed on the
+/// tick, standing in for the four `Math.random()` calls in vanilla's tick.
+fn flicker_samples(tick: u64) -> [f32; 4] {
+    let mut out = [0.0; 4];
+    for (index, slot) in out.iter_mut().enumerate() {
+        let mut z = tick
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add((index as u64 + 1).wrapping_mul(0xD1B5_4A32_D192_ED03));
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        // 24 high bits keep every value exactly representable in `f32`.
+        *slot = (z >> 40) as f32 / 16_777_216.0;
+    }
+    out
+}
+
 /// `DimensionType.ambientLight()` for a renderer dimension kind
 /// (`0` Overworld, `1` Nether, `2` End) — unknown ids read as Overworld.
 pub fn dimension_ambient_light(dimension_kind: u8) -> f32 {
@@ -159,8 +221,16 @@ pub struct LightTextureParams {
     pub gamma: f32,
     /// Night Vision scale (`0.0..=1.0`, conduit power folds in here too).
     pub night_vision_factor: f32,
-    /// Darkness effect blend (`0.0..=1.0`) before the gamma multiply.
+    /// Vanilla's `f6` in `updateLightTexture`: the Darkness effect blend
+    /// folded with the `darknessEffectScale` accessibility slider. Drives
+    /// both the shade subtracted from every texel and the not-gamma lerp
+    /// weight. `0.0` = no Darkness effect.
     pub darkness_factor: f32,
+    /// Vanilla's `calculateDarknessScale` cosine gate — `max(0,
+    /// cos((tickCount - partialTicks) * π * 0.025))`. The Darkness effect
+    /// flashes on an 80-tick period; without this lane the shade would be a
+    /// constant dim instead of a pulse.
+    pub darkness_pulse: f32,
     /// `GameRenderer.getDarkenWorldAmount` (`0.0..=1.0`): the boss-fight
     /// world darkening.
     pub darken_world: f32,
@@ -182,6 +252,7 @@ impl Default for LightTextureParams {
             gamma: 0.5,
             night_vision_factor: 0.0,
             darkness_factor: 0.0,
+            darkness_pulse: 0.0,
             darken_world: 0.0,
             ambient_light: OVERWORLD_AMBIENT_LIGHT,
             constant_ambient_light_end: false,
@@ -206,13 +277,14 @@ impl LightTextureParams {
         }
     }
 
-    /// `darknessFactor * gamma` — the amount the Darkness effect subtracts
-    /// from sky/ambient light.
+    /// `darknessFactor` — Vanilla's `f6`, the Darkness effect amount. It is
+    /// *not* gamma-scaled: Vanilla reads `Options.darknessEffectScale` here,
+    /// never `Options.gamma`.
     pub fn darkness_amount(&self) -> f32 {
-        level(self.darkness_factor) * level(self.gamma)
+        level(self.darkness_factor)
     }
 
-    /// The block-light flicker folded into the sky ramp (`flicker + 1.5`).
+    /// The block-light flicker folded into the block ramp (`flicker + 1.5`).
     pub fn flicker_scale(&self) -> f32 {
         let flicker = if self.block_flicker.is_finite() {
             self.block_flicker
@@ -222,28 +294,42 @@ impl LightTextureParams {
         (flicker + 1.5).max(0.0)
     }
 
-    /// Amplitude of the Darkness shade subtracted from every channel
-    /// (`0.45 * darkness * gamma`); the per-tick cosine that gate rides is
-    /// not part of the table key.
-    pub fn night_vision_shade(&self) -> f32 {
-        (0.45 * self.darkness_amount() * level(self.gamma)).max(0.0)
+    /// `calculateDarknessScale` — the flat amount subtracted from every
+    /// channel under the Darkness effect: `0.45 * f6 * pulse`. Vanilla
+    /// carries no gamma factor here, and the `0.45` rides the per-tick
+    /// cosine in [`darkness_pulse`] so the screen flashes instead of just
+    /// dimming.
+    pub fn darkness_shade(&self) -> f32 {
+        let pulse = level(self.darkness_pulse);
+        (0.45 * self.darkness_amount() * pulse).max(0.0)
     }
 }
 
 /// One light map texel as float RGB, before quantization. `block_light` and
 /// `sky_light` are `0..=15` nibbles and clamp; this is the only place the
 /// per-texel math lives.
+///
+/// Vanilla's `updateLightTexture` keeps the two lamps on separate duties:
+/// the sky level is only ever *tinted* by `getSkyDarken` and added to the
+/// result, while the block level drives the per-channel ramp (and the torch
+/// flicker). Swapping them makes torches lose two thirds of their light at
+/// midnight and leaves daylight flat around the clock.
 pub fn lightmap_rgb(params: &LightTextureParams, block_light: u8, sky_light: u8) -> [f32; 3] {
     let sky_brightness = params.sky_brightness();
-    let block = get_brightness(params.ambient_light, block_light) * sky_brightness;
-    let sky = get_brightness(params.ambient_light, sky_light) * params.flicker_scale();
-    // Vanilla's per-channel sky ramp: red is the raw level, green and blue
-    // gain progressively more of it, which is why a dim sky trends blue.
-    let red = sky;
-    let green = sky * ((sky * 0.6 + 0.4) * 0.6 + 0.4);
-    let blue = sky * (sky * sky * 0.6 + 0.4);
+    // `f15`: the sky term — sky light scaled by the sky-darken factor.
+    let sky_term = get_brightness(params.ambient_light, sky_light) * sky_brightness;
+    // `f16`: the ramp base — block light scaled by the torch flicker.
+    let ramp = get_brightness(params.ambient_light, block_light) * params.flicker_scale();
+    // Vanilla's per-channel block ramp: red is the raw level, green and blue
+    // gain progressively more of it, which is why a dim torch trends orange.
+    let red = ramp;
+    let green = ramp * ((ramp * 0.6 + 0.4) * 0.6 + 0.4);
+    let blue = ramp * (ramp * ramp * 0.6 + 0.4);
     let mut color = [red, green, blue];
-    let sky_tint = lerp3([sky_brightness, sky_brightness, 1.0], [1.0; 3], 0.35);
+    // The tint carries the *raw* `getSkyDarken`, before the `0.95/0.05`
+    // lift `sky_brightness()` applies.
+    let sky_darken = level(params.sky_darken);
+    let sky_tint = lerp3([sky_darken, sky_darken, 1.0], [1.0; 3], 0.35);
     if params.constant_ambient_light_end {
         // The End replaces block light with a flat constant ambient tint.
         color = clamp3(lerp3(
@@ -253,9 +339,9 @@ pub fn lightmap_rgb(params: &LightTextureParams, block_light: u8, sky_light: u8)
         ));
     } else {
         color = [
-            color[0] + sky_tint[0] * block,
-            color[1] + sky_tint[1] * block,
-            color[2] + sky_tint[2] * block,
+            color[0] + sky_tint[0] * sky_term,
+            color[1] + sky_tint[1] * sky_term,
+            color[2] + sky_tint[2] * sky_term,
         ];
         color = lerp3(color, LIGHTMAP_GREY, LIGHTMAP_GREY_BLEND);
         let darken_world = level(params.darken_world);
@@ -278,7 +364,7 @@ pub fn lightmap_rgb(params: &LightTextureParams, block_light: u8, sky_light: u8)
         }
     }
     if !params.constant_ambient_light_end {
-        let shade = params.night_vision_shade();
+        let shade = params.darkness_shade();
         if shade > 0.0 {
             color = [color[0] - shade, color[1] - shade, color[2] - shade];
         }
@@ -295,15 +381,16 @@ pub fn lightmap_rgb(params: &LightTextureParams, block_light: u8, sky_light: u8)
     clamp3(lerp3(color, LIGHTMAP_GREY, LIGHTMAP_GREY_BLEND))
 }
 
-/// One light map texel as the RGBA8 the GPU samples. Vanilla packs the
-/// channels swapped — texture red carries the blue ramp — so the table is
-/// written in that order and read back through [`LightTexture::brightness`].
+/// One light map texel as the RGBA8 the GPU samples, in `[r, g, b, a]`
+/// order. Vanilla packs `0xFF000000 | z<<16 | y<<8 | x` and hands the int to
+/// `NativeImage.setPixelRGBA`, which is a little-endian `memPutInt`: the
+/// byte at offset 0 — texture red — is `x`, the ramp's red.
 pub fn lightmap_rgba(params: &LightTextureParams, block_light: u8, sky_light: u8) -> [u8; 4] {
     let rgb = lightmap_rgb(params, block_light, sky_light);
     [
-        (rgb[2] * 255.0) as u8,
-        (rgb[1] * 255.0) as u8,
         (rgb[0] * 255.0) as u8,
+        (rgb[1] * 255.0) as u8,
+        (rgb[2] * 255.0) as u8,
         255,
     ]
 }
@@ -500,8 +587,184 @@ mod tests {
         assert!(texture.update(night));
         assert_eq!(texture.params(), night);
         assert!(!texture.update(night));
-        // `sky_darken` scales block light, so a torch-lit texel dims at night.
-        assert!(texture.brightness(15, 0) < LightTexture::default().brightness(15, 0));
+        // `sky_darken` only scales the *sky* term, so a torch-lit texel holds
+        // its light while open sky dims.
+        assert_eq!(
+            texture.texel(15, 0),
+            LightTexture::default().texel(15, 0),
+            "sky darken must not dim block light"
+        );
+        assert!(texture.texel(0, 15) < LightTexture::default().texel(0, 15));
+    }
+
+    /// A full torch in clear weather is white around the clock: the block
+    /// ramp never touches `getSkyDarken`. Swapping the two factors made
+    /// midnight torches read `83,83,125`.
+    #[test]
+    fn torch_holds_its_light_at_both_ends_of_the_day() {
+        let day = LightTexture::new(LightTextureParams {
+            sky_darken: vanilla_sky_darken(6_000, 0.0, 0.0),
+            ..LightTextureParams::default()
+        });
+        let midnight = LightTexture::new(LightTextureParams {
+            sky_darken: vanilla_sky_darken(18_000, 0.0, 0.0),
+            ..LightTextureParams::default()
+        });
+        assert_eq!(day.texel(15, 0), [252, 252, 252, 255]);
+        assert_eq!(midnight.texel(15, 0), [252, 252, 252, 255]);
+    }
+
+    /// Open sky follows the clock: bright white at noon, dim and blue at
+    /// midnight. The old factor swap left it at `252` all day.
+    #[test]
+    fn open_sky_tracks_the_world_clock() {
+        let day = LightTexture::new(LightTextureParams {
+            sky_darken: vanilla_sky_darken(6_000, 0.0, 0.0),
+            ..LightTextureParams::default()
+        });
+        let midnight = LightTexture::new(LightTextureParams {
+            sky_darken: vanilla_sky_darken(18_000, 0.0, 0.0),
+            ..LightTextureParams::default()
+        });
+        assert_eq!(day.texel(0, 15), [251, 251, 251, 255]);
+        assert_eq!(midnight.texel(0, 15), [80, 80, 125, 255]);
+        // Night sky leans blue; the ramp itself is grey for zero block light.
+        let [red, _, blue, _] = midnight.texel(0, 15);
+        assert!(blue > red);
+    }
+
+    /// A half-lit torch keeps Vanilla's warm ramp: red above green above
+    /// blue. The old code drove the ramp from sky light, so `(7, 0)` read
+    /// neutral grey `105,105,105`.
+    #[test]
+    fn mid_torch_keeps_the_warm_ramp() {
+        let texture = LightTexture::default();
+        let [red, green, blue, alpha] = texture.texel(7, 0);
+        assert_eq!([red, green, blue, alpha], [133, 111, 82, 255]);
+        assert!(red > green && green > blue, "torch ramp is not warm");
+    }
+
+    /// The same three samples through the float path, so a regression shows
+    /// up in `lightmap_rgb` even if the byte quantization is retuned.
+    #[test]
+    fn lightmap_rgb_matches_the_sampled_bytes() {
+        let params = LightTextureParams::default();
+        for (block, sky) in [(15u8, 0u8), (7, 0), (0, 15), (0, 0), (4, 4)] {
+            let rgb = lightmap_rgb(&params, block, sky);
+            let bytes = lightmap_rgba(&params, block, sky);
+            for channel in 0..3 {
+                assert_eq!(
+                    bytes[channel],
+                    (rgb[channel] * 255.0) as u8,
+                    "channel {channel} at ({block}, {sky})"
+                );
+            }
+        }
+    }
+
+    /// The upload is `[r, g, b, a]`, not Vanilla's packed-int byte order read
+    /// backwards: the shader samples `.rgb` per channel against albedo.
+    #[test]
+    fn rgba_upload_keeps_red_in_the_red_channel() {
+        let params = LightTextureParams::default();
+        let warm = lightmap_rgba(&params, 7, 0);
+        assert!(warm[0] > warm[1] && warm[1] > warm[2]);
+        assert_eq!(warm[3], 255);
+    }
+
+    #[test]
+    fn night_vision_scale_fades_only_over_the_last_200_ticks() {
+        // No fade while the effect has more than 200 ticks left, and the
+        // protocol's infinite sentinel never fades.
+        approx(night_vision_scale(400, 0.0), 1.0);
+        approx(night_vision_scale(-1, 0.0), 1.0);
+        approx(night_vision_scale(201, 0.0), 1.0);
+        // Inside the window it is the `0.7 + 0.3 sin` curve.
+        approx(night_vision_scale(200, 0.0), 0.7);
+        approx(night_vision_scale(100, 0.0), 0.7);
+        approx(night_vision_scale(0, 0.0), 0.7);
+        let mid = night_vision_scale(5, 0.0);
+        approx(mid, 0.7 + 0.3 * (5.0 * std::f32::consts::PI * 0.2).sin());
+        assert!((0.4..=1.0).contains(&mid));
+    }
+
+    #[test]
+    fn darkness_pulse_flashes_on_the_eighty_tick_period() {
+        // `cos(tick * π * 0.025)` peaks at tick 0 and is clamped away on the
+        // negative half.
+        approx(darkness_pulse(0, 0.0), 1.0);
+        approx(darkness_pulse(80, 0.0), 1.0);
+        approx(darkness_pulse(40, 0.0), 0.0);
+        // Quarter period is the positive lobe's peak; the half period is
+        // where the cosine crosses zero.
+        approx(darkness_pulse(20, 0.0), 0.0);
+        assert!(darkness_pulse(10, 0.0) > 0.0);
+        // The phase reduces modulo the period, so late ticks stay exact.
+        approx(darkness_pulse(80_000, 0.0), 1.0);
+        approx(darkness_pulse(0, 1.0), darkness_pulse(79, 0.0));
+    }
+
+    #[test]
+    fn block_flicker_stays_a_small_signed_wobble() {
+        let mut flicker = 0.0;
+        let mut peak: f32 = 0.0;
+        for tick in 0..20_000u64 {
+            flicker = block_flicker_step(flicker, tick);
+            assert!(flicker.is_finite());
+            peak = peak.max(flicker.abs());
+        }
+        // Vanilla's recursion is bounded by `0.1 / (1 - 0.9)`; in practice it
+        // wanders a few percent and never approaches the bound.
+        assert!(peak < 0.35, "flicker drifted to {peak}");
+        assert!(peak > 0.0, "flicker never moved");
+        // Deterministic for a given tick, so the table key is reproducible.
+        assert_eq!(block_flicker_step(0.0, 7), block_flicker_step(0.0, 7));
+        assert_ne!(block_flicker_step(0.0, 7), block_flicker_step(0.0, 8));
+        // The lane reaches the table: flicker scales the block ramp, so a
+        // positive sample brightens a torch texel and a negative one dims it.
+        let warm = LightTexture::new(LightTextureParams {
+            block_flicker: 0.1,
+            ..LightTextureParams::default()
+        })
+        .texel(7, 0);
+        let cool = LightTexture::new(LightTextureParams {
+            block_flicker: -0.1,
+            ..LightTextureParams::default()
+        })
+        .texel(7, 0);
+        assert!(warm[0] > cool[0], "flicker did not reach the block ramp");
+    }
+
+    #[test]
+    fn night_vision_brightens_while_darkness_dims() {
+        let base = LightTextureParams::default();
+        let mut night_vision = base;
+        night_vision.night_vision_factor = 1.0;
+        let mut darkness = base;
+        darkness.darkness_factor = 1.0;
+        darkness.darkness_pulse = 1.0;
+        let plain = LightTexture::new(base);
+        let lit = LightTexture::new(night_vision);
+        let dim = LightTexture::new(darkness);
+        for block in [0u8, 8, 15] {
+            for sky in [0u8, 8, 15] {
+                let plain = plain.brightness(block, sky);
+                let lit = lit.brightness(block, sky);
+                let dim = dim.brightness(block, sky);
+                assert!(lit >= plain - 1.0e-6, "night vision dimmed ({block}, {sky})");
+                assert!(dim <= plain + 1.0e-6, "darkness brightened ({block}, {sky})");
+            }
+        }
+        // The Darkness shade is `0.45 * factor * pulse` with no gamma factor,
+        // and it vanishes when the cosine gate is closed.
+        let mut closed = darkness;
+        closed.darkness_pulse = 0.0;
+        approx(darkness.darkness_shade(), 0.45);
+        approx(closed.darkness_shade(), 0.0);
+        // Gamma does not scale the shade — only the not-gamma lerp weight.
+        let mut high_gamma = darkness;
+        high_gamma.gamma = 1.0;
+        approx(high_gamma.darkness_shade(), 0.45);
     }
 
     #[test]
@@ -535,28 +798,6 @@ mod tests {
                 END_CONSTANT_AMBIENT_BLEND,
             );
             approx(blended, [0.9925, 1.09, 1.0][channel]);
-        }
-    }
-
-    #[test]
-    fn night_vision_brightens_while_darkness_dims() {
-        let base = LightTextureParams::default();
-        let mut night_vision = base;
-        night_vision.night_vision_factor = 1.0;
-        let mut darkness = base;
-        darkness.darkness_factor = 1.0;
-        darkness.gamma = 1.0;
-        let plain = LightTexture::new(base);
-        let lit = LightTexture::new(night_vision);
-        let dim = LightTexture::new(darkness);
-        for block in [0u8, 8, 15] {
-            for sky in [0u8, 8, 15] {
-                let plain = plain.brightness(block, sky);
-                let lit = lit.brightness(block, sky);
-                let dim = dim.brightness(block, sky);
-                assert!(lit >= plain - 1.0e-6, "night vision dimmed ({block}, {sky})");
-                assert!(dim <= plain + 1.0e-6, "darkness brightened ({block}, {sky})");
-            }
         }
     }
 

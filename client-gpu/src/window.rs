@@ -10408,6 +10408,10 @@ impl GpuApp {
             sun_dir,
             elapsed_secs,
         );
+        let (night_vision, darkness, darken_world) = live.light_effect_lanes();
+        active
+            .renderer
+            .set_light_effect_state(night_vision, darkness, darken_world);
         let vm = live.first_person_viewmodel(
             self.ui.screen == Screen::InGameHud
                 && self.container_screen.is_none()

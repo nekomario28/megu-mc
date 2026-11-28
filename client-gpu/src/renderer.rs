@@ -3905,6 +3905,16 @@ pub struct GpuRenderer {
     world_env_moon_phase: u8,
     world_env_sun_dir: [f32; 3],
     world_env_time_secs: f32,
+    /// Night Vision lane of the light map (`GameRenderer.getNightVisionScale`).
+    light_night_vision: f32,
+    /// Darkness lane (`updateLightTexture`'s `f6`).
+    light_darkness: f32,
+    /// Boss-fight world darkening (`GameRenderer.getDarkenWorldAmount`).
+    light_darken_world: f32,
+    /// `LightTexture.blockLightRedFlicker`, advanced once per client tick.
+    block_flicker: f32,
+    /// Client tick `block_flicker` was last advanced at.
+    block_flicker_tick: Option<u64>,
     spyglass_alpha: f32,
     biome_tint: [f32; 3],
     biome_tint_strength: f32,
@@ -7889,6 +7899,13 @@ impl GpuRenderer {
     /// while `tick` repeats the value already in the table, so calling at
     /// render rate is free when the animation clock has not advanced.
     pub fn tick_atlas_animations(&mut self, tick: u64) {
+        // `LightTexture.tick`: one flicker step per client tick. It rides
+        // this hook because it is the renderer's only 20 Hz clock advance,
+        // and it must run whether or not the atlas has animated sprites.
+        if self.block_flicker_tick != Some(tick) {
+            self.block_flicker_tick = Some(tick);
+            self.block_flicker = crate::lightmap::block_flicker_step(self.block_flicker, tick);
+        }
         if self.composite.atlas.anim_tick == Some(tick) {
             return;
         }
@@ -8692,6 +8709,11 @@ impl GpuRenderer {
             world_env_moon_phase: 0,
             world_env_sun_dir: [0.0; 3],
             world_env_time_secs: 0.0,
+            light_night_vision: 0.0,
+            light_darkness: 0.0,
+            light_darken_world: 0.0,
+            block_flicker: 0.0,
+            block_flicker_tick: None,
             spyglass_alpha: 0.0,
             biome_tint: [1.0; 3],
             biome_tint_strength: 0.0,
@@ -14203,26 +14225,62 @@ impl GpuRenderer {
     }
 
     /// Light map parameters for `world_time_ticks` from the live world
-    /// state: dimension ambient floor, world clock, rain and gamma. The
-    /// block-light flicker and the status-effect lanes stay at their
-    /// neutral values because nothing feeds them yet.
+    /// state: dimension ambient floor, world clock, rain, gamma, the
+    /// status-effect lanes from [`Self::set_light_effect_state`] and the
+    /// torch-flicker accumulator. `sky_flash` stays `false` because nothing
+    /// publishes `getSkyFlashTime` yet.
     fn live_light_texture_params(
         &self,
         world_time_ticks: u64,
     ) -> crate::lightmap::LightTextureParams {
+        let tick = self.block_flicker_tick.unwrap_or(0);
         crate::lightmap::LightTextureParams {
             sky_darken: crate::lightmap::vanilla_sky_darken(
                 world_time_ticks,
                 self.world_env_rain_level,
                 0.0,
             ),
+            sky_flash: false,
+            block_flicker: self.block_flicker,
             gamma: crate::lightmap::LightTextureParams::gamma_from_percent(self.gamma_pct),
+            night_vision_factor: self.light_night_vision,
+            darkness_factor: self.light_darkness,
+            // The renderer's clock is a whole-tick counter, so the gate is
+            // sampled without a partial-tick offset.
+            darkness_pulse: crate::lightmap::darkness_pulse(tick, 0.0),
+            darken_world: self.light_darken_world,
             ambient_light: crate::lightmap::dimension_ambient_light(self.world_env_dimension_kind),
             constant_ambient_light_end: crate::lightmap::dimension_has_constant_ambient_light(
                 self.world_env_dimension_kind,
             ),
-            ..crate::lightmap::LightTextureParams::default()
         }
+    }
+
+    /// Feed the light map's status-effect lanes from the live player:
+    /// Night Vision, the Darkness effect and the boss-fight world darkening.
+    /// [`crate::live_session::LiveSession::light_effect_lanes`] derives all
+    /// three.
+    pub fn set_light_effect_state(
+        &mut self,
+        night_vision: f32,
+        darkness: f32,
+        darken_world: f32,
+    ) {
+        self.light_night_vision = if night_vision.is_finite() {
+            night_vision.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.light_darkness = if darkness.is_finite() {
+            darkness.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.light_darken_world = if darken_world.is_finite() {
+            darken_world.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
     }
 
     /// Rebuild the light map when the live parameters moved. A steady frame

@@ -95,13 +95,14 @@ fn light_texture_is_sixteen_square_and_end_tinted() {
     let noon = LightTexture::new(LightTextureParams::default());
     assert!(noon.brightness(15, 0) > 0.9);
     assert!(noon.brightness(0, 0) > 0.0);
-    // `sky_darken` scales the block-light contribution, so a torch-lit texel
-    // dims at night while the sky ramp alone is clock independent.
+    // `sky_darken` scales the sky contribution only: a torch-lit texel holds
+    // its light at night while open sky follows the clock.
     let night = LightTexture::new(LightTextureParams {
         sky_darken: 0.2,
         ..LightTextureParams::default()
     });
-    assert!(night.brightness(15, 0) < noon.brightness(15, 0));
+    assert!(night.brightness(0, 15) < noon.brightness(0, 15));
+    assert!((night.brightness(15, 0) - noon.brightness(15, 0)).abs() < 1.0e-6);
     assert!(noon.brightness(15, 0) > 0.9);
     // The End's constant-ambient matrix keeps its texels inside the unit cube.
     let end = LightTexture::new(LightTextureParams {
