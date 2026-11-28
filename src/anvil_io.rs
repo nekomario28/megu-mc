@@ -560,6 +560,7 @@ fn anvil_compress(compression: u8, nbt: &[u8]) -> Result<Vec<u8>, String> {
 /// an LZ4 slot is re-encoded as deflate. Vanilla inflates either, and a
 /// re-encoded payload always loads, while an LZ4Block stream whose XXH32
 /// trailer this codec cannot reproduce would be a chunk vanilla rejects.
+#[cfg(test)]
 fn anvil_writable_compression(compression: u8) -> u8 {
     if compression == 4 {
         2
@@ -622,6 +623,7 @@ fn anvil_atomic_write(path: &std::path::Path, bytes: &[u8]) -> Result<(), String
 
 /// Append one `len | compression | payload` record to a region body, padded to
 /// the next sector; returns its start sector.
+#[cfg(test)]
 fn anvil_region_record(body: &mut Vec<u8>, len: u32, compression: u8, payload: &[u8]) -> usize {
     let offset = 2 + body.len() / ANVIL_SECTOR;
     body.extend_from_slice(&len.to_be_bytes());
@@ -632,6 +634,7 @@ fn anvil_region_record(body: &mut Vec<u8>, len: u32, compression: u8, payload: &
 }
 
 /// Point one chunk slot at `offset`/`sectors` and stamp its record time.
+#[cfg(test)]
 fn anvil_region_locate(
     locations: &mut [u8; ANVIL_SECTOR],
     timestamps: &mut [u8; ANVIL_SECTOR],
@@ -651,6 +654,10 @@ fn anvil_region_locate(
 /// Write `region` to `path`, which must be named `r.<rx>.<rz>.mca` for the chunk
 /// coordinates it holds. Sectors are packed back to back from sector 2 and every
 /// payload is zero-padded to a 4 KiB boundary; timestamps come from the records.
+/// Test-only: every writer that faces a real world goes through
+/// `update_region_file_raw_with_existing`, which merges with what is already on
+/// disk instead of replacing it.
+#[cfg(test)]
 fn write_region_file(path: &std::path::Path, region: &AnvilRegion) -> Result<(), String> {
     let (rx, rz) = anvil_region_coords(path)?;
     let mut locations = [0u8; ANVIL_SECTOR];
@@ -1977,6 +1984,10 @@ struct AnvilExportReport {
     level_written: bool,
     region_files: usize,
     chunks_written: usize,
+    /// `playerdata/<uuid>.dat` records written for the live players. Diagnostic:
+    /// `--export-anvil`'s summary line predates the playerdata pass.
+    #[allow(dead_code)]
+    players_written: usize,
 }
 
 /// Every `.mca` in `dir`, parsed and decoded. Region files are read in sorted
@@ -3005,14 +3016,23 @@ impl Default for AnvilExportOptions {
 }
 
 /// Write a complete vanilla 1.21.1 world directory for the live world state:
-/// `level.dat`, then `region/r.<rx>.<rz>.mca` per dimension that has overlay
-/// chunks (`DIM-1`/`DIM1` only when those dimensions have edits).
+/// `level.dat`, `playerdata/*.dat` per live player, `data/*.dat` for the SavedData
+/// documents a mod or vanilla owns, then `region/r.<rx>.<rz>.mca` per dimension
+/// that has overlay chunks (`DIM-1`/`DIM1` only when those dimensions have edits).
 fn export_anvil_world(out_dir: &std::path::Path) -> Result<AnvilExportReport, String> {
     export_anvil_world_with_options(out_dir, &AnvilExportOptions::default())
 }
 
 /// `export_anvil_world` with an explicit `DataVersion` target, so a future
 /// release can be written by re-stamping rather than by forking the codec.
+///
+/// Every chunk's block entities come from `snapshot_chunk_block_entities` — the
+/// same snapshot `/save-all` writes: imported records, sign text, generated
+/// spawners *and* every live container. Encoding only the imported half is what
+/// leaves a chest a player has filled in the process heap and nowhere else.
+/// Region files are merged, not replaced: a chunk the overlay has no edit for is
+/// copied through as its original sector run, so aiming an export at a directory
+/// that already holds a world never deletes the chunks already in it.
 fn export_anvil_world_with_options(
     out_dir: &std::path::Path,
     options: &AnvilExportOptions,
@@ -3029,6 +3049,10 @@ fn export_anvil_world_with_options(
         &anvil_level_dat_from_state(level_name, options.target_data_version),
     )?;
     report.level_written = true;
+    // The live players' inventories, ender chests, XP and respawn points: a world
+    // directory without `playerdata/` hands every returning player an empty
+    // inventory, however complete its terrain is.
+    report.players_written = write_all_playerdata_dat(out_dir)?.0;
     // `data/*.dat` next to `level.dat`: the SavedData documents a mod (or vanilla's
     // `idcounts.dat`) owns go back byte-for-byte.
     anvil_write_saved_data(out_dir)?;
@@ -3036,6 +3060,9 @@ fn export_anvil_world_with_options(
     // Snapshot the overlay once: no `world()` borrow crosses a worldgen call.
     let snapshot: HashMap<DimChunkKey, HashMap<u32, u32>> = world().snapshot();
     let by_region = anvil_overlay_regions(&snapshot);
+    // The same lock order the live save takes, so an export running beside an
+    // autosave cannot interleave the fixed `.tmp` staging names.
+    let _transaction = anvil_save_transaction_lock();
     for ((dim, rx, rz), chunks) in by_region {
         // A dimension this build never registered (an unloaded mod, a datapack
         // removed mid-session) can still hold overlay data. Skip it with a
@@ -3048,7 +3075,7 @@ fn export_anvil_world_with_options(
         let region_dir = out_dir.join(rel);
         std::fs::create_dir_all(&region_dir)
             .map_err(|e| format!("cannot create {}: {e}", region_dir.display()))?;
-        let mut region = AnvilRegion::default();
+        let mut updates: HashMap<(i32, i32), AnvilChunkRecord> = HashMap::new();
         for (cx, cz) in chunks {
             let overlay = snapshot.get(&(dim, cx, cz)).cloned().unwrap_or_default();
             let chunk = anvil_live_chunk(
@@ -3057,9 +3084,9 @@ fn export_anvil_world_with_options(
                 cz,
                 options.target_data_version,
                 &overlay,
-                anvil_export_block_entities(dim, cx, cz),
+                snapshot_chunk_block_entities(dim, cx, cz),
             );
-            region.chunks.insert(
+            updates.insert(
                 (cx, cz),
                 AnvilChunkRecord {
                     timestamp,
@@ -3069,7 +3096,13 @@ fn export_anvil_world_with_options(
             );
             report.chunks_written += 1;
         }
-        write_region_file(&region_dir.join(format!("r.{rx}.{rz}.mca")), &region)?;
+        // Merge over the on-disk image. The exporter never decodes the untouched
+        // slots it copies through, so the cost of an export tracks its own chunk
+        // count; a file that cannot be read fails the export outright rather than
+        // being replaced by a partial one.
+        let region_path = region_dir.join(format!("r.{rx}.{rz}.mca"));
+        let (existing, _on_disk) = read_region_file_selected(&region_path, &HashSet::new())?;
+        update_region_file_raw_with_existing(&region_path, &updates, existing.as_deref())?;
         report.region_files += 1;
     }
     Ok(report)
@@ -3260,8 +3293,9 @@ fn write_level_dat_rotating(path: &std::path::Path, level: &AnvilLevelDat) -> Re
 // `AbsorptionAmount`, `foodLevel`/`foodSaturationLevel`/`foodExhaustionLevel`,
 // `XpLevel`/`XpP`/`XpTotal`, `playerGameType`, `SelectedItemSlot`,
 // `Inventory`/`EnderItems`, the 1.21 `active_effects` list (read back from the
-// legacy numeric `ActiveEffects` too), and the `Spawn*` fields, with a private
-// `SpawnKind` extension byte so bed/anchor targets survive too.
+// legacy numeric `ActiveEffects` too), and vanilla's `Spawn*` record — the bed
+// head or anchor *block* position, with a private `SpawnKind` byte so the
+// bed/anchor target the live server tracks survives too.
 // `PlayerSave` inventory keys are window-0 slot ids; vanilla `Slot` keys are
 // 0..=8 hotbar, 9..=35 main, 100..=103 feet..head and signed -106
 // (unsigned bit pattern 150) offhand.
@@ -3621,9 +3655,26 @@ fn playerdata_f64(t: &AnvilNbt) -> Option<f64> {
     }
 }
 
+/// Megu's private `SpawnKind` byte beside vanilla's `Spawn*` record. Vanilla
+/// writes no such key — it resolves the role from the block under the position —
+/// so the byte only records which respawn block this codec saw. Codes 1/2 are the
+/// older form this codec wrote: those files put the *stand* y into `SpawnY`, one
+/// block above the bed head or anchor, which the reader steps back down. Codes 3/4
+/// write the block y a vanilla 1.21.1 file carries.
+const ANVIL_SPAWN_KIND_PLAIN: i8 = 0;
+const ANVIL_SPAWN_KIND_LEGACY_BED: i8 = 1;
+const ANVIL_SPAWN_KIND_LEGACY_ANCHOR: i8 = 2;
+const ANVIL_SPAWN_KIND_BED: i8 = 3;
+const ANVIL_SPAWN_KIND_ANCHOR: i8 = 4;
+
 /// The compound one `PlayerSave` serializes to — the vanilla schema, with the
 /// private `SpawnKind` byte carrying the bed/anchor kind the classic `Spawn*`
 /// fields cannot express.
+///
+/// `SpawnX`/`SpawnY`/`SpawnZ` are vanilla's *block* position, not the stand
+/// position the live point tracks: a vanilla server resolves the stand position
+/// itself when the player respawns, so `PlayerSave`'s position has to be reduced
+/// to the block it stands on (see `SpawnTarget::block_pos`).
 fn playerdata_nbt_of(save: &PlayerSave) -> AnvilNbt {
     let (dim, x, y, z, yaw, pitch) = save.position;
     let fields: Vec<(&str, AnvilNbt)> = vec![
@@ -3697,19 +3748,20 @@ fn playerdata_nbt_of(save: &PlayerSave) -> AnvilNbt {
     if let AnvilNbt::Compound(map) = &mut root {
         anvil_put(map, "active_effects", anvil_list(effects));
         if let Some(point) = save.respawn {
+            let (bx, by, bz) = point.block_pos();
             anvil_put(map, "SpawnDimension", anvil_s(&dim_key(point.dim)));
-            anvil_put(map, "SpawnX", AnvilNbt::Int(point.position.0 as i32));
-            anvil_put(map, "SpawnY", AnvilNbt::Int(point.position.1 as i32));
-            anvil_put(map, "SpawnZ", AnvilNbt::Int(point.position.2 as i32));
+            anvil_put(map, "SpawnX", AnvilNbt::Int(bx));
+            anvil_put(map, "SpawnY", AnvilNbt::Int(by));
+            anvil_put(map, "SpawnZ", AnvilNbt::Int(bz));
             anvil_put(map, "SpawnAngle", AnvilNbt::Float(point.angle.to_bits()));
             anvil_put(map, "SpawnForced", AnvilNbt::Byte(i8::from(point.forced)));
             anvil_put(
                 map,
                 "SpawnKind",
-                AnvilNbt::Byte(match point.kind {
-                    SpawnTargetKind::Legacy => 0,
-                    SpawnTargetKind::Bed => 1,
-                    SpawnTargetKind::Anchor => 2,
+                AnvilNbt::Byte(match point.kind.role() {
+                    Some(SpawnBlockRole::Bed) => ANVIL_SPAWN_KIND_BED,
+                    Some(SpawnBlockRole::Anchor) => ANVIL_SPAWN_KIND_ANCHOR,
+                    None => ANVIL_SPAWN_KIND_PLAIN,
                 }),
             );
         }
@@ -3882,33 +3934,57 @@ fn playerdata_effects(tag: &AnvilNbt) -> Result<Vec<(i32, i32, i32)>, String> {
     Ok(effects)
 }
 
-/// The optional respawn target; a `Spawn*` set naming an unregistered dimension
-/// aborts the file.
+/// A vanilla `Spawn*` coordinate. 1.21.1 reads these through
+/// `OptionalDynamic.asInt`, which coerces any numeric tag, so a file a mod
+/// rewrote with a `Short` still names its spawn block.
+fn anvil_spawn_coord(tag: &AnvilNbt, key: &str) -> Option<i32> {
+    tag.get(key)
+        .and_then(nbt_int_val)
+        .map(|v| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
+}
+
+/// The optional respawn target. `SpawnX`/`SpawnY`/`SpawnZ` are vanilla's *block*
+/// position, `SpawnDimension` defaults to the Overworld exactly as vanilla's
+/// reader does, and a set naming an unregistered dimension aborts the file.
+///
+/// The block position is what goes on disk; the returned target carries both that
+/// position and the stand position the live server teleports to. The record's
+/// private `SpawnKind` byte distinguishes the two encodings this server has
+/// written — see `ANVIL_SPAWN_KIND_*` — so a player file saved before the block
+/// position was tracked keeps its bed instead of drifting a block per save.
 fn playerdata_respawn(tag: &AnvilNbt) -> Result<Option<SpawnTarget>, String> {
-    let (Some(x), Some(y), Some(z), Some(key)) = (
-        anvil_i32(tag, "SpawnX"),
-        anvil_i32(tag, "SpawnY"),
-        anvil_i32(tag, "SpawnZ"),
-        anvil_str(tag, "SpawnDimension"),
+    let (Some(x), Some(y), Some(z)) = (
+        anvil_spawn_coord(tag, "SpawnX"),
+        anvil_spawn_coord(tag, "SpawnY"),
+        anvil_spawn_coord(tag, "SpawnZ"),
     ) else {
         return Ok(None);
     };
-    let Some(dim) = DimId::parse_dimension_id(&key) else {
-        return Err(format!(
-            "playerdata respawn dimension {key} is unregistered"
-        ));
+    // Vanilla: `SpawnDimension` absent means the Overworld, not "no respawn
+    // point" — the three coordinates alone are the record.
+    let dim = match anvil_str(tag, "SpawnDimension") {
+        Some(key) => DimId::parse_dimension_id(&key)
+            .ok_or_else(|| format!("playerdata respawn dimension {key} is unregistered"))?,
+        None => DimId::Overworld,
     };
-    Ok(Some(SpawnTarget {
-        kind: match anvil_i8(tag, "SpawnKind").unwrap_or(0) {
-            1 => SpawnTargetKind::Bed,
-            2 => SpawnTargetKind::Anchor,
-            _ => SpawnTargetKind::Legacy,
-        },
+    // Megu's private byte is what says whether `SpawnY` is already the block y.
+    let (role, y) = match anvil_i8(tag, "SpawnKind") {
+        // The stand y of the older form sits one block above the block.
+        Some(ANVIL_SPAWN_KIND_LEGACY_BED) => (Some(SpawnBlockRole::Bed), y.saturating_sub(1)),
+        Some(ANVIL_SPAWN_KIND_LEGACY_ANCHOR) => (Some(SpawnBlockRole::Anchor), y.saturating_sub(1)),
+        // This build's own form, or a file vanilla/modded wrote: `SpawnY` is
+        // already the block y, and nothing records which block holds the role.
+        Some(ANVIL_SPAWN_KIND_BED) => (Some(SpawnBlockRole::Bed), y),
+        Some(ANVIL_SPAWN_KIND_ANCHOR) => (Some(SpawnBlockRole::Anchor), y),
+        _ => (None, y),
+    };
+    Ok(Some(SpawnTarget::from_block(
+        role,
+        (x, y, z),
         dim,
-        position: (f64::from(x), f64::from(y), f64::from(z)),
-        angle: anvil_f32(tag, "SpawnAngle").unwrap_or(0.0),
-        forced: anvil_i8(tag, "SpawnForced").unwrap_or(0) != 0,
-    }))
+        anvil_f32(tag, "SpawnAngle").unwrap_or(0.0),
+        anvil_i8(tag, "SpawnForced").unwrap_or(0) != 0,
+    )))
 }
 
 /// The complete playerdata root compound (`PlayerSave` fields + `UUID` int
@@ -4705,7 +4781,7 @@ fn live_brewing_stand_from_nbt(entity: &AnvilNbt, slots: &HashMap<i16, Stack>) -
 /// merged live block entities ride in `block_entities`, merged into the
 /// existing `r.<rx>.<rz>.mca` so every other chunk already on disk stays
 /// untouched — a clean chunk in the same region keeps its record byte-for-byte.
-/// The write goes through `write_region_file`'s fsync-then-rename, so a crash
+/// The write goes through `anvil_atomic_write`'s fsync-then-rename, so a crash
 /// leaves either the old file or the new one, never a partial. Returns the
 /// number of overlay cells flushed.
 fn flush_single_chunk_to_anvil_dir(
@@ -6318,7 +6394,7 @@ mod anvil_io_tests {
             respawn: Some(SpawnTarget {
                 kind: SpawnTargetKind::Bed,
                 dim: DimId::Overworld,
-                position: (10.0, 64.0, 10.0),
+                position: (10.5, 65.0, 10.5),
                 angle: 45.0,
                 forced: true,
             }),
@@ -6370,11 +6446,289 @@ mod anvil_io_tests {
         let Some(respawn) = restored.respawn else {
             panic!("respawn target restored");
         };
+        // The live form comes back as vanilla's record — the same bed, now with
+        // the block position beside the stand position — so the target compares
+        // equal even though the representation upgraded.
+        assert_eq!(respawn, save.respawn.unwrap());
         assert_eq!(respawn.kind, SpawnTargetKind::Bed);
+        assert_eq!(respawn.kind.role(), Some(SpawnBlockRole::Bed));
+        assert_eq!(respawn.block_pos(), (10, 64, 10), "the bed head block");
         assert_eq!(respawn.dim, DimId::Overworld);
-        assert_eq!(respawn.position, (10.0, 64.0, 10.0));
+        assert_eq!(respawn.position, (10.5, 65.0, 10.5));
         assert_eq!(respawn.angle, 45.0);
         assert!(respawn.forced);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `PlayerSave` with only the required fields set, for the tests that care
+    /// about one field.
+    fn bare_player_save() -> PlayerSave {
+        PlayerSave {
+            position: (DimId::Overworld, 0.5, 64.0, 0.5, 0.0, 0.0),
+            inventory: HashMap::new(),
+            ender_chest: HashMap::new(),
+            held: 0,
+            health: 20.0,
+            absorption: 0.0,
+            food: 20,
+            saturation: 5.0,
+            exhaustion: 0.0,
+            xp_level: 0,
+            xp_progress: 0.0,
+            xp_total: 0,
+            gamemode: 0,
+            effects: Vec::new(),
+            respawn: None,
+        }
+    }
+
+    /// 1.21.1's `ServerPlayer.addAdditionalSaveData` writes `SpawnX`/`SpawnY`/
+    /// `SpawnZ` from `this.spawnPos`, a `BlockPos` — the bed head or anchor block
+    /// itself, not the stand position the live point tracks. Writing the stand
+    /// position put a vanilla reader one block off.
+    #[test]
+    fn playerdata_spawn_writes_the_vanilla_block_position() {
+        let uuid = [0x5Au8; 16];
+        let target = SpawnTarget {
+            kind: SpawnTargetKind::Block {
+                role: Some(SpawnBlockRole::Bed),
+                pos: (-42, 70, 13),
+            },
+            dim: DimId::Overworld,
+            position: (-41.5, 71.0, 13.5),
+            angle: -90.0,
+            forced: true,
+        };
+        let mut save = bare_player_save();
+        save.respawn = Some(target);
+
+        let root = playerdata_nbt_root(&uuid, &save);
+        assert_eq!(anvil_i32(&root, "SpawnX"), Some(-42));
+        assert_eq!(
+            anvil_i32(&root, "SpawnY"),
+            Some(70),
+            "the bed block's own y"
+        );
+        assert_eq!(anvil_i32(&root, "SpawnZ"), Some(13));
+        assert_eq!(anvil_i8(&root, "SpawnKind"), Some(ANVIL_SPAWN_KIND_BED));
+        assert_eq!(
+            anvil_str(&root, "SpawnDimension").as_deref(),
+            Some("minecraft:overworld")
+        );
+        assert_eq!(anvil_f32(&root, "SpawnAngle"), Some(-90.0));
+        assert_eq!(anvil_i8(&root, "SpawnForced"), Some(1));
+
+        let restored = playerdata_from_nbt(&root).unwrap().respawn.unwrap();
+        assert_eq!(restored, target, "the vanilla record round-trips");
+        assert_eq!(restored.block_pos(), (-42, 70, 13));
+        assert_eq!(restored.position, (-41.5, 71.0, 13.5));
+    }
+
+    /// Before the block position was tracked, `SpawnY` held the *stand* y — one
+    /// block above the bed — under `SpawnKind` 1/2. Reading that as a block y would
+    /// drop the bed a block per save/load cycle, so the legacy codes step it back
+    /// down and the next write stores the vanilla form.
+    #[test]
+    fn playerdata_spawn_migrates_the_legacy_stand_y_without_drifting() {
+        let legacy = anvil_obj(&[
+            ("SpawnDimension", anvil_s("minecraft:overworld")),
+            ("SpawnX", AnvilNbt::Int(-42)),
+            ("SpawnY", AnvilNbt::Int(71)),
+            ("SpawnZ", AnvilNbt::Int(13)),
+            ("SpawnAngle", AnvilNbt::Float(90.0f32.to_bits())),
+            ("SpawnForced", AnvilNbt::Byte(1)),
+            ("SpawnKind", AnvilNbt::Byte(ANVIL_SPAWN_KIND_LEGACY_BED)),
+        ]);
+        let decoded = playerdata_respawn(&legacy).unwrap().expect("legacy bed");
+        assert_eq!(decoded.kind.role(), Some(SpawnBlockRole::Bed));
+        assert_eq!(decoded.block_pos(), (-42, 70, 13), "the stand y steps down");
+        assert_eq!(
+            decoded.position,
+            (-41.5, 71.0, 13.5),
+            "the live point keeps it"
+        );
+        assert_eq!(decoded.angle, 90.0);
+        assert!(decoded.forced);
+
+        let mut save = bare_player_save();
+        save.respawn = Some(decoded);
+        let rewritten = playerdata_nbt_root(&[7u8; 16], &save);
+        assert_eq!(anvil_i32(&rewritten, "SpawnY"), Some(70));
+        assert_eq!(
+            anvil_i8(&rewritten, "SpawnKind"),
+            Some(ANVIL_SPAWN_KIND_BED)
+        );
+        assert_eq!(
+            playerdata_respawn(&rewritten).unwrap(),
+            Some(decoded),
+            "a second save must not step the y down again"
+        );
+
+        // The anchor form migrates the same way.
+        let legacy_anchor = anvil_obj(&[
+            ("SpawnDimension", anvil_s("minecraft:the_nether")),
+            ("SpawnX", AnvilNbt::Int(3)),
+            ("SpawnY", AnvilNbt::Int(64)),
+            ("SpawnZ", AnvilNbt::Int(-9)),
+            ("SpawnKind", AnvilNbt::Byte(ANVIL_SPAWN_KIND_LEGACY_ANCHOR)),
+        ]);
+        let decoded = playerdata_respawn(&legacy_anchor).unwrap().unwrap();
+        assert_eq!(decoded.kind.role(), Some(SpawnBlockRole::Anchor));
+        assert_eq!(decoded.block_pos(), (3, 63, -9));
+    }
+
+    /// A file vanilla or a mod wrote carries no `SpawnKind`, and `SpawnDimension`
+    /// absent means the Overworld — `ServerPlayer.readAdditionalSaveData` defaults
+    /// to `Level.OVERWORLD`, so the three coordinates alone are the record.
+    #[test]
+    fn playerdata_spawn_defaults_to_the_overworld_and_coerces_coordinates() {
+        let vanilla = anvil_obj(&[
+            ("SpawnX", AnvilNbt::Int(8)),
+            ("SpawnY", AnvilNbt::Int(63)),
+            ("SpawnZ", AnvilNbt::Int(-19)),
+        ]);
+        let decoded = playerdata_respawn(&vanilla)
+            .unwrap()
+            .expect("vanilla spawn");
+        assert_eq!(decoded.dim, DimId::Overworld);
+        assert_eq!(decoded.kind.role(), None, "vanilla records no role");
+        assert_eq!(decoded.kind, SpawnTargetKind::Legacy);
+        assert_eq!(decoded.block_pos(), (8, 63, -19));
+        assert_eq!(decoded.position, (8.5, 64.0, -18.5));
+
+        // `asInt` coerces any numeric tag, so a coordinate a tool rewrote as a
+        // Short or Byte still resolves.
+        let coerced = anvil_obj(&[
+            ("SpawnX", AnvilNbt::Short(8)),
+            ("SpawnY", AnvilNbt::Int(63)),
+            ("SpawnZ", AnvilNbt::Byte(-19)),
+        ]);
+        assert_eq!(
+            playerdata_respawn(&coerced).unwrap().map(|t| t.block_pos()),
+            Some((8, 63, -19))
+        );
+
+        // An unregistered dimension still aborts the file: relocating the target
+        // into the Overworld would silently move a player's bed.
+        let unregistered = anvil_obj(&[
+            ("SpawnX", AnvilNbt::Int(0)),
+            ("SpawnY", AnvilNbt::Int(64)),
+            ("SpawnZ", AnvilNbt::Int(0)),
+            ("SpawnDimension", anvil_s("mymod:gone")),
+        ]);
+        assert!(playerdata_respawn(&unregistered).is_err());
+
+        // No coordinates at all is no respawn point, whatever else is present.
+        let none = anvil_obj(&[("SpawnDimension", anvil_s("minecraft:overworld"))]);
+        assert_eq!(playerdata_respawn(&none).unwrap(), None);
+    }
+
+    /// A world directory without `playerdata/` hands every returning player an
+    /// empty inventory: the export wrote terrain, block entities and `level.dat`
+    /// but no player records at all.
+    #[test]
+    fn anvil_world_export_writes_playerdata_for_every_live_player() {
+        if test_support::isolated_world_test() {
+            return;
+        }
+        let _guard = world_guard();
+        let _fixture = AnvilWorldFixture::capture(&[]);
+        let dir = anvil_tmp_dir("export-playerdata");
+        let uuid = [0x3Cu8; 16];
+        let sword = name_to_item("minecraft:iron_sword").expect("iron sword item");
+        let saved_before = std::mem::take(&mut *anvil_lock(saved_players()));
+        anvil_lock(saved_players()).clear();
+        let mut save = bare_player_save();
+        save.inventory.insert(36i16, (sword, 1u8, Vec::new()));
+        save.ender_chest.insert(0i16, (sword, 2u8, Vec::new()));
+        save.respawn = Some(SpawnTarget {
+            kind: SpawnTargetKind::Anchor,
+            dim: DimId::Nether,
+            position: (-3.5, 70.0, 12.5),
+            angle: -45.0,
+            forced: false,
+        });
+        anvil_lock(saved_players()).insert(uuid, save.clone());
+
+        let report = export_anvil_world(&dir).unwrap();
+        assert_eq!(report.players_written, 1);
+
+        let file = dir.join("playerdata").join(playerdata_file_name(&uuid));
+        assert!(file.is_file(), "playerdata/<uuid>.dat exists");
+        let bytes = std::fs::read(&file).unwrap();
+        let (recorded, restored, _extras) = playerdata_from_bytes(&bytes).unwrap();
+        assert_eq!(recorded, Some(uuid));
+        assert_eq!(restored.inventory.get(&36), save.inventory.get(&36));
+        assert_eq!(restored.ender_chest.get(&0), save.ender_chest.get(&0));
+        assert_eq!(restored.respawn, save.respawn);
+        assert_eq!(
+            restored.respawn.unwrap().block_pos(),
+            (-4, 69, 12),
+            "the anchor block, one below the stand point"
+        );
+
+        *anvil_lock(saved_players()) = saved_before;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The export used to write a fresh region file per region it touched, so
+    /// aiming it at a directory that already held a world deleted every chunk the
+    /// live overlay had no edit for. It now merges, exactly as the autosave does.
+    #[test]
+    fn anvil_world_export_merges_the_existing_region_file_instead_of_replacing_it() {
+        let _guard = world_guard();
+        let _fixture = AnvilWorldFixture::capture(&[]);
+        let dir = anvil_tmp_dir("export-merge");
+        let region_dir = dir.join(anvil_dim_region_dir(DimId::Overworld).unwrap());
+        std::fs::create_dir_all(&region_dir).unwrap();
+
+        // A world already on disk: chunk (0,0) the export will rewrite, and chunk
+        // (5,5) it has no overlay edit for.
+        let untouched = anvil_obj(&[
+            ("DataVersion", AnvilNbt::Int(ANVIL_DATA_VERSION)),
+            ("xPos", AnvilNbt::Int(5)),
+            ("zPos", AnvilNbt::Int(5)),
+            ("kept", anvil_s("untouched")),
+        ]);
+        let mut region = AnvilRegion::default();
+        for ((cx, cz), nbt) in [((0i32, 0i32), sample_chunk_nbt(0, 0)), ((5, 5), untouched)] {
+            region.chunks.insert(
+                (cx, cz),
+                AnvilChunkRecord {
+                    timestamp: 7,
+                    compression: 2,
+                    nbt,
+                },
+            );
+        }
+        write_region_file(&region_dir.join("r.0.0.mca"), &region).unwrap();
+
+        let stone = name_to_state("stone").expect("stone state");
+        {
+            let mut w = world().write_all();
+            w.clear();
+            w.insert(
+                (DimId::Overworld, 0, 0),
+                HashMap::from([(local_idx(0, 70, 0), stone)]),
+            );
+        }
+        let report = export_anvil_world(&dir).unwrap();
+        assert_eq!(report.chunks_written, 1);
+
+        let merged = read_region_file(&region_dir.join("r.0.0.mca")).unwrap();
+        assert!(
+            merged.chunks.contains_key(&(0, 0)),
+            "the exported chunk landed"
+        );
+        let kept = merged
+            .chunks
+            .get(&(5, 5))
+            .expect("a chunk with no overlay edit survives the export");
+        assert_eq!(anvil_str(&kept.nbt, "kept").as_deref(), Some("untouched"));
+        assert_eq!(
+            kept.timestamp, 7,
+            "an untouched record keeps its own timestamp"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -8162,6 +8516,60 @@ mod anvil_container_save_tests {
             Some("{\"text\":\"Loot\"}")
         );
         assert_eq!(record.get("mymod:payload"), Some(&AnvilNbt::Int(9)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The export pass encoded only the imported half of the block-entity
+    /// overlay, so `--export-anvil` wrote a chest a player had filled with an
+    /// empty inventory while `/save-all` wrote it correctly. Both now take the
+    /// same snapshot.
+    #[test]
+    fn anvil_world_export_preserves_live_container_contents() {
+        let _fixture = ContainerSaveFixture::new();
+        let dir = tmp_dir("export-containers");
+        let (cx, cz) = (12i32, -7i32);
+        dirty_chunk(DimId::Overworld, cx, cz);
+        let chest_pos: DimBlockPos = (DimId::Overworld, cx * 16 + 4, 66, cz * 16 + 5);
+        let furnace_pos: DimBlockPos = (DimId::Overworld, cx * 16 + 5, 66, cz * 16 + 5);
+        plant_block(DimId::Overworld, chest_pos, "chest");
+        plant_block(DimId::Overworld, furnace_pos, "furnace");
+
+        let diamond = name_to_item("minecraft:diamond").expect("diamond item");
+        let coal = name_to_item("minecraft:coal").expect("coal item");
+        let mut chest_slots: HashMap<i16, Stack> = HashMap::new();
+        chest_slots.insert(0, (diamond, 5, Vec::new()));
+        anvil_lock(chests()).insert(ContainerKey::Block(chest_pos), chest_slots.clone());
+        let mut furnace = Furnace::empty();
+        furnace.input = (diamond, 3, Vec::new());
+        furnace.fuel = (coal, 2, Vec::new());
+        furnace.burn_left = 90;
+        furnace.progress = 12;
+        anvil_lock(furnaces()).insert(furnace_pos, furnace);
+
+        let report = export_anvil_world(&dir).expect("export succeeds");
+        assert_eq!(report.chunks_written, 1);
+
+        let entities = saved_block_entities(&dir, cx, cz);
+        let records = records_at(&entities, chest_pos);
+        assert_eq!(
+            records.len(),
+            1,
+            "one block entity at {chest_pos:?}: {records:?}"
+        );
+        assert_eq!(
+            records[0].get("Items"),
+            Some(&stacks_to_items_nbt(&chest_slots))
+        );
+        let furnace_records = records_at(&entities, furnace_pos);
+        assert_eq!(furnace_records.len(), 1);
+        assert_eq!(
+            furnace_records[0].get("BurnTime"),
+            Some(&AnvilNbt::Short(90))
+        );
+        assert_eq!(
+            furnace_records[0].get("CookTime"),
+            Some(&AnvilNbt::Short(12))
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

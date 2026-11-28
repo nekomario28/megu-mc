@@ -58,13 +58,64 @@ macro_rules! save_numbers {
     };
 }
 
-// The live respawn point currently exposes only a destination and angle. Keep
-// that representation distinct from targets with explicit bed/anchor semantics.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum SpawnTargetKind {
-    Legacy,
+/// Which vanilla respawn block a saved target names. The block position lives
+/// beside the role, so the role alone is all this carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpawnBlockRole {
     Bed,
     Anchor,
+}
+
+/// What a saved respawn point points at, and how much of vanilla's record it
+/// remembers.
+///
+/// `SpawnTarget::position` is always the *stand* position — the block centre
+/// plus one block of headroom — because that is what the live `Client::spawn_pt`
+/// tracks and where a respawn teleports to. Vanilla's own playerdata stores the
+/// *block* position of the bed head or respawn anchor in `SpawnX`/`SpawnY`/
+/// `SpawnZ` instead and resolves the stand position when the player respawns, so
+/// `Block` keeps that block position next to the stand position and the Anvil
+/// codec writes it verbatim. `Legacy`/`Bed`/`Anchor` are the role-only forms the
+/// live `/spawnpoint`, bed and anchor handlers emit: the block position is
+/// derived from the stand position when the record is written.
+#[derive(Clone, Copy, Debug)]
+enum SpawnTargetKind {
+    /// A destination with no vanilla block role behind it.
+    Legacy,
+    /// A bed's stand position, tracked before the block position was.
+    Bed,
+    /// A respawn anchor's stand position, tracked before the block position was.
+    Anchor,
+    /// Vanilla's own record: the block position of the bed head or anchor, plus
+    /// the role when this codec wrote the file (`None` for a file vanilla or a
+    /// mod wrote, which record no role at all).
+    Block {
+        role: Option<SpawnBlockRole>,
+        pos: BlockPos,
+    },
+}
+
+impl SpawnTargetKind {
+    /// The bed/anchor role this kind names, `None` for a plain destination.
+    fn role(self) -> Option<SpawnBlockRole> {
+        match self {
+            Self::Legacy => None,
+            Self::Bed => Some(SpawnBlockRole::Bed),
+            Self::Anchor => Some(SpawnBlockRole::Anchor),
+            Self::Block { role, .. } => role,
+        }
+    }
+}
+
+/// Two kinds are equal when they name the same respawn role, whichever form
+/// carries it: `Bed` and `Block { role: Some(Bed), .. }` are the same bed record,
+/// one holding the stand position and the other the block position. Readers
+/// outside this module ask role questions (`kind == SpawnTargetKind::Bed`) and
+/// must not have to know which form a load produced.
+impl PartialEq for SpawnTargetKind {
+    fn eq(&self, other: &Self) -> bool {
+        self.role() == other.role()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -74,6 +125,56 @@ struct SpawnTarget {
     position: (f64, f64, f64),
     angle: f32,
     forced: bool,
+}
+
+impl SpawnTarget {
+    /// A vanilla `Spawn*` record: the block position it stores, and the stand
+    /// position the live server teleports to.
+    fn from_block(
+        role: Option<SpawnBlockRole>,
+        pos: BlockPos,
+        dim: DimId,
+        angle: f32,
+        forced: bool,
+    ) -> Self {
+        Self {
+            kind: SpawnTargetKind::Block { role, pos },
+            dim,
+            position: (
+                f64::from(pos.0) + 0.5,
+                f64::from(pos.1) + 1.0,
+                f64::from(pos.2) + 0.5,
+            ),
+            angle,
+            forced,
+        }
+    }
+
+    /// The block position vanilla's `SpawnX`/`SpawnY`/`SpawnZ` hold: the bed head
+    /// or anchor block itself, never the stand position the live point tracks. A
+    /// vanilla server resolves the stand position from the block on respawn, so
+    /// writing the stand position instead lands the player one block off.
+    fn block_pos(&self) -> BlockPos {
+        match self.kind {
+            SpawnTargetKind::Block { pos, .. } => pos,
+            // The live bed and anchor handlers record the stand position one
+            // block above the block, the same derivation the death-respawn path
+            // applies (`floor(x), floor(y) - 1, floor(z)`).
+            SpawnTargetKind::Bed | SpawnTargetKind::Anchor => (
+                self.position.0.floor() as i32,
+                (self.position.1.floor() as i32).saturating_sub(1),
+                self.position.2.floor() as i32,
+            ),
+            // `/spawnpoint` stores the coordinates it was given verbatim; those
+            // name the destination block itself, so there is no headroom block
+            // to step over.
+            SpawnTargetKind::Legacy => (
+                self.position.0.floor() as i32,
+                self.position.1.floor() as i32,
+                self.position.2.floor() as i32,
+            ),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -229,7 +330,7 @@ impl PlayerSave {
                         if saved.position == live.position {
                             return true;
                         }
-                        if matches!(saved.kind, SpawnTargetKind::Legacy) {
+                        if saved.kind.role().is_none() {
                             return false;
                         }
                         // Vanilla's bed/anchor stand scan reaches at most two
@@ -300,10 +401,19 @@ impl PlayerSave {
             save_numbers!(out, id, amp, left);
         }
         if let Some(point) = self.respawn {
+            // The v2 footer keeps its own encoding: the stand position under a
+            // role tag. A `Block` target is a vanilla record, so its role maps
+            // onto the same tags and its stand position is what the footer has
+            // always stored — no format bump, and an older build still reads it.
             out.push(match point.kind {
                 SpawnTargetKind::Legacy => 1,
                 SpawnTargetKind::Bed => 2,
                 SpawnTargetKind::Anchor => 3,
+                SpawnTargetKind::Block { role, .. } => match role {
+                    Some(SpawnBlockRole::Bed) => 2,
+                    Some(SpawnBlockRole::Anchor) => 3,
+                    None => 1,
+                },
             });
             out.push(legacy_dim_byte(point.dim));
             let (x, y, z) = point.position;
