@@ -2574,8 +2574,10 @@ fn live_category_count(dim: DimId, category: MobCategory) -> usize {
 }
 
 /// One natural spawn under the shared guards: `doMobSpawning`, the live-mob
-/// ceiling and, for monsters, the despawn tracker. Creatures are persistent
-/// in vanilla, so only monsters take the despawn-tracking arm.
+/// ceiling and the per-type despawn registration. Every `Mob` subclass runs
+/// `Mob.checkDespawn`, so a passive spawn registers with a despawn pass too —
+/// [`register_live_mob_for_despawn`] sends each type to the one its policy
+/// names.
 fn live_natural_spawn(kind: &str, dim: DimId, pos: (f64, f64, f64, f32, f32)) -> bool {
     if GR_MOB_SPAWNING.load(Ordering::Relaxed) != 1 {
         return false;
@@ -2589,11 +2591,7 @@ fn live_natural_spawn(kind: &str, dim: DimId, pos: (f64, f64, f64, f32, f32)) ->
             return false;
         }
         let mob = new_live_mob(spec.id, dim, pos, spec.max_health, None);
-        if spec.category == EntityMobCategory::Monster {
-            push_natural_hostile(&mut current, mob);
-        } else {
-            current.push(mob);
-        }
+        register_live_mob_for_despawn(&mut current, mob);
         true
     })
 }

@@ -5971,7 +5971,7 @@ fn live_raid_spawn_wave(
                 spec.max_health,
                 None,
             );
-            push_natural_hostile(&mut current, mob.clone());
+            register_live_mob_for_despawn(&mut current, mob.clone());
             Some(mob)
         });
         if let Some(mob) = spawned {
@@ -6531,14 +6531,10 @@ fn live_spawn_named(dim: DimId, name: &str, pos: (f64, f64, f64, f32, f32)) -> O
             return None;
         }
         let mob = new_live_mob(spec.id, dim, pos, spec.max_health, None);
-        // Only monsters join the natural-hostile despawn tracker; villagers,
-        // traders and llamas spawned here follow the generic
-        // `Mob.checkDespawn` pass instead of monster rules.
-        if spec.category == EntityMobCategory::Monster {
-            push_natural_hostile(&mut current, mob.clone());
-        } else {
-            current.push(mob.clone());
-        }
+        // The type's despawn policy picks the pass: `Monster` subclasses join
+        // the natural-hostile tracker, while villagers, traders, llamas,
+        // golems and wardens follow the generic `Mob.checkDespawn` sweep.
+        register_live_mob_for_despawn(&mut current, mob.clone());
         Some(mob)
     })
 }

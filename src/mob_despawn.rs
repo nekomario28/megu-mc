@@ -1,5 +1,8 @@
-// Runtime state for naturally spawned monsters in the Overworld and Nether.
-// See the pinned 1.21.1 server's Mob.checkDespawn, ServerLevel.tick and Monster.updateNoActionTime.
+// Despawn tracking for live mobs: the natural-hostile tracker that owns the
+// `Monster` subclasses, the registration that routes every other `Mob`
+// subclass to the all-mob sweep, and the persistence exemptions both share.
+// See the pinned 1.21.1 server's Mob.checkDespawn, ServerLevel.tick and
+// Monster.updateNoActionTime.
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::hash_map::RandomState;
@@ -11,6 +14,8 @@ use std::sync::Weak;
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct MobPersistenceFlags {
     custom_named: bool,
+    /// `Bucketable.fromBucket`: a mob bucket placed this mob.
+    from_bucket: bool,
     leashed: bool,
     riding_or_ridden: bool,
     persistence_required: bool,
@@ -19,6 +24,7 @@ struct MobPersistenceFlags {
 
 fn should_exempt_from_despawn(flags: MobPersistenceFlags) -> bool {
     flags.custom_named
+        || flags.from_bucket
         || flags.leashed
         || flags.riding_or_ridden
         || flags.persistence_required
@@ -62,6 +68,16 @@ pub(crate) fn mark_mob_named_persistent(eid: i32) {
         flags.custom_named = true;
         flags.persistence_required = true;
     });
+}
+
+/// `MobBucketItem.emptyContents` spawns its mob with `MobSpawnType.BUCKET`,
+/// and `Bucketable.requiresCustomPersistence` then answers `fromBucket()` for
+/// the classes that override it, so a mob a bucket placed never despawns. The
+/// item paths call this at placement time; `live_despawn_exempt` keeps the
+/// flag to the types whose class carries the override.
+#[cfg_attr(not(test), allow(dead_code))] // no consumer yet: the bucket item path lands later.
+pub(crate) fn mark_mob_bucket_spawned(eid: i32) {
+    update_mob_persistence_flags(eid, |flags| flags.from_bucket = true);
 }
 
 /// Items a live mob picked up off the ground (entity id -> item id). Vanilla
@@ -400,17 +416,27 @@ fn live_despawn_exempt(mob: &Mob) -> bool {
     let mounts = mounts().lock().unwrap_or_else(|e| e.into_inner());
     flags.riding_or_ridden |= mounts.registry.vehicle_of.contains_key(&mob.eid)
         || !mounts.registry.passengers_of(mob.eid).is_empty();
+    // `Bucketable.requiresCustomPersistence` only answers `fromBucket()` for
+    // the `AbstractFish` and `Axolotl` classes, so no other type gains the
+    // exemption from a stored bit.
+    flags.from_bucket &=
+        despawn_policy_1211(mob.etype).is_some_and(DespawnPolicy::persists_from_bucket);
     should_exempt_from_despawn(flags)
 }
 
 thread_local! {
-    // Spawn insertion and despawn checks run on the game tick thread. The first despawn
-    // tick enables tracking. Weak references don't extend the entity's lifetime.
+    // Spawn insertion and despawn checks run on the game tick thread. The
+    // tracker owns only the `Monster` subclasses, whose policy carries the
+    // `Monster` idle rate and the Peaceful discard. Weak references don't
+    // extend the entity's lifetime.
     static NATURAL_HOSTILES: OnceCell<RefCell<Vec<NaturalHostile>>> = const { OnceCell::new() };
 }
 
 struct NaturalHostile {
     mob: Weak<Mob>,
+    /// `Mob.checkDespawn` inputs for this mob's type — the radii, the
+    /// Peaceful rule and the idle bonus all come from here.
+    policy: DespawnPolicy,
     no_action_time: i32,
     persistent_or_passenger: bool,
     rng: Lcg,
@@ -423,6 +449,7 @@ impl NaturalHostile {
     fn new(mob: &Arc<Mob>, seed: u64) -> Self {
         Self {
             mob: Arc::downgrade(mob),
+            policy: despawn_policy_1211(mob.etype).unwrap_or_else(DespawnPolicy::monster_fallback),
             no_action_time: 0,
             // Retained for the existing natural-spawner persistence contract.
             persistent_or_passenger: false,
@@ -454,7 +481,7 @@ impl NaturalHostile {
         let persistent = self.persistent_or_passenger
             || self.mob.upgrade().is_some_and(|mob| live_despawn_exempt(&mob));
         // Mob.checkDespawn draws before testing the inner radius, even after a far discard.
-        // These naturally spawned monsters inherit both removal policies.
+        // These tracked mobs inherit both removal policies.
         let roll = if !peaceful
             && !persistent
             && distance_sq.is_some()
@@ -466,12 +493,11 @@ impl NaturalHostile {
         };
         match evaluate_despawn_with_peaceful(
             peaceful,
-            true,
             distance_sq,
             self.no_action_time,
             persistent,
             true,
-            MobCategory::Monster,
+            self.policy,
             roll,
         ) {
             DespawnDecision::DespawnNow | DespawnDecision::DespawnRandom => true,
@@ -485,18 +511,37 @@ impl NaturalHostile {
 
     fn advance_ai_step(&mut self, bright: bool) {
         // Monster.updateNoActionTime adds 2 before Mob.serverAiStep adds 1.
-        self.no_action_time = self.no_action_time.wrapping_add(if bright { 3 } else { 1 });
+        let step = if bright && self.policy.bright_idle_bonus() { 3 } else { 1 };
+        self.no_action_time = self.no_action_time.wrapping_add(step);
+    }
+}
+
+/// `Mob.tick` runs `checkDespawn` for every `Mob` subclass, so every live
+/// spawn registers with the pass its type's policy names: the natural-hostile
+/// tracker owns the `Monster` subclasses — the `Monster` idle rate and the
+/// Peaceful discard — and the all-mob sweep owns everything else, bats, fish,
+/// squid, axolotls, glow squid and the `Monster`-category classes that are not
+/// `Monster` subclasses (ghast, hoglin, shulker, warden, the bosses) included.
+fn register_live_mob_for_despawn(mobs: &mut Vec<Arc<Mob>>, mob: Arc<Mob>) {
+    let monster = despawn_policy_1211(mob.etype).is_some_and(DespawnPolicy::is_monster_subclass);
+    if monster {
+        push_natural_hostile(mobs, mob);
+    } else {
+        mobs.push(mob);
     }
 }
 
 fn push_natural_hostile(mobs: &mut Vec<Arc<Mob>>, mob: Arc<Mob>) {
+    // A spawn can land before the tick that first runs the despawn pass, so
+    // the tracker initialises on demand instead of dropping the entry.
     NATURAL_HOSTILES.with(|hostiles| {
-        if let Some(hostiles) = hostiles.get() {
-            // Entity.random is an independently seeded legacy Java RNG. The Rust AI has
-            // no shared per-mob RNG yet, so this stream serves despawn alone.
-            let seed = RandomState::new().hash_one(mob.eid);
-            hostiles.borrow_mut().push(NaturalHostile::new(&mob, seed));
-        }
+        // Entity.random is an independently seeded legacy Java RNG. The Rust AI has
+        // no shared per-mob RNG yet, so this stream serves despawn alone.
+        let seed = RandomState::new().hash_one(mob.eid);
+        hostiles
+            .get_or_init(RefCell::default)
+            .borrow_mut()
+            .push(NaturalHostile::new(&mob, seed));
     });
     mobs.push(mob);
 }
@@ -1497,5 +1542,185 @@ mod mob_despawn_tests {
         extinguish_mob_fire(78_060);
         extinguish_mob_fire(78_061);
         extinguish_mob_fire(78_062);
+    }
+
+    /// Push a mob into the live list the way a passive natural spawn, a bred
+    /// mob or a summoned one lands: no natural-hostile tracker entry.
+    fn push_passive_mob(name: &str, eid: i32, pos: (f64, f64, f64)) -> Arc<Mob> {
+        let mob = mob_named(eid, pos, DimId::Overworld, name);
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(mob.clone());
+        mob
+    }
+
+    /// The eids this file's despawn fixtures use, so a neighbour test's
+    /// leftover mobs cannot mask an assertion.
+    fn fixture_eids() -> Vec<i32> {
+        let mut eids: Vec<i32> = mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|mob| mob.eid)
+            .filter(|eid| (90_000..100_000).contains(eid))
+            .collect();
+        eids.sort_unstable();
+        eids
+    }
+
+    fn clear_despawn_fixtures() {
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|mob| !(90_000..100_000).contains(&mob.eid));
+        crate::clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|client| client.eid != 4242);
+    }
+
+    fn place_despawn_player_at(pos: (f64, f64, f64)) {
+        let (player, _) = client_pair();
+        *player.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+            (pos.0, pos.1, pos.2, 0.0, 0.0, true);
+        // Every fixture client shares eid 4242, so this also drops a
+        // neighbour test's leaked player instead of letting it anchor the
+        // distance checks.
+        let mut clients = crate::clients().lock().unwrap_or_else(|e| e.into_inner());
+        clients.retain(|client| client.eid != 4242);
+        clients.push(Arc::new(player));
+        crate::set_test_region([(0, 0)].into(), Default::default());
+    }
+
+    #[test]
+    fn all_mob_pass_applies_each_types_category_despawn_distance() {
+        let _guard = crate::world_guard();
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
+        DIFFICULTY.store(1, Ordering::Relaxed);
+        crate::WORLD_TIME.store(18000, Ordering::Relaxed);
+        place_despawn_player_at((0.0, 70.0, 0.0));
+
+        // A bat 129 blocks out is past `Ambient`'s 128-block radius, while a
+        // cod only has to pass `WaterAmbient`'s 64.
+        push_passive_mob("bat", 90_011, (129.0, 70.0, 0.0));
+        push_passive_mob("cod", 90_012, (65.0, 62.0, 0.0));
+        // Squid, dolphin, axolotl and glow squid share the 128-block radius,
+        // so the same 100-block distance keeps them.
+        for (eid, name) in [
+            (90_013, "squid"),
+            (90_014, "dolphin"),
+            (90_015, "axolotl"),
+            (90_016, "glow_squid"),
+        ] {
+            push_passive_mob(name, eid, (100.0, 30.0, 0.0));
+        }
+        // A bat at that same distance stays alive.
+        push_passive_mob("bat", 90_017, (100.0, 70.0, 0.0));
+
+        live_all_mob_despawn_tick();
+        assert_eq!(
+            fixture_eids(),
+            [90_013, 90_014, 90_015, 90_016, 90_017],
+            "the 64-block fish and the 129-block bat despawn; the 128-block types stay"
+        );
+        clear_despawn_fixtures();
+    }
+
+    #[test]
+    fn named_and_bucket_fish_survive_past_every_radius() {
+        let _guard = crate::world_guard();
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
+        DIFFICULTY.store(1, Ordering::Relaxed);
+        crate::WORLD_TIME.store(18000, Ordering::Relaxed);
+        place_despawn_player_at((0.0, 70.0, 0.0));
+
+        // 200 blocks out is past every category radius.
+        let named = push_passive_mob("cod", 90_021, (200.0, 62.0, 0.0));
+        mob_custom_names()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(named.eid, "Bubbles".to_string());
+        let bucketed = push_passive_mob("axolotl", 90_022, (200.0, 40.0, 0.0));
+        mark_mob_bucket_spawned(bucketed.eid);
+        assert!(live_despawn_exempt(&bucketed));
+        // The bit only exempts the bucketable classes: a zombie carrying it
+        // still despawns.
+        let zombie = push_passive_mob("zombie", 90_023, (200.0, 70.0, 0.0));
+        mark_mob_bucket_spawned(zombie.eid);
+        assert!(!live_despawn_exempt(&zombie));
+        // A plain cod at the same distance is discarded.
+        push_passive_mob("cod", 90_024, (200.0, 62.0, 0.0));
+
+        live_all_mob_despawn_tick();
+        assert_eq!(
+            fixture_eids(),
+            [90_021, 90_022],
+            "the named cod and the bucket axolotl are the only survivors"
+        );
+
+        mob_custom_names()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&named.eid);
+        for eid in [90_021, 90_022, 90_023, 90_024] {
+            clear_mob_persistence_state(eid);
+        }
+        clear_despawn_fixtures();
+    }
+
+    #[test]
+    fn live_spawn_registration_routes_each_type_to_its_despawn_owner() {
+        let _guard = crate::world_guard();
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
+        DIFFICULTY.store(0, Ordering::Relaxed);
+        crate::clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|client| client.eid != 4242);
+        {
+            let mut live = mobs().lock().unwrap_or_else(|e| e.into_inner());
+            register_live_mob_for_despawn(&mut live, zombie(90_031, (0.0, 70.0, 0.0)));
+            for (eid, name) in [
+                (90_032, "bat"),
+                (90_033, "ghast"),
+                (90_034, "cod"),
+                (90_035, "villager"),
+            ] {
+                register_live_mob_for_despawn(
+                    &mut live,
+                    mob_named(eid, (0.0, 70.0, 0.0), DimId::Overworld, name),
+                );
+            }
+        }
+        let tracked: Vec<i32> = NATURAL_HOSTILES.with(|hostiles| {
+            hostiles
+                .get()
+                .map(|cell| {
+                    cell.borrow()
+                        .iter()
+                        .filter_map(|hostile| hostile.mob.upgrade().map(|mob| mob.eid))
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+        assert_eq!(
+            tracked,
+            [90_031],
+            "only `Monster` subclasses join the natural-hostile tracker"
+        );
+
+        // Peaceful discards the zombie and keeps the ghast: `shouldDespawnInPeaceful`
+        // is a class check, not a spawn-table one.
+        tick_natural_hostile_despawn();
+        live_all_mob_despawn_tick();
+        assert_eq!(fixture_eids(), [90_032, 90_033, 90_034, 90_035]);
+        clear_despawn_fixtures();
     }
 }
