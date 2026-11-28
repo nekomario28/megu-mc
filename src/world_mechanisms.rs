@@ -815,12 +815,119 @@ fn parse_nonnegative_mechanism_int(token: &str, field: &str) -> Result<i32, Stri
     Ok(value)
 }
 
+/// Vanilla `AdvancementType`: the frame an advancement renders with.
+/// Declaration order is the 1.21.1 network id `FriendlyByteBuf.writeEnum` emits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AdvancementFrame {
+    Task,
+    Challenge,
+    Goal,
+}
+
+impl AdvancementFrame {
+    fn wire_id(self) -> i64 {
+        match self {
+            Self::Task => 0,
+            Self::Challenge => 1,
+            Self::Goal => 2,
+        }
+    }
+}
+
+/// A vanilla `DisplayInfo`: the components, icon and frame the advancements
+/// screen, the toast popup and the tree layout read.
+///
+/// The type models what 1.21.1 puts on the wire. `announce_to_chat` is
+/// server-side data the network codec never sends — the client decodes it as
+/// false whatever the JSON said — and `x`/`y` are tree coordinates the client's
+/// own layout pass computes, so the encoder writes 0.0 for both.
+#[derive(Clone, Copy, Debug)]
+struct AdvancementDisplay {
+    /// `display.title.translate`, an `advancements.<tab>.<name>.title` key.
+    title: &'static str,
+    /// `display.description.translate`.
+    description: &'static str,
+    /// `display.icon.id`: an item registry name.
+    icon: &'static str,
+    frame: AdvancementFrame,
+    /// `display.background`: root tabs only; every other display is `None`.
+    background: Option<&'static str>,
+    /// `display.show_toast`, true when the JSON omits it.
+    show_toast: bool,
+    /// `display.hidden`, false when the JSON omits it.
+    hidden: bool,
+}
+
+impl AdvancementDisplay {
+    /// `DisplayInfo.getFlags`: the three bits a 1.21.1 client decodes.
+    fn flags(&self) -> i32 {
+        let mut flags = 0;
+        if self.background.is_some() {
+            flags |= 0x01;
+        }
+        if self.show_toast {
+            flags |= 0x02;
+        }
+        if self.hidden {
+            flags |= 0x04;
+        }
+        flags
+    }
+
+    /// `DisplayInfo.serializeToNetwork`: title, description, icon, frame type,
+    /// flags, the background texture when the flags announce one, then the tree
+    /// coordinates the server always leaves at the origin.
+    fn write_network(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&translate_component_nbt(self.title));
+        out.extend_from_slice(&translate_component_nbt(self.description));
+        write_display_icon(out, self.icon);
+        write_varint(out, self.frame.wire_id());
+        out.extend_from_slice(&self.flags().to_be_bytes());
+        if let Some(background) = self.background {
+            write_str(out, background);
+        }
+        out.extend_from_slice(&0.0f32.to_be_bytes());
+        out.extend_from_slice(&0.0f32.to_be_bytes());
+    }
+}
+
+/// `ItemStack.STREAM_CODEC` for a display icon: item count (0 for an empty
+/// stack), the registry id, then the empty data-component patch. An icon the
+/// registry does not know degrades to an empty slot so every field after it
+/// stays byte-aligned.
+fn write_display_icon(out: &mut Vec<u8>, item: &str) {
+    let Some(id) = name_to_item(item).and_then(|id| i32::try_from(id).ok()) else {
+        write_varint(out, 0);
+        return;
+    };
+    write_varint(out, 1);
+    write_varint(out, i64::from(id));
+    write_varint(out, 0); // No added components.
+    write_varint(out, 0); // No removed components.
+}
+
 #[derive(Debug)]
 struct AdvancementDefinition {
     id: &'static str,
     parent: Option<&'static str>,
     // All groups must pass. Any one criterion satisfies its group.
     requirements: &'static [&'static [&'static str]],
+    /// The `display` block. A datapack advancement may ship criteria only, so
+    /// an absent display stays representable.
+    display: Option<AdvancementDisplay>,
+    /// The `rewards` block; `None` when completing the advancement pays
+    /// nothing.
+    rewards: Option<AdvancementRewardSpec>,
+}
+
+impl AdvancementDefinition {
+    /// `Advancement.performRewards`: a definition's typed rewards execute once
+    /// per false->true completion edge, and only when it carries a `rewards`
+    /// block. Regranting an already completed advancement, or completing one
+    /// that declares no rewards, pays nothing.
+    fn pays_on_completion(&self, was_complete: bool, complete_now: bool) -> bool {
+        !was_complete && complete_now && self.rewards.is_some()
+    }
 }
 
 const CORE_ADVANCEMENTS: &[AdvancementDefinition] = &[
@@ -828,21 +935,61 @@ const CORE_ADVANCEMENTS: &[AdvancementDefinition] = &[
         id: "minecraft:story/root",
         parent: None,
         requirements: &[&["crafting_table"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.story.root.title",
+            description: "advancements.story.root.description",
+            icon: "minecraft:grass_block",
+            frame: AdvancementFrame::Task,
+            background: Some("minecraft:textures/gui/advancements/backgrounds/stone.png"),
+            show_toast: false,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:story/mine_stone",
         parent: Some("minecraft:story/root"),
         requirements: &[&["get_stone"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.story.mine_stone.title",
+            description: "advancements.story.mine_stone.description",
+            icon: "minecraft:wooden_pickaxe",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:story/upgrade_tools",
         parent: Some("minecraft:story/mine_stone"),
         requirements: &[&["stone_pickaxe"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.story.upgrade_tools.title",
+            description: "advancements.story.upgrade_tools.description",
+            icon: "minecraft:stone_pickaxe",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:story/smelt_iron",
         parent: Some("minecraft:story/upgrade_tools"),
         requirements: &[&["iron"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.story.smelt_iron.title",
+            description: "advancements.story.smelt_iron.description",
+            icon: "minecraft:iron_ingot",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:story/obtain_armor",
@@ -853,36 +1000,106 @@ const CORE_ADVANCEMENTS: &[AdvancementDefinition] = &[
             "iron_leggings",
             "iron_boots",
         ]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.story.obtain_armor.title",
+            description: "advancements.story.obtain_armor.description",
+            icon: "minecraft:iron_chestplate",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:story/lava_bucket",
         parent: Some("minecraft:story/smelt_iron"),
         requirements: &[&["lava_bucket"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.story.lava_bucket.title",
+            description: "advancements.story.lava_bucket.description",
+            icon: "minecraft:lava_bucket",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:story/iron_tools",
         parent: Some("minecraft:story/smelt_iron"),
         requirements: &[&["iron_pickaxe"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.story.iron_tools.title",
+            description: "advancements.story.iron_tools.description",
+            icon: "minecraft:iron_pickaxe",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:story/deflect_arrow",
         parent: Some("minecraft:story/obtain_armor"),
         requirements: &[&["deflected_projectile"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.story.deflect_arrow.title",
+            description: "advancements.story.deflect_arrow.description",
+            icon: "minecraft:shield",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:story/form_obsidian",
         parent: Some("minecraft:story/lava_bucket"),
         requirements: &[&["obsidian"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.story.form_obsidian.title",
+            description: "advancements.story.form_obsidian.description",
+            icon: "minecraft:obsidian",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:story/mine_diamond",
         parent: Some("minecraft:story/iron_tools"),
         requirements: &[&["diamond"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.story.mine_diamond.title",
+            description: "advancements.story.mine_diamond.description",
+            icon: "minecraft:diamond",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:story/enter_the_nether",
         parent: Some("minecraft:story/form_obsidian"),
         requirements: &[&["entered_nether"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.story.enter_the_nether.title",
+            description: "advancements.story.enter_the_nether.description",
+            icon: "minecraft:flint_and_steel",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:story/shiny_gear",
@@ -893,556 +1110,1668 @@ const CORE_ADVANCEMENTS: &[AdvancementDefinition] = &[
             "diamond_leggings",
             "diamond_boots",
         ]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.story.shiny_gear.title",
+            description: "advancements.story.shiny_gear.description",
+            icon: "minecraft:diamond_chestplate",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:story/enchant_item",
         parent: Some("minecraft:story/mine_diamond"),
         requirements: &[&["enchanted_item"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.story.enchant_item.title",
+            description: "advancements.story.enchant_item.description",
+            icon: "minecraft:enchanted_book",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:story/cure_zombie_villager",
         parent: Some("minecraft:story/enter_the_nether"),
         requirements: &[&["cured_zombie"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.story.cure_zombie_villager.title",
+            description: "advancements.story.cure_zombie_villager.description",
+            icon: "minecraft:golden_apple",
+            frame: AdvancementFrame::Goal,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:story/follow_ender_eye",
         parent: Some("minecraft:story/enter_the_nether"),
         requirements: &[&["in_stronghold"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.story.follow_ender_eye.title",
+            description: "advancements.story.follow_ender_eye.description",
+            icon: "minecraft:ender_eye",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:story/enter_the_end",
         parent: Some("minecraft:story/follow_ender_eye"),
         requirements: &[&["entered_end"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.story.enter_the_end.title",
+            description: "advancements.story.enter_the_end.description",
+            icon: "minecraft:end_stone",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:nether/root",
         parent: None,
         requirements: &[&["entered_nether"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.nether.root.title",
+            description: "advancements.nether.root.description",
+            icon: "minecraft:red_nether_bricks",
+            frame: AdvancementFrame::Task,
+            background: Some("minecraft:textures/gui/advancements/backgrounds/nether.png"),
+            show_toast: false,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:end/root",
         parent: None,
         requirements: &[&["entered_end"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.end.root.title",
+            description: "advancements.end.root.description",
+            icon: "minecraft:end_stone",
+            frame: AdvancementFrame::Task,
+            background: Some("minecraft:textures/gui/advancements/backgrounds/end.png"),
+            show_toast: false,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:end/kill_dragon",
         parent: Some("minecraft:end/root"),
         requirements: &[&["killed_dragon"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.end.kill_dragon.title",
+            description: "advancements.end.kill_dragon.description",
+            icon: "minecraft:dragon_head",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:adventure/root",
         parent: None,
         requirements: &[&["killed_something", "killed_by_something"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.root.title",
+            description: "advancements.adventure.root.description",
+            icon: "minecraft:map",
+            frame: AdvancementFrame::Task,
+            background: Some("minecraft:textures/gui/advancements/backgrounds/adventure.png"),
+            show_toast: false,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:adventure/salvage_sherd",
         parent: Some("minecraft:adventure/root"),
         requirements: &[&["desert_pyramid", "desert_well", "ocean_ruin_cold", "ocean_ruin_warm", "trail_ruins_rare", "trail_ruins_common"], &["has_sherd"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.salvage_sherd.title",
+            description: "advancements.adventure.salvage_sherd.description",
+            icon: "minecraft:brush",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:adventure/sleep_in_bed",
         parent: Some("minecraft:adventure/root"),
         requirements: &[&["slept_in_bed"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.sleep_in_bed.title",
+            description: "advancements.adventure.sleep_in_bed.description",
+            icon: "minecraft:red_bed",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:adventure/spyglass_at_parrot",
         parent: Some("minecraft:adventure/root"),
         requirements: &[&["spyglass_at_parrot"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.spyglass_at_parrot.title",
+            description: "advancements.adventure.spyglass_at_parrot.description",
+            icon: "minecraft:spyglass",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:adventure/trade",
         parent: Some("minecraft:adventure/root"),
         requirements: &[&["traded"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.trade.title",
+            description: "advancements.adventure.trade.description",
+            icon: "minecraft:emerald",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:adventure/trade_at_world_height",
         parent: Some("minecraft:adventure/trade"),
         requirements: &[&["trade_at_world_height"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.trade_at_world_height.title",
+            description: "advancements.adventure.trade_at_world_height.description",
+            icon: "minecraft:emerald",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:adventure/trim_with_any_armor_pattern",
         parent: Some("minecraft:adventure/root"),
         requirements: &[&["armor_trimmed_minecraft:bolt_armor_trim_smithing_template_smithing_trim", "armor_trimmed_minecraft:coast_armor_trim_smithing_template_smithing_trim", "armor_trimmed_minecraft:dune_armor_trim_smithing_template_smithing_trim", "armor_trimmed_minecraft:eye_armor_trim_smithing_template_smithing_trim", "armor_trimmed_minecraft:flow_armor_trim_smithing_template_smithing_trim", "armor_trimmed_minecraft:host_armor_trim_smithing_template_smithing_trim", "armor_trimmed_minecraft:raiser_armor_trim_smithing_template_smithing_trim", "armor_trimmed_minecraft:rib_armor_trim_smithing_template_smithing_trim", "armor_trimmed_minecraft:sentry_armor_trim_smithing_template_smithing_trim", "armor_trimmed_minecraft:shaper_armor_trim_smithing_template_smithing_trim", "armor_trimmed_minecraft:silence_armor_trim_smithing_template_smithing_trim", "armor_trimmed_minecraft:snout_armor_trim_smithing_template_smithing_trim", "armor_trimmed_minecraft:spire_armor_trim_smithing_template_smithing_trim", "armor_trimmed_minecraft:tide_armor_trim_smithing_template_smithing_trim", "armor_trimmed_minecraft:vex_armor_trim_smithing_template_smithing_trim", "armor_trimmed_minecraft:ward_armor_trim_smithing_template_smithing_trim", "armor_trimmed_minecraft:wayfinder_armor_trim_smithing_template_smithing_trim", "armor_trimmed_minecraft:wild_armor_trim_smithing_template_smithing_trim"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.trim_with_any_armor_pattern.title",
+            description: "advancements.adventure.trim_with_any_armor_pattern.description",
+            icon: "minecraft:dune_armor_trim_smithing_template",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:adventure/voluntary_exile",
         parent: Some("minecraft:adventure/root"),
         requirements: &[&["voluntary_exile"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.voluntary_exile.title",
+            description: "advancements.adventure.voluntary_exile.description",
+            icon: "minecraft:white_banner",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: true,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:adventure/walk_on_powder_snow_with_leather_boots",
         parent: Some("minecraft:adventure/sleep_in_bed"),
         requirements: &[&["walk_on_powder_snow_with_leather_boots"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.walk_on_powder_snow_with_leather_boots.title",
+            description:
+                "advancements.adventure.walk_on_powder_snow_with_leather_boots.description",
+            icon: "minecraft:leather_boots",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:end/dragon_breath",
         parent: Some("minecraft:end/kill_dragon"),
         requirements: &[&["dragon_breath"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.end.dragon_breath.title",
+            description: "advancements.end.dragon_breath.description",
+            icon: "minecraft:dragon_breath",
+            frame: AdvancementFrame::Goal,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:end/dragon_egg",
         parent: Some("minecraft:end/kill_dragon"),
         requirements: &[&["dragon_egg"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.end.dragon_egg.title",
+            description: "advancements.end.dragon_egg.description",
+            icon: "minecraft:dragon_egg",
+            frame: AdvancementFrame::Goal,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:end/enter_end_gateway",
         parent: Some("minecraft:end/kill_dragon"),
         requirements: &[&["entered_end_gateway"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.end.enter_end_gateway.title",
+            description: "advancements.end.enter_end_gateway.description",
+            icon: "minecraft:ender_pearl",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:end/find_end_city",
         parent: Some("minecraft:end/enter_end_gateway"),
         requirements: &[&["in_city"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.end.find_end_city.title",
+            description: "advancements.end.find_end_city.description",
+            icon: "minecraft:purpur_block",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:end/levitate",
         parent: Some("minecraft:end/find_end_city"),
         requirements: &[&["levitated"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.end.levitate.title",
+            description: "advancements.end.levitate.description",
+            icon: "minecraft:shulker_shell",
+            frame: AdvancementFrame::Challenge,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: Some(AdvancementRewardSpec::experience(50)),
     },
     AdvancementDefinition {
         id: "minecraft:end/respawn_dragon",
         parent: Some("minecraft:end/kill_dragon"),
         requirements: &[&["summoned_dragon"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.end.respawn_dragon.title",
+            description: "advancements.end.respawn_dragon.description",
+            icon: "minecraft:end_crystal",
+            frame: AdvancementFrame::Goal,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:husbandry/root",
         parent: None,
         requirements: &[&["consumed_item"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.husbandry.root.title",
+            description: "advancements.husbandry.root.description",
+            icon: "minecraft:hay_block",
+            frame: AdvancementFrame::Task,
+            background: Some("minecraft:textures/gui/advancements/backgrounds/husbandry.png"),
+            show_toast: false,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:husbandry/safely_harvest_honey",
         parent: Some("minecraft:husbandry/root"),
         requirements: &[&["safely_harvest_honey"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.husbandry.safely_harvest_honey.title",
+            description: "advancements.husbandry.safely_harvest_honey.description",
+            icon: "minecraft:honey_bottle",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:husbandry/silk_touch_nest",
         parent: Some("minecraft:husbandry/root"),
         requirements: &[&["silk_touch_nest"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.husbandry.silk_touch_nest.title",
+            description: "advancements.husbandry.silk_touch_nest.description",
+            icon: "minecraft:bee_nest",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:husbandry/tadpole_in_a_bucket",
         parent: Some("minecraft:husbandry/root"),
         requirements: &[&["tadpole_bucket"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.husbandry.tadpole_in_a_bucket.title",
+            description: "advancements.husbandry.tadpole_in_a_bucket.description",
+            icon: "minecraft:tadpole_bucket",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:husbandry/tame_an_animal",
         parent: Some("minecraft:husbandry/root"),
         requirements: &[&["tamed_animal"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.husbandry.tame_an_animal.title",
+            description: "advancements.husbandry.tame_an_animal.description",
+            icon: "minecraft:lead",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:husbandry/wax_on",
         parent: Some("minecraft:husbandry/safely_harvest_honey"),
         requirements: &[&["wax_on"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.husbandry.wax_on.title",
+            description: "advancements.husbandry.wax_on.description",
+            icon: "minecraft:honeycomb",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:husbandry/whole_pack",
         parent: Some("minecraft:husbandry/tame_an_animal"),
         requirements: &[&["minecraft:ashen"], &["minecraft:black"], &["minecraft:chestnut"], &["minecraft:pale"], &["minecraft:rusty"], &["minecraft:snowy"], &["minecraft:spotted"], &["minecraft:striped"], &["minecraft:woods"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.husbandry.whole_pack.title",
+            description: "advancements.husbandry.whole_pack.description",
+            icon: "minecraft:bone",
+            frame: AdvancementFrame::Challenge,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: Some(AdvancementRewardSpec::experience(50)),
     },
     AdvancementDefinition {
         id: "minecraft:nether/distract_piglin",
         parent: Some("minecraft:nether/root"),
         requirements: &[&["distract_piglin", "distract_piglin_directly"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.nether.distract_piglin.title",
+            description: "advancements.nether.distract_piglin.description",
+            icon: "minecraft:gold_ingot",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:nether/fast_travel",
         parent: Some("minecraft:nether/root"),
         requirements: &[&["travelled"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.nether.fast_travel.title",
+            description: "advancements.nether.fast_travel.description",
+            icon: "minecraft:map",
+            frame: AdvancementFrame::Challenge,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: Some(AdvancementRewardSpec::experience(100)),
     },
     AdvancementDefinition {
         id: "minecraft:nether/find_bastion",
         parent: Some("minecraft:nether/root"),
         requirements: &[&["bastion"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.nether.find_bastion.title",
+            description: "advancements.nether.find_bastion.description",
+            icon: "minecraft:polished_blackstone_bricks",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:nether/find_fortress",
         parent: Some("minecraft:nether/root"),
         requirements: &[&["fortress"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.nether.find_fortress.title",
+            description: "advancements.nether.find_fortress.description",
+            icon: "minecraft:nether_bricks",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:nether/get_wither_skull",
         parent: Some("minecraft:nether/find_fortress"),
         requirements: &[&["wither_skull"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.nether.get_wither_skull.title",
+            description: "advancements.nether.get_wither_skull.description",
+            icon: "minecraft:wither_skeleton_skull",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:nether/loot_bastion",
         parent: Some("minecraft:nether/find_bastion"),
         requirements: &[&["loot_bastion_other", "loot_bastion_treasure", "loot_bastion_hoglin_stable", "loot_bastion_bridge"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.nether.loot_bastion.title",
+            description: "advancements.nether.loot_bastion.description",
+            icon: "minecraft:chest",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:nether/obtain_ancient_debris",
         parent: Some("minecraft:nether/root"),
         requirements: &[&["ancient_debris"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.nether.obtain_ancient_debris.title",
+            description: "advancements.nether.obtain_ancient_debris.description",
+            icon: "minecraft:ancient_debris",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:nether/obtain_blaze_rod",
         parent: Some("minecraft:nether/find_fortress"),
         requirements: &[&["blaze_rod"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.nether.obtain_blaze_rod.title",
+            description: "advancements.nether.obtain_blaze_rod.description",
+            icon: "minecraft:blaze_rod",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:nether/obtain_crying_obsidian",
         parent: Some("minecraft:nether/root"),
         requirements: &[&["crying_obsidian"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.nether.obtain_crying_obsidian.title",
+            description: "advancements.nether.obtain_crying_obsidian.description",
+            icon: "minecraft:crying_obsidian",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:nether/return_to_sender",
         parent: Some("minecraft:nether/root"),
         requirements: &[&["killed_ghast"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.nether.return_to_sender.title",
+            description: "advancements.nether.return_to_sender.description",
+            icon: "minecraft:fire_charge",
+            frame: AdvancementFrame::Challenge,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: Some(AdvancementRewardSpec::experience(50)),
     },
     AdvancementDefinition {
         id: "minecraft:nether/ride_strider",
         parent: Some("minecraft:nether/root"),
         requirements: &[&["used_warped_fungus_on_a_stick"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.nether.ride_strider.title",
+            description: "advancements.nether.ride_strider.description",
+            icon: "minecraft:warped_fungus_on_a_stick",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:nether/ride_strider_in_overworld_lava",
         parent: Some("minecraft:nether/ride_strider"),
         requirements: &[&["ride_entity_distance"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.nether.ride_strider_in_overworld_lava.title",
+            description: "advancements.nether.ride_strider_in_overworld_lava.description",
+            icon: "minecraft:warped_fungus_on_a_stick",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:nether/summon_wither",
         parent: Some("minecraft:nether/get_wither_skull"),
         requirements: &[&["summoned"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.nether.summon_wither.title",
+            description: "advancements.nether.summon_wither.description",
+            icon: "minecraft:nether_star",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:nether/uneasy_alliance",
         parent: Some("minecraft:nether/return_to_sender"),
         requirements: &[&["killed_ghast"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.nether.uneasy_alliance.title",
+            description: "advancements.nether.uneasy_alliance.description",
+            icon: "minecraft:ghast_tear",
+            frame: AdvancementFrame::Challenge,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: Some(AdvancementRewardSpec::experience(100)),
     },
     AdvancementDefinition {
         id: "minecraft:nether/use_lodestone",
         parent: Some("minecraft:nether/obtain_ancient_debris"),
         requirements: &[&["use_lodestone"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.nether.use_lodestone.title",
+            description: "advancements.nether.use_lodestone.description",
+            icon: "minecraft:lodestone",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:adventure/adventuring_time",
         parent: Some("minecraft:adventure/sleep_in_bed"),
         requirements: &[&["minecraft:mushroom_fields"], &["minecraft:deep_frozen_ocean"], &["minecraft:frozen_ocean"], &["minecraft:deep_cold_ocean"], &["minecraft:cold_ocean"], &["minecraft:deep_ocean"], &["minecraft:ocean"], &["minecraft:deep_lukewarm_ocean"], &["minecraft:lukewarm_ocean"], &["minecraft:warm_ocean"], &["minecraft:stony_shore"], &["minecraft:swamp"], &["minecraft:mangrove_swamp"], &["minecraft:snowy_slopes"], &["minecraft:snowy_plains"], &["minecraft:snowy_beach"], &["minecraft:windswept_gravelly_hills"], &["minecraft:grove"], &["minecraft:windswept_hills"], &["minecraft:snowy_taiga"], &["minecraft:windswept_forest"], &["minecraft:taiga"], &["minecraft:plains"], &["minecraft:meadow"], &["minecraft:beach"], &["minecraft:forest"], &["minecraft:old_growth_spruce_taiga"], &["minecraft:flower_forest"], &["minecraft:birch_forest"], &["minecraft:dark_forest"], &["minecraft:savanna_plateau"], &["minecraft:savanna"], &["minecraft:jungle"], &["minecraft:badlands"], &["minecraft:desert"], &["minecraft:wooded_badlands"], &["minecraft:jagged_peaks"], &["minecraft:stony_peaks"], &["minecraft:frozen_river"], &["minecraft:river"], &["minecraft:ice_spikes"], &["minecraft:old_growth_pine_taiga"], &["minecraft:sunflower_plains"], &["minecraft:old_growth_birch_forest"], &["minecraft:sparse_jungle"], &["minecraft:bamboo_jungle"], &["minecraft:eroded_badlands"], &["minecraft:windswept_savanna"], &["minecraft:cherry_grove"], &["minecraft:frozen_peaks"], &["minecraft:dripstone_caves"], &["minecraft:lush_caves"], &["minecraft:deep_dark"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.adventuring_time.title",
+            description: "advancements.adventure.adventuring_time.description",
+            icon: "minecraft:diamond_boots",
+            frame: AdvancementFrame::Challenge,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: Some(AdvancementRewardSpec::experience(500)),
     },
     AdvancementDefinition {
         id: "minecraft:adventure/avoid_vibration",
         parent: Some("minecraft:adventure/root"),
         requirements: &[&["avoid_vibration"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.avoid_vibration.title",
+            description: "advancements.adventure.avoid_vibration.description",
+            icon: "minecraft:sculk_sensor",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:adventure/brush_armadillo",
         parent: Some("minecraft:adventure/root"),
         requirements: &[&["brush_armadillo"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.brush_armadillo.title",
+            description: "advancements.adventure.brush_armadillo.description",
+            icon: "minecraft:armadillo_scute",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:adventure/craft_decorated_pot_using_only_sherds",
         parent: Some("minecraft:adventure/salvage_sherd"),
         requirements: &[&["pot_crafted_using_only_sherds"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.craft_decorated_pot_using_only_sherds.title",
+            description: "advancements.adventure.craft_decorated_pot_using_only_sherds.description",
+            icon: "minecraft:decorated_pot",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:adventure/crafters_crafting_crafters",
         parent: Some("minecraft:adventure/root"),
         requirements: &[&["crafter_crafted_crafter"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.crafters_crafting_crafters.title",
+            description: "advancements.adventure.crafters_crafting_crafters.description",
+            icon: "minecraft:crafter",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:adventure/fall_from_world_height",
         parent: Some("minecraft:adventure/root"),
         requirements: &[&["fall_from_world_height"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.fall_from_world_height.title",
+            description: "advancements.adventure.fall_from_world_height.description",
+            icon: "minecraft:water_bucket",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:adventure/hero_of_the_village",
         parent: Some("minecraft:adventure/voluntary_exile"),
         requirements: &[&["hero_of_the_village"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.hero_of_the_village.title",
+            description: "advancements.adventure.hero_of_the_village.description",
+            icon: "minecraft:white_banner",
+            frame: AdvancementFrame::Challenge,
+            background: None,
+            show_toast: true,
+            hidden: true,
+        }),
+        rewards: Some(AdvancementRewardSpec::experience(100)),
     },
     AdvancementDefinition {
         id: "minecraft:adventure/honey_block_slide",
         parent: Some("minecraft:adventure/root"),
         requirements: &[&["honey_block_slide"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.honey_block_slide.title",
+            description: "advancements.adventure.honey_block_slide.description",
+            icon: "minecraft:honey_block",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:adventure/kill_a_mob",
         parent: Some("minecraft:adventure/root"),
         requirements: &[&["minecraft:blaze", "minecraft:bogged", "minecraft:breeze", "minecraft:cave_spider", "minecraft:creeper", "minecraft:drowned", "minecraft:elder_guardian", "minecraft:ender_dragon", "minecraft:enderman", "minecraft:endermite", "minecraft:evoker", "minecraft:ghast", "minecraft:guardian", "minecraft:hoglin", "minecraft:husk", "minecraft:magma_cube", "minecraft:phantom", "minecraft:piglin", "minecraft:piglin_brute", "minecraft:pillager", "minecraft:ravager", "minecraft:shulker", "minecraft:silverfish", "minecraft:skeleton", "minecraft:slime", "minecraft:spider", "minecraft:stray", "minecraft:vex", "minecraft:vindicator", "minecraft:witch", "minecraft:wither_skeleton", "minecraft:wither", "minecraft:zoglin", "minecraft:zombie_villager", "minecraft:zombie", "minecraft:zombified_piglin"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.kill_a_mob.title",
+            description: "advancements.adventure.kill_a_mob.description",
+            icon: "minecraft:iron_sword",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:adventure/kill_all_mobs",
         parent: Some("minecraft:adventure/kill_a_mob"),
         requirements: &[&["minecraft:blaze"], &["minecraft:bogged"], &["minecraft:breeze"], &["minecraft:cave_spider"], &["minecraft:creeper"], &["minecraft:drowned"], &["minecraft:elder_guardian"], &["minecraft:ender_dragon"], &["minecraft:enderman"], &["minecraft:endermite"], &["minecraft:evoker"], &["minecraft:ghast"], &["minecraft:guardian"], &["minecraft:hoglin"], &["minecraft:husk"], &["minecraft:magma_cube"], &["minecraft:phantom"], &["minecraft:piglin"], &["minecraft:piglin_brute"], &["minecraft:pillager"], &["minecraft:ravager"], &["minecraft:shulker"], &["minecraft:silverfish"], &["minecraft:skeleton"], &["minecraft:slime"], &["minecraft:spider"], &["minecraft:stray"], &["minecraft:vex"], &["minecraft:vindicator"], &["minecraft:witch"], &["minecraft:wither_skeleton"], &["minecraft:wither"], &["minecraft:zoglin"], &["minecraft:zombie_villager"], &["minecraft:zombie"], &["minecraft:zombified_piglin"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.kill_all_mobs.title",
+            description: "advancements.adventure.kill_all_mobs.description",
+            icon: "minecraft:diamond_sword",
+            frame: AdvancementFrame::Challenge,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: Some(AdvancementRewardSpec::experience(100)),
     },
     AdvancementDefinition {
         id: "minecraft:adventure/kill_mob_near_sculk_catalyst",
         parent: Some("minecraft:adventure/kill_a_mob"),
         requirements: &[&["kill_mob_near_sculk_catalyst"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.kill_mob_near_sculk_catalyst.title",
+            description: "advancements.adventure.kill_mob_near_sculk_catalyst.description",
+            icon: "minecraft:sculk_catalyst",
+            frame: AdvancementFrame::Challenge,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:adventure/lightning_rod_with_villager_no_fire",
         parent: Some("minecraft:adventure/root"),
         requirements: &[&["lightning_rod_with_villager_no_fire"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.lightning_rod_with_villager_no_fire.title",
+            description: "advancements.adventure.lightning_rod_with_villager_no_fire.description",
+            icon: "minecraft:lightning_rod",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:adventure/minecraft_trials_edition",
         parent: Some("minecraft:adventure/root"),
         requirements: &[&["minecraft_trials_edition"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.minecraft_trials_edition.title",
+            description: "advancements.adventure.minecraft_trials_edition.description",
+            icon: "minecraft:chiseled_tuff",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:adventure/ol_betsy",
         parent: Some("minecraft:adventure/root"),
         requirements: &[&["shot_crossbow"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.ol_betsy.title",
+            description: "advancements.adventure.ol_betsy.description",
+            icon: "minecraft:crossbow",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:adventure/overoverkill",
         parent: Some("minecraft:adventure/minecraft_trials_edition"),
         requirements: &[&["overoverkill"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.overoverkill.title",
+            description: "advancements.adventure.overoverkill.description",
+            icon: "minecraft:mace",
+            frame: AdvancementFrame::Challenge,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: Some(AdvancementRewardSpec::experience(50)),
     },
     AdvancementDefinition {
         id: "minecraft:adventure/play_jukebox_in_meadows",
         parent: Some("minecraft:adventure/sleep_in_bed"),
         requirements: &[&["play_jukebox_in_meadows"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.play_jukebox_in_meadows.title",
+            description: "advancements.adventure.play_jukebox_in_meadows.description",
+            icon: "minecraft:jukebox",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:adventure/read_power_of_chiseled_bookshelf",
         parent: Some("minecraft:adventure/root"),
         requirements: &[&["chiseled_bookshelf", "comparator"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.read_power_from_chiseled_bookshelf.title",
+            description: "advancements.adventure.read_power_from_chiseled_bookshelf.description",
+            icon: "minecraft:chiseled_bookshelf",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:adventure/shoot_arrow",
         parent: Some("minecraft:adventure/kill_a_mob"),
         requirements: &[&["shot_arrow"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.shoot_arrow.title",
+            description: "advancements.adventure.shoot_arrow.description",
+            icon: "minecraft:bow",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:adventure/sniper_duel",
         parent: Some("minecraft:adventure/shoot_arrow"),
         requirements: &[&["killed_skeleton"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.sniper_duel.title",
+            description: "advancements.adventure.sniper_duel.description",
+            icon: "minecraft:arrow",
+            frame: AdvancementFrame::Challenge,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: Some(AdvancementRewardSpec::experience(50)),
     },
     AdvancementDefinition {
         id: "minecraft:adventure/spyglass_at_ghast",
         parent: Some("minecraft:adventure/spyglass_at_parrot"),
         requirements: &[&["spyglass_at_ghast"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.spyglass_at_ghast.title",
+            description: "advancements.adventure.spyglass_at_ghast.description",
+            icon: "minecraft:spyglass",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:adventure/summon_iron_golem",
         parent: Some("minecraft:adventure/trade"),
         requirements: &[&["summoned_golem"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.summon_iron_golem.title",
+            description: "advancements.adventure.summon_iron_golem.description",
+            icon: "minecraft:carved_pumpkin",
+            frame: AdvancementFrame::Goal,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:adventure/throw_trident",
         parent: Some("minecraft:adventure/kill_a_mob"),
         requirements: &[&["shot_trident"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.throw_trident.title",
+            description: "advancements.adventure.throw_trident.description",
+            icon: "minecraft:trident",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:adventure/totem_of_undying",
         parent: Some("minecraft:adventure/kill_a_mob"),
         requirements: &[&["used_totem"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.totem_of_undying.title",
+            description: "advancements.adventure.totem_of_undying.description",
+            icon: "minecraft:totem_of_undying",
+            frame: AdvancementFrame::Goal,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:adventure/trim_with_all_exclusive_armor_patterns",
         parent: Some("minecraft:adventure/trim_with_any_armor_pattern"),
         requirements: &[&["armor_trimmed_minecraft:rib_armor_trim_smithing_template_smithing_trim"], &["armor_trimmed_minecraft:silence_armor_trim_smithing_template_smithing_trim"], &["armor_trimmed_minecraft:snout_armor_trim_smithing_template_smithing_trim"], &["armor_trimmed_minecraft:spire_armor_trim_smithing_template_smithing_trim"], &["armor_trimmed_minecraft:tide_armor_trim_smithing_template_smithing_trim"], &["armor_trimmed_minecraft:vex_armor_trim_smithing_template_smithing_trim"], &["armor_trimmed_minecraft:ward_armor_trim_smithing_template_smithing_trim"], &["armor_trimmed_minecraft:wayfinder_armor_trim_smithing_template_smithing_trim"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.trim_with_all_exclusive_armor_patterns.title",
+            description:
+                "advancements.adventure.trim_with_all_exclusive_armor_patterns.description",
+            icon: "minecraft:silence_armor_trim_smithing_template",
+            frame: AdvancementFrame::Challenge,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: Some(AdvancementRewardSpec::experience(150)),
     },
     AdvancementDefinition {
         id: "minecraft:adventure/two_birds_one_arrow",
         parent: Some("minecraft:adventure/ol_betsy"),
         requirements: &[&["two_birds"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.two_birds_one_arrow.title",
+            description: "advancements.adventure.two_birds_one_arrow.description",
+            icon: "minecraft:crossbow",
+            frame: AdvancementFrame::Challenge,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: Some(AdvancementRewardSpec::experience(65)),
     },
     AdvancementDefinition {
         id: "minecraft:adventure/under_lock_and_key",
         parent: Some("minecraft:adventure/minecraft_trials_edition"),
         requirements: &[&["under_lock_and_key"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.under_lock_and_key.title",
+            description: "advancements.adventure.under_lock_and_key.description",
+            icon: "minecraft:trial_key",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:adventure/very_very_frightening",
         parent: Some("minecraft:adventure/throw_trident"),
         requirements: &[&["struck_villager"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.very_very_frightening.title",
+            description: "advancements.adventure.very_very_frightening.description",
+            icon: "minecraft:trident",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:adventure/who_needs_rockets",
         parent: Some("minecraft:adventure/minecraft_trials_edition"),
         requirements: &[&["who_needs_rockets"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.who_needs_rockets.title",
+            description: "advancements.adventure.who_needs_rockets.description",
+            icon: "minecraft:wind_charge",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:adventure/whos_the_pillager_now",
         parent: Some("minecraft:adventure/ol_betsy"),
         requirements: &[&["kill_pillager"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.whos_the_pillager_now.title",
+            description: "advancements.adventure.whos_the_pillager_now.description",
+            icon: "minecraft:crossbow",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:end/elytra",
         parent: Some("minecraft:end/find_end_city"),
         requirements: &[&["elytra"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.end.elytra.title",
+            description: "advancements.end.elytra.description",
+            icon: "minecraft:elytra",
+            frame: AdvancementFrame::Goal,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:husbandry/allay_deliver_item_to_player",
         parent: Some("minecraft:husbandry/root"),
         requirements: &[&["allay_deliver_item_to_player"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.husbandry.allay_deliver_item_to_player.title",
+            description: "advancements.husbandry.allay_deliver_item_to_player.description",
+            icon: "minecraft:cookie",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: true,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:husbandry/breed_an_animal",
         parent: Some("minecraft:husbandry/root"),
         requirements: &[&["bred"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.husbandry.breed_an_animal.title",
+            description: "advancements.husbandry.breed_an_animal.description",
+            icon: "minecraft:wheat",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:husbandry/complete_catalogue",
         parent: Some("minecraft:husbandry/tame_an_animal"),
         requirements: &[&["minecraft:all_black"], &["minecraft:black"], &["minecraft:british_shorthair"], &["minecraft:calico"], &["minecraft:jellie"], &["minecraft:persian"], &["minecraft:ragdoll"], &["minecraft:red"], &["minecraft:siamese"], &["minecraft:tabby"], &["minecraft:white"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.husbandry.complete_catalogue.title",
+            description: "advancements.husbandry.complete_catalogue.description",
+            icon: "minecraft:cod",
+            frame: AdvancementFrame::Challenge,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: Some(AdvancementRewardSpec::experience(50)),
     },
     AdvancementDefinition {
         id: "minecraft:husbandry/fishy_business",
         parent: Some("minecraft:husbandry/root"),
         requirements: &[&["cod", "tropical_fish", "pufferfish", "salmon"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.husbandry.fishy_business.title",
+            description: "advancements.husbandry.fishy_business.description",
+            icon: "minecraft:fishing_rod",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:husbandry/leash_all_frog_variants",
         parent: Some("minecraft:husbandry/tadpole_in_a_bucket"),
         requirements: &[&["minecraft:temperate"], &["minecraft:warm"], &["minecraft:cold"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.husbandry.leash_all_frog_variants.title",
+            description: "advancements.husbandry.leash_all_frog_variants.description",
+            icon: "minecraft:lead",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:husbandry/make_a_sign_glow",
         parent: Some("minecraft:husbandry/root"),
         requirements: &[&["make_a_sign_glow"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.husbandry.make_a_sign_glow.title",
+            description: "advancements.husbandry.make_a_sign_glow.description",
+            icon: "minecraft:glow_ink_sac",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:husbandry/obtain_sniffer_egg",
         parent: Some("minecraft:husbandry/root"),
         requirements: &[&["obtain_sniffer_egg"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.husbandry.obtain_sniffer_egg.title",
+            description: "advancements.husbandry.obtain_sniffer_egg.description",
+            icon: "minecraft:sniffer_egg",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: true,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:husbandry/plant_seed",
         parent: Some("minecraft:husbandry/root"),
         requirements: &[&["wheat", "pumpkin_stem", "melon_stem", "beetroots", "nether_wart", "torchflower", "pitcher_pod"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.husbandry.plant_seed.title",
+            description: "advancements.husbandry.plant_seed.description",
+            icon: "minecraft:wheat",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:husbandry/remove_wolf_armor",
         parent: Some("minecraft:husbandry/tame_an_animal"),
         requirements: &[&["remove_wolf_armor"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.husbandry.remove_wolf_armor.title",
+            description: "advancements.husbandry.remove_wolf_armor.description",
+            icon: "minecraft:shears",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:husbandry/repair_wolf_armor",
         parent: Some("minecraft:husbandry/tame_an_animal"),
         requirements: &[&["repair_wolf_armor"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.husbandry.repair_wolf_armor.title",
+            description: "advancements.husbandry.repair_wolf_armor.description",
+            icon: "minecraft:wolf_armor",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:husbandry/ride_a_boat_with_a_goat",
         parent: Some("minecraft:husbandry/root"),
         requirements: &[&["ride_a_boat_with_a_goat"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.husbandry.ride_a_boat_with_a_goat.title",
+            description: "advancements.husbandry.ride_a_boat_with_a_goat.description",
+            icon: "minecraft:oak_boat",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:husbandry/tactical_fishing",
         parent: Some("minecraft:husbandry/fishy_business"),
         requirements: &[&["cod_bucket", "tropical_fish_bucket", "pufferfish_bucket", "salmon_bucket"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.husbandry.tactical_fishing.title",
+            description: "advancements.husbandry.tactical_fishing.description",
+            icon: "minecraft:pufferfish_bucket",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:husbandry/wax_off",
         parent: Some("minecraft:husbandry/wax_on"),
         requirements: &[&["wax_off"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.husbandry.wax_off.title",
+            description: "advancements.husbandry.wax_off.description",
+            icon: "minecraft:stone_axe",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:nether/brew_potion",
         parent: Some("minecraft:nether/obtain_blaze_rod"),
         requirements: &[&["potion"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.nether.brew_potion.title",
+            description: "advancements.nether.brew_potion.description",
+            icon: "minecraft:potion",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:nether/charge_respawn_anchor",
         parent: Some("minecraft:nether/obtain_crying_obsidian"),
         requirements: &[&["charge_respawn_anchor"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.nether.charge_respawn_anchor.title",
+            description: "advancements.nether.charge_respawn_anchor.description",
+            icon: "minecraft:respawn_anchor",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:nether/create_beacon",
         parent: Some("minecraft:nether/summon_wither"),
         requirements: &[&["beacon"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.nether.create_beacon.title",
+            description: "advancements.nether.create_beacon.description",
+            icon: "minecraft:beacon",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:nether/create_full_beacon",
         parent: Some("minecraft:nether/create_beacon"),
         requirements: &[&["beacon"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.nether.create_full_beacon.title",
+            description: "advancements.nether.create_full_beacon.description",
+            icon: "minecraft:beacon",
+            frame: AdvancementFrame::Goal,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:nether/explore_nether",
         parent: Some("minecraft:nether/ride_strider"),
         requirements: &[&["minecraft:nether_wastes"], &["minecraft:soul_sand_valley"], &["minecraft:crimson_forest"], &["minecraft:warped_forest"], &["minecraft:basalt_deltas"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.nether.explore_nether.title",
+            description: "advancements.nether.explore_nether.description",
+            icon: "minecraft:netherite_boots",
+            frame: AdvancementFrame::Challenge,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: Some(AdvancementRewardSpec::experience(500)),
     },
     AdvancementDefinition {
         id: "minecraft:nether/netherite_armor",
         parent: Some("minecraft:nether/obtain_ancient_debris"),
         requirements: &[&["netherite_armor"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.nether.netherite_armor.title",
+            description: "advancements.nether.netherite_armor.description",
+            icon: "minecraft:netherite_chestplate",
+            frame: AdvancementFrame::Challenge,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: Some(AdvancementRewardSpec::experience(100)),
     },
     AdvancementDefinition {
         id: "minecraft:adventure/arbalistic",
         parent: Some("minecraft:adventure/ol_betsy"),
         requirements: &[&["arbalistic"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.arbalistic.title",
+            description: "advancements.adventure.arbalistic.description",
+            icon: "minecraft:crossbow",
+            frame: AdvancementFrame::Challenge,
+            background: None,
+            show_toast: true,
+            hidden: true,
+        }),
+        rewards: Some(AdvancementRewardSpec::experience(85)),
     },
     AdvancementDefinition {
         id: "minecraft:adventure/blowback",
         parent: Some("minecraft:adventure/minecraft_trials_edition"),
         requirements: &[&["blowback"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.blowback.title",
+            description: "advancements.adventure.blowback.description",
+            icon: "minecraft:wind_charge",
+            frame: AdvancementFrame::Challenge,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: Some(AdvancementRewardSpec::experience(40)),
     },
     AdvancementDefinition {
         id: "minecraft:adventure/bullseye",
         parent: Some("minecraft:adventure/shoot_arrow"),
         requirements: &[&["bullseye"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.bullseye.title",
+            description: "advancements.adventure.bullseye.description",
+            icon: "minecraft:target",
+            frame: AdvancementFrame::Challenge,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: Some(AdvancementRewardSpec::experience(50)),
     },
     AdvancementDefinition {
         id: "minecraft:adventure/lighten_up",
         parent: Some("minecraft:adventure/minecraft_trials_edition"),
         requirements: &[&["lighten_up"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.lighten_up.title",
+            description: "advancements.adventure.lighten_up.description",
+            icon: "minecraft:copper_bulb",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:adventure/revaulting",
         parent: Some("minecraft:adventure/under_lock_and_key"),
         requirements: &[&["revaulting"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.revaulting.title",
+            description: "advancements.adventure.revaulting.description",
+            icon: "minecraft:ominous_trial_key",
+            frame: AdvancementFrame::Goal,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:adventure/spyglass_at_dragon",
         parent: Some("minecraft:adventure/spyglass_at_ghast"),
         requirements: &[&["spyglass_at_dragon"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.adventure.spyglass_at_dragon.title",
+            description: "advancements.adventure.spyglass_at_dragon.description",
+            icon: "minecraft:spyglass",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:husbandry/allay_deliver_cake_to_note_block",
         parent: Some("minecraft:husbandry/allay_deliver_item_to_player"),
         requirements: &[&["allay_deliver_cake_to_note_block"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.husbandry.allay_deliver_cake_to_note_block.title",
+            description: "advancements.husbandry.allay_deliver_cake_to_note_block.description",
+            icon: "minecraft:note_block",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: true,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:husbandry/axolotl_in_a_bucket",
         parent: Some("minecraft:husbandry/tactical_fishing"),
         requirements: &[&["axolotl_bucket"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.husbandry.axolotl_in_a_bucket.title",
+            description: "advancements.husbandry.axolotl_in_a_bucket.description",
+            icon: "minecraft:axolotl_bucket",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:husbandry/balanced_diet",
         parent: Some("minecraft:husbandry/plant_seed"),
         requirements: &[&["apple"], &["mushroom_stew"], &["bread"], &["porkchop"], &["cooked_porkchop"], &["golden_apple"], &["enchanted_golden_apple"], &["cod"], &["salmon"], &["tropical_fish"], &["pufferfish"], &["cooked_cod"], &["cooked_salmon"], &["cookie"], &["melon_slice"], &["beef"], &["cooked_beef"], &["chicken"], &["cooked_chicken"], &["rotten_flesh"], &["spider_eye"], &["carrot"], &["potato"], &["baked_potato"], &["poisonous_potato"], &["golden_carrot"], &["pumpkin_pie"], &["rabbit"], &["cooked_rabbit"], &["rabbit_stew"], &["mutton"], &["cooked_mutton"], &["chorus_fruit"], &["beetroot"], &["beetroot_soup"], &["dried_kelp"], &["suspicious_stew"], &["sweet_berries"], &["honey_bottle"], &["glow_berries"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.husbandry.balanced_diet.title",
+            description: "advancements.husbandry.balanced_diet.description",
+            icon: "minecraft:apple",
+            frame: AdvancementFrame::Challenge,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: Some(AdvancementRewardSpec::experience(100)),
     },
     AdvancementDefinition {
         id: "minecraft:husbandry/bred_all_animals",
         parent: Some("minecraft:husbandry/breed_an_animal"),
         requirements: &[&["minecraft:horse"], &["minecraft:donkey"], &["minecraft:mule"], &["minecraft:sheep"], &["minecraft:cow"], &["minecraft:mooshroom"], &["minecraft:pig"], &["minecraft:chicken"], &["minecraft:wolf"], &["minecraft:ocelot"], &["minecraft:rabbit"], &["minecraft:llama"], &["minecraft:cat"], &["minecraft:panda"], &["minecraft:fox"], &["minecraft:bee"], &["minecraft:hoglin"], &["minecraft:strider"], &["minecraft:goat"], &["minecraft:axolotl"], &["minecraft:camel"], &["minecraft:armadillo"], &["minecraft:turtle"], &["minecraft:frog"], &["minecraft:sniffer"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.husbandry.breed_all_animals.title",
+            description: "advancements.husbandry.breed_all_animals.description",
+            icon: "minecraft:golden_carrot",
+            frame: AdvancementFrame::Challenge,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: Some(AdvancementRewardSpec::experience(100)),
     },
     AdvancementDefinition {
         id: "minecraft:husbandry/feed_snifflet",
         parent: Some("minecraft:husbandry/obtain_sniffer_egg"),
         requirements: &[&["feed_snifflet"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.husbandry.feed_snifflet.title",
+            description: "advancements.husbandry.feed_snifflet.description",
+            icon: "minecraft:torchflower_seeds",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: true,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:husbandry/froglights",
         parent: Some("minecraft:husbandry/leash_all_frog_variants"),
         requirements: &[&["froglights"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.husbandry.froglights.title",
+            description: "advancements.husbandry.froglights.description",
+            icon: "minecraft:verdant_froglight",
+            frame: AdvancementFrame::Challenge,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:husbandry/kill_axolotl_target",
         parent: Some("minecraft:husbandry/axolotl_in_a_bucket"),
         requirements: &[&["kill_axolotl_target"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.husbandry.kill_axolotl_target.title",
+            description: "advancements.husbandry.kill_axolotl_target.description",
+            icon: "minecraft:tropical_fish_bucket",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:husbandry/obtain_netherite_hoe",
         parent: Some("minecraft:husbandry/plant_seed"),
         requirements: &[&["netherite_hoe"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.husbandry.netherite_hoe.title",
+            description: "advancements.husbandry.netherite_hoe.description",
+            icon: "minecraft:netherite_hoe",
+            frame: AdvancementFrame::Challenge,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: Some(AdvancementRewardSpec::experience(100)),
     },
     AdvancementDefinition {
         id: "minecraft:husbandry/plant_any_sniffer_seed",
         parent: Some("minecraft:husbandry/feed_snifflet"),
         requirements: &[&["torchflower", "pitcher_pod"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.husbandry.plant_any_sniffer_seed.title",
+            description: "advancements.husbandry.plant_any_sniffer_seed.description",
+            icon: "minecraft:pitcher_pod",
+            frame: AdvancementFrame::Task,
+            background: None,
+            show_toast: true,
+            hidden: true,
+        }),
+        rewards: None,
     },
     AdvancementDefinition {
         id: "minecraft:nether/all_potions",
         parent: Some("minecraft:nether/brew_potion"),
         requirements: &[&["all_effects"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.nether.all_potions.title",
+            description: "advancements.nether.all_potions.description",
+            icon: "minecraft:milk_bucket",
+            frame: AdvancementFrame::Challenge,
+            background: None,
+            show_toast: true,
+            hidden: false,
+        }),
+        rewards: Some(AdvancementRewardSpec::experience(100)),
     },
     AdvancementDefinition {
         id: "minecraft:nether/all_effects",
         parent: Some("minecraft:nether/all_potions"),
         requirements: &[&["all_effects"]],
+        display: Some(AdvancementDisplay {
+            title: "advancements.nether.all_effects.title",
+            description: "advancements.nether.all_effects.description",
+            icon: "minecraft:bucket",
+            frame: AdvancementFrame::Challenge,
+            background: None,
+            show_toast: true,
+            hidden: true,
+        }),
+        rewards: Some(AdvancementRewardSpec::experience(1000)),
     },
 ];
 
@@ -1630,7 +2959,30 @@ impl AdvancementTracker {
             .count();
         // `Advancement.performRewards`: the false->true completion edge is the
         // one moment the rewards execute, for command and event grants alike.
-        if !was_complete && self.criteria_complete(player, definition) {
+        if definition.pays_on_completion(was_complete, self.criteria_complete(player, definition)) {
+            live_grant_advancement_rewards(player, definition.id);
+        }
+        granted
+    }
+
+    /// Grant one criterion and pay the definition's rewards when that grant is
+    /// the false->true completion edge. `/advancement grant <target> only <id>
+    /// <criterion>` takes this path, and vanilla pays the same rewards there as
+    /// on a whole-definition grant; a criterion added to an already completed
+    /// definition changes progress without paying twice.
+    fn grant_criterion_completing(
+        &mut self,
+        player: &str,
+        id: &str,
+        criterion: &str,
+        time_ms: i64,
+    ) -> bool {
+        let Some(definition) = self.definition(id) else {
+            return false;
+        };
+        let was_complete = self.criteria_complete(player, definition);
+        let granted = self.grant_criterion(player, id, criterion, time_ms);
+        if definition.pays_on_completion(was_complete, self.criteria_complete(player, definition)) {
             live_grant_advancement_rewards(player, definition.id);
         }
         granted
@@ -1752,7 +3104,7 @@ fn execute_advancement_command(
                 ));
             }
             let changed = if grant {
-                tracker.grant_criterion(target, definition.id, criterion, now_ms)
+                tracker.grant_criterion_completing(target, definition.id, criterion, now_ms)
             } else {
                 tracker.revoke_criterion(target, definition.id, criterion)
             };
@@ -1812,7 +3164,12 @@ impl AdvancementDelta {
             if let Some(parent) = definition.parent {
                 write_str(&mut out, parent);
             }
-            out.push(0); // Optional display data is absent.
+            // Optional `DisplayInfo`; the built-in tree always carries one, so
+            // the screen, its toasts and the tree layout get real data.
+            out.push(u8::from(definition.display.is_some()));
+            if let Some(display) = definition.display {
+                display.write_network(&mut out);
+            }
             write_varint(&mut out, definition.requirements.len() as i64);
             for group in definition.requirements {
                 write_varint(&mut out, group.len() as i64);
@@ -6186,34 +7543,6 @@ fn world_griefing_enabled() -> bool {
     gamerule_live_value("mobGriefing") != 0
 }
 
-/// Vanilla 1.21.1 `rewards.experience` payouts for every catalogue
-/// advancement that grants experience points (sorted by advancement id).
-const VANILLA_ADVANCEMENT_EXPERIENCE: &[(&str, i32)] = &[
-    ("minecraft:adventure/adventuring_time", 500),
-    ("minecraft:adventure/arbalistic", 85),
-    ("minecraft:adventure/blowback", 40),
-    ("minecraft:adventure/bullseye", 50),
-    ("minecraft:adventure/hero_of_the_village", 100),
-    ("minecraft:adventure/kill_all_mobs", 100),
-    ("minecraft:adventure/overoverkill", 50),
-    ("minecraft:adventure/sniper_duel", 50),
-    ("minecraft:adventure/trim_with_all_exclusive_armor_patterns", 150),
-    ("minecraft:adventure/two_birds_one_arrow", 65),
-    ("minecraft:end/levitate", 50),
-    ("minecraft:husbandry/balanced_diet", 100),
-    ("minecraft:husbandry/bred_all_animals", 100),
-    ("minecraft:husbandry/complete_catalogue", 50),
-    ("minecraft:husbandry/obtain_netherite_hoe", 100),
-    ("minecraft:husbandry/whole_pack", 50),
-    ("minecraft:nether/all_effects", 1000),
-    ("minecraft:nether/all_potions", 100),
-    ("minecraft:nether/explore_nether", 500),
-    ("minecraft:nether/fast_travel", 100),
-    ("minecraft:nether/netherite_armor", 100),
-    ("minecraft:nether/return_to_sender", 50),
-    ("minecraft:nether/uneasy_alliance", 100),
-];
-
 /// Every criterion `trigger` type 1.21.1 registers in
 /// `BuiltInRegistries.TRIGGER_TYPES` (56 entries, `minecraft:`-prefixed and
 /// sorted). Taken from the 1.21.1 client jar's `CriterionTriggers` static
@@ -6296,11 +7625,12 @@ fn advancement_trigger_supported(trigger: &str) -> bool {
 
 // ---- Advancement rewards ----
 
-/// The `rewards` object of a vanilla advancement JSON, distilled to the fields
-/// the server can execute: experience points, recipe ids to unlock, loot
-/// tables to roll into drops, and an optional function to run as the player.
-/// Kept `const`-friendly so `AdvancementDefinition` can carry it inline.
-#[derive(Clone, Copy, Debug)]
+/// The `rewards` object of an advancement JSON, typed for execution:
+/// experience points, recipe ids to unlock in the player's book, loot tables to
+/// roll into drops at the player, and an optional function to run with the
+/// player as the command source. `const`-constructible so a definition can
+/// carry it inline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AdvancementRewardSpec {
     experience: i32,
     recipes: &'static [&'static str],
@@ -6309,6 +7639,20 @@ struct AdvancementRewardSpec {
 }
 
 impl AdvancementRewardSpec {
+    /// A `{"experience": <points>}` rewards block — the only kind vanilla's
+    /// built-in tree uses.
+    const fn experience(points: i32) -> Self {
+        Self {
+            experience: points,
+            recipes: &[],
+            loot: &[],
+            function: None,
+        }
+    }
+
+    /// The owned payout `apply_advancement_rewards` executes. Every kind
+    /// survives the conversion, so a rewards block that unlocks recipes, rolls
+    /// loot tables or runs a function pays out exactly as written.
     fn to_rewards(self) -> AdvancementRewards {
         AdvancementRewards {
             experience: self.experience,
@@ -6326,19 +7670,13 @@ impl AdvancementRewardSpec {
 /// 23 catalogue entries, and the 16 `story/*` milestones pay nothing at all:
 /// no story JSON carries a `rewards` block, so completing one grants no XP and
 /// unlocks no recipes. Recipe, loot-table and function rewards stay
-/// representable for datapack advancements, but the built-in tree never uses
-/// them.
+/// representable for datapack advancements, and an id this table does not
+/// define resolves to no rewards instead of inheriting a built-in payout.
 fn advancement_reward_spec(id: &str) -> Option<AdvancementRewardSpec> {
-    let experience = VANILLA_ADVANCEMENT_EXPERIENCE
+    CORE_ADVANCEMENTS
         .iter()
-        .find(|(advancement, _)| *advancement == id)
-        .map(|(_, xp)| *xp)?;
-    Some(AdvancementRewardSpec {
-        experience,
-        recipes: &[],
-        loot: &[],
-        function: None,
-    })
+        .find(|definition| definition.id == id)
+        .and_then(|definition| definition.rewards)
 }
 
 #[cfg(test)]
@@ -7353,6 +8691,8 @@ mod world_mechanisms_tests {
             id: "example:both",
             parent: None,
             requirements: &[&["a", "b"], &["c", "d"]],
+            display: None,
+            rewards: None,
         }];
         let mut tracker = AdvancementTracker {
             definitions: MULTI_GROUP,
@@ -7493,6 +8833,45 @@ mod world_mechanisms_tests {
 
     fn read_packet_double(packet: &mut &[u8]) -> f64 {
         f64::from_be_bytes(take_packet_bytes(packet, 8).try_into().unwrap())
+    }
+
+    fn read_packet_f32(packet: &mut &[u8]) -> f32 {
+        f32::from_be_bytes(take_packet_bytes(packet, 4).try_into().unwrap())
+    }
+
+    fn read_packet_i32(packet: &mut &[u8]) -> i32 {
+        i32::from_be_bytes(take_packet_bytes(packet, 4).try_into().unwrap())
+    }
+
+    /// The anonymous network NBT of a `{"translate": "<key>"}` component.
+    fn read_packet_translate(packet: &mut &[u8]) -> String {
+        assert_eq!(take_packet_bytes(packet, 1), &[10]); // TAG_Compound.
+        assert_eq!(take_packet_bytes(packet, 1), &[8]); // TAG_String.
+        let name_len = u16::from_be_bytes(take_packet_bytes(packet, 2).try_into().unwrap()) as usize;
+        assert_eq!(take_packet_bytes(packet, name_len), b"translate");
+        let value_len = u16::from_be_bytes(take_packet_bytes(packet, 2).try_into().unwrap()) as usize;
+        let key = std::str::from_utf8(take_packet_bytes(packet, value_len)).unwrap();
+        assert_eq!(take_packet_bytes(packet, 1), &[0]); // TAG_End.
+        key.to_owned()
+    }
+
+    /// One `update_advancements` `DisplayInfo` block, checked field by field
+    /// against the typed display that produced it.
+    fn assert_packet_advancement_display(packet: &mut &[u8], display: &AdvancementDisplay) {
+        assert_eq!(read_packet_translate(packet), display.title);
+        assert_eq!(read_packet_translate(packet), display.description);
+        assert_eq!(take_packet_bytes(packet, 1), &[1]); // Icon stack count.
+        let icon = i32::try_from(read_varint(packet).unwrap()).unwrap();
+        assert_eq!(item_id(display.icon), Some(icon), "{} icon", display.title);
+        assert_eq!(read_varint(packet), Some(0)); // No added components.
+        assert_eq!(read_varint(packet), Some(0)); // No removed components.
+        assert_eq!(read_varint(packet), Some(display.frame.wire_id()));
+        assert_eq!(read_packet_i32(packet), display.flags());
+        if let Some(background) = display.background {
+            assert_eq!(read_packet_string(packet), background);
+        }
+        assert_eq!(read_packet_f32(packet), 0.0);
+        assert_eq!(read_packet_f32(packet), 0.0);
     }
 
     fn read_packet_lerp(packet: &mut &[u8]) -> (f64, f64, i64) {
@@ -7734,8 +9113,13 @@ mod world_mechanisms_tests {
             if let Some(parent) = definition.parent {
                 assert_eq!(read_packet_string(&mut packet), parent);
             }
-            assert_eq!(packet[0], 0);
-            packet = &packet[1..];
+            match definition.display {
+                Some(display) => {
+                    assert!(read_packet_bool(&mut packet), "{} display", definition.id);
+                    assert_packet_advancement_display(&mut packet, &display);
+                }
+                None => assert!(!read_packet_bool(&mut packet), "{} display", definition.id),
+            }
             assert_eq!(
                 read_varint(&mut packet),
                 Some(definition.requirements.len() as i64)
@@ -7858,6 +9242,8 @@ mod world_mechanisms_tests {
             id: "test:root",
             parent: None,
             requirements: &[&["a", "b"], &["b", "c"]],
+            display: None,
+            rewards: None,
         }];
         let mut tracker = AdvancementTracker {
             definitions: DEFINITIONS,
@@ -7892,6 +9278,301 @@ mod world_mechanisms_tests {
                 .concat()
             ),
         );
+    }
+
+    #[test]
+    fn advancements_display_blocks_match_the_vanilla_tree() {
+        let display = |id: &str| {
+            CORE_ADVANCEMENTS
+                .iter()
+                .find(|definition| definition.id == id)
+                .and_then(|definition| definition.display)
+                .unwrap_or_else(|| panic!("{id} display"))
+        };
+        let ids_with = |predicate: fn(&AdvancementDisplay) -> bool| {
+            let mut ids: Vec<&str> = CORE_ADVANCEMENTS
+                .iter()
+                .filter(|definition| {
+                    definition
+                        .display
+                        .is_some_and(|display| predicate(&display))
+                })
+                .map(|definition| definition.id)
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+
+        // Every catalogue advancement ships a display: without one the
+        // advancements screen, the toast popup and the tree layout have nothing
+        // to render.
+        assert!(CORE_ADVANCEMENTS
+            .iter()
+            .all(|definition| definition.display.is_some()));
+
+        // Title and description are the vanilla translate keys. Three entries
+        // drift from `advancements.<tab>.<name>`, so the keys are pinned rather
+        // than derived from the id.
+        for definition in CORE_ADVANCEMENTS {
+            let display = display(definition.id);
+            let path = definition.id.trim_start_matches("minecraft:");
+            let base = match path {
+                "adventure/read_power_of_chiseled_bookshelf" => {
+                    "adventure.read_power_from_chiseled_bookshelf".to_owned()
+                }
+                "husbandry/bred_all_animals" => "husbandry.breed_all_animals".to_owned(),
+                "husbandry/obtain_netherite_hoe" => "husbandry.netherite_hoe".to_owned(),
+                other => other.replace('/', "."),
+            };
+            assert_eq!(
+                display.title,
+                format!("advancements.{base}.title"),
+                "{}",
+                definition.id
+            );
+            assert_eq!(
+                display.description,
+                format!("advancements.{base}.description"),
+                "{}",
+                definition.id
+            );
+            assert!(
+                item_id(display.icon).is_some(),
+                "{} icon {}",
+                definition.id,
+                display.icon
+            );
+        }
+
+        // 1.21.1 ships 88 tasks, 25 challenges and 9 goals.
+        let frame_count = |frame: AdvancementFrame| {
+            CORE_ADVANCEMENTS
+                .iter()
+                .filter(|definition| {
+                    definition
+                        .display
+                        .is_some_and(|display| display.frame == frame)
+                })
+                .count()
+        };
+        assert_eq!(
+            (
+                frame_count(AdvancementFrame::Task),
+                frame_count(AdvancementFrame::Challenge),
+                frame_count(AdvancementFrame::Goal),
+            ),
+            (88, 25, 9)
+        );
+
+        // Only the five tab roots carry a background texture and suppress the
+        // toast.
+        let mut backgrounds: Vec<(&str, &str)> = CORE_ADVANCEMENTS
+            .iter()
+            .filter_map(|definition| {
+                definition.display.and_then(|display| {
+                    display
+                        .background
+                        .map(|background| (definition.id, background))
+                })
+            })
+            .collect();
+        backgrounds.sort_unstable();
+        assert_eq!(
+            backgrounds,
+            [
+                (
+                    "minecraft:adventure/root",
+                    "minecraft:textures/gui/advancements/backgrounds/adventure.png"
+                ),
+                (
+                    "minecraft:end/root",
+                    "minecraft:textures/gui/advancements/backgrounds/end.png"
+                ),
+                (
+                    "minecraft:husbandry/root",
+                    "minecraft:textures/gui/advancements/backgrounds/husbandry.png"
+                ),
+                (
+                    "minecraft:nether/root",
+                    "minecraft:textures/gui/advancements/backgrounds/nether.png"
+                ),
+                (
+                    "minecraft:story/root",
+                    "minecraft:textures/gui/advancements/backgrounds/stone.png"
+                ),
+            ]
+        );
+        assert_eq!(
+            ids_with(|display| !display.show_toast),
+            [
+                "minecraft:adventure/root",
+                "minecraft:end/root",
+                "minecraft:husbandry/root",
+                "minecraft:nether/root",
+                "minecraft:story/root",
+            ]
+        );
+        assert_eq!(
+            ids_with(|display| display.hidden),
+            [
+                "minecraft:adventure/arbalistic",
+                "minecraft:adventure/hero_of_the_village",
+                "minecraft:adventure/voluntary_exile",
+                "minecraft:husbandry/allay_deliver_cake_to_note_block",
+                "minecraft:husbandry/allay_deliver_item_to_player",
+                "minecraft:husbandry/feed_snifflet",
+                "minecraft:husbandry/obtain_sniffer_egg",
+                "minecraft:husbandry/plant_any_sniffer_seed",
+                "minecraft:nether/all_effects",
+            ]
+        );
+
+        // Spot checks against the 1.21.1 data files, plus the three flag bits a
+        // client decodes (`DisplayInfo.getFlags`).
+        let root = display("minecraft:story/root");
+        assert_eq!(root.icon, "minecraft:grass_block");
+        assert_eq!(root.frame, AdvancementFrame::Task);
+        assert_eq!(root.flags(), 0x01, "background only");
+        let all_effects = display("minecraft:nether/all_effects");
+        assert_eq!(all_effects.frame, AdvancementFrame::Challenge);
+        assert_eq!(all_effects.icon, "minecraft:bucket");
+        assert_eq!(all_effects.flags(), 0x06, "toast and hidden");
+        assert_eq!(
+            display("minecraft:story/mine_stone").icon,
+            "minecraft:wooden_pickaxe"
+        );
+        assert_eq!(
+            display("minecraft:adventure/bullseye").frame,
+            AdvancementFrame::Challenge
+        );
+        assert_eq!(
+            display("minecraft:husbandry/obtain_netherite_hoe").title,
+            "advancements.husbandry.netherite_hoe.title"
+        );
+        assert_eq!(
+            display("minecraft:husbandry/obtain_netherite_hoe").description,
+            "advancements.husbandry.netherite_hoe.description"
+        );
+        assert_eq!(
+            display("minecraft:adventure/read_power_of_chiseled_bookshelf").title,
+            "advancements.adventure.read_power_from_chiseled_bookshelf.title"
+        );
+    }
+
+    #[test]
+    fn advancement_display_icon_matches_the_item_stack_stream_codec() {
+        assert_eq!(item_id("stone"), Some(1), "registry id this test pins");
+        let mut icon = Vec::new();
+        write_display_icon(&mut icon, "minecraft:stone");
+        assert_eq!(
+            icon,
+            [1, 1, 0, 0],
+            "count, registry id, then the empty data-component patch"
+        );
+        let mut unknown = Vec::new();
+        write_display_icon(&mut unknown, "test:not_an_item");
+        assert_eq!(unknown, [0], "an unknown icon degrades to an empty stack");
+    }
+
+    #[test]
+    fn advancements_pay_typed_rewards_once_per_completion_edge() {
+        // The typed block carries all four payout kinds, and the owned payout
+        // the live apply path executes keeps every one of them.
+        const EVERY_KIND: AdvancementRewardSpec = AdvancementRewardSpec {
+            experience: 40,
+            recipes: &["minecraft:acacia_boat"],
+            loot: &["minecraft:gameplay/fishing"],
+            function: Some("test:on_complete"),
+        };
+        assert_eq!(
+            EVERY_KIND.to_rewards(),
+            AdvancementRewards {
+                experience: 40,
+                recipes: vec!["minecraft:acacia_boat".to_owned()],
+                loot: vec!["minecraft:gameplay/fishing".to_owned()],
+                function: Some("test:on_complete".to_owned()),
+            }
+        );
+        // An id the built-in table does not define inherits no built-in payout:
+        // a datapack advancement pays only what its own definition declares.
+        assert!(advancement_reward_spec("test:on_complete").is_none());
+
+        // Two alternative criteria in one requirement group: the first grant
+        // completes the advancement and takes the edge, and the second adds a
+        // criterion to an already completed definition.
+        const REWARDED: &[AdvancementDefinition] = &[AdvancementDefinition {
+            id: "test:rewarded",
+            parent: None,
+            requirements: &[&["first", "second"]],
+            display: None,
+            rewards: Some(EVERY_KIND),
+        }];
+        let player = "RewardEdge";
+        let mut tracker = AdvancementTracker {
+            definitions: REWARDED,
+            ..AdvancementTracker::default()
+        };
+        let rewarded = tracker.definition("test:rewarded").unwrap();
+        assert!(!tracker.criteria_complete(player, rewarded));
+        assert!(tracker.grant_criterion_completing(player, "test:rewarded", "first", 1));
+        assert!(tracker.criteria_complete(player, rewarded));
+        assert!(
+            rewarded.pays_on_completion(false, true),
+            "first completion pays"
+        );
+        assert!(tracker.grant_criterion_completing(player, "test:rewarded", "second", 2));
+        assert!(
+            !rewarded.pays_on_completion(true, tracker.criteria_complete(player, rewarded)),
+            "an already completed definition pays once"
+        );
+        // The group is an OR, so dropping back out of completion takes both
+        // criteria; the next completion takes a fresh edge.
+        assert!(tracker.revoke_criterion(player, "test:rewarded", "first"));
+        assert!(tracker.revoke_criterion(player, "test:rewarded", "second"));
+        assert!(!tracker.criteria_complete(player, rewarded));
+        assert!(tracker.grant_criterion_completing(player, "test:rewarded", "first", 3));
+        assert!(rewarded.pays_on_completion(false, tracker.criteria_complete(player, rewarded)));
+
+        // The edge rule over the whole catalogue: only the 23 rewarded
+        // definitions pay, and none of them pays on a regrant.
+        let rewarded_ids: Vec<&str> = CORE_ADVANCEMENTS
+            .iter()
+            .filter(|definition| definition.rewards.is_some())
+            .map(|definition| definition.id)
+            .collect();
+        assert_eq!(rewarded_ids.len(), 23, "vanilla rewards blocks");
+        for definition in CORE_ADVANCEMENTS {
+            assert_eq!(
+                definition.pays_on_completion(false, true),
+                definition.rewards.is_some(),
+                "{}",
+                definition.id
+            );
+            assert!(
+                !definition.pays_on_completion(true, true),
+                "{} regrant",
+                definition.id
+            );
+            assert!(
+                !definition.pays_on_completion(false, false),
+                "{} incomplete",
+                definition.id
+            );
+        }
+
+        // The whole-definition grant path takes the same edge once, and the
+        // definition carries the typed rewards block the payout resolves.
+        let id = "minecraft:husbandry/balanced_diet";
+        let mut tracker = AdvancementTracker::default();
+        let definition = tracker.definition(id).unwrap();
+        assert!(
+            !definition.pays_on_completion(false, tracker.criteria_complete(player, definition))
+        );
+        assert!(tracker.grant_only(player, id, 0) > 0);
+        assert!(definition.pays_on_completion(false, tracker.criteria_complete(player, definition)));
+        assert_eq!(advancement_reward_spec(id), definition.rewards);
+        assert_eq!(tracker.grant_only(player, id, 0), 0, "no second edge");
+        assert!(!definition.pays_on_completion(true, tracker.criteria_complete(player, definition)));
     }
 
     fn objective(name: &str, criteria: ScoreboardCriteria) -> ScoreboardObjective {
@@ -9755,11 +11436,53 @@ mod p2_parity_world_tests {
 
     #[test]
     fn p2_parity_advancement_rewards_match_vanilla_and_fire_once() {
-        // Vanilla 1.21.1 payouts are experience-only: every advancement that
-        // carries a `rewards` block pays XP and nothing else.
-        for (id, xp) in VANILLA_ADVANCEMENT_EXPERIENCE {
-            let spec = advancement_reward_spec(id).unwrap_or_else(|| panic!("{id} reward"));
-            assert_eq!(spec.experience, *xp, "{id} experience");
+        // Vanilla 1.21.1 ships 23 `rewards` blocks and every one of them pays
+        // experience only. The list pins the catalogue so an accidental edit to
+        // the definition table fails here instead of changing live payouts.
+        const EXPECTED: &[(&str, i32)] = &[
+            ("minecraft:adventure/adventuring_time", 500),
+            ("minecraft:adventure/arbalistic", 85),
+            ("minecraft:adventure/blowback", 40),
+            ("minecraft:adventure/bullseye", 50),
+            ("minecraft:adventure/hero_of_the_village", 100),
+            ("minecraft:adventure/kill_all_mobs", 100),
+            ("minecraft:adventure/overoverkill", 50),
+            ("minecraft:adventure/sniper_duel", 50),
+            ("minecraft:adventure/trim_with_all_exclusive_armor_patterns", 150),
+            ("minecraft:adventure/two_birds_one_arrow", 65),
+            ("minecraft:end/levitate", 50),
+            ("minecraft:husbandry/balanced_diet", 100),
+            ("minecraft:husbandry/bred_all_animals", 100),
+            ("minecraft:husbandry/complete_catalogue", 50),
+            ("minecraft:husbandry/obtain_netherite_hoe", 100),
+            ("minecraft:husbandry/whole_pack", 50),
+            ("minecraft:nether/all_effects", 1000),
+            ("minecraft:nether/all_potions", 100),
+            ("minecraft:nether/explore_nether", 500),
+            ("minecraft:nether/fast_travel", 100),
+            ("minecraft:nether/netherite_armor", 100),
+            ("minecraft:nether/return_to_sender", 50),
+            ("minecraft:nether/uneasy_alliance", 100),
+        ];
+        let paid: Vec<(&str, i32)> = CORE_ADVANCEMENTS
+            .iter()
+            .filter_map(|definition| {
+                definition
+                    .rewards
+                    .map(|rewards| (definition.id, rewards.experience))
+            })
+            .collect();
+        assert_eq!(paid.len(), EXPECTED.len(), "vanilla rewards blocks");
+        let mut expected = EXPECTED.to_vec();
+        expected.sort_unstable();
+        let mut paid_sorted = paid;
+        paid_sorted.sort_unstable();
+        assert_eq!(paid_sorted, expected, "vanilla rewards payouts");
+        for (id, spec) in CORE_ADVANCEMENTS
+            .iter()
+            .filter_map(|definition| definition.rewards.map(|rewards| (definition.id, rewards)))
+        {
+            assert_eq!(advancement_reward_spec(id), Some(spec), "{id} reward");
             assert!(spec.recipes.is_empty(), "{id} unlocks no recipes in vanilla");
             assert!(spec.loot.is_empty(), "{id} rolls no loot in vanilla");
             assert!(spec.function.is_none(), "{id} runs no function in vanilla");
