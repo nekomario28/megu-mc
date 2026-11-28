@@ -1840,14 +1840,45 @@ fn rs_notify_block_update(world: &mut impl RedstoneUpdates, changed: RsPos) {
     }
 }
 
+/// Vanilla `PistonBaseBlock.getNeighborSignal` (`dsv.a(ddm, jd, ji)` in the
+/// 1.21.1 server jar, sha1 a8ae1f986e20cc91442b6b2b64d62bcd065618d7 — not the
+/// sha1 this file's header pins) polls three cell sets and stops at the first
+/// hit:
+///
+/// 1. the piston's six neighbours except the cell it faces;
+/// 2. the piston's own cell, read toward DOWN;
+/// 3. the five neighbours of the phantom cell above the piston — that cell is
+///    skipped in its own scan, so a source two cells up still reaches the
+///    piston while the piston cell is left to pass 2.
+///
+/// Each read is `SignalGetter.hasSignal` = `getSignal(...) > 0`, and
+/// `getSignal` is the cell's own weak signal plus, when the cell conducts, the
+/// strongest `getDirectSignal` of its six neighbours: [`rs_signal_from`] with
+/// dust switched on. Vanilla passes the direction pointing from the receiver to
+/// the polled cell, which is the opposite of this file's `toward`.
+///
+/// Pass 2 cannot fire: it reads the piston's own block state, vanilla registers
+/// `piston`/`sticky_piston` with `isRedstoneConductor = never`
+/// (`crate::block_registry::BReg::is_redstone_conductor`, pinned across all
+/// 26,684 states of the jar), and `PistonBaseBlock` overrides neither
+/// `getSignal` nor `getDirectSignal`. The registration is load-bearing rather
+/// than incidental — a conducting piston would make pass 2 relay every
+/// neighbour of the piston and so undo the facing exclusion from pass 1. The
+/// pass stays because parity is with the bytecode, not with the behaviour
+/// reachable today.
 fn is_piston_powered(world: &impl RedstoneWorld, pos: RsPos, facing: RsDir) -> bool {
-    RsDir::ALL.into_iter().any(|dir| {
+    if RsDir::ALL.into_iter().any(|dir| {
         dir != facing && rs_signal_from(world, pos.relative(dir), dir.opposite(), true) != 0
-    }) || rs_signal_from(world, pos, RsDir::Up, true) != 0
-        || RsDir::ALL.into_iter().any(|dir| {
-            dir != RsDir::Down
-                && rs_signal_from(world, pos.above().relative(dir), dir.opposite(), true) != 0
-        })
+    }) {
+        return true;
+    }
+    if rs_signal_from(world, pos, RsDir::Up, true) != 0 {
+        return true;
+    }
+    RsDir::ALL.into_iter().any(|dir| {
+        dir != RsDir::Down
+            && rs_signal_from(world, pos.above().relative(dir), dir.opposite(), true) != 0
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -3358,6 +3389,43 @@ mod redstone_tests {
         grid.set_block(qc, RsBlock::RedstoneBlock);
         assert_eq!(rs_neighbor_signal(&grid, ORIGIN, true), 0);
         assert!(is_piston_powered(&grid, ORIGIN, RsDir::East));
+
+        // The quasi-connectivity pass reads exactly the five neighbours of the
+        // phantom cell above the piston. The phantom cell itself is skipped, so
+        // it only counts when the piston reads it as an ordinary neighbour.
+        let phantom = ORIGIN.above();
+        for cell in [
+            phantom.relative(RsDir::North),
+            phantom.relative(RsDir::South),
+            phantom.relative(RsDir::East),
+            phantom.relative(RsDir::West),
+            phantom.above(),
+        ] {
+            grid.set_block(cell, RsBlock::RedstoneBlock);
+            assert!(is_piston_powered(&grid, ORIGIN, RsDir::East), "{cell:?}");
+            grid.set_block(cell, RsBlock::Air);
+        }
+        grid.set_block(phantom, RsBlock::RedstoneBlock);
+        assert!(is_piston_powered(&grid, ORIGIN, RsDir::East));
+        assert!(!is_piston_powered(&grid, ORIGIN, RsDir::Up));
+        grid.set_block(phantom, RsBlock::Air);
+
+        // Pass 2 reads the piston's own cell. A piston never conducts, so that
+        // read stays 0 and the facing exclusion from pass 1 survives: a
+        // conducting piston cell would relay the source in the facing cell.
+        grid.set_block(
+            ORIGIN,
+            RsBlock::Piston {
+                sticky: false,
+                facing: RsDir::East,
+                extended: false,
+            },
+        );
+        grid.set_block(front, RsBlock::RedstoneBlock);
+        assert_eq!(rs_signal_from(&grid, ORIGIN, RsDir::Up, true), 0);
+        assert!(!is_piston_powered(&grid, ORIGIN, RsDir::East));
+        grid.set_block(front, RsBlock::Air);
+        grid.set_block(ORIGIN, RsBlock::Air);
 
         grid.set_block(ORIGIN, RsBlock::Lamp { lit: false });
         assert_eq!(grid.redstone_block(ORIGIN), RsBlock::Lamp { lit: false });
@@ -5107,6 +5175,34 @@ mod redstone_tests {
             "quasi-connected power must extend the piston"
         );
         assert_eq!(world.state_at(head.relative(RsDir::East)), registered(reg, "stone", &[]));
+
+        // The same pass reads the phantom cell's UP neighbour, two cells above
+        // the piston: vanilla walks `pos.above().relative(dir)` for every
+        // direction except DOWN.
+        let mut world = MemoryWorld::new(reg);
+        let mut torches = BTreeMap::new();
+        let piston = RsPos(0, 0, 0);
+        let head = piston.relative(RsDir::East);
+        let two_above = piston.above().above();
+        world.states.insert(
+            piston,
+            registered(reg, "piston", &[("facing", "east"), ("extended", "false")]),
+        );
+        world.states.insert(head, registered(reg, "stone", &[]));
+        world.apply_redstone_change(two_above, registered(reg, "redstone_block", &[]), None);
+        world.drain_updates(&mut torches);
+        world.apply_redstone_change(
+            piston.relative(RsDir::South),
+            registered(reg, "stone", &[]),
+            None,
+        );
+        world.drain_updates(&mut torches);
+        world.advance(1, &mut torches);
+        assert_eq!(
+            reg.get_prop(world.state_at(piston), "extended").as_deref(),
+            Some("true"),
+            "a source two cells above must reach the piston through quasi-connectivity"
+        );
     }
 
     #[test]
