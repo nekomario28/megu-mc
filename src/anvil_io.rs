@@ -10143,7 +10143,7 @@ mod anvil_persistence_followup_tests {
                     crate::nbt::NbtString::text("Heightmaps"),
                     anvil_obj(&[(
                         "WORLD_SURFACE",
-                        AnvilNbt::LongArray(vec![0xFFFF_FFFF_FFFF_FFFF; 37]),
+                        AnvilNbt::LongArray(vec![-1; 37]),
                     )]),
                 )]
                 .into_iter()
