@@ -20,6 +20,12 @@
 //!   `SoulSandBlock`/`MagmaBlock` on the block-tick lane. `soul_sand` →
 //!   `bubble_column[drag=false]`, `magma_block` → `bubble_column[drag=true]`, upward
 //!   through full water sources, back to `water` when the base is neither.
+//!
+//! A fourth block-shaped answer is [`Reader::can_pass_through_wall`] — vanilla's
+//! `canPassThroughWall`. It is not a block *identity* but a question about the two cells'
+//! shapes: whether the fluid may cross one face at all. Vanilla asks it in exactly two places,
+//! the horizontal count in `getNewLiquid` and the DOWN test in `isWaterHole`, and so does this
+//! machine.
 use megu_core::coords::CoordMap;
 use megu_core::ext_gate::ExtGate;
 use megu_core::id::ResourceLocation;
@@ -195,6 +201,27 @@ impl LiquidCell {
     }
 }
 
+/// `FlowingFluid.canHoldFluid` in the [`LiquidCell`] vocabulary: the second arm of
+/// `isWaterHole`, for a cell that does not hold a source of the fluid next to it.
+///
+/// Vanilla enters a `SimpleWaterloggedBlock` through its first branch, refuses `DoorBlock`,
+/// `#minecraft:signs`, `ladder`, `sugar_cane`, `bubble_column`, `nether_portal`, `end_portal`,
+/// `end_gateway` and `structure_void` by name, and otherwise answers `!state.blocksMotion()`.
+/// No name is in this vocabulary, so the reader's own mapping owns them: [`Cell::Air`] and
+/// [`Cell::Passable`] are the blocks outside that list which do not block motion, and
+/// [`Cell::Solid`] carries everything else — the full cube **and** every refused family. A sign
+/// has almost no shape, a sugar cane and a bubble column none at all, and scaffolding or a wool
+/// carpet little enough that a fluid looks like it could take the cell; vanilla still says no, so
+/// they are `Solid` here and a refused cell is not a hole.
+///
+/// A fluid cell is not that: a `LiquidBlock` blocks no motion and is in none of those families,
+/// so vanilla's own reading lets it hold fluid — which is what makes a flowing cell of another
+/// kind a water hole.
+#[inline]
+fn can_hold_fluid(cell: LiquidCell) -> bool {
+    !matches!(cell, LiquidCell::Solid)
+}
+
 /// Block produced when lava meets water, and by the one contact rule that needs a
 /// block identity. This stays separate from [`Cell`] because fluid writes and block
 /// replacement have different ownership in the live world.
@@ -266,6 +293,25 @@ pub(crate) trait Reader {
     fn contact(&mut self, pos: Pos) -> Result<Contact, Self::Error> {
         let _ = pos;
         Ok(Contact::Other)
+    }
+
+    /// `FlowingFluid.canPassThroughWall(direction, level, pos, state, pos.relative(direction),
+    /// spreadState)`: whether this fluid may cross the face between `pos` and its neighbour
+    /// `direction` away.
+    ///
+    /// Vanilla passes both block *states* because the answer is geometric — the shapes are
+    /// intersected, so a face one of them closes is a wall — and a [`Cell`] carries no shape. A
+    /// reader whose world can answer the two states closes its own faces here; everything else
+    /// keeps the base class' answer, which is `true` for both vanilla fluids (`WaterFluid` and
+    /// `LavaFluid` inherit it and override nothing).
+    ///
+    /// The two call sites are the horizontal count in [`Context::new_liquid`] and the DOWN test
+    /// in [`Context::hole`]. `canSpreadTo` — [`Context::can_pass`] — is the sibling gate on the
+    /// same face: it asks whether a *cell* may take the fluid, where this asks whether the face
+    /// between the two cells is closed at all.
+    fn can_pass_through_wall(&mut self, pos: Pos, direction: Pos) -> Result<bool, Self::Error> {
+        let _ = (pos, direction);
+        Ok(true)
     }
 
     /// The cell at `pos` in the extended vocabulary, i.e. [`Cell`] plus a modded
@@ -425,9 +471,23 @@ impl<W: Reader> Context<'_, '_, W> {
         let cell = self.get(p)?;
         Ok(!matches!(cell, LiquidCell::Solid) && !self.same(cell).is_some_and(is_source_level))
     }
+    /// `FlowingFluid.canPassThroughWall` for the face from `p` towards `direction`.
+    ///
+    /// The two block states are the world's, so this reads the world and never the overlay: no
+    /// write this machine plans can change a block shape. `canSpreadTo` — [`Context::can_pass`]
+    /// — is the sibling gate for the same face, and vanilla asks both.
+    fn can_pass_through_wall(&mut self, p: Pos, direction: Pos) -> Result<bool, W::Error> {
+        self.world.can_pass_through_wall(p, direction)
+    }
+    /// `FlowingFluid.isWaterHole` for the cell below `p`: the DOWN face has to pass first, and
+    /// the cell below then answers either a source of this fluid or [`can_hold_fluid`].
     fn hole(&mut self, p: Pos) -> Result<bool, W::Error> {
-        let below = self.get(add(p, (0, -1, 0)))?;
-        Ok(self.same(below).is_some() || !matches!(below, LiquidCell::Solid))
+        let down = (0, -1, 0);
+        if !self.can_pass_through_wall(p, down)? {
+            return Ok(false);
+        }
+        let cell = self.get(add(p, down))?;
+        Ok(self.same(cell).is_some_and(is_source_level) || can_hold_fluid(cell))
     }
     fn new_liquid(&mut self, p: Pos) -> Result<Option<u8>, W::Error> {
         let mut maximum = 0;
@@ -435,6 +495,13 @@ impl<W: Reader> Context<'_, '_, W> {
         for d in HORIZONTAL {
             let cell = self.get(add(p, d))?;
             if let Some(level) = self.same(cell) {
+                // `getNewLiquid` tests the neighbour's fluid type before it asks
+                // `canPassThroughWall`, so the wall is read only for a same-fluid neighbour, and
+                // a face it closes contributes neither that neighbour's amount nor its source
+                // count.
+                if !self.can_pass_through_wall(p, d)? {
+                    continue;
+                }
                 maximum = maximum.max(amount_of_level(level));
                 sources += u8::from(is_source_level(level));
             }
@@ -1557,6 +1624,43 @@ mod tests {
             Ok(self.contacts.get(&p).copied().unwrap_or(Contact::Other))
         }
     }
+
+    /// A world that closes faces: [`Reader::can_pass_through_wall`] answers `false` for the pairs
+    /// in `closed` and `true` for every other pair, and `asked` records each question in order, so
+    /// a test can pin *where* the gate is consulted and not only what it changes.
+    ///
+    /// A face is a pair, not a direction: a test that closes one side of a shared wall closes the
+    /// other side too when the flow reads it from the neighbour.
+    struct WallWorld {
+        cells: HashMap<Pos, Cell>,
+        closed: Vec<(Pos, Pos)>,
+        asked: Vec<(Pos, Pos)>,
+    }
+    impl WallWorld {
+        fn new(cells: HashMap<Pos, Cell>) -> Self {
+            Self {
+                cells,
+                closed: Vec::new(),
+                asked: Vec::new(),
+            }
+        }
+        fn close(&mut self, pos: Pos, direction: Pos) {
+            self.closed.push((pos, direction));
+        }
+    }
+    impl Reader for WallWorld {
+        type Error = Pos;
+        fn cell(&mut self, p: Pos) -> Result<Cell, Pos> {
+            Ok(self.cells.get(&p).copied().unwrap_or(Cell::Air))
+        }
+        fn unsupported_contact(&mut self, p: Pos) -> Pos {
+            p
+        }
+        fn can_pass_through_wall(&mut self, pos: Pos, direction: Pos) -> Result<bool, Pos> {
+            self.asked.push((pos, direction));
+            Ok(!self.closed.contains(&(pos, direction)))
+        }
+    }
     #[cfg(megu_vanilla_data)]
     fn cell(s: &str) -> Option<Cell> {
         match s {
@@ -1575,15 +1679,25 @@ mod tests {
         }
     }
 
-    fn fixture_with_floor(center: Fluid) -> Fixture {
+    /// The flat scene every spread test starts from: stone at `y = -1` and `y = 0`, open sky at
+    /// `y = 1`, with a channel the caller opens.
+    fn open_floor() -> HashMap<Pos, Cell> {
         let mut cells = HashMap::new();
         for x in -6..=6 {
             for z in -6..=6 {
-                cells.insert((x, -1, z), Some(Cell::Solid));
-                cells.insert((x, 0, z), Some(Cell::Solid));
-                cells.insert((x, 1, z), Some(Cell::Air));
+                cells.insert((x, -1, z), Cell::Solid);
+                cells.insert((x, 0, z), Cell::Solid);
+                cells.insert((x, 1, z), Cell::Air);
             }
         }
+        cells
+    }
+
+    fn fixture_with_floor(center: Fluid) -> Fixture {
+        let mut cells: HashMap<Pos, Option<Cell>> = open_floor()
+            .into_iter()
+            .map(|(pos, cell)| (pos, Some(cell)))
+            .collect();
         cells.insert((0, 0, 0), Some(Cell::Fluid(center)));
         Fixture(cells)
     }
@@ -1824,6 +1938,156 @@ mod tests {
         );
     }
 
+    /// `FlowingFluid.canPassThroughWall` is `true` on the base class and both vanilla fluids
+    /// inherit it, so a reader with no shape vocabulary opens every face — including the one a
+    /// fluid-only world cannot see.
+    #[test]
+    fn a_reader_with_no_shape_vocabulary_passes_every_wall() {
+        let mut world = AirWorld;
+        for direction in HORIZONTAL.into_iter().chain([(0, -1, 0), (0, 1, 0)]) {
+            assert_eq!(
+                world.can_pass_through_wall((3, 4, 5), direction),
+                Ok(true),
+                "direction {direction:?} is open"
+            );
+        }
+    }
+
+    /// `getNewLiquid` counts a horizontal same-fluid neighbour only through a face
+    /// `canPassThroughWall` opens. With both faces closed the flowing cell has no support at all
+    /// and dries up; with one closed the open side still sets its level, which is what makes the
+    /// gate per face rather than per cell.
+    ///
+    /// The recorded questions are the second half of the contract: the wall is asked for the two
+    /// same-fluid neighbours and for no one else, i.e. after vanilla's type test, and the closed
+    /// scene asks the same two faces.
+    #[test]
+    fn get_new_liquid_counts_horizontal_sources_only_across_open_faces() {
+        let scene = |closed: &[(Pos, Pos)]| {
+            let mut cells = open_floor();
+            cells.insert((0, 0, 0), Cell::Fluid(fluid(Kind::Water, 3)));
+            cells.insert((-1, 0, 0), Cell::Fluid(fluid(Kind::Water, 0)));
+            cells.insert((1, 0, 0), Cell::Fluid(fluid(Kind::Water, 0)));
+            let mut world = WallWorld::new(cells);
+            for (pos, direction) in closed {
+                world.close(*pos, *direction);
+            }
+            world
+        };
+
+        // Open faces: two sources on a supported floor turn the flowing cell into a source.
+        let mut open = scene(&[]);
+        let plan = tick(&mut open, (0, 0, 0), Kind::Water, false, true).unwrap();
+        assert_eq!(
+            plan.updated_self,
+            Some(fluid(Kind::Water, 0)),
+            "two counted sources convert the cell: {:?}",
+            plan.writes
+        );
+        let same_fluid_faces = vec![((0, 0, 0), (1, 0, 0)), ((0, 0, 0), (-1, 0, 0))];
+        assert_eq!(
+            open.asked, same_fluid_faces,
+            "only same-fluid neighbours are asked, in HORIZONTAL order"
+        );
+
+        // One closed face: the open one still sets the level — 8 - 1 — and the closed side's
+        // amount does not count, so the cell is no longer a source.
+        let mut half = scene(&[((0, 0, 0), (-1, 0, 0))]);
+        let plan = tick(&mut half, (0, 0, 0), Kind::Water, false, true).unwrap();
+        assert_eq!(plan.updated_self, Some(fluid(Kind::Water, 1)));
+        assert_eq!(
+            plan.writes,
+            vec![((0, 0, 0), Cell::Fluid(fluid(Kind::Water, 1)))]
+        );
+
+        // Both closed: nothing counts, `getDropOff` leaves no amount, and the cell empties.
+        let mut shut = scene(&[((0, 0, 0), (-1, 0, 0)), ((0, 0, 0), (1, 0, 0))]);
+        let plan = tick(&mut shut, (0, 0, 0), Kind::Water, false, true).unwrap();
+        assert_eq!(plan.updated_self, None);
+        assert_eq!(plan.writes, vec![((0, 0, 0), Cell::Air)]);
+        assert_eq!(
+            shut.asked, same_fluid_faces,
+            "a closed face is asked, not skipped"
+        );
+    }
+
+    /// `isWaterHole` guards its DOWN face before it reads the cell: a flowing cell resting on a
+    /// source of its own fluid sits above a hole only while that face is open, and with the face
+    /// closed the same cell takes vanilla's `spreadToSides` arm instead of doing nothing.
+    #[test]
+    fn is_water_hole_needs_the_down_face_to_pass() {
+        let scene = |closed: bool| {
+            let mut cells = open_floor();
+            cells.insert((0, 0, 0), Cell::Fluid(fluid(Kind::Water, 1)));
+            // The column it already falls into: a source of its own fluid, so not a spread target.
+            cells.insert((0, -1, 0), Cell::Fluid(fluid(Kind::Water, 0)));
+            // A source beside it keeps the cell's own level where `getNewLiquid` put it.
+            cells.insert((1, 0, 0), Cell::Fluid(fluid(Kind::Water, 0)));
+            cells.insert((0, 0, -1), Cell::Air);
+            let mut world = WallWorld::new(cells);
+            if closed {
+                world.close((0, 0, 0), (0, -1, 0));
+            }
+            world
+        };
+
+        let mut open = scene(false);
+        let plan = tick(&mut open, (0, 0, 0), Kind::Water, false, true).unwrap();
+        assert!(
+            plan.writes.is_empty(),
+            "a source of its own fluid below is a hole: {:?}",
+            plan.writes
+        );
+
+        let mut shut = scene(true);
+        let plan = tick(&mut shut, (0, 0, 0), Kind::Water, false, true).unwrap();
+        assert_eq!(
+            plan.writes,
+            vec![((0, 0, -1), Cell::Fluid(fluid(Kind::Water, 2)))],
+            "with the DOWN face closed the cell is not above a hole and spreads sideways"
+        );
+    }
+
+    /// `isWaterHole`'s second arm is `canHoldFluid`, which this vocabulary answers on the
+    /// `Solid`/`Passable` split: the families vanilla refuses by name stand in as [`Cell::Solid`]
+    /// (a sign, a sugar cane, a bubble column, scaffolding, a wool carpet — an empty-looking cell
+    /// the fluid may not take), while a plant is [`Cell::Passable`] and is a hole.
+    ///
+    /// The probe is `getSlopeDistance`: only a hole scores zero, so the flow's side spread reaches
+    /// the side whose below cell is a hole. With the refusal in place only the east hole is
+    /// written; with a plant below north both tie at zero and both are written, in `EnumMap` order.
+    #[test]
+    fn a_can_hold_fluid_refusal_is_not_a_water_hole_and_a_plant_is() {
+        let scene = |below_north: Cell| {
+            let mut cells = open_floor();
+            cells.insert((0, 0, 0), Cell::Fluid(fluid(Kind::Water, 0)));
+            cells.insert((0, 0, -1), Cell::Air);
+            cells.insert((0, -1, -1), below_north);
+            cells.insert((1, 0, 0), Cell::Air);
+            cells.insert((1, -1, 0), Cell::Air);
+            WallWorld::new(cells)
+        };
+
+        let mut refused = scene(Cell::Solid);
+        let plan = tick(&mut refused, (0, 0, 0), Kind::Water, true, true).unwrap();
+        assert_eq!(
+            plan.writes,
+            vec![((1, 0, 0), Cell::Fluid(fluid(Kind::Water, 1)))],
+            "the refused cell below north is not a hole, so only east takes water"
+        );
+
+        let mut plant = scene(Cell::Passable);
+        let plan = tick(&mut plant, (0, 0, 0), Kind::Water, true, true).unwrap();
+        assert_eq!(
+            plan.writes,
+            vec![
+                ((0, 0, -1), Cell::Fluid(fluid(Kind::Water, 1))),
+                ((1, 0, 0), Cell::Fluid(fluid(Kind::Water, 1))),
+            ],
+            "an empty collision shape vanilla can hold is a hole, north before east"
+        );
+    }
+
     #[cfg(megu_vanilla_data)]
     #[test]
     fn cave_fluid_ticks_match_native_writes() {
@@ -1942,8 +2206,8 @@ mod tests {
             let mut spread: HashMap<Pos, u8> = HashMap::new();
             for _ in 0..64 {
                 let Some((p, f)) = frontier.pop() else { break };
-                let plan = tick_in_dim(&mut fixture, p, Kind::Lava, f.source(), false, dim)
-                    .unwrap();
+                let plan =
+                    tick_in_dim(&mut fixture, p, Kind::Lava, f.source(), false, dim).unwrap();
                 for (q, cell) in plan.writes {
                     let Cell::Fluid(next) = cell else { continue };
                     if spread.insert(q, next.level).is_none() {
