@@ -7302,7 +7302,6 @@ mod tests {
             rect(WidgetId::SingleplayerAllowCommands),
             UiRect::new(430, 568, 420, 40)
         );
-        drop(rect);
         ui.singleplayer.game_mode = crate::state::SingleplayerGameMode::Hardcore;
         let (_draw, hardcore) = layout_screen(&ui, 1280, 720);
         assert!(
