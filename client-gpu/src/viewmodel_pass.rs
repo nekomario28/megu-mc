@@ -2364,7 +2364,8 @@ mod tests {
         assert!(bobbed.translation[0] > rest.translation[0]);
         assert!(bobbed.translation[1] < rest.translation[1]);
 
-        // Held items sit on the item anchor plus the placeholder placement.
+        // Asset-free held items sit on the item anchor; the resolved model's
+        // display transform and centred geometry are applied by the render pass.
         let held = FirstPersonViewmodel {
             visible: true,
             held_item_name: Some("minecraft:stone".to_owned()),
@@ -2374,7 +2375,7 @@ mod tests {
         };
         let block = viewmodel_pose(&held, 16.0 / 9.0, 0.0);
         assert!((block.translation[0] - 0.56).abs() < 1e-5);
-        assert!((block.translation[1] + 0.24).abs() < 1e-5);
+        assert!((block.translation[1] + 0.52).abs() < 1e-5);
         assert!((block.translation[2] + 0.72).abs() < 1e-5);
     }
 
