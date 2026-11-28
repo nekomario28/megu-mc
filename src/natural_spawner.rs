@@ -880,88 +880,6 @@ impl SpawnPack {
     }
 }
 
-/// Up to three groups, with biome-selected attempt counts, jittered on the same Y slice
-/// by nextInt(6)-nextInt(6).
-/// Rechecks the global cap for each insertion so a pack cannot overshoot it.
-#[cfg(test)]
-pub(crate) fn try_spawn_mob_group(
-    world: &mut impl SpawnWorld,
-    state: &mut NaturalSpawnState,
-    category: MobCategory,
-    origin: NaturalSpawnPos,
-    rng: &mut Lcg,
-) -> u32 {
-    if !can_spawn_for_category(category, state.count(category), state.spawnable_chunk_count)
-        || !world.can_start_group(origin)
-    {
-        return 0;
-    }
-
-    let mut spawned = 0;
-    for _ in 0..3 {
-        let mut pack = SpawnPack::new(origin, rng.next_f32());
-        let mut selected: Option<NaturalSpawnCandidate> = None;
-        while let Some(pos) = pack.next_pos(|bound| rng.next_bound(bound)) {
-            let Some(dist_sq) = world.nearest_non_spectator_dist_sq(pos) else {
-                continue;
-            };
-            if !can_spawn_at_distance(dist_sq, category)
-                || world.within_world_spawn_exclusion(pos)
-                || !world.spawnable_chunk_at(pos)
-            {
-                continue;
-            }
-
-            if selected.is_none() {
-                let Some(candidate) = world.choose_candidate(category, pos, rng) else {
-                    break;
-                };
-                if candidate.min_group_size == 0
-                    || candidate.min_group_size > candidate.max_group_size
-                {
-                    break;
-                }
-                let span = i32::from(candidate.max_group_size - candidate.min_group_size) + 1;
-                pack.attempts = i32::from(candidate.min_group_size) + rng.next_bound(span);
-                selected = Some(candidate);
-            }
-            let candidate = selected.as_ref().expect("candidate selected above");
-            if !can_spawn_for_category(category, state.count(category), state.spawnable_chunk_count)
-            {
-                return spawned;
-            }
-            if !candidate.placement.allows(world.placement_context(pos))
-                || !world.spawn_rules_allow(candidate, pos)
-            {
-                continue;
-            }
-            if candidate.requires_darkness {
-                let Some(light) = world.monster_light_sample(pos) else {
-                    continue;
-                };
-                if !is_dark_enough_to_spawn(light, rng.next_bound(32)) {
-                    continue;
-                }
-            }
-            if !world.no_collision(candidate, pos) {
-                continue;
-            }
-            let players = world.players_close_to_chunk((pos.x >> 4, pos.z >> 4));
-            if !state.can_spawn(category, pos, candidate.cost, &players) {
-                continue;
-            }
-            if world.spawn(candidate, pos, rng) {
-                state.record_success(category, pos, candidate.cost, &players);
-                spawned += 1;
-                if spawned >= candidate.max_cluster_size {
-                    return spawned;
-                }
-            }
-        }
-    }
-    spawned
-}
-
 const NATURAL_SPAWN_CHUNK_RADIUS: i32 = 8;
 const NIGHTLY_MONSTER_CLUSTER_LIMIT: u32 = 4;
 
@@ -2490,6 +2408,89 @@ pub(crate) fn live_all_mob_despawn_tick() {
 #[cfg(test)]
 mod natural_spawner_tests {
     use super::*;
+
+/// Up to three groups, with biome-selected attempt counts, jittered on the same Y slice
+/// by nextInt(6)-nextInt(6).
+/// Rechecks the global cap for each insertion so a pack cannot overshoot it.
+fn try_spawn_mob_group(
+    world: &mut impl SpawnWorld,
+    state: &mut NaturalSpawnState,
+    category: MobCategory,
+    origin: NaturalSpawnPos,
+    rng: &mut Lcg,
+) -> u32 {
+    if !can_spawn_for_category(category, state.count(category), state.spawnable_chunk_count)
+        || !world.can_start_group(origin)
+    {
+        return 0;
+    }
+
+    let mut spawned = 0;
+    for _ in 0..3 {
+        let mut pack = SpawnPack::new(origin, rng.next_f32());
+        let mut selected: Option<NaturalSpawnCandidate> = None;
+        while let Some(pos) = pack.next_pos(|bound| rng.next_bound(bound)) {
+            let Some(dist_sq) = world.nearest_non_spectator_dist_sq(pos) else {
+                continue;
+            };
+            if !can_spawn_at_distance(dist_sq, category)
+                || world.within_world_spawn_exclusion(pos)
+                || !world.spawnable_chunk_at(pos)
+            {
+                continue;
+            }
+
+            if selected.is_none() {
+                let Some(candidate) = world.choose_candidate(category, pos, rng) else {
+                    break;
+                };
+                if candidate.min_group_size == 0
+                    || candidate.min_group_size > candidate.max_group_size
+                {
+                    break;
+                }
+                let span = i32::from(candidate.max_group_size - candidate.min_group_size) + 1;
+                pack.attempts = i32::from(candidate.min_group_size) + rng.next_bound(span);
+                selected = Some(candidate);
+            }
+            let candidate = selected.as_ref().expect("candidate selected above");
+            if !can_spawn_for_category(category, state.count(category), state.spawnable_chunk_count)
+            {
+                return spawned;
+            }
+            if !candidate.placement.allows(world.placement_context(pos))
+                || !world.spawn_rules_allow(candidate, pos)
+            {
+                continue;
+            }
+            if candidate.requires_darkness {
+                let Some(light) = world.monster_light_sample(pos) else {
+                    continue;
+                };
+                if !is_dark_enough_to_spawn(light, rng.next_bound(32)) {
+                    continue;
+                }
+            }
+            if !world.no_collision(candidate, pos) {
+                continue;
+            }
+            let players = world.players_close_to_chunk((pos.x >> 4, pos.z >> 4));
+            if !state.can_spawn(category, pos, candidate.cost, &players) {
+                continue;
+            }
+            if world.spawn(candidate, pos, rng) {
+                state.record_success(category, pos, candidate.cost, &players);
+                spawned += 1;
+                if spawned >= candidate.max_cluster_size {
+                    return spawned;
+                }
+            }
+        }
+    }
+    spawned
+}
+
+
 
     const CATEGORIES: [MobCategory; 7] = [
         MobCategory::Monster,

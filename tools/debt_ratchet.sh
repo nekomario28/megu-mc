@@ -171,7 +171,12 @@ ratchet_ws_nc "lock/rwlock unwraps (no new poison cascades)" \
 # allowances cover the whole subtree until that caller lands.
 # 49 -> 48: inlining mod_villager_api replaced its module-level dead-code allow
 # with const function-pointer pins.
-ratchet_ws "allow(dead_code) attributes (workspace)" 'allow\(dead_code\)' 48 \
+# 48 -> 50: BETA3-A6 deliberately staged two production seams ahead of their
+# callers: bucket-spawn persistence marking (no bucket placement path exists yet)
+# and the pet teleport world snapshot (live main/play wiring is a follow-up lane).
+# These are temporary parallel-lane seams, not accepted dead code; lower this again
+# when the bucket/pet callers land or the unused arms are deleted.
+ratchet_ws "allow(dead_code) attributes (workspace)" 'allow\(dead_code\)' 50 \
   "Dead code should be deleted or wired, not silenced. A new allowance needs an explicit decision."
 
 # SHA-256 keeps being re-implemented per crate (mod-adapter-core, proto,

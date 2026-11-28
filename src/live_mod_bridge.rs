@@ -10729,13 +10729,13 @@ pub const MAX_MOD_RESPAWN_HOOKS: usize = 64;
 /// a loader event object, and `yaw` uses the same degree convention the stand-up
 /// search takes.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct LiveRespawnPosition {
+pub(crate) struct LiveRespawnPosition {
     /// Dimension the respawn lands in.
-    pub dim: DimId,
+    pub(crate) dim: DimId,
     /// Block position the player lands on.
-    pub pos: (i32, i32, i32),
+    pub(crate) pos: (i32, i32, i32),
     /// Yaw the player faces, in degrees.
-    pub yaw: f32,
+    pub(crate) yaw: f32,
 }
 
 /// The block a respawn point is being derived from.
@@ -11124,7 +11124,7 @@ pub fn live_mod_respawn_block_role(
 /// order and the safe-only-before-dangerous pass split, so a vanilla bed, a
 /// vanilla anchor and an extension's own offsets all walk one shape and the
 /// caller never re-implements a search.
-pub fn live_mod_respawn_stand_up_position(
+pub(crate) fn live_mod_respawn_stand_up_position(
     role: &megu_core::world_cycle::RespawnBlockRole,
     dim: DimId,
     facing: megu_core::world_cycle::HorizontalFacing,
@@ -11148,7 +11148,7 @@ pub fn live_mod_respawn_stand_up_position(
 /// Returns `None` when no role matches `block` (the caller keeps its own vanilla
 /// path), when the search finds nowhere to stand, or when a hook refused the
 /// point.
-pub fn live_mod_resolve_respawn_point(
+pub(crate) fn live_mod_resolve_respawn_point(
     dim: DimId,
     block: ModRespawnBlock<'_>,
     facing: megu_core::world_cycle::HorizontalFacing,
@@ -11284,7 +11284,7 @@ pub fn mod_respawn_registration_counts() -> (usize, usize, usize, usize) {
 
 /// The payload of the most recent respawn dispatch, for a host bridge rebuilding
 /// its loader event, and for tests.
-pub fn mod_respawn_last_dispatch() -> Option<LiveModHookContext> {
+pub(crate) fn mod_respawn_last_dispatch() -> Option<LiveModHookContext> {
     mod_respawn_registry()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
