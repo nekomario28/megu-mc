@@ -5639,6 +5639,15 @@ pub(crate) struct DamageTypeFlags {
     /// `#minecraft:bypasses_invulnerability` — hurts creative-mode players and
     /// ignores totem death protection (`out_of_world`, `generic_kill`).
     pub(crate) bypasses_invulnerability: bool,
+    /// `#minecraft:bypasses_effects` — `LivingEntity.getDamageAfterMagicAbsorb`
+    /// returns before both Resistance and EPF (`starve` is the only member).
+    pub(crate) bypasses_effects: bool,
+    /// `#minecraft:bypasses_resistance` — Resistance alone is skipped
+    /// (`out_of_world`, `generic_kill`); armor and EPF still apply.
+    pub(crate) bypasses_resistance: bool,
+    /// `#minecraft:bypasses_enchantments` — the protection-family EPF is
+    /// skipped (`sonic_boom`); armor and Resistance still apply.
+    pub(crate) bypasses_enchantments: bool,
     /// `#minecraft:is_fire` — burning sources (fire_protection EPF family).
     pub(crate) is_fire: bool,
     /// `#minecraft:is_explosion` (blast_protection EPF family).
@@ -5681,6 +5690,17 @@ const DT_BYPASSES_ARMOR: &[&str] = &[
     "outside_border",
 ];
 const DT_BYPASSES_INVULNERABILITY: &[&str] = &["out_of_world", "generic_kill"];
+/// `#minecraft:bypasses_effects` — the whole magic-absorb stage. `starve` is
+/// the tag's only member in 1.21.1, and `LivingEntity.getDamageAfterMagicAbsorb`
+/// returns the post-armor amount before Resistance *and* before the
+/// protection-family EPF (`btn.e` offsets 0..11 in the pinned server jar).
+const DT_BYPASSES_EFFECTS: &[&str] = &["starve"];
+/// `#minecraft:bypasses_resistance` — the void/kill pair, the same two ids as
+/// `#minecraft:bypasses_invulnerability`.
+const DT_BYPASSES_RESISTANCE: &[&str] = &["out_of_world", "generic_kill"];
+/// `#minecraft:bypasses_enchantments` — `sonic_boom` only (`btn.e` offsets
+/// 165..176 read this tag after Resistance and before the EPF lookup).
+const DT_BYPASSES_ENCHANTMENTS: &[&str] = &["sonic_boom"];
 const DT_IS_FIRE: &[&str] = &[
     "in_fire",
     "campfire",
@@ -5737,10 +5757,12 @@ fn dt_legacy_id(damage_type: &str) -> &str {
 
 /// Tag lookup for a registry damage type id (an optional `minecraft:` prefix
 /// is normalised). Unknown ids flag nothing — `/damage` refuses them at the
-/// registry check before flags are ever consulted. Each of the eight tags is
-/// read from the loaded pack data first and only falls back to the pinned
-/// table above when the tag is absent, so a datapack's `replace`/removal is
-/// honoured without re-reading the file in code.
+/// registry check before flags are ever consulted. Each of the eight tags the
+/// loadable table carries (`DAMAGE_TYPE_TAG_ORDER`) is read from the loaded
+/// pack data first and only falls back to the pinned table above when the tag
+/// is absent, so a datapack's `replace`/removal is honoured without re-reading
+/// the file in code. The three `getDamageAfterMagicAbsorb` tags are not in that
+/// table, so they read the pinned 1.21.1 files only.
 pub(crate) fn damage_type_flags(damage_type: &str) -> DamageTypeFlags {
     let ty = dt_legacy_id(damage_type.trim_start_matches("minecraft:"));
     let in_set = |set: &[&str]| set.contains(&ty);
@@ -5751,6 +5773,9 @@ pub(crate) fn damage_type_flags(damage_type: &str) -> DamageTypeFlags {
         bypasses_armor,
         bypasses_invulnerability: invulnerability
             .unwrap_or_else(|| in_set(DT_BYPASSES_INVULNERABILITY)),
+        bypasses_effects: in_set(DT_BYPASSES_EFFECTS),
+        bypasses_resistance: in_set(DT_BYPASSES_RESISTANCE),
+        bypasses_enchantments: in_set(DT_BYPASSES_ENCHANTMENTS),
         is_fire: fire.unwrap_or_else(|| in_set(DT_IS_FIRE)),
         is_explosion: explosion.unwrap_or_else(|| in_set(DT_IS_EXPLOSION)),
         is_projectile: projectile.unwrap_or_else(|| in_set(DT_IS_PROJECTILE)),
@@ -5777,22 +5802,6 @@ fn damage_type_epf(c: &Client, flags: &DamageTypeFlags) -> i64 {
         }
     }
     epf.min(20)
-}
-
-/// `LivingEntity.actuallyHurt`'s mitigation chain for a typed `/damage` hit:
-/// armor absorb is skipped for `bypasses_armor` sources, magic absorb (the
-/// EPF reduction) for `bypasses_invulnerability` and `bypasses_effects`
-/// (`starve` is the only BYPASSES_EFFECTS id in the 1.21.1 registry).
-fn damage_type_mitigated(c: &Client, amt: f32, dtype: &str, flags: &DamageTypeFlags) -> f32 {
-    if flags.bypasses_invulnerability || dtype == "starve" {
-        return amt;
-    }
-    let after_armor = if flags.bypasses_armor {
-        f64::from(amt)
-    } else {
-        f64::from(amt) * armor_dmg_factor(c, amt)
-    };
-    (after_armor * (1.0 - 0.04 * damage_type_epf(c, flags) as f64)) as f32
 }
 
 /// The display name a death message credits as `%2$s`: players keep their
@@ -6124,6 +6133,7 @@ fn run_damage_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> 
         .get(2)
         .map(|d| d.trim_start_matches("minecraft:"))
         .unwrap_or("generic");
+    let source = DamageSource::new(dtype);
     let profile = datapack_damage_type(dtype);
     let flags = damage_type_flags(dtype);
     let scaling = damage_scaling_of(dtype, profile.as_ref());
@@ -6184,8 +6194,13 @@ fn run_damage_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> 
             {
                 continue;
             }
+            // `LivingEntity.actuallyHurt`: the physical model is the same one
+            // every other hurt runs through — armor points, Resistance, then
+            // the protection-family EPF, each stage skippable by its
+            // `damage_type` tag. One chain means `/damage` cannot drift from
+            // the live combat path.
             let mut h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
-            *h = (*h - hurt_absorb(c, damage_type_mitigated(c, scaled, dtype, &flags))).max(0.0);
+            *h = (*h - hurt_absorb(c, damage_source_mitigated(c, scaled, &source))).max(0.0);
             if *h <= 0.0 {
                 drop(h);
                 // `checkTotemDeathProtection` never fires for sources that
@@ -12471,6 +12486,24 @@ mod damage_type_tests {
         for ty in ["fall", "generic", "lava", "explosion"] {
             assert!(!f(ty).bypasses_invulnerability, "{ty}");
         }
+        // The three `getDamageAfterMagicAbsorb` stage gates:
+        // `#bypasses_effects` (`starve`, the whole magic-absorb stage),
+        // `#bypasses_resistance` (the void/kill pair) and
+        // `#bypasses_enchantments` (`sonic_boom`, the EPF alone).
+        assert!(f("starve").bypasses_effects);
+        for ty in ["out_of_world", "generic_kill", "sonic_boom", "mob_attack"] {
+            assert!(!f(ty).bypasses_effects, "{ty}");
+        }
+        for ty in ["out_of_world", "generic_kill"] {
+            assert!(f(ty).bypasses_resistance, "{ty}");
+        }
+        for ty in ["starve", "sonic_boom", "mob_attack"] {
+            assert!(!f(ty).bypasses_resistance, "{ty}");
+        }
+        assert!(f("sonic_boom").bypasses_enchantments);
+        for ty in ["starve", "out_of_world", "generic_kill", "mob_attack"] {
+            assert!(!f(ty).bypasses_enchantments, "{ty}");
+        }
         for ty in [
             "in_fire",
             "campfire",
@@ -12803,6 +12836,40 @@ mod damage_type_tests {
             "drown must bypass the armor factor"
         );
         dt_remove(99_702);
+
+        // Resistance reaches `/damage` through the shared chain
+        // (`getDamageAfterMagicAbsorb`): Resistance III leaves 40% of an
+        // unarmored hit, and `#bypasses_resistance` keeps the void/kill pair
+        // whole.
+        let (resisted, _rr) = dt_client(99_705, "dt_resisted");
+        *lk(&resisted.effs) = vec![Eff {
+            id: 10,
+            amp: 2,
+            left: 20,
+        }];
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(resisted.clone());
+        assert_eq!(
+            dt_run(&ctx, "/damage dt_resisted 10 player_attack"),
+            "Applied 10 damage to 1 target(s)"
+        );
+        assert_eq!(
+            *resisted.hp.lock().unwrap_or_else(|e| e.into_inner()),
+            16.0,
+            "Resistance III must leave 40% of the hit"
+        );
+        assert_eq!(
+            dt_run(&ctx, "/damage dt_resisted 2 generic_kill"),
+            "Applied 2 damage to 1 target(s)"
+        );
+        assert_eq!(
+            *resisted.hp.lock().unwrap_or_else(|e| e.into_inner()),
+            14.0,
+            "generic_kill is in #bypasses_resistance"
+        );
+        dt_remove(99_705);
 
         // `format_vanilla_death_message` wired into the kill path: the typed
         // death is broadcast as a 0x6c system chat line crediting `by`.

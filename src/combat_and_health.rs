@@ -1742,14 +1742,19 @@ pub fn mace_smash_damage_bonus(fall_blocks: f32, density_level: i32) -> f32 {
     }
 }
 
-/// Breach reduces the victim's armor effectiveness by 15% per level before
-/// protection enchantments. `armor_dmg_factor` returns the fraction of damage
-/// surviving armor. Breach scales armor effectiveness by `-0.15` per level.
+/// `CombatRules.getDamageAfterAbsorb` with Breach. `armor_dmg_factor` returns
+/// the fraction of damage surviving armor, so `1 - factor` is the
+/// armor-effectiveness fraction `armor/25` that Breach subtracts from:
+/// `EnchantmentHelper.modifyArmorEffectiveness` applies the `breach`
+/// enchantment's `minecraft:armor_effectiveness` `add` effect (`-0.15` per
+/// level, `data/minecraft/enchantment/breach.json`) to that fraction, and the
+/// result is clamped to [0, 1] before the hit is scaled by `1 - effectiveness`.
+/// The levels therefore stack additively on the fraction, not multiplicatively
+/// on the reduction. Resistance and the protection-family EPF follow.
 fn dmg_after_breach(c: &Client, raw: f32, kind: u8, breach_level: i64) -> f32 {
-    let factor = armor_dmg_factor(c, raw);
-    let effectiveness = (1.0 - 0.15 * breach_level.clamp(0, 4) as f64).max(0.0);
-    let armor_reduction = ((1.0 - factor) * effectiveness).clamp(0.0, 1.0);
-    let arm = f64::from(raw) * (1.0 - armor_reduction);
+    let armor_effectiveness =
+        (1.0 - armor_dmg_factor(c, raw) - 0.15 * breach_level.clamp(0, 4) as f64).clamp(0.0, 1.0);
+    let arm = f64::from(raw) * (1.0 - armor_effectiveness);
     let resisted = arm * resistance_damage_factor(c);
     (resisted * (1.0 - 0.04 * enchant_epf(c, kind) as f64)) as f32
 }
@@ -3836,18 +3841,17 @@ fn mob_melee_epf(mob: &Mob) -> i64 {
     .min(20)
 }
 
-/// `LivingEntity.actuallyHurt` for a player melee hit on a mob: armor (with
-/// Breach reducing the armor reduction), generic Protection EPF, and any
-/// Resistance rows the mob-effect table carries for the victim.
+/// `LivingEntity.actuallyHurt` for a player melee hit on a mob: armor with
+/// Breach subtracted from the armor-effectiveness fraction, generic Protection
+/// EPF, and any Resistance rows the mob-effect table carries for the victim.
 fn mob_melee_mitigate(mob: &Mob, raw: f32, breach_level: i64) -> f32 {
     let (armor, toughness) = mob_armor_values(mob);
     let f = 2.0 + toughness / 4.0;
     let v = armor - f64::from(raw) / f;
     let lo = armor * 0.2;
     let g = if v < lo { lo } else { v.min(20.0) };
-    let effectiveness = (1.0 - 0.15 * breach_level.clamp(0, 4) as f64).max(0.0);
-    let armor_reduction = (g / 25.0 * effectiveness).clamp(0.0, 1.0);
-    let after_armor = f64::from(raw) * (1.0 - armor_reduction);
+    let armor_effectiveness = (g / 25.0 - 0.15 * breach_level.clamp(0, 4) as f64).clamp(0.0, 1.0);
+    let after_armor = f64::from(raw) * (1.0 - armor_effectiveness);
     let after_resistance = after_armor * mob_resistance_damage_factor(mob);
     (after_resistance * (1.0 - 0.04 * mob_melee_epf(mob) as f64)) as f32
 }
@@ -5939,28 +5943,40 @@ fn damage_after_invulnerability_typed(
     damage_after_invulnerability(c, amount)
 }
 
-/// `LivingEntity.actuallyHurt` for a typed source: armor absorb is skipped for
-/// `bypasses_armor`, the protection-family EPF reduction follows the source's
-/// fire/explosion/projectile/fall tags, and `bypasses_invulnerability` /
-/// `starve` sources take the raw amount.
+/// `LivingEntity.actuallyHurt` for a typed source, the single mitigation chain
+/// every hurt path shares: `getDamageAfterArmorAbsorb` (skipped for
+/// `bypasses_armor`), then `getDamageAfterMagicAbsorb`, which is Resistance
+/// followed by the protection-family EPF. The three magic-absorb tags each skip
+/// their own stage: `bypasses_effects` (`starve`) returns before Resistance and
+/// before EPF, `bypasses_resistance` (`out_of_world`, `generic_kill`) skips
+/// Resistance alone, and `bypasses_enchantments` (`sonic_boom`) skips EPF alone.
+/// EPF follows the source's fire/explosion/projectile/fall tags. The armor stage
+/// is the unmodified `armor/25` fraction: Breach rides on the attacker's held
+/// item, so the mace paths that own one add their level through
+/// `dmg_after_breach` rather than through this source-shaped chain.
 fn damage_source_mitigated(c: &Client, raw: f32, source: &DamageSource<'_>) -> f32 {
     let flags = damage_source_flags(source);
-    if flags.bypasses_invulnerability || source.damage_type == "starve" {
-        return raw;
-    }
     let after_armor = if flags.bypasses_armor {
         f64::from(raw)
     } else {
         f64::from(raw) * armor_dmg_factor(c, raw)
     };
-    // `LivingEntity#getDamageAfterMagicAbsorb`: Resistance runs after armor
-    // and before EPF. 1.21.1's BYPASSES_RESISTANCE tag is the void/kill pair.
-    let resistance = if matches!(source.damage_type, "out_of_world" | "generic_kill") {
-        1.0
+    // `getDamageAfterMagicAbsorb`'s first line: BYPASSES_EFFECTS returns the
+    // post-armor amount untouched (`btn.e` offsets 0..11 in the pinned jar).
+    if flags.bypasses_effects {
+        return after_armor as f32;
+    }
+    let after_resistance = if flags.bypasses_resistance {
+        after_armor
     } else {
-        resistance_damage_factor(c)
+        after_armor * resistance_damage_factor(c)
     };
-    let after_resistance = after_armor * resistance;
+    if after_resistance <= 0.0 {
+        return 0.0;
+    }
+    if flags.bypasses_enchantments {
+        return after_resistance as f32;
+    }
     (after_resistance * (1.0 - 0.04 * damage_type_epf(c, &flags) as f64)) as f32
 }
 
@@ -7543,8 +7559,11 @@ mod p1_combat_tests {
         let got = mob_melee_mitigate(&mob, 20.0, 0);
         let want = 20.0 * (1.0 - 1.6 / 25.0) * 0.8 * 0.84;
         assert!((got - want as f32).abs() < 1e-4, "{got} vs {want}");
+        // Breach subtracts from the 6.4% armor-effectiveness fraction itself
+        // (`0.064 - 0.6` clamps to zero), so four levels erase the chestplate's
+        // cut instead of scaling the reduction down to 40% of 6.4%.
         let breached = mob_melee_mitigate(&mob, 20.0, 4);
-        let breach_want = 20.0 * (1.0 - (1.6 / 25.0) * 0.4) * 0.8 * 0.84;
+        let breach_want = 20.0 * 0.8 * 0.84;
         assert!((breached - breach_want as f32).abs() < 1e-4);
         lk(mob_equipment()).remove(&mob.eid);
         lk(mob_effects()).remove(&mob.eid);
@@ -7866,9 +7885,14 @@ mod p1_combat_tests {
             .insert(5, (name_to_item("diamond_chestplate").unwrap(), 1, Vec::new()));
         *lk(&client.armor_pts) = 20;
         let normal = dmg_after(&client, 20.0, 0);
+        assert!((normal - 10.4).abs() < 1e-5, "armor 20 leaves 48%: {normal}");
+        // Breach subtracts from the 48% armor-effectiveness fraction: level I
+        // leaves 33% armor (13.4 of 20), and level IV's `0.48 - 0.6` clamps to
+        // no armor at all. Multiplicatively scaled reduction would give 11.84
+        // and 16.16, so these two numbers pin the additive form.
         let breach = dmg_after_breach(&client, 20.0, 0, 4);
-        assert!((breach - 16.16).abs() < 1e-5, "breach IV got {breach}");
-        assert!((dmg_after_breach(&client, 20.0, 0, 1) - 11.84).abs() < 1e-5);
+        assert!((breach - 20.0).abs() < 1e-5, "breach IV got {breach}");
+        assert!((dmg_after_breach(&client, 20.0, 0, 1) - 13.4).abs() < 1e-5);
         assert_eq!(dmg_after_breach(&client, 20.0, 0, 0), normal);
 
         // A successful level-0 smash still drains on the combat tick and resets
@@ -10580,6 +10604,22 @@ mod damage_source_tests {
 
         let kill = damage_source_flags(&DamageSource::new("generic_kill"));
         assert!(kill.bypasses_invulnerability && kill.bypasses_armor);
+        assert!(kill.bypasses_resistance && !kill.bypasses_effects && !kill.bypasses_enchantments);
+
+        // The three `getDamageAfterMagicAbsorb` tags are distinct sets in
+        // 1.21.1: `starve` is the whole stage, the void/kill pair is Resistance
+        // alone, and `sonic_boom` is the protection-family EPF alone.
+        let starve = damage_source_flags(&DamageSource::new("starve"));
+        assert!(starve.bypasses_armor && starve.bypasses_effects);
+        assert!(!starve.bypasses_resistance && !starve.bypasses_enchantments);
+
+        let sonic = damage_source_flags(&DamageSource::new("sonic_boom"));
+        assert!(sonic.bypasses_armor && sonic.bypasses_enchantments);
+        assert!(!sonic.bypasses_effects && !sonic.bypasses_resistance);
+
+        let void = damage_source_flags(&DamageSource::new("out_of_world"));
+        assert!(void.bypasses_resistance && void.bypasses_armor);
+        assert!(!void.bypasses_effects && !void.bypasses_enchantments);
     }
 
     #[test]
@@ -10617,6 +10657,52 @@ mod damage_source_tests {
         );
         let reduced = damage_source_mitigated(&client, 10.0, &DamageSource::new("player_attack"));
         assert!(reduced < 10.0, "armored player_attack must be mitigated: {reduced}");
+    }
+
+    /// `getDamageAfterMagicAbsorb`'s stage order with all three bypass tags
+    /// live: armor 20 leaves 48% of the hit, Resistance III leaves 40% of that,
+    /// and Protection IV's EPF 4 leaves 84% of the rest.
+    #[test]
+    fn damage_source_magic_absorb_applies_resistance_then_epf_unless_bypassed() {
+        let _guard = crate::world_guard();
+        let (client, _receiver) = client_pair();
+        *lk(&client.armor_pts) = 20;
+        let mut comps = Vec::new();
+        comp_set(
+            &mut comps,
+            COMP_ENCHANTMENTS,
+            enchantments_data(&[(27, 4)], true),
+        );
+        lk(&client.inv).insert(5, (name_to_item("diamond_chestplate").unwrap(), 1, comps));
+        *lk(&client.effs) = vec![Eff {
+            id: 10,
+            amp: 2,
+            left: 20,
+        }];
+        let client = Arc::new(client);
+
+        let mitigated = damage_source_mitigated(&client, 20.0, &DamageSource::new("player_attack"));
+        let want = 20.0 * (1.0 - 12.0 / 25.0) * 0.4 * 0.84;
+        assert!(
+            (mitigated - want as f32).abs() < 1e-4,
+            "{mitigated} vs {want}"
+        );
+
+        // `#bypasses_effects`: the post-armor amount returns before Resistance
+        // and before EPF, so `starve` lands whole.
+        assert_eq!(
+            damage_source_mitigated(&client, 20.0, &DamageSource::new("starve")),
+            20.0
+        );
+        // `#bypasses_enchantments`: `sonic_boom` also bypasses armor, keeps
+        // Resistance (20 * 0.4) and drops the EPF term.
+        let sonic = damage_source_mitigated(&client, 20.0, &DamageSource::new("sonic_boom"));
+        assert!((sonic - 8.0).abs() < 1e-4, "sonic_boom got {sonic}");
+        // `#bypasses_resistance`: the void/kill pair skips Resistance alone, so
+        // protection EPF still cuts the post-armor amount.
+        let void = damage_source_mitigated(&client, 20.0, &DamageSource::new("out_of_world"));
+        assert!((void - 20.0 * 0.84).abs() < 1e-4, "out_of_world got {void}");
+        lk(&client.effs).clear();
     }
 
     #[test]
