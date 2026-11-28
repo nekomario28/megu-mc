@@ -10564,10 +10564,12 @@ mod p1a_random_tick_and_gamerule_tests {
         }
         cells.set(12, 150, 0, reg.state_of("minecraft:fire", None));
         RAINING.store(60, Ordering::Relaxed);
-        on_random_tick(reg, 12, 150, 0);
-        assert_eq!(
-            block_at(12, 150, 0),
-            0,
+        // Vanilla rain extinction is a probability roll, not a deterministic
+        // one-tick result; a single-roll assertion flakes when another test
+        // consumes RNG first. The bounded run still fails if the production
+        // rain wire disappears.
+        assert!(
+            tick_until(reg, 12, 150, 0, 64, || block_at(12, 150, 0) == 0),
             "rain on a sky-exposed fire must extinguish it"
         );
         RAINING.store(0, Ordering::Relaxed);
