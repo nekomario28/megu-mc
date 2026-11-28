@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
 use std::borrow::Cow;
+use std::f32::consts::{PI, TAU};
 
 use bytemuck::{Pod, Zeroable};
 
@@ -11,21 +12,138 @@ pub const VIEWMODEL_MAX_VERTICES: usize = 256;
 pub const VIEWMODEL_MAX_INDICES: usize = 384;
 
 const ARM_SKIN_SIZE: u32 = 64;
-const ARM_HALF_EXTENT: [f32; 3] = [0.0625, 0.1875, 0.0625];
 const FULL_FACE_UVS: [[f32; 4]; 6] = [[0.0, 0.0, 1.0, 1.0]; 6];
 
-// Face order matches append_box. Reversed cap axes keep the skin seams
-// aligned with the front face along the hand and shoulder edges.
-const RIGHT_ARM_UVS: [[f32; 4]; 6] = [
-    arm_skin_uv([48, 20, 44, 16]), // +Y
-    arm_skin_uv([52, 16, 48, 20]), // -Y
-    arm_skin_uv([40, 20, 44, 32]), // +X
-    arm_skin_uv([48, 20, 52, 32]), // -X
-    arm_skin_uv([44, 20, 48, 32]), // +Z
-    arm_skin_uv([52, 20, 56, 32]), // -Z
-];
+/// Skin sheet column and row where vanilla's arm unwrap starts
+/// (`CubeListBuilder.texOffs(40, 16)` for both the `player` and `player_slim`
+/// models).
+const ARM_SKIN_U: u32 = 40;
+const ARM_SKIN_V: u32 = 16;
 
-const fn arm_skin_uv([u0, v0, u1, v1]: [u8; 4]) -> [f32; 4] {
+/// Vanilla `HumanoidArm`.
+///
+/// `renderPlayerArm` and the item helpers are written once for the right arm
+/// and mirror every `X` term through this sign, so the left arm is the same
+/// code path rather than a second pose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandArm {
+    /// Vanilla right arm, `f = 1.0`.
+    Right,
+    /// Vanilla left arm, `f = -1.0`.
+    Left,
+}
+
+impl HandArm {
+    /// `float f = arm != HumanoidArm.LEFT ? 1.0F : -1.0F`.
+    pub const fn sign(self) -> f32 {
+        match self {
+            Self::Right => 1.0,
+            Self::Left => -1.0,
+        }
+    }
+}
+
+/// Vanilla `PlayerModel` arm structure, from `PlayerModel.createMesh`.
+///
+/// The wide (`player`) model uses a `(-3, -2, -2, 4, 12, 4)` cuboid on a
+/// `(-5, 2, 0)` pivot; the slim (`player_slim`) model uses a
+/// `(-2, -2, -2, 3, 12, 4)` cuboid on a `(-5, 2.5, 0)` pivot. Both unwrap from
+/// the same skin origin, so the arm skin rects differ with the width too.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ArmModel {
+    /// `player`: a 4×12×4 pixel arm.
+    #[default]
+    Wide,
+    /// `player_slim`: a 3×12×4 pixel arm.
+    Slim,
+}
+
+/// Vanilla arm cuboid size in skin pixels; 16 pixels are one block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArmDimensions {
+    /// Cuboid width in skin pixels (`X`).
+    pub width: u32,
+    /// Cuboid height in skin pixels (`Y`).
+    pub height: u32,
+    /// Cuboid depth in skin pixels (`Z`).
+    pub depth: u32,
+}
+
+impl ArmModel {
+    /// `CubeListBuilder.addBox` dimensions for the model.
+    pub const fn dimensions(self) -> ArmDimensions {
+        match self {
+            Self::Wide => ArmDimensions {
+                width: 4,
+                height: 12,
+                depth: 4,
+            },
+            Self::Slim => ArmDimensions {
+                width: 3,
+                height: 12,
+                depth: 4,
+            },
+        }
+    }
+
+    /// Half extents in blocks, matching the symmetric box `append_box` emits.
+    pub const fn half_extents(self) -> [f32; 3] {
+        let ArmDimensions {
+            width,
+            height,
+            depth,
+        } = self.dimensions();
+        [
+            width as f32 / 32.0,
+            height as f32 / 32.0,
+            depth as f32 / 32.0,
+        ]
+    }
+
+    /// `PartPose.offset` plus the cuboid centre, in blocks.
+    ///
+    /// Vanilla renders the part with `translateAndRotate` (the pivot) and builds
+    /// the cuboid from an origin that is not centred on it; folding both into a
+    /// single offset lets the pass keep a symmetric box and still land the arm
+    /// where the model puts it.
+    pub const fn part_offset(self) -> [f32; 3] {
+        match self {
+            Self::Wide => [-6.0 / 16.0, 6.0 / 16.0, 0.0],
+            Self::Slim => [-5.5 / 16.0, 6.5 / 16.0, 0.0],
+        }
+    }
+
+    /// Per-face skin rects in `append_box` order, normalised to the sheet.
+    pub const fn face_uvs(self) -> [[f32; 4]; 6] {
+        arm_face_uvs(self.dimensions())
+    }
+}
+
+/// Vanilla box unwrap for an arm cuboid.
+///
+/// The top strip holds the two caps (`+Y` then `-Y`) and the strip below holds
+/// the four sides. The caps keep `U` reversed so the skin seams line up with
+/// the front face along the hand and shoulder edges.
+const fn arm_face_uvs(
+    ArmDimensions {
+        width: w,
+        height: h,
+        depth: d,
+    }: ArmDimensions,
+) -> [[f32; 4]; 6] {
+    let u = ARM_SKIN_U;
+    let v = ARM_SKIN_V;
+    [
+        skin_uv([u + d + w, v + d, u + d, v]),                 // +Y
+        skin_uv([u + 2 * d + w, v, u + d + w, v + d]),         // -Y
+        skin_uv([u, v + d, u + d, v + d + h]),                 // +X
+        skin_uv([u + d + w, v + d, u + 2 * d + w, v + d + h]), // -X
+        skin_uv([u + d, v + d, u + d + w, v + d + h]),         // +Z
+        skin_uv([u + 2 * d + w, v + d, u + 2 * d + 2 * w, v + d + h]), // -Z
+    ]
+}
+
+const fn skin_uv([u0, v0, u1, v1]: [u32; 4]) -> [f32; 4] {
     let size = ARM_SKIN_SIZE as f32;
     [
         u0 as f32 / size,
@@ -34,6 +152,80 @@ const fn arm_skin_uv([u0, v0, u1, v1]: [u8; 4]) -> [f32; 4] {
         v1 as f32 / size,
     ]
 }
+
+// `ItemInHandRenderer` constants. Each one is a `static final` field in the
+// 1.21.1 client, so the official name survives next to the obfuscated one
+// (`gev.c` … `gev.at`) and the compiler inlines the value at every
+// `renderPlayerArm` / `renderArmWithItem` call site. Angles stay in degrees
+// until an operation is recorded.
+const ITEM_SWING_X_POS_SCALE: f32 = -0.4;
+const ITEM_SWING_Y_POS_SCALE: f32 = 0.2;
+const ITEM_SWING_Z_POS_SCALE: f32 = -0.2;
+const ITEM_HEIGHT_SCALE: f32 = -0.6;
+const ITEM_POS_X: f32 = 0.56;
+const ITEM_POS_Y: f32 = -0.52;
+const ITEM_POS_Z: f32 = -0.72;
+const ITEM_PRESWING_ROT_Y: f32 = 45.0;
+const ITEM_SWING_X_ROT_AMOUNT: f32 = -80.0;
+const ITEM_SWING_Y_ROT_AMOUNT: f32 = -20.0;
+const ITEM_SWING_Z_ROT_AMOUNT: f32 = -20.0;
+const EAT_JIGGLE_X_ROT_AMOUNT: f32 = 10.0;
+const EAT_JIGGLE_Y_ROT_AMOUNT: f32 = 90.0;
+const EAT_JIGGLE_Z_ROT_AMOUNT: f32 = 30.0;
+const EAT_JIGGLE_X_POS_SCALE: f32 = 0.6;
+const EAT_JIGGLE_Y_POS_SCALE: f32 = -0.5;
+const EAT_JIGGLE_Z_POS_SCALE: f32 = 0.0;
+const EAT_JIGGLE_EXPONENT: f64 = 27.0;
+const EAT_EXTRA_JIGGLE_CUTOFF: f32 = 0.8;
+const EAT_EXTRA_JIGGLE_SCALE: f32 = 0.1;
+const ARM_SWING_X_POS_SCALE: f32 = -0.3;
+const ARM_SWING_Y_POS_SCALE: f32 = 0.4;
+const ARM_SWING_Z_POS_SCALE: f32 = -0.4;
+const ARM_SWING_Y_ROT_AMOUNT: f32 = 70.0;
+const ARM_SWING_Z_ROT_AMOUNT: f32 = -20.0;
+const ARM_HEIGHT_SCALE: f32 = -0.6;
+const ARM_POS_SCALE: f32 = 0.8;
+const ARM_POS_X: f32 = 0.8;
+const ARM_POS_Z: f32 = -0.9;
+const ARM_PRESWING_ROT_Y: f32 = 45.0;
+const ARM_PREROTATION_X_OFFSET: f32 = -1.0;
+const ARM_PREROTATION_Y_OFFSET: f32 = 3.6;
+const ARM_PREROTATION_Z_OFFSET: f32 = 3.5;
+const ARM_POSTROTATION_X_OFFSET: f32 = 5.6;
+const ARM_ROT_X: f32 = 200.0;
+const ARM_ROT_Y: f32 = -135.0;
+const ARM_ROT_Z: f32 = 120.0;
+const BOW_CHARGE_X_POS_SCALE: f32 = 0.0;
+const BOW_CHARGE_Y_POS_SCALE: f32 = 0.0;
+const BOW_CHARGE_Z_POS_SCALE: f32 = 0.04;
+const BOW_CHARGE_SHAKE_X_SCALE: f32 = 0.0;
+const BOW_CHARGE_SHAKE_Y_SCALE: f32 = 0.004;
+const BOW_CHARGE_SHAKE_Z_SCALE: f32 = 0.0;
+const BOW_CHARGE_Z_SCALE: f32 = 0.2;
+const BOW_MIN_SHAKE_CHARGE: f32 = 0.1;
+
+// The charge branches' offsets and tilts are inline literals in the vanilla
+// source, recorded here with the value the bytecode loads at each call.
+const BOW_OFFSET: [f32; 3] = [-0.2785682, 0.18344387, 0.15731531];
+const BOW_TILT_X: f32 = -13.935;
+const BOW_TILT_Y: f32 = 35.3;
+const CROSSBOW_OFFSET: [f32; 3] = [-0.4785682, -0.094387, 0.05731531];
+const CROSSBOW_TILT_X: f32 = -11.935;
+const CROSSBOW_TILT_Y: f32 = 65.3;
+const SPEAR_OFFSET: [f32; 3] = [-0.5, 0.7, 0.1];
+const SPEAR_TILT_X: f32 = -55.0;
+const SPEAR_TILT_Y: f32 = 35.3;
+const CHARGE_TILT_Z: f32 = -9.785;
+/// Closing `Axis.YN.rotationDegrees(i * 45.0F)` of every charge branch.
+const CHARGE_FINAL_ROT_Y: f32 = 45.0;
+
+/// `getUseDuration` of the animations that carry their own charge curve.
+const FOOD_USE_TICKS: f32 = 32.0;
+const BOW_USE_TICKS: f32 = 20.0;
+/// `CrossbowItem.getChargeDuration`.
+const CROSSBOW_CHARGE_TICKS: f32 = 25.0;
+/// `UseAnim.SPEAR` wind-up length; the branch divides its tick count by ten.
+const SPEAR_USE_TICKS: f32 = 10.0;
 
 pub const VIEWMODEL_WGSL: &str = megu_client_mesh::wgsl_with_srgb_decode!(
     r#"
@@ -126,11 +318,260 @@ pub enum ViewmodelGeometryKind {
     HeldItem,
 }
 
+/// Flattened summary of a hand chain, for callers that only need where the
+/// hand ended up.
+///
+/// The ordered chain is the source of truth: `rotation` is the intrinsic
+/// `Z · Y · X` Euler decomposition of the composed basis and cannot express the
+/// operation order, so anything that has to reproduce the transform must use
+/// [`HandTransformChain::compose`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ViewmodelPose {
+    /// Chain origin in camera space: the arm box centre for a bare hand, the
+    /// item anchor plus its placeholder placement for a held item.
     pub translation: [f32; 3],
+    /// `Z · Y · X` Euler angles of the composed basis, in radians.
     pub rotation: [f32; 3],
+    /// Column norms of the composed basis.
     pub scale: [f32; 3],
+}
+
+/// One `PoseStack` operation, recorded in the order vanilla applies it.
+///
+/// A chain keeps vanilla's call order: operation `n` acts on the frame
+/// operation `n - 1` produced, exactly like a run of `poseStack.translate` and
+/// `mulPose` calls. Composing left to right therefore makes the *last*
+/// operation the one that touches geometry first.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum HandTransformOp {
+    /// `poseStack.translate`.
+    Translate([f32; 3]),
+    /// `poseStack.mulPose(Axis.XP.rotationDegrees(..))`, in radians.
+    RotateX(f32),
+    /// `poseStack.mulPose(Axis.YP.rotationDegrees(..))`, in radians.
+    RotateY(f32),
+    /// `poseStack.mulPose(Axis.ZP.rotationDegrees(..))`, in radians.
+    RotateZ(f32),
+    /// `poseStack.scale`.
+    Scale([f32; 3]),
+}
+
+/// Longest chain this pass records: the bare-arm chain is nine operations and
+/// the longest item branch is eight, plus the walk bob and the geometry
+/// placement that follow them.
+pub const HAND_TRANSFORM_CAPACITY: usize = 16;
+
+/// Ordered `PoseStack` operations for one first-person hand frame.
+#[derive(Clone, Copy, Debug)]
+pub struct HandTransformChain {
+    ops: [HandTransformOp; HAND_TRANSFORM_CAPACITY],
+    len: usize,
+}
+
+impl HandTransformChain {
+    /// Empty chain, i.e. the identity transform.
+    pub const fn new() -> Self {
+        Self {
+            ops: [HandTransformOp::Translate([0.0; 3]); HAND_TRANSFORM_CAPACITY],
+            len: 0,
+        }
+    }
+
+    /// Append one operation.
+    ///
+    /// Returns `false` once the chain is full; the bound is fixed so a frame
+    /// never allocates for it.
+    pub fn push(&mut self, op: HandTransformOp) -> bool {
+        if self.len == HAND_TRANSFORM_CAPACITY {
+            return false;
+        }
+        self.ops[self.len] = op;
+        self.len += 1;
+        true
+    }
+
+    /// Append every operation of `other` after this chain's operations.
+    pub fn append(&mut self, other: &Self) {
+        for op in other.ops() {
+            if !self.push(*op) {
+                return;
+            }
+        }
+    }
+
+    /// Recorded operations, in vanilla call order.
+    pub fn ops(&self) -> &[HandTransformOp] {
+        &self.ops[..self.len]
+    }
+
+    /// Number of recorded operations.
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether the chain holds no operation and therefore no transform.
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Fold the operations into the affine transform they describe.
+    pub fn compose(&self) -> HandTransform {
+        let mut transform = HandTransform::IDENTITY;
+        for op in self.ops() {
+            transform = transform.then(*op);
+        }
+        transform
+    }
+
+    /// Apply the whole chain to one point.
+    pub fn transform_point(&self, point: [f32; 3]) -> [f32; 3] {
+        self.compose().transform_point(point)
+    }
+}
+
+impl Default for HandTransformChain {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Affine transform produced by a [`HandTransformChain`], applied as
+/// `point' = basis * point + offset` with `basis[row][col]`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HandTransform {
+    /// Rotation and scale; column `j` is the image of the local `j` axis.
+    pub basis: [[f32; 3]; 3],
+    /// Translation part, i.e. where the chain puts its own origin.
+    pub offset: [f32; 3],
+}
+
+impl HandTransform {
+    /// Identity transform.
+    pub const IDENTITY: Self = Self {
+        basis: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        offset: [0.0; 3],
+    };
+
+    /// Apply the transform to one point.
+    pub fn transform_point(&self, point: [f32; 3]) -> [f32; 3] {
+        let mut out = self.offset;
+        for (value, row) in out.iter_mut().zip(self.basis) {
+            *value += row[0] * point[0] + row[1] * point[1] + row[2] * point[2];
+        }
+        out
+    }
+
+    /// Compose `self` followed by one more pose-stack operation.
+    fn then(self, op: HandTransformOp) -> Self {
+        let mut transform = self;
+        match op {
+            HandTransformOp::Translate([x, y, z]) => {
+                for (value, row) in transform.offset.iter_mut().zip(self.basis) {
+                    *value += row[0] * x + row[1] * y + row[2] * z;
+                }
+            }
+            HandTransformOp::Scale(scale) => {
+                for row in &mut transform.basis {
+                    for (value, factor) in row.iter_mut().zip(scale) {
+                        *value *= factor;
+                    }
+                }
+            }
+            HandTransformOp::RotateX(angle) => {
+                let (sin, cos) = angle.sin_cos();
+                transform.basis = multiply_basis(
+                    self.basis,
+                    [[1.0, 0.0, 0.0], [0.0, cos, -sin], [0.0, sin, cos]],
+                );
+            }
+            HandTransformOp::RotateY(angle) => {
+                let (sin, cos) = angle.sin_cos();
+                transform.basis = multiply_basis(
+                    self.basis,
+                    [[cos, 0.0, sin], [0.0, 1.0, 0.0], [-sin, 0.0, cos]],
+                );
+            }
+            HandTransformOp::RotateZ(angle) => {
+                let (sin, cos) = angle.sin_cos();
+                transform.basis = multiply_basis(
+                    self.basis,
+                    [[cos, -sin, 0.0], [sin, cos, 0.0], [0.0, 0.0, 1.0]],
+                );
+            }
+        }
+        transform
+    }
+
+    /// Column norms of the basis.
+    ///
+    /// Only the charge branches scale, and they scale `Z` alone, so this is
+    /// `[1, 1, 1 + charge * 0.2]` whenever it is not the unit vector.
+    pub fn scale(&self) -> [f32; 3] {
+        let mut scale = [0.0; 3];
+        for (col, value) in scale.iter_mut().enumerate() {
+            *value = (self.basis[0][col] * self.basis[0][col]
+                + self.basis[1][col] * self.basis[1][col]
+                + self.basis[2][col] * self.basis[2][col])
+                .sqrt();
+        }
+        scale
+    }
+
+    /// Intrinsic `Z · Y · X` Euler angles of the rotation part, with the column
+    /// scales divided out.
+    pub fn euler_xyz(&self) -> [f32; 3] {
+        let scale = self.scale();
+        let normalized = |row: usize, col: usize| {
+            if scale[col] > f32::MIN_POSITIVE {
+                self.basis[row][col] / scale[col]
+            } else {
+                0.0
+            }
+        };
+        let pitch = (-normalized(2, 0)).clamp(-1.0, 1.0).asin();
+        let roll = normalized(2, 1).atan2(normalized(2, 2));
+        let yaw = normalized(1, 0).atan2(normalized(0, 0));
+        [roll, pitch, yaw]
+    }
+
+    /// `mirror · self · mirror`, mirroring the local `X` axis.
+    ///
+    /// Vanilla writes the hand chain once and negates every `X` term for the
+    /// left arm, which is this conjugation; the model cuboid mirrors with it, so
+    /// mirroring the right-hand chain and geometry is exactly the vanilla left
+    /// arm.
+    pub fn mirrored_x(&self) -> Self {
+        let sign = [-1.0, 1.0, 1.0];
+        let mut basis = self.basis;
+        for (row, row_sign) in basis.iter_mut().zip(sign) {
+            for (value, col_sign) in row.iter_mut().zip(sign) {
+                *value *= row_sign * col_sign;
+            }
+        }
+        Self {
+            basis,
+            offset: [-self.offset[0], self.offset[1], self.offset[2]],
+        }
+    }
+
+    /// Flatten the transform into a [`ViewmodelPose`].
+    pub fn summary_pose(&self) -> ViewmodelPose {
+        ViewmodelPose {
+            translation: self.offset,
+            rotation: self.euler_xyz(),
+            scale: self.scale(),
+        }
+    }
+}
+
+fn multiply_basis(left: [[f32; 3]; 3], right: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
+    let mut out = [[0.0; 3]; 3];
+    for (i, row) in out.iter_mut().enumerate() {
+        for (j, value) in row.iter_mut().enumerate() {
+            *value = left[i][0] * right[0][j] + left[i][1] * right[1][j] + left[i][2] * right[2][j];
+        }
+    }
+    out
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -198,6 +639,7 @@ pub struct FirstPersonViewmodelPass {
     surface_fallback_pending: bool,
     arm_skin_fallback_pending: bool,
     glint_fallback_pending: bool,
+    arm_model: ArmModel,
 }
 
 impl FirstPersonViewmodelPass {
@@ -370,6 +812,7 @@ impl FirstPersonViewmodelPass {
             surface_fallback_pending: true,
             arm_skin_fallback_pending: true,
             glint_fallback_pending: true,
+            arm_model: ArmModel::Wide,
         }
     }
 
@@ -379,8 +822,22 @@ impl FirstPersonViewmodelPass {
             self.pipeline.clone(),
             self.bind_group_layout.clone(),
         );
+        offhand.arm_model = self.arm_model;
         offhand.use_glint_from(device, self);
         offhand
+    }
+
+    /// Arm structure this pass draws.
+    pub const fn arm_model(&self) -> ArmModel {
+        self.arm_model
+    }
+
+    /// Select the `player` or `player_slim` arm cuboid.
+    ///
+    /// The skin lane owns the matching 64×64 sheet; a slim sheet uploaded
+    /// through [`Self::upload_arm_skin_texture`] uses the same origin.
+    pub fn set_arm_model(&mut self, arm_model: ArmModel) {
+        self.arm_model = arm_model;
     }
 
     pub(crate) fn use_glint_from(&mut self, device: &wgpu::Device, main_hand: &Self) {
@@ -538,6 +995,7 @@ impl FirstPersonViewmodelPass {
             &mut self.vertices,
             &mut self.indices,
             offhand,
+            self.arm_model,
         ) else {
             return false;
         };
@@ -652,107 +1110,344 @@ pub fn classify_viewmodel(vm: &FirstPersonViewmodel) -> ViewmodelGeometryKind {
     }
 }
 
-pub fn viewmodel_pose(vm: &FirstPersonViewmodel, aspect: f32, time_secs: f32) -> ViewmodelPose {
-    let kind = classify_viewmodel(vm);
-    let aspect = finite_or(aspect, 16.0 / 9.0).clamp(0.25, 8.0);
-    let anchor_adjust = (aspect - 16.0 / 9.0).clamp(-0.35, 0.45) * 0.025;
-    let mut pose = match kind {
-        ViewmodelGeometryKind::BareArm => ViewmodelPose {
-            translation: [0.51 * aspect / (16.0 / 9.0), -0.43, -0.64],
-            rotation: [radians(132.0), radians(23.0), radians(20.0)],
-            scale: [1.0; 3],
-        },
-        ViewmodelGeometryKind::HeldBlock => ViewmodelPose {
-            translation: [0.36 + anchor_adjust, -0.28, -0.72],
-            rotation: [radians(24.0), radians(-38.0), radians(7.0)],
-            scale: [1.0; 3],
-        },
-        ViewmodelGeometryKind::HeldItem => ViewmodelPose {
-            translation: [0.34 + anchor_adjust, -0.35, -0.66],
-            rotation: [radians(13.0), radians(-18.0), radians(-42.0)],
-            scale: [1.0; 3],
-        },
-    };
+/// Vanilla `ItemInHandRenderer.renderPlayerArm`: the bare main hand.
+///
+/// The chain is the pose stack exactly as vanilla calls it, so the returned
+/// operations must stay in order — `3.6` is a translation in the frame the
+/// preceding rotations produce, not a camera-space offset. Callers that draw
+/// the arm cuboid append [`ArmModel::part_offset`] themselves, because the
+/// model part offset is applied by `ModelPart.translateAndRotate`, not by this
+/// chain.
+///
+/// `equip_progress` is vanilla's `equipProgress`: `1.0` is the fully lowered
+/// swap pose and `0.0` the settled hand, i.e. the inverse of
+/// [`FirstPersonViewmodel::equip_progress`].
+pub fn render_player_arm_chain(
+    arm: HandArm,
+    equip_progress: f32,
+    swing_progress: f32,
+) -> HandTransformChain {
+    let sign = arm.sign();
+    let equip = finite_or(equip_progress, 0.0);
+    let swing = unit_interval(swing_progress);
+    let rooted = swing.sqrt();
+    let swing_x = ARM_SWING_X_POS_SCALE * (rooted * PI).sin();
+    let swing_y = ARM_SWING_Y_POS_SCALE * (rooted * TAU).sin();
+    let swing_z = ARM_SWING_Z_POS_SCALE * (swing * PI).sin();
+    let mut chain = HandTransformChain::new();
+    chain.push(HandTransformOp::Translate([
+        sign * (swing_x + ARM_POS_SCALE * ARM_POS_X),
+        swing_y + ARM_HEIGHT_SCALE + equip * ARM_HEIGHT_SCALE,
+        swing_z + ARM_POS_SCALE * ARM_POS_Z,
+    ]));
+    chain.push(HandTransformOp::RotateY(radians(sign * ARM_PRESWING_ROT_Y)));
+    let preswing_y = (swing * swing * PI).sin();
+    let rooted_sin = (rooted * PI).sin();
+    chain.push(HandTransformOp::RotateY(radians(
+        sign * rooted_sin * ARM_SWING_Y_ROT_AMOUNT,
+    )));
+    chain.push(HandTransformOp::RotateZ(radians(
+        sign * preswing_y * ARM_SWING_Z_ROT_AMOUNT,
+    )));
+    chain.push(HandTransformOp::Translate([
+        sign * ARM_PREROTATION_X_OFFSET,
+        ARM_PREROTATION_Y_OFFSET,
+        ARM_PREROTATION_Z_OFFSET,
+    ]));
+    chain.push(HandTransformOp::RotateZ(radians(sign * ARM_ROT_Z)));
+    chain.push(HandTransformOp::RotateX(radians(ARM_ROT_X)));
+    chain.push(HandTransformOp::RotateY(radians(sign * ARM_ROT_Y)));
+    chain.push(HandTransformOp::Translate([
+        sign * ARM_POSTROTATION_X_OFFSET,
+        0.0,
+        0.0,
+    ]));
+    chain
+}
 
-    let swing = unit_interval(vm.swing_progress);
-    if swing > 0.0 && swing < 1.0 {
-        let rooted = swing.sqrt();
-        let swing_arc = (rooted * std::f32::consts::PI).sin();
-        let swing_sweep = (swing * std::f32::consts::PI).sin();
-        pose.translation[0] -= 0.105 * swing_sweep;
-        pose.translation[1] += 0.038 * (rooted * std::f32::consts::TAU).sin();
-        pose.translation[2] -= 0.165 * swing_arc;
-        pose.rotation[0] += radians(35.0) * swing_arc;
-        pose.rotation[1] -= radians(28.0) * swing_sweep;
-        pose.rotation[2] -= radians(18.0) * swing_sweep;
+/// Vanilla `ItemInHandRenderer.applyItemArmTransform`.
+fn push_item_arm_transform(chain: &mut HandTransformChain, sign: f32, equip_progress: f32) {
+    chain.push(HandTransformOp::Translate([
+        sign * ITEM_POS_X,
+        ITEM_POS_Y + equip_progress * ITEM_HEIGHT_SCALE,
+        ITEM_POS_Z,
+    ]));
+}
+
+/// Vanilla `ItemInHandRenderer.applyItemArmAttackTransform`.
+fn push_item_arm_attack_transform(chain: &mut HandTransformChain, sign: f32, swing: f32) {
+    let preswing = (swing * swing * PI).sin();
+    let rooted_sin = (swing.sqrt() * PI).sin();
+    chain.push(HandTransformOp::RotateY(radians(
+        sign * (ITEM_PRESWING_ROT_Y + preswing * ITEM_SWING_Y_ROT_AMOUNT),
+    )));
+    chain.push(HandTransformOp::RotateZ(radians(
+        sign * rooted_sin * ITEM_SWING_Z_ROT_AMOUNT,
+    )));
+    chain.push(HandTransformOp::RotateX(radians(
+        rooted_sin * ITEM_SWING_X_ROT_AMOUNT,
+    )));
+    chain.push(HandTransformOp::RotateY(radians(
+        sign * -ITEM_PRESWING_ROT_Y,
+    )));
+}
+
+/// Charge tail shared by the bow, crossbow and spear branches: the charge
+/// tremor, the push along `Z`, the matching `Z` scale and the closing
+/// `Axis.YN` turn.
+fn push_charge_tail(
+    chain: &mut HandTransformChain,
+    sign: f32,
+    use_ticks: f32,
+    charge: f32,
+    z_push: f32,
+) {
+    if charge > BOW_MIN_SHAKE_CHARGE {
+        let wave = ((use_ticks - BOW_MIN_SHAKE_CHARGE) * 1.3).sin();
+        let tremor = wave * (charge - BOW_MIN_SHAKE_CHARGE);
+        chain.push(HandTransformOp::Translate([
+            tremor * BOW_CHARGE_SHAKE_X_SCALE,
+            tremor * BOW_CHARGE_SHAKE_Y_SCALE,
+            tremor * BOW_CHARGE_SHAKE_Z_SCALE,
+        ]));
+    }
+    chain.push(HandTransformOp::Translate([
+        charge * BOW_CHARGE_X_POS_SCALE,
+        charge * BOW_CHARGE_Y_POS_SCALE,
+        charge * z_push,
+    ]));
+    chain.push(HandTransformOp::Scale([
+        1.0,
+        1.0,
+        1.0 + charge * BOW_CHARGE_Z_SCALE,
+    ]));
+    chain.push(HandTransformOp::RotateY(radians(
+        sign * -CHARGE_FINAL_ROT_Y,
+    )));
+}
+
+/// Vanilla `UseAnim` values this pass can drive.
+///
+/// Vanilla dispatches `BOW`, `CROSSBOW` and `SPEAR` by item and `EAT`/`DRINK`/
+/// `BLOCK` by `UseAnim`; the client HUD already collapsed that into
+/// [`FirstPersonUseKind`]. `SPYGLASS`, `TOOT_HORN` and `BRUSH` need the item
+/// model to read correctly and stay with the model lane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HandUseAnim {
+    /// `UseAnim.NONE`: the plain swing and attack chain.
+    #[default]
+    None,
+    /// `UseAnim.EAT`.
+    Eat,
+    /// `UseAnim.DRINK`.
+    Drink,
+    /// `UseAnim.BLOCK`.
+    Block,
+    /// `UseAnim.BOW`.
+    Bow,
+    /// `UseAnim.CROSSBOW`.
+    Crossbow,
+    /// `UseAnim.SPEAR`, the trident wind-up.
+    Spear,
+}
+
+impl HandUseAnim {
+    /// The animation for the client HUD's use kind.
+    pub const fn from_using_kind(kind: FirstPersonUseKind) -> Self {
+        match kind {
+            FirstPersonUseKind::None => Self::None,
+            FirstPersonUseKind::Eat => Self::Eat,
+            FirstPersonUseKind::Drink => Self::Drink,
+            FirstPersonUseKind::BowDraw => Self::Bow,
+            FirstPersonUseKind::CrossbowCharge => Self::Crossbow,
+            FirstPersonUseKind::ShieldBlock => Self::Block,
+            FirstPersonUseKind::TridentThrow => Self::Spear,
+        }
     }
 
-    pose.translation[0] += finite_or(vm.walk_bob_x, 0.0).clamp(-0.12, 0.12) * 0.58;
-    pose.translation[1] += finite_or(vm.walk_bob_y, 0.0).clamp(-0.12, 0.12) * 0.58;
-    let equip = unit_interval(vm.equip_progress);
-    pose.translation[1] -= (1.0 - equip) * 0.44;
-    pose.rotation[0] += (1.0 - equip) * radians(18.0);
+    /// `getUseDuration` of the animation, in ticks.
+    ///
+    /// Vanilla reads this from the item stack and counts ticks; the snapshot's
+    /// [`FirstPersonViewmodel::use_progress`] is the elapsed fraction, so the
+    /// tick count is rebuilt from it to keep the charge curves in phase.
+    pub const fn use_ticks(self) -> f32 {
+        match self {
+            Self::None | Self::Block => 0.0,
+            Self::Eat | Self::Drink => FOOD_USE_TICKS,
+            Self::Bow => BOW_USE_TICKS,
+            Self::Crossbow => CROSSBOW_CHARGE_TICKS,
+            Self::Spear => SPEAR_USE_TICKS,
+        }
+    }
+}
 
+/// Vanilla `ItemInHandRenderer.renderArmWithItem` for a held item or block.
+///
+/// `use_progress` is the elapsed fraction of the current use animation; the
+/// branch selects the same transform set vanilla's `UseAnim` switch selects.
+/// `Block` deliberately adds nothing beyond the arm transform: vanilla draws
+/// the raised shield from the shield's block-entity-without-level model
+/// (`ShieldModel`), so a hand offset here would be a second, invented raise.
+pub fn render_arm_with_item_chain(
+    arm: HandArm,
+    anim: HandUseAnim,
+    equip_progress: f32,
+    swing_progress: f32,
+    use_progress: f32,
+) -> HandTransformChain {
+    let sign = arm.sign();
+    let equip = finite_or(equip_progress, 0.0);
+    let swing = unit_interval(swing_progress);
+    let progress = unit_interval(use_progress);
+    let use_ticks = progress * anim.use_ticks();
+    let mut chain = HandTransformChain::new();
+    match anim {
+        HandUseAnim::None => {
+            let rooted = swing.sqrt();
+            chain.push(HandTransformOp::Translate([
+                sign * ITEM_SWING_X_POS_SCALE * (rooted * PI).sin(),
+                ITEM_SWING_Y_POS_SCALE * (rooted * TAU).sin(),
+                ITEM_SWING_Z_POS_SCALE * (swing * PI).sin(),
+            ]));
+            push_item_arm_transform(&mut chain, sign, equip);
+            push_item_arm_attack_transform(&mut chain, sign, swing);
+        }
+        HandUseAnim::Eat | HandUseAnim::Drink => {
+            // Vanilla counts down from `getUseItemRemainingTicks()`, so the
+            // curve runs on the remaining fraction, not the elapsed one.
+            let duration = anim.use_ticks();
+            let remaining = (1.0 - progress) * duration;
+            let fraction = remaining / duration;
+            if fraction < EAT_EXTRA_JIGGLE_CUTOFF {
+                chain.push(HandTransformOp::Translate([
+                    0.0,
+                    (remaining / 4.0 * PI).cos().abs() * EAT_EXTRA_JIGGLE_SCALE,
+                    0.0,
+                ]));
+            }
+            let jiggle = (1.0 - f64::from(fraction).powf(EAT_JIGGLE_EXPONENT)) as f32;
+            chain.push(HandTransformOp::Translate([
+                jiggle * EAT_JIGGLE_X_POS_SCALE * sign,
+                jiggle * EAT_JIGGLE_Y_POS_SCALE,
+                jiggle * EAT_JIGGLE_Z_POS_SCALE,
+            ]));
+            chain.push(HandTransformOp::RotateY(radians(
+                sign * jiggle * EAT_JIGGLE_Y_ROT_AMOUNT,
+            )));
+            chain.push(HandTransformOp::RotateX(radians(
+                jiggle * EAT_JIGGLE_X_ROT_AMOUNT,
+            )));
+            chain.push(HandTransformOp::RotateZ(radians(
+                sign * jiggle * EAT_JIGGLE_Z_ROT_AMOUNT,
+            )));
+            push_item_arm_transform(&mut chain, sign, equip);
+        }
+        HandUseAnim::Block => push_item_arm_transform(&mut chain, sign, equip),
+        HandUseAnim::Bow => {
+            push_item_arm_transform(&mut chain, sign, equip);
+            chain.push(HandTransformOp::Translate([
+                sign * BOW_OFFSET[0],
+                BOW_OFFSET[1],
+                BOW_OFFSET[2],
+            ]));
+            chain.push(HandTransformOp::RotateX(radians(BOW_TILT_X)));
+            chain.push(HandTransformOp::RotateY(radians(sign * BOW_TILT_Y)));
+            chain.push(HandTransformOp::RotateZ(radians(sign * CHARGE_TILT_Z)));
+            let tension = (use_ticks / BOW_USE_TICKS).min(1.0);
+            let charge = ((tension * tension + tension * 2.0) / 3.0).min(1.0);
+            push_charge_tail(&mut chain, sign, use_ticks, charge, BOW_CHARGE_Z_POS_SCALE);
+        }
+        HandUseAnim::Crossbow => {
+            push_item_arm_transform(&mut chain, sign, equip);
+            chain.push(HandTransformOp::Translate([
+                sign * CROSSBOW_OFFSET[0],
+                CROSSBOW_OFFSET[1],
+                CROSSBOW_OFFSET[2],
+            ]));
+            chain.push(HandTransformOp::RotateX(radians(CROSSBOW_TILT_X)));
+            chain.push(HandTransformOp::RotateY(radians(sign * CROSSBOW_TILT_Y)));
+            chain.push(HandTransformOp::RotateZ(radians(sign * CHARGE_TILT_Z)));
+            let charge = (use_ticks / CROSSBOW_CHARGE_TICKS).min(1.0);
+            push_charge_tail(&mut chain, sign, use_ticks, charge, BOW_CHARGE_Z_POS_SCALE);
+        }
+        HandUseAnim::Spear => {
+            push_item_arm_transform(&mut chain, sign, equip);
+            chain.push(HandTransformOp::Translate([
+                sign * SPEAR_OFFSET[0],
+                SPEAR_OFFSET[1],
+                SPEAR_OFFSET[2],
+            ]));
+            chain.push(HandTransformOp::RotateX(radians(SPEAR_TILT_X)));
+            chain.push(HandTransformOp::RotateY(radians(sign * SPEAR_TILT_Y)));
+            chain.push(HandTransformOp::RotateZ(radians(sign * CHARGE_TILT_Z)));
+            let charge = (use_ticks / SPEAR_USE_TICKS).min(1.0);
+            push_charge_tail(&mut chain, sign, use_ticks, charge, BOW_CHARGE_Z_SCALE);
+        }
+    }
+    chain
+}
+
+/// Camera bob applied to the hand.
+///
+/// Vanilla bobs the whole pose stack in `GameRenderer.bobView`; this pass draws
+/// the hand on its own projection, so the same offset rides the chain instead.
+const HAND_BOB_SCALE: f32 = 0.58;
+
+/// Engine stand-in for the `firstperson_righthand` `display` transform.
+///
+/// Vanilla reads that transform from the item model JSON to place the drawn
+/// item around the arm origin; with the cuboid this pass draws instead, an item
+/// sitting on the bare arm origin lands just below the frustum at the settled
+/// pose. The item-model lane replaces this offset with the real transform.
+const ITEM_PLACEHOLDER_OFFSET: [f32; 3] = [0.0, 0.28, 0.0];
+
+/// The chain this pass draws: hand bob, the vanilla hand chain for the current
+/// [`ViewmodelGeometryKind`], then the placement of the cuboid it emits.
+pub fn viewmodel_transform_chain(
+    vm: &FirstPersonViewmodel,
+    arm_model: ArmModel,
+) -> HandTransformChain {
+    let mut chain = HandTransformChain::new();
+    chain.push(HandTransformOp::Translate([
+        finite_or(vm.walk_bob_x, 0.0).clamp(-0.12, 0.12) * HAND_BOB_SCALE,
+        finite_or(vm.walk_bob_y, 0.0).clamp(-0.12, 0.12) * HAND_BOB_SCALE,
+        0.0,
+    ]));
+    let equip_progress = 1.0 - unit_interval(vm.equip_progress);
+    let swing_progress = unit_interval(vm.swing_progress);
     let use_progress = unit_interval(vm.use_progress);
-    let time_secs = finite_or(time_secs, 0.0);
-    match vm.using_kind {
-        FirstPersonUseKind::None => {}
-        FirstPersonUseKind::Eat | FirstPersonUseKind::Drink => {
-            let bring = 0.40 + 0.60 * use_progress;
-            let munch_rate = if vm.using_kind == FirstPersonUseKind::Eat {
-                4.0
-            } else {
-                2.5
-            };
-            let munch = (use_progress * std::f32::consts::TAU * munch_rate).sin();
-            pose.translation[0] -= 0.18 * bring;
-            pose.translation[1] += 0.13 * bring + 0.018 * munch;
-            pose.translation[2] += 0.105 * bring + 0.012 * munch;
-            pose.rotation[0] += radians(19.0) * bring + radians(3.0) * munch;
-            pose.rotation[2] += radians(9.0) * bring;
+    match classify_viewmodel(vm) {
+        ViewmodelGeometryKind::BareArm => {
+            chain.append(&render_player_arm_chain(
+                HandArm::Right,
+                equip_progress,
+                swing_progress,
+            ));
+            chain.push(HandTransformOp::Translate(arm_model.part_offset()));
         }
-        FirstPersonUseKind::BowDraw | FirstPersonUseKind::CrossbowCharge => {
-            let pull = use_progress;
-            let tremor_scale = if vm.using_kind == FirstPersonUseKind::CrossbowCharge {
-                0.006
-            } else {
-                0.004
-            };
-            let tremor = (time_secs * 57.0).sin() * tremor_scale * pull * pull;
-            pose.translation[0] -= 0.065 * pull + tremor;
-            pose.translation[1] += 0.026 * pull + tremor * 0.5;
-            pose.translation[2] += 0.17 * pull;
-            pose.rotation[1] += radians(17.0) * pull;
-            pose.rotation[2] += radians(7.0) * pull;
-        }
-        FirstPersonUseKind::ShieldBlock => {
-            let guard = 0.45 + 0.55 * use_progress;
-            pose.translation[0] -= 0.43 * guard;
-            pose.translation[1] += 0.105 * guard;
-            pose.translation[2] += 0.045 * guard;
-            pose.rotation[1] += radians(55.0) * guard;
-            pose.rotation[2] += radians(20.0) * guard;
-        }
-        FirstPersonUseKind::TridentThrow => {
-            let pull = use_progress;
-            pose.translation[1] += 0.055 * pull;
-            pose.translation[2] += 0.165 * pull;
-            pose.rotation[0] -= radians(38.0) * pull;
-            pose.rotation[2] += radians(12.0) * pull;
+        ViewmodelGeometryKind::HeldBlock | ViewmodelGeometryKind::HeldItem => {
+            chain.append(&render_arm_with_item_chain(
+                HandArm::Right,
+                HandUseAnim::from_using_kind(vm.using_kind),
+                equip_progress,
+                swing_progress,
+                use_progress,
+            ));
+            chain.push(HandTransformOp::Translate(ITEM_PLACEHOLDER_OFFSET));
         }
     }
+    chain
+}
 
-    for value in pose
-        .translation
-        .iter_mut()
-        .chain(pose.rotation.iter_mut())
-        .chain(pose.scale.iter_mut())
-    {
-        if !value.is_finite() {
-            *value = 0.0;
-        }
-    }
-    pose
+/// Flattened summary of the hand chain.
+///
+/// `aspect` and `time_secs` are accepted for callers that used to shape the
+/// pose here: the projection owns the aspect ratio and vanilla's swing and use
+/// curves are progress-driven, with no clock term in the transform.
+pub fn viewmodel_pose(vm: &FirstPersonViewmodel, _aspect: f32, _time_secs: f32) -> ViewmodelPose {
+    viewmodel_transform_chain(vm, ArmModel::Wide)
+        .compose()
+        .summary_pose()
 }
 
 /// Generate camera-space geometry with face UVs. Atlas subrects are applied
@@ -766,7 +1461,15 @@ pub fn build_viewmodel_geometry(
     vertices: &mut [ViewmodelVertex],
     indices: &mut [u16],
 ) -> Option<ViewmodelGeometryInfo> {
-    build_hand_geometry(vm, aspect, time_secs, vertices, indices, false)
+    build_hand_geometry(
+        vm,
+        aspect,
+        time_secs,
+        vertices,
+        indices,
+        false,
+        ArmModel::Wide,
+    )
 }
 
 /// Generate the mirrored left-hand geometry for an equipped item.
@@ -777,22 +1480,31 @@ pub fn build_offhand_viewmodel_geometry(
     vertices: &mut [ViewmodelVertex],
     indices: &mut [u16],
 ) -> Option<ViewmodelGeometryInfo> {
-    build_hand_geometry(vm, aspect, time_secs, vertices, indices, true)
+    build_hand_geometry(
+        vm,
+        aspect,
+        time_secs,
+        vertices,
+        indices,
+        true,
+        ArmModel::Wide,
+    )
 }
 
 fn build_hand_geometry(
     vm: &FirstPersonViewmodel,
-    aspect: f32,
-    time_secs: f32,
+    _aspect: f32,
+    _time_secs: f32,
     vertices: &mut [ViewmodelVertex],
     indices: &mut [u16],
     offhand: bool,
+    arm_model: ArmModel,
 ) -> Option<ViewmodelGeometryInfo> {
     if !vm.visible || (offhand && vm.held_item_name.is_none()) {
         return None;
     }
     let kind = classify_viewmodel(vm);
-    let mut pose = viewmodel_pose(vm, aspect, time_secs);
+    let transform = viewmodel_transform_chain(vm, arm_model).compose();
     let mut writer = GeometryWriter {
         vertices,
         indices,
@@ -801,10 +1513,10 @@ fn build_hand_geometry(
     };
     let written = match kind {
         ViewmodelGeometryKind::BareArm => writer.append_box(
-            ARM_HALF_EXTENT,
+            arm_model.half_extents(),
             [1.0, 0.55, 0.82, 0.90, 0.68, 0.78],
             [1.0; 4],
-            RIGHT_ARM_UVS,
+            arm_model.face_uvs(),
         ),
         ViewmodelGeometryKind::HeldBlock => writer.append_box(
             [0.15; 3],
@@ -838,25 +1550,36 @@ fn build_hand_geometry(
         return None;
     }
     for vertex in &mut writer.vertices[..writer.vertex_count] {
-        vertex.position = transform_point(vertex.position, pose);
-        for value in vertex.position {
-            if !value.is_finite() {
-                return None;
-            }
+        vertex.position = transform.transform_point(vertex.position);
+        if !vertex.position.iter().all(|value| value.is_finite()) {
+            return None;
         }
     }
-    if offhand {
-        // Reflect in camera space after applying the use and equip pose.
+    let transform = if offhand {
+        // Vanilla writes the hand chain once and negates every X term for the
+        // left arm, so the exact left-hand transform is the mirrored right-hand
+        // one; mirroring the symmetric cuboid with it and flipping the winding
+        // is the same geometry, not an approximation.
         for vertex in &mut writer.vertices[..writer.vertex_count] {
             vertex.position[0] = -vertex.position[0];
         }
         for triangle in writer.indices[..writer.index_count].as_chunks_mut::<3>().0 {
             triangle.swap(1, 2);
         }
-        pose.translation[0] = -pose.translation[0];
-        pose.rotation[1] = -pose.rotation[1];
-        pose.rotation[2] = -pose.rotation[2];
-        pose.scale[0] = -pose.scale[0];
+        transform.mirrored_x()
+    } else {
+        transform
+    };
+    let mut pose = transform.summary_pose();
+    for value in pose
+        .translation
+        .iter_mut()
+        .chain(pose.rotation.iter_mut())
+        .chain(pose.scale.iter_mut())
+    {
+        if !value.is_finite() {
+            *value = 0.0;
+        }
     }
     Some(ViewmodelGeometryInfo {
         kind,
@@ -946,25 +1669,6 @@ impl GeometryWriter<'_> {
             self.index_count += 1;
         }
     }
-}
-
-fn transform_point(point: [f32; 3], pose: ViewmodelPose) -> [f32; 3] {
-    let mut p = [
-        point[0] * pose.scale[0],
-        point[1] * pose.scale[1],
-        point[2] * pose.scale[2],
-    ];
-    let (sx, cx) = pose.rotation[0].sin_cos();
-    p = [p[0], p[1] * cx - p[2] * sx, p[1] * sx + p[2] * cx];
-    let (sy, cy) = pose.rotation[1].sin_cos();
-    p = [p[0] * cy + p[2] * sy, p[1], -p[0] * sy + p[2] * cy];
-    let (sz, cz) = pose.rotation[2].sin_cos();
-    p = [p[0] * cz - p[1] * sz, p[0] * sz + p[1] * cz, p[2]];
-    [
-        p[0] + pose.translation[0],
-        p[1] + pose.translation[1],
-        p[2] + pose.translation[2],
-    ]
 }
 
 fn make_uniforms(
@@ -1082,7 +1786,7 @@ fn make_bind_group(
 }
 
 fn radians(degrees: f32) -> f32 {
-    degrees * std::f32::consts::PI / 180.0
+    degrees * PI / 180.0
 }
 
 fn finite_or(value: f32, fallback: f32) -> f32 {
@@ -1115,32 +1819,319 @@ mod tests {
         }
     }
 
+    /// The 1.21.1 `player` arm unwrap: the wide arm fills all 16 columns the
+    /// skin reserves for it.
+    const WIDE_ARM_UVS: [[u32; 4]; 6] = [
+        [48, 20, 44, 16], // +Y
+        [52, 16, 48, 20], // -Y
+        [40, 20, 44, 32], // +X
+        [48, 20, 52, 32], // -X
+        [44, 20, 48, 32], // +Z
+        [52, 20, 56, 32], // -Z
+    ];
+
+    /// The `player_slim` unwrap: a 3-wide arm wraps over 14 of the 16 columns.
+    const SLIM_ARM_UVS: [[u32; 4]; 6] = [
+        [47, 20, 44, 16], // +Y
+        [51, 16, 47, 20], // -Y
+        [40, 20, 44, 32], // +X
+        [47, 20, 51, 32], // -X
+        [44, 20, 47, 32], // +Z
+        [51, 20, 54, 32], // -Z
+    ];
+
+    const fn texel_uv([u0, v0, u1, v1]: [u32; 4]) -> [f32; 4] {
+        [
+            u0 as f32 / 64.0,
+            v0 as f32 / 64.0,
+            u1 as f32 / 64.0,
+            v1 as f32 / 64.0,
+        ]
+    }
+
+    /// The four corner UVs `append_quad` writes for a skin rect.
+    fn quad_uvs(rect: [u32; 4]) -> [[f32; 2]; 4] {
+        let uv = texel_uv(rect);
+        [
+            [uv[0], uv[3]],
+            [uv[2], uv[3]],
+            [uv[2], uv[1]],
+            [uv[0], uv[1]],
+        ]
+    }
+
+    fn assert_transform_eq(actual: HandTransform, expected: HandTransform) {
+        for (actual, expected) in actual
+            .basis
+            .iter()
+            .flatten()
+            .zip(expected.basis.iter().flatten())
+        {
+            assert!((actual - expected).abs() < 1e-5, "{actual} != {expected}");
+        }
+        for (actual, expected) in actual.offset.iter().zip(expected.offset) {
+            assert!((actual - expected).abs() < 1e-5, "{actual} != {expected}");
+        }
+    }
+
     #[test]
-    fn bare_arm_uses_wide_skin_uvs_and_four_by_twelve_by_four_proportions() {
+    fn arm_models_match_the_vanilla_player_and_slim_cuboids() {
+        assert_eq!(
+            ArmModel::Wide.dimensions(),
+            ArmDimensions {
+                width: 4,
+                height: 12,
+                depth: 4,
+            }
+        );
+        assert_eq!(
+            ArmModel::Slim.dimensions(),
+            ArmDimensions {
+                width: 3,
+                height: 12,
+                depth: 4,
+            }
+        );
+        // Half extents in blocks: a 4x12x4 pixel arm is 0.25 x 0.75 x 0.25.
+        assert_eq!(ArmModel::Wide.half_extents(), [0.125, 0.375, 0.125]);
+        assert_eq!(ArmModel::Slim.half_extents(), [0.09375, 0.375, 0.125]);
+        // Cube centre plus PartPose.offset: (-5,2,0) + (-1,4,0) pixels, and
+        // (-5,2.5,0) + (-0.5,4,0) for the slim model.
+        assert_eq!(ArmModel::Wide.part_offset(), [-0.375, 0.375, 0.0]);
+        assert_eq!(ArmModel::Slim.part_offset(), [-0.34375, 0.40625, 0.0]);
+    }
+
+    #[test]
+    fn arm_skin_rects_follow_the_vanilla_box_unwrap() {
+        for (model, texels) in [
+            (ArmModel::Wide, WIDE_ARM_UVS),
+            (ArmModel::Slim, SLIM_ARM_UVS),
+        ] {
+            assert_eq!(model.face_uvs(), texels.map(texel_uv));
+            // The unwrap spans `2 * depth + 2 * width` columns from the skin
+            // origin: all 16 for the wide arm, 14 for the slim one.
+            let columns = ARM_SKIN_U + 2 * model.dimensions().depth + 2 * model.dimensions().width;
+            for [u0, v0, u1, v1] in texels {
+                assert!(u0 >= ARM_SKIN_U && u1 >= ARM_SKIN_U);
+                assert!(u0 <= columns && u1 <= columns);
+                assert!(matches!(v0, 16 | 20));
+                assert!(matches!(v1, 16 | 20 | 32));
+            }
+        }
+    }
+
+    #[test]
+    fn render_player_arm_chain_keeps_vanilla_operation_order() {
+        let chain = render_player_arm_chain(HandArm::Right, 0.0, 0.0);
+        assert_eq!(
+            chain.ops(),
+            [
+                HandTransformOp::Translate([0.64000005, -0.6, -0.71999997]),
+                HandTransformOp::RotateY(radians(45.0)),
+                HandTransformOp::RotateY(0.0),
+                HandTransformOp::RotateZ(0.0),
+                HandTransformOp::Translate([-1.0, 3.6, 3.5]),
+                HandTransformOp::RotateZ(radians(120.0)),
+                HandTransformOp::RotateX(radians(200.0)),
+                HandTransformOp::RotateY(radians(-135.0)),
+                HandTransformOp::Translate([5.6, 0.0, 0.0]),
+            ]
+        );
+
+        // `equipProgress * ARM_HEIGHT_SCALE` lowers the swapped-in hand.
+        let lowered = render_player_arm_chain(HandArm::Right, 1.0, 0.0);
+        assert_eq!(
+            lowered.ops()[0],
+            HandTransformOp::Translate([0.64000005, -1.2, -0.71999997])
+        );
+
+        // Swing terms are `-0.3 * sin(sqrt(p) * PI)` and friends, offset from
+        // the settled `(ARM_POS_SCALE * ARM_POS_X, ARM_HEIGHT_SCALE,
+        // ARM_POS_SCALE * ARM_POS_Z)` base.
+        let rooted = 0.5_f32.sqrt();
+        let swinging = render_player_arm_chain(HandArm::Right, 0.0, 0.5);
+        assert_eq!(
+            swinging.ops()[0],
+            HandTransformOp::Translate([
+                -0.3 * (rooted * PI).sin() + 0.64000005,
+                0.4 * (rooted * TAU).sin() - 0.6,
+                -0.4 * (0.5 * PI).sin() - 0.71999997,
+            ])
+        );
+        assert_eq!(
+            swinging.ops()[2],
+            HandTransformOp::RotateY(radians((rooted * PI).sin() * 70.0))
+        );
+        assert_eq!(
+            swinging.ops()[3],
+            HandTransformOp::RotateZ(radians((0.25 * PI).sin() * -20.0))
+        );
+    }
+
+    #[test]
+    fn item_chain_keeps_vanilla_swing_and_attack_curves() {
+        let chain = render_arm_with_item_chain(HandArm::Right, HandUseAnim::None, 0.0, 0.5, 0.0);
+        let rooted = 0.5_f32.sqrt();
+        let preswing = (0.5 * 0.5 * PI).sin();
+        let rooted_sin = (rooted * PI).sin();
+        assert_eq!(
+            chain.ops(),
+            [
+                HandTransformOp::Translate([
+                    -0.4 * (rooted * PI).sin(),
+                    0.2 * (rooted * TAU).sin(),
+                    -0.2 * (0.5 * PI).sin(),
+                ]),
+                HandTransformOp::Translate([0.56, -0.52, -0.72]),
+                HandTransformOp::RotateY(radians(45.0 + preswing * -20.0)),
+                HandTransformOp::RotateZ(radians(rooted_sin * -20.0)),
+                HandTransformOp::RotateX(radians(rooted_sin * -80.0)),
+                HandTransformOp::RotateY(radians(-45.0)),
+            ]
+        );
+
+        // `applyItemArmTransform` settles 0.6 blocks above the swap pose.
+        let swapped = render_arm_with_item_chain(HandArm::Right, HandUseAnim::None, 1.0, 0.0, 0.0);
+        assert_eq!(
+            swapped.ops()[1],
+            HandTransformOp::Translate([0.56, -1.12, -0.72])
+        );
+
+        // A blocking shield adds nothing beyond the arm transform: vanilla
+        // raises the shield from the shield model, not from this chain.
+        let block = render_arm_with_item_chain(HandArm::Right, HandUseAnim::Block, 0.0, 0.0, 1.0);
+        assert_eq!(
+            block.ops(),
+            [HandTransformOp::Translate([0.56, -0.52, -0.72])]
+        );
+        assert_transform_eq(
+            block.compose(),
+            render_arm_with_item_chain(HandArm::Right, HandUseAnim::None, 0.0, 0.0, 0.0).compose(),
+        );
+    }
+
+    #[test]
+    fn eat_curve_runs_on_the_remaining_fraction() {
+        // `fraction = 1 - progress`, so the chew jiggle only starts once the
+        // food is up and `1 - fraction^27` saturates as the bite finishes.
+        let early = render_arm_with_item_chain(HandArm::Right, HandUseAnim::Eat, 0.0, 0.0, 0.1);
+        assert_eq!(early.ops().len(), 5);
+        let late = render_arm_with_item_chain(HandArm::Right, HandUseAnim::Eat, 0.0, 0.0, 0.5);
+        assert_eq!(late.ops().len(), 6);
+        match late.ops()[0] {
+            HandTransformOp::Translate([x, y, z]) => {
+                assert_eq!((x, z), (0.0, 0.0));
+                assert!(y > 0.09 && y <= 0.1, "chew jiggle out of range: {y}");
+            }
+            other => panic!("expected the chew translate, got {other:?}"),
+        }
+        let jiggle = (1.0 - 0.5_f64.powi(27)) as f32;
+        assert_eq!(
+            late.ops()[1],
+            HandTransformOp::Translate([jiggle * 0.6, jiggle * -0.5, 0.0])
+        );
+        assert_eq!(
+            late.ops()[2],
+            HandTransformOp::RotateY(radians(jiggle * 90.0))
+        );
+        assert_eq!(
+            late.ops()[3],
+            HandTransformOp::RotateX(radians(jiggle * 10.0))
+        );
+        assert_eq!(
+            late.ops()[4],
+            HandTransformOp::RotateZ(radians(jiggle * 30.0))
+        );
+        assert_eq!(
+            late.ops()[5],
+            HandTransformOp::Translate([0.56, -0.52, -0.72])
+        );
+    }
+
+    #[test]
+    fn charge_branches_scale_z_and_hold_no_clock_term() {
+        for (anim, z_push, offset) in [
+            (HandUseAnim::Bow, 0.04, BOW_OFFSET),
+            (HandUseAnim::Crossbow, 0.04, CROSSBOW_OFFSET),
+            (HandUseAnim::Spear, 0.2, SPEAR_OFFSET),
+        ] {
+            let full = render_arm_with_item_chain(HandArm::Right, anim, 0.0, 0.0, 1.0);
+            let ops = full.ops();
+            // Charge tail: tremor, `Z` push, `Z` scale, closing `Axis.YN` turn.
+            assert_eq!(ops[1], HandTransformOp::Translate(offset));
+            assert_eq!(
+                ops[ops.len() - 3],
+                HandTransformOp::Translate([0.0, 0.0, z_push])
+            );
+            assert_eq!(ops[ops.len() - 2], HandTransformOp::Scale([1.0, 1.0, 1.2]));
+            assert_eq!(ops[ops.len() - 1], HandTransformOp::RotateY(radians(-45.0)));
+
+            let mut vm = FirstPersonViewmodel {
+                visible: true,
+                held_item_name: Some("minecraft:bow".to_owned()),
+                using_kind: match anim {
+                    HandUseAnim::Bow => FirstPersonUseKind::BowDraw,
+                    HandUseAnim::Crossbow => FirstPersonUseKind::CrossbowCharge,
+                    _ => FirstPersonUseKind::TridentThrow,
+                },
+                use_progress: 0.5,
+                equip_progress: 1.0,
+                ..Default::default()
+            };
+            // The tremor is charge-driven; the clock no longer moves the hand.
+            let early = viewmodel_pose(&vm, 16.0 / 9.0, 0.13);
+            assert_eq!(early, viewmodel_pose(&vm, 16.0 / 9.0, 0.47));
+            vm.use_progress = 0.9;
+            assert_ne!(early, viewmodel_pose(&vm, 16.0 / 9.0, 0.13));
+        }
+    }
+
+    #[test]
+    fn left_hand_chain_is_the_mirrored_right_hand_chain() {
+        for swing in [0.0, 0.25, 0.5, 1.0] {
+            let right = render_player_arm_chain(HandArm::Right, 0.3, swing).compose();
+            let left = render_player_arm_chain(HandArm::Left, 0.3, swing).compose();
+            assert_transform_eq(left, right.mirrored_x());
+        }
+        for anim in [
+            HandUseAnim::None,
+            HandUseAnim::Eat,
+            HandUseAnim::Block,
+            HandUseAnim::Bow,
+            HandUseAnim::Crossbow,
+            HandUseAnim::Spear,
+        ] {
+            for progress in [0.0, 0.4, 1.0] {
+                let right =
+                    render_arm_with_item_chain(HandArm::Right, anim, 0.2, 0.5, progress).compose();
+                let left =
+                    render_arm_with_item_chain(HandArm::Left, anim, 0.2, 0.5, progress).compose();
+                assert_transform_eq(left, right.mirrored_x());
+            }
+        }
+    }
+
+    #[test]
+    fn bare_arm_geometry_is_the_wide_cuboid_through_the_vanilla_chain() {
+        let vm = bare_arm();
         let mut vertices = [ViewmodelVertex::ZERO; VIEWMODEL_MAX_VERTICES];
         let mut indices = [0; VIEWMODEL_MAX_INDICES];
-        let info = build_viewmodel_geometry(
-            &bare_arm(),
-            16.0 / 9.0,
-            None,
-            0.0,
-            &mut vertices,
-            &mut indices,
-        )
-        .unwrap();
+        let info =
+            build_viewmodel_geometry(&vm, 16.0 / 9.0, None, 0.0, &mut vertices, &mut indices)
+                .unwrap();
         assert_eq!(info.kind, ViewmodelGeometryKind::BareArm);
         assert_eq!((info.vertex_count, info.index_count), (24, 36));
         let faces = [
-            ([[48, 16], [44, 16], [44, 20], [48, 20]], 1.0),
-            ([[52, 20], [48, 20], [48, 16], [52, 16]], 0.55),
-            ([[40, 32], [44, 32], [44, 20], [40, 20]], 0.82),
-            ([[48, 32], [52, 32], [52, 20], [48, 20]], 0.90),
-            ([[44, 32], [48, 32], [48, 20], [44, 20]], 0.68),
-            ([[52, 32], [56, 32], [56, 20], [52, 20]], 0.78),
+            (WIDE_ARM_UVS[0], 1.0),
+            (WIDE_ARM_UVS[1], 0.55),
+            (WIDE_ARM_UVS[2], 0.82),
+            (WIDE_ARM_UVS[3], 0.90),
+            (WIDE_ARM_UVS[4], 0.68),
+            (WIDE_ARM_UVS[5], 0.78),
         ];
         for (face, (texels, shade)) in vertices[..24].as_chunks::<4>().0.iter().zip(faces) {
-            for (vertex, uv) in face.iter().zip(texels) {
-                assert_eq!(vertex.uv, uv.map(|coord| coord as f32 / 64.0));
+            for (vertex, uv) in face.iter().zip(quad_uvs(texels)) {
+                assert_eq!(vertex.uv, uv);
                 assert_eq!(vertex.color, [shade, shade, shade, 1.0]);
             }
         }
@@ -1153,20 +2144,107 @@ mod tests {
                 .sum::<f32>()
                 .sqrt()
         };
+        // 4 x 12 x 4 pixels on a 16-pixel block: a quarter block wide and three
+        // quarters tall, not the half-size cuboid the pass used to emit.
         for (actual, expected) in [
-            (distance(0, 1), 0.125),
-            (distance(1, 2), 0.125),
-            (distance(9, 10), 0.375),
+            (distance(0, 1), 0.25),
+            (distance(1, 2), 0.25),
+            (distance(9, 10), 0.75),
         ] {
-            assert!((actual - expected).abs() < 1e-6);
+            assert!((actual - expected).abs() < 1e-5, "{actual} != {expected}");
         }
 
-        let wrist = transform_point([0.0, -0.1875, 0.0], info.pose);
-        let shoulder = transform_point([0.0, 0.1875, 0.0], info.pose);
-        assert!(wrist[0] > 0.0 && wrist[0] < shoulder[0]);
-        assert!(wrist[1] > shoulder[1] && wrist[2] < shoulder[2]);
+        // `renderPlayerArm` points the arm into the screen, so the hand end
+        // (local +Y) sits higher, further right and further away than the
+        // shoulder end.
+        let chain = viewmodel_transform_chain(&vm, ArmModel::Wide);
+        let hand = chain.transform_point([0.0, 0.375, 0.0]);
+        let shoulder = chain.transform_point([0.0, -0.375, 0.0]);
+        assert!(hand[0] > shoulder[0] && hand[1] > shoulder[1] && hand[2] < shoulder[2]);
+        assert!((hand[1] - shoulder[1]).abs() < 0.4);
+
         let fov_y = 2.0 * (1.0 / viewmodel_projection(16.0 / 9.0)[1][1]).atan();
         assert!((fov_y.to_degrees() - 70.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn slim_arm_geometry_narrows_the_cuboid_and_its_pivot() {
+        let vm = bare_arm();
+        let mut vertices = [ViewmodelVertex::ZERO; VIEWMODEL_MAX_VERTICES];
+        let mut indices = [0; VIEWMODEL_MAX_INDICES];
+        {
+            let mut writer = GeometryWriter {
+                vertices: &mut vertices,
+                indices: &mut indices,
+                vertex_count: 0,
+                index_count: 0,
+            };
+            assert!(writer.append_box(
+                ArmModel::Slim.half_extents(),
+                [1.0; 6],
+                [1.0; 4],
+                ArmModel::Slim.face_uvs(),
+            ));
+        }
+        let distance = |a: usize, b: usize| {
+            vertices[a]
+                .position
+                .iter()
+                .zip(vertices[b].position)
+                .map(|(a, b)| (a - b).powi(2))
+                .sum::<f32>()
+                .sqrt()
+        };
+        assert!((distance(0, 1) - 0.1875).abs() < 1e-6);
+        assert!((distance(9, 10) - 0.75).abs() < 1e-6);
+
+        // The slim pivot is half a pixel lower and the cuboid half a pixel
+        // narrower, so the hand lands somewhere else entirely.
+        let slim =
+            viewmodel_transform_chain(&vm, ArmModel::Slim).transform_point([0.0, 0.375, 0.0]);
+        let wide =
+            viewmodel_transform_chain(&vm, ArmModel::Wide).transform_point([0.0, 0.375, 0.0]);
+        assert!((slim[0] - wide[0]).abs() > 1e-4);
+        assert!((slim[2] - wide[2]).abs() > 1e-4);
+    }
+
+    #[test]
+    fn viewmodel_pose_reports_the_composed_chain() {
+        let rest = viewmodel_pose(&bare_arm(), 16.0 / 9.0, 0.0);
+        // Bare hand at rest: the arm cuboid centre in camera space.
+        assert!((rest.translation[0] - 0.6104).abs() < 1e-3);
+        assert!((rest.translation[1] + 0.6553).abs() < 1e-3);
+        assert!((rest.translation[2] + 0.8319).abs() < 1e-3);
+        assert!((rest.scale[0] - 1.0).abs() < 1e-5);
+        assert!((rest.scale[1] - 1.0).abs() < 1e-5);
+        assert!((rest.scale[2] - 1.0).abs() < 1e-5);
+
+        // The swap pose hangs `ARM_HEIGHT_SCALE` lower than the settled hand.
+        let mut swapped = bare_arm();
+        swapped.equip_progress = 0.0;
+        let lowered = viewmodel_pose(&swapped, 16.0 / 9.0, 0.0);
+        assert!(lowered.translation[1] < rest.translation[1] - 0.59);
+
+        // Walk bob rides the chain's first operation.
+        let mut walking = bare_arm();
+        walking.walk_bob_x = 0.04;
+        walking.walk_bob_y = -0.03;
+        let bobbed = viewmodel_pose(&walking, 16.0 / 9.0, 0.0);
+        assert!(bobbed.translation[0] > rest.translation[0]);
+        assert!(bobbed.translation[1] < rest.translation[1]);
+
+        // Held items sit on the item anchor plus the placeholder placement.
+        let held = FirstPersonViewmodel {
+            visible: true,
+            held_item_name: Some("minecraft:stone".to_owned()),
+            is_block: true,
+            equip_progress: 1.0,
+            ..Default::default()
+        };
+        let block = viewmodel_pose(&held, 16.0 / 9.0, 0.0);
+        assert!((block.translation[0] - 0.56).abs() < 1e-5);
+        assert!((block.translation[1] + 0.24).abs() < 1e-5);
+        assert!((block.translation[2] + 0.72).abs() < 1e-5);
     }
 
     #[test]
