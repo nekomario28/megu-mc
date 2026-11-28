@@ -324,9 +324,10 @@ fn particle_kinds_produce_finite_camera_aligned_quads() {
 }
 
 #[test]
-fn particles_evict_the_oldest_and_never_exceed_4096() {
+fn particles_evict_the_oldest_and_never_exceed_the_cap() {
     let mut world = VanillaParticleWorld::new();
-    for i in 0..10_000 {
+    let total = MAX_VANILLA_PARTICLES + 500;
+    for i in 0..total {
         assert!(world.spawn(
             VanillaParticleKind::BlockDig,
             [i as f32, 0.0, 0.0],
@@ -336,14 +337,17 @@ fn particles_evict_the_oldest_and_never_exceed_4096() {
         ));
         assert!(world.len() <= MAX_VANILLA_PARTICLES);
     }
-    assert_eq!(world.len(), 4096);
-    assert_eq!(world.particles().front().unwrap().pos[0], 5904.0);
-    assert_eq!(world.particles().back().unwrap().pos[0], 9999.0);
+    assert_eq!(world.len(), MAX_VANILLA_PARTICLES);
+    assert_eq!(world.particles().front().unwrap().pos[0], 500.0);
+    assert_eq!(
+        world.particles().back().unwrap().pos[0],
+        (total - 1) as f32
+    );
     assert_eq!(
         world
             .billboard_quads([1.0, 0.0, 0.0], [0.0, 1.0, 0.0])
             .len(),
-        4096
+        MAX_VANILLA_PARTICLES
     );
     world.clear();
     assert!(world.is_empty());

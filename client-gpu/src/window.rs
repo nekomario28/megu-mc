@@ -43,8 +43,8 @@ use megu_client::zsh_command_bar::ZshCommandBar;
 use megu_client_mesh::ChunkUploadBudget;
 use megu_client_mesh::ber_instancing::{
     BerBellMount, BerChestKind, BerDyeColor, VanillaBerExtendedState, VanillaBerFacing,
-    VanillaBerKind, VanillaBerState, VanillaParticlePayload, VanillaParticleQuad,
-    VanillaParticleWorld, build_ber_mesh, build_extended_ber_mesh,
+    VanillaBerKind, VanillaBerState, VanillaParticleQuad, VanillaParticleWorld, build_ber_mesh,
+    build_extended_ber_mesh,
 };
 use megu_client_mesh::builtin_shadow_wgsl::{
     BuiltinShadowQuality, RenderScalePreset, enchantment_glint_rgb,
@@ -2118,7 +2118,6 @@ pub struct GpuApp {
     credits_screen: Option<megu_ui::gameplay_screens::EndCreditsState>,
     credits_ack_pending: bool,
     merchant_offer_signature: Option<(u8, u64)>,
-    vanilla_particles: VanillaParticleWorld,
     /// `container_screen` currently holds the client-side window-0 player
     /// inventory opened by `E` (not a server `open_screen`).
     own_inventory_open: bool,
@@ -2957,7 +2956,6 @@ impl GpuApp {
             credits_screen: None,
             credits_ack_pending: false,
             merchant_offer_signature: None,
-            vanilla_particles: VanillaParticleWorld::new(),
             own_inventory_open: false,
             seen_container_click_drops: 0,
             advancements_open: false,
@@ -4488,14 +4486,13 @@ impl GpuApp {
     }
 
     /// Expand every live particle system (tactile sim, nature ambience,
-    /// VFX1 particles) into camera-facing [`VanillaParticleQuad`]s in
-    /// `scratch`, then stage them via
-    /// [`GpuRenderer::set_particle_billboards`]. All systems empty ⇒ the
+    /// VFX1 particles, the session's vanilla packet-particle store) into
+    /// camera-facing [`VanillaParticleQuad`]s in `scratch`, then stage them
+    /// via [`GpuRenderer::set_particle_billboards`]. All systems empty ⇒ the
     /// ring is cleared exactly once and subsequent frames cost a few
     /// `is_empty` checks — zero wasted CPU when particles are off.
     fn stage_live_particles(
         live: &LiveSession,
-        vanilla_particles: &VanillaParticleWorld,
         frame: &VfxFrameOutput,
         camera: &Camera,
         scratch: &mut Vec<VanillaParticleQuad>,
@@ -4514,7 +4511,7 @@ impl GpuApp {
         for particle in &frame.particles {
             push_vfx_particle(scratch, particle, right, up, camera.forward_vector());
         }
-        for particle in vanilla_particles.particles() {
+        for particle in live.vanilla_particles.particles() {
             let half = particle.billboard_half_size();
             let color = particle.color_at_age();
             push_particle_quad(
@@ -4534,136 +4531,6 @@ impl GpuApp {
         }
         *staged = true;
         renderer.set_particle_billboards(scratch);
-    }
-
-    fn drain_protocol_particles(
-        live: &mut LiveSession,
-        particles: &mut VanillaParticleWorld,
-        dt: f32,
-    ) {
-        while let Some(spawn) = live.world.level_particles.pop_front() {
-            let options = live
-                .world
-                .level_particle_options
-                .pop_front()
-                .filter(|(id, _)| *id == spawn.particle_id)
-                .map(|(_, options)| options);
-            let Some(protocol_id) = u8::try_from(spawn.particle_id).ok() else {
-                continue;
-            };
-            let Some(options) = options else {
-                continue;
-            };
-            let payload = match options {
-                megu_client::protocol::DecodedParticleOptions::Empty
-                | megu_client::protocol::DecodedParticleOptions::Unknown(_) => {
-                    VanillaParticlePayload::None
-                }
-                megu_client::protocol::DecodedParticleOptions::BlockState(state) => {
-                    VanillaParticlePayload::BlockState(state.max(0) as u32)
-                }
-                megu_client::protocol::DecodedParticleOptions::Dust {
-                    red,
-                    green,
-                    blue,
-                    scale,
-                } => VanillaParticlePayload::Dust {
-                    rgb: [red, green, blue],
-                    scale,
-                },
-                megu_client::protocol::DecodedParticleOptions::DustColorTransition {
-                    from,
-                    scale,
-                    to,
-                } => VanillaParticlePayload::DustColorTransition {
-                    from_rgb: from,
-                    to_rgb: to,
-                    scale,
-                },
-                megu_client::protocol::DecodedParticleOptions::SculkCharge { roll } => {
-                    VanillaParticlePayload::SculkCharge { roll }
-                }
-                megu_client::protocol::DecodedParticleOptions::Item { slot_wire } => {
-                    let mut reader = WireReader::new(&slot_wire);
-                    if !reader.read_bool().unwrap_or(false) {
-                        VanillaParticlePayload::None
-                    } else {
-                        VanillaParticlePayload::ItemStack(
-                            reader.read_varint().unwrap_or_default().max(0) as u32,
-                        )
-                    }
-                }
-                megu_client::protocol::DecodedParticleOptions::Vibration {
-                    source,
-                    arrival_ticks,
-                } => {
-                    let destination = match source {
-                        megu_client::protocol::VibrationSource::Block(pos) => [
-                            pos[0] as f32 + 0.5,
-                            pos[1] as f32 + 0.5,
-                            pos[2] as f32 + 0.5,
-                        ],
-                        megu_client::protocol::VibrationSource::Entity { .. } => [
-                            spawn.pos[0] as f32,
-                            spawn.pos[1] as f32,
-                            spawn.pos[2] as f32,
-                        ],
-                    };
-                    VanillaParticlePayload::Vibration {
-                        origin: spawn.pos.map(|value| value as f32),
-                        destination,
-                        travel_ticks: arrival_ticks.clamp(1, i32::from(u16::MAX)) as u16,
-                    }
-                }
-                megu_client::protocol::DecodedParticleOptions::Shriek { delay } => {
-                    VanillaParticlePayload::Shriek {
-                        delay_ticks: delay.max(0) as u32,
-                    }
-                }
-                megu_client::protocol::DecodedParticleOptions::EntityEffect { argb } => {
-                    VanillaParticlePayload::EntityEffect {
-                        rgba: [
-                            ((argb >> 16) & 0xff) as f32 / 255.0,
-                            ((argb >> 8) & 0xff) as f32 / 255.0,
-                            (argb & 0xff) as f32 / 255.0,
-                            ((argb >> 24) & 0xff) as f32 / 255.0,
-                        ],
-                    }
-                }
-            };
-            let count = if spawn.count == 0 {
-                1
-            } else {
-                spawn.count.clamp(0, 32) as usize
-            };
-            for index in 0..count {
-                let seed = spawn.pos[0].to_bits()
-                    ^ (spawn.pos[1].to_bits() << 17)
-                    ^ (spawn.pos[2].to_bits() << 37)
-                    ^ ((index as u64) << 8)
-                    ^ u64::from(protocol_id);
-                let spread = |shift: u32| {
-                    let bits = seed.rotate_left(shift).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-                    ((bits >> 40) as f32 / 16_777_215.0) * 2.0 - 1.0
-                };
-                let velocity = if spawn.count == 0 {
-                    spawn.offset.map(|value| value * spawn.max_speed)
-                } else {
-                    spawn
-                        .offset
-                        .map(|value| value * spread(11 + (index as u32 % 19)))
-                };
-                particles.spawn_protocol(
-                    protocol_id,
-                    spawn.pos.map(|value| value as f32),
-                    velocity,
-                    seed,
-                    payload,
-                );
-            }
-        }
-        live.world.level_particle_options.clear();
-        particles.step(dt.clamp(0.0, 0.1));
     }
 
     /// Drive one [`WindowInputEvent`] through the same handler `handle_key`
@@ -10309,7 +10176,6 @@ impl GpuApp {
             return Vec::new();
         }
         live.tick_gameplay_frame(dt);
-        Self::drain_protocol_particles(live, &mut self.vanilla_particles, dt);
         // `megu:portal_seamless_v1` (`MSP1`) frames captured by the
         // session's custom-channel dispatch; applied below once the
         // `live` borrow ends.
@@ -11487,7 +11353,6 @@ impl GpuApp {
                 }
                 Self::stage_live_particles(
                     live,
-                    &self.vanilla_particles,
                     &vfx_frame,
                     render_camera,
                     &mut self.particle_scratch,

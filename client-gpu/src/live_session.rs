@@ -24,11 +24,12 @@ use megu_client::mod_assets_meta::{
 use megu_client::online_auth::OnlineAuthOptions;
 use megu_client::protocol::{
     ClientCustomChannelEvent, ClientPlayEvent, CustomPayloadInbox, DecodedBossBarAction,
-    DecodedMagicCastState, DecodedMagicSync, DecodedMotionTrigger, DimensionMeta, EntityMetaValue,
-    ItemStackComponents, PlayEvent, PlayerInfoUpdateEntry, ProtocolClient, SeasonWireSync,
-    TeleportSync, TransferTarget, WireReader, WireSoundEvent, WireStopSound, decode_boss_bar_action,
-    decode_item_stack_components, handle_transfer_packet, offline_uuid, pack_position,
-    parse_entity_metadata, parse_uuid, write_string,
+    DecodedMagicCastState, DecodedMagicSync, DecodedMotionTrigger, DecodedParticleOptions,
+    DimensionMeta, EntityMetaValue, ItemStackComponents, PlayEvent, PlayerInfoUpdateEntry,
+    ProtocolClient, SeasonWireSync, TeleportSync, TransferTarget, VibrationSource, WireReader,
+    WireSoundEvent, WireStopSound, decode_boss_bar_action, decode_item_stack_components,
+    handle_transfer_packet, offline_uuid, pack_position, parse_entity_metadata, parse_uuid,
+    write_string,
 };
 use megu_client::render::ClientVfxHost;
 use megu_client::render_graph::GpuPipelineKind;
@@ -40,6 +41,9 @@ use megu_client::world::{
 };
 use megu_client_mesh::asset_pipeline::{CompiledAssetBundle, ResourcePackLayer};
 use megu_client_mesh::atlas::{AtlasMip, PackedAtlas, SpriteAnimation, SpritePlacement};
+use megu_client_mesh::ber_instancing::{
+    VanillaLevelParticleBurst, VanillaParticleKind, VanillaParticlePayload, VanillaParticleWorld,
+};
 use megu_client_mesh::builtin_shadow_wgsl::{BuiltinShadowQuality, enchantment_glint_rgb};
 use megu_client_mesh::dynamic_light_resolver::{
     BlockLightInput, LightModulation, ResolvedLightEmitter, evaluate_modulated_intensity,
@@ -1848,6 +1852,83 @@ fn break_sound_for_block(name: &str) -> &'static str {
     }
 }
 
+/// Decoded `level_particles` options → the payload the bounded particle
+/// store renders. Unknown Mod options degrade to
+/// [`VanillaParticlePayload::None`]; a vibration anchors at the spawn
+/// position and travels to its block source (entity sources fall back to
+/// the spawn point, since the client only has the packet's coordinates).
+fn vanilla_particle_payload(
+    options: &DecodedParticleOptions,
+    pos: [f64; 3],
+) -> VanillaParticlePayload {
+    let origin = pos.map(|value| value as f32);
+    match options {
+        DecodedParticleOptions::Empty | DecodedParticleOptions::Unknown(_) => {
+            VanillaParticlePayload::None
+        }
+        DecodedParticleOptions::BlockState(state) => {
+            VanillaParticlePayload::BlockState((*state).max(0) as u32)
+        }
+        DecodedParticleOptions::Dust {
+            red,
+            green,
+            blue,
+            scale,
+        } => VanillaParticlePayload::Dust {
+            rgb: [*red, *green, *blue],
+            scale: *scale,
+        },
+        DecodedParticleOptions::DustColorTransition { from, scale, to } => {
+            VanillaParticlePayload::DustColorTransition {
+                from_rgb: *from,
+                to_rgb: *to,
+                scale: *scale,
+            }
+        }
+        DecodedParticleOptions::SculkCharge { roll } => {
+            VanillaParticlePayload::SculkCharge { roll: *roll }
+        }
+        DecodedParticleOptions::Item { slot_wire } => {
+            let mut reader = WireReader::new(slot_wire);
+            if !reader.read_bool().unwrap_or(false) {
+                VanillaParticlePayload::None
+            } else {
+                let item_id = reader.read_varint().unwrap_or_default().max(0) as u32;
+                VanillaParticlePayload::ItemStack(item_id)
+            }
+        }
+        DecodedParticleOptions::Vibration {
+            source,
+            arrival_ticks,
+        } => {
+            let destination = match source {
+                VibrationSource::Block(block) => [
+                    block[0] as f32 + 0.5,
+                    block[1] as f32 + 0.5,
+                    block[2] as f32 + 0.5,
+                ],
+                VibrationSource::Entity { .. } => origin,
+            };
+            VanillaParticlePayload::Vibration {
+                origin,
+                destination,
+                travel_ticks: (*arrival_ticks).clamp(1, i32::from(u16::MAX)) as u16,
+            }
+        }
+        DecodedParticleOptions::Shriek { delay } => VanillaParticlePayload::Shriek {
+            delay_ticks: (*delay).max(0) as u32,
+        },
+        DecodedParticleOptions::EntityEffect { argb } => VanillaParticlePayload::EntityEffect {
+            rgba: [
+                ((argb >> 16) & 0xff) as f32 / 255.0,
+                ((argb >> 8) & 0xff) as f32 / 255.0,
+                (argb & 0xff) as f32 / 255.0,
+                ((argb >> 24) & 0xff) as f32 / 255.0,
+            ],
+        },
+    }
+}
+
 type FaceSprites = [Option<String>; 6];
 
 /// Packed cubes use the first model layer facing each direction. The
@@ -3040,6 +3121,16 @@ pub struct LiveSession {
     /// Retained nature-ambience particle simulation, ticked once per world
     /// tick inside [`Self::poll`] from `nature_env` + `season_ambience`.
     pub nature_ambience: NatureAmbienceState,
+    /// Vanilla `level_particles` billboard store — the packet particle
+    /// stage. Bounded by
+    /// [`MAX_VANILLA_PARTICLES`](megu_client_mesh::ber_instancing::MAX_VANILLA_PARTICLES)
+    /// (vanilla's per-render-layer `ParticleEngine` cap), ticked once per
+    /// world tick inside [`Self::poll`], and cleared with the level on a
+    /// dimension change the way vanilla rebuilds its `ParticleEngine`.
+    pub vanilla_particles: VanillaParticleWorld,
+    /// Monotonic counter mixing the packet jitter stream, so two identical
+    /// `level_particles` bodies do not produce identical particles.
+    level_particle_sequence: u64,
     /// World-sampled ambience spawn hints. The render loop refreshes the
     /// site lists each frame; [`Self::poll`] feeds in the camera `origin`
     /// and the live `season_ambience`.
@@ -4061,6 +4152,8 @@ impl LiveSession {
             latest_season: None,
             season_ambience: SeasonAmbienceInput::default(),
             nature_ambience: NatureAmbienceState::default(),
+            vanilla_particles: VanillaParticleWorld::new(),
+            level_particle_sequence: 0,
             nature_env: NatureAmbienceEnv::default(),
             base_atmosphere_target: AtmosphereParams::default(),
             seasoned_atmosphere_target: None,
@@ -5512,6 +5605,7 @@ impl LiveSession {
                 || !self.nature_ambience.particles().is_empty();
             let tactile_active =
                 self.tactile_sim.config().preset.is_active() || !self.tactile_sim.is_empty();
+            let particles_active = !self.vanilla_particles.is_empty();
             for _ in 0..elapsed_ticks.min(4) {
                 // Time each client sim-tick step so the Compact Debug HUD's MSPT/TPS
                 // segments get a live reading — `FrameTimingStats::push_tick`
@@ -5523,6 +5617,11 @@ impl LiveSession {
                 }
                 if tactile_active {
                     self.tactile_sim.step(0.05);
+                }
+                // Particles advance on the fixed 20 Hz clock, like vanilla's
+                // `ParticleEngine.tick`, not on the frame delta.
+                if particles_active {
+                    self.vanilla_particles.step(0.05);
                 }
                 self.world.tick_entities();
                 self.frame_timings.push_tick(tick_start.elapsed());
@@ -11023,9 +11122,19 @@ impl LiveSession {
                 x,
                 y,
                 z,
+                offset_x,
+                offset_y,
+                offset_z,
+                max_speed,
                 count,
                 ..
-            } => self.apply_level_particles(particle_id, count, [x, y, z]),
+            } => self.apply_level_particles(
+                particle_id,
+                count,
+                [x, y, z],
+                [offset_x, offset_y, offset_z],
+                max_speed,
+            ),
             _ => {}
         }
     }
@@ -11408,20 +11517,65 @@ impl LiveSession {
         }
     }
 
-    /// `level_particles` → tactile spark stand-ins for the combat/blast
-    /// particle families the renderer has no generic emitter for.
-    /// Everything else stays cosmetic-only in the bounded world queue.
-    fn apply_level_particles(&mut self, particle_id: i32, count: i32, pos: [f64; 3]) {
-        // Vanilla particle-palette ids (alphabetical order): combat
-        // hits get the bright spark burst, the explosion emitter maps
-        // to debris sparks. Everything else stays cosmetic-only in the
-        // bounded world queue until a generic particle stage lands.
-        let material = match particle_id {
-            14 | 16 | 33 => Some(ImpactMaterial::CriticalHit), // crit, damage_indicator, enchanted_hit
-            36 => Some(ImpactMaterial::OreOrStone),            // explosion
-            _ => None,
+    /// `level_particles` → the bounded billboard particle store, with
+    /// vanilla `ClientPacketListener.handleParticleEvent` semantics, plus
+    /// the tactile spark burst for the combat/blast families.
+    ///
+    /// The packet's palette id is resolved through the vanilla 1.21.1
+    /// registry table (`PROTOCOL767_PARTICLE_KINDS`, 109 entries, verified
+    /// against the pinned jar's `ParticleTypes` registration order); an id
+    /// outside it is a Mod particle and stays unrendered. The decoded
+    /// options queued by [`WorldState::apply_play_event`] carry the
+    /// particle-specific payload (dust colour, block state, item, ...).
+    fn apply_level_particles(
+        &mut self,
+        particle_id: i32,
+        count: i32,
+        pos: [f64; 3],
+        spread: [f32; 3],
+        max_speed: f32,
+    ) {
+        // `WorldState` queues the spawn record and its decoded options in
+        // lockstep; draining both keeps them aligned for the next packet.
+        let queued = self.world.level_particles.pop_front();
+        let options = self.world.level_particle_options.pop_front();
+        let payload = match (queued, options) {
+            (Some(spawn), Some((option_id, options)))
+                if spawn.particle_id == particle_id && option_id == particle_id =>
+            {
+                vanilla_particle_payload(&options, pos)
+            }
+            _ => VanillaParticlePayload::None,
         };
-        let Some(material) = material.filter(|_| count > 0) else {
+        let Some(protocol_id) = u8::try_from(particle_id).ok() else {
+            return;
+        };
+        let Some(kind) = VanillaParticleKind::from_protocol_id(protocol_id) else {
+            return;
+        };
+        // One advancing stream per packet: vanilla draws from the shared
+        // client `RandomSource`, so two identical packets still differ.
+        self.level_particle_sequence = self.level_particle_sequence.wrapping_add(1);
+        let seed = pos[0].to_bits().rotate_left(7)
+            ^ pos[1].to_bits().rotate_left(29)
+            ^ pos[2].to_bits().rotate_left(43)
+            ^ self
+                .level_particle_sequence
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.vanilla_particles
+            .spawn_level_particle(VanillaLevelParticleBurst {
+                protocol_id,
+                pos,
+                spread,
+                max_speed,
+                count,
+                seed,
+                payload,
+            });
+        if count == 0 {
+            return;
+        }
+        let Some(material) = ImpactMaterial::for_vanilla_particle(kind) else {
             return;
         };
         let pos = [pos[0] as f32, pos[1] as f32, pos[2] as f32];
@@ -11584,6 +11738,9 @@ impl LiveSession {
         self.remote_block_destruction.clear();
         self.item_cooldowns.clear();
         self.sync_hud_item_cooldowns();
+        // Vanilla builds a fresh `ParticleEngine` per level, so no particle
+        // survives a dimension change.
+        self.vanilla_particles.clear();
         self.open_screen = None;
         self.terrain_dirty = true;
         // Every resident coordinate may vanish — a full reconcile is the
@@ -18369,7 +18526,21 @@ mod tests {
             particle_data,
         }))
         .unwrap();
-        assert_eq!(live.world.level_particles.len(), 1);
+        // The packet stage drains the queue into the billboard store, which
+        // keeps the packet's `count` as four independent particles of the
+        // decoded kind (`13` = `dust`) carrying the dust payload.
+        assert_eq!(live.world.level_particles.len(), 0);
+        assert_eq!(live.vanilla_particles.len(), 4);
+        for particle in live.vanilla_particles.particles() {
+            assert_eq!(particle.kind, VanillaParticleKind::Dust);
+            assert_eq!(
+                particle.payload,
+                VanillaParticlePayload::Dust {
+                    rgb: [0.2, 0.8, 0.4],
+                    scale: 1.0,
+                }
+            );
+        }
 
         live.apply_event(ClientPlayEvent::Play(PlayEvent::TakeItemEntity {
             item_entity: 5,
@@ -18378,6 +18549,145 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(live.world.item_pickups.len(), 1);
+    }
+
+    /// One `level_particles` body with no particle options payload.
+    fn level_particles(particle_id: i32, count: i32, pos: [f64; 3]) -> ClientPlayEvent {
+        ClientPlayEvent::Play(PlayEvent::LevelParticles {
+            particle_id,
+            long_distance: false,
+            x: pos[0],
+            y: pos[1],
+            z: pos[2],
+            offset_x: 0.0,
+            offset_y: 0.0,
+            offset_z: 0.0,
+            max_speed: 0.0,
+            count,
+            particle_data: Vec::new(),
+        })
+    }
+
+    /// `count == 0` is vanilla's single directional burst: one particle at
+    /// the packet position whose velocity is `max_speed * offset`.
+    #[test]
+    fn level_particles_count_zero_spawns_one_particle_at_the_packet_position() {
+        let (mut live, _tx) = session();
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::LevelParticles {
+            particle_id: 31, // flame
+            long_distance: true,
+            x: 4.5,
+            y: 70.0,
+            z: -2.25,
+            offset_x: 0.25,
+            offset_y: -0.5,
+            offset_z: 1.0,
+            max_speed: 0.4,
+            count: 0,
+            particle_data: Vec::new(),
+        }))
+        .unwrap();
+        assert_eq!(live.vanilla_particles.len(), 1);
+        let particle = live.vanilla_particles.particles().front().unwrap();
+        assert_eq!(particle.kind, VanillaParticleKind::Flame);
+        assert_eq!(particle.pos, [4.5, 70.0, -2.25]);
+        assert_eq!(particle.vel, [0.1, -0.2, 0.4]);
+    }
+
+    /// The ids the old spark-only stage dropped now reach the billboard
+    /// store, and `count > 0` spawns that many particles — vanilla's six
+    /// independent Gaussian draws per particle around the packet position.
+    #[test]
+    fn previously_dropped_level_particle_ids_reach_the_billboard_store() {
+        for (particle_id, kind) in [
+            (4u32, VanillaParticleKind::Cloud),
+            (31, VanillaParticleKind::Flame),
+            (55, VanillaParticleKind::Rain),
+            (88, VanillaParticleKind::Snowflake),
+            (63, VanillaParticleKind::Underwater),
+        ] {
+            let (mut live, _tx) = session();
+            live.apply_event(ClientPlayEvent::Play(PlayEvent::LevelParticles {
+                particle_id: particle_id as i32,
+                long_distance: false,
+                x: 2.0,
+                y: 64.0,
+                z: 9.0,
+                offset_x: 0.5,
+                offset_y: 0.25,
+                offset_z: 0.5,
+                max_speed: 0.1,
+                count: 12,
+                particle_data: Vec::new(),
+            }))
+            .unwrap();
+            assert_eq!(live.vanilla_particles.len(), 12, "{kind:?}");
+            for particle in live.vanilla_particles.particles() {
+                assert_eq!(particle.kind, kind);
+                // Gaussian offsets stay inside a few standard deviations of
+                // the packet position; a dropped id would spawn nothing.
+                assert!((particle.pos[0] - 2.0).abs() < 4.0 * 0.5);
+                assert!((particle.pos[1] - 64.0).abs() < 4.0 * 0.25);
+                assert!((particle.pos[2] - 9.0).abs() < 4.0 * 0.5);
+                assert!(particle.vel.iter().all(|value| value.abs() < 4.0 * 0.1));
+            }
+            assert!(
+                !live
+                    .vanilla_particles
+                    .billboard_quads([1.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+                    .is_empty(),
+                "{kind:?} must reach the billboard path"
+            );
+        }
+    }
+
+    /// Ids outside the bounded 1.21.1 table (a Mod particle, `109..` or a
+    /// negative id) render nothing, and the per-packet loop is bounded by
+    /// the store cap so a hostile `count` cannot allocate without limit.
+    #[test]
+    fn level_particles_bound_ids_and_count() {
+        let (mut live, _tx) = session();
+        live.apply_event(level_particles(109, 8, [0.0, 64.0, 0.0]))
+            .unwrap();
+        live.apply_event(level_particles(4096, 8, [0.0, 64.0, 0.0]))
+            .unwrap();
+        assert!(live.vanilla_particles.is_empty());
+        // The world decoder rejects a negative palette id before the render
+        // half ever sees it.
+        assert!(
+            live.apply_event(level_particles(-1, 8, [0.0, 64.0, 0.0]))
+                .is_err()
+        );
+        // Vanilla spawns nothing for a negative count either.
+        live.apply_event(level_particles(31, -3, [0.0, 64.0, 0.0]))
+            .unwrap();
+        assert!(live.vanilla_particles.is_empty());
+
+        live.apply_event(level_particles(31, i32::MAX, [0.0, 64.0, 0.0]))
+            .unwrap();
+        assert_eq!(
+            live.vanilla_particles.len(),
+            megu_client_mesh::ber_instancing::MAX_VANILLA_PARTICLES
+        );
+    }
+
+    /// Vanilla builds a new `ParticleEngine` per level, so a dimension
+    /// change drops every live packet particle.
+    #[test]
+    fn dimension_change_clears_level_particles() {
+        let (mut live, _tx) = session();
+        live.apply_event(level_particles(55, 6, [0.0, 64.0, 0.0]))
+            .unwrap();
+        assert!(!live.vanilla_particles.is_empty());
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::Respawn {
+            dimension: megu_client::protocol::DimensionMeta {
+                name: "minecraft:the_nether".to_string(),
+                has_skylight: false,
+                ..megu_client::protocol::DimensionMeta::default()
+            },
+        }))
+        .unwrap();
+        assert!(live.vanilla_particles.is_empty());
     }
 
     /// The synthesized sound tables stay pinned to the vanilla ordinals.

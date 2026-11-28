@@ -1818,7 +1818,15 @@ pub fn default_extended_ber_state(kind: VanillaBerExtendedKind) -> VanillaBerExt
 // ---------------------------------------------------------------------------
 
 /// Maximum number of live Vanilla particles, including in a single burst.
-pub const MAX_VANILLA_PARTICLES: usize = 4096;
+///
+/// Vanilla bounds each `ParticleEngine` render layer with
+/// `EvictingQueue.create(16384)` (`ParticleEngine.MAX_PARTICLES_PER_LAYER`,
+/// javap of `gcp.class` in the pinned 1.21.1 client jar: `sipush 16384` in
+/// the queue factory), evicting the oldest particle on overflow. This store
+/// keeps every layer in one FIFO, so the same number is the *total* across
+/// layers instead of a per-layer allowance — never more generous than
+/// vanilla, and exactly the renderer's `MAX_DYNAMIC_QUADS` billboard ring.
+pub const MAX_VANILLA_PARTICLES: usize = 16_384;
 /// Number of particle-type entries in the protocol-767 (Java 1.21.1) registry.
 /// The registry is often described through id 106 because `raid_omen` and
 /// `trial_omen` were late 1.21 additions; on the wire 1.21.1 assigns them
@@ -3110,6 +3118,28 @@ impl VanillaParticle {
     }
 }
 
+/// One decoded `level_particles` body — the packet fields
+/// [`VanillaParticleWorld::spawn_level_particle`] spawns from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VanillaLevelParticleBurst {
+    /// Palette particle id (`0..=108`); anything else is a Mod particle and
+    /// the store rejects it.
+    pub protocol_id: u8,
+    /// Packet `x`/`y`/`z`.
+    pub pos: [f64; 3],
+    /// Packet `xDist`/`yDist`/`zDist` — the per-axis position spread.
+    pub spread: [f32; 3],
+    /// Packet `maxSpeed` — the velocity scale.
+    pub max_speed: f32,
+    /// Packet `count`: `0` is the single directional burst, `> 0` the
+    /// Gaussian scatter, `< 0` nothing.
+    pub count: i32,
+    /// Deterministic jitter stream selector.
+    pub seed: u64,
+    /// Decoded particle-specific payload.
+    pub payload: VanillaParticlePayload,
+}
+
 /// FIFO particle pool. Identical calls produce identical meshes and states.
 /// The oldest live particle is evicted when a spawn exceeds the fixed cap.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -3259,6 +3289,75 @@ impl VanillaParticleWorld {
             _ => spec.tint_rgba,
         };
         self.spawn_with_payload(kind, pos, vel, color, lifetime, payload)
+    }
+
+    /// Spawn one `level_particles` packet with vanilla's exact distribution
+    /// (`ClientPacketListener.handleParticleEvent`).
+    ///
+    /// `count == 0` spawns a single particle at `pos` whose velocity is
+    /// `max_speed * spread` per axis — the packet's directional burst.
+    /// `count > 0` spawns `count` particles, each from six independent
+    /// standard-normal draws: three position offsets scaled by the axis
+    /// spread and three velocity components scaled by `max_speed`, in the
+    /// draw order `x, y, z, vx, vy, vz`. A negative `count` spawns nothing,
+    /// matching vanilla's empty `for` loop.
+    ///
+    /// `seed` selects the jitter stream, so a caller that wants replayable
+    /// packets derives it from the packet and a session counter. Vanilla
+    /// draws from its shared client `RandomSource`; this is the same
+    /// distribution with a deterministic stream, and the per-particle
+    /// lifetime jitter of [`Self::spawn_protocol`] rides on the same stream.
+    ///
+    /// The loop is bounded by [`MAX_VANILLA_PARTICLES`]: vanilla also draws
+    /// every `count` value against a per-layer evicting queue, so a larger
+    /// loop can only evict what it just spawned. Returns the spawn count of
+    /// the particles the store admitted.
+    pub fn spawn_level_particle(&mut self, burst: VanillaLevelParticleBurst) -> usize {
+        let VanillaLevelParticleBurst {
+            protocol_id,
+            pos,
+            spread,
+            max_speed,
+            count,
+            seed,
+            payload,
+        } = burst;
+        if !pos.iter().all(|value| value.is_finite())
+            || !spread.iter().all(|value| value.is_finite())
+            || !max_speed.is_finite()
+        {
+            return 0;
+        }
+        if count == 0 {
+            let velocity = spread.map(|axis| axis * max_speed);
+            return usize::from(self.spawn_protocol(
+                protocol_id,
+                pos.map(|value| value as f32),
+                velocity,
+                seed,
+                payload,
+            ));
+        }
+        if count < 0 {
+            return 0;
+        }
+        let mut spawned = 0;
+        for index in 0..(count as usize).min(MAX_VANILLA_PARTICLES) {
+            let stream = particle_mix(seed ^ (index as u64).wrapping_mul(PARTICLE_GOLDEN));
+            let draw = |channel: u32| vanilla_particle_gaussian(stream, channel);
+            let at = [
+                (pos[0] + f64::from(draw(0) * spread[0])) as f32,
+                (pos[1] + f64::from(draw(1) * spread[1])) as f32,
+                (pos[2] + f64::from(draw(2) * spread[2])) as f32,
+            ];
+            let velocity = [
+                draw(3) * max_speed,
+                draw(4) * max_speed,
+                draw(5) * max_speed,
+            ];
+            spawned += usize::from(self.spawn_protocol(protocol_id, at, velocity, stream, payload));
+        }
+        spawned
     }
 
     /// Advance analytically under `dv/dt = -drag*v + gravity`, using the
@@ -3479,6 +3578,33 @@ fn particle_hash01(mut x: u64) -> f32 {
 
 fn particle_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// SplitMix64 increment, used to derive one independent stream per
+/// packet particle.
+const PARTICLE_GOLDEN: u64 = 0x9e37_79b9_7f4a_7c15;
+
+fn particle_mix(mut state: u64) -> u64 {
+    state = state.wrapping_add(PARTICLE_GOLDEN);
+    let mut z = state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// One uniform draw in `(0, 1]` on a 53-bit mantissa.
+fn particle_unit(state: &mut u64) -> f64 {
+    *state = particle_mix(*state);
+    ((*state >> 11) as f64 + 0.5) / 9_007_199_254_740_992.0
+}
+
+/// Standard-normal draw `channel` of the stream `seed` — vanilla's
+/// `RandomSource.nextGaussian`, Box–Muller over two SplitMix64 words.
+/// Independent per channel and deterministic per `(seed, channel)`.
+fn vanilla_particle_gaussian(seed: u64, channel: u32) -> f32 {
+    let mut state = seed ^ (u64::from(channel) + 1).wrapping_mul(PARTICLE_GOLDEN);
+    let radius = (-2.0 * particle_unit(&mut state).ln()).sqrt();
+    (radius * (std::f64::consts::TAU * particle_unit(&mut state)).cos()) as f32
 }
 
 fn particle_normalize(v: [f32; 3]) -> Option<[f32; 3]> {

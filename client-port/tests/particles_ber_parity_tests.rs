@@ -2,9 +2,9 @@
 
 use megu_client_mesh::ber_instancing::{
     build_ber_mesh, build_extended_ber_mesh, BerBellMount, BerChestKind, BerDyeColor, BerSkullKind,
-    VanillaBerExtendedKind, VanillaBerExtendedState, VanillaBerFacing, VanillaParticleKind,
-    VanillaParticlePayload, VanillaParticlePayloadKind, VanillaParticleWorld, MAX_VANILLA_PARTICLES,
-    PROTOCOL767_PARTICLE_COUNT, PROTOCOL767_PARTICLE_KINDS,
+    VanillaBerExtendedKind, VanillaBerExtendedState, VanillaBerFacing, VanillaLevelParticleBurst,
+    VanillaParticleKind, VanillaParticlePayload, VanillaParticlePayloadKind, VanillaParticleWorld,
+    MAX_VANILLA_PARTICLES, PROTOCOL767_PARTICLE_COUNT, PROTOCOL767_PARTICLE_KINDS,
 };
 use megu_client_mesh::tactile_effects::{
     FluidEntryBody, GroundSurfaceKind, ImpactMaterial, TactileEffectsConfig, TactileEffectsSim,
@@ -537,4 +537,148 @@ fn vfx_adapter_preserves_protocol_lifetime_bounds_and_fullbright_flags() {
         assert!(spec.size.sample(0.0) > 0.0);
         assert_eq!(vanilla_particle_is_fullbright(kind), kind.spec().fullbright, "{}", kind.registry_name());
     }
+}
+
+/// One `level_particles` body with no particle-specific payload.
+fn level_particle_burst(
+    protocol_id: u8,
+    pos: [f64; 3],
+    spread: [f32; 3],
+    max_speed: f32,
+    count: i32,
+    seed: u64,
+) -> VanillaLevelParticleBurst {
+    VanillaLevelParticleBurst {
+        protocol_id,
+        pos,
+        spread,
+        max_speed,
+        count,
+        seed,
+        payload: VanillaParticlePayload::None,
+    }
+}
+
+/// `count == 0` is vanilla's directional burst: one particle exactly at the
+/// packet position, velocity `max_speed * (xDist, yDist, zDist)`.
+#[test]
+fn level_particle_packet_count_zero_spawns_the_directional_burst() {
+    let mut world = VanillaParticleWorld::new();
+    assert_eq!(
+        world.spawn_level_particle(level_particle_burst(
+            31,
+            [1.0, 64.0, -2.0],
+            [0.25, -0.5, 1.0],
+            0.4,
+            0,
+            7,
+        )),
+        1
+    );
+    assert_eq!(world.len(), 1);
+    let particle = world.particles().front().unwrap();
+    assert_eq!(particle.kind, VanillaParticleKind::Flame);
+    assert_eq!(particle.pos, [1.0, 64.0, -2.0]);
+    assert_eq!(particle.vel, [0.1, -0.2, 0.4]);
+}
+
+/// `count > 0` draws six independent standard normals per particle: three
+/// position offsets scaled by the axis spread, three velocities scaled by
+/// `max_speed` (`ClientPacketListener.handleParticleEvent`).
+#[test]
+fn level_particle_packet_burst_draws_six_standard_normals() {
+    let mut world = VanillaParticleWorld::new();
+    let count = 4096;
+    assert_eq!(
+        world.spawn_level_particle(level_particle_burst(
+            55,
+            [0.0; 3],
+            [0.5; 3],
+            0.25,
+            count,
+            0x5eed,
+        )),
+        count as usize
+    );
+    assert_eq!(world.len(), count as usize);
+    let mut sum = [0.0f64; 6];
+    let mut squares = [0.0f64; 6];
+    for particle in world.particles() {
+        let channels = [
+            f64::from(particle.pos[0]) / 0.5,
+            f64::from(particle.pos[1]) / 0.5,
+            f64::from(particle.pos[2]) / 0.5,
+            f64::from(particle.vel[0]) / 0.25,
+            f64::from(particle.vel[1]) / 0.25,
+            f64::from(particle.vel[2]) / 0.25,
+        ];
+        for (channel, value) in channels.into_iter().enumerate() {
+            sum[channel] += value;
+            squares[channel] += value * value;
+        }
+    }
+    for channel in 0..6 {
+        let mean = sum[channel] / f64::from(count);
+        let variance = squares[channel] / f64::from(count) - mean * mean;
+        assert!(mean.abs() < 0.1, "channel {channel} mean {mean}");
+        assert!(
+            (0.8..1.2).contains(&variance),
+            "channel {channel} variance {variance}"
+        );
+    }
+}
+
+/// Unknown ids, non-finite packet fields and a negative count spawn nothing,
+/// and the per-packet loop is bounded by the store cap.
+#[test]
+fn level_particle_packet_bounds_ids_count_and_input() {
+    let mut world = VanillaParticleWorld::new();
+    for (id, pos, count) in [
+        (109u8, [0.0, 0.0, 0.0], 4i32),
+        (5, [f64::NAN, 0.0, 0.0], 4),
+        (5, [0.0, 0.0, 0.0], -1),
+    ] {
+        assert_eq!(
+            world.spawn_level_particle(level_particle_burst(id, pos, [0.5; 3], 0.25, count, 1)),
+            0,
+            "id {id} count {count} pos {pos:?}"
+        );
+    }
+    assert!(world.is_empty());
+    assert_eq!(
+        world.spawn_level_particle(level_particle_burst(
+            5,
+            [0.0; 3],
+            [0.0; 3],
+            0.0,
+            i32::MAX,
+            1,
+        )),
+        MAX_VANILLA_PARTICLES
+    );
+    assert_eq!(world.len(), MAX_VANILLA_PARTICLES);
+}
+
+/// The jitter stream is deterministic per seed (replayable packets) and
+/// distinct between seeds (two identical packets still differ).
+#[test]
+fn level_particle_packet_jitter_is_deterministic_per_seed() {
+    let sample = |seed: u64| {
+        let mut world = VanillaParticleWorld::new();
+        world.spawn_level_particle(level_particle_burst(
+            21,
+            [0.0; 3],
+            [1.0; 3],
+            0.5,
+            8,
+            seed,
+        ));
+        world
+            .particles()
+            .iter()
+            .map(|particle| (particle.pos, particle.vel))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(sample(99), sample(99));
+    assert_ne!(sample(99), sample(100));
 }

@@ -5,8 +5,8 @@ use megu_client::protocol::{
     encode_rename_item, encode_select_trade, encode_set_beacon,
 };
 use megu_client_mesh::ber_instancing::{
-    BerChestKind, VanillaBerExtendedState, VanillaBerFacing, VanillaParticlePayload,
-    VanillaParticleWorld, build_extended_ber_mesh,
+    BerChestKind, VanillaBerExtendedState, VanillaBerFacing, VanillaParticleKind,
+    VanillaParticlePayload, VanillaParticleWorld, build_extended_ber_mesh,
 };
 use megu_client_mesh::entity_rig::{
     EntityPose, EntityRigPose, build_entity_rig_mesh_with_pose, classify_entity_rig,
@@ -151,4 +151,56 @@ fn particle_pool_and_animated_chest_state_produce_mesh_data() {
     };
     let mesh = build_extended_ber_mesh(state.kind(), state);
     assert!(!mesh.quads.is_empty());
+}
+
+/// `level_particles` reaches the session's billboard store through the
+/// public event path — including the ids the old spark-only stage dropped —
+/// and expands to camera-facing quads the renderer can stage.
+#[test]
+fn level_particle_packets_reach_the_billboard_store() {
+    use megu_client::protocol::{ClientPlayEvent, PlayEvent};
+    use megu_client_gpu::live_session::LiveSession;
+
+    let mut live = LiveSession::offline_with_null_audio();
+    for (particle_id, count) in [(4i32, 6i32), (55, 4), (88, 0)] {
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::LevelParticles {
+            particle_id,
+            long_distance: false,
+            x: 2.0,
+            y: 64.0,
+            z: 9.0,
+            offset_x: 0.5,
+            offset_y: 0.25,
+            offset_z: 0.5,
+            max_speed: 0.1,
+            count,
+            particle_data: Vec::new(),
+        }))
+        .unwrap();
+    }
+    // Two bursts plus the single `count == 0` particle: `cloud`, `rain`,
+    // `snowflake`.
+    assert_eq!(live.vanilla_particles.len(), 11);
+    let kinds = live
+        .vanilla_particles
+        .particles()
+        .iter()
+        .map(|particle| particle.kind)
+        .collect::<Vec<_>>();
+    for kind in [
+        VanillaParticleKind::Cloud,
+        VanillaParticleKind::Rain,
+        VanillaParticleKind::Snowflake,
+    ] {
+        assert!(kinds.contains(&kind), "{kind:?} must render");
+    }
+    let quads = live
+        .vanilla_particles
+        .billboard_quads([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    assert_eq!(quads.len(), 11);
+    assert!(
+        quads
+            .iter()
+            .all(|quad| quad.positions.iter().flatten().all(|value| value.is_finite()))
+    );
 }
