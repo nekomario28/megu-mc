@@ -224,33 +224,106 @@ impl ExecuteEntity {
         )
     }
 
-    fn related(&self, relation: ExecuteRelation) -> Option<i32> {
-        match (self, relation) {
-            (Self::Other { owner, .. }, ExecuteRelation::Origin) => *owner,
-            (Self::Mob(mob), ExecuteRelation::Owner) => {
-                let owner = {
-                    let states = live_mob_states().lock().unwrap_or_else(|e| e.into_inner());
-                    match states.get(&mob.eid)?.behavior.as_ref()? {
-                        MobBehaviorState::Wolf(pet) | MobBehaviorState::Cat(pet) => pet.owner?,
-                        _ => return None,
-                    }
-                };
-                client_snapshot()
-                    .iter()
-                    .find(|player| player.uuid == owner)
-                    .map(|player| player.eid)
+    /// Vanilla `execute on <relation>`: the entities this one is related to.
+    /// Every relation but `passengers` names at most one entity, and an empty
+    /// answer means the relation has no target, so the clause forks no source.
+    fn related(&self, relation: ExecuteRelation) -> Vec<i32> {
+        use ExecuteRelation::*;
+        match relation {
+            Origin => match self {
+                Self::Other {
+                    owner: Some(owner), ..
+                } => vec![*owner],
+                _ => Vec::new(),
+            },
+            Owner => self.pet_owner().into_iter().collect(),
+            Target => self.mob_target().into_iter().collect(),
+            // `LivingEntity#getLastHurtByMob`: nothing keeps the last attacker
+            // of a mob or player yet (the hurt path stores only the amount and
+            // the tick window), so the relation answers "no attacker" — the
+            // branch Vanilla takes before any hurt lands.
+            // TODO(A9): resolve from a `last_hurt_by` eid store once the hurt
+            // path in `combat_and_health.rs` records one.
+            Attacker => Vec::new(),
+            Controller => execute_controlling_passenger(self.id())
+                .into_iter()
+                .collect(),
+            Leasher => execute_leasher(self.id()).into_iter().collect(),
+            Passengers => execute_passengers(self.id()),
+            Vehicle => vehicle_of(self.id()).into_iter().collect(),
+        }
+    }
+
+    /// `OwnableEntity#getOwner` — the tamed pet whose live behavior state
+    /// carries an owner (wolf, cat, parrot).
+    fn pet_owner(&self) -> Option<i32> {
+        let Self::Mob(mob) = self else {
+            return None;
+        };
+        let owner = {
+            let states = live_mob_states().lock().unwrap_or_else(|e| e.into_inner());
+            match states.get(&mob.eid)?.behavior.as_ref()? {
+                MobBehaviorState::Wolf(pet)
+                | MobBehaviorState::Cat(pet)
+                | MobBehaviorState::Parrot(pet) => pet.owner?,
+                _ => return None,
             }
-            (Self::Mob(mob), ExecuteRelation::Target) => {
-                let states = live_mob_states().lock().unwrap_or_else(|e| e.into_inner());
-                match states.get(&mob.eid)?.behavior.as_ref()? {
-                    MobBehaviorState::Warden(warden) => warden.target,
-                    _ => None,
-                }
-            }
-            // Ride, leash and last-attacker identities have no live owner here.
+        };
+        client_snapshot()
+            .iter()
+            .find(|player| player.uuid == owner)
+            .map(|player| player.eid)
+    }
+
+    /// `Mob#getTarget` — the warden is the only mob whose target is tracked as
+    /// live state here.
+    fn mob_target(&self) -> Option<i32> {
+        let Self::Mob(mob) = self else {
+            return None;
+        };
+        let states = live_mob_states().lock().unwrap_or_else(|e| e.into_inner());
+        match states.get(&mob.eid)?.behavior.as_ref()? {
+            MobBehaviorState::Warden(warden) => warden.target,
             _ => None,
         }
     }
+}
+
+/// `Entity#getControllingPassenger` over the live mount graph: Vanilla's boat,
+/// minecart and rideable mob answer the first seat only when a player holds it,
+/// which is the same driver the live vehicle tick steers by.
+fn execute_controlling_passenger(vehicle: i32) -> Option<i32> {
+    let first = execute_passengers(vehicle).into_iter().next()?;
+    client_snapshot()
+        .iter()
+        .any(|player| player.eid == first)
+        .then_some(first)
+}
+
+/// `Leashable#getLeashHolder` while the lead is tied to a live entity. A lead
+/// hitched to a fence post holds a `leash_knot` entity, which this server keeps
+/// out of the selector universe, so it answers "no leasher".
+fn execute_leasher(eid: i32) -> Option<i32> {
+    match entity_tethers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&eid)
+        .map(|tether| tether.anchor)
+    {
+        Some(TetherAnchor::Entity(holder)) => Some(holder),
+        _ => None,
+    }
+}
+
+/// `Entity#getPassengers` in seat order — the one relation `execute on` fans
+/// out over, one forked source per passenger.
+fn execute_passengers(vehicle: i32) -> Vec<i32> {
+    mounts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .registry
+        .passengers_of(vehicle)
+        .to_vec()
 }
 
 fn execute_entities() -> Vec<ExecuteEntity> {
@@ -341,6 +414,12 @@ impl ExecuteSource {
     }
 
     fn set_entity(&mut self, entity: ExecuteEntity) {
+        // TODO(A9): a non-player source keeps the caller's `permission_level`
+        // (see `execute_run`), but `ctx.me = None` still reaches the legacy
+        // handlers that read the executor itself — feedback target and score
+        // holder defaults. Carrying a full command source stack, executor plus
+        // the level of the invocation that opened it, needs the dispatch entry
+        // points in `commands_core.rs`, which another lane owns.
         self.ctx.me = match &entity {
             ExecuteEntity::Player(player) => Some(player.clone()),
             _ => None,
@@ -710,20 +789,38 @@ impl ExecuteSource {
                 live.push(mob);
             }
             On { relation } => {
-                let Some(id) = self
+                let related = self
                     .entity
                     .as_ref()
-                    .and_then(|entity| entity.related(*relation))
-                else {
+                    .map(|entity| entity.related(*relation))
+                    .unwrap_or_default();
+                if related.is_empty() {
                     return Ok(Vec::new());
-                };
-                let Some(entity) = execute_entities()
+                }
+                // One source per related entity: `passengers` is the relation
+                // that names several, so the clause forks the way `as @e` does.
+                // Like `as`, the fork keeps the caller's position, rotation and
+                // permission level and only rebinds the entity.
+                let mut by_id: HashMap<i32, ExecuteEntity> = execute_entities()
                     .into_iter()
-                    .find(|entity| entity.id() == id)
-                else {
+                    .map(|entity| (entity.id(), entity))
+                    .collect();
+                if let Some(entity) = self.entity.as_ref() {
+                    by_id.entry(entity.id()).or_insert_with(|| entity.clone());
+                }
+                let sources: Vec<Self> = related
+                    .into_iter()
+                    .filter_map(|id| by_id.get(&id).cloned())
+                    .map(|entity| {
+                        let mut source = self.clone();
+                        source.set_entity(entity);
+                        source
+                    })
+                    .collect();
+                if sources.is_empty() {
                     return Ok(Vec::new());
-                };
-                self.set_entity(entity);
+                }
+                return Ok(sources);
             }
         }
         Ok(vec![self])
@@ -781,68 +878,183 @@ fn execute_predicate(id: &str, source: &ExecuteSource) -> Option<bool> {
 /// value its `/return` produced is non-zero. A function that never returns —
 /// or that never runs at all — reports 0, so the check fails.
 fn execute_if_function(id: &str, source: &ExecuteSource, s: &mut Option<&Client>) -> bool {
-    execute_function_return(id, &source.ctx, s).is_some_and(|value| value != 0)
+    execute_function_run(id, None, &mut |command| execute_run(source, command, s))
+        .ok()
+        .and_then(|(value, _)| value)
+        .is_some_and(|value| value != 0)
 }
 
-/// Run `name` and report the `/return` value of its frame.
+/// One open `.mcfunction` call in [`execute_function_run`]'s frame stack.
 ///
-/// Mirrors `run_function_lines` — macro-instantiation guard, the
-/// `maxCommandChainLength` budget, nested `function` lines and `return` ending
-/// the frame — but keeps the return value instead of a command count.
-fn execute_function_return(
-    name: &str,
-    ctx: &CmdCtx,
-    s: &mut Option<&Client>,
-) -> Option<i32> {
-    execute_function_return_depth(name, ctx, s, 0)
+/// Vanilla queues a function's lines on the shared command queue instead of
+/// recursing on the Java stack, so a call tree is bounded only by
+/// `maxCommandChainLength`, never by a fixed nesting depth. These heap frames
+/// are that queue: one frame per open call, no host-stack recursion.
+struct ExecuteFunctionFrame {
+    /// The call's lines, macro variables already substituted.
+    lines: Vec<String>,
+    next: usize,
+    /// Entered through `return run function`: the value this frame ends with is
+    /// the parent's `/return` value, so the parent frame ends with it too.
+    returns_to_parent: bool,
+    /// Commands this frame ran, nested calls included — the result
+    /// `execute run function` reports when no `/return` fires.
+    ran: i32,
 }
 
-fn execute_function_return_depth(
+/// Instantiate one function call. `Err` when the id is unknown, or when a macro
+/// line's `$(var)` is not bound by `args`: Vanilla fails that call as a whole
+/// and runs none of its lines.
+fn execute_function_frame(
     name: &str,
-    ctx: &CmdCtx,
-    s: &mut Option<&Client>,
-    depth: usize,
-) -> Option<i32> {
-    with_command_chain_budget(|| {
-        if depth > 16 {
-            return None;
-        }
-        let lines = lookup_function(name)?;
-        // A macro function needs arguments instantiated from `with`, and
-        // `if function` supplies none: the whole call fails.
-        if lines.iter().any(|line| line.starts_with('$')) {
-            return None;
-        }
-        for line in &lines {
-            if !command_chain_consume() {
-                break;
+    args: Option<&BTreeMap<String, String>>,
+) -> Result<ExecuteFunctionFrame, String> {
+    let lines = lookup_function(name).ok_or_else(|| format!("Unknown function {name}"))?;
+    let lines = execute_function_macro_lines(&lines, args)
+        .ok_or_else(|| format!("Function {name} could not be instantiated"))?;
+    Ok(ExecuteFunctionFrame {
+        lines,
+        next: 0,
+        returns_to_parent: false,
+        ran: 0,
+    })
+}
+
+/// Vanilla instantiates a macro-bearing function before running it: each `$`
+/// line is substituted from the call's compound, and a call that cannot bind
+/// every variable is rejected whole — `FunctionLoader`'s "could not be
+/// instantiated" contract, which runs no line at all.
+fn execute_function_macro_lines(
+    lines: &[String],
+    args: Option<&BTreeMap<String, String>>,
+) -> Option<Vec<String>> {
+    if !lines.iter().any(|line| line.starts_with('$')) {
+        return Some(lines.to_vec());
+    }
+    let args = args?;
+    lines
+        .iter()
+        .map(|line| {
+            if line.starts_with('$') {
+                expand_mcfunction_macro(line, args).ok()
+            } else {
+                Some(line.clone())
             }
-            if let Some(rest) = line.strip_prefix("function ") {
-                // A nested call runs for effect; its value is only observable
-                // through `return run function ...`.
-                run_function_depth(rest.trim(), ctx.me.clone(), s, depth + 1, None);
+        })
+        .collect()
+}
+
+/// Split a `function` command tail into the callee id and its `with` compound.
+fn execute_function_call(rest: &str) -> Option<(String, Option<BTreeMap<String, String>>)> {
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let (name, compound) = match rest.split_once(" with ") {
+        Some((name, compound)) => (name.trim(), Some(compound.trim())),
+        None => (rest, None),
+    };
+    let args = match compound {
+        Some(compound) => function_macro_args(&["with", compound]).ok()?,
+        None => None,
+    };
+    Some((name.to_owned(), args))
+}
+
+/// Run `name` and report `(the /return value, the commands it ran)`.
+///
+/// Mirrors `run_function_lines` — macro instantiation, the
+/// `maxCommandChainLength` budget, nested `function` lines and `return` ending
+/// the frame — with the frame stack standing in for recursion. `run` executes
+/// one instantiated command for the caller's command source; its `Ok` value is
+/// what `return run <command>` reads. `Err` is the instantiation failure that
+/// fails the calling command, with no line run.
+fn execute_function_run(
+    name: &str,
+    args: Option<&BTreeMap<String, String>>,
+    run: &mut dyn FnMut(&str) -> Result<i32, String>,
+) -> Result<(Option<i32>, i32), String> {
+    let root = execute_function_frame(name, args)?;
+    Ok(with_command_chain_budget(|| {
+        let mut frames = vec![root];
+        // The value of the frame that ended most recently; a `return run
+        // function` child hands its own to the parent.
+        let mut ended: Option<i32> = None;
+        // The frame on top ends with `ended` instead of running another line.
+        let mut end_parent = false;
+        loop {
+            let Some(index) = frames.len().checked_sub(1) else {
+                return (ended, 0);
+            };
+            if end_parent || frames[index].next >= frames[index].lines.len() {
+                let frame = frames.remove(index);
+                let Some(parent) = frames.last_mut() else {
+                    return (ended, frame.ran);
+                };
+                parent.ran = parent.ran.saturating_add(frame.ran);
+                end_parent = frame.returns_to_parent;
+                if !frame.returns_to_parent {
+                    // A call run for effect contributes its count, not a value.
+                    ended = None;
+                }
                 continue;
             }
-            if let Some(rest) = line.strip_prefix("return") {
+            if !command_chain_consume() {
+                // `maxCommandChainLength` exhausted: Vanilla drops what is left
+                // of the queue, so no remaining frame runs.
+                return (None, 0);
+            }
+            let line = frames[index].lines[frames[index].next].clone();
+            frames[index].next += 1;
+            if let Some(rest) = line.strip_prefix("function ") {
+                // A call run for effect: its value is only observable through
+                // `return run function ...`, and a call that cannot be
+                // instantiated just fails this line.
+                if let Some((inner, args)) = execute_function_call(rest) {
+                    if let Ok(child) = execute_function_frame(&inner, args.as_ref()) {
+                        frames.push(child);
+                    }
+                }
+                continue;
+            }
+            if let Some(rest) = line
+                .strip_prefix("return")
+                .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+            {
                 let args: Vec<&str> = rest.split_whitespace().collect();
-                return match parse_return_command(&args) {
+                ended = match parse_return_command(&args) {
                     Ok(FunctionReturn::Value(value)) => Some(value),
                     Ok(FunctionReturn::Fail) => None,
                     Ok(FunctionReturn::Run(command)) => {
-                        if let Some(inner) = command.strip_prefix("function ") {
-                            execute_function_return_depth(inner.trim(), ctx, s, depth + 1)
-                        } else {
-                            let reply = run_command_ctx(ctx, &format!("/{command}"), s);
-                            (!command_reply_is_error(&reply)).then_some(1)
+                        let callee = command
+                            .strip_prefix("function ")
+                            .and_then(execute_function_call)
+                            .and_then(|(inner, args)| {
+                                execute_function_frame(&inner, args.as_ref()).ok()
+                            });
+                        match callee {
+                            // `return run function <id> [with ...]`: the call's
+                            // own value becomes this frame's.
+                            Some(mut child) => {
+                                child.returns_to_parent = true;
+                                frames.push(child);
+                                continue;
+                            }
+                            None => run(&command).ok(),
                         }
                     }
                     Err(_) => None,
                 };
+                // `return` ends the frame; the loop's finished check pops it.
+                let end = frames[index].lines.len();
+                frames[index].next = end;
+                end_parent = false;
+                continue;
             }
-            run_command(ctx.me.as_ref(), &format!("/{line}"), s);
+            let _ = run(&line);
+            frames[index].ran += 1;
         }
-        None
-    })
+    }))
 }
 
 /// `if biome`'s answer for one resolved biome. `None` when the generator cannot
@@ -2337,26 +2549,15 @@ fn execute_run(
         }
         "function" => {
             return with_execute_depth(|| {
-                let lines = lookup_function(tail.trim()).ok_or("Unknown function")?;
-                let mut ran = 0;
-                for line in lines {
-                    // `/return` ends the calling function's remaining lines, and
-                    // the value it stops with is the function's own result — the
-                    // integer `/execute store result` records for the call.
-                    if let Some(rest) = line.strip_prefix("return") {
-                        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-                            let stopped: Vec<&str> = rest.split_whitespace().collect();
-                            return match parse_return_command(&stopped)? {
-                                FunctionReturn::Value(value) => Ok(value),
-                                FunctionReturn::Fail => Err("Command failed".into()),
-                                FunctionReturn::Run(inner) => execute_run(source, &inner, s),
-                            };
-                        }
-                    }
-                    let _ = execute_run(source, &line, s);
-                    ran += 1;
-                }
-                Ok(ran)
+                // `function <id> [with <compound>]`: a macro call is measured
+                // against the arguments it is given, so a `$` line without them
+                // fails the command instead of running the raw `$` text.
+                let (callee, args) = execute_function_call(tail).ok_or("Unknown function")?;
+                let (returned, ran) =
+                    execute_function_run(&callee, args.as_ref(), &mut |command| {
+                        execute_run(source, command, s)
+                    })?;
+                Ok(returned.unwrap_or(ran))
             });
         }
         _ => {}
@@ -2913,5 +3114,394 @@ mod execute_store_tests {
             .unwrap_or_else(|e| e.into_inner())
             .retain(|c| c.eid != 7161);
         drop(receiver);
+    }
+}
+
+/// A9: `execute on <relation>` resolves the live relation graph — ride seats,
+/// lead tethers, pet ownership, tracked targets — and `passengers` forks one
+/// source per seat instead of naming a single entity.
+#[cfg(test)]
+mod execute_on_relation_tests {
+    use super::*;
+
+    /// A live mob so `execute_entities` can resolve relation ids by eid.
+    fn spawn_test_mob(etype: i64) -> Arc<Mob> {
+        let mob = new_live_mob(
+            etype,
+            DimId::Overworld,
+            (0.0, 80.0, 0.0, 0.0, 0.0),
+            20.0,
+            None,
+        );
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(mob.clone());
+        mob
+    }
+
+    fn forget_test_mob(eid: i32) {
+        let _ = remove_live_mob(eid);
+    }
+
+    fn mount_test_passenger(vehicle: i32, passenger: i32) {
+        let mut live = mounts().lock().unwrap_or_else(|e| e.into_inner());
+        live.registry
+            .register_vehicle(vehicle, VehicleKind::Boat, [0.0, 80.0, 0.0]);
+        live.registry.register_rider(passenger, [0.0, 80.0, 0.0]);
+        live.registry
+            .mount(vehicle, passenger)
+            .expect("seat is free");
+    }
+
+    fn unmount_test_passenger(passenger: i32) {
+        let mut live = mounts().lock().unwrap_or_else(|e| e.into_inner());
+        live.registry.dismount(passenger);
+    }
+
+    fn forget_test_vehicle(vehicle: i32) {
+        let mut live = mounts().lock().unwrap_or_else(|e| e.into_inner());
+        live.registry.kinds.remove(&vehicle);
+        live.registry.positions.remove(&vehicle);
+        live.registry.passengers.remove(&vehicle);
+    }
+
+    fn console_source() -> ExecuteSource {
+        let ctx = CmdCtx {
+            me: None,
+            x: 0.5,
+            y: 80.0,
+            z: 0.5,
+        };
+        ExecuteSource::new(&ctx)
+    }
+
+    #[test]
+    fn execute_on_passengers_forks_one_source_per_seat() {
+        let _world = crate::world_guard();
+        let boat = spawn_test_mob(10);
+        let rider_a = spawn_test_mob(77);
+        let rider_b = spawn_test_mob(53);
+        mount_test_passenger(boat.eid, rider_a.eid);
+        mount_test_passenger(boat.eid, rider_b.eid);
+        let mut source = console_source();
+        source.set_entity(ExecuteEntity::Mob(boat.clone()));
+
+        assert_eq!(
+            source
+                .entity
+                .as_ref()
+                .map(|entity| entity.related(ExecuteRelation::Passengers)),
+            Some(vec![rider_a.eid, rider_b.eid]),
+            "`passengers` names every seat in order"
+        );
+        let forks = source
+            .clone()
+            .modify(&ExecuteModifier::On {
+                relation: ExecuteRelation::Passengers,
+            })
+            .expect("a relation clause is never an error");
+        let riders: Vec<i32> = forks
+            .iter()
+            .filter_map(|fork| fork.entity.as_ref().map(ExecuteEntity::id))
+            .collect();
+        assert_eq!(riders, vec![rider_a.eid, rider_b.eid]);
+        assert_eq!(
+            forks[0]
+                .entity
+                .as_ref()
+                .map(|entity| entity.related(ExecuteRelation::Vehicle)),
+            Some(vec![boat.eid]),
+            "`vehicle` walks the same mount graph back"
+        );
+        // The clause runs the tail once per forked source.
+        let report = run_execute_inner(source, "on passengers run time query gametime", &mut None);
+        assert_eq!(report.feedback, "executed 2 command(s)");
+
+        unmount_test_passenger(rider_a.eid);
+        unmount_test_passenger(rider_b.eid);
+        forget_test_vehicle(boat.eid);
+        forget_test_mob(rider_b.eid);
+        forget_test_mob(rider_a.eid);
+        forget_test_mob(boat.eid);
+    }
+
+    #[test]
+    fn execute_on_reads_the_live_ride_lead_and_pet_graph() {
+        let _world = crate::world_guard();
+        let boat = spawn_test_mob(10);
+        let (mut client, receiver) = crate::effect_tests::client_pair();
+        client.eid = 9611;
+        client.name = "execute_on_holder".into();
+        let player = Arc::new(client);
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(player.clone());
+        mount_test_passenger(boat.eid, player.eid);
+        let boat_entity = ExecuteEntity::Mob(boat.clone());
+
+        // The first seat is the controlling passenger when a player holds it.
+        assert_eq!(
+            boat_entity.related(ExecuteRelation::Controller),
+            vec![player.eid]
+        );
+        assert_eq!(
+            ExecuteEntity::Player(player.clone()).related(ExecuteRelation::Vehicle),
+            vec![boat.eid]
+        );
+
+        // A lead tied to a live player names that player; a lead hitched to a
+        // fence post holds a `leash_knot`, which is not a selector entity.
+        entity_tethers()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                boat.eid,
+                vanilla_lead_tether(boat.eid, TetherAnchor::Entity(player.eid)),
+            );
+        assert_eq!(
+            boat_entity.related(ExecuteRelation::Leasher),
+            vec![player.eid]
+        );
+        entity_tethers()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                boat.eid,
+                vanilla_lead_tether(
+                    boat.eid,
+                    TetherAnchor::FenceKnot {
+                        dim: DimId::Overworld,
+                        pos: (0, 80, 0),
+                        knot_eid: 9600,
+                    },
+                ),
+            );
+        assert!(boat_entity.related(ExecuteRelation::Leasher).is_empty());
+
+        // `owner` is the tamed pet's owner uuid resolved to the live client.
+        let wolf = spawn_test_mob(122);
+        if let Some(MobBehaviorState::Wolf(pet)) = live_mob_states()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&wolf.eid)
+            .and_then(|state| state.behavior.as_mut())
+        {
+            assert_eq!(
+                pet.try_tame(player.uuid, "minecraft:bone", &mut |_| 0),
+                PetTameResult::Tamed
+            );
+        }
+        assert_eq!(
+            ExecuteEntity::Mob(wolf.clone()).related(ExecuteRelation::Owner),
+            vec![player.eid]
+        );
+
+        // `target` reads the warden's tracked target; a mob that is not
+        // targeting anything names nobody.
+        let warden = spawn_test_mob(116);
+        assert!(ExecuteEntity::Mob(warden.clone())
+            .related(ExecuteRelation::Target)
+            .is_empty());
+        if let Some(MobBehaviorState::Warden(behavior)) = live_mob_states()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&warden.eid)
+            .and_then(|state| state.behavior.as_mut())
+        {
+            behavior.target = Some(player.eid);
+        }
+        assert_eq!(
+            ExecuteEntity::Mob(warden.clone()).related(ExecuteRelation::Target),
+            vec![player.eid]
+        );
+        // No store keeps a last attacker yet, so the relation never forks.
+        assert!(boat_entity.related(ExecuteRelation::Attacker).is_empty());
+
+        entity_tethers()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&boat.eid);
+        unmount_test_passenger(player.eid);
+        forget_test_vehicle(boat.eid);
+        forget_test_mob(warden.eid);
+        forget_test_mob(wolf.eid);
+        forget_test_mob(boat.eid);
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|c| c.eid != 9611);
+        drop(receiver);
+    }
+}
+
+/// A9: `.mcfunction` calls instantiate their macros from the call's `with`
+/// compound, fail whole when they cannot, and are bounded by
+/// `maxCommandChainLength` instead of a fixed nesting depth.
+#[cfg(test)]
+mod execute_function_frame_tests {
+    use super::*;
+
+    /// Install a throwaway datapack under a name only this test uses, so it can
+    /// be dropped by name without disturbing another test's packs.
+    fn install_pack(name: &str, functions: Vec<(String, Vec<String>)>) {
+        packs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Datapack {
+                name: name.to_owned(),
+                functions: functions.into_iter().collect(),
+                load: Vec::new(),
+                tick: Vec::new(),
+            });
+    }
+
+    fn drop_pack(name: &str) {
+        packs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|pack| pack.name != name);
+    }
+
+    fn console() -> CmdCtx {
+        CmdCtx {
+            me: None,
+            x: 0.5,
+            y: 80.0,
+            z: 0.5,
+        }
+    }
+
+    #[test]
+    fn execute_function_macro_calls_instantiate_or_fail_whole() {
+        let _world = crate::world_guard();
+        install_pack(
+            "a9f-macro",
+            vec![("a9f:macro".to_owned(), vec!["$return $(value)".to_owned()])],
+        );
+        let mut ran: Vec<String> = Vec::new();
+        // Called without `with`, the macro cannot be bound: no line runs and the
+        // call reports no value, which is Vanilla's failed instantiation.
+        let unbound = execute_function_run("a9f:macro", None, &mut |command| {
+            ran.push(command.to_owned());
+            Ok(1)
+        });
+        assert_eq!(
+            unbound,
+            Err("Function a9f:macro could not be instantiated".to_owned())
+        );
+        assert!(ran.is_empty(), "an uninstantiated call runs no line");
+        // With the compound the `$` line is substituted before it runs.
+        let args = BTreeMap::from([("value".to_owned(), "4".to_owned())]);
+        let instantiated = execute_function_run("a9f:macro", Some(&args), &mut |command| {
+            ran.push(command.to_owned());
+            Ok(1)
+        });
+        assert_eq!(instantiated, Ok((Some(4), 0)));
+        drop_pack("a9f-macro");
+    }
+
+    #[test]
+    fn execute_function_frames_are_not_capped_at_a_fixed_depth() {
+        let _world = crate::world_guard();
+        // 24 `return run function` hops: the removed depth-16 truncation would
+        // have ended the chain without the value.
+        let mut functions = Vec::new();
+        for level in 0..24 {
+            let line = if level == 23 {
+                "return 7".to_owned()
+            } else {
+                format!("return run function a9f:depth{}", level + 1)
+            };
+            functions.push((format!("a9f:depth{level}"), vec![line]));
+        }
+        install_pack("a9f-depth", functions);
+        let mut ran: Vec<String> = Vec::new();
+        let result = execute_function_run("a9f:depth0", None, &mut |command| {
+            ran.push(command.to_owned());
+            Ok(1)
+        });
+        let reply = run_command_ctx(&console(), "/execute if function a9f:depth0", &mut None);
+        drop_pack("a9f-depth");
+        assert_eq!(result, Ok((Some(7), 0)));
+        assert!(ran.is_empty());
+        assert_eq!(reply, "Test passed", "a deep chain still reports its value");
+    }
+
+    #[test]
+    fn execute_function_recursion_stops_at_max_command_chain_length() {
+        let _world = crate::world_guard();
+        install_pack(
+            "a9f-loop",
+            vec![(
+                "a9f:loop".to_owned(),
+                vec!["return run function a9f:loop".to_owned()],
+            )],
+        );
+        let previous = command_gamerules()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert("maxCommandChainLength", 32);
+        let mut ran = 0usize;
+        let result = execute_function_run("a9f:loop", None, &mut |_| {
+            ran += 1;
+            Ok(1)
+        });
+        match previous {
+            Some(value) => {
+                command_gamerules()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert("maxCommandChainLength", value);
+            }
+            None => {
+                command_gamerules()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove("maxCommandChainLength");
+            }
+        }
+        drop_pack("a9f-loop");
+        // The chain budget, not a nesting cap, ends the recursion cleanly.
+        assert_eq!(result, Ok((None, 0)));
+        assert_eq!(ran, 0);
+    }
+
+    #[test]
+    fn execute_run_function_reports_the_macro_return_value() {
+        let _world = crate::world_guard();
+        install_pack(
+            "a9f-run",
+            vec![("a9f:greet".to_owned(), vec!["$return $(value)".to_owned()])],
+        );
+        assert_eq!(
+            run_command_ctx(
+                &console(),
+                "/scoreboard objectives add a9f dummy",
+                &mut None
+            ),
+            "Added objective a9f"
+        );
+        // Unbound macro: the call fails instead of running the raw `$` line.
+        let failed = run_command_ctx(&console(), "/execute run function a9f:greet", &mut None);
+        // Bound: the substituted `/return` value is what `store result` records.
+        let stored = run_command_ctx(
+            &console(),
+            "/execute store result score holder a9f run function a9f:greet with {value:5}",
+            &mut None,
+        );
+        let score = scoreboard()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get("holder", "a9f");
+        scoreboard()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove_objective("a9f");
+        drop_pack("a9f-run");
+        assert_eq!(failed, "Function a9f:greet could not be instantiated");
+        assert_eq!(stored, "Stored 5 in a9f for holder");
+        assert_eq!(score, Some(5));
     }
 }
