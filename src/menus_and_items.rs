@@ -1419,6 +1419,13 @@ fn furnace_tick() {
             continue;
         }
         FURNACE_TICK_VISITS.fetch_add(1, Ordering::Relaxed);
+        // `serverTick` offset 6-23: `if (blockEntity.isLit()) --litTime;` opens the
+        // tick, before the input is even read. The banked burn therefore drains on
+        // every lit tick, not only on the ticks that cook: a furnace whose output
+        // filled up runs its fuel out instead of banking it for later.
+        if f.burn_left > 0 {
+            f.burn_left -= 1;
+        }
         // The recipe result is only ever read behind `input.1 > 0`, so an empty
         // input skips the lookup instead of hashing an item it cannot smelt.
         let out = if f.input.1 > 0 {
@@ -1458,10 +1465,13 @@ fn furnace_tick() {
                 f.dirty = true;
             }
         }
+        // Offset 82-96: `if (isLit() || !fuel.isEmpty() && !input.isEmpty())`. The
+        // vanilla guard tests emptiness, not cookability, so a furnace that cannot
+        // cook still enters the inner branch and resets its progress there.
+        let gated = f.burn_left > 0 || (f.fuel.1 > 0 && f.input.1 > 0);
         let previous_progress = f.progress;
         let cook_total = out.as_ref().map(|(_, recipe)| server_ticks(u64::from(recipe.game_ticks)));
         if let Some((rkey, recipe)) = out.filter(|_| f.burn_left > 0 && can_smelt) {
-            f.burn_left -= 1;
             f.progress += 1;
             if f.progress >= server_ticks(u64::from(recipe.game_ticks)) as i32 {
                 f.progress = 0;
@@ -1474,8 +1484,17 @@ fn furnace_tick() {
                 }
                 f.dirty = true;
             }
+        } else if gated {
+            // Offset 349-351: `else { cookingProgress = 0; }`. Lit but not cookable,
+            // or unlit with both slots filled, discards the partial cook outright;
+            // only the branch below decays.
+            f.progress = 0;
         } else if f.progress > 0 {
-            f.progress -= 1;
+            // Offset 357-388: `!isLit() && progress > 0` →
+            // `clamp(progress - 2, 0, cookingTotalTime)`. The stored total is never
+            // below a partial progress (progress only climbs to it and then resets),
+            // so the floor is the only live bound.
+            f.progress = (f.progress - 2).max(0);
         }
         // A furnace that can still make progress next tick re-arms. One that
         // ended this pass inert — no burn, no cook progress — stays out of the
@@ -19339,7 +19358,9 @@ mod xpoll_be_sleep_tests {
             let fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
             let f = fs.get(&active_pos).unwrap();
             assert_eq!(f.progress, 1, "the cooker ignites on the settle tick");
-            assert_eq!(f.burn_left, server_ticks(1600) as i32 - 1);
+            // `litTime--` runs before the fuel is taken, so the ignition tick
+            // leaves the whole burn banked instead of billing it one tick early.
+            assert_eq!(f.burn_left, server_ticks(1600) as i32);
         }
         // 50 further ticks: the idle thousand are never drained, only the
         // cooker re-arms itself.
@@ -19357,7 +19378,7 @@ mod xpoll_be_sleep_tests {
             let fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
             let f = fs.get(&active_pos).unwrap();
             assert_eq!(f.progress, 51, "the cooker advances one step per tick");
-            assert_eq!(f.burn_left, server_ticks(1600) as i32 - 51);
+            assert_eq!(f.burn_left, server_ticks(1600) as i32 - 50);
             assert_eq!(f.output, (0, 0, Vec::new()));
         }
         assert_eq!(
@@ -19419,7 +19440,7 @@ mod xpoll_be_sleep_tests {
             let fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
             let f = fs.get(&pos).unwrap();
             assert_eq!(f.progress, 1, "woken furnace cooks on the wake tick");
-            assert_eq!(f.burn_left, server_ticks(1600) as i32 - 1);
+            assert_eq!(f.burn_left, server_ticks(1600) as i32);
         }
 
         // The rest of the cook is vanilla-paced self re-arming: no more wakes,
@@ -19438,8 +19459,9 @@ mod xpoll_be_sleep_tests {
             assert_eq!(f.input, (0, 0, Vec::new()));
             assert!(f.xp > 0.0, "the smelt banks its experience");
         }
-        // `burn_left` only drains while smelting, so the leftover burn keeps
-        // the furnace scheduled — the reference tick visits it every tick too.
+        // `burn_left` keeps draining after the smelt completes — every lit tick
+        // bills one — so the leftover burn keeps the furnace scheduled. The
+        // reference tick visits it every tick for the same reason.
         let before = furnace_visits();
         furnace_tick();
         assert_eq!(furnace_visits() - before, 1);
@@ -24432,6 +24454,172 @@ mod vanilla_1211_parity_tests {
         assert_eq!(fuel_ticks(0), 0);
         assert_eq!(fuel_ticks(-1), 0);
         assert_eq!(fuel_ticks(i64::MAX), 0);
+    }
+
+    /// One tick's worth of furnace state, so the assertions below read as vanilla
+    /// arithmetic instead of store round-trips.
+    #[derive(Debug, PartialEq)]
+    struct TickFrame {
+        input: Stack,
+        fuel: Stack,
+        output: Stack,
+        burn_left: i32,
+        progress: i32,
+    }
+
+    fn probe_furnace(
+        input: Stack,
+        fuel: Stack,
+        output: Stack,
+        burn_left: i32,
+        progress: i32,
+    ) -> Furnace {
+        let mut f = Furnace::empty();
+        f.input = input;
+        f.fuel = fuel;
+        f.output = output;
+        f.burn_left = burn_left;
+        f.progress = progress;
+        f
+    }
+
+    /// Inserts one furnace at a warm position, steps `ticks` authoritative ticks and
+    /// reports its state after each. The store, the due queue and the warm region
+    /// are left as they were found.
+    fn drive_furnace(furnace: Furnace, ticks: usize) -> Vec<TickFrame> {
+        let pos = ow_block((0, 70, 0));
+        test_region_warm_insert((0, 0));
+        {
+            let mut fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
+            fs.clear();
+            fs.insert(pos, furnace);
+        }
+        rebuild_furnace_due_queue();
+        let mut frames = Vec::with_capacity(ticks);
+        for _ in 0..ticks {
+            furnace_tick();
+            let fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
+            let f = fs.get(&pos).unwrap();
+            frames.push(TickFrame {
+                input: f.input.clone(),
+                fuel: f.fuel.clone(),
+                output: f.output.clone(),
+                burn_left: f.burn_left,
+                progress: f.progress,
+            });
+        }
+        furnaces().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        furnace_due_queue()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        test_region_warm_remove(&(0, 0));
+        frames
+    }
+
+    /// `serverTick` offset 6-23 drains `litTime` before the input is read, so a lit
+    /// furnace bills one burn unit per tick even when the output stack blocks the
+    /// cook. Billing inside the cook branch instead banked the fuel indefinitely.
+    #[test]
+    fn vanilla_1211_furnace_burn_drains_on_a_tick_that_cannot_cook() {
+        let _guard = world_guard();
+        let ingot = name_to_item("iron_ingot").unwrap();
+        let coal = name_to_item("coal").unwrap();
+        let burn = server_ticks(1600) as i32;
+        let frames = drive_furnace(
+            probe_furnace(
+                (name_to_item("raw_iron").unwrap(), 1, Vec::new()),
+                (coal, 2, Vec::new()),
+                (ingot, 64, Vec::new()),
+                burn,
+                7,
+            ),
+            1,
+        );
+        assert_eq!(
+            frames[0],
+            TickFrame {
+                input: (name_to_item("raw_iron").unwrap(), 1, Vec::new()),
+                fuel: (coal, 2, Vec::new()),
+                output: (ingot, 64, Vec::new()),
+                burn_left: burn - 1,
+                progress: 0,
+            },
+            "the lit tick drains, consumes nothing, and resets the blocked cook"
+        );
+    }
+
+    /// Offset 357-388: an unlit furnace with nothing in either slot decays two
+    /// progress points per tick and stops at zero instead of going negative.
+    #[test]
+    fn vanilla_1211_furnace_unlit_cook_decays_two_per_tick_down_to_zero() {
+        let _guard = world_guard();
+        let frames = drive_furnace(
+            probe_furnace(
+                (0, 0, Vec::new()),
+                (0, 0, Vec::new()),
+                (0, 0, Vec::new()),
+                0,
+                9,
+            ),
+            5,
+        );
+        let progress: Vec<i32> = frames.iter().map(|f| f.progress).collect();
+        assert_eq!(progress, vec![7, 5, 3, 1, 0], "two per tick, floored at zero");
+        assert!(frames.iter().all(|f| f.burn_left == 0), "no fuel, no burn");
+    }
+
+    /// Offset 82-96 guards on emptiness, not cookability: an unlit furnace holding
+    /// both an input and fuel that no recipe accepts clears the partial cook
+    /// outright instead of decaying it, and takes no fuel.
+    #[test]
+    fn vanilla_1211_furnace_unlit_with_both_slots_filled_resets_the_cook() {
+        let _guard = world_guard();
+        let stone = name_to_item("stone").unwrap();
+        let coal = name_to_item("coal").unwrap();
+        // The premise: nothing smelts stone, so the only reason this furnace cannot
+        // cook is the missing recipe, not a blocked output.
+        assert!(smelt_out(stone).is_none(), "stone must stay uncookable");
+        let frames = drive_furnace(
+            probe_furnace((stone, 1, Vec::new()), (coal, 1, Vec::new()), (0, 0, Vec::new()), 0, 9),
+            1,
+        );
+        assert_eq!(frames[0].progress, 0, "an uncookable furnace resets, never decays");
+        assert_eq!(frames[0].burn_left, 0, "no recipe means no burn");
+        assert_eq!(frames[0].fuel, (coal, 1, Vec::new()), "and no fuel is spent");
+    }
+
+    /// The tick whose last burn unit expires still relights from the fuel slot and
+    /// completes the smelt in the same pass: the drain precedes both the refill and
+    /// the cook step, so an expiring furnace neither loses the tick nor double-bills
+    /// the fresh fuel.
+    #[test]
+    fn vanilla_1211_furnace_relights_and_cooks_on_the_burn_expiry_tick() {
+        let _guard = world_guard();
+        let coal = name_to_item("coal").unwrap();
+        let frames = drive_furnace(
+            probe_furnace(
+                (name_to_item("raw_iron").unwrap(), 1, Vec::new()),
+                (coal, 1, Vec::new()),
+                (0, 0, Vec::new()),
+                1,
+                server_ticks(200) as i32 - 1,
+            ),
+            1,
+        );
+        assert_eq!(frames[0].progress, 0, "the cook completes and resets");
+        assert_eq!(
+            frames[0].output,
+            (name_to_item("iron_ingot").unwrap(), 1, Vec::new()),
+            "the expiry tick still smelts"
+        );
+        assert_eq!(
+            frames[0].burn_left,
+            server_ticks(1600) as i32,
+            "the fresh fuel is banked whole: its drain starts next tick"
+        );
+        assert_eq!(frames[0].fuel, (0, 0, Vec::new()), "the fuel was spent");
+        assert_eq!(frames[0].input, (0, 0, Vec::new()), "the input was spent");
     }
 
     struct FurnaceXpWorld {

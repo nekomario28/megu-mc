@@ -1,9 +1,12 @@
 use super::*;
 
-// Frozen v2.37 tick body. The resolver no longer takes its builtin argument,
-// and the smelt result no longer carries components, so the reference resolves
-// uncached and tests the output stack for emptiness. Everything else is
-// unchanged, which is the point: the reference is the uncached path.
+// Reference tick for the cached production path: a slow, uncached transcription
+// of `AbstractFurnaceBlockEntity.serverTick` (1.21.1), written from the jar's
+// bytecode rather than from `furnace_tick`. The resolver no longer takes its
+// builtin argument and the smelt result no longer carries components, so the
+// reference resolves uncached and tests the output stack for emptiness; the tick
+// arithmetic (burn drain order, the emptiness guard, progress reset and decay)
+// follows offsets 6-23 / 82-96 / 349-388, which is what the equality below pins.
 
 /// Models a datapack reload. Production only changes these mutable tables through
 /// `load_datapacks`, which bumps the revision on its single exit and rebuilds the
@@ -23,6 +26,11 @@ fn reference_tick() {
         if !is_warm(pos.1, pos.3) {
             continue;
         }
+        // `serverTick` offset 6-23: the banked burn drains before the input is
+        // read, so it runs down on every lit tick rather than only on cook ticks.
+        if f.burn_left > 0 {
+            f.burn_left -= 1;
+        }
         let out = smelt_out(f.input.0);
         let can_smelt = f.input.1 > 0
             && out
@@ -34,35 +42,42 @@ fn reference_tick() {
                             && f.output.1 as i64 + o.1 as i64 <= stack_max_of(&f.output))
                 })
                 .unwrap_or(false);
-        if f.burn_left <= 0 && can_smelt && f.fuel.1 > 0 {
-            let t = fuel_ticks(f.fuel.0);
-            if t > 0 {
-                f.burn_left = t;
-                f.fuel.1 -= 1;
-                if f.fuel.1 == 0 {
-                    f.fuel = (0, 0, Vec::new());
+        // Offset 82-96: `isLit() || !fuel.isEmpty() && !input.isEmpty()`.
+        let gated = f.burn_left > 0 || (f.fuel.1 > 0 && f.input.1 > 0);
+        if gated {
+            if f.burn_left <= 0 && can_smelt && f.fuel.1 > 0 {
+                let t = fuel_ticks(f.fuel.0);
+                if t > 0 {
+                    f.burn_left = t;
+                    f.fuel.1 -= 1;
+                    if f.fuel.1 == 0 {
+                        f.fuel = (0, 0, Vec::new());
+                    }
+                    f.dirty = true;
                 }
-                f.dirty = true;
             }
-        }
-        if f.burn_left > 0 && can_smelt {
-            f.burn_left -= 1;
-            f.progress += 1;
-            // The frozen reference kept the 4TPS literal; vanilla cooks in 200
-            // game ticks, which is 40 server ticks only at 4TPS.
-            if f.progress >= server_ticks(200) as i32 {
-                f.progress = 0;
-                let r = out.unwrap();
-                f.xp += smelt_xp(f.input.0);
-                f.output = (r.0, f.output.1 + r.1, f.output.2.clone());
-                f.input.1 -= 1;
-                if f.input.1 == 0 {
-                    f.input = (0, 0, Vec::new());
+            if f.burn_left > 0 && can_smelt {
+                f.progress += 1;
+                // The frozen reference kept the 4TPS literal; vanilla cooks in 200
+                // game ticks, which is 40 server ticks only at 4TPS.
+                if f.progress >= server_ticks(200) as i32 {
+                    f.progress = 0;
+                    let r = out.unwrap();
+                    f.xp += smelt_xp(f.input.0);
+                    f.output = (r.0, f.output.1 + r.1, f.output.2.clone());
+                    f.input.1 -= 1;
+                    if f.input.1 == 0 {
+                        f.input = (0, 0, Vec::new());
+                    }
+                    f.dirty = true;
                 }
-                f.dirty = true;
+            } else {
+                // Offset 349-351: `else { cookingProgress = 0; }`.
+                f.progress = 0;
             }
         } else if f.progress > 0 {
-            f.progress -= 1;
+            // Offset 357-388: `clamp(progress - 2, 0, cookingTotalTime)`.
+            f.progress = (f.progress - 2).max(0);
         }
         if f.dirty {
             f.dirty = false;
