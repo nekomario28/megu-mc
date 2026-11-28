@@ -2187,10 +2187,15 @@ struct AnvilImportReport {
     /// The projection resolves UUID/equipment/passenger identity; the verbatim tag is kept
     /// so unsupported mob-specific fields survive the round trip.
     entities: Vec<(DimId, EntityPersistRecord, AnvilNbt)>,
-    /// `<world>/data/<name>.dat` (`SavedData`) files, name (no extension) and their
-    /// gzip-compressed bytes exactly as read — the export pass writes them back
-    /// unchanged, so a mod's `mymod_state.dat` survives the round trip.
-    saved_data: Vec<(String, Vec<u8>)>,
+    /// One `data/` lane per dimension, keyed by the canonical dimension id: the
+    /// documents that passed the strict `SavedData` envelope plus the ones this
+    /// codec refused, whose bytes are kept verbatim. Vanilla keeps one
+    /// `DimensionDataStorage` per `ServerLevel`, so a document is identified by
+    /// `(dimension, name)` — two dimensions can hold a document of the same name.
+    saved_data: std::collections::BTreeMap<String, AnvilSavedDataLane>,
+    /// Accepted `SavedData` documents per dimension: the intake diagnostic for
+    /// `data/` directories, mirroring `data_version_counts` for chunks.
+    saved_data_files: std::collections::BTreeMap<String, usize>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2316,48 +2321,170 @@ fn anvil_import_entity_dir(
     Ok(())
 }
 
-/// Bound on the `<world>/data` files retained across an import -> export pair.
-const ANVIL_MAX_SAVED_DATA_FILES: usize = 256;
-/// Byte budget for those files, both on disk and per decoded file. `SavedData` is
-/// small (`idcounts.dat`, a mod's own counters); the bound only trims hostile input.
-const ANVIL_MAX_SAVED_DATA_BYTES: usize = 8 * 1024 * 1024;
+// ---------- `data/*.dat` (`SavedData`): one `DimensionDataStorage` per dimension ----------
+//
+// Vanilla creates one `DimensionDataStorage` per `ServerLevel`, so `SavedData` is
+// per dimension: `<world>/data` for the overworld, `<world>/DIM-1/data` and
+// `<world>/DIM1/data` for the nether and the end, and
+// `<world>/dimensions/<namespace>/<path>/data` for every other dimension. This
+// lane keeps one store per dimension, keyed by the canonical dimension id, and
+// hands every document to the state-store leaf: the directory resolution, the
+// strict vanilla envelope, the caps and the writer are
+// `megu_state_store::saved_data`'s, so this codec models no envelope of its own.
 
-/// The `<world>/data/<name>.dat` files (`SavedData`: vanilla's `idcounts.dat`,
-/// `raids.dat`, a mod's `mymod_state.dat`) kept verbatim, still gzip-compressed.
-/// Re-encoding a document this codec does not model would risk losing exactly the
-/// fields the round trip exists to preserve, so the bytes go back out unchanged.
-static ANVIL_SAVED_DATA: OnceLock<Mutex<std::collections::BTreeMap<String, Vec<u8>>>> =
+/// One `data/<name>.dat` envelope as the leaf crate models it.
+type AnvilSavedDataEnvelope = megu_state_store::saved_data::SavedDataEnvelope;
+/// One dimension's envelopes: `data` + `DataVersion`, unknown root keys preserved.
+type AnvilSavedDataStore = megu_state_store::saved_data::SavedDataStore;
+/// The count/size budgets one dimension's store enforces.
+type AnvilSavedDataLimits = megu_state_store::saved_data::SavedDataLimits;
+
+/// The budgets an anvil import/export runs under by default: the leaf's
+/// `ANVIL_IMPORT_COMPAT` preset, i.e. the 256-document / 8 MiB-per-document /
+/// 64 MiB-per-store budgets this lane enforced before it adopted
+/// `SavedDataLimits`, so adopting the leaf changed no cap. A world that needs more
+/// passes `SavedDataLimits::MODDED` to `import_anvil_world_with_limits` or through
+/// `AnvilExportOptions::saved_data_limits`.
+fn anvil_saved_data_limits() -> AnvilSavedDataLimits {
+    AnvilSavedDataLimits::ANVIL_IMPORT_COMPAT
+}
+
+/// One dimension's `data/` directory between an import and the next write.
+///
+/// `store` holds the documents that passed the strict vanilla envelope and the
+/// configured caps. `verbatim` holds the ones this codec cannot model — raw NBT, a
+/// missing `data`/`DataVersion`, a `DataVersion` from a release whose `data/`
+/// schema this codec does not know, or a document a configured cap refused. Their
+/// exact bytes go back out unchanged and each one is reported, so a save cycle
+/// never silently drops data it failed to understand.
+#[derive(Clone, Debug)]
+struct AnvilSavedDataLane {
+    store: AnvilSavedDataStore,
+    verbatim: std::collections::BTreeMap<String, Vec<u8>>,
+}
+
+impl AnvilSavedDataLane {
+    /// An empty lane whose store enforces `limits`; an over-ceiling budget is
+    /// refused rather than silently clamped.
+    fn new(limits: AnvilSavedDataLimits) -> Result<AnvilSavedDataLane, String> {
+        Ok(AnvilSavedDataLane {
+            store: AnvilSavedDataStore::with_limits(limits)
+                .map_err(|error| format!("invalid SavedData limits: {error}"))?,
+            verbatim: std::collections::BTreeMap::new(),
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.store.is_empty() && self.verbatim.is_empty()
+    }
+
+    /// Aggregate bytes the refused documents occupy.
+    fn verbatim_bytes(&self) -> usize {
+        self.verbatim.values().map(Vec::len).sum()
+    }
+}
+
+/// The retained `(dimension, name)` documents. Vanilla's per-`ServerLevel`
+/// `DimensionDataStorage` is the key's first half, so a document in one dimension
+/// never hides, replaces or tombstones another dimension's document of the same
+/// name — and each dimension's `data/` directory is written back on its own.
+static ANVIL_SAVED_DATA: OnceLock<Mutex<std::collections::BTreeMap<String, AnvilSavedDataLane>>> =
     OnceLock::new();
-fn anvil_saved_data() -> &'static Mutex<std::collections::BTreeMap<String, Vec<u8>>> {
+fn anvil_saved_data() -> &'static Mutex<std::collections::BTreeMap<String, AnvilSavedDataLane>> {
     ANVIL_SAVED_DATA.get_or_init(|| Mutex::new(std::collections::BTreeMap::new()))
 }
 
-/// Read every `<world>/data/<name>.dat` into `report.saved_data`, bounded by
-/// `ANVIL_MAX_SAVED_DATA_FILES` and `ANVIL_MAX_SAVED_DATA_BYTES`. A file whose name
-/// could steer a later write outside `data/`, or that is not gzip-compressed NBT, is
-/// reported and skipped rather than retained.
-fn anvil_import_saved_data_dir(dir: &std::path::Path, report: &mut AnvilImportReport) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return; // no data directory: this world carries no SavedData
+/// Read one `data/<name>.dat` under a per-document budget. A file over the budget
+/// is refused from its metadata, before any of it is read.
+fn anvil_saved_data_read(path: &std::path::Path, cap: usize) -> Result<Vec<u8>, String> {
+    let metadata =
+        std::fs::metadata(path).map_err(|error| format!("cannot stat SavedData: {error}"))?;
+    if !metadata.is_file() {
+        return Err("not a regular file".to_owned());
+    }
+    if metadata.len() > cap as u64 {
+        return Err(format!(
+            "SavedData is {} bytes, over the {cap}-byte document budget",
+            metadata.len()
+        ));
+    }
+    std::fs::read(path).map_err(|error| format!("cannot read SavedData: {error}"))
+}
+
+/// Keep one document whose envelope this codec cannot model, under the same
+/// count/byte budgets the envelope store runs under. A refused document that would
+/// breach those budgets is reported instead of being dropped in silence.
+fn anvil_saved_data_preserve(
+    lane: &mut AnvilSavedDataLane,
+    limits: AnvilSavedDataLimits,
+    name: &str,
+    bytes: &[u8],
+    path: &std::path::Path,
+    report: &mut AnvilImportReport,
+) {
+    if lane.verbatim.len() >= limits.max_files
+        || lane.verbatim_bytes() + bytes.len() > limits.max_store_bytes
+    {
+        report.chunk_errors.push(format!(
+            "{}: more than {} refused SavedData documents or {} bytes in one dimension; \
+             the rest is skipped",
+            path.display(),
+            limits.max_files,
+            limits.max_store_bytes
+        ));
+        return;
+    }
+    lane.verbatim.insert(name.to_owned(), bytes.to_vec());
+}
+
+/// Scan one dimension's `data/` directory into a lane.
+///
+/// The directory comes from the leaf's `saved_data_dir_for_dimension`, so an unsafe
+/// dimension id is refused instead of being spliced into a path, and a missing
+/// directory is simply a dimension with no aux data. Each `*.dat` is read at most
+/// `limits.max_envelope_bytes` and handed to the strict reader
+/// ([`AnvilSavedDataEnvelope::from_vanilla_document`]: an RFC 1952 gzip member
+/// whose root compound carries `data` and an integer `DataVersion`).
+///
+/// A document this codec cannot model is preserved, never dropped: its bytes are
+/// kept verbatim and written back unchanged by the next save. That covers a raw or
+/// truncated NBT document, a missing or mistyped `data`/`DataVersion`, a document a
+/// configured cap refused, and a `DataVersion` from a release outside this codec's
+/// schema table — the last one is never re-stamped, because this codec runs no
+/// `data/` datafixer and writing the current version into it would assert a
+/// conversion that never ran.
+fn anvil_import_saved_data_dimension(
+    world_root: &std::path::Path,
+    dimension: &str,
+    limits: AnvilSavedDataLimits,
+    report: &mut AnvilImportReport,
+) -> Result<AnvilSavedDataLane, String> {
+    let mut lane = AnvilSavedDataLane::new(limits)?;
+    let resolved =
+        megu_state_store::saved_data::saved_data_dir_for_dimension(world_root, dimension);
+    let dir = match resolved {
+        Ok(dir) => dir,
+        Err(error) => {
+            report.chunk_errors.push(format!(
+                "dimension '{dimension}': {error}; its SavedData is skipped"
+            ));
+            return Ok(lane);
+        }
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Ok(lane); // no data directory: this dimension carries no aux data
     };
     let mut files: Vec<std::path::PathBuf> = entries
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
         .filter(|path| path.extension().is_some_and(|ext| ext == "dat"))
         .collect();
     files.sort();
-    let mut budget = ANVIL_MAX_SAVED_DATA_BYTES;
     for path in files {
-        if report.saved_data.len() >= ANVIL_MAX_SAVED_DATA_FILES || budget == 0 {
-            report.chunk_errors.push(format!(
-                "{}: more than {ANVIL_MAX_SAVED_DATA_FILES} SavedData files or \
-                 {ANVIL_MAX_SAVED_DATA_BYTES} bytes; the rest is skipped",
-                dir.display()
-            ));
-            break;
-        }
         let Some(name) = path.file_stem().and_then(|stem| stem.to_str()) else {
             continue;
         };
+        // A stem that cannot name a document inside `data/` is not one: report it and
+        // never echo it back into a path.
         if !anvil_safe_path_segment(name) {
             report.chunk_errors.push(format!(
                 "{}: SavedData name is not a safe file name; skipping",
@@ -2365,59 +2492,168 @@ fn anvil_import_saved_data_dir(dir: &std::path::Path, report: &mut AnvilImportRe
             ));
             continue;
         }
-        let Ok(bytes) = std::fs::read(&path) else {
-            report
-                .chunk_errors
-                .push(format!("{}: cannot read SavedData", path.display()));
-            continue;
+        let bytes = match anvil_saved_data_read(&path, limits.max_envelope_bytes) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                report
+                    .chunk_errors
+                    .push(format!("{}: {error}; skipping", path.display()));
+                continue;
+            }
         };
-        if bytes.len() > budget {
+        let envelope = match AnvilSavedDataEnvelope::from_vanilla_document(name, &bytes) {
+            Ok(envelope) => envelope,
+            Err(error) => {
+                report.chunk_errors.push(format!(
+                    "{}: not a vanilla SavedData envelope ({error}); \
+                     preserving the document unchanged",
+                    path.display()
+                ));
+                anvil_saved_data_preserve(&mut lane, limits, name, &bytes, &path, report);
+                continue;
+            }
+        };
+        // The `DataVersion` decides whether the payload is a schema this codec knows.
+        // An unknown release's document stays verbatim and unstamped.
+        if !matches!(
+            classify_anvil_data_version(envelope.data_version()),
+            AnvilVersionSupport::Native | AnvilVersionSupport::Compatible
+        ) {
             report.chunk_errors.push(format!(
-                "{}: SavedData does not fit the {} byte budget; skipping",
+                "{}: SavedData DataVersion {} is outside the releases this codec models; \
+                 preserving the document unchanged",
                 path.display(),
-                ANVIL_MAX_SAVED_DATA_BYTES
+                envelope.data_version()
             ));
+            anvil_saved_data_preserve(&mut lane, limits, name, &bytes, &path, report);
             continue;
         }
-        if crate::nbt::read_gzip(&bytes, ANVIL_MAX_SAVED_DATA_BYTES).is_err() {
-            report.chunk_errors.push(format!(
-                "{}: SavedData is not gzip-compressed NBT; skipping",
-                path.display()
-            ));
-            continue;
+        match lane.store.insert(envelope) {
+            Ok(()) => {
+                *report.saved_data_files.entry(dimension.to_owned()).or_insert(0) += 1;
+            }
+            Err(error) => {
+                report.chunk_errors.push(format!(
+                    "{}: {error}; preserving the document unchanged",
+                    path.display()
+                ));
+                anvil_saved_data_preserve(&mut lane, limits, name, &bytes, &path, report);
+            }
         }
-        budget -= bytes.len();
-        report.saved_data.push((name.to_owned(), bytes));
     }
+    Ok(lane)
 }
 
-/// Write the retained `SavedData` files back under `<out>/data/<name>.dat`, one atomic
-/// rename each and only when the bytes differ from what is already on disk, so an
-/// autosave does not rewrite unchanged files.
-fn anvil_write_saved_data(out_dir: &std::path::Path) -> Result<usize, String> {
-    let files: Vec<(String, Vec<u8>)> = anvil_lock(anvil_saved_data())
-        .iter()
-        .map(|(name, bytes)| (name.clone(), bytes.clone()))
-        .collect();
-    if files.is_empty() {
-        return Ok(0);
+/// This lane's store with every envelope's `DataVersion` stamped to
+/// `target_data_version`. Vanilla's own `SavedData.save` writes the running game's
+/// version rather than the version the payload was read at, so a document this
+/// codec models is written as the release the save claims; the subclass `data`
+/// compound and every preserved root key are untouched.
+fn anvil_saved_data_stamped(
+    store: &AnvilSavedDataStore,
+    target_data_version: i32,
+) -> Result<AnvilSavedDataStore, String> {
+    let mut stamped = store.clone();
+    let names: Vec<String> = store.names().map(str::to_owned).collect();
+    for name in names {
+        let envelope = stamped
+            .get_mut(&name)
+            .ok_or_else(|| format!("{name}: envelope vanished"))?;
+        envelope
+            .set_data_version(target_data_version)
+            .map_err(|error| format!("{name}: {error}"))?;
     }
-    let dir = out_dir.join("data");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    Ok(stamped)
+}
+
+/// `true` when `dir` does not already hold this store's canonical documents and its
+/// generation manifest, so a save has something to publish. An autosave that
+/// touched no `SavedData` document therefore writes nothing at all.
+fn anvil_saved_data_dir_stale(
+    dir: &std::path::Path,
+    store: &AnvilSavedDataStore,
+) -> Result<bool, String> {
+    if !dir
+        .join(megu_state_store::saved_data::SAVED_DATA_MANIFEST_FILE)
+        .is_file()
+    {
+        return Ok(true);
+    }
+    for name in store.names() {
+        let envelope = store
+            .get(name)
+            .ok_or_else(|| format!("{name}: envelope vanished"))?;
+        let canonical = envelope
+            .to_nbt_bytes()
+            .map_err(|error| format!("{name}: {error}"))?;
+        match std::fs::read(dir.join(format!("{name}.dat"))) {
+            Ok(existing) if existing == canonical => {}
+            _ => return Ok(true),
+        }
+    }
+    Ok(false)
+}
+
+/// Write every retained `(dimension, name)` document back under its own `data/`
+/// directory — `<out>/data`, `<out>/DIM-1/data`, `<out>/DIM1/data` and
+/// `<out>/dimensions/<namespace>/<path>/data` — and report how many files were
+/// touched.
+///
+/// The envelopes are stamped to `options.target_data_version` and published through
+/// the leaf's `SavedDataStore::save_to_dir`, which stages every document, installs
+/// each with one atomic rename and publishes the sealed generation manifest last, so
+/// a failed write leaves the previous generation's documents and manifest intact.
+/// The refused documents go back out byte-for-byte through this codec's atomic
+/// writer. A dimension with nothing to write creates no directory.
+fn anvil_write_saved_data(
+    out_root: &std::path::Path,
+    options: &AnvilExportOptions,
+) -> Result<usize, String> {
+    let lanes: Vec<(String, AnvilSavedDataLane)> = anvil_lock(anvil_saved_data())
+        .iter()
+        .map(|(dimension, lane)| (dimension.clone(), lane.clone()))
+        .collect();
     let mut written = 0;
-    for (name, bytes) in files {
-        // The scan rejected unsafe names on the way in; re-check on the way out so a
-        // loader that seeds the store directly cannot escape `data/` either.
-        if !anvil_safe_path_segment(&name) {
-            eprintln!("[spine] refusing to write SavedData with unsafe name '{name}'");
+    for (dimension, lane) in lanes {
+        if lane.is_empty() {
             continue;
         }
-        let path = dir.join(format!("{name}.dat"));
-        if std::fs::read(&path).is_ok_and(|existing| existing == bytes) {
+        let dir = megu_state_store::saved_data::saved_data_dir_for_dimension(out_root, &dimension)
+            .map_err(|error| format!("{dimension}: {error}"))?;
+        if !lane.verbatim.is_empty() {
+            std::fs::create_dir_all(&dir)
+                .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+        }
+        for (name, bytes) in &lane.verbatim {
+            // The scan rejected unsafe stems on the way in; re-check on the way out so a
+            // lane seeded directly cannot escape `data/` either.
+            if !anvil_safe_path_segment(name) {
+                eprintln!("[spine] refusing to write SavedData with unsafe name '{name}'");
+                continue;
+            }
+            let path = dir.join(format!("{name}.dat"));
+            if std::fs::read(&path).is_ok_and(|existing| existing == *bytes) {
+                continue;
+            }
+            anvil_atomic_write(&path, bytes)?;
+            written += 1;
+        }
+        if lane.store.is_empty() {
             continue;
         }
-        anvil_atomic_write(&path, &bytes)?;
-        written += 1;
+        // The export's configured budgets are the ones this write is held to, and a
+        // lane that cannot meet them is refused instead of being truncated.
+        let mut stamped = anvil_saved_data_stamped(&lane.store, options.target_data_version)?;
+        stamped
+            .set_limits(options.saved_data_limits)
+            .map_err(|error| format!("{dimension}: {error}"))?;
+        if !anvil_saved_data_dir_stale(&dir, &stamped)? {
+            continue; // every document and the manifest are already on disk
+        }
+        stamped
+            .save_to_dir(&dir)
+            .map_err(|error| format!("{dimension}: {error}"))?;
+        written += stamped.len();
     }
     Ok(written)
 }
@@ -2426,6 +2662,17 @@ fn anvil_write_saved_data(out_dir: &std::path::Path) -> Result<usize, String> {
 /// vanilla world directory. The report carries the parsed level.dat and every
 /// chunk as overlay edits; nothing is applied yet — see `apply_anvil_import`.
 fn import_anvil_world(vanilla_world_dir: &std::path::Path) -> Result<AnvilImportReport, String> {
+    import_anvil_world_with_limits(vanilla_world_dir, anvil_saved_data_limits())
+}
+
+/// `import_anvil_world` under explicit `data/` budgets: the world's `SavedData`
+/// directories are read against `limits` (document count, per-document and
+/// aggregate bytes), so a modded world can raise them without losing the
+/// fail-closed refusal of an over-budget document.
+fn import_anvil_world_with_limits(
+    vanilla_world_dir: &std::path::Path,
+    saved_data_limits: AnvilSavedDataLimits,
+) -> Result<AnvilImportReport, String> {
     let mut report = AnvilImportReport::default();
     let level_path = vanilla_world_dir.join("level.dat");
     if level_path.is_file() {
@@ -2466,7 +2713,7 @@ fn import_anvil_world(vanilla_world_dir: &std::path::Path) -> Result<AnvilImport
     // dimension_type when it carries one). A key that can never register
     // skips its directory with a diagnostic rather than dropping it silently.
     for (key, region_dir) in
-        anvil_custom_dim_region_dirs(vanilla_world_dir, &mut report.chunk_errors)
+        anvil_custom_dim_leaf_dirs(vanilla_world_dir, "region", &mut report.chunk_errors)
     {
         match anvil_register_dimension_for_import(&key, report.level.as_ref()) {
             Some(dim) => anvil_import_region_dir(&region_dir, dim, &mut report)?,
@@ -2476,9 +2723,44 @@ fn import_anvil_world(vanilla_world_dir: &std::path::Path) -> Result<AnvilImport
             )),
         }
     }
-    // `data/*.dat`: the SavedData documents (vanilla's `idcounts.dat`, a mod's own
-    // state) a world directory carries. Kept verbatim so the export pass returns them.
-    anvil_import_saved_data_dir(&vanilla_world_dir.join("data"), &mut report);
+    // `data/*.dat`: vanilla keeps one `DimensionDataStorage` per `ServerLevel`, so
+    // every dimension's aux data lives beside its region tree — `<world>/data` for
+    // the overworld, `DIM-1`/`DIM1/data` for the nether and the end, and
+    // `dimensions/<ns>/<path>/data` for everything else. The dimension id is the
+    // lane key, so these import even when the dimension itself never registers.
+    for dim in [DimId::Overworld, DimId::Nether, DimId::End] {
+        let dimension = dim.dimension_id();
+        let lane = anvil_import_saved_data_dimension(
+            vanilla_world_dir,
+            dimension,
+            saved_data_limits,
+            &mut report,
+        )?;
+        if !lane.is_empty() {
+            report.saved_data.insert(dimension.to_owned(), lane);
+        }
+    }
+    let mut data_scan_errors = Vec::new();
+    for (dimension, _data_dir) in
+        anvil_custom_dim_leaf_dirs(vanilla_world_dir, "data", &mut data_scan_errors)
+    {
+        let lane = anvil_import_saved_data_dimension(
+            vanilla_world_dir,
+            &dimension,
+            saved_data_limits,
+            &mut report,
+        )?;
+        if !lane.is_empty() {
+            report.saved_data.insert(dimension, lane);
+        }
+    }
+    // The `region` walk above already reported an unsafe segment once: only the
+    // diagnostics this second pass adds are appended.
+    for error in data_scan_errors {
+        if !report.chunk_errors.contains(&error) {
+            report.chunk_errors.push(error);
+        }
+    }
     Ok(report)
 }
 
@@ -2719,12 +3001,15 @@ fn apply_anvil_import(report: &AnvilImportReport) {
             anvil_remember_block_entity_extras((chunk.dim, x, y, z), entity);
         }
     }
-    // `data/*.dat`: kept verbatim, so the export pass writes back exactly what the
-    // world directory carried (`idcounts.dat`, a mod's own SavedData).
+    // `data/*.dat`: one lane per dimension, holding the strictly-validated envelopes
+    // plus whatever the strict reader refused (kept verbatim, so the export pass
+    // writes back exactly what the world directory carried).
     {
         let mut saved = anvil_lock(anvil_saved_data());
         saved.clear();
-        saved.extend(report.saved_data.iter().cloned());
+        for (dimension, lane) in &report.saved_data {
+            saved.insert(dimension.clone(), lane.clone());
+        }
     }
     // Entity regions: the verbatim compound per UUID, so the export pass can write
     // `entities/*.mca` back instead of dropping every mob the world carried. The
@@ -2809,15 +3094,18 @@ fn anvil_mc_path_segment(seg: &str) -> bool {
 /// one segment deep; the bound keeps a pathological tree cheap to reject.
 const ANVIL_DIM_SCAN_MAX_DEPTH: usize = 8;
 
-/// `dimensions/<ns>/<path>/region` directories inside `world_root`, as
-/// `(canonical "ns:path", region_dir)` pairs in canonical order. A symlinked
-/// `dimensions` root or any symlinked/invalid namespace or path segment
-/// skips that branch with a diagnostic, so a crafted tree can never steer the
-/// scan outside the world or into a name that fails ResourceLocation rules.
-/// A `region` directory directly under a namespace (`dimensions/<ns>/region`)
-/// has no dimension path to name and is ignored.
-fn anvil_custom_dim_region_dirs(
+/// `dimensions/<ns>/<path>/<leaf>` directories inside `world_root`, as
+/// `(canonical "ns:path", leaf_dir)` pairs in canonical order. `leaf` is the
+/// per-dimension directory vanilla keeps beside the region tree: `region` for the
+/// chunks and `data` for the `SavedData` documents. A symlinked `dimensions` root or
+/// any symlinked/invalid namespace or path segment skips that branch with a
+/// diagnostic, so a crafted tree can never steer the scan outside the world or into
+/// a name that fails ResourceLocation rules. A `<leaf>` directory directly under a
+/// namespace (`dimensions/<ns>/<leaf>`) has no dimension path to name and is
+/// ignored.
+fn anvil_custom_dim_leaf_dirs(
     world_root: &std::path::Path,
+    leaf: &str,
     errors: &mut Vec<String>,
 ) -> Vec<(String, std::path::PathBuf)> {
     let root = world_root.join("dimensions");
@@ -2868,7 +3156,7 @@ fn anvil_custom_dim_region_dirs(
             let Some(seg) = entry.file_name().to_str().map(str::to_string) else {
                 continue;
             };
-            if seg == "region" && !path.is_empty() {
+            if seg == leaf && !path.is_empty() {
                 found.push((format!("{ns}:{path}"), entry.path()));
             }
             if depth + 1 >= ANVIL_DIM_SCAN_MAX_DEPTH {
@@ -3425,14 +3713,21 @@ fn anvil_write_entity_regions(
 /// the option stamps a target version onto the schema this codec writes.
 #[derive(Clone, Copy, Debug)]
 struct AnvilExportOptions {
-    /// The `DataVersion` integer stamped into `level.dat` and every chunk.
+    /// The `DataVersion` integer stamped into `level.dat`, every chunk and every
+    /// `SavedData` envelope this codec models.
     target_data_version: i32,
+    /// Budgets the `data/<name>.dat` lanes are written under. The default is the
+    /// legacy 256-document / 8 MiB-per-document anvil budget
+    /// (`SavedDataLimits::ANVIL_IMPORT_COMPAT`); a heavily modded world passes
+    /// `SavedDataLimits::MODDED`.
+    saved_data_limits: AnvilSavedDataLimits,
 }
 
 impl Default for AnvilExportOptions {
     fn default() -> AnvilExportOptions {
         AnvilExportOptions {
             target_data_version: ANVIL_DATA_VERSION,
+            saved_data_limits: anvil_saved_data_limits(),
         }
     }
 }
@@ -3475,9 +3770,9 @@ fn export_anvil_world_with_options(
     // directory without `playerdata/` hands every returning player an empty
     // inventory, however complete its terrain is.
     report.players_written = write_all_playerdata_dat(out_dir)?.0;
-    // `data/*.dat` next to `level.dat`: the SavedData documents a mod (or vanilla's
-    // `idcounts.dat`) owns go back byte-for-byte.
-    anvil_write_saved_data(out_dir)?;
+    // `data/*.dat` next to `level.dat`: one directory per dimension, each holding the
+    // SavedData documents it carried, stamped to the release this export writes.
+    anvil_write_saved_data(out_dir, options)?;
     let timestamp = (border_now_ms() / 1000).min(u64::from(u32::MAX)) as u32;
     // Snapshot the overlay once: no `world()` borrow crosses a worldgen call.
     let snapshot: HashMap<DimChunkKey, HashMap<u32, u32>> = world().snapshot();
@@ -3635,7 +3930,7 @@ fn anvil_dir_has_data(dir: &std::path::Path) -> bool {
         .any(|rel| has_mca(&dir.join(rel)))
         || {
             let mut ignored = Vec::new();
-            anvil_custom_dim_region_dirs(dir, &mut ignored)
+            anvil_custom_dim_leaf_dirs(dir, "region", &mut ignored)
                 .iter()
                 .any(|(_, region_dir)| has_mca(region_dir))
         }
@@ -4679,9 +4974,10 @@ fn live_anvil_save_dir(dir: &std::path::Path) -> Result<AnvilSaveSummary, String
     let (players_written, players_skipped) = write_all_playerdata_dat(dir)?;
     summary.players_written = players_written;
     summary.skipped_unchanged_writes += players_skipped;
-    // SavedData (`data/*.dat`) is written only when its bytes changed, so an autosave
-    // that touched nothing in a mod's document does not rewrite it.
-    anvil_write_saved_data(dir)?;
+    // SavedData (`data/*.dat`) goes out per dimension, only when a document or the
+    // generation manifest actually changed, so an autosave that touched no aux data
+    // rewrites nothing.
+    anvil_write_saved_data(dir, &AnvilExportOptions::default())?;
     // A merged full save persists everything the incremental queue tracked:
     // the queued entries are durable now, so the queue starts the next tick
     // empty rather than re-checking what was just written.
@@ -6470,6 +6766,7 @@ mod anvil_io_tests {
             &out,
             &AnvilExportOptions {
                 target_data_version: 4189,
+                ..AnvilExportOptions::default()
             },
         )
         .unwrap();
@@ -6523,6 +6820,7 @@ mod anvil_io_tests {
             &out,
             &AnvilExportOptions {
                 target_data_version: 5023,
+                ..AnvilExportOptions::default()
             },
         )
         .unwrap();
@@ -8180,11 +8478,10 @@ mod anvil_lossless_tests {
             ("z", AnvilNbt::Int(4)),
             ("stored_energy", AnvilNbt::Long(987654)),
         ]);
+        // `Heightmaps` is deliberately absent: the writer recomputes it from the cells
+        // it emits (`heightmaps_are_recomputed_from_the_written_sections` pins that), so
+        // it is the one root entry a round trip does not copy.
         let extras: Vec<(&str, AnvilNbt)> = vec![
-            (
-                "Heightmaps",
-                anvil_obj(&[("MOTION_BLOCKING", AnvilNbt::LongArray(vec![0x80402010; 37]))]),
-            ),
             (
                 "structures",
                 anvil_obj(&[("References", anvil_obj(&[])), ("starts", anvil_obj(&[]))]),
@@ -9381,6 +9678,7 @@ mod anvil_save_interop_tests {
 #[cfg(test)]
 mod anvil_mod_extras_tests {
     use super::*;
+    use megu_state_store::datafix::DataValue;
 
     fn tmp_dir(tag: &str) -> std::path::PathBuf {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -9404,73 +9702,349 @@ mod anvil_mod_extras_tests {
         encoder.finish().expect("finish the gzip stream")
     }
 
-    /// A mod's own SavedData document: state this codec has no model for at all.
-    fn mod_saved_data() -> AnvilNbt {
-        anvil_obj(&[
-            ("data_version", AnvilNbt::Int(3953)),
+    /// A vanilla `SavedData` document: the subclass `data` compound plus the
+    /// `DataVersion` envelope key, gzip-compressed exactly as
+    /// `SavedData::save(CompoundTag)` writes `<world>/data/<name>.dat`.
+    /// `root_extras` are the document's own root-level keys, the ones a Mod's
+    /// subclass adds next to the envelope.
+    fn saved_data_document(
+        name: &str,
+        data_version: i32,
+        payload: &[(&str, AnvilNbt)],
+        root_extras: &[(&str, AnvilNbt)],
+    ) -> Vec<u8> {
+        let mut pairs: Vec<(&str, AnvilNbt)> = vec![
+            ("data", anvil_obj(payload)),
+            ("DataVersion", AnvilNbt::Int(data_version)),
+        ];
+        pairs.extend(root_extras.iter().cloned());
+        gzip_named(name, &anvil_obj(&pairs))
+    }
+
+    /// A mod's own `data` compound: keys this codec has no model for at all.
+    fn mod_payload() -> Vec<(&'static str, AnvilNbt)> {
+        vec![
             ("mymod:crusher_uses", AnvilNbt::Int(37)),
             ("mymod:last_recipe", anvil_s("mymod:crushing/iron_dust")),
-        ])
+        ]
     }
 
     #[test]
     fn saved_data_round_trips_through_scan_and_write() {
         let dir = tmp_dir("round-trip");
-        let data = dir.join("world").join("data");
+        let world = dir.join("world");
+        let data = world.join("data");
         std::fs::create_dir_all(&data).unwrap();
-        let bytes = gzip_named("mymod_state", &mod_saved_data());
-        std::fs::write(data.join("mymod_state.dat"), &bytes).unwrap();
-        std::fs::write(data.join("idcounts.dat"), &bytes).unwrap();
+        std::fs::write(
+            data.join("mymod_state.dat"),
+            saved_data_document("mymod_state", ANVIL_DATA_VERSION, &mod_payload(), &[]),
+        )
+        .unwrap();
+        std::fs::write(
+            data.join("idcounts.dat"),
+            saved_data_document(
+                "idcounts",
+                ANVIL_DATA_VERSION,
+                &[("map", AnvilNbt::Int(3))],
+                &[],
+            ),
+        )
+        .unwrap();
 
         let mut report = AnvilImportReport::default();
-        anvil_import_saved_data_dir(&data, &mut report);
-        assert_eq!(report.saved_data.len(), 2);
-        assert!(report
-            .saved_data
-            .iter()
-            .any(|(name, kept)| name == "mymod_state" && *kept == bytes));
-        assert!(report.chunk_errors.is_empty(), "{:?}", report.chunk_errors);
-
-        // The export pass writes exactly the bytes the world directory carried.
-        {
-            let mut store = anvil_lock(anvil_saved_data());
-            store.clear();
-            store.extend(report.saved_data.iter().cloned());
-        }
-        let out = dir.join("out");
-        assert_eq!(anvil_write_saved_data(&out).unwrap(), 2);
+        let lane = anvil_import_saved_data_dimension(
+            &world,
+            "minecraft:overworld",
+            anvil_saved_data_limits(),
+            &mut report,
+        )
+        .expect("scan one dimension");
+        assert_eq!(lane.store.len(), 2);
+        assert!(lane.verbatim.is_empty(), "{:?}", report.chunk_errors);
         assert_eq!(
-            std::fs::read(out.join("data").join("mymod_state.dat")).unwrap(),
-            bytes
+            lane.store.get("mymod_state").unwrap().data_version(),
+            ANVIL_DATA_VERSION
         );
-        // Unchanged bytes are not rewritten on the next pass.
-        assert_eq!(anvil_write_saved_data(&out).unwrap(), 0);
+        assert!(report.chunk_errors.is_empty(), "{:?}", report.chunk_errors);
+        assert_eq!(report.saved_data_files["minecraft:overworld"], 2);
+
+        // The write pass publishes both documents under that dimension's `data/`.
+        anvil_lock(anvil_saved_data()).insert("minecraft:overworld".to_owned(), lane);
+        let out = dir.join("out");
+        assert_eq!(
+            anvil_write_saved_data(&out, &AnvilExportOptions::default()).unwrap(),
+            2
+        );
+        let written = std::fs::read(out.join("data").join("mymod_state.dat")).unwrap();
+        let reread = AnvilSavedDataEnvelope::from_vanilla_document("mymod_state", &written)
+            .expect("the export writes a vanilla envelope");
+        assert_eq!(reread.data_version(), ANVIL_DATA_VERSION);
+        assert_eq!(
+            reread.field("mymod:crusher_uses"),
+            Some(&DataValue::Int(37)),
+            "the mod's payload survives the store round trip"
+        );
+        // Nothing changed, so the next pass rewrites nothing.
+        assert_eq!(
+            anvil_write_saved_data(&out, &AnvilExportOptions::default()).unwrap(),
+            0
+        );
         anvil_lock(anvil_saved_data()).clear();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn saved_data_scan_skips_non_nbt_and_unsafe_names() {
-        let dir = tmp_dir("reject");
-        let data = dir.join("world").join("data");
+    fn saved_data_scan_preserves_what_it_cannot_model() {
+        let dir = tmp_dir("preserve");
+        let world = dir.join("world");
+        let data = world.join("data");
         std::fs::create_dir_all(&data).unwrap();
+        // Not an envelope at all: raw bytes, and gzip NBT with neither `data` nor
+        // `DataVersion`.
         std::fs::write(data.join("garbage.dat"), b"not gzip at all").unwrap();
         std::fs::write(
+            data.join("no_envelope.dat"),
+            gzip_named(
+                "no_envelope",
+                &anvil_obj(&[("mymod:uses", AnvilNbt::Int(1))]),
+            ),
+        )
+        .unwrap();
+        // A stem that cannot name a document inside `data/`.
+        std::fs::write(
             data.join("bad name.dat"),
-            gzip_named("bad name", &mod_saved_data()),
+            saved_data_document("bad name", ANVIL_DATA_VERSION, &mod_payload(), &[]),
         )
         .unwrap();
         std::fs::write(
             data.join("quiet.dat"),
-            gzip_named("quiet", &mod_saved_data()),
+            saved_data_document("quiet", ANVIL_DATA_VERSION, &mod_payload(), &[]),
         )
         .unwrap();
 
         let mut report = AnvilImportReport::default();
-        anvil_import_saved_data_dir(&data, &mut report);
-        assert_eq!(report.saved_data.len(), 1, "only the well-formed file is kept");
-        assert_eq!(report.saved_data[0].0, "quiet");
-        assert_eq!(report.chunk_errors.len(), 2, "{:?}", report.chunk_errors);
+        let lane = anvil_import_saved_data_dimension(
+            &world,
+            "minecraft:overworld",
+            anvil_saved_data_limits(),
+            &mut report,
+        )
+        .unwrap();
+        assert_eq!(
+            lane.store.len(),
+            1,
+            "only the well-formed document is modelled"
+        );
+        assert_eq!(
+            lane.verbatim.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["garbage", "no_envelope"]
+        );
+        assert_eq!(report.chunk_errors.len(), 3, "{:?}", report.chunk_errors);
+
+        // The refused documents go back out byte-for-byte instead of being dropped.
+        anvil_lock(anvil_saved_data()).insert("minecraft:overworld".to_owned(), lane);
+        let out = dir.join("out");
+        assert_eq!(
+            anvil_write_saved_data(&out, &AnvilExportOptions::default()).unwrap(),
+            3
+        );
+        assert_eq!(
+            std::fs::read(out.join("data").join("garbage.dat")).unwrap(),
+            b"not gzip at all"
+        );
+        assert!(out.join("data").join("no_envelope.dat").is_file());
+        assert!(!out.join("data").join("bad name.dat").exists());
+        anvil_lock(anvil_saved_data()).clear();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_data_is_per_dimension() {
+        let dir = tmp_dir("per-dimension");
+        let world = dir.join("world");
+        // The same file stem in two dimensions, with different payloads.
+        for (rel, uses) in [("data", 1), ("DIM-1/data", 2)] {
+            let data = world.join(rel);
+            std::fs::create_dir_all(&data).unwrap();
+            std::fs::write(
+                data.join("mymod_state.dat"),
+                saved_data_document(
+                    "mymod_state",
+                    ANVIL_DATA_VERSION,
+                    &[("mymod:uses", AnvilNbt::Int(uses))],
+                    &[],
+                ),
+            )
+            .unwrap();
+        }
+        let limits = anvil_saved_data_limits();
+        let mut report = AnvilImportReport::default();
+        let mut lanes: std::collections::BTreeMap<String, AnvilSavedDataLane> =
+            std::collections::BTreeMap::new();
+        for dimension in ["minecraft:overworld", "minecraft:the_nether"] {
+            let lane =
+                anvil_import_saved_data_dimension(&world, dimension, limits, &mut report).unwrap();
+            assert_eq!(lane.store.len(), 1, "{dimension} keeps its own document");
+            lanes.insert(dimension.to_owned(), lane);
+        }
+        assert!(report.chunk_errors.is_empty(), "{:?}", report.chunk_errors);
+        let uses = |dimension: &str| {
+            lanes[dimension]
+                .store
+                .get("mymod_state")
+                .and_then(|envelope| envelope.field("mymod:uses").cloned())
+        };
+        assert_eq!(uses("minecraft:overworld"), Some(DataValue::Int(1)));
+        assert_eq!(uses("minecraft:the_nether"), Some(DataValue::Int(2)));
+
+        {
+            let mut global = anvil_lock(anvil_saved_data());
+            global.clear();
+            global.extend(lanes);
+        }
+        let out = dir.join("out");
+        assert_eq!(
+            anvil_write_saved_data(&out, &AnvilExportOptions::default()).unwrap(),
+            2
+        );
+        assert!(out.join("data").join("mymod_state.dat").is_file());
+        assert!(out.join("DIM-1").join("data").join("mymod_state.dat").is_file());
+        assert!(
+            !out.join("DIM1").exists(),
+            "a dimension with no aux data creates no directory"
+        );
+        anvil_lock(anvil_saved_data()).clear();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_data_stamps_the_export_data_version() {
+        let dir = tmp_dir("stamp");
+        let world = dir.join("world");
+        let data = world.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        // Read at 1.20.4 and exported as 26.3: the payload and the Mod's own root
+        // key survive, and the envelope claims the release the export writes.
+        std::fs::write(
+            data.join("raids.dat"),
+            saved_data_document(
+                "raids",
+                3700,
+                &[("mymod:raid_seed", AnvilNbt::Long(7))],
+                &[("mymod:owner", anvil_s("Apollo"))],
+            ),
+        )
+        .unwrap();
+        let mut report = AnvilImportReport::default();
+        let lane = anvil_import_saved_data_dimension(
+            &world,
+            "minecraft:overworld",
+            anvil_saved_data_limits(),
+            &mut report,
+        )
+        .unwrap();
+        assert_eq!(lane.store.len(), 1, "{:?}", report.chunk_errors);
+        anvil_lock(anvil_saved_data()).insert("minecraft:overworld".to_owned(), lane);
+
+        let out = dir.join("out");
+        let options = AnvilExportOptions {
+            target_data_version: 5023,
+            ..AnvilExportOptions::default()
+        };
+        assert_eq!(anvil_write_saved_data(&out, &options).unwrap(), 1);
+        let reread = AnvilSavedDataEnvelope::from_vanilla_document(
+            "raids",
+            &std::fs::read(out.join("data").join("raids.dat")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reread.data_version(), 5023, "stamped to the export target");
+        assert_eq!(reread.field("mymod:raid_seed"), Some(&DataValue::Int(7)));
+        assert_eq!(
+            reread.preserved().len(),
+            1,
+            "a Mod's own envelope key survives the stamp"
+        );
+        anvil_lock(anvil_saved_data()).clear();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_data_preserves_documents_from_other_releases() {
+        let dir = tmp_dir("mismatched");
+        let world = dir.join("world");
+        let data = world.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        // Newer than every release the schema table names: the payload's schema is
+        // unknown, so the document is carried through and never re-stamped.
+        let future = saved_data_document("future_state", 9999, &mod_payload(), &[]);
+        std::fs::write(data.join("future_state.dat"), &future).unwrap();
+        let mut report = AnvilImportReport::default();
+        let lane = anvil_import_saved_data_dimension(
+            &world,
+            "minecraft:overworld",
+            anvil_saved_data_limits(),
+            &mut report,
+        )
+        .unwrap();
+        assert!(lane.store.is_empty(), "an unknown release is not modelled");
+        assert_eq!(lane.verbatim.get("future_state"), Some(&future));
+        assert_eq!(report.chunk_errors.len(), 1, "{:?}", report.chunk_errors);
+
+        anvil_lock(anvil_saved_data()).insert("minecraft:overworld".to_owned(), lane);
+        let out = dir.join("out");
+        assert_eq!(
+            anvil_write_saved_data(&out, &AnvilExportOptions::default()).unwrap(),
+            1
+        );
+        assert_eq!(
+            std::fs::read(out.join("data").join("future_state.dat")).unwrap(),
+            future,
+            "the export must not claim a datafix it never ran"
+        );
+        anvil_lock(anvil_saved_data()).clear();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_data_limits_are_configurable() {
+        let dir = tmp_dir("limits");
+        let world = dir.join("world");
+        let data = world.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        for name in ["first", "second"] {
+            std::fs::write(
+                data.join(format!("{name}.dat")),
+                saved_data_document(name, ANVIL_DATA_VERSION, &mod_payload(), &[]),
+            )
+            .unwrap();
+        }
+        let limits = AnvilSavedDataLimits::DEFAULT.with_max_files(1);
+        limits.validate().expect("a one-document budget is legal");
+        let mut report = AnvilImportReport::default();
+        let lane =
+            anvil_import_saved_data_dimension(&world, "minecraft:overworld", limits, &mut report)
+                .unwrap();
+        assert_eq!(
+            lane.store.len(),
+            1,
+            "the configured document cap refuses the second"
+        );
+        assert_eq!(
+            lane.verbatim.len(),
+            1,
+            "and the refused document is preserved, not dropped"
+        );
+        assert_eq!(report.chunk_errors.len(), 1, "{:?}", report.chunk_errors);
+
+        anvil_lock(anvil_saved_data()).insert("minecraft:overworld".to_owned(), lane);
+        let out = dir.join("out");
+        assert_eq!(
+            anvil_write_saved_data(&out, &AnvilExportOptions::default()).unwrap(),
+            2
+        );
+        assert!(out.join("data").join("first.dat").is_file());
+        assert!(out.join("data").join("second.dat").is_file());
+        anvil_lock(anvil_saved_data()).clear();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
