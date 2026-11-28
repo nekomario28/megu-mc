@@ -1,52 +1,59 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 use crate::Error;
+use megu_core::crowd_physics::Aabb as CoreAabb;
 use megu_core::entity_fluid::{
     fluid_push_scale, update_fluid_height_and_push_with, EntityFluidKind, FluidAabb,
     FluidCell as CoreFluidCell,
 };
+use megu_core::entity_sweep;
 use std::cell::Cell;
 
-#[allow(clippy::all, dead_code)]
-mod owner {
-    include!(concat!(env!("OUT_DIR"), "/physics.rs"));
-
-    impl From<super::Aabb> for EntityAabb {
-        fn from(aabb: super::Aabb) -> Self {
-            let [min_x, min_y, min_z] = aabb.min;
-            let [max_x, max_y, max_z] = aabb.max;
-            Self {
-                min_x,
-                min_y,
-                min_z,
-                max_x,
-                max_y,
-                max_z,
-            }
+impl From<Aabb> for CoreAabb {
+    fn from(aabb: Aabb) -> Self {
+        let [min_x, min_y, min_z] = aabb.min;
+        let [max_x, max_y, max_z] = aabb.max;
+        Self {
+            min_x,
+            min_y,
+            min_z,
+            max_x,
+            max_y,
+            max_z,
         }
     }
+}
 
-    pub(super) fn collide(
-        aabb: super::Aabb,
-        delta: [f64; 3],
-        on_ground: bool,
-        max_up_step: f32,
-        shapes: &[super::Aabb],
-    ) -> super::Collision {
-        let result = entity_collide(aabb.into(), delta, on_ground, max_up_step, &[], |sweep| {
-            let sweep = (sweep.min(), sweep.max());
-            shapes
-                .iter()
-                .map(|shape| (shape.min, shape.max))
-                .filter(|&shape| aabb_overlaps(sweep, shape))
-                .collect()
-        });
-        super::Collision {
-            delta: result.delta,
-            horizontal_collision: result.horizontal_collision,
-            vertical_collision: result.vertical_collision,
-            vertical_collision_below: result.vertical_collision_below,
-            stepped_up: result.stepped_up,
-        }
+fn resolve_collision(
+    aabb: Aabb,
+    delta: [f64; 3],
+    on_ground: bool,
+    max_up_step: f32,
+    shapes: &[Aabb],
+) -> Collision {
+    // The caller already owns the shape table for this sweep; `megu_core` only
+    // filters the shapes that overlap the sweep box, exactly like the server's
+    // world collector, so the kernel supplies them through the same hook.
+    let result = entity_sweep::collide(
+        aabb.into(),
+        delta,
+        on_ground,
+        max_up_step,
+        &[],
+        |sweep, out| {
+            out.extend(
+                shapes
+                    .iter()
+                    .map(|shape| CoreAabb::from(*shape))
+                    .filter(|shape| sweep.intersects(*shape)),
+            );
+        },
+    );
+    Collision {
+        delta: result.delta,
+        horizontal_collision: result.horizontal_collision,
+        vertical_collision: result.vertical_collision,
+        vertical_collision_below: result.vertical_collision_below,
+        stepped_up: result.stepped_up,
     }
 }
 
@@ -135,7 +142,7 @@ pub fn collide(
     if !(x * x + y * y + z * z).is_finite() {
         return Err(Error::OutOfRange);
     }
-    let result = owner::collide(aabb, delta, on_ground, max_up_step, shapes);
+    let result = resolve_collision(aabb, delta, on_ground, max_up_step, shapes);
     if !result.delta.into_iter().all(f64::is_finite) {
         return Err(Error::OutOfRange);
     }

@@ -361,6 +361,12 @@
 //!   [`vanilla_physics::effective_gravity`] for Slow Falling,
 //!   [`vanilla_physics::fall_damage_blocks`] and the swept
 //!   [`vanilla_physics::aabb_clip_segment`] entry test.
+//! * [`entity_sweep`] — the one source of the 1.21.1 swept-`AABB` entity
+//!   collision the server tick and the client prediction resolve movement
+//!   with: [`entity_sweep::collide`] (`Entity.collide` + the `Entity.move`
+//!   collision flags, Y then `|x| < |z|` axis order, `1.0E-7` shape epsilon),
+//!   the candidate step-up heights, and the pure
+//!   [`entity_sweep::expand_towards`]/[`entity_sweep::inflate`] primitives.
 //! * [`entity_fluid`] — the one source of the 1.21.1 fluid math the server
 //!   tick and client prediction share, over a
 //!   [`entity_fluid::FluidCell`] projection instead of a registry handle:
@@ -467,6 +473,7 @@ pub mod dim_pos;
 pub mod dst_oracle;
 pub mod dye_and_items;
 pub mod entity_fluid;
+pub mod entity_sweep;
 pub mod ext_gate;
 pub mod fault_isolation;
 pub mod gameplay_facts;
