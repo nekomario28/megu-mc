@@ -2516,15 +2516,9 @@ struct ShieldAttackCtx {
     look: [f64; 2],
     /// Horizontal unit vector blocker -> damage source.
     to_attacker: [f64; 2],
-    /// `LivingEntity.canDisableShield` — attacker main hand is an axe.
+    /// `LivingEntity.canDisableShield` — the attacker's main-hand item is an
+    /// axe, which disables the shield outright with no roll.
     attacker_can_disable: bool,
-    /// Player attackers roll; disabling mobs (Vindicator/Piglin Brute) always.
-    attacker_is_player: bool,
-    attacker_sprinting: bool,
-    /// Efficiency level on the attacking axe (player roll only).
-    attacker_efficiency: i64,
-    /// Pre-drawn roll in [0,1) for the player-attacker chance.
-    disable_roll: f32,
     /// Raw incoming damage for the `hurtCurrentlyUsedShield` durability calc.
     damage: f32,
 }
@@ -2540,8 +2534,8 @@ struct ShieldBlock {
 
 /// `LivingEntity.isDamageSourceBlocked` + `blockUsingShield`: the frontal
 /// 180° hemisphere (`dot(look_xz, to_attacker_xz) > 0`), the 5-tick warmup,
-/// the unblockable-source and running-cooldown gates, the axe-disable roll
-/// and the shield durability math.
+/// the unblockable-source and running-cooldown gates, the main-hand-axe
+/// disable and the shield durability math.
 fn evaluate_shield_block(ctx: &ShieldAttackCtx) -> ShieldBlock {
     let miss = ShieldBlock {
         blocked: false,
@@ -2556,22 +2550,11 @@ fn evaluate_shield_block(ctx: &ShieldAttackCtx) -> ShieldBlock {
         return miss;
     }
     let durability_attempts = vanilla_shield_attempts(ctx.damage);
-    let disable_ticks = if ctx.attacker_can_disable {
-        let chance = if ctx.attacker_is_player {
-            // `Player.disableShield`: 25% + 5%/Efficiency, +75% while sprinting.
-            let base = 0.25 + 0.05 * ctx.attacker_efficiency as f32;
-            if ctx.attacker_sprinting {
-                base + 0.75
-            } else {
-                base
-            }
-        } else {
-            1.0
-        };
-        (ctx.disable_roll < chance.min(1.0)).then_some(SHIELD_DISABLE_GT)
-    } else {
-        None
-    };
+    // `LivingEntity.canDisableShield` is `getWeaponItem().getItem() instanceof
+    // AxeItem` and `Player.blockedByShield` then calls `disableShield`, which
+    // arms the full 100-tick `Items.SHIELD` cooldown unconditionally: no
+    // chance roll, no Efficiency or sprinting term.
+    let disable_ticks = ctx.attacker_can_disable.then_some(SHIELD_DISABLE_GT);
     ShieldBlock {
         blocked: true,
         durability_attempts,
@@ -2610,10 +2593,6 @@ fn shield_hit_ctx(c: &Client, attacker: [f64; 3], damage: f32) -> ShieldAttackCt
         look,
         to_attacker,
         attacker_can_disable: false,
-        attacker_is_player: false,
-        attacker_sprinting: false,
-        attacker_efficiency: 0,
-        disable_roll: 0.0,
         damage,
     }
 }
@@ -4508,14 +4487,18 @@ fn arrow_apply_hit((dim, veid, admg, ax, az, owner_eid, proj_kind, proj_weapon):
     // shield reports 0 raised ticks, below the warmup gate
     let eval = evaluate_shield_block(&shield_hit_ctx(c, [ax, 0.0, az], admg));
     let blocked_ar = eval.blocked && *lk(&c.blocking);
-    // a rejected hit must not cost shield durability (vanilla returns before that)
+    // Vanilla `LivingEntity.hurt` spends the shield before the invulnerability
+    // differential: `hurtCurrentlyUsedShield` charges `1 + floor(amount)` off
+    // the raw hit, so a blocked hit inside the window still wears the shield.
+    if blocked_ar {
+        damage_shield_attempts(c, eval.durability_attempts);
+    }
+    // The blocked amount is zeroed for the differential, so it neither
+    // refreshes the 20-tick window nor seeds `lastHurt`.
     let Some((ad, _)) = damage_after_invulnerability(c, if blocked_ar { 0.0 } else { admg })
     else {
         return;
     };
-    if blocked_ar {
-        damage_shield_attempts(c, eval.durability_attempts);
-    }
     let damage_type = if proj_kind == 1 { "trident" } else { "arrow" };
     let source = if owner_eid >= 0 {
         DamageSource::new(damage_type).with_cause(owner_eid)
@@ -6680,7 +6663,10 @@ fn food_effects(item: i64) -> &'static [(u64, i32, i32, i32)] {
 ///
 /// Returns accepted damage before armour, absorption and effects, plus whether
 /// this starts a new hurt window. Vanilla sends Damage Event on that new window.
-/// A rejected hit leaves health, armour and the shield alone.
+/// A rejected hit leaves health and armour alone; callers resolve the shield
+/// first (`hurtCurrentlyUsedShield` runs ahead of this gate in vanilla), so a
+/// blocked hit reaches here with a zeroed amount and is rejected while
+/// `invulnerableTime > 10`.
 fn damage_after_invulnerability(c: &Client, amount: f32) -> Option<(f32, bool)> {
     let mut invulnerable = lk(&c.invulnerable);
     let mut last_hurt = lk(&c.last_hurt);
@@ -7344,8 +7330,7 @@ mod p1_combat_tests {
         *lk(&victim.pos) = (0.0, 64.0, 0.0, 0.0, 0.0, true);
         *lk(&victim.blocking) = true;
         let victim = Arc::new(victim);
-        let held = enchanted_stack("diamond_axe", &[]);
-        let calc = MeleeAttackCalc {
+        let mut calc = MeleeAttackCalc {
             kind: 3,
             charge: 1.0,
             critical: false,
@@ -7359,13 +7344,24 @@ mod p1_combat_tests {
         // Yaw 0 faces +Z. A +Z attacker is inside the open frontal hemisphere;
         // the same hit from -Z is not a block at all.
         *lk(&attacker.pos) = (0.0, 64.0, 1.0, 0.0, 0.0, true);
-        assert!(player_melee_shield_block(&attacker, &victim, &calc, &held, 9.0).blocked);
+        let frontal = player_melee_shield_block(&attacker, &victim, &calc, 9.0);
+        assert!(frontal.blocked);
+        // The shield is worn off the raw hit — `hurtCurrentlyUsedShield`'s
+        // `1 + floor(amount)` — before any invulnerability differential.
+        assert_eq!(frontal.durability_attempts, 10);
+        // Tool kind 3 is the main-hand axe, which disables unconditionally.
+        assert_eq!(frontal.disable_ticks, Some(100));
+        calc.kind = 0;
+        assert_eq!(
+            player_melee_shield_block(&attacker, &victim, &calc, 9.0).disable_ticks,
+            None
+        );
         *lk(&attacker.pos) = (0.0, 64.0, -1.0, 0.0, 0.0, true);
-        assert!(!player_melee_shield_block(&attacker, &victim, &calc, &held, 9.0).blocked);
+        assert!(!player_melee_shield_block(&attacker, &victim, &calc, 9.0).blocked);
         // Inside the five-tick use warmup even a frontal hit is not blocked.
         lk(shield_raised()).insert(victim.eid, 99);
         *lk(&attacker.pos) = (0.0, 64.0, 1.0, 0.0, 0.0, true);
-        assert!(!player_melee_shield_block(&attacker, &victim, &calc, &held, 9.0).blocked);
+        assert!(!player_melee_shield_block(&attacker, &victim, &calc, 9.0).blocked);
         lk(shield_raised()).remove(&victim.eid);
     }
 
@@ -8384,10 +8380,6 @@ mod vanilla_combat2_tests {
             look: [0.0, 1.0],
             to_attacker: [0.0, 1.0],
             attacker_can_disable: false,
-            attacker_is_player: false,
-            attacker_sprinting: false,
-            attacker_efficiency: 0,
-            disable_roll: 0.0,
             damage: 5.0,
         }
     }
@@ -8725,41 +8717,31 @@ mod vanilla_combat2_tests {
     #[test]
     fn vanilla_combat2_shield_axe_disable_100_ticks() {
         let _guard = crate::world_guard();
-        // Disabling mobs (Vindicator/Piglin Brute etypes) always apply the full
-        // 100-tick cooldown — no roll.
-        assert!(mob_can_disable_shield(79));
-        assert!(mob_can_disable_shield(114));
+        // `LivingEntity.canDisableShield` is `getWeaponItem().getItem()
+        // instanceof AxeItem`; the melee caller derives it from the held tool
+        // kind (3 = axe).
+        assert_eq!(vanilla_tool_kind(name_to_item("diamond_axe").unwrap()), 3);
+        assert_ne!(vanilla_tool_kind(name_to_item("diamond_sword").unwrap()), 3);
+        assert!(mob_can_disable_shield(79)); // Piglin Brute, golden axe
+        assert!(mob_can_disable_shield(114)); // Vindicator, iron axe
         assert!(!mob_can_disable_shield(0));
+        // `Player.blockedByShield` calls `disableShield` outright: every blocked
+        // main-hand-axe hit arms the full 100-tick cooldown, with no roll.
         let mut ctx = shield_ctx();
         ctx.attacker_can_disable = true;
-        ctx.attacker_is_player = false;
-        ctx.disable_roll = 0.999;
-        assert_eq!(evaluate_shield_block(&ctx).disable_ticks, Some(100));
-
-        // Player axe: base 25% + 5%/Efficiency; roll below the chance disables.
+        for _ in 0..64 {
+            assert_eq!(evaluate_shield_block(&ctx).disable_ticks, Some(100));
+        }
+        // No axe in the main hand: the block never disables.
+        let ctx = shield_ctx();
+        assert_eq!(evaluate_shield_block(&ctx).disable_ticks, None);
+        // A hit the shield does not block arms nothing.
         let mut ctx = shield_ctx();
         ctx.attacker_can_disable = true;
-        ctx.attacker_is_player = true;
-        ctx.disable_roll = 0.20;
-        assert_eq!(evaluate_shield_block(&ctx).disable_ticks, Some(100));
-        ctx.disable_roll = 0.30;
-        assert_eq!(evaluate_shield_block(&ctx).disable_ticks, None);
-        // Efficiency V lifts the chance to 50%.
-        ctx.attacker_efficiency = 5;
-        ctx.disable_roll = 0.45;
-        assert_eq!(evaluate_shield_block(&ctx).disable_ticks, Some(100));
-        ctx.attacker_efficiency = 0;
-        // Sprinting player axe hit: 25% + 75% = 100% — any roll < 1 disables.
-        ctx.attacker_sprinting = true;
-        ctx.disable_roll = 0.999;
-        assert_eq!(evaluate_shield_block(&ctx).disable_ticks, Some(100));
-        // No axe: never disables.
-        let mut ctx = shield_ctx();
-        ctx.attacker_can_disable = false;
-        ctx.attacker_is_player = true;
-        ctx.attacker_sprinting = true;
-        ctx.disable_roll = 0.0;
-        assert_eq!(evaluate_shield_block(&ctx).disable_ticks, None);
+        ctx.to_attacker = [0.0, -1.0];
+        let eval = evaluate_shield_block(&ctx);
+        assert!(!eval.blocked);
+        assert_eq!(eval.disable_ticks, None);
     }
 
     #[test]

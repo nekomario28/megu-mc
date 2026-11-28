@@ -713,9 +713,12 @@ fn sweep_players_for_melee(
         let Some(raw) = melee_sweep_damage(env, player_combat_box(ox, oy, oz), None) else {
             continue;
         };
-        let shield = player_melee_shield_block(me, &other, env.calc, env.held, raw);
+        let shield = player_melee_shield_block(me, &other, env.calc, raw);
         if shield.blocked {
             damage_shield_attempts(&other, shield.durability_attempts);
+            if shield.disable_ticks.is_some() {
+                apply_shield_disable(&other);
+            }
             continue;
         }
         let Some((accepted, _)) = damage_after_invulnerability(&other, raw) else {
@@ -726,22 +729,31 @@ fn sweep_players_for_melee(
     }
 }
 
-fn player_melee_shield_block(me: &Client, victim: &Arc<Client>, calc: &MeleeAttackCalc, held: &Stack, damage: f32) -> ShieldBlock {
+/// The shield gate for one melee hit, evaluated **before** the invulnerability
+/// differential the way vanilla `LivingEntity.hurt` does: the raw hit pays the
+/// shield durability (`hurtCurrentlyUsedShield`), `blockUsingShield` runs, and
+/// only then is the amount zeroed for the hurt window.
+fn player_melee_shield_block(
+    me: &Client,
+    victim: &Arc<Client>,
+    calc: &MeleeAttackCalc,
+    damage: f32,
+) -> ShieldBlock {
     let miss = ShieldBlock {
         blocked: false,
         durability_attempts: 0,
         disable_ticks: None,
     };
-    if !*lk(&victim.blocking) {
+    // Vanilla's shield branch is `amount > 0.0F && isDamageSourceBlocked(...)`,
+    // so a zero-damage swing neither wears nor disables the shield.
+    if damage <= 0.0 || !*lk(&victim.blocking) {
         return miss;
     }
     let (ax, ay, az, ..) = *lk(&me.pos);
     let mut ctx = shield_hit_ctx(victim, [ax, ay, az], damage);
+    // `LivingEntity.canDisableShield` is `getWeaponItem().getItem() instanceof
+    // AxeItem`: a main-hand axe always disables, so no roll is drawn here.
     ctx.attacker_can_disable = calc.kind == 3;
-    ctx.attacker_is_player = true;
-    ctx.attacker_sprinting = *lk(&me.sprinting);
-    ctx.attacker_efficiency = enchant_level(&held.2, 8);
-    ctx.disable_roll = (world_rng::next_u64() >> 40) as f32 / (1u32 << 24) as f32;
     evaluate_shield_block(&ctx)
 }
 
@@ -839,7 +851,7 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                             .unwrap_or((0, 0, Vec::new()))
                     };
                     let calc = melee_attack_calc(me, &held, None);
-                    let dmg = if calc.smash_bonus == 0.0 {
+                    let raw = if calc.smash_bonus == 0.0 {
                         melee_hit_damage(calc.base, calc.enchant_bonus, calc.charge, calc.critical)
                     } else {
                         melee_hit_damage_with_bonus(
@@ -850,24 +862,34 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                             calc.smash_bonus,
                         )
                     };
-                    let Some((accepted, starts_hurt_window)) = damage_after_invulnerability(v, dmg)
-                    else {
-                        return PlayPacketControl::Skip;
-                    };
-                    let dmg = accepted;
-                    // vanilla `CombatTracker.recordDamage`:
-                    // opens or refreshes the victim's combat
-                    // window (`0x3b` on the first hit).
-                    combat_note_damage(v);
-                    *me.walk_acc.lock().unwrap_or_else(|e| e.into_inner()) += 0.1;
-                    let shield = player_melee_shield_block(me, v, &calc, &held, dmg);
-                    if shield.disable_ticks.is_some() {
-                        apply_shield_disable(v);
-                    }
+                    // Vanilla `LivingEntity.hurt` resolves the shield first:
+                    // `hurtCurrentlyUsedShield` charges the block off the raw
+                    // hit and `blockUsingShield` arms the axe disable, and only
+                    // then is the amount zeroed for the differential — so a
+                    // blocked hit neither refreshes the 20-tick window nor
+                    // seeds `lastHurt` with the unblocked damage.
+                    let shield = player_melee_shield_block(me, v, &calc, raw);
                     if shield.blocked {
                         damage_shield_attempts(v, shield.durability_attempts);
                     }
+                    if shield.disable_ticks.is_some() {
+                        apply_shield_disable(v);
+                    }
                     let vb = shield.blocked;
+                    let landed = if vb { 0.0 } else { raw };
+                    let Some((dmg, starts_hurt_window)) = damage_after_invulnerability(v, landed)
+                    else {
+                        return PlayPacketControl::Skip;
+                    };
+                    if !vb {
+                        // vanilla `CombatTracker.recordDamage`:
+                        // opens or refreshes the victim's combat
+                        // window (`0x3b` on the first hit). `actuallyHurt`
+                        // returns before recording it when the blocked
+                        // amount is zero.
+                        combat_note_damage(v);
+                    }
+                    *me.walk_acc.lock().unwrap_or_else(|e| e.into_inner()) += 0.1;
                     let mut h = v.hp.lock().unwrap_or_else(|e| e.into_inner());
                     *h = (*h
                         - if vb {
