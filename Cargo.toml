@@ -58,7 +58,6 @@ mod-suite = [
     "dep:mod-adapter-core",
     "dep:create-adapter",
     "dep:mod-offload",
-    "dep:megu-state-store",
 ]
 
 [dependencies]
@@ -70,7 +69,7 @@ create-adapter = { path = "create-adapter", optional = true }
 # its resident `MeguTaskPool` in every build, not only under `mod-suite`.
 megu-core = { path = "core" }
 megu-server-files = { path = "server-files" }
-megu-state-store = { path = "state-store", optional = true }
+megu-state-store = { path = "state-store" }
 mod-offload = { path = "mod-offload", optional = true }
 ureq = { version = "3.4.2", features = ["rustls"] }
 rsa = "=0.9.10"
