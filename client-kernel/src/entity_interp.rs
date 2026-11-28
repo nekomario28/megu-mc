@@ -2,10 +2,13 @@
 //! Client-fork entity interpolation and sky/fog evaluation, pure `std`.
 //!
 //! Remote entities (mobs, players, boats, minecarts) arrive at 20 TPS while the
-//! renderer runs at 60/144/240 FPS. [`EntityInterpolationTable`] keeps the last
-//! two server-tick poses per entity and reproduces the vanilla three-tick
-//! smooth catch-up (`lerpSteps == 3`), so high-FPS sampling between ticks is a
-//! deterministic lerp with no overshoot. Teleports beyond
+//! renderer runs at 60/144/240 FPS. [`EntityInterpolationTable`] keeps a lerp
+//! target per entity and reproduces the vanilla catch-up (`lerpSteps == 3`):
+//! every position or rotation packet re-arms the target, and each client tick
+//! closes `1 / steps` of the gap that remains at that tick. Sampling between
+//! ticks is a deterministic lerp toward the tick's closing pose with no
+//! overshoot, so a packet arriving mid-catch-up continues from the current pose
+//! instead of snapping back to the previous target. Teleports beyond
 //! [`TELEPORT_DISTANCE_SQ`] snap instead of streaking.
 //!
 //! [`evaluate_sky_and_fog`] reproduces the vanilla 1.21.1 overworld sky colour,
@@ -60,34 +63,54 @@ pub struct InterpolatedPose {
 
 #[derive(Clone, Copy, Debug)]
 struct InterpState {
-    prev_pos: [f64; 3],
-    curr_pos: [f64; 3],
-    prev_yaw: f32,
-    curr_yaw: f32,
-    prev_pitch: f32,
-    curr_pitch: f32,
-    prev_head_yaw: f32,
-    curr_head_yaw: f32,
+    /// Pose committed at the start of the current client tick.
+    pos: [f64; 3],
+    /// Vanilla `lerpX/lerpY/lerpZ`: the latest packet's target.
+    target_pos: [f64; 3],
+    yaw: f32,
+    target_yaw: f32,
+    pitch: f32,
+    target_pitch: f32,
+    head_yaw: f32,
+    target_head_yaw: f32,
+    /// Vanilla `lerpSteps`: `1 / steps` of the remaining gap closes each tick.
     steps: i32,
 }
 
 impl InterpState {
     fn snapped(position: [f64; 3], yaw: f32, pitch: f32, head_yaw: f32) -> Self {
         Self {
-            prev_pos: position,
-            curr_pos: position,
-            prev_yaw: yaw,
-            curr_yaw: yaw,
-            prev_pitch: pitch,
-            curr_pitch: pitch,
-            prev_head_yaw: head_yaw,
-            curr_head_yaw: head_yaw,
+            pos: position,
+            target_pos: position,
+            yaw,
+            target_yaw: yaw,
+            pitch,
+            target_pitch: pitch,
+            head_yaw,
+            target_head_yaw: head_yaw,
             steps: 0,
         }
     }
 
     fn snap(&mut self, position: [f64; 3], yaw: f32, pitch: f32, head_yaw: f32) {
         *self = Self::snapped(position, yaw, pitch, head_yaw);
+    }
+}
+
+/// Straight-line step used by both sampling and the tick commit. The `>= 1.0`
+/// branch keeps the final step bit-exact on the target instead of leaving an
+/// ulp-sized residue.
+fn step_position(from: [f64; 3], to: [f64; 3], fraction: f64) -> [f64; 3] {
+    if fraction >= 1.0 {
+        to
+    } else if fraction <= 0.0 {
+        from
+    } else {
+        [
+            from[0] + (to[0] - from[0]) * fraction,
+            from[1] + (to[1] - from[1]) * fraction,
+            from[2] + (to[2] - from[2]) * fraction,
+        ]
     }
 }
 
@@ -102,9 +125,11 @@ fn finite_angles(yaw: f32, pitch: f32, head_yaw: f32) -> bool {
 /// Per-entity 20 TPS → high-FPS interpolation state.
 ///
 /// Positions arrive once per server tick via [`Self::update_position`]; each
-/// call shifts `curr` into `prev` and arms a [`MAX_INTERP_STEPS`]-tick catch-up
+/// call sets the lerp target and re-arms a [`MAX_INTERP_STEPS`]-tick catch-up
 /// unless the move is a teleport, which snaps. Call [`Self::advance_tick`]
-/// once per client tick and [`Self::sample`] once per rendered frame.
+/// once per client tick to commit `1 / steps` of the remaining gap and
+/// [`Self::sample`] once per rendered frame to interpolate the pose the next
+/// tick will commit.
 pub struct EntityInterpolationTable {
     states: HashMap<i32, InterpState>,
 }
@@ -168,15 +193,18 @@ impl EntityInterpolationTable {
             state.snap(position, yaw, pitch, head_yaw);
         } else {
             self.ensure_capacity()?;
-            self.states
-                .insert(entity_id, InterpState::snapped(position, yaw, pitch, head_yaw));
+            self.states.insert(
+                entity_id,
+                InterpState::snapped(position, yaw, pitch, head_yaw),
+            );
         }
         Ok(())
     }
 
     /// One 20 TPS position packet. Moves beyond [`TELEPORT_DISTANCE_SQ`] from
-    /// the current target snap; shorter moves arm the three-tick catch-up.
-    /// An unknown id is spawned snapped.
+    /// the previous target snap; shorter moves set the lerp target and arm the
+    /// three-tick catch-up from the pose already committed this tick. An
+    /// unknown id is spawned snapped.
     pub fn update_position(&mut self, entity_id: i32, position: [f64; 3]) -> Result<(), Error> {
         if !finite_vec3(position) {
             return Err(Error::InvalidArgument);
@@ -184,26 +212,21 @@ impl EntityInterpolationTable {
         match self.states.get_mut(&entity_id) {
             Some(state) => {
                 let d = [
-                    position[0] - state.curr_pos[0],
-                    position[1] - state.curr_pos[1],
-                    position[2] - state.curr_pos[2],
+                    position[0] - state.target_pos[0],
+                    position[1] - state.target_pos[1],
+                    position[2] - state.target_pos[2],
                 ];
                 if d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > TELEPORT_DISTANCE_SQ {
-                    state.curr_pos = position;
-                    state.prev_pos = position;
-                    state.steps = 0;
+                    state.snap(position, state.yaw, state.pitch, state.head_yaw);
                 } else {
-                    state.prev_pos = state.curr_pos;
-                    state.curr_pos = position;
+                    state.target_pos = position;
                     state.steps = MAX_INTERP_STEPS;
                 }
             }
             None => {
                 self.ensure_capacity()?;
-                self.states.insert(
-                    entity_id,
-                    InterpState::snapped(position, 0.0, 0.0, 0.0),
-                );
+                self.states
+                    .insert(entity_id, InterpState::snapped(position, 0.0, 0.0, 0.0));
             }
         }
         Ok(())
@@ -223,27 +246,37 @@ impl EntityInterpolationTable {
             return Err(Error::InvalidArgument);
         }
         let state = self.states.get_mut(&entity_id).ok_or(Error::NotFound)?;
-        state.prev_yaw = state.curr_yaw;
-        state.curr_yaw = yaw;
-        state.prev_pitch = state.curr_pitch;
-        state.curr_pitch = pitch;
-        state.prev_head_yaw = state.curr_head_yaw;
-        state.curr_head_yaw = head_yaw;
+        state.target_yaw = yaw;
+        state.target_pitch = pitch;
+        state.target_head_yaw = head_yaw;
         state.steps = MAX_INTERP_STEPS;
         Ok(())
     }
 
-    /// Advance the catch-up window once per client tick.
+    /// Advance the catch-up window once per client tick: close `1 / steps` of
+    /// the remaining gap, then drop one step. A packet can arrive on any tick
+    /// and only replaces the target, so the pose never jumps back to an older
+    /// target when packets overlap.
     pub fn advance_tick(&mut self) {
         for state in self.states.values_mut() {
-            if state.steps > 0 {
-                state.steps -= 1;
+            if state.steps <= 0 {
+                continue;
             }
+            let fraction = 1.0 / state.steps as f64;
+            state.pos = step_position(state.pos, state.target_pos, fraction);
+            let f = fraction as f32;
+            state.yaw = lerp_angle_deg(state.yaw, state.target_yaw, f);
+            state.pitch = lerp_angle_deg(state.pitch, state.target_pitch, f);
+            state.head_yaw = lerp_angle_deg(state.head_yaw, state.target_head_yaw, f);
+            state.steps -= 1;
         }
     }
 
     /// Interpolated pose at render `partial_tick` (`0.0..=1.0` within the tick).
-    /// Returns `None` for an untracked or removed entity.
+    /// `partial_tick` sweeps the `1 / steps` gap that [`Self::advance_tick`]
+    /// will commit at the end of this tick, so `sample(.., 1.0)` equals the pose
+    /// the next tick starts from. Returns `None` for an untracked or removed
+    /// entity.
     pub fn sample(&self, entity_id: i32, partial_tick: f32) -> Option<InterpolatedPose> {
         let state = self.states.get(&entity_id)?;
         let t = if partial_tick.is_finite() {
@@ -251,25 +284,17 @@ impl EntityInterpolationTable {
         } else {
             0.0
         };
-        // Catch-up progress: `steps == 3` just after a packet, `0` once
-        // converged. `(3 - steps + t) / 3` is continuous across tick
-        // boundaries and lands exactly on `curr` when `steps` reaches 0.
-        let elapsed = (MAX_INTERP_STEPS - state.steps).max(0) as f32;
-        let f = if state.steps <= 0 {
-            1.0
+        let fraction = if state.steps > 0 {
+            f64::from(t) / f64::from(state.steps)
         } else {
-            ((elapsed + t) / MAX_INTERP_STEPS as f32).min(1.0)
+            0.0
         };
-        let mut position = [0.0; 3];
-        for (i, coordinate) in position.iter_mut().enumerate() {
-            *coordinate =
-                state.prev_pos[i] + (state.curr_pos[i] - state.prev_pos[i]) * f64::from(f);
-        }
+        let f = fraction as f32;
         Some(InterpolatedPose {
-            position,
-            yaw: lerp_angle_deg(state.prev_yaw, state.curr_yaw, f),
-            pitch: lerp_angle_deg(state.prev_pitch, state.curr_pitch, f),
-            head_yaw: lerp_angle_deg(state.prev_head_yaw, state.curr_head_yaw, f),
+            position: step_position(state.pos, state.target_pos, fraction),
+            yaw: lerp_angle_deg(state.yaw, state.target_yaw, f),
+            pitch: lerp_angle_deg(state.pitch, state.target_pitch, f),
+            head_yaw: lerp_angle_deg(state.head_yaw, state.target_head_yaw, f),
         })
     }
 }
@@ -502,6 +527,20 @@ pub fn evaluate_sky_and_fog(input: &SkyFogInput) -> SkyFogOutput {
 mod tests {
     use super::*;
 
+    fn close(actual: f64, expected: f64) {
+        assert!(
+            (actual - expected).abs() < 1.0e-9,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    fn angle_close(actual: f32, expected: f32) {
+        assert!(
+            (actual - expected).abs() < 1.0e-4,
+            "expected {expected}, got {actual}"
+        );
+    }
+
     #[test]
     fn angle_lerp_takes_the_short_arc() {
         assert_eq!(wrap_angle_deg(350.0), -10.0);
@@ -542,6 +581,108 @@ mod tests {
         assert_eq!(done.yaw, 20.0);
         // Head yaw wrapped the short way: 350 -> 10 through 0.
         assert_eq!(done.head_yaw, 10.0);
+    }
+
+    #[test]
+    fn remaining_gap_closes_one_lerp_step_per_tick() {
+        let mut table = EntityInterpolationTable::new();
+        table
+            .snap_entity(1, [0.0, 64.0, 0.0], 0.0, 0.0, 0.0)
+            .unwrap();
+        table.update_position(1, [8.0, 64.0, 0.0]).unwrap();
+
+        // `lerpSteps == 3` is armed, so this tick renders the first third of
+        // the gap that the next `advance_tick` commits.
+        assert_eq!(table.sample(1, 0.0).unwrap().position[0], 0.0);
+        close(table.sample(1, 1.0).unwrap().position[0], 8.0 / 3.0);
+        table.advance_tick();
+        close(table.sample(1, 0.0).unwrap().position[0], 8.0 / 3.0);
+
+        // Two remaining steps close half of the remaining gap, then all of it.
+        close(table.sample(1, 1.0).unwrap().position[0], 16.0 / 3.0);
+        table.advance_tick();
+        close(table.sample(1, 0.0).unwrap().position[0], 16.0 / 3.0);
+        close(table.sample(1, 1.0).unwrap().position[0], 8.0);
+        table.advance_tick();
+        assert_eq!(table.sample(1, 0.0).unwrap().position[0], 8.0);
+        assert_eq!(table.sample(1, 0.5).unwrap().position[0], 8.0);
+
+        // No overshoot once converged.
+        table.advance_tick();
+        assert_eq!(table.sample(1, 1.0).unwrap().position[0], 8.0);
+    }
+
+    #[test]
+    fn packet_reset_continues_from_the_committed_pose() {
+        let mut table = EntityInterpolationTable::new();
+        table.snap_entity(2, [0.0; 3], 0.0, 0.0, 0.0).unwrap();
+        table.update_position(2, [8.0, 0.0, 0.0]).unwrap();
+        table.advance_tick();
+        close(table.sample(2, 0.0).unwrap().position[0], 8.0 / 3.0);
+
+        // A new packet mid-catch-up replaces the target and re-arms three
+        // steps; it must not snap back to the previous 8-block target.
+        table.update_position(2, [16.0, 0.0, 0.0]).unwrap();
+        close(table.sample(2, 0.0).unwrap().position[0], 8.0 / 3.0);
+        let first_step = 8.0 / 3.0 + (16.0 - 8.0 / 3.0) / 3.0;
+        close(table.sample(2, 1.0).unwrap().position[0], first_step);
+        table.advance_tick();
+        close(table.sample(2, 0.0).unwrap().position[0], first_step);
+        table.advance_tick();
+        table.advance_tick();
+        assert_eq!(table.sample(2, 0.0).unwrap().position[0], 16.0);
+    }
+
+    #[test]
+    fn update_interval_holds_the_target_between_packets() {
+        let mut table = EntityInterpolationTable::new();
+        table.snap_entity(3, [0.0; 3], 0.0, 0.0, 0.0).unwrap();
+        table.update_position(3, [5.0, 0.0, 0.0]).unwrap();
+        for _ in 0..3 {
+            table.advance_tick();
+        }
+        assert_eq!(table.sample(3, 0.0).unwrap().position[0], 5.0);
+
+        // Trackers slower than three ticks keep the converged pose until the
+        // next packet arrives.
+        for _ in 0..7 {
+            table.advance_tick();
+            assert_eq!(table.sample(3, 0.0).unwrap().position[0], 5.0);
+            assert_eq!(table.sample(3, 1.0).unwrap().position[0], 5.0);
+        }
+        table.update_position(3, [9.0, 0.0, 0.0]).unwrap();
+        assert_eq!(table.sample(3, 0.0).unwrap().position[0], 5.0);
+        close(table.sample(3, 1.0).unwrap().position[0], 5.0 + 4.0 / 3.0);
+        for _ in 0..3 {
+            table.advance_tick();
+        }
+        assert_eq!(table.sample(3, 0.0).unwrap().position[0], 9.0);
+    }
+
+    #[test]
+    fn rotation_lerp_closes_the_short_arc_for_yaw_and_head() {
+        let mut table = EntityInterpolationTable::new();
+        // Yaw and head yaw start on opposite sides of the wrap point.
+        table.snap_entity(4, [0.0; 3], 350.0, -10.0, 10.0).unwrap();
+        table.update_rotation(4, 10.0, 10.0, 350.0).unwrap();
+
+        angle_close(table.sample(4, 0.0).unwrap().yaw, -10.0);
+        angle_close(table.sample(4, 1.0).unwrap().yaw, -10.0 + 20.0 / 3.0);
+        angle_close(table.sample(4, 1.0).unwrap().pitch, -10.0 + 20.0 / 3.0);
+        angle_close(table.sample(4, 1.0).unwrap().head_yaw, 10.0 - 20.0 / 3.0);
+
+        table.advance_tick();
+        angle_close(table.sample(4, 0.0).unwrap().yaw, -10.0 + 20.0 / 3.0);
+        table.advance_tick();
+        angle_close(table.sample(4, 0.0).unwrap().yaw, 10.0 - 20.0 / 3.0);
+        angle_close(table.sample(4, 0.0).unwrap().head_yaw, -10.0 + 20.0 / 3.0);
+        // The final tick sweeps the last third of each short arc.
+        angle_close(table.sample(4, 0.5).unwrap().yaw, 20.0 / 3.0);
+        angle_close(table.sample(4, 0.5).unwrap().head_yaw, -20.0 / 3.0);
+        table.advance_tick();
+        angle_close(table.sample(4, 0.0).unwrap().yaw, 10.0);
+        angle_close(table.sample(4, 0.0).unwrap().pitch, 10.0);
+        angle_close(table.sample(4, 0.0).unwrap().head_yaw, -10.0);
     }
 
     #[test]
