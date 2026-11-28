@@ -479,9 +479,16 @@ fn world_block_updates_drain_coalesced_light_queue() {
 #[test]
 fn command_dispatcher_filters_bar_candidates_and_session_wire_path() {
     // client-app path: `ZshCommandBar`'s Commands context consults the
-    // kernel dispatcher — `"/gi"` narrows to the `/gi*` literal set.
+    // kernel dispatcher — `"/gi"` narrows to the `/gi*` literal set. The
+    // first Tab only opens the list (vanilla `showSuggestions`), the second
+    // writes the highlighted entry.
     let mut bar = ZshCommandBar::new();
     bar.set_text("/gi");
+    assert_eq!(
+        bar.handle_char('\t'),
+        CommandBarAction::SuggestionsOpened,
+        "the first Tab must build the suggestion list, not apply it"
+    );
     let action = bar.handle_char('\t');
     match action {
         CommandBarAction::Completed { text, .. } => {

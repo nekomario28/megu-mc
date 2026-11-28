@@ -244,6 +244,17 @@ pub enum CommandKey {
     CtrlW,
     CtrlU,
     CtrlR,
+    /// `Ctrl`+`A` in vanilla's `EditBox`: caret to the end with everything
+    /// before it selected.
+    SelectAll,
+    /// `Ctrl`+`Backspace`: delete the word left of the caret.
+    DeleteWordBackward,
+    /// `Ctrl`+`Delete`: delete the word right of the caret.
+    DeleteWordForward,
+    /// `Ctrl`+`Left`: caret to the start of the previous word.
+    WordLeft,
+    /// `Ctrl`+`Right`: caret to the start of the next word.
+    WordRight,
 }
 
 impl CommandKey {
@@ -270,7 +281,13 @@ impl CommandKey {
 pub enum CommandBarAction {
     Changed,
     Submitted(String),
-    Completed { index: usize, text: String },
+    Completed {
+        index: usize,
+        text: String,
+    },
+    /// `Tab` on a closed suggestion list: vanilla `CommandSuggestions`
+    /// only builds the list here and leaves the input alone.
+    SuggestionsOpened,
     GhostAccepted,
     ReverseSearchStarted,
     ReverseSearchChanged,
@@ -429,11 +446,19 @@ struct TokenSpan {
 pub struct ZshCommandBar {
     buffer: String,
     cursor: usize,
+    /// Selection anchor paired with `cursor` — vanilla `EditBox` keeps the
+    /// same `highlightPos`/`cursorPosition` pair, so every non-shift caret
+    /// move collapses the selection. `None` means a bare caret.
+    selection_anchor: Option<usize>,
     history: VecDeque<String>,
     history_capacity: usize,
     history_nav: Option<usize>,
     history_saved: String,
     completion_menu: Option<CompletionMenu>,
+    /// Vanilla `CommandSuggestions.SuggestionsList.applied`: `true` once the
+    /// selected candidate has been written into the buffer, which turns the
+    /// next `Tab` into a cycle instead of a second apply.
+    suggestions_applied: bool,
     reverse_search: Option<ReverseSearchState>,
     items: BTreeSet<String>,
     entities: BTreeSet<String>,
@@ -461,11 +486,13 @@ impl ZshCommandBar {
         Self {
             buffer: String::new(),
             cursor: 0,
+            selection_anchor: None,
             history: VecDeque::new(),
             history_capacity: history_capacity.clamp(1, COMMAND_HISTORY_CAPACITY),
             history_nav: None,
             history_saved: String::new(),
             completion_menu: None,
+            suggestions_applied: false,
             reverse_search: None,
             items: BTreeSet::new(),
             entities: BTreeSet::new(),
@@ -492,20 +519,63 @@ impl ZshCommandBar {
         self.cursor
     }
 
+    /// Selected byte range, `None` while the caret is collapsed.
+    pub fn selection(&self) -> Option<(usize, usize)> {
+        let anchor = self.selection_anchor?;
+        (anchor != self.cursor).then(|| (anchor.min(self.cursor), anchor.max(self.cursor)))
+    }
+
+    /// Selected text, `None` while the caret is collapsed.
+    pub fn selected_text(&self) -> Option<&str> {
+        let (start, end) = self.selection()?;
+        self.buffer.get(start..end)
+    }
+
+    /// Vanilla `EditBox` `Ctrl`+`A`: caret to the end with everything
+    /// selected, so the next typed character replaces the whole line.
+    pub fn select_all(&mut self) {
+        self.cursor = self.buffer.len();
+        self.selection_anchor = Some(0);
+        self.reset_edit_state();
+    }
+
+    /// Drop any selection, keeping the caret where it is.
+    fn collapse_selection(&mut self) {
+        self.selection_anchor = None;
+    }
+
+    /// Remove the selected range, if one is active, and return whether the
+    /// buffer changed. Vanilla `EditBox` deletes the selection before any
+    /// caret-relative edit.
+    pub fn delete_selection(&mut self) -> bool {
+        let Some((start, end)) = self.selection() else {
+            return false;
+        };
+        self.buffer.replace_range(start..end, "");
+        self.cursor = start;
+        self.reset_edit_state();
+        true
+    }
+
     pub fn set_text(&mut self, text: impl AsRef<str>) {
         self.buffer = text.as_ref().to_string();
         self.cursor = self.buffer.len();
+        self.selection_anchor = None;
+        self.reset_history_nav();
         self.reset_edit_state();
     }
 
     pub fn clear(&mut self) {
         self.buffer.clear();
         self.cursor = 0;
+        self.selection_anchor = None;
+        self.reset_history_nav();
         self.reset_edit_state();
     }
 
     pub fn set_cursor(&mut self, cursor: usize) {
         self.cursor = floor_char_boundary(&self.buffer, cursor.min(self.buffer.len()));
+        self.selection_anchor = None;
         self.completion_menu = None;
         self.reverse_search = None;
     }
@@ -515,8 +585,10 @@ impl ZshCommandBar {
         if text.is_empty() {
             return;
         }
+        self.delete_selection();
         self.buffer.insert_str(self.cursor, text);
         self.cursor += text.len();
+        self.selection_anchor = None;
         self.reset_edit_state();
     }
 
@@ -526,7 +598,7 @@ impl ZshCommandBar {
     }
 
     pub fn delete_backward(&mut self) {
-        if self.cursor == 0 {
+        if self.delete_selection() || self.cursor == 0 {
             return;
         }
         let start = prev_char_boundary(&self.buffer, self.cursor);
@@ -536,7 +608,7 @@ impl ZshCommandBar {
     }
 
     pub fn delete_forward(&mut self) {
-        if self.cursor >= self.buffer.len() {
+        if self.delete_selection() || self.cursor >= self.buffer.len() {
             return;
         }
         let end = next_char_boundary(&self.buffer, self.cursor);
@@ -544,39 +616,50 @@ impl ZshCommandBar {
         self.reset_edit_state();
     }
 
+    /// Vanilla `EditBox` word walk, one step left: skip spaces, then walk
+    /// back over the word. Vanilla splits on the plain space only, so a
+    /// tab or a non-breaking space stays inside the word it touches.
+    fn word_start_left(&self, mut pos: usize) -> usize {
+        while pos > 0 && self.buffer.as_bytes()[pos - 1] == b' ' {
+            pos -= 1;
+        }
+        while pos > 0 && self.buffer.as_bytes()[pos - 1] != b' ' {
+            pos = prev_char_boundary(&self.buffer, pos);
+        }
+        pos
+    }
+
+    /// Vanilla `EditBox` word walk, one step right: to the next space, then
+    /// past the run of spaces that follows it.
+    fn word_start_right(&self, mut pos: usize) -> usize {
+        while pos < self.buffer.len() && self.buffer.as_bytes()[pos] != b' ' {
+            pos = next_char_boundary(&self.buffer, pos);
+        }
+        while pos < self.buffer.len() && self.buffer.as_bytes()[pos] == b' ' {
+            pos += 1;
+        }
+        pos
+    }
+
     pub fn delete_word_backward(&mut self) {
-        let mut start = self.cursor;
-        while start > 0 {
-            let prev = prev_char_boundary(&self.buffer, start);
-            let Some(ch) = self
-                .buffer
-                .get(prev..start)
-                .and_then(|slice| slice.chars().next())
-            else {
-                return;
-            };
-            if !ch.is_whitespace() {
-                break;
-            }
-            start = prev;
+        if self.delete_selection() {
+            return;
         }
-        while start > 0 {
-            let prev = prev_char_boundary(&self.buffer, start);
-            let Some(ch) = self
-                .buffer
-                .get(prev..start)
-                .and_then(|slice| slice.chars().next())
-            else {
-                return;
-            };
-            if ch.is_whitespace() {
-                break;
-            }
-            start = prev;
-        }
+        let start = self.word_start_left(self.cursor);
         if start < self.cursor {
             self.buffer.replace_range(start..self.cursor, "");
             self.cursor = start;
+            self.reset_edit_state();
+        }
+    }
+
+    pub fn delete_word_forward(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
+        let end = self.word_start_right(self.cursor);
+        if end > self.cursor {
+            self.buffer.replace_range(self.cursor..end, "");
             self.reset_edit_state();
         }
     }
@@ -593,6 +676,7 @@ impl ZshCommandBar {
     pub fn move_cursor_left(&mut self) {
         if self.cursor > 0 {
             self.cursor = prev_char_boundary(&self.buffer, self.cursor);
+            self.collapse_selection();
             self.completion_menu = None;
         }
     }
@@ -600,17 +684,35 @@ impl ZshCommandBar {
     pub fn move_cursor_right(&mut self) {
         if self.cursor < self.buffer.len() {
             self.cursor = next_char_boundary(&self.buffer, self.cursor);
+            self.collapse_selection();
             self.completion_menu = None;
         }
     }
 
+    /// `Ctrl`+`Left`: to the start of the word left of the caret.
+    pub fn move_cursor_word_left(&mut self) {
+        self.cursor = self.word_start_left(self.cursor);
+        self.collapse_selection();
+        self.completion_menu = None;
+    }
+
+    /// `Ctrl`+`Right`: past the word (and its trailing spaces) right of the
+    /// caret.
+    pub fn move_cursor_word_right(&mut self) {
+        self.cursor = self.word_start_right(self.cursor);
+        self.collapse_selection();
+        self.completion_menu = None;
+    }
+
     pub fn move_cursor_home(&mut self) {
         self.cursor = 0;
+        self.collapse_selection();
         self.completion_menu = None;
     }
 
     pub fn move_cursor_end(&mut self) {
         self.cursor = self.buffer.len();
+        self.collapse_selection();
         self.completion_menu = None;
     }
 
@@ -624,8 +726,25 @@ impl ZshCommandBar {
 
     pub fn clear_history(&mut self) {
         self.history.clear();
+        self.reset_history_nav();
+    }
+
+    /// Leave history browsing and forget the stashed draft — vanilla
+    /// `ChatScreen.init` resets `historyPos`/`historyBuffer` there.
+    fn reset_history_nav(&mut self) {
         self.history_nav = None;
         self.history_saved.clear();
+    }
+
+    /// Index of the recalled entry, or `None` while the live draft is being
+    /// edited (vanilla `historyPos == recentChat.size()`).
+    pub fn history_position(&self) -> Option<usize> {
+        self.history_nav
+    }
+
+    /// Stashed draft that the walk restores when it returns to the bottom.
+    pub fn history_draft(&self) -> &str {
+        &self.history_saved
     }
 
     pub fn push_history_entry(&mut self, entry: impl AsRef<str>) {
@@ -688,9 +807,11 @@ impl ZshCommandBar {
     /// Install a server `command_suggestions` reply as the completion
     /// menu: `start`/`length` are *char* indices into the buffer naming
     /// the range the server completed over (the vanilla packet contract).
-    /// The first match is applied immediately and the menu stays open,
-    /// so subsequent [`cycle_completion`](Self::cycle_completion) presses
-    /// walk the server list exactly like vanilla's suggestion box.
+    ///
+    /// Vanilla separates "the reply fills the list" from "`Tab` writes the
+    /// entry" (`CommandSuggestions.updateCommandInfo` vs `useSuggestion`),
+    /// so this only replaces the candidates and highlights the first match;
+    /// the buffer is untouched and the next `Tab` applies it.
     /// Returns `false` on an empty or out-of-range reply so the caller
     /// can fall back to local completion.
     pub fn apply_server_suggestions(
@@ -714,7 +835,7 @@ impl ZshCommandBar {
         if byte_start > byte_end {
             return false;
         }
-        let mut menu = CompletionMenu {
+        self.completion_menu = Some(CompletionMenu {
             candidates: matches
                 .iter()
                 .map(|text| CompletionCandidate::simple(text.clone()))
@@ -722,11 +843,8 @@ impl ZshCommandBar {
             start: byte_start,
             end: byte_end,
             index: 0,
-        };
-        let candidate = menu.candidates[0].clone();
-        self.apply_completion_candidate(&mut menu, &candidate);
-        self.cursor = menu.end;
-        self.completion_menu = Some(menu);
+        });
+        self.suggestions_applied = false;
         true
     }
 
@@ -866,9 +984,11 @@ impl ZshCommandBar {
             .cloned()
     }
 
-    /// Submit the current line: record non-empty input in bounded history and clear the bar.
+    /// Submit the current line like vanilla `ChatScreen.handleChatInput`:
+    /// normalize it ([`normalize_chat_message`]), clear the bar, and record a
+    /// non-empty line in bounded history. Returns the text to send.
     pub fn submit(&mut self) -> Option<String> {
-        let command = self.buffer.trim().to_string();
+        let command = normalize_chat_message(&self.buffer);
         self.clear();
         if command.is_empty() {
             return None;
@@ -909,14 +1029,16 @@ impl ZshCommandBar {
             }
             CommandKey::Up => {
                 if self.completion_menu.is_some() {
-                    return self.complete_key(false);
+                    self.move_completion_selection(-1);
+                    return CommandBarAction::Changed;
                 }
                 self.history_previous();
                 CommandBarAction::Changed
             }
             CommandKey::Down => {
                 if self.completion_menu.is_some() {
-                    return self.complete_key(true);
+                    self.move_completion_selection(1);
+                    return CommandBarAction::Changed;
                 }
                 self.history_next();
                 CommandBarAction::Changed
@@ -937,17 +1059,34 @@ impl ZshCommandBar {
                 None => CommandBarAction::Ignored,
             },
             CommandKey::Escape => {
-                if self.completion_menu.take().is_some() {
+                if self.completion_menu.is_some() {
+                    self.close_completion();
                     CommandBarAction::Changed
                 } else {
                     self.clear();
                     CommandBarAction::Changed
                 }
             }
-            CommandKey::Tab => self.complete_key(true),
-            CommandKey::ShiftTab => self.complete_key(false),
-            CommandKey::CtrlW => {
+            CommandKey::Tab => self.tab_suggestions(true),
+            CommandKey::ShiftTab => self.tab_suggestions(false),
+            CommandKey::CtrlW | CommandKey::DeleteWordBackward => {
                 self.delete_word_backward();
+                CommandBarAction::Changed
+            }
+            CommandKey::DeleteWordForward => {
+                self.delete_word_forward();
+                CommandBarAction::Changed
+            }
+            CommandKey::WordLeft => {
+                self.move_cursor_word_left();
+                CommandBarAction::Changed
+            }
+            CommandKey::WordRight => {
+                self.move_cursor_word_right();
+                CommandBarAction::Changed
+            }
+            CommandKey::SelectAll => {
+                self.select_all();
                 CommandBarAction::Changed
             }
             CommandKey::CtrlU => {
@@ -971,16 +1110,112 @@ impl ZshCommandBar {
 
     fn complete_key(&mut self, forward: bool) -> CommandBarAction {
         match self.cycle_completion(forward) {
-            Some(candidate) => CommandBarAction::Completed {
-                index: self
-                    .completion_menu
-                    .as_ref()
-                    .map(|menu| menu.index)
-                    .unwrap_or(0),
-                text: candidate.text,
-            },
+            Some(candidate) => {
+                self.suggestions_applied = true;
+                CommandBarAction::Completed {
+                    index: self
+                        .completion_menu
+                        .as_ref()
+                        .map(|menu| menu.index)
+                        .unwrap_or(0),
+                    text: candidate.text,
+                }
+            }
             None => CommandBarAction::Ignored,
         }
+    }
+
+    /// Vanilla `CommandSuggestions` `Tab` state machine, verified against
+    /// the 1.21.1 client jar (`ChatScreen.keyPressed` ->
+    /// `CommandSuggestions.keyPressed` -> `SuggestionsList.keyPressed`):
+    ///
+    /// * no list open — `Tab` only *builds* the list (`showSuggestions`);
+    ///   the input keeps its text and the first entry stays highlighted;
+    /// * list open, nothing applied — `Tab` writes the highlighted entry
+    ///   into the input (`useSuggestion`) and arms cycling;
+    /// * list applied — every further `Tab` cycles (`Shift` walks back) and
+    ///   applies the new entry.
+    ///
+    /// The old behaviour cycled on the very first press, which is what made
+    /// `/`-completion feel unlike vanilla.
+    pub fn tab_suggestions(&mut self, forward: bool) -> CommandBarAction {
+        if self.completion_menu.is_none() {
+            return if self.open_completion_menu() {
+                CommandBarAction::SuggestionsOpened
+            } else {
+                CommandBarAction::Ignored
+            };
+        }
+        if self.suggestions_applied {
+            return self.complete_key(forward);
+        }
+        match self.apply_selected_completion() {
+            Some((index, text)) => CommandBarAction::Completed { index, text },
+            None => CommandBarAction::Ignored,
+        }
+    }
+
+    /// Build the completion menu over the token at the caret without
+    /// writing anything into the buffer (vanilla `showSuggestions`).
+    /// Returns whether a menu opened.
+    pub fn open_completion_menu(&mut self) -> bool {
+        let target = self.completion_target();
+        let candidates = self.candidates_for_target(&target);
+        if candidates.is_empty() {
+            return false;
+        }
+        self.completion_menu = Some(CompletionMenu {
+            candidates,
+            start: target.start,
+            end: target.end,
+            index: 0,
+        });
+        self.suggestions_applied = false;
+        true
+    }
+
+    /// Close the open suggestion list and forget its applied state
+    /// (vanilla `CommandSuggestions.hideSuggestions`).
+    pub fn close_completion(&mut self) {
+        self.completion_menu = None;
+        self.suggestions_applied = false;
+    }
+
+    /// Whether the open menu's entry has already been written into the
+    /// buffer (vanilla `SuggestionsList.applied`).
+    pub fn suggestions_applied(&self) -> bool {
+        self.suggestions_applied
+    }
+
+    /// Vanilla `SuggestionsList.cycle(delta)`: move the highlight, wrapping
+    /// at both ends, and leave the buffer untouched — the entry is only
+    /// written on the next `Tab`. Clears the applied flag, so the following
+    /// `Tab` applies the newly highlighted entry.
+    pub fn move_completion_selection(&mut self, delta: i32) -> Option<usize> {
+        let mut menu = self.completion_menu.take()?;
+        if menu.candidates.is_empty() {
+            self.suggestions_applied = false;
+            return None;
+        }
+        let len = menu.candidates.len() as i32;
+        menu.index = (menu.index as i32 + delta).rem_euclid(len) as usize;
+        let index = menu.index;
+        self.completion_menu = Some(menu);
+        self.suggestions_applied = false;
+        Some(index)
+    }
+
+    /// Write the highlighted candidate into the buffer and return its
+    /// `(index, text)`.
+    fn apply_selected_completion(&mut self) -> Option<(usize, String)> {
+        let mut menu = self.completion_menu.take()?;
+        let candidate = menu.candidates.get(menu.index)?.clone();
+        self.apply_completion_candidate(&mut menu, &candidate);
+        self.cursor = floor_char_boundary(&self.buffer, menu.end);
+        let index = menu.index;
+        self.completion_menu = Some(menu);
+        self.suggestions_applied = true;
+        Some((index, candidate.text))
     }
 
     fn apply_completion_candidate(
@@ -993,10 +1228,13 @@ impl ZshCommandBar {
         menu.end = menu.start + candidate.text.len();
     }
 
+    /// Clear per-edit state. History browsing deliberately survives an
+    /// edit: vanilla `ChatScreen.historyPos` is only reset by `init`, so a
+    /// recalled line stays recalled while it is typed into.
     fn reset_edit_state(&mut self) {
         self.completion_menu = None;
+        self.suggestions_applied = false;
         self.reverse_search = None;
-        self.history_nav = None;
     }
 
     fn ghost_suggestion(&self) -> Option<GhostSuggestion> {
@@ -1049,13 +1287,21 @@ impl ZshCommandBar {
         })
     }
 
-    fn history_previous(&mut self) {
+    /// Vanilla `ChatScreen.moveInHistory(-1)`: walk one entry older.
+    ///
+    /// The first step off the live draft stashes it as [`history_draft`]
+    /// (vanilla saves `historyBuffer` only when `historyPos` leaves the
+    /// newest slot), the caret lands at the end of the recalled line, and
+    /// the walk stops on the oldest entry. Returns whether the line changed.
+    ///
+    /// [`history_draft`]: Self::history_draft
+    pub fn history_previous(&mut self) -> bool {
         if self.history.is_empty() {
-            return;
+            return false;
         }
         let index = match self.history_nav {
-            Some(index) if index > 0 => index - 1,
-            Some(index) => index,
+            Some(0) => return false,
+            Some(index) => index - 1,
             None => {
                 self.history_saved = self.buffer.clone();
                 self.history.len() - 1
@@ -1063,26 +1309,32 @@ impl ZshCommandBar {
         };
         self.buffer = self.history[index].clone();
         self.cursor = self.buffer.len();
+        self.selection_anchor = None;
         self.history_nav = Some(index);
         self.completion_menu = None;
+        self.suggestions_applied = false;
+        true
     }
 
-    fn history_next(&mut self) {
+    /// Vanilla `ChatScreen.moveInHistory(1)`: walk one entry newer and fall
+    /// back to the stashed draft once the walk leaves the newest entry.
+    /// Returns whether the line changed.
+    pub fn history_next(&mut self) -> bool {
         let Some(index) = self.history_nav else {
-            return;
+            return false;
         };
         if index + 1 < self.history.len() {
-            let next = index + 1;
-            self.buffer = self.history[next].clone();
-            self.cursor = self.buffer.len();
-            self.history_nav = Some(next);
+            self.buffer = self.history[index + 1].clone();
+            self.history_nav = Some(index + 1);
         } else {
-            self.buffer = self.history_saved.clone();
-            self.cursor = self.buffer.len();
+            self.buffer = std::mem::take(&mut self.history_saved);
             self.history_nav = None;
-            self.history_saved.clear();
         }
+        self.cursor = self.buffer.len();
+        self.selection_anchor = None;
         self.completion_menu = None;
+        self.suggestions_applied = false;
+        true
     }
 
     fn start_reverse_search(&mut self) {
@@ -2875,6 +3127,57 @@ fn floor_char_boundary(input: &str, mut cursor: usize) -> usize {
         cursor -= 1;
     }
     cursor
+}
+
+/// Vanilla 1.21.1 chat message cap — `StringUtil.trimChatMessage`, which in
+/// 1.21.1 is `truncateStringIfNecessary(message, 256, false)`.
+pub const CHAT_MESSAGE_MAX_CHARS: usize = 256;
+
+/// `String.trim()`: strip leading/trailing chars `<= ' '`. Deliberately not
+/// `str::trim`, which also strips `U+00A0` — Java keeps that one.
+fn java_trim(input: &str) -> &str {
+    input.trim_matches(|ch: char| ch <= ' ')
+}
+
+/// `Character.isWhitespace`: the space separators *except* the no-break
+/// family, plus the control whitespace `\t\n\u{b}\u{c}\r\u{1c}..\u{1f}`.
+fn java_is_whitespace(ch: char) -> bool {
+    match ch {
+        '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | '\u{1c}'..='\u{20}' => true,
+        '\u{a0}' | '\u{2007}' | '\u{202f}' => false,
+        _ => ch.is_whitespace(),
+    }
+}
+
+/// Vanilla `ChatScreen.normalizeChatMessage`:
+/// `StringUtil.trimChatMessage(StringUtils.normalizeSpace(message.trim()))`.
+///
+/// The pipeline is: `String.trim`, collapse each run of
+/// `Character.isWhitespace` chars into one plain space (`normalizeSpace`),
+/// then cut to [`CHAT_MESSAGE_MAX_CHARS`]. Note that in 1.21.1
+/// `trimChatMessage` is a *truncation*, not a trim — the trim already
+/// happened in step one.
+pub fn normalize_chat_message(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    for ch in java_trim(message).chars() {
+        if java_is_whitespace(ch) {
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out.chars().take(CHAT_MESSAGE_MAX_CHARS).collect()
+}
+
+/// Vanilla `StringUtil.isAllowedChatCharacter`: reject the section sign,
+/// DEL and everything below a space. Typing filters character by character
+/// (`EditBox.charTyped`) and paste/IME filters the whole string
+/// (`EditBox.insertText` -> `StringUtil.filterText`), but `sendChat`
+/// itself does not re-filter.
+pub fn is_allowed_chat_character(ch: char) -> bool {
+    ch != '\u{a7}' && ch >= ' ' && ch != '\u{7f}'
 }
 
 /// Every vanilla command name the bar completes, in `COMMAND_SPECS` order —

@@ -39,7 +39,7 @@ use megu_client::settings::{
 };
 use megu_client::spatial_audio::SpatialAudioPreset;
 use megu_client::world::{TrackedBlockEntity, TrackedEntity};
-use megu_client::zsh_command_bar::ZshCommandBar;
+use megu_client::zsh_command_bar::{ZshCommandBar, is_allowed_chat_character};
 use megu_client_mesh::ChunkUploadBudget;
 use megu_client_mesh::ber_instancing::{
     BerBellMount, BerChestKind, BerDyeColor, VanillaBerExtendedState, VanillaBerFacing,
@@ -345,9 +345,15 @@ pub fn book_hotbar_slot(menu_slot: i16) -> Option<i32> {
         .then(|| i32::from(menu_slot - 36))
 }
 
-/// An explicit sign Done action sends an update; Escape is a discard path.
-pub fn should_send_sign_update(done: bool) -> bool {
-    done
+/// Whether closing the sign editor ships `sign_update`.
+///
+/// Vanilla 1.21.1 `AbstractSignEditScreen.removed()` sends
+/// `ServerboundSignUpdatePacket` whenever the screen goes away — Done,
+/// Enter on the last line and Escape alike — so every exit path saves and
+/// there is no discard path. `done` is kept because the call sites carry
+/// the user's intent, not a gate.
+pub fn should_send_sign_update(_done: bool) -> bool {
+    true
 }
 
 /// Whether the title UI should reveal the active panorama behind its overlay.
@@ -6439,9 +6445,17 @@ impl GpuApp {
             return Vec::new();
         }
         if let Some(bar) = &mut self.chat_bar {
+            // Vanilla `EditBox.insertText` runs the whole string through
+            // `StringUtil.filterText`, so a paste or IME commit drops the
+            // section sign and every control char before they reach the
+            // buffer.
             let room = CHAT_FIELD_MAX_CHARS.saturating_sub(bar.text().chars().count());
             let mut fed = false;
-            for ch in text.chars().filter(|c| !c.is_control()).take(room) {
+            for ch in text
+                .chars()
+                .filter(|c| is_allowed_chat_character(*c))
+                .take(room)
+            {
                 bar.push_char(ch);
                 fed = true;
             }
@@ -6552,12 +6566,13 @@ impl GpuApp {
 
     /// `Ctrl`/`Cmd`+`C`: copy the active text surface's contents to the
     /// OS clipboard (or the in-app fallback) and report which store
-    /// took them.
+    /// took them. Vanilla `EditBox` copies the selected range; with a
+    /// collapsed caret the chat bar keeps Megu's copy-the-draft behaviour.
     fn clipboard_copy(&mut self) {
         let text = if let Some(editor) = &self.ui.sign_editor {
             editor.lines()[editor.active_line()].clone()
         } else if let Some(bar) = &self.chat_bar {
-            bar.text().to_owned()
+            bar.selected_text().unwrap_or_else(|| bar.text()).to_owned()
         } else {
             match self.active_field_text() {
                 Some(text) => text.to_owned(),
@@ -6571,6 +6586,44 @@ impl GpuApp {
             ClipboardOutcome::System => self.status_line("Copied to clipboard"),
             ClipboardOutcome::Fallback => self.status_line("Copied (in-app buffer)"),
         }
+    }
+
+    /// Enter path of the chat bar — vanilla `ChatScreen.handleChatInput`:
+    /// [`ZshCommandBar::submit`] normalizes the draft, clears the bar and
+    /// records a non-empty line in recent chat, then the text goes out.
+    /// Returns whether a message reached the server.
+    fn submit_chat_bar(&mut self) -> bool {
+        let Some(bar) = &mut self.chat_bar else {
+            return false;
+        };
+        let Some(message) = bar.submit() else {
+            return false;
+        };
+        if let Some(live) = &mut self.live {
+            live.send_chat(&message);
+        }
+        true
+    }
+
+    /// `Ctrl`/`Cmd`+`X` on the chat bar: vanilla `EditBox` cut copies the
+    /// selected range and deletes it, so a collapsed caret cuts nothing —
+    /// `Ctrl`+`A` first is what turns the pair into "cut the whole line".
+    fn clipboard_cut(&mut self) {
+        let Some(text) = self
+            .chat_bar
+            .as_ref()
+            .and_then(|bar| bar.selected_text().map(str::to_owned))
+        else {
+            return;
+        };
+        match self.clipboard.set_text(&text) {
+            ClipboardOutcome::System => self.status_line("Cut to clipboard"),
+            ClipboardOutcome::Fallback => self.status_line("Cut (in-app buffer)"),
+        }
+        if let Some(bar) = &mut self.chat_bar {
+            bar.delete_selection();
+        }
+        self.refresh_chat_suggestions();
     }
 
     /// Contents of whichever single-line UI field owns typing.
@@ -9519,9 +9572,13 @@ impl GpuApp {
         }
     }
 
-    /// Route a key event into the open chat bar: text from `event.text`,
-    /// editing keys, Tab cycles badge completions, Enter sends through
-    /// `send_chat`, Escape closes and re-grabs the pointer.
+    /// Route a key event into the open chat bar.
+    ///
+    /// Mirrors vanilla 1.21.1 `ChatScreen.keyPressed`: the suggestion list
+    /// answers first (arrows move its highlight, `Tab` opens/applies/cycles,
+    /// `Escape` only closes the list), then the editing keys, then
+    /// `Enter` (normalize + send), `Escape` (close without sending) and
+    /// `Up`/`Down` (history recall with draft preservation).
     fn chat_bar_key(&mut self, event: &winit::event::KeyEvent, event_loop: &ActiveEventLoop) {
         // Shift presses/releases must track even through the early
         // release-return so Shift+Tab cycles completions backwards.
@@ -9535,10 +9592,12 @@ impl GpuApp {
         if event.state != ElementState::Pressed {
             return;
         }
-        // Clipboard chords reach the chat bar before the per-key match:
-        // `Ctrl`/`Cmd`+`V` pastes sanitized single-line text, `+C` copies
-        // the draft — and neither leaks a control char into the buffer.
-        if self.clipboard_modifier_held() {
+        let control = self.clipboard_modifier_held();
+        // Clipboard/editing chords reach the chat bar before the per-key
+        // match: `Ctrl`/`Cmd`+`V` pastes sanitized single-line text, `+C`
+        // copies the draft, `+X` cuts it, `+A` selects the whole line — and
+        // none of them leaks a control char into the buffer.
+        if control {
             match event.physical_key {
                 PhysicalKey::Code(KeyCode::KeyV) => {
                     for action in self.clipboard_paste_actions() {
@@ -9550,33 +9609,53 @@ impl GpuApp {
                     self.clipboard_copy();
                     return;
                 }
+                PhysicalKey::Code(KeyCode::KeyX) => {
+                    self.clipboard_cut();
+                    return;
+                }
+                PhysicalKey::Code(KeyCode::KeyA) => {
+                    if let Some(bar) = &mut self.chat_bar {
+                        bar.select_all();
+                    }
+                    return;
+                }
                 _ => {}
             }
         }
         let mut close = false;
         match event.physical_key {
-            PhysicalKey::Code(KeyCode::Escape) => close = true,
-            PhysicalKey::Code(KeyCode::Enter) | PhysicalKey::Code(KeyCode::NumpadEnter) => {
-                if let Some(bar) = &mut self.chat_bar {
-                    let text = bar.text().to_string();
-                    if !text.is_empty() {
-                        bar.push_history_entry(&text);
-                        if let Some(live) = &mut self.live {
-                            live.send_chat(&text);
-                        }
+            PhysicalKey::Code(KeyCode::Escape) => {
+                // Vanilla closes the suggestion list first and keeps the
+                // screen (and the typed line) alive.
+                match self.chat_bar.as_mut() {
+                    Some(bar) if bar.completion_menu_active() => {
+                        bar.close_completion();
+                        self.refresh_chat_suggestions();
                     }
+                    _ => close = true,
                 }
+            }
+            PhysicalKey::Code(KeyCode::Enter) | PhysicalKey::Code(KeyCode::NumpadEnter) => {
+                self.submit_chat_bar();
                 close = true;
             }
             PhysicalKey::Code(KeyCode::Backspace) => {
                 if let Some(bar) = &mut self.chat_bar {
-                    bar.delete_backward();
+                    if control {
+                        bar.delete_word_backward();
+                    } else {
+                        bar.delete_backward();
+                    }
                 }
                 self.refresh_chat_suggestions();
             }
             PhysicalKey::Code(KeyCode::Delete) => {
                 if let Some(bar) = &mut self.chat_bar {
-                    bar.delete_forward();
+                    if control {
+                        bar.delete_word_forward();
+                    } else {
+                        bar.delete_forward();
+                    }
                 }
                 self.refresh_chat_suggestions();
             }
@@ -9584,27 +9663,73 @@ impl GpuApp {
                 if let Some(bar) = &mut self.chat_bar {
                     // Slash-commands ask the server first
                     // (`command_suggestion` C2S) — the reply lands as
-                    // `command_suggestions` and replaces the menu when
-                    // its transaction id matches the pending request.
-                    // Local completion still answers immediately so Tab
-                    // never stalls on latency.
-                    if bar.text().starts_with('/') {
+                    // `command_suggestions` and replaces the menu when its
+                    // transaction id matches the pending request. Local
+                    // completion still answers immediately so Tab never
+                    // stalls on latency.
+                    let applying_selected =
+                        bar.completion_menu_active() && !bar.suggestions_applied();
+                    if bar.text().starts_with('/') && !applying_selected {
                         if let Some(live) = &mut self.live {
                             self.pending_suggestion_tx =
                                 live.request_command_suggestion(bar.text());
                         }
                     }
-                    bar.cycle_completion(!self.chat_shift_held);
+                    bar.tab_suggestions(!self.chat_shift_held);
                 }
             }
             PhysicalKey::Code(KeyCode::ArrowLeft) => {
                 if let Some(bar) = &mut self.chat_bar {
-                    bar.move_cursor_left();
+                    if control {
+                        bar.move_cursor_word_left();
+                    } else {
+                        bar.move_cursor_left();
+                    }
                 }
             }
             PhysicalKey::Code(KeyCode::ArrowRight) => {
                 if let Some(bar) = &mut self.chat_bar {
-                    bar.move_cursor_right();
+                    if control {
+                        bar.move_cursor_word_right();
+                    } else {
+                        bar.move_cursor_right();
+                    }
+                }
+            }
+            PhysicalKey::Code(KeyCode::ArrowUp) => {
+                match self.chat_bar.as_mut() {
+                    // Vanilla: an open list takes Up/Down for its own
+                    // highlight and only writes the entry on Tab.
+                    Some(bar) if bar.completion_menu_active() => {
+                        bar.move_completion_selection(-1);
+                    }
+                    Some(bar) => {
+                        bar.history_previous();
+                        self.refresh_chat_suggestions();
+                    }
+                    None => {}
+                }
+            }
+            PhysicalKey::Code(KeyCode::ArrowDown) => {
+                match self.chat_bar.as_mut() {
+                    Some(bar) if bar.completion_menu_active() => {
+                        bar.move_completion_selection(1);
+                    }
+                    Some(bar) => {
+                        bar.history_next();
+                        self.refresh_chat_suggestions();
+                    }
+                    None => {}
+                }
+            }
+            PhysicalKey::Code(KeyCode::Home) => {
+                if let Some(bar) = &mut self.chat_bar {
+                    bar.move_cursor_home();
+                }
+            }
+            PhysicalKey::Code(KeyCode::End) => {
+                if let Some(bar) = &mut self.chat_bar {
+                    bar.move_cursor_end();
                 }
             }
             _ => {
@@ -9706,10 +9831,10 @@ impl GpuApp {
 
     /// Route a key event into the open sign editor: arrows/editing keys
     /// drive [`SignEditorState`], Enter advances a line (closing on the
-    /// last, like vanilla's sign screen), Escape closes, the
-    /// `Ctrl`/`Cmd` clipboard chords paste/copy, and all other text
-    /// feeds [`Self::committed_text_actions`] (Japanese text also
-    /// arrives via `WindowEvent::Ime::Commit`).
+    /// last, like vanilla's sign screen), Escape closes and saves exactly
+    /// like Done, the `Ctrl`/`Cmd` clipboard chords paste/copy, and all
+    /// other text feeds [`Self::committed_text_actions`] (Japanese text
+    /// also arrives via `WindowEvent::Ime::Commit`).
     fn sign_editor_key(&mut self, event: &winit::event::KeyEvent, event_loop: &ActiveEventLoop) {
         if event.state != ElementState::Pressed {
             return;
@@ -17002,6 +17127,41 @@ mod tests {
         );
     }
 
+    /// `Ctrl`+`A` then `Ctrl`+`X`: vanilla `EditBox` cuts the selected range
+    /// and empties the line, and `Ctrl`+`C` with a selection copies just
+    /// that range. A collapsed caret cuts nothing.
+    #[test]
+    fn select_all_then_cut_copies_and_empties_the_chat_line() {
+        let mut app = GpuApp::new(GpuCliConfig::default());
+        app.clipboard = SystemClipboard::in_memory();
+        let mut bar = ZshCommandBar::new();
+        bar.set_text("/say hi");
+        bar.select_all();
+        app.chat_bar = Some(bar);
+
+        app.clipboard_copy();
+        assert_eq!(
+            app.clipboard.get_text().as_deref(),
+            Some("/say hi"),
+            "copy with a selection must take the selected range"
+        );
+
+        app.clipboard_cut();
+        assert_eq!(app.clipboard.get_text().as_deref(), Some("/say hi"));
+        assert_eq!(app.chat_bar.as_ref().map(|bar| bar.text()), Some(""));
+
+        // No selection: vanilla cut is a no-op, so the draft survives.
+        let mut bar = ZshCommandBar::new();
+        bar.set_text("half typed");
+        app.chat_bar = Some(bar);
+        app.clipboard_cut();
+        assert_eq!(
+            app.chat_bar.as_ref().map(|bar| bar.text()),
+            Some("half typed"),
+            "cut must not destroy a draft the user never selected"
+        );
+    }
+
     /// `Ime::Commit` text routes into the active text surface exactly
     /// like typed characters: a focused UI field takes the full UTF-8
     /// string (the world-name field accepts CJK), the chat bar takes it
@@ -17360,6 +17520,57 @@ mod tests {
         }
         app.sync_sign_editor();
         assert_eq!(app.ui.sign_editor.as_ref().unwrap().pos, (4, 5, 6));
+    }
+
+    /// Enter runs the chat draft through vanilla `normalizeChatMessage`
+    /// (trim + `normalizeSpace` + the 256-char cap) before it reaches the
+    /// wire, keeps the normalized line for Up recall, and never sends a
+    /// line that normalizes to nothing.
+    #[test]
+    fn enter_sends_normalized_chat_and_drops_whitespace_only_lines() {
+        use crate::live_session::WorkerCommand;
+        let mut app = GpuApp::new(GpuCliConfig::default());
+        let (_tx, incoming) = std::sync::mpsc::sync_channel(8);
+        let (outgoing, rx) = std::sync::mpsc::sync_channel(8);
+        let mut live = LiveSession::with_channels(incoming, outgoing);
+        live.status = SessionStatus::Playing;
+        app.attach_live(live);
+        app.ui.screen = Screen::InGameHud;
+
+        let mut bar = ZshCommandBar::new();
+        bar.set_text("   /give   @p \t stone  ");
+        app.chat_bar = Some(bar);
+        assert!(app.submit_chat_bar());
+        match rx.try_recv() {
+            Ok(WorkerCommand::Chat(message)) => assert_eq!(message, "/give @p stone"),
+            Ok(_) => panic!("expected a chat command, got a different worker command"),
+            Err(err) => panic!("expected a chat command, got {err:?}"),
+        }
+        assert_eq!(
+            app.chat_bar.as_ref().unwrap().history().last(),
+            Some("/give @p stone"),
+            "recent chat keeps the normalized line, like addRecentChat"
+        );
+
+        // Whitespace-only input normalizes to nothing: no packet, no
+        // history entry.
+        let mut bar = ZshCommandBar::new();
+        bar.set_text("   \t  ");
+        app.chat_bar = Some(bar);
+        assert!(!app.submit_chat_bar());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(app.chat_bar.as_ref().unwrap().history_len(), 0);
+    }
+
+    /// Vanilla `EditBox.insertText` runs pastes and IME commits through
+    /// `StringUtil.filterText`, so a section sign, a tab or DEL never
+    /// reaches the chat buffer.
+    #[test]
+    fn chat_input_filters_section_signs_and_control_chars() {
+        let mut app = GpuApp::new(GpuCliConfig::default());
+        app.chat_bar = Some(ZshCommandBar::new());
+        app.dispatch_committed_text("\u{a7}cRED\ttext\u{7f}");
+        assert_eq!(app.chat_bar.as_ref().map(|bar| bar.text()), Some("cREDtext"));
     }
 
     /// IME-committed Japanese text lands in the active sign line, then

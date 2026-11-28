@@ -54,9 +54,11 @@ fn sign_editor_initial_lines_read_front_and_back_text() {
     );
 }
 
+/// Vanilla `AbstractSignEditScreen.removed()` ships `sign_update` on every
+/// exit path, so Escape saves exactly like Done — there is no discard path.
 #[test]
-fn sign_escape_discards_without_sending_unchanged_lines() {
-    assert!(!should_send_sign_update(false));
+fn sign_escape_saves_like_every_other_exit_path() {
+    assert!(should_send_sign_update(false));
     assert!(should_send_sign_update(true));
 }
 

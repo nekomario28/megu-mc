@@ -3,8 +3,9 @@
 //! reverse search, completion cycling, syntax highlighting, and badges.
 
 use megu_client::zsh_command_bar::{
-    BadgeKind, BadgeSide, CommandBarAction, CommandKey, CompletionCandidate, HighlightColor,
-    HighlightKind, ZshCommandBar, GLYPH_PIXELS,
+    is_allowed_chat_character, normalize_chat_message, BadgeKind, BadgeSide, CommandBarAction,
+    CommandKey, CompletionCandidate, HighlightColor, HighlightKind, ZshCommandBar,
+    CHAT_MESSAGE_MAX_CHARS, GLYPH_PIXELS,
 };
 
 fn candidate_for(bar: &ZshCommandBar, text: &str) -> CompletionCandidate {
@@ -95,17 +96,31 @@ fn reverse_incremental_search_finds_history() {
 }
 
 #[test]
-fn tab_and_shift_tab_cycle_completion_candidates() {
+fn tab_opens_then_applies_then_cycles_completions() {
     let mut bar = ZshCommandBar::new();
     bar.set_text("/summon ");
 
-    let first = bar.handle_key(CommandKey::Tab);
+    // Vanilla `CommandSuggestions`: the first Tab only builds the list.
+    let opened = bar.handle_key(CommandKey::Tab);
+    assert_eq!(
+        opened,
+        CommandBarAction::SuggestionsOpened,
+        "first Tab must open the list, not apply an entry"
+    );
+    assert_eq!(bar.text(), "/summon ");
+    assert!(bar.completion_menu_active());
+    assert!(!bar.suggestions_applied());
+
+    // The second Tab writes the highlighted entry into the input.
+    let applied = bar.handle_key(CommandKey::Tab);
     assert!(
-        matches!(first, CommandBarAction::Completed { index: 0, .. }),
-        "unexpected first completion action: {first:?}"
+        matches!(applied, CommandBarAction::Completed { index: 0, .. }),
+        "unexpected apply action: {applied:?}"
     );
     assert_eq!(bar.text(), "/summon allay");
+    assert!(bar.suggestions_applied());
 
+    // Every press after that cycles.
     let second = bar.handle_key(CommandKey::Tab);
     assert!(
         matches!(second, CommandBarAction::Completed { index: 1, .. }),
@@ -119,6 +134,75 @@ fn tab_and_shift_tab_cycle_completion_candidates() {
         "unexpected reverse completion action: {back:?}"
     );
     assert_eq!(bar.text(), "/summon allay");
+}
+
+#[test]
+fn arrows_move_the_suggestion_highlight_before_tab_applies_it() {
+    let mut bar = ZshCommandBar::new();
+    bar.set_text("/summon ");
+    assert_eq!(
+        bar.handle_key(CommandKey::Tab),
+        CommandBarAction::SuggestionsOpened
+    );
+
+    // Vanilla: Up/Down walk the list and leave the input alone.
+    assert_eq!(bar.handle_key(CommandKey::Down), CommandBarAction::Changed);
+    assert_eq!(bar.text(), "/summon ");
+    assert!(!bar.suggestions_applied());
+
+    // The next Tab applies whichever entry the arrows highlighted.
+    let applied = bar.handle_key(CommandKey::Tab);
+    assert!(
+        matches!(applied, CommandBarAction::Completed { index: 1, .. }),
+        "unexpected apply action after Down: {applied:?}"
+    );
+    assert_eq!(bar.text(), "/summon armadillo");
+
+    // Up wraps back to the head of the list.
+    bar.set_text("/summon ");
+    bar.handle_key(CommandKey::Tab);
+    bar.handle_key(CommandKey::Down);
+    bar.handle_key(CommandKey::Up);
+    let wrapped = bar.handle_key(CommandKey::Tab);
+    assert!(
+        matches!(wrapped, CommandBarAction::Completed { index: 0, .. }),
+        "unexpected wrap action: {wrapped:?}"
+    );
+    assert_eq!(bar.text(), "/summon allay");
+}
+
+#[test]
+fn escape_closes_the_suggestion_list_and_keeps_the_line() {
+    let mut bar = ZshCommandBar::new();
+    bar.set_text("/summon ");
+    bar.handle_key(CommandKey::Tab);
+    assert!(bar.completion_menu_active());
+
+    assert_eq!(
+        bar.handle_key(CommandKey::Escape),
+        CommandBarAction::Changed
+    );
+    assert!(!bar.completion_menu_active());
+    assert_eq!(bar.text(), "/summon ", "closing the list keeps the draft");
+}
+
+#[test]
+fn server_suggestions_fill_the_list_without_rewriting_the_input() {
+    let mut bar = ZshCommandBar::new();
+    bar.set_text("/g");
+    assert!(bar.apply_server_suggestions(1, 1, &["give".to_owned(), "gamemode".to_owned()]));
+
+    // Vanilla splits the reply (fills `Suggestions`) from the Tab write.
+    assert_eq!(bar.text(), "/g");
+    assert!(!bar.suggestions_applied());
+    assert_eq!(bar.completion_menu_list().map(|(_, index)| index), Some(0));
+
+    let applied = bar.handle_key(CommandKey::Tab);
+    assert!(
+        matches!(applied, CommandBarAction::Completed { index: 0, .. }),
+        "unexpected apply action: {applied:?}"
+    );
+    assert_eq!(bar.text(), "/give");
 }
 
 #[test]
@@ -233,4 +317,186 @@ fn setblock_and_fill_emit_block_swatch_badges() {
         BadgeKind::BlockSwatch,
         "block/farmersdelight:tomato",
     );
+}
+
+#[test]
+fn history_recall_walks_the_log_and_restores_the_draft() {
+    let mut bar = ZshCommandBar::new();
+    for line in ["/tp @a 0 0 0", "/give @p diamond", "say hi"] {
+        bar.push_history_entry(line);
+    }
+    bar.set_text("half typed dr");
+
+    // Up leaves the live draft on the newest entry and stashes the draft.
+    assert!(bar.history_previous());
+    assert_eq!(bar.text(), "say hi");
+    assert_eq!(bar.cursor(), "say hi".len());
+    assert_eq!(bar.history_draft(), "half typed dr");
+    assert_eq!(bar.history_position(), Some(2));
+
+    assert!(bar.history_previous());
+    assert_eq!(bar.text(), "/give @p diamond");
+    assert!(bar.history_previous());
+    assert_eq!(bar.text(), "/tp @a 0 0 0");
+
+    // The oldest entry stops the walk, exactly like `Mth.clamp`.
+    assert!(!bar.history_previous());
+    assert_eq!(bar.text(), "/tp @a 0 0 0");
+
+    assert!(bar.history_next());
+    assert_eq!(bar.text(), "/give @p diamond");
+    assert!(bar.history_next());
+    assert_eq!(bar.text(), "say hi");
+
+    // Down past the newest entry puts the stashed draft back.
+    assert!(bar.history_next());
+    assert_eq!(bar.text(), "half typed dr");
+    assert_eq!(bar.history_position(), None);
+    assert_eq!(bar.history_draft(), "");
+    assert!(!bar.history_next(), "Down on the draft is a no-op");
+}
+
+#[test]
+fn up_and_down_keys_route_to_history_when_no_list_is_open() {
+    let mut bar = ZshCommandBar::new();
+    bar.push_history_entry("say hi");
+    bar.set_text("draft");
+
+    assert_eq!(bar.handle_key(CommandKey::Up), CommandBarAction::Changed);
+    assert_eq!(bar.text(), "say hi");
+    assert_eq!(bar.handle_key(CommandKey::Down), CommandBarAction::Changed);
+    assert_eq!(bar.text(), "draft");
+}
+
+#[test]
+fn editing_a_recalled_line_keeps_the_history_position() {
+    let mut bar = ZshCommandBar::new();
+    bar.push_history_entry("first");
+    bar.push_history_entry("second");
+    bar.set_text("draft");
+
+    bar.handle_key(CommandKey::Up);
+    assert_eq!(bar.text(), "second");
+    assert_eq!(bar.history_position(), Some(1));
+
+    // Vanilla only resets `historyPos` in `init`, so typing into a recalled
+    // line keeps the walk where it was.
+    bar.push_char('!');
+    assert_eq!(bar.text(), "second!");
+    assert_eq!(
+        bar.history_position(),
+        Some(1),
+        "typing must not forget which entry is being edited"
+    );
+
+    bar.handle_key(CommandKey::Down);
+    assert_eq!(bar.text(), "draft");
+}
+
+#[test]
+fn outgoing_chat_normalizes_like_vanilla_chat_screen() {
+    // trim -> normalizeSpace -> 256-char truncation.
+    assert_eq!(
+        normalize_chat_message("   /give   @p \t stone  "),
+        "/give @p stone"
+    );
+    assert_eq!(normalize_chat_message("\n\r hello \u{c} "), "hello");
+    assert_eq!(normalize_chat_message("a\u{b}b"), "a b");
+    assert_eq!(normalize_chat_message("   \t\n  "), "");
+
+    // Java's `Character.isWhitespace` excludes the no-break family and
+    // `String.trim` only strips chars <= ' ', so a NBSP survives verbatim.
+    assert_eq!(normalize_chat_message("\u{a0}"), "\u{a0}");
+    assert_eq!(normalize_chat_message("a\u{a0}b"), "a\u{a0}b");
+
+    let long = "x".repeat(CHAT_MESSAGE_MAX_CHARS + 40);
+    assert_eq!(
+        normalize_chat_message(&long).chars().count(),
+        CHAT_MESSAGE_MAX_CHARS
+    );
+}
+
+#[test]
+fn chat_character_filter_matches_vanilla() {
+    assert!(is_allowed_chat_character('a'));
+    assert!(is_allowed_chat_character(' '));
+    assert!(is_allowed_chat_character('あ'));
+    assert!(!is_allowed_chat_character('\u{a7}'));
+    assert!(!is_allowed_chat_character('\t'));
+    assert!(!is_allowed_chat_character('\n'));
+    assert!(!is_allowed_chat_character('\u{7f}'));
+}
+
+#[test]
+fn ctrl_word_motion_and_deletion_follow_vanilla_editbox() {
+    let mut bar = ZshCommandBar::new();
+    bar.set_text("/give @p diamond_sword");
+    let end = bar.text().len();
+
+    bar.handle_key(CommandKey::WordLeft);
+    assert_eq!(bar.cursor(), end - "diamond_sword".len());
+    bar.handle_key(CommandKey::WordLeft);
+    assert_eq!(bar.cursor(), "/give ".len());
+    // There is no space in front of `/give`, so the walk crosses the
+    // leading slash exactly like vanilla's `charAt(pos - 1) != ' '` loop.
+    bar.handle_key(CommandKey::WordLeft);
+    assert_eq!(bar.cursor(), 0);
+    bar.handle_key(CommandKey::WordRight);
+    assert_eq!(bar.cursor(), "/give ".len());
+
+    // Ctrl+Backspace deletes the word left of the caret.
+    bar.move_cursor_end();
+    bar.handle_key(CommandKey::DeleteWordBackward);
+    assert_eq!(bar.text(), "/give @p ");
+    bar.handle_key(CommandKey::DeleteWordBackward);
+    assert_eq!(bar.text(), "/give ");
+
+    // Ctrl+Delete deletes the word (and its trailing spaces) to the right.
+    let mut bar = ZshCommandBar::new();
+    bar.set_text("/give @p diamond");
+    bar.set_cursor("/give ".len());
+    bar.handle_key(CommandKey::DeleteWordForward);
+    assert_eq!(bar.text(), "/give diamond");
+    assert_eq!(bar.cursor(), "/give ".len());
+}
+
+#[test]
+fn ctrl_a_selects_the_whole_line_and_the_next_key_replaces_it() {
+    let mut bar = ZshCommandBar::new();
+    bar.set_text("/give @p stone");
+    assert_eq!(
+        bar.handle_key(CommandKey::SelectAll),
+        CommandBarAction::Changed
+    );
+    assert_eq!(bar.selected_text(), Some("/give @p stone"));
+    assert_eq!(bar.cursor(), "/give @p stone".len());
+
+    bar.push_char('x');
+    assert_eq!(bar.text(), "x");
+    assert_eq!(bar.selected_text(), None);
+
+    // A selection is deleted before the caret-relative edit, so Backspace
+    // removes the whole range rather than one character.
+    bar.set_text("abc def");
+    bar.select_all();
+    bar.handle_key(CommandKey::Backspace);
+    assert_eq!(bar.text(), "");
+
+    // A plain caret move collapses the selection.
+    bar.set_text("abc");
+    bar.select_all();
+    bar.handle_key(CommandKey::Home);
+    assert_eq!(bar.selected_text(), None);
+    assert_eq!(bar.cursor(), 0);
+}
+
+#[test]
+fn home_and_end_move_the_caret_without_touching_the_line() {
+    let mut bar = ZshCommandBar::new();
+    bar.set_text("abc def");
+    bar.handle_key(CommandKey::Home);
+    assert_eq!(bar.cursor(), 0);
+    bar.handle_key(CommandKey::End);
+    assert_eq!(bar.cursor(), bar.text().len());
+    assert_eq!(bar.text(), "abc def");
 }
