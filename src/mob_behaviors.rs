@@ -1520,6 +1520,169 @@ impl PetBehavior {
     }
 }
 
+// ---------- Vanilla `TamableAnimal` owner teleport: wolf, cat, parrot ----------
+//
+// 1.21.1 `TamableAnimal` never paths a pet that fell too far behind. Both
+// owner-following goals (`FollowOwnerGoal.tick`, `TamableAnimalPanicGoal.tick`)
+// teleport instead: they gate on `unableToMoveToOwner` (ordered to sit, riding,
+// leashed, spectator owner) and `shouldTryTeleportToOwner`
+// (`distanceToSqr(owner) >= 144.0`), then draw up to ten candidates around
+// `owner.blockPosition()` in a box of `|dx|,|dz| <= 3` and `|dy| <= 1` that
+// skips the inner `|dx| < 2 && |dz| < 2` ring. A candidate is accepted when its
+// static path type is `WALKABLE`, its floor is not leaves (a pet that can fly to
+// its owner may land on them) and the pet's box, moved onto the candidate,
+// collides with nothing; `moveTo` then centres the box on the column.
+
+/// `TamableAnimal.TELEPORT_WHEN_DISTANCE_IS_SQ`: twelve blocks out, squared.
+const PET_TELEPORT_DISTANCE_SQ: f64 = 144.0;
+/// `teleportToAroundBlockPos` draws at most ten candidate columns.
+const PET_TELEPORT_ATTEMPTS: u32 = 10;
+/// `MAX_HORIZONTAL_DISTANCE_FROM_TARGET_AFTER_TELEPORTING`.
+const PET_TELEPORT_HORIZONTAL_MAX: i32 = 3;
+/// `MIN_HORIZONTAL_DISTANCE_FROM_TARGET_AFTER_TELEPORTING`: only the inner
+/// `|dx| < 2 && |dz| < 2` ring is skipped, so every candidate keeps a
+/// horizontal offset of two or three blocks on at least one axis.
+const PET_TELEPORT_HORIZONTAL_MIN: i32 = 2;
+/// `MAX_VERTICAL_DISTANCE_FROM_TARGET_AFTER_TELEPORTING`.
+const PET_TELEPORT_VERTICAL_MAX: i32 = 1;
+
+/// The `TamableAnimal.unableToMoveToOwner` facts a `PetBehavior` does not keep:
+/// whether the pet carries a rider, whether `Mob.mayBeLeashed` holds, and
+/// whether its owner is a spectator.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PetOwnerAccess {
+    pub passenger: bool,
+    pub leashed: bool,
+    pub owner_spectator: bool,
+}
+
+/// `RandomSource.nextIntBetweenInclusive(-max, max)`: one draw over
+/// `2 * max + 1` values, centred on zero.
+fn pet_teleport_offset(draw: &mut impl FnMut(u32) -> u32, max: i32) -> i32 {
+    draw((2 * max + 1) as u32) as i32 - max
+}
+
+/// `Entity.blockPosition()`: `Mth.floor` of the position on every axis.
+fn pet_teleport_block_pos(position: [f64; 3]) -> [i32; 3] {
+    position.map(|coordinate| coordinate.floor() as i32)
+}
+
+/// `TamableAnimal.canTeleportTo`: the candidate's static path type must be
+/// `WALKABLE`; a walking pet refuses a leaf floor (`LeavesBlock`) while a flying
+/// one never reads it; and the pet's box moved by `candidate - pet_block` must
+/// be collision free. `path_type` is `WalkNodeEvaluator.getPathTypeStatic`, and
+/// `collision_free` receives the `BlockPos` delta the pet's box moves by
+/// (`Level.noCollision`).
+fn pet_teleport_is_safe(
+    candidate: [i32; 3],
+    pet_block: [i32; 3],
+    can_fly_to_owner: bool,
+    path_type: &mut impl FnMut([i32; 3]) -> BlockPathType,
+    collision_free: &mut impl FnMut([i32; 3]) -> bool,
+) -> bool {
+    if path_type(candidate) != BlockPathType::Walkable {
+        return false;
+    }
+    if !can_fly_to_owner
+        && path_type([candidate[0], candidate[1].saturating_sub(1), candidate[2]])
+            == BlockPathType::Leaves
+    {
+        return false;
+    }
+    collision_free(std::array::from_fn(|axis| {
+        candidate[axis].saturating_sub(pet_block[axis])
+    }))
+}
+
+/// `TamableAnimal.teleportToAroundBlockPos` plus `maybeTeleportTo`: the feet
+/// position the pet lands on (`x + 0.5`, `y`, `z + 0.5`), or `None` when all ten
+/// candidates are refused. Draw order is bytecode order — both horizontals for
+/// every attempt, the vertical only after the inner-ring test — so a skipped
+/// ring candidate consumes two draws and a tested one three.
+fn pet_teleport_to_owner(
+    owner_block: [i32; 3],
+    pet_block: [i32; 3],
+    can_fly_to_owner: bool,
+    mut path_type: impl FnMut([i32; 3]) -> BlockPathType,
+    mut collision_free: impl FnMut([i32; 3]) -> bool,
+    draw: &mut impl FnMut(u32) -> u32,
+) -> Option<[f64; 3]> {
+    for _ in 0..PET_TELEPORT_ATTEMPTS {
+        let dx = pet_teleport_offset(draw, PET_TELEPORT_HORIZONTAL_MAX);
+        let dz = pet_teleport_offset(draw, PET_TELEPORT_HORIZONTAL_MAX);
+        if dx.abs() < PET_TELEPORT_HORIZONTAL_MIN && dz.abs() < PET_TELEPORT_HORIZONTAL_MIN {
+            continue;
+        }
+        let dy = pet_teleport_offset(draw, PET_TELEPORT_VERTICAL_MAX);
+        let candidate = [
+            owner_block[0].saturating_add(dx),
+            owner_block[1].saturating_add(dy),
+            owner_block[2].saturating_add(dz),
+        ];
+        if pet_teleport_is_safe(
+            candidate,
+            pet_block,
+            can_fly_to_owner,
+            &mut path_type,
+            &mut collision_free,
+        ) {
+            return Some([
+                f64::from(candidate[0]) + 0.5,
+                f64::from(candidate[1]),
+                f64::from(candidate[2]) + 0.5,
+            ]);
+        }
+    }
+    None
+}
+
+impl PetBehavior {
+    /// `TamableAnimal.canFlyToOwner`: the parrot flies to its owner
+    /// (`Parrot.canFlyToOwner`), so leaves are a legal landing for it; wolf and
+    /// cat walk there and refuse them.
+    fn can_fly_to_owner(&self) -> bool {
+        self.kind == PetKind::Parrot
+    }
+
+    /// `TamableAnimal.unableToMoveToOwner`: an ordered-to-sit pet, a passenger,
+    /// a leashed pet and the pet of a spectator never reach their owner, so
+    /// neither following goal teleports them.
+    fn unable_to_move_to_owner(&self, access: PetOwnerAccess) -> bool {
+        self.sitting || access.passenger || access.leashed || access.owner_spectator
+    }
+
+    /// `TamableAnimal.shouldTryTeleportToOwner`: tamed, and `distanceToSqr` of
+    /// the owner is at least 144 — exactly twelve blocks out already teleports.
+    pub(crate) fn should_teleport_to_owner(&self, distance_sq: f64) -> bool {
+        self.owner.is_some() && distance_sq >= PET_TELEPORT_DISTANCE_SQ
+    }
+
+    /// `TamableAnimal.tryToTeleportToOwner`: the ten-candidate search behind
+    /// `unableToMoveToOwner`. The result is the feet position to teleport to
+    /// (`MobBehaviorEffect::Teleport`), or `None` when the pet stays put.
+    pub(crate) fn try_teleport_to_owner(
+        &self,
+        owner_pos: [f64; 3],
+        pet_pos: [f64; 3],
+        access: PetOwnerAccess,
+        path_type: impl FnMut([i32; 3]) -> BlockPathType,
+        collision_free: impl FnMut([i32; 3]) -> bool,
+        draw: &mut impl FnMut(u32) -> u32,
+    ) -> Option<[f64; 3]> {
+        if self.owner.is_none() || self.unable_to_move_to_owner(access) {
+            return None;
+        }
+        pet_teleport_to_owner(
+            pet_teleport_block_pos(owner_pos),
+            pet_teleport_block_pos(pet_pos),
+            self.can_fly_to_owner(),
+            path_type,
+            collision_free,
+            draw,
+        )
+    }
+}
+
 #[derive(Debug, PartialEq)]
 enum WitherEvent {
     SpawnExplosion { power: f32 },
@@ -1820,6 +1983,18 @@ enum MobBehaviorWorldTick<'a> {
         active_effects: &'a [WitchPotion],
         target_effects: &'a [WitchPotion],
         throw_ready: bool,
+    },
+    /// Owner-relative pet tick: the owner's exact position, the
+    /// `unableToMoveToOwner` facts the pet record does not keep, and the two
+    /// world queries `TamableAnimal.canTeleportTo` runs. `live_mob_behavior_step`
+    /// still answers `Basic` for pets, so this snapshot is supplied from outside
+    /// this file.
+    #[allow(dead_code)]
+    Pet {
+        owner_pos: [f64; 3],
+        access: PetOwnerAccess,
+        path_type: &'a mut dyn FnMut([i32; 3]) -> BlockPathType,
+        collision_free: &'a mut dyn FnMut([i32; 3]) -> bool,
     },
     WitherShot {
         force_blue: bool,
@@ -2227,8 +2402,32 @@ impl MobBehaviorState {
                 }
             }
             Self::Wolf(pet) | Self::Cat(pet) | Self::Parrot(pet) => {
-                let _ = pet.kind;
-                None // Pet interactions are event-driven.
+                // The only owner-relative decision this tick owns: vanilla's
+                // following goals teleport instead of pathing once the owner is
+                // 144 blocks squared away, and `canFlyToOwner` decides whether
+                // the landing may be a leaf floor.
+                let MobBehaviorWorldTick::Pet {
+                    owner_pos,
+                    access,
+                    path_type,
+                    collision_free,
+                } = world
+                else {
+                    return effects;
+                };
+                let delta = mob_behavior_delta(ctx.pos, owner_pos);
+                if !pet.should_teleport_to_owner(mob_behavior_dot(delta, delta)) {
+                    return effects;
+                }
+                pet.try_teleport_to_owner(
+                    owner_pos,
+                    ctx.pos,
+                    access,
+                    path_type,
+                    collision_free,
+                    &mut draw,
+                )
+                .map(|to| Teleport { to })
             }
             Self::Breeze(breeze) => {
                 let event = breeze.tick(
@@ -9329,4 +9528,343 @@ mod vanilla_horse_tests {
         assert!(reward2.dragon_egg.is_none());
     }
 
+}
+
+#[cfg(test)]
+mod tamable_teleport_tests {
+    use super::*;
+
+    const OWNER: [u8; 16] = [7; 16];
+
+    fn taming_item(kind: PetKind) -> &'static str {
+        match kind {
+            PetKind::Wolf => "bone",
+            PetKind::Cat => "cod",
+            PetKind::Parrot => "wheat_seeds",
+        }
+    }
+
+    /// A pet tamed by `OWNER`. `try_tame` leaves the pet sitting, so a standing
+    /// pet is toggled back up — the sit order is what `unableToMoveToOwner`
+    /// reads.
+    fn tamed_pet(kind: PetKind, sitting: bool) -> PetBehavior {
+        let mut pet = PetBehavior::new(kind);
+        assert_eq!(
+            pet.try_tame(OWNER, taming_item(kind), &mut |_| 0),
+            PetTameResult::Tamed
+        );
+        if !sitting {
+            assert_eq!(pet.toggle_sitting(OWNER), Some(false));
+        }
+        pet
+    }
+
+    fn pet_ctx(pos: [f64; 3]) -> MobBehaviorTickCtx {
+        MobBehaviorTickCtx {
+            dim: DimId::Overworld,
+            pos,
+            hp: 20.0,
+            max_hp: 20.0,
+            in_water: false,
+            in_rain: false,
+            on_fire: false,
+            nearest_target: None,
+            rng_u64: 0,
+        }
+    }
+
+    /// Runs `teleportToAroundBlockPos` against a scripted draw stream and
+    /// reports the destination plus the number of draws it consumed.
+    fn teleport_search(
+        owner_block: [i32; 3],
+        pet_block: [i32; 3],
+        can_fly_to_owner: bool,
+        mut path_type: impl FnMut([i32; 3]) -> BlockPathType,
+        mut collision_free: impl FnMut([i32; 3]) -> bool,
+        values: &[u32],
+    ) -> (Option<[f64; 3]>, usize) {
+        let mut calls = 0;
+        let mut draw = |bound: u32| {
+            let value = values[calls % values.len()];
+            calls += 1;
+            assert!(value < bound, "scripted draw {value} is outside 0..{bound}");
+            value
+        };
+        let destination = pet_teleport_to_owner(
+            owner_block,
+            pet_block,
+            can_fly_to_owner,
+            &mut path_type,
+            &mut collision_free,
+            &mut draw,
+        );
+        (destination, calls)
+    }
+
+    /// `try_teleport_to_owner` in a world where every candidate is walkable and
+    /// free, so `Some` means only the gates let the pet go. Both horizontals
+    /// draw +3 and the vertical draws 0, so the landing is `owner + (3, 0, 3)`.
+    fn owner_teleport(pet: &PetBehavior, access: PetOwnerAccess) -> Option<[f64; 3]> {
+        pet.try_teleport_to_owner(
+            [40.0, 64.0, 0.0],
+            [0.0, 64.0, 0.0],
+            access,
+            |_| BlockPathType::Walkable,
+            |_| true,
+            &mut |bound: u32| {
+                assert!(matches!(bound, 7 | 3), "unexpected draw bound {bound}");
+                if bound == 7 {
+                    6
+                } else {
+                    1
+                }
+            },
+        )
+    }
+
+    /// One live pet tick with the owner snapshot supplied.
+    fn step_pet(kind: PetKind, owner_pos: [f64; 3]) -> Vec<MobBehaviorEffect> {
+        let etype = match kind {
+            PetKind::Wolf => 122,
+            PetKind::Cat => 15,
+            PetKind::Parrot => 75,
+        };
+        let mut state = MobBehaviorState::for_etype(etype).expect("pet behavior");
+        let pet = match &mut state {
+            MobBehaviorState::Wolf(pet)
+            | MobBehaviorState::Cat(pet)
+            | MobBehaviorState::Parrot(pet) => pet,
+            _ => panic!("entity type {etype} is not a pet"),
+        };
+        assert_eq!(
+            pet.try_tame(OWNER, taming_item(kind), &mut |_| 0),
+            PetTameResult::Tamed
+        );
+        assert_eq!(pet.toggle_sitting(OWNER), Some(false));
+        let ctx = pet_ctx([0.0, 64.0, 0.0]);
+        let mut path_type = |_: [i32; 3]| BlockPathType::Walkable;
+        let mut collision_free = |_: [i32; 3]| true;
+        state.step_with_world(
+            &ctx,
+            MobBehaviorWorldTick::Pet {
+                owner_pos,
+                access: PetOwnerAccess::default(),
+                path_type: &mut path_type,
+                collision_free: &mut collision_free,
+            },
+        )
+    }
+
+    #[test]
+    fn teleport_gate_is_144_blocks_squared_for_every_tamed_pet() {
+        for kind in [PetKind::Wolf, PetKind::Cat, PetKind::Parrot] {
+            let pet = tamed_pet(kind, false);
+            assert!(!pet.should_teleport_to_owner(143.0), "{kind:?}");
+            assert!(!pet.should_teleport_to_owner(143.999), "{kind:?}");
+            // `shouldTryTeleportToOwner` compares `distanceToSqr(owner) >=
+            // 144.0`, so exactly twelve blocks away already teleports.
+            assert!(pet.should_teleport_to_owner(144.0), "{kind:?}");
+            assert!(pet.should_teleport_to_owner(144.001), "{kind:?}");
+        }
+        let wild = PetBehavior::new(PetKind::Wolf);
+        assert!(
+            !wild.should_teleport_to_owner(10_000.0),
+            "an untamed wolf has no owner to teleport to"
+        );
+    }
+
+    #[test]
+    fn teleport_skips_the_inner_ring_without_drawing_the_vertical() {
+        // `draw(7) == 3` is offset 0, so both horizontals sit inside
+        // `|offset| < 2` and the column is skipped before the vertical draw.
+        let (destination, draws) = teleport_search(
+            [0, 64, 0],
+            [0, 64, 0],
+            false,
+            |_| -> BlockPathType { panic!("a skipped ring never asks for a path type") },
+            |_| -> bool { panic!("a skipped ring never asks for a box") },
+            &[3, 3],
+        );
+        assert_eq!(destination, None);
+        assert_eq!(draws, 20, "ten skipped attempts cost two draws each");
+    }
+
+    #[test]
+    fn teleport_tests_ten_candidates_three_draws_each_before_giving_up() {
+        let (destination, draws) = teleport_search(
+            [0, 64, 0],
+            [0, 64, 0],
+            false,
+            |_| BlockPathType::Blocked,
+            |_| -> bool { panic!("a blocked column never asks for the box") },
+            &[0, 0, 0],
+        );
+        assert_eq!(destination, None);
+        assert_eq!(draws, 30, "ten tested candidates cost three draws each");
+    }
+
+    #[test]
+    fn teleport_takes_the_first_walkable_collision_free_candidate() {
+        let mut queries = Vec::new();
+        let mut offsets = Vec::new();
+        let (destination, draws) = teleport_search(
+            [0, 64, 0],
+            [0, 64, 0],
+            false,
+            |pos: [i32; 3]| {
+                queries.push(pos);
+                if pos == [3, 63, -3] {
+                    BlockPathType::Blocked
+                } else {
+                    BlockPathType::Walkable
+                }
+            },
+            |offset: [i32; 3]| {
+                offsets.push(offset);
+                true
+            },
+            // Attempt one is `(dx, dz, dy) = (3, -3, -1)`; attempt two is the
+            // same column one block higher.
+            &[6, 0, 0, 6, 0, 2],
+        );
+        assert_eq!(
+            queries,
+            vec![[3, 63, -3], [3, 65, -3], [3, 64, -3]],
+            "the candidate's path type is read before its floor"
+        );
+        assert_eq!(
+            offsets,
+            vec![[3, 1, -3]],
+            "the box moves by the block delta"
+        );
+        assert_eq!(destination, Some([3.5, 65.0, -2.5]));
+        assert_eq!(draws, 6);
+    }
+
+    #[test]
+    fn leaves_are_refused_unless_the_pet_can_fly_to_its_owner() {
+        let mut queries = Vec::new();
+        let mut boxes = 0;
+        assert!(!pet_teleport_is_safe(
+            [4, 64, 4],
+            [4, 64, 4],
+            false,
+            &mut |pos: [i32; 3]| {
+                queries.push(pos);
+                if pos[1] < 64 {
+                    BlockPathType::Leaves
+                } else {
+                    BlockPathType::Walkable
+                }
+            },
+            &mut |_: [i32; 3]| {
+                boxes += 1;
+                true
+            },
+        ));
+        assert_eq!(
+            queries,
+            vec![[4, 64, 4], [4, 63, 4]],
+            "the walking pet reads the candidate, then its floor"
+        );
+        assert_eq!(boxes, 0, "a leaf floor is refused before the box is tested");
+
+        queries.clear();
+        assert!(pet_teleport_is_safe(
+            [4, 64, 4],
+            [1, 64, 4],
+            true,
+            &mut |pos: [i32; 3]| {
+                queries.push(pos);
+                BlockPathType::Walkable
+            },
+            &mut |offset: [i32; 3]| {
+                boxes += 1;
+                offset == [3, 0, 0]
+            },
+        ));
+        assert_eq!(
+            queries,
+            vec![[4, 64, 4]],
+            "a flying pet never reads the floor"
+        );
+        assert_eq!(boxes, 1);
+    }
+
+    #[test]
+    fn sitting_passenger_leashed_and_spectator_pets_never_teleport() {
+        let standing = tamed_pet(PetKind::Wolf, false);
+        assert_eq!(
+            owner_teleport(&standing, PetOwnerAccess::default()),
+            Some([43.5, 64.0, 3.5])
+        );
+
+        let sitting = tamed_pet(PetKind::Wolf, true);
+        assert_eq!(
+            owner_teleport(&sitting, PetOwnerAccess::default()),
+            None,
+            "an ordered-to-sit pet stays where it was told to"
+        );
+        for access in [
+            PetOwnerAccess {
+                passenger: true,
+                ..PetOwnerAccess::default()
+            },
+            PetOwnerAccess {
+                leashed: true,
+                ..PetOwnerAccess::default()
+            },
+            PetOwnerAccess {
+                owner_spectator: true,
+                ..PetOwnerAccess::default()
+            },
+        ] {
+            assert_eq!(owner_teleport(&standing, access), None, "{access:?}");
+        }
+
+        let wild = PetBehavior::new(PetKind::Wolf);
+        assert_eq!(owner_teleport(&wild, PetOwnerAccess::default()), None);
+    }
+
+    #[test]
+    fn wolf_cat_and_parrot_land_in_the_owner_box_through_the_step() {
+        for kind in [PetKind::Wolf, PetKind::Cat, PetKind::Parrot] {
+            let effects = step_pet(kind, [40.0, 64.0, 0.0]);
+            let [MobBehaviorEffect::Teleport { to }] = effects.as_slice() else {
+                panic!("{kind:?} should emit one teleport, got {effects:?}");
+            };
+            // `moveTo` centres the box on the column, the vertical stays inside
+            // `owner ± 1` and the skipped inner ring never wins.
+            assert_eq!((to[0].rem_euclid(1.0), to[2].rem_euclid(1.0)), (0.5, 0.5));
+            assert!(
+                (to[1] - 64.0).abs() <= 1.0,
+                "{kind:?} moved too far vertically"
+            );
+            assert!(
+                (to[0] - 40.5).abs() <= 3.0 && (to[2] - 0.5).abs() <= 3.0,
+                "{kind:?} landed outside the owner box"
+            );
+            assert!(
+                (to[0] - 40.5).abs() >= 2.0 || (to[2] - 0.5).abs() >= 2.0,
+                "{kind:?} landed inside the skipped inner ring"
+            );
+        }
+    }
+
+    #[test]
+    fn a_standing_pet_outside_the_gate_stays_put() {
+        assert!(step_pet(PetKind::Wolf, [11.9, 64.0, 0.0]).is_empty());
+        assert_eq!(step_pet(PetKind::Wolf, [12.0, 64.0, 0.0]).len(), 1);
+    }
+
+    #[test]
+    fn a_pet_without_an_owner_snapshot_stays_event_driven() {
+        // The live mob tick still hands pets `Basic`; the arm must not invent an
+        // owner out of the target snapshot.
+        let mut state = MobBehaviorState::for_etype(122).expect("wolf behavior");
+        let ctx = pet_ctx([0.0, 64.0, 0.0]);
+        assert!(state
+            .step_with_world(&ctx, MobBehaviorWorldTick::Basic)
+            .is_empty());
+    }
 }
