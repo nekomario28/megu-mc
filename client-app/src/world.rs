@@ -2203,6 +2203,11 @@ const GAME_EVENT_START_RAINING: u8 = 1;
 const GAME_EVENT_STOP_RAINING: u8 = 2;
 const GAME_EVENT_RAIN_LEVEL_CHANGE: u8 = 7;
 const GAME_EVENT_THUNDER_LEVEL_CHANGE: u8 = 8;
+/// `respawn` `data_kept` bits (`ClientboundRespawnPacket`): keep attribute
+/// modifiers, keep tracked entity data, or both.
+pub const RESPAWN_KEEP_ATTRIBUTES: u8 = 0x01;
+pub const RESPAWN_KEEP_TRACKED_DATA: u8 = 0x02;
+pub const RESPAWN_KEEP_ALL: u8 = RESPAWN_KEEP_ATTRIBUTES | RESPAWN_KEEP_TRACKED_DATA;
 
 /// Non-finite wire floats read as `0.0` — the same sanitize convention the
 /// kernel's sky/fog evaluator uses — so NaN/inf can never poison tracked
@@ -3367,13 +3372,65 @@ impl WorldState {
     /// when it differs. A same-dimension respawn (death → respawn in the
     /// same world) therefore keeps every loaded column, the light engine and
     /// the section meshes, and resets only the local player's own state.
+    /// Callers that decoded the packet's `data_kept` byte use
+    /// [`Self::respawn_with_data_kept`]; this compatibility entry keeps the
+    /// pre-`data_kept` callers on the keep-all path the server already sends
+    /// for dimension moves.
     pub fn respawn(&mut self, dimension: DimensionMeta) {
+        self.respawn_with_data_kept(dimension, RESPAWN_KEEP_ALL);
+    }
+
+    /// `handleRespawn` with the protocol `data_kept` bitset: `0x01` keeps
+    /// attribute modifiers (`AttributeContainer.setFrom`), `0x02` keeps the
+    /// entity's tracked data (metadata/pose), and `0x03` keeps both. Base
+    /// attribute values survive either way — vanilla's `setBaseFrom` copies
+    /// them even when modifiers are dropped.
+    pub fn respawn_with_data_kept(&mut self, dimension: DimensionMeta, data_kept: u8) {
         self.respawn_changed_dimension = dimension != self.dimension;
+        let keep_attributes = data_kept & RESPAWN_KEEP_ATTRIBUTES != 0;
+        let keep_tracked_data = data_kept & RESPAWN_KEEP_TRACKED_DATA != 0;
+        let local_player = self.local_player_entity_id;
+        let kept_attributes = local_player.and_then(|eid| {
+            self.entity_attributes
+                .get(&eid)
+                .cloned()
+                .map(|mut attributes| {
+                    if !keep_attributes {
+                        for attribute in &mut attributes {
+                            attribute.modifiers.clear();
+                        }
+                    }
+                    attributes
+                })
+        });
+        let kept_tracked_data = if keep_tracked_data {
+            local_player.map(|eid| {
+                (
+                    self.entity_metadata.get(&eid).cloned(),
+                    self.entity_poses.get(&eid).copied(),
+                )
+            })
+        } else {
+            None
+        };
         if self.respawn_changed_dimension {
             self.reset_dimension(dimension);
+            if let Some(eid) = local_player {
+                if let Some(attributes) = kept_attributes {
+                    self.entity_attributes.insert(eid, attributes);
+                }
+                if let Some((metadata, pose)) = kept_tracked_data {
+                    if let Some(metadata) = metadata {
+                        self.entity_metadata.insert(eid, metadata);
+                    }
+                    if let Some(pose) = pose {
+                        self.entity_poses.insert(eid, pose);
+                    }
+                }
+            }
             return;
         }
-        self.reset_local_player_state();
+        self.reset_local_player_state(data_kept);
     }
 
     /// Consume "the last `0x47` named a different dimension", so the GPU-side
@@ -3386,9 +3443,24 @@ impl WorldState {
     /// a fresh `LocalPlayer`, so attack strength and pending local combat
     /// bookkeeping start over while every world artifact survives. Health,
     /// food, effects and equipment stay server-authoritative — the server
-    /// re-sends them alongside the respawn packet.
-    fn reset_local_player_state(&mut self) {
+    /// re-sends them alongside the respawn packet. `data_kept` decides which
+    /// attribute modifiers and tracked metadata/pose entries carry over.
+    fn reset_local_player_state(&mut self, data_kept: u8) {
         self.combat = CombatState::default();
+        let Some(eid) = self.local_player_entity_id else {
+            return;
+        };
+        if data_kept & RESPAWN_KEEP_ATTRIBUTES == 0 {
+            if let Some(attributes) = self.entity_attributes.get_mut(&eid) {
+                for attribute in attributes {
+                    attribute.modifiers.clear();
+                }
+            }
+        }
+        if data_kept & RESPAWN_KEEP_TRACKED_DATA == 0 {
+            self.entity_metadata.remove(&eid);
+            self.entity_poses.remove(&eid);
+        }
     }
 
     pub fn reset_dimension(&mut self, dimension: DimensionMeta) {
@@ -4728,6 +4800,21 @@ impl WorldState {
             || self.apply_combat_play_event(event)?
             || self.apply_map_and_scoreboard_event(event)?;
         Ok(())
+    }
+
+    /// [`Self::apply_play_event`] with the `respawn` `data_kept` bitset
+    /// threaded through to [`Self::respawn_with_data_kept`]. Every other
+    /// event keeps the ordinary path.
+    pub fn apply_play_event_with_respawn_data(
+        &mut self,
+        event: &PlayEvent,
+        respawn_data_kept: u8,
+    ) -> Result<(), String> {
+        if let PlayEvent::Respawn { dimension } = event {
+            self.respawn_with_data_kept(dimension.clone(), respawn_data_kept);
+            return Ok(());
+        }
+        self.apply_play_event(event)
     }
 
     /// Chunk / block / light: column ingest, light and block edits, chunk
@@ -6650,6 +6737,69 @@ mod tests {
             world.mesh_cache.section(coord).is_none(),
             "and so do its resident section meshes"
         );
+    }
+
+    /// `data_kept` gates the local player's attribute modifiers and tracked
+    /// metadata/pose across a same-dimension respawn; base attribute values
+    /// survive either way like vanilla's `setBaseFrom`.
+    #[test]
+    fn respawn_data_kept_gates_attribute_modifiers_and_tracked_data() {
+        use crate::protocol::WireAttributeModifier;
+        let mut world = WorldState::new(DimensionMeta::default(), BlockTable::builtin());
+        world.local_player_entity_id = Some(7);
+        world.entity_attributes.insert(
+            7,
+            vec![WireAttribute {
+                attribute: 1,
+                base: 2.0,
+                modifiers: vec![WireAttributeModifier {
+                    uuid: [0; 16],
+                    amount: 0.5,
+                    operation: 0,
+                }],
+            }],
+        );
+        world.entity_metadata.insert(7, Vec::new());
+        world.entity_poses.insert(7, 2);
+        let dimension = world.dimension.clone();
+
+        world
+            .apply_play_event_with_respawn_data(&PlayEvent::Respawn { dimension }, 0)
+            .unwrap();
+        let attributes = world.entity_attributes.get(&7).unwrap();
+        assert_eq!(attributes[0].base, 2.0, "base values survive");
+        assert!(
+            attributes[0].modifiers.is_empty(),
+            "data_kept 0 drops attribute modifiers"
+        );
+        assert!(!world.entity_metadata.contains_key(&7));
+        assert!(!world.entity_poses.contains_key(&7));
+
+        world.entity_metadata.insert(7, Vec::new());
+        world.entity_poses.insert(7, 2);
+        world.entity_attributes.get_mut(&7).unwrap()[0]
+            .modifiers
+            .push(WireAttributeModifier {
+                uuid: [0; 16],
+                amount: 0.5,
+                operation: 0,
+            });
+        world
+            .apply_play_event_with_respawn_data(
+                &PlayEvent::Respawn {
+                    dimension: world.dimension.clone(),
+                },
+                RESPAWN_KEEP_ALL,
+            )
+            .unwrap();
+        assert!(
+            !world.entity_attributes.get(&7).unwrap()[0]
+                .modifiers
+                .is_empty(),
+            "KEEP_ATTRIBUTES keeps modifiers"
+        );
+        assert!(world.entity_metadata.contains_key(&7));
+        assert!(world.entity_poses.contains_key(&7));
     }
 
     /// `0x2A` must reach the local `LightEngine`: without the re-feed, the

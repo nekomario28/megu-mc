@@ -35,8 +35,8 @@ use megu_client::render_graph::GpuPipelineKind;
 use megu_client::session::{AudioStats, DeathLoopState, WorldAcousticSnapshot};
 use megu_client::spatial_audio::{SpatialAudioPreset, SpatialSubtitleCue, SubtitleDirection};
 use megu_client::world::{
-    BlockAtlasSpriteLookup, BlockTable, WorldState, block_state_base_name, pack_vertices,
-    sort_translucent,
+    BlockAtlasSpriteLookup, BlockTable, RESPAWN_KEEP_ALL, RESPAWN_KEEP_ATTRIBUTES,
+    RESPAWN_KEEP_TRACKED_DATA, WorldState, block_state_base_name, pack_vertices, sort_translucent,
 };
 use megu_client_mesh::asset_pipeline::{CompiledAssetBundle, ResourcePackLayer};
 use megu_client_mesh::atlas::{AtlasMip, PackedAtlas, SpriteAnimation, SpritePlacement};
@@ -85,7 +85,8 @@ use megu_ui::block_inspector_hud::BlockInspectorTelemetry;
 use megu_ui::death_screen::DeathScreenState;
 use megu_ui::magic_hud::{CastBarState, CooldownSlotState, MagicHudState, StatusBadgeState};
 use megu_ui::state::{
-    CompactDebugHudData, CompactDebugHudPreset, HudCombat, HudMap, HudMapIcon, HudState, HudSubtitle, UiState,
+    CompactDebugHudData, CompactDebugHudPreset, HudCombat, HudMap, HudMapIcon, HudState, HudSubtitle,
+    UiLang, UiState, tr,
 };
 use megu_ui::subtitle_hud::{DEFAULT_TTL_SECS, SubtitleArrow};
 
@@ -467,6 +468,13 @@ impl LiveStatusEffectView {
 pub(crate) enum WorkerMessage {
     Connected,
     Play(ClientPlayEvent),
+    /// `respawn` carrying a `data_kept` approximation — the typed
+    /// `PlayEvent` envelope drops the packet byte, so the worker derives
+    /// it from the dimension transition (see [`respawn_data_kept`]).
+    Respawn {
+        event: ClientPlayEvent,
+        data_kept: u8,
+    },
     Sound(WireSoundEvent),
     StopSound(WireStopSound),
     Closed(String),
@@ -5376,6 +5384,12 @@ impl LiveSession {
                         return;
                     }
                 }
+                Ok(WorkerMessage::Respawn { event, data_kept }) => {
+                    if let Err(error) = self.apply_event_with_respawn_data(event, Some(data_kept)) {
+                        self.status = SessionStatus::Failed(format!("play event: {error}"));
+                        return;
+                    }
+                }
                 Ok(WorkerMessage::Sound(event)) => self.ingest_sound_event(event),
                 Ok(WorkerMessage::StopSound(event)) => self.audio.ingest_stop(&event),
                 Ok(WorkerMessage::Closed(reason)) => {
@@ -6232,25 +6246,31 @@ impl LiveSession {
         inside: bool,
     ) {
         self.use_item_sequence = self.use_item_sequence.wrapping_add(1);
-        let _ = self.outgoing.try_send(WorkerCommand::UseItemOn {
-            hand,
-            pos,
-            face,
-            cursor,
-            inside,
-            sequence: self.use_item_sequence,
-        });
+        let queued = self
+            .outgoing
+            .try_send(WorkerCommand::UseItemOn {
+                hand,
+                pos,
+                face,
+                cursor,
+                inside,
+                sequence: self.use_item_sequence,
+            })
+            .is_ok();
         // Vanilla `MultiPlayerGameMode.performUseItemOn` predicts the
         // clicked cell only while the block's own `useItemOn` runs; with
         // `skip_block_use` the click is the held item's `useOn`, which can
-        // only change the face-adjacent cell (sneak-place).
+        // only change the face-adjacent cell (sneak-place). A refused
+        // queue send never reaches the server, so it earns no ack slot.
         let predicted: &[[i32; 3]] = if self.block_use_suppressed() {
             &[adjacent_block_pos(pos, face)]
         } else {
             &[pos, adjacent_block_pos(pos, face)]
         };
         let sequence = self.use_item_sequence;
-        self.track_pending_interaction(sequence, predicted);
+        if queued {
+            self.track_pending_interaction(sequence, predicted);
+        }
     }
 
     /// `player_action` drop: `Q` drops one item, `Ctrl+Q` the whole stack
@@ -6314,16 +6334,20 @@ impl LiveSession {
     /// matching vanilla `Direction` 0..=5).
     fn player_action(&mut self, status: i32, pos: [i32; 3], face: i8) {
         self.use_item_sequence = self.use_item_sequence.wrapping_add(1);
-        let _ = self.outgoing.try_send(WorkerCommand::PlayerAction {
-            status,
-            pos,
-            face,
-            sequence: self.use_item_sequence,
-        });
+        let queued = self
+            .outgoing
+            .try_send(WorkerCommand::PlayerAction {
+                status,
+                pos,
+                face,
+                sequence: self.use_item_sequence,
+            })
+            .is_ok();
         // Dig statuses (0 start, 1 abort, 2 finish) predict the target
         // block may change; drop/swap statuses carry `pos = [0; 3]` and
-        // touch no blocks, so they stay untracked.
-        if (0..=2).contains(&status) {
+        // touch no blocks, so they stay untracked. A refused queue send
+        // never reaches the server, so it earns no ack slot.
+        if queued && (0..=2).contains(&status) {
             self.track_pending_interaction(self.use_item_sequence, &[pos]);
         }
     }
@@ -9320,6 +9344,17 @@ impl LiveSession {
 
     /// Apply a decoded packet, also used by framed protocol regression tests.
     pub fn apply_event(&mut self, event: ClientPlayEvent) -> Result<(), String> {
+        self.apply_event_with_respawn_data(event, None)
+    }
+
+    /// [`Self::apply_event`] with the worker-derived `respawn` `data_kept`
+    /// bits for worker-delivered packets; framed tests keep the keep-all
+    /// default.
+    fn apply_event_with_respawn_data(
+        &mut self,
+        event: ClientPlayEvent,
+        respawn_data_kept: Option<u8>,
+    ) -> Result<(), String> {
         if let ClientPlayEvent::Play(play) = &event {
             if let Some((tag, payload, len)) = compact_replay_event(play) {
                 self.replay_ring.push(
@@ -9333,7 +9368,7 @@ impl LiveSession {
             }
         }
         match event {
-            ClientPlayEvent::Play(event) => self.apply_play(event),
+            ClientPlayEvent::Play(event) => self.apply_play(event, respawn_data_kept),
             ClientPlayEvent::CustomChannel(channel) => self.apply_custom(channel),
         }
     }
@@ -9407,7 +9442,11 @@ impl LiveSession {
     /// picks up any reconciled state (ghost blocks under latency or
     /// protected regions disappear instead of lingering forever).
     fn apply_block_changed_ack(&mut self, sequence: i32) {
-        self.highest_acknowledged_sequence = sequence;
+        // Acks ride the ordered play stream, but a retransmitted or stale
+        // frame must never drag the high-water mark backwards.
+        if sequence.wrapping_sub(self.highest_acknowledged_sequence) > 0 {
+            self.highest_acknowledged_sequence = sequence;
+        }
         // Wrapping subtraction keeps `k <= sequence` true across the
         // i32 wrap point for any sane in-flight window (< 2^31 deep).
         let drained: Vec<i32> = self
@@ -9526,11 +9565,20 @@ impl LiveSession {
         self.hud_revision += 1;
     }
 
-    fn apply_play(&mut self, event: PlayEvent) -> Result<(), String> {
+    fn apply_play(
+        &mut self,
+        event: PlayEvent,
+        respawn_data_kept: Option<u8>,
+    ) -> Result<(), String> {
         // World-side tracking (chunks, block/light updates, entities, block
         // entities, time/weather, break overlays) is owned by
         // `WorldState::apply_play_event`; session-side concerns stay below.
-        self.world.apply_play_event(&event)?;
+        if let Some(data_kept) = respawn_data_kept {
+            self.world
+                .apply_play_event_with_respawn_data(&event, data_kept)?;
+        } else {
+            self.world.apply_play_event(&event)?;
+        }
         // The death tracker sees every play event: `player_combat_kill` /
         // `set_health(<=0)` mark death, `respawn`/`set_health(>0)` and the
         // next `login` clear it.
@@ -9578,7 +9626,9 @@ impl LiveSession {
             | PlayEvent::UnloadChunk { .. }
             | PlayEvent::GameEvent { .. }
             | PlayEvent::BlockChangedAck(..)
-            | PlayEvent::SetCenterChunk { .. }) => self.apply_play_world_state_event(event),
+            | PlayEvent::SetCenterChunk { .. }) => {
+                self.apply_play_world_state_event(event, respawn_data_kept)
+            }
             event @ (PlayEvent::AddEntity { .. }
             | PlayEvent::RemoveEntities { .. }
             | PlayEvent::MoveEntityPos { .. }
@@ -9950,7 +10000,7 @@ impl LiveSession {
         }
     }
 
-    fn apply_play_world_state_event(&mut self, event: PlayEvent) {
+    fn apply_play_world_state_event(&mut self, event: PlayEvent, respawn_data_kept: Option<u8>) {
         match event {
             PlayEvent::JoinGame { entity_id, .. } => {
                 self.player_entity_id = Some(entity_id);
@@ -9959,7 +10009,7 @@ impl LiveSession {
                 self.sync_hud_players();
                 self.sync_hud_map();
                 self.bump_hud_revision();
-                self.reset_dimension();
+                self.reset_dimension(None);
                 self.sync_game_mode_from_world();
             }
             PlayEvent::Respawn { .. } => {
@@ -9968,10 +10018,11 @@ impl LiveSession {
                 // packet's dimension differs from the current one; a
                 // same-dimension respawn keeps every resident section and
                 // resets just the local player.
+                let data_kept = respawn_data_kept.unwrap_or(RESPAWN_KEEP_ALL);
                 if self.world.take_respawn_changed_dimension() {
-                    self.reset_dimension();
+                    self.reset_dimension(Some(data_kept));
                 } else {
-                    self.reset_local_player_for_respawn();
+                    self.reset_local_player_for_respawn(data_kept);
                 }
                 self.sync_game_mode_from_world();
             }
@@ -11027,9 +11078,18 @@ impl LiveSession {
             GAME_EVENT_NO_RESPAWN_BLOCK => {
                 // `block.minecraft.spawn.not_valid` — vanilla shows it
                 // as a screen message when respawn finds no bed/anchor.
+                let lang = if self.ui_locale.starts_with("ja") {
+                    UiLang::Ja
+                } else {
+                    UiLang::En
+                };
                 self.push_chat_line(
-                    "You have no home bed or charged respawn anchor, or it was obstructed"
-                        .to_string(),
+                    tr(
+                        lang,
+                        "You have no home bed or charged respawn anchor, or it was obstructed",
+                        "ベッドもしくはチャージされたリスポーンアンカーが存在しないか、あるいは塞がれています。",
+                    )
+                    .to_string(),
                 );
             }
             GAME_EVENT_CHANGE_GAME_MODE => {
@@ -11389,7 +11449,7 @@ impl LiveSession {
     /// with no vehicle, no item cooldowns and no active effects. Health,
     /// food and equipment stay server-authoritative: the server re-sends
     /// them right after the respawn packet.
-    fn reset_local_player_for_respawn(&mut self) {
+    fn reset_local_player_for_respawn(&mut self, data_kept: u8) {
         self.sync_hud_combat();
         self.pose = None;
         self.render_frame_pose = None;
@@ -11400,9 +11460,19 @@ impl LiveSession {
         self.remote_block_destruction.clear();
         self.item_cooldowns.clear();
         self.sync_hud_item_cooldowns();
+        // Interaction acks are dimension/player scoped: a respawn retires
+        // every in-flight prediction sequence, not just on a dimension swap.
+        self.pending_interaction_seqs.clear();
+        self.reset_local_physics_for_respawn();
+        self.sleeping = false;
         if let Some(player) = self.player_entity_id {
             self.mob_effects.remove(&player);
-            self.entity_metadata.remove(&player);
+            if data_kept & RESPAWN_KEEP_TRACKED_DATA == 0 {
+                self.entity_metadata.remove(&player);
+            }
+        }
+        if data_kept & RESPAWN_KEEP_TRACKED_DATA == 0 {
+            self.sneaking = false;
         }
         self.hurt_flash_alpha = 0.0;
         self.local_hurt = None;
@@ -11410,13 +11480,38 @@ impl LiveSession {
         self.bump_hud_revision();
     }
 
-    fn reset_dimension(&mut self) {
+    fn reset_local_physics_for_respawn(&mut self) {
+        self.physics_state.vel = [0.0; 3];
+        self.physics_state.fall_distance = 0.0;
+        self.physics_state.on_ground = false;
+        self.physics_state.in_water = false;
+        self.physics_state.in_lava = false;
+        self.physics_state.eye_in_water = false;
+        self.physics_state.swimming = false;
+        self.physics_state.elytra_flying = false;
+        self.was_on_ground = false;
+        self.was_submerged = false;
+        self.fall_velocity_y = 0.0;
+    }
+
+    fn reset_dimension(&mut self, respawn_data_kept: Option<u8>) {
         self.sync_hud_combat();
+        let keep_tracked_data =
+            respawn_data_kept.is_some_and(|data_kept| data_kept & RESPAWN_KEEP_TRACKED_DATA != 0);
+        let kept_player_metadata = if keep_tracked_data {
+            self.player_entity_id
+                .and_then(|id| self.entity_metadata.remove(&id))
+        } else {
+            None
+        };
         self.acoustic_world.reset_dimension(&self.world);
         self.audio.mixer.refresh_acoustics();
         self.pending_end_credits = false;
         self.entity_positions.clear();
         self.entity_metadata.clear();
+        if let (Some(player), Some(metadata)) = (self.player_entity_id, kept_player_metadata) {
+            self.entity_metadata.insert(player, metadata);
+        }
         self.mob_effects.clear();
         // Entity visual state is dimension-scoped: rigs, equipment, the
         // vehicle anchor, crack overlays and cooldowns all key off entity
@@ -11449,6 +11544,11 @@ impl LiveSession {
         self.pose = None;
         self.render_frame_pose = None;
         self.reset_physics_interpolation();
+        self.reset_local_physics_for_respawn();
+        self.sleeping = false;
+        if !keep_tracked_data {
+            self.sneaking = false;
+        }
         self.last_motion_delta = [0.0; 2];
         self.prefetch_arrival_ring.clear();
         self.prefetch_last_jump_delta = None;
@@ -11801,6 +11901,20 @@ fn play_custom_payload_packet_id(protocol_number: i32) -> i32 {
     if protocol_number == 777 { 0x16 } else { 0x12 }
 }
 
+/// Best-effort `data_kept` for a decoded `respawn`: the typed `PlayEvent`
+/// envelope does not carry the packet byte, so the worker mirrors vanilla's
+/// two producers — a dimension move keeps everything (`KEEP_ALL_DATA`),
+/// while a respawn that recreates the player never sets
+/// `KEEP_TRACKED_DATA` and only keeps attribute modifiers when the server
+/// asked for them.
+fn respawn_data_kept(previous: Option<&DimensionMeta>, next: &DimensionMeta) -> u8 {
+    if previous.is_some_and(|prev| prev == next) {
+        RESPAWN_KEEP_ATTRIBUTES
+    } else {
+        RESPAWN_KEEP_ALL
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_connection(
     host: &str,
@@ -11832,6 +11946,9 @@ fn run_connection(
     }
     let mut last_input: Option<(PlayerMovement, bool)> = None;
     let mut last_send = Instant::now();
+    // Last spawn dimension seen on the wire, used only to approximate the
+    // `respawn` `data_kept` byte the typed event drops.
+    let mut last_dimension: Option<DimensionMeta> = None;
     // The protocol loop must never block on render-thread backpressure:
     // keep-alive and chunk-batch acknowledgements are written at read time,
     // so a stalled render side (atlas/pipeline compile during join) would
@@ -12106,6 +12223,33 @@ fn run_connection(
                 ));
             }
             Some(ClientPlayEvent::Play(PlayEvent::Disconnect(reason))) => return Err(reason),
+            Some(ClientPlayEvent::Play(event @ PlayEvent::JoinGame { .. })) => {
+                if let PlayEvent::JoinGame { dimension, .. } = &event {
+                    last_dimension = Some(dimension.clone());
+                }
+                enqueue(
+                    &mut pending,
+                    WorkerMessage::Play(ClientPlayEvent::Play(event)),
+                )?;
+            }
+            Some(ClientPlayEvent::Play(event @ PlayEvent::Respawn { .. })) => {
+                let data_kept = match &event {
+                    PlayEvent::Respawn { dimension } => {
+                        respawn_data_kept(last_dimension.as_ref(), dimension)
+                    }
+                    _ => RESPAWN_KEEP_ALL,
+                };
+                if let PlayEvent::Respawn { dimension } = &event {
+                    last_dimension = Some(dimension.clone());
+                }
+                enqueue(
+                    &mut pending,
+                    WorkerMessage::Respawn {
+                        event: ClientPlayEvent::Play(event),
+                        data_kept,
+                    },
+                )?;
+            }
             Some(event) => enqueue(&mut pending, WorkerMessage::Play(event))?,
             None => {}
         }
@@ -16541,6 +16685,30 @@ mod tests {
         assert!(live.skips_block_use());
     }
 
+    /// A `use_item_on`/`player_action` the worker queue refuses never
+    /// reaches the server, so it must not occupy an ack slot — otherwise a
+    /// later `block_changed_ack` re-dirties blocks the client never sent.
+    #[test]
+    fn refused_interaction_is_not_tracked_for_ack() {
+        let (_tx, incoming) = mpsc::sync_channel(8);
+        let (outgoing, _rx) = mpsc::sync_channel(0);
+        let mut live = LiveSession::with_channels(incoming, outgoing);
+        live.status = SessionStatus::Playing;
+
+        live.use_item_on(
+            LiveSession::MAIN_HAND,
+            [10, 64, -3],
+            3,
+            [0.5, 0.0, 0.5],
+            false,
+        );
+        live.dig_start([10, 64, -3], 1);
+        assert!(
+            live.pending_interaction_seqs.is_empty(),
+            "unsent interactions earn no block_changed_ack tracking"
+        );
+    }
+
     /// Every gameplay `LiveSession` producer must enqueue its
     /// `WorkerCommand` — the window's dig/place/attack/hotbar/sneak
     /// dispatch rides on these.
@@ -17988,11 +18156,14 @@ mod tests {
     fn permission_events_only_apply_to_local_player() {
         let mut live = LiveSession::offline_with_null_audio();
         live.player_entity_id = Some(7);
-        live.apply_play(PlayEvent::EntityEvent { eid: 8, status: 28 }).unwrap();
+        live.apply_play(PlayEvent::EntityEvent { eid: 8, status: 28 }, None)
+            .unwrap();
         assert_eq!(live.permission_level, 0);
-        live.apply_play(PlayEvent::EntityEvent { eid: 7, status: 26 }).unwrap();
+        live.apply_play(PlayEvent::EntityEvent { eid: 7, status: 26 }, None)
+            .unwrap();
         assert_eq!(live.permission_level, 2);
-        live.apply_play(PlayEvent::EntityEvent { eid: 7, status: 2 }).unwrap();
+        live.apply_play(PlayEvent::EntityEvent { eid: 7, status: 2 }, None)
+            .unwrap();
         assert_eq!(live.permission_level, 2);
     }
 
@@ -18973,11 +19144,14 @@ mod survival_wiring_tests {
             pitch: 0.0,
         });
         live.eye_height = 1.62;
-        live.apply_play(PlayEvent::PlayerLookAt {
-            anchor: 1,
-            target: [0.0, 65.62, 10.0],
-            entity: None,
-        })
+        live.apply_play(
+            PlayEvent::PlayerLookAt {
+                anchor: 1,
+                target: [0.0, 65.62, 10.0],
+                entity: None,
+            },
+            None,
+        )
         .unwrap();
         let (yaw, pitch) = live
             .poll_player_look_at(90.0, 0.0, 0.05)
@@ -19021,7 +19195,8 @@ mod survival_wiring_tests {
     fn matching_pong_response_records_real_rtt() {
         let mut live = LiveSession::offline_with_null_audio();
         live.pending_ping_probe = Some((7, Instant::now()));
-        live.apply_play(PlayEvent::PongResponse { id: 7 }).unwrap();
+        live.apply_play(PlayEvent::PongResponse { id: 7 }, None)
+            .unwrap();
         assert!(live.pong_rtt_ms.is_some_and(|rtt| rtt <= 5));
         assert!(live.pending_ping_probe.is_none());
     }
@@ -19065,24 +19240,30 @@ mod survival_wiring_tests {
     /// A loaded flat session with one resident column.
     fn live_flat_session() -> LiveSession {
         let mut live = LiveSession::offline_with_null_audio();
-        live.apply_play(PlayEvent::JoinGame {
-            entity_id: 11,
-            dimension: flat_dimension(),
-            hardcore: false,
-        })
+        live.apply_play(
+            PlayEvent::JoinGame {
+                entity_id: 11,
+                dimension: flat_dimension(),
+                hardcore: false,
+            },
+            None,
+        )
         .unwrap();
-        live.apply_play(PlayEvent::ChunkData(Box::new(flat_chunk(0, 0))))
+        live.apply_play(PlayEvent::ChunkData(Box::new(flat_chunk(0, 0))), None)
             .unwrap();
         assert!(live.world.columns.contains_key(&(0, 0)));
         live
     }
 
     fn open_chest_screen(live: &mut LiveSession, window_id: i32) {
-        live.apply_play(PlayEvent::OpenScreen {
-            window_id,
-            menu_type: 0,
-            title_nbt: vec![8, 0, 5, b'C', b'h', b'e', b's', b't'],
-        })
+        live.apply_play(
+            PlayEvent::OpenScreen {
+                window_id,
+                menu_type: 0,
+                title_nbt: vec![8, 0, 5, b'C', b'h', b'e', b's', b't'],
+            },
+            None,
+        )
         .unwrap();
         assert_eq!(
             live.open_screen.as_ref().map(|s| s.window_id),
@@ -19123,6 +19304,93 @@ mod survival_wiring_tests {
             "the fresh player has no vehicle"
         );
         assert!(live.item_cooldowns.is_empty(), "cooldowns are player state");
+    }
+
+    /// `data_kept` gates the tracked-data carry-over: `0x02` keeps the
+    /// local player's metadata/pose and sneak flag, while every respawn —
+    /// same dimension or not — retires in-flight interaction acks.
+    #[test]
+    fn respawn_data_kept_gates_tracked_data_and_clears_pending_acks() {
+        let mut live = live_flat_session();
+        live.sneaking = true;
+        live.entity_metadata.insert(
+            11,
+            LiveEntityMeta {
+                flags: Some(0x02),
+                ..LiveEntityMeta::default()
+            },
+        );
+        live.pending_interaction_seqs.insert(1, vec![[0, 64, 0]]);
+
+        live.apply_event_with_respawn_data(
+            ClientPlayEvent::Play(PlayEvent::Respawn {
+                dimension: flat_dimension(),
+            }),
+            Some(RESPAWN_KEEP_ATTRIBUTES),
+        )
+        .unwrap();
+
+        assert!(
+            live.world.columns.contains_key(&(0, 0)),
+            "a same-dimension respawn keeps the loaded level"
+        );
+        assert!(
+            !live.sneaking && !live.entity_metadata.contains_key(&11),
+            "without KEEP_TRACKED_DATA the fresh player drops sneak/metadata"
+        );
+        assert!(
+            live.pending_interaction_seqs.is_empty(),
+            "respawn retires every in-flight prediction sequence"
+        );
+
+        live.sneaking = true;
+        live.entity_metadata.insert(
+            11,
+            LiveEntityMeta {
+                flags: Some(0x02),
+                ..LiveEntityMeta::default()
+            },
+        );
+        live.apply_event_with_respawn_data(
+            ClientPlayEvent::Play(PlayEvent::Respawn {
+                dimension: flat_dimension(),
+            }),
+            Some(RESPAWN_KEEP_ALL),
+        )
+        .unwrap();
+        assert!(live.sneaking, "KEEP_TRACKED_DATA keeps the sneak flag");
+        assert!(
+            live.entity_metadata.contains_key(&11),
+            "KEEP_TRACKED_DATA keeps local entity metadata"
+        );
+    }
+
+    /// `game_event` id 0 (`NO_RESPAWN_BLOCK_AVAILABLE`) surfaces the
+    /// localized "no valid spawn" line in chat instead of failing closed.
+    #[test]
+    fn no_respawn_block_game_event_posts_localized_chat_line() {
+        let mut live = live_flat_session();
+        live.set_ui_locale("en_us");
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::GameEvent {
+            event: 0,
+            value: 0.0,
+        }))
+        .unwrap();
+        assert_eq!(
+            live.hud.chat_lines.last().map(String::as_str),
+            Some("You have no home bed or charged respawn anchor, or it was obstructed")
+        );
+
+        live.set_ui_locale("ja_jp");
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::GameEvent {
+            event: 0,
+            value: 0.0,
+        }))
+        .unwrap();
+        assert_eq!(
+            live.hud.chat_lines.last().map(String::as_str),
+            Some("ベッドもしくはチャージされたリスポーンアンカーが存在しないか、あるいは塞がれています。")
+        );
     }
 
     /// …and a respawn that changes dimension is a level swap: the world drops
