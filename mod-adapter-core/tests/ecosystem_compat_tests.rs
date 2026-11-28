@@ -7,11 +7,13 @@
 
 use mod_adapter_core::ecosystem_compat::{
     derive_world_level_id, fair_play_control_signals, plan_dual_loader_mods_dir,
-    scan_mod_jar, should_transmit_entity, AccessoryInventory, AccessoryItem, AccessoryError,
+    plan_dual_loader_mods_dir_with_side_and_virtual_providers, scan_mod_jar,
+    should_transmit_entity, AccessoryInventory, AccessoryItem, AccessoryError,
     AttributeModifier, AttributeTotals, ChannelPayload, FairPlayEnforcer, JarScanError,
-    MapFairPlayConfig, ModEnvironment, ModLoaderKind, ModifierOperation, CAVE_LAYER_Y,
-    FAIR_PLAY_TRACK_RADIUS, NO_MINIMAP_CODE, XAERO_FAIR_PLAY_CODE, XAERO_MINIMAP_CHANNEL,
-    XAERO_RESET_CODE, XAERO_WORLDMAP_CHANNEL,
+    MapFairPlayConfig, MixinConfigRef, ModDependencyKind, ModEntrypoint, ModEnvironment,
+    ModLoaderKind, ModSolveSide, ModifierOperation, VirtualProviderTable, CAVE_LAYER_Y,
+    FAIR_PLAY_TRACK_RADIUS, NO_MINIMAP_CODE,
+    XAERO_FAIR_PLAY_CODE, XAERO_MINIMAP_CHANNEL, XAERO_RESET_CODE, XAERO_WORLDMAP_CHANNEL,
 };
 use mod_adapter_core::version_compat::McVersion;
 
@@ -577,8 +579,19 @@ fn fabric_manifest_extracts_full_metadata() {
     let range = desc.declared_mc_range.expect("mc range parsed");
     assert!(range.contains(McVersion::V1_21_1));
     assert!(!range.contains(McVersion::V1_20_4));
-    assert_eq!(desc.mixin_configs, vec!["fabricharm.mixins.json"]);
-    assert_eq!(desc.entrypoints, vec!["com.fabricharm.FabricInit"]);
+    assert_eq!(
+        desc.mixin_configs,
+        vec![MixinConfigRef::universal("fabricharm.mixins.json")]
+    );
+    // Entrypoint key and language adapter are preserved, not flattened away.
+    assert_eq!(
+        desc.entrypoints,
+        vec![ModEntrypoint {
+            key: "main".to_string(),
+            adapter: "default".to_string(),
+            value: "com.fabricharm.FabricInit".to_string(),
+        }]
+    );
     let lib = desc
         .dependencies
         .iter()
@@ -598,7 +611,10 @@ fn neoforge_manifest_extracts_full_metadata() {
     let range = desc.declared_mc_range.expect("mc range parsed");
     assert!(range.contains(McVersion::V1_21_1));
     assert!(!range.contains(McVersion::V1_20_4));
-    assert_eq!(desc.mixin_configs, vec!["neoharm.mixins.json"]);
+    assert_eq!(
+        desc.mixin_configs,
+        vec![MixinConfigRef::universal("neoharm.mixins.json")]
+    );
     assert!(desc
         .dependencies
         .iter()
@@ -710,7 +726,7 @@ fn plan_detects_duplicate_mod_id_and_satisfies_present_deps() {
     // requires "mylibrary" (which is present, so no missing-dep flag).
     let a = jar(&[(
         "fabric.mod.json",
-        br#"{"id":"fabricharm","version":"1.0.0","depends":{"mylibrary":">=1.0"}}"#.as_slice(),
+        br#"{"schemaVersion":1,"id":"fabricharm","version":"1.0.0","depends":{"mylibrary":">=1.0"}}"#.as_slice(),
     )]);
     let b_toml = br#"modLoader="javafml"
 loaderVersion="[4.0.39]"
@@ -1084,4 +1100,388 @@ fn deeply_nested_toml_arrays_and_tables_fail_closed_without_stack_overflow() {
         scan_mod_jar(&header_jar),
         Err(JarScanError::Toml(_))
     ));
+}
+
+// ---------------------------------------------------------------------------
+// ⑧ Fabric Loader 0.19.5 metadata/order parity
+//
+// Every expectation below is pinned to the 0.19.5 bytecode in
+// `compat/fabric-probe/.cache/fabric-loader-0.19.5.jar`:
+// `ModMetadataParser.readModMetadata` (absent `schemaVersion` → v0),
+// `V1ModMetadataParser` (`readEnvironment`, `readEntrypoints`,
+// `readMixinConfigs`, `readNestedJarEntries`), `V0ModMetadataParser`
+// (`readMixins`, `side`, `requires`/`conflicts`) and
+// `MetadataVerifier.MOD_ID_PATTERN`.
+// ---------------------------------------------------------------------------
+
+fn fabric_manifest_jar(manifest: &str) -> Vec<u8> {
+    jar(&[("fabric.mod.json", manifest.as_bytes())])
+}
+
+fn scan_err(manifest: &str) -> String {
+    let bytes = fabric_manifest_jar(manifest);
+    match scan_mod_jar(&bytes) {
+        Ok(desc) => panic!(
+            "expected a rejected manifest, got mod '{}' ({from})",
+            desc.mod_id,
+            from = manifest
+        ),
+        Err(e) => e.reason().to_string(),
+    }
+}
+
+#[test]
+fn fabric_entrypoint_key_and_adapter_are_preserved() {
+    let bytes = fabric_manifest_jar(
+        r#"{"schemaVersion":1,"id":"epmod","version":"1.0.0",
+            "entrypoints":{
+                "main":["com.ep.Main"],
+                "client":[{"value":"com.ep.Client","adapter":"kotlin"}],
+                "preLaunch":[{"value":"com.ep.Pre"}]
+            }}"#,
+    );
+    let desc = scan_mod_jar(&bytes).expect("entrypoints parse");
+    assert_eq!(
+        desc.entrypoints,
+        vec![
+            ModEntrypoint {
+                key: "client".to_string(),
+                adapter: "kotlin".to_string(),
+                value: "com.ep.Client".to_string(),
+            },
+            ModEntrypoint {
+                key: "main".to_string(),
+                adapter: "default".to_string(),
+                value: "com.ep.Main".to_string(),
+            },
+            ModEntrypoint {
+                key: "preLaunch".to_string(),
+                adapter: "default".to_string(),
+                value: "com.ep.Pre".to_string(),
+            },
+        ]
+    );
+    assert!(desc.entrypoints[0].is_native_adapter());
+    let loom = ModEntrypoint {
+        key: "main".to_string(),
+        adapter: "loom:injected".to_string(),
+        value: "com.ep.Loom".to_string(),
+    };
+    assert!(!loom.is_native_adapter());
+}
+
+#[test]
+fn fabric_absent_schema_version_reads_schema_zero() {
+    // No `schemaVersion` ⇒ v0: `mixins` is the client/common/server object
+    // and the v1-only keys (`entrypoints`, `jars`, `environment`,
+    // `depends`) are not read.
+    let bytes = fabric_manifest_jar(
+        r#"{"id":"oldmod","version":"1.2","side":"client",
+            "mixins":{"client":["old.client.mixins.json"],"common":["old.mixins.json"]},
+            "entrypoints":{"main":["com.old.Ignored"]},
+            "jars":[{"file":"META-INF/jars/ignored.jar"}],
+            "environment":"server",
+            "depends":{"ignored_dep":">=1.0"}}"#,
+    );
+    let desc = scan_mod_jar(&bytes).expect("schema-0 manifest parses");
+    assert_eq!(desc.mod_id, "oldmod");
+    assert_eq!(desc.environment, ModEnvironment::Client);
+    // v1-only keys contribute nothing.
+    assert!(desc.entrypoints.is_empty(), "{:?}", desc.entrypoints);
+    assert!(desc.declared_nested_jars.is_empty());
+    assert!(
+        !desc.dependencies.iter().any(|d| d.mod_id == "ignored_dep"),
+        "{:?}",
+        desc.dependencies
+    );
+    assert_eq!(
+        desc.mixin_configs,
+        vec![
+            MixinConfigRef {
+                config: "old.client.mixins.json".to_string(),
+                environment: ModEnvironment::Client,
+            },
+            MixinConfigRef::universal("old.mixins.json"),
+        ]
+    );
+
+    // Schema 0 `mixins` is an object; the schema-1 array form is an error.
+    let err = scan_err(r#"{"id":"oldmod","version":"1.2","mixins":["old.mixins.json"]}"#);
+    assert!(err.contains("expected mixins to be an object"), "{err}");
+
+    // Schema 0 dependencies use `requires`/`conflicts` (`conflicts` = breaks).
+    let bytes = fabric_manifest_jar(
+        r#"{"id":"oldmod","version":"1.2","requires":{"mylib":">=1.0"},"conflicts":{"enemymod":"*"}}"#,
+    );
+    let desc = scan_mod_jar(&bytes).expect("schema-0 deps parse");
+    let requires = desc
+        .dependencies
+        .iter()
+        .find(|d| d.mod_id == "mylib")
+        .expect("requires edge");
+    assert!(requires.required);
+    let conflicts = desc
+        .dependencies
+        .iter()
+        .find(|d| d.mod_id == "enemymod")
+        .expect("conflicts edge");
+    assert_eq!(conflicts.kind, ModDependencyKind::Incompatible);
+}
+
+#[test]
+fn fabric_schema_one_mixins_errors_on_string_document_and_ignores_bad_entries() {
+    // Whole-document string form is a hard Fabric error: `mixins` must be an
+    // array.
+    let err = scan_err(r#"{"schemaVersion":1,"id":"mixmod","version":"1.0","mixins":"x.mixins.json"}"#);
+    assert!(err.contains("mixin configs must be in an array"), "{err}");
+
+    // Non-string/non-object entries are skipped (Fabric's warning path); a
+    // string entry is legal and unfiltered; `environment` is lowercased.
+    let bytes = fabric_manifest_jar(
+        r#"{"schemaVersion":1,"id":"mixmod","version":"1.0","mixins":[
+            "a.mixins.json", 3, null, true,
+            {"config":"b.mixins.json","environment":"CLIENT"}
+        ]}"#,
+    );
+    let desc = scan_mod_jar(&bytes).expect("bad mixin entries are ignored");
+    assert_eq!(
+        desc.mixin_configs,
+        vec![
+            MixinConfigRef::universal("a.mixins.json"),
+            MixinConfigRef {
+                config: "b.mixins.json".to_string(),
+                environment: ModEnvironment::Client,
+            },
+        ]
+    );
+
+    // Missing `config` and an unknown environment value are errors.
+    let err = scan_err(r#"{"schemaVersion":1,"id":"mixmod","version":"1.0","mixins":[{"environment":"client"}]}"#);
+    assert!(err.contains("missing mandatory key 'config'"), "{err}");
+    let err = scan_err(
+        r#"{"schemaVersion":1,"id":"mixmod","version":"1.0","mixins":[{"config":"c.mixins.json","environment":"both"}]}"#,
+    );
+    assert!(err.contains("invalid environment type: both"), "{err}");
+}
+
+#[test]
+fn fabric_environment_vocabulary_is_fabric_exact() {
+    // `both` is not Fabric vocabulary; `*`/empty/`client`/`server` are, and
+    // the value is lowercased before the comparison.
+    let err = scan_err(r#"{"schemaVersion":1,"id":"envmod","version":"1.0","environment":"both"}"#);
+    assert!(err.contains("invalid environment type: both"), "{err}");
+
+    for (declared, expected) in [
+        ("CLIENT", ModEnvironment::Client),
+        ("Server", ModEnvironment::Server),
+        ("*", ModEnvironment::Both),
+        ("", ModEnvironment::Both),
+    ] {
+        let manifest = format!(
+            r#"{{"schemaVersion":1,"id":"envmod","version":"1.0","environment":"{declared}"}}"#
+        );
+        let desc = scan_mod_jar(&fabric_manifest_jar(&manifest)).expect("environment parses");
+        assert_eq!(desc.environment, expected, "environment {declared:?}");
+    }
+}
+
+#[test]
+fn fabric_mod_id_and_version_validation_matches_loader_rules() {
+    // `MetadataVerifier.MOD_ID_PATTERN` = [a-z][a-z0-9-_]{1,63}.
+    for bad in [
+        r#"{"schemaVersion":1,"id":"1abc","version":"1.0"}"#,
+        r#"{"schemaVersion":1,"id":"_abc","version":"1.0"}"#,
+        r#"{"schemaVersion":1,"id":"Abc","version":"1.0"}"#,
+        r#"{"schemaVersion":1,"id":"a","version":"1.0"}"#,
+        r#"{"schemaVersion":1,"id":"bad_id","version":"1.0","provides":["1bad"]}"#,
+    ] {
+        let err = scan_err(bad);
+        assert!(
+            err.contains("invalid mod id") || err.contains("invalid provided mod id"),
+            "{bad}: {err}"
+        );
+    }
+    let long_id = "a".repeat(65);
+    let err = scan_err(&format!(
+        r#"{{"schemaVersion":1,"id":"{long_id}","version":"1.0"}}"#
+    ));
+    assert!(err.contains("invalid mod id"), "{err}");
+
+    // Two characters is the shortest legal id.
+    let desc = scan_mod_jar(&fabric_manifest_jar(
+        r#"{"schemaVersion":1,"id":"ab","version":"1.0"}"#,
+    ))
+    .expect("two-character id is legal");
+    assert_eq!(desc.mod_id, "ab");
+
+    // Version must be a non-empty string; non-SemVer text is preserved
+    // verbatim (Fabric falls back to `StringVersion`).
+    let err = scan_err(r#"{"schemaVersion":1,"id":"vermod","version":""}"#);
+    assert!(err.contains("version must be a non-empty string"), "{err}");
+    let desc = scan_mod_jar(&fabric_manifest_jar(
+        r#"{"schemaVersion":1,"id":"vermod","version":"20w14a-snapshot"}"#,
+    ))
+    .expect("non-semver version is accepted");
+    assert_eq!(desc.version, "20w14a-snapshot");
+
+    // A malformed dependency predicate fails the whole manifest.
+    let err = scan_err(
+        r#"{"schemaVersion":1,"id":"vermod","version":"1.0","depends":{"other":"not a version!"}}"#,
+    );
+    assert!(err.contains("depends.other"), "{err}");
+}
+
+#[test]
+fn fabric_declared_jars_are_scanned_outside_the_meta_inf_prefix() {
+    let nested = jar(&[(
+        "fabric.mod.json",
+        br#"{"schemaVersion":1,"id":"nestedlib","version":"2.0.0"}"#.as_slice(),
+    )]);
+    let outer_manifest = br#"{"schemaVersion":1,"id":"outermod","version":"1.0.0",
+        "jars":[{"file":"libs/nested-lib.jar"}],
+        "depends":{"nestedlib":">=2.0"}}"#;
+    let outer = jar(&[
+        ("fabric.mod.json", outer_manifest.as_slice()),
+        ("libs/nested-lib.jar", nested.as_slice()),
+    ]);
+    let desc = scan_mod_jar(&outer).expect("declared nested jar scans");
+    assert_eq!(desc.declared_nested_jars, vec!["libs/nested-lib.jar"]);
+    assert_eq!(
+        desc.nested_mod_ids(),
+        vec!["nestedlib"],
+        "{:?}",
+        desc.nested_candidates
+    );
+    // The nested member is not the outer archive's own identity…
+    assert_eq!(desc.declared_mod_ids, vec!["outermod"]);
+    // …but it satisfies the outer archive's dependency.
+    let plan = plan_dual_loader_mods_dir([("outer.jar", outer.as_slice())]);
+    assert!(plan.missing_dependencies.is_empty(), "{plan:?}");
+
+    // A declaration that names no member is a discovery error, like Fabric's
+    // "references missing nested jars".
+    let missing = jar(&[(
+        "fabric.mod.json",
+        br#"{"schemaVersion":1,"id":"outermod","version":"1.0.0","jars":[{"file":"libs/gone.jar"}]}"#
+            .as_slice(),
+    )]);
+    let err = scan_mod_jar(&missing).unwrap_err();
+    assert!(
+        err.reason().contains("references missing nested jar"),
+        "{}",
+        err.reason()
+    );
+
+    // `jars` must be an array of objects carrying `file`.
+    let err = scan_err(r#"{"schemaVersion":1,"id":"outermod","version":"1.0.0","jars":"x.jar"}"#);
+    assert!(err.contains("jar entries must be in an array"), "{err}");
+    let err = scan_err(r#"{"schemaVersion":1,"id":"outermod","version":"1.0.0","jars":[{}]}"#);
+    assert!(err.contains("missing mandatory key 'file'"), "{err}");
+    let err = scan_err(
+        r#"{"schemaVersion":1,"id":"outermod","version":"1.0.0","jars":[{"file":"../escape.jar"}]}"#,
+    );
+    assert!(err.contains("not a safe archive member path"), "{err}");
+}
+
+#[test]
+fn fabric_client_mixin_configs_are_excluded_on_server_only() {
+    let bytes = fabric_manifest_jar(
+        r#"{"schemaVersion":1,"id":"mixmod","version":"1.0.0","mixins":[
+            {"config":"client.mixins.json","environment":"client"},
+            {"config":"server.mixins.json","environment":"server"},
+            "both.mixins.json"
+        ]}"#,
+    );
+    let jars = [("mixmod-1.0.0.jar", bytes.as_slice())];
+
+    let server = plan_dual_loader_mods_dir_with_side_and_virtual_providers(
+        jars,
+        ModSolveSide::Server,
+        &VirtualProviderTable::canonical(),
+    );
+    assert_eq!(server.solve_side, ModSolveSide::Server);
+    assert_eq!(
+        server.all_mixin_configs(),
+        vec!["server.mixins.json", "both.mixins.json"]
+    );
+    assert_eq!(
+        server.excluded_mixin_configs(),
+        vec![MixinConfigRef {
+            config: "client.mixins.json".to_string(),
+            environment: ModEnvironment::Client,
+        }]
+    );
+    // The per-config environment is retained on the planned mod.
+    assert_eq!(server.unified_mods[0].mixin_configs.len(), 3);
+
+    let client = plan_dual_loader_mods_dir_with_side_and_virtual_providers(
+        jars,
+        ModSolveSide::Client,
+        &VirtualProviderTable::canonical(),
+    );
+    assert_eq!(
+        client.all_mixin_configs(),
+        vec!["client.mixins.json", "both.mixins.json"]
+    );
+    assert_eq!(client.excluded_mixin_configs().len(), 1);
+}
+
+#[test]
+fn mod_ordering_is_by_mod_id_not_jar_file_name() {
+    let aaa = jar(&[(
+        "fabric.mod.json",
+        br#"{"schemaVersion":1,"id":"aaa_mod","version":"1.0.0"}"#.as_slice(),
+    )]);
+    let zzz = jar(&[(
+        "fabric.mod.json",
+        br#"{"schemaVersion":1,"id":"zzz_mod","version":"1.0.0"}"#.as_slice(),
+    )]);
+    // File names deliberately invert the mod id order.
+    let plan = plan_dual_loader_mods_dir([
+        ("zzz-first.jar", aaa.as_slice()),
+        ("aaa-second.jar", zzz.as_slice()),
+    ]);
+    assert_eq!(plan.unified_mod_ids(), vec!["aaa_mod", "zzz_mod"]);
+    assert_eq!(
+        plan.unified_mods
+            .iter()
+            .map(|m| m.jar_name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["zzz-first.jar", "aaa-second.jar"]
+    );
+}
+
+#[test]
+fn duplicate_mod_ids_are_reported_as_fatal() {
+    let one = jar(&[(
+        "fabric.mod.json",
+        br#"{"schemaVersion":1,"id":"dupe","version":"1.0.0"}"#.as_slice(),
+    )]);
+    let two = jar(&[(
+        "fabric.mod.json",
+        br#"{"schemaVersion":1,"id":"dupe","version":"2.0.0"}"#.as_slice(),
+    )]);
+    let plan = plan_dual_loader_mods_dir([
+        ("dupe-two.jar", two.as_slice()),
+        ("dupe-one.jar", one.as_slice()),
+    ]);
+    assert!(plan.has_fatal_errors());
+    let fatal = plan.fatal_errors();
+    assert_eq!(fatal.len(), 1);
+    assert!(fatal[0].contains("dupe"), "{fatal:?}");
+    assert_eq!(
+        plan.duplicate_conflict_jars(),
+        ["dupe-one.jar", "dupe-two.jar"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+    );
+    // The first claimant in mod-id/jar-name order still occupies the table;
+    // the fatality is reported, not silently resolved.
+    assert_eq!(plan.unified_mod_ids(), vec!["dupe"]);
+    assert_eq!(plan.unified_mods[0].jar_name, "dupe-one.jar");
+
+    let clean = plan_dual_loader_mods_dir([("dupe-one.jar", one.as_slice())]);
+    assert!(!clean.has_fatal_errors());
+    assert!(clean.fatal_errors().is_empty());
 }

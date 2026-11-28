@@ -49,7 +49,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::data_loader::{parse_json, JsonValue};
-use crate::ecosystem_compat::{ModDependency, ModEnvironment};
+use crate::ecosystem_compat::{
+    environment_filter_key, parse_fabric_mixins, ModDependency, ModEntrypoint, ModEnvironment,
+};
 use crate::modpack::{self, ZipMemberEntry};
 use crate::neoforge_wire::{
     read_mc_string, read_varint, write_mc_string, write_varint, MAX_REGISTRY_DATA_NAME_LEN,
@@ -144,11 +146,13 @@ pub struct QuiltMeta {
     /// Minecraft dependency range from `quilt_loader.depends`, if present.
     pub mc_range: Option<String>,
     /// Mixin config member names declared by `quilt_loader.mixins` (all
-    /// string/array/object-map forms flattened).
+    /// string/array/object-map forms flattened). Quilt has no per-config
+    /// environment in this position, so every entry is unfiltered.
     pub mixin_configs: Vec<String>,
-    /// All `quilt_loader.entrypoints` arrays flattened (strings and
-    /// `{adapter, value}` objects contribute their `value`).
-    pub entrypoints: Vec<String>,
+    /// All `quilt_loader.entrypoints` declarations with their key and
+    /// language adapter preserved (strings default the adapter to
+    /// `"default"`, `{adapter, value}` objects keep both).
+    pub entrypoints: Vec<ModEntrypoint>,
     /// `quilt_loader.depends` (array and object-map forms) normalized onto
     /// [`ModDependency`]; `optional: true` and `only_if`/`unless`/`any`
     /// alternative containers become `required = false`.
@@ -394,7 +398,7 @@ pub fn parse_quilt_mod_json(bytes: &[u8]) -> Result<QuiltMeta, LoaderExtensionEr
         }
     }
 
-    let mut entrypoints = Vec::new();
+    let mut entrypoints: Vec<ModEntrypoint> = Vec::new();
     if let Some(ep) = loader.get("entrypoints") {
         let Some(ep_obj) = ep.as_object() else {
             return Err(err(format!(
@@ -408,14 +412,28 @@ pub fn parse_quilt_mod_json(bytes: &[u8]) -> Result<QuiltMeta, LoaderExtensionEr
                 )));
             };
             for item in items {
-                if let Some(s) = item.as_str() {
-                    entrypoints.push(s.to_string());
-                } else if let Some(v) = item
-                    .as_object()
-                    .and_then(|o| o.get("value"))
-                    .and_then(JsonValue::as_str)
-                {
-                    entrypoints.push(v.to_string());
+                if let Some(value) = item.as_str() {
+                    entrypoints.push(ModEntrypoint {
+                        key: ep_name.clone(),
+                        adapter: "default".to_string(),
+                        value: value.to_string(),
+                    });
+                } else if let Some(entry) = item.as_object() {
+                    let Some(value) = entry.get("value").and_then(JsonValue::as_str) else {
+                        return Err(err(format!(
+                            "{ctx}: bad entrypoint entry under '{ep_name}' (missing 'value')"
+                        )));
+                    };
+                    let adapter = entry
+                        .get("adapter")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("default")
+                        .to_string();
+                    entrypoints.push(ModEntrypoint {
+                        key: ep_name.clone(),
+                        adapter,
+                        value: value.to_string(),
+                    });
                 } else {
                     return Err(err(format!(
                         "{ctx}: bad entrypoint entry under '{ep_name}'"
@@ -692,12 +710,13 @@ struct JarInJarBudget {
     bytes: u64,
 }
 
-/// `fabric.mod.json` `jars[].file` path hygiene: must stay under
-/// `META-INF/` and name a `.jar` member — same traversal discipline as
-/// [`validate_jar_in_jar_path`] without the fixed `jarjar/` prefix.
+/// `fabric.mod.json` `jars[].file` path hygiene: a relative `.jar` member
+/// path — same traversal discipline as [`validate_jar_in_jar_path`] without
+/// the fixed prefix. Fabric resolves the entry against the mod root, so a
+/// declared member outside `META-INF/jars/` is legal and must not be
+/// silently dropped.
 fn fabric_nested_jar_path_ok(path: &str) -> bool {
     path.len() <= 512
-        && path.starts_with("META-INF/")
         && path.ends_with(".jar")
         && !path.starts_with('/')
         && !path.contains('\\')
@@ -707,9 +726,10 @@ fn fabric_nested_jar_path_ok(path: &str) -> bool {
             .any(|seg| seg.is_empty() || seg == "." || seg == "..")
 }
 
-/// Every `jars[].file` declared by this level's `fabric.mod.json` —
-/// best-effort: a missing/malformed manifest or `jars` field simply
-/// contributes no entries.
+/// Every `jars[].file` declared by this level's `fabric.mod.json`, resolved
+/// to real member names — best-effort: a missing/malformed manifest or
+/// `jars` field simply contributes no entries. A root-relative miss falls
+/// back to the historical `META-INF/jars/` prefix.
 fn fabric_nested_jar_paths(
     entries: &[ZipMemberEntry],
     jar_bytes: &[u8],
@@ -739,7 +759,19 @@ fn fabric_nested_jar_paths(
                 .and_then(JsonValue::as_str)
         })
         .filter(|file| fabric_nested_jar_path_ok(file))
-        .map(str::to_string)
+        .filter_map(|file| {
+            entries
+                .iter()
+                .any(|e| e.name == file)
+                .then(|| file.to_string())
+                .or_else(|| {
+                    let prefixed = format!("{JAR_IN_JAR_FABRIC_MEMBER_PREFIX}{file}");
+                    entries
+                        .iter()
+                        .any(|e| e.name == prefixed)
+                        .then_some(prefixed)
+                })
+        })
         .collect()
 }
 
@@ -902,23 +934,24 @@ pub fn validate_embedded_jar_path(path: &str) -> Result<(), LoaderExtensionError
     Ok(())
 }
 
-/// Normalize one `fabric.mod.json` `jars[]` `file`/`path` value onto an
-/// embedded-JAR member path: a bare file name resolves under
-/// [`JAR_IN_JAR_FABRIC_MEMBER_PREFIX`], an absolute-in-archive path must
-/// already sit under a recognized Jar-in-Jar prefix. `None` when the
-/// value cannot name a valid embedded JAR.
-fn normalize_fabric_jar_path(value: &str) -> Option<String> {
+/// Resolve one `fabric.mod.json` `jars[]` `file` value onto a real member
+/// path: Fabric resolves the entry against the mod root, so any safe
+/// relative `.jar` member wins; a root-relative miss falls back to the
+/// historical [`JAR_IN_JAR_FABRIC_MEMBER_PREFIX`] prefix. `None` when the
+/// value names no safe, present member.
+fn normalize_fabric_jar_path(value: &str, entries: &[ZipMemberEntry]) -> Option<String> {
     let value = value.trim();
-    if value.is_empty() || value.contains('\\') || value.contains('\0') {
+    if !fabric_nested_jar_path_ok(value) {
         return None;
     }
-    let candidate = if value.contains('/') {
-        value.trim_start_matches('/').to_string()
-    } else {
-        format!("{JAR_IN_JAR_FABRIC_MEMBER_PREFIX}{value}")
-    };
-    validate_embedded_jar_path(&candidate).ok()?;
-    Some(candidate)
+    if entries.iter().any(|e| e.name == value) {
+        return Some(value.to_string());
+    }
+    let prefixed = format!("{JAR_IN_JAR_FABRIC_MEMBER_PREFIX}{value}");
+    entries
+        .iter()
+        .any(|e| e.name == prefixed)
+        .then_some(prefixed)
 }
 
 /// Sorted, deduplicated, validated member paths of every embedded JAR
@@ -972,12 +1005,12 @@ pub(crate) fn embedded_jar_paths(
                     .and_then(JsonValue::as_array)
                 {
                     for jar in jars {
-                        let file = jar.as_object().and_then(|o| {
-                            o.get("file")
-                                .or_else(|| o.get("path"))
-                                .and_then(JsonValue::as_str)
-                        });
-                        if let Some(path) = file.and_then(normalize_fabric_jar_path) {
+                        let file = jar
+                            .as_object()
+                            .and_then(|o| o.get("file").and_then(JsonValue::as_str));
+                        if let Some(path) = file.and_then(|file| {
+                            normalize_fabric_jar_path(file, entries)
+                        }) {
                             paths.insert(path);
                         }
                     }
@@ -3056,35 +3089,23 @@ pub(crate) fn inspect_jar_extensions_with(
                     }
                 }
                 if let Some(mixins) = obj.get("mixins") {
-                    let mixin_values: Vec<&JsonValue> = match mixins {
-                        JsonValue::Array(items) => items.iter().collect(),
-                        JsonValue::String(_) => vec![mixins],
-                        _ => Vec::new(),
-                    };
-                    for mixin in mixin_values {
-                        match mixin {
-                            JsonValue::String(config) => {
-                                report
-                                    .mixin_config_environments
-                                    .entry(config.clone())
-                                    .or_insert_with(|| "*".to_string());
-                            }
-                            JsonValue::Object(mixin_obj) => {
-                                if let Some(config) = mixin_obj
-                                    .get("config")
-                                    .and_then(JsonValue::as_str)
-                                {
-                                    let environment = mixin_obj
-                                        .get("environment")
-                                        .and_then(JsonValue::as_str)
-                                        .unwrap_or("*");
-                                    report.mixin_config_environments.insert(
-                                        config.to_string(),
-                                        environment.to_string(),
-                                    );
-                                }
-                            }
-                            _ => {}
+                    // Shared with the primary manifest scan: schema-1 arrays
+                    // and schema-0 client/common/server objects both parse
+                    // under Fabric's vocabulary and case rules. A malformed
+                    // document contributes no filter here — the primary scan
+                    // already rejects it fail-closed.
+                    let schema_one = matches!(
+                        obj.get("schemaVersion").and_then(JsonValue::as_u64),
+                        Some(1)
+                    );
+                    if let Ok(parsed) = parse_fabric_mixins(mixins, schema_one, "fabric.mod.json")
+                    {
+                        for entry in parsed {
+                            let environment =
+                                environment_filter_key(entry.environment).to_string();
+                            report
+                                .mixin_config_environments
+                                .insert(entry.config, environment);
                         }
                     }
                 }

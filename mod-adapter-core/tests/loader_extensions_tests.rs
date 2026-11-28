@@ -142,9 +142,19 @@ fn quilt_mod_json_parses_loader_id_version_depends_environment() {
     );
     assert_eq!(meta.mc_range.as_deref(), Some(">=1.21.1"));
     assert_eq!(meta.mixin_configs, vec!["quilty.mixins.json"]);
+    // Quilt entrypoints keep key + adapter; a bare string is the `default`
+    // adapter, a `{value, adapter}` object keeps its declared adapter.
+    let entrypoints: Vec<(&str, &str, &str)> = meta
+        .entrypoints
+        .iter()
+        .map(|e| (e.key.as_str(), e.adapter.as_str(), e.value.as_str()))
+        .collect();
     assert_eq!(
-        meta.entrypoints,
-        vec!["com.example.Client", "com.example.Main"]
+        entrypoints,
+        vec![
+            ("client", "default", "com.example.Client"),
+            ("init", "default", "com.example.Main"),
+        ]
     );
     let dep_ids: Vec<&str> = meta.dependencies.iter().map(|d| d.mod_id.as_str()).collect();
     assert_eq!(
@@ -248,7 +258,14 @@ fn scan_mod_jar_classifies_quilt_jar_and_collects_extensions() {
     )));
     assert_eq!(desc.mod_id, "quiltest");
     assert_eq!(desc.version, "9.9");
-    assert_eq!(desc.entrypoints, vec!["com.example.Init"]);
+    assert_eq!(
+        desc.entrypoints,
+        vec![mod_adapter_core::ecosystem_compat::ModEntrypoint {
+            key: "init".to_string(),
+            adapter: "default".to_string(),
+            value: "com.example.Init".to_string(),
+        }]
+    );
     assert!(desc.extensions.quilt.is_some());
     assert_eq!(
         desc.extensions

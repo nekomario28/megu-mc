@@ -1409,10 +1409,74 @@ pub struct ModDependencyResolutionReport {
 pub type MissingDependencyPlan = ModDependencyResolutionReport;
 
 /// Side the dependency solver is planning for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ModSolveSide {
     Client,
+    /// Default: a plan without an explicit side is a dedicated-server plan,
+    /// matching [`plan_dual_loader_mods_dir`].
+    #[default]
     Server,
+}
+
+/// One loader-manifest entrypoint declaration: the key it registers under
+/// plus the language adapter that must resolve it.
+///
+/// Fabric's `entrypoints` (schema 1) and Quilt's `quilt_loader.entrypoints`
+/// both carry a key plus `{value, adapter}` pairs; flattening to the bare
+/// value loses which adapter (Java `default`, `kotlin`, a third-party
+/// adapter) has to resolve the reference, so both fields are preserved.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ModEntrypoint {
+    /// Entrypoint key: `main`, `client`, `server`, `preLaunch`, …
+    pub key: String,
+    /// Language adapter (`"default"` when the declaration omits it).
+    pub adapter: String,
+    /// Declared class/method reference exactly as written.
+    pub value: String,
+}
+
+impl ModEntrypoint {
+    /// `true` for the adapters whose resolution is a plain class lookup
+    /// (`default`, and Kotlin classes/objects via fabric-language-kotlin);
+    /// any other adapter stays declared but needs its own resolver.
+    pub fn is_native_adapter(&self) -> bool {
+        matches!(self.adapter.as_str(), "default" | "kotlin" | "kotlin-object")
+    }
+}
+
+/// One mixin config declaration plus the environment it applies to.
+///
+/// Fabric 0.19.5 parses `mixins[]` entries as `(config, environment)` pairs
+/// (`V1ModMetadataParser.readMixinConfigs`) and applies
+/// `getMixinConfigs(EnvType)` per config — a client-only config inside a
+/// universal mod must not be lifted into the dedicated-server surface.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MixinConfigRef {
+    /// Archive member name of the `*.mixins.json` config.
+    pub config: String,
+    /// Environment the config applies to (`*` when undeclared).
+    pub environment: ModEnvironment,
+}
+
+impl MixinConfigRef {
+    /// Unfiltered config (`environment` absent, `""` or `"*"`).
+    pub fn universal(config: impl Into<String>) -> Self {
+        Self {
+            config: config.into(),
+            environment: ModEnvironment::Both,
+        }
+    }
+
+    /// Whether this config applies on `side` — the per-config equivalent of
+    /// Fabric's `getMixinConfigs(EnvType)`.
+    pub fn active_on(&self, side: ModSolveSide) -> bool {
+        match (self.environment, side) {
+            (ModEnvironment::Both, _) => true,
+            (ModEnvironment::Client, ModSolveSide::Client) => true,
+            (ModEnvironment::Server, ModSolveSide::Server) => true,
+            _ => false,
+        }
+    }
 }
 
 /// Everything the unified mod table needs out of one JAR.
@@ -1436,15 +1500,24 @@ pub struct ModJarDescriptor {
     /// dependency's `versionRange`), parsed once so planners can call
     /// [`VersionRange::contains`] directly.
     pub declared_mc_range: Option<VersionRange>,
-    /// `*.mixins.json` configs declared by the loader manifest(s). These
-    /// feed [`crate::class_mixin_scanner`]'s class-limited scan, whose
+    /// `*.mixins.json` configs declared by the loader manifest(s), each with
+    /// the environment it applies to. These feed
+    /// [`crate::class_mixin_scanner`]'s class-limited scan, whose
     /// [`crate::mixin_lifter::MixinSite`]s flow into
     /// [`crate::mixin_lifter::lift_mixin_sites`] — the same pipeline for
-    /// Fabric Intermediary and NeoForge Mojang mappings.
-    pub mixin_configs: Vec<String>,
-    /// Fabric `entrypoints` (all arrays flattened; `{adapter, value}`
-    /// objects contribute their `value`). Empty for pure-Forge jars.
-    pub entrypoints: Vec<String>,
+    /// Fabric Intermediary and NeoForge Mojang mappings. A client-only config
+    /// is filtered out on a dedicated-server plan rather than lifted.
+    pub mixin_configs: Vec<MixinConfigRef>,
+    /// Fabric/Quilt `entrypoints` declarations, key and language adapter
+    /// preserved (`{adapter, value}` objects keep both fields). Empty for
+    /// pure-Forge jars.
+    pub entrypoints: Vec<ModEntrypoint>,
+    /// Nested JAR members declared by the archive itself — Fabric
+    /// `jars[].file`. These take precedence over the
+    /// `META-INF/jars/`-prefix heuristic when nested candidates are
+    /// resolved, so a declared member outside the conventional prefix is
+    /// still scanned.
+    pub declared_nested_jars: Vec<String>,
     /// Loader manifests physically present in this archive, in scan order.
     /// Quilt stays `quilt` here even though the aggregate loader class is the
     /// Fabric-family compatibility surface.
@@ -2312,8 +2385,10 @@ struct FabricMeta {
     version: String,
     environment: ModEnvironment,
     mc_range: Option<String>,
-    mixin_configs: Vec<String>,
-    entrypoints: Vec<String>,
+    mixin_configs: Vec<MixinConfigRef>,
+    entrypoints: Vec<ModEntrypoint>,
+    /// `jars[].file` members, schema 1 only.
+    declared_jars: Vec<String>,
     dependencies: Vec<ModDependency>,
     provides: Vec<String>,
 }
@@ -2353,11 +2428,272 @@ fn fabric_range_value(dep_val: &JsonValue, ctx: &str) -> Result<Option<String>, 
     }
 }
 
+/// Fabric `MetadataVerifier.MOD_ID_PATTERN`: `[a-z][a-z0-9-_]{1,63}` — must
+/// start with a lowercase letter, 2-64 characters total, lowercase
+/// alphanumerics plus `-`/`_` only.
 fn valid_fabric_mod_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 64
-        && id.bytes()
+    let bytes = id.as_bytes();
+    let Some((first, rest)) = bytes.split_first() else {
+        return false;
+    };
+    first.is_ascii_lowercase()
+        && (1..=63).contains(&rest.len())
+        && rest
+            .iter()
             .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+}
+
+/// Fabric `V1ModMetadataParser.readEnvironment`: lowercase the declared
+/// value, then only `""`, `"*"`, `"client"` and `"server"` are legal.
+/// `"both"` is not Fabric vocabulary and must reject.
+fn parse_fabric_environment(value: &str, ctx: &str) -> Result<ModEnvironment, JarScanError> {
+    match value.to_ascii_lowercase().as_str() {
+        "" | "*" => Ok(ModEnvironment::Both),
+        "client" => Ok(ModEnvironment::Client),
+        "server" => Ok(ModEnvironment::Server),
+        other => Err(jar_err(format!("{ctx}: invalid environment type: {other}"))),
+    }
+}
+
+/// Schema-1 `mixins`: an array of config names or `{config, environment}`
+/// objects. A whole-document string is an error (Fabric requires
+/// `BEGIN_ARRAY`); an entry of any other JSON type is ignored exactly like
+/// Fabric's `Invalid mixin entry type` warning, and an object without a
+/// string `config` is a missing-field error.
+fn parse_fabric_mixin_entries(
+    value: &JsonValue,
+    ctx: &str,
+) -> Result<Vec<MixinConfigRef>, JarScanError> {
+    let Some(items) = value.as_array() else {
+        return Err(jar_err(format!("{ctx}: mixin configs must be in an array")));
+    };
+    let mut out = Vec::new();
+    for item in items {
+        match item {
+            JsonValue::String(config) => out.push(MixinConfigRef::universal(config.clone())),
+            JsonValue::Object(entry) => {
+                let Some(config) = entry.get("config").and_then(JsonValue::as_str) else {
+                    return Err(jar_err(format!(
+                        "{ctx}: missing mandatory key 'config' in mixin entry"
+                    )));
+                };
+                let environment = match entry.get("environment") {
+                    None => ModEnvironment::Both,
+                    Some(value) => match value.as_str() {
+                        Some(text) => parse_fabric_environment(
+                            text,
+                            &format!("{ctx}: mixins[{config}].environment"),
+                        )?,
+                        // Fabric reads the environment token as a string and
+                        // reports a hard error otherwise.
+                        None => {
+                            return Err(jar_err(format!(
+                                "{ctx}: environment must be a string (mixins[{config}])"
+                            )))
+                        }
+                    },
+                };
+                out.push(MixinConfigRef {
+                    config: config.to_string(),
+                    environment,
+                });
+            }
+            // Fabric logs `Invalid mixin entry type` and skips the entry.
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+/// Schema-0 `mixins`: an object with `client` / `common` / `server` string
+/// arrays (`V0ModMetadataParser.readMixins`). Unknown keys are ignored,
+/// mirroring Fabric's `Invalid environment type` warning.
+fn parse_fabric_mixin_entries_v0(
+    value: &JsonValue,
+    ctx: &str,
+) -> Result<Vec<MixinConfigRef>, JarScanError> {
+    let Some(groups) = value.as_object() else {
+        return Err(jar_err(format!("{ctx}: expected mixins to be an object")));
+    };
+    let mut out = Vec::new();
+    for (key, environment) in [
+        ("client", ModEnvironment::Client),
+        ("common", ModEnvironment::Both),
+        ("server", ModEnvironment::Server),
+    ] {
+        let Some(group) = groups.get(key) else {
+            continue;
+        };
+        let Some(items) = group.as_array() else {
+            return Err(jar_err(format!(
+                "{ctx}: mixins.{key} must be an array of config strings"
+            )));
+        };
+        for item in items {
+            let Some(config) = item.as_str() else {
+                return Err(jar_err(format!(
+                    "{ctx}: mixins.{key} entries must be config strings"
+                )));
+            };
+            out.push(MixinConfigRef {
+                config: config.to_string(),
+                environment,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// One authority for `fabric.mod.json` `mixins`, shared by the primary
+/// manifest scan and the loader-extension scan so the environment
+/// vocabulary, case rules and schema distinction cannot drift. `schema_one`
+/// selects the schema-1 array form; schema 0 reads the object form.
+pub(crate) fn parse_fabric_mixins(
+    value: &JsonValue,
+    schema_one: bool,
+    ctx: &str,
+) -> Result<Vec<MixinConfigRef>, JarScanError> {
+    if schema_one {
+        parse_fabric_mixin_entries(value, ctx)
+    } else {
+        parse_fabric_mixin_entries_v0(value, ctx)
+    }
+}
+
+/// Environment filter key for a parsed mixin-config environment — the inverse
+/// of [`parse_fabric_environment`], using the spellings the mixin decorator
+/// compares against.
+pub(crate) fn environment_filter_key(environment: ModEnvironment) -> &'static str {
+    match environment {
+        ModEnvironment::Client => "client",
+        ModEnvironment::Server => "server",
+        ModEnvironment::Both => "*",
+    }
+}
+
+/// Schema-1 `entrypoints`: `{key: [value | {value, adapter}]}`. The key and
+/// the adapter are both preserved; a missing or non-string `value` is the
+/// missing-field error Fabric reports.
+fn parse_fabric_entrypoints(
+    value: &JsonValue,
+    ctx: &str,
+) -> Result<Vec<ModEntrypoint>, JarScanError> {
+    let Some(keys) = value.as_object() else {
+        return Err(jar_err(format!("{ctx}: entrypoints must be an object")));
+    };
+    let mut out = Vec::new();
+    for (key, list) in keys {
+        let Some(items) = list.as_array() else {
+            return Err(jar_err(format!("{ctx}: entrypoints.{key} must be an array")));
+        };
+        for item in items {
+            match item {
+                JsonValue::String(value) => out.push(ModEntrypoint {
+                    key: key.clone(),
+                    adapter: "default".to_string(),
+                    value: value.clone(),
+                }),
+                JsonValue::Object(entry) => {
+                    let Some(value) = entry.get("value").and_then(JsonValue::as_str) else {
+                        return Err(jar_err(format!(
+                            "{ctx}: entrypoint value must be present (entrypoints.{key})"
+                        )));
+                    };
+                    let adapter = match entry.get("adapter") {
+                        None => "default".to_string(),
+                        Some(adapter) => match adapter.as_str() {
+                            Some(adapter) => adapter.to_string(),
+                            None => {
+                                return Err(jar_err(format!(
+                                    "{ctx}: entrypoint adapter must be a string (entrypoints.{key})"
+                                )))
+                            }
+                        },
+                    };
+                    out.push(ModEntrypoint {
+                        key: key.clone(),
+                        adapter,
+                        value: value.to_string(),
+                    });
+                }
+                // Fabric warns (`Invalid entry in entrypoint metadata`) and
+                // skips the declaration.
+                _ => {}
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Fabric `V1ModMetadataParser.readNestedJarEntries`: array of
+/// `{"file": "<archive member>"}` objects. A non-array document, a
+/// non-object entry and a missing `file` are all hard errors; every other
+/// key is ignored (`Invalid entry in jar entry` warning).
+fn parse_fabric_nested_jars(value: &JsonValue, ctx: &str) -> Result<Vec<String>, JarScanError> {
+    let Some(items) = value.as_array() else {
+        return Err(jar_err(format!("{ctx}: jar entries must be in an array")));
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let Some(entry) = item.as_object() else {
+            return Err(jar_err(format!("{ctx}: invalid type for JAR entry")));
+        };
+        let Some(file) = entry.get("file").and_then(JsonValue::as_str) else {
+            return Err(jar_err(format!(
+                "{ctx}: missing mandatory key 'file' in JAR entry"
+            )));
+        };
+        let Some(path) = normalize_nested_jar_path(file) else {
+            return Err(jar_err(format!(
+                "{ctx}: nested JAR path '{file}' is not a safe archive member path"
+            )));
+        };
+        if !out.contains(&path) {
+            out.push(path);
+        }
+    }
+    Ok(out)
+}
+
+/// `jars[].file` hygiene: a relative `.jar` member path with no absolute
+/// prefix, backslash, NUL, or `.`/`..` segment — fail closed rather than
+/// resolve outside the archive.
+fn normalize_nested_jar_path(raw: &str) -> Option<String> {
+    let path = raw.trim();
+    if path.is_empty()
+        || path.len() > 512
+        || path.starts_with('/')
+        || path.contains('\\')
+        || path.contains('\0')
+        || !path.ends_with(".jar")
+        || path
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return None;
+    }
+    Some(path.to_string())
+}
+
+/// A declared `jars[].file` resolved against the archive's own members.
+/// Fabric resolves the entry relative to the mod root; a root-relative miss
+/// falls back to the historical `META-INF/jars/` convention so published
+/// mods that omitted the prefix still resolve.
+fn resolve_declared_nested_jar(
+    declared: &str,
+    entries: &[modpack::ZipMemberEntry],
+) -> Option<String> {
+    if entries.iter().any(|e| e.name == declared) {
+        return Some(declared.to_string());
+    }
+    let prefixed = format!(
+        "{}{declared}",
+        loader_extensions::JAR_IN_JAR_FABRIC_MEMBER_PREFIX
+    );
+    entries
+        .iter()
+        .any(|e| e.name == prefixed)
+        .then_some(prefixed)
 }
 
 fn parse_fabric_meta(bytes: &[u8]) -> Result<FabricMeta, JarScanError> {
@@ -2367,145 +2703,180 @@ fn parse_fabric_meta(bytes: &[u8]) -> Result<FabricMeta, JarScanError> {
     let obj = root
         .as_object()
         .ok_or_else(|| jar_err("fabric.mod.json: root must be an object"))?;
-    if let Some(sv) = obj.get("schemaVersion") {
-        match sv.as_u64() {
-            Some(1) => {}
-            Some(v) => {
+    // Absent `schemaVersion` is schema 0, not schema 1: Fabric defaults the
+    // counter to zero and dispatches to the v0 parser, whose key set
+    // (`mixins` object, `side`, `initializer`) differs from v1.
+    let schema_version = match obj.get("schemaVersion") {
+        None => 0u8,
+        Some(value) => {
+            let Some(number) = value.as_f64() else {
+                return Err(jar_err(
+                    "fabric.mod.json: \"schemaVersion\" must be a number",
+                ));
+            };
+            if number.fract() != 0.0 || number < 0.0 {
                 return Err(jar_err(format!(
-                    "fabric.mod.json: unsupported schemaVersion {v} (expected 1)"
-                )))
+                    "fabric.mod.json: invalid/unsupported schemaVersion {number}"
+                )));
             }
-            None => return Err(jar_err("fabric.mod.json: schemaVersion must be 1")),
+            match number as u64 {
+                0 => 0,
+                1 => 1,
+                other => {
+                    return Err(jar_err(format!(
+                        "fabric.mod.json: this loader does not support schemaVersion {other} (supported: 0, 1)"
+                    )))
+                }
+            }
         }
-    }
+    };
     let mod_id = json_map_str(obj, "id")
         .ok_or_else(|| jar_err("fabric.mod.json: missing string 'id'"))?
         .to_string();
     if !valid_fabric_mod_id(&mod_id) {
         return Err(jar_err(format!(
-            "fabric.mod.json: invalid mod id '{mod_id}'"
+            "fabric.mod.json: invalid mod id '{mod_id}' (lowercase [a-z][a-z0-9-_]{{1,63}})"
         )));
     }
     let version = json_map_str(obj, "version")
         .ok_or_else(|| jar_err("fabric.mod.json: missing string 'version'"))?
         .to_string();
-    let environment = match json_map_str(obj, "environment") {
-        None | Some("*") | Some("both") => ModEnvironment::Both,
-        Some("client") => ModEnvironment::Client,
-        Some("server") => ModEnvironment::Server,
-        Some(other) => {
-            return Err(jar_err(format!(
-                "fabric.mod.json: unknown environment '{other}'"
-            )))
-        }
-    };
+    // Fabric parses the version with `VersionParser.parse`, which falls back
+    // to an opaque `StringVersion` for non-SemVer text but rejects empty
+    // input outright.
+    if version.is_empty() {
+        return Err(jar_err("fabric.mod.json: version must be a non-empty string"));
+    }
 
     let mut dependencies = Vec::new();
     let mut mc_range = None;
-    for (table_key, kind) in [
-        ("depends", ModDependencyKind::Required),
-        ("recommends", ModDependencyKind::Optional),
-        ("suggests", ModDependencyKind::Suggested),
-        ("breaks", ModDependencyKind::Incompatible),
-        ("conflicts", ModDependencyKind::Discouraged),
-    ] {
-        let Some(table) = obj.get(table_key) else { continue };
-        let Some(table) = table.as_object() else {
-            return Err(jar_err(format!(
-                "fabric.mod.json: '{table_key}' must be an object"
-            )));
-        };
-        for (dep_id, dep_val) in table {
-            let range = fabric_range_value(
-                dep_val,
-                &format!("fabric.mod.json: '{table_key}.{dep_id}'"),
-            )?;
-            if dep_id == "minecraft" {
-                mc_range = range.clone();
-            }
-            dependencies.push(
-                ModDependency::new(dep_id.clone(), range, kind.is_required())
-                    .with_kind(kind)
-                    .with_owner(mod_id.clone())
-                    .with_loader(ManifestLoaderKind::Fabric),
-            );
-        }
-    }
-
     let mut provides = Vec::new();
-    if let Some(value) = obj.get("provides") {
-        let Some(items) = value.as_array() else {
-            return Err(jar_err("fabric.mod.json: 'provides' must be a string array"));
-        };
-        for item in items {
-            let Some(id) = item.as_str() else {
-                return Err(jar_err("fabric.mod.json: 'provides' entries must be strings"));
-            };
-            if !valid_fabric_mod_id(id) {
-                return Err(jar_err(format!(
-                    "fabric.mod.json: invalid provided mod id '{id}'"
-                )));
-            }
-            provides.push(id.to_string());
-        }
-    }
-
     let mut entrypoints = Vec::new();
-    if let Some(ep) = obj.get("entrypoints") {
-        let Some(ep_obj) = ep.as_object() else {
-            return Err(jar_err("fabric.mod.json: 'entrypoints' must be an object"));
+    let mut declared_jars = Vec::new();
+    let environment;
+    let mixin_configs;
+
+    if schema_version == 0 {
+        // Schema 0 has no `environment`/`entrypoints`/`jars`/`provides`: the
+        // side comes from `side`, dependencies from `requires`/`conflicts`,
+        // and mixins from the client/common/server object.
+        environment = match obj.get("side") {
+            None => ModEnvironment::Both,
+            Some(value) => match value.as_str() {
+                Some("client") => ModEnvironment::Client,
+                Some("server") => ModEnvironment::Server,
+                // `universal`, an unknown spelling and a non-string value all
+                // warn in Fabric; only the exact lowercase spellings apply.
+                _ => ModEnvironment::Both,
+            },
         };
-        for (ep_name, list) in ep_obj {
-            let Some(items) = list.as_array() else {
+        for (table_key, kind) in [
+            ("requires", ModDependencyKind::Required),
+            ("conflicts", ModDependencyKind::Incompatible),
+        ] {
+            let Some(table) = obj.get(table_key) else { continue };
+            let Some(table) = table.as_object() else {
                 return Err(jar_err(format!(
-                    "fabric.mod.json: entrypoints.{ep_name} must be an array"
+                    "fabric.mod.json: '{table_key}' must be an object containing dependencies"
                 )));
+            };
+            for (dep_id, dep_val) in table {
+                let range = fabric_range_value(
+                    dep_val,
+                    &format!("fabric.mod.json: '{table_key}.{dep_id}'"),
+                )?;
+                if dep_id == "minecraft" {
+                    mc_range = range.clone();
+                }
+                dependencies.push(
+                    ModDependency::new(dep_id.clone(), range, kind.is_required())
+                        .with_kind(kind)
+                        .with_owner(mod_id.clone())
+                        .with_loader(ManifestLoaderKind::Fabric),
+                );
+            }
+        }
+        mixin_configs = match obj.get("mixins") {
+            None => Vec::new(),
+            Some(value) => parse_fabric_mixin_entries_v0(value, "fabric.mod.json")?,
+        };
+    } else {
+        environment = match obj.get("environment") {
+            None => ModEnvironment::Both,
+            Some(value) => match value.as_str() {
+                Some(text) => parse_fabric_environment(text, "fabric.mod.json")?,
+                None => {
+                    return Err(jar_err("fabric.mod.json: environment must be a string"))
+                }
+            },
+        };
+        for (table_key, kind) in [
+            ("depends", ModDependencyKind::Required),
+            ("recommends", ModDependencyKind::Optional),
+            ("suggests", ModDependencyKind::Suggested),
+            ("breaks", ModDependencyKind::Incompatible),
+            ("conflicts", ModDependencyKind::Discouraged),
+        ] {
+            let Some(table) = obj.get(table_key) else { continue };
+            let Some(table) = table.as_object() else {
+                return Err(jar_err(format!(
+                    "fabric.mod.json: '{table_key}' must be an object"
+                )));
+            };
+            for (dep_id, dep_val) in table {
+                let range = fabric_range_value(
+                    dep_val,
+                    &format!("fabric.mod.json: '{table_key}.{dep_id}'"),
+                )?;
+                // Fabric parses every declared predicate up front and fails
+                // the whole manifest when one is malformed.
+                if let Some(range) = &range {
+                    VersionRange::parse(range).map_err(|e| {
+                        jar_err(format!(
+                            "fabric.mod.json: '{table_key}.{dep_id}' version '{range}' is invalid ({})",
+                            e.reason()
+                        ))
+                    })?;
+                }
+                if dep_id == "minecraft" {
+                    mc_range = range.clone();
+                }
+                dependencies.push(
+                    ModDependency::new(dep_id.clone(), range, kind.is_required())
+                        .with_kind(kind)
+                        .with_owner(mod_id.clone())
+                        .with_loader(ManifestLoaderKind::Fabric),
+                );
+            }
+        }
+
+        if let Some(value) = obj.get("provides") {
+            let Some(items) = value.as_array() else {
+                return Err(jar_err("fabric.mod.json: 'provides' must be a string array"));
             };
             for item in items {
-                if let Some(s) = item.as_str() {
-                    entrypoints.push(s.to_string());
-                } else if let Some(v) = item
-                    .as_object()
-                    .and_then(|o| o.get("value"))
-                    .and_then(JsonValue::as_str)
-                {
-                    entrypoints.push(v.to_string());
-                } else {
+                let Some(id) = item.as_str() else {
+                    return Err(jar_err("fabric.mod.json: 'provides' entries must be strings"));
+                };
+                if !valid_fabric_mod_id(id) {
                     return Err(jar_err(format!(
-                        "fabric.mod.json: bad entrypoint entry under '{ep_name}'"
+                        "fabric.mod.json: invalid provided mod id '{id}'"
                     )));
                 }
+                provides.push(id.to_string());
             }
         }
-    }
 
-    let mut mixin_configs = Vec::new();
-    match obj.get("mixins") {
-        None => {}
-        Some(JsonValue::Array(items)) => {
-            for item in items {
-                if let Some(s) = item.as_str() {
-                    mixin_configs.push(s.to_string());
-                } else if let Some(cfg) = item
-                    .as_object()
-                    .and_then(|o| o.get("config"))
-                    .and_then(JsonValue::as_str)
-                {
-                    mixin_configs.push(cfg.to_string());
-                } else {
-                    return Err(jar_err(
-                        "fabric.mod.json: bad 'mixins' entry (expected string or {config})",
-                    ));
-                }
-            }
+        if let Some(value) = obj.get("entrypoints") {
+            entrypoints = parse_fabric_entrypoints(value, "fabric.mod.json")?;
         }
-        // `"mixins": "mod.mixins.json"` shorthand.
-        Some(JsonValue::String(s)) => mixin_configs.push(s.clone()),
-        Some(_) => {
-            return Err(jar_err(
-                "fabric.mod.json: 'mixins' must be an array or string",
-            ))
+        if let Some(value) = obj.get("jars") {
+            declared_jars = parse_fabric_nested_jars(value, "fabric.mod.json")?;
         }
+        mixin_configs = match obj.get("mixins") {
+            None => Vec::new(),
+            Some(value) => parse_fabric_mixin_entries(value, "fabric.mod.json")?,
+        };
     }
 
     Ok(FabricMeta {
@@ -2515,6 +2886,7 @@ fn parse_fabric_meta(bytes: &[u8]) -> Result<FabricMeta, JarScanError> {
         mc_range,
         mixin_configs,
         entrypoints,
+        declared_jars,
         dependencies,
         provides,
     })
@@ -2723,6 +3095,37 @@ fn dedup_keep_order(list: Vec<String>) -> Vec<String> {
     list.into_iter().filter(|s| seen.insert(s.clone())).collect()
 }
 
+/// Merge one loader manifest's mixin declarations into the descriptor list
+/// with declaration order preserved. The same config declared twice for
+/// different environments widens to `Both`: it is applied on both sides
+/// because at least one declaration says so.
+fn push_mixin_configs(
+    out: &mut Vec<MixinConfigRef>,
+    entries: impl IntoIterator<Item = MixinConfigRef>,
+) {
+    for entry in entries {
+        match out.iter_mut().find(|e| e.config == entry.config) {
+            Some(existing) => {
+                if existing.environment != entry.environment {
+                    existing.environment = ModEnvironment::Both;
+                }
+            }
+            None => out.push(entry),
+        }
+    }
+}
+
+fn push_entrypoints(
+    out: &mut Vec<ModEntrypoint>,
+    entries: impl IntoIterator<Item = ModEntrypoint>,
+) {
+    for entry in entries {
+        if !out.contains(&entry) {
+            out.push(entry);
+        }
+    }
+}
+
 fn manifest_implementation_version(bytes: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(bytes).ok()?;
     let mut unfolded = String::new();
@@ -2759,9 +3162,17 @@ fn substitute_file_jar_version(version: &mut String, implementation_version: Opt
 /// is isolated in `isolated` while the healthy outer archive and valid sibling
 /// candidates survive; JarJar metadata still supplies an artifact/version
 /// fallback for library JARs that carry no loader manifest.
+///
+/// `declared_paths` are the archive's own `fabric.mod.json` `jars[].file`
+/// members, resolved to real member names. They are authoritative: a
+/// declared member is scanned even when the `META-INF/jars/`-prefix
+/// heuristic would not have picked it up, and the nested JAR's own manifest
+/// id/version override the JarJar artifact fallback.
 fn scan_nested_candidates(
     jar_bytes: &[u8],
     display: &str,
+    entries: &[modpack::ZipMemberEntry],
+    declared_paths: &[String],
 ) -> Result<(Vec<NestedModCandidate>, Vec<IsolatedNestedJar>), JarScanError> {
     let report = loader_extensions::extract_embedded_jars(jar_bytes, display)
         .map_err(|e| jar_err(e.reason()))?;
@@ -2780,9 +3191,33 @@ fn scan_nested_candidates(
             }
         })
         .collect();
+    // Decompressed bytes of every embedded member, keyed by member path, so
+    // declared members can be added without a second read of the same ZIP.
+    let mut members: Vec<loader_extensions::EmbeddedJarContent> = report.jars.clone();
+    for declared in declared_paths {
+        if members.iter().any(|m| &m.member_path == declared) {
+            continue;
+        }
+        let Some(entry) = entries.iter().find(|e| e.name == *declared) else {
+            continue;
+        };
+        match modpack::read_zip_member(jar_bytes, entry, display) {
+            Ok(bytes) => members.push(loader_extensions::EmbeddedJarContent {
+                path: format!("{display}!{declared}"),
+                member_path: declared.clone(),
+                depth: 1,
+                bytes,
+            }),
+            Err(e) => isolated.push(IsolatedNestedJar {
+                path: declared.clone(),
+                reason: format!("{display}: {declared}: {}", e.reason()),
+            }),
+        }
+    }
+    members.sort_by(|a, b| a.path.cmp(&b.path));
     let inspection = loader_extensions::inspect_jar_in_jar(jar_bytes, display).unwrap_or_default();
     let mut candidates = Vec::new();
-    for embedded in &report.jars {
+    for embedded in &members {
         let sha256 = megu_core::crypto::sha256_hex(&embedded.bytes);
         let parent_chain = embedded
             .path
@@ -2947,6 +3382,24 @@ pub fn scan_mod_jar_named(
     .map_err(|e| jar_err(e.reason()))?;
     let quilt = extensions.quilt.clone();
 
+    // Declared `jars[].file` members are authoritative: Fabric reports a
+    // missing nested jar as a discovery error, and the resolved member path
+    // (root relative, `META-INF/jars/` fallback) replaces the prefix
+    // heuristic when nested candidates are resolved.
+    let mut declared_nested_jars: Vec<String> = Vec::new();
+    if let Some(f) = &fabric {
+        for declared in &f.declared_jars {
+            let resolved = resolve_declared_nested_jar(declared, &entries).ok_or_else(|| {
+                jar_err(format!(
+                    "{display}: fabric.mod.json references missing nested jar '{declared}'"
+                ))
+            })?;
+            if !declared_nested_jars.contains(&resolved) {
+                declared_nested_jars.push(resolved);
+            }
+        }
+    }
+
     if fabric.is_none() && forge.is_none() && quilt.is_none() {
         if has_pack_mcmeta || has_data_dir {
             return Ok(ModJarDescriptor {
@@ -2958,6 +3411,7 @@ pub fn scan_mod_jar_named(
                 declared_mc_range: None,
                 mixin_configs: Vec::new(),
                 entrypoints: Vec::new(),
+                declared_nested_jars: Vec::new(),
                 loader_manifests: Vec::new(),
                 dependencies: Vec::new(),
                 nested_candidates: Vec::new(),
@@ -3046,25 +3500,50 @@ pub fn scan_mod_jar_named(
         })?),
         None => None,
     };
-    let mixin_configs = dedup_keep_order(
+    let mut mixin_configs: Vec<MixinConfigRef> = Vec::new();
+    push_mixin_configs(
+        &mut mixin_configs,
         fabric
             .as_ref()
             .map(|f| f.mixin_configs.clone())
-            .unwrap_or_default()
-            .into_iter()
-            .chain(
-                quilt
-                    .as_ref()
-                    .map(|q| q.mixin_configs.clone())
-                    .unwrap_or_default(),
-            )
-            .chain(
-                forge
-                    .as_ref()
-                    .map(|f| f.mixin_configs.clone())
-                    .unwrap_or_default(),
-            )
-            .collect(),
+            .unwrap_or_default(),
+    );
+    let quilt_mixins: Vec<MixinConfigRef> = quilt
+        .as_ref()
+        .map(|q| {
+            q.mixin_configs
+                .iter()
+                .cloned()
+                .map(MixinConfigRef::universal)
+                .collect()
+        })
+        .unwrap_or_default();
+    push_mixin_configs(&mut mixin_configs, quilt_mixins);
+    let forge_mixins: Vec<MixinConfigRef> = forge
+        .as_ref()
+        .map(|f| {
+            f.mixin_configs
+                .iter()
+                .cloned()
+                .map(MixinConfigRef::universal)
+                .collect()
+        })
+        .unwrap_or_default();
+    push_mixin_configs(&mut mixin_configs, forge_mixins);
+    let mut entrypoints: Vec<ModEntrypoint> = Vec::new();
+    push_entrypoints(
+        &mut entrypoints,
+        fabric
+            .as_ref()
+            .map(|f| f.entrypoints.clone())
+            .unwrap_or_default(),
+    );
+    push_entrypoints(
+        &mut entrypoints,
+        quilt
+            .as_ref()
+            .map(|q| q.entrypoints.clone())
+            .unwrap_or_default(),
     );
     let dependencies = merge_dependencies(
         merge_dependencies(
@@ -3086,7 +3565,8 @@ pub fn scan_mod_jar_named(
     // Jar-in-Jar members stay independent solver candidates. Their ids are
     // *not* flattened into the outer JAR's own identity — doing so lets a
     // rejected outer JAR poison a valid sibling or hides version conflicts.
-    let (nested_candidates, isolated_nested_jars) = scan_nested_candidates(jar_bytes, display)?;
+    let (nested_candidates, isolated_nested_jars) =
+        scan_nested_candidates(jar_bytes, display, &entries, &declared_nested_jars)?;
 
     let loader_manifests = {
         let mut manifests = Vec::new();
@@ -3114,18 +3594,9 @@ pub fn scan_mod_jar_named(
         environment,
         declared_mc_range,
         mixin_configs,
+        entrypoints,
+        declared_nested_jars,
         loader_manifests,
-        entrypoints: fabric
-            .map(|f| f.entrypoints)
-            .unwrap_or_default()
-            .into_iter()
-            .chain(
-                quilt
-                    .as_ref()
-                    .map(|q| q.entrypoints.clone())
-                    .unwrap_or_default(),
-            )
-            .collect(),
         dependencies,
         nested_candidates,
         isolated_nested_jars,
@@ -3158,9 +3629,11 @@ pub struct PlannedMod {
     pub environment: ModEnvironment,
     pub declared_mc_range: Option<VersionRange>,
     /// `*.mixins.json` configs handed to
-    /// [`crate::class_mixin_scanner`] → [`crate::mixin_lifter`].
-    pub mixin_configs: Vec<String>,
-    pub entrypoints: Vec<String>,
+    /// [`crate::class_mixin_scanner`] → [`crate::mixin_lifter`], each with
+    /// the environment it applies to.
+    pub mixin_configs: Vec<MixinConfigRef>,
+    /// Entrypoint declarations with key and language adapter preserved.
+    pub entrypoints: Vec<ModEntrypoint>,
     pub dependencies: Vec<ModDependency>,
     /// Independent nested candidates carried by this archive.
     pub nested_candidates: Vec<NestedModCandidate>,
@@ -3196,6 +3669,10 @@ pub struct MissingDependency {
 /// Result of planning a mixed Fabric + NeoForge `mods/` directory.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DualLoaderPlan {
+    /// Side this plan was solved for. Per-config mixin environments are
+    /// filtered against it — a client-only `*.mixins.json` inside a
+    /// both-sides mod never reaches the dedicated-server lift surface.
+    pub solve_side: ModSolveSide,
     /// Merged native/Tier-2 mod table, sorted by mod id. Contains both
     /// [`ModLoaderKind::Fabric`] and [`ModLoaderKind::NeoForge`] entries —
     /// they coexist in one table; their `mixin_configs` (Intermediary for
@@ -3227,15 +3704,74 @@ pub struct DualLoaderPlan {
 }
 
 impl DualLoaderPlan {
-    /// Every mixin config the unified table declares, deduplicated in plan
-    /// order — the names [`crate::class_mixin_scanner`] looks up.
+    /// Every mixin config the unified table declares *for this plan's side*,
+    /// deduplicated in plan order — the names
+    /// [`crate::class_mixin_scanner`] looks up. Client-only configs are
+    /// excluded from a dedicated-server plan and vice versa.
     pub fn all_mixin_configs(&self) -> Vec<String> {
+        self.all_mixin_configs_for_side(self.solve_side)
+    }
+
+    /// [`Self::all_mixin_configs`] for an explicit side.
+    pub fn all_mixin_configs_for_side(&self, side: ModSolveSide) -> Vec<String> {
         dedup_keep_order(
             self.unified_mods
                 .iter()
-                .flat_map(|m| m.mixin_configs.clone())
+                .flat_map(|m| m.mixin_configs.iter())
+                .filter(|config| config.active_on(side))
+                .map(|config| config.config.clone())
                 .collect(),
         )
+    }
+
+    /// Declared mixin configs that this plan's side excludes because they
+    /// belong to the other environment, in plan order.
+    pub fn excluded_mixin_configs(&self) -> Vec<MixinConfigRef> {
+        let mut out = Vec::new();
+        for config in self
+            .unified_mods
+            .iter()
+            .flat_map(|m| m.mixin_configs.iter())
+            .filter(|config| !config.active_on(self.solve_side))
+        {
+            if !out.contains(config) {
+                out.push(config.clone());
+            }
+        }
+        out
+    }
+
+    /// Launch-blocking conditions, spelled the way Fabric reports them.
+    ///
+    /// Duplicate mod ids are fatal in Fabric Loader (the resolver aborts
+    /// rather than picking a winner); every other diagnostic in this plan is
+    /// recoverable, so the caller decides whether to abort the launch or run
+    /// the one-click recovery path.
+    pub fn fatal_errors(&self) -> Vec<String> {
+        self.duplicate_conflicts
+            .iter()
+            .map(|conflict| {
+                format!(
+                    "duplicate mod id '{}' declared by {:?}",
+                    conflict.mod_id, conflict.jar_names
+                )
+            })
+            .collect()
+    }
+
+    /// `true` when [`Self::fatal_errors`] is non-empty.
+    pub fn has_fatal_errors(&self) -> bool {
+        !self.duplicate_conflicts.is_empty()
+    }
+
+    /// Jar file names whose mod id is claimed by more than one live JAR.
+    /// Neither claimant is safe to admit: the loader cannot resolve which
+    /// metadata/content set the id owns.
+    pub fn duplicate_conflict_jars(&self) -> BTreeSet<String> {
+        self.duplicate_conflicts
+            .iter()
+            .flat_map(|conflict| conflict.jar_names.iter().cloned())
+            .collect()
     }
 
     /// Mod ids present in the unified table (primary ids).
@@ -3549,7 +4085,10 @@ fn deterministic_load_order(
 /// - reports corrupt/unscannable archives in `rejected_jars` (fail closed
 ///   — a bad JAR is loudly listed, never silently skipped);
 /// - records mod ids claimed by multiple live JARs in
-///   `duplicate_conflicts` (first claimant in file-name order wins);
+///   `duplicate_conflicts` (the first claimant in mod-id order wins, jar file
+///   name only breaking ties). A duplicate id is fatal in Fabric Loader —
+///   [`DualLoaderPlan::fatal_errors`] surfaces it for the caller to abort on
+///   or hand to the recovery UI;
 /// - flags required dependencies no live JAR provides in
 ///   `missing_dependencies` (loader/game ids in
 ///   [`RUNTIME_PROVIDED_MOD_IDS`] are always satisfied).
@@ -3578,6 +4117,7 @@ where
     jars.sort_by(|a, b| a.0.cmp(b.0));
 
     let mut plan = DualLoaderPlan::default();
+    plan.solve_side = solve_side;
     let mut candidates: Vec<PlannedMod> = Vec::new();
 
     for (name, bytes) in jars {
@@ -3617,10 +4157,33 @@ where
         }
     }
 
+    // Skipped tables follow the same mod-id order as the unified table, so
+    // two file-name orderings of the same mods/ directory cannot change a
+    // report.
+    for skipped in [
+        &mut plan.skipped_client_only,
+        &mut plan.skipped_superseded,
+    ] {
+        skipped.sort_by(|a, b| {
+            a.mod_id
+                .cmp(&b.mod_id)
+                .then_with(|| a.jar_name.cmp(&b.jar_name))
+        });
+    }
+
     // Duplicate resolution is two-pass by design: effective primary ids are
     // solved before secondary aliases are claimed. Thus a JAR rejected for a
     // duplicate primary id can never poison a valid sibling merely because it
     // also declares a secondary alias first in scan order.
+    //
+    // Claim order is mod id first, jar file name only as the tie-break inside
+    // one id: Fabric orders mods by id, not by the file name the user happened
+    // to download them under.
+    candidates.sort_by(|a, b| {
+        a.mod_id
+            .cmp(&b.mod_id)
+            .then_with(|| a.jar_name.cmp(&b.jar_name))
+    });
     let mut keep = vec![true; candidates.len()];
     let mut conflict_pairs: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut primary_claimed: BTreeMap<String, usize> = BTreeMap::new();

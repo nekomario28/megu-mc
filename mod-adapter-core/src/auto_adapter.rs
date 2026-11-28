@@ -4133,6 +4133,31 @@ mod tests {
     }
 
     #[test]
+    fn fabric_schema_zero_client_mixin_object_still_filters_on_server() {
+        // No `schemaVersion` ⇒ schema 0, where `mixins` is the
+        // client/common/server object. The `client` group must reach the same
+        // server-side exclusion filter as the schema-1 `{environment:
+        // "client"}` form.
+        let manifest = r#"{"id":"oldclientmix","version":"1.0.0","side":"client",
+            "mixins":{"client":["client.mixins.json"]}}"#;
+        let config = br#"{"package":"com.oldclientmix.mixin","mixins":["ClientOnlyMixin"]}"#;
+        let bytes = jar(&[
+            ("fabric.mod.json", manifest.as_bytes()),
+            ("client.mixins.json", config.as_slice()),
+        ]);
+        let entries = zip_member_list(&bytes, "oldclientmix.jar").expect("zip entries");
+        let descriptor = scan_mod_jar_named(&bytes, "oldclientmix.jar").expect("descriptor");
+        assert_eq!(descriptor.environment, ModEnvironment::Client);
+        let excluded = client_environment_mixin_classes(
+            &bytes,
+            "oldclientmix.jar",
+            &entries,
+            Some(&descriptor),
+        );
+        assert!(excluded.contains("com/oldclientmix/mixin/ClientOnlyMixin"), "{excluded:?}");
+    }
+
+    #[test]
     fn unliftable_mixin_jar_gets_tier3_with_named_blocker() {
         let result =
             auto_adapt_jar_bytes(&unliftable_mixin_jar(), "badmod-1.0.jar", &opts()).unwrap();
