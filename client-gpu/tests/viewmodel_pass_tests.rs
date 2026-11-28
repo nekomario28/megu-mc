@@ -82,6 +82,18 @@ fn deg(degrees: f32) -> f32 {
     degrees * std::f32::consts::PI / 180.0
 }
 
+fn assert_translate_near(op: HandTransformOp, expected: [f32; 3]) {
+    let HandTransformOp::Translate(actual) = op else {
+        panic!("expected Translate({expected:?}), got {op:?}");
+    };
+    for (actual, expected) in actual.into_iter().zip(expected) {
+        assert!(
+            (actual - expected).abs() < 1e-5,
+            "expected Translate({expected:?}), got {actual:?}"
+        );
+    }
+}
+
 /// Compare two summary poses, allowing for the float noise the chain's
 /// rotations leave in the Euler decomposition and the column norms.
 fn assert_pose_matches(actual: ViewmodelPose, expected: ViewmodelPose) {
@@ -237,10 +249,20 @@ fn eat_and_drink_poses_reach_mouth_with_rhythmic_bob() {
         assert_pose_matches(pose(&vm, 0.0), rest);
         vm.use_progress = 0.5;
         let using = pose(&vm, 0.0);
-        // `applyEatTransform` carries the food `0.6` blocks toward the
-        // off-hand and pulls it back toward the mouth.
+        // `applyEatOrDrinkTransform` is the ordered vanilla chain: remaining-
+        // fraction chew jiggle, `(0.6, -0.5, 0) * (1 - fraction^27)`, the
+        // 90/10/30 degree rotations, then `applyItemArmTransform`. The pose's
+        // camera-space Z is a rotational composition, not a vanilla constant.
         assert!(using.translation[0] < rest.translation[0] - 0.5);
-        assert!(using.translation[2] > rest.translation[2] + 0.10);
+        let ops = viewmodel_transform_chain(&vm, ArmModel::Wide);
+        let ops = ops.ops();
+        assert_eq!(ops.len(), 8);
+        assert_translate_near(ops[1], [0.0, 0.1, 0.0]);
+        assert_translate_near(ops[2], [0.6, -0.5, 0.0]);
+        assert_eq!(ops[3], HandTransformOp::RotateY(deg(90.0)));
+        assert_eq!(ops[4], HandTransformOp::RotateX(deg(10.0)));
+        assert_eq!(ops[5], HandTransformOp::RotateZ(deg(30.0)));
+        assert_eq!(ops[6], HandTransformOp::Translate([0.56, -0.52, -0.72]));
 
         // The chew runs on the remaining use fraction, so two phases of the
         // bite give different poses.
@@ -291,7 +313,7 @@ fn bow_and_crossbow_pull_back_with_charge_tremor() {
         assert!(matches!(ops[ops.len() - 2], HandTransformOp::RotateY(_)));
         assert_eq!(
             ops[ops.len() - 1],
-            HandTransformOp::Translate([0.0, 0.28, 0.0])
+            HandTransformOp::Translate([0.0, 0.0, 0.0])
         );
         // The closing `Axis.YN` turn happens *after* the `Z` stretch, so the
         // column norms are not the per-axis scale: `RotY(45°)` mixes the
@@ -335,8 +357,18 @@ fn shield_guard_keeps_the_hand_and_the_trident_winds_up() {
     // pushes it out along the view axis.
     assert!(wind_up.translation[1] > trident_rest.translation[1] + 0.5);
     assert!(wind_up.translation[0] < trident_rest.translation[0] - 0.2);
-    assert!(wind_up.translation[2] < trident_rest.translation[2] - 0.02);
     assert!(wind_up.rotation[0] < trident_rest.rotation[0] - 0.4);
+    let ops = viewmodel_transform_chain(&trident, ArmModel::Wide);
+    assert!(
+        ops.ops().iter().any(|op| matches!(
+            op,
+            HandTransformOp::Translate(v)
+                if (v[0] + 0.5).abs() < 1e-5
+                    && (v[1] - 0.7).abs() < 1e-5
+                    && (v[2] - 0.1).abs() < 1e-5
+        )),
+        "the spear branch must carry vanilla's (-0.5, 0.7, 0.1) wind-up"
+    );
 }
 
 #[test]
@@ -628,5 +660,5 @@ fn hand_transform_pipeline_keeps_the_vanilla_operation_order() {
     assert_eq!(ops[4], HandTransformOp::RotateZ(0.0));
     assert_eq!(ops[5], HandTransformOp::RotateX(0.0));
     assert_eq!(ops[6], HandTransformOp::RotateY(deg(-45.0)));
-    assert_eq!(ops[7], HandTransformOp::Translate([0.0, 0.28, 0.0]));
+    assert_eq!(ops[7], HandTransformOp::Translate([0.0, 0.0, 0.0]));
 }
