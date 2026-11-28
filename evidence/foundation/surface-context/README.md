@@ -53,6 +53,14 @@ actual stone-depth rule, and records the gold cells. **768 columns** (3 offsets)
 column. It uses a fixed biome and no running server; whole-world application is
 still separate.
 
+A surface-extension oracle now invokes the actual
+`SurfaceSystem.erodedBadlandsExtension` and `frozenOceanExtension` on synthetic
+`BlockColumn`s. **1,125 rows** cover eroded badlands, frozen ocean, deep frozen
+ocean, a dry frozen-ocean family and a warm-biome melt control; **188** rows
+write blocks and **3,369** individual writes are pinned. The Rust test replays
+all rows, including the positional random draw order and the warm-biome melt
+branch. It is still a synthetic-column fixture, not a whole-world comparison.
+
 ## Verification
 
 | Gate | Result |

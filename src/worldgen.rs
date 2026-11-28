@@ -2054,6 +2054,141 @@ impl BiomeWeather {
         let warm = self.at(x, y, z) >= 0.15;
         !warm
     }
+
+    /// `Biome.shouldMeltFrozenOceanIcebergSlightly` (`ddw.d`): `getTemperature > 0.1`
+    /// at the hardcoded `y = 63` `SurfaceSystem` builds the position with, not at sea
+    /// level and not at the column's surface.
+    fn should_melt_iceberg(self, x: i32, z: i32) -> bool {
+        self.at(x, 63, z) > 0.1
+    }
+}
+
+/// The two per-biome extensions of vanilla's `SurfaceSystem.buildSurface`: the noises
+/// each one samples, the biome leaves that gate them, and the states
+/// `frozenOceanExtension` places. Every field is resolved once at load; a field the
+/// pack does not carry leaves its extension off rather than erroring.
+#[derive(Clone, Copy)]
+struct ExtCfg {
+    badlands_pillar: Option<usize>,
+    badlands_pillar_roof: Option<usize>,
+    badlands_surface: Option<usize>,
+    iceberg_pillar: Option<usize>,
+    iceberg_pillar_roof: Option<usize>,
+    iceberg_surface: Option<usize>,
+    eroded_badlands: Option<u16>,
+    frozen_ocean: Option<u16>,
+    deep_frozen_ocean: Option<u16>,
+    packed_ice: Option<u32>,
+    snow_block: Option<u32>,
+}
+
+impl ExtCfg {
+    const NONE: Self = Self {
+        badlands_pillar: None,
+        badlands_pillar_roof: None,
+        badlands_surface: None,
+        iceberg_pillar: None,
+        iceberg_pillar_roof: None,
+        iceberg_surface: None,
+        eroded_badlands: None,
+        frozen_ocean: None,
+        deep_frozen_ocean: None,
+        packed_ice: None,
+        snow_block: None,
+    };
+}
+
+/// Vanilla's `BlockColumn` (`duv`) as the two extensions use it: the state at a `y`,
+/// and a write at a `y`. Production answers from the surface scan's cells (plus its
+/// material window) and records the write back into that window; the oracle test
+/// answers from a synthetic column.
+trait ExtColumn {
+    fn get(&self, y: i32) -> u32;
+    fn set(&mut self, y: i32, st: u32);
+}
+
+/// The scanned column `frozenOceanExtension` reads and writes: the rule's own answer
+/// inside the window it scanned, and the cell classification where the rule wrote
+/// nothing. `vals` and `cells` are both indexed by `y - lo`, and `vals` covers every
+/// `y` the placement loop visits — `scan_top` was raised to the iceberg's first `y`
+/// before either was built.
+struct WindowColumn<'a> {
+    lo: i32,
+    cells: &'a [SurfaceCell],
+    vals: &'a mut [u16],
+    def_st: u32,
+    def_fl: u32,
+}
+
+impl ExtColumn for WindowColumn<'_> {
+    fn get(&self, y: i32) -> u32 {
+        let i = y - self.lo;
+        if i >= 0 && (i as usize) < self.vals.len() {
+            let v = self.vals[i as usize];
+            if v != u16::MAX {
+                return u32::from(v);
+            }
+        }
+        match self.cells.get(i as usize) {
+            Some(SurfaceCell::Fluid) => self.def_fl,
+            Some(SurfaceCell::Solid) => self.def_st,
+            Some(SurfaceCell::Air) | None => 0,
+        }
+    }
+
+    fn set(&mut self, y: i32, st: u32) {
+        // A chunk-backed column ignores a write outside the level; the only cells this
+        // column does not hold are outside the window it was built for.
+        let i = y - self.lo;
+        if i >= 0 && (i as usize) < self.vals.len() {
+            self.vals[i as usize] = st.min(u32::from(u16::MAX) - 1) as u16;
+        }
+    }
+}
+
+/// One column's iceberg, as `frozenOceanExtension` derives it before it touches the
+/// column: the two radii the iceberg noises give, the
+/// `shouldMeltFrozenOceanIcebergSlightly` reduction, and the `noiseRandom` draws the
+/// method takes *ahead of* its placement loop. The loop's `nextFloat` draws continue
+/// the same source, so `rand` has to travel with the column.
+struct Iceberg {
+    /// `(int)top` and `(int)bottom`: the loop compares `y` against the *truncated*
+    /// doubles, so a fractional roof does not move the first ice cell by one.
+    top: i32,
+    bottom: i32,
+    snow_budget: i32,
+    snow_above: i32,
+    rand: Xor,
+    /// `max(surfaceHeight, (int)top + 1)`: the first `y` the placement loop visits.
+    start: i32,
+    packed_ice: u32,
+    snow_block: u32,
+}
+
+/// The cells `erodedBadlandsExtension` turns into `defaultBlock`, as the inclusive
+/// `(low, top)` range the surface scan then has to treat as stone. `cells` is indexed
+/// by `y - lo`.
+///
+/// The native method walks down from the pillar roof and *returns* when it meets water
+/// before it meets the default block; its second loop then fills the air cells from the
+/// roof down to the first non-air, which is what raises the pillar. Only the fill
+/// writes, so the answer is a range — `None` where the fill writes nothing.
+fn badlands_prefill(cells: &[SurfaceCell], lo: i32, top: i32, min_y: i32) -> Option<(i32, i32)> {
+    let mut y = top;
+    while y >= min_y {
+        match cells.get((y - lo) as usize) {
+            Some(SurfaceCell::Fluid) => return None,
+            Some(SurfaceCell::Air) => y -= 1,
+            // The default block, or below the window the scan covers: both stop the walk.
+            _ => break,
+        }
+    }
+    let mut low = top;
+    while cells.get((low - lo) as usize) == Some(&SurfaceCell::Air) {
+        low -= 1;
+    }
+    let low = low + 1;
+    (low <= top).then_some((low, top))
 }
 
 #[derive(Clone)]
@@ -2081,6 +2216,15 @@ struct SurfMat {
     vals: Box<[u16]>, // u16::MAX = no override -> caller uses default
 }
 
+impl SurfMat {
+    fn new(lo: i32, vals: Box<[u16]>) -> Self {
+        Self {
+            lo: lo as i16,
+            vals,
+        }
+    }
+}
+
 /// One terrain cell as the surface scan sees it before the rule runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SurfaceCell {
@@ -2093,6 +2237,19 @@ enum SurfaceCell {
 /// an aquifer barrier (`None`) is solid, and a non-fluid aquifer state is solid
 /// even when the density is non-positive. Such cells can still receive a
 /// surface material and must stay in the surface window.
+/// `BlockState.isAir()` for a generation-side state id. `0` is the scan's own "no
+/// block" sentinel, so it answers air without a registry lookup.
+fn ext_is_air(st: u32) -> bool {
+    st == 0 || breg().is_some_and(|r| r.is_air(st))
+}
+
+/// `BlockState.is(Blocks.WATER)`: the water block at any level, which is the test
+/// `frozenOceanExtension` makes. Not `fluid_name`, which answers a different question
+/// (source vs flowing water).
+fn ext_is_water(st: u32) -> bool {
+    breg().is_some_and(|r| r.name_of(st) == "minecraft:water")
+}
+
 /// The four-block material window below the actual pre-surface top. A surface
 /// material may be applied to an aquifer/default solid above the density top,
 /// but not to deep solids far below the saved heightmap.
@@ -2123,7 +2280,12 @@ struct SC {
     y: i32,
     z: i32,
     run_depth: i32,
-    sec: f32,
+    // `SurfaceRules.Context.surfaceSecondary` is a `double`: it is
+    // `NormalNoise.getValue(x, 0, z)` unmodified, and `minecraft:stone_depth`'s
+    // `secondary_depth_range` maps it with `Mth.map`. Widening a sampled f64 to f32
+    // first moves the `lmap` bucket (not just the printed value) wherever the value
+    // sits on a bucket edge.
+    sec: f64,
     sec_ok: bool,
     steep: Option<bool>,
     sda: i32,
@@ -2515,6 +2677,10 @@ pub struct GenData {
     surf_ni: Option<usize>,
     sec_ni: Option<usize>,
     band_off_ni: Option<usize>,
+    /// The two per-biome `SurfaceSystem` extensions (`buildSurface`'s
+    /// `erodedBadlandsExtension` and `frozenOceanExtension`): their noises, the biome
+    /// leaves that gate them and the two states they place.
+    ext: ExtCfg,
     bands: Option<Box<[u32; 192]>>,
     ore_split: Option<Split>,
     pub def_st: u32,
@@ -4133,6 +4299,7 @@ impl Gen {
             surf_ni: None,
             sec_ni: None,
             band_off_ni: None,
+            ext: ExtCfg::NONE,
             bands: None,
             ore_split: None,
             def_st: 1,
@@ -4457,6 +4624,22 @@ impl Gen {
         self.surf_ni = self.noise_id("minecraft:surface");
         self.sec_ni = self.noise_id("minecraft:surface_secondary");
         self.band_off_ni = self.noise_id("minecraft:clay_bands_offset");
+        // `SurfaceSystem`'s two per-biome extensions sample six noises of their own and
+        // are gated on a biome identity, all resolved once here. A preset whose pack
+        // lacks any of them leaves that extension off instead of inventing a surface.
+        self.ext = ExtCfg {
+            badlands_pillar: self.noise_id("minecraft:badlands_pillar"),
+            badlands_pillar_roof: self.noise_id("minecraft:badlands_pillar_roof"),
+            badlands_surface: self.noise_id("minecraft:badlands_surface"),
+            iceberg_pillar: self.noise_id("minecraft:iceberg_pillar"),
+            iceberg_pillar_roof: self.noise_id("minecraft:iceberg_pillar_roof"),
+            iceberg_surface: self.noise_id("minecraft:iceberg_surface"),
+            eroded_badlands: self.bleaf.get("minecraft:eroded_badlands").copied(),
+            frozen_ocean: self.bleaf.get("minecraft:frozen_ocean").copied(),
+            deep_frozen_ocean: self.bleaf.get("minecraft:deep_frozen_ocean").copied(),
+            packed_ice: res("minecraft:packed_ice"),
+            snow_block: res("minecraft:snow_block"),
+        };
         self.ore_split = Some(self.factory.of_str("minecraft:ore").splitter());
         self.def_st = Self::block_state(ns.get("default_block")?, res)?;
         self.def_fl = Self::block_state(ns.get("default_fluid")?, res)?;
@@ -8792,15 +8975,127 @@ impl Gen {
         (n * 2.75 + 3.0 + random * 0.25) as i32
     }
 
-    fn sec_depth(&self, c: &mut SC) -> f32 {
+    fn sec_depth(&self, c: &mut SC) -> f64 {
         if !c.sec_ok {
             c.sec = self
                 .sec_ni
                 .map(|ni| self.noises[ni].get(c.x as f64, 0.0, c.z as f64))
-                .unwrap_or(0.0) as f32;
+                .unwrap_or(0.0);
             c.sec_ok = true;
         }
         c.sec
+    }
+
+    /// `SurfaceSystem.erodedBadlandsExtension`'s roof
+    /// (`dzq.a(duv,int,int,int,dcy)`): `Mth.floor(64 + min(e^2 * 2.5, ceil(h * 50) + 24))`
+    /// over the three badlands noises, one sample each at `y = 0`.
+    ///
+    /// `None` where `e <= 0` (vanilla returns) or where the pack carries no badlands
+    /// noises. The caller still applies vanilla's `surfaceHeight > roof` guard.
+    fn badlands_pillar_top(&self, x: i32, z: i32) -> Option<i32> {
+        let e = self.ext;
+        let (surface, pillar, roof) = (
+            e.badlands_surface?,
+            e.badlands_pillar?,
+            e.badlands_pillar_roof?,
+        );
+        let e = (self.noises[surface].get(x as f64, 0.0, z as f64) * 8.25)
+            .abs()
+            .min(self.noises[pillar].get(x as f64 * 0.2, 0.0, z as f64 * 0.2) * 15.0);
+        if e <= 0.0 {
+            return None;
+        }
+        let h = (self.noises[roof].get(x as f64 * 0.75, 0.0, z as f64 * 0.75) * 1.5).abs();
+        Some((64.0 + (e * e * 2.5).min((h * 50.0).ceil() + 24.0)).floor() as i32)
+    }
+
+    /// One column's iceberg: `frozenOceanExtension`'s noise half, including the two
+    /// `noiseRandom` draws it takes before the placement loop.
+    ///
+    /// `None` where `e <= 1.8` (vanilla returns before drawing anything). The biome
+    /// gate belongs to `buildSurface`; the extension itself only reads the biome's
+    /// temperature through `shouldMeltFrozenOceanIcebergSlightly`.
+    fn iceberg(&self, x: i32, z: i32, surface_height: i32, leaf: u16) -> Option<Iceberg> {
+        let e = self.ext;
+        let (surface, pillar, roof) = (
+            e.iceberg_surface?,
+            e.iceberg_pillar?,
+            e.iceberg_pillar_roof?,
+        );
+        // Both states are placed by the loop; without either the extension stays off.
+        let (packed_ice, snow_block) = (e.packed_ice?, e.snow_block?);
+        let e = (self.noises[surface].get(x as f64, 0.0, z as f64) * 8.25)
+            .abs()
+            .min(self.noises[pillar].get(x as f64 * 1.28, 0.0, z as f64 * 1.28) * 15.0);
+        if e <= 1.8 {
+            return None;
+        }
+        let h = (self.noises[roof].get(x as f64 * 1.17, 0.0, z as f64 * 1.17) * 1.5).abs();
+        let mut d = (e * e * 1.2).min((h * 40.0).ceil() + 14.0);
+        if self
+            .biome_weather
+            .get(leaf as usize)
+            .is_some_and(|w| w.should_melt_iceberg(x, z))
+        {
+            d -= 2.0;
+        }
+        let (top, bottom) = if d > 2.0 {
+            (
+                (self.sea as f64 + d) as i32,
+                (self.sea as f64 - d - 7.0) as i32,
+            )
+        } else {
+            (0, 0)
+        };
+        // `noiseRandom.at(x, 0, z)`: one source for the two draws below and every draw
+        // the placement loop makes, in that order.
+        let mut rand = self.factory.pos(x, 0, z);
+        let snow_budget = 2 + rand.next_bound(4);
+        let snow_above = self.sea + 18 + rand.next_bound(10);
+        Some(Iceberg {
+            top,
+            bottom,
+            snow_budget,
+            snow_above,
+            rand,
+            start: surface_height.max(top + 1),
+            packed_ice,
+            snow_block,
+        })
+    }
+
+    /// `SurfaceSystem.frozenOceanExtension` (`dzq.a(int,ddw,duv,jd$a,int,int,int)`),
+    /// the placement loop. `floor` is vanilla's lowest visited `y`; a chunk-backed column
+    /// is the whole level, while this port bounds it to the window the scan classified.
+    ///
+    /// The loop raises the column in place: `snow_block` above `sea + 18` for at most
+    /// `2 + nextInt(4)` cells, `packed_ice` everywhere else the column is air under the
+    /// roof or water between the floor and sea level. Both arms draw from `ic.rand`
+    /// only after their own guards pass, which is why the guards are `&&`-chained in
+    /// this order.
+    fn frozen_ocean_extension(&self, ic: &mut Iceberg, col: &mut impl ExtColumn, floor: i32) {
+        let sea = self.sea;
+        let mut snow = 0;
+        let mut y = ic.start;
+        while y >= floor {
+            let st = col.get(y);
+            let place = if ext_is_air(st) {
+                y < ic.top && ic.rand.next_f64() > 0.01
+            } else if ext_is_water(st) {
+                y > ic.bottom && y < sea && ic.bottom != 0 && ic.rand.next_f64() > 0.15
+            } else {
+                false
+            };
+            if place {
+                if snow <= ic.snow_budget && y > ic.snow_above {
+                    col.set(y, ic.snow_block);
+                    snow += 1;
+                } else {
+                    col.set(y, ic.packed_ice);
+                }
+            }
+            y -= 1;
+        }
     }
 
     fn leaf_at(&mut self, c: &mut SC) -> u16 {
@@ -8811,16 +9106,25 @@ impl Gen {
                 return leaf;
             }
         }
+        let leaf = self.leaf_at_pos(c.x, c.y, c.z);
+        c.biome = Some((pos, leaf));
+        leaf
+    }
+
+    /// [`Gen::leaf_at`] without the per-cell memo: the biome leaf the quart at
+    /// `(x, y, z)` resolves to. `SurfaceSystem.buildSurface` asks `BiomeManager` once
+    /// per column at `(x, surfaceHeight, z)` for the two per-biome extensions, and that
+    /// position is not the cell the rule conditions ask about.
+    fn leaf_at_pos(&mut self, x: i32, y: i32, z: i32) -> u16 {
         // SurfaceRules.Context uses BiomeManager to select a quart from the
         // already filled biome palettes, including those in adjacent chunks.
-        let (qx, qy, qz) = self.fiddled_biome_quart(c.x, c.y, c.z);
+        let (qx, qy, qz) = self.fiddled_biome_quart(x, y, z);
         let qy = qy.clamp(
             self.world_min_y >> 2,
             (self.world_min_y + self.world_height - 1) >> 2,
         );
         let key = (qx, qy, qz);
         if let Some(&leaf) = self.bioq.get(&key) {
-            c.biome = Some((pos, leaf));
             return leaf;
         }
         let (qx0, qy0, qz0) = (key.0 & !3, key.1 & !3, key.2 & !3);
@@ -8871,9 +9175,7 @@ impl Gen {
                 self.bioq.remove(&old);
             }
         }
-        let leaf = self.bioq[&key];
-        c.biome = Some((pos, leaf));
-        leaf
+        self.bioq[&key]
     }
 
     // find_top_surface of the preliminary_surface_level DF, cached per quart column
@@ -9099,7 +9401,7 @@ impl Gen {
                 let range = if sec == 0 {
                     0
                 } else {
-                    lmap(self.sec_depth(c) as f64, -1.0, 1.0, 0.0, sec as f64) as i32
+                    lmap(self.sec_depth(c), -1.0, 1.0, 0.0, sec as f64) as i32
                 };
                 sd <= 1 + off + depth + range
             }
@@ -9218,6 +9520,12 @@ pub(crate) struct ChunkCols {
 pub(crate) struct SurfaceMats {
     mats: Vec<Option<SurfMat>>,
     rd: [i16; 256],
+    /// Per column, the `[low, high]` range the two extensions wrote, `(i16::MAX,
+    /// i16::MIN)` for a column they left alone. The fill asks the surface window for a
+    /// *solid* cell anyway, but the extensions also replace air and water, which the
+    /// aquifer answers before the surface stage is consulted. This bound keeps that
+    /// extra question off every column and cell they did not touch.
+    ext_range: [(i16, i16); 256],
 }
 
 /// Interior-mutable container for the lazy [`SurfaceMats`]. A finished column carries
@@ -12171,6 +12479,7 @@ impl Gen {
         // stone_depth_above/below and fluid_height.
         let mut mats: Vec<Option<SurfMat>> = (0..256).map(|_| None).collect();
         let mut rd = [0i16; 256];
+        let mut ext_range = [(i16::MAX, i16::MIN); 256];
         if let Some(root) = g.surface_rule {
             let mut c = SC::new();
             c.nt.resize(g.conds.len(), 0);
@@ -12195,6 +12504,17 @@ impl Gen {
             let mut rds = [0i32; DF8];
             let mut est_mins = [0i32; DF8];
             let mut scan_tops = [0i32; DF8];
+            // `erodedBadlandsExtension`'s pillar roof and `frozenOceanExtension`'s
+            // iceberg, per lane: both are noise-only, so both are decided before the
+            // density buffer is sized. The roof raises the window (the scan has to read
+            // the filled pillar), the iceberg's `start` raises it too (its snow towers
+            // stand over the water the scan stops at).
+            let mut roofs = [None::<i32>; DF8];
+            let mut icebergs: [Option<Iceberg>; DF8] = std::array::from_fn(|_| None);
+            let want_ext = g.ext.eroded_badlands.is_some()
+                || g.ext.frozen_ocean.is_some()
+                || g.ext.deep_frozen_ocean.is_some();
+            let world_top = g.min_y + g.height - 1;
             for lz in 0..16usize {
                 let z = cz * 16 + lz as i32;
                 let fz = lz as f64 / 16.0;
@@ -12208,8 +12528,7 @@ impl Gen {
                         let rdv = g.run_depth(x, z);
                         rds[k] = rdv;
                         rd[lz * 16 + lx] = rdv as i16;
-                        let scan_top = (cc.surf[lz * 16 + lx] as i32).max(g.sea);
-                        scan_tops[k] = scan_top;
+                        let mut scan_top = (cc.surf[lz * 16 + lx] as i32).max(g.sea);
                         let est_min = if is_nether {
                             g.min_y
                         } else {
@@ -12218,6 +12537,40 @@ impl Gen {
                             est.wrapping_add(rdv).wrapping_sub(8)
                         };
                         est_mins[k] = est_min;
+                        roofs[k] = None;
+                        icebergs[k] = None;
+                        if scan_top >= est_min && want_ext {
+                            // Vanilla looks the column's biome up once, at
+                            // `(x, getHeight(WORLD_SURFACE_WG) + 1, z)`, and gates both
+                            // extensions on that one holder. The rule conditions keep
+                            // their own per-cell lookup.
+                            let surface_height = cc.wtop[lz * 16 + lx] as i32 + 1;
+                            let leaf = g.leaf_at_pos(x, surface_height, z);
+                            if Some(leaf) == g.ext.eroded_badlands {
+                                if let Some(m) = g.badlands_pillar_top(x, z) {
+                                    // `if (surfaceHeight > roof) return;`
+                                    if surface_height <= m {
+                                        roofs[k] = Some(m);
+                                        scan_top = scan_top.max(m);
+                                    }
+                                }
+                            }
+                            icebergs[k] = if Some(leaf) == g.ext.frozen_ocean
+                                || Some(leaf) == g.ext.deep_frozen_ocean
+                            {
+                                g.iceberg(x, z, surface_height, leaf)
+                            } else {
+                                None
+                            };
+                            if let Some(ic) = icebergs[k].as_mut() {
+                                // `NoiseSettings` height is the column's top cell: a loop
+                                // that would start above it has nothing to place.
+                                ic.start = ic.start.min(world_top);
+                                scan_top = scan_top.max(ic.start);
+                            }
+                        }
+                        let scan_top = scan_top.min(world_top);
+                        scan_tops[k] = scan_top;
                         if scan_top >= est_min {
                             let lo = est_min.max(g.min_y);
                             if lo < min_lo {
@@ -12257,16 +12610,48 @@ impl Gen {
                         cells.extend((lo..=scan_top).map(|y| {
                             g.surface_cell_density(dbuf[(y - min_lo) as usize][k], x, y, z)
                         }));
-                        let column = g.scan_surface_column_lazy(
+                        // `erodedBadlandsExtension` runs before the scan: its stone is
+                        // what the rule then paints with `bandlands`.
+                        let mut ext_range_lane: Option<(i32, i32)> = None;
+                        if let Some(roof) = roofs[k] {
+                            if let Some((low, top)) = badlands_prefill(&cells, lo, roof, g.min_y) {
+                                for y in low..=top {
+                                    cells[(y - lo) as usize] = SurfaceCell::Solid;
+                                }
+                                ext_range_lane = Some((low, top));
+                            }
+                        }
+                        let mut column = g.scan_surface_column_lazy(
                             cc, root, &mut c, est_min, lo, &cells, &cc.wtop,
                         );
+                        // `frozenOceanExtension` runs after it, on the painted column.
+                        if let (Some(ic), Some(m)) = (icebergs[k].as_mut(), column.as_mut()) {
+                            let mut col = WindowColumn {
+                                lo,
+                                cells: &cells,
+                                vals: &mut m.vals,
+                                def_st: g.def_st,
+                                def_fl: g.def_fl,
+                            };
+                            g.frozen_ocean_extension(ic, &mut col, lo);
+                            // The two extensions are gated on different biomes, so this
+                            // column carries one range, not a union.
+                            ext_range_lane = Some((lo, ic.start));
+                        }
+                        if let Some((low, high)) = ext_range_lane {
+                            ext_range[lz * 16 + lx] = (low as i16, high as i16);
+                        }
                         mats[lz * 16 + lx] = column;
                     }
                     xb += DF8;
                 }
             }
         }
-        SurfaceMats { mats, rd }
+        SurfaceMats {
+            mats,
+            rd,
+            ext_range,
+        }
     }
 }
 
@@ -12359,10 +12744,7 @@ impl Gen {
                 }
             }
         }
-        Some(SurfMat {
-            lo: est_min as i16,
-            vals: vals.into_boxed_slice(),
-        })
+        Some(SurfMat::new(est_min, vals.into_boxed_slice()))
     }
 
     /// The top-down surface scan, separated from terrain sampling so a synthetic
@@ -12418,10 +12800,7 @@ impl Gen {
                 }
             }
         }
-        Some(SurfMat {
-            lo: est_min as i16,
-            vals: vals.into_boxed_slice(),
-        })
+        Some(SurfMat::new(est_min, vals.into_boxed_slice()))
     }
 
     /// Full block decision (feature layer, material window, aquifer, deep rules)
@@ -12470,6 +12849,12 @@ impl Gen {
         let aq = self.aq_state(x, y, z, d);
         if let Some(st) = aq {
             if st == 0 || breg().is_some_and(|r| r.is_air(st)) {
+                // The surface stage runs on the finished column, so its writes beat the
+                // aquifer's air answer at the same cell: `frozenOceanExtension`'s snow
+                // and packed ice sit exactly in cells the aquifer fills with air.
+                if let Some(st) = self.surface_override(&cc, x, y, z) {
+                    return st;
+                }
                 return 0;
             }
             return st;
@@ -12488,6 +12873,20 @@ impl Gen {
             Some(st) => st,
             None => self.deep_state_cached(x, y, z, &cc),
         }
+    }
+
+    /// `frozenOceanExtension`'s write at a cell the aquifer already answered: its snow
+    /// and packed ice sit exactly in the cells the aquifer fills with air or water.
+    /// `None` keeps the aquifer's answer.
+    fn surface_override(&mut self, cc: &ChunkCols, x: i32, y: i32, z: i32) -> Option<u32> {
+        let (lx, lz) = ((x & 15) as usize, (z & 15) as usize);
+        let m = cc.surface_mats(self);
+        let (low, high) = m.ext_range[lz * 16 + lx];
+        if y < i32::from(low) || y > i32::from(high) {
+            return None;
+        }
+        let st = mat_in(m, lx, lz, y)?;
+        (st != u32::MAX).then(|| self.vein_override(cc, x, y, z, st))
     }
 
     /// `MEGU_DFDUMP=x,y,z`: print the four density functions the vein
@@ -12847,19 +13246,19 @@ impl Gen {
         }
         let aq = self.aq_state(x, y, z, d);
         let fill_mark = if self.aq_sched { MARK_FILL } else { 0 };
-        if let Some(st) = aq {
-            if st == 0 || reg.is_some_and(|r| r.is_air(st)) {
-                return (0, 0);
-            }
-            // The fill wrote this cell, so the gate is the one vanilla puts on the fill.
-            inc_if(m3_read, M3_FALLBACK_AQUIFER);
-            return (st, terrain_mark(reg, fill_mark, st));
-        }
         let lx = (x & 15) as usize;
         let lz = (z & 15) as usize;
-        let surface_top = cc.wtop[lz * 16 + lx] as i32;
-        if surface_material_applies(y, surface_top) {
-            if let Some(st) = mat_in(mats.get_or_insert_with(|| cc.surface_mats(self)), lx, lz, y) {
+        let m = mats.get_or_insert_with(|| cc.surface_mats(self));
+        // Vanilla applies the surface stage to the finished column, so its writes answer
+        // before the aquifer's does at the same cell. Two ranges ask: a column the
+        // extensions raised (`ext_lo`, where `frozenOceanExtension`'s ice replaces air
+        // and water) and the barrier cell the aquifer declines below the surface.
+        let (ext_low, ext_high) = m.ext_range[lz * 16 + lx];
+        let in_ext = y >= i32::from(ext_low) && y <= i32::from(ext_high);
+        if in_ext
+            || (aq.is_none() && surface_material_applies(y, cc.wtop[lz * 16 + lx] as i32))
+        {
+            if let Some(st) = mat_in(m, lx, lz, y) {
                 if st != u32::MAX {
                     let st = self.vein_override(cc, x, y, z, st);
                     // The aquifer answered a barrier here, so this state is the surface
@@ -12870,6 +13269,14 @@ impl Gen {
                     return (st, terrain_mark(reg, MARK_SURFACE, st));
                 }
             }
+        }
+        if let Some(st) = aq {
+            if st == 0 || reg.is_some_and(|r| r.is_air(st)) {
+                return (0, 0);
+            }
+            // The fill wrote this cell, so the gate is the one vanilla puts on the fill.
+            inc_if(m3_read, M3_FALLBACK_AQUIFER);
+            return (st, terrain_mark(reg, fill_mark, st));
         }
         match aq {
             Some(st) => {
@@ -18320,6 +18727,157 @@ mod wg_tests {
         assert_eq!(seen, 768, "buildSurface synthetic coverage changed");
     }
 
+    /// One synthetic `BlockColumn` (`duv`) as the two extensions see it: stone up to
+    /// `stone_top`, water up to `water_top`, air above, and every write recorded in
+    /// ascending `y`. A write outside the level is dropped, as a chunk-backed column
+    /// does.
+    struct OracleColumn {
+        min_y: i32,
+        cells: Vec<u32>,
+        writes: Vec<(i32, u32)>,
+    }
+
+    impl ExtColumn for OracleColumn {
+        fn get(&self, y: i32) -> u32 {
+            let i = y - self.min_y;
+            if i < 0 || i as usize >= self.cells.len() {
+                return 0;
+            }
+            self.cells[i as usize]
+        }
+
+        fn set(&mut self, y: i32, st: u32) {
+            let i = y - self.min_y;
+            if i < 0 || i as usize >= self.cells.len() {
+                return;
+            }
+            self.cells[i as usize] = st;
+            self.writes.push((y, st));
+        }
+    }
+
+    /// Actual `SurfaceSystem.erodedBadlandsExtension` and `frozenOceanExtension` on
+    /// synthetic columns, including the `noiseRandom` draw order and the
+    /// `shouldMeltFrozenOceanIcebergSlightly` branch. The fixture is generated by
+    /// `tools/surface_extension_oracle.py`, which runs the pinned classes against a
+    /// column it owns and records every write.
+    #[test]
+    fn surface_extensions_match_the_pinned_classes_on_synthetic_columns() {
+        let fixture = jparse(include_bytes!(
+            "../evidence/foundation/surface-context/extensions.json"
+        ))
+        .unwrap();
+        let rows = fixture.get("cases").unwrap().as_arr().unwrap();
+        let g = Gen::load(0, crate::name_to_state).expect("datapack");
+        assert!(
+            g.ext.eroded_badlands.is_some()
+                && g.ext.frozen_ocean.is_some()
+                && g.ext.deep_frozen_ocean.is_some()
+                && g.ext.badlands_pillar.is_some()
+                && g.ext.iceberg_pillar.is_some()
+                && g.ext.packed_ice.is_some()
+                && g.ext.snow_block.is_some(),
+            "the overworld preset must resolve both surface extensions"
+        );
+        let stone = g.def_st;
+        let water = crate::name_to_state("minecraft:water").expect("water");
+        let (packed_ice, snow_block) = (g.ext.packed_ice.unwrap(), g.ext.snow_block.unwrap());
+        let mut seen = 0usize;
+        let mut filled = 0usize;
+        for row in rows {
+            let kind = row.get("kind").unwrap().str();
+            let leaf = g.bleaf[row.get("biome").unwrap().str()];
+            let x = row.get("x").unwrap().num() as i32;
+            let z = row.get("z").unwrap().num() as i32;
+            let stone_top = row.get("stone_top").unwrap().num() as i32;
+            let water_top = row.get("water_top").unwrap().num() as i32;
+            let surface = row.get("surface").unwrap().num() as i32;
+            let floor = row.get("floor").unwrap().num() as i32;
+            let cells: Vec<u32> = (0..g.height)
+                .map(|i| {
+                    let y = g.min_y + i;
+                    if y <= stone_top {
+                        stone
+                    } else if y <= water_top {
+                        water
+                    } else {
+                        0
+                    }
+                })
+                .collect();
+            let mut col = OracleColumn {
+                min_y: g.min_y,
+                cells,
+                writes: Vec::new(),
+            };
+            match kind {
+                // `erodedBadlandsExtension` writes `defaultBlock` over the air cells from
+                // the pillar roof down; it never sees the placement loop's random.
+                "badlands" => {
+                    if let Some(roof) = g.badlands_pillar_top(x, z) {
+                        if surface <= roof {
+                            let scan: Vec<SurfaceCell> = col
+                                .cells
+                                .iter()
+                                .map(|st| {
+                                    if *st == 0 {
+                                        SurfaceCell::Air
+                                    } else if *st == water {
+                                        SurfaceCell::Fluid
+                                    } else {
+                                        SurfaceCell::Solid
+                                    }
+                                })
+                                .collect();
+                            if let Some((low, top)) =
+                                badlands_prefill(&scan, g.min_y, roof, g.min_y)
+                            {
+                                for y in low..=top {
+                                    col.writes.push((y, stone));
+                                }
+                            }
+                        }
+                    }
+                }
+                "frozen_ocean" => {
+                    if let Some(mut ic) = g.iceberg(x, z, surface, leaf) {
+                        g.frozen_ocean_extension(&mut ic, &mut col, floor);
+                    }
+                }
+                other => panic!("unknown extension kind {other:?}"),
+            }
+            let want: Vec<(i32, u32)> = row
+                .get("writes")
+                .unwrap()
+                .as_arr()
+                .unwrap()
+                .iter()
+                .map(|w| {
+                    let a = w.as_arr().unwrap();
+                    let y = a[0].num() as i32;
+                    let st = match a[1].str() {
+                        "minecraft:stone" => stone,
+                        "minecraft:packed_ice" => packed_ice,
+                        "minecraft:snow_block" => snow_block,
+                        other => panic!("unknown placed state {other:?}"),
+                    };
+                    (y, st)
+                })
+                .collect();
+            col.writes.sort_unstable();
+            assert_eq!(
+                col.writes, want,
+                "{kind} {} column {x},{z} stone_top {stone_top} water_top {water_top} \
+                 surface {surface} floor {floor}",
+                row.get("biome").unwrap().str()
+            );
+            seen += 1;
+            filled += usize::from(!col.writes.is_empty());
+        }
+        assert_eq!(seen, 1125, "surface extension synthetic coverage changed");
+        assert_eq!(filled, 188, "surface extension filled-column count changed");
+    }
+
     /// Actual `SurfaceRules` condition formulas on synthetic context fields:
     /// stone depth above/below, surface depth, water height, surface secondary,
     /// hole and the preliminary-surface comparison. The fixture is generated by
@@ -18347,7 +18905,7 @@ mod wg_tests {
                 .map(J::num)
                 .unwrap_or(i32::MIN as f64) as i32;
             c.est_min = row.get("min_surface").map(J::num).unwrap_or(0.0) as i32;
-            c.sec = row.get("surface_secondary").map(J::num).unwrap_or(0.0) as f32;
+            c.sec = row.get("surface_secondary").map(J::num).unwrap_or(0.0);
             c.sec_ok = true;
             let cond = match kind {
                 "stone" => Cond::StoneD {
