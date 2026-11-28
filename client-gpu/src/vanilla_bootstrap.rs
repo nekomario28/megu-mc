@@ -12,6 +12,11 @@
 //!   library caches, the Modrinth App cache and Megu's own cache dir — on
 //!   Linux, macOS and Windows. [`candidate_vanilla_jar_paths_for_os`] is the
 //!   pure OS/env -> path-list mapping unit tests exercise offline.
+//! * [`launch_version_ids`] is the launcher version-id contract shared with
+//!   `tools/client_launcher/Main.java`: `megu-1.21.1`,
+//!   `fabric-loader-0.16.9-1.21.1`, `quilt-loader-0.27.1-1.21.1`,
+//!   `1.21.1-forge-47.2.0` and `1.21.1-neoforge-21.1.77` all reach the
+//!   vanilla `1.21.1` slots instead of asking for a profile nobody ships.
 //! * [`spawn_vanilla_jar_bootstrap`] runs the Mojang manifest -> version
 //!   JSON -> client JAR chain on a background thread: HTTPS-only against an
 //!   official-host allowlist, SHA-1 verified against the version manifest,
@@ -170,6 +175,99 @@ fn valid_version_id(version_id: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Launcher version-id normalization — one contract for every loader prefix
+// ---------------------------------------------------------------------------
+//
+// Launchers hand Megu a profile id, not a vanilla version id: the Official
+// Launcher passes `megu-1.21.1`, Prism/ATLauncher pass
+// `fabric-loader-0.16.9-1.21.1`, `quilt-loader-0.27.1-1.21.1` or
+// `1.21.1-neoforge-21.1.77`, and the Official Launcher's own modded profiles
+// are `<mc>-forge-<forge>`. Vanilla assets live under the *plain* Minecraft
+// id only, so every asset lookup first normalizes the profile id to the
+// vanilla ids it encodes. Both the Rust candidate mapping here and
+// `tools/client_launcher/Main.java` (`Main.launchVersionIds`) implement this
+// same table; keep them in step.
+
+/// Profile prefixes whose whole tail is the vanilla id, or (for the loader
+/// prefixes) a loader version followed by it.
+const LOADER_PREFIXES: [&str; 3] = ["megu-", "fabric-loader-", "quilt-loader-"];
+/// Markers that put the vanilla id *before* them, as in the Official
+/// Launcher's modded profile ids `1.20.1-forge-47.2.0` and
+/// `1.21.1-neoforge-21.1.77`.
+const LOADER_INFIXES: [&str; 2] = ["-forge-", "-neoforge-"];
+
+/// Version-id charset, matching the launcher's Java side (`VERSION_ID` /
+/// `MC_VERSION`): ASCII alphanumerics plus `.`, `_`, `+` and `-`.
+fn valid_version_chars(version_id: &str) -> bool {
+    version_id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+}
+
+/// `true` when `id` reads as a plain Minecraft version id (`1.21.1`,
+/// `1.20.5-pre1`, `24w14a`, `26.3`) instead of a loader's own version
+/// (`0.16.9`, `21.1.77`). Loader versions are `0.x` or build numbers, so a
+/// leading non-zero digit is what separates a vanilla id from them.
+fn is_minecraft_version_id(id: &str) -> bool {
+    match id.as_bytes().first() {
+        Some(first) if first.is_ascii_digit() && *first != b'0' => valid_version_chars(id),
+        _ => false,
+    }
+}
+
+/// `0.16.9-1.21.1` -> `1.21.1`: the vanilla id a loader version leaves
+/// behind. The loader version leads, so the first `-` boundary whose tail
+/// reads as a Minecraft id is the boundary.
+fn after_loader_version(rest: &str) -> Option<String> {
+    rest.match_indices('-')
+        .map(|(index, _)| &rest[index + 1..])
+        .find(|candidate| is_minecraft_version_id(candidate))
+        .map(str::to_owned)
+}
+
+/// The plain Minecraft id a launcher/loader profile id encodes, if any.
+/// `forge-…`/`neoforge-…` ids that do *not* carry the Minecraft version
+/// (`neoforge-21.1.77`) deliberately yield `None`: guessing the version from
+/// a loader build number is how asset lookup crosses versions.
+fn base_minecraft_version_id(version_id: &str) -> Option<String> {
+    for prefix in LOADER_PREFIXES {
+        if let Some(rest) = version_id.strip_prefix(prefix) {
+            let base = if prefix == "megu-" {
+                rest.to_owned()
+            } else {
+                after_loader_version(rest)?
+            };
+            return is_minecraft_version_id(&base).then_some(base);
+        }
+    }
+    LOADER_INFIXES.into_iter().find_map(|infix| {
+        let (base, _) = version_id.split_once(infix)?;
+        is_minecraft_version_id(base).then(|| base.to_owned())
+    })
+}
+
+/// Vanilla asset probe ids for a launcher `--version` value: every plain
+/// Minecraft id the value encodes first — vanilla assets only ever live under
+/// those — then the profile id itself, which only a launcher that keys its own
+/// `versions/` directory on the profile name can satisfy. Empty when the value
+/// is not a safe `versions/` directory name, so callers keep their own
+/// fallback.
+pub fn launch_version_ids(version_id: &str) -> Vec<String> {
+    let id = version_id.trim();
+    if !valid_version_id(id) || !valid_version_chars(id) {
+        return Vec::new();
+    }
+    let mut ids = Vec::with_capacity(2);
+    if let Some(base) = base_minecraft_version_id(id) {
+        ids.push(base);
+    }
+    if ids.iter().all(|encoded| encoded != id) {
+        ids.push(id.to_owned());
+    }
+    ids
+}
+
+// ---------------------------------------------------------------------------
 // Local discovery — scan launchers before ever touching the network
 // ---------------------------------------------------------------------------
 
@@ -257,15 +355,43 @@ pub fn default_vanilla_cache_dir() -> Option<PathBuf> {
     megu_cache_dir(host_os(), &OsEnv::from_env())
 }
 
+/// The two slots one launcher root keeps a client JAR in: the per-profile
+/// `versions/<id>/<id>.jar` and the metadata library
+/// `libraries/com/mojang/minecraft/<id>/minecraft-<id>-client.jar` that
+/// metadata-driven launchers (Prism, Modrinth, the Official Launcher) extract
+/// before ever writing a profile jar. The profile directory comes first — an
+/// explicit `versions/` copy outranks a shared library cache.
+fn push_launcher_root_candidates(out: &mut Vec<PathBuf>, root: &Path, id: &str) {
+    out.push(join(root, &["versions", id, &format!("{id}.jar")]));
+    out.push(join(
+        root,
+        &[
+            "libraries",
+            "com",
+            "mojang",
+            "minecraft",
+            id,
+            &format!("minecraft-{id}-client.jar"),
+        ],
+    ));
+}
+
 /// Every on-disk location a client JAR for `version_ids` may already
 /// occupy, in priority order — the first readable ZIP wins:
 ///
-/// 1. `<gameDir>/versions/<id>/<id>.jar` (explicit launcher root),
+/// 1. `<gameDir>/versions/<id>/<id>.jar` and
+///    `<gameDir>/libraries/com/mojang/minecraft/<id>/minecraft-<id>-client.jar`
+///    (explicit launcher root),
 /// 2. PrismLauncher caches (native + Flatpak), then the Official
-///    Launcher's `.minecraft` caches and the Modrinth App cache,
+///    Launcher's `.minecraft` caches and the Modrinth App cache — versions
+///    jar and metadata library slot for each,
 /// 3. Megu's own cache dir (where the background bootstrap writes when
 ///    no `--gameDir` was passed — always scanned so a previously fetched
 ///    JAR is picked up regardless of how Megu was launched).
+///
+/// `version_ids` are launcher `--version` values, so each one is expanded
+/// through [`launch_version_ids`]: a `fabric-loader-0.16.9-1.21.1` profile
+/// probes its own directory *and* the vanilla `1.21.1` slots.
 ///
 /// Pure function: every input is explicit, so Linux/macOS/Windows layouts
 /// are all covered by offline unit tests.
@@ -275,10 +401,16 @@ pub fn candidate_vanilla_jar_paths_for_os(
     game_dir: Option<&Path>,
     version_ids: &[String],
 ) -> Vec<PathBuf> {
+    let mut probe_ids: Vec<String> = Vec::with_capacity(version_ids.len());
+    for id in version_ids.iter().flat_map(|id| launch_version_ids(id)) {
+        if !probe_ids.contains(&id) {
+            probe_ids.push(id);
+        }
+    }
     let mut out = Vec::new();
-    for id in version_ids.iter().filter(|id| valid_version_id(id)) {
+    for id in &probe_ids {
         if let Some(game_dir) = game_dir {
-            out.push(join(game_dir, &["versions", id, &format!("{id}.jar")]));
+            push_launcher_root_candidates(&mut out, game_dir, id);
         }
         match os {
             LauncherOs::Linux => {
@@ -287,83 +419,60 @@ pub fn candidate_vanilla_jar_paths_for_os(
                         .xdg_data_home
                         .clone()
                         .unwrap_or_else(|| join(home, &[".local", "share"]));
-                    out.push(join(
-                        &data,
-                        &[
-                            "PrismLauncher", "libraries", "com", "mojang", "minecraft", id,
-                            &format!("minecraft-{id}-client.jar"),
-                        ],
-                    ));
-                    out.push(join(
-                        home,
-                        &[
-                            ".var", "app", "org.prismlauncher.PrismLauncher", "data",
-                            "PrismLauncher", "libraries", "com", "mojang", "minecraft", id,
-                            &format!("minecraft-{id}-client.jar"),
-                        ],
-                    ));
-                    out.push(join(
-                        home,
-                        &[".minecraft", "versions", id, &format!("{id}.jar")],
-                    ));
-                    out.push(join(
-                        home,
-                        &[
-                            ".var", "app", "com.mojang.Minecraft", ".minecraft", "versions",
-                            id, &format!("{id}.jar"),
-                        ],
-                    ));
-                    out.push(join(
-                        &data,
-                        &["ModrinthApp", "meta", "versions", id, &format!("{id}.jar")],
-                    ));
+                    push_launcher_root_candidates(&mut out, &data.join("PrismLauncher"), id);
+                    push_launcher_root_candidates(
+                        &mut out,
+                        &join(
+                            home,
+                            &[
+                                ".var",
+                                "app",
+                                "org.prismlauncher.PrismLauncher",
+                                "data",
+                                "PrismLauncher",
+                            ],
+                        ),
+                        id,
+                    );
+                    push_launcher_root_candidates(&mut out, &home.join(".minecraft"), id);
+                    push_launcher_root_candidates(
+                        &mut out,
+                        &join(home, &[".var", "app", "com.mojang.Minecraft", ".minecraft"]),
+                        id,
+                    );
+                    push_launcher_root_candidates(
+                        &mut out,
+                        &join(&data, &["ModrinthApp", "meta"]),
+                        id,
+                    );
                 }
             }
             LauncherOs::MacOs => {
                 if let Some(home) = &env.home {
                     let app_support = join(home, &["Library", "Application Support"]);
-                    out.push(join(
-                        &app_support,
-                        &[
-                            "PrismLauncher", "libraries", "com", "mojang", "minecraft", id,
-                            &format!("minecraft-{id}-client.jar"),
-                        ],
-                    ));
-                    out.push(join(
-                        &app_support,
-                        &["minecraft", "versions", id, &format!("{id}.jar")],
-                    ));
-                    out.push(join(
-                        &app_support,
-                        &["ModrinthApp", "meta", "versions", id, &format!("{id}.jar")],
-                    ));
+                    push_launcher_root_candidates(&mut out, &app_support.join("PrismLauncher"), id);
+                    push_launcher_root_candidates(&mut out, &app_support.join("minecraft"), id);
+                    push_launcher_root_candidates(
+                        &mut out,
+                        &app_support.join("ModrinthApp").join("meta"),
+                        id,
+                    );
                 }
             }
             LauncherOs::Windows => {
-                let roaming = env
-                    .appdata
-                    .clone()
-                    .or_else(|| {
-                        env.userprofile
-                            .as_ref()
-                            .map(|u| join(u, &["AppData", "Roaming"]))
-                    });
+                let roaming = env.appdata.clone().or_else(|| {
+                    env.userprofile
+                        .as_ref()
+                        .map(|u| join(u, &["AppData", "Roaming"]))
+                });
                 if let Some(roaming) = &roaming {
-                    out.push(join(
-                        roaming,
-                        &[
-                            "PrismLauncher", "libraries", "com", "mojang", "minecraft", id,
-                            &format!("minecraft-{id}-client.jar"),
-                        ],
-                    ));
-                    out.push(join(
-                        roaming,
-                        &[".minecraft", "versions", id, &format!("{id}.jar")],
-                    ));
-                    out.push(join(
-                        roaming,
-                        &["ModrinthApp", "meta", "versions", id, &format!("{id}.jar")],
-                    ));
+                    push_launcher_root_candidates(&mut out, &roaming.join("PrismLauncher"), id);
+                    push_launcher_root_candidates(&mut out, &roaming.join(".minecraft"), id);
+                    push_launcher_root_candidates(
+                        &mut out,
+                        &roaming.join("ModrinthApp").join("meta"),
+                        id,
+                    );
                 }
             }
         }
@@ -2076,6 +2185,170 @@ mod tests {
             ],
         );
         assert!(out.is_empty(), "unsafe ids produced paths: {out:?}");
+    }
+
+    // -- launcher version-id normalization ---------------------------------
+
+    fn strings(paths: &[PathBuf]) -> Vec<String> {
+        paths.iter().map(|p| p.display().to_string()).collect()
+    }
+
+    #[test]
+    fn launch_version_ids_decode_every_loader_prefix() {
+        let cases: [(&str, &[&str]); 11] = [
+            ("1.21.1", &["1.21.1"]),
+            ("26.3", &["26.3"]),
+            ("megu-1.21.1", &["1.21.1", "megu-1.21.1"]),
+            ("megu-26.3", &["26.3", "megu-26.3"]),
+            (
+                "fabric-loader-0.16.9-1.21.1",
+                &["1.21.1", "fabric-loader-0.16.9-1.21.1"],
+            ),
+            (
+                "quilt-loader-0.27.1-1.20.4",
+                &["1.20.4", "quilt-loader-0.27.1-1.20.4"],
+            ),
+            (
+                "fabric-loader-0.16.9-24w14a",
+                &["24w14a", "fabric-loader-0.16.9-24w14a"],
+            ),
+            (
+                "fabric-loader-0.16.9-1.20.5-pre1",
+                &["1.20.5-pre1", "fabric-loader-0.16.9-1.20.5-pre1"],
+            ),
+            ("1.20.1-forge-47.2.0", &["1.20.1", "1.20.1-forge-47.2.0"]),
+            (
+                "1.21.1-neoforge-21.1.77",
+                &["1.21.1", "1.21.1-neoforge-21.1.77"],
+            ),
+            ("  megu-1.21.1  ", &["1.21.1", "megu-1.21.1"]),
+        ];
+        for (input, expected) in cases {
+            let expected: Vec<String> = expected.iter().map(|id| (*id).to_owned()).collect();
+            assert_eq!(launch_version_ids(input), expected, "input {input:?}");
+        }
+    }
+
+    #[test]
+    fn launch_version_ids_never_guess_a_version() {
+        // Loader build numbers carry no Minecraft version: deriving one from a
+        // NeoForge/Forge build is exactly how asset lookup crosses versions.
+        for input in [
+            "neoforge-21.1.77",
+            "forge-47.2.0",
+            "fabric-loader-0.16.9",
+            "quilt-loader-",
+            "megu-",
+            "megu-foo",
+        ] {
+            assert_eq!(
+                launch_version_ids(input),
+                vec![input.to_owned()],
+                "{input:?} must not derive a vanilla id"
+            );
+        }
+        for input in ["", "   ", "..", "../escape", "a/b", "1.21.1/x"] {
+            assert!(launch_version_ids(input).is_empty(), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn minecraft_versions_are_told_apart_from_loader_builds() {
+        for id in ["1.21.1", "1.20.5-pre1", "24w14a", "26.3", "1.21"] {
+            assert!(is_minecraft_version_id(id), "{id} is a Minecraft id");
+        }
+        for id in ["", "0.16.9", "0", "b1.7.3", "-1.21.1", "1.21.1/x"] {
+            assert!(!is_minecraft_version_id(id), "{id} is not a Minecraft id");
+        }
+    }
+
+    #[test]
+    fn loader_profile_candidates_probe_the_vanilla_slots() {
+        let env = OsEnv {
+            home: Some(pb("/home/alice")),
+            ..OsEnv::default()
+        };
+        let out = candidate_vanilla_jar_paths_for_os(
+            LauncherOs::Linux,
+            &env,
+            Some(&pb("/games/mc")),
+            &["fabric-loader-0.16.9-1.21.1".to_owned()],
+        );
+        let paths = strings(&out);
+        // The vanilla slot comes first and the loader profile's own jar — the
+        // loader's, never vanilla assets — only after it.
+        let vanilla = "/games/mc/versions/1.21.1/1.21.1.jar";
+        let profile =
+            "/games/mc/versions/fabric-loader-0.16.9-1.21.1/fabric-loader-0.16.9-1.21.1.jar";
+        assert_eq!(paths[0], vanilla);
+        let vanilla_at = paths.iter().position(|p| p == vanilla);
+        let profile_at = paths.iter().position(|p| p == profile);
+        assert!(
+            vanilla_at < profile_at,
+            "the vanilla slot must outrank the loader profile jar: {paths:?}"
+        );
+        for expected in [
+            vanilla,
+            "/games/mc/libraries/com/mojang/minecraft/1.21.1/minecraft-1.21.1-client.jar",
+            "/home/alice/.minecraft/versions/1.21.1/1.21.1.jar",
+            "/home/alice/.minecraft/libraries/com/mojang/minecraft/1.21.1/minecraft-1.21.1-client.jar",
+            "/home/alice/.local/share/PrismLauncher/libraries/com/mojang/minecraft/1.21.1/minecraft-1.21.1-client.jar",
+            "/home/alice/.cache/megu/versions/1.21.1/1.21.1.jar",
+        ] {
+            assert!(
+                paths.contains(&expected.to_owned()),
+                "missing {expected} in {paths:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn launcher_library_client_jar_is_a_candidate_after_the_versions_jar() {
+        let env = OsEnv {
+            home: Some(pb("/home/alice")),
+            ..OsEnv::default()
+        };
+        let out = candidate_vanilla_jar_paths_for_os(
+            LauncherOs::Linux,
+            &env,
+            Some(&pb("/games/mc")),
+            &ids(),
+        );
+        let paths = strings(&out);
+        let versions = "/games/mc/versions/1.21.1/1.21.1.jar";
+        let library = "/games/mc/libraries/com/mojang/minecraft/1.21.1/minecraft-1.21.1-client.jar";
+        assert!(paths.contains(&library.to_owned()), "{paths:?}");
+        let versions_at = paths.iter().position(|p| p == versions);
+        let library_at = paths.iter().position(|p| p == library);
+        assert!(
+            versions_at.expect("versions slot") < library_at.expect("library slot"),
+            "the versions jar must outrank the library slot: {paths:?}"
+        );
+    }
+
+    #[test]
+    fn prefixed_and_plain_ids_never_duplicate_candidates() {
+        let env = OsEnv {
+            home: Some(pb("/home/alice")),
+            ..OsEnv::default()
+        };
+        let out = candidate_vanilla_jar_paths_for_os(
+            LauncherOs::Linux,
+            &env,
+            Some(&pb("/games/mc")),
+            &[
+                "1.21.1".to_owned(),
+                "megu-1.21.1".to_owned(),
+                "megu-1.21.1".to_owned(),
+            ],
+        );
+        let paths = strings(&out);
+        let mut unique = paths.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), paths.len(), "duplicate candidates: {paths:?}");
+        assert!(paths.contains(&"/games/mc/versions/megu-1.21.1/megu-1.21.1.jar".to_owned()));
+        assert!(paths.contains(&"/games/mc/versions/1.21.1/1.21.1.jar".to_owned()));
     }
 
     #[test]

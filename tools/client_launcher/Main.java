@@ -49,6 +49,11 @@ public final class Main {
     private static final Pattern RELEASE_TAG =
             Pattern.compile("v[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?");
     private static final Pattern CHECKSUM_LINE = Pattern.compile("([0-9a-fA-F]{64}) [ *](\\S+)");
+    private static final Pattern VERSION_ID = Pattern.compile("[0-9A-Za-z._+-]+");
+    private static final Pattern MC_VERSION = Pattern.compile("[1-9][0-9A-Za-z._+-]*");
+    private static final List<String> LOADER_PREFIXES =
+            List.of("megu-", "fabric-loader-", "quilt-loader-");
+    private static final List<String> LOADER_INFIXES = List.of("-forge-", "-neoforge-");
     private static final String BOOTSTRAP_LOCK = ".megu-bootstrap.lock";
     private static final int MAX_CHECKSUM_BYTES = 1024 * 1024;
     private static final long MAX_ARCHIVE_BYTES = 256L * 1024 * 1024;
@@ -1306,23 +1311,94 @@ public final class Main {
         return installed != null ? installed : findOnPath(names);
     }
 
+    /** Vanilla asset ids for a launcher version id: plain Minecraft ids first, then the profile id. */
+    static List<String> launchVersionIds(String version) {
+        List<String> ids = new ArrayList<>();
+        if (version == null) {
+            return ids;
+        }
+        String id = version.trim();
+        if (!VERSION_ID.matcher(id).matches() || ".".equals(id) || "..".equals(id)) {
+            return ids;
+        }
+        String base = baseMinecraftVersionId(id);
+        if (base != null) {
+            ids.add(base);
+        }
+        if (!ids.contains(id)) {
+            ids.add(id);
+        }
+        return ids;
+    }
+
+    /** The plain Minecraft id a launcher/loader profile id encodes, or null when it carries none. */
+    private static String baseMinecraftVersionId(String id) {
+        for (String prefix : LOADER_PREFIXES) {
+            if (!id.startsWith(prefix)) {
+                continue;
+            }
+            String rest = id.substring(prefix.length());
+            String base = "megu-".equals(prefix) ? rest : afterLoaderVersion(rest);
+            return base != null && MC_VERSION.matcher(base).matches() ? base : null;
+        }
+        for (String infix : LOADER_INFIXES) {
+            int index = id.indexOf(infix);
+            if (index > 0) {
+                String base = id.substring(0, index);
+                return MC_VERSION.matcher(base).matches() ? base : null;
+            }
+        }
+        return null;
+    }
+
+    /** 0.16.9-1.21.1 -> 1.21.1: the vanilla id a leading loader version leaves behind. */
+    private static String afterLoaderVersion(String rest) {
+        for (int index = rest.indexOf('-'); index >= 0; index = rest.indexOf('-', index + 1)) {
+            String base = rest.substring(index + 1);
+            if (MC_VERSION.matcher(base).matches()) {
+                return base;
+            }
+        }
+        return null;
+    }
+
     private static Path classpathVanillaJar(String version) {
         if (System.getenv("MEGU_VANILLA_JAR") != null) {
             return null;
         }
-        // Official Launcher can pass the Megu profile ID as --version.
-        if (version.startsWith("megu-")) {
-            version = version.substring("megu-".length());
+        // Launchers pass a profile id: `megu-1.21.1` from the Official Launcher,
+        // `fabric-loader-0.16.9-1.21.1` from Prism. Only a plain Minecraft id names the
+        // vanilla client JAR — a loader profile's own jar is the loader's, and handing
+        // that over would mask the verified download chain — so probe vanilla ids only.
+        List<String> ids = new ArrayList<>();
+        for (String id : launchVersionIds(version)) {
+            if (MC_VERSION.matcher(id).matches()) {
+                ids.add(id);
+            }
         }
-        if (!version.matches("[0-9][0-9A-Za-z._+-]*")) {
+        if (ids.isEmpty()) {
             return null;
         }
-        String prismName = "minecraft-" + version + "-client.jar";
-        Path officialSuffix = Path.of("versions", version, version + ".jar");
+        List<String> names = new ArrayList<>();
+        List<Path> suffixes = new ArrayList<>();
+        for (String id : ids) {
+            names.add("minecraft-" + id + "-client.jar");
+            suffixes.add(Path.of("versions", id, id + ".jar"));
+            suffixes.add(Path.of("libraries", "com", "mojang", "minecraft", id,
+                    "minecraft-" + id + "-client.jar"));
+        }
         for (String entry : System.getProperty("java.class.path", "").split(Pattern.quote(File.pathSeparator))) {
             Path jar = regularFile(entry);
-            if (jar != null && (jar.getFileName().toString().equals(prismName) || jar.endsWith(officialSuffix))) {
+            if (jar == null) {
+                continue;
+            }
+            if (names.contains(jar.getFileName().toString())) {
                 return jar;
+            }
+            for (Path suffix : suffixes) {
+                if (jar.endsWith(suffix)) {
+                    return jar;
+                }
             }
         }
         return null;
