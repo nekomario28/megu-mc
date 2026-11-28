@@ -3789,6 +3789,12 @@ impl GpuApp {
                 // chrome atlas now that a real JAR exists.
                 self.invalidate_vanilla_runtime_assets();
                 self.load_gui_sprite_atlas();
+                // The client JAR alone is not the complete runtime asset set:
+                // sounds/fonts/indexed objects live in the launcher object
+                // store. Start that download now that the JAR exists; when it
+                // was attempted before the download it exited early because
+                // `active_title_jar` was still absent, leaving fallback textures.
+                self.ensure_vanilla_assets_bootstrap();
                 if self.ui.title_status.as_deref() == self.bootstrap_banner.as_deref() {
                     self.ui.title_status = None;
                 }
