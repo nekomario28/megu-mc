@@ -1119,6 +1119,7 @@ const ANVIL_LEVEL_EMITTED_KEYS: &[&str] = &[
     "rainTime",
     "thundering",
     "thunderTime",
+    "clearWeatherTime",
     "BorderCenterX",
     "BorderCenterZ",
     "BorderSize",
@@ -1335,12 +1336,112 @@ fn anvil_section_to_nbt(sec: &AnvilSection) -> AnvilNbt {
     anvil_obj(&fields)
 }
 
+// ---------- Heightmaps recomputed from the cells being written ----------
+//
+// Vanilla recomputes a chunk's `Heightmaps` on every `setBlock`
+// (`Heightmap.update`), and `ChunkSerializer` persists the four types
+// `Heightmap.Types.isAfter(ChunkStatus.FEATURES)` tracks, one packed LongArray
+// each. This codec preserved the source chunk's arrays verbatim, which is right
+// for an untouched chunk and wrong for every edited one: a shaft a player dug, or
+// a structure the generator placed, left the saved skyline at the pre-edit
+// height. The predicates are the registry's pinned `Heightmap.Types` bits
+// (`heightmap_counts`), the same question vanilla's `Types.isOpaque` and
+// `Types.isOpaqueAfterLeaves` answer.
+
+/// The four persisted heightmap types, keyed by vanilla's compound entry name.
+/// `WORLD_SURFACE_WG`/`OCEAN_FLOOR_WG` are generation scratch and never saved.
+const ANVIL_HEIGHTMAP_TYPES: [(&str, crate::block_registry::HeightmapKind); 4] = [
+    (
+        "WORLD_SURFACE",
+        crate::block_registry::HeightmapKind::WorldSurface,
+    ),
+    (
+        "OCEAN_FLOOR",
+        crate::block_registry::HeightmapKind::OceanFloor,
+    ),
+    (
+        "MOTION_BLOCKING",
+        crate::block_registry::HeightmapKind::MotionBlocking,
+    ),
+    (
+        "MOTION_BLOCKING_NO_LEAVES",
+        crate::block_registry::HeightmapKind::MotionBlockingNoLeaves,
+    ),
+];
+
+/// `Heightmaps` for the sections a chunk record is about to carry, or `None`
+/// when no block registry is loaded — a build without the vanilla data cannot ask
+/// the predicates, so the preserved source arrays stay authoritative there.
+///
+/// Each array is indexed `(z << 4) | x` and holds the first free `y` *relative to
+/// the dimension floor*: vanilla's `Heightmap.getFirstAvailable` adds `minY`
+/// back, which is what makes nine bits enough for a 384-block world
+/// (`tools/heightmap_diff.py` decodes a real chunk the same way). A column whose
+/// cells match no predicate keeps `0` — floor-relative `minY`, the answer
+/// `GenerationContext::heightmap_above` gives for an empty column.
+fn anvil_heightmaps(dim: DimId, sections: &[AnvilSection]) -> Option<AnvilNbt> {
+    use crate::block_registry::HeightmapKind;
+    let reg = breg()?;
+    let min_y = dim.min_y();
+    let height = dim.height();
+    let bits = anvil_bits_for(height as usize + 1, 4);
+    // Sections are encoded in ascending `y` order by every caller, but a decoded
+    // record need not be: sort before scanning so "the highest matching cell"
+    // really is the first one the reverse walk meets.
+    let mut by_y: Vec<&AnvilSection> = sections.iter().collect();
+    by_y.sort_by_key(|sec| sec.y);
+    let mut types: Vec<(&str, AnvilNbt)> = Vec::with_capacity(ANVIL_HEIGHTMAP_TYPES.len());
+    for (name, kind) in ANVIL_HEIGHTMAP_TYPES {
+        let mut values = vec![0u64; 256];
+        for lz in 0..16i32 {
+            for lx in 0..16i32 {
+                let mut first_free = None;
+                for sec in by_y.iter().rev() {
+                    let base = i32::from(sec.y) * 16;
+                    for ly in (0..16i32).rev() {
+                        let y = base + ly;
+                        if y < min_y || y >= min_y + height {
+                            continue;
+                        }
+                        let cell = ((ly << 8) | (lz << 4) | lx) as usize;
+                        let state = sec.blocks[cell];
+                        // A tombstoned cell re-encodes the mod block it was only
+                        // while it still holds the air state the decode left in it
+                        // (`anvil_section_to_nbt` applies the same rule). No
+                        // predicate can be asked about that block, so count it for
+                        // the three maps every block satisfies and never for the
+                        // leaf variant: that reading cannot hide terrain from the
+                        // client's skylight. A cell gameplay overwrote keeps its
+                        // real state and is asked the real predicate.
+                        let counts = if state == 0 && sec.tombstones.contains_key(&(cell as u16)) {
+                            !matches!(kind, HeightmapKind::MotionBlockingNoLeaves)
+                        } else {
+                            reg.heightmap_counts(state, kind)
+                        };
+                        if counts {
+                            first_free = Some((y + 1 - min_y) as u64);
+                            break;
+                        }
+                    }
+                    if first_free.is_some() {
+                        break;
+                    }
+                }
+                values[((lz << 4) | lx) as usize] = first_free.unwrap_or(0);
+            }
+        }
+        types.push((name, AnvilNbt::LongArray(anvil_pack_longs(&values, bits))));
+    }
+    Some(anvil_obj(&types))
+}
+
 /// Encode a decoded chunk to the 1.21.1 root compound: `DataVersion`,
-/// `xPos`/`zPos`/`yPos`, `Status`, `sections`, `block_entities` — plus every
-/// preserved root entry this chunk's source record carried (`Heightmaps`,
-/// `structures`, `neoforge:attachments`, `ForgeData`, `fabric:attachments`,
+/// `xPos`/`zPos`/`yPos`, `Status`, `sections`, `block_entities`, `Heightmaps` —
+/// plus every preserved root entry this chunk's source record carried
+/// (`structures`, `neoforge:attachments`, `ForgeData`, `fabric:attachments`,
 /// `entities`, `block_ticks`, ...). Preserved entries never overwrite a key
-/// the codec emits itself.
+/// the codec emits itself, and the heightmaps this pass computes replace the
+/// source chunk's preserved ones.
 fn anvil_chunk_to_nbt(dim: DimId, chunk: &AnvilChunk, y_pos: i32) -> AnvilNbt {
     let sections: Vec<AnvilNbt> = chunk.sections.iter().map(anvil_section_to_nbt).collect();
     let mut root = anvil_obj(&[
@@ -1367,6 +1468,13 @@ fn anvil_chunk_to_nbt(dim: DimId, chunk: &AnvilChunk, y_pos: i32) -> AnvilNbt {
             for (key, value) in extras {
                 fields.entry(key).or_insert(value);
             }
+        }
+        // Over the preserved copy, deliberately: the source chunk's arrays
+        // describe its blocks, and the sections above are the ones being written
+        // now. Keeping the stale pair is what let a save report the pre-edit
+        // skyline to vanilla's own light, weather and spawn checks.
+        if let Some(heightmaps) = anvil_heightmaps(dim, &chunk.sections) {
+            anvil_put(fields, "Heightmaps", heightmaps);
         }
     }
     root
@@ -1493,6 +1601,22 @@ impl AnvilLevelDat {
             anvil_f64(self.data(), "BorderDamagePerBlock").unwrap_or(0.2),
             anvil_f64(self.data(), "BorderSafeZone").unwrap_or(5.0),
         )
+    }
+    /// `(BorderSizeLerpTarget, BorderSizeLerpTime)`: the size the border is
+    /// heading for and the level ticks left to get there. `(0, 0)` — or a file
+    /// without the pair — means the border is not moving.
+    fn border_lerp(&self) -> (f64, i64) {
+        (
+            anvil_f64(self.data(), "BorderSizeLerpTarget").unwrap_or(0.0),
+            anvil_i64(self.data(), "BorderSizeLerpTime").unwrap_or(0),
+        )
+    }
+    /// Vanilla's `clearWeatherTime`: ticks left of a `/weather clear` countdown,
+    /// absent (or a stored negative) reads as no countdown.
+    fn clear_weather_time(&self) -> i32 {
+        anvil_i32(self.data(), "clearWeatherTime")
+            .unwrap_or(0)
+            .max(0)
     }
     /// name -> the string-encoded value vanilla stores ("true"/"false"/digits).
     fn game_rules(&self) -> std::collections::BTreeMap<String, String> {
@@ -1770,6 +1894,24 @@ fn anvil_custom_dim_generator_nbt(spec: &worldgen::DimensionSpec) -> AnvilNbt {
 /// save, so the two are persisted distinctly.
 static ANVIL_WORLD_AGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// One level tick in milliseconds, from the server's own tick length rather than a
+/// second copy of the number: `level.dat` counts border lerp time in ticks while
+/// the border state interpolates in milliseconds.
+fn anvil_ms_per_tick() -> i64 {
+    i64::try_from(TICK_MS).unwrap_or(1).max(1)
+}
+
+/// `ServerLevelData.getClearWeatherTime`: the ticks left of a `/weather clear`
+/// countdown, read from the state machine the environment tick advances and
+/// clamped at zero because the field is a countdown, not a signed timer.
+fn anvil_clear_weather_time() -> i32 {
+    weather_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear_weather_time()
+        .max(0)
+}
+
 /// Snapshot the live world state into a `Data` compound: identity fields, spawn,
 /// time, difficulty and whether it is locked, `hardcore`/`allowCommands`,
 /// weather, border, gamemode, and all 51 gamerules. The `DataVersion` stamp
@@ -1854,6 +1996,15 @@ fn anvil_level_dat_from_state(level_name: &str, data_version: i32) -> AnvilLevel
         "thunderTime",
         AnvilNbt::Int(thundering.min(i32::MAX as u64) as i32),
     );
+    // `clearWeatherTime` is `/weather clear <duration>`'s countdown: vanilla
+    // decrements it once per level tick and pins both flags clear while it holds.
+    // It lives in the ticked state machine, which is where the decay happens;
+    // the field here is that counter, so a save taken mid-countdown resumes the
+    // clear sky instead of raining 600 ticks early.
+    put(
+        "clearWeatherTime",
+        AnvilNbt::Int(anvil_clear_weather_time()),
+    );
     put("BorderCenterX", AnvilNbt::Double(border.center_x.to_bits()));
     put("BorderCenterZ", AnvilNbt::Double(border.center_z.to_bits()));
     put(
@@ -1866,7 +2017,11 @@ fn anvil_level_dat_from_state(level_name: &str, data_version: i32) -> AnvilLevel
     );
     put(
         "BorderSizeLerpTime",
-        AnvilNbt::Long(border.lerp_remaining_ms(now_ms).max(0)),
+        // Vanilla's `BorderSizeLerpTime` is the remaining *level ticks*
+        // (`WorldBorder$Settings` writes `getLerpTime()`), while the border state
+        // here interpolates in milliseconds. Writing milliseconds made a border
+        // mid-shrink resume twenty times too slowly after a reload.
+        AnvilNbt::Long(border.lerp_remaining_ms(now_ms).max(0) / anvil_ms_per_tick()),
     );
     put(
         "BorderWarningBlocks",
@@ -1945,6 +2100,24 @@ fn anvil_apply_level_dat(level: &AnvilLevelDat) {
         },
         Ordering::Relaxed,
     );
+    // The five weather fields vanilla's `ServerLevelData` carries go into the
+    // ticked state machine, not just the two timers: `clearWeatherTime` is a
+    // countdown the tick decrements, so seeding only the timers silently ended a
+    // `/weather clear` at every reload. The mirror is stamped in the same pass so
+    // `weather_import_external` reads these as the state's own values instead of
+    // an external write it has to rebuild (which would drop the countdown).
+    {
+        let mut w = weather_state().lock().unwrap_or_else(|e| e.into_inner());
+        *w = megu_core::world_cycle::VanillaWeatherState::from_saved(
+            level.clear_weather_time(),
+            rain_time,
+            thunder_time,
+            raining,
+            thundering,
+        );
+    }
+    MIRROR_RAIN.store(RAINING.load(Ordering::Relaxed), Ordering::Relaxed);
+    MIRROR_THUNDER.store(THUNDERING.load(Ordering::Relaxed), Ordering::Relaxed);
     let (cx, cz, size, warn_blocks, warn_time, damage, safe) = level.border();
     {
         let mut border = anvil_lock(world_border());
@@ -1958,6 +2131,16 @@ fn anvil_apply_level_dat(level: &AnvilLevelDat) {
         border.damage_safe_zone = safe;
         border.warning_blocks = warn_blocks as i32;
         border.warning_time_secs = warn_time as i32;
+        // A border caught mid-move keeps moving: `BorderSizeLerpTarget` is where it
+        // is heading and `BorderSizeLerpTime` the level ticks left, so a reload
+        // resumes the interpolation from the size the file recorded instead of
+        // freezing the border at it.
+        let (lerp_target, lerp_ticks) = level.border_lerp();
+        if lerp_ticks > 0 && lerp_target > 0.0 {
+            border.new_size = lerp_target.clamp(1.0, WORLD_BORDER_MAX_SIZE);
+            border.lerp_start_ms = border_now_ms();
+            border.lerp_duration_ms = lerp_ticks.saturating_mul(anvil_ms_per_tick());
+        }
     }
     let rules = level.game_rules();
     if !rules.is_empty() {
@@ -2543,6 +2726,20 @@ fn apply_anvil_import(report: &AnvilImportReport) {
         saved.clear();
         saved.extend(report.saved_data.iter().cloned());
     }
+    // Entity regions: the verbatim compound per UUID, so the export pass can write
+    // `entities/*.mca` back instead of dropping every mob the world carried. The
+    // raw tag is what keeps mob-specific and modded keys the `EntityPersistRecord`
+    // projection does not model.
+    {
+        let mut entities = anvil_lock(anvil_entities());
+        entities.clear();
+        for (dim, record, tag) in &report.entities {
+            if entities.len() >= ANVIL_MAX_ENTITY_RECORDS {
+                break;
+            }
+            entities.insert((*dim, record.uuid), tag.clone());
+        }
+    }
 }
 
 /// One path segment safe to splice into a world-relative export path: no
@@ -3029,6 +3226,200 @@ fn anvil_export_block_entities(dim: DimId, cx: i32, cz: i32) -> Vec<AnvilNbt> {
         .collect()
 }
 
+// ---------- entities/<rx>.<rz>.mca (vanilla entity regions) ----------
+//
+// Vanilla keeps entities out of the chunk records: every mob, item and vehicle
+// lives in its own region tree (`<world>/entities`, `DIM-1/entities`,
+// `DIM1/entities`, `dimensions/<ns>/<path>/entities`) as chunk-shaped slots of
+// `{DataVersion, Entities}` where each list entry is a whole `Entity#save`
+// compound. `anvil_import_entity_dir` already decodes those slots, but nothing
+// wrote them back, so a save produced a directory whose terrain and block
+// entities were current and whose mobs were simply gone.
+//
+// The store keeps the *verbatim* compound an import read, keyed by dimension and
+// UUID. `EntityPersistRecord` models the fields the simulator consumes; a
+// mob-specific or modded key it does not model (`variant` on a wolf, `Offers` on
+// a trader, a mod's own payload) only survives because the raw tag is what
+// re-encodes. Live mobs are projected at export time onto the same shape.
+
+/// Imported entity compounds, keyed by `(dimension, uuid)`.
+static ANVIL_ENTITIES: OnceLock<Mutex<HashMap<(DimId, [u8; 16]), AnvilNbt>>> = OnceLock::new();
+fn anvil_entities() -> &'static LockedMap<(DimId, [u8; 16]), AnvilNbt> {
+    ANVIL_ENTITIES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+/// Bound on retained entity records: a real world carries one per entity and the
+/// cap only trims repeated hostile imports from growing the map without limit.
+const ANVIL_MAX_ENTITY_RECORDS: usize = 65_536;
+
+/// The chunk an entity compound's `Pos` places it in — `ChunkPos.containing`:
+/// `Mth.floor(coord) >> 4`, so a negative coordinate floors into its own chunk
+/// instead of folding into the neighbour a truncating cast would pick.
+fn anvil_entity_chunk(tag: &AnvilNbt) -> Option<(i32, i32)> {
+    let AnvilNbt::List(_, pos) = tag.get("Pos")? else {
+        return None;
+    };
+    let x = anvil_position_component(pos.first()?)?;
+    let z = anvil_position_component(pos.get(2)?)?;
+    Some(((x.floor() as i32) >> 4, (z.floor() as i32) >> 4))
+}
+
+/// One `Pos`/`Motion` component: a Double on the wire, accepted as a Float too
+/// because a hand-written or older-toolchain record writes the narrower tag.
+fn anvil_position_component(t: &AnvilNbt) -> Option<f64> {
+    match t {
+        AnvilNbt::Double(v) => Some(f64::from_bits(*v)),
+        AnvilNbt::Float(v) => Some(f64::from(f32::from_bits(*v))),
+        _ => None,
+    }
+}
+
+/// `<dim>/entities` for one dimension: the region path with its trailing `region`
+/// segment swapped, so a custom dimension keeps its `dimensions/<ns>/<path>/`
+/// prefix and the Overworld walks nothing.
+fn anvil_dim_entity_dir(dim: DimId) -> Option<String> {
+    let region = anvil_dim_region_dir(dim)?;
+    let stem = region.strip_suffix("region")?;
+    Some(format!("{stem}entities"))
+}
+
+/// One live mob as a vanilla `Entity#save` compound. Only the fields this runtime
+/// models are written: identity (`id`, `UUID`), placement (`Pos`, `Motion`,
+/// `Rotation`), `Health` and the two counters a reload re-derives (`Fire`,
+/// `Air`). Every other key vanilla would write is a default its own loader
+/// restores, and inventing one here would assert state this snapshot lacks.
+fn anvil_live_entity_tag(mob: &Mob) -> Option<AnvilNbt> {
+    let spec = entity_spec_by_id(mob.etype)?;
+    let (x, y, z, yaw, pitch) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let health = *mob.hp.lock().unwrap_or_else(|e| e.into_inner());
+    let motion = *mob.vel.lock().unwrap_or_else(|e| e.into_inner());
+    let fire = *mob.fire_ticks.lock().unwrap_or_else(|e| e.into_inner());
+    let air = *mob.air.lock().unwrap_or_else(|e| e.into_inner());
+    let short = |v: i32| i16::try_from(v).unwrap_or(i16::MAX);
+    Some(anvil_obj(&[
+        ("id", anvil_s(spec.name)),
+        ("UUID", AnvilNbt::IntArray(uuid_to_int_array(&mob.uuid))),
+        (
+            "Pos",
+            anvil_list(vec![
+                AnvilNbt::Double(x.to_bits()),
+                AnvilNbt::Double(y.to_bits()),
+                AnvilNbt::Double(z.to_bits()),
+            ]),
+        ),
+        (
+            "Motion",
+            anvil_list(vec![
+                AnvilNbt::Double(motion[0].to_bits()),
+                AnvilNbt::Double(motion[1].to_bits()),
+                AnvilNbt::Double(motion[2].to_bits()),
+            ]),
+        ),
+        (
+            "Rotation",
+            anvil_list(vec![
+                AnvilNbt::Float(yaw.to_bits()),
+                AnvilNbt::Float(pitch.to_bits()),
+            ]),
+        ),
+        ("Health", AnvilNbt::Float(health.max(0.0).to_bits())),
+        ("Fire", AnvilNbt::Short(short(fire))),
+        ("Air", AnvilNbt::Short(short(air))),
+    ]))
+}
+
+/// Every entity compound a save has to write: the imported records plus the live
+/// mobs, which win on a shared UUID because the runtime owns that entity now.
+/// Each store is copied out under its own guard, released before the next is
+/// taken, so no two global locks are ever held at the same time.
+fn anvil_export_entities() -> Vec<(DimId, AnvilNbt)> {
+    let mut by_id: std::collections::BTreeMap<(DimId, [u8; 16]), AnvilNbt> =
+        anvil_lock(anvil_entities())
+            .iter()
+            .map(|(&(dim, uuid), tag)| ((dim, uuid), tag.clone()))
+            .collect();
+    let live = mobs().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for mob in live {
+        if let Some(tag) = anvil_live_entity_tag(mob.as_ref()) {
+            by_id.insert((mob.dim, mob.uuid), tag);
+        }
+    }
+    by_id
+        .into_iter()
+        .map(|((dim, _), tag)| (dim, tag))
+        .collect()
+}
+
+/// Write the `entities/` tree for a world directory: one `r.<rx>.<rz>.mca` per
+/// touched region, every slot `{DataVersion, Entities}` — the record shape
+/// vanilla's `EntityStorage` writes and reads. Region files are merged, never
+/// replaced: a slot this pass holds no record for is copied through as its raw
+/// sector run by the updater, so entity chunks the codec never decoded (a mod's,
+/// a future release's) survive a save, and an entity aiming at a directory that
+/// already holds a world never deletes what is in it.
+///
+/// The caller must already hold `anvil_save_transaction_lock`: the write reuses
+/// the fixed `.tmp`/`_new`/`_old` staging names every region writer in this file
+/// uses, and taking the lock here would deadlock a full save that holds it.
+fn anvil_write_entity_regions(
+    out_dir: &std::path::Path,
+    data_version: i32,
+) -> Result<(usize, usize), String> {
+    let mut by_region: std::collections::BTreeMap<
+        (DimId, i32, i32),
+        std::collections::BTreeMap<(i32, i32), Vec<AnvilNbt>>,
+    > = Default::default();
+    for (dim, tag) in anvil_export_entities() {
+        // A dimension with no `entities/` path in vanilla's tree (an unregistered
+        // custom dimension) and a record whose `Pos` cannot be read are both
+        // skipped rather than failing the save: the terrain write already
+        // reported the dimension, and one unplaceable entity must not cost the
+        // rest of the world's mobs.
+        if anvil_dim_entity_dir(dim).is_none() {
+            continue;
+        }
+        let Some((cx, cz)) = anvil_entity_chunk(&tag) else {
+            continue;
+        };
+        by_region
+            .entry((dim, cx.div_euclid(32), cz.div_euclid(32)))
+            .or_default()
+            .entry((cx, cz))
+            .or_default()
+            .push(tag);
+    }
+    let timestamp = (border_now_ms() / 1000).min(u64::from(u32::MAX)) as u32;
+    let mut files = 0usize;
+    let mut records = 0usize;
+    for ((dim, rx, rz), chunks) in by_region {
+        let Some(rel) = anvil_dim_entity_dir(dim) else {
+            continue;
+        };
+        let dir = out_dir.join(rel);
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        let mut updates: HashMap<(i32, i32), AnvilChunkRecord> = HashMap::new();
+        for ((cx, cz), entities) in chunks {
+            records += entities.len();
+            updates.insert(
+                (cx, cz),
+                AnvilChunkRecord {
+                    timestamp,
+                    compression: 2,
+                    nbt: anvil_obj(&[
+                        ("DataVersion", AnvilNbt::Int(data_version)),
+                        ("Entities", anvil_list(entities)),
+                    ]),
+                },
+            );
+        }
+        let path = dir.join(format!("r.{rx}.{rz}.mca"));
+        let (existing, _on_disk) = read_region_file_selected(&path, &HashSet::new())?;
+        update_region_file_raw_with_existing(&path, &updates, existing.as_deref())?;
+        files += 1;
+    }
+    Ok((files, records))
+}
+
 /// Export-time knobs: which `DataVersion` the written world claims. Everything
 /// else (section layout, palettes, region-file shape) stays the codec's own —
 /// the option stamps a target version onto the schema this codec writes.
@@ -3136,6 +3527,10 @@ fn export_anvil_world_with_options(
         update_region_file_raw_with_existing(&region_path, &updates, existing.as_deref())?;
         report.region_files += 1;
     }
+    // Entity regions last, still under the transaction: a world whose terrain is
+    // current and whose `entities/` tree is missing hands the next load no mobs at
+    // all. The writer merges into whatever the target directory already holds.
+    anvil_write_entity_regions(out_dir, options.target_data_version)?;
     Ok(report)
 }
 
@@ -4275,6 +4670,10 @@ fn live_anvil_save_dir(dir: &std::path::Path) -> Result<AnvilSaveSummary, String
         };
         live_anvil_save_region(region, timestamp, &mut hashes, &mut summary)?;
     }
+    // Entity regions under the same transaction as the chunk writes: the same
+    // merge discipline (a slot this save holds no record for is copied through)
+    // and the same staging names, so the two writes cannot interleave.
+    anvil_write_entity_regions(dir, ANVIL_DATA_VERSION)?;
     drop(hashes);
     drop(_transaction);
     let (players_written, players_skipped) = write_all_playerdata_dat(dir)?;
@@ -9361,5 +9760,407 @@ mod a1_p0_level_dat_world_settings_tests {
 
         let _ = std::fs::remove_dir_all(&source);
         let _ = std::fs::remove_dir_all(&out);
+    }
+}
+
+/// A8 persistence follow-ups: the entity region writer, the recomputed
+/// heightmaps, and the two `level.dat` fields an import used to drop
+/// (`clearWeatherTime`, the border lerp).
+#[cfg(test)]
+mod anvil_persistence_followup_tests {
+    use super::*;
+
+    /// The entity store and the `level.dat` globals are process-wide; serialize the
+    /// tests that replace them the way the other anvil modules do.
+    static FOLLOWUP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn tmp_dir(tag: &str) -> std::path::PathBuf {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "megu-anvil-followup-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn entity_tag(uuid: [u8; 16], x: f64, y: f64, z: f64) -> AnvilNbt {
+        anvil_obj(&[
+            ("id", anvil_s("minecraft:pig")),
+            ("UUID", AnvilNbt::IntArray(uuid_to_int_array(&uuid))),
+            (
+                "Pos",
+                anvil_list(vec![
+                    AnvilNbt::Double(x.to_bits()),
+                    AnvilNbt::Double(y.to_bits()),
+                    AnvilNbt::Double(z.to_bits()),
+                ]),
+            ),
+            // A key the `EntityPersistRecord` projection does not model: it has to
+            // survive because the verbatim tag is what re-encodes.
+            ("CustomMobPayload", anvil_s("kept")),
+        ])
+    }
+
+    /// `ChunkPos.containing`: floor, not a truncating cast, so a negative
+    /// coordinate lands in its own chunk.
+    #[test]
+    fn entity_chunk_uses_floor_division() {
+        assert_eq!(
+            anvil_entity_chunk(&entity_tag([1; 16], 8.0, 70.0, 8.0)),
+            Some((0, 0))
+        );
+        assert_eq!(
+            anvil_entity_chunk(&entity_tag([1; 16], -1.5, 70.0, -0.5)),
+            Some((-1, -1))
+        );
+        // No `Pos` means no chunk: the writer skips rather than guessing (0, 0).
+        assert_eq!(
+            anvil_entity_chunk(&anvil_obj(&[("id", anvil_s("minecraft:pig"))])),
+            None
+        );
+    }
+
+    /// The importer keeps mobs in `report.entities` and the export pass used to
+    /// drop them. A save now writes `entities/r.<rx>.<rz>.mca` with
+    /// `{DataVersion, Entities}` slots, and a second pass merges into the file
+    /// instead of replacing it.
+    #[test]
+    fn entity_regions_round_trip_and_merge_into_the_same_file() {
+        let _guard = anvil_lock(&FOLLOWUP_LOCK);
+        // The live mob store is written by this path too, so hold the world guard
+        // the other fixtures use: a mob a neighbouring test spawned in these chunks
+        // would otherwise join the file and make the counts a race.
+        let _world = crate::world_guard();
+        let dir = tmp_dir("entities");
+        {
+            let mut store = anvil_lock(anvil_entities());
+            store.clear();
+            store.insert(
+                (DimId::Overworld, [1; 16]),
+                entity_tag([1; 16], 8.0, 70.0, 8.0),
+            );
+            // A second entity in a different chunk of the same region file.
+            store.insert(
+                (DimId::Overworld, [2; 16]),
+                entity_tag([2; 16], 8.0 + 16.0 * 5.0, 70.0, 8.0),
+            );
+        }
+        let path = dir.join("entities").join("r.0.0.mca");
+        let (files, records) = {
+            let _transaction = anvil_save_transaction_lock();
+            anvil_write_entity_regions(&dir, ANVIL_DATA_VERSION).expect("entity regions write")
+        };
+        assert!(files >= 1, "the Overworld entity region was written");
+        assert!(
+            records >= 2,
+            "both recorded entities were written: {records}"
+        );
+        let (region, errors) = read_region_file_tolerant(&path).expect("region file parses");
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(
+            anvil_i32(&region.chunks[&(0, 0)].nbt, "DataVersion"),
+            Some(ANVIL_DATA_VERSION)
+        );
+        let entities = match region.chunks[&(0, 0)].nbt.get("Entities") {
+            Some(AnvilNbt::List(_, list)) => list.clone(),
+            other => panic!("chunk (0,0) carries no Entities list: {other:?}"),
+        };
+        assert!(
+            entities
+                .iter()
+                .any(|entity| anvil_str(entity, "CustomMobPayload").as_deref() == Some("kept")),
+            "the verbatim compound reached the entity region: {entities:?}"
+        );
+        assert!(region.chunks.contains_key(&(5, 0)), "chunk (5,0) slot");
+
+        // Forget chunk (0,0)'s entity and write again: the updater merges, so the
+        // slot the pass no longer holds a record for is copied through instead of
+        // being deleted by a file that only knows chunk (5,0).
+        {
+            let mut store = anvil_lock(anvil_entities());
+            store.remove(&(DimId::Overworld, [1; 16]));
+        }
+        {
+            let _transaction = anvil_save_transaction_lock();
+            let (files, records) =
+                anvil_write_entity_regions(&dir, ANVIL_DATA_VERSION).expect("second write");
+            assert!(files >= 1);
+            assert!(records >= 1, "chunk (5,0)'s entity was written: {records}");
+        }
+        let (region, _) = read_region_file_tolerant(&path).expect("merged region parses");
+        assert!(
+            region.chunks.contains_key(&(0, 0)),
+            "slot survived the merge"
+        );
+        assert!(region.chunks.contains_key(&(5, 0)));
+
+        anvil_lock(anvil_entities()).clear();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Snapshot every global `anvil_apply_level_dat` and `anvil_level_dat_from_state`
+    /// touch, including the weather state machine and its mirror, so a test can
+    /// import a `level.dat` and leave the process as it found it.
+    struct LevelFixture {
+        seed: u64,
+        spawn: (f64, f64, f64, f32),
+        time: u64,
+        world_age: u64,
+        difficulty: u8,
+        difficulty_locked: u8,
+        hardcore: bool,
+        allow_commands: bool,
+        raining: u64,
+        thundering: u64,
+        mirror_rain: u64,
+        mirror_thunder: u64,
+        weather: megu_core::world_cycle::VanillaWeatherState,
+        border: WorldBorderState,
+        preserved: std::collections::BTreeMap<crate::nbt::NbtString, AnvilNbt>,
+        _world: std::sync::MutexGuard<'static, ()>,
+    }
+
+    /// The live weather state, the border and the preserved `level.dat` entries,
+    /// each read under its own guard and released before the next one is taken.
+    /// Keeping them out of `LevelFixture::take` is what keeps that function from
+    /// holding four global locks at once — the rule `tools/lock_order_audit.py`
+    /// enforces for every function in the tree, test fixtures included.
+    fn live_weather_snapshot() -> megu_core::world_cycle::VanillaWeatherState {
+        *weather_state().lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn live_border_snapshot() -> WorldBorderState {
+        *anvil_lock(world_border())
+    }
+
+    fn level_preserved_snapshot() -> std::collections::BTreeMap<crate::nbt::NbtString, AnvilNbt> {
+        anvil_lock(anvil_level_preserved()).clone()
+    }
+
+    impl LevelFixture {
+        fn take() -> Self {
+            let world = crate::world_guard();
+            LevelFixture {
+                seed: WORLD_SEED.load(Ordering::Relaxed),
+                spawn: *anvil_lock(&WORLD_SPAWN),
+                time: WORLD_TIME.load(Ordering::Relaxed),
+                world_age: ANVIL_WORLD_AGE.load(Ordering::Relaxed),
+                difficulty: DIFFICULTY.load(Ordering::Relaxed),
+                difficulty_locked: DIFFICULTY_LOCKED.load(Ordering::Relaxed),
+                hardcore: HARDCORE.load(Ordering::Relaxed),
+                allow_commands: ALLOW_COMMANDS.load(Ordering::Relaxed),
+                raining: RAINING.load(Ordering::Relaxed),
+                thundering: THUNDERING.load(Ordering::Relaxed),
+                mirror_rain: MIRROR_RAIN.load(Ordering::Relaxed),
+                mirror_thunder: MIRROR_THUNDER.load(Ordering::Relaxed),
+                weather: live_weather_snapshot(),
+                border: live_border_snapshot(),
+                preserved: level_preserved_snapshot(),
+                _world: world,
+            }
+        }
+    }
+
+    impl std::ops::Drop for LevelFixture {
+        fn drop(&mut self) {
+            WORLD_SEED.store(self.seed, Ordering::Relaxed);
+            *anvil_lock(&WORLD_SPAWN) = self.spawn;
+            WORLD_TIME.store(self.time, Ordering::Relaxed);
+            ANVIL_WORLD_AGE.store(self.world_age, Ordering::Relaxed);
+            DIFFICULTY.store(self.difficulty, Ordering::Relaxed);
+            DIFFICULTY_LOCKED.store(self.difficulty_locked, Ordering::Relaxed);
+            HARDCORE.store(self.hardcore, Ordering::Relaxed);
+            ALLOW_COMMANDS.store(self.allow_commands, Ordering::Relaxed);
+            RAINING.store(self.raining, Ordering::Relaxed);
+            THUNDERING.store(self.thundering, Ordering::Relaxed);
+            MIRROR_RAIN.store(self.mirror_rain, Ordering::Relaxed);
+            MIRROR_THUNDER.store(self.mirror_thunder, Ordering::Relaxed);
+            *weather_state().lock().unwrap_or_else(|e| e.into_inner()) = self.weather;
+            *anvil_lock(world_border()) = self.border;
+            *anvil_lock(anvil_level_preserved()) = std::mem::take(&mut self.preserved);
+        }
+    }
+
+    /// `/weather clear <duration>` is a persisted countdown: vanilla stores it as
+    /// `clearWeatherTime`, spends one tick per level tick, and resumes after a
+    /// reload. An import that ignored the field ended every countdown at the next
+    /// load and a save that never wrote it lost the rest of the pause.
+    #[test]
+    fn clear_weather_time_survives_import_and_decays_with_the_weather_tick() {
+        let _guard = anvil_lock(&FOLLOWUP_LOCK);
+        let _fixture = LevelFixture::take();
+        let stored = anvil_obj(&[
+            ("raining", AnvilNbt::Byte(0)),
+            ("rainTime", AnvilNbt::Int(0)),
+            ("thundering", AnvilNbt::Byte(0)),
+            ("thunderTime", AnvilNbt::Int(0)),
+            ("clearWeatherTime", AnvilNbt::Int(600)),
+        ]);
+        anvil_apply_level_dat(&AnvilLevelDat { data: stored });
+        assert_eq!(anvil_clear_weather_time(), 600);
+        // The import left the mirror stamped, so the tick's external-write
+        // reconciliation cannot mistake the loaded state for a command's write.
+        assert_eq!(RAINING.load(Ordering::Relaxed), 0);
+        assert_eq!(MIRROR_RAIN.load(Ordering::Relaxed), 0);
+        // One `advanceWeatherCycle`.
+        {
+            let mut state = weather_state().lock().unwrap_or_else(|e| e.into_inner());
+            let mut sampler = |_bound: i32| 0;
+            let _events = state.tick(true, true, &mut sampler);
+        }
+        assert_eq!(anvil_clear_weather_time(), 599);
+        let emitted = anvil_level_dat_from_state("followup", ANVIL_DATA_VERSION);
+        assert_eq!(anvil_i32(emitted.data(), "clearWeatherTime"), Some(599));
+    }
+
+    /// A border caught mid-move keeps moving: `BorderSizeLerpTarget` is where it is
+    /// heading, `BorderSizeLerpTime` the level ticks left, and the emitted unit is
+    /// ticks — vanilla's `WorldBorder$Settings` field, not milliseconds.
+    #[test]
+    fn border_lerp_resumes_after_import_and_emits_ticks() {
+        let _guard = anvil_lock(&FOLLOWUP_LOCK);
+        let _fixture = LevelFixture::take();
+        let stored = anvil_obj(&[
+            ("BorderCenterX", AnvilNbt::Double(0.0f64.to_bits())),
+            ("BorderCenterZ", AnvilNbt::Double(0.0f64.to_bits())),
+            ("BorderSize", AnvilNbt::Double(100.0f64.to_bits())),
+            ("BorderSizeLerpTarget", AnvilNbt::Double(50.0f64.to_bits())),
+            ("BorderSizeLerpTime", AnvilNbt::Long(200)),
+        ]);
+        anvil_apply_level_dat(&AnvilLevelDat { data: stored });
+        let border = *anvil_lock(world_border());
+        assert_eq!(border.old_size, 100.0);
+        assert_eq!(border.new_size, 50.0);
+        assert_eq!(border.lerp_duration_ms, 200 * anvil_ms_per_tick());
+        let remaining = border.lerp_remaining_ms(border_now_ms());
+        assert!(
+            remaining > 200 * anvil_ms_per_tick() - 1_000,
+            "a resumed lerp keeps almost all of its time: {remaining}ms"
+        );
+        let emitted = anvil_level_dat_from_state("followup", ANVIL_DATA_VERSION);
+        let ticks = anvil_i64(emitted.data(), "BorderSizeLerpTime").expect("lerp ticks");
+        // Ticks, not milliseconds: a millisecond stamp of the same deadline is
+        // ~10_000, so the bound separates the two units even on a slow runner.
+        assert!(
+            (190..=200).contains(&ticks),
+            "remaining ticks, not milliseconds: {ticks}"
+        );
+        assert_eq!(
+            anvil_f64(emitted.data(), "BorderSizeLerpTarget"),
+            Some(50.0)
+        );
+    }
+
+    /// A section list with a single block at one cell, every other cell air.
+    #[cfg(all(test, megu_vanilla_data))]
+    fn flat_sections(dim: DimId, solid: u32, at: (i32, i32, i32)) -> Vec<AnvilSection> {
+        let min_y = dim.min_y();
+        let mut sections = Vec::new();
+        for sec in 0..dim.height() / 16 {
+            let base = min_y + sec * 16;
+            let mut blocks = Box::new([0u32; 4096]);
+            let (bx, by, bz) = at;
+            if by >= base && by < base + 16 {
+                let cell = (((by - base) << 8) | (bz << 4) | bx) as usize;
+                blocks[cell] = solid;
+            }
+            sections.push(AnvilSection {
+                y: (base >> 4) as i8,
+                blocks,
+                tombstones: HashMap::new(),
+                biomes: None,
+                block_light: None,
+                sky_light: None,
+            });
+        }
+        sections
+    }
+
+    /// `Heightmaps` follow the cells being written, not the source chunk's arrays:
+    /// an edited chunk used to be saved with the pre-edit skyline, which vanilla's
+    /// own light, weather and spawn checks read.
+    #[cfg(all(test, megu_vanilla_data))]
+    #[test]
+    fn heightmaps_are_recomputed_from_the_written_sections() {
+        let _guard = anvil_lock(&FOLLOWUP_LOCK);
+        // `anvil_chunk_preserved` is one of the maps every fixture clears, so hold
+        // the same guard they do for the preserved-copy leg of this test.
+        let _world = crate::world_guard();
+        let Some(reg) = breg() else {
+            panic!("vanilla block data is required for the heightmap predicates");
+        };
+        let stone = reg.state_of("minecraft:stone", None);
+        assert_ne!(stone, 0, "minecraft:stone resolves to a real state");
+        let dim = DimId::Overworld;
+        let sections = flat_sections(dim, stone, (3, 100, 5));
+        let bits = anvil_bits_for(dim.height() as usize + 1, 4);
+        assert_eq!(
+            bits, 9,
+            "a 384-block world packs heightmap entries in 9 bits"
+        );
+        let heightmaps = anvil_heightmaps(dim, &sections).expect("registry loaded");
+        let Some(AnvilNbt::LongArray(surface)) = heightmaps.get("WORLD_SURFACE") else {
+            panic!("WORLD_SURFACE missing: {heightmaps:?}");
+        };
+        let values = anvil_unpack_longs(surface, bits, 256).expect("packed values decode");
+        // A solid block at y=100 makes y=101 the first free cell: 101 - (-64).
+        assert_eq!(values[(5 << 4) | 3], 165);
+        assert_eq!(
+            values[(5 << 4) | 4],
+            0,
+            "an empty column stays at the floor"
+        );
+        for name in [
+            "OCEAN_FLOOR",
+            "MOTION_BLOCKING",
+            "MOTION_BLOCKING_NO_LEAVES",
+        ] {
+            assert!(
+                matches!(heightmaps.get(name), Some(AnvilNbt::LongArray(_))),
+                "{name} is one of the four persisted types"
+            );
+        }
+
+        // A stale copy the import preserved must not win over the recomputation.
+        let chunk = AnvilChunk {
+            cx: 0,
+            cz: 0,
+            data_version: ANVIL_DATA_VERSION,
+            status: "minecraft:full".to_string(),
+            sections,
+            block_entities: Vec::new(),
+            unknown_states: 0,
+            dropped_sections: 0,
+        };
+        {
+            let mut preserved = anvil_lock(anvil_chunk_preserved());
+            preserved.insert(
+                (dim, 0, 0),
+                [(
+                    crate::nbt::NbtString::text("Heightmaps"),
+                    anvil_obj(&[(
+                        "WORLD_SURFACE",
+                        AnvilNbt::LongArray(vec![0xFFFF_FFFF_FFFF_FFFF; 37]),
+                    )]),
+                )]
+                .into_iter()
+                .collect(),
+            );
+        }
+        let encoded = anvil_chunk_to_nbt(dim, &chunk, dim.min_y() >> 4);
+        anvil_lock(anvil_chunk_preserved()).remove(&(dim, 0, 0));
+        let fresh = encoded.get("Heightmaps").expect("Heightmaps emitted");
+        let Some(AnvilNbt::LongArray(fresh_surface)) = fresh.get("WORLD_SURFACE") else {
+            panic!("WORLD_SURFACE missing after the encode: {fresh:?}");
+        };
+        let fresh_values = anvil_unpack_longs(fresh_surface, bits, 256).expect("decode");
+        assert_eq!(
+            fresh_values[(5 << 4) | 3],
+            165,
+            "the emitted array is the recomputed one, not the preserved all-ones copy"
+        );
     }
 }
