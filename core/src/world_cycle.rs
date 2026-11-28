@@ -2,8 +2,9 @@
 #![forbid(unsafe_code)]
 //! `megu_core::world_cycle` — the Vanilla 1.21.1 world-cycle rules as pure,
 //! deterministic, sans-IO state machines: the weather cycle, natural lightning,
-//! sleeping with its insomnia side effect, and the client-visible weather game
-//! events that make rain and thunder actually render.
+//! sleeping with its insomnia side effect, the respawn-point stand-up orders a
+//! death teleports to, and the client-visible weather game events that make
+//! rain and thunder actually render.
 //!
 //! Why this module exists: the tick loop and the client both need these rules,
 //! and every previous copy of them (an `advanceWeatherCycle`-shaped function in
@@ -46,7 +47,16 @@
 //! Every type here is `Copy` or trivially cloneable, none of them touch a global,
 //! and none of them allocate: [`WeatherTickEvents`] is a fixed three-slot buffer
 //! because one tick can broadcast at most three game events.
+//!
+//! Respawn-point resolution follows the same rule: [`find_bed_stand_up_position`]
+//! and [`find_respawn_anchor_stand_up_position`] own the ordered search — twelve
+//! bed columns with the stacked-bed pass, twenty-five anchor columns — and take
+//! the world-dependent collision and danger test as a probe, so the order that
+//! decides where a player wakes up is testable without a level. Which blocks
+//! participate is data: [`RespawnBlockRoles`] maps a block id or tag to a
+//! [`RespawnBlockRole`], and the core never needs a block name.
 
+use crate::data_map::{DataMap, DataMapError};
 use crate::math::Mth;
 
 // ---------- weather constants (ServerLevel.<clinit>) ----------
@@ -878,6 +888,670 @@ impl PhantomInsomnia {
     }
 }
 
+// ---------- respawn-point resolution (BedBlock / RespawnAnchorBlock) ----------
+//
+// Recovered from the pinned 1.21.1 jar (`javap -c net.minecraft.world.level.
+// block.BedBlock`, `RespawnAnchorBlock`, `DismountHelper`):
+//
+// * `BedBlock.bedStandUpOffsets(facing, side)` is `bedSurroundStandUpOffsets`
+//   (ten columns around the bed) followed by `bedAboveStandUpOffsets` (the
+//   bed's own column and the one behind it) — twelve offsets in that order.
+// * `BedBlock.findStandUpPosition(type, level, pos, facing, yaw)` picks
+//   `side = facing.getClockWise()`, flips it to its opposite when the player
+//   looks that way (`Direction.isFacingAngle`), tries every offset with the
+//   safe-only pass and only then repeats the list allowing dangerous blocks.
+//   A stacked bed (`isBunkBed`: the block *below* is a bed) repeats the twelve
+//   at the bed below and adds the two "above" offsets for each pass.
+// * `RespawnAnchorBlock.RESPAWN_OFFSETS` is three vertical layers of the same
+//   eight horizontal offsets plus `(0, 1, 0)` last — twenty-five entries — and
+//   `findStandUpPosition` walks them safe-only, then all of them again as the
+//   dangerous-block fallback.
+//
+// The world-dependent part of each probe (`DismountHelper.findSafeDismountLocation`:
+// the collision shape, the floor height, `EntityType.isBlockDangerous`, the
+// `invalid_spawn_inside` tag and the world border) stays with the caller, which
+// is the only place the world exists. This module owns the order, the sides and
+// the pass split, because that is the part every previous copy got wrong.
+
+/// `BedBlock.bedSurroundStandUpOffsets` length: the ten columns around a bed.
+pub const BED_SURROUND_STAND_UP_OFFSET_COUNT: usize = 10;
+
+/// `BedBlock.bedAboveStandUpOffsets` length: the bed's own column and the one
+/// behind it.
+pub const BED_ABOVE_STAND_UP_OFFSET_COUNT: usize = 2;
+
+/// `BedBlock.bedStandUpOffsets` length: the surround offsets followed by the
+/// above offsets.
+pub const BED_STAND_UP_OFFSET_COUNT: usize =
+    BED_SURROUND_STAND_UP_OFFSET_COUNT + BED_ABOVE_STAND_UP_OFFSET_COUNT;
+
+/// `RespawnAnchorBlock.RESPAWN_HORIZONTAL_OFFSETS` length.
+pub const RESPAWN_ANCHOR_HORIZONTAL_OFFSET_COUNT: usize = 8;
+
+/// `RespawnAnchorBlock.RESPAWN_OFFSETS` length: three vertical layers of the
+/// eight horizontal offsets plus `(0, 1, 0)`.
+pub const RESPAWN_ANCHOR_STAND_UP_OFFSET_COUNT: usize =
+    3 * RESPAWN_ANCHOR_HORIZONTAL_OFFSET_COUNT + 1;
+
+/// The four horizontal `Direction`s, in Vanilla's declaration order
+/// (`NORTH`, `SOUTH`, `WEST`, `EAST`).
+///
+/// The respawn rules speak in facings, and `megu_core` has no direction enum of
+/// its own, so this carries exactly the four a bed or anchor needs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum HorizontalFacing {
+    /// `Direction.NORTH`: `-Z`.
+    North,
+    /// `Direction.SOUTH`: `+Z`.
+    South,
+    /// `Direction.WEST`: `-X`.
+    West,
+    /// `Direction.EAST`: `+X`.
+    East,
+}
+
+impl HorizontalFacing {
+    /// Every horizontal facing, in declaration order.
+    pub const ALL: [Self; 4] = [Self::North, Self::South, Self::West, Self::East];
+
+    /// `Direction.getStepX()`.
+    #[inline]
+    #[must_use]
+    pub const fn step_x(self) -> i32 {
+        match self {
+            Self::West => -1,
+            Self::East => 1,
+            Self::North | Self::South => 0,
+        }
+    }
+
+    /// `Direction.getStepZ()`.
+    #[inline]
+    #[must_use]
+    pub const fn step_z(self) -> i32 {
+        match self {
+            Self::North => -1,
+            Self::South => 1,
+            Self::West | Self::East => 0,
+        }
+    }
+
+    /// `Direction.getOpposite()`.
+    #[inline]
+    #[must_use]
+    pub const fn opposite(self) -> Self {
+        match self {
+            Self::North => Self::South,
+            Self::South => Self::North,
+            Self::West => Self::East,
+            Self::East => Self::West,
+        }
+    }
+
+    /// `Direction.getClockWise()` around the Y axis:
+    /// `NORTH -> EAST -> SOUTH -> WEST -> NORTH`.
+    #[inline]
+    #[must_use]
+    pub const fn clockwise(self) -> Self {
+        match self {
+            Self::North => Self::East,
+            Self::East => Self::South,
+            Self::South => Self::West,
+            Self::West => Self::North,
+        }
+    }
+
+    /// `Direction.isFacingAngle(float)` with Vanilla's yaw convention (`0` is
+    /// south, `90` west, `180` north, `270` east).
+    ///
+    /// The reference is `normal.getX() * -Mth.sin(rad) + normal.getZ() *
+    /// Mth.cos(rad) > 0`, i.e. the horizontal look vector dotted with this
+    /// direction, so the answer only rewrites the bed's chosen side and can
+    /// never hand back a vertical direction.
+    #[must_use]
+    pub fn is_facing_yaw(self, yaw_degrees: f32) -> bool {
+        let radians = yaw_degrees * 0.017_453_292;
+        let sin = -Mth::sin(radians);
+        let cos = Mth::cos(radians);
+        (self.step_x() as f32) * sin + (self.step_z() as f32) * cos > 0.0
+    }
+}
+
+/// One stand-up offset in blocks, relative to the block the search starts from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct StandUpOffset {
+    /// `X` delta.
+    pub dx: i32,
+    /// `Y` delta: the layer the search starts from, `0` for the block itself.
+    pub dy: i32,
+    /// `Z` delta.
+    pub dz: i32,
+}
+
+impl StandUpOffset {
+    /// A `(dx, dy, dz)` offset.
+    #[inline]
+    #[must_use]
+    pub const fn new(dx: i32, dy: i32, dz: i32) -> Self {
+        Self { dx, dy, dz }
+    }
+
+    /// The same column moved to another layer.
+    #[inline]
+    #[must_use]
+    pub const fn with_dy(self, dy: i32) -> Self {
+        Self { dy, ..self }
+    }
+
+    /// Component-wise sum, which is how the reference composes two directions.
+    #[inline]
+    #[must_use]
+    pub const fn add(self, other: Self) -> Self {
+        Self {
+            dx: self.dx + other.dx,
+            dy: self.dy + other.dy,
+            dz: self.dz + other.dz,
+        }
+    }
+
+    /// Component-wise `self - other`.
+    #[inline]
+    #[must_use]
+    pub const fn sub(self, other: Self) -> Self {
+        Self {
+            dx: self.dx - other.dx,
+            dy: self.dy - other.dy,
+            dz: self.dz - other.dz,
+        }
+    }
+
+    /// Component-wise negation.
+    #[inline]
+    #[must_use]
+    pub const fn neg(self) -> Self {
+        Self {
+            dx: -self.dx,
+            dy: -self.dy,
+            dz: -self.dz,
+        }
+    }
+
+    /// Component-wise product with a scalar.
+    #[inline]
+    #[must_use]
+    pub const fn scaled(self, factor: i32) -> Self {
+        Self {
+            dx: self.dx * factor,
+            dy: self.dy * factor,
+            dz: self.dz * factor,
+        }
+    }
+}
+
+impl Default for StandUpOffset {
+    fn default() -> Self {
+        Self::new(0, 0, 0)
+    }
+}
+
+/// Which `DismountHelper.findSafeDismountLocation` pass a candidate belongs to.
+///
+/// The reference's `boolean` argument is about danger, not about which half of
+/// the search runs: `true` refuses a candidate whose own block is dangerous and
+/// a dangerous floor when the floor height is `0`, `false` accepts them. Every
+/// safe-only candidate is tried before the first fallback candidate, which is
+/// why this is a property of the probe rather than a second search.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum StandUpSafety {
+    /// The `true` pass: a dangerous block at the candidate, or a dangerous
+    /// block as the floor of a zero-height floor, is refused.
+    SafeOnly,
+    /// The `false` pass: dangerous blocks are acceptable, so a respawn lands
+    /// next to lava rather than failing outright.
+    AllowDangerous,
+}
+
+/// One ordered probe of the stand-up search.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct StandUpProbe {
+    /// Where to test, relative to the block the search started from.
+    pub offset: StandUpOffset,
+    /// Which danger pass this probe belongs to.
+    pub safety: StandUpSafety,
+}
+
+/// The step vector of a facing as an offset.
+#[inline]
+fn step(facing: HorizontalFacing) -> StandUpOffset {
+    StandUpOffset::new(facing.step_x(), 0, facing.step_z())
+}
+
+/// `BedBlock.bedSurroundStandUpOffsets(facing, side)`: the ten columns around
+/// the bed, in reference order.
+///
+/// `facing` is the bed's own `FACING` property and `side` the direction the
+/// search walks first (see [`bed_side_from_yaw`]).
+#[must_use]
+pub fn bed_surround_stand_up_offsets(
+    facing: HorizontalFacing,
+    side: HorizontalFacing,
+) -> [StandUpOffset; BED_SURROUND_STAND_UP_OFFSET_COUNT] {
+    let a = step(facing);
+    let b = step(side);
+    let two_a = a.scaled(2);
+    [
+        b,
+        b.sub(a),
+        b.sub(two_a),
+        two_a.neg(),
+        b.neg().sub(two_a),
+        b.neg().sub(a),
+        b.neg(),
+        a.sub(b),
+        a,
+        a.add(b),
+    ]
+}
+
+/// `BedBlock.bedAboveStandUpOffsets(facing)`: the bed's own column and the one
+/// behind it, in reference order.
+#[must_use]
+pub fn bed_above_stand_up_offsets(
+    facing: HorizontalFacing,
+) -> [StandUpOffset; BED_ABOVE_STAND_UP_OFFSET_COUNT] {
+    let a = step(facing);
+    [StandUpOffset::default(), a.neg()]
+}
+
+/// `BedBlock.bedStandUpOffsets(facing, side)`: twelve offsets, surround first
+/// and above last.
+#[must_use]
+pub fn bed_stand_up_offsets(
+    facing: HorizontalFacing,
+    side: HorizontalFacing,
+) -> [StandUpOffset; BED_STAND_UP_OFFSET_COUNT] {
+    let surround = bed_surround_stand_up_offsets(facing, side);
+    let above = bed_above_stand_up_offsets(facing);
+    let mut offsets = [StandUpOffset::default(); BED_STAND_UP_OFFSET_COUNT];
+    offsets[..BED_SURROUND_STAND_UP_OFFSET_COUNT].copy_from_slice(&surround);
+    offsets[BED_SURROUND_STAND_UP_OFFSET_COUNT..].copy_from_slice(&above);
+    offsets
+}
+
+/// The side a bed's stand-up search starts from:
+/// `side = facing.getClockWise()`, flipped to its opposite when the player's
+/// yaw points at it (`Direction.isFacingAngle`).
+#[must_use]
+pub fn bed_side_from_yaw(facing: HorizontalFacing, yaw_degrees: f32) -> HorizontalFacing {
+    let clockwise = facing.clockwise();
+    if clockwise.is_facing_yaw(yaw_degrees) {
+        clockwise.opposite()
+    } else {
+        clockwise
+    }
+}
+
+/// `RespawnAnchorBlock.RESPAWN_HORIZONTAL_OFFSETS`: the eight columns around
+/// the anchor, in reference order.
+pub const RESPAWN_ANCHOR_HORIZONTAL_OFFSETS: [StandUpOffset;
+    RESPAWN_ANCHOR_HORIZONTAL_OFFSET_COUNT] = [
+    StandUpOffset::new(0, 0, -1),
+    StandUpOffset::new(-1, 0, 0),
+    StandUpOffset::new(0, 0, 1),
+    StandUpOffset::new(1, 0, 0),
+    StandUpOffset::new(-1, 0, -1),
+    StandUpOffset::new(1, 0, -1),
+    StandUpOffset::new(-1, 0, 1),
+    StandUpOffset::new(1, 0, 1),
+];
+
+/// `RespawnAnchorBlock.RESPAWN_OFFSETS`: the eight horizontal offsets at the
+/// anchor's own layer, the same eight one and two blocks up, then `(0, 1, 0)`
+/// last — twenty-five entries in that exact order.
+#[must_use]
+pub fn respawn_anchor_stand_up_offsets() -> [StandUpOffset; RESPAWN_ANCHOR_STAND_UP_OFFSET_COUNT] {
+    let mut offsets = [StandUpOffset::default(); RESPAWN_ANCHOR_STAND_UP_OFFSET_COUNT];
+    let mut index = 0;
+    for dy in 0..=2 {
+        for offset in RESPAWN_ANCHOR_HORIZONTAL_OFFSETS {
+            offsets[index] = offset.with_dy(dy);
+            index += 1;
+        }
+    }
+    // The anchor's own top is the last resort, not the first: it is the one
+    // column where the probe has to stand on the block itself.
+    offsets[index] = StandUpOffset::new(0, 1, 0);
+    offsets
+}
+
+/// Probe `offsets` in order, shifting every candidate by `layer_shift` layers.
+///
+/// The shift exists because the reference's stacked-bed pass re-runs the same
+/// offset list from `pos.below()`; a shift of `0` keeps the offsets' own layers
+/// (which the anchor list uses for its three vertical layers).
+fn probe_offsets<T>(
+    offsets: &[StandUpOffset],
+    layer_shift: i32,
+    safety: StandUpSafety,
+    probe: &mut impl FnMut(StandUpProbe) -> Option<T>,
+) -> Option<T> {
+    offsets.iter().find_map(|offset| {
+        probe(StandUpProbe {
+            offset: offset.with_dy(offset.dy + layer_shift),
+            safety,
+        })
+    })
+}
+
+/// `BedBlock.findStandUpPosition(type, level, pos, facing, yaw)`: the ordered
+/// stand-up search around the bed's head.
+///
+/// `stacked_bed` is the reference's `isBunkBed(level, pos)` — the block *below*
+/// the head is itself a bed. Vanilla then searches the bed it was given, then
+/// the bed below it, then the two "above" offsets for the same pair of passes;
+/// this function reproduces that order and nothing else. `probe` answers the
+/// world-dependent question (is this column standing room, is the block
+/// dangerous, is the floor solid, is the position inside the world border) and
+/// the first `Some` wins.
+///
+/// A `None` means Vanilla found no stand-up position either; the caller's own
+/// fallback (a spawn on the roof, `PlayerSpawnFinder`-style) is not part of
+/// this rule.
+pub fn find_bed_stand_up_position<T>(
+    facing: HorizontalFacing,
+    yaw_degrees: f32,
+    stacked_bed: bool,
+    mut probe: impl FnMut(StandUpProbe) -> Option<T>,
+) -> Option<T> {
+    let side = bed_side_from_yaw(facing, yaw_degrees);
+    let offsets = bed_stand_up_offsets(facing, side);
+    if stacked_bed {
+        let above = bed_above_stand_up_offsets(facing);
+        for safety in [StandUpSafety::SafeOnly, StandUpSafety::AllowDangerous] {
+            // The head, both layers of the stack, then the two "above"
+            // offsets at the head — the reference's six-step order.
+            if let Some(found) = probe_offsets(&offsets, 0, safety, &mut probe) {
+                return Some(found);
+            }
+            if let Some(found) = probe_offsets(&offsets, -1, safety, &mut probe) {
+                return Some(found);
+            }
+            if let Some(found) = probe_offsets(&above, 0, safety, &mut probe) {
+                return Some(found);
+            }
+        }
+        return None;
+    }
+    for safety in [StandUpSafety::SafeOnly, StandUpSafety::AllowDangerous] {
+        if let Some(found) = probe_offsets(&offsets, 0, safety, &mut probe) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// `RespawnAnchorBlock.findStandUpPosition(type, level, pos)`: the twenty-five
+/// entry search, safe-only first and then with the dangerous-block fallback.
+///
+/// The reference retries the whole list after its first pass fails, so the
+/// fallback can return a column the safe-only pass skipped earlier in that same
+/// order — which is exactly what makes a respawn land beside lava instead of
+/// failing.
+pub fn find_respawn_anchor_stand_up_position<T>(
+    mut probe: impl FnMut(StandUpProbe) -> Option<T>,
+) -> Option<T> {
+    let offsets = respawn_anchor_stand_up_offsets();
+    for safety in [StandUpSafety::SafeOnly, StandUpSafety::AllowDangerous] {
+        if let Some(found) = probe_offsets(&offsets, 0, safety, &mut probe) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// The stand-up search a respawn block uses.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RespawnStandUpOrder {
+    /// A vanilla bed: twelve offsets around the head, with the stacked-bed
+    /// pass ([`find_bed_stand_up_position`]).
+    Bed,
+    /// A vanilla respawn anchor: the twenty-five entry order
+    /// ([`find_respawn_anchor_stand_up_position`]).
+    RespawnAnchor,
+    /// A block that supplies its own order, so an extension never needs the
+    /// core to know its name. The offsets are relative to the block that was
+    /// used and are tried safe-only first, then as the fallback pass.
+    Custom {
+        /// Offsets in the order they must be probed.
+        offsets: Vec<StandUpOffset>,
+    },
+}
+
+/// How one block participates in respawn-point resolution.
+///
+/// This is the data half of the `RespawnPoint` seam: the engine asks
+/// [`RespawnBlockRoles`] what a block *is* instead of matching on block names,
+/// so a modded bed, a datapack anchor or a custom spawn block runs through the
+/// same ordered search as the vanilla ones. Everything here is plain data, so a
+/// loader can parse it from a data map without the core naming a single block.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RespawnBlockRole {
+    /// The ordered stand-up search this block uses.
+    pub stand_up: RespawnStandUpOrder,
+    /// `true` when only the block's primary half hosts the point — the
+    /// reference's `BedBlock.PART == HEAD` test.
+    pub primary_half_only: bool,
+    /// `true` when using the block spends one charge — the reference's
+    /// `RespawnAnchorBlock.CHARGE` decrement.
+    pub consumes_charge: bool,
+}
+
+impl RespawnBlockRole {
+    /// The vanilla bed role: head half only, twelve-offset search, no charge.
+    #[inline]
+    #[must_use]
+    pub const fn bed() -> Self {
+        Self {
+            stand_up: RespawnStandUpOrder::Bed,
+            primary_half_only: true,
+            consumes_charge: false,
+        }
+    }
+
+    /// The vanilla respawn-anchor role: the twenty-five entry search, one
+    /// charge per use.
+    #[inline]
+    #[must_use]
+    pub const fn respawn_anchor() -> Self {
+        Self {
+            stand_up: RespawnStandUpOrder::RespawnAnchor,
+            primary_half_only: false,
+            consumes_charge: true,
+        }
+    }
+
+    /// An extension role with its own offset order.
+    #[must_use]
+    pub fn custom(offsets: Vec<StandUpOffset>) -> Self {
+        Self {
+            stand_up: RespawnStandUpOrder::Custom { offsets },
+            primary_half_only: false,
+            consumes_charge: false,
+        }
+    }
+
+    /// The ordered search for this role.
+    ///
+    /// `facing` and `yaw_degrees` are only meaningful for [`RespawnStandUpOrder::Bed`];
+    /// the other variants ignore them, which keeps one call site shape for
+    /// every role.
+    pub fn find_stand_up_position<T>(
+        &self,
+        facing: HorizontalFacing,
+        yaw_degrees: f32,
+        stacked_bed: bool,
+        probe: impl FnMut(StandUpProbe) -> Option<T>,
+    ) -> Option<T> {
+        match &self.stand_up {
+            RespawnStandUpOrder::Bed => {
+                find_bed_stand_up_position(facing, yaw_degrees, stacked_bed, probe)
+            }
+            RespawnStandUpOrder::RespawnAnchor => find_respawn_anchor_stand_up_position(probe),
+            RespawnStandUpOrder::Custom { offsets } => {
+                let mut probe = probe;
+                for safety in [StandUpSafety::SafeOnly, StandUpSafety::AllowDangerous] {
+                    if let Some(found) = probe_offsets(offsets, 0, safety, &mut probe) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+        }
+    }
+}
+
+/// The loader-agnostic `block -> [`RespawnBlockRole`]` table behind the
+/// `RespawnPoint` seam.
+///
+/// It is [`DataMap`] with the respawn role as the value: direct keys and tags,
+/// lower priority wins, equal priorities break by registration index, and
+/// [`remove_by_source`](Self::remove_by_source) reloads exactly one pack. The
+/// core therefore never names a block — a loader registers
+/// `minecraft:red_bed` and `minecraft:respawn_anchor` (or a mod's `mymod:bunk`)
+/// through the same four calls, and the ordered search stays in
+/// [`RespawnBlockRole::find_stand_up_position`].
+#[derive(Clone, Debug, Default)]
+pub struct RespawnBlockRoles {
+    roles: DataMap<RespawnBlockRole>,
+}
+
+impl RespawnBlockRoles {
+    /// An empty role table with the default [`DataMap`] cap.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// An empty role table capped at `max_entries` live registrations.
+    #[must_use]
+    pub fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            roles: DataMap::with_capacity(max_entries),
+        }
+    }
+
+    /// `true` when no block has a role.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.roles.is_empty()
+    }
+
+    /// Live registrations across direct keys and tags.
+    #[inline]
+    #[must_use]
+    pub fn registration_count(&self) -> usize {
+        self.roles.registration_count()
+    }
+
+    /// Distinct block ids with a role.
+    #[inline]
+    #[must_use]
+    pub fn entry_count(&self) -> usize {
+        self.roles.entry_count()
+    }
+
+    /// Distinct tags with a role.
+    #[inline]
+    #[must_use]
+    pub fn tag_count(&self) -> usize {
+        self.roles.tag_count()
+    }
+
+    /// Drop every role and restart the registration counter.
+    pub fn clear(&mut self) {
+        self.roles.clear();
+    }
+
+    /// The underlying table, for a caller that needs the conflict report.
+    #[inline]
+    #[must_use]
+    pub fn roles(&self) -> &DataMap<RespawnBlockRole> {
+        &self.roles
+    }
+
+    /// Register `role` for the block `block` at `priority`.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a malformed id and fails closed at the registration cap.
+    pub fn register_block(
+        &mut self,
+        block: &str,
+        role: RespawnBlockRole,
+        priority: i32,
+    ) -> Result<u64, DataMapError> {
+        self.roles.register_entry(block, role, priority)
+    }
+
+    /// [`register_block`](Self::register_block) tagged with `source`, so a
+    /// reload can undo exactly this write.
+    ///
+    /// # Errors
+    ///
+    /// Same rejections as [`register_block`](Self::register_block).
+    pub fn register_block_from(
+        &mut self,
+        source: &str,
+        block: &str,
+        role: RespawnBlockRole,
+        priority: i32,
+    ) -> Result<u64, DataMapError> {
+        self.roles
+            .register_entry_from(source, block, role, priority)
+    }
+
+    /// Register `role` for a block tag, spelled with or without `#`.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a malformed tag and fails closed at the registration cap.
+    pub fn register_tag(
+        &mut self,
+        tag: &str,
+        role: RespawnBlockRole,
+        priority: i32,
+    ) -> Result<u64, DataMapError> {
+        self.roles.register_tag(tag, role, priority)
+    }
+
+    /// [`register_tag`](Self::register_tag) tagged with `source`.
+    ///
+    /// # Errors
+    ///
+    /// Same rejections as [`register_tag`](Self::register_tag).
+    pub fn register_tag_from(
+        &mut self,
+        source: &str,
+        tag: &str,
+        role: RespawnBlockRole,
+        priority: i32,
+    ) -> Result<u64, DataMapError> {
+        self.roles.register_tag_from(source, tag, role, priority)
+    }
+
+    /// Resolve a block id with its tags to the winning role.
+    #[must_use]
+    pub fn resolve(&self, block: &str, block_tags: &[&str]) -> Option<&RespawnBlockRole> {
+        self.roles.resolve(block, block_tags)
+    }
+
+    /// Drop every role registered by `source`, returning how many went away.
+    pub fn remove_by_source(&mut self, source: &str) -> usize {
+        self.roles.remove_by_source(source)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1627,5 +2301,307 @@ mod tests {
         assert_eq!((&events).into_iter().count(), MAX_EVENTS_PER_TICK);
         assert_eq!(WeatherTickEvents::default(), WeatherTickEvents::new());
         assert!(!WeatherTickEvents::new().contains_id(GAME_EVENT_START_RAINING));
+    }
+
+    // ---- respawn-point resolution ----
+
+    #[test]
+    fn horizontal_facings_match_the_vanilla_compass() {
+        assert_eq!(HorizontalFacing::ALL.len(), 4);
+        assert_eq!(HorizontalFacing::North.step_x(), 0);
+        assert_eq!(HorizontalFacing::North.step_z(), -1);
+        assert_eq!(HorizontalFacing::South.step_z(), 1);
+        assert_eq!(HorizontalFacing::West.step_x(), -1);
+        assert_eq!(HorizontalFacing::East.step_x(), 1);
+        // `getClockWise()`: NORTH -> EAST -> SOUTH -> WEST -> NORTH.
+        let mut facing = HorizontalFacing::North;
+        for expected in [
+            HorizontalFacing::East,
+            HorizontalFacing::South,
+            HorizontalFacing::West,
+            HorizontalFacing::North,
+        ] {
+            facing = facing.clockwise();
+            assert_eq!(facing, expected);
+            assert_eq!(facing.opposite().opposite(), facing);
+        }
+    }
+
+    #[test]
+    fn bed_stand_up_offsets_are_the_twelve_vanilla_columns() {
+        assert_eq!(BED_SURROUND_STAND_UP_OFFSET_COUNT, 10);
+        assert_eq!(BED_ABOVE_STAND_UP_OFFSET_COUNT, 2);
+        assert_eq!(BED_STAND_UP_OFFSET_COUNT, 12);
+        let offsets = bed_stand_up_offsets(HorizontalFacing::North, HorizontalFacing::East);
+        let columns: Vec<(i32, i32)> = offsets
+            .iter()
+            .map(|offset| (offset.dx, offset.dz))
+            .collect();
+        assert_eq!(
+            columns,
+            [
+                (1, 0),
+                (1, 1),
+                (1, 2),
+                (0, 2),
+                (-1, 2),
+                (-1, 1),
+                (-1, 0),
+                (-1, -1),
+                (0, -1),
+                (1, -1),
+                (0, 0),
+                (0, 1),
+            ]
+        );
+        // Every bed offset is a column at the bed's own layer; the stacked
+        // pass is what moves the search, not the offset table.
+        assert!(offsets.iter().all(|offset| offset.dy == 0));
+    }
+
+    #[test]
+    fn bed_side_flips_only_when_the_player_looks_at_it() {
+        // FACING NORTH puts the clockwise side at EAST, and yaw 0 (south)
+        // does not look east, so the side stays EAST.
+        assert_eq!(
+            bed_side_from_yaw(HorizontalFacing::North, 0.0),
+            HorizontalFacing::East
+        );
+        // Yaw 270 looks east, so the side flips to WEST.
+        assert_eq!(
+            bed_side_from_yaw(HorizontalFacing::North, 270.0),
+            HorizontalFacing::West
+        );
+        // FACING SOUTH puts the clockwise side at WEST; yaw 90 looks west.
+        assert_eq!(
+            bed_side_from_yaw(HorizontalFacing::South, 0.0),
+            HorizontalFacing::West
+        );
+        assert_eq!(
+            bed_side_from_yaw(HorizontalFacing::South, 90.0),
+            HorizontalFacing::East
+        );
+    }
+
+    #[test]
+    fn respawn_anchor_offsets_are_the_twenty_five_vanilla_columns() {
+        assert_eq!(RESPAWN_ANCHOR_HORIZONTAL_OFFSET_COUNT, 8);
+        assert_eq!(RESPAWN_ANCHOR_STAND_UP_OFFSET_COUNT, 25);
+        assert_eq!(
+            RESPAWN_ANCHOR_HORIZONTAL_OFFSETS.map(|offset| (offset.dx, offset.dz)),
+            [
+                (0, -1),
+                (-1, 0),
+                (0, 1),
+                (1, 0),
+                (-1, -1),
+                (1, -1),
+                (-1, 1),
+                (1, 1),
+            ]
+        );
+        let offsets = respawn_anchor_stand_up_offsets();
+        // Three layers of the same eight columns, then the anchor's own top.
+        for (layer, chunk) in offsets[..24].chunks(8).enumerate() {
+            for (index, offset) in chunk.iter().enumerate() {
+                let horizontal = RESPAWN_ANCHOR_HORIZONTAL_OFFSETS[index];
+                assert_eq!(offset.dx, horizontal.dx, "layer {layer} entry {index}");
+                assert_eq!(offset.dz, horizontal.dz, "layer {layer} entry {index}");
+                assert_eq!(offset.dy, layer as i32, "layer {layer} entry {index}");
+            }
+        }
+        assert_eq!(offsets[24], StandUpOffset::new(0, 1, 0));
+    }
+
+    #[test]
+    fn bed_search_is_safe_only_first_and_then_the_fallback_pass() {
+        let mut seen = Vec::new();
+        let found = find_bed_stand_up_position(HorizontalFacing::North, 0.0, false, |probe| {
+            seen.push(probe);
+            (probe.safety == StandUpSafety::AllowDangerous
+                && probe.offset == StandUpOffset::new(-1, 0, 0))
+            .then_some(probe.offset)
+        });
+        let expected = StandUpOffset::new(-1, 0, 0);
+        assert_eq!(found, Some(expected));
+        // The twelve safe-only candidates, then the fallback from its start.
+        assert_eq!(seen.len(), 12 + 7);
+        assert!(seen[..12]
+            .iter()
+            .all(|probe| probe.safety == StandUpSafety::SafeOnly));
+        assert!(seen[12..]
+            .iter()
+            .all(|probe| probe.safety == StandUpSafety::AllowDangerous));
+        assert_eq!(seen[12].offset, StandUpOffset::new(1, 0, 0));
+        assert_eq!(seen[18].offset, expected);
+    }
+
+    #[test]
+    fn stacked_bed_search_walks_the_head_then_the_bed_below() {
+        let mut seen = Vec::new();
+        let found = find_bed_stand_up_position(HorizontalFacing::North, 0.0, true, |probe| {
+            seen.push(probe);
+            (probe.safety == StandUpSafety::SafeOnly && probe.offset.dy == -1)
+                .then_some(probe.offset)
+        });
+        assert_eq!(found, Some(StandUpOffset::new(1, -1, 0)));
+        // The twelve head offsets, then the lower bed's first column.
+        assert_eq!(seen.len(), 13);
+        assert!(seen[..12].iter().all(|probe| probe.offset.dy == 0));
+        assert!(seen
+            .iter()
+            .all(|probe| probe.safety == StandUpSafety::SafeOnly));
+        assert_eq!(seen[12].offset, StandUpOffset::new(1, -1, 0));
+    }
+
+    #[test]
+    fn stacked_bed_repeats_the_whole_order_for_the_dangerous_pass() {
+        let mut seen = Vec::new();
+        let found = find_bed_stand_up_position(HorizontalFacing::North, 0.0, true, |probe| {
+            seen.push(probe);
+            None::<StandUpOffset>
+        });
+        assert_eq!(found, None);
+        // Six steps of 12 + 12 + 2: the head, the bed below, then the two
+        // "above" offsets — once safe-only and once with the fallback.
+        assert_eq!(seen.len(), 2 * (12 + 12 + 2));
+        assert!(seen[..26]
+            .iter()
+            .all(|probe| probe.safety == StandUpSafety::SafeOnly));
+        assert!(seen[26..]
+            .iter()
+            .all(|probe| probe.safety == StandUpSafety::AllowDangerous));
+        assert_eq!(seen[0].offset, StandUpOffset::new(1, 0, 0));
+        assert_eq!(seen[12].offset, StandUpOffset::new(1, -1, 0));
+        // The third step re-probes the head's own last two columns; the
+        // twelve-offset list already carried them, so vanilla repeats them.
+        assert_eq!(seen[24].offset, StandUpOffset::new(0, 0, 0));
+        assert_eq!(seen[24].offset, seen[10].offset);
+        assert_eq!(seen[25].offset, StandUpOffset::new(0, 0, 1));
+        assert_eq!(seen[26].offset, StandUpOffset::new(1, 0, 0));
+        assert_eq!(seen[50].offset, StandUpOffset::new(0, 0, 0));
+        assert_eq!(seen[51].offset, StandUpOffset::new(0, 0, 1));
+    }
+
+    #[test]
+    fn respawn_anchor_search_tries_all_twenty_five_safe_candidates_first() {
+        let mut seen = Vec::new();
+        let found = find_respawn_anchor_stand_up_position(|probe| {
+            seen.push(probe);
+            (probe.safety == StandUpSafety::AllowDangerous).then_some(probe.offset)
+        });
+        // The fallback restarts the list, so the anchor's north column is the
+        // answer even though the safe-only pass skipped it.
+        assert_eq!(found, Some(StandUpOffset::new(0, 0, -1)));
+        assert_eq!(seen.len(), 26);
+        assert!(seen[..25]
+            .iter()
+            .all(|probe| probe.safety == StandUpSafety::SafeOnly));
+        assert_eq!(seen[25].safety, StandUpSafety::AllowDangerous);
+        assert_eq!(seen[25].offset, StandUpOffset::new(0, 0, -1));
+    }
+
+    #[test]
+    fn the_vanilla_roles_carry_their_half_and_charge_flags() {
+        let bed = RespawnBlockRole::bed();
+        assert_eq!(bed.stand_up, RespawnStandUpOrder::Bed);
+        assert!(bed.primary_half_only, "only the bed head is a spawn point");
+        assert!(!bed.consumes_charge);
+        let anchor = RespawnBlockRole::respawn_anchor();
+        assert_eq!(anchor.stand_up, RespawnStandUpOrder::RespawnAnchor);
+        assert!(!anchor.primary_half_only);
+        assert!(anchor.consumes_charge);
+        let custom = RespawnBlockRole::custom(vec![StandUpOffset::new(0, 0, 0)]);
+        assert_eq!(
+            custom.stand_up,
+            RespawnStandUpOrder::Custom {
+                offsets: vec![StandUpOffset::new(0, 0, 0)]
+            }
+        );
+        assert!(!custom.primary_half_only);
+        assert!(!custom.consumes_charge);
+    }
+
+    #[test]
+    fn respawn_block_roles_resolve_by_id_and_tag() {
+        let mut roles = RespawnBlockRoles::new();
+        assert!(roles.is_empty());
+        assert_eq!(roles.resolve("minecraft:red_bed", &[]), None);
+        roles
+            .register_block("minecraft:red_bed", RespawnBlockRole::bed(), 1000)
+            .unwrap();
+        roles
+            .register_tag("#minecraft:beds", RespawnBlockRole::bed(), 1000)
+            .unwrap();
+        assert_eq!(
+            roles.resolve("minecraft:red_bed", &[]),
+            Some(&RespawnBlockRole::bed())
+        );
+        assert_eq!(
+            roles.resolve("minecraft:blue_bed", &["minecraft:beds"]),
+            Some(&RespawnBlockRole::bed())
+        );
+        assert_eq!(roles.resolve("minecraft:stone", &[]), None);
+        assert_eq!(roles.entry_count(), 1);
+        assert_eq!(roles.tag_count(), 1);
+        assert_eq!(roles.registration_count(), 2);
+        assert_eq!(roles.roles().source_of("minecraft:red_bed"), None);
+        roles.clear();
+        assert!(roles.is_empty());
+        assert_eq!(RespawnBlockRoles::with_capacity(4).entry_count(), 0);
+        assert_eq!(RespawnBlockRoles::default().registration_count(), 0);
+    }
+
+    #[test]
+    fn a_lower_priority_role_override_wins_and_a_reload_restores_vanilla() {
+        let mut roles = RespawnBlockRoles::new();
+        roles
+            .register_block(
+                "minecraft:respawn_anchor",
+                RespawnBlockRole::respawn_anchor(),
+                1000,
+            )
+            .unwrap();
+        let override_role = RespawnBlockRole::custom(vec![StandUpOffset::new(0, 1, 0)]);
+        roles
+            .register_block_from(
+                "mypack",
+                "minecraft:respawn_anchor",
+                override_role.clone(),
+                500,
+            )
+            .unwrap();
+        assert_eq!(
+            roles.resolve("minecraft:respawn_anchor", &[]),
+            Some(&override_role)
+        );
+        // Both registrations are live: precedence is not replacement, so a
+        // reload restores the vanilla row instead of losing it.
+        assert_eq!(roles.registration_count(), 2);
+        assert_eq!(roles.remove_by_source("mypack"), 1);
+        assert_eq!(
+            roles.resolve("minecraft:respawn_anchor", &[]),
+            Some(&RespawnBlockRole::respawn_anchor())
+        );
+        assert_eq!(roles.remove_by_source("mypack"), 0);
+    }
+
+    #[test]
+    fn a_custom_role_keeps_its_own_order_and_layers() {
+        let role = RespawnBlockRole::custom(vec![
+            StandUpOffset::new(1, 0, 0),
+            StandUpOffset::new(-1, 0, 0),
+            StandUpOffset::new(0, 2, 0),
+        ]);
+        let mut seen = Vec::new();
+        let found = role.find_stand_up_position(HorizontalFacing::North, 0.0, false, |probe| {
+            seen.push(probe);
+            (probe.safety == StandUpSafety::AllowDangerous).then_some(probe.offset)
+        });
+        assert_eq!(found, Some(StandUpOffset::new(1, 0, 0)));
+        assert_eq!(seen.len(), 4);
+        assert_eq!(seen[2].offset, StandUpOffset::new(0, 2, 0));
+        assert_eq!(seen[3].offset, StandUpOffset::new(1, 0, 0));
+        assert_eq!(seen[3].safety, StandUpSafety::AllowDangerous);
     }
 }

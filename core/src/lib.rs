@@ -388,8 +388,13 @@
 //!   128-block lightning-rod search and the skeleton-trap chance),
 //!   [`world_cycle::VanillaSleepState`] (the `12542..=23459` /
 //!   `12010..=23991` sleep windows, the bed's monster query,
-//!   `playersSleepingPercentage` and the skip-night day-time jump) and
-//!   [`world_cycle::PhantomInsomnia`].
+//!   `playersSleepingPercentage` and the skip-night day-time jump),
+//!   [`world_cycle::PhantomInsomnia`], and the respawn-point rules a death
+//!   teleports to: [`world_cycle::find_bed_stand_up_position`] (twelve bed
+//!   columns, stacked-bed pass),
+//!   [`world_cycle::find_respawn_anchor_stand_up_position`] (twenty-five anchor
+//!   columns) and the [`world_cycle::RespawnBlockRoles`] data map that says
+//!   which block plays which role.
 //! * [`gamerules`] — [`gamerules::VanillaGamerules`], all 51 Vanilla 1.21.1
 //!   gamerules generated from one declarative table: exact camelCase names,
 //!   [`gamerules::GameruleId`] keys, typed `bool`/`i32` fields with

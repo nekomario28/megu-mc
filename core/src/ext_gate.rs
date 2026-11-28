@@ -38,7 +38,8 @@
 //! [`ExtSeam`] names every seam the spine exposes to extensions:
 //! interaction, damage, spawning, block use/break/place/neighbour
 //! updates, fluids, redstone, pistons, item use, recipe matching, loot,
-//! villager trades, commands, portals, custom payloads and saved data.
+//! villager trades, commands, portals, custom payloads, saved data, the
+//! respawn point and the respawn itself.
 //! [`SeamGateTable`] holds one [`ExtGate`] per seam and is
 //! [`const`-constructible](SeamGateTable::new), so the whole table is a
 //! plain `static` — no `OnceLock`, no lazy initialisation, no first-call
@@ -259,12 +260,32 @@ pub enum ExtSeam {
     CustomPayload,
     /// Saved data (`data/*.dat`) being read or written.
     SavedData,
+    /// A player's respawn point being resolved.
+    ///
+    /// The seam fires before the stand-up search runs, with the block the
+    /// player used and the point the engine derived from it. The vanilla
+    /// bed and respawn-anchor rules are the handlers the spine registers at
+    /// [`VANILLA_PRIORITY`], so an extension registering below it can veto
+    /// or replace the point and one registering above it sees the point
+    /// only when Vanilla declined.
+    ///
+    /// Which blocks participate is data, not code: a loader parses every
+    /// block's role into [`crate::world_cycle::RespawnBlockRoles`], so a
+    /// modded bed or anchor is resolved by the same rules without the core
+    /// knowing its name.
+    RespawnPoint,
+    /// A player respawning, after the point has been resolved.
+    ///
+    /// The seam fires with the final position and yaw, so an extension can
+    /// observe or adjust the respawn itself (effects, a different dimension,
+    /// an extra item) instead of re-running the point search.
+    Respawn,
 }
 
 impl ExtSeam {
     /// Every seam, in declaration order. Index `i` of this array is
     /// [`index`](Self::index) `i`.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 20] = [
         Self::EntityInteract,
         Self::EntityDamage,
         Self::EntitySpawn,
@@ -283,6 +304,8 @@ impl ExtSeam {
         Self::DimensionPortal,
         Self::CustomPayload,
         Self::SavedData,
+        Self::RespawnPoint,
+        Self::Respawn,
     ];
 
     /// Number of seams — always `ALL.len()`.
@@ -318,6 +341,8 @@ impl ExtSeam {
             Self::DimensionPortal => "dimension_portal",
             Self::CustomPayload => "custom_payload",
             Self::SavedData => "saved_data",
+            Self::RespawnPoint => "respawn_point",
+            Self::Respawn => "respawn",
         }
     }
 
@@ -875,7 +900,7 @@ mod tests {
 
     #[test]
     fn every_seam_has_a_unique_dense_index_and_name() {
-        assert_eq!(ExtSeam::COUNT, 18);
+        assert_eq!(ExtSeam::COUNT, 20);
         assert_eq!(ExtSeam::ALL.len(), ExtSeam::COUNT);
         let mut names = std::collections::BTreeSet::new();
         for (index, seam) in ExtSeam::ALL.iter().enumerate() {
@@ -889,7 +914,19 @@ mod tests {
         // Declaration order is the index order, so a table offset and an
         // `as_str` lookup can never disagree.
         assert_eq!(ExtSeam::ALL[0], ExtSeam::EntityInteract);
-        assert_eq!(ExtSeam::ALL[ExtSeam::COUNT - 1], ExtSeam::SavedData);
+        assert_eq!(ExtSeam::ALL[ExtSeam::COUNT - 1], ExtSeam::Respawn);
+    }
+
+    #[test]
+    fn the_respawn_seams_are_appended_so_existing_indices_stay_stable() {
+        // `index()` is an array offset and the ledger records it, so a new
+        // seam must never renumber an existing one.
+        assert_eq!(ExtSeam::EntityInteract.index(), 0);
+        assert_eq!(ExtSeam::SavedData.index(), 17);
+        assert_eq!(ExtSeam::RespawnPoint.index(), 18);
+        assert_eq!(ExtSeam::Respawn.index(), 19);
+        assert_eq!(ExtSeam::RespawnPoint.as_str(), "respawn_point");
+        assert_eq!(ExtSeam::Respawn.as_str(), "respawn");
     }
 
     #[test]
@@ -913,6 +950,8 @@ mod tests {
             (ExtSeam::DimensionPortal, "dimension_portal"),
             (ExtSeam::CustomPayload, "custom_payload"),
             (ExtSeam::SavedData, "saved_data"),
+            (ExtSeam::RespawnPoint, "respawn_point"),
+            (ExtSeam::Respawn, "respawn"),
         ];
         for (seam, name) in expected {
             assert_eq!(seam.as_str(), name);
