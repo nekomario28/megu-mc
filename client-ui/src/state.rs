@@ -2736,8 +2736,7 @@ pub enum WidgetId {
     /// vanilla 2 % stop — the integrated `pct / 200` option mapping and the
     /// 10 % floor stay with the setting.
     ///
-    /// `layout::controls_tab` still paints the row through `OptSlot::Inert`;
-    /// the next layout slice swaps it for
+    /// `layout::controls_tab` paints this row through
     /// `OptSlot::Live(WidgetId::ControlSensitivity, SettingKey::MouseSensitivityPct)`.
     ControlSensitivity,
     QolBuiltin(usize),
@@ -2819,8 +2818,8 @@ pub enum WidgetId {
     /// `layout::language_tab` paints. Clicking selects that locale through
     /// [`UiState::set_locale`], exactly like the shipped screen's row click.
     ///
-    /// That tab still paints the list inert; the next layout slice tags each
-    /// row with [`WidgetId::LanguageLocale`] so the click reaches this arm.
+    /// `layout::language_tab` tags each row with this id so the click reaches
+    /// the activation arm.
     LanguageLocale(usize),
     // Telemetry badge (Title/About bottom-right)
     BootBadge,

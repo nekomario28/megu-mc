@@ -3021,13 +3021,13 @@ fn controls_tab(ctx: &mut Ctx, y0: i32) {
     );
 
     // --- Megu extras: the pointer settings vanilla keeps in a sub-screen --
-    // A draggable sensitivity slider needs its own widget id; until it
-    // exists the row renders the live value with vanilla chrome.
+    // The slider is the live vanilla `Options.sensitivity()` percent row;
+    // the separate Mouse Settings screen is still a layout follow-up.
     let sens = ctx.state.settings.mouse_sensitivity_pct.clamp(10, 200) as i32;
     opt_slider_row(
         ctx,
         row(3, 0),
-        OptSlot::Inert,
+        OptSlot::Live(WidgetId::ControlSensitivity, SettingKey::MouseSensitivityPct),
         &opt_percent(lang, "Sensitivity", "感度", sens),
         (sens - 10) as f32 / 190.0,
     );
@@ -3728,9 +3728,8 @@ fn language_tab(ctx: &mut Ctx, y0: i32) {
 
     // Vanilla `LanguageSelectScreen`: 18px rows inside a 270px row
     // rectangle, each row a centred language name, the active one
-    // highlighted. Selecting a row needs a per-locale widget id that the
-    // screen state does not carry yet, so the list is drawn inert and the
-    // live cycler is appended below (see the slice report).
+    // highlighted. Rows are clickable through the per-locale widget id; the
+    // Megu cycler remains below only as an additional control.
     let current = ctx.state.settings.locale.native_name().to_string();
     let locales = megu_core::i18n::ALL_BUILTIN_LOCALES.len();
     for index in 0..locales {
@@ -3749,9 +3748,12 @@ fn language_tab(ctx: &mut Ctx, y0: i32) {
         if name == current.as_str() {
             ctx.fill(r.x, r.y, r.w as i32, r.h as i32, pal::BUTTON_HOVER);
             ctx.border(r.x, r.y, r.w as i32, r.h as i32, pal::ACCENT);
+        } else if ctx.hovered(WidgetId::LanguageLocale(index)) {
+            ctx.fill(r.x, r.y, r.w as i32, r.h as i32, pal::BUTTON_HOVER);
         }
         let (tx, ty) = ctx.centered_in(cx, r.y, r.h as i32, name, 1);
         ctx.text(tx, ty, 1, pal::TEXT, name);
+        ctx.region(WidgetId::LanguageLocale(index), r);
     }
 
     // --- Megu extras, appended after the vanilla list --------------------
@@ -7769,6 +7771,16 @@ mod tests {
                 [SettingsTab::Controls],
                 "VideoInvertY must render only on Controls at {w}x{h}"
             );
+            assert_eq!(
+                tabs_of(&|i| i == WidgetId::ControlSensitivity),
+                [SettingsTab::Controls],
+                "ControlSensitivity must render only on Controls at {w}x{h}"
+            );
+            assert_eq!(
+                tabs_of(&|i| matches!(i, WidgetId::LanguageLocale(_))),
+                [SettingsTab::Language],
+                "LanguageLocale rows must render only on Language at {w}x{h}"
+            );
             // Positive anchors: the ids do appear on their owning tab.
             for id in [
                 WidgetId::VideoFullscreen,
@@ -7783,6 +7795,17 @@ mod tests {
                     "{id:?} missing from Video at {w}x{h}"
                 );
             }
+            assert!(
+                hits.iter()
+                    .any(|(t, i)| *t == SettingsTab::Controls && *i == WidgetId::ControlSensitivity),
+                "ControlSensitivity missing from Controls at {w}x{h}"
+            );
+            assert!(
+                hits.iter().any(|(t, i)| *t
+                    == SettingsTab::Language
+                    && matches!(i, WidgetId::LanguageLocale(_))),
+                "LanguageLocale rows missing from Language at {w}x{h}"
+            );
             // With Compact Debug HUD on, its chips still belong to QoL alone.
             let mut ui = menu_state(UiLang::En, Screen::Settings(SettingsTab::Qol));
             ui.ui_scale = ((h / 270).clamp(1, 4)) as u8;
