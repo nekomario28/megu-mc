@@ -2644,7 +2644,7 @@ fn video_tab(ctx: &mut Ctx, y0: i32) {
         ctx,
         row(5, 0),
         OptSlot::Live(WidgetId::VideoGamma, SettingKey::DisplayGamma),
-        &opt_percent(lang, "Brightness", "明るさ", ctx.state.settings.gamma_pct),
+        &opt_percent(lang, "Brightness", "明るさ", i32::from(ctx.state.settings.gamma_pct)),
         ctx.state.settings.gamma_pct as f32 / 100.0,
     );
     // `Options.cloudStatus()`.
