@@ -60,16 +60,15 @@ ENV PATH="/root/.cargo/bin:${PATH}"
 ENV RUSTFLAGS="-C target-feature=-crt-static"
 
 WORKDIR /build
-# client-kernel/build.rs projects code out of the server crate's src/, so the
-# root src/ tree is part of the client build context even though `megu`
-# itself is not a dependency.
+# client-kernel still source-shares small server modules (lighting, brigadier,
+# json), so the root src/ tree is part of the client build context even though
+# `megu` itself is not a dependency.
 COPY src ./src
 COPY core/Cargo.toml core/Cargo.lock core/
 COPY core/src core/src
 COPY proto/Cargo.toml proto/Cargo.lock proto/
 COPY proto/src proto/src
 COPY client-kernel/Cargo.toml client-kernel/Cargo.lock client-kernel/
-COPY client-kernel/build.rs client-kernel/build.rs
 COPY client-kernel/include client-kernel/include
 COPY client-kernel/src client-kernel/src
 COPY client-port/Cargo.toml client-port/Cargo.lock client-port/

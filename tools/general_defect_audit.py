@@ -314,7 +314,6 @@ PANIC_PATH_BASELINE = {
     'client-gpu/src/vanilla_jar.rs': 2,
     'client-gpu/src/window.rs': 12,
     'client-gpu/src/world_env_pass.rs': 1,
-    'client-kernel/build.rs': 5,
     'client-kernel/src/light.rs': 1,
     'client-kernel/src/occlusion_table.rs': 1,
     'client-kernel/src/registry.rs': 1,

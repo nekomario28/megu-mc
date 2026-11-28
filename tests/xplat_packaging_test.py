@@ -116,7 +116,7 @@ class AlpineClientImageTest(unittest.TestCase):
         self.assertRegex(self.dockerfile, r"(?m)^FROM scratch AS export")
 
     def test_copies_every_path_dependency_the_client_needs(self):
-        # client-kernel/build.rs reads the server crate's src/ tree.
+        # client-kernel source-shares small modules from the server crate's src/ tree.
         self.assertIn("COPY src ./src", self.dockerfile)
         for crate in (
             "core", "proto", "client-kernel", "client-port",
@@ -124,7 +124,6 @@ class AlpineClientImageTest(unittest.TestCase):
         ):
             with self.subTest(crate=crate):
                 self.assertIn(f"COPY {crate}/src {crate}/src", self.dockerfile)
-        self.assertIn("COPY client-kernel/build.rs", self.dockerfile)
 
 
 class PackagingRecipesTest(unittest.TestCase):
