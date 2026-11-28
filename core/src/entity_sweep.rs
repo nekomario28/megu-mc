@@ -176,7 +176,6 @@ fn collide_with_shapes(delta: [f64; 3], mut aabb: Aabb, boxes: &[Aabb]) -> [f64;
 
 /// 1.21.1 `Player` edge probe (`cmx.b(DDF)Z`): the box is offset horizontally
 /// and extended downward by the step height plus the widened `1.0E-5f` epsilon.
-#[cfg(test)]
 fn player_edge_probe_no_collision(
     aabb: Aabb,
     dx: f64,
@@ -198,8 +197,7 @@ fn player_edge_probe_no_collision(
 /// supplies the mover/flying/sneaking/support facts because this physics module
 /// does not own the player object.
 #[allow(clippy::too_many_arguments)]
-#[cfg(test)]
-fn player_maybe_back_off_from_edge(
+pub fn player_maybe_back_off_from_edge(
     aabb: Aabb,
     delta: [f64; 3],
     mover_self_or_player: bool,
