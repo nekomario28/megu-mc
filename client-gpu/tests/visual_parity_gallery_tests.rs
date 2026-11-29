@@ -1,0 +1,1489 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+//! W8-VISUAL-SCREENSHOT-VERIFY-HARNESS: deterministic real-GPU visual
+//! verification gallery.
+//!
+//! Four offscreen renders through the production paths, each with
+//! quantitative pixel invariants and — when `MEGU_DUMP_GALLERY=<dir>` is
+//! set — labeled PNG dumps for direct human/agent inspection:
+//!
+//! * `gallery_01_vanilla_title_and_hud_gui` — `UiState` title screen and
+//!   the populated in-game HUD composited by `GpuRenderer`'s offscreen
+//!   pass; checks non-blank frames, alpha coverage, and text/widget edge
+//!   contrast (`01_vanilla_gui.png`, `01_vanilla_hud.png`).
+//! * `gallery_02_vanilla_day_vs_night_world` — the demo chunk scene
+//!   (terrain, grass, water, trees, sky) at vanilla noon (`t=6000`) and
+//!   midnight (`t=18000`); checks blue daylight vs dark night
+//!   (`02_vanilla_day.png`, `02_vanilla_night.png`).
+//! * `gallery_03_megu_natural_cave_skylight_hdr_volumetric` — a synthetic
+//!   cave-rock HDR frame with a diagonal skylight aperture run through the
+//!   real `VolumetricLightPass` (MeguNatural vs Vanilla configs) and the
+//!   real `HdrPostPipeline` (histogram auto-exposure + AgX + Dual Kawase
+//!   bloom); checks dark rock framing, a bright diagonal shaft, a soft
+//!   volumetric halo delta over the vanilla reference, and zero NaN /
+//!   white-out (`03_megu_natural_cave_skylight.png`,
+//!   `03_vanilla_reference.png`).
+//! * `gallery_04_menu_blur_and_entity_outline_postchain` — `MenuBlur`
+//!   radius 5 vs radius 0 step-edge smoothness plus the vanilla
+//!   `entity_outline` post chain's glowing silhouette border, composited
+//!   side-by-side (`04_menu_blur_and_outline.png`).
+//!
+//! Every GPU test acquires its device through
+//! [`megu_client_gpu::renderer::gpu_device_for_test`], the single skip
+//! owner `tools/gpu_skip_audit.py` accepts.
+
+use std::path::PathBuf;
+
+use megu_client_gpu::atmosphere::{
+    AtmosphereParams, BiomeAtmosphereBlender, ChunkFadeTracker, VolumetricCaustics,
+    VolumetricFrame, VolumetricLightConfig, VolumetricLightPass,
+};
+use megu_client_gpu::gpu_texture::shadow_compare_sampler;
+use megu_client_gpu::hdr_tonemap::{
+    compute_target_exposure_from_histogram, histogram_bin, scene_log_luminance, HdrPostPipeline,
+    HdrTonemapConfig, TonemapMode, HDR_OUTPUT_FORMAT, TONEMAP_HISTOGRAM_BINS,
+};
+use megu_client_gpu::menu_blur::MenuBlur;
+use megu_client_gpu::post_chain::{
+    PostChainInput, PostChainRuntime, PostChainSpec, ProgramSpec, VANILLA_ENTITY_OUTLINE_POST_JSON,
+};
+use megu_client_gpu::renderer::{
+    gpu_device_for_test, write_rgba_png, ComposedFrame, GpuRenderer, OFFSCREEN_FORMAT,
+};
+use megu_client_gpu::subworld_render::SubWorldRenderBank;
+use megu_client_gpu::vanilla_world_assets::VanillaWorldAssets;
+use megu_client_gpu::{aligned_copy_bytes_per_row, build_demo_scene, Camera};
+use megu_client_mesh::RenderBackendPreference;
+use megu_ui::draw::rasterize_draw_list;
+use megu_ui::state::{HudState, Screen, UiState, VisualStylePreset};
+use wgpu::TextureFormat;
+
+// ---------------------------------------------------------------------------
+// Gallery dump plumbing
+// ---------------------------------------------------------------------------
+
+/// `MEGU_DUMP_GALLERY=<dir>` opts into labeled PNG dumps; unset means the
+/// pixel invariants still run but nothing touches the filesystem.
+fn gallery_dir() -> Option<PathBuf> {
+    std::env::var_os("MEGU_DUMP_GALLERY")
+        .map(PathBuf::from)
+        .filter(|dir| !dir.as_os_str().is_empty())
+}
+
+fn dump_gallery(name: &str, width: u32, height: u32, rgba: &[u8]) {
+    let Some(dir) = gallery_dir() else {
+        return;
+    };
+    let path = dir.join(name);
+    write_rgba_png(&path, width, height, rgba)
+        .unwrap_or_else(|error| panic!("MEGU_DUMP_GALLERY write of {name} failed: {error}"));
+    eprintln!("gallery dump: {}", path.display());
+}
+
+// ---------------------------------------------------------------------------
+// Pixel helpers
+// ---------------------------------------------------------------------------
+
+fn pixel_at(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+    let at = ((y * width + x) * 4) as usize;
+    [rgba[at], rgba[at + 1], rgba[at + 2], rgba[at + 3]]
+}
+
+/// Rec.709 luma of an 8-bit pixel, 0..=255.
+fn luma8(px: [u8; 4]) -> f32 {
+    0.2126 * f32::from(px[0]) + 0.7152 * f32::from(px[1]) + 0.0722 * f32::from(px[2])
+}
+
+fn mean_luma(rgba: &[u8]) -> f64 {
+    let mut sum = 0.0f64;
+    let mut count = 0usize;
+    for px in rgba.as_chunks::<4>().0 {
+        sum += f64::from(luma8(*px));
+        count += 1;
+    }
+    sum / count.max(1) as f64
+}
+
+fn count_matching(rgba: &[u8], predicate: impl Fn([u8; 4]) -> bool) -> usize {
+    rgba.as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| predicate(**px))
+        .count()
+}
+
+/// Horizontal neighbor pairs whose luma jumps by more than `threshold` —
+/// the crisp-edge census for text/widget borders.
+fn count_crisp_edges(rgba: &[u8], width: u32, height: u32, threshold: f32) -> usize {
+    let mut count = 0usize;
+    for y in 0..height {
+        for x in 0..width.saturating_sub(1) {
+            let a = pixel_at(rgba, width, x, y);
+            let b = pixel_at(rgba, width, x + 1, y);
+            if (luma8(a) - luma8(b)).abs() > threshold {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+// ---------------------------------------------------------------------------
+// GPU readback helpers (same contract as the HDR/volumetric test files)
+// ---------------------------------------------------------------------------
+
+fn readback_rgba8(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    width: u32,
+    height: u32,
+) -> Vec<u8> {
+    let padded = aligned_copy_bytes_per_row(width);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("gallery-rgba8-readback"),
+        size: u64::from(padded) * u64::from(height),
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("gallery-rgba8-readback-encoder"),
+    });
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded),
+                rows_per_image: Some(height),
+            },
+        },
+        texture.size(),
+    );
+    queue.submit([encoder.finish()]);
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("poll device");
+    let slice = buffer.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        let _ = tx.send(result);
+    });
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("poll readback");
+    rx.recv().expect("readback channel").expect("map readback");
+    let mapped = slice.get_mapped_range().expect("mapped range");
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height as usize {
+        let start = y * padded as usize;
+        rgba.extend_from_slice(&mapped[start..start + (width * 4) as usize]);
+    }
+    drop(mapped);
+    buffer.unmap();
+    rgba
+}
+
+/// IEEE-754 binary16 -> f32 for `Rgba16Float` readback.
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits >> 15);
+    let exp = u32::from((bits >> 10) & 0x1f);
+    let mant = u32::from(bits & 0x3ff);
+    let magnitude = if exp == 0 {
+        (mant as f32) * (2.0f32).powi(-24)
+    } else if exp == 31 {
+        if mant == 0 {
+            f32::INFINITY
+        } else {
+            f32::NAN
+        }
+    } else {
+        (1.0 + mant as f32 / 1024.0) * (2.0f32).powi(exp as i32 - 15)
+    };
+    if sign == 1 {
+        -magnitude
+    } else {
+        magnitude
+    }
+}
+
+/// IEEE-754 binary32 -> binary16 bits (round-to-nearest-even; every test
+/// value sits well inside the normal f16 range).
+fn f32_to_f16(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let biased = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+    if biased == 0 || biased == 0xff {
+        return if biased == 0xff {
+            sign | 0x7c00 | ((mant != 0) as u16)
+        } else {
+            sign
+        };
+    }
+    let exp = biased - 127 + 15;
+    if exp <= 0 {
+        return sign;
+    }
+    if exp >= 31 {
+        return sign | 0x7c00;
+    }
+    let mut m = mant >> 13;
+    let rem = mant & 0x1fff;
+    if rem > 0x1000 || (rem == 0x1000 && (m & 1) == 1) {
+        m += 1;
+        if m == 0x400 {
+            return sign | (((exp + 1) as u16) << 10);
+        }
+    }
+    sign | ((exp as u16) << 10) | m as u16
+}
+
+fn readback_rgba16(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    width: u32,
+    height: u32,
+) -> Vec<[f32; 4]> {
+    let bpp = 8u32; // Rgba16Float
+    let row = width * bpp;
+    let padded =
+        row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("gallery-f16-readback"),
+        size: u64::from(padded) * u64::from(height),
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("gallery-f16-readback-encoder"),
+    });
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded),
+                rows_per_image: Some(height),
+            },
+        },
+        texture.size(),
+    );
+    queue.submit([encoder.finish()]);
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("poll device");
+    let slice = buffer.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        let _ = tx.send(result);
+    });
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("poll readback");
+    rx.recv().expect("readback channel").expect("map readback");
+    let mapped = slice.get_mapped_range().expect("mapped range");
+    let mut out = Vec::with_capacity((width * height) as usize);
+    for y in 0..height as usize {
+        let row_start = y * padded as usize;
+        for x in 0..width as usize {
+            let at = row_start + x * 8;
+            let mut px = [0.0f32; 4];
+            for c in 0..4 {
+                let bits = u16::from_le_bytes([mapped[at + c * 2], mapped[at + c * 2 + 1]]);
+                px[c] = f16_to_f32(bits);
+            }
+            out.push(px);
+        }
+    }
+    drop(mapped);
+    buffer.unmap();
+    out
+}
+
+/// Upload `f32` depth data into a `Depth32Float` texture through a
+/// fullscreen depth-write pass (`copy_buffer_to_texture` cannot target
+/// depth formats directly).
+fn upload_depth_f32(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    encoder: &mut wgpu::CommandEncoder,
+    texture: &wgpu::Texture,
+    width: u32,
+    height: u32,
+    depths: &[f32],
+) {
+    assert_eq!(depths.len(), (width * height) as usize);
+    let src_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("gallery-depth-upload-r32f"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R32Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &src_tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        bytemuck::cast_slice(depths),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width * 4),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    const DEPTH_BLIT_WGSL: &str = r#"
+@group(0) @binding(0) var src: texture_2d<f32>;
+@vertex fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    let x = f32(i32(vid & 1u) * 4 - 1);
+    let y = f32(i32((vid >> 1u) & 1u) * 4 - 1);
+    return vec4<f32>(x, y, 0.0, 1.0);
+}
+@fragment fn fs_main(@builtin(position) pos: vec4<f32>) -> @builtin(frag_depth) f32 {
+    return textureLoad(src, vec2<i32>(i32(pos.x), i32(pos.y)), 0).r;
+}
+"#;
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("gallery-depth-upload-blit"),
+        source: wgpu::ShaderSource::Wgsl(DEPTH_BLIT_WGSL.into()),
+    });
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("gallery-depth-upload-bgl"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        }],
+    });
+    let src_view = src_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("gallery-depth-upload-bg"),
+        layout: &bgl,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::TextureView(&src_view),
+        }],
+    });
+    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("gallery-depth-upload-pl"),
+        bind_group_layouts: &[Some(&bgl)],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("gallery-depth-upload-pipeline"),
+        layout: Some(&pl),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Always),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+    let dst_view = texture.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2),
+        base_array_layer: 0,
+        array_layer_count: Some(1),
+        ..Default::default()
+    });
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("gallery-depth-upload-pass"),
+        color_attachments: &[],
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: &dst_view,
+            depth_ops: Some(wgpu::Operations {
+                load: wgpu::LoadOp::Clear(1.0),
+                store: wgpu::StoreOp::Store,
+            }),
+            stencil_ops: None,
+        }),
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    pass.set_pipeline(&pipeline);
+    pass.set_bind_group(0, &bg, &[]);
+    pass.draw(0..3, 0..1);
+}
+
+fn composed_frame<'a>(
+    bank: &'a mut SubWorldRenderBank,
+    atmosphere: &'a BiomeAtmosphereBlender,
+    fades: &'a ChunkFadeTracker,
+    ui_rgba: Option<&'a [u8]>,
+    world_time_ticks: u64,
+) -> ComposedFrame<'a> {
+    ComposedFrame {
+        subworlds: bank,
+        lights: &[],
+        atmosphere,
+        chunk_fades: fades,
+        ui_rgba,
+        world_revision: 1,
+        world_time_ticks,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// gallery_01 — Vanilla title screen + HUD through the real GPU composite
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gallery_01_vanilla_title_and_hud_gui() {
+    let Some(ctx) = gpu_device_for_test(RenderBackendPreference::Auto) else {
+        return;
+    };
+    let (w, h) = (320u32, 180u32);
+    let mut renderer = GpuRenderer::new(ctx, OFFSCREEN_FORMAT);
+    renderer
+        .upload_scene(&build_demo_scene([8.0, 16.0, 26.0]))
+        .unwrap();
+    renderer.upload_world_env_assets(&VanillaWorldAssets::fallback());
+
+    let camera = Camera {
+        position: [8.0, 16.0, 26.0],
+        yaw_deg: 0.0,
+        pitch_deg: -12.0,
+        ..Camera::default()
+    };
+    let mut bank = SubWorldRenderBank::new();
+    let atmosphere = BiomeAtmosphereBlender::new(AtmosphereParams::default());
+    let fades = ChunkFadeTracker::new();
+
+    // Title screen (Screen::Title is the UiState default).
+    let mut ui = UiState::new();
+    assert_eq!(ui.screen, Screen::Title);
+    let ui_rgba = rasterize_draw_list(w, h, &ui.render(w, h));
+    let title = renderer
+        .render_offscreen_composed_frame(
+            w,
+            h,
+            &camera,
+            &mut composed_frame(
+                &mut bank,
+                &atmosphere,
+                &fades,
+                Some(ui_rgba.as_slice()),
+                6000,
+            ),
+        )
+        .expect("title composed frame");
+    assert_eq!(title.len(), (w * h * 4) as usize);
+    assert!(
+        title.as_chunks::<4>().0.iter().all(|px| px[3] == 255),
+        "composited GUI frame must stay opaque"
+    );
+    let distinct = count_matching(&title, |px| px[0] != 0 || px[1] != 0 || px[2] != 0);
+    assert!(
+        distinct > (w * h) as usize / 2,
+        "title frame is nearly blank"
+    );
+    let bright = count_matching(&title, |px| luma8(px) > 200.0);
+    let dark = count_matching(&title, |px| luma8(px) < 50.0);
+    assert!(
+        bright > 100 && dark > 2_000,
+        "title GUI lacks text/widget contrast: bright={bright} dark={dark}"
+    );
+    let edges = count_crisp_edges(&title, w, h, 90.0);
+    assert!(
+        edges > 200,
+        "title GUI has no crisp widget/text edges: {edges}"
+    );
+    dump_gallery("01_vanilla_gui.png", w, h, &title);
+
+    // Populated in-game HUD over the demo world at noon.
+    let mut ui = UiState::new();
+    ui.screen = Screen::InGameHud;
+    ui.hud = HudState::demo();
+    let ui_rgba = rasterize_draw_list(w, h, &ui.render(w, h));
+    let hud = renderer
+        .render_offscreen_composed_frame(
+            w,
+            h,
+            &camera,
+            &mut composed_frame(
+                &mut bank,
+                &atmosphere,
+                &fades,
+                Some(ui_rgba.as_slice()),
+                6000,
+            ),
+        )
+        .expect("HUD composed frame");
+    assert_eq!(hud.len(), (w * h * 4) as usize);
+    // The HUD framebuffer itself must carry readable content: chat/actionbar
+    // text and hotbar widgets rasterize to non-transparent pixels.
+    let ui_opaque = count_matching(&ui_rgba, |px| px[3] > 0);
+    assert!(ui_opaque > 2_000, "HUD draw list rasterized nearly empty");
+    let hud_bright = count_matching(&hud, |px| luma8(px) > 200.0);
+    let hud_dark = count_matching(&hud, |px| luma8(px) < 50.0);
+    assert!(
+        hud_bright > 20 && hud_dark > 500,
+        "HUD frame lacks readable contrast: bright={hud_bright} dark={hud_dark}"
+    );
+    // Bottom strip (hotbar + vitals row) must not be a flat field.
+    let strip_start = (h as usize * 4 / 5) * (w as usize) * 4;
+    let strip = &hud[strip_start..];
+    let strip_mean = mean_luma(strip);
+    let strip_var = strip
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| {
+            let d = f64::from(luma8(*px)) - strip_mean;
+            d * d
+        })
+        .sum::<f64>()
+        / (strip.len() / 4).max(1) as f64;
+    assert!(
+        strip_var > 200.0,
+        "HUD bottom strip (hotbar/vitals) is flat: var={strip_var}"
+    );
+    dump_gallery("01_vanilla_hud.png", w, h, &hud);
+}
+
+// ---------------------------------------------------------------------------
+// gallery_02 — Vanilla world at noon vs midnight
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gallery_02_vanilla_day_vs_night_world() {
+    let Some(ctx) = gpu_device_for_test(RenderBackendPreference::Auto) else {
+        return;
+    };
+    let (w, h) = (160u32, 90u32);
+    let mut renderer = GpuRenderer::new(ctx, OFFSCREEN_FORMAT);
+    let camera = Camera {
+        position: [8.0, 15.0, 26.0],
+        yaw_deg: 0.0,
+        pitch_deg: -16.0,
+        ..Camera::default()
+    };
+    renderer
+        .upload_scene(&build_demo_scene(camera.position))
+        .expect("demo scene upload");
+    renderer.upload_world_env_assets(&VanillaWorldAssets::fallback());
+
+    let mut bank = SubWorldRenderBank::new();
+    let atmosphere = BiomeAtmosphereBlender::new(AtmosphereParams::default());
+    let fades = ChunkFadeTracker::new();
+    let mut render = |renderer: &mut GpuRenderer, ticks: u64| {
+        renderer
+            .render_offscreen_composed_frame(
+                w,
+                h,
+                &camera,
+                &mut composed_frame(&mut bank, &atmosphere, &fades, None, ticks),
+            )
+            .expect("world composed frame")
+    };
+
+    let day = render(&mut renderer, 6_000);
+    let night = render(&mut renderer, 18_000);
+    assert_eq!(day.len(), (w * h * 4) as usize);
+    assert_eq!(night.len(), day.len());
+
+    for (name, frame) in [("day", &day), ("night", &night)] {
+        assert!(
+            count_matching(frame, |px| px[0] != 0 || px[1] != 0 || px[2] != 0)
+                > (w * h) as usize / 4,
+            "{name} world frame is nearly black"
+        );
+    }
+
+    // Noon: bright blue sky — the top of the frame must be clearly blue
+    // (blue channel dominates red) and luminous.
+    let top_strip = &day[..(w as usize * 12) * 4];
+    let mut top_r = 0.0f64;
+    let mut top_g = 0.0f64;
+    let mut top_b = 0.0f64;
+    let mut top_lum = 0.0f64;
+    for px in top_strip.as_chunks::<4>().0 {
+        top_r += f64::from(px[0]);
+        top_g += f64::from(px[1]);
+        top_b += f64::from(px[2]);
+        top_lum += f64::from(luma8(*px));
+    }
+    let n = top_strip.len() / 4;
+    assert!(
+        top_b / n as f64 > top_r / n as f64 + 15.0,
+        "noon sky is not blue-dominant: r={} g={} b={}",
+        top_r / n as f64,
+        top_g / n as f64,
+        top_b / n as f64
+    );
+    assert!(
+        top_lum / n as f64 > 90.0,
+        "noon sky is not bright daylight: lum={}",
+        top_lum / n as f64
+    );
+
+    // Midnight: the whole frame must be far darker than noon, with a dim
+    // night sky (no blue daylight cast).
+    let day_mean = mean_luma(&day);
+    let night_mean = mean_luma(&night);
+    assert!(
+        night_mean * 2.0 < day_mean,
+        "midnight frame is not dark: day={day_mean} night={night_mean}"
+    );
+    let night_top = mean_luma(&night[..(w as usize * 12) * 4]);
+    assert!(night_top < 70.0, "midnight sky is not dark: {night_top}");
+    let changed = day
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(night.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| a != b)
+        .count();
+    assert!(
+        changed > (w * h) as usize / 4,
+        "day/night frames barely differ"
+    );
+
+    dump_gallery("02_vanilla_day.png", w, h, &day);
+    dump_gallery("02_vanilla_night.png", w, h, &night);
+}
+
+// ---------------------------------------------------------------------------
+// gallery_03 — MeguNatural cave skylight: VolumetricLightPass + HDR pipeline
+// ---------------------------------------------------------------------------
+
+const SKY_W: u32 = 128;
+const SKY_H: u32 = 64;
+const SKY_SMAP: u32 = 64;
+
+/// Main-diagonal band distance `|nx - ny|` for the skylight aperture.
+fn band_dist(x: u32, y: u32) -> f32 {
+    let nx = x as f32 / (SKY_W - 1) as f32;
+    let ny = y as f32 / (SKY_H - 1) as f32;
+    (nx - ny).abs()
+}
+
+/// Deterministic per-pixel hash in `[0, 1)` for rock texture variation.
+fn rock_hash(x: u32, y: u32) -> f32 {
+    let mut h = x.wrapping_mul(0x9E37_79B1) ^ y.wrapping_mul(0x85EB_CA77);
+    h ^= h >> 16;
+    h = h.wrapping_mul(0xC2B2_AE3D);
+    h ^= h >> 13;
+    (h % 1024) as f32 / 1024.0
+}
+
+/// The synthetic cave scene in linear HDR: near-black rock with a smooth
+/// diagonal skylight aperture band (bright core + faint outer glow).
+fn cave_scene_hdr() -> Vec<[f32; 4]> {
+    let mut pixels = Vec::with_capacity((SKY_W * SKY_H) as usize);
+    for y in 0..SKY_H {
+        for x in 0..SKY_W {
+            let n = rock_hash(x, y);
+            // Deep cave rock: ~0.001 luminance, cool grey-blue, textured.
+            let rock = 0.0009 * (0.75 + 0.5 * n);
+            let mut rgb = [rock * 0.85, rock * 0.95, rock * 1.15];
+            let d = band_dist(x, y);
+            // Bright aperture core: |d| < ~0.03, smooth falloff to 0.05.
+            let core = ((0.030 - d) / 0.020).clamp(0.0, 1.0);
+            // Faint glow skirt out to |d| ~ 0.14.
+            let glow = ((0.140 - d) / 0.110).clamp(0.0, 1.0);
+            let core_rgb = [6.0f32, 7.5, 10.0];
+            let glow_rgb = [0.35f32, 0.5, 0.75];
+            for c in 0..3 {
+                rgb[c] += core_rgb[c] * core * core + glow_rgb[c] * glow * 0.35;
+            }
+            pixels.push([rgb[0], rgb[1], rgb[2], 1.0]);
+        }
+    }
+    pixels
+}
+
+fn hdr_texture_f16(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    pixels: &[[f32; 4]],
+) -> wgpu::Texture {
+    let mut data = Vec::with_capacity(pixels.len() * 8);
+    for px in pixels {
+        for c in px {
+            data.extend_from_slice(&f32_to_f16(*c).to_le_bytes());
+        }
+    }
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: SKY_W,
+            height: SKY_H,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &data,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(SKY_W * 8),
+            rows_per_image: Some(SKY_H),
+        },
+        wgpu::Extent3d {
+            width: SKY_W,
+            height: SKY_H,
+            depth_or_array_layers: 1,
+        },
+    );
+    texture
+}
+
+fn srgb_output(device: &wgpu::Device, label: &str) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: SKY_W,
+            height: SKY_H,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: HDR_OUTPUT_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    })
+}
+
+/// Histogram target EV of an HDR frame, computed with the same public
+/// helpers the GPU histogram path uses — deterministic because the input
+/// pixels are fixed.
+fn histogram_target_ev(pixels: &[[f32; 4]]) -> f32 {
+    let mut bins = [0u32; TONEMAP_HISTOGRAM_BINS];
+    for px in pixels {
+        bins[histogram_bin(scene_log_luminance([px[0], px[1], px[2]]))] += 1;
+    }
+    compute_target_exposure_from_histogram(&bins).expect("nonempty histogram")
+}
+
+/// Run the real auto-exposure + AgX + bloom composite until the adapted EV
+/// converges on this frame's histogram target, then return the sRGB output.
+fn run_hdr_gallery(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    input: &wgpu::TextureView,
+    target_ev: f32,
+) -> (Vec<u8>, f32) {
+    // compensation cancels the scene EV so the converged exposure lands at
+    // ~1.0 — absolute sRGB thresholds then measure the scene, not the meter.
+    let config = HdrTonemapConfig {
+        mode: TonemapMode::Agx,
+        exposure_compensation: -target_ev,
+        min_ev: -12.0,
+        max_ev: 12.0,
+        bloom_threshold: 1.0,
+        bloom_intensity: 0.9,
+        hdr_enabled: true,
+        ..HdrTonemapConfig::default()
+    };
+    let mut pipeline = HdrPostPipeline::new(device, config);
+    let output = srgb_output(device, "gallery-hdr-output");
+    let output_view = output.create_view(&wgpu::TextureViewDescriptor::default());
+    // dt=0.5s per step: exponential adaptation converges within a few
+    // steps; 24 steps leave <1e-3 EV of residual regardless of direction.
+    for _ in 0..24 {
+        pipeline
+            .apply(
+                device,
+                queue,
+                input,
+                (SKY_W, SKY_H),
+                &output_view,
+                (SKY_W, SKY_H),
+                0.5,
+            )
+            .expect("hdr gallery apply");
+    }
+    let adapted = pipeline.adapted_ev();
+    assert!(
+        (adapted - target_ev).abs() < 0.05,
+        "auto-exposure did not converge: adapted={adapted} target={target_ev}"
+    );
+    let rgba = readback_rgba8(device, queue, &output, SKY_W, SKY_H);
+    (rgba, adapted)
+}
+
+#[test]
+fn gallery_03_megu_natural_cave_skylight_hdr_volumetric() {
+    let Some(ctx) = gpu_device_for_test(RenderBackendPreference::Auto) else {
+        return;
+    };
+    let device = &ctx.device;
+    let queue = &ctx.queue;
+
+    let scene = cave_scene_hdr();
+    assert_eq!(scene.len(), (SKY_W * SKY_H) as usize);
+
+    // --- Volumetric inputs: synthetic CSM with a central skylight aperture
+    // (same proven geometry as volumetric_and_lighting_tests) plus a gentle
+    // scene-depth ramp for the bilateral upsample.
+    let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("gallery-shadow-depth"),
+        size: wgpu::Extent3d {
+            width: SKY_SMAP,
+            height: SKY_SMAP,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let shadow_view = shadow_tex.create_view(&wgpu::TextureViewDescriptor {
+        label: Some("gallery-shadow-array-view"),
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        ..Default::default()
+    });
+    let ceiling_depth = 26.0f32 / 60.0;
+    let floor_depth = 42.0f32 / 60.0;
+    let mut depths = vec![ceiling_depth; (SKY_SMAP * SKY_SMAP) as usize];
+    for ty in 0..SKY_SMAP {
+        for tx in 0..SKY_SMAP {
+            let x = tx as f32 - 31.5;
+            let z = 31.5 - ty as f32;
+            let dx = x - 2.0;
+            let dz = z - (-2.0);
+            if dx * dx + dz * dz < 1.5 * 1.5 {
+                depths[(ty * SKY_SMAP + tx) as usize] = floor_depth;
+            }
+        }
+    }
+
+    let scene_depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("gallery-scene-depth"),
+        size: wgpu::Extent3d {
+            width: SKY_W,
+            height: SKY_H,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let scene_depth_view = scene_depth_tex.create_view(&wgpu::TextureViewDescriptor {
+        label: Some("gallery-scene-depth-view"),
+        dimension: Some(wgpu::TextureViewDimension::D2),
+        ..Default::default()
+    });
+    let mut scene_depths = vec![0.0f32; (SKY_W * SKY_H) as usize];
+    for y in 0..SKY_H {
+        for x in 0..SKY_W {
+            scene_depths[(y * SKY_W + x) as usize] = 0.35 + 0.3 * (x as f32 / (SKY_W - 1) as f32);
+        }
+    }
+
+    // Two HDR targets: identical cave scene, one receives MeguNatural
+    // volumetric shafts, the other the inert Vanilla config (scene only).
+    let hdr_natural = hdr_texture_f16(device, queue, "gallery-hdr-natural", &scene);
+    let hdr_vanilla = hdr_texture_f16(device, queue, "gallery-hdr-vanilla", &scene);
+    let natural_view = hdr_natural.create_view(&wgpu::TextureViewDescriptor::default());
+    let vanilla_view = hdr_vanilla.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let light_view_proj = [
+        [1.0 / 32.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, -1.0 / 60.0, 0.0],
+        [0.0, 1.0 / 32.0, 0.0, 0.0],
+        [0.0, 0.0, 0.5, 1.0],
+    ];
+    let mut base_frame = VolumetricFrame {
+        camera_pos: [-8.0, -4.0, 8.0],
+        forward: [0.6917, 0.2075, -0.6917],
+        right: [0.7071, 0.0, 0.7071],
+        up: [-0.1467, 0.9782, 0.1467],
+        tan_half_fov_x: 0.5,
+        tan_half_fov_y: 0.38,
+        time_sec: 12.5,
+        sun_direction: [0.309, 0.928, -0.206],
+        sun_color_rgb: [1.0, 0.96, 0.88],
+        sun_intensity: 1.2,
+        // Far below every march sample: `underwater_factor` resolves to 0
+        // for the whole sheet, so the water absorption tint and caustic
+        // term stay out of the cave-mist shaft measurement.
+        water_level_y: -1000.0,
+        sea_level_y: 63.0,
+        cave_amount: 1.0,
+        height_scale: 48.0,
+        light_view_proj: [light_view_proj, [[0.0; 4]; 4], [[0.0; 4]; 4]],
+        cascade_count: 1,
+        shadow_resolution: SKY_SMAP as f32,
+        cascade_splits: [0.0, 0.0],
+        caustics: VolumetricCaustics {
+            strength: 0.0,
+            scale: 0.85,
+            speed: 1.0,
+        },
+        uw_absorption: 0.6,
+        depth_sigma: 60.0,
+        ..VolumetricFrame::default()
+    };
+    for slot in base_frame.light_view_proj.iter_mut().skip(1) {
+        *slot = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+    }
+    let mut natural_config =
+        VolumetricLightConfig::for_visual_style(VisualStylePreset::MeguNatural);
+    // Pure cave-mist shafts: no air/underwater density, and the 25-block
+    // march (the proven aperture geometry) keeps every sample inside the
+    // shadow map's +/-32 coverage so off-map can never read as "lit".
+    natural_config.density_air = 0.0;
+    natural_config.density_cave_mist = 0.10;
+    natural_config.density_underwater = 0.0;
+    natural_config.max_distance = 25.0;
+    natural_config.near_fade_distance = 2.0;
+    natural_config.intensity_cap = 4.0;
+    let natural_frame = VolumetricFrame {
+        config: natural_config,
+        ..base_frame
+    };
+    let vanilla_frame = VolumetricFrame {
+        config: VolumetricLightConfig::for_visual_style(VisualStylePreset::Vanilla),
+        ..base_frame
+    };
+
+    let pass = VolumetricLightPass::new(device, SKY_W, SKY_H, TextureFormat::Rgba16Float);
+    let compare_sampler = device.create_sampler(&shadow_compare_sampler());
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("gallery-volumetric-encoder"),
+    });
+    upload_depth_f32(
+        device,
+        queue,
+        &mut encoder,
+        &shadow_tex,
+        SKY_SMAP,
+        SKY_SMAP,
+        &depths,
+    );
+    upload_depth_f32(
+        device,
+        queue,
+        &mut encoder,
+        &scene_depth_tex,
+        SKY_W,
+        SKY_H,
+        &scene_depths,
+    );
+    let counts_before = pass.dispatch_counts();
+    pass.encode(
+        device,
+        &mut encoder,
+        queue,
+        &natural_frame,
+        &shadow_view,
+        &compare_sampler,
+        &scene_depth_view,
+        &natural_view,
+        wgpu::LoadOp::Load,
+    );
+    pass.encode(
+        device,
+        &mut encoder,
+        queue,
+        &vanilla_frame,
+        &shadow_view,
+        &compare_sampler,
+        &scene_depth_view,
+        &vanilla_view,
+        wgpu::LoadOp::Load,
+    );
+    queue.submit([encoder.finish()]);
+    let (raymarches, upsamples) = pass.dispatch_counts();
+    assert_eq!(
+        (raymarches - counts_before.0, upsamples - counts_before.1),
+        (1, 1),
+        "MeguNatural volumetric pass must dispatch exactly once; Vanilla must not"
+    );
+
+    // HDR readback: proves the volumetric+scene frame is finite before the
+    // tonemap and feeds the CPU-side histogram mirror.
+    let natural_hdr = readback_rgba16(device, queue, &hdr_natural, SKY_W, SKY_H);
+    let vanilla_hdr = readback_rgba16(device, queue, &hdr_vanilla, SKY_W, SKY_H);
+    assert_eq!(natural_hdr.len(), (SKY_W * SKY_H) as usize);
+    for (i, px) in natural_hdr.iter().enumerate() {
+        for c in px {
+            assert!(
+                c.is_finite() && *c >= 0.0,
+                "non-finite HDR channel {c} at {i}"
+            );
+        }
+    }
+
+    let natural_ev = histogram_target_ev(&natural_hdr);
+    let vanilla_ev = histogram_target_ev(&vanilla_hdr);
+    let (nat, nat_adapted) = run_hdr_gallery(device, queue, &natural_view, natural_ev);
+    let (van, _van_adapted) = run_hdr_gallery(device, queue, &vanilla_view, vanilla_ev);
+    assert!(nat_adapted.is_finite());
+
+    // --- Pixel masks -----------------------------------------------------
+    // Rock: far from the aperture band AND far from frame centre (the
+    // volumetric shaft clusters mid-frame).
+    let is_rock = |x: u32, y: u32| {
+        let nx = x as f32 / (SKY_W - 1) as f32;
+        let ny = y as f32 / (SKY_H - 1) as f32;
+        band_dist(x, y) > 0.5 && (nx - 0.5) * (nx - 0.5) + (ny - 0.5) * (ny - 0.5) > 0.09
+    };
+    let is_shaft = |x: u32, y: u32| band_dist(x, y) < 0.022;
+    let is_halo = |x: u32, y: u32| {
+        let d = band_dist(x, y);
+        let nx = x as f32 / (SKY_W - 1) as f32;
+        let ny = y as f32 / (SKY_H - 1) as f32;
+        (0.17..0.32).contains(&d) && (nx - 0.5) * (nx - 0.5) + (ny - 0.5) * (ny - 0.5) < 0.20
+    };
+    let mean_over = |frame: &[u8], mask: &dyn Fn(u32, u32) -> bool| -> (f64, usize, u8) {
+        let mut sum = 0.0f64;
+        let mut max = 0u8;
+        let mut n = 0usize;
+        for y in 0..SKY_H {
+            for x in 0..SKY_W {
+                if mask(x, y) {
+                    let px = pixel_at(frame, SKY_W, x, y);
+                    sum += f64::from(luma8(px));
+                    max = max.max(px[0].max(px[1]).max(px[2]));
+                    n += 1;
+                }
+            }
+        }
+        (sum / n.max(1) as f64, n, max)
+    };
+
+    // Zero NaN / white-out on the tonemapped output.
+    let white = count_matching(&nat, |px| px[0] > 250 && px[1] > 250 && px[2] > 250);
+    assert!(
+        white * 100 < (SKY_W * SKY_H) as usize,
+        "HDR output white-out: {white} pure-white pixels"
+    );
+    assert!(
+        mean_luma(&nat) < 235.0,
+        "HDR output mean luminance runaway: {}",
+        mean_luma(&nat)
+    );
+
+    // Dark rock framing: < 40 sRGB.
+    let (rock_mean, rock_n, rock_max) = mean_over(&nat, &is_rock);
+    assert!(rock_n > 200, "rock mask too small: {rock_n}");
+    assert!(
+        rock_mean < 40.0,
+        "cave rock framing is not dark: mean={rock_mean} max={rock_max}"
+    );
+    assert!(rock_max < 140, "rock framing has a hot pixel: {rock_max}");
+
+    // Bright diagonal skylight shaft: > 180 sRGB along the band core.
+    let (shaft_mean, shaft_n, shaft_max) = mean_over(&nat, &is_shaft);
+    assert!(shaft_n > 50, "shaft mask too small: {shaft_n}");
+    assert!(
+        shaft_mean > 180.0,
+        "skylight shaft is not bright: mean={shaft_mean} max={shaft_max}"
+    );
+    assert!(shaft_max > 200, "shaft has no >200 peak: {shaft_max}");
+
+    // The shaft really is diagonal: the main-diagonal band must dwarf the
+    // anti-diagonal band (both pass through frame centre, so a central
+    // volumetric shaft lifts them equally and cannot fake the delta).
+    let band_mean = |frame: &[u8], anti: bool| -> f64 {
+        let mut sum = 0.0f64;
+        let mut n = 0usize;
+        for y in 0..SKY_H {
+            for x in 0..SKY_W {
+                let nx = x as f32 / (SKY_W - 1) as f32;
+                let ny = y as f32 / (SKY_H - 1) as f32;
+                let d = if anti {
+                    (nx + ny - 1.0).abs()
+                } else {
+                    band_dist(x, y)
+                };
+                if d < 0.05 {
+                    sum += f64::from(luma8(pixel_at(frame, SKY_W, x, y)));
+                    n += 1;
+                }
+            }
+        }
+        sum / n.max(1) as f64
+    };
+    let main_band = band_mean(&nat, false);
+    let anti_band = band_mean(&nat, true);
+    assert!(
+        main_band > anti_band + 60.0,
+        "skylight is not diagonal: main={main_band} anti={anti_band}"
+    );
+
+    // Soft volumetric halo: the ring just outside the aperture band is
+    // lifted by MeguNatural inscatter far more than by the vanilla scene.
+    let (halo_nat, _, _) = mean_over(&nat, &is_halo);
+    let (halo_van, halo_van_n, _) = mean_over(&van, &is_halo);
+    assert!(halo_van_n > 50, "halo mask too small: {halo_van_n}");
+    assert!(
+        halo_nat > halo_van + 8.0,
+        "MeguNatural volumetric halo missing: nat={halo_nat} vanilla={halo_van}"
+    );
+    assert!(
+        halo_nat > rock_mean + 15.0,
+        "halo is not visibly lifted over rock: halo={halo_nat} rock={rock_mean}"
+    );
+
+    dump_gallery("03_megu_natural_cave_skylight.png", SKY_W, SKY_H, &nat);
+    dump_gallery("03_vanilla_reference.png", SKY_W, SKY_H, &van);
+}
+
+// ---------------------------------------------------------------------------
+// gallery_04 — MenuBlur radius 5 vs 0 + entity_outline glowing border
+// ---------------------------------------------------------------------------
+
+const BLUR_W: u32 = 96;
+const BLUR_H: u32 = 64;
+const OUTLINE_W: u32 = 64;
+const OUTLINE_H: u32 = 64;
+const PROBE_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
+
+fn gallery_input_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> wgpu::Texture {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: PROBE_FORMAT,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width * 4),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    texture
+}
+
+fn gallery_output_texture(
+    device: &wgpu::Device,
+    label: &str,
+    width: u32,
+    height: u32,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: PROBE_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    })
+}
+
+/// A fake menu background: dark panel left, lighter page right, one bright
+/// "button" rectangle — hard edges for the blur to soften.
+fn menu_probe_frame() -> Vec<u8> {
+    let mut frame = vec![0u8; (BLUR_W * BLUR_H * 4) as usize];
+    for y in 0..BLUR_H {
+        for x in 0..BLUR_W {
+            let at = ((y * BLUR_W + x) * 4) as usize;
+            let (r, g, b) = if (56..76).contains(&x) && (18..32).contains(&y) {
+                (228, 232, 240) // bright button
+            } else if x < BLUR_W * 2 / 3 {
+                (26, 30, 42) // dark menu panel
+            } else {
+                (96, 104, 122) // lighter page
+            };
+            frame[at..at + 4].copy_from_slice(&[r, g, b, 255]);
+        }
+    }
+    frame
+}
+
+/// Largest horizontal luminance step between adjacent texels.
+fn max_horizontal_step(rgba: &[u8], width: u32, height: u32) -> f32 {
+    let mut max_step = 0.0f32;
+    for y in 0..height {
+        for x in 0..width.saturating_sub(1) {
+            let a = pixel_at(rgba, width, x, y);
+            let b = pixel_at(rgba, width, x + 1, y);
+            max_step = max_step.max((luma8(a) - luma8(b)).abs());
+        }
+    }
+    max_step
+}
+
+#[test]
+fn gallery_04_menu_blur_and_entity_outline_postchain() {
+    let Some(ctx) = gpu_device_for_test(RenderBackendPreference::Auto) else {
+        return;
+    };
+    let device = &ctx.device;
+    let queue = &ctx.queue;
+    let software = ctx.report.device_type == wgpu::DeviceType::Cpu;
+
+    // --- MenuBlur: radius 5 vs radius 0 -------------------------------
+    let frame = menu_probe_frame();
+    let input = gallery_input_texture(device, queue, "gallery-blur-input", BLUR_W, BLUR_H, &frame);
+    let input_view = input.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let mut blurred_out = None;
+    for (label, blurriness) in [("gallery-blur-5", 5.0f32), ("gallery-blur-0", 0.0f32)] {
+        let mut blur = MenuBlur::new(device, PROBE_FORMAT, software);
+        blur.set_blurriness(blurriness);
+        let expected_radius = if software {
+            blurriness * 0.5
+        } else {
+            blurriness
+        };
+        assert!(
+            (blur.effective_radius() - expected_radius).abs() < 1.0e-6,
+            "{label}: effective radius"
+        );
+        let output = gallery_output_texture(device, label, BLUR_W, BLUR_H);
+        let output_view = output.create_view(&wgpu::TextureViewDescriptor::default());
+        blur.apply(
+            device,
+            queue,
+            &input_view,
+            (BLUR_W, BLUR_H),
+            &output_view,
+            (BLUR_W, BLUR_H),
+        )
+        .expect("menu blur apply");
+        let rgba = readback_rgba8(device, queue, &output, BLUR_W, BLUR_H);
+        if blurriness > 0.0 {
+            blurred_out = Some(rgba);
+        } else {
+            // Radius 0 is a single blit; allow ±1 LSB of unorm round-trip.
+            let max_diff = rgba
+                .iter()
+                .zip(frame.iter())
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_diff <= 1,
+                "radius-0 menu blur must be a passthrough: max_diff={max_diff}"
+            );
+        }
+    }
+    let blurred = blurred_out.expect("blurred frame");
+
+    // Step-edge smoothness: the radius-5 blur must shrink the largest
+    // adjacent-texel jump and produce intermediate values along edges.
+    let sharp_step = max_horizontal_step(&frame, BLUR_W, BLUR_H);
+    let blur_step = max_horizontal_step(&blurred, BLUR_W, BLUR_H);
+    assert!(
+        blur_step * 2.0 < sharp_step,
+        "blur did not soften the step edge: sharp={sharp_step} blurred={blur_step}"
+    );
+    let mut intermediates = 0usize;
+    for y in 0..BLUR_H {
+        for x in 1..BLUR_W {
+            let a = pixel_at(&frame, BLUR_W, x - 1, y);
+            let b = pixel_at(&frame, BLUR_W, x, y);
+            let lo = luma8(a).min(luma8(b));
+            let hi = luma8(a).max(luma8(b));
+            if hi - lo > 60.0 {
+                let mid = pixel_at(&blurred, BLUR_W, x, y);
+                let l = luma8(mid);
+                if l > lo + 8.0 && l < hi - 8.0 {
+                    intermediates += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        intermediates > 20,
+        "blur produced too few intermediate edge texels: {intermediates}"
+    );
+
+    // --- entity_outline post chain -------------------------------------
+    let (ow, oh) = (OUTLINE_W, OUTLINE_H);
+    let mut main = vec![0u8; (ow * oh * 4) as usize];
+    for px in main.chunks_exact_mut(4) {
+        px.copy_from_slice(&[96, 96, 96, 255]);
+    }
+    let mut mask = vec![0u8; (ow * oh * 4) as usize];
+    for y in 18..46u32 {
+        for x in 20..44u32 {
+            let at = ((y * ow + x) * 4) as usize;
+            mask[at..at + 4].copy_from_slice(&[255, 255, 255, 255]);
+        }
+    }
+    let spec = PostChainSpec::parse("entity_outline", VANILLA_ENTITY_OUTLINE_POST_JSON)
+        .expect("entity_outline parses");
+    let programs = ProgramSpec::vanilla_defaults();
+    let runtime = PostChainRuntime::new(device, queue, &spec, &programs, ow, oh, PROBE_FORMAT)
+        .expect("entity_outline runtime builds");
+    assert_eq!(runtime.pass_count(), 4);
+    assert_eq!(runtime.last_outtarget(), "final");
+    let outline = runtime
+        .run(
+            device,
+            queue,
+            &[
+                PostChainInput {
+                    target: "minecraft:main",
+                    rgba: main.as_slice(),
+                },
+                PostChainInput {
+                    target: "final",
+                    rgba: mask.as_slice(),
+                },
+            ],
+        )
+        .expect("entity_outline chain runs");
+    assert_eq!(outline.rgba.len(), (ow * oh * 4) as usize);
+
+    // Deep inside the mask and far outside it the Sobel alpha is zero.
+    assert_eq!(
+        pixel_at(&outline.rgba, ow, 32, 32)[3],
+        0,
+        "mask centre stays dark"
+    );
+    assert_eq!(
+        pixel_at(&outline.rgba, ow, 2, 2)[3],
+        0,
+        "far field stays dark"
+    );
+    // The silhouette border glows: alpha rises in the ring just outside
+    // the mask edge.
+    let mut glowing = 0u32;
+    let mut max_border = 0u8;
+    for y in 0..oh {
+        for x in 0..ow {
+            let inside = (20..44).contains(&x) && (18..46).contains(&y);
+            let ring = (16..20).contains(&x)
+                || (44..48).contains(&x)
+                || (14..18).contains(&y)
+                || (46..50).contains(&y);
+            if ring && !inside {
+                let px = pixel_at(&outline.rgba, ow, x, y);
+                if px[3] > 0 {
+                    glowing += 1;
+                    max_border = max_border.max(px[3]);
+                }
+            }
+        }
+    }
+    assert!(glowing > 20, "entity_outline border too thin: {glowing}");
+    assert!(max_border > 100, "outline halo is not bright: {max_border}");
+
+    // --- Composite gallery PNG: blurred menu | glowing outline ---------
+    let mut sheet = vec![0u8; ((BLUR_W + OUTLINE_W) * BLUR_H * 4) as usize];
+    for y in 0..BLUR_H {
+        for x in 0..BLUR_W {
+            let src = ((y * BLUR_W + x) * 4) as usize;
+            let dst = ((y * (BLUR_W + OUTLINE_W) + x) * 4) as usize;
+            sheet[dst..dst + 4].copy_from_slice(&blurred[src..src + 4]);
+        }
+        for x in 0..OUTLINE_W {
+            let src = ((y * OUTLINE_W + x) * 4) as usize;
+            let dst = ((y * (BLUR_W + OUTLINE_W) + BLUR_W + x) * 4) as usize;
+            sheet[dst..dst + 4].copy_from_slice(&outline.rgba[src..src + 4]);
+        }
+    }
+    dump_gallery(
+        "04_menu_blur_and_outline.png",
+        BLUR_W + OUTLINE_W,
+        BLUR_H,
+        &sheet,
+    );
+}
