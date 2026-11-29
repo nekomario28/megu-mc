@@ -5696,7 +5696,11 @@ fn apply_blast_slice(dim: DimId, base: [i32; 3], removals: &[BlastRemoval]) -> B
         // (0.5-1.5s), this is what makes chains work
         if (2094..=2095).contains(&st) {
             primed_new.push([x, y, z]);
-        } else if tile_drops && w1_explosion_drop_allowed() {
+        } else if tile_drops {
+            // `block_destroy_drops` resolves the block's loot table with
+            // `EXPLOSION_RADIUS` in context, so `survives_explosion` /
+            // `explosion_decay` already did the per-item decay; only the
+            // no-table asset fallback still owes the coarse per-block roll.
             for item in block_destroy_drops(st) {
                 if item > 0 {
                     *counts.entry(item).or_insert(0) += 1;

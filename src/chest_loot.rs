@@ -635,6 +635,13 @@ pub(crate) struct LootContext {
     /// An absent id fails those conditions closed instead of guessing.
     pub block_id: Option<String>,
     pub block_properties: BTreeMap<String, String>,
+    /// `location_check` `predicate.block`: the block id and state properties at
+    /// the condition's `(offsetX, offsetY, offsetZ)`, pre-resolved by the
+    /// caller that can see the world — vanilla reads a `LevelReader` block
+    /// predicate at the loot position plus those offsets (the tall-grass and
+    /// large-fern tables check the matching `half` one block away). A missing
+    /// entry fails the predicate closed.
+    pub location_blocks: BTreeMap<(i32, i32, i32), (String, BTreeMap<String, String>)>,
     /// `LootContextParams.EXPLOSION_RADIUS`: `None` outside an explosion, which
     /// is what makes `survives_explosion` and `explosion_decay` inert.
     pub explosion_radius: Option<f32>,
@@ -1051,12 +1058,55 @@ fn damage_source_properties(condition: &J, ctx: &LootContext) -> bool {
     true
 }
 
-/// `minecraft:location_check`: only the `biomes` list is used (fishing junk
-/// bamboo in jungle biomes). Without a biome in context it fails closed.
+/// `location_check` `predicate.block` (`BlockPredicate`): `blocks` names the
+/// block id or a list of them (`#`-tags need a block-tag resolver this module
+/// does not carry, so they fail closed — the vanilla block tables using this
+/// predicate name plain ids), and `state` lists the properties the block at
+/// the offset must carry. An absent `blocks` matches any block.
+fn location_block_matches(block_pred: &J, condition: &J, ctx: &LootContext) -> bool {
+    let offset = (
+        jint(condition, "offsetX", 0),
+        jint(condition, "offsetY", 0),
+        jint(condition, "offsetZ", 0),
+    );
+    let Some((block_id, properties)) = ctx.location_blocks.get(&offset) else {
+        return false;
+    };
+    let id_matches = match block_pred.get("blocks") {
+        None => true,
+        Some(J::Str(id)) => !id.starts_with('#') && id == block_id,
+        Some(J::Arr(list)) => list.iter().any(|value| {
+            matches!(value, J::Str(id) if !id.starts_with('#') && id == block_id)
+        }),
+        _ => false,
+    };
+    if !id_matches {
+        return false;
+    }
+    let Some(state) = block_pred.get("state") else {
+        return true;
+    };
+    let J::Obj(entries) = state else {
+        return false;
+    };
+    entries.iter().all(|(name, allowed)| {
+        properties
+            .get(name)
+            .is_some_and(|actual| state_value_matches(allowed, actual))
+    })
+}
+
+/// `minecraft:location_check`: block loot tables (tall grass, large fern)
+/// probe the block one cell up/down for the matching `half`; container loot
+/// only queries the `biomes` list (fishing junk bamboo in jungle biomes).
+/// Without the probed block or biome in context it fails closed.
 fn location_check(condition: &J, ctx: &LootContext) -> bool {
     let Some(predicate) = condition.get("predicate") else {
         return false;
     };
+    if let Some(block_pred) = predicate.get("block") {
+        return location_block_matches(block_pred, condition, ctx);
+    }
     let Some(biomes) = predicate.get("biomes").and_then(J::as_arr) else {
         return true;
     };
@@ -1951,6 +2001,15 @@ fn roll_loot_pools(
             }
         }
     }
+    // Table-level `functions` (wheat's `explosion_decay`, for one) apply to
+    // every stack the pools produced, after each pool's own functions — the
+    // order `LootTable.getRandomItems` composes them in. Nested `loot_table`
+    // entries already ran their own table functions inside this same call.
+    if let Some(functions) = table.get("functions") {
+        for item in out.iter_mut() {
+            apply_functions(item, Some(functions), ctx, rng, res);
+        }
+    }
 }
 
 /// Evaluate a whole loot table: each passing pool rolls `rolls` times plus
@@ -2057,6 +2116,71 @@ fn loot_table_body(id: &str) -> Option<Cow<'static, str>> {
         return Some(Cow::Owned(body));
     }
     vanilla_loot_table_json(id).map(Cow::Borrowed)
+}
+
+/// The loot-table id a block state rolls: `minecraft:diamond_ore` reads
+/// `data/minecraft/loot_table/blocks/diamond_ore.json`, addressed through the
+/// same resolver as every other table as `minecraft:blocks/diamond_ore`.
+pub(crate) fn block_loot_table_id(block: &str) -> String {
+    let (ns, path) = block.split_once(':').unwrap_or(("minecraft", block));
+    format!("{ns}:blocks/{path}")
+}
+
+/// Parsed block-table cache keyed by `(content_revision, table id)`: a
+/// datapack `/reload` or pack swap bumps the revision so overrides re-parse on
+/// next use, while repeat breaks of the same block skip both the body clone
+/// and the JSON parse. `None` entries cache "no such table" lookups too, so a
+/// modded block without a table does not re-probe the registries per break.
+fn parsed_block_loot_table(id: &str) -> Option<std::sync::Arc<J>> {
+    use std::sync::Arc;
+    static CACHE: OnceLock<Mutex<HashMap<(u64, String), Option<Arc<J>>>>> = OnceLock::new();
+    const CAP: usize = 4096;
+    let key = (crate::content_revision(), id.to_string());
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return hit;
+    }
+    let parsed = loot_table_body(id)
+        .and_then(|json| jparse(json.as_bytes()))
+        .map(Arc::new);
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= CAP {
+        guard.clear();
+    }
+    guard.insert(key, parsed.clone());
+    parsed
+}
+
+/// Evaluate the vanilla `data/<ns>/loot_table/blocks/<name>.json` table for
+/// the block `block` (a `minecraft:diamond_ore`-style id) under `ctx`. Returns
+/// `None` when no enabled datapack or vanilla data source provides the table —
+/// the caller keeps its asset-table fallback — and `Some` (possibly empty)
+/// for the authoritative answer, including "this block drops nothing" (glass
+/// without Silk Touch, bee nests without Silk Touch, ice without Silk Touch).
+pub(crate) fn evaluate_block_loot_table(
+    block: &str,
+    ctx: &LootContext,
+    rng: &mut Lcg,
+) -> Option<Vec<LootItem>> {
+    let table = parsed_block_loot_table(&block_loot_table_id(block))?;
+    let res = LootResolvers {
+        tags: &vanilla_loot_tags,
+        smelt: &vanilla_loot_smelt,
+        max_damage: &vanilla_loot_max_damage,
+    };
+    Some(evaluate_loot_table(&table, ctx, rng, &res))
+}
+
+/// Cheap existence probe for `evaluate_block_loot_table`: callers use it to
+/// skip RNG setup entirely when no datapack or vanilla source mounts the
+/// block's table, so fallback paths keep their old random-stream shape.
+pub(crate) fn block_loot_table_available(block: &str) -> bool {
+    parsed_block_loot_table(&block_loot_table_id(block)).is_some()
 }
 
 /// Every item id the built-in tables can emit (entry `name`s, tag expansions

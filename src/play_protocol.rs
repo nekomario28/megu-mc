@@ -4717,82 +4717,46 @@ fn finish_block_break_one(me: &Arc<Client>, dim: DimId, x: i32, y: i32, z: i32, 
             }
             held_slot_resync(me);
         }
-        let silk = enchant_level(&held.2, 33) > 0;
-        let fort = enchant_level(&held.2, 13).clamp(0, 3) as u8;
-        // ore loot: (material drop, silk-touch drops the ore block
-        // item instead, fortune multiplies the material count)
-        let ore: Option<(i64, i64)> = match old {
-            127 | 128 => Some((803, 62)),     // coal -> coal_ore
-            125 | 126 => Some((810, 64)),     // raw_iron -> iron_ore
-            123 | 124 => Some((814, 68)),     // raw_gold -> gold_ore
-            4274 | 4275 => Some((805, 76)),   // diamond -> diamond_ore
-            520 | 521 => Some((807, 74)),     // lapis -> lapis_ore
-            5735..=5737 => Some((657, 70)),   // redstone -> redstone_ore
-            22942..=22943 => Some((812, 66)), // raw_copper -> copper_ore
-            7511 | 7512 => Some((806, 72)),   // emerald -> emerald_ore
-            _ => None,
-        };
-        let (drop_item, drop_cnt) = if let (true, Some(o)) = (silk, ore) {
-            (Some(o.1), 1)
-        } else {
-            let it = match old {
-                127 | 128 => Some(803),
-                125 | 126 => Some(810),
-                123 | 124 => Some(814),
-                4274 | 4275 => Some(805),
-                520 | 521 => Some(807),
-                5735..=5737 => Some(657),
-                22942..=22943 => Some(812),
-                7511 | 7512 => Some(806),
-                4278..=4285 => Some(853), // wheat -> seeds
-                _ => block_destroy_drops(old).into_iter().next(),
-            };
-            let n = if fort > 0 && ore.is_some() {
-                1 + (world_rng::next_u64() % (fort as u64 + 1)) as u8
-            } else {
-                1
-            };
-            (it, n)
-        };
+        // `Block.dropResources`/`playerDestroy`: the block's
+        // `loot_table/blocks/<name>` evaluation owns Silk Touch, Fortune,
+        // `block_state_property` (crop `age`, slab `type`, snow `layers`,
+        // candles, sea pickles), `table_bonus`, `survives_explosion` and
+        // `explosion_decay`; the held stack is the `TOOL` context. Shulker
+        // boxes stay excluded — `retire_block_entity_dim` already emitted the
+        // single `DropSelfWithComponents` item. The asset `block_drops` table
+        // inside the fallback is only for bare boots with no datapack/JAR.
         crops().lock().unwrap_or_else(|e| e.into_inner()).remove(&(dim, x, y, z));
-        if old == 4285 && GR_DO_TILE_DROPS.load(Ordering::Relaxed) != 0 {
-            // ripe: extra wheat drop
-            let d = Drop {
-                eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
-                x: x as f64 + 0.5,
-                y: y as f64 + 0.25,
-                z: z as f64 + 0.5,
-                item: 854,
-                cnt: 1,
-                comps: Vec::new(),
-                age: 0,
-                target: None,
-                thrower: None,
-            }
-            .world_scatter(dim);
-            spawn_drop_in_dim(d, dim);
-        }
-        if let Some(item) = if !can_harvest(old as i64, held.0)
-            || GR_DO_TILE_DROPS.load(Ordering::Relaxed) == 0
+        if can_harvest(old as i64, held.0) && GR_DO_TILE_DROPS.load(Ordering::Relaxed) != 0
+            && !shulker_box_named(old)
         {
-            None
-        } else {
-            drop_item
-        } {
-            let d = Drop {
-                eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
-                x: x as f64 + 0.5,
-                y: y as f64 + 0.25,
-                z: z as f64 + 0.5,
-                item,
-                cnt: drop_cnt,
-                comps: hive_comps.clone(),
-                age: 0,
-                target: None,
-                thrower: None,
+            let stacks = block_loot_drop_stacks(old, Some(&held), Some((dim, x, y, z)))
+                .unwrap_or_else(|| {
+                    block_drops(old)
+                        .into_iter()
+                        .map(|item| (item, 1, Vec::new()))
+                        .collect()
+                });
+            for (item, cnt, mut comps) in stacks {
+                // Silk Touch on a hive keeps its occupants inside the dropped
+                // item (`copy_components` source `block_entity`); the wire
+                // component patch is not encoded, so the preserved side rides
+                // the stack's comps exactly as before.
+                comps.extend(hive_comps.iter().cloned());
+                let d = Drop {
+                    eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
+                    x: x as f64 + 0.5,
+                    y: y as f64 + 0.25,
+                    z: z as f64 + 0.5,
+                    item,
+                    cnt,
+                    comps,
+                    age: 0,
+                    target: None,
+                    thrower: None,
+                }
+                .world_scatter(dim);
+                spawn_drop_in_dim(d, dim);
             }
-            .world_scatter(dim);
-            spawn_drop_in_dim(d, dim);
         }
     }
 }

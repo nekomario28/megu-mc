@@ -3630,15 +3630,22 @@ fn wash_away(x: i32, y: i32, z: i32) {
     if !water_washable(st) {
         return;
     }
-    for item in block_drops(st) {
+    let stacks = block_loot_drop_stacks(st, None, Some((DimId::Overworld, x, y, z)))
+        .unwrap_or_else(|| {
+            block_drops(st)
+                .into_iter()
+                .map(|item| (item, 1, Vec::new()))
+                .collect()
+        });
+    for (item, cnt, comps) in stacks {
         let d = Drop {
             eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
             x: x as f64 + 0.5,
             y: y as f64 + 0.4,
             z: z as f64 + 0.5,
             item,
-            cnt: 1,
-            comps: Vec::new(),
+            cnt,
+            comps,
             age: 0,
             target: None,
             thrower: None,
@@ -12455,7 +12462,17 @@ fn leaf_random_tick(
     set_block_dim(dim, x, y, z, 0);
     note_block_update_dim(dim, x, y, z, 0);
     if result.drop_item && GR_DO_TILE_DROPS.load(Ordering::Relaxed) != 0 {
-        for item in block_drops(st) {
+        // `LeavesBlock.randomTick` ends in `dropResources`: the block's
+        // `loot_table/blocks` evaluation decides the sapling/apple/stick
+        // rolls; the asset table is only the no-datapack fallback.
+        let stacks = block_loot_drop_stacks(st, None, Some((dim, x, y, z)))
+            .unwrap_or_else(|| {
+                block_drops(st)
+                    .into_iter()
+                    .map(|item| (item, 1, Vec::new()))
+                    .collect()
+            });
+        for (item, cnt, comps) in stacks {
             drops().lock().unwrap_or_else(|e| e.into_inner()).push(
                 Drop {
                     eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
@@ -12463,8 +12480,8 @@ fn leaf_random_tick(
                     y: y as f64 + 0.4,
                     z: z as f64 + 0.5,
                     item,
-                    cnt: 1,
-                    comps: Vec::new(),
+                    cnt,
+                    comps,
                     age: 0,
                     target: None,
                     thrower: None,
@@ -12553,9 +12570,17 @@ fn snow_random_tick(
     set_block_dim(dim, x, y, z, 0);
     note_block_update_dim(dim, x, y, z, 0);
     // `dropResources`: the layer's loot still drops, gated by `doTileDrops`
-    // exactly like the leaf-decay path.
+    // exactly like the leaf-decay path — snow.json's `layers`-indexed
+    // snowball counts come from the block loot table when one is mounted.
     if GR_DO_TILE_DROPS.load(Ordering::Relaxed) != 0 {
-        for item in block_drops(st) {
+        let stacks = block_loot_drop_stacks(st, None, Some((dim, x, y, z)))
+            .unwrap_or_else(|| {
+                block_drops(st)
+                    .into_iter()
+                    .map(|item| (item, 1, Vec::new()))
+                    .collect()
+            });
+        for (item, cnt, comps) in stacks {
             drops().lock().unwrap_or_else(|e| e.into_inner()).push(
                 Drop {
                     eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
@@ -12563,8 +12588,8 @@ fn snow_random_tick(
                     y: y as f64 + 0.4,
                     z: z as f64 + 0.5,
                     item,
-                    cnt: 1,
-                    comps: Vec::new(),
+                    cnt,
+                    comps,
                     age: 0,
                     target: None,
                     thrower: None,
@@ -13518,10 +13543,147 @@ fn retire_block_entity_dim(dim: DimId, x: i32, y: i32, z: i32, old: u32, new: u3
 /// `block_drop` would double the box.
 fn block_destroy_drops(st: u32) -> Vec<i64> {
     if shulker_box_named(st) {
-        Vec::new()
-    } else {
-        block_drops(st)
+        return Vec::new();
     }
+    // The vanilla `loot_table/blocks/<name>` evaluation is authoritative when
+    // a datapack or the vanilla JAR/extracted pack provides it; the asset
+    // `block_drops` table is only the fallback for bare boots and unit tests.
+    // Each stack expands to one entry per item so callers that spawn `cnt: 1`
+    // entities still emit the rolled count. Inside an explosion scope the
+    // context already carries `EXPLOSION_RADIUS`, so `survives_explosion` and
+    // `explosion_decay` did the per-item decay — the coarse per-block roll is
+    // only owed by the legacy fallback below.
+    if let Some(stacks) = block_loot_drop_stacks(st, None, None) {
+        return stacks
+            .iter()
+            .flat_map(|(item, cnt, _)| std::iter::repeat(*item).take(usize::from(*cnt)))
+            .collect();
+    }
+    if !w1_explosion_drop_allowed() {
+        return Vec::new();
+    }
+    block_drops(st)
+}
+
+/// The `LootContext` a block break resolves `data/*/loot_table/blocks/*`
+/// against: the state's own id and properties (`block_state_property`,
+/// `copy_state`), the held tool's item id and enchantment levels (`match_tool`
+/// silk touch / fortune / shears), and — when `at` names the cell — the six
+/// axial neighbors a `location_check` `predicate.block` may probe (the
+/// tall-grass and large-fern tables check the matching `half` one cell away).
+/// `held` is the breaking stack when one exists; explosions, commands and
+/// world ticks pass `None`, matching vanilla's absent `TOOL` parameter.
+fn block_loot_context(
+    st: u32,
+    held: Option<&Stack>,
+    at: Option<(DimId, i32, i32, i32)>,
+) -> crate::chest_loot::LootContext {
+    let mut ctx = crate::chest_loot::LootContext::default();
+    // `LootContextParams.EXPLOSION_RADIUS`: vanilla's `Explosion.finalizeExplosion`
+    // sets it to `this.radius` — the explosion's `power` — only under
+    // `DESTROY_WITH_DECAY`, which is exactly what the `*ExplosionDropDecay`
+    // gamerules gate here; with decay off the parameter stays absent so
+    // `survives_explosion`/`explosion_decay` stay inert.
+    if let Some((kind, power)) = W1_EXPLOSION_CTX.with(|c| c.get()) {
+        if explosion_drop_decay_enabled(kind) {
+            ctx.explosion_radius = Some(power);
+        }
+    }
+    let Some(reg) = breg() else {
+        return ctx;
+    };
+    ctx.block_id = Some(reg.name_of(st).to_string());
+    if let Some(props) = reg.properties_of(st) {
+        ctx.block_properties = props.into_iter().collect();
+    }
+    if let Some((item, _, comps)) = held {
+        ctx.killed_by_player = true;
+        if let Some(name) = item_to_name(*item) {
+            ctx.tool_item = Some(if name.contains(':') {
+                name.to_string()
+            } else {
+                format!("minecraft:{name}")
+            });
+        }
+        for (id, level) in enchantments_get(comps) {
+            if let Some(name) = enchant_name(id) {
+                ctx.enchantments
+                    .insert(name.to_string(), level.clamp(0, i32::MAX as i64) as i32);
+            }
+        }
+    }
+    if let Some((dim, x, y, z)) = at {
+        for (dx, dy, dz) in [
+            (0, -1, 0),
+            (0, 1, 0),
+            (-1, 0, 0),
+            (1, 0, 0),
+            (0, 0, -1),
+            (0, 0, 1),
+        ] {
+            let nst = block_at_dim(dim, x + dx, y + dy, z + dz);
+            if reg.is_air(nst) {
+                continue;
+            }
+            let props = reg
+                .properties_of(nst)
+                .map(|p| p.into_iter().collect())
+                .unwrap_or_default();
+            ctx.location_blocks
+                .insert((dx, dy, dz), (reg.name_of(nst).to_string(), props));
+        }
+    }
+    ctx
+}
+
+/// The authoritative drop stacks for the block state `st`: the vanilla
+/// `loot_table/blocks/<name>` evaluation when an enabled datapack or the
+/// vanilla JAR/extracted pack provides it — `None` otherwise, so callers keep
+/// the asset `block_drops` fallback that bare boots and unit tests rely on.
+/// `held` supplies the `TOOL` context (Silk Touch, Fortune, shears);
+/// `at = Some((dim, x, y, z))` feeds `location_check` block predicates.
+/// Component patches the evaluator produces (`copy_components`,
+/// `copy_state`, `set_components`) are not wire-encoded here; stored
+/// enchantments are, matching what `Drop.comps` already carries.
+fn block_loot_drop_stacks(
+    st: u32,
+    held: Option<&Stack>,
+    at: Option<(DimId, i32, i32, i32)>,
+) -> Option<Vec<Stack>> {
+    let block = breg()?.name_of(st);
+    // Probe before consuming a world RNG draw: blocks with no mounted loot
+    // table (bare boots, unknown modded ids) must not perturb the stream the
+    // legacy fallbacks were written against.
+    if !crate::chest_loot::block_loot_table_available(block) {
+        return None;
+    }
+    let ctx = block_loot_context(st, held, at);
+    let mut rng = crate::generation_math::Lcg::new(world_rng::next_u64());
+    let items = crate::chest_loot::evaluate_block_loot_table(block, &ctx, &mut rng)?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(id) = name_to_item(&item.item) else {
+            continue;
+        };
+        let mut comps: Comps = Vec::new();
+        if let Some((name, level)) = &item.enchantment {
+            if let Some(eid) = enchant_id(name) {
+                comp_set(
+                    &mut comps,
+                    COMP_ENCHANTMENTS,
+                    enchantments_data(&[(*eid, i64::from(*level))], true),
+                );
+            }
+        }
+        let count = item
+            .count
+            .min(item_stack_max(id, &comps).min(i64::from(u8::MAX)) as i32);
+        if count <= 0 {
+            continue;
+        }
+        out.push((id, count as u8, comps));
+    }
+    Some(out)
 }
 
 /// Apply a block edit and notify the subsystems for its dimension.
@@ -14002,15 +14164,22 @@ fn wash_away_dim(dim: DimId, x: i32, y: i32, z: i32) {
     if !water_washable(st) {
         return;
     }
-    for item in block_drops(st) {
+    let stacks = block_loot_drop_stacks(st, None, Some((dim, x, y, z)))
+        .unwrap_or_else(|| {
+            block_drops(st)
+                .into_iter()
+                .map(|item| (item, 1, Vec::new()))
+                .collect()
+        });
+    for (item, cnt, comps) in stacks {
         let d = Drop {
             eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
             x: x as f64 + 0.5,
             y: y as f64 + 0.4,
             z: z as f64 + 0.5,
             item,
-            cnt: 1,
-            comps: Vec::new(),
+            cnt,
+            comps,
             age: 0,
             target: None,
             thrower: None,

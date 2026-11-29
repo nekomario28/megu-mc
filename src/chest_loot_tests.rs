@@ -1481,3 +1481,458 @@ fn v1211_adv_loot_gameplay_and_shearing_tables_are_reachable() {
         "piglin_bartering never produced its rare drops across 64 seeds"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Block loot tables (`data/<ns>/loot_table/blocks/<name>.json`). The JSON below
+// is verbatim 1.21.1 data (`data/minecraft/loot_table/blocks/*.json` in the
+// pinned client jar), injected through `raw_loot_tables` — the same channel a
+// datapack override uses — so these tests exercise the production
+// `evaluate_block_loot_table` resolution path, not a parallel fixture.
+// ---------------------------------------------------------------------------
+
+/// Install `json` as the datapack body for `minecraft:blocks/<name>` for the
+/// duration of `f`, bumping `CONTENT_REVISION` so the parsed-table cache
+/// re-reads it. Restores the previous body afterwards.
+fn with_block_loot_table<T>(name: &str, json: &str, f: impl FnOnce() -> T) -> T {
+    let _guard = crate::world_guard();
+    crate::CONTENT_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let key = format!("minecraft:blocks/{name}");
+    let previous = crate::raw_loot_tables()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key.clone(), json.to_string());
+    crate::CONTENT_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let out = f();
+    crate::CONTENT_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    {
+        let mut tables = crate::raw_loot_tables()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match previous {
+            Some(prev) => {
+                tables.insert(key, prev);
+            }
+            None => {
+                tables.remove(&key);
+            }
+        }
+    }
+    crate::CONTENT_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    out
+}
+
+/// A `LootContext` for breaking `minecraft:<block>` in state `props`, with an
+/// optional `TOOL` (`tool` item id + `(enchantment, level)` pairs).
+fn block_break_ctx(
+    block: &str,
+    props: &[(&str, &str)],
+    tool: Option<(&str, &[(&str, i32)])>,
+) -> LootContext {
+    let mut ctx = LootContext {
+        block_id: Some(format!("minecraft:{block}")),
+        ..Default::default()
+    };
+    for (name, value) in props {
+        ctx.block_properties
+            .insert((*name).to_string(), (*value).to_string());
+    }
+    if let Some((tool_item, enchants)) = tool {
+        ctx.tool_item = Some(format!("minecraft:{tool_item}"));
+        for (id, level) in enchants {
+            ctx.enchantments
+                .insert(format!("minecraft:{id}"), *level);
+        }
+    }
+    ctx
+}
+
+fn eval_block_table(name: &str, json: &str, ctx: &LootContext, seed: u64) -> Vec<LootItem> {
+    with_block_loot_table(name, json, || {
+        let mut rng = Lcg::new(seed);
+        evaluate_block_loot_table(&format!("minecraft:{name}"), ctx, &mut rng)
+            .unwrap_or_default()
+    })
+}
+
+const BLOCK_DIAMOND_ORE: &str = r#"{
+  "type": "minecraft:block",
+  "pools": [
+    {
+      "bonus_rolls": 0.0,
+      "entries": [
+        {
+          "type": "minecraft:alternatives",
+          "children": [
+            {
+              "type": "minecraft:item",
+              "conditions": [
+                {
+                  "condition": "minecraft:match_tool",
+                  "predicate": {
+                    "predicates": {
+                      "minecraft:enchantments": [
+                        {
+                          "enchantments": "minecraft:silk_touch",
+                          "levels": { "min": 1 }
+                        }
+                      ]
+                    }
+                  }
+                }
+              ],
+              "name": "minecraft:diamond_ore"
+            },
+            {
+              "type": "minecraft:item",
+              "functions": [
+                {
+                  "enchantment": "minecraft:fortune",
+                  "formula": "minecraft:ore_drops",
+                  "function": "minecraft:apply_bonus"
+                },
+                { "function": "minecraft:explosion_decay" }
+              ],
+              "name": "minecraft:diamond"
+            }
+          ]
+        }
+      ],
+      "rolls": 1.0
+    }
+  ],
+  "random_sequence": "minecraft:blocks/diamond_ore"
+}"#;
+
+const BLOCK_STONE: &str = r#"{
+  "type": "minecraft:block",
+  "pools": [
+    {
+      "bonus_rolls": 0.0,
+      "entries": [
+        {
+          "type": "minecraft:alternatives",
+          "children": [
+            {
+              "type": "minecraft:item",
+              "conditions": [
+                {
+                  "condition": "minecraft:match_tool",
+                  "predicate": {
+                    "predicates": {
+                      "minecraft:enchantments": [
+                        {
+                          "enchantments": "minecraft:silk_touch",
+                          "levels": { "min": 1 }
+                        }
+                      ]
+                    }
+                  }
+                }
+              ],
+              "name": "minecraft:stone"
+            },
+            {
+              "type": "minecraft:item",
+              "conditions": [
+                { "condition": "minecraft:survives_explosion" }
+              ],
+              "name": "minecraft:cobblestone"
+            }
+          ]
+        }
+      ],
+      "rolls": 1.0
+    }
+  ],
+  "random_sequence": "minecraft:blocks/stone"
+}"#;
+
+const BLOCK_OAK_SLAB: &str = r#"{
+  "type": "minecraft:block",
+  "pools": [
+    {
+      "bonus_rolls": 0.0,
+      "entries": [
+        {
+          "type": "minecraft:item",
+          "functions": [
+            {
+              "add": false,
+              "conditions": [
+                {
+                  "block": "minecraft:oak_slab",
+                  "condition": "minecraft:block_state_property",
+                  "properties": { "type": "double" }
+                }
+              ],
+              "count": 2.0,
+              "function": "minecraft:set_count"
+            },
+            { "function": "minecraft:explosion_decay" }
+          ],
+          "name": "minecraft:oak_slab"
+        }
+      ],
+      "rolls": 1.0
+    }
+  ],
+  "random_sequence": "minecraft:blocks/oak_slab"
+}"#;
+
+const BLOCK_WHEAT: &str = r#"{
+  "type": "minecraft:block",
+  "functions": [
+    { "function": "minecraft:explosion_decay" }
+  ],
+  "pools": [
+    {
+      "bonus_rolls": 0.0,
+      "entries": [
+        {
+          "type": "minecraft:alternatives",
+          "children": [
+            {
+              "type": "minecraft:item",
+              "conditions": [
+                {
+                  "block": "minecraft:wheat",
+                  "condition": "minecraft:block_state_property",
+                  "properties": { "age": "7" }
+                }
+              ],
+              "name": "minecraft:wheat"
+            },
+            {
+              "type": "minecraft:item",
+              "name": "minecraft:wheat_seeds"
+            }
+          ]
+        }
+      ],
+      "rolls": 1.0
+    },
+    {
+      "bonus_rolls": 0.0,
+      "conditions": [
+        {
+          "block": "minecraft:wheat",
+          "condition": "minecraft:block_state_property",
+          "properties": { "age": "7" }
+        }
+      ],
+      "entries": [
+        {
+          "type": "minecraft:item",
+          "functions": [
+            {
+              "enchantment": "minecraft:fortune",
+              "formula": "minecraft:binomial_with_bonus_count",
+              "function": "minecraft:apply_bonus",
+              "parameters": {
+                "extra": 3,
+                "probability": 0.5714286
+              }
+            }
+          ],
+          "name": "minecraft:wheat_seeds"
+        }
+      ],
+      "rolls": 1.0
+    }
+  ],
+  "random_sequence": "minecraft:blocks/wheat"
+}"#;
+
+#[test]
+fn block_loot_diamond_ore_silk_touch_drops_the_ore_block() {
+    let ctx = block_break_ctx(
+        "diamond_ore",
+        &[],
+        Some(("diamond_pickaxe", &[("silk_touch", 1)])),
+    );
+    for seed in 0..8 {
+        assert_eq!(
+            eval_block_table("diamond_ore", BLOCK_DIAMOND_ORE, &ctx, seed),
+            vec![item("minecraft:diamond_ore", 1)],
+            "silk touch must drop the ore block itself (seed {seed})"
+        );
+    }
+}
+
+#[test]
+fn block_loot_diamond_ore_without_silk_touch_drops_diamond() {
+    for tool in [
+        Some(("diamond_pickaxe", &[][..])),
+        Some(("diamond_pickaxe", &[("fortune", 3)][..])),
+        None::<(&str, &[(&str, i32)])>,
+    ] {
+        let ctx = block_break_ctx("diamond_ore", &[], tool);
+        // Fortune only multiplies through `ore_drops`; without silk touch the
+        // diamond branch always wins the alternatives.
+        let items = eval_block_table("diamond_ore", BLOCK_DIAMOND_ORE, &ctx, 3);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].item, "minecraft:diamond");
+    }
+}
+
+#[test]
+fn block_loot_diamond_ore_fortune_three_rolls_vanilla_ore_drops_bonus() {
+    let ctx = block_break_ctx(
+        "diamond_ore",
+        &[],
+        Some(("diamond_pickaxe", &[("fortune", 3)])),
+    );
+    let mut saw_bonus = false;
+    for seed in 0..32u64 {
+        let items = eval_block_table("diamond_ore", BLOCK_DIAMOND_ORE, &ctx, seed);
+        assert_eq!(items.len(), 1, "seed {seed}");
+        assert_eq!(items[0].item, "minecraft:diamond");
+        // `ore_drops` at level III: nextInt(5) - 1 clamped >= 0, +1 -> 1..=4.
+        assert!(
+            (1..=4).contains(&items[0].count),
+            "fortune III count {} out of range (seed {seed})",
+            items[0].count
+        );
+        saw_bonus |= items[0].count > 1;
+    }
+    assert!(saw_bonus, "fortune III never rolled a bonus diamond across 32 seeds");
+}
+
+#[test]
+fn block_loot_stone_drops_cobblestone_and_silk_touch_drops_stone() {
+    let plain = block_break_ctx("stone", &[], Some(("wooden_pickaxe", &[][..])));
+    assert_eq!(
+        eval_block_table("stone", BLOCK_STONE, &plain, 5),
+        vec![item("minecraft:cobblestone", 1)]
+    );
+    let silk = block_break_ctx(
+        "stone",
+        &[],
+        Some(("diamond_pickaxe", &[("silk_touch", 1)])),
+    );
+    assert_eq!(
+        eval_block_table("stone", BLOCK_STONE, &silk, 5),
+        vec![item("minecraft:stone", 1)]
+    );
+    // No tool at all (explosion, bare hand is still a tool here): the silk
+    // branch fails closed and cobblestone survives outside an explosion.
+    let bare = block_break_ctx("stone", &[], None);
+    assert_eq!(
+        eval_block_table("stone", BLOCK_STONE, &bare, 5),
+        vec![item("minecraft:cobblestone", 1)]
+    );
+}
+
+#[test]
+fn block_loot_double_slab_drops_two_via_block_state_property() {
+    let double = block_break_ctx("oak_slab", &[("type", "double")], None);
+    for seed in 0..4 {
+        assert_eq!(
+            eval_block_table("oak_slab", BLOCK_OAK_SLAB, &double, seed),
+            vec![item("minecraft:oak_slab", 2)],
+            "a double slab drops two slabs (seed {seed})"
+        );
+    }
+    for kind in ["bottom", "top"] {
+        let ctx = block_break_ctx("oak_slab", &[("type", kind)], None);
+        assert_eq!(
+            eval_block_table("oak_slab", BLOCK_OAK_SLAB, &ctx, 5),
+            vec![item("minecraft:oak_slab", 1)],
+            "a {kind} slab drops one"
+        );
+    }
+}
+
+#[test]
+fn block_loot_wheat_reads_crop_age_and_table_level_functions() {
+    // age 7: wheat plus the fortune-gated seeds pool; the table-level
+    // `explosion_decay` is inert outside an explosion.
+    let ripe = block_break_ctx("wheat", &[("age", "7")], None);
+    let items = eval_block_table("wheat", BLOCK_WHEAT, &ripe, 11);
+    assert!(items.iter().any(|i| i.item == "minecraft:wheat"));
+    assert!(items.iter().any(|i| i.item == "minecraft:wheat_seeds"));
+    // age 3: only seeds, from the first pool's alternatives fallthrough.
+    let young = block_break_ctx("wheat", &[("age", "3")], None);
+    let items = eval_block_table("wheat", BLOCK_WHEAT, &young, 11);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].item, "minecraft:wheat_seeds");
+}
+
+#[test]
+fn block_loot_survives_explosion_gates_drops_at_one_over_radius() {
+    // radius 1.0: `nextFloat() <= 1.0` always holds -> cobblestone always drops.
+    let mut always = block_break_ctx("stone", &[], None);
+    always.explosion_radius = Some(1.0);
+    for seed in 0..4 {
+        assert_eq!(
+            eval_block_table("stone", BLOCK_STONE, &always, seed),
+            vec![item("minecraft:cobblestone", 1)]
+        );
+    }
+    // radius 3.0: replay the exact draw stream — weighted pick, then the
+    // cobblestone entry's survives_explosion roll.
+    for seed in 0..16u64 {
+        let mut replay = Lcg::new(seed);
+        replay.next_bound(1);
+        let keep = replay.next_f32() <= 1.0 / 3.0;
+        let items = eval_block_table("stone", BLOCK_STONE, &ctx_with_radius(3.0), seed);
+        assert_eq!(
+            items.is_empty(),
+            !keep,
+            "survives_explosion draw mismatch at seed {seed}"
+        );
+    }
+}
+
+fn ctx_with_radius(radius: f32) -> LootContext {
+    let mut ctx = block_break_ctx("stone", &[], None);
+    ctx.explosion_radius = Some(radius);
+    ctx
+}
+
+#[test]
+fn block_loot_explosion_decay_scales_each_item_by_one_over_radius() {
+    // diamond_ore without silk: the diamond branch carries `explosion_decay`
+    // as an entry function. Draw order: weighted pick, then one keep roll
+    // per item of the stack (count 1 here).
+    let ctx = block_break_ctx("diamond_ore", &[], None);
+    for seed in 0..16u64 {
+        let mut ctx_r = ctx.clone();
+        ctx_r.explosion_radius = Some(4.0);
+        let mut replay = Lcg::new(seed);
+        replay.next_bound(1);
+        let keep = replay.next_f32() <= 0.25;
+        let items = eval_block_table("diamond_ore", BLOCK_DIAMOND_ORE, &ctx_r, seed);
+        assert_eq!(
+            items.is_empty(),
+            !keep,
+            "explosion_decay draw mismatch at seed {seed}"
+        );
+        for item in &items {
+            assert_eq!(item.item, "minecraft:diamond");
+            assert_eq!(item.count, 1);
+        }
+    }
+    // radius 1.0 keeps every item deterministically.
+    let mut ctx_full = ctx.clone();
+    ctx_full.explosion_radius = Some(1.0);
+    for seed in 0..4 {
+        assert_eq!(
+            eval_block_table("diamond_ore", BLOCK_DIAMOND_ORE, &ctx_full, seed),
+            vec![item("minecraft:diamond", 1)]
+        );
+    }
+}
+
+#[test]
+fn block_loot_missing_table_returns_none_for_asset_fallback() {
+    // No datapack body and (in bare test boots) no vanilla JAR: the resolver
+    // must report `None` so callers keep the asset `block_drops` fallback.
+    let _guard = crate::world_guard();
+    crate::CONTENT_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        evaluate_block_loot_table("minecraft:definitely_not_a_block", &LootContext::default(), &mut Lcg::new(1))
+            .is_none(),
+        "an unmounted block table resolves to None, not an empty drop"
+    );
+}
