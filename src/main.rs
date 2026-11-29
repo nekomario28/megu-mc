@@ -31086,7 +31086,7 @@ mod p0_vanilla_parity_tests {
             Self(GR_DO_TILE_DROPS.swap(1, Ordering::Relaxed))
         }
     }
-    impl Drop for TileDropsGuard {
+    impl std::ops::Drop for TileDropsGuard {
         fn drop(&mut self) {
             GR_DO_TILE_DROPS.store(self.0, Ordering::Relaxed);
         }

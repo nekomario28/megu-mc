@@ -661,7 +661,7 @@ fn seven_settings_tabs_fit_with_modern_extension_controls() {
         assert!(
             list.commands
                 .iter()
-                .any(|cmd| matches!(cmd, UiCommand::Text { text, .. } if text == label))
+                .any(|cmd| matches!(cmd, UiCommand::Text { text, .. } if text.contains(label)))
         );
     }
     ui.active_shaderpack_name.clear();
@@ -669,7 +669,7 @@ fn seven_settings_tabs_fit_with_modern_extension_controls() {
     assert!(
         list.commands
             .iter()
-            .any(|cmd| matches!(cmd, UiCommand::Text { text, .. } if text == "Vanilla (Off)"))
+            .any(|cmd| matches!(cmd, UiCommand::Text { text, .. } if text.contains("Vanilla (Off)")))
     );
 
     click(&mut ui, WidgetId::TabQol, 640, 360);

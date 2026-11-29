@@ -19409,6 +19409,7 @@ mod color_space_boundary_tests {
     /// the draw order.
     #[test]
     fn translucent_sections_sort_far_to_near_with_coord_ties() {
+        use super::{translucent_section_distance2, translucent_section_order, SectionCoord};
         let camera = [8.0, 8.0, 8.0];
         let mut entries = vec![
             SectionCoord(0, 0, 0),
@@ -19453,7 +19454,7 @@ mod color_space_boundary_tests {
     /// z-fight the selection outline.
     #[test]
     fn debug_lines_carry_the_view_offset_depth_bias() {
-        let state = debug_line_depth_stencil();
+        let state = super::debug_line_depth_stencil();
         assert!(!state.depth_write_enabled.unwrap());
         assert_eq!(state.depth_compare, Some(wgpu::CompareFunction::LessEqual));
         let bias = state.bias;
@@ -19469,6 +19470,8 @@ mod color_space_boundary_tests {
     /// darkening all come out of `resolve_frame_sky`.
     #[test]
     fn fog_state_setters_drive_the_live_vanilla_sky() {
+        use super::{request_gpu_device, GpuRenderer, OFFSCREEN_FORMAT};
+        use megu_client_mesh::RenderBackendPreference;
         let Ok(ctx) = request_gpu_device(RenderBackendPreference::Auto, None, None) else {
             crate::renderer::skip_without_gpu("fog state test: no wgpu adapter");
             return;

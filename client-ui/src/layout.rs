@@ -2166,31 +2166,33 @@ fn settings(ctx: &mut Ctx, active: SettingsTab) {
     let gap = 4;
     let tabs = SettingsTab::ALL.len() as i32;
     let strip_y = OPT_HEADER_H;
+    let band_top = ctx.h - OPT_FOOTER_H;
     let tw = OPT_W.min((ctx.w - 8 - gap * (tabs - 1)) / tabs).max(10);
     let strip_x = cx - (tabs * (tw + gap) - gap) / 2;
-    for (index, tab) in SettingsTab::ALL.into_iter().enumerate() {
-        let id = match tab {
-            SettingsTab::Video => WidgetId::TabVideo,
-            SettingsTab::Audio => WidgetId::TabAudio,
-            SettingsTab::Shaders => WidgetId::TabShaders,
-            SettingsTab::Qol => WidgetId::TabQol,
-            SettingsTab::FairPlay => WidgetId::TabFairPlay,
-            SettingsTab::Language => WidgetId::TabLanguage,
-            SettingsTab::Controls => WidgetId::TabControls,
-        };
-        let r = lr(strip_x + index as i32 * (tw + gap), strip_y, tw, OPT_H);
-        ctx.button(id, r, tab.label(lang), true);
-        if tab == active {
-            // Which sub-screen is open: one accent line under the tab, the
-            // only chrome vanilla's buttons would not have.
-            ctx.fill(r.x + 1, r.y + OPT_H - 1, tw - 2, 1, pal::ACCENT);
+    if strip_y + OPT_H <= band_top {
+        for (index, tab) in SettingsTab::ALL.into_iter().enumerate() {
+            let id = match tab {
+                SettingsTab::Video => WidgetId::TabVideo,
+                SettingsTab::Audio => WidgetId::TabAudio,
+                SettingsTab::Shaders => WidgetId::TabShaders,
+                SettingsTab::Qol => WidgetId::TabQol,
+                SettingsTab::FairPlay => WidgetId::TabFairPlay,
+                SettingsTab::Language => WidgetId::TabLanguage,
+                SettingsTab::Controls => WidgetId::TabControls,
+            };
+            let r = lr(strip_x + index as i32 * (tw + gap), strip_y, tw, OPT_H);
+            ctx.button(id, r, tab.label(lang), true);
+            if tab == active {
+                // Which sub-screen is open: one accent line under the tab, the
+                // only chrome vanilla's buttons would not have.
+                ctx.fill(r.x + 1, r.y + OPT_H - 1, tw - 2, 1, pal::ACCENT);
+            }
         }
     }
 
     // Options-list viewport: rows start one inset below the strip and stop
     // at the footer band, exactly like `OptionsList` inside the layout.
     let list_top = strip_y + OPT_H + gap;
-    let band_top = ctx.h - OPT_FOOTER_H;
     let scroll = match active {
         SettingsTab::Video => ctx.state.menu_scroll.settings_video,
         SettingsTab::Audio => ctx.state.menu_scroll.settings_audio,
@@ -3694,8 +3696,8 @@ fn qol_tab(ctx: &mut Ctx, y0: i32) {
             50,
         ),
         Acc::Slider(
-            "Text Background Opacity",
-            "テキストバックグラウンドのオパシティ",
+            "Text BG Opacity",
+            "テキスト背景の透過度",
             100,
         ),
         Acc::Cycle("Text Background", "テキストバックグラウンド", "ON", "オン"),
@@ -3724,7 +3726,7 @@ fn qol_tab(ctx: &mut Ctx, y0: i32) {
             "OFF",
             "オフ",
         ),
-        Acc::Slider("Panorama Scroll Speed", "パノラマのスクロール速度", 100),
+        Acc::Slider("Panorama Speed", "パノラマ速度", 100),
         Acc::Cycle(
             "Hide Splash Texts",
             "スプラッシュテキストを隠す",

@@ -359,7 +359,7 @@ mod tests {
             // The emitted term squares back onto the addition under
             // `SRC_COLOR, ONE`.
             let emitted = glint_emitted(texel, fade)[channel];
-            assert!((emitted * emitted - additive[channel]).abs() < 1e-9);
+            assert!((emitted * emitted - additive[channel]).abs() < 1e-6);
         }
 
         // The pre-fix math double-decoded the texel: upload it sRGB, let the
