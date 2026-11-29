@@ -7,7 +7,7 @@
 // tools/vanilla_data/gen_vanilla_data.sh and share one state-id numbering, so a
 // per-state value is read by id and no name/property pairing is involved.
 
-use crate::json::{jarr, jnum, jparse, js, jstr, J};
+use crate::json::{jarr, jbool, jnum, jparse, js, jstr, J};
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::path::{Path, PathBuf};
@@ -1364,7 +1364,7 @@ impl BReg {
                         let (id, required) = match v {
                             J::Str(s) => (s.clone(), true),
                             J::Obj(_) => match jstr(v, "id") {
-                                Some(id) => (id, jstr(v, "required").as_deref() != Some("false")),
+                                Some(id) => (id, jbool(v, "required", true)),
                                 None => continue,
                             },
                             _ => continue,
