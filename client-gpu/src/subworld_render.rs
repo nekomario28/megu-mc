@@ -2591,21 +2591,29 @@ fn fluid_uv_stage(p: vec3<f32>, direction: u32, corner: u32, fluid: bool) -> vec
     return fluid_side_uv(p, direction, corner);
 }
 
-// Face slots are Down, Up, North, South, West, East. The high bit
-// suppresses tint while the remaining bits index the atlas rect table.
+// Face slots are Down, Up, North, South, West, East. Bit 31 suppresses tint
+// and bit 30 marks vanilla `RenderType.cutoutMipped()` (leaves); the remaining
+// bits index the atlas rect table.
 fn atlas_face_material(state_id: u32, direction: u32) -> u32 {
     if state_id >= arrayLength(&atlas_states.sprites) / 6u || direction >= 6u {
-        return 0x7fffffffu;
+        // Every index bit set: `atlas_frame_for` lands past the table, and both
+        // material bits stay clear — the same tinted, sprite-less fallback the
+        // pre-bit-30 sentinel produced.
+        return 0x3fffffffu;
     }
     return atlas_states.sprites[state_id * 6u + direction];
 }
 
 fn atlas_frame_for(material: u32) -> SpriteFrame {
-    let sprite_id = material & 0x7fffffffu;
+    let sprite_id = material & 0x3fffffffu;
     if sprite_id >= arrayLength(&atlas_rects.rects) {
         return SpriteFrame(vec4<f32>(0.0), vec4<f32>(0.0));
     }
-    return atlas_rects.rects[sprite_id];
+    var frame = atlas_rects.rects[sprite_id];
+    // The material's cutout-mipped bit rides to the fragment in the frame's
+    // free `anim.z` lane — `.mcmeta` playback only uses `.x`/`.y`.
+    frame.anim.z = select(0.0, 1.0, (material & 0x40000000u) != 0u);
+    return frame;
 }
 
 fn terrain_albedo(state_id: u32, tint: u32, rect: vec4<f32>) -> vec3<f32> {
@@ -2862,7 +2870,12 @@ fn terrain_translucent_vs(in: TranslucentVertex) -> TranslucentFragment {
 fn terrain_fs(in: TerrainFragment) -> @location(0) vec4<f32> {
     let n = normalize(in.normal);
     let texel = atlas_sample_rect(in.atlas_rect, in.atlas_anim, fluid_sample_uv(in.uv, in.fluid, in.fluid_flow));
-    if texel.a < 0.1 {
+    // Vanilla picks the alpha test from the block's render type, not the
+    // sprite: `rendertype_cutout` discards `< 0.1` and
+    // `rendertype_cutout_mipped` — `ItemBlockRenderTypes` resolves that one
+    // from `LeavesBlock` alone — discards `< 0.5`. A mip-diluted leaf texel
+    // between the two must erase, and a plant/crop texel must not.
+    if texel.a < select(0.1, 0.5, in.atlas_anim.z > 0.5) {
         discard;
     }
     var color = in.albedo;
@@ -3308,6 +3321,11 @@ fn lit_fs(in: LitFragment) -> @location(0) vec4<f32> {
     var texel = vec4<f32>(atlas_sample(in.atlas_index, in.uv), 1.0);
     if (in.mat_flags & MAT_FLAG_ENTITY_TEXTURE_BIT) != 0u {
         texel = textureSample(atlas_tex, atlas_sampler, in.uv);
+        // Entity/BER geometry and the shaped cutout splice are vanilla
+        // `cutout`/`entity_cutout`, where every block keeps the 0.1 alpha
+        // test; `cutout_mipped` is a chunk-render-type decision, so the
+        // leaves-only 0.5 threshold lives in `terrain_fs`. The f16 `lit_fs`
+        // below mirrors this line.
         if texel.a < 0.1 {
             discard;
         }

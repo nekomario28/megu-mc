@@ -94,10 +94,23 @@ pub fn pixel_art_sampler(address: AddressMode) -> SamplerDescriptor<'static> {
     }
 }
 
+/// Vanilla's chunk-atlas mip ceiling: `Options.mipmapLevels` is an `IntRange(0,
+/// 4)` defaulting to `4`, and `TextureUtil.prepareImage` forwards it as both
+/// `GL_TEXTURE_MAX_LEVEL` and `GL_TEXTURE_MAX_LOD`, so no sampled LOD can pass
+/// the fourth mip. `SpriteLoader` lowers it only when a sprite's smallest
+/// dimension cannot express that many levels; the shipped blocks atlas is all
+/// 16-multiples, so the option value is the binding one and there is no
+/// per-sprite lowering to plumb here. Megu still generates the whole mip chain
+/// (the per-sprite regeneration lane owns shortening it), so this sampler clamp
+/// is what keeps distant LODs from averaging whole-atlas regions.
+pub const VANILLA_BLOCK_ATLAS_MAX_MIP_LEVEL: f32 = 4.0;
+
 pub fn block_atlas_sampler() -> SamplerDescriptor<'static> {
     SamplerDescriptor {
         label: Some("block-atlas-sampler"),
         mipmap_filter: MipmapFilterMode::Linear,
+        // `GL_TEXTURE_BASE_LEVEL = 0` -> the sampler's default `lod_min_clamp`.
+        lod_max_clamp: VANILLA_BLOCK_ATLAS_MAX_MIP_LEVEL,
         ..pixel_art_sampler(AddressMode::ClampToEdge)
     }
 }
@@ -155,5 +168,35 @@ mod tests {
         ] {
             assert_eq!(address, AddressMode::ClampToEdge);
         }
+    }
+
+    /// Audit TF-2: vanilla caps the chunk atlas at the `Options.mipmapLevels`
+    /// default of four (`GL_TEXTURE_MAX_LEVEL = GL_TEXTURE_MAX_LOD = 4`), so a
+    /// grazing face can never sample levels 5+ where a texel already averages a
+    /// whole-atlas region. The magnification filter stays `GL_NEAREST`
+    /// (the atlas is uploaded with `mipmap = levels > 1`, i.e. nearest
+    /// magnification) and only the mip chain is linear.
+    #[test]
+    fn the_block_atlas_sampler_clamps_the_lod_to_vanilla_mipmap_levels() {
+        let sampler = block_atlas_sampler();
+        assert_eq!(sampler.lod_max_clamp, 4.0);
+        assert_eq!(sampler.lod_min_clamp, 0.0);
+        assert_eq!(sampler.mag_filter, FilterMode::Nearest);
+        assert_eq!(sampler.min_filter, FilterMode::Nearest);
+        assert_eq!(sampler.mipmap_filter, MipmapFilterMode::Linear);
+        assert_eq!(sampler.address_mode_u, AddressMode::ClampToEdge);
+    }
+
+    /// Audit TF-3 (refuted): the glyph atlas is nearest, not linear. Every
+    /// vanilla text render type builds `TextureStateShard(location, false,
+    /// false)` and `AbstractTexture.setFilter(false, false)` writes
+    /// `GL_NEAREST` to both filters, so the font, icon and GUI-sprite atlases
+    /// share the pixel-art sampler with no per-atlas override.
+    #[test]
+    fn the_glyph_atlas_sampler_matches_the_vanilla_text_render_type() {
+        let glyph = pixel_art_sampler(AddressMode::ClampToEdge);
+        assert_eq!(glyph.mag_filter, FilterMode::Nearest);
+        assert_eq!(glyph.min_filter, FilterMode::Nearest);
+        assert_eq!(glyph.mipmap_filter, MipmapFilterMode::Nearest);
     }
 }

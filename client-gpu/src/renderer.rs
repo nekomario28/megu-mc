@@ -2041,9 +2041,14 @@ fn append_baked_face(
     geometry.push_indices(translucent, base, [0, 1, 2, 0, 2, 3]);
 }
 
-// The GPU face table uses the high bit to suppress biome tint.
+// The GPU face table spends the top two bits on per-block material state and
+// the low 30 on the sprite index: bit 31 suppresses biome tint, bit 30 selects
+// vanilla `RenderType.cutoutMipped()` alpha testing (leaves only — see
+// [`megu_client::world::is_cutout_mipped_block`]).
 const UNTINTED_FACE: u32 = 1 << 31;
-const NO_FACE_SPRITE: u32 = !UNTINTED_FACE;
+const CUTOUT_MIPPED_FACE: u32 = 1 << 30;
+const SPRITE_INDEX_MASK: u32 = CUTOUT_MIPPED_FACE - 1;
+const NO_FACE_SPRITE: u32 = SPRITE_INDEX_MASK;
 
 /// Vanilla `FaceBakery.bakeQuad`'s UV inset for a full-sprite face of `atlas_side`
 /// texels: every corner is lerped toward the face centre by
@@ -2163,9 +2168,28 @@ fn baked_face_packs_per_corner_light_and_ao_into_each_vertex() {
     assert_eq!(packed.len(), 4);
 }
 
-fn face_tint_mask(grass: bool, direction: Direction) -> u32 {
-    if grass && direction != Direction::Up {
+/// Vanilla tints only the `UP` face of a grass block; the sides and bottom
+/// carry the untinted `grass_block_side` texture and drop the biome tint.
+pub(crate) const FACE_TINT_GRASS_TOP: u8 = 1 << 0;
+
+/// Vanilla `RenderType.cutoutMipped()`: the block's fragments alpha-test at
+/// `0.5` instead of `0.1` (`rendertype_cutout_mipped.fsh` vs
+/// `rendertype_cutout.fsh`). `ItemBlockRenderTypes.getChunkRenderType` resolves
+/// it from `LeavesBlock` alone — see
+/// [`megu_client::world::is_cutout_mipped_block`].
+pub(crate) const FACE_CUTOUT_MIPPED: u8 = 1 << 1;
+
+fn face_tint_mask(flags: u8, direction: Direction) -> u32 {
+    if flags & FACE_TINT_GRASS_TOP != 0 && direction != Direction::Up {
         UNTINTED_FACE
+    } else {
+        0
+    }
+}
+
+fn face_cutout_mipped_mask(flags: u8) -> u32 {
+    if flags & FACE_CUTOUT_MIPPED != 0 {
+        CUTOUT_MIPPED_FACE
     } else {
         0
     }
@@ -2191,7 +2215,7 @@ fn append_unpacked_quad(
     } else {
         [1.0, 1.0, 1.0]
     };
-    let sprite = material & NO_FACE_SPRITE;
+    let sprite = material & SPRITE_INDEX_MASK;
     let sprite = if sprite == NO_FACE_SPRITE {
         u32::MAX
     } else {
@@ -5818,11 +5842,39 @@ fn packed_grass_tint_is_top_only_and_atlas_magnification_is_nearest() {
     assert_eq!(sampler.mag_filter, wgpu::FilterMode::Nearest);
     assert_eq!(sampler.min_filter, wgpu::FilterMode::Nearest);
     assert_eq!(sampler.mipmap_filter, wgpu::MipmapFilterMode::Linear);
+    // Audit TF-2: no sampled LOD past vanilla's `Options.mipmapLevels` default.
+    assert_eq!(sampler.lod_max_clamp, 4.0);
     for face in Direction::ALL {
-        let mask = face_tint_mask(true, face);
+        let mask = face_tint_mask(FACE_TINT_GRASS_TOP, face);
         assert_eq!(mask == 0, face == Direction::Up, "{face:?}");
-        assert_eq!(face_tint_mask(false, face), 0);
+        assert_eq!(face_tint_mask(0, face), 0);
     }
+}
+
+/// Audit TF-1: the face table spends bit 30 on vanilla `RenderType.cutoutMipped`
+/// (`LeavesBlock` only) next to bit 31's tint suppression, so the sprite index
+/// keeps the low 30 bits and the "no sprite" sentinel cannot collide with the
+/// flag.
+#[test]
+fn cutout_mipped_material_bit_stays_outside_the_sprite_index() {
+    assert_eq!(FACE_CUTOUT_MIPPED, 0x02);
+    assert_eq!(CUTOUT_MIPPED_FACE, 0x4000_0000);
+    assert_eq!(SPRITE_INDEX_MASK, 0x3fff_ffff);
+    assert_eq!(NO_FACE_SPRITE, SPRITE_INDEX_MASK);
+    assert_eq!(
+        face_cutout_mipped_mask(FACE_CUTOUT_MIPPED),
+        CUTOUT_MIPPED_FACE
+    );
+    assert_eq!(face_cutout_mipped_mask(0), 0);
+    // Grass-tinted and mipped flags compose without dropping either bit, and a
+    // real sprite id survives the mask.
+    let word = 42
+        | face_tint_mask(FACE_TINT_GRASS_TOP, Direction::North)
+        | face_cutout_mipped_mask(FACE_CUTOUT_MIPPED);
+    assert_eq!(word & SPRITE_INDEX_MASK, 42);
+    assert_ne!(word & UNTINTED_FACE, 0);
+    assert_ne!(word & CUTOUT_MIPPED_FACE, 0);
+    assert_ne!(word & SPRITE_INDEX_MASK, NO_FACE_SPRITE);
 }
 
 /// Sprite-index resolution shared by `atlas_sprite_index`,
@@ -8418,17 +8470,18 @@ impl GpuRenderer {
     pub fn set_block_state_sprites(&mut self, assignments: &[(u32, &str)]) -> Result<(), String> {
         let faces: Vec<_> = assignments
             .iter()
-            .map(|&(id, sprite)| (id, [Some(sprite); 6], false))
+            .map(|&(id, sprite)| (id, [Some(sprite); 6], 0))
             .collect();
         self.set_block_state_face_sprites(&faces)
     }
 
     /// Replace the packed terrain material table in Direction order.
-    /// Missing sprites retain the palette fallback. Grass base textures
-    /// take biome tint on top only; baked model overlays carry their own tint.
+    /// Missing sprites retain the palette fallback. `flags` carries the
+    /// per-block state vanilla derives from the block class rather than the
+    /// texture ([`FACE_TINT_GRASS_TOP`], [`FACE_CUTOUT_MIPPED`]).
     pub(crate) fn set_block_state_face_sprites(
         &mut self,
-        assignments: &[(u32, [Option<&str>; 6], bool)],
+        assignments: &[(u32, [Option<&str>; 6], u8)],
     ) -> Result<(), String> {
         let sprite_indices = &self.composite.atlas.sprite_indices;
         let max_id = assignments.iter().map(|(id, _, _)| *id).max().unwrap_or(0);
@@ -8438,7 +8491,7 @@ impl GpuRenderer {
             return Err("block state texture table exceeds GPU storage buffer limit".into());
         }
         let mut states = vec![NO_FACE_SPRITE; words as usize];
-        for &(id, sprites, grass) in assignments {
+        for &(id, sprites, flags) in assignments {
             for (direction, sprite) in Direction::ALL.into_iter().zip(sprites) {
                 let index = id as usize * Direction::ALL.len() + direction as usize;
                 let sprite = match sprite {
@@ -8446,7 +8499,8 @@ impl GpuRenderer {
                         .ok_or_else(|| format!("unknown atlas sprite: {name}"))?,
                     None => NO_FACE_SPRITE,
                 };
-                states[index] = sprite | face_tint_mask(grass, direction);
+                states[index] =
+                    sprite | face_tint_mask(flags, direction) | face_cutout_mipped_mask(flags);
             }
         }
         let state_sprites = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
@@ -8859,6 +8913,16 @@ impl GpuRenderer {
             &font_atlas_rgba(),
         );
         let ui_font_view = ui_font_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        // Vanilla's glyph atlas is *not* linearly filtered. `FontTexture` never
+        // sets a filter, but every text render type is built as
+        // `TextureStateShard(location, blur = false, mipmap = false)`
+        // (`geu`/`gfh.E(ResourceLocation)` in the reference jar), and
+        // `AbstractTexture.setFilter(false, false)` writes `GL_NEAREST` to both
+        // `TEXTURE_MIN_FILTER` and `TEXTURE_MAG_FILTER`. The atlas also has a
+        // single level (`prepareImage(.., 0, 256, 256)` = `MAX_LEVEL = 0`), so
+        // vanilla text magnifies and minifies with nearest-texel sampling
+        // exactly like this sampler — the icon and GUI-sprite atlases share it
+        // and are nearest in vanilla too.
         let ui_font_sampler = ctx
             .device
             .create_sampler(&pixel_art_sampler(wgpu::AddressMode::ClampToEdge));

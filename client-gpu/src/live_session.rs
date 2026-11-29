@@ -37,7 +37,8 @@ use megu_client::session::{AudioStats, DeathLoopState, WorldAcousticSnapshot};
 use megu_client::spatial_audio::{SpatialAudioPreset, SpatialSubtitleCue, SubtitleDirection};
 use megu_client::world::{
     BlockAtlasSpriteLookup, BlockTable, RESPAWN_KEEP_ALL, RESPAWN_KEEP_ATTRIBUTES,
-    RESPAWN_KEEP_TRACKED_DATA, WorldState, block_state_base_name, pack_vertices, sort_translucent,
+    RESPAWN_KEEP_TRACKED_DATA, WorldState, block_state_base_name, is_cutout_mipped_block,
+    pack_vertices, sort_translucent,
 };
 use megu_client_mesh::asset_pipeline::{CompiledAssetBundle, ResourcePackLayer};
 use megu_client_mesh::atlas::{AtlasMip, PackedAtlas, SpriteAnimation, SpritePlacement};
@@ -131,8 +132,9 @@ use crate::crack_overlay_pass::{
 };
 use crate::mesh_pool::{BakedSectionMeshResult, MeshJob, MeshJobPool, MeshResult, SectionMeshLane};
 use crate::renderer::{
-    ExternalSectionMesh, FirstPersonUseKind, FirstPersonViewmodel, GameplayScreenOverlay,
-    GpuRenderer, external_packed_digest, translucent_order_digest,
+    ExternalSectionMesh, FACE_CUTOUT_MIPPED, FACE_TINT_GRASS_TOP, FirstPersonUseKind,
+    FirstPersonViewmodel, GameplayScreenOverlay, GpuRenderer, external_packed_digest,
+    translucent_order_digest,
 };
 use crate::Camera;
 
@@ -2138,7 +2140,7 @@ fn state_sprite_assignments(
     mod_registry: Option<&ClientModRegistry>,
     meta: &CompiledAssetMeta,
     renderer: &GpuRenderer,
-) -> Vec<(u32, FaceSprites, bool)> {
+) -> Vec<(u32, FaceSprites, u8)> {
     let mut per_state_name: HashMap<&str, Option<FaceSprites>> = HashMap::new();
     let mut uses_properties = HashMap::new();
     let named_states = world.blocks.state_names().len();
@@ -2162,6 +2164,15 @@ fn state_sprite_assignments(
         .filter_map(|(state, name)| {
             let base = block_state_base_name(name);
             let grass = matches!(base, "grass_block" | "minecraft:grass_block");
+            // Vanilla keys the cutout alpha threshold off the block class, not
+            // the sprite: only `LeavesBlock` renders with `cutoutMipped`.
+            let mut flags = 0;
+            if grass {
+                flags |= FACE_TINT_GRASS_TOP;
+            }
+            if is_cutout_mipped_block(base) {
+                flags |= FACE_CUTOUT_MIPPED;
+            }
             // Properties unused by the model (such as leaf distance) share
             // the baked result. Blocks with state-dependent models retain theirs.
             let uses_properties = *uses_properties.entry(base).or_insert_with(|| {
@@ -2177,7 +2188,7 @@ fn state_sprite_assignments(
                 })
             });
             if grass || faces.is_some() {
-                Some((state, faces.clone().unwrap_or_default(), grass))
+                Some((state, faces.clone().unwrap_or_default(), flags))
             } else {
                 None
             }
@@ -8495,8 +8506,8 @@ impl LiveSession {
                     );
                     let refs: Vec<_> = assignments
                         .iter()
-                        .map(|(id, sprites, grass)| {
-                            (*id, sprites.each_ref().map(Option::as_deref), *grass)
+                        .map(|(id, sprites, flags)| {
+                            (*id, sprites.each_ref().map(Option::as_deref), *flags)
                         })
                         .collect();
                     if let Err(err) = renderer.set_block_state_face_sprites(&refs) {

@@ -1610,6 +1610,29 @@ pub fn block_state_base_name(name: &str) -> &str {
     name.split_once('[').map_or(name, |(base, _)| base)
 }
 
+/// Vanilla `ItemBlockRenderTypes.getChunkRenderType` resolves a chunk block to
+/// `RenderType.cutoutMipped()` **only** for a `LeavesBlock` subclass; every
+/// other cutout block falls through `TYPE_BY_BLOCK` to `RenderType.cutout()`
+/// (or to `solid`). The two render types differ in exactly one place, the
+/// fragment alpha test: `rendertype_cutout.fsh` discards `alpha < 0.1` while
+/// `rendertype_cutout_mipped.fsh` discards `alpha < 0.5`, so a mip-diluted leaf
+/// texel between the two thresholds is erased by vanilla and kept by the plain
+/// cutout rule.
+///
+/// Bytecode of the reference jar (`geu.a(BlockState)`): `block instanceof dki`
+/// (`LeavesBlock`) -> `gfh.d()` (`cutout_mipped`) unless the static-only flag
+/// is set; and no `TYPE_BY_BLOCK` entry maps a block to `gfh.d()`, so the
+/// family really is leaves alone.
+///
+/// Matching on the block id mirrors the other name-keyed classifications in
+/// this module: vanilla's leaves are `*_leaves`, and a modded `LeavesBlock`
+/// subclass follows the same naming convention.
+pub fn is_cutout_mipped_block(name: &str) -> bool {
+    let path = block_state_base_name(name);
+    let path = path.rsplit_once(':').map_or(path, |(_, path)| path);
+    path == "leaves" || path.ends_with("_leaves")
+}
+
 fn canonical_state_name(block_name: &str) -> String {
     if block_name.contains(':') {
         block_name.to_owned()
@@ -6508,6 +6531,39 @@ pub fn evaluate_entity_easter_egg(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit TF-1: vanilla resolves `cutoutMipped` from `LeavesBlock` alone
+    /// (`geu.a(BlockState)`), so only `*_leaves` blocks take the 0.5 alpha
+    /// test. Plants, crops, glass panes and torches keep `cutout`'s 0.1 —
+    /// a blanket "every cutout is 0.5" change would erase their soft edges.
+    #[test]
+    fn cutout_mipped_is_the_leaves_family_only() {
+        for leaves in [
+            "minecraft:oak_leaves",
+            "minecraft:birch_leaves",
+            "minecraft:azalea_leaves",
+            "minecraft:flowering_azalea_leaves",
+            "minecraft:oak_leaves[distance=7,persistent=false,waterlogged=false]",
+            "biomesoplenty:maple_leaves",
+        ] {
+            assert!(is_cutout_mipped_block(leaves), "{leaves} is a LeavesBlock");
+        }
+        for cutout in [
+            "minecraft:grass_block",
+            "minecraft:short_grass",
+            "minecraft:wheat[age=7]",
+            "minecraft:torch",
+            "minecraft:glass_pane",
+            "minecraft:oak_door",
+            "minecraft:vine",
+            "minecraft:mangrove_roots",
+        ] {
+            assert!(
+                !is_cutout_mipped_block(cutout),
+                "{cutout} renders with vanilla cutout, not cutoutMipped"
+            );
+        }
+    }
 
     /// Vanilla `BlockStateBase.calculateSolid` thresholds: `ySize >= 0.7291`
     /// or `maxY >= 1.0`. A chest, stair, fence or farmland column is solid
