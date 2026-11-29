@@ -120,11 +120,12 @@ SITES = {
         'low-to-high', 'last-wins', 'high',
         'test helper that models the datapack tag-file overlay in pack order.'),
     ('src/block_registry.rs', 'dp_tag_files'): (
-        'low-to-high', 'first-wins', 'high',
-        'KNOWN DEFECT (reported): iterates std::fs::read_dir("datapacks"), '
-        'whose order is the filesystem\'s, and keeps the first file per tag '
-        'id. Two packs defining one tag id resolve by directory order instead '
-        'of pack order; fixing it needs the server pack order threaded in.'),
+        'low-to-high', 'last-wins', 'high',
+        'walks `Gen::packs()`, so the layers arrive low-to-high '
+        '(`datapacks/vanilla` first, then the rest by name) and `insert` '
+        'keeps the last write: the highest-priority pack supplies a tag id '
+        'two packs define. The caller owns the member-level merge, including '
+        '`required` resolution.'),
     ('src/play_protocol.rs', 'merge_registry_overlays'): (
         'low-to-high', 'last-wins', 'not-a-merge',
         'splices whole registry payloads into the config packet list; the '
@@ -182,12 +183,10 @@ EXTRAS = {
 
 # Declared sites that resolve to the lowest layer today. Each entry names the
 # reason and what would fix it, and every one is printed as a WARNING so the
-# debt cannot rot silently.
-KNOWN_LOWEST_WINS = {
-    ('src/block_registry.rs', 'dp_tag_files'):
-        'directory order instead of pack order; needs the server pack order '
-        'threaded into dp_tag_files',
-}
+# debt cannot rot silently. Empty: `dp_tag_files` was the last entry and now
+# walks the packs in precedence order. A new entry documents a reviewed defect
+# with its fix; it must never be how a fresh lowest-wins finding is silenced.
+KNOWN_LOWEST_WINS = {}
 
 
 def rust_files(root):

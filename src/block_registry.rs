@@ -1347,25 +1347,104 @@ impl BReg {
             eprintln!("[breg] synthesized block-state facts from blocks_1211.json (zero-Java runtime mode)");
         }
         // block tags: eagerly expand nested #tag refs
-        let mut raw: HashMap<String, Vec<String>> = HashMap::new();
+        //
+        // `required` defaults to true and a missing required member fails the
+        // whole tag, as vanilla's `TagLoader` refuses to publish a tag it could
+        // not resolve; only `{"id": ..., "required": false}` may name an absent
+        // target. A `#ref` resolves against the tags that stand, so a failed tag
+        // also fails every tag that requires it. Capturing the flag is what makes
+        // that possible: the old single-pass parse dropped an unresolvable member
+        // silently, shrinking the tag.
+        let mut docs: HashMap<String, Vec<(String, bool)>> = HashMap::new();
         for (name, bytes) in dp_tag_files("block") {
             if let Some(j) = jparse(&bytes) {
                 if let Some(vals) = jarr(&j, "values") {
                     let mut members = Vec::new();
                     for v in vals {
-                        match v {
-                            J::Str(s) => members.push(ns_name(s)),
-                            J::Obj(_) => {
-                                if let Some(id) = jstr(v, "id") {
-                                    members.push(ns_name(&id));
-                                }
-                            }
-                            _ => {}
-                        }
+                        let (id, required) = match v {
+                            J::Str(s) => (s.clone(), true),
+                            J::Obj(_) => match jstr(v, "id") {
+                                Some(id) => (id, jstr(v, "required").as_deref() != Some("false")),
+                                None => continue,
+                            },
+                            _ => continue,
+                        };
+                        // `#reference` normalizes like an id, so a bare `#ores`
+                        // is `#minecraft:ores` and still reads as a tag ref.
+                        let member = match id.strip_prefix('#') {
+                            Some(reference) => format!("#{}", ns_name(reference.trim())),
+                            None => ns_name(id.trim()),
+                        };
+                        members.push((member, required));
                     }
-                    raw.insert(name, members);
+                    docs.insert(name, members);
                 }
             }
+        }
+        // Resolve to a fixpoint: a tag stands once every required member is a
+        // block id the palette has or a `#ref` to a tag that stands. A `#ref`
+        // edge only fails upwards, so one pass per newly standing tag suffices.
+        let mut stands: HashSet<String> = HashSet::new();
+        loop {
+            let mut grown = false;
+            for (tag, members) in &docs {
+                if stands.contains(tag) {
+                    continue;
+                }
+                let resolves = members.iter().all(|entry: &(String, bool)| {
+                    let member = &entry.0;
+                    !entry.1
+                        || match member.strip_prefix('#') {
+                            Some(reference) => stands.contains(reference),
+                            None => reg.idx.contains_key(member),
+                        }
+                });
+                if resolves && stands.insert(tag.clone()) {
+                    grown = true;
+                }
+            }
+            if !grown {
+                break;
+            }
+        }
+        let mut raw: HashMap<String, Vec<String>> = HashMap::new();
+        for (tag, members) in &docs {
+            if !stands.contains(tag) {
+                continue;
+            }
+            let mut kept = Vec::with_capacity(members.len());
+            for (member, required) in members {
+                let resolves = match member.strip_prefix('#') {
+                    Some(reference) => stands.contains(reference),
+                    None => reg.idx.contains_key(member),
+                };
+                if *required || resolves {
+                    kept.push(member.clone());
+                }
+            }
+            raw.insert(tag.clone(), kept);
+        }
+        // A failed tag is reported with the member that sank it, in name order so
+        // two boots log the same list, instead of being served half-empty.
+        let mut failed: Vec<&String> = docs.keys().filter(|tag| !stands.contains(*tag)).collect();
+        failed.sort();
+        for tag in failed {
+            let missing = docs[tag]
+                .iter()
+                .find(|entry: &&(String, bool)| {
+                    let member = &entry.0;
+                    entry.1
+                        && match member.strip_prefix('#') {
+                            Some(reference) => !stands.contains(reference),
+                            None => !reg.idx.contains_key(member),
+                        }
+                })
+                .map(|entry| entry.0.as_str())
+                .unwrap_or("<unknown>");
+            eprintln!(
+                "[breg] block tag {tag} failed to load and is not published: \
+                 required member {missing} is missing"
+            );
         }
         fn expand(
             name: &str,
@@ -2963,32 +3042,38 @@ fn mod_block_tag_names(path: &str, shape: ModShape) -> Vec<&'static str> {
     tags
 }
 
+/// Every `datapacks/<pack>/data/<ns>/tags/<sub>/**.json` as `ns:path` -> bytes.
+///
+/// The packs are walked in precedence order — `datapacks/vanilla` first, because
+/// it is the lowest-priority layer, then the rest by name — and `insert` keeps
+/// the last write, so the highest-priority pack supplies a tag id that two packs
+/// define. Walking `read_dir("datapacks")` left that to the filesystem, so a pack
+/// that redefined a tag applied or vanished with the directory's on-disk order.
+/// The explicit `/datapack enable` order is a runtime overlay this disk-only
+/// reader cannot see, exactly like every other `datapacks/` scan at boot.
 fn dp_tag_files(sub: &str) -> HashMap<String, Vec<u8>> {
     let mut m = HashMap::new();
-    let base = std::path::Path::new("datapacks");
-    if let Ok(packs) = std::fs::read_dir(base) {
-        for p in packs.flatten() {
-            let root = p.path().join("data");
-            if let Ok(nss) = std::fs::read_dir(&root) {
-                for ns in nss.flatten() {
-                    let dir = ns.path().join(format!("tags/{}", sub));
-                    let mut stack = vec![dir.clone()];
-                    while let Some(d) = stack.pop() {
-                        if let Ok(rd) = std::fs::read_dir(&d) {
-                            for e in rd.flatten() {
-                                let p = e.path();
-                                if p.is_dir() {
-                                    stack.push(p);
-                                } else if p.extension().map(|x| x == "json").unwrap_or(false) {
-                                    if let Ok(rel) = p.strip_prefix(&dir) {
-                                        let key = format!(
-                                            "{}:{}",
-                                            ns.file_name().to_string_lossy(),
-                                            rel.with_extension("").to_string_lossy()
-                                        );
-                                        if let Ok(b) = std::fs::read(&p) {
-                                            m.entry(key).or_insert(b);
-                                        }
+    for pack in crate::worldgen::Gen::packs() {
+        let root = pack.join("data");
+        if let Ok(nss) = std::fs::read_dir(&root) {
+            for ns in nss.flatten() {
+                let dir = ns.path().join(format!("tags/{}", sub));
+                let mut stack = vec![dir.clone()];
+                while let Some(d) = stack.pop() {
+                    if let Ok(rd) = std::fs::read_dir(&d) {
+                        for e in rd.flatten() {
+                            let p = e.path();
+                            if p.is_dir() {
+                                stack.push(p);
+                            } else if p.extension().map(|x| x == "json").unwrap_or(false) {
+                                if let Ok(rel) = p.strip_prefix(&dir) {
+                                    let key = format!(
+                                        "{}:{}",
+                                        ns.file_name().to_string_lossy(),
+                                        rel.with_extension("").to_string_lossy()
+                                    );
+                                    if let Ok(b) = std::fs::read(&p) {
+                                        m.insert(key, b);
                                     }
                                 }
                             }

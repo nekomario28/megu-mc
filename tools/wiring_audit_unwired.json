@@ -81,6 +81,46 @@
       "module": "client-gpu/src/planar_quad_pulling.rs",
       "reason": "Planar quad pulling is newly staged renderer infrastructure awaiting integration behind the production terrain pipeline",
       "date": "2026-11-27"
+    },
+    {
+      "module": "core/src/color.rs",
+      "reason": "Canonical HSV/sRGB/ARGB helpers landed by the structural-deduplication wave; client-gpu and client-port still carry their own copies, so retiring them is the pending consumer step",
+      "date": "2026-11-29"
+    },
+    {
+      "module": "core/src/geom.rs",
+      "reason": "Canonical frustum plane helpers landed by the structural-deduplication wave; client-gpu still culls with its own plane math and its renderer comments name this module as the intended replacement",
+      "date": "2026-11-29"
+    },
+    {
+      "module": "core/src/dim_pos.rs",
+      "reason": "DimBlockCoord is staged for keyed positions that must carry their dimension; the server still pairs coords::BlockPos with a separately passed DimIndex",
+      "date": "2026-11-29"
+    },
+    {
+      "module": "core/src/wire_holder.rs",
+      "reason": "1.21.1 ByteBufCodecs.holder tags are implemented and unit-tested, but no codec emits or reads a holder reference yet; the registry wire still sends plain ids",
+      "date": "2026-11-29"
+    },
+    {
+      "module": "core/src/vanilla_physics.rs",
+      "reason": "Bytecode-verified gravity, friction, jump and fall-damage constants are staged for the shared server tick and client prediction; the live entity tick still derives movement from its own tables",
+      "date": "2026-11-29"
+    },
+    {
+      "module": "core/src/nbt_sidecar.rs",
+      "reason": "Unknown-NBT preservation and the bounded unresolved ledger are staged load/save infrastructure; no NBT reader or writer round-trips unknown keys through them yet",
+      "date": "2026-11-29"
+    },
+    {
+      "module": "core/src/sim_graph.rs",
+      "reason": "Deterministic sleeping transport graph is exercised by core/tests/sim_graph_tests.rs only; no factory or transport runtime consumes it",
+      "date": "2026-11-29"
+    },
+    {
+      "module": "mod-offload/src/entity_spatial.rs",
+      "reason": "SoA entity pool, spatial collision solve and item/orb merge kernels are exercised by mod-offload/tests/stealth_trap_parity.rs only; the server still runs its own src/entity_spatial.rs implementation",
+      "date": "2026-11-29"
     }
   ]
 }

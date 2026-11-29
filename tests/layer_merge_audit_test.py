@@ -84,8 +84,11 @@ class LayerMergeAudit(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.saved_sites = dict(audit_module.SITES)
+        self.saved_defects = dict(audit_module.KNOWN_LOWEST_WINS)
 
     def tearDown(self):
+        audit_module.KNOWN_LOWEST_WINS.clear()
+        audit_module.KNOWN_LOWEST_WINS.update(self.saved_defects)
         audit_module.SITES.clear()
         audit_module.SITES.update(self.saved_sites)
 
@@ -155,10 +158,16 @@ class LayerMergeAudit(unittest.TestCase):
         self.assertIn("layer_merge_lowest_wins", rules)
 
     def test_a_declared_known_defect_is_a_warning_not_a_finding(self):
+        # The live tree has no declared defect left, so this test plants its own:
+        # a lowest-wins site plus the `KNOWN_LOWEST_WINS` entry that documents it.
         self.write("src/block_registry.rs", LOW_TO_HIGH.replace(
             "fn build", "fn dp_tag_files").replace(
             "blockstates.insert(normalize_asset_id(id), def);",
             "blockstates.entry(normalize_asset_id(id)).or_insert(def);"))
+        audit_module.SITES[("src/block_registry.rs", "dp_tag_files")] = (
+            "low-to-high", "first-wins", "high", "planted known defect")
+        audit_module.KNOWN_LOWEST_WINS[("src/block_registry.rs", "dp_tag_files")] = (
+            "planted known defect; the fixture is the fix this entry waits for")
         rules, _ = self.rules()
         self.assertNotIn("layer_merge_lowest_wins", rules)
         _code, report, _ = self.run_audit()
@@ -186,13 +195,13 @@ class LayerMergeAudit(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("no Rust sources", err.getvalue())
 
-    def test_live_repository_passes_and_reports_the_known_defect(self):
+    def test_live_repository_passes_without_findings_or_warnings(self):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = audit_module.main([])
         self.assertEqual(code, 0, out.getvalue() + err.getvalue())
         self.assertIn("PASS", out.getvalue())
-        self.assertIn("WARNING known lowest-wins merge", out.getvalue())
+        self.assertNotIn("WARNING", out.getvalue())
 
 
 if __name__ == "__main__":
