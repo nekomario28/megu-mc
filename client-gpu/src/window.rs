@@ -4201,7 +4201,8 @@ impl GpuApp {
 
     /// Advance the credits overlay; when the scroll passes the end this
     /// closes through the same server acknowledgement path as Escape.
-    /// Returns `true` while the overlay remains open afterwards.
+    /// `height` is the GUI-unit viewport height the painter lays the lines
+    /// out in. Returns `true` while the overlay remains open afterwards.
     pub fn tick_end_credits_screen(&mut self, dt: f32, height: u32, fast_forward: bool) -> bool {
         if let Some(credits) = self.credits_screen.as_mut() {
             credits.tick(dt, fast_forward);
@@ -7979,24 +7980,20 @@ impl GpuApp {
             .active
             .as_ref()
             .map_or((0, 0), |a| (a.size.width, a.size.height));
-        let (px, py) = ((w as i32 - 194) / 2, (h as i32 - 166) / 2);
-        use megu_ui::creative_screen::{CreativeClick, CreativeTab};
-        let target = if (py + 6..py + 21).contains(&y) && (px + 8..px + 188).contains(&x) {
-            let tab = ((x - (px + 8)) / 18).clamp(0, 9) as usize;
-            Some(CreativeClick::Tab(CreativeTab::ALL[tab]))
-        } else if (py + 24..py + 119).contains(&y) && (px + 8..px + 179).contains(&x) {
-            let col = ((x - (px + 8)) / 19).clamp(0, 8) as usize;
-            let row = ((y - (py + 24)) / 19).clamp(0, 4) as usize;
-            Some(CreativeClick::Item(row * 9 + col))
-        } else if (py + 132..py + 150).contains(&y) && (px + 8..px + 179).contains(&x) {
-            Some(CreativeClick::Hotbar(
-                ((x - (px + 8)) / 19).clamp(0, 8) as u8
-            ))
-        } else if (py + 132..py + 150).contains(&y) && (px + 179..px + 192).contains(&x) {
-            Some(CreativeClick::Trash)
-        } else {
-            None
+        // The tab/slot the click lands on is the rectangle the creative
+        // painter drew: both resolve through `GuiSpace` and the screen's own
+        // rect accessors. The pre-fix hit test re-derived a second 194x166
+        // panel at raw framebuffer scale and disagreed with the painter at
+        // every gui scale but one.
+        let Some(space) = GuiSpace::from_physical(w as f32, h as f32, self.ui.effective_scale(h))
+        else {
+            return false;
         };
+        use megu_ui::creative_screen::CreativeClick;
+        let target = self
+            .creative_inventory
+            .as_ref()
+            .and_then(|state| state.hit_test_device(space, x, y));
         let Some(state) = self.creative_inventory.as_mut() else {
             return false;
         };
@@ -10334,11 +10331,19 @@ impl GpuApp {
         let seamless_portal_frames = self.poll_live_frame(dt, gameplay_modal_open);
         self.update_spectator_view(dt);
         self.activate_pending_credits();
-        self.tick_end_credits_screen(
-            dt,
-            self.active.as_ref().map_or(600, |a| a.size.height),
-            self.keys.up,
-        );
+        // The credits painter lays its lines out in GUI units, so the
+        // end-of-scroll test takes the same gui-scaled height; the framebuffer
+        // height would end the scroll `guiScale` lines too late.
+        let credits_height = self
+            .active
+            .as_ref()
+            .and_then(|surface| {
+                let (w, h) = (surface.size.width, surface.size.height);
+                GuiSpace::from_physical(w as f32, h as f32, self.ui.effective_scale(h))
+                    .map(|space| space.logical_size().1)
+            })
+            .unwrap_or(600);
+        self.tick_end_credits_screen(dt, credits_height, self.keys.up);
         if self.credits_screen.is_none() {
             self.service_end_credits_ack();
         }
@@ -11193,22 +11198,32 @@ impl GpuApp {
     fn build_gameplay_overlay(&mut self, viewport: [u32; 2]) {
         let [w, h] = viewport;
         self.ui_overlay_list.clear();
-        self.build_container_overlay(viewport);
+        // Every gameplay overlay below authors in vanilla's GUI units and is
+        // projected to device pixels through the frame's one `GuiSpace`, the
+        // same value the container panel and the pointer share. Handing a
+        // painter the raw framebuffer is the quarter-size-panel defect.
+        let space = GuiSpace::from_physical(w as f32, h as f32, self.ui.effective_scale(h));
+        self.build_container_overlay(viewport, space);
         if self.live.as_ref().is_some_and(LiveSession::is_sleeping) {
-            megu_ui::gameplay_screens::BedSleepOverlay { visible: true }.render(
-                w,
-                h,
-                &mut self.ui_overlay_list,
-            );
+            let bed = megu_ui::gameplay_screens::BedSleepOverlay { visible: true };
+            if let Some(space) = space {
+                bed.render_device(space, &mut self.ui_overlay_list);
+            }
         }
         if let Some(book) = &self.book_editor {
-            book.render(w, h, &mut self.ui_overlay_list);
+            if let Some(space) = space {
+                book.render_device(space, &mut self.ui_overlay_list);
+            }
         }
         if let Some(creative) = &self.creative_inventory {
-            creative.render(w, h, &mut self.ui_overlay_list);
+            if let Some(space) = space {
+                creative.render_device(space, &mut self.ui_overlay_list);
+            }
         }
         if let Some(credits) = &self.credits_screen {
-            credits.render(w, h, &mut self.ui_overlay_list);
+            if let Some(space) = space {
+                credits.render_device(space, &mut self.ui_overlay_list);
+            }
         }
         if self.shader_options_open {
             let (list, _) = self.ui.shader_packs.render(w, h);
@@ -11224,20 +11239,26 @@ impl GpuApp {
         }
     }
 
-    fn build_container_overlay(&mut self, [w, h]: [u32; 2]) {
+    fn build_container_overlay(&mut self, [w, h]: [u32; 2], space: Option<GuiSpace>) {
         // Server-driven container screen draws above the HUD — the
         // `Overlay` layer in the retained cache. The whole frame goes through
         // `GuiSpace` so the panel is laid out in vanilla's GUI units and only
         // the finished command list is scaled to device pixels.
-        let Some(space) = GuiSpace::from_physical(w as f32, h as f32, self.ui.effective_scale(h))
-        else {
+        let Some(space) = space else {
             return;
         };
         if let Some(screen) = self
             .container_screen
-            .as_ref()
+            .as_mut()
             .filter(|_| !self.container_suspended_for_recipe)
         {
+            // The tooltip anchor and the cooldown wipe are frame inputs from
+            // the same owners the HUD reads: the physical pointer mapped in by
+            // `GuiSpace`, and the live session's cooldown fractions.
+            let (mx, my) = self.mouse_pos;
+            let (lx, ly) = space.to_logical_point(mx, my);
+            screen.set_pointer(lx, ly);
+            screen.set_item_cooldowns(&self.ui.hud.item_cooldowns);
             screen.render_device(
                 space,
                 self.own_inventory_open.then_some(u32::MAX),
@@ -13535,35 +13556,20 @@ impl ApplicationHandler for GpuApp {
                         .active
                         .as_ref()
                         .map_or((0, 0), |a| (a.size.width, a.size.height));
+                    // The editor paints its panel, buttons and hit test from
+                    // the same GUI-unit rectangles, so the pointer is mapped in
+                    // once through `GuiSpace` instead of comparing framebuffer
+                    // pixels against hand-derived bands.
+                    let space =
+                        GuiSpace::from_physical(w as f32, h as f32, self.ui.effective_scale(h));
                     let (x, y) = self.mouse_pos;
-                    let rel_x = x - w as i32 / 2;
-                    let title_entry = self
-                        .book_editor
-                        .as_ref()
-                        .is_some_and(|book| book.title_entry);
-                    if title_entry && y > h as i32 / 2 + 70 && rel_x > 24 {
-                        if let Some(book) = self.book_editor.as_ref() {
-                            let action = book.close();
-                            self.dispatch_book_action(action);
-                        }
-                        self.update_ime();
-                        return;
-                    }
-                    let click = if y > h as i32 / 2 + 70 {
-                        Some(if rel_x < -45 {
-                            megu_ui::gameplay_screens::BookEditorClick::Previous
-                        } else if rel_x < 5 {
-                            megu_ui::gameplay_screens::BookEditorClick::Next
-                        } else if rel_x < 50 {
-                            megu_ui::gameplay_screens::BookEditorClick::Done
-                        } else {
-                            megu_ui::gameplay_screens::BookEditorClick::SignAndClose
-                        })
-                    } else {
-                        None
-                    };
-                    if let (Some(editor), Some(click)) = (self.book_editor.as_mut(), click) {
-                        if let Some(action) = editor.click(click) {
+                    let target = space.and_then(|space| {
+                        self.book_editor
+                            .as_ref()
+                            .and_then(|book| book.hit_test_button_device(space, x, y))
+                    });
+                    if let (Some(editor), Some(target)) = (self.book_editor.as_mut(), target) {
+                        if let Some(action) = editor.click_button(target) {
                             self.dispatch_book_action(action);
                         }
                     }
@@ -13582,8 +13588,12 @@ impl ApplicationHandler for GpuApp {
                         .active
                         .as_ref()
                         .map_or((0, 0), |a| (a.size.width, a.size.height));
+                    // Same `GuiSpace` the bed overlay paints through, so the
+                    // leave-bed control is where it is drawn at every scale.
                     let overlay = megu_ui::gameplay_screens::BedSleepOverlay { visible: true };
-                    if overlay.click(x, y, w, h) {
+                    let leave = GuiSpace::from_physical(w as f32, h as f32, self.ui.effective_scale(h))
+                        .is_some_and(|space| overlay.click_device(space, x, y));
+                    if leave {
                         self.leave_bed();
                     }
                 } else if self.container_screen.is_some() && !self.container_suspended_for_recipe {

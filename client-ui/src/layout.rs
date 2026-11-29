@@ -38,6 +38,7 @@ use crate::state::{
 };
 use crate::subtitle_hud::SubtitleHudState;
 use crate::vanilla_metrics as vm;
+use crate::vanilla_widgets::{item_cooldown_curtain, ITEM_COOLDOWN_TINT};
 
 const HUD_HOTBAR_MIN_WIDTH: u32 = HotbarLayout::TOTAL_WIDTH as u32;
 
@@ -5390,12 +5391,9 @@ fn hud_hotbar(ctx: &mut Ctx, hud: &HudState, hotbar: HotbarLayout) {
             selected.then(|| hotbar.selection_rect(i)),
         );
         if let Some(frac) = item.as_ref().and_then(|n| hud.item_cooldowns.get(n)) {
-            slot_cooldown_wipe(
-                ctx,
-                cell.x + vm::HOTBAR_ITEM_INSET,
-                cell.y + vm::HOTBAR_ITEM_INSET,
-                *frac,
-            );
+            // The hotbar's own 16x16 icon rect, not a re-derived inset.
+            let icon = hotbar.item_rect(i);
+            slot_cooldown_wipe(ctx, icon.x, icon.y, *frac);
         }
     }
 }
@@ -6627,22 +6625,23 @@ fn slot_cell(ctx: &mut Ctx, frame: UiRect, item: Option<&String>, selection: Opt
     }
 }
 
-/// Vanilla item-cooldown curtain: a translucent wipe covering the top
-/// `frac` of the slot's icon area (`frac` = cooldown remaining `0..=1`),
-/// with a darker leading edge so the sweep reads as a progress bar.
+/// Vanilla item-cooldown curtain over a hotbar icon.
+///
+/// `x`/`y` is the 16×16 item box, the same box the container painter wipes
+/// through [`item_cooldown_curtain`]: one geometry owner, so the hotbar and
+/// the inventory cannot sweep in opposite directions (this one used to cover
+/// the *top* `frac`, the inverse of vanilla's bottom-anchored curtain, with
+/// an invented leading edge).
 fn slot_cooldown_wipe(ctx: &mut Ctx, x: i32, y: i32, frac: f32) {
-    let frac = frac.clamp(0.0, 1.0);
-    if frac <= 0.0 {
+    let Some(curtain) = item_cooldown_curtain(lr(x, y, 16, 16), frac) else {
         return;
-    }
-    let cover = ((frac * 20.0).round() as i32).clamp(1, 20);
-    ctx.fill(x + 1, y + 1, 20, cover, UiColor::rgba(215, 215, 215, 110));
+    };
     ctx.fill(
-        x + 1,
-        (y + 1 + cover).min(y + 21),
-        20,
-        1,
-        UiColor::rgba(40, 40, 40, 160),
+        curtain.x,
+        curtain.y,
+        curtain.w as i32,
+        curtain.h as i32,
+        ITEM_COOLDOWN_TINT,
     );
 }
 

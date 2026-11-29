@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //! Small gameplay overlays whose ownership is attached to `UiState` by hosts.
 
+use crate::container_screen::GuiSpace;
 use crate::draw::{first_px, palette, text_width, UiColor, UiDrawList, UiRect};
 use crate::state::{tr, UiLang};
 
@@ -9,13 +10,23 @@ pub struct BedSleepOverlay {
     pub visible: bool,
 }
 impl BedSleepOverlay {
-    /// Returns true when the pointer is over the leave-bed control; all other
-    /// input can be passed through to chat/gameplay by the host.
-    pub fn click(&self, x: i32, y: i32, w: u32, h: u32) -> bool {
-        let bx = w as i32 / 2 - 48;
-        let by = h as i32 / 2 + 12;
-        self.visible && UiRect::new(bx, by, 96, 20).contains(x, y)
+    /// The leave-bed control at this GUI-unit viewport.
+    fn button_rect(w: u32, h: u32) -> UiRect {
+        UiRect::new(w as i32 / 2 - 48, h as i32 / 2 + 12, 96, 20)
     }
+    /// Returns true when the GUI-unit pointer is over the leave-bed control;
+    /// all other input can be passed through to chat/gameplay by the host.
+    pub fn click(&self, x: i32, y: i32, w: u32, h: u32) -> bool {
+        self.visible && Self::button_rect(w, h).contains(x, y)
+    }
+    /// [`Self::click`] with the physical pointer — divided by the same
+    /// [`GuiSpace`] the overlay paints through.
+    pub fn click_device(&self, space: GuiSpace, x: i32, y: i32) -> bool {
+        let (lx, ly) = space.to_logical_point(x, y);
+        let (w, h) = space.logical_size();
+        self.click(lx, ly, w, h)
+    }
+    /// Render into GUI units (`guiScaledWidth`/`guiScaledHeight`).
     pub fn render(&self, w: u32, h: u32, out: &mut UiDrawList) {
         if !self.visible {
             return;
@@ -28,10 +39,18 @@ impl BedSleepOverlay {
             palette::TEXT,
             "Sleeping...",
         );
-        let r = UiRect::new(w as i32 / 2 - 48, h as i32 / 2 + 12, 96, 20);
+        let r = Self::button_rect(w, h);
         out.fill_rect(r, palette::BUTTON);
         out.border_rect(r, palette::BUTTON_BORDER, 1);
         out.text(r.x + 17, r.y + 6, 1, palette::TEXT, "Leave Bed");
+    }
+    /// [`Self::render`] projected to device pixels through the coordinate
+    /// owner — the framebuffer never reaches the GUI-unit layout.
+    pub fn render_device(&self, space: GuiSpace, out: &mut UiDrawList) {
+        let mut gui = UiDrawList::new();
+        let (w, h) = space.logical_size();
+        self.render(w, h, &mut gui);
+        space.project(gui, out);
     }
 }
 
@@ -332,6 +351,27 @@ impl BookEditorState {
             .find(|button| self.button_rect(*button, w, h).contains(x, y))
     }
 
+    /// [`Self::hit_test_button`] with the physical pointer — the book panel is
+    /// GUI units, so the pointer is divided by the same [`GuiSpace`] the
+    /// painter projects through.
+    pub fn hit_test_button_device(
+        &self,
+        space: GuiSpace,
+        x: i32,
+        y: i32,
+    ) -> Option<BookEditorButton> {
+        let (lx, ly) = space.to_logical_point(x, y);
+        let (w, h) = space.logical_size();
+        self.hit_test_button(lx, ly, w, h)
+    }
+
+    /// The centered panel in device pixels, for hosts that dock chrome beside
+    /// it without re-deriving the centering.
+    pub fn panel_rect_device(&self, space: GuiSpace) -> UiRect {
+        let (w, h) = space.logical_size();
+        space.to_device_rect(self.panel_rect(w, h))
+    }
+
     fn draw_button(
         &self,
         out: &mut UiDrawList,
@@ -445,6 +485,15 @@ impl BookEditorState {
         );
         self.draw_button(out, w, h, BookEditorButton::Cancel, tr(lang, "Cancel", "キャンセル"), true);
     }
+
+    /// [`Self::render`] projected to device pixels through the coordinate
+    /// owner — `w`/`h` are GUI units, never the framebuffer.
+    pub fn render_device(&self, space: GuiSpace, out: &mut UiDrawList) {
+        let mut gui = UiDrawList::new();
+        let (w, h) = space.logical_size();
+        self.render(w, h, &mut gui);
+        space.project(gui, out);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -518,5 +567,15 @@ impl EndCreditsState {
             let text_w = text_width(line, 1) as i32;
             out.text(w as i32 / 2 - text_w / 2, y, 1, palette::TEXT, line);
         }
+    }
+
+    /// [`Self::render`] projected to device pixels through the coordinate
+    /// owner — the scroll offset is GUI units, so the line pitch stays vanilla
+    /// at every `guiScale` instead of shrinking by `1/scale`.
+    pub fn render_device(&self, space: GuiSpace, out: &mut UiDrawList) {
+        let mut gui = UiDrawList::new();
+        let (w, h) = space.logical_size();
+        self.render(w, h, &mut gui);
+        space.project(gui, out);
     }
 }

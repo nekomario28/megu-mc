@@ -413,6 +413,9 @@ fn container_tooltip_wraps_cjk_rows_and_clamps_inside_framebuffer() {
         .with_lore((0..30).map(|_| long_lore.to_owned()));
     state.set_slot(0, item);
     state.hover(Some(0));
+    // Vanilla's positioner anchors at the cursor; a pointer near the top edge
+    // keeps the whole budgeted panel inside this 180 px viewport.
+    state.set_pointer(10, 20);
 
     let layout = state.layout(800.0, 180.0);
     let tooltip = layout.tooltip.expect("hovered item emits a tooltip");

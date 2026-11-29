@@ -3,7 +3,7 @@
 //! manifest features: the state models in `state.rs`/`magic_hud.rs` and
 //! their draw-list output through the real `UiState::render` HUD path.
 
-use megu_client_ui::draw::{UiCommand, UiDrawList};
+use megu_client_ui::draw::{UiCommand, UiDrawList, UiRect};
 use megu_client_ui::hud_widgets::ScoreboardEntry;
 use megu_client_ui::layout::{
     layout_looking_at, layout_scoreboard_sidebar, layout_title_overlay,
@@ -12,6 +12,7 @@ use megu_client_ui::magic_hud::LookingAtBlockState;
 use megu_client_ui::state::{
     ScoreboardState, Screen, TitleOverlayState, UiState, SCOREBOARD_SIDEBAR_MAX_ROWS,
 };
+use megu_client_ui::vanilla_widgets::ITEM_COOLDOWN_TINT;
 
 const VIEW: (u32, u32) = (1280, 720);
 
@@ -521,4 +522,64 @@ fn hud_sprite_bindings_are_used_with_atlas_and_fall_back_without_it() {
         "missing atlas must keep procedural fallback rather than invisible sprites"
     );
     assert!(fill_count(&fallback) > 0);
+}
+
+#[test]
+fn hotbar_cooldown_curtain_is_bottom_anchored_on_the_icon_box() {
+    // Vanilla `renderItemDecorations` wipes the *bottom* `16 * fraction` rows
+    // of the 16x16 icon box with `0x7FFFFFFF`. The HUD used to cover the top
+    // `fraction` of a 20px box with an invented leading edge.
+    let mut ui = hud_ui();
+    ui.ui_scale = 1;
+    ui.hud.hotbar[0] = Some("minecraft:ender_pearl".to_owned());
+    ui.hud
+        .item_cooldowns
+        .insert("minecraft:ender_pearl".to_owned(), 0.5);
+    let (list, _) = megu_client_ui::layout::layout_screen(&ui, VIEW.0, VIEW.1);
+
+    let icon = megu_client_ui::layout::HotbarLayout::new(VIEW.0 as i32, VIEW.1 as i32).item_rect(0);
+    let expected = UiRect::new(icon.x, icon.y + 8, 16, 8);
+    assert!(
+        list.commands.iter().any(|cmd| matches!(
+            cmd,
+            UiCommand::FillRect { rect, color }
+                if *rect == expected && *color == ITEM_COOLDOWN_TINT
+        )),
+        "missing the vanilla cooldown curtain at {expected:?}"
+    );
+    // Half the icon box is covered, anchored on its bottom edge.
+    assert_eq!(expected.bottom(), icon.bottom());
+}
+
+#[test]
+fn hotbar_cooldown_curtain_tracks_the_remaining_fraction() {
+    let icon = megu_client_ui::layout::HotbarLayout::new(VIEW.0 as i32, VIEW.1 as i32).item_rect(0);
+    let curtains: Vec<UiRect> = [1.0f32, 0.5, 0.25, 0.0]
+        .into_iter()
+        .filter_map(|fraction| {
+            let mut ui = hud_ui();
+            ui.ui_scale = 1;
+            ui.hud.hotbar[0] = Some("minecraft:ender_pearl".to_owned());
+            ui.hud
+                .item_cooldowns
+                .insert("minecraft:ender_pearl".to_owned(), fraction);
+            let (list, _) = megu_client_ui::layout::layout_screen(&ui, VIEW.0, VIEW.1);
+            list.commands.iter().find_map(|cmd| match cmd {
+                UiCommand::FillRect { rect, color } if *color == ITEM_COOLDOWN_TINT => {
+                    Some(*rect)
+                }
+                _ => None,
+            })
+        })
+        .collect();
+    // 1.0 covers the whole box, 0.5 and 0.25 shrink upward from the bottom, and
+    // a finished cooldown paints nothing at all.
+    assert_eq!(
+        curtains,
+        vec![
+            icon,
+            UiRect::new(icon.x, icon.y + 8, 16, 8),
+            UiRect::new(icon.x, icon.y + 12, 16, 4),
+        ]
+    );
 }

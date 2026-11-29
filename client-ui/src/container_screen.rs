@@ -5,7 +5,8 @@
 //! (`0..=24`) and one [`ContainerScreenState`] implements the deterministic
 //! click-window model used by the Vanilla client. Rendering is a pure
 //! [`UiDrawList`] producer: centered panel, slots, items, progress bars,
-//! cursor, buttons, and a viewport-clamped tooltip.
+//! cursor, buttons, and a cursor-anchored tooltip positioned by Vanilla's
+//! `DefaultTooltipPositioner`.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,7 +16,10 @@ use std::time::{Duration, Instant};
 use crate::conflict_widget::ConflictWidget;
 use crate::draw::{palette, text_width, GuiSpriteAtlas, GuiSpriteUv, UiColor, UiCommand, UiDrawList, UiRect};
 use crate::state::{tr, UiLang};
-use crate::vanilla_widgets::{draw_vanilla_arrow, draw_vanilla_ghost_item, tooltip_row_budget, wrap_text_px};
+use crate::vanilla_widgets::{
+    default_tooltip_origin, draw_vanilla_arrow, draw_vanilla_ghost_item, item_cooldown_curtain,
+    tooltip_row_budget, wrap_text_px, ITEM_COOLDOWN_TINT,
+};
 
 pub const VANILLA_MENU_COUNT: usize = 25;
 pub const SLOT_SIZE: i32 = 18;
@@ -88,6 +92,12 @@ impl GuiSpace {
     /// GUI-unit viewport height (`fot.n`).
     pub const fn logical_h(self) -> f32 {
         self.logical_h as f32
+    }
+
+    /// GUI-unit viewport as the integer `w`/`h` pair the standalone overlays
+    /// (bed-sleep, book, credits) author against.
+    pub const fn logical_size(self) -> (u32, u32) {
+        (self.logical_w as u32, self.logical_h as u32)
     }
 
     /// Physical pointer position → GUI-unit point (`fot` mouse coordinates).
@@ -172,6 +182,34 @@ impl GuiSpace {
                 text,
                 shadow,
             },
+        }
+    }
+
+    /// Append a finished GUI-unit list to `out` in device pixels — the single
+    /// place a screen that authored in `fot` units becomes physical commands.
+    ///
+    /// Every overlay that owns a screen (`ContainerScreenState`, the creative
+    /// inventory, the book editor, bed-sleep, credits) hands its GUI-unit list
+    /// here, so the projection they paint through is the same one the pointer
+    /// is mapped in by. Scissor clips recorded in GUI units ride along.
+    pub fn project(self, gui: UiDrawList, out: &mut UiDrawList) {
+        // Unclipped frames are the steady state: only pay for the scissor
+        // sidecar when the GUI-unit list actually recorded one.
+        let clips = (!gui.command_clips().is_empty()).then(|| {
+            (0..gui.commands.len())
+                .map(|index| gui.command_clip(index).map(|clip| self.to_device_rect(clip)))
+                .collect::<Vec<_>>()
+        });
+        let mut clipped = false;
+        for (index, command) in gui.commands.into_iter().enumerate() {
+            if let Some(clips) = &clips {
+                out.set_clip(clips[index]);
+                clipped = true;
+            }
+            out.push(self.to_device_command(command));
+        }
+        if clipped {
+            out.set_clip(None);
         }
     }
 }
@@ -1293,6 +1331,13 @@ pub struct ContainerScreenState {
     pub properties: BTreeMap<i16, i16>,
     pub drag_mode: Option<DragState>,
     pub hovered_slot: Option<usize>,
+    /// GUI-unit pointer (`fot` mouse coordinates) the host last observed —
+    /// the anchor `DefaultTooltipPositioner` positions against. `None` until
+    /// the host reports one, in which case no tooltip is claimed.
+    pub pointer: Option<(i32, i32)>,
+    /// Remaining item-cooldown share per namespaced registry id — the same
+    /// authoritative map the HUD hotbar wipes from (`hud.item_cooldowns`).
+    pub item_cooldowns: BTreeMap<String, f32>,
     /// Polymorph-style crafting-conflict switcher. The host refills it
     /// with [`ConflictWidget::set_candidates`] whenever the station's
     /// inputs change; with fewer than two candidates it draws and
@@ -1343,6 +1388,8 @@ impl ContainerScreenState {
             properties: BTreeMap::new(),
             drag_mode: None,
             hovered_slot: None,
+            pointer: None,
+            item_cooldowns: BTreeMap::new(),
             conflict: ConflictWidget::new(),
             rename_text: String::new(),
             rename_focused: false,
@@ -1505,6 +1552,22 @@ impl ContainerScreenState {
 
     pub fn hover(&mut self, slot: Option<usize>) {
         self.hovered_slot = slot.filter(|&s| s < self.slots.len());
+    }
+
+    /// Record the GUI-unit pointer the host painted this frame from. The
+    /// tooltip position is a function of it and nothing else, so a host that
+    /// maps the pointer with [`GuiSpace::to_logical_point`] and calls this
+    /// cannot disagree with the hover test that consumed the same point.
+    pub fn set_pointer(&mut self, x: i32, y: i32) {
+        self.pointer = Some((x, y));
+    }
+
+    /// Adopt the item-cooldown fractions the HUD hotbar wipes from. Same
+    /// source, same keys, so both painters wipe identically.
+    pub fn set_item_cooldowns(&mut self, cooldowns: &BTreeMap<String, f32>) {
+        if self.item_cooldowns != *cooldowns {
+            self.item_cooldowns.clone_from(cooldowns);
+        }
     }
 
     pub fn set_rename_text(&mut self, text: impl Into<String>) -> Option<WorkstationAction> {
@@ -1950,7 +2013,7 @@ impl ContainerScreenState {
                 fraction: self.bar_fraction(b),
             })
             .collect();
-        let tooltip = self.tooltip_rect(viewport_w, viewport_h, &slots);
+        let tooltip = self.tooltip_rect(viewport_w, viewport_h);
         ContainerLayout {
             panel,
             slots,
@@ -2126,53 +2189,28 @@ impl ContainerScreenState {
         (w + 8, h.max(10))
     }
 
-    /// Tooltip rectangle strictly inside the viewport and clear of slots.
-    pub fn tooltip_rect(
-        &self,
-        viewport_w: f32,
-        viewport_h: f32,
-        slots: &[UiSlotRect],
-    ) -> Option<UiRect> {
+    /// Tooltip rectangle at the pointer, positioned by vanilla
+    /// [`default_tooltip_origin`] in GUI units.
+    ///
+    /// The anchor is the cursor, not the hovered slot: `GuiGraphics`
+    /// `renderTooltip` passes the frame's `mouseX`/`mouseY` straight into the
+    /// static positioner, which offsets by `+12/-12` and only corrects the
+    /// right and bottom edges. The retired search — slot-relative candidates
+    /// filtered against the slot grid, then a 16 px scan — never produced
+    /// vanilla's rectangle, and owning the position separately from the
+    /// pointer is what let painting and hit-testing use different spaces.
+    pub fn tooltip_rect(&self, viewport_w: f32, viewport_h: f32) -> Option<UiRect> {
         let item = self.tooltip_item()?;
+        let (mx, my) = self.pointer?;
+        let (vw, vh) = viewport_px(viewport_w, viewport_h)?;
         let (tw, th) = self.tooltip_size(&item, viewport_w, viewport_h);
-        let vw = viewport_w.max(1.0) as i32;
-        let vh = viewport_h.max(1.0) as i32;
-        let tw = tw.min(vw).max(0) as u32;
-        let th = th.min(vh).max(0) as u32;
-        let anchor = self
-            .hovered_slot
-            .and_then(|i| slots.iter().find(|s| s.index == i as i16))
-            .map(|s| s.rect)
-            .unwrap_or_else(|| UiRect::new(vw / 2, vh / 2, 0, 0));
-        let mut candidates = vec![
-            UiRect::new(anchor.right() + 4, anchor.y, tw, th),
-            UiRect::new(anchor.x - tw as i32 - 4, anchor.y, tw, th),
-            UiRect::new(anchor.x, anchor.bottom() + 4, tw, th),
-            UiRect::new(anchor.x, anchor.y - th as i32 - 4, tw, th),
-            UiRect::new(vw - tw as i32 - 4, 4, tw, th),
-            UiRect::new(4, 4, tw, th),
-            UiRect::new(4, vh - th as i32 - 4, tw, th),
-            UiRect::new(vw - tw as i32 - 4, vh - th as i32 - 4, tw, th),
-        ];
-        candidates.retain(|r| r.x >= 0 && r.y >= 0 && r.right() <= vw && r.bottom() <= vh);
-        candidates
-            .into_iter()
-            .find(|r| slots.iter().all(|s| !r.intersects(s.rect)))
-            .or_else(|| {
-                let mut y = 0i32;
-                while y + th as i32 <= vh {
-                    let mut x = 0i32;
-                    while x + tw as i32 <= vw {
-                        let r = UiRect::new(x, y, tw, th);
-                        if slots.iter().all(|s| !r.intersects(s.rect)) {
-                            return Some(r);
-                        }
-                        x += 16;
-                    }
-                    y += 16;
-                }
-                None
-            })
+        let (x, y) = default_tooltip_origin(vw, vh, mx, my, tw, th);
+        Some(UiRect::new(
+            x,
+            y,
+            tw.max(0) as u32,
+            th.max(0) as u32,
+        ))
     }
 
     /// Render into GUI units (`fot.m`/`fot.n`) — the space the panel layout is
@@ -2220,24 +2258,7 @@ impl ContainerScreenState {
             atlas,
             &mut gui,
         );
-        // Unclipped frames are the steady state: only pay for the scissor
-        // sidecar when the GUI-unit list actually recorded one.
-        let clips = (!gui.command_clips().is_empty()).then(|| {
-            (0..gui.commands.len())
-                .map(|index| gui.command_clip(index).map(|clip| space.to_device_rect(clip)))
-                .collect::<Vec<_>>()
-        });
-        let mut clipped = false;
-        for (index, command) in std::mem::take(&mut gui.commands).into_iter().enumerate() {
-            if let Some(clips) = &clips {
-                out.set_clip(clips[index]);
-                clipped = true;
-            }
-            out.push(space.to_device_command(command));
-        }
-        if clipped {
-            out.set_clip(None);
-        }
+        space.project(gui, out);
     }
 
     fn render_panel(
@@ -2420,6 +2441,14 @@ impl ContainerScreenState {
             out.item_icon_str(icon, &item.namespaced_id);
         }
         draw_count_label(out, rect, item.count);
+        // `GuiGraphics.renderItemDecorations` order: count, cooldown
+        // curtain, durability bar — the bar stays on top of the wipe.
+        if let Some(frac) = self.item_cooldowns.get(&item.namespaced_id) {
+            if let Some(curtain) = item_cooldown_curtain(UiRect::new(rect.x, rect.y, 16, 16), *frac)
+            {
+                out.fill_rect(curtain, ITEM_COOLDOWN_TINT);
+            }
+        }
         if item.max_durability > 0 && item.durability >= 0 {
             let frac = (item.durability as f32 / item.max_durability as f32).clamp(0.0, 1.0);
             let bar = UiRect::new(rect.x + 1, rect.bottom() - 4, 16, 3);

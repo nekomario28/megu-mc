@@ -9,6 +9,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::container_screen::GuiSpace;
 use crate::draw::{palette, text_width, UiColor, UiDrawList, UiRect};
 use crate::vanilla_metrics as vm;
 
@@ -502,6 +503,36 @@ impl CreativeInventoryState {
             out.border_rect(r, palette::BUTTON_BORDER_HOVER, 1);
             out.item_icon_str(UiRect::new(r.x + 1, r.y + 1, 16, 16), &item.name);
         }
+    }
+
+    /// [`Self::render`] projected to device pixels through the coordinate
+    /// owner. `w`/`h` are GUI units — the framebuffer never reaches this
+    /// painter.
+    pub fn render_device(&self, space: GuiSpace, out: &mut UiDrawList) {
+        let mut gui = UiDrawList::new();
+        let (w, h) = space.logical_size();
+        self.render(w, h, &mut gui);
+        space.project(gui, out);
+    }
+
+    /// [`Self::hit_test`] with the physical pointer, so the tab/slot a click
+    /// lands on is the rectangle the same painter drew.
+    pub fn hit_test_device(
+        &self,
+        space: GuiSpace,
+        x: i32,
+        y: i32,
+    ) -> Option<CreativeClick> {
+        let (lx, ly) = space.to_logical_point(x, y);
+        let (w, h) = space.logical_size();
+        self.hit_test(lx, ly, w, h)
+    }
+
+    /// The centered panel in device pixels, for hosts that dock chrome beside
+    /// it without re-deriving the centering.
+    pub fn panel_rect_device(&self, space: GuiSpace) -> UiRect {
+        let (w, h) = space.logical_size();
+        space.to_device_rect(self.panel_rect(w, h))
     }
 }
 

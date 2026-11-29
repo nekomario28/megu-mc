@@ -398,16 +398,13 @@ fn tooltip_formats_rarity_enchantments_and_lore_inside_viewport() {
         .with_lore(["Forged in the deep".to_string()]);
     screen.set_slot(10, item);
     screen.hover(Some(10));
+    // Vanilla anchors the tooltip at the cursor and leaves it over the slot
+    // grid; only the right and bottom edges are corrected.
+    screen.set_pointer(40, 40);
     let layout = screen.layout(800.0, 600.0);
     let tip = layout.tooltip.expect("tooltip rect");
-    assert!(tip.x >= 0 && tip.y >= 0 && tip.right() <= 800 && tip.bottom() <= 600);
-    for slot in &layout.slots {
-        assert!(
-            !tip.intersects(slot.rect),
-            "tooltip overlaps slot {}",
-            slot.index
-        );
-    }
+    assert_eq!((tip.x, tip.y), (52, 28));
+    assert!(tip.right() <= 800 && tip.bottom() <= 600);
 
     let mut draw = UiDrawList::new();
     screen.render(800.0, 600.0, &mut draw);
@@ -433,6 +430,9 @@ fn tooltip_rows_carry_vanilla_shadow_and_the_title_stays_flat() {
     let mut screen = state(0);
     screen.set_slot(10, stack(12, 1).with_name("Ruby Sword"));
     screen.hover(Some(10));
+    // The cursor-anchored positioner derives the tooltip from the pointer, so
+    // the host-side contract is `set_pointer` alongside the hover.
+    screen.set_pointer(400, 300);
     let layout = screen.layout(800.0, 600.0);
     let tip = layout.tooltip.expect("tooltip rect");
     let mut draw = UiDrawList::new();
@@ -466,7 +466,7 @@ fn tooltip_rows_carry_vanilla_shadow_and_the_title_stays_flat() {
 }
 
 #[test]
-fn tooltip_clamps_inside_small_viewport_without_slot_overlap() {
+fn tooltip_flips_and_lifts_inside_small_viewport() {
     let mut screen = state(0);
     screen.set_slot(
         10,
@@ -474,12 +474,18 @@ fn tooltip_clamps_inside_small_viewport_without_slot_overlap() {
     );
     screen.set_cursor(Some(stack(14, 2).with_name("Cursor Stack Tooltip")));
     screen.hover(None);
+    // The cursor rest stack is the tooltip owner; the pointer sits in the
+    // bottom-right corner so both vanilla corrections apply.
+    screen.set_pointer(315, 235);
     let layout = screen.layout(320.0, 240.0);
     let tip = layout.tooltip.expect("tooltip rect");
-    assert!(tip.x >= 0 && tip.y >= 0 && tip.right() <= 320 && tip.bottom() <= 240);
-    for slot in &layout.slots {
-        assert!(!tip.intersects(slot.rect));
-    }
+    assert_eq!(
+        tip.x,
+        (315 - 24 - tip.w as i32).max(4),
+        "flip left of the cursor"
+    );
+    assert_eq!(tip.bottom(), 240 - 3, "lift off the bottom edge");
+    assert!(tip.x >= 4 && tip.right() <= 320);
 }
 
 #[test]

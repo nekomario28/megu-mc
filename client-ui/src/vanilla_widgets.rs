@@ -138,6 +138,59 @@ pub fn tooltip_row_budget(height: u32, vertical_padding: u32, row_height: u32) -
     ((inner / row_height).max(u32::from(height > 0))) as usize
 }
 
+/// Vanilla `DefaultTooltipPositioner` (`fqp.a(IIIIII)`, the
+/// `ClientTooltipPositioner` `GuiGraphics.renderTooltip` selects through the
+/// static `fqp.a`): anchor at `(mouseX + 12, mouseY - 12)`, flip to the
+/// cursor's left as `max(mouseX - 24 - width, 4)` when the anchor would cross
+/// the right edge, then lift to `screenHeight - (height + 3)` when it would
+/// cross the bottom edge.
+///
+/// Both clamps are the whole policy: there is no top clamp and no slot
+/// avoidance, so a tooltip near the top of the screen hangs off it and a
+/// tooltip over the slot grid covers slots — exactly as vanilla does.
+pub fn default_tooltip_origin(
+    screen_w: i32,
+    screen_h: i32,
+    mouse_x: i32,
+    mouse_y: i32,
+    width: i32,
+    height: i32,
+) -> (i32, i32) {
+    let mut x = mouse_x + 12;
+    let mut y = mouse_y - 12;
+    if x + width > screen_w {
+        x = (mouse_x - 24 - width).max(4);
+    }
+    if y + height + 3 > screen_h {
+        y = screen_h - (height + 3);
+    }
+    (x, y)
+}
+
+/// Vanilla cooldown-curtain tint: `GuiGraphics.renderItemDecorations` fills
+/// the curtain with `2147483647` = `0x7FFFFFFF`, i.e. opaque white at
+/// alpha `0x7F`.
+pub const ITEM_COOLDOWN_TINT: UiColor = UiColor::rgba(255, 255, 255, 0x7F);
+
+/// The vanilla item-cooldown curtain over a 16×16 item icon, or `None` once
+/// the cooldown is finished.
+///
+/// `fraction` is `ItemCooldowns.getCooldownPercent` — the *remaining*
+/// share, `1.0` at the moment of use. Vanilla anchors it to the bottom of the
+/// icon: `top = y + (int)(16 * (1 - fraction))`, `bottom = top + (int)(16 *
+/// fraction)`, so the curtain shrinks downward-to-upward as the cooldown
+/// runs out. Both truncations are separate, which is why `0.3` covers four
+/// rows and not five.
+pub fn item_cooldown_curtain(icon: UiRect, fraction: f32) -> Option<UiRect> {
+    if fraction.is_nan() || fraction <= 0.0 {
+        return None;
+    }
+    let fraction = fraction.min(1.0);
+    let top = icon.y + (16.0 * (1.0 - fraction)) as i32;
+    let bottom = top + (16.0 * fraction) as i32;
+    (bottom > top).then(|| UiRect::new(icon.x, top, 16, (bottom - top) as u32))
+}
+
 // ---------------------------------------------------------------------------
 // Free-function primitives — the shared kit
 // ---------------------------------------------------------------------------
