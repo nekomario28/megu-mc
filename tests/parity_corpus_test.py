@@ -593,16 +593,17 @@ class PlantedDivergenceTests(unittest.TestCase):
 
     @requires_jar
     def test_a_recorded_loot_gap_that_starts_resolving_is_detected(self):
+        from unittest import mock
+        from parity_corpus import pins
         root = plant_root(self, {
-            "src/chest_loot.rs": planted("src/chest_loot.rs",
-                                         '        "empty" => true,',
-                                         '        "dynamic" => true,\n'
-                                         '        "empty" => true,'),
+            "src/chest_loot.rs": read_source("src/chest_loot.rs"),
             "src/datapack.rs": read_source("src/datapack.rs"),
             "src/play_protocol.rs": read_source("src/play_protocol.rs"),
             "src/commands_core.rs": read_source("src/commands_core.rs"),
         })
-        with CorpusContext(root=root) as context:
+        with mock.patch.object(
+            pins, "UNSUPPORTED_LOOT_ENTRY_TYPES", frozenset({"minecraft:dynamic"})
+        ), CorpusContext(root=root) as context:
             result = run_corpus("loot_recipe", context)
         self.assertIs(result.verdict(), Verdict.DIVERGENCE)
         entries = check_named(result, "loot-entry-types")
