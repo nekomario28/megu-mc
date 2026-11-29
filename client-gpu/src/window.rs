@@ -113,7 +113,9 @@ use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::platform::x11::WindowAttributesExtX11;
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowAttributes, WindowId};
 
-use crate::atmosphere::{BiomeAtmosphereBlender, ChunkFadeTracker, blend_dimension_crossfade};
+use crate::atmosphere::{
+    BiomeAtmosphereBlender, CameraFluid, ChunkFadeTracker, blend_dimension_crossfade,
+};
 use crate::clipboard::{ClipboardOutcome, SystemClipboard};
 use crate::entity_appearance::{
     EntityAppearanceQuery, EntityEquipmentSlots, EquipmentItem, EntityOverlayKind,
@@ -799,6 +801,15 @@ fn vanilla_fluid_fov_modifier(submerged: bool, fov_effect_scale: f32) -> f32 {
     }
     let scale = finite_clamp(fov_effect_scale, DEFAULT_FOV_EFFECT_SCALE, 0.0, 1.0);
     1.0 + (WATER_FOV_MODIFIER - 1.0) * scale
+}
+
+/// The two `FogType` values `Camera.getFluidInCamera` reports that
+/// `GameRenderer.getFov` pulls the FOV in for. The bytecode tests
+/// `fluid == epg.a || fluid == epg.b`, and `FogType` declares `a` = `LAVA`,
+/// `b` = `WATER`, `c` = `POWDER_SNOW`, `d` = `NONE`, so a powder-snow camera
+/// keeps its own fog without touching the FOV.
+fn fov_row_submerged(fluid: CameraFluid) -> bool {
+    matches!(fluid, CameraFluid::Water | CameraFluid::Lava)
 }
 
 /// `GameRenderer.getFov`'s death zoom:
@@ -9420,8 +9431,15 @@ impl GpuApp {
         let Some(live) = self.live.as_ref() else {
             return inputs;
         };
-        // `Camera.getFluidInCamera()`: water and lava share the `6/7` row.
-        inputs.submerged = live.player_eye_submerged();
+        // `Camera.getFluidInCamera()`: water and lava share `getFov`'s `6/7`
+        // row, and the camera has to sit under the fluid's surface height for
+        // either. Powder snow has its own camera fog and never reaches the FOV
+        // pipeline. The same predicate feeds the world fog, so the two rows
+        // cannot disagree about where the camera is.
+        let aspect = self.active.as_ref().map_or(16.0 / 9.0, |active| {
+            active.size.width.max(1) as f32 / active.size.height.max(1) as f32
+        });
+        inputs.submerged = fov_row_submerged(live.camera_fluid_kind(&self.camera, aspect));
         if live.is_dead() {
             // A dead player holds no item and cannot fly, so every
             // `getFieldOfViewModifier` row is neutral; the death zoom above
@@ -20440,6 +20458,14 @@ mod viewmodel_wiring_tests {
         assert!((vanilla_fluid_fov_modifier(false, 1.0) - 1.0).abs() < 1e-6);
         assert!((vanilla_fluid_fov_modifier(true, 1.0) - WATER_FOV_MODIFIER).abs() < 1e-6);
         assert!((vanilla_fluid_fov_modifier(true, 0.0) - 1.0).abs() < 1e-6);
+
+        // The row fires for `FogType.WATER` and `FogType.LAVA` only; a
+        // powder-snow camera fogs without touching the FOV, and a dry camera
+        // (or no session) leaves the setting alone.
+        assert!(fov_row_submerged(CameraFluid::Water));
+        assert!(fov_row_submerged(CameraFluid::Lava));
+        assert!(!fov_row_submerged(CameraFluid::PowderSnow));
+        assert!(!fov_row_submerged(CameraFluid::None));
 
         // Death zoom divides by `(1 - 500/(ticks + 500)) * 2 + 1`, i.e. `14/13`
         // at the 20-tick cap.
