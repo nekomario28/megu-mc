@@ -2016,7 +2016,7 @@ fn p5_check_spill_scene(label: &str, solid: impl Fn(i32, i32, i32) -> bool) {
         }
     }
     let mut applied = sky_light_sections_from(0, 0, &floors);
-    sky_spill_apply(DimId::Overworld, 0, 0, floor_of, opacity, &mut applied);
+    sky_spill_apply(DimId::Overworld, 0, 0, floor_of, light_block, &mut applied);
     let composed = sky_light_sections_with_spill(0, 0, &floors, &sparse);
     assert_eq!(applied, composed, "{label}: the packed payloads differ");
 }

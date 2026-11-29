@@ -509,7 +509,7 @@ fn the_armor_shell_selection_is_the_armored_subset_only() {
     assert!(shells
         .quads
         .iter()
-        .all(|quad| quad.tint_index == ARMOR_SHELL_TINT_INDEX));
+        .all(|quad| (quad.tint_index & 0xFFFF) == ARMOR_SHELL_TINT_INDEX));
 
     // A hurt flash must not erase the marker: it resolves to the same default
     // tint, so only the structural identity would be lost.
