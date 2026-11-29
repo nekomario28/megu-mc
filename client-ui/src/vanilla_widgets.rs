@@ -111,38 +111,22 @@ pub struct VanillaScroll {
     pub visible_fraction: f32,
 }
 
-
-/// Wrap text by rendered scale-1 glyph pixel width (CJK-aware), never by
-/// UTF-8 byte length. Whitespace is preserved where possible, but a word or
-/// CJK run longer than the budget is split at a glyph boundary so every
-/// output line is bounded and valid UTF-8.
+/// Wrap text by rendered scale-1 glyph advance — Vanilla's
+/// `StringSplitter`/`LineBreakFinder` semantics, ported in
+/// [`crate::draw::split_lines`]: rows break at the last space and consume it,
+/// only a word wider than the budget is cut, and widths come from the
+/// installed provider advance table (so CJK counts 9 px per glyph, never 8 px
+/// cells or UTF-8 bytes).
+///
+/// The returned list always carries at least one row: an empty text is the
+/// single empty row `ComponentRenderUtils.wrapComponents` substitutes for an
+/// empty line list.
 pub fn wrap_text_px(text: &str, max_width_px: usize) -> Vec<String> {
-    let budget = max_width_px.max(1);
-    let mut out = Vec::new();
-    for source_line in text.split('\n') {
-        if source_line.is_empty() {
-            out.push(String::new());
-            continue;
-        }
-        let mut current = String::new();
-        let mut current_width = 0usize;
-        for ch in source_line.chars() {
-            let ch_width = crate::draw::glyph_advance(ch) as usize;
-            if !current.is_empty() && current_width + ch_width > budget {
-                out.push(std::mem::take(&mut current));
-                current_width = 0;
-            }
-            current.push(ch);
-            current_width += ch_width;
-        }
-        if !current.is_empty() {
-            out.push(current);
-        }
+    let rows = crate::draw::split_lines(text, max_width_px);
+    if rows.is_empty() {
+        return vec![String::new()];
     }
-    if out.is_empty() {
-        out.push(String::new());
-    }
-    out
+    rows.into_iter().map(str::to_owned).collect()
 }
 
 /// Maximum whole tooltip rows fitting inside `height` logical px after

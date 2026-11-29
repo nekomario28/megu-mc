@@ -1446,6 +1446,76 @@ pub fn text_width(text: &str, scale: u32) -> u32 {
     width.max(line)
 }
 
+/// Split `text` into rows exactly the way Vanilla's `StringSplitter` (`fgz`)
+/// and its `LineBreakFinder` (`fgz$b`) do — the production wrap behind chat
+/// rows, tooltip lore and every other px-budgeted label.
+///
+/// Ported from `LineBreakFinder.accept` + `splitLines`, not re-derived:
+///
+/// * the running width is a `float` compared **strictly** (`width >
+///   maxWidth`), so a row may end exactly on the budget;
+/// * the check arms only after a non-zero advance has been accepted
+///   (`this.e |= advance != 0`), and it runs *after* the current glyph is
+///   added, so the first glyph of a row always fits — a zero-width joiner
+///   can never open a row and one over-wide glyph still paints;
+/// * `'\n'` (`case 10`) breaks where it stands; `' '` (`case 32`) is
+///   remembered in `this.g`, so an overflow breaks *at the last space*
+///   instead of inside a word, and the breaking `'\n'`/space is consumed by
+///   `lineEnd = break + 1` — it leads neither row, so no row starts or ends
+///   with the separator;
+/// * `this.g == -1` (a word wider than the budget) falls back to
+///   `breakHere(index)`: the overflowing glyph opens the next row.
+///
+/// `max_width_px` is `Math.max(maxWidth, 1.0f)`. A trailing `'\n'` leaves
+/// one empty row, which is `splitLines`' `tail == null && lastWasNewline`
+/// branch that [`crate::vanilla_widgets::wrap_text_px`] and the chat layout
+/// both rely on; an empty `text` yields no rows at all, and Vanilla's
+/// `ComponentRenderUtils.wrapComponents` substitutes its single empty row at
+/// the call site.
+pub fn split_lines(text: &str, max_width_px: usize) -> Vec<&str> {
+    // `new LineBreakFinder(fgz, (float) maxWidth)` → `Math.max(maxWidth, 1.0f)`.
+    let max_width = (max_width_px as f32).max(1.0);
+    let mut rows = Vec::new();
+    let mut start = 0usize;
+    while start < text.len() {
+        let mut width = 0.0f32;
+        let mut has_width = false;
+        let mut last_space: Option<usize> = None;
+        let mut scan = start;
+        let mut break_at = text.len();
+        for c in text[start..].chars() {
+            let glyph_start = scan;
+            scan += c.len_utf8();
+            if c == '\n' {
+                break_at = glyph_start;
+                break;
+            }
+            if c == ' ' {
+                last_space = Some(glyph_start);
+            }
+            let advance = glyph_advance(c) as f32;
+            width += advance;
+            if has_width && width > max_width {
+                break_at = last_space.unwrap_or(glyph_start);
+                break;
+            }
+            has_width |= advance != 0.0;
+        }
+        rows.push(&text[start..break_at]);
+        start = match text[break_at..].chars().next() {
+            Some(c @ (' ' | '\n')) => break_at + c.len_utf8(),
+            _ => break_at,
+        };
+    }
+    // `splitLines` then flushes its remainder (`tail`): nothing is left after a
+    // trailing break, so a text ending in `'\n'` only leaves the `tail == null
+    // && lastWasNewline` branch, which emits one `FormattedText.EMPTY` row.
+    if text.ends_with('\n') {
+        rows.push("");
+    }
+    rows
+}
+
 /// `(width, height)` in pixels of `text` rendered at `scale` — the pair of
 /// [`text_width`] and [`text_height`] in one call.
 pub fn measure_text_px(text: &str, scale: u32) -> (u32, u32) {

@@ -2489,7 +2489,9 @@ impl ContainerScreenState {
         draw_count_label(out, rect, cursor.count);
     }
 
-    /// Tooltip frame with pixel-clipped, row-budgeted lines.
+    /// Tooltip frame with pixel-clipped, row-budgeted lines. Every row carries
+    /// Vanilla's drop shadow: `ClientTextTooltip.renderText` (`fqm`) calls
+    /// `Font.drawInBatch(component, x, y, -1, true, …)`.
     fn draw_tooltip(&self, rect: UiRect, viewport_w: f32, viewport_h: f32, out: &mut UiDrawList) {
         let Some(item) = self.tooltip_item() else {
             return;
@@ -2501,11 +2503,10 @@ impl ContainerScreenState {
                 break;
             }
             let clipped = clip_text(&text, (rect.w as i32 - 6).max(1));
-            out.text(rect.x + 3, y, 1, color, clipped);
+            out.text_shadowed(rect.x + 3, y, 1, color, clipped);
             y += 10;
         }
     }
-
 }
 
 /// Physical viewport in whole pixels, or `None` when it is degenerate.

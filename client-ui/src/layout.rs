@@ -2427,6 +2427,29 @@ fn write_hud_str(text: &str, limit: usize, out: &mut String) {
     );
 }
 
+/// One wrapped chat row, clipped to `budget_px` logical px.
+///
+/// The word breaks are already decided by [`crate::draw::split_lines`] at the
+/// chat window width; a row that runs into another HUD element (vitals column,
+/// actionbar, subtitle row) is shortened here instead of being re-wrapped, so
+/// moving a subtitle never moves a line break. Control characters other than
+/// the `'\n'` the splitter consumed are flattened: a hostile packet string must
+/// not reach the painter.
+fn hud_row(text: &str, budget_px: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0usize;
+    for c in text.chars() {
+        let c = if c.is_control() { ' ' } else { c };
+        let advance = crate::draw::glyph_advance(c) as usize;
+        if used + advance > budget_px {
+            break;
+        }
+        used += advance;
+        out.push(c);
+    }
+    out
+}
+
 /// Visible chat-input window plus caret x in logical px, measured with
 /// real glyph advances (CJK = 12px, ASCII = 8px at scale 1). The window
 /// scrolls just enough to keep the caret inside the box, then admits as
@@ -4649,6 +4672,8 @@ struct HudStackGeom {
     conflict: Option<(String, UiRect)>,
     /// Drawn chat rows as `(text, y, width)`.
     chat_rows: Vec<(String, i32, i32)>,
+    /// Chat row pitch — `ChatComponent.getLineHeight()`.
+    chat_pitch: i32,
     /// Scroll-lock badge as `(label, y, width)`.
     chat_badge: Option<(String, i32, i32)>,
     chat_top: i32,
@@ -4791,54 +4816,71 @@ impl HudStackGeom {
             conflict = Some((label, lr(bx, by, bw, 14)));
         }
 
-        // Chat scrollback, bottom-left. Lines clip to the viewport, to the
-        // left vitals column, to the actionbar, and to whatever subtitle row
-        // shares their band. While the scroll-lock is engaged the window
-        // shifts `scroll_offset` lines up and the freed bottom slot carries
-        // the "+N new" badge instead of the newest line.
+        // Chat scrollback, bottom-left. Every message is wrapped into rows by
+        // the ported `StringSplitter` at the chat *window* width
+        // (`ChatComponent.getWidth`: 320 px at the shipped setting), the rows
+        // step by `getLineHeight()` (9 px) and the window shows
+        // `getHeight()/getLineHeight()` of them, which is `ChatComponent`'s own
+        // `render` loop bound. Wrapping happens before the per-band clip below,
+        // so a subtitle or the vitals column shortens a row instead of moving
+        // the word break. While the scroll-lock is engaged the window shifts
+        // `scroll_offset` messages up and the freed bottom row carries the
+        // "+N new" badge instead of the newest row.
         let scroll_locked = qol.chat_scroll_lock && state.chat_scroll.scrolled_up;
         let scroll_off = if scroll_locked {
             state.chat_scroll.scroll_offset
         } else {
             0
         };
-        let chat_take = if scroll_locked { 5 } else { 6 };
+        let pitch = vm::chat_line_height(vm::CHAT_LINE_SPACING_DEFAULT).max(1);
+        let visible_rows = vm::chat_visible_rows(
+            vm::chat_window_height(vm::CHAT_HEIGHT_SETTING_DEFAULT),
+            pitch,
+        )
+        .saturating_sub(usize::from(scroll_locked));
+        // The window is 320 px wide by setting; a viewport narrower than that
+        // clips the budget to the same 6 px right margin the rows have always
+        // had, because the GUI cannot paint past `w`.
+        let window_px = vm::chat_window_width(vm::CHAT_WIDTH_SETTING_DEFAULT)
+            .min(w - 14)
+            .max(0) as usize;
         let mut chat_top = i32::MAX;
         let mut chat_right = 0i32;
         let mut chat_rows: Vec<(String, i32, i32)> = Vec::new();
-        for (k, line) in hud
-            .chat_lines
-            .iter()
-            .rev()
-            .skip(scroll_off)
-            .take(chat_take)
-            .enumerate()
-        {
-            let i = k + usize::from(scroll_locked);
-            let y = hy - 12 - i as i32 * 10;
-            let (band_top, band_bot) = (y - 1, y + 9);
-            let mut cells = ((w - 14) / 8).max(0) as usize;
-            if band_top < vitals_bottom && band_bot > vtop_l {
-                cells = cells.min(((vl.start - 10) / 8).max(0) as usize);
-            }
-            if let Some(ab) = &abar {
-                if band_top < abar_band.end && band_bot > abar_band.start {
-                    cells = cells.min(((ab.start - 10) / 8).max(0) as usize);
+        let mut row = 0usize;
+        'messages: for line in hud.chat_lines.iter().rev().skip(scroll_off) {
+            // Newest row of the newest message first: rows stack upward.
+            for wrapped in crate::draw::split_lines(line, window_px).into_iter().rev() {
+                if row >= visible_rows {
+                    break 'messages;
                 }
-            }
-            for (_, sy, sx) in &subtitle_rows {
-                if band_top < *sy + 10 && band_bot > *sy {
-                    cells = cells.min(((*sx - 10) / 8).max(0) as usize);
+                let i = row + usize::from(scroll_locked);
+                let y = hy - 12 - i as i32 * pitch;
+                let (band_top, band_bot) = (y - 1, y + pitch - 1);
+                let mut budget = window_px as i32;
+                if band_top < vitals_bottom && band_bot > vtop_l {
+                    budget = budget.min((vl.start - 10).max(0));
                 }
+                if let Some(ab) = &abar {
+                    if band_top < abar_band.end && band_bot > abar_band.start {
+                        budget = budget.min((ab.start - 10).max(0));
+                    }
+                }
+                for (_, sy, sx) in &subtitle_rows {
+                    if band_top < *sy + 10 && band_bot > *sy {
+                        budget = budget.min((*sx - 10).max(0));
+                    }
+                }
+                row += 1;
+                if budget <= 0 {
+                    continue;
+                }
+                let text = hud_row(wrapped, budget as usize);
+                let tw = text_width(&text, 1) as i32;
+                chat_top = chat_top.min(y - 1);
+                chat_right = chat_right.max(8 + tw);
+                chat_rows.push((text, y, tw));
             }
-            if cells == 0 {
-                continue;
-            }
-            let text = hud_str(line, cells);
-            let tw = text_width(&text, 1) as i32;
-            chat_top = chat_top.min(y - 1);
-            chat_right = chat_right.max(8 + tw);
-            chat_rows.push((text, y, tw));
         }
         // Scroll-lock badge in the freed bottom slot.
         let mut chat_badge = None;
@@ -4874,6 +4916,7 @@ impl HudStackGeom {
             stack_bottom,
             conflict,
             chat_rows,
+            chat_pitch: pitch,
             chat_badge,
             chat_top,
             chat_right,
@@ -5619,7 +5662,13 @@ fn hud_lower_stack(ctx: &mut Ctx, hud: &HudState, stack: &HudStackGeom) {
         ctx.btn(WidgetId::CraftConflictNext, *r, label);
     }
     for (text, y, tw) in &stack.chat_rows {
-        ctx.fill(2, y - 1, tw + 6, 10, UiColor::rgba(0, 0, 0, 110));
+        ctx.fill(
+            2,
+            y - 1,
+            tw + 6,
+            stack.chat_pitch,
+            UiColor::rgba(0, 0, 0, 110),
+        );
         ctx.text(4, *y, 1, pal::TEXT, text);
     }
     if let Some((badge, y, bw)) = &stack.chat_badge {
@@ -6487,7 +6536,7 @@ pub fn hud_occupied_rects_into(state: &UiState, width: u32, height: u32, rects: 
             add(r.x, r.y, r.w as i32, r.h as i32);
         }
         for (_, y, tw) in &stack.chat_rows {
-            add(2, y - 1, tw + 6, 10);
+            add(2, y - 1, tw + 6, stack.chat_pitch);
         }
         // Scroll-lock badge in the freed bottom slot (`hud()` mirror).
         if let Some((_, y, bw)) = &stack.chat_badge {

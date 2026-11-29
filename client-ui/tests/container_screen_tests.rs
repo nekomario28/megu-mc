@@ -425,6 +425,47 @@ fn tooltip_formats_rarity_enchantments_and_lore_inside_viewport() {
 }
 
 #[test]
+fn tooltip_rows_carry_vanilla_shadow_and_the_title_stays_flat() {
+    // `ClientTextTooltip.renderText` (`fqm`) draws every row through
+    // `Font.drawInBatch(component, x, y, -1, true, …)`, so the tooltip owns a
+    // shadow pass; the container title is a `drawString(..., false)` site and
+    // must stay flat (TXT-SHADOW-1).
+    let mut screen = state(0);
+    screen.set_slot(10, stack(12, 1).with_name("Ruby Sword"));
+    screen.hover(Some(10));
+    let layout = screen.layout(800.0, 600.0);
+    let tip = layout.tooltip.expect("tooltip rect");
+    let mut draw = UiDrawList::new();
+    screen.render(800.0, 600.0, &mut draw);
+
+    let mut rows = 0usize;
+    let mut title_seen = false;
+    for cmd in &draw.commands {
+        let UiCommand::Text {
+            x,
+            y,
+            text,
+            shadow,
+            ..
+        } = cmd
+        else {
+            continue;
+        };
+        let in_tooltip = *x >= tip.x && *x < tip.right() && *y >= tip.y && *y < tip.bottom();
+        if in_tooltip {
+            assert!(*shadow, "tooltip row {text:?} lost its shadow pass");
+            rows += 1;
+        }
+        if text == "test menu" {
+            assert!(!shadow, "the container title must stay shadowless");
+            title_seen = true;
+        }
+    }
+    assert!(rows >= 1, "no tooltip rows rendered at all");
+    assert!(title_seen, "container title missing from the draw list");
+}
+
+#[test]
 fn tooltip_clamps_inside_small_viewport_without_slot_overlap() {
     let mut screen = state(0);
     screen.set_slot(

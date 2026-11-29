@@ -356,6 +356,48 @@ pub const CREATIVE_GRID_ROWS: usize = 5;
 /// [`crate::draw::GLYPH_SIZE`] because this renderer's glyphs are 8 px.
 pub const FONT_LINE_HEIGHT: u32 = 9;
 
+// ---------------------------------------------------------------------------
+// Chat window (`ChatComponent`)
+// ---------------------------------------------------------------------------
+
+/// `Options.chatWidth`'s shipped default. Vanilla measures the chat window in
+/// this 0..1 setting, not in screen pixels.
+pub const CHAT_WIDTH_SETTING_DEFAULT: f32 = 1.0;
+/// `Options.chatHeight`'s shipped default.
+pub const CHAT_HEIGHT_SETTING_DEFAULT: f32 = 1.0;
+/// `Options.chatLineSpacing`'s shipped default.
+pub const CHAT_LINE_SPACING_DEFAULT: f32 = 0.0;
+
+/// Chat window width in logical px — Vanilla `ChatComponent.getWidth(double)`,
+/// `Mth.floor(d * 280 + 40)` (`fin.a(D)I`). At the default setting this is the
+/// `320` px `StringSplitter` budget `addMessage`/`wrapComponents` wrap against.
+pub fn chat_window_width(chat_width: f32) -> i32 {
+    (f64::from(chat_width) * 280.0 + 40.0).floor() as i32
+}
+
+/// Chat window height in logical px — `ChatComponent.getHeight(double)`,
+/// `Mth.floor(d * 160 + 20)` (`fin.b(D)I`). At the default setting this is
+/// `180` px, i.e. twenty of the [`chat_line_height`] rows.
+pub fn chat_window_height(chat_height: f32) -> i32 {
+    (f64::from(chat_height) * 160.0 + 20.0).floor() as i32
+}
+
+/// One chat row's pitch — `ChatComponent.getLineHeight()`,
+/// `(int) (9 * (chatLineSpacing + 1))` (`fin.o()I`). Rows step by this, not by
+/// the 8-px glyph cell.
+pub fn chat_line_height(chat_line_spacing: f32) -> i32 {
+    (9.0 * (f64::from(chat_line_spacing) + 1.0)) as i32
+}
+
+/// Visible chat rows — `ChatComponent.j()`, `getHeight() / getLineHeight()`
+/// (`fin.j()I`), the `render` loop's row bound. Twenty rows at the shipped
+/// defaults; a message that wraps past it loses its oldest rows, exactly like
+/// Vanilla's scrollback window.
+pub fn chat_visible_rows(window_height: i32, line_height: i32) -> usize {
+    let line_height = line_height.max(1);
+    (window_height.max(0) / line_height) as usize
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -464,6 +506,32 @@ mod tests {
             }),
             "the cosine lobe must move the alpha between ticks"
         );
+    }
+
+    #[test]
+    fn chat_window_is_the_vanilla_component_geometry() {
+        // `ChatComponent.getWidth`: floor(1.0 * 280 + 40) = 320 px of
+        // `StringSplitter` budget at the shipped setting.
+        assert_eq!(chat_window_width(CHAT_WIDTH_SETTING_DEFAULT), 320);
+        // `getHeight`: floor(1.0 * 160 + 20) = 180 px.
+        assert_eq!(chat_window_height(CHAT_HEIGHT_SETTING_DEFAULT), 180);
+        // `getLineHeight`: 9 * (spacing + 1).
+        assert_eq!(chat_line_height(CHAT_LINE_SPACING_DEFAULT), 9);
+        assert_eq!(chat_line_height(0.5), 13);
+        // `j()`: getHeight() / getLineHeight() = the render loop's row bound.
+        assert_eq!(
+            chat_visible_rows(
+                chat_window_height(CHAT_HEIGHT_SETTING_DEFAULT),
+                chat_line_height(CHAT_LINE_SPACING_DEFAULT)
+            ),
+            20
+        );
+        // The setting is a fraction of the window, not the screen: a half
+        // window is 180 x 100 px, i.e. 11 rows of the same pitch.
+        assert_eq!(chat_window_width(0.5), 180);
+        assert_eq!(chat_window_height(0.5), 100);
+        assert_eq!(chat_visible_rows(100, 9), 11);
+        assert_eq!(chat_visible_rows(0, 9), 0);
     }
 
     #[test]
