@@ -43,6 +43,7 @@ use megu_client_mesh::asset_pipeline::{CompiledAssetBundle, ResourcePackLayer};
 use megu_client_mesh::atlas::{AtlasMip, PackedAtlas, SpriteAnimation, SpritePlacement};
 use megu_client_mesh::ber_instancing::{
     VanillaLevelParticleBurst, VanillaParticleKind, VanillaParticlePayload, VanillaParticleWorld,
+    vanilla_particle_unit,
 };
 use megu_client_mesh::builtin_shadow_wgsl::{BuiltinShadowQuality, enchantment_glint_rgb};
 use megu_client_mesh::dynamic_light_resolver::{
@@ -1772,6 +1773,15 @@ fn level_event_sound(event: i32, _data: i32) -> Option<(&'static str, i32, f32, 
         2008 => ("minecraft:entity.dragon_fireball.explode", 5, 1.0, 1.0),
         _ => return None,
     })
+}
+
+/// Pitch the `explode` packet's sound plays at. Vanilla draws
+/// `(1.0F + (rand.nextFloat() - rand.nextFloat()) * 0.2F) * 0.7F`, so two
+/// identical blasts differ and every pitch lands in `0.56..=0.84`.
+fn explosion_sound_pitch(seed: u64) -> f32 {
+    let up = vanilla_particle_unit(seed);
+    let down = vanilla_particle_unit(seed ^ 0x9e37_79b9_7f4a_7c15);
+    (1.0 + (up - down) * 0.2) * 0.7
 }
 
 /// `block_event` → block-family sound resolved against the *live*
@@ -5511,6 +5521,20 @@ impl LiveSession {
     fn next_tactile_event_tick(&mut self) -> u64 {
         self.tactile_event_tick = self.tactile_event_tick.wrapping_add(1);
         self.tactile_event_tick
+    }
+
+    /// Jitter-stream seed for one packet-spawned particle. The position bits
+    /// keep a replay stable; advancing [`Self::level_particle_sequence`] keeps
+    /// two identical packets apart, like vanilla's shared client
+    /// `RandomSource`.
+    fn next_particle_seed(&mut self, pos: [f64; 3]) -> u64 {
+        self.level_particle_sequence = self.level_particle_sequence.wrapping_add(1);
+        pos[0].to_bits().rotate_left(7)
+            ^ pos[1].to_bits().rotate_left(29)
+            ^ pos[2].to_bits().rotate_left(43)
+            ^ self
+                .level_particle_sequence
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
     }
 
     /// Limit main-thread packet work per frame. No reads, writes or DNS on
@@ -11070,12 +11094,16 @@ impl LiveSession {
                 power,
                 records,
                 knockback,
+                block_interaction,
+                small_particle_id,
+                large_particle_id,
                 sound_name,
                 sound_id,
-                ..
             } => {
                 // Knockback delta applies to the local player's motion
-                // like vanilla's `setDeltaMovement` on the packet.
+                // like vanilla's `setDeltaMovement` on the packet. That plus
+                // the ordinary damage tilt is the whole camera-visible
+                // response: vanilla applies no explosion camera kick.
                 for (v, k) in self.physics_state.vel.iter_mut().zip(knockback.iter()) {
                     *v += f64::from(*k);
                 }
@@ -11102,27 +11130,35 @@ impl LiveSession {
                     self.audio.mixer.refresh_acoustics();
                     self.terrain_dirty = true;
                 }
-                // Camera kick: the landing-dip impulse doubles as a
-                // bounded shake — the micro-physics clamps keep even a
-                // charged-creeper blast inside its `0.14`-block cap.
-                let kick = if power.is_finite() {
-                    power.clamp(0.0, 8.0) * 2.0
-                } else {
-                    0.0
-                };
-                self.tactile_landing_impulse = self.tactile_landing_impulse.max(kick);
-                // Vanilla plays the packet's `explosion_sound` holder on
-                // the BLOCKS source at volume 4.0 with pitch wandering
-                // `0.6..0.8` — the mid stays deterministic here.
+                // `Explosion.finalizeExplosion(true)` spawns the packet's
+                // emitter for the blast centre — the large one only when the
+                // blast is at least 2.0 power *and* can break blocks — always
+                // with the literal `(1.0, 0.0, 0.0)` velocity argument.
                 let center = [x as f32, y as f32, z as f32];
+                let particle_id = if power >= 2.0 && block_interaction != 0 {
+                    large_particle_id
+                } else {
+                    small_particle_id
+                };
+                if let Ok(protocol_id) = u8::try_from(particle_id) {
+                    let seed = self.next_particle_seed([x, y, z]);
+                    self.vanilla_particles.spawn_protocol(
+                        protocol_id,
+                        center,
+                        [1.0, 0.0, 0.0],
+                        seed,
+                        VanillaParticlePayload::None,
+                    );
+                }
+                let pitch = explosion_sound_pitch(self.next_particle_seed([x, y, z]));
                 match (sound_name, sound_id) {
-                    (Some(name), _) => self.emit_effect_sound(&name, 4, 4.0, 0.7, center),
-                    (None, Some(id)) => self.emit_registry_sound(id, 4, 4.0, 0.7, center),
+                    (Some(name), _) => self.emit_effect_sound(&name, 4, 4.0, pitch, center),
+                    (None, Some(id)) => self.emit_registry_sound(id, 4, 4.0, pitch, center),
                     (None, None) => self.emit_effect_sound(
                         "minecraft:entity.generic.explode",
                         4,
                         4.0,
-                        0.7,
+                        pitch,
                         center,
                     ),
                 }
@@ -11599,13 +11635,7 @@ impl LiveSession {
         };
         // One advancing stream per packet: vanilla draws from the shared
         // client `RandomSource`, so two identical packets still differ.
-        self.level_particle_sequence = self.level_particle_sequence.wrapping_add(1);
-        let seed = pos[0].to_bits().rotate_left(7)
-            ^ pos[1].to_bits().rotate_left(29)
-            ^ pos[2].to_bits().rotate_left(43)
-            ^ self
-                .level_particle_sequence
-                .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let seed = self.next_particle_seed(pos);
         self.vanilla_particles
             .spawn_level_particle(VanillaLevelParticleBurst {
                 protocol_id,
@@ -18576,11 +18606,13 @@ mod tests {
 
     /// `explode`: knockback lands on the local player's velocity, every
     /// destruction record marks its section dirty through the same path
-    /// `block_update` uses, the camera gets a bounded kick, and the
-    /// world counts the removals.
+    /// `block_update` uses, the world counts the removals, and the packet's
+    /// large emitter particle spawns at the blast centre. Vanilla applies no
+    /// camera kick, so the landing-dip channel stays untouched.
     #[test]
-    fn explosion_knockback_dirty_marks_camera_kick_and_removals() {
+    fn explosion_knockback_dirty_marks_removals_without_a_camera_kick() {
         let (mut live, _tx) = session();
+        let camera_before = live.latest_camera_micro_offset();
         live.apply_event(ClientPlayEvent::Play(PlayEvent::Explosion {
             x: 8.4,
             y: 65.2,
@@ -18589,8 +18621,8 @@ mod tests {
             records: vec![[0, 0, 0], [1, 2, 0], [-1, 0, 3]],
             knockback: [0.5, 1.0, -0.25],
             block_interaction: 1,
-            small_particle_id: 0,
-            large_particle_id: 0,
+            small_particle_id: 22,
+            large_particle_id: 21,
             sound_name: Some("minecraft:entity.generic.explode".to_string()),
             sound_id: None,
         }))
@@ -18598,8 +18630,99 @@ mod tests {
         assert_eq!(live.physics_state.vel, [0.5, 1.0, -0.25]);
         assert!(live.terrain_dirty);
         assert!(!live.dirty_terrain_coords.is_empty());
-        assert!(live.tactile_landing_impulse > 0.0);
+        assert_eq!(
+            live.tactile_landing_impulse, 0.0,
+            "vanilla has no explosion camera effect"
+        );
+        assert_eq!(live.latest_camera_micro_offset(), camera_before);
         assert_eq!(live.world.block_updates, 3);
+        assert_eq!(live.vanilla_particles.len(), 1);
+        let particle = live.vanilla_particles.particles().front().unwrap();
+        assert_eq!(particle.kind, VanillaParticleKind::ExplosionEmitter);
+        assert_eq!(particle.pos, [8.4, 65.2, -3.9]);
+        assert_eq!(particle.vel, [1.0, 0.0, 0.0]);
+    }
+
+    /// `Explosion.finalizeExplosion(true)` picks the large emitter only for a
+    /// blast of at least 2.0 power that can break blocks, and always spawns it
+    /// with the packet's literal `(1.0, 0.0, 0.0)` velocity argument.
+    #[test]
+    fn explosion_spawns_the_packet_particle_selected_by_power_and_interaction() {
+        let cases = [
+            // (power, block_interaction, expected kind, expected protocol id)
+            (1.0, 1, VanillaParticleKind::Explosion, 22),
+            (4.0, 0, VanillaParticleKind::Explosion, 22),
+            (4.0, 2, VanillaParticleKind::ExplosionEmitter, 21),
+        ];
+        for (power, block_interaction, kind, id) in cases {
+            let (mut live, _tx) = session();
+            live.apply_event(ClientPlayEvent::Play(PlayEvent::Explosion {
+                x: 2.0,
+                y: 64.0,
+                z: 6.0,
+                power,
+                records: Vec::new(),
+                knockback: [0.0; 3],
+                block_interaction,
+                small_particle_id: 22,
+                large_particle_id: 21,
+                sound_name: None,
+                sound_id: Some(1),
+            }))
+            .unwrap();
+            assert_eq!(live.vanilla_particles.len(), 1, "power {power}");
+            let particle = live.vanilla_particles.particles().front().unwrap();
+            assert_eq!(particle.kind, kind, "power {power}");
+            assert_eq!(particle.kind.protocol_id(), id, "power {power}");
+            assert_eq!(particle.pos, [2.0, 64.0, 6.0], "power {power}");
+        }
+    }
+
+    /// The blast sound's pitch is the only per-blast variance vanilla has:
+    /// `(1 + (rand - rand) * 0.2) * 0.7`, inside `0.56..=0.84` and different
+    /// for two otherwise identical blasts.
+    #[test]
+    fn explosion_sound_pitch_stays_inside_the_vanilla_band_and_varies() {
+        let mut low = f32::MAX;
+        let mut high = f32::MIN;
+        let mut pitches = Vec::new();
+        for step in 0..64u64 {
+            let pitch = explosion_sound_pitch(step.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            assert!(
+                (0.56..=0.84).contains(&pitch),
+                "pitch {pitch} left the vanilla 0.56..=0.84 band"
+            );
+            low = low.min(pitch);
+            high = high.max(pitch);
+            pitches.push(pitch);
+        }
+        // The triangular `rand - rand` draw spans the band, not just its middle.
+        assert!(low < 0.62 && high > 0.78, "band {low}..={high}");
+        assert!(pitches.windows(2).any(|pair| pair[0] != pair[1]));
+
+        // Two identical blasts each draw a particle seed and a pitch seed, so
+        // they can never reuse one pitch.
+        let (mut live, _tx) = session();
+        let blast = |live: &mut LiveSession| {
+            live.apply_event(ClientPlayEvent::Play(PlayEvent::Explosion {
+                x: 0.0,
+                y: 64.0,
+                z: 0.0,
+                power: 1.0,
+                records: Vec::new(),
+                knockback: [0.0; 3],
+                block_interaction: 1,
+                small_particle_id: 22,
+                large_particle_id: 21,
+                sound_name: Some("minecraft:entity.generic.explode".to_string()),
+                sound_id: None,
+            }))
+            .unwrap();
+        };
+        blast(&mut live);
+        let after_first = live.level_particle_sequence;
+        blast(&mut live);
+        assert_eq!(live.level_particle_sequence, after_first + 2);
     }
 
     /// `level_event`/`block_event`/`level_particles`/`take_item_entity`

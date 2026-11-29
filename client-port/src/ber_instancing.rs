@@ -2137,7 +2137,19 @@ impl VanillaParticleSpec {
                     s.gravity_per_sec2 = 0.0;
                 }
             }
-            P::ExplosionEmitter | P::GustEmitterLarge | P::GustEmitterSmall => {
+            P::ExplosionEmitter => {
+                // `HugeExplosionSeedParticle`: eight ticks of lifetime, no
+                // sprite of its own, six `explosion` children per tick (see
+                // `VanillaParticleWorld::step`).
+                s.min_lifetime_ticks = 8;
+                s.max_lifetime_ticks = 8;
+                s.base_radius = 0.0;
+                s.size_curve = Curve::Constant;
+                s.motion = M::Static;
+                s.drag_per_sec = 0.0;
+                s.gravity_per_sec2 = 0.0;
+            }
+            P::GustEmitterLarge | P::GustEmitterSmall => {
                 s.min_lifetime_ticks = 30;
                 s.max_lifetime_ticks = 80;
                 s.base_radius = 0.24;
@@ -2147,7 +2159,23 @@ impl VanillaParticleSpec {
                 s.gravity_per_sec2 = 0.0;
                 s.tint_rgba = [0.85, 0.85, 0.85, 0.75];
             }
-            P::Explosion | P::Gust | P::SmallGust | P::SonicBoom | P::DustPlume => {
+            P::Explosion => {
+                // `HugeExplosionParticle`: `lifetime = 6 + rand(4)`, a static
+                // full-bright puff whose quad size is `2 * (1 - xd * 0.5)`
+                // from the spawn velocity argument (see `spawn_protocol`).
+                s.min_lifetime_ticks = 6;
+                s.max_lifetime_ticks = 9;
+                s.base_radius = 1.0;
+                s.size_curve = Curve::Constant;
+                s.motion = M::Static;
+                s.drag_per_sec = 0.0;
+                s.gravity_per_sec2 = 0.0;
+                s.fullbright = true;
+                // Midpoint of vanilla's `0.4 + rand * 0.6` grey; the seeded
+                // draw in `spawn_protocol` supplies the per-particle value.
+                s.tint_rgba = [0.7, 0.7, 0.7, 1.0];
+            }
+            P::Gust | P::SmallGust | P::SonicBoom | P::DustPlume => {
                 s.min_lifetime_ticks = 4;
                 s.max_lifetime_ticks = 24;
                 s.base_radius = match kind.canonical() {
@@ -3049,6 +3077,32 @@ pub struct VanillaParticle {
     elapsed: f64,
     size_scale: f32,
     motion_phase: f32,
+    /// Child-spawn stream for the emitter kinds.
+    emit_state: u64,
+    /// How many of the kind's 20 Hz ticks have already spawned children.
+    emitted_ticks: u16,
+}
+
+/// Per-spawn values vanilla derives from the spawn call itself rather than
+/// from a particle payload.
+#[derive(Clone, Copy, Debug)]
+struct VanillaParticleSpawn {
+    /// Sprite tint the constructor resolves before the payload is inspected.
+    color: [f32; 4],
+    /// Explicit size multiplier — vanilla `quadSize` over the spec radius.
+    size_scale: Option<f32>,
+    /// Child-spawn stream for the emitter kinds.
+    stream_seed: Option<u64>,
+}
+
+impl VanillaParticleSpawn {
+    fn tinted(color: [f32; 4]) -> Self {
+        Self {
+            color,
+            size_scale: None,
+            stream_seed: None,
+        }
+    }
 }
 
 /// A camera-aligned CCW quad, ready for GPU vertex expansion or upload.
@@ -3196,6 +3250,27 @@ impl VanillaParticleWorld {
         max_age_secs: f32,
         payload: VanillaParticlePayload,
     ) -> bool {
+        self.spawn_sized(
+            kind,
+            pos,
+            vel,
+            max_age_secs,
+            payload,
+            VanillaParticleSpawn::tinted(color),
+        )
+    }
+
+    /// [`Self::spawn_with_payload`] carrying the per-spawn constructor
+    /// arguments vanilla derives outside the payload.
+    fn spawn_sized(
+        &mut self,
+        kind: VanillaParticleKind,
+        pos: [f32; 3],
+        vel: [f32; 3],
+        max_age_secs: f32,
+        payload: VanillaParticlePayload,
+        spawn: VanillaParticleSpawn,
+    ) -> bool {
         if !pos.iter().chain(vel.iter()).all(|v| v.is_finite())
             || !max_age_secs.is_finite()
             || max_age_secs <= 0.0
@@ -3203,7 +3278,7 @@ impl VanillaParticleWorld {
         {
             return false;
         }
-        let color = color.map(ber_unit);
+        let color = spawn.color.map(ber_unit);
         let required = kind.spec().payload_kind;
         let payload = if payload.kind() == required {
             payload
@@ -3230,11 +3305,11 @@ impl VanillaParticleWorld {
             }
             _ => (pos, vel, max_age_secs),
         };
-        let size_scale = match payload {
+        let size_scale = spawn.size_scale.unwrap_or(match payload {
             VanillaParticlePayload::Dust { scale, .. }
             | VanillaParticlePayload::DustColorTransition { scale, .. } => scale.clamp(0.01, 4.0),
             _ => 1.0,
-        };
+        });
         if self.particles.len() == MAX_VANILLA_PARTICLES {
             self.particles.pop_front();
         }
@@ -3255,6 +3330,8 @@ impl VanillaParticleWorld {
             elapsed: 0.0,
             size_scale,
             motion_phase: particle_hash01(motion_seed) * std::f32::consts::TAU,
+            emit_state: spawn.stream_seed.unwrap_or_else(|| particle_mix(motion_seed)),
+            emitted_ticks: 0,
         });
         true
     }
@@ -3265,7 +3342,7 @@ impl VanillaParticleWorld {
         &mut self,
         protocol_id: u8,
         pos: [f32; 3],
-        vel: [f32; 3],
+        mut vel: [f32; 3],
         seed: u64,
         payload: VanillaParticlePayload,
     ) -> bool {
@@ -3288,7 +3365,28 @@ impl VanillaParticleWorld {
             VanillaParticlePayload::EntityEffect { rgba } => rgba,
             _ => spec.tint_rgba,
         };
-        self.spawn_with_payload(kind, pos, vel, color, lifetime, payload)
+        // `HugeExplosionParticle` takes its quad size from the `xd` spawn
+        // argument (`2.0F * (1.0F - xd * 0.5F)`, the emitter passes
+        // `age / lifetime`), zeroes that velocity, and picks one grey
+        // `0.4F + rand * 0.6F` for all three channels.
+        let mut spawn = VanillaParticleSpawn::tinted(color);
+        match kind.canonical() {
+            VanillaParticleKind::Explosion => {
+                let xd = vel[0].clamp(0.0, 1.0);
+                let grey = 0.4 + 0.6 * particle_hash01(seed.rotate_left(17));
+                spawn.size_scale = Some(2.0 * (1.0 - xd * 0.5));
+                spawn.color = [grey, grey, grey, 1.0];
+                vel = [0.0; 3];
+            }
+            // `HugeExplosionSeedParticle` renders nothing itself and drives
+            // its children from the stream its own spawn seed selects, so two
+            // blasts at the same centre still differ.
+            VanillaParticleKind::ExplosionEmitter => {
+                spawn.stream_seed = Some(particle_mix(seed ^ PARTICLE_GOLDEN));
+            }
+            _ => {}
+        }
+        self.spawn_sized(kind, pos, vel, lifetime, payload, spawn)
     }
 
     /// Spawn one `level_particles` packet with vanilla's exact distribution
@@ -3371,11 +3469,17 @@ impl VanillaParticleWorld {
             return;
         }
         let dt = f64::from(dt_secs);
+        let mut children = Vec::new();
         self.particles.retain_mut(|particle| {
             particle.elapsed += dt;
             let t = particle.elapsed - particle.start_delay_secs();
             if t < 0.0 {
                 return true;
+            }
+            if particle.kind.canonical() == VanillaParticleKind::ExplosionEmitter {
+                // Vanilla emits its last six children on the tick that also
+                // removes it, so the pass runs before the expiry test.
+                append_emitter_children(particle, t, &mut children);
             }
             let duration = f64::from(particle.max_age_secs);
             if t >= duration {
@@ -3424,6 +3528,15 @@ impl VanillaParticleWorld {
                 .chain(particle.vel.iter())
                 .all(|v| v.is_finite())
         });
+        for (pos, xd, seed) in children {
+            self.spawn_protocol(
+                VanillaParticleKind::Explosion.protocol_id(),
+                pos,
+                [xd, 0.0, 0.0],
+                seed,
+                VanillaParticlePayload::None,
+            );
+        }
     }
 
     /// Orthonormalized billboard basis `(right, up)` — the exact axes
@@ -3522,6 +3635,46 @@ impl VanillaParticleWorld {
     }
 }
 
+/// `HugeExplosionSeedParticle.tick()`: six `explosion` children per 20 Hz
+/// tick, every axis offset by `(rand - rand) * 4.0`, and the `age / lifetime`
+/// ratio handed over as the child's `xd` spawn argument. The last six spawn on
+/// the tick that also removes the seed, so the caller emits before the expiry
+/// test.
+fn append_emitter_children(
+    particle: &mut VanillaParticle,
+    elapsed_secs: f64,
+    children: &mut Vec<([f32; 3], f32, u64)>,
+) {
+    let lifetime_ticks = (particle.max_age_secs * 20.0).round().max(1.0);
+    let due = ((elapsed_secs * 20.0).floor().max(0.0) as u32).min(lifetime_ticks as u32);
+    while u32::from(particle.emitted_ticks) < due {
+        let tick = u64::from(particle.emitted_ticks);
+        let xd = (tick as f32 / lifetime_ticks).min(1.0);
+        for child in 0..6u64 {
+            // Each child draws its offset from the emitter's own stream, so a
+            // replay is identical and two emitters never share a pattern.
+            let base = particle.emit_state
+                ^ tick.wrapping_mul(PARTICLE_GOLDEN)
+                ^ child.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            let offset: [f32; 3] = std::array::from_fn(|axis| {
+                let high_seed = base ^ (axis as u64 * 2).wrapping_mul(PARTICLE_GOLDEN);
+                let low_seed = base ^ (axis as u64 * 2 + 1).wrapping_mul(PARTICLE_GOLDEN);
+                (particle_hash01(high_seed) - particle_hash01(low_seed)) * 4.0
+            });
+            children.push((
+                [
+                    particle.pos[0] + offset[0],
+                    particle.pos[1] + offset[1],
+                    particle.pos[2] + offset[2],
+                ],
+                xd,
+                base,
+            ));
+        }
+        particle.emitted_ticks += 1;
+    }
+}
+
 fn apply_vanilla_motion_overlay(particle: &mut VanillaParticle, t: f32) {
     let spec = particle.kind.spec();
     let phase = particle.motion_phase;
@@ -3574,6 +3727,13 @@ fn particle_hash01(mut x: u64) -> f32 {
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     x ^= x >> 31;
     ((x >> 40) as f32) / 16_777_215.0
+}
+
+/// One uniform `0.0..=1.0` draw from `seed` — the deterministic stand-in for
+/// vanilla's shared client `RandomSource.nextFloat()` used by every
+/// packet-driven spawn site. Each logical draw needs its own seed.
+pub fn vanilla_particle_unit(seed: u64) -> f32 {
+    particle_hash01(seed)
 }
 
 fn particle_dot(a: [f32; 3], b: [f32; 3]) -> f32 {

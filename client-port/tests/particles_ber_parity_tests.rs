@@ -108,7 +108,14 @@ fn protocol767_registry_is_contiguous_complete_and_named() {
         assert_eq!(spec.registry_name, expected_name);
         assert!(spec.min_lifetime_ticks > 0);
         assert!(spec.max_lifetime_ticks >= spec.min_lifetime_ticks);
-        assert!(spec.base_radius.is_finite() && spec.base_radius > 0.0);
+        // `explosion_emitter` is vanilla's `NO_RENDER` shell
+        // (`HugeExplosionSeedParticle`) and is the one kind without a sprite.
+        assert_eq!(
+            spec.base_radius > 0.0,
+            kind != VanillaParticleKind::ExplosionEmitter,
+            "{expected_name}"
+        );
+        assert!(spec.base_radius.is_finite() && spec.base_radius >= 0.0);
         assert!(spec.tint_rgba.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
         assert!(spec.drag_per_sec.is_finite() && spec.gravity_per_sec2.is_finite());
     }
@@ -282,10 +289,24 @@ fn all_protocol_particles_simulate_and_billboard_without_degenerates() {
         ));
     }
     assert_eq!(world.len(), PROTOCOL767_PARTICLE_COUNT);
+    // Nothing has ticked yet, so each kind still contributes exactly one
+    // billboard — except the emitter, which vanilla renders as nothing.
+    assert_eq!(
+        world
+            .billboard_quads([1.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+            .len(),
+        PROTOCOL767_PARTICLE_COUNT - 1
+    );
     world.step(1.0 / 60.0);
     world.step(1.0 / 30.0);
     let quads = world.billboard_quads([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
-    assert_eq!(quads.len(), PROTOCOL767_PARTICLE_COUNT);
+    assert!(
+        quads
+            .iter()
+            .all(|quad| quad.kind != VanillaParticleKind::ExplosionEmitter),
+        "explosion_emitter must never render a sprite of its own"
+    );
+    assert!(quads.len() >= PROTOCOL767_PARTICLE_COUNT - 1);
     for quad in quads {
         assert_finite_positions(&quad.positions);
         assert!(quad.color.iter().all(|v| v.is_finite()));
@@ -534,7 +555,14 @@ fn vfx_adapter_preserves_protocol_lifetime_bounds_and_fullbright_flags() {
         assert_eq!(spec.particle_lifetime_ticks, kind.spec().max_lifetime_ticks);
         assert!(spec.drag.is_finite() && (0.0..=1.0).contains(&spec.drag));
         assert!(spec.gravity_per_tick.is_finite());
-        assert!(spec.size.sample(0.0) > 0.0);
+        // `explosion_emitter` has no sprite of its own, so its size curve
+        // legitimately starts at zero.
+        assert_eq!(
+            spec.size.sample(0.0) > 0.0,
+            kind != VanillaParticleKind::ExplosionEmitter,
+            "{}",
+            kind.registry_name()
+        );
         assert_eq!(vanilla_particle_is_fullbright(kind), kind.spec().fullbright, "{}", kind.registry_name());
     }
 }
@@ -681,4 +709,116 @@ fn level_particle_packet_jitter_is_deterministic_per_seed() {
     };
     assert_eq!(sample(99), sample(99));
     assert_ne!(sample(99), sample(100));
+}
+
+/// `HugeExplosionSeedParticle` (`explosion_emitter`): eight ticks of life,
+/// six `explosion` children per tick, each axis offset by `(rand - rand) * 4.0`,
+/// and no sprite of its own — vanilla registers it `NO_RENDER`.
+#[test]
+fn explosion_emitter_spawns_six_children_per_tick_and_renders_nothing() {
+    let mut world = VanillaParticleWorld::new();
+    let emitter = VanillaParticleKind::ExplosionEmitter;
+    assert!(world.spawn_protocol(
+        emitter.protocol_id(),
+        [4.0, 70.0, -2.0],
+        [1.0, 0.0, 0.0],
+        0x5eed,
+        VanillaParticlePayload::None,
+    ));
+    assert!(world.billboard_quads([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).is_empty());
+    assert_eq!(world.particles().front().unwrap().max_age_secs, 0.4);
+
+    // One 20 Hz step per tick. No child can expire before its sixth tick, so
+    // the first six ticks count exactly: six children per tick plus the seed.
+    for tick in 1..=6 {
+        world.step(0.05);
+        assert_eq!(
+            world.len(),
+            tick * 6 + 1,
+            "tick {tick} must add exactly six children"
+        );
+    }
+    // The seed emits its last six on the tick that also removes it.
+    world.step(0.05);
+    world.step(0.05);
+    assert!(
+        world
+            .particles()
+            .iter()
+            .all(|particle| particle.kind != emitter),
+        "the seed removes itself at eight ticks"
+    );
+    assert!(
+        (36..=48).contains(&world.len()),
+        "eight ticks of six children, less any that already expired: {}",
+        world.len()
+    );
+    for particle in world.particles() {
+        assert_eq!(particle.kind, VanillaParticleKind::Explosion);
+        for axis in 0..3 {
+            assert!(
+                (particle.pos[axis] - [4.0, 70.0, -2.0][axis]).abs() <= 4.0,
+                "child offset on axis {axis} stays inside the triangular ±4 spread"
+            );
+        }
+        // Vanilla passes `age / lifetime` as `xd` and discards the velocity.
+        assert!(particle.vel.iter().all(|value| *value == 0.0));
+    }
+    // Every child is gone two seconds later, and no further one appears.
+    for _ in 0..40 {
+        world.step(0.05);
+    }
+    assert!(world.is_empty());
+}
+
+/// `HugeExplosionParticle` (`explosion`): `lifetime = 6 + rand(4)`, one grey
+/// `0.4 + rand * 0.6` for all three channels, full-bright, static, and a
+/// constant `2.0F * (1.0F - xd * 0.5F)` quad size taken from `xd`.
+#[test]
+fn huge_explosion_particle_takes_its_quad_size_from_the_spawn_velocity() {
+    let mut world = VanillaParticleWorld::new();
+    let explosion = VanillaParticleKind::Explosion;
+    assert!(world.spawn_protocol(
+        explosion.protocol_id(),
+        [0.0, 64.0, 0.0],
+        [0.0, 0.0, 0.0],
+        7,
+        VanillaParticlePayload::None,
+    ));
+    assert!(world.spawn_protocol(
+        explosion.protocol_id(),
+        [8.0, 64.0, 0.0],
+        [1.0, 0.0, 0.0],
+        11,
+        VanillaParticlePayload::None,
+    ));
+    let particles = world.particles();
+    let (fresh, spent) = (particles[0].clone(), particles[1].clone());
+    assert!((6..=9).contains(&((fresh.max_age_secs * 20.0).round() as i32)));
+    assert!((6..=9).contains(&((spent.max_age_secs * 20.0).round() as i32)));
+    assert_eq!(fresh.vel, [0.0; 3]);
+    assert!(fresh.color[..3].iter().all(|channel| (0.4..=1.0).contains(channel)));
+    assert_eq!(fresh.color[0], fresh.color[1]);
+    assert_eq!(fresh.color[1], fresh.color[2]);
+    assert!(explosion.spec().fullbright);
+
+    let half = |world: &VanillaParticleWorld, index: usize| {
+        world.particles()[index].billboard_half_size()
+    };
+    // `xd = 0` keeps vanilla's full `2.0` half size, `xd = 1.0` halves it.
+    assert!((half(&world, 0) - 2.0).abs() < 1.0e-5);
+    assert!((half(&world, 1) - 1.0).abs() < 1.0e-5);
+    assert_eq!(
+        world
+            .billboard_quads([1.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+            .len(),
+        2
+    );
+
+    // Static and unshrinking: the quad size does not follow the age.
+    for _ in 0..2 {
+        world.step(0.05);
+    }
+    assert!((half(&world, 0) - 2.0).abs() < 1.0e-5);
+    assert!((world.particles()[0].pos[0] - 0.0).abs() < 1.0e-5);
 }

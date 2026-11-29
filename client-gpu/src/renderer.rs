@@ -3936,7 +3936,10 @@ const MAX_DYNAMIC_QUADS: usize = 16_384;
 /// The shader uses a white texel for this sentinel.
 pub const UNTEXTURED_PARTICLE_UV: [f32; 2] = [-1.0; 2];
 
-fn particle_uv_rect(
+/// One particle's atlas rect in `[u_min, v_min, u_max, v_max]` order, keyed by
+/// protocol id and normalized age. Kinds without a sprite fall back to the
+/// untracked sentinel; a renderer with no atlas uploaded keeps the whole sheet.
+pub(crate) fn particle_uv_rect(
     atlas: Option<&VanillaParticleTextureAtlas>,
     particle_id: u16,
     normalized_age: f32,
@@ -8992,6 +8995,12 @@ impl GpuRenderer {
                 &self.entity_atlas_texture,
             );
         }
+    }
+
+    /// The uploaded particle atlas, for callers that expand their own
+    /// textured billboards.
+    pub fn particle_atlas(&self) -> Option<&VanillaParticleTextureAtlas> {
+        self.particle_atlas_frames.as_ref()
     }
 
     /// Upload the player's animated particle texture atlas.

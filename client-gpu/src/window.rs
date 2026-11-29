@@ -4517,17 +4517,16 @@ impl GpuApp {
         for particle in &frame.particles {
             push_vfx_particle(scratch, particle, right, up, camera.forward_vector());
         }
-        for particle in live.vanilla_particles.particles() {
-            let half = particle.billboard_half_size();
-            let color = particle.color_at_age();
-            push_particle_quad(
-                scratch,
-                particle.pos,
-                right.map(|axis| axis * half),
-                up.map(|axis| axis * half),
-                color,
-            );
-        }
+        // Packet particles sample their own sprite from the particle atlas,
+        // so they stage through the textured expansion instead of the
+        // whole-sheet basis the procedural `push_*` helpers use.
+        stage_vanilla_particle_billboards(
+            renderer.particle_atlas(),
+            &live.vanilla_particles,
+            camera.right_vector(),
+            camera.up_vector(),
+            scratch,
+        );
         if scratch.is_empty() {
             if *staged {
                 renderer.set_particle_billboards(&[]);
@@ -15198,6 +15197,27 @@ fn push_particle_quad(
     }
 }
 
+/// Expand the session's packet particles into camera-facing quads carrying
+/// each particle's own sprite rect from `atlas` — vanilla's
+/// `SingleQuadParticle` reads `getU0..getV1` from the sprite it picked at
+/// spawn, so one quad is one sprite and never the whole sheet.
+fn stage_vanilla_particle_billboards(
+    atlas: Option<&crate::vanilla_jar::VanillaParticleTextureAtlas>,
+    world: &VanillaParticleWorld,
+    camera_right: [f32; 3],
+    camera_up: [f32; 3],
+    quads: &mut Vec<VanillaParticleQuad>,
+) {
+    world.append_billboard_quads_with_uvs(
+        camera_right,
+        camera_up,
+        |protocol_id, normalized_age| {
+            crate::renderer::particle_uv_rect(atlas, protocol_id, normalized_age)
+        },
+        quads,
+    );
+}
+
 /// Camera-facing quad for a point particle of half-size `half`.
 fn push_billboard(
     quads: &mut Vec<VanillaParticleQuad>,
@@ -19313,5 +19333,57 @@ mod viewmodel_wiring_tests {
             app.tick_live_interactions(GAME_TICK_SECS, false);
         }
         assert_eq!(drain_block_uses(&rx), 0, "released use must stop repeating");
+    }
+}
+
+/// The live particle staging path: packet particles carry one sprite rect of
+/// the particle atlas, so a staged quad must never sample the whole sheet.
+#[cfg(test)]
+mod particle_staging_tests {
+    use super::*;
+    use megu_client_mesh::ber_instancing::{
+        VanillaParticleKind, VanillaParticlePayload, VanillaParticleQuad, VanillaParticleWorld,
+    };
+
+    /// `SingleQuadParticle` reads `getU0..getV1` from the sprite it picked at
+    /// spawn; the session staging path must match that, not the whole-atlas
+    /// basis the procedural `push_*` helpers use.
+    #[test]
+    fn live_packet_particles_stage_with_their_sprite_uv_rect() {
+        let (_, atlas) = crate::vanilla_jar::load_visual_atlases_from_paths(None, &[]);
+        let dust = VanillaParticleKind::Dust.protocol_id();
+        let mut world = VanillaParticleWorld::new();
+        assert!(world.spawn_protocol(
+            dust,
+            [1.5, 64.0, -2.5],
+            [0.0; 3],
+            0x1234,
+            VanillaParticlePayload::Dust {
+                rgb: [0.2, 0.8, 0.4],
+                scale: 1.0,
+            },
+        ));
+
+        let mut scratch: Vec<VanillaParticleQuad> = Vec::new();
+        stage_vanilla_particle_billboards(
+            Some(&atlas),
+            &world,
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            &mut scratch,
+        );
+        assert_eq!(scratch.len(), 1);
+        let [u0, v0, u1, v1] = atlas.particle_uv(u16::from(dust), 0.0).unwrap();
+        assert_eq!(
+            scratch[0].uv,
+            [[u0, v1], [u1, v1], [u1, v0], [u0, v0]],
+            "the staged quad must carry the dust sprite rect"
+        );
+        assert_ne!(
+            scratch[0].uv,
+            [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]],
+            "the whole particle atlas is not one sprite"
+        );
+        assert_eq!(scratch[0].kind, VanillaParticleKind::Dust);
     }
 }
