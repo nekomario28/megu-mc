@@ -19248,7 +19248,7 @@ mod tests {
         let identity = &mut |_: [i32; 3], target: f32| target;
         let sign_snapshot = S::Sign {
             front_lines: ["hi".to_owned(), String::new(), String::new(), String::new()],
-            back_lines: [String::new(); 4],
+            back_lines: [String::new(), String::new(), String::new(), String::new()],
             front_glowing: true,
             back_glowing: false,
             front_color: "white".to_owned(),
@@ -19263,7 +19263,7 @@ mod tests {
         };
         let visual = V::Sign {
             front_lines: ["hi".to_owned(), String::new(), String::new(), String::new()],
-            back_lines: [String::new(); 4],
+            back_lines: [String::new(), String::new(), String::new(), String::new()],
             front_glowing: true,
             back_glowing: false,
         };
@@ -21340,6 +21340,7 @@ mod tests {
                 &mut cache,
                 &mut refs,
                 None,
+                None,
                 61,
                 spec,
                 [0.0, 64.0, 0.0],
@@ -21422,6 +21423,7 @@ mod tests {
                 &live,
                 &mut cache,
                 &mut refs,
+                None,
                 None,
                 70,
                 spec,
@@ -21581,6 +21583,7 @@ mod tests {
             &mut cache,
             &mut refs,
             None,
+            None,
             40,
             spec,
             [0.0, 64.0, 0.0],
@@ -21633,6 +21636,7 @@ mod tests {
                 &live,
                 &mut cache,
                 &mut refs,
+                None,
                 None,
                 eid,
                 spec,

@@ -150,9 +150,9 @@ impl SettingsTab {
         match self {
             Self::Video => tr(lang, "Video", "ビデオ"),
             Self::Audio => tr(lang, "Audio", "サウンド"),
-            Self::Shaders => tr(lang, "Shaders", "シェーダー"),
+            Self::Shaders => tr(lang, "Shaders", "シェーダ"),
             Self::Qol => tr(lang, "QoL", "QoL"),
-            Self::FairPlay => tr(lang, "Fair-Play", "公平"),
+            Self::FairPlay => tr(lang, "Fair-Play", "フェア"),
             Self::Language => tr(lang, "Language", "言語"),
             Self::Controls => tr(lang, "Controls", "操作設定"),
         }
