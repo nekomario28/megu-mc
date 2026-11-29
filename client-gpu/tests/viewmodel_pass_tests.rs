@@ -407,21 +407,67 @@ fn shield_guard_keeps_the_hand_and_the_trident_winds_up() {
 fn enchanted_glint_uses_the_vanilla_texture_matrix() {
     // The pass no longer invents a scroll: the CPU hands it the vanilla
     // `setupGlintTexturing` matrix and the shader only rolls/scales the UV.
-    assert!(VIEWMODEL_WGSL.contains("glint_strength > 0.0"));
+    assert!(VIEWMODEL_WGSL.contains("glint_enabled > 0.0"));
     assert!(VIEWMODEL_WGSL.contains("uniforms.glint_matrix.z"));
-    // `rendertype_glint.fsh` emits `texel · fade` and the `SRC_COLOR, ONE`
-    // blend squares the whole emission: the shader composes `(texel·fade)²`,
-    // never the brighter `texel² · fade` that skips squaring the fade.
+    // `rendertype_glint.fsh` emits `texel_srgb · fade` and the
+    // `SRC_COLOR, ONE` blend squares the whole emission: the shader composes
+    // `(texel · fade)²`, never the brighter `texel² · fade` that skips squaring
+    // the fade.
     assert!(VIEWMODEL_WGSL.contains("glint_texel.rgb * fade"));
-    assert!(VIEWMODEL_WGSL.contains("emitted * emitted"));
+    assert!(VIEWMODEL_WGSL.contains("lift * lift"));
     assert!(!VIEWMODEL_WGSL.contains("glint_texel.rgb * glint_texel.rgb * fade"));
     assert!(
         !VIEWMODEL_WGSL.contains("shimmer"),
         "the invented shimmer must be gone"
     );
+    // Vanilla has no sRGB pipeline, so the hand composes the foil in display
+    // space and hands the `Rgba8UnormSrgb` attachment the linear argument of
+    // exactly those bytes — not a linear-light addition, which would darken
+    // the real purple mid-tones by the whole transfer function.
+    assert!(
+        VIEWMODEL_WGSL.contains("linear_to_srgb_rgb(color.rgb) + lift * lift"),
+        "the glint must be added to the display value, like vanilla"
+    );
+    assert!(VIEWMODEL_WGSL.contains("srgb_to_linear_rgb(min(display, vec3<f32>(1.0)))"));
+    assert!(!VIEWMODEL_WGSL.contains("color.rgb + lift * lift"));
     // The glint gets its own linear sampler; the icon surface keeps nearest.
     assert!(VIEWMODEL_WGSL.contains("@group(0) @binding(4) var glint_sampler: sampler;"));
     assert!(VIEWMODEL_WGSL.contains("textureSample(glint_texture, glint_sampler, glint_uv)"));
+}
+
+/// `Options.glintSpeed` / `Options.glintStrength` are forwarded into the pass
+/// and default to the shipped pair, so the settings sliders have somewhere to
+/// land without changing the appearance of a caller that never forwards them.
+#[test]
+fn glint_options_reach_the_viewmodel_pass() {
+    if probe_adapters(RenderBackendPreference::Auto).is_empty() {
+        skip_without_gpu("viewmodel glint options: no wgpu adapter available");
+        return;
+    }
+    let ctx = request_gpu_device(RenderBackendPreference::Auto, None, None)
+        .expect("probe found adapters but request_gpu_device failed");
+    let mut pass = FirstPersonViewmodelPass::new(
+        &ctx.device,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        wgpu::TextureFormat::Depth32Float,
+    );
+    assert_eq!(
+        pass.glint_options(),
+        (
+            megu_client_mesh::glint::DEFAULT_GLINT_SPEED,
+            megu_client_mesh::glint::DEFAULT_GLINT_STRENGTH
+        ),
+        "the pass ships the vanilla pair until a caller forwards its settings"
+    );
+    pass.set_glint_options(0.25, 1.0);
+    assert_eq!(pass.glint_options(), (0.25, 1.0));
+    // A value the slider cannot produce falls back to the shipped default
+    // instead of freezing the foil.
+    pass.set_glint_options(f32::NAN, 4.0);
+    assert_eq!(
+        pass.glint_options(),
+        (megu_client_mesh::glint::DEFAULT_GLINT_SPEED, 1.0)
+    );
 }
 
 #[test]

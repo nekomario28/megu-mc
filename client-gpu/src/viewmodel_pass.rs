@@ -7,7 +7,8 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 
 use crate::gpu_texture::{
-    create_srgb_color_texture, linear_color_sampler, pixel_art_sampler, write_rgba8_subresource,
+    create_linear_data_texture, create_srgb_color_texture, linear_color_sampler, pixel_art_sampler,
+    write_rgba8_subresource,
 };
 use crate::held_item_model::{
     HeldItemModel, HeldItemModelIndex, HeldModelBox, HeldModelKind, HeldSideElement, HeldSideFace,
@@ -248,6 +249,17 @@ const SPEAR_USE_TICKS: f32 = 10.0;
 
 pub const VIEWMODEL_WGSL: &str = megu_client_mesh::wgsl_with_srgb_decode!(
     r#"
+// The encode half of the sRGB transfer pair. `wgsl_with_srgb_decode!` supplies
+// `srgb_to_linear_rgb`; the glint composite needs the other direction too,
+// because vanilla adds the foil in display space. Kept inline so this module
+// stays one self-contained literal (`builtin_wgsl_naga_tests` compiles it
+// standalone), and identical to `megu_client_mesh::wgsl_common`'s encoder.
+fn linear_to_srgb_rgb(rgb: vec3<f32>) -> vec3<f32> {
+    let power_base = max(rgb, vec3<f32>(0.0));
+    return select(1.055 * pow(power_base, vec3<f32>(1.0 / 2.4)) - 0.055,
+                  rgb * 12.92, rgb <= vec3<f32>(0.0031308));
+}
+
 struct ViewmodelUniforms {
     projection: mat4x4<f32>,
     uv_rect: vec4<f32>,
@@ -299,8 +311,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     if (color.a < 0.05) {
         discard;
     }
-    let glint_strength = uniforms.glint_time.x;
-    if (glint_strength > 0.0) {
+    let glint_enabled = uniforms.glint_time.x;
+    if (glint_enabled > 0.0) {
         // Vanilla `setupGlintTexturing` matrix: the CPU put
         // `T(-f, f1) * Rz(0.17453292) * S(scale)` in `glint_matrix.xyz`, so the
         // shader only rolls and scales the item UV and applies the scroll.
@@ -312,17 +324,25 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         ) * glint_scale;
         let glint_uv = rolled + uniforms.glint_matrix.xy;
         let glint_sample = textureSample(glint_texture, glint_sampler, glint_uv);
+        // The sheet is uploaded as `Rgba8Unorm`, so this is vanilla's
+        // `texel_srgb` — not an sRGB-decoded texel, which the `SRC_COLOR, ONE`
+        // blend would square a second time.
         let glint_texel = glint_sample * uniforms.texture_state.y;
-        // `rendertype_glint.fsh` discards below 0.1 and emits
-        // `texel · fade`; the `SRC_COLOR, ONE` blend then squares the whole
-        // emitted colour, so the addition is `(texel · fade)²`.
+        // `rendertype_glint.fsh` discards below 0.1 and emits `texel · fade`;
+        // the `SRC_COLOR, ONE` blend then squares the whole emitted colour.
         if (glint_texel.a >= 0.1) {
             let fade = uniforms.glint_matrix.w;
-            let emitted = glint_texel.rgb * fade;
-            color = vec4<f32>(
-                color.rgb + emitted * emitted,
-                color.a,
-            );
+            let lift = glint_texel.rgb * fade;
+            // Vanilla has no sRGB pipeline: it adds `(texel · fade)²` to the
+            // *display* value. The hand composites inline, so unlike the
+            // additive entity lane it knows the surface colour and can be
+            // byte-exact: compose in display space, then hand the attachment's
+            // sRGB encoder the linear argument that reproduces those bytes.
+            // The hand renders into an `-srgb` attachment (`OFFSCREEN_FORMAT`,
+            // and the sRGB surface format the window prefers), the same
+            // invariant the lit entity stream relies on.
+            let display = linear_to_srgb_rgb(color.rgb) + lift * lift;
+            color = vec4<f32>(srgb_to_linear_rgb(min(display, vec3<f32>(1.0))), color.a);
         }
     }
     return color;
@@ -683,6 +703,10 @@ pub struct FirstPersonViewmodelPass {
     glint_fallback_pending: bool,
     arm_model: ArmModel,
     held_item_models: HeldItemModelIndex,
+    /// `Options.glintSpeed` — the `setupGlintTexturing` clock scale.
+    glint_speed: f32,
+    /// `Options.glintStrength` — `GlintAlpha`, the fragment fade.
+    glint_strength: f32,
 }
 
 impl FirstPersonViewmodelPass {
@@ -818,8 +842,11 @@ impl FirstPersonViewmodelPass {
             ARM_SKIN_SIZE,
             1,
         );
+        // Raw gamma bytes, exactly like the sheet `upload_glint_texture`
+        // installs: the glint blend squares the *display* texel, so an sRGB
+        // upload would be decoded first and then squared twice.
         let glint_texture =
-            create_srgb_color_texture(device, "first-person-viewmodel-glint", 1, 1, 1);
+            create_linear_data_texture(device, "first-person-viewmodel-glint", 1, 1, 1);
         let glint_view = glint_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let sampler = device.create_sampler(&pixel_art_sampler(wgpu::AddressMode::Repeat));
         // Vanilla creates both glint textures with `TextureStateShard(loc, true,
@@ -869,7 +896,26 @@ impl FirstPersonViewmodelPass {
             glint_fallback_pending: true,
             arm_model: ArmModel::Wide,
             held_item_models: HeldItemModelIndex::new(),
+            glint_speed: megu_client_mesh::glint::DEFAULT_GLINT_SPEED,
+            glint_strength: megu_client_mesh::glint::DEFAULT_GLINT_STRENGTH,
         }
+    }
+
+    /// Feed the two vanilla glint options: `Options.glintSpeed` (the
+    /// `setupGlintTexturing` clock scale) and `Options.glintStrength`
+    /// (`GlintAlpha`).
+    ///
+    /// Until a caller forwards its settings the pass keeps the shipped
+    /// defaults, so the hand renders vanilla's appearance out of the box. A
+    /// value the slider cannot produce sanitizes to the shipped default.
+    pub fn set_glint_options(&mut self, speed: f32, strength: f32) {
+        self.glint_speed = megu_client_mesh::glint::glint_speed_or_default(speed);
+        self.glint_strength = megu_client_mesh::glint::glint_strength_or_default(strength);
+    }
+
+    /// The `(Options.glintSpeed, Options.glintStrength)` pair this pass holds.
+    pub fn glint_options(&self) -> (f32, f32) {
+        (self.glint_speed, self.glint_strength)
     }
 
     pub(crate) fn new_offhand(&self, device: &wgpu::Device) -> Self {
@@ -879,6 +925,11 @@ impl FirstPersonViewmodelPass {
             self.bind_group_layout.clone(),
         );
         offhand.arm_model = self.arm_model;
+        // Both hands read one `Options` block, so the off-hand inherits the
+        // main hand's glint settings instead of silently reverting to the
+        // defaults.
+        offhand.glint_speed = self.glint_speed;
+        offhand.glint_strength = self.glint_strength;
         // Each hand keeps its own model index: the two passes never share a
         // mutable borrow, and a per-hand cache costs at most one archive read
         // per item the offhand actually draws.
@@ -1010,6 +1061,14 @@ impl FirstPersonViewmodelPass {
         true
     }
 
+    /// Upload `textures/misc/enchanted_glint_item.png` as **raw gamma bytes**
+    /// (`Rgba8Unorm`).
+    ///
+    /// Vanilla's `rendertype_glint.fsh` samples the display value and
+    /// `GLINT_TRANSPARENCY` (`SRC_COLOR, ONE`) squares it, so an
+    /// `Rgba8UnormSrgb` upload would decode the texel in hardware and the blend
+    /// would square the decoded value again — `texel_srgb^4.4 · fade²` instead
+    /// of vanilla's `(texel_srgb · fade)²`.
     pub fn upload_glint_texture(
         &mut self,
         device: &wgpu::Device,
@@ -1022,7 +1081,7 @@ impl FirstPersonViewmodelPass {
             return false;
         }
         let texture =
-            create_srgb_color_texture(device, "first-person-viewmodel-glint", width, height, 1);
+            create_linear_data_texture(device, "first-person-viewmodel-glint", width, height, 1);
         write_rgba8_subresource(queue, texture.as_image_copy(), texture.size(), rgba);
         self.glint_texture = texture;
         self.glint_view = self
@@ -1115,6 +1174,7 @@ impl FirstPersonViewmodelPass {
             time_secs,
             bare_arm || self.surface_loaded,
             !bare_arm && self.glint_loaded,
+            (self.glint_speed, self.glint_strength),
         );
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2073,6 +2133,7 @@ fn held_item_glint_enabled(enchanted: bool, model: Option<&HeldItemModel>) -> bo
     enchanted && !model.is_some_and(|model| model.block_entity_model)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_uniforms(
     aspect: f32,
     light_rgb: [f32; 3],
@@ -2081,6 +2142,7 @@ fn make_uniforms(
     time_secs: f32,
     surface_loaded: bool,
     glint_loaded: bool,
+    glint: (f32, f32),
 ) -> ViewmodelUniforms {
     let light = light_rgb.map(|channel| {
         if channel.is_finite() {
@@ -2096,7 +2158,7 @@ fn make_uniforms(
     // `Options.glintSpeed`, and the translation is `(-f, +f1)`.
     let scroll = megu_client_mesh::glint::glint_scroll(
         (finite_or(time_secs, 0.0).max(0.0) * 1000.0) as u64,
-        megu_client_mesh::glint::DEFAULT_GLINT_SPEED,
+        megu_client_mesh::glint::glint_speed_or_default(glint.0),
     );
     ViewmodelUniforms {
         projection: viewmodel_projection(aspect),
@@ -2114,7 +2176,7 @@ fn make_uniforms(
             scroll[1],
             megu_client_mesh::glint::GlintVariant::Item.scale(),
             megu_client_mesh::glint::glint_fade(
-                megu_client_mesh::glint::DEFAULT_GLINT_STRENGTH,
+                megu_client_mesh::glint::glint_strength_or_default(glint.1),
                 1.0,
             ),
         ],
@@ -2227,6 +2289,7 @@ fn unit_interval(value: f32) -> f32 {
 mod tests {
     use super::*;
     use crate::renderer::{probe_adapters, request_gpu_device, GpuDevice};
+    use megu_client_mesh::glint::{DEFAULT_GLINT_SPEED, DEFAULT_GLINT_STRENGTH};
     use megu_client_mesh::RenderBackendPreference;
 
     fn bare_arm() -> FirstPersonViewmodel {
@@ -2971,15 +3034,8 @@ mod tests {
     /// 0.75 default, and `(-f, +f1)` from `setupGlintTexturing`.
     #[test]
     fn the_glint_uniforms_carry_the_vanilla_matrix() {
-        let uniforms = make_uniforms(
-            16.0 / 9.0,
-            [1.0; 3],
-            None,
-            true,
-            0.0,
-            true,
-            true,
-        );
+        let defaults = (DEFAULT_GLINT_SPEED, DEFAULT_GLINT_STRENGTH);
+        let uniforms = make_uniforms(16.0 / 9.0, [1.0; 3], None, true, 0.0, true, true, defaults);
         assert_eq!(
             uniforms.glint_matrix[2],
             megu_client_mesh::glint::GlintVariant::Item.scale()
@@ -3000,8 +3056,80 @@ mod tests {
             half_u,
             true,
             true,
+            defaults,
         );
         assert!((advanced.glint_matrix[0] + 0.5).abs() < 1e-4);
+    }
+
+    /// `Options.glintSpeed` / `Options.glintStrength` reach the uniform: the
+    /// speed scales the `setupGlintTexturing` clock and the strength *is*
+    /// `GlintAlpha`. A value the slider cannot produce falls back to the
+    /// shipped default instead of freezing the foil.
+    #[test]
+    fn custom_glint_options_reach_the_viewmodel_uniform() {
+        let custom = make_uniforms(
+            16.0 / 9.0,
+            [1.0; 3],
+            None,
+            true,
+            1.0,
+            true,
+            true,
+            (0.25, 1.0),
+        );
+        assert!((custom.glint_matrix[3] - 1.0).abs() < 1e-6);
+        let scroll = megu_client_mesh::glint::glint_scroll(1_000, 0.25);
+        assert!((custom.glint_matrix[0] + scroll[0]).abs() < 1e-6);
+        assert!((custom.glint_matrix[1] - scroll[1]).abs() < 1e-6);
+
+        let slow = make_uniforms(
+            16.0 / 9.0,
+            [1.0; 3],
+            None,
+            true,
+            1.0,
+            true,
+            true,
+            (0.125, 0.25),
+        );
+        let fast = make_uniforms(
+            16.0 / 9.0,
+            [1.0; 3],
+            None,
+            true,
+            1.0,
+            true,
+            true,
+            (0.5, 0.25),
+        );
+        assert!((slow.glint_matrix[3] - 0.25).abs() < 1e-6);
+        // Twice the speed, twice the scroll — the periods still come from
+        // `client-port`, not from the shader.
+        assert!((fast.glint_matrix[1] - slow.glint_matrix[1] * 4.0).abs() < 1e-6);
+
+        let degenerate = make_uniforms(
+            16.0 / 9.0,
+            [1.0; 3],
+            None,
+            true,
+            1.0,
+            true,
+            true,
+            (f32::NAN, f32::NAN),
+        );
+        let defaults = make_uniforms(
+            16.0 / 9.0,
+            [1.0; 3],
+            None,
+            true,
+            1.0,
+            true,
+            true,
+            (DEFAULT_GLINT_SPEED, DEFAULT_GLINT_STRENGTH),
+        );
+        assert_eq!(degenerate.glint_matrix[0], defaults.glint_matrix[0]);
+        assert_eq!(degenerate.glint_matrix[1], defaults.glint_matrix[1]);
+        assert_eq!(degenerate.glint_matrix[3], defaults.glint_matrix[3]);
     }
 
     #[test]

@@ -33,7 +33,8 @@ use megu_client_mesh::entity_rig::{
     ARMOR_SHELL_TINT_INDEX,
 };
 use megu_client_mesh::glint::{
-    glint_additive, glint_scroll, GlintVariant, DEFAULT_GLINT_STRENGTH, GLINT_ROLL_RADIANS,
+    glint_additive, glint_display_lift, glint_scroll, linear_to_srgb, srgb_to_linear, GlintVariant,
+    DEFAULT_GLINT_SPEED, DEFAULT_GLINT_STRENGTH, GLINT_ROLL_RADIANS,
 };
 use megu_client_mesh::vanilla_plus_3d::{ExtrudedMesh, ExtrudedQuad};
 use megu_client_mesh::RenderBackendPreference;
@@ -211,8 +212,9 @@ fn the_lane_package_matches_the_composed_depth_contract() {
 #[test]
 fn the_glint_matrix_animates_on_the_vanilla_cadence() {
     let view_proj = [[1.0; 4]; 4];
-    let first = overlay_uniforms(view_proj, [0.0; 3], 0.0, (0.0, 0.0));
-    let later = overlay_uniforms(view_proj, [0.0; 3], 1.0, (0.0, 0.0));
+    let defaults = (DEFAULT_GLINT_SPEED, DEFAULT_GLINT_STRENGTH);
+    let first = overlay_uniforms(view_proj, [0.0; 3], 0.0, (0.0, 0.0), defaults);
+    let later = overlay_uniforms(view_proj, [0.0; 3], 1.0, (0.0, 0.0), defaults);
     assert_ne!(
         (first.glint[0], first.glint[1]),
         (later.glint[0], later.glint[1]),
@@ -220,23 +222,39 @@ fn the_glint_matrix_animates_on_the_vanilla_cadence() {
     );
 
     // The values are `client-port::glint`'s, verbatim.
-    let scroll = glint_scroll(1_000, megu_client_mesh::glint::DEFAULT_GLINT_SPEED);
+    let scroll = glint_scroll(1_000, DEFAULT_GLINT_SPEED);
     assert!((later.glint[0] + scroll[0]).abs() < 1e-6);
     assert!((later.glint[1] - scroll[1]).abs() < 1e-6);
     assert_eq!(later.glint[2], GlintVariant::Armor.scale());
     assert_eq!(later.glint[2], 0.16);
     assert_ne!(later.glint[2], GlintVariant::Item.scale());
-    assert!((later.glint[3] - 0.75 * DEFAULT_GLINT_STRENGTH / DEFAULT_GLINT_STRENGTH).abs() < 1e-6);
+    assert!((later.glint[3] - DEFAULT_GLINT_STRENGTH).abs() < 1e-6);
     // `Rz(10°)` rides (cos, sin); the shader owns only the multiply.
     let (sin, cos) = GLINT_ROLL_RADIANS.sin_cos();
     assert!((later.glint_roll[0] - cos).abs() < 1e-6);
     assert!((later.glint_roll[1] - sin).abs() < 1e-6);
 
     // A degenerate clock pins the matrix instead of poisoning the uniform.
-    let pinned = overlay_uniforms(view_proj, [0.0; 3], f32::NAN, (0.0, 0.0));
+    let pinned = overlay_uniforms(view_proj, [0.0; 3], f32::NAN, (0.0, 0.0), defaults);
     assert_eq!(pinned.glint[0], 0.0);
     assert_eq!(pinned.glint[1], 0.0);
     assert_eq!(pinned.glint[2], 0.16);
+
+    // `Options.glintSpeed` / `Options.glintStrength` replace the hardcoded
+    // defaults: the speed scales the same clock, the strength *is*
+    // `GlintAlpha`.
+    let quarter = overlay_uniforms(
+        view_proj,
+        [0.0; 3],
+        1.0,
+        (0.0, 0.0),
+        (DEFAULT_GLINT_SPEED / 4.0, 0.25),
+    );
+    assert!((quarter.glint[3] - 0.25).abs() < 1e-6);
+    let quarter_scroll = glint_scroll(1_000, DEFAULT_GLINT_SPEED / 4.0);
+    assert!((quarter.glint[0] + quarter_scroll[0]).abs() < 1e-6);
+    assert!((quarter.glint[1] - quarter_scroll[1]).abs() < 1e-6);
+    assert!(quarter.glint[1] < later.glint[1]);
 }
 
 // ---------------------------------------------------------------------------
@@ -524,6 +542,12 @@ fn the_armor_shell_selection_is_the_armored_subset_only() {
 
 const PROBE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
+/// The composed world pass's target format — `renderer::OFFSCREEN_FORMAT`, and
+/// the format every glint probe has to measure: on an `Rgba8UnormSrgb`
+/// attachment the hardware decodes the glint texel and blends the result in
+/// linear light, which is exactly where the double-darkening lived.
+const PRODUCTION_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+
 struct Probe {
     ctx: megu_client_gpu::renderer::GpuDevice,
     pass: EntityOverlayPass,
@@ -536,9 +560,18 @@ struct Probe {
 
 impl Probe {
     fn new() -> Option<Self> {
+        Self::with_format(PROBE_FORMAT)
+    }
+
+    /// A probe on the production `Rgba8UnormSrgb` target.
+    fn new_production() -> Option<Self> {
+        Self::with_format(PRODUCTION_FORMAT)
+    }
+
+    fn with_format(format: wgpu::TextureFormat) -> Option<Self> {
         let ctx = gpu_device_for_test(RenderBackendPreference::Auto)?;
-        let pass = EntityOverlayPass::new(&ctx.device, &ctx.queue, PROBE_FORMAT);
-        let target = offscreen(&ctx.device);
+        let pass = EntityOverlayPass::new(&ctx.device, &ctx.queue, format);
+        let target = offscreen(&ctx.device, format);
         let depth = depth_target(&ctx.device);
         Some(Self {
             ctx,
@@ -588,8 +621,19 @@ impl Probe {
         self.pass.stage(&self.ctx.device, &self.ctx.queue, overlays);
     }
 
-    /// Render one frame and read the single pixel back.
+    /// Render one frame over an opaque black surface and read the pixel back.
     fn render(&mut self, clock_secs: f32) -> [u8; 4] {
+        self.render_on(clock_secs, None)
+    }
+
+    /// Render one frame over the surface `base` given as **format bytes** and
+    /// read the pixel back.
+    ///
+    /// The base is written with `write_texture` instead of a clear, so the
+    /// surface under the additive lane is the same display value on an
+    /// `Rgba8Unorm` and an `Rgba8UnormSrgb` target — no assumption about how a
+    /// clear colour is transcoded. `None` clears opaque black.
+    fn render_on(&mut self, clock_secs: f32, base: Option<[u8; 4]>) -> [u8; 4] {
         self.pass.write_frame_uniforms(
             &self.ctx.queue,
             IDENTITY_VIEW_PROJ,
@@ -599,6 +643,33 @@ impl Probe {
             // the render type, not the atmosphere.
             (0.0, 0.0),
         );
+        let load = match base {
+            Some(base) => {
+                self.ctx.queue.write_texture(
+                    self.target.as_image_copy(),
+                    &base,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: None,
+                        rows_per_image: None,
+                    },
+                    wgpu::Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                wgpu::LoadOp::Load
+            }
+            // Opaque black: an additive layer is measured directly, and the
+            // alpha channel shows whether the blend touched it.
+            None => wgpu::LoadOp::Clear(wgpu::Color {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            }),
+        };
         let view = self
             .target
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -618,15 +689,7 @@ impl Probe {
                     view: &view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        // Opaque black: an additive layer is measured directly,
-                        // and the alpha channel shows whether the blend touched
-                        // it.
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.0,
-                            g: 0.0,
-                            b: 0.0,
-                            a: 1.0,
-                        }),
+                        load,
                         store: wgpu::StoreOp::Store,
                     },
                     depth_slice: None,
@@ -650,7 +713,7 @@ impl Probe {
     }
 }
 
-fn offscreen(device: &wgpu::Device) -> wgpu::Texture {
+fn offscreen(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some("entity-overlay-probe-target"),
         size: wgpu::Extent3d {
@@ -661,8 +724,12 @@ fn offscreen(device: &wgpu::Device) -> wgpu::Texture {
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: PROBE_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        format,
+        // `COPY_DST` is what lets a probe lay down an arbitrary base surface
+        // before the additive lane draws over it.
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     })
 }
@@ -763,14 +830,63 @@ const QUARTER_SHEET: [u8; 16] = [
 /// scale, is `[1.3120316, 2.9418867]`.
 const RED_TEXEL_UV: [f32; 2] = [1.3120316, 2.9418867];
 
-/// `GLINT_TRANSPARENCY` on a real attachment: the glint adds its own colour
-/// squared times `GlintAlpha`, and leaves the target alpha alone.
+/// A real mid-tone glint texel. `misc/enchanted_glint_item.png`'s dominant
+/// colour is `(79, 37, 129)` and the entity sheet is darker still, so the
+/// purple mid-tones — not a saturated `255` — are what the lane has to get
+/// right. `255` is gamma-invariant and would hide an sRGB double-decode.
+const MID_TONE_TEXEL: [u8; 4] = [128, 64, 192, 255];
+
+/// The display bytes the additive lane re-encodes to for one surface and one
+/// texel: the `Rgba8UnormSrgb` attachment receives `client-port`'s
+/// `glint_additive` on top of the surface's linear value, and encodes the sum.
+fn lane_bytes(surface: [u8; 4], texel: [u8; 4], fade: f32) -> [i32; 3] {
+    let texel = [
+        f32::from(texel[0]) / 255.0,
+        f32::from(texel[1]) / 255.0,
+        f32::from(texel[2]) / 255.0,
+    ];
+    let base_linear = [
+        srgb_to_linear(f32::from(surface[0]) / 255.0),
+        srgb_to_linear(f32::from(surface[1]) / 255.0),
+        srgb_to_linear(f32::from(surface[2]) / 255.0),
+    ];
+    let addition = glint_additive(texel, fade);
+    let byte = |channel: usize| linear_to_srgb(base_linear[channel] + addition[channel]) * 255.0;
+    [
+        byte(0).round() as i32,
+        byte(1).round() as i32,
+        byte(2).round() as i32,
+    ]
+}
+
+/// The pre-fix math, kept as an executable witness: upload the sheet as
+/// `Rgba8UnormSrgb` (the hardware decodes it), let `SRC_COLOR, ONE` square the
+/// decoded value, and re-encode onto the same surface. This is `texel^4.4 ·
+/// fade²` at real purple mid-tones, and the probe must *not* produce it.
+fn double_darkened_bytes(surface: [u8; 4], texel: [u8; 4], fade: f32) -> [i32; 3] {
+    let byte = |channel: u8, base: u8| {
+        let base = srgb_to_linear(f32::from(base) / 255.0);
+        let decoded = srgb_to_linear(f32::from(channel) / 255.0);
+        let emitted = decoded * fade;
+        linear_to_srgb(base + emitted * emitted) * 255.0
+    };
+    [
+        byte(texel[0], surface[0]).round() as i32,
+        byte(texel[1], surface[1]).round() as i32,
+        byte(texel[2], surface[2]).round() as i32,
+    ]
+}
+
+/// `GLINT_TRANSPARENCY` on the **production** `Rgba8UnormSrgb` attachment: the
+/// lane adds the sRGB-linear decode of vanilla's display lift, so on a black
+/// surface the encoded bytes are exactly vanilla's `(texel · fade)²` bytes,
+/// and the target alpha is never touched.
 ///
-/// The expectation is `client-port::glint::glint_additive` — the owner the
-/// first-person pass reads too — not a number restated here.
+/// The expectation is `client-port::glint`'s, the owner the first-person pass
+/// reads too — not a number restated here.
 #[test]
 fn the_armor_glint_adds_its_colour_squared_and_keeps_alpha() {
-    let Some(probe) = Probe::new() else {
+    let Some(probe) = Probe::new_production() else {
         megu_client_gpu::renderer::skip_without_gpu("no Vulkan adapter");
         return;
     };
@@ -786,15 +902,13 @@ fn the_armor_glint_adds_its_colour_squared_and_keeps_alpha() {
     assert_eq!(probe.pass.quad_counts(), (1, 0));
     let pixel = probe.render(0.0);
 
-    let expected = glint_additive(
-        [1.0, 0.0, 0.0],
-        // `GlintAlpha` = `Options.glintStrength` default; no fog on the probe.
-        0.75,
-    );
-    let byte = |linear: f32| (linear * 255.0).round() as i32;
+    // `GlintAlpha` = `Options.glintStrength` default; no fog on the probe.
+    let fade = 0.75;
+    let lift = glint_display_lift([1.0, 0.0, 0.0], fade);
+    let expected = (lift[0] * 255.0).round() as i32;
     assert!(
-        (i32::from(pixel[0]) - byte(expected[0])).abs() <= 2,
-        "red must be the squared additive term {expected:?}, saw {pixel:?}"
+        (i32::from(pixel[0]) - expected).abs() <= 1,
+        "red must be vanilla's squared additive lift (byte {expected}), saw {pixel:?}"
     );
     assert_eq!(pixel[1], 0, "a red texel adds no green");
     assert_eq!(pixel[2], 0, "a red texel adds no blue");
@@ -802,8 +916,11 @@ fn the_armor_glint_adds_its_colour_squared_and_keeps_alpha() {
         pixel[3], 255,
         "GLINT_TRANSPARENCY is ZERO/ONE on alpha: the target alpha is untouched"
     );
+    // Squared, not raw: `(texel · fade)²` is far darker than `texel · fade`,
+    // and the sRGB target must still carry the squared value in its bytes.
+    let raw = (fade * 255.0).round() as i32;
     assert!(
-        (i32::from(pixel[0]) - byte(expected[0])).abs() < (i32::from(pixel[0]) - byte(0.75)).abs(),
+        (i32::from(pixel[0]) - expected).abs() < (i32::from(pixel[0]) - raw).abs(),
         "the lane must add the squared term, not the raw texel"
     );
 }
@@ -812,7 +929,7 @@ fn the_armor_glint_adds_its_colour_squared_and_keeps_alpha() {
 /// samples a different texel one clock step later, without any restaging.
 #[test]
 fn the_glint_texture_scrolls_between_frames_on_the_device() {
-    let Some(probe) = Probe::new() else {
+    let Some(probe) = Probe::new_production() else {
         megu_client_gpu::renderer::skip_without_gpu("no Vulkan adapter");
         return;
     };
@@ -841,6 +958,160 @@ fn the_glint_texture_scrolls_between_frames_on_the_device() {
     assert!(
         later[1] > 100,
         "seven seconds later the matrix samples a lighter texel, saw {later:?}"
+    );
+}
+
+/// W2-GFX-GLINT-SRGB: a **mid-tone** texel on the production
+/// `Rgba8UnormSrgb` target, over a black surface and over a mid-tone one.
+///
+/// Vanilla has no sRGB pipeline: `rendertype_armor_entity_glint.fsh` samples
+/// the raw bytes and `SRC_COLOR, ONE` adds `(texel · fade)²` to the display
+/// value. Uploading the sheet as `Rgba8UnormSrgb` decoded the texel in
+/// hardware and squared the decoded value again, so a `[128, 64, 192]` texel
+/// added `texel^4.4 · fade²` — 0.026/0.0015/0.156 in linear light where the
+/// display-space lift needs 0.142/0.035/0.319 (`(texel · fade)²`), i.e. a
+/// glint that all but vanished at the real purple mid-tones.
+///
+/// With the sheet bound as raw bytes and the lane emitting
+/// `sqrt(srgb_to_linear((texel · fade)²))`, the hardware's linear-space add
+/// re-encodes to vanilla's bytes on black — this test fails on the old math on
+/// every channel — and to the conservative linear-light lift on a lit surface.
+#[test]
+fn the_srgb_target_glint_adds_the_display_lift_in_linear_light() {
+    let Some(probe) = Probe::new_production() else {
+        megu_client_gpu::renderer::skip_without_gpu("no Vulkan adapter");
+        return;
+    };
+    let mut probe = probe.with_glint_sheet(1, 1, &MID_TONE_TEXEL);
+    let mesh = ndc_quad([0.5, 0.5]);
+    probe.stage(&[EntityAdditiveOverlay {
+        mesh: &mesh,
+        origin: [0.0; 3],
+        uv: None,
+        tint: [1.0; 3],
+        lane: EntityOverlayLane::ArmorGlint,
+    }]);
+    let fade = 0.75;
+    let texel = [
+        f32::from(MID_TONE_TEXEL[0]) / 255.0,
+        f32::from(MID_TONE_TEXEL[1]) / 255.0,
+        f32::from(MID_TONE_TEXEL[2]) / 255.0,
+    ];
+
+    // Dark surface: byte-exact vanilla, because the sRGB encode of the
+    // sRGB-linear decode of the lift *is* the lift.
+    let dark = probe.render_on(0.0, None);
+    let vanilla = glint_display_lift(texel, fade);
+    for channel in 0..3 {
+        let want = (vanilla[channel] * 255.0).round() as i32;
+        assert!(
+            (i32::from(dark[channel]) - want).abs() <= 1,
+            "black surface, channel {channel}: vanilla display byte {want}, saw {dark:?}"
+        );
+    }
+    assert_eq!(dark, [36, 9, 81, 255], "the mid-tone texel's vanilla bytes");
+    let stale = double_darkened_bytes([0, 0, 0, 255], MID_TONE_TEXEL, fade);
+    assert_eq!(stale, [45, 5, 110], "the pre-fix math, for the record");
+    assert!(
+        (i32::from(dark[2]) - stale[2]).abs() >= 8,
+        "the double-decoded blue term must not be what the lane emits (saw {dark:?})"
+    );
+
+    // Mid-tone surface: the lane receives the sRGB-linear decode of the same
+    // display lift, which re-encodes to `client-port`'s composite — never to
+    // the double-darkened value.
+    let surface = [128, 128, 128, 255];
+    let mid = probe.render_on(0.0, Some(surface));
+    let want = lane_bytes(surface, MID_TONE_TEXEL, fade);
+    for channel in 0..3 {
+        assert!(
+            (i32::from(mid[channel]) - want[channel]).abs() <= 2,
+            "mid-tone surface, channel {channel}: expected {want:?}, saw {mid:?}"
+        );
+        assert!(
+            mid[channel] >= surface[channel],
+            "an additive lane can only lift the surface (saw {mid:?})"
+        );
+    }
+    assert!(
+        mid[0] > surface[0] && mid[2] > surface[2],
+        "the foil must be visible on a lit surface, saw {mid:?}"
+    );
+    let stale = double_darkened_bytes(surface, MID_TONE_TEXEL, fade);
+    assert!(
+        (i32::from(mid[2]) - stale[2]).abs() >= 8,
+        "the double-darkened blue term {stale:?} must not reach the target"
+    );
+    assert_eq!(mid[3], 255, "the blend leaves the surface alpha alone");
+}
+
+/// `set_glint_options` reaches the uniform buffer the shader samples: the
+/// strength *is* `GlintAlpha` and the speed scales the `setupGlintTexturing`
+/// clock, so both change the pixels without restaging geometry.
+#[test]
+fn glint_options_reach_the_frame_uniform_and_the_pixels() {
+    let Some(probe) = Probe::new_production() else {
+        megu_client_gpu::renderer::skip_without_gpu("no Vulkan adapter");
+        return;
+    };
+    let mut probe = probe.with_glint_sheet(4, 1, &QUARTER_SHEET);
+    let mesh = ndc_quad(RED_TEXEL_UV);
+    probe.stage(&[EntityAdditiveOverlay {
+        mesh: &mesh,
+        origin: [0.0; 3],
+        uv: None,
+        tint: [1.0; 3],
+        lane: EntityOverlayLane::ArmorGlint,
+    }]);
+
+    // Defaults are the shipped vanilla options.
+    assert_eq!(
+        probe.pass.glint_options(),
+        (DEFAULT_GLINT_SPEED, DEFAULT_GLINT_STRENGTH)
+    );
+    probe.render(1.0);
+    let defaults = probe.pass.uniforms();
+    assert!((defaults.glint[3] - DEFAULT_GLINT_STRENGTH).abs() < 1e-6);
+
+    // A custom speed scales the same clock.
+    probe.pass.set_glint_options(0.125, 1.0);
+    assert_eq!(probe.pass.glint_options(), (0.125, 1.0));
+    probe.render(1.0);
+    let uniforms = probe.pass.uniforms();
+    assert!((uniforms.glint[3] - 1.0).abs() < 1e-6);
+    let scroll = glint_scroll(1_000, 0.125);
+    assert!((uniforms.glint[0] + scroll[0]).abs() < 1e-6);
+    assert!((uniforms.glint[1] - scroll[1]).abs() < 1e-6);
+    assert_ne!(
+        uniforms.glint[0], defaults.glint[0],
+        "the speed moved the clock"
+    );
+
+    // At clock zero the matrix pins to the red texel whatever the speed is, so
+    // the two strengths are directly comparable: 1.0 adds `texel²` and reaches
+    // white, the shipped 0.75 adds `(0.75 · texel)²`.
+    probe.pass.set_glint_options(0.125, 1.0);
+    let strong = probe.render(0.0);
+    probe.pass.set_glint_options(0.125, DEFAULT_GLINT_STRENGTH);
+    let dim = probe.render(0.0);
+    assert_eq!(strong, [255, 0, 0, 255], "full GlintAlpha adds all of it");
+    assert_eq!(dim[3], 255, "the blend still leaves alpha alone");
+    assert!(
+        dim[0] < strong[0],
+        "a weaker GlintAlpha adds less ({dim:?} vs {strong:?})"
+    );
+
+    // `Glint Strength` at its minimum: the lane paints nothing at all.
+    probe.pass.set_glint_options(0.125, 0.0);
+    let off = probe.render(0.0);
+    assert_eq!(off, [0, 0, 0, 255], "zero strength adds zero lift");
+
+    // A value the slider cannot produce falls back to the shipped default
+    // instead of freezing the foil.
+    probe.pass.set_glint_options(f32::NAN, f32::INFINITY);
+    assert_eq!(
+        probe.pass.glint_options(),
+        (DEFAULT_GLINT_SPEED, DEFAULT_GLINT_STRENGTH)
     );
 }
 

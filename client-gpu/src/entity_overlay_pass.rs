@@ -20,25 +20,39 @@
 //!   vertexColor`, the composite state binds no light map and no overlay
 //!   coordinate, and `ADDITIVE_TRANSPARENCY` is `blendFunc(ONE, ONE)`.
 //!
-//! This module is the single owner of both: it decides what the transported
-//! [`EntityVisualLayers`] facts paint, builds the overlay vertex streams
-//! (bounded per lane by [`MAX_OVERLAY_QUADS`]), and records the two pipelines.
-//! The glint matrix cadence is *not* re-derived here — [`overlay_uniforms`]
-//! calls [`megu_client_mesh::glint`], the same owner the first-person pass
-//! uses.
+//! Colour space: vanilla has no sRGB pipeline, so both the sampled texel and
+//! the addition are *display* values. The glint lane uploads its sheet as raw
+//! gamma bytes ([`create_linear_data_texture`], never `Rgba8UnormSrgb`) and
+//! emits `sqrt(srgb_to_linear((texel · fade)²))`, so the `SRC_COLOR, ONE`
+//! square — which the hardware applies in linear light on an `Rgba8UnormSrgb`
+//! target — lands on the sRGB-linear decode of vanilla's display-space lift. On
+//! a black surface that is byte-exact vanilla; over a lit surface an additive
+//! lane cannot be exact (the linear value a display lift needs depends on the
+//! destination), so it stays conservative: never brighter than vanilla. See
+//! [`megu_client_mesh::glint`] for the derivation and
+//! [`EntityOverlayPass::set_glint_options`] for `Options.glintSpeed` /
+//! `Options.glintStrength`.
+//!
+//! This module is the single owner of both render types: it decides what the
+//! transported [`EntityVisualLayers`] facts paint, builds the overlay vertex
+//! streams (bounded per lane by [`MAX_OVERLAY_QUADS`]), and records the two
+//! pipelines. The glint matrix cadence is *not* re-derived here —
+//! [`overlay_uniforms`] calls [`megu_client_mesh::glint`], the same owner the
+//! first-person pass uses.
 //!
 //! Deferred: the equivalent 2D item-icon foil layer, which composites over the
 //! GUI sprite sheet instead of world geometry.
 
 use megu_client_mesh::glint::{
-    glint_fade, glint_scroll, GlintVariant, DEFAULT_GLINT_SPEED, DEFAULT_GLINT_STRENGTH,
-    GLINT_ROLL_RADIANS,
+    glint_fade, glint_scroll, glint_speed_or_default, glint_strength_or_default, GlintVariant,
+    DEFAULT_GLINT_SPEED, DEFAULT_GLINT_STRENGTH, GLINT_ROLL_RADIANS,
 };
 use megu_client_mesh::vanilla_plus_3d::ExtrudedMesh;
 
 use crate::entity_appearance::{EntityOverlayLayer, EntityVisualLayers};
 use crate::gpu_texture::{
-    create_srgb_color_texture, linear_color_sampler, pixel_art_sampler, write_rgba8_subresource,
+    create_linear_data_texture, create_srgb_color_texture, linear_color_sampler, pixel_art_sampler,
+    write_rgba8_subresource,
 };
 
 /// Per-lane quad ceiling. Every lane keeps its own bound so a crowded glint
@@ -358,24 +372,31 @@ impl Default for EntityOverlayUniforms {
     }
 }
 
+/// `Options.glintSpeed` / `Options.glintStrength` as the vanilla defaults.
+pub const DEFAULT_GLINT_OPTIONS: (f32, f32) = (DEFAULT_GLINT_SPEED, DEFAULT_GLINT_STRENGTH);
+
 /// Build the frame uniform for one frame.
 ///
 /// `clock_secs` is `Util.getMillis() / 1000`; the scroll periods, the entity
 /// scale, the roll and `GlintAlpha` all come from [`megu_client_mesh::glint`],
-/// the owner the first-person pass reads too. A non-finite or negative clock
-/// pins the matrix at phase zero instead of poisoning the uniform.
+/// the owner the first-person pass reads too. `glint` is the pass's
+/// `(Options.glintSpeed, Options.glintStrength)` pair — see
+/// [`EntityOverlayPass::set_glint_options`] and [`DEFAULT_GLINT_OPTIONS`]. A
+/// non-finite or negative clock pins the matrix at phase zero instead of
+/// poisoning the uniform.
 pub fn overlay_uniforms(
     view_proj: [[f32; 4]; 4],
     camera_pos: [f32; 3],
     clock_secs: f32,
     fog: (f32, f32),
+    glint: (f32, f32),
 ) -> EntityOverlayUniforms {
     let millis = if clock_secs.is_finite() && clock_secs > 0.0 {
         (f64::from(clock_secs) * 1000.0) as u64
     } else {
         0
     };
-    let scroll = glint_scroll(millis, DEFAULT_GLINT_SPEED);
+    let scroll = glint_scroll(millis, glint_speed_or_default(glint.0));
     let (roll_sin, roll_cos) = GLINT_ROLL_RADIANS.sin_cos();
     let finite = |value: f32, fallback: f32| {
         if value.is_finite() {
@@ -396,7 +417,7 @@ pub fn overlay_uniforms(
             -scroll[0],
             scroll[1],
             GlintVariant::Armor.scale(),
-            glint_fade(DEFAULT_GLINT_STRENGTH, 1.0),
+            glint_fade(glint_strength_or_default(glint.1), 1.0),
         ],
         glint_roll: [roll_cos, roll_sin, 0.0, 0.0],
         // A non-positive span (the default) means "no fog" to the shader, so
@@ -411,8 +432,11 @@ pub fn overlay_uniforms(
 /// `emissive_fs` reproduces `rendertype_eyes.{vsh,fsh}`. Neither stage binds a
 /// light map, an overlay coordinate, a normal or a point light, which is what
 /// makes the lane unlit-fullbright by construction rather than by a brightness
-/// constant.
-pub const ENTITY_OVERLAY_WGSL: &str = r#"
+/// constant. The sRGB transfer helpers come from
+/// [`megu_client_mesh::wgsl_with_srgb_decode`]; `glint_fs` needs the decode half
+/// because its addition is expressed in linear light.
+pub const ENTITY_OVERLAY_WGSL: &str = megu_client_mesh::wgsl_with_srgb_decode!(
+    r#"
 struct OverlayFrame {
     view_proj: mat4x4<f32>,
     camera_pos: vec4<f32>,
@@ -487,7 +511,16 @@ fn glint_fs(in: OverlayFragment) -> @location(0) vec4<f32> {
         discard;
     }
     let fade = linear_fog_fade(in.distance, frame.fog.x, frame.fog.y) * frame.glint.w;
-    return vec4<f32>(texel.rgb * fade, texel.a);
+    // The sheet is uploaded as `Rgba8Unorm`, so `texel.rgb` *is* vanilla's
+    // `texel_srgb`, not an sRGB-decoded value.
+    let lift = texel.rgb * fade;
+    // Vanilla has no sRGB pipeline: `GLINT_TRANSPARENCY` adds `(texel · fade)²`
+    // to the display value. The attachment here is `Rgba8UnormSrgb`, where the
+    // hardware blends in linear light and re-encodes the sum, so the term to
+    // add is the sRGB-linear decode of that lift. `SRC_COLOR, ONE` squares the
+    // emission before adding it, hence the square root.
+    let addition = srgb_to_linear_rgb(lift * lift);
+    return vec4<f32>(sqrt(max(addition, vec3<f32>(0.0))), texel.a);
 }
 
 @fragment
@@ -499,7 +532,8 @@ fn emissive_fs(in: OverlayFragment) -> @location(0) vec4<f32> {
     let fade = linear_fog_fade(in.distance, frame.fog.x, frame.fog.y);
     return vec4<f32>(texel.rgb * in.tint.rgb * fade, texel.a * in.tint.a);
 }
-"#;
+"#
+);
 
 /// One GPU-resident lane: its vertex/index ring and how many indices to draw.
 struct OverlayRing {
@@ -560,6 +594,10 @@ pub struct EntityOverlayPass {
     atlas_bind_group: wgpu::BindGroup,
     rings: [Option<OverlayRing>; 2],
     quad_counts: (usize, usize),
+    /// `Options.glintSpeed` — the `setupGlintTexturing` clock scale.
+    glint_speed: f32,
+    /// `Options.glintStrength` — `GlintAlpha`, the fragment fade.
+    glint_strength: f32,
 }
 
 impl EntityOverlayPass {
@@ -718,6 +756,8 @@ impl EntityOverlayPass {
             atlas_bind_group,
             rings: [None, None],
             quad_counts: (0, 0),
+            glint_speed: DEFAULT_GLINT_SPEED,
+            glint_strength: DEFAULT_GLINT_STRENGTH,
         }
     }
 
@@ -751,6 +791,12 @@ impl EntityOverlayPass {
     /// Upload `misc/enchanted_glint_entity.png`. Returns `false` for a
     /// malformed image, in which case the lane keeps its fallback binding and
     /// paints nothing.
+    ///
+    /// The sheet is bound as **raw gamma bytes** (`Rgba8Unorm`): vanilla's
+    /// `rendertype_armor_entity_glint.fsh` samples the display value and
+    /// `GLINT_TRANSPARENCY` squares it, so an `Rgba8UnormSrgb` upload would
+    /// decode the texel once in hardware and the blend would square the decoded
+    /// value a second time (`texel_srgb^4.4 · fade²`).
     pub fn upload_glint_texture(
         &mut self,
         device: &wgpu::Device,
@@ -762,7 +808,7 @@ impl EntityOverlayPass {
         if width == 0 || height == 0 || rgba.len() != (width as usize * height as usize * 4) {
             return false;
         }
-        let texture = create_srgb_color_texture(device, "entity-overlay-glint", width, height, 1);
+        let texture = create_linear_data_texture(device, "entity-overlay-glint", width, height, 1);
         write_rgba8_subresource(queue, texture.as_image_copy(), texture.size(), rgba);
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         self.glint_bind_group = self.bind_group(
@@ -873,9 +919,33 @@ impl EntityOverlayPass {
         clock_secs: f32,
         fog: (f32, f32),
     ) {
-        let uniforms = overlay_uniforms(view_proj, camera_pos, clock_secs, fog);
+        let uniforms = overlay_uniforms(
+            view_proj,
+            camera_pos,
+            clock_secs,
+            fog,
+            (self.glint_speed, self.glint_strength),
+        );
         self.uniforms = uniforms;
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+    }
+
+    /// Feed the two vanilla glint options: `Options.glintSpeed` (the
+    /// `setupGlintTexturing` clock scale) and `Options.glintStrength`
+    /// (`GlintAlpha`).
+    ///
+    /// Without a call the lane keeps [`DEFAULT_GLINT_OPTIONS`], so a caller that
+    /// has no settings source still renders the shipped appearance. A value the
+    /// slider cannot produce sanitizes to the shipped default instead of
+    /// poisoning the matrix.
+    pub fn set_glint_options(&mut self, speed: f32, strength: f32) {
+        self.glint_speed = glint_speed_or_default(speed);
+        self.glint_strength = glint_strength_or_default(strength);
+    }
+
+    /// The `(Options.glintSpeed, Options.glintStrength)` pair this pass holds.
+    pub fn glint_options(&self) -> (f32, f32) {
+        (self.glint_speed, self.glint_strength)
     }
 
     /// Record both lanes into the composed world pass. Returns how many draws
@@ -904,5 +974,63 @@ impl EntityOverlayPass {
             draws += 1;
         }
         draws
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const IDENTITY: [[f32; 4]; 4] = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+
+    /// The lane ships the vanilla options until a caller forwards its own, and
+    /// `overlay_uniforms` is the only place either option enters the uniform:
+    /// `glint.w` is `GlintAlpha`, `glint.xy` is the clock scaled by
+    /// `glintSpeed`.
+    #[test]
+    fn custom_glint_options_reach_the_uniform_buffer() {
+        let defaults = overlay_uniforms(IDENTITY, [0.0; 3], 1.0, (0.0, 0.0), DEFAULT_GLINT_OPTIONS);
+        assert_eq!(DEFAULT_GLINT_OPTIONS, (0.5, 0.75));
+        assert!((defaults.glint[3] - 0.75).abs() < 1e-6);
+
+        // A custom strength is the whole of `GlintAlpha`; the entity scale and
+        // the clock keep their own owners.
+        let stronger = overlay_uniforms(IDENTITY, [0.0; 3], 1.0, (0.0, 0.0), (0.5, 1.0));
+        assert!((stronger.glint[3] - 1.0).abs() < 1e-6);
+        let weaker = overlay_uniforms(IDENTITY, [0.0; 3], 1.0, (0.0, 0.0), (0.5, 0.25));
+        assert!((weaker.glint[3] - 0.25).abs() < 1e-6);
+        assert_eq!(stronger.glint[2], GlintVariant::Armor.scale());
+
+        // A custom speed scales the `setupGlintTexturing` clock: at one second
+        // the phase is `ms · speed · 8`, so four times the speed advances the
+        // translation by four times as much.
+        let slow = overlay_uniforms(IDENTITY, [0.0; 3], 1.0, (0.0, 0.0), (0.125, 0.75));
+        let fast = overlay_uniforms(IDENTITY, [0.0; 3], 1.0, (0.0, 0.0), (0.5, 0.75));
+        let slow_scroll = glint_scroll(1_000, 0.125);
+        assert!((slow.glint[0] + slow_scroll[0]).abs() < 1e-6);
+        assert!((slow.glint[1] - slow_scroll[1]).abs() < 1e-6);
+        assert!(fast.glint[0].abs() > (slow.glint[0].abs() * 3.5));
+        assert!((fast.glint[1] - (slow.glint[1] * 4.0)).abs() < 1e-6);
+
+        // A value the slider cannot produce falls back to the shipped default
+        // rather than pinning the matrix at zero.
+        let degenerate = overlay_uniforms(
+            IDENTITY,
+            [0.0; 3],
+            1.0,
+            (0.0, 0.0),
+            (f32::NAN, f32::INFINITY),
+        );
+        assert_eq!(degenerate.glint[0], fast.glint[0]);
+        assert_eq!(degenerate.glint[1], fast.glint[1]);
+        assert!((degenerate.glint[3] - 0.75).abs() < 1e-6);
+        // Strength cannot exceed one: `GlintAlpha` is a fade.
+        let clamped = overlay_uniforms(IDENTITY, [0.0; 3], 1.0, (0.0, 0.0), (0.5, 4.0));
+        assert!((clamped.glint[3] - 1.0).abs() < 1e-6);
     }
 }
