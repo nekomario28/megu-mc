@@ -1,0 +1,915 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+//! Provenance-checked reader for the pinned 1.21.1 client graphics facts.
+//!
+//! `tools/vanilla_graphics_facts.py` derives
+//! `assets/vanilla_graphics_facts_1211.json` from the player's own client jar
+//! (archive members for the resource tier, `javap` over the pinned official
+//! mappings for the bytecode tier). This module is the **only** production
+//! reader of that artifact: no other file opens the JSON, so a stale table
+//! cannot creep back in beside it.
+//!
+//! Sections read here, each of which must name its derivation in the artifact:
+//!
+//! - `dyes` — `DyeColor.<clinit>` declaration order, serialized names, sRGB
+//! - `mob_effects` — `MobEffects.<clinit>` order, category, particle colour,
+//!   icon sprite id
+//! - `dyed_entity_textures` — the dye-parameterised `entity/bed/*`,
+//!   `entity/shulker/shulker_*` and `entity/llama/decor/*` texture members
+//! - `redstone_wire_tint` — the 16 power colours
+//! - `block_tint_providers` — `BlockColors.createDefault()` registrations
+//!
+//! A consumer that cannot read a fact renders the documented no-fact path
+//! (untinted, unnamed, no icon). There is no approximate stand-in: the whole
+//! artifact is either parsed and validated, or [`active`] answers `None` and
+//! [`unavailable_reason`] says why.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use megu_core::json::{parse_json_with_limits, JsonLimits, JsonValue};
+
+/// Artifact file name, inside the host's `assets/` directory.
+pub const ARTIFACT: &str = "vanilla_graphics_facts_1211.json";
+/// Artifact path relative to the repository (or game) root.
+pub const ARTIFACT_RELATIVE: &str = "assets/vanilla_graphics_facts_1211.json";
+/// Schema the reader understands; the extractor bumps it on a shape change.
+pub const SUPPORTED_FORMAT: u64 = 1;
+/// Version the artifact must have been generated for.
+pub const MINECRAFT: &str = "1.21.1";
+/// The generator named in the artifact header.
+pub const GENERATOR: &str = "tools/vanilla_graphics_facts.py";
+
+const MAX_ARTIFACT_BYTES: usize = 4 * 1024 * 1024;
+const JSON_LIMITS: JsonLimits = JsonLimits {
+    max_depth: 16,
+    max_nodes: 400_000,
+    max_bytes: MAX_ARTIFACT_BYTES,
+};
+
+/// `FoliageColor.getEvergreenColor()` — `dcq.a()` in the pinned jar.
+pub const FOLIAGE_EVERGREEN: u32 = 0x619961;
+/// `FoliageColor.getBirchColor()` — `dcq.b()` in the pinned jar.
+pub const FOLIAGE_BIRCH: u32 = 0x80A755;
+
+/// A refused artifact, input or self-check.
+#[derive(Debug, PartialEq, Eq)]
+pub struct FactsError(String);
+
+impl FactsError {
+    fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+impl std::fmt::Display for FactsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Where the live facts came from, so a diagnostic can name the input.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FactsSource {
+    pub path: PathBuf,
+    pub format: u64,
+    pub minecraft: String,
+    pub generated_by: String,
+    pub extractor_version: u64,
+    pub jar_sha1: String,
+    pub mappings_sha256: Option<String>,
+}
+
+/// The three biome colormap lanes `BlockColors` registers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BiomeTint {
+    Grass,
+    Foliage,
+    Water,
+}
+
+/// How one registered block tint resolves, derived from the provider's kinds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TintSource {
+    /// Sample the biome colormap for this lane.
+    Biome(BiomeTint),
+    /// A constant `0xRRGGBB` the lambda returns in a loaded world.
+    Constant(u32),
+    /// `RedStoneWireBlock.getColorForPower(state.getValue(POWER))`; the caller
+    /// reads the `power` property and [`VisualFacts::wire_color`].
+    RedstonePower,
+    /// A shape this slice cannot express (stem age gradient, unclassified).
+    Unsupported,
+}
+
+/// One field of `BlockColors`' lambda evidence, as the extractor names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TintKind {
+    Constant,
+    Grass,
+    GrassConstant,
+    Foliage,
+    FoliageConstant,
+    FoliageEvergreenConstant,
+    FoliageBirchConstant,
+    Water,
+    StemAge,
+    RedstonePower,
+    /// `tintIndex == 0` answers `-1`, i.e. that index carries no tint.
+    TintIndexNegative,
+    Unclassified,
+}
+
+impl TintKind {
+    fn parse(kind: &str) -> Option<Self> {
+        Some(match kind {
+            "constant" => Self::Constant,
+            "grass" => Self::Grass,
+            "grass_constant" => Self::GrassConstant,
+            "foliage" => Self::Foliage,
+            "foliage_constant" => Self::FoliageConstant,
+            "foliage_evergreen_constant" => Self::FoliageEvergreenConstant,
+            "foliage_birch_constant" => Self::FoliageBirchConstant,
+            "water" => Self::Water,
+            "stem_age" => Self::StemAge,
+            "redstone_power" => Self::RedstonePower,
+            "tint_index_negative" => Self::TintIndexNegative,
+            "unclassified" => Self::Unclassified,
+            _ => return None,
+        })
+    }
+}
+
+/// One `BlockColors.createDefault()` registration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TintProvider {
+    pub blocks: Vec<String>,
+    pub kinds: Vec<TintKind>,
+    /// Lambda integer constants in bytecode order, alpha stripped (`0xRRGGBB`).
+    pub constants: Vec<u32>,
+    pub tint_index_gated: bool,
+    pub returns_missing: bool,
+}
+
+impl TintProvider {
+    /// How the tint resolves. Kind names follow the vanilla callee that
+    /// produced them, so the order here is precedence, not bytecode order.
+    pub fn source(&self) -> TintSource {
+        let has = |kind: TintKind| self.kinds.contains(&kind);
+        if has(TintKind::RedstonePower) {
+            return TintSource::RedstonePower;
+        }
+        if has(TintKind::Grass) || has(TintKind::GrassConstant) {
+            return TintSource::Biome(BiomeTint::Grass);
+        }
+        if has(TintKind::Foliage) || has(TintKind::FoliageConstant) {
+            return TintSource::Biome(BiomeTint::Foliage);
+        }
+        if has(TintKind::FoliageBirchConstant) {
+            return TintSource::Constant(FOLIAGE_BIRCH);
+        }
+        if has(TintKind::FoliageEvergreenConstant) {
+            return TintSource::Constant(FOLIAGE_EVERGREEN);
+        }
+        if has(TintKind::Water) {
+            return TintSource::Biome(BiomeTint::Water);
+        }
+        if has(TintKind::Constant) {
+            // Constants arrive in bytecode order. The one multi-constant
+            // registration is `lily_pad`, `fhq.b`: `world == null ? 0x71C35C :
+            // 0x208030`, so the in-world answer is the last one.
+            return match self.constants.last() {
+                Some(rgb) => TintSource::Constant(*rgb),
+                None => TintSource::Unsupported,
+            };
+        }
+        TintSource::Unsupported
+    }
+}
+
+/// One `DyeColor` row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dye {
+    pub id: u8,
+    pub name: String,
+    /// `DyeColor`'s diffuse colour int: what `getTextureDiffuseColors()` divides
+    /// by 255, and what bed/shulker/llama sheets are parameterised by.
+    pub srgb: u32,
+}
+
+/// Vanilla's three `MobEffectCategory` constants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EffectCategory {
+    Beneficial,
+    Harmful,
+    Neutral,
+}
+
+/// One `MobEffects.<clinit>` row, in registry order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Effect {
+    pub id: String,
+    pub sprite: String,
+    pub category: EffectCategory,
+    /// The effect's particle colour (`new MobEffect(name, category, color)`).
+    pub rgb: u32,
+}
+
+/// The parsed artifact.
+#[derive(Debug)]
+pub struct VisualFacts {
+    source: FactsSource,
+    dyes: Vec<Dye>,
+    dye_by_name: BTreeMap<String, u8>,
+    dyed_entity_textures: BTreeMap<String, BTreeMap<String, String>>,
+    effects: Vec<Effect>,
+    effect_by_name: BTreeMap<String, i32>,
+    wire_rgb: [u32; 16],
+    tint_providers: Vec<TintProvider>,
+    tint_by_block: BTreeMap<String, usize>,
+}
+
+impl VisualFacts {
+    /// Parse and validate one artifact document.
+    pub fn parse(text: &str, path: &Path) -> Result<Self, FactsError> {
+        let root = parse_json_with_limits(text, JSON_LIMITS, true)
+            .map_err(|error| FactsError::new(format!("not valid JSON: {error}")))?;
+        if !matches!(root, JsonValue::Object(_)) {
+            return Err(FactsError::new("top level is not an object"));
+        }
+        let format = number(&root, "format")?;
+        if format != SUPPORTED_FORMAT {
+            return Err(FactsError::new(format!(
+                "format {format} is not the supported {SUPPORTED_FORMAT}"
+            )));
+        }
+        let minecraft = string(&root, "minecraft")?.to_owned();
+        if minecraft != MINECRAFT {
+            return Err(FactsError::new(format!(
+                "artifact is for minecraft {minecraft}, expected {MINECRAFT}"
+            )));
+        }
+        let generated_by = string(&root, "generated_by")?.to_owned();
+        if generated_by != GENERATOR {
+            return Err(FactsError::new(format!(
+                "artifact was generated by {generated_by:?}, expected {GENERATOR}"
+            )));
+        }
+        let extractor_version = number(&root, "extractor_version")?;
+        let jar_sha1 = string(&root, "jar_sha1")?.to_owned();
+        let source = FactsSource {
+            path: path.to_path_buf(),
+            format,
+            minecraft,
+            generated_by,
+            extractor_version,
+            jar_sha1,
+            mappings_sha256: root
+                .get("mappings_sha256")
+                .and_then(JsonValue::as_str)
+                .map(str::to_owned),
+        };
+        // Every section we read has to name its derivation: that is the whole
+        // point of the artifact, so a hand-assembled table is refused.
+        let derivation = root
+            .get("derivation")
+            .and_then(JsonValue::as_object)
+            .ok_or_else(|| FactsError::new("no derivation map"))?;
+        for section in [
+            "dyes",
+            "mob_effects",
+            "dyed_entity_textures",
+            "redstone_wire_tint",
+            "block_tint_providers",
+        ] {
+            let named = derivation.iter().any(|(name, value)| {
+                name == section && value.as_str().is_some_and(|tier| !tier.is_empty())
+            });
+            if !named {
+                return Err(FactsError::new(format!(
+                    "section {section} names no derivation"
+                )));
+            }
+            if root.get(section).is_none() {
+                return Err(FactsError::new(format!("section {section} is missing")));
+            }
+        }
+
+        let (dyes, dye_by_name) = parse_dyes(root.get("dyes").unwrap())?;
+        let (effects, effect_by_name) = parse_effects(root.get("mob_effects").unwrap())?;
+        let dyed_entity_textures = parse_dyed_textures(root.get("dyed_entity_textures").unwrap())?;
+        let wire_rgb = parse_wire(root.get("redstone_wire_tint").unwrap())?;
+        let (tint_providers, tint_by_block) =
+            parse_tint_providers(root.get("block_tint_providers").unwrap())?;
+        Ok(Self {
+            source,
+            dyes,
+            dye_by_name,
+            dyed_entity_textures,
+            effects,
+            effect_by_name,
+            wire_rgb,
+            tint_providers,
+            tint_by_block,
+        })
+    }
+
+    /// Read one artifact from disk.
+    pub fn load(path: &Path) -> Result<Self, FactsError> {
+        let raw = std::fs::read(path)
+            .map_err(|error| FactsError::new(format!("cannot read: {error}")))?;
+        let text = std::str::from_utf8(&raw)
+            .map_err(|error| FactsError::new(format!("not UTF-8: {error}")))?;
+        Self::parse(text, path)
+    }
+
+    pub fn source(&self) -> &FactsSource {
+        &self.source
+    }
+
+    /// `DyeColor` ordinal for a serialized dye name (`"light_blue"` -> `3`).
+    pub fn dye_ordinal(&self, name: &str) -> Option<u8> {
+        self.dye_by_name.get(name).copied()
+    }
+
+    /// Serialized dye name for an ordinal.
+    pub fn dye_name(&self, ordinal: u8) -> Option<&str> {
+        self.dyes
+            .get(usize::from(ordinal))
+            .map(|dye| dye.name.as_str())
+    }
+
+    /// `DyeColor`'s diffuse colour, `0xRRGGBB`.
+    pub fn dye_srgb(&self, name: &str) -> Option<u32> {
+        self.dye_ordinal(name)
+            .map(|ordinal| self.dyes[usize::from(ordinal)].srgb)
+    }
+
+    /// Every dye in declaration order.
+    pub fn dyes(&self) -> &[Dye] {
+        &self.dyes
+    }
+
+    /// One dye-parameterised entity texture stem (`entity/bed/white`).
+    pub fn dyed_entity_texture(&self, family: &str, dye: &str) -> Option<&str> {
+        self.dyed_entity_textures
+            .get(family)?
+            .get(dye)
+            .map(String::as_str)
+    }
+
+    /// `(dye, texture stem)` for every dye of one family, in declaration order.
+    pub fn dyed_entity_textures(&self, family: &str) -> Vec<(&str, &str)> {
+        let Some(entries) = self.dyed_entity_textures.get(family) else {
+            return Vec::new();
+        };
+        self.dyes
+            .iter()
+            .filter_map(|dye| {
+                entries
+                    .get(&dye.name)
+                    .map(|stem| (dye.name.as_str(), stem.as_str()))
+            })
+            .collect()
+    }
+
+    /// The effect at one registry id.
+    pub fn effect(&self, id: i32) -> Option<&Effect> {
+        usize::try_from(id)
+            .ok()
+            .and_then(|index| self.effects.get(index))
+    }
+
+    /// Serialized effect name for one registry id.
+    pub fn effect_name(&self, id: i32) -> Option<&str> {
+        self.effect(id).map(|effect| effect.id.as_str())
+    }
+
+    /// The effect's icon sprite id (`textures/mob_effect/<sprite>.png`).
+    pub fn effect_sprite(&self, id: i32) -> Option<&str> {
+        self.effect(id).map(|effect| effect.sprite.as_str())
+    }
+
+    /// Whether `MobEffectCategory` says the effect is beneficial.
+    pub fn effect_is_beneficial(&self, id: i32) -> Option<bool> {
+        self.effect(id)
+            .map(|effect| effect.category == EffectCategory::Beneficial)
+    }
+
+    /// Every effect's icon sprite id, in registry order.
+    pub fn effect_sprites(&self) -> impl Iterator<Item = &str> {
+        self.effects.iter().map(|effect| effect.sprite.as_str())
+    }
+
+    /// Registry id for one serialized effect name.
+    pub fn effect_ordinal(&self, name: &str) -> Option<i32> {
+        self.effect_by_name.get(name).copied()
+    }
+
+    /// `RedStoneWireBlock.getColorForPower(power)`, `0xRRGGBB`.
+    pub fn wire_color(&self, power: u8) -> Option<u32> {
+        self.wire_rgb.get(usize::from(power)).copied()
+    }
+
+    /// All 16 wire power colours.
+    pub fn wire_colors(&self) -> &[u32; 16] {
+        &self.wire_rgb
+    }
+
+    /// The `BlockColors` registration for one block, by short name
+    /// (`"grass_block"`) or namespaced name.
+    pub fn tint_provider(&self, block: &str) -> Option<&TintProvider> {
+        let short = block.rsplit(':').next().unwrap_or(block);
+        self.tint_by_block
+            .get(short)
+            .map(|index| &self.tint_providers[*index])
+    }
+
+    /// How one block's tint resolves, or `None` when the jar registers none.
+    pub fn tint_source(&self, block: &str) -> Option<TintSource> {
+        self.tint_provider(block).map(TintProvider::source)
+    }
+
+    /// Every registration, sorted the way the extractor emits them.
+    pub fn tint_providers(&self) -> &[TintProvider] {
+        &self.tint_providers
+    }
+}
+
+fn number(root: &JsonValue, key: &str) -> Result<u64, FactsError> {
+    root.get(key)
+        .and_then(JsonValue::as_u64)
+        .ok_or_else(|| FactsError::new(format!("{key} is not a non-negative integer")))
+}
+
+fn string<'a>(root: &'a JsonValue, key: &str) -> Result<&'a str, FactsError> {
+    root.get(key)
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| FactsError::new(format!("{key} is not a string")))
+}
+
+fn hex_color(text: &str, what: &str) -> Result<u32, FactsError> {
+    let digits = text
+        .strip_prefix('#')
+        .filter(|digits| digits.len() == 6 || digits.len() == 8)
+        .ok_or_else(|| FactsError::new(format!("{what} {text:?} is not #RRGGBB or #AARRGGBB")))?;
+    let value = u32::from_str_radix(digits, 16)
+        .map_err(|_| FactsError::new(format!("{what} {text:?} is not hexadecimal")))?;
+    Ok(if digits.len() == 8 {
+        value & 0x00FF_FFFF
+    } else {
+        value
+    })
+}
+
+fn parse_dyes(section: &JsonValue) -> Result<(Vec<Dye>, BTreeMap<String, u8>), FactsError> {
+    let entries = section
+        .get("entries")
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| FactsError::new("dyes: no entries array"))?;
+    let mut dyes = Vec::with_capacity(entries.len());
+    let mut by_name = BTreeMap::new();
+    for entry in entries {
+        let id = number(entry, "id")?;
+        let id = u8::try_from(id).map_err(|_| FactsError::new("dyes: id out of range"))?;
+        if usize::from(id) != dyes.len() {
+            return Err(FactsError::new("dyes: entries are not in ordinal order"));
+        }
+        let name = string(entry, "name")?.to_owned();
+        let srgb = hex_color(string(entry, "sRGB")?, "dyes: sRGB")?;
+        by_name.insert(name.clone(), id);
+        dyes.push(Dye { id, name, srgb });
+    }
+    if dyes.len() != 16 {
+        return Err(FactsError::new(format!(
+            "dyes: {} entries, expected 16",
+            dyes.len()
+        )));
+    }
+    Ok((dyes, by_name))
+}
+
+fn parse_effects(section: &JsonValue) -> Result<(Vec<Effect>, BTreeMap<String, i32>), FactsError> {
+    let entries = section
+        .get("entries")
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| FactsError::new("mob_effects: no entries array"))?;
+    let mut effects = Vec::with_capacity(entries.len());
+    let mut by_name = BTreeMap::new();
+    for entry in entries {
+        let id = string(entry, "id")?.to_owned();
+        let sprite = string(entry, "sprite")?.to_owned();
+        let category = match string(entry, "category")? {
+            "BENEFICIAL" => EffectCategory::Beneficial,
+            "HARMFUL" => EffectCategory::Harmful,
+            "NEUTRAL" => EffectCategory::Neutral,
+            other => {
+                return Err(FactsError::new(format!(
+                    "mob_effects: {id} has category {other:?}"
+                )));
+            }
+        };
+        let rgb = hex_color(string(entry, "rgb")?, "mob_effects: rgb")?;
+        by_name.insert(id.clone(), effects.len() as i32);
+        effects.push(Effect {
+            id,
+            sprite,
+            category,
+            rgb,
+        });
+    }
+    if effects.is_empty() {
+        return Err(FactsError::new("mob_effects: no entries"));
+    }
+    Ok((effects, by_name))
+}
+
+fn parse_dyed_textures(
+    section: &JsonValue,
+) -> Result<BTreeMap<String, BTreeMap<String, String>>, FactsError> {
+    let families = section
+        .as_object()
+        .ok_or_else(|| FactsError::new("dyed_entity_textures: not an object"))?;
+    let mut out = BTreeMap::new();
+    for (family, body) in families {
+        let by_dye = body
+            .get("by_dye")
+            .and_then(JsonValue::as_object)
+            .ok_or_else(|| {
+                FactsError::new(format!("dyed_entity_textures: {family} has no by_dye"))
+            })?;
+        let mut entries = BTreeMap::new();
+        for (dye, stem) in by_dye {
+            let stem = stem.as_str().ok_or_else(|| {
+                FactsError::new(format!(
+                    "dyed_entity_textures: {family}/{dye} is not a string"
+                ))
+            })?;
+            entries.insert(dye.clone(), stem.to_owned());
+        }
+        out.insert(family.clone(), entries);
+    }
+    for required in ["bed", "shulker"] {
+        if out.get(required).is_none_or(BTreeMap::is_empty) {
+            return Err(FactsError::new(format!(
+                "dyed_entity_textures: no {required} textures"
+            )));
+        }
+    }
+    Ok(out)
+}
+
+fn parse_wire(section: &JsonValue) -> Result<[u32; 16], FactsError> {
+    let colors = section
+        .get("rgb")
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| FactsError::new("redstone_wire_tint: no rgb array"))?;
+    if colors.len() != 16 {
+        return Err(FactsError::new(format!(
+            "redstone_wire_tint: {} colours, expected 16",
+            colors.len()
+        )));
+    }
+    let mut out = [0u32; 16];
+    for (power, color) in colors.iter().enumerate() {
+        let color = color
+            .as_str()
+            .ok_or_else(|| FactsError::new("redstone_wire_tint: colour is not a string"))?;
+        out[power] = hex_color(color, "redstone_wire_tint")?;
+        // The 16 colours are data, and this formula is the check that the data
+        // is the jar's own `fhq.f`/`Mth.color` output rather than an edit.
+        // `render_cs` reads the data, never this function.
+        let expected = wire_colour(power as u8);
+        if out[power] != expected {
+            return Err(FactsError::new(format!(
+                "redstone_wire_tint: power {power} is {:06X}, the jar formula gives {expected:06X}",
+                out[power]
+            )));
+        }
+    }
+    Ok(out)
+}
+
+/// `RedStoneWireBlock.a(exc[])` + `Mth.color`, in single precision.
+///
+/// `f = power/15f`, `r = f*0.6f + (f > 0 ? 0.4f : 0.3f)`, `g = clamp(f²*0.7f -
+/// 0.5f, 0, 1)`, `b = clamp(f²*0.6f - 0.7f, 0, 1)`, each packed as
+/// `Mth.floor(c * 255f)` behind alpha 0. Every intermediate is an `f32`
+/// operation, which is what the jar computes in.
+fn wire_colour(power: u8) -> u32 {
+    let factor = f32::from(power) / 15.0;
+    let red = factor * 0.6 + if factor > 0.0 { 0.4 } else { 0.3 };
+    let square = factor * factor;
+    let green = (square * 0.7 - 0.5).clamp(0.0, 1.0);
+    let blue = (square * 0.6 - 0.7).clamp(0.0, 1.0);
+    let channel = |component: f32| (component * 255.0) as u32;
+    (channel(red) << 16) | (channel(green) << 8) | channel(blue)
+}
+
+fn parse_tint_providers(
+    section: &JsonValue,
+) -> Result<(Vec<TintProvider>, BTreeMap<String, usize>), FactsError> {
+    let rows = section
+        .as_array()
+        .ok_or_else(|| FactsError::new("block_tint_providers: not an array"))?;
+    let mut providers = Vec::with_capacity(rows.len());
+    let mut by_block = BTreeMap::new();
+    for row in rows {
+        let blocks = row
+            .get("blocks")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| FactsError::new("block_tint_providers: row has no blocks"))?;
+        let mut names = Vec::with_capacity(blocks.len());
+        for block in blocks {
+            let block = block
+                .as_str()
+                .ok_or_else(|| FactsError::new("block_tint_providers: block is not a string"))?;
+            names.push(block.to_owned());
+        }
+        let mut kinds = Vec::new();
+        for kind in row
+            .get("kinds")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| FactsError::new("block_tint_providers: row has no kinds"))?
+        {
+            let kind = kind
+                .as_str()
+                .and_then(TintKind::parse)
+                .ok_or_else(|| FactsError::new("block_tint_providers: unknown tint kind"))?;
+            kinds.push(kind);
+        }
+        let mut constants = Vec::new();
+        for constant in row
+            .get("constants")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| FactsError::new("block_tint_providers: row has no constants"))?
+        {
+            let constant = constant
+                .as_str()
+                .ok_or_else(|| FactsError::new("block_tint_providers: constant is not a string"))?;
+            constants.push(hex_color(constant, "block_tint_providers: constant")?);
+        }
+        let flag = |key: &str| row.get(key).and_then(JsonValue::as_bool).unwrap_or(false);
+        let index = providers.len();
+        for block in &names {
+            by_block.insert(block.clone(), index);
+        }
+        providers.push(TintProvider {
+            blocks: names,
+            kinds,
+            constants,
+            tint_index_gated: flag("tint_index_gate"),
+            returns_missing: flag("returns_missing"),
+        });
+    }
+    if providers.is_empty() {
+        return Err(FactsError::new("block_tint_providers: no registrations"));
+    }
+    Ok((providers, by_block))
+}
+
+/// A process-wide cache slot: either the validated facts or why they are absent.
+enum Slot {
+    Loaded(&'static VisualFacts),
+    Missing(String),
+}
+
+static ACTIVE: OnceLock<Slot> = OnceLock::new();
+
+/// Install the facts from one host assets directory, or return the ones already
+/// installed. `assets_dir` is the directory that holds the artifact (the
+/// repository `assets/`, or `<game dir>/assets`).
+pub fn install_from_assets_dir(assets_dir: &Path) -> Option<&'static VisualFacts> {
+    match install(&[assets_dir.join(ARTIFACT)]) {
+        Slot::Loaded(facts) => Some(facts),
+        Slot::Missing(_) => None,
+    }
+}
+
+/// The process-wide facts, loaded from the standard asset roots on first use.
+pub fn active() -> Option<&'static VisualFacts> {
+    match install(&[]) {
+        Slot::Loaded(facts) => Some(facts),
+        Slot::Missing(_) => None,
+    }
+}
+
+/// Why [`active`] has no facts, once it has been probed.
+pub fn unavailable_reason() -> Option<&'static str> {
+    match ACTIVE.get() {
+        Some(Slot::Missing(reason)) => Some(reason.as_str()),
+        _ => None,
+    }
+}
+
+/// Provenance of the live facts, for a startup diagnostic.
+pub fn active_source() -> Option<&'static FactsSource> {
+    match ACTIVE.get() {
+        Some(Slot::Loaded(facts)) => Some(facts.source()),
+        _ => None,
+    }
+}
+
+fn install(extra: &[PathBuf]) -> &'static Slot {
+    ACTIVE.get_or_init(|| {
+        let mut candidates: Vec<PathBuf> = extra.to_vec();
+        candidates.extend(default_candidates());
+        let mut searched: Vec<String> = Vec::new();
+        for candidate in candidates {
+            searched.push(candidate.display().to_string());
+            if !candidate.is_file() {
+                continue;
+            }
+            return match VisualFacts::load(&candidate) {
+                Ok(facts) => Slot::Loaded(Box::leak(Box::new(facts))),
+                Err(error) => {
+                    let reason = format!("{}: {error}", candidate.display());
+                    report(&reason);
+                    Slot::Missing(reason)
+                }
+            };
+        }
+        let reason = format!(
+            "{ARTIFACT_RELATIVE} not found (searched {}); tint, dye, dyed-texture and \
+             mob-effect facts are unavailable until it is generated",
+            searched.join(", ")
+        );
+        report(&reason);
+        Slot::Missing(reason)
+    })
+}
+
+fn default_candidates() -> Vec<PathBuf> {
+    let mut paths = vec![
+        PathBuf::from(ARTIFACT_RELATIVE),
+        PathBuf::from(format!("../{ARTIFACT_RELATIVE}")),
+    ];
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(4) {
+            paths.push(ancestor.join(ARTIFACT_RELATIVE));
+        }
+    }
+    paths
+}
+
+/// One line, once per process: a missing artifact is a defect, not a variant.
+fn report(reason: &str) {
+    eprintln!("megu-client: client graphics facts: {reason}");
+}
+
+#[cfg(test)]
+pub(crate) mod test_fixture {
+    use super::*;
+
+    /// The smallest document the reader accepts, mirroring the extractor's
+    /// shape.
+    ///
+    /// Every content value is a sentinel on purpose: a consumer that still
+    /// carries a hand-written dye, tint or effect table cannot produce
+    /// `sentry3`, `entity/bed/sentry3` or `sentry_effect0`, so a test that
+    /// asserts them is asserting the data path.
+    pub(crate) fn artifact() -> String {
+        let dyes: Vec<String> = (0..16)
+        .map(|id| {
+            format!(
+                "{{\"id\":{id},\"name\":\"sentry{id}\",\"sRGB\":\"#{:06X}\",\"firework\":null,\"text\":null}}",
+                0x100000 + id
+            )
+        })
+        .collect();
+        let effects: Vec<String> = (0..39)
+        .map(|id| {
+            format!(
+                "{{\"id\":\"sentry_effect{id}\",\"sprite\":\"sentry_sprite{id}\",\"category\":\"{}\",\"rgb\":\"#{:06X}\"}}",
+                if id % 3 == 0 { "BENEFICIAL" } else { "HARMFUL" },
+                0x200000 + id
+            )
+        })
+        .collect();
+        let beds: Vec<String> = (0..16)
+            .map(|id| format!("\"sentry{id}\":\"entity/bed/sentry{id}\""))
+            .collect();
+        let shulkers: Vec<String> = (0..16)
+            .map(|id| format!("\"sentry{id}\":\"entity/shulker/shulker_sentry{id}\""))
+            .collect();
+        let wire: Vec<String> = (0..16)
+            .map(|power| format!("\"#{:06X}\"", wire_colour(power)))
+            .collect();
+        format!(
+        "{{\"format\":{SUPPORTED_FORMAT},\"minecraft\":\"{MINECRAFT}\",\
+         \"jar_sha1\":\"00\",\"generated_by\":\"{GENERATOR}\",\"extractor_version\":1,\
+         \"derivation\":{{\"dyes\":\"bytecode\",\"mob_effects\":\"bytecode\",\
+         \"dyed_entity_textures\":\"resource\",\"redstone_wire_tint\":\"bytecode\",\
+         \"block_tint_providers\":\"bytecode\"}},\
+         \"dyes\":{{\"order\":[],\"entries\":[{}]}},\
+         \"mob_effects\":{{\"entries\":[{}]}},\
+         \"dyed_entity_textures\":{{\"bed\":{{\"pattern\":\"entity/bed/{{dye}}\",\"by_dye\":{{{}}}}},\
+         \"shulker\":{{\"pattern\":\"entity/shulker/shulker_{{dye}}\",\"by_dye\":{{{}}}}}}},\
+         \"redstone_wire_tint\":{{\"rgb\":[{}]}},\
+         \"block_tint_providers\":[\
+         {{\"blocks\":[\"test_grass\",\"test_fern\"],\"kinds\":[\"grass\",\"grass_constant\"],\"constants\":[],\"tint_index_gate\":false,\"returns_missing\":false}},\
+         {{\"blocks\":[\"test_lily\"],\"kinds\":[\"constant\"],\"constants\":[\"#FF71C35C\",\"#FF208030\"],\"tint_index_gate\":false,\"returns_missing\":false}},\
+         {{\"blocks\":[\"test_wire\"],\"kinds\":[\"redstone_power\"],\"constants\":[],\"tint_index_gate\":false,\"returns_missing\":false}},\
+         {{\"blocks\":[\"test_petals\"],\"kinds\":[\"grass\",\"tint_index_negative\"],\"constants\":[],\"tint_index_gate\":true,\"returns_missing\":true}},\
+         {{\"blocks\":[\"test_stem\"],\"kinds\":[\"stem_age\"],\"constants\":[],\"tint_index_gate\":false,\"returns_missing\":false}}]}}",
+        dyes.join(","),
+        effects.join(","),
+        beds.join(","),
+        shulkers.join(","),
+        wire.join(",")
+    )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_fixture::artifact;
+    use super::*;
+
+    fn parsed() -> VisualFacts {
+        VisualFacts::parse(&artifact(), Path::new("fixture.json")).expect("fixture must parse")
+    }
+
+    #[test]
+    fn header_and_derivation_are_required() {
+        let facts = parsed();
+        assert_eq!(facts.source().format, SUPPORTED_FORMAT);
+        assert_eq!(facts.source().generated_by, GENERATOR);
+
+        let without_derivation =
+            artifact().replace("\"derivation\":{\"dyes\":\"bytecode\",", "\"derivation\":{");
+        assert!(VisualFacts::parse(&without_derivation, Path::new("x")).is_err());
+        let wrong_format = artifact().replacen("\"format\":1", "\"format\":99", 1);
+        assert!(VisualFacts::parse(&wrong_format, Path::new("x")).is_err());
+        let wrong_version = artifact().replace(MINECRAFT, "1.21.0");
+        assert!(VisualFacts::parse(&wrong_version, Path::new("x")).is_err());
+        let no_section =
+            artifact().replace("\"dyes\":{\"order\":[],", "\"dyes_unused\":{\"order\":[],");
+        assert!(VisualFacts::parse(&no_section, Path::new("x")).is_err());
+    }
+
+    #[test]
+    fn wire_colours_are_validated_against_the_jar_formula() {
+        let facts = parsed();
+        assert_eq!(facts.wire_color(0), Some(0x4C0000));
+        assert_eq!(facts.wire_color(15), Some(0xFF3200));
+        // A hand edit is refused instead of rendered.
+        let edited = artifact().replace("\"#4C0000\"", "\"#4C0001\"");
+        assert!(VisualFacts::parse(&edited, Path::new("x")).is_err());
+    }
+
+    #[test]
+    fn dye_and_effect_queries_read_the_artifact() {
+        let facts = parsed();
+        assert_eq!(facts.dye_ordinal("sentry3"), Some(3));
+        assert_eq!(facts.dye_name(14), Some("sentry14"));
+        assert_eq!(facts.dye_srgb("sentry14"), Some(0x10000E));
+        assert_eq!(
+            facts.dyed_entity_texture("bed", "sentry14"),
+            Some("entity/bed/sentry14")
+        );
+        assert_eq!(facts.dyed_entity_textures("shulker").len(), 16);
+        assert_eq!(facts.effect_name(0), Some("sentry_effect0"));
+        assert_eq!(facts.effect_sprite(1), Some("sentry_sprite1"));
+        assert_eq!(facts.effect_is_beneficial(0), Some(true));
+        assert_eq!(facts.effect_is_beneficial(1), Some(false));
+        assert_eq!(facts.effect_name(39), None);
+        assert_eq!(facts.effect_ordinal("sentry_effect5"), Some(5));
+        assert_eq!(facts.effect_sprites().count(), 39);
+    }
+
+    #[test]
+    fn tint_sources_follow_the_provider_kinds() {
+        let facts = parsed();
+        assert_eq!(
+            facts.tint_source("test_fern"),
+            Some(TintSource::Biome(BiomeTint::Grass))
+        );
+        // The multi-constant registration answers with its in-world branch.
+        assert_eq!(
+            facts.tint_source("test_lily"),
+            Some(TintSource::Constant(0x208030))
+        );
+        assert_eq!(
+            facts.tint_source("test_wire"),
+            Some(TintSource::RedstonePower)
+        );
+        assert_eq!(
+            facts.tint_source("test_petals"),
+            Some(TintSource::Biome(BiomeTint::Grass))
+        );
+        assert_eq!(
+            facts.tint_source("test_stem"),
+            Some(TintSource::Unsupported)
+        );
+        assert_eq!(facts.tint_source("stone"), None);
+        let petals = facts.tint_provider("test_petals").expect("registered");
+        assert!(petals.tint_index_gated && petals.returns_missing);
+    }
+
+    #[test]
+    fn a_present_but_broken_artifact_fails_closed() {
+        assert!(VisualFacts::parse("{}", Path::new("x")).is_err());
+        assert!(VisualFacts::parse("not json", Path::new("x")).is_err());
+    }
+}

@@ -12,6 +12,7 @@ use crate::vanilla_jar::{
     VanillaParticleTextureAtlas, MAX_DECODED_RGBA_BYTES, MAX_VISUAL_ATLAS_DIM,
 };
 use crate::vanilla_world_assets::VanillaWorldAssets;
+use megu_client::visual_facts;
 use megu_client_mesh::vanilla_block_models::VanillaBlockModelCatalog;
 
 const MAX_MODEL_BYTES: u64 = 64 * 1024 * 1024;
@@ -153,6 +154,17 @@ impl VanillaRuntimeAssets {
         resource_packs: &[PathBuf],
         locale: &str,
     ) -> Self {
+        // The graphics facts drive redstone/plant tint, dye colours, dyed entity
+        // sheets and the mob-effect icons. Install them before any consumer runs,
+        // and record an absent or refused artifact instead of approximating it.
+        let facts = assets_dir.and_then(megu_client::visual_facts::install_from_assets_dir);
+        let facts_note = (assets_dir.is_some() && facts.is_none()).then(|| {
+            format!(
+                "graphics facts: {}",
+                megu_client::visual_facts::unavailable_reason()
+                    .unwrap_or("unavailable; tint, dye and mob-effect facts are off")
+            )
+        });
         let (admitted_packs, pack_notes) = admit_resource_packs_with_notes(resource_packs);
         let resource_packs = admitted_packs.as_slice();
         let (entity_atlas, particle_atlas) =
@@ -197,6 +209,7 @@ impl VanillaRuntimeAssets {
         }
         i18n.notes.extend(pack_notes);
         i18n.notes.extend(gui_notes);
+        i18n.notes.extend(facts_note);
         let block_models = load_block_model_catalog(jar_path, resource_packs);
 
         Self {
@@ -283,50 +296,14 @@ fn append_mob_effect_icons(
     atlas: &mut VanillaGuiTextureAtlas,
     extras: &VanillaAtlasExtras,
 ) -> BTreeMap<String, [f32; 4]> {
-    const EFFECTS: &[&str] = &[
-        "speed",
-        "slowness",
-        "haste",
-        "mining_fatigue",
-        "strength",
-        "instant_health",
-        "instant_damage",
-        "jump_boost",
-        "nausea",
-        "regeneration",
-        "resistance",
-        "fire_resistance",
-        "water_breathing",
-        "invisibility",
-        "blindness",
-        "night_vision",
-        "hunger",
-        "weakness",
-        "poison",
-        "wither",
-        "health_boost",
-        "absorption",
-        "saturation",
-        "glowing",
-        "levitation",
-        "luck",
-        "unluck",
-        "slow_falling",
-        "conduit_power",
-        "dolphins_grace",
-        "bad_omen",
-        "hero_of_the_village",
-        "darkness",
-        "trial_omen",
-        "raid_omen",
-        "wind_charged",
-        "weaving",
-        "oozing",
-        "infested",
-    ];
-    let available: Vec<_> = EFFECTS
-        .iter()
-        .filter_map(|id| extras.mob_effect(id).map(|image| (*id, image)))
+    // `MobEffects.<clinit>` order and icon sprite ids from the pinned graphics
+    // facts; this used to be a third hand-written copy of the 39-name registry.
+    let Some(facts) = visual_facts::active() else {
+        return BTreeMap::new();
+    };
+    let available: Vec<_> = facts
+        .effect_sprites()
+        .filter_map(|id| extras.mob_effect(id).map(|image| (id, image)))
         .collect();
     if available.is_empty() {
         return BTreeMap::new();

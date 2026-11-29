@@ -8,13 +8,9 @@
     "src/play_protocol.rs": 1
   },
   "vanilla_tables": {
-    "client-app/src/world.rs": 1,
     "client-app/src/zsh_command_bar.rs": 2,
-    "client-gpu/src/entity_appearance.rs": 3,
-    "client-gpu/src/live_session.rs": 1,
-    "client-gpu/src/vanilla_assets_bridge.rs": 1,
-    "client-gpu/src/vanilla_atlas_extras.rs": 2,
-    "client-gpu/src/window.rs": 1,
+    "client-gpu/src/entity_appearance.rs": 1,
+    "client-gpu/src/vanilla_atlas_extras.rs": 1,
     "src/combat_and_health.rs": 2,
     "src/commands_core.rs": 1,
     "src/effects.rs": 1,

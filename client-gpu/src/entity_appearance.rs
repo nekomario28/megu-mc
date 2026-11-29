@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use megu_client::visual_facts;
 use megu_client_mesh::entity_rig::classify_entity_rig;
 use megu_core::dye_and_items::{EquipSlot, equip_slot};
 use megu_core::hash::crc32_ieee;
@@ -29,24 +30,6 @@ const MAX_CAPE_PIXELS: usize = 128 * 64;
 
 const SKIN_NAMES: [&str; 9] = [
     "alex", "ari", "efe", "kai", "makena", "noor", "steve", "sunny", "zuri",
-];
-const COLORS: [&str; 16] = [
-    "white",
-    "orange",
-    "magenta",
-    "light_blue",
-    "yellow",
-    "lime",
-    "pink",
-    "gray",
-    "light_gray",
-    "cyan",
-    "purple",
-    "blue",
-    "brown",
-    "green",
-    "red",
-    "black",
 ];
 const WOODS: [&str; 11] = [
     "oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry", "bamboo",
@@ -460,15 +443,24 @@ impl RuntimeEntityAppearanceAtlas {
         let kind = normalize_token(kind);
         let variant = normalize_token(variant);
         let key = match kind.as_str() {
-            "bed" => format!(
-                "entity/bed/{}.png",
-                if variant.is_empty() { "red" } else { &variant }
-            ),
+            // The dyed sheets are `dyed_entity_textures` in
+            // `megu_client::visual_facts`, so the dye set and the stem layout
+            // come from the jar rather than from a name table here.
+            "bed" => {
+                let dye = if variant.is_empty() { "red" } else { variant.as_str() };
+                let stem =
+                    visual_facts::active().and_then(|facts| facts.dyed_entity_texture("bed", dye))?;
+                format!("{stem}.png")
+            }
             "shulker" | "shulker_box" | "shulkerbox" => {
                 if variant.is_empty() || variant == "undyed" || variant == "default" {
+                    // The undyed sheet is not dye-parameterised, so it is not a
+                    // dye fact and stays a single literal.
                     "entity/shulker/shulker.png".to_owned()
                 } else {
-                    format!("entity/shulker/shulker_{variant}.png")
+                    let stem = visual_facts::active()
+                        .and_then(|facts| facts.dyed_entity_texture("shulker", &variant))?;
+                    format!("{stem}.png")
                 }
             }
             "chest" | "trapped_chest" | "ender_chest" => {
@@ -1055,25 +1047,20 @@ fn armor_inflation(layer: u8) -> f32 {
     if layer == 2 { 0.08 } else { 0.06 }
 }
 
+/// `DyeColor.getTextureDiffuseColors()`: each channel of the diffuse int over
+/// 255. The ints are `dyes` in [`megu_client::visual_facts`]; an unknown dye
+/// name keeps the untinted white the tint multiply used before.
 fn dye_color(color: &str) -> [f32; 3] {
-    match normalize_token(color).as_str() {
-        "orange" => [0.976, 0.498, 0.114],
-        "magenta" => [0.741, 0.259, 0.702],
-        "light_blue" => [0.204, 0.663, 0.851],
-        "yellow" => [1.0, 0.820, 0.122],
-        "lime" => [0.420, 0.750, 0.090],
-        "pink" => [0.950, 0.470, 0.650],
-        "gray" => [0.270, 0.290, 0.310],
-        "light_gray" => [0.620, 0.620, 0.590],
-        "cyan" => [0.050, 0.550, 0.610],
-        "purple" => [0.560, 0.240, 0.750],
-        "blue" => [0.150, 0.250, 0.750],
-        "brown" => [0.450, 0.270, 0.150],
-        "green" => [0.250, 0.430, 0.100],
-        "red" => [0.720, 0.120, 0.100],
-        "black" => [0.080, 0.080, 0.100],
-        _ => [1.0, 1.0, 1.0],
-    }
+    let Some(srgb) = visual_facts::active()
+        .and_then(|facts| facts.dye_srgb(&normalize_token(color)))
+    else {
+        return [1.0, 1.0, 1.0];
+    };
+    [
+        f32::from((srgb >> 16) as u8) / 255.0,
+        f32::from((srgb >> 8) as u8) / 255.0,
+        f32::from(srgb as u8) / 255.0,
+    ]
 }
 
 fn extract_base_images(atlas: &VanillaEntityTextureAtlas) -> BTreeMap<String, TexturePixels> {
@@ -1327,9 +1314,19 @@ fn entity_catalog_keys() -> Vec<String> {
         keys.push(format!("villager/profession_level/{level}.png"));
     }
     keys.push("villager/villager.png".to_owned());
-    for color in COLORS {
-        keys.push(format!("bed/{color}.png"));
-        keys.push(format!("shulker/shulker_{color}.png"));
+    // Dye-parameterised sheets, in `DyeColor` order and keyed relative to
+    // `textures/entity/` the way the rest of this catalogue is.
+    if let Some(facts) = visual_facts::active() {
+        for dye in facts.dyes() {
+            for family in ["bed", "shulker"] {
+                let Some(stem) = facts.dyed_entity_texture(family, &dye.name) else {
+                    continue;
+                };
+                if let Some(path) = stem.strip_prefix("entity/") {
+                    keys.push(format!("{path}.png"));
+                }
+            }
+        }
     }
     for key in [
         "normal.png",

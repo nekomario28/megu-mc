@@ -13,52 +13,11 @@ use crate::title_branding::RgbaImage;
 use crate::vanilla_jar::{
     AssetLayer, MAX_DECODED_RGBA_BYTES, check_png_budget, decode_asset_png, prioritized_packs,
 };
+use megu_client::visual_facts;
 
 const ASSET_PREFIX: &str = "assets/minecraft/textures/";
 const MAX_TEXTURE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_TEXTURES: usize = 4096;
-
-const EFFECTS: &[&str] = &[
-    "speed",
-    "slowness",
-    "haste",
-    "mining_fatigue",
-    "strength",
-    "instant_health",
-    "instant_damage",
-    "jump_boost",
-    "nausea",
-    "regeneration",
-    "resistance",
-    "fire_resistance",
-    "water_breathing",
-    "invisibility",
-    "blindness",
-    "night_vision",
-    "hunger",
-    "weakness",
-    "poison",
-    "wither",
-    "health_boost",
-    "absorption",
-    "saturation",
-    "glowing",
-    "levitation",
-    "luck",
-    "unluck",
-    "slow_falling",
-    "conduit_power",
-    "dolphins_grace",
-    "bad_omen",
-    "hero_of_the_village",
-    "darkness",
-    "trial_omen",
-    "raid_omen",
-    "wind_charged",
-    "weaving",
-    "oozing",
-    "infested",
-];
 
 const TRIM_MATERIALS: &[&str] = &[
     "quartz",
@@ -204,8 +163,13 @@ impl VanillaAtlasExtras {
             let id = id.trim();
             add(format!("painting/{id}.png"), id);
         }
-        for id in EFFECTS {
-            add(format!("mob_effect/{id}.png"), id);
+        // `MobEffects.<clinit>` order and icon sprite ids come from the pinned
+        // graphics facts; `mob_effect/<id>.png` is the jar member the extractor
+        // confirms for each of them.
+        if let Some(facts) = visual_facts::active() {
+            for id in facts.effect_sprites() {
+                add(format!("mob_effect/{id}.png"), id);
+            }
         }
         add("map/map_background.png".into(), "map_background");
         add(

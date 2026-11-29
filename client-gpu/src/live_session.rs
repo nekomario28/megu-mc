@@ -35,6 +35,7 @@ use megu_client::render::ClientVfxHost;
 use megu_client::render_graph::GpuPipelineKind;
 use megu_client::session::{AudioStats, DeathLoopState, WorldAcousticSnapshot};
 use megu_client::spatial_audio::{SpatialAudioPreset, SpatialSubtitleCue, SubtitleDirection};
+use megu_client::visual_facts;
 use megu_client::world::{
     BlockAtlasSpriteLookup, BlockTable, RESPAWN_KEEP_ALL, RESPAWN_KEEP_ATTRIBUTES,
     RESPAWN_KEEP_TRACKED_DATA, WorldState, block_state_base_name, is_cutout_mipped_block,
@@ -1192,50 +1193,20 @@ fn ground_surface_for_name(name: &str) -> GroundSurfaceKind {
     }
 }
 
+/// Serialized `minecraft:mob_effect` name for one registry id, from
+/// `MobEffects.<clinit>` registration order in `megu_client::visual_facts`.
 fn status_effect_name(id: i32) -> &'static str {
-    // Protocol 767 (Minecraft 1.21.1) 0-based `minecraft:mob_effect` registry IDs.
-    match id {
-        0 => "speed",
-        1 => "slowness",
-        2 => "haste",
-        3 => "mining_fatigue",
-        4 => "strength",
-        5 => "instant_health",
-        6 => "instant_damage",
-        7 => "jump_boost",
-        8 => "nausea",
-        9 => "regeneration",
-        10 => "resistance",
-        11 => "fire_resistance",
-        12 => "water_breathing",
-        13 => "invisibility",
-        14 => "blindness",
-        15 => "night_vision",
-        16 => "hunger",
-        17 => "weakness",
-        18 => "poison",
-        19 => "wither",
-        20 => "health_boost",
-        21 => "absorption",
-        22 => "saturation",
-        23 => "glowing",
-        24 => "levitation",
-        25 => "luck",
-        26 => "unluck",
-        27 => "slow_falling",
-        28 => "conduit_power",
-        29 => "dolphins_grace",
-        30 => "bad_omen",
-        31 => "hero_of_the_village",
-        32 => "darkness",
-        33 => "trial_omen",
-        34 => "raid_omen",
-        35 => "wind_charged",
-        36 => "weaving",
-        37 => "oozing",
-        38 => "infested",
-        _ => "unknown",
-    }
+    visual_facts::active()
+        .and_then(|facts| facts.effect_name(id))
+        .unwrap_or("unknown")
+}
+
+/// `MobEffectCategory.BENEFICIAL` for one registry id; an id outside the
+/// registry keeps the harmful styling the HUD used before.
+fn status_effect_beneficial(id: i32) -> bool {
+    visual_facts::active()
+        .and_then(|facts| facts.effect_is_beneficial(id))
+        .unwrap_or(false)
 }
 
 /// `cooldown` S2C state for one item id: `remaining` ticks left of
@@ -8811,27 +8782,7 @@ impl LiveSession {
                 ambient: effect.flags & 0x01 != 0,
                 show_particles: effect.flags & 0x02 != 0,
                 show_icon: effect.flags & 0x04 != 0,
-                beneficial: matches!(
-                    *id,
-                    0 | 2
-                        | 4
-                        | 5
-                        | 7
-                        | 9
-                        | 10
-                        | 11
-                        | 12
-                        | 13
-                        | 15
-                        | 20
-                        | 21
-                        | 22
-                        | 25
-                        | 27
-                        | 28
-                        | 29
-                        | 31
-                ),
+                beneficial: status_effect_beneficial(*id),
             })
             .collect()
     }

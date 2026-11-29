@@ -20,6 +20,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -458,6 +459,84 @@ class VanillaTableGuard(unittest.TestCase):
         self.assertEqual(len(vocabulary), 39 + 16)
         self.assertIn("speed", vocabulary)
         self.assertIn("light_blue", vocabulary)
+
+
+class ConsumerWiring(unittest.TestCase):
+    """The Rust side must read this artifact, and only through one owner.
+
+    These checks need no jar: they compare the reader's pinned header with the
+    extractor's, and prove no second production file opens the artifact. A
+    consumer that bypasses the loader and hand-writes its facts again fails the
+    `vanilla_identifier_table` guard (baseline ceilings are 0 for the files this
+    migration cleaned), and the sentinel test in
+    `client-app/tests/visual_facts_consumers.rs` fails without the artifact.
+    """
+
+    READER = ROOT / "client-app/src/visual_facts.rs"
+    PRODUCTION_DIRS = ("client-app/src", "client-gpu/src", "client-port/src",
+                       "client-ui/src", "client-kernel/src", "src")
+
+    def setUp(self):
+        if not self.READER.is_file():
+            self.fail("client-app/src/visual_facts.rs is the only artifact reader")
+        self.text = self.READER.read_text()
+
+    def rust_constant(self, name):
+        match = re.search(r'pub const %s: [^=]+ = "?([^";]+)"?;' % name, self.text)
+        self.assertIsNotNone(match, f"visual_facts.rs must pin {name}")
+        return match.group(1)
+
+    def test_reader_pins_the_extractor_header(self):
+        self.assertEqual(int(self.rust_constant("SUPPORTED_FORMAT")),
+                         facts_module.SCHEMA_FORMAT)
+        self.assertEqual(self.rust_constant("MINECRAFT"), facts_module.MC_VERSION)
+        self.assertEqual(self.rust_constant("GENERATOR"), facts_module.EXTRACTOR)
+        self.assertEqual(self.rust_constant("ARTIFACT"), ASSET.name)
+
+    def test_sections_the_reader_requires_are_the_generated_ones(self):
+        required = re.search(r"for section in \[(.*?)\]", self.text, re.S)
+        self.assertIsNotNone(required, "the reader names the sections it requires")
+        named = set(re.findall(r'"([a-z_]+)"', required.group(1)))
+        self.assertEqual(named, {"dyes", "mob_effects", "dyed_entity_textures",
+                                 "redstone_wire_tint", "block_tint_providers"})
+        for section in named:
+            self.assertIn(section, facts_module.DERIVATION,
+                          f"{section} must stay a generated section")
+
+    def test_no_second_production_reader(self):
+        # `integrated.rs` names it in REQUIRED_RUNTIME_ASSETS: an existence
+        # check for the install diagnostics, not a reader. Every other mention
+        # has to be the loader.
+        manifest = "client-app/src/integrated.rs"
+        readers = []
+        for directory in self.PRODUCTION_DIRS:
+            for path in sorted((ROOT / directory).rglob("*.rs")):
+                if path == self.READER or path.name.endswith("_tests.rs"):
+                    continue
+                text = path.read_text()
+                if ASSET.name not in text and "visual_facts_1211" not in text:
+                    continue
+                relative = path.relative_to(ROOT).as_posix()
+                if relative == manifest:
+                    self.assertIn(f'    "{ASSET.name}",\n', text,
+                                  f"{manifest} may only list the asset name")
+                    continue
+                readers.append(relative)
+        self.assertEqual(readers, [], "route through megu_client::visual_facts instead")
+
+    def test_removed_hand_tables_stay_removed(self):
+        world = (ROOT / "client-app/src/world.rs").read_text()
+        self.assertNotIn("fn foliage_tint_kind", world)
+        self.assertNotIn("fn redstone_wire_power_tint", world)
+        self.assertNotIn('"white" => 0,', world, "the DyeColor match arm table")
+        live = (ROOT / "client-gpu/src/live_session.rs").read_text()
+        self.assertNotIn('0 => "speed",', live, "the mob-effect id match table")
+        appearance = (ROOT / "client-gpu/src/entity_appearance.rs").read_text()
+        self.assertNotIn("const COLORS: [&str; 16]", appearance,
+                         "the dye-order table")
+        window = (ROOT / "client-gpu/src/window.rs").read_text()
+        self.assertNotIn('"light_gray",\n        "cyan",', window,
+                         "the dye-name array")
 
 
 if __name__ == "__main__":

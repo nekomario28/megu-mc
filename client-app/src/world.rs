@@ -40,6 +40,7 @@ use crate::protocol::{
     bitset_get, decode_boss_bar_action, decode_entity_metadata, decode_paletted_container,
     decode_particle_options, visual_level_event,
 };
+use crate::visual_facts::{self, TintSource};
 
 /// Texture-name to block-atlas sprite lookup used to certify when a baked
 /// full-cube model is compatible with the existing greedy terrain stream.
@@ -830,8 +831,11 @@ impl BlockTable {
     }
 
     /// Load the launcher's block facts, with a coarse fallback for the
-    /// zero-setup runtime that ships only the block registry.
+    /// zero-setup runtime that ships only the block registry. The graphics
+    /// facts are installed from the same `assets/` directory first, because
+    /// [`Self::load`] classifies every state's tint while it parses.
     pub fn load_for_game_dir(game_dir: &Path, blocks_json: Option<&Path>) -> Self {
+        visual_facts::install_from_assets_dir(&game_dir.join("assets"));
         let table = Self::load(Some(&game_dir.join("assets/block_states_1211.json")));
         if table.loaded_from_json {
             return table;
@@ -1066,18 +1070,20 @@ impl BlockTable {
 
     /// Biome tint kind for one state, `None` when the block keeps its
     /// registry-constant colour (birch/spruce leaves, lily pad, and every
-    /// state that does not carry `TINTED`). The builtin fallback table has no
-    /// registry names, so an unnamed tinted state resolves as grass — its
-    /// `TINTED` flag comes from the same family table.
+    /// state that does not carry `TINTED`). The kind is the
+    /// `BlockColors` provider's colormap lane, from [`crate::visual_facts`]. The
+    /// builtin fallback table has no registry names, so an unnamed tinted state
+    /// resolves as grass — its `TINTED` flag comes from the same family table.
     pub fn biome_tint_kind(&self, state_id: u32) -> Option<BiomeTintKind> {
         let name = self
             .state_name(state_id)
             .map(|name| block_state_base_name(name).trim_start_matches("minecraft:"));
         match name {
             None => Some(BiomeTintKind::Grass),
-            Some(name) if !block_tint(name).1 => None,
-            Some(name) if foliage_tint_kind(name) => Some(BiomeTintKind::Foliage),
-            Some(_) => Some(BiomeTintKind::Grass),
+            Some(name) => match visual_facts::active().and_then(|facts| facts.tint_source(name)) {
+                Some(TintSource::Biome(kind)) => Some(biome_kind(kind)),
+                _ => None,
+            },
         }
     }
 
@@ -1367,39 +1373,24 @@ fn fluid_block_and_cell(sid: u32, level: u8, water: bool) -> (Block, FluidCell) 
     (block, cell)
 }
 
-fn foliage_tint_kind(name: &str) -> bool {
-    matches!(
-        name,
-        "oak_leaves"
-            | "jungle_leaves"
-            | "acacia_leaves"
-            | "dark_oak_leaves"
-            | "mangrove_leaves"
-            | "vine"
-            // `BlockColors`' `k` lambda: `tintIndex 0` is white, every other
-            // index is `BiomeColors.getAverageFoliageColor`. `flowerbed_*`
-            // marks only its stems `tintindex 1`, so just those quads tint.
-            | "pink_petals"
-    )
+/// RGB fallback and whether the biome colormap may override it, for one
+/// `BlockColors` source. Membership and the per-block answer come from
+/// `BlockColors.createDefault()` in [`crate::visual_facts`]; nothing here lists
+/// a block. `biome_tint_default` stays the no-climate answer for the three
+/// colormap lanes, exactly like `mesh_block_for_biome` already used.
+fn tint_values(source: TintSource) -> (u32, bool) {
+    match source {
+        TintSource::Biome(kind) => (biome_tint_default(biome_kind(kind)), true),
+        TintSource::Constant(rgb) => (rgb, false),
+        TintSource::RedstonePower | TintSource::Unsupported => (0, false),
+    }
 }
 
-/// RGB fallback and whether the biome colormap may override it.
-fn block_tint(name: &str) -> (u32, bool) {
-    match name {
-        "birch_leaves" => (0x80a755, false),
-        "spruce_leaves" => (0x619961, false),
-        "lily_pad" => (0x208030, false),
-        // `potted_fern` shares `BlockColors`' grass lambda with `grass_block`,
-        // `fern` and `short_grass`, including `GrassColor.getDefaultColor`.
-        "grass_block"
-        | "short_grass"
-        | "tall_grass"
-        | "fern"
-        | "large_fern"
-        | "potted_fern"
-        | "sugar_cane" => (0x79c05a, true),
-        _ if foliage_tint_kind(name) => (0x59ae30, true),
-        _ => (0, false),
+fn biome_kind(kind: visual_facts::BiomeTint) -> BiomeTintKind {
+    match kind {
+        visual_facts::BiomeTint::Grass => BiomeTintKind::Grass,
+        visual_facts::BiomeTint::Foliage => BiomeTintKind::Foliage,
+        visual_facts::BiomeTint::Water => BiomeTintKind::Water,
     }
 }
 
@@ -1414,33 +1405,27 @@ fn state_property<'a>(state_name: &'a str, key: &str) -> Option<&'a str> {
     })
 }
 
-/// Vanilla `RedStoneWireBlock`'s 16 power colours. `BlockColors` registers
-/// `redstone_wire` against the `POWER` property and against a lambda that
-/// returns `RedStoneWireBlock.getColorForPower(state.getValue(POWER))`, and
-/// that table is built in `RedStoneWireBlock.a(exc[])` as
-/// `f = power / 15f`, `r = f*0.6 + (f > 0 ? 0.4 : 0.3)`,
-/// `g = clamp(f²*0.7 - 0.5, 0, 1)`, `b = clamp(f²*0.6 - 0.7, 0, 1)`, packed
-/// by `Mth.color` → `Mth.floor(c * 255f)` per channel in `f32`.
-/// Power 0 is `#4C0000`, power 15 `#FF3200`.
-fn redstone_wire_power_tint(power: u8) -> u32 {
-    let f = f32::from(power.min(15)) / 15.0;
-    let r = f * 0.6 + if power > 0 { 0.4 } else { 0.3 };
-    let g = (f * f * 0.7 - 0.5).clamp(0.0, 1.0);
-    let b = (f * f * 0.6 - 0.7).clamp(0.0, 1.0);
-    let channel = |component: f32| (component * 255.0) as u32;
-    (channel(r) << 16) | (channel(g) << 8) | channel(b)
-}
-
-/// Per-state tint plus whether the biome colormap may override it. Everything
-/// but the power gradient comes from [`block_tint`].
+/// Per-state tint plus whether the biome colormap may override it. The
+/// `BlockColors` registration behind every block, and the wire power colours,
+/// come from [`crate::visual_facts`]; the power gradient is the artifact's 16
+/// entries rather than a second copy of `RedStoneWireBlock`'s formula.
 fn state_tint(short: &str, state_name: &str) -> (u32, bool) {
-    if short == "redstone_wire" {
-        // A state without the property (coarse tables only) stays untinted
-        // rather than borrowing another power's colour.
-        let power = state_property(state_name, "power").and_then(|value| value.parse::<u8>().ok());
-        return (power.map_or(0, redstone_wire_power_tint), false);
+    let Some(facts) = visual_facts::active() else {
+        return (0, false);
+    };
+    let Some(source) = facts.tint_source(short) else {
+        return (0, false);
+    };
+    if source != TintSource::RedstonePower {
+        return tint_values(source);
     }
-    block_tint(short)
+    // A state without the property (coarse tables only) stays untinted rather
+    // than borrowing another power's colour.
+    let power = state_property(state_name, "power").and_then(|value| value.parse::<u8>().ok());
+    (
+        power.and_then(|power| facts.wire_color(power)).unwrap_or(0),
+        false,
+    )
 }
 
 /// Classify one `block_states_1211.json` row into its mesh block and fluid
@@ -2942,30 +2927,20 @@ fn nbt_list_len(value: &NbtValue, key: &str) -> Option<u8> {
 /// Dye color from a dyed block's base name (`minecraft:light_blue_shulker_box`
 /// with `_shulker_box` → `3`). Beds and shulker boxes are the two dyed block
 /// entities whose color is not in their NBT, so it comes from the block state.
+/// The ordinal is `DyeColor`'s declaration order, from [`crate::visual_facts`].
 fn dye_color_from_base_name(block_base_name: &str, suffix: &str) -> Option<u8> {
-    let color = block_base_name
-        .rsplit(':')
-        .next()?
-        .strip_suffix(suffix)?;
-    Some(match color {
-        "white" => 0,
-        "orange" => 1,
-        "magenta" => 2,
-        "light_blue" => 3,
-        "yellow" => 4,
-        "lime" => 5,
-        "pink" => 6,
-        "gray" => 7,
-        "light_gray" => 8,
-        "cyan" => 9,
-        "purple" => 10,
-        "blue" => 11,
-        "brown" => 12,
-        "green" => 13,
-        "red" => 14,
-        "black" => 15,
-        _ => return None,
-    })
+    dye_ordinal_from(visual_facts::active(), block_base_name, suffix)
+}
+
+/// [`dye_color_from_base_name`] over explicit facts, so a test can prove the
+/// name → ordinal step reads the artifact rather than a table of its own.
+fn dye_ordinal_from(
+    facts: Option<&visual_facts::VisualFacts>,
+    block_base_name: &str,
+    suffix: &str,
+) -> Option<u8> {
+    let color = block_base_name.rsplit(':').next()?.strip_suffix(suffix)?;
+    facts?.dye_ordinal(color)
 }
 
 /// Project one tracked block entity's decoded facts (visual kind tail, block
@@ -6745,6 +6720,9 @@ mod tests {
 
     #[test]
     fn runtime_block_registry_preserves_properties_and_vanilla_tint_classes() {
+        if graphics_facts().is_none() {
+            return;
+        }
         let raw = br#"[{
             "name":"grass_block","minStateId":8,"maxStateId":9,
             "boundingBox":"block","transparent":false,
@@ -7163,6 +7141,10 @@ mod tests {
 
     #[test]
     fn stored_section_applies_biome_tints_per_quart_cell() {
+        // `short_grass` gets its colormap lane from the `BlockColors` facts.
+        if graphics_facts().is_none() {
+            return;
+        }
         let mut pixels = vec![0; 256 * 256 * 4];
         pixels[..4].copy_from_slice(&[0x11, 0x22, 0x33, 0xff]);
         let last = 256 * 256 * 4 - 4;
@@ -7949,9 +7931,30 @@ mod tests {
 
     /// R-1 (bounded, family material): a bed's sheet is chosen by its dye and
     /// the dye only exists in the block state, so the visual must carry it —
-    /// otherwise every bed renders `entity/bed/red.png`.
+    /// otherwise every bed renders `entity/bed/red.png`. The ordinals are
+    /// `DyeColor`'s declaration order from the graphics facts.
     #[test]
     fn bed_visual_carries_the_block_state_dye() {
+        // The fact path itself, over a sentinel artifact: no hand-written dye
+        // table can turn `sentry3` into `3`.
+        let sentinel =
+            crate::visual_facts::VisualFacts::parse(
+                &crate::visual_facts::test_fixture::artifact(),
+                std::path::Path::new("fixture.json"),
+            )
+            .expect("fixture must parse");
+        assert_eq!(
+            dye_ordinal_from(Some(&sentinel), "minecraft:sentry3_bed", "_bed"),
+            Some(3)
+        );
+        assert_eq!(
+            dye_ordinal_from(Some(&sentinel), "minecraft:sentry3_bed", "_shulker_box"),
+            None
+        );
+        assert_eq!(dye_ordinal_from(None, "minecraft:sentry3_bed", "_bed"), None);
+        if graphics_facts().is_none() {
+            return;
+        }
         assert_eq!(dye_color_from_base_name("minecraft:blue_bed", "_bed"), Some(11));
         assert_eq!(
             dye_color_from_base_name("minecraft:light_blue_bed", "_bed"),
@@ -7995,8 +7998,10 @@ mod tests {
             .to_string()
     }
 
-    /// Vanilla 1.21.1 `RedStoneWireBlock` power colours: `BlockColors`
-    /// registers `redstone_wire` with `fhq.f` →
+    /// Vanilla 1.21.1 `RedStoneWireBlock` power colours, pinned from the jar.
+    /// The production path is `redstone_wire_tint.rgb` in the graphics facts;
+    /// this constant only exists so the pin fails if the artifact is edited.
+    /// `BlockColors` registers `redstone_wire` with `fhq.f` →
     /// `RedStoneWireBlock.getColorForPower(state.getValue(POWER))`, whose
     /// `k`-pair builds `f = power/15f`, `r = f*0.6 + (f > 0 ? 0.4 : 0.3)`,
     /// `g = clamp(f²*0.7 - 0.5, 0, 1)`, `b = clamp(f²*0.6 - 0.7, 0, 1)` and
@@ -8006,8 +8011,26 @@ mod tests {
         0xc10000, 0xcc0000, 0xd60000, 0xe00000, 0xea0600, 0xf41b00, 0xff3200,
     ];
 
+    /// The graphics facts are a local generator output (`assets/**` is
+    /// gitignored), so a checkout without them prints why the artifact-driven
+    /// assertions skip instead of passing them silently.
+    fn graphics_facts() -> Option<&'static crate::visual_facts::VisualFacts> {
+        let facts = crate::visual_facts::active();
+        if facts.is_none() {
+            eprintln!(
+                "skip: {}",
+                crate::visual_facts::unavailable_reason().unwrap_or("graphics facts absent")
+            );
+        }
+        facts
+    }
+
     #[test]
     fn redstone_wire_power_gradient_matches_the_vanilla_sixteen_entries() {
+        let Some(facts) = graphics_facts() else {
+            return;
+        };
+        assert_eq!(facts.wire_colors(), &REDSTONE_POWER_COLORS);
         let table = BlockTable::from_json_bytes_with_registry(
             redstone_wire_rows().as_bytes(),
             Some(redstone_wire_registry().as_bytes()),
@@ -8023,7 +8046,7 @@ mod tests {
             assert_eq!(block.flags & TINTED, TINTED, "power {power} must tint");
             assert_eq!(
                 block.tint, expected,
-                "power {power}: the Vanilla table value must land on the mesh block"
+                "power {power}: the artifact's colour must land on the mesh block"
             );
             // The gradient is a constant table, not a biome sample: the ring
             // must never overwrite it with colormap output.
@@ -8196,14 +8219,31 @@ mod tests {
     }
 
     /// `BlockColors` puts `potted_fern` on the grass lambda (the same one
-    /// `grass_block`/`fern` use) and `pink_petals` on the foliage lambda,
-    /// which answers `-1` for `tintIndex 0` and the biome foliage colour for
-    /// every other index — `flowerbed_*` marks only its stems `tintindex 1`.
+    /// `grass_block`/`fern` use) and `pink_petals` on that same grass lambda
+    /// behind a `tintIndex == 0 → -1` guard — `fhq.k` in the pinned jar.
+    /// `flowerbed_*` carries `tintindex 1` only, so the stems take the biome
+    /// grass colour and the petals are untinted by their model.
     #[test]
-    fn flower_pot_and_pink_petals_use_the_grass_and_foliage_lambdas() {
-        assert_eq!(block_tint("potted_fern"), (0x79c05a, true));
-        assert_eq!(block_tint("pink_petals"), (0x59ae30, true));
-        assert!(foliage_tint_kind("pink_petals"));
+    fn flower_pot_and_pink_petals_use_the_grass_lambda() {
+        let Some(facts) = graphics_facts() else {
+            return;
+        };
+        assert_eq!(state_tint("potted_fern", ""), (0x79c05a, true));
+        assert_eq!(state_tint("pink_petals", ""), (0x79c05a, true));
+        let petals = facts.tint_provider("pink_petals").expect("registered");
+        assert!(petals.tint_index_gated && petals.returns_missing);
+        // The constants and the gated kinds are all `BlockColors` evidence, not
+        // a table this tree keeps.
+        assert_eq!(state_tint("lily_pad", ""), (0x208030, false));
+        assert_eq!(state_tint("birch_leaves", ""), (0x80a755, false));
+        assert_eq!(state_tint("spruce_leaves", ""), (0x619961, false));
+        assert_eq!(
+            state_tint("attached_melon_stem", ""),
+            (0xe0c71c, false),
+            "the jar tints both attached stem families"
+        );
+        assert_eq!(state_tint("melon_stem", ""), (0, false), "stem age is not carried yet");
+        assert_eq!(state_tint("oak_planks", ""), (0, false));
     }
 }
 

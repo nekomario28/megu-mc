@@ -38,6 +38,7 @@ use megu_client::settings::{
     HostPlayerRadarScope, QualityPreset,
 };
 use megu_client::spatial_audio::SpatialAudioPreset;
+use megu_client::visual_facts;
 use megu_client::world::{TrackedBlockEntity, TrackedEntity};
 use megu_client::zsh_command_bar::{ZshCommandBar, is_allowed_chat_character};
 use megu_client_mesh::{entity_passes_render_gate, ChunkUploadBudget};
@@ -14913,25 +14914,13 @@ fn cell_slot(cells: &mut Vec<(String, Vec<u8>)>, name: &str, rgba: Vec<u8>) -> u
     cells.len() - 1
 }
 
+/// Serialized `DyeColor` name for one ordinal, from `megu_client::visual_facts`.
+/// An absent artifact answers `""`, which no dyed sheet resolves to, so the
+/// caller drops the sheet instead of drawing another dye's sheet.
 fn vanilla_dye_color_name(color: u8) -> &'static str {
-    [
-        "white",
-        "orange",
-        "magenta",
-        "light_blue",
-        "yellow",
-        "lime",
-        "pink",
-        "gray",
-        "light_gray",
-        "cyan",
-        "purple",
-        "blue",
-        "brown",
-        "green",
-        "red",
-        "black",
-    ][usize::from(color.min(15))]
+    visual_facts::active()
+        .and_then(|facts| facts.dye_name(color.min(15)))
+        .unwrap_or("")
 }
 
 fn vanilla_villager_biome_name(index: i32) -> Option<&'static str> {

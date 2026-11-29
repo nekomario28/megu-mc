@@ -266,8 +266,11 @@ pub fn resolve_server_bin(explicit: Option<&Path>) -> Result<PathBuf, String> {
 }
 
 /// Return the runtime payload pieces missing from `dir`, in the fixed order
-/// used by user-facing diagnostics.
-const REQUIRED_RUNTIME_ASSETS: [&str; 10] = [
+/// used by user-facing diagnostics. `vanilla_graphics_facts_1211.json` is in
+/// the list because the tint, dye and mob-effect lanes read it instead of a
+/// table of their own: a runtime without it renders wrong colours, so an
+/// incomplete root must not be reported as launchable.
+const REQUIRED_RUNTIME_ASSETS: [&str; 11] = [
     "block_states_1211.json",
     "blocks_1211.json",
     "block_predicates_1211.bin",
@@ -278,6 +281,7 @@ const REQUIRED_RUNTIME_ASSETS: [&str; 10] = [
     "structure_state_transforms_1211.bin",
     "template_solid_1211.bin",
     "feature_order_1211.json",
+    "vanilla_graphics_facts_1211.json",
 ];
 
 fn missing_runtime_root_parts(dir: &Path) -> Vec<String> {

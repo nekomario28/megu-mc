@@ -33,6 +33,7 @@ pub mod shutdown;
 pub mod sim;
 pub mod sound_assets;
 pub mod spatial_audio;
+pub mod visual_facts;
 pub mod world;
 pub mod zip_entries;
 pub mod zsh_command_bar;
