@@ -43,18 +43,19 @@ use megu_client::world::{TrackedBlockEntity, TrackedEntity};
 use megu_client::zsh_command_bar::{ZshCommandBar, is_allowed_chat_character};
 use megu_client_mesh::{entity_passes_render_gate, ChunkUploadBudget};
 use megu_client_mesh::ber_instancing::{
-    BerBellMount, BerChestKind, BerDyeColor, VANILLA_EXTENDED_BER_KINDS, VanillaBerExtendedKind,
-    VanillaBerExtendedState, VanillaBerFacing, VanillaParticleQuad, VanillaParticleWorld,
-    build_extended_ber_mesh, classify_vanilla_ber_extended, default_extended_ber_state,
+    BeamSection, BerBellMount, BerChestKind, BerDyeColor, MAX_BEACON_BEAM_SECTIONS,
+    VANILLA_EXTENDED_BER_KINDS, VanillaBerExtendedKind, VanillaBerExtendedState, VanillaBerFacing,
+    VanillaParticleQuad, VanillaParticleWorld, beacon_beam_yaw, build_extended_ber_mesh,
+    classify_vanilla_ber_extended, default_extended_ber_state,
 };
 use megu_client_mesh::builtin_shadow_wgsl::{BuiltinShadowQuality, RenderScalePreset};
 #[cfg(test)]
 use megu_client_mesh::entity_rig::build_entity_rig_mesh_with_mouth_item;
 use megu_client_mesh::entity_rig::{
-    EntityPose, EntityRigArchetype, EntityRigPose, EntityRigSpec, build_entity_rig_mesh_with_pose,
-    armor_shell_mesh, classify_entity_rig_or_fallback, dropped_item_layer_count,
-    dropped_item_layer_offsets, dropped_item_pose, dropped_item_seed, entity_rig_orientation,
-    rotation_y,
+    ARMOR_SLOT_CHEST, ARMOR_SLOT_FEET, ARMOR_SLOT_HEAD, ARMOR_SLOT_LEGS, EntityPose, EntityRigArchetype,
+    EntityRigPose, EntityRigSpec, build_entity_rig_mesh_with_pose, armor_shell_mesh,
+    classify_entity_rig_or_fallback, dropped_item_layer_count, dropped_item_layer_offsets,
+    dropped_item_pose, dropped_item_seed, entity_rig_orientation, rotation_y, vanilla_cape_angles,
 };
 use megu_client_mesh::tactile_effects::{
     TactileEffectsConfig, TactileParticle, TactileParticleKind, TactilePreset,
@@ -4809,6 +4810,7 @@ impl GpuApp {
         renderer: &mut GpuRenderer,
         visual: &VisualStyleSettings,
         appearance: Option<&RuntimeEntityAppearanceAtlas>,
+        player_skins: Option<&crate::player_skins::PlayerSkinCache>,
         glint_enabled: bool,
         entity_shadows: bool,
         eye: [f64; 3],
@@ -4848,6 +4850,7 @@ impl GpuApp {
                 cache,
                 &mut entity_refs,
                 appearance,
+                player_skins,
                 eid,
                 spec,
                 pos,
@@ -4871,6 +4874,7 @@ impl GpuApp {
                 cache,
                 &mut entity_refs,
                 appearance,
+                player_skins,
                 eid,
                 spec,
                 pos,
@@ -4918,6 +4922,7 @@ impl GpuApp {
         let mut material_arena: Vec<Vec<crate::renderer::BerMaterialSlot>> = Vec::new();
         for (block_pos, be) in &live.world.block_entities {
             let be_visual = live.world.block_entity_visual_state(*block_pos);
+            let be_snapshot = live.world.block_entity_visual_snapshot(*block_pos);
             let Some(kind) = classify_tracked_block_entity(be) else {
                 continue;
             };
@@ -4929,7 +4934,14 @@ impl GpuApp {
                 },
             );
             if let Some(visual) = be_visual {
-                if let Some(state) = live_animated_ber_state(live, cache, *block_pos, visual) {
+                if let Some(state) = live_animated_ber_state(
+                    live,
+                    cache,
+                    *block_pos,
+                    be,
+                    visual,
+                    be_snapshot.as_ref(),
+                ) {
                     let mesh = cache
                         .dynamic_ber_meshes
                         .entry(*block_pos)
@@ -11541,6 +11553,7 @@ impl GpuApp {
                 // Natural` style, read live.
                 &self.ui.settings.visual,
                 self.entity_appearance.as_ref(),
+                self.player_skin_cache.as_ref(),
                 // The foil pass rides the same opt-out the first-person
                 // glint does.
                 self.ui.settings.video.enchantment_glint,
@@ -15017,31 +15030,76 @@ fn ber_facing_from_direction_id(id: u8) -> VanillaBerFacing {
     }
 }
 
+/// Live-only inputs [`animated_ber_state`] cannot derive from the visual enum
+/// alone: the richer block-state/NBT
+/// [`megu_client::world::BlockEntityVisualSnapshot`], the beacon beam's
+/// rotation clock, and whether the tracked sign hangs from a ceiling.
+struct BerVisualInputs<'a> {
+    snapshot: Option<&'a megu_client::world::BlockEntityVisualSnapshot>,
+    beacon_yaw_rad: f32,
+    sign_hanging: bool,
+}
+
+/// `DyeColor` serialized name → [`BerDyeColor`] through the active graphics
+/// facts; unknown names keep Vanilla's sign-text default (black).
+fn ber_dye_from_name(name: &str) -> BerDyeColor {
+    visual_facts::active()
+        .and_then(|facts| facts.dye_ordinal(name))
+        .map(|ordinal| BerDyeColor::ALL[usize::from(ordinal.min(15))])
+        .unwrap_or(BerDyeColor::Black)
+}
+
+/// The tracked block entity's `id` NBT tail (`minecraft:hanging_sign` →
+/// `hanging_sign`), when the payload carries one.
+fn tracked_be_id_tail(be: &TrackedBlockEntity) -> Option<String> {
+    if let Ok(NbtValue::Compound(map)) = WireReader::new(&be.nbt_bytes).read_nbt() {
+        if let Some(NbtValue::String(id)) = map.get("id") {
+            return id.rsplit(':').next().map(str::to_owned);
+        }
+    }
+    None
+}
+
 fn live_animated_ber_state(
     live: &LiveSession,
     cache: &mut LiveEntityRenderCache,
     pos: [i32; 3],
+    be: &TrackedBlockEntity,
     visual: megu_client::world::BlockEntityVisualState,
+    snapshot: Option<&megu_client::world::BlockEntityVisualSnapshot>,
 ) -> Option<VanillaBerExtendedState> {
     let phase = (live.world.world_age.rem_euclid(24_000) as f32 / 24_000.0) * std::f32::consts::TAU;
-    animated_ber_state(visual, pos, phase, &mut |pos, target| {
+    let wall_sign = matches!(
+        snapshot,
+        Some(megu_client::world::BlockEntityVisualSnapshot::Sign { wall: true, .. })
+    );
+    let inputs = BerVisualInputs {
+        snapshot,
+        beacon_yaw_rad: beacon_beam_yaw(live.world.world_age, live.tick_partial()),
+        sign_hanging: !wall_sign
+            && tracked_be_id_tail(be).is_some_and(|id| id.contains("hanging_sign")),
+    };
+    animated_ber_state(visual, pos, phase, &inputs, &mut |pos, target| {
         ease_ber_animation(cache, pos, target)
     })
 }
 
 /// Visual state → extended BER state. Split from
 /// [`live_animated_ber_state`] so the whole family table is testable without a
-/// live session: `phase` is the world-age angle the idle rotations ride and
-/// `ease` is the per-position animation integrator. Every arm is explicit —
-/// a new `BlockEntityVisualState` variant must decide here whether it owns an
-/// animated BER path or falls through to the static family template.
+/// live session: `phase` is the world-age angle the idle rotations ride,
+/// `inputs` carries the block-entity snapshot facts the visual enum does not
+/// transport, and `ease` is the per-position animation integrator. Every arm
+/// is explicit — a new `BlockEntityVisualState` variant must decide here
+/// whether it owns an animated BER path or falls through to the static family
+/// template.
 fn animated_ber_state(
     visual: megu_client::world::BlockEntityVisualState,
     pos: [i32; 3],
     phase: f32,
+    inputs: &BerVisualInputs<'_>,
     ease: &mut dyn FnMut([i32; 3], f32) -> f32,
 ) -> Option<VanillaBerExtendedState> {
-    use megu_client::world::BlockEntityVisualState as V;
+    use megu_client::world::{BlockEntityVisualSnapshot as S, BlockEntityVisualState as V};
     let facing = VanillaBerFacing::South;
     Some(match visual {
         V::Chest {
@@ -15090,11 +15148,31 @@ fn animated_ber_state(
             book_yaw_rad: phase + pos[0] as f32 * 0.17 + pos[2] as f32 * 0.11,
             page_open: ease(pos, if book_open { 1.0 } else { 0.0 }),
         },
-        V::Beacon { level, .. } => VanillaBerExtendedState::Beacon {
-            beam_height: level.clamp(0, 4) as f32,
-            active: level > 0,
-            rgb: [0.35, 0.75, 1.0],
-            beam_yaw: phase,
+        V::Beacon { level, .. } => match inputs.snapshot {
+            // `BeaconRenderer.render`: one `BeamSection` per contiguous
+            // stained-glass dye run the snapshot walked above the beacon,
+            // rotated by the 40-tick `beacon_beam_yaw` clock.
+            Some(S::Beacon {
+                levels,
+                beam_sections,
+            }) if *levels > 0 && !beam_sections.is_empty() => {
+                let count = beam_sections.len().min(MAX_BEACON_BEAM_SECTIONS);
+                let mut sections = [BeamSection::default(); MAX_BEACON_BEAM_SECTIONS];
+                for (slot, (height, rgb)) in beam_sections.iter().take(count).enumerate() {
+                    sections[slot] = BeamSection::new(*height, *rgb);
+                }
+                VanillaBerExtendedState::BeaconSections {
+                    sections,
+                    count: count as u8,
+                    beam_yaw: inputs.beacon_yaw_rad,
+                }
+            }
+            _ => VanillaBerExtendedState::Beacon {
+                beam_height: level.clamp(0, 4) as f32,
+                active: level > 0,
+                rgb: [0.35, 0.75, 1.0],
+                beam_yaw: phase,
+            },
         },
         V::Conduit { active } => VanillaBerExtendedState::Conduit {
             cage_yaw_rad: phase,
@@ -15113,13 +15191,14 @@ fn animated_ber_state(
         },
         // A moving piston's extension is a one-block slide between the two
         // `progress` endpoints; without the block entity's `progress` field on
-        // the wire the start of an extension is `0` and everything else is a
-        // fully extended head, which is where Vanilla parks a static
-        // `piston_head`.
-        V::Piston { extending, facing } => VanillaBerExtendedState::MovingPiston {
+        // the wire the eased value stands in for the frame-interpolated
+        // `dsy.a(partialTick)` the head pose consumes.
+        V::Piston { extending, facing } => VanillaBerExtendedState::MovingPistonHead {
             facing: ber_facing_from_direction_id(facing),
+            progress: ease(pos, if extending { 1.0 } else { 0.0 }),
+            extending,
+            short_arm: false,
             sticky: false,
-            extension_progress: if extending { 0.0 } else { 1.0 },
         },
         V::EndPortal => VanillaBerExtendedState::EndPortal,
         V::EndGateway => VanillaBerExtendedState::EndGateway {
@@ -15130,22 +15209,116 @@ fn animated_ber_state(
         // The head/foot model split needs the block state's `part` property,
         // which is still the sibling BE-1 row's work, so every bed keeps the
         // foot shape it drew before and rides the dye material slot instead.
-        V::Bed { color } => VanillaBerExtendedState::Bed {
-            is_head: false,
-            facing,
-            dye: BerDyeColor::ALL[usize::from(color.min(15))],
+        V::Bed { color } => {
+            let dye = BerDyeColor::ALL[usize::from(color.min(15))];
+            match inputs.snapshot {
+                Some(S::Bed {
+                    facing: bed_facing,
+                    is_head,
+                }) => VanillaBerExtendedState::Bed {
+                    is_head,
+                    facing: VanillaBerFacing::from_two_d_data_value(i32::from(bed_facing)),
+                    dye,
+                },
+                _ => VanillaBerExtendedState::Bed {
+                    is_head: false,
+                    facing,
+                    dye,
+                },
+            }
+        }
+        // A campfire's `FACING`/`LIT`/occupied `Items` slots ride the block
+        // snapshot; without it the family keeps the block state's `north`
+        // default and the decoded cook count.
+        V::Campfire { item_count } => match inputs.snapshot {
+            Some(S::Campfire {
+                facing: fire_facing,
+                lit,
+                items,
+            }) => VanillaBerExtendedState::CampfireFacing {
+                lit,
+                item_count: items.iter().flatten().count().min(4) as u8,
+                soul: false,
+                facing: VanillaBerFacing::from_two_d_data_value(i32::from(*fire_facing)),
+            },
+            _ => VanillaBerExtendedState::Campfire {
+                lit: true,
+                item_count: item_count.min(4),
+                soul: false,
+            },
         },
-        // A campfire's only decoded input is how many items are cooking; the
-        // logs/flame are static. `soul` still comes from the block state the
-        // renderer does not decode, so it stays on the neutral default.
-        V::Campfire { item_count } => VanillaBerExtendedState::Campfire {
-            lit: true,
-            item_count: item_count.min(4),
-            soul: false,
+        // `SignRenderer`/`HangingSignRenderer`: the visual enum carries both
+        // text faces and their glow flags; the snapshot adds the dye colour
+        // and the block state's orientation.
+        V::Sign {
+            front_lines,
+            back_lines,
+            front_glowing,
+            back_glowing,
+        } => {
+            let (wall, facing_yaw, dye) = match inputs.snapshot {
+                Some(S::Sign {
+                    front_color,
+                    facing_or_rotation,
+                    wall: sign_wall,
+                    ..
+                }) => {
+                    let yaw = if *sign_wall {
+                        VanillaBerFacing::from_two_d_data_value(i32::from(*facing_or_rotation))
+                            .yaw_rad()
+                    } else {
+                        -(*facing_or_rotation as f32 * 22.5).to_radians()
+                    };
+                    (*sign_wall, yaw, ber_dye_from_name(front_color))
+                }
+                _ => (false, 0.0, BerDyeColor::Black),
+            };
+            VanillaBerExtendedState::SignText {
+                wall,
+                hanging: inputs.sign_hanging,
+                glowing: front_glowing || back_glowing,
+                facing_yaw,
+                dye,
+                front_lines: front_lines.iter().filter(|line| !line.is_empty()).count() as u8,
+                back_lines: back_lines.iter().filter(|line| !line.is_empty()).count() as u8,
+            }
+        }
+        V::Banner { base_color, .. } => {
+            let dye = BerDyeColor::ALL[usize::from(base_color.min(15))];
+            let sway_rad = (phase * 0.35).sin() * 0.06;
+            match inputs.snapshot {
+                Some(S::Banner {
+                    rotation,
+                    wall: banner_wall,
+                    ..
+                }) => VanillaBerExtendedState::Banner {
+                    wall: *banner_wall,
+                    sway_rad,
+                    facing_yaw: if *banner_wall {
+                        VanillaBerFacing::from_two_d_data_value(i32::from(*rotation)).yaw_rad()
+                    } else {
+                        -(*rotation as f32 * 22.5).to_radians()
+                    },
+                    dye,
+                },
+                _ => VanillaBerExtendedState::Banner {
+                    wall: false,
+                    sway_rad,
+                    facing_yaw: 0.0,
+                    dye,
+                },
+            }
+        }
+        // `LecternRenderer` draws only the book, and only `HAS_BOOK` gates
+        // it; the lectern keeps no client-only visual state of its own, so
+        // this arm fires on the snapshot alone.
+        V::Generic => match inputs.snapshot {
+            Some(S::Lectern { has_book, facing }) => VanillaBerExtendedState::Lectern {
+                has_book: *has_book,
+                facing: VanillaBerFacing::from_two_d_data_value(i32::from(*facing)),
+            },
+            _ => return None,
         },
-        // Families that are drawn from the static family template keep
-        // returning `None` so the staging loop still stages them.
-        V::Sign { .. } | V::Banner { .. } | V::Generic => return None,
     })
 }
 
@@ -15360,6 +15533,23 @@ fn entity_rig_pose(live: &LiveSession, eid: i32, tracked: Option<&TrackedEntity>
     };
     pose.armor_slots = equipment.armor_slot_mask();
     pose.elytra_equipped = equipment.chest_slot_has_elytra();
+    // `HumanoidArmorLayer.renderTrim` (`gol`): one trim shell per worn piece
+    // whose stack carries the `minecraft:trim` component (component id 35 in
+    // the verified slot table). Presence is the whole fact the rig needs —
+    // the pattern/dye sprites resolve downstream.
+    const COMP_TRIM: i32 = 35;
+    let trim = |wire_slot: u8, slot_bit: u8| {
+        u8::from(
+            live.entity_equipment_stack(eid, wire_slot).is_some_and(|stack| {
+                !stack.removed.contains(&COMP_TRIM)
+                    && stack.added.iter().any(|patch| patch.type_id == COMP_TRIM)
+            }),
+        ) * slot_bit
+    };
+    pose.armor_trim_slots = trim(EQUIPMENT_SLOT_HEAD, ARMOR_SLOT_HEAD)
+        | trim(EQUIPMENT_SLOT_CHEST, ARMOR_SLOT_CHEST)
+        | trim(EQUIPMENT_SLOT_LEGS, ARMOR_SLOT_LEGS)
+        | trim(EQUIPMENT_SLOT_FEET, ARMOR_SLOT_FEET);
     // `PlayerModel(boolean slim)` arm selection: the same UUID hash
     // `default_skin_for_uuid`/`resolve_player` reads picks `player_slim`.
     // Only `EntityRigSpec::is_player` rigs consume the flag.
@@ -15992,7 +16182,16 @@ fn extended_entity_pose_key(mut key: u64, pose: &EntityRigPose) -> u64 {
     // `ElytraLayer.render`'s chest-slot predicate change the emitted shell
     // set, so they join the fingerprint like the other rig-level bits.
     let equipment = u64::from(pose.armor_slots) | u64::from(pose.elytra_equipped) << 8;
-    (key ^ flags ^ equipment).wrapping_mul(FNV1A64_PRIME)
+    // `CapeLayer` bakes the cloak box and its `vanilla_cape_angles` pose into
+    // the rig, and `renderTrim`'s per-slot shells ride `armor_trim_slots` —
+    // both change emitted geometry, so they fingerprint like the rest.
+    let mut cape_trim = u64::from(pose.cape_visible) | u64::from(pose.armor_trim_slots) << 8;
+    for angle in [pose.cape_pitch_deg, pose.cape_roll_deg, pose.cape_yaw_deg] {
+        cape_trim = cape_trim
+            .wrapping_mul(FNV1A64_PRIME)
+            ^ ((f64::from(angle) * 16.0).round() as i64 as u64);
+    }
+    (key ^ flags ^ equipment ^ cape_trim).wrapping_mul(FNV1A64_PRIME)
 }
 
 /// Per-entity tint: hurt flash overrides, otherwise the golden-ratio
@@ -16050,6 +16249,7 @@ fn stage_live_entity(
     cache: &mut LiveEntityRenderCache,
     entity_refs: &mut Vec<LiveEntityRef>,
     appearance: Option<&RuntimeEntityAppearanceAtlas>,
+    player_skins: Option<&crate::player_skins::PlayerSkinCache>,
     eid: i32,
     spec: EntityRigSpec,
     pos: [f64; 3],
@@ -16058,6 +16258,35 @@ fn stage_live_entity(
 ) {
     let sample = interpolate_entity(cache, eid, pos, tracked, dt);
     let mut pose = entity_rig_pose(live, eid, tracked);
+    // `CapeLayer` (`gnv`): the cloak trails the body — the interpolation
+    // lag (`position − target_position`) is the same sign Vanilla's
+    // cloak-position delta produces. Visibility rides the resolved skin's
+    // cape texture; the rig itself suppresses the cape under
+    // `elytra_equipped`, matching Vanilla's elytra-over-cape rule.
+    if spec.is_player
+        && tracked.is_some_and(|entity| {
+            player_skins
+                .and_then(|cache| cache.get_skin(entity.uuid))
+                .is_some_and(|skin| skin.cape_rgba.is_some())
+        })
+    {
+        let delta = [
+            (sample.position[0] - sample.target_position[0]) as f32,
+            (sample.position[1] - sample.target_position[1]) as f32,
+            (sample.position[2] - sample.target_position[2]) as f32,
+        ];
+        let walk_bob = (sample.limb_swing * 6.0).sin() * 32.0 * sample.limb_swing_amount;
+        let [pitch, roll, yaw] = vanilla_cape_angles(
+            delta,
+            sample.body_yaw,
+            pose.base.sneaking,
+            walk_bob,
+        );
+        pose.cape_visible = true;
+        pose.cape_pitch_deg = pitch;
+        pose.cape_roll_deg = roll;
+        pose.cape_yaw_deg = yaw;
+    }
     // Vanilla `Mth.wrapDegrees(f2)` runs before `setupAnim`; the raw delta
     // jumps a full turn whenever the body yaw crosses the 0/360 seam.
     pose.base.head_yaw_deg = Mth::wrap_degrees_f32(sample.head_yaw - sample.body_yaw);
@@ -17040,10 +17269,12 @@ mod world_facts {
         }
     }
 
-    /// A process-wide cache slot: either the validated facts or why absent.
+    /// A process-wide cache slot: either the validated facts or the
+    /// already-reported reason the artifact is absent (the reason is
+    /// surfaced once through [`report`], so the slot itself stays a marker).
     enum Slot {
         Loaded(&'static WorldFacts),
-        Missing(String),
+        Missing,
     }
 
     static ACTIVE: OnceLock<Slot> = OnceLock::new();
@@ -17054,7 +17285,7 @@ mod world_facts {
     pub fn install_from_assets_dir(assets_dir: &Path) -> Option<&'static WorldFacts> {
         match install(&[assets_dir.join(ARTIFACT)]) {
             Slot::Loaded(facts) => Some(facts),
-            Slot::Missing(_) => None,
+            Slot::Missing => None,
         }
     }
 
@@ -17065,7 +17296,7 @@ mod world_facts {
     pub fn active() -> Option<&'static WorldFacts> {
         match install(&[]) {
             Slot::Loaded(facts) => Some(facts),
-            Slot::Missing(_) => None,
+            Slot::Missing => None,
         }
     }
 
@@ -17084,7 +17315,7 @@ mod world_facts {
                     Err(error) => {
                         let reason = format!("{}: {error}", candidate.display());
                         report(&reason);
-                        Slot::Missing(reason)
+                        Slot::Missing
                     }
                 };
             }
@@ -17094,7 +17325,7 @@ mod world_facts {
                 searched.join(", ")
             );
             report(&reason);
-            Slot::Missing(reason)
+            Slot::Missing
         })
     }
 
@@ -18373,6 +18604,11 @@ mod tests {
     fn animated_ber_state_covers_the_dropped_families() {
         use megu_client::world::BlockEntityVisualState as V;
         let identity = &mut |_: [i32; 3], target: f32| target;
+        let inputs = BerVisualInputs {
+            snapshot: None,
+            beacon_yaw_rad: 0.0,
+            sign_hanging: false,
+        };
         let cases = [
             (
                 V::Conduit { active: true },
@@ -18389,7 +18625,7 @@ mod tests {
             (V::EndGateway, VanillaBerExtendedKind::EndGateway),
         ];
         for (visual, expected) in cases {
-            let state = animated_ber_state(visual, [3, 64, -7], 0.25, identity)
+            let state = animated_ber_state(visual, [3, 64, -7], 0.25, &inputs, identity)
                 .unwrap_or_else(|| panic!("no BER state for {expected:?}"));
             assert_eq!(state.kind(), expected);
             assert!(!build_extended_ber_mesh(expected, state).quads.is_empty());
@@ -18402,6 +18638,7 @@ mod tests {
             },
             [0; 3],
             0.0,
+            &inputs,
             identity,
         );
         let parked = animated_ber_state(
@@ -18411,26 +18648,30 @@ mod tests {
             },
             [0; 3],
             0.0,
+            &inputs,
             identity,
         );
         assert!(matches!(
             extended,
-            Some(VanillaBerExtendedState::MovingPiston {
+            Some(VanillaBerExtendedState::MovingPistonHead {
                 facing: VanillaBerFacing::Up,
-                extension_progress: 0.0,
+                progress: 1.0,
+                extending: true,
                 ..
             })
         ));
         assert!(matches!(
             parked,
-            Some(VanillaBerExtendedState::MovingPiston {
-                extension_progress: 1.0,
+            Some(VanillaBerExtendedState::MovingPistonHead {
+                progress: 0.0,
+                extending: false,
                 ..
             })
         ));
-        // The static-template families keep returning `None` so the staging
-        // loop still draws them from the family template.
-        assert_eq!(
+        // Without a snapshot a banner still owns an animated arm — the dye
+        // comes from the decoded NBT and the orientation falls back to the
+        // block state's standing default.
+        assert!(matches!(
             animated_ber_state(
                 V::Banner {
                     base_color: 0,
@@ -18438,25 +18679,124 @@ mod tests {
                 },
                 [0; 3],
                 0.0,
+                &inputs,
                 identity
             ),
+            Some(VanillaBerExtendedState::Banner {
+                wall: false,
+                dye: BerDyeColor::White,
+                ..
+            })
+        ));
+        // A generic visual with no snapshot keeps returning `None` so the
+        // staging loop still draws the family template.
+        assert_eq!(
+            animated_ber_state(V::Generic, [0; 3], 0.0, &inputs, identity),
             None
         );
-        assert_eq!(animated_ber_state(V::Generic, [0; 3], 0.0, identity), None);
         // A campfire's food count is decoded state, so it owns an arm.
         assert!(matches!(
-            animated_ber_state(V::Campfire { item_count: 3 }, [0; 3], 0.0, identity),
+            animated_ber_state(V::Campfire { item_count: 3 }, [0; 3], 0.0, &inputs, identity),
             Some(VanillaBerExtendedState::Campfire { item_count: 3, .. })
         ));
         // A bed owns its dye through the animated path (the material slot
-        // resolves the sheet) but not the head/foot split.
+        // resolves the sheet) but not the head/foot split without the
+        // snapshot's `part` bit.
         assert!(matches!(
-            animated_ber_state(V::Bed { color: 11 }, [0; 3], 0.0, identity),
+            animated_ber_state(V::Bed { color: 11 }, [0; 3], 0.0, &inputs, identity),
             Some(VanillaBerExtendedState::Bed {
                 is_head: false,
                 dye: BerDyeColor::Blue,
                 ..
             })
+        ));
+    }
+
+    /// The block-entity snapshot lane upgrades the sign/beacon/campfire/bed/
+    /// banner/lectern arms with the block-state facts the visual enum never
+    /// carried.
+    #[test]
+    fn animated_ber_state_consumes_visual_snapshots() {
+        use megu_client::world::{
+            BlockEntityVisualSnapshot as S, BlockEntityVisualState as V,
+        };
+        let identity = &mut |_: [i32; 3], target: f32| target;
+        let sign_snapshot = S::Sign {
+            front_lines: ["hi".to_owned(), String::new(), String::new(), String::new()],
+            back_lines: [String::new(); 4],
+            front_glowing: true,
+            back_glowing: false,
+            front_color: "white".to_owned(),
+            back_color: "black".to_owned(),
+            facing_or_rotation: 4,
+            wall: true,
+        };
+        let inputs = BerVisualInputs {
+            snapshot: Some(&sign_snapshot),
+            beacon_yaw_rad: 0.0,
+            sign_hanging: false,
+        };
+        let visual = V::Sign {
+            front_lines: ["hi".to_owned(), String::new(), String::new(), String::new()],
+            back_lines: [String::new(); 4],
+            front_glowing: true,
+            back_glowing: false,
+        };
+        let state = animated_ber_state(visual, [0; 3], 0.0, &inputs, identity)
+            .expect("sign snapshot state");
+        assert!(matches!(
+            state,
+            VanillaBerExtendedState::SignText {
+                wall: true,
+                glowing: true,
+                front_lines: 1,
+                back_lines: 0,
+                ..
+            }
+        ));
+
+        let lectern_snapshot = S::Lectern {
+            has_book: true,
+            facing: 2,
+        };
+        let lectern_inputs = BerVisualInputs {
+            snapshot: Some(&lectern_snapshot),
+            beacon_yaw_rad: 0.0,
+            sign_hanging: false,
+        };
+        assert!(matches!(
+            animated_ber_state(V::Generic, [0; 3], 0.0, &lectern_inputs, identity),
+            Some(VanillaBerExtendedState::Lectern {
+                has_book: true,
+                facing: VanillaBerFacing::North,
+            })
+        ));
+
+        let beacon_snapshot = S::Beacon {
+            levels: 4,
+            beam_sections: vec![(16, [1.0, 0.0, 0.0]), (8, [0.0, 0.0, 1.0])],
+        };
+        let beacon_inputs = BerVisualInputs {
+            snapshot: Some(&beacon_snapshot),
+            beacon_yaw_rad: 0.5,
+            sign_hanging: false,
+        };
+        let state = animated_ber_state(
+            V::Beacon {
+                level: 4,
+                primary_effect: 0,
+                secondary_effect: 0,
+            },
+            [0; 3],
+            0.0,
+            &beacon_inputs,
+            identity,
+        )
+            .expect("beacon snapshot state");
+        assert!(matches!(
+            state,
+            VanillaBerExtendedState::BeaconSections { count: 2, beam_yaw, .. }
+                if (beam_yaw - 0.5).abs() < f32::EPSILON
         ));
     }
 

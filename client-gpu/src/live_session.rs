@@ -34,6 +34,9 @@ use megu_client::protocol::{
 use megu_client::render::ClientVfxHost;
 use megu_client::render_graph::GpuPipelineKind;
 use megu_client::session::{AudioStats, DeathLoopState, WorldAcousticSnapshot};
+use megu_client::sound_assets::{
+    MUSIC_UNDER_WATER, MusicCommand, MusicContext, MusicDimension, MusicManager, situational_music,
+};
 use megu_client::spatial_audio::{SpatialAudioPreset, SpatialSubtitleCue, SubtitleDirection};
 use megu_client::visual_facts;
 use megu_client::world::{
@@ -2933,6 +2936,11 @@ const ENTITY_SHADOW_RADII: [f32; 130] = [
 // Enchantment glint (foil) predicate
 // ---------------------------------------------------------------------------
 
+/// Vanilla sound-source id for the Music channel (`gvf` channel 1) — the
+/// same wire fact `audio_out`'s voice-steal rank keys on. Category `1`
+/// events with a `music.` name take the stereo-bypass lane.
+const MUSIC_SOUND_CATEGORY: i32 = 1;
+
 const COMP_MAX_DAMAGE: i32 = 2;
 const COMP_DAMAGE: i32 = 3;
 const COMP_CUSTOM_NAME: i32 = 5;
@@ -3090,8 +3098,10 @@ pub struct LiveSession {
     /// darkness vignette), both stepped once per 20 Hz game tick. Weather
     /// never feeds either — see [`megu_ui::screen_effects`].
     screen_effects: megu_ui::screen_effects::ScreenEffectsState,
-    ambient_bgm_cooldown: f32,
     ambient_bgm_clock: f32,
+    /// Vanilla `gva`/`MusicManager`: owns `next_song_delay`, the playing
+    /// channel's sound and the delay RNG, ticked once per 20 Hz game tick.
+    music_manager: MusicManager,
     riding_vehicle: Option<i32>,
     /// Passenger attachment offset relative to the mount's feet
     /// (`Entity.positionRider`'s `getPassengerRidingPosition` minus the
@@ -4482,8 +4492,8 @@ impl LiveSession {
             local_hurt: None,
             thunder_flash: 0.0,
             screen_effects: megu_ui::screen_effects::ScreenEffectsState::default(),
-            ambient_bgm_cooldown: 0.0,
             ambient_bgm_clock: 600.0,
+            music_manager: MusicManager::new(0),
             riding_vehicle: None,
             ride_seat_offset: [0.0; 3],
             ride_setbacks: 0,
@@ -8986,6 +8996,13 @@ impl LiveSession {
             .map(|stack| stack.item_id)
     }
 
+    /// Partial tick inside the current 20 Hz entity-motion step — the
+    /// `partialTick` vanilla feeds per-frame clocks like the beacon beam's
+    /// `beacon_beam_yaw`.
+    pub fn tick_partial(&self) -> f32 {
+        (self.entity_motion_accumulator / 0.05).clamp(0.0, 1.0)
+    }
+
     /// Iterate renderable live entities — every tracked entity that has a
     /// rig classification — as `(entity_id, rig spec, world feet position,
     /// tracked packet state)`. Positions prefer the `entity_positions`
@@ -12865,7 +12882,6 @@ impl LiveSession {
         }
         self.thunder_flash = (self.thunder_flash - dt * 1.5).max(0.0);
         self.ambient_bgm_clock += dt;
-        self.ambient_bgm_cooldown = (self.ambient_bgm_cooldown - dt).max(0.0);
         self.status_effect_accumulator += dt;
         let effect_ticks = (self.status_effect_accumulator / 0.05).floor() as i32;
         self.entity_motion_accumulator += dt;
@@ -12923,26 +12939,90 @@ impl LiveSession {
             // independent.
             let input = self.screen_effect_input();
             self.screen_effects.tick(effect_ticks as u32, &input);
+            for _ in 0..effect_ticks {
+                self.tick_music_manager();
+            }
         }
         self.hud.screen_overlay = self.hud_screen_overlay();
         self.maybe_send_ping_probe();
         self.sync_survival_hud();
-        if self.ambient_bgm_cooldown <= 0.0 && self.ambient_bgm_clock >= 600.0 {
-            let name = if self.world.dimension.name == "minecraft:the_nether" {
-                "minecraft:music.nether.nether_wastes"
-            } else if self.world.dimension.name == "minecraft:the_end" {
-                "minecraft:music.end"
-            } else if self.hud.game_mode == 1 {
-                "minecraft:music.creative"
-            } else if self.physics_state.eye_in_water {
-                "minecraft:music.under_water"
-            } else {
-                "minecraft:music.game"
-            };
-            self.emit_player_sound(name, 1.0, 1.0);
-            self.ambient_bgm_clock = 0.0;
-            self.ambient_bgm_cooldown = 600.0;
+    }
+
+    /// One 20 Hz `MusicManager` step (`gva.a()`): pick this tick's
+    /// situational track through [`situational_music`], probe the audio
+    /// engine's music-channel liveness, and forward the emitted
+    /// [`MusicCommand`]s — `Play` becomes a category-1 non-positional
+    /// `WireSoundEvent` (the stereo-bypass lane), `Stop` a category-scoped
+    /// `ingest_stop`.
+    fn tick_music_manager(&mut self) {
+        let playing_underwater = self.music_manager.is_playing_music(&MUSIC_UNDER_WATER);
+        let dimension = match self.dimension_kind() {
+            1 => Some(MusicDimension::Nether),
+            2 => Some(MusicDimension::End {
+                dragon_alive: false,
+            }),
+            _ => Some(MusicDimension::Overworld),
+        };
+        let is_nether = matches!(dimension, Some(MusicDimension::Nether));
+        let ctx = MusicContext {
+            screen_music: None,
+            dimension,
+            eye_in_water: self.physics_state.eye_in_water,
+            biome_plays_underwater_music: false,
+            creative_flight_abilities: self.player_abilities.instabuild()
+                && self.player_abilities.may_fly()
+                && !is_nether,
+            biome_music: None,
+        };
+        let channel_active = self.music_channel_active();
+        for command in self
+            .music_manager
+            .tick(&situational_music(&ctx, playing_underwater), channel_active)
+        {
+            match command {
+                MusicCommand::Play(sound) => {
+                    // The vanilla music channel is singular: silence any
+                    // still-sounding music voice before the new track.
+                    self.audio.ingest_stop(&WireStopSound {
+                        category: Some(MUSIC_SOUND_CATEGORY),
+                        name: None,
+                    });
+                    self.audio.ingest(&WireSoundEvent {
+                        name: Some(sound),
+                        registry_id: None,
+                        category: MUSIC_SOUND_CATEGORY,
+                        position: None,
+                        entity_id: None,
+                        volume: 1.0,
+                        pitch: 1.0,
+                        seed: 0,
+                        fixed_range: None,
+                    });
+                }
+                MusicCommand::Stop => {
+                    self.audio.ingest_stop(&WireStopSound {
+                        category: Some(MUSIC_SOUND_CATEGORY),
+                        name: None,
+                    });
+                }
+            }
         }
+    }
+
+    /// Whether the audio engine still sounds the playing music track —
+    /// `gvf.c(channel)` liveness probed through the mixer's live voice
+    /// labels. Under the dedicated mix thread the voice list is not
+    /// observable here, so the channel reports finished and the manager's
+    /// gap roll re-arms the next track — bounded by `max_delay`.
+    fn music_channel_active(&self) -> bool {
+        let Some(playing) = self.music_manager.playing_sound() else {
+            return false;
+        };
+        self.audio
+            .mixer
+            .voice_labels()
+            .iter()
+            .any(|label| label == playing || label.ends_with(playing))
     }
 
     pub fn thunder_flash(&self) -> f32 {
