@@ -132,8 +132,12 @@ fn panorama_angles_are_continuous_radians() {
     assert!(pitch0.abs() < 1.0 && pitch1.abs() < 1.0);
 }
 
+/// D-1: the isometric icon raster claims items from the jar model, never from
+/// an item-name token list. Without a resident model stack nothing
+/// participates, so the stock atlas survives byte-identically even for a name
+/// the old allowlist guessed at (`stone`).
 #[test]
-fn cube_item_icons_are_replaced_with_isometric_pixels() {
+fn cube_item_icon_rewrite_needs_the_jar_model_stack() {
     let mut builder = megu_ui::draw::ItemIconAtlasBuilder::new();
     let mut sprite = vec![0u8; 16 * 16 * 4];
     for pixel in sprite.as_chunks_mut::<4>().0 {
@@ -143,9 +147,33 @@ fn cube_item_icons_are_replaced_with_isometric_pixels() {
     let mut atlas = builder.finish();
     let before = atlas.rgba.clone();
     let replaced = upgrade_ui_item_icon_atlas_with_3d_blocks(&mut atlas, None);
-    assert!(replaced > 0, "stone must be recognized as a cube block");
-    assert_ne!(atlas.rgba, before);
-    assert!(atlas.rgba.as_chunks::<4>().0.iter().any(|p| p[3] == 0));
+    assert_eq!(replaced, 0, "no model stack claims no icon");
+    assert_eq!(atlas.rgba, before, "the stock atlas must stay untouched");
+
+    // A stack that describes `stone` through `cube_all` binds no distinct
+    // up-face slot, so it still does not participate: participation is the
+    // model's face binding, not its name.
+    let mut stack = megu_client_mesh::model_baker::ResourcePackModelStack::new();
+    let mut models = std::collections::BTreeMap::new();
+    for (id, json) in [
+        (
+            "block/stone",
+            r#"{"parent":"block/cube_all","textures":{"all":"block/stone"}}"#,
+        ),
+        (
+            "block/cube_all",
+            r##"{"textures":{"all":"#all"},"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{"up":{"texture":"#all"},"down":{"texture":"#all"},"north":{"texture":"#all"},"south":{"texture":"#all"},"west":{"texture":"#all"},"east":{"texture":"#all"}}}]}"##,
+        ),
+    ] {
+        models.insert(
+            id.to_owned(),
+            megu_client_mesh::model_baker::RawModelJson::parse(json).expect("model json parses"),
+        );
+    }
+    stack.push_pack(models);
+    let replaced = upgrade_ui_item_icon_atlas_with_3d_blocks(&mut atlas, Some(&stack));
+    assert_eq!(replaced, 0, "a cube_all model has no up-face slot to bake");
+    assert_eq!(atlas.rgba, before);
 }
 
 /// GUI-ICON-1: `models/block/cube_column` binds `end` to UP/DOWN and `side`

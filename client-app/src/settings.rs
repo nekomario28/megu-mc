@@ -572,7 +572,8 @@ pub struct ClientSettings {
     pub entity_shadows: bool,
     /// Eye-comfort exposure limiter: prevents harsh whiteout/glare on
     /// snow, sand, and stacked torches while keeping warm Minecraft
-    /// colors. Default `true`.
+    /// colors. Default `false` — vanilla has no such shoulder, so absent
+    /// configuration must not invent one.
     pub comfort_exposure: bool,
     /// Dynamic colored lights contributed by Vanilla + Redstone + modded
     /// blocks, items, and mobs. Default `true`.
@@ -580,7 +581,8 @@ pub struct ClientSettings {
     /// 3D & 2D enchanted item/armor shimmer. Default `true`.
     pub enchantment_glint: bool,
     /// Soft indirect bounce & hemisphere reflection so shadowed or
-    /// back-facing surfaces never drop to pitch black. Default `true`.
+    /// back-facing surfaces never drop to pitch black. Default `false` —
+    /// vanilla's shadowed surfaces come from the lightmap alone.
     pub indirect_light_bounce: bool,
     /// Opt-in realistic shadow-light gameplay for worlds this client
     /// hosts or plays locally (mob spawning, undead daylight burn, crop
@@ -909,10 +911,10 @@ impl ClientSettings {
             particles: ParticleLevel::All,
             smooth_lighting: true,
             entity_shadows: true,
-            comfort_exposure: true,
+            comfort_exposure: false,
             dynamic_lights: true,
             enchantment_glint: true,
-            indirect_light_bounce: true,
+            indirect_light_bounce: false,
             directional_shadow_gameplay: false,
             lazy_catchup_gameplay: false,
             fov: DEFAULT_FOV,
@@ -2030,40 +2032,42 @@ mod tests {
 
     #[test]
     fn lighting_comfort_settings_default_parse_and_round_trip() {
-        // Eye-friendly defaults: everything on except the opt-in
-        // shadow-light gameplay toggle.
+        // Vanilla defaults: the two invented lighting terms are off, so a
+        // player who never opened the settings sees vanilla shading. The
+        // opt-in shadow-light gameplay toggle is off for the same reason.
         let s = ClientSettings::default();
-        assert!(s.comfort_exposure);
+        assert!(!s.comfort_exposure);
         assert!(s.dynamic_lights);
         assert!(s.enchantment_glint);
-        assert!(s.indirect_light_bounce);
+        assert!(!s.indirect_light_bounce);
         assert!(!s.directional_shadow_gameplay);
         assert!(!s.lazy_catchup_gameplay);
 
         // Files written before these keys existed keep the defaults.
         let (s, warnings) = ClientSettings::from_toml("view_distance = 20\n");
         assert!(warnings.is_empty());
-        assert!(s.comfort_exposure);
+        assert!(!s.comfort_exposure);
         assert!(s.dynamic_lights);
         assert!(s.enchantment_glint);
-        assert!(s.indirect_light_bounce);
+        assert!(!s.indirect_light_bounce);
         assert!(!s.directional_shadow_gameplay);
         assert!(!s.lazy_catchup_gameplay);
 
-        // Explicit values parse in both directions and round-trip.
+        // Explicit values parse in both directions and round-trip, so the
+        // enhancements stay reachable for a player who asked for them.
         let (s, warnings) = ClientSettings::from_toml(
-            "comfort_exposure = false\n\
+            "comfort_exposure = true\n\
              dynamic_lights = false\n\
              enchantment_glint = false\n\
-             indirect_light_bounce = false\n\
+             indirect_light_bounce = true\n\
              directional_shadow_gameplay = true\n\
              lazy_catchup_gameplay = true\n",
         );
         assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
-        assert!(!s.comfort_exposure);
+        assert!(s.comfort_exposure);
         assert!(!s.dynamic_lights);
         assert!(!s.enchantment_glint);
-        assert!(!s.indirect_light_bounce);
+        assert!(s.indirect_light_bounce);
         assert!(s.directional_shadow_gameplay);
         assert!(s.lazy_catchup_gameplay);
         let (back, warnings) = ClientSettings::from_toml(&s.to_toml());
@@ -2073,14 +2077,14 @@ mod tests {
         // apply_toml overlays only the keys a file defines.
         let mut s = ClientSettings::default();
         s.apply_toml(
-            "directional_shadow_gameplay = true\nlazy_catchup_gameplay = true\ncomfort_exposure = false\n",
+            "directional_shadow_gameplay = true\nlazy_catchup_gameplay = true\ncomfort_exposure = true\n",
         );
         assert!(s.directional_shadow_gameplay);
         assert!(s.lazy_catchup_gameplay);
-        assert!(!s.comfort_exposure);
+        assert!(s.comfort_exposure);
         assert!(s.dynamic_lights);
         assert!(s.enchantment_glint);
-        assert!(s.indirect_light_bounce);
+        assert!(!s.indirect_light_bounce);
     }
 
     #[test]

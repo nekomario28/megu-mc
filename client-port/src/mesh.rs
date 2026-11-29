@@ -2877,10 +2877,26 @@ pub fn mesh_section_with_baked_models(
         else {
             continue;
         };
-        if quads.peek().is_none() {
+        // The jar model owns this cell, even when it draws nothing. Vanilla's
+        // `block/chest`, sign, banner, bed, skull, shulker-box, conduit and
+        // decorated-pot models carry no `elements` because their block-entity
+        // renderer (BER) draws them and the block state is effectively
+        // invisible to the chunk mesher. Masking the cell here is what stops
+        // the procedural fallback from emitting a second cube over the BER
+        // mesh — a suppression set, not a draw order.
+        //
+        // A fluid cell whose model is element-less (`block/water`,
+        // `block/lava`) is exempt: its surface belongs to the fluid path
+        // (`fluid_rows`), which this mask must not disturb. A fluid *inside* a
+        // shaped block (waterlogged slabs and stairs) keeps the mask, because
+        // that block's own model owns the solid geometry.
+        let has_faces = quads.peek().is_some();
+        if has_faces || block.fluid() == NO_FLUID {
+            replaced[y * EDGE + z] |= 1 << x;
+        }
+        if !has_faces {
             continue;
         }
-        replaced[y * EDGE + z] |= 1 << x;
         for (quad, ambient_occlusion) in quads {
             if quad.cullface.is_some_and(|direction| {
                 let neighbor = view.sample(direction.offset(local)).block;

@@ -97,7 +97,7 @@ use megu_ui::state::{
     FriendShareMode as UiShareMode, FriendsScreenState, GpuBackend, LodMode, MinimapMode,
     MultiplayerScreenState, MultiplayerServerEntry, PlayerRadarScope, Screen, SettingsTab,
     UiAction, UiInputEvent, UiKey, UiSettings, UiState, VideoPreset, VisualStylePreset,
-    WorldLaunchOptions,
+    VisualStyleSettings, WorldLaunchOptions,
 };
 use megu_ui::state::{HudNametag, ScoreboardState, TitleOverlayState, invite_code_display, tr};
 use winit::application::ApplicationHandler;
@@ -116,7 +116,7 @@ use crate::clipboard::{ClipboardOutcome, SystemClipboard};
 use crate::entity_appearance::{EntityAppearanceQuery, RuntimeEntityAppearanceAtlas};
 use crate::item_visuals_3d::{
     SpriteRgba, build_winit_window_icon, discover_official_builtin_packs, merged_end_credits_lines,
-    upgrade_item_icon_atlas_with_3d_block_faces, upgrade_item_icon_atlas_with_3d_blocks,
+    upgrade_item_icon_atlas_with_3d_block_faces,
 };
 use crate::live_session::{
     CLOUD_SUBWORLD_ID, CloudDeckMode, CrosshairPick, EntityContactShadowQuad, LiveSession,
@@ -2250,9 +2250,18 @@ pub struct GpuApp {
     /// tessellation; the RGBA payload is uploaded to the renderer once
     /// and dropped (VRAM owns texels, matching the block atlas).
     item_icon_atlas: megu_ui::draw::ItemIconAtlas,
+    /// The atlas pixels as the jar item models baked them. The first-person
+    /// hand textures and every re-upload after an opt-in flip read this
+    /// snapshot, so the invented isometric icon rewrite can never become the
+    /// held item's surface.
+    item_icon_atlas_vanilla_rgba: Vec<u8>,
     /// `true` once `item_icon_atlas.rgba` reached the renderer — upload
     /// happens once per asset-bundle build, never per frame.
     item_icon_atlas_uploaded: bool,
+    /// `3D Blocks & Skins` value the uploaded icons were staged with, so
+    /// flipping the switch re-stages the atlas on the next frame instead of
+    /// needing a reload.
+    item_icon_atlas_3d_applied: bool,
     /// `player_inventory_state_id` the browser's `inventory` mirror was
     /// last rebuilt from — `-1` forces a first sync.
     recipe_inventory_state: i32,
@@ -2470,7 +2479,7 @@ struct LiveEntityRenderCache {
     ber_meshes: [Option<ExtrudedMesh>; BER_KIND_SLOTS],
     /// Per-refresh scratch holding the converted live contact-shadow
     /// quads (`mesh`, folded rgb tint) so their `&ExtrudedMesh` borrows
-    /// outlive the staging call — empty while `entity_shadows` is off.
+    /// outlive the staging call — empty on the vanilla visual style.
     contact_shadow_quads: Vec<(ExtrudedMesh, [f32; 3])>,
     /// Entity ids the last refresh staged a rig for. Contact shadows are
     /// filtered to this set so an entity the render gate dropped cannot
@@ -3025,7 +3034,9 @@ impl GpuApp {
             last_server_address: None,
             recipe_ingest: crate::recipe_ingest::IngestReport::default(),
             item_icon_atlas: megu_ui::draw::ItemIconAtlas::default(),
+            item_icon_atlas_vanilla_rgba: Vec::new(),
             item_icon_atlas_uploaded: false,
+            item_icon_atlas_3d_applied: false,
             recipe_inventory_state: -1,
             recipe_overlay_regions: Vec::new(),
             lang_ingested_locale: String::new(),
@@ -4361,7 +4372,7 @@ impl GpuApp {
         live: &LiveSession,
         cache: &mut LiveEntityRenderCache,
         renderer: &mut GpuRenderer,
-        entity_shadows: bool,
+        visual: &VisualStyleSettings,
         enchantment_glint: bool,
         appearance: Option<&RuntimeEntityAppearanceAtlas>,
         eye: [f64; 3],
@@ -4437,18 +4448,19 @@ impl GpuApp {
         if let Some(camera_id) = live.world.camera_entity_id {
             entity_refs.retain(|(eid, _, _, _)| *eid != camera_id);
         }
-        // Grounded contact shadows ride the same lit entity/BER list —
-        // each quad samples world light at its centroid through the same
-        // `sample_live_entity_light` closure the rigs use, gated on the
-        // `entity_shadows` settings key. Only entities this refresh
-        // actually staged may ground a shadow.
+        // Grounded contact shadows ride the same lit entity/BER list — each
+        // quad samples world light at its centroid through the same
+        // `sample_live_entity_light` closure the rigs use. The quads are a
+        // Megu invention, so the `Megu Natural` style owns them — never the
+        // vanilla `Entity Shadows` toggle that arms the sun/moon shadow map.
+        // Only entities this refresh actually staged may ground a shadow.
         cache.staged_entity_ids.clear();
         cache
             .staged_entity_ids
             .extend(entity_refs.iter().map(|(eid, _, _, _)| *eid));
         stage_contact_shadow_quads(
             live,
-            entity_shadows,
+            visual,
             &cache.staged_entity_ids,
             &mut cache.contact_shadow_quads,
         );
@@ -6208,6 +6220,12 @@ impl GpuApp {
             active.renderer.set_night_sky(
                 settings.visual.world_effects && settings.visual.world_effects_detail.night_sky,
             );
+        }
+        // `3D Blocks & Skins` owns the inventory-icon raster: a flip re-stages
+        // the retained vanilla atlas pixels on the next frame instead of
+        // waiting for a resource reload.
+        if self.item_icon_atlas_3d_applied != settings.visual.blocks_and_skins_3d {
+            self.item_icon_atlas_uploaded = false;
         }
         if vsync_changed {
             if let Some(size) = self.active.as_ref().map(|active| active.size) {
@@ -10846,11 +10864,31 @@ impl GpuApp {
             live.upload_pending_atlas(&mut active.renderer);
         }
         if !self.item_icon_atlas_uploaded {
-            if let Some(mut atlas) = live.item_icon_atlas.take() {
+            // A rebuilt atlas arrives with its pixels; an opt-in flip
+            // re-stages the vanilla bytes the window retains below.
+            if let Some(atlas) = live.item_icon_atlas.take() {
+                self.item_icon_atlas_vanilla_rgba = atlas.rgba.clone();
+                self.item_icon_atlas = atlas;
+            }
+            if !self.item_icon_atlas_vanilla_rgba.is_empty() {
+                let mut atlas = std::mem::take(&mut self.item_icon_atlas);
+                atlas.rgba = self.item_icon_atlas_vanilla_rgba.clone();
                 // `atlas_meta` stays resident, so the block-model stack is
                 // available here to resolve each cube's per-face sprites.
                 let models = live.atlas_meta.as_ref().map(|meta| &meta.model_stack);
-                upgrade_ui_item_icon_atlas_with_3d_blocks(&mut atlas, models);
+                let staged =
+                    stage_item_icon_atlas_pixels(&mut atlas, models, &self.ui.settings.visual);
+                self.item_icon_atlas_3d_applied = self.ui.settings.visual.blocks_and_skins_3d;
+                // One diagnostic per upload, never per frame: an opted-in
+                // rewrite has to be visible in a report, like every other
+                // substitution.
+                if staged.replaced > 0 {
+                    eprintln!(
+                        "[{}] 3D Blocks & Skins: rebuilt {} item icons from jar model faces",
+                        crate::CLIENT_GPU_NAME,
+                        staged.replaced
+                    );
+                }
                 // Same RAM/VRAM split as the block atlas: `rgba`
                 // uploads once, the uv map stays CPU-side for
                 // `UiCommand::ItemIcon` tessellation.
@@ -10858,16 +10896,18 @@ impl GpuApp {
                 // Both first-person hands sample held-item sprites from
                 // this same atlas through `set_viewmodel_extras` /
                 // `set_offhand_viewmodel_extras` UV rects, so each hand
-                // pass gets its own copy of the pixels.
+                // pass gets its own copy of the pixels — the vanilla
+                // ones, so an opted-in inventory icon never repaints the
+                // hand.
                 active.renderer.upload_viewmodel_surface_texture(
                     atlas.width,
                     atlas.height,
-                    &atlas.rgba,
+                    &staged.hand_rgba,
                 );
                 active.renderer.upload_offhand_viewmodel_surface_texture(
                     atlas.width,
                     atlas.height,
-                    &atlas.rgba,
+                    &staged.hand_rgba,
                 );
                 self.item_icon_atlas = atlas;
                 self.item_icon_atlas.rgba = Vec::new();
@@ -10932,10 +10972,10 @@ impl GpuApp {
                 live,
                 &mut self.entity_render_cache,
                 &mut active.renderer,
-                // `entity_shadows` is the Video tab `Shadows`
-                // toggle — read it live like `enchantment_glint`
+                // The invented contact-shadow quads follow the `Megu
+                // Natural` style — read live like `enchantment_glint`
                 // does on the 2D path.
-                self.ui.settings.video.entity_shadows,
+                &self.ui.settings.visual,
                 self.ui.settings.video.enchantment_glint,
                 self.entity_appearance.as_ref(),
                 camera.position.map(f64::from),
@@ -14751,137 +14791,6 @@ fn entity_rig_pose(live: &LiveSession, eid: i32, tracked: Option<&TrackedEntity>
     pose
 }
 
-fn probable_cube_block_icon(name: &str) -> bool {
-    let short = name.rsplit(':').next().unwrap_or(name);
-    const ITEM_TOKENS: &[&str] = &[
-        "sword",
-        "pickaxe",
-        "axe",
-        "shovel",
-        "hoe",
-        "bow",
-        "crossbow",
-        "trident",
-        "shield",
-        "potion",
-        "apple",
-        "bread",
-        "bucket",
-        "elytra",
-        "stick",
-        "ingot",
-        "nugget",
-        "gem",
-        "diamond",
-        "emerald",
-        "coal",
-        "charcoal",
-        "quartz",
-        "shard",
-        "crystal",
-        "pearl",
-        "eye_of",
-        "book",
-        "paper",
-        "map",
-        "compass",
-        "clock",
-        "torch",
-        "dust",
-        "powder",
-        "egg",
-        "seed",
-        "bean",
-        "berry",
-        "carrot",
-        "potato",
-        "beetroot",
-        "wheat",
-        "sugar",
-        "bone",
-        "feather",
-        "leather",
-        "hide",
-        "meat",
-        "beef",
-        "porkchop",
-        "chicken",
-        "mutton",
-        "rabbit",
-        "cod",
-        "salmon",
-        "fish",
-        "stew",
-        "soup",
-        "pie",
-        "cookie",
-        "melon_slice",
-        "blade",
-        "shell",
-        "star",
-        "saddle",
-        "helmet",
-        "chestplate",
-        "leggings",
-        "boots",
-        "horse_armor",
-        "minecart",
-        "boat",
-        "sign",
-        "bed",
-        "door",
-        "banner",
-        "dye",
-        "arrow",
-        "firework",
-        "music_disc",
-        "disc",
-        "template",
-        "key",
-        "brush",
-        "shears",
-        "flint_and_steel",
-        "rod",
-        "lead",
-        "nametag",
-        "chain",
-        "flower",
-        "sapling",
-        "vine",
-        "lily_pad",
-        "coral_fan",
-        "coral",
-        "seagrass",
-        "kelp",
-        "grass",
-        "fern",
-        "bush",
-        "stem",
-        "roots",
-        "fungus",
-        "mushroom",
-        "candle",
-        "pane",
-        "slab",
-        "stairs",
-        "wall",
-        "fence",
-        "button",
-        "pressure_plate",
-        "rail",
-        "wire",
-        "repeater",
-        "comparator",
-        "ladder",
-        "scaffolding",
-        "azalea",
-        "dripleaf",
-        "lichen",
-        "amethyst_bud",
-    ];
-    !ITEM_TOKENS.iter().any(|token| short.contains(token))
-}
-
 fn extract_item_icon_cell(atlas: &megu_ui::draw::ItemIconAtlas, name: &str) -> Option<Vec<u8>> {
     let [u0, v0, u1, v1] = atlas.uv(name)?;
     let x0 = (u0 * atlas.width as f32).floor() as u32;
@@ -14923,8 +14832,8 @@ struct CubeItemFaces {
 /// `{"end":"block/oak_log_top","side":"block/oak_log"}` — so the top face of
 /// a log icon is the ring texture, not the bark. `cube_bottom_top` blocks use
 /// `top`/`side`, and grass-family blocks add an `overlay`. Only models that
-/// bind a distinct up-face slot are reported; everything else keeps the
-/// existing single-sprite bake.
+/// bind a distinct up-face slot are reported; every other item keeps its jar
+/// sprite untouched.
 fn cube_item_faces(
     models: &megu_client_mesh::model_baker::ResourcePackModelStack,
     item: &str,
@@ -14974,61 +14883,61 @@ fn icon_id_from_texture(texture: &str) -> String {
     format!("{namespace}:{stem}")
 }
 
-/// Rewrite cube-block item icons into isometric cube renders.
+/// Rewrite the item icons of cube blocks into isometric cube renders.
 ///
-/// `models` is the resident block-model stack
+/// This is the `3D Blocks & Skins` opt-in's producer, never a default-path
+/// step: vanilla draws a block item's icon from the item model
+/// (`models/item/<item>` with `display.gui`), so with the switch off the atlas
+/// keeps exactly the pixels
+/// [`build_item_icon_atlas`](crate::recipe_ingest::build_item_icon_atlas)
+/// baked from the jar sprites and this function reports `0`.
+///
+/// Participation comes from the jar, not from item names. `models` is the
+/// resident block-model stack
 /// ([`CompiledAssetMeta::model_stack`](crate::live_session::CompiledAssetMeta));
-/// when it is present every block whose model binds a distinct up-face
-/// texture (`cube_column`'s `end`, `cube_bottom_top`'s `top`) is baked from
-/// those faces, and an `overlay` layer is composited over the sides the way
-/// `grass_block` needs. Blocks the stack cannot describe keep the previous
-/// single-sprite cube. Returns the number of atlas cells rewritten.
+/// an icon is rewritten only when its model resolves through that stack and
+/// binds a distinct up-face texture slot (`cube_column`'s `end`,
+/// `cube_bottom_top`'s `top`), with an optional `overlay` layer composited
+/// over the sides the way `grass_block` needs. A model the stack cannot
+/// describe keeps its vanilla sprite, and the token allowlist this replaced is
+/// gone rather than re-tabulated.
 pub fn upgrade_ui_item_icon_atlas_with_3d_blocks(
     atlas: &mut megu_ui::draw::ItemIconAtlas,
     models: Option<&megu_client_mesh::model_baker::ResourcePackModelStack>,
 ) -> usize {
     const CELL: u32 = megu_ui::draw::ITEM_ICON_CELL;
+    let Some(models) = models else {
+        return 0;
+    };
     // Every distinct sprite cell the bake needs, owned here so all borrowed
     // `SpriteRgba` views below outlive the render.
     let mut cells: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut flat: Vec<(String, usize)> = Vec::new();
     let mut faced: Vec<(String, usize, usize, Option<usize>)> = Vec::new();
-    for item_id in 0..2048u32 {
-        let name = crate::recipe_ingest::item_name_for_id(item_id);
-        if !probable_cube_block_icon(&name) || !name.contains(':') {
-            continue;
-        }
-        if flat.iter().any(|(existing, _)| *existing == name)
-            || faced.iter().any(|(existing, ..)| *existing == name)
-        {
-            continue;
-        }
-        let Some(base) = extract_item_icon_cell(atlas, &name) else {
+    let names: Vec<String> = atlas.ids().map(str::to_owned).collect();
+    for name in names {
+        let Some(faces) = cube_item_faces(models, &name) else {
             continue;
         };
-        if base.len() != (CELL * CELL * 4) as usize {
+        let Some(top_cell) = extract_item_icon_cell(atlas, &faces.top)
+            .filter(|rgba| rgba.len() == (CELL * CELL * 4) as usize)
+        else {
             continue;
-        }
-        let faces = models.and_then(|models| cube_item_faces(models, &name));
-        // The base cell is `textures/block/<stem>.png` for overriding models
-        // — the bark of a log — which vanilla uses for both vertical faces.
-        let side_cell = match faces.as_ref() {
-            Some(faces) if faces.side != name => {
-                extract_item_icon_cell(atlas, &faces.side).filter(|rgba| {
-                    rgba.len() == (CELL * CELL * 4) as usize
-                })
-            }
-            _ => None,
         };
-        let top_cell = faces.as_ref().and_then(|faces| {
-            extract_item_icon_cell(atlas, &faces.top)
-                .filter(|rgba| rgba.len() == (CELL * CELL * 4) as usize)
-        });
-        let (Some(faces), Some(top_cell)) = (faces, top_cell) else {
-            flat.push((name.clone(), cell_slot(&mut cells, &name, base)));
+        // The item's own cell is `textures/block/<stem>.png` for overriding
+        // models — the bark of a log — which vanilla uses for both vertical
+        // faces.
+        let Some(base) = extract_item_icon_cell(atlas, &name)
+            .filter(|rgba| rgba.len() == (CELL * CELL * 4) as usize)
+        else {
             continue;
         };
         let top = cell_slot(&mut cells, &faces.top, top_cell);
+        let side_cell = if faces.side == name {
+            None
+        } else {
+            extract_item_icon_cell(atlas, &faces.side)
+                .filter(|rgba| rgba.len() == (CELL * CELL * 4) as usize)
+        };
         let side = match side_cell {
             Some(rgba) => cell_slot(&mut cells, &faces.side, rgba),
             None => cell_slot(&mut cells, &name, base),
@@ -15041,11 +14950,6 @@ pub fn upgrade_ui_item_icon_atlas_with_3d_blocks(
         faced.push((name, top, side, overlay));
     }
 
-    let mut flat_inputs = std::collections::BTreeMap::new();
-    for (name, index) in &flat {
-        let sprite = SpriteRgba::new(CELL, CELL, &cells[*index].1);
-        flat_inputs.insert(name.clone(), (sprite, sprite, None));
-    }
     let mut faced_inputs = std::collections::BTreeMap::new();
     for (name, top, side, overlay) in &faced {
         let top = SpriteRgba::new(CELL, CELL, &cells[*top].1);
@@ -15054,11 +14958,7 @@ pub fn upgrade_ui_item_icon_atlas_with_3d_blocks(
         faced_inputs.insert(name.clone(), (top, side, side, overlay, None));
     }
 
-    let mut upgraded = upgrade_item_icon_atlas_with_3d_blocks(&flat_inputs, CELL);
-    upgraded.extend(upgrade_item_icon_atlas_with_3d_block_faces(
-        &faced_inputs,
-        CELL,
-    ));
+    let upgraded = upgrade_item_icon_atlas_with_3d_block_faces(&faced_inputs, CELL);
     let mut replaced = 0usize;
     for (name, rgba) in &upgraded {
         let Some([u0, v0, u1, v1]) = atlas.uv(name) else {
@@ -15080,6 +14980,43 @@ pub fn upgrade_ui_item_icon_atlas_with_3d_blocks(
         replaced += 1;
     }
     replaced
+}
+
+/// The pixels one item-icon upload hands the renderer.
+struct StagedItemIconAtlas {
+    /// First-person hand surface texturing: always the atlas as the jar
+    /// sprites baked it, so the held item never inherits the inventory-icon
+    /// rewrite (vanilla renders held items from the item model).
+    hand_rgba: Vec<u8>,
+    /// Atlas cells the opt-in isometric rewrite replaced; `0` on the default
+    /// path, which is the invariant a stock install relies on.
+    replaced: usize,
+}
+
+/// Decide one item-icon atlas upload from the live settings.
+///
+/// The window calls this with `self.ui.settings.visual`; the default
+/// [`VisualStyleSettings`] has `blocks_and_skins_3d == false`, so the icons
+/// stay exactly the jar item-model output and `replaced` is `0`. The
+/// isometric raster only runs behind that explicit opt-in.
+fn stage_item_icon_atlas_pixels(
+    atlas: &mut megu_ui::draw::ItemIconAtlas,
+    models: Option<&megu_client_mesh::model_baker::ResourcePackModelStack>,
+    visual: &VisualStyleSettings,
+) -> StagedItemIconAtlas {
+    // Snapshot before any rewrite: both hand passes sample this same atlas
+    // through `set_viewmodel_extras` UV rects, and they must see vanilla
+    // pixels even while the inventory icons are opted in.
+    let hand_rgba = atlas.rgba.clone();
+    let replaced = if visual.blocks_and_skins_3d {
+        upgrade_ui_item_icon_atlas_with_3d_blocks(atlas, models)
+    } else {
+        0
+    };
+    StagedItemIconAtlas {
+        hand_rgba,
+        replaced,
+    }
 }
 
 /// Index of `name`'s cell in `cells`, storing `rgba` on first use.
@@ -15554,20 +15491,29 @@ fn vanilla_ber_material_slots(
 }
 
 /// The live contact shadows to stage this refresh — the session's
-/// grounded-mob quads converted for the entity/BER lit list, or empty
-/// while the `entity_shadows` gate is off so the toggle kills every
-/// contact shadow the same refresh it flips. `staged` is the entity set
-/// this refresh put on screen: an entity the render gate dropped must not
-/// ground a shadow, and must not take one of the
-/// [`MAX_CONTACT_SHADOW_QUADS`] slots away from a visible mob.
+/// grounded-mob quads converted for the entity/BER lit list, or empty on the
+/// vanilla default path so nothing Megu invented reaches a stock frame.
+/// `staged` is the entity set this refresh put on screen: an entity the
+/// render gate dropped must not ground a shadow, and must not take one of
+/// the [`MAX_CONTACT_SHADOW_QUADS`] slots away from a visible mob.
+///
+/// Vanilla 1.21.1 does render entity shadows, but not this shape: it walks
+/// the block positions under the entity and darkens each solid face by
+/// `opacity * 0.5 * lightmap brightness` with a radius/strength supplied by
+/// the entity's renderer (entity-aux audit SHD-1..3). Megu's single capped
+/// quad takes its alpha from the height above the floor instead, has no
+/// distance falloff and a hand-drawn radius source, so it follows the
+/// `Megu Natural` visual style — the existing explicit opt-in that owns
+/// Megu's invented look — and never the vanilla `Entity Shadows` toggle or
+/// the sun/moon shadow map, which are different owners.
 fn stage_contact_shadow_quads(
     live: &LiveSession,
-    enabled: bool,
+    visual: &VisualStyleSettings,
     staged: &std::collections::HashSet<i32>,
     out: &mut Vec<(ExtrudedMesh, [f32; 3])>,
 ) {
     out.clear();
-    if !enabled {
+    if visual.preset != VisualStylePreset::MeguNatural {
         return;
     }
     out.extend(
@@ -18573,11 +18519,13 @@ mod tests {
         );
     }
 
-    /// The `entity_shadows` toggle gates live contact-shadow staging:
-    /// grounded mobs emit converted quads while enabled and the staged
-    /// list is empty the same refresh the toggle is off.
+    /// The `Megu Natural` visual style owns live contact-shadow staging, and
+    /// it is independent of the vanilla `Entity Shadows` toggle: with the
+    /// stock `VisualStyleSettings` (no configuration) the staged list stays
+    /// empty even though `video.entity_shadows` is on, and grounded mobs emit
+    /// converted quads only under the invented style.
     #[test]
-    fn contact_shadow_staging_follows_entity_shadows_gate() {
+    fn contact_shadow_staging_needs_the_opt_in_not_entity_shadows() {
         let mut live = LiveSession::offline_with_null_audio();
         live.vanilla_plus_cfg.nature.enabled = true;
         super::tests::window_test_seed_floor_column(&mut live);
@@ -18588,22 +18536,32 @@ mod tests {
 
         let mut staged = Vec::new();
         let nothing_staged = std::collections::HashSet::new();
-        stage_contact_shadow_quads(&live, false, &nothing_staged, &mut staged);
+        let grounded = std::collections::HashSet::from([30]);
+        // Stock settings: vanilla style preset, vanilla `Entity Shadows` on.
+        let stock = VisualStyleSettings::default();
+        assert_eq!(stock.preset, VisualStylePreset::Vanilla);
+        assert!(
+            UiSettings::default().video.entity_shadows,
+            "the vanilla Entity Shadows toggle is on by default"
+        );
+        stage_contact_shadow_quads(&live, &stock, &grounded, &mut staged);
         assert!(
             staged.is_empty(),
-            "disabled gate must stage zero shadow quads"
+            "no configuration must stage zero invented shadow quads"
         );
         // Only the mob whose rig this refresh actually staged may ground a
-        // shadow: the item drop never grounds one, and an entity the render
-        // gate dropped (empty staged set) grounds nothing even when the
-        // toggle is on.
-        stage_contact_shadow_quads(&live, true, &nothing_staged, &mut staged);
+        // shadow: an entity the render gate dropped (empty staged set)
+        // grounds nothing even under the Megu style.
+        let opted_in = VisualStyleSettings {
+            preset: VisualStylePreset::MeguNatural,
+            ..VisualStyleSettings::default()
+        };
+        stage_contact_shadow_quads(&live, &opted_in, &nothing_staged, &mut staged);
         assert!(
             staged.is_empty(),
             "an entity the render gate culled must not ground a shadow"
         );
-        let grounded = std::collections::HashSet::from([30]);
-        stage_contact_shadow_quads(&live, true, &grounded, &mut staged);
+        stage_contact_shadow_quads(&live, &opted_in, &grounded, &mut staged);
         assert_eq!(staged.len(), 1, "only the grounded mob shadows");
         let (mesh, tint) = &staged[0];
         assert_eq!(mesh.quads.len(), 1);
@@ -18617,8 +18575,76 @@ mod tests {
             );
         }
         // Toggling off mid-flight clears the staged list next refresh.
-        stage_contact_shadow_quads(&live, false, &grounded, &mut staged);
+        stage_contact_shadow_quads(&live, &stock, &grounded, &mut staged);
         assert!(staged.is_empty());
+    }
+
+    /// D-1/D-20 through the production staging seam: with the stock
+    /// `VisualStyleSettings` the item-icon atlas keeps exactly the jar
+    /// item-model pixels and the hand surface gets those same pixels; the
+    /// isometric rewrite is reachable only through the explicit
+    /// `3D Blocks & Skins` opt-in, and even then the hands keep the jar
+    /// sprite.
+    #[test]
+    fn stock_item_icons_and_hands_keep_the_jar_item_model_pixels() {
+        fn cell(color: [u8; 4]) -> Vec<u8> {
+            vec![color; 16 * 16].concat()
+        }
+        let bark = [0x60u8, 0x40, 0x20, 255];
+        let rings = [0xE0u8, 0xC8, 0x80, 255];
+        let mut builder = megu_ui::draw::ItemIconAtlasBuilder::new();
+        builder.add("minecraft:oak_log", 16, 16, &cell(bark));
+        builder.add("minecraft:oak_log_top", 16, 16, &cell(rings));
+        let mut atlas = builder.finish();
+        let vanilla = atlas.rgba.clone();
+
+        // The resident model stack, exactly the jar's `cube_column` chain.
+        let mut stack = megu_client_mesh::model_baker::ResourcePackModelStack::new();
+        let mut models = std::collections::BTreeMap::new();
+        for (id, json) in [
+            (
+                "block/oak_log",
+                r#"{"parent":"block/cube_column","textures":{"end":"block/oak_log_top","side":"block/oak_log"}}"#,
+            ),
+            (
+                "block/cube_column",
+                r##"{"textures":{"end":"#end","side":"#side"}}"##,
+            ),
+            ("item/oak_log", r#"{"parent":"block/oak_log"}"#),
+        ] {
+            models.insert(
+                id.to_owned(),
+                megu_client_mesh::model_baker::RawModelJson::parse(json)
+                    .expect("model json parses"),
+            );
+        }
+        stack.push_pack(models);
+
+        // Stock settings: no configuration at all.
+        let stock = stage_item_icon_atlas_pixels(
+            &mut atlas,
+            Some(&stack),
+            &VisualStyleSettings::default(),
+        );
+        assert_eq!(stock.replaced, 0, "no opt-in means no icon rewrite");
+        assert_eq!(atlas.rgba, vanilla, "the stock atlas must stay untouched");
+        assert_eq!(
+            stock.hand_rgba, vanilla,
+            "the hand surface is the jar item sprite"
+        );
+
+        // Opted in: icons are rebuilt from the jar model faces, hands are not.
+        let opted_in = VisualStyleSettings {
+            blocks_and_skins_3d: true,
+            ..VisualStyleSettings::default()
+        };
+        let upgraded = stage_item_icon_atlas_pixels(&mut atlas, Some(&stack), &opted_in);
+        assert!(upgraded.replaced > 0, "the opt-in rebuilds the log icon");
+        assert_ne!(atlas.rgba, vanilla, "the icon cell was repainted");
+        assert_eq!(
+            upgraded.hand_rgba, vanilla,
+            "the first-person hand must never inherit the icon rewrite"
+        );
     }
 
     /// ENTP-1 through the real staging path: the fox is the rig with an

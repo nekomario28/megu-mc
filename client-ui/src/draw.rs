@@ -1428,6 +1428,13 @@ impl ItemIconAtlas {
         self.uvs.len()
     }
 
+    /// Every packed item id, in unspecified order — the enumeration an
+    /// icon-rewrite pass iterates instead of re-deriving ids from a
+    /// protocol table.
+    pub fn ids(&self) -> impl Iterator<Item = &str> {
+        self.uvs.keys().map(String::as_str)
+    }
+
     /// `true` when no sprites were packed (all icons fall back).
     pub fn is_empty(&self) -> bool {
         self.uvs.is_empty()

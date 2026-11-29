@@ -6374,7 +6374,7 @@ fn pack_shadow_uniforms(value: &ShadowUniforms) -> [[f32; 4]; 27] {
 /// lane. Every built-in WGSL pass reads only `.xyz` of `camera_forward`
 /// (verified across `builtin_shadow_wgsl.rs`), so the lane carries the
 /// Settings -> Video toggles to `MEGU_TERRAIN_LIT_WGSL` with zero
-/// uniform-layout or binding changes; `0.0` keeps both features on.
+/// uniform-layout or binding changes; `0.0` is the vanilla receiver.
 fn apply_lighting_feature_flags(
     uniforms: &mut ShadowUniforms,
     comfort_exposure: bool,
@@ -18230,7 +18230,7 @@ mod tests {
     /// through `apply_lighting_feature_flags`: the exact packed bit
     /// pattern lands in `ShadowUniforms::camera_forward.w` while `.xyz`
     /// (the real view vector every WGSL pass reads) stays untouched, and
-    /// the legacy `0.0` keeps both features enabled.
+    /// the default `0.0` means neither invented term runs.
     #[test]
     fn lighting_comfort_flags_write_packed_bits_into_camera_forward_w() {
         let mut uniforms = build_shadow_uniforms_celestial(
@@ -18243,10 +18243,10 @@ mod tests {
         assert_eq!(uniforms.camera_forward[3], 0.0);
         let forward_xyz = uniforms.camera_forward[..3].to_vec();
         for (comfort, bounce, expected) in [
-            (true, true, 0.0),
-            (false, true, 1.0),
-            (true, false, 2.0),
-            (false, false, 3.0),
+            (false, false, 0.0),
+            (true, false, 1.0),
+            (false, true, 2.0),
+            (true, true, 3.0),
         ] {
             apply_lighting_feature_flags(&mut uniforms, comfort, bounce);
             assert_eq!(

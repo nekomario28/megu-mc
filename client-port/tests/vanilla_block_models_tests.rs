@@ -559,3 +559,55 @@ fn scaffolding_unstable_unknown_cullface_still_bakes_a_non_cube_model() {
     assert_eq!(baked.len(), 48);
     assert!(baked.iter().all(|face| face.layer == Layer::Cutout));
 }
+
+/// D-11 rule 2 / §6.2: a block-entity rendered state must not be drawn twice.
+/// Vanilla's `block/chest` model carries only a `particle` texture — no
+/// `elements` — because `ChestRenderer` draws the chest and the block state is
+/// invisible to the chunk mesher. The mesher therefore has to mask the cell
+/// when the jar model resolves to zero faces, instead of falling through to the
+/// procedural cube lane and overdrawing the BER mesh.
+#[test]
+fn element_less_jar_model_masks_the_cell_so_the_ber_owns_it() {
+    let catalog = VanillaBlockModelCatalog::new(vec![vec![
+        entry(
+            "assets/minecraft/blockstates/chest.json",
+            r##"{"variants":{"":{"model":"minecraft:block/chest"}}}"##,
+        ),
+        entry(
+            "assets/minecraft/models/block/chest.json",
+            r##"{"textures":{"particle":"minecraft:block/oak_planks"}}"##,
+        ),
+    ]]);
+    let mut cache = BakedBlockStateCache::new(catalog.clone(), vec!["minecraft:chest".into()]);
+    // The chest state renders block-entity geometry, but the block itself is a
+    // solid full cube to the greedy mesher — exactly the shape that used to
+    // draw a second cube under `ChestRenderer`'s mesh.
+    let chest = Block::opaque_cube(0);
+    let light = Light::new(15, 15);
+    let mut section = Section::filled(Block::AIR, light);
+    section.set(1, 2, 3, chest, light);
+    let (greedy, baked) = mesh_section_with_baked_models(&section.view(), [0; 3], &mut cache);
+    assert!(
+        baked.is_empty(),
+        "the element-less model emits no chunk geometry"
+    );
+    assert!(
+        greedy.is_empty(),
+        "the BER owns the cell: no fallback cube may be emitted"
+    );
+
+    // A state the catalog cannot describe keeps the declared fallback, so the
+    // mask is not a blanket "draw nothing" rule.
+    let mut fallback_cache = BakedBlockStateCache::new(catalog, vec!["minecraft:chest".into()]);
+    let missing = Block::opaque_cube(9);
+    let mut missing_section = Section::filled(Block::AIR, light);
+    missing_section.set(1, 2, 3, missing, light);
+    let (greedy, baked) =
+        mesh_section_with_baked_models(&missing_section.view(), [0; 3], &mut fallback_cache);
+    assert_eq!(
+        greedy.len(),
+        6,
+        "an unresolvable state still falls back to its certified cube"
+    );
+    assert!(baked.is_empty());
+}

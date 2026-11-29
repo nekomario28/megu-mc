@@ -421,11 +421,14 @@ pub struct VideoSettings {
     pub smooth_lighting: bool,
     /// Cloud deck detail (`Off`/`Fast`/`Fancy`, default `Fancy`).
     pub clouds: CloudSetting,
-    /// Entity contact shadows + realistic shadow rendering switch
-    /// (`Shadows`, default `true`; the `Fast` preset drops it).
+    /// Vanilla `Options.entityShadows` (`Shadows`, default `true`; the
+    /// `Fast` preset drops it). Arms the sun/moon shadow map; the invented
+    /// ground quads under entities follow the `Megu Natural` visual style
+    /// instead, never this toggle.
     pub entity_shadows: bool,
     /// Eye-comfort exposure limiter (soft glow instead of glare on
-    /// snow/sand/stacked torches). Default `true`.
+    /// snow/sand/stacked torches). Default `false`: vanilla has no such
+    /// shoulder, so "no configuration" must mean vanilla.
     pub comfort_exposure: bool,
     /// Dynamic colored lights from Vanilla + Redstone + modded
     /// blocks/items/mobs. Default `true`.
@@ -433,7 +436,8 @@ pub struct VideoSettings {
     /// 3D & 2D enchanted item/armor shimmer. Default `true`.
     pub enchantment_glint: bool,
     /// Soft indirect bounce & hemisphere reflection so shadowed surfaces
-    /// never drop to pitch black. Default `true`.
+    /// never drop to pitch black. Default `false`: vanilla shades them with
+    /// the lightmap alone.
     pub indirect_light_bounce: bool,
     /// Opt-in realistic shadow-light gameplay for Singleplayer / Friends
     /// Host worlds (mob spawning, undead daylight burn, crop growth,
@@ -472,10 +476,10 @@ impl Default for VideoSettings {
             smooth_lighting: true,
             clouds: CloudSetting::Fancy,
             entity_shadows: true,
-            comfort_exposure: true,
+            comfort_exposure: false,
             dynamic_lights: true,
             enchantment_glint: true,
-            indirect_light_bounce: true,
+            indirect_light_bounce: false,
             directional_shadow_gameplay: false,
             lazy_catchup_gameplay: false,
             ram_budget_mib: 0,

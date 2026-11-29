@@ -433,8 +433,8 @@ pub struct ShadowUniforms {
     pub camera_position: [f32; 4],
     /// xyz = view forward; w = packed lighting-feature bits
     /// ([`pack_lighting_feature_flags`]). No built-in WGSL pass reads the
-    /// w lane — every consumer indexes `.xyz` only — so the legacy `0.0`
-    /// keeps both features enabled.
+    /// w lane — every consumer indexes `.xyz` only — so the default `0.0`
+    /// is the vanilla receiver: both invented terms off.
     pub camera_forward: [f32; 4],
     pub camera_right: [f32; 4],
     pub camera_up: [f32; 4],
@@ -454,25 +454,29 @@ impl ShadowUniforms {
     }
 }
 
-/// `camera_forward.w` bit 0: disables the eye-comfort highlight roll-off
-/// in `MEGU_TERRAIN_LIT_WGSL` (Settings -> Video `comfort_exposure`).
-pub const RENDER_FLAG_DISABLE_COMFORT_EXPOSURE: u32 = 1 << 0;
-/// `camera_forward.w` bit 1: disables the dynamic-light indirect
-/// multi-bounce lobe in `MEGU_TERRAIN_LIT_WGSL` (Settings -> Video
+/// `camera_forward.w` bit 0: enables the eye-comfort highlight roll-off in
+/// `MEGU_TERRAIN_LIT_WGSL` (Settings -> Video `comfort_exposure`).
+pub const RENDER_FLAG_ENABLE_COMFORT_EXPOSURE: u32 = 1 << 0;
+/// `camera_forward.w` bit 1: enables the dynamic-light indirect multi-bounce
+/// lobe in `MEGU_TERRAIN_LIT_WGSL` (Settings -> Video
 /// `indirect_light_bounce`).
-pub const RENDER_FLAG_DISABLE_INDIRECT_BOUNCE: u32 = 1 << 1;
+pub const RENDER_FLAG_ENABLE_INDIRECT_BOUNCE: u32 = 1 << 1;
 
-/// Pack the two live lighting toggles into the unused
-/// `camera_forward.w` uniform lane. Inverted *disable* bits keep `0.0` —
-/// the legacy value every existing writer already emits — meaning both
-/// features enabled, so golden uniforms and tests stay byte-identical.
+/// Pack the two live lighting toggles into the unused `camera_forward.w`
+/// uniform lane.
+///
+/// Positive *enable* bits, so `0.0` — the only value a writer with no
+/// settings can produce — means both invented terms are off and the
+/// `terrain-lit` receiver degenerates to vanilla's lightmap multiply. The
+/// terms are enhancements, not part of vanilla shading, so absence of
+/// configuration must select vanilla identity rather than the enhancement.
 pub fn pack_lighting_feature_flags(comfort_exposure: bool, indirect_light_bounce: bool) -> f32 {
     let mut bits = 0u32;
-    if !comfort_exposure {
-        bits |= RENDER_FLAG_DISABLE_COMFORT_EXPOSURE;
+    if comfort_exposure {
+        bits |= RENDER_FLAG_ENABLE_COMFORT_EXPOSURE;
     }
-    if !indirect_light_bounce {
-        bits |= RENDER_FLAG_DISABLE_INDIRECT_BOUNCE;
+    if indirect_light_bounce {
+        bits |= RENDER_FLAG_ENABLE_INDIRECT_BOUNCE;
     }
     bits as f32
 }
@@ -2237,10 +2241,11 @@ fn fs_main(input: TerrainOutput) -> @location(0) vec4<f32> {
                       vec3<f32>(0.008, 0.009, 0.014));
     let quality = shadow.render_params.x;
     // Live Settings -> Video lighting toggles ride the unused
-    // camera_forward.w lane (inverted disable bits: legacy 0 = both on).
+    // camera_forward.w lane as enable bits, so 0 selects no invented term
+    // and the receiver stays on vanilla's lightmap multiply.
     let feature_bits = u32(max(shadow.camera_forward.w, 0.0) + 0.5);
-    let use_comfort = (feature_bits & 1u) == 0u;
-    let use_bounce = (feature_bits & 2u) == 0u;
+    let use_comfort = (feature_bits & 1u) != 0u;
+    let use_bounce = (feature_bits & 2u) != 0u;
     var cloud_shadow = 1.0;
     if (quality >= 2.0) {
         cloud_shadow = cloud_shadow_visibility(
@@ -3487,35 +3492,39 @@ mod tests {
     }
 
     #[test]
-    fn lighting_feature_flags_pack_into_inverted_disable_bits() {
-        // 0.0 is the legacy/default value: both features stay enabled.
-        assert_eq!(pack_lighting_feature_flags(true, true), 0.0);
-        assert_eq!(
-            pack_lighting_feature_flags(false, true),
-            RENDER_FLAG_DISABLE_COMFORT_EXPOSURE as f32
-        );
+    fn lighting_feature_flags_are_enable_bits_so_no_config_is_vanilla() {
+        // 0.0 is what any writer without settings produces, and it must mean
+        // "no invented term": both features off.
+        assert_eq!(pack_lighting_feature_flags(false, false), 0.0);
         assert_eq!(
             pack_lighting_feature_flags(true, false),
-            RENDER_FLAG_DISABLE_INDIRECT_BOUNCE as f32
+            RENDER_FLAG_ENABLE_COMFORT_EXPOSURE as f32
         );
-        assert_eq!(pack_lighting_feature_flags(false, false), 3.0);
+        assert_eq!(
+            pack_lighting_feature_flags(false, true),
+            RENDER_FLAG_ENABLE_INDIRECT_BOUNCE as f32
+        );
+        assert_eq!(pack_lighting_feature_flags(true, true), 3.0);
         // The terrain shader decodes the same bits from camera_forward.w.
         for needle in [
             "let feature_bits = u32(max(shadow.camera_forward.w, 0.0) + 0.5);",
-            "let use_comfort = (feature_bits & 1u) == 0u;",
-            "let use_bounce = (feature_bits & 2u) == 0u;",
+            "let use_comfort = (feature_bits & 1u) != 0u;",
+            "let use_bounce = (feature_bits & 2u) != 0u;",
             "if (use_bounce) {",
             "color = aces(color);",
         ] {
             assert!(MEGU_TERRAIN_LIT_WGSL.contains(needle), "missing {needle}");
         }
-        // Builders still emit the legacy 0.0 lane: enabled by default.
+        // Builders emit the zero lane, which the decode now reads as off.
         let uniforms = build_shadow_uniforms(
             ShadowCamera::default(),
             BuiltinShadowQuality::High.config(),
             6000,
         );
         assert_eq!(uniforms.camera_forward[3], 0.0);
+        let bits = uniforms.camera_forward[3] as u32;
+        assert_eq!(bits & RENDER_FLAG_ENABLE_COMFORT_EXPOSURE, 0);
+        assert_eq!(bits & RENDER_FLAG_ENABLE_INDIRECT_BOUNCE, 0);
     }
 
     #[test]
