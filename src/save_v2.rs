@@ -7362,7 +7362,7 @@ fn decode_world_payload(payload: &[u8]) -> Result<(), &'static str> {
         restore_furnace_extras((dim, x, y, z), cook_total, xp, ledger);
     }
     for ((dim, x, y, z), save) in &saved_command_blocks {
-        command_block_save_apply(dim, (x, y, z), save);
+        command_block_save_apply(*dim, (*x, *y, *z), save);
     }
     restore_wbe_entries(wbe_entries);
     restore_saved_bossbars(saved_bossbars);
