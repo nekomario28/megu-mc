@@ -4679,6 +4679,11 @@ pub struct GpuRenderer {
     world_env_moon_phase: u8,
     world_env_sun_dir: [f32; 3],
     world_env_time_secs: f32,
+    /// Local sky-light enclosure `0..=1` probed by the window each frame —
+    /// folded into the volumetric frame's `cave_amount` so entering a dark
+    /// cave drives cave mist even when the atmosphere's own medium factor
+    /// reads clear air.
+    world_env_cave_amount: f32,
     /// `ClientLevelData.isFlat` — `getClearColorScale` returns `1.0` for a
     /// flat world and `0.03125` otherwise, scaling the void darkening.
     world_is_flat: bool,
@@ -5407,7 +5412,8 @@ fn upload_color_texture(
 
 struct HeldMapTexture {
     texture: wgpu::Texture,
-    view: wgpu::TextureView,
+    // The texture view lives inside `bind_group` — storing a second handle
+    // here was dead state (the bind group is the only consumer).
     bind_group: wgpu::BindGroup,
     source: Arc<HudMap>,
     with_assets: bool,
@@ -11994,6 +12000,7 @@ impl GpuRenderer {
             world_env_moon_phase: 0,
             world_env_sun_dir: [0.0; 3],
             world_env_time_secs: 0.0,
+            world_env_cave_amount: 0.0,
             world_is_flat: false,
             fog_blindness_ticks: None,
             fog_darkness_ticks: None,
@@ -12240,6 +12247,18 @@ impl GpuRenderer {
         };
         self.world_env_time_secs = if time_secs.is_finite() {
             time_secs
+        } else {
+            0.0
+        };
+    }
+
+    /// Local sky-light enclosure `0..=1` (`1` = sealed cave) probed by the
+    /// window from cached chunk light — the live counterpart of the
+    /// atmosphere's `depth_tint_strength` medium factor. Non-finite input
+    /// fails closed to `0` (open air), keeping `Vanilla` byte-identical.
+    pub fn set_world_env_cave_amount(&mut self, cave_amount: f32) {
+        self.world_env_cave_amount = if cave_amount.is_finite() {
+            cave_amount.clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -17202,7 +17221,6 @@ impl GpuRenderer {
                 });
             HeldMapTexture {
                 texture,
-                view: view.clone(),
                 bind_group,
                 source: map.clone(),
                 with_assets: assets.is_some(),
@@ -17535,8 +17553,16 @@ impl GpuRenderer {
         if let Some(sky) = &self.frame_sky {
             frame.sun_intensity = sky.atmosphere.sun_intensity.max(0.0);
             // Cave mist gate: the atmosphere's own "inside a medium"
-            // factor (`depth_tint_strength` is 0 in dry air).
-            frame.cave_amount = sky.atmosphere.depth_tint_strength.clamp(0.0, 1.0);
+            // factor (`depth_tint_strength` is 0 in dry air) OR-ed with
+            // the window's live sky-light enclosure probe, so walking
+            // into a dark cave with a skylight opens mist (and the HDR
+            // auto-exposure sees the same dark frame) without waiting on
+            // the sky model to notice.
+            frame.cave_amount = sky
+                .atmosphere
+                .depth_tint_strength
+                .max(self.world_env_cave_amount)
+                .clamp(0.0, 1.0);
         }
         frame
     }

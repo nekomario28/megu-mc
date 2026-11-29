@@ -18,6 +18,7 @@ struct BlockInspectorHudCache {
     list: UiDrawList,
 }
 
+use megu_client::audio_out::AudioCmd;
 use megu_client::audio_qol::{
     DEFAULT_ZOOM_SMOOTHING_RATE, ToolDurability, ZoomState, check_tool_durability_warning,
 };
@@ -37,7 +38,7 @@ use megu_client::settings::{
     ClientSettings, CrashReportMode as ClientCrashReportMode, DistantHorizon, HostMinimapMode,
     HostPlayerRadarScope, QualityPreset,
 };
-use megu_client::spatial_audio::SpatialAudioPreset;
+use megu_client::spatial_audio::{AcousticEnvironment, SpatialAudioPreset, TerrainEchoProbe};
 use megu_client::visual_facts;
 use megu_client::world::{TrackedBlockEntity, TrackedEntity};
 use megu_client::zsh_command_bar::{ZshCommandBar, is_allowed_chat_character};
@@ -69,8 +70,9 @@ use megu_client_mesh::firework_particles::{
 };
 use megu_client_mesh::vanilla_plus_3d::{ExtrudedMesh, ExtrudedQuad};
 use megu_client_mesh::vanilla_plus_nature::{
-    AmbientParticle, AmbientParticleKind, AmbientVfxDirector, AmbientVfxPreset,
-    NatureParticle, NatureParticleKind, VfxBudgetTier,
+    AmbientParticle, AmbientParticleKind, AmbientSeasonSignal, AmbientVfxDirector, AmbientVfxPreset,
+    LeafCanopySite, NatureParticle, NatureParticleKind, SeasonAmbienceInput, SunbeamCell,
+    VfxBudgetTier, WeatherKind,
 };
 use megu_client_mesh::vfx_engine::{ParticleDraw, ParticleOrientation, VfxFrameOutput};
 use megu_core::hash::{FNV1A64_OFFSET_BASIS, FNV1A64_PRIME, Fnv1a64};
@@ -2552,6 +2554,21 @@ pub struct GpuApp {
     /// Ticked on the render clock in `stage_live_scene_assets`; its
     /// particles join the billboard stream in `stage_live_particles`.
     ambient_vfx: AmbientVfxDirector,
+    /// Last [`AmbientSeasonSignal`] installed on `ambient_vfx` — the
+    /// director only re-sanitizes when the derived signal actually moves.
+    ambient_season_sent: AmbientSeasonSignal,
+    /// World tick of the last seasonal ambient emit pass (leaves, sunbeam
+    /// motes) — emission runs on the 20 Hz world clock, never per frame.
+    ambient_emit_tick: u64,
+    /// Ridge/cliff [`TerrainEchoProbe`]s marched through the loaded chunk
+    /// columns on the throttled probe cadence.
+    acoustic_probes: Vec<TerrainEchoProbe>,
+    /// `world_time_ticks / ACOUSTIC_PROBE_TICKS` epoch of the last probe
+    /// march (`u64::MAX` forces a scan on the first live frame).
+    acoustic_probe_epoch: u64,
+    /// Last [`AcousticEnvironment`] submitted to the mix thread — the
+    /// frame rebuild is submitted only when the snapshot actually changed.
+    acoustic_env_sent: Option<AcousticEnvironment>,
     subworld_light_scratch: Vec<(u64, u8, u8)>,
     debug_line_scratch: Vec<DebugLine>,
     /// `true` while the renderer's particle ring holds a non-empty
@@ -3519,6 +3536,11 @@ impl GpuApp {
             ui_anim_epoch: Instant::now(),
             particle_scratch: Vec::new(),
             ambient_vfx: AmbientVfxDirector::new(AmbientVfxPreset::Off, VfxBudgetTier::Balanced),
+            ambient_season_sent: AmbientSeasonSignal::default(),
+            ambient_emit_tick: u64::MAX,
+            acoustic_probes: Vec::new(),
+            acoustic_probe_epoch: u64::MAX,
+            acoustic_env_sent: None,
             subworld_light_scratch: Vec::new(),
             debug_line_scratch: Vec::new(),
             live_particles_staged: false,
@@ -11526,6 +11548,49 @@ impl GpuApp {
         self.ambient_vfx
             .set_camera(camera.position.map(|v| v as f32), camera.forward_vector());
         self.ambient_vfx.tick(dt);
+        // W10 cross-system coupling: the live `SSN1` season state, rain
+        // level and local chunk probes feed the ambient director's season
+        // signal, the spatial-audio acoustic environment, and the
+        // volumetric cave gate. Every lane sits behind its own opt-in —
+        // `AmbientVfxPreset::Off`, `SpatialAudioPreset::Off` and the
+        // `Vanilla` visual style keep their exact pre-wiring cost.
+        let season_signal = ambient_season_signal(&live.season_ambience);
+        if self.ambient_vfx.preset().is_active() {
+            if self.ambient_season_sent != season_signal {
+                self.ambient_vfx.set_season_signal(season_signal);
+                self.ambient_season_sent = season_signal;
+            }
+            let world_tick = live.world_time_ticks();
+            if world_tick != self.ambient_emit_tick {
+                self.ambient_emit_tick = world_tick;
+                emit_ambient_season_sites(&mut self.ambient_vfx, live, &season_signal, camera);
+            }
+        }
+        if self.ui.settings.visual.spatial_audio_3d {
+            sync_acoustic_environment_frame(
+                live,
+                camera.position.map(|v| v as f32),
+                &mut self.acoustic_probes,
+                &mut self.acoustic_probe_epoch,
+                &mut self.acoustic_env_sent,
+            );
+        } else {
+            // Preset off: drop the dedup cache so re-enabling resubmits the
+            // current snapshot to the freshly built engines.
+            self.acoustic_env_sent = None;
+        }
+        // Local sky-light enclosure drives the volumetric cave-mist gate —
+        // and through the same dark frame, HDR auto-exposure — only while
+        // `MeguNatural`'s post chain can consume it.
+        let cave_amount = if matches!(
+            self.ui.settings.visual.preset,
+            VisualStylePreset::MeguNatural
+        ) {
+            cave_amount_probe(live, camera.position.map(|v| v as f32))
+        } else {
+            0.0
+        };
+        active.renderer.set_world_env_cave_amount(cave_amount);
         if live.asset_bundle_pending_upload {
             // Dropping the CPU pixel payloads is part of the upload:
             // after this call VRAM owns the sole copy of the atlas and
@@ -17283,6 +17348,275 @@ fn stage_entity_held_item(
     ];
     mesh.affine(orientation, [0.0; 3], hand);
     cache.held_item_meshes.push((mesh, [1.0, 1.0, 1.0], light));
+}
+
+// ---------------------------------------------------------------------------
+// W10 cross-system coupling: Season × Weather × local terrain → ambient VFX,
+// spatial acoustics and the volumetric cave gate
+// ---------------------------------------------------------------------------
+
+/// World ticks between terrain-echo probe marches (~2 s at the 20 Hz
+/// world clock) — ridge scans are the only per-frame-costly part of the
+/// acoustic environment and never run every frame.
+const ACOUSTIC_PROBE_TICKS: u64 = 40;
+/// March cap for ridge probes — the far edge of the 60..=350 block band
+/// `compute_valley_echo_taps` consumes.
+const ACOUSTIC_PROBE_MAX_BLOCKS: i32 = 350;
+/// Horizontal rays marched per probe pass, 45° apart starting at +Z.
+const ACOUSTIC_PROBE_AZIMUTHS: usize = 8;
+/// Canopy sites fed to `emit_falling_leaf` per world tick (the site scan
+/// retains up to `MAX_ENV_SITES`; the emit gate keeps the trickle gentle).
+const AMBIENT_LEAF_SITES: usize = 16;
+/// Sky-light probe offsets `(dx, dz)` in blocks around the camera for
+/// sunbeam-mote emission — eye cell plus a two-block ring.
+const SUNBEAM_PROBE_OFFSETS: [[f32; 2]; 5] =
+    [[0.0, 0.0], [2.0, 0.0], [-2.0, 0.0], [0.0, 2.0], [0.0, -2.0]];
+/// Sky-light probe ring for the cave-enclosure fraction (same offsets).
+const CAVE_PROBE_OFFSETS: [[f32; 2]; 5] = SUNBEAM_PROBE_OFFSETS;
+
+/// Map the live `SSN1`-driven [`SeasonAmbienceInput`] onto the compact
+/// [`AmbientSeasonSignal`] `AmbientVfxDirector` consumes: sub-season
+/// index + progress become the year phase (`0..=1` across the four broad
+/// seasons), the server snow/freeze override becomes the signal's
+/// cold-snap `temp_offset` (`<= -4.0` forces `snow_override` downstream),
+/// and the seasonal foliage tint carries over. Seasonless input returns
+/// the neutral mid-summer identity — identical to running no season mod.
+fn ambient_season_signal(ambience: &SeasonAmbienceInput) -> AmbientSeasonSignal {
+    let s = ambience.sanitized();
+    if s.is_seasonless {
+        return AmbientSeasonSignal::default();
+    }
+    AmbientSeasonSignal {
+        season_phase: ((f32::from(s.sub_season_index) + s.sub_season_progress) / 12.0)
+            .clamp(0.0, 1.0),
+        temp_offset: if s.snow_override { -5.0 } else { 0.0 },
+        foliage_tint_mul: s.foliage_tint,
+        precip_override: None,
+    }
+}
+
+/// Live [`AcousticEnvironment`] snapshot for one frame: rain humidity
+/// (`0.35 + 0.55 * rain_level`), seasonal snow absorption read from the
+/// same `SSN1` ambience the VFX director consumes, and the ridge probes
+/// marched on the throttled cadence. `AudioCmd::SetEnvironment` is only
+/// submitted when the snapshot actually differs from the last send, so a
+/// steady clear-summer frame costs one compare.
+fn sync_acoustic_environment_frame(
+    live: &LiveSession,
+    eye: [f32; 3],
+    probes: &mut Vec<TerrainEchoProbe>,
+    probe_epoch: &mut u64,
+    env_sent: &mut Option<AcousticEnvironment>,
+) {
+    let world_tick = live.world_time_ticks();
+    let epoch = world_tick / ACOUSTIC_PROBE_TICKS;
+    if epoch != *probe_epoch {
+        *probe_epoch = epoch;
+        *probes = terrain_echo_probes(live, eye);
+    }
+    let env = acoustic_environment_snapshot(live.world.rain_level, &live.season_ambience, probes);
+    if env_sent.as_ref() != Some(&env) {
+        let _ = live.submit_audio_cmd_nonblocking(AudioCmd::SetEnvironment {
+            environment: env.clone(),
+        });
+        *env_sent = Some(env);
+    }
+}
+
+/// Pure [`AcousticEnvironment`] builder: live rain strength becomes
+/// humidity (`0.35 + 0.55 * rain_level`, the damp-air curve the spatial
+/// engine's absorption model expects), the `SSN1` ambience's snow amount
+/// becomes snow acoustic absorption, and the marched ridge probes ride
+/// along unchanged. Non-finite rain fails closed to the dry reference.
+fn acoustic_environment_snapshot(
+    rain_level: f32,
+    season: &SeasonAmbienceInput,
+    probes: &[TerrainEchoProbe],
+) -> AcousticEnvironment {
+    let rain = if rain_level.is_finite() {
+        rain_level.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    AcousticEnvironment {
+        humidity: (0.35 + 0.55 * rain).clamp(0.0, 1.0),
+        snow_acoustic_absorption: season.snow_amount().clamp(0.0, 1.0),
+        terrain_probes: probes.to_vec(),
+    }
+}
+
+/// March horizontal rays at chest height through the loaded chunk columns
+/// around `eye` and report the first enclosing ridge/cliff per azimuth as
+/// a [`TerrainEchoProbe`] — the reflector candidates
+/// `compute_valley_echo_taps` turns into valley slapback taps. Only hits
+/// inside its useful `60..=350` block band are kept (at most two, strongest
+/// first is the engine's job); open flat terrain and sealed caves yield an
+/// empty list, which is the honest "no reflector" answer.
+fn terrain_echo_probes(live: &LiveSession, eye: [f32; 3]) -> Vec<TerrainEchoProbe> {
+    let mut probes = Vec::with_capacity(2);
+    if !eye.iter().all(|v| v.is_finite()) {
+        return probes;
+    }
+    let eye_i = [
+        eye[0].floor() as i32,
+        (eye[1] + 1.0).floor() as i32,
+        eye[2].floor() as i32,
+    ];
+    let mut cached = None;
+    'azimuths: for k in 0..ACOUSTIC_PROBE_AZIMUTHS {
+        let azimuth_deg = k as f32 * 45.0;
+        let (sin_az, cos_az) = azimuth_deg.to_radians().sin_cos();
+        for step in 1..=ACOUSTIC_PROBE_MAX_BLOCKS {
+            let x = eye_i[0] + (sin_az * step as f32).round() as i32;
+            let z = eye_i[2] + (cos_az * step as f32).round() as i32;
+            let solid = live
+                .world
+                .get_block_state_column_cached(x, eye_i[1], z, &mut cached)
+                .is_some_and(|state| !live.world.blocks.is_air(state));
+            if solid {
+                let distance = step as f32;
+                if (60.0..=350.0).contains(&distance) {
+                    probes.push(TerrainEchoProbe {
+                        distance_blocks: distance,
+                        azimuth_deg,
+                    });
+                }
+                continue 'azimuths;
+            }
+        }
+    }
+    probes.truncate(2);
+    probes
+}
+
+/// Live precipitation kind for the ambient emit gates — thunder only when
+/// the storm level is actually up, matching `WeatherKind`'s three lanes.
+fn ambient_weather_kind(live: &LiveSession) -> WeatherKind {
+    let rain = live.world.rain_level;
+    let thunder = live.world.thunder_level;
+    if rain.is_finite() && rain > 0.0 {
+        if thunder.is_finite() && thunder > 0.0 {
+            WeatherKind::Thunder
+        } else {
+            WeatherKind::Rain
+        }
+    } else {
+        WeatherKind::Clear
+    }
+}
+
+/// Build the [`LeafCanopySite`] for one canopy centre the nature-ambience
+/// scan retained: the spawn cell is the air block directly below the
+/// foliage, `ground_y` is the first solid block scanning down (capped),
+/// and `below_is_air` fails closed on unloaded columns. `texture_rgb` and
+/// `foliage_tint_rgb` stay neutral — the season signal's foliage tint and
+/// autumn ramp carry the colour for these opt-in ambient particles.
+fn leaf_canopy_site(live: &LiveSession, canopy_center: [f32; 3]) -> LeafCanopySite {
+    let px = canopy_center[0].floor() as i32;
+    let py = (canopy_center[1] - 1.0).floor() as i32;
+    let pz = canopy_center[2].floor() as i32;
+    let pos = [px as f32 + 0.5, py as f32 + 0.5, pz as f32 + 0.5];
+    let below_is_air = live
+        .world
+        .get_block_state(px, py, pz)
+        .is_some_and(|state| live.world.blocks.is_air(state));
+    let mut ground_y = pos[1];
+    let mut cached = None;
+    for dy in 0..=24 {
+        let sy = py - dy;
+        match live
+            .world
+            .get_block_state_column_cached(px, sy, pz, &mut cached)
+        {
+            Some(state) if !live.world.blocks.is_air(state) => {
+                ground_y = sy as f32 + 1.0;
+                break;
+            }
+            Some(_) => {}
+            None => break,
+        }
+    }
+    LeafCanopySite {
+        pos,
+        texture_rgb: [1.0; 3],
+        foliage_tint_rgb: [1.0; 3],
+        ground_y,
+        below_is_air,
+    }
+}
+
+/// One seasonal emit pass on the 20 Hz world clock: falling leaves under
+/// the canopy sites the nature-ambience scan already retains, and sunbeam
+/// dust motes on a small sky-light probe ring at chest height. The emit
+/// functions gate internally on the [`AmbientSeasonSignal`] — autumn
+/// raises `leaf_rate_scale`, spring raises `dust_mote_scale`, winter's
+/// `snow_amount` drives the director's free-roam motes in `tick` — so the
+/// season coupling lands here for free. Only called while
+/// `AmbientVfxPreset` is active.
+fn emit_ambient_season_sites(
+    ambient: &mut AmbientVfxDirector,
+    live: &LiveSession,
+    signal: &AmbientSeasonSignal,
+    camera: &Camera,
+) {
+    let tick = live.world_time_ticks();
+    let weather = ambient_weather_kind(live);
+    for canopy in live.nature_env.leaf_blocks.iter().take(AMBIENT_LEAF_SITES) {
+        let site = leaf_canopy_site(live, *canopy);
+        ambient.emit_falling_leaf(&site, signal, weather, tick);
+    }
+    let eye = camera.position;
+    if !eye.iter().all(|v| v.is_finite()) {
+        return;
+    }
+    let daylight = 1.0
+        - crate::lightmap::vanilla_sky_darken(
+            live.world_time_ticks(),
+            live.world.rain_level,
+            live.world.thunder_level,
+        );
+    let is_day = daylight > 0.35;
+    for [ox, oz] in SUNBEAM_PROBE_OFFSETS {
+        let px = (eye[0] + ox).floor() as i32;
+        let py = (eye[1] + 1.2).floor() as i32;
+        let pz = (eye[2] + oz).floor() as i32;
+        let cell = [px as f32 + 0.5, py as f32 + 0.5, pz as f32 + 0.5];
+        let (_, sky_light) = live.sample_block_and_sky_light(cell[0], cell[1], cell[2]);
+        let mut adjacent_min = u8::MAX;
+        for (nx, nz) in [(1.0f32, 0.0f32), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+            let (_, neighbour_sky) =
+                live.sample_block_and_sky_light(cell[0] + nx, cell[1], cell[2] + nz);
+            adjacent_min = adjacent_min.min(neighbour_sky);
+        }
+        ambient.emit_sunbeam_mote(
+            &SunbeamCell {
+                pos: cell,
+                sky_light,
+                adjacent_min_sky_light: adjacent_min,
+                is_day,
+            },
+            signal,
+            tick,
+        );
+    }
+}
+
+/// Local sky-light enclosure `0..=1` around the camera: `1` deep inside a
+/// sealed cave, `0` under open sky, partial at cave mouths and skylight
+/// shafts. Five samples (eye cell plus a two-block ring) keep one lit
+/// cell from reading fully enclosed; the result feeds
+/// [`VolumetricFrame::cave_amount`](crate::atmosphere::VolumetricFrame)
+/// through `GpuRenderer::set_world_env_cave_amount`.
+fn cave_amount_probe(live: &LiveSession, eye: [f32; 3]) -> f32 {
+    if !eye.iter().all(|v| v.is_finite()) {
+        return 0.0;
+    }
+    let mut sky_sum = 0.0f32;
+    for [ox, oz] in CAVE_PROBE_OFFSETS {
+        let (_, sky_light) = live.sample_block_and_sky_light(eye[0] + ox, eye[1], eye[2] + oz);
+        sky_sum += f32::from(sky_light.min(15)) / 15.0;
+    }
+    (1.0 - sky_sum / CAVE_PROBE_OFFSETS.len() as f32).clamp(0.0, 1.0)
 }
 
 /// One [`AmbientParticle`] → one camera-facing [`VanillaParticleQuad`] on
@@ -23432,5 +23766,73 @@ mod entity_flame_staging_tests {
             "minecraft:overworld",
             "minecraft:the_nether"
         )));
+    }
+
+    /// W10: a live winter `SSN1` frame plus full rain updates BOTH the
+    /// spatial [`AcousticEnvironment`] (`humidity`, `snow_acoustic_absorption`)
+    /// and the [`AmbientVfxDirector`] season signal through the same season
+    /// source — while the seasonless fallback stays the neutral identity.
+    #[test]
+    fn winter_rain_updates_acoustic_environment_and_ambient_signal() {
+        use megu_client_mesh::vanilla_plus_nature::ActiveSeasonKind;
+
+        // Winter sub-season (index 10) with the server snow override and
+        // full rain — the exact live inputs the window derives per frame.
+        let winter = SeasonAmbienceInput {
+            season: ActiveSeasonKind::Winter,
+            sub_season_index: 10,
+            sub_season_progress: 0.5,
+            is_tropical: false,
+            is_seasonless: false,
+            foliage_tint: [0.85, 0.95, 1.1],
+            grass_tint: [0.9, 0.95, 1.0],
+            snow_override: true,
+        };
+        let signal = ambient_season_signal(&winter);
+        // Year phase lands inside the winter band `[0.75, 1.0)` and the
+        // snow override reads fully engaged for both consumers.
+        assert!((0.75..1.0).contains(&signal.season_phase));
+        assert!(signal.snow_amount() > 0.5);
+        assert!(signal.dust_mote_scale() < 0.5);
+
+        // The acoustic snapshot couples rain humidity with the same snow
+        // amount — damp winter air, not a parallel hand-tuned table.
+        let env = acoustic_environment_snapshot(1.0, &winter, &[]);
+        assert!((env.humidity - 0.9).abs() < 1e-6);
+        assert!(env.snow_acoustic_absorption > 0.5);
+        let dry = acoustic_environment_snapshot(0.0, &winter, &[]);
+        assert!((dry.humidity - 0.35).abs() < 1e-6);
+        assert!(dry.snow_acoustic_absorption > 0.5);
+
+        // Feeding the signal into the director drifts winter snow motes —
+        // the same coupling `stage_live_scene_assets` performs live.
+        let mut director =
+            AmbientVfxDirector::new(AmbientVfxPreset::Natural, VfxBudgetTier::Balanced);
+        director.set_anchor([0.0, 70.0, 0.0]);
+        director.set_season_signal(signal);
+        // Snow motes spawn on the director's own tick cadence with a
+        // finite TTL — scan every pass so an early spawn that already
+        // expired still counts as evidence the signal drove it.
+        let mut saw_snow_mote = false;
+        for _ in 0..240 {
+            director.tick(0.05);
+            saw_snow_mote |= director
+                .particles()
+                .iter()
+                .any(|p| matches!(p.kind, AmbientParticleKind::SnowMote { .. }));
+        }
+        assert!(
+            saw_snow_mote,
+            "winter signal must drift snow motes through AmbientVfxDirector"
+        );
+
+        // Seasonless input is the neutral mid-summer identity — identical
+        // to running no season mod, so `Vanilla` stays untouched.
+        assert_eq!(
+            ambient_season_signal(&SeasonAmbienceInput::seasonless()),
+            AmbientSeasonSignal::default()
+        );
+        let clear_env = acoustic_environment_snapshot(0.0, &SeasonAmbienceInput::seasonless(), &[]);
+        assert_eq!(clear_env.snow_acoustic_absorption, 0.0);
     }
 }

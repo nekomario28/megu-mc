@@ -39,8 +39,9 @@ use crate::recovery::{ContainmentOutcome, CrashCircuitBreaker, CrashGuard, Recov
 use crate::replay::{InstantReplayBuffer, ReplayError, ReplayStats};
 use crate::sound_assets::{normalize_sound_name, sound_name_hash};
 use crate::spatial_audio::{
-    AcousticMaterial, AcousticTracer, ListenerPose, MaterialClass, SharedListenerFdnBus,
-    SoundSource, SpatialAudioEngine, SpatialAudioPreset, SpatialSubtitleCue, VoxelAcousticWorld,
+    AcousticEnvironment, AcousticMaterial, AcousticTracer, ListenerPose, MaterialClass,
+    SharedListenerFdnBus, SoundAcousticClass, SoundSource, SpatialAudioEngine, SpatialAudioPreset,
+    SpatialSubtitleCue, VoxelAcousticWorld,
 };
 use crate::world::WorldState;
 use megu_client_mesh::tactile_effects::EnvironmentAudioHint;
@@ -646,6 +647,11 @@ pub struct SoundMixer {
     subtitles: VecDeque<SubtitleCueRecord>,
     spatial_subtitles: VecDeque<SpatialSubtitleCue>,
     environment_hint: EnvironmentAudioHint,
+    /// Shared humidity/snow/terrain environment every spatialized voice
+    /// reads — the synchronous-mixer mirror of `AudioMixCore`'s
+    /// `environment` so offline/test/fallback paths match the dedicated
+    /// mix thread.
+    environment: AcousticEnvironment,
     /// Live entity positions (blocks) fed by the world/entity-tracking
     /// layer — `sound_entity` voices follow these and derive their Doppler
     /// velocity from deltas.
@@ -683,6 +689,7 @@ impl SoundMixer {
             subtitles: VecDeque::new(),
             spatial_subtitles: VecDeque::new(),
             environment_hint: EnvironmentAudioHint::default(),
+            environment: AcousticEnvironment::default(),
             entity_positions: BTreeMap::new(),
             listener_cell: [i32::MIN; 3],
             reverb_bus: SharedListenerFdnBus::new(sample_rate),
@@ -732,6 +739,25 @@ impl SoundMixer {
     /// Last environment hint actually applied to the mix.
     pub fn environment_hint(&self) -> EnvironmentAudioHint {
         self.environment_hint
+    }
+
+    /// Install the shared next-generation acoustic environment (humidity,
+    /// snow absorption, terrain echo probes) — the synchronous mirror of
+    /// [`crate::audio_out::AudioMixCore::set_acoustic_environment`]. Live
+    /// voice engines slew to the new targets immediately; voices admitted
+    /// later inherit it in [`Self::admit`].
+    pub fn set_acoustic_environment(&mut self, environment: AcousticEnvironment) {
+        self.environment = environment.clone();
+        for voice in &mut self.voices {
+            if let Some(engine) = &mut voice.engine {
+                engine.set_environment(environment.clone());
+            }
+        }
+    }
+
+    /// Current acoustic environment installed on the mixer.
+    pub fn acoustic_environment(&self) -> &AcousticEnvironment {
+        &self.environment
     }
 
     /// Recompute traced acoustic paths after a chunk/block or listener change.
@@ -1053,6 +1079,38 @@ impl SoundMixer {
         } else {
             let mut engine = SpatialAudioEngine::new(self.sample_rate, self.preset);
             engine.set_max_range(ev.max_range_m);
+            engine.set_environment(self.environment.clone());
+            // High-energy emitters (`volume > 1.0`, e.g. thunder/explosions)
+            // get the generic long-range class — the synchronous mirror of
+            // `AudioMixCore`'s admission. `max_range_m` already carries
+            // `attenuation_distance * max(volume, 1.0)`, so dividing by the
+            // packet volume recovers the attenuation distance used as
+            // `ref_distance`; an unbounded range falls back to 16 like the
+            // dedicated thread. `SpatialAudioPreset::Off` stays a strict
+            // vanilla passthrough and never sees the class.
+            let acoustic_class =
+                if self.preset.enabled() && ev.volume.is_finite() && ev.volume > 1.0 {
+                    // `AudioMixCore` normalizes the range once: non-finite
+                    // or non-positive means unbounded.
+                    let max_range_blocks = if ev.max_range_m.is_finite() && ev.max_range_m > 0.0 {
+                        ev.max_range_m
+                    } else {
+                        f32::INFINITY
+                    };
+                    let ref_distance =
+                        if ev.max_range_m.is_finite() && ev.max_range_m > 0.0 && ev.volume > 0.0 {
+                            (ev.max_range_m / ev.volume).max(1.0)
+                        } else {
+                            16.0
+                        };
+                    SoundAcousticClass::LongRange {
+                        max_range_blocks,
+                        ref_distance,
+                    }
+                } else {
+                    SoundAcousticClass::Standard
+                };
+            engine.set_acoustic_class(acoustic_class);
             Self::analyze_voice(
                 &*self.world,
                 self.acoustic_listener(),
@@ -1726,5 +1784,108 @@ mod tests {
             session.run_guarded_subsystem(GuardedSubsystem::SpatialAudio, 1_300, || 42u32),
             Some(42)
         );
+    }
+
+    /// One positioned, high-energy sound event for the mixer parity tests.
+    fn mixer_play_event(volume: f32, max_range_m: f32) -> PlaySoundEvent {
+        PlaySoundEvent {
+            label: "minecraft:entity.lightning_bolt.thunder".to_string(),
+            pcm: Arc::new(vec![0.0f32; 8192]),
+            stereo_pcm: None,
+            is_placeholder: false,
+            category: 3,
+            position: Some([0.0, 64.0, 10.0]),
+            entity_id: None,
+            volume,
+            pitch: 1.0,
+            seed: 1,
+            max_range_m,
+        }
+    }
+
+    fn render_one_block(mixer: &mut SoundMixer) {
+        let mut out = vec![0.0f32; 4096];
+        mixer.render(&mut out);
+    }
+
+    /// The synchronous mixer mirrors `AudioMixCore`: the shared
+    /// `AcousticEnvironment` reaches admitted and already-sounding voice
+    /// engines, and a `volume > 1.0` emitter is admitted with the
+    /// `LongRange` attenuation class.
+    #[test]
+    fn sound_mixer_forwards_acoustic_environment_and_long_range_class() {
+        let env = AcousticEnvironment {
+            humidity: 0.8,
+            snow_acoustic_absorption: 0.4,
+            terrain_probes: vec![crate::spatial_audio::TerrainEchoProbe {
+                distance_blocks: 120.0,
+                azimuth_deg: 45.0,
+            }],
+        };
+        let mut mixer = SoundMixer::new(48_000, SpatialAudioPreset::Realistic);
+        mixer.set_acoustic_environment(env.clone());
+        assert_eq!(mixer.acoustic_environment(), &env);
+        mixer.set_listener(ListenerPose {
+            position: [0.0, 64.0, 0.0],
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            velocity: [0.0; 3],
+            submerged: false,
+        });
+        // `volume = 2.0`, `max_range_m = 64` ⇒ ref_distance recovers the
+        // attenuation distance `64 / 2 = 32`, matching the dedicated
+        // mix thread's admission math.
+        mixer.submit(mixer_play_event(2.0, 64.0));
+        render_one_block(&mut mixer);
+        let engine = mixer
+            .voices
+            .iter()
+            .find_map(|v| v.engine.as_ref())
+            .expect("positioned voice has a spatial engine");
+        assert_eq!(engine.environment().humidity, 0.8);
+        assert_eq!(engine.environment().snow_acoustic_absorption, 0.4);
+        assert_eq!(engine.environment().terrain_probes.len(), 1);
+        assert_eq!(
+            engine.acoustic_class(),
+            SoundAcousticClass::LongRange {
+                max_range_blocks: 64.0,
+                ref_distance: 32.0,
+            }
+        );
+
+        // A live environment retune reaches the already-sounding engine,
+        // exactly like `AudioCmd::SetEnvironment` on the mix thread.
+        mixer.set_acoustic_environment(AcousticEnvironment {
+            humidity: 0.1,
+            ..AcousticEnvironment::default()
+        });
+        let engine = mixer
+            .voices
+            .iter()
+            .find_map(|v| v.engine.as_ref())
+            .expect("voice still sounding");
+        assert_eq!(engine.environment().humidity, 0.1);
+        assert_eq!(engine.environment().snow_acoustic_absorption, 0.0);
+    }
+
+    /// `SpatialAudioPreset::Off` stays a strict vanilla passthrough: the
+    /// high-energy emitter keeps `Standard` class and no long-range law
+    /// can leak into the bit-exact path.
+    #[test]
+    fn sound_mixer_off_preset_stays_vanilla_standard_class() {
+        let mut mixer = SoundMixer::new(48_000, SpatialAudioPreset::Off);
+        mixer.set_acoustic_environment(AcousticEnvironment {
+            humidity: 0.9,
+            snow_acoustic_absorption: 0.7,
+            terrain_probes: Vec::new(),
+        });
+        mixer.submit(mixer_play_event(2.0, 64.0));
+        render_one_block(&mut mixer);
+        let engine = mixer
+            .voices
+            .iter()
+            .find_map(|v| v.engine.as_ref())
+            .expect("positioned voice has a spatial engine");
+        assert_eq!(engine.acoustic_class(), SoundAcousticClass::Standard);
     }
 }
