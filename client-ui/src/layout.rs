@@ -7739,6 +7739,7 @@ mod tests {
     #[test]
     fn held_map_has_a_bounded_viewport_and_respects_hud_visibility() {
         let mut ui = hotbar_geometry_state(1);
+        ui.settings.visual.preset = crate::state::VisualStylePreset::MeguNatural;
         ui.hud.held_map = Some(std::sync::Arc::new(crate::state::HudMap {
             id: 3,
             scale: 2,

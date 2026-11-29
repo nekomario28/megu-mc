@@ -4589,6 +4589,7 @@ pub fn live_mod_loader_payload_registrations() -> Vec<neoforge_negotiation::Loca
         if matches!(
             registration.id.as_str(),
             id if id == lmb_sync::MOD_SYNC_CHANNEL
+                || id == megu_proto::mod_wire::MOD_MANIFEST_CHANNEL
                 || id == MOD_REGISTRY_SYNC_CHANNEL
                 || id == create_adapter::neoforge_wire::CHANNEL_CREATE_KINETIC_SYNC
                 || id == lmb_magic::MAGIC_CHANNEL

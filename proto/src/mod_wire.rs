@@ -1601,10 +1601,13 @@ mod tests {
                     license_spdx: "CC0-1.0".to_string(),
                     ..mmt1_entry(ModDistributionSource::LocalOnly)
                 },
-                mmt1_entry(ModDistributionSource::SelfAuthoredResourcePack {
-                    url: "https://cdn.modrinth.com/data/AAAA/versions/B/pack.zip".to_string(),
-                    sha1,
-                }),
+                ModManifestEntry {
+                    mod_id: "self_pack".to_string(),
+                    ..mmt1_entry(ModDistributionSource::SelfAuthoredResourcePack {
+                        url: "https://cdn.modrinth.com/data/AAAA/versions/B/pack.zip".to_string(),
+                        sha1,
+                    })
+                },
             ],
         };
         let encoded = encode_mod_manifest(&manifest).unwrap();

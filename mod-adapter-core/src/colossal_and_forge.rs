@@ -3187,7 +3187,11 @@ fn parse_clip(name: &str, raw: &JsonValue) -> Result<AnimationClip, SkeletalJson
         None => None,
     };
     let mut bones = BTreeMap::new();
-    for (key, value) in obj {
+    let bone_map = match field(obj, "bones") {
+        Some(bones_val) => json_object(bones_val, &format!("{ctx}: 'bones'"))?,
+        None => obj,
+    };
+    for (key, value) in bone_map {
         if is_clip_metadata_key(key) {
             continue;
         }

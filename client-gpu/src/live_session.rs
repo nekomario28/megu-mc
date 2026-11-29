@@ -13543,6 +13543,13 @@ impl LiveSession {
                 }
                 self.seamless_portal_frames.push_back(payload);
             }
+            ClientCustomChannelEvent::Unknown { channel, payload }
+                if channel.as_str() == megu_proto::mod_wire::MOD_MANIFEST_CHANNEL =>
+            {
+                if megu_proto::mod_wire::decode_mod_manifest(&payload).is_ok() {
+                    self.custom_payload_inbox.accept(&channel, &payload);
+                }
+            }
             ClientCustomChannelEvent::Unknown { channel, payload } => {
                 // Generic mod channel (any valid `namespace:path` resource
                 // location outside megu's typed family): validate, track

@@ -306,7 +306,8 @@ fn parse_unstitch(atlas: &str, obj: &JsonValue) -> Result<AtlasSpriteSource, Atl
         });
     }
     let divisor = |field: &str| -> Result<f64, AtlasDefinitionError> {
-        obj.get(field)
+        Ok(obj
+            .get(field)
             .map(|v| {
                 v.as_f64()
                     .filter(|d| d.is_finite() && *d > 0.0)
@@ -315,7 +316,7 @@ fn parse_unstitch(atlas: &str, obj: &JsonValue) -> Result<AtlasSpriteSource, Atl
                     })
             })
             .transpose()?
-            .unwrap_or(1.0)
+            .unwrap_or(1.0))
     };
     Ok(AtlasSpriteSource::Unstitch {
         resource: resource_id_str(&resource_ns, &resource_path),
@@ -413,7 +414,7 @@ pub fn parse_atlas_definition(
     if text.len() > MAX_ATLAS_JSON_BYTES {
         return Err(err(atlas, "atlas document exceeds size limit"));
     }
-    let json = parse_json_with_limits(text, JSON_LIMITS)
+    let json = parse_json_with_limits(text, JSON_LIMITS, false)
         .map_err(|e| err(atlas, format!("invalid JSON: {e}")))?;
     let sources_json = json
         .get("sources")
@@ -971,38 +972,32 @@ impl<'a> RegexParser<'a> {
     fn parse_rep(&mut self) -> Result<Ast, String> {
         let mut node = self.parse_atom()?;
         loop {
-            let applied = match self.peek() {
+            match self.peek() {
                 Some(b'*') => {
                     self.pos += 1;
-                    Some(rep(node, 0, None)?)
+                    node = rep(node, 0, None)?;
                 }
                 Some(b'+') => {
                     self.pos += 1;
-                    Some(rep(node, 1, None)?)
+                    node = rep(node, 1, None)?;
                 }
                 Some(b'?') => {
                     self.pos += 1;
-                    Some(rep(node, 0, Some(1))?)
+                    node = rep(node, 0, Some(1))?;
                 }
                 Some(b'{') => match self.try_parse_bounds() {
-                    Some((min, max)) => Some(rep(node, min, max)?),
+                    Some((min, max)) => node = rep(node, min, max)?,
                     // Malformed `{` is a literal, not a quantifier.
-                    None => None,
+                    None => break,
                 },
-                _ => None,
-            };
-            match applied {
-                Some(next) => {
-                    node = next;
-                    // Reluctant `?` suffix keeps the same language for
-                    // full-match existence; possessive `+` changes it.
-                    match self.peek() {
-                        Some(b'?') => self.pos += 1,
-                        Some(b'+') => return Err("possessive quantifier unsupported".into()),
-                        _ => {}
-                    }
-                }
-                None => break,
+                _ => break,
+            }
+            // Reluctant `?` suffix keeps the same language for
+            // full-match existence; possessive `+` changes it.
+            match self.peek() {
+                Some(b'?') => self.pos += 1,
+                Some(b'+') => return Err("possessive quantifier unsupported".into()),
+                _ => {}
             }
         }
         Ok(node)
@@ -1485,7 +1480,7 @@ impl CompiledRegex {
                     Inst::Any(out) => Some(out),
                     Inst::Class { table, next } => {
                         let word = self.tables[table][(byte >> 5) as usize];
-                        (word & (1u32 << (byte & 31))) != 0.then_some(next)
+                        ((word & (1u32 << (byte & 31))) != 0).then_some(next)
                     }
                     _ => None,
                 };

@@ -13671,7 +13671,7 @@ fn block_loot_drop_stacks(
                 comp_set(
                     &mut comps,
                     COMP_ENCHANTMENTS,
-                    enchantments_data(&[(*eid, i64::from(*level))], true),
+                    enchantments_data(&[(eid, i64::from(*level))], true),
                 );
             }
         }

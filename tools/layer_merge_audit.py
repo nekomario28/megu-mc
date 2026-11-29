@@ -107,6 +107,12 @@ SITES = {
     ('client-gpu/src/vanilla_jar.rs', 'mcmeta_animations_from_stack'): (
         'high-to-low', 'first-wins', 'high',
         'opens `.mcmeta` tables highest-first and skips stems already read.'),
+    ('client-gpu/src/vanilla_jar.rs', 'entity_texture_member_index'): (
+        'high-to-low', 'last-wins', 'not-a-merge',
+        'collects a BTreeSet union of visible texture member names across packs+base; value reads stay highest-first.'),
+    ('core/src/resource_source.rs', 'list_prefix'): (
+        'low-to-high', 'last-wins', 'not-a-merge',
+        'collects a deduplicated BTreeSet union of non-hidden relative paths; byte reads return the first highest-priority layer.'),
     ('src/play_protocol.rs', 'build_registry_data_payloads'): (
         'low-to-high', 'last-wins', 'high',
         'packs arrive low-to-high and insert keeps the last one; a duplicate '

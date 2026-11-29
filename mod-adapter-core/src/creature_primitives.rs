@@ -1989,7 +1989,7 @@ pub fn deposit_nest_item(
 }
 
 /// Advance one nest tick, hatching an egg when its incubation expires.
-pub fn tick_nest(spec: &NestingSpec, state: &mut NestState) -> Option<NestEvent> {
+pub fn step_nest(spec: &NestingSpec, state: &mut NestState) -> Option<NestEvent> {
     if state.incubation_remaining == 0 {
         return None;
     }
@@ -2915,9 +2915,9 @@ mod tests {
             None,
             "the nest is full"
         );
-        assert_eq!(tick_nest(&nesting, &mut nest), None);
-        assert_eq!(tick_nest(&nesting, &mut nest), None);
-        assert_eq!(tick_nest(&nesting, &mut nest), Some(NestEvent::EggHatched));
+        assert_eq!(step_nest(&nesting, &mut nest), None);
+        assert_eq!(step_nest(&nesting, &mut nest), None);
+        assert_eq!(step_nest(&nesting, &mut nest), Some(NestEvent::EggHatched));
         assert_eq!(nest.eggs, 1);
         assert_eq!(nest.incubation_remaining, nesting.incubation_ticks);
     }
