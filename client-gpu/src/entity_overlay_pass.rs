@@ -1,0 +1,908 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+
+//! The additive, lightmap-free entity overlay lane.
+//!
+//! Two vanilla render types paint entity layers *over* the lit entity stream
+//! without ever sampling the light map, and both write with an additive blend,
+//! so neither can ride the lit alpha-blended entity/BER stream:
+//!
+//! * `RenderType.armorEntityGlint()` — `HumanoidArmorLayer`'s foil pass over
+//!   the worn armor shells. `rendertype_armor_entity_glint.vsh` transforms the
+//!   model UV through `TextureMat` (the `ENTITY_GLINT_TEXTURING` matrix), the
+//!   fragment stage discards `a < 0.1` and emits `rgb * fade` with
+//!   `fade = linear_fog_fade · GlintAlpha`, and `GLINT_TRANSPARENCY`
+//!   (`blendFuncSeparate(SRC_COLOR, ONE, ZERO, ONE)`) adds `texel² · fade`.
+//!   The texture is `misc/enchanted_glint_entity.png`, which is fully opaque —
+//!   it is sampled standalone with a repeating sampler, never out of the
+//!   entity atlas.
+//! * `RenderType.eyes(...)` — `EyesLayer` (spider, enderman, phantom, breeze,
+//!   warden). `rendertype_eyes.fsh` is `texture(Sampler0, texCoord0) *
+//!   vertexColor`, the composite state binds no light map and no overlay
+//!   coordinate, and `ADDITIVE_TRANSPARENCY` is `blendFunc(ONE, ONE)`.
+//!
+//! This module is the single owner of both: it decides what the transported
+//! [`EntityVisualLayers`] facts paint, builds the overlay vertex streams
+//! (bounded per lane by [`MAX_OVERLAY_QUADS`]), and records the two pipelines.
+//! The glint matrix cadence is *not* re-derived here — [`overlay_uniforms`]
+//! calls [`megu_client_mesh::glint`], the same owner the first-person pass
+//! uses.
+//!
+//! Deferred: the equivalent 2D item-icon foil layer, which composites over the
+//! GUI sprite sheet instead of world geometry.
+
+use megu_client_mesh::glint::{
+    glint_fade, glint_scroll, GlintVariant, DEFAULT_GLINT_SPEED, DEFAULT_GLINT_STRENGTH,
+    GLINT_ROLL_RADIANS,
+};
+use megu_client_mesh::vanilla_plus_3d::ExtrudedMesh;
+
+use crate::entity_appearance::{EntityOverlayLayer, EntityVisualLayers};
+use crate::gpu_texture::{
+    create_srgb_color_texture, linear_color_sampler, pixel_art_sampler, write_rgba8_subresource,
+};
+
+/// Per-lane quad ceiling. Every lane keeps its own bound so a crowded glint
+/// set can never starve the emissive set (or the reverse); the value matches
+/// the composite dynamic-geometry bound.
+pub const MAX_OVERLAY_QUADS: usize = 16_384;
+
+/// Depth attachment format the lane's pipelines are built against — the
+/// composed world pass's depth texture. Exposed so a probe can create the
+/// matching attachment instead of guessing the format.
+pub const ENTITY_OVERLAY_DEPTH_FORMAT: wgpu::TextureFormat = crate::renderer::DEPTH_FORMAT;
+
+/// `RenderType.armorEntityGlint()`'s blend:
+/// `blendFuncSeparate(SRC_COLOR, ONE, ZERO, ONE)` — RGB adds `src · src`, and
+/// the alpha channel is left untouched, which is what lets the glint sit over
+/// the armor instead of replacing it.
+pub const ARMOR_GLINT_BLEND: wgpu::BlendState = wgpu::BlendState {
+    color: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::Src,
+        dst_factor: wgpu::BlendFactor::One,
+        operation: wgpu::BlendOperation::Add,
+    },
+    alpha: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::Zero,
+        dst_factor: wgpu::BlendFactor::One,
+        operation: wgpu::BlendOperation::Add,
+    },
+};
+
+/// `RenderType.eyes(...)`'s blend: `ADDITIVE_TRANSPARENCY` is
+/// `blendFunc(ONE, ONE)`, so the layer adds its colour outright.
+pub const EMISSIVE_BLEND: wgpu::BlendState = wgpu::BlendState {
+    color: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::One,
+        dst_factor: wgpu::BlendFactor::One,
+        operation: wgpu::BlendOperation::Add,
+    },
+    alpha: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::One,
+        dst_factor: wgpu::BlendFactor::One,
+        operation: wgpu::BlendOperation::Add,
+    },
+};
+
+/// Which additive lane one overlay draw belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntityOverlayLane {
+    /// `RenderType.armorEntityGlint()` — worn armor foil.
+    ArmorGlint,
+    /// `RenderType.eyes(...)` — an emissive layer over the entity model.
+    Emissive,
+}
+
+impl EntityOverlayLane {
+    /// Every lane, in draw order.
+    pub const ALL: [Self; 2] = [Self::ArmorGlint, Self::Emissive];
+
+    /// The blend state the vanilla render type binds.
+    pub const fn blend(self) -> wgpu::BlendState {
+        match self {
+            Self::ArmorGlint => ARMOR_GLINT_BLEND,
+            Self::Emissive => EMISSIVE_BLEND,
+        }
+    }
+
+    /// Fragment entry point in [`ENTITY_OVERLAY_WGSL`].
+    pub const fn fragment_entry(self) -> &'static str {
+        match self {
+            Self::ArmorGlint => "glint_fs",
+            Self::Emissive => "emissive_fs",
+        }
+    }
+
+    /// Pipeline/ring label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ArmorGlint => "entity-overlay-armor-glint",
+            Self::Emissive => "entity-overlay-emissive",
+        }
+    }
+
+    const fn slot(self) -> usize {
+        match self {
+            Self::ArmorGlint => 0,
+            Self::Emissive => 1,
+        }
+    }
+
+    /// The fixed-function state this lane's pipeline binds.
+    ///
+    /// `EntityOverlayPass::new` reads exactly this struct, so a contract test
+    /// that pins it pins the production pipeline rather than a copy of it.
+    pub const fn pipeline_state(self) -> EntityOverlayPipelineState {
+        EntityOverlayPipelineState {
+            blend: self.blend(),
+            // `RenderStateShard.COLOR_WRITE` for both render types: the layer
+            // is depth-tested against the base pass and never writes depth.
+            depth_write: false,
+            depth_compare: wgpu::CompareFunction::LessEqual,
+            // The lit entity stream is double-sided, so the overlay is too.
+            cull: None,
+        }
+    }
+}
+
+/// Fixed-function state of one overlay lane.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EntityOverlayPipelineState {
+    pub blend: wgpu::BlendState,
+    pub depth_write: bool,
+    pub depth_compare: wgpu::CompareFunction,
+    pub cull: Option<wgpu::Face>,
+}
+
+/// One additive overlay draw: a rig mesh, its world origin, and the fact that
+/// names which layer texture the lane samples.
+#[derive(Clone, Copy, Debug)]
+pub struct EntityAdditiveOverlay<'a> {
+    /// Geometry to paint. For the glint this is the armor-shell subset
+    /// (`megu_client_mesh::entity_rig::armor_shell_mesh`) of the rig; for an
+    /// emissive layer it is the whole rig, because vanilla's `EyesLayer`
+    /// re-renders the model.
+    pub mesh: &'a ExtrudedMesh,
+    /// World-space origin added to every quad position.
+    pub origin: [f32; 3],
+    /// Normalized atlas window the layer texture lives at, or `None` to keep
+    /// the mesh's own UVs. `None` is the glint lane: its texture is bound
+    /// standalone in model-UV space, so an atlas window would offset it.
+    pub uv: Option<[f32; 4]>,
+    /// Vertex colour factor. The armor glint fragment stage ignores it
+    /// (vanilla never reads `vertexColor` there), the eyes stage multiplies.
+    pub tint: [f32; 3],
+    pub lane: EntityOverlayLane,
+}
+
+/// `true` when the resolved layer stack asks for `ARMOR_ENTITY_GLINT` — i.e.
+/// at least one worn piece reported `ItemStack.hasFoil()`.
+pub fn armor_glint_requested(layers: &EntityVisualLayers) -> bool {
+    layers.armor_glint
+}
+
+/// The emissive overlays of a resolved layer stack, in draw order.
+///
+/// Only facts that transported the flag are painted: a layer is emissive
+/// because [`EntityOverlayLayer::emissive`] says so, never because this module
+/// recognised its kind or its texture path.
+pub fn emissive_overlays(layers: &EntityVisualLayers) -> impl Iterator<Item = &EntityOverlayLayer> {
+    layers.overlays.iter().filter(|layer| layer.emissive)
+}
+
+/// The lit-stream overlays of a resolved layer stack — every layer that is not
+/// emissive. This is the complement of [`emissive_overlays`], so one layer is
+/// never painted by both streams.
+pub fn lit_overlays(layers: &EntityVisualLayers) -> impl Iterator<Item = &EntityOverlayLayer> {
+    layers.overlays.iter().filter(|layer| !layer.emissive)
+}
+
+/// One vertex of an overlay lane: world position, model-space UV, vertex
+/// colour. There is no light attribute and no normal — neither render type
+/// reads one, and their absence is what makes the lane unlit.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct EntityOverlayVertex {
+    pub position: [f32; 3],
+    pub uv: [f32; 2],
+    pub tint: [f32; 4],
+}
+
+/// Vertex layout of [`EntityOverlayVertex`].
+pub const ENTITY_OVERLAY_VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> =
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<EntityOverlayVertex>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &[
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x3,
+                offset: 0,
+                shader_location: 0,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x2,
+                offset: 12,
+                shader_location: 1,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 20,
+                shader_location: 2,
+            },
+        ],
+    };
+
+/// Two vertex streams, one per lane.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EntityOverlayGeometry {
+    pub glint_vertices: Vec<EntityOverlayVertex>,
+    pub glint_indices: Vec<u32>,
+    pub emissive_vertices: Vec<EntityOverlayVertex>,
+    pub emissive_indices: Vec<u32>,
+}
+
+impl EntityOverlayGeometry {
+    /// Quad counts `(armor glint, emissive)`.
+    pub fn quad_counts(&self) -> (usize, usize) {
+        (
+            self.glint_vertices.len() / 4,
+            self.emissive_vertices.len() / 4,
+        )
+    }
+
+    /// `true` when neither lane staged a single quad.
+    pub fn is_empty(&self) -> bool {
+        self.glint_indices.is_empty() && self.emissive_indices.is_empty()
+    }
+
+    /// The mutable stream pair of one lane.
+    fn lane_mut(
+        &mut self,
+        lane: EntityOverlayLane,
+    ) -> (&mut Vec<EntityOverlayVertex>, &mut Vec<u32>) {
+        match lane {
+            EntityOverlayLane::ArmorGlint => (&mut self.glint_vertices, &mut self.glint_indices),
+            EntityOverlayLane::Emissive => {
+                (&mut self.emissive_vertices, &mut self.emissive_indices)
+            }
+        }
+    }
+
+    /// Pack every overlay fact into the two lane streams. Pure CPU work, so
+    /// the staging contract is testable without a device.
+    pub fn build(overlays: &[EntityAdditiveOverlay<'_>]) -> Self {
+        let mut geometry = Self::default();
+        for overlay in overlays {
+            if overlay.mesh.quads.is_empty()
+                || !overlay.origin.iter().all(|v| v.is_finite())
+                || !overlay.tint.iter().all(|v| v.is_finite())
+                || overlay.uv.is_some_and(|rect| !valid_atlas_window(rect))
+            {
+                continue;
+            }
+            let (vertices, indices) = geometry.lane_mut(overlay.lane);
+            for quad in &overlay.mesh.quads {
+                if vertices.len() / 4 >= MAX_OVERLAY_QUADS {
+                    break;
+                }
+                let positions = quad.positions.map(|point| {
+                    [
+                        point[0] + overlay.origin[0],
+                        point[1] + overlay.origin[1],
+                        point[2] + overlay.origin[2],
+                    ]
+                });
+                if !positions.iter().flatten().all(|v| v.is_finite()) {
+                    continue;
+                }
+                let uv = overlay.uv.map_or(quad.uv, |[u0, v0, u1, v1]| {
+                    quad.uv
+                        .map(|[u, v]| [u0 + (u1 - u0) * u, v0 + (v1 - v0) * v])
+                });
+                // `armorEntityGlint` never reads `vertexColor`; the eyes stage
+                // multiplies by it. Baking white into the glint stream states
+                // that difference instead of handing the shader a colour it is
+                // expected to ignore.
+                let tint = match overlay.lane {
+                    EntityOverlayLane::ArmorGlint => [1.0, 1.0, 1.0, 1.0],
+                    EntityOverlayLane::Emissive => {
+                        [overlay.tint[0], overlay.tint[1], overlay.tint[2], 1.0]
+                    }
+                };
+                let base = vertices.len() as u32;
+                for (position, uv) in positions.into_iter().zip(uv) {
+                    vertices.push(EntityOverlayVertex { position, uv, tint });
+                }
+                indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            }
+        }
+        geometry
+    }
+}
+
+fn valid_atlas_window(rect: [f32; 4]) -> bool {
+    let [u0, v0, u1, v1] = rect;
+    rect.iter().all(|v| v.is_finite()) && u0 <= u1 && v0 <= v1
+}
+
+/// Frame uniform of the overlay lane.
+///
+/// `glint` and `glint_roll` carry the `ENTITY_GLINT_TEXTURING` matrix
+/// decomposed into its translation, scale and roll, so the fragment stage can
+/// transform a model UV without owning the cadence. `fog` is the
+/// `linear_fog_fade` span: these render types multiply by the fade instead of
+/// mixing toward the fog colour, which for an additive lane would add fog.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct EntityOverlayUniforms {
+    pub view_proj: [[f32; 4]; 4],
+    pub camera_pos: [f32; 4],
+    pub glint: [f32; 4],
+    pub glint_roll: [f32; 4],
+    pub fog: [f32; 4],
+}
+
+impl Default for EntityOverlayUniforms {
+    fn default() -> Self {
+        Self {
+            view_proj: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            camera_pos: [0.0; 4],
+            glint: [0.0; 4],
+            glint_roll: [0.0; 4],
+            fog: [0.0; 4],
+        }
+    }
+}
+
+/// Build the frame uniform for one frame.
+///
+/// `clock_secs` is `Util.getMillis() / 1000`; the scroll periods, the entity
+/// scale, the roll and `GlintAlpha` all come from [`megu_client_mesh::glint`],
+/// the owner the first-person pass reads too. A non-finite or negative clock
+/// pins the matrix at phase zero instead of poisoning the uniform.
+pub fn overlay_uniforms(
+    view_proj: [[f32; 4]; 4],
+    camera_pos: [f32; 3],
+    clock_secs: f32,
+    fog: (f32, f32),
+) -> EntityOverlayUniforms {
+    let millis = if clock_secs.is_finite() && clock_secs > 0.0 {
+        (f64::from(clock_secs) * 1000.0) as u64
+    } else {
+        0
+    };
+    let scroll = glint_scroll(millis, DEFAULT_GLINT_SPEED);
+    let (roll_sin, roll_cos) = GLINT_ROLL_RADIANS.sin_cos();
+    let finite = |value: f32, fallback: f32| {
+        if value.is_finite() {
+            value
+        } else {
+            fallback
+        }
+    };
+    EntityOverlayUniforms {
+        view_proj,
+        camera_pos: [
+            finite(camera_pos[0], 0.0),
+            finite(camera_pos[1], 0.0),
+            finite(camera_pos[2], 0.0),
+            0.0,
+        ],
+        glint: [
+            -scroll[0],
+            scroll[1],
+            GlintVariant::Armor.scale(),
+            glint_fade(DEFAULT_GLINT_STRENGTH, 1.0),
+        ],
+        glint_roll: [roll_cos, roll_sin, 0.0, 0.0],
+        // A non-positive span (the default) means "no fog" to the shader, so
+        // headless and demo frames keep the lane at full strength.
+        fog: [finite(fog.0, 0.0), finite(fog.1, 0.0), 0.0, 0.0],
+    }
+}
+
+/// The overlay lane's WGSL: one vertex stage, the two vanilla fragment stages.
+///
+/// `glint_fs` reproduces `rendertype_armor_entity_glint.{vsh,fsh}`;
+/// `emissive_fs` reproduces `rendertype_eyes.{vsh,fsh}`. Neither stage binds a
+/// light map, an overlay coordinate, a normal or a point light, which is what
+/// makes the lane unlit-fullbright by construction rather than by a brightness
+/// constant.
+pub const ENTITY_OVERLAY_WGSL: &str = r#"
+struct OverlayFrame {
+    view_proj: mat4x4<f32>,
+    camera_pos: vec4<f32>,
+    // xy: `setupGlintTexturing` translation `(-f, f1)`,
+    // z: `ENTITY_GLINT_TEXTURING` scale, w: `GlintAlpha`.
+    glint: vec4<f32>,
+    // xy: the `Rz(0.17453292)` roll as (cos, sin).
+    glint_roll: vec4<f32>,
+    // x: fog start, y: fog end of the `linear_fog_fade` span.
+    fog: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> frame: OverlayFrame;
+@group(0) @binding(1) var lane_tex: texture_2d<f32>;
+@group(0) @binding(2) var lane_sampler: sampler;
+
+struct OverlayVertex {
+    @location(0) position: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) tint: vec4<f32>,
+};
+
+struct OverlayFragment {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) tint: vec4<f32>,
+    // `vertexDistance` for `linear_fog_fade`, in the same cylindrical metric
+    // (`fog.glsl`'s non-sphere shape) the composed-pass fog uses.
+    @location(2) distance: f32,
+};
+
+@vertex
+fn vs_main(vertex: OverlayVertex) -> OverlayFragment {
+    var out: OverlayFragment;
+    out.clip = frame.view_proj * vec4<f32>(vertex.position, 1.0);
+    out.uv = vertex.uv;
+    out.tint = vertex.tint;
+    let relative = vertex.position - frame.camera_pos.xyz;
+    out.distance = max(length(relative.xz), abs(relative.y));
+    return out;
+}
+
+// `fog.glsl`'s `linear_fog_fade`: a multiplier, not a colour mix. A frame with
+// no fog span (headless or demo paths) keeps the layer at full strength.
+fn linear_fog_fade(vertex_distance: f32, fog_start: f32, fog_end: f32) -> f32 {
+    if (fog_end <= fog_start) {
+        return 1.0;
+    }
+    if (vertex_distance <= fog_start) {
+        return 1.0;
+    }
+    if (vertex_distance >= fog_end) {
+        return 0.0;
+    }
+    return smoothstep(fog_end, fog_start, vertex_distance);
+}
+
+@fragment
+fn glint_fs(in: OverlayFragment) -> @location(0) vec4<f32> {
+    // `rendertype_armor_entity_glint.vsh`:
+    // `texCoord0 = (TextureMat * vec4(UV0, 0.0, 1.0)).xy` — scale, then the
+    // roll, then the translation, sampled with a repeating sampler because
+    // the scrolled UV leaves the 0..1 range by design.
+    let scaled = in.uv * frame.glint.z;
+    let rolled = vec2<f32>(
+        scaled.x * frame.glint_roll.x - scaled.y * frame.glint_roll.y,
+        scaled.x * frame.glint_roll.y + scaled.y * frame.glint_roll.x,
+    );
+    let texel = textureSample(lane_tex, lane_sampler, rolled + frame.glint.xy);
+    // `rendertype_armor_entity_glint.fsh`: `if (color.a < 0.1) discard;`
+    if (texel.a < 0.1) {
+        discard;
+    }
+    let fade = linear_fog_fade(in.distance, frame.fog.x, frame.fog.y) * frame.glint.w;
+    return vec4<f32>(texel.rgb * fade, texel.a);
+}
+
+@fragment
+fn emissive_fs(in: OverlayFragment) -> @location(0) vec4<f32> {
+    // `rendertype_eyes.fsh`: `texture(Sampler0, texCoord0) * vertexColor`,
+    // then `* ColorModulator * linear_fog_fade`. No light map is bound, so the
+    // layer stays full bright in an unlit cave.
+    let texel = textureSample(lane_tex, lane_sampler, in.uv);
+    let fade = linear_fog_fade(in.distance, frame.fog.x, frame.fog.y);
+    return vec4<f32>(texel.rgb * in.tint.rgb * fade, texel.a * in.tint.a);
+}
+"#;
+
+/// One GPU-resident lane: its vertex/index ring and how many indices to draw.
+struct OverlayRing {
+    vertices: wgpu::Buffer,
+    indices: wgpu::Buffer,
+    vertex_capacity: usize,
+    index_capacity: usize,
+    index_count: u32,
+}
+
+impl OverlayRing {
+    fn write(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        label: &str,
+        vertices: &[EntityOverlayVertex],
+        indices: &[u32],
+    ) {
+        if self.vertex_capacity < vertices.len() || self.index_capacity < indices.len() {
+            let vertex_capacity = vertices.len().max(self.vertex_capacity * 2);
+            let index_capacity = indices.len().max(self.index_capacity * 2);
+            self.vertices = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: (vertex_capacity * std::mem::size_of::<EntityOverlayVertex>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.indices = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: (index_capacity * std::mem::size_of::<u32>()) as u64,
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.vertex_capacity = vertex_capacity;
+            self.index_capacity = index_capacity;
+        }
+        queue.write_buffer(&self.vertices, 0, bytemuck::cast_slice(vertices));
+        queue.write_buffer(&self.indices, 0, bytemuck::cast_slice(indices));
+        self.index_count = indices.len() as u32;
+    }
+}
+
+/// The additive entity overlay pass: both pipelines, the standalone glint
+/// texture, the entity atlas view the emissive lane samples, and the two
+/// geometry rings.
+pub struct EntityOverlayPass {
+    layout: wgpu::BindGroupLayout,
+    pipelines: [wgpu::RenderPipeline; 2],
+    uniform_buffer: wgpu::Buffer,
+    uniforms: EntityOverlayUniforms,
+    glint_sampler: wgpu::Sampler,
+    atlas_sampler: wgpu::Sampler,
+    /// Set once the real texture of that lane has been uploaded.
+    glint_resident: bool,
+    atlas_resident: bool,
+    glint_bind_group: wgpu::BindGroup,
+    atlas_bind_group: wgpu::BindGroup,
+    rings: [Option<OverlayRing>; 2],
+    quad_counts: (usize, usize),
+}
+
+impl EntityOverlayPass {
+    /// Build both pipelines against `target_format` with the composed pass's
+    /// depth contract (tested, never written).
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target_format: wgpu::TextureFormat,
+    ) -> Self {
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("entity-overlay-layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<
+                            EntityOverlayUniforms,
+                        >() as u64),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("entity-overlay-pipeline-layout"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("entity-overlay-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(ENTITY_OVERLAY_WGSL.into()),
+        });
+        let pipelines = EntityOverlayLane::ALL.map(|lane| {
+            let state = lane.pipeline_state();
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(lane.label()),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[Some(ENTITY_OVERLAY_VERTEX_LAYOUT)],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    // A culled overlay would drop exactly the shells the
+                    // double-sided base entity stream just painted.
+                    cull_mode: state.cull,
+                    ..wgpu::PrimitiveState::default()
+                },
+                // `COLOR_WRITE`: depth-tested against the base pass, never
+                // written, so one additive layer can never occlude another.
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: ENTITY_OVERLAY_DEPTH_FORMAT,
+                    depth_write_enabled: Some(state.depth_write),
+                    depth_compare: Some(state.depth_compare),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(lane.fragment_entry()),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target_format,
+                        blend: Some(state.blend),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        });
+        let uniforms = EntityOverlayUniforms::default();
+        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("entity-overlay-uniforms"),
+            size: std::mem::size_of::<EntityOverlayUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+        // `misc/enchanted_glint_entity.png` is a `TextureStateShard(loc, blur =
+        // true, mipmap = false)` under GL's default repeat wrap: linear
+        // filtering, no mip chain, and the scrolled UV tiles.
+        let glint_sampler = device.create_sampler(&linear_color_sampler(wgpu::AddressMode::Repeat));
+        // The emissive lane samples the entity atlas, exactly like the lit
+        // overlay stream it replaces.
+        let atlas_sampler =
+            device.create_sampler(&pixel_art_sampler(wgpu::AddressMode::ClampToEdge));
+        // A 1x1 white texel keeps both bind groups valid before the first
+        // upload. Neither lane draws until its real texture is bound, so the
+        // fallback can never paint anything visible.
+        let fallback = create_srgb_color_texture(device, "entity-overlay-fallback", 1, 1, 1);
+        write_rgba8_subresource(
+            queue,
+            fallback.as_image_copy(),
+            fallback.size(),
+            &[255, 255, 255, 255],
+        );
+        let fallback_view = fallback.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = |view: &wgpu::TextureView, sampler: &wgpu::Sampler, label: &str| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniform_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(sampler),
+                    },
+                ],
+            })
+        };
+        let glint_bind_group =
+            bind_group(&fallback_view, &glint_sampler, "entity-overlay-glint-bg");
+        let atlas_bind_group =
+            bind_group(&fallback_view, &atlas_sampler, "entity-overlay-atlas-bg");
+        Self {
+            layout,
+            pipelines,
+            uniform_buffer,
+            uniforms,
+            glint_sampler,
+            atlas_sampler,
+            glint_resident: false,
+            atlas_resident: false,
+            glint_bind_group,
+            atlas_bind_group,
+            rings: [None, None],
+            quad_counts: (0, 0),
+        }
+    }
+
+    fn bind_group(
+        &self,
+        device: &wgpu::Device,
+        view: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+        label: &str,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        })
+    }
+
+    /// Upload `misc/enchanted_glint_entity.png`. Returns `false` for a
+    /// malformed image, in which case the lane keeps its fallback binding and
+    /// paints nothing.
+    pub fn upload_glint_texture(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> bool {
+        if width == 0 || height == 0 || rgba.len() != (width as usize * height as usize * 4) {
+            return false;
+        }
+        let texture = create_srgb_color_texture(device, "entity-overlay-glint", width, height, 1);
+        write_rgba8_subresource(queue, texture.as_image_copy(), texture.size(), rgba);
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.glint_bind_group = self.bind_group(
+            device,
+            &view,
+            &self.glint_sampler,
+            "entity-overlay-glint-bg",
+        );
+        self.glint_resident = true;
+        true
+    }
+
+    /// Bind the entity atlas the emissive layers resolve their windows in.
+    pub fn set_entity_atlas(&mut self, device: &wgpu::Device, texture: &wgpu::Texture) {
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.atlas_bind_group = self.bind_group(
+            device,
+            &view,
+            &self.atlas_sampler,
+            "entity-overlay-atlas-bg",
+        );
+        self.atlas_resident = true;
+    }
+
+    /// `true` once the standalone glint texture is resident.
+    pub fn glint_loaded(&self) -> bool {
+        self.glint_resident
+    }
+
+    /// `true` once the entity atlas is bound.
+    pub fn atlas_loaded(&self) -> bool {
+        self.atlas_resident
+    }
+
+    /// The uniform `write_frame_uniforms` last uploaded.
+    pub fn uniforms(&self) -> EntityOverlayUniforms {
+        self.uniforms
+    }
+
+    /// Quad counts currently staged, `(armor glint, emissive)`.
+    pub fn quad_counts(&self) -> (usize, usize) {
+        self.quad_counts
+    }
+
+    /// Index counts currently staged, `(armor glint, emissive)`.
+    pub fn index_counts(&self) -> (u32, u32) {
+        (
+            self.rings[0].as_ref().map_or(0, |ring| ring.index_count),
+            self.rings[1].as_ref().map_or(0, |ring| ring.index_count),
+        )
+    }
+
+    /// Stage one frame of overlay facts into the two rings. An empty list
+    /// clears both lanes exactly once — no overlay geometry is ever invented
+    /// for an entity whose facts carry none.
+    pub fn stage(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        overlays: &[EntityAdditiveOverlay<'_>],
+    ) {
+        let geometry = EntityOverlayGeometry::build(overlays);
+        self.quad_counts = geometry.quad_counts();
+        for lane in EntityOverlayLane::ALL {
+            let (vertices, indices) = match lane {
+                EntityOverlayLane::ArmorGlint => {
+                    (&geometry.glint_vertices, &geometry.glint_indices)
+                }
+                EntityOverlayLane::Emissive => {
+                    (&geometry.emissive_vertices, &geometry.emissive_indices)
+                }
+            };
+            if indices.is_empty() {
+                if let Some(ring) = self.rings[lane.slot()].as_mut() {
+                    ring.index_count = 0;
+                }
+                continue;
+            }
+            let ring = self.rings[lane.slot()].get_or_insert_with(|| OverlayRing {
+                vertices: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(lane.label()),
+                    size: (vertices.len() * std::mem::size_of::<EntityOverlayVertex>()) as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                indices: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(lane.label()),
+                    size: (indices.len() * std::mem::size_of::<u32>()) as u64,
+                    usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                vertex_capacity: vertices.len(),
+                index_capacity: indices.len(),
+                index_count: 0,
+            });
+            ring.write(device, queue, lane.label(), vertices, indices);
+        }
+    }
+
+    /// Write the per-frame matrix from the supplied camera/fog state. Called
+    /// once per frame — the scroll is a wall clock, not a staging event, so
+    /// the 20 Hz entity staging cadence never freezes it.
+    pub fn write_frame_uniforms(
+        &mut self,
+        queue: &wgpu::Queue,
+        view_proj: [[f32; 4]; 4],
+        camera_pos: [f32; 3],
+        clock_secs: f32,
+        fog: (f32, f32),
+    ) {
+        let uniforms = overlay_uniforms(view_proj, camera_pos, clock_secs, fog);
+        self.uniforms = uniforms;
+        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+    }
+
+    /// Record both lanes into the composed world pass. Returns how many draws
+    /// were emitted so the caller can report diagnostics.
+    pub fn encode(&self, pass: &mut wgpu::RenderPass<'_>) -> u64 {
+        let mut draws = 0;
+        for lane in EntityOverlayLane::ALL {
+            let Some(ring) = self.rings[lane.slot()].as_ref() else {
+                continue;
+            };
+            if ring.index_count == 0 {
+                continue;
+            }
+            // A lane whose real texture never loaded paints nothing: the
+            // fallback texel is not a substitute for a missing vanilla asset.
+            let bind_group = match lane {
+                EntityOverlayLane::ArmorGlint if self.glint_resident => &self.glint_bind_group,
+                EntityOverlayLane::Emissive if self.atlas_resident => &self.atlas_bind_group,
+                _ => continue,
+            };
+            pass.set_pipeline(&self.pipelines[lane.slot()]);
+            pass.set_bind_group(0, bind_group, &[]);
+            pass.set_vertex_buffer(0, ring.vertices.slice(..));
+            pass.set_index_buffer(ring.indices.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..ring.index_count, 0, 0..1);
+            draws += 1;
+        }
+        draws
+    }
+}

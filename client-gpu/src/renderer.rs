@@ -4377,6 +4377,12 @@ pub struct GpuRenderer {
     biome_tint: [f32; 3],
     biome_tint_strength: f32,
     entity_atlas_texture: wgpu::Texture,
+    /// Additive, lightmap-free entity overlay lane (`armorEntityGlint` + `eyes`).
+    entity_overlay_pass: crate::entity_overlay_pass::EntityOverlayPass,
+    /// Wall clock (seconds) the glint texture matrix scrolls on. Staged by
+    /// [`Self::set_entity_overlay_clock`] every frame, never by the 20 Hz
+    /// entity staging cadence.
+    entity_overlay_clock: f32,
     particle_atlas_texture: wgpu::Texture,
     particle_atlas_frames: Option<VanillaParticleTextureAtlas>,
     entity_env_bg: wgpu::BindGroup,
@@ -9641,6 +9647,11 @@ impl GpuRenderer {
         // uploaded the white fallback matches every other missing texture.
         let particle_terrain_env_bg =
             visual_env_bind_group(&ctx.device, &composite, &particle_fallback);
+        let entity_overlay_pass = crate::entity_overlay_pass::EntityOverlayPass::new(
+            &ctx.device,
+            &ctx.queue,
+            target_format,
+        );
         Self {
             ctx,
             target_format,
@@ -9924,6 +9935,8 @@ impl GpuRenderer {
             biome_tint: [1.0; 3],
             biome_tint_strength: 0.0,
             entity_atlas_texture: entity_fallback,
+            entity_overlay_pass,
+            entity_overlay_clock: 0.0,
             particle_atlas_texture: particle_fallback,
             particle_atlas_frames: None,
             entity_env_bg,
@@ -10226,6 +10239,10 @@ impl GpuRenderer {
                 &self.composite,
                 &self.entity_atlas_texture,
             );
+            // The additive emissive lane samples the same atlas the lit
+            // overlay stream used to, so a re-upload must rebind it too.
+            self.entity_overlay_pass
+                .set_entity_atlas(&self.ctx.device, &self.entity_atlas_texture);
         }
     }
 
@@ -10355,6 +10372,21 @@ impl GpuRenderer {
                 pass.use_glint_from(&self.ctx.device, &self.viewmodel_pass);
             }
         }
+        // `ARMOR_ENTITY_GLINT` samples the entity glint sheet standalone (it
+        // is opaque, so it never joins the entity atlas). The lane keeps its
+        // fallback binding and paints nothing until this upload lands.
+        if let Some(glint) = assets
+            .misc_overlays
+            .get(&VanillaMiscOverlay::EnchantedGlintEntity)
+        {
+            self.entity_overlay_pass.upload_glint_texture(
+                &self.ctx.device,
+                &self.ctx.queue,
+                glint.width,
+                glint.height,
+                &glint.rgba,
+            );
+        }
         self.upload_destroy_stage_textures(assets);
     }
 
@@ -10478,6 +10510,47 @@ impl GpuRenderer {
         self.entity_flame
             .as_ref()
             .map_or(0, |ring| ring.index_count as usize / 6)
+    /// Stage the additive, lightmap-free entity overlay lane: worn-armor foil
+    /// (`RenderType.armorEntityGlint`) and the emissive layers the appearance
+    /// facts flagged (`RenderType.eyes`). Both are painted after the lit
+    /// entity/BER draw and before translucent terrain, which is where vanilla
+    /// layers them.
+    ///
+    /// An empty slice clears both lanes, so an entity whose facts carry no
+    /// overlay contributes no geometry at all.
+    pub fn set_entity_additive_overlays(
+        &mut self,
+        overlays: &[crate::entity_overlay_pass::EntityAdditiveOverlay<'_>],
+    ) {
+        self.entity_overlay_pass
+            .stage(&self.ctx.device, &self.ctx.queue, overlays);
+    }
+
+    /// Advance the wall clock the glint texture matrix scrolls on. The window
+    /// calls this every frame — `setupGlintTexturing` reads
+    /// `Util.getMillis()`, not a tick counter, so the 20 Hz entity staging
+    /// cadence must not freeze it.
+    pub fn set_entity_overlay_clock(&mut self, clock_secs: f32) {
+        self.entity_overlay_clock = if clock_secs.is_finite() {
+            clock_secs.max(0.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// Quad counts the overlay lane currently holds, `(armor glint, emissive)`.
+    pub fn entity_overlay_quad_counts(&self) -> (usize, usize) {
+        self.entity_overlay_pass.quad_counts()
+    }
+
+    /// Index counts the overlay lane currently holds, `(armor glint, emissive)`.
+    pub fn entity_overlay_index_counts(&self) -> (u32, u32) {
+        self.entity_overlay_pass.index_counts()
+    }
+
+    /// The overlay frame uniform the last composed frame uploaded.
+    pub fn entity_overlay_uniforms(&self) -> crate::entity_overlay_pass::EntityOverlayUniforms {
+        self.entity_overlay_pass.uniforms()
     }
 
     /// Upload a fixed-capacity rain/snow sheet through the existing
@@ -16415,8 +16488,9 @@ impl GpuRenderer {
         fog_end: f32,
         world_time_ticks: u64,
     ) {
+        let view_proj = camera.view_projection(aspect);
         let uniforms = FrameUniforms {
-            view_proj: camera.view_projection(aspect),
+            view_proj,
             camera_pos: camera.position,
             fog_start,
             // Same boundary as `set_camera`: `fog_rgb` arrives sRGB-encoded
@@ -16428,6 +16502,17 @@ impl GpuRenderer {
             _pad: [world_time_ticks as f32 / 20.0, 0.0, 0.0, 0.0],
         };
         self.write_frame_ubo_dedup(&uniforms);
+        // The additive overlay lane fades with the same span the lit world
+        // does (`linear_fog_fade`, a multiplier rather than a colour mix) and
+        // scrolls its glint on the wall clock rather than on the 20 Hz entity
+        // staging cadence, so its matrix is rewritten every frame.
+        self.entity_overlay_pass.write_frame_uniforms(
+            &self.ctx.queue,
+            view_proj,
+            camera.position,
+            self.entity_overlay_clock,
+            (fog_start, fog_end),
+        );
     }
 
     /// Byte-compared upload of `env_ubo` — steady frames upload zero bytes.
@@ -17741,6 +17826,12 @@ impl GpuRenderer {
                 pass.set_bind_group(2, &gpu.env_bg, &[]);
             }
         }
+        // Additive, lightmap-free entity overlays (`armorEntityGlint` foil and
+        // the `eyes` layers) land straight after the lit entity stream and
+        // before translucent terrain — vanilla's entity phase. They are
+        // independent of the shadow receiver, so the lit-terrain path above
+        // does not own them.
+        self.entity_overlay_pass.encode(pass);
 
         if !self.title_panorama_active && !self.block_break_targets.is_empty() {
             self.crack_overlay_pass

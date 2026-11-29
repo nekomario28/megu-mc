@@ -52,8 +52,9 @@ use megu_client_mesh::builtin_shadow_wgsl::{BuiltinShadowQuality, RenderScalePre
 use megu_client_mesh::entity_rig::build_entity_rig_mesh_with_mouth_item;
 use megu_client_mesh::entity_rig::{
     EntityPose, EntityRigArchetype, EntityRigPose, EntityRigSpec, build_entity_rig_mesh_with_pose,
-    classify_entity_rig_or_fallback, dropped_item_layer_count, dropped_item_layer_offsets,
-    dropped_item_pose, dropped_item_seed, entity_rig_orientation, rotation_y,
+    armor_shell_mesh, classify_entity_rig_or_fallback, dropped_item_layer_count,
+    dropped_item_layer_offsets, dropped_item_pose, dropped_item_seed, entity_rig_orientation,
+    rotation_y,
 };
 use megu_client_mesh::tactile_effects::{
     TactileEffectsConfig, TactileParticle, TactileParticleKind, TactilePreset,
@@ -2463,13 +2464,25 @@ pub struct GpuApp {
     fatal: Option<String>,
 }
 
+/// One cached rig mesh, its pose fingerprint, and the worn-armor shell subset
+/// the additive `ARMOR_ENTITY_GLINT` lane paints.
+///
+/// The shells are selected once per rig rebuild (they follow `armor_visible`,
+/// already part of the pose key) instead of being filtered per frame, and they
+/// are empty for an entity with no armor overlay.
+struct CachedEntityMesh {
+    key: u64,
+    mesh: ExtrudedMesh,
+    armor_shells: ExtrudedMesh,
+}
+
 /// Live entity + block-entity render cache: rig meshes keyed by entity
 /// id + pose fingerprint, one canonical template per BER family, and the
 /// throttle/staging bookkeeping that keeps uploads off the hot path.
 struct LiveEntityRenderCache {
     /// Pose-fingerprint-keyed rig meshes; rebuilt only when an entity's
     /// spec or pose actually changes.
-    entity_meshes: std::collections::HashMap<i32, (u64, ExtrudedMesh)>,
+    entity_meshes: std::collections::HashMap<i32, CachedEntityMesh>,
     entity_visuals:
         std::collections::HashMap<i32, (u64, crate::entity_appearance::EntityVisualLayers)>,
     entity_interpolation: std::collections::HashMap<i32, EntityInterpolation>,
@@ -4388,6 +4401,10 @@ impl GpuApp {
     /// predicate first (see [`entity_passes_render_gate`]) so the gate also
     /// keeps off-screen rigs out of the mesh cache, not just out of the
     /// draw list.
+    ///
+    /// `glint_enabled` is the video `enchantment_glint` opt-out: it removes the
+    /// additive armor foil from the staged set, never the emissive eye layers
+    /// (those are not glint).
     #[allow(clippy::too_many_arguments)]
     fn refresh_live_entity_and_ber(
         live: &LiveSession,
@@ -4395,6 +4412,7 @@ impl GpuApp {
         renderer: &mut GpuRenderer,
         visual: &VisualStyleSettings,
         appearance: Option<&RuntimeEntityAppearanceAtlas>,
+        glint_enabled: bool,
         eye: [f64; 3],
         planes: &[[f32; 4]],
         dt: f32,
@@ -4538,16 +4556,23 @@ impl GpuApp {
                 + animated_ber_refs.len()
                 + cache.contact_shadow_quads.len(),
         );
+        // Additive, lightmap-free entity overlays: `armorEntityGlint` foil on
+        // the armor shells and the `eyes` layers the appearance facts flagged.
+        // Neither may ride the lit stream above — the glint sheet is opaque
+        // and both render types write additively without a light map.
+        let mut additive_overlays: Vec<crate::entity_overlay_pass::EntityAdditiveOverlay<'_>> =
+            Vec::new();
         for (eid, origin, tint, light) in entity_refs {
-            if let Some((_, mesh)) = cache.entity_meshes.get(&eid) {
+            if let Some(cached) = cache.entity_meshes.get(&eid) {
+                let mesh = &cached.mesh;
                 let layers = cache.entity_visuals.get(&eid).map(|(_, layers)| layers);
                 let base_uv = layers.and_then(|layers| layers.base_uv);
-                // One packed light for the model and for every layer over it —
-                // Vanilla forwards the entity's single `getPackedLightCoords`
-                // int to the model and each layer.
+                // One packed light for the model and for every lit layer over
+                // it — Vanilla forwards the entity's single
+                // `getPackedLightCoords` int to the model and each layer.
                 meshes.push((mesh, origin, tint, base_uv, Some(light), None));
                 if let Some(layers) = layers {
-                    for overlay in &layers.overlays {
+                    for overlay in crate::entity_overlay_pass::lit_overlays(layers) {
                         meshes.push((
                             mesh,
                             origin,
@@ -4557,6 +4582,13 @@ impl GpuApp {
                             None,
                         ));
                     }
+                    stage_additive_overlays(
+                        layers,
+                        cached,
+                        origin,
+                        glint_enabled,
+                        &mut additive_overlays,
+                    );
                 }
             }
         }
@@ -4585,6 +4617,7 @@ impl GpuApp {
                 ));
             }
         }
+        renderer.set_entity_additive_overlays(&additive_overlays);
         if meshes.is_empty() {
             if cache.staged {
                 renderer.set_entity_and_ber_meshes_textured(Vec::new(), |x, y, z| {
@@ -11011,6 +11044,9 @@ impl GpuApp {
                 // Natural` style, read live.
                 &self.ui.settings.visual,
                 self.entity_appearance.as_ref(),
+                // The foil pass rides the same opt-out the first-person
+                // glint does.
+                self.ui.settings.video.enchantment_glint,
                 camera.position.map(f64::from),
                 &planes,
                 dt,
@@ -11031,6 +11067,14 @@ impl GpuApp {
                 &planes,
             );
         }
+        // `setupGlintTexturing` scrolls on `Util.getMillis()`, so the matrix
+        // is rewritten every frame while the geometry above is only restaged
+        // at 20 Hz — a frozen clock would freeze the foil.
+        active.renderer.set_entity_overlay_clock(
+            self.frame_start
+                .saturating_duration_since(self.ui_anim_epoch)
+                .as_secs_f32(),
+        );
         // First live frame on the windowed path: hand the sink to the
         // dedicated real-time `AudioMixThread` so gameplay code
         // submits `AudioCmd`s non-blocking (headless/test sessions
@@ -15311,10 +15355,29 @@ fn stage_live_entity(
         key ^= (f64::from(item.spin_rad) * 4096.0).round() as i64 as u64;
     }
     key = key.wrapping_mul(FNV1A64_PRIME);
-    if cache.entity_meshes.get(&eid).is_none_or(|(k, _)| *k != key) {
+    if cache
+        .entity_meshes
+        .get(&eid)
+        .is_none_or(|cached| cached.key != key)
+    {
         let mut mesh = build_entity_rig_mesh_with_pose(spec, pose);
         mesh.affine(orientation, [0.0; 3], [0.0; 3]);
-        cache.entity_meshes.insert(eid, (key, mesh));
+        // `HumanoidArmorLayer` re-renders exactly the shell quads under
+        // `ARMOR_ENTITY_GLINT`; keep them beside the rig so the additive lane
+        // never re-filters per frame and never paints the mob's skin.
+        let armor_shells = if pose.armor_visible {
+            armor_shell_mesh(&mesh)
+        } else {
+            ExtrudedMesh::new()
+        };
+        cache.entity_meshes.insert(
+            eid,
+            CachedEntityMesh {
+                key,
+                mesh,
+                armor_shells,
+            },
+        );
     }
     let tint = live_entity_tint_interpolated(spec, sample.hurt_ticks);
     let origin = [
@@ -15345,6 +15408,46 @@ fn stage_live_entity(
             }
         }
         None => entity_refs.push((eid, origin, tint, light)),
+    }
+}
+
+/// Turn one staged entity's additive facts into overlay draws.
+///
+/// The two vanilla owners are `HumanoidArmorLayer`'s foil pass
+/// (`RenderType.armorEntityGlint` over [`ARMOR_SHELL_TINT_INDEX`] quads only)
+/// and `EyesLayer` (`RenderType.eyes` over the whole rig). Both paint facts the
+/// appearance atlas resolved; this function never synthesises an overlay from
+/// an entity's identity, so a bare mob stages nothing.
+fn stage_additive_overlays<'a>(
+    layers: &crate::entity_appearance::EntityVisualLayers,
+    cached: &'a CachedEntityMesh,
+    origin: [f32; 3],
+    glint_enabled: bool,
+    out: &mut Vec<crate::entity_overlay_pass::EntityAdditiveOverlay<'a>>,
+) {
+    use crate::entity_overlay_pass::{
+        armor_glint_requested, emissive_overlays, EntityAdditiveOverlay, EntityOverlayLane,
+    };
+    if glint_enabled && armor_glint_requested(layers) && !cached.armor_shells.quads.is_empty() {
+        out.push(EntityAdditiveOverlay {
+            mesh: &cached.armor_shells,
+            origin,
+            // `TextureMat` transforms the model UV, so the glint sheet is
+            // bound standalone and no atlas window applies.
+            uv: None,
+            // `rendertype_armor_entity_glint.fsh` never reads `vertexColor`.
+            tint: [1.0; 3],
+            lane: EntityOverlayLane::ArmorGlint,
+        });
+    }
+    for overlay in emissive_overlays(layers) {
+        out.push(EntityAdditiveOverlay {
+            mesh: &cached.mesh,
+            origin,
+            uv: Some(overlay.uv),
+            tint: overlay.tint,
+            lane: EntityOverlayLane::Emissive,
+        });
     }
 }
 
@@ -18658,12 +18761,172 @@ mod tests {
         assert!(query.equipment.legs.is_none());
     }
 
-    pub(super) fn window_test_add_entity(
-        live: &mut LiveSession,
-        eid: i32,
-        entity_type: i32,
-        pos: [f64; 3],
-    ) {
+    /// The additive lane's staging seam: a foiled, armored rig reaches
+    /// `armorEntityGlint` as one shell draw, a bare mob stages nothing, and an
+    /// emissive `EyesLayer` fact lands on the emissive lane instead of the lit
+    /// stream.
+    ///
+    /// The facts themselves arrive from the appearance atlas (see
+    /// `entity_appearance_tests`); this pins that the staging seam consumes
+    /// them — and, red-on-old, that an emissive layer is no longer pushed into
+    /// the lit entity mesh list where it was light-mapped and alpha-blended.
+    #[test]
+    fn staged_additive_overlays_follow_the_appearance_facts() {
+        use crate::entity_appearance::{EntityOverlayLayer, EntityVisualLayers};
+        use crate::entity_overlay_pass::EntityOverlayLane;
+
+        let zombie = classify_entity_rig_or_fallback(124, None);
+        let spider = classify_entity_rig_or_fallback(98, None);
+        let armor_uv = [0.10, 0.10, 0.20, 0.20];
+        let eyes_uv = [0.60, 0.60, 0.70, 0.70];
+
+        let stage = |spec: EntityRigSpec, layers: &EntityVisualLayers, glint_enabled: bool| {
+            let pose = EntityRigPose {
+                armor_visible: crate::entity_overlay_pass::lit_overlays(layers).any(|layer| {
+                    matches!(
+                        layer.kind,
+                        EntityOverlayKind::ArmorLayer1 | EntityOverlayKind::ArmorLayer2
+                    )
+                }),
+                ..EntityRigPose::default()
+            };
+            let mut mesh = build_entity_rig_mesh_with_pose(spec, pose);
+            mesh.affine(entity_rig_orientation(0.0), [0.0; 3], [0.0; 3]);
+            let armor_shells = if pose.armor_visible {
+                armor_shell_mesh(&mesh)
+            } else {
+                ExtrudedMesh::new()
+            };
+            let rig_quads = mesh.quads.len();
+            let cached = CachedEntityMesh {
+                key: 0,
+                mesh,
+                armor_shells,
+            };
+            let mut out = Vec::new();
+            stage_additive_overlays(layers, &cached, [0.0, 64.0, 0.0], glint_enabled, &mut out);
+            // Snapshot the staged set: the overlays borrow `cached`, which this
+            // closure owns, so only their data may escape.
+            let staged: Vec<StagedOverlayFacts> = out
+                .iter()
+                .map(|overlay| StagedOverlayFacts {
+                    lane: overlay.lane,
+                    uv: overlay.uv,
+                    tint: overlay.tint,
+                    quads: overlay.mesh.quads.len(),
+                    origin: overlay.origin,
+                })
+                .collect();
+            (staged, rig_quads)
+        };
+
+        // A foiled chestplate: the armor layer rides the lit stream and the
+        // foil asks for one glint draw over the shells.
+        let foiled = EntityVisualLayers {
+            base_uv: Some([0.0, 0.0, 0.5, 0.5]),
+            overlays: vec![EntityOverlayLayer {
+                uv: armor_uv,
+                tint: [0.25, 0.5, 0.75],
+                emissive: false,
+                inflated: 0.018,
+                kind: EntityOverlayKind::ArmorLayer1,
+            }],
+            slim_arms: false,
+            armor_glint: true,
+        };
+        let (staged, rig_quads) = stage(zombie, &foiled, true);
+        let glint: Vec<&StagedOverlayFacts> = staged
+            .iter()
+            .filter(|overlay| overlay.lane == EntityOverlayLane::ArmorGlint)
+            .collect();
+        assert_eq!(glint.len(), 1, "one entity, one armor-glint draw");
+        assert_eq!(glint[0].uv, None, "the glint sheet is bound standalone");
+        assert_eq!(
+            glint[0].tint, [1.0; 3],
+            "the glint stage never reads a tint"
+        );
+        assert_eq!(glint[0].origin, [0.0, 64.0, 0.0]);
+        assert!(glint[0].quads > 0);
+        assert!(
+            rig_quads > glint[0].quads,
+            "the glint paints the armor shells, not the mob's skin"
+        );
+        assert_eq!(
+            crate::entity_overlay_pass::lit_overlays(&foiled).count(),
+            1,
+            "the armor layer itself stays on the lit stream"
+        );
+
+        // The same facts with the glint opt-out stage no foil draw.
+        let (disabled, _) = stage(zombie, &foiled, false);
+        assert!(
+            disabled
+                .iter()
+                .all(|overlay| overlay.lane != EntityOverlayLane::ArmorGlint),
+            "the enchantment_glint opt-out removes the foil draw"
+        );
+
+        // An armored but unfoiled piece asks for no glint at all.
+        let unfoiled = EntityVisualLayers {
+            armor_glint: false,
+            ..foiled.clone()
+        };
+        let (plain, _) = stage(zombie, &unfoiled, true);
+        assert!(
+            plain
+                .iter()
+                .all(|overlay| overlay.lane != EntityOverlayLane::ArmorGlint),
+            "no foil, no glint"
+        );
+
+        // A bare mob stages nothing: no facts, no overlay geometry.
+        let bare = EntityVisualLayers {
+            armor_glint: false,
+            ..EntityVisualLayers::default()
+        };
+        let (nothing, _) = stage(zombie, &bare, true);
+        assert!(nothing.is_empty(), "an unarmored entity paints no overlay");
+
+        // Spider eyes: one emissive draw carrying the layer's own atlas window
+        // and tint, and nothing on the lit stream.
+        let eyes = EntityVisualLayers {
+            base_uv: Some([0.0, 0.0, 0.5, 0.5]),
+            overlays: vec![EntityOverlayLayer {
+                uv: eyes_uv,
+                tint: [1.0, 1.0, 1.0],
+                emissive: true,
+                inflated: 0.0,
+                kind: EntityOverlayKind::EmissiveEyes,
+            }],
+            slim_arms: false,
+            armor_glint: false,
+        };
+        let (staged_eyes, _) = stage(spider, &eyes, true);
+        let emissive: Vec<&StagedOverlayFacts> = staged_eyes
+            .iter()
+            .filter(|overlay| overlay.lane == EntityOverlayLane::Emissive)
+            .collect();
+        assert_eq!(emissive.len(), 1, "one eyes layer, one additive draw");
+        assert_eq!(emissive[0].uv, Some(eyes_uv));
+        assert_eq!(emissive[0].tint, [1.0; 3]);
+        assert_eq!(
+            crate::entity_overlay_pass::lit_overlays(&eyes).count(),
+            0,
+            "the eye layer must not also ride the lit stream"
+        );
+    }
+
+    /// Owned snapshot of one staged additive overlay, so a test can assert on
+    /// what the production seam produced without borrowing the cache.
+    struct StagedOverlayFacts {
+        lane: crate::entity_overlay_pass::EntityOverlayLane,
+        uv: Option<[f32; 4]>,
+        tint: [f32; 3],
+        quads: usize,
+        origin: [f32; 3],
+    }
+
+    fn window_test_add_entity(live: &mut LiveSession, eid: i32, entity_type: i32, pos: [f64; 3]) {
         use megu_client::protocol::{ClientPlayEvent, PlayEvent};
         live.apply_event(ClientPlayEvent::Play(PlayEvent::AddEntity {
             eid,
@@ -18906,7 +19169,7 @@ mod tests {
                 tracked,
                 0.05,
             );
-            let (_, staged) = &cache.entity_meshes[&61];
+            let staged = &cache.entity_meshes[&61].mesh;
             let orientation = entity_rig_orientation(yaw_deg);
             let transform = |p: [f32; 3]| -> [f32; 3] {
                 [

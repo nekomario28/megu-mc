@@ -10,6 +10,7 @@ use megu_client_gpu::renderer::{
     region_opaque_wgsl, sky_wgsl_f16, terrain_wgsl, terrain_wgsl_f16, GAMEPLAY_OVERLAY_WGSL,
 };
 use megu_client_gpu::crack_overlay_pass::CRACK_OVERLAY_WGSL;
+use megu_client_gpu::entity_overlay_pass::ENTITY_OVERLAY_WGSL;
 use megu_client_gpu::panorama_pass::TITLE_PANORAMA_WGSL;
 use megu_client_gpu::subworld_render::{
     lit_wgsl, lit_wgsl_f16, COMPOSITE_LIT_WGSL, COMPOSITE_TERRAIN_WGSL,
@@ -99,12 +100,31 @@ fn renderer_visual_pass_shaders_compile_with_real_naga() {
             "fs_main",
         ),
         ("textured gameplay overlay", TEXTURED_OVERLAY_WGSL, "vs_main", "fs_main"),
+        (
+            "additive entity overlay (vanilla armorEntityGlint)",
+            ENTITY_OVERLAY_WGSL,
+            "vs_main",
+            "glint_fs",
+        ),
     ] {
         let module = compile_and_validate(name, source);
         assert!(has_entry_point(&module, ShaderStage::Vertex, vertex), "{name}");
         assert!(
             has_entry_point(&module, ShaderStage::Fragment, fragment),
             "{name}"
+        );
+    }
+}
+
+/// The additive entity overlay module carries both vanilla fragment stages; a
+/// rename in either would otherwise only surface on a machine with an adapter.
+#[test]
+fn the_additive_entity_overlay_module_keeps_both_vanilla_fragment_stages() {
+    let module = compile_and_validate("additive entity overlay", ENTITY_OVERLAY_WGSL);
+    for entry in ["glint_fs", "emissive_fs"] {
+        assert!(
+            has_entry_point(&module, ShaderStage::Fragment, entry),
+            "the lane lost {entry}"
         );
     }
 }

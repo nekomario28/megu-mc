@@ -738,6 +738,16 @@ impl CemBox {
 /// item, projectile accents) carry a distinct palette slot.
 const RIG_TINT_DEFAULT: i32 = i32::MIN;
 
+/// Palette slot the rig stamps on worn-armor shell quads.
+///
+/// Vanilla `HumanoidArmorLayer` re-renders the armoured model parts once per
+/// worn layer and once more under `RenderType.armorEntityGlint`, so the
+/// additive glint lane needs exactly the shell quads and never the mob's
+/// skin. A value without the packed-RGB flag resolves to the entity tint, so
+/// the marker is not a colour: it is the structural name of the quads
+/// `ARMOR_ENTITY_GLINT` may paint.
+pub const ARMOR_SHELL_TINT_INDEX: i32 = 20;
+
 /// `PrimedTnt.defineSynchedData`'s default fuse: `80` ticks, i.e. four
 /// seconds at 20 Hz. Read by the rig when tracked data has not arrived yet
 /// and by the client tick as its decrement origin.
@@ -1647,7 +1657,13 @@ fn emit_box(mesh: &mut ExtrudedMesh, spec: EntityRigSpec, pose: EntityRigPose, s
     if half.iter().any(|v| !v.is_finite() || *v <= 0.0) {
         return;
     }
-    let tint_index = if pose.base.hurt_flash {
+    let tint_index = if shape.tint == ARMOR_SHELL_TINT_INDEX {
+        // The armor-shell marker survives the hurt flash: it names the quads
+        // the additive glint lane paints and already resolves to the default
+        // entity tint, so overriding it would erase the shells' identity
+        // without changing a single pixel of the hurt colour.
+        ARMOR_SHELL_TINT_INDEX
+    } else if pose.base.hurt_flash {
         1
     } else if shape.tint != RIG_TINT_DEFAULT {
         shape.tint
@@ -2455,9 +2471,9 @@ fn add_humanoid_attachments(mesh: &mut ExtrudedMesh, spec: EntityRigSpec, pose: 
     }
     if pose.armor_visible {
         add_tinted(mesh, spec, pose, Torso, [0.0, h * 0.57, 0.0], [w * 0.70, h * 0.38, w * 0.43],
-            [0.0, h * 0.75, 0.0], [0.0; 3], w * 0.018, 20);
+            [0.0, h * 0.75, 0.0], [0.0; 3], w * 0.018, ARMOR_SHELL_TINT_INDEX);
         add_tinted(mesh, spec, pose, Head, [0.0, h * 0.875, 0.0], [w * 0.58, h * 0.21, w * 0.58],
-            [0.0, h * 0.75, 0.0], [0.0; 3], w * 0.018, 20);
+            [0.0, h * 0.75, 0.0], [0.0; 3], w * 0.018, ARMOR_SHELL_TINT_INDEX);
     }
 }
 
@@ -3156,7 +3172,7 @@ fn add_quadruped_extras(
     }
     if pose.armor_visible {
         add_tinted(mesh, spec, pose, Shell, [0.0, body_y + body_h * 0.03, 0.0],
-            [body_w, body_h, body_len], torso_pivot, [0.0; 3], w * 0.025, 20);
+            [body_w, body_h, body_len], torso_pivot, [0.0; 3], w * 0.025, ARMOR_SHELL_TINT_INDEX);
     }
 }
 
@@ -4275,6 +4291,25 @@ pub fn build_entity_rig_mesh(spec: EntityRigSpec, pose: EntityPose) -> ExtrudedM
 /// and behaves exactly as if `EntityRigPose::from(pose)` were passed here.
 pub fn build_entity_rig_mesh_with_pose(spec: EntityRigSpec, pose: EntityRigPose) -> ExtrudedMesh {
     build_entity_rig_mesh_inner(spec, pose, None)
+}
+
+/// The worn-armor shell quads of a finished rig, in the same rig space.
+///
+/// Vanilla `HumanoidArmorLayer` re-renders the armoured model parts for every
+/// worn layer and again under `RenderType.armorEntityGlint`, so the additive
+/// glint lane paints these quads and nothing else — a whole-rig glint would
+/// shimmer the mob's skin. The selection is [`ARMOR_SHELL_TINT_INDEX`], which
+/// the rig stamps on exactly the shells `pose.armor_visible` emits; an entity
+/// with no shells yields an empty mesh, never a fallback to the body.
+pub fn armor_shell_mesh(mesh: &ExtrudedMesh) -> ExtrudedMesh {
+    ExtrudedMesh {
+        quads: mesh
+            .quads
+            .iter()
+            .filter(|quad| quad.tint_index == ARMOR_SHELL_TINT_INDEX)
+            .copied()
+            .collect(),
+    }
 }
 
 /// [`build_entity_rig_mesh`] plus an optional held mouth item for the fox
