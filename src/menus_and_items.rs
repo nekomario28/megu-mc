@@ -4406,8 +4406,9 @@ fn drop_tick() {
     __t = __prof.then(std::time::Instant::now);
     // xp orbs float to nearby players and grant xp
     {
-        // A farm's orb burst collapses before the pickup scan — same-tick
-        // merging instead of one entity per kill all the way to XP_CAP.
+        // `ExperienceOrb.award` joins same-group orbs at spawn and the entity
+        // scan runs in `tick_environment_xp_orbs`; the pickup scan only spends
+        // units, so there is no pending merge left to sweep here.
         xp_merge_pending();
         let cls: Vec<Arc<Client>> = client_snapshot();
         // `Player#tick` burns one `takeXpDelay` before `Player#aiStep` runs the
@@ -11314,6 +11315,7 @@ fn creative_slot_acceptable(st: &Stack) -> bool {
 
 /// The creative wire count can exceed the resolved item's stack limit. Apply
 /// the same component-aware maximum as every other inventory entry point.
+#[cfg(test)]
 fn creative_slot_clamp(st: &mut Stack) {
     if st.1 > 0 {
         st.1 = st.1.min(item_stack_max(st.0, &st.2).clamp(1, 99) as u8);
@@ -17679,6 +17681,8 @@ mod p6c_hopper_parity_tests {
         drops: Vec<Drop>,
         forced: HashSet<(i32, i32)>,
         backoff: HashMap<DimBlockPos, (u64, u32)>,
+        marks: HashMap<(DimId, BlockPos), HopperMark>,
+        sleep: HashMap<(i32, i32, i32), HopperSleep>,
         tick: u64,
         index: u64,
         hot: HashSet<(i32, i32)>,
@@ -17692,6 +17696,8 @@ mod p6c_hopper_parity_tests {
             drops: std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner())),
             forced: std::mem::take(&mut *forceloaded().lock().unwrap_or_else(|e| e.into_inner())),
             backoff: std::mem::take(&mut *backoff().lock().unwrap_or_else(|e| e.into_inner())),
+            marks: std::mem::take(&mut *hopper_marks().lock().unwrap_or_else(|e| e.into_inner())),
+            sleep: std::mem::take(&mut *hopper_sleep().lock().unwrap_or_else(|e| e.into_inner())),
             tick: TICK.swap(1, Ordering::Relaxed),
             index: TICK_IDX.swap(0, Ordering::Relaxed),
             hot: test_region().0,
@@ -17710,6 +17716,8 @@ mod p6c_hopper_parity_tests {
         *drops().lock().unwrap_or_else(|e| e.into_inner()) = saved.drops;
         *forceloaded().lock().unwrap_or_else(|e| e.into_inner()) = saved.forced;
         *backoff().lock().unwrap_or_else(|e| e.into_inner()) = saved.backoff;
+        *hopper_marks().lock().unwrap_or_else(|e| e.into_inner()) = saved.marks;
+        *hopper_sleep().lock().unwrap_or_else(|e| e.into_inner()) = saved.sleep;
         TICK.store(saved.tick, Ordering::Relaxed);
         TICK_IDX.store(saved.index, Ordering::Relaxed);
         set_test_region(saved.hot, saved.warm);
@@ -18902,6 +18910,7 @@ mod bot_hopper_tests {
         drops: Vec<Drop>,
         forced: HashSet<(i32, i32)>,
         backoff: HashMap<DimBlockPos, (u64, u32)>,
+        marks: HashMap<(DimId, BlockPos), HopperMark>,
         sleep: HashMap<(i32, i32, i32), HopperSleep>,
         cells: DropCells,
         tick: u64,
@@ -18920,6 +18929,7 @@ mod bot_hopper_tests {
             drops: std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner())),
             forced: std::mem::take(&mut *forceloaded().lock().unwrap_or_else(|e| e.into_inner())),
             backoff: std::mem::take(&mut *backoff().lock().unwrap_or_else(|e| e.into_inner())),
+            marks: std::mem::take(&mut *hopper_marks().lock().unwrap_or_else(|e| e.into_inner())),
             sleep: std::mem::take(&mut *hopper_sleep().lock().unwrap_or_else(|e| e.into_inner())),
             cells: std::mem::replace(
                 &mut *drop_cells().lock().unwrap_or_else(|e| e.into_inner()),
@@ -18955,6 +18965,7 @@ mod bot_hopper_tests {
         *drops().lock().unwrap_or_else(|e| e.into_inner()) = saved.drops;
         *forceloaded().lock().unwrap_or_else(|e| e.into_inner()) = saved.forced;
         *backoff().lock().unwrap_or_else(|e| e.into_inner()) = saved.backoff;
+        *hopper_marks().lock().unwrap_or_else(|e| e.into_inner()) = saved.marks;
         *hopper_sleep().lock().unwrap_or_else(|e| e.into_inner()) = saved.sleep;
         *drop_cells().lock().unwrap_or_else(|e| e.into_inner()) = saved.cells;
         TICK.store(saved.tick, Ordering::Relaxed);
@@ -19007,6 +19018,18 @@ mod bot_hopper_tests {
         }
     }
 
+    /// One measured hopper activation. A successful transfer owes vanilla's
+    /// eight-tick cooldown, so each pass is spaced one cooldown apart — the
+    /// active hopper is due to move again on every activation while the idle
+    /// fingerprints stay untouched.
+    fn hopper_activation_tick() {
+        TICK_IDX.fetch_add(
+            server_ticks(HOPPER_TRANSFER_COOLDOWN as u64),
+            Ordering::Relaxed,
+        );
+        hopper_tick();
+    }
+
     fn counters() -> (u64, u64) {
         (
             HOPPER_SCAN_RUNS.load(Ordering::Relaxed),
@@ -19056,16 +19079,16 @@ mod bot_hopper_tests {
         // its fingerprint, the next visits skip.
         for _ in 0..3 {
             make_all_due(&placed);
-            hopper_tick();
+            hopper_activation_tick();
         }
         let (runs0, skips0) = counters();
         assert!(skips0 > 0, "idle hoppers must skip scans once settled");
 
-        // Five more ticks: skips accumulate at the idle rate, scans stay flat
-        // (only the active hopper plus any still-settling entries).
+        // Five more activations: skips accumulate at the idle rate, scans stay
+        // flat (only the active hopper plus any still-settling entries).
         for _ in 0..5 {
             make_all_due(&placed);
-            hopper_tick();
+            hopper_activation_tick();
         }
         let (runs1, skips1) = counters();
         assert_eq!(runs1 - runs0, 5, "only the active hopper may scan per tick");
@@ -19079,7 +19102,7 @@ mod bot_hopper_tests {
         put((victim.0, victim.1 + 1, victim.2), 0, (item, 1, Vec::new()));
         let (runs_w, skips_w) = counters();
         make_all_due(&placed);
-        hopper_tick();
+        hopper_activation_tick();
         let (runs_a, skips_a) = counters();
         assert_eq!(runs_a - runs_w, 2, "victim + active hopper scan; the rest skip");
         assert_eq!(skips_a - skips_w, n_idle as u64 - 1);
@@ -19089,10 +19112,10 @@ mod bot_hopper_tests {
             "the woken hopper must pull the chest item on the same tick"
         );
 
-        // One settle tick so the first victim re-idles before the drop wake:
-        // it scanned last activation, so it is owed exactly one more scan.
+        // One settle activation so the first victim re-idles before the drop
+        // wake: it scanned last activation, so it is owed exactly one more scan.
         make_all_due(&placed);
-        hopper_tick();
+        hopper_activation_tick();
 
         // Wake on a drop above, same tick: a second idle hopper sucks the item
         // entity out of its suction cell during the very next activation.
@@ -22967,9 +22990,9 @@ mod v1211_comp_tests {
     }
 }
 
-/// MEGA-SCALE §3.2 fixture: a 2,000-orb spawn burst collapses through the
-/// pending merge before the pickup scan, conserving every XP point, and the
-/// whole batch collects in one pass.
+/// MEGA-SCALE §3.2 fixture: a 2,000-award spawn burst stays bounded by the
+/// vanilla id-group merge while conserving every XP point, and the batch
+/// collects one unit per `takeXpDelay` window.
 #[cfg(test)]
 mod mega_scale_xp_tests {
     use super::*;
@@ -22983,6 +23006,7 @@ mod mega_scale_xp_tests {
         drops: Vec<Drop>,
         drop_pending: HashSet<i32>,
         xps: Vec<Xp>,
+        xp_model: HashMap<i32, xp_orbs::XpOrb>,
         xp_pending: HashSet<i32>,
         take_delays: HashMap<i32, xp_orbs::PickupCooldown>,
         sessions: HashMap<i32, PlayerMechanismSession>,
@@ -22998,6 +23022,9 @@ mod mega_scale_xp_tests {
                     &mut *drop_pending().lock().unwrap_or_else(|e| e.into_inner()),
                 ),
                 xps: std::mem::take(&mut *xps().lock().unwrap_or_else(|e| e.into_inner())),
+                xp_model: std::mem::take(
+                    &mut *xp_orb_model().lock().unwrap_or_else(|e| e.into_inner()),
+                ),
                 xp_pending: std::mem::take(
                     &mut *xp_pending().lock().unwrap_or_else(|e| e.into_inner()),
                 ),
@@ -23021,6 +23048,8 @@ mod mega_scale_xp_tests {
             *drop_pending().lock().unwrap_or_else(|e| e.into_inner()) =
                 std::mem::take(&mut self.drop_pending);
             *xps().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.xps);
+            *xp_orb_model().lock().unwrap_or_else(|e| e.into_inner()) =
+                std::mem::take(&mut self.xp_model);
             *xp_pending().lock().unwrap_or_else(|e| e.into_inner()) =
                 std::mem::take(&mut self.xp_pending);
             *take_xp_delays().lock().unwrap_or_else(|e| e.into_inner()) =
@@ -23032,21 +23061,21 @@ mod mega_scale_xp_tests {
         }
     }
 
-    /// 2,000 orbs spawned in one burst merge into the handful the wire cap
-    /// allows — over-valued survivors spill bounded remainder orbs — and a
-    /// nearby player then collects the entire conserved total, one orb per
-    /// `takeXpDelay` window, never losing a point on the way.
+    /// 2,000 one-point awards in one burst join through `ExperienceOrb.award`'s
+    /// id-group merge and cannot cross `ORB_GROUPS_PER_AREA`, so the pool stays
+    /// bounded by the vanilla group count; a nearby player then collects the
+    /// entire conserved total, one unit per `takeXpDelay` window.
     #[test]
     fn mega_scale_xp_2000_orbs_merge_and_collect_conserving_exact_xp() {
         let _guard = world_guard();
         let _w = MegaXpWorld::take();
         const N: usize = 2000;
-        const VAL: i64 = 100;
+        const VAL: i64 = 1;
         let total_expected: u64 = N as u64 * VAL as u64;
         let at = (10.0, 80.0, 10.0);
         for i in 0..N {
-            // A tight farm cluster: every orb inside merge radius of every
-            // other, all well inside the 1.6-block pickup reach.
+            // A tight farm cluster: every award lands inside the one-block
+            // merge query and the 1.6-block pickup reach.
             xp_spawn(
                 at.0 + (i % 4) as f64 * 0.1,
                 at.1,
@@ -23060,8 +23089,8 @@ mod mega_scale_xp_tests {
             let total: u64 = xs.iter().map(|x| u64::from(x.val as u16)).sum();
             assert_eq!(total, total_expected, "merging must conserve every XP point");
             assert!(
-                xs.len() <= 16,
-                "2,000 clustered orbs must collapse to a bounded few, got {}",
+                xs.len() <= xp_orbs::ORB_GROUPS_PER_AREA as usize,
+                "2,000 clustered awards cannot leave more than one orb per id group, got {}",
                 xs.len()
             );
             assert!(
@@ -23095,13 +23124,13 @@ mod mega_scale_xp_tests {
             .push(client.clone());
         // A take spends one unit of one orb and arms a two-tick delay, so the
         // batch drains at one unit per window instead of in a single pass: the
-        // 200,000 points here are 86 ladder units, which is 172 ticks. The bound
-        // is slack on that count and the loop also proves the pool drains rather
-        // than stalling on a take that never lands.
+        // 2,000 one-point units here take about 4,000 ticks. The bound is slack
+        // on that count and the loop also proves the pool drains rather than
+        // stalling on a take that never lands.
         let mut ticks = 0;
         while !xps().lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
             assert!(
-                ticks < 512,
+                ticks < 4200,
                 "every orb inside pickup reach must be collected, {} left",
                 xps().lock().unwrap_or_else(|e| e.into_inner()).len()
             );
@@ -27124,9 +27153,10 @@ mod stage12_lane2_wiring_tests {
         assert_eq!(hopper_container_slots(dim, (hx + 3, PY, 0)), Some(27));
         assert!(hopper_push_dim(dim, hx, PY, 0, (hx + 3, PY, 0)));
         assert_eq!(container_at(dim, (hx, PY, 0)), vec![(0, dirt, 1)]);
-        // The pushed dirt merges onto the existing partial dirt stack at
-        // slot 5 (vanilla `addItem` merge-first), not a new slot.
-        assert_eq!(container_at(dim, (hx + 3, PY, 0)), vec![(5, dirt, 2)]);
+        // Vanilla `addItem` scans slots in order and takes the first empty or
+        // mergeable-with-room slot: slot 0 is empty, so the pushed dirt lands
+        // there instead of merging onto the later partial stack.
+        assert_eq!(container_at(dim, (hx + 3, PY, 0)), vec![(0, dirt, 1), (5, dirt, 1)]);
         restore(saved);
     }
 }
@@ -27281,16 +27311,19 @@ mod a3_click_type_parity_tests {
 
     #[test]
     fn click_type_button_guards_follow_do_click() {
-        for click in [
-            ClickType::Pickup,
-            ClickType::QuickMove,
-            ClickType::Throw,
-            ClickType::PickupAll,
-        ] {
+        for click in [ClickType::Pickup, ClickType::QuickMove] {
             assert!(click.button_allowed(0), "{click:?}");
             assert!(click.button_allowed(1), "{click:?}");
             assert!(!click.button_allowed(2), "{click:?}");
             assert!(!click.button_allowed(40), "{click:?}");
+        }
+        // `doClick`'s THROW and PICKUP_ALL arms only branch on `button == 0`;
+        // every other button still reaches the arm, so there is no guard to pin.
+        for click in [ClickType::Throw, ClickType::PickupAll] {
+            assert!(click.button_allowed(0), "{click:?}");
+            assert!(click.button_allowed(1), "{click:?}");
+            assert!(click.button_allowed(2), "{click:?}");
+            assert!(click.button_allowed(40), "{click:?}");
         }
         assert!(ClickType::Swap.button_allowed(0));
         assert!(ClickType::Swap.button_allowed(8));

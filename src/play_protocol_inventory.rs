@@ -74,20 +74,27 @@ fn play_c2s_place_recipe(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacket
 
 /// `ServerGamePacketListenerImpl.r`: the creative negative-slot drop budget —
 /// a 200-tick credit that each drop charges 20 against and that decays 1 per
-/// tick, so a burst of ten drops is followed by roughly one per tick.
-static CREATIVE_DROP_STATE: std::sync::OnceLock<Mutex<(i32, u64)>> = std::sync::OnceLock::new();
-fn creative_drop_throttle_allows() -> bool {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    let mut st = CREATIVE_DROP_STATE
-        .get_or_init(|| Mutex::new((0, now)))
+/// tick, so a burst of ten drops is followed by roughly one per twenty ticks.
+/// Vanilla keeps the counter on the listener, so the map is keyed by entity id and the
+/// decay clock is the monotonic server tick index, never wall time.
+static CREATIVE_DROP_STATE: std::sync::OnceLock<Mutex<HashMap<i32, (i32, u64)>>> =
+    std::sync::OnceLock::new();
+const CREATIVE_DROP_PLAYERS: usize = 256;
+/// A stored budget cannot outlive its decay: the largest charge is below 256
+/// ticks, so an entry unseen for longer is already back at zero credit used.
+const CREATIVE_DROP_IDLE_TICKS: u64 = 256;
+fn creative_drop_throttle_allows(eid: i32) -> bool {
+    let now = TICK_IDX.load(Ordering::Relaxed);
+    let mut states = CREATIVE_DROP_STATE
+        .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let elapsed_ticks = now.saturating_sub(st.1) / 50;
-    st.0 =
-        st.0.saturating_sub(elapsed_ticks.min(i32::MAX as u64) as i32);
+    if states.len() > CREATIVE_DROP_PLAYERS {
+        states.retain(|_, (_, last)| now.saturating_sub(*last) <= CREATIVE_DROP_IDLE_TICKS);
+    }
+    let st = states.entry(eid).or_insert((0, now));
+    let elapsed = now.saturating_sub(st.1).min(i32::MAX as u64) as i32;
+    st.0 = st.0.saturating_sub(elapsed);
     st.1 = now;
     if st.0 < 200 {
         st.0 += 20;
@@ -122,7 +129,7 @@ fn play_c2s_set_creative_slot(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayP
             return PlayPacketControl::Skip;
         }
         if negative {
-            if st.1 > 0 && creative_drop_throttle_allows() {
+            if st.1 > 0 && creative_drop_throttle_allows(me.eid) {
                 let (px, py, pz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
                 drop_live_stack((px, py + 1.3, pz), st);
             }
