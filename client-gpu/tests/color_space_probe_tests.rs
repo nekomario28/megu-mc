@@ -5,6 +5,7 @@
 //! adapter, exactly like `planar_quad_pulling_tests`.
 
 use wgpu::util::DeviceExt;
+use megu_client_gpu::renderer::skip_without_gpu;
 
 const LINEAR_MID: f64 = 0.5;
 
@@ -100,7 +101,7 @@ fn target_texture(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::T
 #[test]
 fn srgb_clear_values_are_linear_and_converted_on_store() {
     let Some((device, _queue)) = request_device() else {
-        eprintln!("SKIP: no Vulkan adapter");
+        skip_without_gpu("no Vulkan adapter");
         return;
     };
     let srgb = target_texture(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
@@ -151,7 +152,7 @@ fn srgb_clear_values_are_linear_and_converted_on_store() {
 #[test]
 fn an_unorm_lightmap_byte_reaches_the_screen_through_one_encode() {
     let Some((device, queue)) = request_device() else {
-        eprintln!("SKIP: no Vulkan adapter");
+        skip_without_gpu("no Vulkan adapter");
         return;
     };
     const SHADER: &str = r#"

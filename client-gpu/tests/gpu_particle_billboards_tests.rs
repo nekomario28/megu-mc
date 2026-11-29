@@ -5,7 +5,8 @@
 
 use megu_client_gpu::atmosphere::{AtmosphereParams, BiomeAtmosphereBlender, ChunkFadeTracker};
 use megu_client_gpu::renderer::{
-    probe_adapters, request_gpu_device, ComposedFrame, GpuRenderer, OFFSCREEN_FORMAT,
+    probe_adapters, request_gpu_device, skip_without_gpu, ComposedFrame, GpuRenderer,
+    OFFSCREEN_FORMAT,
 };
 use megu_client_gpu::subworld_render::{
     pack_particle_billboard, ParticleBillboardPack, ParticleInstance, SubWorldRenderBank,
@@ -180,7 +181,7 @@ fn billboard_axes_and_half_size_match_quad_expansion() {
 
 fn try_gpu_renderer() -> Option<GpuRenderer> {
     if probe_adapters(RenderBackendPreference::Auto).is_empty() {
-        eprintln!("SKIP billboard GPU test: probe_adapters found 0 adapters");
+        skip_without_gpu("billboard GPU test: probe_adapters found 0 adapters");
         return None;
     }
     let ctx = request_gpu_device(RenderBackendPreference::Auto, None, None)

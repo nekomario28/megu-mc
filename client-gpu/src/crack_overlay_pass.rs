@@ -1050,7 +1050,7 @@ mod tests {
     fn crack_strip_uses_srgb_sampling() {
         let backend = RenderBackendPreference::Auto;
         if probe_adapters(backend).is_empty() {
-            eprintln!("SKIP crack strip format test: no wgpu adapter available");
+            crate::renderer::skip_without_gpu("crack strip format test: no wgpu adapter available");
             return;
         }
         let ctx = request_gpu_device(backend, None, None).expect("request crack test device");

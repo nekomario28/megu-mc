@@ -19,9 +19,9 @@ use megu_client_gpu::gpu_hiz::IndirectArgs;
 use megu_client_gpu::live_session::hw_adaptive_engine::DomainKind;
 use megu_client_gpu::live_session::LiveSession;
 use megu_client_gpu::renderer::{
-    aabb_in_frustum_pvertex, frustum_planes_from_view_proj, morton3d,
-    opaque_section_sort_key, probe_adapters, request_gpu_device,
-    section_morton_key, GpuDevice, GpuRenderer, OFFSCREEN_FORMAT,
+    aabb_in_frustum_pvertex, frustum_planes_from_view_proj, morton3d, opaque_section_sort_key,
+    probe_adapters, request_gpu_device, section_morton_key, skip_without_gpu, GpuDevice,
+    GpuRenderer, OFFSCREEN_FORMAT,
 };
 use megu_client_gpu::window::GpuApp;
 use megu_client_gpu::{Camera, GpuCliConfig};
@@ -129,7 +129,7 @@ fn session_with_dirty_stone_chunks(chunks: &[(i32, i32)]) -> LiveSession {
 /// same graceful skip the other GPU tests use).
 fn try_gpu() -> Option<GpuDevice> {
     if probe_adapters(RenderBackendPreference::Auto).is_empty() {
-        eprintln!("SKIP gpu-indirect test: probe_adapters found 0 adapters");
+        skip_without_gpu("gpu-indirect test: probe_adapters found 0 adapters");
         return None;
     }
     Some(
@@ -185,7 +185,7 @@ fn gpu_indirect_draw_matches_direct_render_pixels_and_builds_hiz_pyramid() {
     );
     let mut indirect = GpuRenderer::new(ctx, OFFSCREEN_FORMAT);
     if !indirect.indirect_execution_supported() {
-        eprintln!("SKIP: adapter lacks DownlevelFlags::INDIRECT_EXECUTION");
+        skip_without_gpu("adapter lacks DownlevelFlags::INDIRECT_EXECUTION");
         return;
     }
     indirect.set_gpu_indirect_enabled(true);

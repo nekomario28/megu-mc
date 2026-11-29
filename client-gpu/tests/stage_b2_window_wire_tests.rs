@@ -7,7 +7,7 @@ use megu_client::protocol::{
 use megu_client::world::{BlockTable, WorldState};
 use megu_client_gpu::live_session::LiveSession;
 use megu_client_gpu::renderer::{
-    probe_adapters, request_gpu_device, GpuRenderer, OFFSCREEN_FORMAT,
+    gpu_device_for_test, GpuRenderer, OFFSCREEN_FORMAT,
 };
 use megu_client_gpu::GpuCliConfig;
 use megu_client_mesh::RenderBackendPreference;
@@ -227,11 +227,11 @@ fn app_loads_real_runtime_bundle_translates_menu_title_and_uploads_it_headlessly
     assert!(assets.gui_atlas.container_panel_sprite(12).is_some());
     assert!(assets.gui_atlas.container_panel_sprite(u32::MAX).is_some());
 
-    if !probe_adapters(RenderBackendPreference::Auto).is_empty() {
-        let context = request_gpu_device(RenderBackendPreference::Auto, None, None).unwrap();
-        let mut renderer = GpuRenderer::new(context, OFFSCREEN_FORMAT);
-        megu_client_gpu::window::GpuApp::upload_runtime_assets_to_renderer(assets, &mut renderer);
-    }
+    let Some(context) = gpu_device_for_test(RenderBackendPreference::Auto) else {
+        return;
+    };
+    let mut renderer = GpuRenderer::new(context, OFFSCREEN_FORMAT);
+    megu_client_gpu::window::GpuApp::upload_runtime_assets_to_renderer(assets, &mut renderer);
 }
 
 fn empty_light() -> DecodedLightData {

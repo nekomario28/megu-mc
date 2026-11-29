@@ -3,7 +3,7 @@
 
 use megu_client_gpu::atmosphere::{AtmosphereParams, BiomeAtmosphereBlender, ChunkFadeTracker};
 use megu_client_gpu::renderer::{
-    request_gpu_device, ComposedFrame, GpuRenderer, MAX_DEBUG_LINES,
+    request_gpu_device, skip_without_gpu, ComposedFrame, GpuRenderer, MAX_DEBUG_LINES,
     OFFSCREEN_FORMAT,
 };
 use megu_client_gpu::subworld_render::{SubWorldRenderBank, DEBUG_LINE_WGSL};
@@ -56,7 +56,9 @@ fn gpu_debug_lines_entities_ber_particles_readback() {
     let ctx = match request_gpu_device(RenderBackendPreference::Auto, None, None) {
         Ok(ctx) => ctx,
         Err(err) => {
-            eprintln!("SKIP GPU readback integration: no wgpu adapter available ({err})");
+            skip_without_gpu(format!(
+                "GPU readback integration: no wgpu adapter available ({err})"
+            ));
             return;
         }
     };

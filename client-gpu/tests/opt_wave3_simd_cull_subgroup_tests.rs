@@ -23,7 +23,7 @@ use megu_client_gpu::gpu_hiz::{
 use megu_client_gpu::live_session::LiveSession;
 use megu_client_gpu::renderer::{
     apply_external_sections_delta, frustum_planes_from_view_proj, probe_adapters,
-    request_gpu_device, section_frustum_visible, translucent_order_digest,
+    request_gpu_device, section_frustum_visible, translucent_order_digest, skip_without_gpu,
     ExternalSectionMesh, GpuRenderer, OFFSCREEN_FORMAT,
 };
 use megu_client_gpu::Camera;
@@ -40,7 +40,7 @@ use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
 /// same graceful skip the other GPU-gated suites use).
 fn try_gpu() -> Option<megu_client_gpu::renderer::GpuDevice> {
     if probe_adapters(RenderBackendPreference::Auto).is_empty() {
-        eprintln!("SKIP opt-wave3 GPU test: probe_adapters found 0 adapters");
+        skip_without_gpu("opt-wave3 GPU test: probe_adapters found 0 adapters");
         return None;
     }
     Some(

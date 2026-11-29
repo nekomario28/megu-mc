@@ -9,7 +9,7 @@ use megu_client_gpu::panorama_pass::{
     reorient_minecraft_panorama_face, validate_panorama_face_data, validate_panorama_overlay_data,
     vanilla_panorama_angles,
 };
-use megu_client_gpu::renderer::{OFFSCREEN_FORMAT, request_gpu_device};
+use megu_client_gpu::renderer::{OFFSCREEN_FORMAT, request_gpu_device, skip_without_gpu};
 use megu_client_mesh::RenderBackendPreference;
 use wgpu::naga::ShaderStage;
 use wgpu::naga::front::wgsl;
@@ -200,7 +200,7 @@ fn vanilla_angles_are_finite_continuous_and_unwrapped() {
 #[test]
 fn gpu_constructor_upload_and_encode_smoke() {
     let Ok(ctx) = request_gpu_device(RenderBackendPreference::Classic, None, None) else {
-        eprintln!("skipping panorama GPU smoke test: no wgpu adapter");
+        skip_without_gpu("panorama GPU smoke test: no wgpu adapter");
         return;
     };
     let mut pass = TitlePanoramaPass::new(&ctx.device, &ctx.queue, OFFSCREEN_FORMAT);

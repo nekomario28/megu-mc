@@ -29,6 +29,16 @@ class HardcodeGuardTest(unittest.TestCase):
         file.parent.mkdir(exist_ok=True)
         file.write_text(json.dumps({'counts': counts, 'namespace_traps': traps}))
 
+    def vocabulary(self):
+        """A synthetic facts artifact: the table rule reads its vocabulary."""
+        file = self.root / 'assets/vanilla_graphics_facts_1211.json'
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(json.dumps({
+            'mob_effects': {'entries': [{'id': effect} for effect in
+                                       ('speed', 'slowness', 'haste', 'mining_fatigue')]},
+            'dyes': {'order': ['white', 'orange', 'magenta', 'light_blue']},
+        }))
+
     def source(self, path, contents):
         file = self.root / path
         file.parent.mkdir(parents=True, exist_ok=True)
@@ -139,10 +149,21 @@ let value = r#"aether:skyroot"#;
         self.check(1, 'vanilla_only_namespace_suffix_trap')
 
     def test_update_baseline_never_raises(self):
+        self.vocabulary()
         self.source('src/blocks.rs', 'let a = "create:shaft";')
         result = self.run_audit('--update-baseline')
         self.assertEqual(result.returncode, 1)
         self.assertEqual(json.loads((self.root / 'audit/hardcode_guard_baseline.json').read_text())['counts'], {})
+
+    def test_update_baseline_refuses_while_the_vocabulary_is_absent(self):
+        """A ratchet update would write the disabled state into the baseline."""
+        self.source('src/blocks.rs', 'let a = "minecraft:stone";')
+        result = self.run_audit('--update-baseline')
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn('vanilla_identifier_table', result.stderr)
+        self.assertIn('vanilla_graphics_facts_gate.py', result.stderr)
+        data = json.loads((self.root / 'audit/hardcode_guard_baseline.json').read_text())
+        self.assertNotIn('vanilla_tables', data)
 
     def test_live_repository_passes(self):
         result = subprocess.run([sys.executable, str(SCRIPT), '--root', str(ROOT)],

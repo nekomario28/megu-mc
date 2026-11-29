@@ -12,7 +12,7 @@ use megu_client::protocol::{decode_chunk_packet, ClientPlayEvent, PlayEvent, Tel
 use megu_client_gpu::gpu_hiz::{IndirectArgs, SectionGpuRecord};
 use megu_client_gpu::live_session::LiveSession;
 use megu_client_gpu::renderer::{
-    probe_adapters, request_gpu_device, GpuDevice, GpuRenderer, OFFSCREEN_FORMAT,
+    probe_adapters, request_gpu_device, skip_without_gpu, GpuDevice, GpuRenderer, OFFSCREEN_FORMAT,
 };
 use megu_client_gpu::Camera;
 use megu_client_mesh::{RenderBackendPreference, SectionCoord};
@@ -100,7 +100,7 @@ fn session_with_stone_chunks(chunks: &[(i32, i32)]) -> LiveSession {
 /// same graceful skip the other GPU tests use).
 fn try_gpu() -> Option<GpuDevice> {
     if probe_adapters(RenderBackendPreference::Auto).is_empty() {
-        eprintln!("SKIP diff-upload test: probe_adapters found 0 adapters");
+        skip_without_gpu("diff-upload test: probe_adapters found 0 adapters");
         return None;
     }
     Some(
@@ -156,7 +156,7 @@ fn gpu_indirect_diff_uploads_zero_bytes_steady_and_partial_span_on_single_edit()
     );
     let mut indirect = GpuRenderer::new(ctx, OFFSCREEN_FORMAT);
     if !indirect.indirect_execution_supported() {
-        eprintln!("SKIP: adapter lacks DownlevelFlags::INDIRECT_EXECUTION");
+        skip_without_gpu("adapter lacks DownlevelFlags::INDIRECT_EXECUTION");
         return;
     }
     indirect.set_gpu_indirect_enabled(true);

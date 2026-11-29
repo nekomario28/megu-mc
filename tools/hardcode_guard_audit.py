@@ -354,6 +354,15 @@ def main(argv=None):
         else:
             raise ValueError(f'missing baseline: {baseline_path}')
         report = audit(root, baseline, traps, tables, bootstrap=not baseline_path.exists())
+        # A baseline update is a ratchet. With the vocabulary absent every
+        # `vanilla_tables` ceiling measures 0, so an update would write 0 for
+        # every file and the rule would stay off after the artifact comes back:
+        # the disabled state would become the recorded contract.
+        if args.update_baseline and report['vocabulary'] == 'absent':
+            raise ValueError(
+                f'refusing to update the baseline while {VOCABULARY} is absent: the '
+                'vanilla_identifier_table ceilings would all ratchet to 0. Verify the '
+                'artifact with tools/vanilla_graphics_facts_gate.py first')
         # A baseline that predates the table rule may be seeded with it; every
         # other ceiling still only moves down.
         seeding = baseline_path.exists() and 'vanilla_tables' not in data
@@ -381,7 +390,17 @@ def main(argv=None):
     if args.json:
         print(json.dumps(report, indent=2))
     else:
-        print(f"hardcode guard: {'PASS' if report['ok'] else 'FAIL'} ({report['files_scanned']} Rust files, {len(report['findings'])} findings)")
+        state = ('ABSENT (vanilla_identifier_table disabled)'
+                 if report['vocabulary'] == 'absent'
+                 else f"{report['vocabulary']} words")
+        print(f"hardcode guard: {'PASS' if report['ok'] else 'FAIL'} "
+              f"({report['files_scanned']} Rust files, "
+              f"{len(report['findings'])} findings; vocabulary: {state})")
+        if report['vocabulary'] == 'absent':
+            print(f'  NOTE: {VOCABULARY} is absent, so the vanilla_identifier_table rule '
+                  'cannot run on this tree.\n'
+                  '    Verify it with python3 tools/vanilla_graphics_facts_gate.py; on a '
+                  'machine with the pinned client jar that gate fails instead of passing here.')
         for finding in report['findings']:
             print(f"  {finding['file']}:{finding['line']}: {finding['rule']}: {finding['literal']}\n    {finding['hint']}")
         for item in report['improvements']:

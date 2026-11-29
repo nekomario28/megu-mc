@@ -20,8 +20,8 @@ use megu_client::protocol::{DecodedChunk, DecodedLightData, DecodedSection, Dime
 use megu_client::world::{BlockTable, WorldState};
 use megu_client_gpu::atmosphere::{AtmosphereParams, BiomeAtmosphereBlender, ChunkFadeTracker};
 use megu_client_gpu::renderer::{
-    probe_adapters, request_gpu_device, subworld_caster_digest, ComposedFrame, FluidSurface,
-    GpuRenderer, RendererError, ShaderpackAttempt, OFFSCREEN_FORMAT,
+    probe_adapters, request_gpu_device, subworld_caster_digest, skip_without_gpu, ComposedFrame,
+    FluidSurface, GpuRenderer, RendererError, ShaderpackAttempt, OFFSCREEN_FORMAT,
 };
 use megu_client_gpu::subworld_render::{
     box_mesh, InstancedPartBatch, InstancedPartRecord, SubWorldRenderBank, SubWorldTransform,
@@ -372,13 +372,13 @@ fn chunk(cx: i32, cz: i32, sections: Vec<DecodedSection>) -> DecodedChunk {
 #[test]
 fn create_contraption_shaderpack_coexistence_real_gpu() {
     if probe_adapters(RenderBackendPreference::Auto).is_empty() {
-        eprintln!("SKIP coexistence render: probe_adapters found no adapters");
+        skip_without_gpu("coexistence render: probe_adapters found no adapters");
         return;
     }
     let ctx = match request_gpu_device(RenderBackendPreference::Auto, None, None) {
         Ok(ctx) => ctx,
         Err(RendererError::NoAdapter(msg)) => {
-            eprintln!("SKIP coexistence render: no wgpu adapter ({msg})");
+            skip_without_gpu(format!("coexistence render: no wgpu adapter ({msg})"));
             return;
         }
         Err(e) => panic!("unexpected device error: {e}"),

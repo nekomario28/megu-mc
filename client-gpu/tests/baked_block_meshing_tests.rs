@@ -8,7 +8,9 @@ use megu_client::world::{
     enrich_state_names_from_blocks_json, BlockAtlasSpriteLookup, BlockTable, WorldState,
 };
 use megu_client_gpu::mesh_pool::{MeshJob, MeshJobPool, MeshResult};
-use megu_client_gpu::renderer::{request_gpu_device, ComposedFrame, GpuRenderer, OFFSCREEN_FORMAT};
+use megu_client_gpu::renderer::{
+    request_gpu_device, skip_without_gpu, ComposedFrame, GpuRenderer, OFFSCREEN_FORMAT,
+};
 use megu_client_gpu::subworld_render::SubWorldRenderBank;
 use megu_client_gpu::Camera;
 use megu_client_mesh::atlas::{build_mipmaps_vanilla, AtlasBuilder};
@@ -531,7 +533,7 @@ fn changed_pixels(baseline: &[u8], changed: &[u8]) -> usize {
 fn gpu_renderer_uploads_and_draws_baked_shaped_terrain_faces() {
     let Ok(ctx) = request_gpu_device(megu_client_mesh::RenderBackendPreference::Auto, None, None)
     else {
-        eprintln!("SKIP shaped terrain GPU test: no wgpu adapter available");
+        skip_without_gpu("shaped terrain GPU test: no wgpu adapter available");
         return;
     };
     let mut renderer = GpuRenderer::new(ctx, OFFSCREEN_FORMAT);

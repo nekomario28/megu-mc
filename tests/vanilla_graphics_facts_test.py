@@ -15,8 +15,10 @@ Three groups, deliberately separated by what they need:
                        including the injected bad fixture that must fail it.
 """
 
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -61,6 +63,14 @@ class ArtifactFacts(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        if not ASSET.is_file():
+            # The artifact is a gitignored local output. Whether this tree may
+            # lack it is tools/vanilla_graphics_facts_gate.py's contract: it
+            # fails when the pinned client jar is present and the artifact is
+            # not, and reports the public clean-room case instead of passing
+            # silently. Nothing here can check facts that were never generated.
+            raise unittest.SkipTest(f"artifact absent ({ASSET}); generate it with "
+                                    "tools/vanilla_graphics_facts.py --write")
         cls.facts = load_artifact()
 
     def test_header_is_the_pinned_input(self):
@@ -212,6 +222,8 @@ class GeneratorParity(unittest.TestCase):
     def test_resource_sections_match_without_mappings(self):
         if not JAR.is_file():
             self.skipTest(f"pinned client jar absent ({JAR})")
+        if not ASSET.is_file():
+            self.skipTest(f"artifact absent ({ASSET})")
         generated = facts_module.build(JAR, None)
         tracked = load_artifact()
         for section in ("atlas_sources", "animated_sprites", "fluid_sprites",
@@ -451,11 +463,31 @@ class VanillaTableGuard(unittest.TestCase):
         self.assertIn("no usable vocabulary", result.stderr)
 
     def test_repository_vocabulary_is_present(self):
-        """The rule activates in-repo, so a missing artifact cannot look clean."""
+        """The rule activates in-repo, so a missing artifact cannot look clean.
+
+        Whether this checkout *may* lack the artifact is the gate's contract,
+        not this test's: `tools/vanilla_graphics_facts_gate.py` passes with a
+        printed NOTICE on a clean-room tree whose pinned client jar is absent
+        and fails on a machine that has the jar but never generated the
+        artifact. This test pins the content when the rule is live.
+        """
         spec = importlib.util.spec_from_file_location("hardcode_guard", GUARD_SCRIPT)
         guard = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(guard)
+        gate_spec = importlib.util.spec_from_file_location(
+            "facts_gate", ROOT / "tools/vanilla_graphics_facts_gate.py")
+        gate = importlib.util.module_from_spec(gate_spec)
+        gate_spec.loader.exec_module(gate)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = gate.main([])
+        self.assertEqual(code, 0, out.getvalue())
         vocabulary = guard.vanilla_vocabulary(ROOT)
+        if vocabulary is None:
+            # Legal only because the gate just proved the input is absent, and
+            # it says which rule is therefore off.
+            self.assertIn("vanilla_identifier_table", out.getvalue())
+            return
         self.assertEqual(len(vocabulary), 39 + 16)
         self.assertIn("speed", vocabulary)
         self.assertIn("light_blue", vocabulary)

@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use megu_client_gpu::aligned_copy_bytes_per_row;
-use megu_client_gpu::renderer::{request_gpu_device, GameplayScreenOverlay};
+use megu_client_gpu::renderer::{request_gpu_device, skip_without_gpu, GameplayScreenOverlay};
 use megu_client_gpu::vanilla_world_assets::VanillaWorldAssets;
 use megu_client_gpu::world_env_pass::{
     end_sky_enabled, moon_phase_uv, overlay_effects_active, precipitation_scroll,
@@ -102,7 +102,9 @@ fn gpu_passes_construct_and_encode_without_validation_errors() {
     let ctx = match request_gpu_device(RenderBackendPreference::Auto, None, None) {
         Ok(ctx) => ctx,
         Err(error) => {
-            eprintln!("SKIP world-env GPU encode test: no wgpu adapter available ({error})");
+            skip_without_gpu(format!(
+                "world-env GPU encode test: no wgpu adapter available ({error})"
+            ));
             return;
         }
     };

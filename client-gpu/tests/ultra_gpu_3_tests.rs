@@ -22,7 +22,8 @@ use megu_client::render::{FrameBudgetGovernor, ThrottleStage};
 use megu_client_gpu::atmosphere::{AtmosphereParams, BiomeAtmosphereBlender, ChunkFadeTracker};
 use megu_client_gpu::live_session::LiveSession;
 use megu_client_gpu::renderer::{
-    probe_adapters, request_gpu_device, ComposedFrame, GpuRenderer, OFFSCREEN_FORMAT,
+    probe_adapters, request_gpu_device, skip_without_gpu, ComposedFrame, GpuRenderer,
+    OFFSCREEN_FORMAT,
 };
 use megu_client_gpu::{select_display_presentation_policy, Camera, DisplayServerKind};
 use megu_client_mesh::builtin_shadow_wgsl::BuiltinShadowQuality;
@@ -33,7 +34,7 @@ use megu_ui::draw::{palette, tessellate_draw_list, UiCommand, UiDrawList, UiRect
 
 fn try_gpu_renderer() -> Option<GpuRenderer> {
     if probe_adapters(RenderBackendPreference::Auto).is_empty() {
-        eprintln!("SKIP ultra-gpu-3 GPU test: probe_adapters found 0 adapters");
+        skip_without_gpu("ultra-gpu-3 GPU test: probe_adapters found 0 adapters");
         return None;
     }
     let ctx = request_gpu_device(RenderBackendPreference::Auto, None, None)

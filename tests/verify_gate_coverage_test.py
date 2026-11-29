@@ -110,6 +110,44 @@ def artifact_report_body(script):
     return match.group(1)
 
 
+# A focused cargo run selects tests by name filter. The filter is the first
+# non-flag argument after `--`; `-- --test-threads=8` is a full run, not a
+# focused one, so the flags have to be split off before judging the shape.
+_CARGO_TEST = re.compile(r"(?m)^[ \t]*(?:timeout[ \t]+\d+[ \t]+)?cargo[ \t]+test\b(?P<rest>.*)$")
+CONTRACT = "python3 tools/cargo_test_contract.py"
+GRAPHICS_CONTRACT = re.compile(
+    r"(?m)^python3 tools/cargo_test_contract\.py "
+    r"(?=[^\n]*--min-executed [1-9][0-9]*)"
+    r"(?=[^\n]*--manifest-path client-gpu/Cargo\.toml)"
+    r"(?=[^\n]*-- gpu_)[^\n]*$")
+
+
+def name_filter(command):
+    """The libtest name filter of a `cargo test` invocation, if it has one."""
+    if " -- " not in command:
+        return []
+    tail = command.rsplit(" -- ", 1)[1].split()
+    return [token for token in tail if not token.startswith("-")]
+
+
+def unwrapped_focused_runs(script):
+    """Focused cargo runs that do not go through the zero-test contract.
+
+    `cargo test -- <filter>` exits 0 when the filter matches nothing, so a bare
+    focused stage is a green line that may have measured nothing. The wrapper
+    requires an executed count; a line that starts with `cargo test` and carries
+    a name filter is therefore the shape this rejects.
+    """
+    offenders = []
+    for match in _CARGO_TEST.finditer(script):
+        line = match.group(0)
+        if line.lstrip().startswith(CONTRACT):
+            continue
+        if name_filter(line):
+            offenders.append(line.strip())
+    return offenders
+
+
 class VerifyGateCoverage(unittest.TestCase):
     def test_every_python_test_is_invoked_or_documented_as_exempt(self):
         tests = {path.name for path in (ROOT / "tests").glob("*.py")}
@@ -176,6 +214,67 @@ class VerifyGateCoverage(unittest.TestCase):
                          "verify.sh does not run tools/provenance_check.py")
         self.assertRegex(script, r"(?m)^python3 tools/provenance_check\.py --self-test\s*$",
                          "verify.sh does not run tools/provenance_check.py --self-test")
+
+    def test_no_focused_cargo_run_skips_the_zero_test_contract(self):
+        # A name filter that matches nothing still exits 0. Every focused stage
+        # in verify.sh therefore has to go through the wrapper that requires an
+        # executed-test count.
+        for line in unwrapped_focused_runs(verify_script()):
+            self.fail(f"focused cargo run is not wrapped in {CONTRACT}: {line}")
+        self.assertRegex(verify_script(), r"(?m)^python3 tools/cargo_test_contract\.py ",
+                         "verify.sh does not use the zero-test contract at all")
+
+    def test_the_graphics_path_uses_the_contract_with_a_floor(self):
+        self.assertRegex(
+            verify_script(), GRAPHICS_CONTRACT,
+            "verify.sh does not run the client-gpu graphics filter through the "
+            "zero-test contract with a declared --min-executed floor")
+
+    def test_the_contract_rule_rejects_the_pre_repair_shape(self):
+        """The rule has to fail on the lines this commit replaced."""
+        weakened = (
+            "cargo test --offline --locked -j 2 --features mod-suite -- "
+            "--test-threads=1 wire_mods_\n"
+            "cargo test --offline --locked -j 2 -- --test-threads=1 "
+            "aeronautics_and_dim_bridge_tests\n")
+        offenders = unwrapped_focused_runs(weakened)
+        self.assertEqual(len(offenders), 2, offenders)
+        # A full run is not a focused one: `--test-threads` is a flag, not a filter.
+        self.assertEqual(unwrapped_focused_runs(
+            "cargo test --offline --locked -j 2 -- --test-threads=8\n"), [])
+        # And the wrapped form is accepted.
+        self.assertEqual(unwrapped_focused_runs(
+            "python3 tools/cargo_test_contract.py --min-executed 1 -- "
+            "cargo test --offline --locked -- gpu_\n"), [])
+
+    def test_the_graphics_contract_rule_rejects_a_bare_gpu_run(self):
+        bare = ("cargo test --manifest-path client-gpu/Cargo.toml --offline --locked "
+                "-j 2 -- gpu_\n")
+        self.assertIsNone(GRAPHICS_CONTRACT.search(bare))
+        # A wrapped run whose filter was dropped is a full-suite run: it
+        # selects every test and proves nothing specific about graphics.
+        self.assertIsNone(GRAPHICS_CONTRACT.search(
+            "python3 tools/cargo_test_contract.py --min-executed 20 -- "
+            "cargo test --manifest-path client-gpu/Cargo.toml --offline --locked\n"))
+        # And the shape this commit added matches.
+        self.assertIsNotNone(GRAPHICS_CONTRACT.search(
+            "python3 tools/cargo_test_contract.py --min-executed 20 --max-ignored 0 "
+            "--expect-filter gpu_ --label \"c\" -- cargo test --manifest-path "
+            "client-gpu/Cargo.toml --offline --locked -j 2 -- gpu_\n"))
+
+    def test_the_vocabulary_gate_runs_before_the_hardcode_guard(self):
+        script = verify_script()
+        gate = script.find("python3 tools/vanilla_graphics_facts_gate.py\n")
+        guard = script.find("python3 tools/hardcode_guard_audit.py\n")
+        self.assertNotEqual(gate, -1, "verify.sh does not run the vocabulary gate")
+        self.assertNotEqual(guard, -1, "verify.sh does not run the hardcode guard")
+        self.assertLess(gate, guard,
+                        "the vocabulary gate must run before the guard it protects")
+
+    def test_the_gpu_skip_audit_is_a_gate(self):
+        script = verify_script()
+        self.assertIn("python3 tools/gpu_skip_audit.py\n", script)
+        self.assertIn("python3 tests/gpu_skip_audit_test.py\n", script)
 
 
 if __name__ == "__main__":

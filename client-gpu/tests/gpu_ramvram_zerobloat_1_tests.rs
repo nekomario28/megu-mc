@@ -30,8 +30,8 @@ use megu_client_gpu::live_session::hw_adaptive_engine::{
 use megu_client_gpu::live_session::{CompiledAssetMeta, LiveSession, PendingAtlasPixels};
 use megu_client_gpu::renderer::{
     frustum_planes_from_view_proj, probe_adapters, request_gpu_device,
-    rotate_opaque_quads_for_shared_index, GpuRenderer, TransferTopologyBudget, UploadStagingRing,
-    OFFSCREEN_FORMAT, QUAD_DIAGONAL_FLIP_BIT,
+    rotate_opaque_quads_for_shared_index, skip_without_gpu, GpuRenderer, TransferTopologyBudget,
+    UploadStagingRing, OFFSCREEN_FORMAT, QUAD_DIAGONAL_FLIP_BIT,
 };
 use megu_client_gpu::Camera;
 use megu_client_mesh::atlas::{AtlasMip, PackedAtlas, SpritePlacement};
@@ -45,7 +45,7 @@ use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
 /// same graceful skip the live-session GPU tests use).
 fn try_gpu() -> Option<megu_client_gpu::renderer::GpuDevice> {
     if probe_adapters(RenderBackendPreference::Auto).is_empty() {
-        eprintln!("SKIP gpu-ramvram-zerobloat test: probe_adapters found 0 adapters");
+        skip_without_gpu("gpu-ramvram-zerobloat test: probe_adapters found 0 adapters");
         return None;
     }
     Some(

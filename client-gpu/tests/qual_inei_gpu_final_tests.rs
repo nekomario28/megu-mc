@@ -23,7 +23,8 @@ use megu_client::world::{BlockTable, WorldState};
 use megu_client_gpu::atmosphere::{AtmosphereParams, BiomeAtmosphereBlender, ChunkFadeTracker};
 use megu_client_gpu::live_session::LiveSession;
 use megu_client_gpu::renderer::{
-    probe_adapters, request_gpu_device, ComposedFrame, GpuRenderer, OFFSCREEN_FORMAT,
+    probe_adapters, request_gpu_device, skip_without_gpu, ComposedFrame, GpuRenderer,
+    OFFSCREEN_FORMAT,
 };
 use megu_client_gpu::Camera;
 use megu_client_mesh::builtin_shadow_wgsl::{
@@ -90,7 +91,7 @@ fn test_camera() -> Camera {
 
 fn try_gpu_renderer() -> Option<GpuRenderer> {
     if probe_adapters(RenderBackendPreference::Auto).is_empty() {
-        eprintln!("SKIP qual GPU test: probe_adapters found 0 adapters");
+        skip_without_gpu("qual GPU test: probe_adapters found 0 adapters");
         return None;
     }
     let ctx = request_gpu_device(RenderBackendPreference::Auto, None, None)

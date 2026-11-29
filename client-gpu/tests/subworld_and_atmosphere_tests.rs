@@ -14,7 +14,8 @@ use megu_client_gpu::atmosphere::{
     CLOUD_RENDER_ALPHA,
 };
 use megu_client_gpu::renderer::{
-    probe_adapters, request_gpu_device, ComposedFrame, GpuRenderer, RendererError, OFFSCREEN_FORMAT,
+    probe_adapters, request_gpu_device, skip_without_gpu, ComposedFrame, GpuRenderer,
+    RendererError, OFFSCREEN_FORMAT,
 };
 use megu_client_gpu::subworld_render::{
     box_mesh, lit_wgsl, lit_wgsl_f16, pack_normal_octahedral, quat_from_axis_angle,
@@ -730,13 +731,13 @@ fn assert_nonblank_frame(pixels: &[u8], ctx: &str) {
 fn composed_frame_renders_on_real_gpu() {
     let adapters = probe_adapters(RenderBackendPreference::Auto);
     if adapters.is_empty() {
-        eprintln!("SKIP composed render: probe_adapters found no adapters");
+        skip_without_gpu("composed render: probe_adapters found no adapters");
         return;
     }
     let ctx = match request_gpu_device(RenderBackendPreference::Auto, None, None) {
         Ok(ctx) => ctx,
         Err(RendererError::NoAdapter(msg)) => {
-            eprintln!("SKIP composed render: no wgpu adapter ({msg})");
+            skip_without_gpu(format!("composed render: no wgpu adapter ({msg})"));
             return;
         }
         Err(e) => panic!("unexpected device error: {e}"),
@@ -1135,7 +1136,7 @@ fn planet_subworld_transform_survives_hostile_placement() {
 #[test]
 fn high_shadows_darkens_floor_and_reuses_gpu_map() {
     if probe_adapters(RenderBackendPreference::Auto).is_empty() {
-        eprintln!("SKIP shadow pixel readback: no GPU adapter");
+        skip_without_gpu("shadow pixel readback: no GPU adapter");
         return;
     }
     let ctx = request_gpu_device(RenderBackendPreference::Auto, None, None)
@@ -1296,7 +1297,7 @@ fn high_shadows_darkens_floor_and_reuses_gpu_map() {
 #[test]
 fn regular_window_render_entry_uses_shadow_pass_when_selected() {
     if probe_adapters(RenderBackendPreference::Auto).is_empty() {
-        eprintln!("SKIP window-path shadow readback: no GPU adapter");
+        skip_without_gpu("window-path shadow readback: no GPU adapter");
         return;
     }
     let ctx = request_gpu_device(RenderBackendPreference::Auto, None, None)

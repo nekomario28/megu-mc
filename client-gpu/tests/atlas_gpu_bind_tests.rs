@@ -5,8 +5,8 @@ use megu_client_gpu::atmosphere::{
     extruded_mesh_to_geometry, AtmosphereParams, BiomeAtmosphereBlender, ChunkFadeTracker,
 };
 use megu_client_gpu::renderer::{
-    composed_shadow_wgsl, probe_adapters, request_gpu_device, ComposedFrame, GpuRenderer,
-    OFFSCREEN_FORMAT,
+    composed_shadow_wgsl, probe_adapters, request_gpu_device, skip_without_gpu, ComposedFrame,
+    GpuRenderer, OFFSCREEN_FORMAT,
 };
 use megu_client_gpu::subworld_render::{
     box_mesh, SubWorldRenderBank, SubWorldRenderEntry, SubWorldTransform, COMPOSITE_LIT_WGSL,
@@ -92,7 +92,7 @@ fn packed_terrain_uses_white_for_untinted_sprites_and_discards_cutout_texels() {
     use megu_client_mesh::{mesh_section, Block, Direction, Layer, Light, Section};
 
     let Ok(ctx) = request_gpu_device(RenderBackendPreference::Auto, None, None) else {
-        eprintln!("SKIP packed terrain readback: no GPU adapter");
+        skip_without_gpu("packed terrain readback: no GPU adapter");
         return;
     };
     let mut renderer = GpuRenderer::new(ctx, OFFSCREEN_FORMAT);
@@ -155,7 +155,7 @@ fn packed_terrain_uses_white_for_untinted_sprites_and_discards_cutout_texels() {
 fn gpu_atlas_uv_tiling_extrusion_and_cascaded_shadow_pixels() {
     let adapters = probe_adapters(RenderBackendPreference::Auto);
     if adapters.is_empty() {
-        eprintln!("SKIP atlas readback: no GPU adapter");
+        skip_without_gpu("atlas readback: no GPU adapter");
         return;
     }
     let ctx = request_gpu_device(RenderBackendPreference::Auto, None, None)
@@ -358,7 +358,7 @@ fn gpu_atlas_uv_tiling_extrusion_and_cascaded_shadow_pixels() {
 fn gpu_atlas_mcmeta_playback_advances_and_blends() {
     let adapters = probe_adapters(RenderBackendPreference::Auto);
     if adapters.is_empty() {
-        eprintln!("SKIP mcmeta readback: no GPU adapter");
+        skip_without_gpu("mcmeta readback: no GPU adapter");
         return;
     }
     let ctx = request_gpu_device(RenderBackendPreference::Auto, None, None)
@@ -488,7 +488,7 @@ fn gpu_atlas_mcmeta_playback_advances_and_blends() {
 fn gpu_atlas_mcmeta_upload_rewrites_every_mip_level_with_vanilla_content() {
     let adapters = probe_adapters(RenderBackendPreference::Auto);
     if adapters.is_empty() {
-        eprintln!("SKIP atlas mip readback: no GPU adapter");
+        skip_without_gpu("atlas mip readback: no GPU adapter");
         return;
     }
     let ctx = request_gpu_device(RenderBackendPreference::Auto, None, None)

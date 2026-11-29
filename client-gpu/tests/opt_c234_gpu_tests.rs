@@ -17,7 +17,8 @@
 use megu_client::protocol::{decode_chunk_packet, ClientPlayEvent, PlayEvent, TeleportSync};
 use megu_client_gpu::live_session::LiveSession;
 use megu_client_gpu::renderer::{
-    draw_light_mask, probe_adapters, request_gpu_device, GpuRenderer, OFFSCREEN_FORMAT,
+    draw_light_mask, probe_adapters, request_gpu_device, skip_without_gpu, GpuRenderer,
+    OFFSCREEN_FORMAT,
 };
 use megu_client_gpu::subworld_render::{GpuPointLightGpu, VfxLightsGpu};
 use megu_client_gpu::Camera;
@@ -28,7 +29,7 @@ use megu_client_mesh::RenderBackendPreference;
 
 fn try_gpu() -> Option<megu_client_gpu::renderer::GpuDevice> {
     if probe_adapters(RenderBackendPreference::Auto).is_empty() {
-        eprintln!("SKIP opt-c234 GPU test: probe_adapters found 0 adapters");
+        skip_without_gpu("opt-c234 GPU test: probe_adapters found 0 adapters");
         return None;
     }
     Some(

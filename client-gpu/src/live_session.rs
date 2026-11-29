@@ -16434,7 +16434,7 @@ mod tests {
     fn assert_live_gpu_frame(world: &WorldState) -> Option<GpuRenderer> {
         let reports = probe_adapters(RenderBackendPreference::Auto);
         if reports.is_empty() {
-            eprintln!("SKIP live GPU render: probe_adapters found 0 adapters");
+            crate::renderer::skip_without_gpu("live GPU render: probe_adapters found 0 adapters");
             return None;
         }
         let ctx = match request_gpu_device(RenderBackendPreference::Auto, None, None) {

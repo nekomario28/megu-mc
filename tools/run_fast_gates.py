@@ -24,8 +24,17 @@ GATES = (
     "tools/wiring_connectivity_audit.py",  # no --fail-on-stale, as before
     "tools/vanilla_mechanics_coverage_audit.py",
     "tools/docs_link_audit.py",
+    # The hardcode guard's vanilla-identifier rule reads a gitignored local
+    # artifact, so its gate runs first and fails when the pinned client jar is
+    # present but the artifact is not.
+    "tools/vanilla_graphics_facts_gate.py",
+    "tests/vanilla_graphics_facts_gate_test.py",
     "tools/hardcode_guard_audit.py",
     "tests/hardcode_guard_test.py",
+    "tools/gpu_skip_audit.py",
+    "tests/gpu_skip_audit_test.py",
+    "tests/cargo_test_contract_test.py",
+    "tests/vanilla_graphics_facts_test.py",
     "tools/cfg_fork_audit.py",
     "tests/cfg_fork_audit_test.py",
     "tools/lock_order_audit.py",

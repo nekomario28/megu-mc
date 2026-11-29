@@ -88,8 +88,13 @@ jobs:
           bash tools/clippy_ratchet.sh
           # Parallel runner retains every Python gate above, including the optional
           # live playability test. Gate coverage tests check these command names:
+          # python3 tools/vanilla_graphics_facts_gate.py
+          # python3 tests/vanilla_graphics_facts_gate_test.py
           # python3 tools/hardcode_guard_audit.py
           # python3 tests/hardcode_guard_test.py
+          # python3 tools/gpu_skip_audit.py
+          # python3 tests/gpu_skip_audit_test.py
+          # python3 tests/cargo_test_contract_test.py
           # python3 tools/perf_antipattern_audit.py
           # python3 tests/perf_antipattern_test.py
           # python3 tests/tick_spike_gate_test.py

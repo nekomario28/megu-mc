@@ -6,8 +6,8 @@ use megu_client::shaders::{
     validate_wgsl_module, WgslStage, TERRAIN_OPAQUE_WGSL, TERRAIN_TRANSLUCENT_WGSL,
 };
 use megu_client_gpu::renderer::{
-    probe_adapters, request_gpu_device, section_geometry, FluidSurface, GpuRenderer, RendererError,
-    OFFSCREEN_FORMAT,
+    probe_adapters, request_gpu_device, section_geometry, skip_without_gpu, FluidSurface,
+    GpuRenderer, RendererError, OFFSCREEN_FORMAT,
 };
 use megu_client_gpu::{
     aligned_copy_bytes_per_row, build_demo_scene, build_index_buffer, gpu_capabilities_for,
@@ -510,7 +510,7 @@ fn offscreen_render_produces_nonblank_frame() {
     let ctx = match request_gpu_device(RenderBackendPreference::Auto, None, None) {
         Ok(ctx) => ctx,
         Err(RendererError::NoAdapter(msg)) => {
-            eprintln!("SKIP offscreen render: no wgpu adapter ({msg})");
+            skip_without_gpu(format!("offscreen render: no wgpu adapter ({msg})"));
             return;
         }
         Err(e) => panic!("unexpected device error: {e}"),

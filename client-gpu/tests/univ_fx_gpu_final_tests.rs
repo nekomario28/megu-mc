@@ -13,7 +13,7 @@ use megu_client_gpu::live_session::hw_adaptive_engine::GpuComputeParadigm;
 use megu_client_gpu::live_session::{LiveSession, PlayerPose, CLOUD_SUBWORLD_ID};
 use megu_client_gpu::renderer::{
     probe_adapters, request_gpu_device, select_depth_store_op, sort_regions_front_to_back,
-    ComposedFrame, GpuRenderer, OFFSCREEN_FORMAT, SKY_DEPTH_COMPARE,
+    skip_without_gpu, ComposedFrame, GpuRenderer, OFFSCREEN_FORMAT, SKY_DEPTH_COMPARE,
 };
 use megu_client_gpu::subworld_render::{
     box_mesh, SubWorldRenderBank, SubWorldRenderEntry, SubWorldTransform, COMPOSITE_TERRAIN_WGSL,
@@ -34,7 +34,7 @@ use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
 /// same graceful skip the live-session GPU tests use).
 fn try_gpu_renderer() -> Option<GpuRenderer> {
     if probe_adapters(RenderBackendPreference::Auto).is_empty() {
-        eprintln!("SKIP univ-fx GPU test: probe_adapters found 0 adapters");
+        skip_without_gpu("univ-fx GPU test: probe_adapters found 0 adapters");
         return None;
     }
     let ctx = request_gpu_device(RenderBackendPreference::Auto, None, None)
@@ -312,7 +312,7 @@ fn fx_csm_rotation_invariant_texel_snap_zero_rerenders_and_cascade_culling() {
 
     let negotiated = renderer.set_shadow_quality(BuiltinShadowQuality::High);
     if negotiated.config().cascade_count == 0 {
-        eprintln!("SKIP CSM rotation test: adapter negotiated Off");
+        skip_without_gpu("CSM rotation test: adapter negotiated Off");
         return;
     }
     // First shadowed frame renders the whole cascade array (FirstFrame).
@@ -359,7 +359,7 @@ fn fx_dynamic_ring_zero_steady_allocs_cloud_cell_reuse_and_atmosphere_settled() 
     // --- Persistent dynamic geometry: one warm-up allocation per ring,
     //     every later same-size update is a write_buffer into it.
     let Some(mut renderer) = try_gpu_renderer() else {
-        eprintln!("SKIP dynamic-ring test: no GPU adapter");
+        skip_without_gpu("dynamic-ring test: no GPU adapter");
         return;
     };
     let mut mesh = ExtrudedMesh::new();

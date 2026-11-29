@@ -18,7 +18,8 @@ use megu_client::protocol::{ClientPlayEvent, PlayEvent};
 use megu_client_gpu::atmosphere::{AtmosphereParams, BiomeAtmosphereBlender, ChunkFadeTracker};
 use megu_client_gpu::live_session::{KineticPartSpec, LiveSession};
 use megu_client_gpu::renderer::{
-    probe_adapters, request_gpu_device, ComposedFrame, GpuRenderer, OFFSCREEN_FORMAT,
+    probe_adapters, request_gpu_device, skip_without_gpu, ComposedFrame, GpuRenderer,
+    OFFSCREEN_FORMAT,
 };
 use megu_client_gpu::subworld_render::{box_mesh, quat_from_axis_angle, SubWorldTransform};
 use megu_client_gpu::{select_present_mode, should_call_pre_present_notify, Camera};
@@ -32,7 +33,7 @@ use megu_ui::state::HudState;
 /// same graceful skip every client-gpu GPU test uses).
 fn try_gpu_renderer() -> Option<GpuRenderer> {
     if probe_adapters(RenderBackendPreference::Auto).is_empty() {
-        eprintln!("SKIP mega-w4 GPU test: probe_adapters found 0 adapters");
+        skip_without_gpu("mega-w4 GPU test: probe_adapters found 0 adapters");
         return None;
     }
     let ctx = request_gpu_device(RenderBackendPreference::Auto, None, None)

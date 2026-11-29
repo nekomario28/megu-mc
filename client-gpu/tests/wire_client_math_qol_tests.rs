@@ -26,8 +26,8 @@ use megu_client::zsh_command_bar::{CommandBarAction, ZshCommandBar};
 use megu_client_gpu::live_session::LiveSession;
 use megu_client_gpu::renderer::{
     frustum_planes_from_view_proj, is_subpixel_section, morton3d, probe_adapters,
-    request_gpu_device, section_frustum_visible, section_morton_key, GpuDevice, GpuRenderer,
-    OFFSCREEN_FORMAT,
+    request_gpu_device, section_frustum_visible, section_morton_key, skip_without_gpu, GpuDevice,
+    GpuRenderer, OFFSCREEN_FORMAT,
 };
 use megu_client_gpu::Camera;
 use megu_client_mesh::{box_in_frustum, RenderBackendPreference, SectionCoord, EDGE};
@@ -124,7 +124,7 @@ fn feed_stone_chunks(live: &mut LiveSession, chunks: &[(i32, i32)]) {
 /// same graceful skip the other GPU tests use).
 fn try_gpu() -> Option<GpuDevice> {
     if probe_adapters(RenderBackendPreference::Auto).is_empty() {
-        eprintln!("SKIP wire-client-math-qol test: probe_adapters found 0 adapters");
+        skip_without_gpu("wire-client-math-qol test: probe_adapters found 0 adapters");
         return None;
     }
     Some(

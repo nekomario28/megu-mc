@@ -2739,7 +2739,7 @@ mod tests {
     fn skin_upload_and_draw_keep_the_arm_and_item_atlas_independent() {
         let backend = RenderBackendPreference::Auto;
         if probe_adapters(backend).is_empty() {
-            eprintln!("SKIP viewmodel arm texture test: no wgpu adapter available");
+            crate::renderer::skip_without_gpu("viewmodel arm texture test: no wgpu adapter available");
             return;
         }
         let ctx = request_gpu_device(backend, None, None).expect("request viewmodel test device");

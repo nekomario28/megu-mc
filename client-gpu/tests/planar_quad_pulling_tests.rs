@@ -14,6 +14,7 @@ use megu_client_mesh::compact_vertex::{
 };
 use megu_client_mesh::DIR_BASIS;
 use wgpu::util::DeviceExt;
+use megu_client_gpu::renderer::skip_without_gpu;
 
 // Odd width exercises the padded GPU copy and tightly packed RGBA readback.
 const WIDTH: u32 = 127;
@@ -334,7 +335,7 @@ fn assert_frame_eq(actual: &[u8], expected: &[u8]) {
 fn vulkan_pulling_matches_cpu_expanded_quads() {
     let backends = wgpu::Backends::VULKAN & wgpu::Instance::enabled_backend_features();
     if backends.is_empty() {
-        eprintln!("SKIP: this build has no Vulkan backend");
+        skip_without_gpu("this build has no Vulkan backend");
         return;
     }
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -352,7 +353,7 @@ fn vulkan_pulling_matches_cpu_expanded_quads() {
                 _ => 2,
             })
     else {
-        eprintln!("SKIP: no Vulkan adapter");
+        skip_without_gpu("no Vulkan adapter");
         return;
     };
     let info = adapter.get_info();

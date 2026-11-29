@@ -9,7 +9,8 @@ use megu_client_gpu::atmosphere::{
 use megu_client_gpu::crack_overlay_pass::CrackTarget;
 use megu_client_gpu::renderer::{
     block_selection_outline_lines, request_gpu_device, screenshot_output_path, write_rgba_png,
-    ComposedFrame, FirstPersonViewmodel, GameplayScreenOverlay, GpuRenderer, OFFSCREEN_FORMAT,
+    skip_without_gpu, ComposedFrame, FirstPersonViewmodel, GameplayScreenOverlay, GpuRenderer,
+    OFFSCREEN_FORMAT,
 };
 use megu_client_gpu::subworld_render::SubWorldRenderBank;
 use megu_client_gpu::vanilla_assets_bridge::VanillaRuntimeAssets;
@@ -83,7 +84,9 @@ fn visual_renderer() -> Option<GpuRenderer> {
             OFFSCREEN_FORMAT,
         )),
         Err(error) => {
-            eprintln!("SKIP renderer visual GPU test: no wgpu adapter available ({error})");
+            skip_without_gpu(format!(
+                "renderer visual GPU test: no wgpu adapter available ({error})"
+            ));
             None
         }
     }
@@ -515,11 +518,11 @@ fn gpu_day_sky_matches_between_f32_and_f16() {
     use megu_client_gpu::renderer::{AdapterReport, GpuDevice};
 
     let Ok(ctx) = request_gpu_device(RenderBackendPreference::Auto, None, None) else {
-        eprintln!("SKIP sky readback: no wgpu adapter");
+        skip_without_gpu("sky readback: no wgpu adapter");
         return;
     };
     if !ctx.device.features().contains(wgpu::Features::SHADER_F16) {
-        eprintln!("SKIP sky readback: adapter lacks SHADER_F16");
+        skip_without_gpu("sky readback: adapter lacks SHADER_F16");
         return;
     }
 

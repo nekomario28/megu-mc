@@ -69,6 +69,7 @@ python3 tools/vanilla_graphics_facts.py --verify --mappings /path/to/client-1.21
 - 導出は2層です。`resource` 層は jar の JSON/PNG/mcmeta だけを読み、`bytecode` 層は jar の class を `javap` で逆アセンブルし、Mojang の固定 mappings で名前解決します。mappings は再配布できないので利用者が用意し、artifact には sha256 だけを残します。層の区別は artifact の `derivation` に節ごとに書きます。
 - `assets/vanilla_graphics_facts_1211.json` は他の `*_1211` と同じ **手元生成物**で、追跡しません（2.4）。追跡するのは digest だけの `tools/vanilla_graphics_facts.pin.json` です。`--verify` は pin と（あれば）artifact の両方を照合するので、生成器を変えたら `--write` して `extractor_version` を上げます。
 - `assets/blocks_1211.json` などと同じく、production コードは `include_bytes!` で埋め込まず実行時に読みます（`tools/provenance_check.py` の Gate G2）。
+- artifact が無いと、`tools/hardcode_guard_audit.py` の `vanilla_identifier_table`（vanilla content id の手書き表を拒否する規則）は語彙を読めずに**無効**になります。そのため `tools/vanilla_graphics_facts_gate.py` が guard より先に走ります。固定 client jar が**ある**機械で artifact が無い場合は赤で、`--fix`（または生成器の `--write`）を要求します。jar が無い公開 clean-room では「何が無効か」を `NOTICE` として出して緑です。同じ理由で、artifact が無い状態の `--update-baseline` は拒否します（`vanilla_tables` の全上限が0に下がり、規則が恒久的に切れたままになるため）。
 
 生成器と抽出器（`tools/vanilla_data/Extract.java`、`build_vanilla_data.py`）はこのツリーにあります。ただし、
 「生成器を手元で実行し、全テストが緑になること」は確認していません（NOT RUN。jar・Java 21・EULA同意が必要）。
@@ -153,6 +154,24 @@ grep -E '^python3 tests/' tests/verify.sh
 cargo test --locked -- --test-threads=1
 cargo test --locked ingress_guard -- --test-threads=1   # 例: モジュール単位の絞り込み
 ```
+
+絞った実行は「0件でも成功」します。filterが何にも当たらなくてもcargoは `running 0 tests` と
+`test result: ok. 0 passed` を出して exit 0 を返すためです。名前で選ぶ段は、実行された件数まで
+要求する契約を通してください（`tests/verify.sh` の graphics 段と同じ形）。
+
+```sh
+python3 tools/cargo_test_contract.py --min-executed 20 --expect-filter gpu_ -- \
+  cargo test --manifest-path client-gpu/Cargo.toml --locked -- gpu_
+```
+
+- `--min-executed` は「実行された」件数（passed + failed）の下限で、1未満は受け付けません。
+  0件の契約は、この道具がまさに拒否する偽の緑です。
+- `--max-ignored 0` は `#[ignore]` で park された選択を赤にします。`--expect-filter` は
+  filter を落として全体実行に広がった配線を赤にします。
+- GPU依存の見た目テストは、adapterが無いと `SKIP` を出して **pass** します。描画したフレームの
+  代わりにはならないので、画素が要る実行では `MEGU_REQUIRE_GPU=1` を付けてください。
+  その場合 `client-gpu/src/renderer.rs::skip_without_gpu` が panic し、skip は失敗になります。
+  通常のadapter無し環境（CIを含む）では未設定のままで、従来どおり skip します。
 
 全体の `cargo test` は、このガイドの作業では未実行です（NOT RUN。ビルド予算）。
 依存crateの取得（`cargo fetch --locked`）は成功しています。実行した範囲は

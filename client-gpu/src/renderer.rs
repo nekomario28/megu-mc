@@ -393,11 +393,103 @@ fn no_adapter_message(
     )
 }
 
+// ---------------------------------------------------------------------------
+// GPU-dependent test contract (`MEGU_REQUIRE_GPU`)
+// ---------------------------------------------------------------------------
+
+/// Parse the strict-mode switch. `None` (unset) and `""`/`"0"` mean "a host
+/// without an adapter may skip"; `"1"` means "a GPU-dependent test that did
+/// not run is a failure here". Any other spelling is a configuration error, not
+/// a truthy string: `MEGU_REQUIRE_GPU=yes` silently reading as "off" is the
+/// same false green as a skip.
+fn parse_require_gpu(value: Option<&str>) -> bool {
+    match value {
+        None | Some("") | Some("0") => false,
+        Some("1") => true,
+        Some(other) => panic!("MEGU_REQUIRE_GPU must be 0 or 1, got {other:?}"),
+    }
+}
+
+/// `true` when `MEGU_REQUIRE_GPU=1` asked this run for real GPU evidence.
+///
+/// A GPU-dependent visual test that returns early after printing SKIP reports
+/// `test result: ok` while rendering nothing, so a lane that wanted pixels
+/// cannot tell a rendered frame from an absent adapter. With this switch set
+/// the skip becomes a panic and the lane goes red instead.
+pub fn gpu_required() -> bool {
+    match std::env::var("MEGU_REQUIRE_GPU") {
+        Ok(value) => parse_require_gpu(Some(value.as_str())),
+        Err(std::env::VarError::NotPresent) => parse_require_gpu(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            panic!("MEGU_REQUIRE_GPU is not valid UTF-8")
+        }
+    }
+}
+
+/// The one owner of "this GPU-dependent test cannot run here".
+///
+/// Prints the skip a normal host is allowed to print, and panics under
+/// `MEGU_REQUIRE_GPU=1`. `client-gpu`'s test code must reach this instead of
+/// printing its own message: `tools/gpu_skip_audit.py` fails the build on a raw
+/// skip message anywhere in the crate's test tree (or on a test file that gates
+/// on a device without ever calling the owner), because a message-only skip can
+/// pass without an adapter and then cannot be turned into the failure strict
+/// mode promises.
+pub fn skip_without_gpu(detail: impl std::fmt::Display) {
+    if gpu_required() {
+        panic!(
+            "MEGU_REQUIRE_GPU=1: this GPU-dependent test did not run ({detail}); \
+             the visual path it guards is unproven on this host"
+        );
+    }
+    eprintln!("SKIP {detail}");
+}
+
+/// Request the device a GPU-dependent visual test needs, deciding once whether
+/// an unavailable adapter is a skip (ordinary host) or a failure (strict mode).
+///
+/// A device request that fails for any reason other than "no adapter" panics:
+/// that is a defect in the request path, not a host without a GPU, and turning
+/// it into a skip would be the silent fallback this seam exists to remove.
+pub fn gpu_device_for_test(pref: RenderBackendPreference) -> Option<GpuDevice> {
+    match request_gpu_device(pref, None, None) {
+        Ok(ctx) => Some(ctx),
+        Err(RendererError::NoAdapter(detail)) => {
+            skip_without_gpu(detail);
+            None
+        }
+        Err(error) => panic!("unexpected device error in a GPU test: {error}"),
+    }
+}
+
+#[cfg(test)]
+mod gpu_require_tests {
+    use super::parse_require_gpu;
+
+    /// Only the two documented spellings are a switch: `"yes"` is a
+    /// configuration error rather than a truthy read that could silently
+    /// disable the strictness the operator asked for.
+    #[test]
+    fn strict_mode_reads_only_zero_and_one() {
+        assert!(!parse_require_gpu(None));
+        assert!(!parse_require_gpu(Some("")));
+        assert!(!parse_require_gpu(Some("0")));
+        assert!(parse_require_gpu(Some("1")));
+    }
+
+    #[test]
+    #[should_panic(expected = "MEGU_REQUIRE_GPU must be 0 or 1")]
+    fn an_undocumented_spelling_is_a_configuration_error() {
+        parse_require_gpu(Some("yes"));
+    }
+}
+
 /// `true` when `device_type` is a CPU rasterizer (Microsoft WARP via
 /// `force_fallback_adapter`, or a lavapipe/llvmpipe device the platform
 /// offered anyway) — the session warns once at adapter negotiation.
 fn adapter_is_software_fallback(device_type: wgpu::DeviceType) -> bool {
     device_type == wgpu::DeviceType::Cpu
+
 }
 
 /// Clamp a `wgpu::Limits` request to the ceilings the renderer actually
@@ -18051,7 +18143,7 @@ mod tests {
         assert_eq!(sampler.mipmap_filter, wgpu::MipmapFilterMode::Nearest);
 
         let Ok(ctx) = request_gpu_device(RenderBackendPreference::Auto, None, None) else {
-            eprintln!("SKIP atlas format test: no wgpu adapter");
+            crate::renderer::skip_without_gpu("atlas format test: no wgpu adapter");
             return;
         };
         let mut renderer = GpuRenderer::new(ctx, OFFSCREEN_FORMAT);
@@ -18126,7 +18218,7 @@ mod tests {
     fn held_map_overlay_blits_rgba_only_inside_viewport() {
         let pref = RenderBackendPreference::Auto;
         if probe_adapters(pref).is_empty() {
-            eprintln!("SKIP held map GPU readback: no Vulkan/DX12 adapter");
+            crate::renderer::skip_without_gpu("held map GPU readback: no Vulkan/DX12 adapter");
             return;
         }
         let ctx = request_gpu_device(pref, None, None).unwrap();
@@ -18167,7 +18259,9 @@ mod tests {
         let ctx = match request_gpu_device(RenderBackendPreference::Auto, None, None) {
             Ok(ctx) => ctx,
             Err(RendererError::NoAdapter(msg)) => {
-                eprintln!("SKIP offscreen resource reuse: no wgpu adapter ({msg})");
+                crate::renderer::skip_without_gpu(format!(
+                    "offscreen resource reuse: no wgpu adapter ({msg})"
+                ));
                 return;
             }
             Err(error) => panic!("unexpected device error: {error}"),

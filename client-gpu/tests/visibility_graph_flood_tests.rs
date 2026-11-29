@@ -28,8 +28,8 @@
 use megu_client::protocol::{decode_chunk_packet, ClientPlayEvent, PlayEvent, TeleportSync};
 use megu_client_gpu::live_session::LiveSession;
 use megu_client_gpu::renderer::{
-    frustum_planes_from_view_proj, probe_adapters, request_gpu_device, GpuDevice, GpuRenderer,
-    OFFSCREEN_FORMAT,
+    frustum_planes_from_view_proj, probe_adapters, request_gpu_device, skip_without_gpu, GpuDevice,
+    GpuRenderer, OFFSCREEN_FORMAT,
 };
 use megu_client_gpu::Camera;
 use megu_client_mesh::{box_in_frustum, RenderBackendPreference, SectionCoord, EDGE};
@@ -114,7 +114,7 @@ fn session_with_columns(columns: &[(i32, i32, Option<i32>)]) -> LiveSession {
 /// graceful skip the other GPU-gated suites use).
 fn try_gpu() -> Option<GpuDevice> {
     if probe_adapters(RenderBackendPreference::Auto).is_empty() {
-        eprintln!("SKIP visibility-graph flood test: probe_adapters found 0 adapters");
+        skip_without_gpu("visibility-graph flood test: probe_adapters found 0 adapters");
         return None;
     }
     Some(

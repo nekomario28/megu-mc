@@ -16,7 +16,7 @@ use megu_client_gpu::live_session::hw_adaptive_engine::{
 };
 use megu_client_gpu::live_session::LiveSession;
 use megu_client_gpu::renderer::{
-    probe_adapters, request_gpu_device, GpuRenderer, OFFSCREEN_FORMAT,
+    probe_adapters, request_gpu_device, skip_without_gpu, GpuRenderer, OFFSCREEN_FORMAT,
 };
 use megu_client_gpu::Camera;
 use megu_client_mesh::builtin_shadow_wgsl::RenderScalePreset;
@@ -103,7 +103,7 @@ fn session_with_stone_chunks(chunks: &[(i32, i32)]) -> LiveSession {
 /// same graceful skip the live-session GPU tests use).
 fn try_gpu_renderer() -> Option<GpuRenderer> {
     if probe_adapters(RenderBackendPreference::Auto).is_empty() {
-        eprintln!("SKIP opt-wiring GPU test: probe_adapters found 0 adapters");
+        skip_without_gpu("opt-wiring GPU test: probe_adapters found 0 adapters");
         return None;
     }
     let ctx = request_gpu_device(RenderBackendPreference::Auto, None, None)

@@ -2,7 +2,7 @@
 
 use megu_client_gpu::aligned_copy_bytes_per_row;
 use megu_client_gpu::renderer::{
-    probe_adapters, request_gpu_device, FirstPersonUseKind, FirstPersonViewmodel,
+    probe_adapters, request_gpu_device, skip_without_gpu, FirstPersonUseKind, FirstPersonViewmodel,
 };
 use megu_client_gpu::viewmodel_pass::{
     build_viewmodel_geometry, viewmodel_pose, viewmodel_transform_chain,
@@ -434,7 +434,7 @@ fn invisible_viewmodel_emits_no_geometry() {
 #[test]
 fn pass_encodes_visible_pixels_on_real_headless_gpu_when_available() {
     if probe_adapters(RenderBackendPreference::Auto).is_empty() {
-        eprintln!("SKIP viewmodel GPU smoke: no wgpu adapter available");
+        skip_without_gpu("viewmodel GPU smoke: no wgpu adapter available");
         return;
     }
     let ctx = request_gpu_device(RenderBackendPreference::Auto, None, None)

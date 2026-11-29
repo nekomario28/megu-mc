@@ -34,7 +34,9 @@
 `gate_scripts.py` のように**偽のバックエンド**を temp に置くテストがある。あれが固定するのは
 gate の配線と exit contract であって、実ツールの正しさではない。実ツール側は
 `native_cargo_gate.py`（filter が0件でも cargo は exit 0 を返すので「実行されたこと」を別に要求する）
-と `tools/mutation_check.sh`（実装を壊して赤を要求する）が担う。
+と `tools/mutation_check.sh`（実装を壊して赤を要求する）が担う。名前で絞る段の一般形は
+`tools/cargo_test_contract.py`（実行件数の下限・`#[ignore]` の上限・`FAILED` 要約＋exit 0 を赤にする）
+で、`verify.sh` の graphics 段と adapter の絞り込み段がこれを通る。
 
 ## native 段を新人の smoke にしない理由
 

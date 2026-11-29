@@ -64,6 +64,15 @@ python3 tests/java_toolchain_test.py
 python3 tests/vanilla_java_test.py
 python3 tests/export_block_registry_assets_test.py
 python3 tests/vanilla_graphics_facts_test.py
+python3 tests/vanilla_graphics_facts_gate_test.py
+# The GPU-dependent visual tests are the crate's own evidence that it renders.
+# A test that finds no adapter prints SKIP and passes, so the skip message has
+# one owner (client-gpu/src/renderer.rs::skip_without_gpu) and this audit fails
+# on a new raw message or a device gate that never reaches it. `MEGU_REQUIRE_GPU=1`
+# turns every such skip into a failure for a run that was asked for pixels.
+python3 tools/gpu_skip_audit.py
+python3 tests/gpu_skip_audit_test.py
+python3 tests/cargo_test_contract_test.py
 python3 tests/forest_stage_check_test.py
 python3 tests/container_oracle_test.py
 python3 tests/surface_oracle_test.py
@@ -166,7 +175,11 @@ python3 tools/opt_wiring_audit.py
 python3 tests/wiring_connectivity_audit_test.py
 python3 tools/wiring_connectivity_audit.py
 # The hardcode and security-invariant audits are real gates, not reports: both
-# fail closed on a weakened guard or a new violation class.
+# fail closed on a weakened guard or a new violation class. The hardcode guard
+# reads its vanilla-identifier vocabulary from a gitignored local artifact, so
+# the facts gate runs first: on a tree that has the pinned client jar but no
+# artifact the rule would be off, and that is a failure rather than a pass.
+python3 tools/vanilla_graphics_facts_gate.py
 python3 tools/hardcode_guard_audit.py
 python3 tests/hardcode_guard_test.py
 python3 tools/playblocker_guard_audit.py
@@ -231,6 +244,14 @@ cargo test --manifest-path wasm-mod-runtime/Cargo.toml --offline --locked -j 2
 cargo test --manifest-path state-store/Cargo.toml --offline --locked -j 2
 cargo test --manifest-path server-files/Cargo.toml --offline --locked -j 2
 cargo test --manifest-path core/Cargo.toml --offline --locked -j 2
+
+echo "== graphics test contract"
+# A focused filter that matches no test exits 0 (`running 0 tests`, "test result:
+# ok. 0 passed"), so a renamed or deleted GPU test would read as a green stage.
+# The wrapper requires the run to have executed at least the tests named here and
+# to have parked none of them; MEGU_REQUIRE_GPU=1 additionally turns "no adapter,
+# so skip" into a failure (client-gpu/src/renderer.rs::skip_without_gpu).
+python3 tools/cargo_test_contract.py --min-executed 20 --max-ignored 0 --expect-filter gpu_ --label "client-gpu graphics" -- cargo test --manifest-path client-gpu/Cargo.toml --offline --locked -j 2 -- gpu_
 
 echo "== tools crates"
 cargo check --manifest-path tools/palette_bench/Cargo.toml --offline --locked -j 2
@@ -320,10 +341,10 @@ echo "== adapter checks"
 cargo check --offline --locked -j 2 --features fabric-probe
 cargo check --offline --locked -j 2 --features neoforge-events
 cargo check --offline --locked -j 2 --features create-offload
-cargo test --offline --locked -j 2 --features create-offload -- --test-threads=1 aeronautics_and_dim_bridge_tests
+python3 tools/cargo_test_contract.py --min-executed 1 --label "create-offload aeronautics bridge" -- cargo test --offline --locked -j 2 --features create-offload -- --test-threads=1 aeronautics_and_dim_bridge_tests
 cargo check --offline --locked -j 2 --features mod-suite
-cargo test --offline --locked -j 2 --features mod-suite -- --test-threads=1 wire_mods_
-cargo test --offline --locked -j 2 --features mod-suite -- --test-threads=1 live_mod_bridge
+python3 tools/cargo_test_contract.py --min-executed 1 --label "mod-suite wire" -- cargo test --offline --locked -j 2 --features mod-suite -- --test-threads=1 wire_mods_
+python3 tools/cargo_test_contract.py --min-executed 1 --label "mod-suite live bridge" -- cargo test --offline --locked -j 2 --features mod-suite -- --test-threads=1 live_mod_bridge
 
 # Last, because it is the slowest: prove the gates can still fail. A suite that is green over a gate
 # that cannot fail reports safety it does not have, and this is the only check that would notice.
