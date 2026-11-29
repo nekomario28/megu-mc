@@ -33,7 +33,8 @@ use crate::sound_assets::{
     SoundEventRegistry, SoundLibrary, SoundSourceData, MIX_SAMPLE_RATE,
 };
 use crate::spatial_audio::{
-    ListenerPose, SharedListenerFdnBus, SoundSource, SpatialAudioEngine, SpatialAudioPreset,
+    vanilla_spatial_gains, ListenerPose, SharedListenerFdnBus, SoundSource, SpatialAudioEngine,
+    SpatialAudioPreset,
 };
 
 /// PCM format every sink consumes: signed 16-bit stereo interleaved at
@@ -1846,6 +1847,10 @@ fn sound_scalars(
 /// slider in addition to Master.
 pub const SOUND_CATEGORY_PLAYERS: i32 = 7;
 
+/// Vanilla sound-source id for the Music channel — used by the voice-steal
+/// priority table alongside [`SOUND_CATEGORY_PLAYERS`].
+const SOUND_CATEGORY_MUSIC: i32 = 1;
+
 /// Base of the caller-assigned `voice_id` space used for foley voices on
 /// the dedicated-mix-thread path — high enough never to collide with
 /// protocol-derived voice ids (irrelevant for the 2D bypass, but kept
@@ -2731,8 +2736,13 @@ impl AudioRuntime {
                 (pos[1] + 1.62) as f32, // feet -> eye height
                 pos[2] as f32,
             ],
-            yaw_deg: self.listener_yaw,
-            pitch_deg: self.listener_pitch,
+            // Vanilla wire yaw/pitch → engine-space angles: the engine's
+            // `spherical()` basis is the exact negation of the vanilla look
+            // vector (see `ListenerPose`), so without this the left/right
+            // ears and the elevation shelf are mirrored for every nonzero
+            // look angle.
+            yaw_deg: -self.listener_yaw,
+            pitch_deg: -self.listener_pitch,
             velocity,
             submerged: false,
         });
@@ -3023,9 +3033,11 @@ pub enum AudioCmd {
         pos: [f32; 3],
         /// Velocity in blocks/second for Doppler.
         vel: [f32; 3],
-        /// Horizontal facing, degrees.
+        /// Horizontal facing in vanilla wire degrees (positive turns right
+        /// toward -X); negated into engine space on receipt.
         yaw_deg: f32,
-        /// Vertical facing, degrees.
+        /// Vertical facing in vanilla wire degrees (positive looks down);
+        /// negated into engine space on receipt.
         pitch_deg: f32,
         /// `true` when the listener's ears are submerged.
         submerged: bool,
@@ -3067,6 +3079,15 @@ pub enum AudioCmd {
         categories: [f32; 10],
         /// `qol.max_volume_cap` bus ceiling.
         max_volume_cap: f32,
+    },
+    /// Retune the voice spatialization tier — the dedicated-thread mirror
+    /// of `set_spatial_audio_preset` on the synchronous `SoundMixer`.
+    /// Applies to voices admitted after the command drains; voices already
+    /// sounding keep the engine (or vanilla path) they were admitted with,
+    /// so a preset flip never clicks a live sound off mid-phrase.
+    SetPreset {
+        /// New spatialization quality tier (`Off` = vanilla bypass).
+        preset: SpatialAudioPreset,
     },
     /// Latest tracked pose for an entity-bound voice.
     UpdateEntityPos {
@@ -3234,12 +3255,26 @@ struct MixVoiceSlot {
     cursor: f64,
     /// Frames advanced per output sample (= clamped pitch).
     step: f64,
-    /// Post-clamp mix gain (`volume.clamp(0.0, 1.0)`).
+    /// Post-clamp mix gain (`volume.clamp(0.0, 1.0)` times the master and
+    /// category sliders).
     gain: f32,
     entity_id: Option<i32>,
-    /// Spatializer — `Some` for 3D voices, `None` for the 2D bypass.
+    /// Spatializer — `Some` for 3D voices, `None` for the 2D bypass and for
+    /// vanilla-mode 3D voices (see `vanilla_range_m`).
     engine: Option<SpatialAudioEngine>,
     position: [f32; 3],
+    /// Vanilla sound-source id (`0..=9`) — steal priority and `SetVolumes`
+    /// bookkeeping.
+    category: i32,
+    /// Normalized vanilla audible range (`attenuation_distance *
+    /// max(volume, 1)`; `INFINITY` = unbounded). Used by the steal metric
+    /// and, when `vanilla_range_m` is set, the distance fade.
+    audible_range_m: f32,
+    /// `Some(max_range)` for a 3D voice admitted while the spatial preset is
+    /// disabled: it renders through [`vanilla_spatial_gains`] — linear
+    /// range fade + stereo pan, zero spatial DSP — exactly like vanilla
+    /// OpenAL positional audio. `None` for spatialized and 2D voices.
+    vanilla_range_m: Option<f32>,
 }
 
 impl MixVoiceSlot {
@@ -3255,6 +3290,9 @@ impl MixVoiceSlot {
             entity_id: None,
             engine: None,
             position: [0.0; 3],
+            category: 0,
+            audible_range_m: f32::INFINITY,
+            vanilla_range_m: None,
         }
     }
 
@@ -3324,20 +3362,43 @@ impl MixVoiceSlot {
     }
 }
 
-/// Slot for a new voice: the first inactive slot, else the slot with the
-/// oldest admission order (the steal victim when all 64 are busy).
-fn voice_slot_index(slots: &[MixVoiceSlot; AUDIO_MIX_VOICE_SLOTS]) -> usize {
-    slots
-        .iter()
-        .position(|s| !s.active)
-        .unwrap_or_else(|| {
-            slots
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, s)| s.order)
-                .map(|(i, _)| i)
-                .unwrap_or(0)
-        })
+/// Voice-steal protection rank: pure 2D bypass voices (music/UI/global)
+/// outrank category-protected world sounds, which outrank everything else.
+/// The vanilla channel ids are stable wire facts: `1` = music, `7` =
+/// players (hurt/death/own footsteps and other body sounds).
+fn steal_rank(slot: &MixVoiceSlot) -> u8 {
+    if slot.engine.is_none() && slot.vanilla_range_m.is_none() {
+        2
+    } else if slot.category == SOUND_CATEGORY_MUSIC || slot.category == SOUND_CATEGORY_PLAYERS {
+        1
+    } else {
+        0
+    }
+}
+
+/// Perceived loudness for the steal metric: admission gain times the
+/// vanilla linear range fade at the listener's current position — a
+/// distant ambient loop and an out-of-range voice both measure ~0 and are
+/// exactly the sounds stealing should cut first. 2D bypass voices have no
+/// meaningful position, so their raw gain stands in.
+fn steal_loudness(slot: &MixVoiceSlot, listener_pos: [f32; 3]) -> f32 {
+    if slot.engine.is_none() && slot.vanilla_range_m.is_none() {
+        return slot.gain;
+    }
+    let dx = slot.position[0] - listener_pos[0];
+    let dy = slot.position[1] - listener_pos[1];
+    let dz = slot.position[2] - listener_pos[2];
+    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+    let fade = if slot.audible_range_m.is_finite() && slot.audible_range_m > 0.0 {
+        if dist.is_finite() {
+            (1.0 - dist / slot.audible_range_m).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    } else {
+        1.0
+    };
+    slot.gain * fade
 }
 
 /// The deterministic mixing core the dedicated thread drives. Owns the
@@ -3486,6 +3547,7 @@ impl AudioMixCore {
                 categories,
                 max_volume_cap,
             } => self.set_voice_volumes(master, categories, max_volume_cap),
+            AudioCmd::SetPreset { preset } => self.preset = preset,
             AudioCmd::UpdateEntityPos {
                 entity_id,
                 pos,
@@ -3508,7 +3570,9 @@ impl AudioMixCore {
     }
 
     /// `UpdateListener`: store the pose and fan it out to every live
-    /// spatialized voice's engine.
+    /// spatialized voice's engine. `yaw_deg`/`pitch_deg` arrive as vanilla
+    /// wire angles and are negated into the engine's look convention here —
+    /// the same conversion `AudioRuntime::update_listener` applies.
     fn set_listener_pose(
         &mut self,
         pos: [f32; 3],
@@ -3519,8 +3583,8 @@ impl AudioMixCore {
     ) {
         self.listener = ListenerPose {
             position: pos,
-            yaw_deg,
-            pitch_deg,
+            yaw_deg: -yaw_deg,
+            pitch_deg: -pitch_deg,
             velocity: vel,
             submerged,
         };
@@ -3596,12 +3660,34 @@ impl AudioMixCore {
         }
     }
 
-    /// Admit one decoded clip into a slot (free slot first, oldest-slot
-    /// steal when all 64 are busy). Runs on the command path only.
+    /// Slot for a new voice: the first inactive slot, else the steal
+    /// victim — lowest [`steal_rank`] first (unprotected ambient before
+    /// music/players-category and 2D bypass), then quietest perceived
+    /// loudness at the current listener, then oldest admission order.
+    /// Deterministic: the same slot state always yields the same victim.
+    fn slot_for_admission(&self) -> usize {
+        if let Some(i) = self.slots.iter().position(|s| !s.active) {
+            return i;
+        }
+        let listener_pos = self.listener.position;
+        self.slots
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                (steal_rank(a), steal_loudness(a, listener_pos), a.order)
+                    .partial_cmp(&(steal_rank(b), steal_loudness(b, listener_pos), b.order))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    }
+
+    /// Admit one decoded clip into a slot (free slot first, priority steal
+    /// when all 64 are busy). Runs on the command path only.
     fn admit_voice(&mut self, voice: PendingVoice) {
         self.order += 1;
         let order = self.order;
-        let idx = voice_slot_index(&self.slots);
+        let idx = self.slot_for_admission();
         // Entity-bound voices start at the latest tracked pose when the
         // command's position is still the caller's best guess — the same
         // fallback the synchronous mixer applies.
@@ -3620,11 +3706,28 @@ impl AudioMixCore {
         let gain =
             (gain * self.master_gain * self.category_gain[voice.category.clamp(0, 9) as usize])
                 .clamp(0.0, 1.0);
-        let engine = if voice.is_2d {
+        // Vanilla range law `attenuation_distance * max(volume, 1.0)`,
+        // normalized once: non-finite or non-positive means unbounded —
+        // the same rule `SpatialAudioEngine::set_max_range` applies.
+        let raw_range = voice.attenuation_distance * voice.volume.max(1.0);
+        let audible_range_m = if raw_range.is_finite() && raw_range > 0.0 {
+            raw_range
+        } else {
+            f32::INFINITY
+        };
+        // Spatial preset disabled → vanilla OpenAL positional rendering:
+        // linear range fade + stereo pan through `vanilla_spatial_gains`,
+        // no ITD/head-shadow/occlusion/reverb. 2D voices keep the stereo
+        // bypass either way.
+        let vanilla_range_m = if voice.is_2d || self.preset.enabled() {
+            None
+        } else {
+            Some(audible_range_m)
+        };
+        let engine = if voice.is_2d || vanilla_range_m.is_some() {
             None
         } else {
             let mut engine = SpatialAudioEngine::new(self.sample_rate, self.preset);
-            // Vanilla range law: `attenuation_distance * max(volume, 1.0)`.
             engine.set_max_range(voice.attenuation_distance * voice.volume.max(1.0));
             engine.set_source(SoundSource { position, velocity });
             // Default open-air scene until a Lane B worker posts
@@ -3644,6 +3747,9 @@ impl AudioMixCore {
             entity_id: voice.entity_id,
             engine,
             position,
+            category: voice.category,
+            audible_range_m,
+            vanilla_range_m,
         };
     }
 
@@ -3672,6 +3778,23 @@ impl AudioMixCore {
                 for f in 0..AUDIO_MIX_BLOCK_FRAMES {
                     self.mix_f32[2 * f] += self.stereo_scratch[2 * f] * gain;
                     self.mix_f32[2 * f + 1] += self.stereo_scratch[2 * f + 1] * gain;
+                }
+            } else if let Some(range) = slot.vanilla_range_m {
+                // Vanilla-mode 3D voice: mono downmix → linear range fade +
+                // sin-azimuth stereo pan, recomputed per block so listener
+                // turns track live. Gains already include `slot.gain`.
+                let listener = self.listener;
+                let (gl, gr) = vanilla_spatial_gains(
+                    &listener,
+                    slot.position,
+                    range,
+                    slot.gain,
+                );
+                slot.render_mono(&mut self.mono_scratch);
+                for f in 0..AUDIO_MIX_BLOCK_FRAMES {
+                    let s = self.mono_scratch[f];
+                    self.mix_f32[2 * f] += s * gl;
+                    self.mix_f32[2 * f + 1] += s * gr;
                 }
             } else {
                 slot.render_2d(&mut self.mix_f32);
@@ -4537,5 +4660,265 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         rt.finish();
+    }
+
+    // ------------------------------------------------------------------
+    // DSP root-cause: listener-angle ingestion, vanilla bypass, voice steal
+    // ------------------------------------------------------------------
+
+    /// Sink that retains every pushed s16 block for offline assertions.
+    struct CaptureSink {
+        blocks: Arc<Mutex<Vec<i16>>>,
+    }
+
+    impl AudioSink for CaptureSink {
+        fn push(&mut self, pcm: &[i16]) -> Result<(), String> {
+            self.blocks.lock().unwrap().extend_from_slice(pcm);
+            Ok(())
+        }
+        fn label(&self) -> &'static str {
+            "capture"
+        }
+        fn requires_realtime_cadence(&self) -> bool {
+            false
+        }
+    }
+
+    fn rms_channel(pcm: &[i16], ch: usize) -> f64 {
+        let mut sum = 0.0_f64;
+        let mut n = 0usize;
+        for frame in pcm.as_chunks::<2>().0 {
+            let s = f64::from(frame[ch]);
+            sum += s * s;
+            n += 1;
+        }
+        (sum / n.max(1) as f64).sqrt()
+    }
+
+    fn mono_tone(frames: usize) -> Arc<DecodedPcm> {
+        Arc::new(DecodedPcm::Mono(
+            (0..frames)
+                .map(|i| (i as f32 * 0.05).sin() * 0.5)
+                .collect(),
+        ))
+    }
+
+    fn play_cmd(voice_id: u64, pcm: &Arc<DecodedPcm>, pos: [f32; 3], category: i32) -> AudioCmd {
+        AudioCmd::PlayDecoded {
+            voice_id,
+            pcm: Arc::clone(pcm),
+            pos,
+            entity_id: None,
+            volume: 1.0,
+            pitch: 1.0,
+            attenuation_distance: 16.0,
+            is_2d: false,
+            category,
+        }
+    }
+
+    /// Vanilla wire yaw/pitch must be negated into the engine's look
+    /// convention at BOTH ingestion seams — without this every nonzero
+    /// look angle mirrors left/right (and up/down) in the spatializer.
+    #[test]
+    fn listener_ingestion_negates_vanilla_angles() {
+        let mut core = AudioMixCore::new(
+            Box::new(NullSink::default()),
+            &AudioMixThreadOptions::default(),
+        );
+        core.set_listener_pose([0.0, 64.0, 0.0], [0.0; 3], 37.0, -12.0, false);
+        assert_eq!(core.listener.yaw_deg, -37.0, "vanilla yaw must negate");
+        assert_eq!(core.listener.pitch_deg, 12.0, "vanilla pitch must negate");
+
+        // The synchronous runtime path applies the same conversion.
+        let mut rt = foley_runtime(1.0);
+        rt.update_listener([0.0, 64.0, 0.0], Some(90.0), Some(45.0));
+        // Drive one subtitle/spatial evaluation through the mixer to prove
+        // the stored pose reached the engine convention: a source dead
+        // ahead of vanilla yaw 90 (facing -X) must cue Center, not Behind.
+        rt.mixer.submit(PlaySoundEvent {
+            label: "test.probe".to_string(),
+            pcm: Arc::new(vec![0.1; 480]),
+            stereo_pcm: None,
+            is_placeholder: false,
+            category: 3,
+            position: Some([-5.0, 64.0, 0.0]),
+            entity_id: None,
+            volume: 1.0,
+            pitch: 1.0,
+            seed: 0,
+            max_range_m: f32::INFINITY,
+        });
+        rt.pump_frames(64);
+        let cues = rt.mixer.drain_spatial_subtitle_cues();
+        assert!(
+            !cues.is_empty(),
+            "a positioned voice must emit a spatial subtitle cue"
+        );
+        assert!(
+            cues.iter().all(|c| {
+                matches!(
+                    c.direction,
+                    crate::spatial_audio::SubtitleDirection::Center
+                        | crate::spatial_audio::SubtitleDirection::Right
+                )
+            }),
+            "vanilla yaw 90 facing -X: source at -X is dead ahead — got {cues:?}"
+        );
+        rt.finish();
+    }
+
+    /// With the spatial preset disabled, a 3D voice must still get vanilla
+    /// OpenAL behavior: linear `1 - dist/max_range` attenuation and stereo
+    /// panning — and absolutely no reverb tail.
+    #[test]
+    fn vanilla_mode_applies_rolloff_pan_and_zero_reverb_tail() {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let mut core = AudioMixCore::new(
+            Box::new(CaptureSink {
+                blocks: Arc::clone(&captured),
+            }),
+            &AudioMixThreadOptions {
+                preset: SpatialAudioPreset::Off,
+                ..AudioMixThreadOptions::default()
+            },
+        );
+        let ring = AudioCmdRing::new(AUDIO_CMD_RING_CAPACITY);
+        let telemetry = AudioMixTelemetry::default();
+        // Vanilla yaw 0 faces +Z; the right ear is -X.
+        assert!(ring.try_push(AudioCmd::UpdateListener {
+            pos: [0.0, 64.0, 0.0],
+            vel: [0.0; 3],
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            submerged: false,
+        }));
+        // Short tone so the voice ends inside the capture window.
+        let pcm = Arc::new(DecodedPcm::Mono(vec![0.5; 480]));
+        // Right-side source at -X, 4 m out (well inside 16 m range).
+        assert!(ring.try_push(play_cmd(1, &pcm, [-4.0, 64.0, 0.0], 3)));
+        for _ in 0..12 {
+            core.step_one_block(&ring, &telemetry);
+        }
+        let pcm_i16 = captured.lock().unwrap().clone();
+        assert!(pcm_i16.len() > 2048, "capture too short: {}", pcm_i16.len());
+        let l = rms_channel(&pcm_i16, 0);
+        let r = rms_channel(&pcm_i16, 1);
+        assert!(
+            r > l * 1.5,
+            "vanilla mode must pan right-side source to R: L={l} R={r}"
+        );
+        // The voice (480 frames ≈ 10 ms) ended inside block 1 — every sample
+        // after it must be digital silence: no reverb tail, no ringing.
+        let tail_start = 8 * AUDIO_MIX_BLOCK_SAMPLES; // ~21 ms in
+        let tail = &pcm_i16[tail_start..];
+        assert!(
+            tail.iter().all(|&s| s == 0),
+            "vanilla mode emitted a tail: {} nonzero samples",
+            tail.iter().filter(|&&s| s != 0).count()
+        );
+        assert!(
+            core.reverb_bus_dormant(),
+            "vanilla voices must never seed the reverb bus"
+        );
+
+        // Distance law: a second voice at 15.9 m (fade ≈ 0.006) is ~silent
+        // while a 1 m voice is full level — measure via fresh captures.
+        captured.lock().unwrap().clear();
+        assert!(ring.try_push(play_cmd(2, &mono_tone(4096), [0.0, 64.0, 15.9], 3)));
+        for _ in 0..4 {
+            core.step_one_block(&ring, &telemetry);
+        }
+        let far = rms_channel(&captured.lock().unwrap(), 0);
+        captured.lock().unwrap().clear();
+        assert!(ring.try_push(play_cmd(3, &mono_tone(4096), [0.0, 64.0, 1.0], 3)));
+        for _ in 0..4 {
+            core.step_one_block(&ring, &telemetry);
+        }
+        let near = rms_channel(&captured.lock().unwrap(), 0);
+        assert!(
+            far < near * 0.2,
+            "vanilla linear fade wrong: near={near} far={far}"
+        );
+    }
+
+    /// Voice stealing must cut distant ambient spam before it can ever
+    /// touch a protected voice (players category = hurt/footsteps).
+    #[test]
+    fn voice_steal_spares_protected_categories() {
+        let mut core = AudioMixCore::new(
+            Box::new(NullSink::default()),
+            &AudioMixThreadOptions::default(),
+        );
+        let ring = AudioCmdRing::new(AUDIO_CMD_RING_CAPACITY);
+        let telemetry = AudioMixTelemetry::default();
+        assert!(ring.try_push(AudioCmd::UpdateListener {
+            pos: [0.0, 64.0, 0.0],
+            vel: [0.0; 3],
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            submerged: false,
+        }));
+        // Fill every slot with distant ambient (weather category, ~140 m
+        // out — far outside its 16 m range, i.e. perceived loudness 0).
+        let tone = mono_tone(48_000);
+        for id in 1..=AUDIO_MIX_VOICE_SLOTS as u64 {
+            assert!(ring.try_push(play_cmd(id, &tone, [100.0, 64.0, 100.0], 3)));
+        }
+        // One protected voice: players category, 2 m away.
+        assert!(ring.try_push(play_cmd(
+            1000,
+            &tone,
+            [2.0, 64.0, 0.0],
+            SOUND_CATEGORY_PLAYERS
+        )));
+        // Admission is metered at 16/block — 65 voices need 5 blocks.
+        for _ in 0..8 {
+            core.step_one_block(&ring, &telemetry);
+        }
+        assert_eq!(
+            core.slots.iter().filter(|s| s.active).count(),
+            AUDIO_MIX_VOICE_SLOTS,
+            "all slots should be sounding after the steal"
+        );
+        assert!(
+            core.slots
+                .iter()
+                .any(|s| s.active && s.voice_id == 1000),
+            "protected players-category voice must survive admission"
+        );
+        // Now flood with more ambient: the protected voice must STILL be
+        // there — steals keep eating rank-0 slots.
+        for id in 2000..2016u64 {
+            assert!(ring.try_push(play_cmd(id, &tone, [100.0, 64.0, 100.0], 3)));
+        }
+        for _ in 0..4 {
+            core.step_one_block(&ring, &telemetry);
+        }
+        assert!(
+            core.slots
+                .iter()
+                .any(|s| s.active && s.voice_id == 1000),
+            "protected voice was stolen by ambient spam"
+        );
+        // And a 2D bypass voice (music/UI) is the last thing to go.
+        assert!(ring.try_push(AudioCmd::PlayDecoded {
+            voice_id: 3000,
+            pcm: Arc::clone(&tone),
+            pos: [0.0; 3],
+            entity_id: None,
+            volume: 1.0,
+            pitch: 1.0,
+            attenuation_distance: 0.0,
+            is_2d: true,
+            category: SOUND_CATEGORY_MUSIC,
+        }));
+        for _ in 0..4 {
+            core.step_one_block(&ring, &telemetry);
+        }
+        assert!(
+            core.slots.iter().any(|s| s.active && s.voice_id == 3000),
+            "2D bypass voice must outrank every 3D voice in stealing"
+        );
     }
 }

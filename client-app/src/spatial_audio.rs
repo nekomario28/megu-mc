@@ -1801,15 +1801,20 @@ impl<'w> AcousticTracer<'w> {
 // Real-time DSP
 // ---------------------------------------------------------------------------
 
-/// Listener pose in world space. `yaw_deg = 0` faces +Z and positive yaw
-/// rotates toward -X (Minecraft-style); `pitch_deg > 0` looks up.
+/// Listener pose in world space. The engine's look convention is
+/// `yaw_deg = 0` faces +Z with positive yaw rotating toward +X, and
+/// `pitch_deg > 0` looks up — the exact negation of the vanilla wire
+/// angles (vanilla yaw positive turns right toward -X, vanilla pitch
+/// positive looks down). `AudioRuntime::update_listener` and
+/// `AudioCmd::UpdateListener` negate the vanilla degrees at ingestion,
+/// so producers always hand this struct engine-space angles.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ListenerPose {
     /// Ear position in block coordinates (typically eye height).
     pub position: [f32; 3],
-    /// Horizontal facing, degrees; 0 = +Z, positive turns right (-X).
+    /// Horizontal facing, engine degrees; 0 = +Z, positive turns toward +X.
     pub yaw_deg: f32,
-    /// Vertical facing, degrees; positive looks up.
+    /// Vertical facing, engine degrees; positive looks up.
     pub pitch_deg: f32,
     /// Velocity in blocks/second, for Doppler.
     pub velocity: [f32; 3],
@@ -2671,20 +2676,7 @@ impl SpatialAudioEngine {
             return (0.0, 0.0, 0.0);
         }
         let u = [d[0] / dist, d[1] / dist, d[2] / dist];
-        let (yaw, pitch) = (
-            self.listener.yaw_deg.to_radians(),
-            self.listener.pitch_deg.to_radians(),
-        );
-        let (sy, cy) = yaw.sin_cos();
-        let (sp, cp) = pitch.sin_cos();
-        let fwd = [cp * sy, sp, cp * cy];
-        let mut right = cross3(fwd, [0.0, 1.0, 0.0]);
-        if norm3(right) < 1e-6 {
-            right = [cy, 0.0, -sy];
-        } else {
-            right = normalize3(right);
-        }
-        let up = cross3(right, fwd);
+        let (fwd, right, up) = listener_basis(self.listener.yaw_deg, self.listener.pitch_deg);
         let rel_x = dot3(u, right);
         let rel_y = dot3(u, up);
         let rel_z = dot3(u, fwd);
@@ -2822,10 +2814,18 @@ impl SpatialAudioEngine {
             1.0
         };
         // Re-anchor the read offset near its geometric delay; the drift term
-        // continues from wherever Doppler left it.
+        // continues from wherever Doppler left it. The lower bound keeps the
+        // direct path from ever arriving more than 4 samples ahead of the
+        // geometric delay (the pinned fresh-engine anchor is `base - 4`);
+        // the upper bound is the history ring itself — the old fixed `+256`
+        // cap (~5.3 ms) silently discarded legitimate receding-source delay
+        // on every geometry update while a closer source was still free to
+        // run to the ring edge.
+        let max_off = (self.hist_mask - 64) as f32;
         let drift = self.read_off - self.base_delay;
         self.read_off =
-            (self.base_delay + drift.clamp(-4.0, 256.0)).clamp(8.0, (self.hist_mask - 64) as f32);
+            (self.base_delay + drift.clamp(-4.0, max_off - self.base_delay))
+                .clamp(8.0, max_off);
     }
 
     /// Fractional read of the shared mono history `off` samples behind the
@@ -3137,4 +3137,425 @@ fn rotate_yaw(dir: [f32; 3], yaw_deg: f32) -> [f32; 3] {
     let fwd = [sy, 0.0, cy];
     let right = normalize3(cross3(fwd, [0.0, 1.0, 0.0]));
     [dot3(dir, right), dir[1], dot3(dir, fwd)]
+}
+
+/// Orthonormal listener look basis `(forward, right, up)` for engine-space
+/// `yaw_deg`/`pitch_deg` (see [`ListenerPose`]). `right = cross(forward,
+/// world_up)` so a source at `+right` lateralizes to the RIGHT ear; the
+/// degenerate straight-up/down fallback keeps the same yaw-plane right
+/// vector instead of mirroring the ears.
+fn listener_basis(yaw_deg: f32, pitch_deg: f32) -> ([f32; 3], [f32; 3], [f32; 3]) {
+    let (yaw, pitch) = (yaw_deg.to_radians(), pitch_deg.to_radians());
+    let (sy, cy) = yaw.sin_cos();
+    let (sp, cp) = pitch.sin_cos();
+    let fwd = [cp * sy, sp, cp * cy];
+    let mut right = cross3(fwd, [0.0, 1.0, 0.0]);
+    if norm3(right) < 1e-6 {
+        // Looking straight up/down: `cross(fwd, up)` vanishes — fall back
+        // to the yaw-plane right `[-cy, 0, sy]`, the `cp -> 0` limit of
+        // `normalize3(cross3(fwd, up))`. (The previous `[cy, 0, -sy]`
+        // fallback was its exact negation and swapped the ears at
+        // pitch = +/-90 degrees.)
+        right = [-cy, 0.0, sy];
+    } else {
+        right = normalize3(right);
+    }
+    let up = cross3(right, fwd);
+    (fwd, right, up)
+}
+
+/// Vanilla-bypass spatialization for the `SpatialAudioPreset::Off` path:
+/// linear distance attenuation `1 - dist / max_range_m` plus an
+/// equal-power sin-azimuth stereo pan — the audible result of vanilla
+/// OpenAL positional playback without any of the spatial DSP (no ITD,
+/// no head shadow, no occlusion filters, no reverb). Returns
+/// `(left_gain, right_gain)` already scaled by `voice_gain`.
+///
+/// A source due right (`az = +pi/2`) produces `R > L`, due left `L > R`,
+/// and dead ahead/behind an identical `L == R` pair; `max_range_m`
+/// non-finite or non-positive means "no range fade" (the same rule
+/// `SpatialAudioEngine::set_max_range` applies).
+pub fn vanilla_spatial_gains(
+    listener: &ListenerPose,
+    source_pos: [f32; 3],
+    max_range_m: f32,
+    voice_gain: f32,
+) -> (f32, f32) {
+    let d = sub3(source_pos, listener.position);
+    let dist = norm3(d);
+    if !dist.is_finite() || dist < 1e-6 {
+        // Coincident source: centered, no fade.
+        return (voice_gain.max(0.0), voice_gain.max(0.0));
+    }
+    let u = [d[0] / dist, d[1] / dist, d[2] / dist];
+    let (fwd, right, _) = listener_basis(listener.yaw_deg, listener.pitch_deg);
+    let rel_x = dot3(u, right);
+    let rel_z = dot3(u, fwd);
+    // sin(azimuth): +1 dead right, -1 dead left, 0 both ahead and behind —
+    // no rear branch-cut flip the way `atan2` panning has.
+    let pan = (rel_x.atan2(rel_z)).sin().clamp(-1.0, 1.0);
+    let range_fade = if max_range_m.is_finite() && max_range_m > 0.0 {
+        (1.0 - dist / max_range_m).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let g = voice_gain.max(0.0) * range_fade;
+    (
+        g * ((1.0 - pan) * 0.5).sqrt(),
+        g * ((1.0 + pan) * 0.5).sqrt(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// DSP root-cause regression tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod dsp_root_cause_tests {
+    use super::*;
+    use std::f32::consts::PI;
+
+    const FS: u32 = 48_000;
+
+    fn impulse(n: usize) -> Vec<f32> {
+        let mut v = vec![0.0; n];
+        v[0] = 0.8;
+        v
+    }
+
+    fn sine(freq: f32, n: usize) -> Vec<f32> {
+        (0..n)
+            .map(|i| (2.0 * PI * freq * i as f32 / FS as f32).sin() * 0.4)
+            .collect()
+    }
+
+    fn channel(out: &[f32], ch: usize) -> Vec<f32> {
+        out.iter().skip(ch).step_by(2).copied().collect()
+    }
+
+    fn rms(v: &[f32]) -> f32 {
+        (v.iter().map(|s| s * s).sum::<f32>() / v.len().max(1) as f32).sqrt()
+    }
+
+    /// Index of the largest-|sample| peak in `v`.
+    fn peak_index(v: &[f32]) -> usize {
+        v.iter()
+            .enumerate()
+            .max_by(|a, b| {
+                a.1.abs()
+                    .partial_cmp(&b.1.abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    }
+
+    fn listener_at(yaw_deg: f32, pitch_deg: f32) -> ListenerPose {
+        ListenerPose {
+            position: [0.0, 0.0, 0.0],
+            yaw_deg,
+            pitch_deg,
+            ..ListenerPose::default()
+        }
+    }
+
+    fn engine_with(source_pos: [f32; 3], listener: ListenerPose) -> SpatialAudioEngine {
+        let mut engine = SpatialAudioEngine::new(FS, SpatialAudioPreset::Performance);
+        engine.set_listener(listener);
+        engine.set_source(SoundSource {
+            position: source_pos,
+            ..SoundSource::default()
+        });
+        engine
+    }
+
+    /// A source due RIGHT of the listener (engine yaw 0 faces +Z, right =
+    /// -X) must arrive earlier AND louder in the right channel; a source due
+    /// LEFT mirrors it; dead ahead and dead behind must be bit-symmetric.
+    #[test]
+    fn ear_assignment_follows_source_side_with_correct_itd() {
+        // --- Right side: -X at yaw 0. ---
+        let mut right = engine_with([-4.0, 0.0, 0.0], listener_at(0.0, 0.0));
+        let mut out = Vec::new();
+        right.process(&impulse(4096), &mut out);
+        let (l, r) = (channel(&out, 0), channel(&out, 1));
+        let l_rms = rms(&l);
+        let r_rms = rms(&r);
+        assert!(
+            r_rms > l_rms * 1.5,
+            "right-side source must be louder in R: L={l_rms} R={r_rms}"
+        );
+        let (li, ri) = (peak_index(&l), peak_index(&r));
+        let itd = li as i64 - ri as i64;
+        // Woodworth ITD at az=90° is ~32 samples @48 kHz — the right ear
+        // (near ear) must fire measurably first, not later or equal.
+        assert!(
+            (8..80).contains(&itd),
+            "right ear should lead by ~32 samples, got L-R = {itd} (L@{li} R@{ri})"
+        );
+
+        // --- Left side: +X at yaw 0 mirrors. ---
+        let mut left = engine_with([4.0, 0.0, 0.0], listener_at(0.0, 0.0));
+        let mut out = Vec::new();
+        left.process(&impulse(4096), &mut out);
+        let (l, r) = (channel(&out, 0), channel(&out, 1));
+        assert!(
+            rms(&l) > rms(&r) * 1.5,
+            "left-side source must be louder in L"
+        );
+        let (li, ri) = (peak_index(&l), peak_index(&r));
+        let itd = ri as i64 - li as i64;
+        assert!(
+            (8..80).contains(&itd),
+            "left ear should lead by ~32 samples, got R-L = {itd}"
+        );
+
+        // --- Dead ahead (+Z) and dead behind (-Z): identical ears, 0 ITD. ---
+        for pos in [[0.0, 0.0, 4.0], [0.0, 0.0, -4.0]] {
+            let mut e = engine_with(pos, listener_at(0.0, 0.0));
+            let mut out = Vec::new();
+            e.process(&impulse(4096), &mut out);
+            let l = channel(&out, 0);
+            let r = channel(&out, 1);
+            let max_diff = l
+                .iter()
+                .zip(r.iter())
+                .fold(0.0_f32, |m, (a, b)| m.max((a - b).abs()));
+            assert!(
+                max_diff < 1e-4,
+                "center source {pos:?} must be ear-symmetric, max |L-R| = {max_diff}"
+            );
+            assert_eq!(peak_index(&l), peak_index(&r), "0 ITD dead ahead/behind");
+        }
+    }
+
+    /// Nonzero engine yaw must rotate the basis consistently: facing +X
+    /// (engine yaw 90), the listener's right is +Z, so a source at +Z must
+    /// land in the RIGHT channel — this is the case the old mirrored-yaw
+    /// basis got backwards.
+    #[test]
+    fn yaw_rotation_places_side_sources_on_the_correct_ear() {
+        // Engine yaw 90 → fwd = +X, right = cross(fwd, up) = +Z.
+        let mut e = engine_with([0.0, 0.0, 4.0], listener_at(90.0, 0.0));
+        let mut out = Vec::new();
+        e.process(&impulse(4096), &mut out);
+        let (l, r) = (channel(&out, 0), channel(&out, 1));
+        assert!(
+            rms(&r) > rms(&l) * 1.5,
+            "source on the listener's right (+Z at yaw 90) must favor R"
+        );
+        // And the source dead ahead (+X) stays symmetric.
+        let mut e = engine_with([4.0, 0.0, 0.0], listener_at(90.0, 0.0));
+        let mut out = Vec::new();
+        e.process(&impulse(4096), &mut out);
+        let l = channel(&out, 0);
+        let r = channel(&out, 1);
+        let max_diff = l
+            .iter()
+            .zip(r.iter())
+            .fold(0.0_f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(max_diff < 1e-4, "dead-ahead at yaw 90 must be symmetric");
+    }
+
+    /// Pitch = +/-90 deg degenerates `cross(forward, up)`; the fallback
+    /// right vector must be the yaw-plane right, not its negation — the old
+    /// code swapped the ears exactly when looking straight up/down.
+    #[test]
+    fn straight_up_down_pitch_does_not_mirror_ears() {
+        for pitch in [90.0_f32, -90.0] {
+            // Engine pitch +90 looks up; yaw 0 → yaw-plane right = -X.
+            // Source at -X (the right side) must still favor R.
+            let mut e = engine_with([-4.0, 1.0, 0.0], listener_at(0.0, pitch));
+            let mut out = Vec::new();
+            e.process(&impulse(4096), &mut out);
+            let l = channel(&out, 0);
+            let r = channel(&out, 1);
+            assert!(
+                rms(&r) > rms(&l) * 1.2,
+                "pitch {pitch}: right-side source must favor R (L={} R={})",
+                rms(&l),
+                rms(&r)
+            );
+        }
+    }
+
+    /// Sweeping the listener yaw through a full turn must glide every
+    /// parameter — no sample-to-sample steps, no NaN/Inf.
+    #[test]
+    fn full_360_yaw_sweep_is_click_free_and_finite() {
+        let mut engine = SpatialAudioEngine::new(FS, SpatialAudioPreset::Realistic);
+        engine.set_source(SoundSource {
+            position: [-6.0, 1.0, 3.0],
+            velocity: [0.4, 0.0, -0.2],
+        });
+        engine.set_listener(listener_at(0.0, 0.0));
+        let input = sine(330.0, 16384);
+        let mut all = Vec::with_capacity(input.len() * 2);
+        for chunk in input.chunks(512) {
+            // ~22.5 degrees per 512-sample chunk → full turn over the buffer.
+            let t = all.len() as f32 / (input.len() * 2) as f32;
+            engine.set_listener(listener_at(t * 360.0, 10.0 * (t * 2.0 - 1.0)));
+            let mut out = Vec::new();
+            engine.process(chunk, &mut out);
+            all.extend_from_slice(&out);
+        }
+        assert!(
+            all.iter().all(|s| s.is_finite()),
+            "yaw sweep emitted non-finite samples"
+        );
+        let max_delta = all
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0_f32, f32::max);
+        // A 0.4-amp 330 Hz sine steps ~0.017/sample; parameter zippering or
+        // an ITD jump would produce deltas an order of magnitude larger.
+        assert!(
+            max_delta < 0.3,
+            "yaw sweep produced a click: max sample delta {max_delta}"
+        );
+    }
+
+    /// A solid wall must low-pass the occluded path: high-frequency energy
+    /// is attenuated far more than low-frequency energy — a real LPF, not
+    /// a flat gain drop.
+    #[test]
+    fn occlusion_is_a_lowpass_not_a_flat_attenuation() {
+        // Stone slab x∈[-12,11], y∈[-8,11], z∈[2,5] fully between the ends.
+        let stone = AcousticMaterial::from_class(MaterialClass::StoneLike);
+        let mut grid = DenseVoxelGrid::new([-24, -16, -24], [48, 32, 48], AcousticMaterial::AIR);
+        grid.fill_box([-12, -8, 2], [11, 11, 5], stone);
+        let listener = ListenerPose {
+            position: [0.5, 0.5, -4.5],
+            ..ListenerPose::default()
+        };
+        let source = SoundSource {
+            position: [0.5, 0.5, 6.5],
+            ..SoundSource::default()
+        };
+
+        let measure = |occluded: bool| -> (f32, f32) {
+            let mut engine = SpatialAudioEngine::new(FS, SpatialAudioPreset::Ultra);
+            if occluded {
+                engine.analyze(&grid, &source, &listener);
+            } else {
+                engine.set_source(source);
+                engine.set_listener(listener);
+            }
+            let mut lf = Vec::new();
+            let mut hf = Vec::new();
+            engine.process(&sine(300.0, 24576), &mut lf);
+            engine.process(&sine(8000.0, 24576), &mut hf);
+            // Skip the first ~100 ms so filter slew reaches steady state.
+            (rms(&lf[9600..]), rms(&hf[9600..]))
+        };
+
+        let (clear_lf, clear_hf) = measure(false);
+        let (occ_lf, occ_hf) = measure(true);
+        assert!(
+            occ_hf < occ_lf * 0.7,
+            "occluded HF must be strongly LP'd: LF={occ_lf} HF={occ_hf}"
+        );
+        assert!(
+            occ_hf < clear_hf * 0.8,
+            "occlusion must cut HF vs clear path: clear HF={clear_hf} occ HF={occ_hf}"
+        );
+        // The low band survives mostly intact — occlusion is spectral, not a
+        // blanket mute.
+        assert!(
+            occ_lf > clear_lf * 0.3,
+            "occluded LF should retain energy: clear={clear_lf} occ={occ_lf}"
+        );
+    }
+
+    /// The shared FDN tail must decay smoothly to silence — never grow,
+    /// never DC-drift, never go non-finite.
+    #[test]
+    fn shared_fdn_tail_decays_monotonically_to_silence() {
+        let mut bus = SharedListenerFdnBus::new(FS);
+        bus.set_rt60([1.2, 0.9, 0.5]);
+        // One loud impulse, then silence. The shortest delay line is ~30 ms,
+        // so windowed energy legitimately *rises* until the first arrivals
+        // land — decay is asserted from the peak window onward.
+        let mut windows = Vec::new();
+        let mut sent = false;
+        for _ in 0..(FS as usize * 2 / 4096) {
+            let mut e = 0.0_f32;
+            for _ in 0..4096 {
+                let input = if sent {
+                    0.0
+                } else {
+                    sent = true;
+                    0.9
+                };
+                let (l, r) = bus.step_input(input);
+                e += l * l + r * r;
+                assert!(l.is_finite() && r.is_finite(), "FDN emitted non-finite");
+            }
+            windows.push((e / 4096.0).sqrt());
+        }
+        let peak = windows
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        assert!(windows[peak] > 1e-3, "impulse must excite the bus");
+        for w in windows[peak..].windows(2) {
+            assert!(
+                w[1] <= w[0] * 1.25 + 1e-9,
+                "reverb tail grew after its peak: {} -> {}",
+                w[0],
+                w[1]
+            );
+        }
+        assert!(
+            *windows.last().unwrap() < windows[peak] * 0.02,
+            "tail did not decay: peak={} last={}",
+            windows[peak],
+            windows.last().unwrap()
+        );
+        // Long after the RT60 the bus reports dormant silence.
+        for _ in 0..4096 {
+            let (l, r) = bus.step_input(0.0);
+            assert!(l.abs() < 1e-4 && r.abs() < 1e-4, "tail never reached silence");
+        }
+    }
+
+    /// `vanilla_spatial_gains` is the Off-preset parity path: linear
+    /// `1 - dist/max_range` fade plus equal-power sin-azimuth pan.
+    #[test]
+    fn vanilla_spatial_gains_match_openal_rolloff_and_pan() {
+        let listener = listener_at(0.0, 0.0); // faces +Z, right = -X
+        // Dead right (-X): R > L.
+        let (l, r) = vanilla_spatial_gains(&listener, [-4.0, 0.0, 0.0], 16.0, 1.0);
+        assert!(r > l && r > 0.5, "right source: l={l} r={r}");
+        // Dead left (+X): L > R.
+        let (l, r) = vanilla_spatial_gains(&listener, [4.0, 0.0, 0.0], 16.0, 1.0);
+        assert!(l > r && l > 0.5, "left source: l={l} r={r}");
+        // Dead ahead and dead behind: identical gains (sin pan has no rear
+        // branch-cut flip).
+        for pos in [[0.0, 0.0, 4.0], [0.0, 0.0, -4.0]] {
+            let (l, r) = vanilla_spatial_gains(&listener, pos, 16.0, 1.0);
+            assert!(
+                (l - r).abs() < 1e-6,
+                "center source {pos:?} must pan dead center: l={l} r={r}"
+            );
+        }
+        // Vanilla linear rolloff: at half the audible range the summed
+        // energy is ~half (equal-power pair sums to sqrt(2)·g·fade).
+        let (l, r) = vanilla_spatial_gains(&listener, [0.0, 0.0, 8.0], 16.0, 1.0);
+        let expected = (1.0 - 8.0 / 16.0) * std::f32::consts::FRAC_1_SQRT_2 * 2.0;
+        assert!(
+            ((l + r) - expected).abs() < 0.05,
+            "range fade wrong: l={l} r={r} expected≈{expected}"
+        );
+        // At/past max_range the voice is silent.
+        let (l, r) = vanilla_spatial_gains(&listener, [0.0, 0.0, 16.0], 16.0, 1.0);
+        assert!(l == 0.0 && r == 0.0, "voice at max_range must be silent");
+        let (l, r) = vanilla_spatial_gains(&listener, [0.0, 0.0, 20.0], 16.0, 1.0);
+        assert!(l == 0.0 && r == 0.0, "voice past max_range must be silent");
+        // Non-finite range disables fading entirely (unbounded voice).
+        let (l, r) = vanilla_spatial_gains(&listener, [0.0, 0.0, 4.0], f32::INFINITY, 1.0);
+        assert!(l > 0.6 && r > 0.6, "unbounded range must not fade: {l} {r}");
+    }
 }
