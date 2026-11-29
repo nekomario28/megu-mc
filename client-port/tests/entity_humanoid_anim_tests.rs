@@ -11,13 +11,15 @@
 //! so the constant can be re-derived instead of trusted.
 
 use std::f32::consts::PI;
+use std::sync::{Mutex, MutexGuard};
 
 use megu_client_mesh::entity_rig::{
     ARMOR_SLOT_ALL, ARMOR_SLOT_CHEST, ARMOR_SLOT_FEET, ARMOR_SLOT_HEAD, ARMOR_SLOT_LEGS,
     armor_shell_mesh, armor_shell_slot, build_entity_rig_mesh, build_entity_rig_mesh_with_pose,
-    classify_entity_rig, elytra_wing_transform, entity_rig_orientation, humanoid_setup_anim,
-    part_transform, vanilla_player_body_pitch_deg, EntityPose, EntityRigArchetype, EntityRigPart,
-    EntityRigPose, HumanoidAnim,
+    classify_entity_rig, entity_eye_height, elytra_wing_transform, entity_rig_orientation,
+    humanoid_setup_anim, install_entity_rig_facts_from_json, part_transform,
+    uninstall_entity_rig_facts, vanilla_player_body_pitch_deg, EntityPose, EntityRigArchetype,
+    EntityRigPart, EntityRigPose, EntityTypeFacts, HumanoidAnim,
 };
 use megu_client_mesh::vanilla_plus_3d::{BoxUv, ExtrudedMesh, vanilla_box_face_uvs};
 
@@ -912,4 +914,190 @@ fn fall_flying_and_swimming_body_pitch_matches_player_renderer() {
         ),
         "swim_amount is player-only"
     );
+}
+
+// ---------------------------------------------------------------------------
+// `assets/vanilla_world_facts_1211.json` — the entity-size data path
+// ---------------------------------------------------------------------------
+
+/// The install slot is process-wide, so the two fact tests take turns and each
+/// one drops its install before the next starts.
+static FACTS_LOCK: Mutex<()> = Mutex::new(());
+
+fn facts_lock() -> MutexGuard<'static, ()> {
+    FACTS_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Drops the explicit install even when an assertion panics, so a failing fact
+/// test cannot leave every later rig test on sentinel dimensions.
+struct FactsOnLoan;
+
+impl Drop for FactsOnLoan {
+    fn drop(&mut self) {
+        uninstall_entity_rig_facts();
+    }
+}
+
+/// The generated world-facts artifact, or `None` with the reason printed.
+///
+/// `assets/**` is gitignored, so a clean-room checkout carries no artifact and
+/// the artifact assertions skip instead of passing silently.
+fn world_facts_artifact() -> Option<String> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../assets/vanilla_world_facts_1211.json");
+    match std::fs::read_to_string(&path) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("skip: {} is not generated", path.display());
+            None
+        }
+        Err(error) => panic!("cannot read {}: {error}", path.display()),
+    }
+}
+
+/// One artifact document carrying `rows`, with the provenance fields
+/// `tools/vanilla_world_facts.py` writes.
+fn facts_document(rows: &str) -> String {
+    format!(
+        r#"{{
+        "format": 1,
+        "minecraft": "1.21.1",
+        "jar_sha1": "30c73b1c5da787909b2f73340419fdf13b9def88",
+        "generated_by": "tools/vanilla_world_facts.py",
+        "extractor_version": 2,
+        "entity_types": [{rows}]
+    }}"#
+    )
+}
+
+/// One `entity_types` row back as JSON, so a test can install a document that
+/// differs from the artifact in exactly the row it names.
+fn row_json(row: &EntityTypeFacts) -> String {
+    format!(
+        concat!(
+            r#"{{"id":{:?},"width":{:?},"height":{:?},"eye_height":{},"#,
+            r#""category":{:?},"fire_immune":{},"client_tracking_range":{}}}"#,
+        ),
+        row.id,
+        row.width,
+        row.height,
+        row.eye_height
+            .map_or_else(|| "null".to_owned(), |value| format!("{value:?}")),
+        row.category,
+        row.fire_immune,
+        row.client_tracking_range,
+    )
+}
+
+/// `entity_types` is the dimension authority: every protocol-767 id must report
+/// the row the extractor read out of `EntityType.<clinit>`, not a literal in
+/// this crate. The allay is the jar's first builder registration, so its row is
+/// pinned here against the same values `visual_facts` pins for the artifact.
+#[test]
+fn entity_rig_dimensions_come_from_the_generated_world_facts() {
+    let _lock = facts_lock();
+    let _loan = FactsOnLoan;
+    let Some(text) = world_facts_artifact() else {
+        return;
+    };
+    let facts =
+        install_entity_rig_facts_from_json(&text).expect("the generated artifact must parse");
+    assert_eq!(facts.len(), 130, "every protocol id needs a row");
+    assert_eq!(
+        facts.source(),
+        std::path::Path::new("vanilla_world_facts_1211.json")
+    );
+
+    let allay = facts.entity(0).expect("allay row");
+    assert_eq!(allay.id, "minecraft:allay");
+    assert_eq!((allay.width, allay.height), (0.35, 0.6));
+    assert_eq!(allay.eye_height, Some(0.36));
+
+    // The player row pins one value per parsed field: the `sized` pair, the
+    // `eyeHeight` override, the `MobCategory` and the non-default tracking range.
+    let player = facts.entity(128).expect("player row");
+    assert_eq!((player.width, player.height), (0.6, 1.8));
+    assert_eq!(player.eye_height, Some(1.62));
+    assert_eq!(player.category, "MISC");
+    assert_eq!(player.client_tracking_range, 32);
+    assert!(!player.fire_immune);
+
+    // `eye_height` is present only where the builder calls `eyeHeight`, so
+    // "absent" and "zero" have to stay distinguishable: the creeper only sizes,
+    // the armor stand and the ghast override, and a breeze wind charge sets zero.
+    let creeper = facts.entity(23).expect("creeper row");
+    assert_eq!(creeper.eye_height, None, "the creeper only sizes");
+    let stand = facts.entity(3).expect("armor stand row");
+    assert_eq!((stand.width, stand.height), (0.5, 1.975));
+    assert_eq!(stand.eye_height, Some(1.7775));
+    assert_eq!(facts.entity(45).expect("ghast row").eye_height, Some(2.6));
+    assert_eq!(
+        facts.entity(13).expect("wind charge row").eye_height,
+        Some(0.0),
+        "zero eye height is a value, not an absent one"
+    );
+
+    for id in 0..=129u16 {
+        let spec = classify_entity_rig(id).expect("protocol id must classify");
+        let row = facts.entity(id).expect("artifact row");
+        assert_eq!(spec.name, row.id.as_str(), "id {id}");
+        assert_eq!((spec.width, spec.height), (row.width, row.height), "id {id}");
+        assert_eq!(entity_eye_height(id), row.eye_height, "id {id}");
+    }
+    assert!(facts.entity(130).is_none());
+}
+
+/// `install_entity_rig_facts_from_json` is the seam those dimensions ride: a
+/// sentinel row must reach `classify_entity_rig` and `entity_eye_height`, and
+/// the ids the document does not carry must keep the pinned clean-room sizes.
+#[test]
+fn installed_world_facts_supply_the_entity_rig_dimensions() {
+    let _lock = facts_lock();
+    let _loan = FactsOnLoan;
+
+    // Re-emit the artifact's own rows so the install perturbs exactly one id.
+    // Without an artifact (clean-room) the document carries that row alone, and
+    // every other id reads the clean-room table as it did before the install.
+    let mut rows: Vec<String> = world_facts_artifact()
+        .map(|text| {
+            install_entity_rig_facts_from_json(&text).expect("the generated artifact must parse")
+        })
+        .map(|facts| {
+            facts
+                .rows()
+                .filter(|row| row.id != "minecraft:fishing_bobber")
+                .map(row_json)
+                .collect()
+        })
+        .unwrap_or_default();
+    rows.push(
+        concat!(
+            r#"{"id":"minecraft:fishing_bobber","width":3.5,"height":4.5,"#,
+            r#""eye_height":4.25,"category":"MISC","fire_immune":true,"#,
+            r#""client_tracking_range":12}"#,
+        )
+        .to_owned(),
+    );
+    let installed = install_entity_rig_facts_from_json(&facts_document(&rows.join(",")))
+        .expect("the sentinel document must parse");
+
+    let bobber = installed.entity(129).expect("sentinel row");
+    assert_eq!((bobber.width, bobber.height), (3.5, 4.5));
+    assert_eq!(bobber.eye_height, Some(4.25));
+    assert!(bobber.fire_immune);
+    assert_eq!(bobber.client_tracking_range, 12);
+
+    let spec = classify_entity_rig(129).expect("bobber rig");
+    assert_eq!(
+        (spec.width, spec.height),
+        (3.5, 4.5),
+        "the installed row is the dimension the rig reports"
+    );
+    assert_eq!(entity_eye_height(129), Some(4.25));
+
+    // An id the document omits keeps the pinned collision size, so the artifact
+    // is a per-row override and not an all-or-nothing switch.
+    assert_eq!(classify_entity_rig(31).expect("dragon rig").width, 16.0);
 }

@@ -4,8 +4,17 @@
 //! Geometry uses entity-local block units, with feet at y = 0 and the origin
 //! centered horizontally. The 130 registered dimensions are collision sizes,
 //! not promises of exact Vanilla renderer model geometry.
+//!
+//! Those sizes are jar facts, not code constants: they come from `entity_types`
+//! in `assets/vanilla_world_facts_1211.json` through [`EntityRigFacts`], and
+//! `FALLBACK_ENTITY_SIZES` is the reported clean-room fallback for a checkout
+//! that has no generated artifact.
 
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
+use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+use megu_core::json::{parse_json_with_limits, JsonLimits, JsonValue};
 
 use crate::vanilla_plus_3d::{
     vanilla_box_face_uvs, BoxUv, ExtrudedMesh, ExtrudedQuad, MAX_UPGRADE_QUADS,
@@ -95,146 +104,698 @@ pub struct EntityRigSpec {
     pub translucent_shell: bool,
 }
 
-// Canonical 1.21.1 EntityType registry rows, protocol id = array index.
-// Dimensions are sourced from src/entity_registry.rs; keep in sync on upgrades.
-const ENTITIES: [(&str, f32, f32); 130] = [
-    ("minecraft:allay", 0.35, 0.6),                   // 0
-    ("minecraft:area_effect_cloud", 6.0, 0.5),        // 1
-    ("minecraft:armadillo", 0.7, 0.65),               // 2
-    ("minecraft:armor_stand", 0.5, 1.975),            // 3
-    ("minecraft:arrow", 0.5, 0.5),                    // 4
-    ("minecraft:axolotl", 0.75, 0.42),                // 5
-    ("minecraft:bat", 0.5, 0.9),                      // 6
-    ("minecraft:bee", 0.7, 0.6),                      // 7
-    ("minecraft:blaze", 0.6, 1.8),                    // 8
-    ("minecraft:block_display", 0.0, 0.0),            // 9
-    ("minecraft:boat", 1.375, 0.5625),                // 10
-    ("minecraft:bogged", 0.6, 1.99),                  // 11
-    ("minecraft:breeze", 0.6, 1.77),                  // 12
-    ("minecraft:breeze_wind_charge", 0.3125, 0.3125), // 13
-    ("minecraft:camel", 1.7, 2.375),                  // 14
-    ("minecraft:cat", 0.6, 0.7),                      // 15
-    ("minecraft:cave_spider", 0.7, 0.5),              // 16
-    ("minecraft:chest_boat", 1.375, 0.5625),          // 17
-    ("minecraft:chest_minecart", 0.98, 0.7),          // 18
-    ("minecraft:chicken", 0.4, 0.7),                  // 19
-    ("minecraft:cod", 0.5, 0.3),                      // 20
-    ("minecraft:command_block_minecart", 0.98, 0.7),  // 21
-    ("minecraft:cow", 0.9, 1.4),                      // 22
-    ("minecraft:creeper", 0.6, 1.7),                  // 23
-    ("minecraft:dolphin", 0.9, 0.6),                  // 24
-    ("minecraft:donkey", 1.3964844, 1.5),             // 25
-    ("minecraft:dragon_fireball", 1.0, 1.0),          // 26
-    ("minecraft:drowned", 0.6, 1.95),                 // 27
-    ("minecraft:egg", 0.25, 0.25),                    // 28
-    ("minecraft:elder_guardian", 1.9975, 1.9975),     // 29
-    ("minecraft:end_crystal", 2.0, 2.0),              // 30
-    ("minecraft:ender_dragon", 16.0, 8.0),            // 31
-    ("minecraft:ender_pearl", 0.25, 0.25),            // 32
-    ("minecraft:enderman", 0.6, 2.9),                 // 33
-    ("minecraft:endermite", 0.4, 0.3),                // 34
-    ("minecraft:evoker", 0.6, 1.95),                  // 35
-    ("minecraft:evoker_fangs", 0.5, 0.8),             // 36
-    ("minecraft:experience_bottle", 0.25, 0.25),      // 37
-    ("minecraft:experience_orb", 0.5, 0.5),           // 38
-    ("minecraft:eye_of_ender", 0.25, 0.25),           // 39
-    ("minecraft:falling_block", 0.98, 0.98),          // 40
-    ("minecraft:firework_rocket", 0.25, 0.25),        // 41
-    ("minecraft:fox", 0.6, 0.7),                      // 42
-    ("minecraft:frog", 0.5, 0.5),                     // 43
-    ("minecraft:furnace_minecart", 0.98, 0.7),        // 44
-    ("minecraft:ghast", 4.0, 4.0),                    // 45
-    ("minecraft:giant", 3.6, 12.0),                   // 46
-    ("minecraft:glow_item_frame", 0.5, 0.5),          // 47
-    ("minecraft:glow_squid", 0.8, 0.8),               // 48
-    ("minecraft:goat", 0.9, 1.3),                     // 49
-    ("minecraft:guardian", 0.85, 0.85),               // 50
-    ("minecraft:hoglin", 1.3964844, 1.4),             // 51
-    ("minecraft:hopper_minecart", 0.98, 0.7),         // 52
-    ("minecraft:horse", 1.3964844, 1.6),              // 53
-    ("minecraft:husk", 0.6, 1.95),                    // 54
-    ("minecraft:illusioner", 0.6, 1.95),              // 55
-    ("minecraft:interaction", 0.0, 0.0),              // 56
-    ("minecraft:iron_golem", 1.4, 2.7),               // 57
-    ("minecraft:item", 0.25, 0.25),                   // 58
-    ("minecraft:item_display", 0.0, 0.0),             // 59
-    ("minecraft:item_frame", 0.5, 0.5),               // 60
-    ("minecraft:ominous_item_spawner", 0.25, 0.25),   // 61
-    ("minecraft:fireball", 1.0, 1.0),                 // 62
-    ("minecraft:leash_knot", 0.375, 0.5),             // 63
-    ("minecraft:lightning_bolt", 0.0, 0.0),           // 64
-    ("minecraft:llama", 0.9, 1.87),                   // 65
-    ("minecraft:llama_spit", 0.25, 0.25),             // 66
-    ("minecraft:magma_cube", 0.52, 0.52),             // 67
-    ("minecraft:marker", 0.0, 0.0),                   // 68
-    ("minecraft:minecart", 0.98, 0.7),                // 69
-    ("minecraft:mooshroom", 0.9, 1.4),                // 70
-    ("minecraft:mule", 1.3964844, 1.6),               // 71
-    ("minecraft:ocelot", 0.6, 0.7),                   // 72
-    ("minecraft:painting", 0.5, 0.5),                 // 73
-    ("minecraft:panda", 1.3, 1.25),                   // 74
-    ("minecraft:parrot", 0.5, 0.9),                   // 75
-    ("minecraft:phantom", 0.9, 0.5),                  // 76
-    ("minecraft:pig", 0.9, 0.9),                      // 77
-    ("minecraft:piglin", 0.6, 1.95),                  // 78
-    ("minecraft:piglin_brute", 0.6, 1.95),            // 79
-    ("minecraft:pillager", 0.6, 1.95),                // 80
-    ("minecraft:polar_bear", 1.4, 1.4),               // 81
-    ("minecraft:potion", 0.25, 0.25),                 // 82
-    ("minecraft:pufferfish", 0.7, 0.7),               // 83
-    ("minecraft:rabbit", 0.4, 0.5),                   // 84
-    ("minecraft:ravager", 1.95, 2.2),                 // 85
-    ("minecraft:salmon", 0.7, 0.4),                   // 86
-    ("minecraft:sheep", 0.9, 1.3),                    // 87
-    ("minecraft:shulker", 1.0, 1.0),                  // 88
-    ("minecraft:shulker_bullet", 0.3125, 0.3125),     // 89
-    ("minecraft:silverfish", 0.4, 0.3),               // 90
-    ("minecraft:skeleton", 0.6, 1.99),                // 91
-    ("minecraft:skeleton_horse", 1.3964844, 1.6),     // 92
-    ("minecraft:slime", 0.52, 0.52),                  // 93
-    ("minecraft:small_fireball", 0.3125, 0.3125),     // 94
-    ("minecraft:sniffer", 1.9, 1.75),                 // 95
-    ("minecraft:snow_golem", 0.7, 1.9),               // 96
-    ("minecraft:snowball", 0.25, 0.25),               // 97
-    ("minecraft:spawner_minecart", 0.98, 0.7),        // 98
-    ("minecraft:spectral_arrow", 0.5, 0.5),           // 99
-    ("minecraft:spider", 1.4, 0.9),                   // 100
-    ("minecraft:squid", 0.8, 0.8),                    // 101
-    ("minecraft:stray", 0.6, 1.99),                   // 102
-    ("minecraft:strider", 0.9, 1.7),                  // 103
-    ("minecraft:tadpole", 0.4, 0.3),                  // 104
-    ("minecraft:text_display", 0.0, 0.0),             // 105
-    ("minecraft:tnt", 0.98, 0.98),                    // 106
-    ("minecraft:tnt_minecart", 0.98, 0.7),            // 107
-    ("minecraft:trader_llama", 0.9, 1.87),            // 108
-    ("minecraft:trident", 0.5, 0.5),                  // 109
-    ("minecraft:tropical_fish", 0.5, 0.4),            // 110
-    ("minecraft:turtle", 1.2, 0.4),                   // 111
-    ("minecraft:vex", 0.4, 0.8),                      // 112
-    ("minecraft:villager", 0.6, 1.95),                // 113
-    ("minecraft:vindicator", 0.6, 1.95),              // 114
-    ("minecraft:wandering_trader", 0.6, 1.95),        // 115
-    ("minecraft:warden", 0.9, 2.9),                   // 116
-    ("minecraft:wind_charge", 0.3125, 0.3125),        // 117
-    ("minecraft:witch", 0.6, 1.95),                   // 118
-    ("minecraft:wither", 0.9, 3.5),                   // 119
-    ("minecraft:wither_skeleton", 0.7, 2.4),          // 120
-    ("minecraft:wither_skull", 0.3125, 0.3125),       // 121
-    ("minecraft:wolf", 0.6, 0.85),                    // 122
-    ("minecraft:zoglin", 1.3964844, 1.4),             // 123
-    ("minecraft:zombie", 0.6, 1.95),                  // 124
-    ("minecraft:zombie_horse", 1.3964844, 1.6),       // 125
-    ("minecraft:zombie_villager", 0.6, 1.95),         // 126
-    ("minecraft:zombified_piglin", 0.6, 1.95),        // 127
-    ("minecraft:player", 0.6, 1.8),                   // 128
-    ("minecraft:fishing_bobber", 0.25, 0.25),         // 129
+/// Canonical 1.21.1 `EntityType` registry ids, protocol id = array index.
+///
+/// The ids stay in code because they *are* the protocol-767 wire identity this
+/// crate classifies on: [`classify_entity_rig`] answers exactly the ids this
+/// array spans, and a checkout without generated assets must still answer every
+/// one of them. The dimensions are not repeated here — see
+/// [`FALLBACK_ENTITY_SIZES`] for the clean-room table and [`EntityRigFacts`] for
+/// the jar-extracted authority.
+const ENTITY_IDS: [&'static str; 130] = [
+    "minecraft:allay",                  // 0
+    "minecraft:area_effect_cloud",      // 1
+    "minecraft:armadillo",              // 2
+    "minecraft:armor_stand",            // 3
+    "minecraft:arrow",                  // 4
+    "minecraft:axolotl",                // 5
+    "minecraft:bat",                    // 6
+    "minecraft:bee",                    // 7
+    "minecraft:blaze",                  // 8
+    "minecraft:block_display",          // 9
+    "minecraft:boat",                   // 10
+    "minecraft:bogged",                 // 11
+    "minecraft:breeze",                 // 12
+    "minecraft:breeze_wind_charge",     // 13
+    "minecraft:camel",                  // 14
+    "minecraft:cat",                    // 15
+    "minecraft:cave_spider",            // 16
+    "minecraft:chest_boat",             // 17
+    "minecraft:chest_minecart",         // 18
+    "minecraft:chicken",                // 19
+    "minecraft:cod",                    // 20
+    "minecraft:command_block_minecart", // 21
+    "minecraft:cow",                    // 22
+    "minecraft:creeper",                // 23
+    "minecraft:dolphin",                // 24
+    "minecraft:donkey",                 // 25
+    "minecraft:dragon_fireball",        // 26
+    "minecraft:drowned",                // 27
+    "minecraft:egg",                    // 28
+    "minecraft:elder_guardian",         // 29
+    "minecraft:end_crystal",            // 30
+    "minecraft:ender_dragon",           // 31
+    "minecraft:ender_pearl",            // 32
+    "minecraft:enderman",               // 33
+    "minecraft:endermite",              // 34
+    "minecraft:evoker",                 // 35
+    "minecraft:evoker_fangs",           // 36
+    "minecraft:experience_bottle",      // 37
+    "minecraft:experience_orb",         // 38
+    "minecraft:eye_of_ender",           // 39
+    "minecraft:falling_block",          // 40
+    "minecraft:firework_rocket",        // 41
+    "minecraft:fox",                    // 42
+    "minecraft:frog",                   // 43
+    "minecraft:furnace_minecart",       // 44
+    "minecraft:ghast",                  // 45
+    "minecraft:giant",                  // 46
+    "minecraft:glow_item_frame",        // 47
+    "minecraft:glow_squid",             // 48
+    "minecraft:goat",                   // 49
+    "minecraft:guardian",               // 50
+    "minecraft:hoglin",                 // 51
+    "minecraft:hopper_minecart",        // 52
+    "minecraft:horse",                  // 53
+    "minecraft:husk",                   // 54
+    "minecraft:illusioner",             // 55
+    "minecraft:interaction",            // 56
+    "minecraft:iron_golem",             // 57
+    "minecraft:item",                   // 58
+    "minecraft:item_display",           // 59
+    "minecraft:item_frame",             // 60
+    "minecraft:ominous_item_spawner",   // 61
+    "minecraft:fireball",               // 62
+    "minecraft:leash_knot",             // 63
+    "minecraft:lightning_bolt",         // 64
+    "minecraft:llama",                  // 65
+    "minecraft:llama_spit",             // 66
+    "minecraft:magma_cube",             // 67
+    "minecraft:marker",                 // 68
+    "minecraft:minecart",               // 69
+    "minecraft:mooshroom",              // 70
+    "minecraft:mule",                   // 71
+    "minecraft:ocelot",                 // 72
+    "minecraft:painting",               // 73
+    "minecraft:panda",                  // 74
+    "minecraft:parrot",                 // 75
+    "minecraft:phantom",                // 76
+    "minecraft:pig",                    // 77
+    "minecraft:piglin",                 // 78
+    "minecraft:piglin_brute",           // 79
+    "minecraft:pillager",               // 80
+    "minecraft:polar_bear",             // 81
+    "minecraft:potion",                 // 82
+    "minecraft:pufferfish",             // 83
+    "minecraft:rabbit",                 // 84
+    "minecraft:ravager",                // 85
+    "minecraft:salmon",                 // 86
+    "minecraft:sheep",                  // 87
+    "minecraft:shulker",                // 88
+    "minecraft:shulker_bullet",         // 89
+    "minecraft:silverfish",             // 90
+    "minecraft:skeleton",               // 91
+    "minecraft:skeleton_horse",         // 92
+    "minecraft:slime",                  // 93
+    "minecraft:small_fireball",         // 94
+    "minecraft:sniffer",                // 95
+    "minecraft:snow_golem",             // 96
+    "minecraft:snowball",               // 97
+    "minecraft:spawner_minecart",       // 98
+    "minecraft:spectral_arrow",         // 99
+    "minecraft:spider",                 // 100
+    "minecraft:squid",                  // 101
+    "minecraft:stray",                  // 102
+    "minecraft:strider",                // 103
+    "minecraft:tadpole",                // 104
+    "minecraft:text_display",           // 105
+    "minecraft:tnt",                    // 106
+    "minecraft:tnt_minecart",           // 107
+    "minecraft:trader_llama",           // 108
+    "minecraft:trident",                // 109
+    "minecraft:tropical_fish",          // 110
+    "minecraft:turtle",                 // 111
+    "minecraft:vex",                    // 112
+    "minecraft:villager",               // 113
+    "minecraft:vindicator",             // 114
+    "minecraft:wandering_trader",       // 115
+    "minecraft:warden",                 // 116
+    "minecraft:wind_charge",            // 117
+    "minecraft:witch",                  // 118
+    "minecraft:wither",                 // 119
+    "minecraft:wither_skeleton",        // 120
+    "minecraft:wither_skull",           // 121
+    "minecraft:wolf",                   // 122
+    "minecraft:zoglin",                 // 123
+    "minecraft:zombie",                 // 124
+    "minecraft:zombie_horse",           // 125
+    "minecraft:zombie_villager",        // 126
+    "minecraft:zombified_piglin",       // 127
+    "minecraft:player",                 // 128
+    "minecraft:fishing_bobber",         // 129
 ];
+
+/// Pinned 1.21.1 `EntityType.Builder.sized(width, height)` collision sizes, in
+/// [`ENTITY_IDS`] order — the clean-room fallback, not the authority.
+///
+/// The authority is `entity_types` in `assets/vanilla_world_facts_1211.json`,
+/// which `tools/vanilla_world_facts.py` disassembles out of
+/// `EntityType.<clinit>` on the pinned 1.21.1 client jar
+/// (sha1 `30c73b1c5da787909b2f73340419fdf13b9def88`). When that artifact is
+/// installed it wins for every id it carries; these literals exist so a
+/// checkout without generated assets still classifies every id correctly, and
+/// they only apply where the artifact has no row. The missing-fact fallback is
+/// reported once by [`entity_rig_facts`], never silently.
+///
+/// Regenerate the artifact instead of editing a row: `entity_rig_tests.rs`
+/// pins the collision sizes this table has always reported, so a drift between
+/// the two is a defect in one of them, not a new value.
+const FALLBACK_ENTITY_SIZES: [(f32, f32); 130] = [
+    (0.35, 0.6),      // 0
+    (6.0, 0.5),       // 1
+    (0.7, 0.65),      // 2
+    (0.5, 1.975),     // 3
+    (0.5, 0.5),       // 4
+    (0.75, 0.42),     // 5
+    (0.5, 0.9),       // 6
+    (0.7, 0.6),       // 7
+    (0.6, 1.8),       // 8
+    (0.0, 0.0),       // 9
+    (1.375, 0.5625),  // 10
+    (0.6, 1.99),      // 11
+    (0.6, 1.77),      // 12
+    (0.3125, 0.3125), // 13
+    (1.7, 2.375),     // 14
+    (0.6, 0.7),       // 15
+    (0.7, 0.5),       // 16
+    (1.375, 0.5625),  // 17
+    (0.98, 0.7),      // 18
+    (0.4, 0.7),       // 19
+    (0.5, 0.3),       // 20
+    (0.98, 0.7),      // 21
+    (0.9, 1.4),       // 22
+    (0.6, 1.7),       // 23
+    (0.9, 0.6),       // 24
+    (1.3964844, 1.5), // 25
+    (1.0, 1.0),       // 26
+    (0.6, 1.95),      // 27
+    (0.25, 0.25),     // 28
+    (1.9975, 1.9975), // 29
+    (2.0, 2.0),       // 30
+    (16.0, 8.0),      // 31
+    (0.25, 0.25),     // 32
+    (0.6, 2.9),       // 33
+    (0.4, 0.3),       // 34
+    (0.6, 1.95),      // 35
+    (0.5, 0.8),       // 36
+    (0.25, 0.25),     // 37
+    (0.5, 0.5),       // 38
+    (0.25, 0.25),     // 39
+    (0.98, 0.98),     // 40
+    (0.25, 0.25),     // 41
+    (0.6, 0.7),       // 42
+    (0.5, 0.5),       // 43
+    (0.98, 0.7),      // 44
+    (4.0, 4.0),       // 45
+    (3.6, 12.0),      // 46
+    (0.5, 0.5),       // 47
+    (0.8, 0.8),       // 48
+    (0.9, 1.3),       // 49
+    (0.85, 0.85),     // 50
+    (1.3964844, 1.4), // 51
+    (0.98, 0.7),      // 52
+    (1.3964844, 1.6), // 53
+    (0.6, 1.95),      // 54
+    (0.6, 1.95),      // 55
+    (0.0, 0.0),       // 56
+    (1.4, 2.7),       // 57
+    (0.25, 0.25),     // 58
+    (0.0, 0.0),       // 59
+    (0.5, 0.5),       // 60
+    (0.25, 0.25),     // 61
+    (1.0, 1.0),       // 62
+    (0.375, 0.5),     // 63
+    (0.0, 0.0),       // 64
+    (0.9, 1.87),      // 65
+    (0.25, 0.25),     // 66
+    (0.52, 0.52),     // 67
+    (0.0, 0.0),       // 68
+    (0.98, 0.7),      // 69
+    (0.9, 1.4),       // 70
+    (1.3964844, 1.6), // 71
+    (0.6, 0.7),       // 72
+    (0.5, 0.5),       // 73
+    (1.3, 1.25),      // 74
+    (0.5, 0.9),       // 75
+    (0.9, 0.5),       // 76
+    (0.9, 0.9),       // 77
+    (0.6, 1.95),      // 78
+    (0.6, 1.95),      // 79
+    (0.6, 1.95),      // 80
+    (1.4, 1.4),       // 81
+    (0.25, 0.25),     // 82
+    (0.7, 0.7),       // 83
+    (0.4, 0.5),       // 84
+    (1.95, 2.2),      // 85
+    (0.7, 0.4),       // 86
+    (0.9, 1.3),       // 87
+    (1.0, 1.0),       // 88
+    (0.3125, 0.3125), // 89
+    (0.4, 0.3),       // 90
+    (0.6, 1.99),      // 91
+    (1.3964844, 1.6), // 92
+    (0.52, 0.52),     // 93
+    (0.3125, 0.3125), // 94
+    (1.9, 1.75),      // 95
+    (0.7, 1.9),       // 96
+    (0.25, 0.25),     // 97
+    (0.98, 0.7),      // 98
+    (0.5, 0.5),       // 99
+    (1.4, 0.9),       // 100
+    (0.8, 0.8),       // 101
+    (0.6, 1.99),      // 102
+    (0.9, 1.7),       // 103
+    (0.4, 0.3),       // 104
+    (0.0, 0.0),       // 105
+    (0.98, 0.98),     // 106
+    (0.98, 0.7),      // 107
+    (0.9, 1.87),      // 108
+    (0.5, 0.5),       // 109
+    (0.5, 0.4),       // 110
+    (1.2, 0.4),       // 111
+    (0.4, 0.8),       // 112
+    (0.6, 1.95),      // 113
+    (0.6, 1.95),      // 114
+    (0.6, 1.95),      // 115
+    (0.9, 2.9),       // 116
+    (0.3125, 0.3125), // 117
+    (0.6, 1.95),      // 118
+    (0.9, 3.5),       // 119
+    (0.7, 2.4),       // 120
+    (0.3125, 0.3125), // 121
+    (0.6, 0.85),      // 122
+    (1.3964844, 1.4), // 123
+    (0.6, 1.95),      // 124
+    (1.3964844, 1.6), // 125
+    (0.6, 1.95),      // 126
+    (0.6, 1.95),      // 127
+    (0.6, 1.8),       // 128
+    (0.25, 0.25),     // 129
+];
+
+// ---------------------------------------------------------------------------
+// `assets/vanilla_world_facts_1211.json` — the pinned `entity_types` facts
+// ---------------------------------------------------------------------------
+
+/// The world-facts artifact `tools/vanilla_world_facts.py` generates from the pinned
+/// 1.21.1 client jar.
+///
+/// Its `entity_types` section is this crate's dimension authority: every
+/// `EntityType.<clinit>` registration, with the values its `EntityType.Builder`
+/// was called with — `sized(width, height)`, `eyeHeight`, `MobCategory`,
+/// `fireImmune` and `clientTrackingRange`. `megu_client`'s `visual_facts` reads
+/// the same section for the protocol-side facts; this crate sits below it, so it
+/// carries its own reader instead of depending on that one.
+pub const WORLD_FACTS_ARTIFACT: &str = "vanilla_world_facts_1211.json";
+
+/// [`WORLD_FACTS_ARTIFACT`] inside a host's asset directory.
+const WORLD_FACTS_RELATIVE: &str = "assets/vanilla_world_facts_1211.json";
+/// The generator the artifact records in `generated_by`.
+const WORLD_FACTS_GENERATOR: &str = "tools/vanilla_world_facts.py";
+const WORLD_FACTS_FORMAT: u64 = 1;
+/// The one game version this crate's protocol-767 ids are pinned to.
+const WORLD_FACTS_MINECRAFT: &str = "1.21.1";
+/// The pinned 1.21.1 client jar every `*_1211.json` artifact is extracted from.
+const WORLD_FACTS_JAR_SHA1: &str = "30c73b1c5da787909b2f73340419fdf13b9def88";
+/// `tools/vanilla_world_facts.py`'s extractor revision. The pin records 2 and
+/// the `entity_types` row shape has not moved since 1, which is the window
+/// `client-gpu`'s world-facts reader accepts as well.
+const WORLD_FACTS_EXTRACTOR_VERSION: (u64, u64) = (1, 2);
+const WORLD_FACTS_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// One `entity_types` row: the `EntityType.Builder` values that define one
+/// registration. Field-for-field the row `megu_client::visual_facts` parses, so
+/// the two readers cannot disagree about the document.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EntityTypeFacts {
+    /// Registry id (`minecraft:allay`).
+    pub id: String,
+    /// `sized(width, height)` width, in blocks.
+    pub width: f32,
+    /// `sized(width, height)` height, in blocks.
+    pub height: f32,
+    /// `eyeHeight`, on the registrations whose builder sets one.
+    pub eye_height: Option<f32>,
+    /// The `MobCategory` the factory was built for.
+    pub category: String,
+    /// `fireImmune()` was called.
+    pub fire_immune: bool,
+    /// `clientTrackingRange` in chunks (the builder default when unset).
+    pub client_tracking_range: i32,
+}
+
+/// The `entity_types` rows of `assets/vanilla_world_facts_1211.json`, addressed
+/// by protocol-767 entity-type id.
+///
+/// Rows are matched to `ENTITY_IDS` *by registry id*, never by position, so a
+/// row for an entity this protocol version does not register is dropped rather
+/// than shifting every later id by one. Installed through
+/// [`install_entity_rig_facts_from_json`] or
+/// [`install_entity_rig_facts_from_assets_dir`], or resolved lazily from the
+/// default asset roots by [`entity_rig_facts`].
+#[derive(Clone, Debug)]
+pub struct EntityRigFacts {
+    /// One slot per protocol id; `None` where the artifact carries no row.
+    rows: Vec<Option<EntityTypeFacts>>,
+    source: PathBuf,
+}
+
+impl EntityRigFacts {
+    /// Read and validate the artifact at `path`.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let error = |detail: String| format!("{}: {detail}", path.display());
+        let bytes = std::fs::read(path).map_err(|e| error(e.to_string()))?;
+        if bytes.len() > WORLD_FACTS_MAX_BYTES {
+            return Err(error(format!(
+                "artifact exceeds {WORLD_FACTS_MAX_BYTES} bytes"
+            )));
+        }
+        let text = std::str::from_utf8(&bytes).map_err(|e| error(e.to_string()))?;
+        Self::parse(text, path)
+    }
+
+    /// Read and validate one artifact document from `text`.
+    pub fn parse(text: &str, source: &Path) -> Result<Self, String> {
+        let fail = |detail: String| format!("{}: {detail}", source.display());
+        let document = parse_json_with_limits(text, JsonLimits::default(), true)
+            .map_err(|e| fail(e.to_string()))?;
+        let format = document
+            .get("format")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        if format != WORLD_FACTS_FORMAT {
+            return Err(fail(format!(
+                "format {format} is not the supported {WORLD_FACTS_FORMAT}"
+            )));
+        }
+        let extractor = document
+            .get("extractor_version")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        let (oldest, newest) = WORLD_FACTS_EXTRACTOR_VERSION;
+        if !(oldest..=newest).contains(&extractor) {
+            return Err(fail(format!(
+                "extractor_version {extractor} is outside {oldest}..={newest}"
+            )));
+        }
+        if document.get_str("minecraft") != Some(WORLD_FACTS_MINECRAFT) {
+            return Err(fail(format!(
+                "artifact is not for minecraft {WORLD_FACTS_MINECRAFT}"
+            )));
+        }
+        if document.get_str("generated_by") != Some(WORLD_FACTS_GENERATOR) {
+            return Err(fail(format!(
+                "artifact does not record {WORLD_FACTS_GENERATOR} as its generator"
+            )));
+        }
+        if document.get_str("jar_sha1") != Some(WORLD_FACTS_JAR_SHA1) {
+            return Err(fail(
+                "artifact was not extracted from the pinned 1.21.1 jar".to_owned(),
+            ));
+        }
+        let listed = document
+            .get("entity_types")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| fail("entity_types is not an array".to_owned()))?;
+        if listed.is_empty() {
+            return Err(fail("entity_types carries no rows".to_owned()));
+        }
+        let mut rows: Vec<Option<EntityTypeFacts>> = vec![None; ENTITY_IDS.len()];
+        for (index, row) in listed.iter().enumerate() {
+            let facts = entity_type_facts(row)
+                .map_err(|detail| fail(format!("entity_types[{index}]: {detail}")))?;
+            match ENTITY_IDS.iter().position(|id| *id == facts.id) {
+                Some(slot) if rows[slot].is_some() => {
+                    return Err(fail(format!(
+                        "entity_types: {} is registered twice",
+                        facts.id
+                    )));
+                }
+                Some(slot) => rows[slot] = Some(facts),
+                // A row for an id this protocol version does not register is
+                // dropped: it cannot shift the ids the build classifies.
+                None => {}
+            }
+        }
+        Ok(Self {
+            rows,
+            source: source.to_path_buf(),
+        })
+    }
+
+    /// The row for one protocol-767 entity-type id.
+    pub fn entity(&self, entity_type_id: u16) -> Option<&EntityTypeFacts> {
+        self.rows.get(usize::from(entity_type_id))?.as_ref()
+    }
+
+    /// Every row the artifact carried, in protocol-id order.
+    pub fn rows(&self) -> impl Iterator<Item = &EntityTypeFacts> {
+        self.rows.iter().flatten()
+    }
+
+    /// How many protocol-767 ids the artifact answered.
+    pub fn len(&self) -> usize {
+        self.rows().count()
+    }
+
+    /// No row matched this build's registry.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The file these rows were read from.
+    pub fn source(&self) -> &Path {
+        &self.source
+    }
+}
+
+/// One `entity_types` row, validated the way `visual_facts` validates it.
+fn entity_type_facts(row: &JsonValue) -> Result<EntityTypeFacts, String> {
+    let id = row
+        .get_str("id")
+        .ok_or_else(|| "id is not a string".to_owned())?
+        .to_owned();
+    let width = facts_float(row, "width")?;
+    let height = facts_float(row, "height")?;
+    // `createNothing` registrations (`marker`, `lightning_bolt`, the display
+    // entities) are sized zero, so a negative axis is the defect, not a zero one.
+    if width < 0.0 || height < 0.0 {
+        return Err(format!("{id} has a negative size"));
+    }
+    Ok(EntityTypeFacts {
+        eye_height: row
+            .get("eye_height")
+            .and_then(JsonValue::as_f64)
+            .filter(|value| value.is_finite())
+            .map(|value| value as f32),
+        category: row
+            .get_str("category")
+            .ok_or_else(|| format!("{id}: category is not a string"))?
+            .to_owned(),
+        fire_immune: row
+            .get("fire_immune")
+            .and_then(JsonValue::as_bool)
+            .ok_or_else(|| format!("{id}: fire_immune is not a boolean"))?,
+        client_tracking_range: facts_integer(row, "client_tracking_range")
+            .map_err(|detail| format!("{id}: {detail}"))?,
+        id,
+        width,
+        height,
+    })
+}
+
+fn facts_float(row: &JsonValue, key: &str) -> Result<f32, String> {
+    let value = row
+        .get(key)
+        .and_then(JsonValue::as_f64)
+        .ok_or_else(|| format!("{key} is not a number"))?;
+    if !value.is_finite() {
+        return Err(format!("{key} is not finite"));
+    }
+    Ok(value as f32)
+}
+
+fn facts_integer(row: &JsonValue, key: &str) -> Result<i32, String> {
+    row.get(key)
+        .and_then(JsonValue::as_f64)
+        .filter(|value| {
+            value.fract() == 0.0
+                && *value >= f64::from(i32::MIN)
+                && *value <= f64::from(i32::MAX)
+        })
+        .map(|value| value as i32)
+        .ok_or_else(|| format!("{key} is not an integer"))
+}
+
+/// The process-wide facts slot: an explicit install (replaceable) and the
+/// one-shot asset-root resolution behind it.
+#[derive(Default)]
+struct FactsSlot {
+    installed: Option<&'static EntityRigFacts>,
+    /// `None` until the asset roots were searched, whatever they found.
+    resolved: Option<Option<&'static EntityRigFacts>>,
+}
+
+static ACTIVE_FACTS: OnceLock<RwLock<FactsSlot>> = OnceLock::new();
+
+fn facts_slot() -> &'static RwLock<FactsSlot> {
+    ACTIVE_FACTS.get_or_init(|| RwLock::new(FactsSlot::default()))
+}
+
+/// A poisoned slot still holds a valid `Option`, and refusing to classify every
+/// entity because one thread panicked mid-install would be the worse failure.
+fn read_facts_slot() -> RwLockReadGuard<'static, FactsSlot> {
+    facts_slot()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn write_facts_slot() -> RwLockWriteGuard<'static, FactsSlot> {
+    facts_slot()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn install_facts(facts: EntityRigFacts) -> &'static EntityRigFacts {
+    let facts: &'static EntityRigFacts = Box::leak(Box::new(facts));
+    write_facts_slot().installed = Some(facts);
+    facts
+}
+
+/// Install the `entity_types` rows from one artifact document, replacing any
+/// previous install, and return them.
+///
+/// `json` is the whole artifact, not just the section: the `format`,
+/// `extractor_version`, `minecraft`, `generated_by` and `jar_sha1` provenance
+/// fields are validated first, so rows that did not come from the pinned 1.21.1
+/// jar are refused instead of silently becoming dimensions.
+pub fn install_entity_rig_facts_from_json(json: &str) -> Result<&'static EntityRigFacts, String> {
+    let facts = EntityRigFacts::parse(json, Path::new(WORLD_FACTS_ARTIFACT))?;
+    Ok(install_facts(facts))
+}
+
+/// Install the rows from `assets_dir/vanilla_world_facts_1211.json`.
+///
+/// `assets_dir` is a repository `assets/`, a `<game dir>/assets`, or a test
+/// fixture directory.
+pub fn install_entity_rig_facts_from_assets_dir(
+    assets_dir: &Path,
+) -> Result<&'static EntityRigFacts, String> {
+    let facts = EntityRigFacts::load(&assets_dir.join(WORLD_FACTS_ARTIFACT))?;
+    Ok(install_facts(facts))
+}
+
+/// Drop an explicit install so the next [`entity_rig_facts`] call resolves the
+/// artifact from the asset roots again.
+///
+/// A host that regenerates the artifact uses this to pick the new file up
+/// without restarting; tests use it to leave classification on the state they
+/// found it in.
+pub fn uninstall_entity_rig_facts() {
+    write_facts_slot().installed = None;
+}
+
+/// The installed `entity_types` rows, resolved from the standard asset roots on
+/// first use and cached for the rest of the process.
+///
+/// `None` means no artifact was reachable, and the caller keeps the pinned
+/// clean-room sizes from `FALLBACK_ENTITY_SIZES`; that state is reported on
+/// stderr once, so a missing artifact is never a silent approximation.
+pub fn entity_rig_facts() -> Option<&'static EntityRigFacts> {
+    {
+        let slot = read_facts_slot();
+        if let Some(facts) = slot.installed {
+            return Some(facts);
+        }
+        if let Some(resolved) = slot.resolved {
+            return resolved;
+        }
+    }
+    let mut slot = write_facts_slot();
+    // Re-checked: an install or a resolution may have landed between the two
+    // locks, and the first answer wins.
+    if let Some(facts) = slot.installed {
+        return Some(facts);
+    }
+    if let Some(resolved) = slot.resolved {
+        return resolved;
+    }
+    let resolved = resolve_facts_from_assets();
+    slot.resolved = Some(resolved);
+    resolved
+}
+
+fn resolve_facts_from_assets() -> Option<&'static EntityRigFacts> {
+    let mut searched = Vec::new();
+    for candidate in facts_artifact_candidates() {
+        searched.push(candidate.display().to_string());
+        if !candidate.is_file() {
+            continue;
+        }
+        match EntityRigFacts::load(&candidate) {
+            Ok(facts) => return Some(Box::leak(Box::new(facts))),
+            Err(error) => {
+                // Present but unusable is a defect, not a variant: report the
+                // reason and keep the pinned sizes rather than half-apply it.
+                eprintln!("megu-client-mesh: entity rig facts: {error}");
+                return None;
+            }
+        }
+    }
+    eprintln!(
+        "megu-client-mesh: entity rig facts: {WORLD_FACTS_RELATIVE} not found (searched {}); \
+         entity sizes fall back to the pinned 1.21.1 clean-room table",
+        searched.join(", ")
+    );
+    None
+}
+
+fn facts_artifact_candidates() -> Vec<PathBuf> {
+    let mut paths = vec![
+        PathBuf::from(WORLD_FACTS_RELATIVE),
+        PathBuf::from("../assets").join(WORLD_FACTS_ARTIFACT),
+        // The checkout this crate was compiled in, so a development run from
+        // `target/` still finds the generated artifact.
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../assets")
+            .join(WORLD_FACTS_ARTIFACT),
+    ];
+    if let Ok(executable) = std::env::current_exe() {
+        for ancestor in executable.ancestors().skip(1).take(4) {
+            paths.push(ancestor.join(WORLD_FACTS_RELATIVE));
+        }
+    }
+    paths
+}
+
+/// `sized(width, height)` collision size for one protocol-767 entity-type id:
+/// the artifact's `entity_types` row when the facts are installed, the pinned
+/// clean-room size where it carries no row.
+///
+/// `None` only for an id outside the 130-entry registry.
+pub fn entity_rig_size(entity_type_id: u16) -> Option<(f32, f32)> {
+    let fallback = *FALLBACK_ENTITY_SIZES.get(usize::from(entity_type_id))?;
+    let row = entity_rig_facts().and_then(|facts| facts.entity(entity_type_id));
+    Some(row.map_or(fallback, |row| (row.width, row.height)))
+}
+
+/// `eyeHeight` for one protocol-767 entity-type id.
+///
+/// Unlike the collision size this has no clean-room fallback: the value is only
+/// in the artifact, so a checkout without generated assets answers `None`. A row
+/// carries the field only where the builder called `eyeHeight`; where it did not,
+/// vanilla's own `EntityDimensions` default applies, which this crate does not
+/// model rather than guess.
+pub fn entity_eye_height(entity_type_id: u16) -> Option<f32> {
+    entity_rig_facts()?.entity(entity_type_id)?.eye_height
+}
 
 /// Exact protocol-767 ID classification; all unlisted effect/display IDs use
 /// the drawable item/projectile proxy template.
 pub fn classify_entity_rig(entity_type_id: u16) -> Option<EntityRigSpec> {
     use EntityRigArchetype::*;
-    let &(name, width, height) = ENTITIES.get(usize::from(entity_type_id))?;
+    let name = *ENTITY_IDS.get(usize::from(entity_type_id))?;
+    let (width, height) = entity_rig_size(entity_type_id)?;
     let archetype = match entity_type_id {
         3 | 11 | 12 | 27 | 33 | 35 | 46 | 54 | 55 | 57 | 78 | 79 | 80 | 91 | 96 | 102 | 113
         | 114 | 115 | 116 | 118 | 119 | 120 | 124 | 126 | 127 | 128 => Biped,
@@ -437,9 +998,9 @@ pub fn classify_entity_rig_named(
     height_hint: Option<f32>,
 ) -> EntityRigSpec {
     let path = name.rsplit(':').next().unwrap_or(name);
-    if let Some(spec) = ENTITIES
+    if let Some(spec) = ENTITY_IDS
         .iter()
-        .position(|&(registered, _, _)| registered.rsplit(':').next() == Some(path))
+        .position(|registered| registered.rsplit(':').next() == Some(path))
         .and_then(|index| classify_entity_rig(index as u16))
     {
         return spec;
@@ -6314,7 +6875,7 @@ mod modded_classifier_tests {
 
     #[test]
     fn vanilla_names_resolve_to_byte_identical_canonical_specs() {
-        for id in 0..ENTITIES.len() as u16 {
+        for id in 0..ENTITY_IDS.len() as u16 {
             let canonical = classify_entity_rig(id).expect("protocol id must classify");
             for alias in [
                 canonical.name,
@@ -6328,7 +6889,7 @@ mod modded_classifier_tests {
             }
         }
         // The numeric path is untouched: out-of-range ids still yield None.
-        assert!(classify_entity_rig(ENTITIES.len() as u16).is_none());
+        assert!(classify_entity_rig(ENTITY_IDS.len() as u16).is_none());
         assert!(classify_entity_rig(u16::MAX).is_none());
     }
 
