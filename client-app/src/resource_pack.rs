@@ -15,23 +15,26 @@
 //! Safety contract (fail-closed):
 //! * pack paths are rejected on `..`/`.` components, absolute prefixes,
 //!   backslashes, drive prefixes, or NUL bytes before any filesystem/zip
-//!   lookup, and directory layers never follow symlinks;
-//! * archive reads go through [`crate::zip_entries::ZipArchive`], which
-//!   bounds archive size, entry count, decompressed size, and verifies
-//!   CRC-32;
+//!   lookup, and directory layers never follow symlinks escaping the root;
+//! * archive and directory reads go through
+//!   [`megu_core::resource_source`] — [`DirResourceSource`] and
+//!   [`ZipResourceSource`] behind a [`LayeredResourceStack`], which bounds
+//!   every read through a [`ResourceReadBudget`], verifies CRC-32, and
+//!   fails closed on traversal, ZIP64, encryption and oversized entries;
 //! * regex patterns and inputs are length-capped and the NFA simulation is
 //!   step-bounded — hostile `pack.mcmeta` filters cannot hang the client;
 //! * a `filter.block` pattern this engine cannot parse is *not* silently
 //!   ignored: the layer still loads but the failure is recorded in
 //!   [`ResourcePackStack::warnings`] so the degradation is observable.
 
-use std::collections::BTreeSet;
-use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use megu_core::json::{self, JsonValue};
-
-use crate::zip_entries::ZipArchive;
+use megu_core::resource_source::{
+    DirResourceSource, LayeredResourceStack, ResourceError, ResourceReadBudget, ResourceSource,
+    ZipResourceSource,
+};
 
 /// Decompressed bytes we will materialize for one pack entry (128 MiB).
 const MAX_ENTRY_BYTES: usize = 128 * 1024 * 1024;
@@ -43,10 +46,6 @@ const MAX_PATTERN_LEN: usize = 4096;
 const MAX_REGEX_DEPTH: usize = 64;
 /// NFA program size cap.
 const MAX_REGEX_INSTS: usize = 16_384;
-/// Directory-walk node and listing caps (decompression-bomb analogue for
-/// hostile pack directories).
-const MAX_DIR_NODES: usize = 65_536;
-const MAX_DIR_NAMES: usize = 262_144;
 
 // ---------------------------------------------------------------------------
 // Public surface
@@ -76,19 +75,14 @@ pub struct PackMeta {
 
 struct PackLayer {
     id: String,
-    kind: PackKind,
     meta: PackMeta,
     /// `filter.block` rule: (namespace, path) regex pair. A `None` half
     /// matches everything (vanilla treats an absent key as unconstrained).
-    block_filter: Option<BlockFilter>,
-}
-
-enum PackKind {
-    /// Canonicalized pack root — lookups canonicalize the candidate and
-    /// require it to stay under this root, so symlinked directories inside
-    /// the pack cannot escape it.
-    Directory(PathBuf),
-    Archive(ZipArchive),
+    /// Shared so the per-query [`LayeredResourceStack`] rebuild stays cheap.
+    block_filter: Option<Arc<BlockFilter>>,
+    /// The layer's byte provider — a canonicalized directory or a lazily
+    /// indexed archive, both [`ResourceSource`]s from `megu_core`.
+    source: Arc<dyn ResourceSource>,
 }
 
 struct BlockFilter {
@@ -107,62 +101,36 @@ impl BlockFilter {
     }
 }
 
-impl PackLayer {
-    fn hides(&self, namespace: &str, path: &str) -> bool {
-        self.block_filter
-            .as_ref()
-            .is_some_and(|f| f.hides(namespace, path))
+/// `Arc`-shared [`ResourceSource`] so [`ResourcePackStack`] can hand every
+/// query a fresh [`LayeredResourceStack`] view — including mid-stack
+/// insertions — without re-opening or re-reading any pack.
+#[derive(Clone)]
+struct SharedSource(Arc<dyn ResourceSource>);
+
+impl ResourceSource for SharedSource {
+    fn id(&self) -> &str {
+        self.0.id()
     }
 
-    fn contains(&self, path: &str) -> bool {
-        match &self.kind {
-            PackKind::Directory(root) => resolve_under_root(root, path)
-                .map(|real| real.is_file())
-                .unwrap_or(false),
-            PackKind::Archive(zip) => zip.contains(path),
-        }
+    fn contains(&self, rel_path: &str) -> bool {
+        self.0.contains(rel_path)
     }
 
-    fn read(&self, path: &str) -> Result<Vec<u8>, String> {
-        match &self.kind {
-            PackKind::Directory(root) => {
-                let real = resolve_under_root(root, path)
-                    .ok_or_else(|| format!("{path} escapes the pack root"))?;
-                if !real.is_file() {
-                    return Err(format!("{path} is not a regular file"));
-                }
-                let len = fs::metadata(&real)
-                    .map_err(|e| format!("stat {}: {e}", real.display()))?
-                    .len();
-                if len > MAX_ENTRY_BYTES as u64 {
-                    return Err(format!("{} exceeds the entry size bound", real.display()));
-                }
-                fs::read(&real).map_err(|e| format!("read {}: {e}", real.display()))
-            }
-            PackKind::Archive(zip) => zip
-                .read_entry(path, MAX_ENTRY_BYTES)?
-                .ok_or_else(|| format!("zip entry {path} vanished")),
-        }
+    fn read_bytes(
+        &self,
+        rel_path: &str,
+        budget: &ResourceReadBudget,
+    ) -> Result<Option<Vec<u8>>, ResourceError> {
+        self.0.read_bytes(rel_path, budget)
     }
 
-    /// Entry names under `prefix` (slash-separated, no trailing slash).
-    fn names_under(&self, prefix: &str) -> Vec<String> {
-        match &self.kind {
-            PackKind::Directory(dir) => dir_names_under(dir, prefix),
-            PackKind::Archive(zip) => zip
-                .entry_names()
-                .filter(|n| n.starts_with(prefix) && !n.ends_with('/'))
-                .map(str::to_string)
-                .collect(),
-        }
+    fn list_prefix(&self, prefix: &str) -> Vec<String> {
+        self.0.list_prefix(prefix)
     }
-}
 
-/// Resolve `root.join(path)` through every symlink and return the real
-/// path only when it stays inside the (already canonical) `root`.
-fn resolve_under_root(root: &Path, path: &str) -> Option<PathBuf> {
-    let real = fs::canonicalize(root.join(path)).ok()?;
-    real.starts_with(root).then_some(real)
+    fn fingerprint(&self) -> u64 {
+        self.0.fingerprint()
+    }
 }
 
 impl ResourcePackStack {
@@ -227,14 +195,60 @@ impl ResourcePackStack {
         &self.warnings
     }
 
+    /// Change-detection fingerprint over every layer's backing store,
+    /// order-sensitive: rewriting, adding or removing a pack file moves it.
+    /// Directory layers pay a full metadata walk per call — callers throttle.
+    pub fn fingerprint(&self) -> u64 {
+        self.resource_stack().fingerprint()
+    }
+
+    /// Fresh [`LayeredResourceStack`] view of the current layer order.
+    ///
+    /// `filter.block` is cumulative downward: a layer's own filter never
+    /// hides its own files, only every layer below it. Each layer's hide
+    /// predicate is therefore the disjunction of all higher-priority
+    /// layers' filters, which reproduces the walk-and-block semantics the
+    /// pre-`resource_source` implementation encoded inline.
+    fn resource_stack(&self) -> LayeredResourceStack {
+        let filters: Arc<Vec<Option<Arc<BlockFilter>>>> = Arc::new(
+            self.layers
+                .iter()
+                .map(|layer| layer.block_filter.clone())
+                .collect(),
+        );
+        let mut stack = LayeredResourceStack::new();
+        for (index, layer) in self.layers.iter().enumerate() {
+            let higher = filters.clone();
+            stack.push_with_hide(
+                Box::new(SharedSource(layer.source.clone())),
+                move |path| {
+                    let (namespace, resource_path) = filter_halves(path);
+                    higher[..index]
+                        .iter()
+                        .flatten()
+                        .any(|filter| filter.hides(namespace, resource_path))
+                },
+            );
+        }
+        stack
+    }
+
     /// Resolve `assets/<ns>/<path>` (or any pack-relative path) to the
     /// winning layer id and its bytes. Returns `None` when no layer
     /// contains the path or a higher layer's `filter.block` hides it.
     pub fn resolve_bytes(&self, path: &str) -> Option<(&str, Vec<u8>)> {
-        let index = self.winning_layer_index(path)?;
-        let layer = &self.layers[index];
-        let bytes = layer.read(path).ok()?;
-        Some((layer.id.as_str(), bytes))
+        if !valid_pack_path(path) {
+            return None;
+        }
+        // Per-call budget preserves the old per-entry bound: at most
+        // MAX_ENTRY_BYTES of uncompressed payload materializes per read.
+        let budget = ResourceReadBudget::new(MAX_ENTRY_BYTES as u64);
+        let stack = self.resource_stack();
+        let (winner, bytes) = stack.read_bytes(path, &budget).ok().flatten()?;
+        // The winner id borrows from the temporary stack view; re-anchor it
+        // to this stack's layer so the returned &str lives as long as `self`.
+        let index = self.layers.iter().position(|l| l.id == winner)?;
+        Some((self.layers[index].id.as_str(), bytes))
     }
 
     /// All entry names under `prefix` that resolve to some layer, merged
@@ -243,34 +257,7 @@ impl ResourcePackStack {
         if !prefix.is_empty() && !valid_pack_path(prefix.trim_end_matches('/')) {
             return Vec::new();
         }
-        let dir_prefix = format!("{}/", prefix.trim_end_matches('/'));
-        let dir_prefix = dir_prefix.trim_start_matches('/');
-        self.layers
-            .iter()
-            .flat_map(|layer| layer.names_under(dir_prefix))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .filter(|name| self.winning_layer_index(name).is_some())
-            .collect()
-    }
-
-    /// Index of the layer that would serve `path`, honoring `filter.block`
-    /// hiding. `None` = absent or hidden.
-    fn winning_layer_index(&self, path: &str) -> Option<usize> {
-        if !valid_pack_path(path) {
-            return None;
-        }
-        let (namespace, resource_path) = filter_halves(path);
-        let mut blocked = false;
-        for (index, layer) in self.layers.iter().enumerate() {
-            if layer.contains(path) {
-                return (!blocked).then_some(index);
-            }
-            // This layer's filter governs every layer below it, so it is
-            // folded in only after the layer itself had its chance.
-            blocked |= layer.hides(namespace, resource_path);
-        }
-        None
+        self.resource_stack().list_prefix(prefix)
     }
 }
 
@@ -279,19 +266,22 @@ impl ResourcePackStack {
 // ---------------------------------------------------------------------------
 
 fn load_layer(path: &Path, warnings: &mut Vec<String>) -> Result<PackLayer, String> {
-    let kind = if path.is_dir() {
-        PackKind::Directory(fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
-    } else {
-        PackKind::Archive(
-            ZipArchive::open(path)
-                .map_err(|e| format!("resource pack {}: {e}", path.display()))?,
-        )
-    };
     let id = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string());
-    let (meta, block_filter) = match read_pack_mcmeta(&kind) {
+    let source: Arc<dyn ResourceSource> = if path.is_dir() {
+        Arc::new(
+            DirResourceSource::open(id.clone(), path)
+                .map_err(|e| format!("resource pack {}: {e}", path.display()))?,
+        )
+    } else {
+        Arc::new(
+            ZipResourceSource::open(id.clone(), path)
+                .map_err(|e| format!("resource pack {}: {e}", path.display()))?,
+        )
+    };
+    let (meta, block_filter) = match read_pack_mcmeta(source.as_ref()) {
         Ok(Some(bytes)) => parse_pack_mcmeta(&bytes, &id, warnings),
         Ok(None) => {
             warnings.push(format!("{id}: no pack.mcmeta; treated as unfiltered"));
@@ -304,32 +294,20 @@ fn load_layer(path: &Path, warnings: &mut Vec<String>) -> Result<PackLayer, Stri
     };
     Ok(PackLayer {
         id,
-        kind,
         meta,
-        block_filter,
+        block_filter: block_filter.map(Arc::new),
+        source,
     })
 }
 
-fn read_pack_mcmeta(kind: &PackKind) -> Result<Option<Vec<u8>>, String> {
-    match kind {
-        PackKind::Directory(dir) => {
-            let file = dir.join("pack.mcmeta");
-            match fs::symlink_metadata(&file) {
-                Ok(meta) if meta.file_type().is_file() => {
-                    if meta.len() > MAX_MCMETA_BYTES as u64 {
-                        return Err("pack.mcmeta exceeds size bound".into());
-                    }
-                    fs::read(&file)
-                        .map(Some)
-                        .map_err(|e| format!("read pack.mcmeta: {e}"))
-                }
-                _ => Ok(None),
-            }
-        }
-        PackKind::Archive(zip) => zip
-            .read_entry("pack.mcmeta", MAX_MCMETA_BYTES)
-            .map_err(|e| e.to_string()),
-    }
+/// `pack.mcmeta` lives at the pack root for both directory and archive
+/// layers. The [`ResourceReadBudget`] doubles as the size bound: a file
+/// over [`MAX_MCMETA_BYTES`] is refused before its payload materializes.
+fn read_pack_mcmeta(source: &dyn ResourceSource) -> Result<Option<Vec<u8>>, String> {
+    let budget = ResourceReadBudget::new(MAX_MCMETA_BYTES as u64);
+    source
+        .read_bytes("pack.mcmeta", &budget)
+        .map_err(|e| e.to_string())
 }
 
 fn parse_pack_mcmeta(
@@ -480,59 +458,6 @@ fn filter_halves(path: &str) -> (&str, &str) {
         Some((ns, tail)) => (ns, tail),
         None => (rest, ""),
     }
-}
-
-/// Recursive file listing under `dir/prefix`, returning slash-separated
-/// pack-relative names. Iterative walk with node/name caps keeps hostile
-/// deep trees from overflowing the stack or memory; symlinks are skipped.
-fn dir_names_under(dir: &Path, prefix: &str) -> Vec<String> {
-    let stem = prefix.trim_end_matches('/');
-    let base = if stem.is_empty() {
-        dir.to_path_buf()
-    } else {
-        dir.join(stem)
-    };
-    let Ok(read) = fs::read_dir(&base) else {
-        return Vec::new();
-    };
-    let mut names = Vec::new();
-    let mut stack: Vec<(PathBuf, String)> = read
-        .flatten()
-        .map(|e| {
-            (
-                e.path(),
-                e.file_name().to_string_lossy().into_owned(),
-            )
-        })
-        .collect();
-    let mut visited = 0usize;
-    while let Some((path, rel)) = stack.pop() {
-        visited += 1;
-        if visited > MAX_DIR_NODES || names.len() > MAX_DIR_NAMES {
-            break;
-        }
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.is_dir() {
-            let Ok(children) = fs::read_dir(&path) else {
-                continue;
-            };
-            for child in children.flatten() {
-                stack.push((
-                    child.path(),
-                    format!("{rel}/{}", child.file_name().to_string_lossy()),
-                ));
-            }
-        } else if meta.file_type().is_file() {
-            names.push(if stem.is_empty() {
-                rel
-            } else {
-                format!("{stem}/{rel}")
-            });
-        }
-    }
-    names
 }
 
 // ---------------------------------------------------------------------------
@@ -1212,6 +1137,7 @@ fn class_contains(ranges: &[(u8, u8)], byte: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1432,6 +1358,37 @@ mod tests {
         assert!(!validate_sha1(data, &"a".repeat(41)));
         assert!(is_sha1_hex(&good));
         assert!(!is_sha1_hex("not-hex-not-hex-not-hex-not-hex-1234"));
+    }
+
+    #[test]
+    fn fingerprint_tracks_pack_content_changes() {
+        let dir = temp_pack_dir("fingerprint");
+        write_file(&dir, "assets/minecraft/textures/a.png", b"AAA");
+        let stack = ResourcePackStack::from_paths(&[dir.clone()]).unwrap();
+        let first = stack.fingerprint();
+        assert_ne!(first, 0);
+
+        // Rewriting a member with different bytes moves the fingerprint.
+        write_file(&dir, "assets/minecraft/textures/a.png", b"BBB-DIFFERENT");
+        let second = stack.fingerprint();
+        assert_ne!(first, second, "content rewrite must move the fingerprint");
+
+        // Adding a member moves it again — the same stack object observes
+        // the change because fingerprints are computed live per call.
+        write_file(&dir, "assets/minecraft/textures/b.png", b"B");
+        let third = stack.fingerprint();
+        assert_ne!(second, third, "member add must move the fingerprint");
+
+        // A second layer joins the fold: order and membership both count.
+        let other = temp_pack_dir("fingerprint-other");
+        write_file(&other, "assets/minecraft/textures/c.png", b"C");
+        let mut two = ResourcePackStack::from_paths(&[dir.clone(), other.clone()]).unwrap();
+        let layered = two.fingerprint();
+        assert_ne!(layered, third);
+        two.insert_pack_at(0, &other).unwrap();
+        assert_ne!(two.fingerprint(), layered, "layer insert must move it");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&other);
     }
 
     #[test]

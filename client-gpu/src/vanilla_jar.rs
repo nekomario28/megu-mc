@@ -13,6 +13,7 @@
 //! archives are rejected outright.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::File;
@@ -21,6 +22,9 @@ use std::path::{Path, PathBuf};
 
 use megu_client_mesh::asset_pipeline::{animation_from_mcmeta, ResourcePackLayer};
 use megu_client_mesh::atlas::SpriteAnimation;
+use megu_client_mesh::atlas_definition::{
+    resolve_atlas_document, AtlasAssetProvider, AtlasResolveReport, AtlasSprite,
+};
 use megu_client_mesh::png_decode;
 use megu_core::hash::crc32_ieee;
 use megu_core::zip_archive::{inflate_raw_rfc1951_with_consumed, ZipError};
@@ -2503,7 +2507,11 @@ fn procedural_pixels(path: &str, particle: bool) -> (u32, u32, Vec<u8>) {
     (w as u32, h as u32, pixels)
 }
 
-type DecodedSprite = (u32, u32, Vec<u8>);
+/// `(width, height, RGBA8)` sprite texels — the decoded shape every visual
+/// atlas consumer packs into a texture atlas.
+pub type DecodedTexture = (u32, u32, Vec<u8>);
+
+type DecodedSprite = DecodedTexture;
 type VisualAtlas = (u32, u32, Vec<u8>, BTreeMap<String, [f32; 4]>);
 
 const MAX_TEXTURE_ATLAS_BYTES: usize = 64 * 1024 * 1024;
@@ -2567,7 +2575,7 @@ fn pack_texture_map(sprites: BTreeMap<String, DecodedSprite>) -> VisualAtlas {
 }
 
 #[derive(Clone, Copy)]
-enum AssetInput<'a> {
+pub(crate) enum AssetInput<'a> {
     Path(&'a Path),
     Bytes(&'a [u8]),
 }
@@ -2992,6 +3000,308 @@ fn mcmeta_animations_from_stack(
         }
     }
     animations
+}
+
+// ---------------------------------------------------------------------------
+// Vanilla atlas documents (`assets/<ns>/atlases/*.json`)
+//
+// The data-driven replacement for hand-maintained sprite lists: the atlas
+// *document* is itself a layered resource, so the highest-priority pack
+// containing `atlases/<name>.json` supplies it, and every sprite source
+// inside (`directory`, `single`, `filter`, `unstitch`,
+// `paletted_permutations`) resolves against the same high-to-low pack stack
+// — exactly vanilla's `ResourceManager` semantics. `paletted_permutations`
+// is how every Armor Trim pattern × material sprite (`coast_iron`,
+// `sentry_gold`, `silence_amethyst`, ...) is synthesized from the JAR's own
+// palette documents; no trim colours or pattern lists are compiled in.
+// ---------------------------------------------------------------------------
+
+/// Per-member read cap for atlas resolution — the same 8 MiB bound the
+/// `ZipSliceIndex` provider in `atlas_definition` applies.
+const MAX_ATLAS_MEMBER_BYTES: usize = 8 * 1024 * 1024;
+
+/// [`AtlasAssetProvider`] over the same base-JAR + resource-pack stack the
+/// other visual loaders walk: packs highest-priority-first, the base JAR
+/// last. Member reads resolve highest-priority-wins like vanilla's layered
+/// `ResourceManager`; [`Self::for_each_member`] exposes the deduplicated
+/// union of every layer's `assets/` names so `directory` sources enumerate
+/// exactly like vanilla's resource listing.
+struct StackAtlasProvider<'a> {
+    /// High-to-low priority order. `RefCell` because [`AssetLayer::read`]
+    /// seeks through the archive handle; resolution is single-threaded.
+    layers: Vec<RefCell<AssetLayer<'a>>>,
+}
+
+impl<'a> StackAtlasProvider<'a> {
+    /// Open every layer; a layer that fails to index is recorded in
+    /// `skipped` and dropped — the same fail-observable skip
+    /// `textures_from_stack` applies, never a silent fallback.
+    fn open(
+        base: Option<AssetInput<'a>>,
+        packs: &[AssetInput<'a>],
+        skipped: &mut Vec<(String, String)>,
+    ) -> Self {
+        let mut layers = Vec::new();
+        for (index, (input, pack)) in packs
+            .iter()
+            .rev()
+            .map(|&input| (input, true))
+            .chain(base.into_iter().map(|input| (input, false)))
+            .enumerate()
+        {
+            match input.open(pack, |name| name.starts_with("assets/")) {
+                Ok(layer) => layers.push(RefCell::new(layer)),
+                Err(error) => skipped.push((format!("atlas layer {index}"), error.to_string())),
+            }
+        }
+        Self { layers }
+    }
+}
+
+impl AtlasAssetProvider for StackAtlasProvider<'_> {
+    fn for_each_member(&self, visit: &mut dyn FnMut(&str)) {
+        let names: BTreeSet<String> = self
+            .layers
+            .iter()
+            .flat_map(|layer| layer.borrow().names().to_vec())
+            .collect();
+        for name in names {
+            visit(&name);
+        }
+    }
+
+    fn read_member(&self, name: &str) -> Result<Vec<u8>, String> {
+        for layer in &self.layers {
+            let mut layer = layer.borrow_mut();
+            if layer
+                .names()
+                .binary_search_by(|key| key.as_str().cmp(name))
+                .is_ok()
+            {
+                return layer
+                    .read(name, MAX_ATLAS_MEMBER_BYTES)
+                    .map_err(|error| error.to_string());
+            }
+        }
+        Err(format!("member not present: {name}"))
+    }
+}
+
+/// Canonical `assets/<ns>/atlases/<path>.json` member for an atlas
+/// reference. Accepts the bare stem (`armor_trims`), a namespaced id
+/// (`mymod:custom`), an `atlases/`-relative path (`atlases/custom.json`)
+/// or a full member path (`assets/mymod/atlases/custom.json`).
+fn atlas_document_member(atlas: &str) -> Option<String> {
+    let atlas = atlas.trim();
+    if atlas.is_empty() || atlas.len() > 512 {
+        return None;
+    }
+    if let Some(rest) = atlas.strip_prefix("assets/") {
+        let ok = rest.ends_with(".json")
+            && rest
+                .split('/')
+                .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+            && !rest.contains('\\');
+        return ok.then(|| format!("assets/{rest}"));
+    }
+    if let Some(rest) = atlas.strip_prefix("atlases/") {
+        let stem = rest.strip_suffix(".json").unwrap_or(rest);
+        return (!stem.is_empty() && !stem.contains('/'))
+            .then(|| format!("assets/minecraft/atlases/{stem}.json"));
+    }
+    let (namespace, path) = atlas.split_once(':').unwrap_or(("minecraft", atlas));
+    let path = path.strip_suffix(".json").unwrap_or(path);
+    let ns_ok = !namespace.is_empty()
+        && namespace.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.')
+        });
+    let path_ok = !path.is_empty()
+        && path.len() <= 256
+        && path
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+        && path.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.' | b'/')
+        });
+    (ns_ok && path_ok).then(|| format!("assets/{namespace}/atlases/{path}.json"))
+}
+
+/// Decode one `Texture` sprite member back through the layered provider
+/// under the shared [`MAX_TEXTURE_ATLAS_BYTES`] budget. Every failure lands
+/// in the report — a corrupt sprite is observable, never a silent blank.
+fn decode_atlas_member(
+    provider: &StackAtlasProvider<'_>,
+    member: &str,
+    remaining: &mut usize,
+    report: &mut AtlasResolveReport,
+    sprite: &str,
+) -> Option<DecodedTexture> {
+    let bytes = provider
+        .read_member(member)
+        .map_err(|reason| report.skipped.push((member.to_owned(), reason)))
+        .ok()?;
+    check_png_budget(&bytes, *remaining)
+        .map_err(|reason| report.skipped.push((sprite.to_owned(), reason)))
+        .ok()?;
+    let (width, height, rgba) = decode_asset_png(&bytes)
+        .map_err(|reason| report.skipped.push((sprite.to_owned(), reason)))
+        .ok()?;
+    *remaining = remaining.saturating_sub(rgba.len());
+    Some((width, height, rgba))
+}
+
+/// Materialize [`AtlasSprite`]s into decoded texels: synthesized `Pixels`
+/// sprites pass through; `Texture` sprites are read back through the same
+/// layered provider and PNG-decoded. A sprite that cannot be decoded
+/// becomes the canonical missingno checkerboard with a report entry.
+fn decode_atlas_sprites(
+    provider: &StackAtlasProvider<'_>,
+    resolved: BTreeMap<String, AtlasSprite>,
+    report: &mut AtlasResolveReport,
+) -> BTreeMap<String, DecodedTexture> {
+    let missingno = megu_client_mesh::atlas_definition::missingno_rgba_16x16();
+    let mut remaining = MAX_TEXTURE_ATLAS_BYTES;
+    let mut sprites = BTreeMap::new();
+    for (id, sprite) in resolved {
+        let decoded = match sprite {
+            AtlasSprite::Pixels {
+                width,
+                height,
+                rgba,
+            } => Some((width, height, rgba)),
+            AtlasSprite::Texture { member } => {
+                decode_atlas_member(provider, &member, &mut remaining, report, &id)
+            }
+        };
+        match decoded {
+            Some((width, height, rgba)) => {
+                sprites.insert(id, (width, height, rgba));
+            }
+            None => {
+                report
+                    .missingno
+                    .push((id.clone(), "sprite decode failed".to_owned()));
+                sprites.insert(id, (16, 16, missingno.to_vec()));
+            }
+        }
+    }
+    sprites
+}
+
+/// Resolve one `atlases/*.json` document across the base JAR and pack
+/// stack and decode every produced sprite. The document itself is a
+/// layered resource: the highest-priority layer containing it wins, and
+/// each sprite source inside resolves against the same stack. Returns the
+/// decoded sprite map plus the [`AtlasResolveReport`] ledger — missingno
+/// fallbacks, skipped sources and layer failures are always observable.
+/// `packs` must be in vanilla low-to-high priority order and already
+/// truncated by [`prioritized_packs`].
+pub(crate) fn resolve_vanilla_atlas_with_report(
+    atlas: &str,
+    base: Option<AssetInput<'_>>,
+    packs: &[AssetInput<'_>],
+) -> (BTreeMap<String, DecodedTexture>, AtlasResolveReport) {
+    let mut report = AtlasResolveReport::default();
+    let provider = StackAtlasProvider::open(base, packs, &mut report.skipped);
+    let sprites = BTreeMap::new();
+    let Some(member) = atlas_document_member(atlas) else {
+        report
+            .skipped
+            .push((atlas.to_owned(), "invalid atlas reference".to_owned()));
+        return (sprites, report);
+    };
+    let bytes = match provider.read_member(&member) {
+        Ok(bytes) => bytes,
+        Err(reason) => {
+            report.skipped.push((member, reason));
+            return (sprites, report);
+        }
+    };
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(text) => text,
+        Err(_) => {
+            report
+                .skipped
+                .push((member, "atlas document is not UTF-8".to_owned()));
+            return (sprites, report);
+        }
+    };
+    let resolved = match resolve_atlas_document(atlas, text, &provider, &mut report) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            report.skipped.push((atlas.to_owned(), error.to_string()));
+            return (sprites, report);
+        }
+    };
+    (decode_atlas_sprites(&provider, resolved, &mut report), report)
+}
+
+/// Armor Trim atlas (`assets/minecraft/atlases/armor_trims.json`) decoded
+/// from `jar` with `packs` layered over it — `packs` is in vanilla
+/// low-to-high input order, the same convention
+/// [`load_vanilla_entity_atlas_from_jar_bytes`] uses. Every
+/// `paletted_permutations` pattern × material sprite is synthesized from
+/// the archive's own palette documents.
+pub fn load_armor_trim_atlas_from_jar_bytes(
+    jar: &[u8],
+    packs: &[&[u8]],
+) -> (BTreeMap<String, DecodedTexture>, AtlasResolveReport) {
+    let packs: Vec<_> = prioritized_packs(packs)
+        .iter()
+        .map(|&p| AssetInput::Bytes(p))
+        .collect();
+    load_armor_trim_atlas_from_jar_and_packs(Some(AssetInput::Bytes(jar)), &packs)
+}
+
+/// Path-based sibling of [`load_armor_trim_atlas_from_jar_bytes`].
+pub fn load_armor_trim_atlas_from_paths(
+    jar: Option<&Path>,
+    packs: &[PathBuf],
+) -> (BTreeMap<String, DecodedTexture>, AtlasResolveReport) {
+    let base = jar.map(AssetInput::Path);
+    let packs: Vec<_> = prioritized_packs(packs)
+        .iter()
+        .map(|path| AssetInput::Path(path.as_path()))
+        .collect();
+    load_armor_trim_atlas_from_jar_and_packs(base, &packs)
+}
+
+/// `armor_trims` entry point over already-opened [`AssetInput`] layers.
+pub(crate) fn load_armor_trim_atlas_from_jar_and_packs(
+    base: Option<AssetInput<'_>>,
+    packs: &[AssetInput<'_>],
+) -> (BTreeMap<String, DecodedTexture>, AtlasResolveReport) {
+    resolve_vanilla_atlas_with_report("armor_trims", base, packs)
+}
+
+/// Resolve any `atlases/*.json` (`blocks`, `items`, `armor_trims`,
+/// `decorated_pot`, `banner_patterns`, `shield_patterns`, ...) through the
+/// same layered document + sprite-source path, decoding every produced
+/// sprite. `packs` is in vanilla low-to-high input order.
+pub fn resolve_vanilla_atlas_from_jar_bytes(
+    atlas: &str,
+    jar: &[u8],
+    packs: &[&[u8]],
+) -> (BTreeMap<String, DecodedTexture>, AtlasResolveReport) {
+    let packs: Vec<_> = prioritized_packs(packs)
+        .iter()
+        .map(|&p| AssetInput::Bytes(p))
+        .collect();
+    resolve_vanilla_atlas_with_report(atlas, Some(AssetInput::Bytes(jar)), &packs)
+}
+
+/// Path-based sibling of [`resolve_vanilla_atlas_from_jar_bytes`].
+pub fn resolve_vanilla_atlas_from_paths(
+    atlas: &str,
+    jar: Option<&Path>,
+    packs: &[PathBuf],
+) -> (BTreeMap<String, DecodedTexture>, AtlasResolveReport) {
+    let base = jar.map(AssetInput::Path);
+    let packs: Vec<_> = prioritized_packs(packs)
+        .iter()
+        .map(|path| AssetInput::Path(path.as_path()))
+        .collect();
+    resolve_vanilla_atlas_with_report(atlas, base, &packs)
 }
 
 // ---------------------------------------------------------------------------
@@ -3817,5 +4127,290 @@ mod tests {
         }
         assert!(bundle.atlas.placement("deep3:block/core").is_none());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // -------------------------------------------------------------------
+    // Vanilla atlas documents (`assets/<ns>/atlases/*.json`)
+    // -------------------------------------------------------------------
+
+    /// Multi-pixel RGBA8 PNG (filter-0 scanlines, zlib stored blocks) with
+    /// real CRCs so `decode_png_rgba` accepts it — the [`solid_png`] shape
+    /// generalized past 1x1.
+    fn rgba_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+        fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            let crc = megu_core::hash::crc32_ieee_update(
+                megu_core::hash::crc32_ieee_update(0, kind),
+                data,
+            );
+            out.extend_from_slice(&crc.to_be_bytes());
+            out
+        }
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let stride = width as usize * 4;
+        let mut raw = Vec::with_capacity((stride + 1) * height as usize);
+        for row in rgba.chunks_exact(stride) {
+            raw.push(0);
+            raw.extend_from_slice(row);
+        }
+        let idat = megu_core::zip_archive::zlib_compress_stored(&raw);
+        let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        png.extend(chunk(b"IHDR", &ihdr));
+        png.extend(chunk(b"IDAT", &idat));
+        png.extend(chunk(b"IEND", &[]));
+        png
+    }
+
+    /// 3x1 row of texels for the paletted-permutation fixtures: two pixels
+    /// whose RGB the palette key claims, one unmatched colour that must
+    /// pass through verbatim.
+    fn trim_row() -> Vec<u8> {
+        [
+            [200, 10, 10, 255],
+            [10, 200, 10, 255],
+            [9, 9, 9, 255],
+        ]
+        .concat()
+    }
+
+    /// `assets/minecraft/textures/trims/*` members plus the
+    /// `armor_trims.json` document, shaped like the vanilla 1.21.1 atlas:
+    /// one `paletted_permutations` source over two trim textures with two
+    /// material palettes, plus one `single` sprite.
+    fn armor_trims_jar(doc: &str, iron: &[u8], gold: &[u8]) -> Vec<u8> {
+        test_zip(&[
+            (
+                "assets/minecraft/atlases/armor_trims.json".to_owned(),
+                doc.as_bytes().to_vec(),
+                false,
+            ),
+            (
+                "assets/minecraft/textures/trims/color_palette.png".to_owned(),
+                rgba_png(3, 1, &trim_row()),
+                false,
+            ),
+            (
+                "assets/minecraft/textures/trims/models/armor/helmet_trim.png".to_owned(),
+                rgba_png(3, 1, &trim_row()),
+                false,
+            ),
+            (
+                "assets/minecraft/textures/trims/models/armor/chestplate_trim.png".to_owned(),
+                rgba_png(3, 1, &trim_row()),
+                false,
+            ),
+            (
+                "assets/minecraft/textures/trims/items/leggings_trim.png".to_owned(),
+                solid_png(7, 8, 9, 255),
+                false,
+            ),
+            (
+                "assets/minecraft/textures/trims/iron.png".to_owned(),
+                iron.to_vec(),
+                false,
+            ),
+            (
+                "assets/minecraft/textures/trims/gold.png".to_owned(),
+                gold.to_vec(),
+                false,
+            ),
+        ])
+    }
+
+    const ARMOR_TRIMS_DOC: &str = r#"{"sources":[
+        {"type":"paletted_permutations","palette_key":"trims/color_palette",
+         "permutations":{"iron":"trims/iron","gold":"trims/gold"},
+         "textures":["trims/models/armor/helmet_trim","trims/models/armor/chestplate_trim"]},
+        {"type":"single","resource":"minecraft:trims/items/leggings_trim"}
+    ]}"#;
+
+    #[test]
+    fn armor_trim_atlas_synthesizes_paletted_sprites_from_jar() {
+        let iron = rgba_png(
+            3,
+            1,
+            &[
+                [10, 10, 200, 255],
+                [200, 200, 10, 255],
+                [50, 50, 50, 255],
+            ]
+            .concat(),
+        );
+        let gold = rgba_png(
+            3,
+            1,
+            &[
+                [250, 250, 0, 255],
+                [0, 250, 250, 255],
+                [60, 60, 60, 255],
+            ]
+            .concat(),
+        );
+        let jar = armor_trims_jar(ARMOR_TRIMS_DOC, &iron, &gold);
+
+        let (sprites, report) = load_armor_trim_atlas_from_jar_bytes(&jar, &[]);
+
+        // Every pattern × material combination the document enumerates is
+        // synthesized — nothing is hand-listed.
+        for pattern in ["helmet_trim", "chestplate_trim"] {
+            for material in ["iron", "gold"] {
+                let id = format!("minecraft:trims/models/armor/{pattern}_{material}");
+                let (width, height, rgba) = sprites
+                    .get(&id)
+                    .unwrap_or_else(|| panic!("{id} must be synthesized"));
+                assert_eq!((*width, *height), (3, 1), "{id}");
+                // The unmatched third texel passes through verbatim.
+                assert_eq!(&rgba[8..12], &[9, 9, 9, 255], "{id} px2 unmatched");
+            }
+        }
+        // Palette hits take the palette RGB; iron and gold differ only
+        // through the palette documents.
+        let iron_px = &sprites["minecraft:trims/models/armor/helmet_trim_iron"].2;
+        let gold_px = &sprites["minecraft:trims/models/armor/helmet_trim_gold"].2;
+        assert_eq!(&iron_px[0..4], &[10, 10, 200, 255]);
+        assert_eq!(&iron_px[4..8], &[200, 200, 10, 255]);
+        assert_eq!(&gold_px[0..4], &[250, 250, 0, 255]);
+        assert_eq!(&gold_px[4..8], &[0, 250, 250, 255]);
+        // The `single` source decodes its backing PNG member.
+        assert_eq!(
+            sprites["minecraft:trims/items/leggings_trim"],
+            (1, 1, vec![7, 8, 9, 255])
+        );
+
+        assert_eq!(report.sprites, sprites.len());
+        assert!(
+            report.missingno.is_empty(),
+            "real-document resolution must not fall back: {:?}",
+            report.missingno
+        );
+        assert!(
+            report.skipped.is_empty(),
+            "clean JAR must not skip sources: {:?}",
+            report.skipped
+        );
+    }
+
+    #[test]
+    fn armor_trim_atlas_pack_document_and_members_win() {
+        // The pack's armor_trims.json replaces the base document wholesale
+        // (highest-priority pack wins), and its `trims/iron.png` palette
+        // overrides the base palette for the surviving permutation.
+        let pack_doc = r#"{"sources":[{"type":"paletted_permutations",
+            "palette_key":"trims/color_palette",
+            "permutations":{"iron":"trims/iron"},
+            "textures":["trims/models/armor/helmet_trim"]}]}"#;
+        let pack_iron = rgba_png(
+            3,
+            1,
+            &[
+                [1, 2, 3, 255],
+                [4, 5, 6, 255],
+                [7, 8, 9, 255],
+            ]
+            .concat(),
+        );
+        let pack = armor_trims_jar(pack_doc, &pack_iron, &solid_png(0, 0, 0, 255));
+        let base_iron = rgba_png(
+            3,
+            1,
+            &[
+                [10, 10, 200, 255],
+                [200, 200, 10, 255],
+                [50, 50, 50, 255],
+            ]
+            .concat(),
+        );
+        let base_gold = rgba_png(
+            3,
+            1,
+            &[
+                [250, 250, 0, 255],
+                [0, 250, 250, 255],
+                [60, 60, 60, 255],
+            ]
+            .concat(),
+        );
+        let jar = armor_trims_jar(ARMOR_TRIMS_DOC, &base_iron, &base_gold);
+
+        let (sprites, report) =
+            load_armor_trim_atlas_from_jar_bytes(&jar, &[&pack[..]]);
+
+        assert!(
+            sprites.contains_key("minecraft:trims/models/armor/helmet_trim_iron"),
+            "pack document must still synthesize its own permutations"
+        );
+        assert!(
+            !sprites.contains_key("minecraft:trims/models/armor/helmet_trim_gold")
+                && !sprites.contains_key("minecraft:trims/models/armor/chestplate_trim_iron"),
+            "the base document's permutations must not leak through the override"
+        );
+        // The pack's palette member wins over the base JAR's.
+        let px = &sprites["minecraft:trims/models/armor/helmet_trim_iron"].2;
+        assert_eq!(&px[0..3], &[1, 2, 3], "pack palette must win");
+        assert_eq!(&px[8..11], &[9, 9, 9], "unmatched texel passes through");
+        assert!(report.missingno.is_empty(), "{:?}", report.missingno);
+    }
+
+    #[test]
+    fn resolve_vanilla_atlas_with_report_handles_generic_atlas() {
+        let jar = test_zip(&[
+            (
+                "assets/minecraft/atlases/blocks.json".to_owned(),
+                br#"{"sources":[
+                    {"type":"single","resource":"block/missing","sprite":"minecraft:block/custom"},
+                    {"type":"directory","source":"block/atlas_dir","prefix":"dir/"}
+                ]}"#
+                .to_vec(),
+                false,
+            ),
+            (
+                "assets/minecraft/textures/block/atlas_dir/one.png".to_owned(),
+                solid_png(11, 22, 33, 255),
+                false,
+            ),
+            (
+                "assets/minecraft/textures/block/atlas_dir/nested/two.png".to_owned(),
+                solid_png(44, 55, 66, 255),
+                false,
+            ),
+        ]);
+
+        let (sprites, report) =
+            resolve_vanilla_atlas_from_jar_bytes("blocks", &jar, &[]);
+
+        // `directory` enumerates the union across layers with the prefix.
+        assert_eq!(
+            sprites["minecraft:dir/one"],
+            (1, 1, vec![11, 22, 33, 255])
+        );
+        assert_eq!(
+            sprites["minecraft:dir/nested/two"],
+            (1, 1, vec![44, 55, 66, 255])
+        );
+        // The absent `single` texture resolves to the canonical missingno
+        // checkerboard AND lands in the report — never a silent blank.
+        let (width, height, rgba) = &sprites["minecraft:block/custom"];
+        assert_eq!((*width, *height), (16, 16));
+        assert_eq!(&rgba[8 * 4..8 * 4 + 4], &[0xF8, 0x00, 0xF8, 0xFF]);
+        assert!(
+            report
+                .missingno
+                .iter()
+                .any(|(id, _)| id == "minecraft:block/custom"),
+            "missingno fallback must be reported: {:?}",
+            report.missingno
+        );
+
+        // An atlas no layer ships resolves empty with an observable skip.
+        let (sprites, report) =
+            resolve_vanilla_atlas_from_jar_bytes("nonexistent_atlas", &jar, &[]);
+        assert!(sprites.is_empty());
+        assert!(!report.skipped.is_empty(), "absent document must be reported");
     }
 }
