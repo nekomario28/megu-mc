@@ -2718,7 +2718,7 @@ fn video_tab(ctx: &mut Ctx, y0: i32) {
         ctx,
         row(1, 1),
         OptSlot::Live(WidgetId::VideoFpsSlider, SettingKey::VideoFpsCap),
-        &opt_value(lang, "Max Framerate", "最大フレームレート", fps),
+        &opt_value(lang, "Max Framerate", "最大FPS", fps),
         v.fps_step_index() as f32 / (FPS_CAP_STEPS.len() - 1) as f32,
     );
 
@@ -2728,7 +2728,7 @@ fn video_tab(ctx: &mut Ctx, y0: i32) {
         row(2, 0),
         OptSlot::Inert,
         ("Chunk Builder", "チャンクビルダー"),
-        tr(lang, "Threaded", "スレッド"),
+        tr(lang, "Threaded", "並行"),
     );
     // `Options.simulationDistance()`.
     opt_slider_row(
@@ -2752,7 +2752,7 @@ fn video_tab(ctx: &mut Ctx, y0: i32) {
             WidgetId::VideoSmoothLighting,
             SettingKey::VideoSmoothLighting,
         ),
-        ("Smooth Lighting", "スムーズライティング"),
+        ("Smooth Lighting", "スムーズ照明"),
         ao,
     );
     // `Options.enableVsync()`.
@@ -2777,7 +2777,7 @@ fn video_tab(ctx: &mut Ctx, y0: i32) {
         ctx,
         row(4, 1),
         OptSlot::Inert,
-        ("Attack Indicator", "攻撃インジケーター"),
+        ("Attack Indicator", "攻撃表示"),
         tr(lang, "Crosshair", "クロスヘア"),
     );
 
@@ -2845,7 +2845,7 @@ fn video_tab(ctx: &mut Ctx, y0: i32) {
         ctx,
         row(8, 1),
         OptSlot::Inert,
-        &opt_percent(lang, "Entity Distance", "エンティティ表示距離", 100),
+        &opt_percent(lang, "Entity Distance", "エンティティ距離", 100),
         0.5,
     );
 
@@ -2891,7 +2891,7 @@ fn video_tab(ctx: &mut Ctx, y0: i32) {
         &opt_value(
             lang,
             "Menu Background Blur",
-            "メニューのバックグラウンドのぼかし",
+            "メニューのぼかし",
             5,
         ),
         0.5,
@@ -2928,7 +2928,7 @@ fn video_tab(ctx: &mut Ctx, y0: i32) {
         ctx,
         row(14, 1),
         OptSlot::Live(WidgetId::VideoBackgroundFps, SettingKey::VideoBackgroundFps),
-        ("Background FPS", "バックグラウンドFPS"),
+        ("Background FPS", "バックFPS"),
         &bg_label,
     );
     opt_slider_row(
@@ -2938,7 +2938,7 @@ fn video_tab(ctx: &mut Ctx, y0: i32) {
         &opt_value(
             lang,
             "Host RAM Budget",
-            "ホストRAM上限",
+            "RAM",
             v.ram_budget_label(lang),
         ),
         v.ram_budget_frac(),
@@ -2984,7 +2984,7 @@ fn video_tab(ctx: &mut Ctx, y0: i32) {
             WidgetId::VideoEnchantmentGlint,
             SettingKey::VideoEnchantmentGlint,
         ),
-        ("Enchantment Glint", "エンチャントのきらめき"),
+        ("Enchantment Glint", "エンチャント輝き"),
         onoff(v.enchantment_glint),
     );
     opt_cycle(
@@ -3004,7 +3004,7 @@ fn video_tab(ctx: &mut Ctx, y0: i32) {
             WidgetId::VideoLazyCatchupGameplay,
             SettingKey::VideoLazyCatchupGameplay,
         ),
-        ("Unloaded Catch-Up", "未読み込みの追いつき"),
+        ("Unloaded Catch-Up", "未読込の追いつき"),
         onoff(v.lazy_catchup_gameplay),
     );
 
@@ -3158,7 +3158,7 @@ fn controls_tab(ctx: &mut Ctx, y0: i32) {
         ctx,
         row(2, 1),
         OptSlot::Inert,
-        ("Operator Items Tab", "オペレーターアイテムタブ"),
+        ("Operator Items Tab", "管理アイテムタブ"),
         tr(lang, "OFF", "オフ"),
     );
 
@@ -3259,7 +3259,7 @@ fn audio_tab(ctx: &mut Ctx, y0: i32) {
         &opt_percent(
             lang,
             "Jukebox/Note Blocks",
-            "ジュークボックス/ノートブロック",
+            "ジュークボックス",
             100,
         ),
         1.0,
@@ -3301,7 +3301,7 @@ fn audio_tab(ctx: &mut Ctx, y0: i32) {
         &opt_percent(
             lang,
             "Friendly Creatures",
-            "フレンドリークリーチャー",
+            "友好クリーチャー",
             a.friendly as i32,
         ),
         volume(a.friendly),
@@ -3344,7 +3344,7 @@ fn audio_tab(ctx: &mut Ctx, y0: i32) {
         row(5, 1),
         OptSlot::Inert,
         ("Device", "デバイス"),
-        tr(lang, "System Default", "システムデフォルト"),
+        tr(lang, "System Default", "システム標準"),
     );
 
     // `Options.showSubtitles()`.
@@ -3377,7 +3377,7 @@ fn audio_tab(ctx: &mut Ctx, y0: i32) {
             // ~181px, so the row keeps the short form the hint line
             // below already explains.
             "Limiter",
-            "音量ガード",
+            "ガード",
             a.max_volume_cap_label(lang),
         ),
         volume(a.max_volume_cap),
@@ -3692,16 +3692,16 @@ fn qol_tab(ctx: &mut Ctx, y0: i32) {
         Acc::Cycle("Auto-Jump", "自動ジャンプ", "OFF", "オフ"),
         Acc::Slider(
             "Menu Background Blur",
-            "メニューのバックグラウンドのぼかし",
+            "メニューのぼかし",
             50,
         ),
         Acc::Slider(
             "Text BG Opacity",
-            "テキストバックグラウンドのオパシティ",
+            "文字BGオパシティ",
             100,
         ),
-        Acc::Cycle("Text Background", "テキストバックグラウンド", "ON", "オン"),
-        Acc::Slider("Chat Text Opacity", "チャットのオパシティ", 100),
+        Acc::Cycle("Text Background", "文字BG", "ON", "オン"),
+        Acc::Slider("Chat Text Opacity", "チャットオパシティ", 100),
         Acc::Slider("Line Spacing", "行間", 100),
         Acc::Cycle("Chat Delay", "チャット遅延", "None", "なし"),
         Acc::Slider("Notification Time", "通知の表示時間", 100),
@@ -3716,24 +3716,24 @@ fn qol_tab(ctx: &mut Ctx, y0: i32) {
         Acc::Slider("Glint Strength", "グリントの量", 75),
         Acc::Cycle(
             "Hide Lightning Flashes",
-            "ライトニングの光を隠す",
+            "ライトニングを隠す",
             "OFF",
             "オフ",
         ),
         Acc::Cycle(
             "Dark Background",
-            "タイトルのバックグラウンド",
+            "タイトルのバック",
             "OFF",
             "オフ",
         ),
         Acc::Slider("Panorama Speed", "パノラマ速度", 100),
         Acc::Cycle(
             "Hide Splash Texts",
-            "スプラッシュテキストを隠す",
+            "スプラッシュを隠す",
             "OFF",
             "オフ",
         ),
-        Acc::Cycle("Narrator Hotkey", "ナレーターのホットキー", "ON", "オン"),
+        Acc::Cycle("Narrator Hotkey", "ナレーターキー", "ON", "オン"),
     ];
     let acc_y0 = qy(last_row) + step;
     for (index, entry) in ACC.iter().enumerate() {
@@ -3838,7 +3838,7 @@ fn fairplay_tab(ctx: &mut Ctx, y0: i32) {
             value_label(
                 lang,
                 "Player Radar Scope",
-                "プレイヤーレーダー",
+                "レーダー",
                 f.player_radar_scope.label(lang),
             ),
         ),

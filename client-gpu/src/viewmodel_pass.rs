@@ -2830,7 +2830,9 @@ mod tests {
             wgpu::TextureFormat::Rgba8UnormSrgb
         );
 
-        let fallback = draw_pixels(&ctx, &mut pass, &arm);
+        // An empty main hand draws nothing in vanilla; the bare arm reaches
+        // the target only through the off-hand encode.
+        let fallback = draw_pixels(&ctx, &mut pass, &arm, true);
         assert!(fallback.iter().any(|p| p[3] != 0 && p[0] > p[2]));
         assert!(fallback.iter().any(|p| p[3] != 0 && p[2] > p[0]));
 
@@ -2846,8 +2848,8 @@ mod tests {
         assert!(pass.upload_arm_skin_texture(&ctx.device, &ctx.queue, 64, 64, &skin));
         assert!(!pass.upload_arm_skin_texture(&ctx.device, &ctx.queue, 64, 64, &skin[..4]));
         assert_eq!(pass.surface_texture_size(), (64, 64));
-        for (vm, lit_channel) in [(&arm, 1), (&held, 0)] {
-            let pixels = draw_pixels(&ctx, &mut pass, vm);
+        for (vm, lit_channel, offhand) in [(&arm, 1, true), (&held, 0, false)] {
+            let pixels = draw_pixels(&ctx, &mut pass, vm, offhand);
             let visible: Vec<_> = pixels.iter().filter(|p| p[3] != 0).collect();
             assert!(
                 visible.len() > 16,
@@ -2863,6 +2865,7 @@ mod tests {
         ctx: &GpuDevice,
         pass: &mut FirstPersonViewmodelPass,
         vm: &FirstPersonViewmodel,
+        offhand: bool,
     ) -> Vec<[u8; 4]> {
         // At 64 pixels wide, a row of RGBA is already copy-aligned.
         let size = wgpu::Extent3d {
@@ -2897,7 +2900,7 @@ mod tests {
             mapped_at_creation: false,
         });
         let mut encoder = ctx.device.create_command_encoder(&Default::default());
-        pass.encode(
+        pass.encode_hand(
             &ctx.queue,
             &mut encoder,
             &target.create_view(&Default::default()),
@@ -2908,6 +2911,8 @@ mod tests {
             Some([0.0, 0.0, 0.125, 0.125]),
             false,
             0.0,
+            offhand,
+            wgpu::LoadOp::Clear(1.0),
         );
         encoder.copy_texture_to_buffer(
             target.as_image_copy(),
