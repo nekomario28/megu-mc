@@ -99,6 +99,7 @@ pub mod qol_helpers;
 pub mod recipe_browser;
 pub mod recipe_search;
 pub mod retained_cache;
+pub mod screen_effects;
 pub mod seamless_ux;
 pub mod shader_screen;
 pub mod sign_and_chat;

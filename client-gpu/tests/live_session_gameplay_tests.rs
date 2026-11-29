@@ -50,7 +50,7 @@ fn remote_block_break_overlay_tracks_stages_and_clear() {
 fn gameplay_frame_projects_overlay_and_ui_click_is_safe_without_pose() {
     let mut session = LiveSession::offline_with_null_audio();
     session.tick_gameplay_frame(0.05);
-    let overlay = session.gameplay_screen_overlay();
+    let overlay = session.gameplay_screen_overlay(true, false);
     assert_eq!(overlay.hurt_alpha, 0.0);
     session.play_ui_click();
 }

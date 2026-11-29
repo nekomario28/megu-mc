@@ -2071,10 +2071,20 @@ pub struct HudScreenOverlay {
     pub hurt_alpha: f32,
     pub fire_alpha: f32,
     pub underwater_alpha: f32,
+    /// `Gui.renderPortalOverlay`'s post-curve alpha. Fed by the Nether
+    /// portal transition intensity, never by a confusion or weather state.
     pub portal_alpha: f32,
     pub freezing_alpha: f32,
     pub pumpkin_blur: bool,
+    /// `Gui.vignetteBrightness`: the darkening strength the vignette texture
+    /// multiplies the frame by, *not* an alpha-over colour. Driven by
+    /// [`crate::screen_effects::ScreenEffectsState`]; weather never writes it.
     pub vignette_alpha: f32,
+    /// `GameRenderer.render`'s confusion blit intensity — the value vanilla
+    /// also turns into its `2.0 -> 1.0` pose scale. Zero whenever the player
+    /// has no `CONFUSION` effect or `Options.screenEffectScale` is at its
+    /// default `1.0`; see [`crate::screen_effects::confusion_overlay_alpha`].
+    pub confusion_alpha: f32,
 }
 
 /// Compact in-HUD recipe-conflict resolver state.

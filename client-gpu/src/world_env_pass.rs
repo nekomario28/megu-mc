@@ -186,6 +186,9 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 
 /// WGSL for the textured full-screen gameplay overlay pass.
 pub const TEXTURED_OVERLAY_WGSL: &str = r#"
+// `effects_a`: hurt, fire, underwater, (reserved: portal-alpha, deferred).
+// `effects_b`: freezing, pumpkin, vignette darkening, spyglass.
+// `screen`: width, height, time, confusion intensity.
 struct OverlayUniform {
     effects_a: vec4<f32>,
     effects_b: vec4<f32>,
@@ -248,22 +251,13 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let underwater = textureSample(underwater_texture, overlay_sampler, water_uv);
     let pumpkin = textureSample(pumpkin_texture, overlay_sampler, uv);
     let powder_snow = textureSample(powder_snow_texture, overlay_sampler, uv);
-    let vignette = textureSample(vignette_texture, overlay_sampler, uv);
 
-    // Vanilla scales the confusion/portal overlay about the screen center
-    // rather than applying a procedural swirl. The green channel carries the
-    // confusion texture's luminance and is weighted into all three channels.
-    let portal_amount = clamp(overlay.effects_a.w, 0.0, 1.0);
-    let portal_scale = max(1.0 - portal_amount * 0.35, 0.05);
-    let portal_uv = centered * portal_scale * 0.5 + vec2<f32>(0.5);
-    let nausea = textureSample(nausea_texture, overlay_sampler, portal_uv);
-
+    // Vanilla order inside one frame: `ScreenEffectRenderer` draws water then
+    // fire in the world pass, `GameRenderer.renderConfusionOverlay` follows with
+    // an additive green nausea blit, and only then does `Gui.renderCameraOverlays`
+    // darken the frame with the vignette (and paint the pumpkin/powder-snow/
+    // portal blits on top of it).
     var color = vec4<f32>(0.0);
-    color = overlay_mix(
-        color,
-        vignette.rgb,
-        vignette.a * overlay.effects_b.z,
-    );
     color = overlay_mix(
         color,
         underwater.rgb,
@@ -281,11 +275,40 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
         fire_mask * 0.86,
     );
 
-    let portal_rgb = vec3<f32>(0.2, 0.4, 0.2) * nausea.g * portal_amount;
-    color = vec4<f32>(
-        color.rgb + portal_rgb * (1.0 - color.a),
-        max(color.a, nausea.a * portal_amount),
-    );
+    // `GameRenderer.renderConfusionOverlay`: the nausea sprite is magnified
+    // about the screen centre by `Mth.lerp(intensity, 2.0, 1.0)` and added with
+    // `blendFuncSeparate(ONE, ONE, ONE, ONE)` at `setColor(0.2, 0.4, 0.2) *
+    // intensity`. The sprite is vanilla's greyscale `misc/nausea.png`, so its
+    // single channel is the additive weight. Vanilla's destination alpha
+    // saturates under ONE/ONE; the composited frame stays opaque here.
+    let confusion = clamp(overlay.screen.w, 0.0, 1.0);
+    if confusion > 0.0 {
+        let confusion_scale = max(2.0 - confusion, 0.0001);
+        let confusion_uv = clamp(
+            centered / confusion_scale * 0.5 + vec2<f32>(0.5),
+            vec2<f32>(0.0),
+            vec2<f32>(1.0),
+        );
+        let nausea = textureSample(nausea_texture, overlay_sampler, confusion_uv);
+        color = vec4<f32>(
+            color.rgb + nausea.r * vec3<f32>(0.2, 0.4, 0.2) * confusion,
+            color.a,
+        );
+    }
+
+    // `Gui.renderVignette` blends with
+    // `blendFuncSeparate(ZERO, ONE_MINUS_SRC_COLOR, ONE, ZERO)`, so the frame is
+    // scaled by `1 - texel * vignetteBrightness`: a multiplication, not an
+    // alpha-over tint. vignette.png is greyscale with white edges, so `1 - a`
+    // on the sampled red channel * brightness is the whole effect.
+    let vignette = textureSample(vignette_texture, overlay_sampler, uv);
+    let darkening = clamp(vignette.r * overlay.effects_b.z, 0.0, 1.0);
+    color = vec4<f32>(color.rgb * (1.0 - darkening), color.a);
+
+    // The Nether-portal overlay is not drawn: its alpha needs `PortalProcessor`
+    // state and its sprite is the nether-portal particle icon, neither of which
+    // the session carries yet (audit OVL-2). Everything below is the ordinary
+    // camera-overlay order.
     color = overlay_mix(
         color,
         powder_snow.rgb,
@@ -334,6 +357,10 @@ struct EnvironmentUniform {
     sky_params: [f32; 4],
 }
 
+/// Uniform payload for [`TEXTURED_OVERLAY_WGSL`]: `effects_a` is hurt, fire,
+/// underwater and the reserved (deferred) portal alpha, `effects_b` is
+/// freezing, pumpkin, vignette darkening and spyglass, and `screen` is
+/// `(width, height, time_secs, confusion_intensity)`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct OverlayUniform {
@@ -440,15 +467,18 @@ pub fn precipitation_scroll(time_secs: f32, snowy: bool) -> [f32; 2] {
 }
 
 /// Whether any textured gameplay overlay or the spyglass matte is visible.
+///
+/// `portal_alpha` is deliberately not a trigger: the Nether-portal blit is
+/// deferred (audit OVL-2), so the shader paints nothing for it.
 pub fn overlay_effects_active(overlay: &GameplayScreenOverlay, spyglass_alpha: f32) -> bool {
     [
         overlay.hurt_alpha,
         overlay.fire_alpha,
         overlay.underwater_alpha,
-        overlay.portal_alpha,
         overlay.freezing_alpha,
         overlay.pumpkin_alpha,
         overlay.vignette_alpha,
+        overlay.confusion_alpha,
         spyglass_alpha,
     ]
     .iter()
@@ -1588,6 +1618,9 @@ impl TexturedGameplayOverlayPass {
             (
                 VanillaMiscOverlay::Vignette,
                 "overlay-vignette",
+                // The vignette is a *multiplicative* greyscale mask, so a flat
+                // fallback cannot stand in for it: without the jar the sampled
+                // red channel is zero and the darkening is a no-op.
                 [0, 0, 0, 176],
             ),
             (
@@ -1714,7 +1747,7 @@ impl TexturedGameplayOverlayPass {
                 width.max(1) as f32,
                 height.max(1) as f32,
                 finite_or_zero(overlay.time_secs),
-                0.0,
+                clean_alpha(overlay.confusion_alpha),
             ],
         };
         self.queue

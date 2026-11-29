@@ -4030,9 +4030,9 @@ pub struct GpuRenderer {
     world_env_thunder_level: f32,
     /// Vanilla `ClientLevel.getSkyFlashTime()`, the remaining flash ticks.
     world_env_sky_flash_ticks: u32,
-    /// `physics_state.eye_in_water` — selects `FogType.WATER` for the fog
-    /// colour and range.
-    world_env_eye_in_water: bool,
+    /// `Camera.getFluidInCamera()` for this frame's render camera — selects
+    /// the `FogType` the fog colour and range producers resolve.
+    world_env_camera_fluid: crate::atmosphere::CameraFluid,
     world_env_snowy: bool,
     world_env_moon_phase: u8,
     world_env_sun_dir: [f32; 3],
@@ -4135,10 +4135,18 @@ pub struct GameplayScreenOverlay {
     pub hurt_alpha: f32,
     pub fire_alpha: f32,
     pub underwater_alpha: f32,
+    /// `Gui.renderPortalOverlay`'s post-curve alpha (`0` until a Nether
+    /// portal transition state exists in the session).
     pub portal_alpha: f32,
     pub freezing_alpha: f32,
     pub pumpkin_alpha: f32,
+    /// `Gui.vignetteBrightness`: the multiplicative darkening strength, not
+    /// an alpha-over colour.
     pub vignette_alpha: f32,
+    /// `GameRenderer.render`'s confusion blit intensity: additive
+    /// `(0.2, 0.4, 0.2) * confusion_alpha` nausea texels, sampled through
+    /// vanilla's `2.0 -> 1.0` pose scale.
+    pub confusion_alpha: f32,
     pub time_secs: f32,
 }
 
@@ -8964,7 +8972,7 @@ impl GpuRenderer {
             world_env_rain_level: 0.0,
             world_env_thunder_level: 0.0,
             world_env_sky_flash_ticks: 0,
-            world_env_eye_in_water: false,
+            world_env_camera_fluid: crate::atmosphere::CameraFluid::None,
             world_env_snowy: false,
             world_env_moon_phase: 0,
             world_env_sun_dir: [0.0; 3],
@@ -9158,10 +9166,10 @@ impl GpuRenderer {
     ///
     /// `thunder_level` is vanilla's already rain-scaled
     /// `Level.getThunderLevel(partial)`; `sky_flash_ticks` is
-    /// `ClientLevel.getSkyFlashTime()`; `eye_in_water` is
-    /// `physics_state.eye_in_water`. All three reach the vanilla sky/fog
-    /// colour and range producer, which is why they ride this setter instead
-    /// of the light map.
+    /// `ClientLevel.getSkyFlashTime()`; `camera_fluid` is
+    /// `Camera.getFluidInCamera()` at the render camera. All three reach the
+    /// vanilla sky/fog colour and range producer, which is why they ride this
+    /// setter instead of the light map.
     #[allow(clippy::too_many_arguments)]
     pub fn set_world_env_frame(
         &mut self,
@@ -9169,7 +9177,7 @@ impl GpuRenderer {
         rain_level: f32,
         thunder_level: f32,
         sky_flash_ticks: u32,
-        eye_in_water: bool,
+        camera_fluid: crate::atmosphere::CameraFluid,
         snowy: bool,
         moon_phase: u8,
         sun_dir: [f32; 3],
@@ -9187,7 +9195,7 @@ impl GpuRenderer {
             0.0
         };
         self.world_env_sky_flash_ticks = sky_flash_ticks;
-        self.world_env_eye_in_water = eye_in_water;
+        self.world_env_camera_fluid = camera_fluid;
         self.world_env_snowy = snowy;
         self.world_env_moon_phase = moon_phase;
         self.world_env_sun_dir = if sun_dir.iter().all(|v| v.is_finite()) {
@@ -13242,19 +13250,21 @@ impl GpuRenderer {
 
     /// The medium vanilla `FogRenderer.setupColor` resolves fog colour for.
     ///
-    /// Only the eye-in-water case has a live source (`physics_state`'s
-    /// `eye_in_water`). Lava and powder snow need an eye-fluid sample the
-    /// client does not carry yet, and the water-fog colour needs a biome
-    /// water-fog table, so those stay deferred rather than faked (audit
-    /// SKY-4/SKY-14).
+    /// Water, lava and powder snow all come from `Camera.getFluidInCamera()`
+    /// evaluated at the render camera, so a third-person camera that is
+    /// submerged while the player's eye is dry fogs like vanilla does. The
+    /// water-fog colour still needs a biome water-fog table, so the tint is
+    /// the plains constant (audit SKY-4).
     fn live_vanilla_fog_override(&self) -> crate::atmosphere::VanillaFogOverride {
-        if self.world_env_eye_in_water {
-            crate::atmosphere::VanillaFogOverride::Underwater {
+        use crate::atmosphere::{CameraFluid, VanillaFogOverride};
+        match self.world_env_camera_fluid {
+            CameraFluid::None => VanillaFogOverride::None,
+            CameraFluid::Water => VanillaFogOverride::Underwater {
                 biome_tint: megu_kernel::VANILLA_PLAINS_WATER_FOG_RGB,
                 depth_blocks: 0.0,
-            }
-        } else {
-            crate::atmosphere::VanillaFogOverride::None
+            },
+            CameraFluid::Lava => VanillaFogOverride::Lava,
+            CameraFluid::PowderSnow => VanillaFogOverride::PowderSnow,
         }
     }
 

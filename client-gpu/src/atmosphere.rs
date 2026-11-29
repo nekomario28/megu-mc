@@ -124,6 +124,26 @@ pub enum VanillaDimension {
     End,
 }
 
+/// `Camera.getFluidInCamera()`: the medium the *render camera* itself sits in.
+///
+/// Vanilla resolves this from the camera pose — water from the camera's own
+/// block, lava and powder snow from the five near-plane points — and then
+/// hands the result to the fog colour/range producer. It is deliberately not
+/// the same question as `Player.isEyeInFluid`, which gates the water screen
+/// overlay and the `6/7` FOV pull-in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CameraFluid {
+    /// `FogType.NONE`.
+    #[default]
+    None,
+    /// `FogType.WATER`.
+    Water,
+    /// `FogType.LAVA`.
+    Lava,
+    /// `FogType.POWDER_SNOW`.
+    PowderSnow,
+}
+
 /// Medium or status effect that replaces the dimension's ordinary fog.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum VanillaFogOverride {

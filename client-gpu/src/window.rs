@@ -10568,17 +10568,15 @@ impl GpuApp {
         active
             .renderer
             .set_block_break_overlay(live.active_block_break_overlay());
-        active
-            .renderer
-            .set_gameplay_screen_overlay(live.gameplay_screen_overlay());
-        let dimension_kind = match live.world.dimension.name.as_str() {
-            "minecraft:the_nether" => 1,
-            "minecraft:the_end" => 2,
-            _ => 0,
-        };
+        let dimension_kind = live.dimension_kind();
         let world_time = live.world_time_ticks();
         let sun_dir = megu_client_mesh::builtin_shadow_wgsl::compute_sun_direction(world_time);
         let moon_phase = ((live.world.world_age.div_euclid(24_000)).rem_euclid(8)) as u8;
+        // `Camera.getFluidInCamera()` samples the render camera, so a
+        // third-person view that dips under water or into lava fogs like
+        // vanilla instead of following the player's eye (audit CAM-9).
+        let aspect = active.size.width.max(1) as f32 / active.size.height.max(1) as f32;
+        let camera_fluid = live.camera_fluid_kind(&self.camera, aspect);
         active.renderer.set_world_env_frame(
             dimension_kind,
             rain_level,
@@ -10587,7 +10585,7 @@ impl GpuApp {
             // session carries a decaying flash intensity, not the remaining
             // tick count `getSkyColor` reads (audit SKY-11).
             0,
-            live.eye_in_water(),
+            camera_fluid,
             live.season_ambience.snow_amount() > 0.5,
             moon_phase,
             sun_dir,
@@ -10655,6 +10653,15 @@ impl GpuApp {
         active
             .renderer
             .set_spyglass_alpha(if spyglass_active { 1.0 } else { 0.0 });
+        // `Gui.renderCameraOverlays` needs the camera type and the spyglass
+        // scope, which are window state rather than session state, so the
+        // overlay is projected here once both are known.
+        active.renderer.set_gameplay_screen_overlay(
+            live.gameplay_screen_overlay(
+                self.camera_controller.mode == CameraMode::FirstPerson,
+                spyglass_active,
+            ),
+        );
         active.renderer.set_first_person_viewmodel(vm);
         // Slot-45 (`OFF_HAND`) mirror of the main-hand extras: same icon
         // atlas UVs and the same glint rule, keyed to the offhand stack.

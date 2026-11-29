@@ -693,6 +693,46 @@ impl Camera {
         }
     }
 
+    /// Vanilla `Camera.getNearPlane()` sample offsets, added to
+    /// [`Self::position`] to reach the five probe points
+    /// `Camera.getFluidInCamera` tests for lava and powder snow: the forward
+    /// point first, then top-left, top-right, bottom-left and bottom-right.
+    ///
+    /// The offsets are `forward * 0.05`, with the corners at
+    /// `±up * tan(fov / 2) * 0.05 ± right * tan(fov / 2) * 0.05 * aspect`.
+    /// Vanilla takes the raw `Options.fov()` here; this camera carries its
+    /// effective FOV, whose modifiers are at most a few percent, so the probe
+    /// stays within a hundredth of a block of the jar's points.
+    pub fn near_plane_offsets(&self, aspect: f32) -> [[f32; 3]; 5] {
+        const DEPTH: f32 = VANILLA_NEAR_PLANE;
+        let aspect = if aspect.is_finite() && aspect > 0.0 {
+            aspect
+        } else {
+            1.0
+        };
+        let forward = self.forward_vector();
+        let right = self.right_vector();
+        let up = self.up_vector();
+        let half_height = (self.fov_deg.to_radians() * 0.5).tan().abs() * DEPTH;
+        let half_width = half_height * aspect;
+        let mut out = [[0.0f32; 3]; 5];
+        for (slot, sample) in out.iter_mut().enumerate() {
+            let (dx, dy) = match slot {
+                0 => (0.0, 0.0),
+                1 => (-half_width, half_height),
+                2 => (half_width, half_height),
+                3 => (-half_width, -half_height),
+                _ => (half_width, -half_height),
+            };
+            *sample = [
+                forward[0] * DEPTH + right[0] * dx + up[0] * dy,
+                forward[1] * DEPTH + right[1] * dx + up[1] * dy,
+                forward[2] * DEPTH + right[2] * dx + up[2] * dy,
+            ];
+        }
+        out
+    }
+
     /// Vanilla `Entity.turn`: add the yaw delta, add the pitch delta and pin
     /// the result to `±90°` (`Mth.clamp(xRot, -90.0F, 90.0F)`). Yaw wraps the
     /// way `setYRot` does, so a full spin never leaves `0..360`.
@@ -1439,6 +1479,52 @@ pub fn negotiate_pipeline(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn camera_near_plane_samples_match_the_vanilla_five_points() {
+        let camera = Camera {
+            position: [10.0, 64.0, -3.0],
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            fov_deg: 70.0,
+            ..Camera::default()
+        };
+        let samples = camera.near_plane_offsets(2.0);
+        // `yaw = 0` looks down -Z, so the forward sample is a full near-depth
+        // step along -Z and nothing else.
+        assert!((samples[0][0]).abs() < 1e-6);
+        assert!((samples[0][1]).abs() < 1e-6);
+        assert!((samples[0][2] + VANILLA_NEAR_PLANE).abs() < 1e-6);
+
+        // Corners are symmetric about the forward sample, so their centroid is
+        // the forward point, and the horizontal half-extent scales with the
+        // aspect ratio.
+        let half_height = (70.0f32.to_radians() * 0.5).tan() * VANILLA_NEAR_PLANE;
+        let mut centroid = [0.0f32; 3];
+        for corner in &samples[1..] {
+            for axis in 0..3 {
+                centroid[axis] += corner[axis] * 0.25;
+            }
+        }
+        for axis in 0..3 {
+            assert!((centroid[axis] - samples[0][axis]).abs() < 1e-6);
+        }
+        assert!((samples[2][0] - half_height * 2.0).abs() < 1e-5);
+        assert!((samples[1][1] - half_height).abs() < 1e-5);
+        assert!((samples[3][1] + half_height).abs() < 1e-5);
+        // Top and bottom corners straddle the forward sample on the up axis.
+        assert!((samples[1][1] + samples[3][1]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn camera_near_plane_clamps_a_degenerate_aspect() {
+        let camera = Camera::default();
+        assert_eq!(
+            camera.near_plane_offsets(f32::NAN),
+            camera.near_plane_offsets(1.0)
+        );
+        assert_eq!(camera.near_plane_offsets(0.0), camera.near_plane_offsets(1.0));
+    }
 
     #[test]
     fn seed_flag_parses_signed_i64_and_rejects_garbage() {

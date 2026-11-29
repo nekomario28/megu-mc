@@ -131,6 +131,7 @@ use crate::renderer::{
     ExternalSectionMesh, FirstPersonUseKind, FirstPersonViewmodel, GameplayScreenOverlay,
     GpuRenderer, external_packed_digest, translucent_order_digest,
 };
+use crate::Camera;
 
 /// Result of one local-player physics frame, including camera and locomotion animation inputs.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2654,6 +2655,11 @@ pub struct LiveSession {
     /// window's `GameRenderer.bobHurt` tilt reads.
     local_hurt: Option<LocalHurtAnimation>,
     thunder_flash: f32,
+    /// `LocalPlayer.spinningEffectIntensity` (the confusion and
+    /// Nether-portal distortion channel) and `Gui.vignetteBrightness` (the
+    /// darkness vignette), both stepped once per 20 Hz game tick. Weather
+    /// never feeds either — see [`megu_ui::screen_effects`].
+    screen_effects: megu_ui::screen_effects::ScreenEffectsState,
     ambient_bgm_cooldown: f32,
     ambient_bgm_clock: f32,
     riding_vehicle: Option<i32>,
@@ -4007,6 +4013,7 @@ impl LiveSession {
             hurt_flash_alpha: 0.0,
             local_hurt: None,
             thunder_flash: 0.0,
+            screen_effects: megu_ui::screen_effects::ScreenEffectsState::default(),
             ambient_bgm_cooldown: 0.0,
             ambient_bgm_clock: 600.0,
             riding_vehicle: None,
@@ -11394,6 +11401,168 @@ impl LiveSession {
         self.hud_revision = self.hud_revision.wrapping_add(1);
     }
 
+    /// Renderer dimension kind for the live world (`0` Overworld, `1`
+    /// Nether, `2` End) — the mapping the sky/fog producers consume.
+    pub fn dimension_kind(&self) -> u8 {
+        match self.world.dimension.name.as_str() {
+            "minecraft:the_nether" => 1,
+            "minecraft:the_end" => 2,
+            _ => 0,
+        }
+    }
+
+    /// Whether the block state at `pos` resolves to `expected`, without
+    /// allocating the full registry name (`block_name_at` is the reporting
+    /// form; this is the per-tick probe).
+    fn block_is_named(&self, pos: [i32; 3], expected: &str) -> bool {
+        self.world
+            .get_block_state(pos[0], pos[1], pos[2])
+            .and_then(|state| state_block_name(&self.world, self.mod_registry.as_ref(), state))
+            .is_some_and(|name| name == expected)
+    }
+
+    /// The local player's `MobEffects.CONFUSION` instance, if any. Effect id
+    /// `8` is the protocol 767 `minecraft:nausea` registry entry.
+    fn confusion_effect(&self) -> Option<&LiveMobEffect> {
+        const CONFUSION_EFFECT_ID: i32 = 8;
+        self.player_entity_id
+            .and_then(|id| self.mob_effects.get(&id))
+            .and_then(|effects| effects.get(&CONFUSION_EFFECT_ID))
+    }
+
+    /// Per-tick inputs for [`megu_ui::screen_effects::ScreenEffectsState`]:
+    /// the portal transition flag, the confusion effect, and the darkness
+    /// target from the eye block's light.
+    fn screen_effect_input(&self) -> megu_ui::screen_effects::ScreenEffectInput {
+        let confusion = self.confusion_effect();
+        let pose = self.pose;
+        let (block_light, sky_light) = pose.map_or((0, 15), |pose| {
+            self.sample_block_and_sky_light(
+                pose.feet[0] as f32,
+                (pose.feet[1] + 1.62) as f32,
+                pose.feet[2] as f32,
+            )
+        });
+        // `Level.getRawBrightness` is `max(blockLight, skyLight - skyDarken)`
+        // over the integer `Level.skyDarken` (`0..=11`); this session tracks
+        // the `0..=1` brightness twin, so invert it back onto the `11` steps.
+        let sky_darken = crate::lightmap::vanilla_sky_darken(
+            self.world_time_ticks(),
+            self.world.rain_level,
+            self.world.thunder_level,
+        );
+        let sky_darken_level = ((1.0 - sky_darken).clamp(0.0, 1.0) * 11.0).round() as u8;
+        let raw_light = block_light.max(sky_light.saturating_sub(sky_darken_level));
+        let brightness = crate::lightmap::get_brightness(
+            crate::lightmap::dimension_ambient_light(self.dimension_kind()),
+            raw_light,
+        );
+        megu_ui::screen_effects::ScreenEffectInput {
+            in_nether_portal: pose.is_some_and(|pose| {
+                self.block_is_named(
+                    [
+                        pose.feet[0].floor() as i32,
+                        pose.feet[1].floor() as i32,
+                        pose.feet[2].floor() as i32,
+                    ],
+                    "minecraft:nether_portal",
+                )
+            }),
+            has_confusion: confusion.is_some(),
+            confusion_duration_ticks: confusion.map_or(0, |effect| effect.duration),
+            vignette_target: megu_ui::screen_effects::vignette_target_from_brightness(brightness),
+        }
+    }
+
+    /// This frame's vanilla screen-overlay values, from real gameplay state.
+    ///
+    /// `first_person` and `scoping` are camera facts the window owns
+    /// (`Options.getCameraType()` and `LocalPlayer.isScoping()`), so they are
+    /// passed in rather than mirrored here.
+    pub fn gameplay_screen_overlay(
+        &self,
+        first_person: bool,
+        scoping: bool,
+    ) -> GameplayScreenOverlay {
+        let overlay = self.hud.screen_overlay;
+        GameplayScreenOverlay {
+            hurt_alpha: overlay.hurt_alpha,
+            fire_alpha: overlay.fire_alpha,
+            underwater_alpha: overlay.underwater_alpha,
+            portal_alpha: overlay.portal_alpha,
+            freezing_alpha: overlay.freezing_alpha,
+            // The blur needs the first-person camera and loses to a spyglass
+            // scope in the same branch, so the shared vanilla gate runs here
+            // with the window's camera facts.
+            pumpkin_alpha: megu_ui::screen_effects::pumpkin_blur_alpha(
+                overlay.pumpkin_blur.then_some("minecraft:carved_pumpkin"),
+                first_person,
+                scoping,
+            ),
+            vignette_alpha: overlay.vignette_alpha,
+            confusion_alpha: megu_ui::screen_effects::confusion_overlay_alpha(
+                self.screen_effects.spinning_effect_intensity(),
+                self.confusion_effect().is_some(),
+                megu_ui::screen_effects::SCREEN_EFFECT_SCALE_DEFAULT,
+            ),
+            time_secs: self.ambient_bgm_clock,
+        }
+    }
+
+    /// This frame's `HudScreenOverlay` from the session's real state. Every
+    /// field has a production writer; the two vanilla channels that have no
+    /// live source are pinned to their documented zero rather than faked:
+    /// `freezing_alpha` needs `Entity.ticksFrozen` (absent — audit OVL-4) and
+    /// the portal alpha curve needs `PortalProcessor` (absent — audit OVL-2,
+    /// so the portal channel is driven off the sampled portal block instead).
+    fn hud_screen_overlay(&self) -> megu_ui::state::HudScreenOverlay {
+        let flags = self
+            .player_entity_id
+            .and_then(|id| self.entity_metadata.get(&id))
+            .and_then(|meta| meta.flags)
+            .unwrap_or(0);
+        let confusion = self.confusion_effect();
+        let spinning = self.screen_effects.spinning_effect_intensity();
+        // Container slot 5 is `PlayerInventory`'s helmet (`InventoryMenu`
+        // layout: 5..9 armour, head first).
+        let head_item = self
+            .player_inventory
+            .get(&5)
+            .filter(|stack| stack.item_id > 0 && stack.count > 0)
+            .map(|stack| crate::recipe_ingest::item_name_for_id(stack.item_id as u32));
+        let helmet = head_item.as_deref();
+        megu_ui::state::HudScreenOverlay {
+            hurt_alpha: self.hurt_flash_alpha,
+            fire_alpha: if flags & 0x01 != 0 { 0.75 } else { 0.0 },
+            // `ScreenEffectRenderer.renderScreenEffect` gates the water
+            // overlay on the *player eye* (`isEyeInFluid(WATER)`), not the
+            // camera, so this stays the physics-state flag.
+            underwater_alpha: if self.physics_state.eye_in_water {
+                1.0
+            } else {
+                0.0
+            },
+            portal_alpha: megu_ui::screen_effects::portal_overlay_alpha(
+                spinning,
+                confusion.is_some(),
+            ),
+            // `Gui.renderCameraOverlays` draws the powder-snow outline from
+            // `player.getPercentFrozen()`, which needs a `ticksFrozen`
+            // counter the session does not track yet.
+            freezing_alpha: 0.0,
+            // Helmet state only: the first-person/scoping gate is vanilla's,
+            // and the window applies it through
+            // `megu_ui::state::pumpkin_blur_alpha`.
+            pumpkin_blur: helmet == Some("minecraft:carved_pumpkin"),
+            vignette_alpha: self.screen_effects.vignette_brightness(),
+            confusion_alpha: megu_ui::screen_effects::confusion_overlay_alpha(
+                spinning,
+                confusion.is_some(),
+                megu_ui::screen_effects::SCREEN_EFFECT_SCALE_DEFAULT,
+            ),
+        }
+    }
+
     /// Advance per-frame gameplay animation, overlay, effect and ambience state.
     pub fn tick_gameplay_frame(&mut self, dt_secs: f32) {
         if !dt_secs.is_finite() || dt_secs <= 0.0 {
@@ -11429,30 +11598,15 @@ impl LiveSession {
                 effects.retain(|_, effect| effect.duration != 0);
                 self.sync_hud_status_effects();
             }
+            // Vanilla steps both overlay channels once per game tick:
+            // `LocalPlayer.aiStep` ramps `spinningEffectIntensity` and
+            // `Gui.tick` chases `vignetteBrightness`. Running them off the
+            // same 20 Hz accumulator keeps the 0.01/tick decay frame-rate
+            // independent.
+            let input = self.screen_effect_input();
+            self.screen_effects.tick(effect_ticks as u32, &input);
         }
-        let flags = self
-            .player_entity_id
-            .and_then(|id| self.entity_metadata.get(&id))
-            .and_then(|meta| meta.flags)
-            .unwrap_or(0);
-        let overlay = megu_ui::state::HudScreenOverlay {
-            hurt_alpha: self.hurt_flash_alpha,
-            fire_alpha: if flags & 0x01 != 0 { 0.75 } else { 0.0 },
-            underwater_alpha: if self.physics_state.eye_in_water {
-                1.0
-            } else {
-                0.0
-            },
-            portal_alpha: self.hud.screen_overlay.portal_alpha,
-            freezing_alpha: self.hud.screen_overlay.freezing_alpha,
-            pumpkin_blur: self.hud.screen_overlay.pumpkin_blur,
-            vignette_alpha: self
-                .hud
-                .screen_overlay
-                .vignette_alpha
-                .max(self.thunder_flash),
-        };
-        self.hud.screen_overlay = overlay;
+        self.hud.screen_overlay = self.hud_screen_overlay();
         self.maybe_send_ping_probe();
         self.sync_survival_hud();
         if self.ambient_bgm_cooldown <= 0.0 && self.ambient_bgm_clock >= 600.0 {
@@ -11473,31 +11627,67 @@ impl LiveSession {
         }
     }
 
-    pub fn gameplay_screen_overlay(&self) -> GameplayScreenOverlay {
-        GameplayScreenOverlay {
-            hurt_alpha: self.hud.screen_overlay.hurt_alpha,
-            fire_alpha: self.hud.screen_overlay.fire_alpha,
-            underwater_alpha: self.hud.screen_overlay.underwater_alpha,
-            portal_alpha: self.hud.screen_overlay.portal_alpha,
-            freezing_alpha: self.hud.screen_overlay.freezing_alpha,
-            pumpkin_alpha: if self.hud.screen_overlay.pumpkin_blur {
-                1.0
-            } else {
-                0.0
-            },
-            vignette_alpha: self.hud.screen_overlay.vignette_alpha,
-            time_secs: self.ambient_bgm_clock,
-        }
-    }
-
     pub fn thunder_flash(&self) -> f32 {
         self.thunder_flash
     }
 
-    /// `Camera.getFluidInCamera() == FogType.WATER`: the eye sits in a water
-    /// block. Selects vanilla's underwater fog colour and range.
-    pub fn eye_in_water(&self) -> bool {
-        self.physics_state.eye_in_water
+    /// `Camera.getFluidInCamera()` at the *render camera* (audit CAM-9).
+    ///
+    /// Vanilla tests water against the camera's own block column height first,
+    /// then walks the five near-plane points (forward plus the four frustum
+    /// corners at the 0.05 near depth) for lava and powder snow. A third-person
+    /// camera that dips into water therefore fogs like vanilla even while the
+    /// player's own eye stays dry. `aspect` is the framebuffer aspect; the
+    /// offsets come from [`Camera::near_plane_offsets`].
+    pub fn camera_fluid_kind(&self, camera: &Camera, aspect: f32) -> crate::atmosphere::CameraFluid {
+        use crate::atmosphere::CameraFluid;
+        use megu_kernel::FluidKind;
+
+        let floor = |value: f32| {
+            if value.is_finite() {
+                value.floor() as i32
+            } else {
+                0
+            }
+        };
+        // `FluidState.getHeight` for a still fluid is `getAmount() / 9`, which
+        // is the height vanilla compares the sample against.
+        let water_height = |x: i32, y: i32, z: i32| {
+            let cell = self.world.fluid_cell_at(x, y, z);
+            if cell.kind == Some(FluidKind::Water) {
+                Some(f32::from(cell.amount) / 9.0)
+            } else {
+                None
+            }
+        };
+
+        let position = camera.position;
+        let own = [floor(position[0]), floor(position[1]), floor(position[2])];
+        if let Some(height) = water_height(own[0], own[1], own[2]) {
+            // Vanilla keeps this test on the camera's own block only.
+            if position[1] < own[1] as f32 + height {
+                return CameraFluid::Water;
+            }
+        }
+
+        for offset in camera.near_plane_offsets(aspect) {
+            let sample = [
+                position[0] + offset[0],
+                position[1] + offset[1],
+                position[2] + offset[2],
+            ];
+            let pos = [floor(sample[0]), floor(sample[1]), floor(sample[2])];
+            let cell = self.world.fluid_cell_at(pos[0], pos[1], pos[2]);
+            if cell.kind == Some(FluidKind::Lava) {
+                let height = f32::from(cell.amount) / 9.0;
+                if sample[1] <= pos[1] as f32 + height {
+                    return CameraFluid::Lava;
+                }
+            } else if self.block_is_named(pos, "minecraft:powder_snow") {
+                return CameraFluid::PowderSnow;
+            }
+        }
+        CameraFluid::None
     }
 
     pub fn take_pending_end_credits(&mut self) -> bool {
@@ -14760,6 +14950,78 @@ mod tests {
         let (tx, incoming) = mpsc::sync_channel(8);
         let (outgoing, _rx) = mpsc::sync_channel(8);
         (LiveSession::with_channels(incoming, outgoing), tx)
+    }
+
+    /// OVL-5 regression: the vignette channel is a `Gui.vignetteBrightness`
+    /// follower and nothing else, so a lightning `game_event` — vanilla's
+    /// `ClientLevel` sky flash, which *brightens* the sky — can never raise
+    /// it. Before the fix the writer was
+    /// `vignette_alpha.max(thunder_flash)`, which latched the first flash into
+    /// a permanent dark vignette.
+    #[test]
+    fn thunder_flash_never_raises_the_darkening_vignette() {
+        let mut live = LiveSession::offline_with_null_audio();
+        // No pose: the light sample falls back to an open-sky reading, so the
+        // only writer that could move the vignette is the flash itself. 600
+        // ticks (30 s) is far past the 0.01/tick convergence.
+        for _ in 0..600 {
+            live.tick_gameplay_frame(0.05);
+        }
+        let settled = live.hud.screen_overlay.vignette_alpha;
+        assert!(
+            (0.0..=1.0).contains(&settled) && settled > 0.0,
+            "the vignette must follow the sampled sky: {settled}"
+        );
+
+        live.apply_game_event(8, 1.0);
+        assert!(live.thunder_flash() > 0.99, "the flash event must latch");
+        // The follower is still asymptotically closing on its light-driven
+        // target when the flash lands, so the tolerance covers that residual
+        // and nothing else: a latched flash would sit near `1.0`.
+        for _ in 0..200 {
+            live.tick_gameplay_frame(0.05);
+            let now = live.hud.screen_overlay.vignette_alpha;
+            assert!(
+                now <= settled + 5e-3,
+                "a flash must never raise the vignette ({settled} -> {now})"
+            );
+        }
+        // The flash decays away and the vignette returns to the light-driven
+        // value instead of latching at the flash strength.
+        assert_eq!(live.thunder_flash(), 0.0);
+        assert!((live.hud.screen_overlay.vignette_alpha - settled).abs() < 5e-3);
+    }
+
+    /// OVL-3: the pumpkin blur has a production writer again — the synced
+    /// helmet slot — and the vanilla camera gate turns it into alpha.
+    #[test]
+    fn pumpkin_blur_follows_the_helmet_slot_and_the_camera_gate() {
+        let mut live = LiveSession::offline_with_null_audio();
+        live.tick_gameplay_frame(0.05);
+        assert!(!live.hud.screen_overlay.pumpkin_blur);
+        assert_eq!(live.gameplay_screen_overlay(true, false).pumpkin_alpha, 0.0);
+        // Container slot 5 is the helmet. `item_name_for_id` maps the item
+        // registry, so plant a carved pumpkin by name.
+        let carved = (0..=u32::from(u16::MAX))
+            .find(|id| {
+                crate::recipe_ingest::item_name_for_id(*id) == "minecraft:carved_pumpkin"
+            })
+            .expect("the item registry must know carved_pumpkin");
+        live.player_inventory.insert(
+            5,
+            ItemStackComponents {
+                count: 1,
+                item_id: carved as i32,
+                added: Vec::new(),
+                removed: Vec::new(),
+            },
+        );
+        live.tick_gameplay_frame(0.05);
+        assert!(live.hud.screen_overlay.pumpkin_blur);
+        assert_eq!(live.gameplay_screen_overlay(true, false).pumpkin_alpha, 1.0);
+        // Third person and the spyglass scope both suppress the blur.
+        assert_eq!(live.gameplay_screen_overlay(false, false).pumpkin_alpha, 0.0);
+        assert_eq!(live.gameplay_screen_overlay(true, true).pumpkin_alpha, 0.0);
     }
 
     #[test]

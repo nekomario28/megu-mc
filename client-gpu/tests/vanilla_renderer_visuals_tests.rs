@@ -2,7 +2,9 @@
 
 use std::path::PathBuf;
 
-use megu_client_gpu::atmosphere::{AtmosphereParams, BiomeAtmosphereBlender, ChunkFadeTracker};
+use megu_client_gpu::atmosphere::{
+    AtmosphereParams, BiomeAtmosphereBlender, CameraFluid, ChunkFadeTracker,
+};
 use megu_client_gpu::renderer::{
     block_selection_outline_lines, request_gpu_device, screenshot_output_path, write_rgba_png,
     ComposedFrame, FirstPersonViewmodel, GameplayScreenOverlay, GpuRenderer, OFFSCREEN_FORMAT,
@@ -321,7 +323,17 @@ fn gpu_world_env_frame_renders_changed_environment_pixels() {
     upload_fallback_world_assets(&mut renderer);
     let camera = visual_camera();
     let baseline = render_visual_frame(&mut renderer, &camera);
-    renderer.set_world_env_frame(2, 1.0, 0.6, 0, false, true, 3, [0.0, 1.0, 0.0], 2.0);
+    renderer.set_world_env_frame(
+        2,
+        1.0,
+        0.6,
+        0,
+        CameraFluid::None,
+        true,
+        3,
+        [0.0, 1.0, 0.0],
+        2.0,
+    );
     let environment = render_visual_frame(&mut renderer, &camera);
     let changed = changed_pixels(&baseline, &environment);
     assert!(
