@@ -3539,8 +3539,8 @@ mod tests {
                 HandTransformOp::RotateY(PI),
                 HandTransformOp::Translate([1.0 / 16.0, 0.125, -0.625]),
                 HandTransformOp::Translate([0.0, 2.5 / 16.0, 0.0]),
-                HandTransformOp::RotateX(radians(75.0)),
-                HandTransformOp::RotateY(radians(45.0)),
+                HandTransformOp::RotateX(75.0_f32.to_radians()),
+                HandTransformOp::RotateY(45.0_f32.to_radians()),
                 HandTransformOp::RotateZ(0.0),
                 HandTransformOp::Scale([0.375; 3]),
                 HandTransformOp::Translate([-0.5, -0.5, -0.5]),
@@ -3576,8 +3576,8 @@ mod tests {
                 .to_vec();
         assert_eq!(ops[2], HandTransformOp::Translate([-1.0 / 16.0, 0.125, -0.625]));
         // `for_hand(true)` negates y/z rotations: 45° becomes -45°, x stays.
-        assert_eq!(ops[4], HandTransformOp::RotateX(radians(75.0)));
-        assert_eq!(ops[5], HandTransformOp::RotateY(radians(-45.0)));
+        assert_eq!(ops[4], HandTransformOp::RotateX(75.0_f32.to_radians()));
+        assert_eq!(ops[5], HandTransformOp::RotateY((-45.0_f32).to_radians()));
         assert_eq!(ops[6], HandTransformOp::RotateZ(0.0));
     }
 }

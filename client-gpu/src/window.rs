@@ -17044,15 +17044,15 @@ mod tests {
     #[test]
     fn rig_pose_slim_arms_follows_player_uuid_parity() {
         let mut live = LiveSession::offline_with_null_audio();
-        // `window_test_add_entity` derives the UUID from the entity id
-        // (`[eid; 16]`); find one id per arm width through the same oracle
-        // the skin resolver uses.
-        let (slim_eid, wide_eid) = (1..200i32)
-            .find(|eid| default_skin_for_uuid([*eid as u8; 16]).1)
-            .zip((1..200i32).find(|eid| !default_skin_for_uuid([*eid as u8; 16]).1))
-            .expect("UUID parity covers both arm widths in 1..200");
+        let slim_uuid = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let wide_uuid = [0u8; 16];
+        assert!(default_skin_for_uuid(slim_uuid).1, "odd XOR parity is slim");
+        assert!(!default_skin_for_uuid(wide_uuid).1, "even XOR parity is wide");
+        let (slim_eid, wide_eid) = (41, 42);
         window_test_add_entity(&mut live, slim_eid, 128, [0.0, 64.0, 0.0]);
         window_test_add_entity(&mut live, wide_eid, 128, [8.0, 64.0, 0.0]);
+        live.world.entities.get_mut(&slim_eid).unwrap().uuid = slim_uuid;
+        live.world.entities.get_mut(&wide_eid).unwrap().uuid = wide_uuid;
         let slim_tracked = live.world.entities.get(&slim_eid);
         let wide_tracked = live.world.entities.get(&wide_eid);
         assert!(entity_rig_pose(&live, slim_eid, slim_tracked).base.slim_arms);

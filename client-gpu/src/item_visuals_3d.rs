@@ -1601,7 +1601,7 @@ mod tests {
         assert_eq!(chest_entity_mesh(ChestKind::Ender).len(), 3 * 6);
         assert_eq!(shulker_box_entity_mesh(None).len(), 3 * 6);
         assert_eq!(shulker_box_entity_mesh(Some("red")).len(), 3 * 6);
-        assert_eq!(bed_entity_mesh("red").len(), 5 * 6);
+        assert_eq!(bed_entity_mesh("red").len(), 6 * 6);
         assert_eq!(banner_entity_mesh().len(), 3 * 6);
         assert_eq!(conduit_entity_mesh().len(), 6);
         assert_eq!(decorated_pot_entity_mesh("base", ["s0", "s1", "s2", "s3"]).len(), 8 * 6);

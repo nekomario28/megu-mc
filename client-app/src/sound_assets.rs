@@ -1546,9 +1546,9 @@ impl MusicManager {
                     .min(self.rng.next_int_inclusive(0, i64::from(music.max_delay)));
             }
         }
+        // Unconditional ceiling: `e = min(e, music.max_delay)` (vanilla `gva.a()`).
+        self.next_song_delay = self.next_song_delay.min(music.max_delay);
         if self.playing_sound.is_none() {
-            // Ceiling while idle: `e = min(e, music.max_delay)`.
-            self.next_song_delay = self.next_song_delay.min(music.max_delay);
             self.next_song_delay -= 1;
             if self.next_song_delay <= 0 {
                 // `gva.a(avm)` startPlaying: `e = Integer.MAX_VALUE` so the
@@ -1794,9 +1794,10 @@ mod tests {
         assert_eq!(played, Some((100, "music.menu".to_string())));
         assert_eq!(m.playing_sound(), Some("music.menu"));
         assert_eq!(m.next_song_delay(), i32::MAX);
-        // While the channel plays, delay stays pinned at MAX.
+        // While the channel plays, `gva.a()` clamps `e = min(MAX, max_delay)`
+        // without decrementing or starting another track.
         assert!(m.tick(&MUSIC_MENU, true).is_empty());
-        assert_eq!(m.next_song_delay(), i32::MAX);
+        assert_eq!(m.next_song_delay(), MUSIC_MENU.max_delay);
     }
 
     #[test]

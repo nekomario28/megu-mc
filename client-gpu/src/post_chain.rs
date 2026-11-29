@@ -718,7 +718,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let fract_texel = base.rgb - fract(base.rgb * u.params.z) / u.params.z;
     let luma = dot(fract_texel, vec3<f32>(0.3, 0.59, 0.11));
     let chroma = (fract_texel - luma) * u.params.w;
-    base.rgb = luma + chroma;
+    base = vec4<f32>(luma + chroma, base.a);
     base.a = 1.0;
     return base;
 }
