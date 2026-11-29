@@ -14,6 +14,7 @@ use crate::held_item_model::{
     HeldItemModel, HeldItemModelIndex, HeldModelBox, HeldModelKind, HeldSideElement, HeldSideFace,
     ItemDisplayTransform, MODEL_UNITS_PER_BLOCK,
 };
+use crate::item_visuals_3d::third_person_hand_pose;
 use crate::renderer::{FirstPersonUseKind, FirstPersonViewmodel};
 
 pub const VIEWMODEL_MAX_VERTICES: usize = 256;
@@ -21,6 +22,45 @@ pub const VIEWMODEL_MAX_INDICES: usize = 384;
 
 const ARM_SKIN_SIZE: u32 = 64;
 const FULL_FACE_UVS: [[f32; 4]; 6] = [[0.0, 0.0, 1.0, 1.0]; 6];
+
+/// Per-face UV rects `[u0, v0, u1, v1]` for a held block item, in
+/// [`GeometryWriter::append_box`]'s face order — `up`, `down`, `east`,
+/// `west`, `south`, `north`, the same order [`ArmModel::face_uvs`] documents.
+///
+/// This is IR-3: vanilla's block models carry a `faces` table per element, so
+/// a grass block, log, furnace or crafting table shows a distinct top, front
+/// and side texture in first person instead of one sprite stretched over all
+/// six faces. The rects live in the same normalised space the vertex UVs
+/// already occupy — the draw pass still multiplies them by the `uv_rect`
+/// uniform — so a caller binding a per-face atlas supplies absolute rects and
+/// passes `uv_rect = None` (the full surface). `None`/`UNIFORM` reproduces the
+/// pre-IR-3 single-rect behaviour exactly.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeldFaceUvs(pub [[f32; 4]; 6]);
+
+impl HeldFaceUvs {
+    /// Every face shares one rect — the legacy uniform mapping.
+    pub const UNIFORM: Self = Self(FULL_FACE_UVS);
+
+    /// Build from six rects, rejecting non-finite or inverted entries.
+    pub fn new(rects: [[f32; 4]; 6]) -> Option<Self> {
+        rects.iter().all(|rect| {
+            rect.iter().all(|v| v.is_finite()) && rect[0] <= rect[2] && rect[1] <= rect[3]
+        })
+        .then_some(Self(rects))
+    }
+
+    /// `true` when every face samples the same rect.
+    pub fn is_uniform(&self) -> bool {
+        self.0.iter().all(|rect| *rect == self.0[0])
+    }
+}
+
+impl Default for HeldFaceUvs {
+    fn default() -> Self {
+        Self::UNIFORM
+    }
+}
 
 /// Per-face shades in [`GeometryWriter::append_box`] order: `up`, `down`,
 /// `east`, `west`, `south`, `north`.
@@ -1150,6 +1190,11 @@ impl FirstPersonViewmodelPass {
             offhand,
             self.arm_model,
             held_model.as_deref(),
+            // IR-3: the pass does not yet resolve per-face block UVs — the
+            // `HeldItemModel` wire carries only the uniform sprite rect. The
+            // capability is [`HeldFaceUvs`] + [`build_viewmodel_geometry_with_face_uvs`]
+            // for the caller that owns the atlas lookup.
+            None,
         ) else {
             return false;
         };
@@ -1368,10 +1413,14 @@ fn write_hand_model_geometry(
     arm_model: ArmModel,
     vm: &FirstPersonViewmodel,
     model: Option<&HeldItemModel>,
+    face_uvs: Option<&HeldFaceUvs>,
 ) -> bool {
     let model_box = model
         .map(|model| model.model_box)
         .unwrap_or_else(|| held_model_fallback_box(kind));
+    // IR-3: per-face baked UVs when the caller resolved them; the uniform
+    // full-surface rect otherwise, which is the pre-IR-3 behaviour.
+    let held_uvs = face_uvs.map_or(FULL_FACE_UVS, |uvs| uvs.0);
     match kind {
         ViewmodelGeometryKind::BareArm => writer.append_box(
             arm_model.half_extents(),
@@ -1383,7 +1432,7 @@ fn write_hand_model_geometry(
             model_box.half_extents,
             HELD_BLOCK_SHADES,
             held_color(vm),
-            FULL_FACE_UVS,
+            held_uvs,
         ),
         ViewmodelGeometryKind::HeldItem => {
             match model.and_then(|model| model.side_elements.as_deref()) {
@@ -1396,7 +1445,7 @@ fn write_hand_model_geometry(
                     model_box.half_extents,
                     HELD_ITEM_SHADES,
                     held_color(vm),
-                    FULL_FACE_UVS,
+                    held_uvs,
                 ),
             }
         }
@@ -1814,6 +1863,54 @@ fn push_held_model_placement(
     chain.push(HandTransformOp::Translate(model_box.center));
 }
 
+/// Vanilla `ItemInHandLayer.renderArmWithItem` + `ItemRenderer.render`'s
+/// `THIRD_PERSON_*_HAND` tail, as a [`HandTransformChain`] for entity staging
+/// (IR-4).
+///
+/// The chain covers the item-side pose ops only; `translateToHand` — the
+/// entity model's arm pivot — belongs to the caller's entity pose. Vanilla
+/// order (`ItemInHandLayer.renderArmWithItem`, `gev`):
+///
+/// 1. `mulPose(XP.rotationDegrees(-90))`, `mulPose(YP.rotationDegrees(180))`,
+///    `translate(±1/16, 0.125, -0.625)` — the sign is `+1` for the right arm
+///    and `-1` for the left (`HumanoidArm` check at the call site).
+/// 2. `ItemRenderer.render`: `getTransform(context).apply(leftHand, pose)` —
+///    the model's `display.thirdperson_*` entry resolved by
+///    [`third_person_hand_pose`] (lefthand falls back to righthand, and
+///    `apply` negates `translation.x`/`rotation.y`/`rotation.z` for the left
+///    hand), then `translate(-0.5, -0.5, -0.5)`.
+///
+/// `display_right`/`display_left` are the model JSON's
+/// `display.thirdperson_righthand`/`thirdperson_lefthand` entries; pass
+/// [`crate::item_visuals_3d::BLOCK_THIRD_PERSON_RIGHT_HAND`] for block items,
+/// which inherit `block/block`'s entry.
+pub fn third_person_held_item_chain(
+    arm: HandArm,
+    display_right: Option<ItemDisplayTransform>,
+    display_left: Option<ItemDisplayTransform>,
+) -> HandTransformChain {
+    let left = arm == HandArm::Left;
+    let mut chain = HandTransformChain::new();
+    chain.push(HandTransformOp::RotateX(-std::f32::consts::FRAC_PI_2));
+    chain.push(HandTransformOp::RotateY(std::f32::consts::PI));
+    chain.push(HandTransformOp::Translate([
+        arm.sign() / MODEL_UNITS_PER_BLOCK,
+        0.125,
+        -0.625,
+    ]));
+    if let Some(pose) = third_person_hand_pose(display_right, display_left, left)
+        .filter(|pose| *pose != ItemDisplayTransform::IDENTITY.for_hand(left))
+    {
+        chain.push(HandTransformOp::Translate(pose.translation_blocks));
+        chain.push(HandTransformOp::RotateX(pose.rotation_radians[0]));
+        chain.push(HandTransformOp::RotateY(pose.rotation_radians[1]));
+        chain.push(HandTransformOp::RotateZ(pose.rotation_radians[2]));
+        chain.push(HandTransformOp::Scale(pose.scale));
+    }
+    chain.push(HandTransformOp::Translate([-0.5, -0.5, -0.5]));
+    chain
+}
+
 /// Flattened summary of the hand chain.
 ///
 /// `aspect` and `time_secs` are accepted for callers that used to shape the
@@ -1849,6 +1946,35 @@ pub fn build_viewmodel_geometry(
         false,
         ArmModel::Wide,
         None,
+        None,
+    )
+}
+
+/// [`build_viewmodel_geometry`] with IR-3 per-face UVs for the held block.
+///
+/// `face_uvs` supplies the six baked face rects (top/bottom/north/south/
+/// east/west mapped onto `append_box`'s `up/down/east/west/south/north`
+/// order); `None` reproduces [`build_viewmodel_geometry`] exactly. The rects
+/// are absolute coordinates into the bound surface texture, so the caller
+/// should encode with `uv_rect = None` when the surface is the full atlas.
+pub fn build_viewmodel_geometry_with_face_uvs(
+    vm: &FirstPersonViewmodel,
+    aspect: f32,
+    face_uvs: Option<&HeldFaceUvs>,
+    time_secs: f32,
+    vertices: &mut [ViewmodelVertex],
+    indices: &mut [u16],
+) -> Option<ViewmodelGeometryInfo> {
+    build_hand_geometry(
+        vm,
+        aspect,
+        time_secs,
+        vertices,
+        indices,
+        false,
+        ArmModel::Wide,
+        None,
+        face_uvs,
     )
 }
 
@@ -1869,6 +1995,7 @@ pub fn build_offhand_viewmodel_geometry(
         true,
         ArmModel::Wide,
         None,
+        None,
     )
 }
 
@@ -1882,6 +2009,7 @@ fn build_hand_geometry(
     offhand: bool,
     arm_model: ArmModel,
     model: Option<&HeldItemModel>,
+    face_uvs: Option<&HeldFaceUvs>,
 ) -> Option<ViewmodelGeometryInfo> {
     if !draws_hand(
         vm,
@@ -1901,7 +2029,7 @@ fn build_hand_geometry(
         vertex_count: 0,
         index_count: 0,
     };
-    if !write_hand_model_geometry(&mut writer, kind, arm_model, vm, model) {
+    if !write_hand_model_geometry(&mut writer, kind, arm_model, vm, model, face_uvs) {
         return None;
     }
     for vertex in &mut writer.vertices[..writer.vertex_count] {
@@ -3002,6 +3130,7 @@ mod tests {
             false,
             ArmModel::Wide,
             Some(model),
+            None,
         )
         .expect("a held sprite emits geometry");
         (info, vertices, indices)
@@ -3297,5 +3426,158 @@ mod tests {
         ));
         assert_eq!(writer.vertex_count, 8);
         assert_eq!(writer.index_count, 12);
+    }
+
+    /// IR-3: `HeldFaceUvs` validation rejects inverted or non-finite rects and
+    /// detects the uniform fallback.
+    #[test]
+    fn held_face_uvs_validate_rects() {
+        assert!(HeldFaceUvs::UNIFORM.is_uniform());
+        assert!(HeldFaceUvs::new([[0.0, 0.0, 1.0, 1.0]; 6]).is_some());
+        assert!(
+            !HeldFaceUvs::new([[1.0, 0.0, 0.0, 1.0]; 6]).is_some(),
+            "an inverted u range is rejected"
+        );
+        assert!(
+            !HeldFaceUvs::new([[0.0, f32::NAN, 1.0, 1.0]; 6]).is_some(),
+            "a non-finite coordinate is rejected"
+        );
+        let mixed = HeldFaceUvs::new([
+            [0.0, 0.0, 0.5, 0.5],
+            [0.5, 0.5, 1.0, 1.0],
+            [0.0, 0.5, 0.25, 0.75],
+            [0.25, 0.0, 0.5, 0.25],
+            [0.5, 0.0, 0.75, 0.5],
+            [0.75, 0.25, 1.0, 0.5],
+        ])
+        .expect("six finite ordered rects");
+        assert!(!mixed.is_uniform());
+    }
+
+    fn block_vm() -> FirstPersonViewmodel {
+        FirstPersonViewmodel {
+            is_block: true,
+            ..held_item_vm()
+        }
+    }
+
+    /// IR-3: per-face held-block UVs reach every `append_box` quad in
+    /// `up, down, east, west, south, north` order — the top face no longer
+    /// shares the side rect.
+    #[test]
+    fn held_block_uses_distinct_per_face_uvs() {
+        let rects = [
+            [0.0, 0.0, 0.5, 0.5],   // up
+            [0.5, 0.5, 1.0, 1.0],   // down
+            [0.0, 0.5, 0.25, 0.75], // east
+            [0.25, 0.0, 0.5, 0.25], // west
+            [0.5, 0.0, 0.75, 0.5],  // south
+            [0.75, 0.25, 1.0, 0.5], // north
+        ];
+        let face_uvs = HeldFaceUvs::new(rects).unwrap();
+        let mut vertices = [ViewmodelVertex::default(); VIEWMODEL_MAX_VERTICES];
+        let mut indices = [0; VIEWMODEL_MAX_INDICES];
+        let info = build_viewmodel_geometry_with_face_uvs(
+            &block_vm(),
+            16.0 / 9.0,
+            Some(&face_uvs),
+            0.0,
+            &mut vertices,
+            &mut indices,
+        )
+        .expect("a held block emits geometry");
+        assert_eq!(info.kind, ViewmodelGeometryKind::HeldBlock);
+        // `append_quad` writes corner UVs as `[u0,v1], [u1,v1], [u1,v0], [u0,v0]`.
+        assert_eq!(quad_corner_uvs(&vertices, 0)[0], [0.0, 0.5]);
+        assert_eq!(quad_corner_uvs(&vertices, 1)[0], [0.5, 1.0]);
+        assert_eq!(quad_corner_uvs(&vertices, 2)[0], [0.0, 0.75]);
+        assert_ne!(
+            quad_corner_uvs(&vertices, 0),
+            quad_corner_uvs(&vertices, 2),
+            "top and side must carry their own face rects"
+        );
+    }
+
+    /// IR-3 backward compatibility: `None` face UVs reproduce the uniform
+    /// full-surface rect on every quad.
+    #[test]
+    fn held_block_without_face_uvs_stays_uniform() {
+        let mut vertices = [ViewmodelVertex::default(); VIEWMODEL_MAX_VERTICES];
+        let mut indices = [0; VIEWMODEL_MAX_INDICES];
+        let info = build_viewmodel_geometry_with_face_uvs(
+            &block_vm(),
+            16.0 / 9.0,
+            None,
+            0.0,
+            &mut vertices,
+            &mut indices,
+        )
+        .expect("a held block emits geometry");
+        assert_eq!(info.kind, ViewmodelGeometryKind::HeldBlock);
+        for quad in 0..6 {
+            assert_eq!(quad_corner_uvs(&vertices, quad)[0], [0.0, 1.0]);
+        }
+    }
+
+    /// IR-4: `third_person_held_item_chain` is `ItemInHandLayer`'s arm pose
+    /// plus `ItemRenderer.render`'s `thirdperson_*` display tail for a block
+    /// item — `block/block`'s `rotation [75, 45, 0]`, `translation
+    /// [0, 2.5, 0]` sixteenths, `scale 0.375`.
+    #[test]
+    fn third_person_chain_matches_vanilla_block_display() {
+        use crate::item_visuals_3d::BLOCK_THIRD_PERSON_RIGHT_HAND;
+        let chain = third_person_held_item_chain(
+            HandArm::Right,
+            Some(BLOCK_THIRD_PERSON_RIGHT_HAND),
+            None,
+        );
+        let ops = chain.ops();
+        assert_eq!(
+            ops,
+            &[
+                HandTransformOp::RotateX(-std::f32::consts::FRAC_PI_2),
+                HandTransformOp::RotateY(PI),
+                HandTransformOp::Translate([1.0 / 16.0, 0.125, -0.625]),
+                HandTransformOp::Translate([0.0, 2.5 / 16.0, 0.0]),
+                HandTransformOp::RotateX(radians(75.0)),
+                HandTransformOp::RotateY(radians(45.0)),
+                HandTransformOp::RotateZ(0.0),
+                HandTransformOp::Scale([0.375; 3]),
+                HandTransformOp::Translate([-0.5, -0.5, -0.5]),
+            ]
+        );
+    }
+
+    /// IR-4: the left hand flips the arm translate sign and inherits the
+    /// right-hand display entry (`ItemTransforms` lefthand fallback), with
+    /// `ItemTransform.apply` negating `translation.x`, `rotation.y` and
+    /// `rotation.z` only.
+    #[test]
+    fn third_person_left_hand_mirrors_the_display_transform() {
+        use crate::item_visuals_3d::BLOCK_THIRD_PERSON_RIGHT_HAND;
+        let ops =
+            third_person_held_item_chain(HandArm::Left, None, None)
+                .ops()
+                .to_vec();
+        // No display entries at all: identity transform, so the chain is the
+        // arm pose plus the centring translate only.
+        assert_eq!(
+            ops,
+            &[
+                HandTransformOp::RotateX(-std::f32::consts::FRAC_PI_2),
+                HandTransformOp::RotateY(PI),
+                HandTransformOp::Translate([-1.0 / 16.0, 0.125, -0.625]),
+                HandTransformOp::Translate([-0.5, -0.5, -0.5]),
+            ]
+        );
+        let ops =
+            third_person_held_item_chain(HandArm::Left, Some(BLOCK_THIRD_PERSON_RIGHT_HAND), None)
+                .ops()
+                .to_vec();
+        assert_eq!(ops[2], HandTransformOp::Translate([-1.0 / 16.0, 0.125, -0.625]));
+        // `for_hand(true)` negates y/z rotations: 45° becomes -45°, x stays.
+        assert_eq!(ops[4], HandTransformOp::RotateX(radians(75.0)));
+        assert_eq!(ops[5], HandTransformOp::RotateY(radians(-45.0)));
+        assert_eq!(ops[6], HandTransformOp::RotateZ(0.0));
     }
 }
