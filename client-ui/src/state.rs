@@ -1111,6 +1111,18 @@ pub struct VisualStyleSettings {
     /// `Camera Motion` — OFF/ON, independent of every other effect and
     /// default `false` for motion-sickness safety.
     pub camera_micro_motion: bool,
+    /// `3D Flora & Crops` — OFF/ON. Independent opt-in cubic flora and
+    /// crop meshes; freely combinable with [`VisualStylePreset::MeguNatural`].
+    pub cubic_3d_flora: bool,
+    /// `3D Blocks & Relief` — OFF/ON. Independent opt-in cubic block
+    /// relief pass; freely combinable with [`VisualStylePreset::MeguNatural`].
+    pub cubic_3d_blocks: bool,
+    /// `Hybrid Cubic Clouds` — OFF/ON. Independent opt-in upgrade of the
+    /// cloud deck; freely combinable with [`VisualStylePreset::MeguNatural`].
+    pub hybrid_cubic_clouds: bool,
+    /// `Stellar Night Sky` — OFF/ON. Independent opt-in starfield and
+    /// Milky Way drama; freely combinable with [`VisualStylePreset::MeguNatural`].
+    pub stellar_night_sky: bool,
 }
 
 /// UI mirror of the persisted physical gameplay bindings.
@@ -1219,6 +1231,10 @@ impl Default for VisualStyleSettings {
             world_effects_detail: WorldEffectsDetail::default(),
             spatial_audio_3d: false,
             camera_micro_motion: false,
+            cubic_3d_flora: false,
+            cubic_3d_blocks: false,
+            hybrid_cubic_clouds: false,
+            stellar_night_sky: false,
         }
     }
 }
@@ -1463,6 +1479,10 @@ pub enum SettingKey {
     WorldEffects,
     WorldEffectsDetail,
     CameraMicroMotion,
+    Cubic3dFlora,
+    Cubic3dBlocks,
+    HybridCubicClouds,
+    StellarNightSky,
     FovDeg,
     MouseSensitivityPct,
     ZoomDivisorTenths,
@@ -1579,6 +1599,14 @@ impl SettingsTransaction {
             }
             K::CameraMicroMotion => {
                 current.visual.camera_micro_motion == opened.visual.camera_micro_motion
+            }
+            K::Cubic3dFlora => current.visual.cubic_3d_flora == opened.visual.cubic_3d_flora,
+            K::Cubic3dBlocks => current.visual.cubic_3d_blocks == opened.visual.cubic_3d_blocks,
+            K::HybridCubicClouds => {
+                current.visual.hybrid_cubic_clouds == opened.visual.hybrid_cubic_clouds
+            }
+            K::StellarNightSky => {
+                current.visual.stellar_night_sky == opened.visual.stellar_night_sky
             }
             K::FovDeg => current.fov_deg == opened.fov_deg,
             K::MouseSensitivityPct => current.mouse_sensitivity_pct == opened.mouse_sensitivity_pct,
@@ -1709,6 +1737,14 @@ impl SettingsTransaction {
             }
             K::CameraMicroMotion => {
                 current.visual.camera_micro_motion = opened.visual.camera_micro_motion
+            }
+            K::Cubic3dFlora => current.visual.cubic_3d_flora = opened.visual.cubic_3d_flora,
+            K::Cubic3dBlocks => current.visual.cubic_3d_blocks = opened.visual.cubic_3d_blocks,
+            K::HybridCubicClouds => {
+                current.visual.hybrid_cubic_clouds = opened.visual.hybrid_cubic_clouds
+            }
+            K::StellarNightSky => {
+                current.visual.stellar_night_sky = opened.visual.stellar_night_sky
             }
             K::FovDeg => current.fov_deg = opened.fov_deg,
             K::MouseSensitivityPct => current.mouse_sensitivity_pct = opened.mouse_sensitivity_pct,
@@ -2969,6 +3005,10 @@ pub enum WidgetId {
     VisualWorldEffects,
     VisualCameraMotion,
     VisualNightSky,
+    VisualCubic3dFlora,
+    VisualCubic3dBlocks,
+    VisualHybridCubicClouds,
+    VisualStellarNightSky,
     // Audio tab
     AudioMaster,
     AudioMusic,
@@ -3117,6 +3157,10 @@ impl WidgetId {
                 | Self::VisualWorldEffects
                 | Self::VisualCameraMotion
                 | Self::VisualNightSky
+                | Self::VisualCubic3dFlora
+                | Self::VisualCubic3dBlocks
+                | Self::VisualHybridCubicClouds
+                | Self::VisualStellarNightSky
                 | Self::AudioMaster
                 | Self::AudioMusic
                 | Self::AudioBlocks
@@ -4637,12 +4681,12 @@ impl UiState {
             // 7 vanilla rows, one blank, two Megu sliders, then the hint.
             SettingsTab::Audio => opt_row_bottom(9, line_row),
             // Current pack, optional profile line, Shaders + Open Options,
-            // optional selection line, visual style, then the four visual
+            // optional selection line, visual style, then the eight visual
             // toggles (all wide buttons).
             SettingsTab::Shaders => {
                 let status = i32::from(!self.active_shaderpack_profile.is_empty())
                     + i32::from(self.shader_packs.selected().is_some());
-                opt_row_bottom(7 + status, OPT_ROW_H)
+                opt_row_bottom(11 + status, OPT_ROW_H)
             }
             // Below 400 logical px the tab tightens to an 18px/16px rhythm
             // so every toggle plus the Compact Debug HUD chip grid clears
@@ -6320,6 +6364,14 @@ impl UiState {
             WidgetId::VisualCameraMotion => flip(&mut self.settings.visual.camera_micro_motion),
             WidgetId::VisualNightSky => {
                 flip(&mut self.settings.visual.world_effects_detail.night_sky)
+            }
+            WidgetId::VisualCubic3dFlora => flip(&mut self.settings.visual.cubic_3d_flora),
+            WidgetId::VisualCubic3dBlocks => flip(&mut self.settings.visual.cubic_3d_blocks),
+            WidgetId::VisualHybridCubicClouds => {
+                flip(&mut self.settings.visual.hybrid_cubic_clouds)
+            }
+            WidgetId::VisualStellarNightSky => {
+                flip(&mut self.settings.visual.stellar_night_sky)
             }
             WidgetId::AudioSpatial3d => flip(&mut self.settings.visual.spatial_audio_3d),
             _ => false,

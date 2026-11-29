@@ -2923,6 +2923,37 @@ fn shaders_tab(ctx: &mut Ctx, y0: i32) {
             "よぞら",
             vs.world_effects_detail.night_sky,
         ),
+        // Independent opt-in cubic passes: each is a plain OFF/ON bool on
+        // `VisualStyleSettings`, default `false` under `Vanilla`, and never
+        // gated by the `MeguNatural` preset — they compose with it freely.
+        (
+            WidgetId::VisualCubic3dFlora,
+            SettingKey::Cubic3dFlora,
+            "3D Flora & Crops",
+            "3D フローラ・作物",
+            vs.cubic_3d_flora,
+        ),
+        (
+            WidgetId::VisualCubic3dBlocks,
+            SettingKey::Cubic3dBlocks,
+            "3D Blocks & Relief",
+            "3D ブロック＆レリーフ",
+            vs.cubic_3d_blocks,
+        ),
+        (
+            WidgetId::VisualHybridCubicClouds,
+            SettingKey::HybridCubicClouds,
+            "Hybrid Cubic Clouds",
+            "立体リアル雲",
+            vs.hybrid_cubic_clouds,
+        ),
+        (
+            WidgetId::VisualStellarNightSky,
+            SettingKey::StellarNightSky,
+            "Stellar Night Sky",
+            "ほしぞら・あまのがわ",
+            vs.stellar_night_sky,
+        ),
     ];
     for (index, (id, key, en, ja, on)) in rows.iter().enumerate() {
         opt_wide_button(

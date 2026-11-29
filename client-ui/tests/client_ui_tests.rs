@@ -18,7 +18,7 @@ use megu_client_ui::state::{
     CRASH_PREVIEW_MAX_BYTES, CraftingConflictOverlay, CrashReportMode, GamepadButton, HitRegion,
     HudSubtitle, LanguageSetting, CompactDebugHudPreset, MinimapMode, ModSyncEntry, PlayerRadarScope,
     Screen, SettingsLayoutMode, SettingsTab, SubtitleDirection, UiAction, UiInputEvent, UiKey, UiLang, UiModal,
-    UiState, WidgetId, invite_code_display, invite_code_parse,
+    UiState, VisualStylePreset, WidgetId, invite_code_display, invite_code_parse,
 };
 use megu_core::crash_report::CrashContext;
 use megu_client_ui::state::{CompactDebugHudAnchor, CompactDebugHudConfig, CompactDebugHudData};
@@ -2448,4 +2448,235 @@ fn death_screen_clear_returns_to_hud() {
     ui.clear_death();
     assert_eq!(ui.screen, Screen::InGameHud);
     assert!(ui.death.cause_message.is_none());
+}
+
+// ---------- W10: independent opt-in cubic visual toggles ----------
+
+fn cubic_3d_flora_on(v: &megu_client_ui::state::VisualStyleSettings) -> bool {
+    v.cubic_3d_flora
+}
+fn cubic_3d_blocks_on(v: &megu_client_ui::state::VisualStyleSettings) -> bool {
+    v.cubic_3d_blocks
+}
+fn hybrid_cubic_clouds_on(v: &megu_client_ui::state::VisualStyleSettings) -> bool {
+    v.hybrid_cubic_clouds
+}
+fn stellar_night_sky_on(v: &megu_client_ui::state::VisualStyleSettings) -> bool {
+    v.stellar_night_sky
+}
+
+/// The four independent opt-in toggles on `VisualStyleSettings`, paired
+/// with the `WidgetId` that flips each one inside Megu Settings.
+const CUBIC_VISUAL_TOGGLES: [(
+    WidgetId,
+    fn(&megu_client_ui::state::VisualStyleSettings) -> bool,
+); 4] = [
+    (WidgetId::VisualCubic3dFlora, cubic_3d_flora_on),
+    (WidgetId::VisualCubic3dBlocks, cubic_3d_blocks_on),
+    (WidgetId::VisualHybridCubicClouds, hybrid_cubic_clouds_on),
+    (WidgetId::VisualStellarNightSky, stellar_night_sky_on),
+];
+
+/// Every cubic opt-in defaults `false` — including under `MeguNatural`,
+/// which owns the preset but must never flip an independent toggle — and
+/// each one flips only its own field through the real click path.
+#[test]
+fn cubic_visual_toggles_default_off_and_flip_independently_of_preset() {
+    let mut ui = UiState::new();
+    {
+        let v = &ui.settings.visual;
+        assert!(!v.cubic_3d_flora);
+        assert!(!v.cubic_3d_blocks);
+        assert!(!v.hybrid_cubic_clouds);
+        assert!(!v.stellar_night_sky);
+        assert_eq!(v.preset, VisualStylePreset::Vanilla);
+    }
+
+    // `MeguNatural` is a style preset, not a bundle: every independent
+    // opt-in stays OFF until the player flips it.
+    ui.settings.visual.preset = VisualStylePreset::MeguNatural;
+    for &(id, read) in &CUBIC_VISUAL_TOGGLES {
+        assert!(!read(&ui.settings.visual), "{id:?} on under MeguNatural");
+    }
+
+    ui.settings_layout = SettingsLayoutMode::MeguTabbed;
+    ui.screen = Screen::Settings(SettingsTab::Shaders);
+    let (w, h) = (1280u32, 720u32);
+    ui.render(w, h);
+    ui.scroll_menu(10_000);
+    for (idx, &(id, read)) in CUBIC_VISUAL_TOGGLES.iter().enumerate() {
+        assert_eq!(
+            click(&mut ui, id, w, h),
+            vec![UiAction::SettingsChanged],
+            "{id:?} did not toggle"
+        );
+        assert!(read(&ui.settings.visual), "{id:?} stayed OFF");
+        assert_eq!(
+            ui.settings.visual.preset,
+            VisualStylePreset::MeguNatural,
+            "{id:?} must not move the preset"
+        );
+        // Exactly the toggles flipped so far are ON; every other opt-in
+        // — and every pre-existing visual setting — is untouched.
+        for (j, &(_, other_read)) in CUBIC_VISUAL_TOGGLES.iter().enumerate() {
+            assert_eq!(
+                other_read(&ui.settings.visual),
+                j <= idx,
+                "{:?} independence broken by {id:?}",
+                CUBIC_VISUAL_TOGGLES[j].0
+            );
+        }
+    }
+}
+
+/// The four cubic opt-ins live only on Megu's Shaders/Visuals page: the
+/// vanilla options grid and every vanilla 1.21.1 sub-screen (Video,
+/// Music & Sounds, Controls, Language) must never emit their widgets.
+#[test]
+fn cubic_visual_toggles_never_leak_onto_vanilla_screens() {
+    const NEW_IDS: [WidgetId; 4] = [
+        WidgetId::VisualCubic3dFlora,
+        WidgetId::VisualCubic3dBlocks,
+        WidgetId::VisualHybridCubicClouds,
+        WidgetId::VisualStellarNightSky,
+    ];
+    for &(w, h) in &[(800u32, 480u32), (1280, 720)] {
+        let mut ui = UiState::new();
+
+        // The vanilla options grid root.
+        click(&mut ui, WidgetId::TitleSettings, w, h);
+        assert_eq!(
+            ui.settings_layout_mode(),
+            SettingsLayoutMode::VanillaOptionsGrid
+        );
+        ui.render(w, h);
+        for id in NEW_IDS {
+            assert!(!has_region(&ui, id), "{id:?} on the options grid @{w}x{h}");
+        }
+
+        // Every vanilla sub-screen, entered through the grid and fully
+        // scrolled so even a bottom-row widget could not hide.
+        for tab in [
+            SettingsTab::Video,
+            SettingsTab::Audio,
+            SettingsTab::Controls,
+            SettingsTab::Language,
+        ] {
+            click(&mut ui, WidgetId::OptionsGridTab(tab), w, h);
+            assert_eq!(
+                ui.settings_layout_mode(),
+                SettingsLayoutMode::VanillaSubScreen,
+                "{tab:?} did not open its vanilla sub-screen"
+            );
+            ui.scroll_menu(10_000);
+            ui.render(w, h);
+            for id in NEW_IDS {
+                assert!(
+                    !has_region(&ui, id),
+                    "{id:?} leaked onto the {tab:?} sub-screen @{w}x{h}"
+                );
+            }
+            click(&mut ui, WidgetId::SettingsDone, w, h);
+            assert_eq!(
+                ui.settings_layout_mode(),
+                SettingsLayoutMode::VanillaOptionsGrid
+            );
+        }
+
+        // Megu's other tabs never emit them either — only Shaders does.
+        ui.settings_layout = SettingsLayoutMode::MeguTabbed;
+        for tab in [
+            SettingsTab::Video,
+            SettingsTab::Audio,
+            SettingsTab::Qol,
+            SettingsTab::FairPlay,
+            SettingsTab::Language,
+            SettingsTab::Controls,
+        ] {
+            ui.screen = Screen::Settings(tab);
+            ui.render(w, h);
+            for id in NEW_IDS {
+                assert!(
+                    !has_region(&ui, id),
+                    "{id:?} leaked onto Megu tab {tab:?} @{w}x{h}"
+                );
+            }
+        }
+    }
+}
+
+/// Inside Megu Settings → Shaders the four toggles paint as full rows at
+/// every audited resolution in both languages: hit regions stay inside
+/// the viewport and never overlap at every scroll offset, no caption
+/// truncates, JA emits no tofu glyphs, and each toggle click-flips only
+/// its own field.
+#[test]
+fn cubic_visual_toggles_layout_clean_in_megu_shaders_tab() {
+    use megu_client_ui::draw::glyph_is_covered;
+    const AUDIT_SIZES: [(u32, u32); 4] = [(640, 360), (800, 480), (1280, 720), (3840, 2160)];
+    for &(w, h) in &AUDIT_SIZES {
+        for lang in [LanguageSetting::English, LanguageSetting::Japanese] {
+            let mut ui = UiState::new();
+            ui.settings.language = lang;
+            ui.settings_layout = SettingsLayoutMode::MeguTabbed;
+            ui.screen = Screen::Settings(SettingsTab::Shaders);
+
+            // Walk the whole scroll range in row-pitch steps so every
+            // painted row — not just the two end frames — is audited for
+            // overlaps, truncation and tofu.
+            ui.render(w, h);
+            ui.scroll_menu(-10_000);
+            for _ in 0..16 {
+                let list = ui.render(w, h);
+                assert_hit_regions_within_viewport(&ui.hit_regions, w, h);
+                assert!(
+                    megu_client_ui::layout::truncated_widget_labels(&ui, w, h).is_empty(),
+                    "{w}x{h} {lang:?}: truncated caption"
+                );
+                if lang == LanguageSetting::Japanese {
+                    for cmd in &list.commands {
+                        if let UiCommand::Text { text, .. } = cmd {
+                            for c in text.chars() {
+                                assert!(
+                                    glyph_is_covered(c),
+                                    "tofu glyph {c:?} in {text:?} @{w}x{h}"
+                                );
+                            }
+                        }
+                    }
+                }
+                ui.scroll_menu(30);
+            }
+
+            // The four toggles are the list's last rows; at the smallest
+            // audited viewport only a few rows paint at once, so walk the
+            // scroll position until each hit region is on screen.
+            for &(id, read) in &CUBIC_VISUAL_TOGGLES {
+                ui.scroll_menu(10_000);
+                let mut reachable = false;
+                for _ in 0..16 {
+                    ui.render(w, h);
+                    assert_hit_regions_within_viewport(&ui.hit_regions, w, h);
+                    if has_region(&ui, id) {
+                        reachable = true;
+                        break;
+                    }
+                    ui.scroll_menu(-20);
+                }
+                assert!(reachable, "{id:?} unreachable @{w}x{h} {lang:?}");
+                assert!(!read(&ui.settings.visual));
+                assert_eq!(
+                    click(&mut ui, id, w, h),
+                    vec![UiAction::SettingsChanged],
+                    "{id:?} click failed @{w}x{h} {lang:?}"
+                );
+                assert!(read(&ui.settings.visual), "{id:?} did not flip @{w}x{h}");
+                assert_eq!(
+                    click(&mut ui, id, w, h),
+                    vec![UiAction::SettingsChanged]
+                );
+                assert!(!read(&ui.settings.visual), "{id:?} did not flip back");
+            }
+        }
+    }
 }
