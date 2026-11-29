@@ -4156,14 +4156,17 @@ impl DragonController {
         self.sitting_damage = 0.0;
     }
 
-    /// Advance one tick. Returns `true` exactly once — the tick the 200-tick
-    /// death sequence finishes and the vanilla End return portal opens.
+    /// Advance one tick. Returns `true` on ticks where a discrete event fires:
+    /// a crystal heal tick, or the tick the 200-tick death sequence finishes
+    /// and the vanilla End return portal opens.
     pub fn tick(&mut self) -> bool {
         self.ticks_in_phase = self.ticks_in_phase.saturating_add(1);
+        let mut event = false;
         if self.crystal_tethered {
             self.crystal_tether_ticks = self.crystal_tether_ticks.saturating_add(1);
             if self.crystal_tether_ticks.is_multiple_of(Self::CRYSTAL_HEAL_INTERVAL_TICKS) {
                 self.health = (self.health + Self::CRYSTAL_HEAL_AMOUNT).min(self.max_health);
+                event = true;
             }
         }
         if self.phase == DragonBossPhase::Dying && !self.portal_opened {
@@ -4173,7 +4176,7 @@ impl DragonController {
                 return true;
             }
         }
-        false
+        event
     }
 }
 
@@ -4588,12 +4591,14 @@ impl TrialSpawnerCycle {
         }
     }
 
-    /// Advance one tick. Returns `true` on the tick the cooldown expires and
-    /// the spawner becomes `WaitingForPlayers` again.
+    /// Advance one tick. Returns `true` on ticks where the phase machine
+    /// transitions: `WaitingForPlayers → Active` once players are detected,
+    /// and `Cooldown → WaitingForPlayers` when the 36,000-tick cooldown ends.
     pub fn tick(&mut self) -> bool {
         match self.phase {
             TrialSpawnerPhase::WaitingForPlayers if self.players_detected => {
                 self.phase = TrialSpawnerPhase::Active;
+                return true;
             }
             TrialSpawnerPhase::Cooldown => {
                 self.cooldown_ticks = self.cooldown_ticks.saturating_sub(1);
