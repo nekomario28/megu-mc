@@ -78,9 +78,11 @@ mod map_data_tests {
         assert_eq!(pixel >> 2, sand_color, "pixel (69,69) must vote sand");
     }
 
-    /// A flat stone world maps every pixel to `MapColor.STONE` with the map's height shading: the
-    /// pixel that opens a column has no previous height, so it takes the `> 0.6` HIGH step, and
-    /// every pixel after it sits on a flat delta and takes NORMAL.
+    /// A flat stone world maps every pixel to `MapColor.STONE` with the map's height shading, and
+    /// every pixel sits on a flat delta: the row loop starts at `view_z - n - 1` and the
+    /// `l1 < -1` guard admits row -1, so even the map's first row already has the shadow row's
+    /// height as `previous_height` and takes NORMAL. Only that shadow row is kept out of the
+    /// array (the trailing `l1 < 0` guard), never its seeding.
     #[test]
     fn flat_stone_votes_stone_ids_and_column_opening_brightness() {
         let stone = facts().color_of(state("minecraft:stone"));
@@ -150,8 +152,11 @@ mod map_data_tests {
             "the last column is the only pending one"
         );
         for row in 0..MAP_SIDE {
-            let want = packed(stone, if row == 0 { 2 } else { 1 });
-            assert_eq!(colors[row * MAP_SIDE], want, "column 0 row {row}");
+            assert_eq!(
+                colors[row * MAP_SIDE],
+                packed(stone, 1),
+                "column 0 row {row} is flat, including the first row the shadow row seeds"
+            );
         }
     }
 
@@ -202,9 +207,93 @@ mod map_data_tests {
         }
     }
 
+    /// `MapItem.getCorrectStateForFluidBlock` (`cvc.a(dcw,dtc,jd)`, bci 0–33) keeps a
+    /// fluid-carrying state while `state.isFaceSturdy(level, pos, Direction.UP)` holds and
+    /// otherwise substitutes `fluidState.createLegacyBlock()`, which is water. Both slabs carry
+    /// the same source water, so only the up face separates them: the bottom slab hands its pixel
+    /// to `MapColor.WATER`, the top slab keeps `MapColor.WOOD`. Asking the fluid state alone
+    /// paints the top slab water, and asking the block alone loses every waterlogged plant.
+    #[test]
+    fn waterlogged_states_take_the_fluid_colour_only_under_a_solid_up_face() {
+        let water = facts().water;
+        let wood = facts().color_of(state("minecraft:oak_slab"));
+        assert_eq!(wood, 13, "pinned MapColor.WOOD id");
+        assert_ne!(
+            water, wood,
+            "the two colours must differ or the test proves nothing"
+        );
+        let wet_slab =
+            |kind: &str| crate::block_registry::mkprops(&[("type", kind), ("waterlogged", "true")]);
+        let bottom = registry().state_of("minecraft:oak_slab", Some(&wet_slab("bottom")));
+        let top = registry().state_of("minecraft:oak_slab", Some(&wet_slab("top")));
+        assert_ne!(bottom, top, "the two slabs are distinct states");
+        for (label, st) in [("bottom", bottom), ("top", top)] {
+            assert!(
+                registry().is_liquid(st),
+                "{label} slab carries a fluid state"
+            );
+            assert!(registry().has_water(st), "{label} slab carries water");
+        }
+        assert!(
+            !registry().side_solid(bottom, 1),
+            "a bottom slab covers no up face"
+        );
+        assert!(
+            registry().side_solid(top, 1),
+            "a top slab's up face is a full square"
+        );
+        // One waterlogged cell on top of dry stone, so the depth loop counts a single cell.
+        let stone_state = state("minecraft:stone");
+        let pixel = |wet: u32| -> u8 {
+            let mut colors = [0u8; MAP_COLORS_LEN];
+            let mut dirty = MapDirty::default();
+            let mut world = TestWorld {
+                height: Box::new(|_, _| 63),
+                block: Box::new(move |_, y, _| match y {
+                    63 => wet,
+                    ..=62 => stone_state,
+                    _ => 0,
+                }),
+            };
+            map_update(
+                &mut world,
+                registry(),
+                facts(),
+                0,
+                (0, 0),
+                (0.5, 0.5),
+                false,
+                -64,
+                1,
+                &mut colors,
+                &mut dirty,
+            );
+            colors[69 + 69 * MAP_SIDE]
+        };
+        // `depth * 0.1 = 0.1` on a depth of one, so the water branch takes its HIGH step.
+        assert_eq!(
+            pixel(bottom),
+            packed(water, 2),
+            "a waterlogged bottom slab votes water"
+        );
+        // A flat column has no height delta, so the colour the state keeps is NORMAL.
+        assert_eq!(
+            pixel(top),
+            packed(wood, 1),
+            "a waterlogged top slab keeps its own colour"
+        );
+    }
+
     /// A height step brightens the row it lands on and darkens the row that drops back, which is
     /// the `(d1 - d0) * 4 / (size + 4)` term at `scale = 3` (`size = 8`, so 4/12 per block: an
     /// 8-block step is 2.67, past the 0.6 threshold either way the parity term lands).
+    ///
+    /// The same scan pins the explore geometry. `n = 128 / size = 16`, the fill clock opens the
+    /// columns at 49 and the cascade carries them to 79, and the row loop runs 47–79, so the
+    /// whole 31 × 33 window is inside the array and only the trailing guards decide a pixel. A
+    /// pixel is written when `distance < n * n` and, on the `distance > (n - 2)^2` rim, when
+    /// `column + row` is odd. A Manhattan distance (`|dx| + |dz|`, at most 32 here) reaches
+    /// neither threshold, so it fills the whole window; the zero pins are that ring.
     #[test]
     fn height_step_sets_brightness_on_the_step_rows() {
         let stone_state = state("minecraft:stone");
@@ -236,30 +325,73 @@ mod map_data_tests {
             );
             colors
         };
-        // `scale = 3` refreshes only the 2n - 1 = 31 pixel columns around the carrier, which is
-        // also the proof that nothing but the carrier's own position drives the window.
+        // `mth.square(k1 - l) + mth.square(l1 - i1)` (bci 241–258), `alternate` (260–279), then
+        // the trailing `l1 < 0`, `distance >= n * n` and dither guards (899–935).
+        let written = |column: usize, row: usize| -> bool {
+            let (dx, dz) = (column as i32 - 64, row as i32 - 64);
+            let distance = dx * dx + dz * dz;
+            (49..80).contains(&column)
+                && distance < 16 * 16
+                && !(distance > 14 * 14 && (column + row) % 2 == 0)
+        };
+        // The carrier's own pixel column sits on the circle's centre, where no guard bites: the
+        // rise shades HIGH, the plateau behind it NORMAL.
         let up = run(true);
+        assert_eq!(
+            up[64 + 64 * MAP_SIDE],
+            packed(stone, 2),
+            "the rise shades HIGH"
+        );
+        assert_eq!(
+            up[64 + 65 * MAP_SIDE],
+            packed(stone, 1),
+            "the plateau stays NORMAL"
+        );
+        assert_eq!(
+            up[64 + 49 * MAP_SIDE],
+            packed(stone, 1),
+            "distance 225 is still inside the circle"
+        );
+        assert_eq!(up[64 + 48 * MAP_SIDE], 0, "distance n * n is outside it");
+        // The rim: `dx = -15` reaches the circle only for `|dz| <= 5`, and its even
+        // `column + row` pixels are dither rather than colour.
+        assert_eq!(
+            up[49 + 64 * MAP_SIDE],
+            packed(stone, 2),
+            "the rim pixel on the step row is inside the circle"
+        );
+        assert_eq!(
+            up[49 + 65 * MAP_SIDE],
+            0,
+            "the dither drops the even column + row pixel"
+        );
+        assert_eq!(up[49 + 58 * MAP_SIDE], 0, "column 49 is past it at dz = -6");
         for column in 0..MAP_SIDE {
-            let inside = (49..80).contains(&column);
-            let step_row = up[column + 64 * MAP_SIDE];
-            if inside {
-                assert_eq!(step_row, packed(stone, 2), "column {column} step row");
-                assert_eq!(
-                    up[column + 65 * MAP_SIDE],
-                    packed(stone, 1),
-                    "column {column} row after the step"
-                );
-            } else {
-                assert_eq!(step_row, 0, "column {column} is outside the scan window");
+            for row in 0..MAP_SIDE {
+                let pixel = up[column + row * MAP_SIDE];
+                if !written(column, row) {
+                    assert_eq!(pixel, 0, "pixel ({column},{row}) is never written");
+                    continue;
+                }
+                // Only the step row leaves the flat delta; every other row is a run of one
+                // height.
+                let want = if row == 64 { 2 } else { 1 };
+                assert_eq!(pixel, packed(stone, want), "pixel ({column},{row})");
             }
         }
+        // The mirrored world drops at the carrier's row, so that row shades LOW and the rest of
+        // the column is one flat height again.
         let down = run(false);
-        for column in 49..80 {
-            assert_eq!(
-                down[column + 64 * MAP_SIDE],
-                packed(stone, 0),
-                "column {column} drops into LOW"
-            );
+        for column in 0..MAP_SIDE {
+            for row in 0..MAP_SIDE {
+                let pixel = down[column + row * MAP_SIDE];
+                if !written(column, row) {
+                    assert_eq!(pixel, 0, "pixel ({column},{row}) is never written");
+                    continue;
+                }
+                let want = if row == 64 { 0 } else { 1 };
+                assert_eq!(pixel, packed(stone, want), "pixel ({column},{row})");
+            }
         }
     }
 

@@ -319,16 +319,23 @@ impl MapVote {
     }
 }
 
-/// `MapItem.getCorrectStateForFluidBlock`: a state whose up face is not sturdy is replaced by
+/// `MapItem.getCorrectStateForFluidBlock` (`cvc.a(dcw,dtc,jd)`, bci 0–33): while
+/// `state.isFaceSturdy(level, pos, Direction.UP)` is false the bytecode substitutes
 /// `fluidState.createLegacyBlock()`, whose map colour is the fluid's own block colour (a fluid's
-/// `level` never changes it).
+/// `level` never changes it); a state that seals its fluid under a full face keeps its own.
+///
+/// The substitute's colour comes from the palette asset, not from a fluid-to-block table: every
+/// water state - and every waterlogged state, which carries source water - maps to `facts.water`,
+/// so the water verdict needs no block name. Lava is only ever carried by its own liquid block
+/// states, whose own colour already is the legacy block's.
 fn fluid_legacy_color(reg: &crate::block_registry::BReg, facts: &MapColorFacts, st: u32) -> u8 {
-    let block = match reg.fluid_name(st) {
-        "minecraft:water" | "minecraft:flowing_water" => "minecraft:water",
-        "minecraft:lava" | "minecraft:flowing_lava" => "minecraft:lava",
-        _ => return facts.color_of(st),
-    };
-    facts.color_of(reg.state_of(block, None))
+    // A waterlogged `type=top` slab or `half=top` stair is fully covered on top, so the fluid is
+    // sealed under a solid block and the pixel keeps the state's own colour (1,425 of the pinned
+    // pack's 9,246 fluid-carrying states).
+    if reg.side_solid(st, 1) || !reg.has_water(st) {
+        return facts.color_of(st);
+    }
+    facts.water
 }
 
 /// `MapItem.update`'s colour pass. Returns whether any pixel changed.
@@ -428,7 +435,8 @@ pub(crate) fn map_update(
                                 let color = if reg.is_liquid(state) {
                                     // Every cell between the top fluid cell and the first one
                                     // whose fluid state is empty, counted the way the bytecode
-                                    // does it, then `getCorrectStateForFluidBlock`.
+                                    // does it, then `getCorrectStateForFluidBlock`: water unless
+                                    // the state itself covers a full up face.
                                     let mut below = y - 1;
                                     loop {
                                         let under = world.state_at(x, below, z);
