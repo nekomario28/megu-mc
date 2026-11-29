@@ -1,0 +1,1461 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+//! MeguNatural Next-Gen linear HDR post pipeline (W7-MEGUNATURAL-HDR).
+//!
+//! Clean-room original WGSL + wgpu runtime (no code ported from any external
+//! shader/mod). The pipeline consumes a linear `Rgba16Float` frame and
+//! produces display-ready `Rgba8UnormSrgb`:
+//!
+//! 1. **Log-luminance histogram auto-exposure** — a compute pass bins every
+//!    pixel's Rec.709 log2 luminance into [`TONEMAP_HISTOGRAM_BINS`] buckets.
+//!    [`compute_target_exposure_from_histogram`] trims the bottom/top 5%
+//!    percentiles (pure-black voids and tiny outlier glints never steer the
+//!    meter) and averages the surviving log luminance toward
+//!    [`MIDDLE_GRAY`]; [`step_adapted_exposure`] then chases that target EV
+//!    with asymmetric exponential adaptation — brightening (dark cave -> sky)
+//!    uses `adapt_speed_up`, darkening uses the slower `adapt_speed_down`,
+//!    matching the human pupil's fast constrict / slow dilate response.
+//! 2. **5-level Dual Kawase bloom** — five downsample passes (pass 0 applies a
+//!    Karis brightness-weighted average plus a soft-knee luminance threshold
+//!    so fireflies cannot shimmer and sub-threshold rock stays dark) followed
+//!    by five upsample passes reconstructing a full-res bloom buffer.
+//! 3. **Tonemap composite** — linear HDR * exposure + bloom is routed through
+//!    AgX or ACES Filmic and written to an sRGB target, or passed through
+//!    untouched when [`TonemapMode::VanillaBypass`] (or `hdr_enabled ==
+//!    false`) so the vanilla look remains bit-exact.
+//!
+//! The bypass branch treats the input as display-referred sRGB and decodes it
+//! to linear before the write, so the hardware's linear->sRGB encode on the
+//! `Rgba8UnormSrgb` target restores the original byte values.
+
+use std::borrow::Cow;
+
+use bytemuck::{Pod, Zeroable};
+
+/// Bloom pyramid depth: downsamples at 1/2, 1/4, 1/8, 1/16 and 1/32 scale,
+/// then upsamples back to full resolution.
+pub const TONEMAP_BLOOM_MIP_COUNT: usize = 5;
+
+/// Log-luminance histogram resolution.
+pub const TONEMAP_HISTOGRAM_BINS: usize = 256;
+
+/// Histogram covers log2(luminance) in `[LOG_LUMINANCE_MIN, LOG_LUMINANCE_MAX)`:
+/// ~0.00098 to ~256. Values outside clamp into the edge bins.
+pub const LOG_LUMINANCE_MIN: f32 = -10.0;
+pub const LOG_LUMINANCE_MAX: f32 = 8.0;
+
+/// Fraction of histogram mass trimmed from each tail before averaging, so a
+/// tiny cave skylight or a single specular glint cannot dominate the meter.
+pub const HISTOGRAM_TRIM_FRACTION: f32 = 0.05;
+
+/// Scene luminance the auto-exposure aims to place at this linear value.
+pub const MIDDLE_GRAY: f32 = 0.18;
+
+/// Hard cap on `bloom_intensity` — keeps bloom from washing out gameplay.
+pub const MAX_BLOOM_INTENSITY: f32 = 2.0;
+
+/// Soft-knee half-width fed to the bloom threshold (linear luminance units).
+/// The threshold ramps with `smoothstep(threshold - knee, threshold + knee)`
+/// so sub-threshold rock contributes exactly zero — never amplified.
+const BLOOM_KNEE: f32 = 0.25;
+
+/// Linear HDR input format the pipeline samples.
+pub const HDR_INPUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// Display-ready sRGB output format the composite renders into.
+pub const HDR_OUTPUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+// ---------------------------------------------------------------------------
+// Configuration + CPU auto-exposure
+// ---------------------------------------------------------------------------
+
+/// Tonemap operator selected by [`HdrTonemapConfig::mode`]. The WGSL index
+/// written into the composite uniform is the declaration order value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TonemapMode {
+    /// No tonemap and no exposure: the composite decodes the input as
+    /// display-referred sRGB and lets the target re-encode it, so pixels pass
+    /// through untouched (the vanilla framebuffer path).
+    #[default]
+    VanillaBypass = 0,
+    /// AgX (Troy Sobotka / Blender-Filament Rec.2020 variant).
+    Agx = 1,
+    /// ACES Filmic (RRT + ODT fit with ACES AP1 in/out matrices).
+    AcesFilmic = 2,
+}
+
+impl TonemapMode {
+    /// Index stored in `CompositeUniforms.params0.z`.
+    pub fn wgsl_index(self) -> f32 {
+        self as u32 as f32
+    }
+}
+
+/// Runtime configuration for [`HdrPostPipeline`]. All fields are sanitized by
+/// [`HdrTonemapConfig::normalized`]; `set_config` stores the normalized copy.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HdrTonemapConfig {
+    /// Tonemap operator (ignored while `hdr_enabled == false`).
+    pub mode: TonemapMode,
+    /// Extra exposure in EV stops applied on top of the adapted EV
+    /// (`final_exposure = 2^(adapted_ev + exposure_compensation)`).
+    pub exposure_compensation: f32,
+    /// Lower/upper clamps for the adapted EV (scene exposure range).
+    pub min_ev: f32,
+    pub max_ev: f32,
+    /// Exponential adaptation rate (1/s) when the scene *brightens* — the
+    /// dark-adapted -> bright transition (target EV drops below current EV).
+    /// Human pupils constrict quickly; default 3.0/s.
+    pub adapt_speed_up: f32,
+    /// Exponential adaptation rate (1/s) when the scene *darkens* — the
+    /// bright -> dark transition. Pupil dilation is slower; default 1.2/s.
+    pub adapt_speed_down: f32,
+    /// Linear luminance above which bloom begins contributing (soft knee).
+    pub bloom_threshold: f32,
+    /// Bloom energy added back into the HDR image pre-tonemap, clamped to
+    /// [`MAX_BLOOM_INTENSITY`].
+    pub bloom_intensity: f32,
+    /// Master switch: `false` forces the passthrough composite regardless of
+    /// `mode`.
+    pub hdr_enabled: bool,
+}
+
+impl Default for HdrTonemapConfig {
+    fn default() -> Self {
+        Self {
+            mode: TonemapMode::Agx,
+            exposure_compensation: 0.0,
+            min_ev: -8.0,
+            max_ev: 8.0,
+            adapt_speed_up: 3.0,
+            adapt_speed_down: 1.2,
+            bloom_threshold: 1.0,
+            bloom_intensity: 0.5,
+            hdr_enabled: true,
+        }
+    }
+}
+
+impl HdrTonemapConfig {
+    /// Clamp every field into its safe range and return the sanitized copy.
+    pub fn normalized(&self) -> Self {
+        let (min_ev, max_ev) = if self.min_ev <= self.max_ev {
+            (self.min_ev, self.max_ev)
+        } else {
+            (self.max_ev, self.min_ev)
+        };
+        Self {
+            mode: self.mode,
+            exposure_compensation: if self.exposure_compensation.is_finite() {
+                self.exposure_compensation.clamp(-16.0, 16.0)
+            } else {
+                0.0
+            },
+            min_ev: if min_ev.is_finite() { min_ev } else { -8.0 },
+            max_ev: if max_ev.is_finite() { max_ev } else { 8.0 },
+            adapt_speed_up: if self.adapt_speed_up.is_finite() {
+                self.adapt_speed_up.max(0.0)
+            } else {
+                3.0
+            },
+            adapt_speed_down: if self.adapt_speed_down.is_finite() {
+                self.adapt_speed_down.max(0.0)
+            } else {
+                1.2
+            },
+            bloom_threshold: if self.bloom_threshold.is_finite() {
+                self.bloom_threshold.max(0.0)
+            } else {
+                1.0
+            },
+            bloom_intensity: if self.bloom_intensity.is_finite() {
+                self.bloom_intensity.clamp(0.0, MAX_BLOOM_INTENSITY)
+            } else {
+                0.0
+            },
+            hdr_enabled: self.hdr_enabled,
+        }
+    }
+
+    /// `true` when the composite should run the full HDR path (histogram,
+    /// bloom, tonemap). `false` selects the passthrough branch.
+    pub fn hdr_path_active(&self) -> bool {
+        self.hdr_enabled && self.mode != TonemapMode::VanillaBypass
+    }
+}
+
+/// Rec.709 log2 luminance of an RGB triple; black floors at 1e-6 so `log2`
+/// never sees zero.
+pub fn scene_log_luminance(rgb: [f32; 3]) -> f32 {
+    let lum = (rgb[0] * 0.2126 + rgb[1] * 0.7152 + rgb[2] * 0.0722).max(1e-6);
+    lum.log2()
+}
+
+/// Histogram bucket for a log2 luminance, clamped into `[0, BINS)`.
+pub fn histogram_bin(log_luminance: f32) -> usize {
+    let t = ((log_luminance - LOG_LUMINANCE_MIN) / (LOG_LUMINANCE_MAX - LOG_LUMINANCE_MIN))
+        .clamp(0.0, 1.0);
+    (t * (TONEMAP_HISTOGRAM_BINS as f32 - 1.0)).round() as usize
+}
+
+/// Representative log2 luminance of a histogram bin center.
+pub fn histogram_bin_log_center(bin: usize) -> f32 {
+    LOG_LUMINANCE_MIN
+        + (bin.min(TONEMAP_HISTOGRAM_BINS - 1) as f32 / (TONEMAP_HISTOGRAM_BINS as f32 - 1.0))
+            * (LOG_LUMINANCE_MAX - LOG_LUMINANCE_MIN)
+}
+
+/// Target exposure EV from a filled log-luminance histogram.
+///
+/// Trims [`HISTOGRAM_TRIM_FRACTION`] of the mass from each tail (so pure
+/// black voids and single-pixel glints cannot steer the meter — looking at a
+/// tiny cave skylight still exposes the skylight while rock stays deep),
+/// averages the surviving bins' log luminance, and returns the EV that maps
+/// that average to [`MIDDLE_GRAY`]. Returns `None` for an empty/degenerate
+/// histogram so callers keep the previous adaptation instead of snapping.
+pub fn compute_target_exposure_from_histogram(bins: &[u32]) -> Option<f32> {
+    if bins.len() != TONEMAP_HISTOGRAM_BINS {
+        return None;
+    }
+    let total: u64 = bins.iter().map(|&b| u64::from(b)).sum();
+    if total == 0 {
+        return None;
+    }
+    let trim = (total as f64 * f64::from(HISTOGRAM_TRIM_FRACTION)) as u64;
+    let keep_hi = total.saturating_sub(trim);
+
+    // Walk cumulative mass to find the [trim, total-trim) index window.
+    let mut cumulative = 0u64;
+    let mut lo = 0usize;
+    let mut hi = TONEMAP_HISTOGRAM_BINS - 1;
+    for (index, &count) in bins.iter().enumerate() {
+        let next = cumulative + u64::from(count);
+        if lo == 0 && cumulative < trim && next > trim {
+            lo = index;
+        }
+        if cumulative <= keep_hi && next > keep_hi {
+            hi = index;
+            break;
+        }
+        cumulative = next;
+    }
+    if hi < lo {
+        hi = lo;
+    }
+
+    let mut weighted = 0.0f64;
+    let mut mass = 0.0f64;
+    for (index, &count) in bins.iter().enumerate().take(hi + 1).skip(lo) {
+        if count == 0 {
+            continue;
+        }
+        let w = f64::from(count);
+        weighted += w * f64::from(histogram_bin_log_center(index));
+        mass += w;
+    }
+    if mass <= 0.0 {
+        return None;
+    }
+    let avg_log_lum = (weighted / mass) as f32;
+    if !avg_log_lum.is_finite() {
+        return None;
+    }
+    Some(MIDDLE_GRAY.log2() - avg_log_lum)
+}
+
+/// Advance the adapted exposure EV one frame.
+///
+/// `target_ev` below `current_ev` means the scene brightened (the eye leaves
+/// a dark cave for the sky), which uses `adapt_speed_up`; the reverse uses
+/// `adapt_speed_down`. The step is exponential (`1 - exp(-speed*dt)`), so the
+/// approach is frame-rate independent, and the result is clamped to
+/// `[min_ev, max_ev]`. Non-finite inputs fall back to the current EV.
+pub fn step_adapted_exposure(
+    current_ev: f32,
+    target_ev: f32,
+    dt_secs: f32,
+    config: &HdrTonemapConfig,
+) -> f32 {
+    let config = config.normalized();
+    if !current_ev.is_finite() {
+        return if target_ev.is_finite() {
+            target_ev.clamp(config.min_ev, config.max_ev)
+        } else {
+            0.0
+        };
+    }
+    let target = if target_ev.is_finite() {
+        target_ev
+    } else {
+        current_ev
+    };
+    let dt = if dt_secs.is_finite() {
+        dt_secs.max(0.0)
+    } else {
+        0.0
+    };
+    // Scene brightening (target EV drops) adapts quickly; darkening slowly.
+    let speed = if target < current_ev {
+        config.adapt_speed_up
+    } else {
+        config.adapt_speed_down
+    };
+    let k = 1.0 - (-speed * dt).exp();
+    let next = current_ev + (target - current_ev) * k;
+    next.clamp(config.min_ev, config.max_ev)
+}
+
+/// Final linear exposure multiplier for an adapted EV:
+/// `2^(adapted_ev + exposure_compensation)`, hard-clamped to `[2^-24, 2^24]`
+/// so a pathological histogram can never produce Inf/NaN in the shader.
+pub fn exposure_multiplier(adapted_ev: f32, config: &HdrTonemapConfig) -> f32 {
+    let config = config.normalized();
+    let ev = (if adapted_ev.is_finite() { adapted_ev } else { 0.0 })
+        + config.exposure_compensation;
+    2.0f32.powf(ev.clamp(-24.0, 24.0))
+}
+
+// ---------------------------------------------------------------------------
+// CPU reference mirrors of the WGSL tonemaps (kept in sync for tests)
+// ---------------------------------------------------------------------------
+
+fn mat3_vec(m: [[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+    [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    ]
+}
+
+/// ACES Filmic (RRT + ODT fit) — CPU mirror of `aces_filmic` in
+/// [`HDR_COMPOSITE_WGSL`]. Input is linear sRGB, output is linear sRGB in
+/// `[0, 1]` (the sRGB target performs the display encode).
+pub fn aces_filmic_tonemap(rgb: [f32; 3]) -> [f32; 3] {
+    // sRGB -> ACES AP1 (D60)
+    const ACES_INPUT: [[f32; 3]; 3] = [
+        [0.59719, 0.07600, 0.02840],
+        [0.35458, 0.90834, 0.13383],
+        [0.04823, 0.01566, 0.83777],
+    ];
+    // ACES AP1 (D60) -> sRGB
+    const ACES_OUTPUT: [[f32; 3]; 3] = [
+        [1.60475, -0.10208, -0.00327],
+        [-0.53108, 1.10813, -0.07276],
+        [-0.07367, -0.00605, 1.07602],
+    ];
+    // The 1/0.6 input scale is part of the ACES RRT+ODT fit convention.
+    let v = mat3_vec(ACES_INPUT, rgb.map(|c| c / 0.6));
+    let mut fit = [0.0; 3];
+    for i in 0..3 {
+        // RRTAndODTFit
+        let a = v[i] * (v[i] + 0.0245786) - 0.000090537;
+        let b = v[i] * (0.983729 * v[i] + 0.4329510) + 0.238081;
+        fit[i] = a / b;
+    }
+    let out = mat3_vec(ACES_OUTPUT, fit);
+    [
+        out[0].clamp(0.0, 1.0),
+        out[1].clamp(0.0, 1.0),
+        out[2].clamp(0.0, 1.0),
+    ]
+}
+
+fn agx_sigmoid(x: [f32; 3]) -> [f32; 3] {
+    let mut out = [0.0; 3];
+    for i in 0..3 {
+        let x2 = x[i] * x[i];
+        let x4 = x2 * x2;
+        out[i] = 15.5 * x4 * x2 - 40.14 * x4 * x[i] + 31.96 * x4 - 6.868 * x2 * x[i]
+            + 0.4298 * x2
+            + 0.1191 * x[i]
+            - 0.00232;
+    }
+    out
+}
+
+/// AgX — CPU mirror of `agx_tonemap` in [`HDR_COMPOSITE_WGSL`]. Linear sRGB
+/// in, linear sRGB out in `[0, 1]`.
+pub fn agx_tonemap(rgb: [f32; 3]) -> [f32; 3] {
+    const SRGB_TO_REC2020: [[f32; 3]; 3] = [
+        [0.6274, 0.0691, 0.0164],
+        [0.3293, 0.9195, 0.0880],
+        [0.0433, 0.0113, 0.8956],
+    ];
+    const AGX_INSET: [[f32; 3]; 3] = [
+        [0.856627153315983, 0.137318972929847, 0.11189821299995],
+        [0.0951212405381588, 0.761241990602591, 0.0767994186031903],
+        [0.0482516061458583, 0.101439036467562, 0.811302368396859],
+    ];
+    const AGX_OUTSET: [[f32; 3]; 3] = [
+        [1.1271005818144368, -0.1413297634984383, -0.14132976349843826],
+        [-0.11060664309660323, 1.157823702216272, -0.11060664309660294],
+        [-0.016493938717834573, -0.016493938717834257, 1.2519364065950405],
+    ];
+    const REC2020_TO_SRGB: [[f32; 3]; 3] = [
+        [1.6605, -0.1246, -0.0182],
+        [-0.5876, 1.1329, -0.1006],
+        [-0.0728, -0.0083, 1.1187],
+    ];
+    const AGX_MIN_EV: f32 = -12.47393;
+    const AGX_MAX_EV: f32 = 4.026069;
+
+    let c = rgb.map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 });
+    let mut v = mat3_vec(AGX_INSET, mat3_vec(SRGB_TO_REC2020, c));
+    for c in &mut v {
+        *c = c.max(1e-10).log2();
+        *c = ((*c - AGX_MIN_EV) / (AGX_MAX_EV - AGX_MIN_EV)).clamp(0.0, 1.0);
+    }
+    let v = agx_sigmoid(v);
+    let out = mat3_vec(REC2020_TO_SRGB, mat3_vec(AGX_OUTSET, v));
+    [
+        out[0].clamp(0.0, 1.0),
+        out[1].clamp(0.0, 1.0),
+        out[2].clamp(0.0, 1.0),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// WGSL modules (clean-room original)
+// ---------------------------------------------------------------------------
+
+/// Shared fullscreen-triangle vertex stage prepended to every post module:
+/// emits clip position and a 0..1 texture coordinate for one `draw(0..3)`.
+macro_rules! hdr_module {
+    ($fragment:literal) => {
+        concat!(
+            r#"
+struct VsOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VsOut {
+    var positions = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    let ndc = positions[vertex_index];
+    var out: VsOut;
+    out.position = vec4<f32>(ndc, 0.0, 1.0);
+    out.uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    return out;
+}
+"#,
+            $fragment
+        )
+    };
+}
+
+/// Dual Kawase downsample. Four diagonal taps at `params.y` source texels,
+/// averaged. `params.x > 0.5` selects the Karis brightness-weighted average
+/// (`1/(1 + 0.25*luma)` per tap, normalized) used on pass 0 to suppress
+/// firefly shimmer; `params.z`/`params.w` carry the soft-knee luminance
+/// threshold applied per tap (0 disables it on deeper levels).
+pub const KAWASE_DOWNSAMPLE_WGSL: &str = hdr_module!(r#"
+struct KawaseDownUniforms {
+    src_size: vec4<f32>,
+    dst_size: vec4<f32>,
+    params: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: KawaseDownUniforms;
+@group(0) @binding(1) var tex: texture_2d<f32>;
+@group(0) @binding(2) var samp: sampler;
+
+fn hdr_luma(c: vec3<f32>) -> f32 {
+    return dot(max(c, vec3<f32>(0.0)), vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+fn soft_threshold(c: vec4<f32>, threshold: f32, knee: f32) -> vec4<f32> {
+    if (threshold <= 0.0) {
+        return c;
+    }
+    let l = hdr_luma(c.rgb);
+    let w = smoothstep(threshold - knee, threshold + knee, l);
+    return vec4<f32>(c.rgb * w, c.a);
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let offset = (vec2<f32>(1.0) / u.src_size.xy) * u.params.y;
+    var taps = array<vec4<f32>, 4>(
+        soft_threshold(textureSample(tex, samp, in.uv + vec2<f32>(-offset.x, -offset.y)), u.params.z, u.params.w),
+        soft_threshold(textureSample(tex, samp, in.uv + vec2<f32>( offset.x, -offset.y)), u.params.z, u.params.w),
+        soft_threshold(textureSample(tex, samp, in.uv + vec2<f32>(-offset.x,  offset.y)), u.params.z, u.params.w),
+        soft_threshold(textureSample(tex, samp, in.uv + vec2<f32>( offset.x,  offset.y)), u.params.z, u.params.w),
+    );
+    if (u.params.x > 0.5) {
+        // Karis brightness-weighted average: each tap contributes inversely
+        // to its luminance so single-pixel fireflies cannot dominate.
+        var sum = vec3<f32>(0.0);
+        var wsum = 0.0;
+        for (var i = 0; i < 4; i = i + 1) {
+            let w = 1.0 / (1.0 + hdr_luma(taps[i].rgb) * 0.25);
+            sum += taps[i].rgb * w;
+            wsum += w;
+        }
+        return vec4<f32>(sum / max(wsum, 1e-5), 1.0);
+    }
+    return vec4<f32>(
+        (taps[0].rgb + taps[1].rgb + taps[2].rgb + taps[3].rgb) * 0.25,
+        1.0,
+    );
+}
+"#);
+
+/// Dual Kawase upsample: four taps of the smaller mip at `params.y` source
+/// texels, averaged back up a pyramid level.
+pub const KAWASE_UPSAMPLE_WGSL: &str = hdr_module!(r#"
+struct KawaseUpUniforms {
+    src_size: vec4<f32>,
+    dst_size: vec4<f32>,
+    params: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: KawaseUpUniforms;
+@group(0) @binding(1) var tex: texture_2d<f32>;
+@group(0) @binding(2) var samp: sampler;
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let offset = (vec2<f32>(1.0) / u.src_size.xy) * u.params.y;
+    let sum =
+        textureSample(tex, samp, in.uv + vec2<f32>(-offset.x, -offset.y)) +
+        textureSample(tex, samp, in.uv + vec2<f32>( offset.x, -offset.y)) +
+        textureSample(tex, samp, in.uv + vec2<f32>(-offset.x,  offset.y)) +
+        textureSample(tex, samp, in.uv + vec2<f32>( offset.x,  offset.y));
+    return vec4<f32>(sum.rgb * 0.25, 1.0);
+}
+"#);
+
+/// Composite: `hdr * exposure + bloom * intensity` -> AgX / ACES Filmic ->
+/// linear sRGB out (the `Rgba8UnormSrgb` target performs the display encode).
+/// `params0.z` selects the operator. The bypass branch (`mode <= 0.5`)
+/// treats the input as display-referred sRGB and decodes to linear so the
+/// target's encode restores the original values untouched.
+pub const HDR_COMPOSITE_WGSL: &str = hdr_module!(r#"
+struct CompositeUniforms {
+    params0: vec4<f32>,
+    params1: vec4<f32>,
+    params2: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: CompositeUniforms;
+@group(0) @binding(1) var hdr_tex: texture_2d<f32>;
+@group(0) @binding(2) var bloom_tex: texture_2d<f32>;
+@group(0) @binding(3) var samp: sampler;
+
+fn srgb_to_linear_channel(c: f32) -> f32 {
+    if (c <= 0.04045) {
+        return c / 12.92;
+    }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+fn aces_rrt_odt(v: vec3<f32>) -> vec3<f32> {
+    let a = v * (v + vec3<f32>(0.0245786)) - vec3<f32>(0.000090537);
+    let b = v * (vec3<f32>(0.983729) * v + vec3<f32>(0.4329510)) + vec3<f32>(0.238081);
+    return a / b;
+}
+
+fn aces_filmic(color: vec3<f32>) -> vec3<f32> {
+    const ACES_INPUT = mat3x3<f32>(
+        vec3<f32>(0.59719, 0.07600, 0.02840),
+        vec3<f32>(0.35458, 0.90834, 0.13383),
+        vec3<f32>(0.04823, 0.01566, 0.83777),
+    );
+    const ACES_OUTPUT = mat3x3<f32>(
+        vec3<f32>(1.60475, -0.10208, -0.00327),
+        vec3<f32>(-0.53108, 1.10813, -0.07276),
+        vec3<f32>(-0.07367, -0.00605, 1.07602),
+    );
+    // The 1/0.6 input scale is part of the ACES RRT+ODT fit convention.
+    var v = ACES_INPUT * (color / vec3<f32>(0.6));
+    v = aces_rrt_odt(v);
+    v = ACES_OUTPUT * v;
+    return clamp(v, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn agx_sigmoid(x: vec3<f32>) -> vec3<f32> {
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4
+        - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - vec3<f32>(0.00232);
+}
+
+fn agx_tonemap(color: vec3<f32>) -> vec3<f32> {
+    const SRGB_TO_REC2020 = mat3x3<f32>(
+        vec3<f32>(0.6274, 0.0691, 0.0164),
+        vec3<f32>(0.3293, 0.9195, 0.0880),
+        vec3<f32>(0.0433, 0.0113, 0.8956),
+    );
+    const AGX_INSET = mat3x3<f32>(
+        vec3<f32>(0.856627153315983, 0.137318972929847, 0.11189821299995),
+        vec3<f32>(0.0951212405381588, 0.761241990602591, 0.0767994186031903),
+        vec3<f32>(0.0482516061458583, 0.101439036467562, 0.811302368396859),
+    );
+    const AGX_OUTSET = mat3x3<f32>(
+        vec3<f32>(1.1271005818144368, -0.1413297634984383, -0.14132976349843826),
+        vec3<f32>(-0.11060664309660323, 1.157823702216272, -0.11060664309660294),
+        vec3<f32>(-0.016493938717834573, -0.016493938717834257, 1.2519364065950405),
+    );
+    const REC2020_TO_SRGB = mat3x3<f32>(
+        vec3<f32>(1.6605, -0.1246, -0.0182),
+        vec3<f32>(-0.5876, 1.1329, -0.1006),
+        vec3<f32>(-0.0728, -0.0083, 1.1187),
+    );
+    const AGX_MIN_EV: f32 = -12.47393;
+    const AGX_MAX_EV: f32 = 4.026069;
+
+    var v = SRGB_TO_REC2020 * max(color, vec3<f32>(0.0));
+    v = AGX_INSET * v;
+    v = log2(max(v, vec3<f32>(1e-10)));
+    v = clamp((v - vec3<f32>(AGX_MIN_EV)) / (AGX_MAX_EV - AGX_MIN_EV), vec3<f32>(0.0), vec3<f32>(1.0));
+    v = agx_sigmoid(v);
+    v = AGX_OUTSET * v;
+    v = REC2020_TO_SRGB * max(v, vec3<f32>(0.0));
+    return clamp(v, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let hdr = textureSample(hdr_tex, samp, in.uv);
+    if (u.params0.z <= 0.5) {
+        // VanillaBypass: input is display-referred sRGB; decode so the
+        // target's linear->sRGB encode restores the original bytes.
+        let c = hdr.rgb;
+        return vec4<f32>(
+            vec3<f32>(
+                srgb_to_linear_channel(c.r),
+                srgb_to_linear_channel(c.g),
+                srgb_to_linear_channel(c.b),
+            ),
+            hdr.a,
+        );
+    }
+    var color = max(hdr.rgb * u.params0.x, vec3<f32>(0.0));
+    color += textureSample(bloom_tex, samp, in.uv).rgb * u.params0.y;
+    if (u.params0.z < 1.5) {
+        color = agx_tonemap(color);
+    } else {
+        color = aces_filmic(color);
+    }
+    return vec4<f32>(clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)), hdr.a);
+}
+"#);
+
+/// Log-luminance histogram compute pass. One thread per 8x8 tile of the HDR
+/// input; each pixel's Rec.709 log2 luminance lands in one of
+/// [`TONEMAP_HISTOGRAM_BINS`] atomic counters.
+pub const HISTOGRAM_WGSL: &str = r#"
+struct HistogramUniforms {
+    tex_size: vec4<f32>,
+    range: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: HistogramUniforms;
+@group(0) @binding(1) var src: texture_2d<f32>;
+@group(0) @binding(2) var<storage, read_write> bins: array<atomic<u32>>;
+
+@compute @workgroup_size(8, 8, 1)
+fn histogram_main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= u32(u.tex_size.x) || id.y >= u32(u.tex_size.y)) {
+        return;
+    }
+    let c = textureLoad(src, vec2<i32>(id.xy), 0).rgb;
+    let lum = max(dot(c, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-6);
+    let log_lum = log2(lum);
+    let t = clamp(
+        (log_lum - u.range.x) / (u.range.y - u.range.x),
+        0.0,
+        1.0,
+    );
+    let bin = u32(t * (u.range.z - 1.0) + 0.5);
+    atomicAdd(&bins[bin], 1u);
+}
+"#;
+
+// ---------------------------------------------------------------------------
+// Uniform block layouts (must mirror the WGSL structs field-for-field)
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct KawaseUniforms {
+    src_size: [f32; 4],
+    dst_size: [f32; 4],
+    params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct CompositeUniforms {
+    params0: [f32; 4],
+    params1: [f32; 4],
+    params2: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct HistogramUniforms {
+    tex_size: [f32; 4],
+    range: [f32; 4],
+}
+
+// Uniform buffer slots: histogram, downsample 0..5, upsample 0..5, composite.
+const HISTOGRAM_ZERO_BYTES: [u8; TONEMAP_HISTOGRAM_BINS * 4] = [0; TONEMAP_HISTOGRAM_BINS * 4];
+const HIST_UNIFORM: usize = 0;
+const DOWN_UNIFORM_BASE: usize = 1;
+const UP_UNIFORM_BASE: usize = 1 + TONEMAP_BLOOM_MIP_COUNT;
+const COMPOSITE_UNIFORM: usize = 1 + 2 * TONEMAP_BLOOM_MIP_COUNT;
+const UNIFORM_COUNT: usize = COMPOSITE_UNIFORM + 1;
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// Fail-closed HDR post-pipeline error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HdrTonemapError {
+    /// A texture dimension was zero.
+    InvalidSize,
+    /// The histogram readback could not be produced.
+    HistogramReadback(String),
+}
+
+impl std::fmt::Display for HdrTonemapError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidSize => write!(f, "hdr tonemap requires nonzero texture dimensions"),
+            Self::HistogramReadback(reason) => {
+                write!(f, "hdr histogram readback failed: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for HdrTonemapError {}
+
+// ---------------------------------------------------------------------------
+// Bloom pyramid targets
+// ---------------------------------------------------------------------------
+
+fn mip_size(dim: u32, level: u32) -> u32 {
+    (dim >> level).max(1)
+}
+
+/// Pyramid textures + views + prebuilt bind groups for the internal bloom
+/// passes. Rebuilt only when the working size changes.
+struct BloomTargets {
+    width: u32,
+    height: u32,
+    /// Views of the downsampled mips: index k has size `out/(2^(k+1))`,
+    /// k in 0..5. The views keep their textures alive.
+    mip_views: Vec<wgpu::TextureView>,
+    /// View of the full-resolution reconstructed bloom buffer consumed by
+    /// the composite.
+    bloom_out_view: wgpu::TextureView,
+    /// Bind groups for downsample passes 1..5 (pass 0 binds the caller's
+    /// input per frame) — stable across frames, rebuilt on resize.
+    down_tail_bind_groups: Vec<wgpu::BindGroup>,
+    /// Bind groups for all five upsample passes — stable across frames.
+    up_bind_groups: Vec<wgpu::BindGroup>,
+}
+
+/// Bind groups created per frame because they reference caller-owned views.
+struct FrameBindings {
+    histogram: wgpu::BindGroup,
+    down0: wgpu::BindGroup,
+    composite: wgpu::BindGroup,
+}
+
+/// The MeguNatural HDR post pipeline. Owns the histogram compute pass, the
+/// Dual Kawase bloom pyramid, the tonemap composite, and the temporal
+/// eye-adaptation state (`adapted_ev`).
+pub struct HdrPostPipeline {
+    config: HdrTonemapConfig,
+    adapted_ev: f32,
+    sampler: wgpu::Sampler,
+    kawase_layout: wgpu::BindGroupLayout,
+    composite_layout: wgpu::BindGroupLayout,
+    histogram_layout: wgpu::BindGroupLayout,
+    down_pipeline: wgpu::RenderPipeline,
+    up_pipeline: wgpu::RenderPipeline,
+    composite_pipeline: wgpu::RenderPipeline,
+    histogram_pipeline: wgpu::ComputePipeline,
+    uniforms: Vec<wgpu::Buffer>,
+    hist_storage: wgpu::Buffer,
+    hist_readback: wgpu::Buffer,
+    targets: Option<BloomTargets>,
+}
+
+impl HdrPostPipeline {
+    /// Build the pipeline for [`HDR_INPUT_FORMAT`] -> [`HDR_OUTPUT_FORMAT`].
+    /// Pyramid textures are allocated lazily on the first [`Self::apply`].
+    pub fn new(device: &wgpu::Device, config: HdrTonemapConfig) -> Self {
+        let config = config.normalized();
+
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("hdr-tonemap-sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+
+        let uniform_entry = |binding: u32, stage: wgpu::ShaderStages| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: stage,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let texture_entry = |binding: u32, filterable: bool, stage: wgpu::ShaderStages| {
+            wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: stage,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }
+        };
+        let sampler_entry = |binding: u32, stage: wgpu::ShaderStages| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: stage,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        };
+
+        // Kawase (down + up share the same binding shape).
+        let kawase_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("hdr-kawase-bind-group-layout"),
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
+                texture_entry(1, true, wgpu::ShaderStages::FRAGMENT),
+                sampler_entry(2, wgpu::ShaderStages::FRAGMENT),
+            ],
+        });
+        let kawase_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("hdr-kawase-pipeline-layout"),
+                bind_group_layouts: &[Some(&kawase_layout)],
+                immediate_size: 0,
+            });
+        let make_render_pipeline = |label: &str, source: &'static str, layout: &wgpu::PipelineLayout, format: wgpu::TextureFormat| {
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(source)),
+            });
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let down_pipeline =
+            make_render_pipeline("hdr-kawase-downsample", KAWASE_DOWNSAMPLE_WGSL, &kawase_pipeline_layout, HDR_INPUT_FORMAT);
+        let up_pipeline =
+            make_render_pipeline("hdr-kawase-upsample", KAWASE_UPSAMPLE_WGSL, &kawase_pipeline_layout, HDR_INPUT_FORMAT);
+
+        // Composite layout: uniform + two textures + sampler.
+        let composite_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("hdr-composite-bind-group-layout"),
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
+                texture_entry(1, true, wgpu::ShaderStages::FRAGMENT),
+                texture_entry(2, true, wgpu::ShaderStages::FRAGMENT),
+                sampler_entry(3, wgpu::ShaderStages::FRAGMENT),
+            ],
+        });
+        let composite_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("hdr-composite-pipeline-layout"),
+                bind_group_layouts: &[Some(&composite_layout)],
+                immediate_size: 0,
+            });
+        let composite_pipeline = make_render_pipeline(
+            "hdr-composite",
+            HDR_COMPOSITE_WGSL,
+            &composite_pipeline_layout,
+            HDR_OUTPUT_FORMAT,
+        );
+
+        // Histogram compute: uniform + non-filterable texture + storage bins.
+        let histogram_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("hdr-histogram-bind-group-layout"),
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::COMPUTE),
+                texture_entry(1, false, wgpu::ShaderStages::COMPUTE),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let histogram_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("hdr-histogram-pipeline-layout"),
+                bind_group_layouts: &[Some(&histogram_layout)],
+                immediate_size: 0,
+            });
+        let histogram_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("hdr-histogram"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(HISTOGRAM_WGSL)),
+        });
+        let histogram_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("hdr-histogram"),
+                layout: Some(&histogram_pipeline_layout),
+                module: &histogram_module,
+                entry_point: Some("histogram_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            });
+
+        // 64-byte uniform buffers cover the largest block (48 bytes).
+        let uniforms = (0..UNIFORM_COUNT)
+            .map(|_| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("hdr-tonemap-uniform"),
+                    size: 64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            })
+            .collect();
+        let hist_bytes = (TONEMAP_HISTOGRAM_BINS * 4) as u64;
+        let hist_storage = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("hdr-histogram-bins"),
+            size: hist_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let hist_readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("hdr-histogram-readback"),
+            size: hist_bytes,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        Self {
+            config,
+            adapted_ev: 0.0,
+            sampler,
+            kawase_layout,
+            composite_layout,
+            histogram_layout,
+            down_pipeline,
+            up_pipeline,
+            composite_pipeline,
+            histogram_pipeline,
+            uniforms,
+            hist_storage,
+            hist_readback,
+            targets: None,
+        }
+    }
+
+    /// Replace the runtime config (normalized before storing).
+    pub fn set_config(&mut self, config: HdrTonemapConfig) {
+        self.config = config.normalized();
+    }
+
+    /// The stored (normalized) config.
+    pub fn config(&self) -> &HdrTonemapConfig {
+        &self.config
+    }
+
+    /// Current adapted exposure in EV (for diagnostics/tests).
+    pub fn adapted_ev(&self) -> f32 {
+        self.adapted_ev
+    }
+
+    /// Reset eye adaptation to 0 EV (e.g. on world/session change).
+    pub fn reset_adaptation(&mut self) {
+        self.adapted_ev = 0.0;
+    }
+
+    /// Run histogram -> bloom -> composite over `input`, writing `output`.
+    /// `input` must be [`HDR_INPUT_FORMAT`], `output` [`HDR_OUTPUT_FORMAT`].
+    /// `dt_secs` drives eye adaptation; pass 0 on the first frame.
+    pub fn apply(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        input: &wgpu::TextureView,
+        input_size: (u32, u32),
+        output: &wgpu::TextureView,
+        output_size: (u32, u32),
+        dt_secs: f32,
+    ) -> Result<(), HdrTonemapError> {
+        if input_size.0 == 0
+            || input_size.1 == 0
+            || output_size.0 == 0
+            || output_size.1 == 0
+        {
+            return Err(HdrTonemapError::InvalidSize);
+        }
+        self.ensure_targets(device, output_size.0, output_size.1);
+        let frame = self.build_frame_bindings(device, input);
+
+        if self.config.hdr_path_active() {
+            // 1. Histogram + eye adaptation (own submit: CPU needs the bins).
+            self.write_histogram_uniform(input_size, queue);
+            let bins = self.read_histogram(device, queue, &frame.histogram, input_size)?;
+            if let Some(target_ev) = compute_target_exposure_from_histogram(&bins) {
+                self.adapted_ev =
+                    step_adapted_exposure(self.adapted_ev, target_ev, dt_secs, &self.config);
+            }
+        }
+
+        let exposure = if self.config.hdr_path_active() {
+            exposure_multiplier(self.adapted_ev, &self.config)
+        } else {
+            1.0
+        };
+        let mode_index = if self.config.hdr_path_active() {
+            self.config.mode.wgsl_index()
+        } else {
+            TonemapMode::VanillaBypass.wgsl_index()
+        };
+
+        self.write_uniforms(input_size, output_size, exposure, mode_index, queue);
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("hdr-tonemap-encoder"),
+        });
+        if self.config.hdr_path_active() {
+            self.encode_bloom(&mut encoder, &frame.down0);
+        }
+        self.encode_composite(&mut encoder, output, &frame.composite);
+        queue.submit([encoder.finish()]);
+        Ok(())
+    }
+
+    fn ensure_targets(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+        if let Some(targets) = &self.targets {
+            if targets.width == width && targets.height == height {
+                return;
+            }
+        }
+        let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT;
+        let make_tex = |label: &str, w: u32, h: u32| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: HDR_INPUT_FORMAT,
+                usage,
+                view_formats: &[],
+            })
+        };
+        let mut mip_views = Vec::with_capacity(TONEMAP_BLOOM_MIP_COUNT);
+        for level in 1..=TONEMAP_BLOOM_MIP_COUNT as u32 {
+            let tex = make_tex(
+                "hdr-bloom-mip",
+                mip_size(width, level),
+                mip_size(height, level),
+            );
+            mip_views.push(tex.create_view(&wgpu::TextureViewDescriptor::default()));
+        }
+        let bloom_out = make_tex("hdr-bloom-out", width, height);
+        let bloom_out_view = bloom_out.create_view(&wgpu::TextureViewDescriptor::default());
+
+        // Internal-pass bind groups reference only mip views + uniform
+        // buffers, so they are built once per resize (uniform *contents* are
+        // rewritten per frame via `write_uniforms`).
+        let mut down_tail_bind_groups = Vec::with_capacity(TONEMAP_BLOOM_MIP_COUNT - 1);
+        for i in 1..TONEMAP_BLOOM_MIP_COUNT {
+            down_tail_bind_groups.push(self.kawase_bind_group(
+                device,
+                DOWN_UNIFORM_BASE + i,
+                &mip_views[i - 1],
+            ));
+        }
+        let mut up_bind_groups = Vec::with_capacity(TONEMAP_BLOOM_MIP_COUNT);
+        for i in 0..TONEMAP_BLOOM_MIP_COUNT {
+            up_bind_groups.push(self.kawase_bind_group(
+                device,
+                UP_UNIFORM_BASE + i,
+                &mip_views[TONEMAP_BLOOM_MIP_COUNT - 1 - i],
+            ));
+        }
+
+        self.targets = Some(BloomTargets {
+            width,
+            height,
+            mip_views,
+            bloom_out_view,
+            down_tail_bind_groups,
+            up_bind_groups,
+        });
+    }
+
+    fn kawase_bind_group(
+        &self,
+        device: &wgpu::Device,
+        uniform_index: usize,
+        src_view: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("hdr-kawase-bind-group"),
+            layout: &self.kawase_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniforms[uniform_index].as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(src_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        })
+    }
+
+    /// Write the histogram uniform; must land before the histogram submit.
+    fn write_histogram_uniform(&self, input_size: (u32, u32), queue: &wgpu::Queue) {
+        let hist = HistogramUniforms {
+            tex_size: [
+                input_size.0 as f32,
+                input_size.1 as f32,
+                0.0,
+                0.0,
+            ],
+            range: [
+                LOG_LUMINANCE_MIN,
+                LOG_LUMINANCE_MAX,
+                TONEMAP_HISTOGRAM_BINS as f32,
+                0.0,
+            ],
+        };
+        queue.write_buffer(
+            &self.uniforms[HIST_UNIFORM],
+            0,
+            bytemuck::bytes_of(&hist),
+        );
+    }
+
+    /// Write the bloom + composite uniforms for this frame. Contents depend
+    /// only on sizes/config, so they are rewritten each apply (cheap 64B
+    /// writes). Must land before the main encoder submit.
+    fn write_uniforms(
+        &self,
+        input_size: (u32, u32),
+        output_size: (u32, u32),
+        exposure: f32,
+        mode_index: f32,
+        queue: &wgpu::Queue,
+    ) {
+        for i in 0..TONEMAP_BLOOM_MIP_COUNT {
+            // Downsample pass i: src is input (i==0) or mip i-1; dst is mip i.
+            let (src_w, src_h) = if i == 0 {
+                input_size
+            } else {
+                (
+                    mip_size(output_size.0, i as u32),
+                    mip_size(output_size.1, i as u32),
+                )
+            };
+            let (dst_w, dst_h) = (
+                mip_size(output_size.0, (i + 1) as u32),
+                mip_size(output_size.1, (i + 1) as u32),
+            );
+            let down = KawaseUniforms {
+                src_size: [src_w as f32, src_h as f32, 0.0, 0.0],
+                dst_size: [dst_w as f32, dst_h as f32, 0.0, 0.0],
+                params: [
+                    if i == 0 { 1.0 } else { 0.0 }, // Karis average on pass 0
+                    1.0,                            // offset in source texels
+                    if i == 0 {
+                        self.config.bloom_threshold
+                    } else {
+                        0.0
+                    },
+                    BLOOM_KNEE,
+                ],
+            };
+            queue.write_buffer(
+                &self.uniforms[DOWN_UNIFORM_BASE + i],
+                0,
+                bytemuck::bytes_of(&down),
+            );
+
+            // Up pass i reads mips[4-i] and writes mips[3-i] (last -> bloom_out).
+            let up_src_level = (TONEMAP_BLOOM_MIP_COUNT - i) as u32; // 5,4,3,2,1
+            let (us_w, us_h) = (
+                mip_size(output_size.0, up_src_level),
+                mip_size(output_size.1, up_src_level),
+            );
+            let (ud_w, ud_h) = if i + 1 == TONEMAP_BLOOM_MIP_COUNT {
+                output_size
+            } else {
+                (
+                    mip_size(output_size.0, up_src_level - 1),
+                    mip_size(output_size.1, up_src_level - 1),
+                )
+            };
+            let up = KawaseUniforms {
+                src_size: [us_w as f32, us_h as f32, 0.0, 0.0],
+                dst_size: [ud_w as f32, ud_h as f32, 0.0, 0.0],
+                params: [0.0, 1.0, 0.0, 0.0],
+            };
+            queue.write_buffer(
+                &self.uniforms[UP_UNIFORM_BASE + i],
+                0,
+                bytemuck::bytes_of(&up),
+            );
+        }
+
+        let composite = CompositeUniforms {
+            params0: [exposure, self.config.bloom_intensity, mode_index, 0.0],
+            params1: [0.0; 4],
+            params2: [0.0; 4],
+        };
+        queue.write_buffer(
+            &self.uniforms[COMPOSITE_UNIFORM],
+            0,
+            bytemuck::bytes_of(&composite),
+        );
+    }
+
+    /// Build the per-frame bind groups that reference caller-owned views.
+    /// Internal bloom passes reuse the resize-stable groups in `targets`.
+    fn build_frame_bindings(
+        &self,
+        device: &wgpu::Device,
+        input: &wgpu::TextureView,
+    ) -> FrameBindings {
+        let targets = self.targets.as_ref().expect("targets ensured");
+
+        let histogram = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("hdr-histogram-bind-group"),
+            layout: &self.histogram_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniforms[HIST_UNIFORM].as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(input),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.hist_storage.as_entire_binding(),
+                },
+            ],
+        });
+
+        let down0 = self.kawase_bind_group(device, DOWN_UNIFORM_BASE, input);
+
+        let composite = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("hdr-composite-bind-group"),
+            layout: &self.composite_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniforms[COMPOSITE_UNIFORM].as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(input),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&targets.bloom_out_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        });
+
+        FrameBindings {
+            histogram,
+            down0,
+            composite,
+        }
+    }
+
+    fn encode_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        pipeline: &wgpu::RenderPipeline,
+        dst_view: &wgpu::TextureView,
+        bind_group: &wgpu::BindGroup,
+    ) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("hdr-tonemap-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: dst_view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, bind_group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    fn encode_bloom(&self, encoder: &mut wgpu::CommandEncoder, down0: &wgpu::BindGroup) {
+        let targets = self.targets.as_ref().expect("targets ensured");
+        // Downsample: pass 0 binds the caller's input; passes 1..5 reuse the
+        // resize-stable groups (pass i writes mip i).
+        self.encode_pass(
+            encoder,
+            &self.down_pipeline,
+            &targets.mip_views[0],
+            down0,
+        );
+        for i in 1..TONEMAP_BLOOM_MIP_COUNT {
+            self.encode_pass(
+                encoder,
+                &self.down_pipeline,
+                &targets.mip_views[i],
+                &targets.down_tail_bind_groups[i - 1],
+            );
+        }
+        // Upsample: pass i reads mips[4-i]; dst is mips[3-i] for i<4 else bloom_out.
+        for i in 0..TONEMAP_BLOOM_MIP_COUNT {
+            let dst: &wgpu::TextureView = if i + 1 == TONEMAP_BLOOM_MIP_COUNT {
+                &targets.bloom_out_view
+            } else {
+                &targets.mip_views[TONEMAP_BLOOM_MIP_COUNT - 2 - i]
+            };
+            self.encode_pass(
+                encoder,
+                &self.up_pipeline,
+                dst,
+                &targets.up_bind_groups[i],
+            );
+        }
+    }
+
+    fn encode_composite(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        output: &wgpu::TextureView,
+        composite_bind: &wgpu::BindGroup,
+    ) {
+        self.encode_pass(encoder, &self.composite_pipeline, output, composite_bind);
+    }
+
+    /// Histogram pass in its own submit; returns the 256 bin counts.
+    /// Called before the main encoder because the CPU needs the bins to
+    /// advance eye adaptation for this frame's composite uniforms.
+    fn read_histogram(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        histogram_bind: &wgpu::BindGroup,
+        input_size: (u32, u32),
+    ) -> Result<[u32; TONEMAP_HISTOGRAM_BINS], HdrTonemapError> {
+        // Zero the bin counters, dispatch, copy to the readback buffer.
+        queue.write_buffer(&self.hist_storage, 0, &HISTOGRAM_ZERO_BYTES);
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("hdr-histogram-encoder"),
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("hdr-histogram-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.histogram_pipeline);
+            pass.set_bind_group(0, histogram_bind, &[]);
+            pass.dispatch_workgroups(
+                input_size.0.div_ceil(8),
+                input_size.1.div_ceil(8),
+                1,
+            );
+        }
+        encoder.copy_buffer_to_buffer(
+            &self.hist_storage,
+            0,
+            &self.hist_readback,
+            0,
+            (TONEMAP_HISTOGRAM_BINS * 4) as u64,
+        );
+        queue.submit([encoder.finish()]);
+
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| HdrTonemapError::HistogramReadback(e.to_string()))?;
+        let slice = self.hist_readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| HdrTonemapError::HistogramReadback(e.to_string()))?;
+        rx.recv()
+            .map_err(|e| HdrTonemapError::HistogramReadback(e.to_string()))?
+            .map_err(|e| HdrTonemapError::HistogramReadback(e.to_string()))?;
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|e| HdrTonemapError::HistogramReadback(e.to_string()))?;
+        let mut bins = [0u32; TONEMAP_HISTOGRAM_BINS];
+        for (i, chunk) in mapped.chunks_exact(4).enumerate() {
+            bins[i] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        drop(mapped);
+        self.hist_readback.unmap();
+        Ok(bins)
+    }
+}

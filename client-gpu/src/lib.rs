@@ -24,6 +24,7 @@ pub mod entity_appearance;
 pub mod entity_overlay_pass;
 pub mod gpu_hiz;
 pub mod gpu_texture;
+pub mod hdr_tonemap;
 pub mod held_item_model;
 pub mod item_visuals_3d;
 pub mod lightmap;
