@@ -2764,12 +2764,20 @@ fn place_command(ctx: &CmdCtx, args: &[&str]) -> String {
             format!("Generated jigsaw at {x}, {y}, {z}")
         }
         "template" => {
-            let placement = match place_template_args(tail) {
+            // Brigadier's optional Vec3 only matches when the next three tokens all
+            // parse as coordinates; anything else belongs to the options tail.
+            let has_pos = tail.len() >= 3 && tail[..3].iter().all(|t| template_coord_token(t));
+            let (pos_args, option_args): (&[&str], &[&str]) = if has_pos {
+                (&tail[..3], &tail[3..])
+            } else {
+                (&[][..], tail)
+            };
+            let placement = match place_template_args(option_args) {
                 Ok(placement) => placement,
                 Err(None) => return USAGE.into(),
                 Err(Some(error)) => return error,
             };
-            let Some(pos) = pos_of(&tail[..tail.len().min(3)]) else {
+            let Some(pos) = pos_of(pos_args) else {
                 return USAGE.into();
             };
             if let Err(e) = check_modification_bounds(dim, pos) {
@@ -2799,18 +2807,21 @@ fn place_command(ctx: &CmdCtx, args: &[&str]) -> String {
     }
 }
 
-/// The `[pos] [rotation] [mirror] [integrity] [seed]` tail of
-/// `/place template`: at most three coordinates, then the four optional
-/// `StructurePlaceSettings` arguments in Vanilla's order. `Err(None)` is a
-/// shape error (the caller prints usage), `Err(Some(_))` an argument error.
+/// Whether `tok` parses as one Vec3 coordinate: a bare double or `~`/`~<double>`.
+fn template_coord_token(tok: &str) -> bool {
+    match tok.strip_prefix('~') {
+        Some(rest) => rest.is_empty() || rest.parse::<f64>().is_ok(),
+        None => tok.parse::<f64>().is_ok(),
+    }
+}
+
+/// The `[rotation] [mirror] [integrity] [seed]` tail of
+/// `/place template` — the position, when present, is already split off by the
+/// caller. `Err(None)` is a shape error (the caller prints usage),
+/// `Err(Some(_))` an argument error.
 fn place_template_args(tail: &[&str]) -> Result<TemplatePlacement, Option<String>> {
     let mut placement = TemplatePlacement::DEFAULT;
-    let mut rest = tail;
-    if rest.len() >= 3 {
-        let (_, after) = rest.split_at(3);
-        rest = after;
-    }
-    let mut args = rest.iter();
+    let mut args = tail.iter();
     if let Some(rotation) = args.next() {
         placement.rotation = match *rotation {
             "none" => crate::structure_transform::Rotation::None,

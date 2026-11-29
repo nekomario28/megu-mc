@@ -25769,6 +25769,9 @@ mod sky_tower_parity_tests {
             "true",
         );
         let water = reg.with_prop(reg.state_of("minecraft:water", None), "level", "0");
+        // `live_dispense_dim` reads the dispenser's facing from the world block,
+        // so the block itself must be placed, not just its inventory.
+        set_block_dim(DimId::Overworld, 10, 70, 0, dispenser);
         let key = ContainerKey::Block((DimId::Overworld, 10, 70, 0));
         let water_bucket = name_to_item("water_bucket").expect("water bucket item");
         let empty_bucket = name_to_item("bucket").expect("empty bucket item");
@@ -26628,7 +26631,9 @@ mod mineshaft_runtime_tests {
         {
             let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
             inv.insert(36, (name_to_item("stone").unwrap(), 1, Vec::new()));
-            inv.insert(37, (name_to_item("dirt").unwrap(), 1, Vec::new()));
+            // Two placements share the dirt stack (into stone, then into air);
+            // a successful place consumes one, so the stack needs two.
+            inv.insert(37, (name_to_item("dirt").unwrap(), 2, Vec::new()));
         }
         *me.pos.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 71.0, 0.5, 0.0, 0.0, true);
         // Infinite blocks: a one-item stack placed twice.
@@ -27070,6 +27075,9 @@ mod mineshaft_runtime_tests {
         write_varint(&mut click1, 0);
         click1.extend_from_slice(&slot_wire(&(0, 0, Vec::new())));
         send_packet(&mut sock_a, 0x0e, click1).unwrap();
+        // A click echoes twice: the changed slot, then the carried stack. Drain
+        // both so the next read sees click2's slot echo, not click1's cursor echo.
+        let _ = wait_packet(&mut sock_a, 0x15);
         let _ = wait_packet(&mut sock_a, 0x15);
 
         let mut click2 = vec![1u8];
@@ -28404,8 +28412,10 @@ mod mineshaft_runtime_tests {
             }
             assert!(spawner::tick(&mut tag, (0, 64, 0), &mut dummy, &mut rng).is_ok());
         }
+        // Vanilla keeps any well-formed ResourceLocation (even an unregistered
+        // modded name); only a malformed id fails the spawner closed.
         let mut unsupported =
-            generated_content::spawner_nbt_for((0, 64, 0), "minecraft:unknown_mob");
+            generated_content::spawner_nbt_for((0, 64, 0), "bad id");
         if let crate::nbt::Tag::Compound(ref mut map) = unsupported {
             map.insert(
                 crate::nbt::NbtString::text("Delay"),
@@ -31068,9 +31078,24 @@ mod p0_vanilla_parity_tests {
         (item, count, Vec::new())
     }
 
+    /// These tests assert tile-drop spills; pin `doTileDrops` so a gamerule
+    /// leaked by another test cannot suppress them, and restore on exit.
+    struct TileDropsGuard(u8);
+    impl TileDropsGuard {
+        fn take() -> Self {
+            Self(GR_DO_TILE_DROPS.swap(1, Ordering::Relaxed))
+        }
+    }
+    impl Drop for TileDropsGuard {
+        fn drop(&mut self) {
+            GR_DO_TILE_DROPS.store(self.0, Ordering::Relaxed);
+        }
+    }
+
     #[test]
     fn nether_and_end_chest_break_retires_container_and_spills() {
         let _guard = crate::test_support::global_world_test_guard();
+        let _tile_drops = TileDropsGuard::take();
         if breg().is_none() {
             return;
         }
@@ -31106,6 +31131,7 @@ mod p0_vanilla_parity_tests {
     #[test]
     fn shulker_box_retire_drops_one_item_with_container_component() {
         let _guard = crate::test_support::global_world_test_guard();
+        let _tile_drops = TileDropsGuard::take();
         if breg().is_none() {
             return;
         }

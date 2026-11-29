@@ -5284,7 +5284,7 @@ fn sand_count(x: i32, z: i32, lo: i32, hi: i32) -> usize {
 fn drop_count(item: i64) -> usize {
     drops()
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .iter()
         .filter(|d| d.item == item)
         .map(|d| d.cnt as usize)

@@ -2458,6 +2458,10 @@ fn execute_pipeline_runs_in_selected_dimension_and_evaluates_world_conditions() 
         "executed 1 command(s)"
     );
     assert_eq!(crate::block_at(12, 83, 12), 1);
+    // `if biome` reads the live generator; an isolated child runs this test alone,
+    // so install the Overworld generator instead of relying on suite ordering.
+    let _gen_guard = crate::worldgen::lock_gen_for_tests();
+    assert!(crate::worldgen::init(0, crate::name_to_state), "worldgen");
     crate::forceloaded().lock().unwrap_or_else(|e| e.into_inner()).insert((2, 2));
     assert_eq!(
         execute_console("/execute positioned 32.5 90 32.5 if loaded ~ ~ ~ if biome ~ ~ ~ plains run setblock ~ ~ ~ stone"),
