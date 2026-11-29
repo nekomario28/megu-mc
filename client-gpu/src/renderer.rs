@@ -1868,6 +1868,7 @@ fn append_baked_face(
     geometry: &mut ShapedTerrainGeometry,
     face: &BakedTerrainFace,
     atlas_index: impl Fn(&str) -> Option<u32>,
+    uv_shrink: f32,
 ) {
     let translucent = face.layer == Layer::Translucent;
     let normal = face.quad.normal;
@@ -1891,17 +1892,34 @@ fn append_baked_face(
         geometry.opaque_vertices.len()
     }) as u32;
     let light = (face.light.block(), face.light.sky());
-    for corner in 0..4 {
-        let uv = [
+    let mut uvs = [[0.0f32; 2]; 4];
+    for (corner, uv) in uvs.iter_mut().enumerate() {
+        *uv = [
             face.quad.uv[corner][0] / 16.0,
             face.quad.uv[corner][1] / 16.0,
         ];
+    }
+    if uv_shrink > 0.0 {
+        // Vanilla `FaceBakery.bakeQuad` lerps every corner toward the face's
+        // UV-rectangle centre by `TextureAtlasSprite.uvShrinkRatio()`
+        // (`4 / atlasSide`) at bake time. The four corners are a permutation
+        // of the rectangle's corners, so their mean *is* that centre.
+        let centre = [
+            uvs.iter().map(|uv| uv[0]).sum::<f32>() / 4.0,
+            uvs.iter().map(|uv| uv[1]).sum::<f32>() / 4.0,
+        ];
+        for uv in &mut uvs {
+            uv[0] = centre[0] + (uv[0] - centre[0]) * (1.0 - uv_shrink);
+            uv[1] = centre[1] + (uv[1] - centre[1]) * (1.0 - uv_shrink);
+        }
+    }
+    for corner in 0..4 {
         geometry.push_vertex(
             translucent,
             face.quad.positions[corner],
             normal,
             albedo,
-            uv,
+            uvs[corner],
             sprite,
             light,
         );
@@ -1912,6 +1930,66 @@ fn append_baked_face(
 // The GPU face table uses the high bit to suppress biome tint.
 const UNTINTED_FACE: u32 = 1 << 31;
 const NO_FACE_SPRITE: u32 = !UNTINTED_FACE;
+
+/// Vanilla `FaceBakery.bakeQuad`'s UV inset for a full-sprite face of `atlas_side`
+/// texels: every corner is lerped toward the face centre by
+/// `TextureAtlasSprite.uvShrinkRatio()` = `4 / atlasSide`. Audit TM-3.
+#[cfg(test)]
+#[test]
+fn baked_face_uvs_shrink_toward_the_face_centre_like_vanilla() {
+    let face = BakedTerrainFace {
+        quad: megu_client_mesh::BakedModelQuad {
+            positions: [
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 0.0, 1.0],
+                [0.0, 0.0, 1.0],
+            ],
+            normal: [0.0, 1.0, 0.0],
+            texture: "minecraft:block/stone".to_string(),
+            uv: [[0.0, 0.0], [16.0, 0.0], [16.0, 16.0], [0.0, 16.0]],
+            cullface: None,
+            tintindex: -1,
+            shade: true,
+        },
+        state_id: 1,
+        layer: Layer::Opaque,
+        light: megu_client_mesh::Light::new(15, 15),
+        biome_tint: None,
+        ambient_occlusion: true,
+    };
+    let uvs_for = |uv_shrink: f32| {
+        let mut geometry = ShapedTerrainGeometry::default();
+        append_baked_face(&mut geometry, &face, |_| Some(0), uv_shrink);
+        geometry
+            .opaque_vertices
+            .iter()
+            .map(|v| v.uv)
+            .collect::<Vec<_>>()
+    };
+
+    // No atlas → no inset (the untextured fallback path).
+    for uv in uvs_for(0.0) {
+        assert!(uv == [0.0, 0.0] || uv == [1.0, 0.0] || uv == [1.0, 1.0] || uv == [0.0, 1.0]);
+    }
+
+    // A 2048-texel atlas shrinks 4/2048 toward the centre, i.e. half of that
+    // per side: far below one 16-texel sprite texel, exactly as in vanilla.
+    let shrink = 4.0 / 2048.0;
+    let edge = shrink / 2.0;
+    let uvs = uvs_for(shrink);
+    let expected = [
+        [edge, edge],
+        [1.0 - edge, edge],
+        [1.0 - edge, 1.0 - edge],
+        [edge, 1.0 - edge],
+    ];
+    for (uv, want) in uvs.iter().zip(expected.iter()) {
+        assert!((uv[0] - want[0]).abs() < 1e-6, "{uv:?} vs {want:?}");
+        assert!((uv[1] - want[1]).abs() < 1e-6, "{uv:?} vs {want:?}");
+    }
+    assert!(edge > 0.0 && edge < 1.0 / 16.0);
+}
 
 fn face_tint_mask(grass: bool, direction: Direction) -> u32 {
     if grass && direction != Direction::Up {
@@ -5221,6 +5299,9 @@ struct AtlasGpu {
     /// The `.mcmeta` clock value last written into `rects`, so steady
     /// frames cost one compare and no buffer writes.
     anim_tick: Option<u64>,
+    /// Vanilla `TextureAtlasSprite.uvShrinkRatio()`: `4 / max(atlasW, atlasH)`.
+    /// Zero when no atlas is uploaded, which disables the bake-time UV inset.
+    uv_shrink: f32,
 }
 
 /// One atlas sprite with a `.mcmeta` playback table — the unit
@@ -7800,6 +7881,7 @@ impl GpuRenderer {
             tiles,
             animated: Vec::new(),
             anim_tick: None,
+            uv_shrink: 4.0 / atlas.width.max(atlas.height) as f32,
         };
         let bind_group = gpu_atlas.bind_group(device, &self.composite);
         self.composite.atlas = gpu_atlas;
@@ -9870,6 +9952,7 @@ impl GpuRenderer {
             tiles: Vec::new(),
             animated: Vec::new(),
             anim_tick: None,
+            uv_shrink: 0.0,
         };
         let lightmap_texture = create_linear_data_texture(
             device,
@@ -10597,6 +10680,7 @@ impl GpuRenderer {
         let mut geometry = ShapedTerrainGeometry::default();
         let sprite_indices = &self.composite.atlas.sprite_indices;
         let state_sprites = &self.composite.atlas.state_sprite_indices;
+        let uv_shrink = self.composite.atlas.uv_shrink;
         if use_external {
             if let Some(faces) = self.external_baked_sections.get(&coord).cloned() {
                 for face in faces.iter() {
@@ -10604,6 +10688,7 @@ impl GpuRenderer {
                         &mut geometry,
                         face,
                         |texture| sprite_index_of(sprite_indices, texture),
+                        uv_shrink,
                     );
                 }
             }
@@ -10614,6 +10699,7 @@ impl GpuRenderer {
                         &mut geometry,
                         face,
                         |texture| sprite_index_of(sprite_indices, texture),
+                        uv_shrink,
                     );
                 }
             }

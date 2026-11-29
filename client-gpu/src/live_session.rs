@@ -11530,9 +11530,9 @@ impl LiveSession {
             .get(&crate::vanilla_world_assets::VanillaColormap::Foliage)
             .map(|texture| texture.rgba.clone());
         if let Ok(map) = megu_client::world::BiomeColormap::from_rgba(grass, foliage) {
-            let mut resolver = megu_client::world::BiomeTintResolver::default();
-            resolver.set_colormap(map);
-            self.world.blocks.set_biome_tint_resolver(resolver);
+            // Keep the climates and `effects` overrides already loaded from the
+            // biome registry; only the JAR colormaps arrive here.
+            self.world.blocks.set_biome_colormap(map);
         }
     }
 

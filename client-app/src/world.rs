@@ -234,23 +234,60 @@ impl BiomeColormap {
         })
     }
 
+    /// Vanilla `GrassColor.get`/`FoliageColor.get` against this colormap.
+    /// `None` means the kind has no decoded colormap at all, which is the
+    /// only state vanilla never has.
     fn sample(&self, kind: BiomeTintKind, temperature: f32, downfall: f32) -> Option<u32> {
         let pixels = match kind {
             BiomeTintKind::Grass => self.grass_rgba.as_ref()?,
             BiomeTintKind::Foliage => self.foliage_rgba.as_ref()?,
             BiomeTintKind::Water => return None,
         };
-        let temperature = temperature.clamp(0.0, 1.0);
-        let downfall = downfall.clamp(0.0, 1.0) * temperature;
-        let x = ((1.0 - temperature) * 255.0) as usize;
-        let y = ((1.0 - downfall) * 255.0) as usize;
-        let offset = (y * 256 + x) * 4;
+        let (x, y) = colormap_cell(temperature, downfall);
+        let index = (y << 8) | x;
+        let mut at = usize::try_from(index).ok()?;
+        if at >= COLORMAP_CELLS {
+            // Vanilla `k >= pixels.length` fallback. Unreachable from the
+            // biome path because `colormap_cell` clamps the way
+            // `Biome.getGrassColor`/`getFoliageColor` clamp, but kept so a
+            // non-climate caller cannot read past the map.
+            return Some(colormap_overflow(kind));
+        }
+        at *= 4;
         Some(
-            (u32::from(pixels[offset]) << 16)
-                | (u32::from(pixels[offset + 1]) << 8)
-                | u32::from(pixels[offset + 2]),
+            (u32::from(pixels[at]) << 16)
+                | (u32::from(pixels[at + 1]) << 8)
+                | u32::from(pixels[at + 2]),
         )
     }
+}
+
+/// Colormap side in cells: `textures/colormap/grass.png` is 256×256.
+const COLORMAP_CELLS: usize = 256 * 256;
+
+/// Vanilla else-branch colour when the colormap index leaves the map:
+/// `GrassColor` returns the raw `-65281` magenta sentinel, `FoliageColor`
+/// its default (`dcq.c()`, `#48b518`).
+fn colormap_overflow(kind: BiomeTintKind) -> u32 {
+    match kind {
+        BiomeTintKind::Grass => 0x00ff_00ff,
+        BiomeTintKind::Foliage => 0x0048_b518,
+        BiomeTintKind::Water => 0x003f_76e4,
+    }
+}
+
+/// Vanilla colormap cell for a biome climate: `Mth.clamp` in `f32` (as
+/// `Biome.getGrassColor`/`getFoliageColor` do), then `GrassColor.get`'s `int`
+/// math in `f64` — plain truncation toward zero, no rounding. Widening *after*
+/// the clamp is what makes plains land on cell 50 and taiga on 203; keeping
+/// the multiply in `f32` rounds both off by one cell.
+fn colormap_cell(temperature: f32, downfall: f32) -> (i32, i32) {
+    let temperature = f64::from(temperature.clamp(0.0, 1.0));
+    let downfall = f64::from(downfall.clamp(0.0, 1.0)) * temperature;
+    (
+        ((1.0 - temperature) * 255.0) as i32,
+        ((1.0 - downfall) * 255.0) as i32,
+    )
 }
 
 /// Vanilla `grass_color_modifier` modes that affect colormap-derived grass
@@ -445,6 +482,13 @@ fn climate_fallback_tint(kind: BiomeTintKind, temperature: f32, downfall: f32) -
     (rgb[0] << 16) | (rgb[1] << 8) | rgb[2]
 }
 
+/// Vanilla `options.biomeBlendRadius()` default (`2`). The ring carries one
+/// quart cell of context per side, which covers radii `0..=4`; vanilla's
+/// option allows up to 7, so larger settings clamp here rather than sample
+/// past the ring (a second quart ring would be needed).
+pub const MAX_BIOME_BLEND_RADIUS: i32 = 4;
+pub const DEFAULT_BIOME_BLEND_RADIUS: i32 = 2;
+
 /// Resolves optional asset colormaps using the biome's vanilla temperature
 /// and downfall values. The canonical 1.21.1 climate table is installed by
 /// default; registry updates can replace or extend it at runtime. Unknown
@@ -457,6 +501,7 @@ pub struct BiomeTintResolver {
     grass_modifiers: BTreeMap<u32, BiomeGrassColorModifier>,
     foliage_colors: BTreeMap<u32, u32>,
     water_colors: BTreeMap<u32, u32>,
+    blend_radius: i32,
 }
 
 impl Default for BiomeTintResolver {
@@ -468,6 +513,7 @@ impl Default for BiomeTintResolver {
             grass_modifiers: BTreeMap::new(),
             foliage_colors: BTreeMap::new(),
             water_colors: BTreeMap::new(),
+            blend_radius: DEFAULT_BIOME_BLEND_RADIUS,
         };
         resolver.update_biome_climates_from_registry(&VANILLA_BIOME_CLIMATES_1_21_1);
         resolver
@@ -531,6 +577,10 @@ impl BiomeTintResolver {
         self.water_colors.insert(biome_id, color & 0x00ff_ffff);
     }
 
+    /// Vanilla `BiomeColors` resolver result for one biome: the water colour
+    /// is a flat `effects.water_color` lookup, grass and foliage are the
+    /// `effects.*_color` override or the temperature/downfall colormap cell,
+    /// and grass then runs through `effects.grass_color_modifier`.
     pub fn resolve(&self, biome_id: u32, kind: BiomeTintKind, fallback: u32) -> u32 {
         if kind == BiomeTintKind::Water {
             return self
@@ -539,26 +589,23 @@ impl BiomeTintResolver {
                 .copied()
                 .unwrap_or(fallback);
         }
-        let explicit = match kind {
-            BiomeTintKind::Grass => self.grass_colors.get(&biome_id),
-            BiomeTintKind::Foliage => self.foliage_colors.get(&biome_id),
-            BiomeTintKind::Water => None,
+        let base = match self.color_override(biome_id, kind) {
+            Some(color) => color,
+            None => self
+                .climate
+                .get(&biome_id)
+                .map_or(fallback, |&(temperature, downfall)| {
+                    self.colormap
+                        .sample(kind, temperature, downfall)
+                        .unwrap_or_else(|| climate_fallback_tint(kind, temperature, downfall))
+                }),
         };
-        if let Some(&color) = explicit {
-            return color;
-        }
-        let base = self
-            .climate
-            .get(&biome_id)
-            .map(|&(temperature, downfall)| {
-                self.colormap
-                    .sample(kind, temperature, downfall)
-                    .unwrap_or_else(|| climate_fallback_tint(kind, temperature, downfall))
-            })
-            .unwrap_or(fallback);
         if kind != BiomeTintKind::Grass {
             return base;
         }
+        // Vanilla applies the modifier to the resolved colour, so an
+        // `effects.grass_color` override is modified exactly like a colormap
+        // colour.
         match self.grass_modifiers.get(&biome_id) {
             Some(BiomeGrassColorModifier::DarkForest) => {
                 ((base & 0x00fe_fefe).wrapping_add(0x0028_340a) >> 1) & 0x00ff_ffff
@@ -567,11 +614,184 @@ impl BiomeTintResolver {
             None => base,
         }
     }
+
+    fn color_override(&self, biome_id: u32, kind: BiomeTintKind) -> Option<u32> {
+        match kind {
+            BiomeTintKind::Grass => self.grass_colors.get(&biome_id),
+            BiomeTintKind::Foliage => self.foliage_colors.get(&biome_id),
+            BiomeTintKind::Water => self.water_colors.get(&biome_id),
+        }
+        .copied()
+    }
+
+    /// Vanilla `options.biomeBlendRadius()` in blocks; the mesher averages
+    /// `(2r+1)²` XZ samples per tinted face. 2 is the vanilla default.
+    pub fn blend_radius(&self) -> i32 {
+        self.blend_radius
+    }
+
+    pub fn set_blend_radius(&mut self, radius: i32) {
+        self.blend_radius = radius.clamp(0, MAX_BIOME_BLEND_RADIUS);
+    }
+}
+
+/// Quart cells per ring side: the section's own 4 plus one cell of context on
+/// each side.
+const RING_SIDE: usize = 6;
+const RING_CELLS: usize = RING_SIDE * RING_SIDE;
+const RING_QUART_Y: usize = 4;
+
+/// Vanilla `ClientLevel.calculateBlockTint` neighbourhood for one section: the
+/// section's own 4×4 quart cells plus one quart cell of XZ context on every
+/// side, with each cell's biome colour already resolved.
+///
+/// Vanilla averages `(2r+1)²` *block positions* per tinted face and every
+/// position reads the biome of its own quart cell, so this ring is the whole
+/// neighbourhood a 16³ section can sample. The mesher then only averages — the
+/// same integer per-channel division vanilla does.
+#[derive(Clone, Debug)]
+pub struct BiomeTintRing {
+    radius: i32,
+    cells: Box<[[[u32; 3]; RING_CELLS]; RING_QUART_Y]>,
+}
+
+impl BiomeTintRing {
+    /// A ring whose every cell resolves through `biome_id`, for a section with
+    /// no neighbour context and for unit tests.
+    pub fn uniform(resolver: &BiomeTintResolver, biome_id: u32) -> Self {
+        Self::build(resolver, |_, _, _| Some(biome_id))
+    }
+
+    /// Ring built from one section's own quart cells, with out-of-section
+    /// border clamped to the nearest cell — the same fail-closed fill the
+    /// world uses for unloaded neighbours.
+    pub fn from_section(resolver: &BiomeTintResolver, section: &StoredSection) -> Self {
+        Self::build(resolver, |quart_y, qx, qz| {
+            let lx = usize::try_from(qx.clamp(0, 3)).ok()?;
+            let lz = usize::try_from(qz.clamp(0, 3)).ok()?;
+            section.biomes.get(quart_y * 16 + lz * 4 + lx).copied()
+        })
+    }
+
+    fn build(
+        resolver: &BiomeTintResolver,
+        biome_of: impl Fn(usize, i32, i32) -> Option<u32>,
+    ) -> Self {
+        let mut ring = Self::new(resolver.blend_radius());
+        let mut resolved: Vec<(u32, [u32; 3])> = Vec::new();
+        for quart_y in 0..RING_QUART_Y {
+            for qz in -1..RING_SIDE as i32 - 1 {
+                for qx in -1..RING_SIDE as i32 - 1 {
+                    let Some(biome) = biome_of(quart_y, qx, qz) else {
+                        continue;
+                    };
+                    let color = match resolved.iter().find(|(id, _)| *id == biome) {
+                        Some(&(_, color)) => color,
+                        None => {
+                            let color = Self::resolve_cell(resolver, biome);
+                            resolved.push((biome, color));
+                            color
+                        }
+                    };
+                    ring.set(quart_y, qx, qz, color);
+                }
+            }
+        }
+        ring
+    }
+
+    fn new(radius: i32) -> Self {
+        Self {
+            radius: radius.clamp(0, MAX_BIOME_BLEND_RADIUS),
+            cells: Box::new(
+                [[[
+                    biome_tint_default(BiomeTintKind::Grass),
+                    biome_tint_default(BiomeTintKind::Foliage),
+                    biome_tint_default(BiomeTintKind::Water),
+                ]; RING_CELLS]; RING_QUART_Y],
+            ),
+        }
+    }
+
+    fn resolve_cell(resolver: &BiomeTintResolver, biome_id: u32) -> [u32; 3] {
+        [
+            BiomeTintKind::Grass,
+            BiomeTintKind::Foliage,
+            BiomeTintKind::Water,
+        ]
+        .map(|kind| resolver.resolve(biome_id, kind, biome_tint_default(kind)))
+    }
+
+    /// Ring slot for a quart-cell offset in `-1..=4` on one XZ axis.
+    fn slot(quart: i32) -> usize {
+        usize::try_from(quart + 1).unwrap_or(0)
+    }
+
+    pub(crate) fn set(&mut self, quart_y: usize, qx: i32, qz: i32, color: [u32; 3]) {
+        self.cells[quart_y][Self::slot(qz) * RING_SIDE + Self::slot(qx)] = color;
+    }
+
+    /// True when every cell resolves to the same colour, i.e. the tint does
+    /// not vary with position and the uniform mesh collapse stays exact.
+    pub fn is_uniform(&self) -> bool {
+        self.cells
+            .iter()
+            .flatten()
+            .all(|cell| *cell == self.cells[0][0])
+    }
+
+    /// Vanilla `ClientLevel.calculateBlockTint` for one block cell: sum the
+    /// `(2r+1)²` XZ samples per channel, then integer-divide by the count.
+    pub fn blend(&self, kind: BiomeTintKind, lx: usize, ly: usize, lz: usize) -> u32 {
+        let row = &self.cells[(ly >> 2).min(RING_QUART_Y - 1)];
+        let channel = match kind {
+            BiomeTintKind::Grass => 0,
+            BiomeTintKind::Foliage => 1,
+            BiomeTintKind::Water => 2,
+        };
+        let (mut red, mut green, mut blue) = (0u32, 0u32, 0u32);
+        for dz in -self.radius..=self.radius {
+            for dx in -self.radius..=self.radius {
+                // `(lx + dx) >> 2` is the vanilla `QuartPos.fromBlock` of the
+                // sample relative to this section: -1 or 4 reach into the ring,
+                // 0..=3 are the section itself.
+                let qx = ((lx as i32 + dx) >> 2) + 1;
+                let qz = ((lz as i32 + dz) >> 2) + 1;
+                let color = row[(qz * RING_SIDE as i32 + qx) as usize][channel];
+                red += (color >> 16) & 0xff;
+                green += (color >> 8) & 0xff;
+                blue += color & 0xff;
+            }
+        }
+        let count = ((2 * self.radius + 1) * (2 * self.radius + 1)) as u32;
+        (((red / count) & 0xff) << 16) | (((green / count) & 0xff) << 8) | ((blue / count) & 0xff)
+    }
+}
+
+/// Vanilla per-kind colour when a biome id carries no climate and no override;
+/// matches the registry-constant fallbacks the block table already uses, so an
+/// unknown biome id keeps its pre-biome look.
+const fn biome_tint_default(kind: BiomeTintKind) -> u32 {
+    match kind {
+        BiomeTintKind::Grass => 0x0079_c05a,
+        BiomeTintKind::Foliage => 0x0059_ae30,
+        BiomeTintKind::Water => 0x003f_76e4,
+    }
 }
 
 impl BlockTable {
     pub fn set_biome_tint_resolver(&mut self, resolver: BiomeTintResolver) {
         self.biome_tints = resolver;
+    }
+
+    /// Install the asset colormaps without dropping biome climates or
+    /// `effects` overrides already loaded from the registry.
+    pub fn set_biome_colormap(&mut self, colormap: BiomeColormap) {
+        self.biome_tints.set_colormap(colormap);
+    }
+
+    pub fn biome_tint_resolver(&self) -> &BiomeTintResolver {
+        &self.biome_tints
     }
 }
 
@@ -827,18 +1047,30 @@ impl BlockTable {
             .unwrap_or_else(|| Block::opaque_cube(state_id))
     }
 
-    fn mesh_block_for_biome(&self, state_id: u32, biome_id: u32) -> Block {
+    /// Biome tint kind for one state, `None` when the block keeps its
+    /// registry-constant colour (birch/spruce leaves, lily pad, and every
+    /// state that does not carry `TINTED`). The builtin fallback table has no
+    /// registry names, so an unnamed tinted state resolves as grass — its
+    /// `TINTED` flag comes from the same family table.
+    pub fn biome_tint_kind(&self, state_id: u32) -> Option<BiomeTintKind> {
+        let name = self
+            .state_name(state_id)
+            .map(|name| block_state_base_name(name).trim_start_matches("minecraft:"));
+        match name {
+            None => Some(BiomeTintKind::Grass),
+            Some(name) if !block_tint(name).1 => None,
+            Some(name) if foliage_tint_kind(name) => Some(BiomeTintKind::Foliage),
+            Some(_) => Some(BiomeTintKind::Grass),
+        }
+    }
+
+    /// Mesh block with the tint resolved for one biome id (vanilla's
+    /// `biomeBlendRadius == 0` path). The mesher uses
+    /// [`mesh_block_with_tint`](Self::mesh_block_with_tint) instead.
+    pub fn mesh_block_for_biome(&self, state_id: u32, biome_id: u32) -> Block {
         let mut block = self.mesh_block(state_id);
         if block.flags & TINTED != 0 {
-            let name = self
-                .state_name(state_id)
-                .map(|name| block_state_base_name(name).trim_start_matches("minecraft:"));
-            if name.is_none_or(|name| block_tint(name).1) {
-                let kind = if name.is_some_and(foliage_tint_kind) {
-                    BiomeTintKind::Foliage
-                } else {
-                    BiomeTintKind::Grass
-                };
+            if let Some(kind) = self.biome_tint_kind(state_id) {
                 block.tint = self.biome_tints.resolve(biome_id, kind, block.tint);
             }
         }
@@ -846,6 +1078,29 @@ impl BlockTable {
             block.fluid_tint =
                 self.biome_tints
                     .resolve(biome_id, BiomeTintKind::Water, block.fluid_tint);
+        }
+        block
+    }
+
+    /// Mesh block with the tint resolved at this cell through `ring`: vanilla
+    /// `ModelBlockRenderer` resolves the tint per face position, so two cells
+    /// of the same state on a biome border carry different colours.
+    pub fn mesh_block_with_tint(
+        &self,
+        state_id: u32,
+        ring: &BiomeTintRing,
+        x: usize,
+        y: usize,
+        z: usize,
+    ) -> Block {
+        let mut block = self.mesh_block(state_id);
+        if block.flags & TINTED != 0 {
+            if let Some(kind) = self.biome_tint_kind(state_id) {
+                block.tint = ring.blend(kind, x, y, z);
+            }
+        }
+        if block.flags & FLUID_TINTED != 0 {
+            block.fluid_tint = ring.blend(BiomeTintKind::Water, x, y, z);
         }
         block
     }
@@ -1766,7 +2021,12 @@ impl StoredSection {
         })
     }
 
-    fn to_mesh_section(&self, blocks: &BlockTable, dynamic: &BTreeMap<usize, u32>) -> Section {
+    fn to_mesh_section(
+        &self,
+        blocks: &BlockTable,
+        dynamic: &BTreeMap<usize, u32>,
+        tint: &BiomeTintRing,
+    ) -> Section {
         let mut unpacked = [0u32; SECTION_CELLS];
         self.palette.unpack_into(&mut unpacked);
         for (&index, &state) in dynamic {
@@ -1777,7 +2037,7 @@ impl StoredSection {
             let x = index % 16;
             let z = (index / 16) % 16;
             let y = index / 256;
-            *dst = blocks.mesh_block_for_biome(sid, self.biome_at(x, y, z));
+            *dst = blocks.mesh_block_with_tint(sid, tint, x, y, z);
         }
         Section {
             blocks: mesh_blocks,
@@ -1786,36 +2046,34 @@ impl StoredSection {
         }
     }
 
-    fn biome_at(&self, x: usize, y: usize, z: usize) -> u32 {
-        self.biomes[(y / 4) * 16 + (z / 4) * 4 + x / 4]
-    }
-
     /// The meshing snapshot in [`CompressedSection`] form. A single-state
     /// palette skips the dense block array entirely, so uniform stone,
     /// deepslate, water and air sections enter `MeshCache` with zero
     /// block-storage heap bytes while staying bit-identical to
     /// [`to_mesh_section`](Self::to_mesh_section) plus the
     /// `CompressedSection::from` collapse.
+    ///
+    /// The collapse needs a position-independent tint, so it also requires a
+    /// [`BiomeTintRing`] whose every cell resolves to the same colour — a
+    /// section on a biome border keeps its dense per-cell tints instead.
     fn to_compressed_mesh_section(
         &self,
         blocks: &BlockTable,
         dynamic: &BTreeMap<usize, u32>,
+        tint: &BiomeTintRing,
     ) -> CompressedSection {
-        let uniform_biome = self.biomes[1..]
-            .iter()
-            .all(|&biome| biome == self.biomes[0]);
-        if dynamic.is_empty() {
-            if let Some(state) = self.palette.uniform_state().filter(|_| uniform_biome) {
+        if dynamic.is_empty() && tint.is_uniform() {
+            if let Some(state) = self.palette.uniform_state() {
                 return CompressedSection {
                     blocks: SectionBlocks::Uniform(
-                        blocks.mesh_block_for_biome(state, self.biomes[0]),
+                        blocks.mesh_block_with_tint(state, tint, 0, 0, 0),
                     ),
                     block_light: self.block_light,
                     sky_light: self.sky_light,
                 };
             }
         }
-        CompressedSection::from(self.to_mesh_section(blocks, dynamic))
+        CompressedSection::from(self.to_mesh_section(blocks, dynamic, tint))
     }
 }
 
@@ -3134,8 +3392,11 @@ impl WorldState {
             let Some(section) = column.sections.get((coord.1 - min_sy) as usize) else {
                 continue;
             };
-            let mesh_sec =
-                section.to_compressed_mesh_section(&self.blocks, self.dynamic_overlay(coord));
+            let mesh_sec = section.to_compressed_mesh_section(
+                &self.blocks,
+                self.dynamic_overlay(coord),
+                &self.biome_tint_ring(coord),
+            );
             self.set_section_visibility(coord, face_visibility_of(&mesh_sec.blocks), true);
             self.mesh_cache.insert_compressed(coord, mesh_sec);
         }
@@ -3176,8 +3437,11 @@ impl WorldState {
                 continue;
             };
             if section.has_non_air {
-                let mesh_sec =
-                    section.to_compressed_mesh_section(&self.blocks, self.dynamic_overlay(coord));
+                let mesh_sec = section.to_compressed_mesh_section(
+                    &self.blocks,
+                    self.dynamic_overlay(coord),
+                    &self.biome_tint_ring(coord),
+                );
                 self.mesh_cache.insert_compressed(coord, mesh_sec);
                 self.mesh_cache.mark_dirty(coord);
             }
@@ -3618,7 +3882,11 @@ impl WorldState {
             self.section_dynamic_states.remove(&coord);
             if !unchanged {
                 if stored.has_non_air {
-                    let mesh_sec = stored.to_compressed_mesh_section(&self.blocks, &dynamic);
+                    let mesh_sec = stored.to_compressed_mesh_section(
+                        &self.blocks,
+                        &dynamic,
+                        &self.biome_tint_ring_with(coord, Some(&stored)),
+                    );
                     self.set_section_visibility(coord, face_visibility_of(&mesh_sec.blocks), true);
                     self.mesh_cache.insert_compressed(coord, mesh_sec);
                 } else {
@@ -3643,6 +3911,12 @@ impl WorldState {
         self.refresh_chunk_block_entities(decoded.cx, decoded.cz, &decoded.block_entities);
         self.chunks_decoded += 1;
         self.load_light_chunk(decoded.cx, decoded.cz);
+        // A neighbour that meshed before this column arrived blended its
+        // border strip against a clamped copy of its own edge; rebuild it now
+        // that the real biomes are here.
+        for idx in 0..section_count {
+            self.remesh_stale_borders(SectionCoord(decoded.cx, min_sy + idx as i32, decoded.cz));
+        }
         Ok(())
     }
 
@@ -3838,8 +4112,11 @@ impl WorldState {
                 let coord = SectionCoord(cx, min_sy + sy as i32, cz);
                 let mesh_sec = match self.columns.get(&(cx, cz)) {
                     Some(col) => match col.sections.get(sy) {
-                        Some(sec) => sec
-                            .to_compressed_mesh_section(&self.blocks, self.dynamic_overlay(coord)),
+                        Some(sec) => sec.to_compressed_mesh_section(
+                            &self.blocks,
+                            self.dynamic_overlay(coord),
+                            &self.biome_tint_ring(coord),
+                        ),
                         None => continue,
                     },
                     None => continue,
@@ -3862,10 +4139,10 @@ impl WorldState {
         light: &DecodedLightData,
     ) -> Result<(), String> {
         self.light_updates += 1;
+        let min_sy = self.dimension.min_section_y();
         let Some(col) = self.columns.get_mut(&(cx, cz)) else {
             return Ok(());
         };
-        let min_sy = self.dimension.min_section_y();
         let mut sky_cursor = usize::from(bitset_get(&light.sky_mask, 0));
         let mut block_cursor = usize::from(bitset_get(&light.block_mask, 0));
         let mut touched: Vec<usize> = Vec::new();
@@ -3886,22 +4163,24 @@ impl WorldState {
                     changed = true;
                 }
             }
-            if !changed {
-                continue;
-            }
-            touched.push(idx);
-            let coord = SectionCoord(cx, min_sy + idx as i32, cz);
-            if sec.has_non_air {
-                let dynamic = self
-                    .section_dynamic_states
-                    .get(&coord)
-                    .unwrap_or(&EMPTY_DYNAMIC_STATES);
-                let mesh_sec = sec.to_compressed_mesh_section(&self.blocks, dynamic);
-                self.mesh_cache.insert_compressed(coord, mesh_sec);
+            if changed {
+                touched.push(idx);
             }
         }
         if touched.is_empty() {
             return Ok(());
+        }
+        // Remesh after the column borrow ends: the tint ring reads the
+        // neighbouring columns.
+        for idx in &touched {
+            let coord = SectionCoord(cx, min_sy + *idx as i32, cz);
+            let tint = self.biome_tint_ring(coord);
+            let Some(sec) = self.section_at(coord).filter(|sec| sec.has_non_air) else {
+                continue;
+            };
+            let dynamic = self.dynamic_overlay(coord);
+            let mesh_sec = sec.to_compressed_mesh_section(&self.blocks, dynamic, &tint);
+            self.mesh_cache.insert_compressed(coord, mesh_sec);
         }
         for idx in &touched {
             self.mark_section_and_neighbors_dirty(SectionCoord(cx, min_sy + *idx as i32, cz));
@@ -4045,6 +4324,9 @@ impl WorldState {
         if previous == clamped {
             return Ok(());
         }
+        // Resolved before the column borrow: the tint neighbourhood reads the
+        // neighbouring columns and the cell's own section.
+        let tint = self.biome_tint_ring(coord);
         let dynamic = self.section_dynamic_states.entry(coord).or_default();
         let col = self
             .columns
@@ -4066,9 +4348,7 @@ impl WorldState {
             self.block_entity_visual_nbt.remove(&pos);
         }
 
-        let mesh_block = self
-            .blocks
-            .mesh_block_for_biome(clamped, sec.biome_at(lx, ly, lz));
+        let mesh_block = self.blocks.mesh_block_with_tint(clamped, &tint, lx, ly, lz);
         let light = Light::new(
             read_nibble(&sec.block_light, cell_idx),
             read_nibble(&sec.sky_light, cell_idx),
@@ -4077,14 +4357,14 @@ impl WorldState {
         if !self.blocks.is_air(clamped) {
             if !sec.has_non_air {
                 sec.has_non_air = true;
-                let mesh_sec = sec.to_compressed_mesh_section(&self.blocks, dynamic);
+                let mesh_sec = sec.to_compressed_mesh_section(&self.blocks, dynamic, &tint);
                 self.set_section_visibility(coord, face_visibility_of(&mesh_sec.blocks), true);
                 self.mesh_cache.insert_compressed(coord, mesh_sec);
             } else if self
                 .mesh_cache
                 .set_cell(coord, [lx, ly, lz], mesh_block, light)
             {
-                let mesh_sec = sec.to_compressed_mesh_section(&self.blocks, dynamic);
+                let mesh_sec = sec.to_compressed_mesh_section(&self.blocks, dynamic, &tint);
                 self.set_section_visibility(coord, face_visibility_of(&mesh_sec.blocks), true);
             }
         } else if sec.has_non_air
@@ -4092,7 +4372,7 @@ impl WorldState {
                 .mesh_cache
                 .set_cell(coord, [lx, ly, lz], mesh_block, light)
         {
-            let mesh_sec = sec.to_compressed_mesh_section(&self.blocks, dynamic);
+            let mesh_sec = sec.to_compressed_mesh_section(&self.blocks, dynamic, &tint);
             self.set_section_visibility(coord, face_visibility_of(&mesh_sec.blocks), true);
         }
         self.queue_local_light_edit(x, y, z, clamped);
@@ -4189,6 +4469,63 @@ impl WorldState {
         self.section_dynamic_states
             .get(&coord)
             .unwrap_or(&EMPTY_DYNAMIC_STATES)
+    }
+
+    fn section_at(&self, coord: SectionCoord) -> Option<&StoredSection> {
+        let index = usize::try_from(coord.1 - self.dimension.min_section_y()).ok()?;
+        self.columns.get(&(coord.0, coord.2))?.sections.get(index)
+    }
+
+    /// Biome id of one quart cell relative to `coord`'s section, where `qx`
+    /// and `qz` may be `-1` or `4` to reach into the neighbouring column.
+    /// `local` overrides this section's own cells while a decoded section is
+    /// still outside `columns`.
+    fn biome_at_quart(
+        &self,
+        coord: SectionCoord,
+        qx: i32,
+        qz: i32,
+        qy: usize,
+        local: Option<&StoredSection>,
+    ) -> Option<u32> {
+        let cx = coord.0 + (qx >> 2);
+        let cz = coord.2 + (qz >> 2);
+        let lx = usize::try_from(qx.rem_euclid(4)).ok()?;
+        let lz = usize::try_from(qz.rem_euclid(4)).ok()?;
+        let section = if (cx, cz) == (coord.0, coord.2) {
+            local.or_else(|| self.section_at(coord))
+        } else {
+            self.section_at(SectionCoord(cx, coord.1, cz))
+        }?;
+        section.biomes.get(qy * 16 + lz * 4 + lx).copied()
+    }
+
+    /// Tint neighbourhood for one section: the section's own quart cells plus
+    /// one quart cell of XZ context from the neighbouring columns, each cell
+    /// resolved through the biome tint resolver.
+    ///
+    /// Neighbours that are not loaded fall back to this section's nearest
+    /// cell, so an unloaded border keeps the unblended local colour instead of
+    /// reading a wrong biome; the strip re-blends once the neighbour's mesh is
+    /// rebuilt.
+    fn biome_tint_ring(&self, coord: SectionCoord) -> BiomeTintRing {
+        self.biome_tint_ring_with(coord, None)
+    }
+
+    /// [`biome_tint_ring`](Self::biome_tint_ring) for a section that is not in
+    /// `columns` yet — a freshly decoded chunk meshes against its own biome
+    /// cells and the already-resident neighbours.
+    fn biome_tint_ring_with(
+        &self,
+        coord: SectionCoord,
+        local: Option<&StoredSection>,
+    ) -> BiomeTintRing {
+        BiomeTintRing::build(self.blocks.biome_tint_resolver(), |quart_y, qx, qz| {
+            self.biome_at_quart(coord, qx, qz, quart_y, local)
+                .or_else(|| {
+                    self.biome_at_quart(coord, qx.clamp(0, 3), qz.clamp(0, 3), quart_y, local)
+                })
+        })
     }
 
     fn remove_section_mesh(&mut self, coord: SectionCoord) {
@@ -4440,7 +4777,11 @@ impl WorldState {
                 .enumerate()
                 .map(|(index, section)| {
                     let coord = SectionCoord(cx, min_sy + index as i32, cz);
-                    section.to_mesh_section(&self.blocks, self.dynamic_overlay(coord))
+                    section.to_mesh_section(
+                        &self.blocks,
+                        self.dynamic_overlay(coord),
+                        &self.biome_tint_ring(coord),
+                    )
                 })
                 .collect(),
         )
@@ -5598,17 +5939,22 @@ impl WorldState {
     /// the matching `StoredSection::biomes` in place. A malformed or
     /// truncated payload stops at the last good section — the packet is
     /// a cosmetic color hint, never worth a desync.
+    ///
+    /// A patched section also re-meshes its XZ neighbours: the tint ring reads
+    /// one quart cell of context per side, so a border strip's blended colour
+    /// moves when the adjacent section's biomes do.
     fn apply_chunks_biomes(&mut self, chunks: &[ChunkBiomeData]) {
         // v767 negotiates a 64-entry vanilla biome registry; the direct
         // palette width follows the same ceil-log2 rule the chunk codec
         // uses (`decode_chunk_packet_profiled`).
         let direct_bits = (usize::BITS - 63usize.leading_zeros()) as u8;
+        let min_sy = self.dimension.min_section_y();
+        let mut repaint: Vec<SectionCoord> = Vec::new();
         for chunk in chunks {
             let Some(column) = self.columns.get_mut(&(chunk.cx, chunk.cz)) else {
                 continue;
             };
             let mut reader = WireReader::new(&chunk.data);
-            let min_sy = self.dimension.min_section_y();
             for (index, section) in column.sections.iter_mut().enumerate() {
                 if reader.remaining() == 0 {
                     break;
@@ -5622,18 +5968,97 @@ impl WorldState {
                 }
                 section.biomes.copy_from_slice(&biomes);
                 if section.has_non_air {
-                    let coord = SectionCoord(chunk.cx, min_sy + index as i32, chunk.cz);
-                    let dynamic = self
-                        .section_dynamic_states
-                        .get(&coord)
-                        .unwrap_or(&EMPTY_DYNAMIC_STATES);
-                    self.mesh_cache.insert_compressed(
-                        coord,
-                        section.to_compressed_mesh_section(&self.blocks, dynamic),
-                    );
+                    repaint.push(SectionCoord(chunk.cx, min_sy + index as i32, chunk.cz));
                 }
             }
         }
+        for coord in repaint {
+            self.remesh_neighbourhood(coord);
+        }
+    }
+
+    /// Re-mesh each XZ neighbour whose blended border strip was built while
+    /// this section was absent: it clamped to its own edge cells then, and the
+    /// real biomes only now exist. Compared per quart cell, so a neighbour
+    /// with matching biomes costs 64 integer compares and no rebuild.
+    ///
+    /// Diagonal neighbours also read this section's corner cells; a corner-only
+    /// difference is left to the next rebuild, where it can move at most 2/25
+    /// of one cell's blend weight. Unloading is the other direction and is not
+    /// handled: `unload_chunk` leaves the remaining neighbours' strips blended
+    /// against biomes that just left, which only shows at the far edge of the
+    /// render distance.
+    fn remesh_stale_borders(&mut self, coord: SectionCoord) {
+        fn x_edge(biomes: &[u32; 64], quart_x: usize) -> [u32; 16] {
+            let mut out = [0; 16];
+            for quart_y in 0..4 {
+                for quart_z in 0..4 {
+                    out[quart_y * 4 + quart_z] = biomes[quart_y * 16 + quart_z * 4 + quart_x];
+                }
+            }
+            out
+        }
+        fn z_edge(biomes: &[u32; 64], quart_z: usize) -> [u32; 16] {
+            let mut out = [0; 16];
+            for quart_y in 0..4 {
+                for quart_x in 0..4 {
+                    out[quart_y * 4 + quart_x] = biomes[quart_y * 16 + quart_z * 4 + quart_x];
+                }
+            }
+            out
+        }
+        let Some(biomes) = self.section_at(coord).map(|sec| sec.biomes) else {
+            return;
+        };
+        let stale = [(-1, 0), (1, 0), (0, -1), (0, 1)]
+            .into_iter()
+            .any(|(dx, dz)| {
+                let neighbour = SectionCoord(coord.0 + dx, coord.1, coord.2 + dz);
+                let Some(edge) = self.section_at(neighbour).map(|sec| sec.biomes) else {
+                    return false;
+                };
+                // The neighbour's ring cell on our side reaches one quart cell
+                // into this section, and clamped to its own facing edge while
+                // this section was missing.
+                match (dx, dz) {
+                    (1, _) => x_edge(&biomes, 3) != x_edge(&edge, 0),
+                    (-1, _) => x_edge(&biomes, 0) != x_edge(&edge, 3),
+                    (_, 1) => z_edge(&biomes, 3) != z_edge(&edge, 0),
+                    _ => z_edge(&biomes, 0) != z_edge(&edge, 3),
+                }
+            });
+        if stale {
+            self.remesh_neighbourhood(coord);
+        }
+    }
+
+    /// Re-mesh `coord` and its XZ neighbours, whose blended tint edge reads
+    /// this section.
+    fn remesh_neighbourhood(&mut self, coord: SectionCoord) {
+        for (dx, dz) in [
+            (0, 0),
+            (-1, 0),
+            (1, 0),
+            (0, -1),
+            (0, 1),
+            (-1, -1),
+            (-1, 1),
+            (1, -1),
+            (1, 1),
+        ] {
+            self.remesh_section(SectionCoord(coord.0 + dx, coord.1, coord.2 + dz));
+        }
+    }
+
+    /// Rebuild one resident section's mesh, keeping its cache entry.
+    fn remesh_section(&mut self, coord: SectionCoord) {
+        let Some(section) = self.section_at(coord).filter(|sec| sec.has_non_air) else {
+            return;
+        };
+        let tint = self.biome_tint_ring(coord);
+        let dynamic = self.dynamic_overlay(coord);
+        let mesh_sec = section.to_compressed_mesh_section(&self.blocks, dynamic, &tint);
+        self.mesh_cache.insert_compressed(coord, mesh_sec);
     }
 
     /// Relative-move family (`move_entity_pos`, `move_entity_pos_rot`,
@@ -6197,6 +6622,313 @@ mod tests {
         );
     }
 
+    /// `textures/colormap/*.png` cells the audit measured out of the 1.21.1
+    /// client jar (`gfx-terrain-mesh-jar-audit-20261129` TM-1): climate →
+    /// `(u, v)` cell → grass colour. Taiga is cell 203, not 204 — one row of
+    /// the map, which happens to be the same `#86b783`.
+    const AUDIT_COLORMAP_CELLS: [((f32, f32), (i32, i32)); 5] = [
+        ((0.5, 1.0), (127, 127)),
+        ((0.8, 0.4), (50, 173)),
+        ((0.95, 0.9), (12, 36)),
+        ((0.25, 0.8), (191, 203)),
+        ((-0.5, 0.5), (255, 255)),
+    ];
+
+    /// Grass/foliage `RGBA` colormaps with only the audit cells filled, so a
+    /// wrong index reads a black cell instead of the expected colour.
+    fn audit_colormaps() -> BiomeColormap {
+        let mut grass = vec![0; 256 * 256 * 4];
+        let mut foliage = vec![0; 256 * 256 * 4];
+        let cells: [((i32, i32), [u8; 3], [u8; 3]); 4] = [
+            ((127, 127), [0x7c, 0xbd, 0x6b], [0x5b, 0xab, 0x46]),
+            ((50, 173), [0x91, 0xbd, 0x59], [0x77, 0xab, 0x2f]),
+            ((12, 36), [0x59, 0xc9, 0x3c], [0x30, 0xbb, 0x0b]),
+            ((191, 203), [0x86, 0xb7, 0x83], [0x68, 0xa4, 0x64]),
+        ];
+        for ((u, v), grass_rgb, foliage_rgb) in cells {
+            let offset = ((v * 256 + u) * 4) as usize;
+            grass[offset..offset + 3].copy_from_slice(&grass_rgb);
+            grass[offset + 3] = 0xff;
+            foliage[offset..offset + 3].copy_from_slice(&foliage_rgb);
+            foliage[offset + 3] = 0xff;
+        }
+        BiomeColormap::from_rgba(Some(grass), Some(foliage)).unwrap()
+    }
+
+    #[test]
+    fn colormap_cells_match_vanilla_grass_and_foliage_index_math() {
+        for ((temperature, downfall), cell) in AUDIT_COLORMAP_CELLS {
+            assert_eq!(
+                colormap_cell(temperature, downfall),
+                cell,
+                "climate {temperature}/{downfall}"
+            );
+        }
+        // Vanilla `Biome.getGrassColor` clamps the climate to 0..=1 before the
+        // lookup, which is what keeps negative-temperature biomes (snowy
+        // family) on the cold corner instead of the overflow colour.
+        assert_eq!(colormap_cell(2.0, 0.0), (0, 255));
+        assert_eq!(colormap_cell(-0.7, 0.1), (255, 255));
+
+        let mut resolver = BiomeTintResolver::default();
+        resolver.set_colormap(audit_colormaps());
+        // 39 plains, 28 jungle, 54 taiga — canonical 1.21.1 ids.
+        for (biome, grass, foliage) in [
+            (39u32, 0x91bd59u32, 0x77ab2fu32),
+            (28, 0x59c93c, 0x30bb0b),
+            (54, 0x86b783, 0x68a464),
+        ] {
+            assert_eq!(
+                resolver.resolve(biome, BiomeTintKind::Grass, 0),
+                grass,
+                "grass biome {biome}"
+            );
+            assert_eq!(
+                resolver.resolve(biome, BiomeTintKind::Foliage, 0),
+                foliage,
+                "foliage biome {biome}"
+            );
+        }
+        // No canonical biome sits on vanilla's default climate, so install one.
+        assert!(resolver.set_biome_climate(200, 0.5, 1.0));
+        assert_eq!(resolver.resolve(200, BiomeTintKind::Grass, 0), 0x7cbd6b);
+        assert_eq!(resolver.resolve(200, BiomeTintKind::Foliage, 0), 0x5bab46);
+
+        // `dcu`/`dcq` overflow branches (magenta for grass, the foliage
+        // default `dcq.c()`), unreachable through the clamped biome path.
+        assert_eq!(colormap_overflow(BiomeTintKind::Grass), 0x00ff00ff);
+        assert_eq!(colormap_overflow(BiomeTintKind::Foliage), 0x0048b518);
+    }
+
+    #[test]
+    fn biome_override_runs_before_the_grass_modifier() {
+        let mut resolver = BiomeTintResolver::default();
+        resolver.set_colormap(audit_colormaps());
+        // Swamp ships `effects.grass_color_modifier = swamp` and no grass
+        // override; vanilla's swamp branch ignores the incoming colour and
+        // picks one of two fixed greens.
+        assert_eq!(resolver.resolve(53, BiomeTintKind::Grass, 0), 0x6a7039);
+        let override_color = 0x40_8040;
+        assert_eq!(
+            resolver.update_biome_climates_from_registry(&[BiomeClimateEntry {
+                biome_id: 201,
+                temperature: 0.8,
+                downfall: 0.4,
+                grass_color: Some(override_color),
+                foliage_color: None,
+                water_color: None,
+                grass_color_modifier: Some(BiomeGrassColorModifier::DarkForest),
+            }]),
+            1
+        );
+        // Vanilla applies the modifier to the override, so the override alone
+        // is not the answer.
+        let resolved = resolver.resolve(201, BiomeTintKind::Grass, 0);
+        assert_ne!(resolved, override_color);
+        assert_eq!(
+            resolved,
+            ((override_color & 0x00fe_fefe).wrapping_add(0x0028_340a) >> 1) & 0x00ff_ffff
+        );
+        // Foliage has no modifier in vanilla, so biome 201's foliage stays on
+        // the plains colormap cell.
+        assert_eq!(resolver.resolve(201, BiomeTintKind::Foliage, 0), 0x77ab2f);
+    }
+
+    #[test]
+    fn biome_tint_blend_averages_twenty_five_samples_per_channel() {
+        // Water carries a flat per-biome colour, so the blend is exact
+        // arithmetic on the two constants instead of a colormap round trip.
+        let mut blocks = BlockTable::builtin();
+        blocks.mesh_blocks[1] = Block {
+            flags: OPAQUE | FLUID_TINTED,
+            fluid_tint: 0,
+            ..Block::opaque_cube(1)
+        };
+        blocks.biome_tints.set_water_color(1, 0x102030);
+        blocks.biome_tints.set_water_color(2, 0x607080);
+        let states = [1; SECTION_CELLS];
+        let mut dynamic = BTreeMap::new();
+        let mut section = StoredSection::from_states(
+            &states,
+            [0; LIGHT_BYTES],
+            [0; LIGHT_BYTES],
+            &blocks,
+            blocks.state_count(),
+            &mut dynamic,
+        )
+        .unwrap();
+        // Biome 1 owns the first quart cell column (x < 4), biome 2 the rest.
+        for quart_y in 0..4 {
+            for quart_z in 0..4 {
+                for quart_x in 0..4 {
+                    section.biomes[quart_y * 16 + quart_z * 4 + quart_x] =
+                        if quart_x == 0 { 1 } else { 2 };
+                }
+            }
+        }
+        let ring = BiomeTintRing::from_section(&blocks.biome_tints, &section);
+        assert!(!ring.is_uniform());
+        // x=1 samples -1..=3, all inside the first quart cell (the -1 ring
+        // cell clamps back onto it), so the border is still purely biome 1.
+        assert_eq!(ring.blend(BiomeTintKind::Water, 1, 0, 0), 0x102030);
+        // x=2 samples 0..=4: four cells of biome 1, one of biome 2.
+        assert_eq!(ring.blend(BiomeTintKind::Water, 2, 0, 0), 0x203040);
+        // x=4 samples 2..=6: two cells of biome 1, three of biome 2, averaged
+        // per channel with vanilla's integer division by 25.
+        assert_eq!(ring.blend(BiomeTintKind::Water, 4, 0, 0), 0x405060);
+        assert_eq!(ring.blend(BiomeTintKind::Water, 4, 0, 4), 0x405060);
+
+        // `biomeBlendRadius = 0` is vanilla's "read this cell only" path.
+        blocks.biome_tints.set_blend_radius(0);
+        let point = BiomeTintRing::from_section(&blocks.biome_tints, &section);
+        assert_eq!(point.blend(BiomeTintKind::Water, 4, 0, 0), 0x607080);
+        assert_eq!(point.blend(BiomeTintKind::Water, 3, 0, 0), 0x102030);
+        assert!(BiomeTintRing::uniform(&blocks.biome_tints, 2).is_uniform());
+    }
+
+    #[test]
+    fn biome_blend_reads_the_neighbouring_column() {
+        let mut blocks = BlockTable::builtin();
+        blocks.mesh_blocks[1] = Block {
+            flags: OPAQUE | FLUID_TINTED,
+            fluid_tint: 0,
+            ..Block::opaque_cube(1)
+        };
+        blocks.biome_tints.set_water_color(1, 0x102030);
+        blocks.biome_tints.set_water_color(2, 0x607080);
+        let mut world = WorldState::new(DimensionMeta::default(), blocks);
+        let min_sy = world.dimension.min_section_y();
+        let states = [1; SECTION_CELLS];
+        let mut dynamic = BTreeMap::new();
+        let mut column = |cx: i32, cz: i32, biome: u32, world: &WorldState| {
+            let mut section = StoredSection::from_states(
+                &states,
+                [0; LIGHT_BYTES],
+                [0; LIGHT_BYTES],
+                &world.blocks,
+                world.state_count,
+                &mut dynamic,
+            )
+            .unwrap();
+            section.biomes.fill(biome);
+            ChunkColumn {
+                cx,
+                cz,
+                sections: vec![section],
+            }
+        };
+        // A 3x3 column patch so every ring cell has a loaded neighbour: the
+        // centre column is biome 1, all eight neighbours biome 2.
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                let biome = if (cx, cz) == (0, 0) { 1 } else { 2 };
+                world
+                    .columns
+                    .insert((cx, cz), column(cx, cz, biome, &world));
+            }
+        }
+        let coord = SectionCoord(0, min_sy, 0);
+        world.remesh_section(coord);
+        let tint = |world: &WorldState, x: usize, z: usize| {
+            world
+                .mesh_cache
+                .section(coord)
+                .unwrap()
+                .get(x, 7, z)
+                .block
+                .fluid_tint
+        };
+        // z=7 keeps the sampled rows inside this column, so an interior x
+        // reads its own quart cell only.
+        assert_eq!(tint(&world, 7, 7), 0x102030);
+        // x=15 samples x 13..=17: three samples in this column last quart
+        // cell, two in the east column first, averaged per channel; x=0
+        // mirrors that on the west side.
+        let border = (((3 * 0x10 + 2 * 0x60) / 5) << 16)
+            | (((3 * 0x20 + 2 * 0x70) / 5) << 8)
+            | ((3 * 0x30 + 2 * 0x80) / 5);
+        assert_eq!(tint(&world, 15, 7), border);
+        assert_eq!(tint(&world, 0, 7), border);
+        // The shifted-biome packet path repaints the neighbour's border strip.
+        world
+            .apply_play_event(&PlayEvent::ChunksBiomes {
+                chunks: vec![ChunkBiomeData {
+                    cx: 1,
+                    cz: 0,
+                    // `0` bits = singleton palette: every cell is biome 1.
+                    data: vec![0, 1, 0],
+                }],
+            })
+            .unwrap();
+        assert_eq!(tint(&world, 15, 7), 0x102030);
+    }
+
+    #[test]
+    fn a_column_loaded_later_reblends_its_neighbours_border() {
+        let mut blocks = BlockTable::builtin();
+        blocks.mesh_blocks[1] = Block {
+            flags: OPAQUE | FLUID_TINTED,
+            fluid_tint: 0,
+            ..Block::opaque_cube(1)
+        };
+        blocks.biome_tints.set_water_color(1, 0x102030);
+        blocks.biome_tints.set_water_color(2, 0x607080);
+        let mut world = WorldState::new(DimensionMeta::default(), blocks);
+        let min_sy = world.dimension.min_section_y();
+        let states = [1; SECTION_CELLS];
+        let mut dynamic = BTreeMap::new();
+        let mut column = |cx: i32, biome: u32, world: &WorldState| {
+            let mut section = StoredSection::from_states(
+                &states,
+                [0; LIGHT_BYTES],
+                [0; LIGHT_BYTES],
+                &world.blocks,
+                world.state_count,
+                &mut dynamic,
+            )
+            .unwrap();
+            section.biomes.fill(biome);
+            ChunkColumn {
+                cx,
+                cz: 0,
+                sections: vec![section],
+            }
+        };
+        world.columns.insert((0, 0), column(0, 1, &world));
+        let west = SectionCoord(0, min_sy, 0);
+        world.remesh_section(west);
+        let west_tint = |world: &WorldState| {
+            world
+                .mesh_cache
+                .section(west)
+                .unwrap()
+                .get(15, 7, 7)
+                .block
+                .fluid_tint
+        };
+        // The east column is not loaded, so the border clamps onto the west
+        // column's own edge cell and stays unblended.
+        assert_eq!(west_tint(&world), 0x102030);
+
+        let east = SectionCoord(1, min_sy, 0);
+        world.columns.insert((1, 0), column(1, 2, &world));
+        world.remesh_stale_borders(east);
+        assert_eq!(
+            west_tint(&world),
+            (((3 * 0x10 + 2 * 0x60) / 5) << 16)
+                | (((3 * 0x20 + 2 * 0x70) / 5) << 8)
+                | ((3 * 0x30 + 2 * 0x80) / 5)
+        );
+        // Idempotent: matching edges rebuild nothing, so the colour holds.
+        world.remesh_stale_borders(east);
+        assert_eq!(
+            west_tint(&world),
+            (((3 * 0x10 + 2 * 0x60) / 5) << 16)
+                | (((3 * 0x20 + 2 * 0x70) / 5) << 8)
+                | ((3 * 0x30 + 2 * 0x80) / 5)
+        );
+    }
+
     #[test]
     fn stored_section_applies_biome_tints_per_quart_cell() {
         let mut pixels = vec![0; 256 * 256 * 4];
@@ -6242,9 +6974,12 @@ mod tests {
         .unwrap();
         stored.biomes[0] = 1;
         stored.biomes[1] = 2;
-        let mesh = stored.to_mesh_section(&blocks, &dynamic);
+        let tint = BiomeTintRing::from_section(&blocks.biome_tints, &stored);
+        let mesh = stored.to_mesh_section(&blocks, &dynamic, &tint);
+        // x=0 sits inside its own quart cell; x=4 straddles the border and
+        // blends ten samples of the first cell with fifteen of the second.
         assert_eq!(mesh.blocks[0].tint, 0x112233);
-        assert_eq!(mesh.blocks[4].tint, 0xaabbcc);
+        assert_eq!(mesh.blocks[4].tint, 0x6c7d8e);
     }
 
     #[test]
@@ -6273,7 +7008,11 @@ mod tests {
         let coord = SectionCoord(0, world.dimension.min_section_y(), 0);
         world.mesh_cache.insert_compressed(
             coord,
-            section.to_compressed_mesh_section(&world.blocks, &dynamic),
+            section.to_compressed_mesh_section(
+                &world.blocks,
+                &dynamic,
+                &BiomeTintRing::from_section(&world.blocks.biome_tints, &section),
+            ),
         );
         world.columns.insert(
             (0, 0),
@@ -6335,7 +7074,11 @@ mod tests {
         let coord = SectionCoord(0, world.dimension.min_section_y(), 0);
         world.mesh_cache.insert_compressed(
             coord,
-            section.to_compressed_mesh_section(&world.blocks, &dynamic),
+            section.to_compressed_mesh_section(
+                &world.blocks,
+                &dynamic,
+                &BiomeTintRing::from_section(&world.blocks.biome_tints, &section),
+            ),
         );
         world.columns.insert(
             (0, 0),
@@ -6624,7 +7367,14 @@ mod tests {
         .unwrap();
         assert_eq!(section.state_at(SECTION_CELLS - 1, &dynamic), dynamic_id);
         assert_eq!(
-            section.to_mesh_section(&blocks, &dynamic).blocks[SECTION_CELLS - 1].state_id,
+            section
+                .to_mesh_section(
+                    &blocks,
+                    &dynamic,
+                    &BiomeTintRing::from_section(&blocks.biome_tints, &section),
+                )
+                .blocks[SECTION_CELLS - 1]
+                .state_id,
             dynamic_id
         );
     }
@@ -6677,7 +7427,11 @@ mod tests {
         let coord = SectionCoord(0, world.dimension.min_section_y(), 0);
         world.mesh_cache.insert_compressed(
             coord,
-            section.to_compressed_mesh_section(&world.blocks, &dynamic),
+            section.to_compressed_mesh_section(
+                &world.blocks,
+                &dynamic,
+                &BiomeTintRing::from_section(&world.blocks.biome_tints, &section),
+            ),
         );
         world.columns.insert(
             (0, 0),
