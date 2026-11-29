@@ -131,16 +131,21 @@ fn sprint_fov_rides_the_movement_speed_row_without_a_fov_rail() {
     tick_frames(&mut controller, 120, false);
     assert!((controller.effective_fov_deg() - 100.0).abs() < 0.01);
 
-    // No 10°..120° rail: the modifier is the only bound, so a 120° setting
-    // sprints to 138° instead of clipping at 120°.
+    // `Options.fov` is `OptionInstance.IntRange(30, 110)`, so a 120° request
+    // lands on the 110° maximum; the modifier is still the only bound on the
+    // *rendered* FOV, which sprints to `110 × 1.15`.
     controller.apply_settings(120.0, 1.0, 4.0);
+    assert_eq!(controller.base_fov_deg(), 110.0);
     tick_frames(&mut controller, 120, true);
-    assert!((controller.effective_fov_deg() - 138.0).abs() < 0.01);
-    // The same rule removes the old 10° floor: 10° at the 10x zoom is 1°.
+    assert!((controller.effective_fov_deg() - 126.5).abs() < 0.01);
+    // The same int range sets the floor: 10° clamps to 30°, and the 10x zoom
+    // divides the render to 3°. The tolerance carries the zoom ramp's
+    // convergence slack, not a different FOV.
     controller.apply_settings(10.0, 1.0, 10.0);
+    assert_eq!(controller.base_fov_deg(), 30.0);
     controller.set_zoomed(true);
     tick_frames(&mut controller, 120, false);
-    assert!((controller.effective_fov_deg() - 1.0).abs() < 0.01);
+    assert!((controller.effective_fov_deg() - 3.0).abs() < 0.05);
 
     controller.apply_settings(f32::NAN, f32::INFINITY, f32::NEG_INFINITY);
     assert_eq!(controller.base_fov_deg(), 70.0);

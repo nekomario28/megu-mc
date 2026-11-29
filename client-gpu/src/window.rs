@@ -255,6 +255,13 @@ const FOV_MODIFIER_SMOOTHING_STEP: f32 = 0.5;
 /// is what bounds the rendered FOV.
 const FOV_MODIFIER_MIN: f32 = 0.1;
 const FOV_MODIFIER_MAX: f32 = 1.5;
+/// `Options.<init>` builds `options.fov` as
+/// `new OptionInstance.IntRange(30, 110)` with a `bipush 70` default, and
+/// `GameRenderer.getFov` reads it through `Integer.intValue()`. The setting is
+/// therefore an integer degree count over that closed range — the modifier is
+/// what lifts the rendered FOV past it, never a wider setting.
+const FOV_OPTION_MIN_DEG: f32 = 30.0;
+const FOV_OPTION_MAX_DEG: f32 = 110.0;
 /// `GameRenderer.getFov`'s water/lava pull-in (`0.85714287F`, i.e. `6/7`).
 const WATER_FOV_MODIFIER: f32 = 6.0 / 7.0;
 /// `Math.min(deathTime + partialTick, 20.0F)` in `GameRenderer.getFov`.
@@ -1038,7 +1045,7 @@ impl CameraController {
     /// Apply live settings while retaining the current zoom transition.
     /// `sensitivity` is the UI slider percent / 100 (see [`Self::new`]).
     pub fn apply_settings(&mut self, fov_deg: f32, sensitivity: f32, zoom_divisor: f32) {
-        self.base_fov_deg = finite_clamp(fov_deg, 70.0, 10.0, 120.0);
+        self.base_fov_deg = finite_clamp(fov_deg, 70.0, FOV_OPTION_MIN_DEG, FOV_OPTION_MAX_DEG);
         self.sensitivity_percent = finite_clamp(sensitivity, 1.0, 0.01, 10.0);
         self.zoom.set_zoom_divisor(zoom_divisor);
     }
