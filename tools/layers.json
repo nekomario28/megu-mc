@@ -1,0 +1,132 @@
+{
+  "version": 1,
+  "about": "Unidirectional crate tiers for megu. tier_order is the ranking; an edge may only point at a tier whose rank is less than or equal to its own source rank, so engine -> platform and engine -> extras are rejections, never warnings. Every Cargo.toml in the checkout must appear in crates, or the guard fails on an unclassified crate.",
+  "tier_order": [
+    "engine",
+    "platform",
+    "extras"
+  ],
+  "crates": {
+    ".": {
+      "package": "megu",
+      "tier": "platform"
+    },
+    "core": {
+      "package": "megu-core",
+      "tier": "engine"
+    },
+    "proto": {
+      "package": "megu-proto",
+      "tier": "engine"
+    },
+    "client-kernel": {
+      "package": "megu-kernel",
+      "tier": "engine"
+    },
+    "client-port": {
+      "package": "megu-client-mesh",
+      "tier": "engine"
+    },
+    "server-files": {
+      "package": "megu-server-files",
+      "tier": "platform"
+    },
+    "state-store": {
+      "package": "megu-state-store",
+      "tier": "platform"
+    },
+    "client-app": {
+      "package": "megu-client",
+      "tier": "platform"
+    },
+    "client-ui": {
+      "package": "megu-client-ui",
+      "tier": "platform"
+    },
+    "client-gpu": {
+      "package": "megu-client-gpu",
+      "tier": "platform"
+    },
+    "mod-adapter-core": {
+      "package": "mod-adapter-core",
+      "tier": "platform"
+    },
+    "mod-offload": {
+      "package": "mod-offload",
+      "tier": "platform"
+    },
+    "wasm-mod-runtime": {
+      "package": "megu-wasm-mod-runtime",
+      "tier": "platform"
+    },
+    "create-adapter": {
+      "package": "create-adapter",
+      "tier": "extras"
+    },
+    "sdk/megu-mod-sdk": {
+      "package": "megu-mod-sdk",
+      "tier": "extras"
+    },
+    "sdk/examples/wasm-counter-mod": {
+      "package": "wasm-counter-mod",
+      "tier": "extras"
+    },
+    "tools/palette_bench": {
+      "package": "palette-bench",
+      "tier": "extras"
+    },
+    "tools/storage_bench": {
+      "package": "storage_bench",
+      "tier": "extras"
+    },
+    "tools/offload_ffi_probe": {
+      "package": "offload-ffi-probe",
+      "tier": "extras"
+    }
+  },
+  "exceptions": [
+    {
+      "from": ".",
+      "to": "create-adapter",
+      "reason": "Feature-gated composition root. The root manifest reaches the extras tier only through `create-offload`/`mod-suite`, so no default build links it; the root binary is the product's top-of-stack wiring point, not engine code. A non-optional edge here must not be added, and removing the feature gate makes this entry stale, which the guard reports."
+    }
+  ],
+  "megu_only_symbols": [
+    "MeguNatural",
+    "minimap"
+  ],
+  "vanilla_clean": [
+    "client-port",
+    "client-kernel"
+  ],
+  "megu_symbol_exceptions": [
+    {
+      "file": "core/src/i18n.rs",
+      "symbols": [
+        "minimap"
+      ],
+      "reason": "Localisation row for a mod-provided minimap: a display string, not a rendering path."
+    },
+    {
+      "file": "core/src/rev.rs",
+      "symbols": [
+        "minimap"
+      ],
+      "reason": "Doc comment naming an upstream mod HUD slot the revision table describes."
+    },
+    {
+      "file": "core/src/ui_contract.rs",
+      "symbols": [
+        "minimap"
+      ],
+      "reason": "Doc comment for the HUD cluster anchor that vanilla-style widgets anchor against."
+    },
+    {
+      "file": "proto/src/channel_router.rs",
+      "symbols": [
+        "minimap"
+      ],
+      "reason": "Plugin-channel prefix filter: the router must recognise third-party channel namespaces verbatim to route them away from vanilla packets."
+    }
+  ]
+}

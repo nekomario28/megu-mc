@@ -1,0 +1,223 @@
+{
+  "version": 1,
+  "vanilla_version": "1.21.1",
+  "about": "One owner per ported vanilla `Class.method`: the Rust symbol that implements it. `tools/port_ledger.py --verify` re-reads every owner file and requires the symbol to still be there, and rejects a second owner for the same vanilla name. Add an entry only after reading the ported code; a symbol that is merely nearby is not an owner.",
+  "entries": [
+    {
+      "vanilla": "AbstractChestedHorse.equipChest",
+      "owner": "src/mob_behaviors.rs",
+      "symbol": "equip_chest"
+    },
+    {
+      "vanilla": "AbstractContainerMenu.moveItemStackTo",
+      "owner": "src/menus_and_items.rs",
+      "symbol": "move_item_stack_to"
+    },
+    {
+      "vanilla": "AbstractHorse.tameWithName",
+      "owner": "src/mob_behaviors.rs",
+      "symbol": "tame_with_name"
+    },
+    {
+      "vanilla": "AbstractMinecart.getMaxSpeed",
+      "owner": "src/workstations_and_mounts.rs",
+      "symbol": "wm_minecart_max_speed"
+    },
+    {
+      "vanilla": "Advancement.performRewards",
+      "owner": "src/player_mechanisms.rs",
+      "symbol": "apply_advancement_rewards"
+    },
+    {
+      "vanilla": "AmbientOcclusionFace.blend",
+      "owner": "client-port/src/ambient_occlusion.rs",
+      "symbol": "blend"
+    },
+    {
+      "vanilla": "BakedQuad.getDirection",
+      "owner": "client-port/src/mesh.rs",
+      "symbol": "baked_face_direction"
+    },
+    {
+      "vanilla": "BambooStalkBlock.randomTick",
+      "owner": "src/world_mechanisms.rs",
+      "symbol": "eval_bamboo_random_tick"
+    },
+    {
+      "vanilla": "BasaltColumnsFeature.placeColumn",
+      "owner": "src/feature.rs",
+      "symbol": "bc_place_column"
+    },
+    {
+      "vanilla": "BlockLootSubProvider",
+      "owner": "src/chest_loot.rs",
+      "symbol": "evaluate_block_loot_table",
+      "note": "The provider is datagen-only, so its runtime counterpart is the evaluator of the same loot-table schema."
+    },
+    {
+      "vanilla": "BlockStateBase.isCollisionShapeFullBlock",
+      "owner": "src/block_registry.rs",
+      "symbol": "is_collision_shape_full_block"
+    },
+    {
+      "vanilla": "ChestBlock.isBlockedChestByBlock",
+      "owner": "src/menus_and_items.rs",
+      "symbol": "is_blocked_chest_by_block"
+    },
+    {
+      "vanilla": "DripstoneClusterFeature.replaceBlocksWithDripstoneBlocks",
+      "owner": "src/feature.rs",
+      "symbol": "drip_replace_blocks_with_dripstone_blocks"
+    },
+    {
+      "vanilla": "DripstoneUtils.growPointedDripstone",
+      "owner": "src/feature.rs",
+      "symbol": "drip_grow_pointed_dripstone"
+    },
+    {
+      "vanilla": "EntityRenderDispatcher.renderShadow",
+      "owner": "client-port/src/entity_aux_visuals.rs",
+      "symbol": "entity_shadow_scan",
+      "note": "The scan window `renderShadow` walks; `entity_shadow_cell_quad` emits the quads it finds."
+    },
+    {
+      "vanilla": "FarmBlock.canSurvive",
+      "owner": "src/world_mechanisms.rs",
+      "symbol": "eval_farm_can_survive"
+    },
+    {
+      "vanilla": "FarmBlock.randomTick",
+      "owner": "src/world_mechanisms.rs",
+      "symbol": "farmland_random_tick"
+    },
+    {
+      "vanilla": "FogRenderer.setupFog",
+      "owner": "client-kernel/src/entity_interp.rs",
+      "symbol": "vanilla_fog_distances"
+    },
+    {
+      "vanilla": "Goal.requiresUpdateEveryTick",
+      "owner": "src/mob_ai.rs",
+      "symbol": "requires_update_every_tick"
+    },
+    {
+      "vanilla": "HealOrHarmMobEffect.applyInstantenousEffect",
+      "owner": "src/effects.rs",
+      "symbol": "instant_effect_health_delta"
+    },
+    {
+      "vanilla": "LecternRenderer.render",
+      "owner": "client-port/src/ber_instancing.rs",
+      "symbol": "build_extended_ber_mesh",
+      "note": "Its `Lectern` arm; the base, column and desk are `models/block/lectern.json` geometry."
+    },
+    {
+      "vanilla": "Level.updateNeighbourForOutputSignal",
+      "owner": "src/redstone.rs",
+      "symbol": "update_neighbour_for_output_signal"
+    },
+    {
+      "vanilla": "LivingEntity.calculateFallDamage",
+      "owner": "src/main.rs",
+      "symbol": "mob_calculate_fall_damage"
+    },
+    {
+      "vanilla": "LivingEntity.getJumpBoostPower",
+      "owner": "src/workstations_and_mounts.rs",
+      "symbol": "wm_jump_boost_power"
+    },
+    {
+      "vanilla": "LocalPlayer.spinningEffectIntensity",
+      "owner": "client-ui/src/screen_effects.rs",
+      "symbol": "spinning_effect_intensity"
+    },
+    {
+      "vanilla": "MansionGrid.setupThirdFloor",
+      "owner": "src/end_city_mansion.rs",
+      "symbol": "setup_third_floor"
+    },
+    {
+      "vanilla": "MapItem.update",
+      "owner": "src/map_data.rs",
+      "symbol": "map_tick_map",
+      "note": "The tick driver that walks held maps and applies `MapItemSavedData.updateColor`."
+    },
+    {
+      "vanilla": "NaturalSpawner.isRightDistanceToPlayerAndSpawnPoint",
+      "owner": "src/natural_spawner.rs",
+      "symbol": "is_right_distance_to_player"
+    },
+    {
+      "vanilla": "NaturalSpawner.spawnMobsForChunkGeneration",
+      "owner": "src/spawner.rs",
+      "symbol": "spawn_mobs_for_chunk_generation"
+    },
+    {
+      "vanilla": "NoteBlock.updateNoteBlockState",
+      "owner": "src/world_mechanisms.rs",
+      "symbol": "note_block_update_instrument"
+    },
+    {
+      "vanilla": "Player.maybeBackOffFromEdge",
+      "owner": "src/entity_collision.rs",
+      "symbol": "player_maybe_back_off_from_edge"
+    },
+    {
+      "vanilla": "PlayerModel.createMesh",
+      "owner": "client-port/src/entity_rig.rs",
+      "symbol": "classic_humanoid_cube",
+      "note": "The `PlayerModel(boolean slim)` cube net; `part_cube_spec` dispatches to it."
+    },
+    {
+      "vanilla": "RandomizableContainer.unpackLootTable",
+      "owner": "src/menus_and_items.rs",
+      "symbol": "unpack_loot_table_json"
+    },
+    {
+      "vanilla": "RecipeManager",
+      "owner": "src/play_protocol.rs",
+      "symbol": "update_recipes_entries",
+      "note": "The loaded ResourceLocation to recipe map, with later datapack files winning per id."
+    },
+    {
+      "vanilla": "ScoreboardSaveData.save",
+      "owner": "src/anvil_io.rs",
+      "symbol": "write_scoreboard_dat"
+    },
+    {
+      "vanilla": "String.compareToIgnoreCase",
+      "owner": "src/brigadier.rs",
+      "symbol": "java_compare_to_ignore_case"
+    },
+    {
+      "vanilla": "StringUtil.formatTickDuration",
+      "owner": "client-ui/src/vanilla_widgets.rs",
+      "symbol": "format_tick_duration"
+    },
+    {
+      "vanilla": "StrongholdPieces.generatePieceFromSmallDoor",
+      "owner": "src/stronghold_structures.rs",
+      "symbol": "generate_piece_from_small_door"
+    },
+    {
+      "vanilla": "StructurePiece.fillColumnDown",
+      "owner": "src/fortress_monument.rs",
+      "symbol": "fill_column_down"
+    },
+    {
+      "vanilla": "SurfaceSystem.frozenOceanExtension",
+      "owner": "src/worldgen.rs",
+      "symbol": "frozen_ocean_extension"
+    },
+    {
+      "vanilla": "TemplateStructurePiece.handleDataMarker",
+      "owner": "src/end_city_mansion.rs",
+      "symbol": "handle_data_marker"
+    },
+    {
+      "vanilla": "Villager.resetNumberOfRestocks",
+      "owner": "src/villager_raid.rs",
+      "symbol": "reset_number_of_restocks"
+    }
+  ]
+}
