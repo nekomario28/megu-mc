@@ -2132,7 +2132,8 @@ pub struct CompositeEnvUniforms {
     pub depth_tint: [f32; 4],
     /// `x` = the Sky Quality tier also written to the sky UBO's
     /// `render_params.x` (`0` = vanilla parity, no grade; `>= 1` = graded),
-    /// `y`/`z`/`w` reserved.
+    /// `y` = precipitation wetness `0..=1` for the enhanced-tier wet-rock
+    /// specular lane (producers currently write `0.0`), `z`/`w` reserved.
     pub tone: [f32; 4],
 }
 
@@ -2485,6 +2486,9 @@ struct TerrainFragment {
     // Quantised flow byte: `0` marks a still cell, which Vanilla samples with
     // the whole still sprite instead of the rotated middle half.
     @location(9) @interpolate(flat) fluid_flow: f32,
+    // Per-vertex world `(block, sky)` light nibble decoded in `terrain_vs`;
+    // sky-gated optical terms read `0` inside sealed caves.
+    @location(10) sky_light: f32,
 };
 
 // Vanilla `Direction.getShade` table (Down, Up, North, South, West,
@@ -2952,6 +2956,7 @@ fn terrain_vs(in: TerrainVertex) -> TerrainFragment {
         fluid_flow_trig(flow_byte),
     );
     out.fluid_flow = f32(flow_byte);
+    out.sky_light = sky_light;
     out.fog = fog_factor_at(world_rel);
     return out;
 }
@@ -2978,6 +2983,8 @@ struct TranslucentFragment {
     // as the opaque fragment; `x > 0` selects the vanilla liquid UV rule.
     @location(9) @interpolate(flat) fluid: vec4<f32>,
     @location(10) @interpolate(flat) fluid_flow: f32,
+    // Same per-vertex `(block, sky)` nibble lane as `TerrainFragment`.
+    @location(11) sky_light: f32,
 };
 
 @vertex
@@ -3040,6 +3047,7 @@ fn terrain_translucent_vs(in: TranslucentVertex) -> TranslucentFragment {
         fluid_flow_trig(flow_byte),
     );
     out.fluid_flow = f32(flow_byte);
+    out.sky_light = sky_light;
     return out;
 }
 
@@ -3088,6 +3096,82 @@ fn accumulate_dyn_lights(world_rel: vec3<f32>, n: vec3<f32>, surface: vec3<f32>)
     return vec3<f32>(acc);
 }
 
+// Enhanced natural optics helpers — the WGSL body of
+// `builtin_shadow_wgsl::MEGU_ENHANCED_OPTICS_WGSL`, kept byte-identical so
+// the parity test can pin one source. Every call site below gates on
+// `env.tone.x >= 1.0`, so tier 0 (vanilla parity) never executes them.
+// Enhanced natural optics helpers (CPU twins in this module).
+// Callers gate on the enhanced tier; tier 0 never executes these.
+
+fn foliage_backlit_sss(albedo: vec3<f32>, sun_dir: vec3<f32>, view_dir: vec3<f32>,
+                       sky_light: f32, shadow_factor: f32, sun_color: vec3<f32>,
+                       translucency: f32) -> vec3<f32> {
+    if (sky_light <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let through = clamp(dot(-view_dir, sun_dir), 0.0, 1.0);
+    let sky_gate = smoothstep(0.5, 10.0, sky_light);
+    let shadow = clamp(shadow_factor, 0.0, 1.0);
+    return clamp(pow(through, 3.0) * max(translucency, 0.0) * albedo
+                  * max(sun_color, vec3<f32>(0.0)) * sky_gate * shadow,
+                  vec3<f32>(0.0), vec3<f32>(4.0));
+}
+
+fn water_wave_normal(world_xz: vec2<f32>, time_sec: f32, strength: f32) -> vec3<f32> {
+    let p = world_xz;
+    let w1x = sin(p.x * 1.7 + time_sec * 1.3) + sin(p.y * 1.3 - time_sec * 0.9);
+    let w1z = cos(p.x * 1.1 - time_sec * 1.1) + sin(p.y * 1.9 + time_sec * 0.7);
+    let w2x = sin(p.x * 3.1 - time_sec * 2.2) + cos(p.y * 2.7 + time_sec * 1.4);
+    let w2z = cos(p.x * 2.3 + time_sec * 1.8) + sin(p.y * 3.3 - time_sec * 1.2);
+    let grad = vec2<f32>(w1x * 0.65 + w2x * 0.35, w1z * 0.65 + w2z * 0.35)
+               * clamp(strength, 0.0, 1.0);
+    return normalize(vec3<f32>(-grad.x, 1.0, -grad.y));
+}
+
+fn water_caustics_layer(p: vec2<f32>) -> f32 {
+    let a = sin(p.x * 2.1 + p.y * 1.3) * sin(p.y * 2.7 - p.x * 0.9);
+    let b = sin(p.x * 4.3 - p.y * 2.9 + 1.7) * sin(p.y * 3.9 + p.x * 1.1 - 0.6);
+    return pow(clamp(0.5 + 0.5 * a * b, 0.0, 1.0), 6.0);
+}
+
+fn water_caustics_intensity(world_xz: vec2<f32>, time_sec: f32, depth_blocks: f32,
+                             shadow_factor: f32) -> f32 {
+    let depth = clamp(depth_blocks, 0.0, 6.0);
+    let c1 = water_caustics_layer(world_xz * 0.55
+                                  + vec2<f32>(time_sec * 0.11, -time_sec * 0.07));
+    let c2 = water_caustics_layer(world_xz * 1.35
+                                  + vec2<f32>(-time_sec * 0.17 + 17.0, time_sec * 0.13));
+    let pattern = c1 * 0.65 + c2 * 0.35;
+    return clamp(pattern * exp(-depth * 0.55) * clamp(shadow_factor, 0.0, 1.0) * 0.5,
+                 0.0, 0.5);
+}
+
+// Returns (effective roughness multiplier, grazing sheen); x = 1 and y = 0
+// at wetness 0 so a dry surface is untouched.
+fn wet_surface_specular(wetness: f32, view_dot_normal: f32, sun_dot_half: f32) -> vec2<f32> {
+    let wet = clamp(wetness, 0.0, 1.0);
+    if (wet <= 0.0) {
+        return vec2<f32>(1.0, 0.0);
+    }
+    let ndv = clamp(view_dot_normal, 0.0, 1.0);
+    let ndh = clamp(sun_dot_half, 0.0, 1.0);
+    let spec = pow(ndh, 42.0);
+    let grazing = 0.30 + 0.70 * (1.0 - ndv);
+    let sheen = clamp(wet * wet * spec * (0.35 + 0.65 * grazing), 0.0, 1.0);
+    return vec2<f32>(1.0 - 0.80 * wet, sheen);
+}
+
+fn hemisphere_sky_bounce(normal: vec3<f32>, sky_light: f32, sun_elevation: f32) -> f32 {
+    if (sky_light <= 0.0) {
+        return 0.0;
+    }
+    let n = clamp(sky_light / 15.0, 0.0, 1.0);
+    let sky = pow(n, 1.8);
+    let up = 0.30 + 0.70 * clamp(normal.y, 0.0, 1.0);
+    let day = smoothstep(-0.10, 0.25, sun_elevation);
+    return sky * up * day * 0.16;
+}
+
 @fragment
 fn terrain_fs(in: TerrainFragment) -> @location(0) vec4<f32> {
     let n = normalize(in.normal);
@@ -3105,6 +3189,52 @@ fn terrain_fs(in: TerrainFragment) -> @location(0) vec4<f32> {
     let surface = in.albedo * texel.rgb * lightmap;
     color *= texel.rgb * lightmap;
     color += accumulate_dyn_lights(in.world, n, surface);
+    // Enhanced natural optics — the same sky-tier gate `grade` reads, so
+    // tier 0 (`env.tone.x < 1.0`) emits exactly the vanilla receive above.
+    if (env.tone.x >= 1.0) {
+        // `in.world` is camera-relative, so the fragment-to-camera vector
+        // is just `-in.world`; the safe-length form keeps a fragment on
+        // the eye from producing NaN.
+        let to_cam = -in.world;
+        let view_dir = to_cam / max(length(to_cam), 0.001);
+        let sun_dir = normalize(env.sun.xyz);
+        let sun_color = vec3<f32>(env.sun.w);
+        // `atlas_anim.z` is the cutout-mipped bit — leaves are the only
+        // vanilla render type that sets it, so foliage SSS rides the
+        // resolved leaf albedo (texture × biome/season tint) with no
+        // per-species table: oak, cherry, Quark blossom and BoP leaves
+        // all glow in their own true colour.
+        if (in.atlas_anim.z > 0.5) {
+            color += foliage_backlit_sss(
+                in.albedo * texel.rgb,
+                sun_dir,
+                view_dir,
+                in.sky_light,
+                1.0,
+                sun_color,
+                0.85,
+            );
+        }
+        // Hemisphere sky-bounce GI: a subtle lift for sky-lit surfaces,
+        // exactly zero when the vertex light nibble says sealed cave.
+        color += surface
+            * vec3<f32>(0.45, 0.60, 0.85)
+            * hemisphere_sky_bounce(in.normal, in.sky_light, env.sun.y);
+        // Wet-rock specular: `env.tone.y` is the precipitation wetness
+        // lane (0..=1, currently producer-driven); dry surfaces take the
+        // identity `(1.0, 0.0)` and fluid faces keep their own optics.
+        if (in.fluid.x == 0.0 && env.tone.y > 0.0) {
+            // Safe-length half vector: `sun_dir + view_dir` can degenerate
+            // when the eye looks straight down the sun axis.
+            let half_vec = sun_dir + view_dir;
+            let wet = wet_surface_specular(
+                env.tone.y,
+                clamp(dot(n, view_dir), 0.0, 1.0),
+                clamp(dot(n, half_vec / max(length(half_vec), 0.001)), 0.0, 1.0),
+            );
+            color += sun_color * wet.y * 0.35;
+        }
+    }
     color = mix(color, color * env.depth_tint.rgb, env.depth_tint.w);
     color = mix(color, frame.fog_color, in.fog);
     let fade = clamp(draw.params.x, 0.0, 1.0);
@@ -3114,10 +3244,27 @@ fn terrain_fs(in: TerrainFragment) -> @location(0) vec4<f32> {
 
 @fragment
 fn terrain_translucent_fs(in: TranslucentFragment) -> @location(0) vec4<f32> {
-    let n = normalize(in.normal);
+    var n = normalize(in.normal);
     let texel = terrain_atlas_sample(in.atlas_rect, in.atlas_anim, in.uv, in.fluid, in.fluid_flow);
     let surface = in.albedo * texel.rgb * in.light;
     var color = surface;
+    // Enhanced water optics — the same sky-tier gate as the opaque lane;
+    // only the water skin (`fluid_kind == 1` on the `+Y` face) ripples
+    // and caustics, lava and glass keep their authored look.
+    if (env.tone.x >= 1.0 && in.fluid.x == 1.0 && in.fluid.y == 1.0) {
+        // `in.world` is camera-relative; re-adding the eye anchors the
+        // wave/caustic pattern to the world so it cannot swim with the
+        // camera. The pattern only feeds smooth trig, so the far-field
+        // f32 phase noise stays sub-texel.
+        let wave_xz = in.world.xz + frame.camera_pos.xz;
+        let wave = water_wave_normal(wave_xz, frame._pad.x, 0.4);
+        n = normalize(n + (wave - vec3<f32>(0.0, 1.0, 0.0)) * 0.7);
+        // This pass has no depth probe, so a fixed shallow-column
+        // estimate keeps the caustic pattern lively without a floor read.
+        color += vec3<f32>(env.sun.w)
+            * water_caustics_intensity(wave_xz, frame._pad.x, 1.5, 1.0)
+            * 0.6;
+    }
     color += accumulate_dyn_lights(in.world, n, surface);
     color = mix(color, color * env.depth_tint.rgb, env.depth_tint.w);
     let fog_smooth = in.fog * in.fog * (3.0 - 2.0 * in.fog);
@@ -3221,6 +3368,9 @@ struct LitFragment {
     @location(6) alpha: f32,
     @location(7) @interpolate(flat) mat_flags: u32,
     @location(8) light: vec3<f32>,
+    // Vertex-stage `(block, sky)` nibble for world-light draws; `15` for
+    // env-model draws. Sky-gated optical terms read it for cave sealing.
+    @location(9) sky_light: f32,
 };
 
 // `draw.params.z` selects the vertex-light mode: `1` = this draw's
@@ -3249,6 +3399,10 @@ const MAT_FLAG_CLOUD_BIT: u32 = 1u;
 // Bit 1 tags a quad whose UVs are already in atlas space, so `lit_fs`
 // samples the sheet directly and applies vanilla's 0.1 cutout test.
 const MAT_FLAG_ENTITY_TEXTURE_BIT: u32 = 2u;
+// Bit 2 tags foliage so `lit_fs` can apply the backlit subsurface-
+// scattering term; producers set it from the resolved material, never
+// from a block-name table.
+const MAT_FLAG_FOLIAGE_BIT: u32 = 4u;
 
 // Vanilla `sample_lightmap` (`minecraft:light.glsl`): UV2 is
 // `(block_light * 16, sky_light * 16)` and the table is sampled at the
@@ -3442,6 +3596,7 @@ fn lit_emit(
     alpha: f32,
     mat_flags: u32,
     light_uv: vec2<f32>,
+    sky_light: f32,
 ) -> LitFragment {
     var out: LitFragment;
     out.clip = clip;
@@ -3454,6 +3609,7 @@ fn lit_emit(
     out.alpha = alpha;
     out.mat_flags = mat_flags;
     out.light = sample_lightmap(light_uv);
+    out.sky_light = sky_light;
     return out;
 }
 
@@ -3479,6 +3635,9 @@ fn lit_vs(in: LitVertex) -> LitFragment {
         1.0,
         select(material, MAT_FLAG_ENTITY_TEXTURE_BIT, auxiliary_light_mode()),
         select(vec2<f32>(0.0), packed_world_light_uv(packed), vertex_light),
+        // `packed` spends bits 0..3 on sky light in the vertex-light lane;
+        // env-model draws have no per-vertex light and read as fully open.
+        select(15.0, f32(packed & 0xfu), vertex_light),
     );
 }
 
@@ -3503,6 +3662,7 @@ fn inst_vs(in: LitVertex, inst: PartInstance) -> LitFragment {
         1.0,
         (in.packed_albedo >> 24u) & 0xffu,
         vec2<f32>(0.0),
+        15.0,
     );
 }
 
@@ -3524,6 +3684,7 @@ fn billboard_vs(quad: BillboardQuadVertex, inst: BillboardInstance) -> LitFragme
         inst.color.a,
         0u,
         vec2<f32>(0.0),
+        15.0,
     );
 }
 
@@ -3566,6 +3727,82 @@ fn accumulate_dyn_lights(world_rel: vec3<f32>, n: vec3<f32>, surface: vec3<f32>)
             * DynLightScalar(pl.color_intensity.w) * diffuse * falloff;
     }
     return vec3<f32>(acc);
+}
+
+// Enhanced natural optics helpers — the WGSL body of
+// `builtin_shadow_wgsl::MEGU_ENHANCED_OPTICS_WGSL`, kept byte-identical so
+// the parity test can pin one source. Every call site below gates on
+// `env.tone.x >= 1.0`, so tier 0 (vanilla parity) never executes them.
+// Enhanced natural optics helpers (CPU twins in this module).
+// Callers gate on the enhanced tier; tier 0 never executes these.
+
+fn foliage_backlit_sss(albedo: vec3<f32>, sun_dir: vec3<f32>, view_dir: vec3<f32>,
+                       sky_light: f32, shadow_factor: f32, sun_color: vec3<f32>,
+                       translucency: f32) -> vec3<f32> {
+    if (sky_light <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let through = clamp(dot(-view_dir, sun_dir), 0.0, 1.0);
+    let sky_gate = smoothstep(0.5, 10.0, sky_light);
+    let shadow = clamp(shadow_factor, 0.0, 1.0);
+    return clamp(pow(through, 3.0) * max(translucency, 0.0) * albedo
+                  * max(sun_color, vec3<f32>(0.0)) * sky_gate * shadow,
+                  vec3<f32>(0.0), vec3<f32>(4.0));
+}
+
+fn water_wave_normal(world_xz: vec2<f32>, time_sec: f32, strength: f32) -> vec3<f32> {
+    let p = world_xz;
+    let w1x = sin(p.x * 1.7 + time_sec * 1.3) + sin(p.y * 1.3 - time_sec * 0.9);
+    let w1z = cos(p.x * 1.1 - time_sec * 1.1) + sin(p.y * 1.9 + time_sec * 0.7);
+    let w2x = sin(p.x * 3.1 - time_sec * 2.2) + cos(p.y * 2.7 + time_sec * 1.4);
+    let w2z = cos(p.x * 2.3 + time_sec * 1.8) + sin(p.y * 3.3 - time_sec * 1.2);
+    let grad = vec2<f32>(w1x * 0.65 + w2x * 0.35, w1z * 0.65 + w2z * 0.35)
+               * clamp(strength, 0.0, 1.0);
+    return normalize(vec3<f32>(-grad.x, 1.0, -grad.y));
+}
+
+fn water_caustics_layer(p: vec2<f32>) -> f32 {
+    let a = sin(p.x * 2.1 + p.y * 1.3) * sin(p.y * 2.7 - p.x * 0.9);
+    let b = sin(p.x * 4.3 - p.y * 2.9 + 1.7) * sin(p.y * 3.9 + p.x * 1.1 - 0.6);
+    return pow(clamp(0.5 + 0.5 * a * b, 0.0, 1.0), 6.0);
+}
+
+fn water_caustics_intensity(world_xz: vec2<f32>, time_sec: f32, depth_blocks: f32,
+                             shadow_factor: f32) -> f32 {
+    let depth = clamp(depth_blocks, 0.0, 6.0);
+    let c1 = water_caustics_layer(world_xz * 0.55
+                                  + vec2<f32>(time_sec * 0.11, -time_sec * 0.07));
+    let c2 = water_caustics_layer(world_xz * 1.35
+                                  + vec2<f32>(-time_sec * 0.17 + 17.0, time_sec * 0.13));
+    let pattern = c1 * 0.65 + c2 * 0.35;
+    return clamp(pattern * exp(-depth * 0.55) * clamp(shadow_factor, 0.0, 1.0) * 0.5,
+                 0.0, 0.5);
+}
+
+// Returns (effective roughness multiplier, grazing sheen); x = 1 and y = 0
+// at wetness 0 so a dry surface is untouched.
+fn wet_surface_specular(wetness: f32, view_dot_normal: f32, sun_dot_half: f32) -> vec2<f32> {
+    let wet = clamp(wetness, 0.0, 1.0);
+    if (wet <= 0.0) {
+        return vec2<f32>(1.0, 0.0);
+    }
+    let ndv = clamp(view_dot_normal, 0.0, 1.0);
+    let ndh = clamp(sun_dot_half, 0.0, 1.0);
+    let spec = pow(ndh, 42.0);
+    let grazing = 0.30 + 0.70 * (1.0 - ndv);
+    let sheen = clamp(wet * wet * spec * (0.35 + 0.65 * grazing), 0.0, 1.0);
+    return vec2<f32>(1.0 - 0.80 * wet, sheen);
+}
+
+fn hemisphere_sky_bounce(normal: vec3<f32>, sky_light: f32, sun_elevation: f32) -> f32 {
+    if (sky_light <= 0.0) {
+        return 0.0;
+    }
+    let n = clamp(sky_light / 15.0, 0.0, 1.0);
+    let sky = pow(n, 1.8);
+    let up = 0.30 + 0.70 * clamp(normal.y, 0.0, 1.0);
+    let day = smoothstep(-0.10, 0.25, sun_elevation);
+    return sky * up * day * 0.16;
 }
 
 @fragment
@@ -3621,6 +3858,49 @@ fn lit_fs(in: LitFragment) -> @location(0) vec4<f32> {
     // Lit vertices stay absolute (`draw.model` carries world-space
     // translations), so rebase to the shared camera-relative light walk.
     color += accumulate_dyn_lights(in.world - frame.camera_pos, n, surface);
+    // Enhanced natural optics — the same sky-tier gate `grade` reads, so
+    // tier 0 leaves `color` exactly as the vanilla receive computed it.
+    if (env.tone.x >= 1.0) {
+        let to_cam = frame.camera_pos - in.world;
+        let view_dir = to_cam / max(length(to_cam), 0.001);
+        let sun_dir = normalize(env.sun.xyz);
+        // The `params2.z` sub-world light word carries its own sky nibble
+        // when enabled; otherwise the vertex-stage nibble (or the `15`
+        // env-model default) seals or opens the sky-gated terms.
+        let wlight_word = bitcast<u32>(draw.params2.z);
+        let sky_lvl = select(
+            in.sky_light,
+            f32((wlight_word >> 4u) & 0xfu),
+            (wlight_word & 0x100u) != 0u,
+        );
+        if ((in.mat_flags & MAT_FLAG_FOLIAGE_BIT) != 0u) {
+            color += foliage_backlit_sss(
+                in.albedo * texel.rgb,
+                sun_dir,
+                view_dir,
+                sky_lvl,
+                1.0,
+                vec3<f32>(env.sun.w),
+                0.85,
+            );
+        }
+        if ((in.mat_flags & (MAT_FLAG_FOLIAGE_BIT | MAT_FLAG_CLOUD_BIT)) == 0u) {
+            color += surface
+                * vec3<f32>(0.45, 0.60, 0.85)
+                * hemisphere_sky_bounce(in.normal, sky_lvl, env.sun.y);
+            // `env.tone.y` is the precipitation wetness lane (0..=1);
+            // dry surfaces take the identity `(1.0, 0.0)`. The half
+            // vector uses the safe-length form for the same sun-axis
+            // degenerate case as the terrain lane.
+            let half_vec = sun_dir + view_dir;
+            let wet = wet_surface_specular(
+                env.tone.y,
+                clamp(dot(n, view_dir), 0.0, 1.0),
+                clamp(dot(n, half_vec / max(length(half_vec), 0.001)), 0.0, 1.0),
+            );
+            color += vec3<f32>(env.sun.w) * wet.y * 0.35;
+        }
+    }
     color = mix(color, color * env.depth_tint.rgb, env.depth_tint.w);
     // Cubic x realistic hybrid cloud optics: crisp voxel silhouettes
     // shaded by analytic light transport — a Henyey-Greenstein
@@ -4710,5 +4990,129 @@ mod megu_natural_isolation_tests {
             "a torch in a sealed cave keeps block light 15 and sky light 0",
         );
         assert_eq!(unpack_subworld_light(0), None, "an unpacked nibble pair is not a sample");
+    }
+}
+
+#[cfg(test)]
+mod natural_optics_wiring_tests {
+    use super::*;
+    use megu_client_mesh::builtin_shadow_wgsl::{
+        MEGU_ENHANCED_OPTICS_WGSL, VOXEL_POINT_SHADOW_WGSL,
+    };
+
+    /// Both world modules must carry the shared optics block byte-for-byte —
+    /// the const in `builtin_shadow_wgsl` is the single source, so a drift
+    /// between the CPU reference docs and the shader twins fails here.
+    #[test]
+    fn both_world_modules_carry_the_shared_optics_block() {
+        let body = MEGU_ENHANCED_OPTICS_WGSL.trim();
+        assert!(
+            COMPOSITE_TERRAIN_WGSL.contains(body),
+            "terrain module lost the shared optics block"
+        );
+        assert!(
+            COMPOSITE_LIT_WGSL.contains(body),
+            "lit module lost the shared optics block"
+        );
+    }
+
+    /// Every optical call site sits behind the enhanced-tier gate
+    /// (`env.tone.x >= 1.0`), the same rung `grade` reads: tier 0 is
+    /// vanilla parity and must emit the untouched receive.
+    #[test]
+    fn optics_calls_are_gated_on_the_enhanced_tier() {
+        for (name, src, gated_blocks, calls) in [
+            (
+                "terrain",
+                COMPOSITE_TERRAIN_WGSL,
+                2usize,
+                &[
+                    "color += foliage_backlit_sss(",
+                    "= water_wave_normal(",
+                    "water_caustics_intensity(",
+                    "= wet_surface_specular(",
+                    "hemisphere_sky_bounce(",
+                ][..],
+            ),
+            (
+                "lit",
+                COMPOSITE_LIT_WGSL,
+                1usize,
+                &[
+                    "color += foliage_backlit_sss(",
+                    "= wet_surface_specular(",
+                    "hemisphere_sky_bounce(",
+                ][..],
+            ),
+        ] {
+            assert_eq!(
+                src.matches("if (env.tone.x >= 1.0").count(),
+                gated_blocks,
+                "{name}: optics gate count drifted"
+            );
+            for call in calls {
+                assert!(src.contains(call), "{name}: {call} has no call site");
+            }
+        }
+        // The lit module carries the whole shared block for single-source
+        // parity; its water terms stay dormant there (no fluid lane).
+        assert!(!COMPOSITE_LIT_WGSL.contains("= water_wave_normal("));
+        assert!(!COMPOSITE_LIT_WGSL.contains("water_caustics_intensity(wave_xz"));
+        // The voxel-DDA helper stays a standalone library in this wave —
+        // no composite module may grow an unbound storage read.
+        for src in [COMPOSITE_TERRAIN_WGSL, COMPOSITE_LIT_WGSL] {
+            assert!(!src.contains("dda_voxel_shadow_visibility"));
+            assert!(!src.contains("voxel_bits"));
+        }
+        assert!(VOXEL_POINT_SHADOW_WGSL.contains("fn dda_voxel_shadow_visibility"));
+        assert!(VOXEL_POINT_SHADOW_WGSL.contains("MAX_STEPS: u32 = 16u"));
+    }
+
+    /// Sky light must reach the fragment stage on every receiver that can
+    /// grow a sky-gated term: the terrain pair via the `(block, sky)` nibble
+    /// attribute, `lit_fs` via the `packed_albedo` flags byte / params2.z
+    /// word / `15` env-model default.
+    #[test]
+    fn sky_light_reaches_every_optics_receiver() {
+        assert!(COMPOSITE_TERRAIN_WGSL.contains("@location(10) sky_light: f32"));
+        assert!(COMPOSITE_TERRAIN_WGSL.contains("@location(11) sky_light: f32"));
+        assert_eq!(
+            COMPOSITE_TERRAIN_WGSL
+                .matches("out.sky_light = sky_light;")
+                .count(),
+            2,
+            "both terrain vertex stages must forward the sky nibble"
+        );
+        assert!(COMPOSITE_LIT_WGSL.contains("@location(9) sky_light: f32"));
+        assert!(COMPOSITE_LIT_WGSL.contains("out.sky_light = sky_light;"));
+        assert!(COMPOSITE_LIT_WGSL.contains("MAT_FLAG_FOLIAGE_BIT: u32 = 4u"));
+        // Sealed-cave contract: every sky-gated term bottoms out in a
+        // `sky_light <= 0.0` early-out inside the shared block.
+        let body = MEGU_ENHANCED_OPTICS_WGSL;
+        assert!(body.contains("if (sky_light <= 0.0)"));
+    }
+
+    /// The f16 alias swap must still be the *only* f32/f16 difference in
+    /// both world modules — the optics block is pure f32 and rides both.
+    #[test]
+    fn f16_variants_keep_the_optics_block_identical() {
+        let terrain_f16 = crate::renderer::terrain_wgsl_f16();
+        let lit_f16 = lit_wgsl_f16();
+        for (name, f16_src, f32_src) in [
+            ("terrain", terrain_f16.as_str(), COMPOSITE_TERRAIN_WGSL),
+            ("lit", lit_f16.as_str(), COMPOSITE_LIT_WGSL),
+        ] {
+            let body = MEGU_ENHANCED_OPTICS_WGSL.trim();
+            assert!(
+                f16_src.contains(body),
+                "{name} f16 twin lost the optics block"
+            );
+            assert_eq!(
+                f16_src.matches(body).count(),
+                1,
+                "{name} f16 twin duplicated the optics block"
+            );
+            assert!(f32_src.contains(body));
+        }
     }
 }

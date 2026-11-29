@@ -1164,6 +1164,296 @@ pub fn water_refracted_optical_depth_and_fresnel(
     (depth / cos_t.max(0.30), fresnel)
 }
 
+// ---------------------------------------------------------------------------
+// Enhanced natural optics — CPU reference math + WGSL building blocks.
+//
+// Every function in this section is a pure optical term: it reads only its
+// arguments, never allocates, and fails closed to `0.0`/neutral on
+// non-finite input. The WGSL twins live in [`MEGU_ENHANCED_OPTICS_WGSL`]
+// (pure helpers) and [`VOXEL_POINT_SHADOW_WGSL`] (voxel-DDA point-light
+// shadows); consumers gate them on the enhanced tier so the vanilla
+// receiver stays bit-identical.
+// ---------------------------------------------------------------------------
+
+/// Backlit foliage subsurface scattering. `albedo_rgb` must be the
+/// *resolved* leaf colour — texture texel times biome/season tint — so
+/// vanilla oak/cherry and every modded tree (Quark blossom, BoP, etc.)
+/// glow in its own true colour with no per-species table.
+///
+/// Returns `pow(clamp(dot(-view_dir, sun_dir), 0, 1), 3) * translucency *
+/// albedo * sun_color * sky_gate * shadow_factor`, where `sky_gate` is
+/// `smoothstep(0.5, 10, sky_light)` — exactly `0.0` in a sealed cave
+/// (`sky_light == 0`) and for any non-finite input.
+pub fn foliage_backlit_sss(
+    albedo_rgb: [f32; 3],
+    sun_dir: [f32; 3],
+    view_dir: [f32; 3],
+    sky_light: f32,
+    shadow_factor: f32,
+    sun_color: [f32; 3],
+    translucency: f32,
+) -> [f32; 3] {
+    let clean = |v: [f32; 3]| {
+        v.map(|c| {
+            if c.is_finite() {
+                c.max(0.0)
+            } else {
+                0.0
+            }
+        })
+    };
+    let albedo = clean(albedo_rgb);
+    let sun = normalize(sun_dir, [0.0, 1.0, 0.0]);
+    let view = normalize(view_dir, [0.0, 0.0, 1.0]);
+    let sun_color = clean(sun_color);
+    if !sky_light.is_finite() || sky_light <= 0.0 {
+        return [0.0; 3];
+    }
+    let sky_gate = smooth01((sky_light.clamp(0.0, 15.0) - 0.5) / 9.5);
+    let shadow = if shadow_factor.is_finite() {
+        shadow_factor.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let translucency = if translucency.is_finite() && translucency > 0.0 {
+        translucency
+    } else {
+        0.0
+    };
+    let through = dot(scale(view, -1.0), sun).clamp(0.0, 1.0).powi(3);
+    let gain = through * translucency * sky_gate * shadow;
+    albedo
+        .iter()
+        .zip(sun_color.iter())
+        .map(|(&a, &s)| (gain * a * s).clamp(0.0, 4.0))
+        .collect()
+}
+
+/// Two-layer world-space wave normal for water surfaces. `world_xz` is the
+/// fragment's world XZ in blocks, `time_sec` any monotonic clock, and
+/// `strength` a `0..=1` amplitude clamp. Always returns a finite unit
+/// vector with `y > 0` — the perturbation tilts `+Y` without ever flipping
+/// the surface.
+pub fn water_wave_normal(world_xz: [f32; 2], time_sec: f32, strength: f32) -> [f32; 3] {
+    if !world_xz.iter().all(|v| v.is_finite()) || !time_sec.is_finite() {
+        return [0.0, 1.0, 0.0];
+    }
+    let s = if strength.is_finite() {
+        strength.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let (px, py) = (world_xz[0], world_xz[1]);
+    let w1x = (px * 1.7 + time_sec * 1.3).sin() + (py * 1.3 - time_sec * 0.9).sin();
+    let w1z = (px * 1.1 - time_sec * 1.1).cos() + (py * 1.9 + time_sec * 0.7).sin();
+    let w2x = (px * 3.1 - time_sec * 2.2).sin() + (py * 2.7 + time_sec * 1.4).cos();
+    let w2z = (px * 2.3 + time_sec * 1.8).cos() + (py * 3.3 - time_sec * 1.2).sin();
+    let gx = (w1x * 0.65 + w2x * 0.35) * s;
+    let gz = (w1z * 0.65 + w2z * 0.35) * s;
+    normalize([-gx, 1.0, -gz], [0.0, 1.0, 0.0])
+}
+
+/// One ridged two-sine interference layer of the caustic pattern, shared by
+/// [`water_caustics_intensity`] at two world scales.
+fn water_caustics_layer(p: [f32; 2]) -> f32 {
+    let a = (p[0] * 2.1 + p[1] * 1.3).sin() * (p[1] * 2.7 - p[0] * 0.9).sin();
+    let b = (p[0] * 4.3 - p[1] * 2.9 + 1.7).sin() * (p[1] * 3.9 + p[0] * 1.1 - 0.6).sin();
+    (0.5 + 0.5 * a * b).clamp(0.0, 1.0).powi(6)
+}
+
+/// Projected shallow-water caustic intensity for a surface fragment.
+/// `depth_blocks` is the water column estimate (`0` = touching bottom,
+/// clamped at `6`); `shadow_factor` dims the pattern inside shadowed water.
+/// Always finite and bounded `0..=0.5`.
+pub fn water_caustics_intensity(
+    world_xz: [f32; 2],
+    time_sec: f32,
+    depth_blocks: f32,
+    shadow_factor: f32,
+) -> f32 {
+    if !world_xz.iter().all(|v| v.is_finite()) || !time_sec.is_finite() {
+        return 0.0;
+    }
+    let depth = if depth_blocks.is_finite() {
+        depth_blocks.clamp(0.0, 6.0)
+    } else {
+        6.0
+    };
+    let shadow = if shadow_factor.is_finite() {
+        shadow_factor.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let drift = [time_sec * 0.11, -time_sec * 0.07];
+    let c1 = water_caustics_layer([
+        world_xz[0] * 0.55 + drift[0],
+        world_xz[1] * 0.55 + drift[1],
+    ]);
+    let c2 = water_caustics_layer([
+        world_xz[0] * 1.35 - time_sec * 0.17 + 17.0,
+        world_xz[1] * 1.35 + time_sec * 0.13,
+    ]);
+    let pattern = c1 * 0.65 + c2 * 0.35;
+    (pattern * (-depth * 0.55).exp() * shadow * 0.5).clamp(0.0, 0.5)
+}
+
+/// Wet-rock specular response: `(roughness_multiplier, sheen)`.
+///
+/// `wetness` is `0..=1` (rain or water adjacency); `0.0` returns exactly
+/// `(1.0, 0.0)` — a dry surface keeps its authored roughness and gains no
+/// lobe. Wet surfaces get a smoother effective roughness (multiplier down
+/// to `0.2`) and a Blinn-Phong sheen peaked on the sun half-vector,
+/// strengthened at grazing view angles and bounded `0..=1`.
+pub fn wet_surface_specular(
+    wetness: f32,
+    view_dot_normal: f32,
+    sun_dot_half: f32,
+) -> (f32, f32) {
+    let wet = if wetness.is_finite() {
+        wetness.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if wet <= 0.0 {
+        return (1.0, 0.0);
+    }
+    let ndv = if view_dot_normal.is_finite() {
+        view_dot_normal.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let ndh = if sun_dot_half.is_finite() {
+        sun_dot_half.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let spec = ndh.powf(42.0);
+    let grazing = 0.30 + 0.70 * (1.0 - ndv);
+    let sheen = (wet * wet * spec * (0.35 + 0.65 * grazing)).clamp(0.0, 1.0);
+    (1.0 - 0.80 * wet, sheen)
+}
+
+/// Subtle hemisphere sky-bounce GI lift for cave-opening walls. Returns a
+/// scalar `0..~0.2` the caller tints with sky/ambient colour; `sky_light`
+/// uses the same `n^1.8` falloff as [`compute_sky_light_factor`], so a
+/// sealed cave (`sky_light == 0`) returns exactly `0.0` and can never be
+/// lit from above.
+pub fn hemisphere_sky_bounce(normal: [f32; 3], sky_light: f32, sun_elevation: f32) -> f32 {
+    if !sky_light.is_finite() || sky_light <= 0.0 {
+        return 0.0;
+    }
+    let sky = compute_sky_light_factor(sky_light.clamp(0.0, 15.0));
+    let ny = if normal[1].is_finite() {
+        normal[1].clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let up = 0.30 + 0.70 * ny;
+    let day = if sun_elevation.is_finite() {
+        smooth01((sun_elevation.clamp(-1.0, 1.0) + 0.10) / 0.35)
+    } else {
+        0.0
+    };
+    sky * up * day * 0.16
+}
+
+/// Maximum Amanatides-Woo cell steps for [`dda_voxel_shadow_visibility`]
+/// and its WGSL twin: a 16-block torch throw crosses at most ~16 cells
+/// diagonally, so 16 steps resolve the whole penumbra reach while staying
+/// cheap enough for a per-light per-fragment call.
+pub const VOXEL_POINT_SHADOW_MAX_STEPS: u32 = 16;
+
+/// Fast voxel-DDA visibility for one coloured point light: `1.0` clear,
+/// `0.0` blocked. `voxel_bits` is the 1-bit packed occupancy volume in the
+/// exact [`crate::voxel_dda_shadows`] layout (`word = idx >> 5`,
+/// `bit = idx & 31`, `idx = x + 64 * (z + 64 * y)`, `1` = opaque); short or
+/// missing words read as air. `from`/`to` are voxel-local coordinates with
+/// `to` the light position — the cell containing `to` never counts as an
+/// occluder, so a torch inside its own cell cannot shadow itself.
+///
+/// The march is a plain Amanatides-Woo traversal capped at
+/// [`VOXEL_POINT_SHADOW_MAX_STEPS`] cells: rays that leave the volume, miss
+/// it, degenerate (`from == to`, non-finite), or exhaust the step budget
+/// all return `1.0` — never a panic, never fabricated darkness.
+pub fn dda_voxel_shadow_visibility(
+    voxel_bits: &[u32],
+    from: [f32; 3],
+    to: [f32; 3],
+) -> f32 {
+    const DIM: i32 = crate::voxel_dda_shadows::VOXEL_GRID_DIM as i32;
+    const BIG_T: f32 = f32::MAX;
+    const EPS: f32 = 1.0e-6;
+    let opaque = |x: i32, y: i32, z: i32| -> bool {
+        if x < 0 || y < 0 || z < 0 || x >= DIM || y >= DIM || z >= DIM {
+            return false;
+        }
+        let idx = (x + DIM * (z + DIM * y)) as usize;
+        if idx >> 5 >= voxel_bits.len() {
+            return false;
+        }
+        (voxel_bits[idx >> 5] >> (idx & 31)) & 1 != 0
+    };
+    if !from.iter().chain(to.iter()).all(|v| v.is_finite()) {
+        return 1.0;
+    }
+    let d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+    let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    if !len.is_finite() || len < EPS {
+        return 1.0;
+    }
+    let dir = [d[0] / len, d[1] / len, d[2] / len];
+    let mut cell = [
+        from[0].floor() as i32,
+        from[1].floor() as i32,
+        from[2].floor() as i32,
+    ];
+    let end_cell = [to[0].floor() as i32, to[1].floor() as i32, to[2].floor() as i32];
+    let mut step = [0i32; 3];
+    let mut t_delta = [BIG_T; 3];
+    let mut t_max = [BIG_T; 3];
+    for a in 0..3 {
+        if dir[a] > EPS {
+            step[a] = 1;
+            t_delta[a] = 1.0 / dir[a];
+            t_max[a] = (cell[a] as f32 + 1.0 - from[a]) / dir[a];
+        } else if dir[a] < -EPS {
+            step[a] = -1;
+            t_delta[a] = -1.0 / dir[a];
+            t_max[a] = (cell[a] as f32 - from[a]) / dir[a];
+        }
+    }
+    for _ in 0..VOXEL_POINT_SHADOW_MAX_STEPS {
+        if cell == end_cell {
+            return 1.0;
+        }
+        if opaque(cell[0], cell[1], cell[2]) {
+            return 0.0;
+        }
+        // Amanatides-Woo: cross the nearest axis plane; lowest axis wins
+        // ties, identical to the WGSL twin.
+        let mut axis = 0usize;
+        let mut t_next = t_max[0];
+        if t_max[1] < t_next {
+            axis = 1;
+            t_next = t_max[1];
+        }
+        if t_max[2] < t_next {
+            axis = 2;
+        }
+        cell[axis] += step[axis];
+        t_max[axis] += t_delta[axis];
+        if cell[0] < 0 || cell[1] < 0 || cell[2] < 0
+            || cell[0] >= DIM
+            || cell[1] >= DIM
+            || cell[2] >= DIM
+        {
+            // The volume boundary is open air: nothing beyond it occludes.
+            return 1.0;
+        }
+    }
+    1.0
+}
+
 /// Why a cached shadow map can no longer be reused this frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShadowDirtyReason {
@@ -2867,6 +3157,177 @@ fn fs_main(input: WaterOutput) -> @location(0) vec4<f32> {
 }
 "#;
 
+/// Pure WGSL optical helpers for the enhanced natural tier — the shader
+/// twins of [`foliage_backlit_sss`], [`water_wave_normal`],
+/// [`water_caustics_intensity`], [`wet_surface_specular`] and
+/// [`hemisphere_sky_bounce`]. No bindings and no entry points: splice the
+/// whole block into a fragment module that already carries `env`-style
+/// uniforms, then gate every call site on the enhanced tier (`0` = vanilla
+/// parity, bit-identical output).
+pub const MEGU_ENHANCED_OPTICS_WGSL: &str = r#"
+// Enhanced natural optics helpers (CPU twins in this module).
+// Callers gate on the enhanced tier; tier 0 never executes these.
+
+fn foliage_backlit_sss(albedo: vec3<f32>, sun_dir: vec3<f32>, view_dir: vec3<f32>,
+                       sky_light: f32, shadow_factor: f32, sun_color: vec3<f32>,
+                       translucency: f32) -> vec3<f32> {
+    if (sky_light <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let through = clamp(dot(-view_dir, sun_dir), 0.0, 1.0);
+    let sky_gate = smoothstep(0.5, 10.0, sky_light);
+    let shadow = clamp(shadow_factor, 0.0, 1.0);
+    return clamp(pow(through, 3.0) * max(translucency, 0.0) * albedo
+                  * max(sun_color, vec3<f32>(0.0)) * sky_gate * shadow,
+                  vec3<f32>(0.0), vec3<f32>(4.0));
+}
+
+fn water_wave_normal(world_xz: vec2<f32>, time_sec: f32, strength: f32) -> vec3<f32> {
+    let p = world_xz;
+    let w1x = sin(p.x * 1.7 + time_sec * 1.3) + sin(p.y * 1.3 - time_sec * 0.9);
+    let w1z = cos(p.x * 1.1 - time_sec * 1.1) + sin(p.y * 1.9 + time_sec * 0.7);
+    let w2x = sin(p.x * 3.1 - time_sec * 2.2) + cos(p.y * 2.7 + time_sec * 1.4);
+    let w2z = cos(p.x * 2.3 + time_sec * 1.8) + sin(p.y * 3.3 - time_sec * 1.2);
+    let grad = vec2<f32>(w1x * 0.65 + w2x * 0.35, w1z * 0.65 + w2z * 0.35)
+               * clamp(strength, 0.0, 1.0);
+    return normalize(vec3<f32>(-grad.x, 1.0, -grad.y));
+}
+
+fn water_caustics_layer(p: vec2<f32>) -> f32 {
+    let a = sin(p.x * 2.1 + p.y * 1.3) * sin(p.y * 2.7 - p.x * 0.9);
+    let b = sin(p.x * 4.3 - p.y * 2.9 + 1.7) * sin(p.y * 3.9 + p.x * 1.1 - 0.6);
+    return pow(clamp(0.5 + 0.5 * a * b, 0.0, 1.0), 6.0);
+}
+
+fn water_caustics_intensity(world_xz: vec2<f32>, time_sec: f32, depth_blocks: f32,
+                             shadow_factor: f32) -> f32 {
+    let depth = clamp(depth_blocks, 0.0, 6.0);
+    let c1 = water_caustics_layer(world_xz * 0.55
+                                  + vec2<f32>(time_sec * 0.11, -time_sec * 0.07));
+    let c2 = water_caustics_layer(world_xz * 1.35
+                                  + vec2<f32>(-time_sec * 0.17 + 17.0, time_sec * 0.13));
+    let pattern = c1 * 0.65 + c2 * 0.35;
+    return clamp(pattern * exp(-depth * 0.55) * clamp(shadow_factor, 0.0, 1.0) * 0.5,
+                 0.0, 0.5);
+}
+
+// Returns (effective roughness multiplier, grazing sheen); x = 1 and y = 0
+// at wetness 0 so a dry surface is untouched.
+fn wet_surface_specular(wetness: f32, view_dot_normal: f32, sun_dot_half: f32) -> vec2<f32> {
+    let wet = clamp(wetness, 0.0, 1.0);
+    if (wet <= 0.0) {
+        return vec2<f32>(1.0, 0.0);
+    }
+    let ndv = clamp(view_dot_normal, 0.0, 1.0);
+    let ndh = clamp(sun_dot_half, 0.0, 1.0);
+    let spec = pow(ndh, 42.0);
+    let grazing = 0.30 + 0.70 * (1.0 - ndv);
+    let sheen = clamp(wet * wet * spec * (0.35 + 0.65 * grazing), 0.0, 1.0);
+    return vec2<f32>(1.0 - 0.80 * wet, sheen);
+}
+
+fn hemisphere_sky_bounce(normal: vec3<f32>, sky_light: f32, sun_elevation: f32) -> f32 {
+    if (sky_light <= 0.0) {
+        return 0.0;
+    }
+    let n = clamp(sky_light / 15.0, 0.0, 1.0);
+    let sky = pow(n, 1.8);
+    let up = 0.30 + 0.70 * clamp(normal.y, 0.0, 1.0);
+    let day = smoothstep(-0.10, 0.25, sun_elevation);
+    return sky * up * day * 0.16;
+}
+"#;
+
+/// WGSL voxel-DDA coloured point-light shadow helper — the GPU twin of
+/// [`dda_voxel_shadow_visibility`], capped at
+/// [`VOXEL_POINT_SHADOW_MAX_STEPS`] Amanatides-Woo cell steps.
+///
+/// Splice-ready fragment/compute library: it declares one binding,
+/// `@group(0) @binding(0) var<storage, read> voxel_bits: array<u32>` —
+/// the 1-bit packed occupancy volume in the exact
+/// `VoxelOccupancyGrid::words` layout (`word = idx >> 5`, `bit = idx & 31`,
+/// `idx = x + 64 * (z + 64 * y)`, `1` = opaque). Call
+/// `dda_voxel_shadow_visibility(from, to)` per light per fragment with
+/// `to` the light position; the returned `1.0`/`0.0` multiplies the
+/// light's colour so torches, lanterns, held lights and burning mobs cast
+/// crisp voxel shadows. Out-of-volume cells, degenerate rays and step
+/// exhaustion all return `1.0`.
+pub const VOXEL_POINT_SHADOW_WGSL: &str = r#"
+// Megu voxel-DDA coloured point-light shadow helper (max 16 steps).
+// Bit-packed 64^3 opaque-voxel occupancy grid, identical layout to
+// VoxelOccupancyGrid::words / dda_voxel_shadow_visibility on the CPU side.
+
+@group(0) @binding(0) var<storage, read> voxel_bits: array<u32>;
+
+const VOXEL_DIM: i32 = 64;
+const VOXEL_WORDS: u32 = 8192u;
+const BIG_T: f32 = 3.402823e+38;
+const DDA_EPS: f32 = 1e-6;
+const MAX_STEPS: u32 = 16u;
+
+fn dda_voxel_opaque(v: vec3<i32>) -> bool {
+    if (any(v < vec3<i32>(0)) || any(v >= vec3<i32>(VOXEL_DIM))) {
+        return false;
+    }
+    let idx = u32(v.x + VOXEL_DIM * (v.z + VOXEL_DIM * v.y));
+    if (idx >= VOXEL_WORDS * 32u) {
+        return false;
+    }
+    return ((voxel_bits[idx >> 5u] >> (idx & 31u)) & 1u) != 0u;
+}
+
+// Amanatides-Woo 3D DDA, line-for-line identical to
+// dda_voxel_shadow_visibility(): same start/end cells, same lowest-axis
+// tie-break, same 16-step cap, same open-boundary exit.
+fn dda_voxel_shadow_visibility(from: vec3<f32>, to: vec3<f32>) -> f32 {
+    let d = to - from;
+    let len = length(d);
+    if (!(len > DDA_EPS && len < BIG_T)) {
+        return 1.0;
+    }
+    let dir = d / len;
+    var cell = vec3<i32>(floor(from));
+    let end_cell = vec3<i32>(floor(to));
+    var cell_step = vec3<i32>(0);
+    var t_delta = vec3<f32>(BIG_T);
+    var t_max = vec3<f32>(BIG_T);
+    for (var a = 0; a < 3; a++) {
+        if (dir[a] > DDA_EPS) {
+            cell_step[a] = 1;
+            t_delta[a] = 1.0 / dir[a];
+            t_max[a] = (f32(cell[a]) + 1.0 - from[a]) / dir[a];
+        } else if (dir[a] < -DDA_EPS) {
+            cell_step[a] = -1;
+            t_delta[a] = -1.0 / dir[a];
+            t_max[a] = (f32(cell[a]) - from[a]) / dir[a];
+        }
+    }
+    for (var i = 0u; i < MAX_STEPS; i++) {
+        if (cell == end_cell) {
+            return 1.0;
+        }
+        if (dda_voxel_opaque(cell)) {
+            return 0.0;
+        }
+        var axis = 0;
+        var t_next = t_max.x;
+        if (t_max.y < t_next) {
+            axis = 1;
+            t_next = t_max.y;
+        }
+        if (t_max.z < t_next) {
+            axis = 2;
+        }
+        cell[axis] = cell[axis] + cell_step[axis];
+        t_max[axis] = t_max[axis] + t_delta[axis];
+        if (any(cell < vec3<i32>(0)) || any(cell >= vec3<i32>(VOXEL_DIM))) {
+            return 1.0;
+        }
+    }
+    return 1.0;
+}
+"#;
+
 /// Edge-adaptive 5-tap spatial sharpening for a fixed render-scale preset.
 /// A fullscreen triangle upscales the sub-native scene target; sharpening
 /// is gated by local luma contrast and halo-clamped so it crisps block
@@ -3663,5 +4124,216 @@ mod megu_natural_shadow_tests {
             let wetness = compute_sky_rain_wetness(hostile, hostile, hostile);
             assert!(wetness.is_finite() && (0.0..=1.0).contains(&wetness));
         }
+    }
+}
+
+#[cfg(test)]
+mod natural_optics_tests {
+    use super::*;
+
+    /// (a) Backlit foliage SSS peaks when the view looks through leaves
+    /// toward the sun and is exactly zero in a sealed cave.
+    #[test]
+    fn foliage_sss_peaks_toward_sun_and_never_lights_sealed_caves() {
+        let albedo = [0.2, 0.7, 0.15]; // resolved leaf colour, e.g. tinted oak
+        let sun = [0.0, 0.3, 0.95]; // mostly horizontal, slightly up
+        let sun_color = [1.0, 0.95, 0.85];
+        let view_toward_sun = [-0.05, -0.1, -0.99]; // camera behind the leaf
+        let view_away = [0.0, 0.0, 0.99];
+
+        let toward = foliage_backlit_sss(
+            albedo,
+            sun,
+            view_toward_sun,
+            15.0,
+            1.0,
+            sun_color,
+            0.8,
+        );
+        let away = foliage_backlit_sss(albedo, sun, view_away, 15.0, 1.0, sun_color, 0.8);
+        assert!(
+            toward.iter().all(|c| c.is_finite() && *c > 0.0),
+            "backlit leaves must glow: {toward:?}"
+        );
+        assert!(
+            toward.iter().zip(away.iter()).all(|(t, a)| t > a),
+            "SSS must peak toward the sun: toward={toward:?} away={away:?}"
+        );
+        // Colour comes from the resolved albedo × sun colour — a blossom
+        // tree's pink and an oak's green both ride their own channel.
+        assert!(toward[1] > toward[0] && toward[1] > toward[2]);
+
+        for sky in [0.0, -1.0, f32::NAN] {
+            let sealed = foliage_backlit_sss(albedo, sun, view_toward_sun, sky, 1.0, sun_color, 0.8);
+            assert_eq!(sealed, [0.0; 3], "sky_light={sky} must be sealed");
+        }
+        // Partial sky dims smoothly; full shadow factor zeroes it.
+        let dim = foliage_backlit_sss(albedo, sun, view_toward_sun, 4.0, 1.0, sun_color, 0.8);
+        assert!(dim.iter().all(|c| *c < toward[1]));
+        let shadowed = foliage_backlit_sss(albedo, sun, view_toward_sun, 15.0, 0.0, sun_color, 0.8);
+        assert_eq!(shadowed, [0.0; 3]);
+        // Hostile scalars fail closed, never NaN.
+        let hostile = foliage_backlit_sss(
+            [f32::NAN; 3],
+            sun,
+            view_toward_sun,
+            15.0,
+            1.0,
+            sun_color,
+            f32::INFINITY,
+        );
+        assert!(hostile.iter().all(|c| c.is_finite() && *c >= 0.0));
+    }
+
+    /// (b) Water wave normals stay finite/unit with positive Y everywhere;
+    /// caustics stay finite, bounded, and deepen with shallower water.
+    #[test]
+    fn water_optics_stay_finite_normalized_and_bounded() {
+        for x in [-50.0f32, 0.0, 17.25, 300.5] {
+            for z in [-50.0f32, 0.0, 9.75, 300.5] {
+                for t in [0.0f32, 1.3, 40.0] {
+                    let n = water_wave_normal([x, z], t, 1.0);
+                    let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                    assert!(n.iter().all(|c| c.is_finite()), "non-finite normal at {x},{z},{t}");
+                    assert!((len - 1.0).abs() < 1.0e-5, "normal not unit: {n:?}");
+                    assert!(n[1] > 0.0, "wave normal must never flip underwater");
+                    let c = water_caustics_intensity([x, z], t, 1.0, 1.0);
+                    assert!(c.is_finite() && (0.0..=0.5).contains(&c), "caustic {c}");
+                }
+            }
+        }
+        let p = [12.0f32, -4.0];
+        let shallow = water_caustics_intensity(p, 7.0, 0.0, 1.0);
+        let deep = water_caustics_intensity(p, 7.0, 6.0, 1.0);
+        assert!(deep <= shallow, "deep water must attenuate caustics");
+        assert_eq!(water_caustics_intensity(p, 7.0, 1.0, 0.0), 0.0);
+        for hostile in [f32::NAN, f32::INFINITY] {
+            let n = water_wave_normal([hostile, 0.0], 1.0, 1.0);
+            assert_eq!(n, [0.0, 1.0, 0.0]);
+            assert_eq!(water_caustics_intensity([hostile, 0.0], 1.0, 1.0, 1.0), 0.0);
+        }
+    }
+
+    /// (c) Wet-rock specular is exactly the identity at dry and stays
+    /// bounded at grazing angles when wet.
+    #[test]
+    fn wet_rock_specular_is_identity_when_dry_and_bounded_when_wet() {
+        assert_eq!(wet_surface_specular(0.0, 0.2, 1.0), (1.0, 0.0));
+        assert_eq!(wet_surface_specular(-1.0, 0.2, 1.0), (1.0, 0.0));
+        for wet in [0.25f32, 0.7, 1.0] {
+            for ndv in [0.0f32, 0.3, 1.0] {
+                for ndh in [0.0f32, 0.6, 1.0] {
+                    let (rough, sheen) = wet_surface_specular(wet, ndv, ndh);
+                    assert!(rough.is_finite() && (0.2..=1.0).contains(&rough));
+                    assert!(sheen.is_finite() && (0.0..=1.0).contains(&sheen));
+                    assert!(rough < 1.0, "wet rock must smooth its roughness");
+                }
+            }
+        }
+        // Grazing + aligned half-vector is the strongest sheen.
+        let (_, grazing) = wet_surface_specular(1.0, 0.0, 1.0);
+        let (_, head_on) = wet_surface_specular(1.0, 1.0, 1.0);
+        assert!(grazing > head_on);
+        assert!(grazing <= 1.0);
+        for hostile in [f32::NAN, f32::INFINITY, -f32::INFINITY] {
+            let (rough, sheen) = wet_surface_specular(hostile, hostile, hostile);
+            assert!(rough.is_finite() && sheen.is_finite());
+        }
+    }
+
+    /// Hemisphere sky-bounce GI: zero in sealed caves, subtle lift for
+    /// up-facing cave mouths under daylight.
+    #[test]
+    fn hemisphere_bounce_never_lights_sealed_caves() {
+        assert_eq!(hemisphere_sky_bounce([0.0, 1.0, 0.0], 0.0, 1.0), 0.0);
+        assert_eq!(hemisphere_sky_bounce([0.0, 1.0, 0.0], f32::NAN, 1.0), 0.0);
+        let open = hemisphere_sky_bounce([0.0, 1.0, 0.0], 15.0, 1.0);
+        let wall = hemisphere_sky_bounce([1.0, 0.0, 0.0], 15.0, 1.0);
+        let night = hemisphere_sky_bounce([0.0, 1.0, 0.0], 15.0, -1.0);
+        assert!(open > 0.0 && open <= 0.2, "open sky bounce {open}");
+        assert!(open > wall, "up-facing surfaces bounce more sky");
+        assert_eq!(night, 0.0, "no sun elevation means no sky bounce");
+    }
+
+    /// (d) Voxel-DDA point-light shadows: clear air is fully lit, an opaque
+    /// block between surface and light is fully shadowed, and every
+    /// degenerate/out-of-range case fails open to 1.0.
+    #[test]
+    fn dda_voxel_shadow_visibility_clear_open_blocked() {
+        let mut words = vec![0u32; 8192];
+        let from = [10.5f32, 10.5, 10.5];
+        let to = [30.5f32, 10.5, 10.5]; // +x ray, 20 cells
+        assert_eq!(dda_voxel_shadow_visibility(&words, from, to), 1.0);
+
+        // Opaque cell (20, 10, 10): idx = 20 + 64*(10 + 64*10) = 41620.
+        let idx = 41620usize;
+        words[idx >> 5] |= 1u32 << (idx & 31);
+        assert_eq!(dda_voxel_shadow_visibility(&words, from, to), 0.0);
+
+        // A ray that stops before the block stays lit.
+        assert_eq!(
+            dda_voxel_shadow_visibility(&words, from, [18.5, 10.5, 10.5]),
+            1.0
+        );
+        // The light's own cell never occludes itself.
+        assert_eq!(
+            dda_voxel_shadow_visibility(&words, [19.5, 10.5, 10.5], [20.5, 10.5, 10.5]),
+            1.0
+        );
+        // Diagonal occlusion resolves too: the (5.5,10.5,10.5)->(15.5,10.5,15.5)
+        // ray crosses cell (10,10,12) — idx = 10 + 64*(12 + 64*10) = 41738.
+        words.fill(0);
+        let idx2 = 41738usize;
+        words[idx2 >> 5] |= 1u32 << (idx2 & 31);
+        assert_eq!(
+            dda_voxel_shadow_visibility(&words, [5.5, 10.5, 10.5], [15.5, 10.5, 15.5]),
+            0.0
+        );
+
+        // Fail-open cases: degenerate, non-finite, outside the volume, and
+        // beyond the 16-step budget all return 1.0.
+        words.fill(0);
+        assert_eq!(dda_voxel_shadow_visibility(&words, from, from), 1.0);
+        assert_eq!(
+            dda_voxel_shadow_visibility(&words, [f32::NAN, 0.0, 0.0], to),
+            1.0
+        );
+        assert_eq!(
+            dda_voxel_shadow_visibility(&words, [-5.5, 10.5, 10.5], [-1.5, 10.5, 10.5]),
+            1.0
+        );
+        assert_eq!(
+            dda_voxel_shadow_visibility(&words, from, [200.5, 10.5, 10.5]),
+            1.0,
+            "a ray longer than the step budget must fail open"
+        );
+        // Missing words read as air.
+        assert_eq!(dda_voxel_shadow_visibility(&[], from, to), 1.0);
+    }
+
+    /// The WGSL twins exist, stay inside their own consts, and carry the
+    /// same step cap / bit layout as the CPU reference.
+    #[test]
+    fn wgsl_optics_blocks_carry_the_cpu_contract() {
+        for (name, src) in [
+            ("optics", MEGU_ENHANCED_OPTICS_WGSL),
+            ("voxel_shadow", VOXEL_POINT_SHADOW_WGSL),
+        ] {
+            assert!(!src.trim().is_empty(), "{name} block is empty");
+        }
+        // Tier-neutral by contract: the optics block names no preset and
+        // gates purely on the caller's `env.tone.x` lane.
+        assert!(MEGU_ENHANCED_OPTICS_WGSL.contains("enhanced tier"));
+        assert!(MEGU_ENHANCED_OPTICS_WGSL.contains("fn foliage_backlit_sss"));
+        assert!(MEGU_ENHANCED_OPTICS_WGSL.contains("fn water_wave_normal"));
+        assert!(MEGU_ENHANCED_OPTICS_WGSL.contains("fn water_caustics_intensity"));
+        assert!(MEGU_ENHANCED_OPTICS_WGSL.contains("fn wet_surface_specular"));
+        assert!(MEGU_ENHANCED_OPTICS_WGSL.contains("fn hemisphere_sky_bounce"));
+        assert!(VOXEL_POINT_SHADOW_WGSL.contains("fn dda_voxel_shadow_visibility"));
+        assert!(VOXEL_POINT_SHADOW_WGSL.contains("MAX_STEPS: u32 = 16u"));
+        assert!(VOXEL_POINT_SHADOW_WGSL.contains("idx >> 5u"));
+        assert!(VOXEL_POINT_SHADOW_WGSL.contains("idx & 31u"));
+        // The voxel-DDA WGSL must not drag in the opaque-shadow-map lane.
+        assert!(!VOXEL_POINT_SHADOW_WGSL.contains("shadow_map"));
     }
 }
