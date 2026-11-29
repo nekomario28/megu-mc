@@ -2059,8 +2059,8 @@ pub fn stage_builtin_entity_held_item(
     }
     let quads = resolve_builtin_entity_item_mesh(vm.held_item_name.as_deref()?, color_hint)?;
     // The arm model only shapes the bare-arm cuboid, so `HeldItem` reuses the
-    // hand chain's item placement without it.
-    let transform = viewmodel_transform_chain_with(vm, ArmModel::Wide, offhand, model).compose();
+    // canonical right-hand item placement and mirrors X once below for offhand.
+    let transform = viewmodel_transform_chain_with(vm, ArmModel::Wide, false, model).compose();
     let color = held_color(vm);
     let mut writer = GeometryWriter {
         vertices,

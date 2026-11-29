@@ -4192,7 +4192,7 @@ mod tests {
             ),
             (
                 "assets/minecraft/textures/trims/color_palette.png".to_owned(),
-                rgba_png(3, 1, &trim_row()),
+                rgba_png(2, 1, &trim_row()[..8]),
                 false,
             ),
             (
@@ -4233,24 +4233,14 @@ mod tests {
     #[test]
     fn armor_trim_atlas_synthesizes_paletted_sprites_from_jar() {
         let iron = rgba_png(
-            3,
+            2,
             1,
-            &[
-                [10, 10, 200, 255],
-                [200, 200, 10, 255],
-                [50, 50, 50, 255],
-            ]
-            .concat(),
+            &[[10, 10, 200, 255], [200, 200, 10, 255]].concat(),
         );
         let gold = rgba_png(
-            3,
+            2,
             1,
-            &[
-                [250, 250, 0, 255],
-                [0, 250, 250, 255],
-                [60, 60, 60, 255],
-            ]
-            .concat(),
+            &[[250, 250, 0, 255], [0, 250, 250, 255]].concat(),
         );
         let jar = armor_trims_jar(ARMOR_TRIMS_DOC, &iron, &gold);
 
@@ -4306,35 +4296,20 @@ mod tests {
             "permutations":{"iron":"trims/iron"},
             "textures":["trims/models/armor/helmet_trim"]}]}"#;
         let pack_iron = rgba_png(
-            3,
+            2,
             1,
-            &[
-                [1, 2, 3, 255],
-                [4, 5, 6, 255],
-                [7, 8, 9, 255],
-            ]
-            .concat(),
+            &[[1, 2, 3, 255], [4, 5, 6, 255]].concat(),
         );
         let pack = armor_trims_jar(pack_doc, &pack_iron, &solid_png(0, 0, 0, 255));
         let base_iron = rgba_png(
-            3,
+            2,
             1,
-            &[
-                [10, 10, 200, 255],
-                [200, 200, 10, 255],
-                [50, 50, 50, 255],
-            ]
-            .concat(),
+            &[[10, 10, 200, 255], [200, 200, 10, 255]].concat(),
         );
         let base_gold = rgba_png(
-            3,
+            2,
             1,
-            &[
-                [250, 250, 0, 255],
-                [0, 250, 250, 255],
-                [60, 60, 60, 255],
-            ]
-            .concat(),
+            &[[250, 250, 0, 255], [0, 250, 250, 255]].concat(),
         );
         let jar = armor_trims_jar(ARMOR_TRIMS_DOC, &base_iron, &base_gold);
 

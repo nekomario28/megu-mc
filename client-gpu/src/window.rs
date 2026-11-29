@@ -20602,6 +20602,7 @@ mod tests {
         let wheel_up = winit::event::MouseScrollDelta::LineDelta(0.0, 1.0);
 
         app.ui.navigate(Screen::Settings(SettingsTab::Controls));
+        app.ui.settings_layout = megu_ui::state::SettingsLayoutMode::MeguTabbed;
         assert!(app.scroll_menu_from_wheel(wheel_down));
         assert!(app.ui.menu_scroll.settings_controls > 0);
         let scrolled = app.ui.menu_scroll.settings_controls;
