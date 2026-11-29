@@ -1348,6 +1348,652 @@ fn report(reason: &str) {
     eprintln!("megu-client: client graphics facts: {reason}");
 }
 
+// ---------------------------------------------------------------------------
+// assets/vanilla_world_facts_1211.json: the world-side facts
+// ---------------------------------------------------------------------------
+
+/// World-facts artifact file name, inside the host's `assets/` directory.
+pub const WORLD_ARTIFACT: &str = "vanilla_world_facts_1211.json";
+/// World-facts artifact path relative to the repository (or game) root.
+pub const WORLD_ARTIFACT_RELATIVE: &str = "assets/vanilla_world_facts_1211.json";
+/// The generator the world-facts artifact header must name.
+pub const WORLD_GENERATOR: &str = "tools/vanilla_world_facts.py";
+/// Generator epoch this reader understands for the world-facts artifact. The
+/// extractor bumps it on a section shape change, so an artifact from another
+/// epoch fails closed instead of being misread.
+pub const SUPPORTED_WORLD_EXTRACTOR_VERSION: u64 = 1;
+
+/// The four world sections this reader needs. Each must name its derivation in
+/// the artifact, exactly like the graphics sections do: the whole point of the
+/// file is that no row here was typed from memory.
+const WORLD_SECTIONS: [&str; 4] = [
+    "biome_visuals",
+    "map_decorations",
+    "entity_types",
+    "mob_variants",
+];
+
+/// One biome's effects colours and climate, straight out of
+/// `data/minecraft/worldgen/biome/*.json`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BiomeVisual {
+    /// `effects.sky_color`, `0xRRGGBB`.
+    pub sky_color: i32,
+    /// `effects.fog_color`, `0xRRGGBB`.
+    pub fog_color: i32,
+    /// `effects.water_color`, `0xRRGGBB`.
+    pub water_color: i32,
+    /// `effects.water_fog_color`, `0xRRGGBB`.
+    pub water_fog_color: i32,
+    /// `effects.grass_color`, when the biome overrides the colormap.
+    pub grass_color_override: Option<i32>,
+    /// `effects.foliage_color`, when the biome overrides the colormap.
+    pub foliage_color_override: Option<i32>,
+    /// `effects.grass_color_modifier`; `"none"` when the biome names none.
+    pub grass_color_modifier: String,
+    /// `temperature`.
+    pub temperature: f32,
+    /// `downfall`.
+    pub downfall: f32,
+    /// `has_precipitation`.
+    pub has_precipitation: bool,
+}
+
+/// One `MapDecorationTypes` registration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MapDecoration {
+    /// The `MapDecorationTypes` constant name (`PLAYER`).
+    pub constant: String,
+    /// Registry id (`minecraft:player`).
+    pub id: String,
+    /// Sprite name inside `textures/map/decorations/`.
+    pub sprite: String,
+    /// `MapColor` id the decoration renders with; `-1` for none.
+    pub map_color: i32,
+    /// `showOnItemFrame` from the record components.
+    pub show_on_item_frame: bool,
+    /// `trackCount` from the record components.
+    pub track_count: bool,
+    /// `explorationMapElement`, absent on the registrations that do not set it.
+    pub exploration_map_element: Option<bool>,
+}
+
+/// One `EntityType` registration's `EntityType.Builder` values.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EntityTypeFacts {
+    /// Registry id (`minecraft:allay`).
+    pub id: String,
+    /// `sized(width, height)` width.
+    pub width: f32,
+    /// `sized(width, height)` height.
+    pub height: f32,
+    /// `eyeHeight`, when the builder sets one.
+    pub eye_height: Option<f32>,
+    /// `MobCategory` the factory names.
+    pub category: String,
+    /// `fireImmune()` was called.
+    pub fire_immune: bool,
+    /// `clientTrackingRange` in chunks (the builder default when unset).
+    pub client_tracking_range: i32,
+}
+
+/// One variant of one mob family, in registration order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MobVariant {
+    /// Registry or enum id (`minecraft:pale`).
+    pub id: String,
+    /// The enum constant or registry key name (`PALE`).
+    pub constant: String,
+    /// Enum ordinal, for the families that are enums.
+    pub ordinal: Option<i32>,
+    /// `CatVariant`/`FrogVariant` texture member.
+    pub texture: Option<String>,
+    /// `Boat.Type`'s plank block.
+    pub plank_block: Option<String>,
+    /// Data-driven wolf variant assets.
+    pub wild_texture: Option<String>,
+    /// Data-driven wolf variant assets.
+    pub tame_texture: Option<String>,
+    /// Data-driven wolf variant assets.
+    pub angry_texture: Option<String>,
+    /// The `biomes` tag or id a wolf variant selects on.
+    pub biomes: Option<String>,
+}
+
+/// One mob variant family: a registry (`cat`, `frog`, `wolf`) or an enum
+/// (`axolotl`, `boat`, `fox`, ...), in declaration order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MobVariantFamily {
+    /// The mapped class the rows were read from.
+    pub class: String,
+    /// `registry` or `enum`.
+    pub kind: String,
+    /// Number of variants the extractor declared.
+    pub count: usize,
+    /// The ids the family falls back to when no variant is synced.
+    pub spawn_fallback: Vec<String>,
+    /// The variants, in registration order.
+    pub entries: Vec<MobVariant>,
+}
+
+/// The parsed world-facts artifact.
+///
+/// The world-side sibling of [`VisualFacts`]: per-biome effects colours and
+/// climate, the map decoration table, every entity type's dimensions and
+/// tracking range, and the mob variant registries in declaration order. A
+/// consumer that cannot read a fact renders the documented no-fact path (the
+/// default biome colours, no decoration, a default-sized entity), and
+/// [`active_world_facts`] answers `None` with
+/// [`world_facts_unavailable_reason`] saying why.
+#[derive(Debug)]
+pub struct WorldFacts {
+    source: FactsSource,
+    biomes: BTreeMap<String, BiomeVisual>,
+    map_decorations: Vec<MapDecoration>,
+    decoration_by_id: BTreeMap<String, usize>,
+    entity_types: BTreeMap<String, EntityTypeFacts>,
+    mob_variants: BTreeMap<String, MobVariantFamily>,
+}
+
+impl WorldFacts {
+    pub fn source(&self) -> &FactsSource {
+        &self.source
+    }
+
+    /// One biome's effects colours and climate by registry id
+    /// (`minecraft:plains`).
+    pub fn biome_visuals(&self, id: &str) -> Option<&BiomeVisual> {
+        self.biomes.get(id)
+    }
+
+    /// How many biomes the artifact carries.
+    pub fn biome_visual_count(&self) -> usize {
+        self.biomes.len()
+    }
+
+    /// Every biome in registry-id order.
+    pub fn biomes(&self) -> impl Iterator<Item = (&str, &BiomeVisual)> {
+        self.biomes.iter().map(|(id, visual)| (id.as_str(), visual))
+    }
+
+    /// The `index`-th map decoration in `MapDecorationTypes` declaration order.
+    pub fn map_decoration(&self, index: usize) -> Option<&MapDecoration> {
+        self.map_decorations.get(index)
+    }
+
+    /// The map decoration registered under `id` (`minecraft:player`).
+    pub fn map_decoration_by_id(&self, id: &str) -> Option<&MapDecoration> {
+        self.decoration_by_id
+            .get(id)
+            .and_then(|index| self.map_decorations.get(*index))
+    }
+
+    /// Every map decoration in declaration order.
+    pub fn map_decorations(&self) -> &[MapDecoration] {
+        &self.map_decorations
+    }
+
+    /// One entity type's dimensions, category and tracking range by registry id
+    /// (`minecraft:allay`).
+    pub fn entity_type(&self, id: &str) -> Option<&EntityTypeFacts> {
+        self.entity_types.get(id)
+    }
+
+    /// How many entity types the artifact carries.
+    pub fn entity_type_count(&self) -> usize {
+        self.entity_types.len()
+    }
+
+    /// One mob variant family (`cat`, `wolf`, `boat`, ...).
+    pub fn mob_variant_family(&self, entity: &str) -> Option<&MobVariantFamily> {
+        self.mob_variants.get(entity)
+    }
+
+    /// The variant ids a family registers, in declaration order.
+    ///
+    /// The wire carries a variant as an ordinal or a registry id; a renderer
+    /// that needs a name asks here rather than carrying its own enum.
+    pub fn mob_variant_names(&self, entity: &str) -> Option<Vec<&str>> {
+        Some(
+            self.mob_variants
+                .get(entity)?
+                .entries
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect(),
+        )
+    }
+
+    /// One variant of one family by registry id.
+    pub fn mob_variant(&self, entity: &str, id: &str) -> Option<&MobVariant> {
+        self.mob_variants
+            .get(entity)?
+            .entries
+            .iter()
+            .find(|entry| entry.id == id)
+    }
+
+    /// Every family, in name order.
+    pub fn mob_variants(&self) -> impl Iterator<Item = (&str, &MobVariantFamily)> {
+        self.mob_variants
+            .iter()
+            .map(|(entity, family)| (entity.as_str(), family))
+    }
+}
+
+impl WorldFacts {
+    /// Parse and validate one world-facts document.
+    ///
+    /// Every provenance pin is a refusal, not a warning: another format,
+    /// version, jar or generator epoch answers different colours and
+    /// dimensions, so the document is rejected instead of half-read.
+    pub fn parse(text: &str, path: &Path) -> Result<Self, FactsError> {
+        let root = parse_json_with_limits(text, JSON_LIMITS, true)
+            .map_err(|error| FactsError::new(format!("not valid JSON: {error}")))?;
+        if !matches!(root, JsonValue::Object(_)) {
+            return Err(FactsError::new("top level is not an object"));
+        }
+        let format = number(&root, "format")?;
+        if format != SUPPORTED_FORMAT {
+            return Err(FactsError::new(format!(
+                "format {format} is not the supported {SUPPORTED_FORMAT}"
+            )));
+        }
+        let minecraft = string(&root, "minecraft")?.to_owned();
+        if minecraft != MINECRAFT {
+            return Err(FactsError::new(format!(
+                "artifact is for minecraft {minecraft}, expected {MINECRAFT}"
+            )));
+        }
+        let generated_by = string(&root, "generated_by")?.to_owned();
+        if generated_by != WORLD_GENERATOR {
+            return Err(FactsError::new(format!(
+                "artifact was generated by {generated_by:?}, expected {WORLD_GENERATOR}"
+            )));
+        }
+        let extractor_version = number(&root, "extractor_version")?;
+        if extractor_version != SUPPORTED_WORLD_EXTRACTOR_VERSION {
+            return Err(FactsError::new(format!(
+                "extractor_version {extractor_version} is not the supported \
+                 {SUPPORTED_WORLD_EXTRACTOR_VERSION}"
+            )));
+        }
+        let jar_sha1 = string(&root, "jar_sha1")?.to_owned();
+        if jar_sha1 != CLIENT_JAR_SHA1 {
+            return Err(FactsError::new(format!(
+                "artifact was derived from jar {jar_sha1}, this client reads {CLIENT_JAR_SHA1}"
+            )));
+        }
+        let source = FactsSource {
+            path: path.to_path_buf(),
+            format,
+            minecraft,
+            generated_by,
+            extractor_version,
+            jar_sha1,
+            mappings_sha256: root
+                .get("mappings_sha256")
+                .and_then(JsonValue::as_str)
+                .map(str::to_owned),
+        };
+        let derivation = root
+            .get("derivation")
+            .and_then(JsonValue::as_object)
+            .ok_or_else(|| FactsError::new("no derivation map"))?;
+        for section in WORLD_SECTIONS {
+            let named = derivation.iter().any(|(name, value)| {
+                name == section && value.as_str().is_some_and(|tier| !tier.is_empty())
+            });
+            if !named {
+                return Err(FactsError::new(format!(
+                    "section {section} names no derivation"
+                )));
+            }
+            if root.get(section).is_none() {
+                return Err(FactsError::new(format!("section {section} is missing")));
+            }
+        }
+
+        let biomes = parse_biome_visuals(root.get("biome_visuals").unwrap())?;
+        let (map_decorations, decoration_by_id) =
+            parse_map_decorations(root.get("map_decorations").unwrap())?;
+        let entity_types = parse_entity_types(root.get("entity_types").unwrap())?;
+        let mob_variants = parse_mob_variants(root.get("mob_variants").unwrap())?;
+        Ok(Self {
+            source,
+            biomes,
+            map_decorations,
+            decoration_by_id,
+            entity_types,
+            mob_variants,
+        })
+    }
+
+    /// Read one world-facts artifact from disk.
+    pub fn load(path: &Path) -> Result<Self, FactsError> {
+        let raw = std::fs::read(path)
+            .map_err(|error| FactsError::new(format!("cannot read: {error}")))?;
+        let text = std::str::from_utf8(&raw)
+            .map_err(|error| FactsError::new(format!("not UTF-8: {error}")))?;
+        Self::parse(text, path)
+    }
+}
+
+/// A signed JSON integer field; `map_color` carries `-1` for "none".
+fn signed(root: &JsonValue, key: &str) -> Result<i32, FactsError> {
+    optional_signed(root, key).ok_or_else(|| FactsError::new(format!("{key} is not an integer")))
+}
+
+fn optional_signed(root: &JsonValue, key: &str) -> Option<i32> {
+    root.get(key)
+        .and_then(JsonValue::as_f64)
+        .filter(|value| {
+            value.fract() == 0.0 && *value >= f64::from(i32::MIN) && *value <= f64::from(i32::MAX)
+        })
+        .map(|value| value as i32)
+}
+
+fn optional_float(root: &JsonValue, key: &str) -> Option<f32> {
+    root.get(key)
+        .and_then(JsonValue::as_f64)
+        .filter(|value| value.is_finite())
+        .map(|value| value as f32)
+}
+
+fn flag_field(root: &JsonValue, key: &str) -> Result<bool, FactsError> {
+    root.get(key)
+        .and_then(JsonValue::as_bool)
+        .ok_or_else(|| FactsError::new(format!("{key} is not a boolean")))
+}
+
+fn optional_text(root: &JsonValue, key: &str) -> Option<String> {
+    root.get(key).and_then(JsonValue::as_str).map(str::to_owned)
+}
+
+fn parse_biome_visuals(section: &JsonValue) -> Result<BTreeMap<String, BiomeVisual>, FactsError> {
+    let count = number(section, "count")?;
+    let entries = section
+        .get("entries")
+        .and_then(JsonValue::as_object)
+        .ok_or_else(|| FactsError::new("biome_visuals: no entries object"))?;
+    if entries.len() as u64 != count {
+        return Err(FactsError::new(format!(
+            "biome_visuals: count {count} disagrees with {} entries",
+            entries.len()
+        )));
+    }
+    let mut biomes = BTreeMap::new();
+    for (id, entry) in entries {
+        if !id.contains(':') {
+            return Err(FactsError::new(format!(
+                "biome_visuals: {id:?} is not a namespaced id"
+            )));
+        }
+        let visual = BiomeVisual {
+            sky_color: signed(entry, "sky_color")?,
+            fog_color: signed(entry, "fog_color")?,
+            water_color: signed(entry, "water_color")?,
+            water_fog_color: signed(entry, "water_fog_color")?,
+            grass_color_override: optional_signed(entry, "grass_color_override"),
+            foliage_color_override: optional_signed(entry, "foliage_color_override"),
+            grass_color_modifier: entry
+                .get("grass_color_modifier")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("none")
+                .to_owned(),
+            temperature: float(entry, "temperature")?,
+            downfall: float(entry, "downfall")?,
+            has_precipitation: flag_field(entry, "has_precipitation")?,
+        };
+        biomes.insert(id.clone(), visual);
+    }
+    if biomes.is_empty() {
+        return Err(FactsError::new("biome_visuals: no entries"));
+    }
+    Ok(biomes)
+}
+
+fn parse_map_decorations(
+    section: &JsonValue,
+) -> Result<(Vec<MapDecoration>, BTreeMap<String, usize>), FactsError> {
+    let rows = section
+        .as_array()
+        .ok_or_else(|| FactsError::new("map_decorations: not an array"))?;
+    if rows.is_empty() {
+        return Err(FactsError::new("map_decorations: no rows"));
+    }
+    let mut decorations = Vec::with_capacity(rows.len());
+    let mut by_id = BTreeMap::new();
+    for row in rows {
+        let id = string(row, "id")?.to_owned();
+        let sprite = string(row, "sprite")?.to_owned();
+        if sprite.is_empty() {
+            return Err(FactsError::new(format!(
+                "map_decorations: {id} names no sprite"
+            )));
+        }
+        let decoration = MapDecoration {
+            constant: string(row, "constant")?.to_owned(),
+            id: id.clone(),
+            sprite,
+            map_color: signed(row, "map_color")?,
+            show_on_item_frame: flag_field(row, "show_on_item_frame")?,
+            track_count: flag_field(row, "track_count")?,
+            exploration_map_element: row
+                .get("exploration_map_element")
+                .and_then(JsonValue::as_bool),
+        };
+        if by_id.insert(id.clone(), decorations.len()).is_some() {
+            return Err(FactsError::new(format!(
+                "map_decorations: {id} is registered twice"
+            )));
+        }
+        decorations.push(decoration);
+    }
+    Ok((decorations, by_id))
+}
+
+fn parse_entity_types(
+    section: &JsonValue,
+) -> Result<BTreeMap<String, EntityTypeFacts>, FactsError> {
+    let rows = section
+        .as_array()
+        .ok_or_else(|| FactsError::new("entity_types: not an array"))?;
+    if rows.is_empty() {
+        return Err(FactsError::new("entity_types: no rows"));
+    }
+    let mut types = BTreeMap::new();
+    for row in rows {
+        let id = string(row, "id")?.to_owned();
+        let width = float(row, "width")?;
+        let height = float(row, "height")?;
+        // `createNothing` registrations (`marker`, `lightning_bolt`, the
+        // display entities) are sized zero, so a negative axis is the defect,
+        // not a zero one.
+        if width < 0.0 || height < 0.0 {
+            return Err(FactsError::new(format!(
+                "entity_types: {id} has a negative size"
+            )));
+        }
+        let facts = EntityTypeFacts {
+            id: id.clone(),
+            width,
+            height,
+            eye_height: optional_float(row, "eye_height"),
+            category: string(row, "category")?.to_owned(),
+            fire_immune: flag_field(row, "fire_immune")?,
+            client_tracking_range: signed(row, "client_tracking_range")?,
+        };
+        if types.insert(id.clone(), facts).is_some() {
+            return Err(FactsError::new(format!(
+                "entity_types: {id} is registered twice"
+            )));
+        }
+    }
+    Ok(types)
+}
+
+fn parse_mob_variants(
+    section: &JsonValue,
+) -> Result<BTreeMap<String, MobVariantFamily>, FactsError> {
+    let families = section
+        .as_object()
+        .ok_or_else(|| FactsError::new("mob_variants: not an object"))?;
+    if families.is_empty() {
+        return Err(FactsError::new("mob_variants: no families"));
+    }
+    let mut out = BTreeMap::new();
+    for (family, value) in families {
+        let class = string(value, "class")?.to_owned();
+        let kind = string(value, "kind")?.to_owned();
+        let count = number(value, "count")?;
+        let rows = value
+            .get("entries")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| FactsError::new(format!("mob_variants: {family} has no entries")))?;
+        if rows.len() as u64 != count {
+            return Err(FactsError::new(format!(
+                "mob_variants: {family} count {count} disagrees with {} entries",
+                rows.len()
+            )));
+        }
+        let spawn_fallback = value
+            .get("spawn_fallback")
+            .and_then(JsonValue::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut entries = Vec::with_capacity(rows.len());
+        let mut seen = std::collections::BTreeSet::new();
+        for row in rows {
+            let id = string(row, "id")?.to_owned();
+            if !seen.insert(id.clone()) {
+                return Err(FactsError::new(format!(
+                    "mob_variants: {family} registers {id} twice"
+                )));
+            }
+            let assets = row.get("assets");
+            entries.push(MobVariant {
+                id: id.clone(),
+                constant: string(row, "constant")?.to_owned(),
+                ordinal: optional_signed(row, "ordinal"),
+                texture: optional_text(row, "texture"),
+                plank_block: optional_text(row, "plank_block"),
+                wild_texture: variant_asset(assets, "wild"),
+                tame_texture: variant_asset(assets, "tame"),
+                angry_texture: variant_asset(assets, "angry"),
+                biomes: optional_text(row, "biomes"),
+            });
+        }
+        out.insert(
+            family.clone(),
+            MobVariantFamily {
+                class,
+                kind,
+                count: count as usize,
+                spawn_fallback,
+                entries,
+            },
+        );
+    }
+    Ok(out)
+}
+
+fn variant_asset(assets: Option<&JsonValue>, kind: &str) -> Option<String> {
+    assets
+        .and_then(|assets| assets.get(kind))
+        .and_then(JsonValue::as_str)
+        .map(str::to_owned)
+}
+
+/// A process-wide cache slot for the world facts: either the validated
+/// document or why it is absent.
+enum WorldSlot {
+    Loaded(&'static WorldFacts),
+    Missing(String),
+}
+
+static ACTIVE_WORLD: OnceLock<WorldSlot> = OnceLock::new();
+
+/// Install the world facts from one host assets directory, or return the ones
+/// already installed. `assets_dir` is the directory that holds the artifact
+/// (the repository `assets/`, or `<game dir>/assets`).
+pub fn install_world_facts_from_assets_dir(assets_dir: &Path) -> Option<&'static WorldFacts> {
+    match install_world(&[assets_dir.join(WORLD_ARTIFACT)]) {
+        WorldSlot::Loaded(facts) => Some(facts),
+        WorldSlot::Missing(_) => None,
+    }
+}
+
+/// The process-wide world facts, loaded from the standard asset roots on first
+/// use.
+pub fn active_world_facts() -> Option<&'static WorldFacts> {
+    match install_world(&[]) {
+        WorldSlot::Loaded(facts) => Some(facts),
+        WorldSlot::Missing(_) => None,
+    }
+}
+
+/// Why [`active_world_facts`] has no facts, once it has been probed.
+pub fn world_facts_unavailable_reason() -> Option<&'static str> {
+    match ACTIVE_WORLD.get() {
+        Some(WorldSlot::Missing(reason)) => Some(reason.as_str()),
+        _ => None,
+    }
+}
+
+fn install_world(extra: &[PathBuf]) -> &'static WorldSlot {
+    ACTIVE_WORLD.get_or_init(|| {
+        let mut candidates: Vec<PathBuf> = extra.to_vec();
+        candidates.extend(world_default_candidates());
+        let mut searched: Vec<String> = Vec::new();
+        for candidate in candidates {
+            searched.push(candidate.display().to_string());
+            if !candidate.is_file() {
+                continue;
+            }
+            return match WorldFacts::load(&candidate) {
+                Ok(facts) => WorldSlot::Loaded(Box::leak(Box::new(facts))),
+                Err(error) => {
+                    let reason = format!("{}: {error}", candidate.display());
+                    report_world(&reason);
+                    WorldSlot::Missing(reason)
+                }
+            };
+        }
+        let reason = format!(
+            "{WORLD_ARTIFACT_RELATIVE} not found (searched {}); biome colours, map \
+             decorations, entity dimensions and mob variant names are unavailable until \
+             it is generated",
+            searched.join(", ")
+        );
+        report_world(&reason);
+        WorldSlot::Missing(reason)
+    })
+}
+
+fn world_default_candidates() -> Vec<PathBuf> {
+    let mut paths = vec![
+        PathBuf::from(WORLD_ARTIFACT_RELATIVE),
+        PathBuf::from(format!("../{WORLD_ARTIFACT_RELATIVE}")),
+    ];
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(4) {
+            paths.push(ancestor.join(WORLD_ARTIFACT_RELATIVE));
+        }
+    }
+    paths
+}
+
+/// One line, once per process: a missing world artifact is a defect too.
+fn report_world(reason: &str) {
+    eprintln!("megu-client: vanilla world facts: {reason}");
+}
+
 #[cfg(test)]
 pub(crate) mod test_fixture {
     use super::*;
@@ -1715,5 +2361,242 @@ mod tests {
         // Without the section the derivation check fires first.
         let missing = artifact().replace(r#""item_use": {"#, r#""item_use_unused": {"#);
         assert!(VisualFacts::parse(&missing, Path::new("x")).is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // assets/vanilla_world_facts_1211.json
+    // -----------------------------------------------------------------------
+
+    /// The world-facts artifact is a local generator output (`assets/**` is
+    /// gitignored), so a checkout without it prints why the artifact-driven
+    /// assertions skip instead of passing them silently.
+    fn world_artifact() -> Option<String> {
+        let path =
+            Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/")).join(WORLD_ARTIFACT);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Some(text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("skip: {} is not generated", path.display());
+                None
+            }
+            Err(error) => panic!("cannot read {}: {error}", path.display()),
+        }
+    }
+
+    /// The smallest world-facts document the reader accepts, mirroring
+    /// `tools/vanilla_world_facts.py`'s shape.
+    ///
+    /// Every content value is a sentinel: a reader that still carries a
+    /// hand-written biome, decoration or entity table cannot answer
+    /// `sentry:biome`, `sentry:decoration` or `sentry:entity`, so a test that
+    /// asserts them is asserting the data path.
+    fn world_facts_document() -> String {
+        format!(
+            r#"{{"format":{SUPPORTED_FORMAT},"minecraft":"{MINECRAFT}",
+            "jar_sha1":"{CLIENT_JAR_SHA1}","generated_by":"{WORLD_GENERATOR}",
+            "extractor_version":{SUPPORTED_WORLD_EXTRACTOR_VERSION},
+            "derivation":{{"biome_visuals":"resource","map_decorations":"bytecode",
+            "entity_types":"bytecode","mob_variants":"bytecode"}},
+            "biome_visuals":{{"count":1,"entries":{{"sentry:biome":{{"sky_color":1,
+            "fog_color":2,"water_color":3,"water_fog_color":4,"grass_color_override":5,
+            "foliage_color_override":null,"grass_color_modifier":"sentry_modifier",
+            "temperature":0.25,"downfall":0.5,"has_precipitation":true}}}}}},
+            "map_decorations":[{{"constant":"SENTRY","id":"sentry:decoration",
+            "sprite":"sentry_sprite","map_color":-1,"show_on_item_frame":true,
+            "track_count":false}}],
+            "entity_types":[{{"id":"sentry:entity","width":0.75,"height":1.25,
+            "eye_height":1.0,"category":"SENTRY","fire_immune":true,
+            "client_tracking_range":12}}],
+            "mob_variants":{{"sentry":{{"class":"sentry.Class","kind":"enum","count":2,
+            "entries":[{{"id":"sentry:first","constant":"FIRST","ordinal":0}},
+            {{"id":"sentry:second","constant":"SECOND","ordinal":1}}]}}}}}}"#
+        )
+    }
+
+    #[test]
+    fn world_facts_fixture_reads_every_section() {
+        let facts = WorldFacts::parse(&world_facts_document(), Path::new("fixture.json"))
+            .expect("the fixture must parse");
+        assert_eq!(facts.biome_visual_count(), 1);
+        let biome = facts.biome_visuals("sentry:biome").expect("sentinel biome");
+        assert_eq!(
+            (
+                biome.sky_color,
+                biome.fog_color,
+                biome.water_color,
+                biome.water_fog_color
+            ),
+            (1, 2, 3, 4)
+        );
+        assert_eq!(biome.grass_color_override, Some(5));
+        assert_eq!(biome.foliage_color_override, None);
+        assert_eq!(biome.grass_color_modifier, "sentry_modifier");
+        assert_eq!((biome.temperature, biome.downfall), (0.25, 0.5));
+        assert!(biome.has_precipitation);
+
+        let decoration = facts.map_decoration(0).expect("sentinel decoration");
+        assert_eq!(decoration.constant, "SENTRY");
+        assert_eq!(decoration.sprite, "sentry_sprite");
+        assert_eq!(decoration.map_color, -1);
+        assert!(decoration.show_on_item_frame);
+        assert!(!decoration.track_count);
+        assert_eq!(
+            facts.map_decoration_by_id("sentry:decoration").map(|row| row.id.as_str()),
+            Some("sentry:decoration")
+        );
+        assert!(facts.map_decoration(1).is_none());
+
+        let entity = facts.entity_type("sentry:entity").expect("sentinel entity");
+        assert_eq!((entity.width, entity.height), (0.75, 1.25));
+        assert_eq!(entity.eye_height, Some(1.0));
+        assert_eq!(entity.category, "SENTRY");
+        assert!(entity.fire_immune);
+        assert_eq!(entity.client_tracking_range, 12);
+
+        assert_eq!(
+            facts.mob_variant_names("sentry"),
+            Some(vec!["sentry:first", "sentry:second"])
+        );
+        let family = facts.mob_variant_family("sentry").expect("sentinel family");
+        assert_eq!(family.count, 2);
+        assert_eq!(family.kind, "enum");
+        assert_eq!(family.class, "sentry.Class");
+        assert_eq!(
+            facts
+                .mob_variant("sentry", "sentry:second")
+                .and_then(|variant| variant.ordinal),
+            Some(1)
+        );
+        assert!(facts.mob_variant_names("absent").is_none());
+    }
+
+    #[test]
+    fn world_facts_artifact_rejects_drifted_jar_sha1() {
+        // The fixture pins the check without the generated file beside it.
+        let drifted_fixture = world_facts_document().replace(CLIENT_JAR_SHA1, &"0".repeat(40));
+        let error = WorldFacts::parse(&drifted_fixture, Path::new("x"))
+            .expect_err("another jar's document must be refused");
+        assert!(
+            format!("{error}").contains(CLIENT_JAR_SHA1),
+            "the refusal names the pinned jar: {error}"
+        );
+        // The real artifact carries the same header, so drifting it there is
+        // refused for the same reason.
+        if let Some(text) = world_artifact() {
+            let drifted = text.replace(CLIENT_JAR_SHA1, &"0".repeat(40));
+            assert_ne!(drifted, text, "the artifact names the pinned jar");
+            assert!(
+                WorldFacts::parse(&drifted, Path::new("x")).is_err(),
+                "a drifted artifact is refused"
+            );
+        }
+    }
+
+    #[test]
+    fn world_facts_sections_are_validated_not_absorbed() {
+        let cases = [
+            // Another format, version or generator epoch.
+            (r#""format":1"#, r#""format":99"#),
+            (MINECRAFT, "1.21.0"),
+            (WORLD_GENERATOR, "tools/other.py"),
+            (r#""extractor_version":1"#, r#""extractor_version":2"#),
+            // A section that lost its derivation tier.
+            (r#""biome_visuals":"resource""#, r#""biome_visuals":"""#),
+            // A section that is no longer present.
+            (r#""biome_visuals":{"count""#, r#""biome_visuals_unused":{"count""#),
+            // A biome table whose count disagrees with its rows.
+            (r#""count":1,"entries""#, r#""count":2,"entries""#),
+            // An entity row with a negative axis.
+            (r#""width":0.75"#, r#""width":-0.25"#),
+            // A family whose count disagrees with its rows.
+            (r#""kind":"enum","count":2"#, r#""kind":"enum","count":3"#),
+            // Two rows claiming one registry id.
+            (r#""id":"sentry:second""#, r#""id":"sentry:first""#),
+        ];
+        for (needle, replacement) in cases {
+            let tampered = world_facts_document().replacen(needle, replacement, 1);
+            assert_ne!(
+                tampered,
+                world_facts_document(),
+                "the fixture has no {needle}"
+            );
+            assert!(
+                WorldFacts::parse(&tampered, Path::new("x")).is_err(),
+                "{needle} -> {replacement} must be refused"
+            );
+        }
+        assert!(WorldFacts::parse("{}", Path::new("x")).is_err());
+        assert!(WorldFacts::parse("not json", Path::new("x")).is_err());
+    }
+
+    #[test]
+    fn world_facts_artifact_parses_the_1211_sections() {
+        let Some(text) = world_artifact() else {
+            return;
+        };
+        let facts = WorldFacts::parse(&text, Path::new("vanilla_world_facts_1211.json"))
+            .expect("the generated world facts must parse");
+        let source = facts.source();
+        assert_eq!(source.format, SUPPORTED_FORMAT);
+        assert_eq!(source.minecraft, MINECRAFT);
+        assert_eq!(source.generated_by, WORLD_GENERATOR);
+        assert_eq!(source.jar_sha1, CLIENT_JAR_SHA1);
+        assert_eq!(source.extractor_version, SUPPORTED_WORLD_EXTRACTOR_VERSION);
+
+        // Every 1.21.1 biome, with plains' own effects numbers.
+        assert_eq!(facts.biome_visual_count(), 64);
+        let plains = facts.biome_visuals("minecraft:plains").expect("plains");
+        assert_eq!(plains.sky_color, 7907327);
+        assert_eq!(plains.fog_color, 12638463);
+        assert_eq!(plains.water_color, 4159204);
+        assert_eq!(plains.grass_color_modifier, "none");
+        assert_eq!((plains.temperature, plains.downfall), (0.8, 0.4));
+        assert!(plains.has_precipitation);
+        assert!(facts.biome_visuals("minecraft:not_a_biome").is_none());
+        assert_eq!(facts.biomes().count(), 64);
+
+        // Declaration order starts at PLAYER, one of the untracked sprites.
+        let player = facts.map_decoration(0).expect("player");
+        assert_eq!(player.constant, "PLAYER");
+        assert_eq!(player.id, "minecraft:player");
+        assert_eq!(player.sprite, "player");
+        assert_eq!(player.map_color, -1);
+        assert!(player.track_count);
+        assert!(!player.show_on_item_frame);
+        assert_eq!(
+            facts.map_decoration_by_id("minecraft:frame").map(|row| row.show_on_item_frame),
+            Some(true)
+        );
+        assert!(facts.map_decoration_by_id("minecraft:absent").is_none());
+        assert_eq!(facts.map_decorations().len(), 35);
+
+        // The allay is the first `EntityType.Builder` registration.
+        let allay = facts.entity_type("minecraft:allay").expect("allay");
+        assert_eq!((allay.width, allay.height), (0.35, 0.6));
+        assert_eq!(allay.eye_height, Some(0.36));
+        assert_eq!(allay.category, "CREATURE");
+        assert!(!allay.fire_immune);
+        assert_eq!(allay.client_tracking_range, 8);
+        assert!(facts.entity_type_count() > 100);
+
+        // Mob variant families keep declaration order.
+        let cats = facts.mob_variant_names("cat").expect("cat variants");
+        assert_eq!(cats.len(), 11);
+        assert_eq!(cats[0], "minecraft:tabby");
+        assert_eq!(
+            facts.mob_variant("cat", "minecraft:tabby").and_then(|row| row.texture.as_deref()),
+            Some("entity/cat/tabby")
+        );
+        let wolves = facts.mob_variant_names("wolf").expect("wolf variants");
+        assert_eq!(wolves.len(), 9);
+        assert_eq!(
+            facts.mob_variant("wolf", "minecraft:pale").and_then(|row| row.wild_texture.as_deref()),
+            Some("minecraft:entity/wolf/wolf")
+        );
+        assert_eq!(
+            facts.mob_variant_family("wolf").map(|family| family.spawn_fallback.clone()),
+            Some(vec!["minecraft:pale".to_owned()])
+        );
+        assert!(facts.mob_variant_names("absent").is_none());
     }
 }

@@ -836,6 +836,7 @@ impl BlockTable {
     /// [`Self::load`] classifies every state's tint while it parses.
     pub fn load_for_game_dir(game_dir: &Path, blocks_json: Option<&Path>) -> Self {
         visual_facts::install_from_assets_dir(&game_dir.join("assets"));
+        visual_facts::install_world_facts_from_assets_dir(&game_dir.join("assets"));
         install_map_colors_from_assets_dir(&game_dir.join("assets"));
         let table = Self::load(Some(&game_dir.join("assets/block_states_1211.json")));
         if table.loaded_from_json {
@@ -3338,6 +3339,315 @@ fn protocol_767_visual_block_entity(kind: i32) -> Option<&'static str> {
     })
 }
 
+/// One block entity's block-state-backed visual summary.
+///
+/// [`BlockEntityVisualState`] answers the renderer families whose state is
+/// client-only (chest open counts, shulker peek, bell ringing). This sibling
+/// transports the rest of what a renderer needs: the *owning* block state's
+/// `has_book`/`facing`/`part`/`rotation`/`lit` and the block entity's decoded
+/// NBT (sign faces, campfire slots, banner layers, beacon levels). Every field
+/// names the vanilla source it comes from, so a renderer never re-derives an
+/// orientation, a text colour or a beam colour of its own.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BlockEntityVisualSnapshot {
+    /// `LecternBlock`: `HAS_BOOK` decides whether the book model renders and
+    /// `FACING` is the horizontal direction the lectern faces, in
+    /// `Direction.get2DDataValue()` order (`south` 0, `west` 1, `north` 2,
+    /// `east` 3).
+    Lectern {
+        has_book: bool,
+        facing: u8,
+    },
+    /// `CampfireBlock.FACING` (same `get2DDataValue` order), `LIT` — the flag
+    /// `CampfireRenderer` draws the flame for — and the four `Items` slots it
+    /// places over the fire.
+    Campfire {
+        facing: u8,
+        lit: bool,
+        /// Item ids by `Slot` (`0..=3`); `None` for an empty slot.
+        items: [Option<String>; 4],
+    },
+    /// A sign or hanging sign: both text faces, each face's glowing flag and
+    /// dye colour, and the orientation the block state carries.
+    Sign {
+        front_lines: [String; 4],
+        back_lines: [String; 4],
+        front_glowing: bool,
+        back_glowing: bool,
+        /// `front_text.color` — a `DyeColor` serialized name.
+        front_color: String,
+        /// `back_text.color`.
+        back_color: String,
+        /// A standing sign's `rotation` (`0..=15`), or a wall sign's `facing`
+        /// (`0..=3`, `Direction.get2DDataValue()` order).
+        facing_or_rotation: u8,
+        /// `*_wall_sign` / `*_wall_hanging_sign`.
+        wall: bool,
+    },
+    /// `BedBlock`: `FACING` (in `Direction.get2DDataValue()` order) orients the
+    /// model, and only the head half carries the pillow the sheet texture is
+    /// drawn on.
+    Bed {
+        facing: u8,
+        is_head: bool,
+    },
+    /// `BannerBlock.ROTATION` (or a wall banner's `FACING`) plus the
+    /// `BannerPatternLayers` layers.
+    Banner {
+        /// `ROTATION` (`0..=15`) for a standing banner, `facing` (in
+        /// `Direction.get2DDataValue()` order) for a wall one.
+        rotation: u8,
+        /// `*_wall_banner`.
+        wall: bool,
+        /// `(pattern id, DyeColor ordinal)` in application order.
+        patterns: Vec<(String, u8)>,
+    },
+    /// `BeaconBlockEntity.LEVELS` plus the beam the stained glass column above
+    /// the beacon produces.
+    Beacon {
+        levels: i32,
+        /// `(height in blocks, diffuse colour)` per contiguous dye run, in
+        /// upward order; empty for the plain white beam.
+        beam_sections: Vec<(i32, [f32; 3])>,
+    },
+}
+
+/// Block-entity type ids the snapshot lane needs that the BER-family table does
+/// not carry: a lectern registers a `BlockEntityRenderer` but keeps no
+/// client-only visual state, so the shared table has no row for it.
+fn protocol_767_snapshot_block_entity(kind: i32) -> Option<&'static str> {
+    protocol_767_visual_block_entity(kind).or(match kind {
+        29 => Some("lectern"),
+        _ => None,
+    })
+}
+
+/// Value of one boolean property in a canonical, property-complete state name.
+fn state_flag(state_name: &str, key: &str) -> Option<bool> {
+    match state_property(state_name, key)? {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// Value of one integer property in a canonical, property-complete state name.
+fn state_u8(state_name: &str, key: &str) -> Option<u8> {
+    state_property(state_name, key)?.parse().ok()
+}
+
+/// Horizontal `Direction` ordinal a `facing` property names, in
+/// `Direction.get2DDataValue()` order: `south` 0, `west` 1, `north` 2, `east` 3.
+///
+/// That is the table `client-port`'s `VanillaBerFacing::from_two_d_data_value`
+/// carries (`ji.e` in the pinned jar), so a renderer converts with that helper
+/// instead of a match of its own. A state without the property answers `north`
+/// (2), the default every horizontal directional block starts at.
+fn horizontal_facing(state_name: &str, key: &str) -> u8 {
+    match state_property(state_name, key) {
+        Some("south") => 0,
+        Some("west") => 1,
+        Some("east") => 3,
+        _ => 2,
+    }
+}
+
+/// `Items` slots `0..=3` of a campfire, each entry naming its own `Slot`.
+fn nbt_campfire_items(nbt: Option<&NbtValue>) -> [Option<String>; 4] {
+    let mut items: [Option<String>; 4] = std::array::from_fn(|_| None);
+    let Some(NbtValue::List(entries)) = nbt.and_then(|value| nbt_field(value, "Items")) else {
+        return items;
+    };
+    for entry in entries {
+        let (Some(slot), Some(id)) = (nbt_u8(entry, "Slot"), nbt_string(entry, "id")) else {
+            continue;
+        };
+        if let Some(cell) = items.get_mut(usize::from(slot)) {
+            *cell = Some(id.to_owned());
+        }
+    }
+    items
+}
+
+/// `SignText.DEFAULT_TEXT_COLOR` is black, so a face with no `color` names it.
+fn nbt_sign_color(nbt: Option<&NbtValue>, key: &str) -> String {
+    nbt.and_then(|value| nbt_field(value, key))
+        .and_then(|side| nbt_string(side, "color"))
+        .unwrap_or("black")
+        .to_owned()
+}
+
+/// `BannerPatternLayers`, in application order.
+///
+/// 1.20.5+ serializes the layers as `patterns: [{pattern, color}]` with the dye
+/// as its serialized name; the pre-1.20.5 spelling was `Patterns: [{Pattern,
+/// Color}]` with a `DyeColor` ordinal. Both are read; a dye name the active
+/// graphics facts cannot resolve drops that layer rather than rendering dye 0.
+fn nbt_banner_patterns(
+    nbt: Option<&NbtValue>,
+    facts: Option<&visual_facts::VisualFacts>,
+) -> Vec<(String, u8)> {
+    let list =
+        nbt.and_then(|value| nbt_field(value, "patterns").or_else(|| nbt_field(value, "Patterns")));
+    let Some(NbtValue::List(entries)) = list else {
+        return Vec::new();
+    };
+    let mut patterns = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some(pattern) = nbt_string(entry, "pattern").or_else(|| nbt_string(entry, "Pattern"))
+        else {
+            continue;
+        };
+        let color = match nbt_field(entry, "color").or_else(|| nbt_field(entry, "Color")) {
+            Some(NbtValue::String(name)) => facts.and_then(|facts| facts.dye_ordinal(name)),
+            Some(value) => value.as_i32().and_then(|raw| u8::try_from(raw).ok()),
+            None => None,
+        };
+        let Some(color) = color else {
+            continue;
+        };
+        patterns.push((pattern.to_owned(), color));
+    }
+    patterns
+}
+
+/// Whether `base_name` is a block the beacon beam passes without colouring.
+fn beacon_beam_passes(base_name: &str) -> bool {
+    matches!(
+        base_name.rsplit(':').next().unwrap_or(base_name),
+        "air" | "cave_air" | "void_air" | "glass"
+    )
+}
+
+/// The dye a `*_stained_glass` block colours the beam with.
+fn stained_glass_dye(base_name: &str) -> Option<&str> {
+    base_name
+        .rsplit(':')
+        .next()?
+        .strip_suffix("_stained_glass")
+        .filter(|dye| !dye.is_empty())
+}
+
+/// `DyeColor.getTextureDiffuseColors()`: the dye's sRGB over 255 per channel —
+/// the float triple `BeaconBeamSection` tints the beam quad with.
+fn dye_diffuse(srgb: u32) -> [f32; 3] {
+    [
+        ((srgb >> 16) & 0xFF) as f32 / 255.0,
+        ((srgb >> 8) & 0xFF) as f32 / 255.0,
+        (srgb & 0xFF) as f32 / 255.0,
+    ]
+}
+
+/// Collapse one upward walk into `(height, diffuse colour)` beam runs.
+///
+/// `state_at` answers the property-complete state name at one `y`, and `facts`
+/// the active graphics facts the dye's sRGB comes from. A run of one dye grows
+/// its own section, air and plain glass neither colour nor end the beam, and any
+/// other block ends it: that is the column `BeaconRenderer` draws, not a second
+/// opinion about where the beam stops.
+fn beacon_beam_sections(
+    origin_y: i32,
+    top_y: i32,
+    mut state_at: impl FnMut(i32) -> Option<String>,
+    facts: Option<&visual_facts::VisualFacts>,
+) -> Vec<(i32, [f32; 3])> {
+    let mut sections: Vec<(i32, [f32; 3])> = Vec::new();
+    let top = i64::from(top_y);
+    let mut y = i64::from(origin_y) + 1;
+    while y < top {
+        let Ok(level) = i32::try_from(y) else {
+            break;
+        };
+        let Some(name) = state_at(level) else {
+            break;
+        };
+        let base = block_state_base_name(&name);
+        if let Some(dye) = stained_glass_dye(base) {
+            if let Some(rgb) = facts
+                .and_then(|facts| facts.dye_srgb(dye))
+                .map(dye_diffuse)
+            {
+                match sections.last_mut() {
+                    Some((height, last)) if *last == rgb => *height += 1,
+                    _ => sections.push((1, rgb)),
+                }
+            }
+        } else if !beacon_beam_passes(base) {
+            break;
+        }
+        y += 1;
+    }
+    sections
+}
+
+/// Project one block entity's owning state and decoded NBT into the typed
+/// snapshot enum. `beam_sections` is only consulted for a beacon, so no other
+/// family pays for the column walk.
+fn block_entity_snapshot_from(
+    id_tail: &str,
+    state_name: &str,
+    nbt: Option<&NbtValue>,
+    facts: Option<&visual_facts::VisualFacts>,
+    beam_sections: impl FnOnce() -> Vec<(i32, [f32; 3])>,
+) -> Option<BlockEntityVisualSnapshot> {
+    let base = block_state_base_name(state_name);
+    Some(match id_tail {
+        "lectern" => BlockEntityVisualSnapshot::Lectern {
+            // The renderer reads `HAS_BOOK`, so the state wins; the NBT `Book`
+            // is the fallback for a state table without the property.
+            has_book: state_flag(state_name, "has_book")
+                .unwrap_or_else(|| nbt.is_some_and(|value| nbt_field(value, "Book").is_some())),
+            facing: horizontal_facing(state_name, "facing"),
+        },
+        "campfire" | "soul_campfire" => BlockEntityVisualSnapshot::Campfire {
+            facing: horizontal_facing(state_name, "facing"),
+            // `CampfireBlock.LIT` starts true, so a state table without the
+            // property means a burning campfire.
+            lit: state_flag(state_name, "lit").unwrap_or(true),
+            items: nbt_campfire_items(nbt),
+        },
+        "sign" | "hanging_sign" => BlockEntityVisualSnapshot::Sign {
+            front_lines: nbt
+                .map(|value| nbt_text_lines(value, "front_text"))
+                .unwrap_or_default(),
+            back_lines: nbt
+                .map(|value| nbt_text_lines(value, "back_text"))
+                .unwrap_or_default(),
+            front_glowing: nbt
+                .and_then(|value| nbt_field(value, "front_text"))
+                .is_some_and(|side| nbt_bool(side, "has_glowing_text")),
+            back_glowing: nbt
+                .and_then(|value| nbt_field(value, "back_text"))
+                .is_some_and(|side| nbt_bool(side, "has_glowing_text")),
+            front_color: nbt_sign_color(nbt, "front_text"),
+            back_color: nbt_sign_color(nbt, "back_text"),
+            facing_or_rotation: if base.ends_with("_wall_sign")
+                || base.ends_with("_wall_hanging_sign")
+            {
+                horizontal_facing(state_name, "facing")
+            } else {
+                state_u8(state_name, "rotation").unwrap_or(0)
+            },
+            wall: base.ends_with("_wall_sign") || base.ends_with("_wall_hanging_sign"),
+        },
+        "bed" => BlockEntityVisualSnapshot::Bed {
+            facing: horizontal_facing(state_name, "facing"),
+            is_head: matches!(state_property(state_name, "part"), Some("head")),
+        },
+        "banner" => BlockEntityVisualSnapshot::Banner {
+            rotation: state_u8(state_name, "rotation")
+                .unwrap_or_else(|| horizontal_facing(state_name, "facing")),
+            wall: base.ends_with("_wall_banner"),
+            patterns: nbt_banner_patterns(nbt, facts),
+        },
+        "beacon" => BlockEntityVisualSnapshot::Beacon {
+            levels: nbt.and_then(|value| nbt_i32(value, "Levels")).unwrap_or(0),
+            beam_sections: beam_sections(),
+        },
+        _ => return None,
+    })
+}
+
 /// `EntityType.getKey()` for a protocol-767 entity-type registry id, through one
 /// process-wide table. `None` for an id the pinned table does not know.
 pub fn protocol_767_entity_name(entity_type: i32) -> Option<&'static str> {
@@ -5602,6 +5912,51 @@ impl WorldState {
             action,
             parameter,
         ))
+    }
+
+    /// The block-state and decoded-NBT summary for the block entity at `pos`.
+    ///
+    /// [`Self::block_entity_visual_state`] answers the client-only renderer
+    /// families; this transports what those never carried — the owning state's
+    /// `has_book`/`facing`/`part`/`rotation`, both sign faces, the campfire's
+    /// four slots, the banner's pattern layers and the beacon's stained-glass
+    /// beam. `None` means no block entity is tracked at `pos`, or its family has
+    /// no snapshot lane.
+    pub fn block_entity_visual_snapshot(&self, pos: [i32; 3]) -> Option<BlockEntityVisualSnapshot> {
+        let tracked = self.block_entities.get(&pos)?;
+        let nbt = self.block_entity_visual_nbt.get(&pos);
+        let state_name = self
+            .get_block_state(pos[0], pos[1], pos[2])
+            .and_then(|state| self.blocks.state_name(state))
+            .unwrap_or("");
+        let nbt_id = nbt
+            .and_then(|value| nbt_string(value, "id"))
+            .and_then(|id| id.rsplit(':').next())
+            .map(str::to_owned);
+        let id_tail = protocol_767_snapshot_block_entity(tracked.kind)
+            .map(str::to_owned)
+            .or(nbt_id)
+            .unwrap_or_default();
+        block_entity_snapshot_from(&id_tail, state_name, nbt, visual_facts::active(), || {
+            self.beacon_beam_snapshot(pos)
+        })
+    }
+
+    /// The beacon beam's `(height, diffuse colour)` runs above `pos`, walked up
+    /// the stained glass column `BeaconRenderer` reads.
+    fn beacon_beam_snapshot(&self, pos: [i32; 3]) -> Vec<(i32, [f32; 3])> {
+        let top = i64::from(self.dimension.min_y) + i64::from(self.dimension.height);
+        let top = i32::try_from(top).unwrap_or(i32::MAX);
+        beacon_beam_sections(
+            pos[1],
+            top,
+            |y| {
+                self.get_block_state(pos[0], y, pos[2])
+                    .and_then(|state| self.blocks.state_name(state))
+                    .map(str::to_owned)
+            },
+            visual_facts::active(),
+        )
     }
 
     /// Project a retained `level_event` into the typed visual enum.
@@ -9047,5 +9402,568 @@ mod survival_wiring_tests {
         assert_eq!(donkey.horse_variant, None);
         assert_eq!(donkey.tame, None);
         assert_eq!(donkey.collar_color, None);
+    }
+
+    // -----------------------------------------------------------------------
+    // W4: block-state visual snapshots
+    // -----------------------------------------------------------------------
+
+    /// The fixture state table: the properties the snapshot lane reads, spelled
+    /// the way `blocks_1211.json` spells them so the production merge produces
+    /// the canonical names.
+    ///
+    /// `(name, state count)`; the counts are the property products below
+    /// (`facing` × `has_book`, `facing` × `lit`, 16 `rotation`s, ...).
+    fn snapshot_blocks() -> [(&'static str, u32); 11] {
+        [
+            ("minecraft:air", 1),
+            ("minecraft:lectern", 8),
+            ("minecraft:campfire", 8),
+            ("minecraft:oak_sign", 16),
+            ("minecraft:red_bed", 8),
+            ("minecraft:white_banner", 16),
+            ("minecraft:beacon", 1),
+            ("minecraft:white_stained_glass", 1),
+            ("minecraft:light_blue_stained_glass", 1),
+            ("minecraft:stone", 1),
+            ("minecraft:oak_wall_sign", 4),
+        ]
+    }
+
+    /// The `blocks_1211.json` side of the fixture: one row per block above,
+    /// with the property cartesian the state span implies.
+    fn snapshot_registry() -> String {
+        let rotations: Vec<String> = (0..16).map(|value| value.to_string()).collect();
+        format!(
+            concat!(
+                r#"[{{"name":"air","minStateId":0,"maxStateId":0}},"#,
+                r#"{{"name":"lectern","minStateId":1,"maxStateId":8,"states":[{{"name":"facing","type":"enum","values":["north","east","south","west"]}},{{"name":"has_book","type":"bool"}}]}},"#,
+                r#"{{"name":"campfire","minStateId":9,"maxStateId":16,"states":[{{"name":"facing","type":"enum","values":["north","east","south","west"]}},{{"name":"lit","type":"bool"}}]}},"#,
+                r#"{{"name":"oak_sign","minStateId":17,"maxStateId":32,"states":[{{"name":"rotation","type":"integer","num_values":16,"values":[{}]}}]}},"#,
+                r#"{{"name":"red_bed","minStateId":33,"maxStateId":40,"states":[{{"name":"facing","type":"enum","values":["north","east","south","west"]}},{{"name":"part","type":"enum","values":["head","foot"]}}]}},"#,
+                r#"{{"name":"white_banner","minStateId":41,"maxStateId":56,"states":[{{"name":"rotation","type":"integer","num_values":16,"values":[{}]}}]}},"#,
+                r#"{{"name":"beacon","minStateId":57,"maxStateId":57}},"#,
+                r#"{{"name":"white_stained_glass","minStateId":58,"maxStateId":58}},"#,
+                r#"{{"name":"light_blue_stained_glass","minStateId":59,"maxStateId":59}},"#,
+                r#"{{"name":"stone","minStateId":60,"maxStateId":60}},"#,
+                r#"{{"name":"oak_wall_sign","minStateId":61,"maxStateId":64,"states":[{{"name":"facing","type":"enum","values":["north","east","south","west"]}}]}}]"#,
+            ),
+            rotations.join(","),
+            rotations.join(","),
+        )
+    }
+
+    /// A block table whose state names are property complete, through the same
+    /// `blocks_1211.json` merge production uses.
+    fn snapshot_table() -> BlockTable {
+        let blocks = snapshot_blocks();
+        let mut rows = Vec::with_capacity(blocks.len());
+        let mut base = 0u32;
+        for (name, len) in blocks {
+            rows.push(format!("[\"{name}\",{base},{len}]"));
+            base += len;
+        }
+        let count = base as usize;
+        let mut flags = vec!["0".to_string(); count];
+        flags[0] = FLAG_AIR.to_string();
+        let zeros = vec!["0".to_string(); count].join(",");
+        let empty = vec!["[]".to_string(); count].join(",");
+        let states = format!(
+            concat!(
+                r#"{{"blocks":[{}],"flags":[{}],"full_sides":[{}],"#,
+                r#""shapes":[{{"min":[0,0,0],"max":[1,1,1]}}],"collision_shapes":[{}]}}"#,
+            ),
+            rows.join(","),
+            flags.join(","),
+            zeros,
+            empty
+        );
+        let registry = snapshot_registry();
+        BlockTable::from_json_bytes_with_registry(states.as_bytes(), Some(registry.as_bytes()))
+            .expect("the snapshot fixture must load")
+    }
+
+    /// The state id whose canonical name is exactly `name`.
+    fn state_named(table: &BlockTable, name: &str) -> u32 {
+        (0..table.state_count() as u32)
+            .find(|state| table.state_name(*state) == Some(name))
+            .unwrap_or_else(|| panic!("{name} is not in the fixture table"))
+    }
+
+    /// A one-section world holding exactly `placements`.
+    fn snapshot_world(table: BlockTable, placements: &[([i32; 3], u32)]) -> WorldState {
+        let dimension = DimensionMeta {
+            name: "megu:test_snapshot".to_string(),
+            min_y: 0,
+            height: 16,
+            has_skylight: false,
+        };
+        let mut world = WorldState::new(dimension, table);
+        let mut states = [0u32; SECTION_CELLS];
+        for (pos, state) in placements {
+            states[section_index(
+                pos[0].rem_euclid(16) as usize,
+                pos[1].rem_euclid(16) as usize,
+                pos[2].rem_euclid(16) as usize,
+            )] = *state;
+        }
+        let mut dynamic = BTreeMap::new();
+        let section = StoredSection::from_states(
+            &states,
+            [0; LIGHT_BYTES],
+            [0; LIGHT_BYTES],
+            &world.blocks,
+            world.state_count,
+            &mut dynamic,
+        )
+        .expect("the fixture section must build");
+        world.columns.insert(
+            (0, 0),
+            ChunkColumn {
+                cx: 0,
+                cz: 0,
+                sections: vec![section],
+            },
+        );
+        world
+    }
+
+    /// Track one block entity with already-decoded NBT. The wire decode path is
+    /// covered by `protocol_visual_sync_tests`; these tests pin the projection.
+    fn track_block_entity(world: &mut WorldState, pos: [i32; 3], kind: i32, nbt: NbtValue) {
+        world.block_entities.insert(
+            pos,
+            TrackedBlockEntity {
+                kind,
+                nbt_bytes: Vec::new(),
+            },
+        );
+        world.block_entity_visual_nbt.insert(pos, nbt);
+    }
+
+    fn nbt_compound(fields: Vec<(&str, NbtValue)>) -> NbtValue {
+        NbtValue::Compound(
+            fields
+                .into_iter()
+                .map(|(key, value)| (key.to_owned(), value))
+                .collect::<std::collections::HashMap<_, _>>(),
+        )
+    }
+
+    fn nbt_text(text: &str) -> NbtValue {
+        NbtValue::String(text.to_string())
+    }
+
+    /// `LecternBlock.HAS_BOOK` plus `FACING` reach the renderer, and the state
+    /// wins over the block entity's own `Book` (the renderer reads the state).
+    #[test]
+    fn lectern_visual_snapshot_reads_has_book_and_facing() {
+        let table = snapshot_table();
+        let with_book = state_named(&table, "minecraft:lectern[facing=east,has_book=true]");
+        let emptied = state_named(&table, "minecraft:lectern[facing=south,has_book=false]");
+        let mut world = snapshot_world(table, &[([0, 0, 0], with_book), ([1, 0, 0], emptied)]);
+        track_block_entity(&mut world, [0, 0, 0], 29, nbt_compound(Vec::new()));
+        track_block_entity(
+            &mut world,
+            [1, 0, 0],
+            29,
+            nbt_compound(vec![(
+                "Book",
+                nbt_compound(vec![("id", nbt_text("minecraft:writable_book"))]),
+            )]),
+        );
+        assert_eq!(
+            world.block_entity_visual_snapshot([0, 0, 0]),
+            Some(BlockEntityVisualSnapshot::Lectern {
+                has_book: true,
+                facing: 3,
+            })
+        );
+        assert_eq!(
+            world.block_entity_visual_snapshot([1, 0, 0]),
+            Some(BlockEntityVisualSnapshot::Lectern {
+                has_book: false,
+                facing: 0,
+            }),
+            "a lectern whose book was taken renders no book"
+        );
+        // The NBT `Book` is the fallback for a state table without the property.
+        assert_eq!(
+            block_entity_snapshot_from(
+                "lectern",
+                "minecraft:lectern",
+                Some(&nbt_compound(vec![(
+                    "Book",
+                    nbt_compound(vec![("id", nbt_text("minecraft:written_book"))]),
+                )])),
+                None,
+                Vec::<(i32, [f32; 3])>::new,
+            ),
+            Some(BlockEntityVisualSnapshot::Lectern {
+                has_book: true,
+                facing: 2,
+            })
+        );
+    }
+
+    /// `CampfireBlock.FACING` plus the four `Items` slots, in slot order and not
+    /// in list order.
+    #[test]
+    fn campfire_visual_snapshot_reads_facing_and_four_items() {
+        let table = snapshot_table();
+        let lit = state_named(&table, "minecraft:campfire[facing=west,lit=true]");
+        let unlit = state_named(&table, "minecraft:campfire[facing=north,lit=false]");
+        let mut world = snapshot_world(table, &[([0, 0, 0], lit), ([1, 0, 0], unlit)]);
+        track_block_entity(
+            &mut world,
+            [0, 0, 0],
+            32,
+            nbt_compound(vec![(
+                "Items",
+                NbtValue::List(vec![
+                    nbt_compound(vec![
+                        ("Slot", NbtValue::Byte(3)),
+                        ("id", nbt_text("minecraft:potato")),
+                    ]),
+                    nbt_compound(vec![
+                        ("Slot", NbtValue::Byte(0)),
+                        ("id", nbt_text("minecraft:porkchop")),
+                    ]),
+                    nbt_compound(vec![
+                        ("Slot", NbtValue::Byte(2)),
+                        ("id", nbt_text("minecraft:beef")),
+                    ]),
+                ]),
+            )]),
+        );
+        assert_eq!(
+            world.block_entity_visual_snapshot([0, 0, 0]),
+            Some(BlockEntityVisualSnapshot::Campfire {
+                facing: 1,
+                lit: true,
+                items: [
+                    Some("minecraft:porkchop".to_string()),
+                    None,
+                    Some("minecraft:beef".to_string()),
+                    Some("minecraft:potato".to_string()),
+                ],
+            })
+        );
+        // An extinguished campfire keeps its four slots and loses the flame.
+        track_block_entity(&mut world, [1, 0, 0], 32, nbt_compound(Vec::new()));
+        assert_eq!(
+            world.block_entity_visual_snapshot([1, 0, 0]),
+            Some(BlockEntityVisualSnapshot::Campfire {
+                facing: 2,
+                lit: false,
+                items: [None, None, None, None],
+            })
+        );
+    }
+
+    /// Both sign faces: four lines each, the glowing flag per face, each face's
+    /// dye colour, and the orientation the state carries (a standing sign's
+    /// `rotation`, a wall sign's `facing`).
+    #[test]
+    fn sign_visual_snapshot_reads_front_back_text_glowing_and_colour() {
+        let table = snapshot_table();
+        let standing = state_named(&table, "minecraft:oak_sign[rotation=8]");
+        let wall = state_named(&table, "minecraft:oak_wall_sign[facing=west]");
+        let mut world = snapshot_world(table, &[([0, 0, 0], standing), ([1, 0, 0], wall)]);
+        let nbt = nbt_compound(vec![
+            (
+                "front_text",
+                nbt_compound(vec![
+                    (
+                        "messages",
+                        NbtValue::List(vec![
+                            nbt_text("line one"),
+                            nbt_text("line two"),
+                            nbt_text(""),
+                            nbt_text(""),
+                        ]),
+                    ),
+                    ("has_glowing_text", NbtValue::Byte(1)),
+                    ("color", nbt_text("red")),
+                ]),
+            ),
+            (
+                "back_text",
+                nbt_compound(vec![(
+                    "messages",
+                    NbtValue::List(vec![
+                        nbt_text("back"),
+                        nbt_text(""),
+                        nbt_text(""),
+                        nbt_text(""),
+                    ]),
+                )]),
+            ),
+        ]);
+        track_block_entity(&mut world, [0, 0, 0], 7, nbt.clone());
+        track_block_entity(&mut world, [1, 0, 0], 7, nbt);
+        assert_eq!(
+            world.block_entity_visual_snapshot([0, 0, 0]),
+            Some(BlockEntityVisualSnapshot::Sign {
+                front_lines: [
+                    "line one".to_string(),
+                    "line two".to_string(),
+                    String::new(),
+                    String::new(),
+                ],
+                back_lines: [
+                    "back".to_string(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                ],
+                front_glowing: true,
+                back_glowing: false,
+                front_color: "red".to_string(),
+                back_color: "black".to_string(),
+                facing_or_rotation: 8,
+                wall: false,
+            })
+        );
+        assert_eq!(
+            world.block_entity_visual_snapshot([1, 0, 0]),
+            Some(BlockEntityVisualSnapshot::Sign {
+                front_lines: [
+                    "line one".to_string(),
+                    "line two".to_string(),
+                    String::new(),
+                    String::new(),
+                ],
+                back_lines: [
+                    "back".to_string(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                ],
+                front_glowing: true,
+                back_glowing: false,
+                front_color: "red".to_string(),
+                back_color: "black".to_string(),
+                facing_or_rotation: 1,
+                wall: true,
+            }),
+            "a wall sign turns by its facing, not by a rotation it does not have"
+        );
+    }
+
+    /// `BedBlock.PART`/`FACING` and the banner's rotation plus its pattern
+    /// layers, in both serializations the server may send.
+    #[test]
+    fn bed_and_banner_visual_snapshots_read_part_rotation_and_patterns() {
+        let table = snapshot_table();
+        let head = state_named(&table, "minecraft:red_bed[facing=west,part=head]");
+        let foot = state_named(&table, "minecraft:red_bed[facing=west,part=foot]");
+        let banner = state_named(&table, "minecraft:white_banner[rotation=12]");
+        let mut world = snapshot_world(
+            table,
+            &[
+                ([0, 0, 0], head),
+                ([1, 0, 0], foot),
+                ([2, 0, 0], banner),
+            ],
+        );
+        track_block_entity(&mut world, [0, 0, 0], 24, nbt_compound(Vec::new()));
+        track_block_entity(&mut world, [1, 0, 0], 24, nbt_compound(Vec::new()));
+        // The pre-1.20.5 spelling: `Patterns: [{Pattern, Color: ordinal}]`.
+        track_block_entity(
+            &mut world,
+            [2, 0, 0],
+            19,
+            nbt_compound(vec![(
+                "Patterns",
+                NbtValue::List(vec![
+                    nbt_compound(vec![
+                        ("Pattern", nbt_text("minecraft:stripe_center")),
+                        ("Color", NbtValue::Int(4)),
+                    ]),
+                    nbt_compound(vec![
+                        ("Pattern", nbt_text("minecraft:border")),
+                        ("Color", NbtValue::Int(0)),
+                    ]),
+                ]),
+            )]),
+        );
+        assert_eq!(
+            world.block_entity_visual_snapshot([0, 0, 0]),
+            Some(BlockEntityVisualSnapshot::Bed {
+                facing: 1,
+                is_head: true,
+            })
+        );
+        assert_eq!(
+            world.block_entity_visual_snapshot([1, 0, 0]),
+            Some(BlockEntityVisualSnapshot::Bed {
+                facing: 1,
+                is_head: false,
+            })
+        );
+        assert_eq!(
+            world.block_entity_visual_snapshot([2, 0, 0]),
+            Some(BlockEntityVisualSnapshot::Banner {
+                rotation: 12,
+                wall: false,
+                patterns: vec![
+                    ("minecraft:stripe_center".to_string(), 4),
+                    ("minecraft:border".to_string(), 0),
+                ],
+            })
+        );
+        // 1.21.1 serializes the same layers lowercase, with the dye as its
+        // serialized name: the ordinal comes from the graphics facts, so this
+        // row is decoded through the dye resolver rather than a table here.
+        let modern = nbt_compound(vec![(
+            "patterns",
+            NbtValue::List(vec![nbt_compound(vec![
+                ("pattern", nbt_text("minecraft:border")),
+                ("color", nbt_text("sentry3")),
+            ])]),
+        )]);
+        // The dye name is a sentinel the shipped jar never carries: only the
+        // graphics-facts path can answer `sentry3` -> ordinal 3.
+        let facts = crate::visual_facts::VisualFacts::parse(
+            &crate::visual_facts::test_fixture::artifact(),
+            Path::new("fixture.json"),
+        )
+        .expect("the graphics fixture must parse");
+        assert_eq!(
+            block_entity_snapshot_from(
+                "banner",
+                "minecraft:white_banner[rotation=12]",
+                Some(&modern),
+                Some(&facts),
+                Vec::<(i32, [f32; 3])>::new,
+            ),
+            Some(BlockEntityVisualSnapshot::Banner {
+                rotation: 12,
+                wall: false,
+                patterns: vec![("minecraft:border".to_string(), 3)],
+            })
+        );
+        // Without the facts an unresolved dye name drops the layer instead of
+        // rendering it as dye 0.
+        assert_eq!(
+            block_entity_snapshot_from(
+                "banner",
+                "minecraft:white_banner[rotation=12]",
+                Some(&modern),
+                None,
+                Vec::<(i32, [f32; 3])>::new,
+            ),
+            Some(BlockEntityVisualSnapshot::Banner {
+                rotation: 12,
+                wall: false,
+                patterns: Vec::new(),
+            })
+        );
+    }
+
+    /// The beacon beam: `LEVELS` from the block entity, and the stained glass
+    /// column above it collapsed into dye runs the renderer tints with the
+    /// artifact's own `DyeColor` colours.
+    #[test]
+    fn beacon_visual_snapshot_walks_stained_glass_into_beam_sections() {
+        let Some(facts) = graphics_facts() else {
+            return;
+        };
+        let table = snapshot_table();
+        let beacon = state_named(&table, "minecraft:beacon");
+        let white = state_named(&table, "minecraft:white_stained_glass");
+        let light_blue = state_named(&table, "minecraft:light_blue_stained_glass");
+        let stone = state_named(&table, "minecraft:stone");
+        let mut world = snapshot_world(
+            table,
+            &[
+                ([0, 0, 0], beacon),
+                ([0, 1, 0], white),
+                ([0, 2, 0], white),
+                ([0, 3, 0], light_blue),
+                ([0, 4, 0], stone),
+                ([0, 5, 0], light_blue),
+            ],
+        );
+        track_block_entity(
+            &mut world,
+            [0, 0, 0],
+            14,
+            nbt_compound(vec![("Levels", NbtValue::Int(4))]),
+        );
+        let Some(BlockEntityVisualSnapshot::Beacon {
+            levels,
+            beam_sections,
+        }) = world.block_entity_visual_snapshot([0, 0, 0])
+        else {
+            panic!("the beacon must project a beam snapshot");
+        };
+        assert_eq!(levels, 4);
+        let white_rgb = dye_diffuse(facts.dye_srgb("white").expect("white is a dye"));
+        let blue_rgb = dye_diffuse(facts.dye_srgb("light_blue").expect("light_blue is a dye"));
+        assert_ne!(white_rgb, blue_rgb, "two dyes must not share a colour");
+        // Two white layers, one light-blue layer, and the stone ends the beam —
+        // the light blue above it never reaches the renderer.
+        assert_eq!(beam_sections, vec![(2, white_rgb), (1, blue_rgb)]);
+    }
+
+    /// One dye's contiguous layers are one section, air and plain glass leave
+    /// the run alone, and an opaque block ends the walk.
+    #[test]
+    fn beacon_beam_sections_merge_one_dye_into_one_run() {
+        // Sentinel dyes: only the graphics-facts path resolves `sentry1` and
+        // `sentry4`, so these colours cannot come from a table kept here.
+        let facts = crate::visual_facts::VisualFacts::parse(
+            &crate::visual_facts::test_fixture::artifact(),
+            Path::new("fixture.json"),
+        )
+        .expect("the graphics fixture must parse");
+        let layers = [
+            "minecraft:sentry1_stained_glass",
+            "minecraft:air",
+            "minecraft:sentry1_stained_glass",
+            "minecraft:glass",
+            "minecraft:sentry4_stained_glass",
+            "minecraft:stone",
+            "minecraft:sentry1_stained_glass",
+        ];
+        let state_at = |y: i32| layers.get(y as usize).map(|name| (*name).to_string());
+        let first = dye_diffuse(facts.dye_srgb("sentry1").expect("sentry1 is a dye"));
+        let second = dye_diffuse(facts.dye_srgb("sentry4").expect("sentry4 is a dye"));
+        assert_ne!(first, second, "two dyes must not share a colour");
+        assert_eq!(
+            beacon_beam_sections(0, 16, state_at, Some(&facts)),
+            vec![(2, first), (1, second)],
+            "the run continues through air and glass, and stone ends it"
+        );
+        // A dye the facts cannot resolve colours nothing and does not end the
+        // beam, so a missing artifact cannot invent a beam colour.
+        let unresolved = beacon_beam_sections(
+            0,
+            4,
+            |_| Some("minecraft:sentry1_stained_glass".to_string()),
+            None,
+        );
+        assert!(unresolved.is_empty());
+        // Nothing above the beacon is the renderer's plain beam: an empty list,
+        // never a white section.
+        let plain = beacon_beam_sections(0, 4, |_| Some("minecraft:air".to_string()), Some(&facts));
+        assert!(plain.is_empty());
+    }
+
+    /// [`WorldState::block_entity_visual_snapshot`] is the tracked-entity
+    /// lane: no tracked row answers `None`, and a family without a snapshot
+    /// lane stays `None`.
+    #[test]
+    fn block_entity_snapshot_is_absent_without_a_snapshotted_family() {
+        let table = snapshot_table();
+        let beacon = state_named(&table, "minecraft:beacon");
+        let mut world = snapshot_world(table, &[([0, 0, 0], beacon)]);
+        assert_eq!(world.block_entity_visual_snapshot([0, 0, 0]), None);
+        // A chest is a `BlockEntityVisualState` family, not a snapshot one.
+        track_block_entity(&mut world, [0, 0, 0], 1, nbt_compound(Vec::new()));
+        assert_eq!(world.block_entity_visual_snapshot([0, 0, 0]), None);
+        assert_eq!(world.block_entity_visual_snapshot([9, 0, 9]), None);
     }
 }
