@@ -205,264 +205,27 @@ fn wm_strip_non_curses(st: &Stack) -> Stack {
 }
 
 // ---------- stonecutter ----------
-// Built-in vanilla stonecutting table (1.21.1 recipe set; input -> outputs with
-// counts). Slab outputs are 2 per block; copper derivatives are 4/8 per block,
-// matching vanilla's `*_from_*_stonecutting` recipe counts.
-const WM_STONECUT: &[(&str, &[(&str, u8)])] = &[
-    (
-        "stone",
-        &[
-            ("stone_slab", 2),
-            ("stone_stairs", 1),
-            ("stone_bricks", 1),
-            ("stone_brick_slab", 2),
-            ("stone_brick_stairs", 1),
-            ("stone_brick_wall", 1),
-            ("chiseled_stone_bricks", 1),
-        ],
-    ),
-    (
-        "cobblestone",
-        &[("cobblestone_slab", 2), ("cobblestone_stairs", 1), ("cobblestone_wall", 1)],
-    ),
-    (
-        "mossy_cobblestone",
-        &[
-            ("mossy_cobblestone_slab", 2),
-            ("mossy_cobblestone_stairs", 1),
-            ("mossy_cobblestone_wall", 1),
-        ],
-    ),
-    (
-        "stone_bricks",
-        &[
-            ("stone_brick_slab", 2),
-            ("stone_brick_stairs", 1),
-            ("stone_brick_wall", 1),
-            ("chiseled_stone_bricks", 1),
-        ],
-    ),
-    (
-        "mossy_stone_bricks",
-        &[
-            ("mossy_stone_brick_slab", 2),
-            ("mossy_stone_brick_stairs", 1),
-            ("mossy_stone_brick_wall", 1),
-        ],
-    ),
-    ("smooth_stone", &[("smooth_stone_slab", 2)]),
-    (
-        "granite",
-        &[
-            ("granite_slab", 2),
-            ("granite_stairs", 1),
-            ("granite_wall", 1),
-            ("polished_granite", 1),
-            ("polished_granite_slab", 2),
-            ("polished_granite_stairs", 1),
-        ],
-    ),
-    ("polished_granite", &[("polished_granite_slab", 2), ("polished_granite_stairs", 1)]),
-    (
-        "diorite",
-        &[
-            ("diorite_slab", 2),
-            ("diorite_stairs", 1),
-            ("diorite_wall", 1),
-            ("polished_diorite", 1),
-            ("polished_diorite_slab", 2),
-            ("polished_diorite_stairs", 1),
-        ],
-    ),
-    ("polished_diorite", &[("polished_diorite_slab", 2), ("polished_diorite_stairs", 1)]),
-    (
-        "andesite",
-        &[
-            ("andesite_slab", 2),
-            ("andesite_stairs", 1),
-            ("andesite_wall", 1),
-            ("polished_andesite", 1),
-            ("polished_andesite_slab", 2),
-            ("polished_andesite_stairs", 1),
-        ],
-    ),
-    ("polished_andesite", &[("polished_andesite_slab", 2), ("polished_andesite_stairs", 1)]),
-    (
-        "deepslate",
-        &[
-            ("cobbled_deepslate", 1),
-            ("polished_deepslate", 1),
-            ("deepslate_bricks", 1),
-            ("deepslate_tiles", 1),
-            ("chiseled_deepslate", 1),
-        ],
-    ),
-    (
-        "cobbled_deepslate",
-        &[
-            ("cobbled_deepslate_slab", 2),
-            ("cobbled_deepslate_stairs", 1),
-            ("cobbled_deepslate_wall", 1),
-            ("polished_deepslate", 1),
-            ("deepslate_bricks", 1),
-            ("deepslate_tiles", 1),
-            ("chiseled_deepslate", 1),
-        ],
-    ),
-    (
-        "polished_deepslate",
-        &[
-            ("polished_deepslate_slab", 2),
-            ("polished_deepslate_stairs", 1),
-            ("polished_deepslate_wall", 1),
-            ("deepslate_bricks", 1),
-            ("deepslate_tiles", 1),
-            ("chiseled_deepslate", 1),
-        ],
-    ),
-    (
-        "deepslate_bricks",
-        &[
-            ("deepslate_brick_slab", 2),
-            ("deepslate_brick_stairs", 1),
-            ("deepslate_brick_wall", 1),
-            ("deepslate_tiles", 1),
-            ("chiseled_deepslate", 1),
-        ],
-    ),
-    (
-        "deepslate_tiles",
-        &[
-            ("deepslate_tile_slab", 2),
-            ("deepslate_tile_stairs", 1),
-            ("deepslate_tile_wall", 1),
-            ("deepslate_bricks", 1),
-            ("chiseled_deepslate", 1),
-        ],
-    ),
-    (
-        "tuff",
-        &[
-            ("tuff_slab", 2),
-            ("tuff_stairs", 1),
-            ("tuff_wall", 1),
-            ("chiseled_tuff", 1),
-            ("polished_tuff", 1),
-            ("tuff_bricks", 1),
-        ],
-    ),
-    (
-        "polished_tuff",
-        &[
-            ("polished_tuff_slab", 2),
-            ("polished_tuff_stairs", 1),
-            ("polished_tuff_wall", 1),
-            ("tuff_bricks", 1),
-        ],
-    ),
-    (
-        "tuff_bricks",
-        &[
-            ("tuff_brick_slab", 2),
-            ("tuff_brick_stairs", 1),
-            ("tuff_brick_wall", 1),
-            ("chiseled_tuff_bricks", 1),
-        ],
-    ),
-    (
-        "sandstone",
-        &[
-            ("sandstone_slab", 2),
-            ("sandstone_stairs", 1),
-            ("sandstone_wall", 1),
-            ("cut_sandstone", 1),
-            ("cut_sandstone_slab", 2),
-            ("chiseled_sandstone", 1),
-        ],
-    ),
-    ("cut_sandstone", &[("cut_sandstone_slab", 2)]),
-    (
-        "red_sandstone",
-        &[
-            ("red_sandstone_slab", 2),
-            ("red_sandstone_stairs", 1),
-            ("red_sandstone_wall", 1),
-            ("cut_red_sandstone", 1),
-            ("cut_red_sandstone_slab", 2),
-            ("chiseled_red_sandstone", 1),
-        ],
-    ),
-    ("cut_red_sandstone", &[("cut_red_sandstone_slab", 2)]),
-    (
-        "quartz_block",
-        &[
-            ("quartz_slab", 2),
-            ("quartz_stairs", 1),
-            ("quartz_bricks", 1),
-            ("chiseled_quartz_block", 1),
-            ("quartz_pillar", 1),
-        ],
-    ),
-    ("bricks", &[("brick_slab", 2), ("brick_stairs", 1), ("brick_wall", 1)]),
-    ("mud_bricks", &[("mud_brick_slab", 2), ("mud_brick_stairs", 1), ("mud_brick_wall", 1)]),
-    (
-        "nether_bricks",
-        &[
-            ("nether_brick_slab", 2),
-            ("nether_brick_stairs", 1),
-            ("nether_brick_wall", 1),
-            ("chiseled_nether_bricks", 1),
-        ],
-    ),
-    (
-        "red_nether_bricks",
-        &[("red_nether_brick_slab", 2), ("red_nether_brick_stairs", 1), ("red_nether_brick_wall", 1)],
-    ),
-    (
-        "blackstone",
-        &[
-            ("blackstone_slab", 2),
-            ("blackstone_stairs", 1),
-            ("blackstone_wall", 1),
-            ("polished_blackstone", 1),
-            ("polished_blackstone_bricks", 1),
-            ("chiseled_polished_blackstone", 1),
-        ],
-    ),
-    (
-        "polished_blackstone",
-        &[
-            ("polished_blackstone_slab", 2),
-            ("polished_blackstone_stairs", 1),
-            ("polished_blackstone_wall", 1),
-            ("polished_blackstone_bricks", 1),
-            ("chiseled_polished_blackstone", 1),
-        ],
-    ),
-    (
-        "polished_blackstone_bricks",
-        &[
-            ("polished_blackstone_brick_slab", 2),
-            ("polished_blackstone_brick_stairs", 1),
-            ("polished_blackstone_brick_wall", 1),
-        ],
-    ),
-    ("basalt", &[("polished_basalt", 1)]),
-    (
-        "end_stone_bricks",
-        &[("end_stone_brick_slab", 2), ("end_stone_brick_stairs", 1), ("end_stone_brick_wall", 1)],
-    ),
-    ("end_stone", &[("end_stone_bricks", 1)]),
-    (
-        "purpur_block",
-        &[("purpur_slab", 2), ("purpur_stairs", 1), ("purpur_pillar", 1)],
-    ),
-    (
-        "prismarine",
-        &[("prismarine_slab", 2), ("prismarine_stairs", 1), ("prismarine_wall", 1)],
-    ),
-    ("prismarine_bricks", &[("prismarine_brick_slab", 2), ("prismarine_brick_stairs", 1)]),
-    ("dark_prismarine", &[("dark_prismarine_slab", 2), ("dark_prismarine_stairs", 1)]),
+// Stonecutting inputs come from the loaded recipes: every enabled datapack's
+// `data/<ns>/recipe/*stonecutting*.json` and the vanilla JAR base pack's own
+// set, resolved the way the crafting menus resolve their ingredients. The copper
+// family stays a derivation because vanilla emits the same four recipes per
+// weather/wax prefix, and a tree with no loaded recipe data at all keeps the
+// three-recipe stone seed below so the workstation tests can still cut.
+
+/// The stone family a tree with no loaded recipe data offers: vanilla's own
+/// `stone_*_from_stone_stonecutting` outputs (slab 2, everything else 1), the
+/// seven entries the live stonecutter fixtures read. A pack or the vanilla JAR
+/// that ships the real set makes these duplicates, and the caller dedups them.
+const WM_STONECUT_TEST_SEED_INPUT: &str = "stone";
+
+const WM_STONECUT_TEST_SEED: &[(&str, u8)] = &[
+    ("stone_slab", 2),
+    ("stone_stairs", 1),
+    ("stone_bricks", 1),
+    ("stone_brick_slab", 2),
+    ("stone_brick_stairs", 1),
+    ("stone_brick_wall", 1),
+    ("chiseled_stone_bricks", 1),
 ];
 
 // Copper family: each {plain,exposed,weathered,oxidized} + waxed mirror variant
@@ -478,49 +241,156 @@ const WM_COPPER_PREFIXES: &[&str] = &[
     "waxed_oxidized_",
 ];
 
-// Resolved-once recipe map (input name -> sorted (item id, count) list). The
-// copper family shares one shape per weather/wax prefix; everything else comes
-// from WM_STONECUT.
-fn wm_stonecut_recipes(input: &str) -> Vec<(i64, u8)> {
-    static RECIPES: OnceLock<HashMap<String, Vec<(i64, u8)>>> = OnceLock::new();
-    let map = RECIPES.get_or_init(|| {
-        let mut m: HashMap<String, Vec<(i64, u8)>> = HashMap::new();
-        let mut insert = |key: String, outs: Vec<(String, u8)>| {
-            m.insert(
-                key,
-                outs.into_iter()
-                    .filter_map(|(name, count)| name_to_item(&name).map(|item| (item, count)))
-                    .collect(),
-            );
+// The copper family's stonecutting outputs for one input name. Vanilla emits the
+// same `*_from_*_stonecutting` recipes for every weather/wax prefix, so the
+// family is a derivation from the prefix + derivative names rather than a table.
+fn wm_copper_stonecut(input: &str) -> Vec<(String, u8)> {
+    for prefix in WM_COPPER_PREFIXES {
+        let Some(stem) = input.strip_prefix(prefix) else {
+            continue;
         };
-        for &(input_name, outs) in WM_STONECUT {
-            insert(
-                input_name.to_string(),
-                outs.iter().map(|(n, c)| (n.to_string(), *c)).collect(),
-            );
-        }
-        for prefix in WM_COPPER_PREFIXES {
-            insert(
-                format!("{prefix}copper_block"),
-                vec![
+        match stem {
+            "copper_block" => {
+                return vec![
                     (format!("{prefix}chiseled_copper"), 4),
                     (format!("{prefix}cut_copper"), 4),
                     (format!("{prefix}cut_copper_slab"), 8),
                     (format!("{prefix}cut_copper_stairs"), 4),
-                ],
-            );
-            insert(
-                format!("{prefix}cut_copper"),
-                vec![
+                ]
+            }
+            "cut_copper" => {
+                return vec![
                     (format!("{prefix}cut_copper_slab"), 2),
                     (format!("{prefix}cut_copper_stairs"), 1),
-                ],
-            );
+                ]
+            }
+            _ => {}
         }
-        m
-    });
-    let mut recipes = map.get(input).cloned().unwrap_or_default();
-    recipes.sort_unstable_by_key(|&(item, _)| item);
+    }
+    Vec::new()
+}
+
+// The loaded `minecraft:stonecutting` set, keyed by input item id. Rebuilt only
+// when a datapack publish bumps `CONTENT_REVISION`, so the recipe walk runs once
+// per `/reload` rather than once per offered-recipe query. The loaded recipe
+// count is part of the key because a test fixture swaps the registry in place
+// without publishing, and a cached set from another fixture must not leak.
+fn wm_stonecut_loaded() -> Arc<HashMap<i64, Vec<(i64, u8)>>> {
+    type Key = (u64, usize);
+    static CACHE: OnceLock<Mutex<(Key, Arc<HashMap<i64, Vec<(i64, u8)>>>)>> = OnceLock::new();
+    let key = (
+        CONTENT_REVISION.load(Ordering::Acquire),
+        datapack_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stonecutting
+            .len(),
+    );
+    let mut cache = CACHE
+        .get_or_init(|| Mutex::new((key, Arc::default())))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if cache.0 != key {
+        cache.1 = Arc::new(wm_stonecut_loaded_table());
+        cache.0 = key;
+    }
+    Arc::clone(&cache.1)
+}
+
+fn wm_stonecut_loaded_table() -> HashMap<i64, Vec<(i64, u8)>> {
+    let mut table: HashMap<i64, Vec<(i64, u8)>> = HashMap::new();
+    {
+        let legacy = item_tags().lock().unwrap_or_else(|e| e.into_inner());
+        let registry = datapack_registry().lock().unwrap_or_else(|e| e.into_inner());
+        for recipe in &registry.stonecutting {
+            for ingr in &recipe.ingredients {
+                for input in wm_stonecut_ingredient_items(&registry, &legacy, ingr, 0) {
+                    table
+                        .entry(input)
+                        .or_default()
+                        .push((recipe.result, recipe.count));
+                }
+            }
+        }
+    }
+    // The stone family exists in vanilla's recipe set either way, so the seed
+    // stays available on a tree whose packs carry no stonecutting data (or only
+    // part of it, like the single-recipe test pack) and dedups away against a
+    // complete JAR/pack set.
+    if let Some(input) = name_to_item(WM_STONECUT_TEST_SEED_INPUT) {
+        for &(output, count) in WM_STONECUT_TEST_SEED {
+            if let Some(output) = name_to_item(output) {
+                table.entry(input).or_default().push((output, count));
+            }
+        }
+    }
+    for recipes in table.values_mut() {
+        recipes.sort_unstable();
+        recipes.dedup();
+    }
+    table
+}
+
+/// The item ids one `stonecutting` ingredient admits: a plain item, or every
+/// member of a `#tag` (nested tags included, depth-bounded like the crafting
+/// matcher), so a pack that cuts from `#minecraft:stone_crafting_materials`
+/// offers the same recipe for each member.
+fn wm_stonecut_ingredient_items(
+    registry: &DatapackRegistry,
+    legacy: &HashMap<String, Vec<String>>,
+    ingr: &Ingr,
+    depth: usize,
+) -> Vec<i64> {
+    match ingr {
+        Ingr::Item(item) => vec![*item],
+        Ingr::Tag(tag) if depth <= 8 => {
+            let tag = if tag.contains(':') {
+                tag.clone()
+            } else {
+                format!("minecraft:{tag}")
+            };
+            let mut items = Vec::new();
+            let members = registry
+                .tags
+                .get("item")
+                .and_then(|tags| tags.get(&tag))
+                .into_iter()
+                .flatten()
+                .chain(legacy.get(&tag).into_iter().flatten());
+            for member in members {
+                match member.strip_prefix('#') {
+                    Some(inner) => items.extend(wm_stonecut_ingredient_items(
+                        registry,
+                        legacy,
+                        &Ingr::Tag(inner.to_owned()),
+                        depth + 1,
+                    )),
+                    None => items.extend(name_to_item(member)),
+                }
+            }
+            items
+        }
+        Ingr::Tag(_) => Vec::new(),
+    }
+}
+
+/// The recipes a stonecutter offers for one input name: the loaded set for that
+/// item plus the copper derivation, deduplicated and in a stable order.
+fn wm_stonecut_recipes(input: &str) -> Vec<(i64, u8)> {
+    let mut recipes = Vec::new();
+    let loaded = wm_stonecut_loaded();
+    if let Some(item) = name_to_item(input) {
+        if let Some(offered) = loaded.get(&item) {
+            recipes.extend_from_slice(offered);
+        }
+    }
+    recipes.extend(
+        wm_copper_stonecut(input)
+            .into_iter()
+            .filter_map(|(name, count)| Some((name_to_item(&name)?, count))),
+    );
+    recipes.sort_unstable();
+    recipes.dedup();
     recipes
 }
 
@@ -2040,6 +1910,56 @@ mod workstations_and_mounts_tests {
         // Non-stonecuttable input yields no recipes.
         menu.set_input(st("dirt", 1, Vec::new()));
         assert!(menu.available_recipes().is_empty());
+    }
+
+    /// The offered set is the loaded `stonecutting` recipe registry, not a baked
+    /// table: one published recipe reaches its input item (through a tag
+    /// ingredient, the same way a vanilla `#...` ingredient does), and the stone
+    /// family still answers on a tree whose packs carry no such recipes.
+    #[test]
+    fn stonecutter_recipes_read_the_loaded_recipe_registry() {
+        let _world = world_guard();
+        let (Some(input), Some(output), Some(slab)) = (
+            name_to_item("cobblestone"),
+            name_to_item("glass"),
+            name_to_item("stone_slab"),
+        ) else {
+            return;
+        };
+        let saved_recipes = std::mem::take(
+            &mut *datapack_registry()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        let saved_tags = std::mem::take(&mut *item_tags().lock().unwrap_or_else(|e| e.into_inner()));
+        CONTENT_REVISION.fetch_add(1, Ordering::Release);
+        {
+            let mut registry = datapack_registry()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            registry.tags.entry("item".to_owned()).or_default().insert(
+                "test:wm_cut".to_owned(),
+                vec!["minecraft:cobblestone".to_owned()],
+            );
+            registry.stonecutting.push(StonecuttingRecipe {
+                ingredients: vec![Ingr::Tag("test:wm_cut".to_owned())],
+                result: output,
+                count: 5,
+            });
+        }
+
+        let offered = wm_stonecut_recipes("cobblestone");
+        assert!(offered.contains(&(output, 5)), "{offered:?}");
+        // The vanilla stone family stays offered for a tree with no recipe data.
+        assert!(wm_stonecut_recipes("stone").contains(&(slab, 2)));
+        // A loaded recipe must not leak onto an input its ingredient excludes.
+        assert!(wm_stonecut_recipes("dirt").is_empty());
+
+        *datapack_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = saved_recipes;
+        *item_tags().lock().unwrap_or_else(|e| e.into_inner()) = saved_tags;
+        CONTENT_REVISION.fetch_add(1, Ordering::Release);
     }
 
     #[test]

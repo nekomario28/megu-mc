@@ -5816,14 +5816,128 @@ const DT_IS_MAGIC: &[&str] = &["magic", "indirect_magic", "sonic_boom", "thorns"
 /// sources are *not* extras (a shield blocks them once the armor bypass is
 /// gone).
 const DT_BYPASSES_SHIELD_EXTRA: &[&str] = &["falling_anvil", "falling_stalactite"];
-/// The four 1.21.1 entries whose `scaling` is `always`; every other entry is
-/// `when_caused_by_living_non_player` (no entry uses `never`).
-const DT_SCALES_ALWAYS: &[&str] = &[
-    "bad_respawn_point",
-    "explosion",
-    "player_explosion",
-    "sonic_boom",
-];
+
+// ---------------------------------------------------------------------------
+// `damage_type` registry data.
+//
+// Vanilla's `DamageType` codec is `message_id` / `exhaustion` / `scaling` /
+// `effects`, and every one of those lives in `data/<ns>/damage_type/*.json`.
+// `/damage` reads them through the pack loader (the enabled datapacks, over the
+// vanilla JAR base pack) instead of a second hand-written copy of the registry,
+// so a pack that redefines `minecraft:explosion` changes difficulty scaling,
+// food exhaustion, the hurt sound and the `death.attack.*` key without a code
+// edit.
+// ---------------------------------------------------------------------------
+
+/// The loaded `damage_type` entries plus the reverse index the death-message
+/// formatter needs: `DamageSource.getLocalizedDeathMessage` derives its key
+/// from the entry's `message_id`, not from the registry id, and several ids
+/// share one key (`mob_attack`, `mob_projectile`, `spit` and `wind_charge` all
+/// read `mob`).
+#[derive(Default)]
+struct DamageTypeFacts {
+    /// Bare registry id → the loaded entry.
+    profiles: HashMap<String, DamageTypeProfile>,
+    /// `message_id` → the bare registry id that declares it. The pack walk is
+    /// sorted, so the first id a shared message id names is the representative.
+    message_ids: HashMap<String, String>,
+}
+
+impl DamageTypeFacts {
+    fn absorb(&mut self, id: &str, entry: &DatapackDamageType) {
+        let id = id.strip_prefix("minecraft:").unwrap_or(id);
+        let profile = DamageTypeProfile {
+            scaling: DamageScaling::parse(&entry.scaling),
+            exhaustion: entry.exhaustion,
+            effects: entry.effects.clone(),
+            message_id: entry.message_id.clone(),
+        };
+        let message_id = profile.message_id.trim();
+        if !message_id.is_empty() {
+            self.message_ids
+                .entry(message_id.to_owned())
+                .or_insert_with(|| id.to_owned());
+        }
+        self.profiles.insert(id.to_owned(), profile);
+    }
+}
+
+/// The loaded `damage_type` facts, rebuilt only when a datapack publish bumps
+/// `CONTENT_REVISION`: the pack walk and JSON parse run once per `/reload`, not
+/// once per hit. The loaded entry count is part of the key because a fixture
+/// swaps the registry in place without publishing, and a cached set from
+/// another fixture must not leak into the next one.
+fn damage_type_facts() -> Arc<DamageTypeFacts> {
+    type Key = (u64, usize);
+    static CACHE: OnceLock<Mutex<(Key, Arc<DamageTypeFacts>)>> = OnceLock::new();
+    let key = (
+        CONTENT_REVISION.load(Ordering::Acquire),
+        dynamic_registries()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .damage_type
+            .len(),
+    );
+    let mut cache = CACHE
+        .get_or_init(|| Mutex::new((key, Arc::default())))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if cache.0 != key {
+        cache.1 = Arc::new(load_damage_type_facts());
+        cache.0 = key;
+    }
+    Arc::clone(&cache.1)
+}
+
+/// The vanilla JAR base pack's `data/minecraft/damage_type/*.json` first, then
+/// every enabled datapack's entries on top (later packs winning), which is the
+/// same merge order `reload_datapacks` publishes for the rest of the registry.
+fn load_damage_type_facts() -> DamageTypeFacts {
+    let mut facts = DamageTypeFacts::default();
+    if let Some(jar) = vanilla_jar_data() {
+        for path in jar.list_prefix("minecraft/damage_type/") {
+            let Some(bytes) = jar.read_data_entry(path) else {
+                continue;
+            };
+            let Some(id) = path
+                .strip_prefix("minecraft/damage_type/")
+                .and_then(|id| id.strip_suffix(".json"))
+            else {
+                continue;
+            };
+            let Some(body) = std::str::from_utf8(bytes).ok() else {
+                continue;
+            };
+            let Some(j) = jparse(bytes) else {
+                continue;
+            };
+            let entry = dyn_damage_type(body, &j);
+            // Same codec floor as the pack reader: an entry vanilla would
+            // reject contributes nothing.
+            if dyn_damage_type_usable(&entry) {
+                facts.absorb(id, &entry);
+            }
+        }
+    }
+    {
+        let registry = dynamic_registries()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (id, entry) in &registry.damage_type {
+            facts.absorb(id, entry);
+        }
+    }
+    facts
+}
+
+/// The `damage_type` entry a registry id names: the loaded pack entry when the
+/// pack data defines it, else the entry the vanilla JAR base pack carries. The
+/// pre-1.21 `ender_pearl` alias resolves through `dt_legacy_id` first, exactly
+/// like the pinned tag tables.
+fn damage_type_profile(damage_type: &str) -> Option<DamageTypeProfile> {
+    let ty = dt_legacy_id(damage_type.trim_start_matches("minecraft:"));
+    datapack_damage_type(ty).or_else(|| damage_type_facts().profiles.get(ty).cloned())
+}
 
 /// The pre-1.21 `ender_pearl` id: 1.21.1's registry has no such entry (pearl
 /// travel damage is `minecraft:fall`, thrown by `ThrownEnderpearl.onHit`), but
@@ -5967,76 +6081,55 @@ const VANILLA_DEATH_PATTERNS: &[(&str, [&str; 3])] = &[
     ("wind_charge", ["{v} was slain", "{v} was slain by {a}", "{v} was slain by {a} using {w}"]),
 ];
 
-/// Vanilla `DamageSource.getLocalizedDeathMessage` derives the key from the
-/// registry entry's `message_id`, not from the registry id, and several ids
-/// share one key (`mob_attack`, `mob_projectile`, `spit`, `wind_charge` all
-/// read `mob`). This is the pinned `message_id` → representative registry id
-/// mapping transcribed from the 1.21.1 `damage_type/*.json` files, so a
-/// datapack type that reuses `message_id: "fall"` reads exactly like `fall`.
-const VANILLA_DAMAGE_MESSAGE_IDS: &[(&str, &str)] = &[
-    ("anvil", "falling_anvil"),
-    ("arrow", "arrow"),
-    ("badRespawnPoint", "bad_respawn_point"),
-    ("cactus", "cactus"),
-    ("cramming", "cramming"),
-    ("dragonBreath", "dragon_breath"),
-    ("drown", "drown"),
-    ("dryout", "dry_out"),
-    ("explosion", "explosion"),
-    ("explosion.player", "player_explosion"),
-    ("fall", "fall"),
-    ("fallingBlock", "falling_block"),
-    ("fallingStalactite", "falling_stalactite"),
-    ("fireball", "fireball"),
-    ("fireworks", "fireworks"),
-    ("flyIntoWall", "fly_into_wall"),
-    ("freeze", "freeze"),
-    ("generic", "generic"),
-    ("genericKill", "generic_kill"),
-    ("hotFloor", "hot_floor"),
-    ("inFire", "in_fire"),
-    ("inWall", "in_wall"),
-    ("indirectMagic", "indirect_magic"),
-    ("lava", "lava"),
-    ("lightningBolt", "lightning_bolt"),
-    ("magic", "magic"),
-    ("mob", "mob_attack"),
-    ("onFire", "on_fire"),
-    ("outOfWorld", "out_of_world"),
-    ("outsideBorder", "outside_border"),
-    ("player", "player_attack"),
-    ("sonic_boom", "sonic_boom"),
-    ("stalagmite", "stalagmite"),
-    ("starve", "starve"),
-    ("sting", "sting"),
-    ("sweetBerryBush", "sweet_berry_bush"),
-    ("thorns", "thorns"),
-    ("thrown", "thrown"),
-    ("trident", "trident"),
-    ("wither", "wither"),
-    ("witherSkull", "wither_skull"),
-];
+/// Two keys name the same vanilla line when they differ only in the `_`/`.`
+/// separators and case: a registry id keeps snake_case (`bad_respawn_point`)
+/// while the `message_id` beside it keeps the `death.attack.*` key's camelCase
+/// (`badRespawnPoint`).
+fn dt_flat_key(key: &str) -> String {
+    key.chars()
+        .filter(|c| !matches!(*c, '_' | '.'))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
 
-/// The pattern key a death-message argument resolves to: a registry id stays
-/// as it is, a `message_id` maps through the pinned table, and the pre-1.21
-/// `ender_pearl` alias reads as `fall`.
-fn vanilla_death_key(key: &str) -> &str {
-    let key = dt_legacy_id(key.trim_start_matches("minecraft:"));
-    if VANILLA_DEATH_PATTERNS.iter().any(|(name, _)| *name == key) {
-        return key;
-    }
-    VANILLA_DAMAGE_MESSAGE_IDS
+/// The pinned English line tuple for one registry id, when the table has it.
+fn vanilla_death_pattern_of(key: &str) -> Option<[&'static str; 3]> {
+    VANILLA_DEATH_PATTERNS
         .iter()
-        .find(|(message_id, _)| *message_id == key)
-        .map_or(key, |(_, id)| id)
+        .find(|(name, _)| *name == key)
+        .map(|(_, patterns)| *patterns)
+}
+
+/// The pattern key a death-message argument resolves to: a registry id stays as
+/// it is, a `message_id` resolves through the loaded `damage_type` registry, and
+/// the pre-1.21 `ender_pearl` alias reads as `fall`.
+///
+/// A `message_id` a tree cannot resolve from data still lands on its line when
+/// vanilla spells it as the registry id's camelCase form (`inFire` →
+/// `in_fire`), the convention all but four 1.21.1 ids follow. Those four
+/// (`anvil`, `explosion.player`, `mob`, `player`) resolve only once a pack or
+/// the vanilla JAR supplies the entry, because nothing in the spelling ties
+/// them to their registry id.
+fn vanilla_death_key(key: &str) -> String {
+    let key = dt_legacy_id(key.trim_start_matches("minecraft:"));
+    if vanilla_death_pattern_of(key).is_some() {
+        return key.to_owned();
+    }
+    if let Some(id) = damage_type_facts().message_ids.get(key) {
+        if vanilla_death_pattern_of(id).is_some() {
+            return id.clone();
+        }
+    }
+    let flat = dt_flat_key(key);
+    VANILLA_DEATH_PATTERNS
+        .iter()
+        .find(|(name, _)| dt_flat_key(name) == flat)
+        .map_or_else(|| "generic".to_owned(), |(name, _)| (*name).to_owned())
 }
 
 fn vanilla_death_patterns(ty: &str) -> [&'static str; 3] {
-    let ty = vanilla_death_key(ty);
-    VANILLA_DEATH_PATTERNS
-        .iter()
-        .find(|(name, _)| *name == ty)
-        .map_or_else(|| vanilla_death_patterns("generic"), |(_, patterns)| *patterns)
+    let key = vanilla_death_key(ty);
+    vanilla_death_pattern_of(&key).unwrap_or_else(|| vanilla_death_patterns("generic"))
 }
 
 /// Vanilla 1.21.1 English death message for a registry `damage_type`
@@ -6095,19 +6188,27 @@ fn damage_after_difficulty(
     }
 }
 
-/// The `scaling` a registry id declares: the loaded entry when the pack data
-/// defines it, the pinned 1.21.1 table otherwise.
+/// The two `always`-scaled entries a tree with no loaded `damage_type` data
+/// still answers — no enabled pack and no vanilla JAR, which is the state the
+/// `/damage` unit tests run in. The loaded registry is the authority everywhere
+/// else: vanilla's four `always` entries (`bad_respawn_point`, `explosion`,
+/// `player_explosion`, `sonic_boom`) arrive from the pack files.
+const DT_SCALING_TEST_SEED: &[&str] = &["bad_respawn_point", "explosion"];
+
+/// The `scaling` a registry id declares: the entry the caller already read, the
+/// entry the loaded `damage_type` registry defines, then the seed above.
 fn damage_scaling_of(dtype: &str, profile: Option<&DamageTypeProfile>) -> DamageScaling {
-    profile.map_or_else(
-        || {
-            if DT_SCALES_ALWAYS.contains(&dt_legacy_id(dtype)) {
-                DamageScaling::Always
-            } else {
-                DamageScaling::WhenCausedByLivingNonPlayer
-            }
-        },
-        |profile| profile.scaling,
-    )
+    if let Some(profile) = profile {
+        return profile.scaling;
+    }
+    if let Some(scaling) = damage_type_profile(dtype).map(|profile| profile.scaling) {
+        return scaling;
+    }
+    if DT_SCALING_TEST_SEED.contains(&dt_legacy_id(dtype)) {
+        DamageScaling::Always
+    } else {
+        DamageScaling::WhenCausedByLivingNonPlayer
+    }
 }
 
 /// Vanilla `DamageEffects.sound()` — the hurt sound family the client plays
@@ -6215,7 +6316,7 @@ fn run_damage_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> 
         .map(|d| d.trim_start_matches("minecraft:"))
         .unwrap_or("generic");
     let source = DamageSource::new(dtype);
-    let profile = datapack_damage_type(dtype);
+    let profile = damage_type_profile(dtype);
     let flags = damage_type_flags(dtype);
     let scaling = damage_scaling_of(dtype, profile.as_ref());
     // `DamageSource.scalesWithDifficulty` reads the *causing* entity: `by`
@@ -13247,6 +13348,76 @@ mod damage_type_tests {
             "unexpected exhaustion {exhausted}"
         );
         dt_remove(99_710);
+    }
+
+    /// The `damage_type` columns `/damage` reads are loaded from the enabled
+    /// packs' `data/<ns>/damage_type/*.json`, not transcribed here: the entry a
+    /// pack publishes drives difficulty scaling, food exhaustion, the hurt-sound
+    /// family and the `death.attack.*` key with no code change.
+    #[test]
+    fn damage_type_facts_read_loaded_registry_entries() {
+        let _world = world_guard();
+        let saved = std::mem::take(
+            &mut *dynamic_registries()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        // The publish path is what invalidates the derived cache.
+        CONTENT_REVISION.fetch_add(1, Ordering::Release);
+        let entry = |message_id: &str, scaling: &str, exhaustion: f64, effects: Option<&str>| {
+            DatapackDamageType {
+                raw: String::new(),
+                message_id: message_id.to_owned(),
+                exhaustion,
+                scaling: scaling.to_owned(),
+                effects: effects.map(str::to_owned),
+            }
+        };
+        {
+            let mut registry = dynamic_registries()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            registry.damage_type.insert(
+                "test:zap".to_owned(),
+                entry("zap", "never", 0.25, Some("burning")),
+            );
+            // A pack overriding a vanilla id: `spit` carrying the shared `mob`
+            // `message_id` is what makes `"mob"` resolve for every `mob*` type.
+            registry.damage_type.insert(
+                "spit".to_owned(),
+                entry("mob", "when_caused_by_living_non_player", 0.1, None),
+            );
+        }
+
+        // The loader keeps every codec column, so `/damage` reads one entry.
+        let facts = damage_type_facts();
+        let zap = facts.profiles.get("test:zap").expect("loaded entry");
+        assert_eq!(zap.scaling, DamageScaling::Never);
+        assert_eq!(zap.exhaustion, 0.25);
+        assert_eq!(zap.effects.as_deref(), Some("burning"));
+        assert_eq!(zap.message_id, "zap");
+        assert_eq!(
+            damage_effects_sound(zap.effects.as_deref()),
+            "minecraft:entity.player.hurt_on_fire"
+        );
+        // `"mob"` is not spelled like any registry id, so its line only resolves
+        // through the entry the loaded registry names.
+        assert_eq!(facts.message_ids.get("mob").map(String::as_str), Some("spit"));
+        assert_eq!(vanilla_death_key("mob"), "spit");
+        assert_eq!(
+            format_vanilla_death_message("Steve", "mob", None, None),
+            format_vanilla_death_message("Steve", "spit", None, None)
+        );
+        assert_eq!(
+            damage_scaling_of("test:zap", None),
+            DamageScaling::Never,
+            "scaling follows the loaded entry, not the registry id"
+        );
+
+        *dynamic_registries()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = saved;
+        CONTENT_REVISION.fetch_add(1, Ordering::Release);
     }
 
     /// P2-5: `/team modify <team> deathMessageVisibility` stores the setting

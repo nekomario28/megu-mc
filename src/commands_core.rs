@@ -250,130 +250,41 @@ fn state_from_arg(arg: &str) -> Option<u32> {
     Some(base)
 }
 
-/// Minimal 1.21.1 default state IDs used only when the runtime block registry
-/// (`breg()`) is unavailable (stripped builds and asset-free unit tests).
-/// Whenever `breg()` is loaded, `reg.checked_state(name, &[])` is the sole
-/// source of truth.
-const STRIPPED_BLOCK_DEFAULTS: &[(&str, u32)] = &[
-    ("acacia_log", 143),
-    ("air", 0),
-    ("ancient_debris", 19448),
-    ("anvil", 9107),
-    ("bamboo_block", 160),
-    ("barrel", 18409),
-    ("beacon", 7918),
-    ("bedrock", 79),
-    ("bell", 18472),
-    ("birch_log", 137),
-    ("blast_furnace", 18429),
-    ("bookshelf", 2096),
-    ("brewing_stand", 7397),
-    ("bubble_column", 12960),
-    ("cactus", 5782),
-    ("calcite", 22316),
-    ("campfire", 18514),
-    ("cartography_table", 18436),
-    ("cauldron", 7398),
-    ("cave_air", 12959),
-    ("cherry_log", 146),
-    ("chest", 2955),
-    ("clay", 5798),
-    ("coal_ore", 127),
-    ("cobblestone", 14),
-    ("cobweb", 2004),
-    ("comparator", 9176),
-    ("composter", 19372),
-    ("crafting_table", 4277),
-    ("crimson_stem", 18597),
-    ("dandelion", 2075),
-    ("dark_oak_log", 149),
-    ("deepslate", 24905),
-    ("diamond_block", 4276),
-    ("diamond_ore", 4274),
-    ("dirt", 10),
-    ("dispenser", 524),
-    ("dropper", 9345),
-    ("emerald_block", 7665),
-    ("enchanting_table", 7389),
-    ("end_portal", 7406),
-    ("end_portal_frame", 7411),
-    ("end_stone", 7415),
-    ("ender_chest", 7514),
-    ("farmland", 4286),
-    ("fire", 2391),
-    ("fletching_table", 18437),
-    ("frosted_ice", 12539),
-    ("furnace", 4295),
-    ("glass", 519),
-    ("glowstone", 5863),
-    ("gold_block", 2091),
-    ("grass_block", 9),
-    ("gravel", 118),
-    ("grindstone", 18442),
-    ("honey_block", 19445),
-    ("hopper", 9225),
-    ("ice", 5780),
-    ("iron_block", 2092),
-    ("iron_ore", 125),
-    ("jungle_log", 140),
-    ("lava", 96),
-    ("lava_cauldron", 7402),
-    ("lectern", 18453),
-    ("lever", 5635),
-    ("lily_pad", 7271),
-    ("lodestone", 19459),
-    ("loom", 18404),
-    ("magma_block", 12543),
-    ("mangrove_log", 152),
-    ("nether_portal", 5864),
-    ("netherrack", 5849),
-    ("oak_door", 4601),
-    ("oak_fence", 5848),
-    ("oak_leaves", 264),
-    ("oak_log", 131),
-    ("oak_planks", 15),
-    ("oak_pressure_plate", 5717),
-    ("oak_sign", 4303),
-    ("oak_slab", 11165),
-    ("oak_stairs", 2885),
-    ("observer", 12555),
-    ("obsidian", 2354),
-    ("piston", 2017),
-    ("powder_snow", 22318),
-    ("powder_snow_cauldron", 7403),
-    ("raw_gold_block", 26560),
-    ("raw_iron_block", 26558),
-    ("redstone_block", 9223),
-    ("redstone_wire", 4138),
-    ("repeater", 5884),
-    ("respawn_anchor", 19450),
-    ("sand", 112),
-    ("sandstone", 535),
-    ("short_grass", 2005),
-    ("slime_block", 10364),
-    ("smithing_table", 18466),
-    ("smoker", 18421),
-    ("soul_campfire", 18546),
-    ("soul_sand", 5850),
-    ("spawner", 2873),
-    ("spruce_log", 134),
-    ("sticky_piston", 1998),
-    ("stone", 1),
-    ("stone_button", 5757),
-    ("stonecutter", 18467),
-    ("sugar_cane", 5799),
-    ("suspicious_sand", 113),
-    ("sweet_berry_bush", 18575),
-    ("tnt", 2095),
-    ("torch", 2355),
-    ("void_air", 12958),
-    ("warped_stem", 18580),
-    ("water", 80),
-    ("water_cauldron", 7399),
-    ("white_bed", 1691),
-    ("white_wool", 2047),
-    ("wither_skeleton_skull", 8883),
-];
+/// The default state id of a bare block name, read from the version pack the
+/// runtime block registry indexes (`blocks*.json`'s `defaultState` column).
+/// `reg.checked_state(name, &[])` stays the only source whenever `breg()` loaded;
+/// this derivation answers the same column when the registry is unavailable — a
+/// stripped build, or a pack whose auxiliary per-state tables are missing — so
+/// the state ids have one owner and no second copy in code.
+fn stripped_block_default(name: &str) -> Option<u32> {
+    static DEFAULTS: OnceLock<HashMap<String, u32>> = OnceLock::new();
+    let defaults = DEFAULTS.get_or_init(|| {
+        let path = crate::block_registry::VersionAssetPaths::resolve().blocks;
+        let Ok(bytes) = std::fs::read(path) else {
+            return HashMap::new();
+        };
+        let Some(rows) = jparse(&bytes) else {
+            return HashMap::new();
+        };
+        let Some(rows) = rows.as_arr() else {
+            return HashMap::new();
+        };
+        rows.iter()
+            .filter_map(|row| {
+                Some((
+                    crate::json::jstr(row, "name")?,
+                    crate::json::jnum(row, "defaultState")? as u32,
+                ))
+            })
+            .collect()
+    });
+    // `Block.BLOCK_STATE_REGISTRY` id 0 is air in every 1.21.1 world, and a
+    // stripped build still has to place it.
+    defaults
+        .get(name)
+        .copied()
+        .or_else(|| (name == "air").then_some(0))
+}
 
 pub(crate) fn name_to_state(name: &str) -> Option<u32> {
     let name = name.strip_prefix("minecraft:").unwrap_or(name);
@@ -384,10 +295,7 @@ pub(crate) fn name_to_state(name: &str) -> Option<u32> {
         _ if name.contains(':') => None,
         _ => match breg() {
             Some(reg) => reg.checked_state(name, &[]),
-            None => STRIPPED_BLOCK_DEFAULTS
-                .binary_search_by_key(&name, |&(k, _)| k)
-                .ok()
-                .map(|idx| STRIPPED_BLOCK_DEFAULTS[idx].1),
+            None => stripped_block_default(name),
         },
     }
 }
@@ -399,6 +307,28 @@ fn commands_core_name_to_state_keeps_alias_and_namespace_rules() {
     assert_eq!(name_to_state("minecraft:minecraft:stone"), None);
     assert_eq!(name_to_state("minecraft:minecraft:growth_lamp"), None);
     assert_eq!(name_to_state("other:stone"), None);
+}
+
+/// The stripped-build fallback is the version pack's own `defaultState` column,
+/// not a second copy of it: every block the artifact names answers with the
+/// artifact's value, and a tree without the pack answers only the air id.
+#[test]
+fn commands_core_stripped_block_defaults_read_the_version_pack() {
+    assert_eq!(stripped_block_default("air"), Some(0), "air is state 0 always");
+    let pack = crate::block_registry::VersionAssetPaths::resolve().blocks;
+    let Ok(bytes) = std::fs::read(pack) else {
+        assert_eq!(stripped_block_default("stone"), None, "no pack, no derivation");
+        return;
+    };
+    let rows = jparse(&bytes).expect("valid block metadata");
+    let rows = rows.as_arr().expect("block metadata array");
+    assert!(rows.len() > 1_000, "{} blocks", rows.len());
+    for row in rows {
+        let name = crate::json::jstr(row, "name").expect("block name");
+        let expected = crate::json::jnum(row, "defaultState").expect("default state") as u32;
+        assert_eq!(stripped_block_default(&name), Some(expected), "{name}");
+    }
+    assert_eq!(stripped_block_default("not_a_real_block"), None);
 }
 
 #[test]
