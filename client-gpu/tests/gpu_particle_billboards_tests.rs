@@ -353,10 +353,10 @@ fn gpu_particle_world_samples_the_animation_subrect_and_age_tint_on_both_paths()
     let kind = VanillaParticleKind::DustColorTransition;
     let id = u16::from(kind.protocol_id());
     let mut atlas = load_vanilla_particle_atlas_from_jar_bytes(&[], &[]);
-    let [u0, v0, u1, v1] = atlas.particle_uv(id, 0.5).expect("dust frame");
+    let [u0, v0, u1, v1] = atlas.particle_uv(id, 0.5, 0).expect("dust frame");
     assert!(0.0 < u0 && u0 < u1 && u1 < 1.0);
     assert!(0.0 < v0 && v0 < v1 && v1 < 1.0);
-    assert_ne!(atlas.particle_uv(id, 0.0), Some([u0, v0, u1, v1]));
+    assert_ne!(atlas.particle_uv(id, 0.0, 0), Some([u0, v0, u1, v1]));
 
     // Isolate this frame in a fully transparent atlas. The full atlas
     // UVs or the birth frame would not paint a solid billboard.
@@ -389,7 +389,7 @@ fn gpu_particle_world_samples_the_animation_subrect_and_age_tint_on_both_paths()
     ));
     world.step(0.5);
     let quads = world.billboard_quads_with_uvs(right, up, |id, age| {
-        atlas.particle_uv(id, age).expect("visible dust sprite")
+        atlas.particle_uv(id, age, 0).expect("visible dust sprite")
     });
     assert_eq!(quads[0].uv, [[u0, v1], [u1, v1], [u1, v0], [u0, v0]]);
     assert_eq!(quads[0].color, [0.5, 0.5, 0.0, 1.0]);

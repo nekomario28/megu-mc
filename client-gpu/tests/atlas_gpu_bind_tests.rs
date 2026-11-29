@@ -348,9 +348,10 @@ fn gpu_atlas_uv_tiling_extrusion_and_cascaded_shadow_pixels() {
 }
 
 /// `.mcmeta` playback end-to-end: `set_atlas_animations` +
-/// `tick_atlas_animations` rewrite the sprite's `SpriteFrame` slot, and
-/// the same geometry re-rendered afterwards samples the advanced strip
-/// window — no re-mesh, no atlas re-upload.
+/// `tick_atlas_animations` re-upload the sprite's active frame pixels into
+/// the atlas texture (vanilla `SpriteContents.upload`), so the same geometry
+/// re-rendered afterwards samples the advanced frame — no re-mesh, and the
+/// pixel write is what moves, not a UV window.
 #[test]
 fn gpu_atlas_mcmeta_playback_advances_and_blends() {
     let adapters = probe_adapters(RenderBackendPreference::Auto);
@@ -390,7 +391,10 @@ fn gpu_atlas_mcmeta_playback_advances_and_blends() {
         "anim_strip".to_string(),
         SpriteAnimation::strip(16, 32, 1, false).unwrap(),
     );
-    assert_eq!(renderer.set_atlas_animations(&animations, 0), 1);
+    assert_eq!(
+        renderer.set_atlas_animations(&animations, &atlas, &mips, 0),
+        1
+    );
 
     let extruded = ExtrudedMesh {
         quads: vec![ExtrudedQuad {
@@ -459,7 +463,7 @@ fn gpu_atlas_mcmeta_playback_advances_and_blends() {
         "anim_strip".to_string(),
         SpriteAnimation::strip(16, 32, 2, true).unwrap(),
     );
-    renderer.set_atlas_animations(&animations, 0);
+    renderer.set_atlas_animations(&animations, &atlas, &mips, 0);
     renderer.tick_atlas_animations(1);
     let blended = counts(&composed_rgba(&mut renderer, &mut bank, &camera, width, height, 4));
     eprintln!("mcmeta blend readback: {blended:?}");

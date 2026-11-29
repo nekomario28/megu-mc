@@ -4597,6 +4597,7 @@ impl GpuApp {
             &live.vanilla_particles,
             camera.right_vector(),
             camera.up_vector(),
+            live.atlas_anim_tick(),
             scratch,
         );
         if scratch.is_empty() {
@@ -15653,19 +15654,21 @@ fn push_particle_quad(
 /// Expand the session's packet particles into camera-facing quads carrying
 /// each particle's own sprite rect from `atlas` — vanilla's
 /// `SingleQuadParticle` reads `getU0..getV1` from the sprite it picked at
-/// spawn, so one quad is one sprite and never the whole sheet.
+/// spawn, so one quad is one sprite and never the whole sheet. A variant with
+/// a `.mcmeta` table has its rect narrowed to the frame `anim_tick` selects.
 fn stage_vanilla_particle_billboards(
     atlas: Option<&crate::vanilla_jar::VanillaParticleTextureAtlas>,
     world: &VanillaParticleWorld,
     camera_right: [f32; 3],
     camera_up: [f32; 3],
+    anim_tick: u64,
     quads: &mut Vec<VanillaParticleQuad>,
 ) {
     world.append_billboard_quads_with_uvs(
         camera_right,
         camera_up,
         |protocol_id, normalized_age| {
-            crate::renderer::particle_uv_rect(atlas, protocol_id, normalized_age)
+            crate::renderer::particle_uv_rect(atlas, protocol_id, normalized_age, anim_tick)
         },
         quads,
     );
@@ -20157,10 +20160,11 @@ mod particle_staging_tests {
             &world,
             [1.0, 0.0, 0.0],
             [0.0, 1.0, 0.0],
+            0,
             &mut scratch,
         );
         assert_eq!(scratch.len(), 1);
-        let [u0, v0, u1, v1] = atlas.particle_uv(u16::from(dust), 0.0).unwrap();
+        let [u0, v0, u1, v1] = atlas.particle_uv(u16::from(dust), 0.0, 0).unwrap();
         assert_eq!(
             scratch[0].uv,
             [[u0, v1], [u1, v1], [u1, v0], [u0, v0]],

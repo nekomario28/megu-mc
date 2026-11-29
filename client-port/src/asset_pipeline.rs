@@ -607,7 +607,9 @@ pub struct CompiledAssetBundle {
     pub blockstates: BTreeMap<String, BlockStateDef>,
     /// Per-layer model documents pushed lowest-to-highest priority.
     pub model_stack: ResourcePackModelStack,
-    /// Merged `namespace:path` -> [`SpriteAnimation`], highest-priority-wins.
+    /// Merged `namespace:path` -> [`SpriteAnimation`], highest-priority-wins,
+    /// plus vanilla's implicit table for every packed multi-cell sheet that
+    /// shipped no `.mcmeta`.
     pub animations: BTreeMap<String, SpriteAnimation>,
     /// `(entry id, exact reason)` for every pack entry that failed to parse
     /// or pack — the load never panics on a single broken file.
@@ -737,6 +739,21 @@ impl CompiledAssetBundle {
             }
         }
         let atlas = builder.build().map_err(AssetPipelineError::Atlas)?;
+        // Vanilla animates every packed sprite whose `min(w, h)` cell tiles
+        // the image more than once, `.mcmeta` or not: `SpriteResourceLoader`
+        // hands `SpriteContents` an `AnimationMetadataSection.EMPTY` when no
+        // section exists, so the three 16x32 `painting/*` sheets alternate
+        // at 20 Hz with no metadata at all. An explicit section (recorded
+        // above) always wins; `implicit` declines single-cell images and
+        // images that are not a whole number of cells.
+        for (name, placement) in &atlas.placements {
+            if animations.contains_key(name) {
+                continue;
+            }
+            if let Some(animation) = SpriteAnimation::implicit(placement.width, placement.height) {
+                animations.insert(name.clone(), animation);
+            }
+        }
         let mipmaps = build_mipmaps_linear(&atlas, atlas.max_mip_levels(), None)
             .map_err(AssetPipelineError::Atlas)?;
 
@@ -1007,22 +1024,25 @@ fn meta_anim_frame(item: &MetaJson, frametime: u32) -> Result<AnimFrame, String>
     }
 }
 
-/// Resolves a `.mcmeta` document against the sibling sprite's geometry:
-/// `frame_size` is the sprite width and `strip_height` its height, so only
-/// vertical strips of square frames are supported (the layout
-/// [`SpriteAnimation`] models). `width`/`height` declarations, when present,
-/// must equal the square frame size; grid (`width x height` cell) layouts
-/// are rejected fail-closed.
+/// Resolves one `.mcmeta` text against its sibling sprite's geometry —
+/// shared by the directory loader and the zip/JAR layer loaders. `sprite_w`
+/// and `sprite_h` are the decoded PNG's dimensions.
 ///
-/// Returns `Ok(None)` when the document carries no `animation` section —
-/// the same "not animated" outcome vanilla gives a bare `.mcmeta`.
-/// Resolve one `.mcmeta` text against its sibling sprite's geometry —
-/// shared by the directory loader and the zip/JAR layer loaders.
-/// `Ok(None)` means the file carries no `"animation"` section.
+/// The frame cell is vanilla `AnimationMetadataSection.getFrameSize(w, h)`:
+/// a declared `width`/`height` pair wins, a single declared axis keeps the
+/// sprite's other axis, and no declaration means the square `min(w, h)`.
+/// The image must then be a whole number of cells in both axes, which is
+/// what makes non-square frames (`entity/conduit/wind`, 64x32) and
+/// horizontal grid strips legal.
+///
+/// `Ok(None)` means the file carries no `"animation"` section. That is *not*
+/// the same as "not animated": vanilla passes
+/// `AnimationMetadataSection.EMPTY` in this case, so callers that have no
+/// section fall back to [`SpriteAnimation::implicit`].
 pub fn animation_from_mcmeta(
     text: &str,
-    frame_size: u32,
-    strip_height: u32,
+    sprite_w: u32,
+    sprite_h: u32,
 ) -> Result<Option<SpriteAnimation>, String> {
     let root = parse_meta_json(text)?;
     let Some(section) = root.as_object().and_then(|obj| obj.get("animation")) else {
@@ -1034,16 +1054,18 @@ pub fn animation_from_mcmeta(
     let section = section
         .as_object()
         .ok_or_else(|| format!("animation must be an object, got {}", describe_json(section)))?;
-    for key in ["width", "height"] {
-        if let Some(value) = section.get(key) {
-            let declared = meta_u32(value, &format!("animation.{key}"))?;
-            if declared != frame_size {
-                return Err(format!(
-                    "animation.{key} = {declared} does not match the square frame size {frame_size}"
-                ));
-            }
+    let declared = |key: &str| -> Result<Option<u32>, String> {
+        match section.get(key) {
+            None | Some(MetaJson::Null) => Ok(None),
+            Some(value) => meta_u32(value, &format!("animation.{key}")).map(Some),
         }
-    }
+    };
+    let (frame_w, frame_h) = SpriteAnimation::resolve_frame_size(
+        sprite_w,
+        sprite_h,
+        declared("width")?,
+        declared("height")?,
+    );
     let frametime = match section.get("frametime") {
         None | Some(MetaJson::Null) => 1,
         Some(value) => {
@@ -1061,9 +1083,14 @@ pub fn animation_from_mcmeta(
             .ok_or_else(|| "animation.interpolate must be a boolean".to_owned())?,
     };
     let animation = match section.get("frames") {
-        None | Some(MetaJson::Null) => {
-            SpriteAnimation::strip(frame_size, strip_height, frametime, interpolate)
-        }
+        None | Some(MetaJson::Null) => SpriteAnimation::grid(
+            sprite_w,
+            sprite_h,
+            frame_w,
+            frame_h,
+            frametime,
+            interpolate,
+        ),
         Some(MetaJson::Arr(items)) => {
             let mut frames = Vec::with_capacity(items.len());
             for (index, item) in items.iter().enumerate() {
@@ -1072,7 +1099,14 @@ pub fn animation_from_mcmeta(
                         .map_err(|reason| format!("animation.frames[{index}]: {reason}"))?,
                 );
             }
-            SpriteAnimation::with_frames(frame_size, strip_height, frames, interpolate)
+            SpriteAnimation::with_frames(
+                sprite_w,
+                sprite_h,
+                frame_w,
+                frame_h,
+                frames,
+                interpolate,
+            )
         }
         Some(other) => {
             return Err(format!(

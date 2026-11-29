@@ -37,10 +37,15 @@
 //! distant cutout foliage keeps its silhouette instead of vanishing.
 //!
 //! [`SpriteAnimation`] is the client-side half of the `.mcmeta` animation
-//! section: it resolves a vertical strip sprite (`height = frame_count *
-//! frame_width`) or a custom index/duration table into a deterministic
-//! `(frame, next_frame, blend_alpha)` answer per tick, including smooth
-//! `interpolate: true` blending for water, lava and portal sprites.
+//! section: it resolves a sprite holding a grid of `frame_w x frame_h` cells
+//! (a vertical strip, a horizontal strip or a multi-row sheet, plus vanilla's
+//! implicit table for a sprite that ships no `.mcmeta` at all) and a custom
+//! index/duration table into a deterministic `(frame, next_frame,
+//! blend_alpha)` answer per tick, including smooth `interpolate: true`
+//! blending for lava, magma and command blocks. It also owns the frame-pixel
+//! geometry the block atlas re-uploads each tick
+//! ([`SpriteAnimation::frame_upload_rects`], [`extract_sprite_levels`]) so
+//! animated pixels change in the texture instead of only in a UV window.
 //!
 //! [`remap_baked_quad_uvs`] (and its half-texel-inset variant) maps a
 //! [`BakedModelQuad`]'s vanilla `0..16` UVs into the sprite's sub-rect of a
@@ -81,9 +86,11 @@ pub const MAX_ATLAS_DIM: u32 = 16384;
 /// bleed a neighbour's colours into it.
 pub const MAX_SPRITE_PADDING: u32 = 8;
 
-/// Cap on the playback frame table of a [`SpriteAnimation`]. Legitimate
-/// `.mcmeta` files use a handful of frames; the cap keeps a hostile frame
-/// table from growing the timing table without bound.
+/// Cap on the playback frame table of a [`SpriteAnimation`], and on the
+/// frame-cell grid of one sprite. Legitimate `.mcmeta` files use a handful of
+/// frames; the cap keeps a hostile frame table — or a hostile `frame_w`/
+/// `frame_h` pair that would tile a large image into millions of cells — from
+/// growing the timing table without bound.
 pub const MAX_ANIMATION_FRAMES: usize = 1024;
 
 // ---------------------------------------------------------------------------
@@ -217,28 +224,32 @@ impl Error for AtlasError {}
 /// fallback.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AnimationError {
-    /// `frame_size` was zero.
+    /// A frame cell edge was zero.
     ZeroFrameSize,
-    /// `strip_height` is not a positive multiple of `frame_size`, so the
-    /// strip does not describe whole square frames.
-    InvalidStrip {
-        /// Requested frame edge in texels.
-        frame_size: u32,
-        /// Requested strip height in texels.
-        strip_height: u32,
+    /// The sprite image is not a whole number of `frame_w x frame_h` cells,
+    /// which vanilla treats as the missing texture (`Mth.isMultipleOf`).
+    InvalidFrameGrid {
+        /// Requested frame cell width in texels.
+        frame_w: u32,
+        /// Requested frame cell height in texels.
+        frame_h: u32,
+        /// Sprite image width in texels.
+        sprite_w: u32,
+        /// Sprite image height in texels.
+        sprite_h: u32,
     },
     /// The playback table was empty.
     EmptyFrameTable,
     /// The playback table exceeded [`MAX_ANIMATION_FRAMES`] entries.
     TooManyFrames(usize),
-    /// A playback entry names a strip slot that does not exist.
+    /// A playback entry names a frame slot that does not exist.
     FrameIndexOutOfRange {
         /// Position of the offending entry in the playback table.
         position: usize,
-        /// Requested strip slot.
+        /// Requested frame slot.
         index: u32,
-        /// Number of slots the strip actually holds.
-        strip_frames: u32,
+        /// Number of slots the sprite image actually holds.
+        frame_slots: u32,
     },
     /// A playback entry had a zero-tick duration.
     ZeroFrameDuration {
@@ -251,12 +262,14 @@ impl fmt::Display for AnimationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ZeroFrameSize => write!(f, "animation frame size must be non-zero"),
-            Self::InvalidStrip {
-                frame_size,
-                strip_height,
+            Self::InvalidFrameGrid {
+                frame_w,
+                frame_h,
+                sprite_w,
+                sprite_h,
             } => write!(
                 f,
-                "strip height {strip_height} is not a positive multiple of frame size {frame_size}"
+                "sprite image {sprite_w}x{sprite_h} is not a whole number of {frame_w}x{frame_h} frame cells"
             ),
             Self::EmptyFrameTable => write!(f, "animation frame table is empty"),
             Self::TooManyFrames(count) => {
@@ -265,10 +278,10 @@ impl fmt::Display for AnimationError {
             Self::FrameIndexOutOfRange {
                 position,
                 index,
-                strip_frames,
+                frame_slots,
             } => write!(
                 f,
-                "animation frame {position} references strip slot {index}, but the strip holds {strip_frames}"
+                "animation frame {position} references slot {index}, but the sprite holds {frame_slots}"
             ),
             Self::ZeroFrameDuration { position } => {
                 write!(f, "animation frame {position} has a zero-tick duration")
@@ -1074,30 +1087,54 @@ pub fn build_mipmaps_linear(
 // `.mcmeta` animation tables
 // ---------------------------------------------------------------------------
 
-/// One entry of a [`SpriteAnimation`] playback table: which strip slot to
+/// One entry of a [`SpriteAnimation`] playback table: which frame slot to
 /// sample and for how long. This is the resolved form of a `.mcmeta`
 /// `frames` entry — an integer frame index plus its `time` in ticks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AnimFrame {
-    /// Strip slot to sample: which `frame_size`-square frame of the vertical
-    /// strip this step uses (0-based, must be `< strip_height / frame_size`).
+    /// Frame slot to sample: `index % row_size` is the grid column,
+    /// `index / row_size` the row (0-based, must be `< frame_slots`).
     pub index: u32,
     /// How many ticks this step stays active. Must be >= 1.
     pub ticks: u32,
 }
 
-/// A resolved `.mcmeta` animation: a vertical strip sprite plus a playback
-/// table of [`AnimFrame`]s. See [`SpriteAnimation::active_frame_at_tick`]
-/// for the per-tick query contract.
+/// A resolved `.mcmeta` animation: a sprite image holding a grid of
+/// `frame_w x frame_h` cells plus a playback table of [`AnimFrame`]s. See
+/// [`SpriteAnimation::active_frame_at_tick`] for the per-tick query contract.
+///
+/// Vanilla `SpriteContents` lays the frames out row-major over the whole
+/// image (`index % frameRowSize`, `index / frameRowSize`), so a vertical
+/// strip (`row_size == 1`), a horizontal strip and a multi-row sheet are all
+/// legal. Shipped examples of the three shapes: `block/water_still` (16x512,
+/// 32 cells in one column), `entity/conduit/wind` (64x704, 22 cells of
+/// 64x32 in one column) and `gui/sprites/realm_status/expires_soon` (10x56,
+/// 2 cells of 10x28).
+///
+/// Two ways to consume a table, mirroring vanilla's own split:
+///
+/// * an atlas that keeps the whole sheet (particles, GUI sprites, entity)
+///   narrows its UV rect with [`frame_window`](Self::frame_window) or
+///   [`slot_rect_in`](Self::slot_rect_in), and
+/// * an atlas that re-uploads the active frame's pixels (the block atlas,
+///   vanilla `SpriteContents.upload`) samples the fixed
+///   [`uploaded_window`](Self::uploaded_window) cell and writes the pixels
+///   with [`frame_upload_rects`](Self::frame_upload_rects).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpriteAnimation {
-    /// Square frame edge in texels; the strip is `frame_size` texels wide.
-    frame_size: u32,
-    /// Total strip height in texels; always `frame_size * strip_frames`.
-    strip_height: u32,
-    /// Number of square frames the strip holds.
-    strip_frames: u32,
-    /// Playback table: which strip slot each step samples and its duration.
+    /// Frame cell width in texels.
+    frame_w: u32,
+    /// Frame cell height in texels.
+    frame_h: u32,
+    /// Sprite image width in texels; a positive multiple of `frame_w`.
+    sprite_w: u32,
+    /// Sprite image height in texels; a positive multiple of `frame_h`.
+    sprite_h: u32,
+    /// Cells per row (`sprite_w / frame_w`, vanilla `frameRowSize`).
+    row_size: u32,
+    /// Total frame cells (`row_size * sprite_h / frame_h`).
+    frame_slots: u32,
+    /// Playback table: which slot each step samples and its duration.
     frames: Vec<AnimFrame>,
     /// Whether consecutive frames blend smoothly (`interpolate: true`).
     interpolate: bool,
@@ -1106,86 +1143,177 @@ pub struct SpriteAnimation {
     total_ticks: u64,
 }
 
-/// Validates the strip geometry shared by both constructors and returns the
-/// slot count.
-fn strip_slots(frame_size: u32, strip_height: u32) -> Result<u32, AnimationError> {
-    if frame_size == 0 {
+/// One mip level's sub-rect of an animated frame re-upload: where the frame
+/// cell's pixels are read from, and where they land in the atlas.
+///
+/// `src_*` is relative to the sprite's own image at `level` (what
+/// [`SpritePixelLevels`] holds); `dst_*` is absolute in the atlas at
+/// `level`. See [`SpriteAnimation::frame_upload_rects`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameUploadRect {
+    /// Mip level (`0` is the atlas base image).
+    pub level: u32,
+    /// Destination left edge in level-`level` atlas texels.
+    pub dst_x: u32,
+    /// Destination top edge in level-`level` atlas texels.
+    pub dst_y: u32,
+    /// Source left edge in level-`level` sprite texels.
+    pub src_x: u32,
+    /// Source top edge in level-`level` sprite texels.
+    pub src_y: u32,
+    /// Copy width in level-`level` texels (always >= 1).
+    pub width: u32,
+    /// Copy height in level-`level` texels (always >= 1).
+    pub height: u32,
+}
+
+/// Validates the frame grid shared by both constructors and returns
+/// `(row_size, frame_slots)`. Vanilla requires the image to be a whole
+/// number of cells in both axes (`Mth.isMultipleOf`) and substitutes the
+/// missing texture otherwise, so a bad grid is a hard error here too.
+fn frame_grid(
+    sprite_w: u32,
+    sprite_h: u32,
+    frame_w: u32,
+    frame_h: u32,
+) -> Result<(u32, u32), AnimationError> {
+    if frame_w == 0 || frame_h == 0 {
         return Err(AnimationError::ZeroFrameSize);
     }
-    if strip_height == 0 || !strip_height.is_multiple_of(frame_size) {
-        return Err(AnimationError::InvalidStrip {
-            frame_size,
-            strip_height,
+    if sprite_w == 0
+        || sprite_h == 0
+        || !sprite_w.is_multiple_of(frame_w)
+        || !sprite_h.is_multiple_of(frame_h)
+    {
+        return Err(AnimationError::InvalidFrameGrid {
+            frame_w,
+            frame_h,
+            sprite_w,
+            sprite_h,
         });
     }
-    Ok(strip_height / frame_size)
+    let row_size = sprite_w / frame_w;
+    let frame_slots = row_size.saturating_mul(sprite_h / frame_h);
+    if frame_slots as usize > MAX_ANIMATION_FRAMES {
+        return Err(AnimationError::TooManyFrames(frame_slots as usize));
+    }
+    Ok((row_size, frame_slots))
 }
 
 impl SpriteAnimation {
-    /// The default `.mcmeta` animation: every strip slot in order, each
-    /// shown for `frametime` ticks. `strip_height` must be a positive
-    /// multiple of `frame_size` (the vanilla vertical-strip layout
-    /// `height = frame_count * frame_width`).
-    pub fn strip(
-        frame_size: u32,
-        strip_height: u32,
+    /// Vanilla `AnimationMetadataSection.getFrameSize(w, h)`: an explicit
+    /// `width`/`height` pair wins, a single declared axis keeps the sprite's
+    /// other axis, and an undeclared pair is the square `min(w, h)`.
+    pub fn resolve_frame_size(
+        sprite_w: u32,
+        sprite_h: u32,
+        width: Option<u32>,
+        height: Option<u32>,
+    ) -> (u32, u32) {
+        match (width, height) {
+            (Some(width), Some(height)) => (width, height),
+            (Some(width), None) => (width, sprite_h),
+            (None, Some(height)) => (sprite_w, height),
+            (None, None) => {
+                let edge = sprite_w.min(sprite_h);
+                (edge, edge)
+            }
+        }
+    }
+
+    /// The default `.mcmeta` table, i.e. a section with no `frames` array:
+    /// every frame cell in grid order, each shown for `frametime` ticks.
+    /// `frame_w`/`frame_h` come from
+    /// [`resolve_frame_size`](Self::resolve_frame_size).
+    pub fn grid(
+        sprite_w: u32,
+        sprite_h: u32,
+        frame_w: u32,
+        frame_h: u32,
         frametime: u32,
         interpolate: bool,
     ) -> Result<Self, AnimationError> {
-        let strip_frames = strip_slots(frame_size, strip_height)?;
-        // Build the implicit table only after the slot count is known to be
-        // inside the frame cap, so a hostile strip height cannot allocate
-        // first and fail later.
-        if strip_frames as usize > MAX_ANIMATION_FRAMES {
-            return Err(AnimationError::TooManyFrames(strip_frames as usize));
-        }
+        let grid = frame_grid(sprite_w, sprite_h, frame_w, frame_h)?;
         if frametime == 0 {
             return Err(AnimationError::ZeroFrameDuration { position: 0 });
         }
-        let frames = (0..strip_frames)
+        // Build the implicit table only after the slot count is known to be
+        // inside the frame cap, so a hostile strip height cannot allocate
+        // first and fail later.
+        let frames = (0..grid.1)
             .map(|index| AnimFrame {
                 index,
                 ticks: frametime,
             })
             .collect();
-        Self::from_parts(frame_size, strip_height, strip_frames, frames, interpolate)
+        Self::from_parts((sprite_w, sprite_h, frame_w, frame_h), grid, frames, interpolate)
     }
 
-    /// A custom `.mcmeta` `frames` table: explicit strip slots with
+    /// Square-cell shorthand for [`grid`](Self::grid): the undeclared
+    /// `min(w, h)` frame size most vanilla block sprites use.
+    pub fn strip(
+        sprite_w: u32,
+        sprite_h: u32,
+        frametime: u32,
+        interpolate: bool,
+    ) -> Result<Self, AnimationError> {
+        let (frame_w, frame_h) = Self::resolve_frame_size(sprite_w, sprite_h, None, None);
+        Self::grid(sprite_w, sprite_h, frame_w, frame_h, frametime, interpolate)
+    }
+
+    /// The table vanilla builds when a sprite ships **no** `.mcmeta` at all.
+    /// `SpriteResourceLoader.loadSprite` passes
+    /// `AnimationMetadataSection.EMPTY` (`frametime` 1, no `frames`) into
+    /// `SpriteContents`, which calls `createAnimatedTexture` regardless, so
+    /// any image its `min(w, h)` cell tiles more than once animates at 1
+    /// tick per frame. `None` when the image is a single cell (or is not a
+    /// whole number of cells, which vanilla treats as the missing texture).
+    pub fn implicit(sprite_w: u32, sprite_h: u32) -> Option<Self> {
+        let animation = Self::strip(sprite_w, sprite_h, 1, false).ok()?;
+        (animation.frame_slots > 1).then_some(animation)
+    }
+
+    /// A custom `.mcmeta` `frames` table: explicit frame slots with
     /// per-frame tick durations (vanilla `{"index": n, "time": t}` entries;
     /// plain integer entries become `time = frametime`, which callers
     /// resolve before calling this).
     pub fn with_frames(
-        frame_size: u32,
-        strip_height: u32,
+        sprite_w: u32,
+        sprite_h: u32,
+        frame_w: u32,
+        frame_h: u32,
         frames: Vec<AnimFrame>,
         interpolate: bool,
     ) -> Result<Self, AnimationError> {
-        let strip_frames = strip_slots(frame_size, strip_height)?;
-        Self::from_parts(frame_size, strip_height, strip_frames, frames, interpolate)
+        let grid = frame_grid(sprite_w, sprite_h, frame_w, frame_h)?;
+        Self::from_parts((sprite_w, sprite_h, frame_w, frame_h), grid, frames, interpolate)
     }
 
     fn from_parts(
-        frame_size: u32,
-        strip_height: u32,
-        strip_frames: u32,
+        geometry: (u32, u32, u32, u32),
+        grid: (u32, u32),
         frames: Vec<AnimFrame>,
         interpolate: bool,
     ) -> Result<Self, AnimationError> {
+        let (sprite_w, sprite_h, frame_w, frame_h) = geometry;
+        let (row_size, frame_slots) = grid;
         // Both constructors share this one fail-closed validation path.
-        Self::validate_table(&frames, strip_frames)?;
+        Self::validate_table(&frames, frame_slots)?;
         let total_ticks = frames.iter().map(|frame| u64::from(frame.ticks)).sum();
         Ok(Self {
-            frame_size,
-            strip_height,
-            strip_frames,
+            frame_w,
+            frame_h,
+            sprite_w,
+            sprite_h,
+            row_size,
+            frame_slots,
             frames,
             interpolate,
             total_ticks,
         })
     }
 
-    fn validate_table(frames: &[AnimFrame], strip_frames: u32) -> Result<(), AnimationError> {
+    fn validate_table(frames: &[AnimFrame], frame_slots: u32) -> Result<(), AnimationError> {
         if frames.is_empty() {
             return Err(AnimationError::EmptyFrameTable);
         }
@@ -1196,33 +1324,48 @@ impl SpriteAnimation {
             if frame.ticks == 0 {
                 return Err(AnimationError::ZeroFrameDuration { position });
             }
-            if frame.index >= strip_frames {
+            if frame.index >= frame_slots {
                 return Err(AnimationError::FrameIndexOutOfRange {
                     position,
                     index: frame.index,
-                    strip_frames,
+                    frame_slots,
                 });
             }
         }
         Ok(())
     }
 
-    /// Square frame edge in texels.
-    pub fn frame_size(&self) -> u32 {
-        self.frame_size
+    /// Frame cell edge in texels (width).
+    pub fn frame_width(&self) -> u32 {
+        self.frame_w
     }
 
-    /// Total strip height in texels.
-    pub fn strip_height(&self) -> u32 {
-        self.strip_height
+    /// Frame cell edge in texels (height).
+    pub fn frame_height(&self) -> u32 {
+        self.frame_h
     }
 
-    /// Number of square frames the strip holds.
-    pub fn strip_frames(&self) -> u32 {
-        self.strip_frames
+    /// Sprite image width in texels.
+    pub fn sprite_width(&self) -> u32 {
+        self.sprite_w
     }
 
-    /// The playback table: strip slot + duration per step.
+    /// Sprite image height in texels.
+    pub fn sprite_height(&self) -> u32 {
+        self.sprite_h
+    }
+
+    /// Cells per row in the frame grid.
+    pub fn row_size(&self) -> u32 {
+        self.row_size
+    }
+
+    /// Total frame cells the image holds.
+    pub fn frame_slots(&self) -> u32 {
+        self.frame_slots
+    }
+
+    /// The playback table: frame slot + duration per step.
     pub fn frames(&self) -> &[AnimFrame] {
         &self.frames
     }
@@ -1242,28 +1385,124 @@ impl SpriteAnimation {
         self.total_ticks
     }
 
-    /// Normalized `[u0, v0, u1, v1]` UV rect of strip `slot` inside the
-    /// sprite image: the sprite is `frame_size` wide and `strip_height`
-    /// tall, frames stack top to bottom. `None` for an out-of-range slot.
-    pub fn slot_rect(&self, slot: u32) -> Option<[f32; 4]> {
-        if slot >= self.strip_frames {
+    /// `(column, row)` of `slot` in the frame grid; `None` past the last
+    /// cell.
+    pub fn slot_cell(&self, slot: u32) -> Option<(u32, u32)> {
+        if slot >= self.frame_slots {
             return None;
         }
-        let size = self.frame_size as f32;
-        let strip_h = self.strip_height as f32;
+        Some((slot % self.row_size, slot / self.row_size))
+    }
+
+    /// Normalized `[u0, v0, u1, v1]` rect of `slot` inside the sprite image,
+    /// frames laid out row-major. `None` for an out-of-range slot.
+    pub fn slot_rect(&self, slot: u32) -> Option<[f32; 4]> {
+        let (column, row) = self.slot_cell(slot)?;
+        let sprite_w = self.sprite_w as f32;
+        let sprite_h = self.sprite_h as f32;
+        let frame_w = self.frame_w as f32;
+        let frame_h = self.frame_h as f32;
         Some([
-            0.0,
-            slot as f32 * size / strip_h,
-            1.0,
-            (slot + 1) as f32 * size / strip_h,
+            column as f32 * frame_w / sprite_w,
+            row as f32 * frame_h / sprite_h,
+            (column + 1) as f32 * frame_w / sprite_w,
+            (row + 1) as f32 * frame_h / sprite_h,
         ])
+    }
+
+    /// `[u0, v0, u1, v1]` window of `slot` inside `rect`, the sprite's
+    /// whole-image rect in some atlas. This is the sprite-sheet consumers'
+    /// entry point: vanilla's `TextureAtlasSprite` only ever exposes one
+    /// frame, so an atlas that keeps the whole sheet has to narrow the rect
+    /// itself.
+    pub fn slot_rect_in(&self, rect: [f32; 4], slot: u32) -> Option<[f32; 4]> {
+        let local = self.slot_rect(slot)?;
+        let [u0, v0, u1, v1] = rect;
+        Some([
+            u0 + (u1 - u0) * local[0],
+            v0 + (v1 - v0) * local[1],
+            u0 + (u1 - u0) * local[2],
+            v0 + (v1 - v0) * local[3],
+        ])
+    }
+
+    /// The `(u0, v0, u_scale, v_scale)` window of `slot` inside `tile`, the
+    /// packed sprite's whole-image [`AtlasTileRect`]. Same contract as
+    /// [`slot_rect_in`](Self::slot_rect_in) in the shader-friendly form.
+    pub fn frame_window(&self, tile: &AtlasTileRect, slot: u32) -> Option<[f32; 4]> {
+        let local = self.slot_rect(slot)?;
+        Some([
+            tile.u0 + tile.u_scale * local[0],
+            tile.v0 + tile.v_scale * local[1],
+            tile.u_scale * (local[2] - local[0]),
+            tile.v_scale * (local[3] - local[1]),
+        ])
+    }
+
+    /// The fixed window a pixel-re-uploading consumer samples: the tile's
+    /// top-left frame cell, where [`frame_upload_rects`](Self::frame_upload_rects)
+    /// writes the active frame. Constant across ticks, unlike
+    /// [`frame_window`](Self::frame_window) — the pixels move, not the UVs,
+    /// which is exactly what vanilla `TextureAtlasSprite` does.
+    pub fn uploaded_window(&self, tile: &AtlasTileRect) -> [f32; 4] {
+        [
+            tile.u0,
+            tile.v0,
+            tile.u_scale * self.frame_w as f32 / self.sprite_w as f32,
+            tile.v_scale * self.frame_h as f32 / self.sprite_h as f32,
+        ]
+    }
+
+    /// The sub-rects vanilla `SpriteContents.upload` copies for `slot`: one
+    /// per mip level `0..=mip_levels`, `(x >> L, y >> L, w >> L, h >> L)`.
+    ///
+    /// `origin` is the sprite's level-0 origin in the atlas. `dst_*` is that
+    /// origin shifted down, because the re-uploading consumer keeps the
+    /// active frame in the sprite's *top-left* cell; `src_*` is the cell's
+    /// origin inside the sprite's own image, so a consumer holding
+    /// [`SpritePixelLevels`] copies straight out of it. Extents are clamped
+    /// to at least one texel, which is what keeps a 16-texel frame's last
+    /// mip levels addressable.
+    pub fn frame_upload_rects(
+        &self,
+        origin: (u32, u32),
+        slot: u32,
+        mip_levels: u32,
+    ) -> Vec<FrameUploadRect> {
+        debug_assert!(mip_levels < 32, "mip level count must fit a u32 shift");
+        let Some((column, row)) = self.slot_cell(slot) else {
+            return Vec::new();
+        };
+        let (x, y) = origin;
+        let shift = |value: u32, level: u32| if level >= 32 { 0 } else { value >> level };
+        (0..=mip_levels.min(31))
+            .map(|level| {
+                let level_w = shift(self.sprite_w, level).max(1);
+                let level_h = shift(self.sprite_h, level).max(1);
+                let src_x = shift(column * self.frame_w, level).min(level_w - 1);
+                let src_y = shift(row * self.frame_h, level).min(level_h - 1);
+                FrameUploadRect {
+                    level,
+                    dst_x: shift(x, level),
+                    dst_y: shift(y, level),
+                    src_x,
+                    src_y,
+                    width: shift(self.frame_w, level)
+                        .max(1)
+                        .min(level_w.saturating_sub(src_x).max(1)),
+                    height: shift(self.frame_h, level)
+                        .max(1)
+                        .min(level_h.saturating_sub(src_y).max(1)),
+                }
+            })
+            .collect()
     }
 
     /// Resolves `tick` (wrapping every [`total_ticks`](Self::total_ticks))
     /// to `(current, next, blend_alpha)`:
     ///
     /// * `current`/`next` are indices into [`frames`](Self::frames); the
-    ///   strip slot each samples is `frames[i].index`.
+    ///   frame slot each samples is `frames[i].index`.
     /// * `next` is the cyclic successor, so interpolated loops blend the
     ///   last frame back into the first.
     /// * `blend_alpha` is the fraction of the current frame's duration
@@ -1294,28 +1533,187 @@ impl SpriteAnimation {
         (last, 0, 0.0)
     }
 
-    /// The `atlas_rects` `SpriteFrame` pair that samples this animation at
-    /// `tick`, derived from `tile` (the packed sprite's whole-strip
-    /// [`AtlasTileRect`]):
+    /// The frame-pixel upload key at `tick`: `(current slot, next slot,
+    /// blend in 1/256)`.
     ///
-    /// * `rect` — `(u0, v0, u_scale, v_scale)` of the active strip slot in
-    ///   normalized atlas space. `v_scale` is `tile.v_scale /
-    ///   strip_frames`, so `rect.xy + fract(uv) * rect.zw` samples exactly
-    ///   one `frame_size`-tall slot while tiled faces still wrap inside it.
-    /// * `aux` — `(v0 of the next slot, blend_alpha, 0, 0)` for shaders
-    ///   implementing `interpolate`: `mix(cur, next, aux.y)`. `blend_alpha`
-    ///   is always `0.0` for non-interpolated animations, which callers may
-    ///   use to skip the second sample.
-    pub fn rect_pair_at_tick(&self, tile: &AtlasTileRect, tick: u64) -> ([f32; 4], [f32; 4]) {
-        let (cur, next, blend) = self.active_frame_at_tick(tick);
-        // Slots stack top-to-bottom, so slot `i`'s window starts
-        // `i` frame-heights below the strip's top edge.
-        let frame_v = tile.v_scale / self.strip_frames as f32;
-        let slot_top = |i: usize| tile.v0 + self.frames[i].index as f32 * frame_v;
+    /// Two ticks with the same key need no second upload, which is what
+    /// makes a `time = n` frame cost one texture write instead of `n`;
+    /// vanilla `Ticker.tickAndUpload` reaches the same result by comparing
+    /// the previous and next slot before calling `uploadFrame`. The blend
+    /// quantisation matches [`blend_frame_pixels`].
+    pub fn upload_key_at(&self, tick: u64) -> (u32, u32, u32) {
+        let (current, next, blend) = self.active_frame_at_tick(tick);
         (
-            [tile.u0, slot_top(cur), tile.u_scale, frame_v],
-            [slot_top(next), blend, 0.0, 0.0],
+            self.frames[current].index,
+            self.frames[next].index,
+            blend_weight(blend),
         )
+    }
+}
+
+/// `blend` as a 1/256 weight on the next frame, the quantisation
+/// [`blend_frame_pixels`] mixes with.
+fn blend_weight(blend: f32) -> u32 {
+    if !blend.is_finite() {
+        return 0;
+    }
+    (blend.clamp(0.0, 1.0) * 256.0).round() as u32
+}
+
+/// One sprite's pixels at one mip level — vanilla
+/// `SpriteContents.byMipLevel[level]` for a single level.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpriteLevelPixels {
+    /// Mip level (`0` is the sprite's decoded image).
+    pub level: u32,
+    /// Level width in texels.
+    pub width: u32,
+    /// Level height in texels.
+    pub height: u32,
+    /// Row-major RGBA8 texels, `width * height * 4` bytes.
+    pub rgba: Vec<u8>,
+}
+
+/// One sprite's pixels across the atlas mip chain, copied out of a
+/// [`PackedAtlas`] so an animated sprite can re-upload its frames without
+/// the whole atlas staying RAM-resident. Vanilla keeps the same per-sprite
+/// shape in `SpriteContents.byMipLevel`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpritePixelLevels {
+    /// Level-0 sprite left edge in atlas texels.
+    pub x: u32,
+    /// Level-0 sprite top edge in atlas texels.
+    pub y: u32,
+    /// Level-0 sprite width in texels.
+    pub width: u32,
+    /// Level-0 sprite height in texels.
+    pub height: u32,
+    /// Level 0 first, then one entry per atlas mip level, in level order.
+    pub levels: Vec<SpriteLevelPixels>,
+}
+
+impl SpritePixelLevels {
+    /// The pixels of `level`; `None` past the end of the chain.
+    pub fn level(&self, level: u32) -> Option<&SpriteLevelPixels> {
+        self.levels.get(level as usize)
+    }
+
+    /// Copies `rect`'s source window out of this sprite: the frame cell's
+    /// pixels at `rect.level`, ready to be written at `rect.dst_x/dst_y`.
+    /// `None` when `rect.level` is past the chain or the window does not fit
+    /// inside the level (which a mismatched `.mcmeta` can produce).
+    pub fn frame_pixels(&self, rect: &FrameUploadRect) -> Option<Vec<u8>> {
+        let level = self.level(rect.level)?;
+        let stride = level.width as usize * 4;
+        let row_bytes = rect.width as usize * 4;
+        let start_x = rect.src_x as usize * 4;
+        let start_y = rect.src_y as usize;
+        if start_y + rect.height as usize > level.height as usize
+            || start_x + row_bytes > stride
+            || level.rgba.len() < stride * level.height as usize
+        {
+            return None;
+        }
+        let mut out = Vec::with_capacity(row_bytes * rect.height as usize);
+        for row in 0..rect.height as usize {
+            let start = (start_y + row) * stride + start_x;
+            out.extend_from_slice(&level.rgba[start..start + row_bytes]);
+        }
+        Some(out)
+    }
+}
+
+/// Copies `name`'s pixels out of `atlas` and its mip chain: level 0 from
+/// `atlas.rgba`, then one crop per [`AtlasMip`], each shifted and halved the
+/// way the chain itself was built. `None` when the sprite is not packed.
+pub fn extract_sprite_levels(
+    atlas: &PackedAtlas,
+    mips: &[AtlasMip],
+    name: &str,
+) -> Option<SpritePixelLevels> {
+    let placement = atlas.placement(name)?;
+    let mut levels = Vec::with_capacity(mips.len() + 1);
+    levels.push(SpriteLevelPixels {
+        level: 0,
+        width: placement.width,
+        height: placement.height,
+        rgba: crop_rgba(
+            atlas.width,
+            atlas.height,
+            &atlas.rgba,
+            placement.x,
+            placement.y,
+            placement.width,
+            placement.height,
+        ),
+    });
+    for mip in mips {
+        let x = placement.x >> mip.level;
+        let y = placement.y >> mip.level;
+        let width = (placement.width >> mip.level).max(1);
+        let height = (placement.height >> mip.level).max(1);
+        levels.push(SpriteLevelPixels {
+            level: mip.level,
+            width: width.min(mip.width.max(1)),
+            height: height.min(mip.height.max(1)),
+            rgba: crop_rgba(mip.width, mip.height, &mip.rgba, x, y, width, height),
+        });
+    }
+    Some(SpritePixelLevels {
+        x: placement.x,
+        y: placement.y,
+        width: placement.width,
+        height: placement.height,
+        levels,
+    })
+}
+
+/// Copies the `width x height` rect at `(x, y)` out of a row-major RGBA8
+/// image, clamping both the origin and the extent to the image so a sprite
+/// flush against the edge cannot slice out of bounds.
+fn crop_rgba(
+    image_w: u32,
+    image_h: u32,
+    rgba: &[u8],
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> Vec<u8> {
+    if image_w == 0 || image_h == 0 || width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let width = width.min(image_w);
+    let height = height.min(image_h);
+    let x = x.min(image_w - width);
+    let y = y.min(image_h - height);
+    let row_bytes = width as usize * 4;
+    let mut out = Vec::with_capacity(row_bytes * height as usize);
+    for row in 0..height {
+        let start = (((y + row) * image_w + x) * 4) as usize;
+        out.extend_from_slice(&rgba[start..start + row_bytes]);
+    }
+    out
+}
+
+/// Vanilla `InterpolationData.uploadInterpolatedFrame`'s texel mix:
+/// `out = cur * (1 - blend) + next * blend`, truncated like vanilla's
+/// `(int)` cast and quantised to 1/256 so the result is bit-stable.
+///
+/// `blend` is the weight on `next` — the third element of
+/// [`SpriteAnimation::active_frame_at_tick`] — so an `interpolate: true`
+/// animation blends into its successor exactly as vanilla uploads it.
+/// `out` is replaced; `cur`/`next` are read in lockstep, and a shorter
+/// `next` leaves the tail of `cur` untouched (the two frames of one sprite
+/// always match, so this only guards a caller bug).
+pub fn blend_frame_pixels(cur: &[u8], next: &[u8], blend: f32, out: &mut Vec<u8>) {
+    let weight = blend_weight(blend);
+    out.clear();
+    out.reserve(cur.len());
+    for (index, &current) in cur.iter().enumerate() {
+        let successor = next.get(index).copied().unwrap_or(current);
+        let mixed = (u32::from(current) * (256 - weight) + u32::from(successor) * weight) >> 8;
+        out.push(mixed as u8);
     }
 }
 

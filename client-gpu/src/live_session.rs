@@ -8472,6 +8472,9 @@ impl LiveSession {
     /// Consumes any pending atlas pixel payloads by uploading them through
     /// `renderer`, then drops the CPU copies so VRAM holds the sole copy of
     /// the atlas texels (RAM/VRAM role separation: no resident duplicate).
+    /// The one exception is an animated sprite's own image, which
+    /// `set_atlas_animations` copies out before the payload is dropped —
+    /// without it there is nothing to re-upload each tick.
     /// [`Self::atlas_meta`] stays intact in both success and failure — a
     /// failed upload keeps no pixels either and would re-derive them only
     /// through [`Self::request_atlas_reload`]. Returns `true` once no CPU
@@ -8499,8 +8502,12 @@ impl LiveSession {
                     if let Err(err) = renderer.set_block_state_face_sprites(&refs) {
                         eprintln!("megu-client assets: state sprite table failed: {err}");
                     }
-                    let animated =
-                        renderer.set_atlas_animations(&meta.animations, self.atlas_anim_tick());
+                    let animated = renderer.set_atlas_animations(
+                        &meta.animations,
+                        &pixels.atlas,
+                        &pixels.mipmaps,
+                        self.atlas_anim_tick(),
+                    );
                     eprintln!(
                         "megu-client assets: {} state sprites bound, {animated} animated",
                         assignments.len()

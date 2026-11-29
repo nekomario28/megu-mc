@@ -20,6 +20,7 @@ use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use megu_client_mesh::asset_pipeline::{ResourcePackLayer, animation_from_mcmeta};
+use megu_client_mesh::atlas::SpriteAnimation;
 use megu_client_mesh::png_decode;
 use megu_core::hash::crc32_ieee;
 use megu_core::zip_archive::{ZipError, inflate_raw_rfc1951_with_consumed};
@@ -1948,6 +1949,14 @@ pub fn particle_texture_paths_for_id(particle_id: u16) -> &'static [&'static str
 }
 
 /// CPU-side tightly packed atlas pixels and normalized UV rectangles.
+///
+/// Unlike the particle atlas this carries no `.mcmeta` tables: nothing
+/// animated lands here in vanilla (`entity/conduit/wind`, the only animated
+/// entity sheet, is not in `BER_NAMES` — `conduit` maps to `conduit/base`),
+/// and the UVs are baked into a retained vertex staging pass, so adding a
+/// frame window would need a tick threaded through `entity_appearance` first.
+/// `mcmeta_animations_from_stack` is the helper a pack-driven follow-up would
+/// reuse.
 #[derive(Clone, Debug)]
 pub struct VanillaEntityTextureAtlas {
     pub width: u32,
@@ -1972,16 +1981,33 @@ impl VanillaEntityTextureAtlas {
 
 /// CPU-side particle atlas. `normalized_age` selects a frame across the
 /// particle's authored sequence, clamped to `[0, 1]`.
+///
+/// A variant's PNG is packed whole (`pack_texture_map` keeps one rect per
+/// file), so a `.mcmeta`-animated variant keeps its whole sheet in
+/// [`frame_animations`](Self::frame_animations) and the per-tick frame window
+/// is cut by [`particle_uv`](Self::particle_uv) — the same whole-sheet
+/// narrowing the block atlas does with `SpriteAnimation::slot_rect_in`.
 #[derive(Clone, Debug)]
 pub struct VanillaParticleTextureAtlas {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
     frames: Vec<Vec<[f32; 4]>>,
+    /// Per particle id, per authored variant: the variant PNG's `.mcmeta`
+    /// table. `None` for the usual single-frame sprite.
+    frame_animations: Vec<Vec<Option<SpriteAnimation>>>,
 }
 
 impl VanillaParticleTextureAtlas {
-    pub fn particle_uv(&self, particle_id: u16, normalized_age: f32) -> Option<[f32; 4]> {
+    /// The sprite rect for `particle_id` at `normalized_age`, narrowed to the
+    /// frame the `.mcmeta` clock `anim_tick` selects when the variant
+    /// animates. Without a table this is the whole PNG's rect.
+    pub fn particle_uv(
+        &self,
+        particle_id: u16,
+        normalized_age: f32,
+        anim_tick: u64,
+    ) -> Option<[f32; 4]> {
         let frames = self.frames.get(particle_id as usize)?;
         if frames.is_empty() {
             return None;
@@ -1992,7 +2018,19 @@ impl VanillaParticleTextureAtlas {
             0.0
         };
         let frame = ((t * frames.len() as f32).floor() as usize).min(frames.len() - 1);
-        Some(frames[frame])
+        let rect = frames[frame];
+        match self
+            .frame_animations
+            .get(particle_id as usize)
+            .and_then(|variants| variants.get(frame))
+            .and_then(Option::as_ref)
+        {
+            Some(animation) => {
+                let (current, _, _) = animation.active_frame_at_tick(anim_tick);
+                animation.slot_rect_in(rect, animation.frames()[current].index)
+            }
+            None => Some(rect),
+        }
     }
 }
 
@@ -2417,22 +2455,87 @@ fn load_particle_atlas(
     }
     let paths = frames.iter().flatten().cloned().collect();
     let sprites = textures_from_stack(base, packs, paths, true);
+    // Whole-PNG packing means an animated variant has to keep its `.mcmeta`
+    // table so the consumer can cut the frame window itself
+    // (`particle/vibration` is 18x126, seven 18x18 frames).
+    let animations = mcmeta_animations_from_stack(base, packs, &sprites);
     let (width, height, rgba, rects) = pack_texture_map(sprites);
-    let frames = frames
-        .into_iter()
-        .map(|sequence| {
-            sequence
-                .into_iter()
-                .filter_map(|path| rects.get(&path).copied())
-                .collect()
-        })
-        .collect();
+    let mut frame_rects = Vec::with_capacity(frames.len());
+    let mut frame_animations = Vec::with_capacity(frames.len());
+    for sequence in frames {
+        let mut rects_out = Vec::new();
+        let mut animations_out = Vec::new();
+        for path in sequence {
+            if let Some(rect) = rects.get(&path).copied() {
+                rects_out.push(rect);
+                animations_out.push(animations.get(&path).cloned());
+            }
+        }
+        frame_rects.push(rects_out);
+        frame_animations.push(animations_out);
+    }
     VanillaParticleTextureAtlas {
         width,
         height,
         rgba,
-        frames,
+        frames: frame_rects,
+        frame_animations,
     }
+}
+
+/// Sprite file a `.mcmeta` belongs to: `<path>.png.mcmeta` and
+/// `<path>.rgba.mcmeta` both resolve to their `<path>.png` / `<path>.rgba`
+/// sibling, which is the key `textures_from_stack` decodes under.
+fn mcmeta_sprite_stem(name: &str) -> Option<&str> {
+    let stem = name.strip_suffix(".mcmeta")?;
+    (stem.ends_with(".png") || stem.ends_with(".rgba")).then_some(stem)
+}
+
+/// `.mcmeta` animation tables for the decoded `sprites`, highest-priority
+/// pack first — the whole-sheet sibling of the block atlas's per-sprite
+/// tables. Sprites without a section are absent from the result (their
+/// consumer keeps the whole rect), and a malformed document is ignored
+/// rather than failing the atlas load.
+fn mcmeta_animations_from_stack(
+    base: Option<AssetInput<'_>>,
+    packs: &[AssetInput<'_>],
+    sprites: &BTreeMap<String, (u32, u32, Vec<u8>)>,
+) -> BTreeMap<String, SpriteAnimation> {
+    let mut animations: BTreeMap<String, SpriteAnimation> = BTreeMap::new();
+    for (input, pack) in packs
+        .iter()
+        .rev()
+        .map(|&input| (input, true))
+        .chain(base.into_iter().map(|input| (input, false)))
+    {
+        let Ok(mut layer) = input.open(pack, |name| {
+            mcmeta_sprite_stem(name)
+                .is_some_and(|stem| sprites.contains_key(stem) && !animations.contains_key(stem))
+        }) else {
+            continue;
+        };
+        for name in layer.names().to_vec() {
+            let Some(stem) = mcmeta_sprite_stem(&name) else {
+                continue;
+            };
+            let Some((width, height, _)) = sprites.get(stem) else {
+                continue;
+            };
+            if animations.contains_key(stem) {
+                continue;
+            }
+            let Ok(bytes) = layer.read(&name, MAX_ENTRY_BYTES as usize) else {
+                continue;
+            };
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                continue;
+            };
+            if let Ok(Some(animation)) = animation_from_mcmeta(text, *width, *height) {
+                animations.insert(stem.to_owned(), animation);
+            }
+        }
+    }
+    animations
 }
 
 // ---------------------------------------------------------------------------

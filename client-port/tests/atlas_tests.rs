@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use megu_client_mesh::asset_pipeline::{animation_from_mcmeta, CompiledAssetBundle, ResourcePackLayer};
 use megu_client_mesh::atlas::*;
 use megu_client_mesh::model_baker::BakedModelQuad;
 
@@ -256,9 +257,11 @@ fn animation_strip_resolves_frames_and_blends_across_ticks() {
     // 16px square frames, four-high strip, 2 ticks per frame, interpolated.
     let anim = SpriteAnimation::strip(16, 64, 2, true).unwrap();
     assert_eq!(anim.frame_count(), 4);
-    assert_eq!(anim.strip_frames(), 4);
-    assert_eq!(anim.frame_size(), 16);
-    assert_eq!(anim.strip_height(), 64);
+    assert_eq!(anim.frame_slots(), 4);
+    assert_eq!(anim.row_size(), 1);
+    assert_eq!(anim.frame_width(), 16);
+    assert_eq!(anim.frame_height(), 16);
+    assert_eq!((anim.sprite_width(), anim.sprite_height()), (16, 64));
     assert_eq!(anim.total_ticks(), 8);
     assert!(anim.interpolate());
 
@@ -289,6 +292,8 @@ fn animation_custom_frame_table_and_slot_rects() {
     let custom = SpriteAnimation::with_frames(
         16,
         64,
+        16,
+        16,
         vec![
             AnimFrame { index: 2, ticks: 3 },
             AnimFrame { index: 0, ticks: 1 },
@@ -298,7 +303,7 @@ fn animation_custom_frame_table_and_slot_rects() {
     )
     .unwrap();
     assert_eq!(custom.total_ticks(), 6);
-    assert_eq!(custom.strip_frames(), 4);
+    assert_eq!(custom.frame_slots(), 4);
 
     // Sequence indices resolve the playback table; `.index` names the slot.
     let (c, n, a) = custom.active_frame_at_tick(3);
@@ -311,47 +316,72 @@ fn animation_custom_frame_table_and_slot_rects() {
     assert_f32_eq(a, 0.5);
     assert_eq!(custom.frames()[c].index, 2);
 
-    // Strip slot UV rects inside the sprite image.
+    // Frame cell UV rects inside the sprite image.
     assert_rect_eq(custom.slot_rect(0).unwrap(), [0.0, 0.0, 1.0, 0.25]);
     assert_rect_eq(custom.slot_rect(3).unwrap(), [0.0, 0.75, 1.0, 1.0]);
     assert!(custom.slot_rect(4).is_none());
+    assert!(custom.slot_cell(4).is_none());
+    assert_eq!(custom.slot_cell(3), Some((0, 3)));
 }
 
 #[test]
 fn animation_tables_fail_closed() {
     assert!(matches!(
-        SpriteAnimation::strip(0, 16, 1, false),
+        SpriteAnimation::grid(16, 16, 0, 16, 1, false),
         Err(AnimationError::ZeroFrameSize)
     ));
     assert!(matches!(
         SpriteAnimation::strip(16, 20, 1, false),
-        Err(AnimationError::InvalidStrip { .. })
+        Err(AnimationError::InvalidFrameGrid { .. })
     ));
     assert!(matches!(
         SpriteAnimation::strip(16, 16, 0, false),
         Err(AnimationError::ZeroFrameDuration { .. })
     ));
     assert!(matches!(
-        SpriteAnimation::with_frames(16, 16, Vec::new(), false),
+        SpriteAnimation::with_frames(16, 16, 16, 16, Vec::new(), false),
         Err(AnimationError::EmptyFrameTable)
     ));
-    // A 16/16 strip holds exactly one slot; index 1 is out of range.
+    // A 16x16 image holds exactly one slot; index 1 is out of range.
     assert!(matches!(
-        SpriteAnimation::with_frames(16, 16, vec![AnimFrame { index: 1, ticks: 1 }], false),
+        SpriteAnimation::with_frames(
+            16,
+            16,
+            16,
+            16,
+            vec![AnimFrame { index: 1, ticks: 1 }],
+            false
+        ),
         Err(AnimationError::FrameIndexOutOfRange { .. })
     ));
     assert!(matches!(
-        SpriteAnimation::with_frames(16, 32, vec![AnimFrame { index: 0, ticks: 0 }], false),
+        SpriteAnimation::with_frames(
+            16,
+            32,
+            16,
+            16,
+            vec![AnimFrame { index: 0, ticks: 0 }],
+            false
+        ),
         Err(AnimationError::ZeroFrameDuration { .. })
     ));
-    // Overlong implicit table from a huge strip.
+    // Overlong implicit table from a huge sheet.
     assert!(matches!(
-        SpriteAnimation::strip(1, (MAX_ANIMATION_FRAMES as u32) + 2, 1, false),
+        SpriteAnimation::grid(
+            1,
+            (MAX_ANIMATION_FRAMES as u32) + 2,
+            1,
+            1,
+            1,
+            false
+        ),
         Err(AnimationError::TooManyFrames(_))
     ));
     // Explicit table over the cap.
     assert!(matches!(
         SpriteAnimation::with_frames(
+            16,
+            16,
             16,
             16,
             vec![AnimFrame { index: 0, ticks: 1 }; MAX_ANIMATION_FRAMES + 1],
@@ -361,65 +391,375 @@ fn animation_tables_fail_closed() {
     ));
 }
 
+/// Vanilla frames do not have to be square and do not have to stack
+/// vertically: `AnimationMetadataSection.getFrameSize` keeps a single
+/// declared axis and `createAnimatedTexture` lays frames out on a
+/// `w/frameW x h/frameH` grid. All three shipped shapes must resolve.
 #[test]
-fn rect_pair_at_tick_advances_frame_window_and_blends() {
-    // 16x64 strip (4 slots) packed so the whole-strip tile covers
-    // u = [0.25, 0.375), v = [0, 1) — each slot window is 0.25 of V.
+fn non_square_and_grid_strips_are_valid_frame_geometry() {
+    // `entity/conduit/wind`: 64x704, `"height": 32` -> 64x32 cells, 22 of
+    // them stacked.
+    let wind = SpriteAnimation::grid(64, 704, 64, 32, 3, false).unwrap();
+    assert_eq!((wind.frame_width(), wind.frame_height()), (64, 32));
+    assert_eq!(wind.row_size(), 1);
+    assert_eq!(wind.frame_slots(), 22);
+    assert_eq!(wind.total_ticks(), 66);
+    assert_rect_eq(wind.slot_rect(21).unwrap(), [0.0, 672.0 / 704.0, 1.0, 1.0]);
+
+    // `gui/sprites/realm_status/expires_soon`: 10x56, `"height": 28`.
+    let expires = SpriteAnimation::grid(10, 56, 10, 28, 1, false).unwrap();
+    assert_eq!(expires.frame_slots(), 2);
+    assert_rect_eq(expires.slot_rect(1).unwrap(), [0.0, 0.5, 1.0, 1.0]);
+
+    // A horizontal grid strip: 16x16 cells over a 64x16 sheet.
+    let grid = SpriteAnimation::grid(64, 16, 16, 16, 1, false).unwrap();
+    assert_eq!((grid.row_size(), grid.frame_slots()), (4, 4));
+    for (slot, u0) in [(0u32, 0.0f32), (1, 0.25), (2, 0.5), (3, 0.75)] {
+        assert_eq!(grid.slot_cell(slot), Some((slot, 0)));
+        assert_rect_eq(grid.slot_rect(slot).unwrap(), [u0, 0.0, u0 + 0.25, 1.0]);
+    }
+
+    // Undeclared cells are the square `min(w, h)`.
+    assert_eq!(
+        SpriteAnimation::resolve_frame_size(64, 704, None, None),
+        (64, 64)
+    );
+    assert_eq!(
+        SpriteAnimation::resolve_frame_size(64, 704, Some(64), Some(32)),
+        (64, 32)
+    );
+    // A single declared axis keeps the sprite's other axis.
+    assert_eq!(
+        SpriteAnimation::resolve_frame_size(64, 704, Some(32), None),
+        (32, 704)
+    );
+    assert_eq!(
+        SpriteAnimation::resolve_frame_size(64, 704, None, Some(32)),
+        (64, 32)
+    );
+}
+
+/// Vanilla animates a sprite with no `.mcmeta` at all: `SpriteResourceLoader`
+/// hands `SpriteContents` an `AnimationMetadataSection.EMPTY`, so any image
+/// the `min(w, h)` cell tiles more than once cycles at 1 tick/frame. The
+/// three 16x32 `painting/*` sheets are the shipped cases.
+#[test]
+fn animation_without_mcmeta_animates_multi_cell_sheets() {
+    let sheet = SpriteAnimation::implicit(16, 32).expect("two 16x16 cells animate");
+    assert_eq!(sheet.frame_slots(), 2);
+    assert_eq!(sheet.row_size(), 1);
+    assert_eq!(sheet.total_ticks(), 2);
+    assert!(!sheet.interpolate());
+    assert_eq!(sheet.frames(), &[
+        AnimFrame { index: 0, ticks: 1 },
+        AnimFrame { index: 1, ticks: 1 },
+    ]);
+
+    // A horizontally tiled sheet animates across columns.
+    let wide = SpriteAnimation::implicit(64, 32).expect("two 32x32 cells animate");
+    assert_eq!((wide.row_size(), wide.frame_slots()), (2, 2));
+    assert_rect_eq(wide.slot_rect(1).unwrap(), [0.5, 0.0, 1.0, 1.0]);
+
+    // A single-cell image stays static, and so does one that is not a whole
+    // number of cells (vanilla substitutes the missing texture).
+    assert!(SpriteAnimation::implicit(16, 16).is_none());
+    assert!(SpriteAnimation::implicit(32, 32).is_none());
+    assert!(SpriteAnimation::implicit(0, 0).is_none());
+}
+
+/// The two consumer shapes: a sprite-sheet atlas narrows its rect per tick
+/// ([`SpriteAnimation::frame_window`]), a pixel-re-uploading atlas keeps a
+/// constant window ([`SpriteAnimation::uploaded_window`]).
+#[test]
+fn frame_window_and_uploaded_window_select_consumer_cells() {
+    // 16x32 sheet packed at u = [0.25, 0.375), v = [0.5, 1.0).
     let tile = AtlasTileRect {
         u0: 0.25,
-        v0: 0.0,
+        v0: 0.5,
         u_scale: 0.125,
-        v_scale: 1.0,
+        v_scale: 0.5,
         texel_u: 1.0 / 128.0,
         texel_v: 1.0 / 64.0,
     };
+    let anim = SpriteAnimation::strip(16, 32, 2, true).unwrap();
+    assert_rect_eq(anim.frame_window(&tile, 0).unwrap(), [0.25, 0.5, 0.125, 0.25]);
+    assert_rect_eq(anim.frame_window(&tile, 1).unwrap(), [0.25, 0.75, 0.125, 0.25]);
+    assert!(anim.frame_window(&tile, 2).is_none());
+    // The re-uploading consumer samples the top-left cell whatever plays.
+    assert_rect_eq(anim.uploaded_window(&tile), [0.25, 0.5, 0.125, 0.25]);
 
-    let anim = SpriteAnimation::strip(16, 64, 2, true).unwrap();
-    let (rect, aux) = anim.rect_pair_at_tick(&tile, 0);
-    assert_rect_eq(rect, [0.25, 0.0, 0.125, 0.25]);
-    assert_rect_eq(aux, [0.25, 0.0, 0.0, 0.0]);
+    // Sheet-space consumers narrow a whole-image rect in place: a 2x2 grid
+    // of 32x32 cells over a 128x128 atlas rect.
+    let grid = SpriteAnimation::grid(64, 64, 32, 32, 1, false).unwrap();
+    assert_eq!(grid.row_size(), 2);
+    assert_rect_eq(
+        grid.slot_rect_in([0.0, 0.0, 0.5, 0.5], 3).unwrap(),
+        [0.25, 0.25, 0.5, 0.5],
+    );
+    assert!(grid.slot_rect_in([0.0, 0.0, 0.5, 0.5], 4).is_none());
+}
 
-    // Mid-way through slot 1's duration: window sits on slot 1 and the
-    // aux pair points at slot 2's top edge with a 0.5 blend.
-    let (rect, aux) = anim.rect_pair_at_tick(&tile, 3);
-    assert_rect_eq(rect, [0.25, 0.25, 0.125, 0.25]);
-    assert_f32_eq(aux[0], 0.5);
-    assert_f32_eq(aux[1], 0.5);
-
-    // The last slot blends cyclically back into slot 0's top edge.
-    let (rect, aux) = anim.rect_pair_at_tick(&tile, 7);
-    assert_rect_eq(rect, [0.25, 0.75, 0.125, 0.25]);
-    assert_f32_eq(aux[0], 0.0);
-    assert_f32_eq(aux[1], 0.5);
-
-    // Ticks wrap by `total_ticks` (8): 10 == 2 -> slot 1, blend 0.
-    let (rect, aux) = anim.rect_pair_at_tick(&tile, 10);
-    assert_rect_eq(rect, [0.25, 0.25, 0.125, 0.25]);
-    assert_f32_eq(aux[1], 0.0);
-
-    // Non-interpolated playback still slides the window; the blend
-    // factor stays zero so shaders skip the second fetch.
-    let still = SpriteAnimation::strip(16, 64, 1, false).unwrap();
-    let (rect, aux) = still.rect_pair_at_tick(&tile, 2);
-    assert_rect_eq(rect, [0.25, 0.5, 0.125, 0.25]);
-    assert_f32_eq(aux[0], 0.75);
-    assert_f32_eq(aux[1], 0.0);
-
-    // Custom tables: `.index` names the strip slot, so the window
-    // follows the playback order, not the slot order.
-    let custom = SpriteAnimation::with_frames(
-        16,
-        64,
+/// Frame pixels are re-uploaded per mip level, always into the tile's
+/// top-left cell (`dst_*`), always from the playing slot's own cell at that
+/// level (`src_*`) — vanilla `SpriteContents.upload`'s `(x >> L, y >> L,
+/// w >> L, h >> L)` from the sprite's `byMipLevel[L]`.
+#[test]
+fn frame_upload_rects_cover_every_mip_level_from_the_slot_cell() {
+    let anim = SpriteAnimation::strip(16, 32, 1, false).unwrap();
+    assert_eq!(
+        anim.frame_upload_rects((32, 48), 0, 3),
         vec![
-            AnimFrame { index: 2, ticks: 1 },
-            AnimFrame { index: 0, ticks: 1 },
+            FrameUploadRect { level: 0, dst_x: 32, dst_y: 48, src_x: 0, src_y: 0, width: 16, height: 16 },
+            FrameUploadRect { level: 1, dst_x: 16, dst_y: 24, src_x: 0, src_y: 0, width: 8, height: 8 },
+            FrameUploadRect { level: 2, dst_x: 8, dst_y: 12, src_x: 0, src_y: 0, width: 4, height: 4 },
+            FrameUploadRect { level: 3, dst_x: 4, dst_y: 6, src_x: 0, src_y: 0, width: 2, height: 2 },
+        ]
+    );
+
+    // Slot 1 sits one cell down: only the source moves.
+    let rects = anim.frame_upload_rects((32, 48), 1, 3);
+    assert_eq!(
+        rects
+            .iter()
+            .map(|rect| (rect.level, rect.dst_x, rect.dst_y, rect.src_x, rect.src_y, rect.width, rect.height))
+            .collect::<Vec<_>>(),
+        vec![
+            (0, 32, 48, 0, 16, 16, 16),
+            (1, 16, 24, 0, 8, 8, 8),
+            (2, 8, 12, 0, 4, 4, 4),
+            (3, 4, 6, 0, 2, 2, 2),
+        ]
+    );
+
+    // A grid cell also moves in x.
+    let grid = SpriteAnimation::grid(64, 16, 16, 16, 1, false).unwrap();
+    let rects = grid.frame_upload_rects((8, 8), 3, 1);
+    assert_eq!(rects[0].src_x, 48);
+    assert_eq!(rects[1].src_x, 24);
+    assert_eq!(rects.iter().map(|rect| rect.dst_x).collect::<Vec<_>>(), vec![8, 4]);
+
+    // Out-of-range slots plan nothing, so a stale registration cannot write.
+    assert!(anim.frame_upload_rects((32, 48), 2, 3).is_empty());
+}
+
+/// Upload scheduling: the key is what the atlas texture currently holds, so
+/// a `time = n` frame costs one write and `n - 1` compares (vanilla
+/// `Ticker.tickAndUpload`'s `prev != next` check), and an interpolated frame
+/// re-uploads as its blend weight moves.
+#[test]
+fn upload_key_collapses_repeat_ticks_and_tracks_blend() {
+    let table = SpriteAnimation::with_frames(
+        16,
+        32,
+        16,
+        16,
+        vec![
+            AnimFrame { index: 0, ticks: 10 },
+            AnimFrame { index: 1, ticks: 2 },
         ],
         false,
     )
     .unwrap();
-    let (rect, aux) = custom.rect_pair_at_tick(&tile, 0);
-    assert_rect_eq(rect, [0.25, 0.5, 0.125, 0.25]);
-    assert_f32_eq(aux[0], 0.0);
+    let keys: Vec<_> = (0..12).map(|tick| table.upload_key_at(tick)).collect();
+    assert_eq!(keys[0], (0, 1, 0));
+    assert_eq!(keys[9], (0, 1, 0));
+    assert_eq!(keys[10], (1, 0, 0));
+    assert_eq!(keys[11], (1, 0, 0));
+    assert_eq!(table.upload_key_at(12), (0, 1, 0), "loops to the first step");
+    let uploads = 1 + keys.windows(2).filter(|pair| pair[0] != pair[1]).count();
+    assert_eq!(uploads, 2, "10 ticks of slot 0 collapse to one upload");
+
+    // Interpolated: the key carries the 1/256 weight on the next cell.
+    let blend = SpriteAnimation::strip(16, 32, 2, true).unwrap();
+    assert_eq!(blend.upload_key_at(0), (0, 1, 0));
+    assert_eq!(blend.upload_key_at(1), (0, 1, 128));
+    assert_eq!(blend.upload_key_at(2), (1, 0, 0));
+    assert_eq!(blend.upload_key_at(3), (1, 0, 128));
+    assert_eq!(blend.upload_key_at(4), (0, 1, 0));
+}
+
+#[test]
+fn blend_frame_pixels_mixes_current_and_next_cells() {
+    let cur = [0u8, 100, 255, 200, 10];
+    let next = [255u8, 0, 0, 0, 20];
+    let mut out = Vec::new();
+    blend_frame_pixels(&cur, &next, 0.0, &mut out);
+    assert_eq!(out, cur.to_vec(), "weight 0 keeps the current cell");
+    blend_frame_pixels(&cur, &next, 1.0, &mut out);
+    assert_eq!(out, next.to_vec(), "weight 1 is the next cell");
+    blend_frame_pixels(&cur, &next, 0.5, &mut out);
+    assert_eq!(out, vec![127, 50, 127, 100, 15]);
+    // Out-of-range weights clamp instead of producing garbage.
+    blend_frame_pixels(&cur, &next, 4.0, &mut out);
+    assert_eq!(out, next.to_vec());
+}
+
+/// The pixel half of the re-upload: a sprite's own image is copied out of
+/// the atlas at every mip level, and a frame cell addressed by
+/// [`FrameUploadRect`] yields exactly that cell's texels.
+#[test]
+fn extract_sprite_levels_crops_frames_at_every_mip_level() {
+    let mut builder = AtlasBuilder::new();
+    builder.set_padding(0).unwrap();
+    let mut strip = Vec::with_capacity(16 * 32 * 4);
+    for y in 0..32u32 {
+        let px = if y < 16 {
+            [255, 0, 0, 255]
+        } else {
+            [0, 0, 255, 255]
+        };
+        for _ in 0..16 {
+            strip.extend_from_slice(&px);
+        }
+    }
+    builder.add("strip", 16, 32, strip).unwrap();
+    builder
+        .add("static", 16, 16, solid_rgba(16, 16, [9, 9, 9, 255]))
+        .unwrap();
+    let atlas = builder.build().unwrap();
+    let mips = build_mipmaps_linear(&atlas, atlas.max_mip_levels(), None).unwrap();
+
+    let source = extract_sprite_levels(&atlas, &mips, "strip").expect("packed sprite");
+    assert_eq!((source.width, source.height), (16, 32));
+    assert_eq!(source.levels.len(), mips.len() + 1);
+    assert_eq!(
+        placement_rect(atlas.placement("strip").unwrap()),
+        (source.x, source.y, 16, 32)
+    );
+    assert!(extract_sprite_levels(&atlas, &mips, "missing").is_none());
+
+    // Slot 0 is the red cell, slot 1 the blue one, at every level.
+    let anim = SpriteAnimation::strip(16, 32, 1, false).unwrap();
+    for slot in 0..2u32 {
+        let rects = anim.frame_upload_rects((source.x, source.y), slot, mips.len() as u32);
+        let expected = if slot == 0 {
+            [255, 0, 0, 255]
+        } else {
+            [0, 0, 255, 255]
+        };
+        for rect in &rects {
+            let pixels = source.frame_pixels(rect).expect("frame cell fits its level");
+            assert_eq!(
+                pixels.len(),
+                rect.width as usize * rect.height as usize * 4,
+                "level {} size",
+                rect.level
+            );
+            if rect.level == 0 {
+                assert_eq!(pixels, solid_rgba(16, 16, expected));
+            }
+        }
+    }
+
+    // A window past the end of the chain has no pixels to copy.
+    let past = FrameUploadRect {
+        level: u32::try_from(source.levels.len()).unwrap(),
+        dst_x: 0,
+        dst_y: 0,
+        src_x: 0,
+        src_y: 0,
+        width: 1,
+        height: 1,
+    };
+    assert!(source.frame_pixels(&past).is_none());
+}
+
+/// A `.mcmeta` document is resolved against the sprite's real geometry, so
+/// non-square frames, horizontal grids and bare `{}` sections all become
+/// usable tables.
+#[test]
+fn mcmeta_declares_non_square_and_grid_frame_geometry() {
+    // `entity/conduit/wind`: 64x704 with `"height": 32`.
+    let wind = animation_from_mcmeta(r#"{"animation":{"frametime":3,"height":32}}"#, 64, 704)
+        .unwrap()
+        .expect("wind animates");
+    assert_eq!((wind.frame_width(), wind.frame_height()), (64, 32));
+    assert_eq!(wind.frame_slots(), 22);
+    assert_eq!(wind.total_ticks(), 66);
+
+    // `gui/sprites/realm_status/expires_soon`: 10x56 with `"height": 28`.
+    let expires = animation_from_mcmeta(r#"{"animation":{"height":28}}"#, 10, 56)
+        .unwrap()
+        .expect("expires_soon animates");
+    assert_eq!((expires.frame_width(), expires.frame_height()), (10, 28));
+    assert_eq!(expires.frame_slots(), 2);
+
+    // A declared 16x16 grid over a 64x16 sheet is legal.
+    let grid = animation_from_mcmeta(r#"{"animation":{"width":16,"height":16}}"#, 64, 16)
+        .unwrap()
+        .expect("grid strip animates");
+    assert_eq!((grid.row_size(), grid.frame_slots()), (4, 4));
+    assert_rect_eq(grid.slot_rect(3).unwrap(), [0.75, 0.0, 1.0, 1.0]);
+
+    // A bare section is the whole-sheet table at 1 tick/frame.
+    let bare = animation_from_mcmeta(r#"{"animation":{}}"#, 16, 512)
+        .unwrap()
+        .expect("bare section animates");
+    assert_eq!(bare.frame_slots(), 32);
+    assert_eq!(bare.total_ticks(), 32);
+
+    // A `.mcmeta` with no `animation` section is *not* an animation table —
+    // the caller falls back to `SpriteAnimation::implicit`.
+    assert!(
+        animation_from_mcmeta(r#"{"gui":{"scaling":{}}}"#, 16, 32)
+            .unwrap()
+            .is_none()
+    );
+
+    // A declared cell that does not tile the image fails closed; vanilla logs
+    // the size mismatch and substitutes the missing texture.
+    assert!(animation_from_mcmeta(r#"{"animation":{"width":17}}"#, 16, 16).is_err());
+}
+
+/// The bundle fills in the implicit table for every packed multi-cell sheet,
+/// and an explicit `.mcmeta` always wins over it.
+#[test]
+fn compiled_bundle_animates_every_sheet_without_mcmeta() {
+    let mut layer = ResourcePackLayer {
+        name: "test".to_owned(),
+        ..ResourcePackLayer::default()
+    };
+    layer.sprites.insert(
+        "minecraft:painting/graham".to_owned(),
+        (16, 32, solid_rgba(16, 32, [1, 2, 3, 255])),
+    );
+    layer.sprites.insert(
+        "minecraft:block/stone".to_owned(),
+        (16, 16, solid_rgba(16, 16, [4, 5, 6, 255])),
+    );
+    layer.animations.insert(
+        "minecraft:painting/graham".to_owned(),
+        SpriteAnimation::strip(16, 32, 5, false).unwrap(),
+    );
+    let bundle = CompiledAssetBundle::build(&[layer]).unwrap();
+    let graham = bundle
+        .animations
+        .get("minecraft:painting/graham")
+        .expect("explicit table kept");
+    assert_eq!(graham.total_ticks(), 10, "explicit .mcmeta wins over implicit");
+    assert!(
+        !bundle.animations.contains_key("minecraft:block/stone"),
+        "single-cell sprites stay static"
+    );
+
+    // Drop the explicit table: the same sheet animates implicitly at
+    // 1 tick/frame.
+    let mut implicit_only = ResourcePackLayer {
+        name: "test".to_owned(),
+        ..ResourcePackLayer::default()
+    };
+    implicit_only.sprites.insert(
+        "minecraft:painting/graham".to_owned(),
+        (16, 32, solid_rgba(16, 32, [1, 2, 3, 255])),
+    );
+    let bundle = CompiledAssetBundle::build(&[implicit_only]).unwrap();
+    let graham = bundle
+        .animations
+        .get("minecraft:painting/graham")
+        .expect("implicit table installed");
+    assert_eq!(graham.frame_slots(), 2);
+    assert_eq!(graham.total_ticks(), 2);
+    assert!(!graham.interpolate());
 }
 
 // ---------------------------------------------------------------------------

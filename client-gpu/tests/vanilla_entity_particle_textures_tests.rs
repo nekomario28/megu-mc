@@ -5,6 +5,7 @@ use megu_client_gpu::vanilla_jar::{
     load_vanilla_entity_atlas_from_jar_bytes, load_vanilla_particle_atlas_from_jar_bytes,
     particle_texture_paths_for_id, VanillaEntityTextureAtlas,
 };
+use megu_client_mesh::ber_instancing::VanillaParticleKind;
 
 struct Entry<'a> {
     name: &'a str,
@@ -22,7 +23,10 @@ fn crc32(bytes: &[u8]) -> u32 {
     !crc
 }
 
-fn png(rgba: [u8; 4]) -> Vec<u8> {
+/// A `width x height` PNG whose scanline `n` is filled with `rows[n]`
+/// (clamped to the last entry) — the fixture shape for a vertical
+/// animation sheet.
+fn png_rows(width: u32, height: u32, rows: &[[u8; 4]]) -> Vec<u8> {
     fn chunk(kind: &[u8; 4], data: &[u8], out: &mut Vec<u8>) {
         out.extend_from_slice(&(data.len() as u32).to_be_bytes());
         out.extend_from_slice(kind);
@@ -33,12 +37,18 @@ fn png(rgba: [u8; 4]) -> Vec<u8> {
     }
     let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
     let mut ihdr = Vec::new();
-    ihdr.extend_from_slice(&1u32.to_be_bytes());
-    ihdr.extend_from_slice(&1u32.to_be_bytes());
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
     ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
     chunk(b"IHDR", &ihdr, &mut out);
-    let mut raw = vec![0];
-    raw.extend_from_slice(&rgba);
+    let mut raw = Vec::new();
+    for row in 0..height as usize {
+        raw.push(0);
+        let px = rows[row.min(rows.len() - 1)];
+        for _ in 0..width {
+            raw.extend_from_slice(&px);
+        }
+    }
     let mut zlib = vec![0x78, 0x01, 0x01];
     zlib.extend_from_slice(&(raw.len() as u16).to_le_bytes());
     zlib.extend_from_slice(&(!(raw.len() as u16)).to_le_bytes());
@@ -53,6 +63,10 @@ fn png(rgba: [u8; 4]) -> Vec<u8> {
     chunk(b"IDAT", &zlib, &mut out);
     chunk(b"IEND", &[], &mut out);
     out
+}
+
+fn png(rgba: [u8; 4]) -> Vec<u8> {
+    png_rows(1, 1, &[rgba])
 }
 
 fn zip(entries: &[Entry<'_>]) -> Vec<u8> {
@@ -196,11 +210,11 @@ fn every_particle_id_has_uvs_at_start_middle_and_end_for_jar_and_fallback() {
             .all(|p| { p.starts_with("assets/minecraft/textures/particle/") }));
         for age in [0.0, 0.5, 1.0] {
             assert!(
-                valid_rect(backed.particle_uv(id, age).unwrap()),
+                valid_rect(backed.particle_uv(id, age, 0).unwrap()),
                 "jar id {id} age {age}"
             );
             assert!(
-                valid_rect(fallback.particle_uv(id, age).unwrap()),
+                valid_rect(fallback.particle_uv(id, age, 0).unwrap()),
                 "fallback id {id} age {age}"
             );
         }
@@ -274,7 +288,7 @@ fn particle_definitions_preserve_pack_frame_order_and_extrude_gutters() {
     let atlas = load_vanilla_particle_atlas_from_jar_bytes(&base, &[&pack]);
     assert!(atlas.width <= 8192 && atlas.height <= 8192);
     for (age, expected) in [(0.0, [0, 0, 255, 255]), (1.0, [255, 0, 0, 255])] {
-        let uv = atlas.particle_uv(u16::from(id), age).unwrap();
+        let uv = atlas.particle_uv(u16::from(id), age, 0).unwrap();
         let x = (uv[0] * atlas.width as f32).round() as usize;
         let y = (uv[1] * atlas.height as f32).round() as usize;
         for row in y - 1..=y + 1 {
@@ -284,4 +298,95 @@ fn particle_definitions_preserve_pack_frame_order_and_extrude_gutters() {
             }
         }
     }
+}
+
+/// A particle variant whose PNG carries a `.mcmeta` animation is packed as
+/// its whole sheet (`particle/vibration` is 18x126, seven 18x18 frames), so
+/// the consumer narrows the rect to the frame the atlas clock selects — the
+/// same per-tick window the block atlas gets from `SpriteAnimation`.
+#[test]
+fn animated_particle_sheet_narrows_to_the_clocked_frame() {
+    // Smallest sheet with the shipped shape: two 1x1 frames stacked.
+    let sheet = png_rows(1, 2, &[[255, 0, 0, 255], [0, 0, 255, 255]]);
+    let definition = Entry {
+        name: "assets/minecraft/particles/dust.json",
+        bytes: br#"{"textures":["minecraft:strip"]}"#,
+    };
+    let texture = Entry {
+        name: "assets/minecraft/textures/particle/strip.png",
+        bytes: &sheet,
+    };
+    let meta = Entry {
+        name: "assets/minecraft/textures/particle/strip.png.mcmeta",
+        bytes: br#"{"animation":{}}"#,
+    };
+    // The control pack is the same assets without the `.mcmeta`, so both
+    // atlases lay the sprite out identically and the frame window can be
+    // compared against the whole-sheet rect.
+    let plain = load_vanilla_particle_atlas_from_jar_bytes(
+        &[],
+        &[&zip(&[
+            Entry {
+                name: definition.name,
+                bytes: definition.bytes,
+            },
+            Entry {
+                name: texture.name,
+                bytes: texture.bytes,
+            },
+        ])],
+    );
+    let atlas = load_vanilla_particle_atlas_from_jar_bytes(
+        &[],
+        &[&zip(&[
+            Entry {
+                name: definition.name,
+                bytes: definition.bytes,
+            },
+            Entry {
+                name: texture.name,
+                bytes: texture.bytes,
+            },
+            Entry {
+                name: meta.name,
+                bytes: meta.bytes,
+            },
+        ])],
+    );
+    let id = u16::from(VanillaParticleKind::Dust.protocol_id());
+
+    let whole = plain.particle_uv(id, 0.0, 0).expect("whole sheet");
+    let first = atlas.particle_uv(id, 0.0, 0).expect("strip frame 0");
+    let second = atlas.particle_uv(id, 0.0, 1).expect("strip frame 1");
+    // Same column, sheet split into equal, contiguous halves.
+    assert!((first[0] - whole[0]).abs() < 1e-6 && (first[2] - whole[2]).abs() < 1e-6);
+    assert!((first[1] - whole[1]).abs() < 1e-6, "{first:?} {whole:?}");
+    assert!((second[3] - whole[3]).abs() < 1e-6, "{second:?} {whole:?}");
+    assert!((first[3] - second[1]).abs() < 1e-6, "frames are contiguous");
+    assert!(
+        ((first[3] - first[1]) - (second[3] - second[1])).abs() < 1e-6,
+        "both frames are half the sheet"
+    );
+    assert!(
+        ((first[3] - first[1]) * 2.0 - (whole[3] - whole[1])).abs() < 1e-6,
+        "a frame is half the sheet's height"
+    );
+    // The clock loops: two 1-tick frames means tick 2 is tick 0 again.
+    assert_eq!(atlas.particle_uv(id, 0.0, 2), Some(first));
+
+    // The window really lands on that frame's pixels.
+    let centre = |rect: [f32; 4]| {
+        let x = ((rect[0] + rect[2]) * 0.5 * atlas.width as f32) as usize;
+        let y = ((rect[1] + rect[3]) * 0.5 * atlas.height as f32) as usize;
+        let offset = (y * atlas.width as usize + x) * 4;
+        atlas.rgba[offset..offset + 4].to_vec()
+    };
+    assert_eq!(centre(first), vec![255, 0, 0, 255], "frame 0 is the red row");
+    assert_eq!(centre(second), vec![0, 0, 255, 255], "frame 1 is the blue row");
+
+    // A variant with no table keeps its whole-sprite rect at every tick.
+    let plain = load_vanilla_particle_atlas_from_jar_bytes(&[], &[]);
+    let rect = plain.particle_uv(id, 0.0, 0).expect("procedural sprite");
+    assert!(valid_rect(rect));
+    assert_eq!(plain.particle_uv(id, 0.0, 7), Some(rect));
 }

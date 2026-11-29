@@ -19,7 +19,10 @@ use megu_client::shaders::{
 use megu_client::world::WorldState;
 use megu_client_mesh::color::SrgbRgb8;
 use megu_client_mesh::wgsl_common::{SRGB_DECODE_WGSL, SRGB_ENCODE_WGSL};
-use megu_client_mesh::atlas::{AtlasMip, AtlasTileRect, PackedAtlas, SpriteAnimation};
+use megu_client_mesh::atlas::{
+    blend_frame_pixels, extract_sprite_levels, AtlasMip, AtlasTileRect, PackedAtlas,
+    SpriteAnimation, SpritePixelLevels,
+};
 use megu_client_mesh::ber_instancing::{VanillaParticleQuad, VanillaParticleWorld};
 use megu_client_mesh::builtin_shadow_wgsl::{
     build_shadow_uniforms_celestial, compute_cascade_splits, compute_region_light_mask,
@@ -4217,16 +4220,18 @@ const MAX_DYNAMIC_QUADS: usize = 16_384;
 pub const UNTEXTURED_PARTICLE_UV: [f32; 2] = [-1.0; 2];
 
 /// One particle's atlas rect in `[u_min, v_min, u_max, v_max]` order, keyed by
-/// protocol id and normalized age. Kinds without a sprite fall back to the
-/// untracked sentinel; a renderer with no atlas uploaded keeps the whole sheet.
+/// protocol id, normalized age and the `.mcmeta` clock `anim_tick`. Kinds
+/// without a sprite fall back to the untracked sentinel; a renderer with no
+/// atlas uploaded keeps the whole sheet.
 pub(crate) fn particle_uv_rect(
     atlas: Option<&VanillaParticleTextureAtlas>,
     particle_id: u16,
     normalized_age: f32,
+    anim_tick: u64,
 ) -> [f32; 4] {
     match atlas {
         Some(atlas) => atlas
-            .particle_uv(particle_id, normalized_age)
+            .particle_uv(particle_id, normalized_age, anim_tick)
             .unwrap_or([UNTEXTURED_PARTICLE_UV[0]; 4]),
         None => [0.0, 0.0, 1.0, 1.0],
     }
@@ -5753,12 +5758,15 @@ struct CompositeGpu {
 }
 
 struct AtlasGpu {
-    _texture: wgpu::Texture,
+    /// The atlas texture. Animated sprites re-upload their active frame into
+    /// this texture every tick, so it stays reachable after the upload.
+    texture: wgpu::Texture,
     view: wgpu::TextureView,
     sampler: wgpu::Sampler,
     /// `SpriteFrame` table: 32 bytes per sprite — `rect` is the sampling
     /// window currently bound for the sprite, `anim` the `(next v0,
-    /// blend)` pair `.mcmeta` playback rewrites each animation tick.
+    /// blend)` pair. Animated sprites keep a constant frame-cell `rect`
+    /// (their pixels move instead), so the `anim` aux stays zeroed.
     rects: wgpu::Buffer,
     state_sprites: wgpu::Buffer,
     /// CPU copy of the state→sprite table for explicit shaped-terrain
@@ -5768,7 +5776,8 @@ struct AtlasGpu {
     /// Whole-strip tile rect per sprite index — the base each animated
     /// frame window is cut from.
     tiles: Vec<AtlasTileRect>,
-    /// Sprites carrying a `.mcmeta` playback table.
+    /// Sprites carrying a playback table, with the frame pixels they
+    /// re-upload.
     animated: Vec<AnimatedSprite>,
     /// The `.mcmeta` clock value last written into `rects`, so steady
     /// frames cost one compare and no buffer writes.
@@ -5778,15 +5787,24 @@ struct AtlasGpu {
     uv_shrink: f32,
 }
 
-/// One atlas sprite with a `.mcmeta` playback table — the unit
-/// [`GpuRenderer::tick_atlas_animations`] rewrites per tick.
+/// One atlas sprite with a playback table — the unit
+/// [`GpuRenderer::tick_atlas_animations`] re-uploads per tick.
+///
+/// This is vanilla `TextureAtlasSprite` + `SpriteContents.byMipLevel`: the
+/// sprite occupies one frame cell in the atlas, its pixels are replaced when
+/// the active frame changes, and `uploaded` is the
+/// [`SpriteAnimation::upload_key_at`] key of what the texture currently
+/// holds, so a `time = n` frame costs one write and `n - 1` compares.
 struct AnimatedSprite {
-    /// Sprite index: the pair lives at `rects[index]` in `SpriteFrame`
+    /// Sprite index: the window lives at `rects[index]` in `SpriteFrame`
     /// units (byte offset `index * 32`).
     index: u32,
-    /// Whole-strip rect the frame windows are cut from.
-    tile: AtlasTileRect,
     animation: SpriteAnimation,
+    /// The sprite's own pixels across the atlas mip chain, with the atlas
+    /// origin each frame cell is cut from.
+    source: SpritePixelLevels,
+    /// Upload key of the frame the texture currently holds.
+    uploaded: Option<(u32, u32, u32)>,
 }
 
 /// Byte stride of one sprite's `SpriteFrame` slot in the `atlas_rects`
@@ -8377,7 +8395,7 @@ impl GpuRenderer {
             .queue
             .write_buffer(&state_sprites, 0, bytemuck::bytes_of(&u32::MAX));
         let gpu_atlas = AtlasGpu {
-            _texture: texture,
+            texture,
             view,
             sampler,
             rects: rects_buffer,
@@ -8450,14 +8468,21 @@ impl GpuRenderer {
         Ok(())
     }
 
-    /// Register `.mcmeta` playback tables for the uploaded atlas and write
-    /// each animated sprite's `SpriteFrame` pair at `tick`. Sprites with no
-    /// table keep the static whole-strip rect written at upload. Call again
-    /// after `upload_block_atlas` — a new atlas resets the table. Returns
-    /// the number of sprites that animate.
+    /// Register playback tables for the uploaded atlas and upload each
+    /// animated sprite's frame at `tick`. Sprites with no table keep the
+    /// static whole-sprite rect written at upload.
+    ///
+    /// `atlas`/`mips` are the same images `upload_block_atlas` installed:
+    /// each animated sprite's own pixels are copied out of them once
+    /// (vanilla `SpriteContents.byMipLevel`), which is what lets every later
+    /// tick re-upload a frame without the whole atlas staying
+    /// RAM-resident. Call again after `upload_block_atlas` — a new atlas
+    /// resets the table. Returns the number of sprites that animate.
     pub fn set_atlas_animations(
         &mut self,
         animations: &BTreeMap<String, SpriteAnimation>,
+        atlas: &PackedAtlas,
+        mips: &[AtlasMip],
         tick: u64,
     ) -> usize {
         let mut animated = Vec::new();
@@ -8465,30 +8490,46 @@ impl GpuRenderer {
             let Some(index) = sprite_index_of(&self.composite.atlas.sprite_indices, name) else {
                 continue;
             };
-            let entry = AnimatedSprite {
-                index,
-                tile: self.composite.atlas.tiles[index as usize],
-                animation: animation.clone(),
+            // The table was resolved against the layer's decoded image. If a
+            // higher-priority layer packed a different PNG under the same
+            // name the cell geometry no longer addresses this sprite, so
+            // leave it static instead of sampling a wrong window.
+            let Some(source) = extract_sprite_levels(atlas, mips, name) else {
+                continue;
             };
-            let (rect, aux) = entry.animation.rect_pair_at_tick(&entry.tile, tick);
+            if source.width != animation.sprite_width() || source.height != animation.sprite_height()
+            {
+                continue;
+            }
+            let tile = self.composite.atlas.tiles[index as usize];
+            // One frame cell, not the whole sheet: the pixels below it are
+            // about to be replaced by the active frame.
+            let window = animation.uploaded_window(&tile);
             self.ctx.queue.write_buffer(
                 &self.composite.atlas.rects,
                 u64::from(index) * ATLAS_SPRITE_FRAME_BYTES,
-                bytemuck::cast_slice(&[rect, aux]),
+                bytemuck::cast_slice(&[window, [0.0; 4]]),
             );
-            animated.push(entry);
+            animated.push(AnimatedSprite {
+                index,
+                animation: animation.clone(),
+                source,
+                uploaded: None,
+            });
         }
         animated.sort_by_key(|entry| entry.index);
-        let count = animated.len();
         self.composite.atlas.animated = animated;
         self.composite.atlas.anim_tick = Some(tick);
-        count
+        self.upload_animated_frames(tick);
+        self.composite.atlas.animated.len()
     }
 
-    /// Advance every registered `.mcmeta` animation to `tick`: one 32-byte
-    /// `SpriteFrame` rewrite per animated sprite. Costs a single compare
-    /// while `tick` repeats the value already in the table, so calling at
-    /// render rate is free when the animation clock has not advanced.
+    /// Advance every registered animation to `tick`: for each sprite whose
+    /// [`SpriteAnimation::upload_key_at`] key changed, re-upload the active
+    /// frame's pixels into the atlas at every mip level, exactly like
+    /// vanilla `SpriteContents.upload`. Costs one compare per sprite while
+    /// `tick` repeats the value already uploaded, so calling at render rate
+    /// is free when the animation clock has not advanced.
     pub fn tick_atlas_animations(&mut self, tick: u64) {
         // `LightTexture.tick`: one flicker step per client tick. It rides
         // this hook because it is the renderer's only 20 Hz clock advance,
@@ -8501,14 +8542,72 @@ impl GpuRenderer {
             return;
         }
         self.composite.atlas.anim_tick = Some(tick);
-        let atlas = &self.composite.atlas;
-        for entry in &atlas.animated {
-            let (rect, aux) = entry.animation.rect_pair_at_tick(&entry.tile, tick);
-            self.ctx.queue.write_buffer(
-                &atlas.rects,
-                u64::from(entry.index) * ATLAS_SPRITE_FRAME_BYTES,
-                bytemuck::cast_slice(&[rect, aux]),
-            );
+        self.upload_animated_frames(tick);
+    }
+
+    /// Writes each animated sprite's `tick` frame into the atlas texture,
+    /// skipping sprites whose upload key has not moved.
+    ///
+    /// Each mip level gets its own sub-rect copy (`(x >> L, y >> L, w >> L,
+    /// h >> L)`), so distant animated faces average the *current* frame
+    /// instead of a stale sheet. `interpolate: true` tables blend the current
+    /// and next cells here, in pixels — vanilla
+    /// `InterpolationData.uploadInterpolatedFrame` — which is why the
+    /// `atlas_rects` aux can stay zeroed for animated sprites.
+    fn upload_animated_frames(&mut self, tick: u64) {
+        let atlas = &mut self.composite.atlas;
+        if atlas.animated.is_empty() {
+            return;
+        }
+        let mip_levels = atlas.texture.mip_level_count().saturating_sub(1);
+        let mut blended = Vec::new();
+        for entry in &mut atlas.animated {
+            let key = entry.animation.upload_key_at(tick);
+            if entry.uploaded == Some(key) {
+                continue;
+            }
+            let origin = (entry.source.x, entry.source.y);
+            let current = entry.animation.frame_upload_rects(origin, key.0, mip_levels);
+            // A quantised zero weight is vanilla's "no interpolation this
+            // tick" case (frame boundary), so the second fetch is skipped.
+            let next = (key.2 > 0)
+                .then(|| entry.animation.frame_upload_rects(origin, key.1, mip_levels));
+            for (level_index, rect) in current.iter().enumerate() {
+                let Some(pixels) = entry.source.frame_pixels(rect) else {
+                    continue;
+                };
+                let data = match next
+                    .as_ref()
+                    .and_then(|rects| rects.get(level_index))
+                    .and_then(|rect| entry.source.frame_pixels(rect))
+                {
+                    Some(next_pixels) => {
+                        blend_frame_pixels(&pixels, &next_pixels, key.2 as f32 / 256.0, &mut blended);
+                        blended.as_slice()
+                    }
+                    None => pixels.as_slice(),
+                };
+                write_rgba8_subresource(
+                    &self.ctx.queue,
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &atlas.texture,
+                        mip_level: rect.level,
+                        origin: wgpu::Origin3d {
+                            x: rect.dst_x,
+                            y: rect.dst_y,
+                            z: 0,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d {
+                        width: rect.width,
+                        height: rect.height,
+                        depth_or_array_layers: 1,
+                    },
+                    data,
+                );
+            }
+            entry.uploaded = Some(key);
         }
     }
 
@@ -9617,6 +9716,14 @@ impl GpuRenderer {
         self.particle_atlas_frames.as_ref()
     }
 
+    /// The `.mcmeta` clock the block atlas pixels currently correspond to.
+    /// Whole-sheet consumers (particles, GUI) resolve their frame window at
+    /// this tick so they agree with the pixels
+    /// [`Self::tick_atlas_animations`] uploaded.
+    pub fn atlas_animation_tick(&self) -> u64 {
+        self.composite.atlas.anim_tick.unwrap_or(0)
+    }
+
     /// Upload the player's animated particle texture atlas.
     pub fn upload_particle_texture_atlas(&mut self, atlas: &VanillaParticleTextureAtlas) {
         if decoded_texture_is_valid(&self.ctx, atlas.width, atlas.height, &atlas.rgba) {
@@ -9973,10 +10080,11 @@ impl GpuRenderer {
         quads: &mut Vec<VanillaParticleQuad>,
     ) {
         let atlas = self.particle_atlas_frames.as_ref();
+        let tick = self.atlas_animation_tick();
         world.append_billboard_quads_with_uvs(
             camera_right,
             camera_up,
-            |id, age| particle_uv_rect(atlas, id, age),
+            |id, age| particle_uv_rect(atlas, id, age, tick),
             quads,
         );
     }
@@ -9995,7 +10103,8 @@ impl GpuRenderer {
         camera_up: [f32; 3],
     ) {
         let atlas = self.particle_atlas_frames.as_ref();
-        let uv_rect = |id, age| particle_uv_rect(atlas, id, age);
+        let tick = self.atlas_animation_tick();
+        let uv_rect = |id, age| particle_uv_rect(atlas, id, age, tick);
         if self.particle_instancing {
             self.particle_alphas.clear();
             self.particle_instance_scratch.clear();
@@ -10479,7 +10588,7 @@ impl GpuRenderer {
         let atlas = AtlasGpu {
             view: atlas_texture.create_view(&wgpu::TextureViewDescriptor::default()),
             sampler: device.create_sampler(&block_atlas_sampler()),
-            _texture: atlas_texture,
+            texture: atlas_texture,
             rects: atlas_rects,
             state_sprites,
             state_sprite_indices: Vec::new(),
