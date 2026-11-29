@@ -7,6 +7,7 @@
 //!   interpolation) and compact 16-byte GPU instance packing.
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod ambient_occlusion;
 pub mod asset_pipeline;
 pub mod atlas;
 pub mod ber_instancing;
@@ -112,6 +113,11 @@ pub use gpu_residency::{
 pub use ffi::PackedVertex;
 pub use hiz_culler::{HiZCullStats, HiZError, HiZPyramid, MAX_DEPTH_DIMENSION};
 pub use lod::{summarize_column, LodCell, LodSummary, LOD_COARSE, LOD_FINE};
+pub use ambient_occlusion::{
+    ao_brightness, blend, face_corners, is_full_cube, AoSample, FaceCorner, FaceSamples,
+    AO_BRIGHTNESS, AO_LEVEL_CLOSED, AO_LEVEL_OPEN, SHADE_BRIGHTNESS_FULL_CUBE,
+    SHADE_BRIGHTNESS_OPEN,
+};
 pub use mesh::{
     bucket_draw_mask, mesh_section, mesh_section_with_baked_models, BakedTerrainFace,
     DirectionBuckets, Layer, Quad, DIRECTION_BUCKETS, DIRECTION_BUCKET_UNASSIGNED, QUAD_FALLING,

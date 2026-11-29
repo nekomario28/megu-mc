@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::sync::OnceLock;
 
+use crate::ambient_occlusion::{face_corners, is_full_cube, AoSample, FaceSamples, AO_LEVEL_OPEN};
 use crate::dir_basis::DIR_BASIS;
 use crate::model_baker::BakedModelQuad;
 use crate::section::{
@@ -2684,15 +2685,171 @@ pub fn mesh_section(view: &SectionView<'_>) -> Vec<Quad> {
     })
 }
 
-/// A section-local model face carrying its baked material, UVs and normal.
+/// A section-local model face carrying its baked material, UVs, normal and
+/// per-corner lighting.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BakedTerrainFace {
     pub quad: BakedModelQuad,
     pub state_id: u32,
     pub layer: Layer,
-    pub light: Light,
+    /// Per-corner packed light in quad vertex order — Vanilla's four
+    /// `AmbientOcclusionFace.lightmap` entries (audit TM-2).
+    pub light: [Light; 4],
+    /// Per-corner `AmbientOcclusionFace` shade level (`0..=4`, where `4` is
+    /// Vanilla's darkest `0.2`); [`AO_LEVEL_OPEN`] everywhere when the model
+    /// sets `ambientocclusion: false`.
+    pub ao: [u8; 4],
     pub biome_tint: Option<u32>,
     pub ambient_occlusion: bool,
+}
+
+/// The face direction a baked quad is lit as.
+///
+/// Vanilla reads `BakedQuad.getDirection`; the baked stream carries no
+/// direction (audit LGHT-5, still open), so the declared cull face stands in
+/// and the dominant normal axis covers quads without one.
+fn baked_face_direction(quad: &BakedModelQuad) -> Direction {
+    quad.cullface.unwrap_or_else(|| {
+        let [x, y, z] = quad.normal.map(f32::abs);
+        if y >= x && y >= z {
+            if quad.normal[1] >= 0.0 {
+                Direction::Up
+            } else {
+                Direction::Down
+            }
+        } else if x >= z {
+            if quad.normal[0] >= 0.0 {
+                Direction::East
+            } else {
+                Direction::West
+            }
+        } else if quad.normal[2] >= 0.0 {
+            Direction::South
+        } else {
+            Direction::North
+        }
+    })
+}
+
+/// Per-corner light and AO shade level for one baked quad face.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BakedFaceLighting {
+    light: [Light; 4],
+    ao: [u8; 4],
+}
+
+/// Vanilla `ModelBlockRenderer.tesselateWithAO` for one quad: gather the nine
+/// cells `AmbientOcclusionFace.calculate` reads and turn them into four
+/// per-corner pairs.
+///
+/// `quad.positions` must still be block-local (`0..=1`). The flat path
+/// (`ambientocclusion: false`, Vanilla's `renderModelFaceFlat`) keeps one light
+/// for every corner and no AO shade, which is what the pre-AO code did
+/// unconditionally.
+fn baked_face_lighting(
+    view: &SectionView<'_>,
+    quad: &BakedModelQuad,
+    local: [i32; 3],
+    ambient_occlusion: bool,
+) -> BakedFaceLighting {
+    let direction = baked_face_direction(quad);
+    let axis = direction.axis();
+    let (u_axis, v_axis) = direction.tangents();
+    // `gfv.calculateShape`'s `bits[0]`: the quad lies flat on the block's face
+    // plane, so the centre sample is the cell in front of the face rather than
+    // the block's own cell. Baked positions (`BakedQuad` vertices too) are in
+    // block units, so the same `1e-4`/`0.9999` tolerances apply.
+    let mut min = f32::INFINITY;
+    let mut max = f32::NEG_INFINITY;
+    for position in &quad.positions {
+        min = min.min(position[axis]);
+        max = max.max(position[axis]);
+    }
+    let on_plane = (max - min).abs() < 1.0e-4
+        && (if direction.step() < 0 {
+            min < 1.0e-4
+        } else {
+            max > 0.9999
+        });
+    let front = direction.offset(local);
+    let front_sample = view.sample(front);
+    let own = view.sample(local);
+    // Vanilla's flat light: the cell in front of an on-plane face, otherwise
+    // the block's own cell.
+    let flat_light = if on_plane {
+        front_sample.light
+    } else {
+        own.light
+    };
+    if !ambient_occlusion {
+        return BakedFaceLighting {
+            light: [flat_light; 4],
+            ao: [AO_LEVEL_OPEN; 4],
+        };
+    }
+
+    let base = if on_plane { front } else { local };
+    let mut step_u = [0; 3];
+    step_u[u_axis] = 1;
+    let mut step_v = [0; 3];
+    step_v[v_axis] = 1;
+    let at = |su: i32, sv: i32| -> [i32; 3] {
+        [
+            base[0] + su * step_u[0] + sv * step_v[0],
+            base[1] + su * step_u[1] + sv * step_v[1],
+            base[2] + su * step_u[2] + sv * step_v[2],
+        ]
+    };
+    let sample = |p: [i32; 3]| {
+        let cell = view.sample(p);
+        AoSample::new(cell.light, is_full_cube(cell.block))
+    };
+    const SIDES: [(i32, i32); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+    const DIAGONALS: [(i32, i32); 4] = [(-1, -1), (1, -1), (1, 1), (-1, 1)];
+    // Vanilla evaluates the diagonal gates one step beyond the centre along
+    // the face normal. At a section edge that cell is outside the halo and the
+    // missing-neighbour sample decides, exactly as it does for the samples.
+    let beyond = direction.offset(base);
+    let samples = FaceSamples {
+        sides: SIDES.map(|(su, sv)| sample(at(su, sv))),
+        diagonals: DIAGONALS.map(|(su, sv)| sample(at(su, sv))),
+        centre: AoSample::new(
+            // `calculate`'s centre light is the face-front cell's when the quad
+            // is on the plane or that cell is a full cube.
+            if on_plane || is_full_cube(front_sample.block) {
+                front_sample.light
+            } else {
+                own.light
+            },
+            is_full_cube(view.sample(base).block),
+        ),
+        diagonal_open: SIDES.map(|(su, sv)| {
+            !is_full_cube(
+                view.sample([
+                    beyond[0] + su * step_u[0] + sv * step_v[0],
+                    beyond[1] + su * step_u[1] + sv * step_v[1],
+                    beyond[2] + su * step_u[2] + sv * step_v[2],
+                ])
+                .block,
+            )
+        }),
+    };
+    let corners = face_corners(&samples);
+    let mut lighting = BakedFaceLighting {
+        light: [flat_light; 4],
+        ao: [AO_LEVEL_OPEN; 4],
+    };
+    for (corner, position) in quad.positions.iter().enumerate() {
+        // Corner `(cu, cv)` indexes the AO corner table; a quad that does not
+        // span the face rectangle takes the value of the half it sits in, where
+        // Vanilla blends (`gfv$b`'s `shape` branch, still deferred).
+        let cu = usize::from(position[u_axis] >= 0.5);
+        let cv = usize::from(position[v_axis] >= 0.5);
+        let ao_corner = corners[cu + 2 * cv];
+        lighting.light[corner] = ao_corner.light;
+        lighting.ao[corner] = ao_corner.shade;
+    }
+    lighting
 }
 
 /// Mesh terrain with baked solid faces whenever the state catalog resolves
@@ -2724,7 +2881,6 @@ pub fn mesh_section_with_baked_models(
             continue;
         }
         replaced[y * EDGE + z] |= 1 << x;
-        let light = view.sample_local(x, y, z).light;
         for (quad, ambient_occlusion) in quads {
             if quad.cullface.is_some_and(|direction| {
                 let neighbor = view.sample(direction.offset(local)).block;
@@ -2734,6 +2890,9 @@ pub fn mesh_section_with_baked_models(
             }) {
                 continue;
             }
+            // Lighting reads block-local positions, so it runs before the
+            // section offset lands.
+            let lighting = baked_face_lighting(view, quad, local, ambient_occlusion);
             let mut quad = quad.clone();
             for point in &mut quad.positions {
                 for (coordinate, offset) in point.iter_mut().zip(local) {
@@ -2746,7 +2905,8 @@ pub fn mesh_section_with_baked_models(
                 quad,
                 state_id: block.state_id,
                 layer: solid_layer(block),
-                light,
+                light: lighting.light,
+                ao: lighting.ao,
                 biome_tint,
                 ambient_occlusion,
             });

@@ -258,7 +258,10 @@ fn section_bakes_position_weighted_faces_and_preserves_water_and_face_tint() {
         assert!(!legacy.is_empty());
         assert!(legacy.iter().all(|face| face.fluid_kind == WATER));
         assert_eq!(baked.len(), 2);
-        assert_eq!(baked[0].light, light);
+        // Every cell in the fixture carries the same light and none is a full
+        // cube, so all four AO corners blend back to the block's own light.
+        assert_eq!(baked[0].light, [light; 4]);
+        assert_eq!(baked[0].ao, [megu_client_mesh::AO_LEVEL_OPEN; 4]);
         assert!(baked[0].ambient_occlusion);
         assert_eq!(baked[0].biome_tint, Some(block.tint));
         assert_eq!(baked[0].quad.texture, "minecraft:block/grass");
@@ -338,4 +341,116 @@ fn single_state_bake_reports_missing_states_and_selector_positions() {
         .expect("multipart bake");
     assert_eq!(single.len(), 1);
     assert_eq!(single[0].texture, "minecraft:block/north");
+}
+
+/// A bottom slab whose `up` face is the only quad, plus the catalog state that
+/// resolves it.
+fn slab_cache(ambient_occlusion: bool) -> BakedBlockStateCache {
+    let flag = if ambient_occlusion {
+        ""
+    } else {
+        r#""ambientocclusion":false,"#
+    };
+    let catalog = VanillaBlockModelCatalog::new(vec![vec![
+        entry(
+            "assets/minecraft/blockstates/slab.json",
+            r#"{"variants":{"":{"model":"minecraft:block/slab"}}}"#,
+        ),
+        entry(
+            "assets/minecraft/models/block/slab.json",
+            &format!(
+                r##"{{{flag}"textures":{{"all":"minecraft:block/oak_planks"}},"elements":[{{"from":[0,0,0],"to":[16,8,16],"faces":{{"up":{{"texture":"#all"}}}}}}]}}"##
+            ),
+        ),
+    ]]);
+    let mut cache = BakedBlockStateCache::new(catalog, vec!["minecraft:slab".into()]);
+    assert!(cache.is_non_cube_baked(0));
+    cache
+}
+
+/// Nine cells around `(8, 8, 8)` with distinct sky lights. The slab's top quad
+/// does not sit on the block's `up` plane, so Vanilla's `bits[0]` is false and
+/// `AmbientOcclusionFace` samples the block's own layer.
+fn ao_fixture_section() -> (Section, Light) {
+    let base = Light::new(0, 15);
+    let own = Light::new(0, 6);
+    let mut section = Section::filled(Block::AIR, base);
+    let block = Block::opaque_cube(0).with_shape(BlockShape::SlabBottom);
+    section.set(8, 8, 8, block, own);
+    let neighbors: [([usize; 3], u8); 8] = [
+        // sides: -u (z-1), +u (z+1), -v (x-1), +v (x+1)
+        ([8, 8, 7], 15),
+        ([8, 8, 9], 4),
+        ([7, 8, 8], 9),
+        ([9, 8, 8], 2),
+        // diagonals: -u-v, +u-v, +u+v, -u+v
+        ([7, 8, 7], 13),
+        ([9, 8, 7], 3),
+        ([9, 8, 9], 1),
+        ([7, 8, 9], 11),
+    ];
+    for ([x, y, z], sky) in neighbors {
+        section.set(x, y, z, Block::AIR, Light::new(0, sky));
+    }
+    (section, own)
+}
+
+/// Audit TM-2/LGHT-1/LGHT-2: a baked model face carries four independently
+/// computed corner lights instead of one flat block light.
+#[test]
+fn baked_faces_carry_four_distinct_corner_lights() {
+    let mut cache = slab_cache(true);
+    let (section, own) = ao_fixture_section();
+    let (_, baked) = mesh_section_with_baked_models(&section.view(), [0, 0, 0], &mut cache);
+    assert_eq!(baked.len(), 1, "one slab top quad");
+    let face = &baked[0];
+    assert!(face.ambient_occlusion);
+    // Each corner blends its own two side samples, its diagonal and the block's
+    // own cell (0, 6): (4+9+11+6)>>2, (15+2+3+6)>>2, (4+2+1+6)>>2, (15+9+13+6)>>2.
+    assert_eq!(
+        face.light.map(|light| light.sky()),
+        [7, 6, 3, 10],
+        "four different corner samples must stay four different lights"
+    );
+    assert_eq!(
+        face.light.map(|light| light.block()),
+        [0; 4],
+        "the fixture has no block light to blend"
+    );
+    assert_ne!(face.light[0], own, "the flat block light is gone");
+    // Nothing around the slab is a full cube, so every corner stays open.
+    assert_eq!(face.ao, [megu_client_mesh::AO_LEVEL_OPEN; 4]);
+}
+
+/// A corner bounded by full cubes keeps its own light but drops to a shaded AO
+/// step, independently of the other three corners.
+#[test]
+fn baked_face_corners_darken_independently_of_their_light() {
+    let mut cache = slab_cache(true);
+    let (mut section, _) = ao_fixture_section();
+    // (8,8,9) and (9,8,8) are the `+u` and `+v` side samples, which belong to
+    // AO corner (+u, +v) only: quad corner 2 of the `up` face.
+    section.set(8, 8, 9, Block::opaque_cube(2), Light::new(0, 4));
+    section.set(9, 8, 8, Block::opaque_cube(3), Light::new(0, 2));
+    let (_, baked) = mesh_section_with_baked_models(&section.view(), [0, 0, 0], &mut cache);
+    let face = &baked[0];
+    // Levels count the full-cube samples: the (+u,+v) corner has two of four
+    // (Vanilla's 0.6 step), its neighbours one each, the far corner none.
+    assert_eq!(face.ao, [1, 1, 2, 0]);
+    // (4 + 2 + 1 + 6) >> 2 truncates to 3, it does not round up to 4.
+    assert_eq!(face.light[2].sky(), 3);
+}
+
+/// `ambientocclusion: false` keeps Vanilla's `renderModelFaceFlat`: one light
+/// for every corner and no AO shade.
+#[test]
+fn baked_faces_without_ambient_occlusion_keep_one_flat_light() {
+    let mut cache = slab_cache(false);
+    let (section, own) = ao_fixture_section();
+    let (_, baked) = mesh_section_with_baked_models(&section.view(), [0, 0, 0], &mut cache);
+    assert_eq!(baked.len(), 1);
+    let face = &baked[0];
+    assert!(!face.ambient_occlusion);
+    assert_eq!(face.light, [own; 4]);
+    assert_eq!(face.ao, [megu_client_mesh::AO_LEVEL_OPEN; 4]);
 }

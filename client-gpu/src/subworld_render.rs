@@ -3744,6 +3744,38 @@ mod light_parity_tests {
         assert!(lit_f16.contains("light = in.light;"));
     }
 
+    /// Audits TM-2/LGHT-1: baked-model AO rides the per-corner albedo and the
+    /// per-corner light rides the raw nibble byte, so the shaped-terrain vertex
+    /// stage must resolve its light map UV from the vertex's own nibbles and
+    /// the lit module must not grow a second AO table.
+    #[test]
+    fn the_shaped_lit_vertex_stage_reads_each_vertex_own_light_nibbles() {
+        let lit_f16 = lit_wgsl_f16();
+        for (name, source) in [
+            ("COMPOSITE_LIT_WGSL", COMPOSITE_LIT_WGSL),
+            ("lit_wgsl_f16", lit_f16.as_str()),
+        ] {
+            let split = source
+                .find("@fragment")
+                .expect("module declares a fragment entry point");
+            let vertex = &source[..split];
+            assert!(
+                vertex.contains("let packed = (in.packed_albedo >> 24u) & 0xffu;"),
+                "{name}: the flags byte must be read per vertex"
+            );
+            assert!(
+                vertex.contains(
+                    "select(vec2<f32>(0.0), packed_world_light_uv(packed), vertex_light)"
+                ),
+                "{name}: the light map UV must come from this vertex's own nibbles"
+            );
+            assert!(
+                !source.contains("AO_SHADE"),
+                "{name}: baked AO belongs in the per-corner albedo, not a shader table"
+            );
+        }
+    }
+
     #[test]
     fn a_vertex_carries_its_raw_world_light_nibbles() {
         let mut vertex =
