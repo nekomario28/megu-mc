@@ -11779,7 +11779,7 @@ fn precipitation_snow_pass() {
         }
         let state = block_at_cached_dim(dim, x, y, z);
         if reg.name_of(state) == "minecraft:snow" {
-            snow_random_tick(reg, dim, x, y, z, state);
+            snow_accumulate_tick(reg, dim, x, y, z, state);
             continue;
         }
         if !reg.is_air(state) {
@@ -11862,6 +11862,111 @@ mod precipitation_snow_tests {
             true,
             SnowIceTickInput { sky_exposed: false, ..input }
         ));
+    }
+}
+
+#[cfg(test)]
+mod server_lighting_parity_tests {
+    use super::*;
+
+    /// Vanilla 1.21.1 wire capture (`audit/light-window-probe-20261129.md`): the
+    /// fresh-generation light window is block-based
+    /// `0..((top_block_y + 80)/16)+1` in light-section indices — the Overworld's
+    /// `light_min_y` is -80, so top 63 -> sections 0..9, top 64 -> 0..10, top
+    /// 191 -> 0..17, and the count never exceeds the dimension's section count.
+    #[test]
+    fn fresh_chunk_light_window_matches_vanilla_block_window() {
+        let ow = DimId::Overworld;
+        assert_eq!(ow.light_min_y(), -80);
+        assert_eq!(light_window_sections(ow, 63), 9);
+        assert_eq!(light_window_sections(ow, 64), 10);
+        assert_eq!(light_window_sections(ow, 191), 17);
+        // The window tops out at the section containing the dimension's
+        // highest buildable block: OW y=319 -> section 24 -> 25 sections,
+        // End y=255 -> section 16 -> 17 of the End's 18 light sections.
+        assert_eq!(light_window_sections(ow, 319), 25);
+        assert_eq!(light_window_sections(ow, ow.min_y() + ow.height() - 1), 25);
+        assert_eq!(light_window_sections(DimId::Nether, 127), 9);
+        assert_eq!(light_window_sections(DimId::End, 255), 17);
+    }
+
+    /// Sections at or above the window must be absent from BOTH the full and
+    /// the empty mask — that is what makes them "never materialized" on the
+    /// client instead of merely empty. Sections below the window still split
+    /// lit -> full mask, all-zero -> empty mask, and the two stay disjoint.
+    #[test]
+    fn light_window_omits_never_materialized_sections_from_both_masks() {
+        let dim = DimId::Overworld;
+        let sections = dim.light_sections();
+        let words = sections.div_ceil(64);
+        let mut sky = vec![[0u8; 2048]; sections];
+        for b in sky[3].iter_mut() {
+            *b = 0xff;
+        }
+        for b in sky[20].iter_mut() {
+            *b = 0xff;
+        }
+        let window = light_window_sections(dim, 63);
+        assert_eq!(window, 9);
+        let (mask, empty) = split_light_masks(&sky, window, words);
+        let above_window = !((1u64 << window) - 1);
+        // Section 3 is lit inside the window -> full mask only.
+        assert_ne!(mask[0] & (1 << 3), 0);
+        assert_eq!(empty[0] & (1 << 3), 0);
+        // Sections 0..9 that are all zero -> empty mask only; nothing else.
+        assert_eq!(mask[0] & above_window, 0);
+        assert_eq!(empty[0] & above_window, 0);
+        // Section 20 sits above the window: absent from BOTH masks even though
+        // it holds non-zero light.
+        assert_eq!(mask[0] & (1 << 20), 0);
+        assert_eq!(empty[0] & (1 << 20), 0);
+        assert_eq!(mask[0] & empty[0], 0);
+    }
+
+    /// The shared sealed-face predicate behind the sky-floor scan: opaque
+    /// cells always floor the column; a sealed face pair (top slab over air)
+    /// floors it even though neither cell is opaque; an open pair (bottom
+    /// slab, whose top face has free quadrants) does not.
+    #[test]
+    fn sky_floor_blocks_sealed_face_pair_floors_column() {
+        let air = LightBlock::default();
+        let stone = LightBlock::new(15, 0);
+        assert!(sky_floor_blocks(air, stone));
+        assert!(!sky_floor_blocks(air, air));
+        let top_slab = LightBlock::with_occlusion(0, 0, FaceOcclusion::slab(Half::Top));
+        assert!(sky_floor_blocks(air, top_slab));
+        let bottom_slab = LightBlock::with_occlusion(0, 0, FaceOcclusion::slab(Half::Bottom));
+        assert!(!sky_floor_blocks(air, bottom_slab));
+    }
+
+    /// `SnowLayerBlock.randomTick` (`dni.b`): `getBrightness(LightLayer.BLOCK)
+    /// > 11` drops the layer's resources and removes it. The gate is strict —
+    /// block light 11 survives, 12 melts.
+    #[test]
+    fn snow_layer_melts_only_above_block_light_11() {
+        assert!(!snow_layer_melts(0));
+        assert!(!snow_layer_melts(11));
+        assert!(snow_layer_melts(12));
+        assert!(snow_layer_melts(15));
+    }
+
+    /// The reported defect: an opaque stone roof at y=100 must move
+    /// MOTION_BLOCKING to 101 even though the generated column top stays at
+    /// the terrain — the old `wtop + 1` answer froze it at the pre-roof value.
+    #[cfg(all(test, megu_vanilla_data))]
+    #[test]
+    fn motion_blocking_heightmap_follows_live_roof() {
+        let Some(reg) = breg() else { return };
+        let stone = reg.state_of("minecraft:stone", None);
+        let air = reg.state_of("minecraft:air", None);
+        // The column is air everywhere except the stone roof at y=100.
+        let at = |y: i32| if y == 100 { stone } else { air };
+        let top = heightmap_scan_top(Some(reg), -64, 319, 140, HeightmapKind::MotionBlocking, at);
+        assert_eq!(top, 100);
+        assert_eq!(top + 1, 101);
+        // And WORLD_SURFACE agrees on the same live answer.
+        let ws = heightmap_scan_top(Some(reg), -64, 319, 140, HeightmapKind::WorldSurface, at);
+        assert_eq!(ws + 1, 101);
     }
 }
 
@@ -12422,11 +12527,61 @@ fn water_random_tick(
     }
 }
 
-/// `SnowLayerBlock.randomTick`: while it is snowing a layer may deepen, up to
-/// the `snowAccumulationHeight` gamerule — and that depth still needs the same
-/// cold, sky and low-light conditions water needs to freeze, plus a full solid
-/// layer above to gather the fall. `0` disables accumulation entirely.
+/// `SnowLayerBlock.randomTick`'s melt gate (`dni.b`):
+/// `level.getBrightness(LightLayer.BLOCK, pos) > 11` drops the block's
+/// resources and removes it. The comparison is strict — a block light of
+/// exactly 11 does not melt, the same boundary `IceBlock.randomTick` uses.
+fn snow_layer_melts(block_light: u8) -> bool {
+    block_light > 11
+}
+
+/// `SnowLayerBlock.randomTick`: the ONLY thing a random tick does to a snow
+/// layer is melt it under block light. Accumulation during snowfall is
+/// precipitation's job (`snow_accumulate_tick`), not this tick's — vanilla's
+/// `randomTick` bytecode contains no growth path at all.
 fn snow_random_tick(
+    reg: &crate::block_registry::BReg,
+    dim: DimId,
+    x: i32,
+    y: i32,
+    z: i32,
+    st: u32,
+) {
+    if !snow_layer_melts(random_tick_block_light(reg, dim, x, y, z)) {
+        return;
+    }
+    set_block_dim(dim, x, y, z, 0);
+    note_block_update_dim(dim, x, y, z, 0);
+    // `dropResources`: the layer's loot still drops, gated by `doTileDrops`
+    // exactly like the leaf-decay path.
+    if GR_DO_TILE_DROPS.load(Ordering::Relaxed) != 0 {
+        for item in block_drops(st) {
+            drops().lock().unwrap_or_else(|e| e.into_inner()).push(
+                Drop {
+                    eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
+                    x: x as f64 + 0.5,
+                    y: y as f64 + 0.4,
+                    z: z as f64 + 0.5,
+                    item,
+                    cnt: 1,
+                    comps: Vec::new(),
+                    age: 0,
+                    target: None,
+                    thrower: None,
+                }
+                .world_scatter(dim),
+            );
+        }
+    }
+}
+
+/// The precipitation half of snow layers: while it is snowing a layer may
+/// deepen, up to the `snowAccumulationHeight` gamerule — and that depth still
+/// needs the same cold, sky and low-light conditions water needs to freeze,
+/// plus a full solid layer above to gather the fall. `0` disables accumulation
+/// entirely. Runs from `precipitation_snow_pass`, outside the `randomTickSpeed`
+/// gate, matching vanilla's `ServerLevel.tickChunk` ordering.
+fn snow_accumulate_tick(
     reg: &crate::block_registry::BReg,
     dim: DimId,
     x: i32,
@@ -17385,7 +17540,12 @@ fn block_light_sections_from(
     sources: &[((i32, i32, i32), u8)],
     opacity: impl Fn(i32, i32, i32) -> u8,
 ) -> Vec<[u8; 2048]> {
-    block_light_sections_from_dim(DimId::Overworld, cx, cz, sources, opacity)
+    // The opacity-only view degrades to `LightBlock`s with no occlusion shape,
+    // which reproduces the pre-shared-predicate attenuation exactly: `transmitted`
+    // then reduces to `level - opacity.max(1)` and never seals.
+    block_light_sections_from_dim(DimId::Overworld, cx, cz, sources, |x, y, z| {
+        LightBlock::new(opacity(x, y, z), 0)
+    })
 }
 
 fn block_light_sections_from_dim(
@@ -17393,12 +17553,18 @@ fn block_light_sections_from_dim(
     cx: i32,
     cz: i32,
     sources: &[((i32, i32, i32), u8)],
-    opacity: impl Fn(i32, i32, i32) -> u8,
+    cell_light: impl Fn(i32, i32, i32) -> LightBlock,
 ) -> Vec<[u8; 2048]> {
     type BlockLightQueue = std::collections::VecDeque<((i32, i32, i32), u8)>;
     thread_local! {
-        static BLOCK_LIGHT_SCRATCH: std::cell::RefCell<(Vec<u8>, Vec<u8>, BlockLightQueue)> =
-            const { std::cell::RefCell::new((Vec::new(), Vec::new(), BlockLightQueue::new())) };
+        static BLOCK_LIGHT_SCRATCH: std::cell::RefCell<(
+            Vec<u8>,
+            Vec<LightBlock>,
+            Vec<bool>,
+            BlockLightQueue,
+        )> = const {
+            std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new(), BlockLightQueue::new()))
+        };
     }
     let light_sections = dim.light_sections();
     let light_min_y = dim.light_min_y();
@@ -17438,17 +17604,34 @@ fn block_light_sections_from_dim(
         (y1 - y0 + 1) as usize,
     );
     let mut scratch = BLOCK_LIGHT_SCRATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
-    let (light, op, queue) = (&mut scratch.0, &mut scratch.1, &mut scratch.2);
+    let (light, blocks, known, queue) = (
+        &mut scratch.0,
+        &mut scratch.1,
+        &mut scratch.2,
+        &mut scratch.3,
+    );
     let volume = w * d * h;
     light.resize(volume, 0);
     light.fill(0);
-    // Opacity, read once per cell rather than once per neighbour. A visited cell is asked about
-    // by each of its six neighbours, so the spread was reading the world six times for values it
-    // had already seen. 0xff means "not looked up yet"; opacity is 0..15.
-    op.resize(volume, 0xff);
-    op.fill(0xff);
+    // `LightBlock`s, read once per cell rather than once per neighbour — the
+    // shared `transmitted` step needs the occlusion shape as well as the
+    // opacity, and a visited cell is asked about by each of its six neighbours.
+    // `known` marks resolved cells so the all-air default is never mistaken for
+    // a computed value.
+    blocks.clear();
+    blocks.resize(volume, LightBlock::default());
+    known.clear();
+    known.resize(volume, false);
     let idx = |x: i32, y: i32, z: i32| {
         ((y - y0) as usize * d + (z - z0) as usize) * w + (x - x0) as usize
+    };
+    let mut lb = |x: i32, y: i32, z: i32| -> LightBlock {
+        let i = idx(x, y, z);
+        if !known[i] {
+            blocks[i] = cell_light(x, y, z);
+            known[i] = true;
+        }
+        blocks[i]
     };
     queue.clear();
     for (p, l) in &live {
@@ -17462,6 +17645,11 @@ fn block_light_sections_from_dim(
         if level <= 1 {
             continue;
         }
+        // The shared sealing/transmission step: identical attenuation to the
+        // old `level - opacity.max(1)` plus the sealed-face check the live
+        // `IncrementalLighting` engine already applied, so generation and
+        // live light agree on slab/stair boundaries.
+        let from = lb(p.0, p.1, p.2);
         for (dx, dy, dz) in [
             (1, 0, 0),
             (-1, 0, 0),
@@ -17475,14 +17663,7 @@ fn block_light_sections_from_dim(
                 continue;
             }
             let i = idx(qx, qy, qz);
-            let o = if op[i] == 0xff {
-                let v = opacity(qx, qy, qz);
-                op[i] = v;
-                v
-            } else {
-                op[i]
-            };
-            let nl = level.saturating_sub(o.max(1));
+            let nl = from.transmitted(Face::along(dx, dy, dz), lb(qx, qy, qz), level);
             if nl == 0 {
                 continue;
             }
@@ -17659,7 +17840,9 @@ fn block_light_sections_dim(dim: DimId, cx: i32, cz: i32, gen: &GenSources) -> V
                     base_state_dim(dim, x, y, z)
                 }
             });
-        reg.opacity_of(st)
+        // The shared `LightBlock` keeps the occlusion shape, so the spread's
+        // `transmitted` step seals slab/stair faces exactly like live light.
+        light_properties(reg, st)
     })
 }
 
@@ -17809,7 +17992,7 @@ fn sky_spill(
     cx: i32,
     cz: i32,
     floor_of: impl Fn(i32, i32) -> i32,
-    opacity: impl Fn(i32, i32, i32) -> u8,
+    light: impl Fn(i32, i32, i32) -> LightBlock,
 ) -> SkySpill {
     let (x0, x1) = (cx * 16 - 15, cx * 16 + 30);
     let (z0, z1) = (cz * 16 - 15, cz * 16 + 30);
@@ -17845,6 +18028,25 @@ fn sky_spill(
     // Flat index plus level, so a queue entry is five bytes of payload instead of a position
     // triple: the queue holds tens of thousands of these at the worst point of a spread.
     let mut queue: std::collections::VecDeque<(u32, u8)> = std::collections::VecDeque::new();
+    // Per-cell `LightBlock` cache for the shared `transmitted` step: a cell is
+    // asked about by each of its six neighbours, so the occlusion shape is
+    // resolved once per cell rather than once per step. `seen` keeps the
+    // all-air default from being mistaken for a computed value.
+    let cells_n = w * d * h;
+    let mut blocks = vec![LightBlock::default(); cells_n];
+    let mut seen = vec![false; cells_n];
+    let (bx0, bz0, by0, bw, bd) = (x0, z0, y0, w, d);
+    let flat = |x: i32, y: i32, z: i32| {
+        (((y - by0) as usize) * bd + (z - bz0) as usize) * bw + (x - bx0) as usize
+    };
+    let mut lb_at = |x: i32, y: i32, z: i32| -> LightBlock {
+        let i = flat(x, y, z);
+        if !seen[i] {
+            blocks[i] = light(x, y, z);
+            seen[i] = true;
+        }
+        blocks[i]
+    };
     for lz in 0..16usize {
         for lx in 0..16usize {
             let (x, z) = (cx * 16 + lx as i32, cz * 16 + lz as i32);
@@ -17866,6 +18068,10 @@ fn sky_spill(
         let x = x0 + (at % w) as i32;
         let z = z0 + ((at / w) % d) as i32;
         let y = y0 + (at / (w * d)) as i32;
+        // The shared sealing/transmission step: the same `LightBlock::transmitted`
+        // the light engine and the block-light spread reduce every step to, so a
+        // sealed slab/stair face pair stops the spill exactly like it stops live light.
+        let from = lb_at(x, y, z);
         for (dx, dy, dz) in [
             (1, 0, 0),
             (-1, 0, 0),
@@ -17885,7 +18091,7 @@ fn sky_spill(
             if !dark(qx, qy, qz) {
                 continue;
             }
-            let nl = level.saturating_sub(opacity(qx, qy, qz).max(1));
+            let nl = from.transmitted(Face::along(dx, dy, dz), lb_at(qx, qy, qz), level);
             if nl == 0 {
                 continue;
             }
@@ -17907,10 +18113,10 @@ fn sky_spill_apply(
     cx: i32,
     cz: i32,
     floor_of: impl Fn(i32, i32) -> i32,
-    op: impl Fn(i32, i32, i32) -> u8,
+    light: impl Fn(i32, i32, i32) -> LightBlock,
     out: &mut [[u8; 2048]],
 ) {
-    let spill = sky_spill(dim, cx, cz, floor_of, op);
+    let spill = sky_spill(dim, cx, cz, floor_of, light);
     // The type is pinned on its own line rather than at the call. `tools/mutation_check.sh`
     // replaces the line above with `Default::default()` and requires the light assembly test to
     // go red; a `default()` whose type is only fixed by a method call on it is an inference
@@ -18544,6 +18750,39 @@ fn opacity_windowed_dim(dim: DimId, x: i32, y: i32, z: i32) -> u8 {
     }
 }
 
+/// `opacity_windowed_dim`'s sibling for the shared [`LightBlock::transmitted`]
+/// predicate: the same published-section/band/overlay precedence, but the
+/// answer keeps the occlusion shape `light_properties` derives. The
+/// generation-time sky floor, the block-light spread and the lateral sky
+/// spill all read cells through this so a sealed slab/stair face behaves
+/// exactly like it does inside `IncrementalLighting`.
+fn light_block_windowed_dim(dim: DimId, x: i32, y: i32, z: i32) -> LightBlock {
+    let Some(reg) = breg() else {
+        return LightBlock::default();
+    };
+    if !worldgen::enabled() {
+        return light_properties(reg, block_at_dim(dim, x, y, z));
+    }
+    match cell_source(dim, x, y, z) {
+        Some(CellSource::Section(sec)) => match sec.light_class() {
+            SectionLightClass::Empty => LightBlock::default(),
+            SectionLightClass::Opaque => LightBlock::new(15, 0),
+            SectionLightClass::Mixed => {
+                let idx =
+                    (((y & 15) as usize) << 8) | (((z & 15) as usize) << 4) | ((x & 15) as usize);
+                light_properties(reg, sec.get(idx))
+            }
+        },
+        Some(CellSource::Band(b)) => b
+            .get(y, (x & 15) as usize, (z & 15) as usize)
+            .map_or_else(
+                || light_properties(reg, block_at_dim(dim, x, y, z)),
+                |st| light_properties(reg, st),
+            ),
+        None => light_properties(reg, block_at_dim(dim, x, y, z)),
+    }
+}
+
 /// Per-chunk sky floors, memoized.
 ///
 /// `sky_floors` walks 256 columns and up to 24 cells each, and every `opacity` call is
@@ -18830,22 +19069,28 @@ impl SkyFloorCells {
         })
     }
 
-    /// `opacity_windowed_dim` for one cell, resolved from the snapshot. `None` means
-    /// no snapshot source covers the cell; the caller's `opacity` decides it instead,
-    /// which is the same answer the live chain would give.
-    fn opacity_at(&self, x: i32, y: i32, z: i32) -> Option<u8> {
+    /// `light_block_windowed_dim` for one cell, resolved from the snapshot. `None` means
+    /// no snapshot source covers the cell; the caller's `light` decides it instead,
+    /// which is the same answer the live chain would give. The `LightBlock` keeps the
+    /// occlusion shape so the floor scan's seal check matches the light engine's.
+    fn light_block_at(&self, x: i32, y: i32, z: i32) -> Option<LightBlock> {
         if let Some(idx) = section_index_dim(self.dim, y & !15) {
             if let Some(Some(sec)) = self.sections.as_ref().and_then(|c| c.get(idx)) {
-                let op = match sec.light_class() {
-                    SectionLightClass::Empty => 0,
-                    SectionLightClass::Opaque => 15,
-                    SectionLightClass::Mixed => self.reg.opacity_of(sec.get(
-                        (((y & 15) as usize) << 8) | (((z & 15) as usize) << 4) | (x & 15) as usize,
-                    )),
+                let block = match sec.light_class() {
+                    SectionLightClass::Empty => LightBlock::default(),
+                    SectionLightClass::Opaque => LightBlock::new(15, 0),
+                    SectionLightClass::Mixed => light_properties(
+                        self.reg,
+                        sec.get(
+                            (((y & 15) as usize) << 8)
+                                | (((z & 15) as usize) << 4)
+                                | (x & 15) as usize,
+                        ),
+                    ),
                 };
                 #[cfg(test)]
                 SKY_FLOORS_SNAPSHOT_CELLS.fetch_add(1, Ordering::Relaxed);
-                return Some(op);
+                return Some(block);
             }
         }
         let st = self
@@ -18855,19 +19100,35 @@ impl SkyFloorCells {
             .or_else(|| self.overlay.get(&local_idx(x, y, z)).copied())?;
         #[cfg(test)]
         SKY_FLOORS_SNAPSHOT_CELLS.fetch_add(1, Ordering::Relaxed);
-        Some(self.reg.opacity_of(st))
+        Some(light_properties(self.reg, st))
     }
 }
 
+/// Whether sky light can enter `below` from the cell `above` it: the column
+/// floor rule the generation sky scan and the shared
+/// [`LightBlock::transmitted`] predicate agree on. An opaque cell always
+/// floors (the pre-shared-predicate rule, kept so translucent cover still
+/// shades its column), and a sealed face pair floors even when neither cell
+/// is opaque — the slab/stair case the opacity-only scan missed.
+fn sky_floor_blocks(above: LightBlock, below: LightBlock) -> bool {
+    below.opacity() > 0 || above.transmitted(Face::Down, below, 15) == 0
+}
+
 fn sky_floors(cx: i32, cz: i32, opacity: &impl Fn(i32, i32, i32) -> u8) -> [i32; 256] {
-    sky_floors_dim(DimId::Overworld, cx, cz, opacity)
+    // The opacity-only view degrades to `LightBlock`s with no occlusion shape:
+    // the floor scan's seal check can then never fire, which reproduces the
+    // pre-shared-predicate behaviour for callers (spawn scans, tests) that
+    // only ever asked "is this cell opaque".
+    sky_floors_dim(DimId::Overworld, cx, cz, &|x, y, z| {
+        LightBlock::new(opacity(x, y, z), 0)
+    })
 }
 
 fn sky_floors_dim(
     dim: DimId,
     cx: i32,
     cz: i32,
-    opacity: &impl Fn(i32, i32, i32) -> u8,
+    light: &impl Fn(i32, i32, i32) -> LightBlock,
 ) -> [i32; 256] {
     let __t = chunkprof::enabled().then(std::time::Instant::now);
     let epoch = chunk_opacity_version_dim(dim, cx, cz);
@@ -18927,7 +19188,13 @@ fn sky_floors_dim(
     let cells = SkyFloorCells::snapshot(dim, cx, cz);
     let mut floors = [0i32; 256];
     // The scan is identical either way; only the per-cell resolver changes.
-    let scan = |resolve: &mut dyn FnMut(i32, i32, i32) -> u8, floors: &mut [i32; 256]| {
+    // A column's sky floor is the highest cell sky light cannot enter: the
+    // cell is opaque (the pre-shared-predicate rule, kept so translucent cover
+    // still shades its column) or the face pair between it and the cell above
+    // seals — the same `LightBlock::transmitted` step the light engine and
+    // the block-light spread reduce every propagation to, so a slab or stair
+    // face pair seals identically here.
+    let scan = |resolve: &mut dyn FnMut(i32, i32, i32) -> LightBlock, floors: &mut [i32; 256]| {
         for lz in 0..16usize {
             for lx in 0..16usize {
                 let i = (lz << 4) | lx;
@@ -18937,7 +19204,8 @@ fn sky_floors_dim(
                     if chunkprof::enabled() {
                         chunkprof::FLOORS_CELLS.fetch_add(1, Ordering::Relaxed);
                     }
-                    if resolve(x, y, z) > 0 {
+                    let below = resolve(x, y, z);
+                    if sky_floor_blocks(resolve(x, y + 1, z), below) {
                         break;
                     }
                     y -= 1;
@@ -18959,10 +19227,10 @@ fn sky_floors_dim(
             SKY_FLOORS_GEN_SCANS.fetch_add(1, Ordering::Relaxed);
             scan(
                 &mut |x, y, z| {
-                    cells.opacity_at(x, y, z).unwrap_or_else(|| {
+                    cells.light_block_at(x, y, z).unwrap_or_else(|| {
                         #[cfg(test)]
                         SKY_FLOORS_GEN_CELLS.fetch_add(1, Ordering::Relaxed);
-                        reg.opacity_of(dim_gen_state(dim, g, x, y, z))
+                        light_properties(reg, dim_gen_state(dim, g, x, y, z))
                     })
                 },
                 &mut floors,
@@ -18976,8 +19244,8 @@ fn sky_floors_dim(
             &mut |x, y, z| {
                 cells
                     .as_ref()
-                    .and_then(|c| c.opacity_at(x, y, z))
-                    .unwrap_or_else(|| opacity(x, y, z))
+                    .and_then(|c| c.light_block_at(x, y, z))
+                    .unwrap_or_else(|| light(x, y, z))
             },
             &mut floors,
         );
@@ -19007,14 +19275,14 @@ fn sky_light_sections_dim(dim: DimId, cx: i32, cz: i32) -> Vec<[u8; 2048]> {
     if crate::block_registry::breg().is_none() {
         return vec![[0u8; 2048]; dim.light_sections()];
     }
-    let op = |x: i32, y: i32, z: i32| opacity_windowed_dim(dim, x, y, z);
-    let floors = sky_floors_dim(dim, cx, cz, &op);
+    let lb = |x: i32, y: i32, z: i32| light_block_windowed_dim(dim, x, y, z);
+    let floors = sky_floors_dim(dim, cx, cz, &lb);
     // Floors for the 3x3 window: a margin cell (a neighbour chunk) must be tested against its own
     // column, not wrapped onto the centre chunk's, or the BFS routes through cells that are not dark.
     let mut f9 = [[0i32; 256]; 9];
     for dx in -1..=1i32 {
         for dz in -1..=1i32 {
-            f9[((dx + 1) * 3 + (dz + 1)) as usize] = sky_floors_dim(dim, cx + dx, cz + dz, &op);
+            f9[((dx + 1) * 3 + (dz + 1)) as usize] = sky_floors_dim(dim, cx + dx, cz + dz, &lb);
         }
     }
     let floor_of = |x: i32, z: i32| -> i32 {
@@ -19028,7 +19296,7 @@ fn sky_light_sections_dim(dim: DimId, cx: i32, cz: i32) -> Vec<[u8; 2048]> {
     // The spill raises only the cells the column rule left dark, so it composes onto the packed
     // columns instead of replacing them; a map is never built.
     let mut out = sky_light_sections_from_dim(dim, cx, cz, &floors);
-    sky_spill_apply(dim, cx, cz, floor_of, op, &mut out);
+    sky_spill_apply(dim, cx, cz, floor_of, lb, &mut out);
     out
 }
 
@@ -20107,6 +20375,27 @@ fn map_chunk_lane(cx: i32, cz: i32, dim: DimId, gen: &mut GenSources, occluded: 
     payload
 }
 
+/// The live heightmap scan both emitted heightmaps share: from `start` — the
+/// column's upper bound, already raised over generated terrain, the feature
+/// layer and every live edit — walk down to the first y whose block counts
+/// for `kind`; `min_y - 1` when the column holds none. A missing registry
+/// walks to `min_y - 1`, the same answer the old per-cell `breg().is_some_and`
+/// miss produced.
+fn heightmap_scan_top(
+    reg: Option<&BReg>,
+    min_y: i32,
+    max_y: i32,
+    start: i32,
+    kind: HeightmapKind,
+    block_at: impl Fn(i32) -> u32,
+) -> i32 {
+    let mut y = start.min(max_y);
+    while y >= min_y && !reg.is_some_and(|r| r.heightmap_counts(block_at(y), kind)) {
+        y -= 1;
+    }
+    y
+}
+
 /// The uncached `map_chunk` build: heightmaps, the terrain encode, the sign block
 /// entities and the light arrays, per player.
 fn build_map_chunk_lane(
@@ -20164,28 +20453,40 @@ fn build_map_chunk_lane(
                 }
             }
         }
+        let reg = breg();
+        let max_y = dim.min_y() + dim.height() - 1;
         for lz in 0..16usize {
             for lx in 0..16usize {
                 let i = lz * 16 + lx;
-                // MOTION_BLOCKING is the top of the fluid-inclusive surface, not the density top.
-                tops[i] = c.wtop(lx, lz) + 1;
                 let (bx, bz) = (cx * 16 + lx as i32, cz * 16 + lz as i32);
-                let mut y = c
+                let bound = c
                     .wtop(lx, lz)
                     .max(feature[i].saturating_sub(1))
-                    .max(edit_tops[i])
-                    .min(dim.min_y() + dim.height() - 1);
-                while y >= dim.min_y()
-                    && !breg().is_some_and(|reg| {
-                        reg.heightmap_counts(
-                            block_at_dim(dim, bx, y, bz),
-                            HeightmapKind::WorldSurface,
-                        )
-                    })
-                {
-                    y -= 1;
-                }
-                ws_tops[i] = y + 1;
+                    .max(edit_tops[i]);
+                let ws_y = heightmap_scan_top(
+                    reg,
+                    dim.min_y(),
+                    max_y,
+                    bound,
+                    HeightmapKind::WorldSurface,
+                    |y| block_at_dim(dim, bx, y, bz),
+                );
+                ws_tops[i] = ws_y + 1;
+                // MOTION_BLOCKING gets the same live treatment WORLD_SURFACE just
+                // got: it used to be `wtop + 1`, the generated column's top, so a
+                // roof a player placed — live or restored from disk — never moved
+                // it. The scan bound is the WORLD_SURFACE top, which is an upper
+                // bound for every motion-blocking block (they are all non-air),
+                // so the walk finds the highest block the predicate counts.
+                let m = heightmap_scan_top(
+                    reg,
+                    dim.min_y(),
+                    max_y,
+                    bound.max(ws_tops[i] - 1),
+                    HeightmapKind::MotionBlocking,
+                    |y| block_at_dim(dim, bx, y, bz),
+                );
+                tops[i] = m + 1;
             }
         }
     }
@@ -20484,6 +20785,35 @@ fn write_light_arrays(p: &mut Vec<u8>, cx: i32, cz: i32, dim: DimId, gen: &GenSo
     write_light_arrays_lane(p, cx, cz, dim, gen, None)
 }
 
+/// Sections a fresh chunk's light packet materializes. Vanilla's window is
+/// block-based: it runs from the lowest light section through the one that
+/// contains the chunk's top block, and never-materialized sections above it
+/// are omitted from BOTH the full and the empty mask. `top_block_y` is the
+/// live WORLD_SURFACE column top — the same height the client receives in the
+/// heightmap — so an edit that raised the column extends the window exactly
+/// the way vanilla's per-section DataLayers do. The count is clamped into the
+/// dimension's light-section range.
+fn light_window_sections(dim: DimId, top_block_y: i32) -> usize {
+    (((top_block_y - dim.light_min_y()) / 16) + 1).clamp(1, dim.light_sections() as i32) as usize
+}
+
+/// The mask/empty split for one light kind over the materialized window:
+/// sections below `window` go full-mask when lit and empty-mask when all-zero,
+/// and sections at or above `window` are absent from both masks — vanilla's
+/// encoding for sections it never materialized.
+fn split_light_masks(sections: &[[u8; 2048]], window: usize, words: usize) -> (Vec<u64>, Vec<u64>) {
+    let mut mask = vec![0u64; words];
+    let mut empty = vec![0u64; words];
+    for (i, s) in sections.iter().enumerate().take(window) {
+        if s.iter().all(|b| *b == 0) {
+            empty[i / 64] |= 1 << (i % 64);
+        } else {
+            mask[i / 64] |= 1 << (i % 64);
+        }
+    }
+    (mask, empty)
+}
+
 /// `write_light_arrays` for one occlusion lane: `occlude_ceil` masks every light
 /// section whose whole 16-block band sits under it, so cave lava or torch glow
 /// in a masked section cannot leak through the light arrays either. Masked
@@ -20496,14 +20826,7 @@ fn write_light_arrays_lane(
     gen: &GenSources,
     occlude_ceil: Option<i32>,
 ) {
-    // Single-word fast path keeps the <=63-section dims (every vanilla world)
-    // allocation-free and byte-identical; `light_mask` saturates at bit 62, so
-    // exactly-64 and taller dims must take `light_mask_longs` for full bits.
-    let all = if dim.light_sections() < 64 {
-        vec![dim.light_mask() as u64]
-    } else {
-        dim.light_mask_longs()
-    };
+    let words = dim.light_sections().div_ceil(64);
     let has_sky = worldgen::has_skylight(dim);
     let __tsky = chunkprof::enabled().then(std::time::Instant::now);
     let mut sky = if has_sky {
@@ -20540,28 +20863,53 @@ fn write_light_arrays_lane(
         has_sky.then_some(&sky[..]),
         block.iter_mut().enumerate(),
     );
-    // A section that is all zero goes in the empty mask with no array: vanilla's own
-    // encoding, saving 2 KB per empty section before compression.
-    let split = |sections: &[[u8; 2048]]| {
-        let mut mask = vec![0u64; all.len()];
-        let mut empty = vec![0u64; all.len()];
-        for (i, s) in sections.iter().enumerate() {
-            if s.iter().all(|b| *b == 0) {
-                empty[i / 64] |= 1 << (i % 64);
-            } else {
-                mask[i / 64] |= 1 << (i % 64);
+    // Vanilla's fresh-generation light window is block-based: sections are
+    // materialized only through the one containing the chunk's top block, and
+    // never-materialized sections above it go in NEITHER mask — previously
+    // every section 0..light_sections went out, spending ~3.7x the bytes on
+    // all-zero sky sections the client derives itself. The top is the live
+    // WORLD_SURFACE height (edit overlay included), so a raised column widens
+    // the window exactly like vanilla's per-section DataLayers.
+    let top_block_y = compute_world_surface_chunk(dim, cx, cz)
+        .iter()
+        .map(|&h| i32::from(h))
+        .max()
+        .unwrap_or(dim.min_y());
+    let mut window = light_window_sections(dim, top_block_y);
+    // An edited chunk keeps every section that carries non-zero light or a
+    // modified block, even above the generated window: the live light engine
+    // and the edit overlay can legitimately produce light out there, and
+    // vanilla materializes those sections too. The section lists are scanned
+    // separately — chaining them would offset the block list's indices by the
+    // sky list's length and stretch the window to the top on any lit section.
+    let edits = {
+        let key = (dim, cx, cz);
+        timed_world_read(&key)
+            .get(&key)
+            .cloned()
+            .unwrap_or_default()
+    };
+    if !edits.is_empty() {
+        for sections in [&sky, &block] {
+            for (i, s) in sections.iter().enumerate().skip(window) {
+                if s.iter().any(|b| *b != 0) {
+                    window = window.max(i + 1);
+                }
             }
         }
-        for (m, a) in mask.iter_mut().zip(all.iter()) {
-            *m &= a;
+        let lmin = dim.light_min_y();
+        for &cell in edits.keys() {
+            let y = MIN_Y + (cell >> 8) as i32;
+            let sec = ((y - lmin) / 16).max(0) as usize;
+            window = window.max(sec + 1);
         }
-        for (e, a) in empty.iter_mut().zip(all.iter()) {
-            *e &= a;
-        }
-        (mask, empty)
-    };
-    let (sky_mask, sky_empty) = split(&sky);
-    let (block_mask, block_empty) = split(&block);
+    }
+    let window = window.min(sky.len().max(block.len()));
+    // A section that is all zero goes in the empty mask with no array: vanilla's own
+    // encoding, saving 2 KB per empty section before compression. Sections at or
+    // above the window are absent from both masks entirely.
+    let (sky_mask, sky_empty) = split_light_masks(&sky, window, words);
+    let (block_mask, block_empty) = split_light_masks(&block, window, words);
     for m in [&sky_mask, &block_mask, &sky_empty, &block_empty] {
         write_light_bitset(p, m);
     }

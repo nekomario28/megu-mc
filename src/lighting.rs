@@ -97,6 +97,16 @@ impl Face {
             Self::Up => (0, 1, 0),
         }
     }
+
+    /// The face pointing along a unit step `(dx, dy, dz)` — the six-direction
+    /// BFS callers' only inputs. Anything else resolves to `Up` rather than
+    /// panicking, matching the saturating style of the rest of the crate.
+    pub(crate) fn along(dx: i32, dy: i32, dz: i32) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|face| face.offset() == (dx, dy, dz))
+            .unwrap_or(Self::Up)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -216,13 +226,27 @@ impl LightBlock {
         }
     }
 
+    /// The block's opacity nibble, for callers composing [`Self::transmitted`]
+    /// outside the engine (the generation-time sky floor and block-light
+    /// spreads share this one predicate so sealed faces behave identically in
+    /// both paths).
+    pub(crate) const fn opacity(self) -> u8 {
+        self.opacity
+    }
+
     /// One propagation step, `level` being this block's contribution.
     /// `LightEngine.getOpacity` charges `max(1, getLightBlock)`, so even air
     /// costs one level, and `LightEngine.shapeOccludes` drops the step
     /// entirely when the two face shapes seal the shared face. Every layer
     /// (the lateral BFS and the sky column) goes through this, or the column
     /// seed and the settled field disagree.
-    fn transmitted(self, face: Face, target: Self, level: u8) -> u8 {
+    ///
+    /// This is the single sealing/transmission predicate the whole crate
+    /// shares: the incremental engine's BFS, the generation-time block-light
+    /// spread and the sky-floor scan all reduce a light step to this call, so
+    /// a slab/stair face pair seals identically no matter which path computed
+    /// the section arrays.
+    pub(crate) fn transmitted(self, face: Face, target: Self, level: u8) -> u8 {
         let remaining = level.saturating_sub(target.opacity.max(1));
         if remaining == 0 || self.occlusion.seals(face, target.occlusion) {
             0
