@@ -15506,3 +15506,619 @@ mod block_overlay {
         }
     }
 }
+
+// ---------- W9: vanilla 1.21.1 QC / piston resolver / TickPriority ----------
+//
+// The behavioural kernels are the bytecode-verified ports in redstone.rs
+// (`dsv`/`dsz`/`eyx` against server jar sha1
+// a8ae1f986e20cc91442b6b2b64d62bcd065618d7); this section is the
+// mechanisms-layer surface central wires device updates and tick ordering
+// through. Quasi-connectivity is a BUD predicate: evaluate it strictly on
+// the block-update (`neighborChanged`) path, never per tick.
+
+/// Which vanilla neighbor-signal rule a quasi-connectivity device follows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QuasiPoweredDevice {
+    /// `piston`/`sticky_piston` (`PistonBaseBlock.getNeighborSignal`, `dsv.a`):
+    /// pass 1 polls the six neighbours except the facing cell, pass 2 reads
+    /// the piston's own cell toward DOWN, pass 3 polls the five non-down
+    /// neighbours of the phantom cell above the piston.
+    Piston { facing: RsDir },
+    /// `dispenser`/`dropper` (`DispenserBlock.neighborChanged`, `diu`):
+    /// `hasNeighborSignal(pos) || hasNeighborSignal(pos.above())`.
+    DispenserLike,
+}
+
+/// `RsBlock` -> the quasi-connectivity device it implements, or `None` for
+/// blocks vanilla never QC-powers (torches, repeaters, lamps, ...).
+pub(crate) fn quasi_device_for_block(block: RsBlock) -> Option<QuasiPoweredDevice> {
+    match block {
+        RsBlock::Piston { facing, .. } => Some(QuasiPoweredDevice::Piston { facing }),
+        RsBlock::Dispenser { .. } | RsBlock::Dropper { .. } => {
+            Some(QuasiPoweredDevice::DispenserLike)
+        }
+        _ => None,
+    }
+}
+
+/// The quasi-connectivity predicate itself: true when the device at `pos`
+/// reads power under its vanilla rule. Callers invoke this on block updates
+/// (BUD) — the answer can change without any scheduled tick.
+pub(crate) fn is_quasi_powered(
+    world: &impl RedstoneWorld,
+    pos: RsPos,
+    device: QuasiPoweredDevice,
+) -> bool {
+    match device {
+        QuasiPoweredDevice::Piston { facing } => is_piston_powered(world, pos, facing),
+        QuasiPoweredDevice::DispenserLike => {
+            rs_neighbor_signal(world, pos, true) != 0
+                || rs_neighbor_signal(world, pos.above(), true) != 0
+        }
+    }
+}
+
+/// Live-dimension quasi-connectivity read: classify the registry state at
+/// `pos`, then answer [`is_quasi_powered`] through the canonical adapter.
+/// `None` when `pos` holds no QC device or no registry is loaded.
+pub(crate) fn quasi_powered_at(dim: DimId, pos: BlockPos, now: i64) -> Option<bool> {
+    let reg = breg()?;
+    let mut dimensions = live_redstone().lock().unwrap_or_else(|e| e.into_inner());
+    let mut empty = LiveRedstoneState::default();
+    let mut world = LiveRedstoneWorld {
+        dim,
+        reg,
+        state: dimensions.get_mut(&dim).unwrap_or(&mut empty),
+        now: now as u64,
+        reads: Default::default(),
+        writes: Default::default(),
+        dispensers: Vec::new(),
+    };
+    let mut torches = BTreeMap::new();
+    let adapter = RedstoneWorldAdapter::new(reg, &mut world, &mut torches);
+    let at = RsPos(pos.0, pos.1, pos.2);
+    let device = quasi_device_for_block(adapter.redstone_block(at))?;
+    Some(is_quasi_powered(&adapter, at, device))
+}
+
+/// `PistonStructureResolver.resolve` (`dsz`) outcome in world coordinates.
+/// `to_push` is the `toMove` list reversed — furthest-from-piston first, the
+/// order vanilla `moveBlocks` consumes so a pushed cell never overwrites the
+/// cell still ahead of it. `to_destroy` collects `DESTROY`-reaction cells
+/// (torches, flowers, dust, snow, ...) in resolver order; they break instead
+/// of moving.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PistonMovePlan {
+    pub to_push: Vec<BlockPos>,
+    pub to_destroy: Vec<BlockPos>,
+}
+
+/// Resolve the 12-block piston structure for `piston_pos` facing
+/// `piston_facing`. `extending` selects the extension walk (forward from the
+/// face) versus retraction (two cells out, sticky pull-back); `None` is
+/// vanilla `resolve() == false` — nothing moves, not even the head.
+pub(crate) fn resolve_piston_structure(
+    world: &impl RsPistonWorld,
+    piston_pos: RsPos,
+    piston_facing: RsDir,
+    extending: bool,
+) -> Option<PistonMovePlan> {
+    let plan = rs_piston_resolve(world, piston_pos, piston_facing, extending)?;
+    let to_block_pos = |p: &RsPos| (p.0, p.1, p.2);
+    Some(PistonMovePlan {
+        to_push: plan.to_move.iter().rev().map(to_block_pos).collect(),
+        to_destroy: plan.to_destroy.iter().map(to_block_pos).collect(),
+    })
+}
+
+/// Live-dimension piston resolve: reads the piston state at `pos` for its
+/// facing, then runs [`resolve_piston_structure`] through the canonical
+/// adapter (registry-state pushability, per-dimension build height). `None`
+/// when `pos` is not a piston or the structure cannot move.
+pub(crate) fn piston_move_plan_at(
+    dim: DimId,
+    pos: BlockPos,
+    extending: bool,
+    now: i64,
+) -> Option<PistonMovePlan> {
+    let reg = breg()?;
+    let mut dimensions = live_redstone().lock().unwrap_or_else(|e| e.into_inner());
+    let mut empty = LiveRedstoneState::default();
+    let mut world = LiveRedstoneWorld {
+        dim,
+        reg,
+        state: dimensions.get_mut(&dim).unwrap_or(&mut empty),
+        now: now as u64,
+        reads: Default::default(),
+        writes: Default::default(),
+        dispensers: Vec::new(),
+    };
+    let mut torches = BTreeMap::new();
+    let adapter = RedstoneWorldAdapter::new(reg, &mut world, &mut torches);
+    let at = RsPos(pos.0, pos.1, pos.2);
+    let RsBlock::Piston { facing, .. } = adapter.redstone_block(at) else {
+        return None;
+    };
+    resolve_piston_structure(&adapter, at, facing, extending)
+}
+
+/// `TickPriority` (`eyx`): the seven vanilla scheduled-tick priorities.
+/// `value()` is the bytecode `h` field; smaller values pop earlier —
+/// `ExtremelyHigh` (-3) before `Normal` (0) before `ExtremelyLow` (+3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(i8)]
+pub(crate) enum VanillaTickPriority {
+    /// Repeater/comparator facing another diode.
+    ExtremelyHigh = -3,
+    /// Diode turning off.
+    VeryHigh = -2,
+    /// Diode turning on.
+    High = -1,
+    Normal = 0,
+    Low = 1,
+    VeryLow = 2,
+    ExtremelyLow = 3,
+}
+
+impl VanillaTickPriority {
+    pub(crate) fn value(self) -> i8 {
+        self as i8
+    }
+
+    /// `TickPriority.byValue`: exact match only; vanilla callers always pass
+    /// a value this enum produced.
+    pub(crate) fn from_value(value: i8) -> Option<Self> {
+        Some(match value {
+            -3 => Self::ExtremelyHigh,
+            -2 => Self::VeryHigh,
+            -1 => Self::High,
+            0 => Self::Normal,
+            1 => Self::Low,
+            2 => Self::VeryLow,
+            3 => Self::ExtremelyLow,
+            _ => return None,
+        })
+    }
+}
+
+/// Deterministic `(due_tick, priority, sub_tick_order)` queue — the vanilla
+/// `ScheduledTick` ordering `LiveRedstoneTick`/`RsScheduledTick` already use:
+/// earliest due first, ties break on `TickPriority` value then insertion
+/// sequence.
+#[derive(Default)]
+pub(crate) struct VanillaTickQueue {
+    heap: std::collections::BinaryHeap<
+        std::cmp::Reverse<(u64, VanillaTickPriority, u64, BlockPos)>,
+    >,
+    sequence: u64,
+}
+
+impl VanillaTickQueue {
+    pub(crate) fn schedule(
+        &mut self,
+        due_tick: u64,
+        priority: VanillaTickPriority,
+        pos: BlockPos,
+    ) {
+        let sequence = self.sequence;
+        self.sequence += 1;
+        self.heap
+            .push(std::cmp::Reverse((due_tick, priority, sequence, pos)));
+    }
+
+    /// Pop the next tick in vanilla order, returning
+    /// `(due_tick, priority, sub_tick_order, pos)`.
+    pub(crate) fn pop_next(&mut self) -> Option<(u64, VanillaTickPriority, u64, BlockPos)> {
+        self.heap.pop().map(|std::cmp::Reverse(tick)| tick)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.heap.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.heap.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod w9_quasi_piston_tick_priority_tests {
+    use super::*;
+
+    /// Minimal `RsPistonWorld` over crafted `RsPushBlock` cells so resolver
+    /// tests pin geometry without a loaded registry.
+    struct PushWorld {
+        cells: Vec<(RsPos, RsPushBlock)>,
+    }
+
+    impl PushWorld {
+        fn new(cells: Vec<(RsPos, RsPushBlock)>) -> Self {
+            Self { cells }
+        }
+    }
+
+    impl RsPistonWorld for PushWorld {
+        fn piston_block(&self, pos: RsPos) -> RsPushBlock {
+            self.cells
+                .iter()
+                .find(|(p, _)| *p == pos)
+                .map(|(_, b)| *b)
+                .unwrap_or(RsPushBlock {
+                    air: true,
+                    ..Default::default()
+                })
+        }
+    }
+
+    /// Plain pushable solid (vanilla `PushReaction::Normal`, not a block
+    /// entity, not sticky).
+    fn push_solid() -> RsPushBlock {
+        RsPushBlock::default()
+    }
+
+    fn push_sticky(sticky: RsSticky) -> RsPushBlock {
+        RsPushBlock {
+            sticky,
+            ..Default::default()
+        }
+    }
+
+    fn push_destroy() -> RsPushBlock {
+        RsPushBlock {
+            reaction: RsPushReaction::Destroy,
+            ..Default::default()
+        }
+    }
+
+    fn push_immovable() -> RsPushBlock {
+        RsPushBlock {
+            immovable: true,
+            ..Default::default()
+        }
+    }
+
+    /// `destroySpeed == -1`: bedrock/barrier class — never movable.
+    fn push_unbreakable() -> RsPushBlock {
+        RsPushBlock {
+            unbreakable: true,
+            ..Default::default()
+        }
+    }
+
+    fn piston_at_origin_east() -> RsPos {
+        RsPos(0, 0, 0)
+    }
+
+    #[test]
+    fn quasi_connectivity_powers_piston_and_dispenser_via_above_ring() {
+        let mut grid = RedstoneSimGrid::default();
+        // Power sits on the QC ring: a neighbour of the phantom cell above
+        // the device, not a direct neighbour of the device itself.
+        grid.blocks
+            .insert(RsPos(1, 1, 0), RsBlock::RedstoneBlock);
+
+        grid.blocks.insert(
+            piston_at_origin_east(),
+            RsBlock::Piston {
+                sticky: false,
+                facing: RsDir::East,
+                extended: false,
+            },
+        );
+        assert!(is_quasi_powered(
+            &grid,
+            piston_at_origin_east(),
+            QuasiPoweredDevice::Piston {
+                facing: RsDir::East
+            }
+        ));
+
+        grid.blocks.insert(
+            piston_at_origin_east(),
+            RsBlock::Dispenser {
+                triggered: false,
+                facing: RsDir::North,
+            },
+        );
+        assert!(is_quasi_powered(
+            &grid,
+            piston_at_origin_east(),
+            QuasiPoweredDevice::DispenserLike
+        ));
+
+        grid.blocks.insert(
+            piston_at_origin_east(),
+            RsBlock::Dropper {
+                triggered: false,
+                facing: RsDir::North,
+            },
+        );
+        assert!(is_quasi_powered(
+            &grid,
+            piston_at_origin_east(),
+            QuasiPoweredDevice::DispenserLike
+        ));
+    }
+
+    #[test]
+    fn quasi_connectivity_ignores_sources_outside_direct_and_above_ring() {
+        let mut grid = RedstoneSimGrid::default();
+        // (1,2,0) is neither a direct neighbour of (0,0,0) nor a neighbour of
+        // the phantom cell (0,1,0) — vanilla QC must not see it.
+        grid.blocks
+            .insert(RsPos(1, 2, 0), RsBlock::RedstoneBlock);
+        grid.blocks.insert(
+            piston_at_origin_east(),
+            RsBlock::Piston {
+                sticky: false,
+                facing: RsDir::East,
+                extended: false,
+            },
+        );
+        assert!(!is_quasi_powered(
+            &grid,
+            piston_at_origin_east(),
+            QuasiPoweredDevice::Piston {
+                facing: RsDir::East
+            }
+        ));
+        assert!(!is_quasi_powered(
+            &grid,
+            piston_at_origin_east(),
+            QuasiPoweredDevice::DispenserLike
+        ));
+    }
+
+    #[test]
+    fn piston_quasi_connectivity_excludes_the_facing_cell() {
+        let mut grid = RedstoneSimGrid::default();
+        // The only power is the cell the east-facing piston pushes into.
+        grid.blocks
+            .insert(RsPos(1, 0, 0), RsBlock::RedstoneBlock);
+        grid.blocks.insert(
+            piston_at_origin_east(),
+            RsBlock::Piston {
+                sticky: false,
+                facing: RsDir::East,
+                extended: false,
+            },
+        );
+        assert!(!is_quasi_powered(
+            &grid,
+            piston_at_origin_east(),
+            QuasiPoweredDevice::Piston {
+                facing: RsDir::East
+            }
+        ));
+        // A west-facing piston reads the same cell as an ordinary neighbour.
+        grid.blocks.insert(
+            piston_at_origin_east(),
+            RsBlock::Piston {
+                sticky: false,
+                facing: RsDir::West,
+                extended: false,
+            },
+        );
+        assert!(is_quasi_powered(
+            &grid,
+            piston_at_origin_east(),
+            QuasiPoweredDevice::Piston {
+                facing: RsDir::West
+            }
+        ));
+        // Dispenser-likes have no facing exclusion.
+        grid.blocks.insert(
+            piston_at_origin_east(),
+            RsBlock::Dispenser {
+                triggered: false,
+                facing: RsDir::East,
+            },
+        );
+        assert!(is_quasi_powered(
+            &grid,
+            piston_at_origin_east(),
+            QuasiPoweredDevice::DispenserLike
+        ));
+    }
+
+    #[test]
+    fn quasi_device_for_block_classifies_vanilla_devices() {
+        assert_eq!(
+            quasi_device_for_block(RsBlock::Piston {
+                sticky: true,
+                facing: RsDir::Up,
+                extended: false,
+            }),
+            Some(QuasiPoweredDevice::Piston {
+                facing: RsDir::Up
+            })
+        );
+        assert_eq!(
+            quasi_device_for_block(RsBlock::Dispenser {
+                triggered: false,
+                facing: RsDir::North
+            }),
+            Some(QuasiPoweredDevice::DispenserLike)
+        );
+        assert_eq!(
+            quasi_device_for_block(RsBlock::Dropper {
+                triggered: false,
+                facing: RsDir::South
+            }),
+            Some(QuasiPoweredDevice::DispenserLike)
+        );
+        assert_eq!(quasi_device_for_block(RsBlock::Solid), None);
+        assert_eq!(quasi_device_for_block(RsBlock::RedstoneBlock), None);
+    }
+
+    #[test]
+    fn piston_resolver_accepts_12_block_column_and_rejects_13() {
+        for (count, expect_push) in [(12usize, true), (13usize, false)] {
+            let cells = (1..=count as i32)
+                .map(|x| (RsPos(x, 0, 0), push_solid()))
+                .collect();
+            let world = PushWorld::new(cells);
+            let plan =
+                resolve_piston_structure(&world, piston_at_origin_east(), RsDir::East, true);
+            assert_eq!(plan.is_some(), expect_push, "column of {count}");
+            if let Some(plan) = plan {
+                assert_eq!(plan.to_push.len(), 12);
+                // Furthest-first placement order: (12,0,0) leads.
+                assert_eq!(plan.to_push[0], (12, 0, 0));
+                assert_eq!(plan.to_push[11], (1, 0, 0));
+                assert!(plan.to_destroy.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn piston_move_plan_is_furthest_first() {
+        let world = PushWorld::new(vec![
+            (RsPos(1, 0, 0), push_solid()),
+            (RsPos(2, 0, 0), push_solid()),
+            (RsPos(3, 0, 0), push_solid()),
+        ]);
+        let plan = resolve_piston_structure(&world, piston_at_origin_east(), RsDir::East, true)
+            .expect("three solids resolve");
+        assert_eq!(plan.to_push, vec![(3, 0, 0), (2, 0, 0), (1, 0, 0)]);
+    }
+
+    #[test]
+    fn slime_drags_adjacent_stone_but_never_honey() {
+        // Piston east; slime dead ahead; a plain stone beside the slime (the
+        // sticky branch pull) and honey above it (the slime/honey clash).
+        let world = PushWorld::new(vec![
+            (RsPos(1, 0, 0), push_sticky(RsSticky::Slime)),
+            (RsPos(1, 0, 1), push_solid()),
+            (RsPos(1, 1, 0), push_sticky(RsSticky::Honey)),
+        ]);
+        let plan = resolve_piston_structure(&world, piston_at_origin_east(), RsDir::East, true)
+            .expect("slime push resolves");
+        assert!(plan.to_push.contains(&(1, 0, 0)), "slime itself moves");
+        assert!(
+            plan.to_push.contains(&(1, 0, 1)),
+            "slime drags the adjacent stone"
+        );
+        assert!(
+            !plan.to_push.contains(&(1, 1, 0)),
+            "slime never sticks to honey"
+        );
+        assert!(!plan.to_destroy.contains(&(1, 1, 0)));
+    }
+
+    #[test]
+    fn honey_drags_adjacent_stone_but_never_slime() {
+        // The clash is symmetric: honey's perpendicular scan must skip slime.
+        let world = PushWorld::new(vec![
+            (RsPos(1, 0, 0), push_sticky(RsSticky::Honey)),
+            (RsPos(1, 0, 1), push_solid()),
+            (RsPos(1, 1, 0), push_sticky(RsSticky::Slime)),
+        ]);
+        let plan = resolve_piston_structure(&world, piston_at_origin_east(), RsDir::East, true)
+            .expect("honey push resolves");
+        assert!(plan.to_push.contains(&(1, 0, 0)));
+        assert!(plan.to_push.contains(&(1, 0, 1)));
+        assert!(
+            !plan.to_push.contains(&(1, 1, 0)),
+            "honey never sticks to slime"
+        );
+    }
+
+    #[test]
+    fn immovable_and_unbreakable_blocks_abort_the_push() {
+        for blocker in [push_immovable(), push_unbreakable()] {
+            let world = PushWorld::new(vec![
+                (RsPos(1, 0, 0), blocker),
+                (RsPos(2, 0, 0), push_solid()),
+            ]);
+            assert!(
+                resolve_piston_structure(&world, piston_at_origin_east(), RsDir::East, true)
+                    .is_none(),
+                "obsidian/bedrock-class cell aborts the whole push"
+            );
+        }
+    }
+
+    #[test]
+    fn destroy_reaction_blocks_land_in_to_destroy() {
+        // Torch-class cell behind a movable stone: the stone pushes, the
+        // torch breaks.
+        let world = PushWorld::new(vec![
+            (RsPos(1, 0, 0), push_solid()),
+            (RsPos(2, 0, 0), push_destroy()),
+        ]);
+        let plan = resolve_piston_structure(&world, piston_at_origin_east(), RsDir::East, true)
+            .expect("destroy tail still resolves");
+        assert_eq!(plan.to_push, vec![(1, 0, 0)]);
+        assert_eq!(plan.to_destroy, vec![(2, 0, 0)]);
+
+        // A destroy block directly against the face resolves to a pure
+        // break: nothing moves.
+        let world = PushWorld::new(vec![(RsPos(1, 0, 0), push_destroy())]);
+        let plan = resolve_piston_structure(&world, piston_at_origin_east(), RsDir::East, true)
+            .expect("front destroy resolves");
+        assert!(plan.to_push.is_empty());
+        assert_eq!(plan.to_destroy, vec![(1, 0, 0)]);
+    }
+
+    #[test]
+    fn vanilla_tick_priority_orders_diodes_before_normal() {
+        let mut queue = VanillaTickQueue::default();
+        queue.schedule(10, VanillaTickPriority::Normal, (0, 0, 0));
+        queue.schedule(10, VanillaTickPriority::ExtremelyHigh, (1, 0, 0));
+        queue.schedule(10, VanillaTickPriority::VeryHigh, (2, 0, 0));
+        queue.schedule(10, VanillaTickPriority::High, (3, 0, 0));
+        let order: Vec<VanillaTickPriority> = (0..4)
+            .map(|_| queue.pop_next().expect("queued tick").1)
+            .collect();
+        assert_eq!(
+            order,
+            [
+                VanillaTickPriority::ExtremelyHigh,
+                VanillaTickPriority::VeryHigh,
+                VanillaTickPriority::High,
+                VanillaTickPriority::Normal,
+            ]
+        );
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn vanilla_tick_queue_breaks_ties_by_due_then_sequence() {
+        let mut queue = VanillaTickQueue::default();
+        // Same due+priority: insertion (sub_tick) order decides.
+        queue.schedule(5, VanillaTickPriority::Normal, (0, 0, 0));
+        queue.schedule(5, VanillaTickPriority::Normal, (1, 0, 0));
+        // Earlier due wins over higher priority.
+        queue.schedule(4, VanillaTickPriority::ExtremelyLow, (2, 0, 0));
+        // Later due loses to everything above.
+        queue.schedule(6, VanillaTickPriority::ExtremelyHigh, (3, 0, 0));
+
+        let popped: Vec<BlockPos> = (0..4)
+            .map(|_| queue.pop_next().expect("queued tick").3)
+            .collect();
+        assert_eq!(popped, vec![(2, 0, 0), (0, 0, 0), (1, 0, 0), (3, 0, 0)]);
+    }
+
+    #[test]
+    fn vanilla_tick_priority_values_match_eyx() {
+        assert_eq!(VanillaTickPriority::ExtremelyHigh.value(), -3);
+        assert_eq!(VanillaTickPriority::VeryHigh.value(), -2);
+        assert_eq!(VanillaTickPriority::High.value(), -1);
+        assert_eq!(VanillaTickPriority::Normal.value(), 0);
+        assert_eq!(VanillaTickPriority::Low.value(), 1);
+        assert_eq!(VanillaTickPriority::VeryLow.value(), 2);
+        assert_eq!(VanillaTickPriority::ExtremelyLow.value(), 3);
+        assert_eq!(
+            VanillaTickPriority::from_value(-3),
+            Some(VanillaTickPriority::ExtremelyHigh)
+        );
+        assert_eq!(
+            VanillaTickPriority::from_value(3),
+            Some(VanillaTickPriority::ExtremelyLow)
+        );
+        assert_eq!(VanillaTickPriority::from_value(4), None);
+        assert!(VanillaTickPriority::ExtremelyHigh < VanillaTickPriority::Normal);
+        assert!(VanillaTickPriority::Normal < VanillaTickPriority::ExtremelyLow);
+    }
+}
