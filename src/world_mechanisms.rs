@@ -4439,6 +4439,7 @@ enum RandomTickDispatch {
     Bamboo,
     Kelp,
     Vine,
+    Farmland,
     Other,
 }
 
@@ -6794,6 +6795,8 @@ fn eval_random_ticks(
                 RandomTickDispatch::Kelp
             } else if name == "minecraft:vine" {
                 RandomTickDispatch::Vine
+            } else if name == "minecraft:farmland" {
+                RandomTickDispatch::Farmland
             } else {
                 RandomTickDispatch::Other
             };
@@ -7382,6 +7385,301 @@ fn vine_random_tick(
     }
 }
 
+// ---------- FarmBlock (`div`): hydration, moisture, decay and canSurvive ----------
+//
+// Bytecode: `div.b(dtc,aqu,jd,ayw)` randomTick, `div.a(dcz,jd)` isNearWater,
+// `div.a(dtc,dcz,jd)` canSurvive, `div.a(bsr,dtc,dcw,jd)` turnToDirt,
+// `div.a(dcw,dtc,jd,bsr,float)` fallOn (trample port lives in `landing.rs`).
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FarmTickInput {
+    /// `FarmBlock.MOISTURE` (`dts.aQ`), 0..=7.
+    moisture: u8,
+    /// `isNearWater`: a `FluidTags.WATER` fluid state inside the 9x2x9 box
+    /// `pos+(-4,0,-4)..=pos+(4,1,4)` — sources, flowing water and every
+    /// waterlogged cell qualify.
+    near_water: bool,
+    /// `Level.isRainingAt(pos.above())`: rain, sky-visible, in a RAIN
+    /// precipitation biome.
+    rain_above: bool,
+    /// `shouldMaintainFarmland`: the cell above is in
+    /// `BlockTags.MAINTAINS_FARMLAND` (`awe.cy`).
+    crop_above: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FarmTickResult {
+    NoChange,
+    Moisture(u8),
+    /// `turnToDirt`: the farmland reverts to `minecraft:dirt`.
+    TurnToDirt,
+}
+
+/// `FarmBlock.randomTick`: water nearby or rain on the cell above hydrates to
+/// moisture 7; without either, moisture drains one step per tick and a dry,
+/// crop-free farmland decays to dirt.
+fn eval_farm_random_tick(input: FarmTickInput) -> FarmTickResult {
+    if input.near_water || input.rain_above {
+        return if input.moisture < 7 {
+            FarmTickResult::Moisture(7)
+        } else {
+            FarmTickResult::NoChange
+        };
+    }
+    if input.moisture > 0 {
+        return FarmTickResult::Moisture(input.moisture - 1);
+    }
+    if !input.crop_above {
+        return FarmTickResult::TurnToDirt;
+    }
+    FarmTickResult::NoChange
+}
+
+/// `FarmBlock.isNearWater` (`div.a(dcz,jd)`): scans the inclusive box
+/// `pos+(-4,0,-4)..=pos+(4,1,4)` for a water fluid state.
+fn farmland_near_water(reg: &crate::block_registry::BReg, dim: DimId, x: i32, y: i32, z: i32) -> bool {
+    (-4..=4).any(|dx| {
+        (0..=1).any(|dy| {
+            (-4..=4).any(|dz| {
+                matches!(
+                    reg.fluid_name(block_at_dim(dim, x + dx, y + dy, z + dz)),
+                    "minecraft:water" | "minecraft:flowing_water"
+                )
+            })
+        })
+    })
+}
+
+/// `Level.isRainingAt(pos)` (`dcw.r`/`aqu.r`): raining, the cell sees the sky
+/// at-or-above the motion-blocking surface, and the biome's precipitation is
+/// RAIN — snow biomes do not hydrate farmland.
+fn precipitation_rain_at(dim: DimId, x: i32, y: i32, z: i32) -> bool {
+    dim == DimId::Overworld
+        && RAINING.load(Ordering::Relaxed) != 0
+        && random_tick_sky_exposed(dim, x, y, z)
+        && !cold_biome_at(dim, x, y, z)
+}
+
+/// `FarmBlock.randomTick` driver: reads moisture, the water scan, the rain
+/// check and the crop tag, then applies the evaluated transition.
+fn farmland_random_tick(
+    reg: &crate::block_registry::BReg,
+    dim: DimId,
+    x: i32,
+    y: i32,
+    z: i32,
+    st: u32,
+) {
+    let moisture: u8 = reg
+        .get_prop(st, "moisture")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let above = block_at_dim(dim, x, y + 1, z);
+    match eval_farm_random_tick(FarmTickInput {
+        moisture,
+        near_water: farmland_near_water(reg, dim, x, y, z),
+        rain_above: precipitation_rain_at(dim, x, y + 1, z),
+        crop_above: reg.in_tag(above, "minecraft:maintains_farmland"),
+    }) {
+        FarmTickResult::NoChange => {}
+        FarmTickResult::Moisture(m) => {
+            set_and_note_world_block(
+                dim,
+                (x, y, z),
+                reg.with_prop(st, "moisture", &m.to_string()),
+            );
+        }
+        FarmTickResult::TurnToDirt => {
+            set_and_note_world_block(dim, (x, y, z), reg.state_of("minecraft:dirt", None));
+        }
+    }
+}
+
+/// `FarmBlock.canSurvive` (`div.a(dtc,dcz,jd)`): the cell above must not be a
+/// plain solid — fence gates (`dix`) and moving pistons (`dsu`) keep the soil
+/// viable. The registry's `is_solid_render` stands in for vanilla `isSolid()`
+/// (the occlusion-full-cube predicate `calculateSolid` approximates).
+fn eval_farm_can_survive(
+    above_is_solid: bool,
+    above_is_fence_gate: bool,
+    above_is_moving_piston: bool,
+) -> bool {
+    !above_is_solid || above_is_fence_gate || above_is_moving_piston
+}
+
+/// World-reading form of [`eval_farm_can_survive`] for `minecraft:farmland`.
+pub(crate) fn farm_block_can_survive(
+    reg: &crate::block_registry::BReg,
+    dim: DimId,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> bool {
+    let above = block_at_dim(dim, x, y + 1, z);
+    eval_farm_can_survive(
+        reg.is_solid_render(above),
+        reg.in_tag(above, "minecraft:fence_gates"),
+        matches!(
+            reg.name_of(above),
+            "minecraft:moving_piston" | "minecraft:piston_head"
+        ),
+    )
+}
+
+// ---------- `ServerLevel.tickPrecipitation` (`aqu.a(jd)`): freeze + cauldron ----------
+//
+// The "iceandsnow" profiler stage of `tickChunk`: per ticking chunk,
+// `random.nextInt(48) == 0` inside the `randomTickSpeed` loop samples one
+// column. `getHeightmapPos(MOTION_BLOCKING)` gives the first non-blocking
+// cell; the block *below* it is where freeze and `handlePrecipitation` land.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PrecipitationFreezeInput {
+    /// `!Biome.warmEnoughToRain(pos)`: modified temperature below 0.15.
+    cold_biome: bool,
+    /// `Level.getBrightness(LightLayer.BLOCK, pos) < 10` (`ddf.b`).
+    block_light: u8,
+    /// The cell's fluid is the water *source* type and its block is a
+    /// `LiquidBlock` — a `minecraft:water` block at `level=0`.
+    water_source_block: bool,
+    /// `shouldFreeze`'s neighbour scan (`checkNeighbors=true`): all four
+    /// horizontal neighbours are water, the deep-ocean exemption.
+    all_water_neighbors: bool,
+}
+
+/// `Biome.shouldFreeze` (`ddw.a(dcz,jd)` → `a(dcz,jd,true)`): source water
+/// exposed under a cold sky with block light under 10 freezes — unless water
+/// touches it on every side.
+fn eval_precipitation_freeze(input: PrecipitationFreezeInput) -> bool {
+    input.cold_biome
+        && input.block_light < 10
+        && input.water_source_block
+        && !input.all_water_neighbors
+}
+
+/// True when the cell holds a `minecraft:water` *source* — the block is the
+/// water block and its fluid is the source type, not `flowing_water`.
+fn precipitation_water_source(reg: &crate::block_registry::BReg, st: u32) -> bool {
+    reg.name_of(st) == "minecraft:water" && reg.fluid_name(st) == "minecraft:water"
+}
+
+/// `LevelReader.isWaterAt` on the four horizontal neighbours, for
+/// `shouldFreeze`'s `checkNeighbors` scan.
+fn precipitation_all_water_neighbors(
+    reg: &crate::block_registry::BReg,
+    dim: DimId,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> bool {
+    [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().all(|&(dx, dz)| {
+        matches!(
+            reg.fluid_name(block_at_dim(dim, x + dx, y, z + dz)),
+            "minecraft:water" | "minecraft:flowing_water"
+        )
+    })
+}
+
+/// `getHeightmapPos(Heightmap.Types.MOTION_BLOCKING, pos)`: `height_at_dim`
+/// already answers the first non-solid cell; climb through fluid the surface
+/// map does not count so the returned cell is the first cell precipitation
+/// can land on, matching vanilla's motion-blocking semantics.
+fn precipitation_surface_y(reg: &crate::block_registry::BReg, dim: DimId, x: i32, z: i32) -> i32 {
+    let top = dim.min_y() + dim.height();
+    let mut y = height_at_dim(dim, x, z);
+    while y < top && reg.is_liquid(block_at_dim(dim, x, y, z)) {
+        y += 1;
+    }
+    y
+}
+
+/// One `tickPrecipitation` column sample: freeze the surface water skin to
+/// ice, then — only while it actually rains — run `handlePrecipitation` on a
+/// cauldron in the surface cell. Snow-layer accumulation stays with
+/// `precipitation_snow_pass` in `main.rs`.
+pub(crate) fn precipitation_tick_at(dim: DimId, x: i32, z: i32) {
+    let Some(reg) = breg() else {
+        return;
+    };
+    let surface_y = precipitation_surface_y(reg, dim, x, z);
+    let below_y = surface_y - 1;
+    if !(dim.min_y()..dim.min_y() + dim.height()).contains(&below_y) {
+        return;
+    }
+    let st = block_at_dim(dim, x, below_y, z);
+    // The freeze inputs (biome noise + block-light read) only matter while
+    // the surface cell is a water source; every other column skips them.
+    if precipitation_water_source(reg, st)
+        && eval_precipitation_freeze(PrecipitationFreezeInput {
+            cold_biome: cold_biome_at(dim, x, below_y, z),
+            block_light: random_tick_block_light(reg, dim, x, below_y, z),
+            water_source_block: true,
+            all_water_neighbors: precipitation_all_water_neighbors(reg, dim, x, below_y, z),
+        })
+    {
+        set_and_note_world_block(dim, (x, below_y, z), reg.state_of("minecraft:ice", None));
+    }
+    // `ServerLevel.isRaining()` (`ad()`): only the overworld level rains, and
+    // the snow/precipitation half is gated on it entirely.
+    if dim != DimId::Overworld || RAINING.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let Some(state) = cauldron_state_of(reg, st) else {
+        return;
+    };
+    // `Biome.getPrecipitationAt(below)`: cold biomes snow, the rest rain.
+    let precip = if cold_biome_at(dim, x, below_y, z) {
+        CauldronPrecip::Snow
+    } else {
+        CauldronPrecip::Rain
+    };
+    let roll = f64::from(world_rng::next_below(1 << 24)) / f64::from(1 << 24);
+    let filled = cauldron_weather_fill(state, precip, roll);
+    if filled == state {
+        return;
+    }
+    if let Some(next) = filled.to_state(reg) {
+        set_and_note_world_block(dim, (x, below_y, z), next);
+    }
+}
+
+// ---------- `ServerChunkCache`/`DistanceManager`: 128-block random-tick range ----------
+
+/// Vanilla `ChunkMap.isPositionTicking` / `DistanceManager.
+/// anyPlayerCloseEnoughForSpawning`: a chunk random-ticks only while a
+/// non-spectator player of the same dimension stands within 128 blocks
+/// horizontally (`euclideanDistanceSquared < 16384.0`) of the chunk centre
+/// `(cx*16+8, cz*16+8)`. `players` carries `(x, z, is_spectator)` triples.
+pub(crate) fn chunk_in_random_tick_range(cx: i32, cz: i32, players: &[(f64, f64, bool)]) -> bool {
+    let center_x = f64::from(cx * 16 + 8);
+    let center_z = f64::from(cz * 16 + 8);
+    players.iter().any(|&(x, z, spectator)| {
+        if spectator {
+            return false;
+        }
+        let dx = center_x - x;
+        let dz = center_z - z;
+        dx * dx + dz * dz < 16384.0
+    })
+}
+
+/// Live-player form of [`chunk_in_random_tick_range`]: non-spectator clients
+/// in `dim`, read once per scheduler pass.
+fn chunk_random_tick_players(dim: DimId) -> Vec<(f64, f64, bool)> {
+    clients()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(|client| {
+            if *client.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim {
+                return None;
+            }
+            let (x, _, z, ..) = *client.pos.lock().unwrap_or_else(|e| e.into_inner());
+            Some((x, z, client.is_spectator()))
+        })
+        .collect()
+}
+
 /// The P2 random-tick arm: cactus, bamboo, kelp and vines dispatch here,
 /// matching the name-based arms `on_random_tick_dim` already runs. Returns
 /// `true` when the block name was claimed by one of the handlers.
@@ -7411,6 +7709,7 @@ fn p2_plant_random_tick(
             cauldron_random_tick(reg, dim, x, y, z, st)
         }
         "minecraft:pointed_dripstone" => dripstone_random_tick(reg, dim, x, y, z, st),
+        "minecraft:farmland" => farmland_random_tick(reg, dim, x, y, z, st),
         "minecraft:composter" => composter_random_tick(reg, dim, x, y, z, st),
         "minecraft:wet_sponge" => wet_sponge_random_tick(reg, dim, x, y, z, st),
         "minecraft:turtle_egg" | "minecraft:sniffer_egg" => {
@@ -14473,11 +14772,37 @@ fn quiescent_chunk_tick() {
     } else {
         DimId::all_registered()
     };
+    // `ServerChunkCache`/`DistanceManager`: a chunk only random-ticks while a
+    // non-spectator player of the same dimension stands within 128 blocks
+    // horizontally of the chunk centre (`anyPlayerCloseEnoughForSpawning`,
+    // `euclideanDistanceSquared < 16384.0`). Forceloaded chunks tick
+    // regardless, matching vanilla's forceload ticket.
+    let forced: HashSet<(i32, i32)> = if ticked.is_empty() {
+        HashSet::new()
+    } else {
+        forceloaded()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .copied()
+            .collect()
+    };
+    let any_unforced = ticked.iter().any(|c| !forced.contains(c));
     let mut wanted = std::collections::HashSet::with_capacity(ticked.len() * dims.len());
     let mut wanted_keys = Vec::with_capacity(ticked.len() * dims.len());
     for dim in &dims {
         let dim_index = DimIndex(dim.raw());
+        let players = if any_unforced {
+            chunk_random_tick_players(*dim)
+        } else {
+            Vec::new()
+        };
         for &(cx, cz) in &ticked {
+            if !forced.contains(&(cx, cz))
+                && !chunk_in_random_tick_range(cx, cz, &players)
+            {
+                continue;
+            }
             let key = ChunkKey { dim: dim_index, cx, cz };
             wanted.insert(key);
             wanted_keys.push(key);
@@ -14522,4 +14847,34 @@ fn quiescent_chunk_tick() {
     *quiescent_random_snapshot_store()
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = snapshot;
+    // The scheduler guard must drop before any world write: `set_block_dim`
+    // re-enters `quiescent_scheduler` through the mutation ingress.
+    drop(scheduler);
+
+    // `ServerLevel.tickChunk`'s "iceandsnow" profiler stage: per ticking
+    // chunk, `random.nextInt(48) == 0` inside the `randomTickSpeed` loop
+    // samples one column — about one sample in sixteen per chunk per tick.
+    // Vanilla draws the column at random; the staggered scan below covers
+    // every column in turn without touching the world's random stream (the
+    // stream's draw order is pinned by the save digest). Snow-layer
+    // accumulation stays with `precipitation_snow_pass`; this pass owns the
+    // freeze and cauldron halves of `tickPrecipitation`.
+    for &(dim, cx, cz) in quiescent_random_tick_chunks().iter() {
+        // Only the overworld level precipitates; `precipitation_snow_pass`
+        // makes the same dimension cut.
+        if dim != DimId::Overworld {
+            continue;
+        }
+        // One sample per chunk per sixteen scheduler ticks, staggered by
+        // chunk coordinates so neighbouring chunks do not fire together.
+        let slot = (current_tick as i64 + i64::from(cx) * 31 + i64::from(cz) * 17)
+            .rem_euclid(16);
+        if slot != 0 {
+            continue;
+        }
+        let step = current_tick / 16;
+        let x = cx * 16 + (step % 16) as i32;
+        let z = cz * 16 + ((step / 16) % 16) as i32;
+        precipitation_tick_at(dim, x, z);
+    }
 }

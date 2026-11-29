@@ -11498,3 +11498,394 @@ fn tick_parallel_mob_tick_matches_serial_observably() {
         "no worker plan was consumed — commits never trusted a plan"
     );
 }
+
+// ---------- W4-SERVER-FARMLAND-RANDOMTICK-CAULDRON ----------
+//
+// Vanilla owners: `FarmBlock` (`div`) randomTick/fallOn/canSurvive,
+// `ServerChunkCache`/`DistanceManager` 128-block random-tick range,
+// `ServerLevel.tickPrecipitation` (`aqu.a(jd)`) freeze + `handlePrecipitation`.
+
+fn w4_moisture(reg: &crate::block_registry::BReg, st: u32) -> Option<u8> {
+    reg.get_prop(st, "moisture").and_then(|v| v.parse().ok())
+}
+
+fn w4_farmland(reg: &crate::block_registry::BReg, moisture: u8) -> u32 {
+    reg.with_prop(
+        reg.state_of("minecraft:farmland", None),
+        "moisture",
+        &moisture.to_string(),
+    )
+}
+
+#[test]
+fn farm_random_tick_hydrates_to_seven_inside_the_nine_by_two_by_nine_water_box() {
+    let _guard = world_guard();
+    let _snapshot = WorldSnapshot::take();
+    crate::test_support::require_vanilla_data();
+    let old_rain = RAINING.swap(0, Ordering::Relaxed);
+    let reg = crate::block_registry::breg().unwrap();
+    let air = reg.state_of("minecraft:air", None);
+    let water = reg.state_of("minecraft:water", None);
+    let (x, y, z) = (320, 96, 320);
+
+    // `isNearWater` box edge: dx=+4, dy=0 hydrates moisture 3 -> 7.
+    set_block_dim(DimId::Overworld, x, y, z, w4_farmland(reg, 3));
+    set_block_dim(DimId::Overworld, x + 4, y, z, water);
+    on_random_tick_dim(reg, DimId::Overworld, x, y, z);
+    assert_eq!(
+        w4_moisture(reg, block_at_dim(DimId::Overworld, x, y, z)),
+        Some(7),
+        "water on the +x edge of the box must hydrate to 7"
+    );
+
+    // Water two blocks above the farmland (dy=+2) is outside the box.
+    set_block_dim(DimId::Overworld, x + 4, y, z, air);
+    set_block_dim(DimId::Overworld, x, y + 2, z, water);
+    on_random_tick_dim(reg, DimId::Overworld, x, y, z);
+    assert_eq!(
+        w4_moisture(reg, block_at_dim(DimId::Overworld, x, y, z)),
+        Some(6),
+        "water at dy=+2 is outside the 9x2x9 box; moisture must dry instead"
+    );
+
+    // The top layer of the box (dy=+1, dx=-4) hydrates again.
+    set_block_dim(DimId::Overworld, x, y + 2, z, air);
+    set_block_dim(DimId::Overworld, x - 4, y + 1, z, water);
+    on_random_tick_dim(reg, DimId::Overworld, x, y, z);
+    assert_eq!(
+        w4_moisture(reg, block_at_dim(DimId::Overworld, x, y, z)),
+        Some(7),
+        "water at dy=+1 inside the box must hydrate"
+    );
+
+    // Five blocks away horizontally is outside the box.
+    set_block_dim(DimId::Overworld, x - 4, y + 1, z, air);
+    set_block_dim(DimId::Overworld, x + 5, y, z, water);
+    on_random_tick_dim(reg, DimId::Overworld, x, y, z);
+    assert_eq!(
+        w4_moisture(reg, block_at_dim(DimId::Overworld, x, y, z)),
+        Some(6),
+        "water at dx=5 is outside the box; moisture must dry"
+    );
+    set_block_dim(DimId::Overworld, x + 5, y, z, air);
+    RAINING.store(old_rain, Ordering::Relaxed);
+}
+
+#[test]
+fn farm_random_tick_dries_to_dirt_and_spares_crop_cover() {
+    let _guard = world_guard();
+    let _snapshot = WorldSnapshot::take();
+    crate::test_support::require_vanilla_data();
+    let old_rain = RAINING.swap(0, Ordering::Relaxed);
+    let reg = crate::block_registry::breg().unwrap();
+    let air = reg.state_of("minecraft:air", None);
+    let wheat = reg.state_of("minecraft:wheat", None);
+    let (x, y, z) = (336, 96, 336);
+
+    // No water, no rain, no crop: moisture 7 drains one step per tick and a
+    // dry farmland turns to dirt on the tick after it reaches 0.
+    set_block_dim(DimId::Overworld, x, y, z, w4_farmland(reg, 7));
+    for expected in (0u8..=6).rev() {
+        on_random_tick_dim(reg, DimId::Overworld, x, y, z);
+        assert_eq!(
+            w4_moisture(reg, block_at_dim(DimId::Overworld, x, y, z)),
+            Some(expected),
+            "moisture must dry one step per random tick"
+        );
+    }
+    on_random_tick_dim(reg, DimId::Overworld, x, y, z);
+    assert_eq!(
+        reg.name_of(block_at_dim(DimId::Overworld, x, y, z)),
+        "minecraft:dirt",
+        "dry, crop-free farmland must turn to dirt"
+    );
+
+    // A crop in `minecraft:maintains_farmland` above pins moisture at 0.
+    set_block_dim(DimId::Overworld, x, y, z, w4_farmland(reg, 0));
+    set_block_dim(DimId::Overworld, x, y + 1, z, wheat);
+    for _ in 0..3 {
+        on_random_tick_dim(reg, DimId::Overworld, x, y, z);
+        assert_eq!(
+            reg.name_of(block_at_dim(DimId::Overworld, x, y, z)),
+            "minecraft:farmland",
+            "farmland under a crop must never decay"
+        );
+        assert_eq!(w4_moisture(reg, block_at_dim(DimId::Overworld, x, y, z)), Some(0));
+    }
+    set_block_dim(DimId::Overworld, x, y + 1, z, air);
+
+    // moisture=0 with no crop and no water decays on the first tick.
+    on_random_tick_dim(reg, DimId::Overworld, x, y, z);
+    assert_eq!(
+        reg.name_of(block_at_dim(DimId::Overworld, x, y, z)),
+        "minecraft:dirt"
+    );
+    RAINING.store(old_rain, Ordering::Relaxed);
+}
+
+#[test]
+fn farm_fall_on_thresholds_match_the_vanilla_farmblock_bytecode() {
+    // `div.a(dcw,dtc,jd,bsr,float)`: `random.nextFloat() < fallDistance - 0.5`,
+    // the entity must be living, a player always qualifies while other mobs
+    // need `mobGriefing`, and `width^2 * height > 0.512`.
+    use crate::landing::eligible;
+    // distance 1.0, random 0.5: 0.5 < 0.5 is false — the boundary is strict.
+    assert!(!eligible(1.0, 0.5, true, true, true, 0.6, 1.8));
+    assert!(eligible(1.0, 0.49, true, true, true, 0.6, 1.8));
+    // A non-player mob needs mobGriefing; a player never does.
+    assert!(!eligible(5.0, 0.0, true, false, false, 0.6, 1.8));
+    assert!(eligible(5.0, 0.0, true, false, true, 0.6, 1.8));
+    assert!(eligible(5.0, 0.0, true, true, false, 0.6, 1.8));
+    // Hitbox gate: 0.6^2 * 0.5 = 0.18 <= 0.512 fails; 0.6^2 * 1.8 = 0.648 passes.
+    assert!(!eligible(5.0, 0.0, true, true, true, 0.6, 0.5));
+    assert!(eligible(5.0, 0.0, true, true, true, 0.6, 1.8));
+    // Non-living entities never trample.
+    assert!(!eligible(5.0, 0.0, false, true, true, 0.6, 1.8));
+}
+
+#[test]
+fn farm_can_survive_rejects_solid_cover_but_keeps_gates_and_pistons() {
+    let _guard = world_guard();
+    let _snapshot = WorldSnapshot::take();
+    crate::test_support::require_vanilla_data();
+    let reg = crate::block_registry::breg().unwrap();
+    let (x, y, z) = (352, 96, 352);
+    set_block_dim(DimId::Overworld, x, y, z, w4_farmland(reg, 7));
+    let above = |st: u32| {
+        set_block_dim(DimId::Overworld, x, y + 1, z, st);
+        farm_block_can_survive(reg, DimId::Overworld, x, y, z)
+    };
+    // Air and plants do not count as solid cover.
+    assert!(above(reg.state_of("minecraft:air", None)));
+    assert!(above(reg.state_of("minecraft:wheat", None)));
+    // A fence gate and a piston head keep the soil viable (`dix`/`dsu`).
+    assert!(above(reg.state_of("minecraft:oak_fence_gate", None)));
+    assert!(above(reg.state_of("minecraft:piston_head", None)));
+    // A plain solid block on top turns the farmland to dirt in vanilla.
+    assert!(!above(reg.state_of("minecraft:stone", None)));
+}
+
+#[test]
+fn chunk_in_random_tick_range_uses_the_vanilla_128_block_radius() {
+    // Chunk (0,0) centre is (8,8); `euclideanDistanceSquared < 16384.0`.
+    assert!(chunk_in_random_tick_range(0, 0, &[(8.0, 8.0, false)]));
+    // 127.9 blocks out is inside; 128.0 exactly and 128.1 are outside.
+    assert!(chunk_in_random_tick_range(0, 0, &[(8.0 + 127.9, 8.0, false)]));
+    assert!(!chunk_in_random_tick_range(0, 0, &[(8.0 + 128.0, 8.0, false)]));
+    assert!(!chunk_in_random_tick_range(0, 0, &[(8.0 + 128.1, 8.0, false)]));
+    // Spectators never count, even standing on the centre.
+    assert!(!chunk_in_random_tick_range(0, 0, &[(8.0, 8.0, true)]));
+    // No players at all means no player-anchored ticking (forceload is the
+    // caller's bypass, not this predicate's).
+    assert!(!chunk_in_random_tick_range(0, 0, &[]));
+    // One qualifying player is enough; the rest may be far or spectating.
+    assert!(chunk_in_random_tick_range(
+        0,
+        0,
+        &[(9000.0, 9000.0, false), (8.0, 8.0, false), (8.0, 8.0, true)]
+    ));
+}
+
+#[test]
+fn quiescent_chunk_tick_gates_random_ticks_by_player_distance_and_forceload() {
+    let _guard = world_guard();
+    let _snapshot = WorldSnapshot::take();
+    crate::test_support::require_vanilla_data();
+    let old_rain = RAINING.swap(0, Ordering::Relaxed);
+    // Hot chunks (0,0) and (12,0); (10,0) is forceloaded only.
+    set_test_region(HashSet::from([(0, 0), (12, 0)]), HashSet::new());
+    forceloaded()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((10, 0));
+
+    // No players: only the forceloaded chunk publishes, in every dimension.
+    quiescent_chunk_tick();
+    let chunks = quiescent_random_tick_chunks();
+    assert!(chunks.contains(&(DimId::Overworld, 10, 0)));
+    assert!(!chunks.contains(&(DimId::Overworld, 0, 0)));
+    assert!(!chunks.contains(&(DimId::Overworld, 12, 0)));
+
+    // A survival player at the (0,0) centre pulls that chunk in for the
+    // Overworld; (12,0) stays out of range and other dimensions stay empty.
+    let (client, _receiver) = client_pair();
+    *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (8.5, 64.0, 8.5, 0.0, 0.0, true);
+    *client.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Overworld;
+    *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+    let client = Arc::new(client);
+    clients().lock().unwrap_or_else(|e| e.into_inner()).push(client.clone());
+    quiescent_chunk_tick();
+    let chunks = quiescent_random_tick_chunks();
+    assert!(chunks.contains(&(DimId::Overworld, 0, 0)));
+    assert!(chunks.contains(&(DimId::Overworld, 10, 0)));
+    assert!(!chunks.contains(&(DimId::Overworld, 12, 0)));
+    assert!(!chunks.contains(&(DimId::Nether, 0, 0)));
+
+    // The same position as a spectator anchors nothing.
+    *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = 3;
+    quiescent_chunk_tick();
+    let chunks = quiescent_random_tick_chunks();
+    assert!(!chunks.contains(&(DimId::Overworld, 0, 0)));
+    assert!(chunks.contains(&(DimId::Overworld, 10, 0)));
+    RAINING.store(old_rain, Ordering::Relaxed);
+}
+
+#[test]
+fn precipitation_freeze_eval_requires_cold_light_and_an_open_water_edge() {
+    // `Biome.shouldFreeze` (`ddw.a(dcz,jd)`): cold biome, block light < 10,
+    // a water source block, and not all four horizontal neighbours water.
+    let base = PrecipitationFreezeInput {
+        cold_biome: true,
+        block_light: 9,
+        water_source_block: true,
+        all_water_neighbors: false,
+    };
+    assert!(eval_precipitation_freeze(base));
+    // Block light boundary: 9 freezes, 10 does not.
+    assert!(eval_precipitation_freeze(PrecipitationFreezeInput { block_light: 9, ..base }));
+    assert!(!eval_precipitation_freeze(PrecipitationFreezeInput { block_light: 10, ..base }));
+    assert!(!eval_precipitation_freeze(PrecipitationFreezeInput { block_light: 15, ..base }));
+    // Warm biome, non-source water and the deep-ocean exemption all refuse.
+    assert!(!eval_precipitation_freeze(PrecipitationFreezeInput { cold_biome: false, ..base }));
+    assert!(!eval_precipitation_freeze(PrecipitationFreezeInput {
+        water_source_block: false,
+        ..base
+    }));
+    assert!(!eval_precipitation_freeze(PrecipitationFreezeInput {
+        all_water_neighbors: true,
+        ..base
+    }));
+}
+
+#[test]
+fn precipitation_water_source_and_neighbor_scan_read_the_live_world() {
+    let _guard = world_guard();
+    let _snapshot = WorldSnapshot::take();
+    crate::test_support::require_vanilla_data();
+    let reg = crate::block_registry::breg().unwrap();
+    let air = reg.state_of("minecraft:air", None);
+    let water = reg.state_of("minecraft:water", None);
+    let stone = reg.state_of("minecraft:stone", None);
+    let (x, y, z) = (368, 96, 368);
+
+    // A source water block qualifies; air and stone do not.
+    set_block_dim(DimId::Overworld, x, y, z, water);
+    let st = block_at_dim(DimId::Overworld, x, y, z);
+    assert!(precipitation_water_source(reg, st));
+    set_block_dim(DimId::Overworld, x, y, z, air);
+    assert!(!precipitation_water_source(reg, block_at_dim(DimId::Overworld, x, y, z)));
+    set_block_dim(DimId::Overworld, x, y, z, stone);
+    assert!(!precipitation_water_source(reg, block_at_dim(DimId::Overworld, x, y, z)));
+
+    // Three water sides + one stone side is not the deep-ocean exemption.
+    set_block_dim(DimId::Overworld, x, y, z, water);
+    for (dx, dz) in [(1, 0), (-1, 0), (0, 1)] {
+        set_block_dim(DimId::Overworld, x + dx, y, z + dz, water);
+    }
+    set_block_dim(DimId::Overworld, x, y, z - 1, stone);
+    assert!(!precipitation_all_water_neighbors(reg, DimId::Overworld, x, y, z));
+    // All four water sides is.
+    set_block_dim(DimId::Overworld, x, y, z - 1, water);
+    assert!(precipitation_all_water_neighbors(reg, DimId::Overworld, x, y, z));
+}
+
+#[test]
+fn precipitation_tick_at_fills_an_exposed_cauldron_in_rain_up_to_level_three() {
+    let _guard = world_guard();
+    let _snapshot = WorldSnapshot::take();
+    crate::test_support::require_vanilla_data();
+    let old_rain = RAINING.swap(100, Ordering::Relaxed);
+    let reg = crate::block_registry::breg().unwrap();
+    let cauldron = reg.state_of("minecraft:cauldron", None);
+    // The surface cell below the motion-blocking heightmap is where
+    // `handlePrecipitation` lands. `height_at_dim` is the procedural terrain
+    // skin — placed blocks do not move it — so find a dry column and put the
+    // cauldron on its surface block.
+    let mut spot = None;
+    'search: for dx in 0..8 {
+        for dz in 0..8 {
+            let (sx, sz) = (384 + dx * 16, 384 + dz * 16);
+            let sy = precipitation_surface_y(reg, DimId::Overworld, sx, sz);
+            let below = sy - 1;
+            let st = block_at_dim(DimId::Overworld, sx, below, sz);
+            if !precipitation_water_source(reg, st) && cauldron_state_of(reg, st).is_none() {
+                spot = Some((sx, below, sz));
+                break 'search;
+            }
+        }
+    }
+    let (x, y, z) = spot.expect("a dry surface column for the cauldron");
+    set_block_dim(DimId::Overworld, x, y, z, cauldron);
+    // `CauldronBlock.handlePrecipitation`: 1/20 per sample while raining;
+    // loop until the fill chain reaches level 3 (cap is orders past the mean).
+    let mut reached = CauldronState::Empty;
+    for _ in 0..4000 {
+        precipitation_tick_at(DimId::Overworld, x, z);
+        let st = block_at_dim(DimId::Overworld, x, y, z);
+        reached = cauldron_state_of(reg, st).unwrap();
+        if reached == CauldronState::Water(3) {
+            break;
+        }
+    }
+    assert_eq!(
+        reached,
+        CauldronState::Water(3),
+        "rain must fill an empty cauldron to water level 3"
+    );
+    // At level 3 the cauldron stays put however often it rains.
+    for _ in 0..200 {
+        precipitation_tick_at(DimId::Overworld, x, z);
+    }
+    assert_eq!(
+        cauldron_state_of(reg, block_at_dim(DimId::Overworld, x, y, z)),
+        Some(CauldronState::Water(3))
+    );
+    // No rain, no fill: a fresh empty cauldron under the same sky is untouched.
+    RAINING.store(0, Ordering::Relaxed);
+    let mut spot2 = None;
+    'search2: for dx in 0..8 {
+        for dz in 0..8 {
+            let (sx, sz) = (416 + dx * 16, 416 + dz * 16);
+            let sy = precipitation_surface_y(reg, DimId::Overworld, sx, sz);
+            let below = sy - 1;
+            let st = block_at_dim(DimId::Overworld, sx, below, sz);
+            if !precipitation_water_source(reg, st) && cauldron_state_of(reg, st).is_none() {
+                spot2 = Some((sx, below, sz));
+                break 'search2;
+            }
+        }
+    }
+    let (x2, y2, z2) = spot2.expect("a dry surface column for the dry cauldron");
+    set_block_dim(DimId::Overworld, x2, y2, z2, cauldron);
+    for _ in 0..200 {
+        precipitation_tick_at(DimId::Overworld, x2, z2);
+    }
+    assert_eq!(
+        cauldron_state_of(reg, block_at_dim(DimId::Overworld, x2, y2, z2)),
+        Some(CauldronState::Empty)
+    );
+    RAINING.store(old_rain, Ordering::Relaxed);
+}
+
+#[test]
+fn cauldron_weather_fill_matches_handle_precipitation_chances_and_levels() {
+    use CauldronPrecip::*;
+    use CauldronState::*;
+    // `shouldFill`: roll < 0.05 rain / < 0.10 snow; at the cap nothing grows.
+    assert_eq!(cauldron_weather_fill(Empty, Rain, 0.049), Water(1));
+    assert_eq!(cauldron_weather_fill(Empty, Rain, 0.05), Empty);
+    assert_eq!(cauldron_weather_fill(Empty, Snow, 0.099), PowderSnow(1));
+    assert_eq!(cauldron_weather_fill(Empty, Snow, 0.10), Empty);
+    // Layered cauldrons only accept their own precipitation.
+    assert_eq!(cauldron_weather_fill(Water(1), Rain, 0.0), Water(2));
+    assert_eq!(cauldron_weather_fill(Water(2), Rain, 0.0), Water(3));
+    assert_eq!(cauldron_weather_fill(Water(3), Rain, 0.0), Water(3));
+    assert_eq!(cauldron_weather_fill(Water(1), Snow, 0.0), Water(1));
+    assert_eq!(cauldron_weather_fill(PowderSnow(1), Snow, 0.0), PowderSnow(2));
+    assert_eq!(cauldron_weather_fill(PowderSnow(2), Snow, 0.0), PowderSnow(3));
+    assert_eq!(cauldron_weather_fill(PowderSnow(3), Snow, 0.0), PowderSnow(3));
+    assert_eq!(cauldron_weather_fill(PowderSnow(1), Rain, 0.0), PowderSnow(1));
+    // Lava never fills from the sky.
+    assert_eq!(cauldron_weather_fill(Lava, Rain, 0.0), Lava);
+    assert_eq!(cauldron_weather_fill(Lava, Snow, 0.0), Lava);
+}
