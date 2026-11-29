@@ -26,7 +26,7 @@
 //! zero state and [`SharedListenerFdnBus::step_input`] returns zeros without
 //! touching the delay lines, so an idle listener costs exactly zero.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::f32::consts::PI;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -240,9 +240,10 @@ impl SpatialAudioPreset {
         matches!(self, Self::Ultra)
     }
 
-    /// `true` on Ultra: high-frequency air attenuation with distance.
+    /// `true` on every enabled preset: ISO-style distance air absorption.
+    /// Only `Off` stays bit-exact vanilla.
     pub const fn air_absorption_enabled(self) -> bool {
-        matches!(self, Self::Ultra)
+        self.enabled()
     }
 
     /// `false` only for [`SpatialAudioPreset::Off`].
@@ -542,6 +543,316 @@ impl AcousticMaterial {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Next-generation physical acoustics (opt-in; `Off` never reaches this code)
+// ---------------------------------------------------------------------------
+
+/// Distance below which the long-range propagation delay stays at the
+/// engine's ordinary geometric delay (blocks == metres).
+pub const SPEED_OF_SOUND_FREE_RANGE_M: f32 = 24.0;
+/// Hard cap on the extra distant-source arrival delay so pathological
+/// coordinates can never stall a voice slot.
+pub const SPEED_OF_SOUND_DELAY_CAP_S: f32 = 2.5;
+
+/// Extra arrival delay in seconds for a distant source: sound beyond
+/// [`SPEED_OF_SOUND_FREE_RANGE_M`] keeps travelling at
+/// [`SPEED_OF_SOUND_M_S`] and the result is capped at
+/// [`SPEED_OF_SOUND_DELAY_CAP_S`]. Non-finite or nearer distances are zero.
+pub fn speed_of_sound_delay_seconds(distance_m: f32) -> f32 {
+    if !distance_m.is_finite() || distance_m <= SPEED_OF_SOUND_FREE_RANGE_M {
+        return 0.0;
+    }
+    ((distance_m - SPEED_OF_SOUND_FREE_RANGE_M) / SPEED_OF_SOUND_M_S)
+        .min(SPEED_OF_SOUND_DELAY_CAP_S)
+}
+
+/// [`speed_of_sound_delay_seconds`] expressed in PCM samples. Fractional
+/// samples are preserved — the engine's delay FIFO is sample-granular, so
+/// callers round only when they need an integer tap delay.
+pub fn speed_of_sound_delay_samples(distance_m: f32, sample_rate: u32) -> f32 {
+    speed_of_sound_delay_seconds(distance_m) * sample_rate.max(1) as f32
+}
+
+/// Reference-condition air-absorption cutoff anchors: ~18 kHz in the
+/// near field, ~2.5 kHz at 100 m and ~700 Hz at 300 m for mid humidity and
+/// no snow cover. The curve is a smooth rational distance law (no per-sound
+/// table); humidity scales the effective propagation distance and snow
+/// absorption applies an additional high-frequency shelf reduction.
+pub fn air_absorption_cutoff_hz(
+    distance_m: f32,
+    humidity: f32,
+    snow_acoustic_absorption: f32,
+) -> f32 {
+    let distance = if distance_m.is_finite() && distance_m > 0.0 {
+        distance_m
+    } else {
+        0.0
+    };
+    let humidity = if humidity.is_finite() {
+        humidity.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let snow = if snow_acoustic_absorption.is_finite() {
+        snow_acoustic_absorption.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    // Humidity 0.5 is the reference condition baked into the distance
+    // anchors; drier air propagates highs farther, humid air muffles sooner.
+    let humidity_distance_factor = 0.70 + 0.60 * humidity;
+    let effective_distance = distance * humidity_distance_factor;
+    let distance_term = effective_distance / 23.4;
+    let reference_curve = 18_000.0 / (1.0 + distance_term.powf(1.2586));
+    let snow_factor = 1.0 - 0.55 * snow;
+    (reference_curve * snow_factor).clamp(250.0, 18_000.0)
+}
+
+/// How a positioned sound rolls off with distance. `Standard` keeps the
+/// vanilla-bounded path; `LongRange` is for high-energy or mod-declared
+/// emitters that should remain audible — with a smooth inverse-distance
+/// law and a smooth fade to silence at their own maximum range.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum SoundAcousticClass {
+    /// Ordinary sound: vanilla audible range and the engine's standard
+    /// distance rolloff apply unchanged.
+    #[default]
+    Standard,
+    /// Long-range emitter. `ref_distance` is the distance where the
+    /// inverse rolloff equals one half; `max_range_blocks` is where the
+    /// smooth terminal fade reaches zero (`INFINITY` = unbounded fade).
+    LongRange {
+        /// Audible extent in blocks before the terminal fade completes.
+        max_range_blocks: f32,
+        /// Inverse-distance reference distance in blocks/metres.
+        ref_distance: f32,
+    },
+}
+
+impl SoundAcousticClass {
+    /// Attenuation for `distance_m` under this class — see
+    /// [`long_range_attenuation`]. `Standard` returns `1.0` because the
+    /// vanilla range law is applied separately by the caller.
+    pub fn attenuation(self, distance_m: f32) -> f32 {
+        long_range_attenuation(distance_m, self)
+    }
+}
+
+/// Smooth `0..=1` cubic step used by every fade in this module.
+fn smoothstep01(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Long-range distance attenuation for [`SoundAcousticClass::LongRange`]:
+/// `1 / (1 + dist / ref_distance)` multiplied by a smoothstep fade that
+/// reaches zero at `max_range_blocks`. Invalid ranges fall back to safe
+/// defaults; `Standard` is a strict `1.0` passthrough so normal voices keep
+/// their vanilla bound.
+pub fn long_range_attenuation(distance_m: f32, class: SoundAcousticClass) -> f32 {
+    let SoundAcousticClass::LongRange {
+        max_range_blocks,
+        ref_distance,
+    } = class
+    else {
+        return 1.0;
+    };
+    let distance = if distance_m.is_finite() && distance_m > 0.0 {
+        distance_m
+    } else {
+        0.0
+    };
+    let ref_distance = if ref_distance.is_finite() && ref_distance > 0.0 {
+        ref_distance
+    } else {
+        16.0
+    };
+    let inverse = 1.0 / (1.0 + distance / ref_distance);
+    if !max_range_blocks.is_finite() || max_range_blocks <= 0.0 {
+        return inverse.clamp(0.0, 1.0);
+    }
+    // Last 20% of the declared range is the smooth terminal fade.
+    let fade_start = max_range_blocks * 0.8;
+    if distance <= fade_start {
+        return inverse.clamp(0.0, 1.0);
+    }
+    if distance >= max_range_blocks {
+        return 0.0;
+    }
+    let fade = 1.0 - smoothstep01((distance - fade_start) / (max_range_blocks - fade_start));
+    (inverse * fade).clamp(0.0, 1.0)
+}
+
+/// One optional terrain/valley reflector probe: distance from the listener
+/// to a ridge or cliff face and its compass azimuth. `azimuth_deg` uses the
+/// engine convention — `0` faces +Z and positive rotates toward +X.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TerrainEchoProbe {
+    /// Listener-to-reflector distance in blocks (useful range 60..=350).
+    pub distance_blocks: f32,
+    /// Reflector azimuth around the listener in degrees.
+    pub azimuth_deg: f32,
+}
+
+/// A computed valley slapback tap: a delayed, directional, low-passed copy
+/// of the direct sound arriving after bouncing off distant terrain.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TerrainEchoTap {
+    /// Delay after the direct arrival, in samples at the engine rate.
+    pub delay_samples: u32,
+    /// Unit world-space direction from the listener toward the reflector.
+    pub direction: [f32; 3],
+    /// Linear tap gain before per-ear panning.
+    pub gain: f32,
+    /// One-pole low-pass corner applied to this tap (Hz).
+    pub cutoff_hz: f32,
+}
+
+/// Generate up to two valley echo taps from optional surrounding
+/// ridge/cliff probes. Only probes 60..=350 blocks away participate; each
+/// candidate's delay is the exact extra path length
+/// `|source→ridge| + |ridge→listener| - |source→listener|` over the speed of
+/// sound, clamped into the 200 ms..=1.2 s slapback window. Longer delays are
+/// darker and quieter, and the two strongest survivors are returned in
+/// arrival order. No probes (or all out of range) yields an empty list.
+pub fn compute_valley_echo_taps(
+    listener: [f32; 3],
+    source: [f32; 3],
+    probes: &[TerrainEchoProbe],
+    sample_rate: u32,
+) -> Vec<TerrainEchoTap> {
+    let direct_distance = norm3(sub3(source, listener));
+    if !direct_distance.is_finite() || direct_distance < 1e-6 {
+        return Vec::new();
+    }
+    let fs = sample_rate.max(1) as f32;
+    let mut taps: Vec<TerrainEchoTap> = Vec::with_capacity(2);
+    for probe in probes {
+        if !probe.distance_blocks.is_finite()
+            || !(60.0..=350.0).contains(&probe.distance_blocks)
+            || !probe.azimuth_deg.is_finite()
+        {
+            continue;
+        }
+        let az = probe.azimuth_deg.to_radians();
+        let (sin_az, cos_az) = az.sin_cos();
+        let ridge_direction = [sin_az, 0.0, cos_az];
+        let ridge_point = [
+            listener[0] + ridge_direction[0] * probe.distance_blocks,
+            listener[1],
+            listener[2] + ridge_direction[2] * probe.distance_blocks,
+        ];
+        let extra_path =
+            norm3(sub3(source, ridge_point)) + norm3(sub3(ridge_point, listener)) - direct_distance;
+        if !extra_path.is_finite() || extra_path <= 0.05 {
+            continue;
+        }
+        let delay_s = (extra_path / SPEED_OF_SOUND_M_S).clamp(0.2, 1.2);
+        let delay_fade = ((1.2 - delay_s) / 1.0).clamp(0.0, 1.0);
+        let distance_gain = (60.0 / probe.distance_blocks).sqrt();
+        let near_field = (24.0 / (24.0 + direct_distance)).sqrt();
+        let gain =
+            (0.20 * distance_gain * near_field * (0.25 + 0.75 * delay_fade)).clamp(0.015, 0.20);
+        let cutoff_hz = (2_600.0 - 1_400.0 * (delay_s - 0.2)).clamp(900.0, 2_600.0);
+        taps.push(TerrainEchoTap {
+            delay_samples: (delay_s * fs).round().max(1.0) as u32,
+            direction: normalize3(sub3(ridge_point, listener)),
+            gain,
+            cutoff_hz,
+        });
+    }
+    taps.sort_by(|a, b| {
+        b.gain
+            .partial_cmp(&a.gain)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    taps.truncate(2);
+    taps.sort_by_key(|tap| tap.delay_samples);
+    taps
+}
+
+/// Environment inputs the next-generation physical models consume. All
+/// fields are `0..=1`-ish scalars or plain probe data — no per-sound tables.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AcousticEnvironment {
+    /// Relative humidity `0..=1`; rain/weather should raise it. `0.5` is the
+    /// reference condition of [`air_absorption_cutoff_hz`]'s distance anchors.
+    pub humidity: f32,
+    /// Snow-cover acoustic absorption `0..=1` (from a season signal's
+    /// `snow_acoustic_absorption`); snow damps high frequencies in winter.
+    pub snow_acoustic_absorption: f32,
+    /// Optional surrounding ridge/cliff probes for valley slapback taps.
+    pub terrain_probes: Vec<TerrainEchoProbe>,
+}
+
+impl Default for AcousticEnvironment {
+    fn default() -> Self {
+        Self {
+            humidity: 0.5,
+            snow_acoustic_absorption: 0.0,
+            terrain_probes: Vec::new(),
+        }
+    }
+}
+
+/// Blend a direct arrival direction toward a diffracted aperture direction.
+/// `blend = 0` returns the direct direction, `blend = 1` the aperture
+/// direction, and intermediate values follow the great-circle (slerp) path
+/// so headphone lateralization never passes through a degenerate centre.
+/// Non-finite or zero-length inputs degrade to the last valid direction.
+pub fn reproject_diffracted_direction(
+    direct_dir: [f32; 3],
+    aperture_dir: [f32; 3],
+    blend: f32,
+) -> [f32; 3] {
+    let direct = normalize3(direct_dir);
+    let aperture = normalize3(aperture_dir);
+    let t = if blend.is_finite() {
+        blend.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if t <= 0.0 {
+        return direct;
+    }
+    if t >= 1.0 {
+        return aperture;
+    }
+    let dot = dot3(direct, aperture).clamp(-1.0, 1.0);
+    if dot > 0.9995 {
+        return normalize3([
+            direct[0] * (1.0 - t) + aperture[0] * t,
+            direct[1] * (1.0 - t) + aperture[1] * t,
+            direct[2] * (1.0 - t) + aperture[2] * t,
+        ]);
+    }
+    if dot < -0.9995 {
+        // Opposite vectors have no unique great circle; pick the yaw-plane
+        // perpendicular deterministically instead of collapsing to zero.
+        let up = if direct[1].abs() < 0.9 {
+            [0.0, 1.0, 0.0]
+        } else {
+            [1.0, 0.0, 0.0]
+        };
+        let perp = normalize3(cross3(direct, up));
+        let angle = PI * t;
+        return normalize3([
+            direct[0] * angle.cos() + perp[0] * angle.sin(),
+            direct[1] * angle.cos() + perp[1] * angle.sin(),
+            direct[2] * angle.cos() + perp[2] * angle.sin(),
+        ]);
+    }
+    let theta = dot.acos();
+    let sin_theta = theta.sin();
+    let a = ((1.0 - t) * theta).sin() / sin_theta;
+    let b = (t * theta).sin() / sin_theta;
+    normalize3([
+        direct[0] * a + aperture[0] * b,
+        direct[1] * a + aperture[1] * b,
+        direct[2] * a + aperture[2] * b,
+    ])
+}
+
 /// O(1) `block_state_id -> AcousticMaterial` table built once when the block
 /// registry loads.
 ///
@@ -834,6 +1145,14 @@ pub struct AcousticScene {
     /// Rays actually cast — always `preset.ray_count()`, `0` when
     /// [`SpatialAudioPreset::Off`] so tests can prove the bypass is free.
     pub rays_traced: u32,
+    /// Unit world-space direction toward the winning diffraction aperture
+    /// (doorway/portal/edge detour), when one beat the direct path. `None`
+    /// means the direct path is the best arrival or no probe succeeded.
+    pub aperture_direction: Option<[f32; 3]>,
+    /// `0..=1` amount the perceived arrival direction should blend toward
+    /// [`Self::aperture_direction`] — derived from the direct-vs-detour
+    /// transmission improvement, never a per-sound constant.
+    pub aperture_blend: f32,
 }
 
 impl Default for AcousticScene {
@@ -848,6 +1167,8 @@ impl Default for AcousticScene {
             outdoor_openness: 1.0,
             occlusion: OcclusionInfo::clear(),
             rays_traced: 0,
+            aperture_direction: None,
+            aperture_blend: 0.0,
         }
     }
 }
@@ -1365,13 +1686,19 @@ impl<'w> AcousticTracer<'w> {
     /// bound `>= effective`, every remaining candidate is pruned at once.
     /// The traversal-loss arithmetic and early-out tests are unchanged, so
     /// the result is exactly the exhaustive search's minimum.
-    pub fn occlusion_between(&self, from: [f32; 3], to: [f32; 3]) -> OcclusionInfo {
+    fn occlusion_between_inner(
+        &self,
+        from: [f32; 3],
+        to: [f32; 3],
+    ) -> (OcclusionInfo, Option<[f32; 3]>, f32) {
         if !self.preset.enabled() {
-            return OcclusionInfo::clear();
+            return (OcclusionInfo::clear(), None, 0.0);
         }
         let direct = self.segment_loss_db(from, to);
         let mut effective = direct;
         let mut diffracted = false;
+        let mut aperture: Option<[f32; 3]> = None;
+        let mut aperture_blend = 0.0_f32;
         if self.preset.diffraction_enabled() && direct > 2.0 {
             let seg = sub3(to, from);
             let seg_len = norm3(seg);
@@ -1460,6 +1787,9 @@ impl<'w> AcousticTracer<'w> {
                         if candidate < effective {
                             effective = candidate;
                             diffracted = true;
+                            aperture = Some(normalize3(sub3(p1, from)));
+                            aperture_blend =
+                                ((direct - candidate) / direct.max(1.0)).clamp(0.2, 0.85);
                         }
                     }
                     Bend::Two { p1, p2 } => {
@@ -1482,6 +1812,14 @@ impl<'w> AcousticTracer<'w> {
                         if candidate < effective {
                             effective = candidate;
                             diffracted = true;
+                            let midpoint = [
+                                (p1[0] + p2[0]) * 0.5,
+                                (p1[1] + p2[1]) * 0.5,
+                                (p1[2] + p2[2]) * 0.5,
+                            ];
+                            aperture = Some(normalize3(sub3(midpoint, from)));
+                            aperture_blend =
+                                ((direct - candidate) / direct.max(1.0)).clamp(0.2, 0.85);
                         }
                     }
                 }
@@ -1490,13 +1828,26 @@ impl<'w> AcousticTracer<'w> {
         }
         let cutoff = (OCCLUSION_MAX_CUTOFF_HZ * 2.0_f32.powf(-effective / 15.0))
             .clamp(OCCLUSION_MIN_CUTOFF_HZ, OCCLUSION_MAX_CUTOFF_HZ);
-        OcclusionInfo {
-            transmission_loss_db: effective,
-            direct_loss_db: direct,
-            cutoff_hz: cutoff,
-            diffracted,
-            blocked: effective >= 60.0,
-        }
+        (
+            OcclusionInfo {
+                transmission_loss_db: effective,
+                direct_loss_db: direct,
+                cutoff_hz: cutoff,
+                diffracted,
+                blocked: effective >= 60.0,
+            },
+            aperture,
+            aperture_blend,
+        )
+    }
+
+    /// Direct-path occlusion between two points, with optional one-/two-bend
+    /// diffraction probes. The returned [`OcclusionInfo`] is identical to
+    /// [`Self::occlusion_between_inner`]'s first component; callers that also
+    /// need the winning aperture direction use the inner result through
+    /// [`Self::compute_scene`].
+    pub fn occlusion_between(&self, from: [f32; 3], to: [f32; 3]) -> OcclusionInfo {
+        self.occlusion_between_inner(from, to).0
     }
 
     /// Reference exhaustive diffraction search — the pre-branch-and-bound
@@ -1615,7 +1966,11 @@ impl<'w> AcousticTracer<'w> {
         if !self.preset.enabled() {
             return scene;
         }
-        scene.occlusion = self.occlusion_between(listener, source);
+        let (occlusion, aperture_direction, aperture_blend) =
+            self.occlusion_between_inner(listener, source);
+        scene.occlusion = occlusion;
+        scene.aperture_direction = aperture_direction;
+        scene.aperture_blend = aperture_blend;
         scene.rays_traced = self.preset.ray_count() as u32;
 
         // A source buried in solid geometry has no acoustic scene at all.
@@ -1891,6 +2246,88 @@ impl OnePoleLp {
     /// the next excitation.
     fn reset_state(&mut self) {
         self.y = 0.0;
+    }
+}
+
+/// Lightweight two-band elevation pinna cue. A ~4 kHz one-pole split feeds
+/// independent low/high gains: overhead sounds (`elevation > 0`) get a
+/// gentle high-band lift in the ~6–10 kHz presence region, while sounds
+/// below the listener (`elevation < 0`) get low-mid emphasis and a warm
+/// high-band reduction. `elevation == 0` is a bit-exact passthrough, and
+/// the elevation parameter plus both band gains slew per control block so
+/// moving sources never zipper.
+#[derive(Clone, Copy, Debug)]
+pub struct ElevationPinnaFilter {
+    /// Low-pass leg of the two-band split (~4 kHz).
+    split: OnePoleLp,
+    /// Smoothed elevation `-1..=1` (`+1` = directly overhead).
+    elevation: f32,
+    /// Slew destination for [`Self::set_elevation`].
+    target_elevation: f32,
+    /// Low-band gain (< ~4 kHz).
+    low_gain: f32,
+    /// High-band gain (> ~4 kHz).
+    high_gain: f32,
+}
+
+impl ElevationPinnaFilter {
+    /// Filter parked at flat response with zero split state.
+    pub fn new(sample_rate: u32) -> Self {
+        Self {
+            split: OnePoleLp::new((4_000.0_f32).min(sample_rate.max(1) as f32 * 0.35)),
+            elevation: 0.0,
+            target_elevation: 0.0,
+            low_gain: 1.0,
+            high_gain: 1.0,
+        }
+    }
+
+    /// Set the desired elevation cue. `elevation_rad` is the source's
+    /// elevation angle (`+` overhead); values are normalized by `π/2` and
+    /// clamped to `-1..=1`. `0.0` restores the exact flat response.
+    pub fn set_elevation(&mut self, elevation_rad: f32) {
+        self.target_elevation = if elevation_rad.is_finite() {
+            (elevation_rad / (PI * 0.5)).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// Advance elevation and band gains toward their targets; `rate` ~0..1
+    /// per control block keeps parameter motion click-free.
+    pub fn settle(&mut self, rate: f32, sample_rate: u32) {
+        let rate = rate.clamp(0.0, 1.0);
+        self.elevation += (self.target_elevation - self.elevation) * rate;
+        self.split.settle(rate, sample_rate as f32);
+        if self.target_elevation == 0.0 && self.elevation.abs() < 1.0e-6 {
+            self.elevation = 0.0;
+            self.low_gain = 1.0;
+            self.high_gain = 1.0;
+            return;
+        }
+        let e = self.elevation;
+        if e >= 0.0 {
+            // Overhead: presence shelf lift, slight low-band tuck.
+            self.low_gain = 1.0 - 0.06 * e;
+            self.high_gain = 1.0 + 0.55 * e;
+        } else {
+            // Below: warm low-mid emphasis with a high-band reduction —
+            // the classic "under the floor / in a cavern" pinna cue.
+            let a = -e;
+            self.low_gain = 1.0 + 0.16 * a;
+            self.high_gain = (1.0 - 0.55 * a).max(0.35);
+        }
+    }
+
+    /// Process one sample through the two-band cue.
+    #[inline]
+    pub fn process(&mut self, x: f32) -> f32 {
+        let low = self.split.process(x);
+        if self.low_gain == 1.0 && self.high_gain == 1.0 {
+            return x;
+        }
+        let high = x - low;
+        guard_state(low * self.low_gain + high * self.high_gain)
     }
 }
 
@@ -2299,19 +2736,38 @@ impl PrecomputedTap {
     };
 }
 
+/// Resolve one direction/delay/amplitude into block-head delay + per-ear
+/// gains. Shared by voxel early reflections and terrain echo taps.
+#[inline]
+fn precompute_spatial_tap(
+    direction: [f32; 3],
+    delay_samples: u32,
+    amp: f32,
+    yaw_deg: f32,
+) -> PrecomputedTap {
+    let rel = rotate_yaw(direction, yaw_deg);
+    let pan = rel[0].atan2(rel[2]).clamp(-PI * 0.5, PI * 0.5) / (PI * 0.5);
+    PrecomputedTap {
+        delay_off: delay_samples as f32,
+        gain_l: amp * ((1.0 - pan) * 0.5).sqrt(),
+        gain_r: amp * ((1.0 + pan) * 0.5).sqrt(),
+    }
+}
+
 /// Resolve one [`EarlyReflectionTap`] into block-head delay + per-ear gains.
 /// Mirrors the math that used to run per sample — identical inputs give
 /// identical gains, just hoisted out of the loop.
 #[inline]
 fn precompute_tap(tap: &EarlyReflectionTap, yaw_deg: f32) -> PrecomputedTap {
     let amp = (0.5 * tap.energy_mid + 0.3 * tap.energy_low + 0.2 * tap.energy_high).sqrt();
-    let rel = rotate_yaw(tap.direction, yaw_deg);
-    let pan = rel[0].atan2(rel[2]).clamp(-PI * 0.5, PI * 0.5) / (PI * 0.5);
-    PrecomputedTap {
-        delay_off: tap.delay_samples as f32,
-        gain_l: amp * ((1.0 - pan) * 0.5).sqrt(),
-        gain_r: amp * ((1.0 + pan) * 0.5).sqrt(),
-    }
+    precompute_spatial_tap(tap.direction, tap.delay_samples, amp, yaw_deg)
+}
+
+/// Resolve one [`TerrainEchoTap`] the same way; `gain` is already a linear
+/// amplitude, not a three-band energy triple.
+#[inline]
+fn precompute_terrain_tap(tap: &TerrainEchoTap, yaw_deg: f32) -> PrecomputedTap {
+    precompute_spatial_tap(tap.direction, tap.delay_samples, tap.gain, yaw_deg)
 }
 
 /// Test-facing view of the block-head early-reflection precompute: returns
@@ -2324,6 +2780,19 @@ pub fn precomputed_er_gains(taps: &[EarlyReflectionTap], yaw_deg: f32) -> Vec<[f
             [p.delay_off, p.gain_l, p.gain_r]
         })
         .collect()
+}
+
+/// Fractional read `off` samples behind `wpos` in a power-of-two history
+/// ring (linear interpolation; two's-complement masking avoids division).
+#[inline]
+fn ring_read(hist: &[f32], mask: usize, wpos: usize, off: f32) -> f32 {
+    debug_assert!(hist.len().is_power_of_two());
+    let pos = wpos as f32 - off;
+    let base = pos.floor();
+    let i0 = (base as isize as usize) & mask;
+    let i1 = (i0 + 1) & mask;
+    let frac = (pos - base).clamp(0.0, 1.0);
+    hist[i0] + (hist[i1] - hist[i0]) * frac
 }
 
 /// The real-time half of the engine. Owns all DSP state for one spatialized
@@ -2394,6 +2863,34 @@ pub struct SpatialAudioEngine {
     /// Slewed delay-line read offset (see [`READ_OFFSET_SLEW_TAU_S`]).
     read_off_slew: f32,
     ray_cache: Option<AcousticRayCacheEntry>,
+    /// Environment inputs for ISO air absorption and valley echo taps.
+    environment: AcousticEnvironment,
+    /// Per-voice attenuation class; `Standard` keeps the vanilla bound.
+    acoustic_class: SoundAcousticClass,
+    /// Distant-source arrival FIFO: raw input samples waiting out the
+    /// speed-of-sound delay beyond the free range. Empty for `dist <= 24 m`
+    /// or `preset == Off`.
+    arrival_fifo: VecDeque<f32>,
+    /// Target FIFO depth in samples (`speed_of_sound_delay_samples`, capped).
+    arrival_delay_samples: usize,
+    /// Two-band elevation pinna filters, one per ear.
+    pinna_l: ElevationPinnaFilter,
+    pinna_r: ElevationPinnaFilter,
+    /// Up to two valley slapback taps resolved at the last geometry update.
+    terrain_taps: [TerrainEchoTap; 2],
+    terrain_tap_count: usize,
+    /// Shared low-pass legs for the terrain echo bus (one per ear).
+    terrain_lp_l: OnePoleLp,
+    terrain_lp_r: OnePoleLp,
+    /// Longer history ring for valley echoes: direct delay plus up to 1.2 s
+    /// of slapback exceeds the 0.34 s early-reflection ring, so terrain taps
+    /// read their own power-of-two buffer fed by the same delayed stream.
+    terrain_hist: Vec<f32>,
+    terrain_hist_mask: usize,
+    terrain_wpos: usize,
+    /// Previous block's terrain tap table for click-free index ramps.
+    prev_terrain_taps: [PrecomputedTap; 2],
+    prev_terrain_tap_count: usize,
 }
 
 #[derive(Clone)]
@@ -2506,6 +3003,26 @@ impl SpatialAudioEngine {
             ramp_primed: false,
             read_off_slew: 8.0,
             ray_cache: None,
+            environment: AcousticEnvironment::default(),
+            acoustic_class: SoundAcousticClass::Standard,
+            arrival_fifo: VecDeque::new(),
+            arrival_delay_samples: 0,
+            pinna_l: ElevationPinnaFilter::new(sample_rate),
+            pinna_r: ElevationPinnaFilter::new(sample_rate),
+            terrain_taps: std::array::from_fn(|_| TerrainEchoTap {
+                delay_samples: 0,
+                direction: [0.0, 0.0, 0.0],
+                gain: 0.0,
+                cutoff_hz: OCCLUSION_MAX_CUTOFF_HZ,
+            }),
+            terrain_tap_count: 0,
+            terrain_lp_l: OnePoleLp::new(OCCLUSION_MAX_CUTOFF_HZ),
+            terrain_lp_r: OnePoleLp::new(OCCLUSION_MAX_CUTOFF_HZ),
+            terrain_hist: Vec::new(),
+            terrain_hist_mask: 0,
+            terrain_wpos: 0,
+            prev_terrain_taps: [PrecomputedTap::ZERO; 2],
+            prev_terrain_tap_count: 0,
         }
     }
 
@@ -2667,29 +3184,136 @@ impl SpatialAudioEngine {
         self.max_range_m
     }
 
+    /// Install the shared acoustic environment (humidity, snow absorption,
+    /// terrain probes). Cheap — only geometry targets are recomputed.
+    pub fn set_environment(&mut self, environment: AcousticEnvironment) {
+        self.environment = environment;
+        self.update_geometry();
+    }
+
+    /// Current acoustic environment.
+    pub fn environment(&self) -> &AcousticEnvironment {
+        &self.environment
+    }
+
+    /// Set this voice's distance-attenuation class. `Standard` preserves the
+    /// vanilla audible-range bound; `LongRange` switches to the smooth
+    /// inverse-distance law with its own terminal fade.
+    pub fn set_acoustic_class(&mut self, class: SoundAcousticClass) {
+        self.acoustic_class = class;
+        self.update_geometry();
+    }
+
+    /// Current acoustic class.
+    pub fn acoustic_class(&self) -> SoundAcousticClass {
+        self.acoustic_class
+    }
+
     /// Listener-space spherical geometry: azimuth (positive = right),
     /// elevation, and distance.
     fn spherical(&self) -> (f32, f32, f32) {
         let d = sub3(self.source.position, self.listener.position);
         let dist = norm3(d);
-        if dist < 1e-6 {
-            return (0.0, 0.0, 0.0);
+        let (az, el) = self.direction_spherical(d);
+        (az, el, dist)
+    }
+
+    /// Azimuth/elevation of an arbitrary world-space direction in listener
+    /// space. The vector need not be unit length; degenerate input maps to
+    /// dead ahead.
+    fn direction_spherical(&self, direction: [f32; 3]) -> (f32, f32) {
+        let dist = norm3(direction);
+        if dist < 1e-6 || !dist.is_finite() {
+            return (0.0, 0.0);
         }
-        let u = [d[0] / dist, d[1] / dist, d[2] / dist];
+        let u = [direction[0] / dist, direction[1] / dist, direction[2] / dist];
         let (fwd, right, up) = listener_basis(self.listener.yaw_deg, self.listener.pitch_deg);
         let rel_x = dot3(u, right);
         let rel_y = dot3(u, up);
         let rel_z = dot3(u, fwd);
-        (rel_x.atan2(rel_z), rel_y.clamp(-1.0, 1.0).asin(), dist)
+        (rel_x.atan2(rel_z), rel_y.clamp(-1.0, 1.0).asin())
     }
 
     /// Recompute every per-frame target from the stored geometry and scene:
     /// Woodworth ITD, head-shadow ILD, pinna/behind shading, distance rolloff,
     /// Doppler ratio, occlusion filter targets, and send levels.
     fn update_geometry(&mut self) {
-        let (az, el, dist) = self.spherical();
+        let source_delta = sub3(self.source.position, self.listener.position);
+        let dist = norm3(source_delta);
+        // Perceived arrival direction: when the direct path lost to a
+        // diffraction detour, blend toward the aperture so headphones reveal
+        // which doorway/cave mouth carries the sound. Distance and delay still
+        // use the true source position.
+        let mut arrival_dir = source_delta;
+        if self.preset.enabled() && dist > 1e-6 && self.scene.occlusion.diffracted {
+            if let Some(aperture) = self.scene.aperture_direction {
+                arrival_dir = reproject_diffracted_direction(
+                    [
+                        source_delta[0] / dist,
+                        source_delta[1] / dist,
+                        source_delta[2] / dist,
+                    ],
+                    aperture,
+                    self.scene.aperture_blend,
+                );
+            }
+        }
+        let (az, el) = self.direction_spherical(arrival_dir);
         self.az_rel = az;
         self.distance_m = dist;
+        self.pinna_l.set_elevation(el);
+        self.pinna_r.set_elevation(el);
+
+        // Distant-source propagation delay beyond the 24 m free range. The
+        // FIFO depth is the whole delay: samples sit unsanitized-for-DSP but
+        // already NaN-guarded at input time, and shrinking distance drains the
+        // oldest samples instead of bursting them.
+        self.arrival_delay_samples = if self.preset.enabled() {
+            speed_of_sound_delay_samples(dist, self.sample_rate as u32).round().max(0.0) as usize
+        } else {
+            0
+        };
+        if self.arrival_fifo.len() > self.arrival_delay_samples {
+            let excess = self.arrival_fifo.len() - self.arrival_delay_samples;
+            self.arrival_fifo.drain(..excess);
+        }
+
+        // Valley slapback taps come from the shared environment, not the
+        // voxel scene: up to two delayed, directional, low-passed echoes for
+        // thunder/explosions/train whistles crossing terrain.
+        let mut next_terrain = std::array::from_fn(|_| TerrainEchoTap {
+            delay_samples: 0,
+            direction: [0.0, 0.0, 0.0],
+            gain: 0.0,
+            cutoff_hz: OCCLUSION_MAX_CUTOFF_HZ,
+        });
+        let mut next_terrain_count = 0usize;
+        if self.preset.enabled() && !self.underwater {
+            let taps = compute_valley_echo_taps(
+                self.listener.position,
+                self.source.position,
+                &self.environment.terrain_probes,
+                self.sample_rate as u32,
+            );
+            next_terrain_count = taps.len().min(2);
+            for (slot, tap) in next_terrain.iter_mut().zip(taps.iter()) {
+                *slot = *tap;
+            }
+        }
+        if next_terrain != self.terrain_taps || next_terrain_count != self.terrain_tap_count {
+            self.terrain_lp_l.reset_state();
+            self.terrain_lp_r.reset_state();
+        }
+        self.terrain_taps = next_terrain;
+        self.terrain_tap_count = next_terrain_count;
+        if next_terrain_count > 0 {
+            self.ensure_terrain_history();
+        }
+        let terrain_fc = (0..next_terrain_count)
+            .map(|i| self.terrain_taps[i].cutoff_hz)
+            .fold(OCCLUSION_MAX_CUTOFF_HZ, f32::min);
+        self.terrain_lp_l.set_target(terrain_fc);
+        self.terrain_lp_r.set_target(terrain_fc);
 
         // Woodworth spherical-head ITD: r/c * (az + sin az) up to pi/2,
         // mirrored beyond it. Peak ≈ 0.68 ms at az = 90 deg.
@@ -2739,8 +3363,13 @@ impl SpatialAudioEngine {
         } else {
             1.0
         };
-        self.base_delay =
-            (dist / SPEED_OF_SOUND_M_S * self.sample_rate).clamp(8.0, (self.hist_mask - 64) as f32);
+        // Propagation delay is split at the 24 m free range: the history
+        // ring carries the near-field part (≤ 24 m ≈ 70 ms) and the arrival
+        // FIFO carries `speed_of_sound_delay_samples` for the rest, so the
+        // total stays `dist / c` without growing the 0.34 s ring.
+        let near_delay_m = dist.min(SPEED_OF_SOUND_FREE_RANGE_M);
+        self.base_delay = (near_delay_m / SPEED_OF_SOUND_M_S * self.sample_rate)
+            .clamp(8.0, (self.hist_mask - 64) as f32);
 
         // Occlusion: scene already folded diffraction into the effective dB.
         let occ = &self.scene.occlusion;
@@ -2762,20 +3391,37 @@ impl SpatialAudioEngine {
         } else {
             1.0
         };
-        self.direct_gain = (rolloff * occ_lin * range_atten).clamp(0.0, 1.0);
+        // Long-range emitters replace the vanilla bound with their own
+        // inverse-distance law + terminal fade; every other voice keeps the
+        // standard rolloff×range product untouched.
+        let is_long_range = matches!(
+            self.acoustic_class,
+            SoundAcousticClass::LongRange { .. }
+        );
+        let long_atten = self.acoustic_class.attenuation(dist);
+        let send_bound = if is_long_range { long_atten } else { range_atten };
+        self.direct_gain = if is_long_range {
+            (long_atten * occ_lin).clamp(0.0, 1.0)
+        } else {
+            (rolloff * occ_lin * range_atten).clamp(0.0, 1.0)
+        };
         // Reflected energy sneaks around walls better than the direct path —
         // half-strength dB penalty on the reverb send, milder still on taps.
-        // The vanilla audibility window still gates all three paths: outside
-        // `attenuation_distance * max(volume, 1)` the sound is inaudible, and
-        // a reflection left un-gated would let a sealed box echo audible past
-        // its own range.
+        // The audible window still gates all three paths: outside the voice's
+        // attenuation range the sound is inaudible, and a reflection left
+        // un-gated would let a sealed box echo audible past its own range.
         self.wet_send =
-            self.scene.wet_gain * db_to_linear(occ.transmission_loss_db * 0.5) * range_atten;
-        self.er_gain = db_to_linear(occ.transmission_loss_db * 0.33) * range_atten;
+            self.scene.wet_gain * db_to_linear(occ.transmission_loss_db * 0.5) * send_bound;
+        self.er_gain = db_to_linear(occ.transmission_loss_db * 0.33) * send_bound;
 
-        // Air absorption (Ultra): broad-band air robs highs over distance.
+        // ISO-style air absorption: distance × humidity × snow rolls the
+        // high band off smoothly on every enabled preset.
         let air_fc = if self.preset.air_absorption_enabled() {
-            OCCLUSION_MAX_CUTOFF_HZ * (-0.006 * dist).exp()
+            air_absorption_cutoff_hz(
+                dist,
+                self.environment.humidity,
+                self.environment.snow_acoustic_absorption,
+            )
         } else {
             OCCLUSION_MAX_CUTOFF_HZ
         };
@@ -2833,13 +3479,29 @@ impl SpatialAudioEngine {
     /// so two's-complement masking replaces a 64-bit `rem_euclid` division.
     #[inline]
     fn hist_read(&self, off: f32) -> f32 {
-        debug_assert!(self.hist.len().is_power_of_two());
-        let pos = self.wpos as f32 - off;
-        let base = pos.floor();
-        let i0 = (base as isize as usize) & self.hist_mask;
-        let i1 = (i0 + 1) & self.hist_mask;
-        let frac = (pos - base).clamp(0.0, 1.0);
-        self.hist[i0] + (self.hist[i1] - self.hist[i0]) * frac
+        ring_read(&self.hist, self.hist_mask, self.wpos, off)
+    }
+
+    /// Allocate the longer terrain-echo history ring on first use. Voices
+    /// with no valley probes never pay the ~2 s buffer.
+    fn ensure_terrain_history(&mut self) {
+        if self.terrain_hist.is_empty() {
+            let len = (self.sample_rate as usize * 2).next_power_of_two().max(1024);
+            self.terrain_hist = vec![0.0; len];
+            self.terrain_hist_mask = len - 1;
+            self.terrain_wpos = 0;
+        }
+    }
+
+    /// Same fractional read for the longer terrain-echo history ring.
+    #[inline]
+    fn terrain_hist_read(&self, off: f32) -> f32 {
+        ring_read(
+            &self.terrain_hist,
+            self.terrain_hist_mask,
+            self.terrain_wpos,
+            off,
+        )
     }
 
     /// Per-control-block slew: filter cutoffs ease toward their targets so
@@ -2867,9 +3529,13 @@ impl SpatialAudioEngine {
             &mut self.uw_l2,
             &mut self.uw_r1,
             &mut self.uw_r2,
+            &mut self.terrain_lp_l,
+            &mut self.terrain_lp_r,
         ] {
             f.settle(rate, fs);
         }
+        self.pinna_l.settle(rate, self.sample_rate as u32);
+        self.pinna_r.settle(rate, self.sample_rate as u32);
     }
 
     /// Process one mono PCM block into stereo. `out` is cleared and filled
@@ -2958,6 +3624,18 @@ impl SpatialAudioEngine {
         {
             *pre = precompute_tap(tap, self.listener.yaw_deg);
         }
+        let mut terrain_pre = [PrecomputedTap::ZERO; 2];
+        let terrain_count = if self.terrain_hist.is_empty() {
+            0
+        } else {
+            self.terrain_tap_count.min(2)
+        };
+        for (pre, tap) in terrain_pre
+            .iter_mut()
+            .zip(self.terrain_taps.iter().take(terrain_count))
+        {
+            *pre = precompute_terrain_tap(tap, self.listener.yaw_deg);
+        }
 
         if !self.ramp_primed {
             // No previous block to glide from: adopt the fresh targets, so a
@@ -3010,6 +3688,26 @@ impl SpatialAudioEngine {
             tap_doff[i] = (cur.delay_off - prev.delay_off) * inv;
         }
 
+        // Terrain echoes use the same index-ramp rule over their own two-tap
+        // table so a re-traced valley cross-fades instead of clicking.
+        let n_terrain = terrain_count.max(self.prev_terrain_tap_count);
+        let mut terr_l = [0.0_f32; 2];
+        let mut terr_r = [0.0_f32; 2];
+        let mut terr_off = [0.0_f32; 2];
+        let mut terr_dl = [0.0_f32; 2];
+        let mut terr_dr = [0.0_f32; 2];
+        let mut terr_doff = [0.0_f32; 2];
+        for i in 0..n_terrain {
+            let cur = terrain_pre[i];
+            let prev = self.prev_terrain_taps[i];
+            terr_l[i] = prev.gain_l;
+            terr_r[i] = prev.gain_r;
+            terr_off[i] = prev.delay_off;
+            terr_dl[i] = (cur.gain_l - prev.gain_l) * inv;
+            terr_dr[i] = (cur.gain_r - prev.gain_r) * inv;
+            terr_doff[i] = (cur.delay_off - prev.delay_off) * inv;
+        }
+
         let mut gain_l = self.prev_gain_l;
         let mut gain_r = self.prev_gain_r;
         let mut direct = self.prev_direct_gain;
@@ -3020,7 +3718,20 @@ impl SpatialAudioEngine {
 
         for (i, &raw) in input.iter().enumerate() {
             let s = sanitize_sample(raw);
-            self.hist[self.wpos] = s;
+            // Distant sources hold the sanitized input in the arrival FIFO
+            // for the speed-of-sound delay beyond 24 m; nearer sources drain
+            // it immediately (`delay == 0` ⇒ pop right after push).
+            self.arrival_fifo.push_back(s);
+            let stream = if self.arrival_fifo.len() > self.arrival_delay_samples {
+                self.arrival_fifo.pop_front().unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            self.hist[self.wpos] = stream;
+            if !self.terrain_hist.is_empty() {
+                self.terrain_hist[self.terrain_wpos] = stream;
+                self.terrain_wpos = (self.terrain_wpos + 1) & self.terrain_hist_mask;
+            }
 
             // Doppler: the read offset drifts toward/away from the write head.
             // The read position is a one-pole of that target so a geometry
@@ -3043,8 +3754,10 @@ impl SpatialAudioEngine {
             let mut r = self.hist_read(off + itd_r);
             l = self.oc_l2.process(self.oc_l1.process(self.hs_l.process(l)));
             r = self.oc_r2.process(self.oc_r1.process(self.hs_r.process(r)));
-            l = self.air_l.process(l) * gain_l;
-            r = self.air_r.process(r) * gain_r;
+            l = self.air_l.process(l);
+            r = self.air_r.process(r);
+            l = self.pinna_l.process(l) * gain_l;
+            r = self.pinna_r.process(r) * gain_r;
             l *= direct;
             r *= direct;
 
@@ -3062,20 +3775,42 @@ impl SpatialAudioEngine {
                 er_r += v * tap_r[t];
             }
 
+            // Valley slapback echoes read the longer terrain ring: direct
+            // arrival offset plus the tap's extra path delay, then one shared
+            // low-pass per ear keeps the slapback dark and click-free.
+            let mut echo_l = 0.0;
+            let mut echo_r = 0.0;
+            for t in 0..n_terrain {
+                terr_off[t] += terr_doff[t];
+                terr_l[t] += terr_dl[t];
+                terr_r[t] += terr_dr[t];
+                let v = self.terrain_hist_read(off + terr_off[t]);
+                echo_l += v * terr_l[t];
+                echo_r += v * terr_r[t];
+            }
+            if n_terrain > 0 {
+                echo_l = self.terrain_lp_l.process(echo_l);
+                echo_r = self.terrain_lp_r.process(echo_r);
+            }
+
             // Late reverb: either the private FDN (standalone engine use) or
             // the shared listener bus (mixer path) fed by the same input.
             let (wet_l, wet_r) = if let Some((acc, scale)) = wet_acc.as_mut() {
-                acc[i] += s * wet_send * *scale;
+                acc[i] += stream * wet_send * *scale;
                 (0.0, 0.0)
             } else {
                 match &mut self.fdn {
-                    Some(fdn) => fdn.step(s * wet_send),
+                    Some(fdn) => fdn.step(stream * wet_send),
                     None => (0.0, 0.0),
                 }
             };
 
-            let mut out_l = l + er_l * er_gain + wet_l;
-            let mut out_r = r + er_r * er_gain + wet_r;
+            // Valley echoes are delayed copies of the direct arrival, so they
+            // inherit the direct path's audibility (`er_gain * direct`) — a
+            // far valley slapback can never ring louder than the source.
+            let echo_gain = er_gain * direct;
+            let mut out_l = l + er_l * er_gain + echo_l * echo_gain + wet_l;
+            let mut out_r = r + er_r * er_gain + echo_r * echo_gain + wet_r;
             out_l = self.uw_l2.process(self.uw_l1.process(out_l));
             out_r = self.uw_r2.process(self.uw_r1.process(out_r));
             out.push(soft_clip(out_l));
@@ -3094,6 +3829,8 @@ impl SpatialAudioEngine {
         self.prev_itd_r = self.itd_r;
         self.prev_taps = er_taps;
         self.prev_tap_count = tap_count;
+        self.prev_terrain_taps = terrain_pre;
+        self.prev_terrain_tap_count = terrain_count;
     }
 
     /// Convenience wrapper around [`Self::process`] returning the stereo
@@ -3558,5 +4295,369 @@ mod dsp_root_cause_tests {
         // Non-finite range disables fading entirely (unbounded voice).
         let (l, r) = vanilla_spatial_gains(&listener, [0.0, 0.0, 4.0], f32::INFINITY, 1.0);
         assert!(l > 0.6 && r > 0.6, "unbounded range must not fade: {l} {r}");
+    }
+
+    /// Task 1: the free-range propagation law is exact — no delay inside
+    /// 24 m, `(dist - 24) / 343` beyond it, and the 2.5 s cap for absurd
+    /// coordinates.
+    #[test]
+    fn speed_of_sound_delay_samples_matches_free_range_law() {
+        assert_eq!(speed_of_sound_delay_seconds(0.0), 0.0);
+        assert_eq!(speed_of_sound_delay_seconds(24.0), 0.0);
+        assert!(
+            speed_of_sound_delay_seconds(24.0 + 1e-6) > 0.0
+                && speed_of_sound_delay_seconds(24.0 + 1e-6) < 1e-6,
+            "just past the free range must start the delay continuously"
+        );
+        let expected = (100.0 - SPEED_OF_SOUND_FREE_RANGE_M) / SPEED_OF_SOUND_M_S;
+        assert!(
+            (speed_of_sound_delay_seconds(100.0) - expected).abs() < 1e-6,
+            "100 m delay must be (100-24)/343 s"
+        );
+        assert_eq!(
+            speed_of_sound_delay_seconds(10_000.0),
+            SPEED_OF_SOUND_DELAY_CAP_S,
+            "extreme distance must cap at 2.5 s"
+        );
+        assert!(
+            speed_of_sound_delay_samples(100.0, FS) > 10_000.0,
+            "100 m must delay by thousands of samples at 48 kHz"
+        );
+    }
+
+    /// Task 2: ISO-style distance×humidity×snow air absorption hits the
+    /// reference anchors (~18 kHz near, ~2.5 kHz @100 m, ~700 Hz @300 m)
+    /// and responds monotonically to humidity and snow cover.
+    #[test]
+    fn air_absorption_cutoff_hz_distance_humidity_snow_law() {
+        let near = air_absorption_cutoff_hz(1.0, 0.5, 0.0);
+        let d100 = air_absorption_cutoff_hz(100.0, 0.5, 0.0);
+        let d300 = air_absorption_cutoff_hz(300.0, 0.5, 0.0);
+        assert!(near > 17_000.0, "near field must stay ~18 kHz: {near}");
+        assert!(
+            (2_300.0..=2_700.0).contains(&d100),
+            "100 m reference cutoff must be ~2.5 kHz: {d100}"
+        );
+        assert!(
+            (650.0..=750.0).contains(&d300),
+            "300 m reference cutoff must be ~700 Hz: {d300}"
+        );
+        assert!(d300 < d100 && d100 < near, "cutoff must fall with distance");
+        let dry = air_absorption_cutoff_hz(100.0, 0.0, 0.0);
+        let humid = air_absorption_cutoff_hz(100.0, 1.0, 0.0);
+        assert!(
+            humid < dry,
+            "humid air must absorb highs sooner: dry={dry} humid={humid}"
+        );
+        let bare = air_absorption_cutoff_hz(100.0, 0.5, 0.0);
+        let snow = air_absorption_cutoff_hz(100.0, 0.5, 1.0);
+        assert!(
+            snow < bare * 0.7,
+            "full snow cover must damp highs strongly: bare={bare} snow={snow}"
+        );
+        assert!(air_absorption_cutoff_hz(f32::NAN, 0.5, 0.0).is_finite());
+    }
+
+    /// Task 3: valley probes produce at most two bounded, directional,
+    /// low-passed slapback taps whose delays come from the extra path
+    /// length — not a per-sound table.
+    #[test]
+    fn compute_valley_echo_taps_bounds_direction_and_delay() {
+        let listener = [0.0, 0.0, 0.0];
+        let source = [0.0, 0.0, -100.0];
+        let probes = [
+            // Ridge beyond the source on the -Z axis: short extra path.
+            TerrainEchoProbe {
+                distance_blocks: 120.0,
+                azimuth_deg: 180.0,
+            },
+            // Ridge behind the listener on +Z: long extra path.
+            TerrainEchoProbe {
+                distance_blocks: 120.0,
+                azimuth_deg: 0.0,
+            },
+            // Out-of-range probe must be ignored.
+            TerrainEchoProbe {
+                distance_blocks: 30.0,
+                azimuth_deg: 90.0,
+            },
+        ];
+        let taps = compute_valley_echo_taps(listener, source, &probes, FS);
+        assert_eq!(taps.len(), 2, "only two strongest taps survive: {taps:?}");
+        let first = taps[0];
+        let second = taps[1];
+        assert!(
+            (first.delay_samples as f32 - 0.2 * FS as f32).abs() < 2.0,
+            "near ridge should clamp to the 200 ms window: {}",
+            first.delay_samples
+        );
+        assert!(
+            (second.delay_samples as f32 - 0.7 * FS as f32).abs() < 64.0,
+            "far ridge should land near 700 ms: {}",
+            second.delay_samples
+        );
+        assert!(first.delay_samples < second.delay_samples);
+        assert!(first.gain > second.gain, "shorter slapback stays stronger");
+        assert!(first.gain > 0.0 && first.gain <= 0.2);
+        assert!((0.9..=1.1).contains(&(first.direction[2].abs())));
+        assert!(first.direction[2] < 0.0, "first ridge is on -Z");
+        assert!(second.direction[2] > 0.0, "second ridge is on +Z");
+        assert!(
+            first.cutoff_hz >= 900.0 && first.cutoff_hz <= 2_600.0,
+            "tap must be low-passed: {}",
+            first.cutoff_hz
+        );
+        assert!(
+            compute_valley_echo_taps(listener, source, &[], FS).is_empty(),
+            "no probes must mean no echoes"
+        );
+    }
+
+    /// Task 3 integration: installing valley probes on a live engine
+    /// resolves taps, lazily allocates the long echo history, and the echo
+    /// bus stays finite through a full impulse.
+    #[test]
+    fn valley_probes_wire_engine_echo_history() {
+        let mut engine = engine_with([0.0, 0.0, -100.0], listener_at(0.0, 0.0));
+        engine.set_environment(AcousticEnvironment {
+            humidity: 0.5,
+            snow_acoustic_absorption: 0.0,
+            terrain_probes: vec![TerrainEchoProbe {
+                distance_blocks: 120.0,
+                azimuth_deg: 180.0,
+            }],
+        });
+        assert!(
+            engine.terrain_tap_count > 0,
+            "a valid ridge probe must resolve at least one slapback tap"
+        );
+        assert!(
+            !engine.terrain_hist.is_empty(),
+            "the first resolved tap must allocate the long echo history"
+        );
+        let mut out = Vec::new();
+        engine.process(&impulse(32768), &mut out);
+        assert!(out.iter().all(|s| s.is_finite()));
+        assert!(
+            rms(&channel(&out, 0)) > 0.0 || rms(&channel(&out, 1)) > 0.0,
+            "an impulse must still render through the echo-enabled engine"
+        );
+    }
+
+    /// Task 4: `SoundAcousticClass::LongRange` is a smooth inverse-distance
+    /// law with a smooth terminal fade — `Standard` never touches it.
+    #[test]
+    fn long_range_attenuation_inverse_distance_and_smooth_fade() {
+        assert_eq!(
+            long_range_attenuation(40.0, SoundAcousticClass::Standard),
+            1.0
+        );
+        let class = SoundAcousticClass::LongRange {
+            max_range_blocks: 100.0,
+            ref_distance: 10.0,
+        };
+        assert!(
+            (long_range_attenuation(0.0, class) - 1.0).abs() < 1e-6,
+            "coincident long-range source must be unity"
+        );
+        let at_ref2 = long_range_attenuation(10.0, class);
+        assert!(
+            (at_ref2 - 0.5).abs() < 1e-5,
+            "ref_distance is the half-gain point: {at_ref2}"
+        );
+        let before_fade = long_range_attenuation(80.0, class);
+        let inside_fade = long_range_attenuation(95.0, class);
+        let past_end = long_range_attenuation(100.0, class);
+        assert!(inside_fade < before_fade, "terminal fade must reduce gain");
+        assert_eq!(past_end, 0.0, "max_range must be silent");
+        // Fade onset is smooth: gains just inside the window stay positive
+        // and ordered, never a hard step.
+        let a = long_range_attenuation(80.1, class);
+        let b = long_range_attenuation(80.2, class);
+        assert!(a > 0.0 && b > 0.0 && a >= b);
+    }
+
+    /// Task 5: aperture re-projection blends on the great-circle path,
+    /// stays unit-length, and degrades safely for opposite vectors.
+    #[test]
+    fn reproject_diffracted_direction_blends_slerp_and_stays_unit() {
+        let direct = [0.0, 0.0, 1.0];
+        let aperture = [1.0, 0.0, 0.0];
+        let d0 = reproject_diffracted_direction(direct, aperture, 0.0);
+        let d1 = reproject_diffracted_direction(direct, aperture, 1.0);
+        let dm = reproject_diffracted_direction(direct, aperture, 0.5);
+        assert!((d0[2] - 1.0).abs() < 1e-6 && d0[0].abs() < 1e-6);
+        assert!((d1[0] - 1.0).abs() < 1e-6 && d1[2].abs() < 1e-6);
+        let expected = 0.5_f32.sqrt();
+        assert!(
+            (dm[0] - expected).abs() < 1e-4 && (dm[2] - expected).abs() < 1e-4,
+            "45° slerp midpoint: {dm:?}"
+        );
+        let norm = norm3(dm);
+        assert!((norm - 1.0).abs() < 1e-4, "reprojected direction must stay unit");
+        let opposite = reproject_diffracted_direction([1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], 0.5);
+        assert!(opposite.iter().all(|v| v.is_finite()));
+        assert!((norm3(opposite) - 1.0).abs() < 1e-4);
+        let bad = reproject_diffracted_direction([f32::NAN; 3], aperture, 0.5);
+        assert!(bad.iter().all(|v| v.is_finite()));
+    }
+
+    /// Task 6: the two-band elevation pinna is bit-flat at `elev == 0`,
+    /// lifts the presence band overhead, and warms/lowers it below.
+    #[test]
+    fn elevation_pinna_filter_flat_at_zero_and_elevation_shelves() {
+        let input = sine(8_000.0, 8192);
+        let low_input = sine(500.0, 8192);
+        // Flat: exact passthrough, not merely approximately unity.
+        let mut flat = ElevationPinnaFilter::new(FS);
+        flat.settle(1.0, FS);
+        flat.set_elevation(0.0);
+        flat.settle(1.0, FS);
+        let mut out = Vec::with_capacity(input.len());
+        for &s in &input {
+            out.push(flat.process(s));
+        }
+        assert_eq!(
+            out.iter().map(|s| s.to_bits()).collect::<Vec<_>>(),
+            input.iter().map(|s| s.to_bits()).collect::<Vec<_>>(),
+            "elevation 0 must be a bit-exact passthrough"
+        );
+
+        // Overhead: high band lifts, low band tucks slightly.
+        let mut up = ElevationPinnaFilter::new(FS);
+        up.set_elevation(PI * 0.5);
+        up.settle(1.0, FS);
+        let mut hf_out = Vec::new();
+        for &s in &input {
+            hf_out.push(up.process(s));
+        }
+        assert!(
+            rms(&hf_out[2048..]) > rms(&input[2048..]) * 1.15,
+            "overhead 8 kHz must get the presence lift"
+        );
+        let mut lf_out = Vec::new();
+        for &s in &low_input {
+            lf_out.push(up.process(s));
+        }
+        assert!(
+            rms(&lf_out[2048..]) < rms(&low_input[2048..]) * 1.10,
+            "overhead low band must not gain"
+        );
+
+        // Below: high band is cut, low-mid band emphasized.
+        let mut down = ElevationPinnaFilter::new(FS);
+        down.set_elevation(-PI * 0.5);
+        down.settle(1.0, FS);
+        let mut hf_down = Vec::new();
+        for &s in &input {
+            hf_down.push(down.process(s));
+        }
+        assert!(
+            rms(&hf_down[2048..]) < rms(&input[2048..]) * 0.85,
+            "below 8 kHz must be warm-filtered"
+        );
+        let mut lf_down = Vec::new();
+        for &s in &low_input {
+            lf_down.push(down.process(s));
+        }
+        assert!(
+            rms(&lf_down[2048..]) > rms(&low_input[2048..]) * 1.10,
+            "below low-mid band must be emphasized"
+        );
+    }
+
+    /// Task 1 integration: a 100 m source's direct arrival lands at
+    /// `dist / c` — the FIFO carries the beyond-24 m part while the history
+    /// ring keeps only the near-field delay.
+    #[test]
+    fn distant_source_arrival_delay_matches_speed_of_sound() {
+        let listener = listener_at(0.0, 0.0);
+        let mut engine = engine_with([0.0, 0.0, 100.0], listener);
+        let mut out = Vec::new();
+        engine.process(&impulse(32768), &mut out);
+        let l = channel(&out, 0);
+        let peak = peak_index(&l);
+        let expected = (100.0 / SPEED_OF_SOUND_M_S * FS as f32) as usize;
+        assert!(
+            peak.abs_diff(expected) < 80,
+            "100 m impulse must arrive at ~{expected} samples, got {peak}"
+        );
+        assert!(
+            rms(&l[..expected.saturating_sub(200)]) < rms(&l[expected - 40..expected + 40]) * 0.5,
+            "distant source must stay silent before its arrival"
+        );
+    }
+
+    /// Task 4 integration: a `volume > 1`-style long-range class stays
+    /// audible past the vanilla linear range bound while `Standard` goes
+    /// silent at the same bound.
+    #[test]
+    fn long_range_class_stays_audible_past_vanilla_bound() {
+        let listener = listener_at(0.0, 0.0);
+        let source = SoundSource {
+            position: [0.0, 0.0, 40.0],
+            ..SoundSource::default()
+        };
+        let mut standard = engine_with(source.position, listener);
+        standard.set_max_range(32.0);
+        let mut long = engine_with(source.position, listener);
+        long.set_max_range(32.0);
+        long.set_acoustic_class(SoundAcousticClass::LongRange {
+            max_range_blocks: 64.0,
+            ref_distance: 16.0,
+        });
+        let standard_loud = standard.subtitle_cue().loudness;
+        let long_loud = long.subtitle_cue().loudness;
+        assert!(
+            standard_loud < 0.05,
+            "standard voice must fade at the vanilla bound: {standard_loud}"
+        );
+        assert!(
+            long_loud > 0.2,
+            "long-range voice must remain audible at 40 m: {long_loud}"
+        );
+    }
+
+    /// Task 6 integration + Off guarantee: even with every next-gen input
+    /// installed, `SpatialAudioPreset::Off` is a bit-exact mono→stereo
+    /// copy with zero DSP state touched.
+    #[test]
+    fn off_preset_stays_bit_clean_vanilla_with_next_gen_inputs() {
+        let mut engine = SpatialAudioEngine::new(FS, SpatialAudioPreset::Off);
+        engine.set_listener(listener_at(30.0, -20.0));
+        engine.set_source(SoundSource {
+            position: [10.0, -5.0, 80.0],
+            velocity: [1.0, 0.0, 0.0],
+        });
+        engine.set_environment(AcousticEnvironment {
+            humidity: 1.0,
+            snow_acoustic_absorption: 1.0,
+            terrain_probes: vec![TerrainEchoProbe {
+                distance_blocks: 200.0,
+                azimuth_deg: 45.0,
+            }],
+        });
+        engine.set_acoustic_class(SoundAcousticClass::LongRange {
+            max_range_blocks: 500.0,
+            ref_distance: 8.0,
+        });
+        let input: Vec<f32> = (0..2048)
+            .map(|i| ((i as f32) * 0.013).sin() * 0.37)
+            .collect();
+        let mut out = Vec::new();
+        engine.process(&input, &mut out);
+        assert_eq!(out.len(), input.len() * 2);
+        for (i, &s) in input.iter().enumerate() {
+            assert_eq!(
+                out[2 * i].to_bits(),
+                s.to_bits(),
+                "Off left channel must be bit-exact at sample {i}"
+            );
+            assert_eq!(
+                out[2 * i + 1].to_bits(),
+                s.to_bits(),
+                "Off right channel must be bit-exact at sample {i}"
+            );
+        }
     }
 }
