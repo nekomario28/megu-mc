@@ -4885,7 +4885,8 @@ pub const PORTAL_STENCIL_WGSL: &str = r#"
 struct PortalGate {
     view_proj: mat4x4<f32>,
     camera_pos: vec4<f32>,
-    aperture: array<vec2<f32>, 4>,
+    aperture_01: vec4<f32>,
+    aperture_23: vec4<f32>,
     params: vec4<f32>,
 };
 struct PortalPassUniforms {
@@ -4915,7 +4916,13 @@ const PORTAL_QUAD_ORDER: array<u32, 6> = array<u32, 6>(
     var corner = vec2<f32>(2.0, 2.0);
     if gate < portal.header.x {
         let index = PORTAL_QUAD_ORDER[min(vertex, 5u)];
-        corner = portal.gates[gate].aperture[index];
+        let g = portal.gates[gate];
+        switch index {
+            case 0u: { corner = g.aperture_01.xy; }
+            case 1u: { corner = g.aperture_01.zw; }
+            case 2u: { corner = g.aperture_23.xy; }
+            default: { corner = g.aperture_23.zw; }
+        }
     }
     var out: PortalVertexOut;
     out.position = vec4<f32>(corner, 0.0, 1.0);

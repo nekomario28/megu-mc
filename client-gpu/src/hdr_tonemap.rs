@@ -318,10 +318,11 @@ pub fn exposure_multiplier(adapted_ev: f32, config: &HdrTonemapConfig) -> f32 {
 // ---------------------------------------------------------------------------
 
 fn mat3_vec(m: [[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+    // Column-major (`m[col][row]`), matching WGSL `mat3x3<f32>(col0, col1, col2) * v`.
     [
-        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
-        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
-        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+        m[0][0] * v[0] + m[1][0] * v[1] + m[2][0] * v[2],
+        m[0][1] * v[0] + m[1][1] * v[1] + m[2][1] * v[2],
+        m[0][2] * v[0] + m[1][2] * v[1] + m[2][2] * v[2],
     ]
 }
 
@@ -962,7 +963,9 @@ impl HdrPostPipeline {
         let hist_storage = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("hdr-histogram-bins"),
             size: hist_bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let hist_readback = device.create_buffer(&wgpu::BufferDescriptor {

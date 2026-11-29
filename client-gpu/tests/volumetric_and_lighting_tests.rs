@@ -257,10 +257,12 @@ fn readback_rgba16(
     out
 }
 
-/// Upload `f32` depth data into a `Depth32Float` texture through a staging
-/// buffer (`copy_buffer_to_texture` is the supported depth-upload path).
+/// Upload `f32` depth data into a `Depth32Float` texture via a fullscreen
+/// depth-write pass (WebGPU/wgpu forbids `copy_buffer_to_texture` directly onto
+/// `Depth32Float`).
 fn upload_depth_f32(
     device: &wgpu::Device,
+    queue: &wgpu::Queue,
     encoder: &mut wgpu::CommandEncoder,
     texture: &wgpu::Texture,
     width: u32,
@@ -268,32 +270,32 @@ fn upload_depth_f32(
     depths: &[f32],
 ) {
     assert_eq!(depths.len(), (width * height) as usize);
-    let bytes = bytemuck::cast_slice(depths);
-    let staging = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("depth-staging"),
-        size: bytes.len() as u64,
-        usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
-        mapped_at_creation: true,
-    });
-    {
-        let mut view = staging.slice(..).get_mapped_range_mut().expect("mapped staging range");
-        view.copy_from_slice(bytes);
-    }
-    staging.unmap();
-    encoder.copy_buffer_to_texture(
-        wgpu::TexelCopyBufferInfo {
-            buffer: &staging,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: Some(height),
-            },
+    let src_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("depth-upload-r32f"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
         },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R32Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
         wgpu::TexelCopyTextureInfo {
-            texture,
+            texture: &src_tex,
             mip_level: 0,
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
+        },
+        bytemuck::cast_slice(depths),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width * 4),
+            rows_per_image: Some(height),
         },
         wgpu::Extent3d {
             width,
@@ -301,6 +303,99 @@ fn upload_depth_f32(
             depth_or_array_layers: 1,
         },
     );
+    const DEPTH_BLIT_WGSL: &str = r#"
+@group(0) @binding(0) var src: texture_2d<f32>;
+@vertex fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    let x = f32(i32(vid & 1u) * 4 - 1);
+    let y = f32(i32((vid >> 1u) & 1u) * 4 - 1);
+    return vec4<f32>(x, y, 0.0, 1.0);
+}
+@fragment fn fs_main(@builtin(position) pos: vec4<f32>) -> @builtin(frag_depth) f32 {
+    return textureLoad(src, vec2<i32>(i32(pos.x), i32(pos.y)), 0).r;
+}
+"#;
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("depth-upload-blit"),
+        source: wgpu::ShaderSource::Wgsl(DEPTH_BLIT_WGSL.into()),
+    });
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("depth-upload-bgl"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        }],
+    });
+    let src_view = src_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("depth-upload-bg"),
+        layout: &bgl,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::TextureView(&src_view),
+        }],
+    });
+    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("depth-upload-pl"),
+        bind_group_layouts: &[Some(&bgl)],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("depth-upload-pipeline"),
+        layout: Some(&pl),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Always),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+    let dst_view = texture.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2),
+        base_array_layer: 0,
+        array_layer_count: Some(1),
+        ..Default::default()
+    });
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("depth-upload-pass"),
+        color_attachments: &[],
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: &dst_view,
+            depth_ops: Some(wgpu::Operations {
+                load: wgpu::LoadOp::Clear(1.0),
+                store: wgpu::StoreOp::Store,
+            }),
+            stencil_ops: None,
+        }),
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    pass.set_pipeline(&pipeline);
+    pass.set_bind_group(0, &bg, &[]);
+    pass.draw(0..3, 0..1);
 }
 
 #[test]
@@ -340,7 +435,7 @@ fn gpu_cave_skylight_aperture_shaft_vs_solid_roof() {
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Depth32Float,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
     let shadow_view = shadow_tex.create_view(&wgpu::TextureViewDescriptor {
@@ -376,7 +471,7 @@ fn gpu_cave_skylight_aperture_shaft_vs_solid_roof() {
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Depth32Float,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
     let scene_depth_view = scene_depth_tex.create_view(&wgpu::TextureViewDescriptor {
@@ -411,8 +506,8 @@ fn gpu_cave_skylight_aperture_shaft_vs_solid_roof() {
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("volumetric-test-encoder"),
     });
-    upload_depth_f32(device, &mut encoder, &shadow_tex, SMAP, SMAP, &depths);
-    upload_depth_f32(device, &mut encoder, &scene_depth_tex, W, H, &scene_depths);
+    upload_depth_f32(device, queue, &mut encoder, &shadow_tex, SMAP, SMAP, &depths);
+    upload_depth_f32(device, queue, &mut encoder, &scene_depth_tex, W, H, &scene_depths);
 
     // --- Frame: camera inside the cave below the ceiling, aimed up at the
     // aperture. water_level_y = 3.0 puts the whole scattering sheet below
