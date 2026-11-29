@@ -3940,17 +3940,20 @@ fn add_vanilla_flat_hanging(mesh: &mut ExtrudedMesh, spec: EntityRigSpec, pose: 
 }
 
 /// Dropped item / item display / generic throwable item placeholder: a small
-/// bobbing, rotating item prism with a bright edge cap.
+/// tilted item prism with a bright edge cap. Its bob and spin are the
+/// `ItemEntityRenderer` transform (`dropped_item_pose`), not pose geometry.
 fn add_vanilla_item_entity(mesh: &mut ExtrudedMesh, spec: EntityRigSpec, pose: EntityRigPose) {
     use EntityRigPart::*;
     let w = spec.width.max(0.25);
     let h = spec.height.max(0.25);
-    let bob = (pose.base.age_ticks * 0.45).sin() * h * 0.08;
-    let spin = pose.base.age_ticks * 0.55;
-    add_tinted(mesh, spec, pose, Core, [0.0, h * 0.55 + bob, 0.0], [w * 0.62, h * 0.20, w * 0.62],
-        [0.0, h * 0.55, 0.0], [0.20, spin, 0.0], 0.0, 82);
-    add_tinted(mesh, spec, pose, Shell, [0.0, h * 0.58 + bob, 0.0], [w * 0.68, h * 0.055, w * 0.68],
-        [0.0, h * 0.55, 0.0], [0.20, spin, 0.0], 0.0, 83);
+    // No bob or spin here: `ItemEntityRenderer` owns both, and the staging
+    // loop applies the vanilla `getSpin` / bob pair as a rigid transform of
+    // this mesh (`dropped_item_pose`). A second, pose-driven copy would
+    // double-rotate the drop the moment `age_ticks` starts advancing.
+    add_tinted(mesh, spec, pose, Core, [0.0, h * 0.55, 0.0], [w * 0.62, h * 0.20, w * 0.62],
+        [0.0, h * 0.55, 0.0], [0.20, 0.0, 0.0], 0.0, 82);
+    add_tinted(mesh, spec, pose, Shell, [0.0, h * 0.58, 0.0], [w * 0.68, h * 0.055, w * 0.68],
+        [0.0, h * 0.55, 0.0], [0.20, 0.0, 0.0], 0.0, 83);
 }
 
 /// Ominous item spawner: rotating tiny cage with a glowing item core.
@@ -4317,6 +4320,157 @@ fn build_aquatic_proxy(mesh: &mut ExtrudedMesh, spec: EntityRigSpec, pose: Entit
         add(mesh, spec, pose, part, [side * w * 0.40, h * 0.44, 0.0],
             [w * 0.15, h * spec.proportions.limbs, w * 0.35], pivot, [0.0; 3], 0.0);
     }
+}
+
+/// `Axis.YP.rotation(radians)` in the row-major form
+/// [`ExtrudedMesh::affine`] consumes (`p' = m * u`). Determinant `+1`, so
+/// quad winding and outward normals survive the transform.
+pub fn rotation_y(radians: f32) -> [[f32; 3]; 3] {
+    let angle = finite_or_zero(radians);
+    let (sin, cos) = angle.sin_cos();
+    [[cos, 0.0, sin], [0.0, 1.0, 0.0], [-sin, 0.0, cos]]
+}
+
+/// Vanilla entity orientation for one body yaw, as the matrix
+/// [`ExtrudedMesh::affine`] applies.
+///
+/// `LivingEntityRenderer.setupRotations` opens with
+/// `poseStack.mulPose(Axis.YP.rotationDegrees(180.0F - rotationYaw))` and
+/// `LivingEntityRenderer.render` multiplies `poseStack.scale(-1.0F, -1.0F,
+/// 1.0F)` in before `scale(entity.getScale(), ...)`. Both mirror axes of that
+/// `scale` are already baked into the rig templates this module authors, so
+/// only the rotation is left to apply here:
+///
+/// * **Y** — every rig authors its feet at `y = 0` and grows upward (the fox
+///   legs span `0 ..= h*0.42`), where Vanilla model space carries the feet at
+///   `y = 24` and the head at `y = 0`.
+/// * **X** — the biped authors `LeftArm` at `-x` (`build_biped_proxy`), i.e.
+///   Vanilla's *mirrored* model space: `HumanoidModel` places `leftArm` at
+///   `+5` and the `scale(-1, -1, 1)` keeps it at `+5` in world space, while
+///   this rig's `-x` part lands on `+x` once the `180 - yaw` rotation below
+///   negates it. Quadruped/fox rigs independently confirm the `-Z` front
+///   (`add_fox`'s snout at `-w*0.60`), which is also Vanilla model space's
+///   front.
+///
+/// The rig template therefore already *is* Vanilla model space with
+/// `scale(-1, -1, 1)` folded in, and Vanilla's composition
+/// `R_y(180 - yaw) * scale(-1, -1, 1)` collapses to plain `R_y(180 - yaw)`
+/// here. Applying the mirror again would flip the matrix's determinant to
+/// `-1` and invert every quad's winding and normal for no parity gain. The
+/// surviving rotation puts a `-Z`-front rig at `(-sin yaw, 0, cos yaw)` —
+/// south at yaw `0`, west at yaw `90`, north at `180`.
+pub fn entity_rig_orientation(yaw_deg: f32) -> [[f32; 3]; 3] {
+    let yaw = if yaw_deg.is_finite() { yaw_deg } else { 0.0 };
+    rotation_y((180.0 - yaw).to_radians())
+}
+
+/// Vanilla `ItemTransforms` default `ground` scale — `item/generated.json`
+/// declares the same `0.5` (block items declare `0.25`). Only the
+/// `ItemEntityRenderer` transform terms consume it here (the
+/// `0.25F * ground.scale.y` lift); the dropped-item proxy box itself stays
+/// the collision cube until the item-model pipeline owns the geometry.
+pub const DROPPED_ITEM_GROUND_SCALE: f32 = 0.5;
+
+/// Vanilla `ItemEntityRenderer.renderMultipleFromCount` layer pitch for the
+/// flat (`!isGui3d`) presentation: `0.09375` blocks, i.e. 1.5 model units.
+pub const DROPPED_ITEM_LAYER_PITCH: f32 = 0.09375;
+
+/// Vanilla `getSeedForItemStack`: `Item.getId(item) + stack.getDamageValue()`,
+/// or `187` for an empty stack. The decoded item stack Megu carries exposes
+/// the item id only, so the damage term contributes `0`.
+pub fn dropped_item_seed(item_id: i32) -> i32 {
+    if item_id <= 0 {
+        187
+    } else {
+        item_id
+    }
+}
+
+/// Vanilla `ItemEntityRenderer.getRenderedAmount`: one dropped stack draws
+/// `1/2/3/4/5` item models for a count of `<=1 / <=16 / <=32 / <=48 / else`.
+pub fn dropped_item_layer_count(stack_count: i32) -> u8 {
+    match stack_count {
+        ..=1 => 1,
+        2..=16 => 2,
+        17..=32 => 3,
+        33..=48 => 4,
+        _ => 5,
+    }
+}
+
+/// Vanilla `ItemEntityRenderer.render` animation terms for a dropped item.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DroppedItemPose {
+    /// Entity-space Y lift applied before the spin:
+    /// `Mth.sin((age + partial)/10 + bobOffs)*0.1 + 0.1 + 0.25*ground.scale.y`.
+    pub lift_y: f32,
+    /// Yaw in radians, applied after the lift (`mulPose(Axis.YP.rotation(...))`).
+    pub spin_rad: f32,
+}
+
+/// Vanilla `ItemEntity.getSpin` / `ItemEntityRenderer.render` bob. `bob_off`
+/// is the per-entity `random.nextFloat() * 2PI` the server assigns at spawn.
+pub fn dropped_item_pose(age_ticks: f32, partial: f32, bob_off: f32) -> DroppedItemPose {
+    let clock = finite_or_zero(age_ticks) + finite_or_zero(partial);
+    let bob_off = finite_or_zero(bob_off);
+    let bob = (clock / 10.0 + bob_off).sin() * 0.1 + 0.1;
+    DroppedItemPose {
+        lift_y: bob + 0.25 * DROPPED_ITEM_GROUND_SCALE,
+        spin_rad: clock / 20.0 + bob_off,
+    }
+}
+
+/// `java.util.Random` as `RandomSource.create(seed)` drives it: the 48-bit
+/// LCG with the constructor's `seed ^ 0x5DEECE66D` scramble, so
+/// `next_float` reproduces the `next(24) / 2^24` stream Vanilla's
+/// `renderMultipleFromCount` jitter consumes.
+struct JavaRandom {
+    seed: u64,
+}
+
+impl JavaRandom {
+    const MULTIPLIER: u64 = 0x5DEECE66D;
+    const ADDEND: u64 = 0xB;
+    const MASK: u64 = (1 << 48) - 1;
+
+    fn new(seed: i32) -> Self {
+        Self {
+            seed: (seed as i64 as u64 ^ Self::MULTIPLIER) & Self::MASK,
+        }
+    }
+
+    fn next_float(&mut self) -> f32 {
+        self.seed = self
+            .seed
+            .wrapping_mul(Self::MULTIPLIER)
+            .wrapping_add(Self::ADDEND)
+            & Self::MASK;
+        ((self.seed >> 24) as u32) as f32 / ((1_u32 << 24) as f32)
+    }
+}
+
+/// Entity-space offset of layer `index` in Vanilla's flat
+/// `renderMultipleFromCount` loop, for a stack drawn as `count` layers.
+///
+/// The stack is pre-translated by `-pitch*(n-1)*0.5` and each layer then steps
+/// `+pitch` along Z, which is the same as centring layer `index` at
+/// `(index - (n-1)/2) * pitch`. Layers after the first also take a
+/// deterministic `(rand*2 - 1) * 0.15 * 0.5` jitter on X and Y, in that order,
+/// with Z left at `0` — the `!isGui3d` branch `item/generated` models take.
+pub fn dropped_item_layer_offsets(count: u8, seed: i32) -> Vec<[f32; 3]> {
+    let layers = usize::from(count.clamp(1, 5));
+    let mut random = JavaRandom::new(seed);
+    let mut offsets = Vec::with_capacity(layers);
+    for index in 0..layers {
+        let mut offset = [0.0_f32; 3];
+        if index > 0 {
+            offset[0] = (random.next_float() * 2.0 - 1.0) * 0.15 * 0.5;
+            offset[1] = (random.next_float() * 2.0 - 1.0) * 0.15 * 0.5;
+        }
+        offset[2] = (index as f32 - (layers as f32 - 1.0) * 0.5) * DROPPED_ITEM_LAYER_PITCH;
+        offsets.push(offset);
+    }
+    offsets
 }
 
 fn build_projectile_or_item_proxy(mesh: &mut ExtrudedMesh, spec: EntityRigSpec, pose: EntityRigPose) {

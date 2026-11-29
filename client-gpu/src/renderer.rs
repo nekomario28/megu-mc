@@ -4723,8 +4723,10 @@ pub fn vanilla_light_brightness(block_light: u8, sky_light: u8, daylight_factor:
 /// composite-lit fallback stream whose RGB tint is modulated by
 /// [`vanilla_light_brightness`] — `Shadows: Off` frames then keep the
 /// same dark-cave/torch-bright response the receiver path gives
-/// `Shadows: On`. Each quad samples world light once at its centroid,
-/// so the two streams can never disagree on the sample.
+/// `Shadows: On`. Each quad resolves one light — the mesh's pre-packed
+/// entity `(block, sky)` when the staging loop supplies it, otherwise one
+/// world-light sample at the quad centroid — so the two streams can never
+/// disagree on the sample.
 #[derive(Default)]
 pub struct EntityBerGeometry {
     pub lit_vertices: Vec<LitTerrainVertex>,
@@ -4733,8 +4735,23 @@ pub struct EntityBerGeometry {
     pub indices: Vec<u32>,
 }
 
-/// One staged entity/BER mesh plus its optional normalized atlas UV window.
-pub type TexturedEntityBerMesh<'a> = (&'a ExtrudedMesh, [f32; 3], [f32; 3], Option<[f32; 4]>);
+/// One staged entity/BER mesh plus its optional normalized atlas UV window
+/// and its optional pre-packed `(block_light, sky_light)` sample.
+///
+/// Vanilla samples light **once per entity** — `EntityRenderer.getPackedLightCoords`
+/// packs one `(getBlockLightLevel, getSkyLightLevel)` pair at
+/// `BlockPos.containing(getLightProbePosition(partial))`, which is the eye
+/// position, and `LivingEntityRenderer.render` forwards that single int to
+/// the model and every layer. `Some(light)` therefore stamps one packed light
+/// on every vertex of the mesh, and `None` keeps the per-quad centroid
+/// sampler for meshes that have no entity to sample for (contact shadows).
+pub type TexturedEntityBerMesh<'a> = (
+    &'a ExtrudedMesh,
+    [f32; 3],
+    [f32; 3],
+    Option<[f32; 4]>,
+    Option<(u8, u8)>,
+);
 
 /// Whether `rect` is a finite, normalized atlas window. Entity-sheet UVs are
 /// already normalized by their own `BoxUv` texture size, so this rectangle is
@@ -4772,7 +4789,7 @@ pub fn build_entity_ber_geometry_into(
         out,
         meshes
             .iter()
-            .map(|&(mesh, origin, tint)| (mesh, origin, tint, None)),
+            .map(|&(mesh, origin, tint)| (mesh, origin, tint, None, None)),
         sample_light,
         daylight_factor,
     );
@@ -4780,7 +4797,15 @@ pub fn build_entity_ber_geometry_into(
 
 fn build_entity_ber_geometry_mapped_into<'a>(
     out: &mut EntityBerGeometry,
-    meshes: impl IntoIterator<Item = (&'a ExtrudedMesh, [f32; 3], [f32; 3], Option<[f32; 4]>)>,
+    meshes: impl IntoIterator<
+        Item = (
+            &'a ExtrudedMesh,
+            [f32; 3],
+            [f32; 3],
+            Option<[f32; 4]>,
+            Option<(u8, u8)>,
+        ),
+    >,
     sample_light: &mut impl FnMut(f32, f32, f32) -> (u8, u8),
     daylight_factor: f32,
 ) {
@@ -4788,7 +4813,7 @@ fn build_entity_ber_geometry_mapped_into<'a>(
     out.lit_indices.clear();
     out.vertices.clear();
     out.indices.clear();
-    'meshes: for (mesh, origin, tint, uv_rect) in meshes {
+    'meshes: for (mesh, origin, tint, uv_rect, mesh_light) in meshes {
         if !origin.iter().chain(tint.iter()).all(|v| v.is_finite())
             || uv_rect.is_some_and(|rect| !valid_entity_atlas_uv_rect(rect))
         {
@@ -4818,7 +4843,10 @@ fn build_entity_ber_geometry_mapped_into<'a>(
                 positions.iter().map(|p| p[1]).sum::<f32>() * 0.25,
                 positions.iter().map(|p| p[2]).sum::<f32>() * 0.25,
             ];
-            let (block_light, sky_light) = sample_light(centroid[0], centroid[1], centroid[2]);
+            let (block_light, sky_light) = match mesh_light {
+                Some(packed) => packed,
+                None => sample_light(centroid[0], centroid[1], centroid[2]),
+            };
             if !lit_full {
                 let base = out.lit_vertices.len() as u32;
                 for position in positions {
@@ -4984,6 +5012,60 @@ mod entity_lighting_tests {
         assert!(vertices[4..].iter().all(|v| v.normal == [0.0, 0.0, -1.0]));
     }
 
+    /// `EntityRenderer.getPackedLightCoords` packs **one** light per entity at
+    /// the light-probe (eye) position and hands that single int to the whole
+    /// model. A packed mesh light must therefore win over the per-quad
+    /// centroid sampler for every quad, however far apart they are: a rig
+    /// straddling a `block 15 / sky 0` floor edge keeps one identical
+    /// `light_attr` from feet to head instead of a split-lit model.
+    #[test]
+    fn packed_entity_light_overrides_the_per_quad_centroid_sampler() {
+        let mesh = ExtrudedMesh {
+            quads: vec![
+                quad(0.0, [0.0, 1.0, 0.0], -1), // feet
+                quad(1.8, [0.0, 1.0, 0.0], -1), // head, 1.8 blocks up
+            ],
+        };
+        let mut geometry = EntityBerGeometry::default();
+        build_entity_ber_geometry_mapped_into(
+            &mut geometry,
+            [(&mesh, [4.0, 0.0, 8.0], [1.0; 3], None, Some((15, 0)))],
+            // A sampler that would split the two quads if it were consulted.
+            &mut |_, y, _| if y < 1.0 { (15, 0) } else { (0, 15) },
+            1.0,
+        );
+        // `sky_light` is 0 here, so the packed word is the block nibble alone.
+        let packed = 15_u32 << 5;
+        assert_eq!(geometry.lit_vertices.len(), 8);
+        assert!(geometry.lit_vertices.iter().all(|v| v.light_attr == packed));
+        // The composite fallback stream consumes the same sample, so
+        // `Shadows: Off` cannot disagree with the receiver path.
+        assert_eq!(geometry.vertices.len(), 8);
+    }
+
+    /// The centroid sampler still owns meshes with no entity behind them —
+    /// contact shadows keep per-quad light.
+    #[test]
+    fn unsupplied_mesh_light_falls_back_to_the_centroid_sampler() {
+        let mesh = ExtrudedMesh {
+            quads: vec![
+                quad(0.0, [0.0, 1.0, 0.0], -1),
+                quad(2.0, [0.0, 1.0, 0.0], -1),
+            ],
+        };
+        let mut geometry = EntityBerGeometry::default();
+        build_entity_ber_geometry_mapped_into(
+            &mut geometry,
+            [(&mesh, [0.0; 3], [1.0; 3], None, None)],
+            &mut |_, y, _| if y < 1.0 { (0, 0) } else { (14, 15) },
+            1.0,
+        );
+        assert!(geometry.lit_vertices[..4].iter().all(|v| v.light_attr == 0));
+        assert!(geometry.lit_vertices[4..]
+            .iter()
+            .all(|v| v.light_attr == ((14 << 5) | (15 << 9))));
+    }
+
     #[test]
     fn textured_entity_uvs_remap_into_atlas_rect_without_losing_material_flag() {
         let mut source = quad(0.0, [0.0, 1.0, 0.0], -1);
@@ -4994,7 +5076,7 @@ mod entity_lighting_tests {
         let mut geometry = EntityBerGeometry::default();
         build_entity_ber_geometry_mapped_into(
             &mut geometry,
-            [(&mesh, [0.0; 3], [1.0; 3], Some([0.2, 0.3, 0.6, 0.9]))],
+            [(&mesh, [0.0; 3], [1.0; 3], Some([0.2, 0.3, 0.6, 0.9]), None)],
             &mut |_, _, _| (0, 15),
             1.0,
         );
@@ -5021,7 +5103,7 @@ mod entity_lighting_tests {
         let mut geometry = EntityBerGeometry::default();
         build_entity_ber_geometry_mapped_into(
             &mut geometry,
-            [(&mesh, [0.0; 3], [1.0; 3], Some(atlas_rect))],
+            [(&mesh, [0.0; 3], [1.0; 3], Some(atlas_rect), None)],
             &mut |_, _, _| (0, 15),
             1.0,
         );
@@ -5054,6 +5136,7 @@ mod entity_lighting_tests {
                 [0.0; 3],
                 [1.0; 3],
                 Some([0.2, f32::NAN, 0.6, 0.9]),
+                None,
             )],
             &mut |_, _, _| (0, 15),
             1.0,

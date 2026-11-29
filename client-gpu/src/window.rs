@@ -53,7 +53,8 @@ use megu_client_mesh::builtin_shadow_wgsl::{
 use megu_client_mesh::entity_rig::build_entity_rig_mesh_with_mouth_item;
 use megu_client_mesh::entity_rig::{
     EntityPose, EntityRigArchetype, EntityRigPose, EntityRigSpec, build_entity_rig_mesh_with_pose,
-    classify_entity_rig_or_fallback,
+    classify_entity_rig_or_fallback, dropped_item_layer_count, dropped_item_layer_offsets,
+    dropped_item_pose, dropped_item_seed, entity_rig_orientation, rotation_y,
 };
 use megu_client_mesh::mesher::classify_vanilla_ber;
 use megu_client_mesh::tactile_effects::{
@@ -2496,6 +2497,9 @@ impl Default for LiveEntityRenderCache {
 #[derive(Clone, Copy, Debug, Default)]
 struct EntityInterpolation {
     initialized: bool,
+    /// First staging pass for this entity — seeds the dropped-item `age`
+    /// (`Entity.tickCount`, which the wire never carries).
+    first_seen: Option<Instant>,
     position: [f64; 3],
     target_position: [f64; 3],
     body_yaw: f32,
@@ -2572,6 +2576,7 @@ fn interpolate_entity(
     });
     let target = EntityInterpolation {
         initialized: true,
+        first_seen: sample.first_seen,
         position: target_position,
         target_position,
         body_yaw: tracked.map_or(0.0, |entity| entity.yaw_deg),
@@ -2614,6 +2619,9 @@ fn interpolate_entity(
         sample.hurt_ticks += (target.hurt_ticks - sample.hurt_ticks) * amount;
         sample.limb_swing_amount +=
             (target.limb_swing_amount - sample.limb_swing_amount) * amount;
+    }
+    if sample.first_seen.is_none() {
+        sample.first_seen = Some(Instant::now());
     }
     *sample
 }
@@ -4371,7 +4379,7 @@ impl GpuApp {
         // Pass 1 mutates the caches (new/pose-changed meshes only); pass
         // 2 then borrows them immutably to assemble the draw list — the
         // renderer consumes `&ExtrudedMesh` refs so no mesh is cloned.
-        let mut entity_refs: Vec<(i32, [f32; 3], [f32; 3])> = Vec::new();
+        let mut entity_refs: Vec<LiveEntityRef> = Vec::new();
         // Vanilla keeps the vehicle the local player rides drawn even when
         // its box misses the frustum (`hasIndirectPassenger`).
         let ridden = live.riding_vehicle_id();
@@ -4420,7 +4428,7 @@ impl GpuApp {
         }
         // Do not render the model around its own first-person camera.
         if let Some(camera_id) = live.world.camera_entity_id {
-            entity_refs.retain(|(eid, _, _)| *eid != camera_id);
+            entity_refs.retain(|(eid, _, _, _)| *eid != camera_id);
         }
         // Grounded contact shadows ride the same lit entity/BER list —
         // each quad samples world light at its centroid through the same
@@ -4430,7 +4438,7 @@ impl GpuApp {
         cache.staged_entity_ids.clear();
         cache
             .staged_entity_ids
-            .extend(entity_refs.iter().map(|(eid, _, _)| *eid));
+            .extend(entity_refs.iter().map(|(eid, _, _, _)| *eid));
         stage_contact_shadow_quads(
             live,
             entity_shadows,
@@ -4482,26 +4490,30 @@ impl GpuApp {
                 + animated_ber_refs.len()
                 + cache.contact_shadow_quads.len(),
         );
-        for (eid, origin, tint) in entity_refs {
+        for (eid, origin, tint, light) in entity_refs {
             if let Some((_, mesh)) = cache.entity_meshes.get(&eid) {
                 let layers = cache.entity_visuals.get(&eid).map(|(_, layers)| layers);
                 let base_uv = layers.and_then(|layers| layers.base_uv);
-                meshes.push((mesh, origin, tint, base_uv));
+                // One packed light for the model and for every layer over it —
+                // Vanilla forwards the entity's single `getPackedLightCoords`
+                // int to the model and each layer.
+                meshes.push((mesh, origin, tint, base_uv, Some(light)));
                 if let Some(layers) = layers {
                     for overlay in &layers.overlays {
-                        meshes.push((mesh, origin, overlay.tint, Some(overlay.uv)));
+                        meshes.push((mesh, origin, overlay.tint, Some(overlay.uv), Some(light)));
                     }
                 }
             }
         }
         for (shadow_mesh, tint) in &cache.contact_shadow_quads {
             // Positions are already world-space (`floor_top + 0.015`), so
-            // the staging origin stays at zero.
-            meshes.push((shadow_mesh, [0.0, 0.0, 0.0], *tint, None));
+            // the staging origin stays at zero. A shadow has no entity to
+            // sample for, so it keeps the per-quad centroid light.
+            meshes.push((shadow_mesh, [0.0, 0.0, 0.0], *tint, None, None));
         }
         for (slot, origin, tint, uv) in ber_refs {
             if let Some(mesh) = cache.ber_meshes[slot].as_ref() {
-                meshes.push((mesh, origin, tint, uv));
+                meshes.push((mesh, origin, tint, uv, None));
             }
         }
         for (pos, tint, uv) in animated_ber_refs {
@@ -4511,6 +4523,7 @@ impl GpuApp {
                     [pos[0] as f32, pos[1] as f32, pos[2] as f32],
                     tint,
                     uv,
+                    None,
                 ));
             }
         }
@@ -14570,6 +14583,40 @@ fn subworld_helm_cmd_active(cmd: &SubWorldHelmCmd) -> bool {
 /// Vanilla fox entity type id — the only rig with a held mouth slot.
 const FOX_ENTITY_TYPE_ID: u16 = 42;
 
+/// Vanilla dropped-item entity type id (`minecraft:item`, protocol 767).
+const ITEM_ENTITY_TYPE_ID: u16 = 58;
+
+/// Vanilla `ItemEntity.<init>`: `random.nextFloat() * 2PI` from the entity's
+/// own random source, which the server never sends. The golden-ratio walk
+/// stands in for it — stable per entity id, uniform over `[0, 2PI)`, and
+/// distinct per dropped stack, so two drops of one item no longer bob in
+/// lockstep.
+fn dropped_item_bob_off(eid: i32) -> f32 {
+    let phase = (f64::from(eid as u32) * 0.618_033_988_749_895).fract() as f32;
+    phase * std::f32::consts::TAU
+}
+
+/// Vanilla shared-flags bit 0 (`Entity.isOnFire`) from the latest
+/// `set_entity_data` for `eid`.
+fn live_entity_on_fire(live: &LiveSession, eid: i32) -> bool {
+    live.entity_metadata
+        .get(&eid)
+        .and_then(|meta| meta.flags)
+        .is_some_and(|flags| flags & 0x01 != 0)
+}
+
+/// Vanilla `EntityRenderer.getPackedLightCoords`: one packed light per entity,
+/// sampled at `BlockPos.containing(getLightProbePosition(partial))` —
+/// `Entity.getLightProbePosition` is `getEyePosition`, so the probe is the eye
+/// and not any quad of the model. `Entity.getBlockLightLevel` short-circuits
+/// to `15` while `isOnFire()`, which is why a burning mob stays fully lit
+/// inside unlit terrain.
+fn entity_packed_light(live: &LiveSession, eid: i32, feet: [f32; 3], on_fire: bool) -> (u8, u8) {
+    let eye = feet[1] + live.world.entity_eye_height(eid).unwrap_or(1.62);
+    let (block, sky) = sample_live_entity_light(live, feet[0], eye, feet[2]);
+    (if on_fire { 15 } else { block }, sky)
+}
+
 /// Fingerprint of `(spec, pose, held mouth item)` so rig meshes rebuild
 /// only on real change — floats quantize to 1/64 to keep jitter from
 /// thrashing the cache, and the item id joins so the fox's mouth prism
@@ -15164,6 +15211,11 @@ fn equipment_glint_proxy() -> &'static ItemStackComponents {
     })
 }
 
+/// One staged entity draw ref: entity id, world origin, tint, and the single
+/// packed `(block_light, sky_light)` Vanilla samples per entity — the value
+/// [`entity_packed_light`] resolves once and every layer of the entity shares.
+type LiveEntityRef = (i32, [f32; 3], [f32; 3], (u8, u8));
+
 /// One live entity staged into the entity/BER draw set: the rig mesh
 /// rebuilds only when the pose fingerprint changes, then
 /// `(eid, world origin, tint)` joins the draw refs. While the
@@ -15174,7 +15226,7 @@ fn equipment_glint_proxy() -> &'static ItemStackComponents {
 fn stage_live_entity(
     live: &LiveSession,
     cache: &mut LiveEntityRenderCache,
-    entity_refs: &mut Vec<(i32, [f32; 3], [f32; 3])>,
+    entity_refs: &mut Vec<LiveEntityRef>,
     glint_on: bool,
     appearance: Option<&RuntimeEntityAppearanceAtlas>,
     eid: i32,
@@ -15200,16 +15252,34 @@ fn stage_live_entity(
     };
     let mut key = extended_entity_pose_key(entity_pose_key(spec, &pose.base, mouth_item_id), &pose);
     key ^= (f64::from(sample.body_yaw) * 64.0).round() as i64 as u64;
+    // Vanilla orientation, and the item-entity spin that replaces it: both are
+    // rotations of the finished rig, so neither belongs in the pose payload.
+    // The spin *is* geometry once baked, so it joins the fingerprint — 1/4096
+    // rad resolution still advances a drop at the 20 Hz refresh, not per frame.
+    let item_stack = live
+        .entity_metadata
+        .get(&eid)
+        .and_then(|meta| meta.item_stack.as_ref());
+    let item_pose = (spec.entity_type_id == ITEM_ENTITY_TYPE_ID).then(|| {
+        dropped_item_pose(
+            sample
+                .first_seen
+                .map_or(0.0, |first_seen| first_seen.elapsed().as_secs_f32() * 20.0),
+            0.0,
+            dropped_item_bob_off(eid),
+        )
+    });
+    let orientation = item_pose.map_or_else(
+        || entity_rig_orientation(sample.body_yaw),
+        |item| rotation_y(item.spin_rad),
+    );
+    if let Some(item) = item_pose {
+        key ^= (f64::from(item.spin_rad) * 4096.0).round() as i64 as u64;
+    }
     key = key.wrapping_mul(FNV1A64_PRIME);
     if cache.entity_meshes.get(&eid).is_none_or(|(k, _)| *k != key) {
         let mut mesh = build_entity_rig_mesh_with_pose(spec, pose);
-        let angle = sample.body_yaw.to_radians();
-        let (sin, cos) = angle.sin_cos();
-        mesh.affine(
-            [[cos, 0.0, sin], [0.0, 1.0, 0.0], [-sin, 0.0, cos]],
-            [0.0; 3],
-            [0.0; 3],
-        );
+        mesh.affine(orientation, [0.0; 3], [0.0; 3]);
         cache.entity_meshes.insert(eid, (key, mesh));
     }
     if let Some(appearance) = appearance {
@@ -15237,15 +15307,35 @@ fn stage_live_entity(
             None => live.enchanted_item_quad_tint(equipment_glint_proxy(), tint, GLINT_SAMPLE_UV),
         };
     }
-    entity_refs.push((
-        eid,
-        [
-            sample.position[0] as f32,
-            sample.position[1] as f32,
-            sample.position[2] as f32,
-        ],
-        tint,
-    ));
+    let origin = [
+        sample.position[0] as f32,
+        sample.position[1] as f32,
+        sample.position[2] as f32,
+    ];
+    let light = entity_packed_light(live, eid, origin, live_entity_on_fire(live, eid));
+    match item_pose {
+        // Vanilla `renderMultipleFromCount`: the stack count decides how many
+        // item models share the entity origin, each offset in entity space
+        // *after* the spin, which is why the offsets ride the draw origin
+        // instead of the cached mesh.
+        Some(item) => {
+            let layers = dropped_item_layer_count(item_stack.map_or(1, |stack| stack.count));
+            let seed = dropped_item_seed(item_stack.map_or(0, |stack| stack.item_id));
+            for offset in dropped_item_layer_offsets(layers, seed) {
+                entity_refs.push((
+                    eid,
+                    [
+                        origin[0] + offset[0],
+                        origin[1] + item.lift_y + offset[1],
+                        origin[2] + offset[2],
+                    ],
+                    tint,
+                    light,
+                ));
+            }
+        }
+        None => entity_refs.push((eid, origin, tint, light)),
+    }
 }
 
 /// Tracked entities the vanilla rig table left unclassified — modded or
@@ -18220,6 +18310,188 @@ mod tests {
         // Toggling off mid-flight clears the staged list next refresh.
         stage_contact_shadow_quads(&live, false, &grounded, &mut staged);
         assert!(staged.is_empty());
+    }
+
+    /// ENTP-1 through the real staging path: the fox is the rig with an
+    /// authored `-Z` front (muzzle at `-w*0.60`), so `180 - bodyYaw` must put
+    /// that muzzle's corners on `+Z` (south) at yaw 0 and on `-Z` (north) at
+    /// yaw 180. A plain `R_y(yaw)` — the composition this replaced — inverts
+    /// both, and every authored rig box keeps its outward winding because the
+    /// orientation stays a proper rotation.
+    ///
+    /// The head yaw is body-relative (`head - body`), so the body yaw is
+    /// written to both fields: that keeps the muzzle the mesh's `-Z` extreme
+    /// instead of swinging it sideways.
+    #[test]
+    fn staged_fox_orientation_follows_vanilla_setup_rotations() {
+        for yaw_deg in [0.0_f32, 90.0, 180.0, 270.0] {
+            let mut live = LiveSession::offline_with_null_audio();
+            window_test_add_entity(&mut live, 61, 42, [0.0, 64.0, 0.0]);
+            if yaw_deg != 0.0 {
+                let entity = live.world.entities.get_mut(&61).unwrap();
+                entity.yaw_deg = yaw_deg;
+                entity.head_yaw_deg = yaw_deg;
+            }
+            let spec = *live.entity_rig(61).unwrap();
+            let tracked = live.world.entities.get(&61);
+            // The staged mesh is built from this exact rig, so its rig-space
+            // muzzle corners are the marker the rotation has to move.
+            let rig = build_entity_rig_mesh_with_pose(spec, entity_rig_pose(&live, 61, tracked));
+            let min_z = rig
+                .quads
+                .iter()
+                .flat_map(|quad| quad.positions)
+                .map(|p| p[2])
+                .fold(f32::INFINITY, f32::min);
+            // The muzzle's front face is four distinct corners; each corner is
+            // instanced once per adjoining face, so dedupe first.
+            let mut muzzle: Vec<[f32; 3]> = Vec::new();
+            for corner in rig
+                .quads
+                .iter()
+                .flat_map(|quad| quad.positions)
+                .filter(|p| (p[2] - min_z).abs() < 1e-5)
+            {
+                if !muzzle
+                    .iter()
+                    .any(|seen| (0..3).all(|axis| (seen[axis] - corner[axis]).abs() < 1e-5))
+                {
+                    muzzle.push(corner);
+                }
+            }
+            assert_eq!(muzzle.len(), 4, "front face corners: {muzzle:?}");
+            assert!(min_z < 0.0, "the authored fox front must be -Z");
+
+            let mut cache = LiveEntityRenderCache::default();
+            let mut refs = Vec::new();
+            stage_live_entity(
+                &live,
+                &mut cache,
+                &mut refs,
+                false,
+                None,
+                61,
+                spec,
+                [0.0, 64.0, 0.0],
+                tracked,
+                0.05,
+            );
+            let (_, staged) = &cache.entity_meshes[&61];
+            let orientation = entity_rig_orientation(yaw_deg);
+            let transform = |p: [f32; 3]| -> [f32; 3] {
+                [
+                    orientation[0][0] * p[0] + orientation[0][2] * p[2],
+                    p[1],
+                    orientation[2][0] * p[0] + orientation[2][2] * p[2],
+                ]
+            };
+            let mut muzzle_x = 0.0_f32;
+            let mut muzzle_z = 0.0_f32;
+            for corner in &muzzle {
+                let expected = transform(*corner);
+                assert!(
+                    staged
+                        .quads
+                        .iter()
+                        .flat_map(|quad| quad.positions)
+                        .any(|p| (0..3).all(|axis| (p[axis] - expected[axis]).abs() < 1e-4)),
+                    "yaw {yaw_deg}: muzzle corner {corner:?} must land at {expected:?}"
+                );
+                muzzle_x += expected[0] / 4.0;
+                muzzle_z += expected[2] / 4.0;
+            }
+            // Vanilla facing: a `-Z`-front rig lands on `(-sin yaw, 0, cos yaw)`,
+            // so the muzzle (at rig `z = min_z`) lands on
+            // `(min_z*sin yaw, ·, -min_z*cos yaw)`.
+            let (sin, cos) = yaw_deg.to_radians().sin_cos();
+            assert!(
+                (muzzle_x - min_z * sin).abs() < 1e-4,
+                "yaw {yaw_deg}: muzzle x {muzzle_x} != {}",
+                min_z * sin
+            );
+            assert!(
+                (muzzle_z - min_z * -cos).abs() < 1e-4,
+                "yaw {yaw_deg}: muzzle z {muzzle_z} != {}",
+                min_z * -cos
+            );
+        }
+    }
+
+    /// ITEM-1 through the real staging path: a 64-count drop draws Vanilla's
+    /// five `renderMultipleFromCount` layers, spread `0.09375` apart along Z and
+    /// centred on the entity origin, while a single item draws one.
+    #[test]
+    fn staged_dropped_stack_spreads_into_vanilla_layer_count() {
+        use megu_client::protocol::{ClientPlayEvent, PlayEvent, write_varint};
+        let item_id = megu_proto::table::ProtocolTable::v767_builtin()
+            .registry_id("minecraft:item", "minecraft:stone")
+            .unwrap() as i32;
+        let stage = |count: i32| -> Vec<LiveEntityRef> {
+            let mut live = LiveSession::offline_with_null_audio();
+            window_test_add_entity(&mut live, 70, 58, [0.0, 64.0, 0.0]);
+            let mut meta = vec![8u8, 7];
+            meta.extend_from_slice(&{
+                let mut wire = Vec::new();
+                write_varint(&mut wire, count);
+                write_varint(&mut wire, item_id);
+                write_varint(&mut wire, 0); // added components
+                write_varint(&mut wire, 0); // removed components
+                wire
+            });
+            meta.push(0xFF);
+            live.apply_event(ClientPlayEvent::Play(PlayEvent::SetEntityData {
+                eid: 70,
+                raw_entries: meta,
+            }))
+            .unwrap();
+            let spec = *live.entity_rig(70).unwrap();
+            let tracked = live.world.entities.get(&70);
+            let mut cache = LiveEntityRenderCache::default();
+            let mut refs = Vec::new();
+            stage_live_entity(
+                &live,
+                &mut cache,
+                &mut refs,
+                false,
+                None,
+                70,
+                spec,
+                [0.0, 64.0, 0.0],
+                tracked,
+                0.05,
+            );
+            refs
+        };
+
+        let single = stage(1);
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].1[0], 0.0, "one layer takes no X jitter");
+        assert_eq!(single[0].1[2], 0.0, "one layer sits on the origin in Z");
+
+        let stack = stage(64);
+        assert_eq!(stack.len(), 5, "a 64-count drop draws five models");
+        let mut z: Vec<f32> = stack.iter().map(|(_, origin, _, _)| origin[2]).collect();
+        z.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        for window in z.windows(2) {
+            assert!(
+                (window[1] - window[0] - 0.09375).abs() < 1e-5,
+                "layer pitch must be 0.09375, saw {:?}",
+                window
+            );
+        }
+        assert!(z.iter().sum::<f32>().abs() < 1e-5, "spread must be centred");
+        // Every layer sits one bob plus one `0.25 * ground.scale` above the
+        // feet; the ±0.075 jitter widens the band around `0.1 + 0.125`.
+        for (_, origin, _, _) in &stack {
+            let lift = origin[1] - 64.0;
+            assert!(
+                (0.05..=0.4).contains(&lift),
+                "layer lift {lift} outside the vanilla bob + ground band"
+            );
+        }
+        // The whole stack shares one entity id and one packed light — the
+        // ENTL-1 single-sample contract, in an unlit offline world (sky 15).
+        assert!(stack.iter().all(|(eid, _, _, light)| *eid == 70 && *light == (0, 15)));
     }
 
     /// The `enchantment_glint` toggle decides whether a staged entity's
