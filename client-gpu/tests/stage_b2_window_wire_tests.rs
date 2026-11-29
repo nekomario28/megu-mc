@@ -334,18 +334,18 @@ fn scoping_and_the_use_clock_follow_the_used_hand() {
     assert!(!live.is_scoping());
 
     // A bow uses the renderer's own 20-tick curve, and its `getUseDuration`
-    // (~72000) is never the branch divisor, so `use_duration_ticks` stays 0 —
-    // only food and drink read it.
+    // (~72000) is never the branch divisor. This fixture attaches no use-facts
+    // artifact, so the snapshot reports 0 rather than a guessed per-item value;
+    // `tests/item_use_facts_tests.rs` proves the resolved path.
     live.hud.offhand = None;
     live.hud.hotbar[0] = Some("minecraft:bow".to_owned());
     live.begin_item_use(LiveSession::MAIN_HAND, false);
     let bow = live.first_person_viewmodel(true, (0.0, 0.0));
     assert_eq!(bow.using_kind, FirstPersonUseKind::BowDraw);
     assert!(!bow.scoping);
-    // Deferred: `ItemStack.getUseDuration` for food/drink is the
-    // `minecraft:food` prototype's `eat_seconds * 20`, which no client data
-    // path resolves yet, so the snapshot reports 0 and the eat branch holds
-    // the arm transform (audit HP-4 seam).
+    // `ItemStack.getUseDuration` for food/drink comes from the pinned
+    // `item_use` artifact (`vanilla_use_facts`); without it attached the eat
+    // branch holds the arm transform instead of guessing a per-item constant.
     assert_eq!(bow.use_duration_ticks, 0.0);
     live.release_item_use();
 }

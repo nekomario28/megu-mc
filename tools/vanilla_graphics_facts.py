@@ -28,6 +28,19 @@ graphics lanes need, so production Rust never carries a hand-written table:
                        kinds (grass/foliage/water/stem-age/redstone/constant)
   block_tint_models    per-block tintindex facts from the jar's own blockstate
                        and model JSON (pink_petals `tintindex: 1` lands here)
+  item_use             `ItemStack.getUseDuration`/`getUseAnimation` per item:
+                       every registry entry whose duration is not zero, with the
+                       food `eat_seconds` it came from and the class method that
+                       supplied it (honey bottle's own 40 beats its food's 32,
+                       dried kelp's `fast()` food is 16), plus the crossbow's
+                       charge seconds and charge tail. `stack_dependent` names
+                       the items whose duration is the stack's own component
+                       data (the goat horn's instrument) instead of inventing a
+                       tick count for them
+  crossbow_charge_enchantments
+                       every vanilla enchantment effect carrying
+                       `minecraft:crossbow_charge_time` (Quick Charge's per-level
+                       reduction and operation)
 
 Two derivation tiers, both reproducible from pinned inputs:
 
@@ -66,7 +79,7 @@ ASSET = ROOT / "assets/vanilla_graphics_facts_1211.json"
 PIN = ROOT / "tools/vanilla_graphics_facts.pin.json"
 BLOCKS_JSON = ROOT / "assets/blocks_1211.json"
 EXTRACTOR = "tools/vanilla_graphics_facts.py"
-EXTRACTOR_VERSION = 1
+EXTRACTOR_VERSION = 2
 SCHEMA_FORMAT = 1
 MC_VERSION = "1.21.1"
 CLIENT_JAR_SHA1 = "30c73b1c5da787909b2f73340419fdf13b9def88"
@@ -80,6 +93,16 @@ OBF = {
     "MobEffects": "bsb",
     "Mth": "ayo",
     "RedStoneWireBlock": "dmb",
+    "Item": "cul",
+    "Item$Properties": "cul$a",
+    "ItemStack": "cuq",
+    "Items": "cut",
+    "UseAnim": "cwo",
+    "FoodProperties": "cpr",
+    "FoodProperties$Builder": "cpr$a",
+    "Foods": "cps",
+    "CrossbowItem": "ctc",
+    "LivingEntity": "btn",
 }
 
 DEFAULT_JAR = Path(os.environ.get(
@@ -216,6 +239,19 @@ class Mappings:
         if len(names) != 1:
             fail(f"mapping has no unique field name for {owner}.{obf}: {names}")
         return names[0]
+
+    def try_named_field(self, owner, obf):
+        """The field's mapped name, or None when the mapping does not name it."""
+        names = sorted(set(self.fields.get(owner, {}).get(obf, [])))
+        return names[0] if len(names) == 1 else None
+
+    def declared_methods(self, owner):
+        """{named member: obf names} for the members `owner` itself declares."""
+        out = {}
+        for obf, entries in self.methods.get(owner, {}).items():
+            for entry in entries:
+                out.setdefault(method_name(entry), set()).add(obf)
+        return out
 
     def method_obf(self, owner, named):
         found = sorted(obf for obf, entries in self.methods.get(owner, {}).items()
@@ -422,6 +458,18 @@ def method_ref(operand, current):
     if not match:
         return None
     return (match.group(1) or current, match.group(2), match.group(3))
+
+
+def constructor_ref(operand, current):
+    """`// Method cul."<init>":(Lcul$a;)V` -> ('cul', '(Lcul$a;)V').
+
+    javap quotes constructor names, which `method_ref`'s member grammar does not
+    allow, and the owner is the class the call allocates.
+    """
+    match = re.search(r'// (?:Interface)?Method (?:([\w$]+)\.)?"<init>":(\S+)', operand)
+    if not match:
+        return None
+    return (match.group(1) or current, match.group(2))
 
 
 def class_ref(operand):
@@ -773,6 +821,455 @@ def channel(component):
     return int(float32(component * float32(255.0)))
 
 
+# --- item use facts --------------------------------------------------------
+
+ICONST = {"iconst_m1": -1, "iconst_0": 0, "iconst_1": 1, "iconst_2": 2,
+          "iconst_3": 3, "iconst_4": 4, "iconst_5": 5}
+
+# `Item.getUseDuration(ItemStack, LivingEntity)` as the constant pool prints it,
+# which is how a call site in another item class names that override.
+USE_DURATION_DESCRIPTOR = ("(L" + OBF["ItemStack"] + ";L" + OBF["LivingEntity"] + ";)I")
+
+
+def int_push(instruction):
+    """The int an instruction pushes: `iconst_N`, `bipush`, `sipush` or an ldc."""
+    opcode, operand = instruction
+    if opcode in ICONST:
+        return ICONST[opcode]
+    if opcode in ("bipush", "sipush"):
+        return int(operand.split()[0])
+    if opcode in LOADS:
+        kind, value = constant(operand)
+        return value if kind == "int" else None
+    return None
+
+
+def stored_float(body, mappings, owner, named):
+    """The float constant a method stores into the field called `named`."""
+    for index, instruction in enumerate(body):
+        if instruction[0] != "putfield" or index == 0:
+            continue
+        field = field_ref(instruction[1], owner)
+        if field is None or mappings.try_named_field(*field) != named:
+            continue
+        value = float_constant(body[index - 1])
+        if value is None:
+            fail(f"{owner} stores a computed value into {named}, not a constant")
+        return value
+    return None
+
+
+def food_eat_seconds(bytecode, mappings):
+    """`(default, fast)` eat_seconds, read from the builder that writes them.
+
+    `FoodProperties.Builder.<init>` seeds `eatSeconds` and `Builder.fast()`
+    shortens it; both constants are read out of those bodies. `FoodProperties`
+    reuses the same default for the `eat_seconds` codec field, so that pair is
+    cross-checked and a jar that moved the default fails here.
+    """
+    builder = OBF["FoodProperties$Builder"]
+    default = stored_float(bytecode.method(builder, builder, "()"), mappings, builder,
+                           "eatSeconds")
+    fast = stored_float(bytecode.method(builder, mappings.method_obf(builder, "fast"),
+                                        "()"),
+                        mappings, builder, "eatSeconds")
+    if default is None or fast is None:
+        fail("FoodProperties.Builder no longer initialises eatSeconds")
+    # The record codec declares the same default for `eat_seconds`; it is built
+    # inside the codec lambda rather than the initializer, so every method of
+    # FoodProperties is searched for the string/float pair.
+    codec_default = None
+    for body in bytecode.methods(OBF["FoodProperties"]).values():
+        for index, (opcode, operand) in enumerate(body):
+            if opcode in LOADS and string_comment(operand) == "eat_seconds":
+                for instruction in body[index + 1:index + 3]:
+                    codec_default = float_constant(instruction)
+                    if codec_default is not None:
+                        break
+    if codec_default != default:
+        fail(f"FoodProperties eat_seconds codec default {codec_default} is not the "
+             f"builder default {default}")
+    return default, fast
+
+
+def food_rows(bytecode, mappings, default_seconds, fast_seconds):
+    """{`Foods` field: eat_seconds} for every food constant in the class.
+
+    A food is either built inline in `Foods.<clinit>` or returned by one of its
+    private helpers, so a helper's `fast()` call is inherited by the constants
+    that call it. Any builder call the pinned builder does not name fails the
+    extraction: an unrecognised setter could be a second eat_seconds writer.
+    """
+    owner = OBF["Foods"]
+    builder = OBF["FoodProperties$Builder"]
+    known = set(mappings.declared_methods(builder))
+    helpers = {}
+    for signature, body in bytecode.methods(owner).items():
+        name = signature.split("(")[0].split()[-1]
+        if name in ("static {}", "<init>"):
+            continue
+        fast = False
+        for opcode, operand in body:
+            if opcode != "invokevirtual":
+                continue
+            call = method_ref(operand, owner)
+            if call and call[0] == builder and mappings.overload_name(*call) == "fast":
+                fast = True
+        helpers[name] = fast
+    rows = {}
+    pending = False
+    for opcode, operand in bytecode.methods(owner)["static {}"]:
+        if opcode == "new" and class_ref(operand) == builder:
+            pending = False
+            continue
+        if opcode == "invokestatic":
+            call = method_ref(operand, owner)
+            if call and call[0] == owner and call[1] in helpers:
+                pending = pending or helpers[call[1]]
+            continue
+        if opcode in ("invokevirtual", "invokespecial"):
+            call = method_ref(operand, owner)
+            if not call or call[0] != builder:
+                continue
+            name = mappings.overload_name(builder, call[1], call[2])
+            if name not in known:
+                fail(f"FoodProperties.Builder.{name} is not a mapped builder member")
+            if name == "fast":
+                pending = True
+            continue
+        if opcode != "putstatic":
+            continue
+        field = field_ref(operand, owner)
+        if field is None or field[0] != owner:
+            continue
+        if field[1] in rows:
+            fail(f"Foods.{field[1]} is initialised twice")
+        rows[field[1]] = fast_seconds if pending else default_seconds
+        pending = False
+    if not rows:
+        fail("Foods yielded no food constants")
+    return rows
+
+
+def item_classes(bytecode):
+    """[(item field, registry path or None, item class, food field or None)].
+
+    `Items.<clinit>` is straight-line: one `<field> = registerItem("name", new
+    <class>(properties, ...))` sequence per registry entry, closed by that
+    entry's `putstatic`. The item class is the owner of a constructor that takes
+    `Item$Properties`, so a nested `new` for a component value cannot be mistaken
+    for it and a class whose constructor carries extra arguments (the goat horn
+    takes its instrument holder) is still found.
+    """
+    items = OBF["Items"]
+    props = OBF["Item$Properties"]
+    marker = "L" + props + ";"
+    rows = []
+    segment = {"names": [], "classes": [], "foods": []}
+    for opcode, operand in bytecode.methods(items)["static {}"]:
+        if opcode in LOADS:
+            kind, value = constant(operand)
+            if kind == "string" and re.fullmatch(r"[a-z0-9_.-]+", value or ""):
+                segment["names"].append(value)
+            continue
+        if opcode == "invokespecial":
+            call = constructor_ref(operand, items)
+            if call and marker in call[1] and call[0] != props:
+                segment["classes"].append(call[0])
+            continue
+        if opcode == "getstatic":
+            field = field_ref(operand, items)
+            if field and field[0] == OBF["Foods"]:
+                segment["foods"].append(field[1])
+            continue
+        if opcode != "putstatic":
+            continue
+        field = field_ref(operand, items)
+        if field is None or field[0] != items:
+            continue
+        if not re.search(r":L" + OBF["Item"] + ";$", operand):
+            continue
+        if len(segment["classes"]) > 1:
+            fail(f"Items.{field[1]} constructs {segment['classes']}")
+        if len(segment["foods"]) > 1:
+            fail(f"Items.{field[1]} carries {segment['foods']} foods")
+        rows.append((field[1],
+                     segment["names"][0] if len(segment["names"]) == 1 else None,
+                     segment["classes"][0] if segment["classes"] else None,
+                     segment["foods"][0] if segment["foods"] else None))
+        segment = {"names": [], "classes": [], "foods": []}
+    if not rows:
+        fail("Items yielded no registry entries")
+    return rows
+
+
+def class_chain(bytecode, item_class):
+    """`[item_class, ..., Item]` read from the javap class headers.
+
+    An item class that is not a direct `Item` subclass is fine as long as the
+    intermediate classes declare neither member this extractor models; anything
+    else would silently inherit a duration, so it fails closed.
+    """
+    chain = []
+    current = item_class
+    while True:
+        if current in chain:
+            fail(f"{item_class} has a cyclic superclass chain")
+        chain.append(current)
+        if current == OBF["Item"]:
+            return chain
+        header = bytecode.text(current).splitlines()
+        line = next((text for text in header if text.startswith(("public ", "abstract ",
+                                                                "final ", "class "))), None)
+        if line is None:
+            fail(f"{current} has no javap class header")
+        # A generic item class prints its type-parameter bounds before the real
+        # superclass (`class ctz<T extends bsr & btj> extends cul`), so the
+        # signature is stripped first.
+        bare = re.sub(r"<[^<>]*>", "", line)
+        match = re.search(r" extends ([\w$]+)", bare)
+        if match is None:
+            fail(f"{current} has no superclass in its class header")
+        current = match.group(1)
+
+
+def declaring_class(bytecode, mappings, item_class, member):
+    """The nearest class in the chain that declares `member`, or `None`.
+
+    The nearest declaration is what the JVM dispatches to, so an item class that
+    does not override inherits `Item`'s body and an intermediate class that
+    overrides is the case this extractor refuses to model.
+    """
+    for owner in class_chain(bytecode, item_class):
+        if member in mappings.declared_methods(owner):
+            return owner
+    return None
+
+
+def use_duration_from_components(body):
+    """`getUseDuration` that answers from the stack's component data.
+
+    The goat horn is the one vanilla item: it maps the stack's instrument holder
+    through `Instrument::useDuration` and falls back to 0, so the tick count is
+    stack data this client does not carry. The shape is checked
+    (`Optional.map` + `Optional.orElse(0)` + `ireturn`) rather than the item
+    being named here, so any other body still fails the extraction. JDK call
+    owners print with slashes (`java/util/Optional`), which `method_ref`'s
+    member grammar does not parse, so the callee names are read directly.
+    """
+    called = [match.group(1) for opcode, operand in body if opcode == "invokevirtual"
+              for match in [re.search(r"\.([\w$]+):\(", operand)] if match]
+    return ("map" in called and "orElse" in called and body[-1][0] == "ireturn"
+            and any(int_push(instruction) == 0 for instruction in body))
+
+
+def item_use_duration(bytecode, mappings, item_class, rel):
+    """`getUseDuration` for one item class, as a ticks fact.
+
+    The nearest declaration in the class chain answers: `Item`'s own body reads
+    the food component (`eatDurationTicks`), while a subclass returns a constant
+    or, for the crossbow, its static charge duration plus a constant tail. Every
+    other shape fails the extraction, so a drifted jar cannot silently
+    contribute a wrong tick count.
+    """
+    item = OBF["Item"]
+    if item_class == item:
+        return None
+    owner = declaring_class(bytecode, mappings, item_class, "getUseDuration")
+    if owner is None or owner == item:
+        return None
+    signature = "(" + OBF["ItemStack"] + ", " + OBF["LivingEntity"] + ")"
+    body = bytecode.method(owner, mappings.method_obf(owner, "getUseDuration"), signature)
+    if len(body) == 2 and body[1][0] == "ireturn":
+        ticks = int_push(body[0])
+        if ticks is not None:
+            return {"kind": "constant", "ticks": ticks,
+                    "source": f"{rel(owner)}.getUseDuration -> {ticks}"}
+    calls = [method_ref(operand, owner) for opcode, operand in body
+             if opcode == "invokestatic"]
+    calls = [call for call in calls if call]
+    if (len(body) == 6 and body[0][0] == "aload_1" and body[1][0] == "aload_2"
+            and body[-1][0] == "ireturn" and body[-2][0] == "iadd"
+            and len(calls) == 1 and calls[0][0] == owner
+            and calls[0][2] == USE_DURATION_DESCRIPTOR):
+        extra = int_push(body[-3])
+        if extra is not None:
+            return {"kind": "charge_plus", "ticks": extra, "method": calls[0][1],
+                    "source": f"{rel(owner)}.getUseDuration -> "
+                              f"getChargeDuration + {extra}"}
+    if use_duration_from_components(body):
+        return {"kind": "stack_dependent",
+                "source": f"{rel(owner)}.getUseDuration reads the stack's component "
+                          f"data and defaults to 0 when it is absent"}
+    fail(f"{rel(owner)}.getUseDuration has an unmodelled body: {body}")
+
+
+def item_use_animation(bytecode, mappings, item_class, rel, has_food):
+    """`getUseAnimation` for one item class.
+
+    `Item`'s own body asks the food component; every other declaration returns
+    one constant.
+    """
+    anim = OBF["UseAnim"]
+    item = OBF["Item"]
+    owner = item if item_class == item else declaring_class(
+        bytecode, mappings, item_class, "getUseAnimation")
+    if owner is None:
+        return "NONE"
+    body = bytecode.method(owner, mappings.method_obf(owner, "getUseAnimation"),
+                           "(" + OBF["ItemStack"] + ")")
+    if owner == item:
+        names = {mappings.named_field(*ref)
+                 for opcode, operand in body if opcode == "getstatic"
+                 for ref in [field_ref(operand, item)] if ref and ref[0] == anim}
+        components = [ref for opcode, operand in body if opcode == "getstatic"
+                      for ref in [field_ref(operand, item)]
+                      if ref and mappings.try_named_field(*ref) == "FOOD"]
+        if names != {"EAT", "NONE"} or len(components) != 1:
+            fail(f"{rel(item)}.getUseAnimation no longer asks the food component: "
+                 f"{body}")
+        return "EAT" if has_food else "NONE"
+    refs = [field_ref(operand, owner) for opcode, operand in body
+            if opcode == "getstatic"]
+    names = [mappings.named_field(*ref) for ref in refs
+             if ref and ref[0] == anim]
+    if len(body) == 2 and body[1][0] == "areturn" and len(names) == 1:
+        return names[0]
+    fail(f"{rel(owner)}.getUseAnimation has an unmodelled body: {body}")
+
+
+def crossbow_charge(bytecode, mappings, rel):
+    """`CrossbowItem.getChargeDuration`: the charge seconds it multiplies."""
+    owner = OBF["CrossbowItem"]
+    body = bytecode.method(owner, mappings.method_obf(owner, "getChargeDuration"),
+                           "(" + OBF["ItemStack"] + ", " + OBF["LivingEntity"] + ")")
+    seconds = [value for value in map(float_constant, body) if value is not None]
+    floors = [call for call in (method_ref(operand, owner) for opcode, operand in body
+                                if opcode == "invokestatic")
+              if call and call[0] == OBF["Mth"]
+              and mappings.overload_name(*call) == "floor"]
+    if len(seconds) != 2 or not floors or body[-1][0] != "ireturn":
+        fail(f"CrossbowItem.getChargeDuration has an unmodelled body: {body}")
+    modifier, scale = seconds
+    return {"charge_seconds": modifier, "ticks_per_second": scale,
+            "source": f"{rel(owner)}.getChargeDuration -> "
+                      f"floor(modifyCrossbowChargingTime(stack, entity, "
+                      f"{modifier}) * {scale})"}
+
+
+def enchantment_charge_effects(jar):
+    """Every vanilla enchantment effect that rewrites the crossbow charge time.
+
+    Read from the jar's own datapack, so the per-level reduction and its
+    operation are the shipped JSON rather than a constant in this file.
+    """
+    effect_id = "minecraft:crossbow_charge_time"
+    rows = []
+    for member in jar.json_members("data/minecraft/enchantment/"):
+        payload = jar.json(member)
+        effect = payload.get("effects", {}).get(effect_id)
+        if effect is None:
+            continue
+        value = effect.get("value", {})
+        rows.append({
+            "enchantment": "minecraft:" + member.rsplit("/", 1)[-1][:-len(".json")],
+            "effect": effect_id,
+            "operation": effect.get("type"),
+            "value_type": value.get("type") if isinstance(value, dict) else None,
+            "base": value.get("base") if isinstance(value, dict) else value,
+            "per_level_above_first": (value.get("per_level_above_first")
+                                      if isinstance(value, dict) else None),
+            "max_level": payload.get("max_level"),
+        })
+    if not rows:
+        fail(f"the jar carries no {effect_id} enchantment effect")
+    return rows
+
+
+def item_use_facts(bytecode, mappings):
+    """`getUseDuration`/`getUseAnimation` for every item that changes the hand.
+
+    Vanilla answers `getUseDuration` from the food component for plain food and
+    from a class override for the consumables and chargeable tools, so this walks
+    the item registry once, resolves each entry's class and food, and keeps the
+    entries that carry a real tick count. An item whose override reads the
+    stack's own component data cannot be evaluated without that stack, so it is
+    reported in `stack_dependent` with its derivation instead of being given a
+    tick count this client would have made up.
+    """
+    def rel(obf):
+        return simple(mappings.named_class(obf) or obf)
+
+    default_seconds, fast_seconds = food_eat_seconds(bytecode, mappings)
+    foods = food_rows(bytecode, mappings, default_seconds, fast_seconds)
+    charge = crossbow_charge(bytecode, mappings, rel)
+    charge_ticks = int(charge["charge_seconds"] * charge["ticks_per_second"])
+    entries = []
+    stack_dependent = []
+    used_foods = set()
+    extra_ticks = None
+    for field, name, item_class, food in item_classes(bytecode):
+        has_food = food is not None
+        if has_food:
+            if food not in foods:
+                fail(f"Items.{field} names an unknown food {food}")
+            used_foods.add(food)
+        item_class = item_class or OBF["Item"]
+        registered = name or mappings.named_field(OBF["Items"], field).lower()
+        if name is not None and name != registered:
+            fail(f"Items.{field} registers itself as {name}")
+        duration = item_use_duration(bytecode, mappings, item_class, rel)
+        if duration is not None and duration["kind"] == "stack_dependent":
+            stack_dependent.append({"id": "minecraft:" + registered,
+                                    "use_anim": item_use_animation(
+                                        bytecode, mappings, item_class, rel, has_food),
+                                    "source": duration["source"]})
+            continue
+        if duration is None:
+            ticks = int(foods[food] * 20) if has_food else 0
+            source = (f"Item.getUseDuration: minecraft:food eat_seconds="
+                      f"{foods[food]} -> (int) ({foods[food]} * 20)" if has_food
+                      else None)
+        elif duration["kind"] == "constant":
+            ticks, source = duration["ticks"], duration["source"]
+        else:
+            ticks = charge_ticks + duration["ticks"]
+            extra_ticks = duration["ticks"]
+            source = (f"{duration['source']}; floor({charge['charge_seconds']} * "
+                      f"{charge['ticks_per_second']}) = {charge_ticks}")
+        anim = item_use_animation(bytecode, mappings, item_class, rel, has_food)
+        if ticks <= 0 and anim != "NONE":
+            fail(f"Items.{field} animates {anim} with a zero use duration")
+        if ticks <= 0:
+            continue
+        entries.append({"id": "minecraft:" + registered, "use_ticks": ticks,
+                        "use_anim": anim, "source": source})
+    orphans = sorted(set(foods) - used_foods)
+    if orphans:
+        fail(f"Foods constants no item uses: {orphans}")
+    if len({row["id"] for row in entries}) != len(entries):
+        fail("item use facts carry a duplicate item id")
+    if extra_ticks is None:
+        fail("no item carries the crossbow charge tail")
+    entries.sort(key=lambda row: row["id"])
+    for row in stack_dependent:
+        if row["use_anim"] == "NONE":
+            fail(f"{row['id']} depends on stack data but animates nothing")
+    stack_dependent.sort(key=lambda row: row["id"])
+    return {
+        "food": {"default_eat_seconds": default_seconds,
+                 "fast_eat_seconds": fast_seconds,
+                 "ticks": "trunc(eat_seconds * 20)"},
+        "crossbow": {
+            "charge_seconds": charge["charge_seconds"],
+            "charge_ticks": charge_ticks,
+            "use_duration_extra_ticks": extra_ticks,
+        },
+        "entries": entries,
+        "stack_dependent": stack_dependent,
+    }
+
+
 # --- resource facts --------------------------------------------------------
 
 def resolve_source(jar, source):
@@ -1004,12 +1501,19 @@ DERIVATION = {
                             "their lambda bodies",
     "block_tint_models": "resource: blockstates/*.json -> models/**/*.json element "
                          "tintindex values",
+    "item_use": "bytecode: Items.<clinit> registry entries, each entry's item class and "
+                "minecraft:food reference, FoodProperties.Builder's eat_seconds "
+                "defaults, Foods.<clinit> chains, and the per-class "
+                "getUseDuration/getUseAnimation bodies",
+    "crossbow_charge_enchantments": "resource: data/minecraft/enchantment/*.json effects "
+                                    "carrying minecraft:crossbow_charge_time",
 }
 
 
 # Sections that need the bytecode tier and therefore the pinned mappings input.
 BYTECODE_SECTIONS = ("mob_effects", "dyes", "dyed_entity_textures",
-                     "redstone_wire_tint", "block_tint_providers", "block_tint_models")
+                     "redstone_wire_tint", "block_tint_providers", "block_tint_models",
+                     "item_use")
 
 
 def block_registry_names():
@@ -1035,14 +1539,17 @@ def build(jar_path, mappings_path):
             "Visual facts the 1.21.1 client jar itself carries: atlas sources and the "
             "sprite ids they resolve to, sprite animations, fluid sprites, mob-effect "
             "icons, dye order, dyed entity textures, the redstone wire power tint, "
-            "BlockColors registrations and per-block model tintindex data. `derivation` "
-            "names the tier of every section: `resource` reads jar members only, "
-            "`bytecode` disassembles the jar's classes with javap and resolves them "
-            "through the pinned official mappings. Nothing here is copied from another "
+            "BlockColors registrations, per-block model tintindex data, the per-item "
+            "use duration and use animation the hand reads, and the enchantment "
+            "effects that rewrite the crossbow charge time. `derivation` names the "
+            "tier of every section: `resource` reads jar members only, `bytecode` "
+            "disassembles the jar's classes with javap and resolves them through the "
+            "pinned official mappings. Nothing here is copied from another "
             "implementation or from memory."),
         "atlas_sources": atlas_sources(jar),
         "animated_sprites": animated_sprites(jar),
         "fluid_sprites": fluid_sprites(jar),
+        "crossbow_charge_enchantments": enchantment_charge_effects(jar),
         "derivation": DERIVATION,
     }
     if mappings_path is None:
@@ -1114,6 +1621,7 @@ def bytecode_sections(jar, payload, mappings, work):
                                            key=lambda row: (row["kinds"], row["blocks"]))
     facts["block_tint_models"] = model_tint_blocks(
         jar, {block for row in providers for block in row["blocks"]})
+    facts["item_use"] = item_use_facts(bytecode, mappings)
     return facts
 
 
@@ -1172,6 +1680,31 @@ def validate(facts):
     for fluid, entry in facts["fluid_sprites"].items():
         if set(entry["sprites"]) < {"still", "flow"}:
             fail(f"artifact fluid {fluid} misses a sprite")
+    use = facts["item_use"]
+    if use["food"]["default_eat_seconds"] <= use["food"]["fast_eat_seconds"]:
+        fail("artifact food defaults are not the plain and the fast one")
+    if use["crossbow"]["charge_seconds"] <= 0 or use["crossbow"]["charge_ticks"] < 1:
+        fail("artifact crossbow charge is not positive")
+    ids = [row["id"] for row in use["entries"]]
+    if not ids or ids != sorted(set(ids)):
+        fail("artifact item use entries are empty, unsorted or duplicated")
+    for row in use["entries"]:
+        if row["use_ticks"] < 1:
+            fail(f"artifact item use entry {row['id']} has no ticks")
+        if not row["source"]:
+            fail(f"artifact item use entry {row['id']} carries no derivation")
+        if row["use_anim"] not in {"EAT", "DRINK", "BLOCK", "BOW", "SPEAR",
+                                  "CROSSBOW", "SPYGLASS", "TOOT_HORN", "BRUSH"}:
+            fail(f"artifact item use entry {row['id']} has an unknown use animation")
+    if not facts["crossbow_charge_enchantments"]:
+        fail("artifact carries no crossbow charge enchantment effect")
+    dependent = facts["item_use"]["stack_dependent"]
+    ids = [row["id"] for row in dependent]
+    if ids != sorted(set(ids)):
+        fail("artifact stack-dependent rows are unsorted or duplicated")
+    for row in dependent:
+        if not row["source"] or row["use_anim"] == "NONE":
+            fail(f"artifact stack-dependent row {row['id']} carries no derivation")
     return facts
 
 

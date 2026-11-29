@@ -54,7 +54,7 @@ python3 tools/vanilla_data/export_block_registry_assets.py \
 
 ### 2.2.1 描画側の visual fact
 
-描画側が使う「見た目」の事実（atlas の sprite id、sprite animation、mob effect の icon とカテゴリと順序、dye の順序、dyed entity texture、redstone wire の power tint、`BlockColors` の登録、block ごとの tintindex）は、**固定 1.21.1 client jar** から `tools/vanilla_graphics_facts.py` が生成します。production Rust に vanilla の一覧表を書かないための経路です。
+描画側が使う「見た目」の事実（atlas の sprite id、sprite animation、mob effect の icon とカテゴリと順序、dye の順序、dyed entity texture、redstone wire の power tint、`BlockColors` の登録、block ごとの tintindex、item ごとの `getUseDuration`/`getUseAnimation`、crossbow の charge time を書き換える enchantment effect）は、**固定 1.21.1 client jar** から `tools/vanilla_graphics_facts.py` が生成します。production Rust に vanilla の一覧表を書かないための経路です。
 
 ```sh
 # 生成（artifact と digest pin の両方を書き換える）
@@ -70,6 +70,7 @@ python3 tools/vanilla_graphics_facts.py --verify --mappings /path/to/client-1.21
 - `assets/vanilla_graphics_facts_1211.json` は他の `*_1211` と同じ **手元生成物**で、追跡しません（2.4）。追跡するのは digest だけの `tools/vanilla_graphics_facts.pin.json` です。`--verify` は pin と（あれば）artifact の両方を照合するので、生成器を変えたら `--write` して `extractor_version` を上げます。
 - `assets/blocks_1211.json` などと同じく、production コードは `include_bytes!` で埋め込まず実行時に読みます（`tools/provenance_check.py` の Gate G2）。
 - artifact が無いと、`tools/hardcode_guard_audit.py` の `vanilla_identifier_table`（vanilla content id の手書き表を拒否する規則）は語彙を読めずに**無効**になります。そのため `tools/vanilla_graphics_facts_gate.py` が guard より先に走ります。固定 client jar が**ある**機械で artifact が無い場合は赤で、`--fix`（または生成器の `--write`）を要求します。jar が無い公開 clean-room では「何が無効か」を `NOTICE` として出して緑です。同じ理由で、artifact が無い状態の `--update-baseline` は拒否します（`vanilla_tables` の全上限が0に下がり、規則が恒久的に切れたままになるため）。
+- `item_use` 節は「食べ物の `eat_seconds`」と「item class 側の override」を分けて持ちます。food は `FoodProperties$Builder` が書く既定値（1.6 と `fast()` の 0.8）を `(int)(eat_seconds * 20)` した値、honey bottle の 40 や potion の 32 はその class の `getUseDuration` 本体から読みます。client 側は `client-gpu/src/vanilla_use_facts.rs` がこの節を実行時に読み、`FirstPersonViewmodel.use_duration_ticks` に「使用中の stack」の値だけを渡します。`FirstPersonViewmodel.using_kind`（chew するかどうか）も同じ行の `use_anim` から決めるので、名前の部分一致表は artifact が無いときの fallback だけです（dried kelp・beetroot soup・spider eye・ominous bottle は名前表に無く、逆に `melon`/`carrot_on_a_stick` は duration 0 なのに名前表が eat と誤判定していました）。artifact が無い場合は 0（= chew pose を描かない）で、定数を発明しません。`stack_dependent` は「stack の component を読むので tick 数を決められない」item の一覧（1.21.1 では goat horn の `minecraft:instrument`）で、値を捏造せず導出根拠だけを残します。crossbow の Quick Charge は enchantment JSON の effect（`minecraft:crossbow_charge_time`）まで artifact に載りますが、所持 stack の enchantment level は HUD の item 名 mirror に無いため per-level の値は未配線です。
 
 生成器と抽出器（`tools/vanilla_data/Extract.java`、`build_vanilla_data.py`）はこのツリーにあります。ただし、
 「生成器を手元で実行し、全テストが緑になること」は確認していません（NOT RUN。jar・Java 21・EULA同意が必要）。

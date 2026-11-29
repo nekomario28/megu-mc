@@ -3020,6 +3020,11 @@ pub struct LiveSession {
     /// [`Self::request_atlas_reload`].
     pub pending_atlas_pixels: Option<PendingAtlasPixels>,
     asset_bundle_tried: bool,
+    /// Per-item `getUseDuration`/`getUseAnimation` from the pinned
+    /// `assets/vanilla_graphics_facts_1211.json` artifact. `None` means the
+    /// artifact is absent or invalid, which the hand renders as "no eat pose"
+    /// rather than a guessed duration (audit HP-4).
+    item_use_facts: Option<std::sync::Arc<crate::vanilla_use_facts::ItemUseFacts>>,
     /// UI item-icon atlas (`item_id → uv` + RGBA) packed from the same
     /// decoded `assets/*/textures/{item,block}` sprites the block atlas
     /// pass consumed — `window.rs` uploads `rgba` once and keeps the uv
@@ -4070,6 +4075,7 @@ impl LiveSession {
         let mut session =
             Self::with_channels_and_sink(incoming, outgoing, AudioSinkKind::Auto, paths);
         session.client_view_distance = view_distance;
+        session.discover_item_use_facts();
         session
     }
 
@@ -4265,6 +4271,10 @@ impl LiveSession {
             atlas_meta: None,
             pending_atlas_pixels: None,
             asset_bundle_tried: false,
+            // The production constructors pass real session paths and discover
+            // the artifact; the asset-free fixtures start unresolved so a test
+            // never depends on a checkout-local generator output.
+            item_use_facts: None,
             item_icon_atlas: None,
             asset_bundle_pending_upload: false,
             asset_discovery: AssetDiscovery::default(),
@@ -7025,39 +7035,7 @@ impl LiveSession {
 
     pub fn begin_item_use(&mut self, hand: i32, on_block: bool) {
         let name = self.item_in_hand(hand).unwrap_or_default().to_owned();
-        let kind = if [
-            "apple",
-            "bread",
-            "beef",
-            "porkchop",
-            "chicken",
-            "carrot",
-            "potato",
-            "cookie",
-            "melon",
-            "berry",
-            "chorus_fruit",
-            "stew",
-            "pie",
-        ]
-        .iter()
-        .any(|s| name.contains(s))
-        {
-            FirstPersonUseKind::Eat
-        } else if name.contains("potion") || name.contains("milk") || name.contains("honey_bottle")
-        {
-            FirstPersonUseKind::Drink
-        } else if name.ends_with(":bow") {
-            FirstPersonUseKind::BowDraw
-        } else if name.ends_with(":crossbow") {
-            FirstPersonUseKind::CrossbowCharge
-        } else if name.ends_with(":shield") {
-            FirstPersonUseKind::ShieldBlock
-        } else if name.ends_with(":trident") {
-            FirstPersonUseKind::TridentThrow
-        } else {
-            FirstPersonUseKind::None
-        };
+        let kind = self.first_person_use_kind(&name);
         // Vanilla `LivingEntity.startUsingItem` only arms the use clock when no
         // use is running, so a held right-click that re-runs `startUseItem`
         // every four ticks keeps charging instead of restarting at tick 0.
@@ -7147,14 +7125,67 @@ impl LiveSession {
     /// `ItemStack.getUseDuration` of the stack being used, in ticks, or `0.0`
     /// when it is unresolved.
     ///
-    /// Vanilla reads it from the item's `minecraft:food` prototype component
-    /// (`(int) (eat_seconds * 20)`); for 1.21.1 that component is not a patch
-    /// the slot carries, and this client has no item-prototype table, so the
-    /// duration of a plain food or potion stack is not reachable. Only the
-    /// `EAT`/`DRINK` branch needs it, and it draws no use pose without it
-    /// rather than inventing a per-item constant (audit HP-4).
+    /// Vanilla answers this from item code: the `minecraft:food` component's
+    /// `eat_seconds * 20` for a plain consumable and a per-class override for
+    /// every consumable and chargeable tool, so honey bottle is 40 where an
+    /// apple is 32 and dried kelp is 16. That table is generated from the pinned
+    /// client jar into `assets/vanilla_graphics_facts_1211.json` and loaded by
+    /// [`crate::vanilla_use_facts`]; with no artifact attached the duration
+    /// stays unresolved and the `EAT`/`DRINK` branch draws no pose instead of a
+    /// guessed constant (audit HP-4).
     fn item_use_duration_ticks(&self) -> f32 {
-        0.0
+        if !self.item_use.active {
+            return 0.0;
+        }
+        let Some(facts) = self.item_use_facts.as_deref() else {
+            return 0.0;
+        };
+        self.item_in_hand(self.item_use.hand)
+            .and_then(|item| facts.use_duration_ticks(item))
+            .unwrap_or(0.0)
+    }
+
+    /// Attach the pinned per-item use facts (the production constructors call
+    /// [`Self::discover_item_use_facts`]; tests attach a fixture).
+    pub fn attach_item_use_facts(
+        &mut self,
+        facts: std::sync::Arc<crate::vanilla_use_facts::ItemUseFacts>,
+    ) {
+        self.item_use_facts = Some(facts);
+    }
+
+    /// The attached per-item use facts, if any.
+    pub fn item_use_facts(&self) -> Option<&crate::vanilla_use_facts::ItemUseFacts> {
+        self.item_use_facts.as_deref()
+    }
+
+    /// Load `assets/vanilla_graphics_facts_1211.json` from the session paths.
+    ///
+    /// A missing or invalid artifact is reported on stderr and leaves the facts
+    /// unresolved; it never fails the session.
+    pub fn discover_item_use_facts(&mut self) {
+        let facts = crate::vanilla_use_facts::discover(self.session_paths.game_dir.as_deref());
+        if let Some(facts) = facts {
+            self.attach_item_use_facts(std::sync::Arc::new(facts));
+        }
+    }
+
+    /// `Item.getUseAnimation` for `name`, as the hand pose it drives.
+    ///
+    /// Vanilla picks the pose in `startUsingItem` from the held stack's item
+    /// class, so the artifact's per-item `use_anim` is the fact and the name
+    /// heuristic is only the fallback for an item the table does not describe
+    /// (or an absent artifact). Name matching alone missed dried kelp, beetroot
+    /// soup, spider eye and ominous bottle, and claimed a pose for
+    /// `melon`/`carrot_on_a_stick`, which have no use duration at all.
+    fn first_person_use_kind(&self, name: &str) -> FirstPersonUseKind {
+        self.item_use_facts
+            .as_deref()
+            .and_then(|facts| facts.get(name))
+            .map_or_else(
+                || use_kind_from_name(name),
+                |row| use_kind_from_anim(row.use_anim),
+            )
     }
 
     pub fn first_person_viewmodel(
@@ -15288,6 +15319,64 @@ fn surface_kind(world: &WorldState, pos: [i32; 3]) -> SurfaceKind {
             22318 => SurfaceKind::PowderSnow,
             _ => SurfaceKind::Normal,
         },
+    }
+}
+
+/// `Item.getUseAnimation` → the first-person pose it drives. `SPYGLASS`,
+/// `TOOT_HORN` and `BRUSH` have no hand pose in this client yet, so the scoping
+/// early return (not this kind) is what hides the hand for a spyglass.
+fn use_kind_from_anim(anim: crate::vanilla_use_facts::UseAnim) -> FirstPersonUseKind {
+    use crate::vanilla_use_facts::UseAnim;
+    match anim {
+        UseAnim::Eat => FirstPersonUseKind::Eat,
+        UseAnim::Drink => FirstPersonUseKind::Drink,
+        UseAnim::Bow => FirstPersonUseKind::BowDraw,
+        UseAnim::Crossbow => FirstPersonUseKind::CrossbowCharge,
+        UseAnim::Block => FirstPersonUseKind::ShieldBlock,
+        UseAnim::Spear => FirstPersonUseKind::TridentThrow,
+        UseAnim::None | UseAnim::Spyglass | UseAnim::TootHorn | UseAnim::Brush => {
+            FirstPersonUseKind::None
+        }
+    }
+}
+
+/// Fallback pose kind for a stack the `item_use` artifact does not describe.
+///
+/// This is a name heuristic, not the fact: `item_use.entries[*].use_anim` from
+/// the pinned artifact answers the same question for every shipped item, so
+/// this only runs when no artifact is attached.
+fn use_kind_from_name(name: &str) -> FirstPersonUseKind {
+    if [
+        "apple",
+        "bread",
+        "beef",
+        "porkchop",
+        "chicken",
+        "carrot",
+        "potato",
+        "cookie",
+        "melon",
+        "berry",
+        "chorus_fruit",
+        "stew",
+        "pie",
+    ]
+    .iter()
+    .any(|s| name.contains(s))
+    {
+        FirstPersonUseKind::Eat
+    } else if name.contains("potion") || name.contains("milk") || name.contains("honey_bottle") {
+        FirstPersonUseKind::Drink
+    } else if name.ends_with(":bow") {
+        FirstPersonUseKind::BowDraw
+    } else if name.ends_with(":crossbow") {
+        FirstPersonUseKind::CrossbowCharge
+    } else if name.ends_with(":shield") {
+        FirstPersonUseKind::ShieldBlock
+    } else if name.ends_with(":trident") {
+        FirstPersonUseKind::TridentThrow
+    } else {
+        FirstPersonUseKind::None
     }
 }
 

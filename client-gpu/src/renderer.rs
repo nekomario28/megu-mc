@@ -4464,9 +4464,12 @@ pub struct FirstPersonViewmodel {
     /// `ItemStack.getUseDuration` of the stack being used, in ticks, or `0.0`
     /// when the client cannot resolve it.
     ///
-    /// Only the `EAT`/`DRINK` branch reads it; it is per-item prototype data
-    /// (`minecraft:food`'s `eat_seconds`), which no client data path supplies
-    /// yet, so a `0.0` here means "no eat pose" rather than a guessed value.
+    /// Only the `EAT`/`DRINK` branch reads it. The value is item data — the
+    /// `minecraft:food` component's `eat_seconds * 20` for a plain consumable
+    /// and a per-class override for every consumable and chargeable tool — which
+    /// [`crate::vanilla_use_facts`] loads from the pinned graphics-facts
+    /// artifact. A `0.0` here means the artifact is absent (or the item has no
+    /// duration), so the branch draws "no eat pose" rather than a guessed value.
     pub use_duration_ticks: f32,
     pub using_kind: FirstPersonUseKind,
     /// `Player.isScoping()`: using a spyglass. Draws neither hand nor item.

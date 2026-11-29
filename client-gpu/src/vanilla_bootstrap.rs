@@ -1249,26 +1249,40 @@ const BLOCKS_JSON_SHA256: &str = "7d1d95c4e0255f9f269293e8077c7923c9ec0ff902a9a4
 const BLOCKS_JSON_FILE: &str = "blocks_1211.json";
 const BLOCKS_JSON_CAP: u64 = 2 * 1024 * 1024;
 
-fn server_blocks_candidates(game_dir: &Path) -> Vec<PathBuf> {
-    let runtime = game_dir.join("megu-runtime");
-    let mut roots = vec![game_dir.to_path_buf(), runtime.clone()];
-    if let Ok(entries) = fs::read_dir(runtime) {
-        let mut bundles: Vec<_> = entries
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|p| p.is_dir())
-            .collect();
-        bundles.sort();
-        roots.extend(bundles);
+/// Every `<root>/assets/<file>` a locally generated or downloaded data table may
+/// live at, in priority order.
+///
+/// `--gameDir` roots come first (the launcher layout and Megu's zero-setup
+/// runtime cache), then the checkout anchored on a tracked file the table's
+/// generator lives beside, so a `cargo run` session finds the same table without
+/// configuration. `game_dir` may be absent: the checkout hunt is independent of
+/// it. Callers that must not see a checkout table (the asset-free session
+/// fixtures) simply do not call the discovery at all.
+pub(crate) fn asset_file_candidates(
+    game_dir: Option<&Path>,
+    anchor: &str,
+    file: &str,
+) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(game_dir) = game_dir {
+        let runtime = game_dir.join("megu-runtime");
+        roots.push(game_dir.to_path_buf());
+        roots.push(runtime.clone());
+        if let Ok(entries) = fs::read_dir(runtime) {
+            let mut bundles: Vec<_> = entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            bundles.sort();
+            roots.extend(bundles);
+        }
     }
     for start in [std::env::current_dir(), std::env::current_exe()]
         .into_iter()
         .flatten()
     {
-        if let Some(checkout) = start.ancestors().find(|root| {
-            root.join("server-files/src/bin/megu_installer.rs")
-                .is_file()
-        }) {
+        if let Some(checkout) = start.ancestors().find(|root| root.join(anchor).is_file()) {
             if !roots.iter().any(|root| root == checkout) {
                 roots.push(checkout.to_path_buf());
             }
@@ -1276,8 +1290,16 @@ fn server_blocks_candidates(game_dir: &Path) -> Vec<PathBuf> {
     }
     roots
         .into_iter()
-        .map(|root| root.join("assets").join(BLOCKS_JSON_FILE))
+        .map(|root| root.join("assets").join(file))
         .collect()
+}
+
+fn server_blocks_candidates(game_dir: &Path) -> Vec<PathBuf> {
+    asset_file_candidates(
+        Some(game_dir),
+        "server-files/src/bin/megu_installer.rs",
+        BLOCKS_JSON_FILE,
+    )
 }
 
 fn read_server_blocks(reader: impl Read, expected: &str) -> Result<Vec<u8>, String> {

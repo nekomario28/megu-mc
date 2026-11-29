@@ -1,9 +1,9 @@
 {
   "artifact": "assets/vanilla_graphics_facts_1211.json",
-  "artifact_bytes": 71430,
-  "artifact_sha256": "ad0cb757c56ad3c73ce1b44b02ae46b229120c3c3ed4a4ff4781f2394bb6324f",
+  "artifact_bytes": 82544,
+  "artifact_sha256": "989ffd3f2aa35037c715904e91b59a6f95ae885cfa298fb27dc427979b8ec7cf",
   "extractor": "tools/vanilla_graphics_facts.py",
-  "extractor_version": 1,
+  "extractor_version": 2,
   "format": 1,
   "jar_sha1": "30c73b1c5da787909b2f73340419fdf13b9def88",
   "mappings_sha256": "140c47931cccc8fc9e4c22d7603e2d714d1a953a146f51ea7397d95c955536ec",

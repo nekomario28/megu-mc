@@ -190,6 +190,91 @@ class ArtifactFacts(unittest.TestCase):
         for block in ("grass_block", "fern", "vine", "potted_fern"):
             self.assertEqual(models[block]["tintindexes"], [0], block)
 
+    def test_item_use_durations_are_item_data(self):
+        use = self.facts["item_use"]
+        rows = {row["id"]: row for row in use["entries"]}
+        # The two eat_seconds the builder itself writes: 1.6 for a plain food
+        # and 0.8 for a `fast()` one.
+        self.assertEqual(use["food"]["default_eat_seconds"], 1.6)
+        self.assertEqual(use["food"]["fast_eat_seconds"], 0.8)
+        food_ticks = int(use["food"]["default_eat_seconds"] * 20)
+        fast_ticks = int(use["food"]["fast_eat_seconds"] * 20)
+        # A plain food answers from its component; a fast food is a different
+        # duration from the same derivation.
+        self.assertEqual(rows["minecraft:apple"]["use_ticks"], food_ticks)
+        self.assertEqual(rows["minecraft:apple"]["use_anim"], "EAT")
+        self.assertEqual(rows["minecraft:dried_kelp"]["use_ticks"], fast_ticks)
+        self.assertLess(fast_ticks, food_ticks)
+        # Honey bottle's class override (40) beats the 32 its food would give:
+        # this is the per-item difference that a single constant cannot express.
+        self.assertEqual(rows["minecraft:honey_bottle"]["use_ticks"], 40)
+        self.assertEqual(rows["minecraft:honey_bottle"]["use_anim"], "DRINK")
+        self.assertNotEqual(rows["minecraft:honey_bottle"]["use_ticks"], food_ticks)
+        self.assertIn("HoneyBottleItem",
+                      rows["minecraft:honey_bottle"]["source"])
+        # The drink equivalents are class constants, not the food formula.
+        for drink in ("minecraft:potion", "minecraft:milk_bucket",
+                      "minecraft:ominous_bottle"):
+            self.assertEqual(rows[drink]["use_ticks"], 32, drink)
+            self.assertEqual(rows[drink]["use_anim"], "DRINK", drink)
+        self.assertEqual(rows["minecraft:lingering_potion"]["use_anim"], "DRINK")
+        # Chargeable tools report their own long durations, and the crossbow's
+        # `getUseDuration` is its charge duration plus the derived tail.
+        self.assertEqual(rows["minecraft:bow"]["use_ticks"], 72000)
+        self.assertEqual(rows["minecraft:trident"]["use_ticks"], 72000)
+        self.assertEqual(rows["minecraft:shield"]["use_ticks"], 72000)
+        self.assertEqual(rows["minecraft:spyglass"]["use_ticks"], 1200)
+        self.assertEqual(rows["minecraft:brush"]["use_ticks"], 200)
+        crossbow = use["crossbow"]
+        self.assertEqual(crossbow["charge_seconds"], 1.25)
+        self.assertEqual(crossbow["charge_ticks"], 25)
+        self.assertEqual(crossbow["use_duration_extra_ticks"], 3)
+        self.assertEqual(rows["minecraft:crossbow"]["use_ticks"],
+                         crossbow["charge_ticks"] + crossbow["use_duration_extra_ticks"])
+        self.assertEqual(rows["minecraft:crossbow"]["use_anim"], "CROSSBOW")
+        # Every row is positive, sorted, unique and carries its derivation.
+        ids = [row["id"] for row in use["entries"]]
+        self.assertEqual(ids, sorted(set(ids)))
+        for row in use["entries"]:
+            self.assertGreater(row["use_ticks"], 0, row["id"])
+            self.assertTrue(row["source"], row["id"])
+            self.assertNotEqual(row["use_anim"], "NONE", row["id"])
+        # The items whose duration is zero (vanilla's default) stay out of the
+        # table instead of being listed with a made-up value.
+        self.assertNotIn("minecraft:stick", rows)
+        # The goat horn is the one item vanilla answers from stack data
+        # (`minecraft:instrument`), so it is named instead of being given a
+        # duration, and it still carries the animation it would play.
+        self.assertNotIn("minecraft:goat_horn", rows)
+        dependent = use["stack_dependent"]
+        self.assertEqual([row["id"] for row in dependent], ["minecraft:goat_horn"])
+        self.assertEqual(dependent[0]["use_anim"], "TOOT_HORN")
+        self.assertIn("component", dependent[0]["source"])
+
+    def test_crossbow_charge_enchantment_is_the_shipped_json(self):
+        effects = self.facts["crossbow_charge_enchantments"]
+        self.assertEqual(len(effects), 1)
+        quick_charge = effects[0]
+        self.assertEqual(quick_charge["enchantment"], "minecraft:quick_charge")
+        self.assertEqual(quick_charge["effect"], "minecraft:crossbow_charge_time")
+        self.assertEqual(quick_charge["operation"], "minecraft:add")
+        self.assertEqual(quick_charge["value_type"], "minecraft:linear")
+        self.assertEqual(quick_charge["base"], -0.25)
+        self.assertEqual(quick_charge["per_level_above_first"], -0.25)
+        self.assertEqual(quick_charge["max_level"], 3)
+        # The per-level curve reproduces the charge duration for every level the
+        # enchantment can reach: floor((1.25 - 0.25 * level) * 20), the 25/20/15/10
+        # tick ladder Quick Charge is defined by.
+        crossbow = self.facts["item_use"]["crossbow"]
+        self.assertEqual(int(crossbow["charge_seconds"] * 20),
+                         crossbow["charge_ticks"])
+        for level in range(quick_charge["max_level"] + 1):
+            seconds = crossbow["charge_seconds"]
+            if level:
+                seconds += quick_charge["base"]
+                seconds += quick_charge["per_level_above_first"] * (level - 1)
+            self.assertEqual(int(seconds * 20), 25 - 5 * level, level)
+
 
 class GeneratorParity(unittest.TestCase):
     """The committed artifact must be exactly what the generator produces."""
@@ -227,8 +312,31 @@ class GeneratorParity(unittest.TestCase):
         generated = facts_module.build(JAR, None)
         tracked = load_artifact()
         for section in ("atlas_sources", "animated_sprites", "fluid_sprites",
-                        "derivation"):
+                        "crossbow_charge_enchantments", "derivation"):
             self.assertEqual(generated[section], tracked[section], section)
+
+
+    def test_verifier_reports_a_hand_edited_item_use_row(self):
+        """The new section is inside the pin, so a hand edit cannot pass."""
+        if not mappings_available():
+            self.skipTest(f"pinned inputs absent (jar {JAR}, mappings {MAPPINGS})")
+        facts = facts_module.build(JAR, MAPPINGS)
+        tampered = dict(facts)
+        tampered["item_use"] = dict(facts["item_use"])
+        tampered["item_use"]["entries"] = [dict(row) for row in
+                                           facts["item_use"]["entries"]]
+        honey = next(row for row in tampered["item_use"]["entries"]
+                     if row["id"] == "minecraft:honey_bottle")
+        honey["use_ticks"] = 32
+        self.assertEqual(facts_module.verify(facts_module.render(facts), facts), 0)
+        self.assertEqual(facts_module.verify(facts_module.render(facts), tampered), 1)
+
+    def test_item_use_epoch_matches_the_extractor_version(self):
+        """`--verify` refuses an artifact written by an older generator."""
+        pinned = json.loads(PIN.read_text())
+        self.assertEqual(pinned["extractor_version"],
+                         facts_module.EXTRACTOR_VERSION)
+
     def test_verifier_reports_a_hand_edited_section(self):
         if not mappings_available():
             self.skipTest(f"pinned inputs absent (jar {JAR}, mappings {MAPPINGS})")
@@ -323,6 +431,36 @@ class BytecodeShapes(unittest.TestCase):
                    + (16).to_bytes(4, "big") + (512).to_bytes(4, "big"))
         self.assertEqual(facts_module.png_size(payload), (16, 512))
 
+    def test_use_duration_reader_accepts_the_constant_shape(self):
+        text = ("Compiled from \"SourceFile\"\n"
+                "public class cuf extends cul {\n"
+                "  public int a(cuq, btn);\n"
+                "    Code:\n"
+                "         0: bipush        40\n"
+                "         2: ireturn\n"
+                "}\n")
+        mappings = _MappingsShim({}, declared={"cuf": {"getUseDuration"}})
+        self.assertEqual(
+            facts_module.item_use_duration(_Shim(text), mappings, "cuf",
+                                           lambda obf: obf),
+            {"kind": "constant", "ticks": 40,
+             "source": "cuf.getUseDuration -> 40"})
+
+    def test_use_duration_reader_rejects_an_unmodelled_body(self):
+        """A duration computed from anything but a constant fails the run."""
+        text = ("Compiled from \"SourceFile\"\n"
+                "public class cuf extends cul {\n"
+                "  public int a(cuq, btn);\n"
+                "    Code:\n"
+                "         0: aload_1\n"
+                "         1: invokevirtual someAccessor\n"
+                "         4: ireturn\n"
+                "}\n")
+        mappings = _MappingsShim({}, declared={"cuf": {"getUseDuration"}})
+        with self.assertRaisesRegex(facts_module.FactsError, "unmodelled body"):
+            facts_module.item_use_duration(_Shim(text), mappings, "cuf",
+                                           lambda obf: obf)
+
 
 class _Shim:
     """Minimal stand-in for Bytecode: one class, and only its `-c` text."""
@@ -333,6 +471,14 @@ class _Shim:
     def methods(self, obf):
         return facts_module.parse_methods(self._text)
 
+    def method(self, obf, obf_name, suffix=None):
+        bodies = [(signature, body) for signature, body in self.methods(obf).items()
+                  if signature.split("(")[0].split()[-1] == obf_name
+                  and (suffix is None or signature.endswith(suffix))]
+        if len(bodies) != 1:
+            raise facts_module.FactsError(f"{obf}.{obf_name} is not a single method")
+        return bodies[0][1]
+
     def text(self, obf):
         return self._text
 
@@ -340,11 +486,24 @@ class _Shim:
 class _MappingsShim:
     """Mapping lookups the synthetic shapes need, without a 9 MB input."""
 
-    def __init__(self, categories):
+    def __init__(self, categories, declared=None):
         self._categories = categories
+        self._declared = declared or {}
         self.named = {"bry": "net.minecraft.world.effect.MobEffectCategory"}
         self.fields = categories
         self.methods = {}
+        # The item members the use-fact reader asks for, by their 1.21.1 names.
+        self.obf = {"getUseDuration": "a", "getUseAnimation": "b",
+                    "getChargeDuration": "b"}
+
+    def declared_methods(self, owner):
+        return {name: set() for name in self._declared.get(owner, ())}
+
+    def try_named_field(self, owner, obf):
+        return self._categories.get(owner, {}).get(obf)
+
+    def method_obf(self, owner, named):
+        return self.obf.get(named, named)
 
     def named_class(self, obf):
         return self.named.get(obf, f"net.obf.{obf}")
@@ -354,9 +513,6 @@ class _MappingsShim:
 
     def named_method(self, owner, obf):
         return obf
-
-    def method_obf(self, owner, named):
-        return named
 
     def descriptor_obf(self, owner, named, descriptor):
         return named

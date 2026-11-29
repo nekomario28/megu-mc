@@ -51,6 +51,7 @@ pub mod vanilla_assets_bridge;
 pub mod vanilla_jar;
 pub mod vanilla_world_assets;
 pub mod vanilla_official_extras;
+pub mod vanilla_use_facts;
 pub mod viewmodel_pass;
 pub mod window;
 pub mod world_env_pass;
