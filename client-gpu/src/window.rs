@@ -2811,7 +2811,7 @@ impl PortalWorldView {
             .collect();
         for gate_id in candidates {
             if let Some(crossing) = self.on_cross_seamless_gate(gate_id, prev, next) {
-                self.last_crossing = Some(crossing);
+                self.last_crossing = Some(crossing.clone());
                 return Some(crossing);
             }
         }

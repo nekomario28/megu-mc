@@ -7111,7 +7111,7 @@ mod template_structures_tests {
             }
         }
 
-        fn state_at(&self, x: i32, y: i32, z: i32) -> u32 {
+        pub(super) fn state_at(&self, x: i32, y: i32, z: i32) -> u32 {
             if let Some(&state) = self.cells.get(&(x, y, z)) {
                 return state;
             }
@@ -7141,8 +7141,8 @@ mod template_structures_tests {
     }
 
     pub(super) struct TestWorld {
-        scene: SceneSpec,
-        writes: HashMap<Pos, u32>,
+        pub(super) scene: SceneSpec,
+        pub(super) writes: HashMap<Pos, u32>,
         /// `getRawBrightness(pos, 0)` for the scripted scene: `None` models a world with no
         /// light engine (the default, and what a feature-time caller sees in the port),
         /// `Some(n)` a lit one at the promotion boundary.

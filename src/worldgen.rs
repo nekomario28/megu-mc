@@ -3161,7 +3161,7 @@ impl BiomeRegionOverlay {
     /// `biome_overrides[vanilla_biome]`, or `vanilla_biome` unchanged when
     /// vanilla wins or the region does not override that biome.
     pub fn resolve_biome_name<'a>(
-        &self,
+        &'a self,
         seed: u64,
         dimension: &str,
         quart_x: i32,

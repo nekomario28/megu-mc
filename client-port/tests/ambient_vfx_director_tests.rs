@@ -270,7 +270,7 @@ fn falling_leaf_color_derives_from_texture_rgb_times_season_tint() {
     let mut mul_signal = summer;
     mul_signal.foliage_tint_mul = [0.5, 1.0, 1.0];
     let muled = sample_leaf_color([0.6, 0.6, 0.6], neutral_tint, &mul_signal);
-    assert!(mule[0] < muled[1] && muled[0] < muled[2]);
+    assert!(muled[0] < muled[1] && muled[0] < muled[2]);
 
     // Different textures produce different colours — proof the colour is
     // data-driven, not a fixed palette.
