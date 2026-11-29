@@ -1795,6 +1795,932 @@ impl TexturedGameplayOverlayPass {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Hybrid cubic clouds + procedural stellar sky (opt-in, off by default)
+// ---------------------------------------------------------------------------
+//
+// The hybrid cloud face evaluator and the drifting ground-shadow sampler
+// live in `client-port`'s nature pack (the owning abstraction for opt-in
+// ambience); they are re-exported here so GPU-side callers reach the whole
+// feature through one module. `VisualStylePreset::Vanilla` never enables
+// them: every term below is gated on an explicit profile/`enabled` flag.
+
+pub use megu_client_mesh::vanilla_plus_nature::{
+    evaluate_hybrid_cubic_cloud_face, sample_cloud_shadow_attenuation,
+    sample_cloud_shadow_attenuation_with, HybridCloudShadingParams,
+    CLOUD_SHADOW_ATTENUATION_FLOOR,
+};
+
+/// Dimension selector carried by [`StellarSkyProfile`]. The numeric
+/// [`DIMENSION_KIND_*`] constants map onto it via
+/// [`StellarSkyProfile::for_dimension_kind`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StellarDimensionKind {
+    /// The Overworld: full starfield, tilted Milky Way, cold-biome aurora.
+    Overworld,
+    /// The End: dense starfield, faint band, no aurora (no atmosphere).
+    TheEnd,
+    /// Any other dimension id: caller-tuned profile, conservative defaults.
+    Custom,
+}
+
+/// Opt-in procedural night-sky profile (Stellar View-inspired).
+///
+/// `Default` is fully disabled: `enabled == false` makes
+/// [`evaluate_stellar_sky`] return black and writes `enabled == 0` into the
+/// shader gates, so the vanilla style stays pixel-pure. `exposure_ev` is fed
+/// from HDR auto-exposure: negative EV (dark adaptation) lifts the gain so
+/// the full Milky Way and faint magnitudes resolve, while a bright scene
+/// (`ev > +2`, e.g. torch-lit) suppresses everything below first magnitude.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StellarSkyProfile {
+    /// Master switch. `false` zeroes every term.
+    pub enabled: bool,
+    pub dimension_kind: StellarDimensionKind,
+    /// Starfield density `0..=1` (thins faint magnitudes first).
+    pub star_density: f32,
+    /// Milky Way band intensity `0..=1`.
+    pub milky_way_intensity: f32,
+    /// Aurora curtain strength `0..=1`; additionally gated by the frame's
+    /// cold-biome factor and night factor, so it is exactly zero in warm
+    /// biomes and by day.
+    pub aurora_strength: f32,
+    /// Meteor event rate `0..=1`.
+    pub meteor_rate: f32,
+    /// Milky Way / nebula tint, linear-ish RGB.
+    pub nebula_tint_rgb: [f32; 3],
+    /// Exposure value from HDR auto-exposure, clamped to `-8..=8`.
+    pub exposure_ev: f32,
+    /// Solar corona glow strength `0..=2` (day-side only).
+    pub solar_corona_strength: f32,
+    /// Moon earthshine: faint glow around the moon plus a cool night fill.
+    pub moon_earthshine_strength: f32,
+}
+
+impl Default for StellarSkyProfile {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dimension_kind: StellarDimensionKind::Overworld,
+            star_density: 0.0,
+            milky_way_intensity: 0.0,
+            aurora_strength: 0.0,
+            meteor_rate: 0.0,
+            nebula_tint_rgb: [0.55, 0.62, 0.95],
+            exposure_ev: 0.0,
+            solar_corona_strength: 0.0,
+            moon_earthshine_strength: 0.0,
+        }
+    }
+}
+
+impl StellarSkyProfile {
+    /// Shipping Overworld night-sky look.
+    pub fn overworld() -> Self {
+        Self {
+            enabled: true,
+            dimension_kind: StellarDimensionKind::Overworld,
+            star_density: 0.85,
+            milky_way_intensity: 0.7,
+            aurora_strength: 0.5,
+            meteor_rate: 0.35,
+            nebula_tint_rgb: [0.55, 0.62, 0.95],
+            exposure_ev: 0.0,
+            solar_corona_strength: 0.8,
+            moon_earthshine_strength: 0.6,
+        }
+    }
+
+    /// The End: airless, so a denser starfield and band but no aurora.
+    pub fn the_end() -> Self {
+        Self {
+            enabled: true,
+            dimension_kind: StellarDimensionKind::TheEnd,
+            star_density: 1.0,
+            milky_way_intensity: 0.9,
+            aurora_strength: 0.0,
+            meteor_rate: 0.2,
+            nebula_tint_rgb: [0.7, 0.75, 1.0],
+            exposure_ev: 0.0,
+            solar_corona_strength: 1.1,
+            moon_earthshine_strength: 0.8,
+        }
+    }
+
+    /// Conservative profile for unclassified dimensions: stars only, no
+    /// band, aurora, meteors or coronae.
+    pub fn custom() -> Self {
+        Self {
+            enabled: true,
+            dimension_kind: StellarDimensionKind::Custom,
+            star_density: 0.6,
+            milky_way_intensity: 0.25,
+            aurora_strength: 0.0,
+            meteor_rate: 0.1,
+            nebula_tint_rgb: [0.6, 0.65, 0.9],
+            exposure_ev: 0.0,
+            solar_corona_strength: 0.3,
+            moon_earthshine_strength: 0.4,
+        }
+    }
+
+    /// Map a [`DIMENSION_KIND_*`] id onto a profile. The Nether maps to a
+    /// `Custom` profile whose strengths are all ~0 — its ceiling is opaque
+    /// rock, so the dome contributes nothing either way.
+    pub fn for_dimension_kind(kind: u32) -> Self {
+        match kind {
+            DIMENSION_KIND_END => Self::the_end(),
+            DIMENSION_KIND_NETHER => Self {
+                dimension_kind: StellarDimensionKind::Custom,
+                ..Self::default()
+            },
+            _ => Self::overworld(),
+        }
+    }
+
+    /// Clamp every field into its documented range; non-finite values fall
+    /// back to the disabled/neutral value.
+    pub fn sanitized(&self) -> Self {
+        Self {
+            enabled: self.enabled,
+            dimension_kind: self.dimension_kind,
+            star_density: finite_or_zero(self.star_density).clamp(0.0, 1.0),
+            milky_way_intensity: finite_or_zero(self.milky_way_intensity).clamp(0.0, 1.5),
+            aurora_strength: finite_or_zero(self.aurora_strength).clamp(0.0, 1.0),
+            meteor_rate: finite_or_zero(self.meteor_rate).clamp(0.0, 1.0),
+            nebula_tint_rgb: [
+                finite_or_zero(self.nebula_tint_rgb[0]).clamp(0.0, 1.5),
+                finite_or_zero(self.nebula_tint_rgb[1]).clamp(0.0, 1.5),
+                finite_or_zero(self.nebula_tint_rgb[2]).clamp(0.0, 1.5),
+            ],
+            exposure_ev: finite_or_zero(self.exposure_ev).clamp(-8.0, 8.0),
+            solar_corona_strength: finite_or_zero(self.solar_corona_strength).clamp(0.0, 2.0),
+            moon_earthshine_strength: finite_or_zero(self.moon_earthshine_strength)
+                .clamp(0.0, 2.0),
+        }
+    }
+}
+
+/// Per-frame facts [`evaluate_stellar_sky`] needs beyond the profile: the
+/// day/night gate, cloud occlusion, cold-biome aurora gate, luminary
+/// directions and the animation clock. All fields sanitize in place.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StellarSkyFrame {
+    /// `0` full day .. `1` full night (driven by sun elevation upstream).
+    pub night_factor: f32,
+    /// `0` clear .. `1` fully overcast/rain. Stars never shine through it.
+    pub cloud_occlusion: f32,
+    /// `0..=1` cold-biome amount gating the aurora (taiga/snowy biomes).
+    pub cold_biome: f32,
+    /// Normalized direction toward the sun.
+    pub sun_dir: [f32; 3],
+    /// Sun elevation `-1..=1` (gates the solar corona).
+    pub sun_elevation: f32,
+    /// Normalized direction toward the moon.
+    pub moon_dir: [f32; 3],
+    /// Seconds; drives twinkle, aurora motion and meteor timing.
+    pub time_sec: f32,
+}
+
+impl Default for StellarSkyFrame {
+    fn default() -> Self {
+        Self {
+            night_factor: 1.0,
+            cloud_occlusion: 0.0,
+            cold_biome: 0.0,
+            sun_dir: [0.0, -1.0, 0.0],
+            sun_elevation: -1.0,
+            moon_dir: [0.0, 1.0, 0.0],
+            time_sec: 0.0,
+        }
+    }
+}
+
+impl StellarSkyFrame {
+    /// Full-night, clear-sky frame.
+    pub fn night() -> Self {
+        Self::default()
+    }
+
+    /// Full-day, clear-sky frame (stars evaluate to zero).
+    pub fn day() -> Self {
+        Self {
+            night_factor: 0.0,
+            sun_dir: [0.0, 1.0, 0.0],
+            sun_elevation: 1.0,
+            moon_dir: [0.0, -1.0, 0.0],
+            ..Self::default()
+        }
+    }
+
+    /// Sanitize all fields into their documented ranges.
+    pub fn sanitized(&self) -> Self {
+        Self {
+            night_factor: finite_or_zero(self.night_factor).clamp(0.0, 1.0),
+            cloud_occlusion: finite_or_zero(self.cloud_occlusion).clamp(0.0, 1.0),
+            cold_biome: finite_or_zero(self.cold_biome).clamp(0.0, 1.0),
+            sun_dir: normalize_or(self.sun_dir, [0.0, 1.0, 0.0]),
+            sun_elevation: finite_or_zero(self.sun_elevation).clamp(-1.0, 1.0),
+            moon_dir: normalize_or(self.moon_dir, [0.0, -1.0, 0.0]),
+            time_sec: finite_or_zero(self.time_sec).max(0.0),
+        }
+    }
+}
+
+/// WGSL for the opt-in procedural stellar sky dome.
+///
+/// Fullscreen-triangle fragment shader (no textures, no samplers — every
+/// term is procedural) that must be drawn with an additive blend
+/// (`SRC_ALPHA, ONE`): `alpha` carries the peak channel so dim emitters
+/// composite correctly. Field order of [`StellarSkyGpuUniform`] is mirrored
+/// by the `StellarSkyUniform` struct below; keep them in sync.
+///
+/// Terms: multi-magnitude blackbody starfield with pixel-friendly points
+/// and gentle twinkle, tilted Milky Way band with fbm dust lanes,
+/// cold-biome aurora curtains, rare meteors, HDR solar corona and moon
+/// earthshine. Night-side emitters are multiplied by
+/// `night * (1 - cloud_occlusion)` and the exposure gain `2^-ev`, so they
+/// can never appear by day or through rain overcast, and dark adaptation
+/// (`ev < 0`) reveals the faint field while a bright scene (`ev > +2`)
+/// suppresses everything below first magnitude.
+pub const STELLAR_SKY_WGSL: &str = r#"
+// Uniform block — field order MUST match `StellarSkyGpuUniform` in
+// world_env_pass.rs (nine vec4 lanes, 144 bytes).
+struct StellarSkyUniform {
+    cam_forward: vec4<f32>, // xyz forward, w = tan(half vertical fov)
+    cam_right: vec4<f32>,   // xyz right,   w = aspect
+    cam_up: vec4<f32>,      // xyz up,      w = time_sec
+    gates: vec4<f32>,       // x enabled, y night, z cloud_occlusion, w cold_biome
+    style: vec4<f32>,       // x star_density, y milky_way, z aurora, w meteor_rate
+    exposure: vec4<f32>,    // x exposure_ev, y solar_corona, z moon_earthshine, w reserved
+    sun_dir: vec4<f32>,     // xyz toward sun, w = sun_elevation
+    moon_dir: vec4<f32>,    // xyz toward moon
+    nebula: vec4<f32>,      // xyz milky-way tint
+};
+
+@group(0) @binding(0) var<uniform> sky: StellarSkyUniform;
+
+struct StellarSkyVertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) ndc: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vertex_index: u32) -> StellarSkyVertexOutput {
+    var positions = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    var out: StellarSkyVertexOutput;
+    out.position = vec4<f32>(positions[vertex_index], 0.0, 1.0);
+    out.ndc = positions[vertex_index];
+    return out;
+}
+
+fn view_dir(ndc: vec2<f32>) -> vec3<f32> {
+    let tan_fov = max(sky.cam_forward.w, 0.05);
+    let aspect = max(sky.cam_right.w, 0.05);
+    let dir = sky.cam_forward.xyz
+        + sky.cam_right.xyz * (ndc.x * tan_fov * aspect)
+        + sky.cam_up.xyz * (ndc.y * tan_fov);
+    return normalize(dir);
+}
+
+fn hash13(p: vec3<f32>) -> f32 {
+    var q = fract(p * 0.1031);
+    let d = dot(q, q.yzx + vec3<f32>(33.33));
+    q = fract(q + vec3<f32>(d));
+    return fract((q.x + q.y) * q.z);
+}
+
+fn hash12(p: vec2<f32>) -> f32 {
+    var q = fract(p * vec2<f32>(0.1031));
+    let d = dot(q, q.yx + vec2<f32>(33.33));
+    q = fract(q + vec2<f32>(d));
+    return fract(q.x * q.y);
+}
+
+fn vnoise2(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = hash12(i);
+    let b = hash12(i + vec2<f32>(1.0, 0.0));
+    let c = hash12(i + vec2<f32>(0.0, 1.0));
+    let d = hash12(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+fn fbm2(p: vec2<f32>) -> f32 {
+    var sum = 0.0;
+    var amp = 0.5;
+    var q = p;
+    for (var k = 0; k < 3; k = k + 1) {
+        sum = sum + amp * vnoise2(q);
+        q = q * 2.03 + vec2<f32>(17.3, 9.1);
+        amp = amp * 0.5;
+    }
+    return sum;
+}
+
+// Blackbody temperature -> linear-ish RGB via the standard Planckian
+// locus approximation (Tanner-Helland style): O/B blue-white, A white,
+// F/G golden, K/M warm orange-red.
+fn star_blackbody_rgb(temp_k: f32) -> vec3<f32> {
+    let t = clamp(temp_k, 1000.0, 40000.0) / 100.0;
+    var r: f32;
+    var g: f32;
+    var b: f32;
+    if (t <= 66.0) {
+        r = 255.0;
+        g = clamp(99.4708025861 * ln(t) - 161.1195681661, 0.0, 255.0);
+        b = select(
+            0.0,
+            clamp(138.5177312231 * ln(t - 10.0) - 305.0447927307, 0.0, 255.0),
+            t > 19.0,
+        );
+    } else {
+        r = clamp(329.698727446 * pow(t - 60.0, -0.1332047592), 0.0, 255.0);
+        g = clamp(288.1221695283 * pow(t - 60.0, -0.0755148492), 0.0, 255.0);
+        b = 255.0;
+    }
+    return vec3<f32>(r, g, b) * (1.0 / 255.0);
+}
+
+// Three cell-hash layers of point stars: each cell of `dir * freq` may
+// hold one star whose flux follows a skewed magnitude distribution (rare
+// bright, many faint) and whose colour follows a blackbody temperature.
+fn star_field(dir: vec3<f32>, density: f32, gain: f32, time: f32) -> vec3<f32> {
+    var acc = vec3<f32>(0.0);
+    let freqs = array<f32, 3>(26.0, 48.0, 84.0);
+    let gains = array<f32, 3>(1.0, 0.45, 0.22);
+    for (var i = 0; i < 3; i = i + 1) {
+        let freq = freqs[i];
+        let cell = floor(dir * freq);
+        let h1 = hash13(cell + vec3<f32>(17.0, 31.0, 7.0));
+        let h2 = hash13(cell + vec3<f32>(71.0, 13.0, 43.0));
+        let h3 = hash13(cell + vec3<f32>(5.0, 59.0, 23.0));
+        let jitter = vec3<f32>(h1, h2, h3) - vec3<f32>(0.5);
+        let star_dir = normalize((cell + vec3<f32>(0.5) + jitter * 0.85) / freq);
+        let sep = 1.0 - dot(dir, star_dir);
+        let radius = 0.06 / (freq * freq);
+        let core = 1.0 - smoothstep(0.0, radius, sep);
+        if (core > 0.001) {
+            let mag = mix(-0.6, 6.8, pow(h3, 1.7));
+            var flux = pow(2.0, 1.4 - mag) * gains[i];
+            flux = flux * density * mix(0.3, 1.0, h2);
+            let boosted = flux * gain;
+            // Dark-adaptation knee: faint members only appear once the
+            // exposure gain lifts them over the visible floor, so a bright
+            // scene keeps only the first-magnitude outliers.
+            let visible = boosted * smoothstep(0.012, 0.09, boosted);
+            let temp = 2300.0 + 39000.0 * pow(h1, 2.2);
+            let twinkle = 0.72 + 0.28 * sin(time * (1.5 + 4.0 * h2) + h3 * 40.0);
+            acc = acc + star_blackbody_rgb(temp) * (visible * core * core * twinkle);
+        }
+    }
+    return acc;
+}
+
+// Tilted galactic plane with fbm dust lanes carved out of the band.
+fn milky_way(dir: vec3<f32>, intensity: f32, time: f32, tint: vec3<f32>) -> vec3<f32> {
+    let normal = normalize(vec3<f32>(0.35, 0.80, 0.49));
+    let lat = dot(dir, normal);
+    let band = exp(-lat * lat / 0.10);
+    let axis = normalize(cross(normal, vec3<f32>(0.0, 1.0, 0.0)));
+    let binormal = cross(normal, axis);
+    let uv = vec2<f32>(dot(dir, axis), dot(dir, binormal)) * 6.0;
+    let glow_noise = fbm2(uv + vec2<f32>(time * 0.004, 0.0));
+    let dust = fbm2(uv * 1.7 + vec2<f32>(4.2, 9.7));
+    let lane = smoothstep(0.45, 0.75, dust) * band;
+    let glow = band * (0.35 + 0.65 * glow_noise);
+    let core = exp(-lat * lat / 0.015);
+    let col = mix(
+        vec3<f32>(0.45, 0.55, 0.95),
+        vec3<f32>(1.0, 0.80, 0.58),
+        0.3 + 0.7 * core,
+    );
+    return col * tint * glow * intensity * (1.0 - lane * 0.85);
+}
+
+// Cold-biome aurora curtains: a wavy band at mid/high elevation with
+// vertical green->violet gradient and fine ray striations. Callers gate
+// `strength` by cold biome and night; this function additionally refuses
+// directions below the horizon.
+fn aurora(dir: vec3<f32>, strength: f32, time: f32) -> vec3<f32> {
+    if (dir.y < 0.02 || strength <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let az = atan2(dir.z, dir.x);
+    let wave = sin(az * 3.0 + time * 0.22) * 0.5 + sin(az * 7.0 - time * 0.13) * 0.3;
+    let curtain = smoothstep(0.10, 0.42, dir.y + wave * 0.18)
+        * smoothstep(0.98, 0.55, dir.y);
+    let rays = 0.55 + 0.45 * sin(az * 24.0 + time * 0.9 + dir.y * 9.0);
+    let vertical = mix(
+        vec3<f32>(0.10, 1.0, 0.42),
+        vec3<f32>(0.55, 0.25, 1.0),
+        smoothstep(0.35, 0.9, dir.y),
+    );
+    return vertical * curtain * rays * strength;
+}
+
+// Rare directional meteor: one hashed event per `period` seconds, visible
+// for `life` of the period as a gaussian streak whose head slides across
+// the tangent plane.
+fn meteor(dir: vec3<f32>, rate: f32, time: f32) -> f32 {
+    if (rate <= 0.001) {
+        return 0.0;
+    }
+    let period = 24.0 / max(rate, 0.05);
+    let bucket = floor(time / period);
+    let h = hash13(vec3<f32>(bucket, 11.3, 5.7));
+    if (h > rate * 0.06) {
+        return 0.0;
+    }
+    let phase = fract(time / period);
+    let life = 0.7;
+    if (phase > life) {
+        return 0.0;
+    }
+    let az = h * 6.2831853;
+    let el = 0.35 + 0.5 * fract(h * 7.31);
+    let ev_dir = normalize(vec3<f32>(cos(az) * cos(el), sin(el), sin(az) * cos(el)));
+    let up_ref = select(
+        vec3<f32>(0.0, 1.0, 0.0),
+        vec3<f32>(1.0, 0.0, 0.0),
+        abs(ev_dir.y) > 0.9,
+    );
+    let streak_tangent = normalize(cross(ev_dir, up_ref));
+    let streak_normal = cross(ev_dir, streak_tangent);
+    let tangent = dir - ev_dir * dot(dir, ev_dir);
+    let tl = length(tangent);
+    if (tl < 1.0e-4) {
+        return 0.0;
+    }
+    let tnorm = tangent / tl;
+    let x = dot(tnorm, streak_tangent);
+    let y = dot(tnorm, streak_normal);
+    let head = mix(0.9, -0.9, phase / life);
+    let dx = x - head;
+    let streak = exp(-dx * dx / 0.012) * exp(-y * y / 0.0007) * (1.0 - phase / life);
+    return streak * 2.4;
+}
+
+// HDR solar corona: tight hot core plus a wide warm halo around the sun.
+fn sun_corona(dir: vec3<f32>, sun_dir: vec3<f32>, strength: f32, dayness: f32) -> vec3<f32> {
+    let mu = clamp(dot(dir, sun_dir), 0.0, 1.0);
+    let glow = pow(mu, 350.0) * 2.4 + pow(mu, 24.0) * 0.30;
+    return vec3<f32>(1.0, 0.85, 0.60) * glow * strength * dayness;
+}
+
+// Moon earthshine: a tight cool glow on the lunar disc plus a faint blue
+// fill over the whole night hemisphere.
+fn moon_earthshine(dir: vec3<f32>, moon_dir: vec3<f32>, strength: f32, night: f32) -> vec3<f32> {
+    let mu = clamp(dot(dir, moon_dir), 0.0, 1.0);
+    let glow = pow(mu, 500.0) * 1.4 + pow(mu, 30.0) * 0.12;
+    let fill = vec3<f32>(0.05, 0.08, 0.16) * (0.6 + 0.4 * mu);
+    return (vec3<f32>(0.75, 0.82, 1.0) * glow + fill) * strength * night;
+}
+
+@fragment
+fn fs_main(input: StellarSkyVertexOutput) -> @location(0) vec4<f32> {
+    let dir = view_dir(input.ndc);
+    let enabled = sky.gates.x;
+    let night = clamp(sky.gates.y, 0.0, 1.0);
+    let cloud = clamp(sky.gates.z, 0.0, 1.0);
+    let cold = clamp(sky.gates.w, 0.0, 1.0);
+    // Stars, the Milky Way, aurora and meteors are night-side emitters:
+    // `darkness` suppresses all of them by day AND by overcast cloud, so
+    // they can never shine through a rain deck.
+    let darkness = night * (1.0 - cloud);
+    let gain = clamp(pow(2.0, -clamp(sky.exposure.x, -8.0, 8.0)), 0.02, 50.0);
+    var rgb = vec3<f32>(0.0);
+    if (enabled > 0.5) {
+        let time = sky.cam_up.w;
+        rgb = rgb + star_field(dir, clamp(sky.style.x, 0.0, 1.0), gain, time) * darkness;
+        rgb = rgb + milky_way(
+            dir,
+            clamp(sky.style.y, 0.0, 1.5),
+            time,
+            sky.nebula.rgb,
+        ) * gain * darkness;
+        let aurora_strength = clamp(sky.style.z, 0.0, 1.0) * cold;
+        rgb = rgb + aurora(dir, aurora_strength, time) * gain * darkness * 1.2;
+        rgb = rgb + vec3<f32>(0.75, 0.85, 1.0)
+            * meteor(dir, clamp(sky.style.w, 0.0, 1.0), time) * gain * darkness * 2.0;
+        let sun_day = smoothstep(-0.05, 0.15, sky.sun_dir.w);
+        rgb = rgb + sun_corona(
+            dir,
+            sky.sun_dir.xyz,
+            clamp(sky.exposure.y, 0.0, 2.0),
+            sun_day,
+        ) * (1.0 - cloud * 0.6);
+        rgb = rgb + moon_earthshine(
+            dir,
+            sky.moon_dir.xyz,
+            clamp(sky.exposure.z, 0.0, 2.0),
+            night,
+        ) * (1.0 - cloud * 0.5);
+    }
+    let peak = max(rgb.r, max(rgb.g, rgb.b));
+    return vec4<f32>(rgb, clamp(peak, 0.0, 1.0));
+}
+"#;
+
+/// GPU uniform payload for [`STELLAR_SKY_WGSL`]. Field order mirrors the
+/// `StellarSkyUniform` struct in the shader; `bytemuck::bytes_of` uploads it
+/// directly.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct StellarSkyGpuUniform {
+    pub cam_forward: [f32; 4],
+    pub cam_right: [f32; 4],
+    pub cam_up: [f32; 4],
+    pub gates: [f32; 4],
+    pub style: [f32; 4],
+    pub exposure: [f32; 4],
+    pub sun_dir: [f32; 4],
+    pub moon_dir: [f32; 4],
+    pub nebula: [f32; 4],
+}
+
+/// Build the [`StellarSkyGpuUniform`] for one frame. `forward`/`right`/`up`
+/// are the camera basis (normalized), `tan_half_fov` the tangent of the
+/// half vertical field of view, `aspect` width/height.
+pub fn stellar_sky_gpu_uniform(
+    profile: &StellarSkyProfile,
+    frame: &StellarSkyFrame,
+    forward: [f32; 3],
+    right: [f32; 3],
+    up: [f32; 3],
+    tan_half_fov: f32,
+    aspect: f32,
+) -> StellarSkyGpuUniform {
+    let p = profile.sanitized();
+    let f = frame.sanitized();
+    let forward = normalize_or(forward, [0.0, 0.0, -1.0]);
+    let right = normalize_or(right, [1.0, 0.0, 0.0]);
+    let up = normalize_or(up, [0.0, 1.0, 0.0]);
+    StellarSkyGpuUniform {
+        cam_forward: [
+            forward[0],
+            forward[1],
+            forward[2],
+            if tan_half_fov.is_finite() {
+                tan_half_fov.max(0.05)
+            } else {
+                0.7
+            },
+        ],
+        cam_right: [
+            right[0],
+            right[1],
+            right[2],
+            if aspect.is_finite() {
+                aspect.max(0.05)
+            } else {
+                1.0
+            },
+        ],
+        cam_up: [up[0], up[1], up[2], f.time_sec],
+        gates: [
+            if p.enabled { 1.0 } else { 0.0 },
+            f.night_factor,
+            f.cloud_occlusion,
+            f.cold_biome,
+        ],
+        style: [
+            p.star_density,
+            p.milky_way_intensity,
+            p.aurora_strength,
+            p.meteor_rate,
+        ],
+        exposure: [
+            p.exposure_ev,
+            p.solar_corona_strength,
+            p.moon_earthshine_strength,
+            0.0,
+        ],
+        sun_dir: [f.sun_dir[0], f.sun_dir[1], f.sun_dir[2], f.sun_elevation],
+        moon_dir: [f.moon_dir[0], f.moon_dir[1], f.moon_dir[2], 0.0],
+        nebula: [p.nebula_tint_rgb[0], p.nebula_tint_rgb[1], p.nebula_tint_rgb[2], 0.0],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CPU mirror of STELLAR_SKY_WGSL
+// ---------------------------------------------------------------------------
+//
+// `evaluate_stellar_sky` replays the shader's math on the CPU so tests (and
+// any future CPU fallback) see identical gating: `enabled == false`, day
+// (`night_factor == 0`) and overcast (`cloud_occlusion == 1`) all evaluate
+// to exactly black, and `exposure_ev` drives the same `2^-ev` gain.
+
+fn stellar_lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+fn stellar_smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn stellar_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn stellar_fract(x: f32) -> f32 {
+    x - x.floor()
+}
+
+fn stellar_hash13(p: [f32; 3]) -> f32 {
+    let mut q = [
+        stellar_fract(p[0] * 0.1031),
+        stellar_fract(p[1] * 0.1031),
+        stellar_fract(p[2] * 0.1031),
+    ];
+    let d = q[0] * (q[1] + 33.33) + q[1] * (q[2] + 33.33) + q[2] * (q[0] + 33.33);
+    q = [
+        stellar_fract(q[0] + d),
+        stellar_fract(q[1] + d),
+        stellar_fract(q[2] + d),
+    ];
+    stellar_fract((q[0] + q[1]) * q[2])
+}
+
+fn stellar_hash12(p: [f32; 2]) -> f32 {
+    let mut q = [stellar_fract(p[0] * 0.1031), stellar_fract(p[1] * 0.1031)];
+    let d = q[0] * (q[1] + 33.33) + q[1] * (q[0] + 33.33);
+    q = [stellar_fract(q[0] + d), stellar_fract(q[1] + d)];
+    stellar_fract(q[0] * q[1])
+}
+
+fn stellar_vnoise2(p: [f32; 2]) -> f32 {
+    let i = [p[0].floor(), p[1].floor()];
+    let f = [stellar_fract(p[0]), stellar_fract(p[1])];
+    let u = [f[0] * f[0] * (3.0 - 2.0 * f[0]), f[1] * f[1] * (3.0 - 2.0 * f[1])];
+    let a = stellar_hash12(i);
+    let b = stellar_hash12([i[0] + 1.0, i[1]]);
+    let c = stellar_hash12([i[0], i[1] + 1.0]);
+    let d = stellar_hash12([i[0] + 1.0, i[1] + 1.0]);
+    stellar_lerp(stellar_lerp(a, b, u[0]), stellar_lerp(c, d, u[0]), u[1])
+}
+
+fn stellar_fbm2(p: [f32; 2]) -> f32 {
+    let mut sum = 0.0;
+    let mut amp = 0.5;
+    let mut q = p;
+    for _ in 0..3 {
+        sum += amp * stellar_vnoise2(q);
+        q = [q[0] * 2.03 + 17.3, q[1] * 2.03 + 9.1];
+        amp *= 0.5;
+    }
+    sum
+}
+
+/// Blackbody temperature (`1000..=40000` K clamped) to linear-ish RGB via
+/// the Planckian-locus approximation — the CPU twin of the WGSL
+/// `star_blackbody_rgb`: O/B blue-white, A white, F/G golden, K/M orange-red.
+pub fn star_blackbody_rgb(temp_k: f32) -> [f32; 3] {
+    let t = if temp_k.is_finite() {
+        temp_k.clamp(1000.0, 40000.0) / 100.0
+    } else {
+        65.0
+    };
+    let (r, g, b) = if t <= 66.0 {
+        let g = (99.4708025861 * t.ln() - 161.1195681661).clamp(0.0, 255.0);
+        let b = if t > 19.0 {
+            (138.5177312231 * (t - 10.0).ln() - 305.0447927307).clamp(0.0, 255.0)
+        } else {
+            0.0
+        };
+        (255.0, g, b)
+    } else {
+        let r = (329.698727446 * (t - 60.0).powf(-0.1332047592)).clamp(0.0, 255.0);
+        let g = (288.1221695283 * (t - 60.0).powf(-0.0755148492)).clamp(0.0, 255.0);
+        (r, g, 255.0)
+    };
+    [r / 255.0, g / 255.0, b / 255.0]
+}
+
+/// Exposure gain shared by the shader and this mirror: `2^-ev` clamped to
+/// `0.02..=50`. Dark adaptation (`ev < 0`) amplifies faint emitters; a
+/// bright-torch exposure (`ev > +2`) crushes them below the visibility knee.
+pub fn stellar_exposure_gain(exposure_ev: f32) -> f32 {
+    let ev = finite_or_zero(exposure_ev).clamp(-8.0, 8.0);
+    (2.0f32).powf(-ev).clamp(0.02, 50.0)
+}
+
+fn stellar_star_field(dir: [f32; 3], density: f32, gain: f32, time: f32) -> [f32; 3] {
+    const FREQS: [f32; 3] = [26.0, 48.0, 84.0];
+    const GAINS: [f32; 3] = [1.0, 0.45, 0.22];
+    let mut acc = [0.0; 3];
+    for i in 0..3 {
+        let freq = FREQS[i];
+        let cell = [
+            (dir[0] * freq).floor(),
+            (dir[1] * freq).floor(),
+            (dir[2] * freq).floor(),
+        ];
+        let h1 = stellar_hash13([cell[0] + 17.0, cell[1] + 31.0, cell[2] + 7.0]);
+        let h2 = stellar_hash13([cell[0] + 71.0, cell[1] + 13.0, cell[2] + 43.0]);
+        let h3 = stellar_hash13([cell[0] + 5.0, cell[1] + 59.0, cell[2] + 23.0]);
+        let jitter = [h1 - 0.5, h2 - 0.5, h3 - 0.5];
+        let star_dir = normalize_or(
+            [
+                (cell[0] + 0.5 + jitter[0] * 0.85) / freq,
+                (cell[1] + 0.5 + jitter[1] * 0.85) / freq,
+                (cell[2] + 0.5 + jitter[2] * 0.85) / freq,
+            ],
+            dir,
+        );
+        let sep = 1.0 - stellar_dot(dir, star_dir);
+        let radius = 0.06 / (freq * freq);
+        let core = 1.0 - stellar_smoothstep(0.0, radius, sep);
+        if core > 0.001 {
+            let mag = stellar_lerp(-0.6, 6.8, h3.powf(1.7));
+            let mut flux = 2.0f32.powf(1.4 - mag) * GAINS[i];
+            flux *= density * stellar_lerp(0.3, 1.0, h2);
+            let boosted = flux * gain;
+            let visible = boosted * stellar_smoothstep(0.012, 0.09, boosted);
+            let temp = 2300.0 + 39000.0 * h1.powf(2.2);
+            let twinkle = 0.72 + 0.28 * (time * (1.5 + 4.0 * h2) + h3 * 40.0).sin();
+            let rgb = star_blackbody_rgb(temp);
+            let k = visible * core * core * twinkle;
+            for c in 0..3 {
+                acc[c] += rgb[c] * k;
+            }
+        }
+    }
+    acc
+}
+
+fn stellar_milky_way(dir: [f32; 3], intensity: f32, time: f32, tint: [f32; 3]) -> [f32; 3] {
+    let normal = normalize_or([0.35, 0.80, 0.49], [0.0, 1.0, 0.0]);
+    let lat = stellar_dot(dir, normal);
+    let band = (-lat * lat / 0.10).exp();
+    // In-plane basis for the dust coordinates.
+    let up_ref = if normal[1].abs() > 0.9 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let axis = normalize_or(cross3(normal, up_ref), [1.0, 0.0, 0.0]);
+    let binormal = cross3(normal, axis);
+    let uv = [
+        stellar_dot(dir, axis) * 6.0,
+        stellar_dot(dir, binormal) * 6.0,
+    ];
+    let glow_noise = stellar_fbm2([uv[0] + time * 0.004, uv[1]]);
+    let dust = stellar_fbm2([uv[0] * 1.7 + 4.2, uv[1] * 1.7 + 9.7]);
+    let lane = stellar_smoothstep(0.45, 0.75, dust) * band;
+    let glow = band * (0.35 + 0.65 * glow_noise);
+    let core = (-lat * lat / 0.015).exp();
+    let edge = [0.45, 0.55, 0.95];
+    let core_col = [1.0, 0.80, 0.58];
+    let mut col = [0.0; 3];
+    for c in 0..3 {
+        col[c] = stellar_lerp(edge[c], core_col[c], 0.3 + 0.7 * core) * tint[c];
+    }
+    let k = glow * intensity * (1.0 - lane * 0.85);
+    [col[0] * k, col[1] * k, col[2] * k]
+}
+
+fn stellar_aurora(dir: [f32; 3], strength: f32, time: f32) -> [f32; 3] {
+    if dir[1] < 0.02 || strength <= 0.0 {
+        return [0.0; 3];
+    }
+    let az = dir[2].atan2(dir[0]);
+    let wave = (az * 3.0 + time * 0.22).sin() * 0.5 + (az * 7.0 - time * 0.13).sin() * 0.3;
+    let curtain = stellar_smoothstep(0.10, 0.42, dir[1] + wave * 0.18)
+        * stellar_smoothstep(0.98, 0.55, dir[1]);
+    let rays = 0.55 + 0.45 * (az * 24.0 + time * 0.9 + dir[1] * 9.0).sin();
+    let t = stellar_smoothstep(0.35, 0.9, dir[1]);
+    let green = [0.10, 1.0, 0.42];
+    let violet = [0.55, 0.25, 1.0];
+    let k = curtain * rays * strength;
+    [
+        stellar_lerp(green[0], violet[0], t) * k,
+        stellar_lerp(green[1], violet[1], t) * k,
+        stellar_lerp(green[2], violet[2], t) * k,
+    ]
+}
+
+fn stellar_meteor(dir: [f32; 3], rate: f32, time: f32) -> f32 {
+    if rate <= 0.001 {
+        return 0.0;
+    }
+    let period = 24.0 / rate.max(0.05);
+    let bucket = (time / period).floor();
+    let h = stellar_hash13([bucket, 11.3, 5.7]);
+    if h > rate * 0.06 {
+        return 0.0;
+    }
+    let phase = stellar_fract(time / period);
+    let life = 0.7;
+    if phase > life {
+        return 0.0;
+    }
+    let az = h * 6.2831853;
+    let el = 0.35 + 0.5 * stellar_fract(h * 7.31);
+    let ev_dir = normalize_or(
+        [(az.cos() * el.cos()), el.sin(), (az.sin() * el.cos())],
+        [0.0, 1.0, 0.0],
+    );
+    let up_ref = if ev_dir[1].abs() > 0.9 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let streak_tangent = normalize_or(cross3(ev_dir, up_ref), [1.0, 0.0, 0.0]);
+    let streak_normal = cross3(ev_dir, streak_tangent);
+    let tangent = [
+        dir[0] - ev_dir[0] * stellar_dot(dir, ev_dir),
+        dir[1] - ev_dir[1] * stellar_dot(dir, ev_dir),
+        dir[2] - ev_dir[2] * stellar_dot(dir, ev_dir),
+    ];
+    let tl = (stellar_dot(tangent, tangent)).sqrt();
+    if tl < 1.0e-4 {
+        return 0.0;
+    }
+    let tnorm = [tangent[0] / tl, tangent[1] / tl, tangent[2] / tl];
+    let x = stellar_dot(tnorm, streak_tangent);
+    let y = stellar_dot(tnorm, streak_normal);
+    let head = stellar_lerp(0.9, -0.9, phase / life);
+    let dx = x - head;
+    ((-dx * dx / 0.012).exp() * (-y * y / 0.0007).exp() * (1.0 - phase / life)) * 2.4
+}
+
+fn stellar_sun_corona(dir: [f32; 3], sun_dir: [f32; 3], strength: f32, dayness: f32) -> [f32; 3] {
+    let mu = stellar_dot(dir, sun_dir).clamp(0.0, 1.0);
+    let glow = mu.powf(350.0) * 2.4 + mu.powf(24.0) * 0.30;
+    let k = glow * strength * dayness;
+    [k, k * 0.85, k * 0.60]
+}
+
+fn stellar_moon_earthshine(
+    dir: [f32; 3],
+    moon_dir: [f32; 3],
+    strength: f32,
+    night: f32,
+) -> [f32; 3] {
+    let mu = stellar_dot(dir, moon_dir).clamp(0.0, 1.0);
+    let glow = mu.powf(500.0) * 1.4 + mu.powf(30.0) * 0.12;
+    let k = strength * night;
+    [
+        (0.75 * glow + 0.05 * (0.6 + 0.4 * mu)) * k,
+        (0.82 * glow + 0.08 * (0.6 + 0.4 * mu)) * k,
+        (1.00 * glow + 0.16 * (0.6 + 0.4 * mu)) * k,
+    ]
+}
+
+/// CPU mirror of [`STELLAR_SKY_WGSL`]'s `fs_main`: evaluates the procedural
+/// night-sky radiance for a unit `view_dir`. Returns linear-ish HDR RGB;
+/// disabled profiles, full day and full overcast all return exact black.
+pub fn evaluate_stellar_sky(
+    profile: &StellarSkyProfile,
+    frame: &StellarSkyFrame,
+    view_dir: [f32; 3],
+) -> [f32; 3] {
+    let p = profile.sanitized();
+    let f = frame.sanitized();
+    let dir = normalize_or(view_dir, [0.0, 0.0, -1.0]);
+    if !p.enabled {
+        return [0.0; 3];
+    }
+    let darkness = f.night_factor * (1.0 - f.cloud_occlusion);
+    let gain = stellar_exposure_gain(p.exposure_ev);
+    let time = f.time_sec;
+    let mut rgb = [0.0; 3];
+    let stars = stellar_star_field(dir, p.star_density, gain, time);
+    let mw = stellar_milky_way(dir, p.milky_way_intensity, time, p.nebula_tint_rgb);
+    let aurora = stellar_aurora(
+        dir,
+        p.aurora_strength * f.cold_biome,
+        time,
+    );
+    let meteor = stellar_meteor(dir, p.meteor_rate, time);
+    for c in 0..3 {
+        rgb[c] += (stars[c] + mw[c] * gain + aurora[c] * gain * 1.2)
+            * darkness
+            + [0.75, 0.85, 1.0][c] * meteor * gain * darkness * 2.0;
+    }
+    let sun_day = stellar_smoothstep(-0.05, 0.15, f.sun_elevation);
+    let corona = stellar_sun_corona(dir, f.sun_dir, p.solar_corona_strength, sun_day);
+    let earthshine = stellar_moon_earthshine(
+        dir,
+        f.moon_dir,
+        p.moon_earthshine_strength,
+        f.night_factor,
+    );
+    for c in 0..3 {
+        rgb[c] += corona[c] * (1.0 - f.cloud_occlusion * 0.6)
+            + earthshine[c] * (1.0 - f.cloud_occlusion * 0.5);
+    }
+    rgb
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

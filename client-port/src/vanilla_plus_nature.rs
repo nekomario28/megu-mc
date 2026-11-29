@@ -4102,6 +4102,277 @@ impl AmbientVfxDirector {
 }
 
 // ---------------------------------------------------------------------------
+// Hybrid cubic-realistic cloud shading
+// ---------------------------------------------------------------------------
+
+/// Lowest light level [`sample_cloud_shadow_attenuation`] may return: the
+/// drifting cubic decks dim sunlit terrain and volumetric god-rays but never
+/// flicker below 65 % — harsh dark patches would read as a defect, not a
+/// cloud.
+pub const CLOUD_SHADOW_ATTENUATION_FLOOR: f32 = 0.65;
+/// Spatial frequency of the drifting shadow field in noise cells per block
+/// (~1 cell per two cloud voxels keeps the shade soft, never per-voxel).
+const CLOUD_SHADOW_FIELD_SCALE: f32 = 1.0 / 24.0;
+/// Deterministic seed for the shadow field, independent of the voxel
+/// occupancy seeds so the two pipelines never correlate.
+const SEED_CLOUD_SHADOW: u64 = 0x1f83_d9ab_fb41_cd19;
+/// Horizontal drift of the shadow field in blocks per second. Matches the
+/// voxel decks' advection (`CLOUD_SCROLL_BLOCKS_PER_TICK` × 20 ticks/sec)
+/// so ground shadows travel with the overhead cubes.
+const CLOUD_SHADOW_DRIFT_BLOCKS_PER_SEC: f32 = 8.0;
+/// Upper bound applied to every returned radiance channel so callers can
+/// feed the result straight into an HDR buffer without re-clamping.
+const HYBRID_CLOUD_RADIANCE_CAP: f32 = 6.0;
+
+/// Tunables for [`evaluate_hybrid_cubic_cloud_face`] and
+/// [`sample_cloud_shadow_attenuation`]. Every field is a bounded gain or
+/// mix factor; [`Self::default`] is the shipping look.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HybridCloudShadingParams {
+    /// Henyey-Greenstein asymmetry `g` in `0..0.95`. Higher values squeeze
+    /// the forward-scattering lobe toward exact sun alignment, which is what
+    /// makes the silver lining hug the solar disc instead of washing the
+    /// whole lit face.
+    pub hg_asymmetry: f32,
+    /// Peak silver-lining gain at perfect view/sun alignment on a silhouette
+    /// edge. Multiplied by the normalized HG lobe, so effective brightness
+    /// stays near `sun_gain` even at the peak.
+    pub silver_lining_gain: f32,
+    /// Scale on the wrapped-diffuse sun term for sun-facing faces.
+    pub sun_gain: f32,
+    /// Warm bounce gain on down-facing faces while the sun sits in the dusk
+    /// band — the under-lit amber rim cubic clouds show at sunrise/sunset.
+    pub underside_ambient: f32,
+    /// Extra darkening applied to down-facing faces (`face_normal.y < 0`):
+    /// `1.0` keeps the underside at `1 - underside_shadow` of its sun term.
+    pub underside_shadow: f32,
+    /// Warm dusk rim strength while the sun crosses the horizon band.
+    pub dusk_rim: f32,
+    /// Cool moonlit rim strength on the night side.
+    pub moon_rim: f32,
+    /// Horizon aerial-fade strength: upward view rays near the horizon blend
+    /// the face toward the sky haze so the deck dissolves instead of ending.
+    pub horizon_fade: f32,
+    /// Fraction of radiance removed at full rain (underside storm dimming).
+    pub rain_dim: f32,
+    /// Floor of [`sample_cloud_shadow_attenuation`]; the default is
+    /// [`CLOUD_SHADOW_ATTENUATION_FLOOR`].
+    pub shadow_floor: f32,
+}
+
+impl Default for HybridCloudShadingParams {
+    fn default() -> Self {
+        Self {
+            hg_asymmetry: 0.72,
+            silver_lining_gain: 2.4,
+            sun_gain: 1.15,
+            underside_ambient: 0.16,
+            underside_shadow: 0.55,
+            dusk_rim: 0.7,
+            moon_rim: 0.35,
+            horizon_fade: 0.6,
+            rain_dim: 0.45,
+            shadow_floor: CLOUD_SHADOW_ATTENUATION_FLOOR,
+        }
+    }
+}
+
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn normalized3(value: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let v = [
+        finite_or(value[0], fallback[0]),
+        finite_or(value[1], fallback[1]),
+        finite_or(value[2], fallback[2]),
+    ];
+    let len_sq = dot3(v, v);
+    if !len_sq.is_finite() || len_sq <= 1.0e-8 {
+        return fallback;
+    }
+    let inv = 1.0 / len_sq.sqrt();
+    [v[0] * inv, v[1] * inv, v[2] * inv]
+}
+
+/// Normalized Henyey-Greenstein forward lobe: exactly `1.0` when the view
+/// direction aligns with `sun_dir`, decaying as the squared cosine falls.
+/// The `4π` normalization cancels in the ratio, so this is the phase
+/// function divided by its own forward peak — dimensionless, bounded `0..1`.
+fn hg_forward_lobe(mu: f32, g: f32) -> f32 {
+    let gg = clamped(g, 0.0, 0.95);
+    let denom = (1.0 + gg - 2.0 * gg * clamped(mu, -1.0, 1.0)).max(1.0e-4);
+    ((1.0 - gg) / denom).powf(1.5)
+}
+
+/// Physically-grounded radiance for one visible face of a Minecraft-style
+/// cubic cloud voxel.
+///
+/// The model is deliberately analytic (no raymarch): wrapped diffuse for
+/// the sun term, a Henyey-Greenstein forward-scattering lobe for the
+/// silver lining at silhouette edges, height-based self-shadowing on
+/// down-facing faces, warm dusk / cool moon rim light, rain dimming and a
+/// smooth horizon aerial fade. All inputs are sanitized; the result is
+/// finite and clamped to `0..HYBRID_CLOUD_RADIANCE_CAP` per channel.
+///
+/// * `face_normal` — outward face normal (axis unit for cube faces).
+/// * `view_dir` — normalized direction from surface point to camera.
+/// * `sun_dir` — normalized direction toward the sun.
+/// * `sun_elevation` — sun `y` in `-1..=1`; drives day/dusk/night terms.
+/// * `moon_dir` — normalized direction toward the moon.
+/// * `rain_level` — precipitation strength in `0..=1`.
+/// * `silver_lining` — per-face silver-lining strength in `0..=1`
+///   (thickness/coverage hint; `1.0` is a fully thin edge).
+pub fn evaluate_hybrid_cubic_cloud_face(
+    params: HybridCloudShadingParams,
+    face_normal: [f32; 3],
+    view_dir: [f32; 3],
+    sun_dir: [f32; 3],
+    sun_elevation: f32,
+    moon_dir: [f32; 3],
+    rain_level: f32,
+    silver_lining: f32,
+) -> [f32; 3] {
+    let n = normalized3(face_normal, [0.0, 1.0, 0.0]);
+    let v = normalized3(view_dir, [0.0, 0.0, -1.0]);
+    let s = normalized3(sun_dir, [0.0, 1.0, 0.0]);
+    let m = normalized3(moon_dir, [0.0, -1.0, 0.0]);
+    let e = clamped(sun_elevation, -1.0, 1.0);
+    let rain = clamped(rain_level, 0.0, 1.0);
+    let silver = clamped(silver_lining, 0.0, 1.0);
+
+    let day = smoothstep(-0.08, 0.25, e);
+    let night = 1.0 - day;
+    // Warm band only while the sun sits within ~±0.3 of the horizon: a
+    // midnight sun keeps the deck cool.
+    let dusk = (1.0 - smoothstep(0.0, 0.5, e)) * smoothstep(-0.3, -0.05, e);
+
+    // Wrapped diffuse: `0.5 + 0.5·n·s` squared gives the soft, wrapped
+    // terminator cubic clouds show instead of a hard lambert edge.
+    let wrapped = (0.5 + 0.5 * dot3(n, s)).clamp(0.0, 1.0);
+    let sun_term = params.sun_gain * wrapped * wrapped * day;
+    // Self-shadowing: faces pointing down lose most of their direct sun and
+    // keep only `underside_ambient` of skylight.
+    let down = (-n[1]).clamp(0.0, 1.0);
+    let self_shadow = 1.0 - clamped(params.underside_shadow, 0.0, 0.95) * down;
+    let ambient_day = [0.62, 0.68, 0.80];
+    let ambient_night = [0.05, 0.065, 0.12];
+    let mut rgb = [
+        lerp(ambient_night[0], ambient_day[0], day) * (0.55 + 0.45 * self_shadow),
+        lerp(ambient_night[1], ambient_day[1], day) * (0.55 + 0.45 * self_shadow),
+        lerp(ambient_night[2], ambient_day[2], day) * (0.55 + 0.45 * self_shadow),
+    ];
+    // Warm low-sun tint on the direct term, neutral white at noon.
+    let sun_warmth = dusk * 0.65;
+    let sun_tint = [
+        lerp(1.0, 1.0, sun_warmth),
+        lerp(1.0, 0.62, sun_warmth),
+        lerp(0.92, 0.38, sun_warmth),
+    ];
+    for i in 0..3 {
+        rgb[i] += sun_term * self_shadow * sun_tint[i];
+    }
+    // Underside keeps a faint warm bounce at dusk even without direct sun.
+    let under_bounce = clamped(params.underside_ambient, 0.0, 0.6) * down * dusk;
+    for i in 0..3 {
+        rgb[i] += under_bounce * [1.0, 0.55, 0.30][i];
+    }
+
+    // Silver lining: Henyey-Greenstein forward scattering peaks when the
+    // view direction looks into the sun; the silhouette factor
+    // `1 - |n·v|` keeps it on cube edges instead of flooding face centres.
+    let mu = dot3(v, s);
+    let phase = hg_forward_lobe(mu, params.hg_asymmetry);
+    let silhouette = (1.0 - dot3(n, v).abs()).clamp(0.0, 1.0);
+    let edge = silhouette * silhouette;
+    let silver_term =
+        silver * clamped(params.silver_lining_gain, 0.0, 6.0) * phase * edge * (0.35 + 0.65 * day);
+    for i in 0..3 {
+        rgb[i] += silver_term * [1.0, 0.93, 0.80][i];
+    }
+
+    // Warm dusk rim on sun-catchers, cool moonlit rim on the night side.
+    let dusk_rim = dusk * clamped(params.dusk_rim, 0.0, 1.0) * (0.3 + 0.7 * wrapped);
+    rgb = lerp3(rgb, [1.0, 0.52, 0.24], (dusk_rim * 0.55).min(0.6));
+    let moon_face = dot3(n, m).max(0.0);
+    let moon_rim = night * clamped(params.moon_rim, 0.0, 1.0) * (0.25 + 0.75 * moon_face);
+    rgb = lerp3(rgb, [0.52, 0.64, 0.95], (moon_rim * 0.5).min(0.55));
+
+    // Rain dims and slightly greys the whole face (thick storm deck).
+    let rain_f = clamped(params.rain_dim, 0.0, 0.9) * rain;
+    if rain_f > 0.0 {
+        let luma = 0.3 * rgb[0] + 0.6 * rgb[1] + 0.1 * rgb[2];
+        for i in 0..3 {
+            rgb[i] = lerp(rgb[i], luma, rain_f * 0.35) * (1.0 - rain_f);
+        }
+    }
+
+    // Horizon aerial fade: upward rays skimming the horizon blend into the
+    // sky haze so the deck melts into the distance instead of clipping.
+    let horizon_t = if v[1] > 0.0 {
+        1.0 - smoothstep(0.02, 0.45, v[1])
+    } else {
+        0.0
+    };
+    let haze = lerp3([0.04, 0.05, 0.10], [0.62, 0.71, 0.84], day);
+    let fade = (horizon_t * clamped(params.horizon_fade, 0.0, 1.0)).min(0.85);
+    rgb = lerp3(rgb, haze, fade);
+
+    [
+        rgb[0].clamp(0.0, HYBRID_CLOUD_RADIANCE_CAP),
+        rgb[1].clamp(0.0, HYBRID_CLOUD_RADIANCE_CAP),
+        rgb[2].clamp(0.0, HYBRID_CLOUD_RADIANCE_CAP),
+    ]
+}
+
+/// Soft drifting attenuation `0.65..=1.0` for sunlit terrain and volumetric
+/// god-rays under the hybrid cubic decks.
+///
+/// Unlike [`cloud_shadow_factor`] — which reproduces the voxel occupancy
+/// pipeline for hard-edged, possibly-full shade — this samples a smooth
+/// two-octave value-noise field advected at cloud-wind speed, so the factor
+/// glides continuously and can never produce a harsh dark flicker. `coverage`
+/// in `0..=1` scales how much of the `1.0 -> shadow_floor` range is used;
+/// `world_xz` is the ground position and `time_sec` drives the drift.
+pub fn sample_cloud_shadow_attenuation(world_xz: [f32; 2], time_sec: f32, coverage: f32) -> f32 {
+    sample_cloud_shadow_attenuation_with(
+        HybridCloudShadingParams::default(),
+        world_xz,
+        time_sec,
+        coverage,
+    )
+}
+
+/// [`sample_cloud_shadow_attenuation`] with explicit [`HybridCloudShadingParams`].
+pub fn sample_cloud_shadow_attenuation_with(
+    params: HybridCloudShadingParams,
+    world_xz: [f32; 2],
+    time_sec: f32,
+    coverage: f32,
+) -> f32 {
+    let cov = clamped(coverage, 0.0, 1.0);
+    if cov <= 0.0 {
+        return 1.0;
+    }
+    let x = finite_or(world_xz[0], 0.0);
+    let z = finite_or(world_xz[1], 0.0);
+    let drift = finite_or(time_sec, 0.0).max(0.0) * CLOUD_SHADOW_DRIFT_BLOCKS_PER_SEC;
+    let nx = (x - drift) * CLOUD_SHADOW_FIELD_SCALE;
+    let nz = z * CLOUD_SHADOW_FIELD_SCALE;
+    // Two octaves keep the shade coherent over ~24-block cells with soft
+    // ~8-block detail, matching the chunky voxel look without aliasing.
+    let n1 = value_noise_2d(nx as f64, nz as f64, SEED_CLOUD_SHADOW);
+    let n2 = value_noise_2d(
+        (nx * 2.7 + 13.7) as f64,
+        (nz * 2.7 - 7.3) as f64,
+        SEED_CLOUD_SHADOW ^ 0x9e37_79b9_7f4a_7c15,
+    );
+    let cloud = (0.72 * n1 + 0.28 * n2).clamp(0.0, 1.0);
+    let floor = clamped(params.shadow_floor, CLOUD_SHADOW_ATTENUATION_FLOOR, 0.95);
+    (1.0 - cov * (1.0 - floor) * cloud).clamp(floor, 1.0)
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
