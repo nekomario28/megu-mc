@@ -2462,7 +2462,7 @@ fn execute_pipeline_runs_in_selected_dimension_and_evaluates_world_conditions() 
     // so install the Overworld generator instead of relying on suite ordering.
     let _gen_guard = crate::worldgen::lock_gen_for_tests();
     assert!(crate::worldgen::init(0, crate::name_to_state), "worldgen");
-    let biome_here = crate::worldgen::with_gen_dim(DimId::Overworld, |g| g.biome_name_at(32, 90, 32))
+    let biome_here = crate::worldgen::with_gen_dim(crate::DimId::Overworld, |g| g.biome_name_at(32, 90, 32))
         .flatten()
         .expect("overworld biome at (32, 90, 32)");
     let biome_short = biome_here.strip_prefix("minecraft:").unwrap_or(&biome_here);
