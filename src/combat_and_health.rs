@@ -1480,6 +1480,12 @@ fn wind_charge_profile(kind: WindChargeKind) -> WindChargeProfile {
 /// knockback resistance, applied along the normalized direction to the
 /// target's eye as an additive delta velocity. Vanilla skips entities at the
 /// exact burst center; non-finite inputs scrub to `None`.
+///
+/// The live burst now reaches this arithmetic through the blast owner
+/// (`explosion_knockback_impulse` + `spec.knockback_multiplier`), so this
+/// stand-alone form is the fixture oracle for the wind-charge numbers rather
+/// than a second production path.
+#[allow(dead_code)]
 fn evaluate_wind_charge_burst(
     kind: WindChargeKind,
     impact: [f64; 3],
@@ -1680,78 +1686,45 @@ fn wind_charge_note_neighbors(dim: DimId, x: i32, y: i32, z: i32) {
     }
 }
 
-/// Applies a wind-charge burst: launches entities (`hurtEntities`), resets the
-/// thrower's fall distance to the burst Y, fires the TRIGGER block pass and
-/// broadcasts the burst. `thrower_eid` is the charge's owner (-1 when none).
+/// Applies a wind-charge burst through the one blast owner: the charge's own
+/// `Level.explode` arguments (power from the kind, `ExplosionInteraction.TRIGGER`,
+/// no fire, the `GUST_EMITTER` particle pair, `shouldDamageEntity == false` and
+/// the `1.22` knockback multiplier) plus the `WindCharge` boss gate. Because the
+/// owner carries the launch inside `ClientboundExplodePacket`, the push is an
+/// additive impulse the client adds to its own delta movement instead of the
+/// velocity-replacing `0x5a` motion packet this path used before, and a mob is
+/// pushed through the additive `mob_apply_knockback_impulse` instead of having
+/// its position snapped by a teleport.
+///
+/// The thrower's fall distance still resets to the burst Y: that is
+/// `WindCharge`-specific bookkeeping, not part of the blast.
 fn wind_charge_burst(dim: DimId, kind: WindChargeKind, impact: [f64; 3], thrower_eid: i32) {
     let profile = wind_charge_profile(kind);
-    for c in client_snapshot() {
-        if *lk(&c.dim) != dim
-            || *lk(&c.gm) == 3
-        {
-            continue;
-        }
-        let (x, y, z, ..) = {
-            let p = lk(&c.pos);
-            *p
-        };
-        let eye = y
-            + f64::from(player_eye_height(
-                *lk(&c.sneaking),
-                *lk(&c.fall_fly),
-            ));
-        if let Some(dv) =
-            evaluate_wind_charge_burst(kind, impact, [x, y, z], eye, 1.0, knockback_resist_of(&c))
-        {
-            let pkt = velocity_pkt(
-                c.eid,
-                (dv[0] * 8000.0) as i16,
-                (dv[1] * 8000.0) as i16,
-                (dv[2] * 8000.0) as i16,
-            );
-            if let Ok(mut w) = c.sock.lock() {
-                let _ = send_packet(&mut w, 0x5a, pkt.clone());
-            }
-            broadcast_seen_ex(c.eid, c.eid, |_c| (0x5a, pkt.clone()));
-        }
-        if c.eid == thrower_eid {
-            wind_charge_reset_fall(&c, impact[1]);
-        }
+    let mut source = DamageSource::new("explosion");
+    if thrower_eid >= 0 {
+        source = source.with_cause(thrower_eid);
     }
-    for m in lk(mobs()).iter() {
-        if m.dim != dim {
-            continue;
-        }
-        // `WitherBoss.isDamageSourceBlocked`: a wither inside its 150-health
-        // armor window ignores `WindCharge` the way it ignores arrows and
-        // tridents, so the burst never pushes it.
-        if !live_mob_hit_allowed(m, thrower_eid, BossHit::WindCharge) {
-            continue;
-        }
-        let (mx, my, mz, ..) = *lk(&m.pos);
-        let eye = my + f64::from(entity_eye_height_1211(m.etype));
-        if let Some(dv) =
-            evaluate_wind_charge_burst(kind, impact, [mx, my, mz], eye, 1.0, 0.0)
-        {
-            let mut p = lk(&m.pos);
-            p.0 += dv[0];
-            p.1 += dv[1];
-            p.2 += dv[2];
-            let (nx, ny, nz, yaw, pitch) = *p;
-            drop(p);
-            broadcast_seen(m.eid, |_c| {
-                (0x70, entity_teleport(m.eid, nx, ny, nz, yaw, pitch, true))
-            });
-        }
-    }
-    wind_charge_trigger_blocks(dim, impact, profile.radius);
-    broadcast(-1, |_c| {
-        (
-            0x20,
-            explosion_pkt_with_power(impact[0], impact[1], impact[2], profile.radius as f32, &[]),
+    explode_level(
+        &ExplosionSpec::new(
+            dim,
+            impact,
+            profile.radius as f32,
+            ExplosionInteraction::Trigger,
+            source,
         )
-    });
-    ac_note_explosion(dim, impact, profile.radius);
+        .without_entity_damage()
+        .with_knockback_multiplier(profile.knockback_multiplier)
+        .with_presentation(EXPLOSION_PRESENTATION_GUST)
+        .with_boss_hit(BossHit::WindCharge),
+    );
+    if thrower_eid >= 0 {
+        for c in client_snapshot() {
+            if c.eid == thrower_eid {
+                wind_charge_reset_fall(&c, impact[1]);
+                break;
+            }
+        }
+    }
 }
 
 // ---------- mace smash (Density damage / Wind Burst launch) ----------
@@ -3142,6 +3115,11 @@ impl ExplosionBlockInteraction {
 /// `radius >= 2`.
 const PARTICLE_EXPLOSION: i64 = 22;
 const PARTICLE_EXPLOSION_EMITTER: i64 = 21;
+/// The pair `WindCharge.explode` passes by hand instead of the `Explosion`
+/// default: `ParticleTypes.GUST_EMITTER_SMALL` (26) as the small option and
+/// `GUST_EMITTER_LARGE` (25) as the large one, same declaration-order ids.
+const PARTICLE_GUST_EMITTER_SMALL: i64 = 26;
+const PARTICLE_GUST_EMITTER_LARGE: i64 = 25;
 /// `Holder<SoundEvent>` encoding for `entity.generic.explode`:
 /// `BuiltInRegistries.SOUND_EVENT` id 576 + 1 (a `Holder.Reference` writes
 /// `registryId + 1`; `0` would start an inline event instead).
@@ -3160,6 +3138,17 @@ struct ExplosionPresentation {
 const EXPLOSION_PRESENTATION_DEFAULT: ExplosionPresentation = ExplosionPresentation {
     small_particle: PARTICLE_EXPLOSION,
     large_particle: PARTICLE_EXPLOSION_EMITTER,
+    sound: SOUND_EVENT_GENERIC_EXPLODE_HOLDER,
+};
+
+/// The `GUST_EMITTER` pair both wind-charge blasts pass by hand. `WindCharge`
+/// names it for its own burst and `WindChargedMobEffect` names it for the death
+/// burst. Their sound is `entity.wind_charge.burst` / `entity.wind_charge.throw`,
+/// whose `SOUND_EVENT` registry ids this server has not pinned, so both keep the
+/// generic explode holder they already sent rather than writing invented ids.
+const EXPLOSION_PRESENTATION_GUST: ExplosionPresentation = ExplosionPresentation {
+    small_particle: PARTICLE_GUST_EMITTER_SMALL,
+    large_particle: PARTICLE_GUST_EMITTER_LARGE,
     sound: SOUND_EVENT_GENERIC_EXPLODE_HOLDER,
 };
 
@@ -5766,6 +5755,18 @@ struct ExplosionSpec<'a> {
     interaction: ExplosionInteraction,
     damage: DamageSource<'a>,
     presentation: ExplosionPresentation,
+    /// `ExplosionDamageCalculator.shouldDamageEntity`. `false` only for the
+    /// wind charges, whose `AdvancedExplosionDamageCalculator` carries a `false`
+    /// flag: they push every entity in range and damage none of them.
+    damage_entities: bool,
+    /// `ExplosionDamageCalculator.getKnockbackMultiplier`: `1.0` for the default
+    /// calculator, `1.22` for the player-thrown wind charge.
+    knockback_multiplier: f64,
+    /// The `BossHit` shape a blast presents to a boss's damage-source gate. Only
+    /// the wind charges supply one: `WitherBoss.isDamageSourceBlocked` absorbs
+    /// `WindCharge` for free, so the burst must not push through the armor
+    /// window. Every other caller leaves this `None` and the gate is untouched.
+    boss_hit: Option<BossHit>,
 }
 
 impl<'a> ExplosionSpec<'a> {
@@ -5786,11 +5787,35 @@ impl<'a> ExplosionSpec<'a> {
             interaction,
             damage,
             presentation: EXPLOSION_PRESENTATION_DEFAULT,
+            damage_entities: true,
+            knockback_multiplier: 1.0,
+            boss_hit: None,
         }
     }
 
     fn with_fire(mut self, fire: bool) -> Self {
         self.fire = fire;
+        self
+    }
+
+    /// The `shouldDamageEntity == false` calculator: push, never hurt.
+    fn without_entity_damage(mut self) -> Self {
+        self.damage_entities = false;
+        self
+    }
+
+    fn with_knockback_multiplier(mut self, multiplier: f64) -> Self {
+        self.knockback_multiplier = multiplier;
+        self
+    }
+
+    fn with_presentation(mut self, presentation: ExplosionPresentation) -> Self {
+        self.presentation = presentation;
+        self
+    }
+
+    fn with_boss_hit(mut self, hit: BossHit) -> Self {
+        self.boss_hit = Some(hit);
         self
     }
 }
@@ -5866,6 +5891,12 @@ fn explode_level(spec: &ExplosionSpec<'_>) -> bool {
     } else {
         BlastSlice::default()
     };
+    // `TRIGGER_BLOCK` removes nothing and instead hands each cell in reach to
+    // `BlockState.onExplosionHit`, which is the arm that opens iron-less doors
+    // and trapdoors and toggles note blocks.
+    if block_interaction == ExplosionBlockInteraction::TriggerBlock {
+        explosion_trigger_blocks(spec.dim, spec.pos, power);
+    }
     let impulses = explosion_hurt_entities(spec, power);
     explosion_present(spec, power, block_interaction, &slice, &impulses);
     if spec.fire {
@@ -5873,6 +5904,13 @@ fn explode_level(spec: &ExplosionSpec<'_>) -> bool {
     }
     ac_note_explosion(spec.dim, spec.pos, power);
     true
+}
+
+/// `Explosion.BlockInteraction.TRIGGER_BLOCK`: the block half of a
+/// non-destroying blast. The radius-scan implementation is shared with the
+/// wind-charged effect burst, which triggers blocks without an explosion.
+fn explosion_trigger_blocks(dim: DimId, origin: [f64; 3], radius: f64) {
+    wind_charge_trigger_blocks(dim, origin, radius);
 }
 
 /// `Explosion.hurtEntities` plus the knockback map
@@ -5911,7 +5949,7 @@ fn explosion_hurt_entities(
         if exposure <= 0.0 {
             continue;
         }
-        if gm != 1 {
+        if spec.damage_entities && gm != 1 {
             let raw = diff_expl_dmg(explosion_damage_value(power, distance, exposure));
             // Mod-suite `EntityDamagePre`: a cancelled/rewritten hit skips
             // or reshapes this player's share of the blast. Knockback is a
@@ -5924,15 +5962,26 @@ fn explosion_hurt_entities(
         }
         // Vanilla explosion knockback direction uses the eye-position delta,
         // while its strength is the impact fraction reduced by
-        // `generic.explosion_knockback_resistance` (including Blast Protection).
+        // `generic.explosion_knockback_resistance` (including Blast Protection)
+        // and scaled by the calculator's knockback multiplier.
         let eye_y = client_eye_y(&cl, dim, px, py, pz);
-        let impulse = explosion_knockback_impulse(
-            [px - ex, eye_y - ey, pz - ez],
-            normalized,
-            exposure,
-            explosion_knockback_resist_of(&cl),
+        let impulse = scaled_blast_impulse(
+            explosion_knockback_impulse(
+                [px - ex, eye_y - ey, pz - ez],
+                normalized,
+                exposure,
+                explosion_knockback_resist_of(&cl),
+            ),
+            spec.knockback_multiplier,
         );
-        impulses.insert(cl.eid, impulse);
+        // `Explosion.explode` records a player in `hitPlayers` only outside the
+        // `isSpectator || (isCreative && abilities.invulnerable)` arm, and
+        // `finalizeExplosion` sends `Vec3.ZERO` for anyone missing from it. A
+        // creative player therefore sees the blast and keeps its momentum; the
+        // presenter already falls back to a zero impulse for a missing entry.
+        if gm != 1 {
+            impulses.insert(cl.eid, impulse);
+        }
     }
     // Snapshot first: the mob death paths take `mobs()` again.
     let mobs_snapshot: Vec<Arc<Mob>> = lk(mobs()).iter().cloned().collect();
@@ -5943,6 +5992,15 @@ fn explosion_hurt_entities(
         let Some(entity) = entity_spec_by_id(mob.etype) else {
             continue;
         };
+        // The wind charges carry a boss damage-source gate: `WitherBoss` absorbs
+        // `WindCharge` while its armor window is up, so the burst must not push
+        // it. Only a spec that names a `BossHit` consults the gate, so no other
+        // blast records a loot attacker it never had.
+        if let Some(hit) = spec.boss_hit {
+            if !live_mob_hit_allowed(&mob, spec.damage.cause.unwrap_or(-1), hit) {
+                continue;
+            }
+        }
         let (mx, my, mz, ..) = *lk(&mob.pos);
         let distance = ((mx - ex).powi(2) + (my - ey).powi(2) + (mz - ez).powi(2)).sqrt();
         let normalized = distance / double_radius;
@@ -5953,48 +6011,67 @@ fn explosion_hurt_entities(
         if exposure <= 0.0 {
             continue;
         }
-        let raw = diff_expl_dmg(explosion_damage_value(power, distance, exposure));
-        // Mod-suite `EntityDamagePre` for blast-damaged mobs: the same gate a
-        // player's share of the same blast passes through.
-        let Some(raw) = live_mod_entity_damage_pre(raw) else {
-            continue;
-        };
-        let Some(accepted) = mob_melee_hurt_gate(&mob, raw) else {
-            continue;
-        };
-        let damage = mob_melee_mitigate(&mob, accepted, 0);
-        if damage <= 0.0 {
+        if spec.damage_entities {
+            let raw = diff_expl_dmg(explosion_damage_value(power, distance, exposure));
+            // Mod-suite `EntityDamagePre` for blast-damaged mobs: the same gate a
+            // player's share of the same blast passes through.
+            let Some(raw) = live_mod_entity_damage_pre(raw) else {
+                continue;
+            };
+            let Some(accepted) = mob_melee_hurt_gate(&mob, raw) else {
+                continue;
+            };
+            let damage = mob_melee_mitigate(&mob, accepted, 0);
+            if damage <= 0.0 {
+                continue;
+            }
+            let hp = {
+                let mut h = lk(&mob.hp);
+                *h = (*h - damage).max(0.0);
+                *h
+            };
+            broadcast_seen(mob.eid, |_c| (0x24, hurt_anim(mob.eid)));
+            if hp > 0.0 {
+                // `Explosion.hurtEntities` pushes every entity in range, not just
+                // players: a surviving mob takes the same impulse through
+                // `entity.push`, which `mob_apply_knockback_impulse` models as a
+                // delta-movement addition. The direction uses the eye delta the way
+                // vanilla does for every entity except `PrimedTnt`. No mob in this
+                // server carries a `generic.explosion_knockback_resistance` row, so
+                // the resistance factor is the vanilla default of 0.
+                let eye = my + f64::from(entity_eye_height_1211(mob.etype));
+                let impulse = scaled_blast_impulse(
+                    explosion_knockback_impulse(
+                        [mx - ex, eye - ey, mz - ez],
+                        normalized,
+                        exposure,
+                        0.0,
+                    ),
+                    spec.knockback_multiplier,
+                );
+                mob_apply_knockback_impulse(&mob, impulse);
+                continue;
+            }
+            // `LivingEntity.die` drops loot either way; XP needs player kill credit,
+            // and an end crystal detonates only for a direct hit — never for blast
+            // damage (`EndCrystal.hurt`'s `IS_EXPLOSION` exclusion), so an explosion
+            // here can never re-enter the blast.
+            if entity.name != "minecraft:end_crystal" && damage_cause_is_player(&spec.damage) {
+                kill_mob(mob.eid, mob.etype, mx, my, mz);
+            } else {
+                mob_env_die(mob.eid, mob.etype, mx, my, mz, *lk(&mob.fire_ticks) > 0);
+            }
             continue;
         }
-        let hp = {
-            let mut h = lk(&mob.hp);
-            *h = (*h - damage).max(0.0);
-            *h
-        };
-        broadcast_seen(mob.eid, |_c| (0x24, hurt_anim(mob.eid)));
-        if hp > 0.0 {
-            // `Explosion.hurtEntities` pushes every entity in range, not just
-            // players: a surviving mob takes the same impulse through
-            // `entity.push`, which `mob_apply_knockback_impulse` models as a
-            // delta-movement addition. The direction uses the eye delta the way
-            // vanilla does for every entity except `PrimedTnt`. No mob in this
-            // server carries a `generic.explosion_knockback_resistance` row, so
-            // the resistance factor is the vanilla default of 0.
-            let eye = my + f64::from(entity_eye_height_1211(mob.etype));
-            let impulse =
-                explosion_knockback_impulse([mx - ex, eye - ey, mz - ez], normalized, exposure, 0.0);
-            mob_apply_knockback_impulse(&mob, impulse);
-            continue;
-        }
-        // `LivingEntity.die` drops loot either way; XP needs player kill credit,
-        // and an end crystal detonates only for a direct hit — never for blast
-        // damage (`EndCrystal.hurt`'s `IS_EXPLOSION` exclusion), so an explosion
-        // here can never re-enter the blast.
-        if entity.name != "minecraft:end_crystal" && damage_cause_is_player(&spec.damage) {
-            kill_mob(mob.eid, mob.etype, mx, my, mz);
-        } else {
-            mob_env_die(mob.eid, mob.etype, mx, my, mz, *lk(&mob.fire_ticks) > 0);
-        }
+        // A blasting charge whose calculator refuses entity damage still pushes:
+        // `WindCharge` explodes at power 1.2 with `shouldDamageEntity == false`
+        // and a `1.22` knockback multiplier.
+        let eye = my + f64::from(entity_eye_height_1211(mob.etype));
+        let impulse = scaled_blast_impulse(
+            explosion_knockback_impulse([mx - ex, eye - ey, mz - ez], normalized, exposure, 0.0),
+            spec.knockback_multiplier,
+        );
+        mob_apply_knockback_impulse(&mob, impulse);
     }
     impulses
 }
@@ -6040,6 +6117,20 @@ fn explosion_knockback_impulse(
         delta[0] / len * strength,
         delta[1] / len * strength,
         delta[2] / len * strength,
+    ]
+}
+
+/// `Explosion.hurtEntities`' `knockbackMultiplier` factor. Vanilla folds it into
+/// the strength before the resistance reduction; multiplying the finished
+/// impulse is the same product, and it keeps the resistance clamp in one place.
+fn scaled_blast_impulse(impulse: [f64; 3], multiplier: f64) -> [f64; 3] {
+    if !multiplier.is_finite() || multiplier == 1.0 {
+        return impulse;
+    }
+    [
+        impulse[0] * multiplier,
+        impulse[1] * multiplier,
+        impulse[2] * multiplier,
     ]
 }
 

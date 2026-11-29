@@ -809,110 +809,29 @@ fn effect_shared_flags(c: &Client, summary: &EffectRuntimeSummary) -> u8 {
 const SILVERFISH_ETYPE: i64 = 90;
 const SLIME_ETYPE: i64 = 93;
 
-/// `Explosion.hurtEntities`' knockback arm with the reach and multiplier
-/// supplied by the caller: `(1 - dist/reach)` falloff along the normalized
-/// direction to the target's eye. Entities at the exact burst centre are
-/// skipped, like vanilla.
-fn wind_burst_knockback(
-    impact: [f64; 3],
-    target: [f64; 3],
-    target_eye_y: f64,
-    reach: f64,
-    multiplier: f64,
-    knockback_resist: f64,
-) -> Option<[f64; 3]> {
-    if !impact.iter().all(|v| v.is_finite())
-        || !target.iter().all(|v| v.is_finite())
-        || !target_eye_y.is_finite()
-        || !knockback_resist.is_finite()
-    {
-        return None;
-    }
-    let d = [
-        target[0] - impact[0],
-        target_eye_y - impact[1],
-        target[2] - impact[2],
-    ];
-    let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-    if dist <= 1e-9 || dist > reach {
-        return None;
-    }
-    let strength =
-        (1.0 - dist / reach) * multiplier * (1.0 - knockback_resist.clamp(0.0, 1.0));
-    Some([
-        d[0] / dist * strength,
-        d[1] / dist * strength,
-        d[2] / dist * strength,
-    ])
-}
-
-/// The Wind Charged death burst: `hurtEntities`-style knockback at the thrown
-/// wind charge's `1.22` multiplier over a `radius * 2` reach, then the TRIGGER
-/// block pass and the explosion broadcast. Mirrors `wind_charge_burst` with
-/// the death burst's own radius.
+/// The Wind Charged death burst: `WindChargedMobEffect`'s
+/// `Level.explode(entity, x, y + bbHeight/2, z, power, false, TRIGGER)` with
+/// `AbstractWindCharge.EXPLOSION_DAMAGE_CALCULATOR`. That calculator carries
+/// `shouldDamageEntity == false` and no fixed knockback multiplier, so the burst
+/// pushes and never hurts — and unlike the player-thrown charge its multiplier
+/// is the plain `1.0`, not `1.22`. The blast owner runs the push (as an additive
+/// impulse in the explosion packet, not a velocity replacement), the
+/// `TRIGGER_BLOCK` pass and the broadcast.
+///
+/// `radius` is the caller's power. Vanilla rolls `3.0 + nextFloat() * 2.0`; the
+/// caller keeps that spread.
 fn wind_charged_death_burst(dim: DimId, impact: [f64; 3], radius: f32) {
-    const KNOCKBACK_MULTIPLIER: f64 = 1.22;
-    let reach = f64::from(radius) * 2.0;
-    for c in client_snapshot() {
-        if *c.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim
-            || *c.gm.lock().unwrap_or_else(|e| e.into_inner()) == 3
-        {
-            continue;
-        }
-        let (x, y, z, ..) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
-        let eye = y
-            + f64::from(player_eye_height(
-                *c.sneaking.lock().unwrap_or_else(|e| e.into_inner()),
-                *c.fall_fly.lock().unwrap_or_else(|e| e.into_inner()),
-            ));
-        if let Some(dv) = wind_burst_knockback(
+    explode_level(
+        &ExplosionSpec::new(
+            dim,
             impact,
-            [x, y, z],
-            eye,
-            reach,
-            KNOCKBACK_MULTIPLIER,
-            knockback_resist_of(&c),
-        ) {
-            let pkt = velocity_pkt(
-                c.eid,
-                (dv[0] * 8000.0) as i16,
-                (dv[1] * 8000.0) as i16,
-                (dv[2] * 8000.0) as i16,
-            );
-            if let Ok(mut w) = c.sock.lock() {
-                let _ = send_packet(&mut w, 0x5a, pkt.clone());
-            }
-            broadcast_seen_ex(c.eid, c.eid, |_c| (0x5a, pkt.clone()));
-        }
-    }
-    for m in mobs().lock().unwrap_or_else(|e| e.into_inner()).iter() {
-        if m.dim != dim {
-            continue;
-        }
-        let (mx, my, mz, ..) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
-        let eye = my + f64::from(entity_eye_height_1211(m.etype));
-        if let Some(dv) =
-            wind_burst_knockback(impact, [mx, my, mz], eye, reach, KNOCKBACK_MULTIPLIER, 0.0)
-        {
-            let mut p = m.pos.lock().unwrap_or_else(|e| e.into_inner());
-            p.0 += dv[0];
-            p.1 += dv[1];
-            p.2 += dv[2];
-            let (nx, ny, nz, yaw, pitch) = *p;
-            drop(p);
-            broadcast_seen(m.eid, |_c| {
-                (0x70, entity_teleport(m.eid, nx, ny, nz, yaw, pitch, true))
-            });
-        }
-    }
-    wind_charge_trigger_blocks(dim, impact, f64::from(radius));
-    broadcast(-1, |_c| {
-        (
-            0x20,
-            explosion_pkt_with_power(impact[0], impact[1], impact[2], radius, &[]),
+            radius,
+            ExplosionInteraction::Trigger,
+            DamageSource::new("explosion"),
         )
-    });
-    ac_note_explosion(dim, impact, f64::from(radius));
+        .without_entity_damage()
+        .with_presentation(EXPLOSION_PRESENTATION_GUST),
+    );
 }
 
 /// Per-call entropy for the reactive rolls: a splitmix64 sequence keyed by
