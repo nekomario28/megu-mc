@@ -12221,12 +12221,24 @@ impl LiveSession {
                 0
             }
         };
-        // `FluidState.getHeight` for a still fluid is `getAmount() / 9`, which
-        // is the height vanilla compares the sample against.
+        // `FluidState.getHeight(BlockGetter, BlockPos)` delegates to
+        // `Fluid.getHeight(state, level, pos)` (`epc.a(epe,dcc,jd)`, offsets
+        // 0-15): `1.0F` when a same-kind fluid sits directly above the cell,
+        // the fluid's own `getAmount() / 9` otherwise. That is the height
+        // vanilla compares every sample against, so a camera above a source
+        // block's own `8/9` surface is still submerged while the column
+        // continues above it.
+        let cell_height = |x: i32, y: i32, z: i32, kind: FluidKind, amount: u8| {
+            if self.world.fluid_cell_at(x, y + 1, z).kind == Some(kind) {
+                1.0
+            } else {
+                f32::from(amount) / 9.0
+            }
+        };
         let water_height = |x: i32, y: i32, z: i32| {
             let cell = self.world.fluid_cell_at(x, y, z);
             if cell.kind == Some(FluidKind::Water) {
-                Some(f32::from(cell.amount) / 9.0)
+                Some(cell_height(x, y, z, FluidKind::Water, cell.amount))
             } else {
                 None
             }
@@ -12250,7 +12262,7 @@ impl LiveSession {
             let pos = [floor(sample[0]), floor(sample[1]), floor(sample[2])];
             let cell = self.world.fluid_cell_at(pos[0], pos[1], pos[2]);
             if cell.kind == Some(FluidKind::Lava) {
-                let height = f32::from(cell.amount) / 9.0;
+                let height = cell_height(pos[0], pos[1], pos[2], FluidKind::Lava, cell.amount);
                 if sample[1] <= pos[1] as f32 + height {
                     return CameraFluid::Lava;
                 }
