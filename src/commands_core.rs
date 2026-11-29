@@ -9218,9 +9218,13 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                         let key = (bx, by, bz);
                         if is_furnace_at_dim(dim, bx, by, bz) && slot <= 2 {
                             let mut fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-                            let f = fs.entry((dim, bx, by, bz)).or_insert(Furnace { input: (0,0,Vec::new()), fuel: (0,0,Vec::new()), output: (0,0,Vec::new()), burn_left: 0, progress: 0, dirty: false, xp: 0.0, recipe_cache: CachedLookup::default(), fuel_cache: CachedLookup::default() });
+                            let f = fs.entry((dim, bx, by, bz)).or_insert(Furnace { input: (0,0,Vec::new()), fuel: (0,0,Vec::new()), output: (0,0,Vec::new()), burn_left: 0, lit_duration: 0, cook_total: 0, progress: 0, dirty: false, xp: 0.0, recipe_cache: CachedLookup::default(), fuel_cache: CachedLookup::default() });
+                            let old_input = f.input.clone();
                             let cell = match slot { 0 => &mut f.input, 1 => &mut f.fuel, _ => &mut f.output };
                             *cell = (item, cnt, comps); f.dirty = true;
+                            if slot == 0 {
+                                furnace_input_settled(f, (dim, bx, by, bz), &old_input);
+                            }
                             drop(fs);
                             wake_furnace_at(dim, bx, by, bz);
                         } else {

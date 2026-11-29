@@ -1405,6 +1405,7 @@ fn furnace_tick() {
     let mut dirty_pos = FURNACE_DIRTY_SCRATCH.with(scratch_take);
     let mut rearm = Vec::new();
     let mut progress_updates = HashMap::new();
+    let mut lit_changes = Vec::new();
     for pos in due {
         let Some(f) = fs.get_mut(&pos) else {
             // The furnace was removed while queued; the drained heap entry is
@@ -1423,6 +1424,11 @@ fn furnace_tick() {
         // tick, before the input is even read. The banked burn therefore drains on
         // every lit tick, not only on the ticks that cook: a furnace whose output
         // filled up runs its fuel out instead of banking it for later.
+        let lit_before = f.burn_left > 0;
+        let prev_burn = f.burn_left;
+        let prev_lit_dur = f.lit_duration;
+        let prev_progress = f.progress;
+        let prev_total = f.cook_total;
         if f.burn_left > 0 {
             f.burn_left -= 1;
         }
@@ -1440,61 +1446,112 @@ fn furnace_tick() {
         } else {
             None
         };
-        // A smelt output never carries components, so an output stack holding any
-        // cannot be merged with one.
-        let can_smelt = f.input.1 > 0
-            && out
-                .as_ref()
-                .map(|(_, o)| {
-                    f.output.1 == 0
-                        || (f.output.0 == o.item
-                            && f.output.2.is_empty()
-                            && i64::from(f.output.1) + i64::from(o.count) <= stack_max_of(&f.output))
-                })
-                .unwrap_or(false);
-        if f.burn_left <= 0 && can_smelt && f.fuel.1 > 0 {
-            let t = f
-                .fuel_cache
-                .get_or_compute(f.fuel.0, || fuel_ticks(f.fuel.0));
-            if t > 0 {
-                f.burn_left = t;
-                f.fuel.1 -= 1;
-                if f.fuel.1 == 0 {
-                    f.fuel = (0, 0, Vec::new());
-                }
-                f.dirty = true;
-            }
+        // `getTotalCookTime` (dpv `a(dcw,dpv)`): the matched recipe's cookTime,
+        // or the constant 200 fallback — for every furnace kind, not the kind
+        // default. Records that never passed `setItem` hold 0 and take the same
+        // answer here; `w == 0` is unreachable through vanilla mutation paths.
+        let total_now = out
+            .as_ref()
+            .map(|(_, recipe)| server_ticks(u64::from(recipe.game_ticks)) as i32)
+            .unwrap_or_else(|| server_ticks(200) as i32);
+        if f.cook_total == 0 {
+            f.cook_total = total_now;
         }
+        // `canBurn` (dpv offset 740): input nonempty, recipe resolved, result
+        // nonempty, and the output slot empty or a mergeable stack with room —
+        // `count < 99 && count < output.maxStack` OR `count < result.maxStack`,
+        // where both maxes are the items' own stack limits.
+        let can_smelt = f.input.1 > 0
+            && out.as_ref().is_some_and(|(_, recipe)| {
+                f.output.1 == 0
+                    || (f.output.0 == recipe.item
+                        && f.output.2.is_empty()
+                        && ((i32::from(f.output.1) < 99
+                            && i64::from(f.output.1) < stack_max_of(&f.output))
+                            || i64::from(f.output.1)
+                                < item_stack_max(recipe.item, &Vec::new())))
+            });
         // Offset 82-96: `if (isLit() || !fuel.isEmpty() && !input.isEmpty())`. The
         // vanilla guard tests emptiness, not cookability, so a furnace that cannot
         // cook still enters the inner branch and resets its progress there.
         let gated = f.burn_left > 0 || (f.fuel.1 > 0 && f.input.1 > 0);
-        let previous_progress = f.progress;
-        let cook_total = out.as_ref().map(|(_, recipe)| server_ticks(u64::from(recipe.game_ticks)));
-        if let Some((rkey, recipe)) = out.filter(|_| f.burn_left > 0 && can_smelt) {
-            f.progress += 1;
-            if f.progress >= server_ticks(u64::from(recipe.game_ticks)) as i32 {
-                f.progress = 0;
-                furnace_xp_bank(pos, rkey, recipe.experience, f.xp);
-                f.xp += recipe.experience;
-                f.output = (recipe.item, f.output.1 + recipe.count, Vec::new());
-                f.input.1 -= 1;
-                if f.input.1 == 0 {
-                    f.input = (0, 0, Vec::new());
+        if gated {
+            // Offset ~259-300: `!isLit() && canBurn` ignites — `u = t =
+            // getBurnDuration(fuel)` stamps litDuration even when the duration
+            // is 0, then `h(1)` shrinks the fuel and an emptied stack is
+            // replaced by its crafting remainder (`lava_bucket` -> `bucket`).
+            if f.burn_left <= 0 && can_smelt {
+                let t = f
+                    .fuel_cache
+                    .get_or_compute((f.fuel.0, content_revision()), || {
+                        fuel_ticks(f.fuel.0)
+                    });
+                f.lit_duration = t;
+                f.burn_left = t;
+                if t > 0 {
+                    f.dirty = true;
+                    if f.fuel.1 > 0 {
+                        let fuel_item = f.fuel.0;
+                        f.fuel.1 -= 1;
+                        if f.fuel.1 == 0 {
+                            f.fuel = crafting_remainder(fuel_item)
+                                .unwrap_or((0, 0, Vec::new()));
+                        }
+                    }
                 }
-                f.dirty = true;
             }
-        } else if gated {
-            // Offset 349-351: `else { cookingProgress = 0; }`. Lit but not cookable,
-            // or unlit with both slots filled, discards the partial cook outright;
-            // only the branch below decays.
-            f.progress = 0;
+            // Offset ~305-345: `isLit() && canBurn` cooks; `v == w` is an
+            // equality against the stored total, and completion rewrites `w`
+            // from the recipe about to be consumed BEFORE `burn()` shrinks
+            // the input.
+            if f.burn_left > 0 && can_smelt {
+                if let Some((rkey, recipe)) = out {
+                    f.progress += 1;
+                    if f.progress == f.cook_total {
+                        f.progress = 0;
+                        f.cook_total = total_now;
+                        furnace_xp_bank(pos, rkey, recipe.experience, f.xp);
+                        f.xp += recipe.experience;
+                        // `burn()`: copy-or-grow(1) the result into slot 2,
+                        // the wet-sponge/bucket swap, then `input.h(1)`.
+                        if f.output.1 == 0 {
+                            f.output = (recipe.item, recipe.count, Vec::new());
+                        } else if f.output.0 == recipe.item && f.output.2.is_empty() {
+                            f.output.1 += 1;
+                        }
+                        let wet_sponge = name_to_item("wet_sponge");
+                        let bucket = name_to_item("bucket");
+                        let water_bucket = name_to_item("water_bucket");
+                        if wet_sponge == Some(f.input.0)
+                            && f.fuel.1 > 0
+                            && bucket == Some(f.fuel.0)
+                        {
+                            f.fuel = (water_bucket.unwrap_or(-1), 1, Vec::new());
+                        }
+                        f.input.1 -= 1;
+                        if f.input.1 == 0 {
+                            f.input = (0, 0, Vec::new());
+                        }
+                        f.dirty = true;
+                    }
+                }
+            } else {
+                // Offset 349-351: `else { cookingProgress = 0; }`. Lit but not
+                // cookable, or unlit with both slots filled, discards the
+                // partial cook outright; only the branch below decays.
+                f.progress = 0;
+            }
         } else if f.progress > 0 {
             // Offset 357-388: `!isLit() && progress > 0` →
-            // `clamp(progress - 2, 0, cookingTotalTime)`. The stored total is never
-            // below a partial progress (progress only climbs to it and then resets),
-            // so the floor is the only live bound.
-            f.progress = (f.progress - 2).max(0);
+            // `clamp(progress - 2, 0, cookingTotalTime)`.
+            f.progress = (f.progress - 2).clamp(0, f.cook_total);
+        }
+        // `if (litBefore != isLit())`: the LIT blockstate write and the
+        // setChanged flag vanilla emits on every lit-state flip.
+        let lit_after = f.burn_left > 0;
+        if lit_before != lit_after {
+            lit_changes.push((pos, lit_after));
+            f.dirty = true;
         }
         // A furnace that can still make progress next tick re-arms. One that
         // ended this pass inert — no burn, no cook progress — stays out of the
@@ -1502,12 +1559,19 @@ fn furnace_tick() {
         if f.burn_left > 0 || f.progress > 0 {
             rearm.push(pos);
         }
-        if f.dirty || previous_progress != f.progress {
-            let total = cook_total.unwrap_or_else(|| {
-                let kind = furnace_kind_at(pos.0, pos.1, pos.2, pos.3);
-                server_ticks(u64::from(kind.cook_game_ticks()))
-            });
-            progress_updates.insert(pos, (f.progress, total));
+        // `broadcastChanges` ships all four container-data ints whenever any
+        // of them moved — litTime drains on every lit tick even while the
+        // cook progress stands still.
+        if f.dirty
+            || prev_progress != f.progress
+            || prev_burn != f.burn_left
+            || prev_lit_dur != f.lit_duration
+            || prev_total != f.cook_total
+        {
+            progress_updates.insert(
+                pos,
+                (f.burn_left, f.lit_duration, f.progress, f.cook_total),
+            );
         }
         if f.dirty {
             f.dirty = false;
@@ -1516,6 +1580,16 @@ fn furnace_tick() {
     }
     drop(region);
     drop(fs);
+    // `level.setBlock(pos, state.setValue(LIT, lit), 3)` — applied after the
+    // store locks drop, like every other block write this tick emits.
+    for (pos, lit) in lit_changes {
+        let Some(reg) = breg() else { continue };
+        let st = block_at_dim(pos.0, pos.1, pos.2, pos.3);
+        let ns = reg.with_prop(st, "lit", if lit { "true" } else { "false" });
+        if ns != st {
+            set_block_dim(pos.0, pos.1, pos.2, pos.3, ns);
+        }
+    }
     if !rearm.is_empty() {
         let mut q = furnace_due_queue().lock().unwrap_or_else(|e| e.into_inner());
         for pos in rearm {
@@ -1538,7 +1612,8 @@ fn furnace_tick() {
         let Some(pos @ (dim, x, y, z)) = fp else {
             continue;
         };
-        let Some(&(progress, total)) = progress_updates.get(&pos) else {
+        let Some(&(lit_time, lit_duration, progress, total)) = progress_updates.get(&pos)
+        else {
             continue;
         };
         if dirty_pos.contains(&pos) {
@@ -1546,7 +1621,7 @@ fn furnace_tick() {
                 resync_slot(&c, 2, slot as i16, stack);
             }
         }
-        send_furnace_progress(&c, progress, total);
+        send_furnace_progress(&c, lit_time, lit_duration, progress, total);
     }
     FURNACE_DIRTY_SCRATCH.with(|s| scratch_return(s, dirty_pos));
 }
@@ -2401,25 +2476,21 @@ fn hopper_furnace_sync(pos: DimBlockPos) {
 }
 
 /// Sided `AbstractFurnaceBlockEntity` insertion used by hopper ejection.
-/// `face` is the face of the furnace the hopper targets: down is its top,
-/// horizontal faces are its sides. Exactly one item is moved per activation.
+/// `face` is the furnace face the hopper touches: `getSlotsForFace` gives UP
+/// `{0}` (input only), every other face `{2,1}`/`{1}` — and slot 2 can never
+/// `canPlaceItem`, so every non-top face resolves to the fuel slot. Exactly
+/// one item is moved per activation.
 fn hopper_push_furnace(pos: DimBlockPos, face: (i32, i32, i32), stack: &Stack) -> bool {
-    let slot = if face == (0, 1, 0) {
-        0
-    } else if face.1 == 0 {
-        1
-    } else {
-        return false;
-    };
+    let slot = if face == (0, 1, 0) { 0 } else { 1 };
     let (item, _, comps) = stack;
     let mut fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
     let Some(furnace) = fs.get_mut(&pos) else { return false };
-    let fuel_slot_holds_bucket = furnace.fuel.0 == name_to_item("bucket").unwrap_or(-2);
+    if slot == 1 && !furnace_fuel_place_ok(furnace, *item) {
+        return false;
+    }
+    let old_input = furnace.input.clone();
     let target = if slot == 0 { &mut furnace.input } else { &mut furnace.fuel };
-    let accepted = slot == 0
-        || fuel_ticks(*item) > 0
-        || (*item == name_to_item("bucket").unwrap_or(-1) && fuel_slot_holds_bucket);
-    if !accepted || (target.1 > 0 && (target.0 != *item || target.2 != *comps))
+    if (target.1 > 0 && (target.0 != *item || target.2 != *comps))
         || target.1 >= item_stack_max(*item, comps) as u8
     {
         return false;
@@ -2429,10 +2500,26 @@ fn hopper_push_furnace(pos: DimBlockPos, face: (i32, i32, i32), stack: &Stack) -
     } else {
         target.1 += 1;
     }
+    if slot == 0 {
+        furnace_input_settled(furnace, pos, &old_input);
+    }
     drop(fs);
     wake_furnace_at(pos.0, pos.1, pos.2, pos.3);
     hopper_furnace_sync(pos);
     true
+}
+
+/// `canTakeItemThroughFace` fuel branch (dpv `b(int,cuq,ji)`): the bottom
+/// face exposes slot 1 only while it holds a `bucket` or `water_bucket` —
+/// the lava-bucket return path. `hopper_pull_dim` always reads the DOWN face.
+fn furnace_fuel_take_ok(fuel: &Stack) -> bool {
+    if fuel.1 == 0 {
+        return false;
+    }
+    match (name_to_item("bucket"), name_to_item("water_bucket")) {
+        (Some(bucket), Some(water)) => fuel.0 == bucket || fuel.0 == water,
+        _ => fuel.0 == name_to_item("bucket").unwrap_or(-1),
+    }
 }
 
 /// Inspect the only furnace slots exposed to a hopper below it without
@@ -2443,7 +2530,7 @@ fn hopper_furnace_peek(pos: DimBlockPos) -> Option<(i64, Comps)> {
     let furnace = fs.get(&pos)?;
     if furnace.output.1 > 0 {
         Some((furnace.output.0, furnace.output.2.clone()))
-    } else if furnace.fuel.1 > 0 && furnace.fuel.0 == name_to_item("bucket").unwrap_or(-1) {
+    } else if furnace_fuel_take_ok(&furnace.fuel) {
         Some((furnace.fuel.0, furnace.fuel.2.clone()))
     } else {
         None
@@ -2451,14 +2538,14 @@ fn hopper_furnace_peek(pos: DimBlockPos) -> Option<(i64, Comps)> {
 }
 
 /// Sided `AbstractFurnaceBlockEntity` extraction for a hopper below the
-/// furnace. The output is always extractable; the fuel slot exposes only an
-/// empty bucket, which is the lava bucket return path.
+/// furnace. The output is always extractable; the fuel slot exposes only a
+/// bucket or water bucket, which is the lava bucket return path.
 fn hopper_pull_furnace(pos: DimBlockPos) -> Option<(i64, Comps)> {
     let mut fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
     let furnace = fs.get_mut(&pos)?;
     let slot = if furnace.output.1 > 0 {
         &mut furnace.output
-    } else if furnace.fuel.1 > 0 && furnace.fuel.0 == name_to_item("bucket").unwrap_or(-1) {
+    } else if furnace_fuel_take_ok(&furnace.fuel) {
         &mut furnace.fuel
     } else {
         return None;
@@ -4452,11 +4539,24 @@ struct Furnace {
     fuel: Stack,
     output: Stack,
     burn_left: i32,
+    /// `litDuration` (dpv field `u`): the burn length banked at the last
+    /// ignition, sent as container-data property 1. Vanilla re-derives it from
+    /// the fuel slot on load (`b(ub,jo$a)` offset ~75-80) rather than storing
+    /// it in NBT, which `read_furnace_state` mirrors.
+    lit_duration: i32,
     progress: i32,
+    /// `cookingTotalTime`/`CookTimeTotal` (dpv field `w`): the cook length the
+    /// current input was stamped with — recipe `cookTime` or the 200 fallback —
+    /// in server ticks. `setItem` rewrites it whenever slot 0's item-or-component
+    /// identity changes and cook completion rewrites it to the finished
+    /// recipe's total, so progress compares `==`, never `>=`. Records that
+    /// bypassed `setItem` (NBT/section loads) hold 0 until the first tick
+    /// re-derives the same recipe-or-200 answer vanilla would have stored.
+    cook_total: i32,
     dirty: bool,
     xp: f32,
     recipe_cache: CachedLookup<(i64, u64), Option<(u64, CookingResult)>>,
-    fuel_cache: CachedLookup<i64, i32>,
+    fuel_cache: CachedLookup<(i64, u64), i32>,
 }
 impl Furnace {
     fn empty() -> Self {
@@ -4465,12 +4565,49 @@ impl Furnace {
             fuel: Stack::default(),
             output: Stack::default(),
             burn_left: 0,
+            lit_duration: 0,
+            cook_total: 0,
             progress: 0,
             dirty: false,
             xp: 0.0,
             recipe_cache: CachedLookup::default(),
             fuel_cache: CachedLookup::default(),
         }
+    }
+}
+
+/// `getTotalCookTime` (dpv `a(dcw,dpv)`): the input's matched recipe cookTime
+/// in server ticks, or the constant-200 fallback every furnace kind shares.
+fn furnace_total_ticks(pos: DimBlockPos, item: i64) -> i32 {
+    let kind = furnace_kind_at(pos.0, pos.1, pos.2, pos.3);
+    cooking_result_keyed(kind.recipe_kind(), item)
+        .map(|(_, recipe)| server_ticks(u64::from(recipe.game_ticks)) as i32)
+        .unwrap_or_else(|| server_ticks(200) as i32)
+}
+
+/// `setItem(0, stack)` (dpv offset ~991): swapping the input for a different
+/// item-or-component identity resets cook progress and re-stamps
+/// `CookTimeTotal`; a count-only change keeps both. `old` is the slot-0 stack
+/// before the caller's mutation; `f.input` already holds the new one.
+fn furnace_input_settled(f: &mut Furnace, pos: DimBlockPos, old: &Stack) {
+    let same = f.input.1 > 0 && f.input.0 == old.0 && f.input.2 == old.2;
+    if !same {
+        f.progress = 0;
+        f.cook_total = furnace_total_ticks(pos, f.input.0);
+        f.dirty = true;
+    }
+}
+
+/// `canPlaceItem` fuel branch (dpv `b(int,cuq)` offset ~1038): the fuel slot
+/// takes fuel-map items, or a plain `bucket` while it does not already hold
+/// one — the lava-bucket return path stays insertable, a second bucket does not.
+fn furnace_fuel_place_ok(f: &Furnace, item: i64) -> bool {
+    if fuel_ticks(item) > 0 {
+        return true;
+    }
+    match name_to_item("bucket") {
+        Some(bucket) => item == bucket && f.fuel.0 != bucket,
+        None => false,
     }
 }
 
@@ -12384,11 +12521,22 @@ fn open_furnace_window_kind(
     }
     furnace_push_items_snap(me, inv, slots);
 }
-fn send_furnace_progress(me: &Client, progress: i32, total: u64) {
+/// `ContainerData` for `AbstractFurnaceBlockEntity` (`dpv$m`): four ints —
+/// litTime, litDuration, cookingProgress, cookingTotalTime — broadcast as
+/// window-property updates whenever any of them moved.
+fn send_furnace_progress(
+    me: &Client,
+    lit_time: i32,
+    lit_duration: i32,
+    progress: i32,
+    total: i32,
+) {
     let mut sock = me.sock.lock().unwrap_or_else(|e| e.into_inner());
     for property in [
+        WindowPropertyUpdate { property: 0, value: lit_time.clamp(0, i32::from(i16::MAX)) as i16 },
+        WindowPropertyUpdate { property: 1, value: lit_duration.clamp(0, i32::from(i16::MAX)) as i16 },
         WindowPropertyUpdate { property: 2, value: progress.clamp(0, i32::from(i16::MAX)) as i16 },
-        WindowPropertyUpdate { property: 3, value: total.min(i16::MAX as u64) as i16 },
+        WindowPropertyUpdate { property: 3, value: total.clamp(0, i32::from(i16::MAX)) as i16 },
     ] {
         let _ = send_packet(&mut sock, 0x14, property.encode(2).to_vec());
     }
@@ -19079,6 +19227,8 @@ mod f2_hopper_furnace_tests {
             fuel: (0, 0, Vec::new()),
             output: (0, 0, Vec::new()),
             burn_left: 0,
+            lit_duration: 0,
+            cook_total: 0,
             progress: 0,
             dirty: false,
             xp: 0.0,
@@ -19379,6 +19529,8 @@ mod xpoll_be_sleep_tests {
             fuel: (0, 0, Vec::new()),
             output: (0, 0, Vec::new()),
             burn_left: 0,
+            lit_duration: 0,
+            cook_total: 0,
             progress: 0,
             dirty: false,
             xp: 0.0,
@@ -24248,6 +24400,8 @@ mod surv2_trials_furnaces_potions_tests {
                 fuel: (0, 0, Vec::new()),
                 output: (0, 0, Vec::new()),
                 burn_left: 0,
+                lit_duration: 0,
+                cook_total: 0,
                 progress: 0,
                 dirty: false,
                 xp: 0.0,
@@ -24892,6 +25046,12 @@ mod vanilla_1211_parity_tests {
     /// reports its state after each. The store, the due queue and the warm region
     /// are left as they were found.
     fn drive_furnace(furnace: Furnace, ticks: usize) -> Vec<TickFrame> {
+        drive_furnace_full(furnace, ticks).0
+    }
+
+    /// `drive_furnace` plus the surviving `Furnace` record, for assertions on
+    /// fields `TickFrame` does not carry (`lit_duration`).
+    fn drive_furnace_full(furnace: Furnace, ticks: usize) -> (Vec<TickFrame>, Furnace) {
         let pos = ow_block((0, 70, 0));
         test_region_warm_insert((0, 0));
         {
@@ -24913,13 +25073,18 @@ mod vanilla_1211_parity_tests {
                 progress: f.progress,
             });
         }
+        let last = furnaces()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&pos)
+            .expect("the driven furnace must still be registered");
         furnaces().lock().unwrap_or_else(|e| e.into_inner()).clear();
         furnace_due_queue()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         test_region_warm_remove(&(0, 0));
-        frames
+        (frames, last)
     }
 
     /// `serverTick` offset 6-23 drains `litTime` before the input is read, so a lit
@@ -25487,6 +25652,361 @@ mod vanilla_1211_parity_tests {
         assert!(used);
         assert_eq!(after, CauldronState::Water(2));
         assert_eq!(held_at(&client, 36), plain_leather);
+    }
+
+    // ---------------------------------------------------------------
+    // `AbstractFurnaceBlockEntity.serverTick` (dpv) divergences.
+    // ---------------------------------------------------------------
+
+    /// Ignite stamps `litDuration = litTime = getBurnDuration(fuel)` and
+    /// `h(1)` leaves the fuel item's crafting remainder: `lava_bucket` burns
+    /// 20000 ticks and returns a `bucket`; `coal` has no remainder.
+    #[test]
+    fn vanilla_1211_furnace_ignition_stamps_lit_duration_and_leaves_fuel_remainder() {
+        let _guard = world_guard();
+        let lava = name_to_item("lava_bucket").expect("lava_bucket");
+        let bucket = name_to_item("bucket").expect("bucket");
+        let coal = name_to_item("coal").expect("coal");
+        let iron = name_to_item("raw_iron").expect("raw_iron");
+
+        let (frames, f) = drive_furnace_full(
+            probe_furnace(
+                (iron, 4, Vec::new()),
+                (lava, 1, Vec::new()),
+                (0, 0, Vec::new()),
+                0,
+                0,
+            ),
+            2,
+        );
+        assert_eq!(
+            f.lit_duration,
+            server_ticks(20_000) as i32,
+            "prop 1 mirrors the banked burn length"
+        );
+        assert_eq!(
+            f.burn_left,
+            server_ticks(20_000) as i32 - 1,
+            "litTime drained once on the second tick"
+        );
+        assert_eq!(
+            f.fuel,
+            (bucket, 1, Vec::new()),
+            "h(1) on the last lava_bucket leaves its crafting remainder"
+        );
+        assert_eq!(frames[0].progress, 1, "the ignite tick also cooks once");
+
+        // A stacked fuel keeps its remainder count; coal x1 empties outright.
+        let (_, f2) = drive_furnace_full(
+            probe_furnace(
+                (iron, 4, Vec::new()),
+                (coal, 4, Vec::new()),
+                (0, 0, Vec::new()),
+                0,
+                0,
+            ),
+            1,
+        );
+        assert_eq!(f2.fuel, (coal, 3, Vec::new()));
+        assert_eq!(f2.lit_duration, server_ticks(1_600) as i32);
+        let (_, f3) = drive_furnace_full(
+            probe_furnace(
+                (iron, 4, Vec::new()),
+                (coal, 1, Vec::new()),
+                (0, 0, Vec::new()),
+                0,
+                0,
+            ),
+            1,
+        );
+        assert_eq!(f3.fuel, (0, 0, Vec::new()), "coal has no remainder");
+    }
+
+    /// `burn()`'s wet-sponge branch: a `wet_sponge` input smelts to `sponge`
+    /// and a plain `bucket` in the fuel slot becomes a `water_bucket`.
+    #[test]
+    fn vanilla_1211_furnace_wet_sponge_smelts_a_bucket_fuel_into_water_bucket() {
+        let _guard = world_guard();
+        let wet = name_to_item("wet_sponge").expect("wet_sponge");
+        let sponge = name_to_item("sponge").expect("sponge");
+        let bucket = name_to_item("bucket").expect("bucket");
+        let water = name_to_item("water_bucket").expect("water_bucket");
+        let total = server_ticks(200) as i32;
+        let (_, f) = drive_furnace_full(
+            probe_furnace(
+                (wet, 1, Vec::new()),
+                (bucket, 1, Vec::new()),
+                (0, 0, Vec::new()),
+                5,
+                total - 1,
+            ),
+            1,
+        );
+        assert_eq!(f.output.0, sponge, "wet sponge smelts to sponge");
+        assert_eq!(f.output.1, 1);
+        assert_eq!(
+            f.fuel,
+            (water, 1, Vec::new()),
+            "the fuel bucket becomes a water bucket on the burn tick"
+        );
+        assert_eq!(f.input, (0, 0, Vec::new()), "the input was consumed");
+    }
+
+    /// `setItem` slot-0 rule: `ItemStack.matches` ignores count, so growing
+    /// the same input keeps progress; a different item or an emptied slot
+    /// resets progress and re-stamps CookTimeTotal.
+    #[test]
+    fn vanilla_1211_furnace_set_item_resets_progress_only_on_input_identity_change() {
+        let _guard = world_guard();
+        let pos = ow_block((0, 70, 0));
+        let iron = name_to_item("raw_iron").expect("raw_iron");
+        let gold = name_to_item("raw_gold").expect("raw_gold");
+        let mut f = Furnace::empty();
+        f.input = (iron, 1, Vec::new());
+        f.progress = 150;
+        f.cook_total = server_ticks(200) as i32;
+
+        // Same item, larger count: `matches` ignores count -> no reset.
+        let old = f.input.clone();
+        f.input = (iron, 64, Vec::new());
+        furnace_input_settled(&mut f, pos, &old);
+        assert_eq!(f.progress, 150, "count-only change keeps progress");
+        assert_eq!(f.cook_total, server_ticks(200) as i32);
+
+        // Different item: progress and total reset.
+        let old = f.input.clone();
+        f.input = (gold, 1, Vec::new());
+        furnace_input_settled(&mut f, pos, &old);
+        assert_eq!(f.progress, 0);
+        assert_eq!(f.cook_total, server_ticks(200) as i32);
+
+        // Emptied input is a change too (`!new.isEmpty()` fails).
+        f.progress = 90;
+        let old = f.input.clone();
+        f.input = (0, 0, Vec::new());
+        furnace_input_settled(&mut f, pos, &old);
+        assert_eq!(f.progress, 0);
+        assert_eq!(f.cook_total, server_ticks(200) as i32, "empty input -> 200 fallback");
+    }
+
+    /// `getSlotsForFace`/`canPlaceItem`/`canTakeItemThroughFace`: the top
+    /// face takes only the input slot, sides and bottom take only the fuel
+    /// slot, and the fuel slot obeys the fuel-or-bucket rule — including the
+    /// inverted bucket check the old code had backwards.
+    #[test]
+    fn vanilla_1211_furnace_hopper_faces_pick_sided_slots() {
+        let _guard = world_guard();
+        let pos = ow_block((0, 70, 0));
+        let coal = name_to_item("coal").expect("coal");
+        let iron = name_to_item("raw_iron").expect("raw_iron");
+        let bucket = name_to_item("bucket").expect("bucket");
+        let water = name_to_item("water_bucket").expect("water_bucket");
+        let reset = |furnace: Furnace| {
+            furnaces()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(pos, furnace);
+        };
+
+        // Top face (hopper above): input only — even fuel goes to slot 0.
+        reset(Furnace::empty());
+        assert!(hopper_push_furnace(pos, (0, 1, 0), &(coal, 1, Vec::new())));
+        {
+            let fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
+            let f = fs.get(&pos).unwrap();
+            assert_eq!(f.input, (coal, 1, Vec::new()));
+            assert_eq!(f.fuel, (0, 0, Vec::new()));
+        }
+
+        // Side face: fuel only; a non-fuel item is refused.
+        reset(Furnace::empty());
+        assert!(!hopper_push_furnace(pos, (1, 0, 0), &(iron, 1, Vec::new())));
+        assert!(hopper_push_furnace(pos, (1, 0, 0), &(coal, 1, Vec::new())));
+        {
+            let fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
+            let f = fs.get(&pos).unwrap();
+            assert_eq!(f.fuel, (coal, 1, Vec::new()));
+            assert_eq!(f.input, (0, 0, Vec::new()));
+        }
+
+        // Bottom face (hopper below pushing up): still fuel-only.
+        reset(Furnace::empty());
+        assert!(hopper_push_furnace(pos, (0, -1, 0), &(coal, 1, Vec::new())));
+        {
+            let fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(fs.get(&pos).unwrap().fuel, (coal, 1, Vec::new()));
+        }
+
+        // `canPlaceItem` bucket rule: a bucket is accepted while the fuel
+        // slot does not already hold one, refused once it does.
+        reset(Furnace::empty());
+        assert!(hopper_push_furnace(pos, (1, 0, 0), &(bucket, 1, Vec::new())));
+        assert!(!hopper_push_furnace(pos, (1, 0, 0), &(bucket, 1, Vec::new())));
+        // A non-bucket fuel does not block a following bucket.
+        reset(Furnace::empty());
+        assert!(hopper_push_furnace(pos, (1, 0, 0), &(coal, 1, Vec::new())));
+        // coal occupies the slot so the bucket cannot merge — vanilla refuses
+        // the insert on stack mismatch, same observable result.
+        assert!(!hopper_push_furnace(pos, (1, 0, 0), &(bucket, 1, Vec::new())));
+
+        // `canTakeItemThroughFace` DOWN+slot1: bucket AND water_bucket pull,
+        // coal does not.
+        reset(Furnace {
+            fuel: (water, 1, Vec::new()),
+            ..Furnace::empty()
+        });
+        assert_eq!(
+            hopper_pull_furnace(pos),
+            Some((water, Vec::new())),
+            "a water_bucket in the fuel slot is bottom-face extractable"
+        );
+        reset(Furnace {
+            fuel: (coal, 1, Vec::new()),
+            ..Furnace::empty()
+        });
+        assert_eq!(hopper_pull_furnace(pos), None, "coal stays put");
+        furnaces().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        furnace_due_queue()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        test_region_warm_remove(&(0, 0));
+    }
+
+    /// `isLit()` flips drive `level.setBlock(LIT, …)`: ignition writes
+    /// `lit=true`, the tick the banked burn reaches zero writes `lit=false`.
+    #[test]
+    fn vanilla_1211_furnace_writes_lit_blockstate_on_ignite_and_extinguish() {
+        let _guard = world_guard();
+        let Some(reg) = breg() else { return };
+        let pos = ow_block((0, 70, 0));
+        let Some(furnace_state) = name_to_state("furnace") else {
+            panic!("furnace state must resolve");
+        };
+        let prev = block_at_dim(DimId::Overworld, 0, 70, 0);
+        set_block_dim(DimId::Overworld, 0, 70, 0, furnace_state);
+        test_region_warm_insert((0, 0));
+        let lit_of = |st: u32| {
+            reg.get_prop(st, "lit")
+                .map(|v| v == "true")
+                .unwrap_or(false)
+        };
+
+        let iron = name_to_item("raw_iron").expect("raw_iron");
+        let coal = name_to_item("coal").expect("coal");
+        {
+            let mut fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
+            fs.clear();
+            fs.insert(
+                pos,
+                probe_furnace(
+                    (iron, 4, Vec::new()),
+                    (coal, 1, Vec::new()),
+                    (0, 0, Vec::new()),
+                    0,
+                    0,
+                ),
+            );
+        }
+        rebuild_furnace_due_queue();
+        furnace_tick();
+        assert!(
+            lit_of(block_at_dim(DimId::Overworld, 0, 70, 0)),
+            "ignition must write lit=true"
+        );
+
+        // Bank exactly one burn tick left with nothing to relight from: the
+        // next tick drains to zero and vanilla flips the state back.
+        {
+            let mut fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
+            let f = fs.get_mut(&pos).unwrap();
+            f.burn_left = 1;
+            f.fuel = (0, 0, Vec::new());
+            f.input = (0, 0, Vec::new());
+        }
+        furnace_tick();
+        assert!(
+            !lit_of(block_at_dim(DimId::Overworld, 0, 70, 0)),
+            "the extinguish tick must write lit=false"
+        );
+
+        set_block_dim(DimId::Overworld, 0, 70, 0, prev);
+        furnaces().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        furnace_due_queue()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        test_region_warm_remove(&(0, 0));
+    }
+
+    /// `ContainerData` (`dpv$m`) carries four ints — litTime, litDuration,
+    /// cookingProgress, cookingTotalTime — not the two the old sync sent.
+    #[test]
+    fn vanilla_1211_furnace_syncs_all_four_container_properties() {
+        let _guard = world_guard();
+        let _w = FurnaceXpWorld::take();
+        let pos = ow_block((0, 70, 0));
+        let (client, mut rx) = client_pair();
+        *client.open_furnace.lock().unwrap_or_else(|e| e.into_inner()) = Some(pos);
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::new(client));
+        let iron = name_to_item("raw_iron").expect("raw_iron");
+        let coal = name_to_item("coal").expect("coal");
+        {
+            let mut fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
+            fs.clear();
+            let mut f = probe_furnace(
+                (iron, 4, Vec::new()),
+                (coal, 1, Vec::new()),
+                (0, 0, Vec::new()),
+                40,
+                0,
+            );
+            f.burn_left = server_ticks(1_600) as i32;
+            f.lit_duration = server_ticks(1_600) as i32;
+            f.cook_total = server_ticks(200) as i32;
+            f.progress = 40;
+            fs.insert(pos, f);
+        }
+        rebuild_furnace_due_queue();
+        furnace_tick();
+
+        // Drain the 0x14 window-property frames and collect prop -> value.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut props: HashMap<i16, i16> = HashMap::new();
+        while let Some((id, body)) = read_packet(&mut rx, deadline) {
+            if id != 0x14 || body.len() != 5 || body[0] != 2 {
+                continue;
+            }
+            props.insert(
+                i16::from_be_bytes([body[1], body[2]]),
+                i16::from_be_bytes([body[3], body[4]]),
+            );
+            if props.len() == 4 {
+                break;
+            }
+        }
+        assert_eq!(
+            props.get(&0).copied(),
+            Some((server_ticks(1_600) as i32 - 1).min(i16::MAX as i32) as i16),
+            "prop 0 is litTime after this tick's drain"
+        );
+        assert_eq!(
+            props.get(&1).copied(),
+            Some((server_ticks(1_600) as i32).min(i16::MAX as i32) as i16),
+            "prop 1 is litDuration"
+        );
+        assert_eq!(props.get(&2).copied(), Some(41), "prop 2 is cookingProgress");
+        assert_eq!(props.get(&3).copied(), Some(200), "prop 3 is cookingTotalTime");
+
+        furnaces().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        furnace_due_queue()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        test_region_warm_remove(&(0, 0));
     }
 }
 

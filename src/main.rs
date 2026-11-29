@@ -8669,6 +8669,8 @@ fn materialize_generation_payloads_for_dim(
                             fuel: (0, 0, Vec::new()),
                             output: (0, 0, Vec::new()),
                             burn_left: 0,
+                            lit_duration: 0,
+                            cook_total: 0,
                             progress: 0,
                             dirty: false,
                             xp: 0.0,

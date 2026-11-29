@@ -28,43 +28,73 @@ fn reference_tick() {
         }
         // `serverTick` offset 6-23: the banked burn drains before the input is
         // read, so it runs down on every lit tick rather than only on cook ticks.
+        let lit_before = f.burn_left > 0;
         if f.burn_left > 0 {
             f.burn_left -= 1;
         }
         let out = smelt_out(f.input.0);
+        // `canBurn`: the output merge rule is `count < 99 && count <
+        // output.maxStack` OR `count < result.maxStack`, not a summed count.
         let can_smelt = f.input.1 > 0
-            && out
-                .as_ref()
-                .map(|o| {
-                    f.output.1 == 0
-                        || (f.output.0 == o.0
-                            && f.output.2.is_empty()
-                            && f.output.1 as i64 + o.1 as i64 <= stack_max_of(&f.output))
-                })
-                .unwrap_or(false);
+            && out.is_some_and(|o| {
+                f.output.1 == 0
+                    || (f.output.0 == o.0
+                        && f.output.2.is_empty()
+                        && ((i32::from(f.output.1) < 99
+                            && i64::from(f.output.1) < stack_max_of(&f.output))
+                            || i64::from(f.output.1) < item_stack_max(o.0, &Vec::new())))
+            });
+        // `getTotalCookTime`: recipe cookTime orElse 200. Every fixture here is
+        // a plain furnace, whose recipes all cook in 200 game ticks.
+        let cook_total = server_ticks(200) as i32;
+        if f.cook_total == 0 {
+            f.cook_total = cook_total;
+        }
         // Offset 82-96: `isLit() || !fuel.isEmpty() && !input.isEmpty()`.
         let gated = f.burn_left > 0 || (f.fuel.1 > 0 && f.input.1 > 0);
         if gated {
-            if f.burn_left <= 0 && can_smelt && f.fuel.1 > 0 {
+            // `!isLit() && canBurn` ignites: `u = t = getBurnDuration(fuel)`
+            // stamps litDuration even at 0, then `h(1)` leaves the fuel's
+            // crafting remainder (`lava_bucket` -> `bucket`).
+            if f.burn_left <= 0 && can_smelt {
                 let t = fuel_ticks(f.fuel.0);
+                f.lit_duration = t;
+                f.burn_left = t;
                 if t > 0 {
-                    f.burn_left = t;
-                    f.fuel.1 -= 1;
-                    if f.fuel.1 == 0 {
-                        f.fuel = (0, 0, Vec::new());
-                    }
                     f.dirty = true;
+                    if f.fuel.1 > 0 {
+                        let fuel_item = f.fuel.0;
+                        f.fuel.1 -= 1;
+                        if f.fuel.1 == 0 {
+                            f.fuel =
+                                crafting_remainder(fuel_item).unwrap_or((0, 0, Vec::new()));
+                        }
+                    }
                 }
             }
             if f.burn_left > 0 && can_smelt {
                 f.progress += 1;
-                // The frozen reference kept the 4TPS literal; vanilla cooks in 200
-                // game ticks, which is 40 server ticks only at 4TPS.
-                if f.progress >= server_ticks(200) as i32 {
+                // `v == w` against the stored total; completion re-stamps `w`
+                // before `burn()` shrinks the input.
+                if f.progress == f.cook_total {
                     f.progress = 0;
+                    f.cook_total = cook_total;
                     let r = out.unwrap();
                     f.xp += smelt_xp(f.input.0);
-                    f.output = (r.0, f.output.1 + r.1, f.output.2.clone());
+                    if f.output.1 == 0 {
+                        f.output = (r.0, r.1, Vec::new());
+                    } else if f.output.0 == r.0 && f.output.2.is_empty() {
+                        f.output.1 += 1;
+                    }
+                    let wet_sponge = name_to_item("wet_sponge");
+                    let bucket = name_to_item("bucket");
+                    let water_bucket = name_to_item("water_bucket");
+                    if wet_sponge == Some(f.input.0)
+                        && f.fuel.1 > 0
+                        && bucket == Some(f.fuel.0)
+                    {
+                        f.fuel = (water_bucket.unwrap_or(-1), 1, Vec::new());
+                    }
                     f.input.1 -= 1;
                     if f.input.1 == 0 {
                         f.input = (0, 0, Vec::new());
@@ -77,7 +107,10 @@ fn reference_tick() {
             }
         } else if f.progress > 0 {
             // Offset 357-388: `clamp(progress - 2, 0, cookingTotalTime)`.
-            f.progress = (f.progress - 2).max(0);
+            f.progress = (f.progress - 2).clamp(0, f.cook_total);
+        }
+        if lit_before != (f.burn_left > 0) {
+            f.dirty = true;
         }
         if f.dirty {
             f.dirty = false;
@@ -107,6 +140,8 @@ fn new_furnace() -> Furnace {
         fuel: (0, 0, Vec::new()),
         output: (0, 0, Vec::new()),
         burn_left: 0,
+        lit_duration: 0,
+        cook_total: 0,
         progress: 0,
         dirty: false,
         xp: 0.0,

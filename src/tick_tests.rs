@@ -2197,6 +2197,8 @@ fn furnace(input_count: u8) -> Furnace {
         fuel: (name_to_item("coal").unwrap(), 64, Vec::new()),
         output: (0, 0, Vec::new()),
         burn_left: 0,
+        lit_duration: 0,
+        cook_total: 0,
         progress: 0,
         dirty: false,
         xp: 0.0,

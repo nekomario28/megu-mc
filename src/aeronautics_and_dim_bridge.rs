@@ -2202,6 +2202,9 @@ fn adb_restore_block_entity(dim: DimId, pos: [i32; 3], payload: &[u8]) -> bool {
                 progress,
                 xp,
             } => {
+                // Vanilla `b(ub,jo$a)` re-derives litDuration from the fuel
+                // stack on load instead of persisting it.
+                let lit_duration = fuel_ticks(fuel.0);
                 furnaces()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -2212,6 +2215,8 @@ fn adb_restore_block_entity(dim: DimId, pos: [i32; 3], payload: &[u8]) -> bool {
                             fuel,
                             output,
                             burn_left,
+                            lit_duration,
+                            cook_total: 0,
                             progress,
                             dirty: false,
                             xp,

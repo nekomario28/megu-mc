@@ -5678,6 +5678,8 @@ mod anvil_chunk_reload_testsupport {
                         fuel: slots.get(&1).cloned().unwrap_or_default(),
                         output: slots.get(&2).cloned().unwrap_or_default(),
                         burn_left: anvil_num(entity, "BurnTime", 0) as i32,
+                        lit_duration: fuel_ticks(slots.get(&1).map_or(0, |s| s.0)),
+                        cook_total: 0,
                         progress: anvil_num(entity, "CookTime", 0) as i32,
                         dirty: false,
                         xp: 0.0,

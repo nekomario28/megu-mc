@@ -1905,6 +1905,8 @@ fn clone_furnace_for_footer(fr: &Furnace) -> Furnace {
         fuel: fr.fuel.clone(),
         output: fr.output.clone(),
         burn_left: fr.burn_left,
+        lit_duration: fr.lit_duration,
+        cook_total: fr.cook_total,
         progress: fr.progress,
         dirty: false,
         xp: 0.0,
@@ -1959,11 +1961,16 @@ fn read_furnace_state(
         legacy_ms_ages,
     ) as i32;
     *p += 4;
+    // Vanilla `b(ub,jo$a)` re-derives litDuration from the fuel
+    // stack on load instead of persisting it.
+    let lit_duration = fuel_ticks(fuel.0);
     Some(Furnace {
         input,
         fuel,
         output,
         burn_left,
+        lit_duration,
+        cook_total: 0,
         progress,
         dirty: false,
         xp: 0.0,
