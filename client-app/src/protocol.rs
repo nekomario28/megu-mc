@@ -6471,6 +6471,23 @@ impl ProtocolClient {
         self.send_named(PacketPhase::Play, "move_player_pos_rot", &p)
     }
 
+    /// `move_player_rot` — rotation only, the packet vanilla's
+    /// `LocalPlayer.tick` sends while `isPassenger()`: a seated player's
+    /// position belongs to `Entity.positionRider`, so the client reports just
+    /// its look and on-ground flag.
+    pub fn send_player_rotation(
+        &mut self,
+        yaw: f32,
+        pitch: f32,
+        on_ground: bool,
+    ) -> Result<(), String> {
+        let mut p = Vec::with_capacity(9);
+        p.extend_from_slice(&yaw.to_be_bytes());
+        p.extend_from_slice(&pitch.to_be_bytes());
+        p.push(u8::from(on_ground));
+        self.send_named(PacketPhase::Play, "move_player_rot", &p)
+    }
+
     /// `chat`/`chat_command`: vanilla splits slash-commands onto the
     /// unsigned `chat_command` packet (no leading `/`); plain text rides
     /// `chat` (`ClientboundPlayerChatPacket`'s serverbound pair).

@@ -899,6 +899,13 @@ pub(crate) enum WorkerCommand {
         yaw: f32,
         pitch: f32,
     },
+    /// The local player's seat ownership changed. While seated the network
+    /// half must send `move_player_rot` (look only) instead of claiming a
+    /// position the mount owns — vanilla `LocalPlayer.tick` splits on
+    /// `isPassenger()` exactly here.
+    RideSeat {
+        seated: bool,
+    },
     PaddleBoat {
         left: bool,
         right: bool,
@@ -2849,6 +2856,22 @@ pub struct LiveSession {
     ambient_bgm_cooldown: f32,
     ambient_bgm_clock: f32,
     riding_vehicle: Option<i32>,
+    /// Passenger attachment offset relative to the mount's feet
+    /// (`Entity.positionRider`'s `getPassengerRidingPosition` minus the
+    /// passenger's own `getVehicleAttachmentPoint`). The server owns the
+    /// per-seat table, so the client only learns the offset from the server's
+    /// own seat position packets while riding; zero means "not named yet" and
+    /// the seat anchor is the mount's own transform.
+    ride_seat_offset: [f64; 3],
+    /// Server corrections that arrived while the local player was riding:
+    /// `0x3f` player-position packets (setbacks and re-seats). Vanilla has no
+    /// counter, but a riding setback is exactly the "corrections fight
+    /// prediction" symptom this lane is about, so it is counted and logged
+    /// instead of being swallowed.
+    pub ride_setbacks: u32,
+    /// `0x31` `move_vehicle` snap-backs: the server refused the mount move and
+    /// re-stated the mount's authoritative transform (`handleMoveVehicle`).
+    pub mount_corrections: u32,
     sleeping: bool,
     /// Entity the crosshair ray currently rests on (see `refresh_target`).
     pub looking_at_entity: Option<i32>,
@@ -4214,6 +4237,9 @@ impl LiveSession {
             ambient_bgm_cooldown: 0.0,
             ambient_bgm_clock: 600.0,
             riding_vehicle: None,
+            ride_seat_offset: [0.0; 3],
+            ride_setbacks: 0,
+            mount_corrections: 0,
             sleeping: false,
             looking_at_entity: None,
             open_screen: None,
@@ -6272,6 +6298,10 @@ impl LiveSession {
         if !matches!(self.status, SessionStatus::Playing)
             || self.pose.is_none()
             || self.death.is_dead()
+            // `LocalPlayer.tick` sends a position packet only in the `else` of
+            // `isPassenger()`: a seated player's position belongs to the mount
+            // (`Entity.positionRider`), so the client must never claim one.
+            || self.riding_vehicle.is_some()
         {
             return;
         }
@@ -6372,6 +6402,14 @@ impl LiveSession {
         self.physics_state.is_creative_flying = creative_flying;
         self.physics_state.flying_speed = self.player_abilities.flying_speed;
         self.sneaking = sneak;
+        // `Player.tick` branches on `isPassenger`: a seated player's input
+        // steers the vehicle and `Entity.rideTick`/`Entity.positionRider` move
+        // the passenger, so the walk kernel never runs for it. The seat below
+        // is then the tick's only pose writer.
+        if self.riding_vehicle.is_some() {
+            self.step_ridden_passenger(yaw, pitch, sneak);
+            return self.interpolated_physics_output(yaw, pitch);
+        }
         while self.physics_accumulator >= STEP {
             self.physics_accumulator -= STEP;
             self.snapshot_physics_pose();
@@ -6453,9 +6491,24 @@ impl LiveSession {
                 self.queue_movement(movement);
             }
         }
+        self.interpolated_physics_output(yaw, pitch)
+    }
+
+    /// The frame's interpolated pose — vanilla's partial tick between the
+    /// previous 20 Hz tick and this one (alpha from the physics accumulator).
+    /// Every pose owner ends here, so whichever writer owned the tick is
+    /// interpolated exactly once; nothing else may re-interpolate its result.
+    fn interpolated_physics_output(
+        &mut self,
+        yaw: f32,
+        pitch: f32,
+    ) -> Option<LocalPhysicsOutput> {
+        const STEP: f32 = 0.05;
         let mut pose = self.pose?;
         pose.yaw = yaw;
         pose.pitch = pitch;
+        // The authoritative pose keeps this frame's look; only the returned
+        // copy is interpolated, so the next tick snapshots the real position.
         self.pose = Some(pose);
         let alpha = (self.physics_accumulator / STEP).clamp(0.0, 1.0);
         let previous = self.prev_pose.unwrap_or(pose);
@@ -6477,6 +6530,67 @@ impl LiveSession {
             on_ground: self.physics_state.on_ground,
             submerged: self.physics_state.in_water || self.physics_state.in_lava,
         })
+    }
+
+    /// `Entity.rideTick` + `Entity.positionRider` for the local player: the
+    /// mount is the only writer of a passenger's absolute position, so this is
+    /// the whole per-tick movement a seated player gets.
+    ///
+    /// `rideTick` zeroes the passenger's delta movement before the tick, which
+    /// is why a carried player accumulates neither velocity nor fall distance
+    /// no matter how long the mount falls; `positionRider` then places the
+    /// passenger at the mount's own riding position minus the passenger's
+    /// vehicle attachment point. The attachment offset is the server's
+    /// (`VehicleKind::seat_offset`); the client only holds one when a
+    /// player-position packet named it, and otherwise anchors on the mount's
+    /// own transform rather than inventing a table.
+    fn step_ridden_passenger(&mut self, yaw: f32, pitch: f32, sneak: bool) {
+        const STEP: f32 = 0.05;
+        self.physics_state.vel = [0.0; 3];
+        self.physics_state.fall_distance = 0.0;
+        self.fall_velocity_y = 0.0;
+        let mut stepped = false;
+        while self.physics_accumulator >= STEP {
+            self.physics_accumulator -= STEP;
+            let Some(mount) = self.riding_vehicle_position() else {
+                // Untracked mount: no seat fact to write this tick. The pose
+                // keeps its last value instead of falling back to a walk.
+                continue;
+            };
+            let previous = self.pose;
+            self.snapshot_physics_pose();
+            let seat = [
+                mount[0] + self.ride_seat_offset[0],
+                mount[1] + self.ride_seat_offset[1],
+                mount[2] + self.ride_seat_offset[2],
+            ];
+            // `Entity.calculateEntityAnimation` advances the carried player's
+            // walk animation from its own position delta, which a passenger's
+            // delta is — the mount's.
+            if let Some(previous) = previous {
+                let dx = seat[0] - previous.feet[0];
+                let dz = seat[2] - previous.feet[2];
+                self.last_motion_delta = [dx, dz];
+                self.walk_dist += (dx * dx + dz * dz).sqrt() as f32;
+                self.walk_bob_phase = self.walk_dist * 7.0;
+            }
+            self.pose = Some(PlayerPose {
+                feet: seat,
+                yaw,
+                pitch,
+            });
+            self.physics_state.pos = seat;
+            // `Player.getDesiredPose`: riding never changes the player's own
+            // pose, so the eye stays standing height unless shift is held.
+            self.eye_height = if sneak { 1.27 } else { 1.62 };
+            stepped = true;
+        }
+        if stepped {
+            // The seat is a pose write like any other: the audio listener and
+            // the speculative prefetcher follow the camera, not the walk.
+            self.update_audio_listener();
+            self.refresh_prefetcher();
+        }
     }
 
     fn snapshot_physics_pose(&mut self) {
@@ -7326,6 +7440,43 @@ impl LiveSession {
                 .copied()
                 .or_else(|| self.world.entities.get(&id).map(|entity| entity.pos))
         })
+    }
+
+    /// Seat the local player on `vehicle` (`None` releases it). The passenger
+    /// attachment offset belongs to the seat, so a new — or absent — seat
+    /// starts unnamed and the seat anchor is the mount's own transform. The
+    /// network half is told on the transition so it swaps between the position
+    /// and rotation movement packets exactly like `LocalPlayer.tick`.
+    fn bind_ride(&mut self, vehicle: Option<i32>) {
+        if self.riding_vehicle != vehicle {
+            let _ = self.outgoing.try_send(WorkerCommand::RideSeat {
+                seated: vehicle.is_some(),
+            });
+        }
+        self.riding_vehicle = vehicle;
+        self.ride_seat_offset = [0.0; 3];
+    }
+
+    /// Treat a `0x3f` player-position packet as the seat the mount owns when
+    /// it is compatible with the mount's own body: the packet then names the
+    /// passenger attachment (`Entity.positionRider`), and the seat stays the
+    /// only pose writer. The tolerance is the mount's own rig height plus one
+    /// block, so it is the entity's size rather than a new constant.
+    fn ride_setback_offset(&self, feet: [f64; 3]) -> Option<[f64; 3]> {
+        let vehicle = self.riding_vehicle?;
+        let mount = self.riding_vehicle_position()?;
+        let offset = [
+            feet[0] - mount[0],
+            feet[1] - mount[1],
+            feet[2] - mount[2],
+        ];
+        let reach = self
+            .entity_rig(vehicle)
+            .map_or(4.0, |spec| f64::from(spec.height) + 1.0);
+        offset
+            .iter()
+            .all(|axis| axis.is_finite() && axis.abs() <= reach)
+            .then_some(offset)
     }
 
     pub fn is_sleeping(&self) -> bool {
@@ -10616,6 +10767,31 @@ impl LiveSession {
             PlayEvent::Teleport(teleport) => {
                 let previous = self.pose;
                 let pose = PlayerPose::from_teleport(&teleport, self.pose);
+                if let Some(offset) = self.ride_setback_offset(pose.feet) {
+                    // While riding, this packet is the server restating the
+                    // seat (`Entity.positionRider`) the mount owns. Adopt it
+                    // as the passenger attachment instead of writing a second
+                    // pose, so the two owners agree instead of alternating.
+                    self.ride_setbacks = self.ride_setbacks.wrapping_add(1);
+                    self.ride_seat_offset = offset;
+                    eprintln!(
+                        "megu-client movement: seat correction while riding \
+                         (setback {}, offset [{:.3}, {:.3}, {:.3}])",
+                        self.ride_setbacks, offset[0], offset[1], offset[2]
+                    );
+                    return;
+                }
+                if self.riding_vehicle.is_some() {
+                    // A packet the mount cannot explain is not a seat: vanilla
+                    // `handleMovePlayer` applies it and lets `positionRider`
+                    // win on the next tick, which is what the seat does here.
+                    self.ride_setbacks = self.ride_setbacks.wrapping_add(1);
+                    eprintln!(
+                        "megu-client movement: position packet while riding is \
+                         not seat-shaped (setback {}), applying it for this tick",
+                        self.ride_setbacks
+                    );
+                }
                 if let Some(previous) = previous {
                     self.last_motion_delta = [
                         pose.feet[0] - previous.feet[0],
@@ -10860,7 +11036,7 @@ impl LiveSession {
             } => {
                 let local = self.player_entity_id;
                 if passengers.iter().any(|id| Some(*id) == local) {
-                    self.riding_vehicle = Some(vehicle);
+                    self.bind_ride(Some(vehicle));
                     let hp = self
                         .entity_metadata
                         .get(&vehicle)
@@ -10870,7 +11046,7 @@ impl LiveSession {
                     self.hud.mount_jump_charge = Some(0.0);
                     self.hud_revision = self.hud_revision.wrapping_add(1);
                 } else if self.riding_vehicle == Some(vehicle) {
-                    self.riding_vehicle = None;
+                    self.bind_ride(None);
                     self.hud.mount_health = None;
                     self.hud.mount_jump_charge = None;
                     self.hud_revision = self.hud_revision.wrapping_add(1);
@@ -10894,18 +11070,26 @@ impl LiveSession {
                 let Some(vehicle) = self.riding_vehicle else {
                     return;
                 };
+                // `0x31` is the server refusing the mount's move and
+                // re-stating the mount's authoritative transform. It moves the
+                // mount, never the passenger directly: the seat owns the pose,
+                // and a second writer is what made riding jitter.
                 self.entity_positions.insert(vehicle, [x, y, z]);
-                if let Some(entity) = self.world.entities.get_mut(&vehicle) {
-                    entity.pos = [x, y, z];
-                }
-                if let Some(mut pose) = self.pose {
-                    pose.feet = [x, y, z];
-                    pose.yaw = yaw;
-                    pose.pitch = pitch;
-                    self.pose = Some(pose);
-                    self.physics_state.pos = [x, y, z];
-                    self.reset_physics_interpolation();
-                }
+                let _ = self.world.apply_play_event(&PlayEvent::TeleportEntity {
+                    eid: vehicle,
+                    x,
+                    y,
+                    z,
+                    yaw,
+                    pitch,
+                    on_ground: true,
+                });
+                self.mount_corrections = self.mount_corrections.wrapping_add(1);
+                eprintln!(
+                    "megu-client movement: mount {vehicle} snapped back to \
+                     [{x:.3}, {y:.3}, {z:.3}] (correction {})",
+                    self.mount_corrections
+                );
             }
             PlayEvent::TakeItemEntity {
                 item_entity,
@@ -12359,7 +12543,7 @@ impl LiveSession {
         self.reset_physics_interpolation();
         self.last_motion_delta = [0.0; 2];
         self.open_screen = None;
-        self.riding_vehicle = None;
+        self.bind_ride(None);
         self.item_cooldowns.clear();
         self.sync_hud_item_cooldowns();
         // Interaction acks are dimension/player scoped: a respawn retires
@@ -12428,7 +12612,7 @@ impl LiveSession {
         // reset already clears.
         self.entity_rigs.clear();
         self.entity_equipment.clear();
-        self.riding_vehicle = None;
+        self.bind_ride(None);
         self.item_cooldowns.clear();
         self.sync_hud_item_cooldowns();
         // Vanilla builds a fresh `ParticleEngine` per level, so no particle
@@ -12854,6 +13038,9 @@ fn run_connection(
         return Ok(());
     }
     let mut last_input: Option<(PlayerMovement, bool)> = None;
+    // `LocalPlayer.isPassenger()` drives which movement packet the tick sends:
+    // a seated player reports look only, because the seat owns its position.
+    let mut seated = false;
     let mut last_send = Instant::now();
     // Last spawn dimension seen on the wire, used only to approximate the
     // `respawn` `data_kept` byte the typed event drops.
@@ -13017,6 +13204,7 @@ fn run_connection(
                     client.send_player_abilities(flags)?;
                 }
                 Ok(WorkerCommand::ReleaseUseItem) => client.send_release_use_item()?,
+                Ok(WorkerCommand::RideSeat { seated: now_seated }) => seated = now_seated,
                 Ok(WorkerCommand::MoveVehicle {
                     x,
                     y,
@@ -13066,14 +13254,22 @@ fn run_connection(
         if last_send.elapsed() >= Duration::from_millis(50) {
             if let Some((input, on_ground)) = last_input {
                 let pose = input.pose;
-                client.send_player_position_rotation(
-                    pose.feet[0],
-                    pose.feet[1],
-                    pose.feet[2],
-                    pose.yaw,
-                    pose.pitch,
-                    on_ground,
-                )?;
+                if seated {
+                    // `LocalPlayer.tick` sends `ServerboundMovePlayerPacket.Rot`
+                    // as a passenger: the mount owns the position
+                    // (`Entity.positionRider`), so claiming one here would be a
+                    // second writer the server has to correct.
+                    client.send_player_rotation(pose.yaw, pose.pitch, on_ground)?;
+                } else {
+                    client.send_player_position_rotation(
+                        pose.feet[0],
+                        pose.feet[1],
+                        pose.feet[2],
+                        pose.yaw,
+                        pose.pitch,
+                        on_ground,
+                    )?;
+                }
                 // The 767 float is Vanilla's left-positive impulse. Newer
                 // protocols encode left/right flags from right-positive input.
                 let sideways = if client.protocol_version.number() == 767 {
@@ -21571,6 +21767,277 @@ mod survival_wiring_tests {
             queued + live.dropped_container_clicks,
             attempts,
             "every attempt is either queued or counted as dropped"
+        );
+    }
+}
+
+/// The local player's camera pose has exactly one writer per 20 Hz tick.
+///
+/// Vanilla splits the two cases in `Player.tick` and `Entity.rideTick`: a
+/// passenger's delta movement is zeroed at the top of the tick and
+/// `Entity.positionRider` overwrites its absolute position from the vehicle's
+/// seat attachment, while only a non-passenger runs the walk kernel and sends
+/// its own position (`sendPosition`). Megu did both at once — the walk
+/// prediction wrote `pose` and queued a position packet for a player the
+/// server had already re-seated onto the mount — so the camera alternated
+/// between two writers. These tests pin the owner, the passenger physics
+/// state, the single partial-tick interpolation that turns the owner into
+/// frames, and the correction counter that makes a riding setback visible.
+#[cfg(test)]
+mod ride_pose_owner_tests {
+    use super::*;
+
+    /// One vanilla game tick — the cadence the physics accumulator steps at.
+    const TICK: f32 = 0.05;
+
+    /// Protocol-767 registry id for `name`, resolved from the shipped table so
+    /// the fixture tracks the real registry instead of a literal.
+    fn entity_type_id(name: &str) -> i32 {
+        let table = megu_proto::ProtocolTable::v767_builtin();
+        let id = (0..512u32)
+            .find(|id| table.registry_name("minecraft:entity_type", *id) == Some(name))
+            .unwrap_or_else(|| panic!("{name} has a protocol-767 registry id"));
+        i32::try_from(id).expect("entity type ids fit i32")
+    }
+
+    /// A playing session with a bounded outgoing queue the tests can drain.
+    fn playing_with_queue() -> (LiveSession, std::sync::mpsc::Receiver<WorkerCommand>) {
+        let (_tx, incoming) = mpsc::sync_channel(8);
+        let (outgoing, rx) = mpsc::sync_channel(64);
+        let mut live = LiveSession::with_channels(incoming, outgoing);
+        live.status = SessionStatus::Playing;
+        live.player_entity_id = Some(11);
+        live.pose = Some(PlayerPose {
+            feet: [0.5, 64.0, 0.5],
+            yaw: 0.0,
+            pitch: 0.0,
+        });
+        (live, rx)
+    }
+
+    /// Spawn the mount the fixture rides and seat the local player on it.
+    fn seed_ridden_mount(live: &mut LiveSession, at: [f64; 3]) {
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::AddEntity {
+            eid: 21,
+            uuid: [7; 16],
+            entity_type: entity_type_id("minecraft:horse"),
+            x: at[0],
+            y: at[1],
+            z: at[2],
+            pitch: 0.0,
+            yaw: 0.0,
+            head_yaw: 0.0,
+            data: 0,
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+        }))
+        .expect("mount spawn");
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::SetPassengers {
+            vehicle: 21,
+            passengers: vec![11],
+        }))
+        .expect("seat assignment");
+        assert_eq!(live.riding_vehicle_id(), Some(21));
+    }
+
+    /// `ClientboundTeleportEntity` for the mount — the authoritative vehicle
+    /// transform the seat is derived from.
+    fn move_mount(live: &mut LiveSession, to: [f64; 3]) {
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::TeleportEntity {
+            eid: 21,
+            x: to[0],
+            y: to[1],
+            z: to[2],
+            yaw: 0.0,
+            pitch: 0.0,
+            on_ground: true,
+        }))
+        .expect("mount teleport");
+    }
+
+    /// One frame of seated movement, returning the frame pose the window draws.
+    fn seated_frame(live: &mut LiveSession, dt: f32, forward: f32, strafe: f32) -> RenderFramePose {
+        let output = live
+            .step_local_player_physics(dt, forward, strafe, false, false, true, 0.0, 0.0)
+            .expect("a playing session steps physics");
+        RenderFramePose::new(
+            output.pose.feet,
+            output.eye_height,
+            output.pose.yaw,
+            output.pose.pitch,
+        )
+    }
+
+    /// The defect this replaces: a seated player ran the free-walk kernel, so
+    /// held keys walked the camera off the mount *and* queued a position
+    /// packet the server's seat re-assignment had already overwritten. Vanilla
+    /// zeroes the passenger's delta movement in `Entity.rideTick` instead, and
+    /// leaves the absolute position to `Entity.positionRider`.
+    #[test]
+    fn a_seated_player_is_moved_by_the_mount_and_never_by_the_walk_prediction() {
+        let (mut live, rx) = playing_with_queue();
+        seed_ridden_mount(&mut live, [4.5, 64.0, 0.5]);
+        // The seat transition is published to the network half exactly once:
+        // from here the worker sends `move_player_rot`, never a position.
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Ok(WorkerCommand::RideSeat { seated: true })
+            ),
+            "taking a seat must retarget the movement packet"
+        );
+
+        for frame in 0..40 {
+            seated_frame(&mut live, TICK, 1.0, 1.0);
+            assert!(
+                !matches!(rx.try_recv(), Ok(WorkerCommand::Movement { .. })),
+                "frame {frame}: a seated player must not claim its own position \
+                 (`LocalPlayer.tick` sends a rotation packet, not a position one)"
+            );
+        }
+
+        assert_eq!(
+            live.pose.expect("pose").feet,
+            [4.5, 64.0, 0.5],
+            "held movement input must not walk the camera off the seat"
+        );
+        assert_eq!(
+            live.physics_state.vel,
+            [0.0; 3],
+            "`Entity.rideTick` zeroes a passenger's delta movement every tick"
+        );
+        assert_eq!(
+            live.physics_state.fall_distance, 0.0,
+            "a carried passenger accrues no fall distance"
+        );
+        assert_eq!(
+            live.pose.expect("pose").feet,
+            live.riding_vehicle_position().expect("tracked mount"),
+            "the mount is the seat anchor the client can prove"
+        );
+
+        // The mount moving is the only thing that moves the passenger.
+        move_mount(&mut live, [6.5, 64.0, 2.5]);
+        seated_frame(&mut live, TICK, 1.0, 1.0);
+        assert_eq!(
+            live.pose.expect("pose").feet,
+            [6.5, 64.0, 2.5],
+            "the passenger follows the mount on the tick the mount moved"
+        );
+        assert!(
+            !matches!(rx.try_recv(), Ok(WorkerCommand::Movement { .. })),
+            "following the mount must not queue a position packet either"
+        );
+    }
+
+    /// A player-position packet is the server's own idea of where the seat is,
+    /// so it is the one transported fact that can name the attachment offset.
+    /// Vanilla applies it and lets `positionRider` win; the seat stays the sole
+    /// writer here and adopts the offset, so the two never alternate.
+    #[test]
+    fn a_player_position_packet_while_riding_is_counted_and_becomes_the_seat_offset() {
+        let (mut live, _rx) = playing_with_queue();
+        seed_ridden_mount(&mut live, [4.5, 64.0, 0.5]);
+        seated_frame(&mut live, TICK, 0.0, 0.0);
+        assert_eq!(live.pose.expect("pose").feet, [4.5, 64.0, 0.5]);
+        assert_eq!(live.ride_setbacks, 0, "nothing has been corrected yet");
+
+        // The server re-seats the passenger above the mount's feet (the vanilla
+        // horse attachment) and reports that pose as a position packet.
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::Teleport(TeleportSync {
+            x: 4.5,
+            y: 65.15,
+            z: 0.5,
+            yaw: 0.0,
+            pitch: 0.0,
+            flags: 0,
+            teleport_id: 7,
+        })))
+        .expect("player position packet");
+        assert_eq!(live.ride_setbacks, 1, "a correction while riding is counted");
+        assert_eq!(
+            live.pose.expect("pose").feet,
+            [4.5, 64.0, 0.5],
+            "the packet corrects the seat; it must not become a second pose writer"
+        );
+
+        // The seat is still the only writer: the mount moves and the passenger
+        // lands on the server's own seat, not on the mount's origin.
+        move_mount(&mut live, [5.5, 64.0, 0.5]);
+        seated_frame(&mut live, TICK, 0.0, 0.0);
+        let feet = live.pose.expect("pose").feet;
+        assert!(
+            (feet[0] - 5.5).abs() < 1e-9 && (feet[2] - 0.5).abs() < 1e-9,
+            "the seat must follow the mount horizontally, got {feet:?}"
+        );
+        assert!(
+            (feet[1] - 65.15).abs() < 1e-9,
+            "the learned 1.15 seat attachment must carry over, got {feet:?}"
+        );
+    }
+
+    /// The camera is derived from the mount's *tick* transform — the same 20 Hz
+    /// value the rendered mount interpolates from — and then interpolated once
+    /// by the partial tick. Both interpolators consume one tick each, so the
+    /// frame pose must advance by exactly the mount's per-tick delta: a
+    /// double-applied alpha shows up as 2x the per-tick motion, and a second
+    /// writer as a reversal.
+    #[test]
+    fn the_ride_camera_interpolates_the_seat_once_per_tick() {
+        let (mut live, _rx) = playing_with_queue();
+        seed_ridden_mount(&mut live, [4.5, 64.0, 0.5]);
+        // 60 Hz frames are exactly three per 20 Hz tick, so in steady state
+        // each frame carries a third of one tick's mount motion.
+        let per_tick = 0.5;
+        let frame = 1.0 / 60.0;
+        let mut mount_z = 0.5;
+        let mut previous = seated_frame(&mut live, frame, 0.0, 0.0).feet[2];
+        let mut steps = Vec::new();
+        // The first ticks after the seat binds still render the pre-seat pose,
+        // which is fixture transient, not ride motion: warm two tick groups.
+        for _ in 0..2 {
+            mount_z += per_tick;
+            move_mount(&mut live, [4.5, 64.0, mount_z]);
+            for _ in 0..3 {
+                previous = seated_frame(&mut live, frame, 0.0, 0.0).feet[2];
+            }
+        }
+        let mut ticks = 0;
+        for _ in 0..60 {
+            mount_z += per_tick;
+            move_mount(&mut live, [4.5, 64.0, mount_z]);
+            ticks += 1;
+            for _ in 0..3 {
+                let z = seated_frame(&mut live, frame, 0.0, 0.0).feet[2];
+                steps.push(z - previous);
+                previous = z;
+            }
+        }
+        let min = steps.iter().copied().fold(f64::INFINITY, f64::min);
+        let max = steps.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            min >= -1e-9,
+            "the ride camera must never move backwards, saw {min}"
+        );
+        assert!(
+            max / min.max(1e-9) < 1.10,
+            "one interpolator per tick: the frame step must stay uniform \
+             (min {min}, max {max})"
+        );
+        for &step in &steps {
+            assert!(
+                (step - per_tick / 3.0).abs() < 1e-5,
+                "each frame must carry a third of one tick's mount motion, \
+                 got {step} for {per_tick}/3"
+            );
+        }
+        let total: f64 = steps.iter().sum();
+        let expected = per_tick * f64::from(ticks);
+        assert!(
+            (total - expected).abs() < 1e-6,
+            "the ride camera must advance by the mount's own motion \
+             ({total} vs {expected}) — twice that is a double-applied tick"
         );
     }
 }

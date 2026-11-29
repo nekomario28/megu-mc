@@ -1433,6 +1433,9 @@ fn protocol_table_driven_ids_match_builtins() {
         "player_input",
         "move_player_pos",
         "move_player_pos_rot",
+        // The passenger's movement packet: `LocalPlayer.tick` sends look only
+        // while `isPassenger()`, because the mount owns the position.
+        "move_player_rot",
     ] {
         assert!(
             t767.packet_id(play, PacketDir::Serverbound, name).is_some(),
