@@ -10510,6 +10510,8 @@ impl GpuRenderer {
         self.entity_flame
             .as_ref()
             .map_or(0, |ring| ring.index_count as usize / 6)
+    }
+
     /// Stage the additive, lightmap-free entity overlay lane: worn-armor foil
     /// (`RenderType.armorEntityGlint`) and the emissive layers the appearance
     /// facts flagged (`RenderType.eyes`). Both are painted after the lit
