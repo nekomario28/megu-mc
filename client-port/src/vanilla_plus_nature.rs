@@ -2957,6 +2957,1151 @@ where
 }
 
 // ---------------------------------------------------------------------------
+// Ambient VFX Director — chunk-tagged, gameplay-unobtrusive ambience
+// ---------------------------------------------------------------------------
+//
+// The director sits on top of the opt-in [`NatureAmbienceState`] trickle and
+// adds five chunk-tagged emitters a caller drives from block/light data it
+// already owns: texture-sampled falling leaves under any foliage-tagged
+// block (the colour is `atlas_rgb * biome_tint * season_tint`, so Quark
+// blossom, BoP, Twilight Forest and resource-pack canopies all work with
+// zero per-species tables), sunbeam dust motes pinned to skylight openings,
+// waterfall mist at real vertical-water impacts, cave drips and low-valley
+// mist. [`AmbientVisibilityPolicy`] then fades every particle out near the
+// camera and inside a narrow centre-crosshair cone so ambient VFX can never
+// obstruct mining, block placement or PvP aim.
+
+/// Outer edge of the near-camera fade band in blocks: ambient particles are
+/// fully faded at [`NEAR_CAMERA_FADE_INNER`] and below and fully visible at
+/// this distance and beyond.
+pub const NEAR_CAMERA_FADE_OUTER: f32 = 2.2;
+/// Inner edge of the near-camera fade band: particles this close (or
+/// closer) to the camera contribute zero alpha.
+pub const NEAR_CAMERA_FADE_INNER: f32 = 0.5;
+/// Cosine threshold of the narrow centre-crosshair exclusion cone.
+pub const CROSSHAIR_CONE_COS: f32 = 0.96;
+/// Distance in blocks within which the crosshair cone applies.
+pub const CROSSHAIR_CONE_DIST: f32 = 5.0;
+/// Cosine at which the crosshair fade reaches zero (dead-centre aim).
+const CROSSHAIR_FADE_FULL_COS: f32 = 0.995;
+
+/// Sky light a cell needs before sunbeam dust motes may form in it.
+pub const SUNBEAM_MIN_SKY_LIGHT: u8 = 12;
+/// A neighbouring air cell must be at or below this sky light for the cell
+/// to count as a skylight *opening* (cave mouth, canopy shaft) rather than
+/// open sky or a sealed cave.
+pub const SUNBEAM_MAX_ADJACENT_SKY_LIGHT: u8 = 6;
+/// Minimum vertical drop in blocks for a cave drip or waterfall mist site.
+pub const CAVE_DRIP_MIN_DROP: f32 = 3.0;
+/// A valley-mist cell must sit at least this far below the highest terrain
+/// in its local ring (blocks).
+pub const VALLEY_MIST_MIN_RELIEF: f32 = 4.0;
+/// Minimum sky light for valley mist to form.
+pub const VALLEY_MIST_MIN_SKY_LIGHT: u8 = 10;
+
+// Per-category live-particle caps per preset. `Off` caps everything at 0 —
+// the vanilla default emits literally nothing.
+const SUBTLE_AMBIENT_CAPS: [usize; 6] = [10, 8, 5, 4, 3, 6];
+const NATURAL_AMBIENT_CAPS: [usize; 6] = [20, 16, 10, 8, 6, 12];
+const CINEMATIC_AMBIENT_CAPS: [usize; 6] = [40, 32, 20, 14, 10, 24];
+
+// Ambient VFX deterministic hash seeds (one per emitter family).
+const SEED_AMBIENT_LEAF: u64 = 0x1f12_3abc_9d4e_5f60;
+const SEED_AMBIENT_MOTE: u64 = 0x2a34_5bcd_0e6f_7081;
+const SEED_AMBIENT_MIST: u64 = 0x3b56_7cde_1f80_8192;
+const SEED_AMBIENT_DRIP: u64 = 0x4c78_9def_2091_92a3;
+const SEED_AMBIENT_VALLEY: u64 = 0x5d9a_bf01_31a2_a3b4;
+const SEED_AMBIENT_SNOW: u64 = 0x6ebc_d102_42b3_b4c5;
+
+/// Snow motes attempted per winter spawn window in [`AmbientVfxDirector::tick`].
+const SNOW_MOTES_PER_SPAWN: usize = 3;
+
+/// Ambient VFX density preset. [`Self::Off`] is the default and the vanilla
+/// look: **zero particles**, every emitter returns `0` and the director
+/// holds nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AmbientVfxPreset {
+    /// Fully vanilla: no ambient particles at all.
+    #[default]
+    Off,
+    /// Barely-there hints for sensitive players.
+    Subtle,
+    /// Balanced ambience: visible but never busy.
+    Natural,
+    /// Richest ambience within the hard per-category caps.
+    Cinematic,
+}
+
+/// The six ambient particle families, each with its own hard live cap so a
+/// burst in one family can never starve or flood another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AmbientVfxCategory {
+    /// Texture-sampled leaves falling from any foliage-tagged canopy.
+    FallingLeaf,
+    /// Sunbeam dust motes in cave/canopy skylight openings.
+    SunbeamMote,
+    /// Soft mist at falling-water impact cells.
+    WaterfallMist,
+    /// Ceiling drips inside caves.
+    CaveDrip,
+    /// Low valley mist banks.
+    ValleyMist,
+    /// Drifting powder-snow motes in cold seasons.
+    SnowMote,
+}
+
+impl AmbientVfxCategory {
+    /// Index into the per-preset cap tables.
+    const fn index(self) -> usize {
+        match self {
+            Self::FallingLeaf => 0,
+            Self::SunbeamMote => 1,
+            Self::WaterfallMist => 2,
+            Self::CaveDrip => 3,
+            Self::ValleyMist => 4,
+            Self::SnowMote => 5,
+        }
+    }
+}
+
+impl AmbientVfxPreset {
+    /// `true` unless the preset is [`Self::Off`].
+    pub const fn is_active(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    /// Hard cap on simultaneously live particles of `category`. `Off`
+    /// returns `0` for every category.
+    pub const fn category_cap(self, category: AmbientVfxCategory) -> usize {
+        match self {
+            Self::Off => 0,
+            Self::Subtle => SUBTLE_AMBIENT_CAPS[category.index()],
+            Self::Natural => NATURAL_AMBIENT_CAPS[category.index()],
+            Self::Cinematic => CINEMATIC_AMBIENT_CAPS[category.index()],
+        }
+    }
+}
+
+/// Gameplay-first visibility guard applied to every ambient particle.
+/// Multiplies the particle's authored alpha by a smooth near-camera fade
+/// and a narrow centre-crosshair cone so ambient VFX can never obstruct
+/// PvP aim, mining or block placement.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AmbientVisibilityPolicy {
+    /// Density preset; `Off` forces every alpha to `0.0`.
+    pub preset: AmbientVfxPreset,
+}
+
+impl Default for AmbientVisibilityPolicy {
+    fn default() -> Self {
+        Self {
+            preset: AmbientVfxPreset::Off,
+        }
+    }
+}
+
+impl AmbientVisibilityPolicy {
+    pub const fn new(preset: AmbientVfxPreset) -> Self {
+        Self { preset }
+    }
+
+    /// `true` when the preset lets ambient particles exist at all.
+    pub const fn is_active(&self) -> bool {
+        self.preset.is_active()
+    }
+
+    /// Applies the visibility guard to one particle. `base_alpha` is
+    /// clamped to `0..=1`; the result is always within `0..=base_alpha`.
+    /// Non-finite or out-of-world inputs fail closed to `0.0` — a glitchy
+    /// camera read can hide ambience but can never reveal a fullscreen
+    /// particle.
+    pub fn apply(
+        &self,
+        particle_pos: [f32; 3],
+        cam_pos: [f32; 3],
+        cam_forward: [f32; 3],
+        base_alpha: f32,
+    ) -> f32 {
+        if !self.preset.is_active() {
+            return 0.0;
+        }
+        near_camera_crosshair_alpha(particle_pos, cam_pos, cam_forward, base_alpha)
+    }
+}
+
+/// Smoothly fades `base_alpha` to `0.0` for particles near the camera and
+/// inside the centre-crosshair cone.
+///
+/// * Within [`NEAR_CAMERA_FADE_INNER`]..[`NEAR_CAMERA_FADE_OUTER`] blocks of
+///   `cam_pos` the alpha ramps smoothly to `0.0`, so walking through a leaf
+///   or mote never fills the screen.
+/// * Within [`CROSSHAIR_CONE_DIST`] blocks, particles inside the narrow cone
+///   around `cam_forward` (`cos_angle > CROSSHAIR_CONE_COS`) fade out, so
+///   ambience never sits on the crosshair during PvP, mining or building.
+///
+/// Pure and deterministic; no RNG, no clock.
+pub fn near_camera_crosshair_alpha(
+    particle_pos: [f32; 3],
+    cam_pos: [f32; 3],
+    cam_forward: [f32; 3],
+    base_alpha: f32,
+) -> f32 {
+    let base = clamped(base_alpha, 0.0, 1.0);
+    if base <= 0.0 {
+        return 0.0;
+    }
+    let valid = |p: [f32; 3]| p.iter().all(|c| c.is_finite() && c.abs() <= MAX_COORD);
+    if !valid(particle_pos) || !valid(cam_pos) {
+        return 0.0;
+    }
+    let to_particle = [
+        particle_pos[0] - cam_pos[0],
+        particle_pos[1] - cam_pos[1],
+        particle_pos[2] - cam_pos[2],
+    ];
+    let dist_sq = to_particle[0] * to_particle[0]
+        + to_particle[1] * to_particle[1]
+        + to_particle[2] * to_particle[2];
+    if !dist_sq.is_finite() {
+        return 0.0;
+    }
+    let dist = dist_sq.sqrt();
+
+    // Near-camera fade: 0 inside the inner band, 1 at the outer band.
+    let mut alpha = base * smoothstep(NEAR_CAMERA_FADE_INNER, NEAR_CAMERA_FADE_OUTER, dist);
+
+    // Centre-crosshair cone: only evaluated inside CROSSHAIR_CONE_DIST.
+    if alpha > 0.0 && dist > 1.0e-6 && dist < CROSSHAIR_CONE_DIST {
+        let fwd_len_sq =
+            cam_forward[0] * cam_forward[0] + cam_forward[1] * cam_forward[1] + cam_forward[2] * cam_forward[2];
+        if fwd_len_sq.is_finite() && fwd_len_sq > 1.0e-12 {
+            let inv = fwd_len_sq.sqrt().recip();
+            let fwd = [
+                cam_forward[0] * inv,
+                cam_forward[1] * inv,
+                cam_forward[2] * inv,
+            ];
+            let cos_angle = (to_particle[0] * fwd[0]
+                + to_particle[1] * fwd[1]
+                + to_particle[2] * fwd[2])
+                / dist;
+            if cos_angle.is_finite() {
+                // 1 outside the cone (cos <= 0.96), smoothly to 0 dead-centre.
+                alpha *= 1.0 - smoothstep(CROSSHAIR_CONE_COS, CROSSHAIR_FADE_FULL_COS, cos_angle);
+            }
+        }
+    }
+    alpha.clamp(0.0, base)
+}
+
+/// Seasonal signal driving the ambient director: a compact, already-decoded
+/// season state a caller can build from a calendar, a synced season mod, or
+/// hand-authored test data. Everything derives through
+/// [`SeasonAmbienceInput`] so the modulation matches the rest of the pack.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AmbientSeasonSignal {
+    /// Progress through the year in `0.0..=1.0`: `[0,.25)` spring,
+    /// `[.25,.5)` summer, `[.5,.75)` autumn, `[.75,1)` winter.
+    pub season_phase: f32,
+    /// Temperature offset in degrees applied on top of the season's base
+    /// climate; `<= -4.0` forces a snow override (cold snap).
+    pub temp_offset: f32,
+    /// Seasonal foliage tint multiplier in `0.0..=2.0` per channel
+    /// (`1.0` = neutral), multiplied into every sampled leaf colour.
+    pub foliage_tint_mul: [f32; 3],
+    /// Optional server/pack-driven precipitation override.
+    pub precip_override: Option<WeatherKind>,
+}
+
+impl Default for AmbientSeasonSignal {
+    /// Mid-summer neutral: no tint shift, no precipitation override.
+    fn default() -> Self {
+        Self {
+            season_phase: 0.375,
+            temp_offset: 0.0,
+            foliage_tint_mul: [1.0; 3],
+            precip_override: None,
+        }
+    }
+}
+
+impl AmbientSeasonSignal {
+    /// A copy with every field forced into its documented range.
+    pub fn sanitized(&self) -> Self {
+        let tint = |t: [f32; 3]| {
+            [
+                finite_or(t[0], 1.0).clamp(0.0, 2.0),
+                finite_or(t[1], 1.0).clamp(0.0, 2.0),
+                finite_or(t[2], 1.0).clamp(0.0, 2.0),
+            ]
+        };
+        Self {
+            season_phase: clamped(self.season_phase, 0.0, 1.0),
+            temp_offset: finite_or(self.temp_offset, 0.0).clamp(-15.0, 15.0),
+            foliage_tint_mul: tint(self.foliage_tint_mul),
+            precip_override: self.precip_override,
+        }
+    }
+
+    /// Broad season for the current [`Self::season_phase`].
+    pub fn season_kind(&self) -> ActiveSeasonKind {
+        let phase = self.sanitized().season_phase;
+        if phase < 0.25 {
+            ActiveSeasonKind::Spring
+        } else if phase < 0.5 {
+            ActiveSeasonKind::Summer
+        } else if phase < 0.75 {
+            ActiveSeasonKind::Autumn
+        } else {
+            ActiveSeasonKind::Winter
+        }
+    }
+
+    /// The equivalent [`SeasonAmbienceInput`] so every derived modulation
+    /// (`autumn_ramp`, `snow_amount`, `firefly_scale`, ...) is shared with
+    /// the rest of the pack instead of re-implemented here.
+    pub fn to_season_input(&self) -> SeasonAmbienceInput {
+        let s = self.sanitized();
+        let scaled = s.season_phase * 12.0;
+        let idx = (scaled.floor() as u8).min(11);
+        let progress = scaled - f32::from(idx);
+        SeasonAmbienceInput {
+            season: s.season_kind(),
+            sub_season_index: idx,
+            sub_season_progress: progress.clamp(0.0, 1.0),
+            is_tropical: false,
+            is_seasonless: false,
+            foliage_tint: [1.0; 3],
+            grass_tint: [1.0; 3],
+            snow_override: s.temp_offset <= -4.0,
+        }
+        .sanitized()
+    }
+
+    /// Sanitized foliage tint multiplier (`[1,1,1]` = neutral).
+    pub fn foliage_tint(&self) -> [f32; 3] {
+        self.sanitized().foliage_tint_mul
+    }
+
+    /// Autumn colour ramp in `0.0..=1.0`, delegated to the shared season
+    /// modulation.
+    pub fn autumn_amount(&self) -> f32 {
+        self.to_season_input().autumn_ramp()
+    }
+
+    /// Drifting-snow amount in `0.0..=1.0` (winter season or a cold-snap
+    /// `temp_offset <= -4.0`).
+    pub fn snow_amount(&self) -> f32 {
+        self.to_season_input().snow_amount()
+    }
+
+    /// Firefly activity scale delegated to the shared season modulation.
+    pub fn firefly_scale(&self) -> f32 {
+        self.to_season_input().firefly_scale()
+    }
+
+    /// Falling-leaf spawn-rate scale: `~1.7` in autumn, `~0.85` in summer,
+    /// damped by deciduous dormancy so bare winter canopy sheds little.
+    pub fn leaf_rate_scale(&self) -> f32 {
+        let s = self.sanitized();
+        let season_scale = match s.season_kind() {
+            ActiveSeasonKind::Spring => 1.0,
+            ActiveSeasonKind::Summer => 0.85,
+            ActiveSeasonKind::Autumn => 1.7,
+            ActiveSeasonKind::Winter => 0.4,
+        };
+        (season_scale * s.to_season_input().deciduous_activity()).clamp(0.0, 2.0)
+    }
+
+    /// Sunbeam dust-mote activity scale: `1.6` in spring (pollen season),
+    /// `1.0` summer, tapering through autumn and winter.
+    pub fn dust_mote_scale(&self) -> f32 {
+        match self.sanitized().season_kind() {
+            ActiveSeasonKind::Spring => 1.6,
+            ActiveSeasonKind::Summer => 1.0,
+            ActiveSeasonKind::Autumn => 0.7,
+            ActiveSeasonKind::Winter => 0.4,
+        }
+    }
+
+    /// Effective precipitation: `precip_override` wins over `fallback`.
+    pub fn effective_weather(&self, fallback: WeatherKind) -> WeatherKind {
+        self.sanitized().precip_override.unwrap_or(fallback)
+    }
+}
+
+/// Texture-sampled falling-leaf colour: the resolved leaf texture's atlas
+/// average RGB multiplied by the biome/season tint and the season signal's
+/// foliage multiplier, then shifted warm in proportion to the autumn ramp.
+///
+/// There is deliberately **no per-species lookup**: a Quark lavender
+/// blossom, a BoP maple or a resource-pack canopy keeps its own hue because
+/// the texture RGB is the input. Components are clamped to `0..=1` so the
+/// result is bounded-luminance by construction.
+pub fn sample_leaf_color(
+    texture_rgb: [f32; 3],
+    foliage_tint_rgb: [f32; 3],
+    signal: &AmbientSeasonSignal,
+) -> [f32; 3] {
+    let mul = signal.foliage_tint();
+    let clean = |v: f32, fallback: f32| finite_or(v, fallback).clamp(0.0, 1.0);
+    let tex = [
+        clean(texture_rgb[0], FALLBACK_LEAF_RGB[0]),
+        clean(texture_rgb[1], FALLBACK_LEAF_RGB[1]),
+        clean(texture_rgb[2], FALLBACK_LEAF_RGB[2]),
+    ];
+    let tint = [
+        clean(foliage_tint_rgb[0], 1.0),
+        clean(foliage_tint_rgb[1], 1.0),
+        clean(foliage_tint_rgb[2], 1.0),
+    ];
+    let mut rgb = [
+        (tex[0] * tint[0] * mul[0]).clamp(0.0, 1.0),
+        (tex[1] * tint[1] * mul[1]).clamp(0.0, 1.0),
+        (tex[2] * tint[2] * mul[2]).clamp(0.0, 1.0),
+    ];
+    let autumn = signal.autumn_amount();
+    if autumn > 0.0 {
+        // Warm shift derived from the sampled colour itself (red channel
+        // boosted, blue suppressed) — the leaf's own hue family is kept.
+        let warm = [
+            (rgb[0] * 1.22 + 0.04).min(1.0),
+            rgb[1] * 0.72,
+            rgb[2] * 0.40,
+        ];
+        rgb = lerp3(rgb, warm, (autumn * 0.55).min(1.0));
+        for c in &mut rgb {
+            *c = c.clamp(0.0, 1.0);
+        }
+    }
+    rgb
+}
+
+/// Per-tick falling-leaf spawn probability for one canopy cell, in
+/// `0.0..=0.5` — deliberately period-like (~one leaf every 10–20 ticks per
+/// site) so live counts stay a gentle trickle under the category caps.
+/// Autumn roughly doubles+ the summer cadence; precipitation suppresses
+/// shedding (wet canopy holds its leaves).
+pub fn leaf_fall_probability(signal: &AmbientSeasonSignal, weather: WeatherKind) -> f32 {
+    let s = signal.sanitized();
+    let mut p = 0.06 * s.leaf_rate_scale();
+    if weather.is_precipitating() {
+        p *= 0.45;
+    }
+    p.clamp(0.0, 0.5)
+}
+
+/// A foliage-tagged canopy cell sampled by the caller: the air cell just
+/// below the leaves plus the two colour facts the texture pipeline already
+/// resolved — the leaf texture's atlas-average RGB and the biome tint.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LeafCanopySite {
+    /// Spawn position (air cell below the foliage block).
+    pub pos: [f32; 3],
+    /// Atlas-average RGB of the resolved leaf texture (`0..=1`). This is
+    /// what makes Quark/BoP/resource-pack canopies work with no tables.
+    pub texture_rgb: [f32; 3],
+    /// Biome foliage tint (`0..=1` per channel, `1` = untinted).
+    pub foliage_tint_rgb: [f32; 3],
+    /// Ground height the leaf settles on (blocks).
+    pub ground_y: f32,
+    /// `true` only when the block under the canopy is air — leaves never
+    /// spawn inside solid terrain.
+    pub below_is_air: bool,
+}
+
+/// An air cell sampled for sunbeam dust motes: the cell's own sky light and
+/// the darkest sky light among its horizontal neighbours (the shade side of
+/// a skylight opening).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SunbeamCell {
+    /// Mote spawn position (centre of the sunlit air cell).
+    pub pos: [f32; 3],
+    /// Sky light in this cell `0..=15`.
+    pub sky_light: u8,
+    /// Minimum sky light over the cell's horizontal neighbours `0..=15`.
+    pub adjacent_min_sky_light: u8,
+    /// `true` during the day; motes never form at night.
+    pub is_day: bool,
+}
+
+/// A falling-water impact cell: strictly a column of flowing vertical water
+/// meeting water or a solid floor below.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WaterfallImpact {
+    /// Impact position (base of the falling column).
+    pub pos: [f32; 3],
+    /// `true` when flowing vertical water stands above the impact cell.
+    pub falling_water_above: bool,
+    /// `true` when water or a solid block sits directly below.
+    pub solid_or_water_below: bool,
+}
+
+/// A cave drip site: a solid ceiling block with open air below it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CaveDripSite {
+    /// Drip spawn position (just under the ceiling block).
+    pub pos: [f32; 3],
+    /// `true` when the block above is solid (stalactite, stone, ice...).
+    pub ceiling_solid: bool,
+    /// Open-air drop in blocks before the drip lands.
+    pub drop_blocks: f32,
+}
+
+/// A low-valley mist site: a ground-level air cell sitting in a local
+/// depression under open sky.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ValleyMistSite {
+    /// Mist anchor position (near the valley floor).
+    pub pos: [f32; 3],
+    /// How far this cell sits below the highest terrain in its local ring,
+    /// in blocks (`>= VALLEY_MIST_MIN_RELIEF` required).
+    pub below_local_max: f32,
+    /// Sky light at the site `0..=15`.
+    pub sky_light: u8,
+}
+
+/// One live ambient particle. `kind` carries the per-family shape data;
+/// `pos`/`vel`/`age_sec`/`ttl_sec` are the shared kinematics and
+/// `base_alpha` the authored opacity before the visibility policy.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AmbientParticle {
+    pub kind: AmbientParticleKind,
+    pub pos: [f32; 3],
+    pub vel: [f32; 3],
+    pub age_sec: f32,
+    pub ttl_sec: f32,
+    /// Authored alpha `0..=1` before [`AmbientVisibilityPolicy`] fades.
+    pub base_alpha: f32,
+}
+
+impl AmbientParticle {
+    fn expired(&self) -> bool {
+        if self.age_sec >= self.ttl_sec {
+            return true;
+        }
+        // A settled leaf rests on the ground briefly, then is removed —
+        // it must never accumulate into leaf litter the sim cannot bound.
+        if let AmbientParticleKind::FallingLeaf { ground_y, .. } = self.kind {
+            if self.pos[1] <= ground_y + 0.03 && self.age_sec > 0.8 {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// The ambient particle families. All colours are bounded to `0..=1` and
+/// alphas stay soft; nothing here is a screen-space effect.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AmbientParticleKind {
+    /// A leaf drifting down from any foliage-tagged canopy with a spiral
+    /// wind flutter and a gentle ground settle. `rgb` is the
+    /// texture-sampled colour; `ground_y` the settle height.
+    FallingLeaf {
+        rgb: [f32; 3],
+        flutter_phase: f32,
+        drift: f32,
+        ground_y: f32,
+    },
+    /// A slow dust mote inside a skylight opening. `rgb` is a warm pale
+    /// gold, season-tinted by the caller.
+    SunbeamMote { rgb: [f32; 3], phase: f32 },
+    /// A soft rising puff at a falling-water impact. `mist_alpha` pulses
+    /// `0..~0.35` over the particle's life.
+    WaterfallMist { mist_alpha: f32 },
+    /// A small droplet falling from a cave ceiling.
+    CaveDrip { rgb: [f32; 3] },
+    /// A wide, slow-drifting valley mist bank; `rgb` shifts cold in winter
+    /// and warm in summer.
+    ValleyMist { rgb: [f32; 3], phase: f32 },
+    /// A powder-snow mote settling through cold air.
+    SnowMote { shimmer_phase: f32 },
+}
+
+impl AmbientParticleKind {
+    fn category(&self) -> AmbientVfxCategory {
+        match self {
+            Self::FallingLeaf { .. } => AmbientVfxCategory::FallingLeaf,
+            Self::SunbeamMote { .. } => AmbientVfxCategory::SunbeamMote,
+            Self::WaterfallMist { .. } => AmbientVfxCategory::WaterfallMist,
+            Self::CaveDrip { .. } => AmbientVfxCategory::CaveDrip,
+            Self::ValleyMist { .. } => AmbientVfxCategory::ValleyMist,
+            Self::SnowMote { .. } => AmbientVfxCategory::SnowMote,
+        }
+    }
+}
+
+/// Quantises a world position to a stable per-cell hash key for the
+/// deterministic spawn gates.
+fn ambient_site_key(pos: &[f32; 3]) -> (i64, i64, i64) {
+    (
+        (finite_or(pos[0], 0.0) * 2.0).round() as i64,
+        (finite_or(pos[1], 0.0) * 2.0).round() as i64,
+        (finite_or(pos[2], 0.0) * 2.0).round() as i64,
+    )
+}
+
+/// Bounded linear RGB helper for emitter-tinted particles: non-finite
+/// components fall back and everything clamps to `0..=1` (luminance <= 1).
+fn bounded_rgb(rgb: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    [
+        finite_or(rgb[0], fallback[0]).clamp(0.0, 1.0),
+        finite_or(rgb[1], fallback[1]).clamp(0.0, 1.0),
+        finite_or(rgb[2], fallback[2]).clamp(0.0, 1.0),
+    ]
+}
+
+/// The chunk-tagged ambient emitter director. Pure `std`, deterministic:
+/// every spawn decision is a hash of the site cell and the caller-supplied
+/// `tick`; integration reads only `dt_sec` (clamped `0..=0.25`) and stored
+/// phase — no RNG, no wall clock.
+///
+/// `Off` is the default: zero particles, every emitter returns `0`.
+#[derive(Clone, Debug)]
+pub struct AmbientVfxDirector {
+    preset: AmbientVfxPreset,
+    tier: VfxBudgetTier,
+    tick_index: u64,
+    particles: Vec<AmbientParticle>,
+    /// Shared wind advection `[x, z]` applied to drifting families.
+    wind: [f32; 2],
+    /// Anchor for free-roaming seasonal spawns (snow motes).
+    anchor: [f32; 3],
+    cam_pos: [f32; 3],
+    cam_forward: [f32; 3],
+    has_camera: bool,
+    /// Season state used by [`Self::tick`] for seasonal free-roam spawns.
+    season: AmbientSeasonSignal,
+}
+
+impl Default for AmbientVfxDirector {
+    fn default() -> Self {
+        Self::new(AmbientVfxPreset::Off, VfxBudgetTier::Balanced)
+    }
+}
+
+impl AmbientVfxDirector {
+    pub fn new(preset: AmbientVfxPreset, tier: VfxBudgetTier) -> Self {
+        Self {
+            preset,
+            tier,
+            tick_index: 0,
+            particles: Vec::new(),
+            wind: [0.0; 2],
+            anchor: [0.0, 64.0, 0.0],
+            cam_pos: [0.0; 3],
+            cam_forward: [0.0, 0.0, 1.0],
+            has_camera: false,
+            season: AmbientSeasonSignal::default(),
+        }
+    }
+
+    pub const fn preset(&self) -> AmbientVfxPreset {
+        self.preset
+    }
+
+    /// Swaps the preset. Dropping to [`AmbientVfxPreset::Off`] clears all
+    /// live particles immediately — the vanilla preset holds literally
+    /// zero.
+    pub fn set_preset(&mut self, preset: AmbientVfxPreset) {
+        self.preset = preset;
+        if !preset.is_active() {
+            self.particles.clear();
+        }
+    }
+
+    pub const fn tier(&self) -> VfxBudgetTier {
+        self.tier
+    }
+
+    /// Re-tiers the global budget; live particles beyond the new cap are
+    /// trimmed (oldest first).
+    pub fn set_tier(&mut self, tier: VfxBudgetTier) {
+        self.tier = tier;
+        let cap = tier.max_particles();
+        if self.particles.len() > cap {
+            let excess = self.particles.len() - cap;
+            self.particles.drain(..excess);
+        }
+    }
+
+    /// Installs the shared wind advection vector (blocks/tick-ish scale).
+    pub fn set_wind(&mut self, wind: [f32; 2]) {
+        self.wind = [
+            finite_or(wind[0], 0.0).clamp(-2.0, 2.0),
+            finite_or(wind[1], 0.0).clamp(-2.0, 2.0),
+        ];
+    }
+
+    /// Installs the season signal used by [`Self::tick`] for seasonal
+    /// free-roam spawns (winter snow motes).
+    pub fn set_season_signal(&mut self, signal: AmbientSeasonSignal) {
+        self.season = signal.sanitized();
+    }
+
+    /// Installs the camera state the visibility policy needs. Invalid
+    /// input disables the camera guard rather than guessing.
+    pub fn set_camera(&mut self, pos: [f32; 3], forward: [f32; 3]) {
+        let valid = |p: [f32; 3]| p.iter().all(|c| c.is_finite() && c.abs() <= MAX_COORD);
+        let fwd_len_sq = forward[0] * forward[0] + forward[1] * forward[1] + forward[2] * forward[2];
+        if valid(pos) && fwd_len_sq.is_finite() && fwd_len_sq > 1.0e-12 {
+            self.cam_pos = pos;
+            self.cam_forward = forward;
+            self.anchor = pos;
+            self.has_camera = true;
+        } else {
+            self.has_camera = false;
+        }
+    }
+
+    /// Manual anchor override for seasonal free-roam spawns when no camera
+    /// is installed.
+    pub fn set_anchor(&mut self, anchor: [f32; 3]) {
+        let valid = anchor.iter().all(|c| c.is_finite() && c.abs() <= MAX_COORD);
+        if valid {
+            self.anchor = anchor;
+        }
+    }
+
+    pub fn particles(&self) -> &[AmbientParticle] {
+        &self.particles
+    }
+
+    pub fn len(&self) -> usize {
+        self.particles.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.particles.is_empty()
+    }
+
+    /// Live particles of one category (for cap assertions and budgets).
+    pub fn category_count(&self, category: AmbientVfxCategory) -> usize {
+        self.particles
+            .iter()
+            .filter(|p| p.kind.category() == category)
+            .count()
+    }
+
+    /// The alpha a particle would render with right now: authored alpha
+    /// through the life envelope, then the near-camera/crosshair guard
+    /// when a camera is installed.
+    pub fn alpha_of(&self, particle: &AmbientParticle) -> f32 {
+        let t = if particle.ttl_sec > 0.0 {
+            clamped(particle.age_sec / particle.ttl_sec, 0.0, 1.0)
+        } else {
+            1.0
+        };
+        let kind_alpha = match particle.kind {
+            AmbientParticleKind::WaterfallMist { mist_alpha } => mist_alpha,
+            _ => {
+                let envelope =
+                    smoothstep(0.0, 0.12, t) * (1.0 - smoothstep(0.72, 1.0, t));
+                particle.base_alpha * envelope
+            }
+        };
+        let alpha = kind_alpha.clamp(0.0, 1.0);
+        if self.has_camera {
+            near_camera_crosshair_alpha(
+                particle.pos,
+                self.cam_pos,
+                self.cam_forward,
+                alpha,
+            )
+        } else {
+            alpha
+        }
+    }
+
+    fn try_spawn(&mut self, particle: AmbientParticle) -> bool {
+        if !self.preset.is_active() {
+            return false;
+        }
+        let category = particle.kind.category();
+        let cat_cap = self.preset.category_cap(category);
+        if cat_cap == 0 || self.particles.len() >= self.tier.max_particles() {
+            return false;
+        }
+        let live = self.category_count(category);
+        if live >= cat_cap {
+            return false;
+        }
+        self.particles.push(particle);
+        true
+    }
+
+    /// Emits one texture-sampled falling leaf under a foliage-tagged
+    /// canopy cell. The colour comes from
+    /// [`sample_leaf_color`] — `texture_rgb * foliage_tint * season` — so
+    /// any modded or resource-pack canopy works with zero species tables.
+    /// Returns `1` when a particle spawned, `0` otherwise.
+    pub fn emit_falling_leaf(
+        &mut self,
+        site: &LeafCanopySite,
+        signal: &AmbientSeasonSignal,
+        weather: WeatherKind,
+        tick: u64,
+    ) -> usize {
+        if !self.preset.is_active()
+            || !site.below_is_air
+            || !site.pos.iter().all(|c| c.is_finite() && c.abs() <= MAX_COORD)
+            || !site.ground_y.is_finite()
+        {
+            return 0;
+        }
+        let probability = leaf_fall_probability(signal, weather);
+        if probability <= 0.0 {
+            return 0;
+        }
+        let (qx, qy, qz) = ambient_site_key(&site.pos);
+        let gate = hash01(qx, qz, SEED_AMBIENT_LEAF ^ (qy as u64) ^ tick);
+        if gate >= probability {
+            return 0;
+        }
+        let h1 = hash01(tick as i64, qx, SEED_AMBIENT_LEAF ^ 0x5a5a);
+        let h2 = hash01(qy, qz, SEED_AMBIENT_LEAF ^ 0x33cc);
+        let h3 = hash01(qx ^ qz, qy, SEED_AMBIENT_LEAF ^ 0x77aa);
+        let rgb = sample_leaf_color(site.texture_rgb, site.foliage_tint_rgb, signal);
+        // Per-particle value jitter keeps a canopy from reading flat.
+        let rgb = [
+            (rgb[0] * (0.90 + 0.20 * h1)).clamp(0.0, 1.0),
+            (rgb[1] * (0.90 + 0.20 * h2)).clamp(0.0, 1.0),
+            (rgb[2] * (0.90 + 0.20 * h3)).clamp(0.0, 1.0),
+        ];
+        let drift = (signal.to_season_input().leaf_drift_scale() * (0.8 + 0.4 * h3))
+            .clamp(0.4, 2.5);
+        let spawned = self.try_spawn(AmbientParticle {
+            kind: AmbientParticleKind::FallingLeaf {
+                rgb,
+                flutter_phase: h1 * TAU,
+                drift,
+                ground_y: site.ground_y,
+            },
+            pos: [
+                site.pos[0] + (h1 - 0.5) * 0.7,
+                site.pos[1],
+                site.pos[2] + (h2 - 0.5) * 0.7,
+            ],
+            vel: [self.wind[0] * 0.4, -0.55, self.wind[1] * 0.4],
+            age_sec: 0.0,
+            ttl_sec: 5.0 + 4.0 * h2,
+            base_alpha: 0.85,
+        });
+        usize::from(spawned)
+    }
+
+    /// Emits one sunbeam dust mote, but only inside a genuine skylight
+    /// opening: the cell needs `sky_light >= SUNBEAM_MIN_SKY_LIGHT` while a
+    /// horizontal neighbour sits at `<= SUNBEAM_MAX_ADJACENT_SKY_LIGHT`
+    /// (cave mouth or canopy shaft), during the day. Sealed dark caves and
+    /// open sky both fail closed.
+    pub fn emit_sunbeam_mote(
+        &mut self,
+        cell: &SunbeamCell,
+        signal: &AmbientSeasonSignal,
+        tick: u64,
+    ) -> usize {
+        if !self.preset.is_active()
+            || !cell.is_day
+            || cell.sky_light < SUNBEAM_MIN_SKY_LIGHT
+            || cell.adjacent_min_sky_light > SUNBEAM_MAX_ADJACENT_SKY_LIGHT
+            || !cell.pos.iter().all(|c| c.is_finite() && c.abs() <= MAX_COORD)
+        {
+            return 0;
+        }
+        let probability = (0.06 * signal.dust_mote_scale()).clamp(0.0, 0.5);
+        if probability <= 0.0 {
+            return 0;
+        }
+        let (qx, qy, qz) = ambient_site_key(&cell.pos);
+        let gate = hash01(qx, qz, SEED_AMBIENT_MOTE ^ (qy as u64) ^ tick);
+        if gate >= probability {
+            return 0;
+        }
+        let h1 = hash01(tick as i64, qx, SEED_AMBIENT_MOTE ^ 0x5a5a);
+        let h2 = hash01(qy, qz, SEED_AMBIENT_MOTE ^ 0x33cc);
+        let h3 = hash01(qx ^ qz, qy, SEED_AMBIENT_MOTE ^ 0x77aa);
+        // Warm pale gold, lifted slightly toward green in the spring bloom.
+        let spring = signal.sanitized().season_kind() == ActiveSeasonKind::Spring;
+        let rgb = bounded_rgb(
+            [
+                0.92 + 0.05 * h1,
+                (if spring { 0.86 } else { 0.82 }) + 0.06 * h2,
+                0.58 + 0.10 * h3,
+            ],
+            [0.9, 0.85, 0.6],
+        );
+        let spawned = self.try_spawn(AmbientParticle {
+            kind: AmbientParticleKind::SunbeamMote { rgb, phase: h1 * TAU },
+            pos: [
+                cell.pos[0] + (h1 - 0.5) * 0.5,
+                cell.pos[1] + (h2 - 0.5) * 0.5,
+                cell.pos[2] + (h3 - 0.5) * 0.5,
+            ],
+            vel: [0.0, 0.04 + 0.03 * h2, 0.0],
+            age_sec: 0.0,
+            ttl_sec: 6.0 + 5.0 * h3,
+            base_alpha: 0.40,
+        });
+        usize::from(spawned)
+    }
+
+    /// Emits waterfall mist strictly where a column of flowing vertical
+    /// water meets water or a solid floor below — both flags must be set
+    /// by the caller's block scan or nothing spawns.
+    pub fn emit_waterfall_mist(&mut self, impact: &WaterfallImpact, tick: u64) -> usize {
+        if !self.preset.is_active()
+            || !impact.falling_water_above
+            || !impact.solid_or_water_below
+            || !impact.pos.iter().all(|c| c.is_finite() && c.abs() <= MAX_COORD)
+        {
+            return 0;
+        }
+        let (qx, qy, qz) = ambient_site_key(&impact.pos);
+        let gate = hash01(qx, qz, SEED_AMBIENT_MIST ^ (qy as u64) ^ tick);
+        if gate >= 0.10 {
+            return 0;
+        }
+        let h1 = hash01(tick as i64, qx, SEED_AMBIENT_MIST ^ 0x5a5a);
+        let h2 = hash01(qy, qz, SEED_AMBIENT_MIST ^ 0x33cc);
+        let spawned = self.try_spawn(AmbientParticle {
+            kind: AmbientParticleKind::WaterfallMist { mist_alpha: 0.0 },
+            pos: [
+                impact.pos[0] + (h1 - 0.5) * 0.6,
+                impact.pos[1] + 0.2,
+                impact.pos[2] + (0.5 - h1) * 0.6,
+            ],
+            vel: [(h2 - 0.5) * 0.3, 0.35, (h1 - 0.5) * 0.3],
+            age_sec: 0.0,
+            ttl_sec: 2.5 + 1.5 * h2,
+            base_alpha: 1.0,
+        });
+        usize::from(spawned)
+    }
+
+    /// Emits a cave drip under a solid ceiling with at least
+    /// [`CAVE_DRIP_MIN_DROP`] blocks of open air below.
+    pub fn emit_cave_drip(&mut self, site: &CaveDripSite, tick: u64) -> usize {
+        if !self.preset.is_active()
+            || !site.ceiling_solid
+            || !site.drop_blocks.is_finite()
+            || site.drop_blocks < CAVE_DRIP_MIN_DROP
+            || !site.pos.iter().all(|c| c.is_finite() && c.abs() <= MAX_COORD)
+        {
+            return 0;
+        }
+        let (qx, qy, qz) = ambient_site_key(&site.pos);
+        let gate = hash01(qx, qz, SEED_AMBIENT_DRIP ^ (qy as u64) ^ tick);
+        if gate >= 0.08 {
+            return 0;
+        }
+        let h1 = hash01(tick as i64, qx, SEED_AMBIENT_DRIP ^ 0x5a5a);
+        let h2 = hash01(qy, qz, SEED_AMBIENT_DRIP ^ 0x33cc);
+        let rgb = bounded_rgb(
+            [0.55 + 0.10 * h1, 0.70 + 0.08 * h2, 0.92 + 0.05 * h1],
+            [0.6, 0.75, 0.95],
+        );
+        let ttl = (site.drop_blocks / 3.4 + 0.4 * h2).clamp(0.6, 4.0);
+        let spawned = self.try_spawn(AmbientParticle {
+            kind: AmbientParticleKind::CaveDrip { rgb },
+            pos: site.pos,
+            vel: [(h1 - 0.5) * 0.15, -3.4, (h2 - 0.5) * 0.15],
+            age_sec: 0.0,
+            ttl_sec: ttl,
+            base_alpha: 0.70,
+        });
+        usize::from(spawned)
+    }
+
+    /// Emits low valley mist at a depression cell under open sky. Winter
+    /// cold holds mist longer (higher spawn chance, colder tint); summer
+    /// reads as a faint warm haze.
+    pub fn emit_valley_mist(
+        &mut self,
+        site: &ValleyMistSite,
+        signal: &AmbientSeasonSignal,
+        tick: u64,
+    ) -> usize {
+        if !self.preset.is_active()
+            || !site.below_local_max.is_finite()
+            || site.below_local_max < VALLEY_MIST_MIN_RELIEF
+            || site.sky_light < VALLEY_MIST_MIN_SKY_LIGHT
+            || !site.pos.iter().all(|c| c.is_finite() && c.abs() <= MAX_COORD)
+        {
+            return 0;
+        }
+        let s = signal.sanitized();
+        let winter = s.season_kind() == ActiveSeasonKind::Winter;
+        // Period-like per-tick chances so a valley bank stays a thin haze,
+        // not a fog wall: winter air holds mist longer.
+        let probability = if winter { 0.02 } else { 0.012 };
+        let (qx, qy, qz) = ambient_site_key(&site.pos);
+        let gate = hash01(qx, qz, SEED_AMBIENT_VALLEY ^ (qy as u64) ^ tick);
+        if gate >= probability {
+            return 0;
+        }
+        let h1 = hash01(tick as i64, qx, SEED_AMBIENT_VALLEY ^ 0x5a5a);
+        let h2 = hash01(qy, qz, SEED_AMBIENT_VALLEY ^ 0x33cc);
+        let h3 = hash01(qx ^ qz, qy, SEED_AMBIENT_VALLEY ^ 0x77aa);
+        let season_base = match s.season_kind() {
+            ActiveSeasonKind::Winter => [0.72, 0.80, 0.95],
+            ActiveSeasonKind::Autumn => [0.82, 0.76, 0.66],
+            ActiveSeasonKind::Spring => [0.76, 0.84, 0.80],
+            ActiveSeasonKind::Summer => [0.84, 0.84, 0.80],
+        };
+        let tint = s.foliage_tint();
+        let rgb = bounded_rgb(
+            [
+                season_base[0] * tint[0],
+                season_base[1] * tint[1],
+                season_base[2] * tint[2],
+            ],
+            [0.8, 0.82, 0.85],
+        );
+        let spawned = self.try_spawn(AmbientParticle {
+            kind: AmbientParticleKind::ValleyMist {
+                rgb,
+                phase: h1 * TAU,
+            },
+            pos: [
+                site.pos[0] + (h1 - 0.5) * 2.0,
+                site.pos[1] + 0.5 + 1.5 * h2,
+                site.pos[2] + (h2 - 0.5) * 2.0,
+            ],
+            vel: [0.0, 0.01, 0.0],
+            age_sec: 0.0,
+            ttl_sec: 8.0 + 6.0 * h3,
+            base_alpha: if winter { 0.22 } else { 0.16 },
+        });
+        usize::from(spawned)
+    }
+
+    /// Advances the director by `dt_sec` (clamped `0..=0.25`): ages and
+    /// integrates every particle with deterministic per-kind kinematics,
+    /// drops expired particles, enforces the global tier cap, and — when the
+    /// season signal reports snow — drifts a few powder-snow motes around
+    /// the anchor. With `Off` the particle list stays empty forever.
+    pub fn tick(&mut self, dt_sec: f32) {
+        let dt = if dt_sec.is_finite() {
+            dt_sec.clamp(0.0, MAX_AMBIENCE_DT_SEC)
+        } else {
+            0.0
+        };
+        self.tick_index = self.tick_index.wrapping_add(1);
+        let tick = self.tick_index;
+
+        for p in self.particles.iter_mut() {
+            p.age_sec += dt;
+            let t = if p.ttl_sec > 0.0 {
+                clamped(p.age_sec / p.ttl_sec, 0.0, 1.0)
+            } else {
+                1.0
+            };
+            match &mut p.kind {
+                AmbientParticleKind::FallingLeaf {
+                    flutter_phase,
+                    drift,
+                    ground_y,
+                    ..
+                } => {
+                    let ph = *flutter_phase;
+                    let d = finite_or(*drift, 1.0).clamp(0.4, 2.5);
+                    let settled = p.pos[1] <= *ground_y + 0.03;
+                    p.vel = if settled {
+                        [p.vel[0] * 0.6, 0.0, p.vel[2] * 0.6]
+                    } else {
+                        [
+                            0.30 * d * (p.age_sec * 2.1 + ph).sin() + self.wind[0] * 0.4,
+                            -0.5,
+                            0.30 * d * (p.age_sec * 1.7 + ph * 1.31).cos() + self.wind[1] * 0.4,
+                        ]
+                    };
+                }
+                AmbientParticleKind::SunbeamMote { phase, .. } => {
+                    let ph = *phase;
+                    p.vel = [
+                        0.05 * (p.age_sec * 0.9 + ph).sin(),
+                        0.04 + 0.03 * (p.age_sec * 0.7 + ph).sin(),
+                        0.05 * (p.age_sec * 0.8 + ph).cos(),
+                    ];
+                }
+                AmbientParticleKind::WaterfallMist { mist_alpha } => {
+                    p.vel = [0.05 * (p.age_sec * 1.4).sin(), 0.35, 0.05];
+                    *mist_alpha = 0.35 * (PI * t).sin().max(0.0);
+                }
+                AmbientParticleKind::CaveDrip { .. } => {
+                    p.vel = [0.0, -3.4, 0.0];
+                }
+                AmbientParticleKind::ValleyMist { phase, .. } => {
+                    let ph = *phase;
+                    p.vel = [
+                        0.08 * (p.age_sec * 0.3 + ph).sin() + self.wind[0] * 0.1,
+                        0.01,
+                        0.08 * (p.age_sec * 0.23 + ph).cos() + self.wind[1] * 0.1,
+                    ];
+                }
+                AmbientParticleKind::SnowMote { shimmer_phase } => {
+                    let ph = *shimmer_phase;
+                    p.vel = [
+                        0.15 * (p.age_sec * 0.8 + ph).sin()
+                            + 0.05 * (p.age_sec * 0.37 + ph * 2.0).sin(),
+                        -0.26 - 0.05 * (p.age_sec * 0.6 + ph).sin(),
+                        0.15 * (p.age_sec * 0.7 + ph).cos(),
+                    ];
+                }
+            }
+            p.pos[0] += p.vel[0] * dt;
+            p.pos[1] += p.vel[1] * dt;
+            p.pos[2] += p.vel[2] * dt;
+            if let AmbientParticleKind::FallingLeaf { ground_y, .. } = p.kind {
+                if p.pos[1] < ground_y {
+                    p.pos[1] = ground_y;
+                }
+            }
+        }
+        self.particles.retain(|p| !p.expired());
+
+        // Hard global cap: never exceed the tier budget even if a category
+        // cap table and the tier disagree.
+        let cap = self.tier.max_particles();
+        if self.particles.len() > cap {
+            let excess = self.particles.len() - cap;
+            self.particles.drain(..excess);
+        }
+
+        // Winter powder-snow motes around the anchor, scaled by the season
+        // signal's snow amount — silent in summer and in `Off`.
+        let snow = self.season.snow_amount();
+        if snow > 0.0 && self.anchor.iter().all(|c| c.is_finite()) && tick.is_multiple_of(6) {
+            for k in 0..SNOW_MOTES_PER_SPAWN {
+                let h1 = hash01(tick as i64, k as i64, SEED_AMBIENT_SNOW);
+                let h2 = hash01(k as i64, tick as i64, SEED_AMBIENT_SNOW ^ 0x77aa);
+                if h2 >= snow * 0.10 {
+                    continue;
+                }
+                let angle = h1 * TAU;
+                let radius = 3.0 + 11.0 * h2;
+                let _ = self.try_spawn(AmbientParticle {
+                    kind: AmbientParticleKind::SnowMote {
+                        shimmer_phase: h1 * TAU,
+                    },
+                    pos: [
+                        self.anchor[0] + angle.cos() * radius,
+                        self.anchor[1] + 1.0 + 6.0 * h1,
+                        self.anchor[2] + angle.sin() * radius,
+                    ],
+                    vel: [0.0, -0.26, 0.0],
+                    age_sec: 0.0,
+                    ttl_sec: 5.5 + 4.0 * h2,
+                    base_alpha: 0.80,
+                });
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 

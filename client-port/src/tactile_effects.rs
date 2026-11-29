@@ -2236,6 +2236,140 @@ impl TactileEffectsSim {
         spawned
     }
 
+    /// Footstep/landing polish for shallow water: a small deterministic
+    /// splash column plus a faint [`WaterRippleRing`] scaled by
+    /// `wading_speed` and `depth_blocks`. Deep water (`>= 1.2` blocks)
+    /// delegates to the full [`Self::emit_water_entry_splash`] body mass.
+    /// Strictly off under [`TactilePreset::Off`] — the vanilla preset
+    /// emits nothing.
+    pub fn emit_wading_water_cue(
+        &mut self,
+        pos: [f32; 3],
+        wading_speed: f32,
+        depth_blocks: f32,
+        tick: u64,
+    ) -> usize {
+        if !self.effects_on()
+            || !self.config.water_and_lava_reactions
+            || !valid_pos(&pos)
+            || !wading_speed.is_finite()
+            || !depth_blocks.is_finite()
+        {
+            return 0;
+        }
+        if depth_blocks >= 1.2 {
+            return self.emit_water_entry_splash(
+                pos,
+                wading_speed.max(2.0),
+                FluidEntryBody::PlayerOrMediumMob,
+                tick,
+            );
+        }
+        let speed = clamped(wading_speed, 0.0, 12.0) / 12.0;
+        let depth = clamped(depth_blocks, 0.0, 1.2) / 1.2;
+        let scale = self.config.intensity_scale();
+        let mut spawned = 0usize;
+        let count = (1.0 + 6.0 * speed * (0.4 + 0.6 * depth) * scale).round() as usize;
+        for i in 0..count {
+            let h = hash3(tick as i64, i as i64, SEED_SPLASH ^ 0x5a5a);
+            let angle = h[0] * TAU;
+            if self.spawn_particle(
+                TactileParticleKind::SplashDroplet,
+                [pos[0], pos[1] + 0.05, pos[2]],
+                [
+                    angle.cos() * (0.3 + 0.5 * speed),
+                    0.8 + 1.6 * speed * h[1],
+                    angle.sin() * (0.3 + 0.5 * speed),
+                ],
+                0.35 + 0.25 * h[2],
+                0.03 + 0.02 * h[0],
+                h[0] * TAU,
+                h[1],
+                [0.55, 0.75, 1.0, 0.7],
+            ) {
+                spawned += 1;
+            }
+        }
+        if self.spawn_particle(
+            TactileParticleKind::WaterRippleRing {
+                max_radius: 0.16 + 0.28 * speed * (0.5 + 0.5 * depth),
+            },
+            [pos[0], pos[1] + 0.01, pos[2]],
+            [0.0; 3],
+            0.45,
+            0.03,
+            0.0,
+            0.5,
+            [0.60, 0.78, 1.0, 0.45],
+        ) {
+            spawned += 1;
+        }
+        spawned
+    }
+
+    /// Leaf-litter rustle under a canopy: a few tinted flecks kicked up at
+    /// the feet. `leaf_rgb` is the caller-sampled leaf/texture tint — the
+    /// same data path the ambient director uses — so modded and
+    /// resource-pack canopies tint correctly with no species table here.
+    /// Strictly off under [`TactilePreset::Off`].
+    pub fn emit_leaf_litter_rustle(
+        &mut self,
+        pos: [f32; 3],
+        leaf_rgb: [f32; 3],
+        intensity: f32,
+        tick: u64,
+    ) -> usize {
+        if !self.effects_on() || !self.config.tree_shake_and_footsteps || !valid_pos(&pos) {
+            return 0;
+        }
+        let intensity = clamped(intensity, 0.0, 1.0);
+        if intensity <= 0.0 {
+            return 0;
+        }
+        let scale = self.config.intensity_scale();
+        let count = (1.0 + 4.0 * intensity * scale).round() as usize;
+        // Grounded litter reads darker than the living leaf: pull the tint
+        // toward a soil-brown floor so flecks never glow.
+        let base = [
+            clamped(leaf_rgb[0], 0.0, 1.0) * 0.72 + 0.10,
+            clamped(leaf_rgb[1], 0.0, 1.0) * 0.72 + 0.08,
+            clamped(leaf_rgb[2], 0.0, 1.0) * 0.72 + 0.05,
+        ];
+        let mut spawned = 0usize;
+        for i in 0..count {
+            let h = hash3(tick as i64, i as i64, SEED_STEP ^ 0x2b2b);
+            let angle = h[0] * TAU;
+            let jitter = h[1] * 0.10 - 0.05;
+            let pos = [
+                pos[0] + (h[0] - 0.5) * 0.5,
+                pos[1] + 0.03,
+                pos[2] + (h[2] - 0.5) * 0.5,
+            ];
+            if self.spawn_particle(
+                TactileParticleKind::FootstepPuff,
+                pos,
+                [
+                    angle.cos() * (0.15 + 0.25 * h[2]),
+                    0.20 + 0.30 * h[1],
+                    angle.sin() * (0.15 + 0.25 * h[2]),
+                ],
+                0.40 + 0.25 * h[2],
+                0.045 + 0.03 * h[0],
+                h[0] * TAU,
+                h[1],
+                [
+                    (base[0] + jitter).clamp(0.0, 1.0),
+                    (base[1] + jitter).clamp(0.0, 1.0),
+                    (base[2] + jitter).clamp(0.0, 1.0),
+                    0.50,
+                ],
+            ) {
+                spawned += 1;
+            }
+        }
+        spawned
+    }
+
     /// Vanilla sword-sweep attack arc. Motes form a deterministic half-ring
     /// centered on `yaw_rad`; the cosmetic preset does not gate this combat
     /// feedback.
