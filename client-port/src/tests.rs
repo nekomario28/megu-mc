@@ -533,6 +533,53 @@ fn fluid_faces_carry_one_light_and_no_ambient_occlusion() {
     }
 }
 
+/// Vanilla `ItemBlockRenderTypes.getRenderLayer(FluidState)`: the
+/// `TYPE_BY_FLUID` map holds exactly `Fluids.FLOWING_WATER`/`Fluids.WATER` —
+/// both mapped to `gfh.f()`, the RenderType built under the name `translucent`
+/// — and no lava entry, so lava falls through to `gfh.c()` (`solid`). Water
+/// blends on the translucent stream; a lava quad that joined it would blend
+/// against whatever sits behind it, which vanilla never does.
+#[test]
+fn only_water_fluid_quads_ride_the_translucent_stream() {
+    use crate::packed::is_translucent;
+
+    let mut section = air();
+    section.set(4, 5, 4, fluid(WATER, 0), DAY);
+    section.set(9, 5, 9, fluid(LAVA, 0), DAY);
+    let quads = mesh_section(&section.view());
+    let (mut water, mut lava) = (0usize, 0usize);
+    for quad in &quads {
+        match quad.fluid_kind {
+            WATER => {
+                water += 1;
+                assert!(is_translucent(quad), "{:?}: water blends", quad.direction);
+            }
+            LAVA => {
+                lava += 1;
+                assert!(
+                    !is_translucent(quad),
+                    "{:?}: lava stays solid",
+                    quad.direction
+                );
+            }
+            _ => {}
+        }
+    }
+    assert!(water > 0 && lava > 0, "scene must emit both fluids");
+    // A translucent block on the same split still blends, so the rule is the
+    // `Layer` and the kind, not the fluid branch alone.
+    let glass = Block {
+        state_id: 519,
+        flags: TRANSLUCENT | SAME_STATE_CULL,
+        ..STONE
+    };
+    let mut glass_section = air();
+    glass_section.set(2, 2, 2, glass, DAY);
+    let glass_quads = mesh_section(&glass_section.view());
+    assert!(!glass_quads.is_empty(), "scene emitted no glass quads");
+    assert!(glass_quads.iter().all(is_translucent));
+}
+
 #[test]
 fn fluid_flow_byte_quantises_the_vanilla_flow_angle() {
     use crate::packed::{FLUID_FLOW_SHIFT, fluid_flow_byte, pack_quad};

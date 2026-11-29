@@ -2624,8 +2624,10 @@ fn fluid_sample_uv(uv: vec2<f32>, fluid: vec4<f32>, flow: f32) -> vec2<f32> {
     }
     // `LiquidBlockRenderer` branches on its flow vector being exactly zero: a
     // still cell stretches the whole still sprite over the block, a flowing
-    // one samples the rotated middle half.
-    if flow < 0.5 {
+    // one samples the rotated middle half — for the `+Y` face only. The `-Y`
+    // face keeps the unrotated `getU(0)/getV(0)/getV(1)/getU(1)` rectangle of
+    // `sprites[0]` however the cell flows.
+    if flow < 0.5 || fluid.y != 1.0 {
         return uv;
     }
     return fluid_top_uv(uv, fluid.zw);
@@ -2654,6 +2656,24 @@ fn atlas_face_material(state_id: u32, direction: u32) -> u32 {
         return 0x3fffffffu;
     }
     return atlas_states.sprites[state_id * 6u + direction];
+}
+
+/// `LiquidBlockRenderer.tesselate` picks the sprite per **quad**, not per
+/// state: a flowing cell's `+Y` face samples `sprites[1]` — the flow sprite —
+/// through the rotated UVs, while a still cell and every `-Y` face sample
+/// `sprites[0]` (the `+Y` still branch at offsets 780-834 against the rotated
+/// branch at 837-1018; the `-Y` block reads only `sprites[0]`'s
+/// `getU(0)/getV(0)/getV(1)/getU(1)`).
+///
+/// The per-state table keeps Vanilla's layout — still on `±Y`, flow on all
+/// four sides (`fluid_face_sprites`, pinned by
+/// `fluid_states_resolve_still_up_and_flow_sides`) — so a flowing top borrows
+/// the side sprite instead of needing a second sprite lane in the vertex.
+fn fluid_face_material(state_id: u32, direction: u32, fluid: bool, flow_byte: u32) -> u32 {
+    if fluid && direction == 1u && flow_byte != 0u {
+        return atlas_face_material(state_id, 2u);
+    }
+    return atlas_face_material(state_id, direction);
 }
 
 fn atlas_frame_for(material: u32) -> SpriteFrame {
@@ -2820,7 +2840,8 @@ fn terrain_vs(in: TerrainVertex) -> TerrainFragment {
     let world = section.origin + vec3<f32>(lx, ly, lz)
         - face_normal(direction) * select(0.0, FLUID_FACE_INSET, fluid);
 
-    let material = atlas_face_material(in.state_id, direction);
+    let flow_byte = (attr >> 20u) & 0xffu;
+    let material = fluid_face_material(in.state_id, direction, fluid, flow_byte);
     let sprite = atlas_frame_for(material);
     let tint = select(in.tint, 0u, (material & 0x80000000u) != 0u);
     let albedo = terrain_albedo(in.state_id, tint, sprite.rect);
@@ -2846,7 +2867,6 @@ fn terrain_vs(in: TerrainVertex) -> TerrainFragment {
     out.uv = fluid_uv_stage(vec3<f32>(lx, ly, lz), direction, corner, fluid);
     out.atlas_rect = sprite.rect;
     out.atlas_anim = sprite.anim;
-    let flow_byte = (attr >> 20u) & 0xffu;
     out.fluid = vec4<f32>(
         select(0.0, f32(fluid_kind), fluid),
         f32(direction),
@@ -2902,7 +2922,8 @@ fn terrain_translucent_vs(in: TranslucentVertex) -> TranslucentFragment {
     let world = section.origin + vec3<f32>(lx, ly, lz)
         - face_normal(direction) * select(0.0, FLUID_FACE_INSET, fluid);
 
-    let material = atlas_face_material(in.state_id, direction);
+    let flow_byte = (attr >> 20u) & 0xffu;
+    let material = fluid_face_material(in.state_id, direction, fluid, flow_byte);
     let sprite = atlas_frame_for(material);
     let tint = select(in.tint, 0u, (material & 0x80000000u) != 0u);
     let albedo = terrain_albedo(in.state_id, tint, sprite.rect);
@@ -2932,7 +2953,6 @@ fn terrain_translucent_vs(in: TranslucentVertex) -> TranslucentFragment {
     out.atlas_anim = sprite.anim;
     out.fog = fog_factor_at(world);
     out.light = sample_lightmap(light_uv);
-    let flow_byte = (attr >> 20u) & 0xffu;
     out.fluid = vec4<f32>(
         select(0.0, f32(fluid_kind), fluid),
         f32(direction),
@@ -4305,6 +4325,8 @@ mod fluid_parity_tests {
     use std::f32::consts::{FRAC_PI_2, TAU};
 
     /// Direction values (`Down, Up, North, South, West, East`).
+    const DOWN: u32 = 0;
+    const UP: u32 = 1;
     const NORTH: u32 = 2;
     const SOUTH: u32 = 3;
     const WEST: u32 = 4;
@@ -4340,10 +4362,20 @@ mod fluid_parity_tests {
         if fluid[0] <= 0.0 || fluid[1] >= 2.0 {
             return uv;
         }
-        if flow < 0.5 {
+        if flow < 0.5 || fluid[1] != 1.0 {
             return uv;
         }
         fluid_top_uv(uv, fluid[2], fluid[3])
+    }
+
+    /// Rust mirror of the WGSL `fluid_face_material`: the still/flow choice is
+    /// per quad, so a flowing cell's `+Y` face takes the side sprite slot that
+    /// `fluid_face_sprites` fills with the flow sprite.
+    fn fluid_face_material(direction: u32, fluid: bool, flow_byte: u32, sprites: [u32; 6]) -> u32 {
+        if fluid && direction == UP && flow_byte != 0 {
+            return sprites[NORTH as usize];
+        }
+        sprites[direction as usize]
     }
 
     /// Rust mirror of the WGSL `fluid_side_corner`: `(sprite u, is top vertex)`.
@@ -4417,9 +4449,47 @@ mod fluid_parity_tests {
         for uv in cell {
             assert_eq!(fluid_sample_uv(uv, [1.0, NORTH as f32, 0.0, 1.0], 192.0), uv);
         }
+        // The `-Y` face never rotates: `LiquidBlockRenderer` samples the still
+        // sprite's own `getU(0)/getV(0)/getV(1)/getU(1)` rectangle there, so a
+        // flowing column's underside keeps the whole sprite.
+        for uv in cell {
+            assert_eq!(
+                fluid_sample_uv(uv, [1.0, DOWN as f32, 0.0, 1.0], 192.0),
+                uv,
+                "down face of a flowing cell must stay unrotated"
+            );
+        }
         // Non-fluid quads ignore the lane entirely.
         for uv in cell {
             assert_eq!(fluid_sample_uv(uv, [0.0, 0.0, 0.0, 1.0], 192.0), uv);
+        }
+    }
+
+    /// `LiquidBlockRenderer` chooses `sprites[0]`/`sprites[1]` per quad, so a
+    /// flowing cell's `+Y` face must sample the flow sprite while its `-Y`
+    /// face and every still cell keep `sprites[0]`. Until this rule existed
+    /// every `±Y` fluid face sampled `water_still`, so a flowing surface — the
+    /// one place vanilla animates the flow sprite on top — read as a still
+    /// pool.
+    #[test]
+    fn flowing_top_faces_borrow_the_flow_sprite_and_still_ones_do_not() {
+        // A water state's table row: still on `±Y`, flow on the four sides.
+        let water = [7u32, 7, 9, 9, 9, 9];
+        let lava = [8u32, 8, 10, 10, 10, 10];
+        for (sprites, still, flow) in [(water, 7u32, 9u32), (lava, 8u32, 10u32)] {
+            // Flowing: the top takes the flow slot, the bottom the still slot.
+            assert_eq!(fluid_face_material(UP, true, 192, sprites), flow);
+            assert_eq!(fluid_face_material(DOWN, true, 192, sprites), still);
+            // Still: the whole face set is the table's own answer.
+            for direction in [DOWN, UP, NORTH, SOUTH, WEST, EAST] {
+                assert_eq!(
+                    fluid_face_material(direction, true, 0, sprites),
+                    sprites[direction as usize],
+                    "still direction {direction}"
+                );
+            }
+            // Non-fluid quads never borrow a neighbour slot.
+            assert_eq!(fluid_face_material(UP, false, 192, sprites), still);
         }
     }
 
@@ -4476,8 +4546,22 @@ mod fluid_parity_tests {
         assert!(terrain.contains("const FLUID_FLOW_SCALE = 6.2831855 / 256.0;"));
         assert!(terrain.contains("0.5 - 0.25 * (s + c) + 0.5 * s * cell.x"));
         assert!(terrain.contains("0.5 + 0.25 * (c - s) - 0.5 * c * cell.x"));
-        // Still cells take the whole sprite, flowing ones the rotated half.
-        assert!(terrain.contains("if flow < 0.5 {"));
+        // Still cells take the whole sprite, flowing ones the rotated half —
+        // on the `+Y` face only; the `-Y` face never rotates.
+        assert!(terrain.contains("if flow < 0.5 || fluid.y != 1.0 {"));
+        // The still/flow sprite choice is per quad, so a flowing top borrows
+        // the side slot `fluid_face_sprites` fills with the flow sprite.
+        assert!(terrain.contains(
+            "fn fluid_face_material(state_id: u32, direction: u32, fluid: bool, flow_byte: u32) -> u32"
+        ));
+        assert!(terrain.contains("if fluid && direction == 1u && flow_byte != 0u {"));
+        assert_eq!(
+            terrain
+                .matches("fluid_face_material(in.state_id, direction, fluid, flow_byte)")
+                .count(),
+            2,
+            "both terrain stages must resolve the fluid sprite per quad"
+        );
         // Side faces: half the sprite, and the `u` edge / top pair the packed
         // corner order dictates for each horizontal direction.
         assert!(terrain.contains("fn fluid_side_corner(corner: u32, direction: u32) -> vec2<f32>"));

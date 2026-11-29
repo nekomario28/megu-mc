@@ -28,6 +28,16 @@ pub struct PackedVertex {
     pub tint: u32,
 }
 
+/// Quads the alpha-blended stream draws: a translucent block, or a water fluid
+/// cell.
+///
+/// Vanilla `ItemBlockRenderTypes.getRenderLayer(FluidState)` reads the
+/// `TYPE_BY_FLUID` map, which holds exactly `Fluids.FLOWING_WATER` and
+/// `Fluids.WATER`, both mapped to `gfh.f()` — the RenderType built under the
+/// name `translucent` — and has no entry for `FLOWING_LAVA`/`LAVA`, so lava
+/// falls through to `gfh.c()` (`solid`). Water therefore blends on the
+/// translucent pass and lava keeps the solid pass; do not "fix" lava onto the
+/// translucent stream.
 #[inline(always)]
 pub(crate) fn is_translucent(quad: &Quad) -> bool {
     quad.layer == Layer::Translucent || (quad.layer == Layer::Fluid && quad.fluid_kind == WATER)
