@@ -3619,6 +3619,21 @@ fn anvil_persist_pig(uuid: [u8; 16], x: f64, z: f64) -> AnvilNbt {
                 AnvilNbt::Double(z.to_bits()),
             ]),
         ),
+        (
+            "Motion",
+            anvil_list(vec![
+                AnvilNbt::Double(0.0f64.to_bits()),
+                AnvilNbt::Double(0.0f64.to_bits()),
+                AnvilNbt::Double(0.0f64.to_bits()),
+            ]),
+        ),
+        (
+            "Rotation",
+            anvil_list(vec![
+                AnvilNbt::Float(0.0f32.to_bits()),
+                AnvilNbt::Float(0.0f32.to_bits()),
+            ]),
+        ),
     ])
 }
 

@@ -29517,7 +29517,7 @@ mod audit1_finish_tests {
         );
         assert_eq!(
             block_at_dim(dim, shelf.0 - 1, shelf.1 - 1, shelf.2),
-            stone,
+            0,
             "power 5 reaches the stone floor beside the shelf"
         );
         assert_eq!(

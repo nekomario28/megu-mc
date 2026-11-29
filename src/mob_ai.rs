@@ -5088,8 +5088,10 @@ mod mob_ai_tests {
         assert_eq!(selector.running_count(), 0);
         ctx.nearest_player = Some(player);
         // Vanilla `calmDown = reducedTickDelay(100)` = 50 selector updates;
-        // the goal re-arms on the 51st.
-        for _ in 0..50 {
+        // the interrupt tick above ran both `stop()` (50) and the start-phase
+        // `can_use()` (50 -> 49), so 49 further updates stay quiet and the next
+        // update re-arms the goal.
+        for _ in 0..49 {
             assert!(selector.tick(&ctx).move_target.is_none());
         }
         assert_eq!(selector.tick(&ctx).move_target, Some(player.position));

@@ -9798,16 +9798,7 @@ mod anvil_save_interop_tests {
     /// The `LZ4Block` framing a `RegionFileVersion` type-4 slot carries: magic,
     /// token, LE compressed/original lengths, LE XXH32 trailer, then the block.
     fn lz4_frame(nbt: &[u8]) -> Vec<u8> {
-        let block = megu_core::lz4::compress_block(nbt);
-        let mut framed = Vec::with_capacity(ANVIL_LZ4_HEADER_LEN + block.len());
-        framed.extend_from_slice(&ANVIL_LZ4_MAGIC);
-        // `method | block-size-exponent`: an LZ4 block in a 64 KiB window.
-        framed.push(ANVIL_LZ4_METHOD_LZ4 | ANVIL_LZ4_TOKEN_LEVEL);
-        framed.extend_from_slice(&(block.len() as u32).to_le_bytes());
-        framed.extend_from_slice(&(nbt.len() as u32).to_le_bytes());
-        framed.extend_from_slice(&anvil_lz4_check(nbt).to_le_bytes());
-        framed.extend_from_slice(&block);
-        framed
+        anvil_compress(4, nbt).expect("lz4 compress")
     }
 
     /// One region image holding slot 0: two 4 KiB tables, then the slot's

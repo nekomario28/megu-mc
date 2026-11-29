@@ -4029,10 +4029,10 @@ fn dispense_shulker_box(dim: DimId, pos: BlockPos, item_name: &str, stack: &Stac
 /// `BucketDispenseItemBehavior`/`EmptyBucketDispenseItemBehavior`: filled
 /// fluid buckets place a source block and leave an empty bucket; an empty
 /// bucket scoops a matching source and leaves the filled bucket. Vanilla
-/// routes the leftover through `consumeWithRemainder` — with no player
-/// inventory the remainder ejects as an item entity.
-fn dispense_bucket(dim: DimId, pos: BlockPos, facing: (i32, i32, i32), item_name: &str) -> bool {
-    let Some(reg) = breg() else { return false };
+/// `consumeWithRemainder` replaces a single-item slot in place and puts a
+/// stacked remainder into a free dispenser slot (ejecting only if full).
+fn dispense_bucket(dim: DimId, pos: BlockPos, item_name: &str) -> Option<i64> {
+    let reg = breg()?;
     let target = block_at_dim(dim, pos.0, pos.1, pos.2);
     let target_name = reg.name_of(target);
     let fluid = match item_name {
@@ -4040,16 +4040,13 @@ fn dispense_bucket(dim: DimId, pos: BlockPos, facing: (i32, i32, i32), item_name
         "lava_bucket" => Some("minecraft:lava"),
         "powder_snow_bucket" => Some("minecraft:powder_snow"),
         "bucket" => None,
-        _ => return false,
+        _ => return None,
     };
     if let Some(fluid_name) = fluid {
         if !(reg.is_air(target) || reg.is_replaceable(target)) {
-            return false;
+            return None;
         }
-        let Some(base) = name_to_state(fluid_name.strip_prefix("minecraft:").unwrap_or(fluid_name))
-        else {
-            return false;
-        };
+        let base = name_to_state(fluid_name.strip_prefix("minecraft:").unwrap_or(fluid_name))?;
         let source = if fluid_name == "minecraft:powder_snow" {
             base
         } else {
@@ -4057,10 +4054,7 @@ fn dispense_bucket(dim: DimId, pos: BlockPos, facing: (i32, i32, i32), item_name
         };
         set_block_dim(dim, pos.0, pos.1, pos.2, source);
         note_block_update_dim(dim, pos.0, pos.1, pos.2, source);
-        if let Some(empty) = name_to_item("bucket") {
-            dispense_eject(dim, pos, facing.1 != 0, &(empty, 1, Vec::new()));
-        }
-        return true;
+        return name_to_item("bucket");
     }
     // Empty bucket: scoop a source fluid.
     let is_source = reg.get_prop(target, "level").as_deref() == Some("0")
@@ -4069,14 +4063,11 @@ fn dispense_bucket(dim: DimId, pos: BlockPos, facing: (i32, i32, i32), item_name
     let filled = match target_name {
         "minecraft:water" if is_source => "water_bucket",
         "minecraft:lava" if is_source => "lava_bucket",
-        _ => return false,
+        _ => return None,
     };
     set_block_dim(dim, pos.0, pos.1, pos.2, 0);
     note_block_update_dim(dim, pos.0, pos.1, pos.2, 0);
-    if let Some(filled_item) = name_to_item(filled) {
-        dispense_eject(dim, pos, facing.1 != 0, &(filled_item, 1, Vec::new()));
-    }
-    true
+    name_to_item(filled)
 }
 
 /// `DispenserBlock.dispense`/`DropperBlock.dispense` equivalent for any
@@ -4145,8 +4136,17 @@ fn live_dispense_dim(dim: DimId, dx: i32, dy: i32, dz: i32) -> bool {
 
     match dispense_kind_for(item_name) {
         DispenseKind::Bucket => {
-            if dispense_bucket(dim, front, (fx, fy, fz), item_name) {
-                dispense_slot_write(key, slot, dispense_consume_one(&stack));
+            if let Some(remainder) = dispense_bucket(dim, front, item_name) {
+                let rem_stack = (remainder, 1u8, Vec::new());
+                match dispense_consume_one(&stack) {
+                    None => dispense_slot_write(key, slot, Some(rem_stack)),
+                    Some(shrunk) => {
+                        dispense_slot_write(key, slot, Some(shrunk));
+                        if !dispense_container_insert(dim, (dx, dy, dz), &rem_stack) {
+                            dispense_eject(dim, front, fy != 0, &rem_stack);
+                        }
+                    }
+                }
             }
         }
         DispenseKind::BoneMeal => {
@@ -19134,7 +19134,7 @@ mod bot_hopper_tests {
         });
         let (runs_w2, skips_w2) = counters();
         make_all_due(&placed);
-        hopper_tick();
+        hopper_activation_tick();
         let (runs_a2, skips_a2) = counters();
         assert_eq!(runs_a2 - runs_w2, 2, "drop wakes its hopper plus the active one");
         assert_eq!(skips_a2 - skips_w2, n_idle as u64 - 1);
