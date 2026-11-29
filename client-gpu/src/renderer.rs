@@ -4467,7 +4467,7 @@ pub struct FirstPersonViewmodel {
     /// Only the `EAT`/`DRINK` branch reads it. The value is item data — the
     /// `minecraft:food` component's `eat_seconds * 20` for a plain consumable
     /// and a per-class override for every consumable and chargeable tool — which
-    /// [`crate::vanilla_use_facts`] loads from the pinned graphics-facts
+    /// [`megu_client::visual_facts`] loads from the pinned graphics-facts
     /// artifact. A `0.0` here means the artifact is absent (or the item has no
     /// duration), so the branch draws "no eat pose" rather than a guessed value.
     pub use_duration_ticks: f32,

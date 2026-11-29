@@ -680,13 +680,21 @@ class ConsumerWiring(unittest.TestCase):
         self.assertEqual(self.rust_constant("MINECRAFT"), facts_module.MC_VERSION)
         self.assertEqual(self.rust_constant("GENERATOR"), facts_module.EXTRACTOR)
         self.assertEqual(self.rust_constant("ARTIFACT"), ASSET.name)
+        # The bytecode tier's numbers are the pinned jar's, so the reader pins
+        # the jar digest and the generator epoch it understands, not just the
+        # section names.
+        self.assertEqual(self.rust_constant("CLIENT_JAR_SHA1"),
+                         facts_module.CLIENT_JAR_SHA1)
+        self.assertEqual(int(self.rust_constant("SUPPORTED_EXTRACTOR_VERSION")),
+                         facts_module.EXTRACTOR_VERSION)
 
     def test_sections_the_reader_requires_are_the_generated_ones(self):
         required = re.search(r"for section in \[(.*?)\]", self.text, re.S)
         self.assertIsNotNone(required, "the reader names the sections it requires")
         named = set(re.findall(r'"([a-z_]+)"', required.group(1)))
         self.assertEqual(named, {"dyes", "mob_effects", "dyed_entity_textures",
-                                 "redstone_wire_tint", "block_tint_providers"})
+                                 "redstone_wire_tint", "block_tint_providers",
+                                 "item_use", "crossbow_charge_enchantments"})
         for section in named:
             self.assertIn(section, facts_module.DERIVATION,
                           f"{section} must stay a generated section")
@@ -725,6 +733,26 @@ class ConsumerWiring(unittest.TestCase):
         window = (ROOT / "client-gpu/src/window.rs").read_text()
         self.assertNotIn('"light_gray",\n        "cyan",', window,
                          "the dye-name array")
+
+    def test_the_item_use_section_has_no_second_reader(self):
+        """`item_use` belongs to the loader, not to the GPU crate.
+
+        `client-gpu/src/vanilla_use_facts.rs` parsed the same artifact a second
+        time per session, which both duplicated the ~90 KiB parse the loader's
+        `OnceLock` already holds and left two places to keep the schema honest.
+        `test_no_second_production_reader` sees any reader that names the file;
+        this check keeps the removed module from returning as a thin alias.
+        """
+        self.assertFalse(
+            (ROOT / "client-gpu/src/vanilla_use_facts.rs").exists(),
+            "the item_use section is parsed in client-app/src/visual_facts.rs")
+        self.assertNotIn("vanilla_use_facts",
+                         (ROOT / "client-gpu/src/lib.rs").read_text())
+        live = (ROOT / "client-gpu/src/live_session.rs").read_text()
+        self.assertIn("adopt_installed_item_use_facts", live,
+                      "live_session adopts the installed facts")
+        self.assertIn("visual_facts::active()", live,
+                      "live_session takes the loader's value, it does not load one")
 
 
 if __name__ == "__main__":

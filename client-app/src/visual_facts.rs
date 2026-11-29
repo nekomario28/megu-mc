@@ -17,6 +17,11 @@
 //!   `entity/shulker/shulker_*` and `entity/llama/decor/*` texture members
 //! - `redstone_wire_tint` — the 16 power colours
 //! - `block_tint_providers` — `BlockColors.createDefault()` registrations
+//! - `item_use` — per-item `ItemStack.getUseDuration`/`Item.getUseAnimation`:
+//!   the `minecraft:food` eat-seconds rule and its two defaults, each item
+//!   class override, and the items whose duration is stack component data
+//! - `crossbow_charge_enchantments` — the `minecraft:crossbow_charge_time`
+//!   effects that define `CrossbowItem.getChargeDuration`'s Quick Charge curve
 //!
 //! A consumer that cannot read a fact renders the documented no-fact path
 //! (untinted, unnamed, no icon). There is no approximate stand-in: the whole
@@ -39,6 +44,18 @@ pub const SUPPORTED_FORMAT: u64 = 1;
 pub const MINECRAFT: &str = "1.21.1";
 /// The generator named in the artifact header.
 pub const GENERATOR: &str = "tools/vanilla_graphics_facts.py";
+/// The pinned 1.21.1 client jar the artifact must have been derived from.
+///
+/// The bytecode tier's numbers (`item_use`, the tint lambdas, the dye order)
+/// are that jar's classes, so a document from another jar is refused rather
+/// than answering another jar's durations and colours.
+pub const CLIENT_JAR_SHA1: &str = "30c73b1c5da787909b2f73340419fdf13b9def88";
+/// Generator epoch this reader understands. The extractor bumps it when a
+/// section's shape changes, so an artifact from another epoch fails closed
+/// instead of being misread.
+pub const SUPPORTED_EXTRACTOR_VERSION: u64 = 2;
+/// The enchantment effect component that rewrites the crossbow charge time.
+const CROSSBOW_CHARGE_EFFECT: &str = "minecraft:crossbow_charge_time";
 
 const MAX_ARTIFACT_BYTES: usize = 4 * 1024 * 1024;
 const JSON_LIMITS: JsonLimits = JsonLimits {
@@ -215,6 +232,220 @@ pub struct Effect {
     pub rgb: u32,
 }
 
+/// Vanilla `UseAnim` values, in the enum's own order.
+///
+/// The artifact spells them with the constant names, so an animation this
+/// client does not model is refused instead of silently reading as `None`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UseAnim {
+    #[default]
+    None,
+    Eat,
+    Drink,
+    Block,
+    Bow,
+    Spear,
+    Crossbow,
+    Spyglass,
+    TootHorn,
+    Brush,
+}
+
+impl UseAnim {
+    /// The vanilla constant name, exactly as the artifact records it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::None => "NONE",
+            Self::Eat => "EAT",
+            Self::Drink => "DRINK",
+            Self::Block => "BLOCK",
+            Self::Bow => "BOW",
+            Self::Spear => "SPEAR",
+            Self::Crossbow => "CROSSBOW",
+            Self::Spyglass => "SPYGLASS",
+            Self::TootHorn => "TOOT_HORN",
+            Self::Brush => "BRUSH",
+        }
+    }
+
+    fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "NONE" => Self::None,
+            "EAT" => Self::Eat,
+            "DRINK" => Self::Drink,
+            "BLOCK" => Self::Block,
+            "BOW" => Self::Bow,
+            "SPEAR" => Self::Spear,
+            "CROSSBOW" => Self::Crossbow,
+            "SPYGLASS" => Self::Spyglass,
+            "TOOT_HORN" => Self::TootHorn,
+            "BRUSH" => Self::Brush,
+            _ => return None,
+        })
+    }
+}
+
+/// One item's `ItemStack.getUseDuration` and `Item.getUseAnimation`, with the
+/// bytecode the tick count was derived from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ItemUse {
+    /// `ItemStack.getUseDuration` in ticks.
+    pub use_ticks: f32,
+    pub use_anim: UseAnim,
+    /// The vanilla callee and operands the row was derived from, carried so a
+    /// duration can always be traced back to its class.
+    pub source: String,
+}
+
+/// The `minecraft:food` eat-seconds defaults the artifact derived.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FoodEatSeconds {
+    /// `FoodProperties.Builder`'s default: the plain food's `1.6` seconds.
+    pub default_eat_seconds: f32,
+    /// What `FoodProperties.Builder.fast()` writes: `0.8` seconds.
+    pub fast_eat_seconds: f32,
+    /// The rule the derived food rows apply, as the generator spells it out
+    /// (`trunc(eat_seconds * 20)`).
+    pub ticks_rule: String,
+}
+
+impl FoodEatSeconds {
+    /// `(int) (eat_seconds * 20f)`: the ticks a food's component implies,
+    /// before any class override. `fast` selects the `fast()` default.
+    pub fn ticks(&self, fast: bool) -> u32 {
+        let seconds = if fast {
+            self.fast_eat_seconds
+        } else {
+            self.default_eat_seconds
+        };
+        (seconds * 20.0) as u32
+    }
+}
+
+/// One enchantment's `minecraft:crossbow_charge_time` contribution, as the
+/// shipped enchantment JSON declares it (`minecraft:linear`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChargeTimeReduction {
+    pub enchantment: String,
+    pub base: f32,
+    pub per_level_above_first: f32,
+    pub max_level: i64,
+}
+
+/// `item_use` + `crossbow_charge_enchantments`: the per-item answers to
+/// `ItemStack.getUseDuration` and `Item.getUseAnimation`.
+///
+/// Vanilla owns these in item *code* — the `minecraft:food` component's
+/// `eat_seconds * 20` for a plain consumable and a per-class override for every
+/// consumable and chargeable tool (`HoneyBottleItem` returns 40 where its food
+/// would give 32, `PotionItem` 32, `BowItem` 72000, `CrossbowItem` its charge
+/// duration plus 3). A Java-free client cannot execute that code, so this type
+/// indexes what the generator derived from the pinned jar; no item id appears
+/// here, and an item the table does not describe has no duration rather than a
+/// guessed one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ItemUseFacts {
+    food: FoodEatSeconds,
+    /// `CrossbowItem.getChargeDuration` with no charge-time modifier applied.
+    crossbow_charge_seconds: f32,
+    /// `Mth.floor(charge_seconds * 20)`: the divisor the hand's crossbow branch
+    /// uses at rest.
+    crossbow_charge_ticks: f32,
+    /// `CrossbowItem.getUseDuration` is the charge duration plus this tail.
+    crossbow_use_extra_ticks: f32,
+    charge_time_reductions: Vec<ChargeTimeReduction>,
+    /// Items whose `getUseDuration` reads the stack's own component data (the
+    /// goat horn's `minecraft:instrument`), so no tick count can be derived
+    /// without that stack. Vanilla's value with the component absent is 0, which
+    /// is what an absent row already means.
+    stack_dependent: Vec<String>,
+    entries: BTreeMap<String, ItemUse>,
+}
+
+impl ItemUseFacts {
+    /// The `minecraft:food` eat-seconds rule and its two defaults.
+    pub fn food(&self) -> &FoodEatSeconds {
+        &self.food
+    }
+
+    /// `CrossbowItem.getChargeDuration` before any charge-time modifier.
+    pub fn crossbow_charge_seconds(&self) -> f32 {
+        self.crossbow_charge_seconds
+    }
+
+    /// `Mth.floor(crossbow_charge_seconds * 20)`, the unenchanted divisor.
+    pub fn crossbow_charge_ticks(&self) -> f32 {
+        self.crossbow_charge_ticks
+    }
+
+    /// The tail `CrossbowItem.getUseDuration` adds to the charge duration.
+    pub fn crossbow_use_extra_ticks(&self) -> f32 {
+        self.crossbow_use_extra_ticks
+    }
+
+    /// Every `minecraft:crossbow_charge_time` effect the artifact ships.
+    pub fn charge_time_reductions(&self) -> &[ChargeTimeReduction] {
+        &self.charge_time_reductions
+    }
+
+    /// The artifact row for `item_id` (`minecraft:apple`), if it has one.
+    pub fn get(&self, item_id: &str) -> Option<&ItemUse> {
+        self.entries.get(item_id)
+    }
+
+    /// `ItemStack.getUseDuration` for `item_id`, or `None` when the item has no
+    /// duration (vanilla's default is 0 and such items are absent from the
+    /// artifact by construction).
+    pub fn use_duration_ticks(&self, item_id: &str) -> Option<f32> {
+        self.get(item_id).map(|row| row.use_ticks)
+    }
+
+    /// `Item.getUseAnimation` for `item_id`, `UseAnim::None` when unresolved.
+    pub fn use_anim(&self, item_id: &str) -> UseAnim {
+        self.get(item_id).map_or(UseAnim::None, |row| row.use_anim)
+    }
+
+    /// Items the artifact carries, for tests and diagnostics.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// `true` when the item's duration is stack component data this client does
+    /// not carry (vanilla's own default for such a stack is 0).
+    pub fn is_stack_dependent(&self, item_id: &str) -> bool {
+        self.stack_dependent.iter().any(|id| id == item_id)
+    }
+
+    /// The stack-dependent ids the artifact lists.
+    pub fn stack_dependent(&self) -> &[String] {
+        &self.stack_dependent
+    }
+
+    /// `CrossbowItem.getChargeDuration` for a stack whose `quick_charge` is at
+    /// `level`: `Mth.floor(modifyCrossbowChargingTime(stack, entity, base) * 20)`
+    /// where each `minecraft:crossbow_charge_time` effect adds its linear curve,
+    /// clamped at zero.
+    ///
+    /// Not wired into the hand yet: the client's held-item mirror carries the
+    /// item id only, so the stack's `minecraft:enchantments` component (and
+    /// therefore the level) is not available. Level 0 is the wired value.
+    pub fn crossbow_charge_ticks_for(&self, level: u32) -> f32 {
+        let mut seconds = self.crossbow_charge_seconds;
+        for reduction in &self.charge_time_reductions {
+            let level = i64::from(level).min(reduction.max_level);
+            if level <= 0 {
+                continue;
+            }
+            seconds += reduction.base + reduction.per_level_above_first * (level - 1) as f32;
+        }
+        (seconds.max(0.0) * 20.0).floor()
+    }
+}
+
 /// The parsed artifact.
 #[derive(Debug)]
 pub struct VisualFacts {
@@ -227,6 +458,7 @@ pub struct VisualFacts {
     wire_rgb: [u32; 16],
     tint_providers: Vec<TintProvider>,
     tint_by_block: BTreeMap<String, usize>,
+    item_use: ItemUseFacts,
 }
 
 impl VisualFacts {
@@ -256,7 +488,17 @@ impl VisualFacts {
             )));
         }
         let extractor_version = number(&root, "extractor_version")?;
+        if extractor_version != SUPPORTED_EXTRACTOR_VERSION {
+            return Err(FactsError::new(format!(
+                "extractor_version {extractor_version} is not the supported {SUPPORTED_EXTRACTOR_VERSION}"
+            )));
+        }
         let jar_sha1 = string(&root, "jar_sha1")?.to_owned();
+        if jar_sha1 != CLIENT_JAR_SHA1 {
+            return Err(FactsError::new(format!(
+                "artifact was derived from jar {jar_sha1}, this client reads {CLIENT_JAR_SHA1}"
+            )));
+        }
         let source = FactsSource {
             path: path.to_path_buf(),
             format,
@@ -281,6 +523,8 @@ impl VisualFacts {
             "dyed_entity_textures",
             "redstone_wire_tint",
             "block_tint_providers",
+            "item_use",
+            "crossbow_charge_enchantments",
         ] {
             let named = derivation.iter().any(|(name, value)| {
                 name == section && value.as_str().is_some_and(|tier| !tier.is_empty())
@@ -301,6 +545,10 @@ impl VisualFacts {
         let wire_rgb = parse_wire(root.get("redstone_wire_tint").unwrap())?;
         let (tint_providers, tint_by_block) =
             parse_tint_providers(root.get("block_tint_providers").unwrap())?;
+        let item_use = parse_item_use(
+            root.get("item_use").unwrap(),
+            root.get("crossbow_charge_enchantments").unwrap(),
+        )?;
         Ok(Self {
             source,
             dyes,
@@ -311,6 +559,7 @@ impl VisualFacts {
             wire_rgb,
             tint_providers,
             tint_by_block,
+            item_use,
         })
     }
 
@@ -434,6 +683,11 @@ impl VisualFacts {
     pub fn tint_providers(&self) -> &[TintProvider] {
         &self.tint_providers
     }
+
+    /// The per-item use duration and animation facts, from the same document.
+    pub fn item_use(&self) -> &ItemUseFacts {
+        &self.item_use
+    }
 }
 
 fn number(root: &JsonValue, key: &str) -> Result<u64, FactsError> {
@@ -446,6 +700,17 @@ fn string<'a>(root: &'a JsonValue, key: &str) -> Result<&'a str, FactsError> {
     root.get(key)
         .and_then(JsonValue::as_str)
         .ok_or_else(|| FactsError::new(format!("{key} is not a string")))
+}
+
+fn float(root: &JsonValue, key: &str) -> Result<f32, FactsError> {
+    let value = root
+        .get(key)
+        .and_then(JsonValue::as_f64)
+        .ok_or_else(|| FactsError::new(format!("{key} is not a number")))?;
+    if !value.is_finite() {
+        return Err(FactsError::new(format!("{key} is not finite")));
+    }
+    Ok(value as f32)
 }
 
 fn hex_color(text: &str, what: &str) -> Result<u32, FactsError> {
@@ -668,6 +933,166 @@ fn parse_tint_providers(
     Ok((providers, by_block))
 }
 
+/// `item_use` + `crossbow_charge_enchantments`, validated together because a
+/// crossbow row's tick count is its charge curve plus the derived tail.
+fn parse_item_use(
+    section: &JsonValue,
+    charge_section: &JsonValue,
+) -> Result<ItemUseFacts, FactsError> {
+    let food_block = section
+        .get("food")
+        .ok_or_else(|| FactsError::new("item_use: no food block"))?;
+    let food = FoodEatSeconds {
+        default_eat_seconds: float(food_block, "default_eat_seconds")?,
+        fast_eat_seconds: float(food_block, "fast_eat_seconds")?,
+        ticks_rule: string(food_block, "ticks")?.to_owned(),
+    };
+    if food.default_eat_seconds <= 0.0 || food.fast_eat_seconds <= 0.0 {
+        return Err(FactsError::new(
+            "item_use: the food defaults are not positive",
+        ));
+    }
+    // The two defaults are the plain food and the `fast()` one; equal or
+    // inverted values mean the derivation lost the distinction.
+    if food.default_eat_seconds <= food.fast_eat_seconds {
+        return Err(FactsError::new(
+            "item_use: the plain food default is not longer than the fast one",
+        ));
+    }
+    if food.ticks_rule.is_empty() {
+        return Err(FactsError::new(
+            "item_use: the food block names no tick rule",
+        ));
+    }
+    let crossbow = section
+        .get("crossbow")
+        .ok_or_else(|| FactsError::new("item_use: no crossbow block"))?;
+    let crossbow_charge_seconds = float(crossbow, "charge_seconds")?;
+    let crossbow_charge_ticks = float(crossbow, "charge_ticks")?;
+    let crossbow_use_extra_ticks = float(crossbow, "use_duration_extra_ticks")?;
+    if crossbow_charge_seconds <= 0.0
+        || crossbow_charge_ticks < 1.0
+        || crossbow_use_extra_ticks < 0.0
+    {
+        return Err(FactsError::new(
+            "item_use: the crossbow charge is not a positive duration",
+        ));
+    }
+    let rows = section
+        .get("entries")
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| FactsError::new("item_use: no entries array"))?;
+    let mut entries: BTreeMap<String, ItemUse> = BTreeMap::new();
+    let mut previous: Option<&str> = None;
+    for row in rows {
+        let id = string(row, "id")?;
+        // The generator emits one sorted, unique row per item; a hand edit that
+        // repeats or reorders an id would silently pick a winner.
+        if previous.is_some_and(|previous| previous >= id) {
+            return Err(FactsError::new(format!(
+                "item_use: {id} is out of order or repeated"
+            )));
+        }
+        previous = Some(id);
+        let ticks = float(row, "use_ticks")?;
+        if ticks <= 0.0 {
+            return Err(FactsError::new(format!(
+                "item_use: {id} has a non-positive use_ticks"
+            )));
+        }
+        let use_anim = row
+            .get("use_anim")
+            .and_then(JsonValue::as_str)
+            .and_then(UseAnim::parse)
+            .ok_or_else(|| FactsError::new(format!("item_use: {id} has no known use_anim")))?;
+        let source = string(row, "source")?;
+        if source.is_empty() {
+            return Err(FactsError::new(format!(
+                "item_use: {id} carries no derivation"
+            )));
+        }
+        entries.insert(
+            id.to_owned(),
+            ItemUse {
+                use_ticks: ticks,
+                use_anim,
+                source: source.to_owned(),
+            },
+        );
+    }
+    if entries.is_empty() {
+        return Err(FactsError::new("item_use: no entries"));
+    }
+    let mut stack_dependent = Vec::new();
+    for row in section
+        .get("stack_dependent")
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| FactsError::new("item_use: no stack_dependent array"))?
+    {
+        let id = string(row, "id")?;
+        if entries.contains_key(id) {
+            return Err(FactsError::new(format!(
+                "item_use: {id} is both resolved and stack-dependent"
+            )));
+        }
+        if string(row, "source")?.is_empty() {
+            return Err(FactsError::new(format!(
+                "item_use: stack-dependent {id} carries no derivation"
+            )));
+        }
+        stack_dependent.push(id.to_owned());
+    }
+    stack_dependent.sort();
+    stack_dependent.dedup();
+    let mut charge_time_reductions = Vec::new();
+    for row in charge_section
+        .as_array()
+        .ok_or_else(|| FactsError::new("crossbow_charge_enchantments: not an array"))?
+    {
+        if row.get("effect").and_then(JsonValue::as_str) != Some(CROSSBOW_CHARGE_EFFECT) {
+            continue;
+        }
+        // `getChargeDuration` applies every charge-time modifier as an
+        // addition. An operation or curve this client cannot reproduce is
+        // refused instead of being folded into the linear formula.
+        if row.get("operation").and_then(JsonValue::as_str) != Some("minecraft:add") {
+            return Err(FactsError::new(format!(
+                "{CROSSBOW_CHARGE_EFFECT} uses an operation this client does not model"
+            )));
+        }
+        if row.get("value_type").and_then(JsonValue::as_str) != Some("minecraft:linear") {
+            return Err(FactsError::new(format!(
+                "{CROSSBOW_CHARGE_EFFECT} uses a value type this client does not model"
+            )));
+        }
+        charge_time_reductions.push(ChargeTimeReduction {
+            enchantment: string(row, "enchantment")?.to_owned(),
+            base: float(row, "base")?,
+            per_level_above_first: float(row, "per_level_above_first")?,
+            max_level: row
+                .get("max_level")
+                .and_then(JsonValue::as_i64)
+                .ok_or_else(|| {
+                    FactsError::new(format!("{CROSSBOW_CHARGE_EFFECT} has no max_level"))
+                })?,
+        });
+    }
+    if charge_time_reductions.is_empty() {
+        return Err(FactsError::new(format!(
+            "crossbow_charge_enchantments carries no {CROSSBOW_CHARGE_EFFECT} effect"
+        )));
+    }
+    Ok(ItemUseFacts {
+        food,
+        crossbow_charge_seconds,
+        crossbow_charge_ticks,
+        crossbow_use_extra_ticks,
+        charge_time_reductions,
+        stack_dependent,
+        entries,
+    })
+}
+
 /// A process-wide cache slot: either the validated facts or why they are absent.
 enum Slot {
     Loaded(&'static VisualFacts),
@@ -761,13 +1186,47 @@ fn report(reason: &str) {
 pub(crate) mod test_fixture {
     use super::*;
 
+    /// The two `item_use` sections, spelled the way the extractor emits them.
+    ///
+    /// `sentry_plain` and `sentry_fast` are the two food defaults with the
+    /// artifact's own `trunc(eat_seconds * 20)` rule applied, `sentry_override`
+    /// is a class that answers its own duration, and `sentry_charge` is a charge
+    /// duration plus the tail. The ids are sorted, as the extractor emits them.
+    const ITEM_USE_SECTIONS: &str = r#",
+         "item_use": {
+           "food": {"default_eat_seconds": 1.6, "fast_eat_seconds": 0.8,
+                    "ticks": "trunc(eat_seconds * 20)"},
+           "crossbow": {"charge_seconds": 1.25, "charge_ticks": 25,
+                        "use_duration_extra_ticks": 3},
+           "entries": [
+             {"id": "minecraft:sentry_charge", "use_ticks": 28, "use_anim": "CROSSBOW",
+              "source": "sentry: the charge duration plus the tail"},
+             {"id": "minecraft:sentry_fast", "use_ticks": 16, "use_anim": "EAT",
+              "source": "sentry: the fast food default"},
+             {"id": "minecraft:sentry_override", "use_ticks": 40, "use_anim": "DRINK",
+              "source": "sentry: the class override"},
+             {"id": "minecraft:sentry_plain", "use_ticks": 32, "use_anim": "EAT",
+              "source": "sentry: the plain food default"}
+           ],
+           "stack_dependent": [
+             {"id": "minecraft:sentry_dependent", "use_anim": "TOOT_HORN",
+              "source": "sentry: the stack's own component data"}
+           ]
+         },
+         "crossbow_charge_enchantments": [
+           {"enchantment": "minecraft:sentry_quick",
+            "effect": "minecraft:crossbow_charge_time",
+            "operation": "minecraft:add", "value_type": "minecraft:linear",
+            "base": -0.25, "per_level_above_first": -0.25, "max_level": 3}
+         ]"#;
+
     /// The smallest document the reader accepts, mirroring the extractor's
     /// shape.
     ///
     /// Every content value is a sentinel on purpose: a consumer that still
-    /// carries a hand-written dye, tint or effect table cannot produce
-    /// `sentry3`, `entity/bed/sentry3` or `sentry_effect0`, so a test that
-    /// asserts them is asserting the data path.
+    /// carries a hand-written dye, tint, effect or item-use table cannot produce
+    /// `sentry3`, `entity/bed/sentry3` or `sentry_plain`'s 32 ticks, so a test
+    /// that asserts them is asserting the data path.
     pub(crate) fn artifact() -> String {
         let dyes: Vec<String> = (0..16)
         .map(|id| {
@@ -797,10 +1256,12 @@ pub(crate) mod test_fixture {
             .collect();
         format!(
         "{{\"format\":{SUPPORTED_FORMAT},\"minecraft\":\"{MINECRAFT}\",\
-         \"jar_sha1\":\"00\",\"generated_by\":\"{GENERATOR}\",\"extractor_version\":1,\
+         \"jar_sha1\":\"{CLIENT_JAR_SHA1}\",\"generated_by\":\"{GENERATOR}\",\
+         \"extractor_version\":{SUPPORTED_EXTRACTOR_VERSION},\
          \"derivation\":{{\"dyes\":\"bytecode\",\"mob_effects\":\"bytecode\",\
          \"dyed_entity_textures\":\"resource\",\"redstone_wire_tint\":\"bytecode\",\
-         \"block_tint_providers\":\"bytecode\"}},\
+         \"block_tint_providers\":\"bytecode\",\"item_use\":\"bytecode\",\
+         \"crossbow_charge_enchantments\":\"resource\"}},\
          \"dyes\":{{\"order\":[],\"entries\":[{}]}},\
          \"mob_effects\":{{\"entries\":[{}]}},\
          \"dyed_entity_textures\":{{\"bed\":{{\"pattern\":\"entity/bed/{{dye}}\",\"by_dye\":{{{}}}}},\
@@ -811,12 +1272,13 @@ pub(crate) mod test_fixture {
          {{\"blocks\":[\"test_lily\"],\"kinds\":[\"constant\"],\"constants\":[\"#FF71C35C\",\"#FF208030\"],\"tint_index_gate\":false,\"returns_missing\":false}},\
          {{\"blocks\":[\"test_wire\"],\"kinds\":[\"redstone_power\"],\"constants\":[],\"tint_index_gate\":false,\"returns_missing\":false}},\
          {{\"blocks\":[\"test_petals\"],\"kinds\":[\"grass\",\"tint_index_negative\"],\"constants\":[],\"tint_index_gate\":true,\"returns_missing\":true}},\
-         {{\"blocks\":[\"test_stem\"],\"kinds\":[\"stem_age\"],\"constants\":[],\"tint_index_gate\":false,\"returns_missing\":false}}]}}",
+         {{\"blocks\":[\"test_stem\"],\"kinds\":[\"stem_age\"],\"constants\":[],\"tint_index_gate\":false,\"returns_missing\":false}}]{item_use_sections}}}",
         dyes.join(","),
         effects.join(","),
         beds.join(","),
         shulkers.join(","),
-        wire.join(",")
+        wire.join(","),
+        item_use_sections = ITEM_USE_SECTIONS
     )
     }
 }
@@ -911,5 +1373,139 @@ mod tests {
     fn a_present_but_broken_artifact_fails_closed() {
         assert!(VisualFacts::parse("{}", Path::new("x")).is_err());
         assert!(VisualFacts::parse("not json", Path::new("x")).is_err());
+        // Both header pins are the item-use lane's fail-closed check: another
+        // jar's classes or another generator epoch answer different numbers.
+        let other_jar = artifact().replace(CLIENT_JAR_SHA1, "0".repeat(40).as_str());
+        assert!(VisualFacts::parse(&other_jar, Path::new("x")).is_err());
+        let other_epoch = artifact().replacen(
+            &format!("\"extractor_version\":{SUPPORTED_EXTRACTOR_VERSION}"),
+            "\"extractor_version\":1",
+            1,
+        );
+        assert!(VisualFacts::parse(&other_epoch, Path::new("x")).is_err());
+    }
+
+    #[test]
+    fn item_use_rows_apply_the_food_rule_and_the_class_overrides() {
+        let facts = parsed();
+        let item_use = facts.item_use();
+        let food = item_use.food();
+        // The tick counts are the artifact's rule applied to the artifact's
+        // two defaults: `trunc(1.6 * 20)` and `trunc(0.8 * 20)`.
+        assert_eq!(food.ticks(false), 32);
+        assert_eq!(food.ticks(true), 16);
+        assert_eq!(food.ticks_rule, "trunc(eat_seconds * 20)");
+        assert_eq!(
+            item_use.use_duration_ticks("minecraft:sentry_plain"),
+            Some(32.0)
+        );
+        assert_eq!(
+            item_use.use_duration_ticks("minecraft:sentry_fast"),
+            Some(16.0)
+        );
+        assert_eq!(
+            item_use.use_duration_ticks("minecraft:sentry_fast"),
+            Some(food.ticks(true) as f32)
+        );
+        // A class override is not the food rule: this one's food would give 32.
+        assert_eq!(
+            item_use.use_duration_ticks("minecraft:sentry_override"),
+            Some(40.0)
+        );
+        assert_ne!(
+            item_use.use_duration_ticks("minecraft:sentry_override"),
+            Some(food.ticks(false) as f32)
+        );
+        assert_eq!(
+            item_use.use_anim("minecraft:sentry_override"),
+            UseAnim::Drink
+        );
+        assert_eq!(item_use.use_anim("minecraft:sentry_plain"), UseAnim::Eat);
+        // Every row keeps the derivation that produced it.
+        let row = item_use.get("minecraft:sentry_plain").expect("row");
+        assert!(!row.source.is_empty());
+        // An item with no duration is absent, and an unresolved one is not 0.
+        assert_eq!(item_use.use_duration_ticks("minecraft:sentry_absent"), None);
+        assert_eq!(item_use.use_anim("minecraft:sentry_absent"), UseAnim::None);
+        // The stack-dependent ids are named rather than given an invented value.
+        assert_eq!(
+            item_use.stack_dependent(),
+            ["minecraft:sentry_dependent".to_owned()]
+        );
+        assert!(item_use.is_stack_dependent("minecraft:sentry_dependent"));
+        assert_eq!(
+            item_use.use_duration_ticks("minecraft:sentry_dependent"),
+            None
+        );
+        assert_eq!(item_use.len(), 4);
+    }
+
+    #[test]
+    fn crossbow_curve_comes_from_the_enchantment_row() {
+        let facts = parsed();
+        let item_use = facts.item_use();
+        assert_eq!(item_use.crossbow_charge_seconds(), 1.25);
+        assert_eq!(item_use.crossbow_charge_ticks(), 25.0);
+        assert_eq!(item_use.crossbow_use_extra_ticks(), 3.0);
+        // `CrossbowItem.getUseDuration` is the charge duration plus the tail.
+        assert_eq!(
+            item_use.use_duration_ticks("minecraft:sentry_charge"),
+            Some(item_use.crossbow_charge_ticks() + item_use.crossbow_use_extra_ticks())
+        );
+        // `floor((1.25 - 0.25 * level) * 20)`, clamped at the effect's max level.
+        assert_eq!(item_use.crossbow_charge_ticks_for(0), 25.0);
+        assert_eq!(item_use.crossbow_charge_ticks_for(1), 20.0);
+        assert_eq!(item_use.crossbow_charge_ticks_for(2), 15.0);
+        assert_eq!(item_use.crossbow_charge_ticks_for(3), 10.0);
+        assert_eq!(item_use.crossbow_charge_ticks_for(9), 10.0);
+        assert_eq!(item_use.charge_time_reductions().len(), 1);
+        assert_eq!(
+            item_use.charge_time_reductions()[0].enchantment,
+            "minecraft:sentry_quick"
+        );
+    }
+
+    #[test]
+    fn item_use_section_is_validated_not_absorbed() {
+        let cases = [
+            // A hand-edited tick count: vanilla's default is 0, so a row is
+            // positive or it is not a row.
+            (r#""use_ticks": 32"#, r#""use_ticks": 0"#),
+            // An animation this client does not model.
+            (r#""use_anim": "EAT""#, r#""use_anim": "CHEW""#),
+            // A row that lost its derivation.
+            (
+                "\"source\": \"sentry: the class override\"",
+                "\"source\": \"\"",
+            ),
+            // Rows out of order: one item would silently win.
+            (
+                r#""id": "minecraft:sentry_plain""#,
+                r#""id": "minecraft:sentry_aaa""#,
+            ),
+            // An item listed as both resolved and stack-dependent.
+            (
+                r#""id": "minecraft:sentry_dependent", "use_anim": "TOOT_HORN""#,
+                r#""id": "minecraft:sentry_plain", "use_anim": "TOOT_HORN""#,
+            ),
+            // The two food defaults collapsed into one.
+            (r#""fast_eat_seconds": 0.8"#, r#""fast_eat_seconds": 1.6"#),
+            // A charge-time effect this client cannot reproduce.
+            (
+                r#""operation": "minecraft:add""#,
+                r#""operation": "minecraft:multiply""#,
+            ),
+        ];
+        for (needle, replacement) in cases {
+            let tampered = artifact().replacen(needle, replacement, 1);
+            assert_ne!(tampered, artifact(), "the fixture has no {needle}");
+            assert!(
+                VisualFacts::parse(&tampered, Path::new("x")).is_err(),
+                "{needle} -> {replacement} must be refused"
+            );
+        }
+        // Without the section the derivation check fires first.
+        let missing = artifact().replace(r#""item_use": {"#, r#""item_use_unused": {"#);
+        assert!(VisualFacts::parse(&missing, Path::new("x")).is_err());
     }
 }

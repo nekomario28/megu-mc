@@ -3,29 +3,29 @@
 //! consumes them.
 //!
 //! The durations are not constants of this client: they are the derived
-//! `item_use` rows of `assets/vanilla_graphics_facts_1211.json`, so honey bottle
-//! is 40 ticks where an apple is 32 and dried kelp is 16. These tests prove the
-//! production seam (`LiveSession::begin_item_use` -> `FirstPersonViewmodel` ->
-//! `viewmodel_transform_chain`) reports and draws that per-item timing, not one
-//! shared window.
+//! `item_use` rows of the pinned graphics-facts artifact, so honey bottle is 40
+//! ticks where an apple is 32 and dried kelp is 16. `megu_client::visual_facts`
+//! is that artifact's only reader, and these tests go through it — the fixture
+//! below is a whole document because the reader validates the file as one, not
+//! because the hand needs the other sections.
+//!
+//! The production seam is `LiveSession::adopt_installed_item_use_facts` ->
+//! `FirstPersonViewmodel` -> `viewmodel_transform_chain`; the session-level
+//! tests pin that path with the fixture attached, and prove it reports and draws
+//! per-item timing rather than one shared window.
 
-use std::sync::Arc;
-
+use megu_client::visual_facts::{UseAnim, VisualFacts};
 use megu_client_gpu::live_session::LiveSession;
 use megu_client_gpu::renderer::{FirstPersonUseKind, FirstPersonViewmodel};
-use megu_client_gpu::vanilla_use_facts::{ItemUseFacts, UseAnim};
 use megu_client_gpu::viewmodel_pass::{viewmodel_transform_chain, ArmModel, HandTransformOp};
 
-/// A fixture artifact shaped exactly like the generator's output: the pinned
-/// header, the food defaults it derived, the crossbow block, one row per
+/// The two sections this test is about, shaped exactly like the generator's
+/// output: the food defaults it derived, the crossbow block, one row per
 /// hand-relevant item, and the Quick Charge effect the jar's datapack ships.
-const FIXTURE: &str = r#"{
-  "format": 1,
-  "minecraft": "1.21.1",
-  "jar_sha1": "30c73b1c5da787909b2f73340419fdf13b9def88",
-  "generated_by": "tools/vanilla_graphics_facts.py",
-  "extractor_version": 2,
-  "mappings_sha256": "140c47931cccc8fc9e4c22d7603e2d714d1a953a146f51ea7397d95c955536ec",
+/// `apple`/`dried_kelp` are the two food defaults with the artifact's own
+/// `trunc(eat_seconds * 20)` rule applied; `crossbow` is its charge duration
+/// plus the tail.
+const ITEM_USE: &str = r#"
   "item_use": {
     "food": {"default_eat_seconds": 1.6, "fast_eat_seconds": 0.8,
              "ticks": "trunc(eat_seconds * 20)"},
@@ -58,17 +58,84 @@ const FIXTURE: &str = r#"{
      "base": -0.25,
      "per_level_above_first": -0.25,
      "max_level": 3}
-  ]
-}"#;
+  ]"#;
 
-fn facts() -> Arc<ItemUseFacts> {
-    Arc::new(ItemUseFacts::parse(FIXTURE).expect("fixture artifact parses"))
+/// The sections this file does not assert, present because the reader requires
+/// the whole document: 16 dyes in declaration order, one effect, one dyed bed
+/// and shulker sheet, the 16 wire colours `RedStoneWireBlock.getColorForPower`
+/// produces (self-checked on load), and one `BlockColors` registration.
+const REMAINING_SECTIONS: &str = r##",
+  "dyes": {"order": [], "entries": [
+    {"id":0,"name":"sentry0","sRGB":"#000000"},
+    {"id":1,"name":"sentry1","sRGB":"#000000"},
+    {"id":2,"name":"sentry2","sRGB":"#000000"},
+    {"id":3,"name":"sentry3","sRGB":"#000000"},
+    {"id":4,"name":"sentry4","sRGB":"#000000"},
+    {"id":5,"name":"sentry5","sRGB":"#000000"},
+    {"id":6,"name":"sentry6","sRGB":"#000000"},
+    {"id":7,"name":"sentry7","sRGB":"#000000"},
+    {"id":8,"name":"sentry8","sRGB":"#000000"},
+    {"id":9,"name":"sentry9","sRGB":"#000000"},
+    {"id":10,"name":"sentry10","sRGB":"#000000"},
+    {"id":11,"name":"sentry11","sRGB":"#000000"},
+    {"id":12,"name":"sentry12","sRGB":"#000000"},
+    {"id":13,"name":"sentry13","sRGB":"#000000"},
+    {"id":14,"name":"sentry14","sRGB":"#000000"},
+    {"id":15,"name":"sentry15","sRGB":"#000000"}
+  ]},
+  "mob_effects": {"entries": [
+    {"id": "speed", "sprite": "sentry_sprite", "category": "BENEFICIAL", "rgb": "#000000"}
+  ]},
+  "dyed_entity_textures": {
+    "bed": {"pattern": "entity/bed/{dye}", "by_dye": {"sentry0": "entity/bed/sentry0"}},
+    "shulker": {"pattern": "entity/shulker/shulker_{dye}",
+                "by_dye": {"sentry0": "entity/shulker/shulker_sentry0"}}
+  },
+  "redstone_wire_tint": {"rgb": [
+    "#4C0000", "#700000", "#7A0000", "#840000", "#8E0000", "#990000", "#A30000",
+    "#AD0000", "#B70000", "#C10000", "#CC0000", "#D60000", "#E00000", "#EA0600",
+    "#F41B00", "#FF3200"
+  ]},
+  "block_tint_providers": [
+    {"blocks": ["sentry_grass"], "kinds": ["grass"], "constants": [],
+     "tint_index_gate": false, "returns_missing": false}
+  ],"##;
+
+/// A whole artifact document with the two sections above, and the pinned header
+/// the reader demands.
+fn artifact() -> String {
+    format!(
+        r#"{{"format":{format},"minecraft":"{minecraft}","jar_sha1":"{jar_sha1}",
+  "generated_by":"{generator}","extractor_version":{extractor_version},
+  "derivation":{{"dyes":"bytecode","mob_effects":"bytecode",
+  "dyed_entity_textures":"resource","redstone_wire_tint":"bytecode",
+  "block_tint_providers":"bytecode","item_use":"bytecode",
+  "crossbow_charge_enchantments":"resource"}}{remaining}{item_use}}}"#,
+        format = megu_client::visual_facts::SUPPORTED_FORMAT,
+        minecraft = megu_client::visual_facts::MINECRAFT,
+        jar_sha1 = megu_client::visual_facts::CLIENT_JAR_SHA1,
+        generator = megu_client::visual_facts::GENERATOR,
+        extractor_version = megu_client::visual_facts::SUPPORTED_EXTRACTOR_VERSION,
+        remaining = REMAINING_SECTIONS,
+        item_use = ITEM_USE
+    )
+}
+
+/// The fixture's facts, at the `'static` lifetime the session seam takes.
+///
+/// Leaking is the test's own business: production reads the process-wide value,
+/// which [`VisualFacts`] already leaks once per process.
+fn facts() -> &'static VisualFacts {
+    Box::leak(Box::new(
+        VisualFacts::parse(&artifact(), std::path::Path::new("fixture.json"))
+            .expect("fixture artifact parses"),
+    ))
 }
 
 /// A session with the fixture facts attached and `item` held in slot 0.
 fn session_using(item: &str) -> (LiveSession, FirstPersonViewmodel) {
     let mut live = LiveSession::offline_with_null_audio();
-    live.attach_item_use_facts(facts());
+    live.attach_item_use_facts(facts().item_use());
     live.hud.hotbar[0] = Some(item.to_owned());
     live.begin_item_use(LiveSession::MAIN_HAND, false);
     let vm = live.first_person_viewmodel(true, (0.0, 0.0));
@@ -81,73 +148,116 @@ fn chain(vm: &FirstPersonViewmodel) -> Vec<HandTransformOp> {
 
 #[test]
 fn artifact_rows_are_per_item_facts() {
-    let facts = facts();
-    assert_eq!(facts.use_duration_ticks("minecraft:apple"), Some(32.0));
-    assert_eq!(facts.use_duration_ticks("minecraft:dried_kelp"), Some(16.0));
-    assert_eq!(facts.use_duration_ticks("minecraft:honey_bottle"), Some(40.0));
-    assert_eq!(facts.use_duration_ticks("minecraft:potion"), Some(32.0));
+    let item_use = facts().item_use();
+    assert_eq!(item_use.use_duration_ticks("minecraft:apple"), Some(32.0));
+    assert_eq!(
+        item_use.use_duration_ticks("minecraft:dried_kelp"),
+        Some(16.0)
+    );
+    assert_eq!(
+        item_use.use_duration_ticks("minecraft:honey_bottle"),
+        Some(40.0)
+    );
+    assert_eq!(item_use.use_duration_ticks("minecraft:potion"), Some(32.0));
     // The honey bottle's own override beats its food's `eat_seconds`: its food
     // would give `trunc(1.6 * 20) = 32`, exactly what an apple reports.
     assert_ne!(
-        facts.use_duration_ticks("minecraft:honey_bottle"),
-        Some((facts.food.default_eat_seconds * 20.0) as f32)
+        item_use.use_duration_ticks("minecraft:honey_bottle"),
+        Some(item_use.food().ticks(false) as f32)
     );
     // `fast()` food is a different duration from the default one, from the same
-    // derivation rather than a second constant.
+    // rule rather than a second constant.
     assert_eq!(
-        facts.use_duration_ticks("minecraft:dried_kelp"),
-        Some((facts.food.fast_eat_seconds * 20.0) as f32)
+        item_use.use_duration_ticks("minecraft:dried_kelp"),
+        Some(item_use.food().ticks(true) as f32)
     );
-    assert_eq!(facts.use_anim("minecraft:honey_bottle"), UseAnim::Drink);
-    assert_eq!(facts.use_anim("minecraft:apple"), UseAnim::Eat);
+    assert_eq!(item_use.food().ticks(false), 32);
+    assert_eq!(item_use.food().ticks(true), 16);
+    assert_eq!(item_use.use_anim("minecraft:honey_bottle"), UseAnim::Drink);
+    assert_eq!(item_use.use_anim("minecraft:apple"), UseAnim::Eat);
     // An item with no duration is absent, and reads as unresolved rather than 0.
-    assert_eq!(facts.use_duration_ticks("minecraft:stick"), None);
-    assert_eq!(facts.use_anim("minecraft:stick"), UseAnim::None);
+    assert_eq!(item_use.use_duration_ticks("minecraft:stick"), None);
+    assert_eq!(item_use.use_anim("minecraft:stick"), UseAnim::None);
     // The goat horn's duration is the stack's instrument component, so the
     // artifact names it instead of inventing a tick count.
-    assert_eq!(facts.use_duration_ticks("minecraft:goat_horn"), None);
-    assert!(facts.is_stack_dependent("minecraft:goat_horn"));
-    assert_eq!(facts.stack_dependent(), ["minecraft:goat_horn".to_owned()]);
+    assert_eq!(item_use.use_duration_ticks("minecraft:goat_horn"), None);
+    assert!(item_use.is_stack_dependent("minecraft:goat_horn"));
+    assert_eq!(
+        item_use.stack_dependent(),
+        ["minecraft:goat_horn".to_owned()]
+    );
+    // Every row keeps the derivation that produced its tick count.
+    for id in [
+        "minecraft:apple",
+        "minecraft:honey_bottle",
+        "minecraft:crossbow",
+    ] {
+        assert!(
+            !item_use.get(id).expect(id).source.is_empty(),
+            "{id} must carry its source"
+        );
+    }
 }
 
 #[test]
 fn artifact_header_drift_fails_closed() {
     for (needle, replacement) in [
-        ("\"jar_sha1\": \"30c73b1c", "\"jar_sha1\": \"30c73b1d"),
-        ("\"extractor_version\": 2", "\"extractor_version\": 1"),
-        ("\"minecraft\": \"1.21.1\"", "\"minecraft\": \"1.21.2\""),
+        (
+            "30c73b1c5da787909b2f73340419fdf13b9def88",
+            "30c73b1c5da787909b2f73340419fdf13b9def89",
+        ),
+        ("\"extractor_version\":2", "\"extractor_version\":1"),
+        ("\"minecraft\":\"1.21.1\"", "\"minecraft\":\"1.21.2\""),
     ] {
-        let tampered = FIXTURE.replace(needle, replacement);
-        assert_ne!(tampered, FIXTURE, "fixture has no {needle}");
-        let error = ItemUseFacts::parse(&tampered).expect_err("drifted header must fail");
+        let tampered = artifact().replace(needle, replacement);
+        assert_ne!(tampered, artifact(), "fixture has no {needle}");
+        let error = VisualFacts::parse(&tampered, std::path::Path::new("x"))
+            .expect_err("drifted header must fail");
+        let message = error.to_string();
         assert!(
-            error.contains("30c73b1c") || error.contains("extractor_version")
-                || error.contains("minecraft"),
+            message.contains("30c73b1c")
+                || message.contains("extractor_version")
+                || message.contains("minecraft"),
+            "unexpected error: {message}"
+        );
+    }
+    for (needle, replacement, expected) in [
+        // Vanilla's default is 0, so a row is a positive duration or no row.
+        ("\"use_ticks\": 32", "\"use_ticks\": 0", "non-positive"),
+        (
+            "\"use_anim\": \"EAT\"",
+            "\"use_anim\": \"CHEW\"",
+            "use_anim",
+        ),
+    ] {
+        let tampered = artifact().replace(needle, replacement);
+        assert_ne!(tampered, artifact(), "fixture has no {needle}");
+        let error = VisualFacts::parse(&tampered, std::path::Path::new("x"))
+            .expect_err("a hand-edited row must fail");
+        assert!(
+            error.to_string().contains(expected),
             "unexpected error: {error}"
         );
     }
-    let zero = FIXTURE.replacen("\"use_ticks\": 32", "\"use_ticks\": 0", 1);
-    let error = ItemUseFacts::parse(&zero).expect_err("zero ticks must fail");
-    assert!(error.contains("non-positive"), "{error}");
-    let unknown = FIXTURE.replacen("\"use_anim\": \"EAT\"", "\"use_anim\": \"CHEW\"", 1);
-    let error = ItemUseFacts::parse(&unknown).expect_err("unknown anim must fail");
-    assert!(error.contains("use_anim"), "{error}");
 }
 
 #[test]
 fn crossbow_charge_time_comes_from_the_enchantment_rows() {
-    let facts = facts();
+    let item_use = facts().item_use();
     // Unenchanted: `Mth.floor(1.25 * 20)`.
-    assert_eq!(facts.crossbow_charge_ticks, 25.0);
-    assert_eq!(facts.crossbow_charge_ticks_for(0), 25.0);
+    assert_eq!(item_use.crossbow_charge_ticks(), 25.0);
+    assert_eq!(item_use.crossbow_charge_ticks_for(0), 25.0);
     // Quick Charge's `linear(base=-0.25, per_level_above_first=-0.25)`.
-    assert_eq!(facts.crossbow_charge_ticks_for(1), 20.0);
-    assert_eq!(facts.crossbow_charge_ticks_for(2), 15.0);
-    assert_eq!(facts.crossbow_charge_ticks_for(3), 10.0);
+    assert_eq!(item_use.crossbow_charge_ticks_for(1), 20.0);
+    assert_eq!(item_use.crossbow_charge_ticks_for(2), 15.0);
+    assert_eq!(item_use.crossbow_charge_ticks_for(3), 10.0);
     // `max_level` clamps, so an impossible level cannot go negative.
-    assert_eq!(facts.crossbow_charge_ticks_for(9), 10.0);
-    assert_eq!(facts.charge_time_reductions.len(), 1);
-    assert_eq!(facts.charge_time_reductions[0].enchantment, "minecraft:quick_charge");
+    assert_eq!(item_use.crossbow_charge_ticks_for(9), 10.0);
+    assert_eq!(item_use.charge_time_reductions().len(), 1);
+    assert_eq!(
+        item_use.charge_time_reductions()[0].enchantment,
+        "minecraft:quick_charge"
+    );
 }
 
 #[test]
@@ -164,7 +274,8 @@ fn session_reports_the_used_stacks_own_duration() {
         assert_eq!(vm.use_ticks, 0.0, "{item} has not consumed anything yet");
         live.release_item_use();
         assert_eq!(
-            live.first_person_viewmodel(true, (0.0, 0.0)).use_duration_ticks,
+            live.first_person_viewmodel(true, (0.0, 0.0))
+                .use_duration_ticks,
             0.0,
             "{item} stops reporting a duration once the use is released"
         );
@@ -178,7 +289,7 @@ fn session_reports_the_used_stacks_own_duration() {
     assert_eq!(vm.use_duration_ticks, 16.0);
     live.release_item_use();
 
-    // No artifact attached: unresolved, never a guessed 32.
+    // No facts attached: unresolved, never a guessed 32.
     let mut bare = LiveSession::offline_with_null_audio();
     bare.hud.hotbar[0] = Some("minecraft:apple".to_owned());
     bare.begin_item_use(LiveSession::MAIN_HAND, false);
@@ -187,8 +298,8 @@ fn session_reports_the_used_stacks_own_duration() {
     assert_eq!(vm.use_duration_ticks, 0.0);
     assert!(bare.item_use_facts().is_none());
 
-    // Without the artifact the same stack falls back to the name heuristic,
-    // which has no `kelp` substring: no pose, and still no invented duration.
+    // Without the facts the same stack falls back to the name heuristic, which
+    // has no `kelp` substring: no pose, and still no invented duration.
     bare.hud.hotbar[0] = Some("minecraft:dried_kelp".to_owned());
     bare.begin_item_use(LiveSession::MAIN_HAND, false);
     let kelp = bare.first_person_viewmodel(true, (0.0, 0.0));
@@ -202,8 +313,8 @@ fn chew_window_is_the_items_own_duration() {
     // Eight elapsed ticks is 8/32 = 0.25 of an apple use (remaining fraction
     // 0.75, inside the `fraction < 0.8` jiggle window) and 8/40 = 0.2 of a
     // honey bottle use (remaining fraction 0.8, at the edge). The same clock
-    // therefore puts the two consumables on different vanilla poses, which is
-    // the per-item timing the shared 1.6 s window could not express.
+    // therefore puts the two consumables on different vanilla poses, which
+    // the per-item timing is what the old shared 1.6 s window could not express.
     let (mut apple, mut apple_vm) = session_using("minecraft:apple");
     apple.tick_item_use(0.4);
     apple_vm.use_ticks = apple.first_person_viewmodel(true, (0.0, 0.0)).use_ticks;
@@ -268,7 +379,7 @@ fn chew_window_is_the_items_own_duration() {
 fn generated_artifact_matches_the_pinned_rows() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../assets/vanilla_graphics_facts_1211.json");
-    let Ok(artifact) = ItemUseFacts::load(&path) else {
+    let Ok(facts) = VisualFacts::load(&path) else {
         eprintln!(
             "skipped: {} is a local generator output (run \
              tools/vanilla_graphics_facts.py --write)",
@@ -276,24 +387,38 @@ fn generated_artifact_matches_the_pinned_rows() {
         );
         return;
     };
-    assert_eq!(artifact.use_duration_ticks("minecraft:apple"), Some(32.0));
-    assert_eq!(artifact.use_duration_ticks("minecraft:dried_kelp"), Some(16.0));
-    assert_eq!(artifact.use_duration_ticks("minecraft:honey_bottle"), Some(40.0));
-    assert_eq!(artifact.use_duration_ticks("minecraft:potion"), Some(32.0));
-    assert_eq!(artifact.use_duration_ticks("minecraft:milk_bucket"), Some(32.0));
-    assert_eq!(artifact.use_anim("minecraft:honey_bottle"), UseAnim::Drink);
-    assert_eq!(artifact.use_anim("minecraft:apple"), UseAnim::Eat);
+    let item_use = facts.item_use();
+    assert_eq!(item_use.use_duration_ticks("minecraft:apple"), Some(32.0));
+    assert_eq!(
+        item_use.use_duration_ticks("minecraft:dried_kelp"),
+        Some(16.0)
+    );
+    assert_eq!(
+        item_use.use_duration_ticks("minecraft:honey_bottle"),
+        Some(40.0)
+    );
+    assert_eq!(item_use.use_duration_ticks("minecraft:potion"), Some(32.0));
+    assert_eq!(
+        item_use.use_duration_ticks("minecraft:milk_bucket"),
+        Some(32.0)
+    );
+    assert_eq!(item_use.use_anim("minecraft:honey_bottle"), UseAnim::Drink);
+    assert_eq!(item_use.use_anim("minecraft:apple"), UseAnim::Eat);
     // The crossbow's `getUseDuration` is its charge duration plus the tail, and
     // the artifact's own charge block carries both terms.
-    assert_eq!(artifact.use_duration_ticks("minecraft:crossbow"), Some(28.0));
-    assert_eq!(artifact.crossbow_charge_ticks, 25.0);
-    assert_eq!(artifact.crossbow_use_extra_ticks, 3.0);
-    assert_eq!(artifact.crossbow_charge_ticks_for(0), 25.0);
-    assert_eq!(artifact.crossbow_charge_ticks_for(3), 10.0);
+    assert_eq!(
+        item_use.use_duration_ticks("minecraft:crossbow"),
+        Some(28.0)
+    );
+    assert_eq!(item_use.crossbow_charge_ticks(), 25.0);
+    assert_eq!(item_use.crossbow_use_extra_ticks(), 3.0);
+    assert_eq!(item_use.crossbow_charge_ticks_for(0), 25.0);
+    assert_eq!(item_use.crossbow_charge_ticks_for(3), 10.0);
     // The one item vanilla answers from stack data is named, not given a value.
-    assert!(artifact.is_stack_dependent("minecraft:goat_horn"));
-    assert_eq!(artifact.use_duration_ticks("minecraft:goat_horn"), None);
+    assert!(item_use.is_stack_dependent("minecraft:goat_horn"));
+    assert_eq!(item_use.use_duration_ticks("minecraft:goat_horn"), None);
     // Every row is a positive duration with a stated derivation and a vanilla
-    // use animation, and no row repeats an id.
-    assert!(artifact.len() >= 40, "{} rows", artifact.len());
+    // use animation.
+    assert!(item_use.len() >= 40, "{} rows", item_use.len());
+    assert!(!item_use.is_empty());
 }

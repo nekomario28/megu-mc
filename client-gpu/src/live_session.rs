@@ -3043,11 +3043,13 @@ pub struct LiveSession {
     /// [`Self::request_atlas_reload`].
     pub pending_atlas_pixels: Option<PendingAtlasPixels>,
     asset_bundle_tried: bool,
-    /// Per-item `getUseDuration`/`getUseAnimation` from the pinned
-    /// `assets/vanilla_graphics_facts_1211.json` artifact. `None` means the
-    /// artifact is absent or invalid, which the hand renders as "no eat pose"
-    /// rather than a guessed duration (audit HP-4).
-    item_use_facts: Option<std::sync::Arc<crate::vanilla_use_facts::ItemUseFacts>>,
+    /// Per-item `getUseDuration`/`getUseAnimation`, as the `item_use` section of
+    /// the pinned graphics-facts artifact. The artifact has one reader,
+    /// [`visual_facts`], so this is a reference into the process-wide parse
+    /// rather than a table of its own. `None` leaves the item's duration
+    /// unresolved, which the hand renders as "no eat pose" rather than a guessed
+    /// duration (audit HP-4).
+    item_use_facts: Option<&'static visual_facts::ItemUseFacts>,
     /// UI item-icon atlas (`item_id → uv` + RGBA) packed from the same
     /// decoded `assets/*/textures/{item,block}` sprites the block atlas
     /// pass consumed — `window.rs` uploads `rgba` once and keeps the uv
@@ -4098,7 +4100,7 @@ impl LiveSession {
         let mut session =
             Self::with_channels_and_sink(incoming, outgoing, AudioSinkKind::Auto, paths);
         session.client_view_distance = view_distance;
-        session.discover_item_use_facts();
+        session.adopt_installed_item_use_facts();
         session
     }
 
@@ -7266,16 +7268,15 @@ impl LiveSession {
     /// Vanilla answers this from item code: the `minecraft:food` component's
     /// `eat_seconds * 20` for a plain consumable and a per-class override for
     /// every consumable and chargeable tool, so honey bottle is 40 where an
-    /// apple is 32 and dried kelp is 16. That table is generated from the pinned
-    /// client jar into `assets/vanilla_graphics_facts_1211.json` and loaded by
-    /// [`crate::vanilla_use_facts`]; with no artifact attached the duration
-    /// stays unresolved and the `EAT`/`DRINK` branch draws no pose instead of a
-    /// guessed constant (audit HP-4).
+    /// apple is 32 and dried kelp is 16. The generator derives that table from
+    /// the pinned client jar and [`visual_facts`] is its only reader; with no
+    /// facts installed the duration stays unresolved and the `EAT`/`DRINK`
+    /// branch draws no pose instead of a guessed constant (audit HP-4).
     fn item_use_duration_ticks(&self) -> f32 {
         if !self.item_use.active {
             return 0.0;
         }
-        let Some(facts) = self.item_use_facts.as_deref() else {
+        let Some(facts) = self.item_use_facts else {
             return 0.0;
         };
         self.item_in_hand(self.item_use.hand)
@@ -7283,28 +7284,47 @@ impl LiveSession {
             .unwrap_or(0.0)
     }
 
-    /// Attach the pinned per-item use facts (the production constructors call
-    /// [`Self::discover_item_use_facts`]; tests attach a fixture).
-    pub fn attach_item_use_facts(
-        &mut self,
-        facts: std::sync::Arc<crate::vanilla_use_facts::ItemUseFacts>,
-    ) {
+    /// Attach per-item use facts for this session.
+    ///
+    /// The production constructors take the process-wide ones through
+    /// [`Self::adopt_installed_item_use_facts`]; this entry point exists so a
+    /// fixture can pin the hand's per-item rows without depending on whether the
+    /// checkout has generated the artifact.
+    pub fn attach_item_use_facts(&mut self, facts: &'static visual_facts::ItemUseFacts) {
         self.item_use_facts = Some(facts);
     }
 
-    /// The attached per-item use facts, if any.
-    pub fn item_use_facts(&self) -> Option<&crate::vanilla_use_facts::ItemUseFacts> {
-        self.item_use_facts.as_deref()
+    /// The per-item use facts this session reads, if any.
+    pub fn item_use_facts(&self) -> Option<&'static visual_facts::ItemUseFacts> {
+        self.item_use_facts
     }
 
-    /// Load `assets/vanilla_graphics_facts_1211.json` from the session paths.
+    /// Take the per-item use facts from the process-wide install.
     ///
-    /// A missing or invalid artifact is reported on stderr and leaves the facts
-    /// unresolved; it never fails the session.
-    pub fn discover_item_use_facts(&mut self) {
-        let facts = crate::vanilla_use_facts::discover(self.session_paths.game_dir.as_deref());
-        if let Some(facts) = facts {
-            self.attach_item_use_facts(std::sync::Arc::new(facts));
+    /// [`visual_facts`] parses the artifact once per process and every consumer
+    /// shares that value, so a session — or a reconnect — costs a reference
+    /// copy, not a second parse. When this session is the first consumer to run,
+    /// the install searches the game directory's `assets/` before the checkout
+    /// and the executable's ancestors, which is the discovery the session used
+    /// to do for itself. A missing or invalid artifact is reported on stderr and
+    /// leaves the facts unresolved; it never fails the session.
+    pub fn adopt_installed_item_use_facts(&mut self) {
+        self.item_use_facts = visual_facts::active().map(visual_facts::VisualFacts::item_use);
+        match (self.item_use_facts, visual_facts::active_source()) {
+            (Some(facts), Some(source)) => eprintln!(
+                "megu-client item use facts: {} ({} items, jar {}...)",
+                source.path.display(),
+                facts.len(),
+                source
+                    .jar_sha1
+                    .get(..8)
+                    .unwrap_or(source.jar_sha1.as_str())
+            ),
+            _ => eprintln!(
+                "megu-client item use facts: unavailable ({}); the hand draws no \
+                 eat/drink pose",
+                visual_facts::unavailable_reason().unwrap_or("no graphics-facts artifact")
+            ),
         }
     }
 
@@ -7318,7 +7338,6 @@ impl LiveSession {
     /// `melon`/`carrot_on_a_stick`, which have no use duration at all.
     fn first_person_use_kind(&self, name: &str) -> FirstPersonUseKind {
         self.item_use_facts
-            .as_deref()
             .and_then(|facts| facts.get(name))
             .map_or_else(
                 || use_kind_from_name(name),
@@ -15545,8 +15564,8 @@ fn surface_kind(world: &WorldState, pos: [i32; 3]) -> SurfaceKind {
 /// `Item.getUseAnimation` → the first-person pose it drives. `SPYGLASS`,
 /// `TOOT_HORN` and `BRUSH` have no hand pose in this client yet, so the scoping
 /// early return (not this kind) is what hides the hand for a spyglass.
-fn use_kind_from_anim(anim: crate::vanilla_use_facts::UseAnim) -> FirstPersonUseKind {
-    use crate::vanilla_use_facts::UseAnim;
+fn use_kind_from_anim(anim: visual_facts::UseAnim) -> FirstPersonUseKind {
+    use visual_facts::UseAnim;
     match anim {
         UseAnim::Eat => FirstPersonUseKind::Eat,
         UseAnim::Drink => FirstPersonUseKind::Drink,
