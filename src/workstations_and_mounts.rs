@@ -909,11 +909,40 @@ impl LoomMenu {
 const WM_MAP_POST_LOCK: i64 = 0;
 const WM_MAP_POST_SCALE: i64 = 1;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Server-side map data: vanilla `MapItemSavedData`.
+///
+/// The `map_id` component on the stack is the identity; everything the client renders — the
+/// colours, the scale, the locked flag and the dimension the map was drawn in — lives here.
+/// `colors` is shared so the per-tick copy of a state is an `Arc` bump, and
+/// `Arc::make_mut` in `map_update`'s caller is the only writer.
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct MapState {
     map_id: i64,
     scale: u8, // vanilla 0..=4
     locked: bool,
+    /// `MapItemSavedData.dimension`: `MapItem.update` returns immediately unless the carrier
+    /// stands in it.
+    dim: DimId,
+    /// `centerX`/`centerZ`: the block position the map's top-left pixel covers.
+    center_x: i32,
+    center_z: i32,
+    /// `colors[MAP_COLORS_LEN]`, `mapColor << 2 | brightness` at `x + y * MAP_SIDE`.
+    colors: Arc<[u8; MAP_COLORS_LEN]>,
+}
+
+impl MapState {
+    /// `MapItemSavedData.createFresh`: every pixel is `MapColor.NONE`, so a new map opens blank.
+    fn fresh(map_id: i64, dim: DimId, center_x: i32, center_z: i32) -> Self {
+        Self {
+            map_id,
+            scale: 0,
+            locked: false,
+            dim,
+            center_x,
+            center_z,
+            colors: Arc::new([0; MAP_COLORS_LEN]),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -942,7 +971,7 @@ impl CartographyMenu {
     fn map_valid(&self) -> bool {
         self.map.1 == 1
             && item_to_name(self.map.0) == Some("filled_map")
-            && self.map_state.is_some_and(|s| s.scale <= 4)
+            && self.map_state.as_ref().is_some_and(|s| s.scale <= 4)
     }
 
     // `CartographyTableMenu#setupResultSlot` builds `map.copyWithCount(n)`, so
@@ -958,23 +987,31 @@ impl CartographyMenu {
         if !self.map_valid() || self.addition.1 == 0 {
             return None;
         }
-        let state = self.map_state?;
+        let state = self.map_state.clone()?;
         match item_to_name(self.addition.0) {
             Some("paper") if !state.locked && state.scale < 4 => {
                 // Zoom-out consumes the old map; the fresh id lands at take
                 // time and the result carries the SCALE marker.
+                // `MapItemSavedData.scaled` is `createFresh` at `scale + 1`, so
+                // the zoomed map starts with no colours: the pixels are redrawn
+                // from the world at the coarser scale, not carried over.
                 let mut out = self.result_stack(1);
                 comp_set_varint(&mut out.2, COMP_MAP_POST_PROCESSING, WM_MAP_POST_SCALE);
-                Some((out, MapState { scale: state.scale + 1, ..state }))
+                let mut next = MapState::fresh(state.map_id, state.dim, state.center_x, state.center_z);
+                next.scale = state.scale + 1;
+                Some((out, next))
             }
             Some("map") => {
                 // Clone: two filled copies, same id and scale, no marker.
                 Some((self.result_stack(2), state))
             }
             Some("glass_pane") if !state.locked => {
+                // Locking keeps the drawn colours; `MapItem.update` stops scanning.
                 let mut out = self.result_stack(1);
                 comp_set_varint(&mut out.2, COMP_MAP_POST_PROCESSING, WM_MAP_POST_LOCK);
-                Some((out, MapState { locked: true, ..state }))
+                let mut locked = state;
+                locked.locked = true;
+                Some((out, locked))
             }
             _ => None,
         }
@@ -2285,10 +2322,13 @@ mod workstations_and_mounts_tests {
     #[test]
     fn cartography_zooms_clones_and_locks_maps() {
         assert_eq!(CartographyMenu::screen().0, 23);
-        let state = MapState { map_id: 7, scale: 2, locked: false };
+        let state = MapState {
+            scale: 2,
+            ..MapState::fresh(7, DimId::Overworld, 0, 0)
+        };
         // Zoom out on paper: scale + 1, fresh map id.
         let mut zoom = CartographyMenu::default();
-        zoom.set_map(st("filled_map", 1, Vec::new()), Some(state));
+        zoom.set_map(st("filled_map", 1, Vec::new()), Some(state.clone()));
         zoom.set_addition(st("paper", 4, Vec::new()));
         assert!(zoom.map_valid());
         assert!(zoom.preview().is_some());
@@ -2305,7 +2345,7 @@ mod workstations_and_mounts_tests {
         assert_eq!(zoom.addition.1, 3);
         // Clone on an empty map: two copies, same id and scale, no marker.
         let mut clone = CartographyMenu::default();
-        clone.set_map(st("filled_map", 1, Vec::new()), Some(state));
+        clone.set_map(st("filled_map", 1, Vec::new()), Some(state.clone()));
         clone.set_addition(st("map", 1, Vec::new()));
         let (out, out_state) = clone.take_result(99).unwrap();
         assert_eq!(out.1, 2);
@@ -2315,7 +2355,7 @@ mod workstations_and_mounts_tests {
         assert!(comp_varint(&out.2, COMP_MAP_POST_PROCESSING).is_none());
         // Lock on a glass pane keeps the id and marks the result LOCK.
         let mut lock = CartographyMenu::default();
-        lock.set_map(st("filled_map", 1, Vec::new()), Some(state));
+        lock.set_map(st("filled_map", 1, Vec::new()), Some(state.clone()));
         lock.set_addition(st("glass_pane", 1, Vec::new()));
         let (out, out_state) = lock.take_result(99).unwrap();
         assert_eq!(out.1, 1);
@@ -2331,25 +2371,25 @@ mod workstations_and_mounts_tests {
         comp_set_varint(&mut named.2, COMP_MAP_ID, 7);
         comp_set(&mut named.2, COMP_CUSTOM_NAME, vec![0x08, 0x03, b'b', b'o', b'a', b't']);
         let mut keep = CartographyMenu::default();
-        keep.set_map(named, Some(state));
+        keep.set_map(named, Some(state.clone()));
         keep.set_addition(st("map", 1, Vec::new()));
         let (out, _) = keep.take_result(99).unwrap();
         assert_eq!(out.1, 2);
         assert_eq!(comp_get(&out.2, COMP_CUSTOM_NAME).map(<[u8]>::len), Some(6));
         // Locked or max-scale maps refuse paper; glass refuses a locked map.
         for (state, add) in [
-            (MapState { locked: true, ..state }, "paper"),
-            (MapState { scale: 4, ..state }, "paper"),
-            (MapState { locked: true, ..state }, "glass_pane"),
+            (MapState { locked: true, ..state.clone() }, "paper"),
+            (MapState { scale: 4, ..state.clone() }, "paper"),
+            (MapState { locked: true, ..state.clone() }, "glass_pane"),
         ] {
             let mut menu = CartographyMenu::default();
-            menu.set_map(st("filled_map", 1, Vec::new()), Some(state));
+            menu.set_map(st("filled_map", 1, Vec::new()), Some(state.clone()));
             menu.set_addition(st(add, 1, Vec::new()));
             assert_eq!(menu.preview(), None);
         }
         // A stacked or non-filled input and a useless addition are rejected.
         let mut menu = CartographyMenu::default();
-        menu.set_map(st("filled_map", 2, Vec::new()), Some(state));
+        menu.set_map(st("filled_map", 2, Vec::new()), Some(state.clone()));
         menu.set_addition(st("paper", 1, Vec::new()));
         assert_eq!(menu.preview(), None);
         menu.set_map(st("stick", 1, Vec::new()), None);

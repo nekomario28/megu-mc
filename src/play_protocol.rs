@@ -824,49 +824,6 @@ fn open_horse_screen(me: &Client) {
     let _ = send_packet(&mut w, 0x13, content);
 }
 
-/// One `map_item_data` (0x2c) per held filled_map per connection: vanilla
-/// `MapItem.inventoryTick` pushes the saved render while the map state
-/// changes; the cartography-table path creates the `MapState`, so the first
-/// carry sends scale/locked plus an empty decoration list.
-fn map_data_sent() -> &'static Mutex<HashSet<(i32, i64)>> {
-    static SENT: OnceLock<Mutex<HashSet<(i32, i64)>>> = OnceLock::new();
-    SENT.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-fn send_held_map_data(me: &Client, held_slot: i16) {
-    let stack = me
-        .inv
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&held_player_menu_slot(held_slot))
-        .cloned();
-    let Some(stack) = stack else {
-        return;
-    };
-    let Some(state) = live_map_state(&stack) else {
-        return;
-    };
-    let Ok(map_id) = i32::try_from(state.map_id) else {
-        return;
-    };
-    if !map_data_sent()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert((me.eid, state.map_id))
-    {
-        return;
-    }
-    if let Some((_, payload)) =
-        encode_play_map_item_data(map_id, state.scale as i8, state.locked, Some(&[]), None)
-    {
-        let _ = send_packet(
-            &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
-            0x2c,
-            payload,
-        );
-    }
-}
-
 /// Name -> play-registry id resolvers for `update_tags` (0x78) member lists.
 /// Unknown members fail closed (skipped) exactly like `resolve_optional_tags`
 /// drops unresolvable optional entries.
@@ -15315,10 +15272,11 @@ fn forget_per_eid_state(eid: i32) {
     chat_ack_offsets().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
     chat_sessions().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
     client_cookies().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
-    map_data_sent()
+    // Map colour/decoration drain state dies with the connection.
+    map_holders()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .retain(|(holder, _)| *holder != eid);
+        .retain(|holder, _| holder.0 != eid);
     debug_sample_subscribers().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
     last_client_pongs().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
     client_abilities_flying().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);

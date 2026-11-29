@@ -2254,9 +2254,7 @@ mod block_entity_helpers {
         live_map_states().lock().unwrap_or_else(|e| e.into_inner()).insert(
             7,
             MapState {
-                map_id: 7,
-                scale: 0,
-                locked: false,
+                ..MapState::fresh(7, DimId::Overworld, 0, 0)
             },
         );
         assert!(click_block(&client, carto));
@@ -2284,11 +2282,10 @@ mod block_entity_helpers {
         let zoomed_id = comp_varint(&zoomed.2, WM_COMP_MAP_ID).unwrap();
         assert_ne!(zoomed_id, 7);
         assert_eq!(
-            live_map_states().lock().unwrap_or_else(|e| e.into_inner()).get(&zoomed_id).copied(),
+            live_map_states().lock().unwrap_or_else(|e| e.into_inner()).get(&zoomed_id).cloned(),
             Some(MapState {
-                map_id: zoomed_id,
                 scale: 1,
-                locked: false,
+                ..MapState::fresh(zoomed_id, DimId::Overworld, 0, 0)
             })
         );
 
@@ -2317,11 +2314,10 @@ mod block_entity_helpers {
         assert_eq!((locked.0, locked.1), (filled, 1));
         assert_eq!(comp_varint(&locked.2, WM_COMP_MAP_ID), Some(7));
         assert_eq!(
-            live_map_states().lock().unwrap_or_else(|e| e.into_inner()).get(&7).copied(),
+            live_map_states().lock().unwrap_or_else(|e| e.into_inner()).get(&7).cloned(),
             Some(MapState {
-                map_id: 7,
-                scale: 0,
                 locked: true,
+                ..MapState::fresh(7, DimId::Overworld, 0, 0)
             })
         );
 

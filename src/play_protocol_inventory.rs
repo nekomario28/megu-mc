@@ -6,9 +6,9 @@ fn play_c2s_held_item_slot(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPack
     if let Some(raw) = b.get(..2).and_then(|s| <[u8; 2]>::try_from(s).ok()) {
         held_slot = i16::from_be_bytes(raw).clamp(0, 8);
         *me.held.lock().unwrap_or_else(|e| e.into_inner()) = held_slot;
-        // `MapItem.inventoryTick`: a filled_map in the new main
-        // hand pushes its `map_item_data` once per map.
-        send_held_map_data(&me, held_slot);
+        // `MapItem.inventoryTick` needs no help here: the per-tick pass in
+        // `map_inventory_tick` already tracks the map in this slot, and the
+        // selection change only decides which slot it reads next tick.
     }
     *cx.held_slot = held_slot;
     PlayPacketControl::Handled

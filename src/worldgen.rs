@@ -515,6 +515,9 @@ pub(crate) struct DimensionFacts {
     pub(crate) height: i32,
     pub(crate) logical_height: i32,
     pub(crate) has_skylight: bool,
+    /// `dimension_type.has_ceiling`: the Nether's bedrock roof. `MapItem.update` halves its
+    /// pixel span in a ceiling dimension (`dwy.h()`), so the map pipeline reads it here.
+    pub(crate) has_ceiling: bool,
     pub(crate) bed_works: bool,
     pub(crate) respawn_anchor_works: bool,
     pub(crate) coordinate_scale: f64,
@@ -566,6 +569,7 @@ impl DimensionSpec {
             height: self.height,
             logical_height: self.logical_height,
             has_skylight: self.has_skylight,
+            has_ceiling: self.has_ceiling,
             bed_works: self.bed_works,
             respawn_anchor_works: self.respawn_anchor_works,
             coordinate_scale: self.coordinate_scale,
@@ -627,6 +631,13 @@ pub(crate) fn dimension_facts(dim: DimId) -> DimensionFacts {
         return facts;
     }
     dimension_spec(dim).map_or(UNREGISTERED_DIMENSION_FACTS, |spec| spec.facts())
+}
+
+/// `dimension_type.has_ceiling`: a bedrock/lid ceiling sits over the buildable window. The
+/// Nether answers yes, the Overworld and the End no, a custom dimension whatever its row
+/// declares. `MapItem.update` halves its pixel span here (`dwy.h()`).
+pub(crate) fn dim_has_ceiling(dim: DimId) -> bool {
+    dimension_facts(dim).has_ceiling
 }
 
 /// `dimension_type.bed_works`: a bed sets the spawn point and sleeps here. The Overworld
@@ -770,6 +781,7 @@ const OVERWORLD_DIMENSION_FACTS: DimensionFacts = DimensionFacts {
     height: 384,
     logical_height: 384,
     has_skylight: true,
+    has_ceiling: false,
     bed_works: true,
     respawn_anchor_works: false,
     coordinate_scale: 1.0,
@@ -783,6 +795,7 @@ const NETHER_DIMENSION_FACTS: DimensionFacts = DimensionFacts {
     height: 256,
     logical_height: 128,
     has_skylight: false,
+    has_ceiling: true,
     bed_works: false,
     respawn_anchor_works: true,
     coordinate_scale: 8.0,
@@ -795,6 +808,7 @@ const END_DIMENSION_FACTS: DimensionFacts = DimensionFacts {
     height: 256,
     logical_height: 256,
     has_skylight: false,
+    has_ceiling: false,
     bed_works: false,
     respawn_anchor_works: false,
     coordinate_scale: 1.0,
@@ -807,6 +821,7 @@ const UNREGISTERED_DIMENSION_FACTS: DimensionFacts = DimensionFacts {
     height: 256,
     logical_height: 256,
     has_skylight: false,
+    has_ceiling: false,
     bed_works: false,
     respawn_anchor_works: false,
     coordinate_scale: 1.0,

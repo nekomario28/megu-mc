@@ -12,8 +12,10 @@ collision box table per *state*. Both files are the same 1.21.1 export, so a fie
 `states` count is the whole state space and the values line up by state id.
 
 Fields that only the removed `assets/pblocks.json` carried (slipperiness, blast
-resistance, instrument, map colour, piston behaviour) are listed below as "removed":
-there is no data for them in the tree, and a consumer would need a new export.
+resistance, instrument, piston behaviour) are listed below as "removed": there is no
+data for them in the tree, and a consumer would need a new export. Map colour is the
+one former member of that list that has its own generated export now
+(`assets/map_colors_1211.json`, source `map_colors`).
 
   --list                     every field, with whether the server reads it and what
                              covering it would take
@@ -62,7 +64,11 @@ FIELDS = {
     "velocity_multiplier": ("removed", "honey/soul sand; pblocks.json removed"),
     "jump_velocity_multiplier": ("removed", "honey; pblocks.json removed"),
     "instrument": ("removed", "note block sound; pblocks.json removed"),
-    "map_color": ("removed", "map rendering; pblocks.json removed"),
+    "map_color": (
+        "map_colors",
+        "`BlockState.getMapColor` per state, read by src/map_data.rs from "
+        "`assets/map_colors_1211.json` (`tools/map_colors_from_jar.py`)",
+    ),
     "piston_behavior": ("removed", "pistons; pblocks.json removed"),
     "state_flags": ("states", "air/replaceable/liquid/solid/fluid bits; the registry reads only `replaceable`"),
     "side_flags": ("states", "full_sides bits; read by the registry"),
@@ -86,6 +92,10 @@ def load_states():
     return json.loads((ROOT / "assets" / "block_states_1211.json").read_text())
 
 
+def load_map_colors():
+    return json.loads((ROOT / "assets" / "map_colors_1211.json").read_text())
+
+
 def per_state(source, field):
     """state id -> value, for every state the asset covers."""
     out = {}
@@ -98,6 +108,8 @@ def per_state(source, field):
     elif source == "states":
         arr = load_states()[STATE_FILE_KEYS[field]]
         out = dict(enumerate(arr))
+    elif source == "map_colors":
+        out = dict(enumerate(load_map_colors()["state_colors"]))
     # source == "removed": the field has no data in the repository any more; it reports
     # zero coverage, which is the truth, and the --list note says why.
     return out

@@ -71,6 +71,7 @@ include!("commands_execute.rs");
 include!("teams_and_commands.rs");
 include!("menus_and_items.rs");
 include!("workstations_and_mounts.rs");
+include!("map_data.rs");
 include!("combat_and_health.rs");
 include!("play_protocol.rs");
 include!("lod_protocol.rs");
@@ -1642,6 +1643,12 @@ fn tick_environment_players(
 ) {
     // Player hunger and environmental damage.
     {
+        // `MapItem.inventoryTick` runs for every player before these survival passes: a
+        // creative or dead player still carries a live map, and the fill clock advances once
+        // per tick whether or not its colours changed.
+        for c in env_clients.iter() {
+            map_inventory_tick(c);
+        }
         let cls: &[Arc<Client>] = env_clients;
         for c in cls.iter() {
             let gm = *c.gm.lock().unwrap_or_else(|e| e.into_inner());

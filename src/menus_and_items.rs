@@ -5265,12 +5265,14 @@ fn unpack_loot_table_json_at(
                     seed,
                 ));
             let map_id = live_next_map_id();
+            // `ExplorationMapFunction` draws the map at the target column, in the origin's
+            // dimension and at the loot entry's zoom: fresh data with no colours yet.
+            let dim = origin.map_or(DimId::Overworld, |(d, ..)| d);
             live_map_states().lock().unwrap_or_else(|e| e.into_inner()).insert(
                 map_id,
                 MapState {
-                    map_id,
                     scale: zoom as u8,
-                    locked: false,
+                    ..MapState::fresh(map_id, dim, x, z)
                 },
             );
             let mut comps = Vec::new();
@@ -13734,7 +13736,9 @@ fn live_loom_result(menu: &LoomMenu) -> Stack {
 }
 
 // Server-side map data (vanilla MapItemSavedData): the filled_map stack carries
-// only its map_id component; scale and the locked flag live here keyed by it.
+// only its map_id component; the colours, scale, locked flag, dimension and
+// centre live here keyed by it. `src/map_data.rs` owns the colour pipeline and
+// the `MapItem.inventoryTick` driver.
 fn live_map_states() -> &'static LockedMap<i64, MapState> {
     static STATES: Registry<i64, MapState> = OnceLock::new();
     STATES.get_or_init(|| Mutex::new(HashMap::new()))
@@ -13758,17 +13762,45 @@ fn live_map_state(stack: &Stack) -> Option<MapState> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&map_id)
-            .copied()
+            .cloned()
             .map(|state| MapState {
                 locked: locked || state.locked,
                 ..state
             })
-            .unwrap_or(MapState {
-                map_id,
-                scale: 0,
-                locked,
+            .unwrap_or_else(|| {
+                // A stack with an id component but no stored data (a command-given map, or a
+                // map whose data was evicted). Vanilla's data is per dimension and centred where
+                // the map was drawn; without one there is nothing to centre on, so this stands
+                // in with the Overworld origin and is replaced by `live_map_state_carried` the
+                // first time the map is carried.
+                let mut fresh = MapState::fresh(map_id, DimId::Overworld, 0, 0);
+                fresh.locked = locked;
+                fresh
             }),
     )
+}
+
+/// The map's saved data as its carrier sees it. `MapItem.getSavedData` creates the data when the
+/// map is made; Megu creates it the first time a map is carried, centred on the carrier's block
+/// position and in the carrier's dimension, and keeps it from then on so the colours accumulate
+/// across ticks instead of restarting blank every tick.
+fn live_map_state_carried(stack: &Stack, dim: DimId, x: i32, z: i32) -> Option<MapState> {
+    let carried = live_map_state(stack)?;
+    let mut stored = live_map_states().lock().unwrap_or_else(|e| e.into_inner());
+    match stored.get(&carried.map_id) {
+        // The stack's `map_post_processing` can lock a map whose stored record predates it,
+        // which is why the record's own flag is not the only lock source.
+        Some(existing) => Some(MapState {
+            locked: existing.locked || carried.locked,
+            ..existing.clone()
+        }),
+        None => {
+            let mut fresh = MapState::fresh(carried.map_id, dim, x, z);
+            fresh.locked = carried.locked;
+            stored.insert(fresh.map_id, fresh.clone());
+            Some(fresh)
+        }
+    }
 }
 
 fn sync_live_menu(c: &Client, session: &mut LiveMenuSession, send_offers: bool) {
@@ -23764,7 +23796,7 @@ mod audit1_s3_tests {
         assert!(map_id >= 0);
         assert!(comp_get(&stack.2, COMP_MAP_DECORATIONS).is_some(), "filled_map carries decoration data");
         assert!(map_item_decorations(stack).is_some(), "decoration component is valid network NBT");
-        let state = live_map_states().lock().unwrap_or_else(|e| e.into_inner()).get(&map_id).copied();
+        let state = live_map_states().lock().unwrap_or_else(|e| e.into_inner()).get(&map_id).cloned();
         assert_eq!(state.map(|state| state.scale), Some(2), "the allocated map record uses the function zoom");
         live_map_states().lock().unwrap_or_else(|e| e.into_inner()).remove(&map_id);
     }
