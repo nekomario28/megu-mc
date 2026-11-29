@@ -127,7 +127,12 @@ impl VanillaBlockModelCatalog {
                     AssetKind::Blockstate if total_blockstates < MAX_BLOCKSTATE_DOCUMENTS => {
                         total_blockstates += 1;
                         if let Ok(definition) = BlockStateDef::parse(text) {
-                            catalog.blockstates.insert(id, definition);
+                            // The walk starts at the highest-priority layer, so
+                            // the first definition seen for an id is the one
+                            // that must win: a pack that restyles a state only
+                            // through `blockstates/` has to beat the vanilla
+                            // file even though its models stack below it.
+                            catalog.blockstates.entry(id).or_insert(definition);
                         }
                     }
                     _ => {}

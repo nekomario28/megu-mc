@@ -2519,21 +2519,30 @@ fn shape_box(
     }
 }
 
-/// Two crossing diagonal quads (the `CrossPlant` shape): quad `a` faces
-/// South, its reversed twin faces North, then the same pair offset by one
-/// block along x and z.
+/// Two crossing diagonal planes (the `CrossPlant` shape), matching Vanilla's
+/// `models/block/cross.json` silhouette: two thin planes from `0.8..15.2`
+/// model units on the block centre, y-rotated 45° with `rescale: true`, so
+/// each plane runs corner-to-corner through `(0.8, 0.8)..(15.2, 15.2)` and
+/// `(0.8, 15.2)..(15.2, 0.8)` in model units — a plant never spans the whole
+/// `0..1` cell. Quad `a` faces South, its reversed twin faces North, then
+/// the same pair on the other diagonal. The official baked catalog replaces
+/// this whenever it can resolve the state; this lane stays the last-resort
+/// approximation, and it keeps Vanilla's insets so a state without a model is
+/// never drawn larger than the real thing.
 fn cross_plant_quads(block: Block, cell: [f32; 3], light: Light, quads: &mut impl QuadSink) {
+    const CROSS_MIN: f32 = 0.8 / 16.0;
+    const CROSS_MAX: f32 = 15.2 / 16.0;
     let a = [
-        [cell[0], cell[1], cell[2]],
-        [cell[0] + 1.0, cell[1], cell[2] + 1.0],
-        [cell[0] + 1.0, cell[1] + 1.0, cell[2] + 1.0],
-        [cell[0], cell[1] + 1.0, cell[2]],
+        [cell[0] + CROSS_MIN, cell[1], cell[2] + CROSS_MIN],
+        [cell[0] + CROSS_MAX, cell[1], cell[2] + CROSS_MAX],
+        [cell[0] + CROSS_MAX, cell[1] + 1.0, cell[2] + CROSS_MAX],
+        [cell[0] + CROSS_MIN, cell[1] + 1.0, cell[2] + CROSS_MIN],
     ];
     let b = [
-        [cell[0] + 1.0, cell[1], cell[2]],
-        [cell[0], cell[1], cell[2] + 1.0],
-        [cell[0], cell[1] + 1.0, cell[2] + 1.0],
-        [cell[0] + 1.0, cell[1] + 1.0, cell[2]],
+        [cell[0] + CROSS_MIN, cell[1], cell[2] + CROSS_MAX],
+        [cell[0] + CROSS_MAX, cell[1], cell[2] + CROSS_MIN],
+        [cell[0] + CROSS_MAX, cell[1] + 1.0, cell[2] + CROSS_MIN],
+        [cell[0] + CROSS_MIN, cell[1] + 1.0, cell[2] + CROSS_MAX],
     ];
     shape_quad(block, Direction::South, a, light, quads);
     shape_quad(block, Direction::North, [a[3], a[2], a[1], a[0]], light, quads);

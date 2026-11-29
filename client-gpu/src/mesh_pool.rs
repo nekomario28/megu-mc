@@ -44,7 +44,7 @@ use megu_client_mesh::ffi::PackedVertex;
 use megu_client_mesh::vanilla_block_models::{BakedBlockStateCache, VanillaBlockModelCatalog};
 use megu_client_mesh::{
     build_and_pack_section_mesh, build_and_pack_section_mesh_with_baked_models, BakedTerrainFace,
-    BuiltSectionMesh, DirectionBuckets, HiZPyramid, SectionCoord, SectionMeshInput,
+    BuiltSectionMesh, DirectionBuckets, HiZPyramid, Quad, SectionCoord, SectionMeshInput,
     DIRECTION_BUCKETS,
 };
 
@@ -87,15 +87,19 @@ pub struct HiZSplatSection {
 /// full-cube model is compatible with the existing greedy terrain stream.
 pub type BlockAtlasSpriteLookup = Arc<dyn Fn(&str) -> Option<u32> + Send + Sync>;
 
-/// Baked-model terrain emitted beside one worker-built packed section mesh.
-/// The packed stream remains the legacy/representable terrain stream; this
+/// Shaped terrain emitted beside one worker-built packed section mesh. The
+/// packed stream remains the legacy/representable terrain stream; this
 /// sidecar preserves official model geometry that needs fractional positions,
-/// per-face UVs or a texture different from the state's representative sprite.
+/// per-face UVs or a texture different from the state's representative sprite
+/// (`faces`), plus every fallback quad the packed integer-grid format cannot
+/// represent (`unpacked`) — a plant's crossing diagonal planes above all,
+/// which the packer would otherwise flatten into a cardinal plane.
 #[derive(Debug)]
 pub struct BakedSectionMeshResult {
     pub coord: SectionCoord,
     pub revision: u64,
     pub faces: Vec<BakedTerrainFace>,
+    pub unpacked: Vec<Quad>,
 }
 
 #[derive(Clone)]
@@ -401,13 +405,16 @@ fn execute(
                     baked_scratch.epoch = config.epoch;
                 }
                 if let Some(cache) = baked_scratch.cache.as_mut() {
-                    let (built, faces) =
+                    let (built, faces, unpacked) =
                         build_and_pack_section_mesh_with_baked_models(&input, cache);
-                    let baked = (!faces.is_empty()).then_some(BakedSectionMeshResult {
-                        coord: built.coord,
-                        revision: built.revision,
-                        faces,
-                    });
+                    let baked = (!faces.is_empty() || !unpacked.is_empty()).then_some(
+                        BakedSectionMeshResult {
+                            coord: built.coord,
+                            revision: built.revision,
+                            faces,
+                            unpacked,
+                        },
+                    );
                     (MeshResult::SectionMesh { built }, baked)
                 } else {
                     (

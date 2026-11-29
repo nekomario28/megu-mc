@@ -3775,6 +3775,11 @@ pub struct GpuRenderer {
     /// `external_sections`; keyed by section and shared by `Arc`, so delta
     /// sync stays cheap and uploads are revision-gated.
     external_baked_sections: HashMap<SectionCoord, Arc<[BakedTerrainFace]>>,
+    /// Worker-produced fallback quads the packed format cannot carry (a
+    /// plant's crossing diagonal planes above all), mirrored on the same delta
+    /// stream as the baked faces so the external lane draws exactly the shaped
+    /// geometry the worker built.
+    external_unpacked_sections: HashMap<SectionCoord, Arc<[Quad]>>,
     /// CPU-side shaped-terrain draw entries, one opaque/cutout and one
     /// translucent entry per section when replacement geometry exists.
     shaped_terrain_bank: SubWorldRenderBank,
@@ -9579,6 +9584,7 @@ impl GpuRenderer {
             pending_uploads: BTreeMap::new(),
             external_sections: BTreeMap::new(),
             external_baked_sections: HashMap::new(),
+            external_unpacked_sections: HashMap::new(),
             shaped_terrain_bank: SubWorldRenderBank::new(),
             shaped_terrain_gpu: SubWorldGpuCache::new(),
             shaped_terrain_revisions: HashMap::new(),
@@ -11773,6 +11779,21 @@ impl GpuRenderer {
                     );
                 }
             }
+            if let Some(quads) = self.external_unpacked_sections.get(&coord).cloned() {
+                for quad in quads.iter() {
+                    append_unpacked_quad(
+                        &mut geometry,
+                        quad,
+                        |state, direction| {
+                            state_sprites
+                                .get(state as usize * Direction::ALL.len() + direction as usize)
+                                .copied()
+                                .unwrap_or(NO_FACE_SPRITE)
+                        },
+                        constant_ambient_light,
+                    );
+                }
+            }
         } else {
             if let Some(faces) = world.baked_terrain_faces(coord) {
                 for face in faces {
@@ -11883,6 +11904,8 @@ impl GpuRenderer {
             self.external_sections.clone_from(&live.external_sections);
             self.external_baked_sections
                 .clone_from(&live.baked_sections);
+            self.external_unpacked_sections
+                .clone_from(&live.unpacked_sections);
             live.discard_external_sections_delta();
             self.external_section_full_syncs += 1;
         } else if let Some(delta) = live.take_external_sections_delta() {
@@ -11893,9 +11916,11 @@ impl GpuRenderer {
             );
             if delta.cleared {
                 self.external_baked_sections.clear();
+                self.external_unpacked_sections.clear();
             }
             for coord in &delta.removals {
                 self.external_baked_sections.remove(coord);
+                self.external_unpacked_sections.remove(coord);
             }
             for coord in &delta.upserts {
                 if let Some(faces) = live.baked_sections.get(coord) {
@@ -11903,6 +11928,12 @@ impl GpuRenderer {
                         .insert(*coord, Arc::clone(faces));
                 } else {
                     self.external_baked_sections.remove(coord);
+                }
+                if let Some(quads) = live.unpacked_sections.get(coord) {
+                    self.external_unpacked_sections
+                        .insert(*coord, Arc::clone(quads));
+                } else {
+                    self.external_unpacked_sections.remove(coord);
                 }
             }
             self.external_section_delta_syncs += 1;

@@ -20,7 +20,41 @@ use megu_client_mesh::{Block, BlockShape, Light, MeshCache, Section, SectionCoor
 const STONE: u32 = 1;
 const STAIRS: u32 = 2;
 const FENCE: u32 = 3;
+const POPPY: u32 = 4;
 const COORD: SectionCoord = SectionCoord(0, 0, 0);
+
+/// Vanilla 1.21.1 `assets/minecraft/models/block/cross.json`, verbatim except
+/// for the concrete `cross` texture the flower models normally supply: two
+/// thin planes from `0.8..15.2` on the block centre, y-rotated 45° with
+/// `rescale: true`, shade off on both sides and ambient occlusion disabled.
+/// Reproducing it here keeps the official cross geometry under test without
+/// a client JAR, and any drift from vanilla geometry makes these tests fail.
+const VANILLA_CROSS: &str = r##"{
+    "ambientocclusion": false,
+    "textures": { "cross": "minecraft:block/poppy" },
+    "elements": [
+        {
+            "from": [0.8, 0, 8],
+            "to": [15.2, 16, 8],
+            "rotation": { "origin": [8, 8, 8], "axis": "y", "angle": 45, "rescale": true },
+            "shade": false,
+            "faces": {
+                "north": { "uv": [0, 0, 16, 16], "texture": "#cross" },
+                "south": { "uv": [0, 0, 16, 16], "texture": "#cross" }
+            }
+        },
+        {
+            "from": [8, 0, 0.8],
+            "to": [8, 16, 15.2],
+            "rotation": { "origin": [8, 8, 8], "axis": "y", "angle": 45, "rescale": true },
+            "shade": false,
+            "faces": {
+                "west": { "uv": [0, 0, 16, 16], "texture": "#cross" },
+                "east": { "uv": [0, 0, 16, 16], "texture": "#cross" }
+            }
+        }
+    ]
+}"##;
 
 fn entry(path: &str, json: &str) -> (String, String) {
     (path.to_owned(), json.to_owned())
@@ -79,6 +113,31 @@ fn state_names() -> Arc<[String]> {
     .into()
 }
 
+/// The same state table plus the poppy entry a flower needs to reach the
+/// baked lane: without it the catalog cannot resolve state [`POPPY`] and the
+/// state falls back to the legacy crossing planes.
+fn cross_plant_state_names() -> Arc<[String]> {
+    vec![
+        "minecraft:air".to_owned(),
+        "minecraft:stone".to_owned(),
+        "minecraft:oak_stairs[facing=east,half=bottom,shape=straight]".to_owned(),
+        "minecraft:oak_fence[north=true,east=false,south=true,west=false]".to_owned(),
+        "minecraft:poppy".to_owned(),
+    ]
+    .into()
+}
+
+/// Uniform poppy → `block/cross`, the shape every vanilla flower ships.
+fn cross_plant_catalog() -> VanillaBlockModelCatalog {
+    VanillaBlockModelCatalog::new(vec![vec![
+        entry(
+            "assets/minecraft/blockstates/poppy.json",
+            r##"{"variants":{"":{"model":"minecraft:block/cross"}}}"##,
+        ),
+        entry("assets/minecraft/models/block/cross.json", VANILLA_CROSS),
+    ]])
+}
+
 fn stone_block() -> Block {
     Block::opaque_cube(STONE)
 }
@@ -103,7 +162,7 @@ fn fence_block() -> Block {
 
 fn cross_plant_block() -> Block {
     Block {
-        state_id: 4,
+        state_id: POPPY,
         flags: CUTOUT,
         ..Block::AIR
     }
@@ -148,6 +207,15 @@ fn stone_only_section() -> Section {
     section
 }
 
+/// One poppy and nothing else, so every quad the worker emits belongs to the
+/// plant whose lane the caller is asserting.
+fn cross_plant_section() -> Section {
+    let light = Light::new(0, 15);
+    let mut section = Section::filled(Block::AIR, light);
+    section.set(13, 2, 2, cross_plant_block(), light);
+    section
+}
+
 fn wait_for_mesh(pool: &MeshJobPool) -> megu_client_mesh::BuiltSectionMesh {
     let mut built = None;
     for _ in 0..500 {
@@ -168,6 +236,23 @@ fn drain_baked_faces(pool: &MeshJobPool) -> Vec<megu_client_mesh::BakedTerrainFa
     let mut faces = Vec::new();
     pool.drain_baked(|result| faces.extend(result.faces));
     faces
+}
+
+/// Both shaped-terrain sidecars one worker run produced: official model faces
+/// and the fallback quads the packed stream cannot represent.
+fn drain_shaped(
+    pool: &MeshJobPool,
+) -> (
+    Vec<megu_client_mesh::BakedTerrainFace>,
+    Vec<megu_client_mesh::Quad>,
+) {
+    let mut faces = Vec::new();
+    let mut unpacked = Vec::new();
+    pool.drain_baked(|result| {
+        faces.extend(result.faces);
+        unpacked.extend(result.unpacked);
+    });
+    (faces, unpacked)
 }
 
 fn block_table() -> BlockTable {
@@ -341,6 +426,96 @@ fn mesh_pool_emits_baked_stair_and_fence_geometry_when_catalog_is_attached() {
             .iter()
             .any(|position| position.iter().any(|axis| axis.fract().abs() > 0.001))),
         "baked sidecar preserves fractional shaped geometry"
+    );
+}
+
+#[test]
+fn mesh_pool_draws_cross_plants_from_the_official_cross_model() {
+    let mut pool = MeshJobPool::new(1);
+    pool.set_block_model_catalog(Some(Arc::new(cross_plant_catalog())), cross_plant_state_names());
+    assert!(pool.try_submit(MeshJob::SectionMesh {
+        input: snapshot_input_for(cross_plant_section()),
+    }));
+
+    let built = wait_for_mesh(&pool);
+    let (faces, unpacked) = drain_shaped(&pool);
+
+    assert_eq!(
+        faces.len(),
+        4,
+        "cross.json's two elements emit both authored sides"
+    );
+    assert!(
+        faces.iter().all(|face| face.state_id == POPPY),
+        "every baked face belongs to the plant state"
+    );
+    assert!(
+        faces
+            .iter()
+            .all(|face| face.quad.texture == "minecraft:block/poppy"),
+        "baked faces resolve the flower's `cross` texture"
+    );
+    assert!(
+        faces.iter().all(|face| !face.quad.shade),
+        "cross.json's `shade: false` survives the bake"
+    );
+    assert!(
+        faces.iter().all(|face| !face.ambient_occlusion),
+        "cross.json's `ambientocclusion: false` survives the bake"
+    );
+    assert!(
+        faces.iter().all(|face| face.quad.positions.iter().all(|position| {
+            [position[0].fract(), position[2].fract()]
+                .iter()
+                .all(|fraction| (0.04..=0.96).contains(fraction))
+        })),
+        "cross.json's 0.8..15.2 inset survives the 45° rescale"
+    );
+    assert!(
+        unpacked.is_empty(),
+        "the legacy crossing planes must not ship beside the official model"
+    );
+    assert!(
+        built.opaque_packed.is_empty(),
+        "the official model replaces the packed cardinal-plane cross"
+    );
+}
+
+#[test]
+fn mesh_pool_ships_a_catalog_missing_cross_plant_as_unpacked_geometry() {
+    let mut pool = MeshJobPool::new(1);
+    pool.set_block_model_catalog(Some(Arc::new(synthetic_catalog())), cross_plant_state_names());
+    assert!(pool.try_submit(MeshJob::SectionMesh {
+        input: snapshot_input_for(cross_plant_section()),
+    }));
+
+    let built = wait_for_mesh(&pool);
+    let (faces, unpacked) = drain_shaped(&pool);
+
+    assert!(
+        faces.is_empty(),
+        "the synthetic catalog has no poppy model to bake"
+    );
+    assert_eq!(
+        unpacked.len(),
+        4,
+        "the crossing planes ship as two double-sided quads"
+    );
+    assert!(
+        unpacked.iter().all(|quad| quad.state_id == POPPY),
+        "fallback quads keep the plant state"
+    );
+    assert!(
+        unpacked.iter().all(|quad| quad.positions.iter().all(|position| {
+            [position[0].fract(), position[2].fract()]
+                .iter()
+                .all(|fraction| (0.04..=0.96).contains(fraction))
+        })),
+        "the fallback keeps vanilla's 0.8..15.2 inset instead of spanning the cell"
+    );
+    assert!(
+        built.opaque_packed.is_empty(),
+        "a crossing plane is not cardinal, so the packed stream must stay empty"
     );
 }
 

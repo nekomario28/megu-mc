@@ -249,15 +249,20 @@ pub fn build_section_mesh_with_unpacked(input: &SectionMeshInput) -> (BuiltSecti
 /// Build one section through the official baked block-model cache. The packed
 /// result contains the same greedy-certified cubes, fallback geometry and
 /// fluids as [`mesh_section_with_baked_models`]' first stream; the returned
-/// sidecar preserves every baked model face with its original floating-point
-/// positions, UVs, texture id, tint index and ambient-occlusion flag.
+/// baked sidecar preserves every baked model face with its original
+/// floating-point positions, UVs, texture id, tint index and
+/// ambient-occlusion flag, and the legacy sidecar preserves every fallback
+/// quad the packed integer-grid format cannot represent (the crossing
+/// diagonal planes of plants above all) so no caller flattens it into a
+/// cardinal plane.
 pub fn build_and_pack_section_mesh_with_baked_models(
     input: &SectionMeshInput,
     cache: &mut BakedBlockStateCache,
-) -> (BuiltSectionMesh, Vec<BakedTerrainFace>) {
+) -> (BuiltSectionMesh, Vec<BakedTerrainFace>, Vec<Quad>) {
     let mut baked = Vec::new();
-    let packed = build_section_mesh(input, None, Some((cache, &mut baked)));
-    (packed, baked)
+    let mut unpacked = Vec::new();
+    let packed = build_section_mesh(input, Some(&mut unpacked), Some((cache, &mut baked)));
+    (packed, baked, unpacked)
 }
 
 fn build_section_mesh(

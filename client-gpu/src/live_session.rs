@@ -71,8 +71,8 @@ use megu_client_mesh::vanilla_plus_nature::{
     compute_cloud_lighting, generate_layered_voxel_clouds_with_atmosphere, tick_nature_ambience,
 };
 use megu_client_mesh::{
-    BakedTerrainFace, BuiltSectionMesh, DIRECTION_BUCKETS, Direction, DirectionBuckets, SECTION_CELLS,
-    SectionCoord, box_in_frustum, section_index,
+    BakedTerrainFace, BuiltSectionMesh, DIRECTION_BUCKETS, Direction, DirectionBuckets, Quad,
+    SECTION_CELLS, SectionCoord, box_in_frustum, section_index,
 };
 use megu_kernel::Aabb;
 use megu_kernel::CommandDispatcher;
@@ -3102,6 +3102,11 @@ pub struct LiveSession {
     /// lane revision check, then shared into `ExternalSectionMesh` for the
     /// renderer's shaped-terrain upload lane.
     pub baked_sections: HashMap<SectionCoord, Arc<[BakedTerrainFace]>>,
+    /// Worker-emitted fallback quads the packed integer-grid format cannot
+    /// represent, by section — the crossing diagonal planes of plants above
+    /// all. Shares the baked sidecar's install/remove lifecycle so the two
+    /// can never disagree about which lane owns a section's shaped geometry.
+    pub unpacked_sections: HashMap<SectionCoord, Arc<[Quad]>>,
     /// Bumped whenever shaped terrain provenance changes (worker face
     /// sidecar install/removal or external-section clear). Render-side
     /// caches key rebuilds off their section mesh revisions; this counter
@@ -4285,6 +4290,7 @@ impl LiveSession {
             terrain_order_sweep: false,
             external_sections: BTreeMap::new(),
             baked_sections: HashMap::new(),
+            unpacked_sections: HashMap::new(),
             shaped_terrain_revision: 0,
             block_model_catalog: None,
             block_model_sprite_lookup: None,
@@ -5930,7 +5936,9 @@ impl LiveSession {
     /// removal only when an entry actually existed.
     pub fn remove_external_section(&mut self, coord: SectionCoord) -> Option<ExternalSectionMesh> {
         let removed = self.external_sections.remove(&coord);
-        if self.baked_sections.remove(&coord).is_some() {
+        if self.baked_sections.remove(&coord).is_some()
+            | self.unpacked_sections.remove(&coord).is_some()
+        {
             self.shaped_terrain_revision = self.shaped_terrain_revision.wrapping_add(1);
         }
         if removed.is_some() {
@@ -5944,8 +5952,9 @@ impl LiveSession {
     /// wipes in the same order the map did.
     pub fn clear_external_sections(&mut self) {
         self.external_sections.clear();
-        if !self.baked_sections.is_empty() {
+        if !self.baked_sections.is_empty() || !self.unpacked_sections.is_empty() {
             self.baked_sections.clear();
+            self.unpacked_sections.clear();
             self.shaped_terrain_revision = self.shaped_terrain_revision.wrapping_add(1);
         }
         self.mark_external_cleared();
@@ -5990,7 +5999,9 @@ impl LiveSession {
         });
         for coord in pruned {
             // `retain` already dropped the entry — record the removal.
-            if self.baked_sections.remove(&coord).is_some() {
+            if self.baked_sections.remove(&coord).is_some()
+                | self.unpacked_sections.remove(&coord).is_some()
+            {
                 self.shaped_terrain_revision = self.shaped_terrain_revision.wrapping_add(1);
             }
             self.mark_external_removed(coord);
@@ -6032,11 +6043,15 @@ impl LiveSession {
                 continue;
             }
             self.offthread_mesh_completed += 1;
-            let baked = baked_results
+            let shaped = baked_results
                 .remove(&built.coord)
                 .filter(|result| result.revision == built.revision)
-                .map(|result| result.faces);
-            self.install_built_external(built, camera_position, baked);
+                .map(|result| (result.faces, result.unpacked));
+            let (baked, unpacked) = match shaped {
+                Some((faces, unpacked)) => (Some(faces), Some(unpacked)),
+                None => (None, None),
+            };
+            self.install_built_external(built, camera_position, baked, unpacked);
         }
     }
 
@@ -6137,6 +6152,7 @@ impl LiveSession {
         built: BuiltSectionMesh,
         camera_position: [f32; 3],
         baked_faces: Option<Vec<BakedTerrainFace>>,
+        unpacked: Option<Vec<Quad>>,
     ) {
         let coord = built.coord;
         let opaque_quads = built.opaque_packed.len() as u32 / 4;
@@ -6174,10 +6190,23 @@ impl LiveSession {
         let order_digest = translucent_order_digest(&order);
         let baked_faces: Arc<[BakedTerrainFace]> =
             baked_faces.map(Arc::from).unwrap_or_else(|| Arc::from([]));
-        if !baked_faces.is_empty() {
-            self.baked_sections.insert(coord, Arc::clone(&baked_faces));
+        let unpacked_quads: Arc<[Quad]> = unpacked.map(Arc::from).unwrap_or_else(|| Arc::from([]));
+        if !baked_faces.is_empty() || !unpacked_quads.is_empty() {
+            if baked_faces.is_empty() {
+                self.baked_sections.remove(&coord);
+            } else {
+                self.baked_sections.insert(coord, Arc::clone(&baked_faces));
+            }
+            if unpacked_quads.is_empty() {
+                self.unpacked_sections.remove(&coord);
+            } else {
+                self.unpacked_sections
+                    .insert(coord, Arc::clone(&unpacked_quads));
+            }
             self.shaped_terrain_revision = self.shaped_terrain_revision.wrapping_add(1);
-        } else if self.baked_sections.remove(&coord).is_some() {
+        } else if self.baked_sections.remove(&coord).is_some()
+            | self.unpacked_sections.remove(&coord).is_some()
+        {
             self.shaped_terrain_revision = self.shaped_terrain_revision.wrapping_add(1);
         }
         self.insert_external_section(
@@ -15284,6 +15313,151 @@ mod tests {
     use megu_kernel::skeletal_anim::{AnimationTrigger, LoopMode, encode_animation_trigger};
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
+
+    /// First vanilla client JAR the live session's own local-first scan finds,
+    /// or `None` on a machine with no Minecraft install — the jar-backed
+    /// checks skip there instead of failing.
+    fn probe_vanilla_jar() -> Option<std::path::PathBuf> {
+        crate::vanilla_bootstrap::local_vanilla_jar_candidates(&SessionPaths::default())
+            .into_iter()
+            .find(|jar| crate::vanilla_bootstrap::is_valid_jar_candidate(jar))
+    }
+
+    /// The flower/plant family's live lane, proven end to end against the real
+    /// client JAR: the session's own local-first scan finds it, the layer
+    /// loader reads its blockstates/models, catalog admission keeps every one
+    /// of them, and each family member bakes through its official model. Fails
+    /// when any link silently drops a plant into the legacy `cross_plant_quads`
+    /// fallback, a full cube or a procedural mesh.
+    #[test]
+    fn live_jar_catalog_resolves_the_vanilla_cross_family() {
+        let Some(jar) = probe_vanilla_jar() else {
+            eprintln!("no vanilla client JAR on this machine; skipping");
+            return;
+        };
+        let (layer, _report) =
+            crate::vanilla_jar::vanilla_jar_texture_layer(&jar).expect("vanilla JAR assets");
+        assert!(
+            layer.blockstates.len() > 1000 && layer.models.len() > 3000,
+            "the layer loader must carry the whole vanilla blockstate/model tree: {}/{}",
+            layer.blockstates.len(),
+            layer.models.len()
+        );
+        let catalog = block_model_catalog_from_layers(std::slice::from_ref(&layer));
+        assert_eq!(
+            catalog.loaded_blockstates(),
+            layer.blockstates.len(),
+            "every vanilla blockstate is admitted"
+        );
+        assert_eq!(
+            catalog.loaded_models(),
+            layer.models.len(),
+            "every vanilla model is admitted"
+        );
+
+        // `cross` ships dandelion/poppy untinted while `tinted_cross` ships
+        // short_grass/fern with `tintindex: 0`. Both place two thin planes at
+        // 0.8..15.2 that the 45° rescale turns into 0.05/0.95 diagonals.
+        for (flower, tintindex) in [
+            ("dandelion", -1),
+            ("poppy", -1),
+            ("short_grass", 0),
+            ("fern", 0),
+        ] {
+            let state = format!("minecraft:{flower}");
+            let quads = catalog
+                .bake_state_quads_at(&state, [0, 0, 0])
+                .unwrap_or_else(|| panic!("{state} must bake through its official cross model"));
+            assert_eq!(
+                quads.len(),
+                4,
+                "{state} is two cross planes with both sides authored"
+            );
+            let texture = format!("minecraft:block/{flower}");
+            assert!(
+                quads.iter().all(|quad| quad.texture == texture),
+                "{state} must resolve its own sprite"
+            );
+            assert!(
+                quads.iter().all(|quad| quad.tintindex == tintindex),
+                "{state} must keep its model tint index {tintindex}"
+            );
+            assert!(
+                quads.iter().all(|quad| !quad.shade),
+                "{state} cross planes are authored unshaded"
+            );
+            for position in quads.iter().flat_map(|quad| &quad.positions) {
+                assert!(
+                    position[1] == 0.0 || position[1] == 1.0,
+                    "{state} cross planes span the full cell height: {position:?}"
+                );
+                for axis in [0, 2] {
+                    let inset = position[axis].fract();
+                    assert!(
+                        (inset - 0.05).abs() < 0.001 || (inset - 0.95).abs() < 0.001,
+                        "{state} cross corner must sit on the 0.8..15.2 inset, got {position:?}"
+                    );
+                }
+            }
+        }
+
+        // `crop.json`: four unrotated planes at 4/16 and 12/16 spanning
+        // -1..15, eight authored sides, no `tintindex` — vanilla tints crops
+        // through `BlockColors`, not through the model.
+        let wheat = catalog
+            .bake_state_quads_at("minecraft:wheat[age=0]", [0, 0, 0])
+            .expect("wheat[age=0] bakes through block/crop");
+        assert_eq!(
+            wheat.len(),
+            8,
+            "crop.json authors four planes, two sides each"
+        );
+        assert!(
+            wheat
+                .iter()
+                .all(|quad| quad.texture == "minecraft:block/wheat_stage0"),
+            "wheat resolves its own stage sprite"
+        );
+        assert!(
+            wheat.iter().all(|quad| !quad.shade && quad.tintindex == -1),
+            "crop.json is unshaded and carries no tint index"
+        );
+        for position in wheat.iter().flat_map(|quad| &quad.positions) {
+            let plane = [position[0].fract(), position[2].fract()];
+            assert!(
+                plane
+                    .iter()
+                    .any(|value| (value - 0.25).abs() < 0.001 || (value - 0.75).abs() < 0.001),
+                "crop planes stand at 4/16 and 12/16: {position:?}"
+            );
+            assert!(
+                (-0.0626..=0.9376).contains(&position[1]),
+                "crop faces span vanilla's -1..15 model units: {position:?}"
+            );
+        }
+
+        // `flowerbed`: the petals carry no tint index while the stem is tint
+        // index 1, so a flowerbed must reach the renderer carrying both.
+        let petals = catalog
+            .bake_state_quads_at(
+                "minecraft:pink_petals[facing=north,flower_amount=4]",
+                [0, 0, 0],
+            )
+            .expect("pink_petals bakes through the flowerbed models");
+        assert!(
+            petals.iter().any(|quad| quad.texture
+                == "minecraft:block/pink_petals_stem"
+                && quad.tintindex == 1),
+            "the flowerbed stem keeps tint index 1"
+        );
+        assert!(
+            petals
+                .iter()
+                .any(|quad| quad.texture == "minecraft:block/pink_petals"
+                    && quad.tintindex == -1),
+            "the petals stay untinted"
+        );
+    }
 
     /// Vanilla `LiquidBlockRenderer.setupSprites`: the *still* sprite covers
     /// the up and down quads and the *flow* sprite every side. Real fluid

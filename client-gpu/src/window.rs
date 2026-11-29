@@ -18280,6 +18280,46 @@ mod tests {
         );
     }
 
+    /// `blocks_and_skins_3d` is an explicit opt-in, so no video or visual
+    /// preset may switch the procedural 3D block lane on: vanilla flowers and
+    /// crops draw from the official baked block models, and the procedural
+    /// meshes only replace them when the user asks for them.
+    #[test]
+    fn apply_settings_keeps_the_procedural_three_d_block_lane_opt_in() {
+        fn three_d(settings: &UiSettings) -> bool {
+            let mut app = GpuApp::new(GpuCliConfig::default());
+            let (_tx, incoming) = std::sync::mpsc::sync_channel(8);
+            let (outgoing, _rx) = std::sync::mpsc::sync_channel(8);
+            app.attach_live(LiveSession::with_channels(incoming, outgoing));
+            app.apply_settings(settings);
+            app.live
+                .as_ref()
+                .expect("live session attached")
+                .vanilla_plus_cfg
+                .three_d
+                .enabled
+        }
+
+        for video in VideoPreset::ALL {
+            for visual in VisualStylePreset::ALL {
+                let mut settings = UiSettings::default();
+                settings.video.preset = video;
+                settings.visual.preset = visual;
+                assert!(
+                    !three_d(&settings),
+                    "{video:?}/{visual:?} must leave the 3D block lane off"
+                );
+            }
+        }
+
+        let mut opt_in = UiSettings::default();
+        opt_in.visual.blocks_and_skins_3d = true;
+        assert!(
+            three_d(&opt_in),
+            "the explicit user opt-in still reaches the live session"
+        );
+    }
+
     /// CLIENT-GPU-SETTINGS-GLINT-RELOAD-WIRE: the five lighting/gameplay
     /// switches ride `ClientSettings` -> `UiSettings` on load and
     /// `UiSettings` -> `ClientSettings` on apply/save, so a TOML value
