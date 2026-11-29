@@ -4857,6 +4857,20 @@ fn arrow_tick() {
                 };
                 [a.x, a.y, a.z] = hit.point;
                 let ProjectileContact::Entity(id) = hit.contact else {
+                    if let ProjectileContact::Block { normal, .. } = hit.contact {
+                        // Downstream consumers (`w1_arrow_tick_inner`,
+                        // `projectilesCanBreakBlocks`) re-derive the struck
+                        // cell with `floor(pos)`. A point on a max-side face
+                        // floors into the air cell beside the block, so park
+                        // the stuck position a centimetre inside the struck
+                        // cell — the same nudge `main.rs`'s mob-projectile
+                        // path applies to its hit point.
+                        if normal != [0; 3] {
+                            a.x -= f64::from(normal[0]) * 0.01;
+                            a.y -= f64::from(normal[1]) * 0.01;
+                            a.z -= f64::from(normal[2]) * 0.01;
+                        }
+                    }
                     if a.kind == 1 && a.loy > 0 {
                         // Loyalty trident: `ThrownTrident.tick`'s return
                         // branch (`l()`), whoosh once on the first tick.
@@ -4997,7 +5011,6 @@ fn arrow_tick() {
                 (0x70, entity_teleport(eid, a.x, a.y, a.z, 0.0, 0.0, true))
             });
         }
-        arrow_land_tridents(&mut ar, &dead, &mut returning, &mut seen_tridents);
     }
     for (deid, etype, mx, my, mz) in mob_dead {
         kill_mob(deid, etype, mx, my, mz);
@@ -5033,6 +5046,16 @@ fn arrow_tick() {
                 [a.dx, a.dy, a.dz] = vel;
             }
         }
+    }
+    // `arrow_land_tridents` is also the only sweep that retains dead
+    // projectiles out of the store, so it must run after `arrow_apply_hit`
+    // has finished queueing player-hit deaths into `dead` — landing it
+    // earlier left those arrows alive to strike again next tick.
+    {
+        let mut ar = lk(arrows());
+        let mut returning = lk(trident_returning());
+        let mut seen_tridents = lk(trident_seen());
+        arrow_land_tridents(&mut ar, &dead, &mut returning, &mut seen_tridents);
     }
     for eid in &dead {
         broadcast_seen_destroy(*eid);
@@ -11005,13 +11028,21 @@ mod dim_entity_tests {
         lk(mobs()).push(mob);
         kill_mob(88_001, etype, 8.0, 40.0, 8.0);
         let xs = lk(xps());
-        assert_eq!(xs.len(), 1, "one XP orb for the killed zombie");
+        // `ExperienceOrb.award` pays 5 XP as the vanilla 3+1+1 threshold split,
+        // not one orb.
+        assert_eq!(xs.len(), 3, "5 XP pays out as three threshold orbs");
+        for orb in xs.iter() {
+            assert_eq!(
+                entity_dim_of(orb.eid),
+                DimId::Nether,
+                "every orb must land in the mob's dimension, not the Overworld"
+            );
+        }
         assert_eq!(
-            entity_dim_of(xs[0].eid),
-            DimId::Nether,
-            "the orb must land in the mob's dimension, not the Overworld"
+            xs.iter().map(|orb| i32::from(orb.val)).sum::<i32>(),
+            i32::from(mob_xp(etype)),
+            "the orbs must add up to the mob's XP total"
         );
-        assert_eq!(xs[0].val, mob_xp(etype));
     }
 
     #[test]

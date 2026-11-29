@@ -2606,7 +2606,6 @@ pub struct LiveModExplosion {
 /// No `mod-suite` gate: the entry is the same call in every build, so a modded
 /// explosive cannot diverge from vanilla TNT with the feature on or off. Builds
 /// without a mod runtime simply never call it.
-#[cfg_attr(not(feature = "mod-suite"), allow(dead_code))]
 pub fn live_mod_explode(request: LiveModExplosion) -> bool {
     let Some(interaction) = explosion_interaction_named(request.interaction) else {
         eprintln!(
@@ -2633,6 +2632,11 @@ pub fn live_mod_explode(request: LiveModExplosion) -> bool {
         .with_fire(request.fire),
     )
 }
+
+// A mod loader owns the call side of `Level.explode`, so nothing in this
+// crate invokes the entry; the pin keeps the published signature
+// type-checked, the same contract the respawn `register_*` pins carry.
+const _: fn(LiveModExplosion) -> bool = live_mod_explode;
 
 /// Install an updated pot snapshot after an inventory, heat, or block event.
 /// `dim` is the raw dimension slot ([`DimId::raw`]).
@@ -11143,19 +11147,15 @@ pub fn live_mod_respawn_role_for(
         .cloned()
 }
 
-/// [`live_mod_respawn_role_for`] for a live block state: the block registry's
-/// canonical name plus every registered tag the state is a member of.
+/// The [`ModRespawnBlock`] view of a live state for the respawn seams: the
+/// canonical block id plus the `#tag` spellings of every role-table tag the
+/// state belongs to — the same set [`live_mod_respawn_block_role`] resolves.
 ///
-/// The registry guard is released before the block-tag store is asked, so the
-/// two global locks are never held together. A build whose block registry cannot
-/// name the state answers `None`, which leaves the caller on its own path.
-pub fn live_mod_respawn_block_role(
-    block_state: u32,
-) -> Option<megu_core::world_cycle::RespawnBlockRole> {
-    if !MOD_LIFECYCLE_SEAMS.is_armed(megu_core::ext_gate::ExtSeam::RespawnPoint) {
-        return None;
-    }
-    let name = mod_block_state_name(block_state)?;
+/// `None` when the block registry cannot name the state. The registry guard is
+/// released before the block-tag store is asked, so the two global locks are
+/// never held together.
+pub(crate) fn live_mod_respawn_block_parts(state: u32) -> Option<(String, Vec<String>)> {
+    let name = mod_block_state_name(state)?;
     // The tag rows the table holds, cloned out so the map guard is dropped
     // before `mod_block_in_tag` takes the block-tag store.
     let known_tags: Vec<String> = {
@@ -11171,9 +11171,25 @@ pub fn live_mod_respawn_block_role(
     };
     let matching: Vec<String> = known_tags
         .into_iter()
-        .filter(|tag| mod_block_in_tag(block_state, tag.as_str()))
+        .filter(|tag| mod_block_in_tag(state, tag.as_str()))
         .map(|tag| format!("#{tag}"))
         .collect();
+    Some((name, matching))
+}
+
+/// [`live_mod_respawn_role_for`] for a live block state: the block registry's
+/// canonical name plus every registered tag the state is a member of.
+///
+/// The registry guard is released before the block-tag store is asked, so the
+/// two global locks are never held together. A build whose block registry cannot
+/// name the state answers `None`, which leaves the caller on its own path.
+pub fn live_mod_respawn_block_role(
+    block_state: u32,
+) -> Option<megu_core::world_cycle::RespawnBlockRole> {
+    if !MOD_LIFECYCLE_SEAMS.is_armed(megu_core::ext_gate::ExtSeam::RespawnPoint) {
+        return None;
+    }
+    let (name, matching) = live_mod_respawn_block_parts(block_state)?;
     let tags: Vec<&str> = matching.iter().map(String::as_str).collect();
     let registry = mod_respawn_registry()
         .lock()
@@ -11321,6 +11337,13 @@ pub(crate) fn live_mod_dispatch_respawn(
     position
 }
 
+/// `true` while any `Respawn` hook is registered — the cheap pre-check a
+/// caller runs before building a [`ModRespawnBlock`] for
+/// [`live_mod_dispatch_respawn`]. One relaxed load, no lock.
+pub(crate) fn live_mod_respawn_armed() -> bool {
+    MOD_LIFECYCLE_SEAMS.is_armed(megu_core::ext_gate::ExtSeam::Respawn)
+}
+
 /// Dispatch count for one registered respawn `hook_id`: the callback ledger a
 /// host bridge drains after a tick, also read by tests.
 pub fn mod_respawn_hook_fires(hook_id: &str) -> u64 {
@@ -11356,6 +11379,8 @@ pub(crate) fn mod_respawn_last_dispatch() -> Option<LiveModHookContext> {
         .unwrap_or_else(|e| e.into_inner())
         .last_dispatch
 }
+
+const _: fn() -> Option<LiveModHookContext> = mod_respawn_last_dispatch;
 
 /// The point the most recent `RespawnPoint` dispatch answered, `None` when a
 /// hook refused it or before the first dispatch.

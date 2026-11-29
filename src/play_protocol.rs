@@ -3193,6 +3193,9 @@ fn respawn_anchor_stand_position(dim: DimId, anchor: (i32, i32, i32)) -> Option<
 enum RespawnRole {
     Anchor,
     Bed,
+    /// A `RespawnPoint` role a mod registered for a block the vanilla
+    /// predicates do not claim.
+    Mod,
     /// A `forced` target — `/spawnpoint` — where any cell the player fits is
     /// enough, whatever block the target names.
     Forced,
@@ -3247,6 +3250,12 @@ fn respawn_target_block(dim: DimId, target: &SpawnTarget) -> (i32, i32, i32) {
 /// the respawn already. `None` is `Optional.empty()`: the caller respawns at the
 /// world spawn and sends `NO_RESPAWN_BLOCK_AVAILABLE`.
 fn resolve_respawn_stand(target: &SpawnTarget) -> Option<RespawnStand> {
+    resolve_respawn_stand_for(target, 0)
+}
+
+/// [`resolve_respawn_stand`] with the respawning player's entity id, which the
+/// `RespawnPoint` hooks record in their dispatch context.
+fn resolve_respawn_stand_for(target: &SpawnTarget, player_eid: i32) -> Option<RespawnStand> {
     let dim = target.dim;
     let block = respawn_target_block(dim, target);
     let (x, y, z) = block;
@@ -3280,7 +3289,13 @@ fn resolve_respawn_stand(target: &SpawnTarget) -> Option<RespawnStand> {
         return Some(stand(RespawnRole::Bed, position, 0));
     }
     if !target.forced {
-        return None;
+        // `RespawnPoint` data rows: a mod-registered role claims a block the
+        // vanilla predicates above do not know. Its ordered stand-up search
+        // probes the same `respawn_stand_cell`, then the point hooks may keep,
+        // refuse or replace the answer. "No role", "no stand" and "refused"
+        // all land on the world-spawn fallback.
+        return mod_respawn_role_stand(dim, block, state, target.angle, player_eid)
+            .map(|position| stand(RespawnRole::Mod, position, 0));
     }
     if !possible_to_respawn_in_this(state)
         || !possible_to_respawn_in_this(block_at_dim(dim, x, y - 1, z))
@@ -3292,6 +3307,112 @@ fn resolve_respawn_stand(target: &SpawnTarget) -> Option<RespawnStand> {
         (f64::from(x) + 0.5, f64::from(y) + 0.1, f64::from(z) + 0.5),
         0,
     ))
+}
+
+/// The `facing` property as a [`HorizontalFacing`]; roles that ignore it still
+/// need one argument, so an unreadable or absent property answers `North`.
+fn mod_respawn_block_facing(state: u32) -> megu_core::world_cycle::HorizontalFacing {
+    use megu_core::world_cycle::HorizontalFacing;
+    let step = block_registry::breg()
+        .and_then(|registry| registry.get_prop(state, "facing"))
+        .and_then(|facing| horizontal_step(&facing));
+    match step {
+        Some((0, 1)) => HorizontalFacing::South,
+        Some((-1, 0)) => HorizontalFacing::West,
+        Some((1, 0)) => HorizontalFacing::East,
+        _ => HorizontalFacing::North,
+    }
+}
+
+/// `RespawnPoint` resolution for a block the vanilla predicates do not claim:
+/// [`live_mod_respawn_block_role`] gates on a registered role, then
+/// [`live_mod_resolve_respawn_point`] runs the role's ordered stand-up search
+/// over the same [`respawn_stand_cell`] probe the vanilla searches use and lets
+/// the point hooks keep, refuse or replace the answer. `None` covers "no
+/// role", "no stand cell" and "a hook refused the point" — all of which are
+/// the caller's world-spawn fallback.
+fn mod_respawn_role_stand(
+    dim: DimId,
+    block: (i32, i32, i32),
+    state: u32,
+    yaw: f32,
+    player_eid: i32,
+) -> Option<(f64, f64, f64)> {
+    live_mod_respawn_block_role(state)?;
+    let (id, tag_names) = live_mod_respawn_block_parts(state)?;
+    let tags: Vec<&str> = tag_names.iter().map(String::as_str).collect();
+    let mod_block = ModRespawnBlock {
+        state,
+        id: &id,
+        tags: &tags,
+    };
+    let facing = mod_respawn_block_facing(state);
+    let stacked = is_bed_state(block_at_dim(dim, block.0, block.1 - 1, block.2));
+    let point = live_mod_resolve_respawn_point(
+        dim,
+        mod_block,
+        facing,
+        yaw,
+        stacked,
+        player_eid,
+        |probe| {
+            let cell = (
+                block.0 + probe.offset.dx,
+                block.1 + probe.offset.dy,
+                block.2 + probe.offset.dz,
+            );
+            respawn_stand_cell(dim, cell).map(|_| cell)
+        },
+    )?;
+    // A hook's `Replace` names a cell, not a floor height; re-run the probe so
+    // the stand lands on the cell's real floor, and a replaced cell the world
+    // cannot hold falls back like a refused point.
+    respawn_stand_cell(dim, point.pos)
+}
+
+/// `Respawn` seam: the registered hooks observe the resolved stand and may
+/// move where the player lands. [`live_mod_respawn_armed`] is the cheap
+/// pre-check — the block parts are only built once a hook exists, and an
+/// unmodded respawn pays one relaxed load inside the dispatch itself.
+fn mod_respawn_dispatch(mut stand: RespawnStand, player_eid: i32) -> RespawnStand {
+    if !live_mod_respawn_armed() {
+        return stand;
+    }
+    let state = block_at_dim(stand.dim, stand.block.0, stand.block.1, stand.block.2);
+    let Some((id, tag_names)) = live_mod_respawn_block_parts(state) else {
+        return stand;
+    };
+    let tags: Vec<&str> = tag_names.iter().map(String::as_str).collect();
+    let mod_block = ModRespawnBlock {
+        state,
+        id: &id,
+        tags: &tags,
+    };
+    let cell = (
+        stand.position.0.floor() as i32,
+        stand.position.1.floor() as i32,
+        stand.position.2.floor() as i32,
+    );
+    let resolved = live_mod_dispatch_respawn(
+        stand.dim,
+        mod_block,
+        LiveRespawnPosition {
+            dim: stand.dim,
+            pos: cell,
+            yaw: stand.angle,
+        },
+        player_eid,
+    );
+    if resolved.pos != cell || resolved.yaw != stand.angle {
+        // `Move` names a block cell, not a floor height: re-probe it so the
+        // stand lands on the cell's real floor. A cell the world cannot hold
+        // keeps the resolved position and only takes the yaw.
+        if let Some(position) = respawn_stand_cell(stand.dim, resolved.pos) {
+            stand.position = position;
+        }
+        stand.angle = resolved.yaw;
+    }
+    stand
 }
 
 /// `findRespawnAndUseSpawnBlock`'s anchor charge, spent inside the resolution.
@@ -3395,9 +3516,9 @@ fn player_respawn_target(me: &Client) -> Option<SpawnTarget> {
 /// [`send_respawn_deplete_sound`] once the dimension switch is out.
 fn take_respawn_stand(me: &Client, keep_all_player_data: bool) -> Option<RespawnStand> {
     let target = player_respawn_target(me)?;
-    let stand = resolve_respawn_stand(&target)?;
+    let stand = resolve_respawn_stand_for(&target, me.eid)?;
     spend_respawn_anchor_charge(stand, keep_all_player_data);
-    Some(stand)
+    Some(mod_respawn_dispatch(stand, me.eid))
 }
 
 fn broadcast_in<F: Fn(&Client) -> (i64, Vec<u8>)>(audience: &[Arc<Client>], me_eid: i32, mk: F) {
@@ -9843,11 +9964,45 @@ fn spawn_info_dim(dim: DimId, gm: u8) -> Vec<u8> {
     p.extend_from_slice(&0i64.to_be_bytes());
     p.push(gm);
     p.push(255); // prev -1
-    p.push(0);
-    p.push(1); // isDebug=false, isFlat=true
+    p.push(0); // isDebug=false
+    // `isFlat` follows the dimension's generator: only a `minecraft:flat`
+    // generator (a custom datapack dimension) sets it. Vanilla noise worlds
+    // and void generators answer false — a hardcoded true collapses the
+    // client's Y<63 void horizon (`horizonHeight = 63`).
+    p.push(u8::from(matches!(
+        worldgen::dimension_spec(dim).map(|spec| spec.generator),
+        Some(worldgen::CustomGeneratorKind::Flat { .. })
+    )));
     p.push(0); // no death loc
     write_varint(&mut p, 0);
     p
+}
+
+#[cfg(test)]
+mod spawn_info_dim_tests {
+    use super::*;
+
+    /// The four single-byte flags after the seed: gamemode, previous gamemode,
+    /// isDebug, isFlat.
+    fn flag_bytes(info: &[u8]) -> [u8; 4] {
+        let mut b = info;
+        let _dim_type = read_varint(&mut b);
+        let name_len = read_varint(&mut b) as usize;
+        b = &b[name_len..];
+        b = &b[8..]; // seed
+        [b[0], b[1], b[2], b[3]]
+    }
+
+    #[test]
+    fn spawn_info_is_flat_only_for_flat_generators() {
+        for dim in DimId::all_registered() {
+            assert_eq!(
+                flag_bytes(&spawn_info_dim(dim, 0)),
+                [0, 255, 0, 0],
+                "{dim:?}: normal worlds must not claim isFlat"
+            );
+        }
+    }
 }
 /// Push the live world border to one connection as `initialize_border` (`0x25`).
 ///
@@ -17885,8 +18040,16 @@ mod decoration_placement_tests {
             "glow frame on the up face"
         );
 
-        // A frame needs a sturdy support: glass has no full collision face.
-        set_block_dim(DimId::Overworld, 1, 70, 1, name_to_state("glass").unwrap());
+        // A frame needs a sturdy support: an isolated fence post covers no
+        // whole face (`isFaceSturdy(FULL)` is false on every side), while glass
+        // does — its collision shape is a full cube.
+        set_block_dim(
+            DimId::Overworld,
+            1,
+            70,
+            1,
+            name_to_state("oak_fence").unwrap(),
+        );
         hold(&me, 2, "item_frame");
         let mut slot = 2;
         let before = generated_content()
@@ -17935,7 +18098,24 @@ mod decoration_placement_tests {
         let mut slot = 0;
         use_on(&me, &mut slot, (1, 70, 2), 2);
         assert_eq!(held_count(&me, 0), Some(1), "survival spends the painting");
-        let painting = live_mob(PAINTING_ENTITY_TYPE, (1, 70, 1)).expect("painting spawned");
+        // A painting's position is its bounding-box centre, not a cell the
+        // `live_mob` rounding can name, so find the overworld painting nearest
+        // the clicked wall's centre.
+        let painting = {
+            let ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
+            let mut best: Option<(Arc<Mob>, f64)> = None;
+            for mob in ms.iter() {
+                if mob.dim != DimId::Overworld || mob.etype != PAINTING_ENTITY_TYPE {
+                    continue;
+                }
+                let p = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let d = (p.0 - 2.0).powi(2) + (p.1 - 70.5).powi(2) + (p.2 - 2.0).powi(2);
+                if best.as_ref().is_none_or(|(_, bd)| d < *bd) {
+                    best = Some((mob.clone(), d));
+                }
+            }
+            best.map(|(mob, _)| mob).expect("painting spawned")
+        };
         let (x, y, z, yaw, _) = *painting.pos.lock().unwrap_or_else(|e| e.into_inner());
         // Even width shifts the centre half a block along the wall's right axis
         // (east for a north-facing painting); a 1x1 pick would keep x at 1.5.
@@ -22531,6 +22711,31 @@ mod w4_tests {
 
 // ---------------- Lane P5c: live-path wiring tests ----------------
 
+/// Restores an `AtomicU8`-backed gamerule (`doTileDrops`, ...) on every exit
+/// path. `Rules` only covers the `command_gamerules` map; rules with a live
+/// runtime atomic must be swapped through this guard so a panicking test
+/// cannot leak the override into later tests.
+#[cfg(all(test, megu_vanilla_data))]
+struct AtomicRuleGuard {
+    atomic: &'static AtomicU8,
+    old: u8,
+}
+#[cfg(all(test, megu_vanilla_data))]
+impl AtomicRuleGuard {
+    fn store(atomic: &'static AtomicU8, value: u8) -> Self {
+        AtomicRuleGuard {
+            atomic,
+            old: atomic.swap(value, Ordering::Relaxed),
+        }
+    }
+}
+#[cfg(all(test, megu_vanilla_data))]
+impl std::ops::Drop for AtomicRuleGuard {
+    fn drop(&mut self) {
+        self.atomic.store(self.old, Ordering::Relaxed);
+    }
+}
+
 #[cfg(all(test, megu_vanilla_data))]
 mod p5c_live_tests {
     use super::*;
@@ -24355,6 +24560,10 @@ mod p5c_live_tests {
         let _guard = world_guard();
         let reg = crate::block_registry::breg().unwrap();
         let _rules = Rules::take(&["tntExplosionDropDecay"]);
+        // `doTileDrops` is an atomic, not a `command_gamerules` entry: pin it
+        // through the RAII guard so the live TNT phase always reaches the
+        // drop-decay gate and a panic can never leak the override.
+        let _tile_drops = AtomicRuleGuard::store(&GR_DO_TILE_DROPS, 1);
         let (me, _peer) = loopback_client("w1boom", 0x7402);
         clients().lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
         let _clean = LiveCleanup {
@@ -25327,6 +25536,17 @@ mod p5c_live_tests {
                         DimId::Overworld,
                         x + dx,
                         y - 1,
+                        z + dz,
+                        name_to_state("stone").unwrap(),
+                    );
+                    // A ceiling one above the cleared cells: without it the
+                    // upper bed's own-cell offset stands the player on the bed
+                    // top (floor 0.5625, box reaching y+2 and y+3), which is a
+                    // legal vanilla stand the fixture means to exclude.
+                    cells.set(
+                        DimId::Overworld,
+                        x + dx,
+                        y + 3,
                         z + dz,
                         name_to_state("stone").unwrap(),
                     );
@@ -29259,7 +29479,7 @@ mod audit1_finish_tests {
         let dim = DimId::Nether;
         let reg = block_registry::breg().unwrap();
         let (x, y, z) = (32_600, 200, 32_600);
-        let old_tile_drops = GR_DO_TILE_DROPS.swap(0, Ordering::Relaxed);
+        let _tile_drops = AtomicRuleGuard::store(&GR_DO_TILE_DROPS, 0);
 
         let bed = reg.state_of("minecraft:red_bed", None);
         let stone = reg.state_of("minecraft:stone", None);
@@ -29267,9 +29487,12 @@ mod audit1_finish_tests {
         let head = (x, y, z);
         let foot = (x, y, z + 1);
         // A stone field so the blast has a crater to draw its fire rolls from,
-        // with one obsidian shelf that survives at power 5.
+        // with one obsidian shelf that survives at power 5. The floor layer
+        // (y-1) is part of the field: without it the "crater" has no solid
+        // floor for fire to sit on and the floor-beside-the-shelf assert reads
+        // untouched air.
         for dx in -3..=3 {
-            for dy in 0..=2 {
+            for dy in -1..=2 {
                 for dz in -3..=3 {
                     set_block_dim(dim, x + dx, y + dy, z + dz, stone);
                 }
@@ -29330,7 +29553,6 @@ mod audit1_finish_tests {
                 }
             }
         }
-        GR_DO_TILE_DROPS.store(old_tile_drops, Ordering::Relaxed);
     }
 
     fn stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
