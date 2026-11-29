@@ -267,6 +267,11 @@ pub(crate) fn positional_from_world_seed(world_seed: u64, pos: Pos) -> Lcg {
 pub(crate) enum ExtProc {
     Native(Processor),
     BlockAge { mossiness: f32 },
+    /// `JigsawReplacementProcessor`: a `minecraft:jigsaw` block becomes its NBT
+    /// `final_state` (dropped for `structure_void`/unparseable). Used by the
+    /// generic jigsaw placement in `generic_structures`; vanilla template
+    /// structures never install it.
+    JigsawFinalState,
 }
 
 #[derive(Clone, Debug)]
@@ -697,6 +702,23 @@ pub(crate) fn process_block_infos<W: TemplateWorld>(
                     let mut guard = rng_cell.borrow_mut();
                     let mut rng = settings_rng(&mut guard, current.pos);
                     block_age(&mut rng, &mut current, *mossiness, reg);
+                }
+                ExtProc::JigsawFinalState => {
+                    if reg.name_of(current.state) == "minecraft:jigsaw" {
+                        if let Some(nbt) = &current.nbt {
+                            let final_str = nbt_str(nbt, "final_state").unwrap_or_default();
+                            match parse_block_state(&final_str, reg) {
+                                Some(st) if reg.name_of(st) != "minecraft:structure_void" => {
+                                    current.state = st;
+                                    current.nbt = None;
+                                }
+                                _ => {
+                                    keep = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
                 ExtProc::Native(processor) => {
                     let mut world_fn = |p: Pos| {
@@ -4585,6 +4607,2306 @@ fn set_block_entity_loot(out: &mut PlacementOut, pos: Pos, table: &str, seed: i6
     }
 }
 
+// ---------------------------------------------------------------- generic datapack structures (W7)
+//
+// Drop-in `worldgen` jigsaw structures from any datapack: `data/<ns>/worldgen/
+// {structure,structure_set,template_pool,processor_list}/*.json` plus
+// `data/<ns>/structure/*.nbt`. This module is the `structure_template` layer's
+// copy of the machinery `feature`'s pipeline owns for the vanilla registry —
+// the layer graph forbids `structure_template -> feature`/`worldgen`, so the
+// generic path carries its own pack walk, pool/structure parsers and
+// `JigsawPlacement` port, while processors still run through this file's
+// `Processor`/`place_in_world` (the pinned vanilla `StructureProcessor` and
+// `StructureTemplate.placeInWorld` semantics).
+//
+// Pack precedence mirrors `Gen::packs()`/`dp_files`: `vanilla` first (lowest),
+// remaining packs by name, later packs override earlier ones; `structure/` and
+// the legacy `structures/` template dirs are both probed, highest priority
+// first. Vanilla-jar fallback is intentionally absent: jar resources belong to
+// the `worldgen` layer this module may not name; drop-in datapacks are the
+// input here.
+
+#[allow(dead_code)]
+pub(crate) mod generic_structures {
+    use super::*;
+    use crate::json::{jparse, J};
+    use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    type GPos = Pos;
+    type GBBox = BB;
+
+    // `random_spread` placement primitives. `structure_placement` is a lower
+    // layer than `structure_template`, so the policy forbids naming it here;
+    // these are verbatim ports of `src/structure_placement.rs`'s
+    // `Spread`/`RandomSpread`/`ExclusionZone`/`FrequencyReduction` (kept in
+    // sync by the shared `tests/data/structure_placement_1211.tsv` oracle).
+    // `concentric_rings`/`find_biome_horizontal` are not ported: this layer has
+    // no biome source, and `stronghold`-style placements are out of scope.
+
+    #[derive(Clone, Copy, Debug)]
+    enum Spread {
+        Linear,
+        Triangular,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct RandomSpread {
+        spacing: i32,
+        separation: i32,
+        salt: i32,
+        spread: Spread,
+    }
+
+    fn salted(seed: u64, x: i32, z: i32, salt: i32) -> Lcg {
+        Lcg::new(
+            seed.wrapping_add((i64::from(x).wrapping_mul(341873128712)) as u64)
+                .wrapping_add((i64::from(z).wrapping_mul(132897987541)) as u64)
+                .wrapping_add(i64::from(salt) as u64),
+        )
+    }
+
+    impl RandomSpread {
+        fn new(
+            spacing: i32,
+            separation: i32,
+            salt: i32,
+            spread: Spread,
+        ) -> Result<Self, &'static str> {
+            if !(0..=4096).contains(&spacing)
+                || !(0..=4096).contains(&separation)
+                || spacing <= separation
+            {
+                return Err("spacing must exceed separation and both must be in 0..=4096");
+            }
+            Ok(Self {
+                spacing,
+                separation,
+                salt,
+                spread,
+            })
+        }
+
+        fn candidate(self, seed: u64, x: i32, z: i32) -> (i32, i32) {
+            let rx = x.div_euclid(self.spacing);
+            let rz = z.div_euclid(self.spacing);
+            let mut random = salted(seed, rx, rz, self.salt);
+            let bound = self.spacing - self.separation;
+            let mut draw = || match self.spread {
+                Spread::Linear => random.next_bound(bound),
+                Spread::Triangular => (random.next_bound(bound) + random.next_bound(bound)) / 2,
+            };
+            (
+                rx.wrapping_mul(self.spacing).wrapping_add(draw()),
+                rz.wrapping_mul(self.spacing).wrapping_add(draw()),
+            )
+        }
+    }
+
+    /// `StructurePlacement.ExclusionZone`: a structure set may not place a chunk
+    /// when another set places one within `chunk_count` chunks of it.
+    #[derive(Clone, Copy, Debug)]
+    struct ExclusionZone {
+        chunk_count: i32,
+    }
+
+    impl ExclusionZone {
+        fn forbids(self, x: i32, z: i32, mut other_admits: impl FnMut(i32, i32) -> bool) -> bool {
+            let n = self.chunk_count;
+            for ox in x - n..=x + n {
+                for oz in z - n..=z + n {
+                    if other_admits(ox, oz) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum FrequencyReduction {
+        Default,
+        LegacyType1,
+        LegacyType2,
+        LegacyType3,
+    }
+
+    impl FrequencyReduction {
+        /// `StructurePlacement.applyAdditionalChunkRestrictions`; the DEFAULT
+        /// reducer's bytecode argument order is kept verbatim.
+        fn allows(self, seed: u64, salt: i32, x: i32, z: i32, frequency: f32) -> bool {
+            if frequency >= 1.0 {
+                return true;
+            }
+            match self {
+                Self::Default => salted(seed, salt, x, z).next_f32() < frequency,
+                Self::LegacyType1 => {
+                    let region = (x >> 4) ^ (z >> 4).wrapping_shl(4);
+                    let mut random = Lcg::new((i64::from(region) as u64) ^ seed);
+                    random.next_i32();
+                    random.next_bound((1.0f32 / frequency) as i32) == 0
+                }
+                Self::LegacyType2 => salted(seed, x, z, 10387320).next_f32() < frequency,
+                Self::LegacyType3 => {
+                    Lcg::for_large_feature(seed, x, z).next_f64() < f64::from(frequency)
+                }
+            }
+        }
+    }
+
+    fn ns(s: &str) -> String {
+        crate::block_registry::ns_name(s)
+    }
+
+    fn jstrf(j: &J, k: &str) -> Option<String> {
+        crate::json::jstr(j, k)
+    }
+
+    fn jnumf(j: &J, k: &str) -> Option<f64> {
+        crate::json::jnum(j, k)
+    }
+
+    fn jintf(j: &J, k: &str, d: i32) -> i32 {
+        crate::json::jint(j, k, d)
+    }
+
+    fn jboolf(j: &J, k: &str, d: bool) -> bool {
+        crate::json::jbool(j, k, d)
+    }
+
+    fn jarrf<'a>(j: &'a J, k: &str) -> Option<&'a Vec<J>> {
+        crate::json::jarr(j, k)
+    }
+
+    fn jobjf<'a>(j: &'a J, k: &str) -> Option<&'a J> {
+        crate::json::js(j, k)
+    }
+
+    /// `J::Str` payload helper (the `J` accessors above cover the common shapes).
+    fn jstrv(j: &J) -> Option<&str> {
+        match j {
+            J::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    // ------------------------------------------------------------------ packs
+
+    /// The enabled datapack directories in precedence order (index 0 = lowest,
+    /// like `Gen::packs()`: `vanilla` first, then alphabetical).
+    #[derive(Clone, Debug, Default)]
+    pub(crate) struct GenericPacks {
+        dirs: Vec<PathBuf>,
+    }
+
+    impl GenericPacks {
+        /// Enumerate `<root>/<pack>` the way `Gen::packs()` does.
+        pub(crate) fn discover(root: &Path) -> Self {
+            let mut dirs: Vec<PathBuf> = std::fs::read_dir(root)
+                .map(|rd| rd.flatten().map(|e| e.path()).collect())
+                .unwrap_or_default();
+            dirs.sort_by_key(|p| {
+                let name = p
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string();
+                (name != "vanilla", name)
+            });
+            Self { dirs }
+        }
+
+        /// Explicit precedence list (first = lowest priority), for callers that
+        /// already resolved the enabled-pack set.
+        pub(crate) fn from_dirs(dirs: Vec<PathBuf>) -> Self {
+            Self { dirs }
+        }
+
+        pub(crate) fn is_empty(&self) -> bool {
+            self.dirs.is_empty()
+        }
+
+        /// `worldgen/<subdir>/**/*.json` across every pack, merged
+        /// later-pack-wins into `"ns:relpath"` (no `.json`), the shape
+        /// `Gen::dp_files` produces.
+        fn json_files(&self, subdir: &str) -> Vec<(String, Vec<u8>)> {
+            let mut merged: HashMap<String, Vec<u8>> = HashMap::new();
+            for pack in &self.dirs {
+                let data = pack.join("data");
+                let Ok(nss) = std::fs::read_dir(&data) else {
+                    continue;
+                };
+                for ns_entry in nss.flatten() {
+                    let ns_dir = ns_entry.path();
+                    if !ns_dir.is_dir() {
+                        continue;
+                    }
+                    let root = ns_dir.join(format!("worldgen/{subdir}"));
+                    let mut stack = vec![root.clone()];
+                    while let Some(dir) = stack.pop() {
+                        let Ok(rd) = std::fs::read_dir(&dir) else {
+                            continue;
+                        };
+                        for entry in rd.flatten() {
+                            let path = entry.path();
+                            if path.is_dir() {
+                                stack.push(path);
+                            } else if path.extension().map(|e| e == "json").unwrap_or(false) {
+                                let Ok(rel) = path.strip_prefix(&root) else {
+                                    continue;
+                                };
+                                let key = format!(
+                                    "{}:{}",
+                                    ns_dir
+                                        .file_name()
+                                        .unwrap_or_default()
+                                        .to_string_lossy(),
+                                    rel.with_extension("")
+                                        .to_string_lossy()
+                                        .replace('\\', "/")
+                                );
+                                if let Ok(bytes) = std::fs::read(&path) {
+                                    merged.insert(key, bytes);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let mut out: Vec<_> = merged.into_iter().collect();
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            out
+        }
+
+        /// `data/<ns>/{structure,structures}/<path>.nbt`, highest-precedence pack
+        /// first — `Gen::dp_resource`'s lookup minus the jar fallback.
+        pub(crate) fn nbt_bytes(&self, id: &str) -> Option<Vec<u8>> {
+            let key = ns(id);
+            let (namespace, path) = key.split_once(':').unwrap_or(("minecraft", key.as_str()));
+            if namespace.is_empty()
+                || namespace == "."
+                || namespace == ".."
+                || path.is_empty()
+                || path.split('/').any(|c| c.is_empty() || c == "." || c == "..")
+            {
+                return None;
+            }
+            for pack in self.dirs.iter().rev() {
+                for kind in ["structure", "structures"] {
+                    let file = pack
+                        .join("data")
+                        .join(namespace)
+                        .join(kind)
+                        .join(format!("{path}.nbt"));
+                    if let Ok(bytes) = std::fs::read(&file) {
+                        return Some(bytes);
+                    }
+                }
+            }
+            None
+        }
+    }
+
+    // ------------------------------------------------------------------ defs
+
+    /// `worldgen/structure` entries of `type: minecraft:jigsaw`, plus the
+    /// structure's biome allow-list (`biomes` accepts a name, a list, or a
+    /// `#tag`; tag form cannot be resolved at this layer and is skipped with a
+    /// diagnostic, matching the skip-bad-entry contract).
+    #[derive(Clone, Debug)]
+    pub(crate) struct GenericJigsawStructure {
+        pub start_pool: String,
+        pub start_jigsaw_name: Option<String>,
+        /// `size`, clamped to vanilla's `0..=20` codec range.
+        pub max_depth: i32,
+        pub start_height: HeightProvider,
+        pub project_start_to_heightmap: Option<HeightmapKind>,
+        pub max_distance_from_center: i32,
+        pub use_expansion_hack: bool,
+        pub pool_aliases: Vec<GenericPoolAlias>,
+        pub dimension_padding: (i32, i32),
+        pub liquid_settings: GenericLiquidSettings,
+        pub biomes: HashSet<String>,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum GenericLiquidSettings {
+        IgnoreWaterlogging,
+        ApplyWaterlogging,
+    }
+
+    impl GenericLiquidSettings {
+        fn parse(raw: &str) -> Result<Self, String> {
+            match raw {
+                "ignore_waterlogging" => Ok(Self::IgnoreWaterlogging),
+                "apply_waterlogging" => Ok(Self::ApplyWaterlogging),
+                other => Err(format!("unknown liquid_settings: {other}")),
+            }
+        }
+        pub(crate) fn applies_waterlogging(self) -> bool {
+            self == Self::ApplyWaterlogging
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum GenericProjection {
+        Rigid,
+        TerrainMatching,
+    }
+
+    impl GenericProjection {
+        fn parse(raw: &str) -> Result<Self, String> {
+            match raw {
+                "rigid" => Ok(Self::Rigid),
+                "terrain_matching" => Ok(Self::TerrainMatching),
+                other => Err(format!("unknown projection: {other}")),
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    pub(crate) enum GenericPoolAlias {
+        Direct { alias: String, target: String },
+        Random { alias: String, targets: Vec<(i32, String)> },
+        RandomGroup { groups: Vec<(i32, Vec<GenericPoolAlias>)> },
+    }
+
+    impl GenericPoolAlias {
+        fn parse(v: &J) -> Result<Self, String> {
+            let ty = jstrf(v, "type").ok_or("missing pool alias type")?;
+            match ty.as_str() {
+                "minecraft:direct" => Ok(Self::Direct {
+                    alias: ns(&required_str(v, "alias")?),
+                    target: ns(&required_str(v, "target")?),
+                }),
+                "minecraft:random" => {
+                    let alias = ns(&required_str(v, "alias")?);
+                    let arr = jobjf(v, "targets")
+                        .and_then(J::as_arr)
+                        .ok_or("random alias missing targets")?;
+                    let mut targets = Vec::with_capacity(arr.len());
+                    for entry in arr {
+                        let weight = jnumf(entry, "weight")
+                            .ok_or("random alias entry missing weight")? as i32;
+                        let data = jobjf(entry, "data")
+                            .and_then(jstrv)
+                            .map(ns)
+                            .ok_or("random alias entry missing data")?;
+                        targets.push((weight, data));
+                    }
+                    Ok(Self::Random { alias, targets })
+                }
+                "minecraft:random_group" => {
+                    let arr = jobjf(v, "groups")
+                        .and_then(J::as_arr)
+                        .ok_or("random_group missing groups")?;
+                    let mut groups = Vec::with_capacity(arr.len());
+                    for entry in arr {
+                        let weight = jnumf(entry, "weight")
+                            .ok_or("random_group entry missing weight")? as i32;
+                        let data_arr = jobjf(entry, "data")
+                            .and_then(J::as_arr)
+                            .ok_or("random_group entry missing data")?;
+                        let mut bindings = Vec::with_capacity(data_arr.len());
+                        for b in data_arr {
+                            bindings.push(Self::parse(b)?);
+                        }
+                        groups.push((weight, bindings));
+                    }
+                    Ok(Self::RandomGroup { groups })
+                }
+                other => Err(format!("unsupported pool alias type: {other}")),
+            }
+        }
+
+        fn apply(&self, rng: &mut Lcg, out: &mut HashMap<String, String>) {
+            match self {
+                Self::Direct { alias, target } => {
+                    out.insert(alias.clone(), target.clone());
+                }
+                Self::Random { alias, targets } => {
+                    if let Some(chosen) = weighted_pick(targets, rng) {
+                        out.insert(alias.clone(), chosen.clone());
+                    }
+                }
+                Self::RandomGroup { groups } => {
+                    if let Some(group) = weighted_pick(groups, rng) {
+                        for binding in group {
+                            binding.apply(rng, out);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn required_str<'a>(v: &'a J, key: &str) -> Result<&'a str, String> {
+        jobjf(v, key)
+            .and_then(jstrv)
+            .ok_or_else(|| format!("missing {key}"))
+    }
+
+    fn weighted_pick<'a, T>(items: &'a [(i32, T)], rng: &mut Lcg) -> Option<&'a T> {
+        let total: i32 = items.iter().map(|(w, _)| *w).sum();
+        if total <= 0 {
+            return None;
+        }
+        let mut roll = rng.next_bound(total);
+        for (w, item) in items {
+            roll -= *w;
+            if roll < 0 {
+                return Some(item);
+            }
+        }
+        None
+    }
+
+    fn util_shuffle<T>(slice: &mut [T], rng: &mut Lcg) {
+        let mut i = slice.len();
+        while i > 1 {
+            let j = rng.next_bound(i as i32) as usize;
+            slice.swap(i - 1, j);
+            i -= 1;
+        }
+    }
+
+    fn parse_biome_set(v: Option<&J>, id: &str) -> HashSet<String> {
+        let mut out = HashSet::new();
+        let mut add = |raw: &str| {
+            if raw.starts_with('#') {
+                eprintln!("GENJIG skipping biome tag {raw} on {id}: tags need the biome registry");
+            } else {
+                out.insert(ns(raw));
+            }
+        };
+        match v {
+            Some(J::Str(s)) => add(s),
+            Some(J::Arr(arr)) => {
+                for item in arr {
+                    if let J::Str(s) = item {
+                        add(s);
+                    }
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    impl GenericJigsawStructure {
+        pub(crate) fn parse(v: &J) -> Result<Self, String> {
+            let start_pool = ns(required_str(v, "start_pool")?);
+            let start_jigsaw_name = match jobjf(v, "start_jigsaw_name") {
+                None => None,
+                Some(J::Str(s)) => Some(ns(s)),
+                _ => return Err("start_jigsaw_name must be string".into()),
+            };
+            let size = jnumf(v, "size").ok_or("missing size")? as i32;
+            // Vanilla 1.21.1 `JigsawStructure.size` is `intRange(0, 20)`.
+            let max_depth = size.clamp(0, 20);
+            let start_height = HeightProvider::parse(
+                jobjf(v, "start_height").ok_or("missing start_height")?,
+            )
+            .map_err(|e| e.to_string())?;
+            let project_start_to_heightmap = match jobjf(v, "project_start_to_heightmap") {
+                None => None,
+                Some(J::Str(s)) => Some(
+                    HeightmapKind::parse(s).ok_or_else(|| format!("unknown heightmap: {s}"))?,
+                ),
+                _ => return Err("project_start_to_heightmap must be string".into()),
+            };
+            let max_distance_from_center = match jobjf(v, "max_distance_from_center") {
+                Some(J::Num(n)) => *n as i32,
+                Some(o @ J::Obj(_)) => o
+                    .get("horizontal")
+                    .and_then(|h| h.num().into())
+                    .ok_or("missing max_distance_from_center.horizontal")? as i32,
+                _ => return Err("missing max_distance_from_center".into()),
+            };
+            let use_expansion_hack = match jobjf(v, "use_expansion_hack") {
+                Some(J::Num(n)) => *n != 0.0,
+                _ => return Err("missing use_expansion_hack".into()),
+            };
+            let pool_aliases = match jobjf(v, "pool_aliases") {
+                None => Vec::new(),
+                Some(J::Arr(arr)) => arr
+                    .iter()
+                    .map(GenericPoolAlias::parse)
+                    .collect::<Result<Vec<_>, _>>()?,
+                _ => return Err("pool_aliases must be array".into()),
+            };
+            let dimension_padding = match jobjf(v, "dimension_padding") {
+                None => (0, 0),
+                Some(J::Num(n)) => (*n as i32, *n as i32),
+                Some(o @ J::Obj(_)) => {
+                    let bottom = o.get("bottom").and_then(|b| b.num()).unwrap_or(0.0) as i32;
+                    let top = o.get("top").and_then(|t| t.num()).unwrap_or(0.0) as i32;
+                    (bottom, top)
+                }
+                _ => return Err("invalid dimension_padding".into()),
+            };
+            let liquid_settings = match jobjf(v, "liquid_settings") {
+                None => GenericLiquidSettings::ApplyWaterlogging,
+                Some(J::Str(s)) => GenericLiquidSettings::parse(s)?,
+                _ => return Err("invalid liquid_settings".into()),
+            };
+            let biomes = parse_biome_set(jobjf(v, "biomes"), "structure");
+            Ok(Self {
+                start_pool,
+                start_jigsaw_name,
+                max_depth,
+                start_height,
+                project_start_to_heightmap,
+                max_distance_from_center,
+                use_expansion_hack,
+                pool_aliases,
+                dimension_padding,
+                liquid_settings,
+                biomes,
+            })
+        }
+    }
+
+    // ------------------------------------------------------------ structure_set
+
+    /// One `worldgen/structure_set` entry. Only `minecraft:random_spread` is a
+    /// placement this layer evaluates; `concentric_rings` parses but admits
+    /// nothing here (the feature pipeline owns rings for the vanilla registry).
+    #[derive(Clone, Debug)]
+    pub(crate) struct GenericStructureSet {
+        pub structures: Vec<(String, i32)>, // (structure id, weight)
+        placement: GenericPlacement,
+    }
+
+    #[derive(Clone, Debug)]
+    enum GenericPlacement {
+        Spread {
+            spread: RandomSpread,
+            /// Kept alongside `spread` because `RandomSpread` does not expose it;
+            /// cell→chunk conversion needs the raw value.
+            spacing: i32,
+            salt: i32,
+            frequency: f32,
+            reducer: FrequencyReduction,
+            exclusion: Option<(String, i32)>, // (other_set id, chunk_count)
+        },
+        /// Parsed but not admitted at this layer (concentric_rings, unknown).
+        Unsupported,
+    }
+
+    impl GenericStructureSet {
+        pub(crate) fn parse(v: &J) -> Result<Self, String> {
+            let p = jobjf(v, "placement").ok_or("missing `placement`")?;
+            let placement_type = jstrf(p, "type").unwrap_or_default();
+            let placement = match placement_type.as_str() {
+                "minecraft:random_spread" => {
+                    let number = |k: &str, d: f64| jnumf(p, k).unwrap_or(d);
+                    let reducer = match jstrf(p, "frequency_reduction_method")
+                        .unwrap_or_else(|| "default".into())
+                        .as_str()
+                    {
+                        "default" => FrequencyReduction::Default,
+                        "legacy_type_1" => FrequencyReduction::LegacyType1,
+                        "legacy_type_2" => FrequencyReduction::LegacyType2,
+                        "legacy_type_3" => FrequencyReduction::LegacyType3,
+                        other => return Err(format!("unknown frequency reducer {other}")),
+                    };
+                    let spacing = number("spacing", 0.0) as i32;
+                    let separation = number("separation", 0.0) as i32;
+                    let salt = number("salt", 0.0) as i32;
+                    let spread = match jstrf(p, "spread_type").as_deref() {
+                        Some("triangular") => Spread::Triangular,
+                        _ => Spread::Linear,
+                    };
+                    let spread = RandomSpread::new(spacing, separation, salt, spread)
+                        .map_err(|e| e.to_string())?;
+                    let exclusion = jobjf(p, "exclusion_zone").map(|z| {
+                        (
+                            ns(&jstrf(z, "other_set").unwrap_or_default()),
+                            jintf(z, "chunk_count", 0),
+                        )
+                    });
+                    GenericPlacement::Spread {
+                        spread,
+                        spacing,
+                        salt,
+                        frequency: number("frequency", 1.0) as f32,
+                        reducer,
+                        exclusion,
+                    }
+                }
+                _ => GenericPlacement::Unsupported,
+            };
+            let entries = jarrf(v, "structures")
+                .ok_or("missing or invalid `structures`")?
+                .iter()
+                .filter_map(|e| {
+                    let structure = ns(jstrf(e, "structure")?);
+                    let weight = e.get("weight").map(|w| w.num()).unwrap_or(1.0) as i32;
+                    Some((structure, weight))
+                })
+                .collect::<Vec<_>>();
+            if entries.is_empty() {
+                return Err("`structures` has no usable entries".into());
+            }
+            Ok(Self {
+                structures: entries,
+                placement,
+            })
+        }
+
+        /// `RandomSpreadStructurePlacement.getPotentialStructureChunk` for the
+        /// region cell `(cell_x, cell_z)` — the only chunk that cell can place.
+        pub(crate) fn candidate_chunk(
+            &self,
+            seed: u64,
+            cell_x: i32,
+            cell_z: i32,
+        ) -> Option<(i32, i32)> {
+            match &self.placement {
+                GenericPlacement::Spread { spread, spacing, .. } => Some(spread.candidate(
+                    seed,
+                    cell_x.wrapping_mul(*spacing),
+                    cell_z.wrapping_mul(*spacing),
+                )),
+                GenericPlacement::Unsupported => None,
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ template_pool
+
+    #[derive(Clone, Debug)]
+    pub(crate) enum GenericPoolElement {
+        Empty,
+        Single {
+            location: String,
+            processors: GenericProcessorRef,
+            projection: GenericProjection,
+            override_liquid_settings: Option<GenericLiquidSettings>,
+        },
+        LegacySingle {
+            location: String,
+            processors: GenericProcessorRef,
+            projection: GenericProjection,
+            override_liquid_settings: Option<GenericLiquidSettings>,
+        },
+        Feature {
+            feature: String,
+            projection: GenericProjection,
+        },
+        List {
+            elements: Vec<GenericPoolElement>,
+            projection: GenericProjection,
+        },
+    }
+
+    impl GenericPoolElement {
+        fn parse(v: &J, reg: &BReg) -> Result<Self, String> {
+            let ty = jstrf(v, "element_type").ok_or("missing element_type")?;
+            match ty.as_str() {
+                "minecraft:empty_pool_element" => Ok(Self::Empty),
+                "minecraft:single_pool_element" | "minecraft:legacy_single_pool_element" => {
+                    let loc = ns(required_str(v, "location")?);
+                    let processors = GenericProcessorRef::parse(
+                        jobjf(v, "processors").ok_or("missing element processors")?,
+                        reg,
+                    )?;
+                    let projection = GenericProjection::parse(
+                        &jstrf(v, "projection").ok_or("missing element projection")?,
+                    )?;
+                    let override_liquid_settings = match jobjf(v, "override_liquid_settings") {
+                        None => None,
+                        Some(J::Str(s)) => Some(GenericLiquidSettings::parse(s)?),
+                        _ => return Err("invalid override_liquid_settings".into()),
+                    };
+                    if ty == "minecraft:legacy_single_pool_element" {
+                        Ok(Self::LegacySingle {
+                            location: loc,
+                            processors,
+                            projection,
+                            override_liquid_settings,
+                        })
+                    } else {
+                        Ok(Self::Single {
+                            location: loc,
+                            processors,
+                            projection,
+                            override_liquid_settings,
+                        })
+                    }
+                }
+                "minecraft:feature_pool_element" => {
+                    let feature = ns(required_str(v, "feature")?);
+                    let projection = GenericProjection::parse(
+                        &jstrf(v, "projection").ok_or("missing feature_pool_element projection")?,
+                    )?;
+                    Ok(Self::Feature { feature, projection })
+                }
+                "minecraft:list_pool_element" => {
+                    let arr = jobjf(v, "elements")
+                        .and_then(J::as_arr)
+                        .ok_or("list_pool_element missing elements")?;
+                    let mut elements = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        elements.push(Self::parse(item, reg)?);
+                    }
+                    let projection = GenericProjection::parse(
+                        &jstrf(v, "projection").ok_or("missing list_pool_element projection")?,
+                    )?;
+                    Ok(Self::List {
+                        elements,
+                        projection,
+                    })
+                }
+                other => Err(format!("unsupported element_type: {other}")),
+            }
+        }
+
+        fn projection(&self) -> GenericProjection {
+            match self {
+                Self::Empty => GenericProjection::Rigid,
+                Self::Single { projection, .. }
+                | Self::LegacySingle { projection, .. }
+                | Self::Feature { projection, .. }
+                | Self::List { projection, .. } => *projection,
+            }
+        }
+
+        fn ground_level_delta(&self) -> i32 {
+            match self {
+                Self::Empty => 0,
+                _ => 1,
+            }
+        }
+    }
+
+    /// `PoolElementStructurePiece`'s `processors` field: a named
+    /// `worldgen/processor_list` id, or an inline `{"processors":[...]}` /
+    /// bare array of processor objects.
+    #[derive(Clone, Debug)]
+    pub(crate) enum GenericProcessorRef {
+        Named(String),
+        Inline(Vec<Processor>),
+    }
+
+    impl GenericProcessorRef {
+        fn parse(v: &J, reg: &BReg) -> Result<Self, String> {
+            match v {
+                J::Str(s) => Ok(Self::Named(ns(s))),
+                J::Obj(_) => {
+                    let list = Processor::list(v, reg).map_err(|e| e.to_string())?;
+                    Ok(Self::Inline(list))
+                }
+                J::Arr(arr) => {
+                    // `Processor::list` reads the `{"processors":[...]}` wrapper;
+                    // re-wrap the bare array so one parser owns both shapes.
+                    let wrapped = J::Obj(vec![("processors".to_owned(), J::Arr(arr.clone()))]);
+                    let list = Processor::list(&wrapped, reg).map_err(|e| e.to_string())?;
+                    Ok(Self::Inline(list))
+                }
+                _ => Err("processors must be string, object, or array".into()),
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    pub(crate) struct GenericTemplatePool {
+        pub fallback: String,
+        pub raw_elements: Vec<(i32, GenericPoolElement)>,
+        /// Weight-expanded element list (`TemplatePool.getRandomTemplate` draws
+        /// uniformly over it).
+        pub templates: Vec<GenericPoolElement>,
+    }
+
+    impl GenericTemplatePool {
+        pub(crate) fn parse(v: &J, reg: &BReg) -> Result<Self, String> {
+            let fallback = ns(required_str(v, "fallback")?);
+            let arr = jobjf(v, "elements")
+                .and_then(J::as_arr)
+                .ok_or("missing elements")?;
+            let mut raw_elements = Vec::with_capacity(arr.len());
+            let mut templates = Vec::new();
+            for pair in arr {
+                let weight = jnumf(pair, "weight")
+                    .ok_or("pool entry missing weight")? as i32;
+                let el = GenericPoolElement::parse(
+                    jobjf(pair, "element").ok_or("pool entry missing element")?,
+                    reg,
+                )?;
+                for _ in 0..weight.max(0) {
+                    templates.push(el.clone());
+                }
+                raw_elements.push((weight, el));
+            }
+            Ok(Self {
+                fallback,
+                raw_elements,
+                templates,
+            })
+        }
+
+        fn get_random_template(&self, rng: &mut Lcg) -> GenericPoolElement {
+            if self.templates.is_empty() {
+                GenericPoolElement::Empty
+            } else {
+                let idx = rng.next_bound(self.templates.len() as i32) as usize;
+                self.templates[idx].clone()
+            }
+        }
+
+        fn get_shuffled_templates(&self, rng: &mut Lcg) -> Vec<GenericPoolElement> {
+            let mut out = self.templates.clone();
+            util_shuffle(&mut out, rng);
+            out
+        }
+    }
+
+    // ------------------------------------------------------------------- repo
+
+    /// The read seam the expansion needs: pools, processor lists and `.nbt`
+    /// templates. `feature`'s jigsaw repo cannot cross the layer boundary, so
+    /// the generic path defines its own; `GenericRepo` is the datapack-backed
+    /// implementation.
+    pub(crate) trait GenericJigsawRepo {
+        fn pool(&self, id: &str) -> Option<&GenericTemplatePool>;
+        fn resolve_processors(
+            &self,
+            pref: &GenericProcessorRef,
+        ) -> Result<Vec<Processor>, String>;
+        fn template(&mut self, id: &str, reg: &BReg) -> Result<Arc<Template>, String>;
+    }
+
+    /// All parsed generic definitions: jigsaw structures, structure sets,
+    /// template pools and processor lists, with per-entry skip semantics
+    /// (`RegistryDataLoader` reports and continues).
+    #[derive(Clone, Debug, Default)]
+    pub(crate) struct GenericDefs {
+        pub structures: HashMap<String, GenericJigsawStructure>,
+        pub sets: HashMap<String, GenericStructureSet>,
+        pub pools: HashMap<String, GenericTemplatePool>,
+        pub processor_lists: HashMap<String, Vec<Processor>>,
+    }
+
+    impl GenericDefs {
+        /// Parse already-enumerated `(id, bytes)` lists — pack priority is the
+        /// caller's concern (later entries win, so pass them in precedence
+        /// order).
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn from_files(
+            structure_files: &[(String, Vec<u8>)],
+            set_files: &[(String, Vec<u8>)],
+            pool_files: &[(String, Vec<u8>)],
+            proc_files: &[(String, Vec<u8>)],
+            reg: &BReg,
+        ) -> Self {
+            let mut defs = Self::default();
+            defs.processor_lists
+                .insert("minecraft:empty".to_owned(), Vec::new());
+            for (id, bytes) in structure_files {
+                let Some(json) = jparse(bytes) else {
+                    eprintln!("GENJIG skipping malformed structure {id}: not valid JSON");
+                    continue;
+                };
+                if json.get("type").map(|t| t.str()) == Some("minecraft:jigsaw") {
+                    match GenericJigsawStructure::parse(&json) {
+                        Ok(s) => {
+                            defs.structures.insert(id.clone(), s);
+                        }
+                        Err(why) => {
+                            eprintln!("GENJIG skipping malformed structure {id}: {why}")
+                        }
+                    }
+                }
+            }
+            for (id, bytes) in set_files {
+                let Some(json) = jparse(bytes) else {
+                    eprintln!("GENJIG skipping malformed structure_set {id}: not valid JSON");
+                    continue;
+                };
+                match GenericStructureSet::parse(&json) {
+                    Ok(s) => {
+                        defs.sets.insert(id.clone(), s);
+                    }
+                    Err(why) => {
+                        eprintln!("GENJIG skipping malformed structure_set {id}: {why}")
+                    }
+                }
+            }
+            for (id, bytes) in pool_files {
+                let Some(json) = jparse(bytes) else {
+                    eprintln!("GENJIG skipping malformed template_pool {id}: not valid JSON");
+                    continue;
+                };
+                match GenericTemplatePool::parse(&json, reg) {
+                    Ok(p) => {
+                        defs.pools.insert(id.clone(), p);
+                    }
+                    Err(why) => {
+                        eprintln!("GENJIG skipping malformed template_pool {id}: {why}")
+                    }
+                }
+            }
+            for (id, bytes) in proc_files {
+                let Some(json) = jparse(bytes) else {
+                    eprintln!("GENJIG skipping malformed processor_list {id}: not valid JSON");
+                    continue;
+                };
+                match Processor::list(&json, reg) {
+                    Ok(list) => {
+                        defs.processor_lists.insert(id.clone(), list);
+                    }
+                    Err(why) => {
+                        eprintln!("GENJIG skipping malformed processor_list {id}: {why}")
+                    }
+                }
+            }
+            defs
+        }
+
+        /// Load every `worldgen` family a `GenericPacks` root exposes.
+        pub(crate) fn load(packs: &GenericPacks, reg: &BReg) -> Self {
+            Self::from_files(
+                &packs.json_files("structure"),
+                &packs.json_files("structure_set"),
+                &packs.json_files("template_pool"),
+                &packs.json_files("processor_list"),
+                reg,
+            )
+        }
+
+        pub(crate) fn structure_set(&self, id: &str) -> Option<&GenericStructureSet> {
+            self.sets.get(&ns(id))
+        }
+
+        pub(crate) fn jigsaw_structure(&self, id: &str) -> Option<&GenericJigsawStructure> {
+            self.structures.get(&ns(id))
+        }
+
+        /// `isPlacementChunk`: floor the chunk into its `spacing` cell and
+        /// require the cell's one candidate to be this chunk.
+        pub(crate) fn is_candidate_chunk(&self, set_id: &str, seed: u64, x: i32, z: i32) -> bool {
+            let Some(set) = self.structure_set(set_id) else {
+                return false;
+            };
+            let GenericPlacement::Spread { spread, .. } = &set.placement else {
+                return false;
+            };
+            // `candidate` floors its inputs into the `spacing` cell internally,
+            // so feeding the chunk directly is the native `isPlacementChunk`
+            // test: it is true iff this chunk is its cell's one candidate.
+            spread.candidate(seed, x, z) == (x, z)
+        }
+
+        /// `isStructureChunk` for one set including frequency and the exclusion
+        /// zone (recursive, depth-capped like the pipeline's `set_admits`).
+        pub(crate) fn set_admits(&self, set_id: &str, seed: u64, x: i32, z: i32) -> bool {
+            self.set_admits_depth(set_id, seed, x, z, 0)
+        }
+
+        fn set_admits_depth(
+            &self,
+            set_id: &str,
+            seed: u64,
+            x: i32,
+            z: i32,
+            depth: u32,
+        ) -> bool {
+            if depth > 2 {
+                return false;
+            }
+            let Some(set) = self.structure_set(set_id) else {
+                return false;
+            };
+            let GenericPlacement::Spread {
+                spread,
+                salt,
+                frequency,
+                reducer,
+                exclusion,
+                ..
+            } = &set.placement
+            else {
+                return false;
+            };
+            if spread.candidate(seed, x, z) != (x, z) {
+                return false;
+            }
+            if !reducer.allows(seed, *salt, x, z, *frequency) {
+                return false;
+            }
+            match exclusion {
+                None => true,
+                Some((other, count)) => !ExclusionZone {
+                    chunk_count: *count,
+                }
+                .forbids(x, z, |ox, oz| {
+                    self.set_admits_depth(other, seed, ox, oz, depth + 1)
+                }),
+            }
+        }
+
+        /// The cell-space candidate chunk for `random_spread` sets:
+        /// `getPotentialStructureChunk(cell)`. `None` for unsupported placements.
+        pub(crate) fn potential_chunk(
+            &self,
+            set_id: &str,
+            seed: u64,
+            cell_x: i32,
+            cell_z: i32,
+        ) -> Option<(i32, i32)> {
+            let set = self.structure_set(set_id)?;
+            let GenericPlacement::Spread {
+                spread, spacing, ..
+            } = &set.placement
+            else {
+                return None;
+            };
+            // The cell reaches `candidate` as `cell * spacing` (its chunk-space
+            // origin); `candidate` then floors back to the same cell.
+            Some(spread.candidate(
+                seed,
+                cell_x.wrapping_mul(*spacing),
+                cell_z.wrapping_mul(*spacing),
+            ))
+        }
+
+        /// Weighted structure pick for an admitted chunk, mirroring the
+        /// pipeline's `set_starts`: one entry returns it directly; several draw
+        /// by weight from `Lcg::for_large_feature(seed, x, z)`, dropping an
+        /// entry `admits` refuses and re-drawing.
+        pub(crate) fn structure_for_chunk(
+            &self,
+            set_id: &str,
+            seed: u64,
+            x: i32,
+            z: i32,
+            mut admits: impl FnMut(&str) -> bool,
+        ) -> Option<String> {
+            let set = self.structure_set(set_id)?;
+            if set.structures.len() == 1 {
+                let (id, _) = &set.structures[0];
+                return admits(id).then(|| id.clone());
+            }
+            let mut candidates: Vec<(String, i32)> = set.structures.clone();
+            let mut total: i32 = candidates.iter().map(|(_, w)| *w).sum();
+            let mut random = Lcg::for_large_feature(seed, x, z);
+            while !candidates.is_empty() && total > 0 {
+                let mut draw = random.next_bound(total);
+                let mut index = 0usize;
+                for (i, (_, weight)) in candidates.iter().enumerate() {
+                    draw -= *weight;
+                    index = i;
+                    if draw < 0 {
+                        break;
+                    }
+                }
+                let (id, weight) = candidates[index].clone();
+                if admits(&id) {
+                    return Some(id);
+                }
+                candidates.remove(index);
+                total -= weight;
+            }
+            None
+        }
+    }
+
+    // ------------------------------------------------------------------- repo
+
+    /// Datapack-backed [`GenericJigsawRepo`]: pools/processors come from
+    /// [`GenericDefs`], templates from `packs`' `structure/*.nbt` (or an
+    /// injected loader for tests that build packs in memory).
+    pub(crate) struct GenericRepo<'a> {
+        pub defs: &'a GenericDefs,
+        packs: Option<&'a GenericPacks>,
+        loader: Option<&'a dyn Fn(&str) -> Option<Vec<u8>>>,
+        templates: std::cell::RefCell<HashMap<String, Arc<Template>>>,
+    }
+
+    impl<'a> GenericRepo<'a> {
+        pub(crate) fn new(defs: &'a GenericDefs, packs: &'a GenericPacks) -> Self {
+            Self {
+                defs,
+                packs: Some(packs),
+                loader: None,
+                templates: std::cell::RefCell::new(HashMap::new()),
+            }
+        }
+
+        /// In-memory variant: `loader` supplies `structure/*.nbt` bytes for a
+        /// template id (already namespaced), mirroring `Templates::new`.
+        pub(crate) fn with_loader(
+            defs: &'a GenericDefs,
+            loader: &'a dyn Fn(&str) -> Option<Vec<u8>>,
+        ) -> Self {
+            Self {
+                defs,
+                packs: None,
+                loader: Some(loader),
+                templates: std::cell::RefCell::new(HashMap::new()),
+            }
+        }
+    }
+
+    impl GenericJigsawRepo for GenericRepo<'_> {
+        fn pool(&self, id: &str) -> Option<&GenericTemplatePool> {
+            self.defs.pools.get(&ns(id))
+        }
+
+        fn resolve_processors(
+            &self,
+            pref: &GenericProcessorRef,
+        ) -> Result<Vec<Processor>, String> {
+            match pref {
+                GenericProcessorRef::Named(id) => self
+                    .defs
+                    .processor_lists
+                    .get(&ns(id))
+                    .cloned()
+                    .ok_or_else(|| format!("missing processor_list: {id}")),
+                GenericProcessorRef::Inline(list) => Ok(list.clone()),
+            }
+        }
+
+        fn template(&mut self, id: &str, reg: &BReg) -> Result<Arc<Template>, String> {
+            let key = ns(id);
+            if let Some(hit) = self.templates.borrow().get(&key).cloned() {
+                return Ok(hit);
+            }
+            let bytes = if let Some(loader) = self.loader {
+                loader(&key)
+            } else {
+                self.packs.and_then(|p| p.nbt_bytes(&key))
+            }
+            .ok_or_else(|| format!("missing structure template: {key}"))?;
+            let (_, root) = crate::nbt::read_gzip(&bytes, 16 * 1024 * 1024)
+                .map_err(|e| format!("nbt {key}: {e}"))?;
+            let tpl = Arc::new(Template::load(&root, reg).map_err(|e| e.to_string())?);
+            self.templates
+                .borrow_mut()
+                .insert(key, tpl.clone());
+            Ok(tpl)
+        }
+    }
+
+    // --------------------------------------------------------------- geometry
+
+    fn dir_normal(dir: &str) -> GPos {
+        match dir {
+            "down" => (0, -1, 0),
+            "up" => (0, 1, 0),
+            "north" => (0, 0, -1),
+            "south" => (0, 0, 1),
+            "west" => (-1, 0, 0),
+            "east" => (1, 0, 0),
+            _ => (0, 0, 0),
+        }
+    }
+
+    fn dir_opposite(dir: &str) -> &'static str {
+        match dir {
+            "down" => "up",
+            "up" => "down",
+            "north" => "south",
+            "south" => "north",
+            "west" => "east",
+            "east" => "west",
+            _ => "down",
+        }
+    }
+
+    fn dir_is_horizontal(dir: &str) -> bool {
+        matches!(dir, "north" | "south" | "west" | "east")
+    }
+
+    fn jigsaw_front_top(state: u32, reg: &BReg) -> (&'static str, &'static str) {
+        let orient = reg.get_prop(state, "orientation");
+        let (front, top) = orient
+            .as_deref()
+            .and_then(|s| s.split_once('_'))
+            .unwrap_or(("north", "up"));
+        let norm = |d: &str| -> &'static str {
+            match d {
+                "down" => "down",
+                "up" => "up",
+                "north" => "north",
+                "south" => "south",
+                "west" => "west",
+                "east" => "east",
+                _ => "north",
+            }
+        };
+        (norm(front), norm(top))
+    }
+
+    fn transform_state(state: u32, rotation: Rotation, reg: &BReg) -> Option<u32> {
+        crate::structure_transform::state_with(
+            state,
+            Mirror::None,
+            rotation,
+            |s| reg.properties_of(s),
+            |s, key, value| reg.with_prop(s, key, value),
+        )
+    }
+
+    fn jigsaws_can_attach(parent: &BlockInfo, cand: &BlockInfo, reg: &BReg) -> bool {
+        let (p_front, p_top) = jigsaw_front_top(parent.state, reg);
+        let (c_front, c_top) = jigsaw_front_top(cand.state, reg);
+        if p_front != dir_opposite(c_front) {
+            return false;
+        }
+        let Some(p_nbt) = parent.nbt.as_ref() else {
+            return false;
+        };
+        let Some(c_nbt) = cand.nbt.as_ref() else {
+            return false;
+        };
+        let p_target = nbt_str(p_nbt, "target").map(|s| ns(&s)).unwrap_or_default();
+        let c_name = nbt_str(c_nbt, "name").map(|s| ns(&s)).unwrap_or_default();
+        if p_target != c_name {
+            return false;
+        }
+        let default_joint = if dir_is_horizontal(p_front) {
+            "aligned"
+        } else {
+            "rollable"
+        };
+        let joint = nbt_str(p_nbt, "joint").unwrap_or_else(|| default_joint.to_owned());
+        let rollable = match joint.as_str() {
+            "rollable" => true,
+            "aligned" => false,
+            _ => !dir_is_horizontal(p_front),
+        };
+        rollable || p_top == c_top
+    }
+
+    fn bb_contains_pos(bb: GBBox, p: GPos) -> bool {
+        bb_inside(&bb, p)
+    }
+
+    fn gbb_intersects(a: GBBox, b: GBBox) -> bool {
+        bb_intersects(&a, &b)
+    }
+
+    fn gbb_move(bb: GBBox, dx: i32, dy: i32, dz: i32) -> GBBox {
+        [
+            bb[0] + dx,
+            bb[1] + dy,
+            bb[2] + dz,
+            bb[3] + dx,
+            bb[4] + dy,
+            bb[5] + dz,
+        ]
+    }
+
+    fn gbb_encapsulate(a: GBBox, b: GBBox) -> GBBox {
+        [
+            a[0].min(b[0]),
+            a[1].min(b[1]),
+            a[2].min(b[2]),
+            a[3].max(b[3]),
+            a[4].max(b[4]),
+            a[5].max(b[5]),
+        ]
+    }
+
+    fn bb_yspan(bb: GBBox) -> i32 {
+        bb[4] - bb[1] + 1
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct GAabb {
+        min_x: f64,
+        min_y: f64,
+        min_z: f64,
+        max_x: f64,
+        max_y: f64,
+        max_z: f64,
+    }
+
+    impl GAabb {
+        fn of_bb(bb: GBBox) -> Self {
+            Self {
+                min_x: bb[0] as f64,
+                min_y: bb[1] as f64,
+                min_z: bb[2] as f64,
+                max_x: (bb[3] + 1) as f64,
+                max_y: (bb[4] + 1) as f64,
+                max_z: (bb[5] + 1) as f64,
+            }
+        }
+
+        fn deflate(self, d: f64) -> Self {
+            Self {
+                min_x: self.min_x + d,
+                min_y: self.min_y + d,
+                min_z: self.min_z + d,
+                max_x: self.max_x - d,
+                max_y: self.max_y - d,
+                max_z: self.max_z - d,
+            }
+        }
+
+        fn is_empty(&self) -> bool {
+            self.min_x >= self.max_x || self.min_y >= self.max_y || self.min_z >= self.max_z
+        }
+
+        fn contained_in(&self, outer: &GAabb) -> bool {
+            self.min_x >= outer.min_x
+                && self.min_y >= outer.min_y
+                && self.min_z >= outer.min_z
+                && self.max_x <= outer.max_x
+                && self.max_y <= outer.max_y
+                && self.max_z <= outer.max_z
+        }
+
+        fn intersects_strict(&self, other: &GAabb) -> bool {
+            self.min_x < other.max_x
+                && self.max_x > other.min_x
+                && self.min_y < other.max_y
+                && self.max_y > other.min_y
+                && self.min_z < other.max_z
+                && self.max_z > other.min_z
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct GFreeShape {
+        outer: GAabb,
+        obstacles: Vec<GAabb>,
+    }
+
+    impl GFreeShape {
+        fn from_aabb(outer: GAabb) -> Self {
+            Self {
+                outer,
+                obstacles: Vec::new(),
+            }
+        }
+
+        fn blocks_cand(&self, cand: &GAabb) -> bool {
+            if cand.is_empty() {
+                return false;
+            }
+            !cand.contained_in(&self.outer)
+                || self.obstacles.iter().any(|obs| cand.intersects_strict(obs))
+        }
+
+        fn cut_out(&mut self, cand_full: GAabb) {
+            if !cand_full.is_empty() {
+                self.obstacles.push(cand_full);
+            }
+        }
+    }
+
+    // -------------------------------------------------------------- expansion
+
+    /// The world seam `JigsawPlacement` reads during expansion: the
+    /// `WORLD_SURFACE_WG` heightmap for non-rigid anchoring and the biome
+    /// allow-list check. The live adapter is the caller's (this layer may not
+    /// name `Gen`); tests supply a flat scene.
+    pub(crate) trait GenericJigsawWorld {
+        fn heightmap(&mut self, x: i32, z: i32, kind: HeightmapKind) -> i32;
+        /// `Structure.isValidBiome`'s biome lookup; `None` = unknown/denied.
+        fn biome_name(&mut self, x: i32, y: i32, z: i32) -> Option<String>;
+    }
+
+    /// `StructurePiece.Beadrifier` junction record, same fields as
+    /// `worldgen::BeardJunction` (which this layer may not name).
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct GenericJunction {
+        pub source_x: i32,
+        pub source_ground_y: i32,
+        pub source_z: i32,
+        pub delta_y: i32,
+        pub rigid: bool,
+    }
+
+    #[derive(Clone, Debug)]
+    pub(crate) struct GenericJigsawPiece {
+        pub element: GenericPoolElement,
+        pub pos: GPos,
+        pub gld: i32,
+        pub rot: Rotation,
+        pub bb: GBBox,
+        pub liquid_settings: GenericLiquidSettings,
+        pub junctions: Vec<GenericJunction>,
+    }
+
+    impl GenericJigsawPiece {
+        fn move_by(&mut self, dx: i32, dy: i32, dz: i32) {
+            self.pos = (self.pos.0 + dx, self.pos.1 + dy, self.pos.2 + dz);
+            self.bb = gbb_move(self.bb, dx, dy, dz);
+        }
+
+        pub(crate) fn is_rigid(&self) -> bool {
+            self.element.projection() == GenericProjection::Rigid
+        }
+
+        pub(crate) fn ground_level_delta(&self) -> i32 {
+            self.gld
+        }
+    }
+
+    #[derive(Clone)]
+    enum GShapeSlot {
+        Root,
+        Local(usize),
+    }
+
+    struct GPriorityQueue<T> {
+        queues: BTreeMap<i32, VecDeque<T>>,
+    }
+
+    impl<T> GPriorityQueue<T> {
+        fn new() -> Self {
+            Self {
+                queues: BTreeMap::new(),
+            }
+        }
+        fn push(&mut self, item: T, priority: i32) {
+            self.queues.entry(priority).or_default().push_back(item);
+        }
+        fn pop(&mut self) -> Option<T> {
+            let (&max_prio, _) = self.queues.iter().next_back()?;
+            let q = self.queues.get_mut(&max_prio)?;
+            let item = q.pop_front();
+            if q.is_empty() {
+                self.queues.remove(&max_prio);
+            }
+            item
+        }
+    }
+
+    fn element_bb<D: GenericJigsawRepo>(
+        repo: &mut D,
+        el: &GenericPoolElement,
+        pos: GPos,
+        rot: Rotation,
+        reg: &BReg,
+    ) -> Result<GBBox, String> {
+        match el {
+            GenericPoolElement::Empty => Err("empty pool element has no bounding box".into()),
+            GenericPoolElement::Feature { .. } => Ok([pos.0, pos.1, pos.2, pos.0, pos.1, pos.2]),
+            GenericPoolElement::Single { location, .. }
+            | GenericPoolElement::LegacySingle { location, .. } => {
+                let tpl = repo.template(location, reg)?;
+                if tpl.size.0 < 1 || tpl.size.1 < 1 || tpl.size.2 < 1 {
+                    Ok([pos.0, pos.1, pos.2, pos.0, pos.1, pos.2])
+                } else {
+                    Ok(template_bb(&tpl, pos, Mirror::None, rot, (0, 0, 0)))
+                }
+            }
+            GenericPoolElement::List { elements, .. } => {
+                let mut combined: Option<GBBox> = None;
+                for sub in elements {
+                    if matches!(sub, GenericPoolElement::Empty) {
+                        continue;
+                    }
+                    let sub_bb = element_bb(repo, sub, pos, rot, reg)?;
+                    combined = Some(match combined {
+                        None => sub_bb,
+                        Some(cur) => gbb_encapsulate(cur, sub_bb),
+                    });
+                }
+                combined.ok_or_else(|| "list pool element has only empty elements".into())
+            }
+        }
+    }
+
+    /// The template's jigsaw blocks rotated to `rot` at `(0,0,0)`, in palette
+    /// order. The expansion asks for this once per parent piece and per
+    /// candidate; the clone cost is bounded by the jigsaw-block count.
+    fn rotated_jigsaws(
+        tpl: &Arc<Template>,
+        rot: Rotation,
+        reg: &BReg,
+    ) -> Vec<BlockInfo> {
+        match tpl.palettes.first() {
+            None => Vec::new(),
+            Some(pal) => pal
+                .iter()
+                .filter(|b| reg.name_of(b.state) == "minecraft:jigsaw")
+                .map(|b| BlockInfo {
+                    pos: transform_pos(b.pos, Mirror::None, rot, (0, 0, 0)),
+                    state: transform_state(b.state, rot, reg).unwrap_or(b.state),
+                    nbt: b.nbt.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    fn element_shuffled_jigsaws<D: GenericJigsawRepo>(
+        repo: &mut D,
+        el: &GenericPoolElement,
+        pos: GPos,
+        rot: Rotation,
+        rng: &mut Lcg,
+        reg: &BReg,
+    ) -> Result<Vec<BlockInfo>, String> {
+        match el {
+            GenericPoolElement::Empty => Ok(Vec::new()),
+            GenericPoolElement::Feature { .. } => {
+                // `FeaturePoolElement` contributes the bottom jigsaw, exactly as
+                // `JigsawPlacement` synthesizes it for the start delta.
+                let state = reg
+                    .checked_state("minecraft:jigsaw", &[("orientation".into(), "down_south".into())])
+                    .ok_or("missing jigsaw down_south state")?;
+                let nbt = Tag::Compound(BTreeMap::from([
+                    (
+                        NbtString::text("name"),
+                        Tag::String(NbtString::text("minecraft:bottom")),
+                    ),
+                    (
+                        NbtString::text("final_state"),
+                        Tag::String(NbtString::text("minecraft:air")),
+                    ),
+                    (
+                        NbtString::text("pool"),
+                        Tag::String(NbtString::text("minecraft:empty")),
+                    ),
+                    (
+                        NbtString::text("target"),
+                        Tag::String(NbtString::text("minecraft:empty")),
+                    ),
+                    (
+                        NbtString::text("joint"),
+                        Tag::String(NbtString::text("rollable")),
+                    ),
+                ]));
+                Ok(vec![BlockInfo {
+                    pos,
+                    state,
+                    nbt: Some(nbt),
+                }])
+            }
+            GenericPoolElement::Single { location, .. }
+            | GenericPoolElement::LegacySingle { location, .. } => {
+                let tpl = repo.template(location, reg)?;
+                let mut list: Vec<BlockInfo> = if pos == (0, 0, 0) {
+                    rotated_jigsaws(&tpl, rot, reg)
+                } else {
+                    rotated_jigsaws(&tpl, rot, reg)
+                        .into_iter()
+                        .map(|b| BlockInfo {
+                            pos: (
+                                b.pos.0.wrapping_add(pos.0),
+                                b.pos.1.wrapping_add(pos.1),
+                                b.pos.2.wrapping_add(pos.2),
+                            ),
+                            state: b.state,
+                            nbt: b.nbt.clone(),
+                        })
+                        .collect()
+                };
+                util_shuffle(&mut list, rng);
+                list.sort_by(|a, b| {
+                    let pa = a
+                        .nbt
+                        .as_ref()
+                        .and_then(|t| nbt_int(t, "selection_priority"))
+                        .unwrap_or(0);
+                    let pb = b
+                        .nbt
+                        .as_ref()
+                        .and_then(|t| nbt_int(t, "selection_priority"))
+                        .unwrap_or(0);
+                    pb.cmp(&pa)
+                });
+                Ok(list)
+            }
+            GenericPoolElement::List { elements, .. } => {
+                if let Some(first) = elements.first() {
+                    element_shuffled_jigsaws(repo, first, pos, rot, rng, reg)
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+        }
+    }
+
+    fn pool_max_size<D: GenericJigsawRepo>(
+        repo: &mut D,
+        pool_id: &str,
+        reg: &BReg,
+    ) -> Result<i32, String> {
+        let Some(pool) = repo.pool(pool_id).cloned() else {
+            return Ok(0);
+        };
+        let mut best = 0i32;
+        for (_, el) in &pool.raw_elements {
+            if matches!(el, GenericPoolElement::Empty) {
+                continue;
+            }
+            let bb = element_bb(repo, el, (0, 0, 0), Rotation::None, reg)?;
+            best = best.max(bb_yspan(bb));
+        }
+        Ok(best)
+    }
+
+    struct GPlacer<'a, D: GenericJigsawRepo, W: GenericJigsawWorld> {
+        repo: &'a mut D,
+        world: &'a mut W,
+        structure: &'a GenericJigsawStructure,
+        reg: &'a BReg,
+        gen_rng: Lcg,
+        alias_map: HashMap<String, String>,
+        pieces: Vec<GenericJigsawPiece>,
+        root_shape: GFreeShape,
+        local_shapes: Vec<Option<GFreeShape>>,
+        queue: GPriorityQueue<(usize, GShapeSlot, i32)>,
+    }
+
+    impl<D: GenericJigsawRepo, W: GenericJigsawWorld> GPlacer<'_, D, W> {
+        fn pool_id(&self, raw: &str) -> String {
+            let n = ns(raw);
+            self.alias_map.get(&n).cloned().unwrap_or(n)
+        }
+
+        #[expect(clippy::too_many_lines, reason = "JigsawPlacement.tryPlacingChildren ported as one unit")]
+        fn try_place_children(
+            &mut self,
+            parent_idx: usize,
+            parent_shape_slot: GShapeSlot,
+            depth: i32,
+        ) -> Result<(), String> {
+            let (parent_element, parent_pos, parent_bb, parent_gld, parent_rot) = {
+                let p = &self.pieces[parent_idx];
+                (p.element.clone(), p.pos, p.bb, p.gld, p.rot)
+            };
+            let parent_rigid = parent_element.projection() == GenericProjection::Rigid;
+            let parent_min_y = parent_bb[1];
+            let parent_jigsaws = element_shuffled_jigsaws(
+                &mut *self.repo,
+                &parent_element,
+                parent_pos,
+                parent_rot,
+                &mut self.gen_rng,
+                self.reg,
+            )?;
+            let parent_children_idx = self.local_shapes.len();
+            self.local_shapes.push(None);
+
+            for p_jig in parent_jigsaws {
+                let (p_front, _) = jigsaw_front_top(p_jig.state, self.reg);
+                let p_jig_pos = p_jig.pos;
+                let n = dir_normal(p_front);
+                let target_pos = (p_jig_pos.0 + n.0, p_jig_pos.1 + n.1, p_jig_pos.2 + n.2);
+                let parent_jig_rel_y = p_jig_pos.1 - parent_min_y;
+                let mut cached_hm_k: i32 = -1;
+
+                let raw_pool = p_jig
+                    .nbt
+                    .as_ref()
+                    .and_then(|t| nbt_str(t, "pool"))
+                    .unwrap_or_else(|| "minecraft:empty".to_owned());
+                let pool_id = self.pool_id(&raw_pool);
+                let Some(pool) = self.repo.pool(&pool_id).cloned() else {
+                    continue;
+                };
+                if pool.templates.is_empty() && pool_id != "minecraft:empty" {
+                    continue;
+                }
+                let fallback_id = pool.fallback.clone();
+                let Some(fallback) = self.repo.pool(&fallback_id).cloned() else {
+                    continue;
+                };
+                if fallback.templates.is_empty() && fallback_id != "minecraft:empty" {
+                    continue;
+                }
+
+                let use_local = bb_contains_pos(parent_bb, target_pos);
+                let mut candidates = Vec::new();
+                if depth != self.structure.max_depth {
+                    candidates.extend(pool.get_shuffled_templates(&mut self.gen_rng));
+                }
+                candidates.extend(fallback.get_shuffled_templates(&mut self.gen_rng));
+
+                let placement_priority = p_jig
+                    .nbt
+                    .as_ref()
+                    .and_then(|t| nbt_int(t, "placement_priority"))
+                    .unwrap_or(0);
+
+                'cand_loop: for cand_el in candidates {
+                    if matches!(cand_el, GenericPoolElement::Empty) {
+                        break 'cand_loop;
+                    }
+                    let mut rots = [
+                        Rotation::None,
+                        Rotation::Clockwise90,
+                        Rotation::Clockwise180,
+                        Rotation::Counterclockwise90,
+                    ];
+                    util_shuffle(&mut rots, &mut self.gen_rng);
+                    for cand_rot in rots {
+                        let cand_jigs = element_shuffled_jigsaws(
+                            &mut *self.repo,
+                            &cand_el,
+                            (0, 0, 0),
+                            cand_rot,
+                            &mut self.gen_rng,
+                            self.reg,
+                        )?;
+                        let cand_zero_bb =
+                            element_bb(&mut *self.repo, &cand_el, (0, 0, 0), cand_rot, self.reg)?;
+                        let expansion = if self.structure.use_expansion_hack
+                            && bb_yspan(cand_zero_bb) <= 16
+                        {
+                            let mut best = 0i32;
+                            for cj in &cand_jigs {
+                                let (cf, _) = jigsaw_front_top(cj.state, self.reg);
+                                let cn = dir_normal(cf);
+                                let adj = (cj.pos.0 + cn.0, cj.pos.1 + cn.1, cj.pos.2 + cn.2);
+                                if !bb_contains_pos(cand_zero_bb, adj) {
+                                    continue;
+                                }
+                                let cj_pool_id = self.pool_id(
+                                    &cj.nbt
+                                        .as_ref()
+                                        .and_then(|t| nbt_str(t, "pool"))
+                                        .unwrap_or_else(|| "minecraft:empty".to_owned()),
+                                );
+                                let s1 = pool_max_size(&mut *self.repo, &cj_pool_id, self.reg)?;
+                                let s2 = if let Some(p) = self.repo.pool(&cj_pool_id) {
+                                    let fb = p.fallback.clone();
+                                    pool_max_size(&mut *self.repo, &fb, self.reg)?
+                                } else {
+                                    0
+                                };
+                                best = best.max(s1.max(s2));
+                            }
+                            best
+                        } else {
+                            0
+                        };
+
+                        for cand_jig in &cand_jigs {
+                            if !jigsaws_can_attach(&p_jig, cand_jig, self.reg) {
+                                continue;
+                            }
+                            let cj_pos = cand_jig.pos;
+                            let cand_offset = (
+                                target_pos.0 - cj_pos.0,
+                                target_pos.1 - cj_pos.1,
+                                target_pos.2 - cj_pos.2,
+                            );
+                            let cand_bb_at_off = element_bb(
+                                &mut *self.repo,
+                                &cand_el,
+                                cand_offset,
+                                cand_rot,
+                                self.reg,
+                            )?;
+                            let cand_bb_min_y = cand_bb_at_off[1];
+                            let cand_rigid = cand_el.projection() == GenericProjection::Rigid;
+                            let cj_y = cj_pos.1;
+                            let y_diff = parent_jig_rel_y - cj_y + n.1;
+                            let child_anchor_y = if parent_rigid && cand_rigid {
+                                parent_min_y + y_diff
+                            } else {
+                                if cached_hm_k == -1 {
+                                    cached_hm_k = self.world.heightmap(
+                                        p_jig_pos.0,
+                                        p_jig_pos.2,
+                                        HeightmapKind::WorldSurfaceWg,
+                                    );
+                                }
+                                cached_hm_k - cj_y
+                            };
+                            let move_y = child_anchor_y - cand_bb_min_y;
+                            let mut final_bb = gbb_move(cand_bb_at_off, 0, move_y, 0);
+                            let final_pos = (
+                                cand_offset.0,
+                                cand_offset.1 + move_y,
+                                cand_offset.2,
+                            );
+                            if expansion > 0 {
+                                let expand_by =
+                                    (expansion + 1).max(final_bb[4] - final_bb[1]);
+                                final_bb[4] = final_bb[4].max(final_bb[1] + expand_by);
+                            }
+
+                            let deflated = GAabb::of_bb(final_bb).deflate(0.25);
+                            let blocked = if use_local {
+                                let slot = self.local_shapes[parent_children_idx]
+                                    .get_or_insert_with(|| {
+                                        GFreeShape::from_aabb(GAabb::of_bb(parent_bb))
+                                    });
+                                slot.blocks_cand(&deflated)
+                            } else {
+                                match &parent_shape_slot {
+                                    GShapeSlot::Root => self.root_shape.blocks_cand(&deflated),
+                                    GShapeSlot::Local(idx) => self.local_shapes[*idx]
+                                        .as_ref()
+                                        .unwrap()
+                                        .blocks_cand(&deflated),
+                                }
+                            };
+                            if blocked {
+                                continue;
+                            }
+
+                            let active_slot = if use_local {
+                                self.local_shapes[parent_children_idx]
+                                    .as_mut()
+                                    .unwrap()
+                                    .cut_out(GAabb::of_bb(final_bb));
+                                GShapeSlot::Local(parent_children_idx)
+                            } else {
+                                match &parent_shape_slot {
+                                    GShapeSlot::Root => {
+                                        self.root_shape.cut_out(GAabb::of_bb(final_bb))
+                                    }
+                                    GShapeSlot::Local(idx) => {
+                                        self.local_shapes[*idx]
+                                            .as_mut()
+                                            .unwrap()
+                                            .cut_out(GAabb::of_bb(final_bb));
+                                    }
+                                }
+                                parent_shape_slot.clone()
+                            };
+
+                            let child_gld = if cand_rigid {
+                                parent_gld - y_diff
+                            } else {
+                                cand_el.ground_level_delta()
+                            };
+
+                            let junc_y = if parent_rigid {
+                                parent_min_y + parent_jig_rel_y
+                            } else if cand_rigid {
+                                child_anchor_y + cj_y
+                            } else {
+                                if cached_hm_k == -1 {
+                                    cached_hm_k = self.world.heightmap(
+                                        p_jig_pos.0,
+                                        p_jig_pos.2,
+                                        HeightmapKind::WorldSurfaceWg,
+                                    );
+                                }
+                                cached_hm_k + y_diff / 2
+                            };
+
+                            self.pieces[parent_idx].junctions.push(GenericJunction {
+                                source_x: target_pos.0,
+                                source_ground_y: junc_y - parent_jig_rel_y + parent_gld,
+                                source_z: target_pos.2,
+                                delta_y: y_diff,
+                                rigid: cand_rigid,
+                            });
+
+                            let child_piece = GenericJigsawPiece {
+                                element: cand_el.clone(),
+                                pos: final_pos,
+                                gld: child_gld,
+                                rot: cand_rot,
+                                bb: final_bb,
+                                liquid_settings: self.structure.liquid_settings,
+                                junctions: vec![GenericJunction {
+                                    source_x: p_jig_pos.0,
+                                    source_ground_y: junc_y - cj_y + child_gld,
+                                    source_z: p_jig_pos.2,
+                                    delta_y: -y_diff,
+                                    rigid: parent_rigid,
+                                }],
+                            };
+                            let child_idx = self.pieces.len();
+                            self.pieces.push(child_piece);
+                            if depth < self.structure.max_depth {
+                                self.queue
+                                    .push((child_idx, active_slot, depth + 1), placement_priority);
+                            }
+                            break 'cand_loop;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// `JigsawPlacement.generatePieces`: expand `structure.start_pool` at chunk
+    /// `(cx, cz)` into positioned pieces. `Ok(None)` mirrors the native empty
+    /// start (empty start element or failed biome check).
+    #[expect(clippy::too_many_arguments, reason = "JigsawPlacement.generatePieces signature")]
+    pub(crate) fn expand_pieces<D: GenericJigsawRepo, W: GenericJigsawWorld>(
+        repo: &mut D,
+        world: &mut W,
+        structure: &GenericJigsawStructure,
+        seed: u64,
+        cx: i32,
+        cz: i32,
+        dim_min_y: i32,
+        dim_max_y_excl: i32,
+        reg: &BReg,
+    ) -> Result<Option<(GPos, Vec<GenericJigsawPiece>)>, String> {
+        let mut gen_rng = Lcg::for_large_feature(seed, cx, cz);
+        let sampled_y = structure
+            .start_height
+            .sample(&mut gen_rng, dim_min_y, dim_max_y_excl - dim_min_y);
+        let start_pos = (cx << 4, sampled_y, cz << 4);
+
+        let mut alias_map = HashMap::new();
+        if !structure.pool_aliases.is_empty() {
+            let factory_seed = Lcg::new(seed).next_i64();
+            let mut alias_rng =
+                Lcg::new((hash_block_pos(start_pos.0, start_pos.1, start_pos.2) ^ factory_seed) as u64);
+            for binding in &structure.pool_aliases {
+                binding.apply(&mut alias_rng, &mut alias_map);
+            }
+        }
+
+        let lookup = |raw: &str| -> String {
+            let n = ns(raw);
+            alias_map.get(&n).cloned().unwrap_or(n)
+        };
+
+        let start_pool_id = lookup(&structure.start_pool);
+        let start_pool = repo
+            .pool(&start_pool_id)
+            .ok_or_else(|| format!("missing start_pool: {start_pool_id}"))?
+            .clone();
+
+        let start_rot = Rotation::from_index(gen_rng.next_bound(4) as u8).unwrap();
+        let start_el = start_pool.get_random_template(&mut gen_rng);
+        if matches!(start_el, GenericPoolElement::Empty) {
+            return Ok(None);
+        }
+
+        let delta = if let Some(jigsaw_name) = &structure.start_jigsaw_name {
+            let jigsaws = element_shuffled_jigsaws(
+                repo,
+                &start_el,
+                start_pos,
+                start_rot,
+                &mut gen_rng,
+                reg,
+            )?;
+            let mut found = None;
+            for j in jigsaws {
+                if let Some(nbt) = &j.nbt {
+                    if nbt_str(nbt, "name").map(|s| ns(&s)).as_deref()
+                        == Some(jigsaw_name.as_str())
+                    {
+                        found = Some(j.pos);
+                        break;
+                    }
+                }
+            }
+            let found_pos = found.ok_or_else(|| format!("missing start_jigsaw_name: {jigsaw_name}"))?;
+            (
+                found_pos.0 - start_pos.0,
+                found_pos.1 - start_pos.1,
+                found_pos.2 - start_pos.2,
+            )
+        } else {
+            (0, 0, 0)
+        };
+
+        let piece_pos = (
+            start_pos.0 - delta.0,
+            start_pos.1 - delta.1,
+            start_pos.2 - delta.2,
+        );
+        let piece_bb = element_bb(repo, &start_el, piece_pos, start_rot, reg)?;
+        let mut start_piece = GenericJigsawPiece {
+            element: start_el.clone(),
+            pos: piece_pos,
+            gld: start_el.ground_level_delta(),
+            rot: start_rot,
+            bb: piece_bb,
+            liquid_settings: structure.liquid_settings,
+            junctions: Vec::new(),
+        };
+
+        let center_x = (piece_bb[3] + piece_bb[0]) / 2;
+        let center_z = (piece_bb[5] + piece_bb[2]) / 2;
+        let target_y = if let Some(hm_kind) = structure.project_start_to_heightmap {
+            start_pos.1 + world.heightmap(center_x, center_z, hm_kind)
+        } else {
+            piece_pos.1
+        };
+        let anchor_y = piece_bb[1] + start_piece.gld;
+        start_piece.move_by(0, target_y - anchor_y, 0);
+        let center_y = target_y + delta.1;
+        let stub = (center_x, center_y, center_z);
+
+        let biome_ok = structure.biomes.is_empty()
+            || world
+                .biome_name(center_x, center_y, center_z)
+                .is_some_and(|b| structure.biomes.contains(&b));
+        if !biome_ok {
+            return Ok(None);
+        }
+
+        let mut pieces = vec![start_piece];
+        if structure.max_depth <= 0 {
+            return Ok(Some((stub, pieces)));
+        }
+
+        let max_d = structure.max_distance_from_center;
+        let (pad_bottom, pad_top) = structure.dimension_padding;
+        let outer_aabb = GAabb {
+            min_x: (center_x - max_d) as f64,
+            min_y: (center_y - max_d).max(dim_min_y + pad_bottom) as f64,
+            min_z: (center_z - max_d) as f64,
+            max_x: (center_x + max_d + 1) as f64,
+            max_y: (center_y + max_d + 1).min(dim_max_y_excl - pad_top) as f64,
+            max_z: (center_z + max_d + 1) as f64,
+        };
+        let mut root_shape = GFreeShape::from_aabb(outer_aabb);
+        root_shape.cut_out(GAabb::of_bb(pieces[0].bb));
+
+        let mut placer = GPlacer {
+            repo,
+            world,
+            structure,
+            reg,
+            gen_rng,
+            alias_map,
+            pieces,
+            root_shape,
+            local_shapes: Vec::new(),
+            queue: GPriorityQueue::new(),
+        };
+        placer.try_place_children(0, GShapeSlot::Root, 0)?;
+        while let Some((piece_idx, slot, depth)) = placer.queue.pop() {
+            placer.try_place_children(piece_idx, slot, depth)?;
+        }
+        Ok(Some((stub, placer.pieces)))
+    }
+
+    // -------------------------------------------------------------- placement
+
+    /// `PoolElementStructurePiece` for one pool element, through the shared
+    /// `place_in_world`. The jigsaw-specific processor chain is assembled here:
+    /// `STRUCTURE_BLOCK` ignore (non-legacy), the `JigsawReplacement` step
+    /// (`ExtProc::JigsawFinalState`), the element's own processor list, the
+    /// `TerrainMatching` gravity, and the legacy air+structure-block ignore —
+    /// in native order.
+    #[expect(clippy::too_many_arguments, reason = "PoolElementStructurePiece.postProcess ported as one unit")]
+    fn place_single<W: TemplateWorld, D: GenericJigsawRepo>(
+        world: &mut W,
+        repo: &mut D,
+        location: &str,
+        processors_ref: &GenericProcessorRef,
+        projection: GenericProjection,
+        override_ls: Option<GenericLiquidSettings>,
+        legacy: bool,
+        piece_pos: GPos,
+        start_center: GPos,
+        rot: Rotation,
+        clip: GBBox,
+        piece_ls: GenericLiquidSettings,
+        world_seed: u64,
+        rng: &mut Xor,
+        reg: &BReg,
+    ) -> Result<Vec<PlacementOut>, String> {
+        let list_procs = repo.resolve_processors(processors_ref)?;
+        let tpl = repo.template(location, reg)?;
+        if tpl.palettes.is_empty() || tpl.size.0 < 1 || tpl.size.1 < 1 || tpl.size.2 < 1 {
+            return Ok(Vec::new());
+        }
+        let mut processors: Vec<ExtProc> = Vec::new();
+        if !legacy {
+            processors.push(ExtProc::Native(Processor::BlockIgnore(vec![
+                "minecraft:structure_block".to_owned(),
+            ])));
+        }
+        processors.push(ExtProc::JigsawFinalState);
+        processors.extend(list_procs.into_iter().map(ExtProc::Native));
+        if projection == GenericProjection::TerrainMatching {
+            processors.push(ExtProc::Native(Processor::Gravity {
+                heightmap: HeightmapKind::WorldSurfaceWg,
+                offset: -1,
+            }));
+        }
+        if legacy {
+            processors.push(ExtProc::Native(Processor::BlockIgnore(vec![
+                "minecraft:air".to_owned(),
+                "minecraft:structure_block".to_owned(),
+            ])));
+        }
+        let mut settings = Settings::new(Mirror::None, rot, (0, 0, 0));
+        settings.clip = Some(clip);
+        settings.apply_waterlogging = override_ls.unwrap_or(piece_ls).applies_waterlogging();
+        settings.processors = processors;
+        // Position predicates measure from the structure's start center, the
+        // same pivot the jigsaw `apply_processor` passes.
+        let out = place_in_world(world, &tpl, piece_pos, start_center, &settings, rng, world_seed, reg)
+            .map_err(|e| e.to_string())?;
+        Ok(vec![out])
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "PoolElementStructurePiece recursion ported as one unit")]
+    fn place_element<W: TemplateWorld, D: GenericJigsawRepo>(
+        world: &mut W,
+        repo: &mut D,
+        element: &GenericPoolElement,
+        piece_pos: GPos,
+        start_center: GPos,
+        rot: Rotation,
+        clip: GBBox,
+        piece_ls: GenericLiquidSettings,
+        world_seed: u64,
+        rng: &mut Xor,
+        place_feature: &mut dyn FnMut(&str, GPos, &mut Xor) -> Result<(), String>,
+        reg: &BReg,
+        out: &mut Vec<PlacementOut>,
+    ) -> Result<(), String> {
+        match element {
+            GenericPoolElement::Empty => Ok(()),
+            GenericPoolElement::Single {
+                location,
+                processors,
+                projection,
+                override_liquid_settings,
+            } => {
+                out.extend(place_single(
+                    world,
+                    repo,
+                    location,
+                    processors,
+                    *projection,
+                    *override_liquid_settings,
+                    false,
+                    piece_pos,
+                    start_center,
+                    rot,
+                    clip,
+                    piece_ls,
+                    world_seed,
+                    rng,
+                    reg,
+                )?);
+                Ok(())
+            }
+            GenericPoolElement::LegacySingle {
+                location,
+                processors,
+                projection,
+                override_liquid_settings,
+            } => {
+                out.extend(place_single(
+                    world,
+                    repo,
+                    location,
+                    processors,
+                    *projection,
+                    *override_liquid_settings,
+                    true,
+                    piece_pos,
+                    start_center,
+                    rot,
+                    clip,
+                    piece_ls,
+                    world_seed,
+                    rng,
+                    reg,
+                )?);
+                Ok(())
+            }
+            GenericPoolElement::Feature { feature, .. } => {
+                place_feature(feature, piece_pos, rng)
+            }
+            GenericPoolElement::List { elements, .. } => {
+                for sub in elements {
+                    place_element(
+                        world,
+                        repo,
+                        sub,
+                        piece_pos,
+                        start_center,
+                        rot,
+                        clip,
+                        piece_ls,
+                        world_seed,
+                        rng,
+                        place_feature,
+                        reg,
+                        out,
+                    )?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// `StructureStart.placeInChunk` for a generic jigsaw start: every piece
+    /// whose bounding box meets `clip` is placed in piece order. Returns the
+    /// `placeInWorld` outputs (block writes' block-entity events and entity
+    /// spawns) so the caller can stage payloads; `feature_pool_element`s go
+    /// through `place_feature` because placed-feature dispatch lives above
+    /// this layer.
+    #[expect(clippy::too_many_arguments, reason = "StructureStart.placeInChunk ported as one unit")]
+    pub(crate) fn place_pieces<W: TemplateWorld, D: GenericJigsawRepo>(
+        world: &mut W,
+        repo: &mut D,
+        pieces: &[GenericJigsawPiece],
+        clip: GBBox,
+        world_seed: u64,
+        rng: &mut Xor,
+        place_feature: &mut dyn FnMut(&str, GPos, &mut Xor) -> Result<(), String>,
+        reg: &BReg,
+    ) -> Result<Vec<PlacementOut>, String> {
+        let mut out = Vec::new();
+        if pieces.is_empty() {
+            return Ok(out);
+        }
+        let first_bb = pieces[0].bb;
+        let start_center = (
+            first_bb[0] + (first_bb[3] - first_bb[0] + 1) / 2,
+            first_bb[1],
+            first_bb[2] + (first_bb[5] - first_bb[2] + 1) / 2,
+        );
+        for piece in pieces {
+            if gbb_intersects(piece.bb, clip) {
+                place_element(
+                    world,
+                    repo,
+                    &piece.element,
+                    piece.pos,
+                    start_center,
+                    piece.rot,
+                    clip,
+                    piece.liquid_settings,
+                    world_seed,
+                    rng,
+                    place_feature,
+                    reg,
+                    &mut out,
+                )?;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Live-context convenience: place the pieces into an `FC` and stage every
+    /// `PlacementOut`'s payloads, mirroring `place_jigsaw_chunk_live`.
+    #[expect(clippy::too_many_arguments, reason = "StructureStart.placeInChunk live wrapper")]
+    pub(crate) fn place_pieces_live<D: GenericJigsawRepo>(
+        ctx: &mut crate::generation_context::FC<'_>,
+        repo: &mut D,
+        pieces: &[GenericJigsawPiece],
+        clip: GBBox,
+        world_seed: u64,
+        rng: &mut Xor,
+        place_feature: &mut dyn FnMut(&str, GPos, &mut Xor) -> Result<(), String>,
+        reg: &BReg,
+    ) -> Result<(), String> {
+        let outs = place_pieces(ctx, repo, pieces, clip, world_seed, rng, place_feature, reg)?;
+        for out in outs {
+            stage_payloads(ctx, out);
+        }
+        Ok(())
+    }
+}
+
 // ---------------------------------------------------------------- native fixture
 
 #[cfg(all(test, megu_vanilla_data))]
@@ -7215,5 +9537,533 @@ mod support_shape_matrix_tests {
         let weeping = state(reg, "minecraft:weeping_vines");
         assert_eq!(side_case(reg, "minecraft:weeping_vines", 1, "minecraft:stone"), weeping);
         assert_eq!(side_case(reg, "minecraft:weeping_vines", 1, "minecraft:air"), air);
+    }
+
+    // ------------------------------------------------------------ generic jigsaw
+
+    /// `generic_structures` end-to-end pins: a synthetic `custom:` namespace
+    /// datapack (structure/structure_set/template_pool/processor_list JSON plus
+    /// gzipped `.nbt` templates) expands through the generic jigsaw kernel and
+    /// `random_spread` admits deterministically.
+    mod generic_jigsaw {
+        use super::*;
+        use crate::block_registry::HeightmapKind;
+        use crate::generation_math::Xor;
+        use crate::json::jparse;
+        use crate::nbt::{NbtString, Tag};
+        use crate::structure_template::generic_structures as gj;
+        use crate::structure_template::{Pos, TemplateWorld};
+        use crate::structure_transform::Rotation;
+        use std::collections::BTreeMap;
+        use std::io::Write;
+
+        impl gj::GenericJigsawWorld for TestWorld {
+            fn heightmap(&mut self, x: i32, z: i32, kind: HeightmapKind) -> i32 {
+                TemplateWorld::heightmap(self, kind, x, z)
+            }
+            fn biome_name(&mut self, _x: i32, _y: i32, _z: i32) -> Option<String> {
+                None
+            }
+        }
+
+        fn nbt_str(s: &str) -> Tag {
+            Tag::String(NbtString::text(s))
+        }
+
+        fn nbt_int(i: i32) -> Tag {
+            Tag::Int(i)
+        }
+
+        fn nbt_list3(p: Pos) -> Tag {
+            Tag::List(3, vec![nbt_int(p.0), nbt_int(p.1), nbt_int(p.2)])
+        }
+
+        fn nbt_compound(pairs: Vec<(&str, Tag)>) -> Tag {
+            Tag::Compound(
+                pairs
+                    .into_iter()
+                    .map(|(k, v)| (NbtString::text(k), v))
+                    .collect::<BTreeMap<_, _>>(),
+            )
+        }
+
+        /// `StructureTemplate` NBT for `cells` = `(pos, state, block nbt)`.
+        /// Palette order is first-seen; `Template::load` re-sorts blocks itself.
+        fn template_tag(size: Pos, cells: &[(Pos, u32, Option<Tag>)], reg: &BReg) -> Tag {
+            let mut palette: Vec<u32> = Vec::new();
+            for (_, state, _) in cells {
+                if !palette.contains(state) {
+                    palette.push(*state);
+                }
+            }
+            let palette_tags = palette
+                .iter()
+                .map(|&state| {
+                    let mut map = BTreeMap::from([(
+                        NbtString::text("Name"),
+                        nbt_str(reg.name_of(state)),
+                    )]);
+                    if let Some(props) = reg.properties_of(state) {
+                        if !props.is_empty() {
+                            map.insert(
+                                NbtString::text("Properties"),
+                                Tag::Compound(
+                                    props
+                                        .into_iter()
+                                        .map(|(k, v)| {
+                                            (NbtString::text(&k), nbt_str(&v))
+                                        })
+                                        .collect(),
+                                ),
+                            );
+                        }
+                    }
+                    Tag::Compound(map)
+                })
+                .collect();
+            let blocks = cells
+                .iter()
+                .map(|(pos, state, nbt)| {
+                    let mut map = BTreeMap::from([
+                        (NbtString::text("pos"), nbt_list3(*pos)),
+                        (
+                            NbtString::text("state"),
+                            nbt_int(palette.iter().position(|s| s == state).unwrap() as i32),
+                        ),
+                    ]);
+                    if let Some(nbt) = nbt {
+                        map.insert(NbtString::text("nbt"), nbt.clone());
+                    }
+                    Tag::Compound(map)
+                })
+                .collect();
+            nbt_compound(vec![
+                ("size", nbt_list3(size)),
+                ("palette", Tag::List(10, palette_tags)),
+                ("blocks", Tag::List(10, blocks)),
+                ("entities", Tag::List(10, Vec::new())),
+            ])
+        }
+
+        /// `nbt::write_named` + gzip, the bytes `structure/*.nbt` carries.
+        fn template_bytes(tag: &Tag) -> Vec<u8> {
+            let raw = crate::nbt::write_named(&NbtString::text(""), tag).unwrap();
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            encoder.write_all(&raw).unwrap();
+            encoder.finish().unwrap()
+        }
+
+        fn jigsaw_nbt(
+            name: &str,
+            target: &str,
+            pool: &str,
+            final_state: &str,
+            joint: Option<&str>,
+        ) -> Tag {
+            let mut pairs = vec![
+                ("name", nbt_str(name)),
+                ("target", nbt_str(target)),
+                ("pool", nbt_str(pool)),
+                ("final_state", nbt_str(final_state)),
+            ];
+            if let Some(joint) = joint {
+                pairs.push(("joint", nbt_str(joint)));
+            }
+            nbt_compound(pairs)
+        }
+
+        fn jigsaw_state(reg: &BReg, orientation: &str) -> u32 {
+            reg.checked_state(
+                "minecraft:jigsaw",
+                &[("orientation".to_owned(), orientation.to_owned())],
+            )
+            .expect("jigsaw orientation state")
+        }
+
+        const TOWER_STRUCTURE: &str = r#"{
+            "type": "minecraft:jigsaw",
+            "start_pool": "custom:tower_start",
+            "size": 4,
+            "start_height": {"type": "minecraft:constant", "value": {"absolute": 70}},
+            "project_start_to_heightmap": "minecraft:world_surface_wg",
+            "max_distance_from_center": 96,
+            "use_expansion_hack": false,
+            "pool_aliases": [],
+            "dimension_padding": 0,
+            "liquid_settings": "apply_waterlogging"
+        }"#;
+
+        const TOWER_SET: &str = r#"{
+            "structures": [{"structure": "custom:tower", "weight": 1}],
+            "placement": {
+                "type": "minecraft:random_spread",
+                "spacing": 32,
+                "separation": 8,
+                "salt": 1234567,
+                "spread_type": "linear",
+                "frequency": 1.0
+            }
+        }"#;
+
+        fn tower_pool(location: &str) -> String {
+            format!(
+                r#"{{"fallback": "minecraft:empty", "elements": [{{"weight": 1, "element": {{"element_type": "minecraft:single_pool_element", "location": "{location}", "projection": "rigid", "processors": "minecraft:empty"}}}}]}}"#
+            )
+        }
+
+        /// `custom:tower_start` (jigsaw on top facing up) -> `custom:tower_top`
+        /// (jigsaw on the bottom facing down) -> `minecraft:empty`, plus the
+        /// `custom:proc_test` template and its `custom:procs` processor list.
+        fn fixture_defs(reg: &BReg) -> (gj::GenericDefs, std::collections::HashMap<String, Vec<u8>>) {
+            let stone = reg.state_of("minecraft:stone", None);
+            let dirt = reg.state_of("minecraft:dirt", None);
+            let cobble = reg.state_of("minecraft:cobblestone", None);
+            let start_jig = jigsaw_state(reg, "up_south");
+            let bottom_jig = jigsaw_state(reg, "down_south");
+
+            let start_cells = vec![
+                ((0, 0, 0), stone, None),
+                ((1, 0, 0), stone, None),
+                ((2, 0, 0), stone, None),
+                ((0, 0, 2), stone, None),
+                ((2, 0, 2), stone, None),
+                (
+                    (1, 2, 1),
+                    start_jig,
+                    Some(jigsaw_nbt(
+                        "custom:tower_base",
+                        "custom:tower_joint",
+                        "custom:tower_joint",
+                        "minecraft:air",
+                        Some("rollable"),
+                    )),
+                ),
+            ];
+            let top_cells = vec![
+                ((0, 0, 0), stone, None),
+                ((1, 0, 0), stone, None),
+                ((2, 0, 0), stone, None),
+                ((0, 0, 2), stone, None),
+                ((2, 0, 2), stone, None),
+                (
+                    (1, 0, 1),
+                    bottom_jig,
+                    Some(jigsaw_nbt(
+                        "custom:tower_joint",
+                        "minecraft:empty",
+                        "minecraft:empty",
+                        "minecraft:air",
+                        Some("rollable"),
+                    )),
+                ),
+            ];
+            let proc_cells = vec![
+                ((0, 0, 0), dirt, None),
+                ((1, 0, 0), stone, None),
+                ((2, 0, 0), cobble, None),
+                ((0, 0, 1), cobble, None),
+                ((1, 0, 1), cobble, None),
+                ((2, 0, 1), cobble, None),
+                ((0, 0, 2), stone, None),
+                ((1, 0, 2), dirt, None),
+                ((2, 0, 2), cobble, None),
+            ];
+
+            let mut templates = std::collections::HashMap::new();
+            templates.insert(
+                "custom:tower_start".to_owned(),
+                template_bytes(&template_tag((3, 3, 3), &start_cells, reg)),
+            );
+            templates.insert(
+                "custom:tower_top".to_owned(),
+                template_bytes(&template_tag((3, 3, 3), &top_cells, reg)),
+            );
+            templates.insert(
+                "custom:proc_test".to_owned(),
+                template_bytes(&template_tag((3, 1, 3), &proc_cells, reg)),
+            );
+
+            let defs = gj::GenericDefs::from_files(
+                &[("custom:tower".to_owned(), TOWER_STRUCTURE.as_bytes().to_vec())],
+                &[("custom:towers".to_owned(), TOWER_SET.as_bytes().to_vec())],
+                &[
+                    (
+                        "minecraft:empty".to_owned(),
+                        br#"{"fallback": "minecraft:empty", "elements": []}"#
+                            .as_slice()
+                            .to_vec(),
+                    ),
+                    (
+                        "custom:tower_start".to_owned(),
+                        tower_pool("custom:tower_start").into_bytes(),
+                    ),
+                    (
+                        "custom:tower_joint".to_owned(),
+                        tower_pool("custom:tower_top").into_bytes(),
+                    ),
+                ],
+                &[(
+                    "custom:procs".to_owned(),
+                    br##"{"processors": [
+                        {"processor_type": "minecraft:block_ignore", "blocks": [{"Name": "minecraft:dirt"}]},
+                        {"processor_type": "minecraft:rule", "rules": [
+                            {"input_predicate": {"predicate_type": "minecraft:block_match", "block": "minecraft:stone"},
+                             "location_predicate": {"predicate_type": "minecraft:always_true"},
+                             "output_state": {"Name": "minecraft:deepslate"}},
+                            {"input_predicate": {"predicate_type": "minecraft:random_block_match", "block": "minecraft:cobblestone", "probability": 1.0},
+                             "location_predicate": {"predicate_type": "minecraft:always_true"},
+                             "output_state": {"Name": "minecraft:andesite"}}
+                        ]},
+                        {"processor_type": "minecraft:protected_blocks", "value": "#minecraft:features_cannot_replace"},
+                        {"processor_type": "minecraft:capped",
+                         "delegate": {"processor_type": "minecraft:rule", "rules": [
+                             {"input_predicate": {"predicate_type": "minecraft:block_match", "block": "minecraft:andesite"},
+                              "location_predicate": {"predicate_type": "minecraft:always_true"},
+                              "output_state": {"Name": "minecraft:diorite"}}
+                         ]},
+                         "limit": 1}
+                    ]}"##
+                    .as_slice()
+                    .to_vec(),
+                )],
+                reg,
+            );
+            (defs, templates)
+        }
+
+        /// Strict float-AABB overlap, the same test `GFreeShape::blocks_cand`
+        /// applies (deflated by 0.25 on each side before the strict compare).
+        fn aabbs_overlap(a: &[i32; 6], b: &[i32; 6]) -> bool {
+            let (ax0, ay0, az0) = (a[0] as f64 + 0.25, a[1] as f64 + 0.25, a[2] as f64 + 0.25);
+            let (ax1, ay1, az1) = (a[3] as f64 + 0.75, a[4] as f64 + 0.75, a[5] as f64 + 0.75);
+            let (bx0, by0, bz0) = (b[0] as f64 + 0.25, b[1] as f64 + 0.25, b[2] as f64 + 0.25);
+            let (bx1, by1, bz1) = (b[3] as f64 + 0.75, b[4] as f64 + 0.75, b[5] as f64 + 0.75);
+            ax0 < bx1 && ax1 > bx0 && ay0 < by1 && ay1 > by0 && az0 < bz1 && az1 > bz0
+        }
+
+        #[test]
+        fn generic_datapack_files_parse_with_pack_fields() {
+            let Some(reg) = breg() else { return };
+            let (defs, _) = fixture_defs(reg);
+            let structure = defs
+                .jigsaw_structure("custom:tower")
+                .expect("custom:tower structure");
+            assert_eq!(structure.start_pool, "custom:tower_start");
+            assert_eq!(structure.max_depth, 4);
+            assert!(defs.pools.contains_key("custom:tower_joint"));
+            assert!(defs.pools.contains_key("minecraft:empty"));
+            assert!(defs.processor_lists.contains_key("minecraft:empty"));
+            let set = defs.structure_set("custom:towers").expect("custom:towers set");
+            assert_eq!(set.structures, vec![("custom:tower".to_owned(), 1)]);
+        }
+
+        #[test]
+        fn generic_random_spread_admission_is_deterministic() {
+            let Some(reg) = breg() else { return };
+            let (defs, _) = fixture_defs(reg);
+            let seed = 0x5eed_u64;
+            // Cell (0,0)'s one candidate chunk, stable across calls.
+            let candidate = defs
+                .potential_chunk("custom:towers", seed, 0, 0)
+                .expect("random_spread candidate");
+            assert_eq!(
+                defs.potential_chunk("custom:towers", seed, 0, 0),
+                Some(candidate)
+            );
+            // spacing 32 / separation 8: the draw lands in [0, 24) of the cell.
+            assert!((0..24).contains(&candidate.0));
+            assert!((0..24).contains(&candidate.1));
+            assert!(defs.is_candidate_chunk("custom:towers", seed, candidate.0, candidate.1));
+            assert!(defs.set_admits("custom:towers", seed, candidate.0, candidate.1));
+            // Every other chunk in the cell is not the candidate.
+            assert!(!defs.is_candidate_chunk(
+                "custom:towers",
+                seed,
+                candidate.0 + 1,
+                candidate.1
+            ));
+            // A different seed draws a different candidate somewhere in the grid.
+            let other_seed = defs
+                .potential_chunk("custom:towers", seed ^ 1, 0, 0)
+                .expect("candidate for other seed");
+            assert!(other_seed.0 >= 0 && other_seed.0 < 32 && other_seed.1 >= 0 && other_seed.1 < 32);
+        }
+
+        #[test]
+        fn generic_jigsaw_expands_multi_piece_without_overlap() {
+            let Some(reg) = breg() else { return };
+            let (defs, templates) = fixture_defs(reg);
+            let loader = |id: &str| templates.get(id).cloned();
+            let mut repo = gj::GenericRepo::with_loader(&defs, &loader);
+            let mut world = TestWorld::new(SceneSpec::parse(None, reg));
+            let structure = defs
+                .jigsaw_structure("custom:tower")
+                .expect("custom:tower structure")
+                .clone();
+            let expanded = gj::expand_pieces(
+                &mut repo, &mut world, &structure, 777, 0, 0, -64, 320, reg,
+            )
+            .expect("expand_pieces")
+            .expect("non-empty start");
+            let (_stub, pieces) = expanded;
+            // tower_start's top jigsaw attaches tower_top's bottom jigsaw; the
+            // top's own jigsaw targets the empty pool, so exactly two pieces.
+            assert_eq!(pieces.len(), 2, "pieces: {pieces:?}");
+            for (i, a) in pieces.iter().enumerate() {
+                for b in &pieces[i + 1..] {
+                    assert!(
+                        !aabbs_overlap(&a.bb, &b.bb),
+                        "piece AABBs overlap: {:?} vs {:?}",
+                        a.bb,
+                        b.bb
+                    );
+                }
+            }
+            let clip = [-64, -64, -64, 64, 320, 64];
+            let mut rng = Xor::seed_worldgen(777);
+            let mut no_feature = |_: &str, _: Pos, _: &mut Xor| Ok(());
+            let outs = gj::place_pieces(
+                &mut world,
+                &mut repo,
+                &pieces,
+                clip,
+                777,
+                &mut rng,
+                &mut no_feature,
+                reg,
+            )
+            .expect("place_pieces");
+            assert!(!outs.is_empty());
+            // Every jigsaw block resolved through `final_state`; no jigsaw
+            // state survives placement, and both templates' stone landed.
+            for (_, state) in world.writes.iter() {
+                assert_ne!(reg.name_of(*state), "minecraft:jigsaw");
+            }
+            let stone = reg.state_of("minecraft:stone", None);
+            assert!(world.writes.values().any(|s| *s == stone));
+        }
+
+        #[test]
+        fn generic_processor_list_matches_vanilla_semantics() {
+            let Some(reg) = breg() else { return };
+            let (defs, templates) = fixture_defs(reg);
+            let loader = |id: &str| templates.get(id).cloned();
+            let mut repo = gj::GenericRepo::with_loader(&defs, &loader);
+            // Bedrock under the protected stone cell: `protected_blocks` must
+            // refuse the write, leaving the world cell untouched.
+            let terrain = jparse(
+                br#"{"cells": {"1,0,0": "minecraft:bedrock"}}"#,
+            )
+            .expect("terrain json");
+            let mut world = TestWorld::new(SceneSpec::parse(Some(&terrain), reg));
+
+            let element = gj::GenericPoolElement::Single {
+                location: "custom:proc_test".to_owned(),
+                processors: gj::GenericProcessorRef::Named("custom:procs".to_owned()),
+                projection: gj::GenericProjection::Rigid,
+                override_liquid_settings: None,
+            };
+            let piece = gj::GenericJigsawPiece {
+                element,
+                pos: (0, 0, 0),
+                gld: 1,
+                rot: Rotation::None,
+                bb: [0, 0, 0, 2, 0, 2],
+                liquid_settings: gj::GenericLiquidSettings::ApplyWaterlogging,
+                junctions: Vec::new(),
+            };
+            let clip = [-8, -8, -8, 8, 8, 8];
+            let mut rng = Xor::seed_worldgen(42);
+            let mut no_feature = |_: &str, _: Pos, _: &mut Xor| Ok(());
+            gj::place_pieces(
+                &mut world,
+                &mut repo,
+                &[piece],
+                clip,
+                42,
+                &mut rng,
+                &mut no_feature,
+                reg,
+            )
+            .expect("place_pieces");
+
+            let name_at = |world: &TestWorld, p: Pos| -> String {
+                let state = world
+                    .writes
+                    .get(&p)
+                    .copied()
+                    .unwrap_or_else(|| world.scene.state_at(p.0, p.1, p.2));
+                reg.name_of(state).to_owned()
+            };
+            // block_ignore dropped both dirt cells.
+            assert!(!world.writes.contains_key(&(0, 0, 0)));
+            assert!(!world.writes.contains_key(&(1, 0, 2)));
+            // protected_blocks refused the stone->deepslate write over bedrock.
+            assert!(!world.writes.contains_key(&(1, 0, 0)));
+            assert_eq!(name_at(&world, (1, 0, 0)), "minecraft:bedrock");
+            // rule block_match: the unprotected stone became deepslate.
+            assert_eq!(name_at(&world, (0, 0, 2)), "minecraft:deepslate");
+            // random_block_match (p=1.0): every cobblestone became andesite,
+            // then capped(limit=1) turned exactly one into diorite.
+            let andesite = reg.state_of("minecraft:andesite", None);
+            let diorite = reg.state_of("minecraft:diorite", None);
+            let cobble_cells = [(2, 0, 0), (0, 0, 1), (1, 0, 1), (2, 0, 1), (2, 0, 2)];
+            let mut andesite_count = 0;
+            let mut diorite_count = 0;
+            for p in cobble_cells {
+                let state = world.get(p.0, p.1, p.2);
+                if state == andesite {
+                    andesite_count += 1;
+                } else if state == diorite {
+                    diorite_count += 1;
+                } else {
+                    panic!("cobble cell {p:?} became {}", reg.name_of(state));
+                }
+            }
+            assert_eq!(andesite_count, 4);
+            assert_eq!(diorite_count, 1);
+        }
+
+        #[test]
+        fn generic_packs_later_pack_wins() {
+            let Some(reg) = breg() else { return };
+            let root = std::env::temp_dir().join(format!(
+                "genjig-packs-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            let pack_a = root.join("aaa_first");
+            let pack_b = root.join("zzz_second");
+            for (pack, spacing) in [(&pack_a, 16), (&pack_b, 64)] {
+                let dir = pack.join("data/custom/worldgen/structure_set");
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(
+                    dir.join("towers.json"),
+                    format!(
+                        r#"{{"structures": [{{"structure": "custom:tower", "weight": 1}}], "placement": {{"type": "minecraft:random_spread", "spacing": {spacing}, "separation": 4, "salt": 7, "spread_type": "triangular"}}}}"#
+                    ),
+                )
+                .unwrap();
+            }
+            // from_dirs is lowest-priority first: pack_b (spacing 64) overrides
+            // pack_a (spacing 16). Cell (1,0)'s candidate sits in pack_b's
+            // [64, 124) band; pack_a's would land in [16, 28).
+            let packs = gj::GenericPacks::from_dirs(vec![pack_a, pack_b]);
+            let defs = gj::GenericDefs::load(&packs, reg);
+            let set = defs.structure_set("custom:towers").expect("merged set");
+            let candidate = defs
+                .potential_chunk("custom:towers", 99, 1, 0)
+                .expect("candidate");
+            assert!(
+                (64..124).contains(&candidate.0),
+                "pack_b spacing should win, got {candidate:?}"
+            );
+            assert_eq!(set.structures.len(), 1);
+            let _ = root;
+        }
     }
 }
