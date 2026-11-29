@@ -1651,6 +1651,8 @@ pub fn ber_texture_path_for_name(name: &str) -> Option<&'static str> {
         "enchanting_table" => "assets/minecraft/textures/entity/enchanting_table_book.png",
         "beacon" => "assets/minecraft/textures/entity/beacon_beam.png",
         "conduit" => "assets/minecraft/textures/entity/conduit/base.png",
+        "end_portal" => "assets/minecraft/textures/entity/end_portal.png",
+        "end_gateway" => "assets/minecraft/textures/entity/end_gateway_beam.png",
         "decorated_pot" => "assets/minecraft/textures/entity/decorated_pot/decorated_pot_base.png",
         _ => return None,
     })
@@ -2182,6 +2184,8 @@ const BER_NAMES: &[&str] = &[
     "beacon",
     "conduit",
     "decorated_pot",
+    "end_portal",
+    "end_gateway",
 ];
 
 /// Decode fixed entity and BER textures, then apply packs in priority order.

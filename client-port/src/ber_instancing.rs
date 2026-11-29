@@ -1193,9 +1193,13 @@ pub enum VanillaBerExtendedKind {
     Skull,
     ItemFrame,
     BrewingStand,
+    /// `TheEndPortalRenderer` — the star field filling an end-portal block.
+    EndPortal,
+    /// `TheEndGatewayRenderer` — the deep-space cube and its beam column.
+    EndGateway,
 }
 
-pub const VANILLA_EXTENDED_BER_KINDS: [VanillaBerExtendedKind; 20] = [
+pub const VANILLA_EXTENDED_BER_KINDS: [VanillaBerExtendedKind; 22] = [
     VanillaBerExtendedKind::Chest,
     VanillaBerExtendedKind::ShulkerBox,
     VanillaBerExtendedKind::Bed,
@@ -1216,7 +1220,42 @@ pub const VANILLA_EXTENDED_BER_KINDS: [VanillaBerExtendedKind; 20] = [
     VanillaBerExtendedKind::Skull,
     VanillaBerExtendedKind::ItemFrame,
     VanillaBerExtendedKind::BrewingStand,
+    VanillaBerExtendedKind::EndPortal,
+    VanillaBerExtendedKind::EndGateway,
 ];
+
+/// Every quad a BER catalogue emits names the material it is drawn with in
+/// [`ExtrudedQuad::tint_index`], because Vanilla selects a material per
+/// *part* rather than per mesh (`ChestRenderer` one material per chest type,
+/// `DecoratedPotRenderer` a base sheet plus four per-side sherd sheets,
+/// `BeaconRenderer` a packed beam colour). Three disjoint ranges share that
+/// lane:
+///
+/// * a small family-scoped id (`10..=203`) selecting one sheet of the family
+///   — chest `10..=14`, bed `20..=22`, conduit `47..=49`, piston `90..=93`,
+///   pot sherd `140 + side * 16 + sherd`, and so on;
+/// * [`BerDyeColor::tint_index`] (`100 + color`) selecting a dyed sheet;
+/// * a packed RGB word with [`BER_PACKED_RGB_FLAG`] set, which selects no
+///   sheet at all and instead multiplies the vertex albedo.
+///
+/// `100..=115` overlaps the family ids because a dye is only meaningful for
+/// the families that use one (bed, banner, shulker), and none of those emit a
+/// family id in that range.
+pub const BER_PACKED_RGB_FLAG: i32 = 0x0100_0000;
+
+/// Material id of the end-portal star surface.
+pub const BER_MAT_END_PORTAL: i32 = 210;
+/// Material id of the end-gateway deep-space cube.
+pub const BER_MAT_END_GATEWAY_CUBE: i32 = 211;
+/// Material id of the end-gateway beam column.
+pub const BER_MAT_END_GATEWAY_BEAM: i32 = 212;
+
+/// Pack `0..=1` rgb into the [`BER_PACKED_RGB_FLAG`] lane so a per-quad
+/// colour survives a material resolving pass unchanged.
+pub fn ber_packed_rgb(rgb: [f32; 3]) -> i32 {
+    let [r, g, b] = rgb.map(|v| (ber_unit(v) * 255.0).round() as i32);
+    BER_PACKED_RGB_FLAG | (r << 16) | (g << 8) | b
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BerChestKind {
@@ -1304,6 +1343,14 @@ pub enum VanillaBerExtendedState {
     Skull { skull: BerSkullKind, wall: bool, yaw_deg: f32, jaw_open: f32 },
     ItemFrame { facing: VanillaBerFacing, glow: bool, rotation: u8 },
     BrewingStand { bottle_mask: u8 },
+    /// The end-portal star surface. Vanilla's `TheEndPortalRenderer` draws
+    /// one full-block quad from the level's end-sky layer; the block carries
+    /// no animation state of its own.
+    EndPortal,
+    /// The end-gateway cube. `spin_rad` is driven by the block entity's
+    /// `age` field and `active` gates the beam column Vanilla only renders
+    /// while the gateway is teleporting.
+    EndGateway { spin_rad: f32, active: bool },
 }
 
 impl VanillaBerExtendedState {
@@ -1329,6 +1376,8 @@ impl VanillaBerExtendedState {
             Self::Skull { .. } => VanillaBerExtendedKind::Skull,
             Self::ItemFrame { .. } => VanillaBerExtendedKind::ItemFrame,
             Self::BrewingStand { .. } => VanillaBerExtendedKind::BrewingStand,
+            Self::EndPortal => VanillaBerExtendedKind::EndPortal,
+            Self::EndGateway { .. } => VanillaBerExtendedKind::EndGateway,
         }
     }
 }
@@ -1558,8 +1607,10 @@ pub fn build_extended_ber_mesh(kind: VanillaBerExtendedKind, state: VanillaBerEx
             ber_box(&mut mesh, [0.36, 0.29, 0.36], [0.64, 0.57, 0.64], 46);
             let height = if beam_height.is_nan() { 0.0 } else { beam_height.clamp(0.0, 384.0) };
             if active && height > 0.0 {
-                let c = rgb.map(|v| (ber_unit(v) * 255.0).round() as i32);
-                let tint = (c[0] << 16) | (c[1] << 8) | c[2];
+                // `BeaconRenderer.renderBeaconBeam` colours the beam with the
+                // packed rgb the block entity reports, so the beam must ride
+                // the packed-colour lane rather than a sheet id.
+                let tint = ber_packed_rgb(rgb);
                 let mut beam = ExtrudedMesh::new();
                 ber_box(&mut beam, [0.45, 0.73, 0.39], [0.55, 0.73 + height, 0.61], tint);
                 ber_box(&mut beam, [0.39, 0.73, 0.45], [0.61, 0.73 + height, 0.55], tint);
@@ -1716,6 +1767,39 @@ pub fn build_extended_ber_mesh(kind: VanillaBerExtendedKind, state: VanillaBerEx
             mesh.append(&needle);
             ber_orient(&mut mesh, facing);
         }
+        VanillaBerExtendedState::EndPortal => {
+            // `TheEndPortalRenderer` draws one full-block quad from the
+            // end-sky layer, inside the block volume.
+            ber_face(
+                &mut mesh,
+                [
+                    [0.0, 0.5, 0.0],
+                    [1.0, 0.5, 0.0],
+                    [1.0, 0.5, 1.0],
+                    [0.0, 0.5, 1.0],
+                ],
+                [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+                BER_MAT_END_PORTAL,
+            );
+        }
+        VanillaBerExtendedState::EndGateway { spin_rad, active } => {
+            // `TheEndGatewayRenderer` spins a deep-space cube about the block
+            // centre and raises a beam column while the gateway is teleporting.
+            let spin = ber_yaw(spin_rad);
+            let (sn, cs) = spin.sin_cos();
+            let mut cube = ExtrudedMesh::new();
+            ber_box(&mut cube, [0.30, 0.30, 0.30], [0.70, 0.70, 0.70], BER_MAT_END_GATEWAY_CUBE);
+            cube.affine([[cs, -sn, 0.0], [sn, cs, 0.0], [0.0, 0.0, 1.0]], [0.5, 0.5, 0.5], [0.5, 0.5, 0.5]);
+            mesh.append(&cube);
+            if active {
+                ber_box(
+                    &mut mesh,
+                    [0.45, 0.70, 0.45],
+                    [0.55, 1.55, 0.55],
+                    BER_MAT_END_GATEWAY_BEAM,
+                );
+            }
+        }
         VanillaBerExtendedState::BrewingStand { bottle_mask } => {
             ber_box(&mut mesh, [0.31, 0.04, 0.31], [0.69, 0.12, 0.69], 120);
             ber_box(&mut mesh, [0.46, 0.12, 0.46], [0.54, 0.87, 0.54], 121);
@@ -1762,6 +1846,13 @@ pub fn classify_vanilla_ber_extended(registry_id: &str) -> Option<VanillaBerExte
     if id.ends_with("_banner") || id.ends_with("_wall_banner") {
         return Some(K::Banner);
     }
+    // The piston family must be resolved before the skull suffix test:
+    // `piston_head` ends in `_head` but `PistonHeadRenderer` is its renderer,
+    // and `moving_piston`/`piston` are the block-entity type names the moving
+    // piston is registered under.
+    if matches!(id, "piston" | "piston_head" | "moving_piston") {
+        return Some(K::MovingPiston);
+    }
     if id.ends_with("_head") || id.ends_with("_wall_head") || id.ends_with("_skull") || id.ends_with("_wall_skull") {
         return Some(K::Skull);
     }
@@ -1777,7 +1868,8 @@ pub fn classify_vanilla_ber_extended(registry_id: &str) -> Option<VanillaBerExte
         "suspicious_gravel" => K::BrushableGravel,
         "trial_spawner" => K::TrialSpawner,
         "vault" => K::Vault,
-        "piston_head" | "moving_piston" => K::MovingPiston,
+        "end_portal" => K::EndPortal,
+        "end_gateway" => K::EndGateway,
         "item_frame" | "glow_item_frame" => K::ItemFrame,
         "brewing_stand" => K::BrewingStand,
         _ => return None,
@@ -1810,6 +1902,8 @@ pub fn default_extended_ber_state(kind: VanillaBerExtendedKind) -> VanillaBerExt
         VanillaBerExtendedKind::Skull => S::Skull { skull: BerSkullKind::Skeleton, wall: false, yaw_deg: 0.0, jaw_open: 0.0 },
         VanillaBerExtendedKind::ItemFrame => S::ItemFrame { facing: VanillaBerFacing::North, glow: false, rotation: 0 },
         VanillaBerExtendedKind::BrewingStand => S::BrewingStand { bottle_mask: 0 },
+        VanillaBerExtendedKind::EndPortal => S::EndPortal,
+        VanillaBerExtendedKind::EndGateway => S::EndGateway { spin_rad: 0.0, active: false },
     }
 }
 

@@ -2739,6 +2739,11 @@ pub enum BlockEntityVisualState {
         open_count: u8,
         color: u8,
     },
+    /// A bed. `color` is the dye of the sheet Vanilla renders the whole bed
+    /// model with (`Sheets.BED_TEXTURES[color.getId()]`).
+    Bed {
+        color: u8,
+    },
     Bell {
         ring_dir: u8,
         ringing_ticks: u16,
@@ -2775,6 +2780,18 @@ pub enum BlockEntityVisualState {
     Piston {
         extending: bool,
         facing: u8,
+    },
+    /// `TheEndPortalRenderer` family. An end portal persists no block-entity
+    /// state, so its presence is the whole visual input.
+    EndPortal,
+    /// `TheEndGatewayRenderer` family. The cube needs no decoded state; the
+    /// beam column is driven by the block entity's client-only `Age` clock
+    /// and stays off until that tick state exists.
+    EndGateway,
+    /// `ConduitRenderer` family. `Active` is persisted NBT and is the one
+    /// field that decides whether the conduit renders its activated eye.
+    Conduit {
+        active: bool,
     },
     Generic,
 }
@@ -2817,13 +2834,14 @@ fn nbt_list_len(value: &NbtValue, key: &str) -> Option<u8> {
     }
 }
 
-/// Shulker-box dye color from its block-state base name
-/// (`minecraft:light_blue_shulker_box` -> `3`).
-fn shulker_color_from_name(block_base_name: &str) -> Option<u8> {
+/// Dye color from a dyed block's base name (`minecraft:light_blue_shulker_box`
+/// with `_shulker_box` → `3`). Beds and shulker boxes are the two dyed block
+/// entities whose color is not in their NBT, so it comes from the block state.
+fn dye_color_from_base_name(block_base_name: &str, suffix: &str) -> Option<u8> {
     let color = block_base_name
         .rsplit(':')
         .next()?
-        .strip_suffix("_shulker_box")?;
+        .strip_suffix(suffix)?;
     Some(match color {
         "white" => 0,
         "orange" => 1,
@@ -2872,8 +2890,11 @@ fn block_entity_visual_from(
             },
             color: nbt
                 .and_then(|value| nbt_u8(value, "Color"))
-                .or_else(|| shulker_color_from_name(block_base_name))
+                .or_else(|| dye_color_from_base_name(block_base_name, "_shulker_box"))
                 .unwrap_or(10),
+        },
+        "bed" => BlockEntityVisualState::Bed {
+            color: dye_color_from_base_name(block_base_name, "_bed").unwrap_or(14),
         },
         "bell" => BlockEntityVisualState::Bell {
             ring_dir: parameter,
@@ -2947,6 +2968,11 @@ fn block_entity_visual_from(
             extending: action == Some(0),
             facing: parameter,
         },
+        "conduit" => BlockEntityVisualState::Conduit {
+            active: nbt.is_some_and(|value| nbt_bool(value, "Active")),
+        },
+        "end_portal" => BlockEntityVisualState::EndPortal,
+        "end_gateway" => BlockEntityVisualState::EndGateway,
         _ => BlockEntityVisualState::Generic,
     }
 }
@@ -2979,6 +3005,7 @@ fn protocol_767_visual_block_entity(kind: i32) -> Option<&'static str> {
         14 => "beacon",
         19 => "banner",
         23 => "shulker_box",
+        24 => "bed",
         30 => "bell",
         32 => "campfire",
         42 => "trial_spawner",
@@ -7740,6 +7767,72 @@ mod tests {
         assert!(
             rebuilt.contains(&SectionCoord(1, 0, 0)),
             "its border neighbours remesh too (`setSectionDirtyWithNeighbors`)"
+        );
+    }
+
+    /// R-2: the families the audit found dropped must decode into a typed
+    /// visual rather than `Generic`, keyed on the block-entity id the chunk
+    /// payload carries.
+    #[test]
+    fn dropped_ber_families_decode_into_typed_visuals() {
+        let conduit = NbtValue::Compound(std::collections::HashMap::from([(
+            "Active".to_owned(),
+            NbtValue::Byte(1),
+        )]));
+        assert_eq!(
+            block_entity_visual_from("conduit", "minecraft:conduit", Some(&conduit), None, 0),
+            BlockEntityVisualState::Conduit { active: true }
+        );
+        assert_eq!(
+            block_entity_visual_from("conduit", "minecraft:conduit", None, None, 0),
+            BlockEntityVisualState::Conduit { active: false }
+        );
+        assert_eq!(
+            block_entity_visual_from("end_portal", "minecraft:end_portal", None, None, 0),
+            BlockEntityVisualState::EndPortal
+        );
+        assert_eq!(
+            block_entity_visual_from("end_gateway", "minecraft:end_gateway", None, None, 0),
+            BlockEntityVisualState::EndGateway
+        );
+        // A moving piston block keeps its block-state-derived visual, and a
+        // `piston_head` block dispatches through the same arm.
+        for block in ["minecraft:moving_piston", "minecraft:piston_head"] {
+            assert_eq!(
+                block_entity_visual_from("piston", block, None, Some(0), 1),
+                BlockEntityVisualState::Piston {
+                    extending: true,
+                    facing: 1
+                },
+                "{block}"
+            );
+        }
+    }
+
+    /// R-1 (bounded, family material): a bed's sheet is chosen by its dye and
+    /// the dye only exists in the block state, so the visual must carry it —
+    /// otherwise every bed renders `entity/bed/red.png`.
+    #[test]
+    fn bed_visual_carries_the_block_state_dye() {
+        assert_eq!(dye_color_from_base_name("minecraft:blue_bed", "_bed"), Some(11));
+        assert_eq!(
+            dye_color_from_base_name("minecraft:light_blue_bed", "_bed"),
+            Some(3)
+        );
+        assert_eq!(
+            dye_color_from_base_name("minecraft:light_blue_shulker_box", "_shulker_box"),
+            Some(3)
+        );
+        assert_eq!(dye_color_from_base_name("minecraft:oak_planks", "_bed"), None);
+        assert_eq!(
+            block_entity_visual_from("bed", "minecraft:blue_bed", None, None, 0),
+            BlockEntityVisualState::Bed { color: 11 }
+        );
+        // A bed whose block state has not arrived yet falls back to red — the
+        // sheet Vanilla's `Sheets.BED_TEXTURES` defaults to for the model.
+        assert_eq!(
+            block_entity_visual_from("bed", "", None, None, 0),
+            BlockEntityVisualState::Bed { color: 14 }
         );
     }
 }

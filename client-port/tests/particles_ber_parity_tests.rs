@@ -86,6 +86,9 @@ fn representative_states() -> Vec<VanillaBerExtendedState> {
         VanillaBerExtendedState::Skull { skull: BerSkullKind::Piglin, wall: true, yaw_deg: -30.0, jaw_open: 0.0 },
         VanillaBerExtendedState::ItemFrame { facing: VanillaBerFacing::North, glow: true, rotation: 5 },
         VanillaBerExtendedState::BrewingStand { bottle_mask: 0b101 },
+        VanillaBerExtendedState::EndPortal,
+        VanillaBerExtendedState::EndGateway { spin_rad: 1.9, active: true },
+        VanillaBerExtendedState::EndGateway { spin_rad: 0.0, active: false },
     ]
 }
 
@@ -534,6 +537,10 @@ fn extended_ber_classifier_covers_vanilla_registry_families() {
         ("trial_spawner", VanillaBerExtendedKind::TrialSpawner),
         ("vault", VanillaBerExtendedKind::Vault),
         ("moving_piston", VanillaBerExtendedKind::MovingPiston),
+        ("piston_head", VanillaBerExtendedKind::MovingPiston),
+        ("minecraft:piston", VanillaBerExtendedKind::MovingPiston),
+        ("end_portal", VanillaBerExtendedKind::EndPortal),
+        ("minecraft:end_gateway", VanillaBerExtendedKind::EndGateway),
         ("dragon_head", VanillaBerExtendedKind::Skull),
         ("piglin_wall_head", VanillaBerExtendedKind::Skull),
         ("brewing_stand", VanillaBerExtendedKind::BrewingStand),
@@ -545,6 +552,69 @@ fn extended_ber_classifier_covers_vanilla_registry_families() {
         assert!(!build_extended_ber_mesh(kind, state).quads.is_empty());
     }
     assert_eq!(classify_vanilla_ber_extended("minecraft:stone"), None);
+}
+
+/// R-1: a catalogue mesh names a material per quad, and the ids must be the
+/// distinct per-part selectors Vanilla's `MultiBufferSource` would use — one
+/// per chest type, one per pot side sherd, and a packed rgb word for a beacon
+/// beam rather than a sheet id.
+#[test]
+fn extended_ber_meshes_emit_per_part_material_ids() {
+    use megu_client_mesh::ber_instancing::{
+        ber_packed_rgb, VanillaBerExtendedState, BER_PACKED_RGB_FLAG,
+    };
+    let pot = build_extended_ber_mesh(
+        VanillaBerExtendedKind::DecoratedPot,
+        VanillaBerExtendedState::DecoratedPot {
+            facing: VanillaBerFacing::North,
+            wobble: 0.0,
+            sherds: [1, 2, 3, 4],
+        },
+    );
+    let mut side_ids: Vec<i32> = pot
+        .quads
+        .iter()
+        .map(|quad| quad.tint_index)
+        .filter(|id| *id >= 140)
+        .collect();
+    side_ids.sort_unstable();
+    side_ids.dedup();
+    assert_eq!(
+        side_ids,
+        vec![141, 158, 175, 192],
+        "one material per pot side, keyed by sherd"
+    );
+    assert!(pot.quads.iter().any(|quad| quad.tint_index == 64));
+
+    let ender = build_extended_ber_mesh(
+        VanillaBerExtendedKind::Chest,
+        VanillaBerExtendedState::Chest {
+            lid_open: 0.5,
+            double: false,
+            facing: VanillaBerFacing::North,
+            chest: BerChestKind::Ender,
+        },
+    );
+    assert!(ender.quads.iter().any(|quad| quad.tint_index == 12));
+    assert!(ender.quads.iter().any(|quad| quad.tint_index == 14));
+    assert!(!ender.quads.iter().any(|quad| quad.tint_index == 10));
+
+    let beam = build_extended_ber_mesh(
+        VanillaBerExtendedKind::Beacon,
+        VanillaBerExtendedState::Beacon {
+            beam_height: 4.0,
+            active: true,
+            rgb: [1.0, 0.0, 0.0],
+            beam_yaw: 0.0,
+        },
+    );
+    let packed: Vec<i32> = beam
+        .quads
+        .iter()
+        .map(|quad| quad.tint_index)
+        .filter(|id| id & BER_PACKED_RGB_FLAG != 0)
+        .collect();
+    assert_eq!(packed.first().copied(), Some(ber_packed_rgb([1.0, 0.0, 0.0])));
 }
 
 #[test]

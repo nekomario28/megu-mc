@@ -42,9 +42,9 @@ use megu_client::world::{TrackedBlockEntity, TrackedEntity};
 use megu_client::zsh_command_bar::{ZshCommandBar, is_allowed_chat_character};
 use megu_client_mesh::{entity_passes_render_gate, ChunkUploadBudget};
 use megu_client_mesh::ber_instancing::{
-    BerBellMount, BerChestKind, BerDyeColor, VanillaBerExtendedState, VanillaBerFacing,
-    VanillaBerKind, VanillaBerState, VanillaParticleQuad, VanillaParticleWorld, build_ber_mesh,
-    build_extended_ber_mesh,
+    BerBellMount, BerChestKind, BerDyeColor, VANILLA_EXTENDED_BER_KINDS, VanillaBerExtendedKind,
+    VanillaBerExtendedState, VanillaBerFacing, VanillaParticleQuad, VanillaParticleWorld,
+    build_extended_ber_mesh, classify_vanilla_ber_extended, default_extended_ber_state,
 };
 use megu_client_mesh::builtin_shadow_wgsl::{
     BuiltinShadowQuality, RenderScalePreset, enchantment_glint_rgb,
@@ -56,7 +56,6 @@ use megu_client_mesh::entity_rig::{
     classify_entity_rig_or_fallback, dropped_item_layer_count, dropped_item_layer_offsets,
     dropped_item_pose, dropped_item_seed, entity_rig_orientation, rotation_y,
 };
-use megu_client_mesh::mesher::classify_vanilla_ber;
 use megu_client_mesh::tactile_effects::{
     TactileEffectsConfig, TactileParticle, TactileParticleKind, TactilePreset,
 };
@@ -207,8 +206,9 @@ const F3_REFRESH: Duration = Duration::from_millis(100);
 /// Live entity/BER mesh rebuild cadence — the server mutates tracked
 /// entity state at 20 Hz, so faster rebuilds re-mesh identical poses.
 const LIVE_ENTITY_REFRESH: Duration = Duration::from_millis(50);
-/// Stable dispatch slots mirroring the 12 [`VanillaBerKind`] families.
-const BER_KIND_SLOTS: usize = 12;
+/// Stable dispatch slots mirroring the [`VANILLA_EXTENDED_BER_KINDS`]
+/// catalogue — one static template mesh per renderer family.
+const BER_KIND_SLOTS: usize = VANILLA_EXTENDED_BER_KINDS.len();
 
 fn sample_live_entity_light(live: &LiveSession, x: f32, y: f32, z: f32) -> (u8, u8) {
     live.sample_block_and_sky_light(x, y, z)
@@ -2457,8 +2457,8 @@ struct LiveEntityRenderCache {
     dynamic_ber_meshes:
         std::collections::HashMap<[i32; 3], (VanillaBerExtendedState, ExtrudedMesh)>,
     ber_animation_easing: std::collections::HashMap<[i32; 3], f32>,
-    /// Canonical template per [`VanillaBerKind`] — the default states are
-    /// per-kind constants, so every placed block entity of a family
+    /// Canonical template per [`VanillaBerExtendedKind`] — the default states
+    /// are per-kind constants, so every placed block entity of a family
     /// shares one mesh.
     ber_meshes: [Option<ExtrudedMesh>; BER_KIND_SLOTS],
     /// Per-refresh scratch holding the converted live contact-shadow
@@ -4447,11 +4447,22 @@ impl GpuApp {
         );
         let mut ber_refs: Vec<StaticBerRef> = Vec::new();
         let mut animated_ber_refs: Vec<AnimatedBerRef> = Vec::new();
+        // Per-quad material tables live here for the frame: a table is pushed
+        // before any slice of it is borrowed, and `meshes` is assembled only
+        // after every slot exists.
+        let mut material_arena: Vec<Vec<crate::renderer::BerMaterialSlot>> = Vec::new();
         for (block_pos, be) in &live.world.block_entities {
             let be_visual = live.world.block_entity_visual_state(*block_pos);
-            let classified_kind = classify_tracked_block_entity(be);
-            let be_uv = classified_kind
-                .and_then(|kind| vanilla_ber_appearance_uv(appearance, kind, be_visual.as_ref()));
+            let Some(kind) = classify_tracked_block_entity(be) else {
+                continue;
+            };
+            let be_uv = vanilla_ber_appearance_uv(appearance, kind, be_visual.as_ref());
+            let materials = vanilla_ber_material_slots(appearance, kind, be_visual.as_ref()).map(
+                |slots| {
+                    material_arena.push(slots);
+                    material_arena.len() - 1
+                },
+            );
             if let Some(visual) = be_visual {
                 if let Some(state) = live_animated_ber_state(live, cache, *block_pos, visual) {
                     let mesh = cache
@@ -4461,17 +4472,16 @@ impl GpuApp {
                     if mesh.0 != state {
                         *mesh = (state, build_extended_ber_mesh(state.kind(), state));
                     }
-                    animated_ber_refs.push((*block_pos, [1.0; 3], be_uv));
+                    animated_ber_refs.push((*block_pos, [1.0; 3], be_uv, materials));
                     continue;
                 }
             }
-            let Some(kind) = classified_kind else {
-                continue;
-            };
             let slot = ber_kind_slot(kind);
             if cache.ber_meshes[slot].is_none() {
-                cache.ber_meshes[slot] =
-                    Some(build_ber_mesh(kind, default_vanilla_ber_state(kind)));
+                cache.ber_meshes[slot] = Some(build_extended_ber_mesh(
+                    kind,
+                    default_extended_ber_state(kind),
+                ));
             }
             ber_refs.push((
                 slot,
@@ -4482,6 +4492,7 @@ impl GpuApp {
                 ],
                 vanilla_ber_base_color_f32(kind),
                 be_uv,
+                materials,
             ));
         }
         let mut meshes: Vec<crate::renderer::TexturedEntityBerMesh<'_>> = Vec::with_capacity(
@@ -4497,10 +4508,17 @@ impl GpuApp {
                 // One packed light for the model and for every layer over it —
                 // Vanilla forwards the entity's single `getPackedLightCoords`
                 // int to the model and each layer.
-                meshes.push((mesh, origin, tint, base_uv, Some(light)));
+                meshes.push((mesh, origin, tint, base_uv, Some(light), None));
                 if let Some(layers) = layers {
                     for overlay in &layers.overlays {
-                        meshes.push((mesh, origin, overlay.tint, Some(overlay.uv), Some(light)));
+                        meshes.push((
+                            mesh,
+                            origin,
+                            overlay.tint,
+                            Some(overlay.uv),
+                            Some(light),
+                            None,
+                        ));
                     }
                 }
             }
@@ -4509,21 +4527,24 @@ impl GpuApp {
             // Positions are already world-space (`floor_top + 0.015`), so
             // the staging origin stays at zero. A shadow has no entity to
             // sample for, so it keeps the per-quad centroid light.
-            meshes.push((shadow_mesh, [0.0, 0.0, 0.0], *tint, None, None));
+            meshes.push((shadow_mesh, [0.0, 0.0, 0.0], *tint, None, None, None));
         }
-        for (slot, origin, tint, uv) in ber_refs {
+        for (slot, origin, tint, uv, materials) in ber_refs {
             if let Some(mesh) = cache.ber_meshes[slot].as_ref() {
-                meshes.push((mesh, origin, tint, uv, None));
+                let materials = materials.map(|index| material_arena[index].as_slice());
+                meshes.push((mesh, origin, tint, uv, None, materials));
             }
         }
-        for (pos, tint, uv) in animated_ber_refs {
+        for (pos, tint, uv, materials) in animated_ber_refs {
             if let Some((_, mesh)) = cache.dynamic_ber_meshes.get(&pos) {
+                let materials = materials.map(|index| material_arena[index].as_slice());
                 meshes.push((
                     mesh,
                     [pos[0] as f32, pos[1] as f32, pos[2] as f32],
                     tint,
                     uv,
                     None,
+                    materials,
                 ));
             }
         }
@@ -14280,32 +14301,47 @@ pub const MEGU_REPORT_URL: &str = "https://megu.megumin.tech/#report";
 // Live entity/BER + particle staging helpers
 // ---------------------------------------------------------------------------
 
-/// Stable dispatch slot per [`VanillaBerKind`] for the template cache.
-fn ber_kind_slot(kind: VanillaBerKind) -> usize {
+/// Stable dispatch slot per [`VanillaBerExtendedKind`] for the template cache.
+/// One slot per entry of [`VANILLA_EXTENDED_BER_KINDS`] — the exhaustive
+/// match keeps the two lists from drifting apart.
+fn ber_kind_slot(kind: VanillaBerExtendedKind) -> usize {
+    use VanillaBerExtendedKind as K;
     match kind {
-        VanillaBerKind::Chest => 0,
-        VanillaBerKind::Sign => 1,
-        VanillaBerKind::Banner => 2,
-        VanillaBerKind::Beacon => 3,
-        VanillaBerKind::Bed => 4,
-        VanillaBerKind::Skull => 5,
-        VanillaBerKind::ItemFrame => 6,
-        VanillaBerKind::Campfire => 7,
-        VanillaBerKind::BrewingStand => 8,
-        VanillaBerKind::Lectern => 9,
-        VanillaBerKind::DecoratedPot => 10,
-        VanillaBerKind::ShulkerBox => 11,
+        K::Chest => 0,
+        K::ShulkerBox => 1,
+        K::Bed => 2,
+        K::Sign => 3,
+        K::Banner => 4,
+        K::Bell => 5,
+        K::EnchantingTable => 6,
+        K::Beacon => 7,
+        K::Conduit => 8,
+        K::Campfire => 9,
+        K::Lectern => 10,
+        K::DecoratedPot => 11,
+        K::BrushableSand => 12,
+        K::BrushableGravel => 13,
+        K::TrialSpawner => 14,
+        K::Vault => 15,
+        K::MovingPiston => 16,
+        K::Skull => 17,
+        K::ItemFrame => 18,
+        K::BrewingStand => 19,
+        K::EndPortal => 20,
+        K::EndGateway => 21,
     }
 }
 
-/// Classify a tracked block entity for the BER pass: the NBT `id`
-/// string is authoritative (chunk payloads carry it), falling back to
-/// the protocol-767 `BuiltInRegistries.BLOCK_ENTITY_TYPE` wire id when
-/// the payload omits it (bare `block_entity_data` updates).
-fn classify_tracked_block_entity(be: &TrackedBlockEntity) -> Option<VanillaBerKind> {
+/// Classify a tracked block entity for the BER pass through the extended
+/// 1.21.1 catalogue: the NBT `id` string is authoritative (chunk payloads
+/// carry it), falling back to the protocol-767
+/// `BuiltInRegistries.BLOCK_ENTITY_TYPE` wire id when the payload omits it
+/// (bare `block_entity_data` updates). Every family Vanilla registers a
+/// `BlockEntityRenderer` for reaches the renderer through this one function.
+fn classify_tracked_block_entity(be: &TrackedBlockEntity) -> Option<VanillaBerExtendedKind> {
     if let Ok(NbtValue::Compound(map)) = WireReader::new(&be.nbt_bytes).read_nbt() {
         if let Some(NbtValue::String(id)) = map.get("id") {
-            if let Some(kind) = classify_vanilla_ber(id) {
+            if let Some(kind) = classify_vanilla_ber_extended(id) {
                 return Some(kind);
             }
         }
@@ -14318,98 +14354,53 @@ fn classify_tracked_block_entity(be: &TrackedBlockEntity) -> Option<VanillaBerKi
 /// `live_block_entity_wire_id` pins: sign=7, beacon=14, lectern=29,
 /// campfire=32, decorated_pot=40). Item frames are entities, not block
 /// entities, so that family only ever arrives via the NBT name path.
-fn ber_kind_for_wire_id(kind: i32) -> Option<VanillaBerKind> {
+fn ber_kind_for_wire_id(kind: i32) -> Option<VanillaBerExtendedKind> {
+    use VanillaBerExtendedKind as K;
     Some(match kind {
-        1..=3 => VanillaBerKind::Chest,
-        7 | 8 => VanillaBerKind::Sign,
-        19 => VanillaBerKind::Banner,
-        14 => VanillaBerKind::Beacon,
-        24 => VanillaBerKind::Bed,
-        15 => VanillaBerKind::Skull,
-        32 => VanillaBerKind::Campfire,
-        11 => VanillaBerKind::BrewingStand,
-        29 => VanillaBerKind::Lectern,
-        40 => VanillaBerKind::DecoratedPot,
-        23 => VanillaBerKind::ShulkerBox,
+        1..=3 => K::Chest,
+        7 | 8 => K::Sign,
+        19 => K::Banner,
+        14 => K::Beacon,
+        24 => K::Bed,
+        15 => K::Skull,
+        32 => K::Campfire,
+        11 => K::BrewingStand,
+        29 => K::Lectern,
+        40 => K::DecoratedPot,
+        23 => K::ShulkerBox,
         _ => return None,
     })
 }
 
-/// Canonical idle state per BER family — the same defaults the software
-/// renderer's `default_vanilla_ber_state` uses, so block entities look
-/// identical across the two paths.
-fn default_vanilla_ber_state(kind: VanillaBerKind) -> VanillaBerState {
-    match kind {
-        VanillaBerKind::Chest => VanillaBerState::Chest {
-            lid_open: 0.0,
-            double: false,
-            facing: VanillaBerFacing::South,
-        },
-        VanillaBerKind::Sign => VanillaBerState::Sign {
-            wall: false,
-            hanging: false,
-            glowing: false,
-            facing_yaw: 0.0,
-        },
-        VanillaBerKind::Banner => VanillaBerState::Banner {
-            wall: false,
-            sway_rad: 0.0,
-            facing_yaw: 0.0,
-        },
-        VanillaBerKind::Beacon => VanillaBerState::Beacon {
-            beam_height: 8.0,
-            active: true,
-            rgb: [0.35, 0.6, 1.0],
-        },
-        VanillaBerKind::Bed => VanillaBerState::Bed {
-            is_head: false,
-            facing: VanillaBerFacing::South,
-        },
-        VanillaBerKind::Skull => VanillaBerState::Skull {
-            wall: false,
-            yaw_deg: 0.0,
-        },
-        VanillaBerKind::ItemFrame => VanillaBerState::ItemFrame {
-            facing: VanillaBerFacing::South,
-            glow: false,
-            rotation: 0,
-        },
-        VanillaBerKind::Campfire => VanillaBerState::Campfire {
-            lit: true,
-            item_count: 2,
-        },
-        VanillaBerKind::BrewingStand => VanillaBerState::BrewingStand { bottle_mask: 0b111 },
-        VanillaBerKind::Lectern => VanillaBerState::Lectern {
-            has_book: false,
-            facing: VanillaBerFacing::South,
-        },
-        VanillaBerKind::DecoratedPot => VanillaBerState::DecoratedPot {
-            facing: VanillaBerFacing::South,
-            wobble: 0.0,
-        },
-        VanillaBerKind::ShulkerBox => VanillaBerState::ShulkerBox {
-            open_progress: 0.0,
-            facing: VanillaBerFacing::South,
-        },
-    }
-}
-
 /// Deterministic albedo per BER family — the software renderer's
-/// `vanilla_ber_base_color` byte palette in `0..=1` tint form.
-fn vanilla_ber_base_color_f32(kind: VanillaBerKind) -> [f32; 3] {
+/// `vanilla_ber_base_color` byte palette in `0..=1` tint form. The tint
+/// multiplies the family sheet, so a family whose sheet already carries its
+/// own colour (`end_portal`, `end_gateway`) stays near neutral.
+fn vanilla_ber_base_color_f32(kind: VanillaBerExtendedKind) -> [f32; 3] {
+    use VanillaBerExtendedKind as K;
     let [r, g, b]: [u8; 3] = match kind {
-        VanillaBerKind::Chest => [162, 116, 63],
-        VanillaBerKind::Sign => [172, 134, 82],
-        VanillaBerKind::Banner => [196, 62, 62],
-        VanillaBerKind::Beacon => [214, 214, 214],
-        VanillaBerKind::Bed => [178, 58, 58],
-        VanillaBerKind::Skull => [216, 216, 208],
-        VanillaBerKind::ItemFrame => [146, 104, 58],
-        VanillaBerKind::Campfire => [104, 72, 48],
-        VanillaBerKind::BrewingStand => [88, 70, 108],
-        VanillaBerKind::Lectern => [138, 98, 58],
-        VanillaBerKind::DecoratedPot => [168, 138, 108],
-        VanillaBerKind::ShulkerBox => [138, 92, 158],
+        K::Chest => [162, 116, 63],
+        K::ShulkerBox => [138, 92, 158],
+        K::Bed => [178, 58, 58],
+        K::Sign => [172, 134, 82],
+        K::Banner => [196, 62, 62],
+        K::Bell => [214, 176, 92],
+        K::EnchantingTable => [128, 96, 148],
+        K::Beacon => [214, 214, 214],
+        K::Conduit => [126, 112, 100],
+        K::Campfire => [104, 72, 48],
+        K::Lectern => [138, 98, 58],
+        K::DecoratedPot => [168, 138, 108],
+        K::BrushableSand => [176, 160, 118],
+        K::BrushableGravel => [128, 124, 120],
+        K::TrialSpawner => [96, 112, 128],
+        K::Vault => [110, 104, 92],
+        K::MovingPiston => [150, 140, 128],
+        K::Skull => [216, 216, 208],
+        K::ItemFrame => [146, 104, 58],
+        K::BrewingStand => [88, 70, 108],
+        K::EndPortal => [40, 32, 90],
+        K::EndGateway => [28, 28, 44],
     };
     [
         f32::from(r) / 255.0,
@@ -14427,21 +14418,52 @@ fn ease_ber_animation(cache: &mut LiveEntityRenderCache, pos: [i32; 3], target: 
     *current
 }
 
+/// Vanilla `Direction.getId()` → block-facing order. Piston move packets and
+/// block-event parameters both carry this numbering.
+fn ber_facing_from_direction_id(id: u8) -> VanillaBerFacing {
+    match id {
+        0 => VanillaBerFacing::Down,
+        1 => VanillaBerFacing::Up,
+        2 => VanillaBerFacing::North,
+        4 => VanillaBerFacing::West,
+        5 => VanillaBerFacing::East,
+        _ => VanillaBerFacing::South,
+    }
+}
+
 fn live_animated_ber_state(
     live: &LiveSession,
     cache: &mut LiveEntityRenderCache,
     pos: [i32; 3],
     visual: megu_client::world::BlockEntityVisualState,
 ) -> Option<VanillaBerExtendedState> {
-    let facing = VanillaBerFacing::South;
     let phase = (live.world.world_age.rem_euclid(24_000) as f32 / 24_000.0) * std::f32::consts::TAU;
+    animated_ber_state(visual, pos, phase, &mut |pos, target| {
+        ease_ber_animation(cache, pos, target)
+    })
+}
+
+/// Visual state → extended BER state. Split from
+/// [`live_animated_ber_state`] so the whole family table is testable without a
+/// live session: `phase` is the world-age angle the idle rotations ride and
+/// `ease` is the per-position animation integrator. Every arm is explicit —
+/// a new `BlockEntityVisualState` variant must decide here whether it owns an
+/// animated BER path or falls through to the static family template.
+fn animated_ber_state(
+    visual: megu_client::world::BlockEntityVisualState,
+    pos: [i32; 3],
+    phase: f32,
+    ease: &mut dyn FnMut([i32; 3], f32) -> f32,
+) -> Option<VanillaBerExtendedState> {
+    use megu_client::world::BlockEntityVisualState as V;
+    let facing = VanillaBerFacing::South;
     Some(match visual {
-        megu_client::world::BlockEntityVisualState::Chest {
+        V::Chest {
             open_count,
             trapped,
             ender,
         } => VanillaBerExtendedState::Chest {
-            lid_open: ease_ber_animation(cache, pos, if open_count > 0 { 1.0 } else { 0.0 }),
+            lid_open: ease(pos, if open_count > 0 { 1.0 } else { 0.0 }),
             double: false,
             facing,
             chest: if ender {
@@ -14452,19 +14474,15 @@ fn live_animated_ber_state(
                 BerChestKind::Normal
             },
         },
-        megu_client::world::BlockEntityVisualState::ShulkerBox { open_count, color } => {
+        V::ShulkerBox { open_count, color } => {
             let dye = BerDyeColor::ALL[usize::from(color.min(15))];
             VanillaBerExtendedState::ShulkerBox {
-                open_progress: ease_ber_animation(
-                    cache,
-                    pos,
-                    (f32::from(open_count) / 100.0).clamp(0.0, 1.0),
-                ),
+                open_progress: ease(pos, (f32::from(open_count) / 100.0).clamp(0.0, 1.0)),
                 facing,
                 dye,
             }
         }
-        megu_client::world::BlockEntityVisualState::Bell {
+        V::Bell {
             ring_dir,
             ringing_ticks,
         } => {
@@ -14481,37 +14499,67 @@ fn live_animated_ber_state(
                 swing_rad: (elapsed * 0.24).sin() * envelope * 0.45,
             }
         }
-        megu_client::world::BlockEntityVisualState::EnchantingTable { book_open } => {
-            VanillaBerExtendedState::EnchantingTable {
-                facing_yaw: 0.0,
-                book_yaw_rad: phase + pos[0] as f32 * 0.17 + pos[2] as f32 * 0.11,
-                page_open: ease_ber_animation(cache, pos, if book_open { 1.0 } else { 0.0 }),
-            }
-        }
-        megu_client::world::BlockEntityVisualState::Beacon { level, .. } => {
-            VanillaBerExtendedState::Beacon {
-                beam_height: level.clamp(0, 4) as f32,
-                active: level > 0,
-                rgb: [0.35, 0.75, 1.0],
-                beam_yaw: phase,
-            }
-        }
-        megu_client::world::BlockEntityVisualState::TrialSpawner { active, ominous } => {
-            VanillaBerExtendedState::TrialSpawner {
-                spin_rad: phase * 2.0,
-                active,
-                ominous,
-                mob_scale: if active { 0.8 } else { 0.0 },
-            }
-        }
-        megu_client::world::BlockEntityVisualState::Vault { ominous, state } => {
-            VanillaBerExtendedState::Vault {
-                spin_rad: phase * 1.5,
-                active: state != 0,
-                ominous,
-            }
-        }
-        _ => return None,
+        V::EnchantingTable { book_open } => VanillaBerExtendedState::EnchantingTable {
+            facing_yaw: 0.0,
+            book_yaw_rad: phase + pos[0] as f32 * 0.17 + pos[2] as f32 * 0.11,
+            page_open: ease(pos, if book_open { 1.0 } else { 0.0 }),
+        },
+        V::Beacon { level, .. } => VanillaBerExtendedState::Beacon {
+            beam_height: level.clamp(0, 4) as f32,
+            active: level > 0,
+            rgb: [0.35, 0.75, 1.0],
+            beam_yaw: phase,
+        },
+        V::Conduit { active } => VanillaBerExtendedState::Conduit {
+            cage_yaw_rad: phase,
+            eye_open: if active { 1.0 } else { 0.0 },
+        },
+        V::TrialSpawner { active, ominous } => VanillaBerExtendedState::TrialSpawner {
+            spin_rad: phase * 2.0,
+            active,
+            ominous,
+            mob_scale: if active { 0.8 } else { 0.0 },
+        },
+        V::Vault { ominous, state } => VanillaBerExtendedState::Vault {
+            spin_rad: phase * 1.5,
+            active: state != 0,
+            ominous,
+        },
+        // A moving piston's extension is a one-block slide between the two
+        // `progress` endpoints; without the block entity's `progress` field on
+        // the wire the start of an extension is `0` and everything else is a
+        // fully extended head, which is where Vanilla parks a static
+        // `piston_head`.
+        V::Piston { extending, facing } => VanillaBerExtendedState::MovingPiston {
+            facing: ber_facing_from_direction_id(facing),
+            sticky: false,
+            extension_progress: if extending { 0.0 } else { 1.0 },
+        },
+        V::EndPortal => VanillaBerExtendedState::EndPortal,
+        V::EndGateway => VanillaBerExtendedState::EndGateway {
+            spin_rad: phase,
+            active: false,
+        },
+        // A bed has no animation clock on the wire — only its dye is decoded.
+        // The head/foot model split needs the block state's `part` property,
+        // which is still the sibling BE-1 row's work, so every bed keeps the
+        // foot shape it drew before and rides the dye material slot instead.
+        V::Bed { color } => VanillaBerExtendedState::Bed {
+            is_head: false,
+            facing,
+            dye: BerDyeColor::ALL[usize::from(color.min(15))],
+        },
+        // A campfire's only decoded input is how many items are cooking; the
+        // logs/flame are static. `soul` still comes from the block state the
+        // renderer does not decode, so it stays on the neutral default.
+        V::Campfire { item_count } => VanillaBerExtendedState::Campfire {
+            lit: true,
+            item_count: item_count.min(4),
+            soul: false,
+        },
+        // Families that are drawn from the static family template keep
+        // returning `None` so the staging loop still stages them.
+        V::Sign { .. } | V::Banner { .. } | V::Generic => return None,
     })
 }
 
@@ -15368,31 +15416,123 @@ fn unrigged_entity_fallbacks(
         })
 }
 
-type StaticBerRef = (usize, [f32; 3], [f32; 3], Option<[f32; 4]>);
-type AnimatedBerRef = ([i32; 3], [f32; 3], Option<[f32; 4]>);
+/// Static family template: `(slot, origin, tint, atlas window, material
+/// table index)`.
+type StaticBerRef = (usize, [f32; 3], [f32; 3], Option<[f32; 4]>, Option<usize>);
+/// Animated instance: `(block pos, tint, atlas window, material table index)`.
+type AnimatedBerRef = ([i32; 3], [f32; 3], Option<[f32; 4]>, Option<usize>);
 
+/// Family-level atlas window — the single sheet a BER mesh is drawn with when
+/// none of its quads names a material slot (see [`vanilla_ber_material_slots`]
+/// for the families that resolve a sheet per part). The window is chosen from
+/// the decoded block state, not the family alone: Vanilla takes the bed sheet
+/// from the dye and the chest sheet from the chest type.
 fn vanilla_ber_appearance_uv(
     appearance: Option<&RuntimeEntityAppearanceAtlas>,
-    kind: VanillaBerKind,
+    kind: VanillaBerExtendedKind,
     visual: Option<&megu_client::world::BlockEntityVisualState>,
 ) -> Option<[f32; 4]> {
+    use megu_client::world::BlockEntityVisualState as V;
     let appearance = appearance?;
-    let kind_name = match kind {
-        VanillaBerKind::Bed => "bed",
-        VanillaBerKind::Chest => "chest",
-        VanillaBerKind::ShulkerBox => "shulker_box",
-        VanillaBerKind::Sign => "sign",
-        VanillaBerKind::Banner => "banner",
-        _ => return None,
-    };
-    let variant = match visual {
-        Some(megu_client::world::BlockEntityVisualState::ShulkerBox { color, .. })
-        | Some(megu_client::world::BlockEntityVisualState::Banner {
-            base_color: color, ..
-        }) => vanilla_dye_color_name(*color),
-        _ => "",
+    let (kind_name, variant) = match kind {
+        VanillaBerExtendedKind::Chest => (
+            match visual {
+                Some(V::Chest { ender: true, .. }) => "ender_chest",
+                Some(V::Chest { trapped: true, .. }) => "trapped_chest",
+                _ => "chest",
+            },
+            "",
+        ),
+        VanillaBerExtendedKind::Bed => (
+            "bed",
+            vanilla_dye_color_name(match visual {
+                Some(V::Bed { color }) => *color,
+                _ => 14,
+            }),
+        ),
+        VanillaBerExtendedKind::ShulkerBox => (
+            "shulker_box",
+            match visual {
+                Some(V::ShulkerBox { color, .. }) => vanilla_dye_color_name(*color),
+                _ => "",
+            },
+        ),
+        VanillaBerExtendedKind::Banner => (
+            "banner",
+            match visual {
+                Some(V::Banner { base_color, .. }) => vanilla_dye_color_name(*base_color),
+                _ => "",
+            },
+        ),
+        VanillaBerExtendedKind::Sign => ("sign", ""),
+        VanillaBerExtendedKind::Bell => ("bell", ""),
+        VanillaBerExtendedKind::EnchantingTable => ("enchanting_table", ""),
+        VanillaBerExtendedKind::Beacon => ("beacon", ""),
+        VanillaBerExtendedKind::Conduit => ("conduit", ""),
+        VanillaBerExtendedKind::DecoratedPot => ("decorated_pot", ""),
+        VanillaBerExtendedKind::EndPortal => ("end_portal", ""),
+        VanillaBerExtendedKind::EndGateway => ("end_gateway", ""),
+        VanillaBerExtendedKind::Campfire
+        | VanillaBerExtendedKind::Lectern
+        | VanillaBerExtendedKind::BrushableSand
+        | VanillaBerExtendedKind::BrushableGravel
+        | VanillaBerExtendedKind::TrialSpawner
+        | VanillaBerExtendedKind::Vault
+        | VanillaBerExtendedKind::MovingPiston
+        | VanillaBerExtendedKind::Skull
+        | VanillaBerExtendedKind::ItemFrame
+        | VanillaBerExtendedKind::BrewingStand => return None,
     };
     appearance.resolve_ber(kind_name, variant)
+}
+
+/// Per-quad material slots for the families whose mesh carries more than one
+/// sheet. Vanilla resolves these per *part*: `ChestRenderer` draws the whole
+/// chest model with one `Material` chosen by chest type, and `BedRenderer`
+/// draws the whole bed with `Sheets.BED_TEXTURES[color]`, so every material id
+/// the family mesh emits resolves to that one window. Families whose mesh is
+/// one sheet ride the family-level window and return `None`.
+fn vanilla_ber_material_slots(
+    appearance: Option<&RuntimeEntityAppearanceAtlas>,
+    kind: VanillaBerExtendedKind,
+    visual: Option<&megu_client::world::BlockEntityVisualState>,
+) -> Option<Vec<crate::renderer::BerMaterialSlot>> {
+    use crate::renderer::BerMaterialSlot;
+    use megu_client::world::BlockEntityVisualState as V;
+    let appearance = appearance?;
+    let (rect, materials): ([f32; 4], [u16; 4]) = match kind {
+        // Chest: the body and latch ids the extended catalogue emits
+        // (`10` body / `1` latch normal, `11`/`13` trapped, `12`/`14` ender).
+        VanillaBerExtendedKind::Chest => {
+            let (name, ids) = match visual {
+                Some(V::Chest { ender: true, .. }) => ("ender_chest", [12, 14, 0, 0]),
+                Some(V::Chest { trapped: true, .. }) => ("trapped_chest", [11, 13, 0, 0]),
+                _ => ("chest", [10, 1, 0, 0]),
+            };
+            (appearance.resolve_ber(name, "")?, ids)
+        }
+        // Bed: frame, legs, pillow and wool all sample the one dyed sheet
+        // (`20`, `21`, `22`, `100 + dye`).
+        VanillaBerExtendedKind::Bed => {
+            let color = match visual {
+                Some(V::Bed { color }) => *color,
+                _ => 14,
+            };
+            let dye = BerDyeColor::ALL[usize::from(color.min(15))].tint_index();
+            (
+                appearance.resolve_ber("bed", vanilla_dye_color_name(color))?,
+                [20, 21, 22, u16::try_from(dye).unwrap_or(0)],
+            )
+        }
+        _ => return None,
+    };
+    Some(
+        materials
+            .into_iter()
+            .filter(|material| *material != 0)
+            .map(|material| BerMaterialSlot::sheet(material, rect))
+            .collect(),
+    )
 }
 
 /// The live contact shadows to stage this refresh — the session's
@@ -16716,26 +16856,166 @@ mod tests {
         };
         assert_eq!(
             classify_tracked_block_entity(&be(1)),
-            Some(VanillaBerKind::Chest)
+            Some(VanillaBerExtendedKind::Chest)
         );
         assert_eq!(
             classify_tracked_block_entity(&be(7)),
-            Some(VanillaBerKind::Sign)
+            Some(VanillaBerExtendedKind::Sign)
         );
         assert_eq!(
             classify_tracked_block_entity(&be(14)),
-            Some(VanillaBerKind::Beacon)
+            Some(VanillaBerExtendedKind::Beacon)
         );
         assert_eq!(
             classify_tracked_block_entity(&be(32)),
-            Some(VanillaBerKind::Campfire)
+            Some(VanillaBerExtendedKind::Campfire)
         );
         assert_eq!(
             classify_tracked_block_entity(&be(40)),
-            Some(VanillaBerKind::DecoratedPot)
+            Some(VanillaBerExtendedKind::DecoratedPot)
+        );
+        assert_eq!(
+            classify_tracked_block_entity(&be(24)),
+            Some(VanillaBerExtendedKind::Bed)
         );
         assert_eq!(classify_tracked_block_entity(&be(9)), None);
         assert_eq!(classify_tracked_block_entity(&be(0)), None);
+    }
+
+    /// R-2: every family the audit found dropped — conduit, piston head,
+    /// moving piston, end portal, end gateway — must classify from its NBT
+    /// `id` exactly as Vanilla's `BlockEntityRenderers` registration does, and
+    /// each classified kind must own a non-empty production template mesh.
+    #[test]
+    fn dropped_ber_families_classify_and_build_production_meshes() {
+        let be_from_id = |id: &str| TrackedBlockEntity {
+            kind: 0,
+            // Anonymous NBT compound: `0x0a` root, one string entry named
+            // `id`, End terminator — the shape chunk payloads carry.
+            nbt_bytes: {
+                let mut out = vec![0x0a, 0x08, 0x00, 0x02, b'i', b'd'];
+                out.extend_from_slice(&(id.len() as u16).to_be_bytes());
+                out.extend_from_slice(id.as_bytes());
+                out.push(0x00);
+                out
+            },
+        };
+        let cases = [
+            ("minecraft:conduit", VanillaBerExtendedKind::Conduit),
+            ("minecraft:piston_head", VanillaBerExtendedKind::MovingPiston),
+            ("minecraft:moving_piston", VanillaBerExtendedKind::MovingPiston),
+            ("minecraft:piston", VanillaBerExtendedKind::MovingPiston),
+            ("minecraft:end_portal", VanillaBerExtendedKind::EndPortal),
+            ("minecraft:end_gateway", VanillaBerExtendedKind::EndGateway),
+        ];
+        for (id, expected) in cases {
+            let tracked = be_from_id(id);
+            assert_eq!(
+                classify_tracked_block_entity(&tracked),
+                Some(expected),
+                "classification of {id}"
+            );
+            let state = default_extended_ber_state(expected);
+            assert_eq!(state.kind(), expected, "default state for {id}");
+            assert!(
+                !build_extended_ber_mesh(expected, state).quads.is_empty(),
+                "template mesh for {id}"
+            );
+        }
+    }
+
+    /// R-2: the animated path covers the families that used to fall through
+    /// `live_animated_ber_state`'s catch-all — the state mapping must produce a
+    /// BER state for each of them.
+    #[test]
+    fn animated_ber_state_covers_the_dropped_families() {
+        use megu_client::world::BlockEntityVisualState as V;
+        let identity = &mut |_: [i32; 3], target: f32| target;
+        let cases = [
+            (
+                V::Conduit { active: true },
+                VanillaBerExtendedKind::Conduit,
+            ),
+            (
+                V::Piston {
+                    extending: true,
+                    facing: 1,
+                },
+                VanillaBerExtendedKind::MovingPiston,
+            ),
+            (V::EndPortal, VanillaBerExtendedKind::EndPortal),
+            (V::EndGateway, VanillaBerExtendedKind::EndGateway),
+        ];
+        for (visual, expected) in cases {
+            let state = animated_ber_state(visual, [3, 64, -7], 0.25, identity)
+                .unwrap_or_else(|| panic!("no BER state for {expected:?}"));
+            assert_eq!(state.kind(), expected);
+            assert!(!build_extended_ber_mesh(expected, state).quads.is_empty());
+        }
+        // A piston extension starts at progress 0 and parks at 1.
+        let extended = animated_ber_state(
+            V::Piston {
+                extending: true,
+                facing: 1,
+            },
+            [0; 3],
+            0.0,
+            identity,
+        );
+        let parked = animated_ber_state(
+            V::Piston {
+                extending: false,
+                facing: 1,
+            },
+            [0; 3],
+            0.0,
+            identity,
+        );
+        assert!(matches!(
+            extended,
+            Some(VanillaBerExtendedState::MovingPiston {
+                facing: VanillaBerFacing::Up,
+                extension_progress: 0.0,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parked,
+            Some(VanillaBerExtendedState::MovingPiston {
+                extension_progress: 1.0,
+                ..
+            })
+        ));
+        // The static-template families keep returning `None` so the staging
+        // loop still draws them from the family template.
+        assert_eq!(
+            animated_ber_state(
+                V::Banner {
+                    base_color: 0,
+                    pattern_count: 0
+                },
+                [0; 3],
+                0.0,
+                identity
+            ),
+            None
+        );
+        assert_eq!(animated_ber_state(V::Generic, [0; 3], 0.0, identity), None);
+        // A campfire's food count is decoded state, so it owns an arm.
+        assert!(matches!(
+            animated_ber_state(V::Campfire { item_count: 3 }, [0; 3], 0.0, identity),
+            Some(VanillaBerExtendedState::Campfire { item_count: 3, .. })
+        ));
+        // A bed owns its dye through the animated path (the material slot
+        // resolves the sheet) but not the head/foot split.
+        assert!(matches!(
+            animated_ber_state(V::Bed { color: 11 }, [0; 3], 0.0, identity),
+            Some(VanillaBerExtendedState::Bed {
+                is_head: false,
+                dye: BerDyeColor::Blue,
+                ..
+            })
+        ));
     }
 
     /// C5: the pose fingerprint changes on real pose deltas but ignores

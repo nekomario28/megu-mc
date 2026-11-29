@@ -60,7 +60,7 @@ const WOODS: [&str; 11] = [
     "oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry", "bamboo",
     "crimson", "warped",
 ];
-const BER_NAMES: [&str; 13] = [
+const BER_NAMES: [&str; 15] = [
     "chest",
     "trapped_chest",
     "ender_chest",
@@ -74,6 +74,8 @@ const BER_NAMES: [&str; 13] = [
     "beacon",
     "conduit",
     "decorated_pot",
+    "end_portal",
+    "end_gateway",
 ];
 
 /// Visual overlay category consumed by the 3D entity rig renderer.

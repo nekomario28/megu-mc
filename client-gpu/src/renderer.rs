@@ -36,7 +36,7 @@ use megu_client_mesh::compact_vertex::{
     COMPACT_VERTEX_MAX_TINT, COMPACT_VERTEX_MAX_Y_FIXED, COMPACT_VERTEX_WGSL_UNPACK,
 };
 use megu_client_mesh::ffi::PackedVertex;
-use megu_client_mesh::vanilla_plus_3d::ExtrudedMesh;
+use megu_client_mesh::vanilla_plus_3d::{ExtrudedMesh, ExtrudedQuad};
 use megu_client_mesh::vfx_engine::DynamicColoredLight;
 use megu_client_mesh::{
     ao_brightness, box_in_frustum, face_dir_direction, BakedTerrainFace, ChunkUploadBudget,
@@ -4891,8 +4891,9 @@ pub struct EntityBerGeometry {
     pub indices: Vec<u32>,
 }
 
-/// One staged entity/BER mesh plus its optional normalized atlas UV window
-/// and its optional pre-packed `(block_light, sky_light)` sample.
+/// One staged entity/BER mesh plus its optional normalized atlas UV window,
+/// its optional pre-packed `(block_light, sky_light)` sample and its optional
+/// per-quad material table: `(mesh, origin, tint, uv_rect, light, materials)`.
 ///
 /// Vanilla samples light **once per entity** — `EntityRenderer.getPackedLightCoords`
 /// packs one `(getBlockLightLevel, getSkyLightLevel)` pair at
@@ -4907,7 +4908,50 @@ pub type TexturedEntityBerMesh<'a> = (
     [f32; 3],
     Option<[f32; 4]>,
     Option<(u8, u8)>,
+    Option<&'a [BerMaterialSlot]>,
 );
+
+/// One resolved appearance for a per-quad BER material id.
+///
+/// A BER quad names its material in
+/// [`megu_client_mesh::vanilla_plus_3d::ExtrudedQuad::tint_index`] because
+/// Vanilla picks a material per *part*, not per mesh — one atlas window (and
+/// sometimes one tint) per `RenderType`. A mesh therefore carries an optional
+/// slot table resolving those ids at bake time; an id with no slot falls back
+/// to the mesh-level window and the packed-RGB lane, so a table only has to
+/// name the materials it actually retextures.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BerMaterialSlot {
+    /// The `tint_index` this slot resolves. Values above `u16::MAX` are the
+    /// packed-RGB lane and never get a slot.
+    pub material: u16,
+    /// Normalized atlas window for every quad naming `material`; `None` keeps
+    /// the mesh-level window.
+    pub uv_rect: Option<[f32; 4]>,
+    /// Albedo multiplier for every quad naming `material`; `None` keeps the
+    /// mesh-level tint.
+    pub tint: Option<[f32; 3]>,
+}
+
+impl BerMaterialSlot {
+    /// A slot that only retextures `material`, leaving the family tint alone.
+    pub const fn sheet(material: u16, uv_rect: [f32; 4]) -> Self {
+        Self {
+            material,
+            uv_rect: Some(uv_rect),
+            tint: None,
+        }
+    }
+}
+
+/// Resolve the material a quad names against the mesh's slot table.
+fn ber_material_slot<'a>(
+    materials: Option<&'a [BerMaterialSlot]>,
+    quad: &ExtrudedQuad,
+) -> Option<&'a BerMaterialSlot> {
+    let material = u16::try_from(quad.tint_index).ok()?;
+    materials?.iter().find(|slot| slot.material == material)
+}
 
 /// Whether `rect` is a finite, normalized atlas window. Entity-sheet UVs are
 /// already normalized by their own `BoxUv` texture size, so this rectangle is
@@ -4945,7 +4989,7 @@ pub fn build_entity_ber_geometry_into(
         out,
         meshes
             .iter()
-            .map(|&(mesh, origin, tint)| (mesh, origin, tint, None, None)),
+            .map(|&(mesh, origin, tint)| (mesh, origin, tint, None, None, None)),
         sample_light,
         daylight_factor,
     );
@@ -4960,6 +5004,7 @@ fn build_entity_ber_geometry_mapped_into<'a>(
             [f32; 3],
             Option<[f32; 4]>,
             Option<(u8, u8)>,
+            Option<&'a [BerMaterialSlot]>,
         ),
     >,
     sample_light: &mut impl FnMut(f32, f32, f32) -> (u8, u8),
@@ -4969,7 +5014,7 @@ fn build_entity_ber_geometry_mapped_into<'a>(
     out.lit_indices.clear();
     out.vertices.clear();
     out.indices.clear();
-    'meshes: for (mesh, origin, tint, uv_rect, mesh_light) in meshes {
+    'meshes: for (mesh, origin, tint, uv_rect, mesh_light, materials) in meshes {
         if !origin.iter().chain(tint.iter()).all(|v| v.is_finite())
             || uv_rect.is_some_and(|rect| !valid_entity_atlas_uv_rect(rect))
         {
@@ -4982,6 +5027,18 @@ fn build_entity_ber_geometry_mapped_into<'a>(
             if lit_full && out.vertices.len() / 4 >= MAX_DYNAMIC_QUADS {
                 break 'meshes;
             }
+            // Per-quad material resolution: a slot retextures and/or retints
+            // only the quads that name it, so the mesh-level window stays the
+            // fallback for every other part.
+            let slot = ber_material_slot(materials, quad);
+            let quad_rect = slot
+                .and_then(|slot| slot.uv_rect)
+                .filter(|rect| valid_entity_atlas_uv_rect(*rect))
+                .or(uv_rect);
+            let quad_tint = entity_quad_tint(
+                quad.tint_index,
+                slot.and_then(|slot| slot.tint).unwrap_or(tint),
+            );
             let positions = quad.positions.map(|point| {
                 [
                     point[0] + origin[0],
@@ -5009,7 +5066,7 @@ fn build_entity_ber_geometry_mapped_into<'a>(
                     out.lit_vertices.push(LitTerrainVertex {
                         position,
                         normal: quad.normal,
-                        albedo: entity_quad_tint(quad.tint_index, tint),
+                        albedo: quad_tint,
                         light_attr: (u32::from(block_light.min(15)) << 5)
                             | (u32::from(sky_light.min(15)) << 9),
                     });
@@ -5024,7 +5081,7 @@ fn build_entity_ber_geometry_mapped_into<'a>(
                 ]);
             }
             let brightness = vanilla_light_brightness(block_light, sky_light, daylight_factor);
-            let uv = uv_rect.map_or(quad.uv, |[u0, v0, u1, v1]| {
+            let uv = quad_rect.map_or(quad.uv, |[u0, v0, u1, v1]| {
                 quad.uv
                     .map(|[u, v]| [u0 + (u1 - u0) * u, v0 + (v1 - v0) * v])
             });
@@ -5034,9 +5091,9 @@ fn build_entity_ber_geometry_mapped_into<'a>(
                 positions,
                 quad.normal,
                 uv,
-                tint.map(|v| v * brightness),
+                quad_tint.map(|v| v * brightness),
             );
-            if appended && uv_rect.is_some() {
+            if appended && quad_rect.is_some() {
                 for vertex in out.vertices.iter_mut().rev().take(4) {
                     vertex.set_material_flags(2);
                 }
@@ -5185,7 +5242,7 @@ mod entity_lighting_tests {
         let mut geometry = EntityBerGeometry::default();
         build_entity_ber_geometry_mapped_into(
             &mut geometry,
-            [(&mesh, [4.0, 0.0, 8.0], [1.0; 3], None, Some((15, 0)))],
+            [(&mesh, [4.0, 0.0, 8.0], [1.0; 3], None, Some((15, 0)), None)],
             // A sampler that would split the two quads if it were consulted.
             &mut |_, y, _| if y < 1.0 { (15, 0) } else { (0, 15) },
             1.0,
@@ -5212,7 +5269,7 @@ mod entity_lighting_tests {
         let mut geometry = EntityBerGeometry::default();
         build_entity_ber_geometry_mapped_into(
             &mut geometry,
-            [(&mesh, [0.0; 3], [1.0; 3], None, None)],
+            [(&mesh, [0.0; 3], [1.0; 3], None, None, None)],
             &mut |_, y, _| if y < 1.0 { (0, 0) } else { (14, 15) },
             1.0,
         );
@@ -5232,7 +5289,7 @@ mod entity_lighting_tests {
         let mut geometry = EntityBerGeometry::default();
         build_entity_ber_geometry_mapped_into(
             &mut geometry,
-            [(&mesh, [0.0; 3], [1.0; 3], Some([0.2, 0.3, 0.6, 0.9]), None)],
+            [(&mesh, [0.0; 3], [1.0; 3], Some([0.2, 0.3, 0.6, 0.9]), None, None)],
             &mut |_, _, _| (0, 15),
             1.0,
         );
@@ -5259,7 +5316,7 @@ mod entity_lighting_tests {
         let mut geometry = EntityBerGeometry::default();
         build_entity_ber_geometry_mapped_into(
             &mut geometry,
-            [(&mesh, [0.0; 3], [1.0; 3], Some(atlas_rect), None)],
+            [(&mesh, [0.0; 3], [1.0; 3], Some(atlas_rect), None, None)],
             &mut |_, _, _| (0, 15),
             1.0,
         );
@@ -5292,6 +5349,7 @@ mod entity_lighting_tests {
                 [0.0; 3],
                 [1.0; 3],
                 Some([0.2, f32::NAN, 0.6, 0.9]),
+                None,
                 None,
             )],
             &mut |_, _, _| (0, 15),
@@ -5398,6 +5456,129 @@ mod entity_lighting_tests {
         }));
         // Albedo survives the unorm8 round-trip through the packed vertex.
         assert!((lit[0].albedo[0] - 0.5).abs() < 0.01);
+    }
+
+    /// R-1: the composite stream is the shipped one, and it used to discard
+    /// `ExtrudedQuad::tint_index` outright — every BER part drew with the one
+    /// family tint. A mesh's material table must retint and retexture exactly
+    /// the quads that name a slot, in both vertex streams, and leave the rest
+    /// on the family window.
+    #[test]
+    fn per_quad_material_slots_survive_the_composite_stream() {
+        use super::BerMaterialSlot;
+        // Four parts: frame (20), legs (21), pillow (22) and one dyed sheet
+        // (114 = red). Each names a different atlas window.
+        let mesh = ExtrudedMesh {
+            quads: vec![
+                quad(0.0, [0.0, 1.0, 0.0], 20),
+                quad(1.0, [0.0, 1.0, 0.0], 21),
+                quad(2.0, [0.0, 1.0, 0.0], 22),
+                quad(3.0, [0.0, 1.0, 0.0], 114),
+                quad(4.0, [0.0, 1.0, 0.0], 99), // no slot: family window
+            ],
+        };
+        let slots = [
+            BerMaterialSlot::sheet(20, [0.0, 0.0, 0.25, 1.0]),
+            BerMaterialSlot::sheet(21, [0.25, 0.0, 0.5, 1.0]),
+            BerMaterialSlot::sheet(22, [0.5, 0.0, 0.75, 1.0]),
+            BerMaterialSlot {
+                material: 114,
+                uv_rect: Some([0.75, 0.0, 1.0, 1.0]),
+                tint: Some([1.0, 0.0, 0.0]),
+            },
+        ];
+        let family_rect = [0.0, 0.0, 1.0, 1.0];
+        let mut geometry = EntityBerGeometry::default();
+        build_entity_ber_geometry_mapped_into(
+            &mut geometry,
+            [(
+                &mesh,
+                [0.0; 3],
+                [1.0; 3],
+                Some(family_rect),
+                Some((15, 15)),
+                Some(slots.as_slice()),
+            )],
+            &mut |_, _, _| (15, 15),
+            1.0,
+        );
+        assert_eq!(geometry.vertices.len(), 20);
+        let windows: Vec<[f32; 2]> = geometry
+            .vertices
+            .chunks(4)
+            .map(|quad| quad[0].uv)
+            .collect();
+        // Quad UVs are all zero, so the composed corner is the window's origin.
+        assert!((windows[0][0] - 0.0).abs() < 1e-6);
+        assert!((windows[1][0] - 0.25).abs() < 1e-6);
+        assert!((windows[2][0] - 0.5).abs() < 1e-6);
+        assert!((windows[3][0] - 0.75).abs() < 1e-6);
+        // The un-slotted quad keeps the family window rather than vanishing.
+        assert!((windows[4][0] - 0.0).abs() < 1e-6);
+        // Every windowed quad is flagged as an entity-atlas sample.
+        assert!(geometry
+            .vertices
+            .iter()
+            .all(|vertex| vertex.material_flags() == 2));
+        // The slot tint reaches albedo; the un-slotted quads keep the family
+        // tint. Both streams agree on the resolved colour.
+        let albedo = |quad: usize| geometry.vertices[quad * 4].albedo();
+        assert!((albedo(3)[0] - 1.0).abs() < 0.02);
+        assert!(albedo(3)[1] < 0.02 && albedo(3)[2] < 0.02);
+        assert!(albedo(0).iter().all(|channel| (channel - 1.0).abs() < 0.02));
+        assert!((geometry.lit_vertices[12].albedo[0] - 1.0).abs() < 0.02);
+        assert!(geometry.lit_vertices[12].albedo[1] < 0.02);
+    }
+
+    /// R-1: a `BeaconRenderer` beam packs its rgb into the material lane
+    /// (`BER_PACKED_RGB_FLAG`). That colour used to die at the composite
+    /// upload, which ignored `tint_index`; it must now reach the vertices the
+    /// renderer actually draws.
+    #[test]
+    fn packed_rgb_material_beam_reaches_the_composite_vertices() {
+        use megu_client_mesh::ber_instancing::{
+            build_extended_ber_mesh, BerDyeColor, VanillaBerExtendedKind, VanillaBerExtendedState,
+        };
+        let state = VanillaBerExtendedState::Beacon {
+            beam_height: 6.0,
+            active: true,
+            rgb: [1.0, 0.0, 0.0],
+            beam_yaw: 0.0,
+        };
+        let mesh = build_extended_ber_mesh(VanillaBerExtendedKind::Beacon, state);
+        let mut geometry = EntityBerGeometry::default();
+        build_entity_ber_geometry_mapped_into(
+            &mut geometry,
+            [(&mesh, [0.0; 3], [1.0; 3], None, Some((15, 15)), None)],
+            &mut |_, _, _| (15, 15),
+            1.0,
+        );
+        assert!(!geometry.vertices.is_empty());
+        // Only the beam quads carry the packed colour; the rest of the beacon
+        // family keeps its own tint.
+        let red: Vec<_> = geometry
+            .vertices
+            .chunks(4)
+            .filter(|quad| quad[0].albedo()[0] > 0.98 && quad[0].albedo()[1] < 0.02)
+            .collect();
+        assert!(
+            !red.is_empty(),
+            "packed beacon rgb never reached a vertex: {:?}",
+            geometry
+                .vertices
+                .chunks(4)
+                .map(|quad| quad[0].albedo())
+                .collect::<Vec<_>>()
+        );
+        // The dye lane is a material id, not a packed colour, so a plain dye
+        // id must not be mistaken for one.
+        assert_eq!(
+            entity_quad_tint(
+                BerDyeColor::Blue.tint_index(),
+                [1.0; 3]
+            ),
+            [1.0; 3]
+        );
     }
 }
 
