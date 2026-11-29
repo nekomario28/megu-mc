@@ -1,10 +1,10 @@
 use megu_client_ui::container_screen::{
-    container_skin_sprite_key, menu_schema, ContainerScreenState, ContainerSlotHotkey, UiItemStack,
+    menu_schema, ContainerScreenState, ContainerSlotHotkey, UiItemStack,
 };
 use megu_client_ui::creative_screen::{
     CreativeClick, CreativeInventoryAction, CreativeInventoryState, CreativeItem, CreativeTab,
 };
-use megu_client_ui::draw::UiDrawList;
+use megu_client_ui::draw::{UiDrawList, VanillaContainerTextureId};
 use megu_client_ui::gameplay_screens::{
     BedSleepOverlay, BookEditorClick, BookEditorState, EndCreditsState,
 };
@@ -12,12 +12,16 @@ use megu_client_ui::state::{HudScreenOverlay, LiveStatusEffect, UiState};
 
 #[test]
 fn container_skins_cover_registry_menus_and_inventory() {
-    assert_eq!(container_skin_sprite_key(0), "container/generic_54");
-    assert_eq!(container_skin_sprite_key(5), "container/generic_54");
-    assert_eq!(container_skin_sprite_key(14), "container/furnace");
-    assert_eq!(container_skin_sprite_key(17), "container/lectern");
-    assert_eq!(container_skin_sprite_key(u32::MAX), "container/inventory");
-    assert_eq!(container_skin_sprite_key(99), "");
+    // The atlas binds one jar texture per menu; menu 17 is deliberately absent
+    // because `LecternScreen` is a `BookViewScreen` and paints the `book.png`
+    // page frame instead of a container panel.
+    let path = |menu_id: u32| VanillaContainerTextureId::for_menu_id(menu_id).map(|id| id.path());
+    assert_eq!(path(0), Some("container/generic_54.png"));
+    assert_eq!(path(5), Some("container/generic_54.png"));
+    assert_eq!(path(14), Some("container/furnace.png"));
+    assert_eq!(path(17), None);
+    assert_eq!(path(u32::MAX), Some("container/inventory.png"));
+    assert_eq!(path(99), None);
 }
 
 #[test]
@@ -100,6 +104,8 @@ fn gameplay_editors_and_hud_fields_are_operable() {
     ui.hud.status_effects.push(LiveStatusEffect {
         effect_id: 1,
         name: "Speed".into(),
+        display_name: "Speed".into(),
+        ambient: false,
         amplifier: 0,
         duration_ticks: 100,
         beneficial: true,

@@ -138,6 +138,36 @@ pub fn tooltip_row_budget(height: u32, vertical_padding: u32, row_height: u32) -
     ((inner / row_height).max(u32::from(height > 0))) as usize
 }
 
+/// Vanilla `MobEffectUtil.formatDuration(effect, 1.0f, tickRate)`.
+///
+/// The infinite sentinel (`MobEffectInstance.INFINITE_DURATION`, mirrored as
+/// [`u32::MAX`]) formats as `effect.duration.infinite` — `∞`. Finite
+/// durations go through `StringUtil.formatTickDuration`: ticks are divided by
+/// the world's tick rate into whole seconds (floor), then printed as
+/// `mm:ss`, or `hh:mm:ss` past an hour, always zero padded.
+pub fn format_tick_duration(ticks: u32, tick_rate: f32) -> String {
+    if ticks == u32::MAX {
+        return "∞".to_owned();
+    }
+    let tick_rate = if tick_rate.is_finite() && tick_rate > 0.0 {
+        tick_rate
+    } else {
+        // Vanilla's `TickRateManager.tickrate()` never reports a
+        // non-positive rate; a host that has not synchronized one keeps the
+        // protocol default of 20.
+        20.0
+    };
+    let seconds = (ticks as f32 / tick_rate).floor() as i64;
+    let minutes = seconds / 60;
+    let (hours, minutes) = (minutes / 60, minutes % 60);
+    let seconds = seconds % 60;
+    if hours > 0 {
+        format!("{hours:02}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes:02}:{seconds:02}")
+    }
+}
+
 /// Vanilla `DefaultTooltipPositioner` (`fqp.a(IIIIII)`, the
 /// `ClientTooltipPositioner` `GuiGraphics.renderTooltip` selects through the
 /// static `fqp.a`): anchor at `(mouseX + 12, mouseY - 12)`, flip to the

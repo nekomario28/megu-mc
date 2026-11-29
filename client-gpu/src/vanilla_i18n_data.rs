@@ -346,6 +346,12 @@ impl VanillaLanguageTable {
             .map(str::to_owned)
             .unwrap_or_else(|| Self::human_fallback(id))
     }
+    /// Vanilla `MobEffect.getDisplayName()`: `effect.<namespace>.<path>`.
+    pub fn effect_display_name(&self, id: &str) -> String {
+        self.translate(&format!("effect.{}.{}", ns(id), path(id)))
+            .map(str::to_owned)
+            .unwrap_or_else(|| Self::human_fallback(id))
+    }
     pub fn block_display_name(&self, id: &str) -> String {
         self.translate(&format!("block.{}.{}", ns(id), path(id)))
             .map(str::to_owned)

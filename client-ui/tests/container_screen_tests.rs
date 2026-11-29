@@ -73,9 +73,9 @@ fn every_vanilla_menu_schema_lays_out_and_renders() {
             assert!(panel.w > 0 && panel.h > 0);
             for (i, a) in layout.slots.iter().enumerate() {
                 let r = a.rect;
-                // Slot origins are vanilla's absolute `Slot.x/y`, so a slot may
-                // touch the panel edge (the lectern's unpainted (0, 0) slot)
-                // but never leave it.
+                // Slot origins are vanilla's absolute `Slot.x/y` and every
+                // well is painted inside the panel. (Menu 17 has no wells at
+                // all: `LecternMenu`'s single slot is sync-only.)
                 assert!(
                     r.x >= panel.x
                         && r.y >= panel.y
@@ -538,20 +538,24 @@ fn button_click_emits_deterministic_container_button_click() {
 
     let mut lectern = state(17);
     assert_eq!(
-        lectern.button_click(3),
+        lectern.button_click(1),
         Some(megu_client_ui::container_screen::ContainerButtonClick {
             window_id: 1,
-            button_id: 3
+            button_id: 1
         })
     );
     assert_eq!(
-        lectern.button_click(105),
+        lectern.button_click(2),
         Some(megu_client_ui::container_screen::ContainerButtonClick {
             window_id: 1,
-            button_id: 105
+            button_id: 2
         })
     );
-    assert!(lectern.button_click(4).is_none());
+    assert!(
+        lectern.button_click(4).is_none(),
+        "`LecternMenu` only has pageBack = 1 / pageForward = 2 (id 3 is the \
+         spectator-only take_book button, which this screen does not paint)"
+    );
 }
 
 fn decode_gui_uv(item_id: &str) -> Option<([f32; 2], [f32; 2])> {

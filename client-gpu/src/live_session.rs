@@ -495,16 +495,22 @@ impl LiveStatusEffectView {
     }
 
     /// Convert the typed protocol view into the renderer's legacy HUD row.
+    ///
+    /// `display_name` starts as the registry path; a host that loaded the
+    /// language table replaces it with `getEffectName`'s localized text
+    /// before the inventory effect column paints it.
     pub(crate) fn as_hud_state(&self) -> megu_ui::state::LiveStatusEffect {
         megu_ui::state::LiveStatusEffect {
             effect_id: self.effect_id,
             name: self.name.clone(),
+            display_name: self.name.clone(),
             amplifier: self.amplifier.clamp(0, u8::MAX as i32) as u8,
             duration_ticks: if self.duration_ticks < 0 {
                 u32::MAX
             } else {
                 self.duration_ticks as u32
             },
+            ambient: self.ambient,
             beneficial: self.beneficial,
         }
     }

@@ -77,6 +77,7 @@
 //! ```
 
 pub mod block_inspector_hud;
+pub mod book_view;
 pub mod claims_ui;
 pub mod conflict_widget;
 pub mod container_screen;

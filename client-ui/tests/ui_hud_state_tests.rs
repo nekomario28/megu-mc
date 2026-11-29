@@ -475,6 +475,8 @@ fn hud_sprite_bindings_are_used_with_atlas_and_fall_back_without_it() {
     ui.hud.status_effects.push(megu_client_ui::state::LiveStatusEffect {
         effect_id: 0,
         name: "speed".to_string(),
+        display_name: "Speed".to_string(),
+        ambient: false,
         amplifier: 0,
         duration_ticks: 200,
         beneficial: true,

@@ -7,18 +7,28 @@
 //! [`UiDrawList`] producer: centered panel, slots, items, progress bars,
 //! cursor, buttons, and a cursor-anchored tooltip positioned by Vanilla's
 //! `DefaultTooltipPositioner`.
+//!
+//! [`MenuScreenKind`] carries the screen *class* each menu opens as: the
+//! lectern's `BookViewScreen` ([`crate::book_view`]) replaces the panel
+//! painter entirely, and the window-0 inventory also paints
+//! `EffectRenderingInventoryScreen`'s effect column.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
+use crate::book_view::BookView;
 use crate::conflict_widget::ConflictWidget;
-use crate::draw::{palette, text_width, GuiSpriteAtlas, GuiSpriteUv, UiColor, UiCommand, UiDrawList, UiRect};
-use crate::state::{tr, UiLang};
+use crate::draw::{
+    gui_sprite_ids, palette, text_width, GuiSpriteAtlas, GuiSpriteUv, UiColor, UiCommand,
+    UiDrawList, UiRect,
+};
+use crate::state::{tr, LiveStatusEffect, UiLang};
+use crate::vanilla_metrics as vm;
 use crate::vanilla_widgets::{
-    default_tooltip_origin, draw_vanilla_arrow, draw_vanilla_ghost_item, item_cooldown_curtain,
-    tooltip_row_budget, wrap_text_px, ITEM_COOLDOWN_TINT,
+    default_tooltip_origin, draw_vanilla_arrow, draw_vanilla_ghost_item, format_tick_duration,
+    item_cooldown_curtain, tooltip_row_budget, wrap_text_px, ITEM_COOLDOWN_TINT,
 };
 
 pub const VANILLA_MENU_COUNT: usize = 25;
@@ -364,37 +374,6 @@ impl ChestSkinGeometry {
     }
 }
 
-/// Canonical vanilla GUI texture key for each protocol-767 workstation menu.
-/// Generic chest sizes share `container/generic_54`; the window-0 inventory
-/// uses `u32::MAX` for compatibility with the GUI atlas mapping.
-pub const fn container_skin_sprite_key(menu_id: u32) -> &'static str {
-    match menu_id {
-        0..=5 => "container/generic_54",
-        6 => "container/dispenser",
-        7 => "container/crafter",
-        8 => "container/anvil",
-        9 => "container/beacon",
-        10 => "container/blast_furnace",
-        11 => "container/brewing_stand",
-        12 => "container/crafting_table",
-        13 => "container/enchanting_table",
-        14 => "container/furnace",
-        15 => "container/grindstone",
-        16 => "container/hopper",
-        17 => "container/lectern",
-        18 => "container/loom",
-        19 => "container/villager",
-        20 => "container/shulker_box",
-        21 => "container/smithing",
-        22 => "container/smoker",
-        23 => "container/cartography_table",
-        24 => "container/stonecutter",
-        1000..=1005 => "container/horse",
-        u32::MAX => "container/inventory",
-        _ => "",
-    }
-}
-
 /// Keyboard shortcuts supported by vanilla container slots.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContainerSlotHotkey {
@@ -498,11 +477,30 @@ pub struct PropertyBarDef {
     pub label: &'static str,
 }
 
+/// Which vanilla screen class a menu opens as (`MenuScreens.SCREENS`).
+///
+/// Vanilla resolves the class from the menu type, and the class — not the
+/// menu — decides what gets painted: `LecternScreen` is a `BookViewScreen`,
+/// and `InventoryScreen` is the one container screen that also paints
+/// `EffectRenderingInventoryScreen`'s effect column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuScreenKind {
+    /// `AbstractContainerScreen` subclass: panel, slots, title.
+    Container,
+    /// `BookViewScreen` reached through `LecternScreen` (menu 17): the
+    /// 192×192 page frame, page turns and no container chrome at all.
+    BookView,
+    /// `InventoryScreen` — [`Self::Container`] plus the active-effect column.
+    Inventory,
+}
+
 /// Declarative layout/behavior for one `minecraft:menu` registry id.
 #[derive(Clone, Copy, Debug)]
 pub struct MenuScreenSchema {
     pub menu_id: u32,
     pub name: &'static str,
+    /// Vanilla screen class this menu opens as.
+    pub screen: MenuScreenKind,
     pub panel_w: f32,
     pub panel_h: f32,
     pub container_slots: &'static [SlotDef],
@@ -601,7 +599,6 @@ static HOPPER_SLOTS: [SlotDef; 5] = slots([
     SlotDef::new(3, 98, 20, SlotKind::Normal),
     SlotDef::new(4, 116, 20, SlotKind::Normal),
 ]);
-static LECTERN_SLOTS: [SlotDef; 1] = slots([SlotDef::new(0, 0, 0, SlotKind::Input)]);
 static LOOM_SLOTS: [SlotDef; 4] = slots([
     SlotDef::new(0, 13, 26, SlotKind::Input),
     SlotDef::new(1, 33, 26, SlotKind::Input),
@@ -657,10 +654,25 @@ const ENCHANT_BUTTONS: &[MenuButtonDef] = &[
     MenuButtonDef::new(1, 60, 33, 108, 19, "II"),
     MenuButtonDef::new(2, 60, 52, 108, 19, "III"),
 ];
+/// The lectern's two `PageButton`s, at the in-frame offsets `BookViewScreen`
+/// gives them. Ids are `LecternMenu`'s `pageBack` = 1 / `pageForward` = 2.
 const LECTERN_BUTTONS: &[MenuButtonDef] = &[
-    MenuButtonDef::new(1, 8, 28, 22, 12, "<"),
-    MenuButtonDef::new(2, 34, 28, 22, 12, ">"),
-    MenuButtonDef::new(3, 8, 44, 48, 12, "take"),
+    MenuButtonDef::new(
+        crate::book_view::BOOK_BUTTON_PAGE_BACK,
+        vm::PAGE_BACKWARD_X,
+        vm::PAGE_BUTTON_Y,
+        vm::PAGE_BUTTON.0,
+        vm::PAGE_BUTTON.1,
+        "<",
+    ),
+    MenuButtonDef::new(
+        crate::book_view::BOOK_BUTTON_PAGE_FORWARD,
+        vm::PAGE_FORWARD_X,
+        vm::PAGE_BUTTON_Y,
+        vm::PAGE_BUTTON.0,
+        vm::PAGE_BUTTON.1,
+        ">",
+    ),
 ];
 const LOOM_BUTTONS: &[MenuButtonDef] = &[];
 const STONECUTTER_BUTTONS: &[MenuButtonDef] = &[];
@@ -720,6 +732,7 @@ const fn chest_schema(
     MenuScreenSchema {
         menu_id,
         name,
+        screen: MenuScreenKind::Container,
         panel_w: ChestSkinGeometry::SHEET_WIDTH as f32,
         panel_h: ChestSkinGeometry::panel_height(rows as u32) as f32,
         container_slots: slots,
@@ -745,6 +758,7 @@ const fn standard_schema(
     MenuScreenSchema {
         menu_id,
         name,
+        screen: MenuScreenKind::Container,
         panel_w,
         panel_h,
         container_slots: slots,
@@ -865,7 +879,12 @@ pub static ALL_VANILLA_MENUS: [MenuScreenSchema; VANILLA_MENU_COUNT] = [
         s
     },
     {
-        let mut s = standard_schema(17, "minecraft:lectern", 120.0, 96.0, &LECTERN_SLOTS, -1, 1);
+        // `LecternScreen` is a `BookViewScreen`, not a container screen: the
+        // 192×192 page frame is the whole panel, the menu's single book slot
+        // is sync-only and never painted, and the jar has no
+        // `container/lectern.png` to blit.
+        let mut s = standard_schema(17, "minecraft:lectern", 192.0, 192.0, &[], -1, 1);
+        s.screen = MenuScreenKind::BookView;
         s.inventory_origin_x = -1;
         s.inventory_origin_y = -1;
         s.buttons = LECTERN_BUTTONS;
@@ -1070,6 +1089,7 @@ const fn horse_schema(menu_id: u32, container_slots: &'static [SlotDef]) -> Menu
     MenuScreenSchema {
         menu_id,
         name: "Horse",
+        screen: MenuScreenKind::Container,
         panel_w: 176.0,
         panel_h: 166.0,
         container_slots,
@@ -1362,6 +1382,16 @@ pub struct ContainerScreenState {
     pub player_experience_level: Option<i32>,
     /// Language used by workstation-local prompt strings.
     pub ui_language: UiLang,
+    /// The lectern's `BookViewScreen.BookAccess` — empty unless a readable
+    /// book sits in the synced slot. Menu 17 only.
+    pub book: BookView,
+    /// `Player.getActiveEffects()` rows the inventory screen's effect column
+    /// stacks beside the panel (`EffectRenderingInventoryScreen`). Empty on
+    /// every other screen.
+    pub active_effects: Vec<LiveStatusEffect>,
+    /// World tick rate the effect column's duration rows divide by
+    /// (`TickRateManager.tickrate()`, protocol default `20.0`).
+    pub effect_tick_rate: f32,
     /// `(timestamp, slot, button)` of the previous real-slot press —
     /// vanilla's `lastClickTime/Slot/Button` tracking that resolves a
     /// second press within 300 ms into a double-click.
@@ -1407,6 +1437,9 @@ impl ContainerScreenState {
             selected_stonecutter_recipe: None,
             player_experience_level: None,
             ui_language: UiLang::En,
+            book: BookView::new(),
+            active_effects: Vec::new(),
+            effect_tick_rate: 20.0,
             last_slot_click: None,
             lapis_slot_synced: false,
             beacon_payment_slot_synced: false,
@@ -1459,6 +1492,30 @@ impl ContainerScreenState {
 
     pub fn set_ui_language(&mut self, lang: UiLang) {
         self.ui_language = lang;
+    }
+
+    /// Install the lectern's decoded book pages (`WrittenBookContent` /
+    /// `WritableBookContent`, in page order). `LecternMenu`'s page property
+    /// then selects the visible one through [`Self::book_page`].
+    pub fn set_book_pages(&mut self, pages: Vec<String>) {
+        self.book.set_pages(pages);
+    }
+
+    /// The visible page: `LecternMenu.DATA_PAGE` clamped by
+    /// `BookViewScreen.setPage`.
+    pub fn book_page(&self) -> usize {
+        self.book
+            .page(self.property(crate::book_view::BOOK_PAGE_PROPERTY) as i32)
+    }
+
+    /// Replace the `getActiveEffects()` rows the inventory effect column
+    /// paints — every active instance, not the `shouldShowIcon`-filtered HUD
+    /// rows — together with the world tick rate their `MM:SS` rows divide by
+    /// (`tickRateManager().tickrate()`).
+    pub fn set_active_effects(&mut self, effects: &[LiveStatusEffect], tick_rate: f32) {
+        self.active_effects.clear();
+        self.active_effects.extend_from_slice(effects);
+        self.effect_tick_rate = tick_rate;
     }
 
     pub fn set_player_experience_level(&mut self, level: Option<i32>) {
@@ -1906,6 +1963,10 @@ impl ContainerScreenState {
     /// division, so an odd remainder truncates exactly as vanilla does. The
     /// viewport clamp is the pre-existing small-window guard (filed as
     /// `SCR-CONT-EMPTY-1`), not part of the gui-scale contract.
+    ///
+    /// A `BookViewScreen` never centers vertically: `BookViewScreen.render`
+    /// blits its page frame at `y = 2` whatever the viewport height, so the
+    /// rect this returns for menu 17 is `((width - 192) / 2, 2, 192, 192)`.
     pub fn panel_rect(&self, viewport_w: f32, viewport_h: f32) -> UiRect {
         let w = self.schema.panel_w.max(1.0);
         let h = self.schema.panel_h.max(1.0);
@@ -1921,12 +1982,12 @@ impl ContainerScreenState {
         };
         let pw = w.min(vw);
         let ph = h.min(vh);
-        UiRect::new(
-            (vw as i32 - pw as i32) / 2,
-            (vh as i32 - ph as i32) / 2,
-            pw as u32,
-            ph as u32,
-        )
+        let y = if self.schema.screen == MenuScreenKind::BookView {
+            vm::BOOK_PAGE_Y
+        } else {
+            (vh as i32 - ph as i32) / 2
+        };
+        UiRect::new((vw as i32 - pw as i32) / 2, y, pw as u32, ph as u32)
     }
 
     /// GUI-unit origin of `index` inside the panel, straight from the jar table
@@ -2218,7 +2279,7 @@ impl ContainerScreenState {
     /// and [`GuiSpace`]: handing framebuffer pixels here is exactly the
     /// quarter-size-panel bug this module now prevents at the type level.
     pub fn render(&self, viewport_w: f32, viewport_h: f32, out: &mut UiDrawList) {
-        self.render_panel(viewport_w, viewport_h, None, out);
+        self.render_panel(viewport_w, viewport_h, None, None, out);
     }
 
     /// [`Self::render`] with the authentic Vanilla panel texture when the
@@ -2233,7 +2294,7 @@ impl ContainerScreenState {
         out: &mut UiDrawList,
     ) {
         let uv = atlas.container_panel_sprite(menu_id_override.unwrap_or(self.schema.menu_id));
-        self.render_panel(viewport_w, viewport_h, uv, out);
+        self.render_panel(viewport_w, viewport_h, uv, Some(atlas), out);
     }
 
     /// Render one physical frame at the vanilla GUI grid.
@@ -2266,12 +2327,28 @@ impl ContainerScreenState {
         viewport_w: f32,
         viewport_h: f32,
         panel_uv: Option<GuiSpriteUv>,
+        atlas: Option<&GuiSpriteAtlas>,
         out: &mut UiDrawList,
     ) {
         let Some((vw, vh)) = viewport_px(viewport_w, viewport_h) else {
             return;
         };
         let panel = self.panel_rect(viewport_w, viewport_h);
+        // `LecternScreen` is a `BookViewScreen`: the page frame replaces the
+        // panel skin, slots, title, bars and tooltip entirely.
+        if self.schema.screen == MenuScreenKind::BookView {
+            self.book.render(
+                panel,
+                vw,
+                vh,
+                self.book_page(),
+                self.pointer,
+                self.ui_language,
+                atlas,
+                out,
+            );
+            return;
+        }
         self.draw_panel_backdrop(panel, panel_uv, vw, vh, out);
         if viewport_w < self.schema.panel_w || viewport_h < self.schema.panel_h {
             return;
@@ -2285,6 +2362,13 @@ impl ContainerScreenState {
         self.draw_menu_buttons(&layout, out);
         self.draw_station_chrome(panel, out);
         self.draw_workstation_controls(panel, out);
+        // `EffectRenderingInventoryScreen.render` runs after the container
+        // screen has painted, so the column lands on top of the panel's right
+        // edge — and only on the inventory, the one Megu screen with that
+        // class.
+        if self.schema.screen == MenuScreenKind::Inventory {
+            self.draw_effect_column(panel, vw, atlas, out);
+        }
         // Polymorph strip beside the station's output slot — only while two
         // or more recipes conflict; a quiet grid emits nothing.
         if self.conflict.is_active() {
@@ -2538,6 +2622,36 @@ impl ContainerScreenState {
     }
 }
 
+/// `MobEffectInstance.compareTo` — the ordering
+/// `EffectRenderingInventoryScreen` stacks its plates in.
+///
+/// Two long-lived instances (both above
+/// [`vm::EFFECT_LONG_DURATION_TICKS`], or both infinite) compare by
+/// infiniteness and then by colour; everything else compares infiniteness,
+/// ambience and remaining duration first. The colour tie-break
+/// (`MobEffect.getColor()`) is not part of the UI row, so the effect registry
+/// id stands in for it — the same key the HUD's `Ordering.natural().reverse()`
+/// port already uses.
+fn compare_effect_instances(a: &LiveStatusEffect, b: &LiveStatusEffect) -> std::cmp::Ordering {
+    let (a_infinite, b_infinite) = (
+        a.duration_ticks == u32::MAX,
+        b.duration_ticks == u32::MAX,
+    );
+    let both_long = (a.duration_ticks > vm::EFFECT_LONG_DURATION_TICKS
+        && b.duration_ticks > vm::EFFECT_LONG_DURATION_TICKS)
+        || (a_infinite && b_infinite);
+    if both_long {
+        return a_infinite
+            .cmp(&b_infinite)
+            .then_with(|| a.effect_id.cmp(&b.effect_id));
+    }
+    a_infinite
+        .cmp(&b_infinite)
+        .then_with(|| a.ambient.cmp(&b.ambient))
+        .then_with(|| a.duration_ticks.cmp(&b.duration_ticks))
+        .then_with(|| a.effect_id.cmp(&b.effect_id))
+}
+
 /// Physical viewport in whole pixels, or `None` when it is degenerate.
 fn viewport_px(w: f32, h: f32) -> Option<(i32, i32)> {
     (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then_some((w as i32, h as i32))
@@ -2757,6 +2871,103 @@ impl ContainerScreenState {
         }
     }
 
+    /// `EffectRenderingInventoryScreen.render`: the active-effect column docked
+    /// at `leftPos + imageWidth + 2`.
+    ///
+    /// Vanilla paints one plate per instance — the 120×32
+    /// `container/inventory/effect_background_large` while the strip is at
+    /// least 120 px wide, the 32×32 `…_small` from 32 px — then the 18×18
+    /// `mob_effect/*` icon at `(+6, +7)` of a wide plate and `(+7, +7)` of a
+    /// narrow one, and in the wide layout only the `getEffectName` /
+    /// `formatDuration` text pair at `+28` and `+6` / `+16`. Fewer than 32 px
+    /// of strip paint nothing: 1.21.1 has no left-dock fallback.
+    fn draw_effect_column(
+        &self,
+        panel: UiRect,
+        viewport_w: i32,
+        atlas: Option<&GuiSpriteAtlas>,
+        out: &mut UiDrawList,
+    ) {
+        if self.active_effects.is_empty() {
+            return;
+        }
+        // `Ordering.natural().sortedCopy(player.getActiveEffects())`.
+        let mut ordered: Vec<&LiveStatusEffect> = self.active_effects.iter().collect();
+        ordered.sort_by(|a, b| compare_effect_instances(a, b));
+        let x = panel.right() + vm::EFFECT_COLUMN_GAP;
+        let strip = viewport_w - x;
+        if strip < vm::EFFECT_COLUMN_MIN_WIDTH {
+            return;
+        }
+        let wide = strip >= vm::EFFECT_COLUMN_WIDE_MIN_WIDTH;
+        let (plate_w, plate_h) = if wide {
+            vm::EFFECT_PLATE_WIDE
+        } else {
+            vm::EFFECT_PLATE_SMALL
+        };
+        let plate_key = if wide {
+            gui_sprite_ids::EFFECT_BACKGROUND_LARGE
+        } else {
+            gui_sprite_ids::EFFECT_BACKGROUND_SMALL
+        };
+        let icon_x = if wide {
+            vm::EFFECT_ICON_WIDE_INSET_X
+        } else {
+            vm::EFFECT_ICON_SMALL_INSET_X
+        };
+        let step = vm::effect_row_step(ordered.len());
+        let mut y = panel.y;
+        for effect in &ordered {
+            let plate = UiRect::new(x, y, plate_w as u32, plate_h as u32);
+            match atlas.and_then(|atlas| atlas.named_sprite(plate_key)) {
+                Some(sprite) => out.texture_uv(plate, sprite),
+                // Without the jar plate the row would be invisible chrome; a
+                // plain frame keeps the icon and the text legible.
+                None => {
+                    out.fill_rect(plate, palette::PANEL);
+                    out.border_rect(plate, palette::PANEL_BORDER, 1);
+                }
+            }
+            let icon = UiRect::new(
+                x + icon_x,
+                y + vm::EFFECT_ICON_INSET_Y,
+                vm::EFFECT_ICON as u32,
+                vm::EFFECT_ICON as u32,
+            );
+            let key = effect.icon_sprite_key();
+            match atlas.and_then(|atlas| atlas.named_sprite(&key)) {
+                Some(sprite) => out.texture_uv(icon, sprite),
+                // Unbound icon: the beneficial/harmful swatch, the same
+                // fallback the HUD plate uses, so the row never shows a hole.
+                None => {
+                    let swatch = if effect.beneficial {
+                        palette::EFFECT_BENEFICIAL
+                    } else {
+                        palette::EFFECT_HARMFUL
+                    };
+                    out.fill_rect(icon, swatch);
+                }
+            }
+            if wide {
+                out.text(
+                    x + vm::EFFECT_LABEL_X,
+                    y + vm::EFFECT_LABEL_NAME_Y,
+                    1,
+                    palette::EFFECT_LABEL_NAME,
+                    effect.display_name.clone(),
+                );
+                out.text(
+                    x + vm::EFFECT_LABEL_X,
+                    y + vm::EFFECT_LABEL_DURATION_Y,
+                    1,
+                    palette::EFFECT_LABEL_DURATION,
+                    format_tick_duration(effect.duration_ticks, self.effect_tick_rate),
+                );
+            }
+            y += step;
+        }
+    }
+
     /// Scrolled villager trade rows, their level chip and XP progress bar.
     fn draw_merchant_offers(&self, panel: UiRect, out: &mut UiDrawList) {
         let (px, py) = (panel.x, panel.y);
@@ -2837,11 +3048,6 @@ impl ContainerScreenState {
             13 => self.draw_enchant_chrome(panel, out),
             15 => draw_station_arrow(out, panel, (77, 26, 34, 24), false),
             16 => draw_station_caption(out, panel, (8, 5), lang, palette::TEXT_DARK, "HOPPER", "ホッパー"),
-            17 => {
-                draw_station_caption(out, panel, (61, 13), lang, palette::TEXT_DARK, "Lectern", "書見台");
-                let page = format!("Page {}", self.property(0).max(0) + 1);
-                out.text(px + 64, py + 61, 1, palette::TEXT_DIM, page);
-            }
             18 => self.draw_loom_chrome(panel, out),
             19 => draw_station_caption(out, panel, (108, 4), lang, palette::TEXT_DARK, "Villager Trades", "村人取引"),
             20 => draw_station_caption(out, panel, (100, 5), lang, palette::TEXT_DARK, "SHULKER BOX", "シュルカー"),

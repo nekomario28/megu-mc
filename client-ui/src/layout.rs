@@ -5196,7 +5196,7 @@ fn hud_status_effects(ctx: &mut Ctx, hud: &HudState, w: i32) {
     for (x, y, effect) in slots {
         let icon_x = x + vm::EFFECT_ICON_INSET;
         let icon_y = y + vm::EFFECT_ICON_INSET;
-        let (size, key) = (vm::EFFECT_ICON, effect_icon_key(effect));
+        let (size, key) = (vm::EFFECT_ICON, effect.icon_sprite_key());
         let alpha = vm::effect_icon_alpha(effect.duration_ticks);
         let drawn = if alpha >= 1.0 {
             ctx.hud_sprite(&key, icon_x, icon_y, size, size)
@@ -5209,16 +5209,6 @@ fn hud_status_effects(ctx: &mut Ctx, hud: &HudState, w: i32) {
             effect_icon_fallback(ctx, icon_x, icon_y, size, effect);
         }
     }
-}
-
-/// `mob_effect/<name>` key for one live effect, normalised to the atlas'
-/// lowercase snake-case spelling.
-fn effect_icon_key(effect: &LiveStatusEffect) -> String {
-    format!(
-        "{}{}",
-        hud_sprite_ids::MOB_EFFECT_PREFIX,
-        effect.name.to_ascii_lowercase().replace(' ', "_")
-    )
 }
 
 /// `hud/effect_background` as three concentric rings: the black outline, the
@@ -5256,9 +5246,9 @@ fn effect_plate_fallback(ctx: &mut Ctx, x: i32, y: i32) {
 /// effect's registry id, so the plate never renders an empty hole.
 fn effect_icon_fallback(ctx: &mut Ctx, x: i32, y: i32, size: i32, effect: &LiveStatusEffect) {
     let color = if effect.beneficial {
-        UiColor::rgb(60, 150, 70)
+        pal::EFFECT_BENEFICIAL
     } else {
-        UiColor::rgb(160, 55, 55)
+        pal::EFFECT_HARMFUL
     };
     ctx.fill(x, y, size, size, color);
     let glyph_inset = (size - 8) / 2;

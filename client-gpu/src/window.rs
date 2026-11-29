@@ -82,8 +82,8 @@ use megu_proto::seamless_portal::{
 };
 use megu_ui::container_screen::{
     ContainerScreenState, ContainerSlotHotkey, DragState, GuiSpace, InventorySortState,
-    MenuScreenSchema, MerchantOfferView, SlotDef, SlotKind, UiItemStack, WorkstationAction,
-    menu_schema_or_generic,
+    MenuScreenKind, MenuScreenSchema, MerchantOfferView, SlotDef, SlotKind, UiItemStack,
+    WorkstationAction, menu_schema_or_generic,
 };
 use megu_ui::draw::tessellate_draw_list;
 use megu_ui::draw::{UiColor, UiCommand, UiDrawList, UiRect, text_width};
@@ -127,7 +127,8 @@ use crate::item_visuals_3d::{
 };
 use crate::live_session::{
     CLOUD_SUBWORLD_ID, CloudDeckMode, CrosshairPick, EntityContactShadowQuad, LiveSession,
-    PlayerMovement, PlayerPose, RenderFramePose, SessionPaths, SessionStatus, jar_version_ids,
+    LiveStatusEffectView, PlayerMovement, PlayerPose, RenderFramePose, SessionPaths,
+    SessionStatus, jar_version_ids,
 };
 use crate::panorama_pass::vanilla_panorama_angles;
 use crate::renderer::{
@@ -158,12 +159,22 @@ fn gui_entry(entry: crate::vanilla_gui_sprites::SpriteAtlasEntry) -> megu_ui::dr
     }
 }
 
-/// Re-key the loaded Vanilla HUD rectangles onto Megu's stable logical
-/// sprite IDs. `VanillaGuiTextureAtlas::to_gui_sprite_atlas` intentionally
-/// keeps only widget chrome in the legacy contract map, so the window —
-/// the boundary that owns host asset loading — installs these additional
-/// bindings without changing the shared atlas loader.
-fn install_logical_hud_sprite_bindings(
+/// Re-key the loaded Vanilla GUI rectangles onto Megu's stable logical ids.
+///
+/// `VanillaGuiTextureAtlas::to_gui_sprite_atlas` intentionally keeps only
+/// widget chrome in the legacy contract map, so the window — the boundary
+/// that owns host asset loading — installs these additional bindings without
+/// changing the shared atlas loader.
+///
+/// Every packed GUI texture binds its Vanilla id: the path relative to
+/// `textures/gui/` without `.png`, and — for the `sprites/` tree — without
+/// that prefix either, because a GUI sprite id *is* the path under
+/// `textures/gui/sprites/` (`blitSprite`'s argument). One rule covers
+/// `hud/*`, `container/*`, `widget/*` and the `book.png` sheet, so a new
+/// painter never needs a new host table entry. `mob_effect/*` icons arrive
+/// from the atlas extractor already keyed, without a `.png` suffix, so that
+/// strip is optional.
+fn install_logical_gui_sprite_bindings(
     atlas: &mut megu_ui::draw::GuiSpriteAtlas,
     textures: &crate::vanilla_gui_sprites::VanillaGuiTextureAtlas,
 ) {
@@ -189,16 +200,11 @@ fn install_logical_hud_sprite_bindings(
         }
     }
     for (name, entry) in &textures.named_entries {
-        let key = if let Some(rest) = name
-            .strip_prefix("sprites/hud/")
-            .and_then(|rest| rest.strip_suffix(".png"))
-        {
-            format!("hud/{rest}")
-        } else if name.starts_with(hud::MOB_EFFECT_PREFIX) {
-            name.clone()
-        } else {
+        let relative = name.strip_suffix(".png").unwrap_or(name);
+        let key = relative.strip_prefix("sprites/").unwrap_or(relative);
+        if key.is_empty() {
             continue;
-        };
+        }
         atlas.insert_named_sprite(key, gui_entry(*entry));
     }
 }
@@ -364,6 +370,65 @@ pub fn book_hotbar_slot(menu_slot: i16) -> Option<i32> {
         .then(|| i32::from(menu_slot - 36))
 }
 
+/// Vanilla `MobEffectInstance.getEffectName`: the localized `MobEffect`
+/// display name plus the `enchantment.level.<n>` suffix (`getAmplifier() + 1`)
+/// for amplifiers `1..=9`.
+fn effect_instance_name(
+    assets: Option<&crate::vanilla_assets_bridge::VanillaRuntimeAssets>,
+    name: &str,
+    amplifier: u8,
+) -> String {
+    let Some(language) = assets.map(|assets| &assets.i18n.language) else {
+        return name.to_owned();
+    };
+    let base = language.effect_display_name(&format!("minecraft:{name}"));
+    if (1..=9).contains(&amplifier) {
+        let key = format!("enchantment.level.{}", u16::from(amplifier) + 1);
+        if let Some(level) = language.translate(&key) {
+            return format!("{base} {level}");
+        }
+    }
+    base
+}
+
+/// `LecternScreen.updateBook` → `BookViewScreen.BookAccess.fromItem`: the
+/// page list of the stack in the lectern's synced slot. A non-book stack (or
+/// an undecodable component) yields no pages, which leaves the empty page
+/// frame vanilla shows for an empty lectern.
+fn lectern_book_pages(stack: Option<&ItemStackComponents>) -> Vec<String> {
+    let Some(stack) = stack.filter(|stack| stack.count > 0) else {
+        return Vec::new();
+    };
+    let item = protocol_767_table().registry_name("minecraft:item", stack.item_id.max(0) as u32);
+    match item {
+        Some("minecraft:written_book") => {
+            match decode_stack_component(stack, "minecraft:written_book_content") {
+                Some(megu_proto::item_components::VerifiedComponent::WrittenBookContent(book)) => {
+                    book.pages
+                        .iter()
+                        .map(|page| {
+                            WireReader::new(&page.text)
+                                .read_nbt()
+                                .map(|nbt| nbt.extract_text())
+                                .unwrap_or_default()
+                        })
+                        .collect()
+                }
+                _ => Vec::new(),
+            }
+        }
+        Some("minecraft:writable_book") => {
+            match decode_stack_component(stack, "minecraft:writable_book_content") {
+                Some(megu_proto::item_components::VerifiedComponent::WritableBookContent(pages)) => {
+                    pages.into_iter().map(|page| page.text).collect()
+                }
+                _ => Vec::new(),
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// Whether closing the sign editor ships `sign_update`.
 ///
 /// Vanilla 1.21.1 `AbstractSignEditScreen.removed()` sends
@@ -502,6 +567,9 @@ static PLAYER_INVENTORY_SLOTS: [SlotDef; 10] = [
 pub static PLAYER_INVENTORY_SCHEMA: MenuScreenSchema = MenuScreenSchema {
     menu_id: PLAYER_INVENTORY_MENU_ID,
     name: "minecraft:inventory",
+    // `InventoryScreen` is the one container screen that also paints
+    // `EffectRenderingInventoryScreen`'s effect column.
+    screen: MenuScreenKind::Inventory,
     panel_w: 176.0,
     panel_h: 166.0,
     container_slots: &PLAYER_INVENTORY_SLOTS,
@@ -3439,7 +3507,7 @@ impl GpuApp {
         );
         self.mod_overlay_layout = None;
         self.gui_sprite_atlas = runtime.gui_atlas.clone();
-        install_logical_hud_sprite_bindings(&mut self.gui_sprite_atlas, &runtime.gui_textures);
+        install_logical_gui_sprite_bindings(&mut self.gui_sprite_atlas, &runtime.gui_textures);
         self.gui_sprites_loaded = true;
         self.rebuild_entity_appearance();
         self.sync_official_builtin_pack_menu_entries();
@@ -8777,6 +8845,12 @@ impl GpuApp {
                                 localized
                             }
                         }));
+                        // `LecternScreen.updateBook`: the pages come from the
+                        // synced slot, the visible page index from
+                        // `DATA_PAGE` (`property 0`), which renders directly.
+                        if screen.schema().screen == MenuScreenKind::BookView {
+                            screen.set_book_pages(lectern_book_pages(open.slots.get(&0)));
+                        }
                     }
                 }
             }
@@ -10284,7 +10358,11 @@ impl GpuApp {
         metadata
     }
 
-    fn sync_live_hud_effects(ui: &mut UiState, live: &LiveSession) {
+    fn sync_live_hud_effects(
+        ui: &mut UiState,
+        live: &LiveSession,
+        assets: Option<&crate::vanilla_assets_bridge::VanillaRuntimeAssets>,
+    ) {
         let effects = live.live_status_effect_snapshot();
         ui.hud.max_health = ui.hud.max_health.max(ui.hud.health).max(20.0);
         ui.hud.heart_style = if effects.iter().any(|e| e.effect_id == 20) {
@@ -10296,13 +10374,24 @@ impl GpuApp {
         } else {
             megu_ui::state::HeartStyle::Normal
         };
+        // One snapshot, two projections: `status_effects` is the
+        // `shouldShowIcon`-filtered HUD row, `active_effects` is
+        // `Player.getActiveEffects()` for the inventory screen's column.
+        let named = |effect: &LiveStatusEffectView| {
+            let mut row = effect.as_hud_state();
+            row.display_name =
+                effect_instance_name(assets, &effect.name, row.amplifier);
+            row
+        };
         ui.hud.status_effects.clear();
         ui.hud.status_effects.extend(
             effects
                 .iter()
                 .filter(|effect| effect.visible_in_hud())
-                .map(|effect| effect.as_hud_state()),
+                .map(&named),
         );
+        ui.hud.active_effects.clear();
+        ui.hud.active_effects.extend(effects.iter().map(&named));
     }
 
     fn sync_looking_at_hud(ui: &mut UiState, live: &LiveSession) {
@@ -10897,7 +10986,11 @@ impl GpuApp {
             &mut self.title_tick_accum,
             dt,
         );
-        Self::sync_live_hud_effects(&mut self.ui, live);
+        Self::sync_live_hud_effects(
+            &mut self.ui,
+            live,
+            self.vanilla_runtime_assets.as_ref(),
+        );
         Self::sync_looking_at_hud(&mut self.ui, live);
         self.live_hud_metadata
     }
@@ -11357,6 +11450,13 @@ impl GpuApp {
             let (lx, ly) = space.to_logical_point(mx, my);
             screen.set_pointer(lx, ly);
             screen.set_item_cooldowns(&self.ui.hud.item_cooldowns);
+            // `EffectRenderingInventoryScreen.getScreenEffects` reads the
+            // player's live instances; the inventory column paints them,
+            // unfiltered, in the world's tick-rate units.
+            screen.set_active_effects(
+                &self.ui.hud.active_effects,
+                self.ui.hud.server_tick_rate,
+            );
             screen.render_device(
                 space,
                 self.own_inventory_open.then_some(u32::MAX),
@@ -20151,19 +20251,33 @@ mod hud_sprite_binding_tests {
             "sprites/container/furnace/burn_progress.png".to_string(),
             placement(16, 16),
         ));
+        textures.named_entries.push((
+            "sprites/container/inventory/effect_background_large.png".to_string(),
+            placement(120, 32),
+        ));
+        textures.named_entries.push((
+            "sprites/widget/page_forward_highlighted.png".to_string(),
+            placement(23, 13),
+        ));
+        textures
+            .named_entries
+            .push(("book.png".to_string(), placement(192, 192)));
 
         let mut atlas = megu_ui::draw::GuiSpriteAtlas::default();
-        install_logical_hud_sprite_bindings(&mut atlas, &textures);
+        install_logical_gui_sprite_bindings(&mut atlas, &textures);
 
         for key in [
             hud_sprite_ids::HOTBAR,
             hud_sprite_ids::FOOD_HALF,
             "hud/heart/poisoned_full",
             "mob_effect/speed",
+            megu_ui::draw::gui_sprite_ids::EFFECT_BACKGROUND_LARGE,
+            megu_ui::draw::gui_sprite_ids::PAGE_FORWARD_HIGHLIGHTED,
+            megu_ui::draw::gui_texture_ids::BOOK,
         ] {
             let bound = atlas
                 .named_sprite(key)
-                .unwrap_or_else(|| panic!("missing logical HUD binding {key}"));
+                .unwrap_or_else(|| panic!("missing logical GUI binding {key}"));
             assert_eq!(bound.uv_min, [0.25, 0.5], "{key}");
             assert_eq!(bound.uv_max, [0.75, 1.0], "{key}");
         }
@@ -20171,7 +20285,13 @@ mod hud_sprite_binding_tests {
             atlas
                 .named_sprite("hud/container/furnace/burn_progress")
                 .is_none(),
-            "non-HUD atlas rectangles must not become stable HUD bindings"
+            "a container sprite keeps its vanilla id, not a `hud/` rewrite"
+        );
+        assert!(
+            atlas
+                .named_sprite("container/furnace/burn_progress")
+                .is_some(),
+            "GUI sprite ids are the path under textures/gui/sprites/"
         );
     }
 }

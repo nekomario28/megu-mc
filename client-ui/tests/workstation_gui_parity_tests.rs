@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
 use megu_client_ui::container_screen::{
-    menu_schema, ContainerScreenState, GuiSpace, MerchantOfferView, WorkstationAction,
-    ALL_VANILLA_MENUS,
+    menu_schema, ContainerScreenState, GuiSpace, MenuScreenKind, MerchantOfferView,
+    WorkstationAction, ALL_VANILLA_MENUS,
 };
 use megu_client_ui::draw::{GuiSpriteAtlas, UiCommand, UiDrawList, UiRect, text_height, text_width};
 use megu_client_ui::hud_widgets::{HudAuxiliaryState, HudSnapshot, HudWidgetsRenderer};
@@ -122,13 +122,48 @@ fn all_vanilla_workstation_menus_layout_and_click_deterministically() {
                 "{} emitted no visual primitives",
                 schema.name
             );
-            let generic_commands =
-                4 + layout.slots.len() * 2 + layout.bars.len() + layout.buttons.len() * 3;
-            assert!(
-                draw.len() > generic_commands,
-                "{} emitted no workstation-specific visual primitive",
-                schema.name
-            );
+            if schema.screen == MenuScreenKind::BookView {
+                // `LecternScreen` is a `BookViewScreen`: the 192×192 page
+                // frame replaces the panel skin, the slots and the title, so
+                // the container-chrome count below does not apply.
+                assert_eq!(
+                    (layout.panel.w, layout.panel.h),
+                    (192, 192),
+                    "{} is not the vanilla book page frame",
+                    schema.name
+                );
+                assert!(
+                    layout.slots.is_empty(),
+                    "{} painted container slots over a book view",
+                    schema.name
+                );
+                let painted = |rect: UiRect| {
+                    draw.commands
+                        .iter()
+                        .any(|command| command_rect(command) == Some(rect))
+                };
+                assert!(
+                    painted(layout.panel),
+                    "{} emitted no page frame",
+                    schema.name
+                );
+                for button in &layout.buttons {
+                    assert!(
+                        painted(button.rect),
+                        "{} emitted no page button {}",
+                        schema.name,
+                        button.id
+                    );
+                }
+            } else {
+                let generic_commands =
+                    4 + layout.slots.len() * 2 + layout.bars.len() + layout.buttons.len() * 3;
+                assert!(
+                    draw.len() > generic_commands,
+                    "{} emitted no workstation-specific visual primitive",
+                    schema.name
+                );
+            }
             for command in &draw.commands {
                 if let Some(rect) = command_rect(command) {
                     assert!(
@@ -142,17 +177,27 @@ fn all_vanilla_workstation_menus_layout_and_click_deterministically() {
                 }
             }
 
-            let action = state
-                .click(0, 0)
-                .expect("slot-zero click should be deterministic");
-            if let Some(expected) = &baseline_action {
-                assert_eq!(
-                    &action, expected,
-                    "{} click changed by resolution",
+            // `BookViewScreen` paints no container slot — menu 17's only slot
+            // is the sync-only book slot — so the client dispatches nothing.
+            if schema.screen == MenuScreenKind::BookView {
+                assert!(
+                    state.click(0, 0).is_none(),
+                    "{} dispatched a click for a book slot",
                     schema.name
                 );
             } else {
-                baseline_action = Some(action);
+                let action = state
+                    .click(0, 0)
+                    .expect("slot-zero click should be deterministic");
+                if let Some(expected) = &baseline_action {
+                    assert_eq!(
+                        &action, expected,
+                        "{} click changed by resolution",
+                        schema.name
+                    );
+                } else {
+                    baseline_action = Some(action);
+                }
             }
 
             let button_id = schema
@@ -501,21 +546,26 @@ fn smithing_preview_and_invalid_arrow_are_visible() {
 }
 
 #[test]
-fn lectern_buttons_emit_clicks_and_display_page_number() {
+fn lectern_page_turns_emit_lectern_menu_clicks() {
+    // `LecternScreen` is a `BookViewScreen`; its only controls are the two
+    // `PageButton`s, whose ids are `LecternMenu`'s pageBack = 1 and
+    // pageForward = 2. There is no container panel and no "Page N" caption.
     let mut state = ContainerScreenState::new(menu_schema(17).unwrap(), 1, 1, "Lectern");
-    state.set_property(0, 4);
-    for id in [1, 2, 3] {
+    state.set_book_pages(vec!["one".to_owned(), "two".to_owned(), "three".to_owned()]);
+    state.set_property(0, 1);
+    for id in [1, 2] {
         assert_eq!(
             click_button(&mut state, id, 1280.0, 720.0),
             Some(WorkstationAction::ClickButton(id))
         );
     }
+    assert_eq!(click_button(&mut state, 3, 1280.0, 720.0), None);
     let mut draw = UiDrawList::new();
     state.render(1280.0, 720.0, &mut draw);
     assert!(draw
         .commands
         .iter()
-        .any(|c| matches!(c, UiCommand::Text { text, .. } if text == "Page 5")));
+        .any(|c| matches!(c, UiCommand::Text { text, .. } if text == "Page 2 of 3")));
 }
 
 #[test]

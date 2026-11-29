@@ -56,6 +56,8 @@ fn effect(effect_id: i32, name: &str, beneficial: bool, duration_ticks: u32) -> 
     LiveStatusEffect {
         effect_id,
         name: name.to_string(),
+        display_name: name.to_owned(),
+        ambient: false,
         amplifier: 0,
         duration_ticks,
         beneficial,

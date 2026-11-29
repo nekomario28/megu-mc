@@ -234,6 +234,21 @@ pub mod palette {
     pub const EFFECT_PLATE_EDGE: UiColor = UiColor::rgb(85, 85, 85);
     /// Status-effect plate face — the `#212121` body the icon sits on.
     pub const EFFECT_PLATE_FACE: UiColor = UiColor::rgb(33, 33, 33);
+    /// Unbound beneficial-effect swatch — the status-effect HUD plate and the
+    /// inventory effect column share it.
+    pub const EFFECT_BENEFICIAL: UiColor = UiColor::rgb(60, 150, 70);
+    /// Unbound harmful-effect swatch.
+    pub const EFFECT_HARMFUL: UiColor = UiColor::rgb(160, 55, 55);
+    /// Inventory effect-column name row — vanilla
+    /// `EffectRenderingInventoryScreen` draws it with colour `16777215`
+    /// (`0xFFFFFF`).
+    pub const EFFECT_LABEL_NAME: UiColor = UiColor::rgb(255, 255, 255);
+    /// Inventory effect-column duration row — vanilla draws it with colour
+    /// `8355711` (`0x7F7F7F`).
+    pub const EFFECT_LABEL_DURATION: UiColor = UiColor::rgb(127, 127, 127);
+    /// `BookViewScreen` page ink — the page text and the page indicator both
+    /// use colour `0` (black) with no shadow.
+    pub const BOOK_INK: UiColor = UiColor::rgb(0, 0, 0);
     /// Menu-blur scrim behind overlays — same token as
     /// [`BACKGROUND_TOP`].
     pub const OVERLAY_DIM: UiColor = UiColor::from_rgba8(V.scrim);
@@ -1887,6 +1902,11 @@ impl GuiSpriteEntry {
 ///
 /// The path is relative to `assets/minecraft/textures/gui/`. Background
 /// entries in the GPU atlas are cropped to `panel_size` before packing.
+///
+/// [`Book`](Self::Book) is the exception to "container panel": no menu paints
+/// it as a container background (see [`Self::for_menu_id`]); it is the
+/// `textures/gui/book.png` sheet cropped to its 192×192 page frame, which the
+/// lectern's `BookViewScreen` blits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum VanillaContainerTextureId {
     Inventory,
@@ -1956,6 +1976,10 @@ impl VanillaContainerTextureId {
 
     /// Vanilla menu registry ID to background mapping; `u32::MAX` is
     /// the client's window-0 player inventory screen.
+    ///
+    /// Menu 17 is `None` on purpose: `LecternScreen` is a
+    /// `BookViewScreen`, so it paints the 192×192 `book.png` page frame and
+    /// *no* container panel — the jar has no `container/lectern.png`.
     pub const fn for_menu_id(menu_id: u32) -> Option<Self> {
         match menu_id {
             0..=5 => Some(Self::Generic54),
@@ -1970,7 +1994,6 @@ impl VanillaContainerTextureId {
             14 => Some(Self::Furnace),
             15 => Some(Self::Grindstone),
             16 => Some(Self::Hopper),
-            17 => Some(Self::Book),
             18 => Some(Self::Loom),
             19 => Some(Self::Villager),
             20 => Some(Self::ShulkerBox),
@@ -2007,6 +2030,35 @@ pub mod hud_sprite_ids {
     /// 24×24 plate behind a status-effect icon (`Gui.renderEffects`).
     pub const EFFECT_BACKGROUND: &str = "hud/effect_background";
     pub const MOB_EFFECT_PREFIX: &str = "mob_effect/";
+}
+
+/// Vanilla GUI sprite ids outside the `hud/` tree — the key is the sprite's
+/// path under `textures/gui/sprites/` without the `.png` suffix, which is the
+/// id `GuiGraphics.blitSprite` takes. Hosts bind whichever rectangles the
+/// loaded jar provides; painters fall back to vector chrome when a key is
+/// absent instead of emitting an invisible quad.
+pub mod gui_sprite_ids {
+    /// 120×32 wide effect plate (`EffectRenderingInventoryScreen`).
+    pub const EFFECT_BACKGROUND_LARGE: &str = "container/inventory/effect_background_large";
+    /// 32×32 narrow effect plate.
+    pub const EFFECT_BACKGROUND_SMALL: &str = "container/inventory/effect_background_small";
+    /// `PageButton` forward arrow.
+    pub const PAGE_FORWARD: &str = "widget/page_forward";
+    /// `PageButton` forward arrow, hovered/focused.
+    pub const PAGE_FORWARD_HIGHLIGHTED: &str = "widget/page_forward_highlighted";
+    /// `PageButton` backward arrow.
+    pub const PAGE_BACKWARD: &str = "widget/page_backward";
+    /// `PageButton` backward arrow, hovered/focused.
+    pub const PAGE_BACKWARD_HIGHLIGHTED: &str = "widget/page_backward_highlighted";
+}
+
+/// Stable logical ids for full `textures/gui/*.png` sheets — the ones vanilla
+/// blits with `GuiGraphics.blit` rather than `blitSprite`. The key is the
+/// texture's path relative to `textures/gui/` without the `.png` suffix.
+pub mod gui_texture_ids {
+    /// `textures/gui/book.png` cropped to `BookViewScreen`'s 192×192 page
+    /// frame.
+    pub const BOOK: &str = "book";
 }
 
 /// Packed RGBA8 GUI-sprite atlas plus the `SpriteId → entry` lookup the

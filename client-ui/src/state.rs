@@ -1949,7 +1949,13 @@ pub struct HudNametag {
 pub struct HudState {
     /// Hides every native HUD element (vanilla F1 state).
     pub hud_hidden: bool,
+    /// The `shouldShowIcon`-filtered rows `Gui.renderEffects` paints.
     pub status_effects: Vec<LiveStatusEffect>,
+    /// Every active effect instance, unfiltered — vanilla
+    /// `Player.getActiveEffects()`. The inventory screen's effect column
+    /// (`EffectRenderingInventoryScreen`) paints all of them, including the
+    /// ones the HUD suppresses.
+    pub active_effects: Vec<LiveStatusEffect>,
     pub attack_cooldown: f32,
     pub mount_health: Option<(f32, f32)>,
     pub mount_jump_charge: Option<f32>,
@@ -2062,14 +2068,40 @@ pub struct HudState {
     pub server_enforces_secure_chat: Option<bool>,
 }
 
+/// One active `MobEffectInstance` the client mirrors.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveStatusEffect {
     pub effect_id: i32,
+    /// Registry path of the effect (`textures/mob_effect/<name>.png`), the
+    /// stable key the icon sprite is derived from.
     pub name: String,
+    /// Vanilla `MobEffectInstance.getEffectName`: the localized
+    /// `effect.<namespace>.<path>` display name plus the
+    /// `enchantment.level.<n>` suffix for amplifiers `1..=9`. The host owns
+    /// the language table, so it fills this; only the inventory effect column
+    /// paints it.
+    pub display_name: String,
     pub amplifier: u8,
+    /// Remaining ticks; [`u32::MAX`] is the protocol's infinite sentinel.
     pub duration_ticks: u32,
+    /// `MobEffectInstance.isAmbient()` — a beacon/conduit effect. One of the
+    /// `MobEffectInstance.compareTo` sort keys the inventory column uses.
+    pub ambient: bool,
     pub beneficial: bool,
 }
+
+impl LiveStatusEffect {
+    /// `mob_effect/<name>` atlas key for this effect's icon, normalised to
+    /// the sprite tree's lowercase snake-case spelling.
+    pub fn icon_sprite_key(&self) -> String {
+        format!(
+            "{}{}",
+            crate::draw::hud_sprite_ids::MOB_EFFECT_PREFIX,
+            self.name.to_ascii_lowercase().replace(' ', "_")
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct HudScreenOverlay {
     pub hurt_alpha: f32,
@@ -2305,6 +2337,7 @@ impl Default for HudState {
         Self {
             hud_hidden: false,
             status_effects: Vec::new(),
+            active_effects: Vec::new(),
             attack_cooldown: 1.0,
             mount_health: None,
             mount_jump_charge: None,
@@ -2374,6 +2407,7 @@ impl HudState {
         Self {
             hud_hidden: false,
             status_effects: Vec::new(),
+            active_effects: Vec::new(),
             attack_cooldown: 0.75,
             mount_health: None,
             mount_jump_charge: None,

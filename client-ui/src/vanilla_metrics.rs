@@ -248,6 +248,57 @@ pub const EFFECT_HARMFUL_Y: i32 = 27;
 /// Remaining ticks below which vanilla starts fading the icon out; at or
 /// above it the icon is fully opaque.
 pub const EFFECT_FADE_TICKS: u32 = 200;
+/// `MobEffectInstance.compareTo`'s long-duration threshold: two instances
+/// above it sort by colour instead of by remaining time.
+pub const EFFECT_LONG_DURATION_TICKS: u32 = 32147;
+
+// ---------------------------------------------------------------------------
+// Inventory effect column (`EffectRenderingInventoryScreen`)
+// ---------------------------------------------------------------------------
+
+/// Gap between the container panel's right edge and the column's left edge:
+/// `EffectRenderingInventoryScreen` docks at `leftPos + imageWidth + 2`.
+pub const EFFECT_COLUMN_GAP: i32 = 2;
+/// Narrowest strip that hosts the column at all: `renderEffects` returns
+/// early while `width - effectX < 32`.
+pub const EFFECT_COLUMN_MIN_WIDTH: i32 = 32;
+/// Strip width at which the wide `…/effect_background_large` plate replaces
+/// the 32×32 `…/effect_background_small` one.
+pub const EFFECT_COLUMN_WIDE_MIN_WIDTH: i32 = 120;
+/// `container/inventory/effect_background_large` destination size.
+pub const EFFECT_PLATE_WIDE: (i32, i32) = (120, 32);
+/// `container/inventory/effect_background_small` destination size.
+pub const EFFECT_PLATE_SMALL: (i32, i32) = (32, 32);
+/// Vertical step between two plates for five or fewer effects.
+pub const EFFECT_ROW_STEP: i32 = 33;
+/// Vertical budget the step divides once more than
+/// [`EFFECT_ROW_COMPRESS_ABOVE`] instances stack up.
+pub const EFFECT_ROW_BUDGET: i32 = 132;
+/// Instance count above which the row pitch compresses.
+pub const EFFECT_ROW_COMPRESS_ABOVE: usize = 5;
+/// Icon inset of a wide plate — `blit(x + 6, y + 7, 18, 18)`.
+pub const EFFECT_ICON_WIDE_INSET_X: i32 = 6;
+/// Icon inset of a narrow plate — `blit(x + 7, y + 7, 18, 18)`.
+pub const EFFECT_ICON_SMALL_INSET_X: i32 = 7;
+/// Icon inset from the plate's top edge in both layouts.
+pub const EFFECT_ICON_INSET_Y: i32 = 7;
+/// Label column inset from the plate's left edge (`10 + 18`).
+pub const EFFECT_LABEL_X: i32 = 28;
+/// Name row inset from the plate's top edge.
+pub const EFFECT_LABEL_NAME_Y: i32 = 6;
+/// Duration row inset from the plate's top edge (`name + 10`).
+pub const EFFECT_LABEL_DURATION_Y: i32 = 16;
+
+/// Vertical step between the plates of `count` stacked instances: 33 px
+/// while at most [`EFFECT_ROW_COMPRESS_ABOVE`] effects are active, then
+/// `132 / (count - 1)` so the whole column stays inside the panel's height.
+pub fn effect_row_step(count: usize) -> i32 {
+    if count > EFFECT_ROW_COMPRESS_ABOVE {
+        EFFECT_ROW_BUDGET / (count as i32 - 1)
+    } else {
+        EFFECT_ROW_STEP
+    }
+}
 
 /// Left edge of plate `index` within one column. Both columns are
 /// right-anchored and grow leftwards from the viewport's right edge.
@@ -346,6 +397,42 @@ pub const CREATIVE_SLOT: i32 = 18;
 pub const CREATIVE_GRID_COLS: usize = 9;
 /// Visible rows of the creative item grid.
 pub const CREATIVE_GRID_ROWS: usize = 5;
+
+// ---------------------------------------------------------------------------
+// Book view (`BookViewScreen`, the lectern's screen)
+// ---------------------------------------------------------------------------
+
+/// Edge of the `textures/gui/book.png` page frame the screen blits
+/// (`BookViewScreen.WIDTH`/`HEIGHT` = 192).
+pub const BOOK_PAGE: i32 = 192;
+/// `bookY` — the page frame's top edge, two pixels below the viewport top.
+pub const BOOK_PAGE_Y: i32 = 2;
+/// `font.split(page, 114)` — the page's text wrap width.
+pub const BOOK_TEXT_WIDTH: i32 = 114;
+/// `BookViewScreen.TEXT_HEIGHT` — the page's vertical text budget, which
+/// holds `128 / lineHeight` lines.
+pub const BOOK_TEXT_HEIGHT: i32 = 128;
+/// First page line's x offset inside the frame (`bookX + 36`).
+pub const BOOK_TEXT_X: i32 = 36;
+/// First page line's y offset inside the frame.
+///
+/// Vanilla draws the line at the absolute `32`, and the frame starts at
+/// [`BOOK_PAGE_Y`] = 2, so the in-frame offset is `32 - 2`.
+pub const BOOK_TEXT_Y: i32 = 30;
+/// Page indicator's y offset inside the frame: vanilla's absolute `18`
+/// minus [`BOOK_PAGE_Y`].
+pub const BOOK_INDICATOR_Y: i32 = 16;
+/// Page indicator's right inset: `bookX - width + 192 - 44`.
+pub const BOOK_INDICATOR_RIGHT_INSET: i32 = 44;
+/// `PageButton` size — the `widget/page_{forward,backward}` sprite.
+pub const PAGE_BUTTON: (i32, i32) = (23, 13);
+/// Page-button y offset inside the frame: vanilla's absolute `159` minus
+/// [`BOOK_PAGE_Y`].
+pub const PAGE_BUTTON_Y: i32 = 157;
+/// Backward arrow's x offset inside the frame (`i + 43`).
+pub const PAGE_BACKWARD_X: i32 = 43;
+/// Forward arrow's x offset inside the frame (`i + 116`).
+pub const PAGE_FORWARD_X: i32 = 116;
 
 // ---------------------------------------------------------------------------
 // Font (`Font`)
