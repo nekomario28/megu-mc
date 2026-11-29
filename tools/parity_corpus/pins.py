@@ -130,12 +130,10 @@ APPLY_BONUS_FORMULAS = frozenset({"ore_drops", "binomial_with_bonus_count",
 #: not answer. Recorded, not waived: the corpus fails when the set changes in
 #: either direction, so the debt is visible and cannot silently grow.
 #:
-#: `dynamic` yields a computed item (`minecraft:sherds` for a cracked decorated
-#: pot). `expand_entry`'s `_ => true` arm drops nothing for it, so the pot loses
-#: its sherds instead of handing them over. Owned by `src/chest_loot.rs`.
-UNSUPPORTED_LOOT_ENTRY_TYPES = {
-    "dynamic": "a cracked decorated pot's sherds (blocks/decorated_pot.json)",
-}
+#: Empty since `expand_entry` gained the `minecraft:dynamic` arm
+#: (`minecraft:sherds` for a cracked decorated pot, `minecraft:contents` for
+#: container spills). Owned by `src/chest_loot.rs`.
+UNSUPPORTED_LOOT_ENTRY_TYPES = frozenset()
 
 #: The scoreboard document keys Megu writes are a subset of vanilla's; these two
 #: are the fields Megu documents as omitted on write (an absent key reads back as

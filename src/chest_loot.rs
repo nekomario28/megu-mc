@@ -3,7 +3,7 @@
 //! a 48-bit `Lcg` seed without depending on runtime inventory or network types.
 use crate::generation_math::Lcg;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
 // Minimal JSON value + parser for the generic loot evaluator. The
@@ -651,6 +651,18 @@ pub(crate) struct LootContext {
     /// block entity carries. Populated by the container/fill layer; an empty
     /// map copies nothing.
     pub source_components: BTreeMap<String, String>,
+    /// `minecraft:dynamic` entry payload — what vanilla's `DynamicLoot` reads
+    /// off the `BLOCK_ENTITY`/`CONTAINER` loot parameters:
+    ///
+    /// `dynamic_sherds` is the decorated pot's four decoration slots as item
+    /// ids (sherds or `minecraft:brick` for empty slots). An empty list is the
+    /// un-decorated pot, which vanilla still answers with four bricks.
+    ///
+    /// `dynamic_contents` is a container's stored stacks (a shulker box's
+    /// `Items`), carried as full `LootItem`s so counts and rolled components
+    /// survive the hand-off.
+    pub dynamic_sherds: Vec<String>,
+    pub dynamic_contents: Vec<LootItem>,
 }
 
 impl LootContext {
@@ -1887,6 +1899,37 @@ fn expand_entry(
             true
         }
         "empty" => true,
+        "dynamic" => {
+            // `DynamicLoot`: the `name` selects which block-entity payload the
+            // entry materializes. `minecraft:sherds` is the decorated pot's
+            // four decoration slots — vanilla's `DecoratedPotBlock` always has
+            // four, with unoccupied slots reading as `minecraft:brick`, so an
+            // empty context payload is the un-decorated pot and still drops
+            // four bricks. `minecraft:contents` spills a container's stored
+            // stacks (the shulker-box `Items` list). Unknown names yield
+            // nothing, matching a dynamic loot type the registry does not
+            // carry.
+            let name = jstr(entry, "name").unwrap_or_default();
+            let mut produced: Vec<LootItem> = match name.trim_start_matches("minecraft:") {
+                "sherds" => {
+                    if ctx.dynamic_sherds.is_empty() {
+                        (0..4).map(|_| LootItem::new("minecraft:brick")).collect()
+                    } else {
+                        ctx.dynamic_sherds
+                            .iter()
+                            .map(|sherd| LootItem::new(sherd))
+                            .collect()
+                    }
+                }
+                "contents" => ctx.dynamic_contents.clone(),
+                _ => Vec::new(),
+            };
+            for item in produced.iter_mut() {
+                apply_functions(item, entry.get("functions"), ctx, rng, res);
+            }
+            out.extend(produced.into_iter().filter(|item| item.count > 0));
+            true
+        }
         "tag" => {
             let name = jstr(entry, "name").unwrap_or_default();
             let items = (res.tags)(&name);
@@ -2794,6 +2837,127 @@ pub(crate) fn vanilla_loot_roll_with_context(
     loot_items_to_entries(items, &mut rng)
 }
 
+// ---------------------------------------------------------------------------
+// Trial vault / trial spawner reward state (1.21.1).
+// ---------------------------------------------------------------------------
+
+/// The block loot table a `minecraft:vault` block entity rolls on unlock:
+/// `minecraft:chests/trial_chambers/reward` normally and `reward_ominous`
+/// while the vault's `ominous` state is set (`VaultBlockEntity` config).
+#[cfg_attr(not(test), allow(dead_code))] // no consumer yet: the vault unlock path lands later.
+pub(crate) fn trial_vault_reward_table(ominous: bool) -> &'static str {
+    if ominous {
+        "minecraft:chests/trial_chambers/reward_ominous"
+    } else {
+        "minecraft:chests/trial_chambers/reward"
+    }
+}
+
+/// The two `loot_tables_to_eject` tables a 1.21.1 trial spawner falls back to
+/// when its config names none — `key` first, then `consumables`, each rolled
+/// once per detected player. Ominous trials eject from the `ominous/`
+/// namespace copies (`TrialSpawner` default config).
+#[cfg_attr(not(test), allow(dead_code))] // no consumer yet: the spawner eject path lands later.
+pub(crate) fn trial_spawner_eject_tables(ominous: bool) -> [&'static str; 2] {
+    if ominous {
+        [
+            "minecraft:spawners/ominous/trial_chamber/key",
+            "minecraft:spawners/ominous/trial_chamber/consumables",
+        ]
+    } else {
+        [
+            "minecraft:spawners/trial_chamber/key",
+            "minecraft:spawners/trial_chamber/consumables",
+        ]
+    }
+}
+
+/// Runtime state of one `minecraft:vault` block entity, mirroring 1.21.1
+/// `VaultBlockEntity`: `ominous` selects the required key
+/// (`minecraft:ominous_trial_key` vs `minecraft:trial_key`) and the reward
+/// table (`reward_ominous` vs `reward`), and every player UUID may take the
+/// reward exactly once — later unlocks with the same UUID fail closed.
+///
+/// Key ids are accepted with or without the `minecraft:` prefix; other
+/// namespaces never match.
+#[cfg_attr(not(test), allow(dead_code))] // no consumer yet: the vault unlock path lands later.
+#[derive(Debug)]
+pub(crate) struct TrialVaultState {
+    rewarded_players: HashSet<[u8; 16]>,
+    ominous: bool,
+}
+
+#[cfg_attr(not(test), allow(dead_code))] // no consumer yet: the vault unlock path lands later.
+impl TrialVaultState {
+    pub(crate) fn new(ominous: bool) -> Self {
+        Self {
+            rewarded_players: HashSet::new(),
+            ominous,
+        }
+    }
+
+    pub(crate) fn is_ominous(&self) -> bool {
+        self.ominous
+    }
+
+    /// The item id (bare, `minecraft:`-less) this vault's unlock consumes.
+    fn required_key(&self) -> &'static str {
+        if self.ominous {
+            "ominous_trial_key"
+        } else {
+            "trial_key"
+        }
+    }
+
+    fn key_matches(&self, key_item: &str) -> bool {
+        let bare = key_item.strip_prefix("minecraft:").unwrap_or(key_item);
+        bare == self.required_key()
+    }
+
+    pub(crate) fn is_rewarded(&self, player_uuid: [u8; 16]) -> bool {
+        self.rewarded_players.contains(&player_uuid)
+    }
+
+    /// Whether `player_uuid` could unlock right now: not yet rewarded and
+    /// holding the key this vault type demands.
+    pub(crate) fn can_unlock_for(&self, player_uuid: [u8; 16], key_item: &str) -> bool {
+        !self.is_rewarded(player_uuid) && self.key_matches(key_item)
+    }
+
+    /// Attempt the unlock. On success the player is recorded (a repeat by the
+    /// same UUID returns `None` without touching the RNG or the table) and the
+    /// ominous-aware reward table is rolled once through the generic evaluator.
+    /// `None` means the unlock was refused — wrong key or already rewarded.
+    pub(crate) fn unlock_and_roll(
+        &mut self,
+        player_uuid: [u8; 16],
+        key_item: &str,
+        seed: i64,
+    ) -> Option<Vec<LootItem>> {
+        if !self.can_unlock_for(player_uuid, key_item) {
+            return None;
+        }
+        self.rewarded_players.insert(player_uuid);
+        let table_id = trial_vault_reward_table(self.ominous);
+        // The reward is consumed even when this install mounts no vanilla
+        // table: `Some(empty)` is "unlocked, nothing rolled", distinct from
+        // the `None` refusal above.
+        let Some(body) = loot_table_body(table_id) else {
+            return Some(Vec::new());
+        };
+        let Some(table) = jparse(body.as_bytes()) else {
+            return Some(Vec::new());
+        };
+        let resolvers = LootResolvers {
+            tags: &vanilla_loot_tags,
+            smelt: &vanilla_loot_smelt,
+            max_damage: &vanilla_loot_max_damage,
+        };
+        let mut rng = Lcg::new(catalogue_rng_seed(seed));
+        Some(evaluate_loot_table(&table, &LootContext::default(), &mut rng, &resolvers))
+    }
+}
+
 #[cfg(test)]
 #[path = "chest_loot_tests.rs"]
 mod tests;
@@ -2971,5 +3135,247 @@ mod mod_loot_handler_tests {
         assert_eq!(roll(&table).len(), 1);
         assert!(unregister_custom_loot_handlers("minecraft:bare_condition"));
         assert!(!unregister_custom_loot_handlers("minecraft:never_registered"));
+    }
+}
+
+/// W9: `minecraft:dynamic` loot entries (`minecraft:sherds` / `minecraft:contents`)
+/// and the 1.21.1 trial vault reward state. These pin the production dispatch
+/// arms — a regression that drops the entry type or the once-per-player gate
+/// fails here, not only in a pixel diff.
+#[cfg(test)]
+mod w9_vanilla_loot_tests {
+    use super::*;
+
+    fn no_tags(_: &str) -> Vec<&'static str> {
+        Vec::new()
+    }
+    fn no_smelt(_: &str) -> Option<&'static str> {
+        None
+    }
+    fn no_damage(_: &str) -> i32 {
+        0
+    }
+
+    fn roll(table_json: &str, ctx: &LootContext) -> Vec<LootItem> {
+        let table = jparse(table_json.as_bytes()).expect("test table parses");
+        let resolvers = LootResolvers {
+            tags: &no_tags,
+            smelt: &no_smelt,
+            max_damage: &no_damage,
+        };
+        let mut rng = Lcg::new(7);
+        evaluate_loot_table(&table, ctx, &mut rng, &resolvers)
+    }
+
+    /// `data/minecraft/loot_table/blocks/decorated_pot.json` (1.21.1): a cracked
+    /// pot spills its decoration slots through `minecraft:dynamic`, anything
+    /// else drops the pot block entity and its `pot_decorations` component.
+    const DECORATED_POT_TABLE: &str = r#"{
+        "pools": [{
+            "rolls": 1.0,
+            "entries": [{
+                "type": "minecraft:alternatives",
+                "children": [
+                    {
+                        "type": "minecraft:dynamic",
+                        "name": "minecraft:sherds",
+                        "conditions": [{
+                            "condition": "minecraft:block_state_property",
+                            "block": "minecraft:decorated_pot",
+                            "properties": {"cracked": "true"}
+                        }]
+                    },
+                    {
+                        "type": "minecraft:item",
+                        "name": "minecraft:decorated_pot",
+                        "functions": [{
+                            "function": "minecraft:copy_components",
+                            "source": "block_entity",
+                            "include": ["minecraft:pot_decorations"]
+                        }]
+                    }
+                ]
+            }]
+        }]
+    }"#;
+
+    fn pot_ctx(cracked: bool, sherds: &[&str]) -> LootContext {
+        let mut ctx = LootContext {
+            block_id: Some("minecraft:decorated_pot".to_string()),
+            block_properties: BTreeMap::from([(
+                "cracked".to_string(),
+                if cracked { "true" } else { "false" }.to_string(),
+            )]),
+            ..Default::default()
+        };
+        ctx.dynamic_sherds = sherds.iter().map(|s| s.to_string()).collect();
+        ctx
+    }
+
+    #[test]
+    fn dynamic_sherds_drops_the_pots_stored_decoration_items() {
+        let ctx = pot_ctx(
+            true,
+            &[
+                "minecraft:brick",
+                "minecraft:angler_pottery_sherd",
+                "minecraft:archer_pottery_sherd",
+                "minecraft:brewer_pottery_sherd",
+            ],
+        );
+        let items = roll(DECORATED_POT_TABLE, &ctx);
+        assert_eq!(
+            items.iter().map(|i| (i.item.as_str(), i.count)).collect::<Vec<_>>(),
+            vec![
+                ("minecraft:brick", 1),
+                ("minecraft:angler_pottery_sherd", 1),
+                ("minecraft:archer_pottery_sherd", 1),
+                ("minecraft:brewer_pottery_sherd", 1),
+            ],
+            "a cracked pot drops exactly its four stored decoration slots"
+        );
+    }
+
+    #[test]
+    fn dynamic_sherds_falls_back_to_four_bricks_for_an_empty_pot() {
+        // Vanilla `DecoratedPotBlock` always has four decoration slots; an
+        // un-decorated pot's slots read as bricks, so the cracked empty pot
+        // still drops four bricks rather than nothing.
+        let items = roll(DECORATED_POT_TABLE, &pot_ctx(true, &[]));
+        assert_eq!(items.len(), 4);
+        assert!(items
+            .iter()
+            .all(|i| i.item == "minecraft:brick" && i.count == 1));
+    }
+
+    #[test]
+    fn uncracked_pot_keeps_the_block_entity_drop_instead_of_sherds() {
+        let ctx = pot_ctx(
+            false,
+            &[
+                "minecraft:brick",
+                "minecraft:angler_pottery_sherd",
+                "minecraft:archer_pottery_sherd",
+                "minecraft:brewer_pottery_sherd",
+            ],
+        );
+        let items = roll(DECORATED_POT_TABLE, &ctx);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].item, "minecraft:decorated_pot");
+        assert_eq!(items[0].count, 1);
+    }
+
+    #[test]
+    fn dynamic_contents_spills_the_stored_container_stacks() {
+        // The `minecraft:contents` dynamic name materializes a container's
+        // stored `Items` (shulker box contents) with counts intact.
+        let table = r#"{
+            "pools": [{
+                "rolls": 1.0,
+                "entries": [{
+                    "type": "minecraft:dynamic",
+                    "name": "minecraft:contents"
+                }]
+            }]
+        }"#;
+        let mut stored = LootItem::new("minecraft:diamond");
+        stored.count = 3;
+        let mut ctx = LootContext::default();
+        ctx.dynamic_contents = vec![stored, LootItem::new("minecraft:oak_planks")];
+        let items = roll(table, &ctx);
+        assert_eq!(
+            items.iter().map(|i| (i.item.as_str(), i.count)).collect::<Vec<_>>(),
+            vec![("minecraft:diamond", 3), ("minecraft:oak_planks", 1)]
+        );
+    }
+
+    #[test]
+    fn dynamic_entry_still_honors_its_conditions() {
+        let table = r#"{
+            "pools": [{
+                "rolls": 1.0,
+                "entries": [{
+                    "type": "minecraft:dynamic",
+                    "name": "minecraft:sherds",
+                    "conditions": [{"condition": "minecraft:killed_by_player"}]
+                }]
+            }]
+        }"#;
+        let mut ctx = LootContext::default();
+        ctx.dynamic_sherds = vec!["minecraft:brick".to_string()];
+        assert!(roll(table, &ctx).is_empty());
+        ctx.killed_by_player = true;
+        assert_eq!(roll(table, &ctx).len(), 1);
+    }
+
+    fn uuid(seed: u8) -> [u8; 16] {
+        let mut id = [0u8; 16];
+        id[15] = seed;
+        id
+    }
+
+    #[test]
+    fn trial_vault_requires_the_matching_key_and_rewards_each_player_once() {
+        let mut vault = TrialVaultState::new(false);
+        let player = uuid(1);
+
+        assert!(vault.can_unlock_for(player, "minecraft:trial_key"));
+        assert!(vault.can_unlock_for(player, "trial_key"), "bare ids match too");
+        assert!(!vault.can_unlock_for(player, "minecraft:ominous_trial_key"));
+        assert!(!vault.can_unlock_for(player, "minecraft:apple"));
+        assert!(!vault.can_unlock_for(player, "mymod:trial_key"));
+
+        // Wrong key refuses and does not consume the player's one reward.
+        assert!(vault.unlock_and_roll(player, "minecraft:ominous_trial_key", 1).is_none());
+        assert!(!vault.is_rewarded(player));
+
+        let first = vault.unlock_and_roll(player, "minecraft:trial_key", 42);
+        assert!(first.is_some(), "a matching key unlocks and rolls the reward");
+        assert!(vault.is_rewarded(player));
+        assert!(vault.unlock_and_roll(player, "minecraft:trial_key", 43).is_none());
+        assert!(!vault.can_unlock_for(player, "minecraft:trial_key"));
+
+        // The once-per-player gate is per UUID: a second player still unlocks.
+        let other = vault.unlock_and_roll(uuid(2), "trial_key", 42);
+        assert!(other.is_some());
+        assert!(vault.is_rewarded(uuid(2)));
+        assert!(!vault.is_rewarded(uuid(3)));
+    }
+
+    #[test]
+    fn ominous_trial_vault_requires_the_ominous_key_and_selects_the_ominous_table() {
+        let mut vault = TrialVaultState::new(true);
+        let player = uuid(9);
+
+        assert!(!vault.can_unlock_for(player, "minecraft:trial_key"));
+        assert!(vault.unlock_and_roll(player, "minecraft:trial_key", 1).is_none());
+        assert!(!vault.is_rewarded(player));
+
+        assert!(vault.can_unlock_for(player, "minecraft:ominous_trial_key"));
+        assert!(vault.unlock_and_roll(player, "minecraft:ominous_trial_key", 7).is_some());
+        assert!(vault.is_rewarded(player));
+
+        assert_eq!(
+            trial_vault_reward_table(false),
+            "minecraft:chests/trial_chambers/reward"
+        );
+        assert_eq!(
+            trial_vault_reward_table(true),
+            "minecraft:chests/trial_chambers/reward_ominous"
+        );
+        assert_eq!(
+            trial_spawner_eject_tables(false),
+            [
+                "minecraft:spawners/trial_chamber/key",
+                "minecraft:spawners/trial_chamber/consumables",
+            ]
+        );
+        assert_eq!(
+            trial_spawner_eject_tables(true),
+            [
+                "minecraft:spawners/ominous/trial_chamber/key",
+                "minecraft:spawners/ominous/trial_chamber/consumables",
+            ]
+        );
     }
 }
