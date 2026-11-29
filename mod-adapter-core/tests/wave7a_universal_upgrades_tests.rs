@@ -430,17 +430,17 @@ fn frozen_registry_payload_matches_registry_snapshot_wire_layout() {
     };
     let encoded = payload.encode().unwrap();
 
-    // Outer layout: ResourceLocation(registry_id) + VarInt byte-array length.
+    // Outer layout: ResourceLocation(registry_id) followed immediately by the
+    // RegistrySnapshot map bytes. `RegistrySnapshot.encode` caches its two
+    // `writeMap` blobs and hands them to `FriendlyByteBuf.writeBytes(byte[])`,
+    // the Netty raw overload, so no VarInt length sits between the registry
+    // name and the maps.
     let mut cursor = 0usize;
     let registry_len = encoded[cursor] as usize;
     assert_eq!(registry_len, "minecraft:block".len());
     cursor += 1;
     assert_eq!(&encoded[cursor..cursor + registry_len], b"minecraft:block");
     cursor += registry_len;
-    let inner_len = encoded[cursor] as usize;
-    cursor += 1;
-    let inner = &encoded[cursor..cursor + inner_len];
-    assert_eq!(cursor + inner_len, encoded.len());
 
     // Inner layout is writeMap(ids: VarInt -> RL) followed by writeMap(aliases: RL -> RL).
     let mut expected_inner = Vec::new();
@@ -452,7 +452,7 @@ fn frozen_registry_payload_matches_registry_snapshot_wire_layout() {
     expected_inner.push(1); // one alias
     write_mc_string(&mut expected_inner, "example:old_ore");
     write_mc_string(&mut expected_inner, "example:ore");
-    assert_eq!(inner, expected_inner.as_slice());
+    assert_eq!(&encoded[cursor..], expected_inner.as_slice());
     assert_eq!(decode_frozen_registry_payload(&encoded), Some(payload));
 
     let mut trailing = encoded.clone();

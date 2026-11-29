@@ -7952,10 +7952,13 @@ mod teams_and_commands_tests {
         let body = team_bodies[0];
         // write_str("red") then mode byte 0 (TEAM_MODE_ADD_TEAM).
         assert_eq!(&body[..5], &[3, b'r', b'e', b'd', 0]);
-        // The member list carries "Alice".
-        assert!(body
-            .windows(8)
-            .any(|w| w == b"\x05Alice"), "member list includes Alice");
+        // The member list carries "Alice" as a VarInt-prefixed string. Decode
+        // the body instead of scanning it: the needle is six bytes, so a fixed
+        // window over the body can never compare equal to it.
+        let decoded = decode_set_player_team(body).expect("CreateTeam body decodes");
+        assert_eq!(decoded.name, "red");
+        assert_eq!(decoded.mode, TEAM_MODE_ADD_TEAM);
+        assert_eq!(decoded.entities, vec!["Alice"], "member list includes Alice");
         // Tracked objective: create (0x5e), score (0x61), display slot (0x57).
         assert!(packets.iter().any(|(id, _)| *id == 0x5e));
         assert!(packets.iter().any(|(id, _)| *id == 0x61));

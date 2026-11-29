@@ -30026,10 +30026,15 @@ mod audit1_finish_tests {
             0,
             "bed foot is removed"
         );
-        assert_eq!(
-            block_at_dim(dim, shelf.0 - 1, shelf.1 - 1, shelf.2),
-            0,
-            "power 5 reaches the stone floor beside the shelf"
+        let fire = name_to_state("fire").expect("fire state");
+        // The blast removes the stone floor cell beside the shelf, and the
+        // owner's fire tail may then light that same cell: the obsidian floor
+        // under it is solid-render, so it is a legal crater-fire candidate.
+        // Either outcome proves the stone was blasted.
+        let beside = block_at_dim(dim, shelf.0 - 1, shelf.1 - 1, shelf.2);
+        assert!(
+            beside == 0 || beside == fire,
+            "power 5 reaches the stone floor beside the shelf (got {beside})"
         );
         assert_eq!(
             block_at_dim(dim, shelf.0, shelf.1 - 1, shelf.2),
@@ -30038,7 +30043,6 @@ mod audit1_finish_tests {
         );
         // The owner's fire tail: every cell it lit is air above a solid-render
         // block inside the crater, and the fire flag actually ran.
-        let fire = name_to_state("fire").expect("fire state");
         let mut lit = 0;
         for dx in -6..=6 {
             for dy in -4..=4 {

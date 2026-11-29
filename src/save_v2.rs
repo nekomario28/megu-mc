@@ -11506,16 +11506,20 @@ mod fix_save_tests {
             *board = ScoreboardEngine::default();
         }
         restore_saved_scoreboard(saved);
-        let board = scoreboard().lock().unwrap_or_else(|e| e.into_inner());
-        let jumps = board.objective("jumps").unwrap();
-        assert_eq!(jumps.criteria.name(), "minecraft.custom:minecraft.jump");
-        assert_eq!(jumps.display_name, "Jump Count");
-        assert_eq!(board.get("alice", "jumps"), Some(42));
-        assert_eq!(board.display(ScoreboardDisplaySlot::Sidebar), Some("jumps"));
-        assert_eq!(board.display(ScoreboardDisplaySlot::TeamRed), Some("health"));
-        // The armed trigger lock survived the round trip.
-        let quest_score = board.scores["quest"]["carol"].trigger_enabled;
-        assert!(quest_score);
+        // The read guard is scoped: `scoreboard()` is a plain `Mutex`, so
+        // holding it across the reset below would self-deadlock.
+        {
+            let board = scoreboard().lock().unwrap_or_else(|e| e.into_inner());
+            let jumps = board.objective("jumps").unwrap();
+            assert_eq!(jumps.criteria.name(), "minecraft.custom:minecraft.jump");
+            assert_eq!(jumps.display_name, "Jump Count");
+            assert_eq!(board.get("alice", "jumps"), Some(42));
+            assert_eq!(board.display(ScoreboardDisplaySlot::Sidebar), Some("jumps"));
+            assert_eq!(board.display(ScoreboardDisplaySlot::TeamRed), Some("health"));
+            // The armed trigger lock survived the round trip.
+            let quest_score = board.scores["quest"]["carol"].trigger_enabled;
+            assert!(quest_score);
+        }
         *scoreboard().lock().unwrap_or_else(|e| e.into_inner()) = ScoreboardEngine::default();
     }
 
