@@ -356,14 +356,30 @@ pub(crate) enum HeightmapKind {
     MotionBlockingNoLeaves,
 }
 impl HeightmapKind {
+    /// Parse a vanilla `Heightmap.Types` name in every spelling a pack, a
+    /// template or a mod may hand over.
+    ///
+    /// The canonical form is the enum constant (`WORLD_SURFACE_WG`), which is
+    /// what the vanilla datapack codec writes. A resource-location spelling
+    /// (`minecraft:world_surface_wg`, any case) is the same type — 1.21.1
+    /// parses it through the registry codec's id lookup — so accepting both
+    /// here is the one place that normalisation belongs: feature placement,
+    /// jigsaw projection and the gravity processor all pass the raw JSON
+    /// string through instead of each folding it first. A foreign namespace
+    /// stays rejected rather than aliased onto a vanilla type.
     pub(crate) fn parse(name: &str) -> Option<Self> {
-        Some(match name {
-            "WORLD_SURFACE_WG" => Self::WorldSurfaceWg,
-            "WORLD_SURFACE" => Self::WorldSurface,
-            "OCEAN_FLOOR_WG" => Self::OceanFloorWg,
-            "OCEAN_FLOOR" => Self::OceanFloor,
-            "MOTION_BLOCKING" => Self::MotionBlocking,
-            "MOTION_BLOCKING_NO_LEAVES" => Self::MotionBlockingNoLeaves,
+        let path = match name.split_once(':') {
+            Some((ns, path)) if ns.eq_ignore_ascii_case("minecraft") => path,
+            Some(_) => return None,
+            None => name,
+        };
+        Some(match path.to_ascii_lowercase().as_str() {
+            "world_surface_wg" => Self::WorldSurfaceWg,
+            "world_surface" => Self::WorldSurface,
+            "ocean_floor_wg" => Self::OceanFloorWg,
+            "ocean_floor" => Self::OceanFloor,
+            "motion_blocking" => Self::MotionBlocking,
+            "motion_blocking_no_leaves" => Self::MotionBlockingNoLeaves,
             _ => return None,
         })
     }
@@ -376,6 +392,75 @@ impl HeightmapKind {
             Self::OceanFloorWg | Self::OceanFloor => 4,
             Self::MotionBlocking => 8,
             Self::MotionBlockingNoLeaves => 16,
+        }
+    }
+}
+
+#[cfg(test)]
+mod heightmap_kind_parse_tests {
+    use super::HeightmapKind;
+
+    /// The canonical datapack spelling is the enum constant, and it must keep
+    /// parsing exactly as before the tolerance was added.
+    #[test]
+    fn parses_the_canonical_uppercase_names() {
+        for (name, kind) in [
+            ("WORLD_SURFACE_WG", HeightmapKind::WorldSurfaceWg),
+            ("WORLD_SURFACE", HeightmapKind::WorldSurface),
+            ("OCEAN_FLOOR_WG", HeightmapKind::OceanFloorWg),
+            ("OCEAN_FLOOR", HeightmapKind::OceanFloor),
+            ("MOTION_BLOCKING", HeightmapKind::MotionBlocking),
+            (
+                "MOTION_BLOCKING_NO_LEAVES",
+                HeightmapKind::MotionBlockingNoLeaves,
+            ),
+        ] {
+            assert_eq!(HeightmapKind::parse(name), Some(kind), "{name}");
+        }
+    }
+
+    /// A namespace-qualified, lowercased spelling is the same type, so a
+    /// datapack or template that writes `minecraft:world_surface_wg` resolves
+    /// instead of failing the whole feature/processor.
+    #[test]
+    fn parses_the_namespaced_and_lowercase_spellings() {
+        for (name, kind) in [
+            ("minecraft:world_surface_wg", HeightmapKind::WorldSurfaceWg),
+            ("minecraft:world_surface", HeightmapKind::WorldSurface),
+            ("minecraft:ocean_floor_wg", HeightmapKind::OceanFloorWg),
+            ("minecraft:ocean_floor", HeightmapKind::OceanFloor),
+            ("minecraft:motion_blocking", HeightmapKind::MotionBlocking),
+            (
+                "minecraft:motion_blocking_no_leaves",
+                HeightmapKind::MotionBlockingNoLeaves,
+            ),
+            // Case is folded in both directions: the mixed spelling a
+            // hand-written pack carries still resolves.
+            ("Minecraft:World_Surface_Wg", HeightmapKind::WorldSurfaceWg),
+            ("ocean_floor", HeightmapKind::OceanFloor),
+            (
+                "motion_blocking_no_leaves",
+                HeightmapKind::MotionBlockingNoLeaves,
+            ),
+        ] {
+            assert_eq!(HeightmapKind::parse(name), Some(kind), "{name}");
+        }
+    }
+
+    /// Tolerance stops at the vanilla namespace: a foreign namespace is a
+    /// different type, not an alias, and an unknown path never resolves.
+    #[test]
+    fn rejects_foreign_namespaces_and_unknown_names() {
+        for name in [
+            "mymod:world_surface_wg",
+            "minecraft:",
+            "WORLD_SURFACE_WG ",
+            " world_surface",
+            "",
+            "SURFACE",
+            "motion_blocking_no_leaf",
+        ] {
+            assert_eq!(HeightmapKind::parse(name), None, "{name:?}");
         }
     }
 }

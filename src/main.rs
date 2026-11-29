@@ -23517,6 +23517,11 @@ fn auto_unload_period() -> u64 {
 /// world dir when `MEGU_ANVIL_WORLD_DIR` is armed or parking it in
 /// `evicted_regions` for re-hydration otherwise, so a long-running server
 /// stops holding every explored chunk's RAM forever.
+///
+/// The sweep reports counts, not identities, so the evicted set is taken from
+/// the resident snapshot around it and handed to
+/// [`clear_evicted_chunk_overlays`]: a mod block-overlay cell must leave with
+/// its chunk exactly like every other per-chunk store the sweep drains.
 fn auto_unload_tick() {
     let period = auto_unload_period();
     if period == 0 {
@@ -23536,12 +23541,127 @@ fn auto_unload_tick() {
         max_unticketed_chunks: 256,
         grace_ticks: server_ticks(600),
     };
-    match sweep_unticketed_regions(&active, &forced, policy, now, dir.as_deref()) {
+    let resident_before = live_resident_chunks();
+    let swept = sweep_unticketed_regions(&active, &forced, policy, now, dir.as_deref());
+    // Runs on the error path too: a sweep that failed partway already evicted
+    // the chunks it got through, and their overlay cells must not survive.
+    clear_evicted_chunk_overlays(&resident_before);
+    match swept {
         Ok(summary) if summary.chunks_unloaded > 0 => {
             eprintln!("[spine] auto-unload swept {summary:?}");
         }
         Ok(_) => {}
         Err(error) => eprintln!("[spine] auto-unload sweep failed: {error}"),
+    }
+}
+
+/// Chunk-unload hook for the mod block-overlay store: drop every
+/// `BlockOverlayEntry` cell whose chunk left the live resident set.
+///
+/// Overlays are mod state layered onto a host cell, so they are reclaimed
+/// exactly like the chunk's edits, block entities and entities — an overlay
+/// layer that outlived its chunk would reappear on a later load of the same
+/// coordinates under a mod that may no longer claim it, and the store's own
+/// per-dimension bound would keep paying for it.
+///
+/// `resident_before` is the snapshot taken immediately before the sweep, so
+/// the difference against the live set afterwards is precisely what the sweep
+/// evicted. A chunk loaded *during* the sweep only appears in the after set
+/// and is therefore never cleared.
+fn clear_evicted_chunk_overlays(resident_before: &HashSet<DimChunkKey>) {
+    let resident_after = live_resident_chunks();
+    for &(dim, cx, cz) in resident_before.difference(&resident_after) {
+        crate::block_overlay::block_overlay_clear_chunk(dim, cx, cz);
+    }
+}
+
+#[cfg(test)]
+mod chunk_unload_overlay_tests {
+    use super::*;
+    use crate::block_overlay::{
+        block_overlay_clear_chunk, block_overlay_get, block_overlay_set, BlockOverlayEntry,
+    };
+
+    fn snowlog(layers: u8) -> BlockOverlayEntry {
+        BlockOverlayEntry {
+            overlay_id: "snow_real_magic:snowlog".to_string(),
+            layers,
+            metadata: 0,
+        }
+    }
+
+    fn resident(dim: DimId, cx: i32, cz: i32) -> bool {
+        live_resident_chunks().contains(&(dim, cx, cz))
+    }
+
+    /// An evicted chunk takes its overlay cells with it; a chunk that stayed
+    /// resident keeps them untouched. This is the leak the Wave 7 overlay
+    /// store left: `clear_chunk` existed but nothing on the unload path called
+    /// it.
+    #[test]
+    fn evicted_chunk_drops_its_overlay_cells_and_keeps_the_resident_neighbour() {
+        let _guard = world_guard();
+        // The End keeps the fixture off every Overworld chunk another test
+        // writes; the coordinates are far outside any generated window.
+        let dim = DimId::End;
+        let (cx, cz) = (1_234, -987);
+        let evicted_pos = (cx * 16 + 3, 70, cz * 16 + 5);
+        let kept_pos = ((cx + 1) * 16 + 3, 70, cz * 16 + 5);
+        let _ = world().insert((dim, cx, cz), HashMap::new());
+        let _ = world().insert((dim, cx + 1, cz), HashMap::new());
+        assert!(resident(dim, cx, cz) && resident(dim, cx + 1, cz));
+        assert!(block_overlay_set(dim, evicted_pos, snowlog(4)));
+        assert!(block_overlay_set(dim, kept_pos, snowlog(2)));
+
+        let resident_before = live_resident_chunks();
+        assert!(resident_before.contains(&(dim, cx, cz)));
+        assert!(resident_before.contains(&(dim, cx + 1, cz)));
+
+        // The sweep's eviction of one chunk: its live stores go away, the
+        // neighbour's do not.
+        let _ = world().remove(&(dim, cx, cz));
+        clear_evicted_chunk_overlays(&resident_before);
+
+        assert_eq!(
+            block_overlay_get(dim, evicted_pos),
+            None,
+            "an evicted chunk must never keep overlay cells"
+        );
+        assert_eq!(
+            block_overlay_get(dim, kept_pos).map(|entry| entry.layers),
+            Some(2),
+            "a resident chunk keeps its overlays"
+        );
+
+        let _ = world().remove(&(dim, cx + 1, cz));
+        block_overlay_clear_chunk(dim, cx, cz);
+        block_overlay_clear_chunk(dim, cx + 1, cz);
+    }
+
+    /// A chunk that stays resident is never cleared: the evicted set is the
+    /// difference between the snapshots, so a sweep that frees nothing leaves
+    /// every overlay cell untouched — the vanilla shape.
+    #[test]
+    fn surviving_chunks_keep_their_overlay_cells() {
+        let _guard = world_guard();
+        let dim = DimId::End;
+        let (cx, cz) = (-2_345, 1_111);
+        let pos = (cx * 16 + 7, 40, cz * 16 + 9);
+        let _ = world().insert((dim, cx, cz), HashMap::new());
+        assert!(block_overlay_set(dim, pos, snowlog(3)));
+
+        let resident_before = live_resident_chunks();
+        clear_evicted_chunk_overlays(&resident_before);
+
+        assert_eq!(
+            block_overlay_get(dim, pos).map(|entry| entry.layers),
+            Some(3),
+            "a chunk that stayed resident keeps its overlay cells"
+        );
+
+        let _ = world().remove(&(dim, cx, cz));
+        block_overlay_clear_chunk(dim, cx, cz);
+        assert_eq!(block_overlay_get(dim, pos), None);
     }
 }
 
