@@ -967,6 +967,72 @@ impl VillagerGossip {
     }
 }
 
+/// One in-game day in ticks; vanilla `VillagerGossips` applies each type's
+/// `decayPerDay` once per day boundary crossed.
+pub const GOSSIP_DAY_TICKS: u64 = 24_000;
+
+/// Tick-clock-facing gossip store for a single villager. Wraps the verified
+/// `VillagerGossip` values with the 24,000-tick decay cadence and exposes the
+/// `Villager.updateSpecialPrices` reputation→price adjustment.
+#[derive(Default)]
+pub struct VillagerGossipTable {
+    inner: VillagerGossip,
+    /// World tick of the last decay pass; decay fires once per elapsed day.
+    last_decay_tick: u64,
+}
+
+impl VillagerGossipTable {
+    pub fn add(&mut self, player: VillageUuid, kind: GossipType, amount: i32) {
+        self.inner.add(player, kind, amount);
+    }
+
+    pub fn cure(&mut self, player: VillageUuid) {
+        self.inner.cure(player);
+    }
+
+    pub fn reputation(&self, player: VillageUuid) -> i32 {
+        self.inner.reputation(player)
+    }
+
+    pub fn golem_hostile(&self, player: VillageUuid) -> bool {
+        self.inner.golem_hostile(player)
+    }
+
+    /// Advance the decay clock to `now_tick`, applying `decayPerDay` for every
+    /// full 24,000-tick day elapsed since the last pass.
+    pub fn tick(&mut self, now_tick: u64) {
+        let elapsed = now_tick.saturating_sub(self.last_decay_tick);
+        let days = elapsed / GOSSIP_DAY_TICKS;
+        if days > 0 {
+            self.inner.decay(days);
+            self.last_decay_tick += days * GOSSIP_DAY_TICKS;
+        }
+    }
+
+    /// `Villager.updateSpecialPrices` reputation arm:
+    /// `specialPriceDiff -= floor(reputation * priceMultiplier)`.
+    pub fn special_price_adjustment(reputation: i32, price_multiplier: f32) -> i32 {
+        -merchant_floor(reputation as f32 * price_multiplier)
+    }
+
+    /// Full `updateSpecialPrices`: reputation discount plus the Hero of the
+    /// Village reduction (`0.3 + 0.0625 * amplifier` of the base count, min 1).
+    pub fn customer_price_adjustment(
+        reputation: i32,
+        price_multiplier: f32,
+        base_count: i32,
+        hero_amplifier: Option<u8>,
+    ) -> i32 {
+        let mut adjustment = Self::special_price_adjustment(reputation, price_multiplier);
+        if let Some(amplifier) = hero_amplifier {
+            let reduction = 0.3 + 0.0625 * f64::from(amplifier);
+            let discount = (f64::from(base_count) * reduction).floor() as i32;
+            adjustment -= discount.max(1);
+        }
+        adjustment
+    }
+}
+
 #[derive(Default)]
 struct Villager {
     id: VillageUuid,
@@ -8389,6 +8455,61 @@ mod villager_raid_tests {
         assert_eq!(GossipType::MinorPositive.rules(), (1, 25, 1, 5));
         assert_eq!(GossipType::MajorPositive.rules(), (5, 20, 0, 20));
         assert_eq!(GossipType::Trading.rules(), (1, 25, 2, 20));
+    }
+
+    #[test]
+    fn gossip_table_decays_once_per_24000_tick_day() {
+        let mut table = VillagerGossipTable::default();
+        table.add(PLAYER, GossipType::MinorPositive, 25);
+        table.tick(23_999);
+        assert_eq!(table.reputation(PLAYER), 25, "no decay before a full day");
+        table.tick(24_000);
+        // MinorPositive decays 1/day: 25 -> 24, reputation 24 * weight 1.
+        assert_eq!(table.reputation(PLAYER), 24);
+        table.tick(48_000);
+        assert_eq!(table.reputation(PLAYER), 23);
+        // Multiple elapsed days decay in one pass.
+        table.tick(48_000 + 3 * GOSSIP_DAY_TICKS);
+        assert_eq!(table.reputation(PLAYER), 20);
+    }
+
+    #[test]
+    fn gossip_table_reputation_drives_special_price_discount() {
+        let mut table = VillagerGossipTable::default();
+        table.add(PLAYER, GossipType::MajorPositive, 20);
+        // 20 * weight 5 = +100 reputation.
+        assert_eq!(table.reputation(PLAYER), 100);
+        // updateSpecialPrices: specialPriceDiff -= floor(100 * 0.05) = -5.
+        assert_eq!(
+            VillagerGossipTable::special_price_adjustment(100, 0.05),
+            -5
+        );
+        assert_eq!(
+            VillagerGossipTable::special_price_adjustment(-100, 0.05),
+            5
+        );
+        assert_eq!(VillagerGossipTable::special_price_adjustment(0, 0.05), 0);
+        // Hero of the Village stacks on top: base 32, amplifier 1 ->
+        // floor(32 * (0.3 + 0.0625)) = 11 extra discount.
+        assert_eq!(
+            VillagerGossipTable::customer_price_adjustment(0, 0.05, 32, Some(1)),
+            -11
+        );
+        // Negative amplifier clamps to the minimum 1-item discount.
+        assert_eq!(
+            VillagerGossipTable::customer_price_adjustment(0, 0.05, 1, Some(0)),
+            -1
+        );
+    }
+
+    #[test]
+    fn raid_difficulty_wave_counts_match_vanilla_1_21_1() {
+        assert_eq!(RaidDifficulty::Peaceful.regular_waves(), 0);
+        assert_eq!(RaidDifficulty::Easy.regular_waves(), 3);
+        assert_eq!(RaidDifficulty::Normal.regular_waves(), 5);
+        assert_eq!(RaidDifficulty::Hard.regular_waves(), 7);
+        // RAID_BASE_WAVES carries all seven regular rows.
+        assert_eq!(RAID_BASE_WAVES.len(), 7);
     }
 
     #[test]
