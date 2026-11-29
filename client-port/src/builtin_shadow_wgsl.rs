@@ -2421,6 +2421,15 @@ struct ShadowUniforms {
 };
 @group(0) @binding(0) var<uniform> shadow: ShadowUniforms;
 
+// `LevelRenderer.renderSky`'s dimension branch plus the vanilla
+// `ClientLevel.getSkyColor` the sky disc is tinted with — the dome's base
+// colour. `rgb` is sRGB; `a` is the sky kind: 0 Overworld dome, 1 no dome
+// (Nether, or a medium/mob effect that blocks the sky), 2 End cube only.
+struct SkyFrame {
+    color: vec4<f32>,
+};
+@group(0) @binding(1) var<uniform> sky_frame: SkyFrame;
+
 fn pow3(x: f32) -> f32 { return x * x * x; }
 fn pow4(x: f32) -> f32 { let x2 = x * x; return x2 * x2; }
 fn pow260(x: f32) -> f32 {
@@ -2470,6 +2479,14 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> SkyOutput {
 }
 @fragment
 fn fs_main(input: SkyOutput) -> @location(0) vec4<f32> {
+    // `renderSky` returns before the sky disc for a `SkyType.NONE` dimension
+    // (the Nether), for the End (whose cube `world_env_pass` draws instead)
+    // and for a medium or mob effect that blocks the sky. Discarding leaves
+    // the `setupColor` clear colour showing through — exactly what vanilla
+    // shows when it draws no disc.
+    if (sky_frame.color.a >= 0.5) {
+        discard;
+    }
     let view = normalize(shadow.camera_forward.xyz
                          + shadow.camera_right.xyz * input.ndc.x * shadow.camera_right.w
                          + shadow.camera_up.xyz * input.ndc.y * shadow.camera_up.w);
@@ -2481,16 +2498,22 @@ fn fs_main(input: SkyOutput) -> @location(0) vec4<f32> {
     let dawn_factor = smoothstep(-0.25, 0.25, sun.x);
     // Tasogare: ai-iro above, restrained akane by the horizon.
     let twilight = 1.0 - smoothstep(0.0, 0.28, abs(sun.y));
-    let night = vec3<f32>(0.006, 0.014, 0.034);
-    // Day palette in linear RGB. The sRGB target encodes #78A7FF and #C0D8FF.
-    let day_zenith = vec3<f32>(0.18782, 0.38643, 1.0);
-    let day_horizon = vec3<f32>(0.52712, 0.68669, 1.0);
-    let zenith = mix(mix(night, day_zenith, day),
-                     vec3<f32>(0.025, 0.040, 0.13), twilight * 0.85);
-    let pale = mix(mix(vec3<f32>(0.02, 0.035, 0.08), day_horizon, day),
-                   vec3<f32>(0.19, 0.18, 0.27), twilight * 0.72);
-    var color = SkyColor(mix(zenith, pale, horizon * mix(0.85, 1.0, day)));
+    // Vanilla `ClientLevel.getSkyColor`: the dome's base is the colour
+    // `renderSky` tints its sky disc with, so the biome, the time of day and
+    // the weather all reach the sky through one producer. The retired
+    // palette baked the plains colours in as constants.
+    var color = SkyColor(srgb_to_linear_rgb(sky_frame.color.rgb));
     let toward_sun = pow4(max(mu, 0.0));
+    // Non-vanilla "rich sky" tier (`render_params.x >= 1`): the atmospheric
+    // veils layer on top of the vanilla base instead of replacing it, so tier
+    // 0 draws exactly what vanilla draws and a higher tier keeps the artistic
+    // dome.
+    if (shadow.render_params.x >= 1.0) {
+        color = mix(color, SkyColor(vec3<f32>(0.025, 0.040, 0.13)),
+                    SkyWeight(twilight * 0.85));
+        color = mix(color, SkyColor(vec3<f32>(0.19, 0.18, 0.27)),
+                    SkyWeight(twilight * 0.72 * horizon));
+    }
     if (shadow.render_params.x >= 2.0) {
         let rayleigh = (1.0 + mu * mu) * 0.75;
         let mie_g = 0.72;
@@ -2506,14 +2529,16 @@ fn fs_main(input: SkyOutput) -> @location(0) vec4<f32> {
         color += SkyColor(vec3<f32>(0.10, 0.075, 0.045) * air_tint)
                  * SkyWeight(mie * scatter * 0.1 * (1.0 + (1.0 - dawn_factor) * twilight * 0.5));
     }
-    // Asa-moya lends the twilight horizon a moist, low-contrast veil.
-    color = mix(color, SkyColor(0.24, 0.21, 0.23), SkyWeight(twilight * horizon * 0.16));
-    // Dawn rises as a soft rose-apricot veil; dusk deepens into a
-    // richer amber-copper glow from the day's convective aerosols.
-    let dusk_glow = vec3<f32>(1.10, 0.92, 0.72);
-    let dawn_glow = vec3<f32>(0.94, 1.10, 1.14);
-    color += SkyColor(vec3<f32>(0.42, 0.17, 0.10) * mix(dusk_glow, dawn_glow, dawn_factor))
-             * SkyWeight(twilight * horizon * toward_sun);
+    if (shadow.render_params.x >= 1.0) {
+        // Asa-moya lends the twilight horizon a moist, low-contrast veil.
+        color = mix(color, SkyColor(0.24, 0.21, 0.23), SkyWeight(twilight * horizon * 0.16));
+        // Dawn rises as a soft rose-apricot veil; dusk deepens into a
+        // richer amber-copper glow from the day's convective aerosols.
+        let dusk_glow = vec3<f32>(1.10, 0.92, 0.72);
+        let dawn_glow = vec3<f32>(0.94, 1.10, 1.14);
+        color += SkyColor(vec3<f32>(0.42, 0.17, 0.10) * mix(dusk_glow, dawn_glow, dawn_factor))
+                 * SkyWeight(twilight * horizon * toward_sun);
+    }
     // A solar eclipse dims the whole dome with the occluded disc.
     color *= SkyWeight(1.0 - shadow.celestial_params.w * 0.55);
     // Crisp pixel stars: chunky direction cells, no smooth sparkle noise.

@@ -10527,6 +10527,12 @@ impl GpuApp {
         active.renderer.set_world_env_frame(
             dimension_kind,
             rain_level,
+            live.world.thunder_level,
+            // `ClientLevel.getSkyFlashTime()` has no live source yet: the
+            // session carries a decaying flash intensity, not the remaining
+            // tick count `getSkyColor` reads (audit SKY-11).
+            0,
+            live.eye_in_water(),
             live.season_ambience.snow_amount() > 0.5,
             moon_phase,
             sun_dir,
@@ -11498,6 +11504,13 @@ impl GpuApp {
                 // suppressed, the per-chunk arrival dissolve is
                 // swapped for an instantly-settled tracker so
                 // prefetched terrain pops in with zero black beat.
+                //
+                // The crossfade drives the atmosphere blender's ambient,
+                // depth tint and sky-tier channels only: the frame's fog
+                // colour has a single producer (`FogRenderer.setupColor`,
+                // resolved in `set_camera` before this point), so a
+                // crossfade cannot tint it without reintroducing the second
+                // write the sky/fog audit removed.
                 let portal_atmosphere = self.seamless_portal.blended_sky_and_fog().map(
                     |(sky_rgb, fog_rgb, progress)| {
                         let from = live.atmosphere_blender.current();

@@ -11494,6 +11494,12 @@ impl LiveSession {
         self.thunder_flash
     }
 
+    /// `Camera.getFluidInCamera() == FogType.WATER`: the eye sits in a water
+    /// block. Selects vanilla's underwater fog colour and range.
+    pub fn eye_in_water(&self) -> bool {
+        self.physics_state.eye_in_water
+    }
+
     pub fn take_pending_end_credits(&mut self) -> bool {
         std::mem::replace(&mut self.pending_end_credits, false)
     }

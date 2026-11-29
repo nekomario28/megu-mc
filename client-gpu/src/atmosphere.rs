@@ -145,8 +145,27 @@ pub struct VanillaAtmosphereInput {
     pub snow_strength: f32,
     pub lightning_flash: f32,
     pub fog_override: VanillaFogOverride,
-    /// Render distance in blocks (`chunks * 16`); sets the fog range.
+    /// Render distance in blocks (`chunks * 16`); sets the fog range and the
+    /// `setupColor` sky mix.
     pub render_distance_blocks: f32,
+    /// Vanilla `Level.getThunderLevel(partial)` — already multiplied by the
+    /// rain level.
+    pub thunder_strength: f32,
+    /// Vanilla `ClientLevel.getSkyFlashTime()`, the remaining flash ticks.
+    pub sky_flash_ticks: u32,
+    /// `GameRenderer.darkenWorldAmount`.
+    pub darken_world: f32,
+    /// Camera eye height and the level's minimum build height — the pair
+    /// `setupColor`'s void factor measures.
+    pub eye_y: f32,
+    pub min_build_y: i32,
+    /// `ClientLevelData.getClearColorScale()`.
+    pub clear_color_scale: f32,
+    /// Biome `getSkyColor` / `getFogColor` / `getWaterFogColor`, sRGB
+    /// `0.0..=1.0`.
+    pub biome_sky_rgb: [f32; 3],
+    pub biome_fog_rgb: [f32; 3],
+    pub biome_water_fog_rgb: [f32; 3],
 }
 
 impl Default for VanillaAtmosphereInput {
@@ -160,8 +179,34 @@ impl Default for VanillaAtmosphereInput {
             lightning_flash: 0.0,
             fog_override: VanillaFogOverride::None,
             render_distance_blocks: 12.0 * 16.0,
+            thunder_strength: 0.0,
+            sky_flash_ticks: 0,
+            darken_world: 0.0,
+            eye_y: 64.0,
+            min_build_y: -64,
+            clear_color_scale: 1.0,
+            biome_sky_rgb: megu_kernel::VANILLA_PLAINS_SKY_RGB,
+            biome_fog_rgb: megu_kernel::VANILLA_PLAINS_FOG_RGB,
+            biome_water_fog_rgb: megu_kernel::VANILLA_PLAINS_WATER_FOG_RGB,
         }
     }
+}
+
+/// Which branch of `LevelRenderer.renderSky` the dimension takes.
+///
+/// The analytic dome is an Overworld-only surface: vanilla returns before the
+/// sky disc for `POWDER_SNOW`, `LAVA` and any mob effect that blocks the sky,
+/// draws the End cube instead of a dome in the End, and draws nothing in a
+/// dimension whose `skyType()` is `NONE` (the Nether).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VanillaSkyKind {
+    /// `SkyType.NORMAL` — draw the dome.
+    Normal,
+    /// `SkyType.NONE` or a blocking medium — draw nothing; the clear colour
+    /// is the whole sky.
+    None,
+    /// `SkyType.END` — the End cube draws, not the dome.
+    End,
 }
 
 /// Resolved Vanilla celestial/weather data alongside the interpolated fog.
@@ -177,6 +222,14 @@ pub struct VanillaSkyState {
     /// Vanilla `FogRenderer.setupFog` `(start, end)` in blocks for the
     /// resolved dimension, medium and render distance.
     pub fog_range: (f32, f32),
+    /// `LevelRenderer.renderSky`'s dimension branch for this frame.
+    pub sky_kind: VanillaSkyKind,
+    /// `ClientLevel.getSkyColor` for this frame, sRGB `0.0..=1.0` — the dome's
+    /// base colour and the value `renderSky` tints the sky disc with.
+    pub sky_rgb: [f32; 3],
+    /// `FogRenderer.setupColor` for this frame, sRGB `0.0..=1.0` — the fog
+    /// blend target and the colour vanilla clears the world pass with.
+    pub fog_rgb: [f32; 3],
 }
 
 /// Vanilla `FogRenderer.setupFog` distances for a dimension and fog override.
@@ -364,6 +417,67 @@ pub fn resolve_vanilla_sky(input: VanillaAtmosphereInput) -> VanillaSkyState {
             atmosphere
         }
     }.sanitized();
+    let time_of_day = megu_kernel::vanilla_time_of_day(input.time_of_day_ticks as i64);
+    let sky_rgb = megu_kernel::vanilla_sky_color(
+        input.biome_sky_rgb,
+        time_of_day,
+        input.rain_strength,
+        input.thunder_strength,
+        input.sky_flash_ticks,
+        0.0,
+    );
+    let fog_rgb = megu_kernel::vanilla_fog_color(&megu_kernel::VanillaFogColorInput {
+        dimension: match input.dimension {
+            VanillaDimension::Overworld => megu_kernel::VanillaFogDimension::Overworld,
+            VanillaDimension::Nether => megu_kernel::VanillaFogDimension::Nether,
+            VanillaDimension::End => megu_kernel::VanillaFogDimension::End,
+        },
+        medium: match input.fog_override {
+            VanillaFogOverride::None => megu_kernel::VanillaFogMedium::Air,
+            VanillaFogOverride::Underwater { .. } => megu_kernel::VanillaFogMedium::Water {
+                water_fog_rgb: input.biome_water_fog_rgb,
+                previous_water_fog_rgb: input.biome_water_fog_rgb,
+                blend: 1.0,
+            },
+            VanillaFogOverride::Lava => megu_kernel::VanillaFogMedium::Lava,
+            VanillaFogOverride::PowderSnow => megu_kernel::VanillaFogMedium::PowderSnow,
+            // Blindness and darkness replace the fog *range*; vanilla leaves
+            // `setupColor` on the ordinary air branch for them.
+            VanillaFogOverride::Blindness { .. } | VanillaFogOverride::Darkness { .. } => {
+                megu_kernel::VanillaFogMedium::Air
+            }
+        },
+        biome_fog_rgb: input.biome_fog_rgb,
+        time_of_day,
+        sky_color: sky_rgb,
+        rain_level: rain,
+        thunder_level: input.thunder_strength,
+        render_distance_chunks: (input.render_distance_blocks / 16.0).max(0.0) as i32,
+        // `DimensionSpecialEffects.getSunriseColor` is a per-dimension ramp
+        // the live path has not wired yet (audit SKY-6b); `None` keeps the
+        // branch inert and vanilla's dawn fog tint absent.
+        sunrise_color: None,
+        view_dot_sunrise_axis: 0.0,
+        eye_y: input.eye_y,
+        min_build_y: input.min_build_y,
+        clear_color_scale: input.clear_color_scale,
+        darken_world: input.darken_world,
+        // Water Vision / night vision are status-effect inputs the live path
+        // does not resolve yet (audit SKY-14/SKY-15).
+        vision_scale: 0.0,
+    });
+    let sky_kind = match (input.dimension, input.fog_override) {
+        (VanillaDimension::End, _) => VanillaSkyKind::End,
+        (VanillaDimension::Nether, _) => VanillaSkyKind::None,
+        (
+            VanillaDimension::Overworld,
+            VanillaFogOverride::Lava
+            | VanillaFogOverride::PowderSnow
+            | VanillaFogOverride::Blindness { .. }
+            | VanillaFogOverride::Darkness { .. },
+        ) => VanillaSkyKind::None,
+        (VanillaDimension::Overworld, _) => VanillaSkyKind::Normal,
+    };
     VanillaSkyState {
         atmosphere, moon_phase: vanilla_moon_phase(input.day), rain_strength: rain,
         snow_strength: snow, lightning_flash: flash, sunrise_glow: horizon, night_strength: night,
@@ -372,6 +486,9 @@ pub fn resolve_vanilla_sky(input: VanillaAtmosphereInput) -> VanillaSkyState {
             input.fog_override,
             input.render_distance_blocks,
         ),
+        sky_kind,
+        sky_rgb,
+        fog_rgb,
     }
 }
 

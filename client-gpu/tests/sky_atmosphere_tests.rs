@@ -8,16 +8,19 @@ use wgpu::naga::{
 };
 
 #[test]
-fn shared_sky_validates_with_a_linear_day_palette_and_only_star_hashing() {
+fn shared_sky_validates_with_a_vanilla_base_colour_and_only_star_hashing() {
     let sky = MEGU_SKY_ATMOSPHERE_WGSL;
     let module = wgsl::parse_str(sky).unwrap_or_else(|err| panic!("{}", err.emit_to_string(sky)));
     Validator::new(ValidationFlags::all(), Capabilities::empty())
         .validate(&module)
         .unwrap_or_else(|err| panic!("{}", err.emit_to_string(sky)));
+    // SKY-1: the base is `ClientLevel.getSkyColor` through the uniform, not a
+    // palette baked into the shader. SKY-2: the dimension branch short-circuits
+    // before the dome shades anything.
     for term in [
-        "day_zenith = vec3<f32>(0.18782, 0.38643, 1.0)",
-        "day_horizon = vec3<f32>(0.52712, 0.68669, 1.0)",
-        "night = vec3<f32>(0.006, 0.014, 0.034)",
+        "@group(0) @binding(1) var<uniform> sky_frame: SkyFrame;",
+        "var color = SkyColor(srgb_to_linear_rgb(sky_frame.color.rgb));",
+        "if (sky_frame.color.a >= 0.5) {",
         "twilight = 1.0 - smoothstep",
         "mix(dusk_glow, dawn_glow, dawn_factor)",
         "shadow.celestial_params.x > 0.001 && view.y > 0.02",
@@ -26,6 +29,11 @@ fn shared_sky_validates_with_a_linear_day_palette_and_only_star_hashing() {
     ] {
         assert!(sky.contains(term), "missing sky term {term}");
     }
+    // The frozen plains palette is gone: the dome can no longer ignore the
+    // biome, the clock and the weather.
+    assert!(!sky.contains("day_zenith"));
+    assert!(!sky.contains("day_horizon"));
+    assert!(!sky.contains("let night = vec3<f32>(0.006, 0.014, 0.034)"));
     assert_eq!(sky.matches("fract(sin(dot(cell,").count(), 1);
     assert!(!sky.contains("cloud_presence"));
     assert!(!sky.contains("31313.7"));
@@ -374,4 +382,208 @@ fn rich_sun_intensity_dies_at_night_instead_of_lighting_cave_undersides() {
         kernel_fog_distances(VanillaFogKind::Air { thick_fog: false }, 192.0)
     );
     assert!(nether_range.1 < overworld_range.1);
+}
+
+// ---------------------------------------------------------------------------
+// SKY-1/SKY-2/SKY-3/SKY-18: the live sky/fog state comes from the vanilla
+// `getSkyColor` / `setupColor` / `setupFog` producers, not from a frozen
+// palette or the biome-atmosphere blender.
+// ---------------------------------------------------------------------------
+
+use megu_client_gpu::atmosphere::VanillaSkyKind;
+
+fn close_rgb(actual: [f32; 3], expected: [f32; 3], tol: f32) {
+    for i in 0..3 {
+        assert!(
+            (actual[i] - expected[i]).abs() < tol,
+            "expected {expected:?}, got {actual:?} (channel {i})"
+        );
+    }
+}
+
+#[test]
+fn live_sky_colour_is_the_vanilla_get_sky_color_value() {
+    // Noon: the daylight weight is `1.0`, so the vanilla sky colour is the
+    // biome sky colour verbatim. The retired dome palette could not follow a
+    // biome, and it could not follow the clock in steps this fine.
+    let noon = resolve_vanilla_sky(VanillaAtmosphereInput {
+        time_of_day_ticks: 6_000,
+        ..VanillaAtmosphereInput::default()
+    });
+    close_rgb(noon.sky_rgb, megu_kernel::VANILLA_PLAINS_SKY_RGB, 1.0e-5);
+    // Midnight is black: the weight reaches zero.
+    let midnight = resolve_vanilla_sky(VanillaAtmosphereInput {
+        time_of_day_ticks: 18_000,
+        ..VanillaAtmosphereInput::default()
+    });
+    close_rgb(midnight.sky_rgb, [0.0; 3], 1.0e-5);
+    // Two biomes at the same clock must disagree — the whole point of SKY-1.
+    let swamp = resolve_vanilla_sky(VanillaAtmosphereInput {
+        time_of_day_ticks: 6_000,
+        biome_sky_rgb: [0.243, 0.275, 0.631],
+        biome_fog_rgb: [0.278, 0.251, 0.333],
+        ..VanillaAtmosphereInput::default()
+    });
+    assert!((swamp.sky_rgb[2] - noon.sky_rgb[2]).abs() > 0.3);
+    assert!((swamp.fog_rgb[2] - noon.fog_rgb[2]).abs() > 0.3);
+}
+
+#[test]
+fn live_fog_colour_follows_the_dimension_and_the_weather() {
+    // A 32-chunk view makes the `1 - (0.25 + 0.75 · rd / 32)^0.25` sky mix
+    // exactly zero, so these rows read the biome colour and the weather
+    // scales without the sky term folded in.
+    let long_view = VanillaAtmosphereInput {
+        render_distance_blocks: 32.0 * 16.0,
+        ..VanillaAtmosphereInput::default()
+    };
+    let overworld = resolve_vanilla_sky(long_view);
+    // At noon the Overworld `getBrightnessDependentFogColor` scale is `1.0`
+    // on every channel, so the fog colour is the biome fog colour.
+    close_rgb(overworld.fog_rgb, megu_kernel::VANILLA_PLAINS_FOG_RGB, 1.0e-5);
+
+    // Nether: the identity transform — no Overworld brightness scale.
+    let biome_fog = [0.4, 0.2, 0.2];
+    let nether = resolve_vanilla_sky(VanillaAtmosphereInput {
+        dimension: VanillaDimension::Nether,
+        biome_fog_rgb: biome_fog,
+        ..long_view
+    });
+    close_rgb(nether.fog_rgb, biome_fog, 1.0e-5);
+    // End: `x 0.15`.
+    let end = resolve_vanilla_sky(VanillaAtmosphereInput {
+        dimension: VanillaDimension::End,
+        biome_fog_rgb: [0.5, 0.5, 0.5],
+        ..long_view
+    });
+    close_rgb(end.fog_rgb, [0.075, 0.075, 0.075], 1.0e-5);
+
+    // Rain and thunder both reach the fog colour, with vanilla's asymmetric
+    // `0.5` red/green and `0.4` blue rain scale.
+    let rainy = resolve_vanilla_sky(VanillaAtmosphereInput {
+        rain_strength: 1.0,
+        ..long_view
+    });
+    close_rgb(
+        rainy.fog_rgb,
+        [
+            overworld.fog_rgb[0] * 0.5,
+            overworld.fog_rgb[1] * 0.5,
+            overworld.fog_rgb[2] * 0.6,
+        ],
+        1.0e-5,
+    );
+    let storm = resolve_vanilla_sky(VanillaAtmosphereInput {
+        thunder_strength: 1.0,
+        ..long_view
+    });
+    close_rgb(
+        storm.fog_rgb,
+        [
+            overworld.fog_rgb[0] * 0.5,
+            overworld.fog_rgb[1] * 0.5,
+            overworld.fog_rgb[2] * 0.5,
+        ],
+        1.0e-5,
+    );
+    // A short view pulls the fog most of the way toward the sky colour.
+    let short = resolve_vanilla_sky(VanillaAtmosphereInput {
+        render_distance_blocks: 64.0,
+        ..VanillaAtmosphereInput::default()
+    });
+    let mix = 1.0 - (0.25 + 0.75 * 4.0 / 32.0f32).powf(0.25);
+    close_rgb(
+        short.fog_rgb,
+        [
+            overworld.fog_rgb[0] + (short.sky_rgb[0] - overworld.fog_rgb[0]) * mix,
+            overworld.fog_rgb[1] + (short.sky_rgb[1] - overworld.fog_rgb[1]) * mix,
+            overworld.fog_rgb[2] + (short.sky_rgb[2] - overworld.fog_rgb[2]) * mix,
+        ],
+        1.0e-5,
+    );
+}
+
+#[test]
+fn sky_kind_matches_the_render_sky_dimension_branch() {
+    let overworld = resolve_vanilla_sky(VanillaAtmosphereInput::default());
+    assert_eq!(overworld.sky_kind, VanillaSkyKind::Normal);
+    // The Nether has `SkyType.NONE`; the End draws its cube, not the dome.
+    for (dimension, expected) in [
+        (VanillaDimension::Nether, VanillaSkyKind::None),
+        (VanillaDimension::End, VanillaSkyKind::End),
+    ] {
+        let sky = resolve_vanilla_sky(VanillaAtmosphereInput {
+            dimension,
+            ..VanillaAtmosphereInput::default()
+        });
+        assert_eq!(sky.sky_kind, expected, "{dimension:?}");
+    }
+    // `renderSky` also returns early for a sky-blocking medium.
+    for fog_override in [
+        VanillaFogOverride::Lava,
+        VanillaFogOverride::PowderSnow,
+        VanillaFogOverride::Blindness { ticks_remaining: 20 },
+        VanillaFogOverride::Darkness { ticks_remaining: 40 },
+    ] {
+        let sky = resolve_vanilla_sky(VanillaAtmosphereInput {
+            fog_override,
+            ..VanillaAtmosphereInput::default()
+        });
+        assert_eq!(sky.sky_kind, VanillaSkyKind::None, "{fog_override:?}");
+    }
+    // Water does not block the sky disc in vanilla.
+    let water = resolve_vanilla_sky(VanillaAtmosphereInput {
+        fog_override: VanillaFogOverride::Underwater {
+            biome_tint: [0.2, 0.45, 0.8],
+            depth_blocks: 12.0,
+        },
+        ..VanillaAtmosphereInput::default()
+    });
+    assert_eq!(water.sky_kind, VanillaSkyKind::Normal);
+    close_rgb(
+        water.fog_rgb,
+        megu_kernel::VANILLA_PLAINS_WATER_FOG_RGB,
+        1.0e-5,
+    );
+}
+
+#[test]
+fn fog_range_keeps_the_32_block_render_distance_floor() {
+    // `LevelRenderer.renderLevel` floors the render distance at 32 blocks
+    // before `setupFog`, so a one-chunk view still fogs over 32 blocks.
+    let tiny = resolve_vanilla_sky(VanillaAtmosphereInput {
+        render_distance_blocks: 16.0,
+        ..VanillaAtmosphereInput::default()
+    });
+    assert_eq!(tiny.fog_range, (28.0, 32.0));
+    let tiny_nether = resolve_vanilla_sky(VanillaAtmosphereInput {
+        dimension: VanillaDimension::Nether,
+        render_distance_blocks: 0.0,
+        ..VanillaAtmosphereInput::default()
+    });
+    assert_eq!(tiny_nether.fog_range, (1.6, 16.0));
+}
+
+#[test]
+fn sky_dome_shader_reads_the_vanilla_lanes_not_a_frozen_palette() {
+    let sky = megu_client_mesh::builtin_shadow_wgsl::MEGU_SKY_ATMOSPHERE_WGSL;
+    // The vanilla colour lane, the dimension branch, and the removal of the
+    // frozen plains palette are all wiring, not a comment.
+    assert!(sky.contains("@group(0) @binding(1) var<uniform> sky_frame: SkyFrame;"));
+    assert!(sky.contains("var color = SkyColor(srgb_to_linear_rgb(sky_frame.color.rgb));"));
+    assert!(sky.contains("if (sky_frame.color.a >= 0.5) {"));
+    assert!(!sky.contains("day_zenith"));
+    assert!(!sky.contains("day_horizon"));
+    // The dome's artistic veils are tier-gated, so tier 0 is exactly vanilla.
+    assert!(sky.contains("if (shadow.render_params.x >= 1.0) {"));
+
+    // The composed terrain and lit WGSL replace `max(linear, exponential)`
+    // with vanilla's smoothstep over the cylindrical metric.
+    for source in [
+        megu_client_gpu::subworld_render::COMPOSITE_TERRAIN_WGSL,
+        megu_client_gpu::subworld_render::COMPOSITE_LIT_WGSL,
+    ] {
+        assert!(source.contains("smoothstep(frame.fog_start, frame.fog_end, dist)"));
+        assert!(!source.contains("max(linear, expo)"));
+    }
 }

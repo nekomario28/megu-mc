@@ -11,10 +11,18 @@
 //! instead of snapping back to the previous target. Teleports beyond
 //! [`TELEPORT_DISTANCE_SQ`] snap instead of streaking.
 //!
-//! [`evaluate_sky_and_fog`] reproduces the vanilla 1.21.1 overworld sky colour,
-//! star brightness, weather darkening and fluid/blindness fog distances, plus
-//! smooth biome-fog colour blending across biome borders. All inputs are plain
-//! values; the function is total (non-finite inputs are sanitized to zero).
+//! [`vanilla_sky_color`] is the live `ClientLevel.getSkyColor` producer,
+//! [`vanilla_fog_color`] the live `FogRenderer.setupColor` producer and
+//! [`vanilla_fog_distances`] the `setupFog` ranges; together they feed the
+//! frame fog colour, the clear colour and the sky dome. [`vanilla_fog_factor`]
+//! and [`vanilla_fog_distance`] are the `fog.glsl` smoothstep and metric the
+//! terrain shader shades with.
+//!
+//! [`evaluate_sky_and_fog`] is the older invented-shape model kept for the
+//! `megu_sky_fog_eval` C ABI: it reproduces star brightness, weather
+//! darkening and fluid/blindness fog distances, plus smooth biome-fog colour
+//! blending across biome borders, from plain values and total over
+//! non-finite inputs. The live frame no longer reads it.
 
 use crate::Error;
 use std::collections::HashMap;
@@ -373,9 +381,14 @@ pub enum VanillaFogKind {
 /// an order of magnitude: vanilla keeps lava at `0.25..1.0` for a normal
 /// player, powder snow at `0.0..2.0`, and only widens either to
 /// `-8.0..rd * 0.5` for a spectator.
+///
+/// `render_distance_blocks` carries the `Math.max(renderDistanceBlocks, 32.0)`
+/// floor `LevelRenderer.renderLevel` applies before it calls `setupFog`, so a
+/// three-chunk view still fogs over a 32-block cylinder instead of collapsing
+/// to a 12-block wall.
 pub fn vanilla_fog_distances(kind: VanillaFogKind, render_distance_blocks: f32) -> (f32, f32) {
     let view = if render_distance_blocks.is_finite() {
-        render_distance_blocks.clamp(1.0, 4096.0)
+        render_distance_blocks.clamp(VANILLA_FOG_RENDER_DISTANCE_FLOOR, 4096.0)
     } else {
         128.0
     };
@@ -421,6 +434,345 @@ pub fn vanilla_fog_distances(kind: VanillaFogKind, render_distance_blocks: f32) 
         VanillaFogKind::Blindness => (5.0 * 0.25, 5.0),
         VanillaFogKind::Darkness => (15.0 * 0.75, 15.0),
     }
+}
+
+/// Vanilla `LevelRenderer.renderLevel` floor on the render distance it hands
+/// `FogRenderer.setupFog` (`Math.max(renderDistanceBlocks, 32.0f)`).
+pub const VANILLA_FOG_RENDER_DISTANCE_FLOOR: f32 = 32.0;
+
+/// Vanilla `LevelTimeAccess.getTimeOfDay` (`DimensionType.timeOfDay`).
+///
+/// `day_time` is the level day time in ticks. The phase carries the `-0.25`
+/// sunrise offset so noon lands on `0.0` and midnight on `0.5`, then averages
+/// the raw phase with `0.5 - cos(phase · π) / 2` — the sun's angular speed is
+/// not constant, so the raw phase alone is not the value vanilla compares
+/// `cos(tod · τ)` against. 1.21.1 ignores the partial tick here.
+pub fn vanilla_time_of_day(day_time: i64) -> f32 {
+    let phase = day_time as f64 / 24_000.0 - 0.25;
+    let phase = phase - phase.floor();
+    let eased = 0.5 - (phase * std::f64::consts::PI).cos() / 2.0;
+    ((phase * 2.0 + eased) / 3.0) as f32
+}
+
+/// Vanilla's daylight weight `Mth.clamp(Mth.cos(tod · τ) · 2 + 0.5, 0, 1)`:
+/// `1.0` at noon, `0.0` at midnight, `~0.93` at both sunrise and sunset.
+pub fn vanilla_day_brightness(time_of_day: f32) -> f32 {
+    let tod = if time_of_day.is_finite() {
+        time_of_day
+    } else {
+        0.0
+    };
+    ((tod * TAU).cos() * 2.0 + 0.5).clamp(0.0, 1.0)
+}
+
+/// Vanilla biome colours the sky/fog producer starts from.
+///
+/// These are the sRGB `BiomeSpecialEffects` bytes of the plains biome
+/// (`#78A7FF` sky, `#C0D8FF` fog, `#050533` water fog) — the same values the
+/// analytic sky shader froze into its palette. A biome-colour table feeds
+/// every other biome; until it lands these are the producer's only inputs.
+pub const VANILLA_PLAINS_SKY_RGB: [f32; 3] = [120.0 / 255.0, 167.0 / 255.0, 1.0];
+pub const VANILLA_PLAINS_FOG_RGB: [f32; 3] = [192.0 / 255.0, 216.0 / 255.0, 1.0];
+pub const VANILLA_PLAINS_WATER_FOG_RGB: [f32; 3] = [5.0 / 255.0, 5.0 / 255.0, 51.0 / 255.0];
+
+/// Dimension whose `DimensionSpecialEffects.getBrightnessDependentFogColor`
+/// scales the biome fog colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VanillaFogDimension {
+    Overworld,
+    Nether,
+    End,
+}
+
+/// `DimensionSpecialEffects.getBrightnessDependentFogColor`.
+///
+/// The Overworld lifts the biome fog colour with the daylight weight
+/// (`b · 0.94 + 0.06` on red/green, `b · 0.91 + 0.09` on blue), the Nether
+/// returns the colour untouched, and the End scales it by `0.15`.
+pub fn vanilla_brightness_dependent_fog_color(
+    dimension: VanillaFogDimension,
+    biome_fog_rgb: [f32; 3],
+    brightness: f32,
+) -> [f32; 3] {
+    let rgb = clean_rgb(biome_fog_rgb);
+    let b = level(brightness);
+    match dimension {
+        VanillaFogDimension::Overworld => [
+            rgb[0] * (b * 0.94 + 0.06),
+            rgb[1] * (b * 0.94 + 0.06),
+            rgb[2] * (b * 0.91 + 0.09),
+        ],
+        VanillaFogDimension::Nether => rgb,
+        VanillaFogDimension::End => scale_rgb(rgb, 0.15),
+    }
+}
+
+/// Vanilla `ClientLevel.getSkyColor` for an already biome-blended sky colour.
+///
+/// Vanilla samples the biome sky colour with a cubic eight-corner filter at
+/// `camera_pos - 2` scaled by `0.25`; the caller passes the blended colour in
+/// sRGB `0.0..=1.0` (the live path has one biome, so the filter degenerates).
+/// The daylight weight scales it, rain and thunder mix it toward its own
+/// luminance (`· 0.6` and `· 0.2` respectively, at `1 - level · 0.75`), and a
+/// live sky flash lifts it toward `(0.8, 0.8, 1.0)` at
+/// `min(remaining_ticks - partial, 1) · 0.45`.
+pub fn vanilla_sky_color(
+    biome_sky_rgb: [f32; 3],
+    time_of_day: f32,
+    rain_level: f32,
+    thunder_level: f32,
+    sky_flash_ticks: u32,
+    partial_tick: f32,
+) -> [f32; 3] {
+    let brightness = vanilla_day_brightness(time_of_day);
+    let mut rgb = scale_rgb(clean_rgb(biome_sky_rgb), brightness);
+    let luma = |c: [f32; 3]| c[0] * 0.3 + c[1] * 0.59 + c[2] * 0.11;
+    let rain = level(rain_level);
+    if rain > 0.0 {
+        let target = luma(rgb) * 0.6;
+        let keep = 1.0 - rain * 0.75;
+        rgb = lerp_rgb(rgb, [target; 3], 1.0 - keep);
+    }
+    let thunder = level(thunder_level);
+    if thunder > 0.0 {
+        let target = luma(rgb) * 0.2;
+        let keep = 1.0 - thunder * 0.75;
+        rgb = lerp_rgb(rgb, [target; 3], 1.0 - keep);
+    }
+    if sky_flash_ticks > 0 {
+        let partial = if partial_tick.is_finite() {
+            partial_tick.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let flash = (sky_flash_ticks as f32 - partial).clamp(0.0, 1.0) * 0.45;
+        rgb = [
+            rgb[0] * (1.0 - flash) + 0.8 * flash,
+            rgb[1] * (1.0 - flash) + 0.8 * flash,
+            rgb[2] * (1.0 - flash) + 1.0 * flash,
+        ];
+    }
+    rgb
+}
+
+/// The medium vanilla's `FogRenderer.setupColor` resolves fog colour for.
+///
+/// Each variant carries the inputs only its branch reads: the water branch
+/// lerps the biome water fog colour over its own five-second transition, while
+/// lava and powder snow are the fixed colours vanilla hardcodes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum VanillaFogMedium {
+    /// `FogType.NONE` — the biome fog colour through the dimension transform.
+    Air,
+    Water {
+        /// Biome `getWaterFogColor` on this side of a biome border.
+        water_fog_rgb: [f32; 3],
+        /// The colour in force when the biome last changed.
+        previous_water_fog_rgb: [f32; 3],
+        /// `Mth.clamp((now - biome_changed_time) / 5000, 0, 1)`.
+        blend: f32,
+    },
+    Lava,
+    /// `FogType.POWDER_SNOW`.
+    PowderSnow,
+}
+
+/// Inputs for [`vanilla_fog_color`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VanillaFogColorInput {
+    pub dimension: VanillaFogDimension,
+    pub medium: VanillaFogMedium,
+    /// Biome `getFogColor` on this side of a biome border, sRGB `0.0..=1.0`.
+    pub biome_fog_rgb: [f32; 3],
+    pub time_of_day: f32,
+    /// [`vanilla_sky_color`] for this frame.
+    pub sky_color: [f32; 3],
+    pub rain_level: f32,
+    pub thunder_level: f32,
+    /// `renderDistance` in chunks, as `setupColor` receives it.
+    pub render_distance_chunks: i32,
+    /// `DimensionSpecialEffects.getSunriseColor(time_of_day, partial)`, if the
+    /// dimension has one (`rgb` + alpha in lanes `0..=3`).
+    pub sunrise_color: Option<[f32; 4]>,
+    /// `camera.getLookVector()` dotted with `(tod > 0 ? -1 : 1, 0, 0)`.
+    pub view_dot_sunrise_axis: f32,
+    pub eye_y: f32,
+    pub min_build_y: i32,
+    /// `ClientLevelData.getClearColorScale()`.
+    pub clear_color_scale: f32,
+    /// `GameRenderer.darkenWorldAmount`.
+    pub darken_world: f32,
+    /// Water-vision / night-vision scale blending the fog toward
+    /// `min(1 / r, 1 / g, 1 / b)`; `0.0` leaves the colour alone.
+    pub vision_scale: f32,
+}
+
+impl Default for VanillaFogColorInput {
+    fn default() -> Self {
+        Self {
+            dimension: VanillaFogDimension::Overworld,
+            medium: VanillaFogMedium::Air,
+            biome_fog_rgb: VANILLA_PLAINS_FOG_RGB,
+            time_of_day: 0.0,
+            sky_color: VANILLA_PLAINS_SKY_RGB,
+            rain_level: 0.0,
+            thunder_level: 0.0,
+            render_distance_chunks: 12,
+            sunrise_color: None,
+            view_dot_sunrise_axis: 0.0,
+            eye_y: 64.0,
+            min_build_y: -64,
+            clear_color_scale: 1.0,
+            darken_world: 0.0,
+            vision_scale: 0.0,
+        }
+    }
+}
+
+/// Vanilla `FogRenderer.setupColor` — the fog/clear colour for one frame.
+///
+/// The medium selects the base colour, then the air branch mixes the sky
+/// colour in at `1 - (0.25 + 0.75 · rd / 32)^0.25` (so a short render distance
+/// reads mostly sky), rain and thunder scale each channel down, the void
+/// factor darkens inside the bottom block of the world, `darken_world`
+/// doubles the world-darkening into the fog, and the vision scale lifts the
+/// result toward full white. Vanilla's own `RenderSystem.clearColor` uses
+/// exactly this value at alpha `0`.
+pub fn vanilla_fog_color(input: &VanillaFogColorInput) -> [f32; 3] {
+    let mut fog = match input.medium {
+        VanillaFogMedium::Water {
+            water_fog_rgb,
+            previous_water_fog_rgb,
+            blend,
+        } => lerp_rgb(
+            clean_rgb(previous_water_fog_rgb),
+            clean_rgb(water_fog_rgb),
+            level(blend),
+        ),
+        VanillaFogMedium::Lava => [0.6, 0.1, 0.0],
+        VanillaFogMedium::PowderSnow => [0.623, 0.734, 0.785],
+        VanillaFogMedium::Air => {
+            let brightness = vanilla_day_brightness(input.time_of_day);
+            let sky = clean_rgb(input.sky_color);
+            let mut fog = vanilla_brightness_dependent_fog_color(
+                input.dimension,
+                input.biome_fog_rgb,
+                brightness,
+            );
+            let chunks = input.render_distance_chunks.max(0) as f32;
+            let sky_mix = 1.0 - (0.25 + 0.75 * chunks / 32.0).powf(0.25);
+            if chunks >= 4.0 {
+                if let Some(sunrise) = input.sunrise_color {
+                    let toward = if input.view_dot_sunrise_axis.is_finite() {
+                        input.view_dot_sunrise_axis.max(0.0)
+                    } else {
+                        0.0
+                    };
+                    if toward > 0.0 {
+                        let weight = toward * level(sunrise[3]);
+                        fog = [
+                            fog[0] * (1.0 - weight) + sunrise[0] * weight,
+                            fog[1] * (1.0 - weight) + sunrise[1] * weight,
+                            fog[2] * (1.0 - weight) + sunrise[2] * weight,
+                        ];
+                    }
+                }
+            }
+            fog = [
+                fog[0] + (sky[0] - fog[0]) * sky_mix,
+                fog[1] + (sky[1] - fog[1]) * sky_mix,
+                fog[2] + (sky[2] - fog[2]) * sky_mix,
+            ];
+            let rain = level(input.rain_level);
+            if rain > 0.0 {
+                fog[0] *= 1.0 - rain * 0.5;
+                fog[1] *= 1.0 - rain * 0.5;
+                fog[2] *= 1.0 - rain * 0.4;
+            }
+            let thunder = level(input.thunder_level);
+            if thunder > 0.0 {
+                let keep = 1.0 - thunder * 0.5;
+                fog = scale_rgb(fog, keep);
+            }
+            fog
+        }
+    };
+    let powder_snow = input.medium == VanillaFogMedium::PowderSnow;
+    let lava = input.medium == VanillaFogMedium::Lava;
+    if !lava && !powder_snow {
+        let eye = if input.eye_y.is_finite() {
+            input.eye_y
+        } else {
+            0.0
+        };
+        let clear_scale = if input.clear_color_scale.is_finite() {
+            input.clear_color_scale
+        } else {
+            1.0
+        };
+        let void = (eye - input.min_build_y as f32) * clear_scale;
+        if void < 1.0 {
+            let void = void.clamp(0.0, 1.0);
+            fog = scale_rgb(fog, void * void);
+        }
+    }
+    let darken = if input.darken_world.is_finite() {
+        input.darken_world.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if darken > 0.0 {
+        fog = [
+            fog[0] * (1.0 - darken) + fog[0] * 0.7 * darken,
+            fog[1] * (1.0 - darken) + fog[1] * 0.6 * darken,
+            fog[2] * (1.0 - darken) + fog[2] * 0.6 * darken,
+        ];
+    }
+    if fog.iter().all(|channel| *channel != 0.0) {
+        let vision = if input.vision_scale.is_finite() {
+            input.vision_scale.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if vision > 0.0 {
+            let lift = (1.0 / fog[0]).min(1.0 / fog[1]).min(1.0 / fog[2]);
+            fog = [
+                fog[0] * (1.0 - vision) + fog[0] * lift * vision,
+                fog[1] * (1.0 - vision) + fog[1] * lift * vision,
+                fog[2] * (1.0 - vision) + fog[2] * lift * vision,
+            ];
+        }
+    }
+    [fog[0].max(0.0), fog[1].max(0.0), fog[2].max(0.0)]
+}
+
+/// `FogShape` — which axis the fog metric measures along.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VanillaFogShape {
+    /// `length(pos)`: a sphere around the eye.
+    Spherical,
+    /// `max(length(pos.xz), |pos.y|)`: the vanilla `FOG_TERRAIN`/`FOG_SKY`
+    /// shape, a cylinder capped by the eye's height.
+    Cylindrical,
+}
+
+/// `fog.glsl` `fog_distance` between the eye and a world-space point.
+pub fn vanilla_fog_distance(offset: [f32; 3], shape: VanillaFogShape) -> f32 {
+    let x = clean(offset[0]);
+    let y = clean(offset[1]);
+    let z = clean(offset[2]);
+    match shape {
+        VanillaFogShape::Spherical => (x * x + y * y + z * z).sqrt(),
+        VanillaFogShape::Cylindrical => (x * x + z * z).sqrt().max(y.abs()),
+    }
+}
+
+/// `fog.glsl` `linear_fog`: the smoothstep vanilla applies over
+/// `fog_start..fog_end`. `0.0` before the start plane, `1.0` past the end.
+pub fn vanilla_fog_factor(distance: f32, start: f32, end: f32) -> f32 {
+    let d = clean(distance);
+    let t = ((d - start) / (end - start).max(f32::MIN_POSITIVE)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 fn clean(v: f32) -> f32 {
@@ -940,5 +1292,335 @@ mod tests {
         // Non-finite view distances fall back instead of poisoning the range.
         let fallback = vanilla_fog_distances(VanillaFogKind::Air { thick_fog: false }, f32::NAN);
         assert!(fallback.0.is_finite() && fallback.1.is_finite());
+    }
+
+    fn rgb_close(actual: [f32; 3], expected: [f32; 3], tol: f32) {
+        for i in 0..3 {
+            assert!(
+                (actual[i] - expected[i]).abs() < tol,
+                "expected {expected:?}, got {actual:?} (channel {i})"
+            );
+        }
+    }
+
+    #[test]
+    fn time_of_day_parks_noon_at_zero_and_midnight_at_half() {
+        // `DimensionType.timeOfDay`: noon is `0.0`, midnight `0.5`, and the
+        // cosine easing makes sunrise and sunset symmetric.
+        assert!(vanilla_time_of_day(6_000).abs() < 1.0e-6);
+        assert!((vanilla_time_of_day(18_000) - 0.5).abs() < 1.0e-6);
+        let sunrise = vanilla_time_of_day(0);
+        let sunset = vanilla_time_of_day(12_000);
+        // The raw phase is not mirror-symmetric (the cosine easing shifts it),
+        // but the daylight weight vanilla compares is.
+        assert!((sunrise - sunset).abs() > 0.5);
+        assert!((vanilla_day_brightness(sunrise) - vanilla_day_brightness(sunset)).abs() < 1.0e-5);
+        // The offset survives whole days and negative day times.
+        assert!((vanilla_time_of_day(30_000) - vanilla_time_of_day(6_000)).abs() < 1.0e-6);
+        assert!((vanilla_time_of_day(-18_000) - vanilla_time_of_day(6_000)).abs() < 1.0e-6);
+        // Daylight weight: 1.0 at noon, 0.0 at midnight, ~0.93 at the crossing.
+        assert!((vanilla_day_brightness(vanilla_time_of_day(6_000)) - 1.0).abs() < 1.0e-6);
+        assert!(vanilla_day_brightness(vanilla_time_of_day(18_000)) < 1.0e-6);
+        let crossing = vanilla_day_brightness(vanilla_time_of_day(12_000));
+        assert!((crossing - 0.9310).abs() < 1.0e-3, "{crossing}");
+    }
+
+    #[test]
+    fn sky_color_is_biome_and_weather_driven() {
+        let noon = vanilla_time_of_day(6_000);
+        let midnight = vanilla_time_of_day(18_000);
+        // Noon is the biome sky colour verbatim.
+        let plains = vanilla_sky_color(VANILLA_PLAINS_SKY_RGB, noon, 0.0, 0.0, 0, 0.0);
+        rgb_close(plains, VANILLA_PLAINS_SKY_RGB, 1.0e-6);
+        // Midnight is black: the daylight weight reaches zero.
+        let night = vanilla_sky_color(VANILLA_PLAINS_SKY_RGB, midnight, 0.0, 0.0, 0, 0.0);
+        rgb_close(night, [0.0; 3], 1.0e-6);
+        // Two biomes at the same time of day must differ — the frozen palette
+        // the analytic dome used could not.
+        let swamp = [0.243, 0.275, 0.631];
+        let swamp_sky = vanilla_sky_color(swamp, noon, 0.0, 0.0, 0, 0.0);
+        assert!((plains[2] - swamp_sky[2]).abs() > 0.3);
+        // Rain keeps `1 - rain · 0.75` of the colour and lands the rest on
+        // `luma · 0.6`.
+        let rainy = vanilla_sky_color(VANILLA_PLAINS_SKY_RGB, noon, 1.0, 0.0, 0, 0.0);
+        let luma = plains[0] * 0.3 + plains[1] * 0.59 + plains[2] * 0.11;
+        let keep = 1.0 - 0.75;
+        rgb_close(
+            rainy,
+            [
+                plains[0] * keep + luma * 0.6 * (1.0 - keep),
+                plains[1] * keep + luma * 0.6 * (1.0 - keep),
+                plains[2] * keep + luma * 0.6 * (1.0 - keep),
+            ],
+            1.0e-5,
+        );
+        assert!(rainy[2] < plains[2]);
+        // Thunder then takes the same shape toward `luma · 0.2`.
+        let storm = vanilla_sky_color(VANILLA_PLAINS_SKY_RGB, noon, 1.0, 1.0, 0, 0.0);
+        let storm_luma = rainy[0] * 0.3 + rainy[1] * 0.59 + rainy[2] * 0.11;
+        let storm_expected = [
+            rainy[0] * keep + storm_luma * 0.2 * (1.0 - keep),
+            rainy[1] * keep + storm_luma * 0.2 * (1.0 - keep),
+            rainy[2] * keep + storm_luma * 0.2 * (1.0 - keep),
+        ];
+        rgb_close(storm, storm_expected, 1.0e-5);
+        // A live flash lifts toward `(0.8, 0.8, 1.0)` at `min(ticks - partial, 1) · 0.45`.
+        let flash = vanilla_sky_color(VANILLA_PLAINS_SKY_RGB, noon, 0.0, 0.0, 3, 0.0);
+        let flash_weight = 0.45;
+        rgb_close(
+            flash,
+            [
+                plains[0] * (1.0 - flash_weight) + 0.8 * flash_weight,
+                plains[1] * (1.0 - flash_weight) + 0.8 * flash_weight,
+                plains[2] * (1.0 - flash_weight) + flash_weight,
+            ],
+            1.0e-5,
+        );
+        assert!((flash[2] - 1.0).abs() < 1.0e-5);
+        // Partial ticks walk the flash back out and clamp at zero.
+        let fading = vanilla_sky_color(VANILLA_PLAINS_SKY_RGB, noon, 0.0, 0.0, 1, 0.5);
+        let weight = 0.5 * 0.45;
+        rgb_close(
+            fading,
+            [
+                plains[0] * (1.0 - weight) + 0.8 * weight,
+                plains[1] * (1.0 - weight) + 0.8 * weight,
+                plains[2] * (1.0 - weight) + weight,
+            ],
+            1.0e-5,
+        );
+        // A flash whose remaining ticks are already spent contributes nothing.
+        assert_eq!(
+            vanilla_sky_color(VANILLA_PLAINS_SKY_RGB, noon, 0.0, 0.0, 1, 9.0),
+            plains
+        );
+    }
+
+    #[test]
+    fn brightness_dependent_fog_color_is_per_dimension() {
+        let fog = [0.5, 0.6, 0.8];
+        // Overworld: `b · 0.94 + 0.06` on red/green, `b · 0.91 + 0.09` on blue.
+        rgb_close(
+            vanilla_brightness_dependent_fog_color(VanillaFogDimension::Overworld, fog, 1.0),
+            [0.5, 0.6, 0.8],
+            1.0e-6,
+        );
+        rgb_close(
+            vanilla_brightness_dependent_fog_color(VanillaFogDimension::Overworld, fog, 0.0),
+            [0.03, 0.036, 0.072],
+            1.0e-6,
+        );
+        // Nether is the identity, the End is `× 0.15`.
+        rgb_close(
+            vanilla_brightness_dependent_fog_color(VanillaFogDimension::Nether, fog, 0.0),
+            fog,
+            1.0e-6,
+        );
+        rgb_close(
+            vanilla_brightness_dependent_fog_color(VanillaFogDimension::End, fog, 1.0),
+            [0.075, 0.09, 0.12],
+            1.0e-6,
+        );
+    }
+
+    #[test]
+    fn fog_color_mixes_sky_by_render_distance() {
+        let noon = vanilla_time_of_day(6_000);
+        let sky = vanilla_sky_color(VANILLA_PLAINS_SKY_RGB, noon, 0.0, 0.0, 0, 0.0);
+        let fog = VANILLA_PLAINS_FOG_RGB;
+        // At `rd >= 32` the sky mix is `1 - (0.25 + 0.75)^0.25 ~= 0`, so the
+        // colour is the brightness-scaled biome fog colour.
+        let long_view = vanilla_fog_color(&VanillaFogColorInput {
+            time_of_day: noon,
+            sky_color: sky,
+            render_distance_chunks: 32,
+            eye_y: 64.0,
+            min_build_y: -64,
+            ..VanillaFogColorInput::default()
+        });
+        rgb_close(long_view, fog, 1.0e-5);
+        // A four-chunk view reads mostly sky: `1 - (0.25 + 0.09375)^0.25`.
+        let short_view = vanilla_fog_color(&VanillaFogColorInput {
+            time_of_day: noon,
+            sky_color: sky,
+            render_distance_chunks: 4,
+            eye_y: 64.0,
+            min_build_y: -64,
+            ..VanillaFogColorInput::default()
+        });
+        let mix = 1.0 - (0.25 + 0.75 * 4.0 / 32.0f32).powf(0.25);
+        let expected = [
+            fog[0] + (sky[0] - fog[0]) * mix,
+            fog[1] + (sky[1] - fog[1]) * mix,
+            fog[2] + (sky[2] - fog[2]) * mix,
+        ];
+        rgb_close(short_view, expected, 1.0e-5);
+        // Changing only the biome fog colour changes the result.
+        let red_biome = vanilla_fog_color(&VanillaFogColorInput {
+            time_of_day: noon,
+            sky_color: sky,
+            biome_fog_rgb: [0.9, 0.1, 0.1],
+            render_distance_chunks: 32,
+            eye_y: 64.0,
+            min_build_y: -64,
+            ..VanillaFogColorInput::default()
+        });
+        rgb_close(red_biome, [0.9, 0.1, 0.1], 1.0e-5);
+        assert!(red_biome[1] < long_view[1]);
+    }
+
+    #[test]
+    fn fog_color_keeps_the_nether_identity_and_medium_colours() {
+        let noon = vanilla_time_of_day(6_000);
+        let fog = [0.4, 0.2, 0.2];
+        let nether = vanilla_fog_color(&VanillaFogColorInput {
+            dimension: VanillaFogDimension::Nether,
+            time_of_day: noon,
+            biome_fog_rgb: fog,
+            sky_color: [0.0; 3],
+            render_distance_chunks: 32,
+            eye_y: 64.0,
+            min_build_y: -64,
+            ..VanillaFogColorInput::default()
+        });
+        // Nether `getBrightnessDependentFogColor` is the identity, so the
+        // Overworld's `0.94/0.91` scale must never reach it.
+        rgb_close(nether, fog, 1.0e-5);
+        // Lava and powder snow are vanilla's fixed colours.
+        let lava = vanilla_fog_color(&VanillaFogColorInput {
+            medium: VanillaFogMedium::Lava,
+            time_of_day: noon,
+            eye_y: 64.0,
+            min_build_y: -64,
+            ..VanillaFogColorInput::default()
+        });
+        rgb_close(lava, [0.6, 0.1, 0.0], 1.0e-6);
+        let snow = vanilla_fog_color(&VanillaFogColorInput {
+            medium: VanillaFogMedium::PowderSnow,
+            time_of_day: noon,
+            eye_y: 64.0,
+            min_build_y: -64,
+            ..VanillaFogColorInput::default()
+        });
+        rgb_close(snow, [0.623, 0.734, 0.785], 1.0e-6);
+        // Water lerps the previous colour toward the new one, then divides by
+        // 255 in vanilla; the caller supplies `0.0..=1.0` directly here.
+        let water = vanilla_fog_color(&VanillaFogColorInput {
+            medium: VanillaFogMedium::Water {
+                water_fog_rgb: [0.2, 0.3, 0.9],
+                previous_water_fog_rgb: [0.0, 0.0, 0.4],
+                blend: 0.5,
+            },
+            time_of_day: noon,
+            eye_y: 64.0,
+            min_build_y: -64,
+            ..VanillaFogColorInput::default()
+        });
+        rgb_close(water, [0.1, 0.15, 0.65], 1.0e-6);
+    }
+
+    #[test]
+    fn fog_color_applies_rain_thunder_darken_and_void() {
+        let noon = vanilla_time_of_day(6_000);
+        let sky = vanilla_sky_color(VANILLA_PLAINS_SKY_RGB, noon, 0.0, 0.0, 0, 0.0);
+        let base = VanillaFogColorInput {
+            time_of_day: noon,
+            sky_color: sky,
+            render_distance_chunks: 32,
+            eye_y: 64.0,
+            min_build_y: -64,
+            ..VanillaFogColorInput::default()
+        };
+        let clear = vanilla_fog_color(&base);
+        // Rain scales red/green by `1 - rain · 0.5` and blue by `1 - rain · 0.4`.
+        let rainy = vanilla_fog_color(&VanillaFogColorInput {
+            rain_level: 1.0,
+            ..base
+        });
+        rgb_close(
+            rainy,
+            [clear[0] * 0.5, clear[1] * 0.5, clear[2] * 0.6],
+            1.0e-5,
+        );
+        // Thunder scales every channel by `1 - thunder · 0.5`.
+        let storm = vanilla_fog_color(&VanillaFogColorInput {
+            thunder_level: 1.0,
+            ..base
+        });
+        rgb_close(
+            storm,
+            [clear[0] * 0.5, clear[1] * 0.5, clear[2] * 0.5],
+            1.0e-5,
+        );
+        // `darkenWorldAmount` doubles into the fog at `0.7/0.6/0.6`.
+        let dark = vanilla_fog_color(&VanillaFogColorInput {
+            darken_world: 1.0,
+            ..base
+        });
+        rgb_close(
+            dark,
+            [clear[0] * 0.7, clear[1] * 0.6, clear[2] * 0.6],
+            1.0e-5,
+        );
+        // The void factor is `clamp(eye_y - min_build_y, 0, 1)^2`: fog is
+        // untouched inside the world and black at the minimum build height.
+        let in_world = vanilla_fog_color(&VanillaFogColorInput {
+            eye_y: -60.0,
+            ..base
+        });
+        assert!(in_world.iter().all(|c| *c > 0.0));
+        let void = vanilla_fog_color(&VanillaFogColorInput {
+            eye_y: -64.0,
+            ..base
+        });
+        rgb_close(void, [0.0; 3], 1.0e-6);
+        // The vision scale lifts toward full white.
+        let lit = vanilla_fog_color(&VanillaFogColorInput {
+            vision_scale: 1.0,
+            ..base
+        });
+        let lift = (1.0 / clear[0]).min(1.0 / clear[1]).min(1.0 / clear[2]);
+        rgb_close(
+            lit,
+            [clear[0] * lift, clear[1] * lift, clear[2] * lift],
+            1.0e-5,
+        );
+    }
+
+    #[test]
+    fn fog_curve_is_a_smoothstep_over_the_vanilla_metric() {
+        let start = 100.0;
+        let end = 200.0;
+        assert_eq!(vanilla_fog_factor(start, start, end), 0.0);
+        assert_eq!(vanilla_fog_factor(end, start, end), 1.0);
+        assert_eq!(vanilla_fog_factor(0.0, start, end), 0.0);
+        assert_eq!(vanilla_fog_factor(1.0e6, start, end), 1.0);
+        let mid = vanilla_fog_factor(150.0, start, end);
+        assert!((mid - 0.5).abs() < 1.0e-6, "{mid}");
+        // A degenerate window stays finite instead of dividing by zero.
+        assert!(vanilla_fog_factor(10.0, 5.0, 5.0).is_finite());
+        // The metric is `length` for a sphere and `max(length(xz), |y|)` for
+        // the vanilla terrain cylinder: a point 100 up is exactly 100 away.
+        let up = [0.0, 100.0, 0.0];
+        assert!((vanilla_fog_distance(up, VanillaFogShape::Spherical) - 100.0).abs() < 1.0e-5);
+        assert!((vanilla_fog_distance(up, VanillaFogShape::Cylindrical) - 100.0).abs() < 1.0e-5);
+        // On the horizontal plane the two agree; off it the cylinder does not
+        // grow the way the sphere does.
+        assert!(
+            (vanilla_fog_distance([3.0, 0.0, 4.0], VanillaFogShape::Cylindrical) - 5.0).abs()
+                < 1.0e-6
+        );
+        let corner = [30.0, 40.0, 0.0];
+        assert!((vanilla_fog_distance(corner, VanillaFogShape::Spherical) - 50.0).abs() < 1.0e-5);
+        assert!((vanilla_fog_distance(corner, VanillaFogShape::Cylindrical) - 40.0).abs() < 1.0e-5);
+        // The 32-block floor: a three-chunk view still fogs over 32 blocks.
+        assert_eq!(
+            vanilla_fog_distances(VanillaFogKind::Air { thick_fog: false }, 16.0),
+            (28.0, 32.0)
+        );
+        assert_eq!(
+            vanilla_fog_distances(VanillaFogKind::Air { thick_fog: false }, 0.0),
+            (28.0, 32.0)
+        );
     }
 }

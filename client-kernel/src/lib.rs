@@ -33,10 +33,15 @@ use megu_core::nbt;
 
 pub use command::{CommandDispatcher, CommandParse, Suggestions};
 pub use entity_interp::{
-    evaluate_sky_and_fog, lerp_angle_deg, wrap_angle_deg, EntityInterpolationTable,
-    InterpolatedPose, SkyFogInput, SkyFogOutput, INTERP_UPDATE_POSITION, INTERP_UPDATE_REMOVE,
-    INTERP_UPDATE_ROTATION, INTERP_UPDATE_SNAP, MAX_INTERP_ENTITIES, MAX_INTERP_STEPS,
-    TELEPORT_DISTANCE_SQ,
+    evaluate_sky_and_fog, lerp_angle_deg, vanilla_brightness_dependent_fog_color,
+    vanilla_day_brightness, vanilla_fog_color, vanilla_fog_distance, vanilla_fog_distances,
+    vanilla_fog_factor, vanilla_sky_color, vanilla_time_of_day, wrap_angle_deg,
+    EntityInterpolationTable, InterpolatedPose, SkyFogInput, SkyFogOutput, VanillaFogColorInput,
+    VanillaFogDimension, VanillaFogKind, VanillaFogMedium, VanillaFogShape,
+    INTERP_UPDATE_POSITION, INTERP_UPDATE_REMOVE, INTERP_UPDATE_ROTATION, INTERP_UPDATE_SNAP,
+    MAX_INTERP_ENTITIES, MAX_INTERP_STEPS, TELEPORT_DISTANCE_SQ,
+    VANILLA_FOG_RENDER_DISTANCE_FLOOR, VANILLA_PLAINS_FOG_RGB, VANILLA_PLAINS_SKY_RGB,
+    VANILLA_PLAINS_WATER_FOG_RGB,
 };
 pub use light::{
     ChunkLightUpdate, ChunkLightUpdateMultiWord, LightEdit, LightEngine, LightFact, LightKind,

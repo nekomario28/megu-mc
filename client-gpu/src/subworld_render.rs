@@ -2038,9 +2038,9 @@ const _: () = assert!(
     "CompositeDrawUniforms must pack to the dynamic-offset stride"
 );
 
-/// Shared environment uniform: sun, hemisphere ambient, exponential fog
-/// density, and the underwater/cave depth tint the
-/// [`crate::atmosphere::BiomeAtmosphereBlender`] resolves each frame.
+/// Shared environment uniform: sun, hemisphere ambient, fog density/shape,
+/// and the underwater/cave depth tint the [`crate::atmosphere::BiomeAtmosphereBlender`]
+/// resolves each frame.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub struct CompositeEnvUniforms {
@@ -2048,7 +2048,9 @@ pub struct CompositeEnvUniforms {
     pub sun: [f32; 4],
     /// `rgb` = hemisphere ambient, `w` = exposure/brightness scale.
     pub ambient: [f32; 4],
-    /// `x` = exponential fog density, `yzw` reserved.
+    /// `x` = exponential fog density (the non-vanilla tier's term),
+    /// `y` = `1.0` enables that exponential term, `z` = `1.0` uses vanilla's
+    /// cylindrical `max(length(xz), |y|)` fog metric, `w` reserved.
     pub atmo: [f32; 4],
     /// `rgb` = depth tint color, `w` = depth tint strength.
     pub depth_tint: [f32; 4],
@@ -2489,17 +2491,22 @@ fn atlas_sample_rect(rect: vec4<f32>, anim: vec4<f32>, uv: vec2<f32>) -> vec4<f3
     return mix(cur, next, anim.y);
 }
 
-// Fog share the vertex stage computes once per vertex; the fragment stage
-// consumes the interpolated factor instead of `distance`/`exp` per pixel.
+// Vanilla `fog.glsl` fog share, once per vertex: `smoothstep` over the
+// cylindrical metric `max(length(xz), |y|)` for the terrain row and `length`
+// for a spherical one. `env.atmo.y` gates the retired non-vanilla
+// exponential term (`1 - exp(-d · density)`) so the vanilla path is a pure
+// smoothstep and an artistic tier can still opt in.
 fn fog_factor_at(world: vec3<f32>) -> f32 {
-    let dist = distance(world, frame.camera_pos);
-    let linear = clamp(
-        (dist - frame.fog_start) / max(frame.fog_end - frame.fog_start, 0.001),
-        0.0,
-        1.0,
-    );
-    let expo = 1.0 - exp(-dist * env.atmo.x);
-    return clamp(max(linear, expo), 0.0, 1.0);
+    let offset = world - frame.camera_pos;
+    var dist = length(offset);
+    if (env.atmo.z >= 0.5) {
+        dist = max(length(offset.xz), abs(offset.y));
+    }
+    var factor = smoothstep(frame.fog_start, frame.fog_end, dist);
+    if (env.atmo.y >= 0.5) {
+        factor = max(factor, 1.0 - exp(-dist * env.atmo.x));
+    }
+    return clamp(factor, 0.0, 1.0);
 }
 
 // Prefix mask over the first `count` of 64 dynamic lights (u64 as lo/hi).
@@ -3210,14 +3217,19 @@ fn lit_fs(in: LitFragment) -> @location(0) vec4<f32> {
         let dist_xz = length(in.world.xz - frame.camera_pos.xz);
         cloud_alpha *= 1.0 - smoothstep(60.0, 96.0, dist_xz);
     }
-    let dist = distance(in.world, frame.camera_pos);
-    let linear = clamp(
-        (dist - frame.fog_start) / max(frame.fog_end - frame.fog_start, 0.001),
-        0.0,
-        1.0,
-    );
-    let expo = 1.0 - exp(-dist * env.atmo.x);
-    color = mix(color, frame.fog_color, clamp(max(linear, expo), 0.0, 1.0));
+    // Vanilla `fog.glsl` shape: smoothstep over the cylindrical metric
+    // `max(length(xz), |y|)`; `env.atmo.y` gates the retired non-vanilla
+    // exponential term.
+    let offset = in.world - frame.camera_pos;
+    var dist = length(offset);
+    if (env.atmo.z >= 0.5) {
+        dist = max(length(offset.xz), abs(offset.y));
+    }
+    var fog_factor = smoothstep(frame.fog_start, frame.fog_end, dist);
+    if (env.atmo.y >= 0.5) {
+        fog_factor = max(fog_factor, 1.0 - exp(-dist * env.atmo.x));
+    }
+    color = mix(color, frame.fog_color, clamp(fog_factor, 0.0, 1.0));
     let fade = clamp(draw.params.x, 0.0, 1.0);
     color = mix(frame.fog_color, color, fade);
     return vec4<f32>(filmic(color), draw.params.y * fade * in.alpha * cloud_alpha * texel.a);
@@ -3338,14 +3350,19 @@ fn lit_fs(in: LitFragment) -> @location(0) vec4<f32> {
         let dist_xz = length(in.world.xz - frame.camera_pos.xz);
         cloud_alpha *= 1.0 - smoothstep(60.0, 96.0, dist_xz);
     }
-    let dist = distance(in.world, frame.camera_pos);
-    let linear = clamp(
-        (dist - frame.fog_start) / max(frame.fog_end - frame.fog_start, 0.001),
-        0.0,
-        1.0,
-    );
-    let expo = 1.0 - exp(-dist * env.atmo.x);
-    color = mix(color, frame.fog_color, clamp(max(linear, expo), 0.0, 1.0));
+    // Vanilla `fog.glsl` shape: smoothstep over the cylindrical metric
+    // `max(length(xz), |y|)`; `env.atmo.y` gates the retired non-vanilla
+    // exponential term.
+    let offset = in.world - frame.camera_pos;
+    var dist = length(offset);
+    if (env.atmo.z >= 0.5) {
+        dist = max(length(offset.xz), abs(offset.y));
+    }
+    var fog_factor = smoothstep(frame.fog_start, frame.fog_end, dist);
+    if (env.atmo.y >= 0.5) {
+        fog_factor = max(fog_factor, 1.0 - exp(-dist * env.atmo.x));
+    }
+    color = mix(color, frame.fog_color, clamp(fog_factor, 0.0, 1.0));
     let fade = clamp(draw.params.x, 0.0, 1.0);
     color = mix(frame.fog_color, color, fade);
     return vec4<f32>(filmic(color), draw.params.y * fade * in.alpha * cloud_alpha * texel.a);

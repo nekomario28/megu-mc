@@ -59,7 +59,7 @@ use megu_core::render_cs::{
     ResourceDesc, SectionRenderMetadata, SectionVisBits,
 };
 use megu_kernel::debug_chords::DebugLine;
-use megu_kernel::entity_interp::{evaluate_sky_and_fog, SkyFogInput, SkyFogOutput};
+use megu_kernel::entity_interp::SkyFogOutput;
 use megu_ui::draw::{font_atlas_rgba, UiMesh, UiRect, FONT_ATLAS_HEIGHT, FONT_ATLAS_WIDTH};
 use megu_ui::state::{HudMap, HudMapIcon};
 
@@ -510,6 +510,43 @@ pub struct FrameUniforms {
     pub fog_color: [f32; 3],
     pub fog_end: f32,
     pub _pad: [f32; 4],
+}
+
+/// `sky_frame` uniform (binding 1 of the sky dome's group 0): the vanilla
+/// `ClientLevel.getSkyColor` the dome tints with, plus the
+/// `LevelRenderer.renderSky` dimension branch.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct SkyFrameUniforms {
+    /// `rgb` = `getSkyColor` in sRGB `0.0..=1.0` (the dome converts to
+    /// linear), `a` = sky kind: `0` Overworld dome, `1` draw nothing (Nether
+    /// or a sky-blocking medium), `2` End cube only.
+    color: [f32; 4],
+}
+
+/// `sky_frame.color.a` lanes: the dome draws only for `0.0`; `1.0` is the
+/// `SkyType.NONE` / sky-blocking-medium branch and `2.0` leaves the End cube
+/// to `world_env_pass`.
+const SKY_KIND_NONE: f32 = 1.0;
+const SKY_KIND_END: f32 = 2.0;
+
+/// Lowest block Y of the 1.21.1 Overworld/Nether height limits — the
+/// `setupColor` void factor measures the eye against it.
+const VANILLA_MIN_BUILD_Y: i32 = -64;
+
+/// The `SkyFogOutput` the frame UBO, the clear colour and the sky dome are all
+/// built from, resolved once per frame.
+fn frame_sky_output(state: &crate::atmosphere::VanillaSkyState, day_time: i64) -> SkyFogOutput {
+    SkyFogOutput {
+        celestial_angle: day_time.rem_euclid(24_000) as f32 / 24_000.0,
+        star_brightness: crate::world_env_pass::vanilla_star_brightness(
+            day_time.rem_euclid(24_000) as u64,
+        ),
+        sky_rgb: state.sky_rgb,
+        fog_rgb: state.fog_rgb,
+        fog_start: state.fog_range.0,
+        fog_end: state.fog_range.1,
+    }
 }
 
 /// `section` uniform for both terrain WGSL modules (32 B).
@@ -3419,6 +3456,9 @@ pub struct GpuRenderer {
     depth_size: (u32, u32),
     /// Camera last submitted by the regular window/offscreen entry point.
     window_camera: Cell<Option<Camera>>,
+    /// Vanilla sky/fog state [`Self::set_camera`] resolved for this frame —
+    /// the single producer both the frame UBO and the sky dome read.
+    frame_sky: Option<crate::atmosphere::VanillaSkyState>,
     scene: Option<TerrainBuffers>,
     live_sections: HashMap<SectionCoord, LiveTerrainSection>,
     /// Resident sections carrying decoded water geometry — incremented
@@ -3979,6 +4019,13 @@ pub struct GpuRenderer {
     world_env_dimension_kind: u8,
     draw_textured_cloud_deck: bool,
     world_env_rain_level: f32,
+    /// Vanilla `Level.getThunderLevel(partial)`, already rain-scaled.
+    world_env_thunder_level: f32,
+    /// Vanilla `ClientLevel.getSkyFlashTime()`, the remaining flash ticks.
+    world_env_sky_flash_ticks: u32,
+    /// `physics_state.eye_in_water` — selects `FogType.WATER` for the fog
+    /// colour and range.
+    world_env_eye_in_water: bool,
     world_env_snowy: bool,
     world_env_moon_phase: u8,
     world_env_sun_dir: [f32; 3],
@@ -7509,6 +7556,8 @@ pub const SKY_DEPTH_COMPARE: wgpu::CompareFunction = wgpu::CompareFunction::Equa
 struct SkyGpu {
     pipeline: wgpu::RenderPipeline,
     uniform: wgpu::Buffer,
+    /// Vanilla sky colour + dimension branch (binding 1).
+    frame: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
 }
 
@@ -7524,18 +7573,35 @@ impl SkyGpu {
             .device
             .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("sky-shadow-layout"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(
-                            std::mem::size_of::<ShadowUniforms>() as u64,
-                        ),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: wgpu::BufferSize::new(
+                                std::mem::size_of::<ShadowUniforms>() as u64,
+                            ),
+                        },
+                        count: None,
                     },
-                    count: None,
-                }],
+                    // The vanilla sky colour + dimension branch the dome
+                    // shades from. Dedicated to this pass so the shared
+                    // shadow uniform keeps its layout.
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: wgpu::BufferSize::new(
+                                std::mem::size_of::<SkyFrameUniforms>() as u64,
+                            ),
+                        },
+                        count: None,
+                    },
+                ],
             });
         let pipeline_layout = ctx
             .device
@@ -7590,17 +7656,30 @@ impl SkyGpu {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let frame = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sky-frame-uniform"),
+            size: std::mem::size_of::<SkyFrameUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("sky-shadow-bind-group"),
             layout: &layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: frame.as_entire_binding(),
+                },
+            ],
         });
         Self {
             pipeline,
             uniform,
+            frame,
             bind_group,
         }
     }
@@ -8566,6 +8645,7 @@ impl GpuRenderer {
             depth_view: None,
             depth_size: (0, 0),
             window_camera: Cell::new(None),
+            frame_sky: None,
             scene: None,
             live_sections: HashMap::new(),
             water_sections: 0,
@@ -8790,6 +8870,9 @@ impl GpuRenderer {
             world_env_dimension_kind: 0,
             draw_textured_cloud_deck: true,
             world_env_rain_level: 0.0,
+            world_env_thunder_level: 0.0,
+            world_env_sky_flash_ticks: 0,
+            world_env_eye_in_water: false,
             world_env_snowy: false,
             world_env_moon_phase: 0,
             world_env_sun_dir: [0.0; 3],
@@ -8979,10 +9062,22 @@ impl GpuRenderer {
         pass.upload_surface_texture(&self.ctx.device, &self.ctx.queue, width, height, rgba);
     }
 
+    /// Push the live world environment for one frame.
+    ///
+    /// `thunder_level` is vanilla's already rain-scaled
+    /// `Level.getThunderLevel(partial)`; `sky_flash_ticks` is
+    /// `ClientLevel.getSkyFlashTime()`; `eye_in_water` is
+    /// `physics_state.eye_in_water`. All three reach the vanilla sky/fog
+    /// colour and range producer, which is why they ride this setter instead
+    /// of the light map.
+    #[allow(clippy::too_many_arguments)]
     pub fn set_world_env_frame(
         &mut self,
         dimension_kind: u8,
         rain_level: f32,
+        thunder_level: f32,
+        sky_flash_ticks: u32,
+        eye_in_water: bool,
         snowy: bool,
         moon_phase: u8,
         sun_dir: [f32; 3],
@@ -8994,6 +9089,13 @@ impl GpuRenderer {
         } else {
             0.0
         };
+        self.world_env_thunder_level = if thunder_level.is_finite() {
+            thunder_level.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.world_env_sky_flash_ticks = sky_flash_ticks;
+        self.world_env_eye_in_water = eye_in_water;
         self.world_env_snowy = snowy;
         self.world_env_moon_phase = moon_phase;
         self.world_env_sun_dir = if sun_dir.iter().all(|v| v.is_finite()) {
@@ -12971,50 +13073,23 @@ impl GpuRenderer {
     ///
     /// The engine renders with the Vanilla clip planes: `near` pins to
     /// `0.05` and the far plane becomes the render distance × 4, so the
-    /// terrain skirt is never clipped at the fog wall. The fog range comes
-    /// from the live world clock, dimension and weather — never a
-    /// hardcoded clear noon.
+    /// terrain skirt is never clipped at the fog wall. The fog range and the
+    /// fog colour both come from the live world clock, dimension, weather and
+    /// medium through `FogRenderer.setupColor`/`setupFog` — never a hardcoded
+    /// clear noon, and never a second producer: [`Self::frame_sky`] carries
+    /// the resolved values into the composed pass, which no longer re-derives
+    /// them from the biome-atmosphere blender.
     pub fn set_camera(&mut self, camera: &Camera, aspect: f32) -> SkyFogOutput {
         // The window supplies the render distance in blocks; the fog and the
         // vanilla depth far both derive from it before normalization.
         let render_distance_blocks = camera.live_render_distance_blocks();
+        let eye_y = camera.position[1];
         let camera = camera.with_vanilla_clip_planes();
         self.window_camera.set(Some(camera));
         let day_time = self.live_day_time_ticks();
-        // The live dimension palette + `FogRenderer.setupFog` range, both
-        // from the resolver the sky pass shares — the dimension decides
-        // thick Nether fog, and the render distance (not the camera's depth
-        // far) sets the end plane.
-        let atmosphere = crate::atmosphere::resolve_vanilla_sky(
-            crate::atmosphere::VanillaAtmosphereInput {
-                dimension: self.live_vanilla_dimension(),
-                // `VanillaSkyState.moon_phase` is `day mod 8`, so the live
-                // moon phase is the day index.
-                day: i64::from(self.world_env_moon_phase),
-                time_of_day_ticks: day_time.rem_euclid(24_000) as u64,
-                rain_strength: self.world_env_rain_level,
-                snow_strength: 0.0,
-                lightning_flash: 0.0,
-                fog_override: crate::atmosphere::VanillaFogOverride::None,
-                render_distance_blocks,
-            },
-        );
-        let mut sky = evaluate_sky_and_fog(&SkyFogInput {
-            day_time,
-            rain_level: self.world_env_rain_level,
-            thunder_level: 0.0,
-            view_distance: render_distance_blocks,
-            biome_fog_color: atmosphere.atmosphere.fog_rgb,
-            biome_fog_color_next: atmosphere.atmosphere.fog_rgb,
-            biome_blend: 0.0,
-            underwater: false,
-            in_lava: false,
-            powder_snow: false,
-            blindness: 0.0,
-            darkness: 0.0,
-        });
-        sky.fog_start = atmosphere.fog_range.0;
-        sky.fog_end = atmosphere.fog_range.1;
+        let atmosphere = self.resolve_frame_sky(day_time, render_distance_blocks, eye_y);
+        self.frame_sky = Some(atmosphere);
+        let sky = frame_sky_output(&atmosphere, day_time);
         let uniforms = FrameUniforms {
             view_proj: camera.view_projection(aspect),
             camera_pos: camera.position,
@@ -13025,6 +13100,56 @@ impl GpuRenderer {
         };
         self.write_frame_ubo_dedup(&uniforms);
         sky
+    }
+
+    /// `ClientLevel.getSkyColor`, `FogRenderer.setupColor` and `setupFog` for
+    /// one frame — the single producer of the sky colour, fog colour and fog
+    /// range every downstream consumer reads. Both the window entry point and
+    /// the offscreen composed path call it, so the clear colour, the frame
+    /// UBO and the dome can never disagree.
+    fn resolve_frame_sky(
+        &self,
+        day_time: i64,
+        render_distance_blocks: f32,
+        eye_y: f32,
+    ) -> crate::atmosphere::VanillaSkyState {
+        crate::atmosphere::resolve_vanilla_sky(crate::atmosphere::VanillaAtmosphereInput {
+            dimension: self.live_vanilla_dimension(),
+            // `VanillaSkyState.moon_phase` is `day mod 8`, so the live
+            // moon phase is the day index.
+            day: i64::from(self.world_env_moon_phase),
+            time_of_day_ticks: day_time.rem_euclid(24_000) as u64,
+            rain_strength: self.world_env_rain_level,
+            snow_strength: 0.0,
+            lightning_flash: 0.0,
+            fog_override: self.live_vanilla_fog_override(),
+            render_distance_blocks,
+            thunder_strength: self.world_env_thunder_level,
+            sky_flash_ticks: self.world_env_sky_flash_ticks,
+            darken_world: self.light_darken_world,
+            eye_y: if eye_y.is_finite() { eye_y } else { 64.0 },
+            min_build_y: VANILLA_MIN_BUILD_Y,
+            clear_color_scale: 1.0,
+            ..crate::atmosphere::VanillaAtmosphereInput::default()
+        })
+    }
+
+    /// The medium vanilla `FogRenderer.setupColor` resolves fog colour for.
+    ///
+    /// Only the eye-in-water case has a live source (`physics_state`'s
+    /// `eye_in_water`). Lava and powder snow need an eye-fluid sample the
+    /// client does not carry yet, and the water-fog colour needs a biome
+    /// water-fog table, so those stay deferred rather than faked (audit
+    /// SKY-4/SKY-14).
+    fn live_vanilla_fog_override(&self) -> crate::atmosphere::VanillaFogOverride {
+        if self.world_env_eye_in_water {
+            crate::atmosphere::VanillaFogOverride::Underwater {
+                biome_tint: megu_kernel::VANILLA_PLAINS_WATER_FOG_RGB,
+                depth_blocks: 0.0,
+            }
+        } else {
+            crate::atmosphere::VanillaFogOverride::None
+        }
     }
 
     /// Byte-compared upload of `frame_ubo`: unchanged payload ⇒ no
@@ -14063,7 +14188,7 @@ impl GpuRenderer {
                 atmo.ambient_rgb[2],
                 f32::from(self.gamma_pct) / 100.0,
             ],
-            atmo: [atmo.fog_density, 0.0, 0.0, 0.0],
+            atmo: [atmo.fog_density, 0.0, 1.0, 0.0],
             depth_tint: [
                 atmo.depth_tint_rgb[0],
                 atmo.depth_tint_rgb[1],
@@ -14079,7 +14204,7 @@ impl GpuRenderer {
         self.write_frame_uniforms(
             &camera,
             aspect,
-            atmo.fog_rgb,
+            sky.fog_rgb,
             sky.fog_start,
             sky.fog_end,
             world_time_ticks,
@@ -14098,11 +14223,11 @@ impl GpuRenderer {
             + usize::from(self.entity_ber.is_some())
             + self.particle_draw_slots();
         self.ensure_draw_capacity(draws.max(8));
-        let clear_rgb = [
-            atmo.sky_horizon_rgb[0].max(atmo.fog_rgb[0] * 0.8),
-            atmo.sky_horizon_rgb[1].max(atmo.fog_rgb[1] * 0.8),
-            atmo.sky_horizon_rgb[2].max(atmo.fog_rgb[2] * 0.8),
-        ];
+        // Vanilla clears the world pass with `setupColor`'s fog colour at
+        // alpha 0 (`RenderSystem.clear(16640)` runs right after the fog
+        // setup), so the clear colour IS the fog colour — never a blend of an
+        // unrelated sky palette.
+        let clear_rgb = sky.fog_rgb;
         // `render_scale < 100%`: the world pass draws into the reduced-res
         // target and the spatial-sharpen pass upscales it onto `view`
         // before the caller's UI overlay (matching the offscreen path).
@@ -15154,7 +15279,7 @@ impl GpuRenderer {
                 atmo.ambient_rgb[2],
                 f32::from(self.gamma_pct) / 100.0,
             ],
-            atmo: [atmo.fog_density, 0.0, 0.0, 0.0],
+            atmo: [atmo.fog_density, 0.0, 1.0, 0.0],
             depth_tint: [
                 atmo.depth_tint_rgb[0],
                 atmo.depth_tint_rgb[1],
@@ -15780,6 +15905,25 @@ impl GpuRenderer {
                 bytemuck::bytes_of(&pack_shadow_uniforms(&stable.uniforms)),
             );
         }
+        let kind = match self
+            .frame_sky
+            .map(|sky| sky.sky_kind)
+            .unwrap_or(crate::atmosphere::VanillaSkyKind::Normal)
+        {
+            crate::atmosphere::VanillaSkyKind::Normal => 0.0,
+            crate::atmosphere::VanillaSkyKind::None => SKY_KIND_NONE,
+            crate::atmosphere::VanillaSkyKind::End => SKY_KIND_END,
+        };
+        let sky_rgb = self
+            .frame_sky
+            .map(|sky| sky.sky_rgb)
+            .unwrap_or(megu_kernel::VANILLA_PLAINS_SKY_RGB);
+        let frame = SkyFrameUniforms {
+            color: [sky_rgb[0], sky_rgb[1], sky_rgb[2], kind],
+        };
+        self.ctx
+            .queue
+            .write_buffer(&self.sky.frame, 0, bytemuck::bytes_of(&frame));
     }
 
     fn prepare_opaque_terrain_bundle(
@@ -16719,14 +16863,19 @@ impl GpuRenderer {
         self.prepare_shadow(camera, aspect, frame.world_time_ticks);
         let decision = self.shadow_decision(camera, frame.world_revision, frame.world_time_ticks);
 
-        let atmo = frame.atmosphere.current();
-        let view = camera.far.clamp(16.0, 2048.0);
+        let atmosphere = self.resolve_frame_sky(
+            frame.world_time_ticks as i64,
+            camera.live_render_distance_blocks(),
+            camera.position[1],
+        );
+        self.frame_sky = Some(atmosphere);
+        let sky = frame_sky_output(&atmosphere, frame.world_time_ticks as i64);
         self.write_frame_uniforms(
             camera,
             aspect,
-            atmo.fog_rgb,
-            view * 0.6,
-            view,
+            sky.fog_rgb,
+            sky.fog_start,
+            sky.fog_end,
             frame.world_time_ticks,
         );
         self.write_env_uniforms(frame);
@@ -16747,11 +16896,7 @@ impl GpuRenderer {
         // the readback texture at native scale).
         let native_view = self.prepare_offscreen_target(width, height, self.target_format);
         let view_proj = camera.view_projection(world_w as f32 / world_h as f32);
-        let clear_rgb = [
-            atmo.sky_horizon_rgb[0].max(atmo.fog_rgb[0] * 0.8),
-            atmo.sky_horizon_rgb[1].max(atmo.fog_rgb[1] * 0.8),
-            atmo.sky_horizon_rgb[2].max(atmo.fog_rgb[2] * 0.8),
-        ];
+        let clear_rgb = sky.fog_rgb;
         let mut encoder = self
             .ctx
             .device
