@@ -3608,9 +3608,9 @@ fn anvil_persist_dir(tag: &str) -> std::path::PathBuf {
 
 /// One `Entity#save` compound in the shape a 1.21.1 server writes: `id`, `UUID`
 /// and `Pos` are the three fields `EntityPersistRecord::from_vanilla_nbt` needs.
-fn anvil_persist_pig(uuid: [u8; 16], x: f64, z: f64) -> AnvilNbt {
+fn anvil_persist_entity(id: &str, uuid: [u8; 16], x: f64, z: f64) -> AnvilNbt {
     anvil_obj(&[
-        ("id", anvil_s("minecraft:pig")),
+        ("id", anvil_s(id)),
         ("UUID", AnvilNbt::IntArray(uuid_to_int_array(&uuid))),
         (
             "Pos",
@@ -3636,6 +3636,10 @@ fn anvil_persist_pig(uuid: [u8; 16], x: f64, z: f64) -> AnvilNbt {
             ]),
         ),
     ])
+}
+
+fn anvil_persist_pig(uuid: [u8; 16], x: f64, z: f64) -> AnvilNbt {
+    anvil_persist_entity("minecraft:pig", uuid, x, z)
 }
 
 /// One entity region slot. `position: None` is the mis-filed shape a broken tool
@@ -3917,6 +3921,458 @@ fn anvil_cleared_entity_slot_stamps_a_unix_epoch_second() {
     *anvil_lock(anvil_entities()) = saved_entities;
     *anvil_lock(anvil_entity_chunks()) = saved_chunks;
     *mobs().lock().unwrap_or_else(|e| e.into_inner()) = live_mobs;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An imported mob that dies must not be resurrected by the next save.
+///
+/// `ANVIL_ENTITIES` keeps the *verbatim* compound an import read so mob-specific and
+/// modded keys survive a round trip, but that raw tag outlives the mob it describes.
+/// The export pass used to write every record back unconditionally, which put every
+/// imported mob that had been killed in live gameplay back on disk on the next save.
+///
+/// Two independent retirement signals are pinned here — an explicit
+/// `anvil_record_entity_death`, and a record that was materialised into `mobs()` and
+/// is no longer there (a despawn, a burn, a kill no path reported) — together with the
+/// case both must leave alone: a record no pass of ours ever spawned, which is what an
+/// unloaded passive mob or an entity type this build does not simulate looks like.
+#[test]
+fn anvil_killed_imported_mob_is_not_resurrected_by_the_next_entity_export() {
+    let _world = crate::world_guard();
+    let saved_entities = anvil_lock(anvil_entities()).clone();
+    let saved_chunks = anvil_lock(anvil_entity_chunks()).clone();
+    let live_mobs = std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner()));
+    anvil_lock(anvil_entity_tombstones()).clear();
+    anvil_lock(anvil_entity_spawns()).clear();
+    let dir = anvil_persist_dir("entity-tombstone");
+    let entity_dir = dir.join("entities");
+    std::fs::create_dir_all(&entity_dir).unwrap();
+
+    // Four imported mobs: a pig that will be killed, a cow that will be spawned into
+    // live gameplay and then die, and — in one shared chunk — a sheep nothing ever
+    // spawns beside a cat that is killed, so the kill half cannot get away with
+    // clearing the whole chunk.
+    let mut region = AnvilRegion::default();
+    let slots: Vec<((i32, i32), Vec<AnvilNbt>)> = vec![
+        (
+            (0, 0),
+            vec![anvil_persist_entity("minecraft:pig", [1u8; 16], 8.0, 8.0)],
+        ),
+        (
+            (1, 0),
+            vec![anvil_persist_entity("minecraft:cow", [2u8; 16], 24.0, 8.0)],
+        ),
+        (
+            (2, 0),
+            vec![
+                anvil_persist_entity("minecraft:sheep", [3u8; 16], 40.0, 8.0),
+                anvil_persist_entity("minecraft:cat", [4u8; 16], 41.0, 8.0),
+            ],
+        ),
+    ];
+    for (slot, entities) in slots {
+        region
+            .chunks
+            .insert(slot, anvil_persist_entity_slot(Some(slot), entities));
+    }
+    let path = entity_dir.join("r.0.0.mca");
+    write_region_file(&path, &region).expect("entity region fixture");
+    let mut report = AnvilImportReport::default();
+    anvil_import_entity_dir(&entity_dir, DimId::Overworld, &mut report).expect("entity import");
+    assert_eq!(report.entities.len(), 4, "every entity loaded");
+    apply_anvil_import(&report);
+    assert_eq!(anvil_lock(anvil_entities()).len(), 4);
+    assert!(
+        anvil_lock(anvil_entity_spawns()).is_empty(),
+        "an import spawns nothing by itself, so nothing is recorded as spawned yet"
+    );
+
+    // The cow is materialised into live gameplay, in the chunk its record names.
+    let cow_etype = crate::entity_spec_by_name("cow")
+        .expect("cow is a vanilla entity type")
+        .id;
+    mobs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(Arc::new(Mob {
+            dim: DimId::Overworld,
+            eid: 4242,
+            uuid: [2u8; 16],
+            etype: cow_etype,
+            pos: Mutex::new((24.5, 70.0, 8.5, 0.0, 0.0)),
+            hp: Mutex::new(10.0),
+            last_hit: Mutex::new(Instant::now()),
+            hurt_at: Mutex::new(Instant::now()),
+            last_hurt_tick: Mutex::new(None),
+            vel: Mutex::new([0.0; 3]),
+            fuse: Mutex::new(0),
+            fire_ticks: Mutex::new(0),
+            love: Mutex::new(0),
+            air: Mutex::new(300),
+        }));
+
+    // A save while every record still has its mob behind it writes all three chunks.
+    // The cow's presence in `mobs()` is also what records it as spawned, without any
+    // spawn path reporting it.
+    {
+        let _transaction = anvil_save_transaction_lock();
+        anvil_write_entity_regions(&dir, ANVIL_DATA_VERSION).expect("first write");
+    }
+    let (first, errors) = read_region_file_tolerant(&path).expect("first region image");
+    assert!(errors.is_empty(), "{errors:?}");
+    for chunk in [(0, 0), (1, 0), (2, 0)] {
+        assert!(
+            first.chunks.contains_key(&chunk),
+            "chunk {chunk:?} still holds its mob: {:?}",
+            first.chunks.keys().collect::<Vec<_>>()
+        );
+    }
+    assert!(
+        anvil_lock(anvil_entity_spawns()).contains(&(DimId::Overworld, [2u8; 16])),
+        "a record with a live mob behind it is recorded as spawned"
+    );
+
+    // The pig is killed and reported, and so is the cat in the sheep's chunk; the cow
+    // dies without a report and is simply gone from `mobs()`, which is all the export
+    // needs to know.
+    anvil_record_entity_death([1u8; 16]);
+    anvil_record_entity_death([4u8; 16]);
+    mobs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    {
+        let _transaction = anvil_save_transaction_lock();
+        anvil_write_entity_regions(&dir, ANVIL_DATA_VERSION).expect("second write");
+    }
+
+    let (second, errors) = read_region_file_tolerant(&path).expect("merged region image");
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(
+        !second.chunks.contains_key(&(0, 0)),
+        "the killed pig's chunk is cleared instead of resurrecting the mob: {:?}",
+        second.chunks.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        !second.chunks.contains_key(&(1, 0)),
+        "the record that no longer has a live mob behind it is cleared too: {:?}",
+        second.chunks.keys().collect::<Vec<_>>()
+    );
+    let survivors = match second.chunks[&(2, 0)].nbt.get("Entities") {
+        Some(AnvilNbt::List(_, list)) => list.clone(),
+        other => panic!("the sheep's chunk lost its Entities list: {other:?}"),
+    };
+    assert_eq!(
+        survivors.len(),
+        1,
+        "killing the cat must not empty the chunk it shared: {survivors:?}"
+    );
+    assert_eq!(
+        anvil_str(&survivors[0], "id").as_deref(),
+        Some("minecraft:sheep"),
+        "the surviving record is the mob no pass of ours ever spawned"
+    );
+    assert_eq!(
+        survivors[0].get("UUID"),
+        Some(&AnvilNbt::IntArray(uuid_to_int_array(&[3u8; 16]))),
+        "the surviving record is the sheep's own verbatim compound"
+    );
+
+    anvil_lock(anvil_entity_tombstones()).clear();
+    anvil_lock(anvil_entity_spawns()).clear();
+    *anvil_lock(anvil_entities()) = saved_entities;
+    *anvil_lock(anvil_entity_chunks()) = saved_chunks;
+    *mobs().lock().unwrap_or_else(|e| e.into_inner()) = live_mobs;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `data/scoreboard.dat` is a `SavedData` document this codec models rather than
+/// passing through, because the live scoreboard is the canonical form.
+///
+/// The fixture therefore has to pin vanilla's own `ScoreboardSaveData` layout in both
+/// directions: the writer must emit `{DataVersion, data:{Objectives, PlayerScores,
+/// Teams, DisplaySlots}}` with the jar's key names and tag types (a `Byte` for every
+/// boolean, a component JSON string for every display name, an objective *name* in
+/// each display slot), and the reader must rebuild the live registries from it —
+/// criteria, render type, trigger lock, all 19 slots, and every team option including
+/// `DeathMessageVisibility`, which this runtime keeps beside the team.
+#[test]
+fn anvil_scoreboard_dat_round_trips_objectives_scores_slots_and_teams() {
+    let _world = crate::world_guard();
+    let saved_board = std::mem::take(&mut *scoreboard().lock().unwrap_or_else(|e| e.into_inner()));
+    let saved_teams = std::mem::take(&mut *teams().lock().unwrap_or_else(|e| e.into_inner()));
+    let saved_visibilities = anvil_lock(team_death_message_visibilities()).clone();
+    anvil_lock(team_death_message_visibilities()).clear();
+    let dir = anvil_persist_dir("scoreboard");
+    let path = anvil_scoreboard_dat_path(&dir).expect("scoreboard.dat path");
+    std::fs::create_dir_all(path.parent().expect("data directory")).unwrap();
+
+    let mut board = ScoreboardEngine::default();
+    board
+        .add_objective(ScoreboardObjective {
+            name: "obj".to_owned(),
+            criteria: ScoreboardCriteria::Dummy,
+            display_name: "Kills".to_owned(),
+            // Not the criterion's own default: `hearts` has to survive as written.
+            render_type: ScoreboardRenderType::Hearts,
+        })
+        .unwrap();
+    board
+        .add_objective(ScoreboardObjective {
+            name: "gate".to_owned(),
+            criteria: ScoreboardCriteria::Trigger,
+            display_name: "Gate".to_owned(),
+            render_type: ScoreboardRenderType::Integer,
+        })
+        .unwrap();
+    board.set("alice", "obj", 7).unwrap();
+    // One unlocked trigger and one still locked: `Locked` is vanilla's
+    // `ScoreboardScore.locked`, so the two rows pin both polarities.
+    board.set("alice", "gate", 2).unwrap();
+    board.enable_trigger("alice", "gate").unwrap();
+    board.set("bob", "gate", 0).unwrap();
+    // Every one of the 19 protocol display slots, so a missing name in the table shows
+    // up as a missing slot rather than passing unnoticed.
+    for slot in board.display_slots.iter_mut() {
+        *slot = Some("obj".to_owned());
+    }
+
+    let mut team_registry = TeamRegistry::default();
+    team_registry.add("red", Some("Red Team")).unwrap();
+    {
+        let team = team_registry.get_mut("red").expect("red team");
+        team.color = team_color_id("red").expect("red is a formatting colour");
+        team.friendly_fire = false;
+        team.see_friendly_invisibles = true;
+        team.nametag_visibility = "hideForOtherTeams".to_owned();
+        team.collision_rule = "pushOwnTeam".to_owned();
+        team.prefix = "PRE ".to_owned();
+        team.suffix = " SUF".to_owned();
+    }
+    team_registry.join("red", "alice").unwrap();
+    team_registry.join("red", "bob").unwrap();
+    anvil_lock(team_death_message_visibilities()).insert("red".to_owned(), "never".to_owned());
+
+    write_scoreboard_dat(&path, &board, &team_registry).expect("scoreboard.dat write");
+    assert!(path.is_file(), "the write lands under <world>/data/");
+
+    // The on-disk shape, read back through the shared NBT codec: a gzipped root with
+    // the `SavedData` envelope around vanilla's four sections.
+    let bytes = std::fs::read(&path).expect("scoreboard.dat bytes");
+    let (_, root) =
+        crate::nbt::read_gzip(&bytes, ANVIL_LEVEL_NBT_BUDGET).expect("scoreboard.dat is gzip NBT");
+    assert_eq!(
+        anvil_i32(&root, "DataVersion"),
+        Some(ANVIL_DATA_VERSION),
+        "the envelope is stamped with this release's DataVersion"
+    );
+    assert_eq!(ANVIL_DATA_VERSION, 3955, "1.21.1's DataVersion");
+    let data = root.get("data").expect("`data` compound beside DataVersion");
+    let Some(AnvilNbt::List(objectives_kind, objectives)) = data.get("Objectives") else {
+        panic!("Objectives is a list of compounds");
+    };
+    assert_eq!(*objectives_kind, 10, "a compound list, as vanilla writes it");
+    assert_eq!(objectives.len(), 2);
+    let gate = objectives
+        .iter()
+        .find(|tag| anvil_str(tag, "Name").as_deref() == Some("gate"))
+        .expect("the trigger objective");
+    assert_eq!(
+        anvil_str(gate, "CriteriaName").as_deref(),
+        Some("trigger"),
+        "the criteria's canonical name"
+    );
+    assert_eq!(
+        anvil_str(gate, "RenderType").as_deref(),
+        Some("integer"),
+        "`RenderType` is the enum's serialised name"
+    );
+    assert_eq!(
+        anvil_str(gate, "DisplayName").as_deref(),
+        Some("{\"text\": \"Gate\"}"),
+        "a component is a Gson component JSON string"
+    );
+    let obj = objectives
+        .iter()
+        .find(|tag| anvil_str(tag, "Name").as_deref() == Some("obj"))
+        .expect("the dummy objective");
+    assert_eq!(
+        anvil_str(obj, "RenderType").as_deref(),
+        Some("hearts"),
+        "a render type that is not the criterion's default still round trips"
+    );
+
+    let Some(AnvilNbt::List(_, scores)) = data.get("PlayerScores") else {
+        panic!("PlayerScores is a list of compounds");
+    };
+    assert_eq!(scores.len(), 3);
+    let locked_state = |owner: &str| {
+        let tag = scores
+            .iter()
+            .find(|tag| {
+                anvil_str(tag, "Name").as_deref() == Some(owner)
+                    && anvil_str(tag, "Objective").as_deref() == Some("gate")
+            })
+            .expect("the trigger score row");
+        (
+            anvil_i32(tag, "Score").expect("Score is an Int"),
+            anvil_flag(tag, "Locked").expect("Locked is a Byte"),
+        )
+    };
+    assert_eq!(
+        locked_state("alice"),
+        (2, false),
+        "an armed trigger writes `Locked: 0b` — the inverse of this runtime's flag"
+    );
+    assert_eq!(locked_state("bob"), (0, true), "a locked trigger writes 1");
+
+    let display_slots = data.get("DisplaySlots").expect("DisplaySlots compound");
+    for slot in ANVIL_SCOREBOARD_SLOTS {
+        assert_eq!(
+            anvil_str(display_slots, slot).as_deref(),
+            Some("obj"),
+            "display slot '{slot}' carries the objective's name"
+        );
+    }
+    let Some(AnvilNbt::Compound(slot_map)) = data.get("DisplaySlots") else {
+        panic!("DisplaySlots is a compound, not a list or a primitive");
+    };
+    assert_eq!(
+        slot_map.len(),
+        ANVIL_SCOREBOARD_SLOT_COUNT,
+        "all 19 vanilla display slot names are written"
+    );
+
+    let Some(AnvilNbt::List(_, saved_teams_tag)) = data.get("Teams") else {
+        panic!("Teams is a list of compounds");
+    };
+    let red = saved_teams_tag.first().expect("the red team");
+    assert_eq!(anvil_str(red, "Name").as_deref(), Some("red"));
+    assert_eq!(
+        anvil_str(red, "DisplayName").as_deref(),
+        Some("{\"text\": \"Red Team\"}")
+    );
+    assert_eq!(anvil_str(red, "TeamColor").as_deref(), Some("red"));
+    assert_eq!(anvil_flag(red, "AllowFriendlyFire"), Some(false));
+    assert_eq!(anvil_flag(red, "SeeFriendlyInvisibles"), Some(true));
+    assert_eq!(
+        anvil_str(red, "MemberNamePrefix").as_deref(),
+        Some("{\"text\": \"PRE \"}")
+    );
+    assert_eq!(
+        anvil_str(red, "MemberNameSuffix").as_deref(),
+        Some("{\"text\": \" SUF\"}")
+    );
+    assert_eq!(
+        anvil_str(red, "NameTagVisibility").as_deref(),
+        Some("hideForOtherTeams")
+    );
+    assert_eq!(
+        anvil_str(red, "DeathMessageVisibility").as_deref(),
+        Some("never")
+    );
+    assert_eq!(anvil_str(red, "CollisionRule").as_deref(), Some("pushOwnTeam"));
+    let Some(AnvilNbt::List(_, players)) = red.get("Players") else {
+        panic!("Players is a list of strings");
+    };
+    let members: Vec<String> = players.iter().filter_map(anvil_str_of).collect();
+    assert_eq!(members, vec!["alice".to_owned(), "bob".to_owned()]);
+
+    // The reader rebuilds the same document, so the live registries are what a reload
+    // of this file would see.
+    let snapshot = read_scoreboard_dat(&path).expect("scoreboard.dat reads back");
+    assert_eq!(snapshot.objectives.len(), 2);
+    let obj = snapshot
+        .objectives
+        .iter()
+        .find(|objective| objective.name == "obj")
+        .expect("the dummy objective");
+    assert_eq!(obj.criteria, ScoreboardCriteria::Dummy);
+    assert_eq!(obj.render_type, ScoreboardRenderType::Hearts);
+    assert_eq!(obj.display_name, "Kills");
+    assert_eq!(
+        snapshot.slots.len(),
+        ANVIL_SCOREBOARD_SLOT_COUNT,
+        "every display slot was read back"
+    );
+    assert!(
+        snapshot
+            .slots
+            .iter()
+            .all(|slot| slot.as_deref() == Some("obj")),
+        "every slot names the objective: {:?}",
+        snapshot.slots
+    );
+    assert_eq!(snapshot.teams.len(), 1);
+    let (team, death_message_visibility) = &snapshot.teams[0];
+    assert_eq!(team.name, "red");
+    assert_eq!(team.display_name, "Red Team");
+    assert_eq!(team.color, team_color_id("red").unwrap());
+    assert!(!team.friendly_fire);
+    assert!(team.see_friendly_invisibles);
+    assert_eq!(team.nametag_visibility, "hideForOtherTeams");
+    assert_eq!(team.collision_rule, "pushOwnTeam");
+    assert_eq!(team.prefix, "PRE ");
+    assert_eq!(team.suffix, " SUF");
+    assert_eq!(death_message_visibility, "never");
+    assert_eq!(
+        team.members.iter().cloned().collect::<Vec<_>>(),
+        vec!["alice".to_owned(), "bob".to_owned()]
+    );
+
+    // Installing the document is what an import does, so the live board has to match
+    // the fixture it came from.
+    anvil_apply_scoreboard_dat(&snapshot);
+    {
+        let live = scoreboard().lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(live.objectives.len(), 2);
+        assert_eq!(live.get("alice", "obj"), Some(7));
+        assert_eq!(live.get("alice", "gate"), Some(2));
+        assert!(
+            live.scores["gate"]["alice"].trigger_enabled,
+            "`Locked: 0b` has to come back as an armed trigger"
+        );
+        assert!(
+            !live.scores["gate"]["bob"].trigger_enabled,
+            "`Locked: 1b` has to come back as a locked one"
+        );
+        assert_eq!(
+            live.display(ScoreboardDisplaySlot::Sidebar),
+            Some("obj"),
+            "the sidebar slot is restored"
+        );
+        assert_eq!(
+            live.display(ScoreboardDisplaySlot::TeamWhite),
+            Some("obj"),
+            "the last of the 19 slots is restored"
+        );
+    }
+    {
+        let registry = teams().lock().unwrap_or_else(|e| e.into_inner());
+        let team = registry.get("red").expect("the red team is restored");
+        assert_eq!(team.display_name, "Red Team");
+        assert_eq!(team.color, team_color_id("red").unwrap());
+        assert!(!team.friendly_fire);
+        assert!(team.see_friendly_invisibles);
+        assert_eq!(team.nametag_visibility, "hideForOtherTeams");
+        assert_eq!(team.collision_rule, "pushOwnTeam");
+        assert_eq!(team.prefix, "PRE ");
+        assert_eq!(team.suffix, " SUF");
+        assert_eq!(
+            registry.team_of("bob"),
+            Some("red"),
+            "the member index is rebuilt, not just the member set"
+        );
+    }
+    assert_eq!(
+        team_death_message_visibility("red"),
+        "never",
+        "the side map the packet lane reads keeps the team's visibility"
+    );
+
+    *scoreboard().lock().unwrap_or_else(|e| e.into_inner()) = saved_board;
+    *teams().lock().unwrap_or_else(|e| e.into_inner()) = saved_teams;
+    *anvil_lock(team_death_message_visibilities()) = saved_visibilities;
     let _ = std::fs::remove_dir_all(&dir);
 }
 

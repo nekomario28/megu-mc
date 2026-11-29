@@ -2351,6 +2351,11 @@ struct AnvilImportReport {
     /// Accepted `SavedData` documents per dimension: the intake diagnostic for
     /// `data/` directories, mirroring `data_version_counts` for chunks.
     saved_data_files: std::collections::BTreeMap<String, usize>,
+    /// `data/scoreboard.dat` decoded into the live registries' shape, when the
+    /// world carried one. The document is modelled rather than passed through like
+    /// every other `data/` file, because the live scoreboard and team registries
+    /// are what a save re-encodes.
+    scoreboard: Option<ScoreboardDatSnapshot>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2787,6 +2792,10 @@ fn anvil_saved_data_dir_stale(
 /// a failed write leaves the previous generation's documents and manifest intact.
 /// The refused documents go back out byte-for-byte through this codec's atomic
 /// writer. A dimension with nothing to write creates no directory.
+///
+/// `scoreboard.dat` is the one document this pass does not publish: it is rebuilt
+/// from the live scoreboard by [`anvil_write_scoreboard_dat`], so the imported copy
+/// never reaches disk and cannot resurrect what gameplay deleted.
 fn anvil_write_saved_data(
     out_root: &std::path::Path,
     options: &AnvilExportOptions,
@@ -2813,6 +2822,12 @@ fn anvil_write_saved_data(
                 eprintln!("[spine] refusing to write SavedData with unsafe name '{name}'");
                 continue;
             }
+            if name == ANVIL_SCOREBOARD_DAT_NAME {
+                // Owned by `anvil_write_scoreboard_dat`: the live scoreboard is the
+                // canonical form, so publishing the imported bytes here would only
+                // be overwritten by it — or, worse, resurrect what gameplay deleted.
+                continue;
+            }
             let path = dir.join(format!("{name}.dat"));
             if std::fs::read(&path).is_ok_and(|existing| existing == *bytes) {
                 continue;
@@ -2829,6 +2844,12 @@ fn anvil_write_saved_data(
         stamped
             .set_limits(options.saved_data_limits)
             .map_err(|error| format!("{dimension}: {error}"))?;
+        // `scoreboard.dat` leaves the lane here for the same reason: this file
+        // rebuilds it from the live registries instead of passing the import through.
+        stamped.remove(ANVIL_SCOREBOARD_DAT_NAME);
+        if stamped.is_empty() {
+            continue;
+        }
         if !anvil_saved_data_dir_stale(&dir, &stamped)? {
             continue; // every document and the manifest are already on disk
         }
@@ -2838,6 +2859,608 @@ fn anvil_write_saved_data(
         written += stamped.len();
     }
     Ok(written)
+}
+
+// ---------- `data/scoreboard.dat` (`ScoreboardSaveData`) ----------
+//
+// The scoreboard is a `SavedData` document, so the lane above would carry it
+// through byte for byte — and a byte-for-byte copy is the defect: objectives,
+// scores, display slots and teams change during gameplay, so an import that only
+// preserved the file handed the next load the world's *pre-import* scoreboard, and
+// an objective deleted in gameplay came back on the next save. This section models
+// the document instead and re-encodes the live registries in vanilla's own layout.
+//
+// The shape is `ScoreboardSaveData` (obf `eyh`) `save(CompoundTag,
+// HolderLookup.Provider)` as compiled in the pinned 1.21.1 jar:
+//
+//   { DataVersion: 3955,
+//     data: { Objectives:   [ {Name, CriteriaName, DisplayName, RenderType,
+//                              display_auto_update, format?} ],
+//             PlayerScores: [ {Name, Objective, Score, Locked, display?,
+//                              format?} ],
+//             Teams:        [ {Name, DisplayName, TeamColor?,
+//                              AllowFriendlyFire, SeeFriendlyInvisibles,
+//                              MemberNamePrefix, MemberNameSuffix,
+//                              NameTagVisibility, DeathMessageVisibility,
+//                              CollisionRule, Players} ],
+//             DisplaySlots: { <slot serialised name>: <objective name> } } }
+//
+// `DisplayName`, `MemberNamePrefix` and `MemberNameSuffix` are components that
+// vanilla serialises with Gson (`wz$a.a`), so they are JSON strings on disk and
+// plain text in the live registries: `anvil_component_json`/`anvil_component_text`
+// are the seam. `Locked` is `ScoreboardScore.locked`, which starts `true` and is
+// cleared by `ScoreAccess.unlock` — the inverse of this runtime's
+// `trigger_enabled`. `format` and the per-score `display` component have no field
+// here and are omitted on write, which vanilla reads back as "no override".
+
+/// The `data/scoreboard.dat` document stem.
+const ANVIL_SCOREBOARD_DAT_NAME: &str = "scoreboard";
+/// `ScoreboardDisplaySlot`'s 19 entries.
+const ANVIL_SCOREBOARD_SLOT_COUNT: usize = 19;
+/// `ScoreboardDisplaySlot`'s serialised names in declaration order, which is the
+/// protocol display slot id, `DisplaySlot.values()` order, and the order
+/// `ScoreboardSaveData` walks when it loads `DisplaySlots`.
+const ANVIL_SCOREBOARD_SLOTS: [&str; ANVIL_SCOREBOARD_SLOT_COUNT] = [
+    "list",
+    "sidebar",
+    "below_name",
+    "sidebar.team.black",
+    "sidebar.team.dark_blue",
+    "sidebar.team.dark_green",
+    "sidebar.team.dark_aqua",
+    "sidebar.team.dark_red",
+    "sidebar.team.dark_purple",
+    "sidebar.team.gold",
+    "sidebar.team.gray",
+    "sidebar.team.dark_gray",
+    "sidebar.team.blue",
+    "sidebar.team.green",
+    "sidebar.team.aqua",
+    "sidebar.team.red",
+    "sidebar.team.light_purple",
+    "sidebar.team.yellow",
+    "sidebar.team.white",
+];
+
+/// One `data/scoreboard.dat` document in the live registries' shape.
+#[derive(Clone, Debug, Default)]
+struct ScoreboardDatSnapshot {
+    objectives: Vec<ScoreboardObjective>,
+    /// `(objective, owner, value, locked)` in the document's order; `locked` is
+    /// vanilla's `Locked`, so the score's trigger is enabled when it is `false`.
+    scores: Vec<(String, String, i32, bool)>,
+    slots: [Option<String>; ANVIL_SCOREBOARD_SLOT_COUNT],
+    /// `(team, death_message_visibility)`: vanilla keeps
+    /// `DeathMessageVisibility` on the team record while this runtime keeps it in a
+    /// side map keyed by team name, so the two travel together here.
+    teams: Vec<(Team, String)>,
+}
+
+/// One compound boolean as vanilla writes it — `CompoundTag.putBoolean`, a `Byte`
+/// holding 0 or 1.
+fn anvil_bool_byte(value: bool) -> AnvilNbt {
+    AnvilNbt::Byte(if value { 1 } else { 0 })
+}
+
+/// `CompoundTag.getBoolean`: a `Byte`-only read, so an absent key or another tag
+/// type is `None` rather than a guess. Vanilla's own readers fall back to `false`.
+fn anvil_flag(tag: &AnvilNbt, key: &str) -> Option<bool> {
+    match tag.get(key) {
+        Some(AnvilNbt::Byte(value)) => Some(*value != 0),
+        _ => None,
+    }
+}
+
+/// One component in the form `wz$a.a` writes: the JSON object `{"text": "..."}`
+/// with the text escaped, or the empty string for the empty component.
+fn anvil_component_json(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(text.len() + 12);
+    out.push_str("{\"text\": \"");
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push_str("\"}");
+    out
+}
+
+/// The plain text one serialised component carries.
+///
+/// Vanilla writes components as JSON, so `DisplayName` is `{"text": "..."}` — `""`
+/// for the empty component, and a component tree may add `extra` runs. Every `text`
+/// value is concatenated in order. A payload that is not a JSON object at all (a
+/// hand-written document, or one an older toolchain wrote as bare text) is returned
+/// verbatim. The scan is deliberately shallow: a component this codec cannot read
+/// costs the display text, never the objective or team it belongs to, and no key of
+/// the document is re-encoded from it.
+fn anvil_component_text(value: &str) -> String {
+    let trimmed = value.trim();
+    if !trimmed.starts_with('{') {
+        return value.to_owned();
+    }
+    let mut text = String::new();
+    let mut rest = trimmed;
+    while let Some(found) = rest.find("\"text\"") {
+        rest = &rest[found + 6..];
+        let Some(colon) = rest.find(':') else { break };
+        let Some(open) = rest[colon + 1..].find('"') else {
+            break;
+        };
+        rest = &rest[colon + 2 + open..];
+        let mut chars = rest.char_indices();
+        let mut end = rest.len();
+        while let Some((index, c)) = chars.next() {
+            match c {
+                '"' => {
+                    end = index;
+                    break;
+                }
+                '\\' => match chars.next() {
+                    Some((_, 'n')) => text.push('\n'),
+                    Some((_, 'r')) => text.push('\r'),
+                    Some((_, 't')) => text.push('\t'),
+                    Some((_, 'u')) => {
+                        let unit: String = (0..4)
+                            .filter_map(|_| chars.next().map(|(_, digit)| digit))
+                            .collect();
+                        if let Some(c) =
+                            u32::from_str_radix(&unit, 16).ok().and_then(char::from_u32)
+                        {
+                            text.push(c);
+                        }
+                    }
+                    Some((_, other)) => text.push(other),
+                    None => break,
+                },
+                c => text.push(c),
+            }
+        }
+        rest = &rest[end..];
+    }
+    text
+}
+
+/// One `Team.Visibility`/`Team.CollisionRule` field: a name from the vanilla table,
+/// or `always` when the key is absent or names nothing this release knows —
+/// vanilla's own default for every one of the four settings.
+fn anvil_team_option(tag: &AnvilNbt, key: &str, allowed: &[&str]) -> String {
+    anvil_str(tag, key)
+        .filter(|value| allowed.contains(&value.as_str()))
+        .unwrap_or_else(|| "always".to_owned())
+}
+
+/// Read one `data/scoreboard.dat` (`ScoreboardSaveData`) document.
+fn read_scoreboard_dat(path: &std::path::Path) -> Result<ScoreboardDatSnapshot, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    read_scoreboard_dat_bytes(&bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// [`read_scoreboard_dat`] over an already-read payload.
+fn read_scoreboard_dat_bytes(bytes: &[u8]) -> Result<ScoreboardDatSnapshot, String> {
+    let (_, root) = crate::nbt::read_gzip(bytes, ANVIL_LEVEL_NBT_BUDGET)
+        .map_err(|e| format!("invalid scoreboard.dat NBT: {e}"))?;
+    // The `SavedData` envelope: a `data` compound beside `DataVersion`.
+    let Some(data) = root.get("data") else {
+        return Err("scoreboard.dat has no `data` compound".to_owned());
+    };
+    let mut snapshot = ScoreboardDatSnapshot::default();
+    // Objectives first: the sections after it are validated against them, the same
+    // order vanilla writes and loads them in.
+    if let Some(AnvilNbt::List(_, objectives)) = data.get("Objectives") {
+        for tag in objectives {
+            let Some(name) = anvil_str(tag, "Name").filter(|name| !name.is_empty()) else {
+                continue;
+            };
+            // `eyj.a(String).orElseGet(<dummy>)`: a criterion this release does not
+            // know becomes `dummy`, as vanilla does, rather than costing the
+            // objective and every score under it.
+            let criteria = anvil_str(tag, "CriteriaName")
+                .as_deref()
+                .and_then(ScoreboardCriteria::parse)
+                .unwrap_or(ScoreboardCriteria::Dummy);
+            let display_name = anvil_str(tag, "DisplayName")
+                .map(|value| anvil_component_text(&value))
+                .unwrap_or_else(|| name.clone());
+            // `RenderType` names one of the two `RenderType` enum values; a missing
+            // or unknown name reads as the criterion's own default.
+            let render_type = match anvil_str(tag, "RenderType").as_deref() {
+                Some("hearts") => ScoreboardRenderType::Hearts,
+                Some("integer") => ScoreboardRenderType::Integer,
+                _ => criteria.render_type(),
+            };
+            snapshot.objectives.push(ScoreboardObjective {
+                name,
+                criteria,
+                display_name,
+                render_type,
+            });
+        }
+    }
+    if let Some(AnvilNbt::List(_, scores)) = data.get("PlayerScores") {
+        for tag in scores {
+            let (Some(owner), Some(objective)) =
+                (anvil_str(tag, "Name"), anvil_str(tag, "Objective"))
+            else {
+                continue;
+            };
+            // `Scoreboard.loadPlayerScores`: a score naming an objective the
+            // document does not carry is dropped, never invented.
+            if !snapshot.objectives.iter().any(|o| o.name == objective) {
+                continue;
+            }
+            let value = anvil_i32(tag, "Score").unwrap_or(0);
+            // `ScoreboardScore.locked` initialises to `true`, so an absent key is a
+            // locked trigger rather than an unlocked one.
+            let locked = anvil_flag(tag, "Locked").unwrap_or(true);
+            snapshot.scores.push((objective, owner, value, locked));
+        }
+    }
+    if let Some(display_slots @ AnvilNbt::Compound(_)) = data.get("DisplaySlots") {
+        for (index, slot) in ANVIL_SCOREBOARD_SLOTS.iter().enumerate() {
+            let Some(objective) = anvil_str(display_slots, *slot) else {
+                continue;
+            };
+            // `Scoreboard.loadDisplaySlots`: a slot naming an unknown objective is
+            // skipped, so the live board keeps that slot empty.
+            if snapshot.objectives.iter().any(|o| o.name == objective) {
+                snapshot.slots[index] = Some(objective);
+            }
+        }
+    }
+    if let Some(AnvilNbt::List(_, teams)) = data.get("Teams") {
+        for tag in teams {
+            let Some(name) = anvil_str(tag, "Name").filter(|name| !name.is_empty()) else {
+                continue;
+            };
+            // `scoreboard.getOrCreatePlayerTeam`: a team is looked up by name, so a
+            // duplicate record merges into the first one instead of replacing it.
+            if snapshot.teams.iter().any(|(team, _)| team.name == name) {
+                continue;
+            }
+            let mut team = Team::new(&name, None);
+            if let Some(display_name) = anvil_str(tag, "DisplayName") {
+                team.display_name = anvil_component_text(&display_name);
+            }
+            // `ScoreboardSaveData` writes `TeamColor` only for a non-negative
+            // `ChatFormatting.getId()`, and `ChatFormatting.getByName(null)` is
+            // `reset` on load.
+            if let Some(color) = anvil_str(tag, "TeamColor").as_deref().and_then(team_color_id) {
+                team.color = color;
+            }
+            team.friendly_fire = anvil_flag(tag, "AllowFriendlyFire").unwrap_or(false);
+            team.see_friendly_invisibles =
+                anvil_flag(tag, "SeeFriendlyInvisibles").unwrap_or(false);
+            team.prefix = anvil_str(tag, "MemberNamePrefix")
+                .map(|value| anvil_component_text(&value))
+                .unwrap_or_default();
+            team.suffix = anvil_str(tag, "MemberNameSuffix")
+                .map(|value| anvil_component_text(&value))
+                .unwrap_or_default();
+            team.nametag_visibility =
+                anvil_team_option(tag, "NameTagVisibility", &TEAM_NAMETAG_VISIBILITIES);
+            team.collision_rule = anvil_team_option(tag, "CollisionRule", &TEAM_COLLISION_RULES);
+            let death_message_visibility =
+                anvil_team_option(tag, "DeathMessageVisibility", &TEAM_DEATH_MESSAGE_VISIBILITIES);
+            if let Some(AnvilNbt::List(_, players)) = tag.get("Players") {
+                for player in players {
+                    if let Some(member) = anvil_str_of(player).filter(|member| !member.is_empty()) {
+                        team.members.insert(member);
+                    }
+                }
+            }
+            snapshot.teams.push((team, death_message_visibility));
+        }
+    }
+    Ok(snapshot)
+}
+
+/// The overworld `data/` path a world keeps `scoreboard.dat` in. Vanilla's
+/// scoreboard is not per dimension: `ScoreboardSaveData` is attached to the
+/// server-wide `Scoreboard`, which `MinecraftServer` saves through the overworld's
+/// `DimensionDataStorage`.
+fn anvil_scoreboard_dat_path(world_root: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let dir = megu_state_store::saved_data::saved_data_dir_for_dimension(
+        world_root,
+        DimId::Overworld.dimension_id(),
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(dir.join(format!("{ANVIL_SCOREBOARD_DAT_NAME}.dat")))
+}
+
+/// Whether the imported `data/` lanes carry one document, by dimension and stem.
+fn anvil_saved_data_has_document(dimension: &str, name: &str) -> bool {
+    anvil_lock(anvil_saved_data())
+        .get(dimension)
+        .is_some_and(|lane| lane.store.get(name).is_some() || lane.verbatim.contains_key(name))
+}
+
+/// The objective, score and display-slot half of the document from one board.
+fn scoreboard_dat_objectives(board: &ScoreboardEngine) -> ScoreboardDatSnapshot {
+    let mut snapshot = ScoreboardDatSnapshot::default();
+    let mut names: Vec<&String> = board.objectives.keys().collect();
+    names.sort();
+    for name in names {
+        snapshot.objectives.push(board.objectives[name].clone());
+    }
+    let mut scores: Vec<(&String, &String, &ScoreboardScore)> = board
+        .scores
+        .iter()
+        .filter(|(objective, _)| board.objectives.contains_key(*objective))
+        .flat_map(|(objective, rows)| {
+            rows.iter()
+                .map(move |(owner, score)| (objective, owner, score))
+        })
+        .collect();
+    scores.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    for (objective, owner, score) in scores {
+        // `Locked` is the old name for "this trigger has not been unlocked".
+        snapshot
+            .scores
+            .push((objective.clone(), owner.clone(), score.value, !score.trigger_enabled));
+    }
+    for (index, _slot) in ANVIL_SCOREBOARD_SLOTS.iter().enumerate() {
+        snapshot.slots[index] = board.display_slots[index]
+            .as_deref()
+            .filter(|name| board.objectives.contains_key(*name))
+            .map(str::to_owned);
+    }
+    snapshot
+}
+
+/// The team half of the document from one registry, with each team's
+/// `DeathMessageVisibility` copied out of `visibilities` (this runtime keeps it
+/// beside the team rather than on it).
+fn scoreboard_dat_teams(
+    registry: &TeamRegistry,
+    visibilities: &HashMap<String, String>,
+) -> Vec<(Team, String)> {
+    let mut names: Vec<&String> = registry.teams.keys().collect();
+    names.sort();
+    names
+        .into_iter()
+        .map(|name| {
+            let visibility = visibilities
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| "always".to_owned());
+            (registry.teams[name].clone(), visibility)
+        })
+        .collect()
+}
+
+/// One document from two registries a caller already holds. Unreachable in a
+/// release build for the same reason as [`write_scoreboard_dat`]: the live save path
+/// builds the two halves in separate lock scopes instead.
+#[cfg_attr(any(not(test), not(megu_vanilla_data)), allow(dead_code))]
+fn scoreboard_dat_from_state(
+    board: &ScoreboardEngine,
+    teams: &TeamRegistry,
+) -> ScoreboardDatSnapshot {
+    let mut snapshot = scoreboard_dat_objectives(board);
+    let visibilities = anvil_lock(team_death_message_visibilities()).clone();
+    snapshot.teams = scoreboard_dat_teams(teams, &visibilities);
+    snapshot
+}
+
+/// Encode one document as a real `data/scoreboard.dat`: the gzipped NBT root
+/// `{DataVersion, data}` vanilla's `NbtIo`/`GZIPInputStream` pair reads.
+fn write_scoreboard_dat_bytes(snapshot: &ScoreboardDatSnapshot) -> Result<Vec<u8>, String> {
+    let mut objectives = Vec::with_capacity(snapshot.objectives.len());
+    for objective in &snapshot.objectives {
+        objectives.push(anvil_obj(&[
+            ("Name", anvil_s(&objective.name)),
+            ("CriteriaName", anvil_s(objective.criteria.name())),
+            (
+                "DisplayName",
+                anvil_s(&anvil_component_json(&objective.display_name)),
+            ),
+            (
+                "RenderType",
+                anvil_s(match objective.render_type {
+                    ScoreboardRenderType::Integer => "integer",
+                    ScoreboardRenderType::Hearts => "hearts",
+                }),
+            ),
+            // `Objective.displayAutoUpdate`: this runtime models no auto-update flag,
+            // and vanilla's field default is `false`.
+            ("display_auto_update", anvil_bool_byte(false)),
+        ]));
+    }
+    let mut scores = Vec::with_capacity(snapshot.scores.len());
+    for (objective, owner, value, locked) in &snapshot.scores {
+        scores.push(anvil_obj(&[
+            ("Name", anvil_s(owner)),
+            ("Objective", anvil_s(objective)),
+            ("Score", AnvilNbt::Int(*value)),
+            ("Locked", anvil_bool_byte(*locked)),
+        ]));
+    }
+    let mut slots = Vec::new();
+    for (index, slot) in ANVIL_SCOREBOARD_SLOTS.iter().enumerate() {
+        if let Some(objective) = &snapshot.slots[index] {
+            slots.push((*slot, anvil_s(objective)));
+        }
+    }
+    let mut teams = Vec::with_capacity(snapshot.teams.len());
+    for (team, death_message_visibility) in &snapshot.teams {
+        // Key order follows `ScoreboardSaveData.save`; NBT is order-insensitive, but
+        // keeping the jar's order is what makes a diff against a vanilla file read.
+        let mut pairs: Vec<(&str, AnvilNbt)> = vec![
+            ("Name", anvil_s(&team.name)),
+            (
+                "DisplayName",
+                anvil_s(&anvil_component_json(&team.display_name)),
+            ),
+        ];
+        if let Some(color) = TEAM_FORMATTING_NAMES.get(team.color as usize) {
+            pairs.push(("TeamColor", anvil_s(color)));
+        }
+        pairs.push(("AllowFriendlyFire", anvil_bool_byte(team.friendly_fire)));
+        pairs.push((
+            "SeeFriendlyInvisibles",
+            anvil_bool_byte(team.see_friendly_invisibles),
+        ));
+        pairs.push((
+            "MemberNamePrefix",
+            anvil_s(&anvil_component_json(&team.prefix)),
+        ));
+        pairs.push((
+            "MemberNameSuffix",
+            anvil_s(&anvil_component_json(&team.suffix)),
+        ));
+        pairs.push(("NameTagVisibility", anvil_s(&team.nametag_visibility)));
+        pairs.push(("DeathMessageVisibility", anvil_s(death_message_visibility)));
+        pairs.push(("CollisionRule", anvil_s(&team.collision_rule)));
+        pairs.push((
+            "Players",
+            anvil_list(team.members.iter().map(|member| anvil_s(member)).collect()),
+        ));
+        teams.push(anvil_obj(&pairs));
+    }
+    let mut payload: Vec<(&str, AnvilNbt)> = vec![
+        ("Objectives", anvil_list(objectives)),
+        ("PlayerScores", anvil_list(scores)),
+        ("Teams", anvil_list(teams)),
+    ];
+    // `DisplaySlots` is a compound of objective *names* and is written only when at
+    // least one slot is set, which is what vanilla's `isEmpty` guard does.
+    if !slots.is_empty() {
+        payload.push(("DisplaySlots", anvil_obj(&slots)));
+    }
+    let root = anvil_obj(&[
+        ("DataVersion", AnvilNbt::Int(ANVIL_DATA_VERSION)),
+        ("data", anvil_obj(&payload)),
+    ]);
+    let nbt = crate::nbt::write_named(&crate::nbt::NbtString(Vec::new()), &root)
+        .map_err(|e| format!("cannot encode scoreboard.dat: {e}"))?;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder
+        .write_all(&nbt)
+        .and_then(|_| encoder.finish())
+        .map_err(|e| format!("cannot gzip scoreboard.dat: {e}"))
+}
+
+/// Write one `data/scoreboard.dat` from two registries a caller already holds.
+///
+/// The live save path builds the same snapshot in one lock scope per registry and
+/// publishes it through [`anvil_write_scoreboard_dat`], because this runtime's lock
+/// discipline forbids holding two globals at once; this form is the seam the
+/// round-trip fixtures use.
+#[cfg_attr(any(not(test), not(megu_vanilla_data)), allow(dead_code))]
+fn write_scoreboard_dat(
+    path: &std::path::Path,
+    board: &ScoreboardEngine,
+    teams: &TeamRegistry,
+) -> Result<(), String> {
+    let snapshot = scoreboard_dat_from_state(board, teams);
+    anvil_atomic_write(path, &write_scoreboard_dat_bytes(&snapshot)?)
+}
+
+/// Install one decoded `scoreboard.dat` into the live scoreboard and team
+/// registries, replacing what they held: the document is the world's whole
+/// scoreboard, so a merge would keep objectives the file does not carry.
+///
+/// Each global is taken in its own scope; no two are ever held together.
+fn anvil_apply_scoreboard_dat(snapshot: &ScoreboardDatSnapshot) {
+    {
+        let mut board = scoreboard().lock().unwrap_or_else(|e| e.into_inner());
+        *board = ScoreboardEngine::default();
+        for objective in &snapshot.objectives {
+            board
+                .objectives
+                .insert(objective.name.clone(), objective.clone());
+        }
+        for (objective, owner, value, locked) in &snapshot.scores {
+            if !board.objectives.contains_key(objective) {
+                continue;
+            }
+            if let Ok(score) = board.score_mut(owner, objective) {
+                score.value = *value;
+                // `Locked` is the inverse of this runtime's `trigger_enabled`.
+                score.trigger_enabled = !*locked;
+            }
+        }
+        board.display_slots = snapshot.slots.clone();
+        let known: HashSet<String> = board.objectives.keys().cloned().collect();
+        for slot in board.display_slots.iter_mut() {
+            if slot
+                .as_ref()
+                .is_some_and(|objective| !known.contains(objective))
+            {
+                *slot = None;
+            }
+        }
+    }
+    {
+        let mut registry = teams().lock().unwrap_or_else(|e| e.into_inner());
+        *registry = TeamRegistry::default();
+        for (team, _) in &snapshot.teams {
+            registry.teams.insert(team.name.clone(), team.clone());
+            for member in &team.members {
+                registry.member_team.insert(member.clone(), team.name.clone());
+            }
+        }
+    }
+    {
+        let mut visibilities = anvil_lock(team_death_message_visibilities());
+        visibilities.clear();
+        for (team, visibility) in &snapshot.teams {
+            visibilities.insert(team.name.clone(), visibility.clone());
+        }
+    }
+}
+
+/// Publish the live scoreboard as `<world>/data/scoreboard.dat`.
+///
+/// `Ok(false)` means nothing was written: the live registries are empty and the
+/// world this codec imported carried no scoreboard either. A world that *did* carry
+/// one always gets its document rewritten, even when gameplay emptied the board —
+/// otherwise deleting every objective and saving would restore them, exactly as a
+/// dead mob's entity record used to come back.
+fn anvil_write_scoreboard_dat(world_root: &std::path::Path) -> Result<bool, String> {
+    let owned =
+        anvil_saved_data_has_document(DimId::Overworld.dimension_id(), ANVIL_SCOREBOARD_DAT_NAME);
+    let mut snapshot = {
+        let board = scoreboard().lock().unwrap_or_else(|e| e.into_inner());
+        scoreboard_dat_objectives(&board)
+    };
+    let visibilities = anvil_lock(team_death_message_visibilities()).clone();
+    snapshot.teams = {
+        let registry = teams().lock().unwrap_or_else(|e| e.into_inner());
+        scoreboard_dat_teams(&registry, &visibilities)
+    };
+    let has_state = !snapshot.objectives.is_empty()
+        || !snapshot.scores.is_empty()
+        || snapshot.slots.iter().any(Option::is_some)
+        || !snapshot.teams.is_empty();
+    if !has_state && !owned {
+        return Ok(false);
+    }
+    let path = anvil_scoreboard_dat_path(world_root)?;
+    let bytes = write_scoreboard_dat_bytes(&snapshot)?;
+    // The same staleness rule the `data/` lane uses: an autosave that changed nothing
+    // must not rewrite the document.
+    if std::fs::read(&path).is_ok_and(|existing| existing == bytes) {
+        return Ok(false);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+    }
+    anvil_atomic_write(&path, &bytes)?;
+    Ok(true)
 }
 
 /// Read `level.dat` + `region/*.mca` (+ `DIM-1/region`, `DIM1/region`) from a
@@ -2941,6 +3564,18 @@ fn import_anvil_world_with_limits(
     for error in data_scan_errors {
         if !report.chunk_errors.contains(&error) {
             report.chunk_errors.push(error);
+        }
+    }
+    // `data/scoreboard.dat`: the one document this codec models instead of passing
+    // through, because the live scoreboard and team registries are what a save
+    // re-encodes. A document this reader cannot decode is reported and left to the
+    // `data/` lane above, which keeps its bytes verbatim.
+    if let Ok(path) = anvil_scoreboard_dat_path(vanilla_world_dir) {
+        if path.is_file() {
+            match read_scoreboard_dat(&path) {
+                Ok(snapshot) => report.scoreboard = Some(snapshot),
+                Err(error) => report.chunk_errors.push(error),
+            }
         }
     }
     Ok(report)
@@ -3219,6 +3854,18 @@ fn apply_anvil_import(report: &AnvilImportReport) {
             }
             chunks.insert(key);
         }
+    }
+    // A fresh import is a fresh snapshot: a death recorded against the previous
+    // world says nothing about a UUID in this one, so the tombstones and the spawn
+    // ledger both start empty and only gameplay against *this* world fills them.
+    anvil_lock(anvil_entity_tombstones()).clear();
+    anvil_lock(anvil_entity_spawns()).clear();
+    // `data/scoreboard.dat`: installed rather than kept as a passthrough lane,
+    // because the live scoreboard and team registries are the canonical form. A
+    // world that carried no such document leaves the live board alone — an import
+    // with no scoreboard must not wipe one gameplay built.
+    if let Some(snapshot) = &report.scoreboard {
+        anvil_apply_scoreboard_dat(snapshot);
     }
 }
 
@@ -3745,6 +4392,72 @@ fn anvil_entity_chunks() -> &'static Mutex<HashSet<(DimId, i32, i32)>> {
 /// Bound on remembered entity chunks, for the same reason as the record cap.
 const ANVIL_MAX_ENTITY_CHUNKS: usize = 1 << 16;
 
+/// Imported entity UUIDs live gameplay has retired.
+///
+/// `ANVIL_ENTITIES` keeps the *verbatim* compound an import read so mob-specific
+/// and modded keys survive a round trip, but that raw record outlives the mob it
+/// describes: an imported pig that is killed leaves its tag in the store, and the
+/// next save writes the tag back — the mob resurrects on every export. Vanilla has
+/// no analogue, because `EntityStorage` only ever writes what a level currently
+/// holds; the tombstone is the stand-in for the level's own liveness.
+///
+/// Keyed by UUID alone: a vanilla entity UUID is unique per world rather than per
+/// dimension (`Entity.createEntityUUID`), so one set covers every record. A live
+/// mob always wins — `anvil_export_entities` merges `mobs()` after the imported
+/// records, so a UUID that is both tombstoned and alive still reaches disk.
+static ANVIL_ENTITY_TOMBSTONES: OnceLock<Mutex<HashSet<[u8; 16]>>> = OnceLock::new();
+fn anvil_entity_tombstones() -> &'static Mutex<HashSet<[u8; 16]>> {
+    ANVIL_ENTITY_TOMBSTONES.get_or_init(|| Mutex::new(HashSet::new()))
+}
+/// Bound on retained tombstones, for the same reason as the record cap.
+const ANVIL_MAX_ENTITY_TOMBSTONES: usize = 65_536;
+
+/// Retire one imported entity: its `ANVIL_ENTITIES` record is skipped by every
+/// later export instead of being written back as a resurrected mob.
+///
+/// A death that reaches this store is authoritative, so it is also the hook a kill
+/// path calls; the spawn ledger below is the second, self-deriving signal for the
+/// deaths nobody reports. Nothing in this file calls it — the kill lanes live
+/// outside the Anvil codec — so it is dead in a plain binary build.
+#[cfg_attr(any(not(test), not(megu_vanilla_data)), allow(dead_code))]
+fn anvil_record_entity_death(uuid: [u8; 16]) {
+    let mut tombstones = anvil_lock(anvil_entity_tombstones());
+    if tombstones.len() >= ANVIL_MAX_ENTITY_TOMBSTONES || tombstones.contains(&uuid) {
+        return;
+    }
+    tombstones.insert(uuid);
+}
+
+/// `ANVIL_ENTITIES` records materialised into live `mobs()`, keyed by dimension
+/// and UUID.
+///
+/// The import keeps unloaded passive mobs and entity types this build does not
+/// simulate as raw records only, so "not in `mobs()`" on its own means nothing: it
+/// is equally true of a mob that died and of a mob no pass of ours ever spawned. A
+/// UUID in this ledger was spawned, so its absence *is* a death — that is what lets
+/// an export drop a mob that despawned or burned without any kill path calling
+/// `anvil_record_entity_death`.
+static ANVIL_ENTITY_SPAWNS: OnceLock<Mutex<HashSet<(DimId, [u8; 16])>>> = OnceLock::new();
+fn anvil_entity_spawns() -> &'static Mutex<HashSet<(DimId, [u8; 16])>> {
+    ANVIL_ENTITY_SPAWNS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+/// Bound on retained spawn records, for the same reason as the record cap.
+const ANVIL_MAX_ENTITY_SPAWNS: usize = 65_536;
+
+/// Record that an imported entity was materialised into live `mobs()`. The export
+/// pass derives the same fact from the live store, so a spawn path that never calls
+/// this still gets its deaths detected — but calling it at the spawn site keeps the
+/// ledger correct even for a mob that dies before the next export. Like
+/// [`anvil_record_entity_death`], the callers live outside the Anvil codec.
+#[cfg_attr(any(not(test), not(megu_vanilla_data)), allow(dead_code))]
+fn anvil_record_entity_spawn(dim: DimId, uuid: [u8; 16]) {
+    let mut spawns = anvil_lock(anvil_entity_spawns());
+    if spawns.len() >= ANVIL_MAX_ENTITY_SPAWNS || spawns.contains(&(dim, uuid)) {
+        return;
+    }
+    spawns.insert((dim, uuid));
+}
+
 /// The chunk an entity compound's `Pos` places it in — `ChunkPos.containing`:
 /// `Mth.floor(coord) >> 4`, so a negative coordinate floors into its own chunk
 /// instead of folding into the neighbour a truncating cast would pick.
@@ -3833,17 +4546,45 @@ fn anvil_live_entity_tag(mob: &Mob) -> Option<AnvilNbt> {
     ]))
 }
 
-/// Every entity compound a save has to write: the imported records plus the live
-/// mobs, which win on a shared UUID because the runtime owns that entity now.
-/// Each store is copied out under its own guard, released before the next is
-/// taken, so no two global locks are ever held at the same time.
+/// Every entity compound a save has to write: the imported records gameplay has
+/// not retired, plus the live mobs, which win on a shared UUID because the runtime
+/// owns that entity now. Each store is copied out under its own guard, released
+/// before the next is taken, so no two global locks are ever held at the same time.
 fn anvil_export_entities() -> Vec<(DimId, AnvilNbt)> {
-    let mut by_id: std::collections::BTreeMap<(DimId, [u8; 16]), AnvilNbt> =
+    let live = mobs().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let imported: std::collections::BTreeMap<(DimId, [u8; 16]), AnvilNbt> =
         anvil_lock(anvil_entities())
             .iter()
             .map(|(&(dim, uuid), tag)| ((dim, uuid), tag.clone()))
             .collect();
-    let live = mobs().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    // Every live mob whose UUID the import recorded was spawned from that record,
+    // so the ledger learns it here even when no spawn path reported it.
+    {
+        let mut spawns = anvil_lock(anvil_entity_spawns());
+        for mob in &live {
+            if imported.contains_key(&(mob.dim, mob.uuid))
+                && spawns.len() < ANVIL_MAX_ENTITY_SPAWNS
+            {
+                spawns.insert((mob.dim, mob.uuid));
+            }
+        }
+    }
+    let tombstones = anvil_lock(anvil_entity_tombstones()).clone();
+    let spawns = anvil_lock(anvil_entity_spawns()).clone();
+    let alive: HashSet<(DimId, [u8; 16])> = live.iter().map(|mob| (mob.dim, mob.uuid)).collect();
+    // A record is written unless gameplay retired its entity: either a death was
+    // reported for it, or it was spawned into `mobs()` and is gone from there now.
+    // A record that was never spawned has no liveness evidence either way — an
+    // unloaded passive mob, or an entity type this build does not simulate — and is
+    // preserved, which is what keeps an import -> export cycle from emptying the
+    // world's passive population.
+    let mut by_id: std::collections::BTreeMap<(DimId, [u8; 16]), AnvilNbt> = imported
+        .into_iter()
+        .filter(|((dim, uuid), _)| {
+            !tombstones.contains(uuid)
+                && !(spawns.contains(&(*dim, *uuid)) && !alive.contains(&(*dim, *uuid)))
+        })
+        .collect();
     for mob in live {
         if let Some(tag) = anvil_live_entity_tag(mob.as_ref()) {
             by_id.insert((mob.dim, mob.uuid), tag);
@@ -4182,6 +4923,11 @@ fn export_anvil_world_with_options(
     // current and whose `entities/` tree is missing hands the next load no mobs at
     // all. The writer merges into whatever the target directory already holds.
     anvil_write_entity_regions(out_dir, options.target_data_version)?;
+    drop(_transaction);
+    // `data/scoreboard.dat` after the generic `SavedData` pass, which is told to
+    // leave that document alone: the live board is the canonical form, so this is
+    // the write that decides what the world's next load sees.
+    anvil_write_scoreboard_dat(out_dir)?;
     Ok(report)
 }
 
@@ -5533,6 +6279,10 @@ fn live_anvil_save_dir(dir: &std::path::Path) -> Result<AnvilSaveSummary, String
     // generation manifest actually changed, so an autosave that touched no aux data
     // rewrites nothing.
     anvil_write_saved_data(dir, &AnvilExportOptions::default())?;
+    // `data/scoreboard.dat` last, and unconditionally when the live board holds
+    // anything: an objective added or removed since the import has to reach disk,
+    // and the generic lane above is told to leave the document alone.
+    anvil_write_scoreboard_dat(dir)?;
     // A merged full save persists everything the incremental queue tracked:
     // the queued entries are durable now, so the queue starts the next tick
     // empty rather than re-checking what was just written.
