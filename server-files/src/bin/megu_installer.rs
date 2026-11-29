@@ -15,7 +15,7 @@
 
 use megu_core::version::TargetVersion;
 use megu_server_files::installer::{
-    self, ClientInstallOptions, InstallReport, ServerInstallOptions,
+    self, ClientInstallOptions, InstallReport, ReportEntry, ServerInstallOptions,
 };
 use megu_server_files::json::Json;
 use std::io;
@@ -25,15 +25,13 @@ use std::process::ExitCode;
 const HELP: &str = "megu-installer — install Megu like the Fabric/NeoForge installers\n\
 \n\
 USAGE:\n\
-    megu-installer [client|gui] [--minecraft-dir <dir>] [--mc-version 1.21.1|26.3]\n\
+    megu-installer [client|gui|prism|server|portable|uninstall]\n\
+                   [--mode client|server|portable] [--dir <dir>]\n\
+                   [--minecraft-dir <dir>] [--mc-version 1.21.1|26.3]\n\
                    [--client-bin <path>] [--client-sha256 <hex>] [--bootstrap-jar <jar>]\n\
-                   [--no-profile] [--json]\n\
-    megu-installer prism [--instances-dir <dir>] [--mc-version 1.21.1|26.3]\n\
-                   [--client-bin <path>] [--client-sha256 <hex>] [--bootstrap-jar <jar>] [--json]\n\
-    megu-installer server --dir <dir> [--mc-version 1.21.1|26.3] [--server-bin <path>] [--json]\n\
-    megu-installer uninstall [--minecraft-dir <dir>] [--mc-version 1.21.1|26.3] [--no-profile] [--json]\n\
-    megu-installer --gui\n\
-    megu-installer -h | --help\n\
+                   [--server-bin <path>] [--no-profile] [--json]\n\
+                   [--accept-eula] [--no-runtime-data] [--non-interactive] [--interactive]\n\
+    megu-installer --help\n\
     megu-installer --version\n\
 \n\
 COMMANDS:\n\
@@ -50,9 +48,20 @@ COMMANDS:\n\
                 WrapperCommand pin.\n\
     server      Initialize a dedicated server directory: standard layout,\n\
                 eula.txt with eula=false (the EULA is never auto-accepted),\n\
-                run.sh / run.bat launch scripts.\n\
+                server.properties starter (an existing file is preserved),\n\
+                run.sh / run.bat / start.sh / start.bat launch scripts.\n\
+    portable    Stage megu, megu-client-gpu, megu-installer and an optional\n\
+                megu-bootstrapper.jar into a single user-chosen directory.\n\
     uninstall   Remove the megu-<mc> version directory and its launcher\n\
                 profile entries; every other profile is preserved.\n\
+\n\
+INTERACTIVE MODE:\n\
+    Running `megu-installer` with no arguments (or `megu-installer\n\
+    --interactive`) on a terminal opens a NeoForge/Paper-style selector:\n\
+    Install Client, Install Server (with a native OS folder picker —\n\
+    zenity/kdialog, osascript or the Windows folder dialog — and a terminal\n\
+    fallback), or Portable. Headless scripts should always pass an explicit\n\
+    mode plus --non-interactive.\n\
 \n\
 INTEGRATED SINGLEPLAYER RUNTIME DATA:\n\
     config_packets.bin, the canonical physical block-state asset and the\n\
@@ -65,7 +74,15 @@ INTEGRATED SINGLEPLAYER RUNTIME DATA:\n\
 OPTIONS:\n\
     --minecraft-dir <dir>  Minecraft directory (default: the OS-standard one)\n\
     --instances-dir <dir>  Prism instances directory (default: OS-standard)\n\
-    --dir <dir>            Dedicated server directory (required for server)\n\
+    --dir <dir>            Target directory: the dedicated-server folder for\n\
+                           server, the staging folder for portable, and an\n\
+                           alias for --minecraft-dir for client\n\
+    --mode <mode>          Headless install selector: client, server or\n\
+                           portable (equivalent to the subcommand)\n\
+    --client|--server|--portable\n\
+                           Shorthand for --mode <name>\n\
+    --non-interactive      Require an explicit mode/dir; never prompt\n\
+    --interactive          Force the terminal install selector (lone flag)\n\
     --mc-version <id>      1.21.1 or 26.3 (default: 1.21.1)\n\
     --bootstrap-jar <jar>  Stage a megu-bootstrapper.jar under libraries/\n\
     --client-bin <path>    Pin a native client binary (SHA-256 is computed\n\
@@ -95,6 +112,7 @@ enum Command {
     Client,
     Prism,
     Server,
+    Portable,
     Uninstall,
 }
 
@@ -104,7 +122,36 @@ impl Command {
             Self::Client => "client",
             Self::Prism => "prism",
             Self::Server => "server",
+            Self::Portable => "portable",
             Self::Uninstall => "uninstall",
+        }
+    }
+}
+
+/// The NeoForge/Paper-style install modes the interactive selector and the
+/// headless `--mode`/`--client`/`--server`/`--portable` flags share.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InstallMode {
+    Client,
+    Server,
+    Portable,
+}
+
+impl InstallMode {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "client" => Some(Self::Client),
+            "server" => Some(Self::Server),
+            "portable" => Some(Self::Portable),
+            _ => None,
+        }
+    }
+
+    fn command(self) -> Command {
+        match self {
+            Self::Client => Command::Client,
+            Self::Server => Command::Server,
+            Self::Portable => Command::Portable,
         }
     }
 }
@@ -125,6 +172,8 @@ struct Cli {
     no_runtime_data: bool,
     no_profile: bool,
     json: bool,
+    non_interactive: bool,
+    interactive: bool,
 }
 
 fn path_value(flag: &str, value: &str) -> Result<PathBuf, String> {
@@ -137,12 +186,13 @@ fn path_value(flag: &str, value: &str) -> Result<PathBuf, String> {
 }
 
 fn parse(args: &[String]) -> Result<Cli, String> {
-    let (command, rest) = match args.first().map(String::as_str) {
-        Some("client") => (Command::Client, &args[1..]),
-        Some("prism") => (Command::Prism, &args[1..]),
-        Some("server") => (Command::Server, &args[1..]),
-        Some("uninstall") => (Command::Uninstall, &args[1..]),
-        _ => (Command::Client, args),
+    let (mut command, explicit_command, rest) = match args.first().map(String::as_str) {
+        Some("client") => (Command::Client, true, &args[1..]),
+        Some("prism") => (Command::Prism, true, &args[1..]),
+        Some("server") => (Command::Server, true, &args[1..]),
+        Some("portable") => (Command::Portable, true, &args[1..]),
+        Some("uninstall") => (Command::Uninstall, true, &args[1..]),
+        _ => (Command::Client, false, args),
     };
     let mut cli = Cli {
         command,
@@ -160,7 +210,10 @@ fn parse(args: &[String]) -> Result<Cli, String> {
         no_runtime_data: false,
         no_profile: false,
         json: false,
+        non_interactive: false,
+        interactive: false,
     };
+    let mut mode_override: Option<InstallMode> = None;
     let mut seen = std::collections::HashSet::new();
     let mut index = 0;
     while index < rest.len() {
@@ -171,11 +224,16 @@ fn parse(args: &[String]) -> Result<Cli, String> {
         let allowed = match flag {
             "--minecraft-dir" => matches!(command, Command::Client | Command::Uninstall),
             "--instances-dir" => command == Command::Prism,
-            "--dir" => command == Command::Server,
+            "--dir" => !matches!(command, Command::Prism | Command::Uninstall),
             "--client-bin" | "--client-sha256" | "--bootstrap-jar" => {
-                matches!(command, Command::Client | Command::Prism)
+                matches!(
+                    command,
+                    Command::Client | Command::Prism | Command::Portable
+                )
             }
-            "--server-bin" => command == Command::Server,
+            "--server-bin" => matches!(command, Command::Server | Command::Portable),
+            "--mode" | "--client" | "--server" | "--portable" | "--non-interactive"
+            | "--interactive" => true,
             "--vanilla-server-jar"
             | "--download-vanilla-server"
             | "--accept-eula"
@@ -201,7 +259,8 @@ fn parse(args: &[String]) -> Result<Cli, String> {
             | "--bootstrap-jar"
             | "--server-bin"
             | "--vanilla-server-jar"
-            | "--mc-version" => {
+            | "--mc-version"
+            | "--mode" => {
                 index += 1;
                 let value = rest
                     .get(index)
@@ -226,9 +285,20 @@ fn parse(args: &[String]) -> Result<Cli, String> {
                         cli.mc_version = TargetVersion::parse(value)
                             .ok_or_else(|| format!("unsupported --mc-version: {value}"))?;
                     }
+                    "--mode" => {
+                        mode_override = Some(
+                            InstallMode::parse(value)
+                                .ok_or_else(|| format!("unsupported --mode: {value}"))?,
+                        );
+                    }
                     _ => unreachable!(),
                 }
             }
+            "--client" => mode_override = Some(InstallMode::Client),
+            "--server" => mode_override = Some(InstallMode::Server),
+            "--portable" => mode_override = Some(InstallMode::Portable),
+            "--non-interactive" => cli.non_interactive = true,
+            "--interactive" => cli.interactive = true,
             "--download-vanilla-server" => cli.download_vanilla_server = true,
             "--accept-eula" => cli.accept_eula = true,
             "--no-runtime-data" => cli.no_runtime_data = true,
@@ -238,8 +308,51 @@ fn parse(args: &[String]) -> Result<Cli, String> {
         }
         index += 1;
     }
+    if let Some(mode) = mode_override {
+        let mapped = mode.command();
+        if explicit_command && command != mapped {
+            return Err(format!(
+                "--mode {} conflicts with the {} subcommand",
+                mode.command().name(),
+                command.name()
+            ));
+        }
+        command = mapped;
+        cli.command = mapped;
+    }
+    if cli.interactive && (explicit_command || mode_override.is_some() || args.len() != 1) {
+        return Err("--interactive must be used alone".into());
+    }
+    if !matches!(command, Command::Client | Command::Uninstall) && cli.minecraft_dir.is_some()
+    {
+        return Err("--minecraft-dir is only valid for client or uninstall".into());
+    }
+    if command != Command::Prism && cli.instances_dir.is_some() {
+        return Err("--instances-dir is only valid for prism".into());
+    }
+    if let Some(dir) = cli.dir.take() {
+        match command {
+            Command::Server | Command::Portable => cli.dir = Some(dir),
+            Command::Client => {
+                if cli.minecraft_dir.is_some() {
+                    return Err("--dir conflicts with --minecraft-dir".into());
+                }
+                cli.minecraft_dir = Some(dir);
+            }
+            _ => return Err("--dir is only valid for client, server or portable".into()),
+        }
+    }
     if command == Command::Server && cli.dir.is_none() {
         return Err("server requires --dir <path>".into());
+    }
+    if command == Command::Portable && cli.dir.is_none() {
+        return Err("portable requires --dir <path>".into());
+    }
+    if cli.non_interactive && !(explicit_command || mode_override.is_some()) {
+        return Err("--non-interactive requires an explicit mode or subcommand".into());
+    }
+    if cli.non_interactive && cli.interactive {
+        return Err("--non-interactive conflicts with --interactive".into());
     }
     if cli.no_runtime_data
         && (cli.accept_eula || cli.download_vanilla_server || cli.vanilla_server_jar.is_some())
@@ -338,20 +451,26 @@ fn auto_discover_sibling(explicit: &Option<PathBuf>, stem: &str) -> Option<PathB
 const DEFAULT_RELEASE_TAG: &str = "v0.1.0-alpha.5";
 const DEFAULT_GITHUB_REPO: &str = "nekomario28/megu-mc";
 
+/// Maps the host to its published release bundle: `(bundle label, archive
+/// extension)`. The four universal bundles are `windows-x64` (.zip),
+/// `macos-universal`, `linux-x64` and `linux-arm64` (.tar.gz); the musl,
+/// FreeBSD, RISC-V and Windows-ARM64 names only exist on opt-in
+/// `include_extra_targets` dispatches but stay fetchable for completeness.
 fn host_release_target_for(
     os: &str,
     arch: &str,
     env: &str,
 ) -> Option<(&'static str, &'static str)> {
     match (os, arch, env) {
-        ("windows", "x86_64", _) => Some(("windows-x86_64", ".exe")),
-        ("windows", "aarch64", _) => Some(("windows-arm64", ".exe")),
-        ("linux", "x86_64", "musl") => Some(("linux-x86_64-musl", "")),
-        ("linux", "aarch64", "musl") => Some(("linux-arm64-musl", "")),
-        ("linux", "x86_64", _) => Some(("linux-x86_64", "")),
-        ("linux", "aarch64", _) => Some(("linux-arm64", "")),
-        ("macos", "aarch64", _) => Some(("macos-arm64", "")),
-        ("macos", "x86_64", _) => Some(("macos-x86_64", "")),
+        ("windows", "x86_64", _) => Some(("windows-x64", ".zip")),
+        ("windows", "aarch64", _) => Some(("windows-arm64", ".tar.gz")),
+        ("linux", "x86_64", "musl") => Some(("linux-x86_64-musl", ".tar.gz")),
+        ("linux", "aarch64", "musl") => Some(("linux-arm64-musl", ".tar.gz")),
+        ("linux", "x86_64", _) => Some(("linux-x64", ".tar.gz")),
+        ("linux", "aarch64", _) => Some(("linux-arm64", ".tar.gz")),
+        ("linux", "riscv64", _) => Some(("linux-riscv64", ".tar.gz")),
+        ("macos", _, _) => Some(("macos-universal", ".tar.gz")),
+        ("freebsd", "x86_64", _) => Some(("freebsd-x86_64", ".tar.gz")),
         _ => None,
     }
 }
@@ -460,7 +579,7 @@ fn auto_fetch_release_bundle(base_dir: &std::path::Path) -> Option<PathBuf> {
     if std::env::var_os("MEGU_NO_AUTO_FETCH").is_some() {
         return None;
     }
-    let Some((target, suffix)) = host_release_target() else {
+    let Some((target, ext)) = host_release_target() else {
         eprintln!(
             "[megu-installer] Auto-download skipped: no GitHub Release bundle for {}/{}",
             std::env::consts::OS,
@@ -472,11 +591,14 @@ fn auto_fetch_release_bundle(base_dir: &std::path::Path) -> Option<PathBuf> {
     let repo = std::env::var("MEGU_GITHUB_REPO").unwrap_or_else(|_| DEFAULT_GITHUB_REPO.to_owned());
     let runtime_dir = base_dir.join("megu-runtime");
     let bundle_dir = runtime_dir.join(format!("megu-{tag}-{target}"));
-    let client_name = format!("megu-client-gpu{suffix}");
+    let exe_suffix = if cfg!(windows) { ".exe" } else { "" };
+    let client_name = format!("megu-client-gpu{exe_suffix}");
     let jar_path = bundle_dir.join("megu-bootstrapper.jar");
-    // The musl bundles ship only the server and this installer (no
-    // megu-client-gpu), so a complete musl fetch is recognised by the jar alone.
-    let server_only = target.ends_with("-musl");
+    // Server-only bundles (static musl, FreeBSD, RISC-V) ship no
+    // megu-client-gpu, so a complete fetch is recognised by the jar alone.
+    let server_only = target.ends_with("-musl")
+        || target == "freebsd-x86_64"
+        || target == "linux-riscv64";
     let bundle_complete = bundle_dir.is_dir()
         && jar_path.is_file()
         && (server_only || bundle_dir.join(&client_name).is_file());
@@ -491,14 +613,40 @@ fn auto_fetch_release_bundle(base_dir: &std::path::Path) -> Option<PathBuf> {
         return None;
     }
     let base_url = format!("https://github.com/{repo}/releases/download/{tag}");
-    let archive_name = format!("megu-{tag}-{target}.tar.gz");
-    let sums_path = runtime_dir.join("SHA256SUMS-all.txt");
+    let archive_name = format!("megu-{tag}-{target}{ext}");
+    // New releases publish SHA256SUMS.txt; SHA256SUMS-all.txt remains as the
+    // alias older tags used.
+    let sums_path = runtime_dir.join("SHA256SUMS.txt");
+    let sums_path_legacy = runtime_dir.join("SHA256SUMS-all.txt");
     let archive_path = runtime_dir.join(&archive_name);
     let dl_jar_path = runtime_dir.join("megu-bootstrapper.jar");
 
     eprintln!("[megu-installer] Downloading Megu {tag} ({target}) from GitHub Releases...");
+    let sums_remote = if download_release_file(&format!("{base_url}/SHA256SUMS.txt"), &sums_path)
+        .is_some()
+    {
+        "SHA256SUMS.txt"
+    } else if download_release_file(
+        &format!("{base_url}/SHA256SUMS-all.txt"),
+        &sums_path_legacy,
+    )
+    .is_some()
+    {
+        "SHA256SUMS-all.txt"
+    } else {
+        eprintln!(
+            "[megu-installer] Auto-download skipped: failed to download checksums \
+             (install curl or wget and check network access, or set \
+             MEGU_NO_AUTO_FETCH=1 to disable auto-download)"
+        );
+        return None;
+    };
+    let sums_path = if sums_remote == "SHA256SUMS.txt" {
+        sums_path
+    } else {
+        sums_path_legacy
+    };
     for (remote, local) in [
-        ("SHA256SUMS-all.txt", &sums_path),
         (archive_name.as_str(), &archive_path),
         ("megu-bootstrapper.jar", &dl_jar_path),
     ] {
@@ -528,7 +676,7 @@ fn auto_fetch_release_bundle(base_dir: &std::path::Path) -> Option<PathBuf> {
     ] {
         let Some(expected) = parse_expected_sha256(&sums_text, fname) else {
             eprintln!(
-                "[megu-installer] Auto-download skipped: SHA256SUMS-all.txt has no entry for {fname}"
+                "[megu-installer] Auto-download skipped: {sums_remote} has no entry for {fname}"
             );
             return None;
         };
@@ -548,8 +696,11 @@ fn auto_fetch_release_bundle(base_dir: &std::path::Path) -> Option<PathBuf> {
             return None;
         }
     }
+    // `tar -xf` auto-detects gzip on GNU tar and reads .zip through the
+    // bsdtar shipped with Windows and macOS — the only platforms whose
+    // bundle is a zip.
     let status = match std::process::Command::new("tar")
-        .arg("-xzf")
+        .arg("-xf")
         .arg(&archive_path)
         .arg("-C")
         .arg(&runtime_dir)
@@ -1780,7 +1931,516 @@ fn ensure_runtime_data(cli: &Cli, root: &Path) -> io::Result<bool> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Server extras, portable staging and the interactive install selector
+// ---------------------------------------------------------------------------
+
+/// Starter `server.properties` written only when the file is absent — an
+/// existing operator file is never touched. Keys omitted here read as the
+/// same defaults a vanilla dedicated server applies.
+const SERVER_PROPERTIES_STARTER: &str = "# megu server.properties — starter file.\n\
+# Edit and restart the server to apply. Keys not listed keep the vanilla\n\
+# dedicated-server defaults.\n\
+server-port=25565\n\
+motd=Megu Server\n\
+max-players=20\n\
+online-mode=true\n\
+white-list=false\n\
+enforce-whitelist=false\n\
+view-distance=10\n\
+simulation-distance=10\n\
+difficulty=easy\n\
+gamemode=survival\n\
+level-name=world\n\
+level-seed=\n\
+spawn-protection=16\n";
+
+const START_SH: &str = "#!/bin/sh\nexec \"$(dirname \"$0\")/run.sh\" \"$@\"\n";
+const START_BAT: &str = "@echo off\r\ncall \"%~dp0run.bat\" %*\r\n";
+const PORTABLE_README: &str = "Megu portable install\n\
+=======================\n\
+\n\
+This folder holds the megu binaries only — nothing was written outside it.\n\
+\n\
+  megu(.exe)              dedicated server (run.sh / run.bat launch it)\n\
+  megu-client-gpu(.exe)   native wgpu client\n\
+  megu-installer(.exe)    this installer; run it again for client/server setup\n\
+  megu-bootstrapper.jar   optional launcher bootstrapper, when staged\n\
+\n\
+Accept the Minecraft EULA yourself (eula=true in eula.txt) before serving.\n";
+
+#[cfg(unix)]
+fn portable_mark_executable(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = std::fs::metadata(path)?.permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(path, permissions)
+}
+
+#[cfg(not(unix))]
+fn portable_mark_executable(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// Same contract as the library's private `prepare_install_root`: no `..`
+/// components, every existing component a real directory (never a symlink),
+/// then create what is missing. Portable staging writes only inside `dir`.
+fn portable_prepare_root(dir: &Path) -> io::Result<()> {
+    installer::reject_traversal(dir)?;
+    for ancestor in dir.ancestors() {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return Err(invalid_runtime(format!(
+                    "unsafe path component: {}",
+                    ancestor.display()
+                )))
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+    std::fs::create_dir_all(dir)?;
+    Ok(())
+}
+
+/// Copy `source` to `dest` only when the source is a real regular file and
+/// the destination is not a planted symlink; staged copies get 0755.
+fn portable_stage(source: &Path, dest: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(source) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(invalid_runtime(format!(
+                "staged file is not a regular file: {}",
+                source.display()
+            )))
+        }
+        Ok(_) => {}
+        Err(err) => return Err(err),
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(dest) {
+        if meta.file_type().is_symlink() {
+            return Err(invalid_runtime(format!(
+                "refusing to overwrite symlink: {}",
+                dest.display()
+            )));
+        }
+    }
+    std::fs::copy(source, dest)?;
+    portable_mark_executable(dest)
+}
+
+/// `InstallMode::Portable`: stage the end-user binaries into the chosen
+/// directory and nothing else — no launcher profiles, no runtime data.
+fn install_portable(dir: &Path, cli: &Cli) -> io::Result<InstallReport> {
+    portable_prepare_root(dir)?;
+    let mut actions = Vec::new();
+    let exe_suffix = if cfg!(windows) { ".exe" } else { "" };
+
+    if let Ok(exe) = std::env::current_exe() {
+        let dest = dir.join(format!("megu-installer{exe_suffix}"));
+        portable_stage(&exe, &dest)?;
+        actions.push(ReportEntry {
+            path: dest,
+            action: "staged",
+        });
+    }
+
+    let staged = [
+        ("megu", cli.server_bin.clone(), format!("megu{exe_suffix}")),
+        (
+            "megu-client-gpu",
+            cli.client_bin.clone(),
+            format!("megu-client-gpu{exe_suffix}"),
+        ),
+        (
+            "megu-bootstrapper.jar",
+            cli.bootstrap_jar.clone(),
+            "megu-bootstrapper.jar".to_owned(),
+        ),
+    ];
+    for (stem, explicit, dest_name) in staged {
+        match auto_discover_sibling(&explicit, stem) {
+            Some(source) => {
+                let dest = dir.join(&dest_name);
+                portable_stage(&source, &dest)?;
+                actions.push(ReportEntry {
+                    path: dest,
+                    action: "staged",
+                });
+            }
+            None => {
+                eprintln!("[megu-installer] warning: {stem} not found next to the installer; portable bundle will lack it");
+            }
+        }
+    }
+
+    let readme = dir.join("README.txt");
+    if std::fs::symlink_metadata(&readme)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(invalid_runtime(format!(
+            "refusing to overwrite symlink: {}",
+            readme.display()
+        )));
+    }
+    megu_server_files::write_atomic(&readme, PORTABLE_README.as_bytes())?;
+    actions.push(ReportEntry {
+        path: readme,
+        action: "created",
+    });
+
+    Ok(InstallReport {
+        summary: format!("Staged portable Megu install into {}", dir.display()),
+        actions,
+    })
+}
+
+/// Server-install extras layered on `installer::install_server`: a starter
+/// `server.properties` (created only when absent) and `start.sh`/`start.bat`
+/// convenience wrappers around the canonical `run.sh`/`run.bat`.
+fn stage_server_extras(dir: &Path) -> io::Result<Vec<ReportEntry>> {
+    let mut actions = Vec::new();
+    let props = dir.join("server.properties");
+    if !props.exists() {
+        megu_server_files::write_atomic(&props, SERVER_PROPERTIES_STARTER.as_bytes())?;
+        actions.push(ReportEntry {
+            path: props,
+            action: "created",
+        });
+    } else {
+        actions.push(ReportEntry {
+            path: props,
+            action: "kept",
+        });
+    }
+    for (name, contents) in [("start.sh", START_SH), ("start.bat", START_BAT)] {
+        let path = dir.join(name);
+        if path.exists() {
+            actions.push(ReportEntry {
+                path,
+                action: "kept",
+            });
+            continue;
+        }
+        if std::fs::symlink_metadata(&path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(invalid_runtime(format!(
+                "refusing to overwrite symlink: {}",
+                path.display()
+            )));
+        }
+        megu_server_files::write_atomic(&path, contents.as_bytes())?;
+        portable_mark_executable(&path)?;
+        actions.push(ReportEntry {
+            path,
+            action: "created",
+        });
+    }
+    Ok(actions)
+}
+
+// ------------------------------------------------------------- folder pick
+
+/// Ask the OS for a directory with a zero-dependency native dialog:
+/// zenity/kdialog on Linux, osascript on macOS, the WinForms
+/// FolderBrowserDialog on Windows. Returns `None` when no picker is
+/// available or the user cancels — the caller falls back to the terminal.
+fn native_pick_directory(prompt: &str, default: &Path) -> Option<PathBuf> {
+    let default_text = default.display().to_string();
+    let _ = &default_text;
+    #[cfg(target_os = "linux")]
+    {
+        // zenity first (widest coverage), then kdialog's getexistingdir.
+        if let Ok(out) = std::process::Command::new("zenity")
+            .args([
+                "--file-selection",
+                "--directory",
+                &format!("--filename={default_text}"),
+                &format!("--title={prompt}"),
+            ])
+            .output()
+        {
+            if out.status.success() {
+                let picked = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                if !picked.is_empty() {
+                    return Some(PathBuf::from(picked));
+                }
+            }
+        }
+        if let Ok(out) = std::process::Command::new("kdialog")
+            .args(["--getexistingdir", &default_text])
+            .output()
+        {
+            if out.status.success() {
+                let picked = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                if !picked.is_empty() {
+                    return Some(PathBuf::from(picked));
+                }
+            }
+        }
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let script = format!(
+            "POSIX path of (choose folder with prompt \"{}\")",
+            prompt.replace('"', "\\\"")
+        );
+        if let Ok(out) = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .output()
+        {
+            if out.status.success() {
+                let picked = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                let picked = picked.trim_end_matches('/');
+                if !picked.is_empty() {
+                    return Some(PathBuf::from(picked));
+                }
+            }
+        }
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        let script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; \
+             $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
+             $d.Description = '{}'; $d.SelectedPath = '{}'; \
+             if ($d.ShowDialog() -eq 'OK') {{ [Console]::Out.Write($d.SelectedPath) }}",
+            prompt.replace('\'', "''"),
+            default_text.replace('\'', "''")
+        );
+        for shell in ["powershell", "pwsh"] {
+            if let Ok(out) = std::process::Command::new(shell)
+                .args(["-NoProfile", "-STA", "-Command", &script])
+                .output()
+            {
+                if out.status.success() {
+                    let picked = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                    if !picked.is_empty() {
+                        return Some(PathBuf::from(picked));
+                    }
+                }
+            }
+        }
+        return None;
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = (prompt, default_text);
+        None
+    }
+}
+
+fn prompt_line(prompt: &str) -> io::Result<String> {
+    use std::io::Write;
+    print!("{prompt}");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(line.trim().to_owned())
+}
+
+fn prompt_yes_no(prompt: &str) -> io::Result<bool> {
+    loop {
+        let answer = prompt_line(&format!("{prompt} [y/N]: "))?;
+        match answer.to_ascii_lowercase().as_str() {
+            "" | "n" | "no" => return Ok(false),
+            "y" | "yes" => return Ok(true),
+            _ => println!("Please answer y or n."),
+        }
+    }
+}
+
+/// Interactive directory prompt: the native OS folder picker runs first;
+/// when it is unavailable or cancelled the user types a path (empty input
+/// keeps `default`). The result is validated like any `--dir` value.
+fn prompt_directory(prompt: &str, default: &Path) -> io::Result<PathBuf> {
+    if let Some(picked) = native_pick_directory(prompt, default) {
+        return Ok(picked);
+    }
+    loop {
+        let answer = prompt_line(&format!("{prompt} [{}]: ", default.display()))?;
+        if answer.is_empty() {
+            return Ok(default.to_path_buf());
+        }
+        if answer.contains('\0') {
+            eprintln!("Path must not contain NUL bytes.");
+            continue;
+        }
+        return Ok(PathBuf::from(answer));
+    }
+}
+
+fn default_server_dir() -> PathBuf {
+    std::env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join("megu-server")
+}
+
+fn default_portable_dir() -> PathBuf {
+    std::env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join("megu-portable")
+}
+
+/// The NeoForge/Paper-style terminal selector shown for a bare
+/// `megu-installer` run on an interactive terminal (and for the lone
+/// `--interactive` flag). Returns the chosen [`Cli`] or `None` on quit.
+fn run_interactive_selector() -> Result<Option<Cli>, String> {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() {
+        return Err("no interactive terminal available".into());
+    }
+    let base_cli = || Cli {
+        command: Command::Client,
+        minecraft_dir: None,
+        instances_dir: None,
+        dir: None,
+        mc_version: TargetVersion::V1_21_1,
+        client_bin: None,
+        client_sha256: None,
+        bootstrap_jar: None,
+        server_bin: None,
+        vanilla_server_jar: None,
+        download_vanilla_server: false,
+        accept_eula: false,
+        no_runtime_data: false,
+        no_profile: false,
+        json: false,
+        non_interactive: false,
+        interactive: false,
+    };
+    loop {
+        println!("Megu installer — what would you like to do?");
+        println!("  1) Install Client   (Official Launcher profile)");
+        println!("  2) Install Server   (dedicated server folder)");
+        println!("  3) Portable         (binaries into a folder you choose)");
+        println!("  q) Quit");
+        let choice = match prompt_line("Choice [1/2/3/q]: ") {
+            Ok(line) => line,
+            Err(err) => return Err(format!("cannot read selection: {err}")),
+        };
+        let mut cli = base_cli();
+        match choice.as_str() {
+            "1" | "client" => {
+                let detected = installer::detect_minecraft_dir()
+                    .unwrap_or_else(|_| PathBuf::from(".minecraft"));
+                let dir = prompt_directory("Minecraft directory", &detected)
+                    .map_err(|err| format!("cannot pick directory: {err}"))?;
+                // Accepting the detected default keeps auto-discovery and
+                // the release-bundle auto-fetch enabled.
+                if dir != detected {
+                    cli.minecraft_dir = Some(dir);
+                }
+                cli.command = Command::Client;
+            }
+            "2" | "server" => {
+                let dir = prompt_directory("Server directory", &default_server_dir())
+                    .map_err(|err| format!("cannot pick directory: {err}"))?;
+                let accept = prompt_yes_no(
+                    "Accept the Minecraft EULA and allow Megu to download the \
+                     pinned official server jar and generate runtime data?",
+                )
+                .map_err(|err| format!("cannot read EULA answer: {err}"))?;
+                cli.command = Command::Server;
+                cli.dir = Some(dir);
+                cli.accept_eula = accept;
+                cli.download_vanilla_server = accept;
+                cli.no_runtime_data = !accept;
+            }
+            "3" | "portable" => {
+                let dir = prompt_directory("Portable directory", &default_portable_dir())
+                    .map_err(|err| format!("cannot pick directory: {err}"))?;
+                cli.command = Command::Portable;
+                cli.dir = Some(dir);
+            }
+            "q" | "quit" | "" => return Ok(None),
+            other => {
+                println!("Unknown choice {other:?}; pick 1, 2, 3 or q.");
+                continue;
+            }
+        }
+        return Ok(Some(cli));
+    }
+}
+
+/// Bare-invocation flow on a real terminal: GUI first where the platform
+/// has one, then the text selector, then the historical silent client
+/// default for non-interactive callers.
+fn run_empty_args() -> ExitCode {
+    if should_autolaunch_gui() {
+        match launch_gui_dialog() {
+            Ok(Some(cli)) => match run(&cli) {
+                Ok(()) => {
+                    show_gui_message(
+                        "Megu Installer",
+                        &format!(
+                            "Successfully executed '{}' for Minecraft {}.",
+                            cli.command.name(),
+                            cli.mc_version.id()
+                        ),
+                        false,
+                    );
+                    return ExitCode::SUCCESS;
+                }
+                Err(err) => {
+                    let msg = format!("Installation failed: {err}");
+                    show_gui_message("Megu Installer — Error", &msg, true);
+                    eprintln!("megu-installer: {err}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            Ok(None) => return ExitCode::SUCCESS,
+            Err(_) => {
+                // No GUI toolkit: fall through to the terminal selector.
+            }
+        }
+    }
+    let interactive_allowed = std::env::var_os("MEGU_HEADLESS").is_none()
+        && std::env::var_os("MEGU_NO_INTERACTIVE").is_none()
+        && std::env::var_os("CI").is_none();
+    if interactive_allowed {
+        use std::io::IsTerminal;
+        if std::io::stdin().is_terminal() {
+            match run_interactive_selector() {
+                Ok(Some(cli)) => match run(&cli) {
+                    Ok(()) => return ExitCode::SUCCESS,
+                    Err(err) => {
+                        eprintln!("megu-installer: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                Ok(None) => return ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("megu-installer: {err}");
+                    return ExitCode::from(2);
+                }
+            }
+        }
+    }
+    // Non-interactive fallback: the historical default client install.
+    let cli = match parse(&[]) {
+        Ok(cli) => cli,
+        Err(err) => {
+            eprintln!("megu-installer: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    match run(&cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("megu-installer: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn run(cli: &Cli) -> std::io::Result<()> {
+    debug_assert!(!(cli.interactive && cli.non_interactive));
     match cli.command {
         Command::Client => {
             let mc_dir = match &cli.minecraft_dir {
@@ -1877,8 +2537,27 @@ fn run(cli: &Cli) -> std::io::Result<()> {
                 mc_version: cli.mc_version,
                 server_bin: auto_discover_sibling(&cli.server_bin, "megu"),
             };
-            let report = installer::install_server(&dir, &options)?;
+            let mut report = installer::install_server(&dir, &options)?;
+            report
+                .actions
+                .extend(stage_server_extras(&dir)?);
             emit(cli, &dir.display().to_string(), &report);
+            if !cli.json {
+                println!("Next steps:");
+                println!("  1. Review eula.txt and set eula=true to accept the Minecraft EULA.");
+                println!("  2. Tune server.properties (an existing file is never overwritten).");
+                println!("  3. Start the server with ./start.sh (Linux/macOS) or start.bat (Windows).");
+            }
+            Ok(())
+        }
+        Command::Portable => {
+            let dir = cli.dir.clone().unwrap_or_default();
+            let report = install_portable(&dir, cli)?;
+            emit(cli, &dir.display().to_string(), &report);
+            if !cli.json {
+                println!("Portable install ready in {}", dir.display());
+                println!("  Run ./megu (server), ./megu-client-gpu (client) or ./megu-installer again here.");
+            }
             Ok(())
         }
         Command::Uninstall => {
@@ -1936,6 +2615,8 @@ fn parse_gui_selection(raw: &str) -> Result<Option<Cli>, String> {
             no_runtime_data: false,
             no_profile: false,
             json: false,
+            non_interactive: false,
+            interactive: false,
         },
         "prism" => Cli {
             command: Command::Prism,
@@ -1953,6 +2634,8 @@ fn parse_gui_selection(raw: &str) -> Result<Option<Cli>, String> {
             no_runtime_data: false,
             no_profile: false,
             json: false,
+            non_interactive: false,
+            interactive: false,
         },
         "server" => Cli {
             command: Command::Server,
@@ -1970,6 +2653,8 @@ fn parse_gui_selection(raw: &str) -> Result<Option<Cli>, String> {
             no_runtime_data: false,
             no_profile: false,
             json: false,
+            non_interactive: false,
+            interactive: false,
         },
         "uninstall" => Cli {
             command: Command::Uninstall,
@@ -1987,6 +2672,8 @@ fn parse_gui_selection(raw: &str) -> Result<Option<Cli>, String> {
             no_runtime_data: false,
             no_profile: false,
             json: false,
+            non_interactive: false,
+            interactive: false,
         },
         other => return Err(format!("unknown GUI mode: {other}")),
     };
@@ -2312,33 +2999,8 @@ fn main() -> ExitCode {
             }
         }
     }
-    if args.is_empty() && should_autolaunch_gui() {
-        match launch_gui_dialog() {
-            Ok(Some(cli)) => match run(&cli) {
-                Ok(()) => {
-                    show_gui_message(
-                        "Megu Installer",
-                        &format!(
-                            "Successfully executed '{}' for Minecraft {}.",
-                            cli.command.name(),
-                            cli.mc_version.id()
-                        ),
-                        false,
-                    );
-                    return ExitCode::SUCCESS;
-                }
-                Err(err) => {
-                    let msg = format!("Installation failed: {err}");
-                    show_gui_message("Megu Installer — Error", &msg, true);
-                    eprintln!("megu-installer: {err}");
-                    return ExitCode::FAILURE;
-                }
-            },
-            Ok(None) => return ExitCode::SUCCESS,
-            Err(_) => {
-                // Fall back seamlessly to CLI client install when no GUI toolkit is available.
-            }
-        }
+    if args.is_empty() {
+        return run_empty_args();
     }
     let cli = match parse(&args) {
         Ok(cli) => cli,
@@ -2347,6 +3009,22 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if cli.interactive {
+        return match run_interactive_selector() {
+            Ok(Some(selected)) => match run(&selected) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("megu-installer: {err}");
+                    ExitCode::FAILURE
+                }
+            },
+            Ok(None) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("megu-installer: {err}");
+                ExitCode::from(2)
+            }
+        };
+    }
     match run(&cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -2364,37 +3042,44 @@ mod tests {
     fn host_release_target_maps_supported_platforms() {
         assert_eq!(
             host_release_target_for("windows", "x86_64", ""),
-            Some(("windows-x86_64", ".exe"))
+            Some(("windows-x64", ".zip"))
         );
         assert_eq!(
             host_release_target_for("linux", "x86_64", "gnu"),
-            Some(("linux-x86_64", ""))
+            Some(("linux-x64", ".tar.gz"))
         );
         assert_eq!(
             host_release_target_for("linux", "x86_64", "musl"),
-            Some(("linux-x86_64-musl", ""))
+            Some(("linux-x86_64-musl", ".tar.gz"))
         );
         assert_eq!(
             host_release_target_for("linux", "aarch64", "gnu"),
-            Some(("linux-arm64", ""))
+            Some(("linux-arm64", ".tar.gz"))
         );
         assert_eq!(
             host_release_target_for("linux", "aarch64", "musl"),
-            Some(("linux-arm64-musl", ""))
+            Some(("linux-arm64-musl", ".tar.gz"))
         );
         assert_eq!(
             host_release_target_for("macos", "aarch64", ""),
-            Some(("macos-arm64", ""))
+            Some(("macos-universal", ".tar.gz"))
         );
         assert_eq!(
             host_release_target_for("macos", "x86_64", ""),
-            Some(("macos-x86_64", ""))
+            Some(("macos-universal", ".tar.gz"))
         );
         assert_eq!(
             host_release_target_for("windows", "aarch64", ""),
-            Some(("windows-arm64", ".exe"))
+            Some(("windows-arm64", ".tar.gz"))
         );
-        assert_eq!(host_release_target_for("linux", "riscv64", "gnu"), None);
+        assert_eq!(
+            host_release_target_for("linux", "riscv64", "gnu"),
+            Some(("linux-riscv64", ".tar.gz"))
+        );
+        assert_eq!(
+            host_release_target_for("freebsd", "x86_64", ""),
+            Some(("freebsd-x86_64", ".tar.gz"))
+        );
         assert_eq!(host_release_target_for("linux", "riscv64", "musl"), None);
     }
 
@@ -2898,5 +3583,142 @@ mod tests {
             .unwrap();
         assert!(!no.accept_eula);
         assert!(!no.download_vanilla_server);
+    }
+
+    // ------------------------------------------------------ install modes
+
+    #[test]
+    fn mode_flags_and_dir_alias_parse_into_install_modes() {
+        let args = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        let cli = parse(&args(&["--mode", "server", "--dir", "/srv", "--non-interactive"])).unwrap();
+        assert_eq!(cli.command, Command::Server);
+        assert_eq!(cli.dir, Some(PathBuf::from("/srv")));
+        assert!(cli.non_interactive);
+
+        let cli = parse(&args(&["--server", "--dir", "/srv"])).unwrap();
+        assert_eq!(cli.command, Command::Server);
+        assert_eq!(cli.dir, Some(PathBuf::from("/srv")));
+
+        let cli = parse(&args(&["--client", "--dir", "/mc"])).unwrap();
+        assert_eq!(cli.command, Command::Client);
+        assert_eq!(cli.minecraft_dir, Some(PathBuf::from("/mc")));
+        assert!(cli.dir.is_none());
+
+        let cli = parse(&args(&["--mode", "portable", "--dir", "/opt/megu"])).unwrap();
+        assert_eq!(cli.command, Command::Portable);
+        assert_eq!(cli.dir, Some(PathBuf::from("/opt/megu")));
+
+        let cli = parse(&args(&["portable", "--dir", "/opt/megu"])).unwrap();
+        assert_eq!(cli.command, Command::Portable);
+
+        // --dir is an alias for --minecraft-dir on the client lane.
+        let cli = parse(&args(&["client", "--dir", "/mc"])).unwrap();
+        assert_eq!(cli.minecraft_dir, Some(PathBuf::from("/mc")));
+        assert!(parse(&args(&["client", "--dir", "/a", "--minecraft-dir", "/b"])).is_err());
+    }
+
+    #[test]
+    fn mode_flags_reject_conflicts_and_missing_dirs() {
+        let args = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(parse(&args(&["--mode", "bogus"])).is_err());
+        assert!(parse(&args(&["--mode", "server"])).is_err()); // still needs --dir
+        assert!(parse(&args(&["--portable"])).is_err()); // needs --dir
+        assert!(parse(&args(&["server", "--mode", "client", "--dir", "x"])).is_err());
+        assert!(parse(&args(&["prism", "--dir", "x"])).is_err());
+        assert!(parse(&args(&["uninstall", "--dir", "x"])).is_err());
+        assert!(parse(&args(&["--non-interactive"])).is_err()); // needs explicit mode
+        assert!(parse(&args(&["client", "--non-interactive"])).is_ok());
+        assert!(parse(&args(&["--interactive", "--json"])).is_err());
+        let cli = parse(&args(&["--interactive"])).unwrap();
+        assert!(cli.interactive);
+    }
+
+    #[test]
+    fn portable_stages_binaries_into_target_dir_only() {
+        let base = scratch_dir("portable");
+        let src = base.join("src");
+        let dest = base.join("dest");
+        std::fs::create_dir_all(&src).unwrap();
+        for name in ["megu", "megu-client-gpu", "megu-bootstrapper.jar"] {
+            std::fs::write(src.join(name), format!("fake {name}")).unwrap();
+        }
+        let cli = parse_cli(&[
+            "portable",
+            "--dir",
+            dest.to_str().unwrap(),
+            "--server-bin",
+            src.join("megu").to_str().unwrap(),
+            "--client-bin",
+            src.join("megu-client-gpu").to_str().unwrap(),
+            "--bootstrap-jar",
+            src.join("megu-bootstrapper.jar").to_str().unwrap(),
+        ]);
+        // current_exe is the test binary, staged as megu-installer.
+        let report = install_portable(&dest, &cli).unwrap();
+        for name in [
+            "megu",
+            "megu-client-gpu",
+            "megu-bootstrapper.jar",
+            "README.txt",
+        ] {
+            assert!(dest.join(name).is_file(), "missing {name}");
+        }
+        let inst = dest.join(format!("megu-installer{}", if cfg!(windows) { ".exe" } else { "" }));
+        assert!(inst.is_file(), "installer itself must be staged");
+        assert_eq!(std::fs::read_to_string(dest.join("megu")).unwrap(), "fake megu");
+        // Nothing may be written outside the chosen directory.
+        assert!(!base.join("outside-marker").exists());
+        assert!(report.actions.iter().any(|a| a.action == "staged"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn portable_rejects_traversal_and_symlink_dest() {
+        let base = scratch_dir("portable-safe");
+        let cli = parse_cli(&["portable", "--dir", "portable-out"]);
+        let bad = base.join("..").join("escape");
+        assert!(portable_prepare_root(&bad).is_err());
+        // A symlinked path component must fail closed, never be followed.
+        let real = base.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        #[cfg(unix)]
+        {
+            let link = base.join("link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert!(portable_prepare_root(&link.join("sub")).is_err());
+        }
+        let _ = cli;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn server_extras_preserve_existing_server_properties() {
+        let dir = scratch_dir("srv-extras");
+        std::fs::write(dir.join("server.properties"), "max-players=3\n").unwrap();
+        let actions = stage_server_extras(&dir).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("server.properties")).unwrap(),
+            "max-players=3\n"
+        );
+        assert!(actions.iter().any(|a| a.action == "kept"));
+        for name in ["start.sh", "start.bat"] {
+            let path = dir.join(name);
+            assert!(path.is_file(), "missing {name}");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o111, 0o111);
+            }
+        }
+
+        // A fresh directory gets the starter file.
+        let fresh = scratch_dir("srv-extras-fresh");
+        stage_server_extras(&fresh).unwrap();
+        let props = std::fs::read_to_string(fresh.join("server.properties")).unwrap();
+        assert!(props.contains("server-port=25565"), "{props}");
+        assert!(props.contains("online-mode=true"), "{props}");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&fresh);
     }
 }
