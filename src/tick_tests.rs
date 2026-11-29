@@ -5798,7 +5798,7 @@ fn nightly_driver_invariant_failures(
             .iter()
             .map(|&(px, py, pz)| (px - x).powi(2) + (py - y).powi(2) + (pz - z).powi(2))
             .fold(f64::INFINITY, f64::min);
-        if !can_spawn_at_distance(nearest, MobCategory::Monster) {
+        if !is_right_distance_to_player(nearest) || !within_spawn_distance(nearest, MobCategory::Monster) {
             failures.push(format!(
                 "mob {kind} at ({x}, {y}, {z}) is {:.2} blocks from an anchor",
                 nearest.sqrt()
@@ -6049,10 +6049,73 @@ fn gp2_nightly_hostiles_spawn_packs_and_stop_at_the_cap() {
     );
 }
 
-/// Vanilla's `isRightDistanceToPlayerAndSpawnPoint` excludes 24 blocks exactly and the monster
-/// category stops at its 128-block despawn distance; the pass derives both its anchor list and
-/// its spawn-chunk union from that same player set, so only a non-spectator player in the
-/// pass' dimension is an anchor.
+/// `SpawnPlacementTypes.ON_GROUND` accepts a cell only when the block below passes
+/// `isValidSpawn`, whose default predicate also requires `getLightEmission() < 14`. The ocelot
+/// is the case where placement carries the whole support test — its registered predicate is the
+/// two-in-three roll alone — so a glowstone floor is the difference between a spawn and a
+/// refusal, not a light the type rules would have caught anyway.
+#[test]
+fn gp2_nightly_hostiles_reject_a_glowing_floor() {
+    let _guard = crate::world_guard();
+    if crate::test_support::isolated_world_test() {
+        return;
+    }
+
+    let reg = crate::block_registry::breg().unwrap();
+    let stone = reg.state_of("minecraft:stone", None);
+    let glowstone = reg.state_of("minecraft:glowstone", None);
+    let ocelot = name_to_etype("ocelot").unwrap();
+    let (x, y, z) = (72, 100, 72);
+    for dx in -5..=5 {
+        for dz in -5..=5 {
+            set_block(x + dx, y - 1, z + dz, stone);
+        }
+    }
+    // Own the two candidate cells so the assertion does not depend on whatever
+    // terrain another test left at this coordinate.
+    set_block(x, y, z, 0);
+    set_block(x, y + 1, z, 0);
+    let light_sources = GenSources::new();
+    let rules = OverworldSpawnRules::vanilla();
+    DIFFICULTY.store(1, Ordering::Relaxed);
+    let site = NaturalSpawnPos { x, y, z };
+    let attempt = || {
+        nightly_attempt_name(&try_nightly_monster_at(
+            DimId::Overworld,
+            site,
+            OverworldSpawnMob::Ocelot,
+            ocelot,
+            usize::MAX,
+            &light_sources,
+            &rules,
+        ))
+    };
+
+    mobs().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    world_rng::seed(582);
+    assert_eq!(attempt(), "Spawned", "a stone floor supports an ocelot");
+    mobs().lock().unwrap_or_else(|e| e.into_inner()).clear();
+
+    // Glowstone is a full sturdy block that emits light 15, so the default `isValidSpawn`
+    // predicate refuses it as a support even though every face test passes.
+    set_block(x, y - 1, z, glowstone);
+    world_rng::seed(582);
+    assert_eq!(
+        attempt(),
+        "Rejected",
+        "a light-emitting floor must not support a spawn"
+    );
+    assert_eq!(
+        mobs().lock().unwrap_or_else(|e| e.into_inner()).len(),
+        0,
+        "a refused support inserts nothing"
+    );
+    set_block(x, y - 1, z, stone);
+}
+
+/// `NaturalSpawner.isRightDistanceToPlayerAndSpawnPoint` excludes the 24-block sphere and stops
+/// there; the 128-block bound is the separate type gate the nightly pass also keeps. Both read
+/// the same non-spectator player set the pass derives its anchors and spawn-chunk union from.
 #[test]
 fn gp2_nightly_hostiles_respect_player_distance_and_dimension() {
     let _guard = crate::world_guard();
@@ -6063,29 +6126,27 @@ fn gp2_nightly_hostiles_respect_player_distance_and_dimension() {
     assert_eq!(SPAWN_MIN_PLAYER_DIST_SQ, 576.0, "24 blocks");
     assert_eq!(MobCategory::Monster.despawn_distance(), 128.0);
     assert!(
-        !can_spawn_at_distance(SPAWN_MIN_PLAYER_DIST_SQ, MobCategory::Monster),
+        !is_right_distance_to_player(SPAWN_MIN_PLAYER_DIST_SQ),
         "24 blocks is too close"
     );
     assert!(
-        can_spawn_at_distance(SPAWN_MIN_PLAYER_DIST_SQ + 1.0, MobCategory::Monster),
+        is_right_distance_to_player(SPAWN_MIN_PLAYER_DIST_SQ + 1.0),
         "just past 24 blocks"
     );
     assert!(
-        can_spawn_at_distance(SPAWN_MAX_PLAYER_DIST_SQ, MobCategory::Monster),
+        within_spawn_distance(SPAWN_MAX_PLAYER_DIST_SQ, MobCategory::Monster),
         "128 blocks is in range"
     );
     assert!(
-        !can_spawn_at_distance(SPAWN_MAX_PLAYER_DIST_SQ + 1.0, MobCategory::Monster),
+        !within_spawn_distance(SPAWN_MAX_PLAYER_DIST_SQ + 1.0, MobCategory::Monster),
         "past 128 blocks"
     );
-    // The band is three-dimensional: a player 140 blocks above the surface still anchors
-    // chunks, but nothing near the ground may spawn for them.
-    assert!(!can_spawn_at_distance(
-        140.0 * 140.0,
-        MobCategory::Monster
-    ));
-    assert!(!can_spawn_at_distance(f64::NAN, MobCategory::Monster));
-    assert!(!can_spawn_at_distance(f64::INFINITY, MobCategory::Monster));
+    // The position gate carries no upper bound: the type gate is what removes a
+    // player 140 blocks above the surface, and it still anchors chunks.
+    assert!(is_right_distance_to_player(140.0 * 140.0));
+    assert!(!within_spawn_distance(140.0 * 140.0, MobCategory::Monster));
+    assert!(!is_right_distance_to_player(f64::NAN));
+    assert!(!within_spawn_distance(f64::INFINITY, MobCategory::Monster));
 
     let player = |dim: DimId, spectator: bool, pos: (f64, f64, f64)| {
         let (client, peer) = client_pair();

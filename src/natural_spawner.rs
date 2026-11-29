@@ -244,13 +244,11 @@ impl NaturalSpawnState {
         self.record(category, pos, cost, players);
     }
 
-    pub(crate) fn can_spawn(
-        &self,
-        category: MobCategory,
-        pos: NaturalSpawnPos,
-        cost: Option<MobSpawnCost>,
-        players: &[u64],
-    ) -> bool {
+    /// `NaturalSpawner$SpawnState.canSpawnForCategory`: the category cap and the
+    /// local per-player cap, read once per (chunk, category) by `spawnForChunk`
+    /// before `spawnCategoryForChunk`. A pack the gate admits may fill past the
+    /// cap, because `spawnCategoryForPosition` never re-reads the counters.
+    pub(crate) fn can_spawn_for_category(&self, category: MobCategory, players: &[u64]) -> bool {
         can_spawn_for_category(
             category,
             self.counts[category.index()],
@@ -259,7 +257,16 @@ impl NaturalSpawnState {
             .local_caps
             .as_ref()
             .is_none_or(|cap| cap.can_spawn(category, players))
-            && cost.is_none_or(|cost| self.potential.can_spawn(pos, cost))
+    }
+
+    /// `NaturalSpawner$SpawnState.canSpawn`: the biome spawn-cost potential is
+    /// the only gate the per-attempt predicate applies.
+    pub(crate) fn can_spawn_for_type(
+        &self,
+        pos: NaturalSpawnPos,
+        cost: Option<MobSpawnCost>,
+    ) -> bool {
+        cost.is_none_or(|cost| self.potential.can_spawn(pos, cost))
     }
 
     pub(crate) fn record_success(
@@ -293,11 +300,18 @@ impl NaturalSpawnState {
     }
 }
 
-/// Vanilla's isRightDistanceToPlayerAndSpawnPoint excludes exactly 24 blocks.
-pub(crate) fn can_spawn_at_distance(dist_sq: f64, category: MobCategory) -> bool {
-    dist_sq.is_finite()
-        && dist_sq > SPAWN_MIN_PLAYER_DIST_SQ
-        && dist_sq <= category.despawn_distance() * category.despawn_distance()
+/// `NaturalSpawner.isRightDistanceToPlayerAndSpawnPoint` enforces only the
+/// 24-block exclusion: the nearest non-spectator player must be strictly
+/// farther than `24 * 24`. There is no upper bound at this stage.
+pub(crate) fn is_right_distance_to_player(dist_sq: f64) -> bool {
+    dist_sq.is_finite() && dist_sq > SPAWN_MIN_PLAYER_DIST_SQ
+}
+
+/// `NaturalSpawner.isValidSpawnPostitionForType` is the upper bound: a type
+/// that may not spawn far from a player is rejected past its category's
+/// `getDespawnDistance()` — 128 for every category except `WaterAmbient`, 64.
+pub(crate) fn within_spawn_distance(dist_sq: f64, category: MobCategory) -> bool {
+    dist_sq.is_finite() && dist_sq <= category.despawn_distance() * category.despawn_distance()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -392,6 +406,26 @@ impl SpawnPlacementType {
             Self::NoRestrictions => true,
         }
     }
+}
+
+/// `BlockBehaviour.Properties`' default `isValidSpawn` predicate — the support
+/// test `SpawnPlacementTypes.ON_GROUND.isSpawnPositionOk` runs on the cell
+/// below the candidate: a full sturdy top face and `getLightEmission() < 14`
+/// (`dtb$d.a(dtc,dcc,jd,bsx)`: `dtc.d(.., Direction.UP)` && `dtc.h() < 14`).
+/// A glowing floor (glowstone, sea lantern, a lit campfire) therefore supports
+/// no spawn even though its face is sturdy.
+///
+/// Blocks that override the predicate are not modelled: barrier, glass,
+/// trapdoor, scaffold, frosted ice and copper grate reject every spawn, while
+/// soul sand, mud, leaves, magma block and carved pumpkin accept one on a
+/// non-sturdy face. Those are per-block content facts, so they belong in an
+/// extracted artifact rather than a hand-written list here.
+///
+/// [`OverworldSpawnQueries::is_valid_spawn`] is the same predicate on the rules
+/// path and carries the two overrides the registry knows today; both must move
+/// to the artifact together.
+fn default_is_valid_spawn(face_sturdy_up: bool, light_emission: u8) -> bool {
+    face_sturdy_up && light_emission < 14
 }
 
 /// Dimension-sampled spawn-light threshold and separate skylight/blocklight.
@@ -861,10 +895,14 @@ struct SpawnPack {
 }
 
 impl SpawnPack {
+    /// `Mth.floor(random.nextFloat() * 4.0F)`: the attempt bound starts at
+    /// 0..=3 attempts and `spawnCategoryForPosition` replaces it with the
+    /// selected spawner's pack size, so the first roll alone decides whether a
+    /// group walks at all.
     fn new(origin: NaturalSpawnPos, roll: f32) -> Self {
         Self {
             pos: origin,
-            attempts: (roll * 4.0).ceil() as i32,
+            attempts: (roll * 4.0) as i32,
             tried: 0,
         }
     }
@@ -905,8 +943,12 @@ fn natural_spawn_placement_allows(
             && !reg.in_tag(state, "minecraft:prevent_mob_spawning_inside")
     };
     let NaturalSpawnPos { x, y, z } = pos;
+    let support = block_at_dim(dim, x, y - 1, z);
     let site = SpawnPlacementContext {
-        ground_supports_spawn: reg.side_solid(block_at_dim(dim, x, y - 1, z), 1),
+        ground_supports_spawn: default_is_valid_spawn(
+            reg.side_solid(support, 1),
+            reg.luminance_of(support),
+        ),
         clear_here: clear(block_at_dim(dim, x, y, z)),
         clear_above: clear(block_at_dim(dim, x, y + 1, z)),
         water_here: reg.fluid_name(block_at_dim(dim, x, y, z)) == "minecraft:water",
@@ -1573,7 +1615,7 @@ fn spawn_nightly_hostile_scratch(tick: u64, dim: DimId, scratch: &mut SpawnTickS
                     .fold(f64::INFINITY, f64::min);
                 if nearest_squared <= SPAWN_MIN_PLAYER_DIST_SQ
                     || spawn_point_sq(x, y, z) < SPAWN_MIN_PLAYER_DIST_SQ
-                    || !can_spawn_at_distance(nearest_squared, MobCategory::Monster)
+                    || !within_spawn_distance(nearest_squared, MobCategory::Monster)
                 {
                     continue;
                 }
@@ -1778,14 +1820,13 @@ pub(crate) fn spawn_natural_category_scratch(
     let rules = RULES.get_or_init(OverworldSpawnRules::vanilla);
     let mut light_cache: HashMap<(i32, i32), GenSources> = HashMap::new();
     let mut spawned_total = 0usize;
-    let category_cap = category.global_cap(spawn_chunks.len() as u32);
     let mut sorted_chunks: Vec<(i32, i32)> = spawn_chunks.iter().copied().collect();
     sorted_chunks.sort_unstable();
     for &(cx, cz) in &sorted_chunks {
-        // Once the category census reaches its chunk-scaled cap no later
-        // chunk can pass `SpawnState.canSpawn` either.
-        if caps.count(category) >= category_cap {
-            break;
+        // `spawnForChunk` reads the caps once per (chunk, category); a pack the
+        // gate admits then fills past the cap inside this chunk.
+        if !caps.can_spawn_for_category(category, nearby_players(&chunk_players, (cx, cz))) {
+            continue;
         }
         // `getRandomPosWithin`: one origin per chunk; `spawnCategoryForChunk`
         // skips the whole call when the roll lands on the world bottom.
@@ -1823,9 +1864,8 @@ pub(crate) fn spawn_natural_category_scratch(
                         (px - x).powi(2) + (py - y).powi(2) + (pz - z).powi(2)
                     })
                     .fold(f64::INFINITY, f64::min);
-                if nearest_squared <= SPAWN_MIN_PLAYER_DIST_SQ
+                if !is_right_distance_to_player(nearest_squared)
                     || spawn_point_sq(x, y, z) < SPAWN_MIN_PLAYER_DIST_SQ
-                    || !can_spawn_at_distance(nearest_squared, category)
                 {
                     continue;
                 }
@@ -1866,7 +1906,7 @@ pub(crate) fn spawn_natural_category_scratch(
                 // `SpawnState.canSpawn(EntityType, ...)` caps the entity's own
                 // registry category, not the table it was rolled from.
                 let cap_category = live_mob_category(spec.id).unwrap_or(category);
-                if !can_spawn_at_distance(nearest_squared, cap_category) {
+                if !within_spawn_distance(nearest_squared, cap_category) {
                     continue;
                 }
                 let Some(mob_kind) = OverworldSpawnMob::from_id(&entry.kind) else {
@@ -1887,9 +1927,7 @@ pub(crate) fn spawn_natural_category_scratch(
                     continue;
                 };
                 let nearby: &[u64] = chunk_players.get(&chunk).map_or(&[], Vec::as_slice);
-                if !caps.can_spawn(cap_category, pos, None, nearby)
-                    || !costs.can_spawn(&entry.kind, pos, chunk)
-                {
+                if !costs.can_spawn(&entry.kind, pos, chunk) {
                     continue;
                 }
                 let sources = light_cache
@@ -1964,8 +2002,12 @@ where
             && !reg.in_tag(state, "minecraft:prevent_mob_spawning_inside")
     };
     let NaturalSpawnPos { x, y, z } = pos;
+    let support = block_at_dim(dim, x, y - 1, z);
     let site = SpawnPlacementContext {
-        ground_supports_spawn: reg.side_solid(block_at_dim(dim, x, y - 1, z), 1),
+        ground_supports_spawn: default_is_valid_spawn(
+            reg.side_solid(support, 1),
+            reg.luminance_of(support),
+        ),
         clear_here: clear(block_at_dim(dim, x, y, z)),
         clear_above: clear(block_at_dim(dim, x, y + 1, z)),
         water_here: reg.fluid_name(block_at_dim(dim, x, y, z)) == "minecraft:water",
@@ -1983,9 +2025,7 @@ where
     if !placement.allows(site) {
         return false;
     }
-    if !caps.can_spawn(cap_category, pos, None, nearby)
-        || !costs.can_spawn(kind, pos, chunk)
-    {
+    if !caps.can_spawn_for_type(pos, None) || !costs.can_spawn(kind, pos, chunk) {
         return false;
     }
     let sources = light_cache
@@ -2409,9 +2449,11 @@ pub(crate) fn live_all_mob_despawn_tick() {
 mod natural_spawner_tests {
     use super::*;
 
-/// Up to three groups, with biome-selected attempt counts, jittered on the same Y slice
-/// by nextInt(6)-nextInt(6).
-/// Rechecks the global cap for each insertion so a pack cannot overshoot it.
+/// `spawnCategoryForChunk` for one chunk: the category gate is read once, then up to
+/// three groups walk their `nextInt(6)-nextInt(6)` jitter on the same Y slice, each
+/// rolling its own `Mth.floor(nextFloat() * 4)` attempt bound and replacing it with the
+/// chosen spawner's pack size. `spawnCategoryForPosition` never re-reads the counters, so
+/// an admitted pack carries the category count past the cap.
 fn try_spawn_mob_group(
     world: &mut impl SpawnWorld,
     state: &mut NaturalSpawnState,
@@ -2419,9 +2461,9 @@ fn try_spawn_mob_group(
     origin: NaturalSpawnPos,
     rng: &mut Lcg,
 ) -> u32 {
-    if !can_spawn_for_category(category, state.count(category), state.spawnable_chunk_count)
-        || !world.can_start_group(origin)
-    {
+    // `spawnForChunk` reads the caps once, for the chunk's own category slot.
+    let players = world.players_close_to_chunk((origin.x >> 4, origin.z >> 4));
+    if !state.can_spawn_for_category(category, &players) || !world.can_start_group(origin) {
         return 0;
     }
 
@@ -2433,7 +2475,7 @@ fn try_spawn_mob_group(
             let Some(dist_sq) = world.nearest_non_spectator_dist_sq(pos) else {
                 continue;
             };
-            if !can_spawn_at_distance(dist_sq, category)
+            if !is_right_distance_to_player(dist_sq)
                 || world.within_world_spawn_exclusion(pos)
                 || !world.spawnable_chunk_at(pos)
             {
@@ -2454,11 +2496,8 @@ fn try_spawn_mob_group(
                 selected = Some(candidate);
             }
             let candidate = selected.as_ref().expect("candidate selected above");
-            if !can_spawn_for_category(category, state.count(category), state.spawnable_chunk_count)
-            {
-                return spawned;
-            }
-            if !candidate.placement.allows(world.placement_context(pos))
+            if !within_spawn_distance(dist_sq, category)
+                || !candidate.placement.allows(world.placement_context(pos))
                 || !world.spawn_rules_allow(candidate, pos)
             {
                 continue;
@@ -2474,12 +2513,14 @@ fn try_spawn_mob_group(
             if !world.no_collision(candidate, pos) {
                 continue;
             }
-            let players = world.players_close_to_chunk((pos.x >> 4, pos.z >> 4));
-            if !state.can_spawn(category, pos, candidate.cost, &players) {
+            if !state.can_spawn_for_type(pos, candidate.cost) {
                 continue;
             }
             if world.spawn(candidate, pos, rng) {
-                state.record_success(category, pos, candidate.cost, &players);
+                // `afterSpawn` files the local-cap count under the spawned
+                // entity's own chunk, not the chunk whose gate admitted it.
+                let spawn_players = world.players_close_to_chunk((pos.x >> 4, pos.z >> 4));
+                state.record_success(category, pos, candidate.cost, &spawn_players);
                 spawned += 1;
                 if spawned >= candidate.max_cluster_size {
                     return spawned;
@@ -2719,10 +2760,10 @@ fn try_spawn_mob_group(
             energy_budget: 0.15,
             charge: 0.7,
         };
-        assert!(state.can_spawn(MobCategory::Monster, pos(0, 64, 0), Some(cost), &[3]));
+        assert!(state.can_spawn_for_type(pos(0, 64, 0), Some(cost)));
         state.count_existing(MobCategory::Monster, pos(0, 64, 0), Some(cost), &[3]);
-        assert!(!state.can_spawn(MobCategory::Monster, pos(0, 64, 0), Some(cost), &[3]));
-        assert!(state.can_spawn(MobCategory::Monster, pos(8, 64, 0), Some(cost), &[3]));
+        assert!(!state.can_spawn_for_type(pos(0, 64, 0), Some(cost)));
+        assert!(state.can_spawn_for_type(pos(8, 64, 0), Some(cost)));
         state.record_success(MobCategory::Monster, pos(8, 64, 0), None, &[3]);
         assert_eq!(state.count(MobCategory::Monster), 2);
         assert_eq!(
@@ -2734,32 +2775,31 @@ fn try_spawn_mob_group(
             2
         );
         assert_eq!(state.potential.charges.len(), 1);
-        assert!(NaturalSpawnState::new(289, false).can_spawn(
-            MobCategory::Monster,
-            pos(0, 64, 0),
-            None,
-            &[]
-        ));
+        assert!(NaturalSpawnState::new(289, false).can_spawn_for_category(MobCategory::Monster, &[]));
     }
 
     #[test]
     fn spawn_and_despawn_player_distance_contract() {
-        assert!(!can_spawn_at_distance(23.0 * 23.0, MobCategory::Monster));
+        assert!(!is_right_distance_to_player(23.0 * 23.0));
         // Vanilla's 24-block exclusion uses <= 576.
-        assert!(!can_spawn_at_distance(576.0, MobCategory::Monster));
-        assert!(can_spawn_at_distance(25.0 * 25.0, MobCategory::Monster));
-        assert!(can_spawn_at_distance(128.0 * 128.0, MobCategory::Monster));
-        assert!(!can_spawn_at_distance(129.0 * 129.0, MobCategory::Monster));
+        assert!(!is_right_distance_to_player(576.0));
+        assert!(is_right_distance_to_player(25.0 * 25.0));
+        // The 128-block upper bound is the type gate, not the position gate.
+        assert!(is_right_distance_to_player(128.0 * 128.0));
+        assert!(is_right_distance_to_player(129.0 * 129.0));
+        assert!(within_spawn_distance(128.0 * 128.0, MobCategory::Monster));
+        assert!(!within_spawn_distance(129.0 * 129.0, MobCategory::Monster));
         assert_eq!(MobCategory::WaterAmbient.despawn_distance(), 64.0);
-        assert!(can_spawn_at_distance(
+        assert!(within_spawn_distance(
             64.0 * 64.0,
             MobCategory::WaterAmbient
         ));
-        assert!(!can_spawn_at_distance(
+        assert!(!within_spawn_distance(
             65.0 * 65.0,
             MobCategory::WaterAmbient
         ));
-        assert!(!can_spawn_at_distance(f64::NAN, MobCategory::Monster));
+        assert!(!is_right_distance_to_player(f64::NAN));
+        assert!(!within_spawn_distance(f64::NAN, MobCategory::Monster));
 
         let check = |distance, idle, persistent, remove, roll| {
             evaluate_despawn(distance, idle, persistent, remove, 128.0, 32.0, roll)
@@ -3247,6 +3287,141 @@ fn try_spawn_mob_group(
         );
     }
 
+    /// The group's own roll is `Mth.floor(random.nextFloat() * 4.0F)`, so a
+    /// roll below 0.25 walks no positions at all and the top bucket is 3.
+    #[test]
+    fn pack_attempt_bound_is_the_floor_of_the_group_roll() {
+        for (roll, attempts) in [
+            (0.0f32, 0),
+            (0.2499, 0),
+            (0.25, 1),
+            (0.4999, 1),
+            (0.5, 2),
+            (0.7499, 2),
+            (0.75, 3),
+            (0.9999, 3),
+        ] {
+            assert_eq!(
+                SpawnPack::new(pos(0, 64, 0), roll).attempts,
+                attempts,
+                "roll {roll}"
+            );
+        }
+
+        // A group admitted below a quarter consumes no jitter draws and yields
+        // no position, which is what stops a `ceil` bound from adding a pack.
+        let mut pack = SpawnPack::new(pos(0, 64, 0), 0.2499);
+        let mut draws = 0;
+        while pack
+            .next_pos(|_| {
+                draws += 1;
+                7
+            })
+            .is_some()
+        {}
+        assert_eq!(draws, 0);
+        assert_eq!(pack.pos, pos(0, 64, 0));
+    }
+
+    /// `spawnForChunk` reads `SpawnState.canSpawnForCategory` once per
+    /// (chunk, category); `spawnCategoryForPosition` only re-reads the spawn
+    /// cost, so a pack the gate admits fills past the cap inside that chunk.
+    #[test]
+    fn a_pack_the_chunk_gate_admits_fills_past_the_category_cap() {
+        let mut world = MockWorld::new();
+        world.candidate.min_group_size = 4;
+        world.candidate.max_group_size = 4;
+        world.candidate.max_cluster_size = 4;
+
+        // 289 spawnable chunks put the monster cap at `70 * 289 / 289` = 70 and
+        // leave room for one more group at 68.
+        let mut state = NaturalSpawnState::new(289, false);
+        for _ in 0..68 {
+            state.count_existing(MobCategory::Monster, pos(300, 65, 300), None, &[]);
+        }
+        assert!(state.can_spawn_for_category(MobCategory::Monster, &[]));
+        assert_eq!(
+            try_spawn_mob_group(
+                &mut world,
+                &mut state,
+                MobCategory::Monster,
+                pos(0, 65, 0),
+                &mut Lcg::new(17),
+            ),
+            4
+        );
+        assert_eq!(state.count(MobCategory::Monster), 72);
+        assert_eq!(world.inserted.len(), 4);
+
+        // The next chunk's gate sees the overflow and admits nothing.
+        assert!(!state.can_spawn_for_category(MobCategory::Monster, &[]));
+        assert_eq!(
+            try_spawn_mob_group(
+                &mut world,
+                &mut state,
+                MobCategory::Monster,
+                pos(16, 65, 0),
+                &mut Lcg::new(17),
+            ),
+            0
+        );
+    }
+
+    /// `SpawnPlacementTypes`: `IN_WATER` reads the fluid at the candidate cell
+    /// and the roof above it, `ON_GROUND` reads the support below plus the two
+    /// empty cells, so neither accepts the other's site.
+    #[test]
+    fn water_and_land_placements_read_different_cells() {
+        let water = SpawnPlacementContext {
+            water_here: true,
+            clear_here: true,
+            clear_above: true,
+            ..SpawnPlacementContext::default()
+        };
+        assert!(SpawnPlacementType::InWater.allows(water));
+        assert!(!SpawnPlacementType::OnGround.allows(water));
+
+        let land = SpawnPlacementContext {
+            ground_supports_spawn: true,
+            clear_here: true,
+            clear_above: true,
+            ..SpawnPlacementContext::default()
+        };
+        assert!(SpawnPlacementType::OnGround.allows(land));
+        assert!(!SpawnPlacementType::InWater.allows(land));
+
+        assert!(!SpawnPlacementType::InWater.allows(SpawnPlacementContext {
+            above_redstone_conductor: true,
+            ..water
+        }));
+        assert!(!SpawnPlacementType::OnGround.allows(SpawnPlacementContext {
+            clear_here: false,
+            ..land
+        }));
+        assert!(!SpawnPlacementType::OnGround.allows(SpawnPlacementContext {
+            clear_above: false,
+            ..land
+        }));
+        assert!(SpawnPlacementType::InLava.allows(SpawnPlacementContext {
+            lava_here: true,
+            ..SpawnPlacementContext::default()
+        }));
+        assert!(SpawnPlacementType::NoRestrictions.allows(SpawnPlacementContext::default()));
+    }
+
+    /// `BlockBehaviour.Properties`' default `isValidSpawn` is the support test
+    /// `ON_GROUND` runs on the cell below: a full sturdy face and
+    /// `getLightEmission() < 14`.
+    #[test]
+    fn on_ground_support_needs_a_sturdy_unlit_face() {
+        assert!(default_is_valid_spawn(true, 0));
+        assert!(default_is_valid_spawn(true, 13));
+        assert!(!default_is_valid_spawn(true, 14));
+        assert!(!default_is_valid_spawn(true, 15));
+        assert!(!default_is_valid_spawn(false, 0));
+        assert!(!default_is_valid_spawn(false, 15));
+    }
+
     fn spawn_scratch_capacities() -> [usize; 8] {
         SPAWN_TICK_SCRATCH.with(|cell| {
             let s = cell.borrow();
@@ -3297,11 +3472,16 @@ fn try_spawn_mob_group(
             assert_eq!(fresh.count(cat), pooled.count(cat), "count({cat:?})");
             for far in [pos(0, 64, 0), pos(1024, 70, -512)] {
                 assert_eq!(
-                    fresh.can_spawn(cat, far, Some(cost), &players),
-                    pooled.can_spawn(cat, far, Some(cost), &players),
-                    "can_spawn({cat:?}, {far:?})"
+                    fresh.can_spawn_for_type(far, Some(cost)),
+                    pooled.can_spawn_for_type(far, Some(cost)),
+                    "can_spawn_for_type({cat:?}, {far:?})"
                 );
             }
+            assert_eq!(
+                fresh.can_spawn_for_category(cat, &players),
+                pooled.can_spawn_for_category(cat, &players),
+                "can_spawn_for_category({cat:?})"
+            );
         }
         let fresh_caps = fresh.local_caps.as_ref().unwrap();
         let pooled_caps = pooled.local_caps.as_ref().unwrap();
@@ -4456,8 +4636,9 @@ fn spawn_nether_natural_dim_scratch(tick: u64, dim: DimId, scratch: &mut SpawnTi
                     + (sy.floor() + 0.5 - y).powi(2)
                     + (sz.floor() + 0.5 - z).powi(2);
                 if spawn_dist < SPAWN_MIN_PLAYER_DIST_SQ
-                    || !can_spawn_at_distance(dist, category)
-                    || !caps.can_spawn(category, pos, None, nearby)
+                    || !is_right_distance_to_player(dist)
+                    || !within_spawn_distance(dist, category)
+                    || !caps.can_spawn_for_category(category, nearby)
                 {
                     continue;
                 }
@@ -4628,24 +4809,27 @@ mod natural_spawner_alpha5_tests {
                 &[1],
             );
         }
-        assert!(!state.can_spawn(MobCategory::Monster, pos(0, 64, 0), None, &[1]));
-        assert!(state.can_spawn(MobCategory::Monster, pos(512, 64, 0), None, &[2]));
+        assert!(!state.can_spawn_for_category(MobCategory::Monster, &[1]));
+        assert!(state.can_spawn_for_category(MobCategory::Monster, &[2]));
 
         // Spawn-potential energy is cumulative: existing charges reduce the
         // remaining budget and `record_success` adds the new charge.
         let cost = MobSpawnCost { energy_budget: 1.0, charge: 0.5 };
         let mut potential_state = NaturalSpawnState::new(289, false);
-        assert!(potential_state.can_spawn(MobCategory::Monster, pos(0, 64, 0), Some(cost), &[]));
+        assert!(potential_state.can_spawn_for_type(pos(0, 64, 0), Some(cost)));
         potential_state.record_success(MobCategory::Monster, pos(0, 64, 0), Some(cost), &[]);
-        assert!(!potential_state.can_spawn(MobCategory::Monster, pos(0, 64, 0), Some(cost), &[]));
+        assert!(!potential_state.can_spawn_for_type(pos(0, 64, 0), Some(cost)));
 
-        // The 24/32/128 distance contract is inclusive at the outer sphere and
-        // exclusive inside the 24-block no-spawn sphere.
-        assert!(!can_spawn_at_distance(24.0 * 24.0, MobCategory::Monster));
-        assert!(can_spawn_at_distance(24.0 * 24.0 + 0.01, MobCategory::Monster));
-        assert!(can_spawn_at_distance(128.0 * 128.0, MobCategory::Monster));
-        assert!(!can_spawn_at_distance(128.0 * 128.0 + 0.01, MobCategory::Monster));
-        assert!(!can_spawn_at_distance(f64::NAN, MobCategory::Monster));
+        // The position gate excludes the 24-block sphere and nothing else; the
+        // 128-block bound belongs to the type gate and is inclusive.
+        assert!(!is_right_distance_to_player(24.0 * 24.0));
+        assert!(is_right_distance_to_player(24.0 * 24.0 + 0.01));
+        assert!(is_right_distance_to_player(128.0 * 128.0));
+        assert!(is_right_distance_to_player(128.0 * 128.0 + 0.01));
+        assert!(within_spawn_distance(128.0 * 128.0, MobCategory::Monster));
+        assert!(!within_spawn_distance(128.0 * 128.0 + 0.01, MobCategory::Monster));
+        assert!(!is_right_distance_to_player(f64::NAN));
+        assert!(!within_spawn_distance(f64::NAN, MobCategory::Monster));
 
         // Pin the dimension-sampled 1.21.1 monster light semantics: the
         // Overworld's zero sampled threshold requires no block light, while a
@@ -4685,7 +4869,7 @@ mod natural_spawner_alpha5_tests {
         let slime_pos = pos(0, 40, 0);
         assert_eq!(slime_pos.x >> 4, 0);
         assert_eq!(slime_pos.z >> 4, 0);
-        assert!(can_spawn_at_distance(25.0 * 25.0, MobCategory::Creature));
+        assert!(is_right_distance_to_player(25.0 * 25.0));
         assert_eq!(MobCategory::WaterAmbient.despawn_distance(), 64.0);
         assert_eq!(MobCategory::Monster.despawn_distance(), 128.0);
         assert_eq!(MobCategory::Creature.despawn_distance(), 128.0);
@@ -4732,5 +4916,40 @@ mod natural_spawner_sky_surface_tests {
         let top = (world_surface_dim(DimId::Overworld, 40, 40) + 1)
             .min(DimId::Overworld.min_y() + DimId::Overworld.height() - 1);
         assert_eq!(top, 196);
+    }
+
+    /// `SpawnPlacementTypes.ON_GROUND` reads `isValidSpawn` on the cell below
+    /// the candidate, and its default predicate is a sturdy up face *and*
+    /// `getLightEmission() < 14`. A glowstone floor is therefore not a spawn
+    /// support even though every other face test passes, while stone is.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn glowing_floor_is_not_a_ground_spawn_support() {
+        let _guard = world_guard();
+        let reg = breg().expect("registry");
+        let zombie = OverworldSpawnMob::from_id("minecraft:zombie").expect("zombie");
+        assert_eq!(zombie.placement().0, SpawnPlacementType::OnGround);
+        let (x, y, z) = (-517, 63, 913);
+        let site = NaturalSpawnPos { x, y: y + 1, z };
+        // Own the two candidate cells so the assertion does not depend on
+        // whatever terrain another test left at this coordinate.
+        set_block(x, y + 1, z, 0);
+        set_block(x, y + 2, z, 0);
+        let stone = reg.state_of("minecraft:stone", None);
+        let glowstone = reg.state_of("minecraft:glowstone", None);
+        assert_eq!(reg.luminance_of(glowstone), 15);
+        set_block(x, y, z, stone);
+        assert!(natural_spawn_placement_allows(
+            reg,
+            DimId::Overworld,
+            zombie,
+            site
+        ));
+        set_block(x, y, z, glowstone);
+        assert!(
+            !natural_spawn_placement_allows(reg, DimId::Overworld, zombie, site),
+            "a light-emitting floor must not satisfy isValidSpawn"
+        );
+        set_block(x, y, z, 0);
     }
 }
