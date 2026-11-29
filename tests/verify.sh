@@ -162,6 +162,7 @@ python3 tools/vanilla_parity_audit.py --format text --strict --min-c2s-handled 5
 python3 tests/modloader_parity_audit_test.py
 python3 tools/modloader_parity_audit.py --format text --strict --min-overall-pct 100
 python3 tests/vanilla_live_diff_test.py
+python3 tests/live_vanilla_diff_test.py
 python3 tests/wiring_audit_test.py
 # The module-wiring audit is a real gate, not a report: strict fails on any
 # unwired module outside the documented tolerated list (and on a tolerated
