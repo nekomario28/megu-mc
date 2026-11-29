@@ -2314,9 +2314,9 @@ pub fn analyze_sprite_silhouette(rgba: &[u8]) -> Option<SpriteSilhouette> {
     let opaque = |x: usize, y: usize| rgba[at(x, y) + 3] >= ALPHA_CUTOFF;
 
     // Per-row opaque run extents.
-    let mut row_min = [dim; dim];
-    let mut row_max = [0usize; dim];
-    let mut row_count = [0usize; dim];
+    let mut row_min = [BOTANICAL_SPRITE_DIM; BOTANICAL_SPRITE_DIM];
+    let mut row_max = [0usize; BOTANICAL_SPRITE_DIM];
+    let mut row_count = [0usize; BOTANICAL_SPRITE_DIM];
     for y in 0..dim {
         for x in 0..dim {
             if opaque(x, y) {
@@ -3108,10 +3108,11 @@ fn build_rosette_flower(
     // Rosette fan: six low leaves radiating from the base, tips just above
     // the soil — the ground-hugging foliage signature.
     for i in 0..6u32 {
-        let a = (i as f32 + spec_jitter(spec.seed, spec.block_pos, 0x960) * 0.5) * (PI / 3.0);
+        let a = (i as f32 + pose_jitter(spec.seed, spec.block_pos, 0x960) * 0.5) * (PI / 3.0);
         let (ca, sa) = (a.cos(), a.sin());
         let reach = (0.26 + 0.10 * t) * spread;
-        let tip_y = 0.10 + 0.10 * t + spec_jitter(spec.seed, spec.block_pos, 0x961 + i as u64) * 0.05;
+        let tip_y =
+            0.10 + 0.10 * t + pose_jitter(spec.seed, spec.block_pos, 0x961 + i as u64) * 0.05;
         emit_beam(
             &mut mesh,
             [0.5, 0.03, 0.5],
@@ -3205,7 +3206,7 @@ fn build_cluster_blossom(
         let ring_r = (0.09 + 0.05 * bloom_t) * spread;
         let bx = (0.5 + ca * ring_r).clamp(0.08, 0.92);
         let bz = (0.5 + sa * ring_r).clamp(0.08, 0.92);
-        let by = stem_h * (0.82 + 0.10 * spec_jitter(spec.seed, spec.block_pos, 0x9c0 + i as u64));
+        let by = stem_h * (0.82 + 0.10 * pose_jitter(spec.seed, spec.block_pos, 0x9c0 + i as u64));
         // Thin branch from the stem to the satellite.
         emit_beam(
             &mut mesh,

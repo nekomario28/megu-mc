@@ -468,7 +468,7 @@ fn host_release_target_for(
         ("linux", "aarch64", "musl") => Some(("linux-arm64-musl", ".tar.gz")),
         ("linux", "x86_64", _) => Some(("linux-x64", ".tar.gz")),
         ("linux", "aarch64", _) => Some(("linux-arm64", ".tar.gz")),
-        ("linux", "riscv64", _) => Some(("linux-riscv64", ".tar.gz")),
+        ("linux", "riscv64", "gnu") => Some(("linux-riscv64", ".tar.gz")),
         ("macos", _, _) => Some(("macos-universal", ".tar.gz")),
         ("freebsd", "x86_64", _) => Some(("freebsd-x86_64", ".tar.gz")),
         _ => None,

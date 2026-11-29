@@ -6778,7 +6778,8 @@ impl GpuApp {
             // pair: `World Effects` is the master switch, `Night Sky`
             // the sub-toggle — both must be on for stars to draw.
             active.renderer.set_night_sky(
-                settings.visual.world_effects && settings.visual.world_effects_detail.night_sky,
+                (settings.visual.world_effects && settings.visual.world_effects_detail.night_sky)
+                    || settings.visual.stellar_night_sky,
             );
             // W9 live style/menu bridges: the visual preset owns the HDR/
             // volumetric stages (`Vanilla` clears both), and the menu blur
@@ -6818,8 +6819,11 @@ impl GpuApp {
                 );
             }
             live.set_chat_history_limit(settings.qol.chat_history_lines);
-            live.vanilla_plus_cfg.three_d.enabled = settings.visual.blocks_and_skins_3d;
-            live.vanilla_plus_cfg.nature.enabled = settings.visual.world_effects;
+            live.vanilla_plus_cfg.three_d.enabled = settings.visual.blocks_and_skins_3d
+                || settings.visual.cubic_3d_flora
+                || settings.visual.cubic_3d_blocks;
+            live.vanilla_plus_cfg.nature.enabled =
+                settings.visual.world_effects || settings.visual.hybrid_cubic_clouds;
             live.vanilla_plus_cfg.nature.cloud_layers = cloud_layers_for_settings(settings);
             let detail = &settings.visual.world_effects_detail;
             let tactile = live.tactile_config().clone();

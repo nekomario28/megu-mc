@@ -341,24 +341,24 @@ class MockProtocolServer:
     def _command(self, link, text):
         spec = self.spec
         mute = spec.get("mute") or ()
-        if "seed" in mute and text == "/seed":
+        if "seed" in mute and text == "seed":
             return
-        if "scoreboard" in mute and text.startswith("/scoreboard"):
+        if "scoreboard" in mute and text.startswith("scoreboard"):
             return
-        if text == "/seed":
+        if text == "seed":
             link.send(lvd.PLAY_S2C_SYSTEM_CHAT,
                       system_chat_body(spec["seed_feedback"]))
-        elif text.startswith("/gamerule doDaylightCycle false"):
+        elif text.startswith("gamerule doDaylightCycle false"):
             link.send(lvd.PLAY_S2C_SYSTEM_CHAT,
                       system_chat_body(spec["gamerule_set"]))
-        elif text.startswith("/gamerule doDaylightCycle"):
+        elif text.startswith("gamerule doDaylightCycle"):
             link.send(lvd.PLAY_S2C_SYSTEM_CHAT,
                       system_chat_body(spec["gamerule_query"]))
-        elif text.startswith("/scoreboard objectives add "):
-            objective = text.split()[-2]  # `/scoreboard objectives add <name> <type>`
+        elif text.startswith("scoreboard objectives add "):
+            objective = text.split()[-2]  # `scoreboard objectives add <name> <type>`
             link.send(lvd.PLAY_S2C_SET_OBJECTIVE,
                       lvd.mc_string(objective) + b"\x00")
-        elif text.startswith("/scoreboard players set "):
+        elif text.startswith("scoreboard players set "):
             objective = text.split()[-2]
             link.send(lvd.PLAY_S2C_SET_SCORE,
                       lvd.mc_string(spec["scoreboard"]["owner"])

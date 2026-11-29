@@ -869,7 +869,8 @@ class ProbeClient:
                        "score_packet": None}
 
         def run(text):
-            self.send(PLAY_C2S_CHAT_COMMAND, mc_string(text))
+            # Protocol 767 ServerboundChatCommandPacket (0x04) omits the leading '/'.
+            self.send(PLAY_C2S_CHAT_COMMAND, mc_string(text.lstrip("/")))
 
         def collect(needle, timeout):
             """Read until a packet matching `needle` (or a scoreboard one) arrives."""
