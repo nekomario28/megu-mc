@@ -87,6 +87,17 @@
 //!   one level of `META-INF/jarjar`/`META-INF/jars` Jar-in-Jar in place, and
 //!   inflates with the pure-`std` [`zip_archive::inflate_raw_rfc1951`]
 //!   RFC 1951 decompressor under strict fail-closed caps.
+//! * [`resource_source`] — the unified lazy [`resource_source::ResourceSource`]
+//!   trait shared by resource packs, official JARs, server datapacks and
+//!   passive mod JARs: [`resource_source::DirResourceSource`] and
+//!   [`resource_source::ZipResourceSource`] serve single-handle lazy reads
+//!   under path-traversal/symlink-escape rejection,
+//!   [`resource_source::ResourceFingerprint`] metadata fingerprints for
+//!   deterministic cache invalidation, an atomic
+//!   [`resource_source::ResourceReadBudget`] bounding total extracted
+//!   bytes across the whole stack, and
+//!   [`resource_source::LayeredResourceStack`] for vanilla-style
+//!   highest-priority-first shadowing with per-layer hide filters.
 //! * [`nbt_wire`] — the canonical, zero-allocation NBT wire skipper shared by
 //!   every NBT reader in the tree: [`nbt_wire::skip_network_nbt`] for the
 //!   anonymous MC 1.20.2+ network shape (no root name),
@@ -508,6 +519,7 @@ pub mod quiescent;
 pub mod random;
 pub mod render_cs;
 pub mod registry;
+pub mod resource_source;
 pub mod rev;
 pub mod ring_spsc;
 pub mod redstone_eda;
