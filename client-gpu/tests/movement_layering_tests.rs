@@ -14,10 +14,22 @@
 //! * client prediction plus partial ticks — the rendered pose must advance
 //!   monotonically and at a uniform per-frame rate inside a physics tick, which
 //!   distinguishes a simulation-tick stall from interpolation/pacing sawtooth.
+//!
+//! The final section generalizes the input-basis layer from four cardinal yaws
+//! to a yaw grid with non-cardinal values, and from one entry point to every
+//! production input→world displacement path. One shipped bug (the ridden mount
+//! re-deriving the rotation with the unflipped strafe) was a *class*: any
+//! consumer that hand-rotates the input can be wrong in a way no single-entry
+//! test sees, so each entry point is driven against the same vanilla basis.
 
 use megu_client_gpu::live_session::{
     LiveSession, PlayerPose, RenderFramePose, SessionStatus, SurvivalMovementInput,
 };
+use megu_client_gpu::{Camera, MoveInput};
+use megu_kernel::player_physics::{
+    step_player_physics, PlayerInputState, PlayerPhysicsState, SurfaceKind,
+};
+use megu_kernel::{Aabb, FluidCell};
 
 const TICK: f32 = 0.05;
 
@@ -254,4 +266,275 @@ fn releasing_the_key_stops_the_prediction_without_a_back_step() {
         "a released key must decay instead of coasting ({} -> {last_step})",
         first_step.unwrap()
     );
+}
+// ---------------------------------------------------------------------------
+// The input-basis class: every production input→world entry point, on a yaw
+// grid, against the vanilla look/right basis.
+// ---------------------------------------------------------------------------
+
+/// Yaws a hand-written rotation gets wrong in a way a four-cardinal test cannot
+/// see: the eight 45° steps, then values where `sin`/`cos` are both nonzero and
+/// unequal, a negative yaw, and a yaw just under a wrap.
+fn yaw_grid() -> Vec<f32> {
+    let mut grid: Vec<f32> = (0..8).map(|step| step as f32 * 45.0).collect();
+    grid.extend([33.7, 78.9, 123.4, 168.75, 216.3, 271.6, 301.25, 359.9, -22.5]);
+    grid
+}
+
+/// `(forward, window right-positive strafe)` — the key set the window feeds
+/// every consumer: each key held alone and each diagonal.
+const KEY_COMBOS: [(f32, f32); 8] = [
+    (1.0, 0.0),
+    (-1.0, 0.0),
+    (0.0, 1.0),
+    (0.0, -1.0),
+    (1.0, 1.0),
+    (1.0, -1.0),
+    (-1.0, 1.0),
+    (-1.0, -1.0),
+];
+
+/// Vanilla look and right axes on the horizontal plane for a body yaw:
+/// yaw 0 faces `+Z` and its right hand points `-X`, so
+/// `look = (-sin, cos)` and `right = (-cos, -sin)`.
+fn vanilla_basis(yaw: f32) -> ([f64; 2], [f64; 2]) {
+    let look = RenderFramePose::look_vector(yaw, 0.0);
+    let look = [look[0], look[2]];
+    (look, [-look[1], look[0]])
+}
+
+fn unit(horizontal: [f64; 2]) -> [f64; 2] {
+    let length = horizontal[0].hypot(horizontal[1]);
+    assert!(
+        length > 1e-6,
+        "the entry point did not move at all: {horizontal:?}"
+    );
+    [horizontal[0] / length, horizontal[1] / length]
+}
+
+/// The unit direction the vanilla basis predicts for one key combination.
+fn expected_direction(yaw: f32, forward: f32, strafe: f32) -> [f64; 2] {
+    let (look, right) = vanilla_basis(yaw);
+    let expected = [
+        f64::from(forward) * look[0] + f64::from(strafe) * right[0],
+        f64::from(forward) * look[1] + f64::from(strafe) * right[1],
+    ];
+    unit(expected)
+}
+
+/// `LiveSession::step_local_player_physics` — the survival walking entry point,
+/// whose `strafe` argument is the window's right-positive axis.
+fn window_direction(yaw: f32, forward: f32, strafe: f32) -> [f64; 2] {
+    pressed_direction(yaw, forward, strafe)
+}
+
+/// `LiveSession::step_live_survival_movement` — the vanilla-facing entry point,
+/// whose `strafe` is left-positive `xxa`. Both must name the same world side.
+fn survival_direction(yaw: f32, forward: f32, strafe_right: f32) -> [f64; 2] {
+    let mut live = playing_at(yaw);
+    let input = SurvivalMovementInput {
+        forward,
+        strafe: -strafe_right,
+        yaw,
+        ..SurvivalMovementInput::default()
+    };
+    for _ in 0..4 {
+        live.step_live_survival_movement(1.0 / 60.0, input)
+            .expect("survival frame");
+    }
+    let start = live.pose.expect("pose").feet;
+    for _ in 0..20 {
+        live.step_live_survival_movement(1.0 / 60.0, input)
+            .expect("survival frame");
+    }
+    let end = live.pose.expect("pose").feet;
+    unit([end[0] - start[0], end[2] - start[2]])
+}
+
+/// `Camera::apply_move` — the creative-fly / spectator entry point, where the
+/// camera itself is the eye. The window keeps `camera.yaw_deg` at the vanilla
+/// yaw plus 180°, so that basis conversion is part of what this pins.
+fn camera_direction(yaw: f32, forward: f32, strafe: f32) -> [f64; 2] {
+    let mut camera = Camera {
+        position: [8.0, 64.0, 8.0],
+        yaw_deg: (yaw + 180.0).rem_euclid(360.0),
+        pitch_deg: 0.0,
+        ..Camera::default()
+    };
+    let forward_axis = camera.forward_vector();
+    let right_axis = camera.right_vector();
+    let (look, right) = vanilla_basis(yaw);
+    assert!(
+        (f64::from(forward_axis[0]) - look[0]).abs() < 1e-5
+            && (f64::from(forward_axis[2]) - look[1]).abs() < 1e-5,
+        "yaw {yaw}: the camera look axis must be the vanilla look axis, \
+         got {forward_axis:?} for {look:?}"
+    );
+    assert!(
+        (f64::from(right_axis[0]) - right[0]).abs() < 1e-5
+            && (f64::from(right_axis[2]) - right[1]).abs() < 1e-5,
+        "yaw {yaw}: the camera right axis must be the vanilla right axis, \
+         got {right_axis:?} for {right:?}"
+    );
+    let start = camera.position;
+    camera.apply_move(
+        MoveInput {
+            forward,
+            strafe,
+            ..MoveInput::default()
+        },
+        1.0 / 60.0,
+    );
+    unit([
+        f64::from(camera.position[0] - start[0]),
+        f64::from(camera.position[2] - start[2]),
+    ])
+}
+
+/// `megu_kernel::player_physics::step_player_physics` — the tick owner. Its
+/// `strafe` is vanilla `xxa` and its rotation comes from the vanilla sine
+/// table, so this is also where quantization has to stay inside tolerance.
+fn kernel_direction(yaw: f32, forward: f32, strafe_right: f32) -> [f64; 2] {
+    let floor = [Aabb {
+        min: [-100.0, -1.0, -100.0],
+        max: [100.0, 0.0, 100.0],
+    }];
+    let mut state = PlayerPhysicsState {
+        on_ground: true,
+        ..PlayerPhysicsState::default()
+    };
+    let input = PlayerInputState {
+        forward,
+        strafe: -strafe_right,
+        yaw_deg: yaw,
+        ..PlayerInputState::default()
+    };
+    let mut start = [0.0; 3];
+    for tick in 0..12 {
+        if tick == 4 {
+            start = state.pos;
+        }
+        state = step_player_physics(state, input, SurfaceKind::Normal, &floor, |_, _, _| {
+            Ok(FluidCell::default())
+        })
+        .expect("kernel tick")
+        .state;
+    }
+    unit([state.pos[0] - start[0], state.pos[2] - start[2]])
+}
+
+/// `RenderFramePose::look_vector` is the basis every entry point below is
+/// measured against, so its own coordinates are pinned to vanilla here instead
+/// of being trusted: yaw 0 faces `+Z`, 90 faces `-X`, 180 `-Z`, 270 `+X`.
+#[test]
+fn the_vanilla_basis_is_anchored_to_the_documented_world_axes() {
+    for (yaw, look, right) in [
+        (0.0f32, [0.0, 1.0], [-1.0, 0.0]),
+        (90.0, [-1.0, 0.0], [0.0, -1.0]),
+        (180.0, [0.0, -1.0], [1.0, 0.0]),
+        (270.0, [1.0, 0.0], [0.0, 1.0]),
+    ] {
+        let (measured_look, measured_right) = vanilla_basis(yaw);
+        assert!(
+            near(measured_look, look),
+            "yaw {yaw}: vanilla looks {look:?}, look_vector gives {measured_look:?}"
+        );
+        assert!(
+            near(measured_right, right),
+            "yaw {yaw}: vanilla's right hand is {right:?}, derived {measured_right:?}"
+        );
+    }
+}
+
+/// The class guard: every production input→world entry point, every key
+/// combination, every yaw in the grid, all against one vanilla basis. A
+/// consumer that re-derives the rotation — with any sign, axis or normalization
+/// mistake — diverges from the others here even if its own four-yaw test passes.
+#[test]
+fn every_input_world_entry_point_agrees_with_the_vanilla_basis_on_a_yaw_grid() {
+    for yaw in yaw_grid() {
+        for (forward, strafe) in KEY_COMBOS {
+            let expected = expected_direction(yaw, forward, strafe);
+            let measured = [
+                (
+                    "window step_local_player_physics",
+                    window_direction(yaw, forward, strafe),
+                ),
+                (
+                    "survival step_live_survival_movement",
+                    survival_direction(yaw, forward, strafe),
+                ),
+                ("camera apply_move", camera_direction(yaw, forward, strafe)),
+                (
+                    "kernel step_player_physics",
+                    kernel_direction(yaw, forward, strafe),
+                ),
+            ];
+            for (label, direction) in measured {
+                assert!(
+                    near(direction, expected),
+                    "yaw {yaw}, keys forward={forward} strafe={strafe}: {label} \
+                     moved {direction:?} but the vanilla look/right basis says \
+                     {expected:?}"
+                );
+            }
+        }
+    }
+}
+
+/// No input must stay put on every entry point — a rotation with a nonzero
+/// constant term (a stale basis, an `amount` that ignores the input length)
+/// moves without a key and would otherwise hide inside the grid above.
+#[test]
+fn no_input_moves_nothing_at_any_entry_point() {
+    for yaw in yaw_grid() {
+        let mut live = playing_at(yaw);
+        let start = live.pose.expect("pose").feet;
+        for _ in 0..20 {
+            frame(&mut live, 1.0 / 60.0, 0.0, 0.0, yaw);
+        }
+        let moved = live.pose.expect("pose").feet;
+        assert!(
+            (moved[0] - start[0]).abs() < 1e-9 && (moved[2] - start[2]).abs() < 1e-9,
+            "yaw {yaw}: a released key must not move the walk pose, \
+             {start:?} -> {moved:?}"
+        );
+
+        let mut camera = Camera {
+            position: [8.0, 64.0, 8.0],
+            yaw_deg: (yaw + 180.0).rem_euclid(360.0),
+            pitch_deg: 0.0,
+            ..Camera::default()
+        };
+        camera.apply_move(MoveInput::default(), 1.0 / 60.0);
+        assert_eq!(
+            camera.position,
+            [8.0, 64.0, 8.0],
+            "yaw {yaw}: a released key must not move the camera"
+        );
+    }
+}
+
+/// A diagonal must keep a single axis's speed (vanilla normalizes
+/// `getInputVector`), and no entry point may overshoot by `sqrt(2)`.
+#[test]
+fn every_entry_point_normalizes_a_diagonal_to_the_single_axis_speed() {
+    let yaw = 33.7f32;
+    let (look, right) = vanilla_basis(yaw);
+    let expected = [
+        (look[0] + right[0]) / 2f64.sqrt(),
+        (look[1] + right[1]) / 2f64.sqrt(),
+    ];
+    for (label, direction) in [
+        ("window", window_direction(yaw, 1.0, 1.0)),
+        ("survival", survival_direction(yaw, 1.0, 1.0)),
+        ("camera", camera_direction(yaw, 1.0, 1.0)),
+        ("kernel", kernel_direction(yaw, 1.0, 1.0)),
+    ] {
+        assert!(
+            near(direction, expected),
+            "{label}: a W+D diagonal must be the normalized sum {expected:?}, \
+             got {direction:?}"
+        );
+    }
 }

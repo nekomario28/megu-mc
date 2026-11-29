@@ -16,7 +16,7 @@ use megu_client_mesh::ffi::{
 };
 use megu_client_mesh::vanilla_block_models::{BakedBlockStateCache, VanillaBlockModelCatalog};
 use megu_client_mesh::{
-    ALL_FACES, BakedTerrainFace, Block, BlockShape, COMPACT_VERTEX_MAX_STATE_ID, CUTOUT,
+    ALL_FACES, BakedTerrainFace, Block, BlockShape, CUTOUT,
     CompressedSection, DirectionBuckets, FLUID_TINTED, FaceVisibility, LAVA, LIGHT_BYTES, Layer,
     Light, MeshCache, MissingNeighbor, NO_FLUID, OPAQUE, Quad, ReleasedMeshMeta, RenderRegions,
     SAME_STATE_CULL, SECTION_CELLS, SOLID, Section, SectionBlocks, SectionCoord, SectionGraph,
@@ -4797,14 +4797,13 @@ impl WorldState {
             let mut packable = Vec::with_capacity(quads.len());
             let mut unpacked = Vec::new();
             for &quad in quads {
-                // `PackedVertex` carries full u32 state ids, but the
-                // renderer's 12-byte `CompactVoxelVertex` stream caps them at
-                // 19 bits. Quads past that cap (every dynamic mod block state
-                // id >= 1_000_000) would degenerate into four zeroed
-                // invisible vertices there, so they take the general
-                // `TerrainVertex` unpacked stream exactly like shaped
-                // non-cube geometry does.
-                if quad.needs_unpacked_terrain() || quad.state_id > COMPACT_VERTEX_MAX_STATE_ID {
+                // `Quad::needs_unpacked_terrain` owns both halves of this
+                // split: shaped geometry the integer grid cannot place, and
+                // state ids past the renderer's 19-bit `CompactVoxelVertex`
+                // cap (every dynamic mod block state id >= 1_000_000), which
+                // the 12-byte stream would truncate to four zeroed invisible
+                // vertices.
+                if quad.needs_unpacked_terrain() {
                     unpacked.push(quad);
                 } else {
                     packable.push(quad);

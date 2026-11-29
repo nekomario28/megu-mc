@@ -20253,6 +20253,20 @@ mod movement_wiring_tests {
         let mut app = GpuApp::new(GpuCliConfig::default());
         app.ui.screen = Screen::InGameHud;
         app.attach_live(live);
+        // State the look the session would hold after its `camera_sync`: in an
+        // offline session the teleport above does not become `live.pose` (it is
+        // still `None` after the event), so a fixture that trusted it silently
+        // tested yaw 0 for every argument. Both halves are written because the
+        // camera carries the frame look basis and the pose carries the body yaw.
+        if let Some(live) = &mut app.live {
+            live.pose = Some(PlayerPose {
+                feet: [8.5, 65.0, 8.5],
+                yaw: yaw_deg,
+                pitch: 0.0,
+            });
+        }
+        app.camera.yaw_deg = (yaw_deg + 180.0).rem_euclid(360.0);
+        app.camera.pitch_deg = 0.0;
         app
     }
 
@@ -20277,93 +20291,123 @@ mod movement_wiring_tests {
 
     #[test]
     fn movement_keys_steer_the_vanilla_world_axes() {
-        // Vanilla yaw 0 looks at +Z; its right-hand side is -X. `D` is the
-        // window's right key, so the walk must follow the camera right.
-        let forward = held_key_displacement(
-            0.0,
-            Keys {
-                forward: true,
-                ..Keys::default()
-            },
-            20,
-        );
-        assert!(
-            forward[1] > 0.5 && forward[0].abs() < forward[1] * 0.05,
-            "W at yaw 0 must walk +Z, moved {forward:?}"
-        );
-        let right = held_key_displacement(
-            0.0,
-            Keys {
-                right: true,
-                ..Keys::default()
-            },
-            20,
-        );
-        assert!(
-            right[0] < -0.5 && right[1].abs() < right[0].abs() * 0.05,
-            "D at yaw 0 must strafe to the camera right (-X), moved {right:?}"
-        );
-        let left = held_key_displacement(
-            0.0,
-            Keys {
-                left: true,
-                ..Keys::default()
-            },
-            20,
-        );
-        assert!(
-            left[0] > 0.5 && left[1].abs() < left[0] * 0.05,
-            "A at yaw 0 must strafe to the camera left (+X), moved {left:?}"
-        );
-        let back = held_key_displacement(
-            0.0,
-            Keys {
-                back: true,
-                ..Keys::default()
-            },
-            20,
-        );
-        assert!(
-            back[1] < -0.5 && back[0].abs() < back[1].abs() * 0.05,
-            "S at yaw 0 must walk -Z, moved {back:?}"
-        );
+        // The whole window seam end to end: the real key set through
+        // `advance_frame_movement`, the camera's `yaw + 180` conversion, the
+        // physics step and the rendered pose. Vanilla yaw 0 looks at +Z and its
+        // right-hand side is -X, so `D` must strafe -X there; the non-cardinal
+        // yaws catch a rotation that only agrees on the axes.
+        for yaw in [0.0f32, 33.7, 123.4, 216.3] {
+            let look = RenderFramePose::look_vector(yaw, 0.0);
+            let look = [look[0], look[2]];
+            let right = [-look[1], look[0]];
+            for (label, keys, expected) in [
+                (
+                    "W walks the look axis",
+                    Keys {
+                        forward: true,
+                        ..Keys::default()
+                    },
+                    look,
+                ),
+                (
+                    "S walks against the look axis",
+                    Keys {
+                        back: true,
+                        ..Keys::default()
+                    },
+                    [-look[0], -look[1]],
+                ),
+                (
+                    "D strafes to the camera right",
+                    Keys {
+                        right: true,
+                        ..Keys::default()
+                    },
+                    right,
+                ),
+                (
+                    "A strafes to the camera left",
+                    Keys {
+                        left: true,
+                        ..Keys::default()
+                    },
+                    [-right[0], -right[1]],
+                ),
+            ] {
+                let moved = held_key_displacement(yaw, keys, 20);
+                let length = moved[0].hypot(moved[1]);
+                let direction = [moved[0] / length, moved[1] / length];
+                assert!(
+                    (direction[0] - expected[0]).abs() < 0.01
+                        && (direction[1] - expected[1]).abs() < 0.01,
+                    "yaw {yaw}: {label} expects {expected:?}, moved {direction:?}"
+                );
+            }
+        }
     }
 
+    /// Yaw grid for the input-basis class: the eight 45° steps plus values
+    /// where `sin` and `cos` are both nonzero and unequal, a negative yaw and a
+    /// yaw just under a wrap. `client-gpu/tests/movement_layering_tests.rs`
+    /// drives the other input→world entry points over the same grid.
+    fn yaw_grid() -> Vec<f32> {
+        let mut grid: Vec<f32> = (0..8).map(|step| step as f32 * 45.0).collect();
+        grid.extend([33.7, 78.9, 123.4, 168.75, 216.3, 271.6, 301.25, 359.9, -22.5]);
+        grid
+    }
+
+    /// `(forward, right-positive strafe)` for each key the window feeds the
+    /// mount seam: every key alone and every diagonal.
+    const KEY_COMBOS: [(f32, f32); 8] = [
+        (1.0, 0.0),
+        (-1.0, 0.0),
+        (0.0, 1.0),
+        (0.0, -1.0),
+        (1.0, 1.0),
+        (1.0, -1.0),
+        (-1.0, 1.0),
+        (-1.0, -1.0),
+    ];
+
     /// `move_vehicle` carries an absolute world pose, so the same keys have to
-    /// translate into the same world axes as the walking step. `MoveInput`
-    /// strafe is right-positive and vanilla's input vector is left-positive:
-    /// this seam is where the two meet.
+    /// translate into the same world axes as the walking step, at every yaw.
+    /// `MoveInput` strafe is right-positive and vanilla's input vector is
+    /// left-positive: this seam is where the two meet, and the shipped bug had
+    /// them crossed here.
     #[test]
-    fn mount_steering_agrees_with_the_walking_axes() {
-        for yaw in [0.0f32, 90.0, 180.0, 270.0] {
-            let (sin, cos) = (f64::from(yaw.to_radians().sin()), f64::from(yaw.to_radians().cos()));
-            let look = [-sin, cos];
-            let right = [-cos, -sin];
-            let walk = mount_move_delta(
-                MoveInput {
-                    forward: 1.0,
-                    ..MoveInput::default()
-                },
-                yaw,
-                1.0,
-            );
-            assert!(
-                (walk[0] - look[0]).abs() < 0.01 && (walk[2] - look[1]).abs() < 0.01,
-                "yaw {yaw}: the mount must drive along the look vector {look:?}, drove {walk:?}"
-            );
-            let strafe = mount_move_delta(
-                MoveInput {
-                    strafe: 1.0,
-                    ..MoveInput::default()
-                },
-                yaw,
-                1.0,
-            );
-            assert!(
-                (strafe[0] - right[0]).abs() < 0.01 && (strafe[2] - right[1]).abs() < 0.01,
-                "yaw {yaw}: D must steer the mount to the camera right {right:?}, \
-                 steered {strafe:?}"
-            );
+    fn mount_steering_agrees_with_the_walking_axes_on_the_yaw_grid() {
+        for yaw in yaw_grid() {
+            // The expected basis is the pose's own look vector, so this test
+            // cannot agree with a hand-written rotation that has drifted from
+            // the one the walking step uses.
+            let look = RenderFramePose::look_vector(yaw, 0.0);
+            let look = [look[0], look[2]];
+            let right = [-look[1], look[0]];
+            for (forward, strafe) in KEY_COMBOS {
+                let expected = [
+                    f64::from(forward) * look[0] + f64::from(strafe) * right[0],
+                    f64::from(forward) * look[1] + f64::from(strafe) * right[1],
+                ];
+                let length = expected[0].hypot(expected[1]);
+                let expected = [expected[0] / length, expected[1] / length];
+                let steered = mount_move_delta(
+                    MoveInput {
+                        forward,
+                        strafe,
+                        ..MoveInput::default()
+                    },
+                    yaw,
+                    1.0,
+                );
+                let length = steered[0].hypot(steered[2]);
+                let measured = [steered[0] / length, steered[2] / length];
+                assert!(
+                    (measured[0] - expected[0]).abs() < 0.01
+                        && (measured[1] - expected[1]).abs() < 0.01,
+                    "yaw {yaw}, keys forward={forward} strafe={strafe}: the mount \
+                     must steer {expected:?} on the vanilla basis, steered {measured:?}"
+                );
+            }
         }
         // The rotation normalizes the diagonal instead of scaling it by sqrt(2).
         let diagonal = mount_move_delta(
@@ -20372,7 +20416,7 @@ mod movement_wiring_tests {
                 strafe: 1.0,
                 ..MoveInput::default()
             },
-            0.0,
+            33.7,
             2.0,
         );
         assert!(

@@ -54,7 +54,21 @@ impl Quad {
 
     /// True when the terrain vertex layout would lose geometry or use a
     /// cardinal face normal for a non-cardinal solid face.
+    ///
+    /// This is the one owner of "the renderer cannot draw this quad from the
+    /// packed stream": the packed 16-byte vertex carries a full `u32` state id,
+    /// but every consumer uploads through the 12-byte compact stream, which
+    /// truncates ids past [`COMPACT_VERTEX_MAX_STATE_ID`] to four zeroed
+    /// invisible vertices. A dynamic mod state at `>= 1_000_000` therefore has
+    /// to ride the unpacked stream even when its geometry is a plain cube, and
+    /// it has to do so on *every* lane — the worker lane used to pack it while
+    /// the synchronous world lane shipped it unpacked.
+    ///
+    /// [`COMPACT_VERTEX_MAX_STATE_ID`]: crate::COMPACT_VERTEX_MAX_STATE_ID
     pub fn needs_unpacked_terrain(&self) -> bool {
+        if self.state_id > crate::COMPACT_VERTEX_MAX_STATE_ID {
+            return true;
+        }
         if !crate::packed::is_packable(self) {
             return true;
         }

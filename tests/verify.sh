@@ -72,6 +72,19 @@ python3 tests/vanilla_graphics_facts_gate_test.py
 # turns every such skip into a failure for a run that was asked for pixels.
 python3 tools/gpu_skip_audit.py
 python3 tests/gpu_skip_audit_test.py
+# The input-vector rotation has one owner (megu_kernel::player_physics::
+# relative_input). A function that names a movement input and applies sin/cos to
+# a yaw-named receiver is deriving it locally — the ridden-mount bug that
+# steered `D` to the camera's left. The behavioural corpus in
+# client-gpu/tests/movement_layering_tests.rs drives every input→world entry
+# point on a yaw grid below.
+python3 tools/input_basis_audit.py
+python3 tests/input_basis_audit_test.py
+# Every asset/datapack layer merge must keep the highest-priority layer: the
+# walk direction and the admission rule decide that together, and the shipped
+# catalog bug used the pair that lets the lowest layer win.
+python3 tools/layer_merge_audit.py
+python3 tests/layer_merge_audit_test.py
 python3 tests/cargo_test_contract_test.py
 python3 tests/forest_stage_check_test.py
 python3 tests/container_oracle_test.py
@@ -252,6 +265,14 @@ echo "== graphics test contract"
 # to have parked none of them; MEGU_REQUIRE_GPU=1 additionally turns "no adapter,
 # so skip" into a failure (client-gpu/src/renderer.rs::skip_without_gpu).
 python3 tools/cargo_test_contract.py --min-executed 20 --max-ignored 0 --expect-filter gpu_ --label "client-gpu graphics" -- cargo test --manifest-path client-gpu/Cargo.toml --offline --locked -j 2 -- gpu_
+# The two class guards beside the per-family GPU tests. A filter that selects
+# nothing exits 0, so each of these runs through the same contract with its own
+# floor: the input-basis corpus drives every input→world entry point on a yaw
+# grid, and the mesh-lane corpus meshes the same sections through both the
+# synchronous and the worker lane and compares the output.
+python3 tools/cargo_test_contract.py --min-executed 3 --max-ignored 0 --expect-filter _entry_point --label "client-gpu input-basis corpus" -- cargo test --manifest-path client-gpu/Cargo.toml --offline --locked -j 2 --test movement_layering_tests -- _entry_point
+python3 tools/cargo_test_contract.py --min-executed 2 --max-ignored 0 --expect-filter movement_wiring --label "client-gpu window movement" -- cargo test --manifest-path client-gpu/Cargo.toml --offline --locked -j 2 --lib -- movement_wiring
+python3 tools/cargo_test_contract.py --min-executed 2 --max-ignored 0 --expect-filter both_mesh_lanes --label "client-gpu mesh lane equivalence" -- cargo test --manifest-path client-gpu/Cargo.toml --offline --locked -j 2 --test baked_block_meshing_tests -- both_mesh_lanes
 
 echo "== tools crates"
 cargo check --manifest-path tools/palette_bench/Cargo.toml --offline --locked -j 2

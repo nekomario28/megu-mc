@@ -4815,13 +4815,10 @@ impl LiveSession {
 
     /// Current VFX1 dynamic colored lights for the frame's light UBO.
     pub fn dynamic_colored_lights(&self) -> Vec<megu_client_mesh::vfx_engine::DynamicColoredLight> {
+        // The pose's own look vector, not a second derivation of it: this is
+        // the same basis `RenderFramePose` hands the camera and the crosshair.
         let forward = self.pose.map_or([0.0, 0.0, 1.0], |p| {
-            let (yaw, pitch) = (p.yaw.to_radians(), p.pitch.to_radians());
-            [
-                -yaw.sin() * pitch.cos(),
-                -pitch.sin(),
-                yaw.cos() * pitch.cos(),
-            ]
+            RenderFramePose::look_vector(p.yaw, p.pitch).map(|axis| axis as f32)
         });
         self.vfx.frame_output(forward).lights
     }
@@ -4898,17 +4895,18 @@ impl LiveSession {
                     brightest_emitter(best, self.held_item_emitter(stack, submerged))
                 });
             if let Some(emitter) = held {
-                let yaw = pose.yaw.to_radians();
                 // Vanilla convention: yaw 0 faces +z; the horizontal
                 // forward/right pair puts the tip slightly ahead and to
-                // the player's right hand.
-                let forward = [-yaw.sin(), yaw.cos()];
-                let right = [-yaw.cos(), -yaw.sin()];
+                // the player's right hand. Both axes come from the pose's
+                // look vector, so the light cannot drift off the view.
+                let look = RenderFramePose::look_vector(pose.yaw, 0.0);
+                let forward = [look[0], look[2]];
+                let right = [-look[2], look[0]];
                 push(
                     [
-                        (pose.feet[0] + f64::from(0.35 * forward[0] + 0.25 * right[0])) as f32,
+                        (pose.feet[0] + 0.35 * forward[0] + 0.25 * right[0]) as f32,
                         (pose.feet[1] + 1.48) as f32,
-                        (pose.feet[2] + f64::from(0.35 * forward[1] + 0.25 * right[1])) as f32,
+                        (pose.feet[2] + 0.35 * forward[1] + 0.25 * right[1]) as f32,
                     ],
                     emitter,
                     0.0,

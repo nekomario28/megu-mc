@@ -756,3 +756,358 @@ fn gpu_renderer_uploads_and_draws_baked_shaped_terrain_faces() {
         "shaped baked terrain must rasterize visible pixels, got {changed}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The dual-path class: the synchronous world lane and the worker/streaming lane
+// must describe the same geometry for one section revision.
+// ---------------------------------------------------------------------------
+//
+// One shipped bug was this class: `build_and_pack_section_mesh_with_baked_models`
+// passed `unpacked = None`, so the worker lane snapped every crossing plant's
+// diagonal planes into a packed cardinal quad while the synchronous world lane
+// kept them. The per-family tests above can each pass while the two lanes
+// disagree, so this corpus drives both lanes over the same inputs and compares
+// their outputs.
+
+/// State ids for the dual-path corpus. The names in [`corpus_block_table`] use
+/// the same indices.
+const WHEAT: u32 = 5;
+const PETALS: u32 = 6;
+const SLAB: u32 = 7;
+const CHEST: u32 = 8;
+const WATER_STATE: u32 = 9;
+/// A dynamic mod block state past the renderer's 19-bit compact vertex cap.
+const DYNAMIC: u32 = 1_200_000;
+
+/// Vanilla 1.21.1 `models/block/crop.json` is `cross.json` with a `crop`
+/// texture variable: the same two 45°-rescaled planes on the block centre.
+fn crop_like_model(texture: &str) -> String {
+    format!(
+        r##"{{"ambientocclusion":false,"textures":{{"crop":"{texture}"}},"elements":[
+        {{"from":[0.8,0,8],"to":[15.2,16,8],"rotation":{{"origin":[8,8,8],"axis":"y","angle":45,"rescale":true}},"shade":false,"faces":{{"north":{{"uv":[0,0,16,16],"texture":"#crop"}},"south":{{"uv":[0,0,16,16],"texture":"#crop"}}}}}},
+        {{"from":[8,0,0.8],"to":[8,16,15.2],"rotation":{{"origin":[8,8,8],"axis":"y","angle":45,"rescale":true}},"shade":false,"faces":{{"west":{{"uv":[0,0,16,16],"texture":"#crop"}},"east":{{"uv":[0,0,16,16],"texture":"#crop"}}}}}}]}}"##
+    )
+}
+
+/// The catalog the corpus resolves through: every family the two lanes have to
+/// agree on, still without a client JAR.
+fn corpus_catalog() -> VanillaBlockModelCatalog {
+    VanillaBlockModelCatalog::new(vec![vec![
+        entry(
+            "assets/minecraft/blockstates/stone.json",
+            r##"{"variants":{"":{"model":"minecraft:block/stone"}}}"##,
+        ),
+        entry(
+            "assets/minecraft/blockstates/oak_stairs.json",
+            r##"{"variants":{"facing=east,half=bottom,shape=straight":{"model":"minecraft:block/oak_stairs"}}}"##,
+        ),
+        entry(
+            "assets/minecraft/blockstates/oak_fence.json",
+            r##"{"multipart":[{"apply":{"model":"minecraft:block/fence_post"}},{"when":{"north":"true"},"apply":{"model":"minecraft:block/fence_north"}},{"when":{"south":"true"},"apply":{"model":"minecraft:block/fence_south"}}]}"##,
+        ),
+        entry(
+            "assets/minecraft/blockstates/poppy.json",
+            r##"{"variants":{"":{"model":"minecraft:block/cross"}}}"##,
+        ),
+        entry(
+            "assets/minecraft/blockstates/wheat.json",
+            r##"{"variants":{"age=3":{"model":"minecraft:block/crop"}}}"##,
+        ),
+        entry(
+            "assets/minecraft/blockstates/pink_petals.json",
+            r##"{"variants":{"facing=north,flower_amount=2":{"model":"minecraft:block/flowerbed"}}}"##,
+        ),
+        entry(
+            "assets/minecraft/blockstates/stone_slab.json",
+            r##"{"variants":{"type=bottom,waterlogged=false":{"model":"minecraft:block/stone_slab"}}}"##,
+        ),
+        entry(
+            "assets/minecraft/blockstates/chest.json",
+            r##"{"variants":{"facing=north,type=single,waterlogged=false":{"model":"minecraft:block/chest"}}}"##,
+        ),
+        entry(
+            "assets/minecraft/models/block/stone.json",
+            &cube_model("minecraft:block/stone"),
+        ),
+        entry(
+            "assets/minecraft/models/block/oak_stairs.json",
+            r##"{"textures":{"side":"minecraft:block/oak_planks"},"elements":[{"from":[0,0,0],"to":[16,8,16],"faces":{"up":{"texture":"#side"},"north":{"texture":"#side"}}},{"from":[8,8,0],"to":[16,16,16],"faces":{"up":{"texture":"#side"},"east":{"texture":"#side"}}}]}"##,
+        ),
+        entry(
+            "assets/minecraft/models/block/fence_post.json",
+            r##"{"textures":{"side":"minecraft:block/oak_planks"},"elements":[{"from":[6,0,6],"to":[10,16,10],"faces":{"up":{"texture":"#side"},"north":{"texture":"#side"},"east":{"texture":"#side"}}}]}"##,
+        ),
+        entry(
+            "assets/minecraft/models/block/fence_north.json",
+            r##"{"textures":{"side":"minecraft:block/oak_planks"},"elements":[{"from":[7,6,0],"to":[9,9,6],"faces":{"up":{"texture":"#side"},"north":{"texture":"#side"}}}]}"##,
+        ),
+        entry(
+            "assets/minecraft/models/block/fence_south.json",
+            r##"{"textures":{"side":"minecraft:block/oak_planks"},"elements":[{"from":[7,12,10],"to":[9,15,16],"faces":{"up":{"texture":"#side"},"south":{"texture":"#side"}}}]}"##,
+        ),
+        entry("assets/minecraft/models/block/cross.json", VANILLA_CROSS),
+        entry(
+            "assets/minecraft/models/block/crop.json",
+            &crop_like_model("minecraft:block/wheat_stage7"),
+        ),
+        // Vanilla `block/flowerbed_*`: one flat quad just above the floor, the
+        // petals the packer cannot place on its integer grid.
+        entry(
+            "assets/minecraft/models/block/flowerbed.json",
+            r##"{"ambientocclusion":false,"textures":{"flowerbed":"minecraft:block/pink_petals"},"elements":[{"from":[2,0,2],"to":[14,0.01,14],"shade":false,"faces":{"up":{"uv":[0,0,16,16],"texture":"#flowerbed"},"down":{"uv":[0,0,16,16],"texture":"#flowerbed"}}}]}"##,
+        ),
+        entry(
+            "assets/minecraft/models/block/stone_slab.json",
+            r##"{"textures":{"bottom":"minecraft:block/stone","side":"minecraft:block/stone"},"elements":[{"from":[0,0,0],"to":[16,8,16],"faces":{"down":{"texture":"#bottom","cullface":"down"},"up":{"texture":"#bottom"},"north":{"texture":"#side"},"south":{"texture":"#side"},"west":{"texture":"#side"},"east":{"texture":"#side"}}}]}"##,
+        ),
+        entry(
+            "assets/minecraft/models/block/chest.json",
+            r##"{"textures":{"chest":"minecraft:block/oak_planks"},"elements":[{"from":[1,0,1],"to":[15,14,15],"faces":{"down":{"texture":"#chest"},"up":{"texture":"#chest"},"north":{"texture":"#chest"},"south":{"texture":"#chest"},"west":{"texture":"#chest"},"east":{"texture":"#chest"}}}]}"##,
+        ),
+    ]])
+}
+
+fn corpus_state_names() -> Arc<[String]> {
+    vec![
+        "minecraft:air".to_owned(),
+        "minecraft:stone".to_owned(),
+        "minecraft:oak_stairs[facing=east,half=bottom,shape=straight]".to_owned(),
+        "minecraft:oak_fence[north=true,east=false,south=true,west=false]".to_owned(),
+        "minecraft:poppy".to_owned(),
+        "minecraft:wheat[age=3]".to_owned(),
+        "minecraft:pink_petals[facing=north,flower_amount=2]".to_owned(),
+        "minecraft:stone_slab[type=bottom,waterlogged=false]".to_owned(),
+        "minecraft:chest[facing=north,type=single,waterlogged=false]".to_owned(),
+        "minecraft:water[level=0]".to_owned(),
+    ]
+    .into()
+}
+
+fn corpus_block_table() -> BlockTable {
+    let json = r##"{
+        "blocks": [
+            ["minecraft:air", 0, 1],
+            ["minecraft:stone", 1, 1],
+            ["minecraft:oak_stairs[facing=east,half=bottom,shape=straight]", 2, 1],
+            ["minecraft:oak_fence[north=true,east=false,south=true,west=false]", 3, 1],
+            ["minecraft:poppy", 4, 1],
+            ["minecraft:wheat[age=3]", 5, 1],
+            ["minecraft:pink_petals[facing=north,flower_amount=2]", 6, 1],
+            ["minecraft:stone_slab[type=bottom,waterlogged=false]", 7, 1],
+            ["minecraft:chest[facing=north,type=single,waterlogged=false]", 8, 1],
+            ["minecraft:water[level=0]", 9, 1]
+        ],
+        "flags": [1, 8, 8, 8, 8, 8, 8, 8, 8, 0],
+        "full_sides": [0, 63, 0, 0, 0, 0, 0, 0, 0, 0],
+        "shapes": [{"min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 1.0]}],
+        "collision_shapes": [[], [0], [0], [0], [0], [0], [0], [0], [0], []]
+    }"##;
+    BlockTable::from_json_bytes(json.as_bytes()).expect("corpus block table")
+}
+
+/// One corpus cell: the block a section holds and the family it names.
+struct CorpusCell {
+    label: &'static str,
+    block: Block,
+}
+
+fn corpus_cells() -> Vec<CorpusCell> {
+    vec![
+        CorpusCell {
+            label: "official cross plant (poppy)",
+            block: cross_plant_block(),
+        },
+        CorpusCell {
+            label: "crop-family plant (wheat age=3)",
+            block: Block {
+                state_id: WHEAT,
+                flags: CUTOUT,
+                ..Block::AIR
+            }
+            .with_shape(BlockShape::CrossPlant),
+        },
+        CorpusCell {
+            label: "floor-plane plant (pink petals)",
+            block: Block {
+                state_id: PETALS,
+                flags: CUTOUT,
+                ..Block::AIR
+            }
+            .with_shape(BlockShape::CrossPlant),
+        },
+        CorpusCell {
+            label: "slab (fractional height)",
+            block: Block {
+                state_id: SLAB,
+                flags: CUTOUT,
+                ..Block::AIR
+            }
+            .with_shape(BlockShape::SlabBottom),
+        },
+        CorpusCell {
+            label: "stairs",
+            block: stair_block(),
+        },
+        CorpusCell {
+            label: "fence",
+            block: fence_block(),
+        },
+        CorpusCell {
+            label: "BER cell (chest)",
+            block: Block {
+                state_id: CHEST,
+                flags: CUTOUT,
+                ..Block::AIR
+            },
+        },
+        CorpusCell {
+            label: "fluid cell (water)",
+            block: Block {
+                state_id: WATER_STATE,
+                fluid_kind: megu_client_mesh::WATER,
+                fluid_level: 0,
+                ..Block::AIR
+            },
+        },
+        CorpusCell {
+            label: "dynamic state past the compact cap",
+            block: Block::opaque_cube(DYNAMIC),
+        },
+        CorpusCell {
+            label: "opaque cube (stone)",
+            block: stone_block(),
+        },
+    ]
+}
+
+/// A section holding exactly one cell, so a lane disagreement names the family.
+fn cell_section(block: Block) -> Section {
+    let light = Light::new(0, 15);
+    let mut section = Section::filled(Block::AIR, light);
+    section.set(4, 2, 4, block, light);
+    section
+}
+
+/// The same cells in one section, so aggregate ordering is compared too.
+fn mixed_corpus_section() -> Section {
+    let light = Light::new(0, 15);
+    let mut section = Section::filled(Block::AIR, light);
+    for (index, cell) in corpus_cells().into_iter().enumerate() {
+        section.set(1 + index % 8 * 2, 2, 1 + index / 8 * 3, cell.block, light);
+    }
+    section
+}
+
+fn corpus_world(section: Section) -> WorldState {
+    let mut world = WorldState::new(DimensionMeta::default(), corpus_block_table());
+    world.set_block_model_catalog(Arc::new(corpus_catalog()), sprite_lookup());
+    assert!(world.mesh_cache.insert(COORD, section));
+    assert_eq!(
+        world
+            .rebuild_dirty_bounded(8, [8.0, 8.0, 8.0])
+            .expect("synchronous world rebuild"),
+        1
+    );
+    world
+}
+
+/// What one worker run produced for one section.
+struct WorkerOutput {
+    built: megu_client_mesh::BuiltSectionMesh,
+    faces: Vec<megu_client_mesh::BakedTerrainFace>,
+    unpacked: Vec<megu_client_mesh::Quad>,
+}
+
+fn worker_output(input: megu_client_mesh::SectionMeshInput) -> WorkerOutput {
+    let mut pool = MeshJobPool::new(1);
+    pool.set_block_model_catalog(Some(Arc::new(corpus_catalog())), corpus_state_names());
+    assert!(pool.try_submit(MeshJob::SectionMesh { input }));
+    let built = wait_for_mesh(&pool);
+    let (faces, unpacked) = drain_shaped(&pool);
+    WorkerOutput {
+        built,
+        faces,
+        unpacked,
+    }
+}
+
+fn snapshot_of(section: Section, revision: u64) -> megu_client_mesh::SectionMeshInput {
+    let mut cache = MeshCache::default();
+    assert!(cache.insert(COORD, section));
+    cache
+        .snapshot_section_input(COORD, revision)
+        .expect("inserted section snapshots")
+}
+
+/// The class guard: for one section revision, the synchronous lane's drawable
+/// split and the worker lane's must be the same geometry. The worker ships the
+/// packed stream plus the sidecars a consumer draws with `append_unpacked_quad`;
+/// the world lane ships `packed_mesh` plus `unpacked_terrain_quads`. A lane that
+/// flattens, drops or duplicates a quad shows up here whatever family it is.
+fn assert_lanes_agree(label: &str, section: Section) {
+    let revision = 7;
+    let world = corpus_world(section.clone());
+    let sync_quads = world.mesh_cache.mesh(COORD).expect("sync quad stream");
+    let sync_unpacked = world
+        .unpacked_terrain_quads(COORD)
+        .map(<[megu_client_mesh::Quad]>::to_vec)
+        .unwrap_or_default();
+    let sync_faces = world
+        .baked_terrain_faces(COORD)
+        .map(<[megu_client_mesh::BakedTerrainFace]>::to_vec)
+        .unwrap_or_default();
+
+    let worker = worker_output(snapshot_of(section, revision));
+    assert_eq!(
+        worker.built.coord, COORD,
+        "{label}: the two lanes must mesh the same section"
+    );
+    assert_eq!(
+        worker.built.revision, revision,
+        "{label}: the two lanes must agree on the revision they describe"
+    );
+
+    // 1. Same inventory: every sync quad is drawn exactly once by the worker,
+    //    either packed or through the unpacked sidecar.
+    let worker_packed_quads = worker.built.opaque_packed.len() / 4;
+    let worker_total = worker_packed_quads
+        + worker.built.translucent_quads.len()
+        + worker.unpacked.len();
+    assert_eq!(
+        worker_total,
+        sync_quads.len(),
+        "{label}: the worker lane drew {worker_total} quads \
+         ({worker_packed_quads} packed, {} translucent, {} unpacked) but the \
+         synchronous lane meshed {}",
+        worker.built.translucent_quads.len(),
+        worker.unpacked.len(),
+        sync_quads.len()
+    );
+
+    // 2. Same fallback set: everything the sync lane cannot represent is
+    //    shipped verbatim by the worker, in the same order.
+    assert_eq!(
+        worker.unpacked, sync_unpacked,
+        "{label}: the worker's unpacked sidecar must equal the world lane's \
+         unpacked terrain (a flattened crossing plant or a dynamic state id \
+         past the compact cap lands here)"
+    );
+
+    // 3. Same official model faces.
+    assert_eq!(
+        worker.faces, sync_faces,
+        "{label}: both lanes must bake the same official model faces"
+    );
+}
+
+#[test]
+fn both_mesh_lanes_agree_on_the_cross_family_corpus() {
+    for cell in corpus_cells() {
+        assert_lanes_agree(cell.label, cell_section(cell.block));
+    }
+}
+
+#[test]
+fn both_mesh_lanes_agree_when_every_family_shares_one_section() {
+    assert_lanes_agree("mixed corpus section", mixed_corpus_section());
+}
