@@ -11,6 +11,18 @@ User directive: vanilla visual/content facts must be data-driven; do not add han
 - Do not route around `tools/hardcode_guard_audit.py` or related ratchets. When a new hardcoded-content class appears, extend the guard and prove the guard fails on the bad shape before relying on it.
 - Exceptions need an explicit comment naming the structural reason and the missing extractor/oracle, and should be treated as debt rather than parity completion.
 
+## Structural vanilla parity
+
+User directive: eliminate defect classes at the owning abstraction and assemble the vanilla design; do not merely patch visible symptoms.
+
+- Every graphics/content fix must name the vanilla owner and the Megu owner for the behavior, then repair the smallest incorrect link between them. Do not add a downstream cosmetic correction that compensates for missing or corrupted upstream facts.
+- Prefer transporting authoritative facts through the pipeline over recomputing them with parallel heuristics. If a state property, model attribute, material class, light value, animation clock, or interaction state is needed downstream, carry it explicitly through the owning wire/session/mesh/render seam.
+- Silent approximate fallback is a defect. A fallback may exist for resilience, but it must be observable in logs/metrics/tests, visually distinct only when unavoidable, and must never be the normal path for vanilla assets that loaded successfully.
+- The default render path is vanilla. Invented/enhanced visuals are allowed only behind explicit opt-in settings, must be isolated from vanilla state, and must not reshape vanilla block/item/entity models when disabled.
+- Do not broaden a vanilla predicate beyond bytecode evidence (for example family, material, render type, or shader threshold membership). Conversely, do not narrow or remove behavior verified as vanilla just because it looks unusual.
+- Regression tests must prove the production path is the intended one, not merely that an isolated helper can produce a correct value. Where practical, tests should fail against the old architecture rather than only pinning final pixels or constants.
+- When audits and implementation disagree, re-read the vanilla reference before merging either side. Record corrections in the audit trail instead of propagating stale assumptions.
+
 ## Graphics branch environment
 
 - Do not push unless explicitly requested.
