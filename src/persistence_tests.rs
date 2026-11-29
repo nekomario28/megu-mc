@@ -3778,16 +3778,23 @@ fn anvil_entity_region_slots_keep_position_and_an_emptied_chunk_is_cleared() {
         written.chunks.keys().collect::<Vec<_>>()
     );
     // `RegionFile.clear` zeroes the location entry (slot 0 of `r.0.0.mca`) and
-    // stamps the timestamp entry; the payload is not carried into the new body.
+    // stamps the timestamp entry with `getTimestamp()` — a unix epoch second,
+    // never 0. The payload is not carried into the new body.
     assert_eq!(
         &bytes[0..4],
         &[0u8, 0, 0, 0][..],
         "the cleared slot's location entry is zero"
     );
-    assert_ne!(
-        &bytes[ANVIL_SECTOR..ANVIL_SECTOR + 4],
-        &[0u8, 0, 0, 0][..],
-        "the cleared slot is stamped like `RegionFile.clear`"
+    let cleared_stamp = u32::from_be_bytes([
+        bytes[ANVIL_SECTOR],
+        bytes[ANVIL_SECTOR + 1],
+        bytes[ANVIL_SECTOR + 2],
+        bytes[ANVIL_SECTOR + 3],
+    ]);
+    assert!(
+        cleared_stamp >= 1_500_000_000,
+        "the cleared slot is stamped with a unix epoch second, not the process-relative \
+         border clock: {cleared_stamp}"
     );
     for chunk in [(5, 0), (6, 0), (7, 0)] {
         assert!(
@@ -3823,6 +3830,305 @@ fn anvil_entity_region_slots_keep_position_and_an_emptied_chunk_is_cleared() {
     *anvil_lock(anvil_entity_chunks()) = saved_chunks;
     *anvil_lock(anvil_saved_data()) = saved_saved_data;
     *mobs().lock().unwrap_or_else(|e| e.into_inner()) = live_mobs;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The cleared-slot timestamp is `RegionFile.getTimestamp()`, which is
+/// `System.currentTimeMillis() / 1000` — a unix epoch second.
+///
+/// The stamp used to come from `border_now_ms()`, the world-border clock: a
+/// monotonic counter of milliseconds since a process-local `Instant`. Divided by
+/// 1000 it reads 0 for the first second of uptime, so a save that ran right
+/// after startup stamped a cleared slot with all zeroes — byte-identical to a
+/// slot that was never written, and nothing like the value a vanilla reader
+/// expects to see there.
+#[test]
+fn anvil_cleared_entity_slot_stamps_a_unix_epoch_second() {
+    let _world = crate::world_guard();
+    let saved_entities = anvil_lock(anvil_entities()).clone();
+    let saved_chunks = anvil_lock(anvil_entity_chunks()).clone();
+    let live_mobs = std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner()));
+    let dir = anvil_persist_dir("entity-clear-stamp");
+    let entity_dir = dir.join("entities");
+    std::fs::create_dir_all(&entity_dir).unwrap();
+
+    // One slot the store still knows about with no record left for it: the save
+    // has to clear it. Chunk (100,100) keeps the fixture away from the coordinates
+    // every small-position test mob uses, so no mob another test leaves in `mobs()`
+    // lands in this slot.
+    let chunk = (100i32, 100i32);
+    let mut region = AnvilRegion::default();
+    region.chunks.insert(
+        chunk,
+        anvil_persist_entity_slot(
+            Some(chunk),
+            vec![anvil_persist_pig(
+                [9; 16],
+                f64::from(chunk.0) * 16.0 + 8.0,
+                f64::from(chunk.1) * 16.0 + 8.0,
+            )],
+        ),
+    );
+    let (rx, rz) = (chunk.0.div_euclid(32), chunk.1.div_euclid(32));
+    let path = entity_dir.join(format!("r.{rx}.{rz}.mca"));
+    write_region_file(&path, &region).expect("entity region fixture");
+    // `ChunkPos` slot packing: `(cx & 31) + (cz & 31) * 32`.
+    let slot = usize::try_from((chunk.0 & 31) + (chunk.1 & 31) * 32).expect("slot index");
+    anvil_lock(anvil_entities()).clear();
+    anvil_lock(anvil_entity_chunks()).clear();
+    anvil_lock(anvil_entity_chunks()).insert((DimId::Overworld, chunk.0, chunk.1));
+
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("epoch")
+        .as_secs();
+    {
+        let _transaction = anvil_save_transaction_lock();
+        anvil_write_entity_regions(&dir, ANVIL_DATA_VERSION).expect("entity regions write");
+    }
+    let after = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("epoch")
+        .as_secs();
+
+    let bytes = std::fs::read(&path).expect("region file");
+    assert_eq!(
+        &bytes[slot * 4..slot * 4 + 4],
+        &[0u8, 0, 0, 0][..],
+        "the cleared slot's location entry is zero"
+    );
+    let stamp_at = ANVIL_SECTOR + slot * 4;
+    let stamp = u64::from(u32::from_be_bytes([
+        bytes[stamp_at],
+        bytes[stamp_at + 1],
+        bytes[stamp_at + 2],
+        bytes[stamp_at + 3],
+    ]));
+    assert!(
+        stamp >= 1_500_000_000,
+        "a cleared slot carries a unix epoch second, not process uptime: {stamp}"
+    );
+    assert!(
+        stamp >= before.saturating_sub(5) && stamp <= after + 5,
+        "the stamp is the save's own wall-clock second ({stamp} vs {before}..{after})"
+    );
+
+    *anvil_lock(anvil_entities()) = saved_entities;
+    *anvil_lock(anvil_entity_chunks()) = saved_chunks;
+    *mobs().lock().unwrap_or_else(|e| e.into_inner()) = live_mobs;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `PlayerSave` with only the fields these playerdata tests care about set.
+fn anvil_persist_player_save() -> PlayerSave {
+    PlayerSave {
+        position: (DimId::Overworld, 0.5, 64.0, 0.5, 0.0, 0.0),
+        inventory: HashMap::new(),
+        ender_chest: HashMap::new(),
+        held: 0,
+        health: 20.0,
+        absorption: 0.0,
+        food: 20,
+        saturation: 5.0,
+        exhaustion: 0.0,
+        xp_level: 0,
+        xp_progress: 0.0,
+        xp_total: 0,
+        gamemode: 0,
+        effects: Vec::new(),
+        respawn: None,
+    }
+}
+
+/// A save rotates `<uuid>.dat` to `<uuid>.dat_old` before the new generation
+/// takes the live name, and a `<uuid>.dat` that will not parse is quarantined so
+/// the loader can fall back to that `.dat_old` instead of handing the player an
+/// empty one — or letting the next save rotate the corrupt file over the good
+/// copy.
+#[test]
+fn playerdata_save_rotates_dat_old_and_the_loader_falls_back_to_it() {
+    if test_support::isolated_world_test() {
+        return;
+    }
+    let _world = crate::world_guard();
+    let dir = anvil_persist_dir("playerdata-rotation");
+    let playerdata = dir.join("playerdata");
+    let uuid = [0xB2u8; 16];
+    let live_path = playerdata.join(playerdata_file_name(&uuid));
+    let backup_path = playerdata_backup_path(&live_path);
+    let corrupt_path = playerdata.join(format!(
+        "{}{}",
+        playerdata_file_name(&uuid),
+        PLAYERDATA_CORRUPT_SUFFIX
+    ));
+
+    // The first generation: a player who logged out at (1.5, 64, 2.5) at full
+    // health. A first write has nothing to rotate.
+    let mut first = anvil_persist_player_save();
+    first.position = (DimId::Overworld, 1.5, 64.0, 2.5, 0.0, 0.0);
+    anvil_lock(saved_players()).insert(uuid, first.clone());
+    write_all_playerdata_dat(&dir).expect("first playerdata write");
+    assert!(live_path.is_file(), "the live .dat exists");
+    assert!(
+        !backup_path.exists(),
+        "a first save has no previous generation to rotate"
+    );
+
+    // The second generation: the same player took damage and moved. The save has
+    // to rotate the first generation aside, not overwrite it in place.
+    let mut second = first.clone();
+    second.position = (DimId::Overworld, 40.5, 70.0, -12.5, 90.0, 0.0);
+    second.health = 7.0;
+    anvil_lock(saved_players()).insert(uuid, second);
+    write_all_playerdata_dat(&dir).expect("second playerdata write");
+    assert!(backup_path.is_file(), "the previous generation is kept");
+    let (_, rotated, _) =
+        playerdata_from_bytes(&std::fs::read(&backup_path).expect("backup bytes")).expect("backup");
+    assert_eq!(
+        rotated.position, first.position,
+        "`.dat_old` holds the previous generation"
+    );
+    assert_eq!(rotated.health, 20.0, "and its own health");
+    let (_, live, _) =
+        playerdata_from_bytes(&std::fs::read(&live_path).expect("live bytes")).expect("live");
+    assert_eq!(live.health, 7.0, "the live file holds the current state");
+
+    // Corrupt the live generation: the loader must quarantine it and restore the
+    // player from `.dat_old`.
+    std::fs::write(&live_path, b"not gzip at all").unwrap();
+    anvil_lock(saved_players()).remove(&uuid);
+    assert_eq!(
+        load_all_playerdata_dat(&dir).expect("load falls back"),
+        1,
+        "the previous generation still restores the player"
+    );
+    assert!(
+        !live_path.exists(),
+        "the corrupt file no longer holds the live name"
+    );
+    assert_eq!(
+        std::fs::read(&corrupt_path).expect("quarantined bytes"),
+        b"not gzip at all",
+        "the rejected bytes are kept as evidence, never deleted"
+    );
+    assert!(
+        backup_path.is_file(),
+        "the generation the player was restored from is still on disk"
+    );
+    let restored = anvil_lock(saved_players())
+        .get(&uuid)
+        .cloned()
+        .expect("the player was restored from `.dat_old`");
+    assert_eq!(
+        restored.position, first.position,
+        "the restored state is the previous generation, not an empty player"
+    );
+    assert_eq!(
+        restored.health, 20.0,
+        "and its health, not the corrupt file"
+    );
+
+    // A crash between the rotation's two renames leaves `.dat_old` alone with no
+    // live file: the next load adopts it, because it is that player's only copy.
+    anvil_lock(saved_players()).remove(&uuid);
+    assert_eq!(
+        load_all_playerdata_dat(&dir).expect("load adopts .dat_old"),
+        1,
+        "a lone `.dat_old` restores the player"
+    );
+    let adopted = anvil_lock(saved_players())
+        .get(&uuid)
+        .cloned()
+        .expect("a lone `.dat_old` restores the player");
+    assert_eq!(
+        adopted.position, first.position,
+        "the adopted state is the rotated generation"
+    );
+    assert_eq!(adopted.health, 20.0, "unchanged by the adoption");
+
+    anvil_lock(saved_players()).remove(&uuid);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A save writes `playerdata/<uuid>.dat` from the *live* player, not from the
+/// disconnect snapshot `saved_players` still holds for them.
+///
+/// `saved_players` only receives a capture when a player disconnects, so a
+/// `/save-all` during play used to persist the position, health, food, XP,
+/// absorption, gamemode, dimension and inventory the player had when they last
+/// left. Vanilla's `PlayerList.saveAll` saves the live `ServerPlayer`; this
+/// export has to do the same.
+#[test]
+fn playerdata_export_writes_the_live_online_state_over_the_stale_snapshot() {
+    if test_support::isolated_world_test() {
+        return;
+    }
+    let _world = crate::world_guard();
+    test_support::require_vanilla_data();
+    let dir = anvil_persist_dir("playerdata-live");
+    let uuid = [0xC7u8; 16];
+    let sword = name_to_item("minecraft:iron_sword").expect("iron sword item");
+
+    // What the player looked like when they last disconnected: nearly dead, no
+    // food, no locations moved, still in the Overworld with 5 XP.
+    let mut stale = anvil_persist_player_save();
+    stale.health = 3.0;
+    stale.food = 2;
+    stale.xp_total = 5;
+    anvil_lock(saved_players()).insert(uuid, stale);
+
+    // They are still online, and every field has moved on since: the Nether at
+    // (100.5, 70, -200.5), creative, 17 health, 11 food, 6 absorption, 55 XP and
+    // an iron sword in the hotbar.
+    let (mut live, _peer) = effect_tests::client_pair_with_eid(9501);
+    live.uuid = uuid;
+    *live.pos.lock().unwrap_or_else(|e| e.into_inner()) = (100.5, 70.0, -200.5, 90.0, -5.0, true);
+    *live.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Nether;
+    *live.hp.lock().unwrap_or_else(|e| e.into_inner()) = 17.0;
+    *live.food.lock().unwrap_or_else(|e| e.into_inner()) = 11;
+    *live.absorb.lock().unwrap_or_else(|e| e.into_inner()) = 6.0;
+    *live.gm.lock().unwrap_or_else(|e| e.into_inner()) = 1;
+    *live.xp.lock().unwrap_or_else(|e| e.into_inner()) = 55;
+    *live.sat.lock().unwrap_or_else(|e| e.into_inner()) = 3.5;
+    live.inv
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(36i16, (sword, 1u8, Vec::new()));
+    let live = std::sync::Arc::new(live);
+    clients()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(live.clone());
+
+    let written = write_all_playerdata_dat(&dir).expect("playerdata export").0;
+    clients()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|c| c.eid != 9501);
+    assert!(written >= 1, "the online player was written: {written}");
+
+    let bytes = std::fs::read(dir.join("playerdata").join(playerdata_file_name(&uuid)))
+        .expect("playerdata bytes");
+    let (recorded, save, _) = playerdata_from_bytes(&bytes).expect("playerdata record");
+    assert_eq!(recorded, Some(uuid), "the record names the live player");
+    assert_eq!(save.position.0, DimId::Nether, "the live dimension");
+    assert_eq!(
+        (save.position.1, save.position.2, save.position.3),
+        (100.5, 70.0, -200.5),
+        "the live position, not the disconnect snapshot"
+    );
+    assert_eq!(save.health, 17.0, "the live health");
+    assert_eq!(save.food, 11, "the live food");
+    assert_eq!(save.absorption, 6.0, "the live absorption");
+    assert_eq!(save.gamemode, 1, "the live gamemode");
+    assert_eq!(save.xp_total, 55, "the live experience total");
+    assert_eq!(
+        save.inventory.get(&36),
+        Some(&(sword, 1u8, Vec::new())),
+        "the live hotbar"
+    );
+
+    anvil_lock(saved_players()).remove(&uuid);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

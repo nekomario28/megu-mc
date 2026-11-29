@@ -450,6 +450,23 @@ fn anvil_region_coords(path: &std::path::Path) -> Result<(i32, i32), String> {
     Ok((rx, rz))
 }
 
+/// `RegionFile.getTimestamp()`: the unix epoch second a 1.21.1 server stamps into
+/// a slot's timestamp entry — on a write and on `RegionFile.clear` alike.
+///
+/// `border_now_ms` is the *world-border* clock: milliseconds elapsed since a
+/// process-local `Instant` epoch. Dividing it by 1000 gives 0 for the first
+/// second of uptime and process-relative seconds after that, so as a region
+/// timestamp it was both non-vanilla and indistinguishable from an empty slot
+/// (whose timestamp entry is all zeroes) whenever a save ran early.
+fn anvil_region_timestamp() -> u32 {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(since) => since.as_secs().min(u64::from(u32::MAX)) as u32,
+        // A clock set before 1970 cannot reproduce vanilla's counter; 1 still
+        // keeps `clear`'s stamp distinguishable from the empty-slot encoding.
+        Err(_) => 1,
+    }
+}
+
 fn anvil_decompress(compression: u8, payload: &[u8]) -> Result<Vec<u8>, String> {
     let limit = (ANVIL_CHUNK_NBT_BUDGET as u64) + 1;
     let mut out = Vec::new();
@@ -3903,7 +3920,7 @@ fn anvil_write_entity_regions(
             .or_default()
             .insert((cx, cz));
     }
-    let timestamp = (border_now_ms() / 1000).min(u64::from(u32::MAX)) as u32;
+    let timestamp = anvil_region_timestamp();
     let mut files = 0usize;
     let mut records = 0usize;
     let mut stored: HashSet<(DimId, i32, i32)> = HashSet::new();
@@ -4112,7 +4129,7 @@ fn export_anvil_world_with_options(
     // `data/*.dat` next to `level.dat`: one directory per dimension, each holding the
     // SavedData documents it carried, stamped to the release this export writes.
     anvil_write_saved_data(out_dir, options)?;
-    let timestamp = (border_now_ms() / 1000).min(u64::from(u32::MAX)) as u32;
+    let timestamp = anvil_region_timestamp();
     // Snapshot the overlay once: no `world()` borrow crosses a worldgen call.
     let snapshot: HashMap<DimChunkKey, HashMap<u32, u32>> = world().snapshot();
     let by_region = anvil_overlay_regions(&snapshot);
@@ -5107,8 +5124,69 @@ fn playerdata_from_bytes(bytes: &[u8]) -> Result<AnvilPlayerdataRecord, String> 
     Ok((recorded, playerdata_from_nbt(&root)?, extras))
 }
 
-/// Write one player's `.dat`: staged temp + fsync + atomic rename, the same
-/// discipline `write_level_dat_rotating`/`anvil_atomic_write` give `level.dat`.
+/// The sibling generation names one `playerdata/<uuid>.dat` owns: `<uuid>.dat`
+/// is live, `<uuid>.dat_old` is the previous committed write (vanilla's
+/// `level.dat_old` convention applied per player), `<uuid>.dat.corrupt` is a
+/// file the loader refused to parse, and `<uuid>.dat.tmp` is the staging name
+/// `anvil_recover_world_staging` sweeps after a crash.
+const PLAYERDATA_BACKUP_SUFFIX: &str = "_old";
+const PLAYERDATA_CORRUPT_SUFFIX: &str = ".corrupt";
+/// Bound on the quarantine suffix search; a directory that already holds this
+/// many copies of one player's rejects is not a state worth renaming into.
+const PLAYERDATA_CORRUPT_ATTEMPTS: u32 = 256;
+
+/// `<uuid>.dat` -> `<uuid>.dat_old`.
+fn playerdata_backup_path(path: &std::path::Path) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(PLAYERDATA_BACKUP_SUFFIX);
+    std::path::PathBuf::from(name)
+}
+
+/// The file name one generation of a player's record carries, for diagnostics.
+fn playerdata_generation_name(uuid: &[u8; 16], backup: bool) -> String {
+    let live = playerdata_file_name(uuid);
+    if backup {
+        format!("{live}{PLAYERDATA_BACKUP_SUFFIX}")
+    } else {
+        live
+    }
+}
+
+/// Move one unparseable playerdata file aside instead of dropping it: the bytes
+/// are the only evidence of what went wrong, and leaving them under the live
+/// name would let the next save rotate the bad file over a good `.dat_old`.
+fn playerdata_quarantine(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    for attempt in 0..PLAYERDATA_CORRUPT_ATTEMPTS {
+        let mut name = path.as_os_str().to_owned();
+        name.push(PLAYERDATA_CORRUPT_SUFFIX);
+        if attempt > 0 {
+            name.push(format!(".{attempt}"));
+        }
+        let target = std::path::PathBuf::from(name);
+        if target.exists() {
+            continue;
+        }
+        std::fs::rename(path, &target).map_err(|e| {
+            format!(
+                "cannot quarantine {} as {}: {e}",
+                path.display(),
+                target.display()
+            )
+        })?;
+        return Ok(target);
+    }
+    Err(format!(
+        "cannot quarantine {}: every {PLAYERDATA_CORRUPT_SUFFIX} name is taken",
+        path.display()
+    ))
+}
+
+/// Write one player's `.dat` with the rotation `write_level_dat_rotating` gives
+/// `level.dat`: the new bytes are staged as `<uuid>.dat.tmp` (fsynced), an
+/// existing `<uuid>.dat` becomes `<uuid>.dat_old`, then the staged file takes
+/// the live name. A crash at any step leaves a complete file under one of the
+/// three names, and a failed final rename puts the rotated file back rather than
+/// leaving the player with nothing.
 fn write_playerdata_dat(
     world_dir: &std::path::Path,
     uuid: &[u8; 16],
@@ -5125,22 +5203,99 @@ fn write_playerdata_dat(
         ));
     }
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    anvil_atomic_write(
+    playerdata_write_rotating(
         &dir.join(playerdata_file_name(uuid)),
         &playerdata_to_bytes(uuid, save)?,
     )
+}
+
+/// Rotate then stage-and-rename, the two halves of
+/// `write_level_dat_rotating`'s discipline applied to one player file: the
+/// previous `<path>` moves to `<path>_old`, the new bytes go through
+/// `anvil_atomic_write` (fsynced `.tmp` staging, rename, parent fsync). A crash
+/// at any step leaves a complete file under one of the three names; a failed
+/// write puts the rotated file back rather than leaving the player with none,
+/// and a rollback that fails as well is reported instead of swallowed.
+fn playerdata_write_rotating(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    if !path.exists() {
+        return anvil_atomic_write(path, bytes);
+    }
+    let backup = playerdata_backup_path(path);
+    std::fs::rename(path, &backup).map_err(|e| {
+        format!(
+            "cannot rotate {} to {}: {e}",
+            path.display(),
+            backup.display()
+        )
+    })?;
+    match anvil_atomic_write(path, bytes) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let rollback = std::fs::rename(&backup, path).err();
+            match rollback {
+                None => Err(e),
+                Some(rollback) => {
+                    let message = format!(
+                        "{e}; rollback of {} to {} failed too: {rollback}",
+                        backup.display(),
+                        path.display()
+                    );
+                    eprintln!("anvil: {message}");
+                    Err(message)
+                }
+            }
+        }
+    }
+}
+
+/// Every record a save should write: the persisted `saved_players` snapshots
+/// with each *online* player's live state merged over its own stale snapshot.
+///
+/// `saved_players` only receives a live capture on disconnect (`save_live_player_snapshot`),
+/// so a save that read it alone wrote whatever the player looked like when they
+/// last left — a `/save-all` during play persisted a position, health, food,
+/// inventory and XP the player had already outgrown. Vanilla's
+/// `PlayerList.saveAll` saves the live `ServerPlayer`, so the live `Client` is
+/// the owner here: position/dimension, health, food, saturation, exhaustion,
+/// inventory, ender chest, XP, absorption and gamemode all come from it.
+fn anvil_playerdata_records() -> Vec<([u8; 16], PlayerSave)> {
+    let mut players: std::collections::BTreeMap<[u8; 16], PlayerSave> = anvil_lock(saved_players())
+        .iter()
+        .map(|(uuid, save)| (*uuid, save.clone()))
+        .collect();
+    // Snapshot the client list before touching any per-client lock, so no
+    // other holder of `clients()` waits on `saved_players` behind us.
+    for client in client_snapshot() {
+        let inventory = anvil_lock(&client.inv).clone();
+        let mut live = PlayerSave::capture(&client, client_dim_pos(&client), &inventory);
+        // A typed bed/anchor record only exists in the persisted snapshot: the
+        // live client tracks the stand point alone, so an equal point keeps the
+        // typed target instead of flattening it to `Legacy` — the same rule
+        // `save_live_player_snapshot` applies when it stores a disconnect.
+        if let (Some(old), Some(current)) = (
+            players.get(&client.uuid).and_then(|save| save.respawn),
+            live.respawn,
+        ) {
+            if old.dim == current.dim
+                && old.position == current.position
+                && old.angle == current.angle
+            {
+                live.respawn = Some(old);
+            }
+        }
+        players.insert(client.uuid, live);
+    }
+    players.into_iter().collect()
 }
 
 /// Every live `saved_players` record flushed to `playerdata/`, returning
 /// `(written, skipped_unchanged)`. Files left from players who no longer
 /// exist stay on disk, as vanilla keeps them. A record whose NBT fingerprint
 /// still matches what the last save committed is skipped outright — no gzip
-/// re-encode, no staging write — as long as its file is still on disk.
+/// re-encode, no staging write — as long as its file is still on disk. Online
+/// players are written from their live state (see `anvil_playerdata_records`).
 fn write_all_playerdata_dat(world_dir: &std::path::Path) -> Result<(usize, usize), String> {
-    let players: Vec<([u8; 16], PlayerSave)> = anvil_lock(saved_players())
-        .iter()
-        .map(|(uuid, save)| (*uuid, save.clone()))
-        .collect();
+    let players: Vec<([u8; 16], PlayerSave)> = anvil_playerdata_records();
     let dir = world_dir.join("playerdata");
     let mut hashes = anvil_lock(anvil_playerdata_hashes());
     let mut written = 0;
@@ -5159,10 +5314,25 @@ fn write_all_playerdata_dat(world_dir: &std::path::Path) -> Result<(usize, usize
     Ok((written, skipped))
 }
 
-/// Load every `playerdata/*.dat` into `saved_players`. Symlinked or
-/// non-file entries and odd names are skipped with a diagnostic; a corrupt
-/// gzip/NBT or structurally invalid record fails the load outright — a
-/// half-restored player is worse than no load at all.
+/// Read and decode one playerdata generation. `Err` is a file that is present
+/// but cannot be turned into a `PlayerSave` — a torn gzip stream, a truncated
+/// NBT body or a record this schema refuses.
+fn playerdata_read_generation(path: &std::path::Path) -> Result<AnvilPlayerdataRecord, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    playerdata_from_bytes(&bytes)
+}
+
+/// Load every `playerdata/<uuid>.dat` into `saved_players`, falling back to the
+/// `<uuid>.dat_old` generation `playerdata_write_rotating` keeps. Symlinked or
+/// non-file entries and odd names are skipped with a diagnostic.
+///
+/// A `.dat` that will not parse is quarantined (`<uuid>.dat.corrupt`) instead of
+/// aborting the whole load, and the loader then reads that player's `.dat_old`.
+/// The rename is load-bearing rather than tidy: leaving the corrupt file under
+/// the live name would make the next save rotate it over the good `.dat_old` it
+/// is standing in for. A missing `.dat` reads `.dat_old` directly — that is
+/// exactly the state a crash between the two renames leaves behind, and unlike
+/// `level.dat_old` this file is the only copy of that player.
 fn load_all_playerdata_dat(world_dir: &std::path::Path) -> Result<usize, String> {
     let dir = world_dir.join("playerdata");
     if dir
@@ -5177,12 +5347,17 @@ fn load_all_playerdata_dat(world_dir: &std::path::Path) -> Result<usize, String>
     if !dir.is_dir() {
         return Ok(0);
     }
-    let mut loaded = 0;
     let mut entries: Vec<_> = std::fs::read_dir(&dir)
         .map_err(|e| format!("cannot list {}: {e}", dir.display()))?
         .collect::<Result<_, _>>()
         .map_err(|e| format!("cannot list {}: {e}", dir.display()))?;
     entries.sort_by_key(|e| e.file_name());
+    // Both generations per UUID: the live `.dat` and the previous `.dat_old`.
+    // Every other sibling name (`.dat.tmp`, `.dat.corrupt`, a mod's own file)
+    // is deliberately not a candidate — those are staging or evidence, never a
+    // record to restore.
+    let mut live: std::collections::BTreeMap<[u8; 16], std::path::PathBuf> = Default::default();
+    let mut previous: std::collections::BTreeMap<[u8; 16], std::path::PathBuf> = Default::default();
     for entry in entries {
         let file_type = entry
             .file_type()
@@ -5201,17 +5376,57 @@ fn load_all_playerdata_dat(world_dir: &std::path::Path) -> Result<usize, String>
         let Some(name) = name.to_str() else {
             continue;
         };
-        let Some(stem) = name.strip_suffix(".dat") else {
+        if let Some(stem) = name.strip_suffix(".dat") {
+            let Some(uuid) = playerdata_uuid_of(stem) else {
+                eprintln!("[spine] skipping malformed playerdata name {name}");
+                continue;
+            };
+            live.insert(uuid, entry.path());
+        } else if let Some(stem) = name.strip_suffix(PLAYERDATA_BACKUP_SUFFIX) {
+            let Some(stem) = stem.strip_suffix(".dat") else {
+                continue;
+            };
+            if let Some(uuid) = playerdata_uuid_of(stem) {
+                previous.insert(uuid, entry.path());
+            }
+        }
+    }
+    let candidates: std::collections::BTreeSet<[u8; 16]> =
+        live.keys().chain(previous.keys()).copied().collect();
+    let mut loaded = 0;
+    for uuid in candidates {
+        // The live generation first, then the one a save rotated aside. A first
+        // mismatch is quarantined on the way past, so the second is only skipped
+        // when the first one really did produce a record.
+        let live_path = live.get(&uuid);
+        let backup_path = previous.get(&uuid);
+        let mut found: Option<(AnvilPlayerdataRecord, String)> = None;
+        for use_backup in [false, true] {
+            if found.is_some() {
+                continue;
+            }
+            let path = if use_backup { backup_path } else { live_path };
+            let Some(path) = path else {
+                continue;
+            };
+            let name = playerdata_generation_name(&uuid, use_backup);
+            match playerdata_read_generation(path) {
+                Ok(record) => found = Some((record, name)),
+                Err(e) if !use_backup => {
+                    let quarantined = playerdata_quarantine(path)?;
+                    eprintln!(
+                        "[spine] {name}: {e}; quarantined as {} and falling back to the previous generation",
+                        quarantined.display()
+                    );
+                }
+                Err(e) => {
+                    eprintln!("[spine] {name}: {e}; no usable generation for this player")
+                }
+            }
+        }
+        let Some(((recorded, save, extras), name)) = found else {
             continue;
         };
-        let Some(uuid) = playerdata_uuid_of(stem) else {
-            eprintln!("[spine] skipping malformed playerdata name {name}");
-            continue;
-        };
-        let bytes = std::fs::read(entry.path())
-            .map_err(|e| format!("cannot read {}: {e}", entry.path().display()))?;
-        let (recorded, save, extras) =
-            playerdata_from_bytes(&bytes).map_err(|e| format!("{name}: {e}"))?;
         if recorded.is_some_and(|recorded| recorded != uuid) {
             eprintln!("[spine] {name}: NBT UUID does not match file name; keeping the file name");
         }
@@ -5233,8 +5448,9 @@ fn load_all_playerdata_dat(world_dir: &std::path::Path) -> Result<usize, String>
 /// applied exactly as `import_anvil_world` + `apply_anvil_import` do; an empty
 /// or missing directory is created and stamped with a fresh `level.dat` so the
 /// world is valid before the first autosave ever runs. Its `playerdata/*.dat`
-/// records are then folded into `saved_players` — a corrupt file fails the
-/// load closed rather than silently dropping a player.
+/// records are then folded into `saved_players`, a record that will not parse
+/// quarantined and read from its `.dat_old` generation instead of dropping the
+/// player or failing every other player's restore.
 fn live_anvil_load_dir(dir: &std::path::Path) -> Result<AnvilLoadSummary, String> {
     // Fold any interrupted rotation/staging back into a clean tree first: a
     // crash that left `level.dat_new` or a `*.tmp` orphan is repaired before
@@ -5285,7 +5501,7 @@ fn live_anvil_save_dir(dir: &std::path::Path) -> Result<AnvilSaveSummary, String
         &anvil_level_dat_from_state(level_name, ANVIL_DATA_VERSION),
     )?;
     summary.level_written = true;
-    let timestamp = (border_now_ms() / 1000).min(u64::from(u32::MAX)) as u32;
+    let timestamp = anvil_region_timestamp();
     // Snapshot the overlay once: no `world()` borrow crosses a worldgen call.
     let snapshot: HashMap<DimChunkKey, HashMap<u32, u32>> = world().snapshot();
     let by_region = anvil_overlay_regions(&snapshot);
@@ -5937,7 +6153,7 @@ fn flush_single_chunk_to_anvil_dir_outcome(
             outcome.skipped_unchanged = true;
             return Ok(outcome);
         }
-        let timestamp = (border_now_ms() / 1000).min(u64::from(u32::MAX)) as u32;
+        let timestamp = anvil_region_timestamp();
         let mut updates = HashMap::new();
         updates.insert(
             (cx, cz),
@@ -7913,21 +8129,33 @@ mod anvil_io_tests {
         let dir = anvil_tmp_dir("playerdata-bad");
         let playerdata = dir.join("playerdata");
         std::fs::create_dir_all(&playerdata).unwrap();
-        // Corrupt gzip in a well-named file fails the load closed.
-        std::fs::write(
-            playerdata.join("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.dat"),
-            b"not gzip at all",
-        )
-        .unwrap();
+        // Corrupt gzip in a well-named file is quarantined, not adopted and not
+        // fatal: the bytes stay on disk and the load keeps going.
+        let corrupt = playerdata.join("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.dat");
+        std::fs::write(&corrupt, b"not gzip at all").unwrap();
         // A traversal-shaped name is skipped outright.
         std::fs::write(playerdata.join("..%2f..%2fetc%2fpasswd.dat"), b"x").unwrap();
-        assert!(
-            load_all_playerdata_dat(&dir).is_err(),
-            "corrupt .dat fails closed"
+        assert_eq!(
+            load_all_playerdata_dat(&dir).unwrap(),
+            0,
+            "a corrupt .dat restores nobody and fails nobody else"
         );
         assert!(anvil_lock(saved_players()).is_empty());
-        // Remove the corrupt file; the malformed name stays and is skipped.
-        std::fs::remove_file(playerdata.join("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.dat")).unwrap();
+        assert!(
+            !corrupt.exists(),
+            "the corrupt file no longer holds the live name"
+        );
+        assert!(
+            playerdata
+                .join("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.dat.corrupt")
+                .is_file(),
+            "the corrupt bytes are kept as evidence"
+        );
+        // Remove the quarantined copy; the malformed name stays and is skipped.
+        std::fs::remove_file(
+            playerdata.join("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.dat.corrupt"),
+        )
+        .unwrap();
         // A malformed uuid name is skipped rather than misfiled.
         std::fs::write(playerdata.join("not-a-uuid.dat"), b"x").unwrap();
         assert_eq!(load_all_playerdata_dat(&dir).unwrap(), 0);
@@ -9030,6 +9258,12 @@ mod anvil_lossless_tests {
     /// schema does not own — mod attachments and vanilla metadata alike.
     #[test]
     fn playerdata_roundtrip_preserves_unknown_root_nbt() {
+        // The save merges every live `clients()` record over `saved_players`, so
+        // an exact `(written, skipped)` count needs the isolated child: a client
+        // another test in this process has registered would add its own record.
+        if test_support::isolated_world_test() {
+            return;
+        }
         let _f = LosslessFixture::new();
         let dir = tmp_dir("player-extras");
         let uuid = [0x42u8; 16];
