@@ -454,3 +454,108 @@ fn baked_faces_without_ambient_occlusion_keep_one_flat_light() {
     assert_eq!(face.light, [own; 4]);
     assert_eq!(face.ao, [megu_client_mesh::AO_LEVEL_OPEN; 4]);
 }
+
+/// `models/block/scaffolding_unstable.json` from the 1.21.1 client jar, byte
+/// for byte: 14 elements, and the four bottom-slab `down` faces name
+/// `"cullface": "bottom"` — the only unknown cull direction in the whole jar.
+/// `block/block` keeps only the `gui_light` the baker reads; its `display`
+/// transforms never reach a quad.
+const SCAFFOLDING_UNSTABLE: &str = r##"{"parent":"block/block","textures":{"particle":"block/scaffolding_top","top":"block/scaffolding_top","side":"block/scaffolding_side","bottom":"block/scaffolding_bottom"},"elements":[{"from":[0,15.99,0],"to":[16,16,16],"faces":{"up":{"texture":"#top","cullface":"up"},"down":{"texture":"#top","uv":[0,16,16,0]}}},{"from":[0,0,0],"to":[2,16,2],"faces":{"north":{"texture":"#side","cullface":"north"},"east":{"texture":"#side"},"south":{"texture":"#side"},"west":{"texture":"#side","cullface":"west"},"down":{"texture":"#bottom","cullface":"down"}}},{"from":[0,0,14],"to":[2,16,16],"faces":{"north":{"texture":"#side"},"east":{"texture":"#side"},"south":{"texture":"#side","cullface":"south"},"west":{"texture":"#side","cullface":"west"},"down":{"texture":"#bottom","cullface":"down"}}},{"from":[14,0,14],"to":[16,16,16],"faces":{"north":{"texture":"#side"},"east":{"texture":"#side","cullface":"east"},"south":{"texture":"#side","cullface":"south"},"west":{"texture":"#side"},"down":{"texture":"#bottom","cullface":"down"}}},{"from":[14,0,0],"to":[16,16,2],"faces":{"north":{"texture":"#side","cullface":"north"},"east":{"texture":"#side","cullface":"east"},"south":{"texture":"#side"},"west":{"texture":"#side"},"down":{"texture":"#bottom","cullface":"down"}}},{"from":[2,14,0],"to":[14,16,2],"faces":{"north":{"texture":"#side","cullface":"north"},"south":{"texture":"#side","uv":[2,2,14,4]},"down":{"texture":"#bottom"}}},{"from":[2,14,14],"to":[14,16,16],"faces":{"north":{"texture":"#side","uv":[14,0,2,2]},"south":{"texture":"#side","cullface":"south"},"down":{"texture":"#bottom"}}},{"from":[14,14,2],"to":[16,16,14],"faces":{"east":{"texture":"#side","uv":[14,0,2,2],"cullface":"east"},"west":{"texture":"#side","uv":[14,2,2,4]},"down":{"texture":"#bottom"}}},{"from":[0,14,2],"to":[2,16,14],"faces":{"east":{"texture":"#side"},"west":{"texture":"#side","uv":[14,0,2,2],"cullface":"west"},"down":{"texture":"#bottom"}}},{"from":[0,1.99,0],"to":[16,2,16],"faces":{"up":{"texture":"#top"},"down":{"uv":[0,16,16,0],"texture":"#top"}}},{"from":[2,0,0],"to":[14,2,2],"faces":{"north":{"texture":"#side","uv":[2,0,14,2],"cullface":"north"},"south":{"texture":"#side","uv":[2,2,14,4]},"down":{"texture":"#bottom","cullface":"bottom"}}},{"from":[2,0,14],"to":[14,2,16],"faces":{"north":{"texture":"#side","uv":[14,0,2,2]},"south":{"texture":"#side","uv":[2,0,14,2],"cullface":"south"},"down":{"texture":"#bottom","cullface":"bottom"}}},{"from":[14,0,2],"to":[16,2,14],"faces":{"east":{"texture":"#side","uv":[14,0,2,2],"cullface":"east"},"west":{"texture":"#side","uv":[14,2,2,4]},"down":{"texture":"#bottom","cullface":"bottom"}}},{"from":[0,0,2],"to":[2,2,14],"faces":{"east":{"texture":"#side","uv":[2,0,14,2]},"west":{"texture":"#side","uv":[14,0,2,2],"cullface":"west"},"down":{"texture":"#bottom","cullface":"bottom"}}}]}"##;
+
+fn scaffolding_cache() -> BakedBlockStateCache {
+    let layers = vec![vec![
+        entry(
+            "assets/minecraft/blockstates/scaffolding.json",
+            r##"{"variants":{"bottom=false":{"model":"minecraft:block/scaffolding_stable"},"bottom=true":{"model":"minecraft:block/scaffolding_unstable"}}}"##,
+        ),
+        entry(
+            "assets/minecraft/models/block/block.json",
+            r##"{"gui_light":"side"}"##,
+        ),
+        entry(
+            "assets/minecraft/models/block/scaffolding_unstable.json",
+            SCAFFOLDING_UNSTABLE,
+        ),
+        entry(
+            "assets/minecraft/models/block/scaffolding_stable.json",
+            &cube_model("minecraft:block/scaffolding_top"),
+        ),
+    ]];
+    BakedBlockStateCache::new(
+        VanillaBlockModelCatalog::new(layers),
+        vec![
+            "minecraft:scaffolding[bottom=true,waterlogged=false]".into(),
+            "minecraft:scaffolding[bottom=false,waterlogged=false]".into(),
+        ],
+    )
+}
+
+/// Audit NFB-1: an unknown `cullface` name is a *silent* no-cull in Vanilla
+/// (`BlockElementFace.Deserializer` reads it through `EnumLookup`, whose
+/// mapping function returns `null` on a miss). The whole state must still
+/// bake, so `scaffolding[bottom=true]` cannot fall back to `BlockShape::Cube`
+/// and be drawn as a planks cube by the greedy lane.
+#[test]
+fn scaffolding_unstable_unknown_cullface_still_bakes_a_non_cube_model() {
+    let mut cache = scaffolding_cache();
+    let quads: Vec<_> = cache
+        .baked_quads_at(0, [0; 3])
+        .expect("scaffolding[bottom=true] must bake")
+        .collect();
+    assert_eq!(quads.len(), 48, "14 elements, 48 faces, no schema rejection");
+    assert!(
+        quads.iter().any(|quad| quad
+            .texture
+            .ends_with("block/scaffolding_bottom")),
+        "the bottom-plate texture reaches the bake"
+    );
+
+    // The four `"cullface": "bottom"` faces are the bottom plates' `down`
+    // faces at y=0; the corner posts keep their real `down` cull beside them.
+    let at_floor = |quad: &megu_client_mesh::BakedModelQuad| {
+        quad.normal[1] < -0.9999 && quad.positions.iter().all(|position| position[1] == 0.0)
+    };
+    let floor: Vec<_> = quads.iter().copied().filter(|quad| at_floor(quad)).collect();
+    assert_eq!(floor.len(), 8, "four post soles and four bottom plates");
+    let unculled = floor
+        .iter()
+        .filter(|quad| quad.cullface.is_none())
+        .count();
+    assert_eq!(
+        unculled, 4,
+        "an unknown cullface drops the cull instead of the model"
+    );
+    assert_eq!(
+        floor
+            .iter()
+            .filter(|quad| quad.cullface == Some(Direction::Down))
+            .count(),
+        4,
+        "the known `down` culls on the corner posts are preserved"
+    );
+
+    assert!(cache.is_non_cube_baked(0));
+    assert_eq!(
+        cache.baked_quads_at(1, [0; 3]).expect("stable model").count(),
+        6,
+        "bottom=false still resolves the full-cube stable model"
+    );
+
+    // End to end: the section uses the baked lane for the whole 48-quad model
+    // rather than emitting one greedy cube.
+    let mut section = Section::filled(Block::AIR, Light::new(0, 15));
+    section.set(
+        4,
+        4,
+        4,
+        Block {
+            flags: CUTOUT,
+            ..Block::AIR
+        },
+        Light::new(0, 15),
+    );
+    let (greedy, baked) = mesh_section_with_baked_models(&section.view(), [0; 3], &mut cache);
+    assert!(greedy.is_empty(), "no full-cube fallback lane");
+    assert_eq!(baked.len(), 48);
+    assert!(baked.iter().all(|face| face.layer == Layer::Cutout));
+}

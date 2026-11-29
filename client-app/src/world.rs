@@ -20,7 +20,7 @@ use megu_client_mesh::{
     CompressedSection, DirectionBuckets, FLUID_TINTED, FaceVisibility, LAVA, LIGHT_BYTES, Layer,
     Light, MeshCache, MissingNeighbor, NO_FLUID, OPAQUE, Quad, ReleasedMeshMeta, RenderRegions,
     SAME_STATE_CULL, SECTION_CELLS, SOLID, Section, SectionBlocks, SectionCoord, SectionGraph,
-    TINTED, TRANSLUCENT, WATER, section_index,
+    TINTED, TRANSLUCENT, WATER, WATERLOGGED, section_index,
 };
 use megu_kernel::occlusion_table::{CoalescedLightQueue, QueuedLightEdit};
 use megu_kernel::skeletal_anim::{
@@ -145,6 +145,9 @@ pub fn sort_translucent(quads: &[Quad], camera: [f32; 3]) -> Result<Vec<u32>, i3
 
 const FLAG_AIR: u8 = 1;
 const FLAG_SOLID: u8 = 8;
+/// `flag_bits.fluid`: `BlockState.getFluidState()` is non-empty — a liquid,
+/// `waterlogged=true`, kelp, seagrass or the bubble column.
+const FLAG_FLUID: u8 = 16;
 
 #[derive(Clone, Copy, Debug)]
 struct LocalBox {
@@ -858,7 +861,7 @@ impl BlockTable {
             let (block, fluid) = classify_parsed_state(
                 state as u32,
                 base,
-                short,
+                name,
                 flag,
                 full_sides,
                 collision,
@@ -917,19 +920,31 @@ impl BlockTable {
     pub fn from_json_file(path: &Path) -> Result<Self, String> {
         let raw =
             std::fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-        let mut table = Self::from_json_bytes(&raw)?;
+        // The sibling registry manifest turns every state name property
+        // complete, and classification reads state properties out of that name
+        // (`redstone_wire[power=…]`), so it has to be merged first.
+        let blocks_raw = path
+            .parent()
+            .map(|dir| dir.join("blocks_1211.json"))
+            .filter(|blocks_path| blocks_path.is_file())
+            .map(|blocks_path| {
+                std::fs::read(&blocks_path)
+                    .map_err(|e| format!("failed to read {}: {e}", blocks_path.display()))
+            })
+            .transpose()?;
+        let mut table = Self::from_json_bytes_with_registry(&raw, blocks_raw.as_deref())?;
         table.source_path = Some(path.to_path_buf());
-        if let Some(blocks_path) = path.parent().map(|dir| dir.join("blocks_1211.json")) {
-            if blocks_path.is_file() {
-                let blocks_raw = std::fs::read(&blocks_path)
-                    .map_err(|e| format!("failed to read {}: {e}", blocks_path.display()))?;
-                enrich_state_names_from_blocks_json(&mut table.state_names, &blocks_raw)?;
-            }
-        }
         Ok(table)
     }
 
     pub fn from_json_bytes(raw: &[u8]) -> Result<Self, String> {
+        Self::from_json_bytes_with_registry(raw, None)
+    }
+
+    fn from_json_bytes_with_registry(
+        raw: &[u8],
+        blocks_json: Option<&[u8]>,
+    ) -> Result<Self, String> {
         let parsed = parse_block_states_json(raw)?;
         let count = parsed.flags.len();
         if count == 0 || parsed.full_sides.len() != count || parsed.collision_shapes.len() != count
@@ -947,6 +962,9 @@ impl BlockTable {
                 base_ids[idx] = *base;
             }
         }
+        if let Some(blocks_json) = blocks_json {
+            enrich_state_names_from_blocks_json(&mut owned_names, blocks_json)?;
+        }
 
         let mut mesh_blocks = Vec::with_capacity(count);
         let mut fluid_cells = Vec::with_capacity(count);
@@ -954,13 +972,12 @@ impl BlockTable {
 
         for idx in 0..count {
             let name = owned_names[idx].as_str();
-            let short = name.strip_prefix("minecraft:").unwrap_or(name);
             let flag = parsed.flags[idx];
             air_mask.push(flag & FLAG_AIR != 0);
             let (block, cell) = classify_parsed_state(
                 idx as u32,
                 base_ids[idx],
-                short,
+                name,
                 flag,
                 parsed.full_sides[idx] & ALL_FACES,
                 &parsed.collision_shapes[idx],
@@ -1359,6 +1376,10 @@ fn foliage_tint_kind(name: &str) -> bool {
             | "dark_oak_leaves"
             | "mangrove_leaves"
             | "vine"
+            // `BlockColors`' `k` lambda: `tintIndex 0` is white, every other
+            // index is `BiomeColors.getAverageFoliageColor`. `flowerbed_*`
+            // marks only its stems `tintindex 1`, so just those quads tint.
+            | "pink_petals"
     )
 }
 
@@ -1368,21 +1389,68 @@ fn block_tint(name: &str) -> (u32, bool) {
         "birch_leaves" => (0x80a755, false),
         "spruce_leaves" => (0x619961, false),
         "lily_pad" => (0x208030, false),
-        "grass_block" | "short_grass" | "tall_grass" | "fern" | "large_fern" | "sugar_cane" => {
-            (0x79c05a, true)
-        }
+        // `potted_fern` shares `BlockColors`' grass lambda with `grass_block`,
+        // `fern` and `short_grass`, including `GrassColor.getDefaultColor`.
+        "grass_block"
+        | "short_grass"
+        | "tall_grass"
+        | "fern"
+        | "large_fern"
+        | "potted_fern"
+        | "sugar_cane" => (0x79c05a, true),
         _ if foliage_tint_kind(name) => (0x59ae30, true),
         _ => (0, false),
     }
 }
 
+/// Value of one property in a canonical, property-complete state name
+/// (`minecraft:redstone_wire[east=none,…,power=7,…]`). Property-complete
+/// names only exist once `blocks_1211.json` has been merged.
+fn state_property<'a>(state_name: &'a str, key: &str) -> Option<&'a str> {
+    let (_, properties) = state_name.split_once('[')?;
+    properties.strip_suffix(']')?.split(',').find_map(|pair| {
+        let (name, value) = pair.split_once('=')?;
+        (name == key).then_some(value)
+    })
+}
+
+/// Vanilla `RedStoneWireBlock`'s 16 power colours. `BlockColors` registers
+/// `redstone_wire` against the `POWER` property and against a lambda that
+/// returns `RedStoneWireBlock.getColorForPower(state.getValue(POWER))`, and
+/// that table is built in `RedStoneWireBlock.a(exc[])` as
+/// `f = power / 15f`, `r = f*0.6 + (f > 0 ? 0.4 : 0.3)`,
+/// `g = clamp(f²*0.7 - 0.5, 0, 1)`, `b = clamp(f²*0.6 - 0.7, 0, 1)`, packed
+/// by `Mth.color` → `Mth.floor(c * 255f)` per channel in `f32`.
+/// Power 0 is `#4C0000`, power 15 `#FF3200`.
+fn redstone_wire_power_tint(power: u8) -> u32 {
+    let f = f32::from(power.min(15)) / 15.0;
+    let r = f * 0.6 + if power > 0 { 0.4 } else { 0.3 };
+    let g = (f * f * 0.7 - 0.5).clamp(0.0, 1.0);
+    let b = (f * f * 0.6 - 0.7).clamp(0.0, 1.0);
+    let channel = |component: f32| (component * 255.0) as u32;
+    (channel(r) << 16) | (channel(g) << 8) | channel(b)
+}
+
+/// Per-state tint plus whether the biome colormap may override it. Everything
+/// but the power gradient comes from [`block_tint`].
+fn state_tint(short: &str, state_name: &str) -> (u32, bool) {
+    if short == "redstone_wire" {
+        // A state without the property (coarse tables only) stays untinted
+        // rather than borrowing another power's colour.
+        let power = state_property(state_name, "power").and_then(|value| value.parse::<u8>().ok());
+        return (power.map_or(0, redstone_wire_power_tint), false);
+    }
+    block_tint(short)
+}
+
 /// Classify one `block_states_1211.json` row into its mesh block and fluid
-/// cell. Air rows get the air block and an empty cell; water/lava rows share
-/// [`fluid_block_and_cell`] with the builtin table.
+/// cell. `state_name` is the canonical name, with properties when the sibling
+/// registry manifest supplied them. Air rows get the air block and an empty
+/// cell; water/lava rows share [`fluid_block_and_cell`] with the builtin table.
 fn classify_parsed_state(
     sid: u32,
     base_id: u32,
-    short: &str,
+    state_name: &str,
     flag: u8,
     full_sides: u8,
     collision_shapes: &[u16],
@@ -1391,6 +1459,8 @@ fn classify_parsed_state(
     if flag & FLAG_AIR != 0 {
         return (Block::AIR, FluidCell::default());
     }
+    let base = block_state_base_name(state_name);
+    let short = base.strip_prefix("minecraft:").unwrap_or(base);
     if short == "water" || short == "lava" {
         let level = sid.saturating_sub(base_id).min(15) as u8;
         return fluid_block_and_cell(sid, level, short == "water");
@@ -1404,34 +1474,46 @@ fn classify_parsed_state(
         || short == "honey_block"
         || short == "tinted_glass"
         || short == "nether_portal";
-    let (tint, _) = block_tint(short);
+    let (tint, _) = state_tint(short, state_name);
     let tint_flag = if tint != 0 { TINTED } else { 0 };
+    // `flag & FLAG_FLUID` is Vanilla's `BlockState.getFluidState()` being
+    // non-empty: the `waterlogged` families (slabs, stairs, fences, panes,
+    // bars, chains, candles, sea pickles, ladders, scaffolding, leaves,
+    // coral…), plus kelp, seagrass and the bubble column. Water and lava took
+    // the level arm above, so this arm always means a full source inside the
+    // block, whose own flags and render shape stay intact — `Block::fluid()`
+    // reports the water and `with_shape` stores the shape beside it.
+    let (fluid_flags, fluid_tint) = if flag & FLAG_FLUID != 0 {
+        (WATERLOGGED | FLUID_TINTED, 0x3f76e4)
+    } else {
+        (0, 0)
+    };
 
     let block = if is_translucent {
         Block {
             state_id: sid,
             tint,
-            flags: TRANSLUCENT | SAME_STATE_CULL | tint_flag,
+            flags: TRANSLUCENT | SAME_STATE_CULL | tint_flag | fluid_flags,
             occlusion: 0,
             fluid_kind: NO_FLUID,
             fluid_level: 0,
-            fluid_tint: 0,
+            fluid_tint,
         }
     } else if full_sides == ALL_FACES && flag & FLAG_SOLID != 0 && !short.contains("glass") {
         Block {
             state_id: sid,
             tint,
-            flags: OPAQUE | tint_flag,
+            flags: OPAQUE | tint_flag | fluid_flags,
             occlusion: ALL_FACES,
             fluid_kind: NO_FLUID,
             fluid_level: 0,
-            fluid_tint: 0,
+            fluid_tint,
         }
     } else {
         Block {
             state_id: sid,
             tint,
-            flags: CUTOUT | tint_flag,
+            flags: CUTOUT | tint_flag | fluid_flags,
             occlusion: if short.contains("glass") || short.ends_with("_leaves") {
                 0
             } else {
@@ -1439,7 +1521,7 @@ fn classify_parsed_state(
             },
             fluid_kind: NO_FLUID,
             fluid_level: 0,
-            fluid_tint: 0,
+            fluid_tint,
         }
     };
     let shape = classify_render_shape(short, shapes, collision_shapes);
@@ -7834,6 +7916,238 @@ mod tests {
             block_entity_visual_from("bed", "", None, None, 0),
             BlockEntityVisualState::Bed { color: 14 }
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // NFB-2 / NFB-3: state-property tints and waterlogged fluid cells
+    // -----------------------------------------------------------------------
+
+    fn redstone_wire_rows() -> String {
+        let zeros = vec!["0"; 16].join(",");
+        let empty = vec!["[]"; 16].join(",");
+        format!(
+            r#"{{"blocks":[["minecraft:redstone_wire",0,16]],"flags":[{zeros}],
+                "full_sides":[{zeros}],"shapes":[{{"min":[0,0,0],"max":[1,1,1]}}],
+                "collision_shapes":[{empty}]}}"#
+        )
+    }
+
+    fn redstone_wire_registry() -> String {
+        r#"[{"name":"redstone_wire","minStateId":0,"maxStateId":15,
+            "states":[{"name":"power","type":"integer","num_values":16,
+            "values":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]}]}]"#
+            .to_string()
+    }
+
+    /// Vanilla 1.21.1 `RedStoneWireBlock` power colours: `BlockColors`
+    /// registers `redstone_wire` with `fhq.f` →
+    /// `RedStoneWireBlock.getColorForPower(state.getValue(POWER))`, whose
+    /// `k`-pair builds `f = power/15f`, `r = f*0.6 + (f > 0 ? 0.4 : 0.3)`,
+    /// `g = clamp(f²*0.7 - 0.5, 0, 1)`, `b = clamp(f²*0.6 - 0.7, 0, 1)` and
+    /// packs through `Mth.color`'s `Mth.floor(c * 255f)`.
+    const REDSTONE_POWER_COLORS: [u32; 16] = [
+        0x4c0000, 0x700000, 0x7a0000, 0x840000, 0x8e0000, 0x990000, 0xa30000, 0xad0000, 0xb70000,
+        0xc10000, 0xcc0000, 0xd60000, 0xe00000, 0xea0600, 0xf41b00, 0xff3200,
+    ];
+
+    #[test]
+    fn redstone_wire_power_gradient_matches_the_vanilla_sixteen_entries() {
+        let table = BlockTable::from_json_bytes_with_registry(
+            redstone_wire_rows().as_bytes(),
+            Some(redstone_wire_registry().as_bytes()),
+        )
+        .expect("fixture must load");
+        assert_eq!(
+            table.state_name(7),
+            Some("minecraft:redstone_wire[power=7]"),
+            "the fixture narrows the state name to the property under test"
+        );
+        for (power, &expected) in REDSTONE_POWER_COLORS.iter().enumerate() {
+            let block = table.mesh_block(power as u32);
+            assert_eq!(block.flags & TINTED, TINTED, "power {power} must tint");
+            assert_eq!(
+                block.tint, expected,
+                "power {power}: the Vanilla table value must land on the mesh block"
+            );
+            // The gradient is a constant table, not a biome sample: the ring
+            // must never overwrite it with colormap output.
+            assert_eq!(table.biome_tint_kind(power as u32), None);
+            assert_eq!(table.mesh_block_for_biome(power as u32, 39).tint, expected);
+        }
+        assert_eq!(table.mesh_block(0).tint, 0x4c0000, "unpowered is #4C0000");
+        assert_eq!(table.mesh_block(15).tint, 0xff3200, "full power is #FF3200");
+    }
+
+    #[test]
+    fn state_property_reads_only_bracketed_pairs() {
+        assert_eq!(
+            state_property("minecraft:redstone_wire[power=12]", "power"),
+            Some("12")
+        );
+        assert_eq!(
+            state_property("minecraft:chain[axis=y,waterlogged=true]", "waterlogged"),
+            Some("true")
+        );
+        assert_eq!(state_property("minecraft:stone", "power"), None);
+        assert_eq!(state_property("minecraft:stone[axis=y]", "power"), None);
+        assert_eq!(state_property("minecraft:stone[axis=y", "axis"), None);
+    }
+
+    /// `oak_slab` rows: `flags` and `full_sides` are the real 1.21.1 values
+    /// (`type` fastest-declared, `waterlogged` fastest-varying), the shape
+    /// table is trimmed to the three boxes the render-shape classifier reads.
+    const SLAB_ROWS: &str = r#"{"blocks":[["minecraft:oak_slab",0,6]],
+        "flags":[24,8,24,8,24,8],"full_sides":[2,2,1,1,63,63],
+        "shapes":[{"min":[0,0,0],"max":[1,1,1]},
+            {"min":[0,0,0],"max":[1,0.5,1]},
+            {"min":[0,0.5,0],"max":[1,1,1]}],
+        "collision_shapes":[[1],[1],[2],[2],[0],[0]]}"#;
+
+    const SLAB_REGISTRY: &str = r#"[{"name":"oak_slab","minStateId":0,"maxStateId":5,
+        "states":[{"name":"type","values":["bottom","top","double"]},
+            {"name":"waterlogged","type":"bool"}]}]"#;
+
+    fn waterlogged_slab_table() -> BlockTable {
+        BlockTable::from_json_bytes_with_registry(
+            SLAB_ROWS.as_bytes(),
+            Some(SLAB_REGISTRY.as_bytes()),
+        )
+        .expect("fixture must load")
+    }
+
+    #[test]
+    fn waterlogged_states_carry_a_real_water_source() {
+        let table = waterlogged_slab_table();
+        assert_eq!(
+            table.state_name(0),
+            Some("minecraft:oak_slab[type=bottom,waterlogged=true]")
+        );
+        assert_eq!(
+            table.state_name(1),
+            Some("minecraft:oak_slab[type=bottom,waterlogged=false]")
+        );
+
+        let wet = table.mesh_block(0);
+        assert_ne!(wet.flags & WATERLOGGED, 0, "FLAG_FLUID is the water bit");
+        assert_ne!(wet.flags & FLUID_TINTED, 0, "water quads take the water tint");
+        assert_eq!(wet.fluid_tint, 0x3f76e4, "default water colour");
+        assert_eq!(
+            wet.shape(),
+            BlockShape::SlabBottom,
+            "the slab keeps its own shape"
+        );
+        assert_eq!(
+            table.fluid_cell(0).kind,
+            None,
+            "the physics fluid cell is deliberately untouched"
+        );
+
+        let dry = table.mesh_block(1);
+        assert_eq!(dry.flags & WATERLOGGED, 0, "no water in a dry state");
+        assert_eq!(dry.flags & FLUID_TINTED, 0);
+        assert_eq!(dry.shape(), BlockShape::SlabBottom);
+
+        // `type=double` is a full cube and still holds its source.
+        assert_eq!(table.mesh_block(4).shape(), BlockShape::Cube);
+        assert_ne!(table.mesh_block(4).flags & WATERLOGGED, 0);
+        assert_eq!(table.mesh_block(5).flags & WATERLOGGED, 0);
+    }
+
+    #[test]
+    fn waterlogged_slab_emits_water_quads_and_a_dry_slab_does_not() {
+        let table = waterlogged_slab_table();
+        let light = Light::new(0, 15);
+        let mut section = Section::filled(Block::AIR, light);
+        section.set(4, 4, 4, table.mesh_block(0), light);
+        let wet = megu_client_mesh::mesh_section(&section.view());
+        let water: Vec<_> = wet
+            .iter()
+            .filter(|quad| quad.fluid_kind == WATER && quad.layer == Layer::Fluid)
+            .collect();
+        assert!(
+            !water.is_empty(),
+            "a waterlogged bottom slab must tessellate its water"
+        );
+        assert!(
+            water
+                .iter()
+                .all(|quad| quad.state_id == 0 && quad.tint == 0x3f76e4),
+            "the water quotes the slab's state id and the water tint"
+        );
+        // The slab keeps its own cutout quads beside the water.
+        assert!(wet.iter().any(|quad| quad.layer == Layer::Cutout));
+
+        let mut dry_section = Section::filled(Block::AIR, light);
+        dry_section.set(4, 4, 4, table.mesh_block(1), light);
+        let dry = megu_client_mesh::mesh_section(&dry_section.view());
+        assert!(
+            dry.iter().all(|quad| quad.fluid_kind == NO_FLUID),
+            "a dry slab must not fake water"
+        );
+        assert!(dry.iter().any(|quad| quad.layer == Layer::Cutout));
+    }
+
+    /// The pinned asset pair, when this checkout has it: `assets/` is
+    /// generated data, so the test skips instead of failing without it. It is
+    /// the only check that the real `blocks_1211.json` property order and the
+    /// real `flags` column feed both fixes.
+    #[test]
+    fn pinned_asset_pair_feeds_waterlogging_and_the_power_gradient() {
+        let Some(dir) = kernel_asset_dirs().into_iter().find(|dir| {
+            dir.join("block_states_1211.json").is_file() && dir.join("blocks_1211.json").is_file()
+        }) else {
+            return;
+        };
+        let table = BlockTable::from_json_file(&dir.join("block_states_1211.json"))
+            .expect("pinned asset pair must load");
+        let by_name = |needle: &str| {
+            (0..table.state_count() as u32)
+                .find(|&id| table.state_name(id) == Some(needle))
+                .unwrap_or_else(|| panic!("{needle} is missing from the pinned asset"))
+        };
+
+        let dry_slab = by_name("minecraft:oak_slab[type=bottom,waterlogged=false]");
+        let wet_slab = by_name("minecraft:oak_slab[type=bottom,waterlogged=true]");
+        assert_eq!(table.mesh_block(dry_slab).flags & WATERLOGGED, 0);
+        assert_ne!(table.mesh_block(wet_slab).flags & WATERLOGGED, 0);
+        assert_eq!(
+            table.mesh_block(wet_slab).shape(),
+            BlockShape::SlabBottom,
+            "the waterlogged slab keeps its shape beside the water"
+        );
+        assert_eq!(table.mesh_block(by_name("minecraft:stone")).flags & WATERLOGGED, 0);
+
+        let mut seen = [false; 16];
+        for id in 0..table.state_count() as u32 {
+            let Some(name) = table.state_name(id) else {
+                continue;
+            };
+            if !name.starts_with("minecraft:redstone_wire[") {
+                continue;
+            }
+            let power = state_property(name, "power")
+                .expect("the power property is declared")
+                .parse::<u8>()
+                .expect("power is an integer property");
+            assert_eq!(
+                table.mesh_block(id).tint,
+                REDSTONE_POWER_COLORS[power as usize],
+                "{name}"
+            );
+            seen[power as usize] = true;
+        }
+        assert!(seen.iter().all(|&hit| hit), "all 16 powers classify");
+    }
+
+    /// `BlockColors` puts `potted_fern` on the grass lambda (the same one
+    /// `grass_block`/`fern` use) and `pink_petals` on the foliage lambda,
+    /// which answers `-1` for `tintIndex 0` and the biome foliage colour for
+    /// every other index — `flowerbed_*` marks only its stems `tintindex 1`.
+    #[test]
+    fn flower_pot_and_pink_petals_use_the_grass_and_foliage_lambdas() {
+        assert_eq!(block_tint("potted_fern"), (0x79c05a, true));
+        assert_eq!(block_tint("pink_petals"), (0x59ae30, true));
+        assert!(foliage_tint_kind("pink_petals"));
     }
 }
 

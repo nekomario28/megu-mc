@@ -85,7 +85,7 @@ pub enum ModelError {
     /// Malformed JSON (including nesting deeper than [`MAX_JSON_DEPTH`]).
     Json(JsonError),
     /// Well-formed JSON that does not match the model schema (missing
-    /// `from`, non-array `elements`, unknown `cullface`, ...).
+    /// `from`, non-array `elements`, non-string `cullface`, ...).
     Schema(String),
     /// No pack in the stack defines the requested location.
     MissingModel(String),
@@ -418,11 +418,13 @@ fn parse_element_face(value: &Json, field: &str) -> Result<ElementFace, ModelErr
     };
     let cullface = match obj.get("cullface") {
         None | Some(Json::Null) => None,
-        Some(Json::Str(name)) => Some(
-            face_index(name)
-                .ok_or_else(|| schema_err(format!("{field}.cullface is not a direction")))?
-                as u8,
-        ),
+        // Vanilla `BlockElementFace.Deserializer` reads the name and resolves
+        // it through `Direction`'s `EnumLookup`, whose `Function` returns
+        // `null` for an unknown value instead of throwing. The face then
+        // simply never culls — `models/block/scaffolding_unstable.json` ships
+        // `"cullface": "bottom"` on its four bottom-slab faces. A non-string
+        // stays a schema error.
+        Some(Json::Str(name)) => face_index(name).map(|index| index as u8),
         Some(_) => return Err(schema_err(format!("{field}.cullface must be a string"))),
     };
     let rotation_deg = match obj.get("rotation") {
