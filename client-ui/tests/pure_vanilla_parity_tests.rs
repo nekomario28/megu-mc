@@ -733,11 +733,14 @@ fn creative_panel_is_195_by_136_with_the_vanilla_grid_and_hotbar() {
 
 #[test]
 fn font_line_advance_is_nine_pixels_for_stacked_lines() {
-    assert_eq!(text_height("A", 1), 8, "single line stays one glyph tall");
-    assert_eq!(text_height("A\nB", 1), 8 + 9);
-    assert_eq!(text_height("A\nB\nC", 1), 8 + 2 * 9);
-    assert_eq!(text_height("A\nB", 2), (8 + 9) * 2);
-    assert_eq!(text_height("", 1), 8);
+    // Vanilla `Font.lineHeight` is 9 px: every line — including the first —
+    // advances a full line height, so an n-line block measures 9n, not
+    // 8 + 9(n-1). The 8 px figure is the glyph ink height, not the advance.
+    assert_eq!(text_height("A", 1), 9, "single line is one line tall");
+    assert_eq!(text_height("A\nB", 1), 2 * 9);
+    assert_eq!(text_height("A\nB\nC", 1), 3 * 9);
+    assert_eq!(text_height("A\nB", 2), 2 * 9 * 2);
+    assert_eq!(text_height("", 1), 9);
 }
 
 // ---------------------------------------------------------------------------

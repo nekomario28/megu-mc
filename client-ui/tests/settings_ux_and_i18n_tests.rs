@@ -203,7 +203,7 @@ fn experience_toggles_default_off_and_flip_two_way() {
             _ => None,
         })
         .collect();
-    assert!(texts.iter().any(|t| t.contains("3D Audio: ON")));
+    assert!(texts.iter().any(|t| t.contains("Directional Audio: ON")));
     assert!(texts.iter().all(|t| !t.contains("Perf")));
     assert!(texts.iter().all(|t| !t.contains("Realistic")));
 
@@ -226,8 +226,10 @@ fn session_snapshot_dirty_tracking_and_single_item_revert() {
     assert!(!ui.is_session_dirty());
     assert!(!ui.is_setting_dirty(SettingKey::VideoVsync));
 
-    // Two independent edits inside the same session.
+    // Two independent edits inside the same session. LOD lives in the
+    // Megu block at the bottom of the vanilla options list — scroll to it.
     click(&mut ui, WidgetId::VideoVsync, 1280, 720);
+    ui.scroll_menu(10_000);
     click(&mut ui, WidgetId::VideoLod, 1280, 720);
     assert!(ui.is_session_dirty());
     assert!(ui.is_setting_dirty(SettingKey::VideoVsync));
@@ -256,9 +258,12 @@ fn multi_step_undo_redo_and_redo_clear_on_new_edit() {
     open_settings(&mut ui);
     let opened = ui.settings_tx.opened_snapshot.clone();
 
+    // Vsync and Smooth Lighting are vanilla rows near the top; the GPU
+    // backend row sits in the Megu block at the bottom of the list.
     click(&mut ui, WidgetId::VideoVsync, 1280, 720);
-    click(&mut ui, WidgetId::VideoGpuBackend, 1280, 720);
     click(&mut ui, WidgetId::VideoSmoothLighting, 1280, 720);
+    ui.scroll_menu(10_000);
+    click(&mut ui, WidgetId::VideoGpuBackend, 1280, 720);
     assert_eq!(ui.settings_tx.undo_stack.len(), 3);
 
     ui.undo_settings();
@@ -281,9 +286,12 @@ fn multi_step_undo_redo_and_redo_clear_on_new_edit() {
     ui.undo_settings(); // empty stack: no-op, no panic.
     assert_eq!(ui.settings, opened);
 
-    // A fresh edit after undo clears the redo stack.
+    // A fresh edit after undo clears the redo stack. The list is still
+    // scrolled to the bottom from the GPU-backend click — return to the
+    // top rows first.
     ui.undo_settings();
     assert!(!ui.settings_tx.redo_stack.is_empty());
+    ui.scroll_menu(-10_000);
     click(&mut ui, WidgetId::VideoVsync, 1280, 720);
     assert!(ui.settings_tx.redo_stack.is_empty());
 }
@@ -320,6 +328,7 @@ fn discard_session_restores_snapshot_and_is_undoable() {
     let opened = ui.settings_tx.opened_snapshot.clone();
 
     click(&mut ui, WidgetId::VideoVsync, 1280, 720);
+    ui.scroll_menu(10_000);
     click(&mut ui, WidgetId::VideoLod, 1280, 720);
     assert!(ui.is_session_dirty());
 
@@ -416,6 +425,8 @@ fn language_cycler_steps_all_16_locales_with_autonyms() {
     let mut ui = UiState::new();
     open_settings(&mut ui);
     click(&mut ui, WidgetId::TabLanguage, 1280, 720);
+    // The cycler and OS-detect button live below the 16-row locale list.
+    ui.scroll_menu(10_000);
     ui.render(1280, 720); // hit_regions update on render, not on click
     assert!(has_region(&ui, WidgetId::LanguageDetectOs));
 

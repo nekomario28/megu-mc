@@ -598,7 +598,7 @@ fn seven_settings_tabs_fit_with_modern_extension_controls() {
     for &(w, h) in &HIT_SIZES {
         for tab in SettingsTab::ALL {
             ui.screen = Screen::Settings(tab);
-            let list = ui.render(w, h);
+            let _ = ui.render(w, h);
             assert_hit_regions_within_viewport(&ui.hit_regions, w, h);
             assert!(
                 ui.hit_regions
@@ -612,11 +612,20 @@ fn seven_settings_tabs_fit_with_modern_extension_controls() {
                     | SettingsTab::FairPlay
                     | SettingsTab::Controls
             );
+            // Each extension tab owns a signature widget the vanilla
+            // tabs never emit; the signature sits in the first rows, so
+            // it is reachable without scrolling at every hit size.
+            let signature = match tab {
+                SettingsTab::Shaders => Some(WidgetId::ShadersEnabled),
+                SettingsTab::Qol => Some(WidgetId::QolToolWarn),
+                SettingsTab::FairPlay => Some(WidgetId::FpMinimapMode),
+                SettingsTab::Controls => Some(WidgetId::ControlSensitivity),
+                _ => None,
+            };
             assert_eq!(
-                list.commands.iter().any(
-                    |cmd| matches!(cmd, UiCommand::Text { text, .. } if text == "MEGU ENHANCED")
-                ),
-                extension
+                signature.is_some_and(|id| ui.hit_regions.iter().any(|r| r.id == id)),
+                extension,
+                "{tab:?} @{w}x{h}"
             );
             for id in [
                 WidgetId::TabVideo,
@@ -625,6 +634,7 @@ fn seven_settings_tabs_fit_with_modern_extension_controls() {
                 WidgetId::TabQol,
                 WidgetId::TabFairPlay,
                 WidgetId::TabLanguage,
+                WidgetId::TabControls,
             ] {
                 assert!(ui.hit_regions.iter().any(|r| r.id == id));
             }
@@ -775,7 +785,10 @@ fn fps_cap_slider_cycles_and_custom_input_works() {
     });
     assert_eq!(ui.settings.video.fps_cap, 0);
 
-    // Direct numeric input: click field, type 500, Enter.
+    // Direct numeric input: click field, type 500, Enter. The field sits
+    // in the Megu block at the bottom of the vanilla options list, so the
+    // list has to scroll before its hit region exists.
+    ui.scroll_menu(10_000);
     click(&mut ui, WidgetId::VideoFpsField, w, h);
     assert!(ui.fps_field_active());
     for c in "500".chars() {
@@ -878,6 +891,9 @@ fn language_tab_cycles() {
     let (w, h) = (1280u32, 720u32);
     click(&mut ui, WidgetId::TitleSettings, w, h);
     click(&mut ui, WidgetId::TabLanguage, w, h);
+    // The locale cycler and OS-detect button sit below the 16-row
+    // `LanguageSelectScreen` list — scroll the options viewport to them.
+    ui.scroll_menu(10_000);
     click(&mut ui, WidgetId::LanguageChoice, w, h);
     assert_eq!(ui.settings.language, LanguageSetting::English);
     click(&mut ui, WidgetId::LanguageChoice, w, h);

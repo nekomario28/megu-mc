@@ -877,6 +877,9 @@ impl Ctx<'_> {
     /// Vanilla button chrome with no hit region: a row whose state is not
     /// wired yet still reads exactly like its interactive twin.
     fn inert_button(&mut self, r: UiRect, label: &str) {
+        if r.y < self.clip_top || r.bottom() > self.band_top {
+            return;
+        }
         self.button_core(None, r, label, true);
     }
 
@@ -1249,6 +1252,12 @@ impl Ctx<'_> {
     /// widget label so button text stays byte-identical; off-viewport
     /// dots are dropped by [`Ctx::text`] like any other draw command.
     fn dirty_dot(&mut self, key: SettingKey, x: i32, y: i32) {
+        // `Ctx::text` honours `clip_top` but not `band_top`; a dirty
+        // marker beside a scrolled-out row must not bleed into the
+        // footer band.
+        if y < self.clip_top || y + 8 > self.band_top {
+            return;
+        }
         if self.state.is_setting_dirty(key) {
             self.text(x, y, 1, pal::WARNING, "●");
         }
@@ -2107,6 +2116,35 @@ fn settings_title(tab: SettingsTab, lang: UiLang) -> &'static str {
     }
 }
 
+/// Size the settings-footer button group to fit `side` pixels: each
+/// button gets its caption plus 8 px of chrome (100 px cap), and trailing
+/// buttons drop off until the whole row fits — so a squeezed gutter
+/// loses whole buttons instead of truncating captions.
+fn pack_footer_buttons<'a>(
+    items: &[(WidgetId, &'a str, bool)],
+    side: i32,
+    gap: i32,
+) -> Vec<(WidgetId, &'a str, bool, i32)> {
+    let mut buttons: Vec<(WidgetId, &'a str, bool, i32)> = items
+        .iter()
+        .map(|&(id, label, enabled)| {
+            (
+                id,
+                label,
+                enabled,
+                (text_width(label, 1) as i32 + 8).clamp(24, 100),
+            )
+        })
+        .collect();
+    let total = |buttons: &[(WidgetId, &'a str, bool, i32)]| -> i32 {
+        buttons.iter().map(|b| b.3).sum::<i32>() + gap * (buttons.len() as i32 - 1).max(0)
+    };
+    while !buttons.is_empty() && total(&buttons) > side {
+        buttons.pop();
+    }
+    buttons
+}
+
 fn settings(ctx: &mut Ctx, active: SettingsTab) {
     ctx.menu_background();
     let lang = ctx.lang;
@@ -2207,60 +2245,62 @@ fn settings(ctx: &mut Ctx, active: SettingsTab) {
     }
 
     // Footer: vanilla's single 200×20 `Done`, centred on the 33px band.
-    // Megu's session actions flank it inside the same band and appear only
-    // when the side gutters can hold a legible button.
+    // Megu's session actions flank it inside the same band. Each button
+    // is sized to its caption (+8 px of chrome, 100 px cap) and trailing
+    // buttons drop off until the group fits the gutter beside Done, so
+    // every emitted caption renders whole at every resolution — the
+    // fixed-count fit used to shed whole buttons (and whole captions)
+    // whenever the gutter could not hold seven uniform 64 px cells.
     let footer_y = ctx.h - OPT_FOOTER_H + (OPT_FOOTER_H - OPT_H) / 2;
     let side = cx - OPT_DONE_W / 2 - 8;
-    let fit = |max: i32| -> (usize, i32) {
-        for n in (1..=max).rev() {
-            let per = (side - gap * (n - 1)) / n;
-            if per >= 64 {
-                return (n as usize, per.min(100));
-            }
-        }
-        (0, 0)
-    };
-    let left = [
-        (WidgetId::SettingsMods, tr(lang, "Mod Packs", "Modとパック")),
-        (WidgetId::SettingsAboutMegu, tr(lang, "About", "Megu情報")),
-    ];
-    let right = [
-        (
-            WidgetId::SettingsResetDefaults,
-            tr(lang, "Defaults", "初期値"),
-            true,
-        ),
-        (
-            WidgetId::SettingsDiscard,
-            tr(lang, "Discard", "破棄"),
-            ctx.state.is_session_dirty(),
-        ),
-        (
-            WidgetId::SettingsUndo,
-            tr(lang, "Undo", "元に戻す"),
-            !ctx.state.settings_tx.undo_stack.is_empty(),
-        ),
-        (
-            WidgetId::SettingsRedo,
-            tr(lang, "Redo", "やり直す"),
-            !ctx.state.settings_tx.redo_stack.is_empty(),
-        ),
-    ];
-    let (ln, lw) = fit(left.len() as i32);
-    if ln > 0 {
-        let total = ln as i32 * (lw + gap) - gap;
-        let mut bx = cx - OPT_DONE_W / 2 - gap - total;
-        for (id, label) in &left[..ln] {
-            ctx.button_unchecked(*id, lr(bx, footer_y, lw, OPT_H), label, true);
-            bx += lw + gap;
+    let left = pack_footer_buttons(
+        &[
+            (WidgetId::SettingsMods, tr(lang, "Mod Packs", "Modとパック"), true),
+            (WidgetId::SettingsAboutMegu, tr(lang, "About", "Megu情報"), true),
+        ],
+        side,
+        gap,
+    );
+    if !left.is_empty() {
+        let mut bx = cx - OPT_DONE_W / 2 - gap
+            - left.iter().map(|b| b.3).sum::<i32>()
+            - gap * (left.len() as i32 - 1);
+        for &(id, label, _, w) in &left {
+            ctx.button_unchecked(id, lr(bx, footer_y, w, OPT_H), label, true);
+            bx += w + gap;
         }
     }
-    let (rn, rw) = fit(right.len() as i32);
-    if rn > 0 {
+    let right = pack_footer_buttons(
+        &[
+            (
+                WidgetId::SettingsResetDefaults,
+                tr(lang, "Defaults", "初期値"),
+                true,
+            ),
+            (
+                WidgetId::SettingsDiscard,
+                tr(lang, "Discard", "破棄"),
+                ctx.state.is_session_dirty(),
+            ),
+            (
+                WidgetId::SettingsUndo,
+                tr(lang, "Undo", "元に戻す"),
+                !ctx.state.settings_tx.undo_stack.is_empty(),
+            ),
+            (
+                WidgetId::SettingsRedo,
+                tr(lang, "Redo", "やり直す"),
+                !ctx.state.settings_tx.redo_stack.is_empty(),
+            ),
+        ],
+        side,
+        gap,
+    );
+    if !right.is_empty() {
         let mut bx = cx + OPT_DONE_W / 2 + gap;
-        for (id, label, enabled) in &right[..rn] {
-            ctx.button_unchecked(*id, lr(bx, footer_y, rw, OPT_H), label, *enabled);
-            bx += rw + gap;
+        for &(id, label, enabled, w) in &right {
+            ctx.button_unchecked(id, lr(bx, footer_y, w, OPT_H), label, enabled);
+            bx += w + gap;
         }
     }
     ctx.button_unchecked(
@@ -3330,7 +3370,11 @@ fn audio_tab(ctx: &mut Ctx, y0: i32) {
         OptSlot::Live(WidgetId::AudioMaxVolumeCap, SettingKey::AudioMaxVolumeCap),
         &opt_value(
             lang,
-            "Loud Sound Limiter",
+            // The 150px options cell leaves a 142px caption budget; the
+            // full "Loud Sound Limiter" name plus the dB readout needs
+            // ~181px, so the row keeps the short form the hint line
+            // below already explains.
+            "Limiter",
             "音量ガード",
             a.max_volume_cap_label(lang),
         ),
@@ -3691,7 +3735,15 @@ fn qol_tab(ctx: &mut Ctx, y0: i32) {
     ];
     let acc_y0 = qy(last_row) + step;
     for (index, entry) in ACC.iter().enumerate() {
-        let r = opt_rect(w, acc_y0, (index / 2) as i32, (index % 2) as i32);
+        // Same rhythm as the QoL rows above: compact windows tighten the
+        // whole tab to 18px/16px, and `state::settings_list_bottom`
+        // already mirrors that for the scroll limit.
+        let r = lr(
+            x + (index % 2) as i32 * OPT_COL_ADVANCE,
+            acc_y0 + (index / 2) as i32 * step,
+            OPT_W,
+            bh,
+        );
         match entry {
             // Subtitles are already wired: this is the same toggle the
             // Sound screen exposes.
@@ -3836,7 +3888,11 @@ fn language_tab(ctx: &mut Ctx, y0: i32) {
         let locale = megu_core::i18n::ALL_BUILTIN_LOCALES[index];
         let name = locale.native_name();
         let y = y0 + index as i32 * OPT_LANG_ROW_H;
-        if y + OPT_LANG_ROW_H < ctx.clip_top || y > ctx.band_top {
+        // Emit a row only while its whole 18px slot sits inside the
+        // options viewport. `ctx.region` does not clip to `clip_top` or
+        // `band_top`, so a partially visible row would leak a hitbox
+        // into the tab strip above or the footer band below.
+        if y < ctx.clip_top || y + OPT_LANG_ROW_H > ctx.band_top {
             continue;
         }
         let r = lr(
@@ -3874,19 +3930,22 @@ fn language_tab(ctx: &mut Ctx, y0: i32) {
     );
 
     let locale = ctx.state.settings.locale;
-    ctx.ctext(
-        cx,
-        row(1, 0).y + 6,
-        1,
-        pal::TEXT_DIM,
-        &format!(
-            "{} — {} · {} {}",
-            locale.code(),
-            locale.native_name(),
-            megu_core::i18n::ALL_BUILTIN_LOCALES.len(),
-            tr(lang, "built-in + .json packs", "内蔵 + .jsonパック")
-        ),
-    );
+    let info_y = row(1, 0).y + 6;
+    if info_y + 8 <= ctx.band_top {
+        ctx.ctext(
+            cx,
+            info_y,
+            1,
+            pal::TEXT_DIM,
+            &format!(
+                "{} — {} · {} {}",
+                locale.code(),
+                locale.native_name(),
+                megu_core::i18n::ALL_BUILTIN_LOCALES.len(),
+                tr(lang, "built-in + .json packs", "内蔵 + .jsonパック")
+            ),
+        );
+    }
 }
 // ---------------------------------------------------------------------------
 

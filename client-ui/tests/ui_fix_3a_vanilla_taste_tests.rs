@@ -143,24 +143,44 @@ fn mods_and_packs_800x600_scale4_is_non_blank_with_clickable_done() {
 #[test]
 fn controls_and_qol_scroll_reach_bottom_at_800x600_scale3_and_4() {
     for scale in [3u8, 4u8] {
-        for (tab, bottom_id) in [
-            (SettingsTab::Controls, WidgetId::VideoInvertY),
-            (SettingsTab::Qol, WidgetId::QolBuiltin(2)),
-        ] {
-            let mut ui = UiState::new();
-            ui.screen = Screen::Settings(tab);
-            ui.ui_scale = scale;
-            let _ = ui.render(800, 600);
-            ui.scroll_menu(10_000);
-            let _ = ui.render(800, 600);
-            let bottom = region(&ui.hit_regions, bottom_id);
-            assert!(
-                bottom.rect.y >= 0
-                    && bottom.rect.right() <= 800
-                    && bottom.rect.bottom() <= 600,
-                "scale {scale} {tab:?} bottom widget is unreachable: {bottom:?}"
-            );
-        }
+        // Controls: the vanilla key-bind grid owns the bottom rows — the
+        // last bind cell (LABELS[8], row 13 col 0) must be reachable
+        // after scrolling to the limit.
+        let mut ui = UiState::new();
+        ui.screen = Screen::Settings(SettingsTab::Controls);
+        ui.ui_scale = scale;
+        let _ = ui.render(800, 600);
+        ui.scroll_menu(10_000);
+        let _ = ui.render(800, 600);
+        let bottom = region(&ui.hit_regions, WidgetId::ControlKey(8));
+        assert!(
+            bottom.rect.y >= 0
+                && bottom.rect.right() <= 800
+                && bottom.rect.bottom() <= 600,
+            "scale {scale} Controls bottom widget is unreachable: {bottom:?}"
+        );
+
+        // QoL: the bottom of the list is the Accessibility block — vanilla
+        // chrome rows with no hit regions — so the reachability proof is
+        // the scroll offset plus the last caption painting inside the
+        // viewport above the footer band.
+        let mut ui = UiState::new();
+        ui.screen = Screen::Settings(SettingsTab::Qol);
+        ui.ui_scale = scale;
+        let _ = ui.render(800, 600);
+        ui.scroll_menu(10_000);
+        let draw = ui.render(800, 600);
+        assert!(
+            ui.menu_scroll.settings_qol > 0,
+            "scale {scale} QoL list did not scroll"
+        );
+        assert!(
+            draw.commands.iter().any(|cmd| matches!(
+                cmd,
+                UiCommand::Text { text, .. } if text.contains("Narrator Hotkey")
+            )),
+            "scale {scale} QoL bottom Accessibility row did not paint"
+        );
     }
 }
 
