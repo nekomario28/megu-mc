@@ -842,13 +842,21 @@ impl MobPerception {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct GoalContext<'a> {
     pub position: (f64, f64, f64),
+    /// `Entity.tickCount`: ticks this mob has been ticked. Vanilla goals read
+    /// it through `mob.tickCount`, and it is the phase key the selector
+    /// schedule is keyed on.
+    pub tick_count: u32,
     pub width: f32,
     pub height: f64,
     pub in_water: bool,
     pub in_lava: bool,
     pub on_fire: bool,
+    /// `Entity.onGround()`. Contexts that do not model physics assume the mob
+    /// is grounded, matching the standing-still case most goals describe.
+    pub on_ground: bool,
     pub recently_hurt: bool,
     pub in_love: bool,
     pub target: Option<AiEntityPerception>,
@@ -861,11 +869,13 @@ impl Default for GoalContext<'_> {
     fn default() -> Self {
         Self {
             position: (0.0, 0.0, 0.0),
+            tick_count: 0,
             width: 0.6,
             height: 1.8,
             in_water: false,
             in_lava: false,
             on_fire: false,
+            on_ground: true,
             recently_hurt: false,
             in_love: false,
             target: None,
@@ -1008,24 +1018,56 @@ impl GoalOutput {
         self.restrict_sun = self.restrict_sun.or(next.restrict_sun);
         self.open_door = self.open_door.or(next.open_door);
     }
+
+    /// The channels vanilla keeps alive on the mob between goal ticks: the
+    /// navigation destination, the look command, the walk speed, the chosen
+    /// target and the sun restriction. They are re-emitted on the ticks the
+    /// selector skips the owning goal. Every other channel is a side effect
+    /// that only happens on the goal's own tick.
+    fn persistent(&self) -> GoalOutput {
+        GoalOutput {
+            move_target: self.move_target,
+            look_target: self.look_target,
+            speed_modifier: self.speed_modifier,
+            mob_target: self.mob_target,
+            restrict_sun: self.restrict_sun,
+            ..GoalOutput::default()
+        }
+    }
 }
 
 pub(crate) trait Goal {
     fn priority(&self) -> i32;
     fn flags(&self) -> u8;
-    fn can_use(&self, ctx: &GoalContext<'_>) -> bool;
+    /// `Goal.canUse`. Vanilla evaluates it inside the selector's update pass,
+    /// so a goal may advance its own state (random rolls, scan countdowns)
+    /// here; it is not a pure predicate.
+    fn can_use(&mut self, ctx: &GoalContext<'_>) -> bool;
     /// Vanilla goals keep running while `canUse` still holds unless they track
     /// extra state; that common case needs no override.
-    fn can_continue_to_use(&self, ctx: &GoalContext<'_>) -> bool {
+    fn can_continue_to_use(&mut self, ctx: &GoalContext<'_>) -> bool {
         self.can_use(ctx)
     }
     fn is_interruptable(&self) -> bool {
         true
     }
+    /// `Goal.requiresUpdateEveryTick`. The selector only calls `tick` on
+    /// off-phase ticks for goals that answer `true`.
+    fn requires_update_every_tick(&self) -> bool {
+        false
+    }
+    /// `Goal.adjustedTickDelay`: goal-tick periods are halved for goals the
+    /// selector ticks every other tick, preserving the wall-clock period.
+    fn adjusted_tick_delay(&self, ticks: u32) -> u32 {
+        if self.requires_update_every_tick() {
+            ticks
+        } else {
+            reduced_tick_delay(ticks)
+        }
+    }
     fn start(&mut self, ctx: &GoalContext<'_>);
     fn tick(&mut self, ctx: &GoalContext<'_>) -> Option<GoalOutput>;
     fn stop(&mut self, ctx: &GoalContext<'_>);
-    fn idle_tick(&mut self, _ctx: &GoalContext<'_>) {}
     /// Receives the mob-vs-mob observation before `can_use` evaluation runs.
     /// Goals that never look at neighbouring mobs keep the default no-op.
     fn perceive(&mut self, _position: (f64, f64, f64), _perception: &MobPerception) {}
@@ -1034,9 +1076,18 @@ pub(crate) trait Goal {
     }
 }
 
+/// `Goal.reducedTickDelay`: `Mth.positiveCeilDiv(ticks, 2)`.
+fn reduced_tick_delay(ticks: u32) -> u32 {
+    ticks.div_ceil(2)
+}
+
 struct RunningGoal {
     goal: Box<dyn Goal>,
     running: bool,
+    /// The goal's last `tick` output. Vanilla keeps the navigation path and
+    /// look command on the mob, so they survive the ticks the goal itself is
+    /// not ticked on; the one-shot channels do not.
+    cached: GoalOutput,
 }
 
 /// The two `Goal` accessors every goal repeats verbatim: the registration
@@ -1087,12 +1138,15 @@ pub(crate) struct GoalSelector {
 
 impl GoalSelector {
     pub fn add_goal(&mut self, goal: Box<dyn Goal>) {
+        // Vanilla keeps `availableGoals` in an `ObjectLinkedOpenHashSet`, so
+        // registration order decides which goal claims a free flag first and
+        // which goal's output a merge keeps. `Goal.priority` only decides who
+        // may take a flag away from whom.
         self.goals.push(RunningGoal {
             goal,
             running: false,
+            cached: GoalOutput::default(),
         });
-        // Stable sorting retains registration order for equal priorities.
-        self.goals.sort_by_key(|entry| entry.goal.priority());
     }
 
     #[cfg(test)]
@@ -1100,6 +1154,9 @@ impl GoalSelector {
         self.goals.iter().filter(|entry| entry.running).count()
     }
 
+    /// `GoalSelector.tick`: the two-phase schedule vanilla runs on the entity's
+    /// update tick — cleanup of finished goals, a full selection pass, then
+    /// every running goal ticks.
     pub fn tick(&mut self, ctx: &GoalContext<'_>) -> GoalOutput {
         // Selector-less mobs skip the schedule entirely.
         if self.goals.is_empty() {
@@ -1108,21 +1165,60 @@ impl GoalSelector {
         for entry in &mut self.goals {
             entry.goal.perceive(ctx.position, &self.perception);
         }
-        let mut stopped = GoalOutput::default();
-        for entry in &mut self.goals {
-            if entry.running && !entry.goal.can_continue_to_use(ctx) {
-                if let Some(output) = entry.goal.stop_output() {
-                    stopped.merge_missing(output);
-                }
-                entry.goal.stop(ctx);
-                entry.running = false;
-            }
-        }
+        let mut stopped = self.cleanup(ctx);
+        self.select(ctx, &mut stopped);
+        let mut output = self.tick_running_goals(ctx, false);
+        output.merge_missing(stopped);
+        output
+    }
+
+    /// `GoalSelector.tickRunningGoals`. `only_required` is vanilla's `false`
+    /// argument: on the ticks the selector does not run its update pass, only
+    /// goals with `requiresUpdateEveryTick` are ticked, and the others keep
+    /// their last navigation/look command in force.
+    pub fn tick_running_goals(
+        &mut self,
+        ctx: &GoalContext<'_>,
+        only_required: bool,
+    ) -> GoalOutput {
+        let mut output = GoalOutput::default();
         for entry in &mut self.goals {
             if !entry.running {
-                entry.goal.idle_tick(ctx);
+                continue;
             }
+            if only_required && !entry.goal.requires_update_every_tick() {
+                output.merge_missing(entry.cached.persistent());
+                continue;
+            }
+            entry.cached = entry.goal.tick(ctx).unwrap_or_default();
+            output.merge_missing(entry.cached.clone());
         }
+        output
+    }
+
+    /// `GoalSelector.tick`'s `goalCleanup` pass.
+    fn cleanup(&mut self, ctx: &GoalContext<'_>) -> GoalOutput {
+        let mut stopped = GoalOutput::default();
+        for entry in &mut self.goals {
+            if !entry.running || entry.goal.can_continue_to_use(ctx) {
+                continue;
+            }
+            if let Some(output) = entry.goal.stop_output() {
+                stopped.merge_missing(output);
+            }
+            entry.goal.stop(ctx);
+            entry.running = false;
+            entry.cached = GoalOutput::default();
+        }
+        stopped
+    }
+
+    /// `GoalSelector.tick`'s `goalUpdate` pass. A candidate may replace the
+    /// goal holding each of its flags when that holder is interruptable and
+    /// has a strictly lower-priority (larger) number — vanilla
+    /// `WrappedGoal.canBeReplacedBy`. `canUse` runs last, so a blocked goal
+    /// never consumes a random draw.
+    fn select(&mut self, ctx: &GoalContext<'_>, stopped: &mut GoalOutput) {
         for index in 0..self.goals.len() {
             if self.goals[index].running {
                 continue;
@@ -1150,20 +1246,12 @@ impl GoalSelector {
                 }
                 self.goals[i].goal.stop(ctx);
                 self.goals[i].running = false;
+                self.goals[i].cached = GoalOutput::default();
             }
             self.goals[index].goal.start(ctx);
             self.goals[index].running = true;
+            self.goals[index].cached = GoalOutput::default();
         }
-        let mut output = GoalOutput::default();
-        for entry in &mut self.goals {
-            if entry.running {
-                if let Some(next) = entry.goal.tick(ctx) {
-                    output.merge_missing(next);
-                }
-            }
-        }
-        output.merge_missing(stopped);
-        output
     }
 
     #[cfg(test)]
@@ -1176,6 +1264,7 @@ impl GoalSelector {
                 }
                 entry.goal.stop(ctx);
                 entry.running = false;
+                entry.cached = GoalOutput::default();
             }
         }
         output
@@ -1201,6 +1290,13 @@ impl TargetSelector {
         self.selector.tick(ctx)
     }
 
+    /// The off-phase half of `Mob.serverAiStep`: the target selector still
+    /// ticks the running goals that require it, and nothing else.
+    pub fn tick_running_goals(&mut self, ctx: &GoalContext<'_>) -> GoalOutput {
+        self.selector.perception.clone_from(&self.perception);
+        self.selector.tick_running_goals(ctx, true)
+    }
+
     #[cfg(test)]
     pub fn running_count(&self) -> usize {
         self.selector.running_count()
@@ -1219,7 +1315,10 @@ pub(crate) struct FloatGoal {
 
 impl Goal for FloatGoal {
     goal_accessors!(GoalFlags::JUMP);
-    fn can_use(&self, ctx: &GoalContext<'_>) -> bool {
+    fn requires_update_every_tick(&self) -> bool {
+        true
+    }
+    fn can_use(&mut self, ctx: &GoalContext<'_>) -> bool {
         ctx.in_water || ctx.in_lava
     }
     fn start(&mut self, _: &GoalContext<'_>) {}
@@ -1265,6 +1364,9 @@ impl SwellGoal {
 
 impl Goal for SwellGoal {
     goal_accessors!(GoalFlags::MOVE);
+    fn requires_update_every_tick(&self) -> bool {
+        true
+    }
     fn perceive(&mut self, position: (f64, f64, f64), perception: &MobPerception) {
         let max_sq = f64::from(self.avoid_dist) * f64::from(self.avoid_dist);
         self.avoid_threat = !self.avoid_etypes.is_empty()
@@ -1273,13 +1375,13 @@ impl Goal for SwellGoal {
                     && entity_distance_sq(position, mob.position) <= max_sq
             });
     }
-    fn can_use(&self, ctx: &GoalContext<'_>) -> bool {
+    fn can_use(&mut self, ctx: &GoalContext<'_>) -> bool {
         !self.avoid_threat
             && ctx
                 .target
                 .is_some_and(|target| entity_distance_sq(ctx.position, target.position) < 9.0)
     }
-    fn can_continue_to_use(&self, ctx: &GoalContext<'_>) -> bool {
+    fn can_continue_to_use(&mut self, ctx: &GoalContext<'_>) -> bool {
         !self.avoid_threat && (self.ignited || self.can_use(ctx))
     }
     fn start(&mut self, _: &GoalContext<'_>) {}
@@ -1320,7 +1422,10 @@ impl MeleeAttackGoal {
 
 impl Goal for MeleeAttackGoal {
     goal_accessors!(GoalFlags::MOVE | GoalFlags::LOOK);
-    fn can_use(&self, ctx: &GoalContext<'_>) -> bool {
+    fn requires_update_every_tick(&self) -> bool {
+        true
+    }
+    fn can_use(&mut self, ctx: &GoalContext<'_>) -> bool {
         ctx.target.is_some()
     }
     fn start(&mut self, _: &GoalContext<'_>) {}
@@ -1408,8 +1513,6 @@ pub(crate) struct RandomLookAroundGoal {
     /// Mob eye height; the look point shares it so the pitch stays level.
     eye_height: f64,
     seed: u64,
-    /// The armed 2% roll, drawn once per idle tick like vanilla's `canUse`.
-    armed: bool,
     rel: (f64, f64),
     look_time: i32,
 }
@@ -1420,7 +1523,6 @@ impl RandomLookAroundGoal {
             priority,
             eye_height,
             seed,
-            armed: false,
             rel: (1.0, 0.0),
             look_time: 0,
         }
@@ -1429,10 +1531,15 @@ impl RandomLookAroundGoal {
 
 impl Goal for RandomLookAroundGoal {
     goal_accessors!(GoalFlags::MOVE | GoalFlags::LOOK);
-    fn can_use(&self, _: &GoalContext<'_>) -> bool {
-        self.armed
+    fn requires_update_every_tick(&self) -> bool {
+        // `RandomLookAroundGoal.requiresUpdateEveryTick` returns true.
+        true
     }
-    fn can_continue_to_use(&self, _: &GoalContext<'_>) -> bool {
+    fn can_use(&mut self, _: &GoalContext<'_>) -> bool {
+        // Vanilla `mob.getRandom().nextFloat() < 0.02`.
+        goal_seed_draw(&mut self.seed).is_multiple_of(50)
+    }
+    fn can_continue_to_use(&mut self, _: &GoalContext<'_>) -> bool {
         self.look_time >= 0
     }
     fn start(&mut self, _: &GoalContext<'_>) {
@@ -1442,7 +1549,6 @@ impl Goal for RandomLookAroundGoal {
             * (std::f64::consts::TAU / f64::from(1_u32 << 21));
         self.rel = (angle.cos(), angle.sin());
         self.look_time = 20 + (goal_seed_draw(&mut self.seed) % 20) as i32;
-        self.armed = false;
     }
     fn tick(&mut self, ctx: &GoalContext<'_>) -> Option<GoalOutput> {
         self.look_time -= 1;
@@ -1458,14 +1564,11 @@ impl Goal for RandomLookAroundGoal {
     fn stop(&mut self, _: &GoalContext<'_>) {
         self.look_time = 0;
     }
-    fn idle_tick(&mut self, _: &GoalContext<'_>) {
-        // vanilla `mob.getRandom().nextFloat() < 0.02`
-        self.armed = goal_seed_draw(&mut self.seed).is_multiple_of(50);
-    }
 }
 
-/// Vanilla `LeapAtTargetGoal` (1.21.1): with a target in the [2.0, 4.0] block
-/// horizontal band each eligible tick rolls 1-in-5 to pounce — 0.4 upward
+/// Vanilla `LeapAtTargetGoal` (1.21.1): with a target inside the
+/// `distanceToSqr` band [4.0, 16.0] — 2 to 4 blocks in 3D — each eligible
+/// selector update rolls 1-in-3 to pounce: 0.4 upward
 /// plus a 0.4 forward impulse. The engine models velocity as per-tick
 /// impulses, so the impulse re-applies for `LEAP_IMPULSE_TICKS` ticks to
 /// approximate the airborne arc vanilla's one-shot `setDeltaMovement` makes.
@@ -1473,9 +1576,6 @@ impl Goal for RandomLookAroundGoal {
 pub(crate) struct LeapAtTargetGoal {
     pub priority: i32,
     seed: u64,
-    /// The armed 1-in-5 roll, drawn once per idle tick like vanilla's
-    /// `canUse` roll (`nextInt(5) == 0`).
-    armed: bool,
     /// Ticks of pounce impulse still to emit.
     leap_ticks: u8,
 }
@@ -1487,33 +1587,58 @@ impl LeapAtTargetGoal {
         Self {
             priority,
             seed,
-            armed: false,
             leap_ticks: 0,
         }
     }
 
-    fn horizontal_distance_sq(&self, ctx: &GoalContext<'_>) -> Option<f64> {
+    /// Vanilla `Entity.distanceToSqr(Entity)`: full 3D squared distance.
+    fn distance_sq(&self, ctx: &GoalContext<'_>) -> Option<f64> {
         let target = ctx.target?;
         let dx = target.position.0 - ctx.position.0;
+        let dy = target.position.1 - ctx.position.1;
         let dz = target.position.2 - ctx.position.2;
-        Some(dx * dx + dz * dz)
+        Some(dx * dx + dy * dy + dz * dz)
     }
 }
 
 impl Goal for LeapAtTargetGoal {
     goal_accessors!(GoalFlags::MOVE | GoalFlags::JUMP);
-    fn can_use(&self, _: &GoalContext<'_>) -> bool {
-        self.armed
+    fn requires_update_every_tick(&self) -> bool {
+        // Vanilla applies one instantaneous `setDeltaMovement` in `start` and
+        // has no `tick`, so the selector phase never shortens the arc. The
+        // engine replays the impulse tick by tick instead, which stays on the
+        // every-tick lane to keep the pounce duration in game ticks.
+        true
     }
-    fn can_continue_to_use(&self, _: &GoalContext<'_>) -> bool {
+    fn can_use(&mut self, ctx: &GoalContext<'_>) -> bool {
+        // Vanilla `mob.getRandom().nextInt(reducedTickDelay(5)) == 0`: 1-in-3
+        // per selector update, which the schedule runs every other tick.
+        // Vanilla `canUse` requires `mob.onGround()`; `canContinueToUse`
+        // requires the opposite (airborne) until landing, which the impulse
+        // window stands in for here.
+        ctx.on_ground
+            && self.distance_sq(ctx)
+                .is_some_and(|distance_sq| {
+                    (4.0..=16.0).contains(&distance_sq)
+                        && goal_seed_draw(&mut self.seed).is_multiple_of(3)
+                })
+    }
+    fn can_continue_to_use(&mut self, _: &GoalContext<'_>) -> bool {
         self.leap_ticks > 0
     }
     fn start(&mut self, _: &GoalContext<'_>) {
         self.leap_ticks = LEAP_IMPULSE_TICKS;
-        self.armed = false;
     }
     fn tick(&mut self, ctx: &GoalContext<'_>) -> Option<GoalOutput> {
         let target = ctx.target?;
+        if self.leap_ticks == 0 {
+            // Cleanup only runs on the selector's update ticks, so the goal
+            // can outlive its impulse window by a tick; emit no further push.
+            return Some(GoalOutput {
+                look_target: Some(target.position),
+                ..GoalOutput::default()
+            });
+        }
         let first = self.leap_ticks == LEAP_IMPULSE_TICKS;
         self.leap_ticks = self.leap_ticks.saturating_sub(1);
         let leap = spider_leap_velocity(
@@ -1529,14 +1654,6 @@ impl Goal for LeapAtTargetGoal {
     }
     fn stop(&mut self, _: &GoalContext<'_>) {
         self.leap_ticks = 0;
-    }
-    fn idle_tick(&mut self, ctx: &GoalContext<'_>) {
-        self.armed = self
-            .horizontal_distance_sq(ctx)
-            .is_some_and(|distance_sq| {
-                (4.0..=16.0).contains(&distance_sq)
-                    && goal_seed_draw(&mut self.seed).is_multiple_of(5)
-            });
     }
 }
 
@@ -1563,7 +1680,10 @@ impl SpiderAttackGoal {
 impl Goal for SpiderAttackGoal {
     delegated_accessors!(inner);
     delegated_lifecycle!();
-    fn can_use(&self, ctx: &GoalContext<'_>) -> bool {
+    fn requires_update_every_tick(&self) -> bool {
+        self.inner.requires_update_every_tick()
+    }
+    fn can_use(&mut self, ctx: &GoalContext<'_>) -> bool {
         self.inner.can_use(ctx)
             && !(mob_in_open_daylight(ctx, self.daytime) && !ctx.recently_hurt)
     }
@@ -1594,7 +1714,10 @@ impl ZombieAttackGoal {
 impl Goal for ZombieAttackGoal {
     delegated_accessors!(inner);
     delegated_lifecycle!();
-    fn can_use(&self, ctx: &GoalContext<'_>) -> bool {
+    fn requires_update_every_tick(&self) -> bool {
+        self.inner.requires_update_every_tick()
+    }
+    fn can_use(&mut self, ctx: &GoalContext<'_>) -> bool {
         self.inner.can_use(ctx)
     }
     fn tick(&mut self, ctx: &GoalContext<'_>) -> Option<GoalOutput> {
@@ -1651,12 +1774,12 @@ impl BreakDoorGoal {
 
 impl Goal for BreakDoorGoal {
     goal_accessors!(GoalFlags::MOVE | GoalFlags::JUMP);
-    fn can_use(&self, ctx: &GoalContext<'_>) -> bool {
+    fn can_use(&mut self, ctx: &GoalContext<'_>) -> bool {
         self.mob_griefing.check()
             && self.difficulty_test.check()
             && self.find_door(ctx).is_some()
     }
-    fn can_continue_to_use(&self, ctx: &GoalContext<'_>) -> bool {
+    fn can_continue_to_use(&mut self, ctx: &GoalContext<'_>) -> bool {
         self.mob_griefing.check()
             && self.difficulty_test.check()
             && self.break_time < DOOR_BREAK_TICKS
@@ -1745,10 +1868,16 @@ impl ZombieAttackTurtleEggGoal {
 
 impl Goal for ZombieAttackTurtleEggGoal {
     goal_accessors!(GoalFlags::MOVE | GoalFlags::JUMP);
-    fn can_use(&self, _: &GoalContext<'_>) -> bool {
+    fn requires_update_every_tick(&self) -> bool {
+        // `Zombie.ZombieAttackTurtleEggGoal` inherits `ZombieAttackGoal`'s
+        // `MeleeAttackGoal.requiresUpdateEveryTick`.
+        true
+    }
+    fn can_use(&mut self, ctx: &GoalContext<'_>) -> bool {
+        self.scan_for_egg(ctx);
         self.mob_griefing.check() && self.egg.is_some()
     }
-    fn can_continue_to_use(&self, ctx: &GoalContext<'_>) -> bool {
+    fn can_continue_to_use(&mut self, ctx: &GoalContext<'_>) -> bool {
         self.mob_griefing.check()
             && self.ticks_left > 0
             && self.egg.is_some_and(|(x, y, z)| {
@@ -1794,12 +1923,18 @@ impl Goal for ZombieAttackTurtleEggGoal {
         self.egg = None;
         self.stomp_ticks = 0;
     }
-    fn idle_tick(&mut self, ctx: &GoalContext<'_>) {
+}
+
+impl ZombieAttackTurtleEggGoal {
+    /// `MoveToBlockGoal.nextStartTick` as a `canUse` side effect: the countdown
+    /// now runs in selector ticks, so the game-tick period is
+    /// `reducedTickDelay(20 + nextInt(20))`.
+    fn scan_for_egg(&mut self, ctx: &GoalContext<'_>) {
         if self.next_scan > 0 {
             self.next_scan -= 1;
             return;
         }
-        self.next_scan = 20 + (goal_seed_draw(&mut self.seed) % 20) as u32;
+        self.next_scan = reduced_tick_delay(20 + (goal_seed_draw(&mut self.seed) % 20) as u32);
         self.egg = self.find_egg(ctx);
     }
 }
@@ -1824,7 +1959,7 @@ impl RestrictSunGoal {
 
 impl Goal for RestrictSunGoal {
     goal_accessors!(0);
-    fn can_use(&self, _: &GoalContext<'_>) -> bool {
+    fn can_use(&mut self, _: &GoalContext<'_>) -> bool {
         self.daytime.check()
     }
     fn start(&mut self, _: &GoalContext<'_>) {}
@@ -1877,13 +2012,13 @@ impl FleeSunGoal {
 
 impl Goal for FleeSunGoal {
     goal_accessors!(GoalFlags::MOVE);
-    fn can_use(&self, ctx: &GoalContext<'_>) -> bool {
+    fn can_use(&mut self, ctx: &GoalContext<'_>) -> bool {
         self.daytime.check()
             && ctx.on_fire
             && mob_in_open_daylight(ctx, self.daytime)
             && self.find_shade(ctx).is_some()
     }
-    fn can_continue_to_use(&self, ctx: &GoalContext<'_>) -> bool {
+    fn can_continue_to_use(&mut self, ctx: &GoalContext<'_>) -> bool {
         self.daytime.check()
             && self
                 .hide_pos
@@ -1950,10 +2085,11 @@ impl MoveThroughVillageGoal {
 
 impl Goal for MoveThroughVillageGoal {
     goal_accessors!(GoalFlags::MOVE);
-    fn can_use(&self, _: &GoalContext<'_>) -> bool {
+    fn can_use(&mut self, ctx: &GoalContext<'_>) -> bool {
+        self.scan_for_doorway(ctx);
         !self.daytime.check() && self.dest.is_some()
     }
-    fn can_continue_to_use(&self, ctx: &GoalContext<'_>) -> bool {
+    fn can_continue_to_use(&mut self, ctx: &GoalContext<'_>) -> bool {
         !self.daytime.check()
             && self
                 .dest
@@ -1974,12 +2110,20 @@ impl Goal for MoveThroughVillageGoal {
     fn stop(&mut self, _: &GoalContext<'_>) {
         self.dest = None;
     }
-    fn idle_tick(&mut self, ctx: &GoalContext<'_>) {
+}
+
+impl MoveThroughVillageGoal {
+    /// The POI search as a `canUse` side effect, paced by
+    /// `MoveToBlockGoal.nextStartTick`. The countdown now runs in selector
+    /// ticks, so the game-tick period is `reducedTickDelay(20 + nextInt(20))`;
+    /// vanilla's own period is `reducedTickDelay(200 + nextInt(200))` and the
+    /// shorter live-scan budget is retained.
+    fn scan_for_doorway(&mut self, ctx: &GoalContext<'_>) {
         if self.next_scan > 0 {
             self.next_scan -= 1;
             return;
         }
-        self.next_scan = 20 + (goal_seed_draw(&mut self.seed) % 20) as u32;
+        self.next_scan = reduced_tick_delay(20 + (goal_seed_draw(&mut self.seed) % 20) as u32);
         self.dest = (!self.daytime.check()).then(|| self.find_doorway(ctx)).flatten();
     }
 }
@@ -2040,7 +2184,10 @@ impl RangedBowAttackGoal {
 
 impl Goal for RangedBowAttackGoal {
     goal_accessors!(GoalFlags::MOVE | GoalFlags::LOOK);
-    fn can_use(&self, ctx: &GoalContext<'_>) -> bool {
+    fn requires_update_every_tick(&self) -> bool {
+        true
+    }
+    fn can_use(&mut self, ctx: &GoalContext<'_>) -> bool {
         ctx.target.is_some()
     }
     fn start(&mut self, _: &GoalContext<'_>) {}
@@ -2227,7 +2374,7 @@ impl PanicGoal {
 
 impl Goal for PanicGoal {
     goal_accessors!(GoalFlags::MOVE);
-    fn can_use(&self, ctx: &GoalContext<'_>) -> bool {
+    fn can_use(&mut self, ctx: &GoalContext<'_>) -> bool {
         ctx.on_fire || ctx.recently_hurt
     }
     fn start(&mut self, ctx: &GoalContext<'_>) {
@@ -2265,12 +2412,17 @@ impl TemptGoal {
 
 impl Goal for TemptGoal {
     goal_accessors!(GoalFlags::MOVE | GoalFlags::LOOK);
-    fn can_use(&self, ctx: &GoalContext<'_>) -> bool {
-        self.calm_down == 0
-            && ctx.nearest_player.is_some_and(|player| {
-                player.held_item == Some(self.tempting_item)
-                    && entity_distance_sq(ctx.position, player.position) < 100.0
-            })
+    fn can_use(&mut self, ctx: &GoalContext<'_>) -> bool {
+        // Vanilla decrements `calmDown` at the top of `canUse` and refuses to
+        // start again while it is still counting down.
+        if self.calm_down > 0 {
+            self.calm_down -= 1;
+            return false;
+        }
+        ctx.nearest_player.is_some_and(|player| {
+            player.held_item == Some(self.tempting_item)
+                && entity_distance_sq(ctx.position, player.position) < 100.0
+        })
     }
     fn start(&mut self, _: &GoalContext<'_>) {}
     fn tick(&mut self, ctx: &GoalContext<'_>) -> Option<GoalOutput> {
@@ -2284,11 +2436,10 @@ impl Goal for TemptGoal {
     }
     fn stop(&mut self, _: &GoalContext<'_>) {
         if self.calm_down_on_interrupt {
-            self.calm_down = 100;
+            // Vanilla `TemptGoal.stop` sets `calmDown = reducedTickDelay(100)`,
+            // counted in selector updates.
+            self.calm_down = reduced_tick_delay(100);
         }
-    }
-    fn idle_tick(&mut self, _: &GoalContext<'_>) {
-        self.calm_down = self.calm_down.saturating_sub(1);
     }
 }
 
@@ -2320,7 +2471,12 @@ impl BreedGoal {
 
 impl Goal for BreedGoal {
     goal_accessors!(GoalFlags::MOVE | GoalFlags::LOOK);
-    fn can_use(&self, ctx: &GoalContext<'_>) -> bool {
+    fn can_use(&mut self, ctx: &GoalContext<'_>) -> bool {
+        // Vanilla clears the completion latch from `canUse` once the animal
+        // stops being in love.
+        if !ctx.in_love {
+            self.completed = false;
+        }
         Self::valid_mate(ctx).is_some() && !self.completed
     }
     fn start(&mut self, _: &GoalContext<'_>) {
@@ -2334,7 +2490,9 @@ impl Goal for BreedGoal {
         } else {
             0
         };
-        let breed_target = (self.nearby_ticks >= 60).then_some(mate.entity_id);
+        // Vanilla `loveTime >= adjustedTickDelay(60)`.
+        let breed_target =
+            (self.nearby_ticks >= self.adjusted_tick_delay(60)).then_some(mate.entity_id);
         if breed_target.is_some() {
             self.completed = true;
         }
@@ -2347,11 +2505,6 @@ impl Goal for BreedGoal {
     }
     fn stop(&mut self, _: &GoalContext<'_>) {
         self.nearby_ticks = 0;
-    }
-    fn idle_tick(&mut self, ctx: &GoalContext<'_>) {
-        if !ctx.in_love {
-            self.completed = false;
-        }
     }
 }
 
@@ -2414,10 +2567,10 @@ impl WaterAvoidingRandomStrollGoal {
 
 impl Goal for WaterAvoidingRandomStrollGoal {
     goal_accessors!(GoalFlags::MOVE);
-    fn can_use(&self, ctx: &GoalContext<'_>) -> bool {
+    fn can_use(&mut self, ctx: &GoalContext<'_>) -> bool {
         ctx.world.is_some() && self.destination.is_none()
     }
-    fn can_continue_to_use(&self, ctx: &GoalContext<'_>) -> bool {
+    fn can_continue_to_use(&mut self, ctx: &GoalContext<'_>) -> bool {
         self.destination
             .is_some_and(|destination| entity_distance_sq(ctx.position, destination) > 1.0)
     }
@@ -2443,7 +2596,7 @@ pub(crate) struct LookAtPlayerGoal {
 
 impl Goal for LookAtPlayerGoal {
     goal_accessors!(GoalFlags::LOOK);
-    fn can_use(&self, ctx: &GoalContext<'_>) -> bool {
+    fn can_use(&mut self, ctx: &GoalContext<'_>) -> bool {
         ctx.nearest_player.is_some_and(|player| {
             entity_distance_sq(ctx.position, player.position)
                 <= self.look_distance * self.look_distance
@@ -2505,7 +2658,7 @@ impl Goal for AvoidEntityGoal {
                 && !(self.spec.require_unscared && mob.scared)
         });
     }
-    fn can_use(&self, _: &GoalContext<'_>) -> bool {
+    fn can_use(&mut self, _: &GoalContext<'_>) -> bool {
         self.threat.is_some()
     }
     fn start(&mut self, _: &GoalContext<'_>) {}
@@ -2573,7 +2726,11 @@ impl RangedSnowballGoal {
 
 impl Goal for RangedSnowballGoal {
     goal_accessors!(GoalFlags::MOVE | GoalFlags::LOOK);
-    fn can_use(&self, ctx: &GoalContext<'_>) -> bool {
+    fn requires_update_every_tick(&self) -> bool {
+        // `SnowGolem` registers `RangedAttackGoal`, which requires it.
+        true
+    }
+    fn can_use(&mut self, ctx: &GoalContext<'_>) -> bool {
         ctx.target.is_some()
     }
     fn start(&mut self, _: &GoalContext<'_>) {}
@@ -2646,7 +2803,10 @@ pub(crate) struct MobTargetSpec {
     pub prey: MobPreySelector,
     /// Acquisition radius in blocks (vanilla `follow_range` — 16.0 default).
     pub max_dist: f64,
-    /// Vanilla `mustSee`: require line of sight to accept the candidate.
+    /// Vanilla `mustSee`: while running, losing sight for
+    /// `reducedTickDelay(60)` selector updates drops the target. It does not
+    /// gate acquisition — `TargetingConditions.forCombat` always requires
+    /// line of sight to accept a candidate.
     pub must_see: bool,
     /// Only babies qualify (foxes only take turtles while they are babies).
     pub baby_only: bool,
@@ -2658,19 +2818,33 @@ fn is_enemy_etype(etype: i64) -> bool {
 
 /// Vanilla `NearestAttackableTargetGoal` for mob prey: scans `MobPerception`
 /// for the nearest acceptable mob inside `max_dist` and publishes it on the
-/// `mob_target` channel every tick while running.
+/// `mob_target` channel while running.
 #[derive(Debug)]
 pub(crate) struct NearestAttackableMobGoal {
     pub priority: i32,
     pub spec: MobTargetSpec,
+    seed: u64,
+    /// Vanilla `NearestAttackableTargetGoal.randomInterval` after
+    /// `Goal.reducedTickDelay`: the goal rolls `nextInt(randomInterval) != 0`
+    /// once per selector update, so it retries every few updates.
+    random_interval: u32,
+    /// Selector updates the current target has been out of sight. Vanilla
+    /// forgets a target after `reducedTickDelay(60)` of them.
+    unseen_ticks: u32,
     candidate: Option<NearbyMob>,
 }
 
 impl NearestAttackableMobGoal {
-    pub fn new(priority: i32, spec: MobTargetSpec) -> Self {
+    /// `interval` is the vanilla constructor's `randomInterval` before
+    /// `Goal.reducedTickDelay` (10 for most registrations, 20 for the fox's
+    /// fish goal, 5 for the iron golem's mob goal).
+    pub fn new(priority: i32, spec: MobTargetSpec, seed: u64, interval: u32) -> Self {
         Self {
             priority,
             spec,
+            seed,
+            random_interval: reduced_tick_delay(interval),
+            unseen_ticks: 0,
             candidate: None,
         }
     }
@@ -2683,9 +2857,12 @@ impl NearestAttackableMobGoal {
             }
             MobPreySelector::Etypes(etypes) => etypes.contains(&mob.etype),
         };
-        matches
-            && (!self.spec.baby_only || mob.baby)
-            && (!self.spec.must_see || mob.line_of_sight)
+        matches && (!self.spec.baby_only || mob.baby)
+    }
+
+    /// `TargetingConditions.forCombat().range(...)` as this engine observes it.
+    fn in_reach(&self, ctx: &GoalContext<'_>, mob: &NearbyMob) -> bool {
+        entity_distance_sq(ctx.position, mob.position) <= self.spec.max_dist * self.spec.max_dist
     }
 }
 
@@ -2695,8 +2872,34 @@ impl Goal for NearestAttackableMobGoal {
         self.candidate = perception
             .nearest(position, self.spec.max_dist, |mob| self.accepts(mob));
     }
-    fn can_use(&self, _: &GoalContext<'_>) -> bool {
-        self.candidate.is_some()
+    fn can_use(&mut self, ctx: &GoalContext<'_>) -> bool {
+        if self.random_interval > 0
+            && goal_seed_draw(&mut self.seed) % u64::from(self.random_interval) != 0
+        {
+            return false;
+        }
+        self.unseen_ticks = 0;
+        // `TargetingConditions.forCombat` (`cef.a()`, `mustSee = true`) makes
+        // acquisition require line of sight for every registration, whatever
+        // `mustSee` says about the running target.
+        self.candidate
+            .is_some_and(|mob| self.in_reach(ctx, &mob) && mob.line_of_sight)
+    }
+    fn can_continue_to_use(&mut self, ctx: &GoalContext<'_>) -> bool {
+        // Vanilla `TargetGoal.canContinueToUse`: the target must stay in reach,
+        // and losing sight is tolerated for `reducedTickDelay(60)` updates.
+        let Some(mob) = self.candidate else {
+            return false;
+        };
+        if !self.in_reach(ctx, &mob) {
+            return false;
+        }
+        if !self.spec.must_see || mob.line_of_sight {
+            self.unseen_ticks = 0;
+            return true;
+        }
+        self.unseen_ticks += 1;
+        self.unseen_ticks <= reduced_tick_delay(60)
     }
     fn start(&mut self, _: &GoalContext<'_>) {}
     fn tick(&mut self, _: &GoalContext<'_>) -> Option<GoalOutput> {
@@ -2705,7 +2908,9 @@ impl Goal for NearestAttackableMobGoal {
             ..GoalOutput::default()
         })
     }
-    fn stop(&mut self, _: &GoalContext<'_>) {}
+    fn stop(&mut self, _: &GoalContext<'_>) {
+        self.unseen_ticks = 0;
+    }
 }
 
 /// Vanilla `targetSelector` mob-vs-mob goals from each mob's
@@ -2715,7 +2920,8 @@ impl Goal for NearestAttackableMobGoal {
 pub(crate) fn build_target_selector_for_etype(etype: i64) -> TargetSelector {
     use MobPreySelector::*;
     let mut selector = TargetSelector::default();
-    let mut add = |priority: i32, prey, max_dist, must_see, baby_only| {
+    let mut add = |priority: i32, prey, max_dist, must_see, baby_only, interval| {
+        let seed = (etype as u64).wrapping_mul(0x9e3779b97f4a7c15) ^ (priority as u64);
         selector.add_goal(Box::new(NearestAttackableMobGoal::new(
             priority,
             MobTargetSpec {
@@ -2724,25 +2930,28 @@ pub(crate) fn build_target_selector_for_etype(etype: i64) -> TargetSelector {
                 must_see,
                 baby_only,
             },
+            seed,
+            interval,
         )));
     };
     match etype {
         // SnowGolem: NearestAttackableTargetGoal<Mob> -> instanceof Enemy,
         // inside the snowball attack radius.
-        96 => add(1, HostileMobs, 10.0, true, false),
+        96 => add(1, HostileMobs, 10.0, true, false, 10),
         // IronGolem: Enemy && !(entity instanceof Creeper).
-        57 => add(3, HostileExcept(&[23]), 16.0, false, false),
+        57 => add(3, HostileExcept(&[23]), 16.0, false, false, 5),
         // Untamed Wolf: Sheep/Rabbit/Fox prey plus the AbstractSkeleton family.
         122 => {
-            add(4, Etypes(&[87, 84, 42]), 16.0, false, false);
-            add(5, Etypes(&[91, 102, 11, 120]), 16.0, false, false);
+            add(4, Etypes(&[87, 84, 42]), 16.0, false, false, 10);
+            add(5, Etypes(&[91, 102, 11, 120]), 16.0, false, false, 10);
         }
-        // Fox: Chicken, Rabbit, small fish, and baby Turtle prey.
+        // Fox: Chicken, Rabbit, small fish, and baby Turtle prey. Vanilla
+        // gives the fish goal `randomInterval` 20; the rest use 10.
         42 => {
-            add(4, Etypes(&[19]), 16.0, false, false);
-            add(4, Etypes(&[84]), 16.0, false, false);
-            add(4, Etypes(&[20, 86, 110]), 16.0, false, false);
-            add(4, Etypes(&[111]), 16.0, false, true);
+            add(4, Etypes(&[19]), 16.0, false, false, 10);
+            add(4, Etypes(&[84]), 16.0, false, false, 10);
+            add(4, Etypes(&[20, 86, 110]), 16.0, false, false, 20);
+            add(4, Etypes(&[111]), 16.0, false, true, 10);
         }
         _ => {}
     }
@@ -2774,8 +2983,8 @@ impl OpenDoorGoal {
 
 impl Goal for OpenDoorGoal {
     goal_accessors!(GoalFlags::MOVE | GoalFlags::LOOK);
-    fn can_use(&self, ctx: &GoalContext<'_>) -> bool { self.find_door(ctx).is_some() }
-    fn can_continue_to_use(&self, ctx: &GoalContext<'_>) -> bool {
+    fn can_use(&mut self, ctx: &GoalContext<'_>) -> bool { self.find_door(ctx).is_some() }
+    fn can_continue_to_use(&mut self, ctx: &GoalContext<'_>) -> bool {
         self.door
             .is_some_and(|cell| cell_within(ctx, cell, 0.5, 9.0))
     }
@@ -3504,6 +3713,11 @@ pub(crate) fn build_goal_selector_for_etype(etype: i64) -> GoalSelector {
 /// cooldowns, breeding progress and navigation waypoints are retained.
 pub(crate) struct MobAiProfile {
     pub etype: i64,
+    /// `Entity.getId()`; the selector schedule is phased on it so neighbouring
+    /// mobs do not all re-plan on the same tick.
+    pub entity_id: i64,
+    /// `Entity.tickCount`, incremented once per step this profile is ticked.
+    pub tick_count: u32,
     pub selector: GoalSelector,
     /// Vanilla `targetSelector` for mob-vs-mob targets (empty for most mobs).
     pub target_selector: TargetSelector,
@@ -3527,6 +3741,8 @@ impl MobAiProfile {
         };
         Self {
             etype,
+            entity_id: 0,
+            tick_count: 0,
             selector: build_goal_selector_for_etype(etype),
             target_selector: build_target_selector_for_etype(etype),
             perception: MobPerception::default(),
@@ -3615,12 +3831,31 @@ pub(crate) struct MobAiStepResult {
     pub cramming_damage: f32,
 }
 
+/// `Mob.UPDATE_GOAL_SELECTOR_EVERY_N_TICKS`, the divisor behind the selector
+/// phase gate in `Mob.serverAiStep`.
+pub(crate) const UPDATE_GOAL_SELECTOR_EVERY_N_TICKS: u32 = 2;
+
+/// `Mob.serverAiStep`'s phase gate: both selectors run their full schedule only
+/// when `(tickCount + getId()) % 2 == 0`, plus on the entity's first two ticks.
+/// On the other ticks only running goals with `requiresUpdateEveryTick` are
+/// ticked, which is what halves every goal's effective rate.
+pub(crate) fn selector_full_tick(tick_count: u32, entity_id: i64) -> bool {
+    let phase = (i64::from(tick_count) + entity_id)
+        .rem_euclid(i64::from(UPDATE_GOAL_SELECTOR_EVERY_N_TICKS));
+    phase == 0 || tick_count <= 1
+}
+
 /// One tick of scheduling, path-following and intent generation. The caller
 /// supplies observations and a PathWorld, then applies the returned actions.
 pub(crate) fn tick_mob_ai_step(
     profile: &mut MobAiProfile,
     ctx: &GoalContext<'_>,
 ) -> MobAiStepResult {
+    profile.tick_count = profile.tick_count.saturating_add(1);
+    let ctx = &GoalContext {
+        tick_count: profile.tick_count,
+        ..*ctx
+    };
     profile.selector.perception.clone_from(&profile.perception);
     profile
         .target_selector
@@ -3628,12 +3863,21 @@ pub(crate) fn tick_mob_ai_step(
         .clone_from(&profile.perception);
     // Vanilla ticks the target selector first, so a mob-vs-mob target chosen
     // this tick already feeds the goal selector.
-    let targets = profile.target_selector.tick(ctx);
+    let full = selector_full_tick(profile.tick_count, profile.entity_id);
+    let targets = if full {
+        profile.target_selector.tick(ctx)
+    } else {
+        profile.target_selector.tick_running_goals(ctx)
+    };
     let ctx = &GoalContext {
         target: ctx.target.or_else(|| profile.mob_target_perception(&targets)),
         ..*ctx
     };
-    let mut goal = profile.selector.tick(ctx);
+    let mut goal = if full {
+        profile.selector.tick(ctx)
+    } else {
+        profile.selector.tick_running_goals(ctx, true)
+    };
     goal.merge_missing(targets);
     let cramming_damage = step_cramming_damage(ctx);
     // O(1) idle tick: no goal owns a channel this tick, so the route is dropped
@@ -3845,6 +4089,35 @@ mod mob_ai_tests {
 
     fn mob_at(etype: i64, eid: i32, x: f64, z: f64) -> NearbyMob {
         NearbyMob::new(eid, etype, (x, 1.0, z))
+    }
+
+    /// `NearestAttackableTargetGoal` retries acquisition on a
+    /// `reducedTickDelay(randomInterval)` schedule and only re-evaluates on
+    /// the selector's full ticks, so `mob_target` can take a few live steps
+    /// to appear or clear. Steps until `want` holds for three consecutive
+    /// steps and returns the first step of that run.
+    fn mob_target_hold(
+        profile: &mut MobAiProfile,
+        ctx: &GoalContext<'_>,
+        want: Option<i32>,
+    ) -> usize {
+        let mut first = None;
+        let mut run = 0usize;
+        for step in 1..=120usize {
+            if tick_mob_ai_step(profile, ctx).mob_target == want {
+                if first.is_none() {
+                    first = Some(step);
+                }
+                run += 1;
+                if run == 3 {
+                    return first.unwrap();
+                }
+            } else {
+                first = None;
+                run = 0;
+            }
+        }
+        panic!("mob_target never held {want:?} for three steps");
     }
 
     #[cfg(megu_vanilla_data)]
@@ -4582,11 +4855,11 @@ mod mob_ai_tests {
         fn flags(&self) -> u8 {
             self.flags
         }
-        fn can_use(&self, ctx: &GoalContext<'_>) -> bool {
+        fn can_use(&mut self, ctx: &GoalContext<'_>) -> bool {
             self.events.borrow_mut().push(format!("{} can_use", self.id));
             !self.needs_fire || ctx.on_fire
         }
-        fn can_continue_to_use(&self, ctx: &GoalContext<'_>) -> bool {
+        fn can_continue_to_use(&mut self, ctx: &GoalContext<'_>) -> bool {
             self.can_use(ctx)
         }
         fn is_interruptable(&self) -> bool {
@@ -5202,23 +5475,32 @@ mod mob_ai_tests {
             position: (0.0, 1.0, 0.0),
             ..GoalContext::default()
         };
-        assert_eq!(tick_mob_ai_step(&mut profile, &ctx).mob_target, Some(7));
+        // Acquisition retries on `reducedTickDelay(10)` selector updates, so
+        // the first `mob_target` step is wherever the roll lands.
+        let mut first_target_step = None;
         let mut shots = Vec::new();
-        for tick in 2..=41 {
-            let step = tick_mob_ai_step(&mut profile, &ctx);
+        for step in 1..=160usize {
+            let out = tick_mob_ai_step(&mut profile, &ctx);
+            if out.mob_target == Some(7) && first_target_step.is_none() {
+                first_target_step = Some(step);
+            }
             if let Some(RangedProjectileAction::Snowball {
                 target_eid,
                 target_pos,
                 velocity,
-            }) = step.ranged_attack
+            }) = out.ranged_attack
             {
-                shots.push((tick, target_eid, target_pos, velocity));
+                shots.push((step, target_eid, target_pos, velocity));
+            }
+            if shots.len() == 2 {
+                break;
             }
         }
+        let acquired = first_target_step.expect("snow golem never acquired the zombie");
         // Vanilla arms the 20-tick interval on first sight, then repeats it.
         assert_eq!(shots.len(), 2, "{shots:?}");
-        assert_eq!(shots[0].0, 21);
-        assert_eq!(shots[1].0, 41);
+        assert_eq!(shots[0].0, acquired + 20);
+        assert_eq!(shots[1].0, acquired + 40);
         assert!(shots.iter().all(|(_, eid, ..)| *eid == 7));
         let (vx, vy, vz) = shots[0].3;
         let speed = (vx * vx + vy * vy + vz * vz).sqrt();
@@ -5226,7 +5508,7 @@ mod mob_ai_tests {
         assert!(vx > 0.0, "snowball flies toward the target");
         // Passive mobs are never Enemy targets.
         profile.perception.nearby_mobs = vec![mob_at(22, 8, 5.0, 0.0)];
-        assert_eq!(tick_mob_ai_step(&mut profile, &ctx).mob_target, None);
+        mob_target_hold(&mut profile, &ctx, None);
     }
 
     #[test]
@@ -5237,16 +5519,16 @@ mod mob_ai_tests {
             ..GoalContext::default()
         };
         profile.perception.nearby_mobs = vec![mob_at(23, 5, 4.0, 0.0)];
-        assert_eq!(tick_mob_ai_step(&mut profile, &ctx).mob_target, None);
+        mob_target_hold(&mut profile, &ctx, None);
         profile.perception.nearby_mobs = vec![mob_at(124, 7, 4.0, 0.0)];
-        assert_eq!(tick_mob_ai_step(&mut profile, &ctx).mob_target, Some(7));
+        mob_target_hold(&mut profile, &ctx, Some(7));
         // The creeper is the closest mob yet the skeleton still wins.
         profile.perception.nearby_mobs = vec![
             mob_at(124, 7, 10.0, 0.0),
             mob_at(91, 8, 3.0, 0.0),
             mob_at(23, 5, 1.0, 0.0),
         ];
-        assert_eq!(tick_mob_ai_step(&mut profile, &ctx).mob_target, Some(8));
+        mob_target_hold(&mut profile, &ctx, Some(8));
     }
 
     #[test]
@@ -5257,12 +5539,12 @@ mod mob_ai_tests {
             ..GoalContext::default()
         };
         profile.perception.nearby_mobs = vec![mob_at(87, 7, 5.0, 0.0)];
-        assert_eq!(tick_mob_ai_step(&mut profile, &ctx).mob_target, Some(7));
+        mob_target_hold(&mut profile, &ctx, Some(7));
         profile.perception.nearby_mobs = vec![mob_at(91, 8, 5.0, 0.0)];
-        assert_eq!(tick_mob_ai_step(&mut profile, &ctx).mob_target, Some(8));
+        mob_target_hold(&mut profile, &ctx, Some(8));
         // Pigs are not wolf prey.
         profile.perception.nearby_mobs = vec![mob_at(77, 9, 5.0, 0.0)];
-        assert_eq!(tick_mob_ai_step(&mut profile, &ctx).mob_target, None);
+        mob_target_hold(&mut profile, &ctx, None);
     }
 
     #[test]
@@ -5274,19 +5556,15 @@ mod mob_ai_tests {
         };
         for etype in [19, 84, 20, 86, 110] {
             profile.perception.nearby_mobs = vec![mob_at(etype, 7, 5.0, 0.0)];
-            assert_eq!(
-                tick_mob_ai_step(&mut profile, &ctx).mob_target,
-                Some(7),
-                "fox must target etype {etype}"
-            );
+            mob_target_hold(&mut profile, &ctx, Some(7));
         }
         // Turtles only qualify while babies.
         profile.perception.nearby_mobs = vec![mob_at(111, 7, 5.0, 0.0)];
-        assert_eq!(tick_mob_ai_step(&mut profile, &ctx).mob_target, None);
+        mob_target_hold(&mut profile, &ctx, None);
         let mut baby = mob_at(111, 7, 5.0, 0.0);
         baby.baby = true;
         profile.perception.nearby_mobs = vec![baby];
-        assert_eq!(tick_mob_ai_step(&mut profile, &ctx).mob_target, Some(7));
+        mob_target_hold(&mut profile, &ctx, Some(7));
     }
 
     #[test]
@@ -5297,10 +5575,10 @@ mod mob_ai_tests {
         };
         let mut goal = RandomLookAroundGoal::new(8, 1.62, 7);
         assert!(!goal.can_use(&ctx));
-        // The 2% roll lands deterministically inside a bounded idle window.
+        // The 2% roll lands deterministically inside a bounded window of
+        // selector updates.
         let mut armed_at = None;
         for tick in 1..=200 {
-            goal.idle_tick(&ctx);
             if goal.can_use(&ctx) {
                 armed_at = Some(tick);
                 break;
@@ -5337,7 +5615,6 @@ mod mob_ai_tests {
         };
         let mut armed = false;
         for _ in 0..200 {
-            goal.idle_tick(&in_band);
             if goal.can_use(&in_band) {
                 armed = true;
                 break;
@@ -5365,7 +5642,6 @@ mod mob_ai_tests {
             ..GoalContext::default()
         };
         for _ in 0..200 {
-            out_of_band.idle_tick(&far);
             assert!(!out_of_band.can_use(&far));
         }
     }
@@ -5476,8 +5752,7 @@ mod mob_ai_tests {
         };
         let mut goal = ZombieAttackTurtleEggGoal::new(4, 3);
         goal.mob_griefing = RuleProbe(|| true);
-        assert!(!goal.can_use(&start));
-        goal.idle_tick(&start);
+        // The egg scan is a `canUse` side effect, so the first update finds it.
         assert!(goal.can_use(&start));
         goal.start(&start);
         // The closer egg wins and the mob paths onto the block above it.
@@ -5581,7 +5856,6 @@ mod mob_ai_tests {
         };
         let mut goal = MoveThroughVillageGoal::new(6, true, 5);
         goal.daytime = RuleProbe(|| false);
-        goal.idle_tick(&ctx);
         assert!(goal.can_use(&ctx));
         goal.start(&ctx);
         // The open doorway wins over the farther closed door.
@@ -5599,8 +5873,8 @@ mod mob_ai_tests {
             world: Some(&world),
             ..GoalContext::default()
         };
-        no_break.idle_tick(&lone_door);
         // The open door at (8,1,0) is still in range and wins.
+        assert!(no_break.can_use(&lone_door));
         assert_eq!(no_break.dest, Some((8, 1, 0)));
     }
 
@@ -5879,4 +6153,287 @@ mod mob_ai_tests {
         assert_eq!(ai_swim_velocity((1.0, 1.0, 1.0), (1.0, 1.0, 1.0), 0.5), (0.0, 0.0, 0.0));
     }
 
+    /// Goal that counts the selector's `canUse` and `tick` calls, and echoes
+    /// whatever channels the case under test needs.
+    struct ProbeGoal {
+        priority: i32,
+        flags: u8,
+        required: bool,
+        uses: Rc<std::cell::Cell<u32>>,
+        ticks: Rc<std::cell::Cell<u32>>,
+        output: GoalOutput,
+    }
+
+    impl ProbeGoal {
+        fn new(priority: i32, flags: u8, required: bool, output: GoalOutput) -> (Self, Probe) {
+            let probe = Probe::default();
+            (
+                Self {
+                    priority,
+                    flags,
+                    required,
+                    uses: probe.uses.clone(),
+                    ticks: probe.ticks.clone(),
+                    output,
+                },
+                probe,
+            )
+        }
+    }
+
+    #[derive(Default)]
+    struct Probe {
+        uses: Rc<std::cell::Cell<u32>>,
+        ticks: Rc<std::cell::Cell<u32>>,
+    }
+
+    impl Probe {
+        fn uses(&self) -> u32 {
+            self.uses.get()
+        }
+        fn ticks(&self) -> u32 {
+            self.ticks.get()
+        }
+    }
+
+    impl Goal for ProbeGoal {
+        fn priority(&self) -> i32 {
+            self.priority
+        }
+        fn flags(&self) -> u8 {
+            self.flags
+        }
+        fn requires_update_every_tick(&self) -> bool {
+            self.required
+        }
+        fn can_use(&mut self, _: &GoalContext<'_>) -> bool {
+            self.uses.set(self.uses.get() + 1);
+            true
+        }
+        fn start(&mut self, _: &GoalContext<'_>) {}
+        fn tick(&mut self, _: &GoalContext<'_>) -> Option<GoalOutput> {
+            self.ticks.set(self.ticks.get() + 1);
+            Some(self.output.clone())
+        }
+        fn stop(&mut self, _: &GoalContext<'_>) {}
+    }
+
+    /// A profile with an empty production selector, so a case can register its
+    /// own probe goals.
+    fn probe_profile(entity_id: i64) -> MobAiProfile {
+        let mut profile = MobAiProfile::new(0);
+        profile.entity_id = entity_id;
+        profile.selector = GoalSelector::default();
+        profile
+    }
+
+    #[test]
+    fn selector_full_tick_follows_the_vanilla_entity_phase() {
+        // `(tickCount + getId()) % 2 == 0`, plus the entity's first two ticks.
+        assert!(selector_full_tick(1, 0));
+        assert!(selector_full_tick(1, 9));
+        assert!(selector_full_tick(2, 0));
+        assert!(!selector_full_tick(2, 1));
+        assert!(!selector_full_tick(3, 0));
+        assert!(selector_full_tick(3, 1));
+        assert!(!selector_full_tick(4, 1));
+        assert!(selector_full_tick(4, 2));
+        // Over a hundred ticks each entity gets the odd ticks or the even ones,
+        // plus the two-tick warm-up at the start.
+        let window = |entity_id| {
+            (1..=100u32)
+                .filter(|&tick| selector_full_tick(tick, entity_id))
+                .count()
+        };
+        assert_eq!(window(0), 51);
+        assert_eq!(window(5), 51);
+        // Neighbouring ids are on opposite phases.
+        for tick in 3..=20u32 {
+            assert_ne!(selector_full_tick(tick, 4), selector_full_tick(tick, 5));
+        }
+    }
+
+    #[test]
+    fn goal_selector_runs_its_update_pass_every_other_entity_tick() {
+        let ctx = GoalContext {
+            position: (0.5, 1.0, 0.5),
+            ..GoalContext::default()
+        };
+        let mut profile = probe_profile(0);
+        let (goal, probe) = ProbeGoal::new(
+            1,
+            GoalFlags::MOVE,
+            true,
+            GoalOutput {
+                move_target: Some((2.5, 1.0, 0.5)),
+                ..GoalOutput::default()
+            },
+        );
+        profile.selector.add_goal(Box::new(goal));
+        for _ in 0..100 {
+            tick_mob_ai_step(&mut profile, &ctx);
+        }
+        // One `canUse` per full update; the goal requires an update every tick,
+        // so it still ticks on all hundred.
+        assert_eq!(probe.uses(), 51);
+        assert_eq!(probe.ticks(), 100);
+    }
+
+    #[test]
+    fn skipped_goal_ticks_replay_only_the_persistent_channels() {
+        let ctx = GoalContext {
+            position: (0.5, 1.0, 0.5),
+            ..GoalContext::default()
+        };
+        let mut profile = probe_profile(0);
+        let (goal, probe) = ProbeGoal::new(
+            1,
+            GoalFlags::MOVE,
+            false,
+            GoalOutput {
+                move_target: Some((2.5, 1.0, 0.5)),
+                look_target: Some((2.5, 1.0, 0.5)),
+                attack_target: Some(77),
+                ..GoalOutput::default()
+            },
+        );
+        profile.selector.add_goal(Box::new(goal));
+        let mut moved = 0;
+        let mut attacked = 0;
+        for _ in 0..100 {
+            let step = tick_mob_ai_step(&mut profile, &ctx);
+            if step.move_target.is_some() {
+                moved += 1;
+            }
+            if step.attack_target.is_some() {
+                attacked += 1;
+            }
+        }
+        assert_eq!(probe.ticks(), 51);
+        // The navigation command survives the skipped ticks; the attack does
+        // not fire twice for one goal tick.
+        assert_eq!(moved, 100);
+        assert_eq!(attacked, 51);
+    }
+
+    #[test]
+    fn goal_registration_order_is_the_selection_order() {
+        let ctx = GoalContext::default();
+        let mut selector = GoalSelector::default();
+        // Registered out of priority order with disjoint flags: vanilla keeps
+        // insertion order, so the first goal registered wins the merge.
+        let (late, _late_probe) = ProbeGoal::new(
+            9,
+            GoalFlags::LOOK,
+            true,
+            GoalOutput {
+                look_target: Some((9.0, 0.0, 0.0)),
+                ..GoalOutput::default()
+            },
+        );
+        let (early, _early_probe) = ProbeGoal::new(
+            1,
+            GoalFlags::JUMP,
+            true,
+            GoalOutput {
+                look_target: Some((1.0, 0.0, 0.0)),
+                ..GoalOutput::default()
+            },
+        );
+        selector.add_goal(Box::new(late));
+        selector.add_goal(Box::new(early));
+        let mut ctx = ctx;
+        ctx.tick_count = 1;
+        assert_eq!(
+            selector.tick(&ctx).look_target,
+            Some((9.0, 0.0, 0.0)),
+            "registration order, not priority, decides the merge"
+        );
+    }
+
+    #[test]
+    fn target_goal_retries_on_the_reduced_interval() {
+        let ctx = GoalContext {
+            position: (0.5, 1.0, 0.5),
+            ..GoalContext::default()
+        };
+        let mut profile = MobAiProfile::new(122);
+        profile.entity_id = 0;
+        profile.perception.nearby_mobs = vec![mob_at(87, 7, 4.0, 0.5)];
+        // `randomInterval = reducedTickDelay(10) = 5`: the nearest-target scan
+        // is a one-in-five retry, not a per-tick guarantee.
+        let first = (1..=60)
+            .find(|_| tick_mob_ai_step(&mut profile, &ctx).mob_target.is_some())
+            .expect("wolf never acquired the sheep");
+        assert!(first > 1, "target acquired on the first update: {first}");
+        assert!(first <= 11, "target acquisition too slow: {first}");
+    }
+
+    #[test]
+    fn target_goal_forgets_a_target_after_thirty_updates_out_of_sight() {
+        let ctx = GoalContext {
+            position: (0.5, 1.0, 0.5),
+            ..GoalContext::default()
+        };
+        let mut goal = NearestAttackableMobGoal::new(
+            4,
+            MobTargetSpec {
+                prey: MobPreySelector::Etypes(&[87]),
+                max_dist: 16.0,
+                must_see: true,
+                baby_only: false,
+            },
+            11,
+            10,
+        );
+        let seen = |line_of_sight: bool| {
+            let mut mob = mob_at(87, 7, 4.0, 0.5);
+            mob.line_of_sight = line_of_sight;
+            mob
+        };
+        // Roll until the interval lets the goal acquire.
+        let acquired = (0..40).any(|_| {
+            goal.perceive((0.5, 1.0, 0.5), &MobPerception {
+                nearby_mobs: vec![seen(true)],
+            });
+            goal.can_use(&ctx)
+        });
+        assert!(acquired, "target goal never acquired");
+        goal.start(&ctx);
+        // Vanilla tolerates `reducedTickDelay(60) = 30` updates without sight.
+        for _ in 0..30 {
+            goal.perceive((0.5, 1.0, 0.5), &MobPerception {
+                nearby_mobs: vec![seen(false)],
+            });
+            assert!(goal.can_continue_to_use(&ctx));
+        }
+        goal.perceive((0.5, 1.0, 0.5), &MobPerception {
+            nearby_mobs: vec![seen(false)],
+        });
+        assert!(!goal.can_continue_to_use(&ctx));
+    }
+
+    #[test]
+    fn target_goal_requires_line_of_sight_to_acquire() {
+        let ctx = GoalContext::default();
+        let mut goal = NearestAttackableMobGoal::new(
+            4,
+            MobTargetSpec {
+                prey: MobPreySelector::Etypes(&[87]),
+                max_dist: 16.0,
+                must_see: true,
+                baby_only: false,
+            },
+            3,
+            10,
+        );
+        let mut blind = mob_at(87, 7, 4.0, 0.5);
+        blind.line_of_sight = false;
+        for _ in 0..40 {
+            goal.perceive((0.5, 1.0, 0.5), &MobPerception {
+                nearby_mobs: vec![blind],
+            });
+            assert!(!goal.can_use(&ctx));
+        }
+    }
 }

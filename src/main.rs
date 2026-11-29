@@ -4635,13 +4635,19 @@ impl Goal for LiveSkeletonBowGoal {
     fn priority(&self) -> i32 {
         4
     }
+    fn requires_update_every_tick(&self) -> bool {
+        // This live shim stands in for the skeleton's whole ranged attack and
+        // carries no draw timer of its own, so it keeps a per-tick action lane
+        // rather than following the selector phase.
+        true
+    }
     fn flags(&self) -> u8 {
         GoalFlags::MOVE | GoalFlags::LOOK
     }
-    fn can_use(&self, ctx: &GoalContext<'_>) -> bool {
+    fn can_use(&mut self, ctx: &GoalContext<'_>) -> bool {
         ctx.target.is_some()
     }
-    fn can_continue_to_use(&self, ctx: &GoalContext<'_>) -> bool {
+    fn can_continue_to_use(&mut self, ctx: &GoalContext<'_>) -> bool {
         self.can_use(ctx)
     }
     fn start(&mut self, _: &GoalContext<'_>) {}
@@ -4671,9 +4677,12 @@ impl Goal for LiveSkeletonBowGoal {
 
 // The live passive tick has a rest interval between random walks. Without it
 // the standalone GP-1 stroll goal chooses a destination on every idle tick.
+// The window is keyed on `Entity.tickCount`, so it stays a game-tick period
+// even though `canUse` only runs on the selector's update ticks.
 struct LivePastureRest {
-    ticks: u64,
-    first_walk: u64,
+    interval: u64,
+    /// Per-mob offset so a pasture does not start every walk on the same tick.
+    offset: u64,
 }
 
 impl Goal for LivePastureRest {
@@ -4683,20 +4692,12 @@ impl Goal for LivePastureRest {
     fn flags(&self) -> u8 {
         GoalFlags::MOVE
     }
-    fn can_use(&self, _: &GoalContext<'_>) -> bool {
-        let interval = MOB_SPAWN_CHANCE_DENOMINATOR / 12;
-        self.ticks < self.first_walk || (self.ticks - self.first_walk) % interval >= 10
-    }
-    fn can_continue_to_use(&self, ctx: &GoalContext<'_>) -> bool {
-        self.can_use(ctx)
+    fn can_use(&mut self, ctx: &GoalContext<'_>) -> bool {
+        (u64::from(ctx.tick_count) + self.offset) % self.interval >= 10
     }
     fn start(&mut self, _: &GoalContext<'_>) {}
     fn stop(&mut self, _: &GoalContext<'_>) {}
-    fn idle_tick(&mut self, _: &GoalContext<'_>) {
-        self.ticks += 1;
-    }
     fn tick(&mut self, _: &GoalContext<'_>) -> Option<GoalOutput> {
-        self.ticks += 1;
         None
     }
 }
@@ -4704,11 +4705,14 @@ impl Goal for LivePastureRest {
 fn new_live_mob_profile(mob: &Mob) -> MobAiProfile {
     let etype = mob.etype;
     let mut profile = MobAiProfile::new(etype);
+    // `Mob.serverAiStep` phases the goal schedule on `tickCount + getId()`, so
+    // neighbouring mobs re-plan on alternating ticks instead of in lockstep.
+    profile.entity_id = i64::from(mob.eid);
     if matches!(etype, 19 | 22 | 77 | 87) {
         let interval = MOB_SPAWN_CHANCE_DENOMINATOR / 12;
         profile.selector.add_goal(Box::new(LivePastureRest {
-            ticks: 0,
-            first_walk: interval + mob.eid as u64 % interval,
+            interval,
+            offset: mob.eid as u64 % interval,
         }));
     }
     if etype == 91 {
@@ -7642,11 +7646,14 @@ fn live_mob_tick_dimension(
 
         let goal_ctx = GoalContext {
             position,
+            // `tick_mob_ai_step` replaces this with the profile's own counter.
+            tick_count: 0,
             width: spec.width,
             height: f64::from(spec.height),
             in_water,
             in_lava,
             on_fire: reg.name_of(feet_state) == "minecraft:fire",
+            on_ground: mob_has_support_dim(dim, m.etype, pos[0], pos[1], pos[2]),
             recently_hurt: m
                 .hurt_at
                 .lock()
