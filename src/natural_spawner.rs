@@ -902,7 +902,9 @@ impl SpawnPack {
     fn new(origin: NaturalSpawnPos, roll: f32) -> Self {
         Self {
             pos: origin,
-            attempts: (roll * 4.0) as i32,
+            // Vanilla `NaturalSpawner` rolls `Mth.floor(rand * 4.0F)` pack
+            // attempts, so a quarter of packs probe nothing at all.
+            attempts: (roll * 4.0).floor() as i32,
             tried: 0,
         }
     }
