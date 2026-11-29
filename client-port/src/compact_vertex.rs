@@ -21,6 +21,9 @@ const PACKED_LAYER_FLUID: u32 = 3;
 /// angle (`packed.rs` `FLUID_FLOW_SHIFT`): those lanes are dead on the GPU and
 /// a sloped fluid face always packs a 1x1 footprint, so the compact record
 /// forwards them verbatim instead of applying the `-1` extent transform.
+/// The flow byte is only 8 bits, so packed bits 28..29 must stay clear on a
+/// fluid vertex — `is_representable` rejects them rather than letting the
+/// compact record's corner bits silently overwrite them.
 const PACKED_FLUID_FLOW_MASK: u32 = 0x0ff0_0000;
 
 #[inline(always)]
@@ -254,10 +257,16 @@ impl CompactVoxelVertex {
         let y_fixed = (position >> 10) & 0x000f_ffff;
         let width = (vertex.attributes >> PACKED_WIDTH_SHIFT) & 0x1f;
         let height = (vertex.attributes >> PACKED_HEIGHT_SHIFT) & 0x1f;
+        let fluid = packed_is_fluid(vertex.attributes);
         // Fluid vertices carry the flow angle instead of quad extents.
-        let extents_ok = packed_is_fluid(vertex.attributes)
+        let extents_ok = fluid
             || ((1..=COMPACT_VERTEX_MAX_EDGE).contains(&width)
                 && (1..=COMPACT_VERTEX_MAX_EDGE).contains(&height));
+        // A fluid vertex's bits 20..27 are the 8-bit flow angle and bits
+        // 30..31 the corner; the compact record's top two attribute bits hold
+        // the corner, so packed bits 28..29 have no home. `packed.rs` always
+        // emits them clear — reject anything else instead of truncating.
+        let fluid_bits_ok = !fluid || vertex.attributes & 0x3000_0000 == 0;
 
         position & 0xc000_0000 == 0
             && x <= COMPACT_VERTEX_MAX_EDGE
@@ -266,6 +275,7 @@ impl CompactVoxelVertex {
             && vertex.state_id <= COMPACT_VERTEX_MAX_STATE_ID
             && vertex.tint <= COMPACT_VERTEX_MAX_TINT
             && extents_ok
+            && fluid_bits_ok
     }
 
     /// Converts a [`PackedVertex`] without loss when it is representable.

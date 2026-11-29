@@ -2616,21 +2616,44 @@ fn fluid_side_uv(p: vec3<f32>, direction: u32, corner: u32) -> vec2<f32> {
     return vec2<f32>(cu.x, v);
 }
 
+/// Whether this fragment is a flowing fluid `+Y` face — the only case the
+/// rotated `fluid_top_uv` mapping applies. `LiquidBlockRenderer` branches on
+/// its flow vector being exactly zero: a still cell stretches the whole still
+/// sprite over the block, a flowing one samples the rotated middle half — for
+/// the `+Y` face only. The `-Y` face keeps the unrotated
+/// `getU(0)/getV(0)/getV(1)/getU(1)` rectangle of `sprites[0]` however the
+/// cell flows.
+fn fluid_top_flowing(fluid: vec4<f32>, flow: f32) -> bool {
+    return fluid.x > 0.0 && fluid.y == 1.0 && flow >= 0.5;
+}
+
 /// Final sprite UV for one terrain fragment: the vanilla fluid mapping for
 /// fluid quads, the world-anchored `tiled_uv` otherwise.
 fn fluid_sample_uv(uv: vec2<f32>, fluid: vec4<f32>, flow: f32) -> vec2<f32> {
-    if fluid.x <= 0.0 || fluid.y >= 2.0 {
-        return uv;
-    }
-    // `LiquidBlockRenderer` branches on its flow vector being exactly zero: a
-    // still cell stretches the whole still sprite over the block, a flowing
-    // one samples the rotated middle half — for the `+Y` face only. The `-Y`
-    // face keeps the unrotated `getU(0)/getV(0)/getV(1)/getU(1)` rectangle of
-    // `sprites[0]` however the cell flows.
-    if flow < 0.5 || fluid.y != 1.0 {
+    if !fluid_top_flowing(fluid, flow) {
         return uv;
     }
     return fluid_top_uv(uv, fluid.zw);
+}
+
+/// `dpdx`/`dpdy` of the rotated fluid UV, taken from the *unwrapped* cell
+/// coordinate `p`. `fluid_top_uv` wraps `fract(p)` inside each block, so
+/// differentiating its result jumps at every block boundary and pins the
+/// atlas to the coarsest mip — a blurry seam on every flowing-fluid edge. The
+/// mapping is affine, so the true screen-space derivative is the constant
+/// flow rotation applied to `p`'s own smooth derivative; returns
+/// `(d_uv/dx, d_uv/dy)` in the same cell space `atlas_sample_rect` expects.
+fn fluid_top_grad(p: vec2<f32>, trig: vec2<f32>) -> vec4<f32> {
+    let s = trig.x;
+    let c = trig.y;
+    let px = dpdx(p);
+    let py = dpdy(p);
+    return vec4<f32>(
+        0.5 * (s * px.x + c * px.y),
+        0.5 * (-c * px.x + s * px.y),
+        0.5 * (s * py.x + c * py.y),
+        0.5 * (-c * py.x + s * py.y),
+    );
 }
 
 /// Vertex-stage UV. Fluid side faces are fully determined per vertex: the face
@@ -2700,17 +2723,26 @@ fn terrain_albedo(state_id: u32, tint: u32, rect: vec4<f32>) -> vec3<f32> {
 
 // `anim` is (next slot's v0, interpolate blend): the second fetch only
 // runs for `.mcmeta` sprites mid-transition, so static terrain stays a
-// single texture fetch.
-fn atlas_sample_rect(rect: vec4<f32>, anim: vec4<f32>, uv: vec2<f32>) -> vec4<f32> {
+// single texture fetch. `duv_dx`/`duv_dy` are the screen-space derivatives
+// of `uv` in cell space; callers whose UV mapping wraps per block (the
+// rotated fluid top) pass the smooth unwrapped derivative instead of
+// `dpdx(uv)`, which would explode on every block boundary.
+fn atlas_sample_rect_grad(
+    rect: vec4<f32>,
+    anim: vec4<f32>,
+    uv: vec2<f32>,
+    duv_dx: vec2<f32>,
+    duv_dy: vec2<f32>,
+) -> vec4<f32> {
     if rect.z <= 0.0 || rect.w <= 0.0 {
         return vec4<f32>(1.0);
     }
-    let duv_dx = dpdx(uv) * rect.zw;
-    let duv_dy = dpdy(uv) * rect.zw;
+    let texel_dx = duv_dx * rect.zw;
+    let texel_dy = duv_dy * rect.zw;
     let cur = textureSampleGrad(
         atlas_tex, atlas_sampler,
         rect.xy + fract(uv) * rect.zw,
-        duv_dx, duv_dy,
+        texel_dx, texel_dy,
     );
     if anim.y <= 0.0 {
         return cur;
@@ -2719,9 +2751,31 @@ fn atlas_sample_rect(rect: vec4<f32>, anim: vec4<f32>, uv: vec2<f32>) -> vec4<f3
         atlas_tex, atlas_sampler,
         vec2<f32>(rect.x + fract(uv.x) * rect.z,
                   anim.x + fract(uv.y) * rect.w),
-        duv_dx, duv_dy,
+        texel_dx, texel_dy,
     );
     return mix(cur, next, anim.y);
+}
+
+fn atlas_sample_rect(rect: vec4<f32>, anim: vec4<f32>, uv: vec2<f32>) -> vec4<f32> {
+    return atlas_sample_rect_grad(rect, anim, uv, dpdx(uv), dpdy(uv));
+}
+
+/// Terrain atlas fetch: `atlas_sample_rect` plus the flowing-fluid `+Y`
+/// derivative fix. `p` is the continuous world-anchored cell coordinate —
+/// never the `fract`-wrapped `fluid_top_uv` output — so `fluid_top_grad`
+/// stays smooth across block boundaries.
+fn terrain_atlas_sample(
+    rect: vec4<f32>,
+    anim: vec4<f32>,
+    p: vec2<f32>,
+    fluid: vec4<f32>,
+    flow: f32,
+) -> vec4<f32> {
+    if fluid_top_flowing(fluid, flow) {
+        let grad = fluid_top_grad(p, fluid.zw);
+        return atlas_sample_rect_grad(rect, anim, fluid_top_uv(p, fluid.zw), grad.xy, grad.zw);
+    }
+    return atlas_sample_rect(rect, anim, fluid_sample_uv(p, fluid, flow));
 }
 
 // Vanilla `fog.glsl` fog share, once per vertex: `smoothstep` over the
@@ -2965,7 +3019,7 @@ fn terrain_translucent_vs(in: TranslucentVertex) -> TranslucentFragment {
 @fragment
 fn terrain_fs(in: TerrainFragment) -> @location(0) vec4<f32> {
     let n = normalize(in.normal);
-    let texel = atlas_sample_rect(in.atlas_rect, in.atlas_anim, fluid_sample_uv(in.uv, in.fluid, in.fluid_flow));
+    let texel = terrain_atlas_sample(in.atlas_rect, in.atlas_anim, in.uv, in.fluid, in.fluid_flow);
     // Vanilla picks the alpha test from the block's render type, not the
     // sprite: `rendertype_cutout` discards `< 0.1` and
     // `rendertype_cutout_mipped` — `ItemBlockRenderTypes` resolves that one
@@ -3010,7 +3064,7 @@ fn terrain_fs(in: TerrainFragment) -> @location(0) vec4<f32> {
 @fragment
 fn terrain_translucent_fs(in: TranslucentFragment) -> @location(0) vec4<f32> {
     let n = normalize(in.normal);
-    let texel = atlas_sample_rect(in.atlas_rect, in.atlas_anim, fluid_sample_uv(in.uv, in.fluid, in.fluid_flow));
+    let texel = terrain_atlas_sample(in.atlas_rect, in.atlas_anim, in.uv, in.fluid, in.fluid_flow);
     let surface = in.albedo * texel.rgb * in.light;
     var color = surface;
     var light_mask = draw_light_mask(min(dyn_lights.light_count.x, 64u));
@@ -4368,6 +4422,15 @@ mod fluid_parity_tests {
         fluid_top_uv(uv, fluid[2], fluid[3])
     }
 
+    /// Rust mirror of the WGSL `fluid_top_grad` Jacobian: the affine extension
+    /// of `fluid_top_uv` (the same formula evaluated on the *unwrapped* cell
+    /// coordinate) has the constant derivative `M · dp`, which is what
+    /// `textureSampleGrad` must see — `dpdx` of the `fract`-wrapped result
+    /// explodes on every block boundary.
+    fn fluid_top_jacobian(sin_f: f32, cos_f: f32) -> [[f32; 2]; 2] {
+        [[0.5 * sin_f, 0.5 * cos_f], [-0.5 * cos_f, 0.5 * sin_f]]
+    }
+
     /// Rust mirror of the WGSL `fluid_face_material`: the still/flow choice is
     /// per quad, so a flowing cell's `+Y` face takes the side sprite slot that
     /// `fluid_face_sprites` fills with the flow sprite.
@@ -4465,6 +4528,62 @@ mod fluid_parity_tests {
         }
     }
 
+    #[test]
+    fn flowing_top_gradient_is_the_unwrapped_affine_jacobian() {
+        // `textureSampleGrad` must see the derivative of the *unwrapped*
+        // affine extension of `fluid_top_uv`: constant `M` everywhere,
+        // including across block boundaries where the sampled `fract(p)`
+        // coordinate jumps. Finite-difference the affine map and compare.
+        let unwrapped = |p: [f32; 2], s: f32, c: f32| {
+            [
+                0.5 - 0.25 * (s + c) + 0.5 * s * p[0] + 0.5 * c * p[1],
+                0.5 + 0.25 * (c - s) - 0.5 * c * p[0] + 0.5 * s * p[1],
+            ]
+        };
+        for step in 0..=8 {
+            let angle = -FRAC_PI_2 + TAU * (step as f32) / 9.0;
+            let (s, c) = (angle.sin(), angle.cos());
+            let j = fluid_top_jacobian(s, c);
+            // Probe points on both sides of a block boundary: the derivative
+            // must be identical — that is what keeps the mip level stable.
+            for p in [[0.5, 0.5], [0.999, 0.001], [3.0, -2.0]] {
+                let base = unwrapped(p, s, c);
+                let dx = unwrapped([p[0] + 1.0, p[1]], s, c);
+                let dy = unwrapped([p[0], p[1] + 1.0], s, c);
+                for (got, want) in [
+                    (dx[0] - base[0], j[0][0]),
+                    (dx[1] - base[1], j[1][0]),
+                    (dy[0] - base[0], j[0][1]),
+                    (dy[1] - base[1], j[1][1]),
+                ] {
+                    assert!(
+                        (got - want).abs() < 1e-5,
+                        "angle {angle} p {p:?}: {got} vs {want}"
+                    );
+                }
+            }
+        }
+        // The sampled coordinate still wraps per block — every cell reads the
+        // same rotated middle half — while the affine extension differs by
+        // exactly `M · n`, which is the smooth derivative `textureSampleGrad`
+        // consumes.
+        let (s, c) = (0.6f32, 0.8f32);
+        let j = fluid_top_jacobian(s, c);
+        let wrap = |p: [f32; 2]| [p[0].fract(), p[1].fract()];
+        let a = fluid_top_uv(wrap([0.25, 0.75]), s, c);
+        let b = fluid_top_uv(wrap([1.25, 0.75]), s, c);
+        assert_eq!(a, b, "neighbouring cells sample the same rotated region");
+        let unwrapped = |p: [f32; 2]| {
+            [
+                0.5 - 0.25 * (s + c) + 0.5 * s * p[0] + 0.5 * c * p[1],
+                0.5 + 0.25 * (c - s) - 0.5 * c * p[0] + 0.5 * s * p[1],
+            ]
+        };
+        let (u0, u1) = (unwrapped([0.25, 0.75]), unwrapped([1.25, 0.75]));
+        assert!((u1[0] - u0[0] - j[0][0]).abs() < 1e-5);
+        assert!((u1[1] - u0[1] - j[1][0]).abs() < 1e-5);
+    }
+
     /// `LiquidBlockRenderer` chooses `sprites[0]`/`sprites[1]` per quad, so a
     /// flowing cell's `+Y` face must sample the flow sprite while its `-Y`
     /// face and every still cell keep `sprites[0]`. Until this rule existed
@@ -4548,7 +4667,18 @@ mod fluid_parity_tests {
         assert!(terrain.contains("0.5 + 0.25 * (c - s) - 0.5 * c * cell.x"));
         // Still cells take the whole sprite, flowing ones the rotated half —
         // on the `+Y` face only; the `-Y` face never rotates.
-        assert!(terrain.contains("if flow < 0.5 || fluid.y != 1.0 {"));
+        assert!(terrain.contains("fn fluid_top_flowing(fluid: vec4<f32>, flow: f32) -> bool"));
+        assert!(terrain.contains("if !fluid_top_flowing(fluid, flow) {"));
+        // The rotated top's mip gradient comes from the unwrapped cell
+        // coordinate, not `dpdx` of the `fract`-wrapped sample UV — that is
+        // what keeps flowing-fluid block boundaries off the coarsest mip.
+        assert!(terrain.contains("fn fluid_top_grad(p: vec2<f32>, trig: vec2<f32>) -> vec4<f32>"));
+        assert!(terrain.contains("let px = dpdx(p);"));
+        assert!(terrain.contains("fn atlas_sample_rect_grad("));
+        assert!(terrain.contains("fn terrain_atlas_sample("));
+        assert!(terrain.contains(
+            "atlas_sample_rect_grad(rect, anim, fluid_top_uv(p, fluid.zw), grad.xy, grad.zw)"
+        ));
         // The still/flow sprite choice is per quad, so a flowing top borrows
         // the side slot `fluid_face_sprites` fills with the flow sprite.
         assert!(terrain.contains(
@@ -4575,7 +4705,15 @@ mod fluid_parity_tests {
         // Lava short-circuits to the emissive light map texel.
         assert!(terrain.contains("light_uv = world_light_uv(15.0, 15.0);"));
         // The vanilla tier samples the atlas through the animated frame
-        // window, so `.mcmeta` ticking reaches water and lava.
-        assert!(terrain.contains("atlas_sample_rect(in.atlas_rect, in.atlas_anim"));
+        // window, so `.mcmeta` ticking reaches water and lava — and both
+        // fragment stages route through `terrain_atlas_sample` so the fluid
+        // derivative fix cannot be bypassed on one pass.
+        assert_eq!(
+            terrain
+                .matches("terrain_atlas_sample(in.atlas_rect, in.atlas_anim, in.uv, in.fluid, in.fluid_flow)")
+                .count(),
+            2,
+            "both terrain fragment stages must use terrain_atlas_sample"
+        );
     }
 }

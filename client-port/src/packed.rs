@@ -95,7 +95,10 @@ fn extents(quad: &Quad) -> [f32; 2] {
 /// every terrain shader derives UVs from the interpolated position — and a
 /// sloped fluid face always packs a 1x1 footprint, so fluids reuse the lane
 /// instead of widening the 12-byte compact vertex (which has no spare bits:
-/// 23 position + 30 attributes + 19 state id + 24 tint fill all 96).
+/// 23 position + 30 attributes + 19 state id + 24 tint fill all 96). The byte
+/// occupies bits 20..27 only: packed bits 28..29 stay clear on fluid vertices
+/// (`CompactVoxelVertex::is_representable` rejects them), leaving bits 30..31
+/// for the corner index exactly as on every other layer.
 pub(crate) const FLUID_FLOW_SHIFT: u32 = 20;
 
 /// Quantised flow angle for one fluid quad.

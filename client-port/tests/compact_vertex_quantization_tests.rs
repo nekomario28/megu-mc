@@ -102,6 +102,15 @@ fn integer_block_corners_roundtrip() {
     for x in 0..=16 {
         for z in 0..=16 {
             for y in 0..=16 {
+                let layer = (x + y) % 4;
+                // Fluid vertices (layer 3) spend bits 20..27 on the flow byte,
+                // so their height field must keep bits 28..29 clear — the
+                // compact record's top attribute bits carry the corner.
+                let height = if layer == 3 {
+                    1 + (y + z) % 7
+                } else {
+                    1 + (y + z) % 16
+                };
                 let packed = vertex(
                     x,
                     z,
@@ -112,12 +121,12 @@ fn integer_block_corners_roundtrip() {
                         (x + z) % 4,
                         (x + y) % 16,
                         (y + z) % 16,
-                        (x + y) % 4,
+                        layer,
                         (x + z) % 3,
                         (x + y + z) % 2,
                         (x + z) % 4,
                         1 + (x + y) % 16,
-                        1 + (y + z) % 16,
+                        height,
                         (x + y + z) % 4,
                     ),
                     0x7cbd6b,
@@ -126,6 +135,53 @@ fn integer_block_corners_roundtrip() {
             }
         }
     }
+}
+
+#[test]
+fn fluid_flow_byte_and_corner_roundtrip() {
+    // Layer 3 packs the vanilla flow angle into bits 20..27 verbatim; every
+    // byte value and corner must survive the compact roundtrip.
+    for flow in [0u32, 1, 42, 127, 254, 255] {
+        for corner in 0..4 {
+            let attr = 1 | (3 << 13) | (1 << 15) | (flow << 20) | (corner << 30);
+            let packed = vertex(5, 9, 2048, 77, attr, 0x010203);
+            assert_roundtrip(&packed);
+            let restored = CompactVoxelVertex::from_packed(&packed).to_packed();
+            assert_eq!(restored.attributes & 0x0ff0_0000, flow << 20);
+            assert_eq!(restored.attributes >> 30, corner);
+            assert_eq!(restored.attributes & 0x3000_0000, 0);
+        }
+    }
+}
+
+#[test]
+fn fluid_vertices_with_extent_bits_set_are_rejected() {
+    // Bits 28..29 of a fluid vertex's attributes have no compact home: the
+    // flow byte ends at bit 27 and the corner sits at bits 30..31. Silently
+    // dropping them would corrupt the roundtrip, so they are out of domain.
+    for bits in [0x1000_0000u32, 0x2000_0000, 0x3000_0000] {
+        let packed = vertex(
+            0,
+            0,
+            0,
+            1,
+            1 | (3 << 13) | (0xa5 << 20) | bits | (2 << 30),
+            0,
+        );
+        assert!(!CompactVoxelVertex::is_representable(&packed));
+        assert!(CompactVoxelVertex::try_from_packed(&packed).is_none());
+    }
+    // The same bits on a non-fluid layer are ordinary extent bits and stay
+    // representable through the `-1` transform.
+    let solid = vertex(
+        0,
+        0,
+        0,
+        1,
+        attributes(1, 3, 15, 15, 0, 0, 0, 0, 16, 16, 0),
+        0,
+    );
+    assert!(CompactVoxelVertex::is_representable(&solid));
 }
 
 #[test]
