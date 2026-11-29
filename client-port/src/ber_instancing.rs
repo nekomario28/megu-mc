@@ -699,6 +699,57 @@ pub enum VanillaBerFacing {
     Down,
 }
 
+impl VanillaBerFacing {
+    /// `Direction.get2DDataValue()` (`ji.e`): `SOUTH 0, WEST 1, NORTH 2,
+    /// EAST 3`, and `-1` for the vertical axes (`DOWN`/`UP` carry `-1`).
+    pub fn two_d_data_value(self) -> i32 {
+        match self {
+            Self::South => 0,
+            Self::West => 1,
+            Self::North => 2,
+            Self::East => 3,
+            Self::Up | Self::Down => -1,
+        }
+    }
+
+    /// `Direction.from2DDataValue(int)` (`ji.b`): a positive-modulo index into
+    /// the horizontal order `SOUTH, WEST, NORTH, EAST`.
+    pub fn from_two_d_data_value(value: i32) -> Self {
+        match value.rem_euclid(4) {
+            0 => Self::South,
+            1 => Self::West,
+            2 => Self::North,
+            _ => Self::East,
+        }
+    }
+
+    /// `Direction.toYRot()` (`ji.p`): `(data2d & 3) * 90` degrees. The
+    /// vertical axes keep their `-1` 2D value, so they wrap to `270`, exactly
+    /// as the bitmask in the bytecode does.
+    pub fn to_y_rot(self) -> f32 {
+        ((self.two_d_data_value() & 3) * 90) as f32
+    }
+
+    /// `Direction.getClockWise()` (`ji.h`): a quarter turn towards the next
+    /// horizontal direction. Vanilla throws for `UP`/`DOWN`, which have no
+    /// clockwise neighbour; they stay put here instead of failing a render.
+    pub fn get_clock_wise(self) -> Self {
+        match self {
+            Self::North => Self::East,
+            Self::East => Self::South,
+            Self::South => Self::West,
+            Self::West => Self::North,
+            Self::Up | Self::Down => self,
+        }
+    }
+
+    /// Block-local yaw in radians for a model authored facing south, i.e.
+    /// `-toYRot()`. Every Vanilla horizontal BER pose uses this sign.
+    pub fn yaw_rad(self) -> f32 {
+        -self.to_y_rot().to_radians()
+    }
+}
+
 /// Per-family geometry state. Yaw and sway are radians unless named `*_deg`.
 /// All generated vertices remain in one block's `0..=1` local volume.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1264,6 +1315,45 @@ pub fn ber_packed_rgb(rgb: [f32; 3]) -> i32 {
     BER_PACKED_RGB_FLAG | (r << 16) | (g << 8) | b
 }
 
+/// `BeaconRenderer.MAX_RENDER_Y` (`ggv.b: sipush 1024`): the height the
+/// renderer substitutes for the last beam section, so the top of the column is
+/// the world ceiling rather than the section's own stained-glass level.
+pub const MAX_RENDER_Y: i32 = 1024;
+
+/// Upper bound on [`BeamSection`]s. `BeaconBlockEntity` rebuilds its
+/// `beamSections` list in a `bipush 10` scan (`dqc.updateBeamSections`), which
+/// caps the number of stained-glass layers that can contribute a section.
+pub const MAX_BEACON_BEAM_SECTIONS: usize = 10;
+/// Cross-section half-width of the inner beam (`renderBeaconBeam`'s
+/// `beamRadius` argument, `0.2F`).
+pub const BEACON_BEAM_RADIUS: f32 = 0.2;
+/// Cross-section half-width of the outer glow (`glowRadius`, `0.25F`).
+pub const BEACON_GLOW_RADIUS: f32 = 0.25;
+
+/// One `BeaconRenderer.BeamSection` (`dqc$a`): a coloured slice of the column.
+/// `height` is in blocks and may be negative, which Vanilla uses to flip the
+/// beam's texture scroll direction.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BeamSection {
+    pub height: i32,
+    pub rgb: [f32; 3],
+}
+
+impl BeamSection {
+    pub fn new(height: i32, rgb: [f32; 3]) -> Self {
+        Self { height, rgb }
+    }
+}
+
+/// Vanilla beam rotation for a running clock: `renderBeaconBeam` drives
+/// `Axis.YP.rotationDegrees(f * 2.25F - 45.0F)` with `f` the wrapped tick
+/// counter, so the column turns 2.25 degrees per tick from a `-45` offset.
+/// Feed the result to [`build_beacon_beam_sections`].
+pub fn beacon_beam_yaw(game_time: i64, partial_tick: f32) -> f32 {
+    let f = (game_time.rem_euclid(40)) as f32 + partial_tick;
+    (f * 2.25 - 45.0).to_radians()
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BerChestKind {
     #[default]
@@ -1337,9 +1427,29 @@ pub enum VanillaBerExtendedState {
     Banner { wall: bool, sway_rad: f32, facing_yaw: f32, dye: BerDyeColor },
     Bell { mount: BerBellMount, facing: VanillaBerFacing, swing_rad: f32 },
     EnchantingTable { facing_yaw: f32, book_yaw_rad: f32, page_open: f32 },
+    /// The single-section beacon beam. `beam_height` is the section the block
+    /// entity reports, but `render` substitutes [`MAX_RENDER_Y`] for the last
+    /// section, so a lone section always reaches `MAX_RENDER_Y`: the field only
+    /// gates whether a beam is drawn. Use [`Self::BeaconSections`] for the
+    /// stained-glass segments whose heights are visible.
     Beacon { beam_height: f32, active: bool, rgb: [f32; 3], beam_yaw: f32 },
+    /// The full `BeaconRenderer.render` beam: one coloured segment per
+    /// [`BeamSection`], laid out from the block's own y by accumulating the
+    /// section heights in order. `count` bounds the live prefix of `sections`;
+    /// a zero count draws no beam, which is what an empty `beamSections` list
+    /// means.
+    BeaconSections {
+        sections: [BeamSection; MAX_BEACON_BEAM_SECTIONS],
+        count: u8,
+        beam_yaw: f32,
+    },
     Conduit { cage_yaw_rad: f32, eye_open: f32 },
+    /// The campfire's block-state default `facing=north`, which is what a
+    /// caller without the `FACING` property can express. Use
+    /// [`Self::CampfireFacing`] whenever the property is known: the four item
+    /// slots are rotated by `(facing + slot) % 4`.
     Campfire { lit: bool, item_count: u8, soul: bool },
+    CampfireFacing { lit: bool, item_count: u8, soul: bool, facing: VanillaBerFacing },
     Lectern { has_book: bool, facing: VanillaBerFacing },
     DecoratedPot { facing: VanillaBerFacing, wobble: f32, sherds: [u8; 4] },
     BrushableSand { dusted: u8, item_id: u16, facing: VanillaBerFacing },
@@ -1371,8 +1481,10 @@ impl VanillaBerExtendedState {
             Self::Bell { .. } => VanillaBerExtendedKind::Bell,
             Self::EnchantingTable { .. } => VanillaBerExtendedKind::EnchantingTable,
             Self::Beacon { .. } => VanillaBerExtendedKind::Beacon,
+            Self::BeaconSections { .. } => VanillaBerExtendedKind::Beacon,
             Self::Conduit { .. } => VanillaBerExtendedKind::Conduit,
             Self::Campfire { .. } => VanillaBerExtendedKind::Campfire,
+            Self::CampfireFacing { .. } => VanillaBerExtendedKind::Campfire,
             Self::Lectern { .. } => VanillaBerExtendedKind::Lectern,
             Self::DecoratedPot { .. } => VanillaBerExtendedKind::DecoratedPot,
             Self::BrushableSand { .. } => VanillaBerExtendedKind::BrushableSand,
@@ -1482,6 +1594,31 @@ fn ber_rotate_z(mesh: &mut ExtrudedMesh, angle: f32, pivot: [f32; 3]) {
     mesh.affine([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], pivot, pivot);
 }
 
+/// `PoseStack.mulPose(Axis.YP.rotationDegrees(a))` around the block-local
+/// origin, which is where Vanilla's yaw sits before the block translate.
+fn ber_rotate_y_origin(mesh: &mut ExtrudedMesh, angle: f32) {
+    let (s, c) = angle.sin_cos();
+    mesh.affine(
+        [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]],
+        [0.0; 3],
+        [0.0; 3],
+    );
+}
+
+/// `PoseStack.scale(x, y, z)` around the block-local origin. A negative factor
+/// pair keeps the determinant positive, so winding and normals survive.
+fn ber_scale(mesh: &mut ExtrudedMesh, scale: [f32; 3]) {
+    mesh.affine(
+        [
+            [scale[0], 0.0, 0.0],
+            [0.0, scale[1], 0.0],
+            [0.0, 0.0, scale[2]],
+        ],
+        [0.0; 3],
+        [0.0; 3],
+    );
+}
+
 fn ber_part_y(mesh: &mut ExtrudedMesh, from: [f32; 3], to: [f32; 3], tint: i32, yaw: f32) {
     let mut part = ExtrudedMesh::new();
     ber_box(&mut part, from, to, tint);
@@ -1494,6 +1631,137 @@ fn ber_part_x(mesh: &mut ExtrudedMesh, from: [f32; 3], to: [f32; 3], tint: i32, 
     ber_box(&mut part, from, to, tint);
     ber_rotate_x(&mut part, angle, pivot);
     mesh.append(&part);
+}
+
+/// One of `renderBeaconBeam`'s corner-to-corner planes: the quad spans
+/// `from`..`to` in the beam's own cross-section (relative to the column axis),
+/// between `y0` and `y1`, with the column yaw baked into the corners.
+#[allow(clippy::too_many_arguments)]
+fn ber_beam_plane(
+    mesh: &mut ExtrudedMesh,
+    from: [f32; 2],
+    to: [f32; 2],
+    y0: f32,
+    y1: f32,
+    tint: i32,
+    uv: [[f32; 2]; 4],
+    (sin, cos): (f32, f32),
+) {
+    let rot = |c: [f32; 2]| [c[0] * cos + c[1] * sin, c[1] * cos - c[0] * sin];
+    let a = rot(from);
+    let b = rot(to);
+    ber_face(
+        mesh,
+        [
+            [0.5 + a[0], y1, 0.5 + a[1]],
+            [0.5 + a[0], y0, 0.5 + a[1]],
+            [0.5 + b[0], y0, 0.5 + b[1]],
+            [0.5 + b[0], y1, 0.5 + b[1]],
+        ],
+        uv,
+        tint,
+    );
+}
+
+/// `BeaconRenderer.renderBeaconBeam` (`ggv.a(fbi,gez,akr,FFJIIIFF)V`) for one
+/// section: the four inner planes at `beamRadius` plus the four glow planes at
+/// `glowRadius`, both spanning `y_offset`..`y_offset + height`. Vanilla draws
+/// each set as the same four-plane cross — two chords between neighbouring
+/// corners plus the two full diagonals through the axis — so the column reads
+/// as solid from any view direction without closing the tube. The glow keeps
+/// the beam's own colour word because its alpha-32 fade is a
+/// `RenderType.beaconBeam(..., true)` property, not a material.
+fn ber_beacon_beam_section(
+    mesh: &mut ExtrudedMesh,
+    y_offset: i32,
+    height: i32,
+    rgb: [f32; 3],
+    yaw: f32,
+) {
+    let (sin, cos) = yaw.sin_cos();
+    let y0 = y_offset as f32;
+    let y1 = y_offset.saturating_add(height) as f32;
+    // `f` is the renderer's wrapped tick counter, recovered from the yaw it
+    // produced (`f * 2.25 - 45`); `f1` flips the scroll for a negative height
+    // and `f2 = frac(f1 * 0.2 - floor(f1 * 0.1))` is the texture offset.
+    let f = (yaw.to_degrees() + 45.0) / 2.25;
+    let f1 = if height < 0 { f } else { -f };
+    let f2 = {
+        let raw = f1 * 0.2 - (f1 * 0.1).floor();
+        raw - raw.floor()
+    };
+    let bottom = -1.0 + f2;
+    let tint = ber_packed_rgb(rgb);
+
+    let r = BEACON_BEAM_RADIUS;
+    let inner_top = height as f32 * (0.5 / r) + bottom;
+    let uv_inner = [[1.0, inner_top], [1.0, bottom], [0.0, bottom], [0.0, inner_top]];
+    for (from, to) in [
+        ([0.0, r], [r, 0.0]),
+        ([-r, 0.0], [0.0, -r]),
+        ([r, 0.0], [-r, 0.0]),
+        ([0.0, -r], [0.0, r]),
+    ] {
+        ber_beam_plane(mesh, from, to, y0, y1, tint, uv_inner, (sin, cos));
+    }
+
+    let g = BEACON_GLOW_RADIUS;
+    let glow_top = height as f32 + bottom;
+    let uv_glow = [[1.0, glow_top], [1.0, bottom], [0.0, bottom], [0.0, glow_top]];
+    for (from, to) in [
+        ([-g, -g], [g, -g]),
+        ([-g, g], [g, g]),
+        ([g, -g], [-g, g]),
+        ([g, g], [-g, -g]),
+    ] {
+        ber_beam_plane(mesh, from, to, y0, y1, tint, uv_glow, (sin, cos));
+    }
+}
+
+/// `BeaconRenderer.render` (`ggv.a(dqc,FLfbi;Lgez;II)V`): walk the block
+/// entity's `beamSections`, substituting [`MAX_RENDER_Y`] for the last
+/// section's height and advancing the y offset by each section's own height —
+/// the sign included, because `render` adds `beamSection.getHeight()` verbatim.
+/// `beam_yaw` is the `Axis.YP.rotationDegrees` angle; pass
+/// [`beacon_beam_yaw`] to drive it (and the texture scroll it encodes) from the
+/// game clock.
+pub fn build_beacon_beam_sections(sections: &[BeamSection], beam_yaw: f32) -> ExtrudedMesh {
+    let mut mesh = ExtrudedMesh::new();
+    let yaw = ber_yaw(beam_yaw);
+    let mut y_offset = 0i32;
+    for (index, section) in sections.iter().copied().enumerate() {
+        let height = if index + 1 == sections.len() {
+            MAX_RENDER_Y
+        } else {
+            section.height
+        };
+        ber_beacon_beam_section(&mut mesh, y_offset, height, section.rgb, yaw);
+        y_offset = y_offset.saturating_add(section.height);
+    }
+    mesh
+}
+
+/// `CampfireRenderer.render` (`ghe.a(dqn,FLfbi;Lgez;II)V`) item loop: each
+/// cooked slot is the item model scaled by `0.375` and laid into the block by
+/// `translate(0.5, 0.44921875, 0.5)`, `Ry(-(facing + slot).toYRot())`,
+/// `Rx(90)`, `translate(-0.3125, -0.3125, 0)`. Slot `i` uses
+/// `Direction.from2DDataValue((i + facing.get2DDataValue()) % 4)`.
+fn ber_campfire_items(mesh: &mut ExtrudedMesh, facing: VanillaBerFacing, item_count: u8) {
+    for slot in 0..usize::from(item_count.min(4)) {
+        let direction = VanillaBerFacing::from_two_d_data_value(
+            slot as i32 + facing.two_d_data_value(),
+        );
+        let mut item = ExtrudedMesh::new();
+        // One flat item plate in unit item space (1 = 16 model units); the
+        // plate centre sits on the slot anchor so the pose alone places it.
+        ber_box(&mut item, [0.0, 0.0, -0.03125], [1.0, 1.0, 0.03125], 55 + slot as i32);
+        ber_scale(&mut item, [0.375; 3]);
+        item.translate([-0.3125, -0.3125, 0.0]);
+        ber_rotate_x(&mut item, std::f32::consts::FRAC_PI_2, [0.0; 3]);
+        ber_rotate_y_origin(&mut item, direction.yaw_rad());
+        item.translate([0.5, 0.44921875, 0.5]);
+        mesh.append(&item);
+    }
 }
 
 
@@ -1537,12 +1805,31 @@ pub fn build_extended_ber_mesh(kind: VanillaBerExtendedKind, state: VanillaBerEx
             ber_orient_shulker(&mut mesh, facing);
         }
         VanillaBerExtendedState::Bed { is_head, facing, dye } => {
-            ber_box(&mut mesh, [0.10, 0.12, 0.06], [0.90, 0.38, 0.94], 20);
-            ber_box(&mut mesh, [0.13, 0.38, 0.09], [0.87, 0.52, 0.91], dye.tint_index());
-            for x in [0.16, 0.78] { ber_box(&mut mesh, [x, 0.04, if is_head { 0.10 } else { 0.82 }], [x + 0.06, 0.13, if is_head { 0.16 } else { 0.88 }], 21); }
+            // `BedRenderer.renderPiece` (`ggw.a(fbi,gez,fyk,ji,gsq,IIZ)V`):
+            //   translate(0.0F, 0.5625F, flag ? -1.0F : 0.0F)
+            //   mulPose(Axis.XP.rotationDegrees(90.0F))
+            //   translate(0.5F, 0.5F, 0.5F)
+            //   mulPose(Axis.ZP.rotationDegrees(180.0F + facing.toYRot()))
+            //   translate(-0.5F, -0.5F, -0.5F)
+            // The model is the 6/16-thick slab Vanilla authored upright, so
+            // that pose puts its top face at 9/16 and turns `facing` into the
+            // -toYRot() yaw `ber_orient` applies. Head and foot differ by the
+            // piece's leg placement: the head model carries its legs at the
+            // head end (`bed/head` `left_leg`/`right_leg` at `z = 0`), the
+            // foot model at the foot end (`z = -16`).
+            ber_box(&mut mesh, [0.06, 0.1875, 0.03], [0.94, 0.375, 0.97], 20);
+            ber_box(&mut mesh, [0.10, 0.375, 0.06], [0.90, 0.5625, 0.94], dye.tint_index());
+            let legs_z = if is_head { 0.10 } else { 0.84 };
+            for x in [0.16, 0.78] {
+                ber_box(
+                    &mut mesh,
+                    [x, 0.0, legs_z],
+                    [x + 0.06, 0.1875, legs_z + 0.06],
+                    21,
+                );
+            }
             if is_head {
-                ber_box(&mut mesh, [0.23, 0.52, 0.13], [0.77, 0.61, 0.42], 22);
-                ber_box(&mut mesh, [0.12, 0.18, 0.06], [0.88, 0.36, 0.14], 21);
+                ber_box(&mut mesh, [0.20, 0.5625, 0.10], [0.80, 0.625, 0.36], 22);
             }
             ber_orient(&mut mesh, facing);
         }
@@ -1562,17 +1849,39 @@ pub fn build_extended_ber_mesh(kind: VanillaBerExtendedKind, state: VanillaBerEx
             ber_rotate_y(&mut mesh, ber_yaw(facing_yaw));
         }
         VanillaBerExtendedState::Banner { wall, sway_rad, facing_yaw, dye } => {
-            if wall {
-                ber_box(&mut mesh, [0.25, 0.84, 0.36], [0.75, 0.89, 0.54], 33);
-            } else {
-                ber_box(&mut mesh, [0.48, 0.08, 0.48], [0.52, 0.96, 0.52], 33);
-                ber_box(&mut mesh, [0.25, 0.82, 0.47], [0.75, 0.87, 0.53], 33);
+            // `BannerRenderer.render` (`ggu.a(dpw,FLfbi;Lgez;II)V`) poses the
+            // `flag`/`pole`/`bar` body layer (`ggu.a()`:
+            // `flag -10,0,-2 .. 10,40,-1`, `pole -1,-30,-1 .. 1,12,1`,
+            // `bar -10,-32,-1 .. 10,-30,1`) with
+            //   standing: translate(0.5, 0.5, 0.5)
+            //             `-ROTATION * 22.5` yaw, pole visible
+            //   wall:     translate(0.5, -0.16666667, 0.5)
+            //             `-FACING.toYRot()` yaw,
+            //             translate(0.0, -0.3125, -0.4375), pole hidden
+            // and then `scale(0.6666667, -0.6666667, -0.6666667)`. The flag
+            // part is offset to `y = -32` each frame and rides `xRot` for the
+            // sway, so its box spans model `y -32..8`.
+            let mut banner = ExtrudedMesh::new();
+            if !wall {
+                ber_box(&mut banner, [-1.0, -30.0, -1.0], [1.0, 12.0, 1.0], 33);
             }
-            let mut cloth = ExtrudedMesh::new();
-            ber_box(&mut cloth, [0.28, 0.20, 0.478], [0.72, 0.82, 0.522], dye.tint_index());
-            ber_rotate_x(&mut cloth, ber_angle(sway_rad, 0.18), [0.5, 0.82, 0.5]);
-            mesh.append(&cloth);
-            ber_rotate_y(&mut mesh, ber_yaw(facing_yaw));
+            ber_box(&mut banner, [-10.0, -32.0, -1.0], [10.0, -30.0, 1.0], 33);
+            let mut flag = ExtrudedMesh::new();
+            ber_box(&mut flag, [-10.0, 0.0, -2.0], [10.0, 40.0, -1.0], dye.tint_index());
+            ber_rotate_x(&mut flag, ber_angle(sway_rad, 0.18), [0.0; 3]);
+            flag.translate([0.0, -32.0, 0.0]);
+            banner.append(&flag);
+            ber_scale(&mut banner, [1.0 / 24.0, -1.0 / 24.0, -1.0 / 24.0]);
+            if wall {
+                banner.translate([0.0, -0.3125, -0.4375]);
+            }
+            ber_rotate_y_origin(&mut banner, ber_yaw(facing_yaw));
+            if wall {
+                banner.translate([0.5, -1.0 / 6.0, 0.5]);
+            } else {
+                banner.translate([0.5, 0.5, 0.5]);
+            }
+            mesh.append(&banner);
         }
         VanillaBerExtendedState::Bell { mount, facing, swing_rad } => {
             match mount {
@@ -1612,19 +1921,25 @@ pub fn build_extended_ber_mesh(kind: VanillaBerExtendedKind, state: VanillaBerEx
         VanillaBerExtendedState::Beacon { beam_height, active, rgb, beam_yaw } => {
             // `models/block/beacon.json` owns the obsidian base, the glass
             // column and the beacon cap. `BeaconRenderer.render` draws only
-            // the beam and its inner core.
-            let height = if beam_height.is_nan() { 0.0 } else { beam_height.clamp(0.0, 384.0) };
+            // the beam, so this is the one-section case of the section list —
+            // and `render` discards a lone section's own height in favour of
+            // `MAX_RENDER_Y`, which is why `beam_height` only gates the beam
+            // rather than sizing it.
+            let height = if beam_height.is_nan() {
+                0.0
+            } else {
+                beam_height.clamp(0.0, 384.0)
+            };
             if active && height > 0.0 {
-                // `BeaconRenderer.renderBeaconBeam` colours the beam with the
-                // packed rgb the block entity reports, so the beam must ride
-                // the packed-colour lane rather than a sheet id.
-                let tint = ber_packed_rgb(rgb);
-                let mut beam = ExtrudedMesh::new();
-                ber_box(&mut beam, [0.45, 0.73, 0.39], [0.55, 0.73 + height, 0.61], tint);
-                ber_box(&mut beam, [0.39, 0.73, 0.45], [0.61, 0.73 + height, 0.55], tint);
-                ber_rotate_y(&mut beam, ber_yaw(beam_yaw));
-                mesh.append(&beam);
+                mesh.append(&build_beacon_beam_sections(
+                    &[BeamSection::new(height.round() as i32, rgb)],
+                    beam_yaw,
+                ));
             }
+        }
+        VanillaBerExtendedState::BeaconSections { sections, count, beam_yaw } => {
+            let count = usize::from(count).min(MAX_BEACON_BEAM_SECTIONS);
+            mesh.append(&build_beacon_beam_sections(&sections[..count], beam_yaw));
         }
         VanillaBerExtendedState::Conduit { cage_yaw_rad, eye_open } => {
             ber_box(&mut mesh, [0.36, 0.36, 0.36], [0.64, 0.64, 0.64], 47);
@@ -1642,29 +1957,41 @@ pub fn build_extended_ber_mesh(kind: VanillaBerExtendedKind, state: VanillaBerEx
             // ash base and the flame quad; a soul campfire is that same model
             // with `fire`/`lit_log` swapped for `soul_fire`/`soul_lit_log`,
             // not a renderer branch. `CampfireRenderer.render` walks `Items`
-            // and draws the four occupied slots, so the only BER-owned
-            // geometry here is the item row.
-            for i in 0..usize::from(item_count.min(4)) {
-                let x = 0.28 + (i % 2) as f32 * 0.31;
-                let z = 0.28 + (i / 2) as f32 * 0.31;
-                ber_box(&mut mesh, [x, 0.31, z], [x + 0.13, 0.35, z + 0.13], 55 + i as i32);
-            }
+            // and draws the occupied slots. This form carries no `FACING`, so
+            // it uses the block state's `facing=north` default.
+            ber_campfire_items(&mut mesh, VanillaBerFacing::North, item_count);
+        }
+        VanillaBerExtendedState::CampfireFacing { item_count, facing, .. } => {
+            ber_campfire_items(&mut mesh, facing, item_count);
         }
         VanillaBerExtendedState::Lectern { has_book, facing } => {
-            // `LecternRenderer.render` returns before drawing when the block
-            // has no book, and the only thing it draws is the book model; the
-            // base, column and desk are `models/block/lectern.json`'s three
-            // elements, already baked for every state.
+            // `LecternRenderer.render` (`ghk.a(drk,FLfbi;Lgez;II)V`) returns
+            // at its `dkj.d` (`HAS_BOOK`) read when the lectern is empty, and
+            // the only thing it draws is the book model; the base, column and
+            // desk are `models/block/lectern.json`, already baked per state.
+            // The pose is
+            //   translate(0.5F, 1.0625F, 0.5F)
+            //   mulPose(Axis.YP.rotationDegrees(-FACING.getClockWise().toYRot()))
+            //   mulPose(Axis.ZP.rotationDegrees(67.5F))
+            //   translate(0.0F, -0.125F, 0.0F)
             if !has_book {
                 return mesh;
             }
             let mut book = ExtrudedMesh::new();
-            ber_box(&mut book, [0.28, 0.70, 0.30], [0.49, 0.735, 0.70], 62);
-            ber_box(&mut book, [0.51, 0.70, 0.30], [0.72, 0.735, 0.70], 62);
-            ber_box(&mut book, [0.49, 0.70, 0.30], [0.51, 0.75, 0.70], 63);
-            ber_rotate_x(&mut book, -0.18, [0.5, 0.65, 0.5]);
+            // `LecternBookModel.createBodyLayer` (`fus.a()`): two lids at
+            // `z = -1`/`+1`, the `seam` spine (a `z`-extruded box rotated 90
+            // degrees about Y) and the two page blocks, all in model units.
+            ber_box(&mut book, [-6.0, -5.0, -1.005], [0.0, 5.0, -0.995], 62);
+            ber_box(&mut book, [0.0, -5.0, 0.995], [6.0, 5.0, 1.005], 62);
+            ber_box(&mut book, [-0.005, -5.0, -1.0], [0.005, 5.0, 1.0], 63);
+            ber_box(&mut book, [0.0, -4.0, -0.99], [5.0, 4.0, 0.01], 62);
+            ber_box(&mut book, [0.0, -4.0, -0.01], [5.0, 4.0, 0.99], 62);
+            ber_scale(&mut book, [1.0 / 16.0; 3]);
+            book.translate([0.0, -0.125, 0.0]);
+            ber_rotate_z(&mut book, 67.5_f32.to_radians(), [0.0; 3]);
+            ber_rotate_y_origin(&mut book, -facing.get_clock_wise().to_y_rot().to_radians());
+            book.translate([0.5, 1.0625, 0.5]);
             mesh.append(&book);
-            ber_orient(&mut mesh, facing);
         }
         VanillaBerExtendedState::DecoratedPot { facing, wobble, sherds } => {
             ber_box(&mut mesh, [0.30, 0.05, 0.30], [0.70, 0.15, 0.70], 64);

@@ -10,6 +10,7 @@ use megu_client_mesh::tactile_effects::{
     FluidEntryBody, GroundSurfaceKind, ImpactMaterial, TactileEffectsConfig, TactileEffectsSim,
     TactileParticleKind, MAX_BLOCK_CRACK_FEEDBACK,
 };
+use megu_client_mesh::vanilla_plus_3d::ExtrudedMesh;
 use megu_client_mesh::vfx_engine::VfxHardwareTier;
 
 const EXPECTED_PROTOCOL767_NAMES: [&str; PROTOCOL767_PARTICLE_COUNT] = [
@@ -57,6 +58,55 @@ fn quad_area(positions: &[[f32; 3]; 4]) -> f32 {
     (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt()
 }
 
+fn mesh_extents(mesh: &ExtrudedMesh) -> [[f32; 3]; 2] {
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    for quad in &mesh.quads {
+        for corner in &quad.positions {
+            for axis in 0..3 {
+                lo[axis] = lo[axis].min(corner[axis]);
+                hi[axis] = hi[axis].max(corner[axis]);
+            }
+        }
+    }
+    [lo, hi]
+}
+
+fn tint_extents(mesh: &ExtrudedMesh, tint: i32) -> [[f32; 3]; 2] {
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    for quad in mesh.quads.iter().filter(|quad| quad.tint_index == tint) {
+        for corner in &quad.positions {
+            for axis in 0..3 {
+                lo[axis] = lo[axis].min(corner[axis]);
+                hi[axis] = hi[axis].max(corner[axis]);
+            }
+        }
+    }
+    [lo, hi]
+}
+
+fn tint_centroid(mesh: &ExtrudedMesh, tint: i32) -> [f32; 3] {
+    let mut sum = [0.0_f32; 3];
+    let mut count = 0.0_f32;
+    for quad in mesh.quads.iter().filter(|quad| quad.tint_index == tint) {
+        for corner in &quad.positions {
+            for axis in 0..3 {
+                sum[axis] += corner[axis];
+            }
+            count += 1.0;
+        }
+    }
+    sum.map(|value| value / count)
+}
+
+fn assert_close(actual: f32, expected: f32, tolerance: f32, what: &str) {
+    assert!(
+        (actual - expected).abs() <= tolerance,
+        "{what}: expected {expected} +/- {tolerance}, got {actual}"
+    );
+}
+
 fn representative_states() -> Vec<VanillaBerExtendedState> {
     vec![
         VanillaBerExtendedState::Chest { lid_open: 0.8, double: true, facing: VanillaBerFacing::East, chest: BerChestKind::Trapped },
@@ -72,9 +122,20 @@ fn representative_states() -> Vec<VanillaBerExtendedState> {
         VanillaBerExtendedState::Bell { mount: BerBellMount::Wall, facing: VanillaBerFacing::East, swing_rad: -0.45 },
         VanillaBerExtendedState::EnchantingTable { facing_yaw: 0.2, book_yaw_rad: 1.4, page_open: 0.9 },
         VanillaBerExtendedState::Beacon { beam_height: 24.0, active: true, rgb: [0.2, 0.6, 1.0], beam_yaw: 0.8 },
+        VanillaBerExtendedState::BeaconSections {
+            sections: [megu_client_mesh::ber_instancing::BeamSection::new(2, [1.0, 0.4, 0.1]); 10],
+            count: 3,
+            beam_yaw: -0.7,
+        },
         VanillaBerExtendedState::Conduit { cage_yaw_rad: 1.1, eye_open: 1.0 },
         VanillaBerExtendedState::Campfire { lit: true, item_count: 4, soul: false },
         VanillaBerExtendedState::Campfire { lit: true, item_count: 2, soul: true },
+        VanillaBerExtendedState::CampfireFacing {
+            lit: true,
+            item_count: 3,
+            soul: false,
+            facing: VanillaBerFacing::West,
+        },
         VanillaBerExtendedState::Lectern { has_book: true, facing: VanillaBerFacing::East },
         VanillaBerExtendedState::DecoratedPot { facing: VanillaBerFacing::South, wobble: 0.08, sherds: [1, 2, 3, 4] },
         VanillaBerExtendedState::BrushableSand { dusted: 3, item_id: 7, facing: VanillaBerFacing::Up },
@@ -770,6 +831,385 @@ fn extended_ber_meshes_emit_per_part_material_ids() {
         .filter(|id| id & BER_PACKED_RGB_FLAG != 0)
         .collect();
     assert_eq!(packed.first().copied(), Some(ber_packed_rgb([1.0, 0.0, 0.0])));
+}
+
+/// W3-GFX-BER-VISUAL-STATE-SEAM-2 / `LecternRenderer.render` (`ghk`): the book
+/// is the renderer's only geometry, and its box rides
+/// `translate(0.5, 1.0625, 0.5) * Ry(-facing.getClockWise().toYRot()) *
+/// Rz(67.5) * translate(0, -0.125, 0)`. The pinned extents are
+/// `LecternBookModel`'s `-6..6 x, -5..5 y, -1.005..1.005 z` model box through
+/// that pose, in block units.
+#[test]
+fn lectern_book_rides_the_has_book_pose_and_its_67_5_degree_tilt() {
+    let book = |facing| {
+        build_extended_ber_mesh(
+            VanillaBerExtendedKind::Lectern,
+            VanillaBerExtendedState::Lectern {
+                has_book: true,
+                facing,
+            },
+        )
+    };
+    let south = book(VanillaBerFacing::South);
+    let [lo, hi] = mesh_extents(&south);
+    for (axis, expected) in [
+        (0.4372_f32, 0.5628_f32),
+        (0.5486, 1.4807),
+        (0.1833, 1.0477),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_close(lo[axis], expected.0, 2.0e-3, "lectern book min");
+        assert_close(hi[axis], expected.1, 2.0e-3, "lectern book max");
+    }
+    // The 67.5 degree Z tilt is what lifts the book off the desk: a
+    // block-local book that only yawed would stay inside `0..=1`.
+    assert!(
+        hi[2] > 1.0,
+        "the tilted book overhangs the desk, got {}",
+        hi[2]
+    );
+
+    // `facing.getClockWise()`: south -> west (`toYRot 90`) puts the book's
+    // width on X; east -> south (`toYRot 0`) swaps the horizontal extents.
+    let east = book(VanillaBerFacing::East);
+    let [elo, ehi] = mesh_extents(&east);
+    assert_close(elo[0], 0.1833, 2.0e-3, "east book min x");
+    assert_close(ehi[0], 1.0477, 2.0e-3, "east book max x");
+    assert_close(elo[2], 0.4372, 2.0e-3, "east book min z");
+    assert_close(ehi[2], 0.5628, 2.0e-3, "east book max z");
+    assert_close(elo[1], lo[1], 2.0e-3, "the tilt is facing independent");
+
+    let empty = build_extended_ber_mesh(
+        VanillaBerExtendedKind::Lectern,
+        VanillaBerExtendedState::Lectern {
+            has_book: false,
+            facing: VanillaBerFacing::South,
+        },
+    );
+    assert!(
+        empty.quads.is_empty(),
+        "`LecternRenderer.render` returns at its `HAS_BOOK` read"
+    );
+
+    let mut tints: Vec<i32> = south.quads.iter().map(|quad| quad.tint_index).collect();
+    tints.sort_unstable();
+    tints.dedup();
+    assert_eq!(
+        tints,
+        vec![62, 63],
+        "covers/pages and the `seam` spine are the book's two materials"
+    );
+}
+
+/// W3-GFX-BER-VISUAL-STATE-SEAM-2 / `BeaconRenderer.render` (`ggv`, BEA-1):
+/// every `BeamSection` contributes one rotating inner (`beamRadius 0.2`) and
+/// one glow (`glowRadius 0.25`) segment, the y offset advances by each
+/// section's own height, and the last section is capped at
+/// `MAX_RENDER_Y = 1024`.
+#[test]
+fn beacon_beam_sections_stack_coloured_segments_to_the_render_cap() {
+    use megu_client_mesh::ber_instancing::{
+        beacon_beam_yaw, ber_packed_rgb, BeamSection, BEACON_BEAM_RADIUS, BEACON_GLOW_RADIUS,
+        BER_PACKED_RGB_FLAG, MAX_BEACON_BEAM_SECTIONS, MAX_RENDER_Y,
+    };
+    assert_eq!(MAX_RENDER_Y, 1024, "`ggv.b` MAX_RENDER_Y");
+    assert_eq!(MAX_BEACON_BEAM_SECTIONS, 10, "`dqc` beam-section scan");
+    assert_eq!(BEACON_BEAM_RADIUS, 0.2, "`renderBeaconBeam` beamRadius");
+    assert_eq!(BEACON_GLOW_RADIUS, 0.25, "`renderBeaconBeam` glowRadius");
+
+    // One section = four inner planes plus four glow planes, and the last
+    // section's height is substituted with `MAX_RENDER_Y`.
+    let single = build_extended_ber_mesh(
+        VanillaBerExtendedKind::Beacon,
+        VanillaBerExtendedState::Beacon {
+            beam_height: 6.0,
+            active: true,
+            rgb: [1.0, 1.0, 1.0],
+            beam_yaw: 0.0,
+        },
+    );
+    assert_eq!(single.quads.len(), 8, "one inner + one glow segment");
+    assert!(single
+        .quads
+        .iter()
+        .all(|quad| quad.tint_index == ber_packed_rgb([1.0, 1.0, 1.0])));
+    let [lo, hi] = mesh_extents(&single);
+    assert_close(lo[1], 0.0, 1.0e-4, "the beam starts at the block's own y");
+    assert_close(
+        hi[1],
+        MAX_RENDER_Y as f32,
+        1.0e-3,
+        "the last section reaches MAX_RENDER_Y",
+    );
+    assert_close(lo[0], 0.5 - BEACON_GLOW_RADIUS, 1.0e-5, "glow radius");
+    assert_close(hi[0], 0.5 + BEACON_GLOW_RADIUS, 1.0e-5, "glow radius");
+
+    // Sections stack: each segment's own height is the next one's offset.
+    let red = [1.0, 0.0, 0.0];
+    let green = [0.0, 1.0, 0.0];
+    let blue = [0.0, 0.0, 1.0];
+    let sections = [
+        BeamSection::new(3, red),
+        BeamSection::new(5, green),
+        BeamSection::new(7, blue),
+    ];
+    let stacked = megu_client_mesh::ber_instancing::build_beacon_beam_sections(
+        &sections[..2],
+        0.0,
+    );
+    assert_eq!(stacked.quads.len(), 16, "two sections = two segment pairs");
+    let [red_lo, red_hi] = tint_extents(&stacked, ber_packed_rgb(red));
+    assert_close(red_lo[1], 0.0, 1.0e-4, "first section bottom");
+    assert_close(red_hi[1], 3.0, 1.0e-4, "first section top");
+    let [green_lo, green_hi] = tint_extents(&stacked, ber_packed_rgb(green));
+    assert_close(green_lo[1], 3.0, 1.0e-4, "second section starts at y=3");
+    assert_close(
+        green_hi[1],
+        3.0 + MAX_RENDER_Y as f32,
+        1.0e-3,
+        "the last section runs to the render cap",
+    );
+
+    // A middle section keeps its own height and only the last one is capped.
+    let three = megu_client_mesh::ber_instancing::build_beacon_beam_sections(&sections, 0.0);
+    assert_eq!(three.quads.len(), 24);
+    let [middle_lo, middle_hi] = tint_extents(&three, ber_packed_rgb(green));
+    assert_close(middle_lo[1], 3.0, 1.0e-4, "middle section bottom");
+    assert_close(middle_hi[1], 8.0, 1.0e-4, "middle section top");
+    let [last_lo, last_hi] = tint_extents(&three, ber_packed_rgb(blue));
+    assert_close(last_lo[1], 8.0, 1.0e-4, "capped section bottom");
+    assert_close(
+        last_hi[1],
+        8.0 + MAX_RENDER_Y as f32,
+        1.0e-3,
+        "the capped section reaches the render cap",
+    );
+
+    // `renderBeaconBeam` spins the column by `f * 2.25 - 45` degrees.
+    assert_close(
+        beacon_beam_yaw(0, 0.0).to_degrees(),
+        -45.0,
+        1.0e-4,
+        "tick 0 sits on the -45 degree offset",
+    );
+    assert_close(
+        beacon_beam_yaw(40, 0.0).to_degrees(),
+        -45.0,
+        1.0e-4,
+        "the 40 tick cycle wraps",
+    );
+    let turned = build_extended_ber_mesh(
+        VanillaBerExtendedKind::Beacon,
+        VanillaBerExtendedState::BeaconSections {
+            sections: [BeamSection::new(6, [1.0, 1.0, 1.0]); MAX_BEACON_BEAM_SECTIONS],
+            count: 1,
+            beam_yaw: beacon_beam_yaw(10, 0.0),
+        },
+    );
+    assert_ne!(turned, single, "the column rotates with the tick clock");
+    let [turned_lo, turned_hi] = mesh_extents(&turned);
+    assert_close(
+        turned_lo[0] + turned_hi[0],
+        1.0,
+        1.0e-5,
+        "the beam stays centred on the block",
+    );
+    assert!(
+        turned
+            .quads
+            .iter()
+            .all(|quad| quad.tint_index & BER_PACKED_RGB_FLAG != 0),
+        "the glow keeps the beam's own colour word"
+    );
+
+    // An empty section list is an inactive beacon: no beam at all.
+    let none = build_extended_ber_mesh(
+        VanillaBerExtendedKind::Beacon,
+        VanillaBerExtendedState::BeaconSections {
+            sections: [BeamSection::new(4, [1.0, 0.0, 0.0]); MAX_BEACON_BEAM_SECTIONS],
+            count: 0,
+            beam_yaw: 0.0,
+        },
+    );
+    assert!(none.quads.is_empty());
+}
+
+/// W3-GFX-BER-VISUAL-STATE-SEAM-2 / `CampfireRenderer.render` (`ghe`, CAM-1):
+/// the four cooking slots sit on `(0.5, 0.44921875, 0.5)`, are scaled by
+/// `0.375`, and are yawed by
+/// `-(facing + slot).toYRot()` after an `Rx(90)`.
+#[test]
+fn campfire_items_sit_on_the_vanilla_corner_offsets() {
+    let items = |facing, count| {
+        build_extended_ber_mesh(
+            VanillaBerExtendedKind::Campfire,
+            VanillaBerExtendedState::CampfireFacing {
+                lit: true,
+                item_count: count,
+                soul: false,
+                facing,
+            },
+        )
+    };
+    let four = items(VanillaBerFacing::South, 4);
+    // `Direction.from2DDataValue((slot + SOUTH.get2DDataValue()) % 4)` gives
+    // SOUTH, WEST, NORTH, EAST, and each one carries the item centre
+    // `0.125` towards its own corner.
+    let expected = [
+        [0.375_f32, 0.375_f32],
+        [0.625, 0.375],
+        [0.625, 0.625],
+        [0.375, 0.625],
+    ];
+    for (slot, corner) in expected.into_iter().enumerate() {
+        let centre = tint_centroid(&four, 55 + slot as i32);
+        assert_close(centre[0], corner[0], 1.0e-5, "campfire slot x");
+        assert_close(centre[2], corner[1], 1.0e-5, "campfire slot z");
+        assert_close(
+            centre[1],
+            0.44921875,
+            1.0e-5,
+            "campfire slot anchor height",
+        );
+        let [lo, hi] = tint_extents(&four, 55 + slot as i32);
+        assert_close(hi[0] - lo[0], 0.375, 1.0e-5, "item scale x");
+        assert_close(hi[2] - lo[2], 0.375, 1.0e-5, "item scale z");
+        assert_close(
+            hi[1] - lo[1],
+            0.375 * 0.0625,
+            1.0e-5,
+            "the item plate is flat after Rx(90)",
+        );
+    }
+
+    // The slot ring follows `facing`: `Direction.from2DDataValue` rotates the
+    // ring, so the same slot index lands on a different corner.
+    let west = items(VanillaBerFacing::West, 1);
+    let south_first = tint_centroid(&four, 55);
+    let west_first = tint_centroid(&west, 55);
+    assert_close(west_first[0], 0.625, 1.0e-5, "west slot 0 corner");
+    assert_close(west_first[2], 0.375, 1.0e-5, "west slot 0 corner");
+    assert_ne!(south_first, west_first);
+
+    // Three items leave the `NORTH` slot empty; an empty campfire draws none.
+    let three = items(VanillaBerFacing::South, 3);
+    assert_eq!(three.quads.len(), 3 * 6);
+    assert!(three.quads.iter().all(|quad| quad.tint_index < 58));
+    assert!(items(VanillaBerFacing::South, 0).quads.is_empty());
+}
+
+/// W3-GFX-BER-VISUAL-STATE-SEAM-2 / `BedRenderer.renderPiece` (`ggw`, BED-1)
+/// and `BannerRenderer.render` (`ggu`, BAN-1): the bed's platform top is the
+/// pose's `0.5625` translate and head/foot differ by which end carries the
+/// legs; a standing banner carries its 1.75-high pole, a wall banner drops to
+/// the `-0.16666667`/`-0.3125`/`-0.4375` anchor and hides the pole.
+#[test]
+fn bed_and_banner_orientations_follow_the_vanilla_piece_pose() {
+    let bed = |is_head, facing| {
+        build_extended_ber_mesh(
+            VanillaBerExtendedKind::Bed,
+            VanillaBerExtendedState::Bed {
+                is_head,
+                facing,
+                dye: BerDyeColor::Cyan,
+            },
+        )
+    };
+    let head = bed(true, VanillaBerFacing::South);
+    let foot = bed(false, VanillaBerFacing::South);
+    for (label, mesh) in [("head", &head), ("foot", &foot)] {
+        let mattress = tint_extents(mesh, BerDyeColor::Cyan.tint_index());
+        assert_close(
+            mattress[1][1],
+            0.5625,
+            1.0e-6,
+            &format!("{label} platform top is the pose's 0.5625 translate"),
+        );
+    }
+    // `bed/head` carries its legs at the head end, `bed/foot` at the foot end,
+    // so the two pieces mirror about the block centre.
+    let head_legs = tint_centroid(&head, 21);
+    let foot_legs = tint_centroid(&foot, 21);
+    assert!(
+        head_legs[2] < 0.5 && foot_legs[2] > 0.5,
+        "head legs {} and foot legs {} must sit at opposite ends",
+        head_legs[2],
+        foot_legs[2]
+    );
+    assert_close(
+        head_legs[2] + foot_legs[2],
+        1.0,
+        1.0e-5,
+        "the head and foot pieces are mirror halves",
+    );
+    assert!(
+        head.quads.iter().any(|quad| quad.tint_index == 22),
+        "only the head piece carries the pillow slab"
+    );
+    assert!(!foot.quads.iter().any(|quad| quad.tint_index == 22));
+    // `facing` is a `-toYRot()` yaw, so north mirrors the legs back.
+    let north = bed(true, VanillaBerFacing::North);
+    let north_legs = tint_centroid(&north, 21);
+    assert_close(north_legs[2], 1.0 - head_legs[2], 1.0e-5, "north yaw");
+    let east = bed(true, VanillaBerFacing::East);
+    let east_legs = tint_centroid(&east, 21);
+    assert_close(
+        east_legs[0],
+        head_legs[2],
+        1.0e-5,
+        "east is a +90 degree yaw, so the head end lands on -X",
+    );
+    assert_close(east_legs[2], 0.5, 1.0e-5, "east yaw keeps the legs centred on Z");
+
+    let banner = |wall, facing_yaw| {
+        build_extended_ber_mesh(
+            VanillaBerExtendedKind::Banner,
+            VanillaBerExtendedState::Banner {
+                wall,
+                sway_rad: 0.0,
+                facing_yaw,
+                dye: BerDyeColor::White,
+            },
+        )
+    };
+    let standing = banner(false, 0.0);
+    let [lo, hi] = mesh_extents(&standing);
+    assert_close(lo[1], 0.0, 1.0e-4, "the standing pole reaches the floor");
+    assert_close(hi[1], 1.8333333, 2.0e-3, "the standing bar tops the pole");
+    assert_close(lo[0], 0.0833333, 2.0e-3, "the flag spans 20 model units");
+    assert_close(hi[0], 0.9166667, 2.0e-3, "the flag spans 20 model units");
+    assert_close(lo[2], 0.4583333, 2.0e-3, "the pole is centred on the block");
+    assert_close(hi[2], 0.5833333, 2.0e-3, "the cloth hangs in front");
+
+    let wall = banner(true, 0.0);
+    let [wall_lo, wall_hi] = mesh_extents(&wall);
+    assert_close(wall_lo[1], -0.8125, 2.0e-3, "the wall cloth hangs lower");
+    assert_close(wall_hi[1], 0.8541667, 2.0e-3, "the wall bar is below the top");
+    assert_close(wall_lo[2], 0.0208333, 2.0e-3, "the wall anchor pulls it north");
+    assert_close(wall_hi[2], 0.1458333, 2.0e-3, "the wall flag keeps its depth");
+    // Only the bar is left once `pole.visible` is cleared.
+    let [bar_lo, bar_hi] = tint_extents(&wall, 33);
+    assert_close(bar_lo[1], 0.7708333, 2.0e-3, "wall bar bottom");
+    assert_close(bar_hi[1], 0.8541667, 2.0e-3, "wall bar top");
+    let [pole_lo, pole_hi] = tint_extents(&standing, 33);
+    assert_close(pole_lo[1], 0.0, 1.0e-4, "standing pole bottom");
+    assert_close(pole_hi[1], 1.8333333, 2.0e-3, "standing pole and bar top");
+
+    // `WallBannerBlock.FACING` mirrors the anchor to the other block face.
+    let wall_north = banner(true, (-180.0_f32).to_radians());
+    let [north_lo, north_hi] = mesh_extents(&wall_north);
+    assert_close(north_lo[2], 0.8541667, 2.0e-3, "north-facing cloth depth");
+    assert_close(north_hi[2], 0.9791667, 2.0e-3, "north-facing cloth depth");
+
+    // `AbstractBannerBlock.ROTATION` is a quarter-turn of the whole banner.
+    let turned = banner(false, std::f32::consts::FRAC_PI_2);
+    let [turned_lo, turned_hi] = mesh_extents(&turned);
+    assert_close(turned_lo[0], 0.4583333, 2.0e-3, "a quarter turn swaps x/z");
+    assert_close(turned_hi[0], 0.5833333, 2.0e-3, "a quarter turn swaps x/z");
+    assert_close(turned_lo[2], 0.0833333, 2.0e-3, "a quarter turn swaps x/z");
+    assert_close(turned_hi[2], 0.9166667, 2.0e-3, "a quarter turn swaps x/z");
 }
 
 #[test]
