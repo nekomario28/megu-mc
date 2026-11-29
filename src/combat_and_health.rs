@@ -9153,6 +9153,20 @@ mod p1_combat_tests {
     }
 
     #[test]
+    fn w9_vanilla_mace_smash_curve_edge_pins() {
+        // 1.21.1 `MaceItem.getAttackDamageBonus`: the 1.5-block airborne gate
+        // zeroes short falls regardless of Density, and the tier curve is
+        // 4/block through 3.0, 2/block through 8.0, then 1/block beyond.
+        assert_eq!(mace_smash_damage_bonus(1.0, 0), 0.0);
+        assert_eq!(mace_smash_damage_bonus(1.0, 5), 0.0);
+        assert_eq!(mace_smash_bonus_damage(12.0), 26.0);
+        assert_eq!(mace_smash_damage_bonus(12.0, 0), 26.0);
+        // Density adds `0.5 * level * fall` on top of the tier curve: level II
+        // at a 12-block fall is 26 + 12 = 38.
+        assert_eq!(mace_smash_damage_bonus(12.0, 2), 38.0);
+    }
+
+    #[test]
     fn p1_combat_warden_direct_hit_adds_twenty_anger() {
         let _guard = crate::world_guard();
         let _g = CombatGuard::new();
