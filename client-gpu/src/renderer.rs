@@ -69,13 +69,21 @@ use megu_proto::seamless_portal::{
     oblique_clip_projection, portal_virtual_camera, PortalVirtualCamera, SeamlessGateSpec,
 };
 use megu_ui::draw::{font_atlas, UiMesh, UiRect};
-use megu_ui::state::{HudMap, HudMapIcon};
+use megu_ui::state::{HudMap, HudMapIcon, VisualStylePreset};
 
 use crate::vanilla_atlas_extras::VanillaAtlasExtras;
 use winit::event_loop::OwnedDisplayHandle;
 
-use crate::atmosphere::{AtmosphereParams, BiomeAtmosphereBlender, ChunkFadeTracker};
+use crate::atmosphere::{
+    AtmosphereParams, BiomeAtmosphereBlender, ChunkFadeTracker, VolumetricFrame,
+    VolumetricLightConfig, VolumetricLightPass,
+};
 use crate::crack_overlay_pass::{BlockBreakCrackPass, CrackTarget};
+use crate::hdr_tonemap::{HdrPostPipeline, HdrTonemapConfig, HDR_INPUT_FORMAT};
+use crate::menu_blur::MenuBlur;
+use crate::post_chain::{
+    PostChainInput, PostChainRuntime, PostChainSpec, ProgramSpec, VANILLA_ENTITY_OUTLINE_POST_JSON,
+};
 use crate::gpu_hiz::{CullStats, CullUniforms, GpuHizCuller, IndirectArgs, SectionGpuRecord};
 use crate::live_session::hw_adaptive_engine::{
     detect_universal_hardware_profile, select_compute_strategy, ComputeStrategy,
@@ -3973,6 +3981,57 @@ pub struct GpuRenderer {
     ui_bind_group: Option<wgpu::BindGroup>,
     held_map_texture: Option<HeldMapTexture>,
     held_map_viewport: Option<UiRect>,
+    /// W8 live post chain: the visual-style preset gating every
+    /// `MeguNatural`-only stage (HDR tonemap, volumetric shafts, wetness
+    /// sheen). Defaults to [`VisualStylePreset::Vanilla`]; the window
+    /// publishes the active preset through [`Self::set_visual_style`].
+    visual_style: VisualStylePreset,
+    /// SCR-BG-1 menu background blur (`GameRenderer.processBlurEffect`):
+    /// lazily built [`MenuBlur`] plus the caller's per-frame gate. The
+    /// window sets `active` only while a non-HUD GUI screen is open —
+    /// HUD-only frames never pay for the pass.
+    menu_blur: Option<MenuBlur>,
+    menu_blur_active: bool,
+    menu_blur_radius: u32,
+    /// Glowing-entity count published by the session; `> 0` runs the
+    /// `entity_outline` post chain once per frame.
+    glowing_entity_count: usize,
+    /// Optional CPU silhouette mask (`width*height*4` RGBA, alpha = entity
+    /// coverage) staged by the session for the `entity_outline` chain's
+    /// `final` input. `None` runs the chain over a transparent mask —
+    /// cleanly inert until a mask producer lands.
+    entity_outline_mask: Option<(u32, u32, Vec<u8>)>,
+    entity_outline: Option<EntityOutlineSlot>,
+    /// Latched when the embedded `entity_outline` document fails to
+    /// compile — stops per-frame re-parse/retry while glowing entities
+    /// remain.
+    entity_outline_failed: bool,
+    /// `MeguNatural`-only GPU stages, allocated lazily on the first
+    /// opted-in frame and dropped again when the preset returns to
+    /// `Vanilla`.
+    hdr_pipeline: Option<HdrPostPipeline>,
+    volumetric_pass: Option<VolumetricLightPass>,
+    /// Full-res size `volumetric_pass` was built for (its scatter target
+    /// is fixed at construction).
+    volumetric_size: (u32, u32),
+    /// Live rain wetness `0.0..=1.0` published by
+    /// [`Self::render_to_view_with_env_and_rain`]; folded into
+    /// `env.tone.y` only while [`Self::visual_style`] is `MeguNatural`.
+    rain_wetness: f32,
+    /// Shared offscreen/LDR/HDR targets + blit pipelines for every post
+    /// stage; `None` until the first frame that needs one.
+    post_fx: Option<PostFxGpu>,
+    /// This frame's [`PostFramePlan`], computed at the top of
+    /// [`Self::render_to_view_with_env_and_rain`] so the world encode and
+    /// the depth-graph consumer set agree on whether post passes exist.
+    post_frame: PostFramePlan,
+    /// 3D live-map staging: CPU quad soup + per-batch model/texture
+    /// waiting for the next composed or viewmodel pass to drain them.
+    pending_map_stages: Vec<LiveMapStage>,
+    /// Composed map textures uploaded by [`Self::stage_live_maps`],
+    /// cached by `Arc<HudMap>` identity like `held_map_texture`.
+    map_stage_textures: Vec<MapStageTexture>,
+    map_stage_gpu: Option<MapStageGpu>,
     ui_texture: Option<wgpu::Texture>,
     ui_view: Option<wgpu::TextureView>,
     ui_sampler: wgpu::Sampler,
@@ -4132,7 +4191,7 @@ pub struct GpuRenderer {
     /// conservative `Store`.
     graph_depth_consumed: Option<bool>,
     /// Size and consumers of the last successfully compiled depth graph.
-    depth_graph_key: Option<((u32, u32), bool, bool)>,
+    depth_graph_key: Option<((u32, u32), bool, bool, bool)>,
     /// Dead passes culled by the most recent render-graph compile,
     /// cumulative.
     pub render_graph_culled_passes: u64,
@@ -5071,7 +5130,8 @@ struct SeamlessPortalPassGpu {
     composite_pipeline: wgpu::RenderPipeline,
     composite_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    stencil_texture: wgpu::Texture,
+    // `stencil_view` keeps the `Depth24PlusStencil8` texture alive — no
+    // separate `wgpu::Texture` handle is retained.
     stencil_view: wgpu::TextureView,
     size: (u32, u32),
 }
@@ -5081,7 +5141,8 @@ struct SeamlessPortalPassGpu {
 /// Entries persist across frames and grow/shrink with the active gate
 /// count — a gate that vanishes simply stops being drawn.
 struct PortalTargetGpu {
-    texture: wgpu::Texture,
+    // `view`/`bind_group` keep the RGBA texture alive — no separate
+    // `wgpu::Texture` handle is retained.
     view: wgpu::TextureView,
     bind_group: wgpu::BindGroup,
     size: (u32, u32),
@@ -5346,9 +5407,318 @@ fn upload_color_texture(
 
 struct HeldMapTexture {
     texture: wgpu::Texture,
+    view: wgpu::TextureView,
     bind_group: wgpu::BindGroup,
     source: Arc<HudMap>,
     with_assets: bool,
+}
+
+// ---------------------------------------------------------------------------
+// W8 live post chain: MenuBlur / entity_outline / HDR+volumetric staging
+// ---------------------------------------------------------------------------
+
+/// Which post stages the next composed window frame needs. Every flag is
+/// computed from renderer state *before* the world encode so the world can
+/// render into the offscreen source only when a consumer exists — the
+/// `Vanilla` preset with no blur/glow keeps the direct-to-surface path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PostFramePlan {
+    /// The composed world renders into `PostFxGpu::src` instead of `view`.
+    offscreen: bool,
+    /// `MeguNatural`: HDR ingest + volumetric shafts + AgX/bloom tonemap.
+    hdr: bool,
+    /// SCR-BG-1 menu blur has real work (`active && radius > 0`).
+    blur: bool,
+    /// Glowing entities request the `entity_outline` post chain.
+    outline: bool,
+}
+
+/// Pure post-plan gate — factored out of [`GpuRenderer::post_frame_plan`]
+/// so the `Vanilla` zero-cost contract is unit-testable without a device.
+/// `hdr` is the ONLY flag `MeguNatural` controls; `blur` (vanilla
+/// `processBlurEffect`) and `outline` (vanilla glowing) are preset-blind.
+fn post_frame_plan_for(
+    style: VisualStylePreset,
+    menu_blur_active: bool,
+    menu_blur_radius: u32,
+    glowing_entities: usize,
+) -> PostFramePlan {
+    let hdr = style == VisualStylePreset::MeguNatural;
+    let blur = menu_blur_active && menu_blur_radius > 0;
+    let outline = glowing_entities > 0;
+    PostFramePlan {
+        offscreen: hdr || blur || outline,
+        hdr,
+        blur,
+        outline,
+    }
+}
+
+/// `env.tone.y` wetness lane: live rain wetness reaches the Wave-7
+/// wet-rock specular ONLY under `MeguNatural`; `Vanilla` is pinned to
+/// `0.0` so no invented sheen can reach a vanilla frame. Non-finite
+/// input degrades to dry.
+fn env_tone_wetness(style: VisualStylePreset, wetness: f32) -> f32 {
+    if style != VisualStylePreset::MeguNatural {
+        return 0.0;
+    }
+    if wetness.is_finite() {
+        wetness.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Lazily-built fullscreen post-process state shared by the live window
+/// path's MenuBlur, entity-outline and HDR/volumetric stages. Every
+/// texture is (re)created only when the frame size changes; the pipelines
+/// are created once per `GpuRenderer`.
+struct PostFxGpu {
+    /// Full-resolution world frame in `target_format`: the composed pass
+    /// draws here whenever [`PostFramePlan::offscreen`] is set. Texture
+    /// handles are not retained — each `*_view` keeps its texture alive.
+    src_view: wgpu::TextureView,
+    /// `OFFSCREEN_FORMAT` LDR ping-pong. `ldr_a` receives the HDR tonemap
+    /// output (or the world blit when only 8-bit stages run); `ldr_b` is
+    /// the [`MenuBlur`] destination.
+    ldr_a_view: wgpu::TextureView,
+    ldr_b_view: wgpu::TextureView,
+    /// `Rgba16Float` intermediate: world ingest + volumetric shafts +
+    /// [`HdrPostPipeline`] input.
+    hdr_view: wgpu::TextureView,
+    /// `entity_outline` chain output mask (`OFFSCREEN_FORMAT`), uploaded
+    /// from CPU only on frames the chain produced non-zero alpha. The
+    /// texture handle is retained because `queue.write_texture` targets
+    /// it directly.
+    outline_texture: wgpu::Texture,
+    outline_view: wgpu::TextureView,
+    /// `UI_BLIT_WGSL` pipelines: world->HDR ingest, world->LDR copy,
+    /// LDR->surface present, and the alpha-blended outline overlay.
+    to_hdr_pipeline: wgpu::RenderPipeline,
+    to_ldr_pipeline: wgpu::RenderPipeline,
+    present_pipeline: wgpu::RenderPipeline,
+    overlay_pipeline: wgpu::RenderPipeline,
+    /// Shared `{texture, sampler}` bind-group layout for every blit above.
+    layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    size: (u32, u32),
+}
+
+/// Compiled `entity_outline` chain plus the size it was built for — the
+/// runtime is recreated when the frame size changes.
+struct EntityOutlineSlot {
+    runtime: PostChainRuntime,
+    width: u32,
+    height: u32,
+}
+
+fn post_fx_target_texture(
+    device: &wgpu::Device,
+    label: &str,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (texture, view)
+}
+
+fn post_blit_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    format: wgpu::TextureFormat,
+    blend: Option<wgpu::BlendState>,
+    label: &str,
+) -> wgpu::RenderPipeline {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(crate::UI_BLIT_WGSL)),
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: &module,
+            entry_point: Some("ui_blit_vs"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            ..wgpu::PrimitiveState::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &module,
+            entry_point: Some("ui_blit_fs"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+impl PostFxGpu {
+    fn new(
+        device: &wgpu::Device,
+        target_format: wgpu::TextureFormat,
+        size: (u32, u32),
+    ) -> Self {
+        let (width, height) = (size.0.max(1), size.1.max(1));
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("post-fx-blit-layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("post-fx-blit-pipeline-layout"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let (_, src_view) =
+            post_fx_target_texture(device, "post-fx-world-src", width, height, target_format);
+        let (_, ldr_a_view) = post_fx_target_texture(
+            device,
+            "post-fx-ldr-a",
+            width,
+            height,
+            OFFSCREEN_FORMAT,
+        );
+        let (_, ldr_b_view) = post_fx_target_texture(
+            device,
+            "post-fx-ldr-b",
+            width,
+            height,
+            OFFSCREEN_FORMAT,
+        );
+        let (_, hdr_view) = post_fx_target_texture(
+            device,
+            "post-fx-hdr",
+            width,
+            height,
+            HDR_INPUT_FORMAT,
+        );
+        let (outline_texture, outline_view) = post_fx_target_texture(
+            device,
+            "post-fx-outline",
+            width,
+            height,
+            OFFSCREEN_FORMAT,
+        );
+        Self {
+            src_view,
+            ldr_a_view,
+            ldr_b_view,
+            hdr_view,
+            outline_texture,
+            outline_view,
+            to_hdr_pipeline: post_blit_pipeline(
+                device,
+                &pipeline_layout,
+                HDR_INPUT_FORMAT,
+                None,
+                "post-fx-to-hdr",
+            ),
+            to_ldr_pipeline: post_blit_pipeline(
+                device,
+                &pipeline_layout,
+                OFFSCREEN_FORMAT,
+                None,
+                "post-fx-to-ldr",
+            ),
+            present_pipeline: post_blit_pipeline(
+                device,
+                &pipeline_layout,
+                target_format,
+                None,
+                "post-fx-present",
+            ),
+            // The outline mask composites onto `ldr_a` (`OFFSCREEN_FORMAT`)
+            // before the blur/present stages — never onto the surface.
+            overlay_pipeline: post_blit_pipeline(
+                device,
+                &pipeline_layout,
+                OFFSCREEN_FORMAT,
+                Some(ALPHA_BLEND),
+                "post-fx-overlay",
+            ),
+            layout,
+            sampler: device
+                .create_sampler(&linear_color_sampler(wgpu::AddressMode::ClampToEdge)),
+            size,
+        }
+    }
+
+    /// Recreate every target when `size`/`target_format` changed; returns
+    /// `true` when the textures were rebuilt.
+    fn ensure_size(
+        &mut self,
+        device: &wgpu::Device,
+        target_format: wgpu::TextureFormat,
+        size: (u32, u32),
+    ) -> bool {
+        if self.size == size {
+            return false;
+        }
+        *self = Self::new(device, target_format, size);
+        true
+    }
+
+    fn bind_group(&self, device: &wgpu::Device, src: &wgpu::TextureView) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("post-fx-blit-bind-group"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(src),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        })
+    }
 }
 
 const MAP_EDGE: usize = megu_client::world::MAP_SIDE;
@@ -5541,7 +5911,9 @@ const WORLD_FACTS_JSON_LIMITS: megu_core::json::JsonLimits = megu_core::json::Js
 
 enum WorldFactsSlot {
     Loaded(&'static MapDecorationFacts),
-    Missing(String),
+    // The reason is logged at install time; the slot only needs to mark
+    // "absent" for `map_decoration_facts`.
+    Missing,
 }
 
 static WORLD_FACTS_ACTIVE: OnceLock<WorldFactsSlot> = OnceLock::new();
@@ -5582,7 +5954,7 @@ fn install_world_facts() -> &'static WorldFactsSlot {
                 Err(error) => {
                     let reason = format!("{}: {error}", candidate.display());
                     eprintln!("megu-client-gpu: map decorations: {reason}");
-                    WorldFactsSlot::Missing(reason)
+                    WorldFactsSlot::Missing
                 }
             };
         }
@@ -5592,7 +5964,7 @@ fn install_world_facts() -> &'static WorldFactsSlot {
             searched.join(", ")
         );
         eprintln!("megu-client-gpu: map decorations: {reason}");
-        WorldFactsSlot::Missing(reason)
+        WorldFactsSlot::Missing
     })
 }
 
@@ -5602,7 +5974,7 @@ fn install_world_facts() -> &'static WorldFactsSlot {
 pub fn map_decoration_facts() -> Option<&'static MapDecorationFacts> {
     match install_world_facts() {
         WorldFactsSlot::Loaded(facts) => Some(facts),
-        WorldFactsSlot::Missing(_) => None,
+        WorldFactsSlot::Missing => None,
     }
 }
 
@@ -5995,6 +6367,533 @@ pub fn map_decoration_label_pose(x: i8, y: i8, text_width: f32) -> Vec<MapPoseOp
 /// `MapDecorationType.showOnItemFrame` from the world-facts artifact.
 pub fn map_decoration_renders(frame_only: bool, render_on_frame: bool) -> bool {
     !frame_only || render_on_frame
+}
+
+// ---------------------------------------------------------------------------
+// Live 3D map staging (W8): held-map + item-frame map surfaces
+// ---------------------------------------------------------------------------
+
+/// CPU vertex for the live map pass: stage-space position, map UV and a
+/// linear light tint (`rgb`) with alpha kept at `1.0` — the pass multiplies
+/// the sampled texel by `color`, so callers fold packed light / viewmodel
+/// light into `color.rgb`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct MapStageVertex {
+    pub position: [f32; 3],
+    pub uv: [f32; 2],
+    pub color: [f32; 4],
+}
+
+/// `mat4x4` MVP + padding to the 128-byte uniform block the WGSL declares.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct MapStageUniforms {
+    mvp: [[f32; 4]; 4],
+    _pad: [[f32; 4]; 3],
+}
+
+const MAP_STAGE_WGSL: &str = r#"
+struct MapStageUniforms {
+    mvp: mat4x4<f32>,
+    pad0: vec4<f32>,
+    pad1: vec4<f32>,
+    pad2: vec4<f32>,
+};
+struct MapVertex {
+    @location(0) position: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) color: vec4<f32>,
+};
+struct MapOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> u: MapStageUniforms;
+@group(1) @binding(0) var map_tex: texture_2d<f32>;
+@group(1) @binding(1) var map_samp: sampler;
+@vertex fn vs_main(in: MapVertex) -> MapOut {
+    var o: MapOut;
+    o.pos = u.mvp * vec4<f32>(in.position, 1.0);
+    o.uv = in.uv;
+    o.color = in.color;
+    return o;
+}
+@fragment fn fs_main(in: MapOut) -> @location(0) vec4<f32> {
+    return textureSample(map_tex, map_samp, in.uv) * in.color;
+}
+"#;
+
+const MAP_STAGE_VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> =
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<MapStageVertex>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &[
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x3,
+                offset: 0,
+                shader_location: 0,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x2,
+                offset: 12,
+                shader_location: 1,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 20,
+                shader_location: 2,
+            },
+        ],
+    };
+
+/// GPU state for [`MAP_STAGE_WGSL`]: one grow-only vertex buffer, one
+/// 128-byte MVP uniform and a `{texture, sampler}` group per staged map.
+struct MapStageGpu {
+    /// One pipeline per color-target format seen so far — the composed
+    /// world pass renders into `target_format` on the surface path but
+    /// `OFFSCREEN_FORMAT` when a post stage owns the frame.
+    pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    pipeline_layout: wgpu::PipelineLayout,
+    module: wgpu::ShaderModule,
+    uniform: wgpu::Buffer,
+    uniform_bg: wgpu::BindGroup,
+    tex_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    vertices: wgpu::Buffer,
+    vertex_capacity: usize,
+}
+
+impl MapStageGpu {
+    fn new(device: &wgpu::Device) -> Self {
+        let uniform_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("map-stage-uniform-layout"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            });
+        let tex_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("map-stage-tex-layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+        let pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("map-stage-pipeline-layout"),
+                bind_group_layouts: &[Some(&uniform_layout), Some(&tex_layout)],
+                immediate_size: 0,
+            });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("map-stage"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(MAP_STAGE_WGSL)),
+        });
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("map-stage-uniform"),
+            size: std::mem::size_of::<MapStageUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let uniform_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("map-stage-uniform-bg"),
+            layout: &uniform_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform.as_entire_binding(),
+            }],
+        });
+        let sampler = device
+            .create_sampler(&linear_color_sampler(wgpu::AddressMode::ClampToEdge));
+        let vertices = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("map-stage-vertices"),
+            size: 4096,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            pipelines: Vec::new(),
+            pipeline_layout,
+            module,
+            uniform,
+            uniform_bg,
+            tex_layout,
+            sampler,
+            vertices,
+            vertex_capacity: 4096 / std::mem::size_of::<MapStageVertex>(),
+        }
+    }
+
+    /// Pipeline for `format`, compiled on first use (at most one extra
+    /// compile when the frame alternates surface/offscreen targets).
+    fn pipeline_for(
+        &mut self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+    ) -> wgpu::RenderPipeline {
+        if let Some((_, pipeline)) = self.pipelines.iter().find(|(f, _)| *f == format) {
+            return pipeline.clone();
+        }
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("map-stage"),
+            layout: Some(&self.pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &self.module,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[MAP_STAGE_VERTEX_LAYOUT],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..wgpu::PrimitiveState::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &self.module,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    // Paper is opaque; decorations already carry their
+                    // own alpha in the composed map texture.
+                    blend: Some(ALPHA_BLEND),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        self.pipelines.push((format, pipeline.clone()));
+        pipeline
+    }
+
+    /// Record every staged batch into an already-open `pass` (the
+    /// composed world pass or a viewmodel-space pass). `proj` is that
+    /// pass's projection — world `view_proj` for scene maps, the
+    /// viewmodel projection for first-person maps — and each batch's
+    /// MVP is `proj * stage.model`. The vertex buffer grows
+    /// geometrically and is rewritten per batch.
+    fn record_stages(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pass: &mut wgpu::RenderPass<'_>,
+        stages: &[LiveMapStage],
+        proj: &Mat4,
+        target_format: wgpu::TextureFormat,
+    ) {
+        if stages.is_empty() {
+            return;
+        }
+        let pipeline = self.pipeline_for(device, target_format);
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &self.uniform_bg, &[]);
+        for stage in stages {
+            if stage.vertices.is_empty() {
+                continue;
+            }
+            let bytes = bytemuck::cast_slice(&stage.vertices);
+            if bytes.len() > self.vertices.size() as usize {
+                let capacity = bytes.len().next_power_of_two();
+                self.vertices = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("map-stage-vertices"),
+                    size: capacity as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.vertex_capacity = capacity / std::mem::size_of::<MapStageVertex>();
+            }
+            queue.write_buffer(&self.vertices, 0, bytes);
+            let mvp = mat4_mul(proj, &stage.model);
+            let uniforms = MapStageUniforms {
+                mvp,
+                _pad: [[0.0; 4]; 3],
+            };
+            queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniforms));
+            let tex_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("map-stage-tex-bg"),
+                layout: &self.tex_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&stage.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                ],
+            });
+            pass.set_bind_group(1, &tex_bg, &[]);
+            pass.set_vertex_buffer(0, self.vertices.slice(..));
+            pass.draw(0..stage.vertices.len() as u32, 0..1);
+        }
+    }
+}
+
+/// One staged live-map batch drained by the next world or viewmodel pass:
+/// CPU quad soup in map-local space, the stage->world/viewmodel model
+/// matrix the pass's projection multiplies, and the composed map texture
+/// view to sample.
+struct LiveMapStage {
+    vertices: Vec<MapStageVertex>,
+    /// `parent * map_pose_matrix(pose_ops)` — maps stage-local map
+    /// coordinates into the pass's pre-projection space.
+    model: Mat4,
+    view: wgpu::TextureView,
+    /// `true` drains inside `encode_viewmodels` against the dedicated
+    /// viewmodel depth; `false` drains in the composed world pass.
+    viewmodel_space: bool,
+}
+
+/// Composed map texture cached by [`GpuRenderer::stage_live_maps`]: the
+/// same `compose_map_pixels` product the HUD held-map overlay uploads,
+/// minus the UI bind group (the map-stage pass binds `{texture,
+/// sampler}` itself).
+struct MapStageTexture {
+    // `view` keeps the composed map texture alive — no separate
+    // `wgpu::Texture` handle is retained.
+    view: wgpu::TextureView,
+    source: Arc<HudMap>,
+    with_assets: bool,
+}
+
+/// One live map surface the session asks the renderer to stage for the
+/// next frame: which [`HudMap`] to sample, the vanilla pose ops placing
+/// it, the parent transform those ops are relative to, and which pass
+/// space it draws in.
+pub struct LiveMapStageRequest<'a> {
+    /// The map whose composed texture is sampled (128×128 RGBA).
+    pub map: &'a Arc<HudMap>,
+    /// Atlas extras for `compose_map_pixels` (map background + icon
+    /// sprites); `None` keeps the parchment fill and baked icons only.
+    pub assets: Option<&'a VanillaAtlasExtras>,
+    /// Vanilla `PoseStack` ops placing the map surface — e.g.
+    /// [`one_handed_map_pose`]/[`two_handed_map_pose`] for the held map
+    /// or [`item_frame_map_pose`] for a framed map. The surface quad
+    /// ([`MAP_SURFACE_VERTS`]) is transformed by these ops.
+    pub pose_ops: &'a [MapPoseOp],
+    /// Parent model matrix the pose ops are relative to: the viewmodel
+    /// hand transform for first-person maps, the item frame's entity
+    /// model for world maps, identity when `pose_ops` already carry the
+    /// full placement.
+    pub parent: Mat4,
+    /// `true` draws in the viewmodel pass (first-person held map,
+    /// dedicated viewmodel depth + projection); `false` draws in the
+    /// composed world pass against scene depth.
+    pub viewmodel_space: bool,
+    /// Which vanilla surface composer builds the quads — see
+    /// [`LiveMapSurfaceKind`].
+    pub kind: LiveMapSurfaceKind,
+    /// Linear light tint folded into `vertex.color.rgb` (packed-light
+    /// decode or the viewmodel light for the hand).
+    pub light_rgb: [f32; 3],
+}
+
+/// The map surface quad every staged map emits: [`MAP_SURFACE_VERTS`]
+/// in map-pixel space at [`MAP_SURFACE_Z`], transformed by
+/// `map_pose_matrix(ops)` then `parent`, UVs spanning the composed
+/// 128×128 texture, alpha `1.0` (decorations are already baked into the
+/// composed pixels by [`compose_map_pixels`]). Shared by
+/// [`first_person_map_quads`] and [`item_frame_map_quads`].
+fn map_surface_quads(
+    ops: &[MapPoseOp],
+    parent: &Mat4,
+    light_rgb: [f32; 3],
+) -> (Vec<MapStageVertex>, Mat4) {
+    let pose = map_pose_matrix(ops);
+    // `model` is uploaded to the GPU (`proj * model` MVP); vertex
+    // positions stay in map-local space so the transform is applied
+    // exactly once, in the shader.
+    let model = mat4_mul(parent, &pose);
+    let light = light_rgb.map(|channel| {
+        if channel.is_finite() {
+            channel.clamp(0.0, 4.0)
+        } else {
+            1.0
+        }
+    });
+    let mut vertices = Vec::with_capacity(6);
+    for index in [0usize, 1, 2, 0, 2, 3] {
+        let (x, y, u, v) = MAP_SURFACE_VERTS[index];
+        vertices.push(MapStageVertex {
+            position: [x, y, MAP_SURFACE_Z],
+            uv: [u, v],
+            color: [light[0], light[1], light[2], 1.0],
+        });
+    }
+    (vertices, model)
+}
+
+/// Which vanilla owner a staged map surface belongs to — selects the
+/// [`first_person_map_quads`]/[`item_frame_map_quads`] composer inside
+/// [`GpuRenderer::stage_live_maps`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveMapSurfaceKind {
+    /// `ItemInHandRenderer.renderMap` — first-person held map.
+    FirstPerson,
+    /// `ItemFrameRenderer.render` map branch — framed map.
+    ItemFrame,
+}
+
+/// First-person held-map surface quads (`ItemInHandRenderer.renderMap`):
+/// the caller passes the [`one_handed_map_pose`]/[`two_handed_map_pose`]
+/// op chain relative to the viewmodel hand transform (`parent`), and the
+/// batch drains inside the viewmodel pass. Returns the quad soup plus
+/// the composed `parent * pose` model matrix the pass's projection
+/// multiplies.
+pub fn first_person_map_quads(
+    ops: &[MapPoseOp],
+    parent: &Mat4,
+    light_rgb: [f32; 3],
+) -> (Vec<MapStageVertex>, Mat4) {
+    map_surface_quads(ops, parent, light_rgb)
+}
+
+/// Item-frame map surface quads (`ItemFrameRenderer.render` map branch):
+/// the caller passes [`item_frame_map_pose`] op chain relative to the
+/// frame entity's model matrix (`parent`), and the batch drains in the
+/// composed world pass. Map light follows
+/// [`item_frame_map_light`] — glow frames pass fullbright in `light_rgb`.
+pub fn item_frame_map_quads(
+    ops: &[MapPoseOp],
+    parent: &Mat4,
+    light_rgb: [f32; 3],
+) -> (Vec<MapStageVertex>, Mat4) {
+    map_surface_quads(ops, parent, light_rgb)
+}
+
+/// Compose a [`MapPoseOp`] list into a column-major [`Mat4`] with vanilla
+/// `PoseStack` semantics: ops apply in call order, each post-multiplied
+/// onto the current pose, and `PushPose`/`PopPose` save/restore it.
+fn map_pose_matrix(ops: &[MapPoseOp]) -> Mat4 {
+    const IDENTITY: Mat4 = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    fn op_matrix(op: MapPoseOp) -> Mat4 {
+        let (sin, cos) = |deg: f32| {
+            let r = deg.to_radians();
+            (r.sin(), r.cos())
+        };
+        match op {
+            MapPoseOp::Translate(x, y, z) => {
+                let mut m = IDENTITY;
+                m[3] = [x, y, z, 1.0];
+                m
+            }
+            MapPoseOp::Scale(x, y, z) => {
+                let mut m = [[0.0; 4]; 4];
+                m[0][0] = x;
+                m[1][1] = y;
+                m[2][2] = z;
+                m[3][3] = 1.0;
+                m
+            }
+            // Column-major `m[col][row]`; rows match the right-handed
+            // rotations `viewmodel_pass::HandTransform::then` composes
+            // (`RotateX`: y' = c·y − s·z, z' = s·y + c·z, etc.).
+            MapPoseOp::RotateX(deg) => {
+                let (s, c) = sin(deg);
+                [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, c, s, 0.0],
+                    [0.0, -s, c, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ]
+            }
+            MapPoseOp::RotateY(deg) => {
+                let (s, c) = sin(deg);
+                [
+                    [c, 0.0, -s, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [s, 0.0, c, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ]
+            }
+            MapPoseOp::RotateZ(deg) => {
+                let (s, c) = sin(deg);
+                [
+                    [c, s, 0.0, 0.0],
+                    [-s, c, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ]
+            }
+            // Push/Pop are handled by the stack below, never reach here.
+            MapPoseOp::PushPose | MapPoseOp::PopPose => IDENTITY,
+        }
+    }
+    let mut current = IDENTITY;
+    let mut stack: Vec<Mat4> = Vec::new();
+    for &op in ops {
+        match op {
+            MapPoseOp::PushPose => stack.push(current),
+            MapPoseOp::PopPose => {
+                if let Some(saved) = stack.pop() {
+                    current = saved;
+                }
+            }
+            _ => current = mat4_mul(&current, &op_matrix(op)),
+        }
+    }
+    current
+}
+
+/// The viewmodel hand-space -> clip projection, mirrored from
+/// `viewmodel_pass::viewmodel_projection` (private there): 35° vertical
+/// FOV, `0.05..=4.0` depth, `mat4` column-major for [`MapStageUniforms`].
+fn viewmodel_map_projection(aspect: f32) -> Mat4 {
+    let aspect = if aspect.is_finite() {
+        aspect.clamp(0.25, 8.0)
+    } else {
+        16.0 / 9.0
+    };
+    let near = 0.05;
+    let far = 4.0;
+    let f = 1.0 / (35.0_f32.to_radians()).tan();
+    let depth_scale = far / (near - far);
+    let depth_bias = far * near / (near - far);
+    [
+        [f / aspect, 0.0, 0.0, 0.0],
+        [0.0, f, 0.0, 0.0],
+        [0.0, 0.0, depth_scale, -1.0],
+        [0.0, 0.0, depth_bias, 0.0],
+    ]
 }
 
 fn decoded_texture_is_valid(ctx: &GpuDevice, width: u32, height: u32, rgba: &[u8]) -> bool {
@@ -9653,6 +10552,10 @@ struct ComposedDrawScratch {
 
 struct ComposedWorldTarget<'a> {
     view: &'a wgpu::TextureView,
+    /// The color attachment's format — post stages whose pipelines are
+    /// format-specialized (map staging) read it from here rather than
+    /// guessing from the view.
+    format: wgpu::TextureFormat,
     size: (u32, u32),
     view_proj: Mat4,
     camera: Camera,
@@ -9666,6 +10569,11 @@ struct ComposedWorldTarget<'a> {
     /// Authoritative server clock — the water pass derives its
     /// `ShadowUniforms` fallback (sun/moon direction, day phase) from it.
     world_time_ticks: u64,
+    /// `true` only for the frame's primary composed view: portal
+    /// destination passes share this target type but must not drain the
+    /// staged live maps (they render before the main pass and would
+    /// steal them).
+    record_live_maps: bool,
 }
 
 /// Everything [`GpuRenderer::render_offscreen_composed_frame`] needs beyond
@@ -10775,6 +11683,23 @@ impl GpuRenderer {
             ui_bind_group: None,
             held_map_texture: None,
             held_map_viewport: None,
+            visual_style: VisualStylePreset::Vanilla,
+            menu_blur: None,
+            menu_blur_active: false,
+            menu_blur_radius: 0,
+            glowing_entity_count: 0,
+            entity_outline_mask: None,
+            entity_outline: None,
+            entity_outline_failed: false,
+            hdr_pipeline: None,
+            volumetric_pass: None,
+            volumetric_size: (0, 0),
+            rain_wetness: 0.0,
+            post_fx: None,
+            post_frame: PostFramePlan::default(),
+            pending_map_stages: Vec::new(),
+            map_stage_textures: Vec::new(),
+            map_stage_gpu: None,
             ui_texture: None,
             ui_view: None,
             ui_sampler,
@@ -15751,7 +16676,6 @@ impl GpuRenderer {
             composite_pipeline,
             composite_layout,
             sampler,
-            stencil_texture,
             stencil_view,
             size,
         });
@@ -15810,7 +16734,6 @@ impl GpuRenderer {
                 ],
             });
             let target = PortalTargetGpu {
-                texture,
                 view,
                 bind_group,
                 size,
@@ -15868,6 +16791,7 @@ impl GpuRenderer {
                 encoder,
                 &ComposedWorldTarget {
                     view: &view,
+                    format: self.target_format,
                     size,
                     view_proj: config.view_proj,
                     camera: config.camera,
@@ -15876,6 +16800,7 @@ impl GpuRenderer {
                     camera_position: config.camera.position,
                     focal_y_px: camera_focal_y_px(&config.camera, size.1),
                     world_time_ticks,
+                    record_live_maps: false,
                 },
             );
         }
@@ -16246,6 +17171,7 @@ impl GpuRenderer {
                 });
             HeldMapTexture {
                 texture,
+                view: view.clone(),
                 bind_group,
                 source: map.clone(),
                 with_assets: assets.is_some(),
@@ -16264,6 +17190,694 @@ impl GpuRenderer {
         );
         cached.source = map.clone();
         cached.with_assets = assets.is_some();
+    }
+
+    // ------------------------------------------------------------------
+    // W8 live post chain + map staging setters
+    // ------------------------------------------------------------------
+
+    /// Publish the active [`VisualStylePreset`]. `MeguNatural` lazily
+    /// allocates the HDR/volumetric stages on the next composed frame;
+    /// returning to `Vanilla` drops them so the preset's zero-cost
+    /// contract holds in both directions.
+    pub fn set_visual_style(&mut self, preset: VisualStylePreset) {
+        self.visual_style = preset;
+        if preset == VisualStylePreset::Vanilla {
+            self.hdr_pipeline = None;
+            self.volumetric_pass = None;
+            self.volumetric_size = (0, 0);
+        }
+    }
+
+    /// The active [`VisualStylePreset`] gating every `MeguNatural`-only
+    /// stage.
+    pub fn visual_style(&self) -> VisualStylePreset {
+        self.visual_style
+    }
+
+    /// SCR-BG-1 gate (`GameRenderer.processBlurEffect`): the window sets
+    /// `active` only while a non-HUD GUI screen is open and `radius` is
+    /// the `menu_background_blurriness` value. `radius == 0` or
+    /// `active == false` costs nothing — the world renders straight to
+    /// the surface.
+    pub fn set_menu_blur(&mut self, active: bool, radius: u32) {
+        self.menu_blur_active = active;
+        self.menu_blur_radius = radius;
+    }
+
+    /// Live glowing-entity count from the session. `> 0` runs the
+    /// `entity_outline` post chain once per composed frame; `0` keeps
+    /// the chain (and its offscreen round-trip) completely idle.
+    pub fn set_glowing_entity_count(&mut self, count: usize) {
+        self.glowing_entity_count = count;
+    }
+
+    /// Stage the CPU silhouette mask the `entity_outline` chain consumes
+    /// as its `final` input: `width*height*4` RGBA texels whose alpha is
+    /// entity coverage. Wrong sizes are rejected (the mask clears).
+    /// [`Self::set_glowing_entity_count`] still gates whether the chain
+    /// runs at all.
+    pub fn set_entity_outline_mask(&mut self, width: u32, height: u32, rgba: Vec<u8>) {
+        if width == 0
+            || height == 0
+            || rgba.len() != width as usize * height as usize * 4
+        {
+            self.entity_outline_mask = None;
+            return;
+        }
+        self.entity_outline_mask = Some((width, height, rgba));
+    }
+
+    /// Drop any staged outline mask (dimension change, world unload).
+    pub fn clear_entity_outline_mask(&mut self) {
+        self.entity_outline_mask = None;
+    }
+
+    /// Stage this frame's 3D live maps (held maps, item-frame maps)
+    /// for the next composed/viewmodel pass to drain. Each request's
+    /// pose ops + parent compose through [`map_pose_matrix`] into the
+    /// batch model matrix; the composed [`HudMap`] texture is uploaded
+    /// once per `Arc` identity and cached. Call before the render entry
+    /// point; undrained requests are replaced wholesale each call.
+    pub fn stage_live_maps(&mut self, requests: &[LiveMapStageRequest<'_>]) {
+        self.pending_map_stages.clear();
+        for request in requests {
+            let (vertices, model) = match request.kind {
+                LiveMapSurfaceKind::FirstPerson => first_person_map_quads(
+                    request.pose_ops,
+                    &request.parent,
+                    request.light_rgb,
+                ),
+                LiveMapSurfaceKind::ItemFrame => item_frame_map_quads(
+                    request.pose_ops,
+                    &request.parent,
+                    request.light_rgb,
+                ),
+            };
+            if vertices.is_empty() {
+                continue;
+            }
+            let view = self.map_stage_texture_view(request.map, request.assets);
+            self.pending_map_stages.push(LiveMapStage {
+                vertices,
+                model,
+                view,
+                viewmodel_space: request.viewmodel_space,
+            });
+        }
+        // The request list is the frame's complete live-map set — drop
+        // cached textures for maps no longer staged so the cache stays
+        // bounded by live item frames/held maps, not session history.
+        self.map_stage_textures.retain(|cached| {
+            requests.iter().any(|request| {
+                Arc::ptr_eq(&cached.source, request.map)
+                    && cached.with_assets == request.assets.is_some()
+            })
+        });
+    }
+
+    /// Drain the staged batches belonging to one pass space, leaving the
+    /// other space's batches queued for its own drain. Called while no
+    /// `self` field borrows are outstanding (or via direct field access
+    /// where a depth-view borrow is live).
+    fn take_map_stages(&mut self, viewmodel_space: bool) -> Vec<LiveMapStage> {
+        let mut taken = Vec::new();
+        let mut rest = Vec::with_capacity(self.pending_map_stages.len());
+        for stage in std::mem::take(&mut self.pending_map_stages) {
+            if stage.viewmodel_space == viewmodel_space {
+                taken.push(stage);
+            } else {
+                rest.push(stage);
+            }
+        }
+        self.pending_map_stages = rest;
+        taken
+    }
+
+    /// Upload-or-fetch the composed 128×128 texture for `map`, cached by
+    /// `Arc` identity exactly like [`Self::held_map_texture`].
+    fn map_stage_texture_view(
+        &mut self,
+        map: &Arc<HudMap>,
+        assets: Option<&VanillaAtlasExtras>,
+    ) -> wgpu::TextureView {
+        if let Some(cached) = self.map_stage_textures.iter().find(|cached| {
+            Arc::ptr_eq(&cached.source, map) && cached.with_assets == assets.is_some()
+        }) {
+            return cached.view.clone();
+        }
+        let size = wgpu::Extent3d {
+            width: MAP_EDGE as u32,
+            height: MAP_EDGE as u32,
+            depth_or_array_layers: 1,
+        };
+        let texture = self.ctx.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("live-map-stage"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: OFFSCREEN_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let pixels = compose_map_pixels(map, assets);
+        self.ctx.queue.write_texture(
+            texture.as_image_copy(),
+            bytemuck::cast_slice(&pixels),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(size.width * 4),
+                rows_per_image: Some(size.height),
+            },
+            size,
+        );
+        self.map_stage_textures.push(MapStageTexture {
+            view: view.clone(),
+            source: map.clone(),
+            with_assets: assets.is_some(),
+        });
+        view
+    }
+
+    /// Which post stages this frame needs — computed once per
+    /// [`Self::render_to_view_with_env_and_rain`] before the world
+    /// encode so `PostFxGpu` exists before `src` is rendered into.
+    fn post_frame_plan(&self) -> PostFramePlan {
+        post_frame_plan_for(
+            self.visual_style,
+            self.menu_blur_active,
+            self.menu_blur_radius,
+            self.glowing_entity_count,
+        )
+    }
+
+    /// Lazily build/rebuild the shared post-fx targets at `size`.
+    fn ensure_post_fx(&mut self, width: u32, height: u32) {
+        let size = (width.max(1), height.max(1));
+        match &mut self.post_fx {
+            Some(fx) => fx.ensure_size(&self.ctx.device, self.target_format, size),
+            None => {
+                self.post_fx =
+                    Some(PostFxGpu::new(&self.ctx.device, self.target_format, size));
+            }
+        }
+    }
+
+    /// Lazily build the SCR-BG-1 [`MenuBlur`] for `OFFSCREEN_FORMAT`
+    /// targets; software rasterizers get the halved-radius contract.
+    fn ensure_menu_blur(&mut self) {
+        if self.menu_blur.is_none() {
+            self.menu_blur = Some(MenuBlur::new(
+                &self.ctx.device,
+                OFFSCREEN_FORMAT,
+                adapter_is_software_fallback(self.ctx.report.device_type),
+            ));
+        }
+    }
+
+    /// Lazily compile the `entity_outline` chain at `width`x`height`;
+    /// returns `false` (and latches) when the embedded vanilla document
+    /// fails to parse/validate — a broken chain must never kill the
+    /// frame loop.
+    fn ensure_entity_outline(&mut self, width: u32, height: u32) -> bool {
+        if self.entity_outline_failed {
+            return false;
+        }
+        if let Some(slot) = &self.entity_outline {
+            if slot.width == width && slot.height == height {
+                return true;
+            }
+        }
+        let built = PostChainSpec::parse("entity_outline", VANILLA_ENTITY_OUTLINE_POST_JSON)
+            .and_then(|spec| {
+                PostChainRuntime::new(
+                    &self.ctx.device,
+                    &self.ctx.queue,
+                    &spec,
+                    &ProgramSpec::vanilla_defaults(),
+                    width.max(1),
+                    height.max(1),
+                    OFFSCREEN_FORMAT,
+                )
+            });
+        match built {
+            Ok(runtime) => {
+                self.entity_outline = Some(EntityOutlineSlot {
+                    runtime,
+                    width,
+                    height,
+                });
+                true
+            }
+            Err(err) => {
+                eprintln!("megu-client-gpu: entity_outline post chain disabled: {err}");
+                self.entity_outline_failed = true;
+                false
+            }
+        }
+    }
+
+    /// Lazily build the `MeguNatural` HDR/volumetric stages. Only ever
+    /// called while [`Self::visual_style`] is `MeguNatural`.
+    fn ensure_megu_natual_stages(&mut self, width: u32, height: u32) {
+        if self.hdr_pipeline.is_none() {
+            self.hdr_pipeline =
+                Some(HdrPostPipeline::new(&self.ctx.device, HdrTonemapConfig::default()));
+        }
+        let size = (width.max(1), height.max(1));
+        if self.volumetric_size != size {
+            self.volumetric_pass = Some(VolumetricLightPass::new(
+                &self.ctx.device,
+                size.0,
+                size.1,
+                HDR_INPUT_FORMAT,
+            ));
+            self.volumetric_size = size;
+        }
+    }
+
+    /// Live [`VolumetricFrame`] assembled from this frame's stable
+    /// shadow uniforms + camera — the same CSM matrices, sun vector and
+    /// camera basis the lit passes consume, so shafts can never disagree
+    /// with the shadow maps they march against.
+    fn volumetric_frame(
+        &self,
+        camera: &Camera,
+        world_time_ticks: u64,
+        aspect: f32,
+    ) -> VolumetricFrame {
+        let mut frame = VolumetricFrame {
+            config: VolumetricLightConfig::for_visual_style(self.visual_style),
+            ..VolumetricFrame::default()
+        };
+        frame.camera_pos = camera.position;
+        frame.forward = camera.forward_vector();
+        frame.right = camera.right_vector();
+        frame.up = camera.up_vector();
+        let fov_y = camera.fov_deg.to_radians() * 0.5;
+        frame.tan_half_fov_y = fov_y.tan();
+        frame.tan_half_fov_x = frame.tan_half_fov_y * aspect.max(0.01);
+        frame.time_sec = world_time_ticks as f32 / 20.0;
+        if let Some(stable) = &self.frame_stable_shadow {
+            let u = &stable.uniforms;
+            frame.light_view_proj = u.light_view_proj;
+            frame.sun_direction = [u.sun_direction[0], u.sun_direction[1], u.sun_direction[2]];
+            frame.sun_color_rgb = [u.sun_color[0], u.sun_color[1], u.sun_color[2]];
+            // `sun_intensity` stays at the `VolumetricFrame` default
+            // until `frame_sky` below supplies the live atmosphere value —
+            // `sun_color.w` is not an intensity lane.
+            frame.cascade_count = self
+                .shadow
+                .as_ref()
+                .map_or(1, |s| s.config.cascade_count)
+                .clamp(1, 3);
+            frame.shadow_resolution = self
+                .shadow
+                .as_ref()
+                .map_or(1024.0, |s| s.config.map_resolution as f32);
+            frame.cascade_splits = [u.cascade_splits[0], u.cascade_splits[1]];
+        }
+        if let Some(sky) = &self.frame_sky {
+            frame.sun_intensity = sky.atmosphere.sun_intensity.max(0.0);
+            // Cave mist gate: the atmosphere's own "inside a medium"
+            // factor (`depth_tint_strength` is 0 in dry air).
+            frame.cave_amount = sky.atmosphere.depth_tint_strength.clamp(0.0, 1.0);
+        }
+        frame
+    }
+
+    /// Run the post stages between the offscreen world image and the
+    /// surface: HDR ingest + volumetric shafts + AgX/bloom tonemap
+    /// (`MeguNatural`), the `entity_outline` chain overlay, SCR-BG-1
+    /// menu blur, then the present blit onto `view`. `MenuBlur`,
+    /// `HdrPostPipeline` and `PostChainRuntime::run` submit their own
+    /// encoders internally — call order IS submission order, so this
+    /// function is invoked only after the world encoder has been
+    /// submitted.
+    fn encode_window_post_chain(
+        &mut self,
+        view: &wgpu::TextureView,
+        size: (u32, u32),
+        world_time_ticks: u64,
+    ) {
+        let plan = self.post_frame;
+        debug_assert!(plan.offscreen);
+        let (width, height) = (size.0.max(1), size.1.max(1));
+        if plan.hdr {
+            self.ensure_megu_natual_stages(width, height);
+        }
+        if plan.blur {
+            self.ensure_menu_blur();
+        }
+        let outline_ready = plan.outline && self.ensure_entity_outline(width, height);
+        self.ensure_post_fx(width, height);
+
+        // Stage 1: world -> HDR ingest (+ volumetric shafts) under
+        // MeguNatural, else world -> LDR copy.
+        let src_view = self
+            .post_fx
+            .as_ref()
+            .expect("post fx ensured")
+            .src_view
+            .clone();
+        let src_bg = self
+            .post_fx
+            .as_ref()
+            .expect("post fx ensured")
+            .bind_group(&self.ctx.device, &src_view);
+        {
+            let mut encoder = self
+                .ctx
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("post-fx-ingest"),
+                });
+            if plan.hdr {
+                let hdr_view = self
+                    .post_fx
+                    .as_ref()
+                    .expect("post fx ensured")
+                    .hdr_view
+                    .clone();
+                {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("post-fx-to-hdr"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &hdr_view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                            depth_slice: None,
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    pass.set_pipeline(
+                        &self
+                            .post_fx
+                            .as_ref()
+                            .expect("post fx ensured")
+                            .to_hdr_pipeline,
+                    );
+                    pass.set_bind_group(0, &src_bg, &[]);
+                    pass.draw(0..3, 0..1);
+                }
+                // CSM god-rays need the shadow arrays + live depth; the
+                // pass early-outs on an inert config, and `shadow` is
+                // `Some` whenever `prepare_shadow` enabled cascades.
+                if let (Some(volumetric), Some(shadow)) =
+                    (self.volumetric_pass.as_ref(), self.shadow.as_ref())
+                {
+                    let depth_view = self.depth_view.as_ref().expect("depth ensured");
+                    let camera = self.window_camera.get().expect("window camera set");
+                    let aspect = width as f32 / height as f32;
+                    let frame = self.volumetric_frame(&camera, world_time_ticks, aspect);
+                    volumetric.encode(
+                        &self.ctx.device,
+                        &mut encoder,
+                        &self.ctx.queue,
+                        &frame,
+                        &shadow.array_view,
+                        &shadow.compare_sampler,
+                        depth_view,
+                        &hdr_view,
+                        wgpu::LoadOp::Load,
+                    );
+                }
+            } else {
+                let ldr_a_view = self
+                    .post_fx
+                    .as_ref()
+                    .expect("post fx ensured")
+                    .ldr_a_view
+                    .clone();
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("post-fx-to-ldr"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &ldr_a_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(
+                    &self
+                        .post_fx
+                        .as_ref()
+                        .expect("post fx ensured")
+                        .to_ldr_pipeline,
+                );
+                pass.set_bind_group(0, &src_bg, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            self.ctx.queue.submit([encoder.finish()]);
+        }
+
+        // Stage 2 (MeguNatural): AgX + auto-exposure + dual-Kawase bloom
+        // HDR -> LDR. `apply` submits internally (the histogram readback
+        // needs the CPU), which is why this stage sits between submits.
+        if plan.hdr {
+            let hdr_view = self
+                .post_fx
+                .as_ref()
+                .expect("post fx ensured")
+                .hdr_view
+                .clone();
+            let ldr_a_view = self
+                .post_fx
+                .as_ref()
+                .expect("post fx ensured")
+                .ldr_a_view
+                .clone();
+            let dt = self
+                .last_render_instant
+                .map(|t| t.elapsed().as_secs_f32())
+                .unwrap_or(1.0 / 60.0)
+                .clamp(0.0, 0.5);
+            if let Some(hdr) = self.hdr_pipeline.as_mut() {
+                if let Err(err) = hdr.apply(
+                    &self.ctx.device,
+                    &self.ctx.queue,
+                    &hdr_view,
+                    (width, height),
+                    &ldr_a_view,
+                    (width, height),
+                    dt,
+                ) {
+                    self.notice = Some(format!("HDR post chain failed: {err}"));
+                }
+            }
+        }
+
+        // Stage 3: `entity_outline` chain -> alpha-blended overlay on the
+        // LDR image (before blur, matching vanilla's in-framebuffer
+        // composite). The chain consumes the staged silhouette mask as
+        // `final`; a missing/mis-sized mask degrades to a transparent
+        // input, which the alpha scan below turns into a skipped
+        // overlay — the chain still executes, so dispatch counters
+        // prove the path ran.
+        if outline_ready {
+            let mask_len = (width * height * 4) as usize;
+            let mask_storage;
+            let mask_rgba: &[u8] = match &self.entity_outline_mask {
+                Some((mw, mh, rgba))
+                    if *mw == width && *mh == height && rgba.len() == mask_len =>
+                {
+                    rgba.as_slice()
+                }
+                _ => {
+                    mask_storage = vec![0u8; mask_len];
+                    mask_storage.as_slice()
+                }
+            };
+            let runtime = &self
+                .entity_outline
+                .as_ref()
+                .expect("outline ensured")
+                .runtime;
+            let inputs = [PostChainInput {
+                target: "final",
+                rgba: mask_rgba,
+            }];
+            match runtime.run(&self.ctx.device, &self.ctx.queue, &inputs) {
+                Ok(output) => {
+                    let has_ink = output
+                        .rgba
+                        .chunks_exact(4)
+                        .any(|texel| texel[3] != 0);
+                    if has_ink {
+                        let extent = wgpu::Extent3d {
+                            width,
+                            height,
+                            depth_or_array_layers: 1,
+                        };
+                        self.ctx.queue.write_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &self
+                                    .post_fx
+                                    .as_ref()
+                                    .expect("post fx ensured")
+                                    .outline_texture,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            &output.rgba,
+                            wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(width * 4),
+                                rows_per_image: Some(height),
+                            },
+                            extent,
+                        );
+                        let ldr_a_view = self
+                            .post_fx
+                            .as_ref()
+                            .expect("post fx ensured")
+                            .ldr_a_view
+                            .clone();
+                        let outline_view = self
+                            .post_fx
+                            .as_ref()
+                            .expect("post fx ensured")
+                            .outline_view
+                            .clone();
+                        let outline_bg = self
+                            .post_fx
+                            .as_ref()
+                            .expect("post fx ensured")
+                            .bind_group(&self.ctx.device, &outline_view);
+                        let mut encoder = self
+                            .ctx
+                            .device
+                            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("post-fx-outline"),
+                            });
+                        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("post-fx-outline-overlay"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &ldr_a_view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Load,
+                                    store: wgpu::StoreOp::Store,
+                                },
+                                depth_slice: None,
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+                        pass.set_pipeline(
+                            &self
+                                .post_fx
+                                .as_ref()
+                                .expect("post fx ensured")
+                                .overlay_pipeline,
+                        );
+                        pass.set_bind_group(0, &outline_bg, &[]);
+                        pass.draw(0..3, 0..1);
+                        drop(pass);
+                        self.ctx.queue.submit([encoder.finish()]);
+                    }
+                }
+                Err(err) => {
+                    self.notice = Some(format!("entity_outline post chain failed: {err}"));
+                }
+            }
+        }
+
+        // Stage 4: SCR-BG-1 menu blur, LDR A -> LDR B (its own submit).
+        let mut present_view = self
+            .post_fx
+            .as_ref()
+            .expect("post fx ensured")
+            .ldr_a_view
+            .clone();
+        if plan.blur {
+            if let Some(blur) = self.menu_blur.as_mut() {
+                blur.set_blurriness(self.menu_blur_radius as f32);
+                let input = self
+                    .post_fx
+                    .as_ref()
+                    .expect("post fx ensured")
+                    .ldr_a_view
+                    .clone();
+                let output = self
+                    .post_fx
+                    .as_ref()
+                    .expect("post fx ensured")
+                    .ldr_b_view
+                    .clone();
+                if let Err(err) = blur.apply(
+                    &self.ctx.device,
+                    &self.ctx.queue,
+                    &input,
+                    (width, height),
+                    &output,
+                    (width, height),
+                ) {
+                    self.notice = Some(format!("menu blur failed: {err}"));
+                } else {
+                    present_view = output;
+                }
+            }
+        }
+
+        // Stage 5: present LDR -> surface.
+        let present_bg = self
+            .post_fx
+            .as_ref()
+            .expect("post fx ensured")
+            .bind_group(&self.ctx.device, &present_view);
+        let mut encoder = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("post-fx-present"),
+            });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("post-fx-present"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(
+                &self
+                    .post_fx
+                    .as_ref()
+                    .expect("post fx ensured")
+                    .present_pipeline,
+            );
+            pass.set_bind_group(0, &present_bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.ctx.queue.submit([encoder.finish()]);
     }
 
     /// Upload/replace the `client-ui` RGBA framebuffer texture. `rgba` must
@@ -16893,6 +18507,10 @@ impl GpuRenderer {
         rain_wetness: f32,
     ) {
         self.ensure_depth(width, height);
+        // Post plan is decided before the world encode so `PostFxGpu`
+        // exists before `src` is rendered into and the depth graph sees
+        // the same flags `encode_window_post_chain` will consume.
+        self.post_frame = self.post_frame_plan();
         let mut encoder = self
             .ctx
             .device
@@ -16902,9 +18520,53 @@ impl GpuRenderer {
         let title_panorama =
             self.encode_title_panorama_if_active(&mut encoder, view, width, height);
         if !title_panorama && self.window_camera.get().is_some() {
+            if self.post_frame.offscreen {
+                // World renders into the post-fx `src` target (created in
+                // `self.target_format` — same format the surface would
+                // have taken); the post chain (HDR/volumetric/outline/
+                // blur) + present blit run in `encode_window_post_chain`
+                // after this encoder is submitted.
+                self.ensure_post_fx(width, height);
+                let src_view = self
+                    .post_fx
+                    .as_ref()
+                    .expect("post fx ensured")
+                    .src_view
+                    .clone();
+                self.encode_window_composed_world(
+                    &mut encoder,
+                    &src_view,
+                    self.target_format,
+                    (width, height),
+                    sky,
+                    atmosphere,
+                    chunk_fades,
+                    world_time_ticks,
+                    lights,
+                    rain_wetness,
+                );
+                self.ctx.queue.submit([encoder.finish()]);
+                self.encode_window_post_chain(view, (width, height), world_time_ticks);
+                let mut overlay_encoder = self
+                    .ctx
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("post-fx-ui"),
+                    });
+                self.encode_gameplay_screen_overlay(
+                    &mut overlay_encoder,
+                    view,
+                    width,
+                    height,
+                );
+                self.record_ui_overlay(&mut overlay_encoder, view, width, height);
+                self.ctx.queue.submit([overlay_encoder.finish()]);
+                return;
+            }
             self.encode_window_composed_world(
                 &mut encoder,
                 view,
+                self.target_format,
                 (width, height),
                 sky,
                 atmosphere,
@@ -17113,6 +18775,7 @@ impl GpuRenderer {
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         view: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
         size: (u32, u32),
         sky: &SkyFogOutput,
         atmosphere: &BiomeAtmosphereBlender,
@@ -17132,6 +18795,14 @@ impl GpuRenderer {
                 0.0
             };
         }
+        // Wave-7 wet-rock specular reads `tone.y` from the env UBO.
+        // Vanilla keeps it pinned at 0 — wetness sheen is a `MeguNatural`
+        // opt-in, never a vanilla pixel.
+        self.rain_wetness = if rain_wetness.is_finite() {
+            rain_wetness.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let decision = self.shadow_decision(&camera, 0, world_time_ticks);
         self.dispatch_shadow_work(encoder, &camera, aspect, decision);
 
@@ -17168,7 +18839,12 @@ impl GpuRenderer {
             ],
             // Same rung as the dome's `render_params.x`: tier 0 emits the
             // computed linear value untouched, exactly like vanilla 1.21.1.
-            tone: [sky_tier(self.shadow_quality), 0.0, 0.0, 0.0],
+            tone: [
+                sky_tier(self.shadow_quality),
+                env_tone_wetness(self.visual_style, self.rain_wetness),
+                0.0,
+                0.0,
+            ],
         };
         self.write_env_ubo_dedup(&env);
         let uniforms = pack_vfx1_lights(lights, self.shadow_quality);
@@ -17236,6 +18912,7 @@ impl GpuRenderer {
                 encoder,
                 &ComposedWorldTarget {
                     view: &target_view,
+                    format: self.target_format,
                     size: (world_w, world_h),
                     view_proj: camera.view_projection(world_w as f32 / world_h as f32),
                     camera,
@@ -17244,6 +18921,7 @@ impl GpuRenderer {
                     camera_position: camera.position,
                     focal_y_px: camera_focal_y_px(&camera, world_h),
                     world_time_ticks,
+                    record_live_maps: true,
                 },
             );
             self.encode_seamless_portal_masked_passes(
@@ -17257,6 +18935,7 @@ impl GpuRenderer {
                 encoder,
                 &ComposedWorldTarget {
                     view,
+                    format: target_format,
                     size: (width, height),
                     view_proj: camera.view_projection(aspect),
                     camera,
@@ -17265,6 +18944,7 @@ impl GpuRenderer {
                     camera_position: camera.position,
                     focal_y_px: camera_focal_y_px(&camera, height),
                     world_time_ticks,
+                    record_live_maps: true,
                 },
             );
             self.encode_seamless_portal_masked_passes(encoder, view, (world_w, world_h));
@@ -18372,8 +20052,14 @@ impl GpuRenderer {
                 atmo.depth_tint_rgb[2],
                 atmo.depth_tint_strength,
             ],
-            // Same rung as the window path and the dome's `render_params.x`.
-            tone: [sky_tier(self.shadow_quality), 0.0, 0.0, 0.0],
+            // Same rung as the window path and the dome's `render_params.x`;
+            // `tone.y` wetness follows the same `MeguNatural` gate.
+            tone: [
+                sky_tier(self.shadow_quality),
+                env_tone_wetness(self.visual_style, self.rain_wetness),
+                0.0,
+                0.0,
+            ],
         };
         self.write_env_ubo_dedup(&env);
         let uniforms = pack_vfx1_lights(frame.lights, self.shadow_quality);
@@ -18909,7 +20595,10 @@ impl GpuRenderer {
         let (width, height) = size;
         let gpu_hiz = self.gpu_hiz.is_some();
         let world_env = !self.title_panorama_active;
-        let key = (size, gpu_hiz, world_env);
+        // `post_frame.hdr` is only set under `MeguNatural`, so a Vanilla
+        // frame adds no pass and no dependency here.
+        let volumetric = self.post_frame.hdr;
+        let key = (size, gpu_hiz, world_env, volumetric);
         if self.depth_graph_key == Some(key) {
             return;
         }
@@ -18931,6 +20620,12 @@ impl GpuRenderer {
             // a reader is mandatory on TBDR: without this edge the first
             // frame's depth tile may be discarded before the pass runs.
             graph.add_pass("world-env-pass", &[frame_depth], &[], true);
+        }
+        if volumetric {
+            // `VolumetricLightPass::encode` marches the full-res depth in a
+            // post-world encoder — same cross-encoder read contract as
+            // `world-env-pass`, so the store op must keep the tile alive.
+            graph.add_pass("volumetric-light", &[frame_depth], &[], true);
         }
         match graph.compile() {
             Ok(compiled) => {
@@ -19360,8 +21055,14 @@ impl GpuRenderer {
             view, clear_rgb, ..
         } = *target;
         // Sort visible translucent sections while `&mut self` is unborrowed
-        // (before `pass` holds `&self.depth_view`).
+        // (before `pass` holds `&self.depth_view`). Same window: drain the
+        // world-space staged live maps staged by `stage_live_maps`.
         self.sort_visible_translucent_sections(target.camera_position);
+        let map_stages = if target.record_live_maps {
+            self.take_map_stages(false)
+        } else {
+            Vec::new()
+        };
         let depth_view = self.depth_view.as_ref().expect("depth ensured");
         let depth_store = self.depth_store_op();
         if depth_store == wgpu::StoreOp::Discard {
@@ -19447,6 +21148,25 @@ impl GpuRenderer {
         self.record_alpha_subworlds(&mut pass, target, draws);
         self.record_shaped_entries(&mut pass, target, draws, true);
         self.record_particles_and_debug_lines(&mut pass, &target.view_proj, target.size, draws);
+        // World-space live maps (item frames) draw last inside the world
+        // pass: depth-tested against scene depth, over debug lines —
+        // matching vanilla's entity-pass placement closely enough that
+        // the paper quad occludes correctly in both directions.
+        if !map_stages.is_empty() {
+            if self.map_stage_gpu.is_none() {
+                self.map_stage_gpu = Some(MapStageGpu::new(&self.ctx.device));
+            }
+            if let Some(gpu) = self.map_stage_gpu.as_mut() {
+                gpu.record_stages(
+                    &self.ctx.device,
+                    &self.ctx.queue,
+                    &mut pass,
+                    &map_stages,
+                    &target.view_proj,
+                    target.format,
+                );
+            }
+        }
         drop(pass);
 
         self.direction_buckets_skipped += skipped_buckets;
@@ -19942,7 +21662,15 @@ impl GpuRenderer {
                 self.celestial_weather_frame(&target.camera, aspect, target.world_time_ticks);
             self.celestial_weather_pass
                 .encode(encoder, view, depth_view, &env_frame);
-            self.encode_viewmodels(encoder, view, width, height, aspect);
+            self.encode_viewmodels(
+                encoder,
+                view,
+                target.format,
+                width,
+                height,
+                aspect,
+                target.record_live_maps,
+            );
         }
     }
 
@@ -19950,15 +21678,25 @@ impl GpuRenderer {
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         view: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
         width: u32,
         height: u32,
         aspect: f32,
+        record_live_maps: bool,
     ) {
+        // First-person live maps (held maps) drain in viewmodel space —
+        // drained here, before any `self` field borrow below. Portal
+        // destination passes pass `false` so the main view keeps them.
+        let map_stages = if record_live_maps {
+            self.take_map_stages(true)
+        } else {
+            Vec::new()
+        };
         // Both hands are drawn from one selection, so the frame's depth load
         // and the per-hand predicate cannot disagree.
         let main_hand = draws_hand(&self.first_person_viewmodel, HandSide::Main);
         let off_hand = draws_hand(&self.offhand_viewmodel, HandSide::Off);
-        if !main_hand && !off_hand {
+        if !main_hand && !off_hand && map_stages.is_empty() {
             return;
         }
         self.ensure_viewmodel_depth(width, height);
@@ -20007,6 +21745,48 @@ impl GpuRenderer {
                 depth_load,
             );
         }
+        if !map_stages.is_empty() {
+            // Held-map paper draws in the same viewmodel depth space but
+            // under the viewmodel projection — batch models are
+            // hand-space, so `proj` is `viewmodel_map_projection`, never
+            // the world `view_proj`.
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("viewmodel-map-stage"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            if self.map_stage_gpu.is_none() {
+                self.map_stage_gpu = Some(MapStageGpu::new(&self.ctx.device));
+            }
+            if let Some(gpu) = self.map_stage_gpu.as_mut() {
+                gpu.record_stages(
+                    &self.ctx.device,
+                    &self.ctx.queue,
+                    &mut pass,
+                    &map_stages,
+                    &viewmodel_map_projection(aspect),
+                    target_format,
+                );
+            }
+        }
     }
 
     /// Render a full composed frame offscreen and read the pixels back:
@@ -20023,6 +21803,10 @@ impl GpuRenderer {
     ) -> Result<Vec<u8>, RendererError> {
         let width = width.max(1);
         let height = height.max(1);
+        // Offscreen frames never run the window post chain — clear any
+        // plan the last window frame left so the depth graph registers
+        // only consumers this path actually has.
+        self.post_frame = PostFramePlan::default();
         let caster_digest = subworld_caster_digest(frame.subworlds);
         if subworld_casters_dirty(frame.subworlds) || caster_digest != self.last_shadow_casters {
             self.shadow_cache.invalidate();
@@ -20105,6 +21889,7 @@ impl GpuRenderer {
                     &mut encoder,
                     &ComposedWorldTarget {
                         view: &target_view,
+                        format: self.target_format,
                         size: (world_w, world_h),
                         view_proj,
                         camera: *camera,
@@ -20113,6 +21898,7 @@ impl GpuRenderer {
                         camera_position: camera.position,
                         focal_y_px: camera_focal_y_px(camera, world_h),
                         world_time_ticks: frame.world_time_ticks,
+                        record_live_maps: true,
                     },
                 );
                 // Upscale the reduced-res world to native before the UI pass.
@@ -20122,6 +21908,7 @@ impl GpuRenderer {
                     &mut encoder,
                     &ComposedWorldTarget {
                         view: &native_view,
+                        format: self.target_format,
                         size: (width, height),
                         view_proj,
                         camera: *camera,
@@ -20130,6 +21917,7 @@ impl GpuRenderer {
                         camera_position: camera.position,
                         focal_y_px: camera_focal_y_px(camera, height),
                         world_time_ticks: frame.world_time_ticks,
+                        record_live_maps: true,
                     },
                 );
             }
@@ -21681,5 +23469,170 @@ mod color_space_boundary_tests {
         let behind = build_portal_camera_uniforms(&turned, &spec, aspect).unwrap();
         assert_eq!(behind.aperture_ndc, [[2.0; 2]; 4]);
         assert!(behind.view_proj.iter().flatten().all(|v| v.is_finite()));
+    }
+
+    // ------------------------------------------------------------------
+    // W8 live post chain: gating + spec pins (no GPU required)
+    // ------------------------------------------------------------------
+
+    use super::{
+        env_tone_wetness, first_person_map_quads, item_frame_map_quads, map_pose_matrix,
+        post_frame_plan_for, PostFramePlan, Mat4, MAP_SURFACE_VERTS, MAP_SURFACE_Z, MapPoseOp,
+    };
+    use crate::hdr_tonemap::HdrTonemapConfig;
+    use crate::post_chain::{PostChainSpec, VANILLA_ENTITY_OUTLINE_POST_JSON};
+    use crate::atmosphere::VolumetricLightConfig;
+    use crate::mat4_mul_vec4;
+    use megu_ui::state::VisualStylePreset;
+
+    #[test]
+    fn post_frame_plan_vanilla_stays_zero_cost() {
+        // Vanilla + nothing live: direct-to-surface, no offscreen
+        // round-trip, no post allocations.
+        assert_eq!(
+            post_frame_plan_for(VisualStylePreset::Vanilla, false, 0, 0),
+            PostFramePlan::default()
+        );
+        // Menu blur is vanilla `GameRenderer.processBlurEffect` — it may
+        // offscreen under Vanilla, but must never enable hdr/outline.
+        let blur = post_frame_plan_for(VisualStylePreset::Vanilla, true, 8, 0);
+        assert!(blur.offscreen && blur.blur);
+        assert!(!blur.hdr && !blur.outline);
+        // Radius 0 or an inactive screen is free even under Vanilla.
+        assert_eq!(
+            post_frame_plan_for(VisualStylePreset::Vanilla, true, 0, 0),
+            PostFramePlan::default()
+        );
+        assert_eq!(
+            post_frame_plan_for(VisualStylePreset::Vanilla, false, 8, 0),
+            PostFramePlan::default()
+        );
+        // Glowing entities run only the vanilla entity_outline chain.
+        let glow = post_frame_plan_for(VisualStylePreset::Vanilla, false, 0, 3);
+        assert!(glow.offscreen && glow.outline);
+        assert!(!glow.hdr && !glow.blur);
+        // MeguNatural turns on the HDR/volumetric stage — and nothing else.
+        let natural = post_frame_plan_for(VisualStylePreset::MeguNatural, false, 0, 0);
+        assert!(natural.offscreen && natural.hdr);
+        assert!(!natural.blur && !natural.outline);
+    }
+
+    #[test]
+    fn env_tone_wetness_reaches_y_only_under_megu_natural() {
+        // Vanilla is pinned dry regardless of the live wetness feed.
+        assert_eq!(env_tone_wetness(VisualStylePreset::Vanilla, 1.0), 0.0);
+        assert_eq!(env_tone_wetness(VisualStylePreset::Vanilla, 0.0), 0.0);
+        // MeguNatural passes the clamped live value through.
+        assert_eq!(env_tone_wetness(VisualStylePreset::MeguNatural, 0.0), 0.0);
+        assert_eq!(env_tone_wetness(VisualStylePreset::MeguNatural, 0.6), 0.6);
+        assert_eq!(env_tone_wetness(VisualStylePreset::MeguNatural, 1.7), 1.0);
+        assert_eq!(env_tone_wetness(VisualStylePreset::MeguNatural, -0.4), 0.0);
+        assert_eq!(env_tone_wetness(VisualStylePreset::MeguNatural, f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn volumetric_and_hdr_configs_keep_vanilla_inert() {
+        // Vanilla contract: disabled + zero densities — even a forced
+        // encode writes black and composites as a no-op.
+        assert!(VolumetricLightConfig::vanilla().resolve().is_inert());
+        assert!(
+            VolumetricLightConfig::for_visual_style(VisualStylePreset::Vanilla)
+                .resolve()
+                .is_inert()
+        );
+        assert!(
+            !VolumetricLightConfig::for_visual_style(VisualStylePreset::MeguNatural)
+                .resolve()
+                .is_inert()
+        );
+        // The HDR pipeline's default config keeps AgX + auto-exposure +
+        // bloom active — it is only ever constructed under MeguNatural.
+        assert!(HdrTonemapConfig::default().hdr_path_active());
+    }
+
+    #[test]
+    fn entity_outline_builtin_spec_parses_and_targets_final() {
+        let spec = PostChainSpec::parse("entity_outline", VANILLA_ENTITY_OUTLINE_POST_JSON)
+            .expect("builtin entity_outline JSON must parse");
+        spec.validate().expect("builtin spec validates");
+        assert!(spec.targets.iter().any(|t| t == "final"));
+        // The chain consumes the uploaded silhouette mask as `final`...
+        assert_eq!(spec.passes[0].intarget, "final");
+        // ...and its last pass writes `final` — the mask the overlay
+        // stage uploads back to `PostFxGpu::outline_texture`.
+        let last = spec.passes.last().expect("passes exist");
+        assert_eq!(last.outtarget, "final");
+    }
+
+    #[test]
+    fn map_pose_matrix_composes_pose_stack_semantics() {
+        const IDENTITY: Mat4 = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        // Ops post-multiply like `PoseStack.mulPose`: the LAST op is
+        // applied to the vertex first, so [Translate, RotateY] rotates
+        // the local point and then translates it.
+        let translated = map_pose_matrix(&[MapPoseOp::Translate(10.0, 20.0, 30.0)]);
+        let p = mat4_mul_vec4(&translated, [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(p, [10.0, 20.0, 30.0, 1.0]);
+        assert_eq!(map_pose_matrix(&[]), IDENTITY);
+
+        // Push/Pop save and restore the accumulated pose: the inner
+        // translate is discarded, the outer ones compose.
+        let pushed = map_pose_matrix(&[
+            MapPoseOp::Translate(5.0, 0.0, 0.0),
+            MapPoseOp::PushPose,
+            MapPoseOp::Translate(0.0, 1.0, 0.0),
+            MapPoseOp::PopPose,
+            MapPoseOp::Translate(0.0, 0.0, 7.0),
+        ]);
+        let p = mat4_mul_vec4(&pushed, [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(p, [5.0, 0.0, 7.0, 1.0]);
+
+        // RotateY(90°) maps +X onto -Z? — verify against the same
+        // column-major convention `viewmodel_pass::HandTransform` uses:
+        // m[col][row], so Ry(90) has m[0][2] = -sin? Pin the actual
+        // emitted basis instead of guessing sign conventions.
+        let ry = map_pose_matrix(&[MapPoseOp::RotateY(90.0)]);
+        let px = mat4_mul_vec4(&ry, [1.0, 0.0, 0.0, 1.0]);
+        let pz = mat4_mul_vec4(&ry, [0.0, 0.0, 1.0, 1.0]);
+        assert!((px[0] - 0.0).abs() < 1e-6 && (px[2] - (-1.0)).abs() < 1e-6);
+        assert!((pz[0] - 1.0).abs() < 1e-6 && (pz[2] - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn map_surface_quads_emit_local_positions_and_compose_model() {
+        const IDENTITY: Mat4 = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let parent = IDENTITY;
+        let (vertices, model) = first_person_map_quads(&[], &parent, [1.0, 1.0, 1.0]);
+        // Empty pose + identity parent => identity model; positions stay
+        // in map-local space so the GPU MVP applies the transform once.
+        assert_eq!(model, IDENTITY);
+        assert_eq!(vertices.len(), 6);
+        // Emission order [0,1,2,0,2,3] over MAP_SURFACE_VERTS.
+        for (vertex, (x, y, u, v)) in vertices.iter().zip(
+            [0usize, 1, 2, 0, 2, 3]
+                .iter()
+                .map(|&i| MAP_SURFACE_VERTS[i]),
+        ) {
+            assert_eq!(vertex.position, [x, y, MAP_SURFACE_Z]);
+            assert_eq!(vertex.uv, [u, v]);
+            assert_eq!(vertex.color, [1.0, 1.0, 1.0, 1.0]);
+        }
+        // Non-finite light channels fall back to 1.0, finite ones clamp.
+        let (clamped, _) = first_person_map_quads(&[], &parent, [f32::NAN, 8.0, -1.0]);
+        assert_eq!(clamped[0].color, [1.0, 4.0, 0.0, 1.0]);
+        // The item-frame composer shares the same emitter — smoke it so
+        // a pose regression can't hide behind the held-map path.
+        let (framed, _) = item_frame_map_quads(&[], &parent, [1.0, 1.0, 1.0]);
+        assert_eq!(framed.len(), 6);
     }
 }
