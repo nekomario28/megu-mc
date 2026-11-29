@@ -287,7 +287,7 @@ fn wm_stonecut_loaded() -> Arc<HashMap<i64, Vec<(i64, u8)>>> {
             .len(),
     );
     let mut cache = CACHE
-        .get_or_init(|| Mutex::new((key, Arc::default())))
+        .get_or_init(|| Mutex::new(((u64::MAX, usize::MAX), Arc::default())))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     if cache.0 != key {

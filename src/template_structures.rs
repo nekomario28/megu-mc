@@ -5112,9 +5112,13 @@ pub(crate) mod generic_structures {
             .map_err(|e| e.to_string())?;
             let project_start_to_heightmap = match jobjf(v, "project_start_to_heightmap") {
                 None => None,
-                Some(J::Str(s)) => Some(
-                    HeightmapKind::parse(s).ok_or_else(|| format!("unknown heightmap: {s}"))?,
-                ),
+                Some(J::Str(s)) => {
+                    let norm = s.strip_prefix("minecraft:").unwrap_or(s).to_ascii_uppercase();
+                    Some(
+                        HeightmapKind::parse(&norm)
+                            .ok_or_else(|| format!("unknown heightmap: {s}"))?,
+                    )
+                }
                 _ => return Err("project_start_to_heightmap must be string".into()),
             };
             let max_distance_from_center = match jobjf(v, "max_distance_from_center") {

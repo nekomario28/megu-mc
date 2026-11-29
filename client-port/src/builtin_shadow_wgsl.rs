@@ -1326,7 +1326,7 @@ pub fn wet_surface_specular(
     let spec = ndh.powf(42.0);
     let grazing = 0.30 + 0.70 * (1.0 - ndv);
     let sheen = (wet * wet * spec * (0.35 + 0.65 * grazing)).clamp(0.0, 1.0);
-    (1.0 - 0.80 * wet, sheen)
+    ((1.0 - 0.80 * wet).clamp(0.2, 1.0), sheen)
 }
 
 /// Subtle hemisphere sky-bounce GI lift for cave-opening walls. Returns a

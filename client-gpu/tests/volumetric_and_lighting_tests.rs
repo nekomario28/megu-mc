@@ -276,7 +276,7 @@ fn upload_depth_f32(
         mapped_at_creation: true,
     });
     {
-        let mut view = staging.slice(..).get_mapped_range_mut();
+        let mut view = staging.slice(..).get_mapped_range_mut().expect("mapped staging range");
         view.copy_from_slice(bytes);
     }
     staging.unmap();
@@ -459,7 +459,7 @@ fn gpu_cave_skylight_aperture_shaft_vs_solid_roof() {
         height_scale: 48.0,
         light_view_proj: [light_view_proj, [[0.0; 4]; 4], [[0.0; 4]; 4]],
         cascade_count: 1,
-        shadow_resolution: f32::from(SMAP),
+        shadow_resolution: SMAP as f32,
         cascade_splits: [0.0, 0.0],
         caustics: VolumetricCaustics {
             strength: 0.5,
