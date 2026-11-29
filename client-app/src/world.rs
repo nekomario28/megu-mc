@@ -2567,6 +2567,9 @@ pub const MAX_BLOCK_DESTRUCTIONS: usize = 256;
 /// Vanilla hurt-flash duration in ticks (`Entity#animateHurt` /
 /// `hurt_animation`); `entity_event` status 2 sets the same timer.
 const HURT_FLASH_TICKS: u8 = 10;
+/// `PrimedTnt.DATA_FUSE` tracked-data index (`DataParameter<Integer>`, a
+/// `VarInt` on the wire). The same slot the renderer's `getFuse` reads.
+const TNT_FUSE_INDEX: u8 = 8;
 /// `VecDeltaCodec` scale: positions quantize to 1/4096 block on the wire.
 const POS_Q_PER_BLOCK: f64 = 4096.0;
 /// `game_event` ids for the weather family (vanilla `GameEvent` ordinals).
@@ -2815,6 +2818,14 @@ pub struct EntityVisualState {
     pub warden_anger: Option<i32>,
     pub enderman_carried_block: Option<i32>,
     pub dropped_item_stack: Option<Vec<u8>>,
+    /// `PrimedTnt` tracked data (`DATA_FUSE`, index 8): the fuse the
+    /// renderer swells and flashes with. `None` until the server's first
+    /// `set_entity_data`, exactly like vanilla's `SynchedEntityData` before
+    /// the default is materialized.
+    pub tnt_fuse: Option<i32>,
+    /// `PrimedTnt` tracked data (`DATA_BLOCK_STATE`, index 9): the block
+    /// whose model vanilla renders, default `minecraft:tnt`.
+    pub tnt_block_state: Option<i32>,
 }
 
 /// Decoded visual state for a tracked block entity or its latest `0x55` event.
@@ -5202,6 +5213,24 @@ impl WorldState {
         } else {
             None
         };
+        // `PrimedTnt.DATA_FUSE` / `DATA_BLOCK_STATE`: index 8 is a `VarInt`
+        // (`ajy.b`) and index 9 a block state (`ajy.i`), defaulting to 80 and
+        // `Blocks.TNT` in the entity's `defineSynchedData`.
+        visual.tnt_fuse = if entity_name == "minecraft:tnt" {
+            as_varint(8)
+        } else {
+            None
+        };
+        visual.tnt_block_state = if entity_name == "minecraft:tnt" {
+            match value(9) {
+                Some(crate::protocol::DecodedEntityMetadataValue::BlockState(state)) => {
+                    Some(*state)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         Some(visual)
     }
 
@@ -6367,8 +6396,10 @@ impl WorldState {
     }
 
     /// Advance per-tick entity bookkeeping once per client tick: the
-    /// hurt-flash timer counts down on every tracked entity.
-    pub fn tick_entities(&mut self) {
+    /// hurt-flash timer counts down on every tracked entity, and
+    /// [`Self::tick_primed_tnt`] burns each primed TNT's fuse. Returns the
+    /// fuse-smoke anchors this tick wants the level to spawn.
+    pub fn tick_entities(&mut self) -> Vec<[f32; 3]> {
         self.combat.advance_ticks(1);
         self.world_border.tick();
         for entity in self.entities.values_mut() {
@@ -6384,6 +6415,51 @@ impl WorldState {
             }
             effect.duration != 0
         });
+        self.tick_primed_tnt()
+    }
+
+    /// `PrimedTnt.tick()`'s client-side half for every tracked TNT entity.
+    ///
+    /// The fuse is tracked data the entity decrements itself
+    /// (`setFuse(getFuse() - 1)`), so the renderer reading index 8 and this
+    /// tick share one value instead of two clocks. While the fuse stays
+    /// positive the client spawns exactly one zero-velocity
+    /// `ParticleTypes.SMOKE` per tick at `(x, y + 0.5, z)`.
+    ///
+    /// Returns this tick's fuse-smoke anchors for the session's particle
+    /// store: the entity owns the tick, the level owns the spawn — the same
+    /// split vanilla makes by calling `level.addParticle` from the entity.
+    fn tick_primed_tnt(&mut self) -> Vec<[f32; 3]> {
+        let primed: Vec<(i32, [f64; 3])> = self
+            .entities
+            .iter()
+            .filter(|(_, entity)| {
+                protocol_767_entity_name(entity.entity_type) == Some("minecraft:tnt")
+            })
+            .map(|(eid, entity)| (*eid, entity.pos))
+            .collect();
+        let mut smoke = Vec::with_capacity(primed.len());
+        for (eid, pos) in primed {
+            let entries = self.entity_metadata.entry(eid).or_default();
+            let slot = entries.iter().position(|entry| entry.index == TNT_FUSE_INDEX);
+            let fuse = match slot.map(|at| &entries[at].value) {
+                Some(crate::protocol::DecodedEntityMetadataValue::VarInt(fuse)) => *fuse,
+                _ => megu_client_mesh::entity_rig::PRIMED_TNT_DEFAULT_FUSE,
+            }
+            .saturating_sub(1);
+            let value = crate::protocol::DecodedEntityMetadataValue::VarInt(fuse);
+            match slot {
+                Some(at) => entries[at].value = value,
+                None => entries.push(crate::protocol::DecodedEntityMetadataEntry {
+                    index: TNT_FUSE_INDEX,
+                    value,
+                }),
+            }
+            if fuse > 0 {
+                smoke.push([pos[0] as f32, pos[1] as f32 + 0.5, pos[2] as f32]);
+            }
+        }
+        smoke
     }
 }
 

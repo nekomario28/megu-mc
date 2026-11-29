@@ -635,3 +635,116 @@ fn block_destructions_are_bounded() {
         "tracked breaker updates are not capped"
     );
 }
+
+/// `PrimedTnt`'s tracked data: index 8 is `DATA_FUSE` (a `VarInt`) and index 9
+/// is `DATA_BLOCK_STATE` (the block whose model `TntRenderer` draws). Both are
+/// projected into [`EntityVisualState`] for the rig, and the client-side
+/// `tick()` — which vanilla also runs on the client — decrements that same fuse
+/// slot while handing back one zero-velocity fuse-smoke anchor per tick at
+/// `(x, y + 0.5, z)`.
+#[test]
+fn primed_tnt_fuse_metadata_and_client_tick_fuse_smoke() {
+    let set_fuse = |fuse: u8| PlayEvent::SetEntityData {
+        eid: 7,
+        // index 8 / serializer 1 (`VarInt`) / fuse, then index 9 /
+        // serializer 14 (`BlockState`) / 3853, terminated by 0xFF.
+        raw_entries: vec![8, 1, fuse, 9, 14, 0x8d, 0x1e, 0xff],
+    };
+
+    let mut world = test_world();
+    apply(
+        &mut world,
+        PlayEvent::AddEntity {
+            eid: 7,
+            uuid: [3u8; 16],
+            entity_type: 106,
+            x: 4.0,
+            y: 70.0,
+            z: -2.0,
+            pitch: 0.0,
+            yaw: 0.0,
+            head_yaw: 0.0,
+            data: 0,
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+        },
+    );
+    apply(&mut world, set_fuse(80));
+    let visual = world.entity_visual_state(7).expect("tracked tnt");
+    assert_eq!(visual.tnt_fuse, Some(80));
+    assert_eq!(visual.tnt_block_state, Some(3853));
+
+    // Twenty client ticks take fuse 80 to 60 and emit one anchor per tick.
+    let mut anchors = Vec::new();
+    for _ in 0..20 {
+        anchors.extend(world.tick_entities());
+    }
+    assert_eq!(anchors.len(), 20, "one fuse-smoke particle per client tick");
+    for pos in &anchors {
+        assert_eq!(*pos, [4.0, 70.5, -2.0], "vanilla spawns at y + 0.5");
+    }
+    assert_eq!(world.entity_visual_state(7).unwrap().tnt_fuse, Some(60));
+
+    // Vanilla emits only `while (fuse > 0)`: the tick that takes the fuse to
+    // zero is silent.
+    apply(&mut world, set_fuse(2));
+    assert_eq!(world.tick_entities().len(), 1, "fuse 2 -> 1 still smokes");
+    assert!(
+        world.tick_entities().is_empty(),
+        "fuse 1 -> 0 must not smoke"
+    );
+    assert_eq!(world.entity_visual_state(7).unwrap().tnt_fuse, Some(0));
+
+    // A TNT entity whose metadata has not arrived yet decrements from vanilla's
+    // `defineSynchedData` default of 80 rather than stalling at no fuse.
+    apply(
+        &mut world,
+        PlayEvent::AddEntity {
+            eid: 8,
+            uuid: [4u8; 16],
+            entity_type: 106,
+            x: 0.0,
+            y: 64.0,
+            z: 0.0,
+            pitch: 0.0,
+            yaw: 0.0,
+            head_yaw: 0.0,
+            data: 0,
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+        },
+    );
+    assert_eq!(world.tick_entities(), vec![[0.0, 64.5, 0.0]]);
+    assert_eq!(world.entity_visual_state(8).unwrap().tnt_fuse, Some(79));
+
+    // Every non-TNT entity stays out of the fuse tick entirely.
+    apply(
+        &mut world,
+        PlayEvent::AddEntity {
+            eid: 9,
+            uuid: [5u8; 16],
+            entity_type: 91,
+            x: 1.0,
+            y: 64.0,
+            z: 1.0,
+            pitch: 0.0,
+            yaw: 0.0,
+            head_yaw: 0.0,
+            data: 0,
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+        },
+    );
+    // Only the still-fused entity 8 contributes an anchor; the mob spawned next
+    // to it has no fuse tick at all.
+    assert_eq!(world.tick_entities(), vec![[0.0, 64.5, 0.0]]);
+    assert!(world.entity_visual_state(9).unwrap().tnt_fuse.is_none());
+    apply(&mut world, PlayEvent::RemoveEntities { eids: vec![7, 8] });
+    assert!(
+        world.tick_entities().is_empty(),
+        "no primed TNT left to smoke"
+    );
+}

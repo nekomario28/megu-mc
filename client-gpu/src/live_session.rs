@@ -5706,6 +5706,27 @@ impl LiveSession {
                 .wrapping_mul(0x9e37_79b9_7f4a_7c15)
     }
 
+    /// Tick the client-side entities and spawn what their own `tick()`
+    /// reaches the level for.
+    ///
+    /// Vanilla's `PrimedTnt.tick()` decrements its fuse (tracked data index
+    /// 8) and, while it stays positive, calls
+    /// `level.addParticle(ParticleTypes.SMOKE, x, y + 0.5, z, 0.0, 0.0, 0.0)`
+    /// on the client. The entity owns the tick, so the world hands back this
+    /// tick's anchors and the level — the particle store — owns the spawn.
+    fn emit_primed_tnt_fuse_smoke(&mut self) {
+        for pos in self.world.tick_entities() {
+            let seed = self.next_particle_seed(pos.map(f64::from));
+            self.vanilla_particles.spawn_protocol(
+                VanillaParticleKind::Smoke.protocol_id(),
+                pos,
+                [0.0; 3],
+                seed,
+                VanillaParticlePayload::None,
+            );
+        }
+    }
+
     /// Limit main-thread packet work per frame. No reads, writes or DNS on
     /// this thread. `frustum_planes` are the six view planes in
     /// `box_in_frustum` form (`dot(n, p) + d >= 0` inside); they order the
@@ -5888,7 +5909,10 @@ impl LiveSession {
                             .collect()
                     });
                 }
-                self.world.tick_entities();
+                // `PrimedTnt.tick()` runs on the client too and reaches the
+                // level through `level.addParticle(SMOKE, x, y + 0.5, z, 0, 0, 0)`
+                // while the fuse it just decremented stays positive.
+                self.emit_primed_tnt_fuse_smoke();
                 self.frame_timings.push_tick(tick_start.elapsed());
             }
             self.world
@@ -19672,6 +19696,91 @@ mod tests {
         let after_first = live.level_particle_sequence;
         blast(&mut live);
         assert_eq!(live.level_particle_sequence, after_first + 2);
+    }
+
+    /// `PrimedTnt.tick()` runs on the client and calls
+    /// `level.addParticle(ParticleTypes.SMOKE, x, y + 0.5, z, 0.0, 0.0, 0.0)`
+    /// once per tick while the fuse it just decremented stays positive. The
+    /// session's 20 Hz sim tick owns the spawn, so the smoke has to reach the
+    /// live particle store the renderer draws from — one `Smoke` per tick,
+    /// zero velocity, half a block above the entity origin.
+    #[test]
+    fn primed_tnt_client_tick_spawns_one_zero_velocity_smoke_per_tick() {
+        let (mut live, _tx) = session();
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::AddEntity {
+            eid: 7,
+            uuid: [3u8; 16],
+            entity_type: 106,
+            x: 4.0,
+            y: 70.0,
+            z: -2.0,
+            pitch: 0.0,
+            yaw: 0.0,
+            head_yaw: 0.0,
+            data: 0,
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+        }))
+        .unwrap();
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::SetEntityData {
+            eid: 7,
+            // index 8 / serializer 1 (`VarInt`) / fuse 80, index 9 /
+            // serializer 14 (`BlockState`) / 3853, then the 0xFF terminator.
+            raw_entries: vec![8, 1, 80, 9, 14, 0x8d, 0x1e, 0xff],
+        }))
+        .unwrap();
+        // The rig reads the fuse the tick decrements.
+        assert_eq!(
+            live.world
+                .entity_visual_state(7)
+                .and_then(|visual| visual.tnt_fuse),
+            Some(80)
+        );
+
+        for _ in 0..20 {
+            live.emit_primed_tnt_fuse_smoke();
+        }
+        assert_eq!(live.vanilla_particles.len(), 20);
+        for particle in live.vanilla_particles.particles() {
+            assert_eq!(particle.kind, VanillaParticleKind::Smoke);
+            assert_eq!(
+                particle.pos,
+                [4.0, 70.5, -2.0],
+                "vanilla spawns the fuse smoke at y + 0.5"
+            );
+            assert_eq!(
+                particle.vel, [0.0; 3],
+                "the fuse smoke carries exactly zero velocity"
+            );
+        }
+        assert_eq!(
+            live.world
+                .entity_visual_state(7)
+                .and_then(|visual| visual.tnt_fuse),
+            Some(60),
+            "twenty client ticks burn twenty fuse ticks"
+        );
+
+        // The fuse burns down through 59 more smoking ticks (60 -> 1); the tick
+        // that lands on zero is silent, and nothing smokes afterwards.
+        for _ in 0..60 {
+            live.emit_primed_tnt_fuse_smoke();
+        }
+        assert_eq!(
+            live.world
+                .entity_visual_state(7)
+                .and_then(|visual| visual.tnt_fuse),
+            Some(0)
+        );
+        let spent = live.vanilla_particles.len();
+        assert_eq!(spent, 20 + 59);
+        live.emit_primed_tnt_fuse_smoke();
+        assert_eq!(
+            live.vanilla_particles.len(),
+            spent,
+            "a spent fuse never smokes again"
+        );
     }
 
     /// `level_event`/`block_event`/`level_particles`/`take_item_entity`

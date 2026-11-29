@@ -14706,6 +14706,7 @@ fn entity_rig_pose(live: &LiveSession, eid: i32, tracked: Option<&TrackedEntity>
     pose.swell_amount = visual
         .creeper_state
         .map_or(0.0, |state| (state.max(0) as f32 / 2.0).clamp(0.0, 1.0));
+    pose.primed_fuse = visual.tnt_fuse;
     pose.main_hand_item = tracked.is_some_and(|entity| entity.equipment_slots & 1 != 0);
     pose.offhand_item = tracked.is_some_and(|entity| entity.equipment_slots & 2 != 0);
     pose.using_item = tracked.is_some_and(|entity| entity.last_animation == Some(0));
@@ -15131,6 +15132,12 @@ fn extended_entity_pose_key(mut key: u64, pose: &EntityRigPose) -> u64 {
         key ^= (f64::from(value) * 64.0).round() as i64 as u64;
         key = key.wrapping_mul(FNV1A64_PRIME);
     }
+    // `TntRenderer`'s swell and white pulse are both functions of the fuse, so
+    // a fuse change must rebuild the rig even when nothing else moved.
+    key ^= pose
+        .primed_fuse
+        .map_or(0, |fuse| i64::from(fuse) as u64 + 1);
+    key = key.wrapping_mul(FNV1A64_PRIME);
     let flags = u64::from(pose.sitting)
         | u64::from(pose.sleeping) << 1
         | u64::from(pose.spellcasting) << 2

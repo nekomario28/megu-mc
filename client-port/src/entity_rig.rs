@@ -587,6 +587,10 @@ pub struct EntityRigPose {
     /// Normalized swelling/inflation amount for creepers and pufferfish
     /// (`0..=1`).
     pub swell_amount: f32,
+    /// `PrimedTnt`'s tracked-data fuse in ticks (`DATA_FUSE`, index 8), or
+    /// `None` for every other entity. `TntRenderer` reads it for the
+    /// last-ten-tick swell and the five-tick white-pulse overlay.
+    pub primed_fuse: Option<i32>,
     /// Local translation applied to the generated main-hand item prism.
     pub main_hand_offset: [f32; 3],
     /// Local XYZ rotation in degrees applied to the main-hand item prism.
@@ -620,6 +624,7 @@ impl From<EntityPose> for EntityRigPose {
             screaming: false,
             open_amount: 0.0,
             swell_amount: 0.0,
+            primed_fuse: None,
             main_hand_offset: [0.0; 3],
             main_hand_rotation_deg: [0.0; 3],
             offhand_offset: [0.0; 3],
@@ -733,6 +738,15 @@ impl CemBox {
 /// item, projectile accents) carry a distinct palette slot.
 const RIG_TINT_DEFAULT: i32 = i32::MIN;
 
+/// `PrimedTnt.defineSynchedData`'s default fuse: `80` ticks, i.e. four
+/// seconds at 20 Hz. Read by the rig when tracked data has not arrived yet
+/// and by the client tick as its decrement origin.
+pub const PRIMED_TNT_DEFAULT_FUSE: i32 = 80;
+
+/// Vanilla entity-type id of `minecraft:tnt` in the 1.21.1 registry order
+/// the rig table is keyed by.
+const PRIMED_TNT_ENTITY_TYPE_ID: u16 = 106;
+
 /// Packed mouth-item tint: bit 30 marks the slot, the low 24 bits carry
 /// the held item's RGB color. Positive and far above the small palette
 /// indices used by rails (`0`/`1`) and hurt flash (`1`).
@@ -741,6 +755,16 @@ const MOUTH_ITEM_TINT_FLAG: i32 = 1 << 30;
 fn mouth_item_tint(rgb: [u8; 3]) -> i32 {
     MOUTH_ITEM_TINT_FLAG | (i32::from(rgb[0]) << 16) | (i32::from(rgb[1]) << 8) | i32::from(rgb[2])
 }
+
+/// Flat-white quad colour for `TntRenderer`'s pulse pass.
+///
+/// `TntRenderer` draws the block model once through
+/// `renderWhiteSolid(..., fuse / 5 % 2 == 0)`, which swaps the overlay
+/// coordinate for `OverlayTexture.pack(OverlayTexture.u(1.0F), 10)` — the
+/// full-strength white damage overlay. The entity rig has no per-entity
+/// overlay coordinate, so the pulse rides the packed-RGB `tint_index` lane
+/// ([`entity_quad_tint`] in the renderer) as an opaque white.
+pub const PRIMED_TNT_FLASH_TINT: i32 = MOUTH_ITEM_TINT_FLAG | 0x00ff_ffff;
 
 /// Semantic cube slots used to resolve Vanilla entity UVs. Procedural detail
 /// boxes which have no direct Vanilla counterpart intentionally resolve to the
@@ -3844,24 +3868,93 @@ fn add_vanilla_trident(mesh: &mut ExtrudedMesh, spec: EntityRigSpec, pose: Entit
     }
 }
 
-/// Falling block / primed TNT full cube. TNT receives the white center band
-/// and black cap strips that make it distinct from a generic block drop.
+/// `TntRenderer`'s swell: the block model grows over the last ten ticks.
+///
+/// Bytecode (`gmz.a(cji,FFLfbi;Lgez;I)V`): when
+/// `(fuse - partial + 1) < 10`, `f = clamp(1 - (fuse - partial + 1) / 10, 0, 1)`,
+/// `f *= f` twice (so `f^4`), then `scale = 1 + f * 0.3`. Outside that window
+/// the scale is exactly `1.0`, so a fresh fuse-80 TNT is never enlarged.
+pub fn vanilla_tnt_swell_scale(fuse: i32, partial_ticks: f32) -> f32 {
+    let remaining = fuse as f32 - partial_ticks + 1.0;
+    if remaining >= 10.0 {
+        return 1.0;
+    }
+    let swell = (1.0 - remaining / 10.0).clamp(0.0, 1.0);
+    let swell = swell * swell;
+    let swell = swell * swell;
+    1.0 + swell * 0.3
+}
+
+/// `TntRenderer`'s white pulse: `TntRenderer` draws the block model through
+/// `renderWhiteSolid` with `fuse / 5 % 2 == 0`, i.e. five ticks lit then five
+/// ticks plain, starting lit at the default fuse of 80 (`80 / 5 = 16`, even).
+///
+/// Both operands are the integer fuse, so this is exact integer arithmetic —
+/// `gmy.a(gft,dtc,fbi,gez,int,boolean)` only swaps the overlay coordinate.
+pub fn vanilla_tnt_flash_overlay(fuse: i32) -> bool {
+    (fuse / 5).rem_euclid(2) == 0
+}
+
+/// Falling block / primed TNT full cube.
+///
+/// `FallingBlockRenderer` and `TntRenderer` both draw one block model, so the
+/// cube keeps serving both. TNT adds `TntRenderer`'s two beats from its
+/// tracked fuse (`DATA_FUSE`): the quartic swell of
+/// [`vanilla_tnt_swell_scale`] and the five-tick white pulse of
+/// [`vanilla_tnt_flash_overlay`]. Neither vanilla renderer spins the cube —
+/// `TntRenderer` only rotates by a fixed `-90`/`90` pair to line the block
+/// model up with the entity axes — so no age-driven yaw is applied.
 fn add_vanilla_block_entity(mesh: &mut ExtrudedMesh, spec: EntityRigSpec, pose: EntityRigPose) {
     use EntityRigPart::*;
     let w = spec.width;
     let h = spec.height;
-    let spin = if spec.entity_type_id == 106 {
-        pose.base.age_ticks * 0.25
+    let primed = spec.entity_type_id == PRIMED_TNT_ENTITY_TYPE_ID;
+    let fuse = pose.primed_fuse.unwrap_or(PRIMED_TNT_DEFAULT_FUSE);
+    // The rig rebuilds on a 20 Hz pose clock, so the swell is evaluated at the
+    // tick boundary (`partialTicks = 0`) — the same quantisation every other
+    // tick-driven rig animation uses.
+    let swell = if primed {
+        vanilla_tnt_swell_scale(fuse, 0.0)
     } else {
-        0.0
+        1.0
     };
-    add(mesh, spec, pose, Core, [0.0, h * 0.50, 0.0], [w * 0.92, h * 0.92, w * 0.92],
-        [0.0, h * 0.5, 0.0], [0.0, spin, 0.0], 0.0);
-    if spec.entity_type_id == 106 {
-        add_tinted(mesh, spec, pose, Shell, [0.0, h * 0.50, 0.0], [w * 0.94, h * 0.18, w * 0.94],
-            [0.0, h * 0.5, 0.0], [0.0, spin, 0.0], 0.0, 64);
-        add_tinted(mesh, spec, pose, Shell, [0.0, h * 0.90, 0.0], [w * 0.94, h * 0.08, w * 0.94],
-            [0.0, h * 0.5, 0.0], [0.0, spin, 0.0], 0.0, 63);
+    let pivot = [0.0, h * 0.5, 0.0];
+    let size = [w * 0.92 * swell, h * 0.92 * swell, w * 0.92 * swell];
+    // `renderWhiteSolid(..., fuse / 5 % 2 == 0)` draws the one block model
+    // through the full-strength white overlay instead of the textured pass.
+    if primed && vanilla_tnt_flash_overlay(fuse) {
+        add_tinted(
+            mesh,
+            spec,
+            pose,
+            Core,
+            [0.0, h * 0.50, 0.0],
+            size,
+            pivot,
+            [0.0; 3],
+            0.0,
+            PRIMED_TNT_FLASH_TINT,
+        );
+        return;
+    }
+    add(
+        mesh,
+        spec,
+        pose,
+        Core,
+        [0.0, h * 0.50, 0.0],
+        size,
+        pivot,
+        [0.0; 3],
+        0.0,
+    );
+    if primed {
+        add_tinted(mesh, spec, pose, Shell, [0.0, h * 0.50, 0.0],
+            [w * 0.94 * swell, h * 0.18 * swell, w * 0.94 * swell],
+            pivot, [0.0; 3], 0.0, 64);
+        add_tinted(mesh, spec, pose, Shell, [0.0, h * 0.90, 0.0],
+            [w * 0.94 * swell, h * 0.08 * swell, w * 0.94 * swell],
+            pivot, [0.0; 3], 0.0, 63);
     }
 }
 

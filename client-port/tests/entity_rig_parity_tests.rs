@@ -5,7 +5,8 @@ use std::f32::consts::FRAC_PI_2;
 
 use megu_client_mesh::entity_rig::{
     build_entity_rig_mesh, build_entity_rig_mesh_with_pose, classify_entity_rig,
-    entity_mesh_fingerprint, EntityPose, EntityRigPose,
+    entity_mesh_fingerprint, vanilla_tnt_flash_overlay, vanilla_tnt_swell_scale, EntityPose,
+    EntityRigPose, PRIMED_TNT_FLASH_TINT,
 };
 use megu_client_mesh::vanilla_plus_3d::{ExtrudedMesh, MAX_UPGRADE_QUADS};
 
@@ -436,4 +437,156 @@ fn non_finite_extended_pose_values_are_sanitized() {
     let mesh = build_entity_rig_mesh_with_pose(spec, pose);
     verify_mesh(&mesh);
     assert_eq!(mesh, build_entity_rig_mesh_with_pose(spec, pose));
+}
+
+/// `TntRenderer`'s swell (`gmz.a(cji,FFLfbi;Lgez;I)V`): inside the last ten
+/// ticks `f = clamp(1 - (fuse - partial + 1) / 10, 0, 1)` is squared twice and
+/// the model scales by `1 + f * 0.3`; outside that window the scale is `1.0`.
+#[test]
+fn primed_tnt_swell_is_quartic_and_only_inside_the_last_ten_ticks() {
+    // A fresh fuse-80 TNT and everything at or above the ten-tick window keeps
+    // the model at its authored size.
+    for fuse in [80, 20, 11, 10] {
+        assert_eq!(
+            vanilla_tnt_swell_scale(fuse, 0.0),
+            1.0,
+            "fuse {fuse} is outside TntRenderer's last-ten-tick window"
+        );
+    }
+    // The gate is `fuse - partial + 1 < 10`, so with partial 0 the first
+    // swollen tick is fuse 8; fuse 9 is exactly on the boundary.
+    assert_eq!(vanilla_tnt_swell_scale(9, 0.0), 1.0);
+    assert!(vanilla_tnt_swell_scale(8, 0.0) > 1.0);
+    // Quartic, not linear: fuse 1 gives f = 0.8, f^4 = 0.4096, and
+    // 1 + 0.4096 * 0.3 = 1.12288.
+    let near = vanilla_tnt_swell_scale(1, 0.0);
+    assert!(
+        (near - 1.122_88).abs() < 1e-5,
+        "fuse 1 must swell to 1.12288, got {near}"
+    );
+    // Monotonic over the window and capped at 1.3.
+    let mut last = 0.0;
+    for fuse in (0..=8).rev() {
+        let scale = vanilla_tnt_swell_scale(fuse, 0.0);
+        assert!(
+            scale >= last,
+            "swell must not shrink as the fuse burns down"
+        );
+        assert!(scale <= 1.3 + 1e-6);
+        last = scale;
+    }
+    // The partial tick advances the same curve between ticks.
+    let mid = vanilla_tnt_swell_scale(5, 0.5);
+    assert!(mid > vanilla_tnt_swell_scale(5, 0.0) && mid < vanilla_tnt_swell_scale(4, 0.0));
+
+    // Production path: the rig's cube actually grows with the fuse.
+    let spec = classify_entity_rig(106).expect("tnt must classify");
+    let cube_y = |fuse: i32| {
+        let pose = EntityRigPose {
+            primed_fuse: Some(fuse),
+            ..EntityRigPose::default()
+        };
+        let (lo, hi) = bounds(&build_entity_rig_mesh_with_pose(spec, pose));
+        hi[1] - lo[1]
+    };
+    let fresh = cube_y(80);
+    let armed = cube_y(1);
+    assert!(
+        (armed / fresh - 1.122_88).abs() < 1e-3,
+        "fuse 1 cube {armed} must be 1.12288x the fuse 80 cube {fresh}"
+    );
+    // A falling block (id 40) shares the cube arm but has no fuse, so it never
+    // swells even when a pose arrives carrying one.
+    let falling = classify_entity_rig(40).expect("falling block must classify");
+    let towards = EntityRigPose {
+        primed_fuse: Some(1),
+        ..EntityRigPose::default()
+    };
+    assert_eq!(
+        bounds(&build_entity_rig_mesh_with_pose(falling, towards)),
+        bounds(&build_entity_rig_mesh_with_pose(
+            falling,
+            EntityRigPose::default()
+        ))
+    );
+}
+
+/// `TntRenderer` draws the block model through `gmy.a(..., fuse / 5 % 2 == 0)`,
+/// which swaps in the overlay coordinate `pack(u(1.0), 10)` — the full-strength
+/// white damage overlay — for five ticks at a time, starting lit at fuse 80.
+#[test]
+fn primed_tnt_white_pulse_parity_is_fuse_over_five_mod_two() {
+    // 80 / 5 = 16 (even, lit); 79 / 5 = 15 (odd, plain); 75 / 5 = 15 (odd).
+    assert!(vanilla_tnt_flash_overlay(80));
+    assert!(!vanilla_tnt_flash_overlay(79));
+    assert!(!vanilla_tnt_flash_overlay(75));
+    // 74 / 5 = 14 (even), 70 / 5 = 14 (even), 69 / 5 = 13 (odd).
+    assert!(vanilla_tnt_flash_overlay(74));
+    assert!(vanilla_tnt_flash_overlay(70));
+    assert!(!vanilla_tnt_flash_overlay(69));
+    // 10 / 5 = 2 (even, lit); 9 / 5 = 1 (odd, plain).
+    assert!(vanilla_tnt_flash_overlay(10));
+    assert!(!vanilla_tnt_flash_overlay(9));
+    // Every five-tick block flips and the whole pattern has period ten.
+    for fuse in 0..80 {
+        assert_eq!(
+            vanilla_tnt_flash_overlay(fuse),
+            vanilla_tnt_flash_overlay(fuse + 10)
+        );
+        assert_eq!(vanilla_tnt_flash_overlay(fuse), (fuse / 5) % 2 == 0);
+    }
+
+    // Production path: a lit fuse draws the cube through the packed-RGB white
+    // lane and nothing else, matching `renderWhiteSolid`'s single draw; a plain
+    // fuse keeps the textured cube plus its two trim bands.
+    let spec = classify_entity_rig(106).expect("tnt must classify");
+    let with_fuse = |fuse: i32| {
+        let pose = EntityRigPose {
+            primed_fuse: Some(fuse),
+            ..EntityRigPose::default()
+        };
+        build_entity_rig_mesh_with_pose(spec, pose)
+    };
+    let lit = with_fuse(80);
+    assert_eq!(lit.quads.len(), 6, "the pulse is one white cube, one draw");
+    assert!(lit
+        .quads
+        .iter()
+        .all(|quad| quad.tint_index == PRIMED_TNT_FLASH_TINT));
+    let plain = with_fuse(79);
+    assert_eq!(plain.quads.len(), 18, "cube plus the two trim bands");
+    assert!(
+        plain
+            .quads
+            .iter()
+            .all(|quad| quad.tint_index != PRIMED_TNT_FLASH_TINT),
+        "a plain fuse never emits the white pass"
+    );
+}
+
+/// Vanilla never rotates a primed TNT with age: `TntRenderer` applies only the
+/// fixed `-90` / `+90` pair that lines the block model up with the entity axes.
+/// The rig used to spin the cube by `age_ticks * 0.25`.
+#[test]
+fn primed_tnt_cube_does_not_spin_with_age() {
+    let spec = classify_entity_rig(106).expect("tnt must classify");
+    let mesh_at = |age: f32| {
+        let mut pose = EntityRigPose::default();
+        pose.base.age_ticks = age;
+        pose.primed_fuse = Some(79);
+        build_entity_rig_mesh_with_pose(spec, pose)
+    };
+    assert_eq!(
+        mesh_at(0.0),
+        mesh_at(37.0),
+        "no vanilla TNT renderer rotates the cube with age"
+    );
+    // A spin would tilt the normals off the axes.
+    for quad in &mesh_at(37.0).quads {
+        let axis_aligned = quad
+            .normal
+            .iter()
+            .all(|component| component.abs() < 1e-6 || (component.abs() - 1.0).abs() < 1e-6);
+        assert!(axis_aligned, "spinning TNT normal {:?}", quad.normal);
+    }
 }
