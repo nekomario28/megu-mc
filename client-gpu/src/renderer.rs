@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use crate::atmosphere::PrecipitationSheet;
@@ -5030,46 +5030,10 @@ fn blend_map_pixel(dst: &mut [u8; 4], src: [u8; 4]) {
 }
 
 fn paint_map_icon(rgba: &mut [[u8; 4]], icon: &HudMapIcon, assets: Option<&VanillaAtlasExtras>) {
-    // Protocol 767's map_decoration_type registry order (not texture-atlas order).
-    const NAMES: [&str; 35] = [
-        "player",
-        "frame",
-        "red_marker",
-        "blue_marker",
-        "target_x",
-        "target_point",
-        "player_off_map",
-        "player_off_limits",
-        "woodland_mansion",
-        "ocean_monument",
-        "white_banner",
-        "orange_banner",
-        "magenta_banner",
-        "light_blue_banner",
-        "yellow_banner",
-        "lime_banner",
-        "pink_banner",
-        "gray_banner",
-        "light_gray_banner",
-        "cyan_banner",
-        "purple_banner",
-        "blue_banner",
-        "brown_banner",
-        "green_banner",
-        "red_banner",
-        "black_banner",
-        "red_x",
-        "desert_village",
-        "plains_village",
-        "savanna_village",
-        "snowy_village",
-        "taiga_village",
-        "jungle_temple",
-        "swamp_hut",
-        "trial_chambers",
-    ];
-    let sprite = NAMES
-        .get(icon.kind as usize)
+    // `HudMapIcon.kind` is the `map_decorations` registry ordinal from the
+    // pinned world-facts artifact — the sprite name is data, not a literal.
+    let sprite = map_decoration_facts()
+        .and_then(|facts| facts.sprite(icon.kind))
         .and_then(|name| assets?.map_decoration(name));
     let cx = f32::from(icon.x) / 2.0 + 64.0;
     let cy = f32::from(icon.z) / 2.0 + 64.0;
@@ -5116,6 +5080,565 @@ fn fallback_map_icon(kind: i32, x: i32, y: i32) -> [u8; 4] {
         3 | 9 => [22, 72, 159, 255],
         _ => [47, 75, 40, 255],
     }
+}
+
+// ---------------------------------------------------------------------------
+// Vanilla 1.21.1 map decoration facts + quad geometry
+//
+// Bytecode owners (pinned 1.21.1 client jar, official mappings):
+// - `MapRenderer.MapInstance.render` (`fic$a.a(fbi,gez,ZI)`): the 128×128
+//   map surface at `z = -0.01` and per-decoration quads at
+//   `z = rendered_index * -0.001`; the `show_on_frame` flag gates each
+//   decoration on `MapDecoration.renderOnFrame()` (`eqn.b` → `eqo.c`,
+//   `MapDecorationType.showOnItemFrame`).
+// - `ItemInHandRenderer.renderMap` (`gev.a(fbi,gez,int,cuq)`): the held-map
+//   parchment quad on `[-7, 135]` and the `map_background*` texture pick.
+// - `ItemInHandRenderer.renderOneHandedMap`/`renderTwoHandedMap`
+//   (`gev.a(fbi,gez,int,float,btg,float,cuq)` /
+//   `a(fbi,gez,int,float,float,float)`): first-person held-map poses.
+// - `ItemFrameRenderer.render` map branch (`glg.a(cja,...)`): the
+//   item-frame map canvas and glow-frame light.
+// ---------------------------------------------------------------------------
+
+/// One `map_decorations` row of `assets/vanilla_world_facts_1211.json`
+/// (`tools/vanilla_world_facts.py` disassembles `MapDecorationTypes.<clinit>`
+/// of the pinned client jar). Registry order is the `kind` ordinal that
+/// `HudMapIcon.kind` carries.
+#[derive(Clone, Debug)]
+pub struct MapDecorationFact {
+    /// Registry id, e.g. `minecraft:player`.
+    pub id: String,
+    /// `map/decorations/<sprite>.png` member name, e.g. `player`.
+    pub sprite: String,
+    /// `MapDecorationType.showOnItemFrame` — the only per-type gate
+    /// `MapInstance.render` applies when the caller passes `frame_only`.
+    pub show_on_item_frame: bool,
+    /// `MapDecorationType.mapColor` packed id (`-1` = none).
+    pub map_color: i64,
+    /// `MapDecorationType.explorationMapElement`.
+    pub exploration_map_element: bool,
+    /// `MapDecorationType.trackCount` (the artifact stores it as a bool:
+    /// whether the type tracks banner counts at all).
+    pub track_count: bool,
+}
+
+/// The validated `map_decorations` table, in registry order.
+#[derive(Debug)]
+pub struct MapDecorationFacts {
+    rows: Vec<MapDecorationFact>,
+}
+
+impl MapDecorationFacts {
+    /// Number of registry entries (35 for the 1.21.1 artifact).
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// Registry entry at `kind` (`HudMapIcon.kind`), or `None` when the
+    /// ordinal is outside the table.
+    pub fn get(&self, kind: i32) -> Option<&MapDecorationFact> {
+        usize::try_from(kind).ok().and_then(|i| self.rows.get(i))
+    }
+
+    /// `map/decorations` sprite name for `kind`, consumed by
+    /// [`VanillaAtlasExtras::map_decoration`].
+    pub fn sprite(&self, kind: i32) -> Option<&str> {
+        self.get(kind).map(|row| row.sprite.as_str())
+    }
+
+    /// `MapDecorationType.showOnItemFrame` for `kind`.
+    pub fn show_on_item_frame(&self, kind: i32) -> bool {
+        self.get(kind).is_some_and(|row| row.show_on_item_frame)
+    }
+
+    /// Decoration ordinals `MapInstance.render` emits when the caller's
+    /// `frame_only` flag is set (`glg` item frames, `fpc` cartography
+    /// preview): every kind whose type has `show_on_item_frame`, in
+    /// registry order. Held maps pass `frame_only = false` and draw all.
+    pub fn frame_visible_kinds(&self) -> Vec<i32> {
+        self.rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.show_on_item_frame)
+            .map(|(i, _)| i as i32)
+            .collect()
+    }
+}
+
+const WORLD_FACTS_ARTIFACT: &str = "vanilla_world_facts_1211.json";
+const WORLD_FACTS_GENERATOR: &str = "tools/vanilla_world_facts.py";
+const WORLD_FACTS_FORMAT: u64 = 1;
+const WORLD_FACTS_EXTRACTOR_VERSION: u64 = 1;
+const WORLD_FACTS_JAR_SHA1: &str = "30c73b1c5da787909b2f73340419fdf13b9def88";
+const WORLD_FACTS_MINECRAFT: &str = "1.21.1";
+const WORLD_FACTS_DECORATIONS: usize = 35;
+
+const WORLD_FACTS_JSON_LIMITS: megu_core::json::JsonLimits = megu_core::json::JsonLimits {
+    max_depth: 8,
+    max_nodes: 100_000,
+    max_bytes: 1024 * 1024,
+};
+
+enum WorldFactsSlot {
+    Loaded(&'static MapDecorationFacts),
+    Missing(String),
+}
+
+static WORLD_FACTS_ACTIVE: OnceLock<WorldFactsSlot> = OnceLock::new();
+
+/// Candidate locations for the pinned artifact, mirroring the
+/// `kernel_asset_dirs`/`map_color_candidates` search order: the
+/// `MEGU_VERSION_DIR` override first, then `assets/` beside the working
+/// directory, `../assets`, and the executable's ancestors.
+fn world_facts_candidates() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(dir) = std::env::var_os(megu_client::cli::VERSION_DIR_ENV) {
+        if !dir.is_empty() {
+            paths.push(PathBuf::from(dir).join(WORLD_FACTS_ARTIFACT));
+        }
+    }
+    let mut dirs = vec![PathBuf::from("assets"), PathBuf::from("../assets")];
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(6) {
+            dirs.push(ancestor.join("assets"));
+        }
+    }
+    for dir in dirs {
+        paths.push(dir.join(WORLD_FACTS_ARTIFACT));
+    }
+    paths
+}
+
+fn install_world_facts() -> &'static WorldFactsSlot {
+    WORLD_FACTS_ACTIVE.get_or_init(|| {
+        let mut searched = Vec::new();
+        for candidate in world_facts_candidates() {
+            searched.push(candidate.display().to_string());
+            if !candidate.is_file() {
+                continue;
+            }
+            return match MapDecorationFacts::load(&candidate) {
+                Ok(facts) => WorldFactsSlot::Loaded(Box::leak(Box::new(facts))),
+                Err(error) => {
+                    let reason = format!("{}: {error}", candidate.display());
+                    eprintln!("megu-client-gpu: map decorations: {reason}");
+                    WorldFactsSlot::Missing(reason)
+                }
+            };
+        }
+        let reason = format!(
+            "{WORLD_FACTS_ARTIFACT} not found (searched {}); map decorations fall \
+             back to procedural markers",
+            searched.join(", ")
+        );
+        eprintln!("megu-client-gpu: map decorations: {reason}");
+        WorldFactsSlot::Missing(reason)
+    })
+}
+
+/// Process-wide `map_decorations` facts, or `None` (already logged) when the
+/// artifact is absent or fails provenance — callers degrade to
+/// [`fallback_map_icon`], never to a silent different table.
+pub fn map_decoration_facts() -> Option<&'static MapDecorationFacts> {
+    match install_world_facts() {
+        WorldFactsSlot::Loaded(facts) => Some(facts),
+        WorldFactsSlot::Missing(_) => None,
+    }
+}
+
+/// Test hook: parse facts from in-memory JSON without touching the
+/// process-wide slot.
+#[cfg(test)]
+fn map_decoration_facts_from_json(text: &str) -> Result<MapDecorationFacts, String> {
+    MapDecorationFacts::parse(text)
+}
+
+impl MapDecorationFacts {
+    fn load(path: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        Self::parse(&text)
+    }
+
+    fn parse(text: &str) -> Result<Self, String> {
+        use megu_core::json::JsonValue;
+        let root = megu_core::json::parse_json_with_limits(text, WORLD_FACTS_JSON_LIMITS, true)
+            .map_err(|error| format!("not valid JSON: {error}"))?;
+        let number = |key: &str| -> Result<u64, String> {
+            root.get(key)
+                .and_then(JsonValue::as_u64)
+                .ok_or_else(|| format!("{key} is missing or not an integer"))
+        };
+        if number("format")? != WORLD_FACTS_FORMAT {
+            return Err("format is not supported".into());
+        }
+        if number("extractor_version")? != WORLD_FACTS_EXTRACTOR_VERSION {
+            return Err("extractor_version is not supported".into());
+        }
+        let generated_by = root
+            .get("generated_by")
+            .and_then(JsonValue::as_str)
+            .ok_or("generated_by is missing")?;
+        if generated_by != WORLD_FACTS_GENERATOR {
+            return Err(format!(
+                "artifact was generated by {generated_by:?}, expected {WORLD_FACTS_GENERATOR:?}"
+            ));
+        }
+        let jar_sha1 = root
+            .get("jar_sha1")
+            .and_then(JsonValue::as_str)
+            .ok_or("jar_sha1 is missing")?;
+        if jar_sha1 != WORLD_FACTS_JAR_SHA1 {
+            return Err(format!(
+                "artifact was derived from jar {jar_sha1}, this renderer reads \
+                 {WORLD_FACTS_JAR_SHA1}"
+            ));
+        }
+        let minecraft = root
+            .get("minecraft")
+            .and_then(JsonValue::as_str)
+            .ok_or("minecraft is missing")?;
+        if minecraft != WORLD_FACTS_MINECRAFT {
+            return Err(format!("artifact is for {minecraft:?}, expected 1.21.1"));
+        }
+        let decorations = root
+            .get("map_decorations")
+            .and_then(JsonValue::as_array)
+            .ok_or("map_decorations is not an array")?;
+        if decorations.len() != WORLD_FACTS_DECORATIONS {
+            return Err(format!(
+                "map_decorations has {} entries, expected {WORLD_FACTS_DECORATIONS}",
+                decorations.len()
+            ));
+        }
+        let mut rows = Vec::with_capacity(decorations.len());
+        let mut sprites = std::collections::HashSet::new();
+        for (index, entry) in decorations.iter().enumerate() {
+            let text = |key: &str| -> Result<String, String> {
+                entry
+                    .get(key)
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("map_decorations[{index}].{key} is missing"))
+            };
+            let id = text("id")?;
+            let sprite = text("sprite")?;
+            if !sprites.insert(sprite.clone()) {
+                return Err(format!(
+                    "map_decorations[{index}] duplicates sprite {sprite:?}"
+                ));
+            }
+            rows.push(MapDecorationFact {
+                id,
+                sprite,
+                show_on_item_frame: entry
+                    .get("show_on_item_frame")
+                    .and_then(JsonValue::as_bool)
+                    .ok_or_else(|| {
+                        format!("map_decorations[{index}].show_on_item_frame is missing")
+                    })?,
+                map_color: entry
+                    .get("map_color")
+                    .and_then(JsonValue::as_i64)
+                    .ok_or_else(|| format!("map_decorations[{index}].map_color is missing"))?,
+                exploration_map_element: entry
+                    .get("exploration_map_element")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false),
+                track_count: entry
+                    .get("track_count")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false),
+            });
+        }
+        Ok(Self { rows })
+    }
+}
+
+/// Map pixel grid edge shared by `MapItemSavedData` and the map texture.
+pub const MAP_SURFACE_EDGE: f32 = 128.0;
+/// `MapInstance.render` emits the map surface at `z = -0.01`.
+pub const MAP_SURFACE_Z: f32 = -0.01;
+/// `MapInstance.render` decoration quad depth step:
+/// `rendered_index as f32 * -0.001`.
+pub const MAP_DECORATION_Z_STEP: f32 = -0.001;
+/// `ItemInHandRenderer.renderMap` scales the map item model by `0.38`,
+/// recentres by `(-0.5, -0.5, 0)`, then maps one map pixel to
+/// `1/128 = 0.0078125` world units.
+pub const HELD_MAP_ITEM_SCALE: f32 = 0.38;
+pub const HELD_MAP_PIXEL_SCALE: f32 = 0.0078125;
+/// Parchment quad bounds in map-pixel units: vanilla draws the quad on the
+/// inclusive `[-7, 135]` square so the 128×128 canvas sits inset inside it.
+pub const HELD_MAP_PARCHMENT_MIN: f32 = -7.0;
+pub const HELD_MAP_PARCHMENT_MAX: f32 = 135.0;
+/// Parchment quad `(x, y, z, u, v)` emission order from
+/// `ItemInHandRenderer.renderMap` (`gev` offsets 117–260).
+pub const HELD_MAP_PARCHMENT_VERTS: [(f32, f32, f32, f32, f32); 4] = [
+    (-7.0, 135.0, 0.0, 0.0, 1.0),
+    (135.0, 135.0, 0.0, 1.0, 1.0),
+    (135.0, -7.0, 0.0, 1.0, 0.0),
+    (-7.0, -7.0, 0.0, 0.0, 0.0),
+];
+/// `MapInstance.render` map-surface quad `(x, y, u, v)` emission order at
+/// `z = MAP_SURFACE_Z` (`fic$a` offsets 46–185).
+pub const MAP_SURFACE_VERTS: [(f32, f32, f32, f32); 4] = [
+    (0.0, 128.0, 0.0, 1.0),
+    (128.0, 128.0, 1.0, 1.0),
+    (128.0, 0.0, 1.0, 0.0),
+    (0.0, 0.0, 0.0, 0.0),
+];
+/// `MapInstance.render` decoration sprite-quad template `(x, y)`:
+/// `(-1,1)`, `(1,1)`, `(1,-1)`, `(-1,-1)` with the decoration texture's UV
+/// rect, every vertex at [`map_decoration_depth`].
+pub const MAP_DECORATION_QUAD_XY: [(f32, f32); 4] =
+    [(-1.0, 1.0), (1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)];
+/// Glow item frames force `LightTexture.FULL_BRIGHT`-class map light
+/// (`glg` offset 388: `15728850`); every other frame passes packed light.
+pub const ITEM_FRAME_GLOW_MAP_LIGHT: i32 = 15_728_850;
+/// Cartography previews and GUI map blits use fullbright `15728880`
+/// (`fpc` offset 371, `fic.a` call sites).
+pub const MAP_GUI_FULLBRIGHT_LIGHT: i32 = 15_728_880;
+
+/// One `PoseStack` operation in vanilla call order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MapPoseOp {
+    /// `mulPose(Axis.XP.rotationDegrees(degrees))`.
+    RotateX(f32),
+    /// `mulPose(Axis.YP.rotationDegrees(degrees))`.
+    RotateY(f32),
+    /// `mulPose(Axis.ZP.rotationDegrees(degrees))`.
+    RotateZ(f32),
+    Translate(f32, f32, f32),
+    Scale(f32, f32, f32),
+    PushPose,
+    PopPose,
+}
+
+/// Depth of decoration quad `rendered_index` below the decoration plane:
+/// `rendered_index as f32 * MAP_DECORATION_Z_STEP`. Only decorations that
+/// pass the `frame_only`/`renderOnFrame` gate consume an index — filtered
+/// decorations do not advance the layering counter (`fic$a` offset 237
+/// skips the `iinc`).
+pub fn map_decoration_depth(rendered_index: u32) -> f32 {
+    rendered_index as f32 * MAP_DECORATION_Z_STEP
+}
+
+/// `MapInstance.render` per-decoration pose (`fic$a.a` offsets 240–317):
+/// push → translate `(x/2+64, y/2+64, -0.02)` → ZP `rot * 360 / 16`
+/// (= `rot * 22.5°`; the `& 15` mirrors the `MapDecoration` record's
+/// 4-bit rotation invariant) → scale `(4,4,3)` → translate
+/// `(-0.125, 0.125, 0)` → emit the sprite quad (`MAP_DECORATION_QUAD_XY` +
+/// sprite UVs) at [`map_decoration_depth`] → pop. `x`/`y` are the
+/// `MapDecoration` bytes (`HudMapIcon.x`/`z`); `rot` is
+/// `HudMapIcon.direction`. The depth is a vertex attribute, not a pose
+/// op, so it is queried separately.
+pub fn map_decoration_pose(x: i8, y: i8, rot: u8) -> [MapPoseOp; 6] {
+    [
+        MapPoseOp::PushPose,
+        MapPoseOp::Translate(f32::from(x) / 2.0 + 64.0, f32::from(y) / 2.0 + 64.0, -0.02),
+        MapPoseOp::RotateZ(f32::from(rot & 15) * 22.5),
+        MapPoseOp::Scale(4.0, 4.0, 3.0),
+        MapPoseOp::Translate(-0.125, 0.125, 0.0),
+        MapPoseOp::PopPose,
+    ]
+}
+
+/// `ItemInHandRenderer.renderMap` fixed pose (`gev.a(fbi,gez,int,cuq)`
+/// offsets 0–56): YP 180°, ZP 180°, item scale `0.38`, centre
+/// `(-0.5,-0.5,0)`, then map-pixel scale `1/128`.
+pub fn held_map_item_pose() -> [MapPoseOp; 5] {
+    [
+        MapPoseOp::RotateY(180.0),
+        MapPoseOp::RotateZ(180.0),
+        MapPoseOp::Scale(
+            HELD_MAP_ITEM_SCALE,
+            HELD_MAP_ITEM_SCALE,
+            HELD_MAP_ITEM_SCALE,
+        ),
+        MapPoseOp::Translate(-0.5, -0.5, 0.0),
+        MapPoseOp::Scale(
+            HELD_MAP_PIXEL_SCALE,
+            HELD_MAP_PIXEL_SCALE,
+            HELD_MAP_PIXEL_SCALE,
+        ),
+    ]
+}
+
+/// `ItemInHandRenderer.calculateMapTilt` (`gev.a(F)F` offsets 0–38):
+/// `clamp(1.1 - progress / 45, 0, 1)` fed through `-cos(f * π) / 2 + 0.5`.
+pub fn held_map_tilt(progress: f32) -> f32 {
+    let f = (1.0 - progress / 45.0 + 0.1).clamp(0.0, 1.0);
+    0.5 - 0.5 * (f * std::f32::consts::PI).cos()
+}
+
+/// `ItemInHandRenderer.renderOneHandedMap`
+/// (`gev.a(fbi,gez,int,float,btg,float,cuq)` offsets 0–228): the
+/// map-pose half of the sequence — `translate(sign*0.125, -0.125, 0)`, an
+/// optional `renderPlayerArm` sub-draw (push → ZP `sign*10°` → arm model →
+/// pop, omitted here because arm geometry belongs to the viewmodel pass and
+/// never touches the map pose), then the map quad transform ending in
+/// [`held_map_item_pose`]. `sign` is `+1` for the right hand, `-1` for the
+/// left.
+pub fn one_handed_map_pose(
+    arm_right: bool,
+    equipped_progress: f32,
+    swing_progress: f32,
+) -> Vec<MapPoseOp> {
+    let sign = if arm_right { 1.0 } else { -1.0 };
+    let mut ops = Vec::with_capacity(16);
+    ops.push(MapPoseOp::Translate(sign * 0.125, -0.125, 0.0));
+    ops.push(MapPoseOp::PushPose);
+    ops.push(MapPoseOp::Translate(
+        sign * 0.51,
+        -0.08 + equipped_progress * -1.2,
+        -0.75,
+    ));
+    let g = swing_progress.sqrt();
+    let h = (g * std::f32::consts::PI).sin();
+    let i = -0.5 * h;
+    let j = 0.4 * (g * std::f32::consts::TAU).sin();
+    let k = -0.3 * (swing_progress * std::f32::consts::PI).sin();
+    ops.push(MapPoseOp::Translate(sign * i, j - 0.3 * h, k));
+    ops.push(MapPoseOp::RotateX(h * -45.0));
+    ops.push(MapPoseOp::RotateY(sign * h * -30.0));
+    ops.extend(held_map_item_pose());
+    ops.push(MapPoseOp::PopPose);
+    ops
+}
+
+/// `ItemInHandRenderer.renderTwoHandedMap`
+/// (`gev.a(fbi,gez,int,float,float,float)` offsets 0–191): both
+/// `renderMapHand` arm sub-renders inside one push/pop + YP 90° (omitted —
+/// arm geometry belongs to the viewmodel pass and never touches the map
+/// pose) sit between the tilt rotation and the final `scale(2,2,2)` +
+/// [`held_map_item_pose`].
+///
+/// Argument roles follow the bytecode locals: `tilt_progress` feeds
+/// [`held_map_tilt`], `bob_progress` scales the `-1.2` dip term, and
+/// `swing_progress` feeds the `sqrt`/`sin` envelope (`fload 4/5/6`).
+pub fn two_handed_map_pose(
+    tilt_progress: f32,
+    bob_progress: f32,
+    swing_progress: f32,
+) -> Vec<MapPoseOp> {
+    let g = swing_progress.sqrt();
+    let f8 = -0.2 * (swing_progress * std::f32::consts::PI).sin();
+    let f9 = -0.4 * (g * std::f32::consts::PI).sin();
+    let tilt = held_map_tilt(tilt_progress);
+    let mut ops = vec![
+        MapPoseOp::Translate(0.0, -f8 / 2.0, f9),
+        MapPoseOp::Translate(0.0, 0.04 + bob_progress * -1.2 + tilt * -0.5, -0.72),
+        MapPoseOp::RotateX(tilt * -85.0),
+    ];
+    let f11 = (g * std::f32::consts::PI).sin();
+    ops.push(MapPoseOp::RotateX(f11 * 20.0));
+    ops.push(MapPoseOp::Scale(2.0, 2.0, 2.0));
+    ops.extend(held_map_item_pose());
+    ops
+}
+
+/// `ItemFrameRenderer.render` map-branch pose ops (`glg.a` offsets
+/// 248–419), starting after the entity-level orientation (negated render
+/// offset + XP `xRot` + YP `180 - yRot`, owned by the entity renderer):
+/// `translate(0, 0, if entity_invisible {0.5} else {0.4375})`, then ZP
+/// `yaw * 360 / 8` (= `yaw * 45°`) where `yaw = holds_map ?
+/// (rotation % 4) * 2 : rotation` snaps map frames to the four
+/// map-legal facings. When the frame holds a map (`holds_map`, the
+/// `eqr` map-item check at offset 274), the map canvas continues with ZP
+/// 180°, scale `1/128`, `translate(-64,-64,0)`, `translate(0,0,-1)` — the
+/// map render itself is emitted by the caller with
+/// [`ITEM_FRAME_GLOW_MAP_LIGHT`] or packed light.
+pub fn item_frame_map_pose(
+    entity_invisible: bool,
+    rotation: i32,
+    holds_map: bool,
+) -> Vec<MapPoseOp> {
+    let yaw = if holds_map {
+        (rotation % 4) * 2
+    } else {
+        rotation
+    };
+    let mut ops = vec![
+        MapPoseOp::Translate(0.0, 0.0, if entity_invisible { 0.5 } else { 0.4375 }),
+        MapPoseOp::RotateZ(yaw as f32 * 45.0),
+    ];
+    if holds_map {
+        ops.push(MapPoseOp::RotateZ(180.0));
+        ops.push(MapPoseOp::Scale(
+            HELD_MAP_PIXEL_SCALE,
+            HELD_MAP_PIXEL_SCALE,
+            HELD_MAP_PIXEL_SCALE,
+        ));
+        ops.push(MapPoseOp::Translate(-64.0, -64.0, 0.0));
+        ops.push(MapPoseOp::Translate(0.0, 0.0, -1.0));
+    }
+    ops
+}
+
+/// `ItemFrameRenderer` map light (`glg.a` offsets 388–397 + helper at
+/// 280–289): glow item frames force `15728850`, everything else keeps the
+/// packed entity light.
+pub fn item_frame_map_light(glow_item_frame: bool, packed_light: i32) -> i32 {
+    if glow_item_frame {
+        ITEM_FRAME_GLOW_MAP_LIGHT
+    } else {
+        packed_light
+    }
+}
+
+/// Label-caption z offset under the decoration plane (`fic$a.a` offset
+/// 665: `-0.025`).
+pub const MAP_DECORATION_LABEL_Z: f32 = -0.025;
+/// Extra lift applied to the caption text itself (`fic$a.a` offset 683:
+/// `translate(0,0,-0.1)` after the uniform scale).
+pub const MAP_DECORATION_LABEL_TEXT_LIFT: f32 = -0.1;
+/// Caption scale ceiling: `ayo.a(FFF)` is `Mth.clamp`, so
+/// `scale = clamp(25 / text_width, 0, 6/9)` (`fic$a.a` offsets 597–618).
+pub const MAP_DECORATION_LABEL_SCALE_MAX: f32 = 6.0 / 9.0;
+
+/// `MapInstance.render` caption scale (`fic$a.a` offsets 597–618):
+/// `Mth.clamp(25.0 / text_width, 0.0, 6.0/9.0)` where `text_width` is
+/// `Font.width(label)` (`fhx.a(Lxe;)I` at offset 593).
+pub fn map_decoration_label_scale(text_width: f32) -> f32 {
+    (25.0 / text_width).clamp(0.0, MAP_DECORATION_LABEL_SCALE_MAX)
+}
+
+/// `MapInstance.render` label-caption pose ops (`fic$a.a` offsets
+/// 623–717), emitted only when `MapDecoration.label` (`eqn.g()`) is
+/// present — after the sprite quad's pop, before the loop's `iinc`:
+/// push → translate `(x/2+64 - text_width*scale/2, y/2+64 + 4,
+/// -0.025)` → scale `(scale, scale, 1)` → translate `(0,0,-0.1)` → the
+/// `Font.drawInBatch` call itself (component at `(0,0)`, color `-1`,
+/// `DisplayMode.NORMAL`, packed light, background `0x80000000`) → pop.
+/// The draw is not a pose op; apply [`map_decoration_label_scale`] for
+/// `scale` and emit text between the last translate and the pop.
+pub fn map_decoration_label_pose(x: i8, y: i8, text_width: f32) -> Vec<MapPoseOp> {
+    let scale = map_decoration_label_scale(text_width);
+    vec![
+        MapPoseOp::PushPose,
+        MapPoseOp::Translate(
+            f32::from(x) / 2.0 + 64.0 - text_width * scale / 2.0,
+            f32::from(y) / 2.0 + 64.0 + 4.0,
+            MAP_DECORATION_LABEL_Z,
+        ),
+        MapPoseOp::Scale(scale, scale, 1.0),
+        MapPoseOp::Translate(0.0, 0.0, MAP_DECORATION_LABEL_TEXT_LIFT),
+        MapPoseOp::PopPose,
+    ]
+}
+
+/// `MapInstance.render`'s decoration gate (`fic$a.a` offset 225): a
+/// decoration emits when `!frame_only || decoration.renderOnFrame()`.
+/// `frame_only` is the caller's boolean — `false` for held maps (`gev`
+/// offset 642), `true` for item frames (`glg` offset 416) and the
+/// cartography preview (`fpc` offset 62). `render_on_frame` is
+/// `MapDecorationType.showOnItemFrame` from the world-facts artifact.
+pub fn map_decoration_renders(frame_only: bool, render_on_frame: bool) -> bool {
+    !frame_only || render_on_frame
 }
 
 fn decoded_texture_is_valid(ctx: &GpuDevice, width: u32, height: u32, rgba: &[u8]) -> bool {
@@ -19019,6 +19542,207 @@ mod tests {
         assert_eq!(east[at(63, 60)], [37, 111, 173, 255]);
         assert_eq!(east[at(0, 0)], [171, 33, 24, 255]);
         assert_eq!(east[at(127, 0)], [37, 111, 173, 255]);
+    }
+
+    /// Minimal provenance-valid `vanilla_world_facts_1211.json` with 35
+    /// synthetic rows — proves the table is index-driven data, not a
+    /// hand-typed literal.
+    fn world_facts_fixture() -> String {
+        let rows: Vec<String> = (0..35)
+            .map(|i| {
+                format!(
+                    "{{\"constant\":\"C{i}\",\"id\":\"minecraft:d{i}\",\"sprite\":\"spr{i}\",\
+                     \"exploration_map_element\":false,\"map_color\":-1,\
+                     \"show_on_item_frame\":{},\"track_count\":true}}",
+                    i % 3 == 0
+                )
+            })
+            .collect();
+        format!(
+            "{{\"format\":1,\"minecraft\":\"1.21.1\",\
+             \"generated_by\":\"tools/vanilla_world_facts.py\",\"extractor_version\":1,\
+             \"jar_sha1\":\"30c73b1c5da787909b2f73340419fdf13b9def88\",\
+             \"map_decorations\":[{}]}}",
+            rows.join(",")
+        )
+    }
+
+    #[test]
+    fn map_decoration_facts_parse_registry_order_and_flags() {
+        let facts = map_decoration_facts_from_json(&world_facts_fixture()).unwrap();
+        assert_eq!(facts.len(), 35);
+        // Index-driven lookup: kind N resolves to the Nth row's sprite,
+        // whatever the names are — no literal table can produce this.
+        assert_eq!(facts.sprite(0), Some("spr0"));
+        assert_eq!(facts.sprite(17), Some("spr17"));
+        assert_eq!(facts.sprite(34), Some("spr34"));
+        assert_eq!(facts.sprite(35), None);
+        assert_eq!(facts.sprite(-1), None);
+        assert_eq!(facts.get(3).unwrap().id, "minecraft:d3");
+        // Fixture marks every third kind as frame-visible.
+        assert!(facts.show_on_item_frame(0));
+        assert!(!facts.show_on_item_frame(1));
+        assert_eq!(facts.frame_visible_kinds().len(), 12);
+        assert!(facts.frame_visible_kinds().contains(&33));
+    }
+
+    /// The production table must come from the generated artifact, not a
+    /// hardcoded list: sprite ids and `show_on_item_frame` flags are pinned
+    /// against `assets/vanilla_world_facts_1211.json` (a local generator
+    /// output — absent checkouts skip, like the graphics-facts test).
+    #[test]
+    fn map_decoration_facts_come_from_world_facts_artifact() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../assets/vanilla_world_facts_1211.json");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            eprintln!(
+                "skipped: {} is a local generator output (run \
+                 tools/vanilla_world_facts.py --write)",
+                path.display()
+            );
+            return;
+        };
+        let facts = map_decoration_facts_from_json(&text).unwrap();
+        assert_eq!(facts.len(), 35);
+        // Registry order pins the wire `kind` ordinal.
+        assert_eq!(facts.sprite(0), Some("player"));
+        assert_eq!(facts.sprite(1), Some("frame"));
+        assert_eq!(facts.sprite(6), Some("player_off_map"));
+        assert_eq!(facts.sprite(34), Some("trial_chambers"));
+        assert_eq!(facts.get(6).unwrap().id, "minecraft:player_off_map");
+        // `MapDecorationTypes` flags: markers/players stay off frames,
+        // `frame` and the structure/banner markers render on them.
+        assert!(!facts.show_on_item_frame(6));
+        assert!(facts.show_on_item_frame(1));
+        assert!(facts.show_on_item_frame(8));
+    }
+
+    #[test]
+    fn item_frame_map_filters_show_on_item_frame_false_markers() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../assets/vanilla_world_facts_1211.json");
+        let facts = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| map_decoration_facts_from_json(&text).ok())
+            .unwrap_or_else(|| {
+                map_decoration_facts_from_json(&world_facts_fixture()).expect("fixture parses")
+            });
+        // `fic$a.a` offset 225: `!frame_only || renderOnFrame()`.
+        assert!(!map_decoration_renders(true, false));
+        assert!(map_decoration_renders(true, true));
+        assert!(map_decoration_renders(false, false));
+        // With the real artifact `player_off_map` (kind 6) is filtered out
+        // of the item-frame/cartography set while `frame` (kind 1) stays.
+        if facts.sprite(6) == Some("player_off_map") {
+            let visible = facts.frame_visible_kinds();
+            assert!(!visible.contains(&6));
+            assert!(visible.contains(&1));
+            assert!(visible.contains(&8));
+        }
+    }
+
+    #[test]
+    fn held_map_parchment_bounds_and_decoration_depth_match_bytecode() {
+        // `gev.a(fbi,gez,int,cuq)` parchment quad: [-7, 135] on both axes.
+        assert_eq!(HELD_MAP_PARCHMENT_MIN, -7.0);
+        assert_eq!(HELD_MAP_PARCHMENT_MAX, 135.0);
+        let xs: Vec<f32> = HELD_MAP_PARCHMENT_VERTS.iter().map(|v| v.0).collect();
+        let ys: Vec<f32> = HELD_MAP_PARCHMENT_VERTS.iter().map(|v| v.1).collect();
+        assert_eq!(xs.iter().fold(f32::INFINITY, |a, &b| a.min(b)), -7.0);
+        assert_eq!(xs.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b)), 135.0);
+        assert_eq!(ys.iter().fold(f32::INFINITY, |a, &b| a.min(b)), -7.0);
+        assert_eq!(ys.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b)), 135.0);
+        // UVs cover the full texture exactly once, in emission order.
+        let uvs: Vec<(f32, f32)> = HELD_MAP_PARCHMENT_VERTS
+            .iter()
+            .map(|v| (v.3, v.4))
+            .collect();
+        assert_eq!(uvs, vec![(0.0, 1.0), (1.0, 1.0), (1.0, 0.0), (0.0, 0.0)]);
+        // `fic$a.a`: map surface at z=-0.01; decorations step -0.001 per
+        // *rendered* index starting at 0.
+        assert_eq!(MAP_SURFACE_Z, -0.01);
+        assert_eq!(MAP_DECORATION_Z_STEP, -0.001);
+        assert_eq!(map_decoration_depth(0), 0.0);
+        assert_eq!(map_decoration_depth(1), -0.001);
+        assert_eq!(map_decoration_depth(7), -0.007);
+        // Decoration pose: rot * 22.5° about Z, translate to map-pixel
+        // centre, scale (4,4,3), nudge (-0.125, 0.125, 0).
+        let pose = map_decoration_pose(-128, 0, 4);
+        assert_eq!(pose[0], MapPoseOp::PushPose);
+        assert_eq!(
+            pose[1],
+            MapPoseOp::Translate(0.0, 64.0, -0.02),
+            "x=-128 -> -128/2+64 = 0"
+        );
+        assert_eq!(pose[2], MapPoseOp::RotateZ(90.0));
+        assert_eq!(pose[3], MapPoseOp::Scale(4.0, 4.0, 3.0));
+        assert_eq!(pose[4], MapPoseOp::Translate(-0.125, 0.125, 0.0));
+        assert_eq!(pose[5], MapPoseOp::PopPose);
+    }
+
+    #[test]
+    fn held_map_and_item_frame_pose_ports_match_bytecode() {
+        // `gev.a(fbi,gez,int,cuq)` fixed tail: YP180 → ZP180 → 0.38³ →
+        // (-0.5,-0.5,0) → (1/128)³.
+        assert_eq!(
+            held_map_item_pose(),
+            [
+                MapPoseOp::RotateY(180.0),
+                MapPoseOp::RotateZ(180.0),
+                MapPoseOp::Scale(0.38, 0.38, 0.38),
+                MapPoseOp::Translate(-0.5, -0.5, 0.0),
+                MapPoseOp::Scale(0.0078125, 0.0078125, 0.0078125),
+            ]
+        );
+        // `calculateMapTilt`: clamp(1.1 - p/45) → -cos(f·π)/2 + 0.5.
+        assert!((held_map_tilt(0.0) - 1.0).abs() < 1e-6);
+        assert!((held_map_tilt(27.0) - 0.5).abs() < 1e-6);
+        assert!((held_map_tilt(90.0)).abs() < 1e-6);
+        // One-handed: sign flips with the arm; map tail ends with the
+        // shared item pose inside one push/pop pair.
+        let right = one_handed_map_pose(true, 0.0, 0.0);
+        let left = one_handed_map_pose(false, 0.0, 0.0);
+        assert_eq!(right[0], MapPoseOp::Translate(0.125, -0.125, 0.0));
+        assert_eq!(left[0], MapPoseOp::Translate(-0.125, -0.125, 0.0));
+        assert_eq!(*right.last().unwrap(), MapPoseOp::PopPose);
+        assert!(right
+            .windows(5)
+            .any(|w| w == held_map_item_pose().as_slice()));
+        // Two-handed: ends scale(2,2,2) → item pose.
+        let two = two_handed_map_pose(0.0, 0.0, 0.0);
+        assert!(two.windows(5).any(|w| w == held_map_item_pose().as_slice()));
+        // Item frame: invisible lifts the canvas to z=0.5, map-carrying
+        // frames quantize yaw to (rot % 4) * 2 then add the canvas chain.
+        let frame = item_frame_map_pose(false, 0, true);
+        assert_eq!(frame[0], MapPoseOp::Translate(0.0, 0.0, 0.4375));
+        assert_eq!(frame[1], MapPoseOp::RotateZ(0.0));
+        assert!(frame.contains(&MapPoseOp::RotateZ(180.0)));
+        assert!(frame.contains(&MapPoseOp::Translate(-64.0, -64.0, 0.0)));
+        assert!(frame.contains(&MapPoseOp::Translate(0.0, 0.0, -1.0)));
+        let odd = item_frame_map_pose(true, 5, true);
+        assert_eq!(odd[0], MapPoseOp::Translate(0.0, 0.0, 0.5));
+        assert_eq!(odd[1], MapPoseOp::RotateZ(90.0), "(5 % 4) * 2 * 45");
+        let plain = item_frame_map_pose(false, 5, false);
+        assert_eq!(plain[1], MapPoseOp::RotateZ(225.0));
+        assert!(!plain.contains(&MapPoseOp::RotateZ(180.0)));
+        // Glow frames force 15728850; normal frames keep packed light.
+        assert_eq!(item_frame_map_light(true, 0x123456), 15_728_850);
+        assert_eq!(item_frame_map_light(false, 0x123456), 0x123456);
+        // Label caption (`fic$a.a` offsets 597–717):
+        // scale = clamp(25 / width, 0, 6/9); translate centres the text
+        // under the decoration at z=-0.025, then lifts it -0.1.
+        assert_eq!(
+            map_decoration_label_scale(25.0),
+            MAP_DECORATION_LABEL_SCALE_MAX
+        );
+        assert_eq!(map_decoration_label_scale(50.0), 0.5);
+        assert_eq!(map_decoration_label_scale(1000.0), 0.025);
+        let label = map_decoration_label_pose(0, 0, 50.0);
+        assert_eq!(label[0], MapPoseOp::PushPose);
+        assert_eq!(label[1], MapPoseOp::Translate(51.5, 68.0, -0.025));
+        assert_eq!(label[2], MapPoseOp::Scale(0.5, 0.5, 1.0));
+        assert_eq!(label[3], MapPoseOp::Translate(0.0, 0.0, -0.1));
+        assert_eq!(label[4], MapPoseOp::PopPose);
     }
 
     #[test]

@@ -33,8 +33,8 @@ use crate::mod_sync_ui::ModSyncDiffKind;
 use crate::sign_and_chat::SIGN_LINE_COUNT;
 use crate::state::{
     CompactDebugHudPreset, FPS_CAP_STEPS, HeartStyle, HitRegion, HudState, HudSubtitle,
-    LiveStatusEffect, ModSyncChange, Screen, SettingKey, SettingsTab, SubtitleDirection, UiLang,
-    UiModal, UiState, WidgetId, tr,
+    LiveStatusEffect, MinimapMode, ModSyncChange, Screen, SettingKey, SettingsTab,
+    SubtitleDirection, UiLang, UiModal, UiState, VisualStylePreset, WidgetId, tr,
 };
 use crate::subtitle_hud::SubtitleHudState;
 use crate::vanilla_metrics as vm;
@@ -5092,6 +5092,16 @@ fn hud_entity_nametags(ctx: &mut Ctx, hud: &HudState) {
     }
 }
 
+/// The 2D corner held-map is a non-vanilla QoL surface: vanilla renders a
+/// held map only through the 3D first-person viewmodel, never as a HUD
+/// corner widget. It draws here only behind the explicit opt-in — a
+/// non-`Vanilla` visual preset — while the fair-play `minimap_mode` still
+/// permits map features at all.
+fn held_map_minimap_opted_in(state: &UiState) -> bool {
+    state.settings.visual.preset != VisualStylePreset::Vanilla
+        && state.settings.fair_play.minimap_mode != MinimapMode::Disabled
+}
+
 fn held_map_rect(state: &UiState, w: i32, h: i32) -> Option<UiRect> {
     let hud = &state.hud;
     let side = 128.min(w / 2 - 8).min(h - 116);
@@ -5101,6 +5111,7 @@ fn held_map_rect(state: &UiState, w: i32, h: i32) -> Option<UiRect> {
         && !hud.debug_overlay.enabled
         && hud.game_mode != 3
         && hud.held_map.is_some()
+        && held_map_minimap_opted_in(state)
         && side >= 32)
         .then(|| lr(w - side - 8, h - side - 76, side, side))
 }
@@ -5153,6 +5164,207 @@ fn hud_held_map(ctx: &mut Ctx) {
             ctx.ctext(lx, ly, 1, pal::TEXT, text);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Vanilla `CartographyTableScreen` (`fpc`) map-preview geometry
+// ---------------------------------------------------------------------------
+
+/// `container/cartography_table/*` sprite ids `fpc` blits (`akr.b` names).
+pub const CARTOGRAPHY_SPRITE_ERROR: &str = "container/cartography_table/error";
+pub const CARTOGRAPHY_SPRITE_SCALED_MAP: &str = "container/cartography_table/scaled_map";
+pub const CARTOGRAPHY_SPRITE_DUPLICATED_MAP: &str = "container/cartography_table/duplicated_map";
+pub const CARTOGRAPHY_SPRITE_MAP: &str = "container/cartography_table/map";
+pub const CARTOGRAPHY_SPRITE_LOCKED: &str = "container/cartography_table/locked";
+
+/// Slot-1 (`menu.b(1)`) item classes `fpc.a(fhz,II)` probes with
+/// `Items.is(...)`: `cut.qO` paper, `cut.uj` filled map, `cut.fT` glass
+/// pane. An item can only be one class, so classification order is moot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CartographySlot1 {
+    Empty,
+    Paper,
+    FilledMap,
+    GlassPane,
+    Other,
+}
+
+/// `MapItemSavedData` preview inputs (`eqt.h` locked, `eqt.f` scale byte).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CartographyMapData {
+    pub locked: bool,
+    /// `eqt.f` scale (`0..=4`); the zoom-out error trips at `>= 4`.
+    pub scale: i32,
+}
+
+/// One draw op `fpc` emits for the resulting-map preview, in vanilla
+/// order — the error badge is *not* part of this list (it is drawn by
+/// `fpc.a(fhz,II)` before `renderResultingMap` runs).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CartographyDraw {
+    /// `GuiGraphics.blit` of a `container/cartography_table/*` sprite at
+    /// `(x, y, w, h)`; `z_bias = 1.0` marks passes drawn under an extra
+    /// `translate(0,0,1)`.
+    Sprite {
+        sprite: &'static str,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        z_bias: f32,
+    },
+    /// `MapRenderer.render` (`fic.a`) blit inside vanilla's
+    /// `translate(x, y, 1)` + `scale(s, s, 1)` wrapper — `show_label =
+    /// true`, fullbright `15728880`; `z_bias` marks passes under an
+    /// extra `translate(0,0,1)`.
+    Map {
+        x: i32,
+        y: i32,
+        scale: f32,
+        z_bias: f32,
+    },
+}
+
+/// Everything `fpc` draws for the resulting-map preview: the error badge
+/// (drawn first, when present) followed by the ordered
+/// [`CartographyDraw`] list.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CartographyPreview {
+    /// `container/cartography_table/error` at `(left+35, top+31, 28, 21)`.
+    pub error_badge: Option<UiRect>,
+    /// Preview draw ops in vanilla emission order.
+    pub draws: Vec<CartographyDraw>,
+}
+
+/// `fpc.a(fhz, eqr, eqt, is_map, is_paper, is_glass, error)` + the badge
+/// logic in `fpc.a(fhz,II)`, resolved to absolute GUI coordinates.
+///
+/// Branch priority is vanilla's: paper (only while not erroring) →
+/// filled map (clone) → glass pane → default. The error flag
+/// (`locked || (paper && scale >= 4)`) only *suppresses* the paper branch —
+/// the clone, glass, and default branches ignore it, matching the bytecode.
+/// Frame sprites draw unconditionally once slot 1 is classified; the map
+/// blits only appear when `map` is `Some` — i.e. the map id and its saved
+/// data both resolve (`renderMapAt` no-ops otherwise).
+pub fn cartography_table_preview(
+    left: i32,
+    top: i32,
+    slot1: CartographySlot1,
+    map: Option<CartographyMapData>,
+) -> CartographyPreview {
+    let is_paper = slot1 == CartographySlot1::Paper;
+    let is_map = slot1 == CartographySlot1::FilledMap;
+    let is_glass = slot1 == CartographySlot1::GlassPane;
+    let mut preview = CartographyPreview::default();
+    // `fpc.a(fhz,II)` offsets 111–215: with saved data present, a locked
+    // map raises the error flag and badges whenever paper or glass pane
+    // sits in slot 1; paper at scale >= 4 badges regardless of lock.
+    let mut error = false;
+    if let Some(data) = map {
+        if data.locked {
+            error = true;
+            if is_paper || is_glass {
+                preview.error_badge = Some(lr(left + 35, top + 31, 28, 21));
+            }
+        }
+        if is_paper && data.scale >= 4 {
+            error = true;
+            preview.error_badge = Some(lr(left + 35, top + 31, 28, 21));
+        }
+    }
+    let sprite = |sprite: &'static str, x: i32, y: i32, w: i32, h: i32, z_bias: f32| {
+        CartographyDraw::Sprite {
+            sprite,
+            x,
+            y,
+            w,
+            h,
+            z_bias,
+        }
+    };
+    let map_blit = |x: i32, y: i32, scale: f32, z_bias: f32| CartographyDraw::Map {
+        x,
+        y,
+        scale,
+        z_bias,
+    };
+    if is_paper && !error {
+        // Zoom out: `scaled_map` frame, map at 0.226.
+        preview.draws.push(sprite(
+            CARTOGRAPHY_SPRITE_SCALED_MAP,
+            left + 67,
+            top + 13,
+            66,
+            66,
+            0.0,
+        ));
+        if map.is_some() {
+            preview
+                .draws
+                .push(map_blit(left + 85, top + 31, 0.226, 0.0));
+        }
+    } else if is_map {
+        // Clone: `duplicated_map` frame + map at 0.34, then the second
+        // frame + map pair under `translate(0,0,1)`.
+        preview.draws.push(sprite(
+            CARTOGRAPHY_SPRITE_DUPLICATED_MAP,
+            left + 83,
+            top + 13,
+            50,
+            66,
+            0.0,
+        ));
+        if map.is_some() {
+            preview.draws.push(map_blit(left + 86, top + 16, 0.34, 0.0));
+        }
+        preview.draws.push(sprite(
+            CARTOGRAPHY_SPRITE_DUPLICATED_MAP,
+            left + 67,
+            top + 29,
+            50,
+            66,
+            1.0,
+        ));
+        if map.is_some() {
+            preview.draws.push(map_blit(left + 70, top + 32, 0.34, 1.0));
+        }
+    } else if is_glass {
+        // Zoom in / lock: `map` frame, map at 0.45, `locked` badge lifted
+        // by `translate(0,0,1)`.
+        preview.draws.push(sprite(
+            CARTOGRAPHY_SPRITE_MAP,
+            left + 67,
+            top + 13,
+            66,
+            66,
+            0.0,
+        ));
+        if map.is_some() {
+            preview.draws.push(map_blit(left + 71, top + 17, 0.45, 0.0));
+        }
+        preview.draws.push(sprite(
+            CARTOGRAPHY_SPRITE_LOCKED,
+            left + 118,
+            top + 60,
+            10,
+            14,
+            1.0,
+        ));
+    } else {
+        // Default: `map` frame, map at 0.45.
+        preview.draws.push(sprite(
+            CARTOGRAPHY_SPRITE_MAP,
+            left + 67,
+            top + 13,
+            66,
+            66,
+            0.0,
+        ));
+        if map.is_some() {
+            preview.draws.push(map_blit(left + 71, top + 17, 0.45, 0.0));
+        }
+    }
+    preview
 }
 
 /// Full-viewport screen tints (damage, fire, water, portal, freezing,
@@ -7548,6 +7760,158 @@ mod tests {
         ui.hud.show_player_list = false;
         ui.hud.hud_hidden = true;
         assert!(held_map_viewport(&ui, 800, 480).is_none());
+    }
+
+
+    #[test]
+    fn held_map_minimap_is_gated_behind_visual_opt_in() {
+        let mut ui = hotbar_geometry_state(1);
+        ui.hud.held_map = Some(std::sync::Arc::new(crate::state::HudMap {
+            id: 3,
+            scale: 2,
+            locked: false,
+            pixels: vec![[0; 4]; 128 * 128].into(),
+            icons: Vec::new(),
+        }));
+        // Vanilla preset: the non-vanilla corner minimap never draws,
+        // even with a held map and unrestricted fair-play maps.
+        assert_eq!(ui.settings.visual.preset, VisualStylePreset::Vanilla);
+        assert!(held_map_viewport(&ui, 800, 480).is_none());
+        // Opting into the non-vanilla visual style enables the QoL map.
+        ui.settings.visual.preset = VisualStylePreset::MeguNatural;
+        assert!(held_map_viewport(&ui, 800, 480).is_some());
+        // The fair-play minimap switch can still disable it entirely.
+        ui.settings.fair_play.minimap_mode = MinimapMode::Disabled;
+        assert!(held_map_viewport(&ui, 800, 480).is_none());
+        ui.settings.fair_play.minimap_mode = MinimapMode::Unrestricted;
+        assert!(held_map_viewport(&ui, 800, 480).is_some());
+    }
+
+    #[test]
+    fn cartography_preview_matches_vanilla_branch_geometry() {
+        use CartographyDraw as D;
+        let data = |locked: bool, scale: i32| Some(CartographyMapData { locked, scale });
+        // Empty slot, no map data: the default `map` frame draws but
+        // `renderMapAt` no-ops, so no map blit is emitted.
+        let p = cartography_table_preview(0, 0, CartographySlot1::Empty, None);
+        assert_eq!(
+            p.draws,
+            vec![D::Sprite {
+                sprite: CARTOGRAPHY_SPRITE_MAP,
+                x: 67,
+                y: 13,
+                w: 66,
+                h: 66,
+                z_bias: 0.0
+            }]
+        );
+        assert!(p.error_badge.is_none());
+        // Paper zoom-out (`scaled_map`), absolute coords honour left/top.
+        let p = cartography_table_preview(10, 20, CartographySlot1::Paper, data(false, 1));
+        assert_eq!(
+            p.draws,
+            vec![
+                D::Sprite {
+                    sprite: CARTOGRAPHY_SPRITE_SCALED_MAP,
+                    x: 77,
+                    y: 33,
+                    w: 66,
+                    h: 66,
+                    z_bias: 0.0
+                },
+                D::Map {
+                    x: 95,
+                    y: 51,
+                    scale: 0.226,
+                    z_bias: 0.0
+                }
+            ]
+        );
+        // Clone: `duplicated_map` frame + map at 0.34, then the second
+        // frame at (67,29) + map under `translate(0,0,1)`.
+        let p = cartography_table_preview(0, 0, CartographySlot1::FilledMap, data(false, 0));
+        assert_eq!(
+            p.draws,
+            vec![
+                D::Sprite {
+                    sprite: CARTOGRAPHY_SPRITE_DUPLICATED_MAP,
+                    x: 83,
+                    y: 13,
+                    w: 50,
+                    h: 66,
+                    z_bias: 0.0
+                },
+                D::Map {
+                    x: 86,
+                    y: 16,
+                    scale: 0.34,
+                    z_bias: 0.0
+                },
+                D::Sprite {
+                    sprite: CARTOGRAPHY_SPRITE_DUPLICATED_MAP,
+                    x: 67,
+                    y: 29,
+                    w: 50,
+                    h: 66,
+                    z_bias: 1.0
+                },
+                D::Map {
+                    x: 70,
+                    y: 32,
+                    scale: 0.34,
+                    z_bias: 1.0
+                }
+            ]
+        );
+        // Glass pane: `map` frame + `locked` overlay; the error flag does
+        // not suppress this branch.
+        let p = cartography_table_preview(0, 0, CartographySlot1::GlassPane, data(true, 0));
+        assert_eq!(p.draws.len(), 3);
+        assert_eq!(p.error_badge, Some(lr(35, 31, 28, 21)));
+        match p.draws[1] {
+            D::Map { scale, z_bias, .. } => {
+                assert_eq!(scale, 0.45);
+                assert_eq!(z_bias, 0.0);
+            }
+            other => panic!("expected map blit, got {other:?}"),
+        }
+        assert_eq!(
+            p.draws[2],
+            D::Sprite {
+                sprite: CARTOGRAPHY_SPRITE_LOCKED,
+                x: 118,
+                y: 60,
+                w: 10,
+                h: 14,
+                z_bias: 1.0
+            }
+        );
+        // Locked map + paper: error badge and the paper branch is
+        // suppressed, so the default `map` frame shows instead.
+        let p = cartography_table_preview(0, 0, CartographySlot1::Paper, data(true, 1));
+        assert_eq!(p.error_badge, Some(lr(35, 31, 28, 21)));
+        assert_eq!(p.draws.len(), 2);
+        assert!(matches!(
+            p.draws[0],
+            D::Sprite {
+                sprite: CARTOGRAPHY_SPRITE_MAP,
+                ..
+            }
+        ));
+        match p.draws[1] {
+            D::Map { scale, .. } => assert_eq!(scale, 0.45),
+            other => panic!("expected map blit, got {other:?}"),
+        }
+        // Paper at scale >= 4 errors even unlocked.
+        let p = cartography_table_preview(0, 0, CartographySlot1::Paper, data(false, 4));
+        assert_eq!(p.error_badge, Some(lr(35, 31, 28, 21)));
+        assert!(matches!(
+            p.draws[0],
+            D::Sprite {
+                sprite: CARTOGRAPHY_SPRITE_MAP,
+                ..
+            }
+        ));
     }
 
     #[test]
