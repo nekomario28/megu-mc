@@ -79,7 +79,10 @@ pub use compact_vertex::{
     COMPACT_VERTEX_MAX_EDGE, COMPACT_VERTEX_MAX_STATE_ID, COMPACT_VERTEX_MAX_TINT,
     COMPACT_VERTEX_MAX_Y_FIXED, COMPACT_VERTEX_WGSL_UNPACK,
 };
-pub use cull::{box_facing_mask, box_in_frustum, SectionVis};
+pub use cull::{
+    aabb_in_frustum, box_facing_mask, box_in_frustum, entity_passes_render_gate,
+    ENTITY_RENDER_DISTANCE_SCALE, SectionVis,
+};
 pub use culler::{through_bit, CullResult, GraphCuller, SectionGraph, THROUGH_ALL};
 pub use dir_basis::{CubeOrientation, DirBasis, DIR_BASIS};
 pub use draw_order::{

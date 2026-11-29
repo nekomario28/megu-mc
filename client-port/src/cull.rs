@@ -229,29 +229,87 @@ pub fn box_facing_mask(min: [f32; 3], camera: [f32; 3]) -> u8 {
     mask
 }
 
-/// Conservative six-plane test: `false` only when the section box lies fully
+/// Conservative six-plane test: `false` only when the box `min..=max` lies fully
 /// outside at least one plane. Each plane is `[nx, ny, nz, d]` with the inside
 /// half-space `dot(n, p) + d >= 0` and is tested against the corner furthest
 /// along its normal, so an unculled box may still touch the frustum edge.
-pub fn box_in_frustum(min: [f32; 3], planes: &[[f32; 4]]) -> bool {
+pub fn aabb_in_frustum(min: [f32; 3], max: [f32; 3], planes: &[[f32; 4]]) -> bool {
     planes.iter().all(|&[nx, ny, nz, d]| {
         let p = [
-            if nx >= 0.0 {
-                min[0] + EDGE as f32
-            } else {
-                min[0]
-            },
-            if ny >= 0.0 {
-                min[1] + EDGE as f32
-            } else {
-                min[1]
-            },
-            if nz >= 0.0 {
-                min[2] + EDGE as f32
-            } else {
-                min[2]
-            },
+            if nx >= 0.0 { max[0] } else { min[0] },
+            if ny >= 0.0 { max[1] } else { min[1] },
+            if nz >= 0.0 { max[2] } else { min[2] },
         ];
         nx * p[0] + ny * p[1] + nz * p[2] + d >= 0.0
     })
+}
+
+/// Conservative six-plane test for a section-sized box: `false` only when
+/// `min ..= min + EDGE` lies fully outside at least one plane.
+pub fn box_in_frustum(min: [f32; 3], planes: &[[f32; 4]]) -> bool {
+    let edge = EDGE as f32;
+    aabb_in_frustum(min, [min[0] + edge, min[1] + edge, min[2] + edge], planes)
+}
+
+/// The vanilla entity draw radius multiplier: `Entity.getBoundingBox()
+/// .getSize() * 64.0 * entityRenderDistanceScale`, with the scale assumed at
+/// its `<clinit>` default of `1.0`.
+pub const ENTITY_RENDER_DISTANCE_SCALE: f64 = 1.0;
+
+/// Vanilla `EntityRenderDispatcher.shouldRender` (1.21.1) for one entity.
+///
+/// The distance gate is `dist² < (64 · getSize())²` measured from the eye to
+/// the entity's feet position, where `getSize()` is the mean of the culling
+/// box's three side lengths. That radius is independent of the render
+/// distance: a player box (0.6×1.8×0.6, size 1.0) is drawn to 64 blocks, an
+/// enderman (0.6×2.9×0.6, size 1.37) to 87.5, a ghast (4×4×4) to 256. Passing
+/// that gate, the frustum test runs on the same box inflated by `0.5`, with
+/// vanilla's `±2` box standing in for a degenerate one.
+///
+/// `width`/`height` are the entity's `EntityDimensions` and `pos` its feet
+/// position. Zero (or non-finite) dimensions fail open — no distance limit,
+/// the `±2` frustum box — because the vanilla subclasses that legitimately
+/// report a zero-size or NaN box (display entities) override the culling box
+/// and must never be culled here.
+pub fn entity_passes_render_gate(
+    eye: [f64; 3],
+    pos: [f64; 3],
+    width: f32,
+    height: f32,
+    planes: &[[f32; 4]],
+) -> bool {
+    let half = f64::from(width) * 0.5;
+    let min = [pos[0] - half, pos[1], pos[2] - half];
+    let max = [pos[0] + half, pos[1] + f64::from(height), pos[2] + half];
+    // `AABB.getSize()`: the mean of the three side lengths.
+    let size = ((max[0] - min[0]) + (max[1] - min[1]) + (max[2] - min[2])) / 3.0;
+    let usable = size.is_finite() && size > 0.0;
+    if usable {
+        let limit = 64.0 * ENTITY_RENDER_DISTANCE_SCALE * size;
+        let dx = pos[0] - eye[0];
+        let dy = pos[1] - eye[1];
+        let dz = pos[2] - eye[2];
+        if dx * dx + dy * dy + dz * dz >= limit * limit {
+            return false;
+        }
+    }
+    // `inflate(0.5)`: the frustum sees half a block of slack past the box.
+    let mut test_min = [
+        min[0] as f32 - 0.5,
+        min[1] as f32 - 0.5,
+        min[2] as f32 - 0.5,
+    ];
+    let mut test_max = [
+        max[0] as f32 + 0.5,
+        max[1] as f32 + 0.5,
+        max[2] as f32 + 0.5,
+    ];
+    if !usable {
+        // `AABB.hasNaN() || getSize() == 0`: vanilla swaps in a `±2` box
+        // centred on the entity origin.
+        let centre = [pos[0] as f32, pos[1] as f32, pos[2] as f32];
+        test_min = [centre[0] - 2.0, centre[1] - 2.0, centre[2] - 2.0];
+        test_max = [centre[0] + 2.0, centre[1] + 2.0, centre[2] + 2.0];
+    }
+    aabb_in_frustum(test_min, test_max, planes)
 }

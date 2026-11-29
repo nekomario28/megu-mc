@@ -3543,9 +3543,16 @@ pub struct GpuRenderer {
     /// the queue/map allocations, so steady frames perform zero heap
     /// traffic in the portal flood.
     bfs_scratch: BfsScratch,
-    /// Caller-owned `out` of the same BFS — the visible `SectionKey` set
-    /// for the frame, drained into `cull_result`'s bitmask.
+    /// Caller-owned `out` of the same BFS — the reachable `SectionKey` set
+    /// for the current flood, drained into `cull_result`'s bitmask.
     bfs_out: Vec<SectionKey>,
+    /// Inputs the retained `bfs_out` was flooded with: the camera's
+    /// containing section and `cull_world_revision`. The flood is
+    /// view-independent, so a camera-only change reuses the retained
+    /// reachable set instead of re-running the BFS.
+    cull_flood_key: Option<(i32, i32, i32, u64)>,
+    /// Composed frames that reused a retained `bfs_out` flood.
+    pub cull_flood_reuses: u64,
     /// Dirty-coord refresh passes that kept `section_graphs` instead of
     /// rebuilding it, cumulative — proves the incremental sync path ran.
     pub section_graph_partial_syncs: u64,
@@ -8670,6 +8677,8 @@ impl GpuRenderer {
             section_render_meta: HashMap::new(),
             bfs_scratch: BfsScratch::default(),
             bfs_out: Vec::new(),
+            cull_flood_key: None,
+            cull_flood_reuses: 0,
             section_graph_partial_syncs: 0,
             upload_ring: FramePacingUploadRing::new(),
             upload_ring_scratch: Vec::new(),
@@ -12209,15 +12218,14 @@ impl GpuRenderer {
         }
         if !self.live_sections.is_empty() {
             let planes = frustum_planes_from_view_proj(view_proj);
-            // One zero-alloc portal BFS per frame over the mirrored
+            // One zero-alloc portal BFS per flood over the mirrored
             // visibility set (`bfs_scratch`/`bfs_out` keep their
             // allocations). Coords absent from the snapshot (mesh-only
-            // worlds) fall back to the frustum test rather than being
-            // treated as unreachable. The BFS's fail-closed protrusion
-            // scan additionally reveals any section whose declared
-            // `max_protrusion_blocks` can bridge into visible space —
-            // an overhanging model can never pop out behind sealed
-            // portals.
+            // worlds) are treated as unreachable. The BFS's fail-closed
+            // protrusion scan additionally reveals any section whose
+            // declared `max_protrusion_blocks` can bridge into visible
+            // space — an overhanging model can never pop out behind
+            // sealed portals.
             let has_graphs = !self.section_graphs.is_empty();
             if has_graphs {
                 let camera_key = SectionKey {
@@ -12226,45 +12234,60 @@ impl GpuRenderer {
                     sy: camera_section.1,
                     cz: camera_section.2,
                 };
-                let graphs = &self.section_graphs;
-                let render_meta = &self.section_render_meta;
-                // `meta` folds the old culler's two gates into the
-                // descriptor lookup: an absent graph means unloaded (never
-                // propagates) and an off-frustum node is culled *and* not
-                // traversed, exactly like the previous search.
-                let meta = |key: SectionKey| -> Option<SectionRenderMetadata> {
-                    let coord = SectionCoord(key.cx, key.sy, key.cz);
-                    if key == camera_key {
-                        // The camera seed expands unconditionally — open
-                        // air when no graph covers it.
-                        let mut m = render_meta.get(&coord).copied().unwrap_or_default();
-                        m.vis_bits = graphs
-                            .get(&coord)
-                            .map_or(SectionVisBits::ALL, |g| g.vis_bits());
-                        return Some(m);
-                    }
-                    let graph = graphs.get(&coord)?;
-                    let min = [
-                        coord.0 as f32 * EDGE as f32,
-                        coord.1 as f32 * EDGE as f32,
-                        coord.2 as f32 * EDGE as f32,
-                    ];
-                    if !box_in_frustum(min, &planes) {
-                        return None;
-                    }
-                    let mut m = render_meta.get(&coord).copied().unwrap_or_default();
-                    m.vis_bits = graph.vis_bits();
-                    Some(m)
-                };
-                bfs_visible_sections(
-                    camera_key,
-                    meta,
-                    BFS_PROTRUSION_SCAN_BLOCKS,
-                    &mut self.bfs_scratch,
-                    &mut self.bfs_out,
+                // The flood is view-independent by construction (see
+                // `meta`), so only the camera section and the world
+                // revision can change its answer — a camera rotation
+                // reuses `bfs_out` verbatim instead of re-flooding.
+                let flood_key = (
+                    camera_section.0,
+                    camera_section.1,
+                    camera_section.2,
+                    self.cull_world_revision,
                 );
+                if self.cull_flood_key == Some(flood_key) {
+                    self.cull_flood_reuses += 1;
+                } else {
+                    let graphs = &self.section_graphs;
+                    let render_meta = &self.section_render_meta;
+                    // `meta` is the flood's node lookup: an absent graph
+                    // means unloaded, and unloaded nodes never propagate.
+                    // The frustum is deliberately *not* consulted here.
+                    // Vanilla keeps `SectionOcclusionGraph` complete for a
+                    // 360° neighbourhood and applies the frustum only while
+                    // listing (`addSectionsInFrustum`), so a section whose
+                    // only portal path leaves and re-enters the view stays
+                    // reachable. Gating expansion on the frustum instead
+                    // makes reachability view-dependent, which silently
+                    // drops that geometry from the verdict. The listing
+                    // scatter below still applies the frustum exactly once.
+                    let meta = |key: SectionKey| -> Option<SectionRenderMetadata> {
+                        let coord = SectionCoord(key.cx, key.sy, key.cz);
+                        if key == camera_key {
+                            // The camera seed expands unconditionally —
+                            // open air when no graph covers it.
+                            let mut m = render_meta.get(&coord).copied().unwrap_or_default();
+                            m.vis_bits = graphs
+                                .get(&coord)
+                                .map_or(SectionVisBits::ALL, |g| g.vis_bits());
+                            return Some(m);
+                        }
+                        let graph = graphs.get(&coord)?;
+                        let mut m = render_meta.get(&coord).copied().unwrap_or_default();
+                        m.vis_bits = graph.vis_bits();
+                        Some(m)
+                    };
+                    bfs_visible_sections(
+                        camera_key,
+                        meta,
+                        BFS_PROTRUSION_SCAN_BLOCKS,
+                        &mut self.bfs_scratch,
+                        &mut self.bfs_out,
+                    );
+                    self.cull_flood_key = Some(flood_key);
+                }
             } else {
                 self.bfs_out.clear();
+                self.cull_flood_key = None;
             }
             // A worker-built pyramid only applies to the exact view it was
             // splatted with — a stale camera can't false-cull. Embedder

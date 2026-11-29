@@ -40,7 +40,7 @@ use megu_client::settings::{
 use megu_client::spatial_audio::SpatialAudioPreset;
 use megu_client::world::{TrackedBlockEntity, TrackedEntity};
 use megu_client::zsh_command_bar::{ZshCommandBar, is_allowed_chat_character};
-use megu_client_mesh::ChunkUploadBudget;
+use megu_client_mesh::{entity_passes_render_gate, ChunkUploadBudget};
 use megu_client_mesh::ber_instancing::{
     BerBellMount, BerChestKind, BerDyeColor, VanillaBerExtendedState, VanillaBerFacing,
     VanillaBerKind, VanillaBerState, VanillaParticleQuad, VanillaParticleWorld, build_ber_mesh,
@@ -2464,6 +2464,11 @@ struct LiveEntityRenderCache {
     /// quads (`mesh`, folded rgb tint) so their `&ExtrudedMesh` borrows
     /// outlive the staging call — empty while `entity_shadows` is off.
     contact_shadow_quads: Vec<(ExtrudedMesh, [f32; 3])>,
+    /// Entity ids the last refresh staged a rig for. Contact shadows are
+    /// filtered to this set so an entity the render gate dropped cannot
+    /// ground a shadow (nor consume one of the
+    /// [`MAX_CONTACT_SHADOW_QUADS`] budget slots) with no rig above it.
+    staged_entity_ids: std::collections::HashSet<i32>,
     /// Earliest next rebuild instant (20 Hz — the server tick cadence).
     next_refresh: Option<Instant>,
     /// `true` while the renderer's entity/BER ring holds a non-empty
@@ -2481,6 +2486,7 @@ impl Default for LiveEntityRenderCache {
             ber_animation_easing: std::collections::HashMap::new(),
             ber_meshes: std::array::from_fn(|_| None),
             contact_shadow_quads: Vec::new(),
+            staged_entity_ids: std::collections::HashSet::new(),
             next_refresh: None,
             staged: false,
         }
@@ -4329,6 +4335,13 @@ impl GpuApp {
     /// Throttled by the caller to the 20 Hz server cadence; an empty
     /// world costs only the two map scans and clears a stale upload
     /// exactly once.
+    ///
+    /// `eye`/`planes` are the frame's camera position and six frustum
+    /// planes: entities go through vanilla's `EntityRenderDispatcher`
+    /// predicate first (see [`entity_passes_render_gate`]) so the gate also
+    /// keeps off-screen rigs out of the mesh cache, not just out of the
+    /// draw list.
+    #[allow(clippy::too_many_arguments)]
     fn refresh_live_entity_and_ber(
         live: &LiveSession,
         cache: &mut LiveEntityRenderCache,
@@ -4336,6 +4349,8 @@ impl GpuApp {
         entity_shadows: bool,
         enchantment_glint: bool,
         appearance: Option<&RuntimeEntityAppearanceAtlas>,
+        eye: [f64; 3],
+        planes: &[[f32; 4]],
         dt: f32,
     ) {
         cache.entity_meshes.retain(|eid, _| {
@@ -4357,7 +4372,15 @@ impl GpuApp {
         // 2 then borrows them immutably to assemble the draw list — the
         // renderer consumes `&ExtrudedMesh` refs so no mesh is cloned.
         let mut entity_refs: Vec<(i32, [f32; 3], [f32; 3])> = Vec::new();
+        // Vanilla keeps the vehicle the local player rides drawn even when
+        // its box misses the frustum (`hasIndirectPassenger`).
+        let ridden = live.riding_vehicle_id();
         for (eid, spec, pos, tracked) in live.entity_render_entries() {
+            if Some(eid) != ridden
+                && !entity_passes_render_gate(eye, pos, spec.width, spec.height, planes)
+            {
+                continue;
+            }
             stage_live_entity(
                 live,
                 cache,
@@ -4377,6 +4400,11 @@ impl GpuApp {
         // and `entity_render_entries` skipped it above — resolve a
         // visible `GenericProxy` rig instead of dropping the entity.
         for (eid, spec, pos, tracked) in unrigged_entity_fallbacks(live) {
+            if Some(eid) != ridden
+                && !entity_passes_render_gate(eye, pos, spec.width, spec.height, planes)
+            {
+                continue;
+            }
             stage_live_entity(
                 live,
                 cache,
@@ -4397,8 +4425,18 @@ impl GpuApp {
         // Grounded contact shadows ride the same lit entity/BER list —
         // each quad samples world light at its centroid through the same
         // `sample_live_entity_light` closure the rigs use, gated on the
-        // `entity_shadows` settings key.
-        stage_contact_shadow_quads(live, entity_shadows, &mut cache.contact_shadow_quads);
+        // `entity_shadows` settings key. Only entities this refresh
+        // actually staged may ground a shadow.
+        cache.staged_entity_ids.clear();
+        cache
+            .staged_entity_ids
+            .extend(entity_refs.iter().map(|(eid, _, _)| *eid));
+        stage_contact_shadow_quads(
+            live,
+            entity_shadows,
+            &cache.staged_entity_ids,
+            &mut cache.contact_shadow_quads,
+        );
         let mut ber_refs: Vec<StaticBerRef> = Vec::new();
         let mut animated_ber_refs: Vec<AnimatedBerRef> = Vec::new();
         for (block_pos, be) in &live.world.block_entities {
@@ -10171,10 +10209,14 @@ impl GpuApp {
         self.sync_live_scene(rain_level, elapsed_secs);
         let live_hud_metadata = self.sync_live_hud(dt);
         let goggles_draw = self.build_block_inspector_overlay(viewport);
-        self.stage_live_scene_assets(frame_begin, dt);
+        // The frame camera is resolved before the live assets stage: the
+        // entity/BER cull is vanilla's per-entity predicate against this
+        // frame's frustum, so it needs the camera the frame will draw with,
+        // not last frame's.
+        let render_camera = self.prepare_frame_camera();
+        self.stage_live_scene_assets(frame_begin, dt, &render_camera, viewport);
 
         self.sync_frame_hud();
-        let render_camera = self.prepare_frame_camera();
         self.sync_entity_nametags(viewport, &render_camera);
         self.sync_held_map_overlay(viewport);
         let font_revision = crate::vanilla_font::font_revision();
@@ -10730,7 +10772,13 @@ impl GpuApp {
         Some(list)
     }
 
-    fn stage_live_scene_assets(&mut self, frame_begin: Instant, dt: f32) {
+    fn stage_live_scene_assets(
+        &mut self,
+        frame_begin: Instant,
+        dt: f32,
+        camera: &Camera,
+        viewport: [u32; 2],
+    ) {
         let Some(live) = &mut self.live else {
             return;
         };
@@ -10825,6 +10873,9 @@ impl GpuApp {
             .is_none_or(|t| frame_begin >= t)
         {
             self.entity_render_cache.next_refresh = Some(frame_begin + LIVE_ENTITY_REFRESH);
+            let aspect = viewport[0].max(1) as f32 / viewport[1].max(1) as f32;
+            let planes =
+                crate::renderer::frustum_planes_from_view_proj(&camera.view_projection(aspect));
             Self::refresh_live_entity_and_ber(
                 live,
                 &mut self.entity_render_cache,
@@ -10835,6 +10886,8 @@ impl GpuApp {
                 self.ui.settings.video.entity_shadows,
                 self.ui.settings.video.enchantment_glint,
                 self.entity_appearance.as_ref(),
+                camera.position.map(f64::from),
+                &planes,
                 dt,
             );
         }
@@ -15246,10 +15299,14 @@ fn vanilla_ber_appearance_uv(
 /// The live contact shadows to stage this refresh — the session's
 /// grounded-mob quads converted for the entity/BER lit list, or empty
 /// while the `entity_shadows` gate is off so the toggle kills every
-/// contact shadow the same refresh it flips.
+/// contact shadow the same refresh it flips. `staged` is the entity set
+/// this refresh put on screen: an entity the render gate dropped must not
+/// ground a shadow, and must not take one of the
+/// [`MAX_CONTACT_SHADOW_QUADS`] slots away from a visible mob.
 fn stage_contact_shadow_quads(
     live: &LiveSession,
     enabled: bool,
+    staged: &std::collections::HashSet<i32>,
     out: &mut Vec<(ExtrudedMesh, [f32; 3])>,
 ) {
     out.clear();
@@ -15259,6 +15316,7 @@ fn stage_contact_shadow_quads(
     out.extend(
         live.entity_contact_shadow_quads()
             .into_iter()
+            .filter(|quad| staged.contains(&quad.entity_id))
             .map(contact_shadow_quad_mesh),
     );
 }
@@ -18130,12 +18188,23 @@ mod tests {
         window_test_add_entity(&mut live, 31, 58, [2.0, 64.0, 0.0]);
 
         let mut staged = Vec::new();
-        stage_contact_shadow_quads(&live, false, &mut staged);
+        let nothing_staged = std::collections::HashSet::new();
+        stage_contact_shadow_quads(&live, false, &nothing_staged, &mut staged);
         assert!(
             staged.is_empty(),
             "disabled gate must stage zero shadow quads"
         );
-        stage_contact_shadow_quads(&live, true, &mut staged);
+        // Only the mob whose rig this refresh actually staged may ground a
+        // shadow: the item drop never grounds one, and an entity the render
+        // gate dropped (empty staged set) grounds nothing even when the
+        // toggle is on.
+        stage_contact_shadow_quads(&live, true, &nothing_staged, &mut staged);
+        assert!(
+            staged.is_empty(),
+            "an entity the render gate culled must not ground a shadow"
+        );
+        let grounded = std::collections::HashSet::from([30]);
+        stage_contact_shadow_quads(&live, true, &grounded, &mut staged);
         assert_eq!(staged.len(), 1, "only the grounded mob shadows");
         let (mesh, tint) = &staged[0];
         assert_eq!(mesh.quads.len(), 1);
@@ -18149,7 +18218,7 @@ mod tests {
             );
         }
         // Toggling off mid-flight clears the staged list next refresh.
-        stage_contact_shadow_quads(&live, false, &mut staged);
+        stage_contact_shadow_quads(&live, false, &grounded, &mut staged);
         assert!(staged.is_empty());
     }
 
