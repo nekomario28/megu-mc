@@ -6,5 +6,22 @@
   "namespace_traps": {
     "src/menus_and_items.rs": 2,
     "src/play_protocol.rs": 1
+  },
+  "vanilla_tables": {
+    "client-app/src/world.rs": 1,
+    "client-app/src/zsh_command_bar.rs": 2,
+    "client-gpu/src/entity_appearance.rs": 3,
+    "client-gpu/src/live_session.rs": 1,
+    "client-gpu/src/vanilla_assets_bridge.rs": 1,
+    "client-gpu/src/vanilla_atlas_extras.rs": 2,
+    "client-gpu/src/window.rs": 1,
+    "src/combat_and_health.rs": 2,
+    "src/commands_core.rs": 1,
+    "src/effects.rs": 1,
+    "src/mob_behaviors.rs": 1,
+    "src/save_v2.rs": 1,
+    "src/teams_and_commands.rs": 1,
+    "src/villager_raid.rs": 1,
+    "src/workstations_and_mounts.rs": 1
   }
 }

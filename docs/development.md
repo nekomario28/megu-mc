@@ -52,6 +52,24 @@ python3 tools/vanilla_data/export_block_registry_assets.py \
 
 `export_block_registry_assets.py` は pinned jar の sha1 と blocks json の sha256 を検証し、物理事実 table を利用者の jar から生成します。installer は明示的な EULA/runtime-data 同意後にこの取得・生成経路を自動実行し、不完全な runtime を fail-closed で拒否します。
 
+### 2.2.1 描画側の visual fact
+
+描画側が使う「見た目」の事実（atlas の sprite id、sprite animation、mob effect の icon とカテゴリと順序、dye の順序、dyed entity texture、redstone wire の power tint、`BlockColors` の登録、block ごとの tintindex）は、**固定 1.21.1 client jar** から `tools/vanilla_graphics_facts.py` が生成します。production Rust に vanilla の一覧表を書かないための経路です。
+
+```sh
+# 生成（artifact と digest pin の両方を書き換える）
+python3 tools/vanilla_graphics_facts.py --write \
+  --jar ~/.minecraft/versions/megu-1.21.1/megu-1.21.1.jar \
+  --mappings /path/to/client-1.21.1.txt
+
+# 生成器と artifact/pin がずれていないか（mappings 無しでは bytecode 層を未検証として fail）
+python3 tools/vanilla_graphics_facts.py --verify --mappings /path/to/client-1.21.1.txt
+```
+
+- 導出は2層です。`resource` 層は jar の JSON/PNG/mcmeta だけを読み、`bytecode` 層は jar の class を `javap` で逆アセンブルし、Mojang の固定 mappings で名前解決します。mappings は再配布できないので利用者が用意し、artifact には sha256 だけを残します。層の区別は artifact の `derivation` に節ごとに書きます。
+- `assets/vanilla_graphics_facts_1211.json` は他の `*_1211` と同じ **手元生成物**で、追跡しません（2.4）。追跡するのは digest だけの `tools/vanilla_graphics_facts.pin.json` です。`--verify` は pin と（あれば）artifact の両方を照合するので、生成器を変えたら `--write` して `extractor_version` を上げます。
+- `assets/blocks_1211.json` などと同じく、production コードは `include_bytes!` で埋め込まず実行時に読みます（`tools/provenance_check.py` の Gate G2）。
+
 生成器と抽出器（`tools/vanilla_data/Extract.java`、`build_vanilla_data.py`）はこのツリーにあります。ただし、
 「生成器を手元で実行し、全テストが緑になること」は確認していません（NOT RUN。jar・Java 21・EULA同意が必要）。
 

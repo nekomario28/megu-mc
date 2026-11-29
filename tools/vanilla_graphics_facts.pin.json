@@ -1,0 +1,12 @@
+{
+  "artifact": "assets/vanilla_graphics_facts_1211.json",
+  "artifact_bytes": 71430,
+  "artifact_sha256": "ad0cb757c56ad3c73ce1b44b02ae46b229120c3c3ed4a4ff4781f2394bb6324f",
+  "extractor": "tools/vanilla_graphics_facts.py",
+  "extractor_version": 1,
+  "format": 1,
+  "jar_sha1": "30c73b1c5da787909b2f73340419fdf13b9def88",
+  "mappings_sha256": "140c47931cccc8fc9e4c22d7603e2d714d1a953a146f51ea7397d95c955536ec",
+  "minecraft": "1.21.1",
+  "note": "Digests only: the generated artifact itself is a local output that .gitignore keeps out of the index, the same as every other assets/**/*_1211* table. tools/vanilla_graphics_facts.py --verify regenerates from the pinned jar and fails when either the artifact or this manifest no longer matches the generator."
+}

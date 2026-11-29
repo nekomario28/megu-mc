@@ -1,0 +1,1262 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Generate the pinned 1.21.1 client graphics facts from the vanilla client jar.
+
+    vanilla_graphics_facts.py --write [--jar PATH] [--mappings PATH]
+    vanilla_graphics_facts.py --verify [--allow-missing-oracle]
+    vanilla_graphics_facts.py --dump SECTION
+
+`--write` produces two things: the artifact
+`assets/vanilla_graphics_facts_1211.json`, a local generator output that
+`.gitignore` keeps out of the index exactly like every other `assets/**/*_1211*`
+table, and `tools/vanilla_graphics_facts.pin.json`, the tracked digest manifest
+with no content in it. The artifact is the data path for the visual facts the
+graphics lanes need, so production Rust never carries a hand-written table:
+
+  atlas_sources        every `atlases/*.json` source and the sprite ids it
+                       resolves to (the BER material slots live here: beds,
+                       shulker boxes, chests, signs, decorated pots, banners)
+  animated_sprites     every `textures/**/*.png.mcmeta`: frame list, frametime,
+                       interpolate (water/lava and the rest)
+  fluid_sprites        water/lava still+flow (+overlay) sprite ids and atlas
+  mob_effects          effect id -> sprite, category, sRGB, in registry order
+  dyes                 dye ordinal -> serialized name, sRGB, firework, text colour
+  dyed_entity_textures dye id -> every dye-parameterised entity texture
+  redstone_wire_tint   the 16 power colours, derived from the bytecode formula
+  block_tint_providers BlockColors.createDefault() registrations: which blocks
+                       take which colour provider, with the provider's derivable
+                       kinds (grass/foliage/water/stem-age/redstone/constant)
+  block_tint_models    per-block tintindex facts from the jar's own blockstate
+                       and model JSON (pink_petals `tintindex: 1` lands here)
+
+Two derivation tiers, both reproducible from pinned inputs:
+
+  resource  the jar's own JSON/PNG/mcmeta members; no Java involved.
+  bytecode  `javap` over the jar's class files, resolved to official names with
+            the pinned Mojang proguard mappings. The mappings are not
+            redistributable, so they are a user-supplied input and only their
+            sha256 is recorded.
+
+`--verify` regenerates in memory and compares against the pin, and against the
+artifact when one is present, so a hand edit or a drifted jar/mappings fails the
+run. Exit status: 0 match, 1 mismatch, 2 invalid input (including a missing
+bytecode input, which is never reported as a pass).
+"""
+
+import argparse
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+ASSET = ROOT / "assets/vanilla_graphics_facts_1211.json"
+# `.gitignore` keeps every `assets/**/*_1211*` generator output out of the index,
+# and `tools/provenance_check.py --strict-public` enforces that. The generated
+# artifact therefore stays a local output, exactly like `block_states_1211.json`;
+# this pin is the tracked half: a digest manifest with no Mojang content in it.
+PIN = ROOT / "tools/vanilla_graphics_facts.pin.json"
+BLOCKS_JSON = ROOT / "assets/blocks_1211.json"
+EXTRACTOR = "tools/vanilla_graphics_facts.py"
+EXTRACTOR_VERSION = 1
+SCHEMA_FORMAT = 1
+MC_VERSION = "1.21.1"
+CLIENT_JAR_SHA1 = "30c73b1c5da787909b2f73340419fdf13b9def88"
+
+# Obfuscated owners the bytecode tier reads, pinned to the 1.21.1 client build.
+OBF = {
+    "MobEffectCategory": "bry",
+    "BlockColors": "fhq",
+    "Blocks": "dga",
+    "DyeColor": "cti",
+    "MobEffects": "bsb",
+    "Mth": "ayo",
+    "RedStoneWireBlock": "dmb",
+}
+
+DEFAULT_JAR = Path(os.environ.get(
+    "MEGU_VANILLA_CLIENT_JAR",
+    str(Path.home() / ".minecraft/versions/megu-1.21.1/megu-1.21.1.jar")))
+DEFAULT_MAPPINGS = Path(os.environ.get(
+    "MEGU_VANILLA_MAPPINGS",
+    str(Path.home() / ".cache/megu-audit/client-1.21.1.txt")))
+
+ASSETS = "assets/minecraft/"
+SPRITE_LIST_LIMIT = 512
+# AnimationMetadataSection defaults: one tick per frame, no interpolation.
+DEFAULT_FRAMETIME = 1
+
+
+class FactsError(Exception):
+    """A fail-closed input, extraction or verification error."""
+
+
+def fail(message):
+    raise FactsError(message)
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def argb_hex(value):
+    return "#%08X" % (value & 0xFFFFFFFF)
+
+
+def rgb_hex(value):
+    return "#%06X" % (value & 0xFFFFFF)
+
+
+# --- pinned inputs ---------------------------------------------------------
+
+def pinned_jar(payload):
+    digest = hashlib.sha1(payload).hexdigest()
+    if digest != CLIENT_JAR_SHA1:
+        fail(f"not the pinned 1.21.1 client jar: sha1 {digest}, "
+             f"expected {CLIENT_JAR_SHA1}")
+    return zipfile.ZipFile(io.BytesIO(payload))
+
+
+class Jar:
+    """Read-only view of the client jar: members plus typed accessors."""
+
+    def __init__(self, payload):
+        self.archive = pinned_jar(payload)
+        self.members = set(self.archive.namelist())
+
+    def has(self, member):
+        return member in self.members
+
+    def read(self, member):
+        return self.archive.read(member)
+
+    def json(self, member):
+        return json.loads(self.read(member))
+
+    def json_members(self, prefix):
+        return sorted(member for member in self.members
+                      if member.startswith(prefix) and member.endswith(".json"))
+
+    def texture_stems(self, folder):
+        prefix = ASSETS + "textures/" + folder + "/"
+        return sorted(member[len(prefix):-len(".png")] for member in self.members
+                      if member.startswith(prefix) and member.endswith(".png"))
+
+
+# --- Mojang proguard mappings ---------------------------------------------
+
+CLASS_LINE = re.compile(r"^(?P<named>[^\s#]+) -> (?P<obf>[^\s:]+):$")
+MEMBER_LINE = re.compile(
+    r"^    (?:(?P<first>\d+):(?P<last>\d+):)?(?P<rest>.+) -> (?P<obf>\S+)$")
+FIELD_TAIL = re.compile(r"^(?P<type>.+?) (?P<named>[A-Za-z_$][\w$]*)$")
+
+
+def method_name(entry):
+    """`int getColorForPower(int)` -> `getColorForPower`."""
+    return entry.split("(")[0].split()[-1]
+
+
+def simple(fqn):
+    """`net.minecraft.client.renderer.BiomeColors` -> `BiomeColors`."""
+    return (fqn or "?").rsplit(".", 1)[-1]
+
+
+class Mappings:
+    """Official 1.21.1 proguard mappings, obf -> named.
+
+    Methods may be overloaded, so each obf name keeps every candidate and the
+    accessors require a single distinct name; that is true for every member the
+    extractor reads, and a collision fails closed instead of guessing.
+    """
+
+    def __init__(self, text):
+        self.classes = {}
+        self.fields = {}
+        self.methods = {}
+        self._descriptor_index = None
+        owner = None
+        for line in text.splitlines():
+            if not line.strip() or line.startswith("#"):
+                continue
+            match = CLASS_LINE.match(line)
+            if match:
+                owner = match.group("obf")
+                self.classes[owner] = match.group("named")
+                self.fields.setdefault(owner, {})
+                self.methods.setdefault(owner, {})
+                continue
+            match = MEMBER_LINE.match(line)
+            if not match or owner is None:
+                continue
+            obf = match.group("obf")
+            if match.group("first") is not None:
+                self.methods[owner].setdefault(obf, []).append(match.group("rest"))
+            else:
+                tail = FIELD_TAIL.match(match.group("rest"))
+                if tail:
+                    self.fields[owner].setdefault(obf, []).append(tail.group("named"))
+
+    def named_class(self, obf):
+        return self.classes.get(obf)
+
+    def named_field(self, owner, obf):
+        names = sorted(set(self.fields.get(owner, {}).get(obf, [])))
+        if len(names) != 1:
+            fail(f"mapping has no unique field name for {owner}.{obf}: {names}")
+        return names[0]
+
+    def method_obf(self, owner, named):
+        found = sorted(obf for obf, entries in self.methods.get(owner, {}).items()
+                       if any(method_name(entry) == named for entry in entries))
+        if len(found) != 1:
+            fail(f"mapping has no unique obf name for {owner}.{named}: {found}")
+        return found[0]
+
+    def overload_name(self, owner, obf, descriptor):
+        """Resolve one overloaded member exactly, by its javap descriptor.
+
+        `Mth.a` is 28 different methods, so a call site can only be named by
+        matching the descriptor javap prints against the descriptor the mapping
+        entry implies.
+        """
+        names = self.try_overload_name(owner, obf, descriptor)
+        if names is None:
+            fail(f"descriptor {descriptor} of {owner}.{obf} is not a single member: "
+                 f"{sorted(self.descriptor_names(owner, obf, descriptor))}")
+        return names
+
+    def try_overload_name(self, owner, obf, descriptor):
+        """The named member, or None when the descriptor does not resolve.
+
+        Generic return types (`T getValue(Property)`) have no descriptor in the
+        mappings, so evidence collection tolerates them instead of failing.
+        """
+        names = sorted(self.descriptor_names(owner, obf, descriptor))
+        return names[0] if len(names) == 1 else None
+
+    def descriptor_names(self, owner, obf, descriptor):
+        """Every named member `(obf, descriptor)` can be; empty when unmapped."""
+        return set(self._descriptors().get(owner, {}).get((obf, descriptor), []))
+
+    def descriptor_obf(self, owner, named, descriptor):
+        """The obf name of `named` at exactly `descriptor`."""
+        for (obf, desc), names in self._descriptors().get(owner, {}).items():
+            if desc == descriptor and named in names:
+                return obf
+        fail(f"{owner}.{named}{descriptor} is not in the mappings")
+
+    def _descriptors(self):
+        if self._descriptor_index is None:
+            named_to_obf = {named: obf for obf, named in self.classes.items()}
+            index = {}
+            for owner, members in self.methods.items():
+                for obf, entries in members.items():
+                    for entry in entries:
+                        descriptor = field_descriptor(entry, named_to_obf)
+                        if descriptor is None:
+                            continue
+                        index.setdefault(owner, {}).setdefault(
+                            (obf, descriptor), []).append(method_name(entry))
+            self._descriptor_index = index
+        return self._descriptor_index
+
+
+PRIMITIVES = {"void": "V", "int": "I", "boolean": "Z", "byte": "B", "char": "C",
+              "short": "S", "long": "J", "float": "F", "double": "D"}
+
+
+def field_descriptor(entry, named_to_obf):
+    """`int getColorForPower(int)` -> `(I)I`, or None when a type is unresolvable."""
+    head, _, params = entry.partition("(")
+    head = head.rstrip(")")
+    name = head.split()[-1] if head.split() else ""
+    returns = head[:len(head) - len(name)].strip() if name else head.strip()
+    like = type_descriptor(returns, named_to_obf)
+    if like is None:
+        return None
+    pieces = []
+    for param in split_params(params.rstrip(")")):
+        descriptor = type_descriptor(param, named_to_obf)
+        if descriptor is None:
+            return None
+        pieces.append(descriptor)
+    return "(" + "".join(pieces) + ")" + like
+
+
+def split_params(text):
+    text = re.sub(r"<[^<>]*>", "", text).strip()
+    return [part.strip() for part in text.split(",")] if text else []
+
+
+def type_descriptor(name, named_to_obf):
+    if name.endswith("..."):
+        name = name[:-3] + "[]"
+    if name.endswith("[]"):
+        inner = type_descriptor(name[:-2], named_to_obf)
+        return None if inner is None else "[" + inner
+    if name in PRIMITIVES:
+        return PRIMITIVES[name]
+    obf = named_to_obf.get(name)
+    return None if obf is None else "L" + obf + ";"
+
+
+# --- javap -----------------------------------------------------------------
+
+METHOD_HEADER = re.compile(r"^  (?P<signature>\S[^;]*);$")
+INSTRUCTION = re.compile(r"^\s+(?P<offset>\d+): (?P<opcode>\S+)(?: +(?P<operand>.*))?$")
+
+
+class Bytecode:
+    """javap output for the handful of classes the bytecode tier reads."""
+
+    def __init__(self, payload, work):
+        self.jar = Jar(payload)
+        self.work = work
+        self._text = {}
+        self._methods = {}
+
+    def text(self, obf):
+        if obf not in self._text:
+            self._text[obf] = self._run(["-p", "-c", "-constants"], obf)
+        return self._text[obf]
+
+    def verbose(self, obf):
+        return self._run(["-v", "-p"], obf)
+
+    def _run(self, flags, obf):
+        member = obf + ".class"
+        if not self.jar.has(member):
+            fail(f"client jar has no class {member}")
+        (self.work / member).write_bytes(self.jar.read(member))
+        if shutil.which("javap") is None:
+            raise OSError("javap is required for the bytecode tier: install a JDK")
+        result = subprocess.run(
+            ["javap", *flags, "-cp", str(self.work), obf],
+            capture_output=True, text=True, check=False, timeout=300, cwd=self.work)
+        if result.returncode != 0:
+            fail(f"javap {' '.join(flags)} {obf} failed: {result.stderr.strip()}")
+        return result.stdout
+
+    def methods(self, obf):
+        if obf not in self._methods:
+            self._methods[obf] = parse_methods(self.text(obf))
+        return self._methods[obf]
+
+    def method(self, obf, obf_name, suffix=None):
+        """The single javap method whose obf simple name is `obf_name`.
+
+        `suffix` narrows an overloaded name to one parameter list, which the
+        obf mapping shares across every overload.
+        """
+        bodies = [(signature, body) for signature, body in self.methods(obf).items()
+                  if signature.split("(")[0].split()[-1] == obf_name
+                  and (suffix is None or signature.endswith(suffix))]
+        if len(bodies) != 1:
+            fail(f"{obf}.{obf_name} is not a single method: "
+                 f"{[signature for signature, _ in bodies]}")
+        return bodies[0][1]
+
+
+def parse_methods(text):
+    """javap `-p -c` text -> {signature: [(opcode, operand), ...]}."""
+    methods = {}
+    lines = text.splitlines()
+    index = 0
+    while index < len(lines):
+        header = METHOD_HEADER.match(lines[index])
+        if not header or index + 1 >= len(lines) or lines[index + 1].strip() != "Code:":
+            index += 1
+            continue
+        signature = header.group("signature").strip()
+        body = []
+        index += 2
+        while index < len(lines):
+            match = INSTRUCTION.match(lines[index])
+            if not match:
+                if not lines[index].strip():
+                    index += 1
+                    continue
+                break
+            body.append((match.group("opcode"), (match.group("operand") or "").strip()))
+            index += 1
+        if signature in methods:
+            fail(f"javap printed method {signature} twice")
+        methods[signature] = body
+    return methods
+
+
+def opcodes(body):
+    return [opcode for opcode, _ in body]
+
+
+def string_comment(operand):
+    match = re.search(r"// String (.+)$", operand)
+    return match.group(1) if match else None
+
+
+def field_ref(operand, current):
+    """`// Field dga.iI:Ldfy;` -> ('dga', 'iI'). javap drops the owner when it
+    is the class being disassembled, so `current` supplies it then."""
+    match = re.search(r"// Field (?:([\w$]+)\.)?([\w$]+):", operand)
+    if not match:
+        return None
+    return (match.group(1) or current, match.group(2))
+
+
+def method_ref(operand, current):
+    """`// Method gel.a:(Ldbz;Ljd;)I` -> ('gel', 'a', '(Ldbz;Ljd;)I')."""
+    match = re.search(
+        r"// (?:Interface)?Method (?:([\w$]+)\.)?([\w$]+):(\([^)]*\)\S+)", operand)
+    if not match:
+        return None
+    return (match.group(1) or current, match.group(2), match.group(3))
+
+
+def class_ref(operand):
+    match = re.search(r"// class ([\w$/]+)$", operand)
+    return match.group(1) if match else None
+
+
+def int_comment(operand):
+    match = re.search(r"// int (-?\d+)$", operand)
+    return int(match.group(1)) if match else None
+
+
+def float_comment(operand):
+    match = re.search(r"// float (\S+)$", operand)
+    return float(match.group(1).rstrip("f")) if match else None
+
+
+# javap prints `ldc_w`/`ldc2_w` once a constant-pool index passes 255, so every
+# constant load has to go through this one classifier.
+LOADS = ("ldc", "ldc_w", "ldc2_w")
+FCONST = {"fconst_0": 0.0, "fconst_1": 1.0, "fconst_2": 2.0}
+
+
+def float_constant(instruction):
+    """The float an instruction pushes, whether `ldc` or an `fconst_N`."""
+    opcode, operand = instruction
+    if opcode in FCONST:
+        return FCONST[opcode]
+    if opcode in LOADS:
+        kind, value = constant(operand)
+        return value if kind == "float" else None
+    return None
+
+
+def constant(operand):
+    """Classify a constant-load operand: ("string"|"int"|"float", value)."""
+    for kind, parse in (("string", string_comment), ("int", int_comment),
+                        ("float", float_comment)):
+        value = parse(operand)
+        if value is not None:
+            return kind, value
+    return None, None
+
+
+# --- bytecode facts --------------------------------------------------------
+
+def enum_constants(bytecode, obf, named):
+    """Ordered enum rows from `static {}`: constant name, strings, ints."""
+    body = bytecode.methods(obf).get("static {}")
+    if body is None:
+        fail(f"{named} has no static initializer")
+    rows = []
+    current = None
+    for opcode, operand in body:
+        if opcode == "new" and class_ref(operand) == obf:
+            current = {"strings": [], "ints": []}
+            continue
+        if current is None:
+            continue
+        if opcode in LOADS:
+            kind, value = constant(operand)
+            if kind == "string":
+                current["strings"].append(value)
+            elif kind == "int":
+                current["ints"].append(value)
+        elif opcode == "putstatic":
+            if not current["strings"]:
+                fail(f"{named} constant without a name: {current}")
+            rows.append({"constant": current["strings"][0],
+                         "name": current["strings"][1] if len(current["strings"]) > 1 else None,
+                         "ints": current["ints"]})
+            current = None
+    if not rows:
+        fail(f"{named} static initializer yielded no constants")
+    return rows
+
+
+def mob_effect_entries(bytecode, mappings):
+    """Ordered (id, category, argb) from `MobEffects.static {}`."""
+    body = bytecode.methods(OBF["MobEffects"]).get("static {}")
+    if body is None:
+        fail("MobEffects has no static initializer")
+    rows = []
+    pending = None
+    for opcode, operand in body:
+        if opcode in LOADS:
+            kind, value = constant(operand)
+            if kind == "string" and re.fullmatch(r"[a-z0-9_]+", value):
+                pending = value
+            elif kind == "int" and isinstance(pending, tuple):
+                rows.append((pending[0], pending[1], value))
+                pending = None
+            continue
+        if opcode == "getstatic" and isinstance(pending, str):
+            field = field_ref(operand, OBF["MobEffects"])
+            if field and field[0] == OBF["MobEffectCategory"]:
+                pending = (pending, mappings.named_field(*field))
+    if not rows:
+        fail("MobEffects static initializer yielded no effects")
+    return rows
+
+
+def bootstrap_lambdas(text):
+    """`javap -v` -> {bootstrap index: obf method name} for REF_invokeStatic handles."""
+    table = {}
+    inside = False
+    current = None
+    for line in text.splitlines():
+        if line.startswith("BootstrapMethods:"):
+            inside = True
+            continue
+        if not inside:
+            continue
+        if line and not line.startswith(" "):
+            break
+        head = re.match(r"^  (\d+): ", line)
+        if head:
+            current = int(head.group(1))
+        handle = re.search(r"REF_invokeStatic ([\w$]+)\.([\w$]+):", line)
+        if handle and current is not None and current not in table:
+            table[current] = handle.group(2)
+    return table
+
+
+def block_color_registrations(bytecode, mappings):
+    """`BlockColors.createDefault()` -> [(lambda obf name, [Blocks field obf])]."""
+    owner = OBF["BlockColors"]
+    obf = mappings.method_obf(owner, "createDefault")
+    body = bytecode.method(owner, obf, "()")
+    lambdas = bootstrap_lambdas(bytecode.verbose(owner))
+    registrations = []
+    target = None
+    fields = None
+    for opcode, operand in body:
+        if opcode == "invokedynamic":
+            match = re.search(r"InvokeDynamic #(\d+)", operand)
+            if match and "getColor" in operand:
+                target = lambdas.get(int(match.group(1)))
+                if target is None:
+                    fail(f"bootstrap #{match.group(1)} has no static lambda")
+                fields = []
+            continue
+        if target is None:
+            continue
+        if opcode == "getstatic":
+            field = field_ref(operand, owner)
+            if field and field[0] == OBF["Blocks"]:
+                fields.append(field[1])
+        elif opcode in ("invokevirtual", "invokeinterface"):
+            ref = method_ref(operand, owner)
+            if ref and ref[0] == owner:
+                registrations.append((target, fields))
+                target = None
+                fields = None
+    if not registrations:
+        fail("BlockColors.createDefault() registered no block colours")
+    return registrations
+
+
+def lambda_evidence(body, mappings, current):
+    """Describe one BlockColor lambda by its resolved callees, fields, constants."""
+    calls = []
+    unresolved = []
+    fields = []
+    constants = []
+    tint_index_gate = False
+    arm_uses_tint_index = False
+    returns_missing = False
+    for opcode, operand in body:
+        if opcode in ("invokestatic", "invokevirtual", "invokeinterface"):
+            ref = method_ref(operand, current)
+            if not ref:
+                continue
+            owner, obf, descriptor = ref
+            name = mappings.try_overload_name(owner, obf, descriptor)
+            if name is None:
+                unresolved.append(f"{simple(mappings.named_class(owner))}.{obf}{descriptor}")
+            else:
+                calls.append(f"{simple(mappings.named_class(owner))}.{name}")
+        elif opcode == "getstatic":
+            ref = field_ref(operand, current)
+            if not ref:
+                continue
+            owner, obf = ref
+            fields.append(f"{simple(mappings.named_class(owner))}.{mappings.named_field(owner, obf)}")
+        elif opcode in LOADS:
+            kind, value = constant(operand)
+            if kind == "int":
+                constants.append(argb_hex(value))
+        elif opcode == "iload_3":
+            arm_uses_tint_index = True
+        elif opcode == "ifeq" and arm_uses_tint_index:
+            tint_index_gate = True
+            arm_uses_tint_index = False
+        elif opcode == "iconst_m1":
+            # A provider returning -1 means "no tint"; that is a fact about the
+            # provider, so record it instead of letting it vanish.
+            returns_missing = True
+    return {"calls": calls, "fields": fields, "constants": constants,
+            "tint_index_gate": tint_index_gate, "returns_missing": returns_missing,
+            "unresolved": unresolved}
+
+
+KIND_ORDER = ("constant", "grass", "grass_constant", "foliage", "foliage_constant",
+              "foliage_evergreen_constant", "foliage_birch_constant", "water",
+              "stem_age", "redstone_power", "tint_index_negative")
+
+CALL_KINDS = {
+    "BiomeColors.getAverageGrassColor": "grass",
+    "BiomeColors.getAverageFoliageColor": "foliage",
+    "BiomeColors.getAverageWaterColor": "water",
+    "GrassColor.getDefaultColor": "grass_constant",
+    "FoliageColor.getDefaultColor": "foliage_constant",
+    "FoliageColor.getEvergreenColor": "foliage_evergreen_constant",
+    "FoliageColor.getBirchColor": "foliage_birch_constant",
+    "RedStoneWireBlock.getColorForPower": "redstone_power",
+}
+
+
+def classify(evidence):
+    """Name a provider from resolved callee names; unknown shapes stay unclassified.
+
+    The labels describe vanilla behaviour; every membership list still comes from
+    the jar. An unrecognised shape is recorded as `unclassified` so a consumer has
+    to notice it rather than guess.
+    """
+    kinds = {CALL_KINDS[call] for call in evidence["calls"] if call in CALL_KINDS}
+    if "StemBlock.AGE" in evidence["fields"]:
+        kinds.add("stem_age")
+    if evidence["tint_index_gate"]:
+        kinds.add("tint_index_negative")
+    if evidence["constants"]:
+        kinds.add("constant")
+    ordered = [kind for kind in KIND_ORDER if kind in kinds]
+    return ordered or ["unclassified"]
+
+
+# The float operands `RedStoneWireBlock` hands to its 16-colour filler, in
+# bytecode order. `--verify` fails if the jar's sequence moves.
+WIRE_FORMULA_FLOATS = [15.0, 0.6, 0.0, 0.4, 0.3, 0.7, 0.5, 0.0, 1.0, 0.6, 0.7, 0.0, 1.0]
+
+
+def wire_tint(bytecode, mappings):
+    """Derive the 16 wire power colours from the jar's own colour filler."""
+    owner = OBF["RedStoneWireBlock"]
+    fillers = []
+    for signature, body in bytecode.methods(owner).items():
+        # javap prints parameter types in source form: `void a(exc[])`.
+        if "static" not in signature or not signature.endswith("(exc[])"):
+            continue
+        floats = [value for value in map(float_constant, body) if value is not None]
+        if floats:
+            fillers.append((signature, body, floats))
+    if len(fillers) != 1:
+        fail(f"expected one wire colour filler, found {len(fillers)}")
+    signature, body, floats = fillers[0]
+    if floats != WIRE_FORMULA_FLOATS:
+        fail(f"wire colour formula drifted: float operands {floats} != "
+             f"{WIRE_FORMULA_FLOATS}")
+    for required in ("fdiv", "fmul", "fadd", "fsub", "invokestatic"):
+        if required not in opcodes(body):
+            fail(f"wire colour formula lost the {required} step")
+    getter_obf = mappings.descriptor_obf(owner, "getColorForPower", "(I)I")
+    packer_obf = channel_packer(bytecode, mappings)
+    references = {(ref[0], ref[1]) for opcode, operand in bytecode.method(owner, getter_obf, "(int)")
+                  if opcode in ("invokestatic", "invokevirtual")
+                  for ref in [method_ref(operand, owner)] if ref}
+    if (OBF["Mth"], packer_obf) not in references:
+        fail("the wire colour getter does not pack through Mth.color")
+    getter = f"{owner}.{mappings.overload_name(owner, getter_obf, '(I)I')}"
+    packer = f"{OBF['Mth']}.{mappings.overload_name(OBF['Mth'], packer_obf, '(FFF)I')}"
+    colours = []
+    for power in range(16):
+        colours.append("#%06X" % wire_colour(power))
+    return {
+        "alpha": 0,
+        "formula": {
+            "factor": "power / 15",
+            "red": "factor * 0.6 + (factor > 0 ? 0.4 : 0.3)",
+            "green": "clamp(factor^2 * 0.7 - 0.5, 0, 1)",
+            "blue": "clamp(factor^2 * 0.6 - 0.7, 0, 1)",
+            "pack": "argb(0, floor(red*255), floor(green*255), floor(blue*255))",
+            "floats": floats,
+        },
+        "getter": getter,
+        "packer": packer,
+        "rgb": colours,
+    }
+
+
+def channel_packer(bytecode, mappings):
+    """The `float,float,float` colour packer in Mth; validated, not assumed.
+
+    Mth.color(int,float,float,float) scales each channel by 255, floors it and
+    ORs the three into an ARGB word behind alpha 0. Both of those steps are read
+    out of the jar here, so a drifted packer fails the extractor instead of
+    silently producing different 8-bit wire colours.
+    """
+    owner = OBF["Mth"]
+    candidates = [signature for signature in bytecode.methods(owner)
+                  if signature.endswith("(float, float, float)")
+                  and mappings.descriptor_names(
+                      owner, signature.split("(")[0].split()[-1], "(FFF)I") == {"color"}]
+    if len(candidates) != 1:
+        fail(f"Mth has {len(candidates)} color(float,float,float) members")
+    body = bytecode.methods(owner)[candidates[0]]
+    scaled = [value for value in map(float_constant, body) if value is not None]
+    if scaled != [255.0, 255.0, 255.0]:
+        fail(f"Mth.color channel scale drifted: {scaled}")
+    calls = [ref for ref in (method_ref(operand, owner) for opcode, operand in body
+                             if opcode == "invokestatic") if ref]
+    floors = (OBF["Mth"], mappings.descriptor_obf(OBF["Mth"], "floor", "(F)I"))
+    if [call[:2] for call in calls].count(floors) != 3:
+        fail("Mth.color does not floor each channel through Mth.floor")
+    if len(calls) != 4:
+        fail(f"Mth.color no longer has four calls: {calls}")
+    if opcodes(body)[0] != "iconst_0":
+        fail("Mth.color no longer packs alpha 0")
+    return candidates[0].split("(")[0].split()[-1]
+
+
+def float32(value):
+    """Round to the nearest IEEE-754 single, which is what the jar computes in."""
+    return struct.unpack("<f", struct.pack("<f", value))[0]
+
+
+def wire_colour(power):
+    """One packed RGB word for a wire power level, in float arithmetic.
+
+    The order and the single-precision rounding follow the bytecode: `i2f`,
+    `fdiv 15.0f`, `fmul/fadd` for red, `fmul/fmul/fsub` + clamp for green and
+    blue, then `f*255f` floored per channel by `Mth.color`. Computing in double
+    precision shifts the last colour by one LSB, so every intermediate is
+    rounded back to a single.
+    """
+    factor = float32(float32(power) / float32(15.0))
+    red = float32(float32(factor * float32(0.6))
+                  + (float32(0.4) if factor > 0.0 else float32(0.3)))
+    square = float32(factor * factor)
+    green = float32(min(max(float32(float32(square * float32(0.7)) - float32(0.5)),
+                            float32(0.0)), float32(1.0)))
+    blue = float32(min(max(float32(float32(square * float32(0.6)) - float32(0.7)),
+                           float32(0.0)), float32(1.0)))
+    return (channel(red) << 16) | (channel(green) << 8) | channel(blue)
+
+
+def channel(component):
+    """`Mth.color`: `Mth.floor(component * 255.0f)` for a non-negative channel."""
+    return int(float32(component * float32(255.0)))
+
+
+# --- resource facts --------------------------------------------------------
+
+def resolve_source(jar, source):
+    """(sprite ids or None, permutations) for one atlas source."""
+    kind = source["type"]
+    if kind == "single":
+        resource = source["resource"]
+        if not jar.has(ASSETS + "textures/" + resource + ".png"):
+            fail(f"atlas single source {resource} has no texture")
+        return [resource], []
+    if kind == "directory":
+        stems = jar.texture_stems(source["source"])
+        if not stems:
+            fail(f"atlas directory source {source['source']} resolved no textures")
+        return [source["prefix"] + stem for stem in stems], []
+    if kind == "paletted_permutations":
+        # The permutation keys are palette names, not sprite ids: the atlas
+        # generates one sprite per (texture, permutation) pair at load time.
+        return None, sorted(source.get("permutations", {}))
+    fail(f"unknown atlas source type {kind}")
+
+
+def atlas_sources(jar):
+    out = {}
+    for member in jar.json_members(ASSETS + "atlases/"):
+        atlas = member[len(ASSETS + "atlases/"):-len(".json")]
+        sources = []
+        total = 0
+        for source in jar.json(member).get("sources", []):
+            resolved, permutations = resolve_source(jar, source)
+            entry = {"type": source["type"]}
+            for key in ("prefix", "source", "resource"):
+                if key in source:
+                    entry[key] = source[key]
+            if resolved is None:
+                entry["permutations"] = permutations
+                entry["sprite_count"] = None
+            else:
+                total += len(resolved)
+                entry["sprite_count"] = len(resolved)
+                # Keep the artifact reviewable: a huge directory source records
+                # the count instead of 1,000+ sprite ids.
+                if len(resolved) <= SPRITE_LIST_LIMIT:
+                    entry["sprites"] = resolved
+            sources.append(entry)
+        out[atlas] = {"sprite_count": total, "sources": sources}
+    if not out:
+        fail("client jar has no atlases")
+    return out
+
+
+def png_size(payload):
+    if payload[:8] != b"\x89PNG\r\n\x1a\n" or payload[12:16] != b"IHDR":
+        fail("not a PNG")
+    return int.from_bytes(payload[16:20], "big"), int.from_bytes(payload[20:24], "big")
+
+
+def animated_sprites(jar):
+    out = {}
+    prefix = ASSETS + "textures/"
+    for member in sorted(jar.members):
+        if not member.startswith(prefix) or not member.endswith(".png.mcmeta"):
+            continue
+        sprite = member[len(prefix):-len(".png.mcmeta")]
+        animation = jar.json(member).get("animation")
+        if not isinstance(animation, dict):
+            continue
+        entry = {"frametime": animation.get("frametime", DEFAULT_FRAMETIME)}
+        if animation.get("interpolate"):
+            entry["interpolate"] = True
+        for key in ("width", "height", "frames"):
+            if key in animation:
+                entry[key] = animation[key]
+        if "frames" in animation:
+            entry["frame_count"] = len(animation["frames"])
+        else:
+            width, image_height = png_size(jar.read(member[:-len(".mcmeta")]))
+            # Without an explicit frame size vanilla uses the smaller sprite
+            # dimension as a square frame, which is what makes 16x512 water a
+            # 32-frame strip.
+            default = min(width, image_height)
+            frame_width = animation.get("width", default)
+            frame_height = animation.get("height", default)
+            if not frame_height or image_height % frame_height or width % frame_width:
+                fail(f"{member}: {width}x{image_height} is not a whole number of "
+                     f"{frame_width}x{frame_height} frames")
+            entry["frame_count"] = image_height // frame_height
+        out[sprite] = entry
+    if not out:
+        fail("client jar has no animated sprites")
+    return out
+
+
+def fluid_sprites(jar):
+    """Fluid textures are the `block/<fluid>_{still,flow}` pairs the jar ships."""
+    pairs = {}
+    for stem in jar.texture_stems("block"):
+        for suffix in ("still", "flow"):
+            if stem.endswith("_" + suffix):
+                pairs.setdefault(stem[:-len(suffix) - 1], set()).add(suffix)
+    out = {}
+    for fluid, found in sorted(pairs.items()):
+        if found != {"still", "flow"}:
+            continue
+        sprites = {suffix: "block/" + fluid + "_" + suffix for suffix in ("still", "flow")}
+        if jar.has(ASSETS + "textures/block/" + fluid + "_overlay.png"):
+            sprites["overlay"] = "block/" + fluid + "_overlay"
+        out[fluid] = {"atlas": "blocks", "sprites": sprites}
+    if not out:
+        fail("no fluid sprite pair found in the client jar")
+    return out
+
+
+def dyed_entity_textures(jar, dyes):
+    """Discover dye-parameterised entity textures and their paths.
+
+    Every `textures/entity/**` stem that contains a dye name as a whole token
+    becomes a `{dye}` template; a template is kept only when it resolves for all
+    sixteen dyes, so the family list is discovered, not declared.
+    """
+    families = {}
+    prefix = ASSETS + "textures/"
+    for stem in jar.texture_stems("entity"):
+        folder, _, base = stem.rpartition("/")
+        # Longest dye wins: `light_gray` must not resolve as `light_{gray}`.
+        best = None
+        for dye in dyes:
+            if base == dye:
+                candidate = "{dye}"
+            elif base.startswith(dye + "_"):
+                candidate = "{dye}_" + base[len(dye) + 1:]
+            elif base.endswith("_" + dye):
+                candidate = base[:-len(dye)] + "{dye}"
+            else:
+                continue
+            if best is None or len(dye) > len(best[1]):
+                best = (candidate, dye)
+        if best is None:
+            continue
+        pattern = "entity/" + (folder + "/" + best[0] if folder else best[0])
+        families.setdefault(pattern, set()).add(best[1])
+    complete = {pattern: found for pattern, found in families.items()
+                if found == set(dyes)}
+    if not complete:
+        fail("no dye-parameterised entity texture family resolved for all 16 dyes")
+    out = {}
+    for pattern in sorted(complete):
+        folder = pattern.rpartition("/")[1]
+        family = (pattern.split("/")[1] if pattern.count("/") > 1 else pattern)
+        by_dye = {}
+        for dye in dyes:
+            sprite = pattern.replace("{dye}", dye)
+            if not jar.has(prefix + sprite + ".png"):
+                fail(f"dyed family {pattern} has no {sprite} texture")
+            by_dye[dye] = sprite
+        out[family] = {"pattern": pattern, "by_dye": by_dye}
+    return out
+
+
+def model_tint_blocks(jar, wanted):
+    """Per-block tintindex facts from the jar's own blockstates and models."""
+    models = {}
+    for member in jar.json_members(ASSETS + "models/"):
+        models["minecraft:" + member[len(ASSETS + "models/"):-len(".json")]] = jar.json(member)
+
+    def tint_indexes(model):
+        found = set()
+        for element in model.get("elements", []):
+            for face in element.get("faces", {}).values():
+                if isinstance(face, dict) and isinstance(face.get("tintindex"), int) \
+                        and face["tintindex"] >= 0:
+                    found.add(face["tintindex"])
+        return found
+
+    def chain(name):
+        seen = []
+        while name and name in models and name not in seen:
+            seen.append(name)
+            name = models[name].get("parent")
+        return seen
+
+    out = {}
+    for member in jar.json_members(ASSETS + "blockstates/"):
+        block = member[len(ASSETS + "blockstates/"):-len(".json")]
+        if block not in wanted:
+            continue
+        refs = set()
+        collect_model_refs(jar.json(member), refs)
+        indexes = set()
+        chains = set()
+        for ref in sorted(refs):
+            for name in chain(ref):
+                indexes |= tint_indexes(models[name])
+                chains.add(name.split(":", 1)[-1])
+        if indexes:
+            out[block] = {"models": sorted(chains), "tintindexes": sorted(indexes)}
+    return out
+
+
+def collect_model_refs(node, out):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key in ("model", "parent") and isinstance(value, str):
+                out.add(value)
+            elif isinstance(value, (dict, list)):
+                collect_model_refs(value, out)
+    elif isinstance(node, list):
+        for value in node:
+            collect_model_refs(value, out)
+
+
+# --- assembly --------------------------------------------------------------
+
+DERIVATION = {
+    "atlas_sources": "resource: assets/minecraft/atlases/*.json resolved against "
+                     "the jar's own texture members",
+    "animated_sprites": "resource: assets/minecraft/textures/**/*.png.mcmeta",
+    "fluid_sprites": "resource: block/<fluid>_{still,flow}.png pairs plus the "
+                     "matching block/<fluid>_overlay.png when present",
+    "mob_effects": "bytecode: MobEffects.<clinit> registration order, MobEffectCategory "
+                   "field identity, and the jar's textures/mob_effect/ icon member",
+    "dyes": "bytecode: DyeColor.<clinit> declaration order",
+    "dyed_entity_textures": "resource: entity/bed, entity/shulker and block/wool texture "
+                            "members intersected with the bytecode dye set",
+    "redstone_wire_tint": "bytecode: the wire block's 16-colour filler and "
+                          "Mth.color(float,float,float) channel packing, evaluated in "
+                          "single precision because that is what the jar computes in",
+    "block_tint_providers": "bytecode: BlockColors.createDefault() registrations and "
+                            "their lambda bodies",
+    "block_tint_models": "resource: blockstates/*.json -> models/**/*.json element "
+                         "tintindex values",
+}
+
+
+# Sections that need the bytecode tier and therefore the pinned mappings input.
+BYTECODE_SECTIONS = ("mob_effects", "dyes", "dyed_entity_textures",
+                     "redstone_wire_tint", "block_tint_providers", "block_tint_models")
+
+
+def block_registry_names():
+    """The registry ids the pinned block table already carries, for cross-checks."""
+    if not BLOCKS_JSON.is_file():
+        fail(f"missing {BLOCKS_JSON.relative_to(ROOT)}; generate it with "
+             "tools/vanilla_data/export_block_registry_assets.py (it cross-checks "
+             "the bytecode tier's block names against the pinned registry)")
+    return {entry["name"].split(":", 1)[-1]
+            for entry in json.loads(BLOCKS_JSON.read_text())}
+
+
+def build(jar_path, mappings_path):
+    payload = Path(jar_path).read_bytes()
+    jar = Jar(payload)
+    facts = {
+        "format": SCHEMA_FORMAT,
+        "minecraft": MC_VERSION,
+        "jar_sha1": CLIENT_JAR_SHA1,
+        "generated_by": EXTRACTOR,
+        "extractor_version": EXTRACTOR_VERSION,
+        "about": (
+            "Visual facts the 1.21.1 client jar itself carries: atlas sources and the "
+            "sprite ids they resolve to, sprite animations, fluid sprites, mob-effect "
+            "icons, dye order, dyed entity textures, the redstone wire power tint, "
+            "BlockColors registrations and per-block model tintindex data. `derivation` "
+            "names the tier of every section: `resource` reads jar members only, "
+            "`bytecode` disassembles the jar's classes with javap and resolves them "
+            "through the pinned official mappings. Nothing here is copied from another "
+            "implementation or from memory."),
+        "atlas_sources": atlas_sources(jar),
+        "animated_sprites": animated_sprites(jar),
+        "fluid_sprites": fluid_sprites(jar),
+        "derivation": DERIVATION,
+    }
+    if mappings_path is None:
+        for section in BYTECODE_SECTIONS:
+            facts[section] = {"unavailable": "bytecode tier skipped (--no-mappings)"}
+        return facts
+    mappings = Mappings(Path(mappings_path).read_text())
+    for named, obf in OBF.items():
+        resolved = mappings.named_class(obf) or ""
+        if not resolved.endswith("." + named):
+            fail(f"mappings resolve {obf} to {resolved!r}, expected ...{named}")
+    facts["mappings_sha256"] = sha256_file(mappings_path)
+    work = Path(tempfile.mkdtemp(prefix="mc-graphics-facts-",
+                                 dir=os.environ.get("TMPDIR") or tempfile.gettempdir()))
+    try:
+        facts.update(bytecode_sections(jar, payload, mappings, work))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    return facts
+
+
+def bytecode_sections(jar, payload, mappings, work):
+    """The bytecode tier: everything that needs the jar's classes and mappings."""
+    facts = {}
+    bytecode = Bytecode(payload, work)
+    dye_rows = enum_constants(bytecode, OBF["DyeColor"], "DyeColor")
+    if len(dye_rows) != 16:
+        fail(f"DyeColor yielded {len(dye_rows)} entries, expected 16")
+    if not all(row["name"] for row in dye_rows):
+        fail("DyeColor constants are missing their serialized names")
+    dyes = [row["name"] for row in dye_rows]
+    category_order = [row["constant"] for row in
+                      enum_constants(bytecode, OBF["MobEffectCategory"], "MobEffectCategory")]
+    icons = set(jar.texture_stems("mob_effect"))
+    effects = mob_effect_entries(bytecode, mappings)
+    missing = sorted({row[0] for row in effects} - icons)
+    if missing:
+        fail(f"effects without an icon texture: {missing}")
+    facts["mob_effects"] = {
+        "atlas": "mob_effects",
+        "category_order": category_order,
+        "entries": [{"id": effect, "sprite": effect, "category": category,
+                     "rgb": rgb_hex(colour)}
+                    for effect, category, colour in effects],
+        "unused_icons": sorted(icons - {row[0] for row in effects}),
+    }
+    facts["dyes"] = {
+        "order": dyes,
+        "entries": [{"id": index, "name": row["name"],
+                     "sRGB": rgb_hex(row["ints"][0]) if row["ints"] else None,
+                     "firework": rgb_hex(row["ints"][1]) if len(row["ints"]) > 1 else None,
+                     "text": rgb_hex(row["ints"][2]) if len(row["ints"]) > 2 else None}
+                    for index, row in enumerate(dye_rows)],
+    }
+    facts["dyed_entity_textures"] = dyed_entity_textures(jar, dyes)
+    facts["redstone_wire_tint"] = wire_tint(bytecode, mappings)
+    registry = block_registry_names()
+    providers = []
+    for lambda_name, block_fields in block_color_registrations(bytecode, mappings):
+        blocks = sorted(mappings.named_field(OBF["Blocks"], field).lower()
+                        for field in block_fields)
+        unknown = [block for block in blocks if block not in registry]
+        if unknown:
+            fail(f"BlockColors names blocks the registry lacks: {unknown}")
+        evidence = lambda_evidence(bytecode.method(OBF["BlockColors"], lambda_name),
+                                   mappings, OBF["BlockColors"])
+        providers.append({"blocks": blocks, "kinds": classify(evidence), **evidence})
+    facts["block_tint_providers"] = sorted(providers,
+                                           key=lambda row: (row["kinds"], row["blocks"]))
+    facts["block_tint_models"] = model_tint_blocks(
+        jar, {block for row in providers for block in row["blocks"]})
+    return facts
+
+
+def render(facts):
+    return json.dumps(facts, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+
+
+def pin_body(facts, rendered):
+    """The tracked digest manifest: what the generator must reproduce."""
+    return {
+        "artifact": ASSET.relative_to(ROOT).as_posix(),
+        "artifact_bytes": len(rendered.encode()),
+        "artifact_sha256": hashlib.sha256(rendered.encode()).hexdigest(),
+        "extractor": EXTRACTOR,
+        "extractor_version": EXTRACTOR_VERSION,
+        "format": SCHEMA_FORMAT,
+        "jar_sha1": facts["jar_sha1"],
+        "mappings_sha256": facts.get("mappings_sha256"),
+        "minecraft": facts["minecraft"],
+        "note": ("Digests only: the generated artifact itself is a local output that "
+                 ".gitignore keeps out of the index, the same as every other "
+                 "assets/**/*_1211* table. tools/vanilla_graphics_facts.py --verify "
+                 "regenerates from the pinned jar and fails when either the artifact "
+                 "or this manifest no longer matches the generator."),
+    }
+
+
+def verify(tracked_text, facts, skip=()):
+    """Compare regenerated facts with the tracked artifact, section by section."""
+    tracked = json.loads(tracked_text)
+    differing = [section for section in sorted(facts)
+                 if section not in skip and tracked.get(section) != facts[section]]
+    for section in differing:
+        print(f"section {section} differs from the tracked artifact", file=sys.stderr)
+    return 0 if not differing else 1
+
+
+def validate(facts):
+    """Invariants that must hold whatever the inputs were, so a hand edit fails."""
+    if facts["jar_sha1"] != CLIENT_JAR_SHA1:
+        fail("artifact jar_sha1 is not the pinned client jar")
+    if len(facts["dyes"]["order"]) != 16:
+        fail("artifact does not carry 16 dyes")
+    if len(facts["mob_effects"]["entries"]) != 39:
+        fail("artifact does not carry 39 mob-effect icons")
+    if sorted(facts["mob_effects"]["category_order"]) != sorted(
+            {"BENEFICIAL", "HARMFUL", "NEUTRAL"}):
+        fail("artifact mob-effect categories are not the vanilla three")
+    if len(facts["redstone_wire_tint"]["rgb"]) != 16:
+        fail("artifact does not carry 16 wire power colours")
+    if len(facts["block_tint_providers"]) != 12:
+        fail("artifact does not carry the 12 BlockColors registrations")
+    for sprite, animation in facts["animated_sprites"].items():
+        if animation["frame_count"] < 1:
+            fail(f"artifact animation {sprite} has no frames")
+    for fluid, entry in facts["fluid_sprites"].items():
+        if set(entry["sprites"]) < {"still", "flow"}:
+            fail(f"artifact fluid {fluid} misses a sprite")
+    return facts
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--jar", type=Path, default=DEFAULT_JAR)
+    parser.add_argument("--mappings", type=Path, default=DEFAULT_MAPPINGS)
+    parser.add_argument("--no-mappings", action="store_true",
+                        help="resource tier only; only valid with --verify/--dump")
+    parser.add_argument("--write", action="store_true",
+                        help="regenerate the local artifact and the tracked pin")
+    parser.add_argument("--verify", action="store_true",
+                        help="regenerate in memory and compare with the tracked artifact")
+    parser.add_argument("--allow-missing-oracle", action="store_true",
+                        help="with --verify: pass when the bytecode tier could not run")
+    parser.add_argument("--dump", metavar="SECTION", help="print one section and exit")
+    args = parser.parse_args(argv)
+    if not (args.write or args.verify or args.dump):
+        parser.error("one of --write, --verify or --dump is required")
+    try:
+        if not args.jar.is_file():
+            fail(f"missing client jar: {args.jar} (set MEGU_VANILLA_CLIENT_JAR)")
+        mappings = None if args.no_mappings else args.mappings
+        if mappings is not None and not Path(mappings).is_file():
+            if args.write:
+                fail(f"missing mappings: {mappings} (set MEGU_VANILLA_MAPPINGS)")
+            mappings = None
+        if args.write and mappings is None:
+            fail("--write needs the bytecode tier: pass --mappings")
+        facts = build(args.jar, mappings)
+        if mappings is not None:
+            validate(facts)
+        rendered = render(facts)
+        if args.dump:
+            print(json.dumps(facts[args.dump], indent=2, sort_keys=True))
+            return 0
+        if args.write:
+            for path, body in ((ASSET, rendered),
+                               (PIN, json.dumps(pin_body(facts, rendered), indent=2,
+                                                sort_keys=True) + "\n")):
+                tmp = path.with_name(path.name + ".tmp")
+                tmp.write_text(body)
+                os.replace(tmp, path)
+            print(f"wrote {ASSET.relative_to(ROOT)} and {PIN.relative_to(ROOT)}")
+            return 0
+        if mappings is None:
+            # The resource tier can still prove the sections it owns, but the
+            # bytecode sections cannot be regenerated, so never call this a pass
+            # silently. The pin covers the whole artifact, so it is not usable here.
+            if ASSET.is_file() and verify(ASSET.read_text(), facts, skip=BYTECODE_SECTIONS):
+                print("resource tier differs from the generated artifact", file=sys.stderr)
+                return 1
+            if args.allow_missing_oracle:
+                print("bytecode tier unverified: no mappings input", file=sys.stderr)
+                return 0
+            print("bytecode tier unverified: pass --allow-missing-oracle to accept",
+                  file=sys.stderr)
+            return 2
+        # The pin is tracked, so a full regeneration must reproduce it; otherwise
+        # the generator changed without the version bump that records it.
+        if not PIN.is_file():
+            fail(f"missing {PIN.relative_to(ROOT)}; run --write once to pin the output")
+        pinned = json.loads(PIN.read_text())
+        if pinned.get("artifact_sha256") != hashlib.sha256(rendered.encode()).hexdigest():
+            print(f"generator output differs from {PIN.relative_to(ROOT)}; rerun "
+                  "--write and bump extractor_version if the change is intended",
+                  file=sys.stderr)
+            return 1
+        if ASSET.is_file():
+            status = verify(ASSET.read_text(), facts)
+            if status:
+                return status
+            print(f"{ASSET.relative_to(ROOT)} and {PIN.relative_to(ROOT)} match the generator")
+        else:
+            print(f"{PIN.relative_to(ROOT)} matches the generator "
+                  f"({ASSET.relative_to(ROOT)} is a local output and is not present)")
+        return 0
+    except FactsError as error:
+        print(f"vanilla_graphics_facts: {error}", file=sys.stderr)
+        return 2
+    except OSError as error:
+        print(f"vanilla_graphics_facts: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

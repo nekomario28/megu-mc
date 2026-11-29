@@ -26,6 +26,15 @@ FORMAT = r'format!\s*\(\s*"minecraft:\{[^"\n]*"\s*(?:,\s*[^()]*)?\)'
 FORCED = re.compile(r'(?:' + FORMAT + r'\s*(?:==|!=)|(?:==|!=)\s*' + FORMAT
                     + r'|\.contains\s*\(\s*' + FORMAT + r')')
 HINT = 'Use registry facts, #tags, or texture/property derivation instead of hardcoding mod IDs'
+# A run of adjacent string literals split only by punctuation is a table; when
+# four or more of them are vanilla content identifiers, the table is hand-written
+# content no matter what it is assigned to.
+VOCABULARY = Path('assets/vanilla_graphics_facts_1211.json')
+TABLE_MIN = 4
+TABLE_HINT = ('Load assets/vanilla_graphics_facts_1211.json (or the registry it '
+              'mirrors) instead of a literal table of vanilla identifiers')
+PLAIN = re.compile(r'"(?P<value>[^"\\]*)"$')
+GAP = re.compile(r'[\s,;:()\[\]{}|=>&+\-*/%^~?#.\d]*$')
 
 
 def blank(text):
@@ -182,8 +191,56 @@ def generic(path):
     return path in GENERIC_FILES or path.startswith(GENERIC_PREFIXES)
 
 
-def audit(root, baseline, trap_baseline=None, bootstrap=False):
+def vanilla_vocabulary(root):
+    """Content identifiers the generated graphics facts already carry.
+
+    The guard reads its vocabulary from the artifact instead of keeping a list of
+    its own, so a new vanilla effect or dye cannot silently fall outside the
+    rule. A present-but-malformed artifact fails closed; an absent one disables
+    the rule and is reported as `vocabulary: "absent"`.
+    """
+    path = root / VOCABULARY
+    if not path.is_file():
+        return None
+    try:
+        facts = json.loads(path.read_text(encoding='utf-8'))
+        words = {entry['id'] for entry in facts['mob_effects']['entries']}
+        words |= set(facts['dyes']['order'])
+    except (KeyError, TypeError, AttributeError, json.JSONDecodeError) as error:
+        raise ValueError(f'{VOCABULARY} has no usable vocabulary: {error}') from None
+    return {word for word in words if isinstance(word, str) and word}
+
+
+def literal_tables(visible, literals, vocabulary):
+    """[(offset, matched values)] for runs of adjacent vanilla identifier literals."""
+    chunks = []
+    run = []
+    for start, end, literal in literals:
+        if run and not GAP.match(visible[run[-1][1]:start]):
+            chunks.append(run)
+            run = []
+        run.append((start, end, literal))
+    if run:
+        chunks.append(run)
+    tables = []
+    for chunk in chunks:
+        if len(chunk) < TABLE_MIN:
+            continue
+        hits = []
+        for _, _, literal in chunk:
+            match = PLAIN.match(literal)
+            value = match.group('value') if match else None
+            if value in vocabulary:
+                hits.append(value)
+        if len(hits) >= TABLE_MIN:
+            tables.append((chunk[0][0], hits))
+    return tables
+
+
+def audit(root, baseline, trap_baseline=None, table_baseline=None, bootstrap=False):
     trap_baseline = trap_baseline or {}
+    table_baseline = table_baseline or {}
+    vocabulary = vanilla_vocabulary(root)
     dirs = ('src', 'client-port/src', 'client-gpu/src', 'client-app/src',
             'mod-adapter-core/src', 'mod-offload/src', 'server-files/src', 'proto/src',
             'client-kernel/src', 'wasm-mod-runtime/src', 'core/src', 'state-store/src')
@@ -192,6 +249,7 @@ def audit(root, baseline, trap_baseline=None, bootstrap=False):
     findings = []
     counts = {}
     trap_counts = {}
+    table_counts = {}
     improvements = []
     scanned = 0
     for file in paths(root, dirs):
@@ -220,6 +278,19 @@ def audit(root, baseline, trap_baseline=None, bootstrap=False):
                                          line=line, literal=literal, hint=HINT))
             elif len(occurrences) < limit:
                 improvements.append(dict(file=path, current=len(occurrences), baseline=limit))
+        if vocabulary is not None and path.startswith(spread_dirs) and not path.endswith('_tests.rs'):
+            tables = literal_tables(visible, literals, vocabulary)
+            table_counts[path] = len(tables)
+            limit = table_baseline.get(path, 0)
+            if len(tables) > limit and not bootstrap:
+                for offset, hits in tables[limit:]:
+                    line = text.count('\n', 0, offset) + 1
+                    findings.append(dict(rule='vanilla_identifier_table', file=path,
+                                         line=line, literal=', '.join(hits[:4]),
+                                         hint=TABLE_HINT))
+            elif len(tables) < limit:
+                improvements.append(dict(file=path, current=len(tables), baseline=limit,
+                                         rule='vanilla_identifier_table'))
         if path.startswith(TRAP_PREFIXES):
             traps = []
             if not path.endswith('_tests.rs'):
@@ -241,13 +312,19 @@ def audit(root, baseline, trap_baseline=None, bootstrap=False):
         if path not in trap_counts and limit:
             improvements.append(dict(file=path, current=0, baseline=limit,
                                      rule='vanilla_only_namespace_suffix_trap'))
+    for path, limit in table_baseline.items():
+        if path not in table_counts and limit:
+            improvements.append(dict(file=path, current=0, baseline=limit,
+                                     rule='vanilla_identifier_table'))
     for path, limit in baseline.items():
         if path not in counts and limit:
             improvements.append(dict(file=path, current=0, baseline=limit))
     findings.sort(key=lambda f: (f['file'], f['line'], f['rule']))
     return dict(ok=not findings, files_scanned=scanned, findings=findings,
                 improvements=improvements, counts={p: n for p, n in sorted(counts.items()) if n},
-                namespace_traps={p: n for p, n in sorted(trap_counts.items()) if n})
+                namespace_traps={p: n for p, n in sorted(trap_counts.items()) if n},
+                vanilla_tables={p: n for p, n in sorted(table_counts.items()) if n},
+                vocabulary='absent' if vocabulary is None else len(vocabulary))
 
 
 def main(argv=None):
@@ -265,22 +342,38 @@ def main(argv=None):
             data = json.loads(baseline_path.read_text(encoding='utf-8'))
             baseline = data['counts']
             traps = data['namespace_traps']
+            tables = data.get('vanilla_tables', {})
             if any(not isinstance(table, dict) or any(not isinstance(k, str) or
                     type(v) is not int or v < 0 for k, v in table.items())
-                   for table in (baseline, traps)):
+                   for table in (baseline, traps, tables)):
                 raise ValueError('baseline counts must be nonnegative integers by file')
         elif args.update_baseline:
             baseline = {}
             traps = {}
+            tables = {}
         else:
             raise ValueError(f'missing baseline: {baseline_path}')
-        report = audit(root, baseline, traps, bootstrap=not baseline_path.exists())
-        if args.update_baseline and report['ok']:
-            # Existing ceilings may only be lowered, never raised.
-            new = {p: min(n, baseline.get(p, n)) for p, n in report['counts'].items()}
+        report = audit(root, baseline, traps, tables, bootstrap=not baseline_path.exists())
+        # A baseline that predates the table rule may be seeded with it; every
+        # other ceiling still only moves down.
+        seeding = baseline_path.exists() and 'vanilla_tables' not in data
+        if args.update_baseline and (report['ok'] or seeding):
             baseline_path.parent.mkdir(parents=True, exist_ok=True)
-            new_traps = {p: min(n, traps.get(p, n)) for p, n in report['namespace_traps'].items()}
-            baseline_path.write_text(json.dumps({'counts': new, 'namespace_traps': new_traps}, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+            if report['ok']:
+                # Existing ceilings may only be lowered, never raised.
+                new = {p: min(n, baseline.get(p, n)) for p, n in report['counts'].items()}
+                new_traps = {p: min(n, traps.get(p, n))
+                             for p, n in report['namespace_traps'].items()}
+            else:
+                # Seeding the table rule must not touch the ceilings it found
+                # already failing; those stay exactly as the human set them.
+                new, new_traps = baseline, traps
+            new_tables = {p: min(n, tables.get(p, n))
+                          for p, n in report['vanilla_tables'].items()}
+            baseline_path.write_text(json.dumps({'counts': new, 'namespace_traps': new_traps,
+                                                 'vanilla_tables': new_tables},
+                                                indent=2, sort_keys=True) + '\n',
+                                     encoding='utf-8')
             report['improvements'] = []
     except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as error:
         print(f'hardcode guard: {error}', file=sys.stderr)
