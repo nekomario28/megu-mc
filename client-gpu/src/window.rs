@@ -79,8 +79,9 @@ use megu_proto::seamless_portal::{
     decode_seamless_portal_packet,
 };
 use megu_ui::container_screen::{
-    ContainerScreenState, ContainerSlotHotkey, DragState, InventorySortState, MenuScreenSchema,
-    MerchantOfferView, SlotDef, SlotKind, UiItemStack, WorkstationAction, menu_schema_or_generic,
+    ContainerScreenState, ContainerSlotHotkey, DragState, GuiSpace, InventorySortState,
+    MenuScreenSchema, MerchantOfferView, SlotDef, SlotKind, UiItemStack, WorkstationAction,
+    menu_schema_or_generic,
 };
 use megu_ui::draw::tessellate_draw_list;
 use megu_ui::draw::{UiColor, UiCommand, UiDrawList, UiRect, text_width};
@@ -470,7 +471,7 @@ pub const PLAYER_INVENTORY_MENU_ID: u32 = u32::MAX;
 /// 2x2 grid + 4 armor + offhand as "container" slots, then the standard
 /// 27+9 region `inventory_start = 9` describes.
 static PLAYER_INVENTORY_SLOTS: [SlotDef; 10] = [
-    SlotDef::new(0, 144, 36, SlotKind::Output),
+    SlotDef::new(0, 154, 28, SlotKind::Output),
     SlotDef::new(1, 98, 18, SlotKind::Input),
     SlotDef::new(2, 116, 18, SlotKind::Input),
     SlotDef::new(3, 98, 36, SlotKind::Input),
@@ -9071,40 +9072,48 @@ impl GpuApp {
                         return true;
                     }
                 }
-                let panel = screen.layout(w, h).panel;
+                // One coordinate owner for the whole screen: the panel, the
+                // station controls, the slot hit test and the click routing
+                // all resolve in `GuiSpace`'s GUI units, so a click lands on
+                // the well it visually points at at every gui scale.
+                let Some(space) =
+                    GuiSpace::from_physical(w, h, self.ui.effective_scale(h as u32))
+                else {
+                    return true;
+                };
+                let (lx, ly) = space.to_logical_point(mx, my);
+                let viewport = (space.logical_w(), space.logical_h());
                 let before = (
                     screen.rename_focused,
                     screen.beacon_primary,
                     screen.beacon_secondary,
                     screen.selected_trade_index,
                 );
-                let workstation_action = screen.click_at(mx, my, w, h);
+                let workstation_action = screen.click_at_device(space, mx, my, button_id);
                 let after = (
                     screen.rename_focused,
                     screen.beacon_primary,
                     screen.beacon_secondary,
                     screen.selected_trade_index,
                 );
-                let menu_id = screen.schema().menu_id;
+                let layout = screen.layout(viewport.0, viewport.1);
+                let panel = layout.panel;
                 let rename_hit = screen
-                    .rename_input_rect(w, h)
-                    .is_some_and(|rect| rect.contains(mx, my));
-                let merchant_row_hit = menu_id == 19
-                    && (panel.x + 12..panel.x + 108).contains(&mx)
-                    && (panel.y + 22..panel.y + 134).contains(&my);
-                let beacon_control_hit = menu_id == 9
-                    && (panel.x + 4..panel.x + 204).contains(&mx)
-                    && (panel.y + 20..panel.y + 142).contains(&my);
+                    .rename_input_rect(viewport.0, viewport.1)
+                    .is_some_and(|rect| rect.contains(lx, ly));
+                // The same button rects the painter draws swallow a control
+                // click that produced no workstation action (beacon tiers,
+                // merchant rows, recipe cells), so it never falls through to
+                // the slot underneath.
+                let station_control_hit = layout.buttons.iter().any(|b| b.rect.contains(lx, ly));
                 if let Some(action) = workstation_action {
                     self.dispatch_workstation_action(action);
                     return true;
                 }
-                if before != after || rename_hit || merchant_row_hit || beacon_control_hit {
+                if before != after || rename_hit || station_control_hit {
                     return true;
                 }
-                let layout = screen.layout(w, h);
-                if let Some(hit) = layout.slots.iter().find(|slot| slot.rect.contains(mx, my)) {
-                    let slot_index = hit.index;
+                if let Some(slot_index) = screen.slot_at_device(space, mx, my) {
                     if button_id == 2 {
                         if self.live.as_ref().is_some_and(|live| live.game_mode == 1) {
                             if let (Some(live), Some(stack)) = (
@@ -9158,7 +9167,7 @@ impl GpuApp {
                         .as_ref()
                         .is_some_and(|stack| !stack.is_empty())
                         && self.gui_modifiers & 3 == 0
-                        && !panel.contains(mx, my)
+                        && !panel.contains(lx, ly)
                     {
                         if let Some(action) = screen.drag_start(-999, button_id) {
                             if let Some(live) = &mut self.live {
@@ -9185,7 +9194,7 @@ impl GpuApp {
                             Self::forward_click_action(live, action);
                         }
                     }
-                } else if let Some(hit) = layout.buttons.iter().find(|b| b.rect.contains(mx, my)) {
+                } else if let Some(hit) = layout.buttons.iter().find(|b| b.rect.contains(lx, ly)) {
                     let id = hit.id;
                     if let Some(action) = screen.button_click(id) {
                         if let Some(live) = &mut self.live {
@@ -9196,7 +9205,7 @@ impl GpuApp {
                             live.play_ui_click();
                         }
                     }
-                } else if !panel.contains(mx, my) {
+                } else if !panel.contains(lx, ly) {
                     let action = if screen
                         .cursor
                         .as_ref()
@@ -9615,18 +9624,17 @@ impl GpuApp {
             .as_ref()
             .map(|a| (a.size.width as f32, a.size.height as f32))
             .unwrap_or((0.0, 0.0));
-        let layout = screen.layout(w, h);
-        let hovered = layout
-            .slots
-            .iter()
-            .find(|slot| slot.rect.contains(mx, my))
-            .map(|slot| (slot.index, usize::from(slot.index.max(0) as u16)));
-        screen.hover(hovered.map(|(_, index)| index));
+        // Hover uses the same `GuiSpace` mapping as painting and clicking: the
+        // physical pointer is divided by the frame's integer GUI scale before
+        // it is compared against the GUI-unit slot rects.
+        let hovered = GuiSpace::from_physical(w, h, self.ui.effective_scale(h as u32))
+            .and_then(|space| screen.slot_at_device(space, mx, my));
+        screen.hover(hovered.map(|index| usize::from(index.max(0) as u16)));
         if !self.container_suspended_for_recipe && (self.gui_left_held || self.gui_right_held) {
             if let Some(DragState { slots, .. }) = screen.drag_mode.as_ref() {
                 // The drag is armed: entering a new slot paints it into the
                 // quick-craft set (`click_mode` mode 5 handles dedup).
-                if let Some(&(slot_index, _)) = hovered.as_ref() {
+                if let Some(slot_index) = hovered {
                     if !slots.contains(&slot_index) {
                         if let Some(action) =
                             screen.drag_over(slot_index, if self.gui_right_held { 1 } else { 0 })
@@ -11218,15 +11226,20 @@ impl GpuApp {
 
     fn build_container_overlay(&mut self, [w, h]: [u32; 2]) {
         // Server-driven container screen draws above the HUD — the
-        // `Overlay` layer in the retained cache.
+        // `Overlay` layer in the retained cache. The whole frame goes through
+        // `GuiSpace` so the panel is laid out in vanilla's GUI units and only
+        // the finished command list is scaled to device pixels.
+        let Some(space) = GuiSpace::from_physical(w as f32, h as f32, self.ui.effective_scale(h))
+        else {
+            return;
+        };
         if let Some(screen) = self
             .container_screen
             .as_ref()
             .filter(|_| !self.container_suspended_for_recipe)
         {
-            screen.render_with_atlas(
-                w as f32,
-                h as f32,
+            screen.render_device(
+                space,
                 self.own_inventory_open.then_some(u32::MAX),
                 &self.gui_sprite_atlas,
                 &mut self.ui_overlay_list,
@@ -11235,7 +11248,7 @@ impl GpuApp {
             // right — only when the QoL toggle is on and both columns
             // fit without overlapping the container panel.
             if self.ui.settings.qol.recipe_overlay_enabled {
-                let panel = screen.panel_rect(w as f32, h as f32);
+                let panel = screen.panel_rect_device(space);
                 if let Some((overlay, regions)) = self.ui.recipe_browser.render_overlay(w, h, panel)
                 {
                     self.ui_overlay_list.commands.extend(overlay.commands);

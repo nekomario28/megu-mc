@@ -38,7 +38,7 @@ fn click_container_pos(
     y: i32,
 ) -> Option<WorkstationAction> {
     let panel = state.panel_rect(800.0, 600.0);
-    state.click_at(panel.x + 4 + x, panel.y + 4 + y, 800.0, 600.0)
+    state.click_at(panel.x + x, panel.y + y, 800.0, 600.0)
 }
 
 #[test]

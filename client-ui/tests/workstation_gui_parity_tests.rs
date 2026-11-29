@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
 use megu_client_ui::container_screen::{
-    menu_schema, ContainerScreenState, MerchantOfferView, WorkstationAction, ALL_VANILLA_MENUS,
+    menu_schema, ContainerScreenState, GuiSpace, MerchantOfferView, WorkstationAction,
+    ALL_VANILLA_MENUS,
 };
-use megu_client_ui::draw::{text_height, text_width, UiCommand, UiDrawList, UiRect};
+use megu_client_ui::draw::{GuiSpriteAtlas, UiCommand, UiDrawList, UiRect, text_height, text_width};
 use megu_client_ui::hud_widgets::{HudAuxiliaryState, HudSnapshot, HudWidgetsRenderer};
+use megu_core::ui_contract::compute_gui_scale;
 
 const RESOLUTIONS: [(u32, u32); 5] = [
     (854, 480),
@@ -407,8 +409,8 @@ fn crafter_empty_slots_toggle_and_nonempty_slots_reject() {
             .find(|s| s.index == slot as i16)
             .unwrap();
         state.click_at(
-            panel.x + 4 + def.x + 8,
-            panel.y + 4 + def.y + 8,
+            panel.x + def.x + 8,
+            panel.y + def.y + 8,
             1280.0,
             720.0,
         )
@@ -517,19 +519,22 @@ fn lectern_buttons_emit_clicks_and_display_page_number() {
 }
 
 #[test]
-fn scaled_workstation_clicks_use_scaled_layout_coordinates() {
-    for scale in 1..=4 {
+fn scaled_workstation_clicks_use_gui_unit_layout() {
+    for scale in 1..=4u32 {
         let mut state = ContainerScreenState::new(menu_schema(13).unwrap(), 1, 1, "Enchanting");
         state.set_property(2, 5);
-        let layout = state.layout_scaled(1920.0, 1080.0, scale as f32);
+        let space = GuiSpace::from_physical(1920.0, 1080.0, scale).unwrap();
+        let layout = state.layout(space.logical_w(), space.logical_h());
         let rect = layout.buttons.iter().find(|b| b.id == 2).unwrap().rect;
+        // The button is authored in GUI units; the pointer arrives in device
+        // pixels, so the click goes through the one owner in both directions.
+        let painted = space.to_device_rect(rect);
         assert_eq!(
-            state.click_at_scaled(
-                rect.x + rect.w as i32 / 2,
-                rect.y + rect.h as i32 / 2,
-                1920.0,
-                1080.0,
-                scale as f32
+            state.click_at_device(
+                space,
+                painted.x + painted.w as i32 / 2,
+                painted.y + painted.h as i32 / 2,
+                0
             ),
             Some(WorkstationAction::ClickButton(2))
         );
@@ -540,7 +545,11 @@ fn scaled_workstation_clicks_use_scaled_layout_coordinates() {
 fn all_menus_fit_and_keep_hitboxes_disjoint_at_all_requested_scales() {
     for schema in &ALL_VANILLA_MENUS {
         for (width, height) in RESOLUTIONS {
-            for scale in 1..=4 {
+            // Only scales vanilla would actually select for this framebuffer:
+            // `calculateScale` never lands on a scale whose GUI units fall
+            // below 320x240, so a container panel always fits the GUI grid.
+            for requested in 0..=4 {
+                let scale = compute_gui_scale(width, height, requested);
                 let mut state = ContainerScreenState::new(schema, 7, 19, schema.name);
                 if schema.menu_id == 19 {
                     state.set_merchant_offers(
@@ -562,9 +571,10 @@ fn all_menus_fit_and_keep_hitboxes_disjoint_at_all_requested_scales() {
                         (0..29).map(|i| format!("minecraft:cut_{i}")).collect(),
                     );
                 }
-                let logical_w = (width as f32 / scale as f32).ceil() as i32;
-                let logical_h = (height as f32 / scale as f32).ceil() as i32;
-                let layout = state.layout_scaled(width as f32, height as f32, scale as f32);
+                let space = GuiSpace::from_physical(width as f32, height as f32, scale).unwrap();
+                let logical_w = space.logical_w() as i32;
+                let logical_h = space.logical_h() as i32;
+                let layout = state.layout(space.logical_w(), space.logical_h());
                 assert!(
                     layout.panel.x >= 0
                         && layout.panel.y >= 0
@@ -636,15 +646,15 @@ fn all_menus_fit_and_keep_hitboxes_disjoint_at_all_requested_scales() {
                     }
                 }
                 let mut draw = UiDrawList::new();
-                state.render_scaled(width as f32, height as f32, scale as f32, &mut draw);
+                state.render_device(space, None, &GuiSpriteAtlas::default(), &mut draw);
                 for command in &draw.commands {
                     if let Some(rect) = command_rect(command) {
                         assert!(
                             rect.x >= 0
                                 && rect.y >= 0
-                                && rect.right() <= logical_w
-                                && rect.bottom() <= logical_h,
-                            "{} draw command outside at scale {}: {command:?}",
+                                && rect.right() <= width as i32
+                                && rect.bottom() <= height as i32,
+                            "{} draw command outside the framebuffer at scale {}: {command:?}",
                             schema.name,
                             scale
                         );

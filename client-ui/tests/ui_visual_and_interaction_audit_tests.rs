@@ -1992,14 +1992,13 @@ fn container_player_inventory_uses_non_overlapping_vanilla_slot_pitches() {
                 assert_eq!(slot.rect.h, SLOT_SIZE as u32, "{context}");
                 assert_eq!(
                     slot.rect.x,
-                    layout.panel.x + 4 + i32::from(schema.inventory_origin_x) + column * SLOT_SIZE,
+                    layout.panel.x + i32::from(schema.inventory_origin_x) + column * SLOT_SIZE,
                     "{context}, slot {}",
                     slot.index
                 );
                 assert_eq!(
                     slot.rect.y,
                     layout.panel.y
-                        + 4
                         + i32::from(schema.inventory_origin_y)
                         + row * SLOT_SIZE
                         + hotbar_gap,

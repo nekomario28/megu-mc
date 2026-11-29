@@ -73,12 +73,15 @@ fn every_vanilla_menu_schema_lays_out_and_renders() {
             assert!(panel.w > 0 && panel.h > 0);
             for (i, a) in layout.slots.iter().enumerate() {
                 let r = a.rect;
+                // Slot origins are vanilla's absolute `Slot.x/y`, so a slot may
+                // touch the panel edge (the lectern's unpainted (0, 0) slot)
+                // but never leave it.
                 assert!(
-                    r.x > panel.x
-                        && r.y > panel.y
-                        && r.right() < panel.right()
-                        && r.bottom() < panel.bottom(),
-                    "menu {menu_id} slot {} rect {r:?} not strictly inside panel {panel:?}",
+                    r.x >= panel.x
+                        && r.y >= panel.y
+                        && r.right() <= panel.right()
+                        && r.bottom() <= panel.bottom(),
+                    "menu {menu_id} slot {} rect {r:?} not inside panel {panel:?}",
                     a.index
                 );
                 for b in layout.slots.iter().skip(i + 1) {
@@ -218,7 +221,8 @@ fn horse_screen(slot_count: i32) -> ContainerScreenState {
     ContainerScreenState::new(kind.schema().expect("mount schema"), 7, 0, "Horse")
 }
 
-/// GUI-space offset of a slot rect inside its panel (strips `CONTENT_PAD`).
+/// GUI-space offset of a slot rect inside its panel — vanilla's absolute
+/// `Slot.x/y`, with no content inset in between.
 fn slot_offset(screen: &ContainerScreenState, index: i16) -> (i32, i32) {
     let layout = screen.layout(800.0, 600.0);
     let slot = layout
@@ -226,10 +230,7 @@ fn slot_offset(screen: &ContainerScreenState, index: i16) -> (i32, i32) {
         .iter()
         .find(|s| s.index == index)
         .unwrap_or_else(|| panic!("missing slot {index}"));
-    (
-        slot.rect.x - layout.panel.x - 4,
-        slot.rect.y - layout.panel.y - 4,
-    )
+    (slot.rect.x - layout.panel.x, slot.rect.y - layout.panel.y)
 }
 
 #[test]

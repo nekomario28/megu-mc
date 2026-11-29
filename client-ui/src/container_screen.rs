@@ -19,13 +19,162 @@ use crate::vanilla_widgets::{draw_vanilla_arrow, draw_vanilla_ghost_item, toolti
 
 pub const VANILLA_MENU_COUNT: usize = 25;
 pub const SLOT_SIZE: i32 = 18;
-const CONTENT_PAD: i32 = 4;
 const EMPTY_SLOT_INDEX: i16 = -999;
 const PLAYER_INVENTORY_COLS: i16 = 9;
 const PLAYER_INVENTORY_ROWS: i16 = 3;
 const PLAYER_INVENTORY_SIZE: i16 = PLAYER_INVENTORY_COLS * PLAYER_INVENTORY_ROWS;
 const PLAYER_HOTBAR_GAP: i32 = 4;
 const PLAYER_HOTBAR_OFFSET: i32 = PLAYER_INVENTORY_ROWS as i32 * SLOT_SIZE + PLAYER_HOTBAR_GAP;
+
+/// The container screen's single GUI-coordinate owner.
+///
+/// Vanilla `fot` (`AbstractContainerScreen`) never paints in framebuffer
+/// pixels: `aT_()` centers the panel inside the *gui-scaled* viewport
+/// (`leftPos = (guiScaledWidth - imageWidth) / 2`) and every rectangle then
+/// rides the `guiScale` projection. Megu's UI pipeline is device-pixel —
+/// [`UiRect`] tessellates 1:1 (`tessellate_draw_list_full_into` ignores its
+/// viewport arguments) — so exactly one seam converts, and this type is it.
+///
+/// The painter asks for [`Self::logical_w`]/[`Self::logical_h`] and maps its
+/// finished list back with [`Self::to_device_rect`]; the pointer is mapped in
+/// with [`Self::to_logical_point`] before any hit test. Both directions are
+/// methods of the same value, so the panel a player sees and the slot a click
+/// lands on cannot drift apart. The pre-fix code handed the raw framebuffer to
+/// the painter *as if* it were gui-scaled, which shrinks the whole panel to
+/// `1/guiScale` of vanilla's size and leaves the text at 9 physical pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuiSpace {
+    logical_w: i32,
+    logical_h: i32,
+    physical_w: i32,
+    physical_h: i32,
+    scale: i32,
+}
+
+impl GuiSpace {
+    /// Physical framebuffer plus vanilla's integer GUI scale
+    /// (`Window.calculateScale` / [`megu_core::ui_contract::compute_gui_scale`]).
+    ///
+    /// `None` for a degenerate viewport — the same guard the painter already
+    /// applies, so an uninitialized window never invents a coordinate space.
+    pub fn from_physical(physical_w: f32, physical_h: f32, gui_scale: u32) -> Option<Self> {
+        if !physical_w.is_finite()
+            || !physical_h.is_finite()
+            || physical_w <= 0.0
+            || physical_h <= 0.0
+        {
+            return None;
+        }
+        let scale = (gui_scale as i32).max(1);
+        let physical_w = physical_w as i32;
+        let physical_h = physical_h as i32;
+        // Vanilla: `guiScaledWidth = ceil(width / guiScale)`.
+        let logical_w = (physical_w + scale - 1).div_euclid(scale);
+        let logical_h = (physical_h + scale - 1).div_euclid(scale);
+        Some(Self {
+            logical_w: logical_w.max(1),
+            logical_h: logical_h.max(1),
+            physical_w,
+            physical_h,
+            scale,
+        })
+    }
+
+    /// GUI-unit viewport width (`fot.m`), the space the panel centers inside.
+    pub const fn logical_w(self) -> f32 {
+        self.logical_w as f32
+    }
+
+    /// GUI-unit viewport height (`fot.n`).
+    pub const fn logical_h(self) -> f32 {
+        self.logical_h as f32
+    }
+
+    /// Physical pointer position → GUI-unit point (`fot` mouse coordinates).
+    pub const fn to_logical_point(self, x: i32, y: i32) -> (i32, i32) {
+        (x.div_euclid(self.scale), y.div_euclid(self.scale))
+    }
+
+    /// GUI-unit rectangle → device pixels for the device-pixel pipeline.
+    ///
+    /// The right/bottom edges are clipped at the framebuffer exactly as the
+    /// GPU viewport would clip them: `guiScaledWidth` rounds *up*, so the GUI
+    /// grid can be a pixel wider than the framebuffer at non-multiple sizes.
+    /// `x`/`y` are left alone (vanilla lets `leftPos` go negative and clips the
+    /// blit) — this is not the retired viewport *clamp*.
+    pub fn to_device_rect(self, rect: UiRect) -> UiRect {
+        let s = self.scale;
+        let x = rect.x.saturating_mul(s);
+        let y = rect.y.saturating_mul(s);
+        let right = x.saturating_add(rect.w.saturating_mul(s as u32) as i32);
+        let bottom = y.saturating_add(rect.h.saturating_mul(s as u32) as i32);
+        UiRect::new(
+            x,
+            y,
+            right.min(self.physical_w).saturating_sub(x).max(0) as u32,
+            bottom.min(self.physical_h).saturating_sub(y).max(0) as u32,
+        )
+    }
+
+    /// One GUI-unit command → its device-pixel equivalent.
+    ///
+    /// Text keeps its glyph grid: vanilla's projection scales the whole GUI, so
+    /// a GUI-unit glyph becomes `scale` physical pixels wide, not a re-laid-out
+    /// string.
+    fn to_device_command(self, command: UiCommand) -> UiCommand {
+        match command {
+            UiCommand::FillRect { rect, color } => UiCommand::FillRect {
+                rect: self.to_device_rect(rect),
+                color,
+            },
+            UiCommand::BorderRect {
+                rect,
+                color,
+                thickness,
+            } => UiCommand::BorderRect {
+                rect: self.to_device_rect(rect),
+                color,
+                thickness: thickness.saturating_mul(self.scale as u32),
+            },
+            UiCommand::ProgressBar {
+                rect,
+                fraction,
+                fill,
+                back,
+                border,
+            } => UiCommand::ProgressBar {
+                rect: self.to_device_rect(rect),
+                fraction,
+                fill,
+                back,
+                border,
+            },
+            UiCommand::ItemIcon { rect, item_id } => UiCommand::ItemIcon {
+                rect: self.to_device_rect(rect),
+                item_id,
+            },
+            UiCommand::Sprite { rect, sprite } => UiCommand::Sprite {
+                rect: self.to_device_rect(rect),
+                sprite,
+            },
+            UiCommand::Text {
+                x,
+                y,
+                scale,
+                color,
+                text,
+                shadow,
+            } => UiCommand::Text {
+                x: x.saturating_mul(self.scale),
+                y: y.saturating_mul(self.scale),
+                scale: scale.saturating_mul(self.scale as u32),
+                color,
+                text,
+                shadow,
+            },
+        }
+    }
+}
 
 /// Row-major slot-grid geometry in unscaled GUI pixels.
 ///
@@ -685,7 +834,7 @@ pub static ALL_VANILLA_MENUS: [MenuScreenSchema; VANILLA_MENU_COUNT] = [
         s
     },
     {
-        let mut s = standard_schema(18, "minecraft:loom", 256.0, 166.0, &LOOM_SLOTS, 4, 40);
+        let mut s = standard_schema(18, "minecraft:loom", 176.0, 166.0, &LOOM_SLOTS, 4, 40);
         s.buttons = LOOM_BUTTONS;
         s
     },
@@ -1385,7 +1534,7 @@ impl ContainerScreenState {
     pub fn rename_input_rect(&self, viewport_w: f32, viewport_h: f32) -> Option<UiRect> {
         (self.schema.menu_id == 8).then(|| {
             let p = self.panel_rect(viewport_w, viewport_h);
-            UiRect::new(p.x + CONTENT_PAD + 29, p.y + CONTENT_PAD + 27, 96, 12)
+            UiRect::new(p.x + 29, p.y + 27, 96, 12)
         })
     }
 
@@ -1479,7 +1628,7 @@ impl ContainerScreenState {
         std::mem::take(&mut self.beacon_close_requested)
     }
 
-    /// Route a workstation click in the coordinate space produced by `layout`.
+    /// Route a workstation click in the GUI-unit space produced by [`Self::layout`].
     pub fn click_at(
         &mut self,
         x: i32,
@@ -1493,9 +1642,10 @@ impl ContainerScreenState {
     /// Button-aware workstation click routing. `button == 0` is left click;
     /// crafter slot toggles are valid for that button only.
     ///
-    /// Every station branch works in the content-box-local space of
-    /// [`Self::panel_rect`] plus [`CONTENT_PAD`], the same space its chrome
-    /// and [`Self::layout`] rects use.
+    /// Every station branch works in the panel-local GUI space of
+    /// [`Self::panel_rect`], the same space its chrome and [`Self::layout`]
+    /// rects use. `x`/`y` are GUI-unit coordinates (device pixels go through
+    /// [`Self::click_at_device`]).
     pub fn click_at_with_button(
         &mut self,
         x: i32,
@@ -1513,7 +1663,7 @@ impl ContainerScreenState {
             self.rename_focused = false;
         }
         let panel = self.panel_rect(viewport_w, viewport_h);
-        let (lx, ly) = (x - panel.x - CONTENT_PAD, y - panel.y - CONTENT_PAD);
+        let (lx, ly) = (x - panel.x, y - panel.y);
         match self.schema.menu_id {
             7 => self.click_crafter_grid(lx, ly, button),
             9 => self.click_beacon_picker(lx, ly),
@@ -1687,6 +1837,12 @@ impl ContainerScreenState {
             + self.cursor.as_ref().map_or(0, |s| u64::from(s.count))
     }
 
+    /// Panel rectangle in GUI units, centered in a GUI-unit viewport.
+    ///
+    /// `fot.aT_`: `leftPos = (guiScaledWidth - imageWidth) / 2` with integer
+    /// division, so an odd remainder truncates exactly as vanilla does. The
+    /// viewport clamp is the pre-existing small-window guard (filed as
+    /// `SCR-CONT-EMPTY-1`), not part of the gui-scale contract.
     pub fn panel_rect(&self, viewport_w: f32, viewport_h: f32) -> UiRect {
         let w = self.schema.panel_w.max(1.0);
         let h = self.schema.panel_h.max(1.0);
@@ -1703,14 +1859,16 @@ impl ContainerScreenState {
         let pw = w.min(vw);
         let ph = h.min(vh);
         UiRect::new(
-            ((vw - pw) * 0.5).round() as i32,
-            ((vh - ph) * 0.5).round() as i32,
+            (vw as i32 - pw as i32) / 2,
+            (vh as i32 - ph as i32) / 2,
             pw as u32,
             ph as u32,
         )
     }
 
-    fn slot_origin(&self, index: i16) -> Option<(i32, i32, SlotKind)> {
+    /// GUI-unit origin of `index` inside the panel, straight from the jar table
+    /// (`Slot.x/y`) or the shared player-inventory grid, plus its kind.
+    pub fn slot_origin(&self, index: i16) -> Option<(i32, i32, SlotKind)> {
         if let Some(def) = self.slot_def(index) {
             return Some((def.x, def.y, def.kind));
         }
@@ -1736,8 +1894,8 @@ impl ContainerScreenState {
     pub fn slot_rect(&self, index: i16, panel: UiRect) -> Option<UiRect> {
         let (x, y, _) = self.slot_origin(index)?;
         Some(UiRect::new(
-            panel.x + CONTENT_PAD + x,
-            panel.y + CONTENT_PAD + y,
+            panel.x + x,
+            panel.y + y,
             SLOT_SIZE as u32,
             SLOT_SIZE as u32,
         ))
@@ -1757,6 +1915,8 @@ impl ContainerScreenState {
         self.slot_rect(index, panel)
     }
 
+    /// Panel, slots, buttons, bars and tooltip in GUI units — the only space
+    /// the pointer can be trusted in (see [`GuiSpace`]).
     pub fn layout(&self, viewport_w: f32, viewport_h: f32) -> ContainerLayout {
         let panel = self.panel_rect(viewport_w, viewport_h);
         let slots: Vec<UiSlotRect> = (0..self.slots.len() as i16)
@@ -1858,81 +2018,36 @@ impl ContainerScreenState {
         }
     }
 
-    fn scale_factor(&self, viewport_w: f32, viewport_h: f32, gui_scale: f32) -> f32 {
-        let scale = clamped_gui_scale(gui_scale);
-        let logical_w = (viewport_w.max(1.0) / scale).max(1.0);
-        let logical_h = (viewport_h.max(1.0) / scale).max(1.0);
-        (logical_w / self.schema.panel_w.max(1.0))
-            .min(logical_h / self.schema.panel_h.max(1.0))
-            .min(1.0)
+    /// Slot index under a GUI-unit point — the one hit test every pointer path
+    /// uses (hover highlight, drag collection and click routing).
+    pub fn slot_at(&self, x: i32, y: i32, viewport_w: f32, viewport_h: f32) -> Option<i16> {
+        let panel = self.panel_rect(viewport_w, viewport_h);
+        (0..self.slots.len() as i16)
+            .find(|index| self.slot_rect(*index, panel).is_some_and(|r| r.contains(x, y)))
     }
 
-    fn scale_rect(
-        rect: &mut UiRect,
-        factor: f32,
-        cx: f32,
-        cy: f32,
-        target_cx: f32,
-        target_cy: f32,
-    ) {
-        let left = (target_cx + (rect.x as f32 - cx) * factor).round() as i32;
-        let top = (target_cy + (rect.y as f32 - cy) * factor).round() as i32;
-        let right = (target_cx + (rect.right() as f32 - cx) * factor).round() as i32;
-        let bottom = (target_cy + (rect.bottom() as f32 - cy) * factor).round() as i32;
-        rect.x = left;
-        rect.y = top;
-        rect.w = right.saturating_sub(left).max(1) as u32;
-        rect.h = bottom.saturating_sub(top).max(1) as u32;
+    /// Device-pixel pointer → the slot under it, through [`GuiSpace`].
+    pub fn slot_at_device(&self, space: GuiSpace, x: i32, y: i32) -> Option<i16> {
+        let (lx, ly) = space.to_logical_point(x, y);
+        self.slot_at(lx, ly, space.logical_w(), space.logical_h())
     }
 
-    /// Layout in logical GUI pixels after applying a GUI scale from 1 to 4.
-    pub fn layout_scaled(
-        &self,
-        viewport_w: f32,
-        viewport_h: f32,
-        gui_scale: f32,
-    ) -> ContainerLayout {
-        let mut layout = self.layout(viewport_w, viewport_h);
-        let scale = clamped_gui_scale(gui_scale);
-        let logical_w = viewport_w.max(1.0) / scale;
-        let logical_h = viewport_h.max(1.0) / scale;
-        let factor = self.scale_factor(viewport_w, viewport_h, scale);
-        let (cx, cy) = (viewport_w * 0.5, viewport_h * 0.5);
-        let (tx, ty) = (logical_w * 0.5, logical_h * 0.5);
-        Self::scale_rect(&mut layout.panel, factor, cx, cy, tx, ty);
-        for slot in &mut layout.slots {
-            Self::scale_rect(&mut slot.rect, factor, cx, cy, tx, ty);
-        }
-        for button in &mut layout.buttons {
-            Self::scale_rect(&mut button.rect, factor, cx, cy, tx, ty);
-        }
-        for bar in &mut layout.bars {
-            Self::scale_rect(&mut bar.rect, factor, cx, cy, tx, ty);
-        }
-        if let Some(rect) = &mut layout.tooltip {
-            Self::scale_rect(rect, factor, cx, cy, tx, ty);
-        }
-        layout
-    }
-
-    /// Click using logical coordinates returned by `layout_scaled`.
-    pub fn click_at_scaled(
+    /// Device-pixel click, mapped into GUI units by the coordinate owner.
+    pub fn click_at_device(
         &mut self,
+        space: GuiSpace,
         x: i32,
         y: i32,
-        viewport_w: f32,
-        viewport_h: f32,
-        gui_scale: f32,
+        button: i8,
     ) -> Option<WorkstationAction> {
-        let scale = clamped_gui_scale(gui_scale);
-        let factor = self
-            .scale_factor(viewport_w, viewport_h, scale)
-            .max(f32::EPSILON);
-        let native_x =
-            (viewport_w * 0.5 + (x as f32 - viewport_w / scale * 0.5) / factor).round() as i32;
-        let native_y =
-            (viewport_h * 0.5 + (y as f32 - viewport_h / scale * 0.5) / factor).round() as i32;
-        self.click_at(native_x, native_y, viewport_w, viewport_h)
+        let (lx, ly) = space.to_logical_point(x, y);
+        self.click_at_with_button(lx, ly, space.logical_w(), space.logical_h(), button)
+    }
+
+    /// Panel rectangle in device pixels — the docking anchor host overlays
+    /// need, derived from the same GUI-unit panel the painter draws.
+    pub fn panel_rect_device(&self, space: GuiSpace) -> UiRect {
+        space.to_device_rect(self.panel_rect(space.logical_w(), space.logical_h()))
     }
 
     fn bar_fraction(&self, bar: &PropertyBarDef) -> f32 {
@@ -2060,12 +2175,17 @@ impl ContainerScreenState {
             })
     }
 
+    /// Render into GUI units (`fot.m`/`fot.n`) — the space the panel layout is
+    /// authored in. Hosts that own a framebuffer go through [`Self::render_device`]
+    /// and [`GuiSpace`]: handing framebuffer pixels here is exactly the
+    /// quarter-size-panel bug this module now prevents at the type level.
     pub fn render(&self, viewport_w: f32, viewport_h: f32, out: &mut UiDrawList) {
         self.render_panel(viewport_w, viewport_h, None, out);
     }
 
-    /// Render with the authentic Vanilla panel texture when the supplied
-    /// atlas contains one for this menu. Missing entries preserve vector UI.
+    /// [`Self::render`] with the authentic Vanilla panel texture when the
+    /// supplied atlas contains one for this menu. Missing entries preserve
+    /// vector UI. Same GUI-unit contract as [`Self::render`].
     pub fn render_with_atlas(
         &self,
         viewport_w: f32,
@@ -2076,6 +2196,48 @@ impl ContainerScreenState {
     ) {
         let uv = atlas.container_panel_sprite(menu_id_override.unwrap_or(self.schema.menu_id));
         self.render_panel(viewport_w, viewport_h, uv, out);
+    }
+
+    /// Render one physical frame at the vanilla GUI grid.
+    ///
+    /// The container screen's only device-pixel entry point. The panel is
+    /// authored in GUI units exactly as `fot` authors it and every emitted
+    /// command is then scaled by the frame's integer GUI scale, so a
+    /// `guiScale = 4` panel covers the same *logical* area as a `guiScale = 1`
+    /// one instead of a quarter of it.
+    pub fn render_device(
+        &self,
+        space: GuiSpace,
+        menu_id_override: Option<u32>,
+        atlas: &GuiSpriteAtlas,
+        out: &mut UiDrawList,
+    ) {
+        let mut gui = UiDrawList::new();
+        self.render_with_atlas(
+            space.logical_w(),
+            space.logical_h(),
+            menu_id_override,
+            atlas,
+            &mut gui,
+        );
+        // Unclipped frames are the steady state: only pay for the scissor
+        // sidecar when the GUI-unit list actually recorded one.
+        let clips = (!gui.command_clips().is_empty()).then(|| {
+            (0..gui.commands.len())
+                .map(|index| gui.command_clip(index).map(|clip| space.to_device_rect(clip)))
+                .collect::<Vec<_>>()
+        });
+        let mut clipped = false;
+        for (index, command) in std::mem::take(&mut gui.commands).into_iter().enumerate() {
+            if let Some(clips) = &clips {
+                out.set_clip(clips[index]);
+                clipped = true;
+            }
+            out.push(space.to_device_command(command));
+        }
+        if clipped {
+            out.set_clip(None);
+        }
     }
 
     fn render_panel(
@@ -2245,11 +2407,16 @@ impl ContainerScreenState {
     }
 
     /// Icon, stack-count label and durability bar of one slot stack.
+    ///
+    /// `fot.a(fhz, cuq, int x, int y, ..)` hands the *slot origin* straight to
+    /// `renderItem`, which paints the 16×16 icon there; the 18×18 well art is
+    /// baked at `(x-1, y-1)` into the container texture. The old `+2` inset put
+    /// the icon two pixels past that (six with the retired content pad).
     fn draw_stack(&self, rect: UiRect, item: &UiItemStack, out: &mut UiDrawList) {
         if item.namespaced_id.is_empty() {
             out.fill_rect(UiRect::new(rect.x + 3, rect.y + 3, 12, 12), palette::ACCENT);
         } else {
-            let icon = UiRect::new(rect.x + 2, rect.y + 2, 16, 16);
+            let icon = UiRect::new(rect.x, rect.y, 16, 16);
             out.item_icon_str(icon, &item.namespaced_id);
         }
         draw_count_label(out, rect, item.count);
@@ -2339,59 +2506,6 @@ impl ContainerScreenState {
         }
     }
 
-    /// Render into logical GUI pixels. The physical viewport is first rendered
-    /// at native menu geometry, then uniformly fitted to the scaled viewport.
-    pub fn render_scaled(
-        &self,
-        viewport_w: f32,
-        viewport_h: f32,
-        gui_scale: f32,
-        out: &mut UiDrawList,
-    ) {
-        if viewport_px(viewport_w, viewport_h).is_none() {
-            return;
-        }
-        let mut native = UiDrawList::new();
-        self.render(viewport_w, viewport_h, &mut native);
-        let scale = clamped_gui_scale(gui_scale);
-        let logical_w = (viewport_w / scale).max(1.0);
-        let logical_h = (viewport_h / scale).max(1.0);
-        let factor = self.scale_factor(viewport_w, viewport_h, scale);
-        let (cx, cy, tx, ty) = (
-            viewport_w * 0.5,
-            viewport_h * 0.5,
-            logical_w * 0.5,
-            logical_h * 0.5,
-        );
-        for (index, mut command) in native.commands.into_iter().enumerate() {
-            match &mut command {
-                UiCommand::FillRect { rect, .. }
-                | UiCommand::BorderRect { rect, .. }
-                | UiCommand::ProgressBar { rect, .. }
-                | UiCommand::ItemIcon { rect, .. }
-                | UiCommand::Sprite { rect, .. } => Self::scale_rect(rect, factor, cx, cy, tx, ty),
-                UiCommand::Text {
-                    x,
-                    y,
-                    scale: text_scale,
-                    text,
-                    ..
-                } => {
-                    *x = (tx + (*x as f32 - cx) * factor).round() as i32;
-                    *y = (ty + (*y as f32 - cy) * factor).round() as i32;
-                    *text_scale = ((*text_scale as f32 * factor).round() as u32).max(1);
-                    let available = (logical_w as i32 - *x).max(0);
-                    *text = clip_text(text, available);
-                }
-            }
-            if index == 0 {
-                if let UiCommand::FillRect { rect, .. } = &mut command {
-                    *rect = UiRect::new(0, 0, logical_w.ceil() as u32, logical_h.ceil() as u32);
-                }
-            }
-            out.push(command);
-        }
-    }
 }
 
 /// Physical viewport in whole pixels, or `None` when it is degenerate.
@@ -2399,20 +2513,20 @@ fn viewport_px(w: f32, h: f32) -> Option<(i32, i32)> {
     (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then_some((w as i32, h as i32))
 }
 
-/// GUI scale clamped to the supported `1..=4` range (`1.0` when not finite).
-fn clamped_gui_scale(scale: f32) -> f32 {
-    if scale.is_finite() { scale.clamp(1.0, 4.0) } else { 1.0 }
-}
-
 /// Content-box-local rectangle (no panel origin).
 fn local_rect(x: i32, y: i32, w: i32, h: i32) -> UiRect {
     UiRect::new(x, y, w as u32, h as u32)
 }
 
-/// GUI-space rectangle at `(x, y)` inside a panel's [`CONTENT_PAD`] box.
+/// GUI-space rectangle at the menu's absolute `(x, y)`.
+///
+/// Vanilla's slot/button tables are already panel-local `fot` coordinates
+/// (`ChestMenu` emits `new Slot(container, i, 8 + col * 18, 18 + row * 18)`),
+/// so this is a pure translation by `panel` — adding a content inset here was
+/// what pushed every item icon six pixels off its well.
 fn content_rect(panel: UiRect, x: i32, y: i32, w: i32, h: i32) -> UiRect {
     let local = local_rect(x, y, w, h);
-    UiRect::new(panel.x + CONTENT_PAD + local.x, panel.y + CONTENT_PAD + local.y, local.w, local.h)
+    UiRect::new(panel.x + local.x, panel.y + local.y, local.w, local.h)
 }
 
 /// Filled rectangle with a 1-px outline — every menu control, well and card.
@@ -2473,7 +2587,7 @@ fn draw_station_caption(
     en: &'static str,
     ja: &'static str,
 ) {
-    let (px, py) = (panel.x + CONTENT_PAD + x, panel.y + CONTENT_PAD + y);
+    let (px, py) = (panel.x + x, panel.y + y);
     out.text_str(px, py, 1, color, tr(lang, en, ja));
 }
 
@@ -2561,7 +2675,7 @@ impl ContainerScreenState {
 
     /// Anvil rename field, its focus caret and the enchantment cost footer.
     fn draw_rename_field(&self, panel: UiRect, out: &mut UiDrawList) {
-        let (px, py) = (panel.x + CONTENT_PAD, panel.y + CONTENT_PAD);
+        let (px, py) = (panel.x, panel.y);
         let field = content_rect(panel, 29, 27, 96, 12);
         let border = if self.rename_focused { palette::TEXT_FOCUSED } else { palette::TEXT_DIM };
         draw_frame(out, field, palette::TOOLTIP_BG, border);
@@ -2615,7 +2729,7 @@ impl ContainerScreenState {
 
     /// Scrolled villager trade rows, their level chip and XP progress bar.
     fn draw_merchant_offers(&self, panel: UiRect, out: &mut UiDrawList) {
-        let (px, py) = (panel.x + CONTENT_PAD, panel.y + CONTENT_PAD);
+        let (px, py) = (panel.x, panel.y);
         let first = self.merchant_scroll_offset.min(self.merchant_offers.len());
         for row in 0..7 {
             let index = first + row;
@@ -2664,7 +2778,7 @@ impl ContainerScreenState {
     /// Every offset is content-box local.
     fn draw_station_chrome(&self, panel: UiRect, out: &mut UiDrawList) {
         let lang = self.ui_language;
-        let (px, py) = (panel.x + CONTENT_PAD, panel.y + CONTENT_PAD);
+        let (px, py) = (panel.x, panel.y);
         match self.schema.menu_id {
             0..=5 => {
                 let divider_y = py + 29 + (self.schema.menu_id + 1) as i32 * SLOT_SIZE;
@@ -2714,7 +2828,7 @@ impl ContainerScreenState {
 
     /// Crafter trigger arrow, its state frame and the TRIGGERED/IDLE caption.
     fn draw_crafter_chrome(&self, panel: UiRect, out: &mut UiDrawList) {
-        let (px, py) = (panel.x + CONTENT_PAD, panel.y + CONTENT_PAD);
+        let (px, py) = (panel.x, panel.y);
         let lang = self.ui_language;
         let triggered = self.property(9) != 0;
         out.text_str(px + 8, py + 5, 1, palette::TEXT_DARK, tr(lang, "CRAFTER", "クラフター"));
@@ -2733,7 +2847,7 @@ impl ContainerScreenState {
 
     /// Enchantment table: book slot and three clue/cost rows with tier pips.
     fn draw_enchant_chrome(&self, panel: UiRect, out: &mut UiDrawList) {
-        let (px, py) = (panel.x + CONTENT_PAD, panel.y + CONTENT_PAD);
+        let (px, py) = (panel.x, panel.y);
         let lang = self.ui_language;
         out.text_str(px + 66, py + 4, 1, palette::TEXT_DARK, tr(lang, "Enchantments", "エンチャント"));
         draw_frame(out, content_rect(panel, 17, 20, 22, 18), palette::BUTTON, palette::PANEL_BORDER);
@@ -2766,7 +2880,7 @@ impl ContainerScreenState {
 
     /// Loom pattern grid frame, its scroll thumb and the banner preview card.
     fn draw_loom_chrome(&self, panel: UiRect, out: &mut UiDrawList) {
-        let (px, py) = (panel.x + CONTENT_PAD, panel.y + CONTENT_PAD);
+        let (px, py) = (panel.x, panel.y);
         let lang = self.ui_language;
         out.text_str(px + 60, py + 2, 1, palette::TEXT_DARK, tr(lang, "Pattern", "模様"));
         out.border_rect(content_rect(panel, 119, 13, 3, 56), palette::PANEL_BORDER, 1);
@@ -2793,7 +2907,7 @@ impl ContainerScreenState {
 
     /// Smithing template/base/addition strip and the result frame.
     fn draw_smithing_chrome(&self, panel: UiRect, out: &mut UiDrawList) {
-        let (px, py) = (panel.x + CONTENT_PAD, panel.y + CONTENT_PAD);
+        let (px, py) = (panel.x, panel.y);
         let lang = self.ui_language;
         let caption = tr(lang, "TEMPLATE  BASE  ADDITION", "型 基材 追加");
         out.text(px + 8, py + 30, 1, palette::TEXT_DIM, clip_text(caption, (panel.w as i32 - 20).max(1)));
@@ -2824,7 +2938,7 @@ impl ContainerScreenState {
 
     /// Stonecutting recipe grid frame and its scroll thumb.
     fn draw_stonecutter_chrome(&self, panel: UiRect, out: &mut UiDrawList) {
-        let (px, py) = (panel.x + CONTENT_PAD, panel.y + CONTENT_PAD);
+        let (px, py) = (panel.x, panel.y);
         let lang = self.ui_language;
         out.text_str(px + 52, py + 2, 1, palette::TEXT_DARK, tr(lang, "Stonecutting", "石切り"));
         out.border_rect(content_rect(panel, 118, 14, 3, 54), palette::PANEL_BORDER, 1);

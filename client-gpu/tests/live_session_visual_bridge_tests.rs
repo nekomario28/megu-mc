@@ -73,9 +73,9 @@ fn beacon_confirm_emits_the_selected_effects() {
     let mut beacon = screen(9);
     beacon.set_property(0, 4);
     let panel = beacon.panel_rect(800.0, 600.0);
-    beacon.click_at(panel.x + 4 + 24 + 1, panel.y + 4 + 54 + 1, 800.0, 600.0);
+    beacon.click_at(panel.x + 24 + 1, panel.y + 54 + 1, 800.0, 600.0);
     let action = beacon
-        .click_at(panel.x + 4 + 158 + 1, panel.y + 4 + 72 + 1, 800.0, 600.0)
+        .click_at(panel.x + 158 + 1, panel.y + 72 + 1, 800.0, 600.0)
         .unwrap();
     assert_eq!(
         action,
@@ -101,7 +101,7 @@ fn merchant_row_click_emits_a_trade_selection() {
     }]);
     let panel = merchant.panel_rect(800.0, 600.0);
     let action = merchant
-        .click_at(panel.x + 4 + 9, panel.y + 4 + 19, 800.0, 600.0)
+        .click_at(panel.x + 9, panel.y + 19, 800.0, 600.0)
         .unwrap();
     assert_eq!(action, WorkstationAction::SelectTrade(0));
 }
@@ -202,5 +202,29 @@ fn level_particle_packets_reach_the_billboard_store() {
         quads
             .iter()
             .all(|quad| quad.positions.iter().flatten().all(|value| value.is_finite()))
+    );
+}
+
+#[test]
+fn window_zero_result_slot_is_vanilla_absolute_geometry() {
+    // `InventoryMenu` emits `new ResultSlot(inventory, craftSlots, player, 0,
+    // 154, 28)`; the window-0 schema used to say (144, 36), i.e. 10 px left and
+    // 8 px down of vanilla. Slot origins are absolute panel-local GUI units, so
+    // the panel is their only origin.
+    let screen = ContainerScreenState::new(
+        &megu_client_gpu::window::PLAYER_INVENTORY_SCHEMA,
+        0,
+        0,
+        "Crafting",
+    );
+    let layout = screen.layout(800.0, 600.0);
+    let result = layout
+        .slots
+        .iter()
+        .find(|slot| slot.index == 0)
+        .expect("crafting result slot");
+    assert_eq!(
+        (result.rect.x - layout.panel.x, result.rect.y - layout.panel.y),
+        (154, 28)
     );
 }
