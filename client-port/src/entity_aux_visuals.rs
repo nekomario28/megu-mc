@@ -174,6 +174,244 @@ pub fn entity_flame_quads(
     mesh
 }
 
+// ---------------------------------------------------------------------------
+// Entity shadows — `EntityRenderDispatcher.renderShadow` (gkh) port.
+//
+// Vanilla owner: `EntityRenderDispatcher.render`'s shadow gate
+// (`options.entityShadows && renderShadows && !entity.isInvisible()`,
+// `shadowRadius > 0`, `(1 - dist²/256) * shadowOpacity > 0`) then
+// `renderShadow(pose, buffers, entity, opacity, tickDelta, level, radius)`
+// which scans the block cells under the entity and emits one quad per
+// full-cube, lit-enough cell through `renderShadowPart`/`shadowVertex`.
+// The yarn-mapped 1.21.1 source pins every constant below; the obf bytecode
+// (`gkh` `a(fbi,gez,bsr,FF,Ldcz,F)` offsets 0-268, inner
+// `a(fbi$a,fbm,duy,dcz,jd,DDDFF)` offsets 0-376, `shadowVertex` offsets
+// 0-57) was cross-checked against it.
+// ---------------------------------------------------------------------------
+
+/// `EntityRenderDispatcher.MAX_SHADOW_RADIUS` (`gkh.f`) — the scan radius is
+/// clamped to this before the block walk begins.
+pub const ENTITY_SHADOW_MAX_RADIUS: f32 = 32.0;
+
+/// `render()`'s distance falloff denominator: opacity scales by
+/// `1 - squaredDistance / 256`.
+pub const ENTITY_SHADOW_DISTANCE_FADE_SQR: f64 = 256.0;
+
+/// Height-lift applied to every emitted shadow quad. Vanilla's
+/// `entity_shadow` render type carries `VIEW_OFFSET_Z_LAYERING`, a view-space
+/// depth bias that keeps the coplanar floor quad from z-fighting; Megu's lit
+/// entity/BER stream has no polygon-offset lane, so the port lifts the quad
+/// by the same sub-voxel amount (1/64 block) in world space instead.
+pub const ENTITY_SHADOW_SURFACE_LIFT: f64 = 0.015625;
+
+/// `shadow.png`'s kernel, measured from the jar asset: alpha is 255 out to a
+/// texel radius of ~29.7/64 and fades linearly to 0 at ~31.2/64 — a hard disc
+/// with a ~2-texel rim, not a smooth gradient. UV space is `[0,1]` across the
+/// entity's `±radius` shadow window, so the rim sits at `0.464..0.487` of the
+/// half-extent.
+const SHADOW_KERNEL_FADE_START: f32 = 0.464;
+const SHADOW_KERNEL_FADE_END: f32 = 0.487;
+
+/// Sub-samples per cell edge when integrating the kernel over a cell: the
+/// emitted quad carries one alpha, so the coverage estimate stands in for
+/// vanilla's per-pixel texture fetch.
+const SHADOW_KERNEL_SUBDIVISIONS: usize = 8;
+
+/// `render()`'s shadow gate arithmetic: `(1 - dist²/256) * shadowOpacity`,
+/// `<= 0` meaning vanilla draws nothing. `shadow_opacity` is the renderer's
+/// `shadowOpacity` field (`gki.f`, `1.0` for every vanilla renderer).
+pub fn entity_shadow_opacity(distance_sqr: f64, shadow_opacity: f32) -> f32 {
+    ((1.0 - distance_sqr / ENTITY_SHADOW_DISTANCE_FADE_SQR) * f64::from(shadow_opacity)) as f32
+}
+
+/// `renderShadow`'s scan window: the lerped entity position, the clamped
+/// radius, the per-Y opacity falloff range, and the inclusive `BlockPos`
+/// bounds vanilla walks (`x/z: floor(c ± radius)`, `y: floor(cy - yRange) ..=
+/// floor(cy)` where `yRange = min(opacity / 0.5, radius)`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EntityShadowScan {
+    /// Lerp(tickDelta, lastRender, current) entity position — the `(d, e, f)`
+    /// vanilla subtracts from every block corner for UVs and the height term.
+    pub pos: [f64; 3],
+    /// `min(shadowRadius * entityScale, MAX_SHADOW_RADIUS)`.
+    pub radius: f32,
+    /// The `render()` opacity (`(1 - dist²/256) * shadowOpacity`), `> 0`.
+    pub opacity: f32,
+    /// Inclusive cell bounds `[min, max]` per axis (x, y, z).
+    pub min: [i32; 3],
+    pub max: [i32; 3],
+}
+
+/// `renderShadow`'s entry arithmetic. `entity_pos` is the lerped render
+/// position; `camera_pos` the frame eye. Returns `None` when vanilla's gate
+/// fails (`opacity <= 0`, non-positive/non-finite radius or position).
+pub fn entity_shadow_scan(
+    entity_pos: [f64; 3],
+    camera_pos: [f64; 3],
+    shadow_radius: f32,
+    shadow_opacity: f32,
+) -> Option<EntityShadowScan> {
+    if !entity_pos.iter().all(|v| v.is_finite())
+        || !camera_pos.iter().all(|v| v.is_finite())
+        || !shadow_radius.is_finite()
+        || shadow_radius <= 0.0
+        || !shadow_opacity.is_finite()
+    {
+        return None;
+    }
+    let dx = entity_pos[0] - camera_pos[0];
+    let dy = entity_pos[1] - camera_pos[1];
+    let dz = entity_pos[2] - camera_pos[2];
+    let opacity = entity_shadow_opacity(dx * dx + dy * dy + dz * dz, shadow_opacity);
+    if !(opacity > 0.0) {
+        return None;
+    }
+    let radius = shadow_radius.min(ENTITY_SHADOW_MAX_RADIUS);
+    // `SHADOW_POWER_FALLOFF_Y`: `min(opacity / 0.5, radius)` bounds how far
+    // below the feet the scan reaches — a weak/distant shadow only paints the
+    // first block or two under the entity.
+    let y_range = (opacity / 0.5).min(radius);
+    let floor = |v: f64| v.floor() as i32;
+    Some(EntityShadowScan {
+        pos: entity_pos,
+        radius,
+        opacity,
+        min: [
+            floor(entity_pos[0] - f64::from(radius)),
+            floor(entity_pos[1] - f64::from(y_range)),
+            floor(entity_pos[2] - f64::from(radius)),
+        ],
+        max: [
+            floor(entity_pos[0] + f64::from(radius)),
+            floor(entity_pos[1]),
+            floor(entity_pos[2] + f64::from(radius)),
+        ],
+    })
+}
+
+/// `renderShadowPart`'s alpha before the kernel: the caller folds in the
+/// `shadow.png` coverage. `opacity` is the scan opacity, `entity_y` the lerped
+/// entity Y, `scan_y` the cell's Y, `brightness` the
+/// `LightTexture.getBrightness(dimension, rawLight)` factor. Vanilla skips
+/// the cell when the result is negative and clamps it to `1.0`.
+pub fn entity_shadow_part_alpha(
+    opacity: f32,
+    entity_y: f64,
+    scan_y: i32,
+    brightness: f32,
+) -> f32 {
+    // `h = opacity - (entityY - scanY) * 0.5`, then `g = h * 0.5 * brightness`.
+    let falloff = opacity - (entity_y - f64::from(scan_y)) as f32 * 0.5;
+    falloff * 0.5 * brightness
+}
+
+/// The `shadow.png` kernel at shadow-space coordinates `u`, `v` (`0.5` is the
+/// entity centre, `0`/`1` the `±radius` window edge): `1` inside the disc,
+/// linear to `0` across the measured rim, `0` outside.
+pub fn entity_shadow_kernel(u: f32, v: f32) -> f32 {
+    let dx = u - 0.5;
+    let dy = v - 0.5;
+    let r = (dx * dx + dy * dy).sqrt();
+    if r <= SHADOW_KERNEL_FADE_START {
+        1.0
+    } else if r >= SHADOW_KERNEL_FADE_END {
+        0.0
+    } else {
+        (SHADOW_KERNEL_FADE_END - r) / (SHADOW_KERNEL_FADE_END - SHADOW_KERNEL_FADE_START)
+    }
+}
+
+/// Kernel coverage of the unit XZ cell `[cell_x, cell_x+1] x [cell_z,
+/// cell_z+1]` — the mean of [`SHADOW_KERNEL_SUBDIVISIONS`]² samples, standing
+/// in for vanilla's per-pixel `shadow.png` fetch on the emitted quad.
+fn entity_shadow_cell_coverage(scan: &EntityShadowScan, cell_x: i32, cell_z: i32) -> f32 {
+    let inv_diameter = 1.0 / (2.0 * scan.radius);
+    let mut acc = 0.0f32;
+    let n = SHADOW_KERNEL_SUBDIVISIONS as f32;
+    for sy in 0..SHADOW_KERNEL_SUBDIVISIONS {
+        for sx in 0..SHADOW_KERNEL_SUBDIVISIONS {
+            let wx = cell_x as f64 + (sx as f64 + 0.5) / n as f64;
+            let wz = cell_z as f64 + (sy as f64 + 0.5) / n as f64;
+            // `shadowVertex` UVs: `u = -relX / (2·radius) + 0.5`, same for Z→V.
+            let u = 0.5 - ((wx - scan.pos[0]) as f32) * inv_diameter;
+            let v = 0.5 - ((wz - scan.pos[2]) as f32) * inv_diameter;
+            acc += entity_shadow_kernel(u, v);
+        }
+    }
+    acc / (n * n)
+}
+
+/// sRGB encode for the packed-RGB `tint_index` lane: `entity_quad_tint`
+/// decodes the `0xRRGGBB` word as sRGB bytes back to linear, so the byte must
+/// carry `linear_to_srgb(1 - darkness)` to land the wanted linear tint.
+fn shadow_tint_index(darkness: f32) -> i32 {
+    // `entity_quad_tint`'s packed-RGB flag pair (`renderer.rs`).
+    const PACKED_RGB_FLAGS: u32 = 0x0100_0000 | (1 << 30);
+    let linear = (1.0 - darkness.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    let srgb = if linear <= 0.003_130_8 {
+        linear * 12.92
+    } else {
+        1.055 * linear.powf(1.0 / 2.4) - 0.055
+    };
+    let byte = (srgb.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (PACKED_RGB_FLAGS | (byte << 16) | (byte << 8) | byte) as i32
+}
+
+/// One accepted scan cell -> the world-space top-face quad vanilla emits for
+/// it. `cell` is the scan `BlockPos` `(x, y, z)`; the caller has already
+/// verified the block *below* (`y - 1`) is full-cube, non-invisible and lit
+/// brighter than 3, and passes the `getBrightness` factor. Returns `None`
+/// when the height falloff or the kernel coverage leaves nothing to draw.
+///
+/// Vanilla draws the quad at `pos.y + outlineShape.minY`; every state that
+/// passes the `isFullCube` gate has a unit collision box and a unit outline,
+/// so the surface is the cell's top face — lifted by
+/// [`ENTITY_SHADOW_SURFACE_LIFT`] for the view-offset equivalent.
+pub fn entity_shadow_cell_quad(
+    scan: &EntityShadowScan,
+    cell: [i32; 3],
+    brightness: f32,
+) -> Option<ExtrudedQuad> {
+    let alpha = entity_shadow_part_alpha(scan.opacity, scan.pos[1], cell[1], brightness);
+    if !(alpha >= 0.0) {
+        return None;
+    }
+    let alpha = alpha.min(1.0);
+    let coverage = entity_shadow_cell_coverage(scan, cell[0], cell[2]);
+    let darkness = coverage * alpha;
+    if darkness <= 0.0 {
+        return None;
+    }
+    let (min_x, max_x) = (f64::from(cell[0]), f64::from(cell[0]) + 1.0);
+    let (min_z, max_z) = (f64::from(cell[2]), f64::from(cell[2]) + 1.0);
+    let y = cell[1] as f64 + ENTITY_SHADOW_SURFACE_LIFT;
+    let positions = [
+        [min_x as f32, y as f32, min_z as f32],
+        [min_x as f32, y as f32, max_z as f32],
+        [max_x as f32, y as f32, max_z as f32],
+        [max_x as f32, y as f32, min_z as f32],
+    ];
+    if !positions.iter().flatten().all(|v| v.is_finite()) {
+        return None;
+    }
+    // `shadowVertex` UVs in shadow space (`u` from X, `v` from Z, entity-centred).
+    let inv_diameter = 1.0 / (2.0 * scan.radius);
+    let u_at = |wx: f64| 0.5 - ((wx - scan.pos[0]) as f32) * inv_diameter;
+    let v_at = |wz: f64| 0.5 - ((wz - scan.pos[2]) as f32) * inv_diameter;
+    let uv = [
+        [u_at(min_x), v_at(min_z)],
+        [u_at(min_x), v_at(max_z)],
+        [u_at(max_x), v_at(max_z)],
+        [u_at(max_x), v_at(min_z)],
+    ];
+    Some(ExtrudedQuad {
+        positions,
+        normal: [0.0, 1.0, 0.0],
+        uv,
+        tint_index: shadow_tint_index(darkness),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,6 +513,91 @@ mod tests {
         assert!(quad.positions[0][0] < 0.0);
         let width = quad.positions[1][2] - quad.positions[0][2];
         assert!((width.abs() - 0.84).abs() < 1e-5);
+    }
+
+    // -- Entity shadows (`EntityRenderDispatcher.renderShadow`, gkh) ----------
+
+    fn scan_at(entity_pos: [f64; 3], camera_pos: [f64; 3], radius: f32) -> EntityShadowScan {
+        entity_shadow_scan(entity_pos, camera_pos, radius, 1.0).expect("gate should pass")
+    }
+
+    /// `render()`'s gate: opacity is `(1 - dist²/256) * shadowOpacity` and the
+    /// scan dies at 16 blocks (dist² = 256) even for a huge radius.
+    #[test]
+    fn shadow_opacity_fades_to_zero_at_sixteen_blocks() {
+        assert_eq!(entity_shadow_opacity(0.0, 1.0), 1.0);
+        assert!((entity_shadow_opacity(64.0, 1.0) - 0.75).abs() < 1e-6);
+        assert_eq!(entity_shadow_opacity(256.0, 1.0), 0.0);
+        assert!(entity_shadow_opacity(300.0, 1.0) < 0.0);
+        let near = scan_at([0.5, 64.0, 0.5], [0.5, 64.0, 16.4], 0.5);
+        assert!(near.opacity > 0.0);
+        assert!(entity_shadow_scan([0.5, 64.0, 0.5], [0.5, 64.0, 17.0], 0.5, 1.0).is_none());
+    }
+
+    /// `min(opacity / 0.5, radius)` bounds the downward scan: full opacity
+    /// reaches `radius` deep, a faint shadow only the first cell or two.
+    #[test]
+    fn scan_bounds_follow_the_bytecode_ladders() {
+        let scan = scan_at([10.5, 64.0, -3.25], [10.5, 64.0, -3.25], 0.5);
+        assert_eq!(scan.radius, 0.5);
+        // x/z: floor(c ± radius); y: floor(cy - min(opacity/0.5, radius)) ..= floor(cy).
+        assert_eq!(scan.min, [10, 63, -4]);
+        assert_eq!(scan.max, [11, 64, -3]);
+        // Radius clamps at MAX_SHADOW_RADIUS (32).
+        let huge = scan_at([0.0; 3], [0.0; 3], 64.0);
+        assert_eq!(huge.radius, ENTITY_SHADOW_MAX_RADIUS);
+        assert_eq!(huge.min[0], -32);
+        assert_eq!(huge.max[0], 32);
+    }
+
+    /// `renderShadowPart`: `h = opacity - (entityY - scanY) * 0.5`,
+    /// `g = h * 0.5 * brightness`, skipped below zero, clamped at one.
+    #[test]
+    fn part_alpha_follows_the_height_falloff() {
+        // Entity feet at y=64.0, scan cell y=64: h = opacity.
+        let g = entity_shadow_part_alpha(1.0, 64.0, 64, 1.0);
+        assert!((g - 0.5).abs() < 1e-6);
+        // One block below: h = 1.0 - 1.0*0.5 = 0.5 -> g = 0.25.
+        let g = entity_shadow_part_alpha(1.0, 64.0, 63, 1.0);
+        assert!((g - 0.25).abs() < 1e-6);
+        // Three blocks below at full opacity is already negative -> skipped.
+        assert!(entity_shadow_part_alpha(1.0, 64.0, 61, 1.0) < 0.0);
+        // Brightness scales linearly (lightmap factor).
+        assert!((entity_shadow_part_alpha(1.0, 64.0, 64, 0.5) - 0.25).abs() < 1e-6);
+    }
+
+    /// `shadow.png` is a hard disc with a thin rim: full alpha out to
+    /// ~0.464 of the half-window, zero past ~0.487.
+    #[test]
+    fn kernel_is_a_disc_with_a_measured_rim() {
+        assert_eq!(entity_shadow_kernel(0.5, 0.5), 1.0);
+        assert_eq!(entity_shadow_kernel(0.5 - 0.4, 0.5), 1.0);
+        assert_eq!(entity_shadow_kernel(0.0, 0.5), 0.0);
+        assert_eq!(entity_shadow_kernel(1.0, 0.5), 0.0);
+        let rim = entity_shadow_kernel(0.5 - 0.475, 0.5);
+        assert!(rim > 0.0 && rim < 1.0);
+    }
+
+    /// A cell under the entity centre emits a lifted top-face quad whose UVs
+    /// span the entity-centred shadow window; edge cells outside the kernel
+    /// emit nothing.
+    #[test]
+    fn cell_quad_covers_the_kernel_window() {
+        let scan = scan_at([0.5, 64.0, 0.5], [0.5, 64.0, 0.5], 0.5);
+        let centre = entity_shadow_cell_quad(&scan, [0, 64, 0], 1.0).expect("centre cell");
+        assert_eq!(centre.normal, [0.0, 1.0, 0.0]);
+        // Top face of cell (0,64,0), lifted off the coplanar floor.
+        assert!((centre.positions[0][1] - (64.0 + ENTITY_SHADOW_SURFACE_LIFT) as f32).abs() < 1e-6);
+        // tint_index packs the packed-RGB flags so `entity_quad_tint` resolves.
+        let packed = centre.tint_index as u32;
+        assert_eq!(packed & 0x0100_0000, 0x0100_0000);
+        assert_eq!(packed & (1 << 30), 1 << 30);
+        // A cell two blocks away is outside a radius-0.5 kernel entirely.
+        assert!(entity_shadow_cell_quad(&scan, [3, 64, 0], 1.0).is_none());
+        // Negative height falloff kills the quad even under the centre.
+        let high = scan_at([0.5, 70.0, 0.5], [0.5, 70.0, 0.5], 0.5);
+        // scan_y 64 is 6 below feet: h = 1 - 3 = -2 -> g < 0.
+        assert!(entity_shadow_cell_quad(&high, [0, 64, 0], 1.0).is_none());
     }
 
     #[test]

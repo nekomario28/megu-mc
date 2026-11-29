@@ -126,7 +126,8 @@ use crate::item_visuals_3d::{
     upgrade_item_icon_atlas_with_3d_block_faces,
 };
 use crate::live_session::{
-    CLOUD_SUBWORLD_ID, CloudDeckMode, CrosshairPick, EntityContactShadowQuad, LiveSession,
+    CLOUD_SUBWORLD_ID, CloudDeckMode, CrosshairPick, EntityContactShadowQuad, EntityShadowQuad,
+    LiveSession,
     LiveStatusEffectView, PlayerMovement, PlayerPose, RenderFramePose, SessionPaths,
     SessionStatus, jar_version_ids,
 };
@@ -2588,6 +2589,11 @@ struct LiveEntityRenderCache {
     /// quads (`mesh`, folded rgb tint) so their `&ExtrudedMesh` borrows
     /// outlive the staging call — empty on the vanilla visual style.
     contact_shadow_quads: Vec<(ExtrudedMesh, [f32; 3])>,
+    /// Per-refresh scratch holding the converted vanilla
+    /// `EntityRenderDispatcher.renderShadow` cell quads — same staging
+    /// shape as [`Self::contact_shadow_quads`], owned by the Video
+    /// `Entity Shadows` toggle instead of the `MeguNatural` style.
+    vanilla_shadow_quads: Vec<(ExtrudedMesh, [f32; 3])>,
     /// Entity ids the last refresh staged a rig for. Contact shadows are
     /// filtered to this set so an entity the render gate dropped cannot
     /// ground a shadow (nor consume one of the
@@ -2617,6 +2623,7 @@ impl Default for LiveEntityRenderCache {
             ber_animation_easing: std::collections::HashMap::new(),
             ber_meshes: std::array::from_fn(|_| None),
             contact_shadow_quads: Vec::new(),
+            vanilla_shadow_quads: Vec::new(),
             staged_entity_ids: std::collections::HashSet::new(),
             next_refresh: None,
             staged: false,
@@ -4496,6 +4503,11 @@ impl GpuApp {
     /// `glint_enabled` is the video `enchantment_glint` opt-out: it removes the
     /// additive armor foil from the staged set, never the emissive eye layers
     /// (those are not glint).
+    ///
+    /// `entity_shadows` is the video `Entity Shadows` toggle
+    /// (`Options.entityShadows`): vanilla's `renderShadow` block scan stages
+    /// for every preset that is not `MeguNatural`, which keeps its invented
+    /// contact shadows instead.
     #[allow(clippy::too_many_arguments)]
     fn refresh_live_entity_and_ber(
         live: &LiveSession,
@@ -4504,6 +4516,7 @@ impl GpuApp {
         visual: &VisualStyleSettings,
         appearance: Option<&RuntimeEntityAppearanceAtlas>,
         glint_enabled: bool,
+        entity_shadows: bool,
         eye: [f64; 3],
         planes: &[[f32; 4]],
         dt: f32,
@@ -4591,6 +4604,18 @@ impl GpuApp {
             &cache.staged_entity_ids,
             &mut cache.contact_shadow_quads,
         );
+        // Vanilla's `EntityRenderDispatcher.renderShadow` (`gkh`) is the
+        // stock entity shadow — the Video `Entity Shadows` toggle owns it on
+        // every preset but `MeguNatural`, whose invented contact shadows
+        // above are the style's own answer to the same slot.
+        stage_vanilla_entity_shadow_quads(
+            live,
+            visual,
+            entity_shadows,
+            &cache.staged_entity_ids,
+            eye,
+            &mut cache.vanilla_shadow_quads,
+        );
         let mut ber_refs: Vec<StaticBerRef> = Vec::new();
         let mut animated_ber_refs: Vec<AnimatedBerRef> = Vec::new();
         // Per-quad material tables live here for the frame: a table is pushed
@@ -4645,7 +4670,8 @@ impl GpuApp {
             entity_refs.len()
                 + ber_refs.len()
                 + animated_ber_refs.len()
-                + cache.contact_shadow_quads.len(),
+                + cache.contact_shadow_quads.len()
+                + cache.vanilla_shadow_quads.len(),
         );
         // Additive, lightmap-free entity overlays: `armorEntityGlint` foil on
         // the armor shells and the `eyes` layers the appearance facts flagged.
@@ -4687,6 +4713,12 @@ impl GpuApp {
             // Positions are already world-space (`floor_top + 0.015`), so
             // the staging origin stays at zero. A shadow has no entity to
             // sample for, so it keeps the per-quad centroid light.
+            meshes.push((shadow_mesh, [0.0, 0.0, 0.0], *tint, None, None, None));
+        }
+        for (shadow_mesh, tint) in &cache.vanilla_shadow_quads {
+            // Same world-space/zero-origin staging as the contact shadows;
+            // the darkness rides `tint_index`'s packed-RGB lane, so the
+            // mesh-level tint stays white.
             meshes.push((shadow_mesh, [0.0, 0.0, 0.0], *tint, None, None, None));
         }
         for (slot, origin, tint, uv, materials) in ber_refs {
@@ -10825,6 +10857,15 @@ impl GpuApp {
         active
             .renderer
             .set_light_effect_state(night_vision, darkness, darken_world);
+        // `FogRenderer.setupFog`'s `MobEffectFogFunction`s: Blindness and
+        // Darkness remaining ticks plus the darkness `getBlendFactor` ramp
+        // the session ticks at 20 Hz.
+        let (blindness_ticks, darkness_ticks, darkness_blend) = live.fog_mob_effect_state();
+        active.renderer.set_fog_mob_effects(
+            blindness_ticks,
+            darkness_ticks,
+            darkness_blend,
+        );
         // `GameRenderer.renderLevel`'s hand gate is first person, not
         // sleeping, game mode not spectator and GUI not hidden. Megu has no
         // F1 source for the last term; screens and the pause menu are *not*
@@ -11170,6 +11211,9 @@ impl GpuApp {
                 // The foil pass rides the same opt-out the first-person
                 // glint does.
                 self.ui.settings.video.enchantment_glint,
+                // Vanilla's `Options.entityShadows` — the `renderShadow`
+                // block scan's own gate.
+                self.ui.settings.video.entity_shadows,
                 camera.position.map(f64::from),
                 &planes,
                 dt,
@@ -15963,6 +16007,48 @@ fn contact_shadow_quad_mesh(quad: EntityContactShadowQuad) -> (ExtrudedMesh, [f3
     (mesh, tint)
 }
 
+/// The live vanilla entity-shadow quads to stage this refresh — the
+/// session's `EntityRenderDispatcher.renderShadow` (`gkh`) cell walk,
+/// gated on the Video `Entity Shadows` toggle (`Options.entityShadows`)
+/// exactly like vanilla's `render()` gate, on every preset but
+/// `MeguNatural` (whose invented contact shadows own that style's slot).
+/// `staged` is again the entity set this refresh put on screen: an entity
+/// the render gate dropped must not leave a shadow floating where its rig
+/// was culled.
+fn stage_vanilla_entity_shadow_quads(
+    live: &LiveSession,
+    visual: &VisualStyleSettings,
+    entity_shadows: bool,
+    staged: &std::collections::HashSet<i32>,
+    eye: [f64; 3],
+    out: &mut Vec<(ExtrudedMesh, [f32; 3])>,
+) {
+    out.clear();
+    if !entity_shadows || visual.preset == VisualStylePreset::MeguNatural {
+        return;
+    }
+    out.extend(
+        live.entity_shadow_quads(eye, staged)
+            .into_iter()
+            .map(vanilla_shadow_quad_mesh),
+    );
+}
+
+/// Convert one live [`EntityShadowQuad`] into entity/BER staging form: a
+/// single-quad [`ExtrudedMesh`] keeping the world-space positions and the
+/// packed-RGB `tint_index` that carries the cell's darkness (the lit
+/// stream has no alpha lane, so `entity_quad_tint` decodes the sRGB word
+/// into the linear albedo darkening). The mesh-level tint stays white —
+/// the per-quad packed value already holds the whole shade.
+fn vanilla_shadow_quad_mesh(quad: EntityShadowQuad) -> (ExtrudedMesh, [f32; 3]) {
+    (
+        ExtrudedMesh {
+            quads: vec![quad.quad],
+        },
+        [1.0; 3],
+    )
+}
+
 /// The two block-atlas cells vanilla's `renderFlame` alternates between,
 /// resolved through the graphics facts artifact (which materials) and the
 /// uploaded atlas (which sprite cell each one is).
@@ -19398,6 +19484,57 @@ mod tests {
         // Toggling off mid-flight clears the staged list next refresh.
         stage_contact_shadow_quads(&live, &stock, &grounded, &mut staged);
         assert!(staged.is_empty());
+    }
+
+    /// Vanilla's `EntityRenderDispatcher.renderShadow` (`gkh`) stages on the
+    /// stock `Vanilla` preset whenever the Video `Entity Shadows` toggle is
+    /// on — the exact inverse ownership of the Megu contact shadows — and
+    /// stays empty for culled entities and under `MeguNatural`.
+    #[test]
+    fn vanilla_entity_shadows_stage_in_the_vanilla_preset() {
+        let mut live = LiveSession::offline_with_null_audio();
+        super::tests::window_test_seed_floor_column(&mut live);
+        // The shadow scan's light gate (`getMaxLocalRawBrightness > 3`)
+        // needs a lit floor: block light 15 in the floor section.
+        {
+            let col = live.world.columns.get_mut(&(0, 0)).unwrap();
+            col.sections[7].block_light = [0xff; megu_client_mesh::LIGHT_BYTES];
+        }
+        // Zombie (type 124, `shadowRadius` 0.5) on the floor.
+        window_test_add_entity(&mut live, 30, 124, [0.5, 64.0, 0.5]);
+        let staged = std::collections::HashSet::from([30]);
+        let eye = [0.5, 65.0, 8.5];
+        let stock = VisualStyleSettings::default();
+        assert_eq!(stock.preset, VisualStylePreset::Vanilla);
+        let mut out = Vec::new();
+
+        // Toggle off -> nothing, even in the Vanilla preset.
+        stage_vanilla_entity_shadow_quads(&live, &stock, false, &staged, eye, &mut out);
+        assert!(out.is_empty(), "entity_shadows off must stage nothing");
+        // Toggle on + Vanilla preset -> the block-scan quads.
+        stage_vanilla_entity_shadow_quads(&live, &stock, true, &staged, eye, &mut out);
+        assert!(!out.is_empty(), "Vanilla preset + toggle must shadow");
+        assert!(out.iter().all(|(mesh, tint)| {
+            mesh.quads.len() == 1 && tint == &[1.0; 3]
+        }));
+        // `MeguNatural` keeps its invented contact shadows instead — the
+        // vanilla scan must not double-darken the style's own answer.
+        let megu = VisualStyleSettings {
+            preset: VisualStylePreset::MeguNatural,
+            ..VisualStyleSettings::default()
+        };
+        stage_vanilla_entity_shadow_quads(&live, &megu, true, &staged, eye, &mut out);
+        assert!(out.is_empty(), "MeguNatural owns its own shadow shape");
+        // A culled entity (empty staged set) leaves no shadow behind.
+        stage_vanilla_entity_shadow_quads(
+            &live,
+            &stock,
+            true,
+            &std::collections::HashSet::new(),
+            eye,
+            &mut out,
+        );
+        assert!(out.is_empty(), "render-gate culled entities cast nothing");
     }
 
     /// D-1/D-20 through the production staging seam: with the stock

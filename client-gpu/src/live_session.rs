@@ -53,6 +53,7 @@ use megu_client_mesh::dynamic_light_resolver::{
     resolve_block_light_emitter, resolve_entity_light_emitter, resolve_item_light_emitter,
 };
 use megu_client_mesh::entity_rig::{EntityRigArchetype, EntityRigSpec, classify_entity_rig};
+use megu_client_mesh::vanilla_plus_3d::ExtrudedQuad;
 use megu_client_mesh::firework_particles::{
     FAR_BLAST_DISTANCE_SQUARED, FireworkCue, FireworkExplosion, FireworkRng,
 };
@@ -1143,7 +1144,23 @@ pub struct LiveMobEffect {
     pub duration: i32,
     /// Vanilla flag byte (ambient 0x01, particles 0x02, icon 0x04).
     pub flags: u8,
+    /// `MobEffectInstance.BlendState.factor` / `factorPreviousFrame` — the
+    /// pair `getBlendFactor(entity, partialTick)` lerps. Ticked at the 20 Hz
+    /// accumulator exactly like `MobEffectInstance.tick` → `blendState.tick`;
+    /// only `darkness` declares a nonzero `getBlendDurationTicks` (22 —
+    /// `MobEffects.<clinit>` `setBlendDuration(22)`), every other effect's
+    /// blend duration of 0 pins the factor at `1.0`.
+    blend_factor: f32,
+    blend_factor_previous: f32,
 }
+
+/// `MobEffects.BLINDNESS`/`DARKNESS` registry ids in `MobEffects.<clinit>`
+/// order — the fallback when the graphics-facts artifact is absent;
+/// [`LiveSession::fog_mob_effect_state`] resolves the live ids through
+/// `effect_ordinal` first, the same convention `light_effect_lanes` uses
+/// for its night-vision/darkness literals.
+const BLINDNESS_EFFECT_ID: i32 = 14;
+const DARKNESS_EFFECT_ID: i32 = 32;
 
 /// The vanilla crosshair pick (`GameRenderer.pick`): entity hits win
 /// only when strictly nearer than the traced block.
@@ -2724,6 +2741,178 @@ pub struct EntityContactShadowQuad {
     /// shadow plane — `0` when standing, `<= 2.5` while hopping.
     pub height_above_floor: f32,
 }
+
+/// One world-space quad from the vanilla
+/// `EntityRenderDispatcher.renderShadow` block scan — the lit-entity
+/// staging feed that gives every preset the stock entity shadow when the
+/// Video `Entity Shadows` toggle (`Options.entityShadows`) is on. The quad
+/// carries its darkness in `tint_index`'s packed-RGB lane; UVs stay in
+/// vanilla's entity-centred shadow space for provenance even though the
+/// staged stream is untextured.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EntityShadowQuad {
+    /// Tracked entity id the shadow quad belongs to.
+    pub entity_id: i32,
+    /// World-space top-face quad (`positions`/`normal`/`uv`/`tint_index`).
+    pub quad: ExtrudedQuad,
+}
+
+/// Hard ceiling on shadow quads one refresh may emit — vanilla has no cap,
+/// but a `MAX_SHADOW_RADIUS` (32) scan on a pathological frame must not
+/// flood the dynamic-geometry ring (`MAX_DYNAMIC_QUADS` is 16384).
+const MAX_ENTITY_SHADOW_QUADS: usize = 8192;
+
+/// Per-entity scan-cell ceiling inside [`LiveSession::entity_shadow_quads`]:
+/// a radius-32 entity scans ~140k cells; real radii stay far below.
+const MAX_ENTITY_SHADOW_CELLS: usize = 4096;
+
+/// Vanilla `EntityRenderer.shadowRadius` (`gki.e`) per protocol-767 entity
+/// type id — the literal each yarn `*EntityRenderer` constructor passes to
+/// `LivingEntityRenderer`/`EntityRenderer`, resolved through
+/// `EntityRenderers.register` (e.g. `ZombieEntityRenderer` ->
+/// `ZombieBaseEntityRenderer` -> `0.5F`, `BoatEntityRenderer` sets the field
+/// to `0.8F`, `GiantEntityRenderer` passes `0.5F * 6.0F scale`). Non-living
+/// renderers never multiply by `entity.getScale()`; the baby `0.5` scale is
+/// applied by the caller only for baby-flagged rigs.
+///
+/// DEBT: this is renderer-constructor content that belongs in the
+/// graphics-facts extractor (`tools/vanilla_graphics_facts.py`, outside this
+/// lane's file ownership); until it lands here the table is the pinned
+/// vanilla evidence itself, indexed by the same protocol id
+/// [`EntityRigSpec::entity_type_id`] carries. Ids `>= 130` (modded entities,
+/// `GenericProxy` rigs) have no vanilla renderer and emit no shadow.
+const ENTITY_SHADOW_RADII: [f32; 130] = [
+    0.4,  // 0 allay
+    0.0,  // 1 area_effect_cloud (EmptyEntityRenderer)
+    0.4,  // 2 armadillo
+    0.0,  // 3 armor_stand
+    0.0,  // 4 arrow
+    0.5,  // 5 axolotl
+    0.25, // 6 bat
+    0.4,  // 7 bee
+    0.5,  // 8 blaze
+    0.0,  // 9 block_display
+    0.8,  // 10 boat
+    0.5,  // 11 bogged
+    0.5,  // 12 breeze
+    0.0,  // 13 breeze_wind_charge
+    0.7,  // 14 camel
+    0.4,  // 15 cat
+    0.8,  // 16 cave_spider
+    0.8,  // 17 chest_boat
+    0.7,  // 18 chest_minecart
+    0.3,  // 19 chicken
+    0.3,  // 20 cod
+    0.7,  // 21 command_block_minecart
+    0.7,  // 22 cow
+    0.5,  // 23 creeper
+    0.7,  // 24 dolphin
+    0.75, // 25 donkey
+    0.0,  // 26 dragon_fireball
+    0.5,  // 27 drowned
+    0.0,  // 28 egg
+    1.2,  // 29 elder_guardian
+    0.5,  // 30 end_crystal
+    0.5,  // 31 ender_dragon
+    0.0,  // 32 ender_pearl
+    0.5,  // 33 enderman
+    0.3,  // 34 endermite
+    0.5,  // 35 evoker
+    0.0,  // 36 evoker_fangs
+    0.0,  // 37 experience_bottle
+    0.15, // 38 experience_orb
+    0.0,  // 39 eye_of_ender
+    0.0,  // 40 falling_block
+    0.0,  // 41 firework_rocket
+    0.4,  // 42 fox
+    0.3,  // 43 frog
+    0.7,  // 44 furnace_minecart
+    1.5,  // 45 ghast
+    3.0,  // 46 giant (0.5 * 6.0 scale)
+    0.0,  // 47 glow_item_frame
+    0.7,  // 48 glow_squid
+    0.7,  // 49 goat
+    0.5,  // 50 guardian
+    0.7,  // 51 hoglin
+    0.7,  // 52 hopper_minecart
+    0.75, // 53 horse
+    0.5,  // 54 husk
+    0.5,  // 55 illusioner
+    0.0,  // 56 interaction
+    0.7,  // 57 iron_golem
+    0.15, // 58 item
+    0.0,  // 59 item_display
+    0.0,  // 60 item_frame
+    0.0,  // 61 ominous_item_spawner
+    0.0,  // 62 fireball
+    0.0,  // 63 leash_knot
+    0.0,  // 64 lightning_bolt
+    0.7,  // 65 llama
+    0.0,  // 66 llama_spit
+    0.25, // 67 magma_cube
+    0.0,  // 68 marker
+    0.7,  // 69 minecart
+    0.7,  // 70 mooshroom
+    0.75, // 71 mule
+    0.4,  // 72 ocelot
+    0.0,  // 73 painting
+    0.9,  // 74 panda
+    0.3,  // 75 parrot
+    0.75, // 76 phantom
+    0.7,  // 77 pig
+    0.5,  // 78 piglin
+    0.5,  // 79 piglin_brute
+    0.5,  // 80 pillager
+    0.9,  // 81 polar_bear
+    0.0,  // 82 potion
+    0.2,  // 83 pufferfish
+    0.3,  // 84 rabbit
+    1.1,  // 85 ravager
+    0.4,  // 86 salmon
+    0.7,  // 87 sheep
+    0.0,  // 88 shulker
+    0.0,  // 89 shulker_bullet
+    0.3,  // 90 silverfish
+    0.5,  // 91 skeleton
+    0.75, // 92 skeleton_horse
+    0.25, // 93 slime
+    0.0,  // 94 small_fireball
+    1.1,  // 95 sniffer
+    0.5,  // 96 snow_golem
+    0.0,  // 97 snowball
+    0.7,  // 98 spawner_minecart
+    0.0,  // 99 spectral_arrow
+    0.8,  // 100 spider
+    0.7,  // 101 squid
+    0.5,  // 102 stray
+    0.5,  // 103 strider
+    0.14, // 104 tadpole
+    0.0,  // 105 text_display
+    0.5,  // 106 tnt
+    0.7,  // 107 tnt_minecart
+    0.7,  // 108 trader_llama
+    0.0,  // 109 trident
+    0.15, // 110 tropical_fish
+    0.7,  // 111 turtle
+    0.3,  // 112 vex
+    0.5,  // 113 villager
+    0.5,  // 114 vindicator
+    0.5,  // 115 wandering_trader
+    0.9,  // 116 warden
+    0.0,  // 117 wind_charge
+    0.5,  // 118 witch
+    1.0,  // 119 wither
+    0.5,  // 120 wither_skeleton
+    0.0,  // 121 wither_skull
+    0.5,  // 122 wolf
+    0.7,  // 123 zoglin
+    0.5,  // 124 zombie
+    0.75, // 125 zombie_horse
+    0.5,  // 126 zombie_villager
+    0.5,  // 127 zombified_piglin
+    0.5,  // 128 player
+    0.0,  // 129 fishing_bobber
+];
 
 // ---------------------------------------------------------------------------
 // Enchantment glint (foil) predicate
@@ -4814,8 +5003,6 @@ impl LiveSession {
     pub fn light_effect_lanes(&self) -> (f32, f32, f32) {
         /// `MobEffects.NIGHT_VISION` registry id.
         const NIGHT_VISION_ID: i32 = 15;
-        /// `MobEffects.DARKNESS` registry id.
-        const DARKNESS_ID: i32 = 32;
         /// Vanilla boss-bar flag for "darken sky".
         const DARKEN_SKY_FLAG: u8 = 0x04;
         let effects = self
@@ -4827,7 +5014,7 @@ impl LiveSession {
                 crate::lightmap::night_vision_scale(effect.duration, 0.0)
             });
         let darkness = effects
-            .and_then(|effects| effects.get(&DARKNESS_ID))
+            .and_then(|effects| effects.get(&DARKNESS_EFFECT_ID))
             .map_or(0.0, |_| 1.0);
         let darken_world = if self
             .boss_bars
@@ -4839,6 +5026,51 @@ impl LiveSession {
             0.0
         };
         (night_vision, darkness, darken_world)
+    }
+
+    /// `FogRenderer.setupFog`'s `MobEffectFogFunction` inputs for the local
+    /// player — the `(blindness ticks, darkness ticks, darkness blend)`
+    /// triple `GpuRenderer::set_fog_mob_effects` consumes.
+    ///
+    /// Blindness (`ger$a`) reads `min(1, duration / 20)` off the remaining
+    /// ticks, `u32::MAX` for the infinite sentinel; darkness (`ger$b`) reads
+    /// `MobEffectInstance.getBlendFactor(entity, partialTick)` — the
+    /// `BlendState` pair ticked in [`Self::tick_gameplay_frame`], lerped by
+    /// the frame's position inside the 50 ms tick
+    /// (`status_effect_accumulator / 0.05`). Effect ids resolve through the
+    /// graphics-facts artifact (`effect_ordinal`) with the
+    /// `MobEffects.<clinit>` literals as fallback.
+    pub fn fog_mob_effect_state(&self) -> (Option<u32>, Option<u32>, f32) {
+        let effects = self
+            .player_entity_id
+            .and_then(|id| self.mob_effects.get(&id));
+        let ordinal = |name: &str, fallback: i32| {
+            visual_facts::active()
+                .and_then(|facts| facts.effect_ordinal(name))
+                .unwrap_or(fallback)
+        };
+        let ticks = |effect: &LiveMobEffect| {
+            if effect.duration < 0 {
+                u32::MAX
+            } else {
+                effect.duration.max(0) as u32
+            }
+        };
+        let blindness = effects
+            .and_then(|effects| effects.get(&ordinal("blindness", BLINDNESS_EFFECT_ID)))
+            .map(ticks);
+        let darkness = effects
+            .and_then(|effects| effects.get(&ordinal("darkness", DARKNESS_EFFECT_ID)))
+            .map(ticks);
+        let partial_tick = (self.status_effect_accumulator / 0.05).clamp(0.0, 1.0) as f32;
+        let blend = effects
+            .and_then(|effects| effects.get(&ordinal("darkness", DARKNESS_EFFECT_ID)))
+            .map_or(1.0, |effect| {
+                // `Mth.lerp(partialTick, factorPreviousFrame, factor)`.
+                effect.blend_factor_previous
+                    + (effect.blend_factor - effect.blend_factor_previous) * partial_tick
+            });
+        (blindness, darkness, blend)
     }
 
     /// Current VFX1 dynamic colored lights for the frame's light UBO.
@@ -5366,6 +5598,160 @@ impl LiveSession {
                 rgba: [0.0, 0.0, 0.0, alpha],
                 height_above_floor: height,
             });
+        }
+        out
+    }
+
+    /// `Level.getRawBrightness`-equivalent at one integer cell: the same
+    /// `max(block, sky - skyDarken)` fold [`Self::screen_effect_input`]
+    /// documents, sampled at the cell rather than the eye.
+    fn entity_shadow_raw_light(&self, x: i32, y: i32, z: i32) -> u8 {
+        let (block_light, sky_light) =
+            self.sample_block_and_sky_light(x as f32, y as f32, z as f32);
+        let sky_darken = crate::lightmap::vanilla_sky_darken(
+            self.world_time_ticks(),
+            self.world.rain_level,
+            self.world.thunder_level,
+        );
+        let sky_darken_level = ((1.0 - sky_darken).clamp(0.0, 1.0) * 11.0).round() as u8;
+        block_light.max(sky_light.saturating_sub(sky_darken_level))
+    }
+
+    /// `BlockState.isFullCube` for the shadow scan: the collision shape is
+    /// the unit block box. `push_collision_aabbs` returns the state's boxes
+    /// in world space; union bounds equal to the cell means vanilla's gate
+    /// passes (slabs, stairs, fences, snow layers and every partial shape
+    /// fail it exactly like `isCollisionShapeFullBlock` does).
+    fn entity_shadow_cell_is_full_cube(
+        &self,
+        state: u32,
+        x: i32,
+        y: i32,
+        z: i32,
+        scratch: &mut Vec<Aabb>,
+    ) -> bool {
+        scratch.clear();
+        self.world
+            .blocks
+            .push_collision_aabbs(state, x, y, z, scratch);
+        if scratch.is_empty() {
+            return false;
+        }
+        let (ox, oy, oz) = (f64::from(x), f64::from(y), f64::from(z));
+        let (mut min, mut max) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for aabb in scratch.iter() {
+            for axis in 0..3 {
+                min[axis] = min[axis].min(aabb.min[axis]);
+                max[axis] = max[axis].max(aabb.max[axis]);
+            }
+        }
+        min == [ox, oy, oz] && max == [ox + 1.0, oy + 1.0, oz + 1.0]
+    }
+
+    /// This frame's vanilla entity-shadow quads — the
+    /// `EntityRenderDispatcher.renderShadow` (`gkh`) block scan for every
+    /// staged, visible, shadow-casting entity, for *every* visual preset:
+    /// the gate is the Video `Entity Shadows` toggle
+    /// (`Options.entityShadows`, enforced by the caller), not the
+    /// `MeguNatural` style that owns the invented contact shadows.
+    ///
+    /// Per entity the port reproduces `render()`'s gate arithmetic
+    /// (`(1 - dist²/256) * shadowOpacity > 0`, `shadowRadius > 0`,
+    /// `!isInvisible`), `LivingEntityRenderer.getShadowRadius`'s
+    /// `shadowRadius * entity.getScale()` (baby = `0.5`), the
+    /// `min(radius, 32)` clamp, and the per-cell walk: the block *below*
+    /// each scan cell must be non-invisible, `isFullCube`, have outline
+    /// bounds and sit under `getMaxLocalRawBrightness > 3`; the quad alpha
+    /// is `(opacity - 0.5·(entityY - scanY)) · 0.5 · lightmapBrightness`
+    /// folded with the `shadow.png` disc coverage by
+    /// [`megu_client_mesh::entity_aux_visuals`]. `camera` is the frame eye
+    /// position vanilla measures `getSquaredDistanceToCamera` against, and
+    /// `staged` is the entity set this refresh put on screen — an entity
+    /// the render gate dropped must not leave a shadow behind.
+    pub fn entity_shadow_quads(
+        &self,
+        camera: [f64; 3],
+        staged: &std::collections::HashSet<i32>,
+    ) -> Vec<EntityShadowQuad> {
+        use megu_client_mesh::entity_aux_visuals::{
+            entity_shadow_cell_quad, entity_shadow_scan,
+        };
+        let mut out = Vec::new();
+        let mut boxes: Vec<Aabb> = Vec::new();
+        let ambient = crate::lightmap::dimension_ambient_light(self.dimension_kind());
+        for (eid, rig, pos, _tracked) in self.entity_render_entries() {
+            if out.len() >= MAX_ENTITY_SHADOW_QUADS || !staged.contains(&eid) {
+                continue;
+            }
+            // `render()`: `!entity.isInvisible()` and `shadowRadius > 0`.
+            if self
+                .world
+                .entity_visual_state(eid)
+                .is_some_and(|visual| visual.invisible)
+            {
+                continue;
+            }
+            let type_index = usize::from(rig.entity_type_id);
+            if type_index >= ENTITY_SHADOW_RADII.len() {
+                continue;
+            }
+            let base_radius = ENTITY_SHADOW_RADII[type_index];
+            if base_radius <= 0.0 {
+                continue;
+            }
+            // `LivingEntityRenderer.getShadowRadius` = field * getScale();
+            // `is_baby` is the session's `getScale() == 0.5` fact.
+            let scale = if self
+                .world
+                .entity_visual_state(eid)
+                .is_some_and(|visual| visual.is_baby)
+            {
+                0.5
+            } else {
+                1.0
+            };
+            let Some(scan) = entity_shadow_scan(pos, camera, base_radius * scale, 1.0) else {
+                continue;
+            };
+            let mut cells = 0usize;
+            for sz in scan.min[2]..=scan.max[2] {
+                for sx in scan.min[0]..=scan.max[0] {
+                    for sy in scan.min[1]..=scan.max[1] {
+                        if cells >= MAX_ENTITY_SHADOW_CELLS || out.len() >= MAX_ENTITY_SHADOW_QUADS
+                        {
+                            break;
+                        }
+                        cells += 1;
+                        // `renderShadowPart`: `pos.down()` supplies the
+                        // block state; `pos` (the scan cell) supplies the
+                        // light query and the quad's Y.
+                        let Some(state) = self.world.get_block_state(sx, sy - 1, sz) else {
+                            continue;
+                        };
+                        if state == 0 {
+                            continue;
+                        }
+                        let is_full_cube = self
+                            .entity_shadow_cell_is_full_cube(state, sx, sy - 1, sz, &mut boxes);
+                        if !is_full_cube {
+                            continue;
+                        }
+                        let raw_light = self.entity_shadow_raw_light(sx, sy, sz);
+                        if raw_light <= 3 {
+                            continue;
+                        }
+                        let brightness = crate::lightmap::get_brightness(ambient, raw_light);
+                        if let Some(quad) =
+                            entity_shadow_cell_quad(&scan, [sx, sy, sz], brightness)
+                        {
+                            out.push(EntityShadowQuad {
+                                entity_id: eid,
+                                quad,
+                            });
+                        }
+                    }
+                }
+            }
         }
         out
     }
@@ -11242,12 +11628,22 @@ impl LiveSession {
             } => {
                 let effects = self.mob_effects.entry(eid).or_default();
                 if effects.len() < 32 || effects.contains_key(&effect_id) {
+                    // `MobEffectInstance.update` merges into the live
+                    // instance and keeps its `BlendState`; only a genuinely
+                    // new effect starts the ramp at `factor = 0`.
+                    let (blend_factor, blend_factor_previous) = effects
+                        .get(&effect_id)
+                        .map_or((0.0, 0.0), |old| {
+                            (old.blend_factor, old.blend_factor_previous)
+                        });
                     effects.insert(
                         effect_id,
                         LiveMobEffect {
                             amplifier,
                             duration,
                             flags,
+                            blend_factor,
+                            blend_factor_previous,
                         },
                     );
                 }
@@ -12384,9 +12780,37 @@ impl LiveSession {
                 .player_entity_id
                 .and_then(|id| self.mob_effects.get_mut(&id))
             {
-                for effect in effects.values_mut() {
-                    if effect.duration > 0 {
-                        effect.duration = (effect.duration - effect_ticks).max(0);
+                // `MobEffects.DARKNESS`'s `setBlendDuration(22)` — the only
+                // effect whose `BlendState` ramps; every other effect's
+                // blend duration of 0 pins `factor` at 1.0.
+                const DARKNESS_BLEND_TICKS: u8 = 22;
+                let darkness_id = visual_facts::active()
+                    .and_then(|facts| facts.effect_ordinal("darkness"))
+                    .unwrap_or(DARKNESS_EFFECT_ID);
+                for _ in 0..effect_ticks {
+                    for (effect_id, effect) in effects.iter_mut() {
+                        if effect.duration > 0 {
+                            effect.duration = (effect.duration - 1).max(0);
+                        }
+                        // `BlendState.tick`: `factorPreviousFrame` trails one
+                        // tick, then `factor` chases its target — `1.0`
+                        // unless the effect ends within the blend window
+                        // (`endsWithin(22)`), `0.0` — at `1/22` per tick.
+                        effect.blend_factor_previous = effect.blend_factor;
+                        if Some(*effect_id) != Some(darkness_id) {
+                            effect.blend_factor = 1.0;
+                            continue;
+                        }
+                        let target = if effect.duration < 0 || effect.duration > i32::from(DARKNESS_BLEND_TICKS) {
+                            1.0
+                        } else {
+                            0.0
+                        };
+                        if effect.blend_factor != target {
+                            let step = 1.0 / f32::from(DARKNESS_BLEND_TICKS);
+                            effect.blend_factor +=
+                                (target - effect.blend_factor).clamp(-step, step);
+                        }
                     }
                 }
                 effects.retain(|_, effect| effect.duration != 0);
@@ -16147,6 +16571,8 @@ mod tests {
                 amplifier: 0,
                 duration: -1,
                 flags: 0,
+                blend_factor: 1.0,
+                blend_factor_previous: 1.0,
             },
         );
         effects.insert(
@@ -16155,6 +16581,8 @@ mod tests {
                 amplifier: 0,
                 duration: 400,
                 flags: 0,
+                blend_factor: 1.0,
+                blend_factor_previous: 1.0,
             },
         );
         let darken_sky = [4u8; 16];
@@ -21255,6 +21683,176 @@ mod tests {
         );
         live.set_entity_position(30, [0.0, 67.0, 0.0]);
         assert!(live.entity_contact_shadow_quads().is_empty());
+    }
+
+    /// `EntityRenderDispatcher.renderShadow` (`gkh`) end to end: a zombie
+    /// (type 124, `shadowRadius` 0.5) standing on a lit full-cube floor emits
+    /// one top-face quad per accepted scan cell, gated to the staged set and
+    /// the 16-block distance fade — the Vanilla preset's stock shadow.
+    #[test]
+    fn entity_shadow_quads_walk_the_vanilla_block_scan() {
+        let (mut live, _tx) = session();
+        let state_count = live.world.state_count;
+        seed_air_column(&mut live, state_count);
+        // The shadow gate needs `isFullCube` (unit collision box) *and*
+        // `getMaxLocalRawBrightness > 3`: pick a real full-cube state out of
+        // the loaded table rather than pinning an id, and drive the floor
+        // section's block light to 15 so the light gate passes at night too.
+        let mut scratch = Vec::new();
+        let floor_state = (1..state_count as u32)
+            .find(|&state| live.entity_shadow_cell_is_full_cube(state, 0, 63, 0, &mut scratch))
+            .expect("the builtin block table has a full-cube state");
+        {
+            use megu_client::world::StoredSection;
+            let floor = StoredSection {
+                palette: megu_kernel::PalettedSection::new_single_bounded(
+                    floor_state,
+                    state_count,
+                )
+                .unwrap(),
+                block_light: [0xff; megu_client_mesh::LIGHT_BYTES],
+                sky_light: [0x00; megu_client_mesh::LIGHT_BYTES],
+                biomes: [0; 64],
+                has_non_air: true,
+            };
+            let col = live.world.columns.get_mut(&(0, 0)).unwrap();
+            // y in [48, 63] -> section index 7 for min_y = -64.
+            col.sections[7] = floor;
+        }
+
+        // Zombie (type 124) stands on the floor; camera 8 blocks south.
+        add_entity(&mut live, 30, 124, [0.5, 64.0, 0.5]);
+        let staged = std::collections::HashSet::from([30]);
+        let eye = [0.5, 65.0, 8.5];
+
+        let quads = live.entity_shadow_quads(eye, &staged);
+        assert!(!quads.is_empty(), "lit floor under a mob must shadow");
+        assert!(quads.iter().all(|quad| quad.entity_id == 30));
+        assert!(
+            quads.iter().all(|quad| quad.quad.normal == [0.0, 1.0, 0.0]),
+            "shadow quads are up-facing top faces: {quads:?}"
+        );
+        // Quads sit on cell top faces lifted by the 1/64 view-offset stand-in.
+        for quad in &quads {
+            let y = quad.quad.positions[0][1];
+            assert!(
+                (y - 63.015_625).abs() < 1e-4 || (y - 64.015_625).abs() < 1e-4,
+                "quad must ride a floor-cell top face + lift: {y}"
+            );
+            // Darkness rides the packed-RGB tint lane.
+            let packed = quad.quad.tint_index as u32;
+            assert_eq!(packed & 0x0100_0000, 0x0100_0000);
+            assert_eq!(packed & (1 << 30), 1 << 30);
+        }
+        // The centre cell under the entity is the darkest; a radius-0.5
+        // kernel never reaches the (2,*,*) column.
+        assert!(quads.iter().any(|quad| {
+            quad.quad.positions[0][0] == 0.0 && quad.quad.positions[0][2] == 0.0
+        }));
+
+        // Render-gate drop: an unstaged entity leaves no shadow behind.
+        assert!(live
+            .entity_shadow_quads(eye, &std::collections::HashSet::new())
+            .is_empty());
+        // Distance fade: past `1 - dist²/256 <= 0` (16 blocks) nothing draws.
+        live.set_entity_position(30, [0.5, 64.0, 40.5]);
+        assert!(live.entity_shadow_quads(eye, &staged).is_empty());
+    }
+
+    /// `MobEffectInstance.BlendState` through the session: a fresh darkness
+    /// effect ramps `factor` at `1/22` per tick toward `1.0`, holds while the
+    /// duration is outside the last-22-tick window, and fades back to `0`;
+    /// `getBlendFactor`'s partialTick lerp reads the pair.
+    #[test]
+    fn darkness_blend_factor_ramps_fades_and_holds() {
+        let (mut live, _tx) = session();
+        let player = 7;
+        live.player_entity_id = Some(player);
+        // Duration 400 -> outside the fade window for the whole ramp.
+        live.mob_effects.entry(player).or_default().insert(
+            DARKNESS_EFFECT_ID,
+            LiveMobEffect {
+                amplifier: 0,
+                duration: 400,
+                flags: 0,
+                blend_factor: 0.0,
+                blend_factor_previous: 0.0,
+            },
+        );
+        // Eleven 50 ms frames = eleven game ticks: `factor` reached 11/22 =
+        // 0.5 and `factorPreviousFrame` trails at 10/22. At a tick boundary
+        // `partialTick` is 0, so `getBlendFactor` reads the previous frame.
+        for _ in 0..11 {
+            live.tick_gameplay_frame(0.05);
+        }
+        let (blindness, darkness, blend) = live.fog_mob_effect_state();
+        assert_eq!(blindness, None);
+        assert_eq!(darkness, Some(389));
+        assert!(
+            (blend - (10.0 / 22.0)).abs() < 1e-3,
+            "11 ticks into the 22-tick ramp must read the previous frame's 10/22: {blend}"
+        );
+        // Halfway through the next tick the lerp sits between the pair.
+        live.status_effect_accumulator = 0.025;
+        let (_, _, blend) = live.fog_mob_effect_state();
+        assert!(
+            (blend - (21.0 / 44.0)).abs() < 1e-3,
+            "partialTick 0.5 lerp of 10/22 -> 11/22: {blend}"
+        );
+        live.status_effect_accumulator = 0.0;
+        // Run to saturation: the ramp completes at tick 22 and holds.
+        for _ in 0..30 {
+            live.tick_gameplay_frame(0.05);
+        }
+        let (_, _, blend) = live.fog_mob_effect_state();
+        assert!((blend - 1.0).abs() < 1e-3, "sustained darkness reads 1.0: {blend}");
+        // Drain past expiry: the last-22-tick window chases the factor to 0
+        // and the retained-out effect leaves the neutral blend.
+        for _ in 0..400 {
+            live.tick_gameplay_frame(0.05);
+        }
+        let (_, darkness, blend) = live.fog_mob_effect_state();
+        assert_eq!(darkness, None, "the effect expired and was retained out");
+        assert_eq!(blend, 1.0, "no darkness effect -> neutral blend");
+    }
+
+    /// Blindness rides its own lane: remaining ticks (or `u32::MAX` for the
+    /// infinite sentinel), independent of the darkness blend.
+    #[test]
+    fn fog_mob_effect_state_reports_both_lanes() {
+        let (mut live, _tx) = session();
+        let player = 7;
+        live.player_entity_id = Some(player);
+        let effects = live.mob_effects.entry(player).or_default();
+        effects.insert(
+            BLINDNESS_EFFECT_ID,
+            LiveMobEffect {
+                amplifier: 0,
+                duration: -1,
+                flags: 0,
+                blend_factor: 1.0,
+                blend_factor_previous: 1.0,
+            },
+        );
+        effects.insert(
+            DARKNESS_EFFECT_ID,
+            LiveMobEffect {
+                amplifier: 0,
+                duration: 100,
+                flags: 0,
+                blend_factor: 0.25,
+                blend_factor_previous: 0.5,
+            },
+        );
+        let (blindness, darkness, blend) = live.fog_mob_effect_state();
+        assert_eq!(blindness, Some(u32::MAX), "infinite sentinel -> u32::MAX");
+        assert_eq!(darkness, Some(100));
+        // status_effect_accumulator starts at 0 -> partialTick 0 -> previous.
+        assert_eq!(blend, 0.5);
+        // Mid-tick the lerp moves toward the current factor.
+        live.status_effect_accumulator = 0.025;
+        let (_, _, blend) = live.fog_mob_effect_state();
+        assert!((blend - 0.375).abs() < 1e-6, "partialTick 0.5 lerp: {blend}");
     }
 
     #[test]
