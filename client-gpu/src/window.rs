@@ -411,8 +411,9 @@ fn offhand_first_person_viewmodel(
         } else {
             0.0
         },
-        use_progress: if offhand_using {
-            main.use_progress
+        use_ticks: if offhand_using { main.use_ticks } else { 0.0 },
+        use_duration_ticks: if offhand_using {
+            main.use_duration_ticks
         } else {
             0.0
         },
@@ -421,6 +422,10 @@ fn offhand_first_person_viewmodel(
         } else {
             FirstPersonUseKind::None
         },
+        // `Player.isScoping()` is player state, not hand state: it suppresses
+        // both hands, so the off hand must inherit it rather than re-derive it
+        // from its own (reset) use kind.
+        scoping: main.scoping,
         walk_bob_x: main.walk_bob_x,
         walk_bob_y: main.walk_bob_y,
         equip_progress: main.equip_progress,
@@ -10621,12 +10626,15 @@ impl GpuApp {
         active
             .renderer
             .set_light_effect_state(night_vision, darkness, darken_world);
+        // `GameRenderer.renderLevel`'s hand gate is first person, not
+        // sleeping, game mode not spectator and GUI not hidden. Megu has no
+        // F1 source for the last term; screens and the pause menu are *not*
+        // part of it — vanilla draws them over a frame that still has the
+        // hand.
         let vm = live.first_person_viewmodel(
-            self.ui.screen == Screen::InGameHud
-                && self.container_screen.is_none()
-                && !self.paused
-                && self.camera_controller.mode == CameraMode::FirstPerson
-                && self.spectator_view.is_none(),
+            self.camera_controller.mode == CameraMode::FirstPerson
+                && !live.is_sleeping()
+                && live.game_mode != 3,
             (0.0, 0.0),
         );
         // The session keeps one swing/use clock for both hands; hand it
@@ -10646,7 +10654,8 @@ impl GpuApp {
         }
         if self.viewmodel_item_use_hand == LiveSession::OFF_HAND {
             vm.using_kind = FirstPersonUseKind::None;
-            vm.use_progress = 0.0;
+            vm.use_ticks = 0.0;
+            vm.use_duration_ticks = 0.0;
         }
         let uv_rect = vm
             .held_item_name
@@ -10669,13 +10678,10 @@ impl GpuApp {
             [light, light, light],
             elapsed_secs,
         );
-        let spyglass_active = vm.visible
-            && self.right_mouse_held
-            && (vm
-                .held_item_name
-                .as_deref()
-                .is_some_and(|name| name.contains("spyglass"))
-                || live.hud.offhand.as_deref().is_some_and(|name| name.contains("spyglass")));
+        // The scope overlay and the hand suppression are one predicate —
+        // `Player.isScoping()` — so the square and the empty frame cannot
+        // disagree about whether the player is looking through a spyglass.
+        let spyglass_active = vm.visible && live.is_scoping();
         active
             .renderer
             .set_spyglass_alpha(if spyglass_active { 1.0 } else { 0.0 });
@@ -19599,7 +19605,9 @@ mod viewmodel_wiring_tests {
             held_color_rgb: [1.0; 3],
             is_block: false,
             swing_progress: 0.4,
-            use_progress: 0.5,
+            use_ticks: 10.0,
+            use_duration_ticks: 32.0,
+            scoping: false,
             using_kind: FirstPersonUseKind::Eat,
             walk_bob_x: 0.1,
             walk_bob_y: -0.05,
@@ -19619,7 +19627,8 @@ mod viewmodel_wiring_tests {
         assert_eq!(vm.held_item_name.as_deref(), Some("minecraft:torch"));
         assert!(vm.is_block, "torch is a blocky held item");
         assert_eq!(vm.swing_progress, 0.0, "main-hand swing stays home");
-        assert_eq!(vm.use_progress, 0.0);
+        assert_eq!(vm.use_ticks, 0.0);
+        assert_eq!(vm.use_duration_ticks, 0.0);
         assert_eq!(vm.using_kind, FirstPersonUseKind::None);
         // Shared timing/bob/equip fields carry over from the main snapshot.
         assert_eq!(vm.walk_bob_x, 0.1);
@@ -19636,7 +19645,8 @@ mod viewmodel_wiring_tests {
             LiveSession::OFF_HAND,
         );
         assert_eq!(swung.swing_progress, 0.4);
-        assert_eq!(swung.use_progress, 0.5);
+        assert_eq!(swung.use_ticks, 10.0);
+        assert_eq!(swung.use_duration_ticks, 32.0);
         assert_eq!(swung.using_kind, FirstPersonUseKind::Eat);
         assert!(!swung.is_block, "shield is a flat held item");
 

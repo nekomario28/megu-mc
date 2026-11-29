@@ -233,10 +233,13 @@ const CHARGE_TILT_Z: f32 = -9.785;
 /// Closing `Axis.YN.rotationDegrees(i * 45.0F)` of every charge branch.
 const CHARGE_FINAL_ROT_Y: f32 = 45.0;
 
-/// `getUseDuration` of the animations that carry their own charge curve.
-const FOOD_USE_TICKS: f32 = 32.0;
+/// Use-curve divisors of the `ItemInHandRenderer` branches that carry their
+/// own charge curve. `EAT`/`DRINK` are absent on purpose: their divisor is the
+/// used stack's `getUseDuration`, which is item data.
 const BOW_USE_TICKS: f32 = 20.0;
-/// `CrossbowItem.getChargeDuration`.
+/// `CrossbowItem.getChargeDuration` at the unenchanted charge modifier,
+/// `Mth.floor(1.25F * 20)`; Quick Charge is enchantment data the client does
+/// not resolve yet.
 const CROSSBOW_CHARGE_TICKS: f32 = 25.0;
 /// `UseAnim.SPEAR` wind-up length; the branch divides its tick count by ten.
 const SPEAR_USE_TICKS: f32 = 10.0;
@@ -848,6 +851,7 @@ impl FirstPersonViewmodelPass {
         // mutable borrow, and a per-hand cache costs at most one archive read
         // per item the offhand actually draws.
         offhand.use_glint_from(device, self);
+        offhand.use_arm_skin_from(device, self);
         offhand
     }
 
@@ -883,6 +887,28 @@ impl FirstPersonViewmodelPass {
             self.glint_fallback_pending = false;
             self.rebuild_bind_group(device);
         }
+    }
+
+    /// Sample the main hand's arm-skin sheet.
+    ///
+    /// Vanilla draws an empty main hand nowhere, so the bare arm only ever
+    /// appears in the off-hand pass — the sheet the player's skin already
+    /// filled on the main pass has to reach it. Cloning the texture handle
+    /// keeps one upload per skin for both hands, the way the glint layer is
+    /// shared; the bind group is rebuilt because it names the view.
+    pub(crate) fn use_arm_skin_from(&mut self, device: &wgpu::Device, main_hand: &Self) {
+        self.arm_skin_texture = main_hand.arm_skin_texture.clone();
+        self.arm_skin_fallback_pending = main_hand.arm_skin_fallback_pending;
+        self.arm_skin_bind_group = make_bind_group(
+            device,
+            &self.bind_group_layout,
+            &self.uniform_buffer,
+            &self
+                .arm_skin_texture
+                .create_view(&wgpu::TextureViewDescriptor::default()),
+            &self.sampler,
+            &self.glint_view,
+        );
     }
 
     pub const fn vertex_capacity(&self) -> usize {
@@ -1164,6 +1190,45 @@ pub fn classify_viewmodel(vm: &FirstPersonViewmodel) -> ViewmodelGeometryKind {
     }
 }
 
+/// A first-person hand.
+///
+/// Vanilla keeps the two hands as two `renderArmWithItem` calls over one
+/// `evaluateWhichHandsToRender` result; this pass keeps them as two passes, so
+/// the side is an explicit argument everywhere the draw decision is made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandSide {
+    /// The main hand (`InteractionHand.MAIN_HAND`).
+    Main,
+    /// The off hand (`InteractionHand.OFF_HAND`).
+    Off,
+}
+
+/// Vanilla's decision to draw one hand.
+///
+/// `GameRenderer.renderLevel` owns the frame gate and folds it into
+/// [`FirstPersonViewmodel::visible`] (first person, not sleeping, not
+/// spectator); this function is `renderArmWithItem`'s own two predicates:
+///
+/// * `if (player.isScoping()) return;` runs **before** the item branches, so a
+///   scoping player draws neither hand nor held item — that is what leaves the
+///   scope overlay unobstructed.
+/// * an empty stack draws the arm only from the off hand
+///   (`if (!mainHand && !player.isInvisible()) renderPlayerArm(...)`); an empty
+///   main hand draws nothing at all.
+///
+/// `isInvisible()` has no client input yet (audit HP-2), so the arm is drawn
+/// for an invisible player who is not scoping.
+pub fn draws_hand(vm: &FirstPersonViewmodel, side: HandSide) -> bool {
+    if !vm.visible || vm.scoping {
+        return false;
+    }
+    match (side, vm.held_item_name.is_none()) {
+        (_, false) => true,
+        (HandSide::Main, true) => false,
+        (HandSide::Off, true) => true,
+    }
+}
+
 /// Geometry kind for the held item, preferring the resolved model.
 ///
 /// Vanilla never looks at the item registry here: `ItemRenderer` asks the baked
@@ -1399,41 +1464,58 @@ impl HandUseAnim {
         }
     }
 
-    /// `getUseDuration` of the animation, in ticks.
+    /// The division this branch applies to the use clock, in ticks.
     ///
-    /// Vanilla reads this from the item stack and counts ticks; the snapshot's
-    /// [`FirstPersonViewmodel::use_progress`] is the elapsed fraction, so the
-    /// tick count is rebuilt from it to keep the charge curves in phase.
-    pub const fn use_ticks(self) -> f32 {
+    /// `EAT`/`DRINK` are the only branches whose divisor is item data
+    /// (`getUseDuration`); `None` there means the stack's duration is
+    /// unresolved, so the clock has no input to normalise.
+    const fn duration_ticks(self, item_duration_ticks: f32) -> Option<f32> {
         match self {
-            Self::None | Self::Block => 0.0,
-            Self::Eat | Self::Drink => FOOD_USE_TICKS,
-            Self::Bow => BOW_USE_TICKS,
-            Self::Crossbow => CROSSBOW_CHARGE_TICKS,
-            Self::Spear => SPEAR_USE_TICKS,
+            Self::None | Self::Block => None,
+            Self::Eat | Self::Drink => {
+                if item_duration_ticks > 0.0 {
+                    Some(item_duration_ticks)
+                } else {
+                    None
+                }
+            }
+            Self::Bow => Some(BOW_USE_TICKS),
+            Self::Crossbow => Some(CROSSBOW_CHARGE_TICKS),
+            Self::Spear => Some(SPEAR_USE_TICKS),
         }
     }
 }
 
 /// Vanilla `ItemInHandRenderer.renderArmWithItem` for a held item or block.
 ///
-/// `use_progress` is the elapsed fraction of the current use animation; the
-/// branch selects the same transform set vanilla's `UseAnim` switch selects.
-/// `Block` deliberately adds nothing beyond the arm transform: vanilla draws
-/// the raised shield from the shield's block-entity-without-level model
-/// (`ShieldModel`), so a hand offset here would be a second, invented raise.
+/// `use_ticks` is vanilla's `f` — the use clock in **ticks**, not a fraction of
+/// some window — and each branch divides it by its own duration, exactly as the
+/// `UseAnim` switch does. Only `EAT`/`DRINK` divide by the item's own
+/// `getUseDuration` (`use_duration_ticks`); the bow, crossbow and spear
+/// branches divide by constants of the renderer itself.
+///
+/// `use_duration_ticks == 0` means the used stack's `getUseDuration` is
+/// unresolved. Vanilla's eat curve is `remaining / getUseDuration`, so without
+/// a duration there is no input to evaluate and the branch contributes only
+/// `applyItemArmTransform`. It is deliberately not clamped to a fallback
+/// constant: the duration is per-item data (`food.eat_seconds`), not a value
+/// this pass may invent.
+///
+/// `Block` also adds nothing beyond the arm transform: vanilla draws the raised
+/// shield from the shield's block-entity-without-level model (`ShieldModel`),
+/// so a hand offset here would be a second, invented raise.
 pub fn render_arm_with_item_chain(
     arm: HandArm,
     anim: HandUseAnim,
     equip_progress: f32,
     swing_progress: f32,
-    use_progress: f32,
+    use_ticks: f32,
+    use_duration_ticks: f32,
 ) -> HandTransformChain {
     let sign = arm.sign();
     let equip = finite_or(equip_progress, 0.0);
     let swing = unit_interval(swing_progress);
-    let progress = unit_interval(use_progress);
-    let use_ticks = progress * anim.use_ticks();
+    let use_ticks = finite_or(use_ticks, 0.0).max(0.0);
     let mut chain = HandTransformChain::new();
     match anim {
         HandUseAnim::None => {
@@ -1448,32 +1530,33 @@ pub fn render_arm_with_item_chain(
         }
         HandUseAnim::Eat | HandUseAnim::Drink => {
             // Vanilla counts down from `getUseItemRemainingTicks()`, so the
-            // curve runs on the remaining fraction, not the elapsed one.
-            let duration = anim.use_ticks();
-            let remaining = (1.0 - progress) * duration;
-            let fraction = remaining / duration;
-            if fraction < EAT_EXTRA_JIGGLE_CUTOFF {
+            // curve runs on the remaining ticks, not the elapsed ones.
+            if let Some(duration) = anim.duration_ticks(finite_or(use_duration_ticks, 0.0)) {
+                let remaining = (duration - use_ticks).clamp(0.0, duration);
+                let fraction = remaining / duration;
+                if fraction < EAT_EXTRA_JIGGLE_CUTOFF {
+                    chain.push(HandTransformOp::Translate([
+                        0.0,
+                        (remaining / 4.0 * PI).cos().abs() * EAT_EXTRA_JIGGLE_SCALE,
+                        0.0,
+                    ]));
+                }
+                let jiggle = (1.0 - f64::from(fraction).powf(EAT_JIGGLE_EXPONENT)) as f32;
                 chain.push(HandTransformOp::Translate([
-                    0.0,
-                    (remaining / 4.0 * PI).cos().abs() * EAT_EXTRA_JIGGLE_SCALE,
-                    0.0,
+                    jiggle * EAT_JIGGLE_X_POS_SCALE * sign,
+                    jiggle * EAT_JIGGLE_Y_POS_SCALE,
+                    jiggle * EAT_JIGGLE_Z_POS_SCALE,
                 ]));
+                chain.push(HandTransformOp::RotateY(radians(
+                    sign * jiggle * EAT_JIGGLE_Y_ROT_AMOUNT,
+                )));
+                chain.push(HandTransformOp::RotateX(radians(
+                    jiggle * EAT_JIGGLE_X_ROT_AMOUNT,
+                )));
+                chain.push(HandTransformOp::RotateZ(radians(
+                    sign * jiggle * EAT_JIGGLE_Z_ROT_AMOUNT,
+                )));
             }
-            let jiggle = (1.0 - f64::from(fraction).powf(EAT_JIGGLE_EXPONENT)) as f32;
-            chain.push(HandTransformOp::Translate([
-                jiggle * EAT_JIGGLE_X_POS_SCALE * sign,
-                jiggle * EAT_JIGGLE_Y_POS_SCALE,
-                jiggle * EAT_JIGGLE_Z_POS_SCALE,
-            ]));
-            chain.push(HandTransformOp::RotateY(radians(
-                sign * jiggle * EAT_JIGGLE_Y_ROT_AMOUNT,
-            )));
-            chain.push(HandTransformOp::RotateX(radians(
-                jiggle * EAT_JIGGLE_X_ROT_AMOUNT,
-            )));
-            chain.push(HandTransformOp::RotateZ(radians(
-                sign * jiggle * EAT_JIGGLE_Z_ROT_AMOUNT,
-            )));
             push_item_arm_transform(&mut chain, sign, equip);
         }
         HandUseAnim::Block => push_item_arm_transform(&mut chain, sign, equip),
@@ -1577,9 +1660,15 @@ pub fn viewmodel_transform_chain_with(
     ]));
     let equip_progress = 1.0 - unit_interval(vm.equip_progress);
     let swing_progress = unit_interval(vm.swing_progress);
-    let use_progress = unit_interval(vm.use_progress);
+    let use_ticks = finite_or(vm.use_ticks, 0.0).max(0.0);
     let kind = classify_held_model(vm, model);
     match kind {
+        // Vanilla draws an empty hand's arm from `renderArmWithItem`'s
+        // `stack.isEmpty()` branch, which only exists for the off hand:
+        // `applyItemArmTransform` is never reached and the main hand draws
+        // nothing. [`draws_hand`] keeps the main pass away, and the off-hand
+        // pass mirrors the emitted geometry, so the chain here stays the
+        // right-arm one the mirror turns into `arm = getMainArm().getOpposite()`.
         ViewmodelGeometryKind::BareArm => {
             chain.append(&render_player_arm_chain(
                 HandArm::Right,
@@ -1594,7 +1683,8 @@ pub fn viewmodel_transform_chain_with(
                 HandUseAnim::from_using_kind(vm.using_kind),
                 equip_progress,
                 swing_progress,
-                use_progress,
+                use_ticks,
+                vm.use_duration_ticks,
             ));
             push_held_model_placement(
                 &mut chain,
@@ -1699,7 +1789,14 @@ fn build_hand_geometry(
     arm_model: ArmModel,
     model: Option<&HeldItemModel>,
 ) -> Option<ViewmodelGeometryInfo> {
-    if !vm.visible || (offhand && vm.held_item_name.is_none()) {
+    if !draws_hand(
+        vm,
+        if offhand {
+            HandSide::Off
+        } else {
+            HandSide::Main
+        },
+    ) {
         return None;
     }
     let kind = classify_held_model(vm, model);
@@ -2239,7 +2336,8 @@ mod tests {
 
     #[test]
     fn item_chain_keeps_vanilla_swing_and_attack_curves() {
-        let chain = render_arm_with_item_chain(HandArm::Right, HandUseAnim::None, 0.0, 0.5, 0.0);
+        let chain =
+            render_arm_with_item_chain(HandArm::Right, HandUseAnim::None, 0.0, 0.5, 0.0, 0.0);
         let rooted = 0.5_f32.sqrt();
         let preswing = (0.5 * 0.5 * PI).sin();
         let rooted_sin = (rooted * PI).sin();
@@ -2260,7 +2358,8 @@ mod tests {
         );
 
         // `applyItemArmTransform` settles 0.6 blocks above the swap pose.
-        let swapped = render_arm_with_item_chain(HandArm::Right, HandUseAnim::None, 1.0, 0.0, 0.0);
+        let swapped =
+            render_arm_with_item_chain(HandArm::Right, HandUseAnim::None, 1.0, 0.0, 0.0, 0.0);
         assert_eq!(
             swapped.ops()[1],
             HandTransformOp::Translate([0.56, -1.12, -0.72])
@@ -2268,14 +2367,16 @@ mod tests {
 
         // A blocking shield adds nothing beyond the arm transform: vanilla
         // raises the shield from the shield model, not from this chain.
-        let block = render_arm_with_item_chain(HandArm::Right, HandUseAnim::Block, 0.0, 0.0, 1.0);
+        let block =
+            render_arm_with_item_chain(HandArm::Right, HandUseAnim::Block, 0.0, 0.0, 1.0, 0.0);
         assert_eq!(
             block.ops(),
             [HandTransformOp::Translate([0.56, -0.52, -0.72])]
         );
         assert_transform_eq(
             block.compose(),
-            render_arm_with_item_chain(HandArm::Right, HandUseAnim::None, 0.0, 0.0, 0.0).compose(),
+            render_arm_with_item_chain(HandArm::Right, HandUseAnim::None, 0.0, 0.0, 0.0, 0.0)
+                .compose(),
         );
     }
 
@@ -2283,9 +2384,11 @@ mod tests {
     fn eat_curve_runs_on_the_remaining_fraction() {
         // `fraction = 1 - progress`, so the chew jiggle only starts once the
         // food is up and `1 - fraction^27` saturates as the bite finishes.
-        let early = render_arm_with_item_chain(HandArm::Right, HandUseAnim::Eat, 0.0, 0.0, 0.1);
+        let early =
+            render_arm_with_item_chain(HandArm::Right, HandUseAnim::Eat, 0.0, 0.0, 3.0, 32.0);
         assert_eq!(early.ops().len(), 5);
-        let late = render_arm_with_item_chain(HandArm::Right, HandUseAnim::Eat, 0.0, 0.0, 0.5);
+        let late =
+            render_arm_with_item_chain(HandArm::Right, HandUseAnim::Eat, 0.0, 0.0, 16.0, 32.0);
         assert_eq!(late.ops().len(), 6);
         match late.ops()[0] {
             HandTransformOp::Translate([x, y, z]) => {
@@ -2319,12 +2422,19 @@ mod tests {
 
     #[test]
     fn charge_branches_scale_z_and_hold_no_clock_term() {
-        for (anim, z_push, offset) in [
-            (HandUseAnim::Bow, 0.04, BOW_OFFSET),
-            (HandUseAnim::Crossbow, 0.04, CROSSBOW_OFFSET),
-            (HandUseAnim::Spear, 0.2, SPEAR_OFFSET),
+        for (anim, z_push, offset, full_ticks) in [
+            (HandUseAnim::Bow, 0.04, BOW_OFFSET, BOW_USE_TICKS),
+            (
+                HandUseAnim::Crossbow,
+                0.04,
+                CROSSBOW_OFFSET,
+                CROSSBOW_CHARGE_TICKS,
+            ),
+            (HandUseAnim::Spear, 0.2, SPEAR_OFFSET, SPEAR_USE_TICKS),
         ] {
-            let full = render_arm_with_item_chain(HandArm::Right, anim, 0.0, 0.0, 1.0);
+            // Each branch normalises the tick clock by its own duration, so a
+            // full charge is that many ticks — not a percentage of 1.6 s.
+            let full = render_arm_with_item_chain(HandArm::Right, anim, 0.0, 0.0, full_ticks, 0.0);
             let ops = full.ops();
             // Charge tail: tremor, `Z` push, `Z` scale, closing `Axis.YN` turn.
             assert_eq!(ops[1], HandTransformOp::Translate(offset));
@@ -2334,6 +2444,9 @@ mod tests {
             );
             assert_eq!(ops[ops.len() - 2], HandTransformOp::Scale([1.0, 1.0, 1.2]));
             assert_eq!(ops[ops.len() - 1], HandTransformOp::RotateY(radians(-45.0)));
+            let half =
+                render_arm_with_item_chain(HandArm::Right, anim, 0.0, 0.0, full_ticks / 2.0, 0.0);
+            assert_ne!(half.ops(), ops, "half the charge ticks must differ");
 
             let mut vm = FirstPersonViewmodel {
                 visible: true,
@@ -2343,14 +2456,14 @@ mod tests {
                     HandUseAnim::Crossbow => FirstPersonUseKind::CrossbowCharge,
                     _ => FirstPersonUseKind::TridentThrow,
                 },
-                use_progress: 0.5,
+                use_ticks: 0.5,
                 equip_progress: 1.0,
                 ..Default::default()
             };
             // The tremor is charge-driven; the clock no longer moves the hand.
             let early = viewmodel_pose(&vm, 16.0 / 9.0, 0.13);
             assert_eq!(early, viewmodel_pose(&vm, 16.0 / 9.0, 0.47));
-            vm.use_progress = 0.9;
+            vm.use_ticks = 0.9;
             assert_ne!(early, viewmodel_pose(&vm, 16.0 / 9.0, 0.13));
         }
     }
@@ -2371,10 +2484,24 @@ mod tests {
             HandUseAnim::Spear,
         ] {
             for progress in [0.0, 0.4, 1.0] {
-                let right =
-                    render_arm_with_item_chain(HandArm::Right, anim, 0.2, 0.5, progress).compose();
-                let left =
-                    render_arm_with_item_chain(HandArm::Left, anim, 0.2, 0.5, progress).compose();
+                let right = render_arm_with_item_chain(
+                    HandArm::Right,
+                    anim,
+                    0.2,
+                    0.5,
+                    progress * 20.0,
+                    20.0,
+                )
+                .compose();
+                let left = render_arm_with_item_chain(
+                    HandArm::Left,
+                    anim,
+                    0.2,
+                    0.5,
+                    progress * 20.0,
+                    20.0,
+                )
+                .compose();
                 assert_transform_eq(left, right.mirrored_x());
             }
         }
@@ -2385,8 +2512,15 @@ mod tests {
         let vm = bare_arm();
         let mut vertices = [ViewmodelVertex::ZERO; VIEWMODEL_MAX_VERTICES];
         let mut indices = [0; VIEWMODEL_MAX_INDICES];
-        let info =
+        // The empty hand is the off hand's: the main pass draws nothing for it
+        // (`draws_hand`), so the arm geometry comes from the off-hand entry.
+        assert!(
             build_viewmodel_geometry(&vm, 16.0 / 9.0, None, 0.0, &mut vertices, &mut indices)
+                .is_none(),
+            "the main-hand pass must never draw the bare arm"
+        );
+        let info =
+            build_offhand_viewmodel_geometry(&vm, 16.0 / 9.0, 0.0, &mut vertices, &mut indices)
                 .unwrap();
         assert_eq!(info.kind, ViewmodelGeometryKind::BareArm);
         assert_eq!((info.vertex_count, info.index_count), (24, 36));

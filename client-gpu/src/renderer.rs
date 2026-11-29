@@ -102,7 +102,7 @@ use crate::gpu_texture::{
     write_rgba8_subresource,
 };
 use crate::vanilla_jar::VanillaParticleTextureAtlas;
-use crate::viewmodel_pass::FirstPersonViewmodelPass;
+use crate::viewmodel_pass::{draws_hand, FirstPersonViewmodelPass, HandSide};
 use crate::world_env_pass::{
     CelestialWeatherFrame, TexturedCelestialWeatherPass, TexturedGameplayOverlayPass,
 };
@@ -4348,13 +4348,32 @@ pub enum FirstPersonUseKind {
 /// Snapshot of first-person hand and held-item animation inputs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FirstPersonViewmodel {
+    /// `GameRenderer.renderLevel`'s frame gate: first person, not sleeping,
+    /// game mode is not spectator. Vanilla also requires `!options.hideGui`;
+    /// Megu has no F1 source yet, so the caller cannot supply that term.
     pub visible: bool,
     pub held_item_name: Option<String>,
     pub held_color_rgb: [f32; 3],
     pub is_block: bool,
     pub swing_progress: f32,
-    pub use_progress: f32,
+    /// The use clock in ticks — vanilla's
+    /// `getUseDuration - (getUseItemRemainingTicks() - partial + 1)`.
+    ///
+    /// It is elapsed ticks, not a fraction of a fixed window, because each
+    /// `ItemInHandRenderer` branch divides it by its own duration (20 for a
+    /// bow, 10 for a spear, the crossbow's charge duration, or the elapsed
+    /// stack's `getUseDuration` for food and drink).
+    pub use_ticks: f32,
+    /// `ItemStack.getUseDuration` of the stack being used, in ticks, or `0.0`
+    /// when the client cannot resolve it.
+    ///
+    /// Only the `EAT`/`DRINK` branch reads it; it is per-item prototype data
+    /// (`minecraft:food`'s `eat_seconds`), which no client data path supplies
+    /// yet, so a `0.0` here means "no eat pose" rather than a guessed value.
+    pub use_duration_ticks: f32,
     pub using_kind: FirstPersonUseKind,
+    /// `Player.isScoping()`: using a spyglass. Draws neither hand nor item.
+    pub scoping: bool,
     pub walk_bob_x: f32,
     pub walk_bob_y: f32,
     pub equip_progress: f32,
@@ -4368,8 +4387,10 @@ impl Default for FirstPersonViewmodel {
             held_color_rgb: [1.0; 3],
             is_block: false,
             swing_progress: 0.0,
-            use_progress: 0.0,
+            use_ticks: 0.0,
+            use_duration_ticks: 0.0,
             using_kind: FirstPersonUseKind::None,
+            scoping: false,
             walk_bob_x: 0.0,
             walk_bob_y: 0.0,
             equip_progress: 0.0,
@@ -17702,9 +17723,11 @@ impl GpuRenderer {
         height: u32,
         aspect: f32,
     ) {
-        let offhand_visible =
-            self.offhand_viewmodel.visible && self.offhand_viewmodel.held_item_name.is_some();
-        if !self.first_person_viewmodel.visible && !offhand_visible {
+        // Both hands are drawn from one selection, so the frame's depth load
+        // and the per-hand predicate cannot disagree.
+        let main_hand = draws_hand(&self.first_person_viewmodel, HandSide::Main);
+        let off_hand = draws_hand(&self.offhand_viewmodel, HandSide::Off);
+        if !main_hand && !off_hand {
             return;
         }
         self.ensure_viewmodel_depth(width, height);
@@ -17712,21 +17735,22 @@ impl GpuRenderer {
             .viewmodel_depth_view
             .as_ref()
             .expect("viewmodel depth ensured");
-        let main_drawn = self.viewmodel_pass.encode_hand(
-            &self.ctx.queue,
-            encoder,
-            view,
-            depth,
-            &self.first_person_viewmodel,
-            aspect,
-            self.viewmodel_light_rgb,
-            self.viewmodel_uv_rect,
-            self.viewmodel_enchanted,
-            self.viewmodel_time_secs,
-            false,
-            wgpu::LoadOp::Clear(1.0),
-        );
-        if offhand_visible {
+        let main_drawn = main_hand
+            && self.viewmodel_pass.encode_hand(
+                &self.ctx.queue,
+                encoder,
+                view,
+                depth,
+                &self.first_person_viewmodel,
+                aspect,
+                self.viewmodel_light_rgb,
+                self.viewmodel_uv_rect,
+                self.viewmodel_enchanted,
+                self.viewmodel_time_secs,
+                false,
+                wgpu::LoadOp::Clear(1.0),
+            );
+        if off_hand {
             // Each hand needs its own buffers: both queue writes take effect
             // before the same submission executes either draw.
             let pass = self

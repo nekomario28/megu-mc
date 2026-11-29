@@ -43,7 +43,9 @@ fn viewmodel(held_item_name: Option<&str>, is_block: bool) -> FirstPersonViewmod
         held_color_rgb: [1.0; 3],
         is_block,
         swing_progress: 0.0,
-        use_progress: 0.0,
+        use_ticks: 0.0,
+        use_duration_ticks: 0.0,
+        scoping: false,
         using_kind: FirstPersonUseKind::None,
         walk_bob_x: 0.0,
         walk_bob_y: 0.0,
@@ -69,6 +71,25 @@ fn build(
         &mut indices,
     )
     .expect("visible viewmodel must emit geometry");
+    (info, vertices, indices)
+}
+
+/// The off-hand pass's geometry. An empty hand draws only here (vanilla's
+/// `renderArmWithItem` has no empty-main-hand arm), so the bare-arm cases go
+/// through this entry point.
+fn build_off_hand(
+    vm: &FirstPersonViewmodel,
+) -> (
+    ViewmodelGeometryInfo,
+    [ViewmodelVertex; VIEWMODEL_MAX_VERTICES],
+    [u16; VIEWMODEL_MAX_INDICES],
+) {
+    use megu_client_gpu::viewmodel_pass::build_offhand_viewmodel_geometry;
+
+    let mut vertices = [ViewmodelVertex::default(); VIEWMODEL_MAX_VERTICES];
+    let mut indices = [0; VIEWMODEL_MAX_INDICES];
+    let info = build_offhand_viewmodel_geometry(vm, 16.0 / 9.0, 0.0, &mut vertices, &mut indices)
+        .expect("visible off-hand viewmodel must emit geometry");
     (info, vertices, indices)
 }
 
@@ -121,20 +142,26 @@ fn viewmodel_wgsl_compiles_with_real_naga() {
 
 #[test]
 fn bare_arm_block_and_item_geometry_are_finite_indexed_cuboids() {
-    for (mut vm, expected_kind) in [
-        (viewmodel(None, false), ViewmodelGeometryKind::BareArm),
+    for (mut vm, expected_kind, off_hand) in [
+        (viewmodel(None, false), ViewmodelGeometryKind::BareArm, true),
         (
             viewmodel(Some("minecraft:stone"), true),
             ViewmodelGeometryKind::HeldBlock,
+            false,
         ),
         (
             viewmodel(Some("minecraft:iron_sword"), false),
             ViewmodelGeometryKind::HeldItem,
+            false,
         ),
     ] {
         vm.walk_bob_x = 0.01;
         vm.walk_bob_y = -0.01;
-        let (info, vertices, indices) = build(&vm);
+        let (info, vertices, indices) = if off_hand {
+            build_off_hand(&vm)
+        } else {
+            build(&vm)
+        };
         assert_eq!(info.kind, expected_kind);
         assert_eq!(info.vertex_count, 24);
         assert_eq!(info.index_count, 36);
@@ -173,10 +200,10 @@ fn bare_arm_block_and_item_geometry_are_finite_indexed_cuboids() {
 #[test]
 fn bare_arm_uses_neutral_directional_shade_with_right_arm_skin_uvs() {
     let vm = viewmodel(None, false);
-    let mut vertices = [ViewmodelVertex::default(); VIEWMODEL_MAX_VERTICES];
-    let mut indices = [0; VIEWMODEL_MAX_INDICES];
-    let info = build_viewmodel_geometry(&vm, 16.0 / 9.0, None, 0.0, &mut vertices, &mut indices)
-        .expect("bare arm geometry");
+    // The empty hand is the off hand's, so its geometry comes from the
+    // off-hand pass; the arm's own skin rects are the wide-arm ones either way
+    // (the left arm's `mirror()` UV flip is audit HP-15, still open).
+    let (info, vertices, _indices) = build_off_hand(&vm);
     let first = vertices[0];
     assert_eq!(info.kind, ViewmodelGeometryKind::BareArm);
     assert!((first.color[0] - first.color[1]).abs() < 1e-6);
@@ -247,7 +274,10 @@ fn eat_and_drink_poses_reach_mouth_with_rhythmic_bob() {
         // Nothing consumed yet: `1 - fraction^27` is `0`, so the eat branch
         // composes to the rest pose.
         assert_pose_matches(pose(&vm, 0.0), rest);
-        vm.use_progress = 0.5;
+        // Half of a 32-tick use: `getUseDuration` of a plain food stack is
+        // `(int) (eat_seconds * 20)` = 32, supplied as the snapshot input.
+        vm.use_ticks = 16.0;
+        vm.use_duration_ticks = 32.0;
         let using = pose(&vm, 0.0);
         // `applyEatOrDrinkTransform` is the ordered vanilla chain: remaining-
         // fraction chew jiggle, `(0.6, -0.5, 0) * (1 - fraction^27)`, the
@@ -266,9 +296,9 @@ fn eat_and_drink_poses_reach_mouth_with_rhythmic_bob() {
 
         // The chew runs on the remaining use fraction, so two phases of the
         // bite give different poses.
-        vm.use_progress = 0.125;
+        vm.use_ticks = 4.0;
         let munch_a = pose(&vm, 0.0).translation;
-        vm.use_progress = 0.375;
+        vm.use_ticks = 12.0;
         let munch_b = pose(&vm, 0.0).translation;
         assert_ne!(munch_a, munch_b);
     }
@@ -276,22 +306,24 @@ fn eat_and_drink_poses_reach_mouth_with_rhythmic_bob() {
     // `UseAnim.EAT` and `UseAnim.DRINK` share one vanilla branch.
     let mut eat = viewmodel(Some("minecraft:bread"), false);
     eat.using_kind = FirstPersonUseKind::Eat;
-    eat.use_progress = 0.5;
+    eat.use_ticks = 16.0;
+    eat.use_duration_ticks = 32.0;
     let mut drink = viewmodel(Some("minecraft:bread"), false);
     drink.using_kind = FirstPersonUseKind::Drink;
-    drink.use_progress = 0.5;
+    drink.use_ticks = 16.0;
+    drink.use_duration_ticks = 32.0;
     assert_pose_matches(pose(&eat, 0.0), pose(&drink, 0.0));
 }
 
 #[test]
 fn bow_and_crossbow_pull_back_with_charge_tremor() {
-    for using_kind in [
-        FirstPersonUseKind::BowDraw,
-        FirstPersonUseKind::CrossbowCharge,
+    for (using_kind, full_ticks) in [
+        (FirstPersonUseKind::BowDraw, 20.0),
+        (FirstPersonUseKind::CrossbowCharge, 25.0),
     ] {
         let mut vm = viewmodel(Some("minecraft:bow"), false);
         vm.using_kind = using_kind;
-        vm.use_progress = 1.0;
+        vm.use_ticks = full_ticks;
         let drawn = pose(&vm, 0.0);
         // The charge tail is `translate(charge * 0.04)` then
         // `scale(1, 1, 1 + charge * 0.2)` then the closing `Axis.YN` turn —
@@ -331,7 +363,7 @@ fn bow_and_crossbow_pull_back_with_charge_tremor() {
         // The tremor is `use`-tick driven: the wall clock no longer moves the
         // hand, and a half charge differs from a full one.
         assert_eq!(pose(&vm, 0.13), pose(&vm, 0.47));
-        vm.use_progress = 0.5;
+        vm.use_ticks = full_ticks / 2.0;
         let half = pose(&vm, 0.0);
         assert_ne!(half.translation, drawn.translation);
         assert_ne!(half.scale, drawn.scale);
@@ -343,7 +375,7 @@ fn shield_guard_keeps_the_hand_and_the_trident_winds_up() {
     let mut shield = viewmodel(Some("minecraft:shield"), false);
     let rest = pose(&shield, 0.0);
     shield.using_kind = FirstPersonUseKind::ShieldBlock;
-    shield.use_progress = 1.0;
+    shield.use_ticks = 25.0;
     // Vanilla's `BLOCK` branch adds only `applyItemArmTransform`; the raised
     // shield is drawn from `ShieldModel`, so the hand keeps the rest pose.
     assert_pose_matches(pose(&shield, 0.0), rest);
@@ -351,7 +383,7 @@ fn shield_guard_keeps_the_hand_and_the_trident_winds_up() {
     let mut trident = viewmodel(Some("minecraft:trident"), false);
     let trident_rest = pose(&trident, 0.0);
     trident.using_kind = FirstPersonUseKind::TridentThrow;
-    trident.use_progress = 1.0;
+    trident.use_ticks = 10.0;
     let wind_up = pose(&trident, 0.0);
     // The spear branch raises the trident, pulls it toward the off-hand and
     // pushes it out along the view axis.
@@ -601,7 +633,7 @@ fn offhand_geometry_reflects_the_held_item_and_preserves_winding() {
     }
 
     vm.using_kind = FirstPersonUseKind::ShieldBlock;
-    vm.use_progress = 1.0;
+    vm.use_ticks = 25.0;
     let raised = build_offhand_viewmodel_geometry(
         &vm,
         aspect,
@@ -661,4 +693,237 @@ fn hand_transform_pipeline_keeps_the_vanilla_operation_order() {
     assert_eq!(ops[5], HandTransformOp::RotateX(0.0));
     assert_eq!(ops[6], HandTransformOp::RotateY(deg(-45.0)));
     assert_eq!(ops[7], HandTransformOp::Translate([0.0, 0.0, 0.0]));
+}
+
+/// Vanilla draws the empty hand from the off-hand pass only: with a sword in
+/// the main hand and an empty off hand — every player's resting state — the
+/// bare arm belongs to the *left* side, and the main-hand pass emits no arm.
+#[test]
+fn bare_arm_is_the_off_hands_and_never_the_main_hands() {
+    use megu_client_gpu::viewmodel_pass::{draws_hand, HandSide};
+
+    let main_with_item = viewmodel(Some("minecraft:iron_sword"), false);
+    let main_empty = viewmodel(None, false);
+    let off_empty = viewmodel(None, false);
+    let off_with_item = viewmodel(Some("minecraft:torch"), true);
+
+    assert!(draws_hand(&main_with_item, HandSide::Main));
+    assert!(draws_hand(&off_with_item, HandSide::Off));
+    assert!(
+        !draws_hand(&main_empty, HandSide::Main),
+        "an empty main hand draws nothing at all"
+    );
+    assert!(
+        draws_hand(&off_empty, HandSide::Off),
+        "an empty off hand draws the bare arm"
+    );
+
+    // Sword in the main hand, empty off hand: the arm comes from the off-hand
+    // pass, mirrored to negative X. The main hand's own arm centre is
+    // `(0.6104, -0.6553, -0.8319)`, so the left arm is the X reflection of it.
+    let (info, _, _) = build_off_hand(&off_empty);
+    assert_eq!(info.kind, ViewmodelGeometryKind::BareArm);
+    assert!((info.pose.translation[0] + 0.6104).abs() < 1e-3);
+    assert!((info.pose.translation[1] + 0.6553).abs() < 1e-3);
+    assert!((info.pose.translation[2] + 0.8319).abs() < 1e-3);
+
+    // A completely empty hand is exactly one arm, and it is the left one.
+    let mut vertices = [ViewmodelVertex::default(); VIEWMODEL_MAX_VERTICES];
+    let mut indices = [0; VIEWMODEL_MAX_INDICES];
+    assert!(
+        build_viewmodel_geometry(
+            &main_empty,
+            16.0 / 9.0,
+            None,
+            0.0,
+            &mut vertices,
+            &mut indices
+        )
+        .is_none(),
+        "the main-hand pass must not draw an arm for an empty hand"
+    );
+    let (only, _, _) = build_off_hand(&main_empty);
+    assert_eq!(only.kind, ViewmodelGeometryKind::BareArm);
+
+    // An off-hand item draws the item and no arm.
+    let (torch, _, _) = build_off_hand(&off_with_item);
+    assert_ne!(torch.kind, ViewmodelGeometryKind::BareArm);
+}
+
+/// `Player.isScoping()` returns before any `renderArmWithItem` branch, so a
+/// scoping player draws neither hand nor held item — that is what keeps the
+/// scope overlay unobstructed.
+#[test]
+fn scoping_suppresses_both_hands_and_the_held_item() {
+    use megu_client_gpu::viewmodel_pass::{build_offhand_viewmodel_geometry, draws_hand, HandSide};
+
+    let mut vm = viewmodel(Some("minecraft:spyglass"), false);
+    assert!(draws_hand(&vm, HandSide::Main));
+    vm.scoping = true;
+    assert!(!draws_hand(&vm, HandSide::Main));
+    assert!(!draws_hand(&vm, HandSide::Off));
+
+    let mut vertices = [ViewmodelVertex::default(); VIEWMODEL_MAX_VERTICES];
+    let mut indices = [0; VIEWMODEL_MAX_INDICES];
+    assert!(
+        build_viewmodel_geometry(&vm, 16.0 / 9.0, None, 0.0, &mut vertices, &mut indices).is_none(),
+        "no hand or spyglass pixels while scoping"
+    );
+    // The empty off hand is suppressed too, so the scope frame has no arm.
+    let mut empty = viewmodel(None, false);
+    empty.scoping = true;
+    assert!(
+        build_offhand_viewmodel_geometry(&empty, 16.0 / 9.0, 0.0, &mut vertices, &mut indices)
+            .is_none()
+    );
+    // Releasing the spyglass brings the hand back.
+    vm.scoping = false;
+    assert!(draws_hand(&vm, HandSide::Main));
+}
+
+/// The use clock is elapsed **ticks** and every `UseAnim` branch divides it by
+/// its own duration: a bow is fully drawn after its 20 ticks, a crossbow after
+/// its 25, a spear after 10, while a 32-tick food is not.
+#[test]
+fn use_clock_is_per_use_anim_ticks_not_one_shared_window() {
+    // The charge tail is `push along Z` then `scale(1, 1, 1 + charge * 0.2)`.
+    let charge_tail = |vm: &FirstPersonViewmodel| {
+        let chain = viewmodel_transform_chain(vm, ArmModel::Wide);
+        let ops = chain.ops();
+        (ops[ops.len() - 4], ops[ops.len() - 3])
+    };
+
+    let mut bow = viewmodel(Some("minecraft:bow"), false);
+    bow.using_kind = FirstPersonUseKind::BowDraw;
+    bow.use_ticks = 20.0;
+    assert_eq!(
+        charge_tail(&bow),
+        (
+            HandTransformOp::Translate([0.0, 0.0, 0.04]),
+            HandTransformOp::Scale([1.0, 1.0, 1.2])
+        ),
+        "20 ticks is a full bow draw"
+    );
+    let mut bow_half = bow.clone();
+    bow_half.use_ticks = 10.0;
+    // `(t² + 2t) / 3` at `t = 0.5` is 0.4167, not 0.5.
+    assert_ne!(
+        charge_tail(&bow_half).1,
+        HandTransformOp::Scale([1.0, 1.0, 1.2])
+    );
+
+    let mut crossbow = viewmodel(Some("minecraft:crossbow"), false);
+    crossbow.using_kind = FirstPersonUseKind::CrossbowCharge;
+    crossbow.use_ticks = 25.0;
+    assert_eq!(
+        charge_tail(&crossbow),
+        (
+            HandTransformOp::Translate([0.0, 0.0, 0.04]),
+            HandTransformOp::Scale([1.0, 1.0, 1.2])
+        ),
+        "25 ticks is a full crossbow charge"
+    );
+    // 20 ticks of the same clock is not a crossbow charge.
+    let mut crossbow_short = crossbow.clone();
+    crossbow_short.use_ticks = 20.0;
+    assert_ne!(charge_tail(&crossbow_short).1, charge_tail(&crossbow).1);
+
+    let mut spear = viewmodel(Some("minecraft:trident"), false);
+    spear.using_kind = FirstPersonUseKind::TridentThrow;
+    spear.use_ticks = 10.0;
+    assert_eq!(
+        charge_tail(&spear),
+        (
+            HandTransformOp::Translate([0.0, 0.0, 0.2]),
+            HandTransformOp::Scale([1.0, 1.0, 1.2])
+        ),
+        "10 ticks is a full spear wind-up"
+    );
+    let mut spear_short = spear.clone();
+    spear_short.use_ticks = 5.0;
+    assert_ne!(charge_tail(&spear_short).1, charge_tail(&spear).1);
+
+    // Charge saturates at the branch's own duration: a longer clock keeps the
+    // same push and scale (vanilla's tremor still moves, the charge does not).
+    for (mut saturated, ticks) in [
+        (bow.clone(), 40.0),
+        (crossbow.clone(), 50.0),
+        (spear.clone(), 33.0),
+    ] {
+        let base = charge_tail(&saturated);
+        saturated.use_ticks = ticks;
+        assert_eq!(charge_tail(&saturated), base, "charge saturates at {ticks}");
+    }
+
+    // The same 20 elapsed ticks saturate the bow and are only 20/32 of a food
+    // use: the window is the branch's own duration, not one shared 1.6 s.
+    let mut food = viewmodel(Some("minecraft:bread"), false);
+    food.using_kind = FirstPersonUseKind::Eat;
+    food.use_ticks = 20.0;
+    food.use_duration_ticks = 32.0;
+    let food_chain = viewmodel_transform_chain(&food, ArmModel::Wide);
+    let food_ops = food_chain.ops();
+    // One more tick moves the remaining-tick chew term, so the food use is
+    // still running while the bow's charge has already saturated.
+    let mut food_later = food.clone();
+    food_later.use_ticks = 21.0;
+    assert_ne!(
+        viewmodel_transform_chain(&food_later, ArmModel::Wide).ops(),
+        food_ops,
+        "20 of 32 ticks is not a finished bite"
+    );
+    // The eat branch is the one that carries the chew jiggle, so the food pose
+    // and the bow pose at the same clock are different branches of the switch.
+    assert!(food_ops.contains(&HandTransformOp::Translate([0.6, -0.5, 0.0])));
+    let bow_ops = viewmodel_transform_chain(&bow, ArmModel::Wide);
+    assert!(!bow_ops
+        .ops()
+        .contains(&HandTransformOp::Translate([0.6, -0.5, 0.0])));
+}
+
+/// `getUseDuration` is item data; with no duration the eat curve has no input,
+/// so the branch contributes only `applyItemArmTransform` instead of guessing
+/// a per-item constant.
+#[test]
+fn food_without_a_resolved_use_duration_holds_the_arm_transform() {
+    let mut unknown = viewmodel(Some("minecraft:bread"), false);
+    unknown.using_kind = FirstPersonUseKind::Eat;
+    unknown.use_ticks = 16.0;
+    unknown.use_duration_ticks = 0.0;
+    let chain = viewmodel_transform_chain(&unknown, ArmModel::Wide);
+    let ops = chain.ops();
+    assert_eq!(ops.len(), 3, "bob, arm transform, placement: {ops:?}");
+    assert_eq!(ops[1], HandTransformOp::Translate([0.56, -0.52, -0.72]));
+
+    // A resolved duration of 32 ticks produces the chew pose at the same clock.
+    let mut resolved = unknown.clone();
+    resolved.use_duration_ticks = 32.0;
+    assert!(
+        viewmodel_transform_chain(&resolved, ArmModel::Wide)
+            .ops()
+            .len()
+            > ops.len(),
+        "a resolved duration lets the chew run"
+    );
+}
+
+/// The frame gate is a single input: when it closes, both hands and the held
+/// item go with it.
+#[test]
+fn frame_gate_hides_every_hand() {
+    use megu_client_gpu::viewmodel_pass::{draws_hand, HandSide};
+
+    let mut main = viewmodel(Some("minecraft:iron_sword"), false);
+    let mut off = viewmodel(Some("minecraft:shield"), false);
+    assert!(draws_hand(&main, HandSide::Main) && draws_hand(&off, HandSide::Off));
+    main.visible = false;
+    off.visible = false;
+    assert!(!draws_hand(&main, HandSide::Main));
+    assert!(!draws_hand(&off, HandSide::Off));
+    let mut vertices = [ViewmodelVertex::default(); VIEWMODEL_MAX_VERTICES];
+    let mut indices = [0; VIEWMODEL_MAX_INDICES];
+    assert!(
+        build_viewmodel_geometry(&main, 16.0 / 9.0, None, 0.0, &mut vertices, &mut indices)
+            .is_none()
+    );
 }

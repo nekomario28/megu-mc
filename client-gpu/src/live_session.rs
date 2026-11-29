@@ -170,6 +170,9 @@ struct ItemUseState {
     elapsed: f32,
     place_timer: f32,
     kind: FirstPersonUseKind,
+    /// `InteractionHand` this use was started on, so `is_scoping` can read the
+    /// stack the player is actually using.
+    hand: i32,
 }
 
 /// Sections per poll the priority-0 lane may rebuild inline, nearest
@@ -7047,18 +7050,43 @@ impl LiveSession {
         } else {
             FirstPersonUseKind::None
         };
+        // Vanilla `LivingEntity.startUsingItem` only arms the use clock when no
+        // use is running, so a held right-click that re-runs `startUseItem`
+        // every four ticks keeps charging instead of restarting at tick 0.
+        let continuing = self.item_use.active
+            && self.item_use.hand == hand
+            && self.item_use.kind == kind
+            && self.item_use.on_block == on_block;
         self.item_use = ItemUseState {
             active: true,
             on_block,
-            elapsed: 0.0,
+            elapsed: if continuing {
+                self.item_use.elapsed
+            } else {
+                0.0
+            },
             place_timer: 0.0,
             kind,
+            hand,
         };
         if on_block {
             self.trigger_arm_swing_for(hand);
         } else {
             self.use_item(hand);
         }
+    }
+
+    /// `Player.isScoping()`: `isUsingItem() && getUseItem().is(SPYGLASS)`.
+    ///
+    /// This is the predicate `ItemInHandRenderer.renderArmWithItem` returns on
+    /// before any item branch, so it suppresses the hand and the held item
+    /// alike. `window` reads the same value for the scope overlay, so the two
+    /// cannot disagree.
+    pub fn is_scoping(&self) -> bool {
+        self.item_use.active
+            && self
+                .item_in_hand(self.item_use.hand)
+                .is_some_and(|name| name == "minecraft:spyglass")
     }
 
     pub fn tick_item_use(&mut self, dt_secs: f32) -> bool {
@@ -7095,6 +7123,32 @@ impl LiveSession {
         self.swing(hand);
     }
 
+    /// Ticks per second of the 20 Hz gameplay clock the hand's use curves run
+    /// on; vanilla's use duration is a tick count, not a wall-clock second.
+    const USE_TICKS_PER_SECOND: f32 = 20.0;
+
+    /// Vanilla's use clock for the running item use, in ticks:
+    /// `getUseDuration - (getUseItemRemainingTicks() - partial + 1)`.
+    fn item_use_ticks(&self) -> f32 {
+        if !self.item_use.active {
+            return 0.0;
+        }
+        (self.item_use.elapsed * Self::USE_TICKS_PER_SECOND).max(0.0)
+    }
+
+    /// `ItemStack.getUseDuration` of the stack being used, in ticks, or `0.0`
+    /// when it is unresolved.
+    ///
+    /// Vanilla reads it from the item's `minecraft:food` prototype component
+    /// (`(int) (eat_seconds * 20)`); for 1.21.1 that component is not a patch
+    /// the slot carries, and this client has no item-prototype table, so the
+    /// duration of a plain food or potion stack is not reachable. Only the
+    /// `EAT`/`DRINK` branch needs it, and it draws no use pose without it
+    /// rather than inventing a per-item constant (audit HP-4).
+    fn item_use_duration_ticks(&self) -> f32 {
+        0.0
+    }
+
     pub fn first_person_viewmodel(
         &self,
         visible: bool,
@@ -7119,8 +7173,10 @@ impl LiveSession {
                 .any(|kind| n.contains(kind))
             }),
             swing_progress: self.swing_progress,
-            use_progress: (self.item_use.elapsed / 1.6).clamp(0.0, 1.0),
+            use_ticks: self.item_use_ticks(),
+            use_duration_ticks: self.item_use_duration_ticks(),
             using_kind: self.item_use.kind,
+            scoping: self.is_scoping(),
             walk_bob_x: walk_bob.0,
             walk_bob_y: walk_bob.1,
             equip_progress: 1.0,

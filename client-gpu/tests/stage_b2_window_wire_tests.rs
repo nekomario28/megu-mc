@@ -292,6 +292,65 @@ fn mining_world_with_stone_at(pos: [i32; 3]) -> WorldState {
 }
 
 #[test]
+fn scoping_and_the_use_clock_follow_the_used_hand() {
+    use megu_client_gpu::renderer::FirstPersonUseKind;
+
+    let mut live = LiveSession::offline_with_null_audio();
+    live.hud.hotbar[0] = Some("minecraft:spyglass".to_owned());
+    live.hud.selected_slot = 0;
+    assert!(!live.is_scoping(), "idle hands do not scope");
+    live.begin_item_use(LiveSession::MAIN_HAND, false);
+    assert!(live.is_scoping(), "using a spyglass is `isScoping()`");
+    assert!(live.first_person_viewmodel(true, (0.0, 0.0)).scoping);
+    // A spyglass has no `UseAnim` case: vanilla's switch falls to default, so
+    // the hand is hidden by the scoping early return, not animated.
+    assert_eq!(
+        live.first_person_viewmodel(true, (0.0, 0.0)).using_kind,
+        FirstPersonUseKind::None
+    );
+
+    // The use clock is elapsed ticks at 20 Hz, and the four-tick held repeat
+    // (`Minecraft.startUseItem` again) must not restart it.
+    live.tick_item_use(0.25);
+    let ticks = live.first_person_viewmodel(true, (0.0, 0.0)).use_ticks;
+    assert!((ticks - 5.0).abs() < 1e-4, "0.25 s is 5 ticks, got {ticks}");
+    live.begin_item_use(LiveSession::MAIN_HAND, false);
+    let rearmed = live.first_person_viewmodel(true, (0.0, 0.0)).use_ticks;
+    assert!(
+        (rearmed - ticks).abs() < 1e-4,
+        "a continuing use keeps its clock: {rearmed} != {ticks}"
+    );
+    live.release_item_use();
+    assert!(!live.is_scoping(), "releasing the spyglass stops scoping");
+    assert_eq!(live.first_person_viewmodel(true, (0.0, 0.0)).use_ticks, 0.0);
+
+    // The same predicate on the off hand: the scope is player state, not hand
+    // state, so an off-hand spyglass scopes with an empty main hand.
+    live.hud.hotbar[0] = None;
+    live.hud.offhand = Some("minecraft:spyglass".to_owned());
+    live.begin_item_use(LiveSession::OFF_HAND, false);
+    assert!(live.is_scoping());
+    live.release_item_use();
+    assert!(!live.is_scoping());
+
+    // A bow uses the renderer's own 20-tick curve, and its `getUseDuration`
+    // (~72000) is never the branch divisor, so `use_duration_ticks` stays 0 —
+    // only food and drink read it.
+    live.hud.offhand = None;
+    live.hud.hotbar[0] = Some("minecraft:bow".to_owned());
+    live.begin_item_use(LiveSession::MAIN_HAND, false);
+    let bow = live.first_person_viewmodel(true, (0.0, 0.0));
+    assert_eq!(bow.using_kind, FirstPersonUseKind::BowDraw);
+    assert!(!bow.scoping);
+    // Deferred: `ItemStack.getUseDuration` for food/drink is the
+    // `minecraft:food` prototype's `eat_seconds * 20`, which no client data
+    // path resolves yet, so the snapshot reports 0 and the eat branch holds
+    // the arm transform (audit HP-4 seam).
+    assert_eq!(bow.use_duration_ticks, 0.0);
+    live.release_item_use();
+}
+
+#[test]
 fn live_mining_item_use_hotkeys_creative_sleep_book_and_credits_dispatch() {
     let target = [1, 64, -2];
     let mut live = LiveSession::offline_with_null_audio();
@@ -313,7 +372,7 @@ fn live_mining_item_use_hotkeys_creative_sleep_book_and_credits_dispatch() {
     );
     live.begin_item_use(0, false);
     live.tick_item_use(0.1);
-    assert!(live.first_person_viewmodel(true, (0.0, 0.0)).use_progress > 0.0);
+    assert!(live.first_person_viewmodel(true, (0.0, 0.0)).use_ticks > 0.0);
     live.release_item_use();
 
     let mut app = megu_client_gpu::window::GpuApp::new(GpuCliConfig::default());

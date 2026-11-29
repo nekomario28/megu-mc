@@ -438,8 +438,11 @@ fn gpu_render_to_view_path_encodes_first_person_viewmodel() {
     let baseline = renderer
         .render_offscreen_rgba(96, 96, &camera, None)
         .expect("baseline render_to_view frame");
+    renderer.upload_viewmodel_surface_texture(1, 1, &[220, 160, 120, 255]);
     renderer.set_first_person_viewmodel(FirstPersonViewmodel {
         visible: true,
+        held_item_name: Some("minecraft:stone".into()),
+        is_block: true,
         equip_progress: 1.0,
         ..FirstPersonViewmodel::default()
     });
@@ -455,8 +458,6 @@ fn gpu_render_to_view_path_encodes_first_person_viewmodel() {
 
 #[test]
 fn gpu_both_hands_keep_their_side_and_texture_when_drawn_together() {
-    use megu_client_gpu::renderer::FirstPersonUseKind;
-
     let Some(mut renderer) = visual_renderer() else {
         return;
     };
@@ -502,8 +503,7 @@ fn gpu_both_hands_keep_their_side_and_texture_when_drawn_together() {
     assert!(left_green > 16 && right_red > 16, "left green: {left_green}, right red: {right_red}");
 
     renderer.set_offhand_viewmodel(FirstPersonViewmodel {
-        using_kind: FirstPersonUseKind::ShieldBlock,
-        use_progress: 1.0,
+        swing_progress: 0.5,
         ..shield
     });
     let raised = render_visual_frame(&mut renderer, &camera);
