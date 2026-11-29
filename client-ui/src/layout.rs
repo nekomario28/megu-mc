@@ -19,7 +19,7 @@ use crate::state::{
     ChatTrustBadge, CompactDebugHudAnchor, CompactDebugHudPreset, FPS_CAP_STEPS, HeartStyle,
     HitRegion, HudState, HudSubtitle, LiveStatusEffect, MinimapMode, ModSyncChange, Screen,
     SettingKey, SettingsLayoutMode, SettingsTab, SubtitleDirection, UiLang, UiModal, UiState,
-    VisualStylePreset, WidgetId, tr,
+    VanillaPage, VisualStylePreset, WidgetId, tr,
 };
 use megu_core::i18n::UiTextKey;
 use megu_core::sys_metrics::format_mini_hud_lines as format_compact_debug_hud_lines;
@@ -2012,6 +2012,10 @@ const OPT_ROW_W: i32 = 310;
 const OPT_ROW_PITCH: i32 = 25;
 /// First row's top edge inside the list viewport (`getRowTop()`).
 const OPT_ROW_INSET: i32 = 4;
+/// First row's top edge on a vanilla 1.21.1 sub-screen: the header band
+/// plus `OptionsList`'s own inset, with no tab strip in between. Mirrors
+/// `state::OPT_SUB_FIRST_ROW_Y`, which bounds the same viewport.
+const OPT_SUB_LIST_TOP: i32 = OPT_HEADER_H + OPT_ROW_INSET;
 /// The `150×20` widget size every vanilla options row uses.
 const OPT_W: i32 = 150;
 const OPT_H: i32 = 20;
@@ -2102,20 +2106,6 @@ fn opt_live_button(ctx: &mut Ctx, r: UiRect, id: WidgetId, key: SettingKey, capt
     ctx.dirty_dot(key, r.x + r.w as i32 + 1, r.y + 6);
 }
 
-/// Vanilla sub-screen title for a tab (`options.videoTitle`,
-/// `options.sounds.title`, `controls.title`, `options.language.title`, …).
-fn settings_title(tab: SettingsTab, lang: UiLang) -> &'static str {
-    match tab {
-        SettingsTab::Video => tr(lang, "Video Settings", "ビデオ設定"),
-        SettingsTab::Audio => tr(lang, "Music & Sound Options", "音楽とサウンド設定"),
-        SettingsTab::Controls => tr(lang, "Controls", "操作設定"),
-        SettingsTab::Language => tr(lang, "Language", "言語"),
-        SettingsTab::Shaders => tr(lang, "Shaders", "シェーダー設定"),
-        SettingsTab::Qol => tr(lang, "Quality of Life", "QoL設定"),
-        SettingsTab::FairPlay => tr(lang, "Fair Play", "フェアプレイ設定"),
-    }
-}
-
 /// Size the settings-footer button group to fit `side` pixels: each
 /// button gets its caption plus 8 px of chrome (100 px cap), and trailing
 /// buttons drop off until the whole row fits — so a squeezed gutter
@@ -2145,23 +2135,83 @@ fn pack_footer_buttons<'a>(
     buttons
 }
 
+/// Scroll offset of the options viewport for `tab`, shared by Megu's
+/// tabbed pages and the vanilla 1.21.1 sub-screens.
+fn settings_scroll(state: &UiState, tab: SettingsTab) -> usize {
+    match tab {
+        SettingsTab::Video => state.menu_scroll.settings_video,
+        SettingsTab::Audio => state.menu_scroll.settings_audio,
+        SettingsTab::Shaders => state.menu_scroll.settings_shaders,
+        SettingsTab::Qol => state.menu_scroll.settings_qol,
+        SettingsTab::FairPlay => state.menu_scroll.settings_fairplay,
+        SettingsTab::Language => state.menu_scroll.settings_language,
+        SettingsTab::Controls => state.menu_scroll.settings_controls,
+    }
+}
+
+/// Vanilla scroller: a 6px column right of the row rectangle, thumb sized
+/// like `AbstractSelectionList`'s (h² / content, 32px floor).
+fn settings_scroller(ctx: &mut Ctx, list_top: i32, scroll: i32) {
+    let band_top = ctx.h - OPT_FOOTER_H;
+    let cx = ctx.w / 2;
+    let max_scroll = ctx.state.active_menu_scroll_limit(ctx.w, ctx.h) as i32;
+    let track_x = cx + OPT_ROW_W / 2 + OPT_SCROLL_GAP;
+    let track_h = (band_top - list_top).max(0);
+    if max_scroll > 0 && track_h >= 18 && track_x + OPT_SCROLL_W <= ctx.w {
+        ctx.fill(
+            track_x,
+            list_top,
+            OPT_SCROLL_W,
+            track_h,
+            UiColor::rgba(0, 0, 0, 110),
+        );
+        ctx.border(track_x, list_top, OPT_SCROLL_W, track_h, pal::PANEL_BORDER);
+        let thumb_max = (track_h - 8).max(8);
+        let thumb_h =
+            (track_h * track_h / (track_h + max_scroll)).clamp(32.min(thumb_max), thumb_max);
+        let travel = (track_h - thumb_h).max(1);
+        let thumb_y = list_top + scroll * travel / max_scroll.max(1);
+        ctx.fill(
+            track_x + 1,
+            thumb_y,
+            OPT_SCROLL_W - 2,
+            thumb_h,
+            pal::TEXT_DIM,
+        );
+    }
+}
+
 fn settings(ctx: &mut Ctx, active: SettingsTab) {
     ctx.menu_background();
     let lang = ctx.lang;
     let cx = ctx.w / 2;
 
-    if ctx.state.settings_layout_mode() == SettingsLayoutMode::VanillaOptionsGrid {
-        settings_vanilla_options(ctx);
-        return;
+    // Settings is a two-level stack, exactly like vanilla's
+    // `OptionsScreen` → `OptionsSubScreen`: the grid is the root, and a
+    // vanilla sub-screen (or Megu's extras screen) sits above it. Only
+    // the four vanilla categories own a vanilla sub-screen; shaders,
+    // QoL and fair-play are Megu pages and stay on the tab strip.
+    match ctx.state.settings_layout_mode() {
+        SettingsLayoutMode::VanillaOptionsGrid => {
+            settings_vanilla_options(ctx);
+            return;
+        }
+        SettingsLayoutMode::VanillaSubScreen => {
+            if let Some(page) = VanillaPage::of(active) {
+                settings_vanilla_sub(ctx, page);
+                return;
+            }
+        }
+        SettingsLayoutMode::MeguTabbed => {}
     }
 
-    // Vanilla sub-screen header: one plain-font title on the 33px band.
+    // Megu's extras screen: one plain-font title on the 33px band.
     ctx.ctext(
         cx,
         (OPT_HEADER_H - 8) / 2,
         1,
         pal::TEXT,
-        settings_title(active, lang),
+        tr(lang, "Megu Settings", "Megu 設定"),
     );
 
     // Tab strip: Megu's stand-in for vanilla's grid of options-screen
@@ -2198,16 +2248,8 @@ fn settings(ctx: &mut Ctx, active: SettingsTab) {
     // Options-list viewport: rows start one inset below the strip and stop
     // at the footer band, exactly like `OptionsList` inside the layout.
     let list_top = strip_y + OPT_H + gap;
-    let scroll = match active {
-        SettingsTab::Video => ctx.state.menu_scroll.settings_video,
-        SettingsTab::Audio => ctx.state.menu_scroll.settings_audio,
-        SettingsTab::Shaders => ctx.state.menu_scroll.settings_shaders,
-        SettingsTab::Qol => ctx.state.menu_scroll.settings_qol,
-        SettingsTab::FairPlay => ctx.state.menu_scroll.settings_fairplay,
-        SettingsTab::Language => ctx.state.menu_scroll.settings_language,
-        SettingsTab::Controls => ctx.state.menu_scroll.settings_controls,
-    }
-    .min(ctx.state.active_menu_scroll_limit(ctx.w, ctx.h)) as i32;
+    let scroll = settings_scroll(ctx.state, active)
+        .min(ctx.state.active_menu_scroll_limit(ctx.w, ctx.h)) as i32;
     ctx.band_top = band_top;
     ctx.clip_top = list_top;
     let y0 = list_top + OPT_ROW_INSET - scroll;
@@ -2223,41 +2265,72 @@ fn settings(ctx: &mut Ctx, active: SettingsTab) {
     ctx.clip_top = 0;
     ctx.band_top = i32::MAX;
 
-    // Vanilla scroller: a 6px column right of the row rectangle, thumb sized
-    // like `AbstractSelectionList`'s (h² / content, 32px floor).
-    let max_scroll = ctx.state.active_menu_scroll_limit(ctx.w, ctx.h) as i32;
-    let track_x = cx + OPT_ROW_W / 2 + OPT_SCROLL_GAP;
-    let track_h = (band_top - list_top).max(0);
-    if max_scroll > 0 && track_h >= 18 && track_x + OPT_SCROLL_W <= ctx.w {
-        ctx.fill(
-            track_x,
-            list_top,
-            OPT_SCROLL_W,
-            track_h,
-            UiColor::rgba(0, 0, 0, 110),
-        );
-        ctx.border(track_x, list_top, OPT_SCROLL_W, track_h, pal::PANEL_BORDER);
-        let thumb_max = (track_h - 8).max(8);
-        let thumb_h =
-            (track_h * track_h / (track_h + max_scroll)).clamp(32.min(thumb_max), thumb_max);
-        let travel = (track_h - thumb_h).max(1);
-        let thumb_y = list_top + scroll * travel / max_scroll.max(1);
-        ctx.fill(
-            track_x + 1,
-            thumb_y,
-            OPT_SCROLL_W - 2,
-            thumb_h,
-            pal::TEXT_DIM,
-        );
-    }
+    settings_scroller(ctx, list_top, scroll);
 
     settings_footer(ctx);
 }
 
-/// Settings footer shared by the tab strip and the vanilla options
-/// grid: Megu's session actions flank the centred vanilla `Done`, and
-/// the layout toggle sits first on the left so [`pack_footer_buttons`]
-/// sheds trailing buttons before it at squeezed widths.
+/// One vanilla 1.21.1 sub-screen (`VideoSettingsScreen`,
+/// `SoundOptionsScreen`, `ControlsScreen`, `LanguageSelectScreen`): the
+/// plain title header, the vanilla two-column rows, and a bottom `Done`
+/// that returns to the options grid. No Megu tab strip, no Megu footer
+/// toolbar and no Megu-only rows — those all live behind the grid's
+/// `Megu Settings...` entry.
+fn settings_vanilla_sub(ctx: &mut Ctx, page: VanillaPage) {
+    let lang = ctx.lang;
+    let cx = ctx.w / 2;
+
+    ctx.ctext(
+        cx,
+        (OPT_HEADER_H - 8) / 2,
+        1,
+        pal::TEXT,
+        page.title(lang),
+    );
+
+    // `OptionsList` frame without the tab strip above it: rows start at
+    // the header band's own inset and stop at the footer band.
+    let list_top = OPT_SUB_LIST_TOP;
+    let scroll = settings_scroll(ctx.state, page.tab())
+        .min(ctx.state.active_menu_scroll_limit(ctx.w, ctx.h)) as i32;
+    ctx.band_top = ctx.h - OPT_FOOTER_H;
+    ctx.clip_top = list_top;
+    let y0 = list_top - scroll;
+    match page {
+        VanillaPage::Video => video_vanilla_rows(ctx, y0),
+        VanillaPage::Audio => audio_vanilla_rows(ctx, y0),
+        VanillaPage::Controls => controls_tab(ctx, y0),
+        // The locale list paints its own rows; the count only matters to
+        // Megu's extras, which this screen does not show.
+        VanillaPage::Language => {
+            language_locale_rows(ctx, y0);
+        }
+    }
+    ctx.clip_top = 0;
+    ctx.band_top = i32::MAX;
+
+    settings_scroller(ctx, list_top, scroll);
+    settings_vanilla_done(ctx);
+}
+
+/// Vanilla sub-screen footer: only the centred `Done`.
+fn settings_vanilla_done(ctx: &mut Ctx) {
+    let cx = ctx.w / 2;
+    let footer_y = ctx.h - OPT_FOOTER_H + (OPT_FOOTER_H - OPT_H) / 2;
+    let label = tr(ctx.lang, "Done", "完了");
+    ctx.button_unchecked(
+        WidgetId::SettingsDone,
+        lr(cx - OPT_DONE_W / 2, footer_y, OPT_DONE_W, OPT_H),
+        label,
+        true,
+    );
+}
+
+/// Megu extras footer: Megu's session actions flank the centred `Done`,
+/// and the `Vanilla Options` button sits first on the left so
+/// [`pack_footer_buttons`] sheds trailing buttons before it at squeezed
+/// widths. The vanilla options grid and its sub-screens never paint this
+/// footer — they carry vanilla's single `Done`.
 fn settings_footer(ctx: &mut Ctx) {
     let lang = ctx.lang;
     let cx = ctx.w / 2;
@@ -2272,8 +2345,10 @@ fn settings_footer(ctx: &mut Ctx) {
     let footer_y = ctx.h - OPT_FOOTER_H + (OPT_FOOTER_H - OPT_H) / 2;
     let side = cx - OPT_DONE_W / 2 - 8;
     let toggle_label = match ctx.state.settings_layout_mode() {
-        SettingsLayoutMode::MeguTabbed => tr(lang, "Vanilla Grid", "バニラ表示"),
-        SettingsLayoutMode::VanillaOptionsGrid => tr(lang, "Tabs", "タブ表示"),
+        SettingsLayoutMode::MeguTabbed => tr(lang, "Vanilla Options", "バニラ表示"),
+        SettingsLayoutMode::VanillaOptionsGrid | SettingsLayoutMode::VanillaSubScreen => {
+            tr(lang, "Megu Settings", "Megu 設定")
+        }
     };
     let left = pack_footer_buttons(
         &[
@@ -2334,12 +2409,17 @@ fn settings_footer(ctx: &mut Ctx) {
     );
 }
 
-/// Vanilla 1.21.1 `OptionsScreen` (`options.title` + the two-column
-/// button grid): the `FOV` slider row over `150×20` sub-screen buttons.
-/// Entries open the matching [`SettingsTab`] editor — activation flips
-/// [`UiState::settings_layout`] back to [`SettingsLayoutMode::MeguTabbed`]
-/// so the tab content renders; the footer toggle returns here. `Done`
-/// keeps the shared footer's leave-settings semantics.
+/// Vanilla 1.21.1 `OptionsScreen`: `options.title`, the `FOV` slider, the
+/// authentic two-column grid of sub-screen buttons, and the footer band —
+/// vanilla's centred `Done` plus Megu's one `Megu Settings...` entry.
+///
+/// The ten grid cells keep vanilla's own order — `Skin Customization...` /
+/// `Online...`, `Music & Sounds...` / `Video Settings...`, `Controls...` /
+/// `Language...`, `Chat Settings...` / `Resource Packs...`,
+/// `Accessibility Settings...` / `Telemetry...`. The four categories this
+/// client implements open their vanilla 1.21.1 sub-screen; the rest read
+/// as vanilla buttons whose sub-screen is not built yet. Every Megu-only
+/// setting lives behind the one `Megu Settings...` button.
 fn settings_vanilla_options(ctx: &mut Ctx) {
     let lang = ctx.lang;
     let cx = ctx.w / 2;
@@ -2358,6 +2438,7 @@ fn settings_vanilla_options(ctx: &mut Ctx) {
     // this mode).
     let band_top = ctx.h - OPT_FOOTER_H;
     let grid_x = cx - OPT_ROW_W / 2;
+    let col_x = |col: i32| grid_x + col * OPT_COL_ADVANCE;
     let mut y = OPT_HEADER_H + 10;
 
     // `Options.fov` — the slider vanilla parks at the top of the options
@@ -2375,58 +2456,121 @@ fn settings_vanilla_options(ctx: &mut Ctx) {
     }
     y += OPT_H + 10;
 
-    // Two columns of `150×20` buttons on the row rectangle's own metrics
-    // (`width/2 - 155` and `+5`), four rows of eight entries.
+    // `150×20` cells on the row rectangle's own metrics, two per row. The
+    // reserved footer band stays armed so a short viewport drops whole
+    // cells instead of letting one slide under the footer chrome.
     const GRID_GAP_Y: i32 = 8;
-    const GRID: &[(WidgetId, &str, &str)] = &[
-        (
-            WidgetId::OptionsGridTab(SettingsTab::Video),
-            "Video Settings",
-            "ビデオ設定",
-        ),
-        (
-            WidgetId::OptionsGridTab(SettingsTab::Audio),
-            "Music & Sounds",
-            "音楽とサウンド",
-        ),
-        (
-            WidgetId::OptionsGridTab(SettingsTab::Controls),
-            "Controls",
-            "操作設定",
-        ),
-        (
-            WidgetId::OptionsGridTab(SettingsTab::Language),
-            "Language",
-            "言語",
-        ),
-        (
-            WidgetId::OptionsGridTab(SettingsTab::Shaders),
-            "Shaders",
-            "シェーダー",
-        ),
-        (
-            WidgetId::OptionsGridTab(SettingsTab::Qol),
-            "Quality of Life",
-            "QoL設定",
-        ),
-        (
-            WidgetId::OptionsGridTab(SettingsTab::FairPlay),
-            "Fair Play",
-            "フェアプレイ",
-        ),
-        (WidgetId::SettingsMods, "Resource Packs", "リソースパック"),
-    ];
-    for (index, &(id, en, ja)) in GRID.iter().enumerate() {
-        let row = index / 2;
-        let col = index % 2;
-        let ry = y + row * (OPT_H + GRID_GAP_Y);
-        if ry + OPT_H > band_top {
+    ctx.band_top = band_top;
+    let mut ry = y;
+    // `options.skinCustomisation` / `options.online` — sub-screens this
+    // client does not build yet, so they keep vanilla button chrome.
+    ctx.inert_button(
+        lr(col_x(0), ry, OPT_W, OPT_H),
+        tr(lang, "Skin Customization...", "スキンのカスタマイズ..."),
+    );
+    ctx.inert_button(
+        lr(col_x(1), ry, OPT_W, OPT_H),
+        tr(lang, "Online...", "オンライン..."),
+    );
+    ry += OPT_H + GRID_GAP_Y;
+    // `options.sounds` / `options.video`.
+    ctx.tr_btn(
+        WidgetId::OptionsGridTab(SettingsTab::Audio),
+        lr(col_x(0), ry, OPT_W, OPT_H),
+        "Music & Sounds...",
+        "音楽とサウンド...",
+    );
+    ctx.tr_btn(
+        WidgetId::OptionsGridTab(SettingsTab::Video),
+        lr(col_x(1), ry, OPT_W, OPT_H),
+        "Video Settings...",
+        "ビデオ設定...",
+    );
+    ry += OPT_H + GRID_GAP_Y;
+    // `options.controls` / `options.language`.
+    ctx.tr_btn(
+        WidgetId::OptionsGridTab(SettingsTab::Controls),
+        lr(col_x(0), ry, OPT_W, OPT_H),
+        "Controls...",
+        "操作設定...",
+    );
+    ctx.tr_btn(
+        WidgetId::OptionsGridTab(SettingsTab::Language),
+        lr(col_x(1), ry, OPT_W, OPT_H),
+        "Language...",
+        "言語...",
+    );
+    ry += OPT_H + GRID_GAP_Y;
+    // `options.chat` / `options.resourcepack` — the pack manager is this
+    // client's resource-pack screen.
+    ctx.inert_button(
+        lr(col_x(0), ry, OPT_W, OPT_H),
+        tr(lang, "Chat Settings...", "チャット設定..."),
+    );
+    ctx.tr_btn(
+        WidgetId::SettingsMods,
+        lr(col_x(1), ry, OPT_W, OPT_H),
+        "Resource Packs...",
+        "リソースパック...",
+    );
+    ry += OPT_H + GRID_GAP_Y;
+    // `options.accessibility` / `options.telemetry`.
+    ctx.inert_button(
+        lr(col_x(0), ry, OPT_W, OPT_H),
+        tr(lang, "Accessibility Settings...", "ユーザー補助..."),
+    );
+    ctx.inert_button(
+        lr(col_x(1), ry, OPT_W, OPT_H),
+        tr(lang, "Telemetry...", "テレメトリー..."),
+    );
+    ctx.band_top = i32::MAX;
+
+    settings_grid_footer(ctx);
+}
+
+/// Vanilla options-grid footer: the centred `Done` plus Megu's single
+/// entry (`Megu Settings...`) in the gutter beside it, outlined so it
+/// reads as an addition rather than one of vanilla's ten cells.
+///
+/// The entry sits in the footer band, not in the grid flow: the ten
+/// vanilla cells already reach the band on a 240-logical-px viewport
+/// (720p resolves to 427×240), so a sixth grid row would collide with
+/// `Done` at the common ship resolutions. The gutter shrinks with the
+/// window, so the entry falls back to the short `Megu...` caption before
+/// it is ever dropped — losing it would strand shaders/QoL/fair-play.
+fn settings_grid_footer(ctx: &mut Ctx) {
+    let lang = ctx.lang;
+    let cx = ctx.w / 2;
+    let gap = 4;
+    let footer_y = ctx.h - OPT_FOOTER_H + (OPT_FOOTER_H - OPT_H) / 2;
+    let avail = cx - OPT_DONE_W / 2 - gap;
+    // First caption that fits the gutter wins, longest first.
+    let mut chosen: Option<(&'static str, i32)> = None;
+    for label in [
+        tr(lang, "Megu Settings...", "Megu 設定..."),
+        tr(lang, "Megu...", "Megu..."),
+    ] {
+        let w = (text_width(label, 1) as i32 + 8).clamp(24, 100);
+        if w <= avail {
+            chosen = Some((label, w));
             break;
         }
-        ctx.button(id, lr(grid_x + col * OPT_COL_ADVANCE, ry, OPT_W, OPT_H), tr(lang, en, ja), true);
     }
-
-    settings_footer(ctx);
+    // Emit only when the whole button clears the band and the viewport, so
+    // a squeezed window never draws it half off.
+    if let Some((label, w)) = chosen {
+        if footer_y >= 0 && footer_y + OPT_H <= ctx.h {
+            let x = cx - OPT_DONE_W / 2 - gap - w;
+            ctx.button_unchecked(
+                WidgetId::SettingsMeguSettings,
+                lr(x, footer_y, w, OPT_H),
+                label,
+                true,
+            );
+            ctx.border(x, footer_y, w, OPT_H, pal::ACCENT);
+        }
+    }
+    settings_vanilla_done(ctx);
 }
 
 // ---------------------------------------------------------------------------
@@ -2786,7 +2930,18 @@ fn shaders_tab(ctx: &mut Ctx, y0: i32) {
     }
 }
 
+/// Megu's `Video` page: the vanilla `VideoSettingsScreen` rows followed by
+/// every Megu video extra.
 fn video_tab(ctx: &mut Ctx, y0: i32) {
+    video_vanilla_rows(ctx, y0);
+    video_megu_rows(ctx, y0);
+}
+
+/// Vanilla 1.21.1 `VideoSettingsScreen`, rows 0..=11 in shipped order,
+/// ending on `Options.menuBackgroundBlurriness()`. `Max Framerate` is
+/// vanilla's own 14-stop [`FPS_CAP_STEPS`] slider; the custom framerate
+/// field is a Megu extra and lives on the tabbed screen only.
+fn video_vanilla_rows(ctx: &mut Ctx, y0: i32) {
     let lang = ctx.lang;
     let v = &ctx.state.settings.video;
     let w = ctx.w;
@@ -3013,6 +3168,18 @@ fn video_tab(ctx: &mut Ctx, y0: i32) {
         ),
         v.menu_blur_frac(),
     );
+
+}
+
+/// Megu's video extras: preset, LOD, GPU backend, background FPS, host RAM
+/// budget, the custom 10–2000 framerate field, the four opt-in visual
+/// toggles and their scope note. Everything here is reached through the
+/// options grid's `Megu Settings...` entry, never the vanilla sub-screen.
+fn video_megu_rows(ctx: &mut Ctx, y0: i32) {
+    let lang = ctx.lang;
+    let v = &ctx.state.settings.video;
+    let w = ctx.w;
+    let row = |i: i32, col: i32| opt_rect(w, y0, i, col);
 
     // --- Megu extras, appended after one blank row ----------------------
     opt_cycle(
@@ -3308,6 +3475,13 @@ fn controls_tab(ctx: &mut Ctx, y0: i32) {
         let col = (index / 9) as i32;
         let i = 5 + (index % 9) as i32;
         let r = row(i, col);
+        // A bind row paints only while its whole cell sits inside the
+        // options viewport — the same test [`Ctx::button`] applies to the
+        // key cell, so a scrolled-away row never leaves an orphan caption
+        // (or a caption under the footer band).
+        if r.y < ctx.clip_top || r.bottom() > ctx.band_top {
+            continue;
+        }
         ctx.text(
             r.x,
             r.y + (OPT_H - 8) / 2,
@@ -3330,21 +3504,33 @@ fn controls_tab(ctx: &mut Ctx, y0: i32) {
     // Capture prompt under the bind grid.
     if ctx.state.capturing_key_binding.is_some() {
         let r = row(14, 0);
-        ctx.text(
-            r.x,
-            r.y + 6,
-            1,
-            pal::ACCENT,
-            tr(
-                lang,
-                "Press any key… Esc cancels",
-                "キーを押してください… (Escでキャンセル)",
-            ),
-        );
+        if r.y >= ctx.clip_top && r.y + 8 <= ctx.band_top {
+            ctx.text(
+                r.x,
+                r.y + 6,
+                1,
+                pal::ACCENT,
+                tr(
+                    lang,
+                    "Press any key… Esc cancels",
+                    "キーを押してください… (Escでキャンセル)",
+                ),
+            );
+        }
     }
 }
 
+/// Megu's `Audio` page: the vanilla `SoundOptionsScreen` rows followed by
+/// Megu's mixer extras (spatial audio, loudness limiter, coalescing cap).
 fn audio_tab(ctx: &mut Ctx, y0: i32) {
+    audio_vanilla_rows(ctx, y0);
+    audio_megu_rows(ctx, y0);
+}
+
+/// Vanilla 1.21.1 `SoundOptionsScreen`, rows 0..=6 in shipped order: every
+/// `soundCategory.*` slider, the device cycler and `Show Subtitles`.
+/// Directional audio and the Megu mixer limits are extras.
+fn audio_vanilla_rows(ctx: &mut Ctx, y0: i32) {
     let lang = ctx.lang;
     let a = &ctx.state.settings.audio;
     let w = ctx.w;
@@ -3472,8 +3658,19 @@ fn audio_tab(ctx: &mut Ctx, y0: i32) {
         ("Show Subtitles", "字幕を表示"),
         onoff(ctx.state.settings.qol.show_subtitles),
     );
+}
+
+/// Megu's audio extras: the 3D-audio toggle, the spike limiter, the
+/// same-sound coalescing cap and the line that explains them.
+fn audio_megu_rows(ctx: &mut Ctx, y0: i32) {
+    let lang = ctx.lang;
+    let a = &ctx.state.settings.audio;
+    let w = ctx.w;
+    let row = |i: i32, col: i32| opt_rect(w, y0, i, col);
+    let volume = |pct: u8| pct as f32 / 100.0;
+
     // `Options.directionalAudio()` — this client drives it with its own 3D
-    // audio mixer.
+    // audio mixer, so it is a Megu extra rather than a vanilla row.
     opt_cycle(
         ctx,
         row(6, 1),
@@ -3992,15 +4189,21 @@ fn fairplay_tab(ctx: &mut Ctx, y0: i32) {
     );
 }
 
+/// Megu's `Language` page: `LanguageSelectScreen`'s locale list followed
+/// by Megu's locale cycler and OS-detect button.
 fn language_tab(ctx: &mut Ctx, y0: i32) {
-    let lang = ctx.lang;
+    let locales = language_locale_rows(ctx, y0);
+    language_megu_rows(ctx, y0, locales);
+}
+
+/// Vanilla 1.21.1 `LanguageSelectScreen`: 18px rows inside a 270px row
+/// rectangle, each row a centred language name, the active one
+/// highlighted. Rows are clickable through the per-locale widget id.
+/// Returns the row count the Megu extras anchor below.
+fn language_locale_rows(ctx: &mut Ctx, y0: i32) -> usize {
     let w = ctx.w;
     let cx = w / 2;
 
-    // Vanilla `LanguageSelectScreen`: 18px rows inside a 270px row
-    // rectangle, each row a centred language name, the active one
-    // highlighted. Rows are clickable through the per-locale widget id; the
-    // Megu cycler remains below only as an additional control.
     let current = ctx.state.settings.locale.native_name().to_string();
     let locales = megu_core::i18n::ALL_BUILTIN_LOCALES.len();
     for index in 0..locales {
@@ -4030,6 +4233,15 @@ fn language_tab(ctx: &mut Ctx, y0: i32) {
         ctx.text(tx, ty, 1, pal::TEXT, name);
         ctx.region(WidgetId::LanguageLocale(index), r);
     }
+    locales
+}
+
+/// Megu's language extras below the vanilla list: the locale cycler, the
+/// OS-locale detect button and the built-in/local pack note.
+fn language_megu_rows(ctx: &mut Ctx, y0: i32, locales: usize) {
+    let lang = ctx.lang;
+    let w = ctx.w;
+    let cx = w / 2;
 
     // --- Megu extras, appended after the vanilla list --------------------
     let list_bottom = y0 + locales as i32 * OPT_LANG_ROW_H + OPT_ROW_INSET;
@@ -8442,6 +8654,8 @@ mod tests {
     fn qol_tab_exposes_new_toggle_hit_regions() {
         let mut ui = UiState::default();
         ui.navigate(Screen::Settings(SettingsTab::Qol));
+        // QoL is a Megu page: it renders on the tabbed extras screen.
+        ui.settings_layout = SettingsLayoutMode::MeguTabbed;
         let (_draw, regions) = layout_screen(&ui, 1280, 720);
         for id in [
             WidgetId::QolAutoReconnect,
@@ -8475,6 +8689,8 @@ mod tests {
         // scale 1280x720 resolves to 3 and the footer scrolls off.
         ui.ui_scale = 2;
         ui.navigate(Screen::Settings(SettingsTab::Qol));
+        // QoL is a Megu page: it renders on the tabbed extras screen.
+        ui.settings_layout = SettingsLayoutMode::MeguTabbed;
         let (draw, _regions) = layout_screen(&ui, 1280, 720);
         let texts: Vec<&str> = draw
             .commands
@@ -8521,6 +8737,8 @@ mod tests {
             ],
         };
         ui.navigate(Screen::Settings(SettingsTab::Qol));
+        // QoL is a Megu page: it renders on the tabbed extras screen.
+        ui.settings_layout = SettingsLayoutMode::MeguTabbed;
         for (w, h) in [(1280u32, 720u32), (640u32, 360u32)] {
             // Pin the pre-vanilla auto scale (h/270): the QoL column
             // scrolls under the canonical formula at these sizes.
@@ -8619,6 +8837,12 @@ mod tests {
         ui.contribute_url = "https://github.com/nekomario28/megu-mc".to_string();
         ui.report_url = "https://megu.megumin.tech/#report".to_string();
         ui.navigate(screen);
+        // A `Screen::Settings(_)` state opens on the vanilla options grid
+        // root; these chrome guards pin Megu's tabbed extras screen, which
+        // is the surface that hosts the per-tab pages.
+        if matches!(screen, Screen::Settings(_)) {
+            ui.settings_layout = SettingsLayoutMode::MeguTabbed;
+        }
         ui
     }
 
@@ -9017,14 +9241,18 @@ mod tests {
     // Vanilla 1.21.1 OptionsScreen grid + ChatSession popup pins.
     // -------------------------------------------------------------------
 
-    /// The vanilla grid emits the FOV slider, all seven sub-screen
-    /// buttons, Resource Packs, Done, and the layout toggle — with no
-    /// tab-strip ids and no overlapping or truncated widgets — in both
-    /// locales at 800x480 and 1280x720.
+    /// The vanilla grid emits the FOV slider, the four implemented
+    /// category buttons, Resource Packs, the footer's `Megu Settings...`
+    /// entry and `Done` — with no tab-strip ids, no Megu-only rows and no
+    /// overlapping or truncated widgets — in both locales at 800x480,
+    /// 1280x720 and a narrow 1024x768 window (which resolves to 342
+    /// logical px and must fall back to the short Megu caption).
     #[test]
     fn vanilla_options_grid_layout_is_clean_both_locales() {
         for lang in [UiLang::En, UiLang::Ja] {
-            for (w, h) in [(800u32, 480u32), (1280u32, 720u32)] {
+            for (w, h) in [(800u32, 480u32), (1024, 768), (1280, 720)] {
+                // A `Settings` entry point opens the grid root by itself;
+                // pin that default instead of forcing the mode.
                 let mut ui = menu_state(lang, Screen::Settings(SettingsTab::Video));
                 ui.settings_layout = SettingsLayoutMode::VanillaOptionsGrid;
                 let tag = format!("{lang:?} {w}x{h}");
@@ -9041,26 +9269,37 @@ mod tests {
                     texts.iter().any(|t| *t == "Options" || *t == "オプション"),
                     "{tag}: missing options.title header in {texts:?}"
                 );
+                // Every grid caption is a real glyph — the grid is the one
+                // surface `menu_screens()` no longer reaches, so its ja_jp
+                // strings are covered here.
+                for text in &texts {
+                    for c in text.chars() {
+                        assert!(
+                            crate::draw::glyph_is_covered(c),
+                            "{tag}: uncovered glyph {c:?} in {text:?}"
+                        );
+                    }
+                }
+                // Vanilla's `FOV` slider, the four implemented categories,
+                // the pack manager, Megu's single entry and `Done`.
                 for id in [
                     WidgetId::OptionsFov,
-                    WidgetId::SettingsDone,
-                    WidgetId::SettingsLayoutToggle,
+                    WidgetId::OptionsGridTab(SettingsTab::Video),
+                    WidgetId::OptionsGridTab(SettingsTab::Audio),
+                    WidgetId::OptionsGridTab(SettingsTab::Controls),
+                    WidgetId::OptionsGridTab(SettingsTab::Language),
                     WidgetId::SettingsMods,
+                    WidgetId::SettingsMeguSettings,
+                    WidgetId::SettingsDone,
                 ] {
                     assert!(
                         regions.iter().any(|r| r.id == id),
                         "{tag}: missing {id:?} region"
                     );
                 }
-                for tab in SettingsTab::ALL {
-                    let id = WidgetId::OptionsGridTab(tab);
-                    assert!(
-                        regions.iter().any(|r| r.id == id),
-                        "{tag}: missing grid entry {id:?}"
-                    );
-                }
-                // The tab strip must not render in grid mode.
-                for tab_id in [
+                // Zero Megu tab strip and zero Megu-only chrome: every
+                // extra lives behind `Megu Settings...`.
+                for id in [
                     WidgetId::TabVideo,
                     WidgetId::TabAudio,
                     WidgetId::TabShaders,
@@ -9068,19 +9307,26 @@ mod tests {
                     WidgetId::TabFairPlay,
                     WidgetId::TabLanguage,
                     WidgetId::TabControls,
+                    WidgetId::SettingsAboutMegu,
+                    WidgetId::SettingsLayoutToggle,
+                    WidgetId::SettingsUndo,
+                    WidgetId::VideoFpsField,
                 ] {
                     assert!(
-                        !regions.iter().any(|r| r.id == tab_id),
-                        "{tag}: tab-strip {tab_id:?} leaked into grid mode"
+                        !regions.iter().any(|r| r.id == id),
+                        "{tag}: {id:?} leaked onto the vanilla options grid"
                     );
                 }
-                // Grid widgets never overlap each other.
+                // Grid widgets never overlap each other, and the whole
+                // hit set stays inside the viewport.
                 let grid_rects: Vec<UiRect> = regions
                     .iter()
                     .filter(|r| {
                         matches!(
                             r.id,
-                            WidgetId::OptionsFov | WidgetId::OptionsGridTab(_)
+                            WidgetId::OptionsFov
+                                | WidgetId::OptionsGridTab(_)
+                                | WidgetId::SettingsMeguSettings
                         )
                     })
                     .map(|r| r.rect)
@@ -9093,11 +9339,71 @@ mod tests {
                         );
                     }
                 }
+                for r in &regions {
+                    assert!(
+                        r.rect.x >= 0
+                            && r.rect.y >= 0
+                            && r.rect.right() <= w as i32
+                            && r.rect.bottom() <= h as i32,
+                        "{tag}: region outside the viewport: {r:?}"
+                    );
+                }
                 assert!(
                     truncated_widget_labels(&ui, w, h).is_empty(),
                     "{tag}: truncated labels: {:?}",
                     truncated_widget_labels(&ui, w, h)
                 );
+            }
+        }
+    }
+
+    /// Every vanilla 1.21.1 sub-screen is a clean two-column page: a title
+    /// header, the vanilla rows, no tab strip and no Megu-only rows.
+    #[test]
+    fn vanilla_sub_screens_drop_the_tab_strip_and_megu_rows() {
+        for lang in [UiLang::En, UiLang::Ja] {
+            for (w, h) in [(800u32, 480u32), (1280u32, 720u32)] {
+                for (tab, megu_only) in [
+                    (SettingsTab::Video, WidgetId::VideoFpsField),
+                    (SettingsTab::Audio, WidgetId::AudioSpatial3d),
+                    (SettingsTab::Controls, WidgetId::SettingsUndo),
+                    (SettingsTab::Language, WidgetId::LanguageChoice),
+                ] {
+                    let mut ui = menu_state(lang, Screen::Settings(tab));
+                    ui.settings_layout = SettingsLayoutMode::VanillaSubScreen;
+                    let tag = format!("{lang:?} {w}x{h} {tab:?}");
+                    let (_, regions) = layout_screen(&ui, w, h);
+                    assert!(
+                        regions.iter().any(|r| r.id == WidgetId::SettingsDone),
+                        "{tag}: missing footer Done"
+                    );
+                    assert!(
+                        !regions.iter().any(|r| matches!(
+                            r.id,
+                            WidgetId::TabVideo
+                                | WidgetId::TabAudio
+                                | WidgetId::TabShaders
+                                | WidgetId::TabQol
+                                | WidgetId::TabFairPlay
+                                | WidgetId::TabLanguage
+                                | WidgetId::TabControls
+                        )),
+                        "{tag}: tab strip leaked into a vanilla sub-screen"
+                    );
+                    assert!(
+                        !regions.iter().any(|r| r.id == megu_only),
+                        "{tag}: Megu-only {megu_only:?} cluttered the sub-screen"
+                    );
+                    for r in &regions {
+                        assert!(
+                            r.rect.x >= 0
+                                && r.rect.y >= 0
+                                && r.rect.right() <= w as i32
+                                && r.rect.bottom() <= h as i32,
+                            "{tag}: region outside the viewport: {r:?}"
+                        );
+                    }
+                }
             }
         }
     }

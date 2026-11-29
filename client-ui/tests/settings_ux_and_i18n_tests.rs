@@ -38,13 +38,21 @@ fn click(ui: &mut UiState, id: WidgetId, w: u32, h: u32) -> Vec<UiAction> {
     })
 }
 
-/// Open `Screen::Settings(tab)` from Title at `1280x720`.
+/// Open Megu's tabbed extras screen from Title at `1280x720`: Settings
+/// opens on the vanilla 1.21.1 options grid, and every content flow in
+/// this file drives one of Megu's own pages behind its single
+/// `Megu Settings...` entry.
 fn open_settings(ui: &mut UiState) {
     // Pin scale 2: at 720p the canonical vanilla scale resolves to 3,
     // and the full settings columns these flows exercise scroll off.
     ui.ui_scale = 2;
     click(ui, WidgetId::TitleSettings, 1280, 720);
     assert!(matches!(ui.screen, Screen::Settings(_)));
+    click(ui, WidgetId::SettingsMeguSettings, 1280, 720);
+    assert_eq!(
+        ui.settings_layout_mode(),
+        megu_client_ui::state::SettingsLayoutMode::MeguTabbed
+    );
 }
 
 /// `true` when `id` has a hit region on the last rendered frame.

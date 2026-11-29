@@ -1308,13 +1308,16 @@ fn recipe_overlay_defaults_off_and_qol_widget_toggles() {
     let settings = megu_client_ui::state::QolSettings::default();
     assert!(!settings.recipe_overlay_enabled, "overlay must default OFF");
 
-    // The Settings -> QoL widget flips the same single flag.
-    use megu_client_ui::state::{Screen, SettingsTab, UiState, WidgetId};
+    // The Settings -> QoL widget flips the same single flag. QoL is one of
+    // Megu's pages, so the flow enters its extras screen behind the
+    // vanilla options grid's `Megu Settings...` entry.
+    use megu_client_ui::state::{Screen, SettingsLayoutMode, SettingsTab, UiState, WidgetId};
     let mut ui = UiState::default();
     // Pin scale 2: at 720p the canonical vanilla scale resolves to 3
     // and the QoL column scrolls.
     ui.ui_scale = 2;
     ui.navigate(Screen::Settings(SettingsTab::Qol));
+    ui.settings_layout = SettingsLayoutMode::MeguTabbed;
     assert!(!ui.settings.qol.recipe_overlay_enabled);
     for expected in [true, false] {
         ui.render(1280, 720);

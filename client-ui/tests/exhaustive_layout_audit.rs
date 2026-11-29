@@ -30,7 +30,8 @@ use megu_client_ui::recipe_browser::{
 use megu_client_ui::shader_screen::ShaderPackScreenState;
 use megu_client_ui::state::{
     CraftingConflictOverlay, HitRegion, HudState, HudSubtitle, LanguageSetting, ModSyncEntry,
-    Screen, SettingsTab, SubtitleDirection, UiInputEvent, UiLang, UiModal, UiState, WidgetId,
+    Screen, SettingsLayoutMode, SettingsTab, SubtitleDirection, UiInputEvent, UiLang, UiModal,
+    UiState, WidgetId,
 };
 use megu_core::crash_report::CrashContext;
 use megu_client_ui::state::{CompactDebugHudAnchor, CompactDebugHudConfig, CompactDebugHudData};
@@ -80,6 +81,24 @@ const ALL_TABS: [SettingsTab; 6] = [
     SettingsTab::Qol,
     SettingsTab::FairPlay,
     SettingsTab::Language,
+];
+
+/// Settings children one level below the vanilla 1.21.1 options grid:
+/// Megu's seven-tab extras screen and the four vanilla sub-screens.
+/// `all_screens` renders the grid root itself (the default surface), so
+/// these keep the tab strip and the vanilla pages under the same audits.
+const SETTINGS_CHILDREN: [(SettingsLayoutMode, SettingsTab); 11] = [
+    (SettingsLayoutMode::MeguTabbed, SettingsTab::Video),
+    (SettingsLayoutMode::MeguTabbed, SettingsTab::Audio),
+    (SettingsLayoutMode::MeguTabbed, SettingsTab::Shaders),
+    (SettingsLayoutMode::MeguTabbed, SettingsTab::Qol),
+    (SettingsLayoutMode::MeguTabbed, SettingsTab::FairPlay),
+    (SettingsLayoutMode::MeguTabbed, SettingsTab::Language),
+    (SettingsLayoutMode::MeguTabbed, SettingsTab::Controls),
+    (SettingsLayoutMode::VanillaSubScreen, SettingsTab::Video),
+    (SettingsLayoutMode::VanillaSubScreen, SettingsTab::Audio),
+    (SettingsLayoutMode::VanillaSubScreen, SettingsTab::Controls),
+    (SettingsLayoutMode::VanillaSubScreen, SettingsTab::Language),
 ];
 
 // ---------------------------------------------------------------------------
@@ -425,6 +444,26 @@ fn every_screen_every_resolution_both_languages_clean_layout() {
                 assert_eq!(rgba.len(), (w * h * 4) as usize, "{ctx}");
                 let _ = tessellate_draw_list(w, h, &list);
             }
+            // Settings children keep the same contract: Megu's extras
+            // screen (tab strip) and the four vanilla sub-screens.
+            for &(mode, tab) in &SETTINGS_CHILDREN {
+                ui.settings_layout = mode;
+                ui.screen = Screen::Settings(tab);
+                ui.nav_stack.clear();
+                ui.modal = None;
+                let list = ui.render(w, h);
+                let ctx = format!("{mode:?}/{tab:?} @{w}x{h} lang={lang:?}");
+                assert!(
+                    !list.commands.is_empty(),
+                    "{ctx}: screen produced no draw commands"
+                );
+                assert_hit_regions_within_viewport(&ui.hit_regions, w, h, &ctx);
+                assert_draws_within_viewport(&list, w, h, &ctx);
+                let rgba = rasterize_draw_list(w, h, &list);
+                assert_eq!(rgba.len(), (w * h * 4) as usize, "{ctx}");
+                let _ = tessellate_draw_list(w, h, &list);
+            }
+            ui.settings_layout = SettingsLayoutMode::VanillaOptionsGrid;
         }
     }
 }
@@ -718,6 +757,24 @@ fn pathological_viewports_never_panic() {
                     let _ = tessellate_draw_list(w, h, &list);
                     ui.handle_input(UiInputEvent::Click { x: 0, y: 0 });
                 }
+                // Settings children (Megu's extras screen and the vanilla
+                // sub-screens) must survive the same degenerate sizes.
+                for &(mode, tab) in &SETTINGS_CHILDREN {
+                    ui.settings_layout = mode;
+                    ui.screen = Screen::Settings(tab);
+                    ui.nav_stack.clear();
+                    ui.modal = None;
+                    let list = ui.render(w, h);
+                    assert_hit_regions_within_viewport(
+                        &ui.hit_regions,
+                        w,
+                        h,
+                        &format!("{mode:?}/{tab:?} @{w}x{h} scale={ui_scale}"),
+                    );
+                    let _ = rasterize_draw_list(w, h, &list);
+                    ui.handle_input(UiInputEvent::Click { x: 0, y: 0 });
+                }
+                ui.settings_layout = SettingsLayoutMode::VanillaOptionsGrid;
                 for modal in MODALS {
                     ui.modal = Some(modal);
                     let list = ui.render(w, h);
@@ -876,6 +933,9 @@ fn every_screen_has_back_or_close_widget() {
 #[test]
 fn every_settings_tab_reachable_via_click() {
     let mut ui = UiState::new();
+    // The tab strip belongs to Megu's extras screen; the default
+    // Settings surface is the vanilla options grid.
+    ui.settings_layout = SettingsLayoutMode::MeguTabbed;
     ui.screen = Screen::Settings(SettingsTab::Video);
     ui.render(1920, 1080);
     for (tab, id) in [
@@ -945,6 +1005,21 @@ fn no_button_or_tab_label_truncates_at_1280x720() {
                          truncated captions {clipped:?}"
                     );
                 }
+                // Megu's extras screen (tab strip) and the vanilla
+                // sub-screens must render every caption whole too.
+                for &(mode, tab) in &SETTINGS_CHILDREN {
+                    ui.settings_layout = mode;
+                    ui.screen = Screen::Settings(tab);
+                    ui.nav_stack.clear();
+                    ui.modal = None;
+                    let clipped = megu_client_ui::layout::truncated_widget_labels(&ui, w, h);
+                    assert!(
+                        clipped.is_empty(),
+                        "{mode:?}/{tab:?} @{w}x{h} lang={lang:?} mini={mini_on}: \
+                         truncated captions {clipped:?}"
+                    );
+                }
+                ui.settings_layout = SettingsLayoutMode::VanillaOptionsGrid;
             }
         }
     }

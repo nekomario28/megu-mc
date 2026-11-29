@@ -159,18 +159,77 @@ impl SettingsTab {
     }
 }
 
-/// Which chrome [`Screen::Settings`] paints. The vanilla layout is the
-/// shipped 1.21.1 `OptionsScreen` — an FOV slider over a two-column grid
-/// of sub-screen buttons; the Megu layout is the compact seven-tab strip
-/// that hosts the same per-tab editors.
+/// The four categories that own a vanilla 1.21.1 sub-screen —
+/// `VideoSettingsScreen`, `SoundOptionsScreen`, `ControlsScreen`,
+/// `LanguageSelectScreen`. Megu's shader, QoL and fair-play pages have no
+/// vanilla counterpart, so the type makes "vanilla sub-screen for a Megu
+/// page" unrepresentable and keeps the predicate in one place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VanillaPage {
+    Video,
+    Audio,
+    Controls,
+    Language,
+}
+
+impl VanillaPage {
+    /// The vanilla sub-screen for `tab`, or `None` when `tab` is one of
+    /// Megu's own pages (those always render the tab strip).
+    pub const fn of(tab: SettingsTab) -> Option<Self> {
+        match tab {
+            SettingsTab::Video => Some(Self::Video),
+            SettingsTab::Audio => Some(Self::Audio),
+            SettingsTab::Controls => Some(Self::Controls),
+            SettingsTab::Language => Some(Self::Language),
+            SettingsTab::Shaders | SettingsTab::Qol | SettingsTab::FairPlay => None,
+        }
+    }
+
+    /// The [`SettingsTab`] this page paints.
+    pub const fn tab(self) -> SettingsTab {
+        match self {
+            Self::Video => SettingsTab::Video,
+            Self::Audio => SettingsTab::Audio,
+            Self::Controls => SettingsTab::Controls,
+            Self::Language => SettingsTab::Language,
+        }
+    }
+
+    /// Vanilla sub-screen title (`options.videoTitle`,
+    /// `options.sounds.title`, `controls.title`, `options.language.title`).
+    pub fn title(self, lang: UiLang) -> &'static str {
+        match self {
+            Self::Video => tr(lang, "Video Settings", "ビデオ設定"),
+            Self::Audio => tr(lang, "Music & Sound Options", "音楽とサウンド設定"),
+            Self::Controls => tr(lang, "Controls", "操作設定"),
+            Self::Language => tr(lang, "Language", "言語"),
+        }
+    }
+}
+
+/// Which chrome [`Screen::Settings`] paints. Settings is a two-level
+/// stack, exactly like vanilla's `OptionsScreen` → `OptionsSubScreen`
+/// pair: the vanilla 1.21.1 options grid is the root, one vanilla
+/// sub-screen (or Megu's extras screen) sits on top of it, and both
+/// return to the grid on `Done`/Escape.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SettingsLayoutMode {
-    /// Vanilla `OptionsScreen` grid; grid entries open the matching
-    /// [`SettingsTab`] editor (which renders the tabbed chrome).
-    VanillaOptionsGrid,
-    /// Megu's tab strip — the default and the layout every settings
-    /// content test pins.
+    /// Vanilla 1.21.1 `OptionsScreen` — the `FOV` slider over the
+    /// authentic two-column grid of sub-screen buttons, plus Megu's
+    /// single `Megu Settings...` entry. This is the root every
+    /// `Settings` entry point opens.
     #[default]
+    VanillaOptionsGrid,
+    /// One vanilla 1.21.1 sub-screen for the active [`SettingsTab`]
+    /// (`VideoSettingsScreen`, `SoundOptionsScreen`, `ControlsScreen`,
+    /// `LanguageSelectScreen`): title header, vanilla two-column rows,
+    /// and a bottom `Done` back to the grid. No Megu tab strip and no
+    /// Megu-only rows — those live behind the grid's `Megu Settings...`.
+    VanillaSubScreen,
+    /// Megu's seven-tab extras screen — MeguNatural visual style,
+    /// shaderpack controls, spatial audio, QoL, fair-play and the custom
+    /// framerate field. Reached only from the grid's
+    /// `Megu Settings...` button.
     MeguTabbed,
 }
 
@@ -189,7 +248,9 @@ pub enum Screen {
     /// `Multiplayer` button; the host fills [`UiState::multiplayer`] from
     /// its server-list store (`<gameDir>/megu_servers.toml`).
     Multiplayer,
-    /// Tabbed settings; [`SettingsTab`] picks the active page.
+    /// Settings: [`UiState::settings_layout`] picks the surface painted
+    /// (the vanilla options grid root, one vanilla sub-screen, or Megu's
+    /// tabbed extras) and [`SettingsTab`] picks the category it shows.
     Settings(SettingsTab),
     /// Megu details, license, and configured project links.
     AboutMegu,
@@ -2882,12 +2943,18 @@ pub enum WidgetId {
     /// clamps to.
     OptionsFov,
     /// One button of the vanilla options grid; the payload is the
-    /// [`SettingsTab`] editor it opens (the grid switches to
-    /// [`SettingsLayoutMode::MeguTabbed`] so the sub-screen content
-    /// renders).
+    /// [`SettingsTab`] sub-screen it opens (the grid switches to
+    /// [`SettingsLayoutMode::VanillaSubScreen`] so that category's
+    /// vanilla rows paint).
     OptionsGridTab(SettingsTab),
-    /// Footer toggle flipping [`UiState::settings_layout`] between the
-    /// vanilla options grid and the Megu tab strip.
+    /// The grid's one Megu-specific entry, `Megu Settings...` — opens
+    /// Megu's tabbed extras screen ([`SettingsLayoutMode::MeguTabbed`]),
+    /// which hosts every non-vanilla setting (MeguNatural style,
+    /// shaderpacks, spatial audio, QoL, fair-play, custom framerate).
+    SettingsMeguSettings,
+    /// Footer button on Megu's extras screen: `Vanilla Options` /
+    /// `バニラ表示` returns to the vanilla options grid
+    /// ([`SettingsLayoutMode::VanillaOptionsGrid`]).
     SettingsLayoutToggle,
     // Settings session toolbar (mistake-proof undo/redo/discard/reset)
     SettingsUndo,
@@ -3579,10 +3646,10 @@ pub struct UiState {
     pub nav_stack: Vec<Screen>,
     /// All player-facing settings.
     pub settings: UiSettings,
-    /// Which chrome [`Screen::Settings`] paints — the vanilla 1.21.1
-    /// options grid or Megu's tab strip. A session-local view choice,
-    /// deliberately outside [`UiSettings`] so it never enters the
-    /// undo/dirty snapshot.
+    /// Which surface [`Screen::Settings`] paints — the vanilla 1.21.1
+    /// options grid root (the default), one vanilla sub-screen, or
+    /// Megu's tabbed extras. A session-local view choice, deliberately
+    /// outside [`UiSettings`] so it never enters the undo/dirty snapshot.
     pub settings_layout: SettingsLayoutMode,
     /// Selected binding row while waiting for a physical key press.
     pub capturing_key_binding: Option<usize>,
@@ -3847,6 +3914,16 @@ const OPT_FIRST_ROW_Y: i32 = OPT_HEADER_H + OPT_ROW_H + OPT_STRIP_GAP + OPT_ROW_
 /// Unscrolled bottom edge of options row `index` painted `h` px tall.
 fn opt_row_bottom(index: i32, h: i32) -> i32 {
     OPT_FIRST_ROW_Y + index * OPT_ROW_PITCH + h
+}
+
+/// Top edge of row `0` on a vanilla 1.21.1 sub-screen: the header band
+/// plus `OptionsList`'s own inset. No tab strip sits between them, so a
+/// vanilla sub-screen starts one button row higher than Megu's tabs.
+const OPT_SUB_FIRST_ROW_Y: i32 = OPT_HEADER_H + OPT_ROW_INSET;
+
+/// Unscrolled bottom edge of vanilla sub-screen row `index`.
+fn opt_sub_row_bottom(index: i32, h: i32) -> i32 {
+    OPT_SUB_FIRST_ROW_Y + index * OPT_ROW_PITCH + h
 }
 
 impl UiState {
@@ -4243,9 +4320,12 @@ impl UiState {
     /// Push `screen` and navigate to it.
     pub fn navigate(&mut self, screen: Screen) {
         // Entering Settings from outside snapshots the session so dirty
-        // tracking, per-item revert, and Discard measure from this entry.
+        // tracking, per-item revert, and Discard measure from this entry,
+        // and always lands on the vanilla options grid root — every
+        // vanilla Settings button opens `OptionsScreen`, never a deep page.
         if matches!(screen, Screen::Settings(_)) && !matches!(self.screen, Screen::Settings(_)) {
             self.begin_settings_session();
+            self.settings_layout = SettingsLayoutMode::VanillaOptionsGrid;
         }
         if self.screen != screen {
             self.nav_stack.push(self.screen);
@@ -4531,7 +4611,16 @@ impl UiState {
     /// belongs to layout, so both files move together. Control rows fill
     /// the full 20px cell, status/hint rows paint one 8px line 6px below
     /// their row top.
+    ///
+    /// A vanilla sub-screen paints the vanilla half of the same builder
+    /// one button row higher (no tab strip) and stops before the Megu
+    /// block, so it measures through [`Self::vanilla_sub_list_bottom`].
     fn settings_list_bottom(&self, tab: SettingsTab, logical_h: i32) -> i32 {
+        if self.settings_layout == SettingsLayoutMode::VanillaSubScreen {
+            if let Some(page) = VanillaPage::of(tab) {
+                return self.vanilla_sub_list_bottom(page);
+            }
+        }
         let line_row = OPT_ROW_LINE_DY + OPT_LINE_H;
         match tab {
             // 12 vanilla rows, one blank, then the Megu block; the last
@@ -4586,6 +4675,45 @@ impl UiState {
                 }
             }
         }
+    }
+
+    /// Unscrolled bottom edge of the last row `page`'s vanilla 1.21.1
+    /// sub-screen paints.
+    ///
+    /// Mirrors `crate::layout`'s vanilla halves: `VideoSettingsScreen`
+    /// ends on the menu-background-blur slider (row 11), the sound screen
+    /// on `Show Subtitles` (row 6, first cell), `ControlsScreen` keeps the
+    /// inline key-bind grid, and `LanguageSelectScreen` is only the locale
+    /// list — every Megu row lives behind the grid's `Megu Settings...`.
+    fn vanilla_sub_list_bottom(&self, page: VanillaPage) -> i32 {
+        match page {
+            // `OptionsList` rows 0..=11, two per row.
+            VanillaPage::Video => opt_sub_row_bottom(11, OPT_ROW_H),
+            // `soundCategory.*` sliders on rows 0..=5, subtitles row 6.
+            VanillaPage::Audio => opt_sub_row_bottom(6, OPT_ROW_H),
+            // Same row model as the tabbed page minus the Megu block.
+            VanillaPage::Controls => {
+                if self.capturing_key_binding.is_some() {
+                    opt_sub_row_bottom(14, OPT_ROW_LINE_DY + OPT_LINE_H)
+                } else {
+                    opt_sub_row_bottom(13, OPT_ROW_H)
+                }
+            }
+            // `LanguageSelectScreen`'s 18px locale rows, nothing below. The
+            // limit is the last row's 18px *slot* (the painter's own clip
+            // test), not the painted 16px row, so max scroll reaches it.
+            VanillaPage::Language => {
+                OPT_SUB_FIRST_ROW_Y + ALL_BUILTIN_LOCALES.len() as i32 * OPT_LANG_ROW_H
+            }
+        }
+    }
+
+    /// `true` when `tab` owns a vanilla 1.21.1 sub-screen. Grid activation
+    /// routes through this predicate and the scroll bounds above measure
+    /// through it, so the painted surface and its scroll limit can never
+    /// disagree.
+    pub fn has_vanilla_sub_screen(&self, tab: SettingsTab) -> bool {
+        VanillaPage::of(tab).is_some()
     }
 
     /// One non-redundant menu back transition. `UiAction::Back` remains
@@ -4849,6 +4977,14 @@ impl UiState {
         // layouts still use. Resolved before the scroll slot is borrowed
         // mutably, since both read `self`.
         let (content_top, content_bottom, step) = match self.screen {
+            // Megu's tabbed screen starts below its tab strip; a vanilla
+            // sub-screen starts one button row higher.
+            Screen::Settings(tab)
+                if self.settings_layout == SettingsLayoutMode::VanillaSubScreen
+                    && self.has_vanilla_sub_screen(tab) =>
+            {
+                (OPT_SUB_FIRST_ROW_Y, logical_h - OPT_FOOTER_H, OPT_ROW_PITCH)
+            }
             Screen::Settings(_) => (OPT_FIRST_ROW_Y, logical_h - OPT_FOOTER_H, OPT_ROW_PITCH),
             _ => (66, logical_h - 42, 24),
         };
@@ -5232,6 +5368,17 @@ impl UiState {
         if self.modal.take().is_some() {
             return Vec::new(); // modal dismissed only
         }
+        // A Settings child surface (a vanilla sub-screen or Megu's extras
+        // screen) closes to the vanilla options grid, exactly like
+        // vanilla's `OptionsSubScreen.onClose` returning to
+        // `OptionsScreen` — it must not pop Settings itself.
+        if matches!(self.screen, Screen::Settings(_))
+            && self.settings_layout != SettingsLayoutMode::VanillaOptionsGrid
+        {
+            self.settings_layout = SettingsLayoutMode::VanillaOptionsGrid;
+            self.focus_index = None;
+            return Vec::new();
+        }
         match self.screen {
             // Death is absorbing: vanilla's DeathScreen ignores Escape —
             // only the Respawn/Title buttons (or server recovery) leave it.
@@ -5612,7 +5759,18 @@ impl UiState {
 
     fn activate_settings(&mut self, id: WidgetId, x: i32, rect: UiRect) -> Option<Vec<UiAction>> {
         Some(match id {
-            WidgetId::SettingsDone | WidgetId::AboutBack => self.back_action(),
+            // `Done` is the root grid's exit and the child surfaces'
+            // way back: a vanilla sub-screen or Megu's extras screen
+            // closes to the grid, and the grid itself leaves Settings.
+            WidgetId::SettingsDone => match self.settings_layout {
+                SettingsLayoutMode::VanillaOptionsGrid => self.back_action(),
+                SettingsLayoutMode::VanillaSubScreen | SettingsLayoutMode::MeguTabbed => {
+                    self.settings_layout = SettingsLayoutMode::VanillaOptionsGrid;
+                    self.focus_index = None;
+                    Vec::new()
+                }
+            },
+            WidgetId::AboutBack => self.back_action(),
             WidgetId::SettingsAboutMegu => self.open_screen(Screen::AboutMegu),
             WidgetId::SettingsMods => self.open_mod_manager(),
             WidgetId::TabVideo => self.select_tab(SettingsTab::Video),
@@ -5624,20 +5782,34 @@ impl UiState {
             WidgetId::TabControls => self.select_tab(SettingsTab::Controls),
             WidgetId::OptionsGridTab(tab) => {
                 // Vanilla `OptionsScreen` sub-screen buttons: the grid
-                // entry opens that category's editor, which is the
-                // tabbed chrome — the footer toggle returns to the grid.
-                self.settings_layout = SettingsLayoutMode::MeguTabbed;
+                // entry opens that category's vanilla 1.21.1 sub-screen,
+                // whose `Done` returns here. A stale id for one of Megu's
+                // own pages opens the tabbed screen instead, so the surface
+                // and the scroll bounds never disagree.
+                self.settings_layout = if self.has_vanilla_sub_screen(tab) {
+                    SettingsLayoutMode::VanillaSubScreen
+                } else {
+                    SettingsLayoutMode::MeguTabbed
+                };
                 self.select_tab(tab)
+            }
+            // The grid's single Megu entry: every non-vanilla setting
+            // lives on the tabbed extras screen behind it.
+            WidgetId::SettingsMeguSettings => {
+                self.settings_layout = SettingsLayoutMode::MeguTabbed;
+                self.focus_index = None;
+                Vec::new()
             }
             WidgetId::SettingsLayoutToggle => {
                 self.settings_layout = match self.settings_layout {
                     SettingsLayoutMode::VanillaOptionsGrid => {
                         SettingsLayoutMode::MeguTabbed
                     }
-                    SettingsLayoutMode::MeguTabbed => {
+                    SettingsLayoutMode::VanillaSubScreen | SettingsLayoutMode::MeguTabbed => {
                         SettingsLayoutMode::VanillaOptionsGrid
                     }
                 };
+                self.focus_index = None;
                 Vec::new()
             }
             WidgetId::OptionsFov => {
@@ -7595,22 +7767,39 @@ mod chat_session_tests {
     }
 
     #[test]
-    fn settings_layout_toggle_and_vanilla_grid_activation() {
+    fn settings_layout_defaults_to_the_vanilla_options_grid() {
         let mut ui = UiState::new();
-        ui.navigate(Screen::Settings(SettingsTab::Video));
-        // MeguTabbed stays the default so every existing tab test holds.
-        assert_eq!(
-            ui.settings_layout_mode(),
-            SettingsLayoutMode::MeguTabbed
-        );
-        let rect = UiRect::new(0, 0, 100, 20);
-        // The footer toggle flips to the vanilla grid and back.
-        ui.activate(WidgetId::SettingsLayoutToggle, 0, 0, rect);
         assert_eq!(
             ui.settings_layout_mode(),
             SettingsLayoutMode::VanillaOptionsGrid
         );
-        // A grid entry opens that category's editor in tabbed chrome.
+        // Every Settings entry point lands on the grid root, even after
+        // the session left Megu's extras screen open.
+        ui.navigate(Screen::Settings(SettingsTab::Video));
+        assert_eq!(
+            ui.settings_layout_mode(),
+            SettingsLayoutMode::VanillaOptionsGrid
+        );
+        let rect = UiRect::new(0, 0, 100, 20);
+        ui.activate(WidgetId::SettingsMeguSettings, 0, 0, rect);
+        assert_eq!(
+            ui.settings_layout_mode(),
+            SettingsLayoutMode::MeguTabbed
+        );
+        ui.navigate(Screen::Title);
+        ui.navigate(Screen::Settings(SettingsTab::Video));
+        assert_eq!(
+            ui.settings_layout_mode(),
+            SettingsLayoutMode::VanillaOptionsGrid
+        );
+    }
+
+    #[test]
+    fn vanilla_grid_entries_open_vanilla_sub_screens_and_done_returns() {
+        let mut ui = UiState::new();
+        ui.navigate(Screen::Settings(SettingsTab::Video));
+        let rect = UiRect::new(0, 0, 100, 20);
+        // A grid entry opens that category's vanilla sub-screen.
         ui.activate(
             WidgetId::OptionsGridTab(SettingsTab::Audio),
             0,
@@ -7619,14 +7808,113 @@ mod chat_session_tests {
         );
         assert_eq!(
             ui.settings_layout_mode(),
-            SettingsLayoutMode::MeguTabbed
+            SettingsLayoutMode::VanillaSubScreen
         );
         assert_eq!(ui.screen, Screen::Settings(SettingsTab::Audio));
-        // And the toggle returns to the grid.
+        // `Done` on a vanilla sub-screen returns to the grid and keeps
+        // Settings open; `Done` on the grid leaves Settings.
+        ui.navigate(Screen::Title);
+        ui.navigate(Screen::Settings(SettingsTab::Audio));
+        ui.activate(
+            WidgetId::OptionsGridTab(SettingsTab::Audio),
+            0,
+            0,
+            rect,
+        );
+        assert_eq!(ui.activate(WidgetId::SettingsDone, 0, 0, rect), Vec::new());
+        assert_eq!(
+            ui.settings_layout_mode(),
+            SettingsLayoutMode::VanillaOptionsGrid
+        );
+        assert!(matches!(ui.screen, Screen::Settings(_)));
+        assert_eq!(
+            ui.activate(WidgetId::SettingsDone, 0, 0, rect),
+            vec![UiAction::Back]
+        );
+        assert_eq!(ui.screen, Screen::Title);
+    }
+
+    #[test]
+    fn megu_settings_toggle_round_trips_through_the_grid() {
+        let mut ui = UiState::new();
+        ui.navigate(Screen::Settings(SettingsTab::Video));
+        let rect = UiRect::new(0, 0, 100, 20);
+        // The grid's one Megu entry opens the tabbed extras screen.
+        ui.activate(WidgetId::SettingsMeguSettings, 0, 0, rect);
+        assert_eq!(
+            ui.settings_layout_mode(),
+            SettingsLayoutMode::MeguTabbed
+        );
+        // Escape and the footer toggle both return to the grid without
+        // leaving Settings.
         ui.activate(WidgetId::SettingsLayoutToggle, 0, 0, rect);
         assert_eq!(
             ui.settings_layout_mode(),
             SettingsLayoutMode::VanillaOptionsGrid
+        );
+        ui.activate(WidgetId::SettingsMeguSettings, 0, 0, rect);
+        assert_eq!(
+            ui.handle_input(UiInputEvent::KeyPressed(UiKey::Escape)),
+            Vec::new()
+        );
+        assert_eq!(
+            ui.settings_layout_mode(),
+            SettingsLayoutMode::VanillaOptionsGrid
+        );
+        assert!(matches!(ui.screen, Screen::Settings(_)));
+        // A second Escape leaves Settings.
+        assert_eq!(
+            ui.handle_input(UiInputEvent::KeyPressed(UiKey::Escape)),
+            vec![UiAction::Back]
+        );
+        assert_eq!(ui.screen, Screen::Title);
+    }
+
+    #[test]
+    fn only_the_four_vanilla_categories_own_a_sub_screen() {
+        let mut ui = UiState::new();
+        for tab in [
+            SettingsTab::Video,
+            SettingsTab::Audio,
+            SettingsTab::Controls,
+            SettingsTab::Language,
+        ] {
+            assert!(ui.has_vanilla_sub_screen(tab), "{tab:?} has one");
+            // The page mapping round-trips to the tab it paints.
+            assert_eq!(VanillaPage::of(tab).map(VanillaPage::tab), Some(tab));
+        }
+        // Megu's own pages never route to a vanilla sub-screen: a stale
+        // grid id opens the tabbed extras screen instead, so the painted
+        // surface and its scroll bounds always agree.
+        let rect = UiRect::new(0, 0, 100, 20);
+        for tab in [
+            SettingsTab::Shaders,
+            SettingsTab::Qol,
+            SettingsTab::FairPlay,
+        ] {
+            assert!(!ui.has_vanilla_sub_screen(tab), "{tab:?} has none");
+            ui.navigate(Screen::Title);
+            ui.navigate(Screen::Settings(tab));
+            ui.activate(WidgetId::OptionsGridTab(tab), 0, 0, rect);
+            assert_eq!(
+                ui.settings_layout_mode(),
+                SettingsLayoutMode::MeguTabbed,
+                "{tab:?} must keep the tab strip"
+            );
+            assert_eq!(ui.screen, Screen::Settings(tab));
+        }
+        // The four vanilla categories still open their sub-screen.
+        ui.navigate(Screen::Title);
+        ui.navigate(Screen::Settings(SettingsTab::Video));
+        ui.activate(
+            WidgetId::OptionsGridTab(SettingsTab::Video),
+            0,
+            0,
+            rect,
+        );
+        assert_eq!(
+            ui.settings_layout_mode(),
+            SettingsLayoutMode::VanillaSubScreen
         );
     }
 

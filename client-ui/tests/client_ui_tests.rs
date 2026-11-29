@@ -17,7 +17,7 @@ use megu_client_ui::recipe_browser::{
 use megu_client_ui::state::{
     CRASH_PREVIEW_MAX_BYTES, CraftingConflictOverlay, CrashReportMode, GamepadButton, HitRegion,
     HudSubtitle, LanguageSetting, CompactDebugHudPreset, MinimapMode, ModSyncEntry, PlayerRadarScope,
-    Screen, SettingsTab, SubtitleDirection, UiAction, UiInputEvent, UiKey, UiLang, UiModal,
+    Screen, SettingsLayoutMode, SettingsTab, SubtitleDirection, UiAction, UiInputEvent, UiKey, UiLang, UiModal,
     UiState, WidgetId, invite_code_display, invite_code_parse,
 };
 use megu_core::crash_report::CrashContext;
@@ -530,6 +530,13 @@ fn about_megu_opens_from_settings_and_links_ignore_title_toggle() {
             click(&mut ui, WidgetId::TitleSettings, w, h),
             vec![UiAction::OpenScreen(Screen::Settings(SettingsTab::Video))]
         );
+        // `About` lives on Megu's extras screen, one level below the
+        // vanilla options grid.
+        click(&mut ui, WidgetId::SettingsMeguSettings, w, h);
+        assert_eq!(
+            ui.settings_layout_mode(),
+            SettingsLayoutMode::MeguTabbed
+        );
         assert_eq!(
             click(&mut ui, WidgetId::SettingsAboutMegu, w, h),
             vec![UiAction::OpenScreen(Screen::AboutMegu)]
@@ -595,6 +602,9 @@ fn pause_report_bug_is_optional_and_never_advertises_support() {
 fn seven_settings_tabs_fit_with_modern_extension_controls() {
     let mut ui = UiState::new();
     assert_eq!(SettingsTab::ALL.len(), 7);
+    // The tab strip only exists on Megu's extras screen; the vanilla
+    // options grid and its sub-screens never show one.
+    ui.settings_layout = SettingsLayoutMode::MeguTabbed;
     for &(w, h) in &HIT_SIZES {
         for tab in SettingsTab::ALL {
             ui.screen = Screen::Settings(tab);
@@ -641,6 +651,7 @@ fn seven_settings_tabs_fit_with_modern_extension_controls() {
         }
     }
 
+    ui.settings_layout = SettingsLayoutMode::MeguTabbed;
     ui.screen = Screen::Settings(SettingsTab::Video);
     assert!(click(&mut ui, WidgetId::TabShaders, 640, 360).is_empty());
     assert_eq!(ui.screen, Screen::Settings(SettingsTab::Shaders));
@@ -685,6 +696,380 @@ fn seven_settings_tabs_fit_with_modern_extension_controls() {
         .commands
         .iter()
         .any(|cmd| matches!(cmd, UiCommand::Text { text, .. } if text == "支援リンク: OFF")));
+}
+
+/// Enter Megu's tabbed extras screen through the real UI path: Title →
+/// Settings (the vanilla options grid) → `Megu Settings...`.
+fn enter_megu_settings(ui: &mut UiState, w: u32, h: u32) {
+    click(ui, WidgetId::TitleSettings, w, h);
+    assert_eq!(
+        ui.settings_layout_mode(),
+        SettingsLayoutMode::VanillaOptionsGrid
+    );
+    click(ui, WidgetId::SettingsMeguSettings, w, h);
+    assert_eq!(ui.settings_layout_mode(), SettingsLayoutMode::MeguTabbed);
+}
+
+/// Enter one vanilla 1.21.1 sub-screen through the grid.
+fn enter_vanilla_sub_screen(ui: &mut UiState, tab: SettingsTab, w: u32, h: u32) {
+    click(ui, WidgetId::TitleSettings, w, h);
+    click(ui, WidgetId::OptionsGridTab(tab), w, h);
+    assert_eq!(
+        ui.settings_layout_mode(),
+        SettingsLayoutMode::VanillaSubScreen
+    );
+}
+
+fn has_region(ui: &UiState, id: WidgetId) -> bool {
+    ui.hit_regions.iter().any(|r| r.id == id)
+}
+
+/// The tab-strip widget for `tab` on Megu's extras screen.
+fn settings_tab_widget(tab: SettingsTab) -> WidgetId {
+    match tab {
+        SettingsTab::Video => WidgetId::TabVideo,
+        SettingsTab::Audio => WidgetId::TabAudio,
+        SettingsTab::Shaders => WidgetId::TabShaders,
+        SettingsTab::Qol => WidgetId::TabQol,
+        SettingsTab::FairPlay => WidgetId::TabFairPlay,
+        SettingsTab::Language => WidgetId::TabLanguage,
+        SettingsTab::Controls => WidgetId::TabControls,
+    }
+}
+
+#[test]
+fn settings_opens_on_the_authentic_vanilla_options_grid() {
+    for &(w, h) in &[(800u32, 480u32), (1280, 720)] {
+        for lang in [LanguageSetting::English, LanguageSetting::Japanese] {
+            let mut ui = UiState::new();
+            ui.settings.language = lang;
+            // A fresh UI starts on vanilla's `OptionsScreen` root.
+            assert_eq!(
+                ui.settings_layout_mode(),
+                SettingsLayoutMode::VanillaOptionsGrid
+            );
+            assert_eq!(
+                click(&mut ui, WidgetId::TitleSettings, w, h),
+                vec![UiAction::OpenScreen(Screen::Settings(SettingsTab::Video))]
+            );
+            assert_eq!(
+                ui.settings_layout_mode(),
+                SettingsLayoutMode::VanillaOptionsGrid
+            );
+            let list = ui.render(w, h);
+            assert_no_overlaps(&ui.hit_regions);
+            assert_hit_regions_within_viewport(&ui.hit_regions, w, h);
+            assert_draws_within_viewport(&list, w, h);
+            assert!(
+                megu_client_ui::layout::truncated_widget_labels(&ui, w, h).is_empty(),
+                "{w}x{h} {lang:?}: grid caption truncated"
+            );
+
+            // The `FOV` slider, vanilla's four implemented categories, the
+            // pack manager, Megu's single entry and the footer `Done`.
+            for id in [
+                WidgetId::OptionsFov,
+                WidgetId::OptionsGridTab(SettingsTab::Video),
+                WidgetId::OptionsGridTab(SettingsTab::Audio),
+                WidgetId::OptionsGridTab(SettingsTab::Controls),
+                WidgetId::OptionsGridTab(SettingsTab::Language),
+                WidgetId::SettingsMods,
+                WidgetId::SettingsMeguSettings,
+                WidgetId::SettingsDone,
+            ] {
+                assert!(
+                    has_region(&ui, id),
+                    "{id:?} missing from the options grid at {w}x{h} {lang:?}"
+                );
+            }
+            // Zero Megu tab strip, and none of the Megu-only chrome or
+            // controls that now live one level deeper.
+            for id in [
+                WidgetId::TabVideo,
+                WidgetId::TabAudio,
+                WidgetId::TabShaders,
+                WidgetId::TabQol,
+                WidgetId::TabFairPlay,
+                WidgetId::TabLanguage,
+                WidgetId::TabControls,
+                WidgetId::SettingsAboutMegu,
+                WidgetId::SettingsLayoutToggle,
+                WidgetId::SettingsUndo,
+                WidgetId::SettingsRedo,
+                WidgetId::SettingsDiscard,
+                WidgetId::VideoFpsField,
+                WidgetId::ShadersEnabled,
+                WidgetId::QolToolWarn,
+                WidgetId::FpMinimapMode,
+            ] {
+                assert!(
+                    !has_region(&ui, id),
+                    "{id:?} leaked onto the vanilla options grid at {w}x{h} {lang:?}"
+                );
+            }
+
+            let (megu_label, video_label, done_label) = match lang {
+                LanguageSetting::Japanese => ("Megu 設定...", "ビデオ設定...", "完了"),
+                _ => ("Megu Settings...", "Video Settings...", "Done"),
+            };
+            for label in [megu_label, video_label, done_label] {
+                assert!(
+                    list.commands
+                        .iter()
+                        .any(|c| matches!(c, UiCommand::Text { text, .. } if text == label)),
+                    "{label:?} missing from the grid at {w}x{h} {lang:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn vanilla_sub_screens_are_clean_vanilla_two_column_pages() {
+    for &(w, h) in &[(800u32, 480u32), (1280, 720)] {
+        let mut ui = UiState::new();
+
+        // --- `VideoSettingsScreen` -----------------------------------
+        enter_vanilla_sub_screen(&mut ui, SettingsTab::Video, w, h);
+        let list = ui.render(w, h);
+        assert_no_overlaps(&ui.hit_regions);
+        assert_hit_regions_within_viewport(&ui.hit_regions, w, h);
+        assert_draws_within_viewport(&list, w, h);
+        assert!(list
+            .commands
+            .iter()
+            .any(|c| matches!(c, UiCommand::Text { text, .. } if text == "Video Settings")));
+        for id in [
+            WidgetId::VideoFpsSlider,
+            WidgetId::VideoViewDistance,
+            WidgetId::SettingsDone,
+        ] {
+            assert!(has_region(&ui, id), "{id:?} missing from Video Settings");
+        }
+        for id in [
+            WidgetId::TabVideo,
+            WidgetId::TabShaders,
+            WidgetId::SettingsMeguSettings,
+            WidgetId::SettingsAboutMegu,
+            WidgetId::SettingsResetDefaults,
+            // Megu video extras and the custom framerate field.
+            WidgetId::VideoPreset,
+            WidgetId::VideoLod,
+            WidgetId::VideoGpuBackend,
+            WidgetId::VideoBackgroundFps,
+            WidgetId::VideoRamBudget,
+            WidgetId::VideoFpsField,
+            WidgetId::VideoDynamicLights,
+        ] {
+            assert!(
+                !has_region(&ui, id),
+                "{id:?} cluttered the vanilla Video Settings sub-screen"
+            );
+        }
+        // `Max Framerate` keeps vanilla's 14-stop slider and nothing else.
+        ui.render(w, h);
+        let slider = ui
+            .hit_regions
+            .iter()
+            .find(|r| r.id == WidgetId::VideoFpsSlider)
+            .expect("Max Framerate slider")
+            .rect;
+        ui.handle_input(UiInputEvent::Click {
+            x: slider.x + slider.w as i32 - 1,
+            y: slider.y + slider.h as i32 / 2,
+        });
+        assert_eq!(ui.settings.video.fps_cap, 0, "Unlimited stop");
+        // The last vanilla row (`Menu Background Blur`) sits one
+        // `OptionsList` page below the fold at these heights; the sub-screen
+        // scrolls to it instead of dropping it.
+        ui.scroll_menu(10_000);
+        ui.render(w, h);
+        assert!(
+            has_region(&ui, WidgetId::VideoMenuBlur),
+            "Menu Background Blur unreachable at {w}x{h}"
+        );
+        ui.scroll_menu(-10_000);
+        let acts = click(&mut ui, WidgetId::SettingsDone, w, h);
+        assert_eq!(acts, Vec::new());
+        assert_eq!(
+            ui.settings_layout_mode(),
+            SettingsLayoutMode::VanillaOptionsGrid
+        );
+        assert!(matches!(ui.screen, Screen::Settings(_)));
+
+        // --- `SoundOptionsScreen` -------------------------------------
+        click(&mut ui, WidgetId::OptionsGridTab(SettingsTab::Audio), w, h);
+        let list = ui.render(w, h);
+        assert_hit_regions_within_viewport(&ui.hit_regions, w, h);
+        assert_draws_within_viewport(&list, w, h);
+        for id in [
+            WidgetId::AudioMaster,
+            WidgetId::AudioMusic,
+            WidgetId::QolSubtitles,
+            WidgetId::SettingsDone,
+        ] {
+            assert!(has_region(&ui, id), "{id:?} missing from Music & Sounds");
+        }
+        for id in [
+            WidgetId::AudioSpatial3d,
+            WidgetId::AudioMaxVolumeCap,
+            WidgetId::AudioMaxConcurrent,
+        ] {
+            assert!(
+                !has_region(&ui, id),
+                "{id:?} cluttered the vanilla Music & Sounds sub-screen"
+            );
+        }
+
+        // --- `ControlsScreen` -----------------------------------------
+        click(&mut ui, WidgetId::SettingsDone, w, h);
+        click(&mut ui, WidgetId::OptionsGridTab(SettingsTab::Controls), w, h);
+        let list = ui.render(w, h);
+        assert_hit_regions_within_viewport(&ui.hit_regions, w, h);
+        assert_draws_within_viewport(&list, w, h);
+        for id in [
+            WidgetId::ControlSensitivity,
+            WidgetId::ControlKey(0),
+            WidgetId::SettingsDone,
+        ] {
+            assert!(has_region(&ui, id), "{id:?} missing from Controls");
+        }
+
+        // --- `LanguageSelectScreen` -----------------------------------
+        click(&mut ui, WidgetId::SettingsDone, w, h);
+        click(&mut ui, WidgetId::OptionsGridTab(SettingsTab::Language), w, h);
+        let list = ui.render(w, h);
+        assert_hit_regions_within_viewport(&ui.hit_regions, w, h);
+        assert_draws_within_viewport(&list, w, h);
+        assert!(has_region(&ui, WidgetId::LanguageLocale(0)));
+        for id in [WidgetId::LanguageChoice, WidgetId::LanguageDetectOs] {
+            assert!(
+                !has_region(&ui, id),
+                "{id:?} cluttered the vanilla Language sub-screen"
+            );
+        }
+    }
+}
+
+#[test]
+fn megu_settings_screen_holds_every_megu_extra() {
+    let (w, h) = (1280u32, 720u32);
+    let mut ui = UiState::new();
+    enter_megu_settings(&mut ui, w, h);
+    let list = ui.render(w, h);
+    assert_no_overlaps(&ui.hit_regions);
+    assert_hit_regions_within_viewport(&ui.hit_regions, w, h);
+    assert!(list
+        .commands
+        .iter()
+        .any(|c| matches!(c, UiCommand::Text { text, .. } if text == "Megu Settings")));
+    // The seven-tab strip and Megu's session toolbar live here only.
+    for id in [
+        WidgetId::TabVideo,
+        WidgetId::TabAudio,
+        WidgetId::TabShaders,
+        WidgetId::TabQol,
+        WidgetId::TabFairPlay,
+        WidgetId::TabLanguage,
+        WidgetId::TabControls,
+        WidgetId::SettingsAboutMegu,
+        WidgetId::SettingsLayoutToggle,
+        WidgetId::SettingsDone,
+    ] {
+        assert!(has_region(&ui, id), "{id:?} missing from Megu Settings");
+    }
+    // MeguNatural visual style, shaderpacks, spatial audio, QoL and
+    // fair-play each stay reachable behind their tab.
+    click(&mut ui, settings_tab_widget(SettingsTab::Shaders), w, h);
+    ui.render(w, h);
+    for id in [WidgetId::VisualPreset, WidgetId::ShadersEnabled] {
+        assert!(has_region(&ui, id), "{id:?} missing from tab Shaders");
+    }
+    click(&mut ui, settings_tab_widget(SettingsTab::Qol), w, h);
+    ui.render(w, h);
+    assert!(has_region(&ui, WidgetId::QolToolWarn));
+    click(&mut ui, settings_tab_widget(SettingsTab::FairPlay), w, h);
+    ui.render(w, h);
+    assert!(has_region(&ui, WidgetId::FpMinimapMode));
+    // Megu's two mixer extras sit below vanilla's sound rows at a
+    // 240-logical-px viewport, so the Audio page scrolls to them.
+    click(&mut ui, settings_tab_widget(SettingsTab::Audio), w, h);
+    ui.scroll_menu(10_000);
+    ui.render(w, h);
+    for id in [WidgetId::AudioSpatial3d, WidgetId::AudioMaxVolumeCap] {
+        assert!(has_region(&ui, id), "{id:?} missing from tab Audio");
+    }
+    // The custom framerate field lives at the bottom of Megu's Video page.
+    click(&mut ui, WidgetId::TabVideo, w, h);
+    ui.scroll_menu(10_000);
+    ui.render(w, h);
+    assert!(has_region(&ui, WidgetId::VideoFpsField));
+    assert!(has_region(&ui, WidgetId::VideoRamBudget));
+    // `Done` returns to the vanilla grid and keeps Settings open.
+    ui.scroll_menu(-10_000);
+    assert_eq!(click(&mut ui, WidgetId::SettingsDone, w, h), Vec::new());
+    assert_eq!(
+        ui.settings_layout_mode(),
+        SettingsLayoutMode::VanillaOptionsGrid
+    );
+    assert!(matches!(ui.screen, Screen::Settings(_)));
+    // Re-render: `click` renders before dispatching, so the cached regions
+    // are still Megu's frame.
+    ui.render(w, h);
+    assert!(has_region(&ui, WidgetId::SettingsMeguSettings));
+}
+
+#[test]
+fn megu_extension_pages_never_reach_a_vanilla_sub_screen() {
+    let (w, h) = (1280u32, 720u32);
+    for tab in [
+        SettingsTab::Shaders,
+        SettingsTab::Qol,
+        SettingsTab::FairPlay,
+        SettingsTab::Controls,
+    ] {
+        let mut ui = UiState::new();
+        ui.screen = Screen::Settings(tab);
+        // A vanilla sub-screen only exists for the four vanilla
+        // categories; Megu's pages keep the tab strip regardless of the
+        // requested layout mode.
+        ui.settings_layout = SettingsLayoutMode::VanillaSubScreen;
+        ui.render(w, h);
+        assert_hit_regions_within_viewport(&ui.hit_regions, w, h);
+        if matches!(tab, SettingsTab::Shaders | SettingsTab::Qol | SettingsTab::FairPlay) {
+            assert!(has_region(&ui, WidgetId::TabVideo), "{tab:?} lost its tab strip");
+        } else {
+            assert!(
+                !has_region(&ui, WidgetId::TabVideo),
+                "{tab:?} must render as a vanilla sub-screen"
+            );
+        }
+    }
+}
+
+#[test]
+fn megu_settings_tabs_lay_out_clean_at_every_size_and_language() {
+    for &(w, h) in &SIZES {
+        for lang in [LanguageSetting::English, LanguageSetting::Japanese] {
+            for tab in SettingsTab::ALL {
+                let mut ui = UiState::new();
+                ui.settings.language = lang;
+                ui.settings_layout = SettingsLayoutMode::MeguTabbed;
+                ui.screen = Screen::Settings(tab);
+                let list = ui.render(w, h);
+                let context = format!("megu {tab:?} @{w}x{h} {lang:?}");
+                assert!(!list.is_empty(), "{context}: no draw commands");
+                assert_no_overlaps(&ui.hit_regions);
+                assert_hit_regions_within_viewport(&ui.hit_regions, w, h);
+                assert_draws_within_viewport(&list, w, h);
+                assert!(
+                    megu_client_ui::layout::truncated_widget_labels(&ui, w, h).is_empty(),
+                    "{context}: truncated caption"
+                );
+                assert!(has_region(&ui, WidgetId::SettingsDone), "{context}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -747,8 +1132,22 @@ fn key(ui: &mut UiState, k: UiKey) -> Vec<UiAction> {
 fn fps_cap_slider_cycles_and_custom_input_works() {
     let mut ui = UiState::new();
     let (w, h) = (1280u32, 720u32);
+    // Max Framerate is a vanilla `VideoSettingsScreen` row; the custom
+    // framerate field is a Megu extra, so this flow starts on the vanilla
+    // sub-screen and finishes on Megu's extras screen.
     click(&mut ui, WidgetId::TitleSettings, w, h);
+    click(&mut ui, WidgetId::OptionsGridTab(SettingsTab::Video), w, h);
     assert!(matches!(ui.screen, Screen::Settings(SettingsTab::Video)));
+    assert_eq!(
+        ui.settings_layout_mode(),
+        SettingsLayoutMode::VanillaSubScreen
+    );
+    // The vanilla sub-screen carries no custom text input at all.
+    ui.render(w, h);
+    assert!(!ui
+        .hit_regions
+        .iter()
+        .any(|r| r.id == WidgetId::VideoFpsField));
 
     // Focus the FPS slider via keyboard nav, then cycle with Right.
     ui.render(w, h);
@@ -785,9 +1184,22 @@ fn fps_cap_slider_cycles_and_custom_input_works() {
     });
     assert_eq!(ui.settings.video.fps_cap, 0);
 
-    // Direct numeric input: click field, type 500, Enter. The field sits
-    // in the Megu block at the bottom of the vanilla options list, so the
-    // list has to scroll before its hit region exists.
+    // Direct numeric input lives on Megu's extras screen: back to the
+    // grid with `Done`, then into `Megu Settings...`.
+    click(&mut ui, WidgetId::SettingsDone, w, h);
+    assert_eq!(
+        ui.settings_layout_mode(),
+        SettingsLayoutMode::VanillaOptionsGrid
+    );
+    click(&mut ui, WidgetId::SettingsMeguSettings, w, h);
+    assert_eq!(
+        ui.settings_layout_mode(),
+        SettingsLayoutMode::MeguTabbed
+    );
+
+    // Click the field, type 500, Enter. The field sits in the Megu block
+    // at the bottom of the tabbed options list, so the list has to scroll
+    // before its hit region exists.
     ui.scroll_menu(10_000);
     click(&mut ui, WidgetId::VideoFpsField, w, h);
     assert!(ui.fps_field_active());
@@ -825,6 +1237,7 @@ fn qol_tab_defaults_and_toggles() {
     assert_eq!(ui.settings.qol.crash_report_mode, CrashReportMode::Ask);
 
     click(&mut ui, WidgetId::TitleSettings, w, h);
+    click(&mut ui, WidgetId::SettingsMeguSettings, w, h);
     click(&mut ui, WidgetId::TabQol, w, h);
     assert!(matches!(ui.screen, Screen::Settings(SettingsTab::Qol)));
 
@@ -870,6 +1283,7 @@ fn fairplay_tab_defaults_and_config() {
     );
 
     click(&mut ui, WidgetId::TitleSettings, w, h);
+    click(&mut ui, WidgetId::SettingsMeguSettings, w, h);
     click(&mut ui, WidgetId::TabFairPlay, w, h);
 
     click(&mut ui, WidgetId::FpMinimapMode, w, h);
@@ -890,6 +1304,7 @@ fn language_tab_cycles() {
     let mut ui = UiState::new();
     let (w, h) = (1280u32, 720u32);
     click(&mut ui, WidgetId::TitleSettings, w, h);
+    click(&mut ui, WidgetId::SettingsMeguSettings, w, h);
     click(&mut ui, WidgetId::TabLanguage, w, h);
     // The locale cycler and OS-detect button sit below the 16-row
     // `LanguageSelectScreen` list — scroll the options viewport to them.
@@ -1204,6 +1619,9 @@ fn compact_debug_hud_and_subtitles_default_off_and_emit_zero_commands() {
 #[test]
 fn qol_tab_wires_compact_debug_hud_preset_and_subtitles_without_overlap() {
     let mut ui = UiState::new();
+    // QoL is a Megu page: it renders on the extras screen, not on a
+    // vanilla options sub-screen.
+    ui.settings_layout = SettingsLayoutMode::MeguTabbed;
     for &(w, h) in &HIT_SIZES {
         ui.screen = Screen::Settings(SettingsTab::Qol);
         let list = ui.render(w, h);

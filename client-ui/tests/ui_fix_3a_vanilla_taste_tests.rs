@@ -147,6 +147,9 @@ fn controls_and_qol_scroll_reach_bottom_at_800x600_scale3_and_4() {
         // last bind cell (LABELS[8], row 13 col 0) must be reachable
         // after scrolling to the limit.
         let mut ui = UiState::new();
+        // Both pages are Megu tabs: Settings itself opens on the vanilla
+        // options grid.
+        ui.settings_layout = megu_client_ui::state::SettingsLayoutMode::MeguTabbed;
         ui.screen = Screen::Settings(SettingsTab::Controls);
         ui.ui_scale = scale;
         let _ = ui.render(800, 600);
@@ -165,6 +168,7 @@ fn controls_and_qol_scroll_reach_bottom_at_800x600_scale3_and_4() {
         // the scroll offset plus the last caption painting inside the
         // viewport above the footer band.
         let mut ui = UiState::new();
+        ui.settings_layout = megu_client_ui::state::SettingsLayoutMode::MeguTabbed;
         ui.screen = Screen::Settings(SettingsTab::Qol);
         ui.ui_scale = scale;
         let _ = ui.render(800, 600);

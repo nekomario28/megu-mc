@@ -806,9 +806,12 @@ fn pause_and_settings_screens_keep_buttons_in_bounds_at_every_scale() {
             // labels may squeeze at explicit high GUI scales on the
             // narrow viewport (same as vanilla); content captions must
             // never truncate, so only `Tab*` entries are admissible.
+            // The strip belongs to Megu's extras screen — Settings itself
+            // opens on the vanilla options grid.
             for tab in SettingsTab::ALL {
                 let mut ui = UiState::new();
                 ui.ui_scale = scale;
+                ui.settings_layout = megu_client_ui::state::SettingsLayoutMode::MeguTabbed;
                 ui.screen = Screen::Settings(tab);
                 let list = ui.render(w, h);
                 let context = format!("settings {tab:?} {w}x{h} scale {scale}");
@@ -1034,18 +1037,35 @@ fn title_to_subscreens_and_back_restores_state_and_focus() {
     assert!(ui.nav_stack.is_empty());
     ui.render(1920, 1080);
 
-    // Settings -> every tab -> Done -> Title.
+    // Settings -> Megu Settings... -> every tab -> Done -> Options grid
+    // -> Done -> Title. Settings opens on the vanilla options grid, so the
+    // tab-strip flows start by entering Megu's extras screen.
     assert_eq!(
         click_region(&mut ui, WidgetId::TitleSettings),
         vec![UiAction::OpenScreen(Screen::Settings(SettingsTab::Video))]
     );
     assert_eq!(ui.screen, Screen::Settings(SettingsTab::Video));
+    assert_eq!(
+        ui.settings_layout_mode(),
+        megu_client_ui::state::SettingsLayoutMode::VanillaOptionsGrid
+    );
+    // `click_region` reads the cached regions, which are still the Title
+    // frame after the Settings click.
+    ui.render(1920, 1080);
+    assert_eq!(click_region(&mut ui, WidgetId::SettingsMeguSettings), vec![]);
     for tab in SettingsTab::ALL {
         ui.render(1920, 1080);
         click_region(&mut ui, settings_tab_widget(tab));
         assert_eq!(ui.screen, Screen::Settings(tab), "tab click must switch");
         assert_eq!(ui.focus_index, None, "navigation must clear focus");
     }
+    ui.render(1920, 1080);
+    assert_eq!(click_region(&mut ui, WidgetId::SettingsDone), vec![]);
+    assert_eq!(
+        ui.settings_layout_mode(),
+        megu_client_ui::state::SettingsLayoutMode::VanillaOptionsGrid
+    );
+    assert_eq!(ui.screen, Screen::Settings(SettingsTab::Controls));
     ui.render(1920, 1080);
     assert_eq!(
         click_region(&mut ui, WidgetId::SettingsDone),
