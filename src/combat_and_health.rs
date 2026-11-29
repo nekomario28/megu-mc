@@ -2298,16 +2298,20 @@ fn firework_damage_base(explosions: i64) -> f32 {
 /// a five-block radius, scaled by distance and requiring collision visibility
 /// to the feet or midpoint. Fireworks never break blocks.
 fn firework_explode(dim: DimId, x: f64, y: f64, z: f64, explosions: i64, owner: i32) {
-    // `FireworkRocketEntity.explode` uses `ExplosionInteraction.NONE`, i.e. the
-    // `KEEP` block interaction: no cells are removed and the client draws the
-    // small particle whatever the power.
-    let packet = explosion_pkt_with_power_and_interaction(
+    // `FireworkRocketEntity.explode` builds its `ClientboundExplodePacket` by
+    // hand rather than through `Level.explode` (it applies the star damage
+    // itself), with power 5.0 and `ExplosionInteraction.NONE` — the `KEEP`
+    // block interaction: no cells are removed and the client draws the small
+    // particle whatever the power.
+    let packet = explosion_pkt(
         x,
         y,
         z,
-        1.0,
+        5.0,
         &[],
-        EXPLOSION_BLOCK_INTERACTION_KEEP,
+        ExplosionBlockInteraction::Keep,
+        EXPLOSION_PRESENTATION_DEFAULT,
+        [0.0; 3],
     );
     broadcast_near(dim, x, y, z, -1, |_c| (0x20, packet.clone()));
     if explosions <= 0 {
@@ -3098,16 +3102,40 @@ fn xp_orb_pkt(eid: i32, x: f64, y: f64, z: f64, count: i16) -> Vec<u8> {
     p
 }
 
-/// `Explosion.BlockInteraction` ordinals in the pinned jar's declaration order:
+/// `Explosion.BlockInteraction` in the pinned jar's declaration order:
 /// `KEEP`, `DESTROY`, `DESTROY_WITH_DECAY`, `TRIGGER_BLOCK`. The wire carries
 /// the ordinal, so a shifted value silently changes what the client breaks and
 /// which particle it draws (`radius >= 2` picks the large one only when the
 /// interaction is not `KEEP`).
-const EXPLOSION_BLOCK_INTERACTION_KEEP: i64 = 0;
-const EXPLOSION_BLOCK_INTERACTION_DESTROY_WITH_DECAY: i64 = 2;
-/// `Level.getDestroyType(ExplosionInteraction.TRIGGER)` — wind charges and
-/// Wind Burst, which never remove blocks but still trigger the blast.
-const EXPLOSION_BLOCK_INTERACTION_TRIGGER_BLOCK: i64 = 3;
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ExplosionBlockInteraction {
+    Keep,
+    Destroy,
+    DestroyWithDecay,
+    TriggerBlock,
+}
+
+impl ExplosionBlockInteraction {
+    /// The wire ordinal is the enum's declaration index.
+    fn wire(self) -> i64 {
+        match self {
+            ExplosionBlockInteraction::Keep => 0,
+            ExplosionBlockInteraction::Destroy => 1,
+            ExplosionBlockInteraction::DestroyWithDecay => 2,
+            ExplosionBlockInteraction::TriggerBlock => 3,
+        }
+    }
+
+    /// `BlockInteraction.shouldAffectBlocklikeBlocks`: only the two `DESTROY`
+    /// arms remove blocks and roll their drops.
+    fn destroys_blocks(self) -> bool {
+        matches!(
+            self,
+            ExplosionBlockInteraction::Destroy | ExplosionBlockInteraction::DestroyWithDecay
+        )
+    }
+}
+
 /// `ParticleTypes` ids in the 1.21.1 client registry order. `Explosion`'s
 /// default constructor passes `EXPLOSION` (22) as the small option and
 /// `EXPLOSION_EMITTER` (21) as the large one; the client picks between them on
@@ -3119,6 +3147,22 @@ const PARTICLE_EXPLOSION_EMITTER: i64 = 21;
 /// `registryId + 1`; `0` would start an inline event instead).
 const SOUND_EVENT_GENERIC_EXPLODE_HOLDER: i64 = 577;
 
+/// `ExplosionParticleInfo` + `ExplosionSound`: the presentation triple a single
+/// `Explosion` carries, one per blast (`Explosion`'s default constructor fills
+/// `ExplosionParticleInfo.DEFAULT` and `entity.generic.explode`).
+#[derive(Clone, Copy)]
+struct ExplosionPresentation {
+    small_particle: i64,
+    large_particle: i64,
+    sound: i64,
+}
+
+const EXPLOSION_PRESENTATION_DEFAULT: ExplosionPresentation = ExplosionPresentation {
+    small_particle: PARTICLE_EXPLOSION,
+    large_particle: PARTICLE_EXPLOSION_EMITTER,
+    sound: SOUND_EVENT_GENERIC_EXPLODE_HOLDER,
+};
+
 /// `ClientboundExplodePacket` (S2C 0x20 in protocol 767 — one above the
 /// `0x1f` Entity Event this binary already sends) carries the blast centre,
 /// the destroyed-cell offsets and the client-side presentation. Field order and
@@ -3127,13 +3171,19 @@ const SOUND_EVENT_GENERIC_EXPLODE_HOLDER: i64 = 577;
 /// cell, the per-viewer knockback as three floats, then the block-interaction
 /// enum ordinal, the small and large `ParticleOptions` registry ids, and the
 /// `Holder<SoundEvent>`.
-fn explosion_pkt_with_power_and_interaction(
+///
+/// `knockback` is the vanilla per-viewer impulse: `ClientLevel.handleExplosion`
+/// *adds* it to the player's delta movement, so it is a displacement the client
+/// applies once, never a velocity replacement.
+fn explosion_pkt(
     x: f64,
     y: f64,
     z: f64,
     power: f32,
     records: &[(i8, i8, i8)],
-    block_interaction: i64,
+    block_interaction: ExplosionBlockInteraction,
+    presentation: ExplosionPresentation,
+    knockback: [f32; 3],
 ) -> Vec<u8> {
     let mut p = Vec::new();
     p.extend_from_slice(&x.to_be_bytes());
@@ -3146,28 +3196,31 @@ fn explosion_pkt_with_power_and_interaction(
         p.push(oy as u8);
         p.push(oz as u8);
     }
-    p.extend_from_slice(&[0u8; 12]); // player motion xyz f32
-    write_varint(&mut p, block_interaction);
-    write_varint(&mut p, PARTICLE_EXPLOSION); // small: `explosion`
-    write_varint(&mut p, PARTICLE_EXPLOSION_EMITTER); // large: `explosion_emitter`
-    write_varint(&mut p, SOUND_EVENT_GENERIC_EXPLODE_HOLDER);
+    for v in knockback {
+        p.extend_from_slice(&v.to_be_bytes());
+    }
+    write_varint(&mut p, block_interaction.wire());
+    write_varint(&mut p, presentation.small_particle);
+    write_varint(&mut p, presentation.large_particle);
+    write_varint(&mut p, presentation.sound);
     p
 }
 
-/// The `ExplosionInteraction.TRIGGER` form (`TRIGGER_BLOCK`): wind charges and
-/// the mace's Wind Burst never remove blocks but still show the vanilla blast.
-/// Callers that do remove blocks pass their own interaction through
-/// [`explosion_pkt_with_power_and_interaction`].
+/// The `ExplosionInteraction.TRIGGER` form (`TRIGGER_BLOCK`) with no cells and
+/// no knockback: wind charges and the mace's Wind Burst never remove blocks but
+/// still show the vanilla blast.
 fn explosion_pkt_with_power(
     x: f64, y: f64, z: f64, power: f32, records: &[(i8, i8, i8)],
 ) -> Vec<u8> {
-    explosion_pkt_with_power_and_interaction(
+    explosion_pkt(
         x,
         y,
         z,
         power,
         records,
-        EXPLOSION_BLOCK_INTERACTION_TRIGGER_BLOCK,
+        ExplosionBlockInteraction::TriggerBlock,
+        EXPLOSION_PRESENTATION_DEFAULT,
+        [0.0; 3],
     )
 }
 // vanilla xp on death: hostile mobs 5, animals 1-3
@@ -3195,6 +3248,20 @@ fn mob_death_drops(dim: DimId, etype: i64, pos: [f64; 3], burning: bool, was_she
 fn kill_mob(deid: i32, etype: i64, mx: f64, my: f64, mz: f64) {
     extinguish_mob_fire(deid);
     let Some((mob, state)) = remove_live_mob(deid) else { return };
+    // `EndCrystal.hurt`: an accepted hit detonates the crystal at power 6.0
+    // (`Interaction.BLOCK`, no fire) before the entity is gone. Blast damage is
+    // the one exception — the crystal's own `IS_EXPLOSION` exclusion keeps a
+    // crystal destroyed by an explosion from re-entering the blast, and that
+    // arm never reaches `kill_mob` (`explosion_hurt_entities`).
+    if entity_spec_by_id(etype).is_some_and(|spec| spec.name == "minecraft:end_crystal") {
+        explode_level(&ExplosionSpec::new(
+            mob.dim,
+            [mx, my, mz],
+            6.0,
+            ExplosionInteraction::Block,
+            DamageSource::new("explosion"),
+        ));
+    }
     let burning = *lk(&mob.fire_ticks) > 0;
     live_mob_death(&mob, state, [mx, my, mz]);
     broadcast_seen_destroy(deid);
@@ -5212,17 +5279,28 @@ impl LocalBlastPlan {
     }
 }
 
-/// One queued mega-blast: its plan plus the dimension, origin and power the
-/// per-slice removals and explosion packets carry.
+/// One queued mega-blast: its plan plus the dimension, origin, power and
+/// resolved block interaction the per-slice removals and explosion packets
+/// carry. The drop-decay class rides along because the rings land on later
+/// ticks, after the originating call's scope is gone.
 struct MegaBlastJob {
     dim: DimId,
     center: [f64; 3],
     power: f32,
+    block_interaction: ExplosionBlockInteraction,
+    drop_kind: ExplosionDropKind,
     slices: MegaBlastSlices,
 }
 
 impl MegaBlastJob {
-    fn new(dim: DimId, center: [f64; 3], power: f32, out: BlastOut) -> Self {
+    fn new(
+        dim: DimId,
+        center: [f64; 3],
+        power: f32,
+        out: BlastOut,
+        block_interaction: ExplosionBlockInteraction,
+        drop_kind: ExplosionDropKind,
+    ) -> Self {
         let slices = match out {
             #[cfg(feature = "mod-suite")]
             BlastOut::Offload(result) => MegaBlastSlices {
@@ -5240,6 +5318,8 @@ impl MegaBlastJob {
             dim,
             center,
             power,
+            block_interaction,
+            drop_kind,
             slices,
         }
     }
@@ -5303,17 +5383,25 @@ fn coalesce_drop_counts(counts: &HashMap<i64, u64>) -> Vec<(i64, u32)> {
     out
 }
 
+/// One applied slice of a blast's destroyed set.
+#[derive(Default)]
+struct BlastSlice {
+    /// `ClientboundExplodePacket`'s record list, relative to the explosion's
+    /// floored origin cell.
+    offsets: Vec<(i8, i8, i8)>,
+    /// The absolute cells this slice actually cleared, in removal order — the
+    /// input `Explosion.finalizeExplosion`'s fire tail draws from.
+    removed: Vec<[i32; 3]>,
+}
+
 /// Apply one removal slice to the live world: re-read each cell (a chain
 /// detonation or an earlier slice may have beaten us to it), prime live TNT
 /// with the vanilla 0.5-1.5s chain fuse, coalesce the surviving drops into
-/// `MEGA_BLAST_STACK` chunks, and return the packet offsets relative to
-/// `base` (the explosion's floored origin cell).
-fn apply_blast_slice(
-    dim: DimId,
-    base: [i32; 3],
-    removals: &[BlastRemoval],
-) -> Vec<(i8, i8, i8)> {
+/// `MEGA_BLAST_STACK` chunks, and report the packet offsets relative to `base`
+/// (the explosion's floored origin cell) plus the cells it cleared.
+fn apply_blast_slice(dim: DimId, base: [i32; 3], removals: &[BlastRemoval]) -> BlastSlice {
     let mut offs: Vec<(i8, i8, i8)> = Vec::with_capacity(removals.len());
+    let mut removed: Vec<[i32; 3]> = Vec::with_capacity(removals.len());
     let mut counts: HashMap<i64, u64> = HashMap::new();
     let mut first_pos: HashMap<i64, [i32; 3]> = HashMap::new();
     let mut primed_new: Vec<[i32; 3]> = Vec::new();
@@ -5345,6 +5433,7 @@ fn apply_blast_slice(
             }
         }
         set_block_dim(dim, x, y, z, 0);
+        removed.push([x, y, z]);
         offs.push((
             (x - base[0]).clamp(-128, 127) as i8,
             (y - base[1]).clamp(-128, 127) as i8,
@@ -5381,7 +5470,7 @@ fn apply_blast_slice(
             );
         }
     }
-    offs
+    BlastSlice { offsets: offs, removed }
 }
 
 // ---------- vanilla explosion visibility and damage ----------
@@ -5548,10 +5637,10 @@ fn explosion_damage_value(power: f64, distance: f64, exposure: f32) -> f32 {
     (((impact * impact + impact) / 2.0) * 7.0 * double_radius + 1.0) as f32
 }
 
-/// Drain one queued mega-blast slice per tick; `explode_at` also invokes this
-/// once after enqueueing so the first ring still lands immediately.
+/// Drain one queued mega-blast slice per tick; `explode_level` also invokes
+/// this once after enqueueing so the first ring still lands immediately.
 fn mega_blast_tick_drain() {
-    let (dim, center, power, removals) = {
+    let (dim, center, power, block_interaction, drop_kind, removals) = {
         let mut q = lk(mega_blast_queue());
         let Some(job) = q.front_mut() else {
             return;
@@ -5561,10 +5650,11 @@ fn mega_blast_tick_drain() {
             return;
         };
         let (dim, center, power) = (job.dim, job.center, job.power);
+        let (block_interaction, drop_kind) = (job.block_interaction, job.drop_kind);
         if job.is_complete() {
             q.pop_front();
         }
-        (dim, center, power, removals)
+        (dim, center, power, block_interaction, drop_kind, removals)
     };
     if removals.is_empty() {
         return;
@@ -5574,107 +5664,231 @@ fn mega_blast_tick_drain() {
         center[1].floor() as i32,
         center[2].floor() as i32,
     ];
-    let offs = apply_blast_slice(dim, base, &removals);
+    // The queued rings keep the blast's own drop-decay class: the block-entity
+    // spill inside `set_block_dim` reads it through `w1_explosion_drop_allowed`.
+    let slice = w1_explosion_scope(drop_kind, power, || {
+        apply_blast_slice(dim, base, &removals)
+    });
     broadcast_near(dim, center[0], center[1], center[2], -1, |_c| {
         (
             0x20,
-            explosion_pkt_with_power_and_interaction(
+            explosion_pkt(
                 center[0],
                 center[1],
                 center[2],
                 power,
-                &offs,
-                EXPLOSION_BLOCK_INTERACTION_DESTROY_WITH_DECAY,
+                &slice.offsets,
+                block_interaction,
+                EXPLOSION_PRESENTATION_DEFAULT,
+                [0.0; 3],
             ),
         )
     });
 }
 
-/// `explode_at` for callers that predate per-entity dimensions: the blast
-/// lands in the Overworld, the dimension they always assumed.
-#[cfg(all(test, megu_vanilla_data))]
-fn explode_at(ex: f64, ey: f64, ez: f64, power: f64) {
-    explode_at_dim(DimId::Overworld, ex, ey, ez, power);
+// ---------- EXPLODE-OWNER: one `Level.explode` ----------
+//
+// Vanilla's `Level.explode(source, damageSource, calculator, x, y, z, power,
+// fire, interaction)` is the only explosion entry point: TNT, creepers, beds,
+// respawn anchors, end crystals, wind charges, withers, fireballs and modded
+// explosives all hand it the same argument shape, and it owns the gamerule
+// mapping, the block ray, entity damage, knockback and the packet. Every call
+// site below names a *cause* ([`ExplosionInteraction`]), never a block
+// interaction or a griefing boolean.
+
+/// `Level.ExplosionInteraction`: what produced the blast. `Level.getDestroyType`
+/// maps it to an [`ExplosionBlockInteraction`] under the explosion gamerules,
+/// and `mobGriefing` gates exactly one arm — `MOB`. TNT and block explosions
+/// (beds, anchors, crystals) destroy blocks whatever `mobGriefing` says.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ExplosionInteraction {
+    None,
+    Block,
+    Mob,
+    Tnt,
+    Trigger,
 }
 
-/// One explosion in `dim`: the raycast reads that dimension's blocks, the
-/// removals write that dimension's overlay, chained TNT keeps the dimension,
-/// and only that dimension's players take blast damage.
-fn explode_at_dim(dim: DimId, ex: f64, ey: f64, ez: f64, power: f64) {
-    explode_at_dim_griefing(dim, ex, ey, ez, power, true);
+impl ExplosionInteraction {
+    /// The `*ExplosionDropDecay` rule that chooses `DESTROY` versus
+    /// `DESTROY_WITH_DECAY` for this cause; `NONE`/`TRIGGER` never destroy a
+    /// block and roll nothing.
+    fn drop_kind(self) -> Option<ExplosionDropKind> {
+        match self {
+            ExplosionInteraction::Block => Some(ExplosionDropKind::Block),
+            ExplosionInteraction::Mob => Some(ExplosionDropKind::Mob),
+            ExplosionInteraction::Tnt => Some(ExplosionDropKind::Tnt),
+            ExplosionInteraction::None | ExplosionInteraction::Trigger => None,
+        }
+    }
+
+    /// `Level.getDestroyType(ExplosionInteraction)`.
+    fn block_interaction(self) -> ExplosionBlockInteraction {
+        match self {
+            ExplosionInteraction::None => ExplosionBlockInteraction::Keep,
+            ExplosionInteraction::Trigger => ExplosionBlockInteraction::TriggerBlock,
+            ExplosionInteraction::Mob if GR_MOB_GRIEFING.load(Ordering::Relaxed) == 0 => {
+                ExplosionBlockInteraction::Keep
+            }
+            _ => match self.drop_kind() {
+                Some(kind) if explosion_drop_decay_enabled(kind) => {
+                    ExplosionBlockInteraction::DestroyWithDecay
+                }
+                _ => ExplosionBlockInteraction::Destroy,
+            },
+        }
+    }
 }
 
-fn explode_at_dim_griefing(dim: DimId, ex: f64, ey: f64, ez: f64, power: f64, griefing: bool) {
+/// The vanilla `ExplosionInteraction` name a mod names, or `None` for anything
+/// else — a mod cannot invent a cause, and the gamerules map a known one.
+fn explosion_interaction_named(name: &str) -> Option<ExplosionInteraction> {
+    Some(match name {
+        "none" => ExplosionInteraction::None,
+        "block" => ExplosionInteraction::Block,
+        "mob" => ExplosionInteraction::Mob,
+        "tnt" => ExplosionInteraction::Tnt,
+        "trigger" => ExplosionInteraction::Trigger,
+        _ => return None,
+    })
+}
+
+/// One `Level.explode(...)` request, in the argument shape the pinned 1.21.1
+/// overloads take: `power`, the `fire` flag, the interaction, the damage source
+/// the blast carries (`damageSources().explosion(source, owner)`) and the
+/// particle/sound pair the packet needs. `damage` also carries the owner, so a
+/// player-caused blast keeps kill credit on the mobs it kills.
+struct ExplosionSpec<'a> {
+    dim: DimId,
+    pos: [f64; 3],
+    power: f32,
+    fire: bool,
+    interaction: ExplosionInteraction,
+    damage: DamageSource<'a>,
+    presentation: ExplosionPresentation,
+}
+
+impl<'a> ExplosionSpec<'a> {
+    /// `Level.explode(source, x, y, z, power, false, interaction)` — no fire,
+    /// default particles and the generic explode sound.
+    fn new(
+        dim: DimId,
+        pos: [f64; 3],
+        power: f32,
+        interaction: ExplosionInteraction,
+        damage: DamageSource<'a>,
+    ) -> Self {
+        Self {
+            dim,
+            pos,
+            power,
+            fire: false,
+            interaction,
+            damage,
+            presentation: EXPLOSION_PRESENTATION_DEFAULT,
+        }
+    }
+
+    fn with_fire(mut self, fire: bool) -> Self {
+        self.fire = fire;
+        self
+    }
+}
+
+/// The block half of one blast: `Explosion.collectBlocks` against the blast's
+/// own dimension, applied immediately or queued as bounded rings. Returns the
+/// cells this tick removed — the packet's record list plus the fire-aftermath
+/// input — or `None` when the volume is past the kernel's cache bound, in which
+/// case nothing at all is destroyed or queued.
+fn explode_blocks(
+    dim: DimId,
+    origin: [f64; 3],
+    power: f64,
+    block_interaction: ExplosionBlockInteraction,
+    drop_kind: ExplosionDropKind,
+) -> Option<BlastSlice> {
+    let out = blast_compute(dim, origin, power as f32, world_rng::next_u64())?;
+    if power > MEGA_BLAST_IMMEDIATE_POWER || out.removal_count() > MEGA_BLAST_MAX_PER_TICK {
+        // Queue the concentric-ring plan, then take this tick's slice — the
+        // first ring still lands immediately when the queue was empty.
+        let job = MegaBlastJob::new(dim, origin, power as f32, out, block_interaction, drop_kind);
+        {
+            let mut q = lk(mega_blast_queue());
+            if q.len() < MEGA_BLAST_QUEUE_CAP {
+                q.push_back(job);
+            }
+        }
+        mega_blast_tick_drain();
+        return Some(BlastSlice::default());
+    }
+    let base = [
+        origin[0].floor() as i32,
+        origin[1].floor() as i32,
+        origin[2].floor() as i32,
+    ];
+    Some(apply_blast_slice(dim, base, &out.into_removals()))
+}
+
+/// The single owner of `Level.explode`. Resolves the gamerule-mapped block
+/// interaction, destroys the raycast block set, applies blast damage to every
+/// living entity in the dimension (`Explosion.hurtEntities`), then emits one
+/// `ClientboundExplodePacket` per viewer carrying that viewer's own knockback
+/// impulse (`Explosion.finalizeExplosion`).
+///
+/// Returns whether the blast ran. Non-finite or non-positive input mutates
+/// nothing, and a volume beyond the kernel's bounded cache fails closed.
+fn explode_level(spec: &ExplosionSpec<'_>) -> bool {
+    let [ex, ey, ez] = spec.pos;
+    let power = f64::from(spec.power);
     // Fail closed: non-finite or non-positive input mutates nothing — a
     // NaN/infinite, zero or negative power is a no-op, not a hole in the world.
-    if !(ex.is_finite() && ey.is_finite() && ez.is_finite() && power.is_finite() && power > 0.0)
-    {
-        return;
+    if !(ex.is_finite() && ey.is_finite() && ez.is_finite() && power.is_finite() && power > 0.0) {
+        return false;
     }
     let power = power.min(MEGA_BLAST_MAX_POWER);
-    let origin = [ex, ey, ez];
-    if griefing {
-        let Some(out) = blast_compute(dim, origin, power as f32, world_rng::next_u64()) else {
-            // A blast volume beyond the kernel's bounded cache fails closed:
-            // nothing is destroyed and nothing is queued.
-            return;
+    let block_interaction = spec.interaction.block_interaction();
+    let slice = if block_interaction.destroys_blocks() {
+        // `mobGriefing` only narrows the MOB arm, and it narrowed it to `KEEP`;
+        // every arm that still destroys blocks has a drop-decay class.
+        let Some(kind) = spec.interaction.drop_kind() else {
+            return false;
         };
-        if power > MEGA_BLAST_IMMEDIATE_POWER || out.removal_count() > MEGA_BLAST_MAX_PER_TICK {
-            // Queue the concentric-ring plan, then take this tick's slice — the
-            // first ring still lands immediately when the queue was empty.
-            let job = MegaBlastJob::new(dim, origin, power as f32, out);
-            {
-                let mut q = lk(mega_blast_queue());
-                if q.len() < MEGA_BLAST_QUEUE_CAP {
-                    q.push_back(job);
-                }
-            }
-            mega_blast_tick_drain();
-        } else {
-            let base = [
-                origin[0].floor() as i32,
-                origin[1].floor() as i32,
-                origin[2].floor() as i32,
-            ];
-            let offs = apply_blast_slice(dim, base, &out.into_removals());
-            broadcast_near(dim, ex, ey, ez, -1, |_c| {
-                (
-                    0x20,
-                    explosion_pkt_with_power_and_interaction(
-                        ex,
-                        ey,
-                        ez,
-                        power as f32,
-                        &offs,
-                        EXPLOSION_BLOCK_INTERACTION_DESTROY_WITH_DECAY,
-                    ),
-                )
-            });
+        // The drop-decay class rides the block-destruction phase: the
+        // block-entity spill inside `set_block_dim` reads it through
+        // `w1_explosion_drop_allowed`, so no call site sets it.
+        let planned = w1_explosion_scope(kind, spec.power, || {
+            explode_blocks(spec.dim, spec.pos, power, block_interaction, kind)
+        });
+        match planned {
+            Some(slice) => slice,
+            None => return false,
         }
     } else {
-        // Explosions owned by mobs still detonate under `mobGriefing=false`;
-        // only the block-removal side is suppressed.
-        broadcast_near(dim, ex, ey, ez, -1, |_c| {
-            (
-                0x20,
-                explosion_pkt_with_power_and_interaction(
-                    ex,
-                    ey,
-                    ez,
-                    power as f32,
-                    &[],
-                    EXPLOSION_BLOCK_INTERACTION_KEEP,
-                ),
-            )
-        });
+        BlastSlice::default()
+    };
+    let impulses = explosion_hurt_entities(spec, power);
+    explosion_present(spec, power, block_interaction, &slice, &impulses);
+    if spec.fire {
+        explosion_place_fire(spec.dim, &slice.removed);
     }
-    ac_note_explosion(dim, [ex, ey, ez], power);
-    explosion_apply_players(dim, origin, power);
+    ac_note_explosion(spec.dim, spec.pos, power);
+    true
 }
 
-fn explosion_apply_players(dim: DimId, origin: [f64; 3], power: f64) {
-    let [ex, ey, ez] = origin;
+/// `Explosion.hurtEntities` plus the knockback map
+/// `Explosion.finalizeExplosion` needs. The blast reaches every living entity in
+/// the dimension — players *and* mobs — with the vanilla exposure arithmetic,
+/// and the per-player impulse is returned rather than sent as a velocity
+/// packet, because `ClientboundExplodePacket` carries it and the client adds it
+/// to the player's delta movement.
+fn explosion_hurt_entities(
+    spec: &ExplosionSpec<'_>,
+    power: f64,
+) -> HashMap<i32, [f64; 3]> {
+    let [ex, ey, ez] = spec.pos;
+    let dim = spec.dim;
     let double_radius = power * 2.0;
+    let mut impulses: HashMap<i32, [f64; 3]> = HashMap::new();
     for cl in client_snapshot() {
         if *lk(&cl.dim) != dim {
             continue;
@@ -5693,7 +5907,7 @@ fn explosion_apply_players(dim: DimId, origin: [f64; 3], power: f64) {
         if normalized.is_nan() || normalized > 1.0 {
             continue;
         }
-        let exposure = seen_percent(origin, player_explosion_aabb(px, py, pz), dim);
+        let exposure = seen_percent(spec.pos, player_explosion_aabb(px, py, pz), dim);
         if exposure <= 0.0 {
             continue;
         }
@@ -5704,8 +5918,7 @@ fn explosion_apply_players(dim: DimId, origin: [f64; 3], power: f64) {
             // separate explosion impulse and is not gated by hurt immunity.
             if let Some(raw) = live_mod_entity_damage_pre(raw) {
                 if let Some((accepted, _)) = damage_after_invulnerability(&cl, raw) {
-                    let source = DamageSource::new("explosion");
-                    player_hurt_apply(&cl, accepted, &source, Some(raw));
+                    player_hurt_apply(&cl, accepted, &spec.damage, Some(raw));
                 }
             }
         }
@@ -5713,28 +5926,245 @@ fn explosion_apply_players(dim: DimId, origin: [f64; 3], power: f64) {
         // while its strength is the impact fraction reduced by
         // `generic.explosion_knockback_resistance` (including Blast Protection).
         let eye_y = client_eye_y(&cl, dim, px, py, pz);
-        let (mut dx, mut dy, mut dz) = (px - ex, eye_y - ey, pz - ez);
-        let len = (dx * dx + dy * dy + dz * dz).sqrt();
-        if len > 1.0e-7 {
-            dx /= len;
-            dy /= len;
-            dz /= len;
-        }
-        let strength = explosion_knockback_strength(
+        let impulse = explosion_knockback_impulse(
+            [px - ex, eye_y - ey, pz - ez],
             normalized,
             exposure,
             explosion_knockback_resist_of(&cl),
         );
-        let packet = velocity_pkt(
-            cl.eid,
-            (dx * strength * 8000.0) as i16,
-            (dy * strength * 8000.0) as i16,
-            (dz * strength * 8000.0) as i16,
-        );
-        if let Ok(mut sock) = cl.sock.lock() {
-            let _ = send_packet(&mut sock, 0x5a, packet);
+        impulses.insert(cl.eid, impulse);
+    }
+    // Snapshot first: the mob death paths take `mobs()` again.
+    let mobs_snapshot: Vec<Arc<Mob>> = lk(mobs()).iter().cloned().collect();
+    for mob in mobs_snapshot {
+        if mob.dim != dim || *lk(&mob.hp) <= 0.0 {
+            continue;
+        }
+        let Some(entity) = entity_spec_by_id(mob.etype) else {
+            continue;
+        };
+        let (mx, my, mz, ..) = *lk(&mob.pos);
+        let distance = ((mx - ex).powi(2) + (my - ey).powi(2) + (mz - ez).powi(2)).sqrt();
+        let normalized = distance / double_radius;
+        if normalized.is_nan() || normalized > 1.0 {
+            continue;
+        }
+        let exposure = seen_percent(spec.pos, mob_explosion_aabb(entity, mx, my, mz), dim);
+        if exposure <= 0.0 {
+            continue;
+        }
+        let raw = diff_expl_dmg(explosion_damage_value(power, distance, exposure));
+        // Mod-suite `EntityDamagePre` for blast-damaged mobs: the same gate a
+        // player's share of the same blast passes through.
+        let Some(raw) = live_mod_entity_damage_pre(raw) else {
+            continue;
+        };
+        let Some(accepted) = mob_melee_hurt_gate(&mob, raw) else {
+            continue;
+        };
+        let damage = mob_melee_mitigate(&mob, accepted, 0);
+        if damage <= 0.0 {
+            continue;
+        }
+        let hp = {
+            let mut h = lk(&mob.hp);
+            *h = (*h - damage).max(0.0);
+            *h
+        };
+        broadcast_seen(mob.eid, |_c| (0x24, hurt_anim(mob.eid)));
+        if hp > 0.0 {
+            continue;
+        }
+        // `LivingEntity.die` drops loot either way; XP needs player kill credit,
+        // and an end crystal detonates only for a direct hit — never for blast
+        // damage (`EndCrystal.hurt`'s `IS_EXPLOSION` exclusion), so an explosion
+        // here can never re-enter the blast.
+        if entity.name != "minecraft:end_crystal" && damage_cause_is_player(&spec.damage) {
+            kill_mob(mob.eid, mob.etype, mx, my, mz);
+        } else {
+            mob_env_die(mob.eid, mob.etype, mx, my, mz, *lk(&mob.fire_ticks) > 0);
         }
     }
+    impulses
+}
+
+/// Whether the blast's damage source names a live player as its cause: the
+/// `LivingEntity.lastHurtByPlayer` credit that decides whether a killed mob
+/// drops XP.
+fn damage_cause_is_player(source: &DamageSource<'_>) -> bool {
+    source
+        .cause
+        .is_some_and(|eid| client_snapshot().iter().any(|c| c.eid == eid))
+}
+
+/// `Entity.getBoundingBox()` for a live mob: the centered `width`/`height` box
+/// the entity registry records, standing on the mob's position. Exposure rays
+/// start from this box, not from the player column.
+fn mob_explosion_aabb(spec: &EntitySpec, x: f64, y: f64, z: f64) -> Aabb {
+    let half_width = f64::from(spec.width) / 2.0;
+    let height = f64::from(spec.height);
+    Aabb::new(
+        [x - half_width, y, z - half_width],
+        [x + half_width, y + height, z + half_width],
+    )
+}
+
+/// `Explosion.hurtEntities`' per-entity impulse: the eye-relative direction
+/// times [`explosion_knockback_strength`]. Vanilla applies it as
+/// `entity.push(...)` — a velocity *addition* in blocks per tick — and hands the
+/// same vector to the player's `ClientboundExplodePacket`, which the client adds
+/// to delta movement. It is never a fixed-point velocity replacement.
+fn explosion_knockback_impulse(
+    delta: [f64; 3],
+    normalized_distance: f64,
+    exposure: f32,
+    resistance: f64,
+) -> [f64; 3] {
+    let len = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+    if !len.is_finite() || len <= 1.0e-7 {
+        return [0.0; 3];
+    }
+    let strength = explosion_knockback_strength(normalized_distance, exposure, resistance);
+    [
+        delta[0] / len * strength,
+        delta[1] / len * strength,
+        delta[2] / len * strength,
+    ]
+}
+
+/// `Explosion.finalizeExplosion(true)`: one packet per viewer, each carrying
+/// that viewer's own impulse for the blast.
+fn explosion_present(
+    spec: &ExplosionSpec<'_>,
+    power: f64,
+    block_interaction: ExplosionBlockInteraction,
+    slice: &BlastSlice,
+    impulses: &HashMap<i32, [f64; 3]>,
+) {
+    let [x, y, z] = spec.pos;
+    let power = power as f32;
+    broadcast_near(spec.dim, x, y, z, -1, |cl| {
+        let knockback = impulses
+            .get(&cl.eid)
+            .map(|v| [v[0] as f32, v[1] as f32, v[2] as f32])
+            .unwrap_or([0.0; 3]);
+        (
+            0x20,
+            explosion_pkt(
+                x,
+                y,
+                z,
+                power,
+                &slice.offsets,
+                block_interaction,
+                spec.presentation,
+                knockback,
+            ),
+        )
+    });
+}
+
+/// `Explosion.finalizeExplosion`'s create-fire tail: one deterministic draw per
+/// destroyed cell, one in three, placing `fire` only where the cell is now air
+/// directly above a solid-render block. Cells arrive sorted, so a fixed world
+/// and blast outcome consume the world RNG stream in a fixed order.
+///
+/// Only the immediate path has its removed cells at finalize time; a blast past
+/// [`MEGA_BLAST_IMMEDIATE_POWER`] destroys its rings over later ticks and its
+/// fire is not modeled — no vanilla call site is both `fire = true` and that
+/// large.
+fn explosion_place_fire(dim: DimId, removed: &[[i32; 3]]) {
+    if removed.is_empty() {
+        return;
+    }
+    let Some(reg) = breg() else {
+        return;
+    };
+    let Some(fire) = name_to_state("fire") else {
+        return;
+    };
+    let mut cells = removed.to_vec();
+    cells.sort_unstable();
+    for [x, y, z] in cells {
+        if world_rng::next_u64() % 3 != 0 {
+            continue;
+        }
+        if block_at_dim(dim, x, y, z) != 0 {
+            continue;
+        }
+        if !reg.is_solid_render(block_at_dim(dim, x, y - 1, z)) {
+            continue;
+        }
+        set_block_dim(dim, x, y, z, fire);
+        note_block_update_dim(dim, x, y, z, fire);
+    }
+}
+
+/// `PrimedTnt`: power 4 in vanilla, `Interaction.TNT`, no fire. The power is a
+/// parameter because the mega-scale kernel tests and modded TNT drive the same
+/// path above vanilla's radius.
+fn explode_tnt(dim: DimId, pos: [f64; 3], power: f64) {
+    explode_level(&ExplosionSpec::new(
+        dim,
+        pos,
+        power as f32,
+        ExplosionInteraction::Tnt,
+        DamageSource::new("explosion"),
+    ));
+}
+
+/// `Creeper.getEntityData().get(DATA_IS_POWERED)`: the `powered` byte the
+/// entity's `/data` NBT carries — `Creeper.readAdditionalSaveData` reads the
+/// same key. Vanilla's other writer is `Creeper.thunderHit`; this server has no
+/// lightning-bolt entity yet, so NBT is the reachable trigger and the flag is
+/// otherwise false.
+fn creeper_powered(eid: i32) -> bool {
+    let extras = data_entity_extras()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    matches!(
+        extras
+            .get(&format!("e:{eid}"))
+            .and_then(|root| root.get("powered")),
+        Some(ExecTag::Byte(v)) if *v != 0
+    )
+}
+
+/// `Creeper.explodeCreeper`'s radius arithmetic in the pinned jar:
+/// `explosionRadius * (isPowered() ? 2.0F : 1.0F)` with the default radius 3 —
+/// a charged creeper detonates at power 6, an ordinary one at power 3.
+fn creeper_explosion_power(powered: bool) -> f32 {
+    if powered {
+        6.0
+    } else {
+        3.0
+    }
+}
+
+/// A creeper's own detonation: `Level.explode(this, x, y, z, power, false, MOB)`
+/// with the creeper as the damage source's cause.
+fn explode_creeper(dim: DimId, pos: [f64; 3], eid: i32) {
+    explode_level(&ExplosionSpec::new(
+        dim,
+        pos,
+        creeper_explosion_power(creeper_powered(eid)),
+        ExplosionInteraction::Mob,
+        DamageSource::new("explosion").with_cause(eid),
+    ));
+}
+
+/// `explode_at` for callers that predate per-entity dimensions: the blast
+/// lands in the Overworld, the dimension they always assumed.
+#[cfg(all(test, megu_vanilla_data))]
+fn explode_at(ex: f64, ey: f64, ez: f64, power: f64) {
+    explode_at_dim(DimId::Overworld, ex, ey, ez, power);
+}
+
+/// TNT-shaped blast in `dim`: the raycast reads that dimension's blocks, the
+/// removals write that dimension's overlay, chained TNT keeps the dimension,
+/// and only that dimension's entities take blast damage.
+fn explode_at_dim(dim: DimId, ex: f64, ey: f64, ez: f64, power: f64) {
+    explode_tnt(dim, [ex, ey, ez], power);
 }
 
 
@@ -6313,13 +6743,36 @@ fn live_mob_melee(mob: &Mob, player: &Arc<Client>, pos: [f64; 3], amount: f32, u
 }
 
 fn live_mob_explosion(dim: DimId, pos: [f64; 3], power: f32, _players: &[LiveMobPlayer<'_>]) {
-    explode_at_dim_griefing(
+    explode_level(&ExplosionSpec::new(
         dim,
-        pos[0],
-        pos[1],
-        pos[2],
-        f64::from(power),
-        GR_MOB_GRIEFING.load(Ordering::Relaxed) != 0,
+        pos,
+        power,
+        ExplosionInteraction::Mob,
+        DamageSource::new("explosion"),
+    ));
+}
+
+/// A mob's own projectile detonating: `Level.explode(projectile, x, y, z, power,
+/// fire, Interaction.MOB)`. `cause` is the shooter (or the source entity vanilla
+/// passes), `direct` the projectile, so the damage packet and the mob kill
+/// credit name the same entities vanilla does.
+fn explode_mob_projectile(
+    dim: DimId,
+    pos: [f64; 3],
+    power: f32,
+    fire: bool,
+    cause: Option<i32>,
+    direct: Option<i32>,
+) {
+    let mut source = DamageSource::new("explosion");
+    if let Some(cause) = cause {
+        source = source.with_cause(cause);
+    }
+    if let Some(direct) = direct {
+        source = source.with_direct(direct);
+    }
+    explode_level(
+        &ExplosionSpec::new(dim, pos, power, ExplosionInteraction::Mob, source).with_fire(fire),
     );
 }
 
@@ -11037,15 +11490,20 @@ mod fix_p0_trident_tests {
         usize,
     );
 
-    fn explosion_packet_fields(block_interaction: i64) -> ExplosionPacketFields {
+    fn explosion_packet_fields(
+        block_interaction: ExplosionBlockInteraction,
+        knockback: [f32; 3],
+    ) -> ExplosionPacketFields {
         let records = [(1i8, -2i8, 3i8)];
-        let bytes = explosion_pkt_with_power_and_interaction(
+        let bytes = explosion_pkt(
             1.5,
             64.25,
             -2.5,
             4.0,
             &records,
             block_interaction,
+            EXPLOSION_PRESENTATION_DEFAULT,
+            knockback,
         );
         let x = f64::from_be_bytes(bytes[0..8].try_into().unwrap());
         let y = f64::from_be_bytes(bytes[8..16].try_into().unwrap());
@@ -11087,45 +11545,54 @@ mod fix_p0_trident_tests {
     /// and the `Holder<SoundEvent>` value.
     #[test]
     fn explosion_packet_matches_the_1_21_1_wire() {
-        for interaction in [
-            EXPLOSION_BLOCK_INTERACTION_KEEP,
-            EXPLOSION_BLOCK_INTERACTION_DESTROY_WITH_DECAY,
-            EXPLOSION_BLOCK_INTERACTION_TRIGGER_BLOCK,
+        for (interaction, wire) in [
+            (ExplosionBlockInteraction::Keep, 0),
+            (ExplosionBlockInteraction::Destroy, 1),
+            (ExplosionBlockInteraction::DestroyWithDecay, 2),
+            (ExplosionBlockInteraction::TriggerBlock, 3),
         ] {
             let (x, y, z, power, cells, motion, got, small, large, sound, end) =
-                explosion_packet_fields(interaction);
+                explosion_packet_fields(interaction, [0.0; 3]);
             assert_eq!(x, 1.5);
             assert_eq!(y, 64.25);
             assert_eq!(z, -2.5);
             assert_eq!(power, 4.0);
             assert_eq!(cells, vec![(1, 0xfe, 3)]);
             assert_eq!(motion, [0.0; 3]);
-            assert_eq!(got, interaction);
+            assert_eq!(got, wire);
             assert_eq!(small, PARTICLE_EXPLOSION);
             assert_eq!(small, 22);
             assert_eq!(large, PARTICLE_EXPLOSION_EMITTER);
             assert_eq!(large, 21);
             assert_eq!(sound, SOUND_EVENT_GENERIC_EXPLODE_HOLDER);
             assert_eq!(sound, 577);
-            let total = explosion_pkt_with_power_and_interaction(
+            let total = explosion_pkt(
                 1.5,
                 64.25,
                 -2.5,
                 4.0,
                 &[(1, -2, 3)],
                 interaction,
+                EXPLOSION_PRESENTATION_DEFAULT,
+                [0.0; 3],
             )
             .len();
             assert_eq!(end, total, "no trailing bytes after the sound holder");
         }
         // KEEP (0) is vanilla's "nothing was removed"; the ordinal is not 1.
-        assert_ne!(EXPLOSION_BLOCK_INTERACTION_KEEP, 1);
+        assert_ne!(ExplosionBlockInteraction::Keep.wire(), 1);
+        // The per-viewer knockback impulse is embedded in the packet, so the
+        // client adds it to delta movement instead of receiving a velocity
+        // replacement.
+        let (_, _, _, _, _, motion, _, _, _, _, _) =
+            explosion_packet_fields(ExplosionBlockInteraction::Destroy, [0.5, 0.25, -0.125]);
+        assert_eq!(motion, [0.5, 0.25, -0.125]);
         // The wind-charge/wind-burst wrapper writes the TRIGGER interaction.
         let trigger = explosion_pkt_with_power(0.0, 0.0, 0.0, 1.2, &[]);
         let (_, at) = read_varint_at(&trigger, 28);
         // Skip the 3x f32 player knockback vector (12 bytes) before the interaction VarInt.
         let (interaction, _) = read_varint_at(&trigger, at + 12);
-        assert_eq!(interaction, EXPLOSION_BLOCK_INTERACTION_TRIGGER_BLOCK);
+        assert_eq!(interaction, ExplosionBlockInteraction::TriggerBlock.wire());
     }
 
     /// `Entity.checkBelowWorld`: the void arm starts at `min_y - 64`, so the

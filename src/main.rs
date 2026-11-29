@@ -5033,7 +5033,16 @@ fn live_mob_projectile_impact(
                 };
                 live_mob_damage_player_typed(player.client, pos, diff_mob_dmg(6.0), &source, None);
             }
-            w1_live_mob_explosion(projectile.dim, pos, projectile.power, players);
+            // `LargeFireball.onHit`: power from `explosionPower`, fire from
+            // `mobGriefing`, `Interaction.MOB`.
+            explode_mob_projectile(
+                projectile.dim,
+                pos,
+                projectile.power,
+                GR_MOB_GRIEFING.load(Ordering::Relaxed) != 0,
+                (projectile.owner >= 0).then_some(projectile.owner),
+                Some(projectile.eid),
+            );
         }
         WitherSkull { .. } => {
             if let Some(player) = hit {
@@ -5056,7 +5065,15 @@ fn live_mob_projectile_impact(
                     }
                 }
             }
-            w1_live_mob_explosion(projectile.dim, pos, projectile.power, players);
+            // `WitherSkull.onHit`: `Level.explode(this, ..., power, false, MOB)`.
+            explode_mob_projectile(
+                projectile.dim,
+                pos,
+                projectile.power,
+                false,
+                (projectile.owner >= 0).then_some(projectile.owner),
+                Some(projectile.eid),
+            );
         }
         ShulkerBullet { .. } => {
             if let Some(player) = hit {
@@ -5544,7 +5561,7 @@ fn apply_live_mob_effects(
                     );
                 }
             }
-            Explosion { pos, power } => w1_live_mob_explosion(dim, pos, power, players),
+            Explosion { pos, power } => live_mob_explosion(dim, pos, power, players),
             WitherCageClear => live_wither_cage_clear(dim, pos),
             Teleport { to: [x, y, z] } => {
                 let (yaw, pitch) = {
@@ -5827,20 +5844,6 @@ fn w1_explosion_drop_allowed() -> bool {
     W1_EXPLOSION_DROP_ROLLS.fetch_add(1, Ordering::Relaxed);
     let roll = (world_rng::next_u64() % 1_000_000) as f32 / 1_000_000.0;
     eval_explosion_block_drop(explosion_drop_decay_enabled(kind), power, roll)
-}
-
-/// `primed_tick` is the only `explode_at` caller, so the whole TNT phase runs
-/// under the `Tnt` `BlockInteraction` at vanilla power 4.
-fn w1_tnt_tick() {
-    w1_explosion_scope(ExplosionDropKind::Tnt, 4.0, primed_tick);
-}
-
-/// Mob-sourced explosions (creepers, ghast/wither/dragon projectiles and the
-/// behavior effect) run under `mobExplosionDropDecay`.
-fn w1_live_mob_explosion(dim: DimId, pos: [f64; 3], power: f32, players: &[LiveMobPlayer<'_>]) {
-    w1_explosion_scope(ExplosionDropKind::Mob, power, || {
-        live_mob_explosion(dim, pos, power, players);
-    });
 }
 
 // ---------- W1 / P6c: canonical target-block projectile hits ----------
@@ -7701,7 +7704,9 @@ fn live_mob_tick_dimension(
             if *fuse >= server_ticks(CREEPER_IGNITE_GT) as i32 {
                 drop(fuse);
                 if remove_live_mob(m.eid).is_some() {
-                    w1_live_mob_explosion(dim, pos, 3.0, players);
+                    // `Creeper.explodeCreeper`: power 6.0 when charged, 3.0
+                    // otherwise, `Interaction.MOB`, no fire.
+                    explode_creeper(dim, pos, m.eid);
                     broadcast_seen_destroy(m.eid);
                 }
                 continue;
@@ -23242,7 +23247,7 @@ fn game_tick(mut step: impl FnMut(&'static str, fn())) {
     run("auto_unload", auto_unload_tick);
     run("drops", stage_drops);
     run("arrows", w1_arrow_tick);
-    run("tnt", w1_tnt_tick);
+    run("tnt", primed_tick);
     run("carts", cart_tick);
     run("vehicles", w1_vehicle_tick);
     run("falling", falling_tick);
@@ -25585,6 +25590,8 @@ mod container_tests;
 mod craft_tests;
 #[cfg(test)]
 mod effect_tests;
+#[cfg(all(test, megu_vanilla_data))]
+mod explode_owner_tests;
 #[cfg(all(test, megu_vanilla_data))]
 mod entity_encoding_tests;
 #[cfg(test)]

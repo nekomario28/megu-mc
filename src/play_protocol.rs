@@ -10893,97 +10893,10 @@ fn clear_detached_nether_portal(dim: DimId, x: i32, y: i32, z: i32) {
     }
 }
 
-/// Snapshot the bounded blast-volume cells a fire-capable explosion can
-/// affect. The extent is the same `power * 1.75 + 2` envelope the local blast
-/// kernel uses; power-5 bed explosions stay well inside the immediate path.
-fn explosion_fire_snapshot(
-    dim: DimId,
-    ex: f64,
-    ey: f64,
-    ez: f64,
-    power: f64,
-) -> Vec<((i32, i32, i32), u32)> {
-    let extent = (power.max(0.0) * 1.75).ceil() as i32 + 2;
-    let (cx, cy, cz) = (ex.floor() as i32, ey.floor() as i32, ez.floor() as i32);
-    let mut cells = Vec::new();
-    for z in cz - extent..=cz + extent {
-        for y in cy - extent..=cy + extent {
-            for x in cx - extent..=cx + extent {
-                cells.push(((x, y, z), block_at_dim(dim, x, y, z)));
-            }
-        }
-    }
-    cells.sort_by_key(|(pos, _)| *pos);
-    cells
-}
-
-/// Vanilla `Explosion.finalizeExplosion(true)`: each destroyed cell that is
-/// now air directly above a solid-render block has a deterministic one-in-three
-/// chance to become fire. The draw order is the sorted destroyed-cell order —
-/// deterministic for a fixed world and blast outcome — and every draw comes
-/// from the saved world RNG stream rather than wall-clock or thread entropy.
-/// Pure crater-fire selection, separated from the world write so the vanilla
-/// one-in-three rule and its exclusions are testable without a block registry.
-/// Input order is draw order; `explosion_fire_snapshot` produces a fixed
-/// x/y/z ascending order for a fixed blast center.
-fn explosion_fire_ignitions(
-    before: &[((i32, i32, i32), u32)],
-    mut state_at: impl FnMut((i32, i32, i32)) -> u32,
-    mut solid_below: impl FnMut((i32, i32, i32)) -> bool,
-    mut rng_draw: impl FnMut(u32) -> u32,
-) -> Vec<(i32, i32, i32)> {
-    let mut out = Vec::new();
-    for &(pos, old) in before {
-        // Only cells the blast actually removed are crater cells. Pre-existing
-        // air above ground (a cave mouth or the volume above the explosion)
-        // is exposed, but it is not part of `toBlow`, so vanilla never fires it.
-        // A cell still holding its old state was blast-immune or protected;
-        // anything else missing/changed after the blast is a destroyed cell.
-        if old == 0 {
-            continue;
-        }
-        let current = state_at(pos);
-        if current == old {
-            continue;
-        }
-        // Vanilla's fire pass draws once for every `toBlow` cell before the
-        // air and solid-render tests. Ineligible destroyed cells therefore
-        // still advance the stream; skipping that draw would re-key every
-        // later cell in the crater.
-        let draw = rng_draw(3);
-        if current != 0 || !solid_below((pos.0, pos.1 - 1, pos.2)) {
-            continue;
-        }
-        if draw == 0 {
-            out.push(pos);
-        }
-    }
-    out
-}
-
-/// Vanilla non-working-bed use: remove both halves first, explode at the
-/// clicked bed centre with power 5, then run the explosion's fire-finalize
-/// pass. The RNG is injectable so tests can pin the one-in-three fire draws
-/// while production uses the saved world stream.
-fn explode_nonworking_bed_with_rng(
-    dim: DimId,
-    head: (i32, i32, i32),
-    foot: (i32, i32, i32),
-    x: i32,
-    y: i32,
-    z: i32,
-    rng_draw: impl FnMut(u32) -> u32,
-) {
-    for (bx, by, bz) in [head, foot] {
-        set_block_dim(dim, bx, by, bz, 0);
-        note_block_update_dim(dim, bx, by, bz, 0);
-    }
-    let (ex, ey, ez) = (x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5);
-    let before = explosion_fire_snapshot(dim, ex, ey, ez, 5.0);
-    explode_at_dim(dim, ex, ey, ez, 5.0);
-    ignite_explosion_fire(dim, &before, rng_draw);
-}
-
+/// Vanilla non-working-bed use: remove both halves first, then explode at the
+/// clicked bed centre with power 5, `ExplosionInteraction.BLOCK` and the fire
+/// flag set — `BedBlock.explodeBed` passes `true` for fire, and the blast owner
+/// runs the `Explosion.finalizeExplosion` fire tail from the cells it cleared.
 fn explode_nonworking_bed(
     dim: DimId,
     head: (i32, i32, i32),
@@ -10992,30 +10905,21 @@ fn explode_nonworking_bed(
     y: i32,
     z: i32,
 ) {
-    explode_nonworking_bed_with_rng(dim, head, foot, x, y, z, world_rng::next_below);
-}
-
-fn ignite_explosion_fire(
-    dim: DimId,
-    before: &[((i32, i32, i32), u32)],
-    rng_draw: impl FnMut(u32) -> u32,
-) {
-    let Some(reg) = block_registry::breg() else {
-        return;
-    };
-    let fire = name_to_state("fire").unwrap_or(u32::MAX);
-    if fire == u32::MAX {
-        return;
+    for (bx, by, bz) in [head, foot] {
+        set_block_dim(dim, bx, by, bz, 0);
+        note_block_update_dim(dim, bx, by, bz, 0);
     }
-    for (x, y, z) in explosion_fire_ignitions(
-        before,
-        |(x, y, z)| block_at_dim(dim, x, y, z),
-        |(x, y, z)| reg.is_solid_render(block_at_dim(dim, x, y, z)),
-        rng_draw,
-    ) {
-        set_block_dim(dim, x, y, z, fire);
-        note_block_update_dim(dim, x, y, z, fire);
-    }
+    let (ex, ey, ez) = (x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5);
+    explode_level(
+        &ExplosionSpec::new(
+            dim,
+            [ex, ey, ez],
+            5.0,
+            ExplosionInteraction::Block,
+            DamageSource::new("bad_respawn_point"),
+        )
+        .with_fire(true),
+    );
 }
 
 /// The End spawn platform: vanilla's obsidian 5x5 at (100, 48, 0) with three air layers
@@ -16817,9 +16721,19 @@ fn play_c2s_world_interaction(
                             set_block_dim(dim, x, y, z, 0);
                             note_block_update_dim(dim, x, y, z, 0);
                             let (ex, ey, ez) = (x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5);
-                            let before = explosion_fire_snapshot(dim, ex, ey, ez, f64::from(power));
-                            explode_at_dim(dim, ex, ey, ez, f64::from(power));
-                            ignite_explosion_fire(dim, &before, world_rng::next_below);
+                            // `RespawnAnchorBlock`: `Level.explode(null,
+                            // damageSources().badRespawnPointExplosion(...), null,
+                            // x, y, z, power, true, BLOCK)` — the fire flag is on.
+                            explode_level(
+                                &ExplosionSpec::new(
+                                    dim,
+                                    [ex, ey, ez],
+                                    power,
+                                    ExplosionInteraction::Block,
+                                    DamageSource::new("bad_respawn_point"),
+                                )
+                                .with_fire(true),
+                            );
                         }
                         AnchorOutcome::Pass => {}
                     }
@@ -28985,57 +28899,6 @@ mod audit1_finish_tests {
     }
 
     #[test]
-    fn explosion_fire_only_ignites_removed_air_above_solid_in_draw_order() {
-        let destroyed = ((10, 65, 10), 1u32);
-        let preexisting_air = ((11, 65, 10), 0u32);
-        let survived = ((12, 65, 10), 1u32);
-        let no_floor = ((13, 65, 10), 1u32);
-        let replaced = ((14, 65, 10), 1u32);
-        let before = [destroyed, preexisting_air, survived, no_floor, replaced];
-        let mut draws = Vec::new();
-        let fires = explosion_fire_ignitions(
-            &before,
-            |pos| {
-                if pos == survived.0 {
-                    1
-                } else if pos == replaced.0 {
-                    2
-                } else {
-                    0
-                }
-            },
-            |pos| pos != (no_floor.0 .0, no_floor.0 .1 - 1, no_floor.0 .2),
-            |bound| {
-                draws.push(bound);
-                0
-            },
-        );
-        assert_eq!(
-            fires,
-            vec![destroyed.0],
-            "only the destroyed exposed crater cell may ignite"
-        );
-        assert_eq!(
-            draws,
-            vec![3, 3, 3],
-            "destroyed cells consume their vanilla draw even without air or a solid floor; untouched cells do not"
-        );
-
-        let mut roll = 1u32;
-        let no_fire = explosion_fire_ignitions(
-            &before[..1],
-            |_| 0,
-            |_| true,
-            |_| {
-                let out = roll;
-                roll = 0;
-                out
-            },
-        );
-        assert!(no_fire.is_empty(), "a nonzero one-in-three draw leaves air");
-    }
-
-    #[test]
     #[cfg(megu_vanilla_data)]
     fn nonworking_bed_explosion_removes_both_halves_and_lights_exposed_crater_fire() {
         crate::test_support::require_vanilla_data();
@@ -29043,23 +28906,28 @@ mod audit1_finish_tests {
         let dim = DimId::Nether;
         let reg = block_registry::breg().unwrap();
         let (x, y, z) = (32_600, 200, 32_600);
-        let center = (x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5);
-        let restore_cells = explosion_fire_snapshot(dim, center.0, center.1, center.2, 5.0);
         let old_tile_drops = GR_DO_TILE_DROPS.swap(0, Ordering::Relaxed);
 
         let bed = reg.state_of("minecraft:red_bed", None);
         let stone = reg.state_of("minecraft:stone", None);
         let obsidian = reg.state_of("minecraft:obsidian", None);
-        let fire = name_to_state("fire").expect("fire state");
         let head = (x, y, z);
         let foot = (x, y, z + 1);
-        let exposed = (x + 2, y, z);
+        // A stone field so the blast has a crater to draw its fire rolls from,
+        // with one obsidian shelf that survives at power 5.
+        for dx in -3..=3 {
+            for dy in 0..=2 {
+                for dz in -3..=3 {
+                    set_block_dim(dim, x + dx, y + dy, z + dz, stone);
+                }
+            }
+        }
+        let shelf = (x + 2, y, z);
+        set_block_dim(dim, shelf.0, shelf.1 - 1, shelf.2, obsidian);
         set_block_dim(dim, head.0, head.1, head.2, bed);
         set_block_dim(dim, foot.0, foot.1, foot.2, bed);
-        set_block_dim(dim, exposed.0, exposed.1, exposed.2, stone);
-        set_block_dim(dim, exposed.0, exposed.1 - 1, exposed.2, obsidian);
 
-        explode_nonworking_bed_with_rng(dim, head, foot, x, y, z, |_| 0);
+        explode_nonworking_bed(dim, head, foot, x, y, z);
 
         assert_eq!(
             block_at_dim(dim, head.0, head.1, head.2),
@@ -29072,18 +28940,42 @@ mod audit1_finish_tests {
             "bed foot is removed"
         );
         assert_eq!(
-            block_at_dim(dim, exposed.0, exposed.1, exposed.2),
-            fire,
-            "the destructible cell above surviving obsidian becomes fire with a winning draw"
+            block_at_dim(dim, shelf.0 - 1, shelf.1 - 1, shelf.2),
+            stone,
+            "power 5 reaches the stone floor beside the shelf"
         );
         assert_eq!(
-            block_at_dim(dim, exposed.0, exposed.1 - 1, exposed.2),
+            block_at_dim(dim, shelf.0, shelf.1 - 1, shelf.2),
             obsidian,
-            "the fire-supporting surface itself is not overwritten"
+            "the fire-supporting obsidian survives the blast"
         );
+        // The owner's fire tail: every cell it lit is air above a solid-render
+        // block inside the crater, and the fire flag actually ran.
+        let fire = name_to_state("fire").expect("fire state");
+        let mut lit = 0;
+        for dx in -6..=6 {
+            for dy in -4..=4 {
+                for dz in -6..=6 {
+                    let (px, py, pz) = (x + dx, y + dy, z + dz);
+                    if block_at_dim(dim, px, py, pz) != fire {
+                        continue;
+                    }
+                    lit += 1;
+                    assert!(
+                        reg.is_solid_render(block_at_dim(dim, px, py - 1, pz)),
+                        "crater fire at ({px},{py},{pz}) must sit on a solid-render block"
+                    );
+                }
+            }
+        }
+        assert!(lit > 0, "a fire-flagged power-5 blast lights crater fire");
 
-        for ((px, py, pz), st) in restore_cells {
-            set_block_dim(dim, px, py, pz, st);
+        for dx in -6..=6 {
+            for dy in -4..=4 {
+                for dz in -6..=6 {
+                    set_block_dim(dim, x + dx, y + dy, z + dz, 0);
+                }
+            }
         }
         GR_DO_TILE_DROPS.store(old_tile_drops, Ordering::Relaxed);
     }

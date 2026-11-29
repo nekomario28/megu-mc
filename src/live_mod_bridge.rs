@@ -2574,6 +2574,66 @@ fn live_mod_entity_damage_pre(amount: f32) -> Option<f32> {
     (!cancelled).then_some(damage)
 }
 
+/// A mod's `Level.explode(...)` request: the vanilla argument list, field for
+/// field. `interaction` is the vanilla `ExplosionInteraction` name
+/// (`none`/`block`/`mob`/`tnt`/`trigger`), so a mod names a *cause* and the
+/// explosion gamerules decide what the blast does to blocks — a modded
+/// explosive is not allowed to hand-pick a `BlockInteraction` or a griefing
+/// boolean. `owner` is the entity the damage source credits, `direct` the
+/// projectile/entity that caused it.
+#[derive(Clone, Copy, Debug)]
+pub struct LiveModExplosion {
+    /// Raw dimension slot ([`DimId::raw`]).
+    pub dim: u32,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub power: f32,
+    pub fire: bool,
+    pub interaction: &'static str,
+    pub owner: Option<i32>,
+    pub direct: Option<i32>,
+    pub damage_type: &'static str,
+}
+
+/// The bounded mod-facing explosion entry: `Level.explode` with the blast's own
+/// argument shape, routed through the same owner vanilla TNT uses — the block
+/// ray, the drop-decay gamerule mapping, entity damage (players and mobs), the
+/// per-viewer knockback and the packet are the identical machinery. Returns
+/// whether the blast ran; an unknown interaction name or inert power is refused
+/// instead of exploding with invented semantics.
+///
+/// No `mod-suite` gate: the entry is the same call in every build, so a modded
+/// explosive cannot diverge from vanilla TNT with the feature on or off. Builds
+/// without a mod runtime simply never call it.
+#[cfg_attr(not(feature = "mod-suite"), allow(dead_code))]
+pub fn live_mod_explode(request: LiveModExplosion) -> bool {
+    let Some(interaction) = explosion_interaction_named(request.interaction) else {
+        eprintln!(
+            "[live-mods] explosion refused: unknown interaction '{}'",
+            request.interaction
+        );
+        return false;
+    };
+    let mut source = DamageSource::new(request.damage_type);
+    if let Some(owner) = request.owner {
+        source = source.with_cause(owner);
+    }
+    if let Some(direct) = request.direct {
+        source = source.with_direct(direct);
+    }
+    explode_level(
+        &ExplosionSpec::new(
+            DimId::from_raw(request.dim),
+            [request.x, request.y, request.z],
+            request.power,
+            interaction,
+            source,
+        )
+        .with_fire(request.fire),
+    )
+}
+
 /// Install an updated pot snapshot after an inventory, heat, or block event.
 /// `dim` is the raw dimension slot ([`DimId::raw`]).
 #[cfg(feature = "mod-suite")]
