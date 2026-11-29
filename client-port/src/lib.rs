@@ -10,6 +10,7 @@
 pub mod ambient_occlusion;
 pub mod asset_pipeline;
 pub mod atlas;
+pub mod atlas_definition;
 pub mod ber_instancing;
 pub mod builtin_shadow_wgsl;
 mod cache;

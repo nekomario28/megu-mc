@@ -19,11 +19,11 @@ use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use megu_client_mesh::asset_pipeline::{ResourcePackLayer, animation_from_mcmeta};
+use megu_client_mesh::asset_pipeline::{animation_from_mcmeta, ResourcePackLayer};
 use megu_client_mesh::atlas::SpriteAnimation;
 use megu_client_mesh::png_decode;
 use megu_core::hash::crc32_ieee;
-use megu_core::zip_archive::{ZipError, inflate_raw_rfc1951_with_consumed};
+use megu_core::zip_archive::{inflate_raw_rfc1951_with_consumed, ZipError};
 
 /// Total on-disk bytes the archive itself may occupy.
 pub const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
@@ -1492,44 +1492,446 @@ pub fn configured_resource_packs(game_dir: &Path) -> Vec<String> {
         .collect()
 }
 
-const ENTITY_TEXTURE_PATHS: &str = concat!(
-    "allay=assets/minecraft/textures/entity/allay/allay.png;armadillo=assets/minecraft/textures/entity/armadillo.png;armor_stand=assets/minecraft/textures/entity/armorstand/wood.png;arrow=assets/minecraft/textures/entity/projectiles/arrow.png;axolotl=assets/minecraft/textures/entity/axolotl/axolotl_lucy.png;bat=assets/minecraft/textures/entity/bat.png;bee=assets/minecraft/textures/entity/bee/bee.png;blaze=assets/minecraft",
-    "/textures/entity/blaze.png;boat=assets/minecraft/textures/entity/boat/oak.png;bogged=assets/minecraft/textures/entity/skeleton/bogged.png;breeze=assets/minecraft/textures/entity/breeze/breeze.png;breeze_wind_charge=assets/minecraft/textures/entity/projectiles/wind_charge.png;camel=assets/minecraft/textures/entity/camel/camel.png;cat=assets/minecraft/textures/entity/cat/tabby.png;cave_spider=assets/minecraft/textures/",
-    "entity/spider/cave_spider.png;chest_boat=assets/minecraft/textures/entity/chest_boat/oak.png;chest_minecart=assets/minecraft/textures/entity/minecart.png;chicken=assets/minecraft/textures/entity/chicken.png;cod=assets/minecraft/textures/entity/fish/cod.png;command_block_minecart=assets/minecraft/textures/entity/minecart.png;cow=assets/minecraft/textures/entity/cow/cow.png;creeper=assets/minecraft/textures/entity/cree",
-    "per/creeper.png;dolphin=assets/minecraft/textures/entity/dolphin.png;donkey=assets/minecraft/textures/entity/horse/donkey.png;dragon_fireball=assets/minecraft/textures/entity/enderdragon/dragon_fireball.png;drowned=assets/minecraft/textures/entity/zombie/drowned.png;egg=assets/minecraft/textures/item/egg.png;elder_guardian=assets/minecraft/textures/entity/guardian_elder.png;end_crystal=assets/minecraft/textures/entit",
-    "y/end_crystal/end_crystal.png;ender_dragon=assets/minecraft/textures/entity/enderdragon/dragon.png;ender_pearl=assets/minecraft/textures/item/ender_pearl.png;enderman=assets/minecraft/textures/entity/enderman/enderman.png;endermite=assets/minecraft/textures/entity/endermite.png;evoker=assets/minecraft/textures/entity/illager/evoker.png;evoker_fangs=assets/minecraft/textures/entity/illager/evoker_fangs.png;experience_",
-    "bottle=assets/minecraft/textures/item/experience_bottle.png;experience_orb=assets/minecraft/textures/entity/experience_orb.png;eye_of_ender=assets/minecraft/textures/item/ender_eye.png;firework_rocket=assets/minecraft/textures/item/firework_rocket.png;fox=assets/minecraft/textures/entity/fox/fox.png;frog=assets/minecraft/textures/entity/frog/temperate_frog.png;furnace_minecart=assets/minecraft/textures/entity/minecar",
-    "t.png;ghast=assets/minecraft/textures/entity/ghast/ghast.png;giant=assets/minecraft/textures/entity/zombie/zombie.png;glow_item_frame=assets/minecraft/textures/block/glow_item_frame.png;glow_squid=assets/minecraft/textures/entity/squid/glow_squid.png;goat=assets/minecraft/textures/entity/goat/goat.png;guardian=assets/minecraft/textures/entity/guardian.png;hoglin=assets/minecraft/textures/entity/hoglin/hoglin.png;hopp",
-    "er_minecart=assets/minecraft/textures/entity/minecart.png;horse=assets/minecraft/textures/entity/horse/horse_chestnut.png;husk=assets/minecraft/textures/entity/zombie/husk.png;illusioner=assets/minecraft/textures/entity/illager/illusioner.png;iron_golem=assets/minecraft/textures/entity/iron_golem/iron_golem.png;item_frame=assets/minecraft/textures/block/item_frame.png;fireball=assets/minecraft/textures/item/fire_char",
-    "ge.png;leash_knot=assets/minecraft/textures/entity/lead_knot.png;llama=assets/minecraft/textures/entity/llama/creamy.png;llama_spit=assets/minecraft/textures/entity/llama/spit.png;magma_cube=assets/minecraft/textures/entity/slime/magmacube.png;minecart=assets/minecraft/textures/entity/minecart.png;mooshroom=assets/minecraft/textures/entity/cow/red_mooshroom.png;mule=assets/minecraft/textures/entity/horse/mule.png;oce",
-    "lot=assets/minecraft/textures/entity/cat/ocelot.png;painting=assets/minecraft/textures/painting/kebab.png;panda=assets/minecraft/textures/entity/panda/panda.png;parrot=assets/minecraft/textures/entity/parrot/parrot_red_blue.png;phantom=assets/minecraft/textures/entity/phantom.png;pig=assets/minecraft/textures/entity/pig/pig.png;piglin=assets/minecraft/textures/entity/piglin/piglin.png;piglin_brute=assets/minecraft/te",
-    "xtures/entity/piglin/piglin_brute.png;pillager=assets/minecraft/textures/entity/illager/pillager.png;polar_bear=assets/minecraft/textures/entity/bear/polarbear.png;potion=assets/minecraft/textures/item/splash_potion.png;pufferfish=assets/minecraft/textures/entity/fish/pufferfish.png;rabbit=assets/minecraft/textures/entity/rabbit/black.png;ravager=assets/minecraft/textures/entity/illager/ravager.png;salmon=assets/mine",
-    "craft/textures/entity/fish/salmon.png;sheep=assets/minecraft/textures/entity/sheep/sheep.png;shulker=assets/minecraft/textures/entity/shulker/shulker.png;shulker_bullet=assets/minecraft/textures/entity/shulker/spark.png;silverfish=assets/minecraft/textures/entity/silverfish.png;skeleton=assets/minecraft/textures/entity/skeleton/skeleton.png;skeleton_horse=assets/minecraft/textures/entity/horse/horse_skeleton.png;slim",
-    "e=assets/minecraft/textures/entity/slime/slime.png;small_fireball=assets/minecraft/textures/item/fire_charge.png;sniffer=assets/minecraft/textures/entity/sniffer/sniffer.png;snow_golem=assets/minecraft/textures/entity/snow_golem.png;snowball=assets/minecraft/textures/item/snowball.png;spawner_minecart=assets/minecraft/textures/entity/minecart.png;spectral_arrow=assets/minecraft/textures/entity/projectiles/spectral_ar",
-    "row.png;spider=assets/minecraft/textures/entity/spider/spider.png;squid=assets/minecraft/textures/entity/squid/squid.png;stray=assets/minecraft/textures/entity/skeleton/stray.png;strider=assets/minecraft/textures/entity/strider/strider.png;tadpole=assets/minecraft/textures/entity/tadpole/tadpole.png;tnt=assets/minecraft/textures/block/tnt_side.png;tnt_minecart=assets/minecraft/textures/entity/minecart.png;trader_llam",
-    "a=assets/minecraft/textures/entity/llama/creamy.png;trident=assets/minecraft/textures/entity/trident.png;tropical_fish=assets/minecraft/textures/entity/fish/tropical_a.png;turtle=assets/minecraft/textures/entity/turtle/big_sea_turtle.png;vex=assets/minecraft/textures/entity/illager/vex.png;villager=assets/minecraft/textures/entity/villager/villager.png;vindicator=assets/minecraft/textures/entity/illager/vindicator.pn",
-    "g;wandering_trader=assets/minecraft/textures/entity/wandering_trader.png;warden=assets/minecraft/textures/entity/warden/warden.png;wind_charge=assets/minecraft/textures/entity/projectiles/wind_charge.png;witch=assets/minecraft/textures/entity/witch.png;wither=assets/minecraft/textures/entity/wither/wither.png;wither_skeleton=assets/minecraft/textures/entity/skeleton/wither_skeleton.png;wither_skull=assets/minecraft/t",
-    "extures/entity/wither/wither.png;wolf=assets/minecraft/textures/entity/wolf/wolf.png;zoglin=assets/minecraft/textures/entity/hoglin/zoglin.png;zombie=assets/minecraft/textures/entity/zombie/zombie.png;zombie_horse=assets/minecraft/textures/entity/horse/horse_zombie.png;zombie_villager=assets/minecraft/textures/entity/zombie_villager/zombie_villager.png;zombified_piglin=assets/minecraft/textures/entity/piglin/zombifie",
-    "d_piglin.png;player=assets/minecraft/textures/entity/player/wide/steve.png;fishing_bobber=assets/minecraft/textures/entity/fishing_hook.png;",
-);
+/// Entity renderer texture facts the asset index cannot express: vanilla's
+/// `EntityRenderer.getTexture` returns for entities whose sprite is not
+/// derivable by directory convention (thrown items, the player skin, primed
+/// TNT, the thrown potion, ...). Every entry is still verified against the
+/// pack member index at resolve time, so a resource pack can override or
+/// remove it. Debt: `tools/vanilla_world_facts.py` should emit an
+/// `entity_default_textures` section and this table should be deleted.
+const ENTITY_TEXTURE_ALIASES: &[(&str, &str)] = &[
+    ("painting", "assets/minecraft/textures/painting/kebab.png"),
+    (
+        "player",
+        "assets/minecraft/textures/entity/player/wide/steve.png",
+    ),
+    ("tnt", "assets/minecraft/textures/block/tnt_side.png"),
+    ("potion", "assets/minecraft/textures/item/splash_potion.png"),
+    ("fireball", "assets/minecraft/textures/item/fire_charge.png"),
+    (
+        "small_fireball",
+        "assets/minecraft/textures/item/fire_charge.png",
+    ),
+    (
+        "eye_of_ender",
+        "assets/minecraft/textures/item/ender_eye.png",
+    ),
+    (
+        "leash_knot",
+        "assets/minecraft/textures/entity/lead_knot.png",
+    ),
+    (
+        "fishing_bobber",
+        "assets/minecraft/textures/entity/fishing_hook.png",
+    ),
+    (
+        "giant",
+        "assets/minecraft/textures/entity/zombie/zombie.png",
+    ),
+    (
+        "tropical_fish",
+        "assets/minecraft/textures/entity/fish/tropical_a.png",
+    ),
+    (
+        "shulker_bullet",
+        "assets/minecraft/textures/entity/shulker/spark.png",
+    ),
+    (
+        "mooshroom",
+        "assets/minecraft/textures/entity/cow/red_mooshroom.png",
+    ),
+];
 
-/// Representative source texture for a protocol-767 entity. Dynamic held
-/// items, display entities and lightning have no fixed atlas source.
+/// Entities whose vanilla renderer binds no fixed texture at all: dropped and
+/// displayed items draw their item model, the display/marker/interaction
+/// entities are logical only, lightning and the area-effect cloud are
+/// procedural, and the falling block renders its block state. This is a
+/// renderer-architecture fact (which `EntityRenderer` has no `getTexture`),
+/// not a texture-path table; when `tools/vanilla_world_facts.py` emits an
+/// `entity_default_textures` section this set should be deleted.
+const ENTITY_NAMES_WITHOUT_FIXED_TEXTURE: &[&str] = &[
+    "area_effect_cloud",
+    "block_display",
+    "falling_block",
+    "interaction",
+    "item",
+    "item_display",
+    "lightning_bolt",
+    "marker",
+    "ominous_item_spawner",
+    "text_display",
+];
+
+/// Vanilla's default variant file stem inside an entity's own texture
+/// directory, consulted only when the directory fallback would otherwise
+/// pick an arbitrary variant sheet (alphabetical first). These are the same
+/// defaults `entity_appearance::variant_base_key` uses for an empty variant
+/// query — the
+/// registry bootstrap values live in bytecode, not JAR data, so they are
+/// pinned here as debt alongside [`ENTITY_TEXTURE_ALIASES`].
+const ENTITY_TEXTURE_DEFAULT_STEM: &[(&str, &str)] = &[
+    ("axolotl", "axolotl_lucy"),
+    ("boat", "oak"),
+    ("chest_boat", "oak"),
+    ("cat", "tabby"),
+    ("frog", "temperate_frog"),
+    ("horse", "horse_chestnut"),
+    ("llama", "creamy"),
+    ("parrot", "parrot_red_blue"),
+    ("trader_llama", "creamy"),
+];
+
+/// Directory segments under `textures/entity/` that hold accessories and
+/// per-variant sheets, never a mob's base texture.
+const ENTITY_TEXTURE_SKIP_DIRS: &[&str] =
+    &["decor", "armor", "profession", "profession_level", "type"];
+
+/// Stem substrings marking accessory/overlay sheets inside a mob directory —
+/// collars, armor, eyes, markings, state variants. Excluded only from the
+/// directory fallback pick; exact stem matches still see every file.
+const ENTITY_TEXTURE_ACCESSORY_MARKERS: &[&str] = &[
+    "_collar",
+    "_overlay",
+    "_eyes",
+    "_fur",
+    "_saddle",
+    "_stinger",
+    "_armor",
+    "_beam",
+    "_layer",
+    "_angry",
+    "_tame",
+    "_crackiness",
+    "_markings",
+    "_pattern",
+    "_charging",
+    "_nectar",
+    "_shooting",
+    "_sleep",
+    "_riptide",
+    "_invulnerable",
+    "_exploding",
+    "_bioluminescent",
+    "_heart",
+    "_spots",
+    "_vertical",
+    "_outer",
+];
+
+/// Per-protocol-id entity texture resolutions written by [`load_entity_atlas`]
+/// — the only place the pack/JAR member index exists. Values are interned
+/// `&'static str` so [`entity_texture_path_for_id`] keeps its signature.
+fn entity_texture_path_registry() -> &'static std::sync::Mutex<BTreeMap<u16, Option<&'static str>>>
+{
+    use std::sync::{Mutex, OnceLock};
+    static REGISTRY: OnceLock<Mutex<BTreeMap<u16, Option<&'static str>>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// Bounded interner for resolved member paths — same leak-once pattern as
+/// `entity_rig::intern_entity_name`, keeping the `&'static str` contract.
+fn intern_entity_texture_path(path: &str) -> &'static str {
+    use std::sync::{Mutex, OnceLock};
+    static PATHS: OnceLock<Mutex<Vec<&'static str>>> = OnceLock::new();
+    let paths = PATHS.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = paths
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(&interned) = guard.iter().find(|&&entry| entry == path) {
+        return interned;
+    }
+    let interned: &'static str = Box::leak(path.to_owned().into_boxed_str());
+    guard.push(interned);
+    interned
+}
+
+/// Last-resort member name when the index has not been scanned yet or no
+/// member matched: the conventional `entity/<name>/<name>.png` layout. The
+/// loader records this provisional path for texture-bearing entities so an
+/// empty/partial pack still yields a stable atlas slot; only the
+/// [`ENTITY_NAMES_WITHOUT_FIXED_TEXTURE`] set records `None`.
+fn provisional_entity_texture_member(name: &str) -> String {
+    format!("assets/minecraft/textures/entity/{name}/{name}.png")
+}
+
+/// Representative source texture for a protocol-767 entity.
+///
+/// The answer is the member-verified resolution [`load_entity_atlas`] wrote
+/// into the registry after scanning the pack/JAR `assets/minecraft/textures/`
+/// index ([`resolve_entity_texture_member`]), falling back to the
+/// conventional `entity/<name>/<name>.png` layout when no member matches so
+/// an empty or partial pack still yields a stable slot. Before any atlas
+/// load the member index is unavailable and the same provisional layout is
+/// returned; every runtime caller runs after the atlas build. `None` is
+/// reserved for the entities with no fixed vanilla texture (item, displays,
+/// marker, lightning, ...) — see [`ENTITY_NAMES_WITHOUT_FIXED_TEXTURE`].
 pub fn entity_texture_path_for_id(entity_type_id: u16) -> Option<&'static str> {
     use megu_client_mesh::entity_rig::classify_entity_rig;
     let name = classify_entity_rig(entity_type_id)?
         .name
         .strip_prefix("minecraft:")?;
-    ENTITY_TEXTURE_PATHS.split(';').find_map(|entry| {
-        let (entity, path) = entry.split_once('=')?;
-        (entity == name).then_some(path)
-    })
+    let registry = entity_texture_path_registry();
+    let mut guard = registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(&resolved) = guard.get(&entity_type_id) {
+        return resolved;
+    }
+    if ENTITY_NAMES_WITHOUT_FIXED_TEXTURE.contains(&name) {
+        guard.insert(entity_type_id, None);
+        return None;
+    }
+    let provisional = intern_entity_texture_path(&provisional_entity_texture_member(name));
+    guard.insert(entity_type_id, Some(provisional));
+    Some(provisional)
+}
+
+/// Resolve one `minecraft:<entity>` name against the pack stack's
+/// `assets/minecraft/textures/` member index: alias facts first, then the
+/// vanilla layout conventions, then a scored scan of `textures/entity/`
+/// (exact stem, flattened stem, token-set, suffix/subset matches, directory
+/// fallback), then the item/block/painting/map families. `None` means no
+/// member can be the entity's fixed texture.
+fn resolve_entity_texture_member(name: &str, members: &BTreeSet<String>) -> Option<String> {
+    if let Some(path) = ENTITY_TEXTURE_ALIASES
+        .iter()
+        .find(|&&(entity, _)| entity == name)
+        .map(|&(_, path)| path)
+        .filter(|path| members.contains(*path))
+    {
+        return Some(path.to_owned());
+    }
+    for candidate in [
+        format!("assets/minecraft/textures/entity/{name}/{name}.png"),
+        format!("assets/minecraft/textures/entity/{name}.png"),
+    ] {
+        if members.contains(&candidate) {
+            return Some(candidate);
+        }
+    }
+    if let Some(hit) = scan_entity_texture_tree(name, members) {
+        return Some(hit);
+    }
+    for family in ["block", "item", "painting", "map"] {
+        let candidate = format!("assets/minecraft/textures/{family}/{name}.png");
+        if members.contains(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Scored scan of `assets/minecraft/textures/entity/**` for `name`. Tiers, in
+/// order: stem == name, stem == flattened name, equal token sets, stem ending
+/// `_<name>`/`_<flat>` (variant-suffixed sheets like `big_sea_turtle`), then
+/// the largest proper token subset (minecart-family, `wither_skull`,
+/// `breeze_wind_charge`), then a related-directory fallback that prefers a
+/// `<dir>_`-prefixed sheet and skips accessory/overlay files.
+fn scan_entity_texture_tree(name: &str, members: &BTreeSet<String>) -> Option<String> {
+    const ENTITY_PREFIX: &str = "assets/minecraft/textures/entity/";
+    let flat = name.replace('_', "");
+    let name_tokens: Vec<&str> = name.split('_').collect();
+    let multi = name_tokens.len() > 1;
+
+    let mut stem_name: Option<&String> = None;
+    let mut stem_flat: Option<&String> = None;
+    let mut stem_tokens: Option<&String> = None;
+    let mut stem_suffix: Option<&String> = None;
+    // Token-subset candidates: (token count, is-another-entity's-name,
+    // stem contains the final name token, member).
+    let mut subsets: Vec<(usize, bool, bool, &String)> = Vec::new();
+    let mut dirs: BTreeMap<&str, Vec<&String>> = BTreeMap::new();
+    // Stems equal to another entity's own name belong to that entity's
+    // resolution (`cat/ocelot.png` is the ocelot's sheet, not a cat variant).
+    let entity_names: BTreeSet<String> = (0..130u16)
+        .filter_map(|id| {
+            megu_client_mesh::entity_rig::classify_entity_rig(id)
+                .and_then(|spec| spec.name.strip_prefix("minecraft:"))
+                .map(str::to_owned)
+        })
+        .collect();
+
+    for member in members {
+        let Some(rel) = member.strip_prefix(ENTITY_PREFIX) else {
+            continue;
+        };
+        let Some(rel) = rel.strip_suffix(".png") else {
+            continue;
+        };
+        let mut segments = rel.split('/');
+        let file = segments.next_back().unwrap_or(rel);
+        let dir_segments: Vec<&str> = segments.collect();
+        if dir_segments
+            .iter()
+            .any(|dir| ENTITY_TEXTURE_SKIP_DIRS.contains(dir))
+        {
+            continue;
+        }
+        let file_tokens: Vec<&str> = file.split('_').collect();
+        let same_tokens = file_tokens.len() == name_tokens.len()
+            && file_tokens.iter().all(|token| name_tokens.contains(token));
+        if file == name {
+            stem_name.get_or_insert(member);
+        } else if file == flat {
+            stem_flat.get_or_insert(member);
+        } else if same_tokens {
+            stem_tokens.get_or_insert(member);
+        } else if file.ends_with(&format!("_{name}")) || file.ends_with(&format!("_{flat}")) {
+            stem_suffix.get_or_insert(member);
+        } else if multi
+            && file_tokens.len() < name_tokens.len()
+            && file_tokens.iter().all(|token| name_tokens.contains(token))
+        {
+            // A subset sheet only counts when it plausibly belongs to this
+            // entity: either its stem IS another entity's own texture name
+            // (`breeze_wind_charge` -> `wind_charge`), or it sits in a
+            // directory related to the name — this keeps object sheets like
+            // `chest/ender.png` or `banner/skull.png` out of mob resolution.
+            let is_entity_name = entity_names.contains(file);
+            let dir_related = dir_segments.first().map_or(true, |dir| {
+                *dir == name || *dir == flat || name_tokens.contains(dir)
+            });
+            if is_entity_name || dir_related {
+                subsets.push((
+                    file_tokens.len(),
+                    is_entity_name,
+                    file_tokens.contains(name_tokens.last().unwrap_or(&"")),
+                    member,
+                ));
+            }
+        }
+        if let Some(first) = dir_segments.first() {
+            dirs.entry(first).or_default().push(member);
+        }
+    }
+
+    // Directory fallback: exact dir, flattened dir, then `_dir` suffix
+    // relations (`trader_llama` -> `llama`, `armor_stand` -> `armorstand`).
+    let mut related: Vec<&str> = Vec::new();
+    for dir in dirs.keys() {
+        if *dir == name {
+            related.push(*dir);
+        }
+    }
+    if related.is_empty() {
+        for dir in dirs.keys() {
+            if *dir == flat {
+                related.push(*dir);
+            }
+        }
+    }
+    if related.is_empty() {
+        for dir in dirs.keys() {
+            if name.ends_with(&format!("_{dir}")) {
+                related.push(*dir);
+            }
+        }
+    }
+    related.sort_unstable();
+
+    if let Some(hit) = stem_name.or(stem_flat).or(stem_tokens) {
+        return Some(hit.clone());
+    }
+    // Vanilla's default variant sheet beats the suffix tier: variant files
+    // like `cold_frog`/`temperate_frog` are structurally identical to a
+    // `<sheet>_<entity>` suffix match, so only the pinned default can tell
+    // them apart.
+    if let Some(stem) = ENTITY_TEXTURE_DEFAULT_STEM
+        .iter()
+        .find(|&&(entity, _)| entity == name)
+        .map(|&(_, stem)| stem)
+    {
+        for dir in &related {
+            let preferred = format!("{ENTITY_PREFIX}{dir}/{stem}.png");
+            if members.contains(&preferred) {
+                return Some(preferred);
+            }
+        }
+    }
+    if let Some(hit) = stem_suffix {
+        return Some(hit.clone());
+    }
+    if !subsets.is_empty() {
+        // Entity-name stems first, then the largest token subset, preferring
+        // stems containing the final name token; the stable sort keeps
+        // sorted-member order on full ties.
+        subsets.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| b.0.cmp(&a.0))
+                .then_with(|| b.2.cmp(&a.2))
+        });
+        return Some(subsets[0].3.clone());
+    }
+    for dir in related {
+        if let Some(hit) = pick_dir_member(&dirs[dir], dir, &entity_names) {
+            return Some(hit.clone());
+        }
+    }
+    None
+}
+
+/// Pick the base sheet inside one entity directory: accessory/overlay files
+/// are skipped, a `<dir>_`-prefixed stem wins (horse colours, parrot and
+/// axolotl variants), otherwise the first sorted remaining file.
+fn pick_dir_member<'a>(
+    candidates: &[&'a String],
+    dir: &str,
+    entity_names: &BTreeSet<String>,
+) -> Option<&'a String> {
+    let prefix = format!("{dir}_");
+    let usable: Vec<&&String> = candidates
+        .iter()
+        .filter(|member| {
+            let stem = member
+                .rsplit('/')
+                .next()
+                .and_then(|file| file.strip_suffix(".png"))
+                .unwrap_or("");
+            !entity_names.contains(stem)
+                && !ENTITY_TEXTURE_ACCESSORY_MARKERS
+                    .iter()
+                    .any(|marker| stem.contains(marker))
+        })
+        .collect();
+    if let Some(hit) = usable.iter().find(|member| {
+        member
+            .rsplit('/')
+            .next()
+            .and_then(|file| file.strip_suffix(".png"))
+            .is_some_and(|stem| stem.starts_with(&prefix))
+    }) {
+        return Some(**hit);
+    }
+    usable.first().map(|member| **member)
+}
+
+/// Every `assets/minecraft/textures/**` member name visible across the base
+/// JAR and the pack stack — the index [`resolve_entity_texture_member`]
+/// scans. Only central directories are read.
+fn entity_texture_member_index(
+    base: Option<AssetInput<'_>>,
+    packs: &[AssetInput<'_>],
+) -> BTreeSet<String> {
+    let mut members = BTreeSet::new();
+    for (input, pack) in packs
+        .iter()
+        .rev()
+        .map(|&input| (input, true))
+        .chain(base.into_iter().map(|input| (input, false)))
+    {
+        let Ok(layer) = input.open(pack, |name| name.starts_with("assets/minecraft/textures/"))
+        else {
+            continue;
+        };
+        members.extend(layer.names().iter().cloned());
+    }
+    members
 }
 
 /// Canonical entity-texture entry for a `namespace:path` reference.
 ///
 /// [`entity_texture_path_for_id`] answers the fixed protocol-767 entity ids
-/// with the baked [`ENTITY_TEXTURE_PATHS`] table. A Mod registers entity types
+/// from the member-verified atlas resolution. A Mod registers entity types
 /// this client's protocol table cannot name, and those are addressed by
 /// resource location instead — `"mymod:alpaca"`,
 /// `"mymod:textures/entity/alpaca.png"` and
@@ -1584,7 +1986,7 @@ fn is_namespace_entity_texture(namespace: &str, name: &str) -> bool {
 /// Namespace-generic entity-texture scan of one pack/JAR — every
 /// `assets/<namespace>/textures/entity/**/*.png` entry, sorted, so a Mod's
 /// entity renderer can resolve its own textures instead of falling through
-/// the vanilla-only [`ENTITY_TEXTURE_PATHS`] table.
+/// the vanilla entity-texture resolution.
 ///
 /// Only the central directory is read (no member is decompressed), and every
 /// path is subject to the same [`MAX_ARCHIVE_BYTES`] /
@@ -2074,7 +2476,11 @@ fn procedural_pixels(path: &str, particle: bool) -> (u32, u32, Vec<u8>) {
             let spark_mask =
                 dx.abs() <= 1.25 || dy.abs() <= 1.25 || (dx.abs() - dy.abs()).abs() <= 1.1;
             let alpha = if particle && spark {
-                if spark_mask && d <= 8.0 { 255 } else { 0 }
+                if spark_mask && d <= 8.0 {
+                    255
+                } else {
+                    0
+                }
             } else if particle {
                 ((8.0 - d).clamp(0.0, 1.0) * 255.0) as u8
             } else {
@@ -2262,23 +2668,54 @@ fn load_entity_atlas(
     packs: &[AssetInput<'_>],
 ) -> VanillaEntityTextureAtlas {
     let model_textures = representative_block_textures(base, packs);
-    let entity_path = |id| {
-        let default = entity_texture_path_for_id(id)?;
-        Some(model_textures.get(default).map_or(default, String::as_str))
-    };
-    let paths = (0..130)
-        .filter_map(entity_path)
-        .chain(
-            BER_NAMES
-                .iter()
-                .filter_map(|name| ber_texture_path_for_name(name)),
-        )
-        .map(str::to_owned)
-        .collect();
-    let sprites = textures_from_stack(base, packs, paths, false);
+    let members = entity_texture_member_index(base, packs);
+    let mut sprite_paths: BTreeSet<String> = BTreeSet::new();
+    for name in BER_NAMES
+        .iter()
+        .filter_map(|name| ber_texture_path_for_name(name))
+    {
+        sprite_paths.insert(name.to_owned());
+    }
+    // Resolved member per protocol id, before the block-model remap: the
+    // registry (and therefore `entity_texture_path_for_id`) records this
+    // canonical member while the sprite itself may come from a model slot.
+    // `None` — the no-fixed-texture entities — is recorded as `None`, exactly
+    // like the retired table answered.
+    let mut sprite_members: Vec<Option<String>> = Vec::with_capacity(130);
+    {
+        let mut registry = entity_texture_path_registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for id in 0..130u16 {
+            let member = megu_client_mesh::entity_rig::classify_entity_rig(id)
+                .and_then(|spec| spec.name.strip_prefix("minecraft:"))
+                .filter(|name| !ENTITY_NAMES_WITHOUT_FIXED_TEXTURE.contains(name))
+                .map(|name| {
+                    resolve_entity_texture_member(name, &members)
+                        .unwrap_or_else(|| provisional_entity_texture_member(name))
+                });
+            registry.insert(
+                id,
+                member
+                    .as_ref()
+                    .map(|member| intern_entity_texture_path(member)),
+            );
+            let sprite = member.map(|member| {
+                model_textures
+                    .get(member.as_str())
+                    .map_or_else(|| member.clone(), |path| path.clone())
+            });
+            if let Some(sprite) = &sprite {
+                sprite_paths.insert(sprite.clone());
+            }
+            sprite_members.push(sprite);
+        }
+    }
+    let sprites = textures_from_stack(base, packs, sprite_paths, false);
     let (width, height, rgba, rects) = pack_texture_map(sprites);
-    let entity_uvs = (0..130)
-        .map(|id| entity_path(id).and_then(|path| rects.get(path).copied()))
+    let entity_uvs = sprite_members
+        .iter()
+        .map(|member| member.as_deref().and_then(|path| rects.get(path).copied()))
         .collect();
     let ber_uvs = BER_NAMES
         .iter()
@@ -2610,11 +3047,41 @@ mod tests {
         );
         let expected: Vec<_> = EXPECTED.split(';').collect();
         assert_eq!(expected.len(), 131);
+        // Accessory sheets, other entities' own textures and skipped
+        // sub-directories must never win a resolution.
+        const DISTRACTORS: &[&str] = &[
+            "assets/minecraft/textures/entity/cat/cat_collar.png",
+            "assets/minecraft/textures/entity/horse/horse_markings_blackdots.png",
+            "assets/minecraft/textures/entity/horse/armor/horse_armor.png",
+            "assets/minecraft/textures/entity/horse/donkey.png",
+            "assets/minecraft/textures/entity/sheep/sheep_fur.png",
+            "assets/minecraft/textures/entity/pig/pig_saddle.png",
+            "assets/minecraft/textures/entity/creeper/creeper_armor.png",
+            "assets/minecraft/textures/entity/enderdragon/dragon_exploding.png",
+            "assets/minecraft/textures/entity/enderdragon/dragon_eyes.png",
+            "assets/minecraft/textures/entity/enderman/enderman_eyes.png",
+            "assets/minecraft/textures/entity/bee/bee_nectar.png",
+            "assets/minecraft/textures/entity/illager/vex_charging.png",
+            "assets/minecraft/textures/entity/skeleton/stray_overlay.png",
+            "assets/minecraft/textures/entity/llama/decor/brown.png",
+            "assets/minecraft/textures/entity/villager/profession/armorer.png",
+            "assets/minecraft/textures/entity/zombie_villager/profession/none.png",
+            "assets/minecraft/textures/entity/player/wide/alex.png",
+        ];
+        let members: BTreeSet<String> = EXPECTED
+            .split(';')
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned)
+            .chain(DISTRACTORS.iter().map(|path| path.to_string()))
+            .collect();
         for (id, path) in expected[..130].iter().enumerate() {
+            let name = megu_client_mesh::entity_rig::classify_entity_rig(id as u16)
+                .and_then(|spec| spec.name.strip_prefix("minecraft:"))
+                .unwrap();
             assert_eq!(
-                entity_texture_path_for_id(id as u16),
+                resolve_entity_texture_member(name, &members).as_deref(),
                 (!path.is_empty()).then_some(*path),
-                "entity type id {id}",
+                "entity {name} (id {id})",
             );
         }
         assert_eq!(entity_texture_path_for_id(130), None);
@@ -2625,7 +3092,10 @@ mod tests {
     fn modded_entity_texture_outside_the_vanilla_table_resolves() {
         let jar = stored_zip(&[
             ("assets/mymod/textures/entity/alpaca.png", &CREATE_PNG),
-            ("assets/mymod/textures/entity/alpaca/saddle.png", &CREATE_PNG),
+            (
+                "assets/mymod/textures/entity/alpaca/saddle.png",
+                &CREATE_PNG,
+            ),
             ("assets/mymod/textures/block/alpaca_wool.png", &CREATE_PNG),
             ("assets/mymod/models/entity/alpaca.json", b"{}"),
         ]);
@@ -2670,8 +3140,13 @@ mod tests {
             mod_entity_texture_path(&[&jar[..]], "mymod:alpaca/missing"),
             None
         );
+        // The resolver derives the same member the loaded atlas records.
+        let members: BTreeSet<String> = ["assets/minecraft/textures/entity/armadillo.png"]
+            .iter()
+            .map(|path| path.to_string())
+            .collect();
         assert_eq!(
-            entity_texture_path_for_id(2),
+            resolve_entity_texture_member("armadillo", &members).as_deref(),
             Some("assets/minecraft/textures/entity/armadillo.png")
         );
 
@@ -2743,11 +3218,9 @@ mod tests {
             .bake_block_with_uvs("create:andesite_casing", &[], [0, 0, 0])
             .expect("Create loader fallback geometry");
         assert_eq!(quads.len(), 6);
-        assert!(
-            quads
-                .iter()
-                .all(|quad| quad.texture == "create:block/andesite_casing")
-        );
+        assert!(quads
+            .iter()
+            .all(|quad| quad.texture == "create:block/andesite_casing"));
         let p = bundle
             .atlas
             .placement("create:block/andesite_casing")
@@ -2794,11 +3267,9 @@ mod tests {
             .bake_block_with_uvs("create:andesite_casing", &[], [0, 0, 0])
             .unwrap();
         assert_eq!(quads.len(), 6);
-        assert!(
-            quads
-                .iter()
-                .all(|quad| quad.texture == "create:block/andesite_casing")
-        );
+        assert!(quads
+            .iter()
+            .all(|quad| quad.texture == "create:block/andesite_casing"));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2835,12 +3306,10 @@ mod tests {
         );
         let bundle = CompiledAssetBundle::build(&[vanilla, layers[0].clone()]).unwrap();
         assert!(bundle.atlas.placement("minecraft:block/stone").is_some());
-        assert!(
-            bundle
-                .atlas
-                .placement("create:block/andesite_casing")
-                .is_some()
-        );
+        assert!(bundle
+            .atlas
+            .placement("create:block/andesite_casing")
+            .is_some());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -3152,12 +3621,10 @@ mod tests {
                 .bake_block_with_uvs(&id, &[], [0, 0, 0])
                 .unwrap_or_else(|err| panic!("{id} should bake: {err}"));
             assert!(!quads.is_empty(), "{id} produced no quads");
-            assert!(
-                bundle
-                    .atlas
-                    .placement(&format!("{ns}:block/{block}"))
-                    .is_some()
-            );
+            assert!(bundle
+                .atlas
+                .placement(&format!("{ns}:block/{block}"))
+                .is_some());
         }
         // The deflated `offroad` nested JAR decoded to its own texel.
         assert_eq!(
