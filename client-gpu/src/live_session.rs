@@ -535,6 +535,9 @@ pub(crate) enum WorkerMessage {
     },
     Sound(WireSoundEvent),
     StopSound(WireStopSound),
+    /// `ClientLevelData.is_flat` changed on the wire (login/respawn
+    /// spawn-info tail) — mirrored onto [`LiveSession::world_is_flat`].
+    WorldFlat(bool),
     Closed(String),
 }
 
@@ -3528,6 +3531,12 @@ pub struct LiveSession {
     /// seamless dimension-transfer state machine. Bounded so a burst
     /// cannot grow without limit.
     seamless_portal_frames: VecDeque<Vec<u8>>,
+    /// `ClientLevelData.is_flat` mirrored from the protocol client on
+    /// `JoinGame`/`Respawn` via [`WorkerMessage::WorldFlat`] — `true`
+    /// when the server spawned the client into a flat-worldgen
+    /// dimension. Read by the window to drive
+    /// `GpuRenderer::set_world_is_flat`.
+    world_is_flat: bool,
     subworld_sync_received_at: Option<Instant>,
     /// SW6D-flagged sub-world the local player pilots (pose `flags` bit
     /// [`SUBWORLD_POSE_PLAYER_ABOARD`]); `None` while the latest snapshot
@@ -4620,6 +4629,7 @@ impl LiveSession {
             chunk_fades: ChunkFadeTracker::new(),
             subworlds: SubWorldRenderBank::new(),
             seamless_portal_frames: VecDeque::new(),
+            world_is_flat: false,
             subworld_sync_received_at: None,
             player_subworld_id: None,
             hud_revision: 0,
@@ -5939,6 +5949,17 @@ impl LiveSession {
             megu_client::session::SoundMixer::new(self.audio.mixer.sample_rate(), preset);
         mixer.set_world(Box::new(self.acoustic_world.clone()));
         self.audio.mixer = mixer;
+        // Mirror the retune onto the dedicated mix thread — its DSP keeps
+        // the spawn preset otherwise (`AudioCmd::SetPreset` applies to
+        // voices admitted after the command drains).
+        self.submit_audio_cmd_nonblocking(AudioCmd::SetPreset { preset });
+    }
+
+    /// `ClientLevelData.is_flat` from the latest login/respawn spawn
+    /// info — `true` on flat worlds. The window forwards this to
+    /// `GpuRenderer::set_world_is_flat` each frame.
+    pub fn world_is_flat(&self) -> bool {
+        self.world_is_flat
     }
 
     /// Hand the audio sink to the dedicated real-time `AudioMixThread`
@@ -6414,6 +6435,7 @@ impl LiveSession {
                 }
                 Ok(WorkerMessage::Sound(event)) => self.ingest_sound_event(event),
                 Ok(WorkerMessage::StopSound(event)) => self.audio.ingest_stop(&event),
+                Ok(WorkerMessage::WorldFlat(is_flat)) => self.world_is_flat = is_flat,
                 Ok(WorkerMessage::Closed(reason)) => {
                     self.status = SessionStatus::Disconnected(reason);
                     break;
@@ -13806,6 +13828,9 @@ fn run_connection(
     // Last spawn dimension seen on the wire, used only to approximate the
     // `respawn` `data_kept` byte the typed event drops.
     let mut last_dimension: Option<DimensionMeta> = None;
+    // Last `ClientLevelData.is_flat` seen on the wire, forwarded to the
+    // session only on change — it gates the renderer's flat-world sky.
+    let mut last_world_flat: Option<bool> = None;
     // The protocol loop must never block on render-thread backpressure:
     // keep-alive and chunk-batch acknowledgements are written at read time,
     // so a stalled render side (atlas/pipeline compile during join) would
@@ -14124,6 +14149,10 @@ fn run_connection(
         }
         for event in client.stop_sound_events.drain(..) {
             enqueue(&mut pending, WorkerMessage::StopSound(event))?;
+        }
+        if last_world_flat != Some(client.is_flat) {
+            last_world_flat = Some(client.is_flat);
+            enqueue(&mut pending, WorkerMessage::WorldFlat(client.is_flat))?;
         }
     }
 }

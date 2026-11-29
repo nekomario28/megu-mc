@@ -65,6 +65,9 @@ use megu_core::render_cs::{
 use megu_kernel::debug_chords::{voxel_shape_edges, DebugLine};
 use megu_kernel::entity_interp::SkyFogOutput;
 use megu_kernel::Aabb;
+use megu_proto::seamless_portal::{
+    oblique_clip_projection, portal_virtual_camera, PortalVirtualCamera, SeamlessGateSpec,
+};
 use megu_ui::draw::{font_atlas, UiMesh, UiRect};
 use megu_ui::state::{HudMap, HudMapIcon};
 
@@ -3998,6 +4001,17 @@ pub struct GpuRenderer {
     depth_size: (u32, u32),
     /// Camera last submitted by the regular window/offscreen entry point.
     window_camera: Cell<Option<Camera>>,
+    /// This frame's seamless-gate portal pass configs, staged by
+    /// [`Self::set_seamless_portal_pass_configs`] from the window's
+    /// `PortalWorldView`. Empty ⇒ the portal passes never encode —
+    /// the `Vanilla` preset's zero-cost path.
+    seamless_portal_configs: Vec<SeamlessPortalPassConfig>,
+    /// Lazily-created stencil-mask + composite GPU state; `None` until
+    /// the first frame that stages at least one visible gate.
+    seamless_portal_pass: Option<SeamlessPortalPassGpu>,
+    /// Per-gate destination-view targets, indexed parallel to the
+    /// visible prefix of `seamless_portal_configs`.
+    portal_targets: Vec<PortalTargetGpu>,
     /// Vanilla sky/fog state [`Self::set_camera`] resolved for this frame —
     /// the single producer both the frame UBO and the sky dome read.
     frame_sky: Option<crate::atmosphere::VanillaSkyState>,
@@ -4847,6 +4861,341 @@ struct Out { @builtin(position) position: vec4<f32> };
     return vec4<f32>(color, clamp(alpha, 0.0, 0.92));
 }
 "#;
+
+// ---------------------------------------------------------------------------
+// Seamless portal (`megu:portal_seamless_v1` gate family, tags 0x05-0x07)
+// ---------------------------------------------------------------------------
+
+/// Maximum seamless gates one frame may stage into the portal pass —
+/// mirrors the window's `PortalWorldView` registry cap; extra configs are
+/// dropped at [`GpuRenderer::set_seamless_portal_pass_configs`], never
+/// queued.
+pub const MAX_SEAMLESS_PORTAL_GATES: usize = 8;
+
+/// WGSL for the seamless-gate stencil pass: rasterizes each registered
+/// gate's aperture quad — already projected into main-camera NDC by
+/// [`build_portal_camera_uniforms`] — into the pass's depth/stencil
+/// attachment. One instanced draw per gate writes that gate's slot
+/// (`instance_index` selects the uniform entry; the draw's instance range
+/// start is the slot) as the stencil reference via `Replace`, so a later
+/// masked pass can test `stencil == slot` per gate. No color attachment
+/// and no fragment stage: the pass exists purely to mark the aperture
+/// silhouette.
+pub const PORTAL_STENCIL_WGSL: &str = r#"
+struct PortalGate {
+    view_proj: mat4x4<f32>,
+    camera_pos: vec4<f32>,
+    aperture: array<vec2<f32>, 4>,
+    params: vec4<f32>,
+};
+struct PortalPassUniforms {
+    header: vec4<u32>,
+    gates: array<PortalGate, 8>,
+};
+@group(0) @binding(0) var<uniform> portal: PortalPassUniforms;
+
+struct PortalVertexOut {
+    @builtin(position) position: vec4<f32>,
+};
+
+// Quad corner order: bottom-left, bottom-right, top-right, top-left —
+// triangles (0,1,2) and (0,2,3) cover the aperture exactly once.
+const PORTAL_QUAD_ORDER: array<u32, 6> = array<u32, 6>(
+    0u, 1u, 2u,
+    0u, 2u, 3u,
+);
+
+@vertex fn vs_main(
+    @builtin(vertex_index) vertex: u32,
+    @builtin(instance_index) gate: u32,
+) -> PortalVertexOut {
+    // Off-screen sentinel: a gate index past `header.x` (or a degenerate
+    // aperture the builder collapsed to (2, 2)) lands outside the clip
+    // volume, so it rasterizes zero fragments and writes no stencil.
+    var corner = vec2<f32>(2.0, 2.0);
+    if gate < portal.header.x {
+        let index = PORTAL_QUAD_ORDER[min(vertex, 5u)];
+        corner = portal.gates[gate].aperture[index];
+    }
+    var out: PortalVertexOut;
+    out.position = vec4<f32>(corner, 0.0, 1.0);
+    return out;
+}
+"#;
+
+/// WGSL for the seamless-gate composite pass: one fullscreen triangle
+/// per gate samples that gate's destination-view texture and writes it
+/// only where the stencil pass marked the aperture (`stencil == slot`,
+/// set via `set_stencil_reference`). Depth testing is deliberately off —
+/// the frame depth attachment (`Depth32Float`) carries no stencil plane,
+/// so near-field occlusion of the portal image is a known wave-slice
+/// limitation tracked for the depth-format unification follow-up.
+/// Blend is disabled: the portal image is opaque scene content.
+pub const PORTAL_COMPOSITE_WGSL: &str = r#"
+@group(0) @binding(0) var portal_tex: texture_2d<f32>;
+@group(0) @binding(1) var portal_samp: sampler;
+
+struct PortalCompositeOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex fn vs_main(@builtin(vertex_index) vertex: u32) -> PortalCompositeOut {
+    // Single oversized triangle covering the whole target.
+    var corner = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    var out: PortalCompositeOut;
+    out.position = vec4<f32>(corner[vertex], 0.0, 1.0);
+    out.uv = corner[vertex] * 0.5 + vec2<f32>(0.5);
+    return out;
+}
+
+@fragment fn fs_main(in: PortalCompositeOut) -> @location(0) vec4<f32> {
+    return textureSample(portal_tex, portal_samp, in.uv);
+}
+"#;
+
+/// One seamless gate's destination-view configuration for the portal
+/// render pass, built by [`build_portal_camera_uniforms`].
+#[derive(Clone, Copy, Debug)]
+pub struct SeamlessPortalPassConfig {
+    /// `SeamlessGateSpec::gate_id` — selects the stencil slot (`index + 1`).
+    pub gate_id: u64,
+    /// Destination camera `projection * view`, column-major [`Mat4`]
+    /// (WGSL `mat4x4<f32>` upload order) with the oblique near plane
+    /// already folded into row 2 by [`oblique_clip_projection`].
+    pub view_proj: Mat4,
+    /// Virtual camera eye in destination-dimension coordinates.
+    pub camera_pos: [f32; 3],
+    /// Recursion depth actually granted: `spec.max_recursion.min(2)` —
+    /// every level is a full destination render pass, so the client
+    /// clamps harder than the wire cap (`MAX_GATE_RECURSION = 8`).
+    pub recursion_depth: u8,
+    /// Destination view camera in [`Camera`] form (position, yaw/pitch
+    /// and roll reconstructed from the virtual basis) — feeds
+    /// [`ComposedWorldTarget::camera`] for the portal scene pass; its
+    /// `view_projection` is *not* used for draws (`view_proj` above
+    /// carries the oblique clip instead).
+    pub camera: Camera,
+    /// Source-gate aperture as four NDC-space `(x, y)` corners under the
+    /// main camera — the stencil silhouette. A gate whose rectangle is
+    /// degenerate or fully behind the eye collapses to an off-screen
+    /// point and rasterizes nothing.
+    pub aperture_ndc: [[f32; 2]; 4],
+}
+
+/// Rebuild a [`Camera`] from a [`PortalVirtualCamera`]: yaw/pitch come
+/// from the forward axis exactly like [`Camera::forward_vector`] inverts
+/// them, and `roll_rad` is the signed angle between the virtual right
+/// axis and the roll-free camera basis — the same quantity
+/// [`Camera::view_matrix`]'s roll rotation reproduces. FOV and clip
+/// planes inherit `template` (already vanilla-normalized by the caller).
+fn camera_from_portal_virtual(vcam: &PortalVirtualCamera, template: &Camera) -> Camera {
+    let f = vcam.forward;
+    let pitch_deg = f[1].clamp(-1.0, 1.0).asin().to_degrees();
+    let yaw_deg = f[0].atan2(-f[2]).to_degrees();
+    let probe = Camera {
+        position: template.position,
+        yaw_deg,
+        pitch_deg,
+        fov_deg: template.fov_deg,
+        roll_rad: 0.0,
+        near: template.near,
+        far: template.far,
+    };
+    let s0 = probe.right_vector();
+    let u0 = probe.up_vector();
+    let roll_rad = vcam
+        .right
+        .iter()
+        .zip(u0.iter())
+        .map(|(a, b)| a * b)
+        .sum::<f32>()
+        .atan2(
+            vcam.right
+                .iter()
+                .zip(s0.iter())
+                .map(|(a, b)| a * b)
+                .sum::<f32>(),
+        );
+    Camera {
+        position: vcam.pos.map(|v| v as f32),
+        yaw_deg,
+        pitch_deg,
+        roll_rad,
+        ..probe
+    }
+}
+
+/// `gates[i]` entry of [`PortalPassUniformBlock`], field-for-field the
+/// WGSL `PortalGate` struct: `mat4x4` (64 B) + `vec4` (16 B) +
+/// `array<vec2<f32>, 4>` (32 B) + `vec4` (16 B) = 128 B, 16 B aligned.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct PortalGateUniformGpu {
+    view_proj: [[f32; 4]; 4],
+    camera_pos: [f32; 4],
+    aperture: [f32; 8],
+    params: [f32; 4],
+}
+
+/// `portal` uniform for [`PORTAL_STENCIL_WGSL`]: `header.x` is the active
+/// gate count, `header.yzw` reserved; `gates` is fixed at
+/// [`MAX_SEAMLESS_PORTAL_GATES`] entries so the WGSL array bound and the
+/// host stride can never disagree. 16 + 8 * 128 = 1040 B, 16 B aligned.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct PortalPassUniformBlock {
+    header: [u32; 4],
+    gates: [PortalGateUniformGpu; MAX_SEAMLESS_PORTAL_GATES],
+}
+
+/// GPU resources for the seamless portal passes: the stencil-mask
+/// pipeline + uniform block + bind group, the composite blit pipeline +
+/// texture bind-group layout + sampler (created once), and the per-size
+/// `Depth24PlusStencil8` aperture-mask attachment.
+struct SeamlessPortalPassGpu {
+    stencil_pipeline: wgpu::RenderPipeline,
+    stencil_uniforms: wgpu::Buffer,
+    stencil_bind_group: wgpu::BindGroup,
+    composite_pipeline: wgpu::RenderPipeline,
+    composite_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    stencil_texture: wgpu::Texture,
+    stencil_view: wgpu::TextureView,
+    size: (u32, u32),
+}
+
+/// One gate's destination-view render target: an RGBA texture at the
+/// world-pass resolution plus the composite bind group sampling it.
+/// Entries persist across frames and grow/shrink with the active gate
+/// count — a gate that vanishes simply stops being drawn.
+struct PortalTargetGpu {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    bind_group: wgpu::BindGroup,
+    size: (u32, u32),
+}
+
+/// Compute the destination camera + stencil aperture for one seamless
+/// gate against `main_camera` — the frame's render camera *before*
+/// [`Camera::with_vanilla_clip_planes`]; the clip-plane normalization is
+/// applied here so the projection matches `set_camera`'s frame UBO
+/// exactly.
+///
+/// The destination `view_proj` comes from
+/// [`portal_virtual_camera`] (exact depth-mirroring portal transform)
+/// followed by [`oblique_clip_projection`] with the gate plane expressed
+/// in the virtual camera's own view space — the destination world is
+/// clipped at the portal rectangle with no depth leak. `aspect` is the
+/// render target's width/height.
+///
+/// Returns `None` only when the result would carry a non-finite matrix —
+/// the proto helpers are total (they sanitize degenerate gate frames to a
+/// canonical `+Z` rectangle), so a `None` means the inputs were beyond
+/// repair rather than merely unusual.
+pub fn build_portal_camera_uniforms(
+    main_camera: &Camera,
+    gate: &SeamlessGateSpec,
+    aspect: f32,
+) -> Option<SeamlessPortalPassConfig> {
+    let clip_camera = main_camera.with_vanilla_clip_planes();
+    let vcam = portal_virtual_camera(
+        main_camera.position.map(f64::from),
+        main_camera.forward_vector(),
+        main_camera.up_vector(),
+        gate,
+    );
+    // Destination view matrix, the same column-major layout
+    // `Camera::view_matrix` emits: columns are (right, up, -forward) and
+    // the translation row is -dot(axis, eye) / +dot(forward, eye).
+    let (f, u, s) = (vcam.forward, vcam.up, vcam.right);
+    let e = vcam.pos.map(|v| v as f32);
+    let view: Mat4 = [
+        [s[0], u[0], -f[0], 0.0],
+        [s[1], u[1], -f[1], 0.0],
+        [s[2], u[2], -f[2], 0.0],
+        [
+            -(s[0] * e[0] + s[1] * e[1] + s[2] * e[2]),
+            -(u[0] * e[0] + u[1] * e[1] + u[2] * e[2]),
+            f[0] * e[0] + f[1] * e[1] + f[2] * e[2],
+            1.0,
+        ],
+    ];
+    let proj = clip_camera.projection_matrix(aspect);
+    let view_proj = mat4_mul(&proj, &view);
+    let clipped = oblique_clip_projection(
+        view_proj_row_major(&view_proj),
+        vcam.near_clip_plane_view,
+    );
+    // Back to column-major for the WGSL `mat4x4<f32>` upload.
+    let mut view_proj_out = [[0.0f32; 4]; 4];
+    for col in 0..4 {
+        for row in 0..4 {
+            view_proj_out[col][row] = clipped[row][col];
+        }
+    }
+    // Source-gate rectangle corners -> main camera clip -> NDC: the
+    // stencil silhouette is exactly the aperture as the main camera sees
+    // it. Corner order is gate-local (right, up): bottom-left,
+    // bottom-right, top-right, top-left — matching PORTAL_QUAD_ORDER.
+    let frame = gate.source_frame();
+    let main_view_proj = mat4_mul(&proj, &clip_camera.view_matrix());
+    let mut aperture_ndc = [[2.0f32; 2]; 4];
+    let mut degenerate = !e.iter().all(|v| v.is_finite());
+    for (i, (sx, sy)) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+        .iter()
+        .enumerate()
+    {
+        let corner = [
+            frame.center[0]
+                + f64::from(frame.right[0])
+                    * f64::from(frame.half_width)
+                    * f64::from(*sx)
+                + f64::from(frame.up[0]) * f64::from(frame.half_height) * f64::from(*sy),
+            frame.center[1]
+                + f64::from(frame.right[1])
+                    * f64::from(frame.half_width)
+                    * f64::from(*sx)
+                + f64::from(frame.up[1]) * f64::from(frame.half_height) * f64::from(*sy),
+            frame.center[2]
+                + f64::from(frame.right[2])
+                    * f64::from(frame.half_width)
+                    * f64::from(*sx)
+                + f64::from(frame.up[2]) * f64::from(frame.half_height) * f64::from(*sy),
+        ];
+        let clip = mat4_mul_vec4(
+            &main_view_proj,
+            [corner[0] as f32, corner[1] as f32, corner[2] as f32, 1.0],
+        );
+        // `w <= 0` puts the corner behind the eye: extrapolating NDC would
+        // mirror the silhouette, so the whole quad collapses off-screen
+        // instead — a partially-visible gate is a server-side contract
+        // violation this pass refuses to guess at.
+        if !(clip[3] > 0.0) || !clip.iter().all(|v| v.is_finite()) {
+            degenerate = true;
+            break;
+        }
+        aperture_ndc[i] = [clip[0] / clip[3], clip[1] / clip[3]];
+    }
+    if degenerate {
+        aperture_ndc = [[2.0; 2]; 4];
+    }
+    if !view_proj_out.iter().flatten().all(|v| v.is_finite()) {
+        return None;
+    }
+    Some(SeamlessPortalPassConfig {
+        gate_id: gate.gate_id,
+        view_proj: view_proj_out,
+        camera_pos: e,
+        recursion_depth: gate.max_recursion.min(2),
+        camera: camera_from_portal_virtual(&vcam, &clip_camera),
+        aperture_ndc,
+    })
+}
 
 /// The full-voxel shape a block state without an extracted shape falls back
 /// to — the outline Megu drew for every target before the shape data landed.
@@ -10433,6 +10782,9 @@ impl GpuRenderer {
             depth_view: None,
             depth_size: (0, 0),
             window_camera: Cell::new(None),
+            seamless_portal_configs: Vec::new(),
+            seamless_portal_pass: None,
+            portal_targets: Vec::new(),
             frame_sky: None,
             scene: None,
             live_sections: HashMap::new(),
@@ -15186,6 +15538,457 @@ impl GpuRenderer {
         self.world_is_flat = is_flat;
     }
 
+    /// Stage this frame's seamless-gate portal pass configs, built by the
+    /// window from its `PortalWorldView` via
+    /// [`build_portal_camera_uniforms`]. Gates whose recursion budget
+    /// clamped to `0` (`spec.max_recursion == 0`) are dropped here — they
+    /// register on the wire but render no destination view. Anything past
+    /// [`MAX_SEAMLESS_PORTAL_GATES`] is dropped, never queued. An empty
+    /// result is the zero-cost path: no pass resources are created and
+    /// nothing encodes.
+    pub fn set_seamless_portal_pass_configs(&mut self, configs: &[SeamlessPortalPassConfig]) {
+        self.seamless_portal_configs.clear();
+        self.seamless_portal_configs.extend(
+            configs
+                .iter()
+                .copied()
+                .filter(|config| config.recursion_depth > 0)
+                .take(MAX_SEAMLESS_PORTAL_GATES),
+        );
+    }
+
+    /// Lazily create (or resize) the portal pass GPU state: the stencil
+    /// pipeline + uniform block, the composite blit pipeline + texture
+    /// layout + sampler, and the `Depth24PlusStencil8` aperture-mask
+    /// attachment at the world-pass size.
+    fn ensure_seamless_portal_pass(&mut self, width: u32, height: u32) {
+        let size = (width.max(1), height.max(1));
+        if self
+            .seamless_portal_pass
+            .as_ref()
+            .is_some_and(|pass| pass.size == size)
+        {
+            return;
+        }
+        let device = &self.ctx.device;
+        let stencil_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("portal-stencil-layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let stencil_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("portal-stencil-pipeline-layout"),
+                bind_group_layouts: &[Some(&stencil_layout)],
+                immediate_size: 0,
+            });
+        let stencil_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("portal-stencil-module"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(PORTAL_STENCIL_WGSL)),
+        });
+        let replace_face = wgpu::StencilFaceState {
+            compare: wgpu::CompareFunction::Always,
+            fail_op: wgpu::StencilOperation::Keep,
+            depth_fail_op: wgpu::StencilOperation::Keep,
+            pass_op: wgpu::StencilOperation::Replace,
+        };
+        let stencil_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("portal-stencil"),
+                layout: Some(&stencil_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &stencil_module,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: None,
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth24PlusStencil8,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::Always),
+                    stencil: wgpu::StencilState {
+                        front: replace_face,
+                        back: replace_face,
+                        read_mask: 0xff,
+                        write_mask: 0xff,
+                    },
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+        let stencil_uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("portal-stencil-uniforms"),
+            size: std::mem::size_of::<PortalPassUniformBlock>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let stencil_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("portal-stencil-bind-group"),
+            layout: &stencil_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: stencil_uniforms.as_entire_binding(),
+            }],
+        });
+        let composite_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("portal-composite-layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let composite_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("portal-composite-pipeline-layout"),
+                bind_group_layouts: &[Some(&composite_layout)],
+                immediate_size: 0,
+            });
+        let composite_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("portal-composite-module"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(PORTAL_COMPOSITE_WGSL)),
+        });
+        let equal_face = wgpu::StencilFaceState {
+            compare: wgpu::CompareFunction::Equal,
+            fail_op: wgpu::StencilOperation::Keep,
+            depth_fail_op: wgpu::StencilOperation::Keep,
+            pass_op: wgpu::StencilOperation::Keep,
+        };
+        let composite_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("portal-composite"),
+                layout: Some(&composite_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &composite_module,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &composite_module,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: self.target_format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth24PlusStencil8,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::Always),
+                    stencil: wgpu::StencilState {
+                        front: equal_face,
+                        back: equal_face,
+                        read_mask: 0xff,
+                        write_mask: 0x00,
+                    },
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("portal-composite-sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let stencil_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("portal-stencil-mask"),
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth24PlusStencil8,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let stencil_view = stencil_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.seamless_portal_pass = Some(SeamlessPortalPassGpu {
+            stencil_pipeline,
+            stencil_uniforms,
+            stencil_bind_group,
+            composite_pipeline,
+            composite_layout,
+            sampler,
+            stencil_texture,
+            stencil_view,
+            size,
+        });
+    }
+
+    /// Grow/shrink the per-gate destination-view targets to match the
+    /// staged config count at `width`x`height`. Targets persist across
+    /// frames; only a size change or a new gate slot reallocates.
+    fn ensure_portal_targets(&mut self, width: u32, height: u32) {
+        let count = self.seamless_portal_configs.len();
+        let size = (width.max(1), height.max(1));
+        self.portal_targets.truncate(count);
+        let (layout, sampler) = {
+            let pass = self
+                .seamless_portal_pass
+                .as_ref()
+                .expect("portal pass ensured by caller");
+            (pass.composite_layout.clone(), pass.sampler.clone())
+        };
+        for index in 0..count {
+            if self
+                .portal_targets
+                .get(index)
+                .is_some_and(|target| target.size == size)
+            {
+                continue;
+            }
+            let texture = self.ctx.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("portal-destination-view"),
+                size: wgpu::Extent3d {
+                    width: size.0,
+                    height: size.1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.target_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let bind_group = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("portal-target-bind-group"),
+                layout: &layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&sampler),
+                    },
+                ],
+            });
+            let target = PortalTargetGpu {
+                texture,
+                view,
+                bind_group,
+                size,
+            };
+            if index < self.portal_targets.len() {
+                self.portal_targets[index] = target;
+            } else {
+                self.portal_targets.push(target);
+            }
+        }
+    }
+
+    /// Render every staged gate's destination view into its portal
+    /// target. Runs BEFORE the main composed pass: the portal renders
+    /// reuse the shared frame depth (each clears it) and leave the Hi-Z
+    /// pyramid describing the last gate — the main pass that follows
+    /// re-culls, clears and rebuilds everything for the main camera, so
+    /// next frame's cull state is never poisoned. The frame UBO is
+    /// rewritten for each portal camera and restored to `main_camera`
+    /// before returning.
+    ///
+    /// Wave-slice scope: the destination view renders the *current*
+    /// resident world from the virtual camera — the `PortalChunkSlice`
+    /// destination-dim chunk cache is staged window-side but its decode
+    /// pipeline is a later wave, so cross-dimension content fidelity is
+    /// not yet claimed here.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_seamless_portal_destination_passes(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        size: (u32, u32),
+        sky: &SkyFogOutput,
+        chunk_fades: &ChunkFadeTracker,
+        world_time_ticks: u64,
+        main_camera: &Camera,
+    ) {
+        if self.seamless_portal_configs.is_empty() {
+            return;
+        }
+        self.ensure_seamless_portal_pass(size.0, size.1);
+        self.ensure_portal_targets(size.0, size.1);
+        let clear_rgb = srgb_rgb_to_linear(sky.fog_rgb);
+        for index in 0..self.seamless_portal_configs.len() {
+            let config = self.seamless_portal_configs[index];
+            let view = self.portal_targets[index].view.clone();
+            self.write_frame_uniforms_with_view_proj(
+                &config.camera,
+                config.view_proj,
+                sky.fog_rgb,
+                sky.fog_start,
+                sky.fog_end,
+                world_time_ticks,
+            );
+            self.encode_composed_world(
+                encoder,
+                &ComposedWorldTarget {
+                    view: &view,
+                    size,
+                    view_proj: config.view_proj,
+                    camera: config.camera,
+                    clear_rgb,
+                    chunk_fades,
+                    camera_position: config.camera.position,
+                    focal_y_px: camera_focal_y_px(&config.camera, size.1),
+                    world_time_ticks,
+                },
+            );
+        }
+        self.write_frame_uniforms(
+            main_camera,
+            size.0.max(1) as f32 / size.1.max(1) as f32,
+            sky.fog_rgb,
+            sky.fog_start,
+            sky.fog_end,
+            world_time_ticks,
+        );
+    }
+
+    /// Stencil-mask each gate's aperture, then composite each gate's
+    /// destination-view texture through its mask onto `view`. Runs AFTER
+    /// the main composed pass; the stencil attachment is the dedicated
+    /// `Depth24PlusStencil8` mask (the frame depth stays `Depth32Float`,
+    /// so the composite cannot depth-test against the main scene — the
+    /// aperture silhouette is the only mask this wave applies).
+    fn encode_seamless_portal_masked_passes(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        size: (u32, u32),
+    ) {
+        if self.seamless_portal_configs.is_empty() {
+            return;
+        }
+        self.ensure_seamless_portal_pass(size.0, size.1);
+        let count = self.seamless_portal_configs.len() as u32;
+        let mut block = PortalPassUniformBlock {
+            header: [count, 0, 0, 0],
+            gates: std::array::from_fn(|_| PortalGateUniformGpu {
+                view_proj: [[0.0; 4]; 4],
+                camera_pos: [0.0; 4],
+                aperture: [0.0; 8],
+                params: [0.0; 4],
+            }),
+        };
+        for (index, config) in self.seamless_portal_configs.iter().enumerate() {
+            let gate = &mut block.gates[index];
+            gate.view_proj = config.view_proj;
+            gate.camera_pos = [
+                config.camera_pos[0],
+                config.camera_pos[1],
+                config.camera_pos[2],
+                0.0,
+            ];
+            for (corner, xy) in gate.aperture.chunks_exact_mut(2).zip(config.aperture_ndc) {
+                corner.copy_from_slice(&xy);
+            }
+            gate.params = [f32::from(config.recursion_depth), 0.0, 0.0, 0.0];
+        }
+        {
+            let pass = self
+                .seamless_portal_pass
+                .as_ref()
+                .expect("portal pass ensured");
+            self.ctx
+                .queue
+                .write_buffer(&pass.stencil_uniforms, 0, bytemuck::bytes_of(&block));
+            let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("portal-stencil-mask"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &pass.stencil_view,
+                    depth_ops: None,
+                    stencil_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            rp.set_pipeline(&pass.stencil_pipeline);
+            rp.set_bind_group(0, &pass.stencil_bind_group, &[]);
+            for index in 0..self.seamless_portal_configs.len() {
+                rp.set_stencil_reference(index as u32 + 1);
+                rp.draw(0..6, index as u32..index as u32 + 1);
+            }
+        }
+        {
+            let pass = self
+                .seamless_portal_pass
+                .as_ref()
+                .expect("portal pass ensured");
+            let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("portal-composite"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &pass.stencil_view,
+                    depth_ops: None,
+                    stencil_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            rp.set_pipeline(&pass.composite_pipeline);
+            for index in 0..self.portal_targets.len() {
+                rp.set_stencil_reference(index as u32 + 1);
+                rp.set_bind_group(0, &self.portal_targets[index].bind_group, &[]);
+                rp.draw(0..3, 0..1);
+            }
+        }
+    }
+
     /// The `MobEffectInstance` state `FogRenderer`'s two
     /// `MobEffectFogFunction`s resolve: Blindness remaining duration in
     /// ticks (`u32::MAX` = `INFINITE_DURATION`), Darkness remaining ticks,
@@ -16377,6 +17180,9 @@ impl GpuRenderer {
         // `encode_composed_world`, so reserve draw slots for them too.
         // A bucketed section submits up to `DIRECTION_BUCKETS` opaque
         // draws on the fallback path (arena records merge into fewer).
+        // Portal destination passes re-run this same estimate per gate —
+        // `scratch.draws` is cleared and the draw UBO rewritten per
+        // composed call, so one frame's worth covers every pass.
         let draws = (self.live_sections.len() + self.pending_uploads.len())
             * (DIRECTION_BUCKETS + 1)
             // scene + translucent + one GPU-indirect arena slot
@@ -16399,6 +17205,19 @@ impl GpuRenderer {
         // target and the spatial-sharpen pass upscales it onto `view`
         // before the caller's UI overlay (matching the offscreen path).
         let (world_w, world_h) = self.render_scale.scaled_dimensions(width, height);
+        // Seamless portal destination views render FIRST: they reuse the
+        // shared frame depth and Hi-Z state, and the main composed pass
+        // below clears/rebuilds both for the main camera — next frame's
+        // cull never observes a portal camera's pyramid. No staged gates
+        // ⇒ both helpers return before touching any resource.
+        self.encode_seamless_portal_destination_passes(
+            encoder,
+            (world_w, world_h),
+            sky,
+            chunk_fades,
+            world_time_ticks,
+            &camera,
+        );
         if (world_w, world_h) != (width, height) {
             self.ensure_scaled_target(world_w, world_h);
             let target_view = self
@@ -16420,6 +17239,11 @@ impl GpuRenderer {
                     world_time_ticks,
                 },
             );
+            self.encode_seamless_portal_masked_passes(
+                encoder,
+                &target_view,
+                (world_w, world_h),
+            );
             self.encode_sharpen_upscale(encoder, view, (world_w, world_h));
         } else {
             self.encode_composed_world(
@@ -16436,6 +17260,7 @@ impl GpuRenderer {
                     world_time_ticks,
                 },
             );
+            self.encode_seamless_portal_masked_passes(encoder, view, (world_w, world_h));
         }
     }
 
@@ -17390,6 +18215,29 @@ impl GpuRenderer {
         world_time_ticks: u64,
     ) {
         let view_proj = camera.view_projection(aspect);
+        self.write_frame_uniforms_with_view_proj(
+            camera,
+            view_proj,
+            fog_rgb,
+            fog_start,
+            fog_end,
+            world_time_ticks,
+        );
+    }
+
+    /// [`Self::write_frame_uniforms`] with the `view_proj` supplied
+    /// explicitly — the seamless portal destination pass substitutes its
+    /// oblique-clipped matrix here so the near-plane cut reaches the
+    /// shaders, not just the CPU/GPU cull.
+    fn write_frame_uniforms_with_view_proj(
+        &mut self,
+        camera: &Camera,
+        view_proj: Mat4,
+        fog_rgb: [f32; 3],
+        fog_start: f32,
+        fog_end: f32,
+        world_time_ticks: u64,
+    ) {
         let (camera_anchor, camera_frac) = camera_anchor_frac(camera.position);
         let uniforms = FrameUniforms {
             view_proj,
@@ -20726,5 +21574,103 @@ mod color_space_boundary_tests {
         );
         let water = renderer.resolve_frame_sky(6_000, rd, 64.0);
         assert!(water.fog_rgb.iter().any(|c| *c > 0.5), "{:?}", water.fog_rgb);
+    }
+
+    /// Both seamless-portal WGSL stages parse and validate under naga —
+    /// the stencil quad rasterizer and the fullscreen composite blit.
+    #[test]
+    fn seamless_portal_wgsl_validates_under_naga() {
+        use wgpu::naga::{
+            front::wgsl,
+            valid::{Capabilities, ValidationFlags, Validator},
+        };
+        for (name, source) in [
+            ("PORTAL_STENCIL_WGSL", PORTAL_STENCIL_WGSL),
+            ("PORTAL_COMPOSITE_WGSL", PORTAL_COMPOSITE_WGSL),
+        ] {
+            let module = wgsl::parse_str(source)
+                .unwrap_or_else(|err| panic!("{name}: {}", err.emit_to_string(source)));
+            Validator::new(ValidationFlags::all(), Capabilities::all())
+                .validate(&module)
+                .unwrap_or_else(|err| panic!("{name}: {}", err.emit_to_string(source)));
+        }
+    }
+
+    /// A gate spec on the `+Z` source frame dead ahead of the camera —
+    /// the same canonical shape `SeamlessGateSpec::new` produces.
+    fn portal_test_gate(gate_id: u64, target_dim: &str) -> SeamlessGateSpec {
+        SeamlessGateSpec::new(
+            gate_id,
+            "minecraft:overworld",
+            target_dim,
+            [0.0, 64.0, 0.0],
+            [0.0, 64.0, 8.0],
+        )
+    }
+
+    /// `build_portal_camera_uniforms` produces a finite, oblique-clipped
+    /// destination `view_proj` (provably different from the unclipped
+    /// camera projection), a stencil aperture inside NDC for a gate dead
+    /// ahead, the `max_recursion.min(2)` clamp, and the off-screen
+    /// collapse for a gate behind the eye.
+    #[test]
+    fn portal_camera_uniforms_clip_and_degrade_cleanly() {
+        let camera = Camera {
+            position: [0.0, 64.0, 10.0],
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            ..Camera::default()
+        };
+        let aspect = 16.0 / 9.0;
+        let mut spec = portal_test_gate(1, "minecraft:the_nether");
+        spec.max_recursion = 8;
+
+        let config = build_portal_camera_uniforms(&camera, &spec, aspect)
+            .expect("finite gate in front of the camera");
+        assert_eq!(config.gate_id, 1);
+        // `min(2)` clamp: the wire cap is 8, the client grants 2.
+        assert_eq!(config.recursion_depth, 2);
+        assert!(config.view_proj.iter().flatten().all(|v| v.is_finite()));
+        // The oblique near-plane clip must actually fold into the matrix:
+        // `view_proj` differs from the unclipped camera projection, and
+        // `camera.view_projection` is exactly that unclipped matrix.
+        let unclipped = config.camera.view_projection(aspect);
+        let max_delta = config
+            .view_proj
+            .iter()
+            .flatten()
+            .zip(unclipped.iter().flatten())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_delta > 1.0e-6,
+            "oblique clip left the destination projection untouched (max delta {max_delta})"
+        );
+        // Aperture: a 2×2-block gate ~10 blocks ahead lands well inside
+        // NDC — never the (2, 2) off-screen sentinel.
+        for corner in config.aperture_ndc {
+            assert!(
+                corner[0].abs() <= 1.0 && corner[1].abs() <= 1.0,
+                "aperture corner {corner:?} escaped NDC"
+            );
+        }
+        assert_ne!(config.aperture_ndc, [[2.0; 2]; 4]);
+
+        // `max_recursion = 0` clamps to zero — the staging setter drops
+        // it, so the builder reports the honest depth.
+        spec.max_recursion = 0;
+        let zero = build_portal_camera_uniforms(&camera, &spec, aspect).unwrap();
+        assert_eq!(zero.recursion_depth, 0);
+
+        // Gate behind the eye (camera yawed 180°): the destination view
+        // still builds, but the aperture collapses off-screen so the
+        // stencil pass rasterizes nothing for it.
+        let turned = Camera {
+            yaw_deg: 180.0,
+            ..camera
+        };
+        let behind = build_portal_camera_uniforms(&turned, &spec, aspect).unwrap();
+        assert_eq!(behind.aperture_ndc, [[2.0; 2]; 4]);
+        assert!(behind.view_proj.iter().flatten().all(|v| v.is_finite()));
     }
 }

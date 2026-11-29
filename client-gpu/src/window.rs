@@ -3,7 +3,7 @@
 //! controls, pause/settings via `megu_ui`, background-FPS throttling,
 //! and `FrameBudgetGovernor` pacing — all driving the real `wgpu` renderer.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -77,8 +77,8 @@ use megu_kernel::entity_interp::SkyFogOutput;
 use megu_kernel::Aabb;
 use megu_proto::frl_e2ee::{FriendAllowlist, Frl3GuestToken, Frl3Identity, parse_friend_id};
 use megu_proto::seamless_portal::{
-    SEAMLESS_PORTAL_CHANNEL, SeamlessDimTransitionState, SeamlessPortalPacket,
-    decode_seamless_portal_packet,
+    SEAMLESS_PORTAL_CHANNEL, PortalChunkPayload, SeamlessDimTransitionState, SeamlessGateSpec,
+    SeamlessPortalPacket, cross_portal_step, decode_seamless_portal_packet,
 };
 use megu_ui::container_screen::{
     ContainerScreenState, ContainerSlotHotkey, DragState, GuiSpace, InventorySortState,
@@ -133,7 +133,8 @@ use crate::live_session::{
 };
 use crate::panorama_pass::vanilla_panorama_angles;
 use crate::renderer::{
-    FirstPersonUseKind, FirstPersonViewmodel, GpuRenderer, request_gpu_device,
+    FirstPersonUseKind, FirstPersonViewmodel, GpuRenderer, SeamlessPortalPassConfig,
+    build_portal_camera_uniforms, request_gpu_device,
 };
 use crate::subworld_sync::SubWorldHelmCmd;
 use crate::title_branding::{
@@ -2554,6 +2555,268 @@ pub struct GpuApp {
     last_frame: Instant,
     frame_start: Instant,
     fatal: Option<String>,
+    /// Multi-dimension seamless-gate registry + bounded destination
+    /// chunk cache (`megu:portal_seamless_v1` tags 0x05-0x07), fed by
+    /// [`Self::apply_seamless_portal_channel`] and consumed by the
+    /// portal pass config staging in [`Self::draw_surface_frame`].
+    portal_world: PortalWorldView,
+    /// Dimension `portal_world` currently serves — a change (respawn,
+    /// committed transfer) drops every registered gate and its chunks.
+    portal_world_dim: Option<String>,
+    /// Previous frame's eye position for [`PortalWorldView::detect_crossing`].
+    portal_prev_eye: Option<[f64; 3]>,
+}
+
+// ---------------------------------------------------------------------------
+// Seamless portal world view (`megu:portal_seamless_v1` gate family)
+// ---------------------------------------------------------------------------
+
+/// Maximum simultaneously registered seamless gates — mirrors the
+/// renderer's `MAX_SEAMLESS_PORTAL_GATES` staging cap; a ninth
+/// `RegisterGate` evicts the oldest gate wholesale (spec + chunk cache).
+const MAX_PORTAL_WORLD_GATES: usize = 8;
+/// Maximum destination chunk slices cached per gate — bounded so a
+/// hostile stream cannot grow the view without limit.
+const MAX_GATE_PORTAL_CHUNKS: usize = 25;
+/// Canonical The End obsidian-platform landing `(100.5, 49.0, 0.5)` — the
+/// same coordinate `megu_proto::seamless_portal`'s
+/// `resolve_portal_destination` pins for `PortalKind::End` entry. An
+/// End-entry gate is structurally one-way: crossing it lands the player
+/// on the platform and the gate closes with no reciprocal return gate.
+const END_PORTAL_PLATFORM_LANDING: [f64; 3] = [100.5, 49.0, 0.5];
+/// `target_dim` id marking an End-entry seamless gate.
+const END_DIM_ID: &str = "minecraft:the_end";
+
+/// `true` for an End-entry gate (`target_dim == "minecraft:the_end"`) —
+/// the structural one-way contract: crossing removes the gate immediately
+/// and lands on the obsidian platform, never registering a return gate.
+fn is_end_one_way_gate(spec: &SeamlessGateSpec) -> bool {
+    spec.target_dim == END_DIM_ID
+}
+
+/// One detected gate crossing: where the player lands in the target
+/// dimension, the yaw the camera gains, and whether the crossing closed
+/// a one-way End-entry gate.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeamlessGateCrossing {
+    /// The gate that was crossed.
+    pub gate_id: u64,
+    /// Dimension the player emerges into (`SeamlessGateSpec::target_dim`).
+    pub target_dim: String,
+    /// Landing position in `target_dim` — the continuous
+    /// `cross_portal_step` mapping, or [`END_PORTAL_PLATFORM_LANDING`]
+    /// for a one-way End entry.
+    pub position: [f64; 3],
+    /// Yaw delta in degrees the camera gains crossing the gate.
+    pub yaw_delta_deg: f32,
+    /// `true` when the crossing closed a one-way End-entry gate — the
+    /// gate is already removed from [`PortalWorldView`] when this is
+    /// emitted, and no reciprocal return gate exists.
+    pub one_way: bool,
+}
+
+/// One registered gate plus its bounded destination chunk cache.
+struct PortalGateView {
+    spec: SeamlessGateSpec,
+    /// `(cx, cz)` → opaque destination chunk slice.
+    chunks: HashMap<(i32, i32), PortalChunkPayload>,
+    /// Insertion order for [`MAX_GATE_PORTAL_CHUNKS`] FIFO eviction.
+    chunk_order: VecDeque<(i32, i32)>,
+}
+
+impl PortalGateView {
+    fn new(spec: SeamlessGateSpec) -> Self {
+        Self {
+            spec,
+            chunks: HashMap::new(),
+            chunk_order: VecDeque::new(),
+        }
+    }
+}
+
+/// Client-side multi-dimension view behind the registered seamless
+/// gates: the active [`SeamlessGateSpec`] registry plus each gate's
+/// bounded destination chunk cache. Fed by the `MSP1` channel packets
+/// (`RegisterGate`/`RemoveGate`/`PortalChunkSlice`), queried per frame
+/// for portal pass configs, and walked for gate crossings.
+#[derive(Default)]
+pub struct PortalWorldView {
+    gates: HashMap<u64, PortalGateView>,
+    /// Registration order driving the [`MAX_PORTAL_WORLD_GATES`] cap.
+    gate_order: VecDeque<u64>,
+    /// Most recent crossing [`Self::detect_crossing`] resolved.
+    last_crossing: Option<SeamlessGateCrossing>,
+}
+
+impl PortalWorldView {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register or replace a gate spec. Re-registering an existing
+    /// `gate_id` keeps its eviction slot; a new gate past
+    /// [`MAX_PORTAL_WORLD_GATES`] evicts the oldest gate — spec and its
+    /// whole chunk cache together.
+    pub fn register_gate(&mut self, spec: SeamlessGateSpec) {
+        if !self.gates.contains_key(&spec.gate_id) {
+            if self.gates.len() >= MAX_PORTAL_WORLD_GATES {
+                if let Some(oldest) = self.gate_order.pop_front() {
+                    self.gates.remove(&oldest);
+                }
+            }
+            self.gate_order.push_back(spec.gate_id);
+        }
+        self.gates.insert(spec.gate_id, PortalGateView::new(spec));
+    }
+
+    /// Drop a gate and its chunk cache; `false` when the id was unknown.
+    pub fn remove_gate(&mut self, gate_id: u64) -> bool {
+        let removed = self.gates.remove(&gate_id).is_some();
+        if removed {
+            self.gate_order.retain(|&id| id != gate_id);
+        }
+        removed
+    }
+
+    /// Drop every gate and chunk — dimension transfers and session
+    /// resets invalidate the whole view at once.
+    pub fn clear(&mut self) {
+        self.gates.clear();
+        self.gate_order.clear();
+        self.last_crossing = None;
+    }
+
+    /// Store one destination chunk slice for `gate_id`. Slices for
+    /// unknown gates, or naming a dimension other than the gate's
+    /// `target_dim`, are dropped — they can race a `RemoveGate`. The
+    /// per-gate cache holds at most [`MAX_GATE_PORTAL_CHUNKS`] slices
+    /// with FIFO eviction; re-sending an existing `(cx, cz)` replaces
+    /// the payload in place.
+    pub fn insert_chunk_slice(
+        &mut self,
+        gate_id: u64,
+        dim_id: &str,
+        cx: i32,
+        cz: i32,
+        payload: PortalChunkPayload,
+    ) {
+        let Some(gate) = self.gates.get_mut(&gate_id) else {
+            return;
+        };
+        if dim_id != gate.spec.target_dim {
+            return;
+        }
+        let key = (cx, cz);
+        if gate.chunks.contains_key(&key) {
+            gate.chunks.insert(key, payload);
+            return;
+        }
+        if gate.chunks.len() >= MAX_GATE_PORTAL_CHUNKS {
+            if let Some(oldest) = gate.chunk_order.pop_front() {
+                gate.chunks.remove(&oldest);
+            }
+        }
+        gate.chunk_order.push_back(key);
+        gate.chunks.insert(key, payload);
+    }
+
+    /// Registered specs in registration order — the renderer's portal
+    /// pass config staging walks this.
+    pub fn specs(&self) -> impl Iterator<Item = &SeamlessGateSpec> {
+        self.gate_order
+            .iter()
+            .filter_map(|id| self.gates.get(id))
+            .map(|gate| &gate.spec)
+    }
+
+    /// `true` when `gate_id` is registered.
+    pub fn contains_gate(&self, gate_id: u64) -> bool {
+        self.gates.contains_key(&gate_id)
+    }
+
+    /// Number of registered gates.
+    pub fn len(&self) -> usize {
+        self.gates.len()
+    }
+
+    /// `true` when no gates are registered.
+    pub fn is_empty(&self) -> bool {
+        self.gates.is_empty()
+    }
+
+    /// Cached destination chunk count for `gate_id` (`0` for unknown
+    /// gates) — bounded-cache telemetry for tests and debug overlays.
+    pub fn chunk_count(&self, gate_id: u64) -> usize {
+        self.gates.get(&gate_id).map_or(0, |gate| gate.chunks.len())
+    }
+
+    /// The most recent crossing [`Self::detect_crossing`] resolved.
+    pub fn last_crossing(&self) -> Option<&SeamlessGateCrossing> {
+        self.last_crossing.as_ref()
+    }
+
+    /// Resolve a walk-through of `gate_id` between consecutive eye
+    /// positions. [`cross_portal_step`] supplies the continuous mapped
+    /// landing and yaw; an End-entry gate ([`is_end_one_way_gate`])
+    /// overrides the landing with [`END_PORTAL_PLATFORM_LANDING`] and is
+    /// removed immediately — the one-way contract leaves zero reciprocal
+    /// return gate. Returns `None` when the segment does not actually
+    /// cross the gate plane inside the rectangle.
+    pub fn on_cross_seamless_gate(
+        &mut self,
+        gate_id: u64,
+        prev: [f64; 3],
+        next: [f64; 3],
+    ) -> Option<SeamlessGateCrossing> {
+        let spec = self.gates.get(&gate_id)?.spec.clone();
+        let (mapped, yaw_delta_deg) = cross_portal_step(prev, next, &spec)?;
+        let one_way = is_end_one_way_gate(&spec);
+        let position = if one_way {
+            END_PORTAL_PLATFORM_LANDING
+        } else {
+            mapped
+        };
+        if one_way {
+            self.remove_gate(gate_id);
+        }
+        Some(SeamlessGateCrossing {
+            gate_id,
+            target_dim: spec.target_dim,
+            position,
+            yaw_delta_deg,
+            one_way,
+        })
+    }
+
+    /// Detect a walk-through of any gate whose `source_dim` is `dim`
+    /// between `prev`/`next` eye positions (block coords, consecutive
+    /// frames). The first crossing resolves through
+    /// [`Self::on_cross_seamless_gate`] — including the End one-way
+    /// removal — and is recorded as [`Self::last_crossing`].
+    pub fn detect_crossing(
+        &mut self,
+        dim: &str,
+        prev: [f64; 3],
+        next: [f64; 3],
+    ) -> Option<SeamlessGateCrossing> {
+        let candidates: Vec<u64> = self
+            .gate_order
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.gates
+                    .get(id)
+                    .is_some_and(|gate| gate.spec.source_dim == dim)
+            })
+            .collect();
+        for gate_id in candidates {
+            if let Some(crossing) = self.on_cross_seamless_gate(gate_id, prev, next) {
+                self.last_crossing = Some(crossing);
+                return Some(crossing);
+            }
+        }
+        None
+    }
 }
 
 /// One cached rig mesh, its pose fingerprint, and the worn-armor shell subset
@@ -3226,6 +3489,9 @@ impl GpuApp {
             live_particles_staged: false,
             entity_render_cache: LiveEntityRenderCache::default(),
             seamless_portal: SeamlessDimTransitionState::new(),
+            portal_world: PortalWorldView::new(),
+            portal_world_dim: None,
+            portal_prev_eye: None,
             last_space_press: None,
             last_frame: Instant::now(),
             frame_start: Instant::now(),
@@ -4481,10 +4747,23 @@ impl GpuApp {
             SeamlessPortalPacket::CommitTransfer(commit) => {
                 self.seamless_portal.on_commit_transfer(&commit);
             }
-            SeamlessPortalPacket::PrefetchAck { .. }
-            | SeamlessPortalPacket::RegisterGate(_)
-            | SeamlessPortalPacket::RemoveGate { .. }
-            | SeamlessPortalPacket::PortalChunkSlice { .. } => {}
+            SeamlessPortalPacket::PrefetchAck { .. } => {}
+            SeamlessPortalPacket::RegisterGate(spec) => {
+                self.portal_world.register_gate(spec);
+            }
+            SeamlessPortalPacket::RemoveGate { gate_id } => {
+                self.portal_world.remove_gate(gate_id);
+            }
+            SeamlessPortalPacket::PortalChunkSlice {
+                gate_id,
+                dim_id,
+                cx,
+                cz,
+                chunk_payload,
+            } => {
+                self.portal_world
+                    .insert_chunk_slice(gate_id, &dim_id, cx, cz, chunk_payload);
+            }
         }
         true
     }
@@ -10622,6 +10901,7 @@ impl GpuApp {
         }
 
         let Some(live) = &mut self.live else {
+            self.portal_prev_eye = None;
             return Vec::new();
         };
         live.poll(camera.position, planes.as_ref().map_or(&[][..], |p| &p[..]));
@@ -10652,6 +10932,25 @@ impl GpuApp {
         let atmo = live.atmosphere_blender.current();
         self.seamless_portal
             .set_current_atmosphere(atmo.sky_horizon_rgb, atmo.fog_rgb);
+
+        // Seamless gate walk-through: the eye delta since last frame is
+        // tested against every gate registered for the live dimension.
+        // A hit resolves through `PortalWorldView` — including the End
+        // one-way removal — and lands in `last_crossing` for consumers.
+        {
+            let eye = [
+                f64::from(self.camera.position[0]),
+                f64::from(self.camera.position[1]),
+                f64::from(self.camera.position[2]),
+            ];
+            if let Some(prev) = self.portal_prev_eye {
+                if !self.portal_world.is_empty() {
+                    self.portal_world
+                        .detect_crossing(&live.world.dimension.name, prev, eye);
+                }
+            }
+            self.portal_prev_eye = Some(eye);
+        }
 
         seamless_portal_frames
     }
@@ -11824,6 +12123,12 @@ impl GpuApp {
             .expect("visible frame has an active window");
 
         let [w, h] = viewport;
+        // `ClientLevelData.isFlat` rides the protocol client's
+        // login/respawn spawn info through `LiveSession::world_is_flat`;
+        // it must land before `set_camera` resolves this frame's sky.
+        if let Some(live) = &self.live {
+            active.renderer.set_world_is_flat(live.world_is_flat());
+        }
         let sky = active.renderer.set_camera(camera, w as f32 / h as f32);
         match active.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
@@ -11934,6 +12239,32 @@ impl GpuApp {
                 let atmosphere = portal_atmosphere
                     .as_ref()
                     .unwrap_or(&live.atmosphere_blender);
+                // Seamless gate portal passes: stage this frame's gate
+                // configs for gates sourced in the live dimension (the
+                // renderer caps at `MAX_SEAMLESS_PORTAL_GATES` and drops
+                // recursion-degenerate entries). A dimension change drops
+                // the whole view — old-dimension gates and their chunk
+                // caches can never render or be crossed again.
+                let dim = live.world.dimension.name.as_str();
+                if self.portal_world_dim.as_deref() != Some(dim) {
+                    self.portal_world.clear();
+                    self.portal_world_dim = Some(dim.to_string());
+                    self.portal_prev_eye = None;
+                }
+                let aspect = w as f32 / h.max(1) as f32;
+                let mut portal_configs: Vec<SeamlessPortalPassConfig> = Vec::new();
+                for spec in self.portal_world.specs() {
+                    if spec.source_dim == dim {
+                        if let Some(config) =
+                            build_portal_camera_uniforms(render_camera, spec, aspect)
+                        {
+                            portal_configs.push(config);
+                        }
+                    }
+                }
+                active
+                    .renderer
+                    .set_seamless_portal_pass_configs(&portal_configs);
                 let empty_fades;
                 let chunk_fades = if self
                     .seamless_portal
@@ -11956,7 +12287,10 @@ impl GpuApp {
                     rain_wetness,
                 );
             }
-            None => active.renderer.render_to_view(view, w, h, sky),
+            None => {
+                active.renderer.set_seamless_portal_pass_configs(&[]);
+                active.renderer.render_to_view(view, w, h, sky);
+            }
         }
     }
 
@@ -22036,5 +22370,197 @@ mod entity_flame_staging_tests {
         let span = |p: [[f32; 3]; 4], axis: usize| (p[1][axis] - p[0][axis]).abs();
         assert!(span(facing_z, 0) > 0.1, "flat view spans camera right");
         assert!(span(facing_x, 2) > 0.1, "turned view spans camera right (Z)");
+    }
+
+    // -----------------------------------------------------------------
+    // Seamless portal world view (`megu:portal_seamless_v1` gate family)
+    // -----------------------------------------------------------------
+
+    /// A canonical `SeamlessGateSpec` on the `+Z` source frame — the
+    /// shape `SeamlessGateSpec::new` hands the mod adapter — with the
+    /// caller's source/target dimensions and a gate plane at `z = 0`,
+    /// approached from `+Z`.
+    fn portal_gate(gate_id: u64, source_dim: &str, target_dim: &str) -> SeamlessGateSpec {
+        SeamlessGateSpec::new(
+            gate_id,
+            source_dim,
+            target_dim,
+            [0.0, 64.0, 0.0],
+            [0.0, 64.0, 8.0],
+        )
+    }
+
+    /// `RegisterGate`/`PortalChunkSlice`/`RemoveGate` drive the bounded
+    /// view: gates cap at [`MAX_PORTAL_WORLD_GATES`] with oldest-first
+    /// eviction, chunk slices cap at [`MAX_GATE_PORTAL_CHUNKS`] per gate
+    /// with FIFO eviction, and unknown gates or wrong-dimension slices
+    /// are dropped.
+    #[test]
+    fn portal_world_view_gate_and_chunk_lifecycle_is_bounded() {
+        let mut view = PortalWorldView::new();
+        assert!(view.is_empty());
+
+        for id in 0..9 {
+            view.register_gate(portal_gate(
+                id,
+                "minecraft:overworld",
+                "minecraft:the_nether",
+            ));
+        }
+        assert_eq!(view.len(), MAX_PORTAL_WORLD_GATES);
+        // Gate 0 was evicted by the ninth registration; survivors keep
+        // registration order.
+        assert!(!view.contains_gate(0));
+        assert!(view.contains_gate(1));
+        assert!(view.contains_gate(8));
+        let ids: Vec<u64> = view.specs().map(|spec| spec.gate_id).collect();
+        assert_eq!(ids, (1..=8).collect::<Vec<_>>());
+
+        view.insert_chunk_slice(8, "minecraft:the_nether", 0, 0, PortalChunkPayload::empty());
+        assert_eq!(view.chunk_count(8), 1);
+        // A slice naming another dimension, or an unknown gate, drops.
+        view.insert_chunk_slice(8, "minecraft:overworld", 1, 0, PortalChunkPayload::empty());
+        view.insert_chunk_slice(99, "minecraft:the_nether", 0, 0, PortalChunkPayload::empty());
+        assert_eq!(view.chunk_count(8), 1);
+        for i in 1..=30 {
+            view.insert_chunk_slice(8, "minecraft:the_nether", i, 0, PortalChunkPayload::empty());
+        }
+        assert_eq!(view.chunk_count(8), MAX_GATE_PORTAL_CHUNKS);
+
+        // Re-sending a live slice replaces in place without growing the
+        // cache; removing a gate drops its whole cache and reports
+        // unknown ids honestly.
+        view.insert_chunk_slice(
+            8,
+            "minecraft:the_nether",
+            30,
+            0,
+            PortalChunkPayload::new(vec![7]).unwrap(),
+        );
+        assert_eq!(view.chunk_count(8), MAX_GATE_PORTAL_CHUNKS);
+        assert!(view.remove_gate(8));
+        assert_eq!(view.chunk_count(8), 0);
+        assert!(!view.remove_gate(8));
+    }
+
+    /// The MSP1 channel arms feed the registry end-to-end: encoded
+    /// `RegisterGate`/`PortalChunkSlice`/`RemoveGate` packets round-trip
+    /// into `portal_world` exactly like a live session's frames.
+    #[test]
+    fn seamless_portal_channel_packets_drive_portal_world() {
+        let mut app = GpuApp::new(GpuCliConfig::default());
+        let spec = portal_gate(7, "minecraft:overworld", "minecraft:the_end");
+        let register = megu_proto::seamless_portal::encode_seamless_portal_packet(
+            &SeamlessPortalPacket::RegisterGate(spec),
+        );
+        assert!(app.apply_seamless_portal_channel(SEAMLESS_PORTAL_CHANNEL, &register));
+        assert!(app.portal_world.contains_gate(7));
+
+        let slice = megu_proto::seamless_portal::encode_seamless_portal_packet(
+            &SeamlessPortalPacket::PortalChunkSlice {
+                gate_id: 7,
+                dim_id: "minecraft:the_end".to_string(),
+                cx: 1,
+                cz: -2,
+                chunk_payload: PortalChunkPayload::empty(),
+            },
+        );
+        assert!(app.apply_seamless_portal_channel(SEAMLESS_PORTAL_CHANNEL, &slice));
+        assert_eq!(app.portal_world.chunk_count(7), 1);
+
+        let remove = megu_proto::seamless_portal::encode_seamless_portal_packet(
+            &SeamlessPortalPacket::RemoveGate { gate_id: 7 },
+        );
+        assert!(app.apply_seamless_portal_channel(SEAMLESS_PORTAL_CHANNEL, &remove));
+        assert!(!app.portal_world.contains_gate(7));
+        // A foreign channel name never reaches the dispatcher.
+        assert!(!app.apply_seamless_portal_channel("other:channel", &register));
+    }
+
+    /// Crossing an overworld→nether gate resolves continuously through
+    /// `cross_portal_step`, keeps the gate registered for the return
+    /// trip, and ignores segments that never reach the plane or the
+    /// wrong source dimension.
+    #[test]
+    fn portal_world_view_overworld_gate_crossing_stays_two_way() {
+        let mut view = PortalWorldView::new();
+        view.register_gate(portal_gate(3, "minecraft:overworld", "minecraft:the_nether"));
+        let crossing = view
+            .detect_crossing("minecraft:overworld", [0.0, 64.0, 0.6], [0.0, 64.0, -0.4])
+            .expect("segment crosses the gate plane inside the rectangle");
+        assert_eq!(crossing.gate_id, 3);
+        assert_eq!(crossing.target_dim, "minecraft:the_nether");
+        assert!(!crossing.one_way);
+        assert!(crossing.position.iter().all(|v| v.is_finite()));
+        assert!(view.contains_gate(3), "two-way gates survive the crossing");
+        assert_eq!(view.last_crossing().map(|c| c.gate_id), Some(3));
+
+        // Both endpoints on the approach side: no crossing.
+        assert!(view
+            .detect_crossing("minecraft:overworld", [0.0, 64.0, 0.6], [0.0, 64.0, 0.4])
+            .is_none());
+        // The gate's source dimension is overworld — the_end sees nothing.
+        assert!(view
+            .detect_crossing("minecraft:the_end", [0.0, 64.0, 0.6], [0.0, 64.0, -0.4])
+            .is_none());
+    }
+
+    /// The End one-way contract: crossing an overworld→`the_end` gate
+    /// lands on the canonical obsidian platform `(100.5, 49.0, 0.5)`,
+    /// removes the gate immediately, and leaves zero reciprocal return
+    /// gate — the next segment can only fire a different gate.
+    #[test]
+    fn portal_world_view_end_gate_crossing_is_one_way() {
+        let mut spec = portal_gate(9, "minecraft:overworld", "minecraft:the_end");
+        assert!(is_end_one_way_gate(&spec));
+        spec.half_width = 2.0;
+        spec.half_height = 2.0;
+        let mut view = PortalWorldView::new();
+        view.register_gate(spec);
+        view.register_gate(portal_gate(10, "minecraft:overworld", "minecraft:the_nether"));
+
+        let crossing = view
+            .detect_crossing("minecraft:overworld", [0.0, 64.0, 0.6], [0.0, 64.0, -0.4])
+            .expect("end gate crossing");
+        assert_eq!(crossing.gate_id, 9);
+        assert!(crossing.one_way);
+        assert_eq!(crossing.position, END_PORTAL_PLATFORM_LANDING);
+        assert_eq!(crossing.position, [100.5, 49.0, 0.5]);
+        assert_eq!(crossing.target_dim, "minecraft:the_end");
+        // Immediate removal — the registry no longer holds the gate and
+        // no return gate was ever registered.
+        assert!(!view.contains_gate(9));
+        assert_eq!(view.len(), 1);
+        assert!(view.contains_gate(10));
+
+        // Re-walking the same segment cannot re-fire gate 9; only the
+        // still-registered nether gate (same plane) can answer.
+        let again = view
+            .detect_crossing("minecraft:overworld", [0.0, 64.0, 0.6], [0.0, 64.0, -0.4])
+            .expect("nether gate still answers");
+        assert_eq!(again.gate_id, 10);
+        assert!(!again.one_way);
+    }
+
+    /// `is_end_one_way_gate` keys on `target_dim` alone: an End→overworld
+    /// return gate (were one ever registered) and ordinary dimension
+    /// pairs are two-way.
+    #[test]
+    fn portal_world_view_one_way_predicate_is_target_dim_only() {
+        assert!(is_end_one_way_gate(&portal_gate(
+            1,
+            "minecraft:overworld",
+            "minecraft:the_end"
+        )));
+        assert!(!is_end_one_way_gate(&portal_gate(
+            2,
+            "minecraft:the_end",
+            "minecraft:overworld"
+        )));
+        assert!(!is_end_one_way_gate(&portal_gate(
+            3,
+            "minecraft:overworld",
+            "minecraft:the_nether"
+        )));
     }
 }
