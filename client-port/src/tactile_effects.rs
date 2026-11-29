@@ -2799,7 +2799,7 @@ mod tests {
 }
 
 // ---------------------------------------------------------------------------
-// W6 MeguNatural root-fix: tactile bounds, preset isolation and spring safety
+// Enhanced preset root-fix: tactile bounds, preset isolation and spring safety
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]

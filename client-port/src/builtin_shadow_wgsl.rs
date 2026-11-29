@@ -3551,7 +3551,7 @@ mod tests {
 }
 
 // ---------------------------------------------------------------------------
-// W6 MeguNatural root-fix: one authority per physical fact
+// Enhanced preset root-fix: one authority per physical fact
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]

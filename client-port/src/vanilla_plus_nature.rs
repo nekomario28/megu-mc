@@ -3507,7 +3507,7 @@ mod tests {
 }
 
 // ---------------------------------------------------------------------------
-// W6 MeguNatural root-fix: wind sway isolation, determinism and NaN safety
+// Enhanced preset root-fix: wind sway isolation, determinism and NaN safety
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
