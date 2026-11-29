@@ -6565,7 +6565,7 @@ impl MapStageGpu {
                 module: &self.module,
                 entry_point: Some("vs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[MAP_STAGE_VERTEX_LAYOUT],
+                buffers: &[Some(MAP_STAGE_VERTEX_LAYOUT)],
             },
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -6599,14 +6599,46 @@ impl MapStageGpu {
         pipeline
     }
 
+    /// Pre-pass preparation for [`Self::record_stages`]: compile/cache the
+    /// pipeline for `target_format` and grow the vertex buffer to the
+    /// largest staged batch. Runs while `&mut self` is still available —
+    /// an open `RenderPass` only holds shared borrows of the renderer.
+    fn prepare_stages(
+        &mut self,
+        device: &wgpu::Device,
+        target_format: wgpu::TextureFormat,
+        stages: &[LiveMapStage],
+    ) {
+        if stages.is_empty() {
+            return;
+        }
+        self.pipeline_for(device, target_format);
+        let needed = stages
+            .iter()
+            .map(|stage| stage.vertices.len() * std::mem::size_of::<MapStageVertex>())
+            .max()
+            .unwrap_or(0);
+        if needed as u64 > self.vertices.size() {
+            let capacity = needed.next_power_of_two();
+            self.vertices = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("map-stage-vertices"),
+                size: capacity as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.vertex_capacity = capacity / std::mem::size_of::<MapStageVertex>();
+        }
+    }
+
     /// Record every staged batch into an already-open `pass` (the
     /// composed world pass or a viewmodel-space pass). `proj` is that
     /// pass's projection — world `view_proj` for scene maps, the
     /// viewmodel projection for first-person maps — and each batch's
     /// MVP is `proj * stage.model`. The vertex buffer grows
-    /// geometrically and is rewritten per batch.
+    /// geometrically in [`Self::prepare_stages`] and is rewritten per
+    /// batch; `&self` only because the pass already holds shared borrows.
     fn record_stages(
-        &mut self,
+        &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         pass: &mut wgpu::RenderPass<'_>,
@@ -6617,7 +6649,12 @@ impl MapStageGpu {
         if stages.is_empty() {
             return;
         }
-        let pipeline = self.pipeline_for(device, target_format);
+        let pipeline = self
+            .pipelines
+            .iter()
+            .find(|(format, _)| *format == target_format)
+            .map(|(_, pipeline)| pipeline.clone())
+            .expect("map-stage pipeline prepared before the pass");
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &self.uniform_bg, &[]);
         for stage in stages {
@@ -6625,16 +6662,10 @@ impl MapStageGpu {
                 continue;
             }
             let bytes = bytemuck::cast_slice(&stage.vertices);
-            if bytes.len() > self.vertices.size() as usize {
-                let capacity = bytes.len().next_power_of_two();
-                self.vertices = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("map-stage-vertices"),
-                    size: capacity as u64,
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-                self.vertex_capacity = capacity / std::mem::size_of::<MapStageVertex>();
-            }
+            assert!(
+                bytes.len() <= self.vertices.size() as usize,
+                "map-stage vertex capacity prepared before the pass"
+            );
             queue.write_buffer(&self.vertices, 0, bytes);
             let mvp = mat4_mul(proj, &stage.model);
             let uniforms = MapStageUniforms {
@@ -6806,7 +6837,7 @@ fn map_pose_matrix(ops: &[MapPoseOp]) -> Mat4 {
         [0.0, 0.0, 0.0, 1.0],
     ];
     fn op_matrix(op: MapPoseOp) -> Mat4 {
-        let (sin, cos) = |deg: f32| {
+        let sin_cos = |deg: f32| {
             let r = deg.to_radians();
             (r.sin(), r.cos())
         };
@@ -6828,7 +6859,7 @@ fn map_pose_matrix(ops: &[MapPoseOp]) -> Mat4 {
             // rotations `viewmodel_pass::HandTransform::then` composes
             // (`RotateX`: y' = c·y − s·z, z' = s·y + c·z, etc.).
             MapPoseOp::RotateX(deg) => {
-                let (s, c) = sin(deg);
+                let (s, c) = sin_cos(deg);
                 [
                     [1.0, 0.0, 0.0, 0.0],
                     [0.0, c, s, 0.0],
@@ -6837,7 +6868,7 @@ fn map_pose_matrix(ops: &[MapPoseOp]) -> Mat4 {
                 ]
             }
             MapPoseOp::RotateY(deg) => {
-                let (s, c) = sin(deg);
+                let (s, c) = sin_cos(deg);
                 [
                     [c, 0.0, -s, 0.0],
                     [0.0, 1.0, 0.0, 0.0],
@@ -6846,7 +6877,7 @@ fn map_pose_matrix(ops: &[MapPoseOp]) -> Mat4 {
                 ]
             }
             MapPoseOp::RotateZ(deg) => {
-                let (s, c) = sin(deg);
+                let (s, c) = sin_cos(deg);
                 [
                     [c, s, 0.0, 0.0],
                     [-s, c, 0.0, 0.0],
@@ -17377,7 +17408,9 @@ impl GpuRenderer {
     fn ensure_post_fx(&mut self, width: u32, height: u32) {
         let size = (width.max(1), height.max(1));
         match &mut self.post_fx {
-            Some(fx) => fx.ensure_size(&self.ctx.device, self.target_format, size),
+            Some(fx) => {
+                fx.ensure_size(&self.ctx.device, self.target_format, size);
+            }
             None => {
                 self.post_fx =
                     Some(PostFxGpu::new(&self.ctx.device, self.target_format, size));
@@ -21063,6 +21096,18 @@ impl GpuRenderer {
         } else {
             Vec::new()
         };
+        // Lazily build the map-stage GPU and pre-size its pipeline/vertex
+        // buffer here: once `pass` opens it holds shared `self` borrows
+        // (`depth_view`, the opaque-terrain `&'a self`), so no `&mut self`
+        // work can happen inside the pass.
+        if !map_stages.is_empty() {
+            if self.map_stage_gpu.is_none() {
+                self.map_stage_gpu = Some(MapStageGpu::new(&self.ctx.device));
+            }
+            if let Some(gpu) = self.map_stage_gpu.as_mut() {
+                gpu.prepare_stages(&self.ctx.device, target.format, &map_stages);
+            }
+        }
         let depth_view = self.depth_view.as_ref().expect("depth ensured");
         let depth_store = self.depth_store_op();
         if depth_store == wgpu::StoreOp::Discard {
@@ -21153,10 +21198,7 @@ impl GpuRenderer {
         // matching vanilla's entity-pass placement closely enough that
         // the paper quad occludes correctly in both directions.
         if !map_stages.is_empty() {
-            if self.map_stage_gpu.is_none() {
-                self.map_stage_gpu = Some(MapStageGpu::new(&self.ctx.device));
-            }
-            if let Some(gpu) = self.map_stage_gpu.as_mut() {
+            if let Some(gpu) = self.map_stage_gpu.as_ref() {
                 gpu.record_stages(
                     &self.ctx.device,
                     &self.ctx.queue,
@@ -21749,7 +21791,14 @@ impl GpuRenderer {
             // Held-map paper draws in the same viewmodel depth space but
             // under the viewmodel projection — batch models are
             // hand-space, so `proj` is `viewmodel_map_projection`, never
-            // the world `view_proj`.
+            // the world `view_proj`. Pipeline/vertex prep runs before the
+            // pass opens, like the composed world pass.
+            if self.map_stage_gpu.is_none() {
+                self.map_stage_gpu = Some(MapStageGpu::new(&self.ctx.device));
+            }
+            if let Some(gpu) = self.map_stage_gpu.as_mut() {
+                gpu.prepare_stages(&self.ctx.device, target_format, &map_stages);
+            }
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("viewmodel-map-stage"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -21773,10 +21822,7 @@ impl GpuRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            if self.map_stage_gpu.is_none() {
-                self.map_stage_gpu = Some(MapStageGpu::new(&self.ctx.device));
-            }
-            if let Some(gpu) = self.map_stage_gpu.as_mut() {
+            if let Some(gpu) = self.map_stage_gpu.as_ref() {
                 gpu.record_stages(
                     &self.ctx.device,
                     &self.ctx.queue,

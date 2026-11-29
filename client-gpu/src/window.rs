@@ -11497,11 +11497,13 @@ impl GpuApp {
         camera: &Camera,
         viewport: [u32; 2],
     ) {
-        // Read before the `live` borrow below: `fov_partial_tick` takes `&self`.
-        let aux_partial_tick = self.fov_partial_tick();
         let Some(live) = &mut self.live else {
             return;
         };
+        // Entity-space aux clocks (the end-crystal beam phase) ride
+        // vanilla's `partialTick` — the session's entity-motion
+        // accumulator fraction, same clock `beacon_beam_yaw` uses.
+        let aux_partial_tick = live.tick_partial();
         let active = self
             .active
             .as_mut()
@@ -15327,8 +15329,8 @@ fn animated_ber_state(
                     facing: bed_facing,
                     is_head,
                 }) => VanillaBerExtendedState::Bed {
-                    is_head,
-                    facing: VanillaBerFacing::from_two_d_data_value(i32::from(bed_facing)),
+                    is_head: *is_head,
+                    facing: VanillaBerFacing::from_two_d_data_value(i32::from(*bed_facing)),
                     dye,
                 },
                 _ => VanillaBerExtendedState::Bed {
@@ -15347,7 +15349,7 @@ fn animated_ber_state(
                 lit,
                 items,
             }) => VanillaBerExtendedState::CampfireFacing {
-                lit,
+                lit: *lit,
                 item_count: items.iter().flatten().count().min(4) as u8,
                 soul: false,
                 facing: VanillaBerFacing::from_two_d_data_value(i32::from(*fire_facing)),
@@ -17425,7 +17427,7 @@ fn hand_transform_mat4(transform: &HandTransform) -> crate::Mat4 {
 fn stage_live_held_map(
     ui: &UiState,
     live: Option<&LiveSession>,
-    assets: Option<&VanillaOfficialExtras>,
+    assets: Option<&crate::vanilla_assets_bridge::VanillaRuntimeAssets>,
     camera_pos: [f32; 3],
     renderer: &mut GpuRenderer,
 ) {
