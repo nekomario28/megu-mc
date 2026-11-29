@@ -86,8 +86,16 @@ pub const NEOFORGE_FROZEN_REGISTRY_CHANNEL: &str = "neoforge:frozen_registry";
 pub const NEOFORGE_FROZEN_REGISTRY_SYNC_START_CHANNEL: &str = "neoforge:frozen_registry_sync_start";
 pub const NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED_CHANNEL: &str =
     "neoforge:frozen_registry_sync_completed";
-pub const FABRIC_REGISTER_CHANNEL: &str = "fabric:register";
-pub const FABRIC_UNREGISTER_CHANNEL: &str = "fabric:unregister";
+/// Fabric's channel-registration payload **is** the vanilla
+/// `minecraft:register` body: `AbstractChanneledNetworkAddon` sends the same
+/// `NUL`-separated channel list Forge/NeoForge's `RegisterPayload` carries, and
+/// `ClientPlayNetworking`/`ServerPlayNetworking` decode it through the vanilla
+/// handler. Fabric API 0.116.x registers no `fabric:register` channel at all,
+/// so inventing one leaves the peer's channel set undecoded.
+pub const FABRIC_REGISTER_CHANNEL: &str = "minecraft:register";
+/// Fabric's unregistration payload, likewise the vanilla
+/// `minecraft:unregister` channel.
+pub const FABRIC_UNREGISTER_CHANNEL: &str = "minecraft:unregister";
 pub const FABRIC_REGISTRY_SYNC_DIRECT_CHANNEL: &str = "fabric:registry/sync/direct";
 pub const FABRIC_REGISTRY_SYNC_COMPLETE_CHANNEL: &str = "fabric:registry/sync/complete";
 pub const FABRIC_OPEN_SCREEN_CHANNEL: &str = "fabric-screen-handler-api-v1:open_screen";
@@ -131,9 +139,10 @@ pub const LOADER_PROTOCOL_CHANNELS: &[&str] = &[
     "neoforge:registry_data_map_sync",
     "neoforge:sync_attachments",
     "neoforge:custom_time_packet",
-    // Fabric API 0.116.15 (upstream and the Forgified/Sinytra port).
-    FABRIC_REGISTER_CHANNEL,
-    FABRIC_UNREGISTER_CHANNEL,
+    // Fabric API 0.116.15 (upstream and the Forgified/Sinytra port). Fabric
+    // registers channels over the *vanilla* `minecraft:register` /
+    // `minecraft:unregister` pair already listed above — there is no
+    // `fabric:*` registration channel.
     FABRIC_REGISTRY_SYNC_DIRECT_CHANNEL,
     FABRIC_REGISTRY_SYNC_COMPLETE_CHANNEL,
     "fabric:attachment_sync_v1",
@@ -3147,8 +3156,27 @@ mod tests {
         }
         assert_eq!(
             LOADER_PROTOCOL_CHANNELS.len(),
-            4 + 21 + 7,
+            4 + 21 + 5,
             "vanilla/common + NeoForge + Fabric channel count"
+        );
+        // Fabric registers and unregisters over the vanilla payloads; the
+        // `fabric:register` / `fabric:unregister` names are invented and were
+        // never on the wire, so nothing may route them as loader protocol.
+        assert_eq!(FABRIC_REGISTER_CHANNEL, "minecraft:register");
+        assert_eq!(FABRIC_UNREGISTER_CHANNEL, "minecraft:unregister");
+        for invented in ["fabric:register", "fabric:unregister"] {
+            assert!(
+                !is_loader_protocol_channel(invented),
+                "{invented} is not a Fabric API channel"
+            );
+        }
+        // The table documents "every channel this crate recognizes"; a repeat
+        // would make the counts above lie.
+        let unique: BTreeSet<&str> = LOADER_PROTOCOL_CHANNELS.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            LOADER_PROTOCOL_CHANNELS.len(),
+            "LOADER_PROTOCOL_CHANNELS repeats an entry"
         );
         assert!(!is_loader_protocol_channel("megu:season_v1"));
         assert_eq!(NEOFORGE_VERSION, "21.1.248");

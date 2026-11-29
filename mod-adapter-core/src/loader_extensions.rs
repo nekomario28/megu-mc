@@ -2981,33 +2981,193 @@ impl JarExtensionReport {
     }
 }
 
+/// Every `[[accessTransformers]] file` a `META-INF/neoforge.mods.toml` (or the
+/// legacy `META-INF/mods.toml`) declares, in declaration order.
+///
+/// The scan reads the two TOML constructs that table actually uses — a
+/// `[[accessTransformers]]` array-of-tables header and a `file = <string>`
+/// pair — over the whole document rather than line by line, because a real
+/// manifest writes paths in all four string forms and puts comments on the
+/// same line as the value:
+///
+/// ```toml
+/// loaderVersion="*"                    # open-ended, a legal FML declaration
+/// [[accessTransformers]]
+/// file="META-INF/accesstransformer.cfg" # trailing comment, not part of the path
+/// [[accessTransformers]]
+/// file='''META-INF/legacy-at.cfg'''
+/// ```
+///
+/// A line-oriented `split('#')` reader truncates a path that contains `#`,
+/// and a reader without multiline support swallows the delimiter and the
+/// following header into the value. Any other table header ends the
+/// `[[accessTransformers]]` section, so a `file` key in `[[mods]]` is never
+/// mistaken for one.
 fn declared_access_transformer_files(toml_bytes: &[u8]) -> Vec<String> {
     let Ok(text) = std::str::from_utf8(toml_bytes) else {
         return Vec::new();
     };
-    let mut in_section = false;
+    let bytes = text.as_bytes();
     let mut out = Vec::new();
-    for raw in text.lines() {
-        let line = raw.split('#').next().unwrap_or("").trim();
-        if line.starts_with("[[") && line.ends_with("]]" ) {
-            in_section = line == "[[accessTransformers]]";
-            continue;
-        }
-        if !in_section {
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        if key.trim() != "file" {
-            continue;
-        }
-        let value = value.trim().trim_matches('"').trim_matches('\'');
-        if !value.is_empty() {
-            out.push(value.to_string());
+    let mut in_section = false;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b' ' | b'\t' | b'\r' | b'\n' => index += 1,
+            b'#' => index = toml_line_end(text, index),
+            b'[' => match toml_table_header(text, index) {
+                Some((name, is_array_of_tables, next)) => {
+                    // Any header closes the previous table; only the
+                    // array-of-tables form can name this section repeatedly.
+                    in_section = is_array_of_tables && name == "accessTransformers";
+                    index = next;
+                }
+                None => index = toml_line_end(text, index),
+            },
+            _ => {
+                let key_start = index;
+                while bytes
+                    .get(index)
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+                {
+                    index += 1;
+                }
+                let key = &text[key_start..index];
+                while matches!(bytes.get(index).copied(), Some(b' ' | b'\t')) {
+                    index += 1;
+                }
+                if bytes.get(index) != Some(&b'=') {
+                    // Not a `key = value` statement; drop the line so a
+                    // malformed member cannot stall the scan.
+                    index = toml_line_end(text, index.max(key_start + 1));
+                    continue;
+                }
+                index += 1;
+                while matches!(bytes.get(index).copied(), Some(b' ' | b'\t')) {
+                    index += 1;
+                }
+                let parsed = toml_string_value(text, index).or_else(|| {
+                    // Not TOML, but real manifests ship an unquoted path; take
+                    // the bare token instead of dropping the declaration.
+                    let start = index;
+                    let mut cursor = index;
+                    while let Some(byte) = bytes.get(cursor).copied() {
+                        if matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | b'#') {
+                            break;
+                        }
+                        cursor += 1;
+                    }
+                    (cursor > start).then(|| (text[start..cursor].to_string(), cursor))
+                });
+                match parsed {
+                    Some((value, next)) => {
+                        let value = value.trim();
+                        if in_section && key == "file" && !value.is_empty() {
+                            out.push(value.to_string());
+                        }
+                        index = next;
+                    }
+                    None => index = toml_line_end(text, index),
+                }
+            }
         }
     }
     out
+}
+
+/// Index of the `\n` that ends the line containing `index`, or the text
+/// length when there is none.
+fn toml_line_end(text: &str, index: usize) -> usize {
+    text[index..]
+        .find('\n')
+        .map(|offset| index + offset)
+        .unwrap_or(text.len())
+}
+
+/// Parse a `[table]` / `[[array.of.tables]]` header at `index` (which points at
+/// `[`): the dotted name, whether it used the array-of-tables form, and the
+/// index of the newline that ends it.
+fn toml_table_header(text: &str, index: usize) -> Option<(String, bool, usize)> {
+    if text.as_bytes().get(index) != Some(&b'[') {
+        return None;
+    }
+    let line_end = toml_line_end(text, index);
+    let line = &text[index..line_end];
+    let line = line.split('#').next().unwrap_or("").trim();
+    let (is_array_of_tables, inner) = match line.strip_prefix("[[").and_then(|s| s.strip_suffix("]]"))
+    {
+        Some(inner) => (true, inner),
+        None => (false, line.strip_prefix('[')?.strip_suffix(']')?),
+    };
+    let name = inner
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .trim()
+        .to_string();
+    Some((name, is_array_of_tables, line_end))
+}
+
+/// Decode one TOML string value starting at `index`, which must point at a
+/// quote: the unescaped content and the index just past the closing delimiter.
+///
+/// Handles the single-line basic (`"…"`) and literal (`'…'`) forms plus the
+/// multiline `"""…"""` / `'''…'''` forms, whose content may span lines and may
+/// contain `#` — a comment never truncates them. Returns `None` for a value
+/// that is not a string or that is unterminated.
+fn toml_string_value(text: &str, index: usize) -> Option<(String, usize)> {
+    let bytes = text.as_bytes();
+    let quote = match bytes.get(index) {
+        Some(&b'"') => b'"',
+        Some(&b'\'') => b'\'',
+        _ => return None,
+    };
+    let multiline = bytes.get(index + 1) == Some(&quote) && bytes.get(index + 2) == Some(&quote);
+    let mut cursor = index + if multiline { 3 } else { 1 };
+    // A multiline string drops the line break that follows the delimiter.
+    if multiline && bytes.get(cursor) == Some(&b'\r') {
+        cursor += 1;
+    }
+    if multiline && bytes.get(cursor) == Some(&b'\n') {
+        cursor += 1;
+    }
+    let mut out = String::new();
+    while cursor < bytes.len() {
+        if multiline {
+            if bytes[cursor] == quote
+                && bytes.get(cursor + 1) == Some(&quote)
+                && bytes.get(cursor + 2) == Some(&quote)
+            {
+                return Some((out, cursor + 3));
+            }
+        } else if bytes[cursor] == quote {
+            return Some((out, cursor + 1));
+        }
+        let ch = text[cursor..].chars().next()?;
+        if !multiline && ch == '\n' {
+            return None;
+        }
+        if ch == '\\' && quote == b'"' {
+            let escaped = text[cursor + 1..].chars().next()?;
+            match escaped {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                // Not an escape this table needs: keep both bytes verbatim
+                // rather than dropping a legal path character.
+                other => {
+                    out.push('\\');
+                    out.push(other);
+                }
+            }
+            cursor += 1 + escaped.len_utf8();
+            continue;
+        }
+        out.push(ch);
+        cursor += ch.len_utf8();
+    }
+    None
 }
 
 fn normalize_archive_member_path(path: &str) -> Option<String> {
@@ -3181,4 +3341,196 @@ pub fn inspect_jar_extensions(
     let entries = modpack::zip_member_list(jar_bytes, display)
         .map_err(|e| err(format!("{display}: {}", e.reason())))?;
     inspect_jar_extensions_with(jar_bytes, display, &entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A 1.21.1 NeoForge manifest as mods really ship it: `loaderVersion="*"`,
+    /// comments after values, a `[[mods]]` table whose own keys must not be
+    /// read as access-transformer declarations, and both quote forms for the
+    /// declared paths.
+    const REAL_WORLD_FML_MANIFEST: &str = r#"modLoader="javafml"
+loaderVersion="*" # open-ended loader line, what 1.21.1 FML mods declare
+license="LGPL-3.0-or-later"
+
+[[mods]]
+modId="examplemod"
+version="1.0.0"
+file="should/not/be/read.cfg" # a `file` key outside the AT table
+
+[[accessTransformers]]
+file="config/example-at.cfg" # trailing comment is not part of the path
+
+[[accessTransformers]]
+file='''config/legacy-at.cfg'''
+"#;
+
+    #[test]
+    fn real_world_fml_manifest_declares_every_access_transformer() {
+        assert_eq!(
+            declared_access_transformer_files(REAL_WORLD_FML_MANIFEST.as_bytes()),
+            vec![
+                "config/example-at.cfg".to_string(),
+                "config/legacy-at.cfg".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn fml_toml_strings_span_lines_and_keep_hash_characters() {
+        // `#` inside a value is content; the old line-oriented `split('#')`
+        // reader truncated it. Multiline literal and basic forms both span
+        // lines, and a later `[[mods]]` table ends the AT section.
+        let manifest = "[[accessTransformers]]\nfile=\"config/at#1.cfg\" # trailing\n\
+                        [[accessTransformers]]\nfile='''config/two\nlines.cfg'''\n\
+                        [[accessTransformers]]\nfile=\"\"\"config/three\nlines.cfg\"\"\"\n\
+                        [[mods]]\nfile=\"ignored.cfg\"\n";
+        assert_eq!(
+            declared_access_transformer_files(manifest.as_bytes()),
+            vec![
+                "config/at#1.cfg".to_string(),
+                "config/two\nlines.cfg".to_string(),
+                "config/three\nlines.cfg".to_string(),
+            ]
+        );
+
+        // Basic strings decode escapes; literal strings keep the backslash.
+        assert_eq!(
+            toml_string_value("\"a\\\"b\"", 0),
+            Some(("a\"b".to_string(), 6))
+        );
+        assert_eq!(
+            toml_string_value("\"\"\"a\nb\"\"\"", 0),
+            Some(("a\nb".to_string(), 9))
+        );
+        assert_eq!(toml_string_value("'a\\tb'", 0), Some(("a\\tb".to_string(), 6)));
+        // Unterminated and non-string values fail closed.
+        assert_eq!(toml_string_value("\"unterminated", 0), None);
+        assert_eq!(toml_string_value("7", 0), None);
+
+        // An unquoted path (not TOML, but shipped in the wild) is still read
+        // rather than dropped; the trailing `#` starts the comment.
+        assert_eq!(
+            declared_access_transformer_files(
+                b"[[accessTransformers]]\nfile=config/bare.cfg # c\n"
+            ),
+            vec!["config/bare.cfg".to_string()]
+        );
+
+        // Whitespace inside a header and a trailing comment are both legal.
+        assert_eq!(
+            toml_table_header("[[ accessTransformers ]] # c\n", 0),
+            Some(("accessTransformers".to_string(), true, 28))
+        );
+        assert_eq!(
+            toml_table_header("[mods]\n", 0),
+            Some(("mods".to_string(), false, 6))
+        );
+        assert_eq!(toml_table_header("not-a-header", 0), None);
+    }
+
+    /// Stored (uncompressed) ZIP with real CRC-32s, so the production
+    /// `modpack::read_zip_member` path accepts it.
+    fn stored_jar(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, data) in entries {
+            let name = name.as_bytes();
+            let crc = megu_core::hash::crc32_ieee(data);
+            let size = data.len() as u32;
+            let offset = out.len() as u32;
+            out.extend(0x0403_4B50u32.to_le_bytes());
+            out.extend(20u16.to_le_bytes());
+            out.extend(0u16.to_le_bytes());
+            out.extend(0u16.to_le_bytes());
+            out.extend(0u16.to_le_bytes());
+            out.extend(0u16.to_le_bytes());
+            out.extend(crc.to_le_bytes());
+            out.extend(size.to_le_bytes());
+            out.extend(size.to_le_bytes());
+            out.extend((name.len() as u16).to_le_bytes());
+            out.extend(0u16.to_le_bytes());
+            out.extend(name);
+            out.extend(*data);
+
+            central.extend(0x0201_4B50u32.to_le_bytes());
+            central.extend(20u16.to_le_bytes());
+            central.extend(20u16.to_le_bytes());
+            central.extend(0u16.to_le_bytes());
+            central.extend(0u16.to_le_bytes());
+            central.extend(0u16.to_le_bytes());
+            central.extend(0u16.to_le_bytes());
+            central.extend(crc.to_le_bytes());
+            central.extend(size.to_le_bytes());
+            central.extend(size.to_le_bytes());
+            central.extend((name.len() as u16).to_le_bytes());
+            central.extend(0u16.to_le_bytes());
+            central.extend(0u16.to_le_bytes());
+            central.extend(0u16.to_le_bytes());
+            central.extend(0u16.to_le_bytes());
+            central.extend(0u32.to_le_bytes());
+            central.extend(offset.to_le_bytes());
+            central.extend(name);
+        }
+        let central_offset = out.len() as u32;
+        out.extend(central);
+        let central_size = out.len() as u32 - central_offset;
+        out.extend(0x0605_4B50u32.to_le_bytes());
+        out.extend(0u16.to_le_bytes());
+        out.extend(0u16.to_le_bytes());
+        out.extend((entries.len() as u16).to_le_bytes());
+        out.extend((entries.len() as u16).to_le_bytes());
+        out.extend(central_size.to_le_bytes());
+        out.extend(central_offset.to_le_bytes());
+        out.extend(0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn fml_manifest_comments_and_multiline_paths_resolve_end_to_end() {
+        let jar = stored_jar(&[
+            (
+                "META-INF/neoforge.mods.toml",
+                REAL_WORLD_FML_MANIFEST.as_bytes(),
+            ),
+            (
+                "config/example-at.cfg",
+                b"public net.minecraft.world.level.block.Block\n".as_slice(),
+            ),
+            (
+                "config/legacy-at.cfg",
+                b"public net.minecraft.world.item.Item\n".as_slice(),
+            ),
+        ]);
+        let report = inspect_jar_extensions(&jar, "fml-1.21.1.jar").expect("extension scan");
+        assert_eq!(
+            report.access_transformer_files,
+            vec![
+                "config/example-at.cfg".to_string(),
+                "config/legacy-at.cfg".to_string(),
+            ]
+        );
+        assert_eq!(report.access_transformers.len(), 2);
+
+        // A declared path the JAR does not ship still fails closed, and the
+        // `[[mods]]` `file` key above is never mistaken for one.
+        let missing = stored_jar(&[
+            (
+                "META-INF/neoforge.mods.toml",
+                REAL_WORLD_FML_MANIFEST.as_bytes(),
+            ),
+            (
+                "config/example-at.cfg",
+                b"public net.minecraft.world.level.block.Block\n".as_slice(),
+            ),
+        ]);
+        let error = inspect_jar_extensions(&missing, "fml-missing.jar").expect_err("missing AT");
+        assert!(
+            error.reason().contains("config/legacy-at.cfg"),
+            "{}",
+            error.reason()
+        );
+    }
 }

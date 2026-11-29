@@ -225,6 +225,35 @@ pub struct RegistryContentIndex {
     pub loot_tables: BTreeSet<String>,
 }
 
+/// First-seen registration order for mod block and item ids.
+///
+/// A `1.21.1` registry hands ids out in the order a mod's `register(...)`
+/// calls run, and a block's `BlockState` ids follow its block's slot. Sorting
+/// ids lexicographically instead gives `a_block` a lower slot than `z_block`
+/// purely because of the name, which desynchronizes every id a mod publishes
+/// by index. This keeps the order the declarations were met in while still
+/// answering set membership for dedup.
+#[derive(Clone, Debug, Default)]
+struct RegistrationOrder {
+    /// Ids in the order they were first met.
+    ids: Vec<String>,
+    /// Membership set, so a repeated declaration keeps its first slot.
+    seen: BTreeSet<String>,
+}
+
+impl RegistrationOrder {
+    /// Record `id`, keeping the position it first appeared at.
+    fn push(&mut self, id: &str) {
+        if self.seen.insert(id.to_string()) {
+            self.ids.push(id.to_string());
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &str> {
+        self.ids.iter().map(String::as_str)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnifiedModRegistryPlan {
     pub base_block_state_id: u32,
@@ -259,6 +288,12 @@ pub enum RegistryPlanError {
 impl UnifiedModRegistryPlan {
     /// Build a deterministic registry from all JARs in an adaptation report.
     ///
+    /// Block and item ids are assigned in **registration order** — the
+    /// `register(...)` call order the JARs' `.class` files list, then the
+    /// order the shipped `data/`+`assets/` declarations were discovered in.
+    /// A name-sorted assignment would renumber every block whose id sorts
+    /// before its registration slot.
+    ///
     /// Blockstate expansion is capped at [`MAX_BLOCK_STATES`] total entries
     /// and per block. Duplicate block declarations are accepted only when
     /// their extracted property tables agree exactly.
@@ -271,17 +306,22 @@ impl UnifiedModRegistryPlan {
         let mut item_names = BTreeSet::<String>::new();
         let mut content = RegistryContentIndex::default();
         let mut bytecode_facts = BTreeMap::<String, BytecodeBlockFacts>::new();
+        let mut block_order = RegistrationOrder::default();
+        let mut item_order = RegistrationOrder::default();
 
         for jar in &report.jars {
             // `.class` property builders are the ground truth for a mod
             // block's light/occlusion facts — harvest them per registered
-            // block id so every expanded state can carry the override.
+            // block id so every expanded state can carry the override. The
+            // class file also lists the `register(...)` calls in call order,
+            // which is the registration order the ids must follow.
             if let Some(scan) = &jar.bytecode_properties {
                 for class in &scan.classes {
                     for record in &class.blocks {
                         let Some(block_id) = record.registration_name.as_deref() else {
                             continue;
                         };
+                        block_order.push(block_id);
                         let props = &record.properties;
                         if props.light_level.is_none() && props.no_occlusion.is_none() {
                             continue;
@@ -292,6 +332,11 @@ impl UnifiedModRegistryPlan {
                                 light_level: props.light_level,
                                 no_occlusion: props.no_occlusion,
                             });
+                    }
+                    for record in &class.items {
+                        if let Some(item_id) = record.registration_name.as_deref() {
+                            item_order.push(item_id);
+                        }
                     }
                 }
             }
@@ -336,9 +381,29 @@ impl UnifiedModRegistryPlan {
                 .extend(jar.data_bundle.loot_tables.keys().cloned());
         }
 
+        // Blocks and items the shipped data proves without a `.class`
+        // registration the extractor could see keep the order they were
+        // discovered in, after every bytecode-registered id.
+        for jar in &report.jars {
+            for block_id in jar.data_bundle.blockstates.keys() {
+                block_order.push(block_id);
+            }
+        }
+        // A block's `BlockItem` carries the block's own id and is registered
+        // with it, so block items follow the block order.
+        for block_id in block_order.iter() {
+            item_order.push(block_id);
+        }
+        for item_id in &item_names {
+            item_order.push(item_id);
+        }
+
         let mut block_states = Vec::new();
         let mut next_state_id = base_block_state_id;
-        for (block_id, mut properties) in blocks {
+        for block_id in block_order.iter().map(String::from) {
+            let Some(mut properties) = blocks.remove(&block_id) else {
+                continue;
+            };
             validate_wire_string(&block_id)?;
             properties.sort_by(|a, b| a.name.cmp(&b.name));
             for pair in properties.windows(2) {
@@ -418,8 +483,10 @@ impl UnifiedModRegistryPlan {
 
         let mut items = BTreeMap::new();
         let mut next_item_id = base_item_id;
-        for item in item_names {
-            validate_wire_string(&item)?;
+        // Only declared items take a slot; a `.class`-visible item the JAR
+        // ships no model or blockstate for is not part of this registry.
+        for item in item_order.iter().filter(|item| item_names.contains(*item)) {
+            validate_wire_string(item)?;
             let item_id = next_item_id;
             next_item_id = next_item_id
                 .checked_add(1)
@@ -427,7 +494,7 @@ impl UnifiedModRegistryPlan {
             if items.len() == MAX_ITEMS {
                 return Err(RegistryPlanError::TooManyItems);
             }
-            items.insert(item_id, item);
+            items.insert(item_id, item.to_string());
         }
 
         let plan = Self {
@@ -778,6 +845,15 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auto_adapter::{
+        AdaptationTier, GenericDataSummary, JarAdaptationResult, ModDataBundle,
+    };
+    use crate::bytecode_property_extractor::{
+        BlockPropertyRecord, ClassPropertyReport, ExtractedBlockProperties, ExtractionStats,
+        JarPropertyScan,
+    };
+    use crate::hard_mod_primitives::EngineCompatDisposition;
+    use crate::mod_router::ModRouteDecision;
 
     fn entry(state_id: u32, block_id: &str, props: &[(&str, &str)]) -> DynamicBlockStateEntry {
         DynamicBlockStateEntry {
@@ -800,6 +876,111 @@ mod tests {
             content: RegistryContentIndex::default(),
             bytecode_facts: BTreeMap::new(),
         }
+    }
+
+    fn registered_block(block_id: &str) -> BlockPropertyRecord {
+        BlockPropertyRecord {
+            key: block_id.to_string(),
+            registration_name: Some(block_id.to_string()),
+            source_method: "registerBlocks".to_string(),
+            properties: ExtractedBlockProperties::default(),
+        }
+    }
+
+    /// One JAR whose `.class` file registers `mymod:z_block` before
+    /// `mymod:a_block`, with both blockstates shipped.
+    fn registration_order_jar(bytecode_order: Option<[&str; 2]>) -> JarAdaptationResult {
+        let mut blockstates = BTreeMap::new();
+        blockstates.insert("mymod:a_block".to_string(), Vec::new());
+        blockstates.insert("mymod:z_block".to_string(), Vec::new());
+        JarAdaptationResult {
+            jar: "order-1.0.jar".to_string(),
+            inferred_mod_id: Some("mymod".to_string()),
+            descriptor: None,
+            tier: AdaptationTier::NativeBundle,
+            route: ModRouteDecision::StandardPipeline,
+            security_threats: Vec::new(),
+            engine_compat: EngineCompatDisposition::StandardModAdapter,
+            audit_notes: Vec::new(),
+            blockers: Vec::new(),
+            mixin_scan: None,
+            culinary: None,
+            dimensions: None,
+            data: GenericDataSummary::default(),
+            bytecode_properties: bytecode_order.map(|[first, second]| JarPropertyScan {
+                classes: vec![ClassPropertyReport {
+                    class_name: "com/example/Blocks".to_string(),
+                    blocks: vec![registered_block(first), registered_block(second)],
+                    items: Vec::new(),
+                    stats: ExtractionStats::default(),
+                }],
+                stats: ExtractionStats::default(),
+                rejected: Vec::new(),
+                rejected_total: 0,
+            }),
+            data_bundle: ModDataBundle {
+                blockstates,
+                ..Default::default()
+            },
+            bundle: None,
+        }
+    }
+
+    fn order_report(bytecode_order: Option<[&str; 2]>) -> ModsDirAdaptationReport {
+        ModsDirAdaptationReport {
+            dir: "mods".to_string(),
+            jars: vec![registration_order_jar(bytecode_order)],
+            non_jar_entries: 0,
+            audit_notes: Vec::new(),
+            dependency_resolution: None,
+            dependency_recovery: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn registry_ids_follow_registration_order_not_name_order() {
+        // `registerBlocks` runs `z_block` first, so it takes the lower id even
+        // though its name sorts after `a_block`.
+        let plan = UnifiedModRegistryPlan::from_auto_adapt(
+            50_000,
+            80_000,
+            &order_report(Some(["mymod:z_block", "mymod:a_block"])),
+        )
+        .expect("registration-order plan");
+        assert_eq!(
+            plan.block_state_id("mymod:z_block", &[]),
+            Some(50_000),
+            "z_block is registered first"
+        );
+        assert_eq!(plan.block_state_id("mymod:a_block", &[]), Some(50_001));
+        assert_eq!(plan.resolve_item(80_000), Some("mymod:z_block"));
+        assert_eq!(plan.resolve_item(80_001), Some("mymod:a_block"));
+        let state_ids: Vec<u32> = plan.block_states.iter().map(|s| s.state_id).collect();
+        assert_eq!(state_ids, vec![50_000, 50_001]);
+        let block_ids: Vec<&str> = plan
+            .block_states
+            .iter()
+            .map(|s| s.block_id.as_str())
+            .collect();
+        assert_eq!(block_ids, vec!["mymod:z_block", "mymod:a_block"]);
+
+        // The reverse registration order flips both ids: the order travels
+        // with the declaration, not with the block name.
+        let flipped = UnifiedModRegistryPlan::from_auto_adapt(
+            50_000,
+            80_000,
+            &order_report(Some(["mymod:a_block", "mymod:z_block"])),
+        )
+        .expect("registration-order plan");
+        assert_eq!(flipped.block_state_id("mymod:a_block", &[]), Some(50_000));
+        assert_eq!(flipped.block_state_id("mymod:z_block", &[]), Some(50_001));
+
+        // No visible `.class` registration: the data order is all that exists,
+        // so the declaration order the bundle was scanned in is kept.
+        let data_only = UnifiedModRegistryPlan::from_auto_adapt(50_000, 80_000, &order_report(None))
+            .expect("data-order plan");
+        assert_eq!(data_only.block_states.len(), 2);
+        assert_eq!(data_only.items.len(), 2);
     }
 
     #[test]

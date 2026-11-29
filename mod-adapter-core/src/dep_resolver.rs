@@ -509,7 +509,15 @@ impl MissingDepQuery {
                 target_mc.to_string(),
             ));
         }
-        let required_range = match dep.version_range.as_deref() {
+        // A blank `versionRange=""` is how many FML manifests spell "any
+        // version" — FML treats it as unbounded, so it must not become an
+        // `InvalidRange` rejection that drops the dependency entirely.
+        let declared_range = dep
+            .version_range
+            .as_deref()
+            .map(str::trim)
+            .filter(|declared| !declared.is_empty());
+        let required_range = match declared_range {
             Some(declared) => VersionRange::parse(declared).map_err(|e| {
                 DepResolveError::InvalidRange {
                     declared: declared.to_string(),
@@ -524,7 +532,7 @@ impl MissingDepQuery {
         Ok(Self {
             requiring_mod_id: dep.mod_id.clone(),
             required_mod_id: dep.required_mod_id.clone(),
-            declared_range: dep.version_range.clone(),
+            declared_range: declared_range.map(str::to_string),
             required_range,
             target_mc_tag: tag.to_string(),
             loaders: modrinth_loaders_for(preferred_loaders),
@@ -1614,6 +1622,86 @@ mod tests {
         // Truncated and non-hex inputs fail closed.
         assert!(parse_sha512_hex(&hex(&digest)[..126]).is_none());
         assert!(parse_sha512_hex(&"z".repeat(128)).is_none());
+    }
+
+    #[test]
+    fn open_ended_fml_version_ranges_resolve_and_match() {
+        // What real `[[dependencies.<modid>]] versionRange=` rows declare:
+        // the wildcard, an open-ended Maven interval, and a half-open one.
+        for declared in ["*", "[21.1,)", "[21.1,22)", "[21.1.0,)"] {
+            let dep = MissingDependency {
+                mod_id: "examplemod".to_string(),
+                required_mod_id: "jei".to_string(),
+                version_range: Some(declared.to_string()),
+            };
+            let query = MissingDepQuery::from_missing_dependency(
+                &dep,
+                "1.21.1",
+                &[ModLoaderKind::NeoForge],
+            )
+            .unwrap_or_else(|error| panic!("{declared} must parse: {error:?}"));
+            assert_eq!(query.declared_range.as_deref(), Some(declared));
+            assert!(
+                query
+                    .required_range
+                    .contains_version_str("21.1.248")
+                    .unwrap_or_else(|error| panic!("{declared}: {error:?}")),
+                "{declared} must admit the shipped NeoForge line"
+            );
+        }
+
+        // An open-ended range has no upper bound, so a later patch line is in.
+        let open = VersionRange::parse("[21.1,)").expect("open-ended Maven range");
+        assert!(open.contains_version_str("21.1.248").unwrap());
+        assert!(open.contains_version_str("21.4.0").unwrap());
+        assert!(!open.contains_version_str("21.0.9").unwrap());
+        // The wildcard admits everything; an undeclared range defaults to it.
+        let wildcard = VersionRange::parse("*").expect("wildcard range");
+        for version in ["1.0.0", "21.1.248", "99.0"] {
+            assert!(wildcard.contains_version_str(version).unwrap(), "{version}");
+        }
+        let undeclared = MissingDependency {
+            mod_id: "examplemod".to_string(),
+            required_mod_id: "jei".to_string(),
+            version_range: None,
+        };
+        let query =
+            MissingDepQuery::from_missing_dependency(&undeclared, "1.21.1", &[ModLoaderKind::Fabric])
+                .expect("undeclared range defaults to the wildcard");
+        assert_eq!(query.declared_range, None);
+        assert!(query.required_range.contains_version_str("0.1").unwrap());
+
+        // `versionRange=""` is the FML spelling of "any version"; it must not
+        // become an invalid-range rejection.
+        let blank = MissingDependency {
+            mod_id: "examplemod".to_string(),
+            required_mod_id: "jei".to_string(),
+            version_range: Some("  ".to_string()),
+        };
+        let query = MissingDepQuery::from_missing_dependency(&blank, "1.21.1", &[ModLoaderKind::NeoForge])
+            .expect("a blank range means any version");
+        assert_eq!(query.declared_range, None);
+        assert!(query.required_range.contains_version_str("21.1.248").unwrap());
+
+        // Malformed ranges still fail closed instead of widening.
+        for declared in ["[21.1,", ">= ", "[]"] {
+            let dep = MissingDependency {
+                mod_id: "examplemod".to_string(),
+                required_mod_id: "jei".to_string(),
+                version_range: Some(declared.to_string()),
+            };
+            assert!(
+                matches!(
+                    MissingDepQuery::from_missing_dependency(
+                        &dep,
+                        "1.21.1",
+                        &[ModLoaderKind::NeoForge]
+                    ),
+                    Err(DepResolveError::InvalidRange { .. })
+                ),
+                "{declared} must be rejected"
+            );
+        }
     }
 
     #[test]
