@@ -345,7 +345,9 @@ impl GpuBackend {
 }
 
 /// FPS-cap slider stops, in order. `0` renders as "Unlimited".
-pub const FPS_CAP_STEPS: [u32; 12] = [30, 60, 120, 144, 165, 240, 280, 320, 360, 480, 600, 0];
+pub const FPS_CAP_STEPS: [u32; 14] = [
+    30, 60, 90, 120, 144, 165, 240, 280, 320, 360, 480, 540, 600, 0,
+];
 /// Smallest accepted custom FPS cap (`0` also means unlimited).
 pub const CUSTOM_FPS_MIN: u32 = 10;
 /// Largest accepted custom FPS cap.
