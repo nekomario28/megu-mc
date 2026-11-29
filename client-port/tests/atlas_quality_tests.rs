@@ -3,8 +3,6 @@
 //! Quality-contract tests for atlas padding fills, vanilla mipmaps and
 //! tile-safe UV rects.
 
-use std::collections::BTreeMap;
-
 use megu_client_mesh::atlas::*;
 
 // ---------------------------------------------------------------------------
@@ -50,9 +48,10 @@ fn mip_px(mip: &AtlasMip, x: u32, y: u32) -> [u8; 4] {
 
 /// Builds the canonical 8x8 test atlas: one 4x4 indexed sprite with
 /// `padding = 2` and the given mode, so the sprite lands at atlas `(2, 2)`
-/// inside an 8x8 cell covering the whole atlas.
+/// inside an 8x8 mip-aligned cell covering the whole atlas.
 fn padded_atlas(mode: PaddingMode) -> PackedAtlas {
     let mut builder = AtlasBuilder::new();
+    builder.set_mip_levels(2).unwrap();
     builder.set_padding(2).unwrap();
     builder.set_padding_mode(mode);
     builder.add("sprite", 4, 4, indexed_rgba()).unwrap();
@@ -216,14 +215,10 @@ fn vanilla_mipmaps_filter_in_pow22_and_always_divide_by_four() {
     for index in [1usize, 3] {
         rgba[index * 4..index * 4 + 4].copy_from_slice(&[255, 255, 255, 255]);
     }
-    let atlas = PackedAtlas {
-        width: 2,
-        height: 2,
-        padding: 0,
-        rgba,
-        placements: BTreeMap::new(),
-    };
-    let mips = build_mipmaps_vanilla(&atlas, 1).unwrap();
+    // The kernel is `MipmapGenerator` for one image, so it is driven with the
+    // image directly: an atlas-wide chain is no longer a thing this crate can
+    // build.
+    let mips = mip_chain_vanilla(2, 2, &rgba, 1).unwrap();
     assert_eq!(mips.len(), 1);
     assert_eq!((mips[0].level, mips[0].width, mips[0].height), (1, 1, 1));
     // No transparent texel at level 0, so this is vanilla's `gammaBlend`
@@ -238,14 +233,7 @@ fn vanilla_mipmaps_filter_in_pow22_and_always_divide_by_four() {
     let mut rgba = vec![0u8; 2 * 2 * 4];
     rgba[0..4].copy_from_slice(&[255, 255, 255, 255]);
     rgba[4..8].copy_from_slice(&[255, 255, 255, 255]);
-    let atlas = PackedAtlas {
-        width: 2,
-        height: 2,
-        padding: 0,
-        rgba,
-        placements: BTreeMap::new(),
-    };
-    let mips = build_mipmaps_vanilla(&atlas, 1).unwrap();
+    let mips = mip_chain_vanilla(2, 2, &rgba, 1).unwrap();
     assert_eq!(mip_px(&mips[0], 0, 0), [186, 186, 186, 186]);
 }
 
@@ -259,14 +247,7 @@ fn vanilla_cutout_mips_darken_by_coverage_and_drop_sparse_foliage() {
         let i = ((y * 8 + x) * 4) as usize;
         rgba[i..i + 4].copy_from_slice(&[0, 200, 0, 255]);
     }
-    let atlas = PackedAtlas {
-        width: 8,
-        height: 8,
-        padding: 0,
-        rgba,
-        placements: BTreeMap::new(),
-    };
-    let mips = build_mipmaps_vanilla(&atlas, 2).unwrap();
+    let mips = mip_chain_vanilla(8, 8, &rgba, 2).unwrap();
 
     // Level 1 keeps all four texels but darkens colour and alpha by
     // coverage: one lit texel of four is a quarter of the pow22 weight.

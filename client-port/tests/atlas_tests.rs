@@ -152,23 +152,21 @@ fn packs_mixed_sizes_with_padding_deterministically() {
 /// The retracted kernels are the negative half of the oracle: exact
 /// sRGB-linear plus alpha weighting kept the colour at 255, and the naive
 /// alpha-weighted mean kept it too, with alpha 128.
+///
+/// Driven through [`mip_chain_vanilla`], which is the kernel's only entry
+/// point: `MipmapGenerator.generateMipLevels` filters one image, and an atlas
+/// is a composite of such chains ([`build_mipmaps_vanilla`]), never a single
+/// filter over the packed pixels.
 #[test]
 fn vanilla_mipmaps_divide_by_four_in_pow22_space() {
-    let mut rgba = [
+    let rgba = [
         [255u8, 255, 255, 255],
         [255, 255, 255, 255],
         [0, 0, 0, 0],
         [0, 0, 0, 0],
     ]
     .concat();
-    let atlas = PackedAtlas {
-        width: 2,
-        height: 2,
-        padding: 0,
-        rgba,
-        placements: BTreeMap::new(),
-    };
-    let mips = build_mipmaps_vanilla(&atlas, 1).unwrap();
+    let mips = mip_chain_vanilla(2, 2, &rgba, 1).unwrap();
     assert_eq!((mips[0].level, mips[0].width, mips[0].height), (1, 1, 1));
     let half_covered = &mips[0].rgba;
     assert_eq!(half_covered, &[186, 186, 186, 186]);
@@ -182,21 +180,14 @@ fn vanilla_mipmaps_divide_by_four_in_pow22_space() {
     // cutoff because the base image has no transparent texel) and lands on
     // the same 186: a gamma-2.2 box filter of sRGB 0 and 255, not the
     // exact-sRGB-linear 188 the retracted kernel produced.
-    rgba = [
+    let rgba = [
         [0u8, 0, 0, 255],
         [255, 255, 255, 255],
         [0, 0, 0, 255],
         [255, 255, 255, 255],
     ]
     .concat();
-    let atlas = PackedAtlas {
-        width: 2,
-        height: 2,
-        padding: 0,
-        rgba,
-        placements: BTreeMap::new(),
-    };
-    let mips = build_mipmaps_vanilla(&atlas, 1).unwrap();
+    let mips = mip_chain_vanilla(2, 2, &rgba, 1).unwrap();
     assert_eq!(mips[0].rgba, [186, 186, 186, 255]);
 }
 
@@ -207,56 +198,67 @@ fn vanilla_mipmaps_divide_by_four_in_pow22_space() {
 /// versus 181 on the single contributing texel.
 #[test]
 fn vanilla_mipmaps_snap_average_alpha_below_96_to_zero() {
-    let single = |alpha: u8| PackedAtlas {
-        width: 2,
-        height: 2,
-        padding: 0,
-        rgba: [
+    let single = |alpha: u8| {
+        [
             [255u8, 255, 255, alpha],
             [0, 0, 0, 0],
             [0, 0, 0, 0],
             [0, 0, 0, 0],
         ]
-        .concat(),
-        placements: BTreeMap::new(),
+        .concat()
     };
 
     // pow22(180) / 4 encodes to 95 -> snapped away; the colour the texel
     // contributed survives untouched, as it does in the jar.
-    let snapped = build_mipmaps_vanilla(&single(180), 1).unwrap();
+    let snapped = mip_chain_vanilla(2, 2, &single(180), 1).unwrap();
     assert_eq!(snapped[0].rgba, [135, 135, 135, 0]);
     // One step up encodes to 96 and is kept.
-    let kept = build_mipmaps_vanilla(&single(181), 1).unwrap();
+    let kept = mip_chain_vanilla(2, 2, &single(181), 1).unwrap();
     assert_eq!(kept[0].rgba, [135, 135, 135, 96]);
     // A fully opaque contributor keeps the half-coverage value instead.
-    let opaque = build_mipmaps_vanilla(&single(255), 1).unwrap();
+    let opaque = mip_chain_vanilla(2, 2, &single(255), 1).unwrap();
     assert_eq!(opaque[0].rgba, [135, 135, 135, 135]);
 }
 
 #[test]
-fn build_mipmaps_vanilla_rejects_overlong_chains_and_malformed_atlases() {
-    let atlas = PackedAtlas {
-        width: 4,
-        height: 4,
-        padding: 0,
-        rgba: vec![0u8; 4 * 4 * 4],
-        placements: BTreeMap::new(),
-    };
+fn mip_chain_vanilla_rejects_overlong_chains_and_malformed_images() {
     // 4x4 supports exactly two halvings (4 -> 2 -> 1).
     assert!(matches!(
-        build_mipmaps_vanilla(&atlas, 3),
+        mip_chain_vanilla(4, 4, &[0u8; 4 * 4 * 4], 3),
         Err(AtlasError::TooManyMipLevels {
             requested: 3,
             max: 2
         })
     ));
-    assert!(build_mipmaps_vanilla(&atlas, 2).is_ok());
-    assert!(build_mipmaps_vanilla(&atlas, 0).unwrap().is_empty());
+    assert!(mip_chain_vanilla(4, 4, &[0u8; 4 * 4 * 4], 2).is_ok());
+    assert!(mip_chain_vanilla(4, 4, &[0u8; 4 * 4 * 4], 0)
+        .unwrap()
+        .is_empty());
+    // An odd edge is a single level: the jar's generator would read outside
+    // the image instead of clamping.
+    assert!(matches!(
+        mip_chain_vanilla(3, 4, &[0u8; 3 * 4 * 4], 1),
+        Err(AtlasError::TooManyMipLevels { requested: 1, max: 0 })
+    ));
 
+    assert!(matches!(
+        mip_chain_vanilla(4, 4, &[0u8; 10], 0),
+        Err(AtlasError::MalformedAtlas { .. })
+    ));
+    // Absurd dimensions must fail closed, never overflow.
+    assert!(matches!(
+        mip_chain_vanilla(u32::MAX, u32::MAX, &[], 0),
+        Err(AtlasError::MalformedAtlas { .. })
+    ));
+}
+
+#[test]
+fn build_mipmaps_vanilla_rejects_hand_damaged_atlases() {
     let malformed = PackedAtlas {
         width: 4,
         height: 4,
         padding: 0,
+        mip_levels: 2,
         rgba: vec![0u8; 10],
         placements: BTreeMap::new(),
     };
@@ -270,6 +272,7 @@ fn build_mipmaps_vanilla_rejects_overlong_chains_and_malformed_atlases() {
         width: u32::MAX,
         height: u32::MAX,
         padding: 0,
+        mip_levels: 0,
         rgba: Vec::new(),
         placements: BTreeMap::new(),
     };
@@ -277,6 +280,42 @@ fn build_mipmaps_vanilla_rejects_overlong_chains_and_malformed_atlases() {
         build_mipmaps_vanilla(&absurd, 0),
         Err(AtlasError::MalformedAtlas { .. })
     ));
+
+    // An atlas packed with no alignment has no chain to composite over, and
+    // says so instead of filtering across sprite borders.
+    let mut unaligned = AtlasBuilder::new();
+    unaligned.add("sprite", 4, 4, solid_rgba(4, 4, [1, 2, 3, 255])).unwrap();
+    let unaligned = unaligned.build().unwrap();
+    assert_eq!(unaligned.max_mip_levels(), 0);
+    assert!(matches!(
+        build_mipmaps_vanilla(&unaligned, 1),
+        Err(AtlasError::TooManyMipLevels { requested: 1, max: 0 })
+    ));
+    assert!(build_mipmaps_vanilla(&unaligned, 0).unwrap().is_empty());
+
+    // The public geometry accessors stay total on the same hand-built atlas:
+    // an out-of-range level and a dimension the slot grid cannot hold
+    // saturate instead of panicking or wrapping.
+    let wild = PackedAtlas {
+        width: 4,
+        height: 4,
+        padding: 8,
+        mip_levels: 40,
+        rgba: vec![0u8; 4 * 4 * 4],
+        placements: BTreeMap::from([(
+            "s".to_string(),
+            SpritePlacement {
+                x: 0,
+                y: 0,
+                width: u32::MAX,
+                height: 4,
+            },
+        )]),
+    };
+    let cell = wild.mip_cell("s").expect("placement present");
+    assert_eq!((cell.x, cell.y, cell.width), (0, 0, u32::MAX));
+    assert_eq!(wild.max_mip_levels(), 0);
+    assert!(wild.mip_cell("missing").is_none());
 }
 
 // ---------------------------------------------------------------------------
@@ -631,6 +670,7 @@ fn blend_frame_pixels_mixes_current_and_next_cells() {
 #[test]
 fn extract_sprite_levels_crops_frames_at_every_mip_level() {
     let mut builder = AtlasBuilder::new();
+    builder.set_mip_levels(4).unwrap();
     builder.set_padding(0).unwrap();
     let mut strip = Vec::with_capacity(16 * 32 * 4);
     for y in 0..32u32 {
@@ -718,6 +758,7 @@ fn animated_frame_mip_levels_carry_vanilla_pow22_content() {
         }
     }
     let mut builder = AtlasBuilder::new();
+    builder.set_mip_levels(4).unwrap();
     builder.set_padding(0).unwrap();
     builder.add("strip", 16, 32, strip).unwrap();
     let atlas = builder.build().unwrap();
@@ -726,6 +767,9 @@ fn animated_frame_mip_levels_carry_vanilla_pow22_content() {
         placement_rect(atlas.placement("strip").unwrap()),
         (0, 0, 16, 32)
     );
+    // 16 and 32 both carry four low zero bits, so vanilla's `stitch` clamp
+    // keeps the requested depth.
+    assert_eq!(atlas.mip_levels, 4);
     assert_eq!(atlas.max_mip_levels(), 4);
 
     let mips = build_mipmaps_vanilla(&atlas, atlas.max_mip_levels()).unwrap();
@@ -761,6 +805,333 @@ fn animated_frame_mip_levels_carry_vanilla_pow22_content() {
     // solid blue because nothing wrote over its cell.
     assert_eq!(upload(0, 4), vec![186, 186, 186, 186]);
     assert_eq!(upload(1, 4), vec![0, 0, 255, 255]);
+}
+
+// ---------------------------------------------------------------------------
+// Mip-aligned slots + per-sprite atlas chain
+// ---------------------------------------------------------------------------
+
+fn buffer_px(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+    let i = ((y * width + x) * 4) as usize;
+    rgba[i..i + 4].try_into().unwrap()
+}
+
+/// Vanilla `Stitcher$Holder`: every sprite's slot is its width and height
+/// rounded up to the next `2^mipLevel` multiple (`smallestFittingMinTexel`),
+/// and every region origin is a sum of those sizes — so both the origin and
+/// the extent of a cell are on the slot grid, which is what keeps a level-`L`
+/// window a pure shift of itself.
+#[test]
+fn mip_cells_are_vanilla_stitcher_slots() {
+    let sprites: [(&str, u32, u32); 5] = [
+        ("block_16", 16, 16),
+        ("wide_32x16", 32, 16),
+        ("odd_10x28", 10, 28),
+        ("tall_16x40", 16, 40),
+        ("tiny_4", 4, 4),
+    ];
+    for mip_levels in [0u32, 1, 3, 4] {
+        let mut builder = AtlasBuilder::new();
+        builder.set_mip_levels(mip_levels).unwrap();
+        builder.set_padding(2).unwrap();
+        for (name, w, h) in sprites {
+            builder
+                .add(name, w, h, solid_rgba(w, h, [7, 8, 9, 255]))
+                .unwrap();
+        }
+        let atlas = builder.build().unwrap();
+        let grid = 1u32 << mip_levels;
+        let mut cells = Vec::new();
+        for (name, w, h) in sprites {
+            let cell = atlas.mip_cell(name).unwrap();
+            // `smallestFittingMinTexel(w + 2 * padding, mip_levels)`.
+            let expect = |dim: u32| {
+                let padded = dim + 4;
+                let low = padded % grid;
+                (padded / grid + u32::from(low != 0)) * grid
+            };
+            assert_eq!(
+                (cell.width, cell.height),
+                (expect(w), expect(h)),
+                "{name} at mip {mip_levels}"
+            );
+            assert_eq!(cell.x % grid, 0, "{name} x off the slot grid");
+            assert_eq!(cell.y % grid, 0, "{name} y off the slot grid");
+            assert_eq!(cell.width % grid, 0, "{name} width off the slot grid");
+            assert_eq!(cell.height % grid, 0, "{name} height off the slot grid");
+            // The placement is the cell inset by the padding border.
+            let p = atlas.placement(name).unwrap();
+            assert_eq!((p.x, p.y), (cell.x + 2, cell.y + 2));
+            assert_eq!((p.width, p.height), (w, h));
+            cells.push((name, cell));
+        }
+        // Cells are disjoint: the packer owns them exclusively.
+        for (i, (name_a, a)) in cells.iter().enumerate() {
+            for (name_b, b) in &cells[i + 1..] {
+                assert!(
+                    !overlaps(
+                        (a.x, a.y, a.width, a.height),
+                        (b.x, b.y, b.width, b.height)
+                    ),
+                    "{name_a} cell {a:?} overlaps {name_b} cell {b:?}"
+                );
+            }
+        }
+    }
+
+    // The alignment setting itself is fail-closed and readable back.
+    let mut builder = AtlasBuilder::new();
+    assert_eq!(builder.mip_levels(), 0);
+    builder.set_mip_levels(MAX_MIP_LEVELS).unwrap();
+    assert_eq!(builder.mip_levels(), MAX_MIP_LEVELS);
+    assert_eq!(
+        builder.set_mip_levels(MAX_MIP_LEVELS + 1),
+        Err(AtlasError::InvalidMipLevels(MAX_MIP_LEVELS + 1))
+    );
+}
+
+/// The defect this pins: with the fixed 2-texel gutter and one chain over the
+/// whole atlas, a level-3 footprint straddles the gap between two sprites, so
+/// the level is an average of both. Red and blue are pure, so any texel that
+/// saw both has a non-zero red *and* a non-zero blue channel — no blend maths
+/// needed to detect it.
+///
+/// Two 16x16 sprites with the production 2-texel gutter is the reachable
+/// shape of the defect: the old cell is 20 texels, which is not a multiple of
+/// the 16-texel slot grid, so the second sprite starts at 22 and its level-3
+/// window overlaps the first's. Gutter-free packing cannot misalign at all,
+/// because vanilla's `stitch` clamp already limits the depth to the grid the
+/// raw dimensions sit on — the gutter is what pushed a cell off it.
+///
+/// With per-sprite chains composited onto `2^mipLevel`-aligned cells the same
+/// atlas (identical dimensions) stays single-sprite at every level, and each
+/// sprite's non-zero texels stay inside its own cell rect.
+#[test]
+fn adjacent_sprites_never_bleed_into_each_other_at_coarse_mips() {
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const BLUE: [u8; 4] = [0, 0, 255, 255];
+    const MIP_LEVELS: u32 = 4;
+
+    // (label, padding, sprites). Case A is the production shape; case B shows
+    // the same defect is the gutter's, not one padding value's — a 1-texel
+    // border puts the second sprite at 17 and breaks the grid the same way.
+    type Case<'a> = (&'a str, u32, &'a [(&'a str, u32, [u8; 4])]);
+    let cases: [Case; 2] = [
+        (
+            "equal 16x16 with a 2-texel gutter",
+            2,
+            &[("red", 16, RED), ("blue", 16, BLUE)],
+        ),
+        (
+            "equal 16x16 with a 1-texel gutter",
+            1,
+            &[("red", 16, RED), ("blue", 16, BLUE)],
+        ),
+    ];
+
+    for (label, padding, sprites) in cases {
+        let mut builder = AtlasBuilder::new();
+        builder.set_mip_levels(MIP_LEVELS).unwrap();
+        builder.set_padding(padding).unwrap();
+        for (name, width, px) in sprites {
+            builder
+                .add(*name, *width, 16, solid_rgba(*width, 16, *px))
+                .unwrap();
+        }
+        let atlas = builder.build().unwrap();
+        let mips = build_mipmaps_vanilla(&atlas, atlas.max_mip_levels()).unwrap();
+        assert_eq!(mips.len(), MIP_LEVELS as usize, "{label}: chain depth");
+
+        // Level 3 and up is where the 2-texel gutter stops covering the
+        // footprint; assert every level anyway, because the composite must
+        // never mix two sprites at any depth.
+        for mip in &mips {
+            for y in 0..mip.height {
+                for x in 0..mip.width {
+                    let px = buffer_px(&mip.rgba, mip.width, x, y);
+                    assert!(
+                        !(px[0] > 0 && px[2] > 0),
+                        "{label}: level {} texel ({x}, {y}) is {px:?}, a red/blue blend",
+                        mip.level
+                    );
+                }
+            }
+        }
+
+        // Self-containment: every lit texel of a colour sits inside that
+        // sprite's own cell rect at that level.
+        for (name, _width, px) in sprites {
+            let cell = atlas.mip_cell(name).unwrap();
+            let channel = if px[0] > 0 { 0 } else { 2 };
+            for mip in &mips {
+                let left = cell.x >> mip.level;
+                let top = cell.y >> mip.level;
+                let right = (cell.x + cell.width) >> mip.level;
+                let bottom = (cell.y + cell.height) >> mip.level;
+                for y in 0..mip.height {
+                    for x in 0..mip.width {
+                        if buffer_px(&mip.rgba, mip.width, x, y)[channel] == 0 {
+                            continue;
+                        }
+                        assert!(
+                            x >= left && x < right && y >= top && y < bottom,
+                            "{label}: {name} texel ({x}, {y}) at level {} escaped \
+                             its cell {left}..{right} x {top}..{bottom}",
+                            mip.level
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The aligned grid must not cost the packer its determinism: same input set
+/// in any insertion order, same bytes, same placements, same mip chain.
+#[test]
+fn mip_aligned_packing_and_chain_are_deterministic() {
+    let sprites: [(&str, u32, u32, [u8; 4]); 4] = [
+        ("a_16", 16, 16, [1, 2, 3, 255]),
+        ("b_32x16", 32, 16, [4, 5, 6, 128]),
+        ("c_8", 8, 8, [7, 8, 9, 255]),
+        ("d_16x24", 16, 24, [10, 11, 12, 200]),
+    ];
+    let build = |reversed: bool| {
+        let mut builder = AtlasBuilder::new();
+        builder.set_mip_levels(4).unwrap();
+        builder.set_padding(2).unwrap();
+        let order: Vec<_> = if reversed {
+            sprites.iter().rev().copied().collect()
+        } else {
+            sprites.to_vec()
+        };
+        for (name, w, h, px) in order {
+            builder.add(name, w, h, solid_rgba(w, h, px)).unwrap();
+        }
+        let atlas = builder.build().unwrap();
+        let mips = build_mipmaps_vanilla(&atlas, atlas.max_mip_levels()).unwrap();
+        (atlas, mips)
+    };
+    let (forward_atlas, forward_mips) = build(false);
+    let (reverse_atlas, reverse_mips) = build(true);
+    assert_eq!(forward_atlas, reverse_atlas);
+    assert_eq!(forward_mips, reverse_mips);
+    // Byte-identical rebuilds, not just equal-by-luck.
+    let (again_atlas, again_mips) = build(false);
+    assert_eq!(forward_atlas.rgba, again_atlas.rgba);
+    assert_eq!(forward_mips, again_mips);
+    assert_eq!(
+        forward_atlas.width * forward_atlas.height,
+        again_atlas.width * again_atlas.height
+    );
+}
+
+/// Vanilla `SpriteLoader.stitch` drops the requested mip level to what the
+/// sprite set can honour: `Mth.log2` of `min(smallest sprite edge, min of
+/// lowestOneBit over the edges)`. A 10x28 sprite in the set caps the whole
+/// atlas at one level, and the atlas reports that instead of handing back a
+/// deeper chain.
+#[test]
+fn mip_depth_clamps_to_the_sprites_shared_lowest_set_bit() {
+    let mut builder = AtlasBuilder::new();
+    builder.set_mip_levels(4).unwrap();
+    builder
+        .add("block_16", 16, 16, solid_rgba(16, 16, [1, 1, 1, 255]))
+        .unwrap();
+    let atlas = builder.clone().build().unwrap();
+    assert_eq!((atlas.mip_levels, atlas.max_mip_levels()), (4, 4));
+
+    // `lowestOneBit(10) == 2`, so `log2(2) == 1`.
+    builder
+        .add("odd_10x28", 10, 28, solid_rgba(10, 28, [2, 2, 2, 255]))
+        .unwrap();
+    let atlas = builder.build().unwrap();
+    assert_eq!(atlas.mip_levels, 4, "alignment stays on the requested grid");
+    assert_eq!(atlas.max_mip_levels(), 1);
+    assert_eq!(build_mipmaps_vanilla(&atlas, 1).unwrap().len(), 1);
+    assert!(matches!(
+        build_mipmaps_vanilla(&atlas, 2),
+        Err(AtlasError::TooManyMipLevels {
+            requested: 2,
+            max: 1
+        })
+    ));
+}
+
+/// Capacity guard for the slot grid: a full block-atlas-sized sprite set at
+/// the production shape (16x16 sprites, 2-texel gutter, `ATLAS_MIP_LEVELS` 4)
+/// still packs inside the default cap and still builds its whole chain.
+///
+/// It also records the cost. 16 + 2 * 2 = 20 texels only fits a 16-texel slot
+/// grid at 32, so each sprite's slot doubles on each axis: the block atlas
+/// spends four times the level-0 area it did under the fixed gutter. That is
+/// the price of "gutter on every side" plus "every cell on the mip grid";
+/// dropping the gutter would return a 16x16 sprite to a 16x16 slot, and is a
+/// separate decision because the terrain shader's `fract` tiling reads it.
+#[test]
+fn full_block_sprite_set_still_packs_within_the_default_cap() {
+    const SPRITES: u32 = 1200;
+    let mut builder = AtlasBuilder::for_blocks();
+    builder.set_mip_levels(4).unwrap();
+    builder.set_padding(2).unwrap();
+    for index in 0..SPRITES {
+        builder
+            .add(
+                format!("block/sprite_{index:04}"),
+                16,
+                16,
+                solid_rgba(16, 16, [index as u8, 32, 64, 255]),
+            )
+            .unwrap();
+    }
+    let atlas = builder.build().unwrap();
+    assert!(atlas.width <= DEFAULT_ATLAS_MAX_DIM);
+    assert!(atlas.height <= DEFAULT_ATLAS_MAX_DIM);
+    assert_eq!(atlas.placements.len(), SPRITES as usize);
+    // 20 texels rounded up to the 16-texel grid.
+    assert_eq!(atlas.mip_cell("block/sprite_0000").unwrap().width, 32);
+    assert_eq!(atlas.max_mip_levels(), 4);
+    let mips = build_mipmaps_vanilla(&atlas, atlas.max_mip_levels()).unwrap();
+    assert_eq!(mips.len(), 4);
+    assert_eq!(
+        (mips[0].width, mips[0].height),
+        (atlas.width / 2, atlas.height / 2)
+    );
+}
+
+/// A sprite whose cell cannot fit the atlas limit fails at `add` time, before
+/// its payload is copied — the aligned cell, not the raw padded rect, is the
+/// thing that has to fit.
+#[test]
+fn mip_aligned_cells_are_checked_against_the_atlas_limit() {
+    // 14 + 2 * 2 = 18 > 16 even before alignment.
+    let mut builder = AtlasBuilder::new();
+    builder.set_max_dim(16).unwrap();
+    builder.set_padding(2).unwrap();
+    assert!(matches!(
+        builder.add("too_wide", 14, 4, solid_rgba(14, 4, [0; 4])),
+        Err(AtlasError::SpriteExceedsAtlas { .. })
+    ));
+
+    // 12 + 2 * 2 = 16 fits exactly and rounds to 16 on the slot grid.
+    let mut builder = AtlasBuilder::new();
+    builder.set_max_dim(16).unwrap();
+    builder.set_padding(2).unwrap();
+    builder.set_mip_levels(4).unwrap();
+    builder
+        .add("fits_16", 12, 12, solid_rgba(12, 12, [0; 4]))
+        .unwrap();
+    assert!(builder.build().is_ok());
+
+    // 13 + 2 * 2 = 17, which rounds up to 32 and cannot fit a 16-texel atlas.
+    let mut builder = AtlasBuilder::new();
+    builder.set_max_dim(16).unwrap();
+    builder.set_padding(2).unwrap();
+    builder.set_mip_levels(4).unwrap();
+    assert!(matches!(
+        builder.add("rounds_past", 13, 12, solid_rgba(13, 12, [0; 4])),
+        Err(AtlasError::SpriteExceedsAtlas { .. })
+    ));
 }
 
 /// A `.mcmeta` document is resolved against the sprite's real geometry, so

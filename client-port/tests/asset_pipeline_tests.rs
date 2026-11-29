@@ -11,7 +11,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use megu_client_mesh::asset_pipeline::{
-    AssetPipelineError, CompiledAssetBundle, ResourcePackLayer, MAX_ASSET_FILE_BYTES,
+    AssetPipelineError, CompiledAssetBundle, ResourcePackLayer, ATLAS_MIP_LEVELS,
+    MAX_ASSET_FILE_BYTES,
 };
 use megu_client_mesh::atlas::AtlasTileRect;
 
@@ -174,19 +175,30 @@ fn overlay_bundle_bakes_atlas_uv_quads_for_variants_and_multipart() {
     // Namespace-less blockstate key was normalized on merge.
     assert!(bundle.blockstates.contains_key("minecraft:testblock"));
     assert!(bundle.blockstates.contains_key("minecraft:fence"));
-    // A vanilla mip chain down to 1x1 exists below the atlas base image.
+    // A vanilla mip chain exists below the atlas base image.
     assert!(!bundle.mipmaps.is_empty());
     assert_eq!(bundle.mipmaps[0].level, 1);
     assert_eq!(bundle.mipmaps[0].width, bundle.atlas.width / 2);
     assert_eq!(bundle.mipmaps[0].height, bundle.atlas.height / 2);
-    // The chain runs the atlas's full mip depth: the last level has a
-    // 1-texel axis (the atlas need not be square).
+    // Depth is vanilla `SpriteLoader.stitch`'s clamp, not the atlas's own
+    // trailing zeros: every sprite here is 16x16, so the shared lowest set
+    // bit is 16 and the chain stops at `2^4` instead of running on to a
+    // 1-texel axis that no sprite could fill.
+    assert_eq!(bundle.atlas.mip_levels, ATLAS_MIP_LEVELS);
+    assert_eq!(bundle.mipmaps.len(), ATLAS_MIP_LEVELS as usize);
     assert_eq!(
         bundle.mipmaps.len(),
         bundle.atlas.max_mip_levels() as usize
     );
     let last = bundle.mipmaps.last().expect("mip chain non-empty");
-    assert_eq!(last.width.min(last.height), 1);
+    assert_eq!(last.level, ATLAS_MIP_LEVELS);
+    assert_eq!(
+        (last.width, last.height),
+        (
+            bundle.atlas.width >> ATLAS_MIP_LEVELS,
+            bundle.atlas.height >> ATLAS_MIP_LEVELS
+        )
+    );
 
     // Rotated variant: y=90 + uvlock must bake through the *override* model.
     let quads = bundle
@@ -296,9 +308,11 @@ fn overlay_bundle_bakes_atlas_uv_quads_for_variants_and_multipart() {
 /// exact-sRGB-linear kernel leaves it.
 #[test]
 fn mipmaps_are_built_with_vanillas_pow22_kernel() {
-    // 2x2 sprite: white, white, transparent, transparent. With padding 2 the
-    // cell is 6x6 so the atlas is 8x8; mip level 1 is 4x4 and texel (1, 1)
-    // covers exactly the sprite's four texels.
+    // 2x2 sprite: white, white, transparent, transparent. `ATLAS_MIP_LEVELS`
+    // rounds the cell — 2 pixels plus the 2-texel border on each side — up to
+    // the 16-texel slot grid, so the atlas is 16x16 and the sprite sits at
+    // (2, 2). Vanilla's `stitch` clamp caps the chain at the sprite's own
+    // lowest set bit (2), i.e. exactly one level: 16x16 -> 8x8.
     let mut rgba = Vec::with_capacity(16);
     for px in [
         [255u8, 255, 255, 255],
@@ -310,12 +324,13 @@ fn mipmaps_are_built_with_vanillas_pow22_kernel() {
     }
     let pack = layer("tiny", &[], &[], &[("minecraft:block/tiny", (2, 2, rgba))]);
     let bundle = CompiledAssetBundle::build(&[pack]).expect("bundle builds");
-    assert_eq!((bundle.atlas.width, bundle.atlas.height), (8, 8));
-    // 8 -> 4 -> 2 -> 1: the full chain down to 1x1.
-    assert_eq!(bundle.mipmaps.len(), 3);
+    assert_eq!((bundle.atlas.width, bundle.atlas.height), (16, 16));
+    assert_eq!(bundle.atlas.max_mip_levels(), 1);
+    assert_eq!(bundle.mipmaps.len(), 1);
     let mip1 = &bundle.mipmaps[0];
-    assert_eq!((mip1.width, mip1.height), (4, 4));
-    // pow22(1) * 2 / 4 = 0.5 and pow(0.5, 1/2.2) * 255 = 186.
+    assert_eq!((mip1.width, mip1.height), (8, 8));
+    // pow22(1) * 2 / 4 = 0.5 and pow(0.5, 1/2.2) * 255 = 186. Level 1's texel
+    // (1, 1) is the footprint over the sprite's own four texels at (2, 2).
     let texel = (mip1.width as usize + 1) * 4;
     assert_eq!(
         &mip1.rgba[texel..texel + 4],

@@ -168,6 +168,7 @@ fn gpu_atlas_uv_tiling_extrusion_and_cascaded_shadow_pixels() {
     renderer.set_render_scale(RenderScalePreset::Native100);
 
     let mut builder = AtlasBuilder::for_blocks();
+    builder.set_mip_levels(4).unwrap();
     builder.set_padding(2).unwrap();
     assert_eq!(builder.padding_mode(), PaddingMode::WrapTile);
     let solid = |rgba: [u8; 4]| rgba.repeat(16 * 16);
@@ -376,6 +377,7 @@ fn gpu_atlas_mcmeta_playback_advances_and_blends() {
         }
     }
     let mut builder = AtlasBuilder::for_blocks();
+    builder.set_mip_levels(4).unwrap();
     builder.set_padding(2).unwrap();
     builder.add("anim_strip", 16, 32, strip).unwrap();
     builder
@@ -508,6 +510,7 @@ fn gpu_atlas_mcmeta_upload_rewrites_every_mip_level_with_vanilla_content() {
         }
     }
     let mut builder = AtlasBuilder::new();
+    builder.set_mip_levels(4).unwrap();
     builder.set_padding(0).unwrap();
     builder.add("strip", 16, 32, strip).unwrap();
     let atlas = builder.build().unwrap();

@@ -11,6 +11,13 @@
 //! deterministic shelf packer: identical inputs always produce a
 //! byte-identical atlas, which keeps texture uploads cache-stable.
 //!
+//! With [`AtlasBuilder::set_mip_levels`] set, every sprite's slot — its
+//! pixels plus the padding border — is rounded up to a `2^mipLevel` multiple,
+//! which is vanilla `Stitcher.smallestFittingMinTexel` and its `Holder`
+//! record. A sprite's cell is therefore self-contained at every level of the
+//! chain that follows: a `pow22` footprint at level `L` never reaches a
+//! neighbour, so no sprite can bleed another's colour at distance.
+//!
 //! The padding border's fill is controlled by [`PaddingMode`], set builder-
 //! wide with [`AtlasBuilder::set_padding_mode`] or per sprite with
 //! [`AtlasBuilder::add_sprite_with_mode`]: [`PaddingMode::Transparent`] (the
@@ -22,14 +29,26 @@
 //! [`AtlasBuilder::for_blocks`] presets [`PaddingMode::WrapTile`] for
 //! tile-safe block atlases.
 //!
-//! [`build_mipmaps_vanilla`] is vanilla `MipmapGenerator.generateMipLevels`:
-//! a 2x2 box filter in `pow(x, 2.2)` space that always divides by four, so a
-//! partially covered cutout texel darkens by its coverage instead of keeping
-//! full brightness, and an average alpha whose gamma-encoded byte lands below
-//! [`VANILLA_MIP_ALPHA_CUTOFF`] snaps to fully transparent. It is the only
-//! mip kernel this crate ships: the earlier alpha-weighted and exact
-//! sRGB-linear variants were retracted because neither is what the reference
-//! jar generates.
+//! [`mip_chain_vanilla`] and [`build_mipmaps_vanilla`] are vanilla's two
+//! mipmap layers, and neither exists without the other:
+//!
+//! * [`mip_chain_vanilla`] is `MipmapGenerator.generateMipLevels` for **one
+//!   image** — a 2x2 box filter in `pow(x, 2.2)` space that always divides by
+//!   four, so a partially covered cutout texel darkens by its coverage
+//!   instead of keeping full brightness, and an average alpha whose
+//!   gamma-encoded byte lands below [`VANILLA_MIP_ALPHA_CUTOFF`] snaps to
+//!   fully transparent.
+//! * [`build_mipmaps_vanilla`] is the **atlas** chain, and vanilla builds it
+//!   by compositing, not by filtering: `SpriteContents.byMipLevel` is one
+//!   independently generated chain per sprite, and `TextureAtlas` level `L`
+//!   is those chains uploaded at `(x >> L, y >> L)`. The composite therefore
+//!   never averages two sprites together, whatever the packer did.
+//!
+//! They are the only mip code this crate ships: the earlier alpha-weighted
+//! and exact sRGB-linear kernels were retracted because neither is what the
+//! reference jar generates, and a single chain over the whole atlas was
+//! retracted because vanilla never builds one — and because it leaked one
+//! sprite into the next until the slots were on a `2^mipLevel` grid.
 //!
 //! [`SpriteAnimation`] is the client-side half of the `.mcmeta` animation
 //! section: it resolves a sprite holding a grid of `frame_w x frame_h` cells
@@ -80,6 +99,11 @@ pub const MAX_ATLAS_DIM: u32 = 16384;
 /// transparent texels on every side of each sprite so mip chains cannot
 /// bleed a neighbour's colours into it.
 pub const MAX_SPRITE_PADDING: u32 = 8;
+
+/// Largest [`AtlasBuilder::set_mip_levels`] value: 14 halvings, the depth at
+/// which even [`MAX_ATLAS_DIM`] reaches a single texel, so no accepted request
+/// can ask for a slot grid wider than the atlas itself.
+pub const MAX_MIP_LEVELS: u32 = 14;
 
 /// Cap on the playback frame table of a [`SpriteAnimation`], and on the
 /// frame-cell grid of one sprite. Legitimate `.mcmeta` files use a handful of
@@ -157,6 +181,9 @@ pub enum AtlasError {
         /// Maximum supported level count.
         max: u32,
     },
+    /// [`AtlasBuilder::set_mip_levels`] was given a value above
+    /// [`MAX_MIP_LEVELS`].
+    InvalidMipLevels(u32),
     /// A [`BakedModelQuad`]'s texture id names no sprite in the atlas.
     TextureNotInAtlas(String),
 }
@@ -204,6 +231,10 @@ impl fmt::Display for AtlasError {
             Self::TooManyMipLevels { requested, max } => write!(
                 f,
                 "{requested} mip levels requested but atlas supports at most {max}"
+            ),
+            Self::InvalidMipLevels(levels) => write!(
+                f,
+                "mip level {levels} outside 0..={MAX_MIP_LEVELS}"
             ),
             Self::TextureNotInAtlas(texture) => {
                 write!(f, "texture {texture:?} is not packed in the atlas")
@@ -303,6 +334,40 @@ fn pow2_floor(dim: u32) -> u32 {
     }
 }
 
+/// Vanilla `Mth.log2(int)`: `31 - Integer.numberOfLeadingZeros(value)`, i.e.
+/// the floor of the base-2 logarithm, and `0` for `1`.
+fn log2_floor(value: u32) -> u32 {
+    31 - value.max(1).leading_zeros()
+}
+
+/// Vanilla `Stitcher.smallestFittingMinTexel(int, int)` (`fxv.a(II)I`):
+/// `(dim >> mipLevel) + (low bits of dim set ? 1 : 0) << mipLevel`, which is
+/// `dim` rounded up to the next multiple of `2^mipLevel`. `Stitcher$Holder`'s
+/// constructor applies it to a sprite's width and height, and every region
+/// origin the stitcher then hands out is a sum of those rounded sizes, so a
+/// slot is always `2^mipLevel`-aligned in both dimensions.
+///
+/// `mip_level` is clamped to [`MAX_MIP_LEVELS`] and the result saturates:
+/// [`PackedAtlas`] fields are public, so a hand-built atlas can carry values
+/// the shift and the multiply would otherwise overflow on.
+fn smallest_fitting_min_texel(dim: u32, mip_level: u32) -> u32 {
+    let mip_level = mip_level.min(MAX_MIP_LEVELS);
+    let low_bits = dim & ((1u32 << mip_level) - 1);
+    (dim >> mip_level)
+        .saturating_add(u32::from(low_bits != 0))
+        .saturating_mul(1u32 << mip_level)
+}
+
+/// The `2^mip_levels`-aligned cell one sprite occupies: its pixels plus the
+/// `padding` border on every side, rounded up like a vanilla `Stitcher` slot.
+/// With `mip_levels == 0` the cell is the sprite's padded rect unchanged.
+///
+/// Saturating: [`PackedAtlas`] fields are public, so a hand-built atlas can
+/// carry a dimension the shift would overflow.
+fn mip_aligned_cell(dim: u32, padding: u32, mip_levels: u32) -> u32 {
+    smallest_fitting_min_texel(dim.saturating_add(2 * padding), mip_levels)
+}
+
 #[derive(Clone, Debug)]
 struct SpriteData {
     width: u32,
@@ -313,11 +378,15 @@ struct SpriteData {
 
 /// How the padding border reserved around a packed sprite is filled.
 ///
-/// The border exists so mipmapped edges cannot bleed a neighbouring
-/// sprite's colours into this one; the mode decides what the border texels
-/// contain. The fill covers the full `1..=padding` border on all four
-/// sides including the four corners. See [`AtlasBuilder::set_padding_mode`]
-/// and [`AtlasBuilder::add_sprite_with_mode`].
+/// The border carries the sprite's own edge outward so a sample just outside
+/// the sprite rect still reads that sprite — which is what `fract`-wrapped
+/// (tiled) UVs and cutout edges need. Vanilla's `Stitcher` slots make the
+/// mip chain self-contained on their own (see
+/// [`AtlasBuilder::set_mip_levels`]), so the border is not the mip-bleed
+/// mechanism; it exists for sampling at the sprite's own edge. The fill
+/// covers the full `1..=padding` border on all four sides including the four
+/// corners. See [`AtlasBuilder::set_padding_mode`] and
+/// [`AtlasBuilder::add_sprite_with_mode`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum PaddingMode {
     /// Fully transparent `(0, 0, 0, 0)` gutter — the historical default.
@@ -341,17 +410,22 @@ pub struct AtlasBuilder {
     max_dim: u32,
     padding: u32,
     padding_mode: PaddingMode,
+    mip_levels: u32,
 }
 
 impl AtlasBuilder {
     /// A builder with [`DEFAULT_ATLAS_MAX_DIM`], no padding and
-    /// [`PaddingMode::Transparent`] gutters.
+    /// [`PaddingMode::Transparent`] gutters. No mip levels are reserved:
+    /// call [`set_mip_levels`](Self::set_mip_levels) with the chain depth the
+    /// consumer will upload, exactly as vanilla passes its `mipmapLevels`
+    /// option to the `Stitcher`.
     pub fn new() -> Self {
         Self {
             sprites: BTreeMap::new(),
             max_dim: DEFAULT_ATLAS_MAX_DIM,
             padding: 0,
             padding_mode: PaddingMode::Transparent,
+            mip_levels: 0,
         }
     }
 
@@ -359,7 +433,8 @@ impl AtlasBuilder {
     /// padding, and [`PaddingMode::WrapTile`] gutter fills so tiled
     /// (`fract`-wrapped) UV sampling continues seamlessly across sprite
     /// edges. Call [`set_padding`](Self::set_padding) to reserve the border
-    /// the mode fills.
+    /// the mode fills, and [`set_mip_levels`](Self::set_mip_levels) for the
+    /// block atlas's chain depth.
     pub fn for_blocks() -> Self {
         Self {
             padding_mode: PaddingMode::WrapTile,
@@ -410,6 +485,29 @@ impl AtlasBuilder {
         self.padding_mode = mode;
     }
 
+    /// Configured mip level: vanilla's `mipmapLevels` option as the
+    /// `Stitcher` receives it.
+    pub fn mip_levels(&self) -> u32 {
+        self.mip_levels
+    }
+
+    /// Sets the mip level every sprite's slot is aligned to: each cell — the
+    /// sprite's pixels plus its padding border — is rounded up to a
+    /// `2^mip_levels` multiple, vanilla `Stitcher.smallestFittingMinTexel`,
+    /// so the cell is self-contained at every level of a chain that deep.
+    ///
+    /// This must be called **before** the sprites are queued or packed; it
+    /// changes the packer's cell sizes, so it cannot be inferred afterwards.
+    /// `0` reserves nothing and leaves the historical tight packing. Must be
+    /// in `0..=MAX_MIP_LEVELS`.
+    pub fn set_mip_levels(&mut self, mip_levels: u32) -> Result<(), AtlasError> {
+        if mip_levels > MAX_MIP_LEVELS {
+            return Err(AtlasError::InvalidMipLevels(mip_levels));
+        }
+        self.mip_levels = mip_levels;
+        Ok(())
+    }
+
     /// Number of queued sprites.
     pub fn len(&self) -> usize {
         self.sprites.len()
@@ -456,14 +554,19 @@ impl AtlasBuilder {
         if width == 0 || height == 0 {
             return Err(AtlasError::ZeroSpriteDimension { name });
         }
-        // Reject sprites that can never fit before touching their payload;
-        // this also bounds width/height to <= MAX_ATLAS_DIM so the length
-        // math below cannot overflow.
+        // Reject sprites that can never fit before touching their payload.
+        // The padded rect is checked in u64 (which also bounds width/height to
+        // <= MAX_ATLAS_DIM, so the aligned-cell math below cannot overflow),
+        // and the short circuit keeps the second half off the huge values.
+        // The slot grid only rounds the cell up, so a sprite that fits tightly
+        // but not once aligned is rejected here rather than at pack time.
         let limit = self.atlas_limit();
         let pad = u64::from(self.padding);
-        let cell_w = u64::from(width) + 2 * pad;
-        let cell_h = u64::from(height) + 2 * pad;
-        if cell_w > u64::from(limit) || cell_h > u64::from(limit) {
+        if u64::from(width) + 2 * pad > u64::from(limit)
+            || u64::from(height) + 2 * pad > u64::from(limit)
+            || mip_aligned_cell(width, self.padding, self.mip_levels) > limit
+            || mip_aligned_cell(height, self.padding, self.mip_levels) > limit
+        {
             return Err(AtlasError::SpriteExceedsAtlas {
                 name,
                 width,
@@ -501,7 +604,10 @@ impl AtlasBuilder {
     ///
     /// Sprites are sorted by `(height desc, width desc, name asc)` and placed
     /// by a first-fit shelf packer, so identical input sets always produce a
-    /// byte-identical atlas regardless of insertion order. Fails closed with
+    /// byte-identical atlas regardless of insertion order. Each placement is
+    /// the sprite's pixels inside its `2^mip_levels`-aligned cell; the cell's
+    /// uncovered texels stay `(0, 0, 0, 0)` and its covered border follows the
+    /// sprite's [`PaddingMode`]. Fails closed with
     /// [`AtlasError::EmptyAtlas`], [`AtlasError::SpriteExceedsAtlas`] or
     /// [`AtlasError::AtlasFull`].
     pub fn build(self) -> Result<PackedAtlas, AtlasError> {
@@ -510,6 +616,7 @@ impl AtlasBuilder {
         }
         let limit = self.atlas_limit();
         let padding = self.padding;
+        let mip_levels = self.mip_levels;
 
         let mut order: Vec<(&String, &SpriteData)> = self.sprites.iter().collect();
         order.sort_by(|a, b| {
@@ -534,8 +641,8 @@ impl AtlasBuilder {
         let mut placed: Vec<(&String, &SpriteData, u32, u32)> = Vec::with_capacity(order.len());
 
         for (name, sprite) in order {
-            let cell_w = sprite.width + 2 * padding;
-            let cell_h = sprite.height + 2 * padding;
+            let cell_w = mip_aligned_cell(sprite.width, padding, mip_levels);
+            let cell_h = mip_aligned_cell(sprite.height, padding, mip_levels);
             if cell_w > limit || cell_h > limit {
                 return Err(AtlasError::SpriteExceedsAtlas {
                     name: name.clone(),
@@ -604,6 +711,7 @@ impl AtlasBuilder {
             width: atlas_w,
             height: atlas_h,
             padding,
+            mip_levels,
             rgba,
             placements,
         })
@@ -681,6 +789,21 @@ pub struct SpritePlacement {
     pub height: u32,
 }
 
+/// The mip-aligned cell one sprite occupies in a [`PackedAtlas`]: its pixels
+/// plus the padding border, on the builder's `2^mip_levels` slot grid. See
+/// [`PackedAtlas::mip_cell`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpriteMipCell {
+    /// Left edge in atlas texels; a multiple of `2^mip_levels`.
+    pub x: u32,
+    /// Top edge in atlas texels; a multiple of `2^mip_levels`.
+    pub y: u32,
+    /// Cell width in texels; a multiple of `2^mip_levels`.
+    pub width: u32,
+    /// Cell height in texels; a multiple of `2^mip_levels`.
+    pub height: u32,
+}
+
 /// Tile-safe sampling sub-rect of one packed sprite, for shaders that wrap
 /// sprite UVs with `fract` (`uv - floor(uv)`) and sample with
 /// `textureSampleGrad`.
@@ -709,7 +832,8 @@ pub struct AtlasTileRect {
 
 /// A finished atlas: power-of-two RGBA8 pixels plus every sprite's pixel
 /// rect. `padding` records the border the builder reserved around each
-/// sprite (0 when disabled).
+/// sprite (0 when disabled) and `mip_levels` the slot alignment the builder
+/// packed to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackedAtlas {
     /// Atlas width in texels; always a power of two, `<= MAX_ATLAS_DIM`.
@@ -718,6 +842,11 @@ pub struct PackedAtlas {
     pub height: u32,
     /// Per-sprite padding border the atlas was built with.
     pub padding: u32,
+    /// The mip level every sprite's cell was aligned to — vanilla's
+    /// `mipmapLevels` as the `Stitcher` received it. `0` means the slots were
+    /// packed tightly with no `2^mipLevel` grid, which also means no chain
+    /// can be composited over them.
+    pub mip_levels: u32,
     /// Row-major RGBA8 texels, `width * height * 4` bytes. Uncovered texels
     /// are `(0, 0, 0, 0)`.
     pub rgba: Vec<u8>,
@@ -729,6 +858,28 @@ impl PackedAtlas {
     /// The pixel rect `name` was packed into, if present.
     pub fn placement(&self, name: &str) -> Option<&SpritePlacement> {
         self.placements.get(name)
+    }
+
+    /// The `2^mip_levels`-aligned cell `name`'s sprite sits in, or `None` when
+    /// it is not packed. This is the region vanilla's `Stitcher` reserves for
+    /// one sprite: the pixels plus the padding border, rounded up to the slot
+    /// grid. Its origin and both dimensions are multiples of
+    /// `2^mip_levels`, which is what makes level `L` of the sprite's chain
+    /// land at `(x >> L, y >> L)` with size `(width >> L, height >> L)` and
+    /// never touch a neighbour.
+    pub fn mip_cell(&self, name: &str) -> Option<SpriteMipCell> {
+        let placement = self.placement(name)?;
+        Some(PackedAtlas::mip_cell_of(placement, self.padding, self.mip_levels))
+    }
+
+    /// [`mip_cell`](Self::mip_cell) for a placement already in hand.
+    fn mip_cell_of(placement: &SpritePlacement, padding: u32, mip_levels: u32) -> SpriteMipCell {
+        SpriteMipCell {
+            x: placement.x.saturating_sub(padding),
+            y: placement.y.saturating_sub(padding),
+            width: mip_aligned_cell(placement.width, padding, mip_levels),
+            height: mip_aligned_cell(placement.height, padding, mip_levels),
+        }
     }
 
     /// Normalized `[u0, v0, u1, v1]` atlas UV rect covering `name`'s sprite,
@@ -763,12 +914,42 @@ impl PackedAtlas {
         })
     }
 
-    /// Maximum mip chain depth: the number of times the smaller atlas
-    /// dimension can be halved before reaching 1 texel.
+    /// Maximum mip chain depth of this atlas, and the value to pass to
+    /// [`build_mipmaps_vanilla`].
+    ///
+    /// Vanilla `SpriteLoader.stitch` drops the requested level to the
+    /// smallest it can honour: `Mth.log2` of `min(smallest sprite edge,
+    /// min over sprites of min(lowestOneBit(w), lowestOneBit(h)))`, with the
+    /// shared term seeded at `1 << mipLevel`. That is why a 10x28 sprite in the
+    /// set caps the whole atlas at one level, and it is why this is a property
+    /// of the packed sprites and not only of the atlas dimensions. The result
+    /// is additionally bounded by the atlas dimensions (a dimension cannot
+    /// halve below 1 texel) and by [`mip_levels`](Self::mip_levels) — an atlas
+    /// packed with no alignment supports no chain at all.
     pub fn max_mip_levels(&self) -> u32 {
-        self.width
+        let requested = self.mip_levels.min(MAX_MIP_LEVELS);
+        let dims = self
+            .width
             .trailing_zeros()
-            .min(self.height.trailing_zeros())
+            .min(self.height.trailing_zeros());
+        if self.placements.is_empty() {
+            return dims.min(requested);
+        }
+        // `$$6` in `stitch`: `1 << mipLevel`, reduced by every sprite whose
+        // own edge carries fewer low zero bits, and never below what the
+        // smallest sprite edge allows.
+        let mut shared = 1u32 << requested;
+        let mut smallest_edge = u32::MAX;
+        for placement in self.placements.values() {
+            smallest_edge = smallest_edge.min(placement.width.min(placement.height));
+            shared = shared.min(
+                (1u32 << placement.width.trailing_zeros().min(31))
+                    .min(1u32 << placement.height.trailing_zeros().min(31)),
+            );
+        }
+        log2_floor(smallest_edge.min(shared))
+            .min(requested)
+            .min(dims)
     }
 
     /// Normalized `[u0, v0, u1, v1]` rect of one placement inside the atlas.
@@ -786,7 +967,9 @@ impl PackedAtlas {
 // Vanilla mipmap generation
 // ---------------------------------------------------------------------------
 
-/// One downsampled mip level of a [`PackedAtlas`].
+/// One downsampled level of a mip chain: an atlas level from
+/// [`build_mipmaps_vanilla`] or a single image's level from
+/// [`mip_chain_vanilla`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AtlasMip {
     /// Mip level index: `1` is half resolution, `levels` is the last.
@@ -896,11 +1079,12 @@ fn blend_mip_texel(footprint: MipFootprint, pow22: &[f32; 256], alpha_blend: boo
 
 /// One 2x2 -> 1x1 downsample step in vanilla's kernel.
 ///
-/// Both source dimensions are even at every level of a [`PackedAtlas`] chain
-/// (`max_mip_levels` is a trailing-zero count, so an odd axis can only ask for
-/// zero levels), which is the same precondition vanilla's generator has: it
-/// reads its four texels through `NativeImage.getPixelRGBA`, which throws
-/// outside the image instead of clamping.
+/// Both source dimensions are even at every level of a chain
+/// ([`mip_chain_vanilla`] only accepts a depth the image's trailing zeros
+/// allow, so an odd axis supports no level at all), which is the same
+/// precondition vanilla's generator has: it reads its four texels through
+/// `NativeImage.getPixelRGBA`, which throws outside the image instead of
+/// clamping.
 fn mip_half_vanilla(
     src_w: u32,
     src_h: u32,
@@ -935,8 +1119,72 @@ fn mip_half_vanilla(
     (dst_w, dst_h, dst)
 }
 
-/// Validates an atlas's pixel buffer and the requested mip depth, shared
-/// by [`build_mipmaps_vanilla`] and the GPU upload guard.
+/// One image's own mip chain: vanilla `SpriteContents.increaseMipLevel` →
+/// `MipmapGenerator.generateMipLevels` (`gqa.a(NativeImage[], int)`), which is
+/// what every `SpriteContents.byMipLevel` holds. `levels` downsampled levels
+/// come back below `width x height` (level 1 is half resolution; the base
+/// image itself is not returned): level k halves level k-1, and the blend
+/// branch is chosen once from the **base** image's `hasTransparentPixel`, then
+/// reused for every level.
+///
+/// This is the kernel half of the pair — one image, no neighbours. The atlas
+/// half is [`build_mipmaps_vanilla`], and vanilla's atlas is a composite of
+/// these chains, never a filter across them. Vanilla's precondition carries
+/// over unchanged: every source dimension must be even at every step, because
+/// the generator reads its four texels through `NativeImage.getPixelRGBA`,
+/// which throws outside the image instead of clamping.
+///
+/// Fails closed with [`AtlasError::MalformedAtlas`] when `rgba` is not
+/// `width * height * 4` bytes, and [`AtlasError::TooManyMipLevels`] when a
+/// dimension would shrink below 1 texel — an odd dimension supports no level
+/// at all, which is why a mip-aligned [`PackedAtlas`] cell is always even.
+pub fn mip_chain_vanilla(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    levels: u32,
+) -> Result<Vec<AtlasMip>, AtlasError> {
+    let expected = u128::from(width) * u128::from(height) * 4;
+    if width == 0 || height == 0 || rgba.len() as u128 != expected {
+        return Err(AtlasError::MalformedAtlas {
+            expected: u64::try_from(expected).unwrap_or(u64::MAX),
+            actual: rgba.len(),
+        });
+    }
+    let max = width.trailing_zeros().min(height.trailing_zeros());
+    if levels > max {
+        return Err(AtlasError::TooManyMipLevels {
+            requested: levels,
+            max,
+        });
+    }
+    let pow22 = pow22_table();
+    // `bl` in the jar is read once from `images[0]` — this image's base — and
+    // reused for every level of this image only, which is the scope a
+    // per-`SpriteContents` chain gives it.
+    let alpha_blend = rgba.as_chunks::<4>().0.iter().any(|px| px[3] == 0);
+    let mut mips: Vec<AtlasMip> = Vec::with_capacity(levels as usize);
+    for level in 1..=levels {
+        let (src_w, src_h, src) = if level == 1 {
+            (width, height, rgba)
+        } else {
+            let prev = &mips[(level - 2) as usize];
+            (prev.width, prev.height, prev.rgba.as_slice())
+        };
+        let (level_w, level_h, level_rgba) =
+            mip_half_vanilla(src_w, src_h, src, &pow22, alpha_blend);
+        mips.push(AtlasMip {
+            level,
+            width: level_w,
+            height: level_h,
+            rgba: level_rgba,
+        });
+    }
+    Ok(mips)
+}
+
+/// Validates an atlas's pixel buffer and the requested mip depth for
+/// [`build_mipmaps_vanilla`].
 fn validate_mip_request(atlas: &PackedAtlas, levels: u32) -> Result<(), AtlasError> {
     // u128 math: `PackedAtlas` fields are public, so a hand-built atlas may
     // carry dimensions whose byte count overflows u64; the comparison must
@@ -958,47 +1206,88 @@ fn validate_mip_request(atlas: &PackedAtlas, levels: u32) -> Result<(), AtlasErr
     Ok(())
 }
 
-/// Generates `levels` downsampled mip levels below the atlas base image
-/// (level 1 is half resolution; the base image itself is not returned), using
-/// vanilla `MipmapGenerator.generateMipLevels` (`gqa.a(NativeImage[], int)`):
-/// level k halves level k-1, and the blend branch is chosen once from the
-/// **base** image's `hasTransparentPixel`, then reused for every level.
+/// Builds the atlas mip chain the way vanilla's `TextureAtlas` gets one: each
+/// packed sprite's [`mip_cell`](PackedAtlas::mip_cell) is cropped out of the
+/// base image, [`mip_chain_vanilla`] builds that cell's chain on its own, and
+/// level `L` of the atlas is every cell's level-`L` chain written at
+/// `(x >> L, y >> L)`.
 ///
-/// **Kernel scope is vanilla; chain scope is not (yet).** Vanilla owns one
-/// chain per `SpriteContents` and its `Stitcher` rounds every slot up to a
-/// `2^mipLevel` multiple, so a footprint never leaves its sprite. Megu packs
-/// with a fixed 2-texel gutter and builds one chain over the whole atlas, so a
-/// coarse footprint can straddle a sprite border and a misaligned sprite
-/// origin shifts its first texel column. That bleed belongs to the per-sprite
-/// regeneration + mip-aligned-slot owner, as does the `DEFAULT_ATLAS_MAX_DIM`
-/// growth cap; this function is the kernel owner only.
+/// The bleed this closes is a *packing* defect: a whole-atlas filter hands one
+/// `pow22` footprint two different sprites whenever the footprint sits on a
+/// border, and truncates a sprite packed at an odd offset in `x >> L`. Mip
+/// alignment ([`AtlasBuilder::set_mip_levels`]) is what removes both, so with
+/// aligned cells a single chain over the atlas would already agree with this
+/// composite — level `L` only ever reads level `L-1` texels from the same
+/// cell, and `SpriteContents.byMipLevel`'s per-sprite `hasTransparentPixel`
+/// flag cannot change a footprint that is entirely inside one sprite.
 ///
-/// Within a sprite's own palette the whole-atlas chain is vanilla-equal,
-/// including the branch choice: a sprite with a transparent texel forces
-/// `hasTransparentPixel` true wherever it is packed, and a fully opaque sprite
-/// is unaffected by a `true` flag because nothing is skipped and a full `4.0`
-/// alpha sum encodes back to 255.
+/// The composite is still the form that ships, for two reasons. It is what the
+/// jar does (`SpriteContents` owns a chain; `TextureAtlas` is a composite of
+/// uploads at `x >> L`, `y >> L`), and it makes the guarantee a property of
+/// this function rather than of the packer's arithmetic: a `PackedAtlas`
+/// whose cells are not on the slot grid — hand-built, or a future tighter
+/// packer — fails closed instead of quietly averaging two sprites. The region
+/// outside the cells stays `(0, 0, 0, 0)`, as it does in vanilla's atlas
+/// (`SpriteContents.upload` writes `width >> L` texels and nothing else).
 ///
-/// Fails closed with [`AtlasError::MalformedAtlas`] on a hand-damaged
-/// [`PackedAtlas`] or [`AtlasError::TooManyMipLevels`] when the chain would
-/// shrink a dimension below 1 texel.
+/// Fails closed with [`AtlasError::MalformedAtlas`] on a hand-damaged atlas
+/// and [`AtlasError::TooManyMipLevels`] for a depth the atlas cannot carry.
 pub fn build_mipmaps_vanilla(
     atlas: &PackedAtlas,
     levels: u32,
 ) -> Result<Vec<AtlasMip>, AtlasError> {
     validate_mip_request(atlas, levels)?;
-    let pow22 = pow22_table();
-    let alpha_blend = atlas.rgba.as_chunks::<4>().0.iter().any(|px| px[3] == 0);
+    // Per-cell chains first, one per sprite: the set vanilla keeps in
+    // `SpriteContents.byMipLevel`.
+    let mut chains: Vec<(u32, u32, Vec<AtlasMip>)> = Vec::with_capacity(atlas.placements.len());
+    for placement in atlas.placements.values() {
+        let cell = PackedAtlas::mip_cell_of(placement, atlas.padding, atlas.mip_levels);
+        let align = 1u32 << atlas.mip_levels.min(MAX_MIP_LEVELS);
+        debug_assert!(
+            atlas.mip_levels == 0
+                || (cell.x.is_multiple_of(align)
+                    && cell.y.is_multiple_of(align)
+                    && cell.width.is_multiple_of(align)
+                    && cell.height.is_multiple_of(align)),
+            "cell {cell:?} is off the {align}-texel slot grid"
+        );
+        let base = crop_rgba(
+            atlas.width,
+            atlas.height,
+            &atlas.rgba,
+            cell.x,
+            cell.y,
+            cell.width,
+            cell.height,
+        );
+        chains.push((
+            cell.x,
+            cell.y,
+            mip_chain_vanilla(cell.width, cell.height, &base, levels)?,
+        ));
+    }
     let mut mips: Vec<AtlasMip> = Vec::with_capacity(levels as usize);
     for level in 1..=levels {
-        // Level 1 downsamples the base atlas; level k downsamples level k-1.
-        let (src_w, src_h, src) = if level == 1 {
-            (atlas.width, atlas.height, atlas.rgba.as_slice())
-        } else {
-            let prev = &mips[(level - 2) as usize];
-            (prev.width, prev.height, prev.rgba.as_slice())
-        };
-        let (width, height, rgba) = mip_half_vanilla(src_w, src_h, src, &pow22, alpha_blend);
+        let width = atlas.width >> level;
+        let height = atlas.height >> level;
+        let mut rgba = vec![0u8; width as usize * height as usize * 4];
+        for (cell_x, cell_y, chain) in &chains {
+            let mip = &chain[(level - 1) as usize];
+            // `x >> L`, not a scaled float: the chain itself was halved `L`
+            // times, and the aligned cell origin makes the shift exact.
+            let dst_x = cell_x >> level;
+            let dst_y = cell_y >> level;
+            let copy_w = mip.width.min(width.saturating_sub(dst_x)) as usize;
+            let copy_h = mip.height.min(height.saturating_sub(dst_y)) as usize;
+            if copy_w == 0 || copy_h == 0 {
+                continue;
+            }
+            for row in 0..copy_h {
+                let src = row * mip.width as usize * 4;
+                let dst = ((dst_y as usize + row) * width as usize + dst_x as usize) * 4;
+                rgba[dst..dst + copy_w * 4].copy_from_slice(&mip.rgba[src..src + copy_w * 4]);
+            }
+        }
         mips.push(AtlasMip {
             level,
             width,
@@ -1550,8 +1839,10 @@ impl SpritePixelLevels {
 }
 
 /// Copies `name`'s pixels out of `atlas` and its mip chain: level 0 from
-/// `atlas.rgba`, then one crop per [`AtlasMip`], each shifted and halved the
-/// way the chain itself was built. `None` when the sprite is not packed.
+/// `atlas.rgba`, then one crop per [`AtlasMip`] at `(x >> L, y >> L)`, which
+/// is where [`build_mipmaps_vanilla`] composited this sprite's own level `L`
+/// — so the result is vanilla `SpriteContents.byMipLevel` for this sprite.
+/// `None` when the sprite is not packed.
 pub fn extract_sprite_levels(
     atlas: &PackedAtlas,
     mips: &[AtlasMip],

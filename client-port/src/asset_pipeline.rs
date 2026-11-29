@@ -28,8 +28,10 @@
 //! border. Sprites that are not fully opaque get [`PaddingMode::ClampEdge`]
 //! gutters (cutout/translucent edges replicate instead of wrapping); fully
 //! opaque sprites keep [`PaddingMode::WrapTile`] so tiled block textures
-//! sample seamlessly. The atlas then gets vanilla's `MipmapGenerator` chain
-//! via [`build_mipmaps_vanilla`].
+//! sample seamlessly. The builder is packed at [`ATLAS_MIP_LEVELS`], so every
+//! sprite's slot is rounded up to that `2^n` grid and the atlas gets vanilla's
+//! per-`SpriteContents` chain via [`build_mipmaps_vanilla`] — one chain per
+//! sprite, composited, never a filter across sprite borders.
 //!
 //! [`CompiledAssetBundle::bake_block_with_uvs`] resolves a block state
 //! through `blockstate::bake_blockstate` (variants, multipart, `x`/`y`,
@@ -66,10 +68,20 @@ use crate::section::Direction;
 /// [`crate::png_decode`] separately bounds the decoded output.
 pub const MAX_ASSET_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
-/// Border reserved around every packed sprite, in texels. Two texels keeps
-/// mip level 1+ samples off neighbouring sprites for the common 16x16 tile
-/// case while staying cheap.
+/// Border reserved around every packed sprite, in texels. The border carries
+/// the sprite's own edge outward for samples that land just outside its rect
+/// (tiled `fract` UVs, cutout edges); mip bleed is the slot alignment's job,
+/// not the border's.
 pub const ATLAS_PADDING_TEXELS: u32 = 2;
+
+/// Mip level the block atlas is packed and chain-built at: vanilla's
+/// `mipmapLevels` option as the `Stitcher` receives it, at its default of 4.
+/// [`AtlasBuilder::set_mip_levels`] rounds every sprite's slot to a
+/// `2^ATLAS_MIP_LEVELS` multiple for it, and
+/// [`PackedAtlas::max_mip_levels`] reports the depth the sprites actually
+/// allow — vanilla `SpriteLoader.stitch` drops the request when a sprite's
+/// edge carries fewer low zero bits, so this is a ceiling, not a promise.
+pub const ATLAS_MIP_LEVELS: u32 = 4;
 
 /// `.rgba` sprite file layout: bytes `0..4` are the little-endian `u32`
 /// width, bytes `4..8` the little-endian `u32` height, and the remaining
@@ -598,10 +610,14 @@ pub struct AtlasBakedQuad {
 /// overlay stack, merged animation tables, and a per-entry failure log.
 #[derive(Clone, Debug)]
 pub struct CompiledAssetBundle {
-    /// Packed block atlas (`padding = ATLAS_PADDING_TEXELS`).
+    /// Packed block atlas (mip-aligned at [`ATLAS_MIP_LEVELS`], `padding =
+    /// ATLAS_PADDING_TEXELS`).
     pub atlas: PackedAtlas,
-    /// Vanilla `MipmapGenerator` chain below the atlas base image (a 2x2 box
-    /// filter in `pow(x, 2.2)` space), down to 1x1.
+    /// Vanilla atlas mip chain below the base image: one `pow(x, 2.2)` box
+    /// filter per `SpriteContents` own chain, composited at `(x >> L, y >> L)`
+    /// ([`build_mipmaps_vanilla`]). Depth is
+    /// [`PackedAtlas::max_mip_levels`], which vanilla's `SpriteLoader.stitch`
+    /// can drop below [`ATLAS_MIP_LEVELS`].
     pub mipmaps: Vec<AtlasMip>,
     /// Merged `namespace:block` -> [`BlockStateDef`], highest-priority-wins.
     pub blockstates: BTreeMap<String, BlockStateDef>,
@@ -713,6 +729,9 @@ impl CompiledAssetBundle {
         }
 
         let mut builder = AtlasBuilder::for_blocks();
+        builder
+            .set_mip_levels(ATLAS_MIP_LEVELS)
+            .map_err(AssetPipelineError::Atlas)?;
         builder
             .set_padding(ATLAS_PADDING_TEXELS)
             .map_err(AssetPipelineError::Atlas)?;

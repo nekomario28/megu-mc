@@ -634,6 +634,7 @@ fn enrich_state_names_expands_properties_in_exact_vanilla_cartesian_order() {
 
 fn tiny_block_atlas(renderer: &mut GpuRenderer) {
     let mut builder = AtlasBuilder::for_blocks();
+    builder.set_mip_levels(4).expect("block atlas mip level");
     let brown = [132, 84, 38, 255].repeat(16 * 16);
     let gray = [120, 120, 124, 255].repeat(16 * 16);
     let poppy = (0usize..16 * 16)

@@ -142,6 +142,7 @@ fn pending_atlas() -> PendingAtlasPixels {
         width: w,
         height: h,
         padding: 0,
+        mip_levels: 4,
         rgba: vec![0xAB; (w * h * 4) as usize],
         placements,
     };
