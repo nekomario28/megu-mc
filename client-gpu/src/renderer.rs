@@ -62,8 +62,9 @@ use megu_core::render_cs::{
     bfs_visible_sections, visible_face_mask_protrusion, BfsScratch, FaceDir, RenderGraph,
     ResourceDesc, SectionRenderMetadata, SectionVisBits,
 };
-use megu_kernel::debug_chords::DebugLine;
+use megu_kernel::debug_chords::{voxel_shape_edges, DebugLine};
 use megu_kernel::entity_interp::SkyFogOutput;
+use megu_kernel::Aabb;
 use megu_ui::draw::{font_atlas_rgba, UiMesh, UiRect, FONT_ATLAS_HEIGHT, FONT_ATLAS_WIDTH};
 use megu_ui::state::{HudMap, HudMapIcon};
 
@@ -4037,6 +4038,11 @@ pub struct GpuRenderer {
     player_position: [f32; 3],
     composite: CompositeGpu,
     debug_line_pipeline: wgpu::RenderPipeline,
+    /// `LineWidth` / `ScreenSize` lanes the outline and debug-line vertex
+    /// stage expands each segment with. Refreshed from the frame's own
+    /// target size before the draw.
+    debug_line_uniform: wgpu::Buffer,
+    debug_line_uniform_bg: wgpu::BindGroup,
     debug_lines: Option<(wgpu::Buffer, u32)>,
     debug_line_vertices: Vec<DebugLineVertex>,
     entity_ber: Option<DynamicGeometryRing>,
@@ -4273,6 +4279,35 @@ pub struct GpuRenderer {
 }
 
 pub const MAX_DEBUG_LINES: usize = 65_536;
+
+/// Vertices each debug-line segment occupies: one quad split into two
+/// triangles. The vertex stage reads the corner as `vertex_index % 6`.
+pub const DEBUG_LINE_QUAD_VERTICES: usize = 6;
+
+/// Screen-space expansion needs triangles; `LineList` is one pixel wide on
+/// every wgpu backend.
+pub const DEBUG_LINE_TOPOLOGY: wgpu::PrimitiveTopology = wgpu::PrimitiveTopology::TriangleList;
+
+/// `group(1)` uniform of the debug-line vertex stage: the line width
+/// `RenderSystem.lineWidth` publishes plus the framebuffer the perpendicular
+/// is measured against.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct DebugLineUniforms {
+    /// `[line width in physical pixels, framebuffer width, framebuffer height, 0]`.
+    pub params: [f32; 4],
+}
+
+/// The width `LineStateShard`'s setup lambda asks for when the render type
+/// carries `OptionalDouble.empty()`:
+/// `RenderSystem.lineWidth(Math.max(2.5F, 2.5F * window.getWidth() / 1920.0F))`.
+/// The linear term keeps 2.5 px per 1920 columns, so the outline scales with the
+/// framebuffer instead of staying a hairline on 4K.
+pub fn debug_line_width_px(framebuffer_width: u32) -> f32 {
+    let scaled = 2.5 * framebuffer_width as f32 / 1920.0;
+    scaled.max(2.5)
+}
+
 const MAX_DYNAMIC_QUADS: usize = 16_384;
 
 /// UV for each corner of a procedural quad in `set_particle_billboards`.
@@ -4397,48 +4432,37 @@ struct Out { @builtin(position) position: vec4<f32> };
 }
 "#;
 
-/// Twelve edges of a block selection AABB, expanded slightly to avoid
-/// z-fighting with the selected block's faces.
-pub fn block_selection_outline_lines(pos: [i32; 3]) -> [DebugLine; 12] {
-    let min = [
-        pos[0] as f32 - 0.002,
-        pos[1] as f32 - 0.002,
-        pos[2] as f32 - 0.002,
-    ];
-    let max = [
-        pos[0] as f32 + 1.002,
-        pos[1] as f32 + 1.002,
-        pos[2] as f32 + 1.002,
-    ];
-    let corners = [
-        [min[0], min[1], min[2]],
-        [max[0], min[1], min[2]],
-        [max[0], min[1], max[2]],
-        [min[0], min[1], max[2]],
-        [min[0], max[1], min[2]],
-        [max[0], max[1], min[2]],
-        [max[0], max[1], max[2]],
-        [min[0], max[1], max[2]],
-    ];
-    let edges = [
-        (0, 1),
-        (1, 2),
-        (2, 3),
-        (3, 0),
-        (4, 5),
-        (5, 6),
-        (6, 7),
-        (7, 4),
-        (0, 4),
-        (1, 5),
-        (2, 6),
-        (3, 7),
-    ];
-    edges.map(|(a, b)| DebugLine {
-        start: corners[a],
-        end: corners[b],
-        rgba: [0, 0, 0, 115],
-    })
+/// The full-voxel shape a block state without an extracted shape falls back
+/// to — the outline Megu drew for every target before the shape data landed.
+const FULL_VOXEL_SHAPE: Aabb = Aabb {
+    min: [0.0; 3],
+    max: [1.0; 3],
+};
+
+/// The block outline's `setColor(0, 0, 0, 0.4f)` byte alpha.
+const SELECTION_OUTLINE_RGBA: [u8; 4] = [0, 0, 0, 115];
+
+/// World-space outline of the targeted block's real selection shape:
+/// `LevelRenderer.renderHitOutline` draws
+/// `state.getShape(level, pos, CollisionContext.of(entity))` through
+/// `renderShape`, whose `VoxelShape.forAllEdges` walk is
+/// [`megu_kernel::debug_chords::voxel_shape_edges`]. `boxes` are that shape in
+/// local voxel coordinates; an empty shape outlines the full voxel.
+pub fn block_selection_outline_lines(pos: [i32; 3], boxes: &[Aabb]) -> Vec<DebugLine> {
+    let origin = [pos[0] as f32, pos[1] as f32, pos[2] as f32];
+    let shape: &[Aabb] = if boxes.is_empty() {
+        std::slice::from_ref(&FULL_VOXEL_SHAPE)
+    } else {
+        boxes
+    };
+    voxel_shape_edges(shape)
+        .into_iter()
+        .map(|(start, end)| DebugLine {
+            start: [start[0] + origin[0], start[1] + origin[1], start[2] + origin[2]],
+            end: [end[0] + origin[0], end[1] + origin[1], end[2] + origin[2]],
+            rgba: SELECTION_OUTLINE_RGBA,
+        })
+        .collect()
 }
 
 /// Encode tightly packed RGBA8 pixels as a PNG without adding a crate
@@ -9224,16 +9248,52 @@ impl GpuRenderer {
             });
         let debug_line_layout =
             ctx.device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("debug-line-uniform-layout"),
+                    entries: &[wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: wgpu::BufferSize::new(
+                                std::mem::size_of::<DebugLineUniforms>() as u64
+                            ),
+                        },
+                        count: None,
+                    }],
+                });
+        let debug_line_uniform = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("debug-line-uniform"),
+            size: std::mem::size_of::<DebugLineUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let debug_line_uniform_bg =
+            ctx.device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("debug-line-uniform-bg"),
+                    layout: &debug_line_layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: debug_line_uniform.as_entire_binding(),
+                    }],
+                });
+        let debug_line_pipeline_layout =
+            ctx.device
                 .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                     label: Some("debug-line-pipeline-layout"),
-                    bind_group_layouts: &[Some(&composite.lit_frame_layout)],
+                    bind_group_layouts: &[
+                        Some(&composite.lit_frame_layout),
+                        Some(&debug_line_layout),
+                    ],
                     immediate_size: 0,
                 });
         let debug_line_pipeline =
             ctx.device
                 .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some("debug-3d-lines"),
-                    layout: Some(&debug_line_layout),
+                    layout: Some(&debug_line_pipeline_layout),
                     vertex: wgpu::VertexState {
                         module: &debug_line_module,
                         entry_point: Some("debug_line_vs"),
@@ -9241,7 +9301,9 @@ impl GpuRenderer {
                         buffers: &[Some(DEBUG_LINE_VERTEX_LAYOUT)],
                     },
                     primitive: wgpu::PrimitiveState {
-                        topology: wgpu::PrimitiveTopology::LineList,
+                        // Each segment is expanded into a screen-space quad by
+                        // the vertex stage; no wgpu backend offers wide lines.
+                        topology: DEBUG_LINE_TOPOLOGY,
                         cull_mode: None,
                         ..wgpu::PrimitiveState::default()
                     },
@@ -9492,6 +9554,8 @@ impl GpuRenderer {
             player_position: [0.0; 3],
             composite,
             debug_line_pipeline,
+            debug_line_uniform,
+            debug_line_uniform_bg,
             debug_lines: None,
             debug_line_vertices: Vec::new(),
             entity_ber: None,
@@ -9625,12 +9689,17 @@ impl GpuRenderer {
 
     /// Upload world-space F3+G/F3+B segments. Invalid segments are omitted,
     /// and uploads are capped to keep remote diagnostics bounded.
+    ///
+    /// Each segment becomes one six-vertex quad and the vertex stage recovers
+    /// the corner from `vertex_index % DEBUG_LINE_QUAD_VERTICES`. `LineList`
+    /// cannot carry a width on any wgpu backend, so the screen-space expansion
+    /// vanilla applies on top of `glLineWidth` happens here instead.
     pub fn set_debug_lines(&mut self, lines: &[DebugLine]) {
         let vertices = &mut self.debug_line_vertices;
         vertices.clear();
-        vertices.reserve(lines.len().min(MAX_DEBUG_LINES) * 2);
+        vertices.reserve(lines.len().min(MAX_DEBUG_LINES) * DEBUG_LINE_QUAD_VERTICES);
         for line in lines {
-            if vertices.len() >= MAX_DEBUG_LINES * 2 {
+            if vertices.len() >= MAX_DEBUG_LINES * DEBUG_LINE_QUAD_VERTICES {
                 break;
             }
             if !line
@@ -9642,14 +9711,13 @@ impl GpuRenderer {
                 continue;
             }
             let color = line.rgba.map(|v| f32::from(v) / 255.0);
-            vertices.push(DebugLineVertex {
-                position: line.start,
-                color,
-            });
-            vertices.push(DebugLineVertex {
-                position: line.end,
-                color,
-            });
+            for _ in 0..DEBUG_LINE_QUAD_VERTICES {
+                vertices.push(DebugLineVertex {
+                    start: line.start,
+                    end: line.end,
+                    color,
+                });
+            }
         }
         self.debug_lines = if vertices.is_empty() {
             None
@@ -9877,10 +9945,12 @@ impl GpuRenderer {
         };
     }
 
-    /// Replace world-space debug lines with the targeted block outline.
-    pub fn set_block_selection(&mut self, pos: Option<[i32; 3]>) {
-        if let Some(pos) = pos {
-            self.set_debug_lines(&block_selection_outline_lines(pos));
+    /// Replace world-space debug lines with the targeted block outline. The
+    /// selection shape travels with the position so a slab, stair or fence
+    /// outlines its real geometry instead of a unit cube.
+    pub fn set_block_selection(&mut self, selection: Option<([i32; 3], &[Aabb])>) {
+        if let Some((pos, boxes)) = selection {
+            self.set_debug_lines(&block_selection_outline_lines(pos, boxes));
         } else {
             self.debug_lines = None;
         }
@@ -17161,7 +17231,7 @@ impl GpuRenderer {
         self.record_translucent_terrain(&mut pass, target, draws);
         self.record_alpha_subworlds(&mut pass, target, draws);
         self.record_shaped_entries(&mut pass, target, draws, true);
-        self.record_particles_and_debug_lines(&mut pass, &target.view_proj, draws);
+        self.record_particles_and_debug_lines(&mut pass, &target.view_proj, target.size, draws);
         drop(pass);
 
         self.direction_buckets_skipped += skipped_buckets;
@@ -17497,6 +17567,7 @@ impl GpuRenderer {
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         view_proj: &Mat4,
+        size: (u32, u32),
         draws: &mut Vec<CompositeDrawUniforms>,
     ) {
         let gpu = &self.composite;
@@ -17583,8 +17654,20 @@ impl GpuRenderer {
 
         let debug_lines = &self.debug_lines;
         if let Some((buffer, count)) = debug_lines {
+            let line = DebugLineUniforms {
+                params: [
+                    debug_line_width_px(size.0),
+                    size.0.max(1) as f32,
+                    size.1.max(1) as f32,
+                    0.0,
+                ],
+            };
+            self.ctx
+                .queue
+                .write_buffer(&self.debug_line_uniform, 0, bytemuck::bytes_of(&line));
             pass.set_pipeline(&self.debug_line_pipeline);
             pass.set_bind_group(0, &gpu.lit_frame_bg, &[]);
+            pass.set_bind_group(1, &self.debug_line_uniform_bg, &[]);
             pass.set_vertex_buffer(0, buffer.slice(..));
             pass.draw(0..*count, 0..1);
         }
@@ -18495,6 +18578,153 @@ mod tests {
             "a fully staged region must emit no run",
         );
         assert!(records.is_empty() && record_coords.is_empty());
+    }
+
+    /// The crosshair outline follows the target's selection shape: a bottom
+    /// slab outlines its half-height box, a stair its step profile, and an
+    /// unshaped state keeps the full-voxel fallback.
+    #[test]
+    fn selection_outline_follows_the_shape_boxes() {
+        let slab = block_selection_outline_lines(
+            [3, 64, -2],
+            &[Aabb {
+                min: [0.0, 0.0, 0.0],
+                max: [1.0, 0.5, 1.0],
+            }],
+        );
+        assert_eq!(slab.len(), 12, "a slab keeps its own 12 edges");
+        assert!(slab.iter().all(|line| line.rgba == [0, 0, 0, 115]));
+        assert!(
+            slab.iter().all(|line| line.start[1] <= 64.5 && line.end[1] <= 64.5),
+            "the slab outline must not reach the full block height: {slab:?}"
+        );
+        assert!(
+            slab.iter()
+                .all(|line| (3.0..=4.0).contains(&line.start[0])),
+            "edges are placed in the targeted cell: {slab:?}"
+        );
+
+        let stair = block_selection_outline_lines(
+            [0, 0, 0],
+            &[
+                Aabb {
+                    min: [0.0, 0.0, 0.0],
+                    max: [1.0, 0.5, 1.0],
+                },
+                Aabb {
+                    min: [0.0, 0.5, 0.5],
+                    max: [1.0, 1.0, 1.0],
+                },
+            ],
+        );
+        assert_eq!(stair.len(), 18, "the stepped union: {stair:?}");
+        assert!(
+            stair
+                .iter()
+                .any(|line| line.start[1] == 1.0 && line.end[1] == 1.0),
+            "the upper step's top face is part of the outline"
+        );
+
+        let full = block_selection_outline_lines([0, 0, 0], &[]);
+        assert_eq!(full.len(), 12, "an unshaped state keeps the full voxel");
+        assert!(
+            full.iter().all(|line| [line.start, line.end]
+                .iter()
+                .all(|point| point.iter().all(|v| (0.0..=1.0).contains(v)))),
+            "the fallback is the unit cube: {full:?}"
+        );
+    }
+
+    /// `LineStateShard` asks for `max(2.5, 2.5 * width / 1920)` physical
+    /// pixels: 2.5 below the reference width and 5 at 3840.
+    #[test]
+    fn debug_line_width_matches_the_vanilla_line_state() {
+        assert_eq!(debug_line_width_px(1280), 2.5);
+        assert_eq!(debug_line_width_px(1920), 2.5);
+        assert_eq!(debug_line_width_px(0), 2.5);
+        assert!((debug_line_width_px(3840) - 5.0).abs() < 1.0e-6);
+        assert!((debug_line_width_px(2560) - 3.333_333_3).abs() < 1.0e-4);
+        assert!(debug_line_width_px(7680) > debug_line_width_px(3840));
+    }
+
+    /// The pipeline feeds the vertex stage two endpoints per segment plus a
+    /// corner index, and the shader mirrors vanilla's screen-space
+    /// perpendicular: the quad is exactly `line_width` physical pixels wide.
+    #[test]
+    fn debug_line_quad_expands_in_screen_space() {
+        assert_eq!(DEBUG_LINE_TOPOLOGY, wgpu::PrimitiveTopology::TriangleList);
+        assert_eq!(DEBUG_LINE_QUAD_VERTICES, 6);
+        assert_eq!(
+            std::mem::size_of::<DebugLineVertex>(),
+            40,
+            "start + end + color, no padding"
+        );
+        let attrs = DEBUG_LINE_VERTEX_LAYOUT.attributes;
+        assert_eq!(DEBUG_LINE_VERTEX_LAYOUT.step_mode, wgpu::VertexStepMode::Vertex);
+        assert_eq!(attrs.len(), 3, "both endpoints travel per vertex");
+        assert_eq!(
+            attrs
+                .iter()
+                .map(|attribute| (attribute.shader_location, attribute.offset))
+                .collect::<Vec<_>>(),
+            [(0, 0), (1, 12), (2, 24)]
+        );
+        assert_eq!(attrs[0].format, wgpu::VertexFormat::Float32x3);
+        assert_eq!(attrs[1].format, wgpu::VertexFormat::Float32x3);
+        assert_eq!(attrs[2].format, wgpu::VertexFormat::Float32x4);
+
+        // CPU mirror of `debug_line_vs`: a horizontal NDC segment at 3840x2160
+        // must come out `line_width` pixels tall and unchanged in length.
+        let width = debug_line_width_px(3840);
+        let screen = [3840.0f32, 2160.0];
+        let start = [-0.5f32, 0.0f32];
+        let end = [0.5f32, 0.0f32];
+        let delta = [
+            (end[0] - start[0]) * screen[0],
+            (end[1] - start[1]) * screen[1],
+        ];
+        let length = delta[0].hypot(delta[1]);
+        let direction = [delta[0] / length, delta[1] / length];
+        let perpendicular = [-direction[1], direction[0]];
+        let corners = [
+            [0.0f32, -1.0f32],
+            [0.0, 1.0],
+            [1.0, -1.0],
+            [1.0, -1.0],
+            [1.0, 1.0],
+            [0.0, 1.0],
+        ];
+        let pixels: Vec<[f32; 2]> = corners
+            .iter()
+            .map(|corner| {
+                let base = if corner[0] > 0.5 { end } else { start };
+                let offset = [
+                    perpendicular[0] * (corner[1] * width / screen[0]),
+                    perpendicular[1] * (corner[1] * width / screen[1]),
+                ];
+                let ndc = [base[0] + offset[0], base[1] + offset[1]];
+                [ndc[0] * screen[0] * 0.5, ndc[1] * screen[1] * 0.5]
+            })
+            .collect();
+        let span = pixels[1][1] - pixels[0][1];
+        assert!(
+            (span.abs() - width).abs() < 1.0e-3,
+            "quad must be {width} px wide, got {span}"
+        );
+        assert!((pixels[0][0] - start[0] * screen[0] * 0.5).abs() < 1.0e-3);
+        assert!((pixels[2][0] - end[0] * screen[0] * 0.5).abs() < 1.0e-3);
+
+        for anchor in [
+            "@group(1) @binding(0) var<uniform> line: LineUniforms;",
+            "const LINE_CORNERS: array<vec2<f32>, 6>",
+            "LINE_CORNERS[index % 6u]",
+            "corner.y * line.params.x / screen",
+        ] {
+            assert!(
+                DEBUG_LINE_WGSL.contains(anchor),
+                "debug-line WGSL anchor missing: {anchor}"
+            );
+        }
     }
 }
 

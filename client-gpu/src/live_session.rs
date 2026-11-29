@@ -8195,42 +8195,9 @@ impl LiveSession {
             match self.world.get_block_state(x, y, z) {
                 Some(0) | None => RayBlockShapes::default(),
                 Some(state) => {
-                    let mut world_boxes = Vec::new();
-                    self.world
-                        .blocks
-                        .push_collision_aabbs(state, x, y, z, &mut world_boxes);
-                    let mut boxes: Vec<Aabb> = world_boxes
-                        .into_iter()
-                        .filter_map(|bounds| {
-                            // Collision bounds can exceed the voxel vertically
-                            // (notably fences/walls). Selection outlines remain
-                            // clipped to the voxel cell even when the collision
-                            // shape extends upward for entity movement.
-                            let min = [
-                                bounds.min[0] - f64::from(x),
-                                bounds.min[1] - f64::from(y),
-                                bounds.min[2] - f64::from(z),
-                            ];
-                            let max = [
-                                bounds.max[0] - f64::from(x),
-                                bounds.max[1] - f64::from(y),
-                                bounds.max[2] - f64::from(z),
-                            ];
-                            let min = min.map(|v| v.clamp(0.0, 1.0));
-                            let max = max.map(|v| v.clamp(0.0, 1.0));
-                            (min[0] < max[0] && min[1] < max[1] && min[2] < max[2])
-                                .then_some(Aabb { min, max })
-                        })
-                        .collect();
-                    if boxes.is_empty() {
-                        boxes = selection_fallback_boxes(
-                            state_block_name(&self.world, self.mod_registry.as_ref(), state)
-                                .unwrap_or(""),
-                        );
-                    }
                     let fluid = self.world.fluid_cell_at(x, y, z);
                     RayBlockShapes {
-                        boxes,
+                        boxes: self.selection_shape_boxes(state, [x, y, z]),
                         is_fluid: fluid.kind.is_some(),
                         is_fluid_source: fluid.kind.is_some()
                             && fluid.amount == 8
@@ -8239,6 +8206,55 @@ impl LiveSession {
                 }
             }
         })
+    }
+
+    /// The selection shape of the block at `pos` in local voxel coordinates —
+    /// the geometry `LevelRenderer.renderHitOutline` hands to `renderShape`.
+    pub fn block_selection_shape(&self, pos: [i32; 3]) -> Vec<Aabb> {
+        match self.world.get_block_state(pos[0], pos[1], pos[2]) {
+            Some(0) | None => Vec::new(),
+            Some(state) => self.selection_shape_boxes(state, pos),
+        }
+    }
+
+    /// `state.getShape(level, pos, CollisionContext.of(cameraEntity))` in local
+    /// voxel coordinates: the state's collision boxes clipped into the cell,
+    /// or the extracted per-block shape when the state carries none.
+    fn selection_shape_boxes(&self, state: u32, pos: [i32; 3]) -> Vec<Aabb> {
+        let [x, y, z] = pos;
+        let mut world_boxes = Vec::new();
+        self.world
+            .blocks
+            .push_collision_aabbs(state, x, y, z, &mut world_boxes);
+        let mut boxes: Vec<Aabb> = world_boxes
+            .into_iter()
+            .filter_map(|bounds| {
+                // Collision bounds can exceed the voxel vertically
+                // (notably fences/walls). Selection outlines remain
+                // clipped to the voxel cell even when the collision
+                // shape extends upward for entity movement.
+                let min = [
+                    bounds.min[0] - f64::from(x),
+                    bounds.min[1] - f64::from(y),
+                    bounds.min[2] - f64::from(z),
+                ];
+                let max = [
+                    bounds.max[0] - f64::from(x),
+                    bounds.max[1] - f64::from(y),
+                    bounds.max[2] - f64::from(z),
+                ];
+                let min = min.map(|v| v.clamp(0.0, 1.0));
+                let max = max.map(|v| v.clamp(0.0, 1.0));
+                (min[0] < max[0] && min[1] < max[1] && min[2] < max[2])
+                    .then_some(Aabb { min, max })
+            })
+            .collect();
+        if boxes.is_empty() {
+            boxes = selection_fallback_boxes(
+                state_block_name(&self.world, self.mod_registry.as_ref(), state).unwrap_or(""),
+            );
+        }
+        boxes
     }
 
     /// Vanilla fluid clipping for the held item: empty buckets target liquid

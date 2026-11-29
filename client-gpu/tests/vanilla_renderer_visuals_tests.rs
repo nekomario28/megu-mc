@@ -18,12 +18,26 @@ use megu_client_gpu::Camera;
 use megu_client_mesh::RenderBackendPreference;
 
 #[test]
-fn selection_outline_is_a_twelve_edge_inflated_box() {
-    let lines = block_selection_outline_lines([2, 3, 4]);
-    assert_eq!(lines.len(), 12);
-    assert!(lines.iter().all(|line| line.rgba == [0, 0, 0, 115]));
-    assert!(lines.iter().any(|line| line.start[0] < 2.0));
-    assert!(lines.iter().any(|line| line.end[1] > 4.0));
+fn selection_outline_follows_the_targeting_shape() {
+    let slab = block_selection_outline_lines(
+        [2, 3, 4],
+        &[megu_kernel::Aabb {
+            min: [0.0, 0.0, 0.0],
+            max: [1.0, 0.5, 1.0],
+        }],
+    );
+    assert_eq!(slab.len(), 12);
+    assert!(slab.iter().all(|line| line.rgba == [0, 0, 0, 115]));
+    assert!(slab.iter().any(|line| line.start[0] == 2.0));
+    assert!(slab.iter().any(|line| line.end[1] == 3.5));
+
+    let unshaped = block_selection_outline_lines([2, 3, 4], &[]);
+    assert_eq!(unshaped.len(), 12, "an unshaped state keeps the full voxel");
+    assert!(
+        unshaped
+            .iter()
+            .all(|line| line.start[1] >= 3.0 && line.end[1] <= 4.0)
+    );
 }
 
 #[test]

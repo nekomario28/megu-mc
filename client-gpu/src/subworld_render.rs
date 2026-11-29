@@ -301,24 +301,31 @@ pub const LIT_VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBuf
     attributes: &LIT_VERTEX_ATTRS,
 };
 
-/// World-space debug overlays share the composed frame's view-projection uniform.
+/// One screen-space-expanded debug segment. Every vertex of a segment carries
+/// both endpoints; the vertex stage builds the quad from `vertex_index % 6`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct DebugLineVertex {
-    pub position: [f32; 3],
+    pub start: [f32; 3],
+    pub end: [f32; 3],
     pub color: [f32; 4],
 }
 
-const DEBUG_LINE_ATTRS: [wgpu::VertexAttribute; 2] = [
+const DEBUG_LINE_ATTRS: [wgpu::VertexAttribute; 3] = [
     wgpu::VertexAttribute {
         format: wgpu::VertexFormat::Float32x3,
         offset: 0,
         shader_location: 0,
     },
     wgpu::VertexAttribute {
-        format: wgpu::VertexFormat::Float32x4,
+        format: wgpu::VertexFormat::Float32x3,
         offset: 12,
         shader_location: 1,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x4,
+        offset: 24,
+        shader_location: 2,
     },
 ];
 
@@ -339,18 +346,53 @@ struct FrameUniforms {
 };
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
 
+// `LineStateShard`: `.x` is the logical width `RenderSystem.lineWidth`
+// publishes (max(2.5, 2.5 * window width / 1920)), `.yz` the framebuffer.
+struct LineUniforms { params: vec4<f32> };
+@group(1) @binding(0) var<uniform> line: LineUniforms;
+
 struct LineInput {
-    @location(0) position: vec3<f32>,
-    @location(1) color: vec4<f32>,
+    @location(0) start: vec3<f32>,
+    @location(1) end: vec3<f32>,
+    @location(2) color: vec4<f32>,
 };
 struct LineOutput {
     @builtin(position) clip: vec4<f32>,
     @location(0) color: vec4<f32>,
 };
+
+// (along, side) per quad vertex: two triangles, six vertices per segment.
+const LINE_CORNERS: array<vec2<f32>, 6> = array<vec2<f32>, 6>(
+    vec2<f32>(0.0, -1.0), vec2<f32>(0.0, 1.0), vec2<f32>(1.0, -1.0),
+    vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 1.0),
+);
+
 @vertex
-fn debug_line_vs(input: LineInput) -> LineOutput {
+fn debug_line_vs(input: LineInput, @builtin(vertex_index) index: u32) -> LineOutput {
+    let clip_start = frame.view_proj * vec4<f32>(input.start, 1.0);
+    let clip_end = frame.view_proj * vec4<f32>(input.end, 1.0);
+    let screen = max(line.params.yz, vec2<f32>(1.0));
+    let w_start = select(clip_start.w, 1.0, abs(clip_start.w) < 1e-6);
+    let w_end = select(clip_end.w, 1.0, abs(clip_end.w) < 1e-6);
+    // `rendertype_lines.vsh`: the perpendicular is measured after projecting
+    // both endpoints into screen space, so a segment keeps its width whatever
+    // its depth or orientation.
+    let screen_delta = (clip_end.xy / w_end - clip_start.xy / w_start) * screen;
+    let projected = length(screen_delta);
+    // A zero-length segment divides by 1 instead of normalising a zero vector,
+    // collapsing its quad to no fragments rather than to an infinite offset.
+    let direction = screen_delta / select(projected, 1.0, projected <= 1e-6);
+    let perpendicular = vec2<f32>(-direction.y, direction.x);
+
+    let corner = LINE_CORNERS[index % 6u];
+    let at_end = corner.x > 0.5;
+    let point = select(clip_start, clip_end, at_end);
+    let w = select(w_start, w_end, at_end);
+    // A pixel offset becomes `2 / screen` in NDC, and each side sits half a
+    // line width off the centre line.
+    let offset = perpendicular * (corner.y * line.params.x / screen);
     var output: LineOutput;
-    output.clip = frame.view_proj * vec4<f32>(input.position, 1.0);
+    output.clip = vec4<f32>((point.xy / w + offset) * point.w, point.z, point.w);
     output.color = input.color;
     return output;
 }

@@ -73,6 +73,7 @@ use megu_kernel::debug_chords::{
     handle_f3_chord,
 };
 use megu_kernel::entity_interp::SkyFogOutput;
+use megu_kernel::Aabb;
 use megu_proto::frl_e2ee::{FriendAllowlist, Frl3GuestToken, Frl3Identity, parse_friend_id};
 use megu_proto::seamless_portal::{
     SEAMLESS_PORTAL_CHANNEL, SeamlessDimTransitionState, SeamlessPortalPacket,
@@ -1232,7 +1233,7 @@ fn build_debug_world_lines(
     live: Option<&LiveSession>,
     drama: Option<&megu_client_mesh::tactile_effects::NightSkyDrama>,
     camera: &Camera,
-    block_outline: Option<[i32; 3]>,
+    block_outline: Option<([i32; 3], &[Aabb])>,
     show_hitboxes: bool,
     show_chunk_borders: bool,
     out: &mut Vec<DebugLine>,
@@ -1289,8 +1290,8 @@ fn build_debug_world_lines(
             }
         }
     }
-    if let Some(pos) = block_outline {
-        out.extend(crate::renderer::block_selection_outline_lines(pos));
+    if let Some((pos, boxes)) = block_outline {
+        out.extend(crate::renderer::block_selection_outline_lines(pos, boxes));
     }
 }
 
@@ -1493,10 +1494,11 @@ enum TitleBrandingFrame {
     },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 enum FrameDebugOverlay {
-    /// `set_block_selection` owns the ring: only the crosshair outline.
-    BlockOutline(Option<[i32; 3]>),
+    /// `set_block_selection` owns the ring: only the crosshair outline,
+    /// carrying the targeted block's selection shape.
+    BlockOutline(Option<([i32; 3], Vec<Aabb>)>),
     /// `set_debug_lines` owns the ring: night-sky drama, `F3 + B`
     /// hitboxes, `F3 + G` chunk borders, and the crosshair outline.
     WorldLines,
@@ -11470,7 +11472,10 @@ impl GpuApp {
             .map(|live| live.latest_night_sky_drama())
             .filter(|drama| !drama.is_empty());
         let block_outline = match self.live.as_ref().and_then(LiveSession::crosshair_pick) {
-            Some(CrosshairPick::Block(hit)) => Some(hit.block_pos),
+            Some(CrosshairPick::Block(hit)) => self
+                .live
+                .as_ref()
+                .map(|live| (hit.block_pos, live.block_selection_shape(hit.block_pos))),
             _ => None,
         };
         // `F3 + B` hitboxes and `F3 + G` chunk borders ride the same
@@ -11483,9 +11488,13 @@ impl GpuApp {
             .expect("visible frame has an active window");
 
         if drama.is_none() && !show_hitboxes && !show_chunk_borders {
-            let overlay = FrameDebugOverlay::BlockOutline(block_outline);
+            let overlay = FrameDebugOverlay::BlockOutline(block_outline.clone());
             if active.debug_overlay != overlay {
-                active.renderer.set_block_selection(block_outline);
+                active.renderer.set_block_selection(
+                    block_outline
+                        .as_ref()
+                        .map(|(pos, boxes)| (*pos, boxes.as_slice())),
+                );
                 active.debug_overlay = overlay;
             }
             return;
@@ -11495,7 +11504,9 @@ impl GpuApp {
             self.live.as_ref(),
             drama,
             camera,
-            block_outline,
+            block_outline
+                .as_ref()
+                .map(|(pos, boxes)| (*pos, boxes.as_slice())),
             show_hitboxes,
             show_chunk_borders,
             &mut self.debug_line_scratch,

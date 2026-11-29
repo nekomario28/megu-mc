@@ -596,6 +596,133 @@ pub fn build_entity_hitbox_lines(
     lines
 }
 
+/// One edge of a voxel shape, in the coordinate space the boxes were given in.
+pub type ShapeEdge = ([f32; 3], [f32; 3]);
+
+/// `Along`, `plane-u` and `plane-v` axis indices of the three cyclic
+/// permutations `DiscreteVoxelShape.forAllEdges` walks (`AxisCycle` order).
+const EDGE_AXIS_CYCLES: [(usize, usize, usize); 3] = [(2, 0, 1), (0, 1, 2), (1, 2, 0)];
+
+/// The union boundary edges of a box decomposition of a voxel shape.
+///
+/// This is vanilla `VoxelShape.forAllEdges` (`exv.a(exs$a)`, source line 92)
+/// over `DiscreteVoxelShape.forAllEdges` (`exl.a(exl$b, AxisCycle, boolean)`,
+/// source lines 139-194): the shape is discretised onto the sorted unique
+/// coordinate grid its boxes span, and every corner of that grid grows an edge
+/// along the third axis when exactly one or three of the four cells around it
+/// are solid, or when two diagonal cells are. Consecutive cells on one corner
+/// merge into a single maximal segment, which is the `combine = true` the
+/// shape walk always passes.
+///
+/// Box interiors therefore never contribute an edge: a lone box yields its 12
+/// edges, and two boxes sharing a face yield the outline of their union rather
+/// than two overlapping rectangles.
+///
+/// `boxes` are local to the voxel cell (0..1 for one block). Non-finite and
+/// empty boxes are ignored; an empty shape yields no edges.
+pub fn voxel_shape_edges(boxes: &[Aabb]) -> Vec<ShapeEdge> {
+    let valid: Vec<&Aabb> = boxes
+        .iter()
+        .filter(|bounds| {
+            (0..3).all(|axis| {
+                bounds.min[axis].is_finite()
+                    && bounds.max[axis].is_finite()
+                    && bounds.min[axis] < bounds.max[axis]
+            })
+        })
+        .collect();
+    if valid.is_empty() {
+        return Vec::new();
+    }
+
+    let mut coords: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for bounds in &valid {
+        for (axis, values) in coords.iter_mut().enumerate() {
+            values.push(bounds.min[axis]);
+            values.push(bounds.max[axis]);
+        }
+    }
+    for values in &mut coords {
+        values.sort_by(f64::total_cmp);
+        values.dedup();
+        if values.len() < 2 {
+            return Vec::new();
+        }
+    }
+    let dims = [
+        coords[0].len() - 1,
+        coords[1].len() - 1,
+        coords[2].len() - 1,
+    ];
+    let mut solid = vec![false; dims[0] * dims[1] * dims[2]];
+    let cell_index = |cell: [usize; 3]| (cell[0] * dims[1] + cell[1]) * dims[2] + cell[2];
+    for bounds in &valid {
+        let mut cells = [[0usize; 2]; 3];
+        for axis in 0..3 {
+            let start = coords[axis].partition_point(|value| *value < bounds.min[axis]);
+            let end = coords[axis].partition_point(|value| *value < bounds.max[axis]);
+            cells[axis] = [start, end];
+        }
+        for x in cells[0][0]..cells[0][1] {
+            for y in cells[1][0]..cells[1][1] {
+                for z in cells[2][0]..cells[2][1] {
+                    solid[cell_index([x, y, z])] = true;
+                }
+            }
+        }
+    }
+
+    let mut edges = Vec::new();
+    for (along, u_axis, v_axis) in EDGE_AXIS_CYCLES {
+        for u in 0..=dims[u_axis] {
+            for v in 0..=dims[v_axis] {
+                let mut run: Option<usize> = None;
+                for w in 0..=dims[along] {
+                    let mut filled = 0;
+                    let mut parity = 0;
+                    for du in 0i64..=1 {
+                        for dv in 0i64..=1 {
+                            let mut cell = [0i64; 3];
+                            cell[along] = w as i64;
+                            cell[u_axis] = u as i64 + du - 1;
+                            cell[v_axis] = v as i64 + dv - 1;
+                            let in_grid = (0..3)
+                                .all(|axis| cell[axis] >= 0 && (cell[axis] as usize) < dims[axis]);
+                            if in_grid
+                                && solid[cell_index([
+                                    cell[0] as usize,
+                                    cell[1] as usize,
+                                    cell[2] as usize,
+                                ])]
+                            {
+                                filled += 1;
+                                parity ^= du ^ dv;
+                            }
+                        }
+                    }
+                    let boundary = filled == 1 || filled == 3 || (filled == 2 && parity & 1 == 0);
+                    if boundary {
+                        run.get_or_insert(w);
+                    } else if let Some(start) = run.take() {
+                        let mut corner = [0.0f64; 3];
+                        corner[u_axis] = coords[u_axis][u];
+                        corner[v_axis] = coords[v_axis][v];
+                        let mut begin = corner;
+                        begin[along] = coords[along][start];
+                        let mut end = corner;
+                        end[along] = coords[along][w];
+                        edges.push((
+                            begin.map(|value| value as f32),
+                            end.map(|value| value as f32),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    edges
+}
+
 /// Return the advanced suffix of a Vanilla item tooltip. `damage` is consumed
 /// durability. The two item metadata lines carry Vanilla dark-gray (§8).
 pub fn format_advanced_tooltip_lines(
@@ -617,4 +744,184 @@ pub fn format_advanced_tooltip_lines(
         lines.push(format!("§8{component_count} component(s)"));
     }
     lines
+}
+
+#[cfg(test)]
+mod shape_edge_tests {
+    use super::*;
+
+    fn bounds(min: [f64; 3], max: [f64; 3]) -> Aabb {
+        Aabb { min, max }
+    }
+
+    fn contains(boxes: &[Aabb], point: [f64; 3]) -> bool {
+        boxes.iter().any(|bounds| {
+            (0..3).all(|axis| bounds.min[axis] <= point[axis] && point[axis] <= bounds.max[axis])
+        })
+    }
+
+    /// `true` when the four quadrants around `point` mix solid and empty cells,
+    /// which is what makes the point a corner of the shape surface.
+    fn on_surface(boxes: &[Aabb], point: [f64; 3], along: usize) -> bool {
+        let plane: Vec<usize> = (0..3).filter(|axis| *axis != along).collect();
+        let mut filled = 0;
+        let mut empty = 0;
+        for du in [-1.0f64, 1.0] {
+            for dv in [-1.0f64, 1.0] {
+                let mut probe = point;
+                probe[plane[0]] += du * 1.0e-3;
+                probe[plane[1]] += dv * 1.0e-3;
+                if contains(boxes, probe) {
+                    filled += 1;
+                } else {
+                    empty += 1;
+                }
+            }
+        }
+        filled > 0 && empty > 0
+    }
+
+    fn edge_axis(edge: &ShapeEdge) -> usize {
+        (0..3)
+            .find(|axis| edge.0[*axis] != edge.1[*axis])
+            .expect("an edge spans exactly one axis")
+    }
+
+    /// Bottom slab: one box, its own 12 edges, four of them at `y = 0.5`.
+    #[test]
+    fn bottom_slab_outlines_its_half_height_box() {
+        let slab = [bounds([0.0, 0.0, 0.0], [1.0, 0.5, 1.0])];
+        let edges = voxel_shape_edges(&slab);
+        assert_eq!(edges.len(), 12, "a lone box keeps its 12 edges: {edges:?}");
+        let on_half = edges
+            .iter()
+            .filter(|(start, end)| start[1] == 0.5 && end[1] == 0.5)
+            .count();
+        assert_eq!(on_half, 4, "the top face contributes its four edges");
+        assert!(
+            edges.iter().all(|(start, end)| start[1] <= 0.5 && end[1] <= 0.5),
+            "no edge may sit above the slab: {edges:?}"
+        );
+    }
+
+    /// Vanilla stair: bottom slab plus the upper half-step. The union is an
+    /// L-profile prism, so each axis carries the 6 profile corners: 6 along x,
+    /// 2 x 6 carved by the two end faces = 18 edges.
+    #[test]
+    fn stair_union_has_eighteen_boundary_edges() {
+        let stair = [
+            bounds([0.0, 0.0, 0.0], [1.0, 0.5, 1.0]),
+            bounds([0.0, 0.5, 0.5], [1.0, 1.0, 1.0]),
+        ];
+        let edges = voxel_shape_edges(&stair);
+        assert_eq!(edges.len(), 18, "L-profile prism: {edges:?}");
+
+        // The concave line where the slab top meets the step front is merged
+        // across the whole x extent instead of two half segments.
+        let concave: Vec<_> = edges
+            .iter()
+            .filter(|(start, end)| {
+                start[1] == 0.5 && start[2] == 0.5 && end[1] == 0.5 && end[2] == 0.5
+            })
+            .collect();
+        assert_eq!(concave.len(), 1, "one merged concave edge: {edges:?}");
+        assert_eq!(concave[0].0[0], 0.0);
+        assert_eq!(concave[0].1[0], 1.0);
+        for (start, end) in &edges {
+            let midpoint = [
+                f64::from(start[0] + end[0]) * 0.5,
+                f64::from(start[1] + end[1]) * 0.5,
+                f64::from(start[2] + end[2]) * 0.5,
+            ];
+            assert!(
+                on_surface(&stair, midpoint, edge_axis(&(*start, *end))),
+                "edge {start:?}->{end:?} is not on the union surface"
+            );
+        }
+    }
+
+    /// Vanilla fence: a post with two through-arms whose inner halves sit
+    /// inside the post. Every emitted segment is a merged maximal piece of the
+    /// union surface, so the arm edges stop where the post begins.
+    #[test]
+    fn fence_union_is_a_merged_maximal_boundary() {
+        let fence = [
+            bounds([6.0 / 16.0, 0.0, 6.0 / 16.0], [10.0 / 16.0, 1.0, 10.0 / 16.0]),
+            bounds([0.0, 6.0 / 16.0, 7.0 / 16.0], [1.0, 9.0 / 16.0, 9.0 / 16.0]),
+            bounds([7.0 / 16.0, 6.0 / 16.0, 0.0], [9.0 / 16.0, 9.0 / 16.0, 1.0]),
+        ];
+        let edges = voxel_shape_edges(&fence);
+        assert!(!edges.is_empty());
+
+        for (start, end) in &edges {
+            let along = edge_axis(&(*start, *end));
+            let midpoint = [
+                (start[0] + end[0]) * 0.5,
+                (start[1] + end[1]) * 0.5,
+                (start[2] + end[2]) * 0.5,
+            ];
+            let midpoint = midpoint.map(f64::from);
+            assert!(
+                on_surface(&fence, midpoint, along),
+                "edge {start:?}->{end:?} is not on the union surface"
+            );
+        }
+
+        // Merged: two segments on the same line never share a span.
+        for (index, edge) in edges.iter().enumerate() {
+            let along = edge_axis(edge);
+            for other in edges.iter().skip(index + 1) {
+                if edge_axis(other) != along {
+                    continue;
+                }
+                if [0usize, 1, 2]
+                    .into_iter()
+                    .filter(|axis| *axis != along)
+                    .any(|axis| edge.0[axis] != other.0[axis])
+                {
+                    continue;
+                }
+                let (low, high) = (
+                    edge.0[along].min(edge.1[along]),
+                    edge.0[along].max(edge.1[along]),
+                );
+                let (other_low, other_high) = (
+                    other.0[along].min(other.1[along]),
+                    other.0[along].max(other.1[along]),
+                );
+                assert!(
+                    high <= other_low || other_high <= low,
+                    "collinear segments must not overlap: {edge:?} vs {other:?}"
+                );
+            }
+        }
+
+        // The arm's own top and bottom edges survive only where the post does
+        // not cover them.
+        let arm_edges = edges
+            .iter()
+            .filter(|(start, end)| {
+                start[1] == end[1] && (start[1] == 6.0 / 16.0 || start[1] == 9.0 / 16.0)
+            })
+            .count();
+        assert!(arm_edges > 0, "arm edges are part of the union: {edges:?}");
+        assert!(
+            edges.iter().all(|(start, end)| {
+                (0..3).all(|axis| {
+                    (0.0..=1.0).contains(&start[axis]) && (0.0..=1.0).contains(&end[axis])
+                })
+            }),
+            "fence edges stay inside the voxel cell: {edges:?}"
+        );
+    }
+
+    /// Empty, degenerate and non-finite shapes emit nothing.
+    #[test]
+    fn empty_shape_has_no_edges() {
+        assert!(voxel_shape_edges(&[]).is_empty());
+        assert!(voxel_shape_edges(&[bounds([0.5, 0.5, 0.5], [0.5, 0.5, 0.5])]).is_empty());
+        assert!(
+            voxel_shape_edges(&[bounds([0.0, f64::NAN, 0.0], [1.0, 1.0, 1.0])]).is_empty()
+        );
+    }
 }
