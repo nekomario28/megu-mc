@@ -4,10 +4,10 @@
 //! zero new dependencies, 100% declarative, and entirely free of
 //! mod-specific code.
 //!
-//! Five families cover the contracts shared by every big multi-part
+//! Seven families cover the contracts shared by every big multi-part
 //! creature mod and multi-block smelter mod — dragons, sea serpents,
-//! hydras, raid bosses, and breath-charged alloy forges all plug into the
-//! same data-driven surfaces:
+//! hydras, raid bosses, breath-charged alloy forges, and GeckoLib-rigged
+//! creatures all plug into the same data-driven surfaces:
 //!
 //! 1. [`GrowthStageSpec`]/[`GrowthStageCurve`]: five-stage (1..=5)
 //!    declarative growth curve with configurable age thresholds, a smooth
@@ -39,16 +39,28 @@
 //!    alloy recipe table `(base_ingot, catalyst_item, element_kind,
 //!    heat_cost) -> output_item` with deterministic progress, idle heat
 //!    decay, and lossless item conservation.
+//! 6. [`SkeletalModelSpec`]/[`AnimationDocument`]/[`MolangContext`]: native
+//!    Bedrock/GeckoLib rigs — a topologically ordered `.geo.json` bone tree,
+//!    `*.animation.json` clips with linear, Catmull-Rom, and step keyframe
+//!    interpolation, a bounded Molang expression subset, and
+//!    [`evaluate_skeletal_pose`], which resolves a whole pose into flat
+//!    GPU-ready 4x4 bone matrices in one pass with zero JVM/OpenGL work.
+//! 7. [`FollowChainSpec`]/[`step_follow_chain`]: Citadel-style multi-segment
+//!    follow-chain kinematics — exact segment spacing, per-joint bend and
+//!    pitch clamps, stiffness smoothing, and terrain surface conforming — one
+//!    solver for dragon necks and tails, naga and hydra bodies, snakes, and
+//!    centipedes.
 //!
 //! Clean-room note: every rule, constant, and pattern here is an original
 //! declarative design mirroring generic genre contracts — no mod code,
 //! constants, or data tables are ported from any third-party mod.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::capability_bus::{
     BlockCoord, CapabilityItemStack, FaceDirection, ItemTransferHandler,
 };
+use megu_core::json::{parse_json, JsonValue};
 
 // ===========================================================================
 // Shared bounds & orientation helpers
@@ -1850,6 +1862,1976 @@ impl ItemTransferHandler for MultiBlockForgeRuntime {
 }
 
 // ===========================================================================
+// 6. Bedrock / GeckoLib skeletal rigs — `.geo.json` + `.animation.json`
+// ===========================================================================
+
+/// Model units per Minecraft block in Bedrock/GeckoLib geometry space.
+pub const MODEL_UNITS_PER_BLOCK: f32 = 16.0;
+
+/// Hard cap on bones one `.geo.json` geometry may declare.
+pub const MAX_SKELETAL_BONES: usize = 512;
+
+/// Hard cap on cubes one `.geo.json` bone may declare.
+pub const MAX_SKELETAL_CUBES_PER_BONE: usize = 128;
+
+/// Hard cap on keyframes one `*.animation.json` channel may declare.
+pub const MAX_ANIMATION_KEYFRAMES: usize = 512;
+
+/// Hard cap on driven bones one `*.animation.json` clip may declare.
+pub const MAX_ANIMATION_BONES: usize = 512;
+
+/// Largest Molang expression nesting [`MolangExpr::parse`] accepts.
+pub const MAX_MOLANG_EXPR_DEPTH: usize = 32;
+
+/// Largest Molang node count [`MolangExpr::parse`] accepts — this bounds the
+/// recursive evaluator on a left-deep `1+1+1+...` chain, not only on nesting.
+pub const MAX_MOLANG_NODES: usize = 256;
+
+/// Largest absolute value a sampled channel may produce. Bounds corrupted
+/// data so one hostile `*.animation.json` cannot emit non-finite matrices.
+pub const MAX_ANIMATION_AXIS_VALUE: f32 = 4_096.0;
+
+/// Why a `.geo.json` / `*.animation.json` document was rejected.
+///
+/// Fail-closed like [`crate::loader_extensions::LoaderExtensionError`]:
+/// callers reject the whole document rather than trusting a partial rig.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkeletalJsonError {
+    reason: String,
+}
+
+impl SkeletalJsonError {
+    /// Human-readable, fail-closed rejection reason.
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
+}
+
+impl std::fmt::Display for SkeletalJsonError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for SkeletalJsonError {}
+
+fn skeletal_err(msg: impl Into<String>) -> SkeletalJsonError {
+    SkeletalJsonError { reason: msg.into() }
+}
+
+fn field<'a>(obj: &'a [(String, JsonValue)], key: &str) -> Option<&'a JsonValue> {
+    obj.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+fn json_object<'a>(
+    value: &'a JsonValue,
+    ctx: &str,
+) -> Result<&'a [(String, JsonValue)], SkeletalJsonError> {
+    value
+        .as_object()
+        .ok_or_else(|| skeletal_err(format!("{ctx}: expected an object")))
+}
+
+fn json_f32(value: &JsonValue, ctx: &str) -> Result<f32, SkeletalJsonError> {
+    let number = value
+        .as_f64()
+        .ok_or_else(|| skeletal_err(format!("{ctx}: expected a number")))?;
+    if !number.is_finite() {
+        return Err(skeletal_err(format!("{ctx}: number is not finite")));
+    }
+    Ok(number as f32)
+}
+
+fn json_vec3(value: &JsonValue, ctx: &str) -> Result<[f32; 3], SkeletalJsonError> {
+    let items = value
+        .as_array()
+        .ok_or_else(|| skeletal_err(format!("{ctx}: expected a three-number array")))?;
+    if items.len() != 3 {
+        return Err(skeletal_err(format!(
+            "{ctx}: expected 3 numbers, found {}",
+            items.len()
+        )));
+    }
+    Ok([
+        json_f32(&items[0], ctx)?,
+        json_f32(&items[1], ctx)?,
+        json_f32(&items[2], ctx)?,
+    ])
+}
+
+fn json_opt_vec3(
+    obj: &[(String, JsonValue)],
+    key: &str,
+    default: [f32; 3],
+    ctx: &str,
+) -> Result<[f32; 3], SkeletalJsonError> {
+    match field(obj, key) {
+        Some(value) => json_vec3(value, &format!("{ctx}: '{key}'")),
+        None => Ok(default),
+    }
+}
+
+/// Clamp one sampled channel component into the bounded, finite range the
+/// renderer can trust.
+fn sanitize_triplet(value: [f32; 3], fallback: f32) -> [f32; 3] {
+    let mut out = value;
+    for slot in &mut out {
+        if slot.is_finite() {
+            *slot = slot.clamp(-MAX_ANIMATION_AXIS_VALUE, MAX_ANIMATION_AXIS_VALUE);
+        } else {
+            *slot = fallback;
+        }
+    }
+    out
+}
+
+/// Column-major 4x4 transform — the exact `[f32; 16]` layout a GPU uniform
+/// block consumes, so a pose uploads with no transpose or repacking.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mat4 {
+    /// Column-major storage: element `(row, col)` lives at `m[col * 4 + row]`.
+    pub m: [f32; 16],
+}
+
+impl Mat4 {
+    /// The identity transform.
+    pub const IDENTITY: Self = Self {
+        m: [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ],
+    };
+
+    /// Wrap an existing column-major buffer.
+    pub fn from_column_major(m: [f32; 16]) -> Self {
+        Self { m }
+    }
+
+    /// Column-major buffer, ready for one uniform upload.
+    pub fn as_column_major(&self) -> [f32; 16] {
+        self.m
+    }
+
+    /// Pure translation.
+    pub fn from_translation(t: [f32; 3]) -> Self {
+        Self {
+            m: [
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, t[0], t[1], t[2], 1.0,
+            ],
+        }
+    }
+
+    /// Pure (non-uniform) scale.
+    pub fn from_scale(s: [f32; 3]) -> Self {
+        Self {
+            m: [
+                s[0], 0.0, 0.0, 0.0, 0.0, s[1], 0.0, 0.0, 0.0, 0.0, s[2], 0.0, 0.0, 0.0, 0.0, 1.0,
+            ],
+        }
+    }
+
+    /// Right-handed rotation about `+X`, angle in radians.
+    pub fn from_rotation_x(rad: f32) -> Self {
+        let (sin, cos) = rad.sin_cos();
+        Self {
+            m: [
+                1.0, 0.0, 0.0, 0.0, 0.0, cos, sin, 0.0, 0.0, -sin, cos, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ],
+        }
+    }
+
+    /// Right-handed rotation about `+Y`, angle in radians.
+    pub fn from_rotation_y(rad: f32) -> Self {
+        let (sin, cos) = rad.sin_cos();
+        Self {
+            m: [
+                cos, 0.0, -sin, 0.0, 0.0, 1.0, 0.0, 0.0, sin, 0.0, cos, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ],
+        }
+    }
+
+    /// Right-handed rotation about `+Z`, angle in radians.
+    pub fn from_rotation_z(rad: f32) -> Self {
+        let (sin, cos) = rad.sin_cos();
+        Self {
+            m: [
+                cos, sin, 0.0, 0.0, -sin, cos, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ],
+        }
+    }
+
+    /// Bedrock/GeckoLib Euler order — `X`, then `Y`, then `Z`
+    /// (`R = Rx * Ry * Rz`), angles in degrees.
+    pub fn from_euler_degrees(deg: [f32; 3]) -> Self {
+        Self::from_rotation_x(deg[0].to_radians())
+            .mul(&Self::from_rotation_y(deg[1].to_radians()))
+            .mul(&Self::from_rotation_z(deg[2].to_radians()))
+    }
+
+    /// `self * rhs` — apply `rhs` first, then `self`.
+    pub fn mul(&self, rhs: &Self) -> Self {
+        let mut out = [0.0f32; 16];
+        for col in 0..4 {
+            for row in 0..4 {
+                let mut sum = 0.0f32;
+                for k in 0..4 {
+                    sum += self.m[k * 4 + row] * rhs.m[col * 4 + k];
+                }
+                out[col * 4 + row] = sum;
+            }
+        }
+        Self { m: out }
+    }
+
+    /// Transform a point (translation applies).
+    pub fn transform_point(&self, p: [f32; 3]) -> [f32; 3] {
+        [
+            self.m[0] * p[0] + self.m[4] * p[1] + self.m[8] * p[2] + self.m[12],
+            self.m[1] * p[0] + self.m[5] * p[1] + self.m[9] * p[2] + self.m[13],
+            self.m[2] * p[0] + self.m[6] * p[1] + self.m[10] * p[2] + self.m[14],
+        ]
+    }
+
+    /// Transform a direction (translation is ignored).
+    pub fn transform_direction(&self, d: [f32; 3]) -> [f32; 3] {
+        [
+            self.m[0] * d[0] + self.m[4] * d[1] + self.m[8] * d[2],
+            self.m[1] * d[0] + self.m[5] * d[1] + self.m[9] * d[2],
+            self.m[2] * d[0] + self.m[6] * d[1] + self.m[10] * d[2],
+        ]
+    }
+
+    /// `true` when every element is finite.
+    pub fn is_finite(&self) -> bool {
+        self.m.iter().all(|v| v.is_finite())
+    }
+}
+
+impl Default for Mat4 {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+/// One cube (box) of a bone, in model units with `+Y` up.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CubeSpec {
+    /// Minimum corner of the box.
+    pub origin: [f32; 3],
+    /// Box extent along each axis.
+    pub size: [f32; 3],
+    /// Base texture coordinate `[u, v]` (per-face forms collapse to one face).
+    pub uv: [f32; 2],
+    /// Per-axis inflation applied to every face.
+    pub inflate: [f32; 3],
+    /// Mirrored UVs.
+    pub mirror: bool,
+}
+
+/// One bone of a parsed geometry. [`BoneSpec::order`] keeps the declaration
+/// index while [`SkeletalModelSpec::bones`] re-orders parent-before-child.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoneSpec {
+    /// Bone name — the join key for animation channels.
+    pub name: String,
+    /// Parent bone name, `None` for a root.
+    pub parent: Option<String>,
+    /// Rotation origin in model units.
+    pub pivot: [f32; 3],
+    /// Rest rotation in degrees, `X -> Y -> Z`.
+    pub rotation: [f32; 3],
+    /// Cubes carried by this bone.
+    pub cubes: Vec<CubeSpec>,
+    /// Index of this bone in the source `bones` array.
+    pub order: usize,
+}
+
+/// A parsed `*.geo.json` geometry whose bone list is topologically ordered so
+/// that **every parent precedes its children**, letting one flat loop resolve
+/// arbitrary rigs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SkeletalModelSpec {
+    /// Declared `format_version`, or `"1.12.0"` when omitted.
+    pub format_version: String,
+    /// `description.identifier`, empty when the geometry omits it.
+    pub identifier: String,
+    /// Bones in parent-before-child order.
+    pub bones: Vec<BoneSpec>,
+    /// `parents[i]` is the index of `bones[i]`'s parent (always `< i`).
+    pub parents: Vec<Option<usize>>,
+}
+
+impl SkeletalModelSpec {
+    /// Parse one `.geo.json` document.
+    pub fn parse(json: &str) -> Result<Self, SkeletalJsonError> {
+        let root = parse_json(json).map_err(|e| skeletal_err(format!("geo: {e}")))?;
+        Self::from_json(&root)
+    }
+
+    fn from_json(root: &JsonValue) -> Result<Self, SkeletalJsonError> {
+        let format_version = root
+            .get_str("format_version")
+            .unwrap_or("1.12.0")
+            .to_string();
+        let geometries = root
+            .get("minecraft:geometry")
+            .ok_or_else(|| skeletal_err("geo: missing 'minecraft:geometry'"))?
+            .as_array()
+            .ok_or_else(|| skeletal_err("geo: 'minecraft:geometry' must be an array"))?;
+        let geometry = geometries
+            .first()
+            .ok_or_else(|| skeletal_err("geo: 'minecraft:geometry' is empty"))?;
+        let geometry = json_object(geometry, "geo: geometry")?;
+        let identifier = field(geometry, "description")
+            .and_then(|description| description.get_str("identifier"))
+            .unwrap_or_default()
+            .to_string();
+        let raw_bones = field(geometry, "bones")
+            .ok_or_else(|| skeletal_err("geo: geometry has no 'bones' array"))?
+            .as_array()
+            .ok_or_else(|| skeletal_err("geo: 'bones' must be an array"))?;
+        if raw_bones.len() > MAX_SKELETAL_BONES {
+            return Err(skeletal_err(format!(
+                "geo: {} bones exceeds the {MAX_SKELETAL_BONES}-bone cap",
+                raw_bones.len()
+            )));
+        }
+        let mut bones = Vec::with_capacity(raw_bones.len());
+        for (order, raw) in raw_bones.iter().enumerate() {
+            bones.push(parse_bone(raw, order)?);
+        }
+        let (bones, parents) = topo_sort_bones(bones)?;
+        Ok(Self {
+            format_version,
+            identifier,
+            bones,
+            parents,
+        })
+    }
+
+    /// Index of `name` in [`Self::bones`].
+    pub fn bone_index(&self, name: &str) -> Option<usize> {
+        self.bones.iter().position(|bone| bone.name == name)
+    }
+
+    /// Borrow the bone called `name`.
+    pub fn bone(&self, name: &str) -> Option<&BoneSpec> {
+        self.bones.iter().find(|bone| bone.name == name)
+    }
+
+    /// Number of bones.
+    pub fn len(&self) -> usize {
+        self.bones.len()
+    }
+
+    /// `true` when the geometry declares no bones.
+    pub fn is_empty(&self) -> bool {
+        self.bones.is_empty()
+    }
+}
+
+/// Parse one Bedrock/GeckoLib `*.geo.json` document.
+pub fn parse_geo_model(json: &str) -> Result<SkeletalModelSpec, SkeletalJsonError> {
+    SkeletalModelSpec::parse(json)
+}
+
+fn parse_bone(raw: &JsonValue, order: usize) -> Result<BoneSpec, SkeletalJsonError> {
+    let obj = json_object(raw, &format!("geo: bone #{order}"))?;
+    let name = field(obj, "name")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| skeletal_err(format!("geo: bone #{order} has no 'name'")))?
+        .to_string();
+    let ctx = format!("geo: bone '{name}'");
+    let parent = field(obj, "parent")
+        .and_then(JsonValue::as_str)
+        .map(str::to_string);
+    let pivot = json_opt_vec3(obj, "pivot", [0.0; 3], &ctx)?;
+    let rotation = json_opt_vec3(obj, "rotation", [0.0; 3], &ctx)?;
+    let mut cubes = Vec::new();
+    if let Some(raw_cubes) = field(obj, "cubes") {
+        let raw_cubes = raw_cubes
+            .as_array()
+            .ok_or_else(|| skeletal_err(format!("{ctx}: 'cubes' must be an array")))?;
+        if raw_cubes.len() > MAX_SKELETAL_CUBES_PER_BONE {
+            return Err(skeletal_err(format!(
+                "{ctx}: {} cubes exceeds the {MAX_SKELETAL_CUBES_PER_BONE}-cube cap",
+                raw_cubes.len()
+            )));
+        }
+        for cube in raw_cubes {
+            cubes.push(parse_cube(cube, &ctx)?);
+        }
+    }
+    Ok(BoneSpec {
+        name,
+        parent,
+        pivot,
+        rotation,
+        cubes,
+        order,
+    })
+}
+
+fn parse_cube(raw: &JsonValue, bone_ctx: &str) -> Result<CubeSpec, SkeletalJsonError> {
+    let ctx = format!("{bone_ctx}: cube");
+    let obj = json_object(raw, &ctx)?;
+    let origin = match field(obj, "origin") {
+        Some(value) => json_vec3(value, &format!("{ctx}: 'origin'"))?,
+        None => [0.0; 3],
+    };
+    let size = match field(obj, "size") {
+        Some(value) => json_vec3(value, &format!("{ctx}: 'size'"))?,
+        None => [0.0; 3],
+    };
+    let uv = match field(obj, "uv") {
+        Some(value) => parse_cube_uv(value, &ctx)?,
+        None => [0.0, 0.0],
+    };
+    let inflate = match field(obj, "inflate") {
+        Some(value) => parse_inflate(value, &ctx)?,
+        None => [0.0; 3],
+    };
+    let mirror = field(obj, "mirror")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    Ok(CubeSpec {
+        origin,
+        size,
+        uv,
+        inflate,
+        mirror,
+    })
+}
+
+/// Accept both the classic `[u, v]` form and the per-face
+/// `{"north": {"uv": [u, v]}}` form (collapsed to one declared face).
+fn parse_cube_uv(value: &JsonValue, ctx: &str) -> Result<[f32; 2], SkeletalJsonError> {
+    if let Some(items) = value.as_array() {
+        if items.len() < 2 {
+            return Err(skeletal_err(format!("{ctx}: 'uv' needs 2 numbers")));
+        }
+        return Ok([json_f32(&items[0], ctx)?, json_f32(&items[1], ctx)?]);
+    }
+    if let Some(faces) = value.as_object() {
+        for face in ["north", "east", "south", "west", "up", "down"] {
+            let Some(face_obj) = field(faces, face).and_then(JsonValue::as_object) else {
+                continue;
+            };
+            let Some(uv) = field(face_obj, "uv").and_then(JsonValue::as_array) else {
+                continue;
+            };
+            if uv.len() >= 2 {
+                return Ok([json_f32(&uv[0], ctx)?, json_f32(&uv[1], ctx)?]);
+            }
+        }
+        return Err(skeletal_err(format!(
+            "{ctx}: per-face 'uv' has no usable face"
+        )));
+    }
+    Err(skeletal_err(format!(
+        "{ctx}: 'uv' must be [u, v] or a per-face object"
+    )))
+}
+
+fn parse_inflate(value: &JsonValue, ctx: &str) -> Result<[f32; 3], SkeletalJsonError> {
+    if value.as_array().is_some() {
+        return json_vec3(value, &format!("{ctx}: 'inflate'"));
+    }
+    let uniform = json_f32(value, &format!("{ctx}: 'inflate'"))?;
+    Ok([uniform; 3])
+}
+
+/// Kahn's algorithm over the parent graph: one flat pass that emits every
+/// parent before its children *and* detects cycles, which a declaration-order
+/// walk cannot.
+fn topo_sort_bones(
+    bones: Vec<BoneSpec>,
+) -> Result<(Vec<BoneSpec>, Vec<Option<usize>>), SkeletalJsonError> {
+    let count = bones.len();
+    let mut index_by_name: BTreeMap<&str, usize> = BTreeMap::new();
+    for (index, bone) in bones.iter().enumerate() {
+        if index_by_name.insert(bone.name.as_str(), index).is_some() {
+            return Err(skeletal_err(format!(
+                "geo: duplicate bone name '{}'",
+                bone.name
+            )));
+        }
+    }
+    let mut parents: Vec<Option<usize>> = Vec::with_capacity(count);
+    for bone in &bones {
+        parents.push(match &bone.parent {
+            Some(parent) => Some(*index_by_name.get(parent.as_str()).ok_or_else(|| {
+                skeletal_err(format!(
+                    "geo: bone '{}' names unknown parent '{parent}'",
+                    bone.name
+                ))
+            })?),
+            None => None,
+        });
+    }
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); count];
+    let mut roots = Vec::new();
+    for (index, parent) in parents.iter().enumerate() {
+        match parent {
+            Some(parent) => children[*parent].push(index),
+            None => roots.push(index),
+        }
+    }
+    let mut queue: VecDeque<usize> = roots.into();
+    let mut order = Vec::with_capacity(count);
+    while let Some(index) = queue.pop_front() {
+        order.push(index);
+        for child in &children[index] {
+            queue.push_back(*child);
+        }
+    }
+    if order.len() != count {
+        return Err(skeletal_err(
+            "geo: bone hierarchy contains a parent cycle (bones must form a forest)",
+        ));
+    }
+    let mut reordered_to_old = vec![0usize; count];
+    for (slot, old) in order.iter().enumerate() {
+        reordered_to_old[*old] = slot;
+    }
+    let mut ordered = Vec::with_capacity(count);
+    let mut ordered_parents = Vec::with_capacity(count);
+    for old in &order {
+        ordered.push(bones[*old].clone());
+        ordered_parents.push(parents[*old].map(|parent| reordered_to_old[parent]));
+    }
+    Ok((ordered, ordered_parents))
+}
+/// Which `query.*` variable the Molang subset exposes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MolangQuery {
+    /// `query.anim_time` — seconds into the current clip.
+    AnimTime,
+    /// `query.limb_swing` — accumulated walk-cycle phase (radians).
+    LimbSwing,
+    /// `query.limb_swing_amount` — `[0, 1]` walk-cycle amplitude.
+    LimbSwingAmount,
+    /// `query.life_time` — seconds the entity has existed.
+    LifeTime,
+}
+
+impl MolangQuery {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "query.anim_time" | "q.anim_time" => Some(Self::AnimTime),
+            "query.limb_swing" | "q.limb_swing" => Some(Self::LimbSwing),
+            "query.limb_swing_amount" | "q.limb_swing_amount" => Some(Self::LimbSwingAmount),
+            "query.life_time" | "q.life_time" => Some(Self::LifeTime),
+            _ => None,
+        }
+    }
+
+    fn value(self, ctx: &MolangContext) -> f32 {
+        let raw = match self {
+            Self::AnimTime => ctx.anim_time,
+            Self::LimbSwing => ctx.limb_swing,
+            Self::LimbSwingAmount => ctx.limb_swing_amount,
+            Self::LifeTime => ctx.life_time,
+        };
+        if raw.is_finite() {
+            raw
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Per-frame Molang variables. [`evaluate_skeletal_pose`] replaces
+/// `anim_time` with the clip-local sample time, so a looping clip reads its own
+/// wrapped clock.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MolangContext {
+    /// Seconds into the clip.
+    pub anim_time: f32,
+    /// Accumulated walk-cycle phase.
+    pub limb_swing: f32,
+    /// Walk-cycle amplitude in `[0, 1]`.
+    pub limb_swing_amount: f32,
+    /// Seconds the entity has existed.
+    pub life_time: f32,
+}
+
+impl MolangContext {
+    /// Build a context from the four supported queries.
+    pub fn new(anim_time: f32, limb_swing: f32, limb_swing_amount: f32, life_time: f32) -> Self {
+        Self {
+            anim_time,
+            limb_swing,
+            limb_swing_amount,
+            life_time,
+        }
+    }
+}
+
+/// Function of the Molang subset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MolangFunction {
+    /// `math.sin(x)` — **degrees**, exactly like Bedrock Molang.
+    Sin,
+    /// `math.cos(x)` — **degrees**, exactly like Bedrock Molang.
+    Cos,
+    /// `math.abs(x)`.
+    Abs,
+    /// `math.clamp(value, min, max)`.
+    Clamp,
+    /// `math.lerp(from, to, t)`.
+    Lerp,
+}
+
+impl MolangFunction {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "math.sin" => Some(Self::Sin),
+            "math.cos" => Some(Self::Cos),
+            "math.abs" => Some(Self::Abs),
+            "math.clamp" => Some(Self::Clamp),
+            "math.lerp" => Some(Self::Lerp),
+            _ => None,
+        }
+    }
+
+    fn arity(self) -> usize {
+        match self {
+            Self::Sin | Self::Cos | Self::Abs => 1,
+            Self::Clamp | Self::Lerp => 3,
+        }
+    }
+}
+
+/// Binary operator of the Molang subset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MolangBinaryOp {
+    /// `+`
+    Add,
+    /// `-`
+    Sub,
+    /// `*`
+    Mul,
+    /// `/` — a zero divisor yields `0`, matching Molang.
+    Div,
+}
+
+/// Compiled Molang expression.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MolangExpr {
+    /// A literal number.
+    Literal(f32),
+    /// One supported `query.*` variable.
+    Query(MolangQuery),
+    /// Unary negation.
+    Neg(Box<MolangExpr>),
+    /// `lhs op rhs`.
+    Binary {
+        /// Operator.
+        op: MolangBinaryOp,
+        /// Left operand.
+        lhs: Box<MolangExpr>,
+        /// Right operand.
+        rhs: Box<MolangExpr>,
+    },
+    /// One supported `math.*` call.
+    Call {
+        /// Function.
+        function: MolangFunction,
+        /// Arguments, arity already validated at parse time.
+        args: Vec<MolangExpr>,
+    },
+}
+
+impl MolangExpr {
+    /// Compile the supported Molang subset:
+    ///
+    /// * variables — `query.anim_time`, `query.limb_swing`,
+    ///   `query.limb_swing_amount`, `query.life_time`, plus the `q.` aliases;
+    /// * functions — `math.sin`, `math.cos`, `math.abs`, `math.clamp`,
+    ///   `math.lerp` (angles in Bedrock's **degree** convention);
+    /// * operators — `+ - * /`, unary `-`, parentheses, `math.pi`.
+    ///
+    /// Anything else is rejected rather than guessed at.
+    pub fn parse(source: &str) -> Result<Self, SkeletalJsonError> {
+        let mut parser = MolangParser {
+            src: source.as_bytes(),
+            pos: 0,
+            depth: 0,
+            nodes: 0,
+        };
+        let expr = parser.parse_expr()?;
+        parser.skip_ws();
+        if parser.pos != parser.src.len() {
+            return Err(parser.err("trailing characters"));
+        }
+        Ok(expr)
+    }
+
+    /// Evaluate against one frame's variables. A non-finite result reads `0`.
+    pub fn eval(&self, ctx: &MolangContext) -> f32 {
+        let value = self.eval_raw(ctx);
+        if value.is_finite() {
+            value
+        } else {
+            0.0
+        }
+    }
+
+    fn eval_raw(&self, ctx: &MolangContext) -> f32 {
+        match self {
+            Self::Literal(value) => *value,
+            Self::Query(query) => query.value(ctx),
+            Self::Neg(inner) => -inner.eval_raw(ctx),
+            Self::Binary { op, lhs, rhs } => {
+                let a = lhs.eval_raw(ctx);
+                let b = rhs.eval_raw(ctx);
+                match op {
+                    MolangBinaryOp::Add => a + b,
+                    MolangBinaryOp::Sub => a - b,
+                    MolangBinaryOp::Mul => a * b,
+                    MolangBinaryOp::Div => {
+                        if b == 0.0 {
+                            0.0
+                        } else {
+                            a / b
+                        }
+                    }
+                }
+            }
+            Self::Call { function, args } => {
+                let arg = |index: usize| -> f32 {
+                    args.get(index).map(|e| e.eval_raw(ctx)).unwrap_or(0.0)
+                };
+                match function {
+                    MolangFunction::Sin => arg(0).to_radians().sin(),
+                    MolangFunction::Cos => arg(0).to_radians().cos(),
+                    MolangFunction::Abs => arg(0).abs(),
+                    MolangFunction::Clamp => {
+                        let (value, min, max) = (arg(0), arg(1), arg(2));
+                        if min.is_finite() && max.is_finite() && min <= max {
+                            value.clamp(min, max)
+                        } else {
+                            0.0
+                        }
+                    }
+                    MolangFunction::Lerp => {
+                        let (from, to, t) = (arg(0), arg(1), arg(2));
+                        from + (to - from) * t
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Recursive-descent parser for the Molang subset, bounded on both nesting
+/// depth and total node count so no document can exhaust the stack.
+struct MolangParser<'a> {
+    src: &'a [u8],
+    pos: usize,
+    depth: usize,
+    nodes: usize,
+}
+
+impl MolangParser<'_> {
+    fn err(&self, msg: impl std::fmt::Display) -> SkeletalJsonError {
+        let tail: String = String::from_utf8_lossy(&self.src[self.pos.min(self.src.len())..])
+            .chars()
+            .take(24)
+            .collect();
+        skeletal_err(format!(
+            "molang: {msg} (at byte {}, near '{tail}')",
+            self.pos
+        ))
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.src.get(self.pos).copied()
+    }
+
+    fn eat(&mut self, byte: u8) -> bool {
+        if self.peek() == Some(byte) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.pos += 1;
+        }
+    }
+
+    fn budget(&mut self) -> Result<(), SkeletalJsonError> {
+        self.nodes += 1;
+        if self.nodes > MAX_MOLANG_NODES {
+            return Err(self.err(format!(
+                "expression exceeds the {MAX_MOLANG_NODES}-node cap"
+            )));
+        }
+        Ok(())
+    }
+
+    fn nested(&mut self) -> Result<MolangExpr, SkeletalJsonError> {
+        self.depth += 1;
+        if self.depth > MAX_MOLANG_EXPR_DEPTH {
+            self.depth -= 1;
+            return Err(self.err(format!(
+                "expression exceeds the {MAX_MOLANG_EXPR_DEPTH}-deep cap"
+            )));
+        }
+        let out = self.parse_expr();
+        self.depth -= 1;
+        out
+    }
+
+    fn parse_expr(&mut self) -> Result<MolangExpr, SkeletalJsonError> {
+        let mut lhs = self.parse_term()?;
+        loop {
+            self.skip_ws();
+            let op = match self.peek() {
+                Some(b'+') => MolangBinaryOp::Add,
+                Some(b'-') => MolangBinaryOp::Sub,
+                _ => break,
+            };
+            self.pos += 1;
+            self.budget()?;
+            let rhs = self.parse_term()?;
+            lhs = MolangExpr::Binary {
+                op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_term(&mut self) -> Result<MolangExpr, SkeletalJsonError> {
+        let mut lhs = self.parse_unary()?;
+        loop {
+            self.skip_ws();
+            let op = match self.peek() {
+                Some(b'*') => MolangBinaryOp::Mul,
+                Some(b'/') => MolangBinaryOp::Div,
+                _ => break,
+            };
+            self.pos += 1;
+            self.budget()?;
+            let rhs = self.parse_unary()?;
+            lhs = MolangExpr::Binary {
+                op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_unary(&mut self) -> Result<MolangExpr, SkeletalJsonError> {
+        self.skip_ws();
+        if self.eat(b'-') {
+            self.budget()?;
+            let inner = self.nested()?;
+            return Ok(MolangExpr::Neg(Box::new(inner)));
+        }
+        if self.eat(b'+') {
+            return self.parse_unary();
+        }
+        self.parse_primary()
+    }
+
+    fn parse_primary(&mut self) -> Result<MolangExpr, SkeletalJsonError> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'(') => {
+                self.pos += 1;
+                let inner = self.nested()?;
+                self.skip_ws();
+                if !self.eat(b')') {
+                    return Err(self.err("expected ')'"));
+                }
+                Ok(inner)
+            }
+            Some(byte) if byte.is_ascii_digit() || byte == b'.' => self.parse_number(),
+            Some(byte) if byte.is_ascii_alphabetic() || byte == b'_' => self.parse_ident(),
+            Some(_) => Err(self.err("unexpected character")),
+            None => Err(self.err("unexpected end of expression")),
+        }
+    }
+
+    fn parse_number(&mut self) -> Result<MolangExpr, SkeletalJsonError> {
+        let start = self.pos;
+        while matches!(self.peek(), Some(byte) if byte.is_ascii_digit() || byte == b'.') {
+            self.pos += 1;
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            let save = self.pos;
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let mut digits = 0;
+            while matches!(self.peek(), Some(byte) if byte.is_ascii_digit()) {
+                self.pos += 1;
+                digits += 1;
+            }
+            if digits == 0 {
+                self.pos = save;
+            }
+        }
+        let text = std::str::from_utf8(&self.src[start..self.pos])
+            .map_err(|_| self.err("invalid number literal"))?;
+        let value: f64 = text
+            .parse()
+            .map_err(|_| self.err(format!("'{text}' is not a number")))?;
+        self.budget()?;
+        Ok(MolangExpr::Literal(value as f32))
+    }
+
+    fn parse_ident(&mut self) -> Result<MolangExpr, SkeletalJsonError> {
+        let start = self.pos;
+        while matches!(self.peek(), Some(byte) if byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'.')
+        {
+            self.pos += 1;
+        }
+        let name = std::str::from_utf8(&self.src[start..self.pos])
+            .map_err(|_| self.err("invalid identifier"))?;
+        self.skip_ws();
+        if self.peek() == Some(b'(') {
+            let function = MolangFunction::from_name(name)
+                .ok_or_else(|| self.err(format!("unknown function '{name}'")))?;
+            self.pos += 1;
+            self.budget()?;
+            let mut args = Vec::new();
+            self.skip_ws();
+            if !self.eat(b')') {
+                loop {
+                    args.push(self.nested()?);
+                    self.skip_ws();
+                    if self.eat(b',') {
+                        continue;
+                    }
+                    if self.eat(b')') {
+                        break;
+                    }
+                    return Err(self.err("expected ',' or ')'"));
+                }
+            }
+            if args.len() != function.arity() {
+                return Err(self.err(format!(
+                    "{name} expects {} argument(s), found {}",
+                    function.arity(),
+                    args.len()
+                )));
+            }
+            return Ok(MolangExpr::Call { function, args });
+        }
+        if name == "math.pi" {
+            self.budget()?;
+            return Ok(MolangExpr::Literal(std::f32::consts::PI));
+        }
+        let query = MolangQuery::from_name(name)
+            .ok_or_else(|| self.err(format!("unknown variable '{name}'")))?;
+        self.budget()?;
+        Ok(MolangExpr::Query(query))
+    }
+}
+
+/// Interpolation of one keyframe span.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Interpolate {
+    /// Straight lerp between the two enclosing keyframes.
+    #[default]
+    Linear,
+    /// Uniform Catmull-Rom through the previous, both enclosing, and the
+    /// following keyframes.
+    CatmullRom,
+    /// Hold the left keyframe until the right one is reached.
+    Step,
+}
+
+/// One keyframe component: a literal value or a compiled expression.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TrackValue {
+    /// A literal component value.
+    Literal(f32),
+    /// A Molang expression evaluated at sampling time.
+    Molang {
+        /// Source text, kept for diagnostics and round-tripping.
+        source: String,
+        /// Compiled expression.
+        expr: MolangExpr,
+    },
+}
+
+impl TrackValue {
+    /// Evaluate this component.
+    pub fn sample(&self, ctx: &MolangContext) -> f32 {
+        match self {
+            Self::Literal(value) => {
+                if value.is_finite() {
+                    *value
+                } else {
+                    0.0
+                }
+            }
+            Self::Molang { expr, .. } => expr.eval(ctx),
+        }
+    }
+
+    /// `true` when this component needs a [`MolangContext`] to be exact.
+    pub fn is_molang(&self) -> bool {
+        matches!(self, Self::Molang { .. })
+    }
+}
+
+fn compile_track_value(source: &str) -> Result<TrackValue, SkeletalJsonError> {
+    Ok(TrackValue::Molang {
+        source: source.to_string(),
+        expr: MolangExpr::parse(source)?,
+    })
+}
+
+/// One keyframe of a channel.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Keyframe {
+    /// Time in seconds from the clip start.
+    pub time: f32,
+    /// Per-axis value.
+    pub value: [TrackValue; 3],
+    /// Interpolation of the span that *starts* at this keyframe.
+    pub interpolate: Interpolate,
+}
+
+/// A per-axis keyframe track.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Vec3Channel {
+    /// Keyframes sorted ascending by time.
+    pub keyframes: Vec<Keyframe>,
+}
+
+fn catmull_rom(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    0.5 * ((2.0 * p1)
+        + (-p0 + p2) * t
+        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
+}
+
+impl Vec3Channel {
+    /// Build a channel, sorting keyframes by time (stable).
+    pub fn new(mut keyframes: Vec<Keyframe>) -> Self {
+        keyframes.sort_by(|a, b| a.time.total_cmp(&b.time));
+        Self { keyframes }
+    }
+
+    /// `true` when the channel has no keyframes.
+    pub fn is_empty(&self) -> bool {
+        self.keyframes.is_empty()
+    }
+
+    /// `true` when any component needs a [`MolangContext`].
+    pub fn has_molang(&self) -> bool {
+        self.keyframes
+            .iter()
+            .any(|frame| frame.value.iter().any(TrackValue::is_molang))
+    }
+
+    /// Sample all three axes at `time` seconds.
+    pub fn sample(&self, time: f32, ctx: &MolangContext) -> [f32; 3] {
+        [
+            self.sample_axis(0, time, ctx),
+            self.sample_axis(1, time, ctx),
+            self.sample_axis(2, time, ctx),
+        ]
+    }
+
+    fn sample_axis(&self, axis: usize, time: f32, ctx: &MolangContext) -> f32 {
+        let keyframes = &self.keyframes;
+        let Some(first) = keyframes.first() else {
+            return 0.0;
+        };
+        if !time.is_finite() || time <= first.time {
+            return first.value[axis].sample(ctx);
+        }
+        let last = keyframes.len() - 1;
+        if time >= keyframes[last].time {
+            return keyframes[last].value[axis].sample(ctx);
+        }
+        let right = keyframes.partition_point(|frame| frame.time <= time);
+        let left = right - 1;
+        let span = keyframes[right].time - keyframes[left].time;
+        let t = if span > 0.0 {
+            ((time - keyframes[left].time) / span).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let from = keyframes[left].value[axis].sample(ctx);
+        let to = keyframes[right].value[axis].sample(ctx);
+        match keyframes[left].interpolate {
+            Interpolate::Step => from,
+            Interpolate::Linear => from + (to - from) * t,
+            Interpolate::CatmullRom => {
+                let before = if left > 0 {
+                    keyframes[left - 1].value[axis].sample(ctx)
+                } else {
+                    from
+                };
+                let after = if right + 1 <= last {
+                    keyframes[right + 1].value[axis].sample(ctx)
+                } else {
+                    to
+                };
+                catmull_rom(before, from, to, after, t)
+            }
+        }
+    }
+}
+
+/// Loop behavior of a clip.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AnimationLoopMode {
+    /// `loop: false` — play once, clamp at the end.
+    #[default]
+    Once,
+    /// `loop: true` — wrap at the clip duration.
+    Loop,
+    /// `loop: "hold_on_last_frame"` — play once, freeze the final pose.
+    HoldOnLastFrame,
+}
+
+/// One bone's channels inside a clip. A missing channel leaves that track at
+/// its rest value (`0` rotation, `0` offset, `1` scale).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AnimationBone {
+    /// Rotation keyframes in degrees.
+    pub rotation: Option<Vec3Channel>,
+    /// Position offsets in model units.
+    pub position: Option<Vec3Channel>,
+    /// Scale multipliers.
+    pub scale: Option<Vec3Channel>,
+}
+
+impl AnimationBone {
+    /// `true` when no channel drives this bone.
+    pub fn is_empty(&self) -> bool {
+        self.rotation.is_none() && self.position.is_none() && self.scale.is_none()
+    }
+
+    /// `true` when any channel needs a [`MolangContext`].
+    pub fn has_molang(&self) -> bool {
+        [&self.rotation, &self.position, &self.scale]
+            .into_iter()
+            .flatten()
+            .any(Vec3Channel::has_molang)
+    }
+}
+
+/// One parsed animation clip.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnimationClip {
+    /// Clip name (`animation.<rig>.<action>`).
+    pub name: String,
+    /// Loop behavior.
+    pub loop_mode: AnimationLoopMode,
+    /// Declared `animation_length` in seconds, if any.
+    pub animation_length: Option<f32>,
+    /// Per-bone channels keyed by bone name.
+    pub bones: BTreeMap<String, AnimationBone>,
+}
+
+impl AnimationClip {
+    /// Clip duration in seconds: the declared `animation_length`, else the last
+    /// keyframe time across every channel.
+    pub fn duration(&self) -> f32 {
+        if let Some(length) = self.animation_length {
+            return length.max(0.0);
+        }
+        let mut last: f32 = 0.0;
+        for bone in self.bones.values() {
+            for channel in [&bone.rotation, &bone.position, &bone.scale]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(frame) = channel.keyframes.last() {
+                    last = last.max(frame.time);
+                }
+            }
+        }
+        last
+    }
+
+    /// Map an absolute clip time onto the local sample time implied by the
+    /// clip's loop mode.
+    pub fn sample_time(&self, time: f32) -> f32 {
+        if !time.is_finite() {
+            return 0.0;
+        }
+        let duration = self.duration();
+        match self.loop_mode {
+            AnimationLoopMode::Loop => {
+                if duration > 0.0 {
+                    time.rem_euclid(duration)
+                } else {
+                    0.0
+                }
+            }
+            AnimationLoopMode::Once | AnimationLoopMode::HoldOnLastFrame => {
+                time.clamp(0.0, duration.max(0.0))
+            }
+        }
+    }
+
+    /// `true` when any channel needs a [`MolangContext`].
+    pub fn has_molang(&self) -> bool {
+        self.bones.values().any(AnimationBone::has_molang)
+    }
+}
+
+/// A parsed `*.animation.json` document.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnimationDocument {
+    /// Declared `format_version`, or `"1.8.0"` when omitted.
+    pub format_version: String,
+    /// Clips keyed by their full animation name.
+    pub animations: BTreeMap<String, AnimationClip>,
+}
+
+impl AnimationDocument {
+    /// Parse one `*.animation.json` document.
+    pub fn parse(json: &str) -> Result<Self, SkeletalJsonError> {
+        let root = parse_json(json).map_err(|e| skeletal_err(format!("animation: {e}")))?;
+        Self::from_json(&root)
+    }
+
+    fn from_json(root: &JsonValue) -> Result<Self, SkeletalJsonError> {
+        let format_version = root
+            .get_str("format_version")
+            .unwrap_or("1.8.0")
+            .to_string();
+        let animations = root
+            .get("animations")
+            .ok_or_else(|| skeletal_err("animation: missing 'animations' object"))?
+            .as_object()
+            .ok_or_else(|| skeletal_err("animation: 'animations' must be an object"))?;
+        let mut clips = BTreeMap::new();
+        for (name, raw) in animations {
+            clips.insert(name.clone(), parse_clip(name, raw)?);
+        }
+        Ok(Self {
+            format_version,
+            animations: clips,
+        })
+    }
+
+    /// Borrow the clip called `name`.
+    pub fn get(&self, name: &str) -> Option<&AnimationClip> {
+        self.animations.get(name)
+    }
+
+    /// Iterate every clip name in sorted order.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.animations.keys().map(String::as_str)
+    }
+}
+
+/// Parse one `*.animation.json` document.
+pub fn parse_animation_document(json: &str) -> Result<AnimationDocument, SkeletalJsonError> {
+    AnimationDocument::parse(json)
+}
+
+/// Keys that live next to bone channels inside a clip object.
+fn is_clip_metadata_key(key: &str) -> bool {
+    matches!(
+        key,
+        "loop"
+            | "animation_length"
+            | "override_previous_animation"
+            | "anim_time_update"
+            | "blend_weight"
+            | "start_delay"
+            | "loop_delay"
+            | "particles"
+            | "sound_effects"
+            | "timeline"
+    )
+}
+
+fn parse_clip(name: &str, raw: &JsonValue) -> Result<AnimationClip, SkeletalJsonError> {
+    let ctx = format!("animation '{name}'");
+    let obj = json_object(raw, &ctx)?;
+    let loop_mode = match field(obj, "loop") {
+        Some(JsonValue::Bool(true)) => AnimationLoopMode::Loop,
+        Some(JsonValue::Bool(false)) | None => AnimationLoopMode::Once,
+        Some(JsonValue::String(value)) => match value.as_str() {
+            "true" | "loop" => AnimationLoopMode::Loop,
+            "false" => AnimationLoopMode::Once,
+            "hold_on_last_frame" => AnimationLoopMode::HoldOnLastFrame,
+            other => {
+                return Err(skeletal_err(format!(
+                    "{ctx}: unsupported 'loop' value '{other}'"
+                )))
+            }
+        },
+        Some(_) => {
+            return Err(skeletal_err(format!(
+                "{ctx}: 'loop' must be a bool or string"
+            )))
+        }
+    };
+    let animation_length = match field(obj, "animation_length") {
+        Some(value) => Some(json_f32(value, &format!("{ctx}: 'animation_length'"))?.max(0.0)),
+        None => None,
+    };
+    let mut bones = BTreeMap::new();
+    for (key, value) in obj {
+        if is_clip_metadata_key(key) {
+            continue;
+        }
+        let Some(channels) = value.as_object() else {
+            continue;
+        };
+        if bones.len() >= MAX_ANIMATION_BONES {
+            return Err(skeletal_err(format!(
+                "{ctx}: more than {MAX_ANIMATION_BONES} driven bones"
+            )));
+        }
+        let bone_ctx = format!("{ctx}: bone '{key}'");
+        bones.insert(
+            key.clone(),
+            AnimationBone {
+                rotation: parse_channel(channels, "rotation", &bone_ctx)?,
+                position: parse_channel(channels, "position", &bone_ctx)?,
+                scale: parse_channel(channels, "scale", &bone_ctx)?,
+            },
+        );
+    }
+    Ok(AnimationClip {
+        name: name.to_string(),
+        loop_mode,
+        animation_length,
+        bones,
+    })
+}
+
+fn parse_channel(
+    obj: &[(String, JsonValue)],
+    key: &str,
+    ctx: &str,
+) -> Result<Option<Vec3Channel>, SkeletalJsonError> {
+    let Some(value) = field(obj, key) else {
+        return Ok(None);
+    };
+    let entries = value
+        .as_object()
+        .ok_or_else(|| skeletal_err(format!("{ctx}: '{key}' must be an object of timeframes")))?;
+    if entries.len() > MAX_ANIMATION_KEYFRAMES {
+        return Err(skeletal_err(format!(
+            "{ctx}: '{key}' has {} keyframes, over the {MAX_ANIMATION_KEYFRAMES} cap",
+            entries.len()
+        )));
+    }
+    let mut keyframes = Vec::with_capacity(entries.len());
+    for (time_text, frame) in entries {
+        let time: f32 = time_text
+            .parse()
+            .map_err(|_| skeletal_err(format!("{ctx}: '{key}' key '{time_text}' is not a time")))?;
+        if !time.is_finite() || time < 0.0 {
+            return Err(skeletal_err(format!(
+                "{ctx}: '{key}' key '{time_text}' is not a non-negative time"
+            )));
+        }
+        let (value, interpolate) =
+            parse_keyframe_value(frame, &format!("{ctx}: '{key}' @ {time_text}"))?;
+        keyframes.push(Keyframe {
+            time,
+            value,
+            interpolate,
+        });
+    }
+    Ok(Some(Vec3Channel::new(keyframes)))
+}
+
+fn parse_keyframe_value(
+    frame: &JsonValue,
+    ctx: &str,
+) -> Result<([TrackValue; 3], Interpolate), SkeletalJsonError> {
+    match frame {
+        JsonValue::Number(_) | JsonValue::String(_) => {
+            let value = parse_axis_value(frame, ctx)?;
+            Ok(([value.clone(), value.clone(), value], Interpolate::Linear))
+        }
+        JsonValue::Array(items) => {
+            if items.len() != 3 {
+                return Err(skeletal_err(format!(
+                    "{ctx}: a vector keyframe needs 3 components, found {}",
+                    items.len()
+                )));
+            }
+            Ok((
+                [
+                    parse_axis_value(&items[0], ctx)?,
+                    parse_axis_value(&items[1], ctx)?,
+                    parse_axis_value(&items[2], ctx)?,
+                ],
+                Interpolate::Linear,
+            ))
+        }
+        JsonValue::Object(entries) => {
+            let interpolate = match field(entries, "lerp_mode").and_then(JsonValue::as_str) {
+                Some("linear") => Interpolate::Linear,
+                Some("catmullrom") => Interpolate::CatmullRom,
+                Some("step") => Interpolate::Step,
+                Some(other) => {
+                    return Err(skeletal_err(format!(
+                        "{ctx}: unsupported lerp_mode '{other}'"
+                    )))
+                }
+                None => Interpolate::Linear,
+            };
+            let vector = field(entries, "vector")
+                .or_else(|| field(entries, "post"))
+                .or_else(|| field(entries, "pre"))
+                .ok_or_else(|| {
+                    skeletal_err(format!(
+                        "{ctx}: an object keyframe needs 'vector'/'pre'/'post'"
+                    ))
+                })?;
+            let (value, nested) = parse_keyframe_value(vector, ctx)?;
+            if nested != Interpolate::Linear {
+                return Err(skeletal_err(format!(
+                    "{ctx}: nested lerp_mode inside a vector keyframe"
+                )));
+            }
+            Ok((value, interpolate))
+        }
+        JsonValue::Null | JsonValue::Bool(_) => Err(skeletal_err(format!(
+            "{ctx}: keyframe must be a number, string, [x, y, z], or vector object"
+        ))),
+    }
+}
+
+fn parse_axis_value(value: &JsonValue, ctx: &str) -> Result<TrackValue, SkeletalJsonError> {
+    if let Some(text) = value.as_str() {
+        return compile_track_value(text);
+    }
+    Ok(TrackValue::Literal(json_f32(value, ctx)?))
+}
+/// One bone's resolved pose for one frame: a flat, GPU-ready column-major
+/// matrix plus the channels that produced it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BoneWorldMatrix {
+    /// Index into [`SkeletalModelSpec::bones`].
+    pub bone: usize,
+    /// World matrix in **model units** (see [`MODEL_UNITS_PER_BLOCK`]).
+    pub matrix: [f32; 16],
+    /// Local rotation in degrees after animation (`X -> Y -> Z`).
+    pub rotation_deg: [f32; 3],
+    /// Local translation offset in model units.
+    pub position: [f32; 3],
+    /// Local scale.
+    pub scale: [f32; 3],
+    /// The bone's pivot in model units.
+    pub pivot: [f32; 3],
+}
+
+impl BoneWorldMatrix {
+    /// Transform one model-space point into world model space.
+    pub fn transform_point(&self, point: [f32; 3]) -> [f32; 3] {
+        Mat4::from_column_major(self.matrix).transform_point(point)
+    }
+
+    /// The same matrix rescaled so translations read in Minecraft blocks.
+    pub fn matrix_in_blocks(&self) -> [f32; 16] {
+        model_units_to_blocks(&self.matrix)
+    }
+}
+
+/// Rescale a model-unit matrix so its translation reads in blocks. Rotation
+/// and scale are unitless and pass through untouched.
+pub fn model_units_to_blocks(matrix: &[f32; 16]) -> [f32; 16] {
+    let mut out = *matrix;
+    for slot in out.iter_mut().skip(12).take(3) {
+        *slot /= MODEL_UNITS_PER_BLOCK;
+    }
+    out
+}
+
+fn compose_bone_local(
+    pivot: [f32; 3],
+    rotation_deg: [f32; 3],
+    position: [f32; 3],
+    scale: [f32; 3],
+) -> Mat4 {
+    Mat4::from_translation(pivot)
+        .mul(&Mat4::from_euler_degrees(rotation_deg))
+        .mul(&Mat4::from_scale(scale))
+        .mul(&Mat4::from_translation([-pivot[0], -pivot[1], -pivot[2]]))
+        .mul(&Mat4::from_translation(position))
+}
+
+/// Resolve one frame: sample `anim` (or the bind pose when `None`) and compose
+/// every bone's world matrix in a single flat pass.
+///
+/// The returned vector is index-aligned with [`SkeletalModelSpec::bones`], so
+/// `pose[bone].matrix` is exactly the transform to hand the GPU for that bone:
+/// no matrix stack, no per-bone allocation, no JVM/OpenGL work. Because the
+/// model's bones are already topologically ordered, every parent's matrix is
+/// finished before its children are read.
+///
+/// Animation channels **replace** the corresponding rest channel, matching
+/// GeckoLib's baked-bone behaviour; bones a clip does not drive keep their
+/// `.geo.json` rest pose.
+pub fn evaluate_skeletal_pose(
+    model: &SkeletalModelSpec,
+    anim: Option<&AnimationClip>,
+    molang: &MolangContext,
+) -> Vec<BoneWorldMatrix> {
+    let mut frame = *molang;
+    if let Some(clip) = anim {
+        frame.anim_time = clip.sample_time(molang.anim_time);
+    }
+    let mut out: Vec<BoneWorldMatrix> = Vec::with_capacity(model.bones.len());
+    for (index, bone) in model.bones.iter().enumerate() {
+        let channels = anim.and_then(|clip| clip.bones.get(&bone.name));
+        let rotation = match channels.and_then(|channels| channels.rotation.as_ref()) {
+            Some(channel) => sanitize_triplet(channel.sample(frame.anim_time, &frame), 0.0),
+            None => sanitize_triplet(bone.rotation, 0.0),
+        };
+        let position = match channels.and_then(|channels| channels.position.as_ref()) {
+            Some(channel) => sanitize_triplet(channel.sample(frame.anim_time, &frame), 0.0),
+            None => [0.0; 3],
+        };
+        let scale = match channels.and_then(|channels| channels.scale.as_ref()) {
+            Some(channel) => sanitize_triplet(channel.sample(frame.anim_time, &frame), 1.0),
+            None => [1.0; 3],
+        };
+        let local = compose_bone_local(bone.pivot, rotation, position, scale);
+        let matrix = match model.parents.get(index).copied().flatten() {
+            // Parents always precede children, so this read is always ready.
+            Some(parent) => Mat4::from_column_major(out[parent].matrix)
+                .mul(&local)
+                .as_column_major(),
+            None => local.as_column_major(),
+        };
+        out.push(BoneWorldMatrix {
+            bone: index,
+            matrix,
+            rotation_deg: rotation,
+            position,
+            scale,
+            pivot: bone.pivot,
+        });
+    }
+    out
+}
+
+/// Flatten a pose into one contiguous `[f32; 16]`-per-bone buffer, ready for a
+/// single uniform/instance upload.
+pub fn pose_matrix_buffer(pose: &[BoneWorldMatrix]) -> Vec<[f32; 16]> {
+    pose.iter().map(|bone| bone.matrix).collect()
+}
+
+// ===========================================================================
+// 7. Citadel-style multi-segment follow chains
+// ===========================================================================
+
+/// Hard cap on links one follow chain may carry (dragon necks and tails,
+/// snake bodies, centipedes).
+pub const MAX_FOLLOW_CHAIN_SEGMENTS: usize = 256;
+
+/// One link of a multi-segment follow chain in world space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FollowSegment {
+    /// World position of this link's joint.
+    pub pos: [f64; 3],
+    /// Facing yaw in radians (vanilla convention: `0` faces `+Z`).
+    pub yaw: f32,
+    /// Facing pitch in radians (positive looks down).
+    pub pitch: f32,
+}
+
+/// Declarative parameters shared by every multi-segment creature — dragon
+/// necks and tails, hydra heads, naga bodies, snakes, and centipedes all use
+/// one solver.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FollowChainSpec {
+    /// Exact centre-to-centre spacing between consecutive links (blocks).
+    pub segment_length: f64,
+    /// Per-joint bend limit in radians, measured against the parent's axis.
+    pub max_bend_rad: f32,
+    /// Absolute pitch limit in radians any link may reach.
+    pub max_pitch_rad: f32,
+    /// Per-second rate a link's direction chases its target. `<= 0` is rigid;
+    /// larger values trail less.
+    pub stiffness_per_second: f64,
+    /// Height in blocks each link is held above conforming terrain.
+    pub terrain_clearance: f64,
+    /// Largest upward correction one step may apply, in blocks.
+    pub max_terrain_lift: f64,
+}
+
+impl FollowChainSpec {
+    /// Defaults for a long serpentine body whose links sit `segment_length`
+    /// blocks apart.
+    pub fn new(segment_length: f64) -> Self {
+        Self {
+            segment_length,
+            ..Self::default()
+        }
+    }
+}
+
+impl Default for FollowChainSpec {
+    fn default() -> Self {
+        Self {
+            segment_length: 1.5,
+            max_bend_rad: 25.0_f32.to_radians(),
+            max_pitch_rad: 80.0_f32.to_radians(),
+            stiffness_per_second: 12.0,
+            terrain_clearance: 0.5,
+            max_terrain_lift: 2.0,
+        }
+    }
+}
+
+/// Terrain a follow chain conforms to.
+pub trait TerrainConform {
+    /// Surface height at `(x, z)`, or `None` where there is no terrain.
+    fn surface_y(&self, x: f64, z: f64) -> Option<f64>;
+}
+
+/// Flat ground at the wrapped height — the trivial [`TerrainConform`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FlatTerrain(pub f64);
+
+impl TerrainConform for FlatTerrain {
+    fn surface_y(&self, _x: f64, _z: f64) -> Option<f64> {
+        Some(self.0)
+    }
+}
+
+/// What one [`step_follow_chain`] call had to clamp.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FollowChainStep {
+    /// Links whose direction hit [`FollowChainSpec::max_bend_rad`].
+    pub bend_limited: usize,
+    /// Links whose pitch hit [`FollowChainSpec::max_pitch_rad`].
+    pub pitch_limited: usize,
+    /// Links raised by terrain conforming.
+    pub terrain_lifted: usize,
+    /// Links that fell back to their parent's axis because their own direction
+    /// was degenerate.
+    pub resynced: usize,
+}
+
+/// A stepped follow chain: the spec plus its live links.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FollowChain {
+    /// Shared parameters.
+    pub spec: FollowChainSpec,
+    /// Links, index `0` being the head.
+    pub segments: Vec<FollowSegment>,
+}
+
+impl FollowChain {
+    /// Build a chain of `segments` links lying straight along `-Z`, spaced
+    /// exactly `spec.segment_length` apart.
+    pub fn new(spec: FollowChainSpec, segments: usize) -> Self {
+        let count = segments.clamp(1, MAX_FOLLOW_CHAIN_SEGMENTS);
+        let length = sanitize_segment_length(spec.segment_length);
+        let links = (0..count)
+            .map(|index| FollowSegment {
+                pos: [0.0, 0.0, -(index as f64) * length],
+                yaw: 0.0,
+                pitch: 0.0,
+            })
+            .collect();
+        Self {
+            spec,
+            segments: links,
+        }
+    }
+
+    /// Advance the chain one step; see [`step_follow_chain`].
+    pub fn step(
+        &mut self,
+        head_pos: [f64; 3],
+        head_yaw: f32,
+        head_pitch: f32,
+        dt: f32,
+        terrain: Option<&dyn TerrainConform>,
+    ) -> FollowChainStep {
+        step_follow_chain(
+            &self.spec,
+            &mut self.segments,
+            head_pos,
+            head_yaw,
+            head_pitch,
+            dt,
+            terrain,
+        )
+    }
+}
+
+fn sanitize_segment_length(length: f64) -> f64 {
+    if length.is_finite() && length > 0.0 {
+        length
+    } else {
+        0.0
+    }
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0].mul_add(b[0], a[1].mul_add(b[1], a[2] * b[2]))
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn normalize(v: [f64; 3]) -> Option<[f64; 3]> {
+    let length = dot(v, v).sqrt();
+    if length > 1e-12 && length.is_finite() {
+        Some([v[0] / length, v[1] / length, v[2] / length])
+    } else {
+        None
+    }
+}
+
+fn rotate_about(v: [f64; 3], axis: [f64; 3], angle: f64) -> [f64; 3] {
+    let (sin, cos) = angle.sin_cos();
+    let k = cross(axis, v);
+    let d = dot(axis, v) * (1.0 - cos);
+    [
+        v[0] * cos + k[0] * sin + axis[0] * d,
+        v[1] * cos + k[1] * sin + axis[1] * d,
+        v[2] * cos + k[2] * sin + axis[2] * d,
+    ]
+}
+
+/// Clamp `dir` into the cone of half-angle `max_bend` around `axis`, returning
+/// the clamped direction and whether it had to move.
+///
+/// The deviation is clamped *to* `max_bend`, not reduced *by* it: a link that
+/// is 90 degrees out of line snaps onto the cone edge instead of landing at 65
+/// degrees and being reported as clamped. The smoothing pass is what supplies
+/// the compliant, trailing motion; this is the hard geometric limit.
+fn clamp_conic(dir: [f64; 3], axis: [f64; 3], max_bend: f64) -> ([f64; 3], bool) {
+    let cos_angle = dot(dir, axis).clamp(-1.0, 1.0);
+    let angle = cos_angle.acos();
+    if angle <= max_bend {
+        return (dir, false);
+    }
+    let rotation_axis = match normalize(cross(dir, axis)) {
+        Some(axis) => axis,
+        None => {
+            // Parallel or anti-parallel: any perpendicular axis is stable.
+            let helper = if dir[1].abs() < 0.9 {
+                [0.0, 1.0, 0.0]
+            } else {
+                [1.0, 0.0, 0.0]
+            };
+            match normalize(cross(dir, helper)) {
+                Some(axis) => axis,
+                None => return (dir, true),
+            }
+        }
+    };
+    (rotate_about(dir, rotation_axis, angle - max_bend), true)
+}
+
+/// Unit forward vector of one link (vanilla yaw/pitch convention).
+fn segment_forward(segment: &FollowSegment) -> [f64; 3] {
+    let look = look_direction(segment.yaw, segment.pitch);
+    [look[0], look[1], look[2]]
+}
+
+fn yaw_pitch_from_direction(dir: [f64; 3]) -> (f32, f32) {
+    let yaw = (-dir[0]).atan2(dir[2]) as f32;
+    let pitch = (-dir[1].clamp(-1.0, 1.0)).asin() as f32;
+    (wrap_radians(yaw), pitch)
+}
+
+fn pitch_from_sin(sin: f64) -> f64 {
+    (-sin.clamp(-1.0, 1.0)).asin()
+}
+
+/// Advance a multi-segment follow chain by one step.
+///
+/// Link `0` snaps to `head_pos` / `head_yaw` / `head_pitch`. Every following
+/// link is then placed **exactly** `spec.segment_length` from its parent while,
+/// in order, its bend is clamped into the parent's cone, its direction is eased
+/// toward the target at `spec.stiffness_per_second`, its pitch is clamped, and
+/// it is lifted onto `terrain` when the surface would clip it. Every one of
+/// those corrections only *rotates* the parent-to-child vector, so exact
+/// segment spacing survives the whole chain.
+///
+/// The joint cone is re-established after each correction because it is the
+/// constraint that keeps the body connected: when the pitch limit and the cone
+/// cannot both hold, the cone wins and [`FollowChainStep::pitch_limited`] still
+/// records that the limit was reached.
+pub fn step_follow_chain(
+    spec: &FollowChainSpec,
+    segments: &mut [FollowSegment],
+    head_pos: [f64; 3],
+    head_yaw: f32,
+    head_pitch: f32,
+    dt: f32,
+    terrain: Option<&dyn TerrainConform>,
+) -> FollowChainStep {
+    let mut step = FollowChainStep::default();
+    if segments.is_empty() {
+        return step;
+    }
+    let spacing = sanitize_segment_length(spec.segment_length);
+    let max_bend = if spec.max_bend_rad.is_finite() {
+        f64::from(spec.max_bend_rad.abs())
+    } else {
+        0.0
+    };
+    let max_pitch = if spec.max_pitch_rad.is_finite() {
+        f64::from(spec.max_pitch_rad.abs()).clamp(0.0, std::f64::consts::FRAC_PI_2)
+    } else {
+        0.0
+    };
+    let clearance = if spec.terrain_clearance.is_finite() {
+        spec.terrain_clearance
+    } else {
+        0.0
+    };
+    let max_lift = if spec.max_terrain_lift.is_finite() && spec.max_terrain_lift > 0.0 {
+        spec.max_terrain_lift
+    } else {
+        0.0
+    };
+    let alpha = if !spec.stiffness_per_second.is_finite() || spec.stiffness_per_second <= 0.0 {
+        1.0
+    } else if !dt.is_finite() || dt <= 0.0 {
+        0.0
+    } else {
+        (1.0 - (-spec.stiffness_per_second * f64::from(dt)).exp()).clamp(0.0, 1.0)
+    };
+
+    {
+        let head = &mut segments[0];
+        if head_pos.iter().all(|v| v.is_finite()) {
+            head.pos = head_pos;
+        }
+        head.yaw = wrap_radians(head_yaw);
+        let pitch = if head_pitch.is_finite() {
+            head_pitch
+        } else {
+            0.0
+        };
+        head.pitch = f64::from(pitch).clamp(-max_pitch, max_pitch) as f32;
+    }
+
+    for index in 1..segments.len() {
+        let parent_pos = segments[index - 1].pos;
+        let parent_axis = segment_forward(&segments[index - 1]);
+        let mut dir = match normalize([
+            parent_pos[0] - segments[index].pos[0],
+            parent_pos[1] - segments[index].pos[1],
+            parent_pos[2] - segments[index].pos[2],
+        ]) {
+            Some(dir) => dir,
+            None => {
+                step.resynced += 1;
+                parent_axis
+            }
+        };
+        // 1. Bend clamp into the parent's cone.
+        let (clamped, limited) = clamp_conic(dir, parent_axis, max_bend);
+        if limited {
+            step.bend_limited += 1;
+        }
+        dir = clamped;
+        // 2. Ease toward the target at the chain's stiffness.
+        if alpha < 1.0 {
+            let current = segment_forward(&segments[index]);
+            let blended = [
+                current[0] + (dir[0] - current[0]) * alpha,
+                current[1] + (dir[1] - current[1]) * alpha,
+                current[2] + (dir[2] - current[2]) * alpha,
+            ];
+            dir = normalize(blended).unwrap_or(dir);
+            let (clamped, limited) = clamp_conic(dir, parent_axis, max_bend);
+            if limited {
+                step.bend_limited += 1;
+            }
+            dir = clamped;
+        }
+        // 3. Pitch clamp.
+        let mut yaw_pitch = yaw_pitch_from_direction(dir);
+        if f64::from(yaw_pitch.1).abs() > max_pitch {
+            step.pitch_limited += 1;
+            let pitch = f64::from(yaw_pitch.1).clamp(-max_pitch, max_pitch);
+            yaw_pitch.1 = pitch as f32;
+            let look = look_direction(yaw_pitch.0, pitch as f32);
+            if let Some(rebuilt) = normalize([look[0], look[1], look[2]]) {
+                dir = rebuilt;
+            }
+            // The joint cone is the physical constraint that keeps the body
+            // connected, so it is re-established after the pitch correction and
+            // wins outright when the two cannot both hold.
+            let (clamped, limited) = clamp_conic(dir, parent_axis, max_bend);
+            if limited {
+                step.bend_limited += 1;
+            }
+            dir = clamped;
+            yaw_pitch = yaw_pitch_from_direction(dir);
+        }
+        // 4. Terrain conform — raising a link is again a pure rotation.
+        if spacing > 0.0 {
+            if let Some(surface) =
+                terrain.and_then(|probe| probe.surface_y(parent_pos[0], parent_pos[2]))
+            {
+                if surface.is_finite() {
+                    let wanted_y = surface + clearance;
+                    let child_y = parent_pos[1] - dir[1] * spacing;
+                    if child_y < wanted_y {
+                        // `dir.y <= cap` puts the link on the surface; the lift
+                        // cap keeps one step from snapping it there.
+                        let cap = ((parent_pos[1] - wanted_y) / spacing).clamp(-1.0, 1.0);
+                        let lift_floor = (dir[1] - max_lift / spacing).max(-1.0);
+                        let target_sin = dir[1].min(cap).max(lift_floor);
+                        if target_sin < dir[1] {
+                            step.terrain_lifted += 1;
+                            let pitch = pitch_from_sin(target_sin).clamp(-max_pitch, max_pitch);
+                            let look = look_direction(yaw_pitch.0, pitch as f32);
+                            if let Some(lifted) = normalize([look[0], look[1], look[2]]) {
+                                let (clamped, limited) = clamp_conic(lifted, parent_axis, max_bend);
+                                if limited {
+                                    step.bend_limited += 1;
+                                }
+                                dir = clamped;
+                            }
+                            yaw_pitch = yaw_pitch_from_direction(dir);
+                        }
+                    }
+                }
+            }
+        }
+        segments[index].pos = [
+            parent_pos[0] - dir[0] * spacing,
+            parent_pos[1] - dir[1] * spacing,
+            parent_pos[2] - dir[2] * spacing,
+        ];
+        segments[index].yaw = yaw_pitch.0;
+        segments[index].pitch = yaw_pitch.1;
+    }
+    step
+}
+
+// ===========================================================================
 // Tests
 // ===========================================================================
 
@@ -2870,5 +4852,409 @@ mod tests {
             .and_then(|h| h.as_any().downcast_ref::<SimpleSlotInventory>())
             .expect("chest endpoint");
         assert_eq!(chest.total_items(), 3);
+    }
+
+    // ===========================================================================
+    // Skeletal rigs — `.geo.json`, `*.animation.json`, Molang, and follow chains
+    // ===========================================================================
+
+    const DRAGON_GEO: &str = r#"{
+  "format_version": "1.12.0",
+  "minecraft:geometry": [
+    {
+      "description": { "identifier": "geometry.anybeast.dragon", "texture_width": 128, "texture_height": 128 },
+      "bones": [
+        { "name": "wing", "parent": "body", "pivot": [0.0, 12.0, 0.0], "rotation": [0.0, 0.0, 45.0] },
+        {
+          "name": "body",
+          "pivot": [0.0, 8.0, 0.0],
+          "cubes": [
+            { "origin": [-4.0, 6.0, -8.0], "size": [8.0, 8.0, 16.0], "uv": [0.0, 0.0], "inflate": 0.5, "mirror": true }
+          ]
+        },
+        { "name": "head", "parent": "neck", "pivot": [0.0, 12.0, -14.0] },
+        { "name": "neck", "parent": "body", "pivot": [0.0, 12.0, -8.0] }
+      ]
+    }
+  ]
+}"#;
+
+    #[test]
+    fn geo_json_orders_bones_parent_before_child_and_parses_cubes() {
+        let model = SkeletalModelSpec::parse(DRAGON_GEO).expect("dragon geo parses");
+        assert_eq!(model.format_version, "1.12.0");
+        assert_eq!(model.identifier, "geometry.anybeast.dragon");
+        // Declared wing, body, head, neck — resolved to a parent-first flat order.
+        let names: Vec<&str> = model.bones.iter().map(|bone| bone.name.as_str()).collect();
+        assert_eq!(names, ["body", "wing", "neck", "head"]);
+        assert_eq!(
+            model.parents,
+            vec![None, Some(0), Some(0), Some(2)],
+            "every parent index must be smaller than its child's"
+        );
+        // Declaration order is preserved on the bone itself.
+        assert_eq!(model.bone("body").map(|bone| bone.order), Some(1));
+        let cube = model.bones[0].cubes[0];
+        assert_eq!(cube.origin, [-4.0, 6.0, -8.0]);
+        assert_eq!(cube.size, [8.0, 8.0, 16.0]);
+        assert_eq!(cube.uv, [0.0, 0.0]);
+        assert_eq!(cube.inflate, [0.5, 0.5, 0.5]);
+        assert!(cube.mirror);
+        // Per-face UVs and per-axis inflate are accepted too.
+        let per_face = r#"{
+      "minecraft:geometry": [
+        { "bones": [ { "name": "root", "cubes": [
+          { "origin": [0, 0, 0], "size": [2, 2, 2],
+            "uv": { "north": { "uv": [8, 4], "uv_size": [2, 2] } },
+            "inflate": [0.25, 0.5, 1.0] }
+        ] } ] }
+      ]
+    }"#;
+        let model = SkeletalModelSpec::parse(per_face).expect("per-face geo parses");
+        assert_eq!(model.bones[0].cubes[0].uv, [8.0, 4.0]);
+        assert_eq!(model.bones[0].cubes[0].inflate, [0.25, 0.5, 1.0]);
+        assert_eq!(model.len(), 1);
+        assert!(!model.is_empty());
+    }
+
+    #[test]
+    fn geo_json_rejects_cycles_unknown_parents_and_duplicate_names() {
+        let cycle = r#"{
+      "minecraft:geometry": [
+        { "bones": [
+          { "name": "a", "parent": "b" },
+          { "name": "b", "parent": "a" }
+        ] }
+      ]
+    }"#;
+        let error = SkeletalModelSpec::parse(cycle).expect_err("cycles must fail closed");
+        assert!(error.reason().contains("cycle"), "{error}");
+
+        let orphan = r#"{
+      "minecraft:geometry": [ { "bones": [ { "name": "tail", "parent": "ghost" } ] } ]
+    }"#;
+        let error = SkeletalModelSpec::parse(orphan).expect_err("unknown parents fail closed");
+        assert!(error.reason().contains("ghost"), "{error}");
+
+        let duplicate = r#"{
+      "minecraft:geometry": [ { "bones": [ { "name": "a" }, { "name": "a" } ] } ]
+    }"#;
+        let error = SkeletalModelSpec::parse(duplicate).expect_err("duplicate names fail closed");
+        assert!(error.reason().contains("duplicate"), "{error}");
+
+        assert!(SkeletalModelSpec::parse("{}").is_err());
+        assert!(SkeletalModelSpec::parse("not json").is_err());
+    }
+
+    #[test]
+    fn skeletal_pose_carries_child_pivots_through_a_rotated_parent() {
+        let geo = r#"{
+      "format_version": "1.12.0",
+      "minecraft:geometry": [
+        { "bones": [
+          { "name": "body", "pivot": [0.0, 0.0, 0.0], "rotation": [0.0, 90.0, 0.0] },
+          { "name": "head", "parent": "body", "pivot": [0.0, 0.0, -10.0] }
+        ] }
+      ]
+    }"#;
+        let model = SkeletalModelSpec::parse(geo).expect("geo parses");
+        let pose = evaluate_skeletal_pose(&model, None, &MolangContext::default());
+        assert_eq!(pose.len(), 2);
+        assert_eq!(pose[0].bone, 0);
+        assert_eq!(pose[1].bone, 1);
+        // The body's 90-degree yaw about +Y carries its child's pivot from
+        // (0, 0, -10) round to (-10, 0, 0).
+        let head = pose[1].transform_point(pose[1].pivot);
+        assert!((head[0] + 10.0).abs() < 1e-5, "head x = {}", head[0]);
+        assert!(head[1].abs() < 1e-5, "head y = {}", head[1]);
+        assert!(head[2].abs() < 1e-5, "head z = {}", head[2]);
+        // Matrices are finite and the buffer is 16 floats per bone.
+        for bone in &pose {
+            assert!(bone.matrix.iter().all(|v| v.is_finite()));
+        }
+        assert_eq!(pose_matrix_buffer(&pose).len(), 2);
+        // Blocks rescale translations only (identity here, so it round-trips).
+        assert_eq!(pose[0].matrix_in_blocks(), pose[0].matrix);
+        let offset = Mat4::from_translation([16.0, 0.0, 32.0]);
+        assert_eq!(
+            model_units_to_blocks(&offset.as_column_major()),
+            Mat4::from_translation([1.0, 0.0, 2.0]).as_column_major()
+        );
+        // Euler order is X, then Y, then Z: X and Y rotations do not commute.
+        let xyz = Mat4::from_euler_degrees([0.0, 90.0, 0.0]).transform_point([0.0, 0.0, -10.0]);
+        assert!((xyz[0] + 10.0).abs() < 1e-5 && xyz[2].abs() < 1e-5);
+    }
+
+    #[test]
+    fn animation_keyframes_interpolate_linear_catmullrom_and_step() {
+        let json = r#"{
+      "format_version": "1.8.0",
+      "animations": {
+        "animation.anybeast.dragon.turn": {
+          "loop": true,
+          "animation_length": 2.0,
+          "bones": {
+            "neck": {
+              "rotation": {
+                "0.0": [0.0, 0.0, 0.0],
+                "1.0": { "vector": [0.0, 0.0, 90.0], "lerp_mode": "catmullrom" },
+                "2.0": [0.0, 0.0, 0.0]
+              }
+            },
+            "tail": {
+              "rotation": {
+                "0.0": { "vector": [0.0, 0.0, 0.0], "lerp_mode": "step" },
+                "1.0": [0.0, 0.0, 45.0]
+              }
+            }
+          }
+        }
+      }
+    }"#;
+        let document = AnimationDocument::parse(json).expect("animation parses");
+        assert_eq!(document.format_version, "1.8.0");
+        assert_eq!(
+            document.names().collect::<Vec<_>>(),
+            ["animation.anybeast.dragon.turn"]
+        );
+        let clip = document
+            .get("animation.anybeast.dragon.turn")
+            .expect("clip exists");
+        assert_eq!(clip.loop_mode, AnimationLoopMode::Loop);
+        assert_eq!(clip.duration(), 2.0);
+        assert!(!clip.has_molang());
+        let ctx = MolangContext::default();
+        let neck = clip.bones["neck"].rotation.as_ref().expect("neck rotation");
+        // Linear span 0.0 -> 1.0: half way is half of 90 degrees.
+        assert!((neck.sample(0.5, &ctx)[2] - 45.0).abs() < 1e-4);
+        assert!((neck.sample(1.0, &ctx)[2] - 90.0).abs() < 1e-4);
+        // Catmull-Rom span 1.0 -> 2.0 through (0, 90, 0) with clamped ends gives
+        // 50.625 degrees at the midpoint, not the linear 45.
+        let midpoint = neck.sample(1.5, &ctx)[2];
+        assert!(
+            (midpoint - 50.625).abs() < 1e-4,
+            "catmullrom midpoint {midpoint}"
+        );
+        assert!((neck.sample(2.0, &ctx)[2]).abs() < 1e-4);
+        // Step holds the left keyframe until the right one arrives.
+        let tail = clip.bones["tail"].rotation.as_ref().expect("tail rotation");
+        assert!(tail.sample(0.75, &ctx)[2].abs() < 1e-4);
+        assert!((tail.sample(1.0, &ctx)[2] - 45.0).abs() < 1e-4);
+        // Looping clips wrap their clock; once-clips clamp.
+        assert!((clip.sample_time(2.5) - 0.5).abs() < 1e-6);
+        assert!((clip.sample_time(9.0) - 1.0).abs() < 1e-6);
+        let once = r#"{"animations":{"animation.x.idle":{"loop":false,"bones":{"root":{"rotation":{"0.0":[0.0,0.0,0.0],"1.0":[0.0,0.0,10.0]}}}}}}"#;
+        let once = AnimationDocument::parse(once).expect("once clip parses");
+        let idle = once.get("animation.x.idle").expect("idle clip");
+        assert_eq!(idle.loop_mode, AnimationLoopMode::Once);
+        assert_eq!(idle.duration(), 1.0);
+        assert!((idle.sample_time(5.0) - 1.0).abs() < 1e-6);
+        let held = r#"{"animations":{"animation.x.hold":{"loop":"hold_on_last_frame","bones":{"root":{"rotation":{"0.0":[0.0,0.0,0.0],"1.0":[0.0,0.0,10.0]}}}}}}"#;
+        let held = AnimationDocument::parse(held).expect("hold clip parses");
+        assert_eq!(
+            held.get("animation.x.hold").map(|clip| clip.loop_mode),
+            Some(AnimationLoopMode::HoldOnLastFrame)
+        );
+    }
+
+    #[test]
+    fn molang_subset_evaluates_queries_and_math_functions() {
+        let ctx = MolangContext::new(1.0, 1.5, 0.5, 42.0);
+        let eval = |source: &str| {
+            MolangExpr::parse(source)
+                .unwrap_or_else(|error| panic!("{source} must parse: {error}"))
+                .eval(&ctx)
+        };
+        // math.sin/cos take degrees, exactly like Bedrock Molang.
+        assert!((eval("math.sin(query.anim_time * 90)") - 1.0).abs() < 1e-6);
+        assert!((eval("math.sin(45)") - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+        assert!((eval("math.cos(0)") - 1.0).abs() < 1e-6);
+        assert!((eval("math.abs(-2.5)") - 2.5).abs() < 1e-6);
+        assert!((eval("math.clamp(7, 0, 1)") - 1.0).abs() < 1e-6);
+        assert!(eval("math.clamp(-7, 0, 1)").abs() < 1e-6);
+        assert!((eval("math.lerp(0, 10, 0.25)") - 2.5).abs() < 1e-6);
+        // Precedence, parentheses, unary minus, and the q. alias.
+        assert!((eval("1 + 2 * 3") - 7.0).abs() < 1e-6);
+        assert!((eval("(1 + 2) * 3") - 9.0).abs() < 1e-6);
+        assert!((eval("-q.limb_swing") + 1.5).abs() < 1e-6);
+        assert!(eval("query.limb_swing_amount * 100 - 50").abs() < 1e-6);
+        assert!((eval("query.life_time / 2 - 21")).abs() < 1e-6);
+        assert!((eval("math.pi") - std::f32::consts::PI).abs() < 1e-6);
+        // A zero divisor yields 0 rather than an infinity, matching Molang.
+        assert!(eval("1 / 0").abs() < 1e-6);
+        // Fail-closed on everything outside the subset.
+        for bad in [
+            "query.is_sitting",
+            "math.floor(1)",
+            "1 +",
+            "(1 + 2",
+            "math.sin(1, 2)",
+            "3 % 2",
+        ] {
+            assert!(
+                MolangExpr::parse(bad).is_err(),
+                "'{bad}' must be rejected by the Molang subset"
+            );
+        }
+        let deep = format!("{}1{}", "(".repeat(40), ")".repeat(40));
+        assert!(MolangExpr::parse(&deep).is_err(), "nesting must be bounded");
+        let wide = "1 ".to_string() + &"+ 1 ".repeat(MAX_MOLANG_NODES);
+        assert!(
+            MolangExpr::parse(&wide).is_err(),
+            "node count must be bounded"
+        );
+    }
+
+    #[test]
+    fn animation_molang_channel_reads_the_looping_clip_clock() {
+        let geo = r#"{
+      "minecraft:geometry": [
+        { "bones": [ { "name": "body", "pivot": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0] } ] }
+      ]
+    }"#;
+        let anim = r#"{
+      "format_version": "1.8.0",
+      "animations": {
+        "animation.anybeast.flutter": {
+          "loop": true,
+          "animation_length": 2.0,
+          "bones": { "body": { "rotation": { "0.0": "math.sin(query.anim_time * 90)" } } }
+        }
+      }
+    }"#;
+        let model = SkeletalModelSpec::parse(geo).expect("geo parses");
+        let document = AnimationDocument::parse(anim).expect("animation parses");
+        let clip = document.get("animation.anybeast.flutter").expect("clip");
+        assert!(clip.has_molang());
+        // query.anim_time is the clip-local time: a quarter turn reads 1.0.
+        let pose =
+            evaluate_skeletal_pose(&model, Some(clip), &MolangContext::new(1.0, 0.0, 0.0, 0.0));
+        assert!((pose[0].rotation_deg[0] - 1.0).abs() < 1e-6);
+        assert!((pose[0].rotation_deg[2] - 1.0).abs() < 1e-6);
+        // The loop wraps 2.5 s onto 0.5 s, so the same clip reads sin(45 degrees).
+        let wrapped =
+            evaluate_skeletal_pose(&model, Some(clip), &MolangContext::new(2.5, 0.0, 0.0, 0.0));
+        assert!((wrapped[0].rotation_deg[0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+        // Bind pose keeps the rig's rest rotation.
+        let bind = evaluate_skeletal_pose(&model, None, &MolangContext::default());
+        assert_eq!(bind[0].rotation_deg, [0.0, 0.0, 0.0]);
+    }
+
+    fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
+        ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+    }
+
+    fn angle_between(a: [f64; 3], b: [f64; 3]) -> f64 {
+        let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        dot.clamp(-1.0, 1.0).acos()
+    }
+
+    #[test]
+    fn follow_chain_preserves_exact_segment_lengths_and_bend_limit() {
+        let spec = FollowChainSpec {
+            segment_length: 2.0,
+            max_bend_rad: 0.35,
+            max_pitch_rad: 1.4,
+            stiffness_per_second: 0.0,
+            terrain_clearance: 0.0,
+            max_terrain_lift: 0.0,
+        };
+        let mut chain = FollowChain::new(spec, 10);
+        // The head whips round a tighter circle than the links can follow, so every
+        // joint is driven into its bend limit.
+        for step in 0..96 {
+            let heading = step as f64 * 0.35;
+            let head = [
+                heading.cos() * 6.0,
+                64.0 + (heading * 0.5).sin(),
+                heading.sin() * 6.0,
+            ];
+            chain.step(head, heading as f32 * 1.7, 0.0, 0.05, None);
+            for pair in chain.segments.windows(2) {
+                let spacing = distance(pair[0].pos, pair[1].pos);
+                assert!(
+                    (spacing - 2.0).abs() < 1e-9,
+                    "step {step}: spacing drifted to {spacing}"
+                );
+                let bend = angle_between(
+                    super::segment_forward(&pair[0]),
+                    super::segment_forward(&pair[1]),
+                );
+                assert!(
+                    bend <= 0.35 + 1e-4,
+                    "step {step}: bend {bend} over the cone"
+                );
+            }
+        }
+        assert!(
+            chain.spec.stiffness_per_second == 0.0,
+            "rigid chains still keep exact spacing"
+        );
+        // A single step already reports which joints had to be clamped.
+        let mut fresh = FollowChain::new(FollowChainSpec::new(2.0), 6);
+        let events = fresh.step(
+            [0.0, 64.0, 0.0],
+            std::f32::consts::FRAC_PI_2,
+            0.0,
+            1.0 / 20.0,
+            None,
+        );
+        // A 90-degree head yaw is far outside the 25-degree joint cone, so the
+        // first link must report a bend clamp.
+        assert!(events.bend_limited >= 1, "one joint had to be clamped");
+        assert!(
+            events.bend_limited + events.pitch_limited + events.terrain_lifted + events.resynced
+                <= 5 * 3,
+            "counters are per link: {events:?}"
+        );
+        assert!(fresh
+            .segments
+            .iter()
+            .all(|link| link.pos.iter().all(|v| v.is_finite())));
+    }
+
+    #[test]
+    fn follow_chain_conforms_to_terrain_without_losing_spacing() {
+        let spec = FollowChainSpec {
+            segment_length: 2.0,
+            max_bend_rad: 1.2,
+            max_pitch_rad: 1.4,
+            stiffness_per_second: 12.0,
+            terrain_clearance: 0.5,
+            max_terrain_lift: 4.0,
+        };
+        let mut chain = FollowChain::new(spec, 12);
+        let ground = FlatTerrain(64.0);
+        // The head noses *up*, so the trailing body sags into the surface and the
+        // solver has to lift it back out.
+        let mut lifted = 0usize;
+        for _ in 0..24 {
+            let events = chain.step([0.0, 66.0, 0.0], 0.0, -0.4, 1.0 / 20.0, Some(&ground));
+            lifted += events.terrain_lifted;
+        }
+        assert!(lifted > 0, "terrain conforming never engaged");
+        for link in chain.segments.iter().skip(1) {
+            assert!(
+                link.pos[1] >= 64.5 - 1e-6,
+                "link sank to y = {} below the clearance band",
+                link.pos[1]
+            );
+            assert!(f64::from(link.pitch).abs() <= f64::from(spec.max_pitch_rad) + 1e-6);
+        }
+        for pair in chain.segments.windows(2) {
+            let spacing = distance(pair[0].pos, pair[1].pos);
+            assert!(
+                (spacing - 2.0).abs() < 1e-9,
+                "terrain conforming changed the spacing to {spacing}"
+            );
+        }
+        // The head is authoritative and never conformed away from its position.
+        assert_eq!(chain.segments[0].pos, [0.0, 66.0, 0.0]);
+        // A chain with no terrain probe is equally exact.
+        let mut flat = FollowChain::new(FollowChainSpec::new(1.0), 4);
+        flat.step([0.0, 70.0, 0.0], 0.0, 0.0, 1.0 / 20.0, None);
+        for pair in flat.segments.windows(2) {
+            assert!((distance(pair[0].pos, pair[1].pos) - 1.0).abs() < 1e-9);
+        }
     }
 }
