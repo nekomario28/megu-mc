@@ -19,17 +19,26 @@
 //! (for example a compute/SSBO pack selected on a legacy Intel HD
 //! `ClassicLowSpec` GPU) fails closed to [`ShaderActivationOutcome::FallbackToVanilla`]
 //! with human-readable missing-capability diagnostics — never crashing.
+//!
+//! Every activated GLSL pack also carries an [`IrisBridgePlan`]: the canonical
+//! Iris 1.7+ / OptiFine uniform and sampler table projected onto Megu's
+//! deterministic wgpu bind-group slots, plus one [`IrisGlslCompatReport`] per
+//! program stage declaring whether it runs as a plain graphics pipeline, needs
+//! compute/SSBO, or names a construct that must fail closed.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
+use megu_client_mesh::shaderpack::{
+    IrisBindGroupLayout, IrisBridgePlan, IrisGlslCompatReport, IrisProgramBridge, IrisWgslRoute,
+};
 use megu_client_mesh::shaderpack_reflect::{
     plan_wgsl_binding_table, reflect_glsl_program, AttachmentUsagePlan,
     ReflectedProgramBindings, WgslBindingTable,
 };
 use megu_client_mesh::{
     is_megu_wgsl_pack, load_megu_wgsl_pack, plan_shader_pipeline_with_options, GpuShaderCaps,
-    MeguWgslPack, PackDimension, PassKind, PipelineStage, Profile, ShaderOption,
+    MeguWgslPack, PackDimension, PassKind, PipelineStage, Profile, ShaderKind, ShaderOption,
     ShaderOptionOverrides, ShaderPackFamily, ShaderPackLang, ShaderPackSource, ShaderPass,
     ShaderPipelinePlan,
 };
@@ -172,6 +181,11 @@ pub struct ActiveShaderSession {
     /// Per-pass reflected GLSL binding tables in execution order. Empty for
     /// Megu native WGSL packs, which need no GLSL resource translation.
     pub reflected_passes: Vec<ReflectedPassPlan>,
+    /// Canonical Iris uniform/sampler bind-group layout plus the GLSL-to-wgpu
+    /// verdict of every program (`gbuffers_terrain`, `shadow`, `composite`,
+    /// `final`, `dh_*`, ...). `None` for Megu native WGSL packs, which never
+    /// translate GLSL.
+    pub iris_bridge: Option<IrisBridgePlan>,
     /// Underlying Megu render graph for geometry submission & VRAM budgeting.
     pub base_render_graph: RenderGraphPlan,
     /// Underlying planned pack (OptiFine/Iris or Megu native WGSL).
@@ -340,6 +354,38 @@ impl ShaderpackUiSnapshot {
 }
 
 impl ActiveShaderSession {
+    /// Canonical Iris bind-group layouts of the active GLSL pack: group 0
+    /// (uniforms) first, group 1 (sampled textures) second. Empty for Megu
+    /// native WGSL packs.
+    pub fn iris_bind_group_layouts(&self) -> &[IrisBindGroupLayout] {
+        match &self.iris_bridge {
+            Some(bridge) => bridge.bind_group_layouts(),
+            None => &[],
+        }
+    }
+
+    /// The Iris bridge of the program named `pass`, when the active pack is a
+    /// GLSL pack and defines that program.
+    pub fn iris_program(&self, pass: &str) -> Option<&IrisProgramBridge> {
+        self.iris_bridge.as_ref()?.program(pass)
+    }
+
+    /// GLSL-to-wgpu verdict of one program stage, when the pack is a GLSL pack
+    /// and the program defines that shader stage.
+    pub fn iris_stage_report(&self, pass: &str, stage: ShaderKind) -> Option<&IrisGlslCompatReport> {
+        self.iris_program(pass)?.stage_report(stage)
+    }
+
+    /// How the active GLSL pack reaches wgpu (`None` for WGSL packs).
+    pub fn iris_route(&self) -> Option<IrisWgslRoute> {
+        self.iris_bridge.as_ref().map(|bridge| bridge.route)
+    }
+
+    /// One-line Iris bridge summary for logs (`None` for WGSL packs).
+    pub fn iris_summary(&self) -> Option<String> {
+        self.iris_bridge.as_ref().map(IrisBridgePlan::summary)
+    }
+
     /// Export a plain-data [`ShaderpackUiSnapshot`] of this session for an
     /// option screen: options discovered across all passes (merged with the
     /// pack's `screen`/`sliders`/`profile` metadata), localized via the
@@ -582,7 +628,15 @@ pub fn activate_shaderpack(
     };
 
     if !plan.is_compatible() {
-        let missing = plan.compatibility.missing().to_vec();
+        // The planner merges the Iris bridge verdict into `compatibility`;
+        // re-adding the per-program diagnostics keeps the fallback notice
+        // complete even if a pack fails only on one program's GLSL.
+        let mut missing = plan.compatibility.missing().to_vec();
+        for reason in plan.iris.missing(&caps) {
+            if !missing.contains(&reason) {
+                missing.push(reason);
+            }
+        }
         let summary = missing.join("; ");
         return ShaderActivationOutcome::FallbackToVanilla {
             pack_name: req.pack_name.to_owned(),
@@ -600,6 +654,7 @@ pub fn activate_shaderpack(
     let dual_hand_light = plan.uniforms.uses_dual_hand_light();
     let ordered_pass_names = plan.passes.iter().map(|p| p.name.clone()).collect();
     let reflected_passes = plan.passes.iter().map(reflect_pass).collect();
+    let iris_bridge = Some(plan.iris.clone());
     let family = plan.family;
 
     ShaderActivationOutcome::Active(Box::new(ActiveShaderSession {
@@ -611,6 +666,7 @@ pub fn activate_shaderpack(
         dual_hand_light,
         ordered_pass_names,
         reflected_passes,
+        iris_bridge,
         base_render_graph: base_graph,
         pack: LoadedPackKind::IrisOptiFine(Box::new(plan)),
     }))
@@ -699,6 +755,7 @@ fn activate_megu_wgsl(
         dual_hand_light: false,
         ordered_pass_names,
         reflected_passes: Vec::new(),
+        iris_bridge: None,
         base_render_graph: base_graph,
         pack: LoadedPackKind::MeguWgsl(wgsl_pack),
     }))
@@ -1098,5 +1155,184 @@ workgroups = [16, 16, 1]
         let legacy =
             activate_shaderpack(&pack, GpuPipelineKind::ClassicLowSpec, &frame_input(), &req);
         assert!(legacy.is_fallback());
+    }
+
+    #[test]
+    fn iris_bridge_exposes_canonical_bind_groups_for_classic_pack_activation() {
+        let pack = source_from(&[
+            (
+                "shaders/gbuffers_terrain.vsh",
+                "#version 120\nuniform mat4 gbufferModelView;\nvoid main(){ gl_Position = gl_ModelViewProjectionMatrix * vec4(0.0); }\n",
+            ),
+            (
+                "shaders/gbuffers_terrain.fsh",
+                "#version 120\nuniform sampler2D gcolor;\nuniform sampler2D depthtex0;\nvoid main(){ gl_FragData[0] = texture2D(gcolor, vec2(0.0)); }\n",
+            ),
+            (
+                "shaders/composite.vsh",
+                "#version 330 compatibility\nvoid main(){ gl_Position = vec4(0.0); }\n",
+            ),
+            (
+                "shaders/composite.fsh",
+                "#version 330 compatibility\nuniform sampler2D colortex0;\nuniform vec3 sunPosition;\nuniform int renderStage;\nvoid main(){ gl_FragColor = texture(colortex0, vec2(0.0)); }\n",
+            ),
+            (
+                "shaders/final.vsh",
+                "#version 330 compatibility\nvoid main(){ gl_Position = vec4(0.0); }\n",
+            ),
+            (
+                "shaders/final.fsh",
+                "#version 330 compatibility\nuniform sampler2D colortex0;\nvoid main(){ gl_FragColor = texture(colortex0, vec2(0.0)); }\n",
+            ),
+        ]);
+        let req = ShaderActivationRequest {
+            pack_name: "classic-iris-bridge",
+            dimension: PackDimension::Overworld,
+            locale: "en_US",
+            overrides: ShaderOptionOverrides::default(),
+            lod_config: None,
+        };
+        let outcome = activate_shaderpack(&pack, GpuPipelineKind::Classic, &frame_input(), &req);
+        let ShaderActivationOutcome::Active(session) = outcome else {
+            panic!("expected classic pack to activate on Classic: {outcome:?}");
+        };
+        assert_eq!(session.iris_route(), Some(IrisWgslRoute::StandardGraphics));
+
+        // One shared canonical layout for the whole pack: group 0 uniforms,
+        // group 1 sampled textures, both in table order.
+        let groups = session.iris_bind_group_layouts();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].group, 0);
+        assert_eq!(groups[0].label, "uniforms");
+        let uniforms: Vec<(&str, u32)> = groups[0]
+            .entries
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry.binding))
+            .collect();
+        assert_eq!(
+            uniforms,
+            vec![
+                ("gbufferModelView", 0),
+                ("sunPosition", 8),
+                ("renderStage", 21)
+            ]
+        );
+        assert_eq!(groups[1].group, 1);
+        assert_eq!(groups[1].label, "textures");
+        let textures: Vec<(&str, u32)> = groups[1]
+            .entries
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry.binding))
+            .collect();
+        assert_eq!(textures, vec![("colortex0", 0), ("depthtex0", 16)]);
+
+        let composite = session.iris_program("composite").expect("composite bridge");
+        assert_eq!(composite.route, IrisWgslRoute::StandardGraphics);
+        assert!(
+            composite.diagnostics.is_empty(),
+            "got {:?}",
+            composite.diagnostics
+        );
+        let fragment = session
+            .iris_stage_report("composite", ShaderKind::Fragment)
+            .expect("composite fragment verdict");
+        assert_eq!(fragment.declared_version, Some(330));
+        assert_eq!(
+            fragment.emitted_version,
+            megu_client_mesh::shaderpack::IRIS_TARGET_GLSL_VERSION
+        );
+        let vertex = session
+            .iris_stage_report("gbuffers_terrain", ShaderKind::Vertex)
+            .expect("terrain vertex verdict");
+        assert_eq!(
+            vertex.rewrite_count(megu_client_mesh::shaderpack::IrisGlslRewrite::LegacyBuiltin),
+            1
+        );
+        assert!(session.iris_summary().is_some());
+    }
+
+    #[test]
+    fn iris_bridge_classifies_compute_ssbo_programs_and_falls_back_cleanly() {
+        let pack = source_from(&[
+            (
+                "shaders/shaders.properties",
+                "iris.features.required = COMPUTE_SHADERS SSBO\nbufferObject.0 = 65536\n",
+            ),
+            (
+                "shaders/begin.csh",
+                "#version 460 core\nconst ivec3 workGroups = ivec3(8, 8, 1);\nlayout(std430, binding = 0) buffer Voxel { vec4 cells[]; } voxels;\nvoid main(){}\n",
+            ),
+            (
+                "shaders/gbuffers_terrain.vsh",
+                "#version 460 core\nvoid main(){}\n",
+            ),
+            (
+                "shaders/gbuffers_terrain.fsh",
+                "#version 460 core\n/* RENDERTARGETS:0,1 */\nuniform sampler2D colortex0;\nvoid main(){}\n",
+            ),
+            ("shaders/composite.vsh", "#version 460 core\nvoid main(){}\n"),
+            (
+                "shaders/composite.fsh",
+                "#version 460 core\nuniform sampler2D colortex0;\nvoid main(){}\n",
+            ),
+            ("shaders/final.vsh", "#version 460 core\nvoid main(){}\n"),
+            ("shaders/final.fsh", "#version 460 core\nvoid main(){}\n"),
+        ]);
+        let req = ShaderActivationRequest {
+            pack_name: "nextgen-compute-iris-bridge",
+            dimension: PackDimension::Overworld,
+            locale: "en_US",
+            overrides: ShaderOptionOverrides::default(),
+            lod_config: None,
+        };
+        let modern = activate_shaderpack(&pack, GpuPipelineKind::MeshShader, &frame_input(), &req);
+        let ShaderActivationOutcome::Active(session) = modern else {
+            panic!("expected compute/SSBO pack to activate on MeshShader: {modern:?}");
+        };
+        assert_eq!(session.iris_route(), Some(IrisWgslRoute::ComputeSsbo));
+        let begin = session.iris_program("begin").expect("begin bridge");
+        assert_eq!(begin.route, IrisWgslRoute::ComputeSsbo);
+        assert!(begin
+            .diagnostics
+            .iter()
+            .any(|line| line.starts_with("begin.csh: ") && line.contains("compute program")));
+        assert!(begin
+            .diagnostics
+            .iter()
+            .any(|line| line.contains("shader storage buffer block")));
+        let compute = session
+            .iris_stage_report("begin", ShaderKind::Compute)
+            .expect("begin compute verdict");
+        assert!(compute.required.compute);
+        assert!(compute.required.ssbo);
+        for program in ["gbuffers_terrain", "composite", "final"] {
+            let bridge = session.iris_program(program).expect("graphics bridge");
+            assert_eq!(bridge.route, IrisWgslRoute::StandardGraphics);
+            assert!(
+                bridge.diagnostics.is_empty(),
+                "{program} got {:?}",
+                bridge.diagnostics
+            );
+        }
+
+        // ClassicLowSpec refuses the pack without crashing and keeps the
+        // per-program diagnostics in the fallback list.
+        let legacy =
+            activate_shaderpack(&pack, GpuPipelineKind::ClassicLowSpec, &frame_input(), &req);
+        let ShaderActivationOutcome::FallbackToVanilla {
+            missing_capabilities,
+            user_notice,
+            ..
+        } = legacy
+        else {
+            panic!("expected clean fallback for compute/SSBO pack");
+        };
+        assert!(missing_capabilities
+            .iter()
+            .any(|reason| reason.contains("compute")));
+        assert!(missing_capabilities
+            .iter()
+            .any(|reason| reason.contains("SSBO")));
+        assert!(user_notice.contains("built-in rendering"));
     }
 }

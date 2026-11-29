@@ -31,6 +31,12 @@
 //!    pack's required feature flags against a [`GpuShaderCaps`] profile,
 //!    producing a [`ShaderCompatibilityReport`] a renderer can use to decide
 //!    between the shader pipeline and the vanilla fallback.
+//! 5. [`plan_iris_bridge`] projects every program's standard Iris 1.7+ /
+//!    OptiFine uniforms and texture samplers onto the canonical deterministic
+//!    wgpu bind-group table ([`IrisUniformBindingPlan`]) and classifies each
+//!    translated stage as a plain wgpu graphics pipeline, a compute/SSBO
+//!    pipeline, or an unsupported pack that fails closed, with per-program
+//!    diagnostics ([`IrisGlslCompatReport`]).
 
 #![forbid(unsafe_code)]
 
@@ -2009,6 +2015,13 @@ impl GpuShaderCaps {
     /// Vulkan/wgpu-class backend: GLSL 4.60, compute + SSBO + custom images,
     /// 128 MiB storage buffers, 8 color attachments.
     pub fn modern_compute() -> Self {
+        Self::compute_ssbo()
+    }
+
+    /// Canonical compute-class profile every compute/SSBO pack is measured
+    /// against: GLSL 4.60, compute dispatches, shader storage buffers, custom
+    /// (`image.*`) units, 128 MiB storage buffers and 8 color attachments.
+    pub fn compute_ssbo() -> Self {
         Self {
             max_glsl_version: 460,
             supports_compute: true,
@@ -2055,6 +2068,9 @@ pub struct ShaderPipelinePlan {
     /// Uniform, buffer, dual-hand lighting and DistantHorizons LOD requirements
     /// discovered across all preprocessed passes.
     pub uniforms: ShaderUniformRequirements,
+    /// Canonical Iris uniform/sampler bind-group layout plus the GLSL-to-wgpu
+    /// compatibility classification of every program.
+    pub iris: IrisBridgePlan,
     /// Compatibility verdict against the supplied caps.
     pub compatibility: ShaderCompatibilityReport,
 }
@@ -2088,6 +2104,17 @@ impl ShaderPipelinePlan {
     /// (`dh_terrain`, `dh_water`, `dh_shadow`, ...).
     pub fn has_dh_lod_passes(&self) -> bool {
         self.passes.iter().any(|p| p.name.starts_with("dh_"))
+    }
+
+    /// How the pack's GLSL reaches wgpu: plain graphics pipelines,
+    /// compute/SSBO pipelines, or an unsupported construct.
+    pub fn iris_route(&self) -> IrisWgslRoute {
+        self.iris.route
+    }
+
+    /// The bridge plan of the program named `name`, when the pack defines it.
+    pub fn iris_program(&self, name: &str) -> Option<&IrisProgramBridge> {
+        self.iris.program(name)
     }
 }
 
@@ -2337,7 +2364,16 @@ pub fn plan_shader_pipeline_with_options(
     let entity_ids = load_map("entity.properties", IdMap::from_entity_properties)?;
     let uniforms = analyze_uniform_requirements(&passes);
     let family = classify_pack_family(&passes, properties.as_ref(), &uniforms);
-    let compatibility = validate_capabilities(&passes, properties.as_ref(), caps);
+    let iris = plan_iris_bridge(&passes, &resolved_overrides);
+    // The GPU verdict owns both the declared feature/caps checks and the
+    // per-program GLSL compatibility classification, so a pack that names an
+    // untranslatable construct fails closed instead of breaking at pipeline
+    // creation time.
+    let mut missing = validate_capabilities(&passes, properties.as_ref(), caps)
+        .missing()
+        .to_vec();
+    missing.extend(iris.missing(caps));
+    let compatibility = report_from_missing(missing);
     Ok(ShaderPipelinePlan {
         dimension,
         family,
@@ -2347,6 +2383,7 @@ pub fn plan_shader_pipeline_with_options(
         item_ids,
         entity_ids,
         uniforms,
+        iris,
         compatibility,
     })
 }
@@ -3151,4 +3188,2256 @@ pub fn load_megu_wgsl_pack(
         passes,
         compatibility: report_from_missing(missing),
     })
+}
+
+// ---------------------------------------------------------------------------
+// Iris 1.7+ / OptiFine uniform, sampler & GLSL-to-wgpu bridge contract
+// ---------------------------------------------------------------------------
+
+/// wgpu bind group that carries scalar and matrix Iris uniforms.
+pub const IRIS_UNIFORM_GROUP: u8 = 0;
+/// wgpu bind group that carries sampled Iris textures.
+pub const IRIS_SAMPLER_GROUP: u8 = 1;
+/// GLSL version every translated translation unit is normalized to: the
+/// lowest version wgpu/naga accepts that already carries compute,
+/// storage-buffer and storage-image syntax in core.
+pub const IRIS_TARGET_GLSL_VERSION: u32 = 450;
+/// `colortex<N>` attachments Iris exposes as samplers (`colortex0..15`).
+pub const IRIS_COLOR_TARGETS: u8 = 16;
+/// `depthtex<N>` depth attachments (`depthtex0..2`).
+pub const IRIS_DEPTH_TEXTURES: u8 = 3;
+/// `shadowtex<N>` shadow depth maps (`shadowtex0..1`).
+pub const IRIS_SHADOW_DEPTH_TEXTURES: u8 = 2;
+/// `shadowcolor<N>` shadow color buffers (`shadowcolor0..1`).
+pub const IRIS_SHADOW_COLOR_BUFFERS: u8 = 2;
+
+/// Texture binding of `depthtex0`, immediately after the color attachments.
+const IRIS_DEPTH_BINDING_BASE: u32 = IRIS_COLOR_TARGETS as u32;
+/// Texture binding of `shadowtex0`.
+const IRIS_SHADOW_DEPTH_BINDING_BASE: u32 = IRIS_DEPTH_BINDING_BASE + IRIS_DEPTH_TEXTURES as u32;
+/// Texture binding of `shadowcolor0`.
+const IRIS_SHADOW_COLOR_BINDING_BASE: u32 =
+    IRIS_SHADOW_DEPTH_BINDING_BASE + IRIS_SHADOW_DEPTH_TEXTURES as u32;
+/// Texture binding of `noisetex`.
+const IRIS_NOISE_BINDING: u32 = IRIS_SHADOW_COLOR_BINDING_BASE + IRIS_SHADOW_COLOR_BUFFERS as u32;
+
+/// Classic OptiFine sampler aliases and the `colortex<N>` slot each names.
+const IRIS_SAMPLER_ALIASES: &[(&str, u8)] = &[("gcolor", 0), ("gdepth", 1), ("gnormal", 2)];
+
+/// GLSL type of one standard Iris uniform.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IrisUniformType {
+    /// `mat4`
+    Mat4,
+    /// `mat3`
+    Mat3,
+    /// `vec4`
+    Vec4,
+    /// `vec3`
+    Vec3,
+    /// `vec2`
+    Vec2,
+    /// `float`
+    Float,
+    /// `int`
+    Int,
+    /// `uint`
+    Uint,
+    /// `bool`
+    Bool,
+}
+
+impl IrisUniformType {
+    /// GLSL spelling of this type.
+    pub const fn glsl(self) -> &'static str {
+        match self {
+            Self::Mat4 => "mat4",
+            Self::Mat3 => "mat3",
+            Self::Vec4 => "vec4",
+            Self::Vec3 => "vec3",
+            Self::Vec2 => "vec2",
+            Self::Float => "float",
+            Self::Int => "int",
+            Self::Uint => "uint",
+            Self::Bool => "bool",
+        }
+    }
+
+    /// wgpu/WGSL spelling of this type.
+    pub const fn wgsl(self) -> &'static str {
+        match self {
+            Self::Mat4 => "mat4x4<f32>",
+            Self::Mat3 => "mat3x3<f32>",
+            Self::Vec4 => "vec4<f32>",
+            Self::Vec3 => "vec3<f32>",
+            Self::Vec2 => "vec2<f32>",
+            Self::Float => "f32",
+            Self::Int => "i32",
+            Self::Uint => "u32",
+            Self::Bool => "u32",
+        }
+    }
+
+    /// Padded size in bytes when the value sits in a uniform buffer
+    /// (`std140` alignment: every `vec3` occupies a `vec4` slot, every
+    /// matrix column a `vec4` slot).
+    pub const fn std140_bytes(self) -> u32 {
+        match self {
+            Self::Mat4 => 64,
+            Self::Mat3 => 48,
+            Self::Vec4 => 16,
+            Self::Vec3 => 16,
+            Self::Vec2 => 8,
+            Self::Float | Self::Int | Self::Uint | Self::Bool => 4,
+        }
+    }
+}
+
+/// Per-frame state block a standard Iris uniform belongs to. The renderer may
+/// pack each block into one uniform buffer; the canonical slot of every
+/// uniform stays stable regardless of which programs reference it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IrisUniformBlock {
+    /// Main-camera matrices and position.
+    Camera,
+    /// Shadow-pass camera matrices.
+    ShadowCamera,
+    /// Sun/moon/shadow-light positions.
+    Celestial,
+    /// Sky and fog colors.
+    Sky,
+    /// `worldTime` / `frameTimeCounter`.
+    Time,
+    /// `rainStrength` / `wetness`.
+    Weather,
+    /// Viewport extents, clip planes and `renderStage`.
+    Framebuffer,
+    /// Held-item dynamic light.
+    Hand,
+    /// Per-draw entity identity.
+    Entity,
+}
+
+impl IrisUniformBlock {
+    /// Stable lowercase identifier for logs and JSON reports.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Camera => "camera",
+            Self::ShadowCamera => "shadow-camera",
+            Self::Celestial => "celestial",
+            Self::Sky => "sky",
+            Self::Time => "time",
+            Self::Weather => "weather",
+            Self::Framebuffer => "framebuffer",
+            Self::Hand => "hand",
+            Self::Entity => "entity",
+        }
+    }
+}
+
+/// The canonical Iris 1.7+ / OptiFine uniform table, in bind-group order.
+///
+/// A uniform's group-0 binding is its position in this table, so the same
+/// layout serves every program and one bind group can be reused across the
+/// whole frame. Programs only bind the entries they reference.
+pub const IRIS_UNIFORM_TABLE: &[(&str, IrisUniformType, IrisUniformBlock)] = &[
+    ("gbufferModelView", IrisUniformType::Mat4, IrisUniformBlock::Camera),
+    (
+        "gbufferModelViewInverse",
+        IrisUniformType::Mat4,
+        IrisUniformBlock::Camera,
+    ),
+    ("gbufferProjection", IrisUniformType::Mat4, IrisUniformBlock::Camera),
+    (
+        "gbufferProjectionInverse",
+        IrisUniformType::Mat4,
+        IrisUniformBlock::Camera,
+    ),
+    ("shadowModelView", IrisUniformType::Mat4, IrisUniformBlock::ShadowCamera),
+    ("shadowProjection", IrisUniformType::Mat4, IrisUniformBlock::ShadowCamera),
+    ("cameraPosition", IrisUniformType::Vec3, IrisUniformBlock::Camera),
+    (
+        "previousCameraPosition",
+        IrisUniformType::Vec3,
+        IrisUniformBlock::Camera,
+    ),
+    ("sunPosition", IrisUniformType::Vec3, IrisUniformBlock::Celestial),
+    ("moonPosition", IrisUniformType::Vec3, IrisUniformBlock::Celestial),
+    (
+        "shadowLightPosition",
+        IrisUniformType::Vec3,
+        IrisUniformBlock::Celestial,
+    ),
+    ("skyColor", IrisUniformType::Vec3, IrisUniformBlock::Sky),
+    ("fogColor", IrisUniformType::Vec3, IrisUniformBlock::Sky),
+    ("worldTime", IrisUniformType::Int, IrisUniformBlock::Time),
+    ("frameTimeCounter", IrisUniformType::Float, IrisUniformBlock::Time),
+    ("rainStrength", IrisUniformType::Float, IrisUniformBlock::Weather),
+    ("wetness", IrisUniformType::Float, IrisUniformBlock::Weather),
+    ("viewWidth", IrisUniformType::Float, IrisUniformBlock::Framebuffer),
+    ("viewHeight", IrisUniformType::Float, IrisUniformBlock::Framebuffer),
+    ("near", IrisUniformType::Float, IrisUniformBlock::Framebuffer),
+    ("far", IrisUniformType::Float, IrisUniformBlock::Framebuffer),
+    ("renderStage", IrisUniformType::Int, IrisUniformBlock::Framebuffer),
+    ("heldItemId", IrisUniformType::Int, IrisUniformBlock::Hand),
+    ("heldBlockLightValue", IrisUniformType::Int, IrisUniformBlock::Hand),
+    ("heldItemId2", IrisUniformType::Int, IrisUniformBlock::Hand),
+    (
+        "heldBlockLightValue2",
+        IrisUniformType::Int,
+        IrisUniformBlock::Hand,
+    ),
+    ("entityId", IrisUniformType::Int, IrisUniformBlock::Entity),
+    ("blockEntityId", IrisUniformType::Int, IrisUniformBlock::Entity),
+];
+
+/// Texture semantic of one standard Iris sampler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IrisSamplerSemantic {
+    /// `colortex<N>` main color attachment `N`.
+    Color(u8),
+    /// `depthtex<N>` main depth attachment `N`.
+    Depth(u8),
+    /// `shadowtex<N>` shadow depth map `N`.
+    ShadowDepth(u8),
+    /// `shadowcolor<N>` shadow color buffer `N`.
+    ShadowColor(u8),
+    /// `noisetex` blue-noise texture.
+    Noise,
+}
+
+impl IrisSamplerSemantic {
+    /// Stable lowercase identifier for logs and JSON reports.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Color(_) => "color",
+            Self::Depth(_) => "depth",
+            Self::ShadowDepth(_) => "shadow-depth",
+            Self::ShadowColor(_) => "shadow-color",
+            Self::Noise => "noise",
+        }
+    }
+
+    /// Attachment index of this semantic, or `None` for `noisetex`.
+    pub const fn index(self) -> Option<u8> {
+        match self {
+            Self::Color(i) | Self::Depth(i) | Self::ShadowDepth(i) | Self::ShadowColor(i) => {
+                Some(i)
+            }
+            Self::Noise => None,
+        }
+    }
+
+    /// Canonical GLSL name of this semantic (`colortex0`, `depthtex1`,
+    /// `noisetex`).
+    pub fn canonical_name(self) -> String {
+        match self {
+            Self::Color(i) => format!("colortex{i}"),
+            Self::Depth(i) => format!("depthtex{i}"),
+            Self::ShadowDepth(i) => format!("shadowtex{i}"),
+            Self::ShadowColor(i) => format!("shadowcolor{i}"),
+            Self::Noise => "noisetex".to_owned(),
+        }
+    }
+}
+
+/// Canonical slot of a standard Iris uniform: `(group, binding, type, block)`.
+pub fn iris_uniform_slot(
+    name: &str,
+) -> Option<(u8, u32, IrisUniformType, IrisUniformBlock)> {
+    IRIS_UNIFORM_TABLE
+        .iter()
+        .position(|(n, _, _)| *n == name)
+        .map(|index| {
+            let (_, ty, block) = IRIS_UNIFORM_TABLE[index];
+            (IRIS_UNIFORM_GROUP, index as u32, ty, block)
+        })
+}
+
+/// Canonical slot of a standard Iris sampler: `(group, binding, semantic)`.
+///
+/// Both the canonical names (`colortex0..15`, `depthtex0..2`, `shadowtex0..1`,
+/// `shadowcolor0..1`, `noisetex`) and the classic OptiFine aliases (`gcolor`,
+/// `gdepth`, `gnormal`) resolve here, and aliases resolve to the slot of the
+/// `colortex<N>` attachment they name.
+pub fn iris_sampler_slot(name: &str) -> Option<(u8, u32, IrisSamplerSemantic)> {
+    let digits = |prefix: &str| -> Option<u8> {
+        let rest = name.strip_prefix(prefix)?;
+        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        rest.parse::<u8>().ok()
+    };
+    if let Some(index) = digits("colortex") {
+        return (index < IRIS_COLOR_TARGETS).then_some((
+            IRIS_SAMPLER_GROUP,
+            u32::from(index),
+            IrisSamplerSemantic::Color(index),
+        ));
+    }
+    if let Some(index) = digits("depthtex") {
+        return (index < IRIS_DEPTH_TEXTURES).then_some((
+            IRIS_SAMPLER_GROUP,
+            IRIS_DEPTH_BINDING_BASE + u32::from(index),
+            IrisSamplerSemantic::Depth(index),
+        ));
+    }
+    if let Some(index) = digits("shadowtex") {
+        return (index < IRIS_SHADOW_DEPTH_TEXTURES).then_some((
+            IRIS_SAMPLER_GROUP,
+            IRIS_SHADOW_DEPTH_BINDING_BASE + u32::from(index),
+            IrisSamplerSemantic::ShadowDepth(index),
+        ));
+    }
+    if let Some(index) = digits("shadowcolor") {
+        return (index < IRIS_SHADOW_COLOR_BUFFERS).then_some((
+            IRIS_SAMPLER_GROUP,
+            IRIS_SHADOW_COLOR_BINDING_BASE + u32::from(index),
+            IrisSamplerSemantic::ShadowColor(index),
+        ));
+    }
+    if let Some(&(_, color)) = IRIS_SAMPLER_ALIASES.iter().find(|(alias, _)| *alias == name) {
+        return Some((
+            IRIS_SAMPLER_GROUP,
+            u32::from(color),
+            IrisSamplerSemantic::Color(color),
+        ));
+    }
+    (name == "noisetex").then_some((
+        IRIS_SAMPLER_GROUP,
+        IRIS_NOISE_BINDING,
+        IrisSamplerSemantic::Noise,
+    ))
+}
+
+/// Every canonical sampler name in slot order.
+pub fn iris_sampler_names() -> Vec<String> {
+    let mut names = Vec::new();
+    for index in 0..IRIS_COLOR_TARGETS {
+        names.push(format!("colortex{index}"));
+    }
+    for index in 0..IRIS_DEPTH_TEXTURES {
+        names.push(format!("depthtex{index}"));
+    }
+    for index in 0..IRIS_SHADOW_DEPTH_TEXTURES {
+        names.push(format!("shadowtex{index}"));
+    }
+    for index in 0..IRIS_SHADOW_COLOR_BUFFERS {
+        names.push(format!("shadowcolor{index}"));
+    }
+    names.push("noisetex".to_owned());
+    names
+}
+
+/// One standard Iris uniform bound at its canonical slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IrisUniformBinding {
+    /// Uniform name as written in GLSL (`gbufferModelView`, `sunPosition`).
+    pub name: String,
+    /// Declared GLSL type.
+    pub ty: IrisUniformType,
+    /// Per-frame state block the uniform belongs to.
+    pub block: IrisUniformBlock,
+    /// wgpu bind group.
+    pub group: u8,
+    /// wgpu binding inside `group`.
+    pub binding: u32,
+}
+
+/// One standard Iris sampler bound at its canonical slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IrisSamplerBinding {
+    /// Canonical sampler name (`colortex0`, `depthtex1`, `noisetex`).
+    pub name: String,
+    /// Attachment semantic of this sampler.
+    pub semantic: IrisSamplerSemantic,
+    /// wgpu bind group.
+    pub group: u8,
+    /// wgpu binding inside `group`.
+    pub binding: u32,
+    /// Classic OptiFine aliases (`gcolor`, `gdepth`, `gnormal`) the program
+    /// also used for this slot.
+    pub aliases: Vec<String>,
+}
+
+/// Resource class of one bind-group entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IrisBindingKind {
+    /// Scalar or matrix uniform.
+    Uniform(IrisUniformType),
+    /// Sampled texture plus its sampler.
+    SampledTexture(IrisSamplerSemantic),
+}
+
+impl IrisBindingKind {
+    /// Stable lowercase identifier for logs and JSON reports.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Uniform(_) => "uniform",
+            Self::SampledTexture(_) => "sampled-texture",
+        }
+    }
+}
+
+/// One entry of a wgpu bind-group layout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IrisBindGroupEntry {
+    /// Resource name as written in GLSL.
+    pub name: String,
+    /// wgpu binding index inside the owning group.
+    pub binding: u32,
+    /// Resource class.
+    pub kind: IrisBindingKind,
+}
+
+/// One wgpu bind-group layout of the canonical Iris layout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IrisBindGroupLayout {
+    /// wgpu bind group index.
+    pub group: u8,
+    /// Human-readable group role (`uniforms`, `textures`).
+    pub label: &'static str,
+    /// Entries sorted by `binding`.
+    pub entries: Vec<IrisBindGroupEntry>,
+}
+
+/// Canonical Iris uniform and sampler bind-group layout of one program.
+///
+/// The binding of every entry comes from [`IRIS_UNIFORM_TABLE`] and
+/// [`iris_sampler_slot`], never from declaration order, so the same layout is
+/// valid for every program of a pack and across packs. Only the resources a
+/// program actually references are listed, so a bind group can be built from
+/// the plan directly.
+///
+/// Group 0 carries uniforms, group 1 carries sampled textures — the same
+/// split [`plan_wgsl_binding_table`](crate::shaderpack_reflect::plan_wgsl_binding_table)
+/// uses for per-program WGSL allocation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IrisUniformBindingPlan {
+    /// Referenced uniforms in canonical slot order.
+    pub uniforms: Vec<IrisUniformBinding>,
+    /// Referenced samplers in canonical slot order.
+    pub samplers: Vec<IrisSamplerBinding>,
+    /// Ready-to-create bind-group layouts, group 0 first.
+    pub groups: Vec<IrisBindGroupLayout>,
+}
+
+impl IrisUniformBindingPlan {
+    /// Plan one translation unit.
+    pub fn for_source(source: &str) -> Self {
+        Self::for_sources([source])
+    }
+
+    /// Plan the union of several translation units (one program's stages).
+    pub fn for_sources<'a>(sources: impl IntoIterator<Item = &'a str>) -> Self {
+        let stripped: Vec<String> = sources.into_iter().map(strip_comments).collect();
+        let referenced = |name: &str| stripped.iter().any(|src| contains_ident(src, name));
+        let mut uniforms = Vec::new();
+        for (index, &(name, ty, block)) in IRIS_UNIFORM_TABLE.iter().enumerate() {
+            if referenced(name) {
+                uniforms.push(IrisUniformBinding {
+                    name: name.to_owned(),
+                    ty,
+                    block,
+                    group: IRIS_UNIFORM_GROUP,
+                    binding: index as u32,
+                });
+            }
+        }
+        let mut samplers = Vec::new();
+        for name in iris_sampler_names() {
+            let Some((group, binding, semantic)) = iris_sampler_slot(&name) else {
+                continue;
+            };
+            // A classic alias keeps its canonical slot; the alias itself is
+            // recorded so the renderer can log which pack spelling was used.
+            let mut aliases: Vec<String> = Vec::new();
+            for &(alias, _) in IRIS_SAMPLER_ALIASES {
+                if iris_sampler_slot(alias) == Some((group, binding, semantic)) && referenced(alias)
+                {
+                    aliases.push(alias.to_owned());
+                }
+            }
+            if referenced(&name) || !aliases.is_empty() {
+                samplers.push(IrisSamplerBinding {
+                    name,
+                    semantic,
+                    group,
+                    binding,
+                    aliases,
+                });
+            }
+        }
+        let mut plan = Self {
+            uniforms,
+            samplers,
+            groups: Vec::new(),
+        };
+        plan.groups = plan.build_groups();
+        plan
+    }
+
+    /// Plan every stage of every pass.
+    pub fn for_passes(passes: &[ShaderPass]) -> Self {
+        Self::for_sources(
+            passes
+                .iter()
+                .flat_map(|pass| pass.shaders.values().map(|unit| unit.source.as_str())),
+        )
+    }
+
+    /// The binding of `name`, when the program references that uniform.
+    pub fn uniform(&self, name: &str) -> Option<&IrisUniformBinding> {
+        self.uniforms.iter().find(|entry| entry.name == name)
+    }
+
+    /// The binding of `name`, when the program references that sampler.
+    pub fn sampler(&self, name: &str) -> Option<&IrisSamplerBinding> {
+        self.samplers.iter().find(|entry| entry.name == name)
+    }
+
+    /// The bind-group layout of `group`.
+    pub fn group(&self, group: u8) -> Option<&IrisBindGroupLayout> {
+        self.groups.iter().find(|layout| layout.group == group)
+    }
+
+    /// Total number of bound resources.
+    pub fn entry_count(&self) -> usize {
+        self.uniforms.len() + self.samplers.len()
+    }
+
+    /// True when the program references no standard Iris resource.
+    pub fn is_empty(&self) -> bool {
+        self.entry_count() == 0
+    }
+
+    fn build_groups(&self) -> Vec<IrisBindGroupLayout> {
+        let mut groups = Vec::with_capacity(2);
+        if !self.uniforms.is_empty() {
+            let mut entries: Vec<IrisBindGroupEntry> = self
+                .uniforms
+                .iter()
+                .map(|entry| IrisBindGroupEntry {
+                    name: entry.name.clone(),
+                    binding: entry.binding,
+                    kind: IrisBindingKind::Uniform(entry.ty),
+                })
+                .collect();
+            entries.sort_by_key(|entry| entry.binding);
+            groups.push(IrisBindGroupLayout {
+                group: IRIS_UNIFORM_GROUP,
+                label: "uniforms",
+                entries,
+            });
+        }
+        if !self.samplers.is_empty() {
+            let mut entries: Vec<IrisBindGroupEntry> = self
+                .samplers
+                .iter()
+                .map(|entry| IrisBindGroupEntry {
+                    name: entry.name.clone(),
+                    binding: entry.binding,
+                    kind: IrisBindingKind::SampledTexture(entry.semantic),
+                })
+                .collect();
+            entries.sort_by_key(|entry| entry.binding);
+            groups.push(IrisBindGroupLayout {
+                group: IRIS_SAMPLER_GROUP,
+                label: "textures",
+                entries,
+            });
+        }
+        groups
+    }
+}
+
+/// How a program's GLSL reaches a wgpu pipeline.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IrisWgslRoute {
+    /// Classic graphics program: a plain vertex/fragment wgpu pipeline.
+    #[default]
+    StandardGraphics,
+    /// Needs compute dispatches and/or storage buffers/images
+    /// ([`GpuShaderCaps::compute_ssbo`]).
+    ComputeSsbo,
+    /// Names a construct wgpu cannot express; the pack fails closed.
+    Unsupported,
+}
+
+impl IrisWgslRoute {
+    /// Stable lowercase identifier for logs and JSON reports.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StandardGraphics => "standard-graphics",
+            Self::ComputeSsbo => "compute-ssbo",
+            Self::Unsupported => "unsupported",
+        }
+    }
+}
+
+/// GPU capabilities one pack (or one program) needs on top of the plain
+/// graphics pipeline.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IrisRequiredCapabilities {
+    /// Compute dispatches are required.
+    pub compute: bool,
+    /// Shader storage buffers are required.
+    pub ssbo: bool,
+    /// Custom (`image.*`) units are required.
+    pub custom_images: bool,
+    /// Highest GLSL `#version` the pack itself declares (`0` when it declares
+    /// none). This is the pack's own requirement; the version
+    /// [`preprocess_iris_glsl_for_wgpu`] emits is reported separately as
+    /// [`IrisGlslCompatReport::emitted_version`].
+    pub min_glsl_version: u32,
+}
+
+impl IrisRequiredCapabilities {
+    /// Fold another program's or stage's requirement in.
+    pub fn merge(&mut self, other: Self) {
+        self.compute |= other.compute;
+        self.ssbo |= other.ssbo;
+        self.custom_images |= other.custom_images;
+        self.min_glsl_version = self.min_glsl_version.max(other.min_glsl_version);
+    }
+
+    /// Reasons `caps` cannot satisfy this requirement, in deterministic order.
+    pub fn missing(&self, caps: &GpuShaderCaps) -> Vec<String> {
+        let mut missing = Vec::new();
+        if self.min_glsl_version > caps.max_glsl_version {
+            missing.push(format!(
+                "GLSL {} required (max {})",
+                self.min_glsl_version, caps.max_glsl_version
+            ));
+        }
+        if self.compute && !caps.supports_compute {
+            missing.push("compute shaders required".to_owned());
+        }
+        if self.ssbo && !caps.supports_ssbo {
+            missing.push("shader storage buffers (SSBO) required".to_owned());
+        }
+        if self.custom_images && !caps.supports_custom_images {
+            missing.push("custom image units required".to_owned());
+        }
+        missing
+    }
+
+    /// Whether `caps` satisfies this requirement.
+    pub fn is_met_by(&self, caps: &GpuShaderCaps) -> bool {
+        self.missing(caps).is_empty()
+    }
+}
+
+/// Severity of one [`IrisGlslDiagnostic`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IrisGlslSeverity {
+    /// Informational note about a translation the bridge performs.
+    Info,
+    /// Translation the renderer must complete, or pack style worth reporting.
+    Warning,
+    /// Untranslatable construct; the pack fails closed.
+    Error,
+}
+
+impl IrisGlslSeverity {
+    /// Stable lowercase identifier for logs and JSON reports.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Warning => "warning",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// What one [`IrisGlslDiagnostic`] reports.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IrisGlslDiagnosticCode {
+    /// The program is a compute program.
+    ComputeStage,
+    /// A shader storage buffer block was declared.
+    StorageBuffer,
+    /// A storage image was declared.
+    StorageImage,
+    /// A `#extension` directive names something wgpu cannot express.
+    UnsupportedExtension {
+        /// Extension name as written (`GL_NV_gpu_shader5`).
+        name: String,
+    },
+    /// A construct with no wgpu equivalent (`atomic_uint`, malformed
+    /// `#version`, ...).
+    UnsupportedConstruct {
+        /// What was unsupported.
+        what: String,
+    },
+    /// A legacy builtin that was rewritten onto a standard Iris uniform.
+    LegacyBuiltin {
+        /// Builtin as written (`gl_ModelViewProjectionMatrix`).
+        name: String,
+    },
+    /// Fixed-function state no wgpu pipeline can recover.
+    FixedFunctionState {
+        /// Builtin as written (`gl_Vertex`).
+        name: String,
+    },
+}
+
+/// One structured translation diagnostic.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IrisGlslDiagnostic {
+    /// Severity of this diagnostic.
+    pub severity: IrisGlslSeverity,
+    /// What was reported.
+    pub code: IrisGlslDiagnosticCode,
+    /// 1-based source line, or `0` for a whole-translation-unit diagnostic.
+    pub line: usize,
+    /// Human-readable message shown in logs and the pack UI.
+    pub message: String,
+}
+
+impl IrisGlslDiagnostic {
+    /// Render as `"<location>:<line>: <message>"`, or `"<location>: <message>"`
+    /// for whole-unit diagnostics.
+    pub fn render(&self, location: &str) -> String {
+        if self.line == 0 {
+            format!("{location}: {}", self.message)
+        } else {
+            format!("{location}:{}: {}", self.line, self.message)
+        }
+    }
+}
+
+/// Source-level rewrite [`preprocess_iris_glsl_for_wgpu`] performed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IrisGlslRewrite {
+    /// `#version` normalized to GLSL 450 core.
+    VersionNormalized,
+    /// `attribute`/`varying` restated as `in`/`out`.
+    LegacyKeyword,
+    /// `texture2D`/`textureCube`/... restated as `texture`/`textureLod`/...
+    LegacyFunction,
+    /// `gl_ModelViewProjectionMatrix`/`gl_FragColor`/... mapped onto the
+    /// standard Iris contract.
+    LegacyBuiltin,
+    /// A fragment output declaration was injected for `gl_FragColor` /
+    /// `gl_FragData[n]`.
+    FragmentOutput,
+}
+
+impl IrisGlslRewrite {
+    /// Stable lowercase identifier for logs and JSON reports.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::VersionNormalized => "version-normalized",
+            Self::LegacyKeyword => "legacy-keyword",
+            Self::LegacyFunction => "legacy-function",
+            Self::LegacyBuiltin => "legacy-builtin",
+            Self::FragmentOutput => "fragment-output",
+        }
+    }
+}
+
+/// Structured verdict for one translated GLSL translation unit.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IrisGlslCompatReport {
+    /// How the unit reaches wgpu.
+    pub route: IrisWgslRoute,
+    /// `#version` the pack declared, if any.
+    pub declared_version: Option<u32>,
+    /// `#version` the emitted source declares (at least
+    /// [`IRIS_TARGET_GLSL_VERSION`]).
+    pub emitted_version: u32,
+    /// `#version` profile word the pack declared (`core`, `compatibility`).
+    pub version_profile: Option<String>,
+    /// GPU capabilities the unit needs.
+    pub required: IrisRequiredCapabilities,
+    /// Rewrite counts by kind.
+    pub rewrites: BTreeMap<IrisGlslRewrite, usize>,
+    /// Diagnostics in source order, one per distinct code.
+    pub diagnostics: Vec<IrisGlslDiagnostic>,
+}
+
+impl IrisGlslCompatReport {
+    /// True when nothing in the unit failed closed.
+    pub fn is_compatible(&self) -> bool {
+        !self.has_errors()
+    }
+
+    fn has_errors(&self) -> bool {
+        self.diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.severity == IrisGlslSeverity::Error)
+    }
+
+    /// Error diagnostics only.
+    pub fn errors(&self) -> impl Iterator<Item = &IrisGlslDiagnostic> {
+        self.diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == IrisGlslSeverity::Error)
+    }
+
+    /// Number of rewrites of `kind` applied to the unit.
+    pub fn rewrite_count(&self, kind: IrisGlslRewrite) -> usize {
+        self.rewrites.get(&kind).copied().unwrap_or(0)
+    }
+
+    /// Reasons this unit cannot run on `caps`: unmet capabilities first, then
+    /// every fail-closed diagnostic.
+    pub fn missing(&self, caps: &GpuShaderCaps) -> Vec<String> {
+        let mut missing = self.required.missing(caps);
+        missing.extend(self.errors().map(|diagnostic| diagnostic.message.clone()));
+        missing.sort();
+        missing.dedup();
+        missing
+    }
+
+    /// Whether `caps` both satisfies the unit's requirements and translates
+    /// every construct it names.
+    pub fn is_compatible_with(&self, caps: &GpuShaderCaps) -> bool {
+        self.missing(caps).is_empty()
+    }
+
+    /// One-line summary for logs.
+    pub fn summary(&self) -> String {
+        format!(
+            "{} glsl={} declared={} rewrites={} diagnostics={}",
+            self.route.as_str(),
+            self.emitted_version,
+            self.declared_version
+                .map_or_else(|| "none".to_owned(), |version| version.to_string()),
+            self.rewrites.values().sum::<usize>(),
+            self.diagnostics.len(),
+        )
+    }
+}
+
+/// A translated GLSL translation unit plus its verdict.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IrisTranslatedShader {
+    /// Normalized GLSL source.
+    pub source: String,
+    /// Structured verdict for this unit.
+    pub report: IrisGlslCompatReport,
+}
+
+/// Legacy GLSL sample functions restated as their modern core equivalents.
+/// Every entry is a pure identifier rename, so call arguments carry over.
+const IRIS_LEGACY_FUNCTION_RENAMES: &[(&str, &str)] = &[
+    ("texture1D", "texture"),
+    ("texture2D", "texture"),
+    ("texture3D", "texture"),
+    ("textureCube", "texture"),
+    ("texture2DProj", "textureProj"),
+    ("texture3DProj", "textureProj"),
+    ("texture2DLod", "textureLod"),
+    ("texture2DProjLod", "textureProjLod"),
+    ("texture3DLod", "textureLod"),
+    ("textureCubeLod", "textureLod"),
+    ("texture2DGrad", "textureGrad"),
+    ("texture3DGrad", "textureGrad"),
+    ("textureCubeGrad", "textureGrad"),
+];
+
+/// Classic comparison-sampler builtins: they return a `vec4` comparison
+/// result, which no wgpu texture fetch reproduces, so they fail closed instead
+/// of being rewritten into a `float`-returning `texture()` call.
+const IRIS_COMPARISON_SHADOW_FUNCTIONS: &[&str] =
+    &["shadow1D", "shadow1DProj", "shadow2D", "shadow2DProj"];
+
+/// Legacy builtins restated as standard Iris uniforms or explicit outputs.
+const IRIS_LEGACY_BUILTIN_RENAMES: &[(&str, &str)] = &[
+    (
+        "gl_ModelViewProjectionMatrix",
+        "(gbufferProjection * gbufferModelView)",
+    ),
+    ("gl_ModelViewMatrix", "gbufferModelView"),
+    ("gl_ProjectionMatrix", "gbufferProjection"),
+    ("gl_FragData", "megu_FragData"),
+    ("gl_FragColor", "megu_FragColor"),
+];
+
+/// Zero-argument classic functions expanded to an expression.
+const IRIS_LEGACY_CALL_EXPRESSIONS: &[(&str, &str)] =
+    &[("ftransform", "(gbufferProjection * gbufferModelView * gl_Vertex)")];
+
+/// Fixed-function state with no wgpu equivalent: reported once per program and
+/// left for the renderer's vertex-input mapping.
+const IRIS_FIXED_FUNCTION_STATE: &[&str] = &[
+    "gl_Vertex",
+    "gl_Normal",
+    "gl_Color",
+    "gl_SecondaryColor",
+    "gl_MultiTexCoord0",
+    "gl_MultiTexCoord1",
+    "gl_MultiTexCoord2",
+    "gl_MultiTexCoord3",
+    "gl_NormalMatrix",
+    "gl_TexCoord",
+    "gl_FogFragCoord",
+    "gl_FrontColor",
+    "gl_FrontSecondaryColor",
+    "gl_ModelViewMatrixInverse",
+    "gl_ProjectionMatrixInverse",
+];
+
+/// Standard Iris uniforms injected as declarations when a rewrite depends on
+/// them and the pack does not declare them itself.
+const IRIS_INJECTABLE_UNIFORMS: &[(&str, &str)] = &[
+    ("gbufferProjection", "mat4"),
+    ("gbufferModelView", "mat4"),
+];
+
+/// Storage image type names (`image.*` custom images).
+const IRIS_STORAGE_IMAGE_TYPES: &[&str] = &[
+    "image1D",
+    "image2D",
+    "image3D",
+    "imageCube",
+    "image1DArray",
+    "image2DArray",
+    "imageCubeArray",
+    "imageBuffer",
+];
+
+/// What a `#extension` directive costs on wgpu.
+enum IrisExtensionSupport {
+    /// Already core in GLSL 450; nothing to emulate.
+    Promoted,
+    /// Expressible, but only with compute dispatches.
+    Compute,
+    /// Expressible, but only with shader storage buffers.
+    Ssbo,
+    /// Expressible, but only with custom (storage) images.
+    CustomImages,
+    /// No wgpu equivalent; the pack fails closed.
+    Unsupported,
+}
+
+/// Classify a GLSL extension by what wgpu needs to run it.
+fn classify_iris_extension(name: &str) -> IrisExtensionSupport {
+    match name {
+        // Promoted into GLSL 4.50 core: already available, nothing to emulate.
+        "GL_ARB_shading_language_420pack"
+        | "GL_ARB_explicit_attrib_location"
+        | "GL_ARB_explicit_uniform_location"
+        | "GL_ARB_uniform_buffer_object"
+        | "GL_ARB_shader_subroutine"
+        | "GL_ARB_separate_shader_objects"
+        | "GL_ARB_shader_texture_lod"
+        | "GL_ARB_texture_query_lod"
+        | "GL_ARB_texture_gather"
+        | "GL_ARB_gpu_shader5"
+        | "GL_ARB_derivative_control"
+        | "GL_ARB_sample_shading"
+        | "GL_ARB_shading_language_include"
+        | "GL_ARB_shader_bit_encoding"
+        | "GL_EXT_shader_texture_lod" => IrisExtensionSupport::Promoted,
+        "GL_ARB_compute_shader" => IrisExtensionSupport::Compute,
+        "GL_ARB_shader_storage_buffer_object" => IrisExtensionSupport::Ssbo,
+        "GL_ARB_shader_image_load_store" => IrisExtensionSupport::CustomImages,
+        // Vendor extensions and anything unmodelled fail closed: transpiling
+        // them would silently change shading.
+        _ => IrisExtensionSupport::Unsupported,
+    }
+}
+
+/// Replace a `#define`/`// #define` option line with its override, using the
+/// same `None` = disabled, `Some("")` = bare, `Some(value)` = valued
+/// convention as [`ShaderOptionOverrides::options`].
+fn iris_define_override(
+    line: &str,
+    overrides: &BTreeMap<String, Option<String>>,
+) -> Option<String> {
+    let (_, body) = define_line(line)?;
+    let name: String = body
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    if name.is_empty() {
+        return None;
+    }
+    Some(match overrides.get(&name)? {
+        None => format!("// #define {name}"),
+        Some(value) if value.is_empty() => format!("#define {name}"),
+        Some(value) => format!("#define {name} {value}"),
+    })
+}
+
+/// Parse `#version` arguments (`120`, `330 compatibility`, `460 core`).
+fn iris_parse_version(rest: &str) -> Option<(u32, Option<String>)> {
+    let mut tokens = rest.split_whitespace();
+    let version = tokens.next()?.parse::<u32>().ok()?;
+    Some((version, tokens.next().map(str::to_owned)))
+}
+
+/// Rewrite a `#version` line to `#version <version> core`, keeping the
+/// original indentation.
+fn iris_version_line(line: &str, version: u32) -> String {
+    let indent: String = line
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .collect();
+    format!("{indent}#version {version} core")
+}
+
+/// Index just past an empty call argument list at `from`, ignoring blanks.
+fn iris_empty_call_end(bytes: &[u8], from: usize) -> Option<usize> {
+    let skip = |mut index: usize| {
+        while index < bytes.len() && (bytes[index] == b' ' || bytes[index] == b'\t') {
+            index += 1;
+        }
+        index
+    };
+    let open = skip(from);
+    if bytes.get(open).copied() != Some(b'(') {
+        return None;
+    }
+    let close = skip(open + 1);
+    (bytes.get(close).copied() == Some(b')')).then_some(close + 1)
+}
+
+/// Parsed integer index of an `[<digits>]` subscript starting at `from`.
+fn iris_index_after(bytes: &[u8], from: usize) -> Option<usize> {
+    let mut index = from;
+    while index < bytes.len() && (bytes[index] == b' ' || bytes[index] == b'\t') {
+        index += 1;
+    }
+    if bytes.get(index).copied() != Some(b'[') {
+        return None;
+    }
+    index += 1;
+    while index < bytes.len() && (bytes[index] == b' ' || bytes[index] == b'\t') {
+        index += 1;
+    }
+    let start = index;
+    while index < bytes.len() && bytes[index].is_ascii_digit() {
+        index += 1;
+    }
+    if index == start {
+        return None;
+    }
+    std::str::from_utf8(&bytes[start..index])
+        .ok()?
+        .parse()
+        .ok()
+}
+
+/// Number of fragment render targets a `DRAWBUFFERS`/`RENDERTARGETS` marker
+/// declares (`0` when the unit declares none).
+fn iris_render_target_count(src: &str) -> usize {
+    extract_render_targets(src).map_or(0, |targets| {
+        targets
+            .iter()
+            .filter_map(|token| token.parse::<usize>().ok())
+            .map(|index| index + 1)
+            .max()
+            .unwrap_or(0)
+    })
+}
+
+/// File extension of a shader stage kind (`composite.fsh` -> `fsh`).
+fn iris_stage_extension(kind: ShaderKind) -> &'static str {
+    match kind {
+        ShaderKind::Vertex => "vsh",
+        ShaderKind::TessControl => "tcs",
+        ShaderKind::TessEval => "tes",
+        ShaderKind::Geometry => "gsh",
+        ShaderKind::Fragment => "fsh",
+        ShaderKind::Compute => "csh",
+    }
+}
+
+/// Mutable state of one translation.
+struct IrisTranslationState {
+    stage: ShaderKind,
+    report: IrisGlslCompatReport,
+    seen_codes: BTreeSet<IrisGlslDiagnosticCode>,
+    inject_uniforms: BTreeSet<&'static str>,
+    declared_uniforms: BTreeSet<&'static str>,
+    frag_data_len: usize,
+    wants_frag_color: bool,
+    target_count: usize,
+}
+
+impl IrisTranslationState {
+    fn new(stage: ShaderKind, src: &str) -> Self {
+        let mut declared_uniforms = BTreeSet::new();
+        for &(name, _) in IRIS_INJECTABLE_UNIFORMS {
+            if contains_ident(src, name) {
+                declared_uniforms.insert(name);
+            }
+        }
+        Self {
+            stage,
+            report: IrisGlslCompatReport {
+                route: IrisWgslRoute::StandardGraphics,
+                emitted_version: IRIS_TARGET_GLSL_VERSION,
+                ..IrisGlslCompatReport::default()
+            },
+            seen_codes: BTreeSet::new(),
+            inject_uniforms: BTreeSet::new(),
+            declared_uniforms,
+            frag_data_len: 0,
+            wants_frag_color: false,
+            target_count: iris_render_target_count(src),
+        }
+    }
+
+    fn count(&mut self, kind: IrisGlslRewrite) {
+        *self.report.rewrites.entry(kind).or_insert(0) += 1;
+    }
+
+    fn note(
+        &mut self,
+        severity: IrisGlslSeverity,
+        code: IrisGlslDiagnosticCode,
+        line: usize,
+        message: String,
+    ) {
+        if self.seen_codes.insert(code.clone()) {
+            self.report.diagnostics.push(IrisGlslDiagnostic {
+                severity,
+                code,
+                line,
+                message,
+            });
+        }
+    }
+
+    fn request_uniform(&mut self, name: &'static str) {
+        self.inject_uniforms.insert(name);
+    }
+
+    fn note_extension(&mut self, rest: &str, line_no: usize) {
+        let name = rest
+            .split([':', ' ', '\t'])
+            .map(str::trim)
+            .find(|token| !token.is_empty())
+            .unwrap_or_default();
+        if name.is_empty() {
+            return;
+        }
+        match classify_iris_extension(name) {
+            IrisExtensionSupport::Promoted => {}
+            IrisExtensionSupport::Compute => self.report.required.compute = true,
+            IrisExtensionSupport::Ssbo => self.report.required.ssbo = true,
+            IrisExtensionSupport::CustomImages => self.report.required.custom_images = true,
+            IrisExtensionSupport::Unsupported => self.note(
+                IrisGlslSeverity::Error,
+                IrisGlslDiagnosticCode::UnsupportedExtension {
+                    name: name.to_owned(),
+                },
+                line_no,
+                format!("unsupported GLSL extension {name}: no wgpu equivalent"),
+            ),
+        }
+    }
+
+    /// Classify declarations on a code line (storage buffers, storage images,
+    /// atomic counters).
+    fn scan_declaration(&mut self, line: &str, line_no: usize) {
+        let code = strip_comments(line);
+        if contains_ident(&code, "buffer") {
+            self.report.required.ssbo = true;
+            self.note(
+                IrisGlslSeverity::Info,
+                IrisGlslDiagnosticCode::StorageBuffer,
+                line_no,
+                "shader storage buffer block requires the SSBO capability".to_owned(),
+            );
+        }
+        let mut storage_image = None;
+        for &ty in IRIS_STORAGE_IMAGE_TYPES {
+            if contains_ident(&code, ty) {
+                storage_image = Some(ty);
+                break;
+            }
+        }
+        if let Some(ty) = storage_image {
+            self.report.required.custom_images = true;
+            self.note(
+                IrisGlslSeverity::Info,
+                IrisGlslDiagnosticCode::StorageImage,
+                line_no,
+                format!("storage image {ty} requires the custom image capability"),
+            );
+        }
+        if contains_ident(&code, "atomic_uint") {
+            self.note(
+                IrisGlslSeverity::Error,
+                IrisGlslDiagnosticCode::UnsupportedConstruct {
+                    what: "atomic counters (atomic_uint)".to_owned(),
+                },
+                line_no,
+                "atomic counters have no wgpu equivalent; use a storage buffer with atomics"
+                    .to_owned(),
+            );
+        }
+    }
+
+    /// Rewrite the body of a `#define`/`// #define` line, leaving the macro
+    /// name untouched so a macro is never renamed into a reserved keyword.
+    fn rewrite_define_body(&mut self, line: &str, line_no: usize) -> String {
+        let Some((_, body)) = define_line(line) else {
+            return line.to_owned();
+        };
+        let name_len = body
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .count();
+        // `define_line` only trims prefixes, so the body is a suffix of `line`.
+        let body_start = line.len() - body.len();
+        let split = body_start + name_len;
+        let rewritten = self.rewrite_line(&line[split..], line_no);
+        format!("{}{rewritten}", &line[..split])
+    }
+
+    /// Rewrite one code line's legacy keywords, sample functions and builtins.
+    fn rewrite_line(&mut self, line: &str, line_no: usize) -> String {
+        let mut out = String::with_capacity(line.len() + 8);
+        let bytes = line.as_bytes();
+        let mut index = 0;
+        while index < bytes.len() {
+            let Some(current) = line[index..].chars().next() else {
+                break;
+            };
+            if current.is_ascii_alphabetic() || current == '_' {
+                let start = index;
+                let mut end = index;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                {
+                    end += 1;
+                }
+                index = self.emit_ident(line, start, end, line_no, &mut out);
+                continue;
+            }
+            out.push(current);
+            index += current.len_utf8();
+        }
+        out
+    }
+
+    fn emit_ident(
+        &mut self,
+        line: &str,
+        start: usize,
+        end: usize,
+        line_no: usize,
+        out: &mut String,
+    ) -> usize {
+        let ident = &line[start..end];
+        let bytes = line.as_bytes();
+        if ident == "attribute" || ident == "varying" {
+            // `varying` is an output in the vertex stage and an input after it.
+            let target = if ident == "varying" && self.stage == ShaderKind::Vertex {
+                "out"
+            } else {
+                "in"
+            };
+            self.count(IrisGlslRewrite::LegacyKeyword);
+            out.push_str(target);
+            return end;
+        }
+        for &(from, to) in IRIS_LEGACY_FUNCTION_RENAMES {
+            if from == ident {
+                self.count(IrisGlslRewrite::LegacyFunction);
+                out.push_str(to);
+                return end;
+            }
+        }
+        if IRIS_COMPARISON_SHADOW_FUNCTIONS.contains(&ident) {
+            self.note(
+                IrisGlslSeverity::Error,
+                IrisGlslDiagnosticCode::UnsupportedConstruct {
+                    what: format!("{ident} (comparison sampler builtin)"),
+                },
+                line_no,
+                format!(
+                    "{ident} returns a comparison vec4 that no wgpu texture fetch reproduces; sample the shadow texture with texture() instead"
+                ),
+            );
+            out.push_str(ident);
+            return end;
+        }
+        for &(from, expression) in IRIS_LEGACY_CALL_EXPRESSIONS {
+            if from == ident {
+                if let Some(after) = iris_empty_call_end(bytes, end) {
+                    self.count(IrisGlslRewrite::LegacyBuiltin);
+                    self.request_uniform("gbufferProjection");
+                    self.request_uniform("gbufferModelView");
+                    self.note_fixed_function("gl_Vertex", line_no);
+                    out.push_str(expression);
+                    return after;
+                }
+            }
+        }
+        for &(from, to) in IRIS_LEGACY_BUILTIN_RENAMES {
+            if from == ident {
+                self.count(IrisGlslRewrite::LegacyBuiltin);
+                match from {
+                    "gl_ModelViewProjectionMatrix" => {
+                        self.request_uniform("gbufferProjection");
+                        self.request_uniform("gbufferModelView");
+                    }
+                    "gl_ModelViewMatrix" => self.request_uniform("gbufferModelView"),
+                    "gl_ProjectionMatrix" => self.request_uniform("gbufferProjection"),
+                    "gl_FragData" => {
+                        let len = iris_index_after(bytes, end).map_or(1, |index| index + 1);
+                        self.frag_data_len = self.frag_data_len.max(len);
+                    }
+                    "gl_FragColor" => self.wants_frag_color = true,
+                    _ => {}
+                }
+                out.push_str(to);
+                return end;
+            }
+        }
+        if IRIS_FIXED_FUNCTION_STATE.contains(&ident) {
+            self.note_fixed_function(ident, line_no);
+        }
+        out.push_str(ident);
+        end
+    }
+
+    /// Report fixed-function state the renderer must still map to a vertex
+    /// input, once per program.
+    fn note_fixed_function(&mut self, ident: &str, line_no: usize) {
+        self.note(
+            IrisGlslSeverity::Warning,
+            IrisGlslDiagnosticCode::FixedFunctionState {
+                name: ident.to_owned(),
+            },
+            line_no,
+            format!(
+                "fixed-function builtin {ident} has no wgpu equivalent; the renderer must supply it as a vertex input"
+            ),
+        );
+    }
+
+    /// Insert the declarations a rewrite depends on, after the leading
+    /// `#version`/`#extension` header block.
+    fn insert_declarations(&mut self, lines: &mut Vec<String>) {
+        let mut declarations: Vec<String> = Vec::new();
+        for &(name, glsl_type) in IRIS_INJECTABLE_UNIFORMS {
+            if self.inject_uniforms.contains(name) && !self.declared_uniforms.contains(name) {
+                declarations.push(format!("uniform {glsl_type} {name};"));
+            }
+        }
+        if self.stage == ShaderKind::Fragment {
+            if self.wants_frag_color {
+                declarations.push("out vec4 megu_FragColor;".to_owned());
+                self.count(IrisGlslRewrite::FragmentOutput);
+            }
+            if self.frag_data_len > 0 {
+                let len = self.frag_data_len.max(self.target_count).max(1);
+                declarations.push(format!("out vec4 megu_FragData[{len}];"));
+                self.count(IrisGlslRewrite::FragmentOutput);
+            }
+        }
+        if declarations.is_empty() {
+            return;
+        }
+        let mut header = 0;
+        for line in lines.iter() {
+            let trimmed = line.trim_start();
+            if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with('#') {
+                header += 1;
+            } else {
+                break;
+            }
+        }
+        for (offset, declaration) in declarations.into_iter().enumerate() {
+            lines.insert(header + offset, declaration);
+        }
+    }
+
+    fn into_report(self) -> IrisGlslCompatReport {
+        let mut report = self.report;
+        report.emitted_version = report
+            .declared_version
+            .map_or(IRIS_TARGET_GLSL_VERSION, |declared| {
+                declared.max(IRIS_TARGET_GLSL_VERSION)
+            });
+        report.required.min_glsl_version = report.declared_version.unwrap_or(0);
+        report.route = if report.has_errors() {
+            IrisWgslRoute::Unsupported
+        } else if report.required.compute
+            || report.required.ssbo
+            || report.required.custom_images
+        {
+            IrisWgslRoute::ComputeSsbo
+        } else {
+            IrisWgslRoute::StandardGraphics
+        };
+        report
+    }
+}
+
+/// Normalize one GLSL translation unit of an Iris 1.7+ / OptiFine shaderpack
+/// into the shape wgpu pipelines consume, and classify what it needs.
+///
+/// The rewrite is total and lexical: it never fails and never guesses. It
+///
+/// * injects the caller's `#define` option overrides (`None` disables the
+///   define, `Some("")` enables it bare, `Some(value)` sets the value),
+/// * normalizes `#version` to at least [`IRIS_TARGET_GLSL_VERSION`] core,
+/// * restates the GLSL 1.20-era `attribute`/`varying` qualifiers and
+///   `texture2D`/`textureCube`/`texture2DLod`/... sample functions in modern
+///   core vocabulary (`shadow2D`-class comparison builtins fail closed because
+///   no wgpu fetch reproduces their `vec4` result),
+/// * maps `gl_ModelViewProjectionMatrix`, `gl_ModelViewMatrix`,
+///   `gl_ProjectionMatrix` and `ftransform()` onto the standard Iris uniforms
+///   and injects those uniform declarations when the pack lacks them,
+/// * turns `gl_FragColor` / `gl_FragData[n]` into declared fragment outputs,
+/// * classifies compute/storage/storage-image usage as
+///   [`IrisWgslRoute::ComputeSsbo`] and fails closed
+///   ([`IrisWgslRoute::Unsupported`]) on `#extension` directives and
+///   constructs wgpu has no equivalent for.
+///
+/// Anything the renderer still has to do (fixed-function vertex inputs) is
+/// reported as a [`IrisGlslDiagnostic`], never silently dropped.
+///
+/// `options.profile` is ignored: profiles are resolved against
+/// `shaders.properties` by [`plan_shader_pipeline_with_options`] and reach
+/// here flattened into [`ShaderOptionOverrides::options`].
+pub fn preprocess_iris_glsl_for_wgpu(
+    src: &str,
+    options: &ShaderOptionOverrides,
+    stage: ShaderKind,
+) -> IrisTranslatedShader {
+    let mut state = IrisTranslationState::new(stage, src);
+    if stage == ShaderKind::Compute {
+        state.report.required.compute = true;
+        state.note(
+            IrisGlslSeverity::Info,
+            IrisGlslDiagnosticCode::ComputeStage,
+            0,
+            "compute program runs as a wgpu compute pipeline dispatch".to_owned(),
+        );
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut saw_version = false;
+    for (index, line) in src.split('\n').enumerate() {
+        let line_no = index + 1;
+        if let Some(replacement) = iris_define_override(line, &options.options) {
+            lines.push(replacement);
+            continue;
+        }
+        let trimmed = line.trim_start();
+        let Some(directive) = trimmed.strip_prefix('#').map(str::trim_start) else {
+            state.scan_declaration(line, line_no);
+            lines.push(state.rewrite_line(line, line_no));
+            continue;
+        };
+        if let Some(rest) = directive.strip_prefix("version") {
+            saw_version = true;
+            match iris_parse_version(rest) {
+                Some((version, profile)) => {
+                    state.report.declared_version = Some(version);
+                    state.report.version_profile = profile;
+                    if version < IRIS_TARGET_GLSL_VERSION {
+                        state.count(IrisGlslRewrite::VersionNormalized);
+                        lines.push(iris_version_line(line, IRIS_TARGET_GLSL_VERSION));
+                    } else {
+                        lines.push(line.to_owned());
+                    }
+                }
+                None => {
+                    state.count(IrisGlslRewrite::VersionNormalized);
+                    state.note(
+                        IrisGlslSeverity::Warning,
+                        IrisGlslDiagnosticCode::UnsupportedConstruct {
+                            what: "#version".to_owned(),
+                        },
+                        line_no,
+                        "malformed #version directive normalized to GLSL 450 core".to_owned(),
+                    );
+                    lines.push(iris_version_line(line, IRIS_TARGET_GLSL_VERSION));
+                }
+            }
+            continue;
+        }
+        if let Some(rest) = directive.strip_prefix("extension") {
+            state.note_extension(rest, line_no);
+            lines.push(line.to_owned());
+            continue;
+        }
+        if directive.starts_with("define") {
+            lines.push(state.rewrite_define_body(line, line_no));
+            continue;
+        }
+        lines.push(line.to_owned());
+    }
+    if !saw_version {
+        state.count(IrisGlslRewrite::VersionNormalized);
+        lines.insert(0, format!("#version {} core", IRIS_TARGET_GLSL_VERSION));
+    }
+    state.insert_declarations(&mut lines);
+    IrisTranslatedShader {
+        source: lines.join("\n"),
+        report: state.into_report(),
+    }
+}
+
+/// Canonical Iris bind-group layout plus the GLSL-to-wgpu verdict of every
+/// stage of one program.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IrisProgramBridge {
+    /// Program name (`gbuffers_terrain`, `composite1`, `begin`, `final`, ...).
+    pub pass: String,
+    /// Pipeline stage the program runs in.
+    pub stage: PipelineStage,
+    /// Union of the program's uniforms and samplers on the canonical layout.
+    pub layout: IrisUniformBindingPlan,
+    /// Worst route across the program's shader stages.
+    pub route: IrisWgslRoute,
+    /// Merged capability requirement of the program's stages.
+    pub required: IrisRequiredCapabilities,
+    /// One verdict per shader stage kind, in stage-kind order.
+    pub stages: BTreeMap<ShaderKind, IrisGlslCompatReport>,
+    /// `"<program>.<ext>: <message>"` diagnostics, sorted and deduplicated.
+    pub diagnostics: Vec<String>,
+}
+
+impl IrisProgramBridge {
+    /// Whether every stage of the program translates to a wgpu pipeline.
+    pub fn is_compatible(&self) -> bool {
+        self.route != IrisWgslRoute::Unsupported
+    }
+
+    /// Verdict of one shader stage kind.
+    pub fn stage_report(&self, kind: ShaderKind) -> Option<&IrisGlslCompatReport> {
+        self.stages.get(&kind)
+    }
+
+    /// Reasons this program cannot run on `caps`, prefixed with the program
+    /// name so a multi-program pack stays readable.
+    pub fn missing(&self, caps: &GpuShaderCaps) -> Vec<String> {
+        let mut missing: Vec<String> = self
+            .required
+            .missing(caps)
+            .into_iter()
+            .map(|reason| format!("{}: {reason}", self.pass))
+            .collect();
+        missing.sort();
+        missing.dedup();
+        missing
+    }
+}
+
+/// Pack-wide Iris bridge: one shared bind-group layout, the merged capability
+/// requirement, and every program's classification.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IrisBridgePlan {
+    /// Canonical layout of every standard Iris resource the pack references.
+    pub layout: IrisUniformBindingPlan,
+    /// Merged capability requirement of every program.
+    pub required: IrisRequiredCapabilities,
+    /// Worst route across every program.
+    pub route: IrisWgslRoute,
+    /// Per-program bridges in pipeline order.
+    pub programs: Vec<IrisProgramBridge>,
+}
+
+impl IrisBridgePlan {
+    /// The bridge of the program named `name`.
+    pub fn program(&self, name: &str) -> Option<&IrisProgramBridge> {
+        self.programs.iter().find(|program| program.pass == name)
+    }
+
+    /// Every program bridge of `stage`, in pipeline order.
+    pub fn programs_in_stage(
+        &self,
+        stage: PipelineStage,
+    ) -> impl Iterator<Item = &IrisProgramBridge> {
+        self.programs
+            .iter()
+            .filter(move |program| program.stage == stage)
+    }
+
+    /// Whether every program of the pack translates to a wgpu pipeline.
+    pub fn is_compatible(&self) -> bool {
+        self.route != IrisWgslRoute::Unsupported
+    }
+
+    /// Reasons the pack cannot run on `caps`: unmet capabilities, then every
+    /// fail-closed per-program diagnostic with its `program.ext` location.
+    pub fn missing(&self, caps: &GpuShaderCaps) -> Vec<String> {
+        let mut missing = self.required.missing(caps);
+        for program in &self.programs {
+            for (kind, report) in &program.stages {
+                for diagnostic in report.errors() {
+                    missing.push(format!(
+                        "{}.{}: {}",
+                        program.pass,
+                        iris_stage_extension(*kind),
+                        diagnostic.message
+                    ));
+                }
+            }
+        }
+        missing.sort();
+        missing.dedup();
+        missing
+    }
+
+    /// Whether `caps` satisfies every program of the pack.
+    pub fn is_compatible_with(&self, caps: &GpuShaderCaps) -> bool {
+        self.missing(caps).is_empty()
+    }
+
+    /// Bind-group layouts ready to create, group 0 (uniforms) first.
+    pub fn bind_group_layouts(&self) -> &[IrisBindGroupLayout] {
+        &self.layout.groups
+    }
+
+    /// One-line summary for logs and the pack UI.
+    pub fn summary(&self) -> String {
+        format!(
+            "route={} programs={} uniforms={} samplers={}",
+            self.route.as_str(),
+            self.programs.len(),
+            self.layout.uniforms.len(),
+            self.layout.samplers.len(),
+        )
+    }
+}
+
+/// Plan the canonical Iris bind-group layout and the GLSL-to-wgpu
+/// classification of every program in `passes`.
+///
+/// Each program's sources were already `#include`-expanded by
+/// [`plan_shader_pipeline_with_options`]; `overrides` is the resolved
+/// `#define` override map those sources were built with, so re-applying it is
+/// idempotent and keeps the emitted rewrite identical to the executed source.
+pub fn plan_iris_bridge(
+    passes: &[ShaderPass],
+    overrides: &BTreeMap<String, Option<String>>,
+) -> IrisBridgePlan {
+    let options = ShaderOptionOverrides {
+        profile: None,
+        options: overrides.clone(),
+    };
+    let mut programs = Vec::with_capacity(passes.len());
+    let mut required = IrisRequiredCapabilities::default();
+    let mut route = IrisWgslRoute::StandardGraphics;
+    for pass in passes {
+        let mut stages = BTreeMap::new();
+        let mut diagnostics = Vec::new();
+        let mut program_required = IrisRequiredCapabilities::default();
+        let mut program_route = IrisWgslRoute::StandardGraphics;
+        for (kind, unit) in &pass.shaders {
+            let translated = preprocess_iris_glsl_for_wgpu(&unit.source, &options, *kind);
+            for diagnostic in &translated.report.diagnostics {
+                diagnostics.push(format!(
+                    "{}.{}: {}",
+                    pass.name,
+                    iris_stage_extension(*kind),
+                    diagnostic.message
+                ));
+            }
+            program_required.merge(translated.report.required);
+            program_route = program_route.max(translated.report.route);
+            stages.insert(*kind, translated.report);
+        }
+        diagnostics.sort();
+        diagnostics.dedup();
+        required.merge(program_required);
+        route = route.max(program_route);
+        programs.push(IrisProgramBridge {
+            pass: pass.name.clone(),
+            stage: pass.stage,
+            layout: IrisUniformBindingPlan::for_sources(
+                pass.shaders.values().map(|unit| unit.source.as_str()),
+            ),
+            route: program_route,
+            required: program_required,
+            stages,
+            diagnostics,
+        });
+    }
+    IrisBridgePlan {
+        layout: IrisUniformBindingPlan::for_passes(passes),
+        required,
+        route,
+        programs,
+    }
+}
+
+#[cfg(test)]
+mod iris_bridge_tests {
+    use super::*;
+
+    fn memory_pack(entries: &[(&str, &str)]) -> ShaderPackSource {
+        ShaderPackSource::from_memory(
+            entries
+                .iter()
+                .map(|(path, body)| ((*path).to_owned(), body.as_bytes().to_vec())),
+        )
+        .expect("in-memory shaderpack")
+    }
+
+    fn overrides(pairs: &[(&str, Option<&str>)]) -> ShaderOptionOverrides {
+        ShaderOptionOverrides {
+            profile: None,
+            options: pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), value.map(str::to_owned)))
+                .collect(),
+        }
+    }
+
+    // -- (a) canonical uniform & sampler bind-group layout reflection --------
+
+    #[test]
+    fn canonical_iris_uniform_table_assigns_stable_group_zero_slots() {
+        assert_eq!(IRIS_UNIFORM_TABLE.len(), 28);
+        let names: BTreeSet<&str> = IRIS_UNIFORM_TABLE.iter().map(|(name, _, _)| *name).collect();
+        assert_eq!(names.len(), IRIS_UNIFORM_TABLE.len(), "uniform names are unique");
+        for expected in [
+            "gbufferModelView",
+            "gbufferModelViewInverse",
+            "gbufferProjection",
+            "gbufferProjectionInverse",
+            "shadowModelView",
+            "shadowProjection",
+            "cameraPosition",
+            "previousCameraPosition",
+            "sunPosition",
+            "moonPosition",
+            "shadowLightPosition",
+            "skyColor",
+            "fogColor",
+            "worldTime",
+            "frameTimeCounter",
+            "rainStrength",
+            "wetness",
+            "viewWidth",
+            "viewHeight",
+            "near",
+            "far",
+            "renderStage",
+            "heldItemId",
+            "heldBlockLightValue",
+            "heldItemId2",
+            "heldBlockLightValue2",
+            "entityId",
+            "blockEntityId",
+        ] {
+            assert!(names.contains(expected), "canonical uniform {expected}");
+        }
+        assert_eq!(
+            iris_uniform_slot("gbufferModelView"),
+            Some((0, 0, IrisUniformType::Mat4, IrisUniformBlock::Camera))
+        );
+        assert_eq!(
+            iris_uniform_slot("gbufferProjection"),
+            Some((0, 2, IrisUniformType::Mat4, IrisUniformBlock::Camera))
+        );
+        assert_eq!(
+            iris_uniform_slot("shadowModelView"),
+            Some((0, 4, IrisUniformType::Mat4, IrisUniformBlock::ShadowCamera))
+        );
+        assert_eq!(
+            iris_uniform_slot("sunPosition"),
+            Some((0, 8, IrisUniformType::Vec3, IrisUniformBlock::Celestial))
+        );
+        assert_eq!(
+            iris_uniform_slot("worldTime"),
+            Some((0, 13, IrisUniformType::Int, IrisUniformBlock::Time))
+        );
+        assert_eq!(
+            iris_uniform_slot("renderStage"),
+            Some((0, 21, IrisUniformType::Int, IrisUniformBlock::Framebuffer))
+        );
+        assert_eq!(
+            iris_uniform_slot("blockEntityId"),
+            Some((0, 27, IrisUniformType::Int, IrisUniformBlock::Entity))
+        );
+        assert_eq!(iris_uniform_slot("notAnIrisUniform"), None);
+        assert_eq!(IrisUniformType::Mat4.std140_bytes(), 64);
+        assert_eq!(IrisUniformType::Vec3.std140_bytes(), 16);
+    }
+
+    #[test]
+    fn colortex_depthtex_shadowtex_and_noise_samplers_keep_fixed_texture_slots() {
+        assert_eq!(
+            iris_sampler_slot("colortex0"),
+            Some((1, 0, IrisSamplerSemantic::Color(0)))
+        );
+        assert_eq!(
+            iris_sampler_slot("colortex15"),
+            Some((1, 15, IrisSamplerSemantic::Color(15)))
+        );
+        assert_eq!(iris_sampler_slot("colortex16"), None);
+        assert_eq!(
+            iris_sampler_slot("depthtex0"),
+            Some((1, 16, IrisSamplerSemantic::Depth(0)))
+        );
+        assert_eq!(
+            iris_sampler_slot("depthtex2"),
+            Some((1, 18, IrisSamplerSemantic::Depth(2)))
+        );
+        assert_eq!(iris_sampler_slot("depthtex3"), None);
+        assert_eq!(
+            iris_sampler_slot("shadowtex0"),
+            Some((1, 19, IrisSamplerSemantic::ShadowDepth(0)))
+        );
+        assert_eq!(
+            iris_sampler_slot("shadowtex1"),
+            Some((1, 20, IrisSamplerSemantic::ShadowDepth(1)))
+        );
+        assert_eq!(
+            iris_sampler_slot("shadowcolor0"),
+            Some((1, 21, IrisSamplerSemantic::ShadowColor(0)))
+        );
+        assert_eq!(
+            iris_sampler_slot("shadowcolor1"),
+            Some((1, 22, IrisSamplerSemantic::ShadowColor(1)))
+        );
+        assert_eq!(
+            iris_sampler_slot("noisetex"),
+            Some((1, 23, IrisSamplerSemantic::Noise))
+        );
+        // Classic OptiFine aliases resolve onto the attachment they name.
+        assert_eq!(
+            iris_sampler_slot("gcolor"),
+            Some((1, 0, IrisSamplerSemantic::Color(0)))
+        );
+        assert_eq!(
+            iris_sampler_slot("gdepth"),
+            Some((1, 1, IrisSamplerSemantic::Color(1)))
+        );
+        assert_eq!(
+            iris_sampler_slot("gnormal"),
+            Some((1, 2, IrisSamplerSemantic::Color(2)))
+        );
+        assert_eq!(iris_sampler_slot("colortexX"), None);
+        assert_eq!(iris_sampler_names().len(), 24);
+        assert_eq!(IrisSamplerSemantic::ShadowColor(1).canonical_name(), "shadowcolor1");
+    }
+
+    #[test]
+    fn binding_plan_reflects_only_referenced_resources_onto_one_shared_layout() {
+        let source = "#version 330 compatibility\n\
+             uniform mat4 gbufferModelView;\n\
+             uniform vec3 sunPosition;\n\
+             uniform sampler2D colortex4;\n\
+             uniform sampler2D gcolor;\n\
+             uniform sampler2D noisetex;\n\
+             void main(){}\n";
+        let plan = IrisUniformBindingPlan::for_source(source);
+        let uniforms: Vec<(&str, u32)> = plan
+            .uniforms
+            .iter()
+            .map(|binding| (binding.name.as_str(), binding.binding))
+            .collect();
+        assert_eq!(
+            uniforms,
+            vec![("gbufferModelView", 0u32), ("sunPosition", 8u32)]
+        );
+        let samplers: Vec<(&str, u32)> = plan
+            .samplers
+            .iter()
+            .map(|binding| (binding.name.as_str(), binding.binding))
+            .collect();
+        assert_eq!(
+            samplers,
+            vec![
+                ("colortex0", 0u32),
+                ("colortex4", 4u32),
+                ("noisetex", 23u32)
+            ]
+        );
+        let gcolor = plan.sampler("colortex0").expect("colortex0 slot");
+        assert_eq!(gcolor.aliases, vec!["gcolor".to_owned()]);
+        assert_eq!(gcolor.semantic, IrisSamplerSemantic::Color(0));
+
+        let uniform_group = plan.group(IRIS_UNIFORM_GROUP).expect("uniform group");
+        assert_eq!(uniform_group.label, "uniforms");
+        assert_eq!(uniform_group.entries.len(), 2);
+        assert_eq!(
+            uniform_group.entries[0].kind,
+            IrisBindingKind::Uniform(IrisUniformType::Mat4)
+        );
+        let texture_group = plan.group(IRIS_SAMPLER_GROUP).expect("texture group");
+        assert_eq!(texture_group.label, "textures");
+        assert_eq!(texture_group.entries.len(), 3);
+        assert_eq!(
+            texture_group.entries[0].kind,
+            IrisBindingKind::SampledTexture(IrisSamplerSemantic::Color(0))
+        );
+        assert_eq!(plan.entry_count(), 5);
+
+        // A program that references nothing standard binds nothing.
+        assert!(IrisUniformBindingPlan::for_source("#version 330\nvoid main(){}\n").is_empty());
+    }
+
+    // -- (b) option #define injection & compatibility macro rewrite ---------
+
+    #[test]
+    fn option_overrides_inject_defines_and_legacy_sample_functions_are_rewritten() {
+        let source = "#version 120\n\
+             // #define BLOOM\n\
+             #define SHADOW_RES 512\n\
+             uniform sampler2D gcolor;\n\
+             void main() {\n\
+             \x20   gl_FragData[0] = texture2D(gcolor, vec2(0.0));\n\
+             }\n";
+        let selection = overrides(&[("BLOOM", Some("")), ("SHADOW_RES", Some("2048"))]);
+        let translated = preprocess_iris_glsl_for_wgpu(source, &selection, ShaderKind::Fragment);
+        let out = &translated.source;
+        assert!(out.starts_with("#version 450 core"), "got {out}");
+        assert!(out.contains("#define BLOOM\n"), "got {out}");
+        assert!(out.contains("#define SHADOW_RES 2048\n"), "got {out}");
+        assert!(!out.contains("texture2D"), "got {out}");
+        assert!(out.contains("megu_FragData[0] = texture(gcolor, vec2(0.0));"));
+        assert!(out.contains("out vec4 megu_FragData[1];"), "got {out}");
+
+        let report = &translated.report;
+        assert_eq!(report.declared_version, Some(120));
+        assert_eq!(report.emitted_version, IRIS_TARGET_GLSL_VERSION);
+        assert_eq!(report.version_profile, None);
+        assert_eq!(report.rewrite_count(IrisGlslRewrite::VersionNormalized), 1);
+        assert_eq!(report.rewrite_count(IrisGlslRewrite::LegacyFunction), 1);
+        assert_eq!(report.rewrite_count(IrisGlslRewrite::LegacyBuiltin), 1);
+        assert_eq!(report.rewrite_count(IrisGlslRewrite::FragmentOutput), 1);
+        assert_eq!(report.route, IrisWgslRoute::StandardGraphics);
+        assert!(report.is_compatible());
+        // The pack's own requirement stays the version it declared.
+        assert_eq!(report.required.min_glsl_version, 120);
+    }
+
+    #[test]
+    fn disabled_and_valued_option_overrides_round_trip_the_define_convention() {
+        let source = "#version 330 compatibility\n\
+             #define FOG 1\n\
+             #define AO\n\
+             void main(){}\n";
+        let selection = overrides(&[("FOG", None), ("AO", Some(""))]);
+        let out = preprocess_iris_glsl_for_wgpu(source, &selection, ShaderKind::Fragment).source;
+        assert!(out.contains("// #define FOG"), "got {out}");
+        assert!(!out.contains("#define FOG 1"));
+        assert!(out.contains("#define AO"), "got {out}");
+    }
+
+    #[test]
+    fn legacy_vertex_builtins_rewrite_onto_the_canonical_iris_uniforms() {
+        let source = "#version 120\n\
+             attribute vec3 megu_pos;\n\
+             varying vec2 uv;\n\
+             void main() {\n\
+             \x20   gl_Position = gl_ModelViewProjectionMatrix * vec4(megu_pos, 1.0);\n\
+             \x20   uv = vec2(0.0);\n\
+             }\n";
+        let translated =
+            preprocess_iris_glsl_for_wgpu(source, &ShaderOptionOverrides::default(), ShaderKind::Vertex);
+        let out = &translated.source;
+        assert!(out.contains("in vec3 megu_pos;"), "got {out}");
+        assert!(out.contains("out vec2 uv;"), "got {out}");
+        assert!(
+            out.contains("(gbufferProjection * gbufferModelView) * vec4(megu_pos, 1.0)"),
+            "got {out}"
+        );
+        assert!(out.contains("uniform mat4 gbufferProjection;"), "got {out}");
+        assert!(out.contains("uniform mat4 gbufferModelView;"), "got {out}");
+        assert_eq!(
+            translated.report.rewrite_count(IrisGlslRewrite::LegacyKeyword),
+            2
+        );
+        assert_eq!(
+            translated.report.rewrite_count(IrisGlslRewrite::LegacyBuiltin),
+            1
+        );
+        assert!(translated.report.is_compatible());
+    }
+
+    #[test]
+    fn ftransform_and_frag_color_normalize_and_report_fixed_function_state() {
+        let vertex = "#version 120\n\
+             void main() {\n\
+             \x20   vec4 p = gl_Vertex;\n\
+             \x20   gl_Position = ftransform();\n\
+             }\n";
+        let translated =
+            preprocess_iris_glsl_for_wgpu(vertex, &ShaderOptionOverrides::default(), ShaderKind::Vertex);
+        assert!(translated
+            .source
+            .contains("(gbufferProjection * gbufferModelView * gl_Vertex)"));
+        assert!(translated.report.diagnostics.iter().any(|diagnostic| {
+            diagnostic.severity == IrisGlslSeverity::Warning
+                && diagnostic.code
+                    == IrisGlslDiagnosticCode::FixedFunctionState {
+                        name: "gl_Vertex".to_owned(),
+                    }
+        }));
+        assert!(translated.report.is_compatible());
+
+        let fragment = "#version 120\n\
+             uniform sampler2D colortex0;\n\
+             void main() { gl_FragColor = texture2D(colortex0, vec2(0.0)); }\n";
+        let translated = preprocess_iris_glsl_for_wgpu(
+            fragment,
+            &ShaderOptionOverrides::default(),
+            ShaderKind::Fragment,
+        );
+        assert!(translated.source.contains("out vec4 megu_FragColor;"));
+        assert!(translated
+            .source
+            .contains("megu_FragColor = texture(colortex0, vec2(0.0));"));
+        assert!(translated.report.is_compatible());
+    }
+
+    #[test]
+    fn unit_without_a_version_directive_is_normalized_and_declared_resources_survive() {
+        let translated = preprocess_iris_glsl_for_wgpu(
+            "void main(){}\n",
+            &ShaderOptionOverrides::default(),
+            ShaderKind::Fragment,
+        );
+        assert_eq!(translated.source, "#version 450 core\nvoid main(){}\n");
+        assert_eq!(translated.report.declared_version, None);
+        assert_eq!(translated.report.required.min_glsl_version, 0);
+        assert_eq!(
+            translated.report.rewrite_count(IrisGlslRewrite::VersionNormalized),
+            1
+        );
+    }
+
+    // -- (c) compute/SSBO and unsupported-construct classification ----------
+
+    #[test]
+    fn glsl_460_compute_ssbo_program_classifies_as_compute_ssbo_instead_of_failing() {
+        let source = "#version 460 core\n\
+             layout(std430, binding = 0) buffer VoxelCells { vec4 cells[]; };\n\
+             const ivec3 workGroups = ivec3(8, 8, 1);\n\
+             void main() {}\n";
+        let translated =
+            preprocess_iris_glsl_for_wgpu(source, &ShaderOptionOverrides::default(), ShaderKind::Compute);
+        let report = &translated.report;
+        assert_eq!(report.route, IrisWgslRoute::ComputeSsbo);
+        assert!(report.required.compute);
+        assert!(report.required.ssbo);
+        assert!(!report.required.custom_images);
+        assert_eq!(report.emitted_version, 460);
+        assert!(translated.source.contains("#version 460 core"));
+        assert!(report.is_compatible());
+        assert!(report.is_compatible_with(&GpuShaderCaps::compute_ssbo()));
+        assert!(!report.is_compatible_with(&GpuShaderCaps::legacy_opengl()));
+        let missing = report.missing(&GpuShaderCaps::legacy_opengl());
+        assert!(missing.iter().any(|reason| reason.contains("compute shaders required")));
+        assert!(missing
+            .iter()
+            .any(|reason| reason.contains("shader storage buffers (SSBO) required")));
+        assert!(missing.iter().any(|reason| reason.contains("GLSL 460 required")));
+        assert_eq!(
+            report.diagnostics.first().map(|diagnostic| diagnostic.line),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn storage_images_require_custom_images_and_atomic_counters_fail_closed() {
+        let image = "#version 460\n\
+             layout(rgba16f, binding = 0) uniform image3D voxelVolume;\n\
+             void main() { imageStore(voxelVolume, ivec3(0), vec4(0.0)); }\n";
+        let translated =
+            preprocess_iris_glsl_for_wgpu(image, &ShaderOptionOverrides::default(), ShaderKind::Compute);
+        assert!(translated.report.required.custom_images);
+        assert_eq!(translated.report.route, IrisWgslRoute::ComputeSsbo);
+        assert!(!translated
+            .report
+            .is_compatible_with(&GpuShaderCaps::legacy_opengl()));
+        assert!(translated
+            .report
+            .is_compatible_with(&GpuShaderCaps::compute_ssbo()));
+
+        let counters = "#version 460\n\
+             layout(binding = 0) uniform atomic_uint visitors;\n\
+             void main() {}\n";
+        let translated = preprocess_iris_glsl_for_wgpu(
+            counters,
+            &ShaderOptionOverrides::default(),
+            ShaderKind::Compute,
+        );
+        assert_eq!(translated.report.route, IrisWgslRoute::Unsupported);
+        assert!(!translated.report.is_compatible());
+    }
+
+    #[test]
+    fn unsupported_extension_fails_closed_with_a_per_program_diagnostic() {
+        let source = "#version 460 core\n\
+             #extension GL_NV_gpu_shader5 : require\n\
+             void main() {}\n";
+        let translated = preprocess_iris_glsl_for_wgpu(
+            source,
+            &ShaderOptionOverrides::default(),
+            ShaderKind::Fragment,
+        );
+        assert_eq!(translated.report.route, IrisWgslRoute::Unsupported);
+        assert!(!translated.report.is_compatible());
+        let error = translated.report.errors().next().expect("one error");
+        assert_eq!(
+            error.code,
+            IrisGlslDiagnosticCode::UnsupportedExtension {
+                name: "GL_NV_gpu_shader5".to_owned(),
+            }
+        );
+        assert_eq!(error.line, 2);
+        assert_eq!(
+            error.render("composite.fsh"),
+            "composite.fsh:2: unsupported GLSL extension GL_NV_gpu_shader5: no wgpu equivalent"
+        );
+
+        // Promoted core extensions stay compatible.
+        let promoted = preprocess_iris_glsl_for_wgpu(
+            "#version 460\n#extension GL_ARB_gpu_shader5 : enable\nvoid main() {}\n",
+            &ShaderOptionOverrides::default(),
+            ShaderKind::Fragment,
+        );
+        assert_eq!(promoted.report.route, IrisWgslRoute::StandardGraphics);
+        assert!(promoted.report.is_compatible());
+
+        // Capability-class extensions classify instead of failing.
+        let compute = preprocess_iris_glsl_for_wgpu(
+            "#version 460\n#extension GL_ARB_compute_shader : require\nvoid main() {}\n",
+            &ShaderOptionOverrides::default(),
+            ShaderKind::Fragment,
+        );
+        assert!(compute.report.required.compute);
+        assert_eq!(compute.report.route, IrisWgslRoute::ComputeSsbo);
+    }
+
+    // -- pack-level projection ---------------------------------------------
+
+    #[test]
+    fn pack_bridge_plan_orders_programs_on_one_layout_and_gates_activation() {
+        let pack = memory_pack(&[
+            (
+                "shaders/composite.vsh",
+                "#version 120\nvoid main(){ gl_Position = vec4(0.0); }\n",
+            ),
+            (
+                "shaders/composite.fsh",
+                "#version 120\nuniform sampler2D colortex0;\nvoid main(){ gl_FragColor = texture2D(colortex0, vec2(0.0)); }\n",
+            ),
+            (
+                "shaders/final.vsh",
+                "#version 330 compatibility\nvoid main(){ gl_Position = vec4(0.0); }\n",
+            ),
+            (
+                "shaders/final.fsh",
+                "#version 330 compatibility\nuniform sampler2D colortex0;\nuniform vec3 sunPosition;\nvoid main(){ gl_FragColor = texture(colortex0, vec2(0.0)); }\n",
+            ),
+        ]);
+        let plan = plan_shader_pipeline(
+            &pack,
+            PackDimension::Overworld,
+            &GpuShaderCaps::legacy_opengl(),
+        )
+        .expect("planned pack");
+        assert_eq!(plan.iris_route(), IrisWgslRoute::StandardGraphics);
+        assert!(plan.iris.is_compatible_with(&GpuShaderCaps::legacy_opengl()));
+        assert_eq!(plan.iris.programs.len(), 2);
+        assert_eq!(plan.iris.programs[0].pass, "composite");
+        assert_eq!(plan.iris.programs[1].pass, "final");
+
+        let composite = plan.iris_program("composite").expect("composite bridge");
+        assert_eq!(composite.stage, PipelineStage::Composite);
+        assert_eq!(composite.route, IrisWgslRoute::StandardGraphics);
+        assert_eq!(
+            composite
+                .stage_report(ShaderKind::Fragment)
+                .expect("fragment verdict")
+                .declared_version,
+            Some(120)
+        );
+        assert!(composite.layout.sampler("colortex0").is_some());
+
+        let final_pass = plan.iris_program("final").expect("final bridge");
+        assert_eq!(
+            final_pass
+                .stage_report(ShaderKind::Fragment)
+                .expect("fragment verdict")
+                .rewrite_count(IrisGlslRewrite::LegacyFunction),
+            0
+        );
+
+        // One shared layout covers every program of the pack.
+        assert_eq!(plan.iris.layout.samplers.len(), 1);
+        assert_eq!(plan.iris.layout.uniforms.len(), 1);
+        assert_eq!(plan.iris.layout.uniform("sunPosition").map(|u| u.binding), Some(8));
+        assert_eq!(
+            plan.iris.bind_group_layouts().len(),
+            2,
+            "uniform and texture groups"
+        );
+
+        // An untranslatable extension fails the whole pack closed, with the
+        // offending program named in the diagnostics.
+        let bad = memory_pack(&[
+            (
+                "shaders/composite.vsh",
+                "#version 460 core\nvoid main(){ gl_Position = vec4(0.0); }\n",
+            ),
+            (
+                "shaders/composite.fsh",
+                "#version 460 core\n#extension GL_AMD_shader_explicit_vertex_parameter : require\nvoid main(){}\n",
+            ),
+        ]);
+        let plan =
+            plan_shader_pipeline(&bad, PackDimension::Overworld, &GpuShaderCaps::compute_ssbo())
+                .expect("planned pack");
+        assert!(!plan.is_compatible());
+        assert_eq!(plan.iris_route(), IrisWgslRoute::Unsupported);
+        assert!(plan.compatibility.missing().iter().any(|reason| {
+            reason.contains("composite.fsh")
+                && reason.contains("GL_AMD_shader_explicit_vertex_parameter")
+        }));
+    }
+
+    #[test]
+    fn define_bodies_are_rewritten_without_renaming_the_macro() {
+        let source = "#version 120\n\
+             #define SAMPLE texture2D(gcolor, vec2(0.0))\n\
+             void main(){ gl_FragColor = SAMPLE; }\n";
+        let translated = preprocess_iris_glsl_for_wgpu(
+            source,
+            &ShaderOptionOverrides::default(),
+            ShaderKind::Fragment,
+        );
+        assert!(
+            translated
+                .source
+                .contains("#define SAMPLE texture(gcolor, vec2(0.0))"),
+            "got {}",
+            translated.source
+        );
+        assert_eq!(
+            translated.report.rewrite_count(IrisGlslRewrite::LegacyFunction),
+            1
+        );
+        assert!(translated.report.is_compatible());
+    }
+
+    #[test]
+    fn classic_comparison_shadow_builtin_fails_closed_instead_of_changing_type() {
+        let source = "#version 120\n\
+             uniform sampler2DShadow shadowtex0;\n\
+             void main(){ gl_FragColor = shadow2D(shadowtex0, vec3(0.5)); }\n";
+        let translated = preprocess_iris_glsl_for_wgpu(
+            source,
+            &ShaderOptionOverrides::default(),
+            ShaderKind::Fragment,
+        );
+        assert_eq!(translated.report.route, IrisWgslRoute::Unsupported);
+        assert!(translated.report.errors().any(|diagnostic| {
+            diagnostic.code
+                == IrisGlslDiagnosticCode::UnsupportedConstruct {
+                    what: "shadow2D (comparison sampler builtin)".to_owned(),
+                }
+        }));
+        assert!(translated.source.contains("shadow2D("));
+    }
 }
