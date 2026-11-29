@@ -8,6 +8,7 @@
 //! command syntax, and clean-room badge generation.
 
 use std::collections::{BTreeSet, VecDeque};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use megu_kernel::command::CommandDispatcher;
 
@@ -19,6 +20,122 @@ pub const MAX_COMPLETION_CANDIDATES: usize = 96;
 pub const GLYPH_SIZE: usize = 8;
 /// Number of palette-indexed pixels in an 8x8 badge glyph.
 pub const GLYPH_PIXELS: usize = GLYPH_SIZE * GLYPH_SIZE;
+
+/// The block and item registries `/give`, `/setblock` and `/fill` complete from.
+///
+/// Nothing here is hand-written content: [`registry_completion_catalog`] builds
+/// the default from the pinned Protocol 767 registry table, and a client that has
+/// synchronized a server's registries replaces it through
+/// [`set_registry_completion_catalog`]. Ids are stored bare (`stone`, not
+/// `minecraft:stone`), lowercased, sorted and deduplicated, so candidate order
+/// stays deterministic.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RegistryCompletionCatalog {
+    blocks: Vec<String>,
+    items: Vec<String>,
+    block_lookup: BTreeSet<String>,
+}
+
+impl RegistryCompletionCatalog {
+    fn normalize<S: AsRef<str>>(ids: impl IntoIterator<Item = S>) -> Vec<String> {
+        let mut out: Vec<String> = ids
+            .into_iter()
+            .map(|id| normalize_registry_id(id.as_ref()))
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// Build a catalog from two loaded registry snapshots.
+    pub fn new<B: AsRef<str>, I: AsRef<str>>(
+        blocks: impl IntoIterator<Item = B>,
+        items: impl IntoIterator<Item = I>,
+    ) -> Self {
+        let blocks = Self::normalize(blocks);
+        Self {
+            block_lookup: blocks.iter().cloned().collect(),
+            blocks,
+            items: Self::normalize(items),
+        }
+    }
+
+    /// The pinned Protocol 767 `minecraft:block` and `minecraft:item` registries.
+    pub fn from_protocol_table() -> Self {
+        let table = megu_proto::ProtocolTable::v767_builtin();
+        Self::new(
+            dense_registry_names(&table, "minecraft:block"),
+            dense_registry_names(&table, "minecraft:item"),
+        )
+    }
+
+    /// The loaded block ids, sorted.
+    pub fn blocks(&self) -> &[String] {
+        &self.blocks
+    }
+
+    /// The loaded item ids, sorted.
+    pub fn items(&self) -> &[String] {
+        &self.items
+    }
+
+    /// Whether `id` names a loaded block; the namespace and any `item/`-style
+    /// badge prefix are ignored.
+    pub fn is_block(&self, id: &str) -> bool {
+        let normalized = normalize_registry_id(id);
+        let path = normalized.rsplit('/').next().unwrap_or(normalized.as_str());
+        self.block_lookup.contains(path)
+    }
+}
+
+/// Every name a dense protocol registry holds, in id order.
+fn dense_registry_names(table: &megu_proto::ProtocolTable, registry: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut id = 0u32;
+    while let Some(name) = table.registry_name(registry, id) {
+        names.push(name.to_string());
+        id += 1;
+    }
+    names
+}
+
+/// Registries installed by the client after it synchronized a server's data.
+static INSTALLED_REGISTRY_CATALOG: RwLock<Option<Arc<RegistryCompletionCatalog>>> = RwLock::new(None);
+/// Default catalog, built once from the pinned protocol table.
+static PROTOCOL_REGISTRY_CATALOG: OnceLock<Arc<RegistryCompletionCatalog>> = OnceLock::new();
+
+/// Install the block and item registries completions answer from — the hook a
+/// client calls with the registries its login sync delivered.
+pub fn set_registry_completion_catalog<B: AsRef<str>, I: AsRef<str>>(
+    blocks: impl IntoIterator<Item = B>,
+    items: impl IntoIterator<Item = I>,
+) {
+    let catalog = RegistryCompletionCatalog::new(blocks, items);
+    if let Ok(mut slot) = INSTALLED_REGISTRY_CATALOG.write() {
+        *slot = Some(Arc::new(catalog));
+    }
+}
+
+/// Drop the installed registries, so completion falls back to the protocol table.
+pub fn clear_registry_completion_catalog() {
+    if let Ok(mut slot) = INSTALLED_REGISTRY_CATALOG.write() {
+        *slot = None;
+    }
+}
+
+/// The catalog completion answers from: the installed registries when a client
+/// synchronized them, else the pinned protocol table.
+pub fn registry_completion_catalog() -> Arc<RegistryCompletionCatalog> {
+    if let Ok(slot) = INSTALLED_REGISTRY_CATALOG.read() {
+        if let Some(catalog) = slot.as_ref() {
+            return Arc::clone(catalog);
+        }
+    }
+    Arc::clone(
+        PROTOCOL_REGISTRY_CATALOG
+            .get_or_init(|| Arc::new(RegistryCompletionCatalog::from_protocol_table())),
+    )
+}
 
 /// Side of the completion row on which a badge is rendered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1800,12 +1917,16 @@ impl ZshCommandBar {
 
     fn item_candidates(&self, query: &str) -> Vec<CompletionCandidate> {
         let _ = query;
-        let mut ids = ITEM_IDS
-            .iter()
-            .map(|id| (*id).to_string())
-            .collect::<Vec<_>>();
-        ids.extend(BLOCK_IDS.iter().map(|id| (*id).to_string()));
+        let catalog = registry_completion_catalog();
+        // Block items are items too, so the block registry fills whatever an
+        // item registry snapshot does not cover. Deduplicating here keeps a
+        // keystroke's badge work proportional to the registry, not to the sum of
+        // both registries.
+        let mut ids = catalog.items().to_vec();
+        ids.extend(catalog.blocks().iter().cloned());
         ids.extend(self.items.iter().cloned());
+        ids.sort();
+        ids.dedup();
         let mut out = Vec::new();
         for id in ids {
             let normalized = normalize_registry_id(&id);
@@ -1860,11 +1981,11 @@ impl ZshCommandBar {
     }
 
     fn block_candidates(&self) -> Vec<CompletionCandidate> {
-        let mut ids = BLOCK_IDS
-            .iter()
-            .map(|id| (*id).to_string())
-            .collect::<Vec<_>>();
+        let catalog = registry_completion_catalog();
+        let mut ids = catalog.blocks().to_vec();
         ids.extend(self.blocks.iter().cloned());
+        ids.sort();
+        ids.dedup();
         let mut out = Vec::new();
         for id in ids {
             let normalized = normalize_registry_id(&id);
@@ -2105,36 +2226,52 @@ fn classify_argument(
         "effect" => match index {
             1 => literal_or_invalid(text, &["give", "clear"]),
             2 => HighlightKind::TargetSelector,
-            3 => registry_or_literal(text, EFFECT_IDS, true),
+            3 => registry_or_literal(text, EFFECT_IDS.iter().copied(), true),
             _ => HighlightKind::StringOrNbt,
         },
         "enchant" => match index {
             1 => HighlightKind::TargetSelector,
-            2 => registry_or_literal(text, ENCHANT_IDS_ONLY, true),
+            2 => registry_or_literal(text, ENCHANT_IDS_ONLY.iter().copied(), true),
             _ => HighlightKind::StringOrNbt,
         },
         "give" | "clear" => match index {
             1 => HighlightKind::TargetSelector,
-            2 => registry_or_literal(text, ITEM_IDS, true),
+            2 => registry_or_literal(
+                text,
+                registry_completion_catalog().items().iter().map(String::as_str),
+                true,
+            ),
             _ => HighlightKind::StringOrNbt,
         },
         "item" => match index {
             1 => literal_or_invalid(text, &["replace", "modify"]),
-            _ => registry_or_literal(text, ITEM_IDS, true),
+            _ => registry_or_literal(
+                text,
+                registry_completion_catalog().items().iter().map(String::as_str),
+                true,
+            ),
         },
         "summon" => match index {
-            1 => registry_or_literal(text, ENTITY_IDS, true),
+            1 => registry_or_literal(text, ENTITY_IDS.iter().copied(), true),
             2..=4 if is_coordinate_token(text) => HighlightKind::Coordinate,
             _ => HighlightKind::StringOrNbt,
         },
         "setblock" => match index {
             1..=3 if is_coordinate_token(text) => HighlightKind::Coordinate,
-            4 => registry_or_literal(text, BLOCK_IDS, true),
+            4 => registry_or_literal(
+                text,
+                registry_completion_catalog().blocks().iter().map(String::as_str),
+                true,
+            ),
             _ => HighlightKind::StringOrNbt,
         },
         "fill" => match index {
             1..=6 if is_coordinate_token(text) => HighlightKind::Coordinate,
-            7 => registry_or_literal(text, BLOCK_IDS, true),
+            7 => registry_or_literal(
+                text,
+                registry_completion_catalog().blocks().iter().map(String::as_str),
+                true,
+            ),
             _ => HighlightKind::StringOrNbt,
         },
         "gamemode" => match index {
@@ -2167,9 +2304,13 @@ fn literal_or_invalid(text: &str, allowed: &[&str]) -> HighlightKind {
     }
 }
 
-fn registry_or_literal(text: &str, known: &[&str], allow_namespaced: bool) -> HighlightKind {
+fn registry_or_literal<'a>(
+    text: &str,
+    known: impl IntoIterator<Item = &'a str>,
+    allow_namespaced: bool,
+) -> HighlightKind {
     let normalized = normalize_registry_id(text);
-    if known.iter().any(|id| *id == normalized) {
+    if known.into_iter().any(|id| id == normalized.as_str()) {
         return HighlightKind::StringOrNbt;
     }
     if allow_namespaced && normalized.contains(':') {
@@ -2617,7 +2758,7 @@ fn glyph_item(seed: &str) -> [u8; GLYPH_PIXELS] {
         set_px(&mut glyph, 4, 4, 4);
         return glyph;
     }
-    if key.contains("block") || BLOCK_ITEM_HINTS.iter().any(|hint| key.contains(hint)) {
+    if key.contains("block") || completion_seed_is_block(&key) {
         return glyph_block(&key);
     }
     if key.contains("bow") {
@@ -2648,6 +2789,11 @@ fn glyph_item(seed: &str) -> [u8; GLYPH_PIXELS] {
         return glyph;
     }
     glyph_fallback(seed, 1)
+}
+
+/// Whether a badge seed (`item/<id>`) names a block in the loaded block registry.
+fn completion_seed_is_block(seed: &str) -> bool {
+    registry_completion_catalog().is_block(seed)
 }
 
 fn glyph_block(seed: &str) -> [u8; GLYPH_PIXELS] {
@@ -3410,186 +3556,6 @@ const ENTITY_IDS: &[&str] = &[
     "zombified_piglin",
 ];
 
-const ITEM_IDS: &[&str] = &[
-    "arrow",
-    "baked_potato",
-    "beetroot",
-    "bone",
-    "book",
-    "bowl",
-    "bread",
-    "bucket",
-    "bundle",
-    "carrot",
-    "chainmail_boots",
-    "chainmail_chestplate",
-    "chainmail_helmet",
-    "chainmail_leggings",
-    "charcoal",
-    "chest",
-    "clock",
-    "coal",
-    "compass",
-    "cookie",
-    "cooked_beef",
-    "cooked_chicken",
-    "cooked_cod",
-    "cooked_mutton",
-    "cooked_porkchop",
-    "cooked_rabbit",
-    "cooked_salmon",
-    "crossbow",
-    "diamond",
-    "diamond_axe",
-    "diamond_boots",
-    "diamond_chestplate",
-    "diamond_helmet",
-    "diamond_hoe",
-    "diamond_leggings",
-    "diamond_pickaxe",
-    "diamond_shovel",
-    "diamond_sword",
-    "dirt",
-    "echo_shard",
-    "egg",
-    "elytra",
-    "emerald",
-    "enchanted_book",
-    "enchanted_golden_apple",
-    "end_crystal",
-    "ender_eye",
-    "ender_pearl",
-    "experience_bottle",
-    "feather",
-    "fire_charge",
-    "firework_rocket",
-    "fishing_rod",
-    "flint",
-    "flint_and_steel",
-    "glass_bottle",
-    "glow_ink_sac",
-    "glowstone_dust",
-    "gold_ingot",
-    "golden_apple",
-    "golden_boots",
-    "golden_carrot",
-    "golden_helmet",
-    "golden_hoe",
-    "golden_leggings",
-    "golden_pickaxe",
-    "golden_shovel",
-    "golden_sword",
-    "gunpowder",
-    "heart_of_the_sea",
-    "heavy_core",
-    "ink_sac",
-    "iron_axe",
-    "iron_boots",
-    "iron_chestplate",
-    "iron_helmet",
-    "iron_hoe",
-    "iron_ingot",
-    "iron_leggings",
-    "iron_pickaxe",
-    "iron_shovel",
-    "iron_sword",
-    "ladder",
-    "lantern",
-    "lead",
-    "leather",
-    "leather_boots",
-    "leather_chestplate",
-    "leather_helmet",
-    "leather_leggings",
-    "mace",
-    "melon_slice",
-    "milk_bucket",
-    "minecart",
-    "music_disc_13",
-    "music_disc_cat",
-    "music_disc_blocks",
-    "music_disc_chirp",
-    "music_disc_far",
-    "music_disc_mall",
-    "music_disc_mellohi",
-    "music_disc_stal",
-    "music_disc_strad",
-    "music_disc_wait",
-    "music_disc_ward",
-    "name_tag",
-    "nether_brick",
-    "netherite_ingot",
-    "netherite_scrap",
-    "netherite_sword",
-    "netherite_upgrade_smithing_template",
-    "netherite_chestplate",
-    "netherite_helmet",
-    "netherite_leggings",
-    "netherite_boots",
-    "netherite_pickaxe",
-    "netherite_axe",
-    "netherite_shovel",
-    "netherite_hoe",
-    "nether_star",
-    "oak_boat",
-    "oak_door",
-    "oak_planks",
-    "oak_sign",
-    "ominous_trial_key",
-    "packed_ice",
-    "paper",
-    "phantom_membrane",
-    "pickaxe",
-    "potion",
-    "prismarine_shard",
-    "pumpkin_pie",
-    "quartz",
-    "rabbit_foot",
-    "rabbit_hide",
-    "raw_beef",
-    "raw_chicken",
-    "raw_cod",
-    "raw_mutton",
-    "raw_porkchop",
-    "raw_rabbit",
-    "raw_salmon",
-    "recovery_compass",
-    "redstone",
-    "rotten_flesh",
-    "saddle",
-    "shears",
-    "shield",
-    "shulker_shell",
-    "slime_ball",
-    "spectral_arrow",
-    "spider_eye",
-    "splash_potion",
-    "spyglass",
-    "stick",
-    "stone",
-    "stone_axe",
-    "stone_pickaxe",
-    "stone_sword",
-    "string",
-    "sugar",
-    "sugar_cane",
-    "suspicious_stew",
-    "sweet_berries",
-    "tipped_arrow",
-    "torch",
-    "totem_of_undying",
-    "trident",
-    "turtle_helmet",
-    "turtle_scute",
-    "wind_charge",
-    "writable_book",
-    "written_book",
-    "wooden_axe",
-    "wooden_pickaxe",
-    "wooden_shovel",
-    "wooden_sword",
-];
-
 const EFFECT_IDS: &[&str] = &[
     "absorption",
     "bad_omen",
@@ -3895,150 +3861,116 @@ const ENCHANT_IDS_ONLY: &[&str] = &[
     "wind_burst",
 ];
 
-const BLOCK_IDS: &[&str] = &[
-    "air",
-    "amethyst_block",
-    "andesite",
-    "anvil",
-    "bamboo_planks",
-    "barrel",
-    "basalt",
-    "beacon",
-    "bedrock",
-    "blackstone",
-    "blue_ice",
-    "bookshelf",
-    "bricks",
-    "bundle",
-    "calcite",
-    "cave_air",
-    "cherry_planks",
-    "chest",
-    "clay",
-    "coal_ore",
-    "cobbled_deepslate",
-    "cobblestone",
-    "command_block",
-    "composter",
-    "conduit",
-    "crafting_table",
-    "crimson_planks",
-    "deepslate",
-    "deepslate_diamond_ore",
-    "deepslate_emerald_ore",
-    "deepslate_gold_ore",
-    "deepslate_iron_ore",
-    "deepslate_lapis_ore",
-    "deepslate_redstone_ore",
-    "diamond_block",
-    "diamond_ore",
-    "diorite",
-    "dirt",
-    "dried_kelp_block",
-    "emerald_block",
-    "emerald_ore",
-    "enchanting_table",
-    "end_portal",
-    "end_portal_frame",
-    "end_stone",
-    "end_stone_bricks",
-    "furnace",
-    "glass",
-    "glass_pane",
-    "glowstone",
-    "gold_block",
-    "gold_ore",
-    "granite",
-    "grass_block",
-    "gravel",
-    "hay_block",
-    "honey_block",
-    "ice",
-    "iron_block",
-    "iron_ore",
-    "jigsaw",
-    "jukebox",
-    "lantern",
-    "lapis_block",
-    "lapis_ore",
-    "lava",
-    "lodestone",
-    "mangrove_planks",
-    "magma_block",
-    "melon",
-    "mud",
-    "mud_bricks",
-    "mushroom_stem",
-    "nether_bricks",
-    "nether_gold_ore",
-    "nether_quartz_ore",
-    "netherite_block",
-    "netherrack",
-    "note_block",
-    "oak_log",
-    "oak_planks",
-    "obsidian",
-    "packed_ice",
-    "packed_mud",
-    "prismarine",
-    "pumpkin",
-    "purpur_block",
-    "quartz_block",
-    "quartz_ore",
-    "red_nether_bricks",
-    "redstone_block",
-    "redstone_ore",
-    "reinforced_deepslate",
-    "sand",
-    "sculk",
-    "sculk_catalyst",
-    "sculk_shrieker",
-    "sea_lantern",
-    "shroomlight",
-    "slime_block",
-    "smooth_quartz",
-    "soul_sand",
-    "soul_soil",
-    "spawner",
-    "sponge",
-    "stone",
-    "stone_bricks",
-    "structure_block",
-    "terracotta",
-    "tinted_glass",
-    "torch",
-    "trapped_chest",
-    "tuff",
-    "warped_planks",
-    "water",
-    "wool",
-];
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-const BLOCK_ITEM_HINTS: &[&str] = &[
-    "stone",
-    "dirt",
-    "sand",
-    "gravel",
-    "clay",
-    "glass",
-    "wool",
-    "concrete",
-    "terracotta",
-    "planks",
-    "log",
-    "leaves",
-    "ore",
-    "block",
-    "bricks",
-    "stone_bricks",
-    "chest",
-    "furnace",
-    "torch",
-    "lantern",
-    "obsidian",
-    "bedrock",
-    "netherrack",
-    "quartz",
-    "ice",
-    "packed_ice",
-];
+    fn completes(bar: &ZshCommandBar, text: &str) -> bool {
+        bar.completions()
+            .iter()
+            .any(|candidate| candidate.text == text)
+    }
+
+    #[test]
+    fn give_completion_tracks_the_loaded_item_registry() {
+        // Every item the wire registry carries completes, including the long tail
+        // a hand-written list never had (music discs, pottery sherds, smithing
+        // templates, ...). Sampling keeps the test cheap; it fails against a
+        // hardcoded table the moment one sampled id is missing.
+        let table = megu_proto::ProtocolTable::v767_builtin();
+        let mut checked = 0;
+        let mut id = 0u32;
+        while let Some(name) = table.registry_name("minecraft:item", id) {
+            if id % 89 == 0 {
+                let normalized = normalize_registry_id(name);
+                let mut bar = ZshCommandBar::new();
+                bar.set_text(format!("/give @p {normalized}"));
+                assert!(
+                    completes(&bar, &normalized),
+                    "/give @p must complete '{normalized}' from the item registry"
+                );
+                checked += 1;
+            }
+            id += 1;
+        }
+        assert!(checked > 10, "sampled {checked} registry ids");
+    }
+
+    #[test]
+    fn setblock_and_fill_completion_track_the_loaded_block_registry() {
+        let table = megu_proto::ProtocolTable::v767_builtin();
+        let mut checked = 0;
+        let mut id = 0u32;
+        while let Some(name) = table.registry_name("minecraft:block", id) {
+            if id % 89 == 0 {
+                let normalized = normalize_registry_id(name);
+                if normalized != "air" {
+                    let mut bar = ZshCommandBar::new();
+                    bar.set_text(format!("/setblock 0 0 0 {normalized}"));
+                    assert!(
+                        completes(&bar, &normalized),
+                        "/setblock must complete '{normalized}' from the block registry"
+                    );
+                    let mut bar = ZshCommandBar::new();
+                    bar.set_text(format!("/fill 0 0 0 1 1 1 {normalized}"));
+                    assert!(
+                        completes(&bar, &normalized),
+                        "/fill must complete '{normalized}' from the block registry"
+                    );
+                    checked += 1;
+                }
+            }
+            id += 1;
+        }
+        assert!(checked > 10, "sampled {checked} registry ids");
+    }
+
+    #[test]
+    fn server_synced_registries_replace_the_completion_catalog() {
+        let builtin = registry_completion_catalog();
+        let mut blocks: Vec<String> = builtin.blocks().to_vec();
+        let mut items: Vec<String> = builtin.items().to_vec();
+        blocks.push("meguro:probe_block".to_string());
+        items.push("meguro:probe_item".to_string());
+        set_registry_completion_catalog(blocks, items);
+
+        let installed = registry_completion_catalog();
+        assert!(installed.blocks().iter().any(|id| id.as_str() == "meguro:probe_block"));
+        assert!(installed.items().iter().any(|id| id.as_str() == "meguro:probe_item"));
+        assert!(
+            installed.is_block("block/meguro:probe_block"),
+            "badge seeds resolve through the same loaded registry"
+        );
+
+        let mut bar = ZshCommandBar::new();
+        bar.set_text("/give @p meguro:probe");
+        assert!(completes(&bar, "meguro:probe_item"));
+        let mut bar = ZshCommandBar::new();
+        bar.set_text("/setblock 0 0 0 meguro:probe");
+        assert!(completes(&bar, "meguro:probe_block"));
+
+        // A disconnect drops the synced registries; completion returns to the
+        // pinned protocol table.
+        clear_registry_completion_catalog();
+        assert!(registry_completion_catalog()
+            .items()
+            .iter()
+            .any(|id| id.as_str() == "diamond_sword"));
+    }
+
+    #[test]
+    fn completion_catalog_normalizes_and_sorts_registry_ids() {
+        let catalog = RegistryCompletionCatalog::new(
+            ["minecraft:stone", "Stone", "create:zinc_ore"],
+            ["minecraft:diamond_sword"],
+        );
+        assert_eq!(
+            catalog.blocks().to_vec(),
+            vec!["create:zinc_ore".to_string(), "stone".to_string()]
+        );
+        assert_eq!(catalog.items().to_vec(), vec!["diamond_sword".to_string()]);
+        assert!(catalog.is_block("stone"));
+        assert!(catalog.is_block("minecraft:stone"));
+        assert!(!catalog.is_block("diamond_sword"));
+    }
+}

@@ -1,13 +1,20 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //! Standalone creative inventory model and deterministic renderer.
 //!
-//! The screen owns a built-in Vanilla 1.21.1 creative catalog. Host-supplied
-//! inventory stacks may still be layered in through [`CreativeInventoryState::set_items`]
-//! for legacy embedders, but a default state is fully browsable without any
+//! The screen's tab contents come from a [`CreativeCatalog`], which is
+//! classified from the registry a host loaded (`set_creative_registry_catalog`)
+//! or from a generated artifact's `creative_tabs` section — the module carries no
+//! copy of the vanilla registry. Host-supplied inventory stacks may still be
+//! layered in through [`CreativeInventoryState::set_items`] for legacy embedders,
+//! and [`CreativeCatalog::builtin`] keeps a default state browsable with no
 //! synchronized inventory contents. All visible geometry is exposed through
 //! shared rectangle accessors so rendering and hit-testing can never drift.
 
 use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::{Arc, OnceLock, RwLock};
+
+use megu_core::json::{parse_json_with_limits, JsonLimits, JsonValue};
 
 use crate::container_screen::GuiSpace;
 use crate::draw::{palette, text_width, UiColor, UiDrawList, UiRect};
@@ -85,19 +92,40 @@ impl CreativeTab {
         }
     }
 
-    const fn catalog(self) -> &'static [&'static str] {
+    /// Snake-case key of the tab, the spelling a generated artifact uses.
+    pub const fn key(self) -> &'static str {
         match self {
-            Self::BuildingBlocks => BUILDING_ITEMS,
-            Self::ColoredBlocks => COLORED_ITEMS,
-            Self::NaturalBlocks => NATURAL_ITEMS,
-            Self::FunctionalBlocks => FUNCTIONAL_ITEMS,
-            Self::Redstone => REDSTONE_ITEMS,
-            Self::ToolsUtilities => TOOLS_ITEMS,
-            Self::Combat => COMBAT_ITEMS,
-            Self::FoodDrinks => FOOD_ITEMS,
-            Self::Ingredients => INGREDIENTS_ITEMS,
-            Self::Search | Self::SurvivalInventory => &[],
+            Self::BuildingBlocks => "building_blocks",
+            Self::ColoredBlocks => "colored_blocks",
+            Self::NaturalBlocks => "natural_blocks",
+            Self::FunctionalBlocks => "functional_blocks",
+            Self::Redstone => "redstone_blocks",
+            Self::ToolsUtilities => "tools_utilities",
+            Self::Combat => "combat",
+            Self::FoodDrinks => "food_drinks",
+            Self::Ingredients => "ingredients",
+            Self::Search => "search",
+            Self::SurvivalInventory => "survival_inventory",
         }
+    }
+
+    /// The tab a snake-case key or its label names, so a `creative_tabs`
+    /// artifact can spell tabs either way.
+    pub fn from_key(key: &str) -> Option<Self> {
+        let mut canonical = String::with_capacity(key.len());
+        for part in key
+            .to_lowercase()
+            .split(|ch: char| !ch.is_ascii_alphanumeric())
+            .filter(|part| !part.is_empty())
+        {
+            if !canonical.is_empty() {
+                canonical.push('_');
+            }
+            canonical.push_str(part);
+        }
+        Self::ALL
+            .into_iter()
+            .find(|tab| tab.key() == canonical || tab.label() == key)
     }
 }
 
@@ -115,7 +143,7 @@ pub enum CreativeInventoryAction {
     Close,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct CatalogEntry {
     tab: CreativeTab,
     item: CreativeItem,
@@ -125,8 +153,8 @@ struct CatalogEntry {
 pub struct CreativeInventoryState {
     pub tab: CreativeTab,
     /// Host-supplied legacy/inventory entries. Calling [`set_items`] makes
-    /// this list replace the built-in catalog for compatibility with the
-    /// original host adapter; the default state uses the Vanilla catalog.
+    /// this list replace the tab catalog for compatibility with the original
+    /// host adapter; the default state uses [`creative_catalog`].
     pub items: Vec<CreativeItem>,
     pub search: String,
     /// First catalog row currently visible.
@@ -136,7 +164,7 @@ pub struct CreativeInventoryState {
     pub carried: Option<CreativeItem>,
     /// Whether typed characters edit the live search query.
     pub search_focused: bool,
-    catalog: Vec<CatalogEntry>,
+    catalog: Arc<CreativeCatalog>,
     external_catalog: bool,
 }
 
@@ -150,7 +178,7 @@ impl Default for CreativeInventoryState {
             hotbar: Default::default(),
             carried: None,
             search_focused: false,
-            catalog: build_vanilla_catalog(),
+            catalog: creative_catalog(),
             external_catalog: false,
         }
     }
@@ -158,18 +186,31 @@ impl Default for CreativeInventoryState {
 
 impl CreativeInventoryState {
     /// Replace the catalog with host-supplied stacks (the original adapter
-    /// contract). New hosts can ignore this method entirely: [`Default`]
-    /// already contains the Vanilla 1.21.1 creative inventory.
+    /// contract). New hosts can ignore this method entirely: [`Default`] already
+    /// carries a browsable catalog.
     pub fn set_items(&mut self, items: Vec<CreativeItem>) {
         self.items = items;
         self.external_catalog = true;
         self.scroll = 0;
     }
 
-    /// Restore the built-in Vanilla catalog after a host-supplied list was installed.
+    /// Restore the built-in catalog after a host-supplied list was installed.
     pub fn use_builtin_catalog(&mut self) {
         self.external_catalog = false;
         self.items.clear();
+        self.scroll = 0;
+    }
+
+    /// The catalog this state browses.
+    pub fn catalog(&self) -> &CreativeCatalog {
+        &self.catalog
+    }
+
+    /// Browse a specific catalog instead of the installed one — the seam a host
+    /// uses when it already holds the classified catalog.
+    pub fn set_catalog(&mut self, catalog: CreativeCatalog) {
+        self.catalog = Arc::new(catalog);
+        self.external_catalog = false;
         self.scroll = 0;
     }
 
@@ -181,6 +222,7 @@ impl CreativeInventoryState {
         let mut seen_search_items = BTreeSet::new();
         let builtin = self
             .catalog
+            .entries
             .iter()
             .filter(move |entry| {
                 !external && tab != CreativeTab::SurvivalInventory
@@ -546,1570 +588,672 @@ pub enum CreativeClick {
     SearchBox,
 }
 
-fn vanilla_item_id(name: &str) -> i32 {
-    // The table is ordered by numeric registry id (mirroring the protocol
-    // ordering), not lexicographically. Use a linear lookup; this runs once
-    // while constructing the immutable catalog and avoids silently returning
-    // zero for most entries.
-    VANILLA_ITEM_IDS
-        .iter()
-        .find_map(|(candidate, id)| (*candidate == name).then_some(*id))
-        .unwrap_or(0)
+/// One row of a loaded registry: the canonical `namespace:path` name and the
+/// numeric id that name holds in that registry.
+///
+/// The creative catalog never carries its own copy of the vanilla registry. A
+/// host fills these rows from the protocol table it loaded (Protocol 767
+/// `minecraft:block` and `minecraft:item`) or from the registries the server
+/// synchronized on login, then hands them over through
+/// [`set_creative_registry_catalog`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegistryEntry {
+    pub name: String,
+    pub id: i32,
 }
 
+impl RegistryEntry {
+    pub fn new(name: impl Into<String>, id: i32) -> Self {
+        Self {
+            name: name.into(),
+            id,
+        }
+    }
+}
+
+/// The creative inventory's contents: one entry per item, tagged with the tab it
+/// belongs to.
+///
+/// Vanilla's own tab split is jar data and this tree has no extractor for it
+/// yet, so a catalog always comes from one of two data paths:
+///
+/// * [`CreativeCatalog::from_json`] reads an authoritative `creative_tabs`
+///   section when a generated artifact carries one, and
+///   [`CreativeCatalog::from_assets_dir`] discovers it on disk.
+/// * [`CreativeCatalog::from_registries`] classifies the names a host loaded,
+///   structurally: block items by their block shape, plain items by their use
+///   family.
+///
+/// [`CreativeCatalog::builtin`] is the standalone fallback — the minimum the UI
+/// contract pins — never a hand-written copy of the registry.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CreativeCatalog {
+    entries: Vec<CatalogEntry>,
+}
+
+impl CreativeCatalog {
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(capacity),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Append one item to `tab`. The id and count are the caller's facts.
+    pub fn push(&mut self, tab: CreativeTab, name: impl Into<String>, item_id: i32, count: i32) {
+        self.entries.push(CatalogEntry {
+            tab,
+            item: CreativeItem {
+                item_id,
+                name: name.into(),
+                count,
+            },
+        });
+    }
+
+    /// Every catalog item, in catalog order.
+    pub fn items(&self) -> impl Iterator<Item = &CreativeItem> + '_ {
+        self.entries.iter().map(|entry| &entry.item)
+    }
+
+    /// The items assigned to one tab, in catalog order.
+    pub fn tab_items(&self, tab: CreativeTab) -> impl Iterator<Item = &CreativeItem> + '_ {
+        self.entries
+            .iter()
+            .filter(move |entry| entry.tab == tab)
+            .map(|entry| &entry.item)
+    }
+
+    /// The tab one item landed in, when the catalog carries it.
+    pub fn tab_of(&self, name: &str) -> Option<CreativeTab> {
+        self.entries
+            .iter()
+            .find(|entry| entry.item.name == name)
+            .map(|entry| entry.tab)
+    }
+
+    /// Classify a loaded registry snapshot into the vanilla tabs.
+    ///
+    /// `items` are the creative rows: the item registry carries the wire ids a
+    /// creative slot packet needs, and `blocks` only decides which of those rows
+    /// are block items. With no item registry the block registry is projected
+    /// instead, which is browse-only — a block id is not an item id.
+    pub fn from_registries(blocks: &[RegistryEntry], items: &[RegistryEntry]) -> Self {
+        let block_paths: BTreeSet<&str> = blocks
+            .iter()
+            .map(|entry| registry_path(&entry.name))
+            .collect();
+        let source: Vec<(&str, i32, bool)> = if items.is_empty() {
+            blocks
+                .iter()
+                .map(|entry| (entry.name.as_str(), entry.id, true))
+                .collect()
+        } else {
+            items
+                .iter()
+                .map(|entry| {
+                    (
+                        entry.name.as_str(),
+                        entry.id,
+                        block_paths.contains(registry_path(&entry.name)),
+                    )
+                })
+                .collect()
+        };
+        let classifier = TabClassifier::from_names(
+            blocks
+                .iter()
+                .chain(items.iter())
+                .map(|entry| registry_path(&entry.name)),
+        );
+        let mut catalog = Self::with_capacity(source.len());
+        for (name, item_id, is_block) in source {
+            let Some(tab) = CreativeTab::classify(&classifier, registry_path(name), is_block) else {
+                continue;
+            };
+            catalog.push(tab, name.to_string(), item_id, creative_count(name));
+        }
+        catalog
+    }
+
+    /// Read a generated artifact and pick up its `creative_tabs` section.
+    ///
+    /// The section is either an object keyed by tab (`{"building_blocks":
+    /// [{"name": "minecraft:oak_planks", "id": 36}]}`) or a flat array whose rows
+    /// carry a `tab` field. `None` when the artifact has no such section, so an
+    /// extractor that does not split tabs yet reads as "no data" rather than as
+    /// an empty catalog.
+    pub fn from_json(json: &str) -> Option<Self> {
+        let value = parse_json_with_limits(json, JsonLimits::default(), false).ok()?;
+        Self::from_json_value(&value)
+    }
+
+    fn from_json_value(value: &JsonValue) -> Option<Self> {
+        let JsonValue::Object(members) = value else {
+            return None;
+        };
+        let section = members
+            .iter()
+            .find(|(key, _)| key.as_str() == CREATIVE_TABS_SECTION)
+            .map(|(_, value)| value)?;
+        let mut catalog = Self::new();
+        match section {
+            JsonValue::Object(tabs) => {
+                for (tab_key, rows) in tabs {
+                    let Some(tab) = CreativeTab::from_key(tab_key) else {
+                        continue;
+                    };
+                    let JsonValue::Array(rows) = rows else {
+                        continue;
+                    };
+                    for row in rows {
+                        let Some((name, item_id, count)) = json_entry(row) else {
+                            continue;
+                        };
+                        let count = count.unwrap_or_else(|| creative_count(&name));
+                        catalog.push(tab, name, item_id, count);
+                    }
+                }
+            }
+            JsonValue::Array(rows) => {
+                for row in rows {
+                    let Some((name, item_id, count)) = json_entry(row) else {
+                        continue;
+                    };
+                    let Some(tab) = json_entry_tab(row) else {
+                        continue;
+                    };
+                    let count = count.unwrap_or_else(|| creative_count(&name));
+                    catalog.push(tab, name, item_id, count);
+                }
+            }
+            _ => return None,
+        }
+        (!catalog.is_empty()).then_some(catalog)
+    }
+
+    /// The first of the generated vanilla artifacts in `dir` that carries a
+    /// `creative_tabs` section, classified into a catalog.
+    ///
+    /// The artifact that ships today has no such section — the tab split is not
+    /// extracted yet — so this returns `None` and callers fall back to
+    /// [`CreativeCatalog::from_registries`] with the registries they already
+    /// loaded.
+    pub fn from_assets_dir(dir: impl AsRef<Path>) -> Option<Self> {
+        let dir = dir.as_ref();
+        for artifact in CREATIVE_TABS_ARTIFACTS {
+            let Ok(text) = std::fs::read_to_string(dir.join(*artifact)) else {
+                continue;
+            };
+            if let Some(catalog) = Self::from_json(&text) {
+                return Some(catalog);
+            }
+        }
+        None
+    }
+
+    /// The standalone catalog: the minimum entries the UI contract pins, each
+    /// classified by the same structural rules a loaded registry goes through.
+    ///
+    /// This is a fallback, not a registry copy. The numeric item ids cannot be
+    /// derived from any artifact in this tree — the item registry only exists as
+    /// the wire table (`megu-proto`'s Protocol 767 names), which this
+    /// zero-dependency crate cannot link — so a standalone state carries the few
+    /// ids its tests pin and every embedded client replaces them through
+    /// [`set_creative_registry_catalog`].
+    pub fn builtin() -> Self {
+        let classifier = TabClassifier::from_names(BUILTIN_SEED.iter().map(|(name, ..)| *name));
+        let mut catalog = Self::with_capacity(BUILTIN_SEED.len());
+        for (name, item_id, is_block) in BUILTIN_SEED {
+            let Some(tab) = CreativeTab::classify(&classifier, registry_path(name), *is_block) else {
+                continue;
+            };
+            catalog.push(tab, *name, *item_id, creative_count(name));
+        }
+        catalog
+    }
+}
+
+/// Process-wide catalog installed by the embedding client.
+static INSTALLED_CATALOG: RwLock<Option<Arc<CreativeCatalog>>> = RwLock::new(None);
+/// Standalone fallback, built once on first use.
+static BUILTIN_CATALOG: OnceLock<Arc<CreativeCatalog>> = OnceLock::new();
+
+/// Install the catalog every later [`CreativeInventoryState::default`] starts
+/// from; the embedding client calls this once its item registry is loaded.
+pub fn set_creative_catalog(catalog: CreativeCatalog) {
+    if let Ok(mut slot) = INSTALLED_CATALOG.write() {
+        *slot = Some(Arc::new(catalog));
+    }
+}
+
+/// Install a catalog classified from the loaded block and item registries.
+pub fn set_creative_registry_catalog(blocks: &[RegistryEntry], items: &[RegistryEntry]) {
+    set_creative_catalog(CreativeCatalog::from_registries(blocks, items));
+}
+
+/// Drop the installed catalog, so new states fall back to the standalone one.
+pub fn clear_creative_catalog() {
+    if let Ok(mut slot) = INSTALLED_CATALOG.write() {
+        *slot = None;
+    }
+}
+
+/// The catalog new creative states start from: the installed one when a host
+/// supplied registries, else the standalone fallback.
+pub fn creative_catalog() -> Arc<CreativeCatalog> {
+    if let Ok(slot) = INSTALLED_CATALOG.read() {
+        if let Some(catalog) = slot.as_ref() {
+            return Arc::clone(catalog);
+        }
+    }
+    Arc::clone(BUILTIN_CATALOG.get_or_init(|| Arc::new(CreativeCatalog::builtin())))
+}
+
+/// The artifact section that carries vanilla's own tab split.
+const CREATIVE_TABS_SECTION: &str = "creative_tabs";
+/// Generated artifacts that may carry [`CREATIVE_TABS_SECTION`].
+const CREATIVE_TABS_ARTIFACTS: &[&str] = &[
+    "vanilla_world_facts_1211.json",
+    "vanilla_graphics_facts_1211.json",
+    "blocks_1211.json",
+];
+
+/// Standalone fallback entries: `(name, item id, is_block)`. See
+/// [`CreativeCatalog::builtin`] for why the ids are pinned here and nowhere else.
+const BUILTIN_SEED: &[(&str, i32, bool)] = &[
+    ("minecraft:stone", 1, true),
+    ("minecraft:cooked_beef", 989, false),
+    ("minecraft:ender_pearl", 993, false),
+    ("minecraft:ender_eye", 1006, false),
+];
+
+/// How many of a stack the creative inventory hands out.
 fn creative_count(name: &str) -> i32 {
     let singular = [
-        "sword", "pickaxe", "axe", "shovel", "hoe", "helmet", "chestplate", "leggings",
-        "boots", "trident", "bow", "crossbow", "shield", "fishing_rod", "flint_and_steel",
-        "shears", "elytra", "saddle", "mace", "brush", "potion", "bucket", "boat", "minecart",
+        "sword",
+        "pickaxe",
+        "axe",
+        "shovel",
+        "hoe",
+        "helmet",
+        "chestplate",
+        "leggings",
+        "boots",
+        "trident",
+        "bow",
+        "crossbow",
+        "shield",
+        "fishing_rod",
+        "flint_and_steel",
+        "shears",
+        "elytra",
+        "saddle",
+        "mace",
+        "brush",
+        "potion",
+        "bucket",
+        "boat",
+        "minecart",
     ];
-    if singular.iter().any(|needle| name.ends_with(needle) || name.contains(&format!("_{needle}"))) {
+    if singular
+        .iter()
+        .any(|needle| name.ends_with(needle) || name.contains(&format!("_{needle}")))
+    {
         1
     } else {
         64
     }
 }
 
-fn build_vanilla_catalog() -> Vec<CatalogEntry> {
-    let mut out = Vec::new();
-    for tab in CreativeTab::ALL {
-        for name in tab.catalog() {
-            out.push(CatalogEntry {
-                tab,
-                item: CreativeItem {
-                    item_id: vanilla_item_id(name),
-                    name: (*name).to_owned(),
-                    count: creative_count(name),
-                },
-            });
-        }
-    }
-    out
+/// The `path` half of a `namespace:path` registry name.
+fn registry_path(name: &str) -> &str {
+    name.rsplit(':').next().unwrap_or(name).trim()
 }
 
-const BUILDING_ITEMS: &[&str] = &[
-    "minecraft:stone",
-    "minecraft:granite",
-    "minecraft:polished_granite",
-    "minecraft:diorite",
-    "minecraft:polished_diorite",
-    "minecraft:andesite",
-    "minecraft:polished_andesite",
-    "minecraft:deepslate",
-    "minecraft:cobbled_deepslate",
-    "minecraft:polished_deepslate",
-    "minecraft:calcite",
-    "minecraft:tuff",
-    "minecraft:tuff_slab",
-    "minecraft:tuff_stairs",
-    "minecraft:tuff_wall",
-    "minecraft:chiseled_tuff",
-    "minecraft:polished_tuff",
-    "minecraft:tuff_bricks",
-    "minecraft:chiseled_tuff_bricks",
-    "minecraft:dripstone_block",
-    "minecraft:cobblestone",
-    "minecraft:mossy_cobblestone",
-    "minecraft:oak_planks",
-    "minecraft:spruce_planks",
-    "minecraft:birch_planks",
-    "minecraft:jungle_planks",
-    "minecraft:acacia_planks",
-    "minecraft:cherry_planks",
-    "minecraft:dark_oak_planks",
-    "minecraft:mangrove_planks",
-    "minecraft:bamboo_planks",
-    "minecraft:crimson_planks",
-    "minecraft:warped_planks",
-    "minecraft:bamboo_mosaic",
-    "minecraft:oak_log",
-    "minecraft:spruce_log",
-    "minecraft:birch_log",
-    "minecraft:jungle_log",
-    "minecraft:acacia_log",
-    "minecraft:cherry_log",
-    "minecraft:dark_oak_log",
-    "minecraft:mangrove_log",
-    "minecraft:crimson_stem",
-    "minecraft:warped_stem",
-    "minecraft:oak_wood",
-    "minecraft:spruce_wood",
-    "minecraft:birch_wood",
-    "minecraft:oak_stairs",
-    "minecraft:spruce_stairs",
-    "minecraft:birch_stairs",
-    "minecraft:jungle_stairs",
-    "minecraft:acacia_stairs",
-    "minecraft:cherry_stairs",
-    "minecraft:dark_oak_stairs",
-    "minecraft:mangrove_stairs",
-    "minecraft:bamboo_stairs",
-    "minecraft:stone_stairs",
-    "minecraft:cobblestone_stairs",
-    "minecraft:brick_stairs",
-    "minecraft:stone_brick_stairs",
-    "minecraft:oak_slab",
-    "minecraft:spruce_slab",
-    "minecraft:birch_slab",
-    "minecraft:stone_slab",
-    "minecraft:cobblestone_slab",
-    "minecraft:brick_slab",
-    "minecraft:stone_brick_slab",
-    "minecraft:bricks",
-    "minecraft:stone_bricks",
-    "minecraft:mossy_stone_bricks",
-    "minecraft:cracked_stone_bricks",
-    "minecraft:chiseled_stone_bricks",
-    "minecraft:mud_bricks",
-    "minecraft:nether_bricks",
-    "minecraft:red_nether_bricks",
-    "minecraft:quartz_block",
-    "minecraft:smooth_quartz",
-    "minecraft:quartz_bricks",
-    "minecraft:purpur_block",
-    "minecraft:purpur_pillar",
-    "minecraft:prismarine",
-    "minecraft:prismarine_bricks",
-    "minecraft:dark_prismarine",
-    "minecraft:sandstone",
-    "minecraft:chiseled_sandstone",
-    "minecraft:cut_sandstone",
-    "minecraft:red_sandstone",
-    "minecraft:chiseled_red_sandstone",
-    "minecraft:cut_red_sandstone",
-    "minecraft:obsidian",
-    "minecraft:crying_obsidian",
-    "minecraft:glass",
-    "minecraft:tinted_glass",
-    "minecraft:iron_block",
-    "minecraft:gold_block",
-    "minecraft:diamond_block",
-    "minecraft:emerald_block",
-    "minecraft:lapis_block",
-    "minecraft:netherite_block",
-    "minecraft:copper_block",
-    "minecraft:exposed_copper",
-    "minecraft:weathered_copper",
-    "minecraft:oxidized_copper",
-    "minecraft:amethyst_block",
-    "minecraft:budding_amethyst",
-    "minecraft:coal_block",
-    "minecraft:raw_iron_block",
-    "minecraft:raw_copper_block",
-    "minecraft:raw_gold_block",
-];
+/// Dye words read from the loaded `*_wool` family, which every coloured block
+/// name starts with (`light_blue_concrete`, `red_terracotta`, ...).
+struct TabClassifier {
+    dyes: BTreeSet<String>,
+}
 
-const COLORED_ITEMS: &[&str] = &[
-    "minecraft:white_wool",
-    "minecraft:orange_wool",
-    "minecraft:magenta_wool",
-    "minecraft:light_blue_wool",
-    "minecraft:yellow_wool",
-    "minecraft:lime_wool",
-    "minecraft:pink_wool",
-    "minecraft:gray_wool",
-    "minecraft:light_gray_wool",
-    "minecraft:cyan_wool",
-    "minecraft:purple_wool",
-    "minecraft:blue_wool",
-    "minecraft:brown_wool",
-    "minecraft:green_wool",
-    "minecraft:red_wool",
-    "minecraft:black_wool",
-    "minecraft:white_concrete",
-    "minecraft:orange_concrete",
-    "minecraft:magenta_concrete",
-    "minecraft:light_blue_concrete",
-    "minecraft:yellow_concrete",
-    "minecraft:lime_concrete",
-    "minecraft:pink_concrete",
-    "minecraft:gray_concrete",
-    "minecraft:light_gray_concrete",
-    "minecraft:cyan_concrete",
-    "minecraft:purple_concrete",
-    "minecraft:blue_concrete",
-    "minecraft:brown_concrete",
-    "minecraft:green_concrete",
-    "minecraft:red_concrete",
-    "minecraft:black_concrete",
-    "minecraft:white_concrete_powder",
-    "minecraft:orange_concrete_powder",
-    "minecraft:magenta_concrete_powder",
-    "minecraft:light_blue_concrete_powder",
-    "minecraft:yellow_concrete_powder",
-    "minecraft:lime_concrete_powder",
-    "minecraft:pink_concrete_powder",
-    "minecraft:gray_concrete_powder",
-    "minecraft:light_gray_concrete_powder",
-    "minecraft:cyan_concrete_powder",
-    "minecraft:purple_concrete_powder",
-    "minecraft:blue_concrete_powder",
-    "minecraft:brown_concrete_powder",
-    "minecraft:green_concrete_powder",
-    "minecraft:red_concrete_powder",
-    "minecraft:black_concrete_powder",
-    "minecraft:white_terracotta",
-    "minecraft:orange_terracotta",
-    "minecraft:magenta_terracotta",
-    "minecraft:light_blue_terracotta",
-    "minecraft:yellow_terracotta",
-    "minecraft:lime_terracotta",
-    "minecraft:pink_terracotta",
-    "minecraft:gray_terracotta",
-    "minecraft:light_gray_terracotta",
-    "minecraft:cyan_terracotta",
-    "minecraft:purple_terracotta",
-    "minecraft:blue_terracotta",
-    "minecraft:brown_terracotta",
-    "minecraft:green_terracotta",
-    "minecraft:red_terracotta",
-    "minecraft:black_terracotta",
-    "minecraft:white_stained_glass",
-    "minecraft:orange_stained_glass",
-    "minecraft:magenta_stained_glass",
-    "minecraft:light_blue_stained_glass",
-    "minecraft:yellow_stained_glass",
-    "minecraft:lime_stained_glass",
-    "minecraft:pink_stained_glass",
-    "minecraft:gray_stained_glass",
-    "minecraft:light_gray_stained_glass",
-    "minecraft:cyan_stained_glass",
-    "minecraft:purple_stained_glass",
-    "minecraft:blue_stained_glass",
-    "minecraft:brown_stained_glass",
-    "minecraft:green_stained_glass",
-    "minecraft:red_stained_glass",
-    "minecraft:black_stained_glass",
-    "minecraft:white_stained_glass_pane",
-    "minecraft:orange_stained_glass_pane",
-    "minecraft:magenta_stained_glass_pane",
-    "minecraft:light_blue_stained_glass_pane",
-    "minecraft:yellow_stained_glass_pane",
-    "minecraft:lime_stained_glass_pane",
-    "minecraft:pink_stained_glass_pane",
-    "minecraft:gray_stained_glass_pane",
-    "minecraft:light_gray_stained_glass_pane",
-    "minecraft:cyan_stained_glass_pane",
-    "minecraft:purple_stained_glass_pane",
-    "minecraft:blue_stained_glass_pane",
-    "minecraft:brown_stained_glass_pane",
-    "minecraft:green_stained_glass_pane",
-    "minecraft:red_stained_glass_pane",
-    "minecraft:black_stained_glass_pane",
-    "minecraft:white_carpet",
-    "minecraft:orange_carpet",
-    "minecraft:magenta_carpet",
-    "minecraft:light_blue_carpet",
-    "minecraft:yellow_carpet",
-    "minecraft:lime_carpet",
-    "minecraft:pink_carpet",
-    "minecraft:gray_carpet",
-    "minecraft:light_gray_carpet",
-    "minecraft:cyan_carpet",
-    "minecraft:purple_carpet",
-    "minecraft:blue_carpet",
-    "minecraft:brown_carpet",
-    "minecraft:green_carpet",
-    "minecraft:red_carpet",
-    "minecraft:black_carpet",
-    "minecraft:white_bed",
-    "minecraft:orange_bed",
-    "minecraft:magenta_bed",
-    "minecraft:light_blue_bed",
-    "minecraft:yellow_bed",
-    "minecraft:lime_bed",
-    "minecraft:pink_bed",
-    "minecraft:gray_bed",
-    "minecraft:light_gray_bed",
-    "minecraft:cyan_bed",
-    "minecraft:purple_bed",
-    "minecraft:blue_bed",
-    "minecraft:brown_bed",
-    "minecraft:green_bed",
-    "minecraft:red_bed",
-    "minecraft:black_bed",
-    "minecraft:white_banner",
-    "minecraft:orange_banner",
-    "minecraft:magenta_banner",
-    "minecraft:light_blue_banner",
-    "minecraft:yellow_banner",
-    "minecraft:lime_banner",
-    "minecraft:pink_banner",
-    "minecraft:gray_banner",
-    "minecraft:light_gray_banner",
-    "minecraft:cyan_banner",
-    "minecraft:purple_banner",
-    "minecraft:blue_banner",
-    "minecraft:brown_banner",
-    "minecraft:green_banner",
-    "minecraft:red_banner",
-    "minecraft:black_banner",
-    "minecraft:white_candle",
-    "minecraft:orange_candle",
-    "minecraft:magenta_candle",
-    "minecraft:light_blue_candle",
-    "minecraft:yellow_candle",
-    "minecraft:lime_candle",
-    "minecraft:pink_candle",
-    "minecraft:gray_candle",
-    "minecraft:light_gray_candle",
-    "minecraft:cyan_candle",
-    "minecraft:purple_candle",
-    "minecraft:blue_candle",
-    "minecraft:brown_candle",
-    "minecraft:green_candle",
-    "minecraft:red_candle",
-    "minecraft:black_candle",
-    "minecraft:terracotta",
-    "minecraft:white_glazed_terracotta",
-    "minecraft:orange_glazed_terracotta",
-    "minecraft:magenta_glazed_terracotta",
-    "minecraft:light_blue_glazed_terracotta",
-    "minecraft:yellow_glazed_terracotta",
-    "minecraft:lime_glazed_terracotta",
-    "minecraft:pink_glazed_terracotta",
-    "minecraft:gray_glazed_terracotta",
-    "minecraft:light_gray_glazed_terracotta",
-    "minecraft:cyan_glazed_terracotta",
-    "minecraft:purple_glazed_terracotta",
-    "minecraft:blue_glazed_terracotta",
-    "minecraft:brown_glazed_terracotta",
-    "minecraft:green_glazed_terracotta",
-    "minecraft:red_glazed_terracotta",
-    "minecraft:black_glazed_terracotta",
-];
+impl TabClassifier {
+    fn from_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut dyes = BTreeSet::new();
+        for name in names {
+            if let Some(dye) = registry_path(name).strip_suffix("_wool") {
+                if !dye.is_empty() {
+                    dyes.insert(dye.to_string());
+                }
+            }
+        }
+        Self { dyes }
+    }
 
-const NATURAL_ITEMS: &[&str] = &[
-    "minecraft:grass_block",
-    "minecraft:dirt",
-    "minecraft:coarse_dirt",
-    "minecraft:podzol",
-    "minecraft:rooted_dirt",
-    "minecraft:mud",
-    "minecraft:muddy_mangrove_roots",
-    "minecraft:sand",
-    "minecraft:suspicious_sand",
-    "minecraft:red_sand",
-    "minecraft:gravel",
-    "minecraft:suspicious_gravel",
-    "minecraft:clay",
-    "minecraft:snow_block",
-    "minecraft:ice",
-    "minecraft:packed_ice",
-    "minecraft:blue_ice",
-    "minecraft:cobweb",
-    "minecraft:short_grass",
-    "minecraft:fern",
-    "minecraft:tall_grass",
-    "minecraft:large_fern",
-    "minecraft:oak_sapling",
-    "minecraft:spruce_sapling",
-    "minecraft:birch_sapling",
-    "minecraft:jungle_sapling",
-    "minecraft:acacia_sapling",
-    "minecraft:cherry_sapling",
-    "minecraft:dark_oak_sapling",
-    "minecraft:mangrove_propagule",
-    "minecraft:oak_leaves",
-    "minecraft:spruce_leaves",
-    "minecraft:birch_leaves",
-    "minecraft:jungle_leaves",
-    "minecraft:acacia_leaves",
-    "minecraft:cherry_leaves",
-    "minecraft:dark_oak_leaves",
-    "minecraft:mangrove_leaves",
-    "minecraft:azalea_leaves",
-    "minecraft:flowering_azalea_leaves",
-    "minecraft:dandelion",
-    "minecraft:poppy",
-    "minecraft:blue_orchid",
-    "minecraft:allium",
-    "minecraft:azure_bluet",
-    "minecraft:red_tulip",
-    "minecraft:orange_tulip",
-    "minecraft:white_tulip",
-    "minecraft:pink_tulip",
-    "minecraft:oxeye_daisy",
-    "minecraft:cornflower",
-    "minecraft:lily_of_the_valley",
-    "minecraft:wither_rose",
-    "minecraft:torchflower",
-    "minecraft:pitcher_plant",
-    "minecraft:spore_blossom",
-    "minecraft:brown_mushroom",
-    "minecraft:red_mushroom",
-    "minecraft:crimson_fungus",
-    "minecraft:warped_fungus",
-    "minecraft:crimson_roots",
-    "minecraft:warped_roots",
-    "minecraft:nether_sprouts",
-    "minecraft:weeping_vines",
-    "minecraft:twisting_vines",
-    "minecraft:sugar_cane",
-    "minecraft:kelp",
-    "minecraft:moss_carpet",
-    "minecraft:pink_petals",
-    "minecraft:moss_block",
-    "minecraft:hanging_roots",
-    "minecraft:big_dripleaf",
-    "minecraft:small_dripleaf",
-    "minecraft:bamboo",
-    "minecraft:vine",
-    "minecraft:glow_lichen",
-    "minecraft:lily_pad",
-    "minecraft:cactus",
-    "minecraft:pumpkin",
-    "minecraft:carved_pumpkin",
-    "minecraft:jack_o_lantern",
-    "minecraft:melon",
-    "minecraft:sunflower",
-    "minecraft:lilac",
-    "minecraft:rose_bush",
-    "minecraft:peony",
-    "minecraft:seagrass",
-    "minecraft:sea_pickle",
-    "minecraft:netherrack",
-    "minecraft:crimson_nylium",
-    "minecraft:warped_nylium",
-    "minecraft:soul_sand",
-    "minecraft:soul_soil",
-    "minecraft:basalt",
-    "minecraft:smooth_basalt",
-    "minecraft:blackstone",
-    "minecraft:end_stone",
-    "minecraft:coal_ore",
-    "minecraft:iron_ore",
-    "minecraft:copper_ore",
-    "minecraft:gold_ore",
-    "minecraft:redstone_ore",
-    "minecraft:emerald_ore",
-    "minecraft:lapis_ore",
-    "minecraft:diamond_ore",
-    "minecraft:deepslate_coal_ore",
-    "minecraft:deepslate_iron_ore",
-    "minecraft:deepslate_copper_ore",
-    "minecraft:deepslate_gold_ore",
-    "minecraft:deepslate_redstone_ore",
-    "minecraft:deepslate_emerald_ore",
-    "minecraft:deepslate_lapis_ore",
-    "minecraft:deepslate_diamond_ore",
-    "minecraft:nether_gold_ore",
-    "minecraft:nether_quartz_ore",
-    "minecraft:ancient_debris",
-];
+    /// Whether `path` is one dye's block in a coloured family.
+    fn is_colored(&self, path: &str) -> bool {
+        ends_with_family(path, COLORED_FAMILIES)
+            && self.dyes.iter().any(|dye| {
+                path.len() > dye.len()
+                    && path.starts_with(dye.as_str())
+                    && path.as_bytes()[dye.len()] == b'_'
+            })
+    }
+}
 
-const FUNCTIONAL_ITEMS: &[&str] = &[
-    "minecraft:crafting_table",
-    "minecraft:furnace",
-    "minecraft:blast_furnace",
-    "minecraft:smoker",
-    "minecraft:anvil",
-    "minecraft:chipped_anvil",
-    "minecraft:damaged_anvil",
-    "minecraft:enchanting_table",
-    "minecraft:brewing_stand",
-    "minecraft:cauldron",
-    "minecraft:lectern",
-    "minecraft:loom",
-    "minecraft:stonecutter",
-    "minecraft:grindstone",
-    "minecraft:smithing_table",
-    "minecraft:cartography_table",
-    "minecraft:fletching_table",
-    "minecraft:composter",
-    "minecraft:barrel",
-    "minecraft:chest",
-    "minecraft:trapped_chest",
-    "minecraft:ender_chest",
-    "minecraft:shulker_box",
-    "minecraft:white_shulker_box",
-    "minecraft:hopper",
-    "minecraft:dropper",
-    "minecraft:dispenser",
-    "minecraft:observer",
-    "minecraft:crafter",
-    "minecraft:beacon",
-    "minecraft:conduit",
-    "minecraft:jukebox",
-    "minecraft:note_block",
-    "minecraft:bookshelf",
-    "minecraft:chiseled_bookshelf",
-    "minecraft:ladder",
-    "minecraft:scaffolding",
-    "minecraft:torch",
-    "minecraft:soul_torch",
-    "minecraft:lantern",
-    "minecraft:soul_lantern",
-    "minecraft:campfire",
-    "minecraft:soul_campfire",
-    "minecraft:bell",
-    "minecraft:lightning_rod",
-    "minecraft:lodestone",
-    "minecraft:respawn_anchor",
-    "minecraft:end_portal_frame",
-    "minecraft:flower_pot",
-    "minecraft:decorated_pot",
-    "minecraft:armor_stand",
-    "minecraft:item_frame",
-    "minecraft:glow_item_frame",
-    "minecraft:painting",
-    "minecraft:oak_sign",
-    "minecraft:spruce_sign",
-    "minecraft:birch_sign",
-    "minecraft:oak_hanging_sign",
-    "minecraft:white_bed",
-];
+impl CreativeTab {
+    /// Structural classification of one loaded registry name.
+    ///
+    /// Vanilla's tab split is jar data; until its extractor exists this is the
+    /// rule that turns loaded names into tabs, and it reads only the name's own
+    /// shape: coloured block families, then redstone/natural/functional block
+    /// vocabulary, then combat/tool/food item families, everything else
+    /// building blocks or ingredients.
+    fn classify(classifier: &TabClassifier, path: &str, is_block: bool) -> Option<Self> {
+        if path.is_empty() || path == "air" || path.ends_with("_air") {
+            return None;
+        }
+        let tokens: Vec<&str> = path.split('_').collect();
+        if is_block {
+            if classifier.is_colored(path) {
+                return Some(Self::ColoredBlocks);
+            }
+            if words_match(&tokens, REDSTONE_WORDS) {
+                return Some(Self::Redstone);
+            }
+            if words_match(&tokens, NATURAL_WORDS) {
+                return Some(Self::NaturalBlocks);
+            }
+            if words_match(&tokens, FUNCTIONAL_WORDS) {
+                return Some(Self::FunctionalBlocks);
+            }
+            return Some(Self::BuildingBlocks);
+        }
+        if words_match(&tokens, COMBAT_WORDS) {
+            return Some(Self::Combat);
+        }
+        if words_match(&tokens, TOOL_WORDS) {
+            return Some(Self::ToolsUtilities);
+        }
+        if words_match(&tokens, FOOD_WORDS) {
+            return Some(Self::FoodDrinks);
+        }
+        Some(Self::Ingredients)
+    }
+}
 
-const REDSTONE_ITEMS: &[&str] = &[
-    "minecraft:redstone",
-    "minecraft:redstone_torch",
-    "minecraft:redstone_block",
-    "minecraft:repeater",
-    "minecraft:comparator",
-    "minecraft:piston",
-    "minecraft:sticky_piston",
-    "minecraft:slime_block",
-    "minecraft:honey_block",
-    "minecraft:observer",
-    "minecraft:dropper",
-    "minecraft:dispenser",
-    "minecraft:hopper",
-    "minecraft:crafter",
-    "minecraft:lever",
-    "minecraft:stone_button",
-    "minecraft:oak_button",
-    "minecraft:spruce_button",
-    "minecraft:stone_pressure_plate",
-    "minecraft:oak_pressure_plate",
-    "minecraft:heavy_weighted_pressure_plate",
-    "minecraft:light_weighted_pressure_plate",
-    "minecraft:tripwire_hook",
-    "minecraft:string",
-    "minecraft:daylight_detector",
-    "minecraft:target",
-    "minecraft:lectern",
-    "minecraft:sculk_sensor",
-    "minecraft:calibrated_sculk_sensor",
-    "minecraft:tnt",
-    "minecraft:note_block",
-    "minecraft:iron_door",
-    "minecraft:oak_door",
-    "minecraft:iron_trapdoor",
-    "minecraft:oak_trapdoor",
-    "minecraft:oak_fence_gate",
-    "minecraft:redstone_lamp",
-    "minecraft:bell",
-    "minecraft:rail",
-    "minecraft:powered_rail",
-    "minecraft:detector_rail",
-    "minecraft:activator_rail",
-    "minecraft:minecart",
-    "minecraft:chest_minecart",
-    "minecraft:furnace_minecart",
-    "minecraft:hopper_minecart",
-    "minecraft:tnt_minecart",
-    "minecraft:command_block",
-    "minecraft:chain_command_block",
-    "minecraft:repeating_command_block",
-    "minecraft:structure_block",
-    "minecraft:jigsaw",
-];
+/// Whether any `_`-separated token of the name is one of `words`.
+fn words_match(tokens: &[&str], words: &str) -> bool {
+    words.split(' ').any(|word| tokens.contains(&word))
+}
 
-const TOOLS_ITEMS: &[&str] = &[
-    "minecraft:wooden_shovel",
-    "minecraft:stone_shovel",
-    "minecraft:iron_shovel",
-    "minecraft:golden_shovel",
-    "minecraft:diamond_shovel",
-    "minecraft:netherite_shovel",
-    "minecraft:wooden_pickaxe",
-    "minecraft:stone_pickaxe",
-    "minecraft:iron_pickaxe",
-    "minecraft:golden_pickaxe",
-    "minecraft:diamond_pickaxe",
-    "minecraft:netherite_pickaxe",
-    "minecraft:wooden_axe",
-    "minecraft:stone_axe",
-    "minecraft:iron_axe",
-    "minecraft:golden_axe",
-    "minecraft:diamond_axe",
-    "minecraft:netherite_axe",
-    "minecraft:wooden_hoe",
-    "minecraft:stone_hoe",
-    "minecraft:iron_hoe",
-    "minecraft:golden_hoe",
-    "minecraft:diamond_hoe",
-    "minecraft:netherite_hoe",
-    "minecraft:fishing_rod",
-    "minecraft:flint_and_steel",
-    "minecraft:shears",
-    "minecraft:compass",
-    "minecraft:recovery_compass",
-    "minecraft:clock",
-    "minecraft:map",
-    "minecraft:bucket",
-    "minecraft:water_bucket",
-    "minecraft:lava_bucket",
-    "minecraft:milk_bucket",
-    "minecraft:powder_snow_bucket",
-    "minecraft:axolotl_bucket",
-    "minecraft:spyglass",
-    "minecraft:lead",
-    "minecraft:elytra",
-    "minecraft:firework_rocket",
-    "minecraft:fire_charge",
-    "minecraft:name_tag",
-    "minecraft:saddle",
-    "minecraft:carrot_on_a_stick",
-    "minecraft:warped_fungus_on_a_stick",
-    "minecraft:oak_boat",
-    "minecraft:oak_chest_boat",
-    "minecraft:spruce_boat",
-    "minecraft:birch_boat",
-    "minecraft:jungle_boat",
-    "minecraft:acacia_boat",
-    "minecraft:cherry_boat",
-    "minecraft:dark_oak_boat",
-    "minecraft:mangrove_boat",
-    "minecraft:bamboo_raft",
-    "minecraft:minecart",
-    "minecraft:chest_minecart",
-    "minecraft:furnace_minecart",
-    "minecraft:hopper_minecart",
-    "minecraft:tnt_minecart",
-    "minecraft:brush",
-    "minecraft:bundle",
-    "minecraft:ender_pearl",
-    "minecraft:ender_eye",
-    "minecraft:totem_of_undying",
-    "minecraft:goat_horn",
-];
+/// Whether `path` ends with one `_`-prefixed phrase from `families`.
+fn ends_with_family(path: &str, families: &str) -> bool {
+    families.split(' ').any(|family| {
+        path.len() > family.len()
+            && path.ends_with(family)
+            && path.as_bytes()[path.len() - family.len() - 1] == b'_'
+    })
+}
 
-const COMBAT_ITEMS: &[&str] = &[
-    "minecraft:wooden_sword",
-    "minecraft:stone_sword",
-    "minecraft:iron_sword",
-    "minecraft:golden_sword",
-    "minecraft:diamond_sword",
-    "minecraft:netherite_sword",
-    "minecraft:trident",
-    "minecraft:bow",
-    "minecraft:crossbow",
-    "minecraft:arrow",
-    "minecraft:spectral_arrow",
-    "minecraft:tipped_arrow",
-    "minecraft:shield",
-    "minecraft:turtle_helmet",
-    "minecraft:leather_helmet",
-    "minecraft:chainmail_helmet",
-    "minecraft:iron_helmet",
-    "minecraft:golden_helmet",
-    "minecraft:diamond_helmet",
-    "minecraft:netherite_helmet",
-    "minecraft:leather_chestplate",
-    "minecraft:chainmail_chestplate",
-    "minecraft:iron_chestplate",
-    "minecraft:golden_chestplate",
-    "minecraft:diamond_chestplate",
-    "minecraft:netherite_chestplate",
-    "minecraft:leather_leggings",
-    "minecraft:chainmail_leggings",
-    "minecraft:iron_leggings",
-    "minecraft:golden_leggings",
-    "minecraft:diamond_leggings",
-    "minecraft:netherite_leggings",
-    "minecraft:leather_boots",
-    "minecraft:chainmail_boots",
-    "minecraft:iron_boots",
-    "minecraft:golden_boots",
-    "minecraft:diamond_boots",
-    "minecraft:netherite_boots",
-    "minecraft:totem_of_undying",
-    "minecraft:firework_rocket",
-    "minecraft:splash_potion",
-    "minecraft:lingering_potion",
-    "minecraft:enchanted_golden_apple",
-    "minecraft:end_crystal",
-    "minecraft:snowball",
-    "minecraft:egg",
-    "minecraft:experience_bottle",
-];
+// One space-separated vocabulary string per rule keeps each family a single
+// literal instead of a table of registry names: these are name *fragments* the
+// classifier looks for, not ids.
 
-const FOOD_ITEMS: &[&str] = &[
-    "minecraft:apple",
-    "minecraft:golden_apple",
-    "minecraft:enchanted_golden_apple",
-    "minecraft:bread",
-    "minecraft:porkchop",
-    "minecraft:cooked_porkchop",
-    "minecraft:beef",
-    "minecraft:cooked_beef",
-    "minecraft:chicken",
-    "minecraft:cooked_chicken",
-    "minecraft:mutton",
-    "minecraft:cooked_mutton",
-    "minecraft:rabbit",
-    "minecraft:cooked_rabbit",
-    "minecraft:rabbit_stew",
-    "minecraft:cod",
-    "minecraft:cooked_cod",
-    "minecraft:salmon",
-    "minecraft:cooked_salmon",
-    "minecraft:tropical_fish",
-    "minecraft:pufferfish",
-    "minecraft:potato",
-    "minecraft:baked_potato",
-    "minecraft:poisonous_potato",
-    "minecraft:carrot",
-    "minecraft:golden_carrot",
-    "minecraft:beetroot",
-    "minecraft:beetroot_soup",
-    "minecraft:melon_slice",
-    "minecraft:glistering_melon_slice",
-    "minecraft:cookie",
-    "minecraft:cake",
-    "minecraft:pumpkin_pie",
-    "minecraft:mushroom_stew",
-    "minecraft:suspicious_stew",
-    "minecraft:honey_bottle",
-    "minecraft:milk_bucket",
-    "minecraft:sweet_berries",
-    "minecraft:glow_berries",
-    "minecraft:chorus_fruit",
-    "minecraft:dried_kelp",
-    "minecraft:rotten_flesh",
-    "minecraft:spider_eye",
-];
+/// Coloured block families, prefixed by a dye word.
+const COLORED_FAMILIES: &str = "wool concrete concrete_powder terracotta glazed_terracotta \
+                                stained_glass stained_glass_pane carpet bed banner shulker_box \
+                                candle";
+/// Redstone components.
+const REDSTONE_WORDS: &str = "redstone rail piston observer hopper dispenser dropper lever \
+                              repeater comparator crafter button plate wire torch tripwire \
+                              target daylight";
+/// Naturally generated blocks.
+const NATURAL_WORDS: &str = "ore leaves log wood sapling propagule grass dirt sand gravel clay \
+                             mud snow ice basalt blackstone deepslate tuff calcite amethyst \
+                             coral sponge vine mushroom fungus nylium soul soil magma obsidian \
+                             dripstone rooted azalea moss glow mycelium podzol";
+/// Blocks a player interacts with or stores things in.
+const FUNCTIONAL_WORDS: &str = "chest barrel furnace smoker anvil grindstone loom smithing \
+                                stonecutter cartography fletching table cauldron beacon conduit \
+                                lectern composter sign door trapdoor gate lantern campfire \
+                                bookshelf shelf brewing stand enchant jar spawner skull head";
+/// Weapons and armour.
+const COMBAT_WORDS: &str = "sword helmet chestplate leggings boots bow arrow crossbow shield \
+                            trident mace";
+/// Held tools and travel items.
+const TOOL_WORDS: &str = "pickaxe axe shovel hoe shears bucket rod flint compass clock map \
+                          spyglass lead saddle elytra minecart boat";
+/// Food and drink.
+const FOOD_WORDS: &str = "apple bread cookie cake pie stew soup beef porkchop mutton chicken \
+                          rabbit cod salmon carrot potato beetroot melon berries kelp honey \
+                          potion milk";
 
-const INGREDIENTS_ITEMS: &[&str] = &[
-    "minecraft:stick",
-    "minecraft:coal",
-    "minecraft:charcoal",
-    "minecraft:iron_ingot",
-    "minecraft:gold_ingot",
-    "minecraft:netherite_ingot",
-    "minecraft:copper_ingot",
-    "minecraft:emerald",
-    "minecraft:diamond",
-    "minecraft:lapis_lazuli",
-    "minecraft:redstone",
-    "minecraft:quartz",
-    "minecraft:amethyst_shard",
-    "minecraft:raw_iron",
-    "minecraft:raw_gold",
-    "minecraft:raw_copper",
-    "minecraft:clay_ball",
-    "minecraft:brick",
-    "minecraft:nether_brick",
-    "minecraft:flint",
-    "minecraft:gunpowder",
-    "minecraft:leather",
-    "minecraft:rabbit_hide",
-    "minecraft:rabbit_foot",
-    "minecraft:string",
-    "minecraft:feather",
-    "minecraft:ink_sac",
-    "minecraft:glow_ink_sac",
-    "minecraft:slime_ball",
-    "minecraft:magma_cream",
-    "minecraft:blaze_powder",
-    "minecraft:blaze_rod",
-    "minecraft:ghast_tear",
-    "minecraft:ender_pearl",
-    "minecraft:ender_eye",
-    "minecraft:nether_star",
-    "minecraft:dragon_breath",
-    "minecraft:phantom_membrane",
-    "minecraft:shulker_shell",
-    "minecraft:nautilus_shell",
-    "minecraft:heart_of_the_sea",
-    "minecraft:prismarine_shard",
-    "minecraft:prismarine_crystals",
-    "minecraft:honeycomb",
-    "minecraft:bone",
-    "minecraft:bone_meal",
-    "minecraft:wheat",
-    "minecraft:wheat_seeds",
-    "minecraft:beetroot_seeds",
-    "minecraft:melon_seeds",
-    "minecraft:pumpkin_seeds",
-    "minecraft:torchflower_seeds",
-    "minecraft:pitcher_pod",
-    "minecraft:cocoa_beans",
-    "minecraft:sugar",
-    "minecraft:paper",
-    "minecraft:book",
-    "minecraft:writable_book",
-    "minecraft:written_book",
-    "minecraft:fire_charge",
-    "minecraft:echo_shard",
-    "minecraft:disc_fragment_5",
-    "minecraft:netherite_scrap",
-    "minecraft:nether_wart",
-    "minecraft:glowstone_dust",
-    "minecraft:sugar_cane",
-    "minecraft:egg",
-    "minecraft:turtle_scute",
-    "minecraft:armadillo_scute",
-    "minecraft:breeze_rod",
-    "minecraft:trial_key",
-    "minecraft:ominous_trial_key",
-    "minecraft:wind_charge",
-    "minecraft:mace",
-    "minecraft:white_dye",
-    "minecraft:orange_dye",
-    "minecraft:magenta_dye",
-    "minecraft:light_blue_dye",
-    "minecraft:yellow_dye",
-    "minecraft:lime_dye",
-    "minecraft:pink_dye",
-    "minecraft:gray_dye",
-    "minecraft:light_gray_dye",
-    "minecraft:cyan_dye",
-    "minecraft:purple_dye",
-    "minecraft:blue_dye",
-    "minecraft:brown_dye",
-    "minecraft:green_dye",
-    "minecraft:red_dye",
-    "minecraft:black_dye",
-];
+/// One `creative_tabs` row: `(name, item id, explicit count)`.
+fn json_entry(value: &JsonValue) -> Option<(String, i32, Option<i32>)> {
+    match value {
+        JsonValue::String(name) => Some((name.clone(), 0, None)),
+        JsonValue::Object(fields) => {
+            let mut name: Option<&str> = None;
+            let mut item_id = 0;
+            let mut count = None;
+            for (key, value) in fields {
+                match (key.as_str(), value) {
+                    ("name" | "item", JsonValue::String(text)) => name = Some(text.as_str()),
+                    ("id" | "item_id", JsonValue::Number(number)) => item_id = *number as i32,
+                    ("count", JsonValue::Number(number)) => count = Some(*number as i32),
+                    _ => {}
+                }
+            }
+            Some((name?.to_string(), item_id, count))
+        }
+        _ => None,
+    }
+}
 
-/// `(namespaced item id, protocol-767 numeric item id)`, sorted by id string.
-/// The table is generated from the in-repository Vanilla 1.21.1 registry data.
-static VANILLA_ITEM_IDS: &[(&str, i32)] = &[
-    ("minecraft:stone", 1),
-    ("minecraft:granite", 2),
-    ("minecraft:polished_granite", 3),
-    ("minecraft:diorite", 4),
-    ("minecraft:polished_diorite", 5),
-    ("minecraft:andesite", 6),
-    ("minecraft:polished_andesite", 7),
-    ("minecraft:deepslate", 8),
-    ("minecraft:cobbled_deepslate", 9),
-    ("minecraft:polished_deepslate", 10),
-    ("minecraft:calcite", 11),
-    ("minecraft:tuff", 12),
-    ("minecraft:tuff_slab", 13),
-    ("minecraft:tuff_stairs", 14),
-    ("minecraft:tuff_wall", 15),
-    ("minecraft:chiseled_tuff", 16),
-    ("minecraft:polished_tuff", 17),
-    ("minecraft:tuff_bricks", 21),
-    ("minecraft:chiseled_tuff_bricks", 25),
-    ("minecraft:dripstone_block", 26),
-    ("minecraft:grass_block", 27),
-    ("minecraft:dirt", 28),
-    ("minecraft:coarse_dirt", 29),
-    ("minecraft:podzol", 30),
-    ("minecraft:rooted_dirt", 31),
-    ("minecraft:mud", 32),
-    ("minecraft:crimson_nylium", 33),
-    ("minecraft:warped_nylium", 34),
-    ("minecraft:cobblestone", 35),
-    ("minecraft:oak_planks", 36),
-    ("minecraft:spruce_planks", 37),
-    ("minecraft:birch_planks", 38),
-    ("minecraft:jungle_planks", 39),
-    ("minecraft:acacia_planks", 40),
-    ("minecraft:cherry_planks", 41),
-    ("minecraft:dark_oak_planks", 42),
-    ("minecraft:mangrove_planks", 43),
-    ("minecraft:bamboo_planks", 44),
-    ("minecraft:crimson_planks", 45),
-    ("minecraft:warped_planks", 46),
-    ("minecraft:bamboo_mosaic", 47),
-    ("minecraft:oak_sapling", 48),
-    ("minecraft:spruce_sapling", 49),
-    ("minecraft:birch_sapling", 50),
-    ("minecraft:jungle_sapling", 51),
-    ("minecraft:acacia_sapling", 52),
-    ("minecraft:cherry_sapling", 53),
-    ("minecraft:dark_oak_sapling", 54),
-    ("minecraft:mangrove_propagule", 55),
-    ("minecraft:sand", 57),
-    ("minecraft:suspicious_sand", 58),
-    ("minecraft:suspicious_gravel", 59),
-    ("minecraft:red_sand", 60),
-    ("minecraft:gravel", 61),
-    ("minecraft:coal_ore", 62),
-    ("minecraft:deepslate_coal_ore", 63),
-    ("minecraft:iron_ore", 64),
-    ("minecraft:deepslate_iron_ore", 65),
-    ("minecraft:copper_ore", 66),
-    ("minecraft:deepslate_copper_ore", 67),
-    ("minecraft:gold_ore", 68),
-    ("minecraft:deepslate_gold_ore", 69),
-    ("minecraft:redstone_ore", 70),
-    ("minecraft:deepslate_redstone_ore", 71),
-    ("minecraft:emerald_ore", 72),
-    ("minecraft:deepslate_emerald_ore", 73),
-    ("minecraft:lapis_ore", 74),
-    ("minecraft:deepslate_lapis_ore", 75),
-    ("minecraft:diamond_ore", 76),
-    ("minecraft:deepslate_diamond_ore", 77),
-    ("minecraft:nether_gold_ore", 78),
-    ("minecraft:nether_quartz_ore", 79),
-    ("minecraft:ancient_debris", 80),
-    ("minecraft:coal_block", 81),
-    ("minecraft:raw_iron_block", 82),
-    ("minecraft:raw_copper_block", 83),
-    ("minecraft:raw_gold_block", 84),
-    ("minecraft:amethyst_block", 86),
-    ("minecraft:budding_amethyst", 87),
-    ("minecraft:iron_block", 88),
-    ("minecraft:copper_block", 89),
-    ("minecraft:gold_block", 90),
-    ("minecraft:diamond_block", 91),
-    ("minecraft:netherite_block", 92),
-    ("minecraft:exposed_copper", 93),
-    ("minecraft:weathered_copper", 94),
-    ("minecraft:oxidized_copper", 95),
-    ("minecraft:oak_log", 132),
-    ("minecraft:spruce_log", 133),
-    ("minecraft:birch_log", 134),
-    ("minecraft:jungle_log", 135),
-    ("minecraft:acacia_log", 136),
-    ("minecraft:cherry_log", 137),
-    ("minecraft:dark_oak_log", 138),
-    ("minecraft:mangrove_log", 139),
-    ("minecraft:muddy_mangrove_roots", 141),
-    ("minecraft:crimson_stem", 142),
-    ("minecraft:warped_stem", 143),
-    ("minecraft:oak_wood", 166),
-    ("minecraft:spruce_wood", 167),
-    ("minecraft:birch_wood", 168),
-    ("minecraft:oak_leaves", 176),
-    ("minecraft:spruce_leaves", 177),
-    ("minecraft:birch_leaves", 178),
-    ("minecraft:jungle_leaves", 179),
-    ("minecraft:acacia_leaves", 180),
-    ("minecraft:cherry_leaves", 181),
-    ("minecraft:dark_oak_leaves", 182),
-    ("minecraft:mangrove_leaves", 183),
-    ("minecraft:azalea_leaves", 184),
-    ("minecraft:flowering_azalea_leaves", 185),
-    ("minecraft:glass", 188),
-    ("minecraft:tinted_glass", 189),
-    ("minecraft:lapis_block", 190),
-    ("minecraft:sandstone", 191),
-    ("minecraft:chiseled_sandstone", 192),
-    ("minecraft:cut_sandstone", 193),
-    ("minecraft:cobweb", 194),
-    ("minecraft:short_grass", 195),
-    ("minecraft:fern", 196),
-    ("minecraft:seagrass", 200),
-    ("minecraft:sea_pickle", 201),
-    ("minecraft:white_wool", 202),
-    ("minecraft:orange_wool", 203),
-    ("minecraft:magenta_wool", 204),
-    ("minecraft:light_blue_wool", 205),
-    ("minecraft:yellow_wool", 206),
-    ("minecraft:lime_wool", 207),
-    ("minecraft:pink_wool", 208),
-    ("minecraft:gray_wool", 209),
-    ("minecraft:light_gray_wool", 210),
-    ("minecraft:cyan_wool", 211),
-    ("minecraft:purple_wool", 212),
-    ("minecraft:blue_wool", 213),
-    ("minecraft:brown_wool", 214),
-    ("minecraft:green_wool", 215),
-    ("minecraft:red_wool", 216),
-    ("minecraft:black_wool", 217),
-    ("minecraft:dandelion", 218),
-    ("minecraft:poppy", 219),
-    ("minecraft:blue_orchid", 220),
-    ("minecraft:allium", 221),
-    ("minecraft:azure_bluet", 222),
-    ("minecraft:red_tulip", 223),
-    ("minecraft:orange_tulip", 224),
-    ("minecraft:white_tulip", 225),
-    ("minecraft:pink_tulip", 226),
-    ("minecraft:oxeye_daisy", 227),
-    ("minecraft:cornflower", 228),
-    ("minecraft:lily_of_the_valley", 229),
-    ("minecraft:wither_rose", 230),
-    ("minecraft:torchflower", 231),
-    ("minecraft:pitcher_plant", 232),
-    ("minecraft:spore_blossom", 233),
-    ("minecraft:brown_mushroom", 234),
-    ("minecraft:red_mushroom", 235),
-    ("minecraft:crimson_fungus", 236),
-    ("minecraft:warped_fungus", 237),
-    ("minecraft:crimson_roots", 238),
-    ("minecraft:warped_roots", 239),
-    ("minecraft:nether_sprouts", 240),
-    ("minecraft:weeping_vines", 241),
-    ("minecraft:twisting_vines", 242),
-    ("minecraft:sugar_cane", 243),
-    ("minecraft:kelp", 244),
-    ("minecraft:moss_carpet", 245),
-    ("minecraft:pink_petals", 246),
-    ("minecraft:moss_block", 247),
-    ("minecraft:hanging_roots", 248),
-    ("minecraft:big_dripleaf", 249),
-    ("minecraft:small_dripleaf", 250),
-    ("minecraft:bamboo", 251),
-    ("minecraft:oak_slab", 252),
-    ("minecraft:spruce_slab", 253),
-    ("minecraft:birch_slab", 254),
-    ("minecraft:stone_slab", 264),
-    ("minecraft:cobblestone_slab", 269),
-    ("minecraft:brick_slab", 270),
-    ("minecraft:stone_brick_slab", 271),
-    ("minecraft:smooth_quartz", 281),
-    ("minecraft:bricks", 285),
-    ("minecraft:bookshelf", 286),
-    ("minecraft:chiseled_bookshelf", 287),
-    ("minecraft:decorated_pot", 288),
-    ("minecraft:mossy_cobblestone", 289),
-    ("minecraft:obsidian", 290),
-    ("minecraft:torch", 291),
-    ("minecraft:purpur_block", 295),
-    ("minecraft:purpur_pillar", 296),
-    ("minecraft:chest", 299),
-    ("minecraft:crafting_table", 300),
-    ("minecraft:furnace", 302),
-    ("minecraft:ladder", 303),
-    ("minecraft:cobblestone_stairs", 304),
-    ("minecraft:ice", 306),
-    ("minecraft:snow_block", 307),
-    ("minecraft:cactus", 308),
-    ("minecraft:clay", 309),
-    ("minecraft:jukebox", 310),
-    ("minecraft:pumpkin", 322),
-    ("minecraft:carved_pumpkin", 323),
-    ("minecraft:jack_o_lantern", 324),
-    ("minecraft:netherrack", 325),
-    ("minecraft:soul_sand", 326),
-    ("minecraft:soul_soil", 327),
-    ("minecraft:basalt", 328),
-    ("minecraft:smooth_basalt", 330),
-    ("minecraft:soul_torch", 331),
-    ("minecraft:stone_bricks", 340),
-    ("minecraft:mossy_stone_bricks", 341),
-    ("minecraft:cracked_stone_bricks", 342),
-    ("minecraft:chiseled_stone_bricks", 343),
-    ("minecraft:mud_bricks", 345),
-    ("minecraft:melon", 358),
-    ("minecraft:vine", 359),
-    ("minecraft:glow_lichen", 360),
-    ("minecraft:brick_stairs", 361),
-    ("minecraft:stone_brick_stairs", 362),
-    ("minecraft:lily_pad", 365),
-    ("minecraft:nether_bricks", 366),
-    ("minecraft:enchanting_table", 375),
-    ("minecraft:end_portal_frame", 376),
-    ("minecraft:end_stone", 377),
-    ("minecraft:ender_chest", 381),
-    ("minecraft:emerald_block", 382),
-    ("minecraft:oak_stairs", 383),
-    ("minecraft:spruce_stairs", 384),
-    ("minecraft:birch_stairs", 385),
-    ("minecraft:jungle_stairs", 386),
-    ("minecraft:acacia_stairs", 387),
-    ("minecraft:cherry_stairs", 388),
-    ("minecraft:dark_oak_stairs", 389),
-    ("minecraft:mangrove_stairs", 390),
-    ("minecraft:bamboo_stairs", 391),
-    ("minecraft:command_block", 395),
-    ("minecraft:beacon", 396),
-    ("minecraft:anvil", 419),
-    ("minecraft:chipped_anvil", 420),
-    ("minecraft:damaged_anvil", 421),
-    ("minecraft:quartz_block", 423),
-    ("minecraft:quartz_bricks", 424),
-    ("minecraft:white_terracotta", 427),
-    ("minecraft:orange_terracotta", 428),
-    ("minecraft:magenta_terracotta", 429),
-    ("minecraft:light_blue_terracotta", 430),
-    ("minecraft:yellow_terracotta", 431),
-    ("minecraft:lime_terracotta", 432),
-    ("minecraft:pink_terracotta", 433),
-    ("minecraft:gray_terracotta", 434),
-    ("minecraft:light_gray_terracotta", 435),
-    ("minecraft:cyan_terracotta", 436),
-    ("minecraft:purple_terracotta", 437),
-    ("minecraft:blue_terracotta", 438),
-    ("minecraft:brown_terracotta", 439),
-    ("minecraft:green_terracotta", 440),
-    ("minecraft:red_terracotta", 441),
-    ("minecraft:black_terracotta", 442),
-    ("minecraft:white_carpet", 446),
-    ("minecraft:orange_carpet", 447),
-    ("minecraft:magenta_carpet", 448),
-    ("minecraft:light_blue_carpet", 449),
-    ("minecraft:yellow_carpet", 450),
-    ("minecraft:lime_carpet", 451),
-    ("minecraft:pink_carpet", 452),
-    ("minecraft:gray_carpet", 453),
-    ("minecraft:light_gray_carpet", 454),
-    ("minecraft:cyan_carpet", 455),
-    ("minecraft:purple_carpet", 456),
-    ("minecraft:blue_carpet", 457),
-    ("minecraft:brown_carpet", 458),
-    ("minecraft:green_carpet", 459),
-    ("minecraft:red_carpet", 460),
-    ("minecraft:black_carpet", 461),
-    ("minecraft:terracotta", 462),
-    ("minecraft:packed_ice", 463),
-    ("minecraft:sunflower", 465),
-    ("minecraft:lilac", 466),
-    ("minecraft:rose_bush", 467),
-    ("minecraft:peony", 468),
-    ("minecraft:tall_grass", 469),
-    ("minecraft:large_fern", 470),
-    ("minecraft:white_stained_glass", 471),
-    ("minecraft:orange_stained_glass", 472),
-    ("minecraft:magenta_stained_glass", 473),
-    ("minecraft:light_blue_stained_glass", 474),
-    ("minecraft:yellow_stained_glass", 475),
-    ("minecraft:lime_stained_glass", 476),
-    ("minecraft:pink_stained_glass", 477),
-    ("minecraft:gray_stained_glass", 478),
-    ("minecraft:light_gray_stained_glass", 479),
-    ("minecraft:cyan_stained_glass", 480),
-    ("minecraft:purple_stained_glass", 481),
-    ("minecraft:blue_stained_glass", 482),
-    ("minecraft:brown_stained_glass", 483),
-    ("minecraft:green_stained_glass", 484),
-    ("minecraft:red_stained_glass", 485),
-    ("minecraft:black_stained_glass", 486),
-    ("minecraft:white_stained_glass_pane", 487),
-    ("minecraft:orange_stained_glass_pane", 488),
-    ("minecraft:magenta_stained_glass_pane", 489),
-    ("minecraft:light_blue_stained_glass_pane", 490),
-    ("minecraft:yellow_stained_glass_pane", 491),
-    ("minecraft:lime_stained_glass_pane", 492),
-    ("minecraft:pink_stained_glass_pane", 493),
-    ("minecraft:gray_stained_glass_pane", 494),
-    ("minecraft:light_gray_stained_glass_pane", 495),
-    ("minecraft:cyan_stained_glass_pane", 496),
-    ("minecraft:purple_stained_glass_pane", 497),
-    ("minecraft:blue_stained_glass_pane", 498),
-    ("minecraft:brown_stained_glass_pane", 499),
-    ("minecraft:green_stained_glass_pane", 500),
-    ("minecraft:red_stained_glass_pane", 501),
-    ("minecraft:black_stained_glass_pane", 502),
-    ("minecraft:prismarine", 503),
-    ("minecraft:prismarine_bricks", 504),
-    ("minecraft:dark_prismarine", 505),
-    ("minecraft:red_sandstone", 510),
-    ("minecraft:chiseled_red_sandstone", 511),
-    ("minecraft:cut_red_sandstone", 512),
-    ("minecraft:repeating_command_block", 514),
-    ("minecraft:chain_command_block", 515),
-    ("minecraft:red_nether_bricks", 519),
-    ("minecraft:shulker_box", 522),
-    ("minecraft:white_shulker_box", 523),
-    ("minecraft:white_glazed_terracotta", 539),
-    ("minecraft:orange_glazed_terracotta", 540),
-    ("minecraft:magenta_glazed_terracotta", 541),
-    ("minecraft:light_blue_glazed_terracotta", 542),
-    ("minecraft:yellow_glazed_terracotta", 543),
-    ("minecraft:lime_glazed_terracotta", 544),
-    ("minecraft:pink_glazed_terracotta", 545),
-    ("minecraft:gray_glazed_terracotta", 546),
-    ("minecraft:light_gray_glazed_terracotta", 547),
-    ("minecraft:cyan_glazed_terracotta", 548),
-    ("minecraft:purple_glazed_terracotta", 549),
-    ("minecraft:blue_glazed_terracotta", 550),
-    ("minecraft:brown_glazed_terracotta", 551),
-    ("minecraft:green_glazed_terracotta", 552),
-    ("minecraft:red_glazed_terracotta", 553),
-    ("minecraft:black_glazed_terracotta", 554),
-    ("minecraft:white_concrete", 555),
-    ("minecraft:orange_concrete", 556),
-    ("minecraft:magenta_concrete", 557),
-    ("minecraft:light_blue_concrete", 558),
-    ("minecraft:yellow_concrete", 559),
-    ("minecraft:lime_concrete", 560),
-    ("minecraft:pink_concrete", 561),
-    ("minecraft:gray_concrete", 562),
-    ("minecraft:light_gray_concrete", 563),
-    ("minecraft:cyan_concrete", 564),
-    ("minecraft:purple_concrete", 565),
-    ("minecraft:blue_concrete", 566),
-    ("minecraft:brown_concrete", 567),
-    ("minecraft:green_concrete", 568),
-    ("minecraft:red_concrete", 569),
-    ("minecraft:black_concrete", 570),
-    ("minecraft:white_concrete_powder", 571),
-    ("minecraft:orange_concrete_powder", 572),
-    ("minecraft:magenta_concrete_powder", 573),
-    ("minecraft:light_blue_concrete_powder", 574),
-    ("minecraft:yellow_concrete_powder", 575),
-    ("minecraft:lime_concrete_powder", 576),
-    ("minecraft:pink_concrete_powder", 577),
-    ("minecraft:gray_concrete_powder", 578),
-    ("minecraft:light_gray_concrete_powder", 579),
-    ("minecraft:cyan_concrete_powder", 580),
-    ("minecraft:purple_concrete_powder", 581),
-    ("minecraft:blue_concrete_powder", 582),
-    ("minecraft:brown_concrete_powder", 583),
-    ("minecraft:green_concrete_powder", 584),
-    ("minecraft:red_concrete_powder", 585),
-    ("minecraft:black_concrete_powder", 586),
-    ("minecraft:blue_ice", 619),
-    ("minecraft:conduit", 620),
-    ("minecraft:stone_stairs", 627),
-    ("minecraft:scaffolding", 656),
-    ("minecraft:redstone", 657),
-    ("minecraft:redstone_torch", 658),
-    ("minecraft:redstone_block", 659),
-    ("minecraft:repeater", 660),
-    ("minecraft:comparator", 661),
-    ("minecraft:piston", 662),
-    ("minecraft:sticky_piston", 663),
-    ("minecraft:slime_block", 664),
-    ("minecraft:honey_block", 665),
-    ("minecraft:observer", 666),
-    ("minecraft:hopper", 667),
-    ("minecraft:dispenser", 668),
-    ("minecraft:dropper", 669),
-    ("minecraft:lectern", 670),
-    ("minecraft:target", 671),
-    ("minecraft:lever", 672),
-    ("minecraft:lightning_rod", 673),
-    ("minecraft:daylight_detector", 674),
-    ("minecraft:sculk_sensor", 675),
-    ("minecraft:calibrated_sculk_sensor", 676),
-    ("minecraft:tripwire_hook", 677),
-    ("minecraft:trapped_chest", 678),
-    ("minecraft:tnt", 679),
-    ("minecraft:redstone_lamp", 680),
-    ("minecraft:note_block", 681),
-    ("minecraft:stone_button", 682),
-    ("minecraft:oak_button", 684),
-    ("minecraft:spruce_button", 685),
-    ("minecraft:stone_pressure_plate", 695),
-    ("minecraft:light_weighted_pressure_plate", 697),
-    ("minecraft:heavy_weighted_pressure_plate", 698),
-    ("minecraft:oak_pressure_plate", 699),
-    ("minecraft:iron_door", 710),
-    ("minecraft:oak_door", 711),
-    ("minecraft:iron_trapdoor", 730),
-    ("minecraft:oak_trapdoor", 731),
-    ("minecraft:oak_fence_gate", 750),
-    ("minecraft:powered_rail", 761),
-    ("minecraft:detector_rail", 762),
-    ("minecraft:rail", 763),
-    ("minecraft:activator_rail", 764),
-    ("minecraft:saddle", 765),
-    ("minecraft:minecart", 766),
-    ("minecraft:chest_minecart", 767),
-    ("minecraft:furnace_minecart", 768),
-    ("minecraft:tnt_minecart", 769),
-    ("minecraft:hopper_minecart", 770),
-    ("minecraft:carrot_on_a_stick", 771),
-    ("minecraft:warped_fungus_on_a_stick", 772),
-    ("minecraft:elytra", 773),
-    ("minecraft:oak_boat", 774),
-    ("minecraft:oak_chest_boat", 775),
-    ("minecraft:spruce_boat", 776),
-    ("minecraft:birch_boat", 778),
-    ("minecraft:jungle_boat", 780),
-    ("minecraft:acacia_boat", 782),
-    ("minecraft:cherry_boat", 784),
-    ("minecraft:dark_oak_boat", 786),
-    ("minecraft:mangrove_boat", 788),
-    ("minecraft:bamboo_raft", 790),
-    ("minecraft:structure_block", 792),
-    ("minecraft:jigsaw", 793),
-    ("minecraft:turtle_helmet", 794),
-    ("minecraft:turtle_scute", 795),
-    ("minecraft:armadillo_scute", 796),
-    ("minecraft:flint_and_steel", 798),
-    ("minecraft:apple", 800),
-    ("minecraft:bow", 801),
-    ("minecraft:arrow", 802),
-    ("minecraft:coal", 803),
-    ("minecraft:charcoal", 804),
-    ("minecraft:diamond", 805),
-    ("minecraft:emerald", 806),
-    ("minecraft:lapis_lazuli", 807),
-    ("minecraft:quartz", 808),
-    ("minecraft:amethyst_shard", 809),
-    ("minecraft:raw_iron", 810),
-    ("minecraft:iron_ingot", 811),
-    ("minecraft:raw_copper", 812),
-    ("minecraft:copper_ingot", 813),
-    ("minecraft:raw_gold", 814),
-    ("minecraft:gold_ingot", 815),
-    ("minecraft:netherite_ingot", 816),
-    ("minecraft:netherite_scrap", 817),
-    ("minecraft:wooden_sword", 818),
-    ("minecraft:wooden_shovel", 819),
-    ("minecraft:wooden_pickaxe", 820),
-    ("minecraft:wooden_axe", 821),
-    ("minecraft:wooden_hoe", 822),
-    ("minecraft:stone_sword", 823),
-    ("minecraft:stone_shovel", 824),
-    ("minecraft:stone_pickaxe", 825),
-    ("minecraft:stone_axe", 826),
-    ("minecraft:stone_hoe", 827),
-    ("minecraft:golden_sword", 828),
-    ("minecraft:golden_shovel", 829),
-    ("minecraft:golden_pickaxe", 830),
-    ("minecraft:golden_axe", 831),
-    ("minecraft:golden_hoe", 832),
-    ("minecraft:iron_sword", 833),
-    ("minecraft:iron_shovel", 834),
-    ("minecraft:iron_pickaxe", 835),
-    ("minecraft:iron_axe", 836),
-    ("minecraft:iron_hoe", 837),
-    ("minecraft:diamond_sword", 838),
-    ("minecraft:diamond_shovel", 839),
-    ("minecraft:diamond_pickaxe", 840),
-    ("minecraft:diamond_axe", 841),
-    ("minecraft:diamond_hoe", 842),
-    ("minecraft:netherite_sword", 843),
-    ("minecraft:netherite_shovel", 844),
-    ("minecraft:netherite_pickaxe", 845),
-    ("minecraft:netherite_axe", 846),
-    ("minecraft:netherite_hoe", 847),
-    ("minecraft:stick", 848),
-    ("minecraft:mushroom_stew", 849),
-    ("minecraft:string", 850),
-    ("minecraft:feather", 851),
-    ("minecraft:gunpowder", 852),
-    ("minecraft:wheat_seeds", 853),
-    ("minecraft:wheat", 854),
-    ("minecraft:bread", 855),
-    ("minecraft:leather_helmet", 856),
-    ("minecraft:leather_chestplate", 857),
-    ("minecraft:leather_leggings", 858),
-    ("minecraft:leather_boots", 859),
-    ("minecraft:chainmail_helmet", 860),
-    ("minecraft:chainmail_chestplate", 861),
-    ("minecraft:chainmail_leggings", 862),
-    ("minecraft:chainmail_boots", 863),
-    ("minecraft:iron_helmet", 864),
-    ("minecraft:iron_chestplate", 865),
-    ("minecraft:iron_leggings", 866),
-    ("minecraft:iron_boots", 867),
-    ("minecraft:diamond_helmet", 868),
-    ("minecraft:diamond_chestplate", 869),
-    ("minecraft:diamond_leggings", 870),
-    ("minecraft:diamond_boots", 871),
-    ("minecraft:golden_helmet", 872),
-    ("minecraft:golden_chestplate", 873),
-    ("minecraft:golden_leggings", 874),
-    ("minecraft:golden_boots", 875),
-    ("minecraft:netherite_helmet", 876),
-    ("minecraft:netherite_chestplate", 877),
-    ("minecraft:netherite_leggings", 878),
-    ("minecraft:netherite_boots", 879),
-    ("minecraft:flint", 880),
-    ("minecraft:porkchop", 881),
-    ("minecraft:cooked_porkchop", 882),
-    ("minecraft:painting", 883),
-    ("minecraft:golden_apple", 884),
-    ("minecraft:enchanted_golden_apple", 885),
-    ("minecraft:oak_sign", 886),
-    ("minecraft:spruce_sign", 887),
-    ("minecraft:birch_sign", 888),
-    ("minecraft:oak_hanging_sign", 897),
-    ("minecraft:bucket", 908),
-    ("minecraft:water_bucket", 909),
-    ("minecraft:lava_bucket", 910),
-    ("minecraft:powder_snow_bucket", 911),
-    ("minecraft:snowball", 912),
-    ("minecraft:leather", 913),
-    ("minecraft:milk_bucket", 914),
-    ("minecraft:axolotl_bucket", 919),
-    ("minecraft:brick", 921),
-    ("minecraft:clay_ball", 922),
-    ("minecraft:paper", 924),
-    ("minecraft:book", 925),
-    ("minecraft:slime_ball", 926),
-    ("minecraft:egg", 927),
-    ("minecraft:compass", 928),
-    ("minecraft:recovery_compass", 929),
-    ("minecraft:bundle", 930),
-    ("minecraft:fishing_rod", 931),
-    ("minecraft:clock", 932),
-    ("minecraft:spyglass", 933),
-    ("minecraft:glowstone_dust", 934),
-    ("minecraft:cod", 935),
-    ("minecraft:salmon", 936),
-    ("minecraft:tropical_fish", 937),
-    ("minecraft:pufferfish", 938),
-    ("minecraft:cooked_cod", 939),
-    ("minecraft:cooked_salmon", 940),
-    ("minecraft:ink_sac", 941),
-    ("minecraft:glow_ink_sac", 942),
-    ("minecraft:cocoa_beans", 943),
-    ("minecraft:white_dye", 944),
-    ("minecraft:orange_dye", 945),
-    ("minecraft:magenta_dye", 946),
-    ("minecraft:light_blue_dye", 947),
-    ("minecraft:yellow_dye", 948),
-    ("minecraft:lime_dye", 949),
-    ("minecraft:pink_dye", 950),
-    ("minecraft:gray_dye", 951),
-    ("minecraft:light_gray_dye", 952),
-    ("minecraft:cyan_dye", 953),
-    ("minecraft:purple_dye", 954),
-    ("minecraft:blue_dye", 955),
-    ("minecraft:brown_dye", 956),
-    ("minecraft:green_dye", 957),
-    ("minecraft:red_dye", 958),
-    ("minecraft:black_dye", 959),
-    ("minecraft:bone_meal", 960),
-    ("minecraft:bone", 961),
-    ("minecraft:sugar", 962),
-    ("minecraft:cake", 963),
-    ("minecraft:white_bed", 964),
-    ("minecraft:orange_bed", 965),
-    ("minecraft:magenta_bed", 966),
-    ("minecraft:light_blue_bed", 967),
-    ("minecraft:yellow_bed", 968),
-    ("minecraft:lime_bed", 969),
-    ("minecraft:pink_bed", 970),
-    ("minecraft:gray_bed", 971),
-    ("minecraft:light_gray_bed", 972),
-    ("minecraft:cyan_bed", 973),
-    ("minecraft:purple_bed", 974),
-    ("minecraft:blue_bed", 975),
-    ("minecraft:brown_bed", 976),
-    ("minecraft:green_bed", 977),
-    ("minecraft:red_bed", 978),
-    ("minecraft:black_bed", 979),
-    ("minecraft:cookie", 980),
-    ("minecraft:crafter", 981),
-    ("minecraft:shears", 983),
-    ("minecraft:melon_slice", 984),
-    ("minecraft:dried_kelp", 985),
-    ("minecraft:pumpkin_seeds", 986),
-    ("minecraft:melon_seeds", 987),
-    ("minecraft:beef", 988),
-    ("minecraft:cooked_beef", 989),
-    ("minecraft:chicken", 990),
-    ("minecraft:cooked_chicken", 991),
-    ("minecraft:rotten_flesh", 992),
-    ("minecraft:ender_pearl", 993),
-    ("minecraft:blaze_rod", 994),
-    ("minecraft:ghast_tear", 995),
-    ("minecraft:nether_wart", 997),
-    ("minecraft:spider_eye", 1000),
-    ("minecraft:blaze_powder", 1002),
-    ("minecraft:magma_cream", 1003),
-    ("minecraft:brewing_stand", 1004),
-    ("minecraft:cauldron", 1005),
-    ("minecraft:ender_eye", 1006),
-    ("minecraft:glistering_melon_slice", 1007),
-    ("minecraft:experience_bottle", 1088),
-    ("minecraft:fire_charge", 1089),
-    ("minecraft:wind_charge", 1090),
-    ("minecraft:writable_book", 1091),
-    ("minecraft:written_book", 1092),
-    ("minecraft:mace", 1093),
-    ("minecraft:item_frame", 1094),
-    ("minecraft:glow_item_frame", 1095),
-    ("minecraft:flower_pot", 1096),
-    ("minecraft:carrot", 1097),
-    ("minecraft:potato", 1098),
-    ("minecraft:baked_potato", 1099),
-    ("minecraft:poisonous_potato", 1100),
-    ("minecraft:map", 1101),
-    ("minecraft:golden_carrot", 1102),
-    ("minecraft:nether_star", 1110),
-    ("minecraft:pumpkin_pie", 1111),
-    ("minecraft:firework_rocket", 1112),
-    ("minecraft:nether_brick", 1115),
-    ("minecraft:prismarine_shard", 1116),
-    ("minecraft:prismarine_crystals", 1117),
-    ("minecraft:rabbit", 1118),
-    ("minecraft:cooked_rabbit", 1119),
-    ("minecraft:rabbit_stew", 1120),
-    ("minecraft:rabbit_foot", 1121),
-    ("minecraft:rabbit_hide", 1122),
-    ("minecraft:armor_stand", 1123),
-    ("minecraft:lead", 1128),
-    ("minecraft:name_tag", 1129),
-    ("minecraft:mutton", 1131),
-    ("minecraft:cooked_mutton", 1132),
-    ("minecraft:white_banner", 1133),
-    ("minecraft:orange_banner", 1134),
-    ("minecraft:magenta_banner", 1135),
-    ("minecraft:light_blue_banner", 1136),
-    ("minecraft:yellow_banner", 1137),
-    ("minecraft:lime_banner", 1138),
-    ("minecraft:pink_banner", 1139),
-    ("minecraft:gray_banner", 1140),
-    ("minecraft:light_gray_banner", 1141),
-    ("minecraft:cyan_banner", 1142),
-    ("minecraft:purple_banner", 1143),
-    ("minecraft:blue_banner", 1144),
-    ("minecraft:brown_banner", 1145),
-    ("minecraft:green_banner", 1146),
-    ("minecraft:red_banner", 1147),
-    ("minecraft:black_banner", 1148),
-    ("minecraft:end_crystal", 1149),
-    ("minecraft:chorus_fruit", 1150),
-    ("minecraft:torchflower_seeds", 1152),
-    ("minecraft:pitcher_pod", 1153),
-    ("minecraft:beetroot", 1154),
-    ("minecraft:beetroot_seeds", 1155),
-    ("minecraft:beetroot_soup", 1156),
-    ("minecraft:dragon_breath", 1157),
-    ("minecraft:splash_potion", 1158),
-    ("minecraft:spectral_arrow", 1159),
-    ("minecraft:tipped_arrow", 1160),
-    ("minecraft:lingering_potion", 1161),
-    ("minecraft:shield", 1162),
-    ("minecraft:totem_of_undying", 1163),
-    ("minecraft:shulker_shell", 1164),
-    ("minecraft:disc_fragment_5", 1187),
-    ("minecraft:trident", 1188),
-    ("minecraft:phantom_membrane", 1189),
-    ("minecraft:nautilus_shell", 1190),
-    ("minecraft:heart_of_the_sea", 1191),
-    ("minecraft:crossbow", 1192),
-    ("minecraft:suspicious_stew", 1193),
-    ("minecraft:loom", 1194),
-    ("minecraft:goat_horn", 1203),
-    ("minecraft:composter", 1204),
-    ("minecraft:barrel", 1205),
-    ("minecraft:smoker", 1206),
-    ("minecraft:blast_furnace", 1207),
-    ("minecraft:cartography_table", 1208),
-    ("minecraft:fletching_table", 1209),
-    ("minecraft:grindstone", 1210),
-    ("minecraft:smithing_table", 1211),
-    ("minecraft:stonecutter", 1212),
-    ("minecraft:bell", 1213),
-    ("minecraft:lantern", 1214),
-    ("minecraft:soul_lantern", 1215),
-    ("minecraft:sweet_berries", 1216),
-    ("minecraft:glow_berries", 1217),
-    ("minecraft:campfire", 1218),
-    ("minecraft:soul_campfire", 1219),
-    ("minecraft:honeycomb", 1221),
-    ("minecraft:honey_bottle", 1224),
-    ("minecraft:lodestone", 1226),
-    ("minecraft:crying_obsidian", 1227),
-    ("minecraft:blackstone", 1228),
-    ("minecraft:respawn_anchor", 1240),
-    ("minecraft:white_candle", 1242),
-    ("minecraft:orange_candle", 1243),
-    ("minecraft:magenta_candle", 1244),
-    ("minecraft:light_blue_candle", 1245),
-    ("minecraft:yellow_candle", 1246),
-    ("minecraft:lime_candle", 1247),
-    ("minecraft:pink_candle", 1248),
-    ("minecraft:gray_candle", 1249),
-    ("minecraft:light_gray_candle", 1250),
-    ("minecraft:cyan_candle", 1251),
-    ("minecraft:purple_candle", 1252),
-    ("minecraft:blue_candle", 1253),
-    ("minecraft:brown_candle", 1254),
-    ("minecraft:green_candle", 1255),
-    ("minecraft:red_candle", 1256),
-    ("minecraft:black_candle", 1257),
-    ("minecraft:echo_shard", 1267),
-    ("minecraft:brush", 1268),
-    ("minecraft:trial_key", 1328),
-    ("minecraft:ominous_trial_key", 1329),
-    ("minecraft:breeze_rod", 1332),
-];
+/// The tab of one flat `creative_tabs` row.
+fn json_entry_tab(value: &JsonValue) -> Option<CreativeTab> {
+    let JsonValue::Object(fields) = value else {
+        return None;
+    };
+    fields.iter().find_map(|(key, value)| match (key.as_str(), value) {
+        ("tab" | "tab_key", JsonValue::String(text)) => CreativeTab::from_key(text),
+        _ => None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(name: &str, id: i32) -> RegistryEntry {
+        RegistryEntry::new(name, id)
+    }
+
+    fn state_with(catalog: CreativeCatalog) -> CreativeInventoryState {
+        let mut state = CreativeInventoryState::default();
+        state.set_catalog(catalog);
+        state
+    }
+
+    #[test]
+    fn standalone_catalog_keeps_the_vanilla_tab_names_and_seed_items() {
+        let mut state = state_with(CreativeCatalog::builtin());
+        assert_eq!(CreativeTab::ALL.len(), 11);
+        assert_eq!(CreativeTab::BuildingBlocks.label(), "Building Blocks");
+        assert_eq!(CreativeTab::ToolsUtilities.label(), "Tools & Utilities");
+        assert_eq!(CreativeTab::FoodDrinks.label(), "Food & Drinks");
+        assert_eq!(CreativeTab::Redstone.label(), "Redstone Blocks");
+
+        // Building Blocks is populated without any host sync, and the first
+        // slot carries the real protocol id and a full stack.
+        assert_eq!(state.tab, CreativeTab::BuildingBlocks);
+        let building: Vec<_> = state.filtered_items().cloned().collect();
+        assert_eq!(building.len(), 1);
+        assert_eq!(building[0].name, "minecraft:stone");
+        assert_eq!(building[0].item_id, 1);
+        assert_eq!(building[0].count, 64);
+
+        // Search is the union of every tab, with real ids.
+        let _ = state.click(CreativeClick::Tab(CreativeTab::Search));
+        state.set_search("ender_eye");
+        let matches: Vec<_> = state.filtered_items().cloned().collect();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].name, "minecraft:ender_eye");
+        assert_eq!(matches[0].item_id, 1006);
+        state.set_search("cooked_beef");
+        assert_eq!(
+            state.filtered_items().next().map(|item| item.item_id),
+            Some(989)
+        );
+    }
+
+    #[test]
+    fn loaded_registries_classify_into_structural_tabs() {
+        let blocks = [
+            entry("minecraft:red_wool", 100),
+            entry("minecraft:light_blue_wool", 101),
+            entry("minecraft:light_blue_concrete", 102),
+            entry("minecraft:oak_planks", 103),
+            entry("minecraft:iron_ore", 104),
+            entry("minecraft:chest", 105),
+            entry("minecraft:redstone_wire", 106),
+            entry("minecraft:red_nether_bricks", 107),
+            entry("minecraft:water", 108),
+        ];
+        let items = [
+            entry("minecraft:red_wool", 100),
+            entry("minecraft:light_blue_concrete", 102),
+            entry("minecraft:oak_planks", 103),
+            entry("minecraft:iron_ore", 104),
+            entry("minecraft:chest", 105),
+            entry("minecraft:redstone_wire", 106),
+            entry("minecraft:red_nether_bricks", 107),
+            entry("minecraft:diamond_sword", 110),
+            entry("minecraft:diamond_pickaxe", 111),
+            entry("minecraft:cooked_beef", 112),
+            entry("minecraft:stick", 113),
+        ];
+        let catalog = CreativeCatalog::from_registries(&blocks, &items);
+
+        assert_eq!(
+            catalog.tab_of("minecraft:red_wool"),
+            Some(CreativeTab::ColoredBlocks)
+        );
+        assert_eq!(
+            catalog.tab_of("minecraft:light_blue_concrete"),
+            Some(CreativeTab::ColoredBlocks)
+        );
+        assert_eq!(
+            catalog.tab_of("minecraft:oak_planks"),
+            Some(CreativeTab::BuildingBlocks)
+        );
+        assert_eq!(
+            catalog.tab_of("minecraft:red_nether_bricks"),
+            Some(CreativeTab::BuildingBlocks),
+            "a dye-prefixed name outside the coloured families stays a building block"
+        );
+        assert_eq!(
+            catalog.tab_of("minecraft:iron_ore"),
+            Some(CreativeTab::NaturalBlocks)
+        );
+        assert_eq!(
+            catalog.tab_of("minecraft:chest"),
+            Some(CreativeTab::FunctionalBlocks)
+        );
+        assert_eq!(
+            catalog.tab_of("minecraft:redstone_wire"),
+            Some(CreativeTab::Redstone)
+        );
+        assert_eq!(
+            catalog.tab_of("minecraft:diamond_sword"),
+            Some(CreativeTab::Combat)
+        );
+        assert_eq!(
+            catalog.tab_of("minecraft:diamond_pickaxe"),
+            Some(CreativeTab::ToolsUtilities)
+        );
+        assert_eq!(
+            catalog.tab_of("minecraft:cooked_beef"),
+            Some(CreativeTab::FoodDrinks)
+        );
+        assert_eq!(
+            catalog.tab_of("minecraft:stick"),
+            Some(CreativeTab::Ingredients)
+        );
+        // The item registry decides membership: a block with no item form is
+        // never offered by the creative inventory.
+        assert_eq!(catalog.tab_of("minecraft:water"), None);
+        assert_eq!(catalog.len(), items.len());
+    }
+
+    #[test]
+    fn creative_tabs_asset_section_drives_the_catalog() {
+        let json = r#"{"creative_tabs": {"building_blocks": [{"name": "minecraft:oak_planks", "id": 36}], "tools_utilities": [{"name": "minecraft:diamond_pickaxe", "id": 832, "count": 1}]}}"#;
+        let catalog = CreativeCatalog::from_json(json).expect("creative_tabs section");
+        assert_eq!(catalog.len(), 2);
+        assert_eq!(
+            catalog.tab_of("minecraft:oak_planks"),
+            Some(CreativeTab::BuildingBlocks)
+        );
+        assert_eq!(
+            catalog.tab_of("minecraft:diamond_pickaxe"),
+            Some(CreativeTab::ToolsUtilities)
+        );
+        assert_eq!(
+            catalog.tab_items(CreativeTab::ToolsUtilities)
+                .next()
+                .map(|item| (item.item_id, item.count)),
+            Some((832, 1))
+        );
+
+        // A flat row list works too, and an artifact without the section is "no
+        // data" rather than an empty catalog.
+        let flat = r#"{"creative_tabs": [{"tab": "food_drinks", "name": "minecraft:cooked_beef", "id": 989}]}"#;
+        assert_eq!(
+            CreativeCatalog::from_json(flat).and_then(|c| c.tab_of("minecraft:cooked_beef")),
+            Some(CreativeTab::FoodDrinks)
+        );
+        assert!(CreativeCatalog::from_json(r#"{"biome_visuals": {"count": 1}}"#).is_none());
+        assert!(CreativeCatalog::from_json("not json").is_none());
+    }
+
+    #[test]
+    fn installed_catalog_is_the_default_for_new_states() {
+        let blocks = [entry("minecraft:oak_planks", 36)];
+        set_creative_registry_catalog(&blocks, &blocks);
+        let state = CreativeInventoryState::default();
+        assert!(state
+            .catalog()
+            .items()
+            .any(|item| item.name == "minecraft:oak_planks" && item.item_id == 36));
+        clear_creative_catalog();
+        assert!(creative_catalog()
+            .items()
+            .any(|item| item.name == "minecraft:stone"));
+    }
+
+    #[test]
+    fn search_deduplicates_items_that_sit_in_several_tabs() {
+        let mut catalog = CreativeCatalog::new();
+        catalog.push(CreativeTab::Ingredients, "minecraft:ender_pearl", 993, 16);
+        catalog.push(CreativeTab::Combat, "minecraft:ender_pearl", 993, 16);
+        let mut state = state_with(catalog);
+        let _ = state.click(CreativeClick::Tab(CreativeTab::Search));
+        state.set_search("ender_pearl");
+        assert_eq!(state.filtered_items().count(), 1);
+    }
+}
