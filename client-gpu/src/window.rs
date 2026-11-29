@@ -272,8 +272,11 @@ const DEATH_FOV_MAX_TICKS: f32 = 20.0;
 const DEATH_FOV_DIVISOR_SCALE: f32 = 500.0;
 /// Vanilla `Entity.turn`'s pitch limit (`Mth.clamp(xRot, -90.0F, 90.0F)`).
 const VANILLA_PITCH_LIMIT_DEG: f32 = 90.0;
-/// Vanilla `Options.screenEffectScale` default — `1.0` keeps the full
-/// `getFieldOfViewModifier` swing, `0.0` pins the setting FOV.
+/// Vanilla `Options.fovEffectScale` default — the accessibility percent slider
+/// `Options.<init>` registers as `Codec.doubleRange(0.0, 1.0)` with a `dconst_1`
+/// default (`Options.java:1046`). `1.0` keeps the full `getFieldOfViewModifier`
+/// swing, `0.0` pins the setting FOV. Not `Options.screenEffectScale`
+/// (`Options.java:1027`), which feeds the nausea overlay instead.
 const DEFAULT_FOV_EFFECT_SCALE: f32 = 1.0;
 /// Vanilla `GameRenderer.bobHurt` peak tilt (`f * 14.0F`).
 const HURT_TILT_PEAK_DEG: f32 = 14.0;
@@ -705,7 +708,7 @@ pub enum CameraMode {
 /// pull-in and the death zoom). Rows run in the bytecode's order: creative
 /// flight, the movement-speed attribute (speed/slowness and sprint), an
 /// in-progress bow draw, the first-person spyglass, then the
-/// `screenEffectScale` lerp.
+/// `fovEffectScale` lerp.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FovModifierInputs {
     /// `Abilities.flying` — the creative-flight `*1.1`.
@@ -722,7 +725,8 @@ pub struct FovModifierInputs {
     pub bow_drawn: bool,
     /// First-person spyglass scope.
     pub spyglass_scoped: bool,
-    /// `Options.screenEffectScale`; the modifier is lerped from `1.0`.
+    /// `Options.fovEffectScale`; the modifier is lerped from `1.0`, so a
+    /// `0.0` slider pins the setting FOV.
     pub fov_effect_scale: f32,
     /// `Camera.getFluidInCamera()` is water or lava — `GameRenderer.getFov`
     /// scales the FOV by `6/7` for either.
@@ -750,7 +754,7 @@ impl Default for FovModifierInputs {
 /// Ordered `FovPipeline`: `AbstractClientPlayer.getFieldOfViewModifier`
 /// followed by `GameRenderer`'s screen-effect lerp. Every row multiplies
 /// into the running modifier; a scoped spyglass returns `0.1` before any
-/// other row — vanilla returns it ahead of the `screenEffectScale` lerp, so
+/// other row — vanilla returns it ahead of the `fovEffectScale` lerp, so
 /// the accessibility scale never softens the scope — and the final
 /// `Mth.lerp(fovEffectScale, 1.0, modifier)` folds the scale in so `0.0`
 /// leaves the FOV untouched.
@@ -794,7 +798,7 @@ fn compute_vanilla_fov_modifier(inputs: &FovModifierInputs) -> f32 {
 }
 
 /// `GameRenderer.getFov`'s `6/7` water/lava pull-in, folded through
-/// `Options.screenEffectScale` so `0.0` leaves the setting FOV alone.
+/// `Options.fovEffectScale` so `0.0` leaves the setting FOV alone.
 fn vanilla_fluid_fov_modifier(submerged: bool, fov_effect_scale: f32) -> f32 {
     if !submerged {
         return 1.0;
@@ -20346,7 +20350,7 @@ mod viewmodel_wiring_tests {
 
     /// Vanilla `AbstractClientPlayer.getFieldOfViewModifier` rows, in order:
     /// normal, sprint (the speed attribute's `+0.3` modifier), speed/slowness,
-    /// bow draw, scoped spyglass, then the `screenEffectScale` lerp — plus the
+    /// bow draw, scoped spyglass, then the `fovEffectScale` lerp — plus the
     /// two `GameRenderer.getFov` terms the modifier does not carry (water/lava
     /// and the death zoom) and the per-tick smoothing.
     #[test]
@@ -20454,7 +20458,7 @@ mod viewmodel_wiring_tests {
         assert!((sprint_nan_base - 1.15).abs() < 1e-6);
 
         // Water and lava share `GameRenderer.getFov`'s `6/7` pull-in, folded
-        // through `screenEffectScale`.
+        // through `fovEffectScale`.
         assert!((vanilla_fluid_fov_modifier(false, 1.0) - 1.0).abs() < 1e-6);
         assert!((vanilla_fluid_fov_modifier(true, 1.0) - WATER_FOV_MODIFIER).abs() < 1e-6);
         assert!((vanilla_fluid_fov_modifier(true, 0.0) - 1.0).abs() < 1e-6);
