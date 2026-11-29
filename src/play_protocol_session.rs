@@ -366,7 +366,12 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
     let mut sent: std::collections::HashSet<(i32, i32)> = std::collections::HashSet::new();
     let mut gen: GenSources = GenSources::new();
     let view = client_view.clamp(2, live_view_distance());
-    let mut chunk_ack = connection_limits::chunk_feedback(window_batch(view));
+    // Vanilla `PlayerChunkSender` seeds `desiredChunksPerTick` at 9.0: the
+    // first batches trickle at nine chunks a tick until the client's first
+    // Chunk Batch Received raises (or lowers) the pace. `set_window` only
+    // widens the ceiling — it never lifts the seeded rate.
+    let mut chunk_ack = ChunkFeedback::new(VANILLA_SEED_CHUNKS_PER_TICK);
+    connection_limits::set_chunk_feedback_window(&mut chunk_ack, window_batch(view));
     let mut chunk_delivery = connection_limits::ChunkDelivery::default();
     let initial_window = initial_chunk_window(sx, sz);
     // vanilla: a returning player resumes where they logged out — the chunk window,
@@ -530,11 +535,7 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
     // files rather than the single `header` key some forks expose.
     {
         let book = player_recipe_book(player_uuid);
-        let _ = send_packet(
-            &mut s,
-            0x77,
-            encode_update_recipes(&update_recipes_entries()),
-        );
+        let _ = send_packet(&mut s, 0x77, update_recipes_body());
         let init = UpdateRecipesBook {
             action: RecipeBookAction::Init,
             settings: book.settings,

@@ -3249,6 +3249,7 @@ fn respawn_target_block(dim: DimId, target: &SpawnTarget) -> (i32, i32, i32) {
 /// to the next one, because vanilla's `Optional::map` on a matched block decides
 /// the respawn already. `None` is `Optional.empty()`: the caller respawns at the
 /// world spawn and sends `NO_RESPAWN_BLOCK_AVAILABLE`.
+#[cfg(all(test, megu_vanilla_data))]
 fn resolve_respawn_stand(target: &SpawnTarget) -> Option<RespawnStand> {
     resolve_respawn_stand_for(target, 0)
 }
@@ -7547,6 +7548,11 @@ fn play_reconfigure_exchange(
     true
 }
 
+/// Vanilla `PlayerChunkSender` seeds `desiredChunksPerTick` at 9.0: a fresh
+/// `ChunkFeedback` starts at this pace and `set_window` only widens the
+/// ceiling — the client's first Chunk Batch Received then sets the real rate.
+const VANILLA_SEED_CHUNKS_PER_TICK: usize = 9;
+
 /// The number of chunks the current view window can hold: the exact count of
 /// the vanilla rounded-square tracking region (d=2 → 45, not 25).
 fn window_batch(view: i32) -> usize {
@@ -10073,7 +10079,8 @@ fn switch_client_dimension(
     drop(seen);
     *me.in_portal.lock().unwrap_or_else(|e| e.into_inner()) = false;
     *me.fall_from.lock().unwrap_or_else(|e| e.into_inner()) = target.1;
-    *ack = connection_limits::chunk_feedback(window_batch(view));
+    *ack = ChunkFeedback::new(VANILLA_SEED_CHUNKS_PER_TICK);
+    connection_limits::set_chunk_feedback_window(ack, window_batch(view));
     let gm = *me.gm.lock().unwrap_or_else(|e| e.into_inner());
     let mut rp = spawn_info_dim(new_dim, gm);
     rp.push(0x03); // data_kept: keep inventory and attributes across the move
@@ -14268,37 +14275,488 @@ fn player_recipe_book(uuid: [u8; 16]) -> PlayerRecipeBook {
         .clone()
 }
 
-/// The server's stonecutting universe as 0x77 `RecipeHolder` entries —
-/// `wm_stonecut_recipes` is also the table the live stonecutter menu cuts
-/// against, so the recipe list and the menu agree. Datapack crafting/smelting
-/// recipes do not carry their ResourceLocation ids in memory yet, so only the
-/// built-in stonecutting set is listed here.
-fn update_recipes_entries() -> Vec<RbsRecipeEntry> {
-    let mut entries = Vec::new();
-    let mut inputs: Vec<String> = WM_STONECUT.iter().map(|(n, _)| n.to_string()).collect();
-    for prefix in WM_COPPER_PREFIXES {
-        inputs.push(format!("{prefix}copper_block"));
-        inputs.push(format!("{prefix}cut_copper"));
+// ---------- 0x77 UpdateRecipes: data-driven recipe sync ----------
+//
+// Vanilla's `PlayerList.placeNewPlayer` sends `ClientboundUpdateRecipesPacket`
+// with every recipe the `RecipeManager` loaded, keyed by ResourceLocation. The
+// typed registry keeps gameplay facts but not every file's id (stonecutting
+// and smithing store `Vec`s, crafting shaped/shapeless live in the lossy
+// `JsonRecipe`), so the wire entries are encoded straight from the same recipe
+// files `reload_datapacks` feeds `read_entry`, in the same load order — the
+// vanilla JAR base pack first when `datapacks/vanilla` is absent, then the
+// enabled packs in `datapack_order` rank. A later file's id replaces an
+// earlier one, matching `RecipeManager`'s map.
+
+/// `crafting_special_*` serializer ids in vanilla 1.21.1
+/// `minecraft:recipe_serializer` registry order — the payload's serializer
+/// field for every `czn` SimpleCraftingRecipeSerializer type
+/// (`crafting_decorated_pot`, id 22, shares the lone-category shape and is
+/// matched by name).
+const RBS_SPECIAL_SERIALIZERS: &[&str] = &[
+    "crafting_special_armordye",        // 2
+    "crafting_special_bookcloning",     // 3
+    "crafting_special_mapcloning",      // 4
+    "crafting_special_mapextending",    // 5
+    "crafting_special_firework_rocket", // 6
+    "crafting_special_firework_star",   // 7
+    "crafting_special_firework_star_fade", // 8
+    "crafting_special_tippedarrow",     // 9
+    "crafting_special_bannerduplicate", // 10
+    "crafting_special_shielddecoration",// 11
+    "crafting_special_shulkerboxcoloring", // 12
+    "crafting_special_suspiciousstew",  // 13
+    "crafting_special_repairitem",      // 14
+];
+
+/// `cyo` CraftingBookCategory ordinal for a recipe JSON `category` string;
+/// `misc` (3) is the codec default and the fail-safe for unknown spellings.
+fn rbs_crafting_category(json: &J) -> i32 {
+    match json.get("category").map_or("", J::str) {
+        "building" => 0,
+        "redstone" => 1,
+        "equipment" => 2,
+        _ => 3,
     }
-    for input in inputs {
-        let Some(input_item) = name_to_item(&input) else {
+}
+
+/// `cyn` CookingBookCategory ordinal: 0 food, 1 blocks, 2 misc — the only
+/// three values the 1.21.1 enum carries.
+fn rbs_cooking_category(json: &J) -> i32 {
+    match json.get("category").map_or("", J::str) {
+        "food" => 0,
+        "blocks" => 1,
+        _ => 2,
+    }
+}
+
+/// One stack alternative inside an `Ingredient`: a bare `"ns:id"` or
+/// `{"item": ...}` resolves to a single stack, `{"tag": ...}`/`"#tag"` expands
+/// to every member stack the loaded `item` tags know. Unresolvable specs
+/// contribute nothing — a slot that ends up empty fails the recipe closed,
+/// the same verdict the datapack loader reaches.
+fn rbs_item_stack(spec: &str, out: &mut RbsIngredient) {
+    if let Some(item) = name_to_item(dp_bare_id(spec.trim())) {
+        out.push(RbsSlot::simple(item as i32, 1));
+    }
+}
+
+fn rbs_tag_stacks(tag: &str, out: &mut RbsIngredient) {
+    for name in datapack_tag_members("item", &dp_norm_id(tag)) {
+        if let Some(item) = name_to_item(&name) {
+            out.push(RbsSlot::simple(item as i32, 1));
+        }
+    }
+}
+
+fn rbs_ingredient_spec_into(j: &J, out: &mut RbsIngredient) {
+    match j {
+        J::Arr(alternatives) => {
+            for alt in alternatives {
+                rbs_ingredient_spec_into(alt, out);
+            }
+        }
+        J::Str(s) => {
+            let s = s.trim();
+            if let Some(tag) = s.strip_prefix('#') {
+                rbs_tag_stacks(tag, out);
+            } else if !s.is_empty() {
+                rbs_item_stack(s, out);
+            }
+        }
+        J::Obj(_) => {
+            if let Some(tag) = j.get("tag") {
+                let tag = tag.str().trim_start_matches('#');
+                if !tag.is_empty() {
+                    rbs_tag_stacks(tag, out);
+                }
+            } else {
+                let item = j.get("item").map_or("", J::str);
+                if !item.is_empty() {
+                    rbs_item_stack(item, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// One JSON `Ingredient` (single spec or array of alternatives) → the wire's
+/// stack list.
+fn rbs_json_ingredient(j: &J) -> RbsIngredient {
+    let mut out = Vec::new();
+    rbs_ingredient_spec_into(j, &mut out);
+    out
+}
+
+fn rbs_write_json_ingredient(out: &mut Vec<u8>, j: &J) {
+    let ingredient = rbs_json_ingredient(j);
+    rbs_write_ingredient(out, &ingredient);
+}
+
+/// `result` → the required result stack: `{"id"|"item", "count"}` or a bare
+/// `"ns:id"` with an optional top-level `count`. `None` drops the recipe —
+/// vanilla refuses the same files.
+fn rbs_result_slot(json: &J) -> Option<RbsSlot> {
+    let result = json.get("result")?;
+    let (name, count) = match result {
+        J::Str(s) => (s.trim().to_owned(), dpj_i32(json, "count")),
+        J::Obj(_) => {
+            let name = result
+                .get("id")
+                .or_else(|| result.get("item"))
+                .map_or("", J::str);
+            (
+                name.to_owned(),
+                dpj_i32(result, "count").max(dpj_i32(json, "count")),
+            )
+        }
+        _ => return None,
+    };
+    let item = name_to_item(dp_bare_id(&name))?;
+    Some(RbsSlot::simple(item as i32, count.clamp(1, 99)))
+}
+
+fn rbs_write_result(out: &mut Vec<u8>, json: &J) -> Option<()> {
+    let slot = rbs_result_slot(json)?;
+    rbs_write_slot(out, &slot);
+    Some(())
+}
+
+/// `crafting_shaped` payload: group, category, width, height, `width*height`
+/// row-major ingredients, result, `show_notification`. A pattern cell whose
+/// char has no `key` entry drops the recipe — vanilla's codec fails the same
+/// file.
+fn rbs_write_shaped(json: &J, out: &mut Vec<u8>) -> Option<()> {
+    write_str(out, &dpj_str(json, "group"));
+    write_varint(out, i64::from(rbs_crafting_category(json)));
+    // `pattern` is a list of row strings; the codec also takes one bare
+    // string as a single row.
+    let rows: Vec<&str> = match json.get("pattern") {
+        Some(J::Str(row)) => vec![row.as_str()],
+        Some(J::Arr(list))
+            if !list.is_empty() && list.iter().all(|row| matches!(row, J::Str(_))) =>
+        {
+            list.iter().map(J::str).collect()
+        }
+        _ => return None,
+    };
+    let width = rows.iter().map(|row| row.chars().count()).max()?;
+    let height = rows.len();
+    if width == 0 || width > 8 || height > 8 {
+        return None;
+    }
+    write_varint(out, width as i64);
+    write_varint(out, height as i64);
+    let mut keys: HashMap<char, &J> = HashMap::new();
+    if let Some(J::Obj(pairs)) = json.get("key") {
+        for (k, v) in pairs {
+            let mut chars = k.chars();
+            if let (Some(c), None) = (chars.next(), chars.next()) {
+                keys.insert(c, v);
+            }
+        }
+    }
+    for row in rows {
+        let cells: Vec<char> = row.chars().collect();
+        for x in 0..width {
+            let ch = cells.get(x).copied().unwrap_or(' ');
+            if ch == ' ' {
+                write_varint(out, 0);
+                continue;
+            }
+            rbs_write_json_ingredient(out, keys.get(&ch)?);
+        }
+    }
+    rbs_write_result(out, json)?;
+    out.push(crate::json::jbool(json, "show_notification", true) as u8);
+    Some(())
+}
+
+/// `crafting_shapeless` payload: group, category, ingredient list, result —
+/// no notification byte (the 1.21.1 codec does not carry one here).
+fn rbs_write_shapeless(json: &J, out: &mut Vec<u8>) -> Option<()> {
+    write_str(out, &dpj_str(json, "group"));
+    write_varint(out, i64::from(rbs_crafting_category(json)));
+    let ingredients = json.get("ingredients").and_then(J::as_arr)?;
+    if ingredients.is_empty() || ingredients.len() > 256 {
+        return None;
+    }
+    write_varint(out, ingredients.len() as i64);
+    for ingredient in ingredients {
+        rbs_write_json_ingredient(out, ingredient);
+    }
+    rbs_write_result(out, json)?;
+    Some(())
+}
+
+/// The shared `czm` SimpleCookingSerializer payload: group, category,
+/// ingredient, result, experience (f32 BE), cooking time — the codec's
+/// `cookingtime` default is 200 for every kind.
+fn rbs_write_cooking(json: &J, out: &mut Vec<u8>) -> Option<()> {
+    write_str(out, &dpj_str(json, "group"));
+    write_varint(out, i64::from(rbs_cooking_category(json)));
+    let ingredient = json.get("ingredient")?;
+    let slots = rbs_json_ingredient(ingredient);
+    if slots.is_empty() {
+        return None;
+    }
+    rbs_write_ingredient(out, &slots);
+    rbs_write_result(out, json)?;
+    let experience = crate::json::jf32(json, "experience", 0.0);
+    out.extend_from_slice(&experience.to_be_bytes());
+    let time = dpj_i32(json, "cookingtime");
+    write_varint(out, i64::from(if time > 0 { time } else { 200 }));
+    Some(())
+}
+
+/// `stonecutting` payload: group, ingredient, result.
+fn rbs_write_stonecutting(json: &J, out: &mut Vec<u8>) -> Option<()> {
+    write_str(out, &dpj_str(json, "group"));
+    let ingredient = json.get("ingredient")?;
+    let slots = rbs_json_ingredient(ingredient);
+    if slots.is_empty() {
+        return None;
+    }
+    rbs_write_ingredient(out, &slots);
+    rbs_write_result(out, json)?;
+    Some(())
+}
+
+/// `smithing_transform`/`smithing_trim` payload: template, base, addition —
+/// plus the result stack for transform only.
+fn rbs_write_smithing(json: &J, with_result: bool, out: &mut Vec<u8>) -> Option<()> {
+    for key in ["template", "base", "addition"] {
+        rbs_write_ingredient(out, &rbs_json_ingredient(json.get(key)?));
+    }
+    if with_result {
+        rbs_write_result(out, json)?;
+    }
+    Some(())
+}
+
+/// One recipe file body → `(serializer_id, payload)` for its 0x77 entry, or
+/// `None` for a `type` this protocol does not model (custom/datapack-only
+/// recipes the client has no serializer for) or a malformed file.
+fn rbs_encode_recipe(body: &str) -> Option<(i32, Vec<u8>)> {
+    let json = jparse(body.as_bytes())?;
+    let r#type = dp_bare_id(json.get("type").map_or("", J::str));
+    let serializer = match r#type {
+        "crafting_shaped" => 0,
+        "crafting_shapeless" => 1,
+        "smelting" => 15,
+        "blasting" => 16,
+        "smoking" => 17,
+        "campfire_cooking" => 18,
+        "stonecutting" => 19,
+        "smithing_transform" | "smithing" => 20,
+        "smithing_trim" => 21,
+        "crafting_decorated_pot" => 22,
+        special if special.starts_with("crafting_special_") => {
+            RBS_SPECIAL_SERIALIZERS
+                .iter()
+                .position(|&name| name == special)? as i32
+                + 2
+        }
+        _ => return None,
+    };
+    let mut payload = Vec::new();
+    match r#type {
+        "crafting_shaped" => rbs_write_shaped(&json, &mut payload)?,
+        "crafting_shapeless" => rbs_write_shapeless(&json, &mut payload)?,
+        "smelting" | "blasting" | "smoking" | "campfire_cooking" => {
+            rbs_write_cooking(&json, &mut payload)?
+        }
+        "stonecutting" => rbs_write_stonecutting(&json, &mut payload)?,
+        "smithing_transform" | "smithing" => rbs_write_smithing(&json, true, &mut payload)?,
+        "smithing_trim" => rbs_write_smithing(&json, false, &mut payload)?,
+        _ => write_varint(&mut payload, i64::from(rbs_crafting_category(&json))),
+    }
+    Some((serializer, payload))
+}
+
+/// `data/<ns>/(recipe|recipes)/<rel>.json` → the recipe's ResourceLocation
+/// (`<ns>:<rel>`); `None` for every other pack path.
+fn rbs_recipe_id(path: &str) -> Option<String> {
+    let (_, path) = path.split_once('/')?;
+    let (ns, path) = path.split_once('/')?;
+    let (kind, rel) = path.split_once('/')?;
+    if kind != "recipe" && kind != "recipes" {
+        return None;
+    }
+    let rel = rel.strip_suffix(".json")?;
+    Some(format!("{ns}:{rel}"))
+}
+
+/// The recipe slice of `directory_datapack_entries`: only
+/// `data/<ns>/(recipe|recipes)/**/*.json`, so a join does not re-read
+/// functions, tags and worldgen.
+fn datapack_recipe_file_entries(base: &std::path::Path) -> Vec<(String, String)> {
+    let mut files = Vec::new();
+    let Ok(namespaces) = std::fs::read_dir(base.join("data")) else {
+        return files;
+    };
+    for ns in namespaces.flatten() {
+        let Ok(ns_type) = ns.file_type() else {
             continue;
         };
-        for (item, count) in wm_stonecut_recipes(&input) {
-            let Some(out_name) = item_to_name(item) else {
+        if !ns_type.is_dir() {
+            continue;
+        }
+        let Ok(kinds) = std::fs::read_dir(ns.path()) else {
+            continue;
+        };
+        for kind_dir in kinds.flatten() {
+            let Ok(kind_type) = kind_dir.file_type() else {
                 continue;
             };
-            entries.push(RbsRecipeEntry {
-                id: format!("minecraft:{out_name}_from_{input}_stonecutting"),
-                recipe: RbsRecipe::Stonecutting {
-                    group: String::new(),
-                    ingredient: vec![RbsSlot::simple(input_item as i32, 1)],
-                    result: RbsSlot::simple(item as i32, i32::from(count)),
-                },
-            });
+            if !kind_type.is_dir() {
+                continue;
+            }
+            let kind = kind_dir.file_name();
+            let Some(kind) = kind.to_str() else {
+                continue;
+            };
+            if kind != "recipe" && kind != "recipes" {
+                continue;
+            }
+            let mut dirs = vec![kind_dir.path()];
+            while let Some(dir) = dirs.pop() {
+                let Ok(entries) = std::fs::read_dir(dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let Ok(entry_type) = entry.file_type() else {
+                        continue;
+                    };
+                    let path = entry.path();
+                    if entry_type.is_dir() {
+                        dirs.push(path);
+                    } else if entry_type.is_file()
+                        && path.extension().is_some_and(|ext| ext == "json")
+                    {
+                        files.push(path);
+                    }
+                }
+            }
+        }
+    }
+    files.sort_unstable();
+    files
+        .into_iter()
+        .filter_map(|file| {
+            let rel = file.strip_prefix(base).ok()?.to_str()?.replace('\\', "/");
+            let body = std::fs::read_to_string(&file).ok()?;
+            Some((rel, body))
+        })
+        .collect()
+}
+
+/// Every enabled datapack's recipe files as `(entry-path, body)` in the same
+/// order `reload_datapacks` feeds `read_entry`: the vanilla JAR base pack
+/// first when `datapacks/vanilla` is absent, then the enabled packs in
+/// `datapack_order` rank.
+fn update_recipe_files() -> Vec<(String, String)> {
+    let base = std::path::Path::new(DATAPACK_DIRECTORY);
+    let disabled = disabled_datapacks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let mut sources = datapack_sources(base);
+    {
+        let order = datapack_order()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rank: HashMap<&str, usize> = order
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (name.as_str(), i))
+            .collect();
+        sources.sort_by_key(|(name, _, _)| {
+            rank.get(name.as_str()).copied().unwrap_or(usize::MAX)
+        });
+    }
+    let mut files = Vec::new();
+    if !base.join("vanilla").is_dir() {
+        if let Some(data) = vanilla_jar_data() {
+            for path in data.list_prefix("minecraft/recipe") {
+                if let Some(body) = data
+                    .read_data_entry(path)
+                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                {
+                    files.push((format!("data/{path}"), body.to_owned()));
+                }
+            }
+        }
+    }
+    for (name, path, zip) in sources {
+        if disabled.contains(&name) {
+            continue;
+        }
+        if zip {
+            if let Some(entries) = zip_datapack_file_entries(&path) {
+                for (entry_path, body) in entries {
+                    if rbs_recipe_id(&entry_path).is_none() {
+                        continue;
+                    }
+                    if let Ok(body) = std::str::from_utf8(&body) {
+                        files.push((entry_path, body.to_owned()));
+                    }
+                }
+            }
+        } else {
+            files.extend(datapack_recipe_file_entries(&path));
+        }
+    }
+    files
+}
+
+/// The server's recipe universe as 0x77 `RecipeHolder` entries: `(id,
+/// serializer, payload)` sorted by id, later datapack files winning per id.
+/// Empty when no datapack source carries recipes (a minimal unit-test tree).
+fn update_recipes_entries() -> std::collections::BTreeMap<String, (i32, Vec<u8>)> {
+    let mut entries = std::collections::BTreeMap::new();
+    for (path, body) in update_recipe_files() {
+        let Some(id) = rbs_recipe_id(&path) else {
+            continue;
+        };
+        if let Some((serializer, payload)) = rbs_encode_recipe(&body) {
+            entries.insert(id, (serializer, payload));
         }
     }
     entries
+}
+
+/// S2C 0x77 `ClientboundUpdateRecipesPacket` payload: VarInt count, then per
+/// entry the id, the `minecraft:recipe_serializer` registry id, and that
+/// serializer's payload bytes.
+fn encode_update_recipes_wire(
+    entries: &std::collections::BTreeMap<String, (i32, Vec<u8>)>,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_varint(&mut out, entries.len() as i64);
+    for (id, (serializer, payload)) in entries {
+        write_str(&mut out, id);
+        write_varint(&mut out, i64::from(*serializer));
+        out.extend_from_slice(payload);
+    }
+    out
+}
+
+/// The 0x77 body, rebuilt only when a datapack publish bumps
+/// `CONTENT_REVISION` — the file walk + JSON parse runs once per reload, not
+/// once per join.
+fn update_recipes_body() -> Vec<u8> {
+    static CACHE: OnceLock<Mutex<(u64, Vec<u8>)>> = OnceLock::new();
+    let revision = CONTENT_REVISION.load(Ordering::Acquire);
+    let mut cache = CACHE
+        .get_or_init(|| Mutex::new((u64::MAX, Vec::new())))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if cache.0 != revision {
+        cache.1 = encode_update_recipes_wire(&update_recipes_entries());
+        cache.0 = revision;
+    }
+    cache.1.clone()
 }
 
 /// The craft-grid recipes `handlePlaceRecipe` can lay out — a bounded set that
@@ -20178,6 +20636,50 @@ mod connection_limits_wire_tests {
             radius: 0,
         };
         assert_eq!(smaller.leaving(Some(window), &sent).len(), 2);
+    }
+
+    #[test]
+    fn chunk_feedback_seeds_the_vanilla_nine_per_tick_pace_and_backpressures() {
+        // `PlayerChunkSender` opens at 9.0 chunks/tick; `set_window` widens the
+        // ceiling without lifting the seeded rate.
+        let mut feedback = ChunkFeedback::new(VANILLA_SEED_CHUNKS_PER_TICK);
+        connection_limits::set_chunk_feedback_window(&mut feedback, window_batch(10));
+        assert_eq!(feedback.batch_size(), VANILLA_SEED_CHUNKS_PER_TICK);
+
+        let window = ChunkWindow {
+            center: (0, 0),
+            radius: 2,
+        };
+        let sent = HashSet::new();
+        let now = Instant::now();
+        // First batch is ungated (no ack seen yet) and trickles at the seed.
+        let mut delivery = connection_limits::ChunkDelivery::default();
+        let first = delivery.next_batch(window, &sent, 0.0, &feedback, 0);
+        assert_eq!(first.len(), VANILLA_SEED_CHUNKS_PER_TICK);
+        feedback.sent_batch(now, first.len());
+
+        // The client acks once, then the next batch must pause until its ack —
+        // backpressure, never a disconnect.
+        feedback.acknowledge(&30.0f32.to_be_bytes()).unwrap();
+        let second = delivery.next_batch(window, &sent, 0.0, &feedback, 1);
+        assert_eq!(second.len(), 30);
+        feedback.sent_batch(now, second.len());
+        assert!(feedback.awaiting());
+        for tick in 2..10 {
+            assert!(
+                delivery
+                    .next_batch(window, &sent, 0.0, &feedback, tick)
+                    .is_empty(),
+                "an unacknowledged batch pauses sending at tick {tick}"
+            );
+        }
+        feedback.acknowledge(&30.0f32.to_be_bytes()).unwrap();
+        assert!(
+            !delivery
+                .next_batch(window, &sent, 0.0, &feedback, 10)
+                .is_empty(),
+            "the ack reopens the gate"
+        );
     }
 
     #[test]
@@ -29487,10 +29989,11 @@ mod audit1_finish_tests {
         let head = (x, y, z);
         let foot = (x, y, z + 1);
         // A stone field so the blast has a crater to draw its fire rolls from,
-        // with one obsidian shelf that survives at power 5. The floor layer
-        // (y-1) is part of the field: without it the "crater" has no solid
-        // floor for fire to sit on and the floor-beside-the-shelf assert reads
-        // untouched air.
+        // with one obsidian shelf that survives at power 5. The obsidian floor
+        // (y-2) is blast-proof, so every destroyed cell on the field's bottom
+        // layer (y-1) sits on a solid-render block — vanilla's fire tail only
+        // lights a removed cell directly above `isSolidRender`, and without a
+        // surviving floor every candidate reads air beneath it.
         for dx in -3..=3 {
             for dy in -1..=2 {
                 for dz in -3..=3 {
@@ -29498,11 +30001,19 @@ mod audit1_finish_tests {
                 }
             }
         }
+        for dx in -3..=3 {
+            for dz in -3..=3 {
+                set_block_dim(dim, x + dx, y - 2, z + dz, obsidian);
+            }
+        }
         let shelf = (x + 2, y, z);
         set_block_dim(dim, shelf.0, shelf.1 - 1, shelf.2, obsidian);
         set_block_dim(dim, head.0, head.1, head.2, bed);
         set_block_dim(dim, foot.0, foot.1, foot.2, bed);
 
+        // The blast raycast seed and every fire roll draw from the shared
+        // world stream; seeding pins both under `world_guard`.
+        world_rng::seed(9);
         explode_nonworking_bed(dim, head, foot, x, y, z);
 
         assert_eq!(
@@ -31024,5 +31535,220 @@ mod portal_entity_and_sleep_rule_tests {
         // Above 100 the night is never skipped, however many are in bed.
         assert!(!sleep_skip_allowed(4, 4, 101));
         assert!(!sleep_skip_allowed(4, 4, 1_000));
+    }
+}
+
+#[cfg(test)]
+mod update_recipes_wire_tests {
+    use super::*;
+
+    /// One recipe file body through the production encoder and back through
+    /// the test codec (`rbs_read_recipe_entry` pins the same wire shape the
+    /// 1.21.1 client decodes).
+    fn decode_entry(id: &str, body: &str) -> RbsRecipeEntry {
+        let (serializer, payload) = rbs_encode_recipe(body).expect("recipe encodes");
+        let mut wire = Vec::new();
+        write_str(&mut wire, id);
+        write_varint(&mut wire, i64::from(serializer));
+        wire.extend_from_slice(&payload);
+        let mut b: &[u8] = &wire;
+        rbs_read_recipe_entry(&mut b).expect("wire decodes")
+    }
+
+    #[test]
+    fn shaped_recipes_encode_group_category_pattern_result_and_notification() {
+        let entry = decode_entry(
+            "test:gemforge",
+            r###"{"type":"minecraft:crafting_shaped","group":"test",
+                "category":"equipment","pattern":["##"," #"],
+                "key":{"#":{"item":"minecraft:diamond_block"}},
+                "result":{"id":"minecraft:emerald","count":4},
+                "show_notification":false}"###,
+        );
+        let RbsRecipe::Shaped {
+            group,
+            category,
+            width,
+            height,
+            ingredients,
+            result,
+            show_notification,
+        } = entry.recipe
+        else {
+            panic!("expected shaped, got {:?}", entry.recipe);
+        };
+        assert_eq!(group, "test");
+        assert_eq!((category, width, height), (2, 2, 2));
+        assert_eq!(ingredients.len(), 4);
+        // Row-major: "##"/" #" leaves the bottom-left cell empty.
+        assert!(ingredients[2].is_empty());
+        let diamond = name_to_item("minecraft:diamond_block").unwrap() as i32;
+        assert_eq!(ingredients[0][0].item_id, diamond);
+        assert_eq!(result.item_id, name_to_item("minecraft:emerald").unwrap() as i32);
+        assert_eq!(result.count, 4);
+        assert!(!show_notification);
+    }
+
+    #[test]
+    fn shapeless_recipes_encode_the_ingredient_list_without_a_notification_byte() {
+        let entry = decode_entry(
+            "test:blend",
+            r#"{"type":"minecraft:crafting_shapeless","category":"building",
+                "ingredients":[{"item":"minecraft:coal"},{"item":"minecraft:stick"}],
+                "result":{"id":"minecraft:torch","count":4}}"#,
+        );
+        let RbsRecipe::Shapeless {
+            category,
+            ingredients,
+            result,
+            ..
+        } = entry.recipe
+        else {
+            panic!("expected shapeless, got {:?}", entry.recipe);
+        };
+        assert_eq!(category, 0);
+        assert_eq!(ingredients.len(), 2);
+        assert_eq!(result.count, 4);
+        // The shapeless codec carries no notification byte: if one were
+        // written, `rbs_read_recipe_entry` would leave it unread and the
+        // remainder check in `update_recipes_entries_covers_*` would fail.
+    }
+
+    #[test]
+    fn cooking_recipes_encode_experience_and_cooking_time() {
+        for (kind, expected) in [
+            ("smelting", 15),
+            ("blasting", 16),
+            ("smoking", 17),
+            ("campfire_cooking", 18),
+        ] {
+            let body = format!(
+                r#"{{"type":"minecraft:{kind}","category":"food",
+                    "ingredient":{{"item":"minecraft:beef"}},
+                    "result":{{"id":"minecraft:cooked_beef","count":1}},
+                    "experience":0.35,"cookingtime":100}}"#
+            );
+            let (serializer, _) = rbs_encode_recipe(&body).unwrap();
+            assert_eq!(serializer, expected, "{kind}");
+            let entry = decode_entry(&format!("test:{kind}"), &body);
+            let recipe = match entry.recipe {
+                RbsRecipe::Smelting(r)
+                | RbsRecipe::Blasting(r)
+                | RbsRecipe::Smoking(r)
+                | RbsRecipe::CampfireCooking(r) => r,
+                other => panic!("expected cooking recipe, got {other:?}"),
+            };
+            assert_eq!(recipe.category, 0);
+            assert!((recipe.experience - 0.35).abs() < f32::EPSILON);
+            assert_eq!(recipe.cooking_time, 100);
+        }
+    }
+
+    #[test]
+    fn stonecutting_and_smithing_recipes_encode_their_payloads() {
+        let stone = decode_entry(
+            "test:cut",
+            r#"{"type":"minecraft:stonecutting","group":"test",
+                "ingredient":{"item":"minecraft:stone"},
+                "result":{"id":"minecraft:stone_bricks","count":1}}"#,
+        );
+        let RbsRecipe::Stonecutting { result, .. } = stone.recipe else {
+            panic!("expected stonecutting, got {:?}", stone.recipe);
+        };
+        assert_eq!(
+            result.item_id,
+            name_to_item("minecraft:stone_bricks").unwrap() as i32
+        );
+
+        let transform = decode_entry(
+            "test:upgrade",
+            r#"{"type":"minecraft:smithing_transform",
+                "template":{"item":"minecraft:netherite_upgrade_smithing_template"},
+                "base":{"item":"minecraft:diamond_chestplate"},
+                "addition":{"item":"minecraft:netherite_ingot"},
+                "result":{"id":"minecraft:netherite_chestplate"}}"#,
+        );
+        assert!(matches!(transform.recipe, RbsRecipe::SmithingTransform { .. }));
+
+        let trim = decode_entry(
+            "test:trim",
+            r#"{"type":"minecraft:smithing_trim",
+                "template":{"item":"minecraft:netherite_upgrade_smithing_template"},
+                "base":{"item":"minecraft:diamond_chestplate"},
+                "addition":{"item":"minecraft:amethyst_shard"}}"#,
+        );
+        assert!(matches!(trim.recipe, RbsRecipe::SmithingTrim { .. }));
+    }
+
+    #[test]
+    fn special_recipes_encode_the_lone_category_payload() {
+        let entry = decode_entry(
+            "test:clone",
+            r#"{"type":"minecraft:crafting_special_bookcloning","category":"misc"}"#,
+        );
+        assert!(matches!(
+            entry.recipe,
+            RbsRecipe::Special {
+                serializer_id: 3,
+                category: 3
+            }
+        ));
+        // An unmodelled type is refused rather than mis-encoded.
+        assert!(rbs_encode_recipe(r#"{"type":"minecraft:not_a_recipe"}"#).is_none());
+        // A missing result fails the same files vanilla's codec rejects.
+        assert!(rbs_encode_recipe(
+            r##"{"type":"minecraft:crafting_shaped","pattern":["#"],"key":{"#":{"item":"minecraft:stone"}}}"##
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn recipe_ids_come_from_the_datapack_path() {
+        assert_eq!(
+            rbs_recipe_id("data/minecraft/recipe/foo/bar.json").as_deref(),
+            Some("minecraft:foo/bar")
+        );
+        assert_eq!(
+            rbs_recipe_id("data/rectest/recipes/blend.json").as_deref(),
+            Some("rectest:blend")
+        );
+        assert!(rbs_recipe_id("data/minecraft/tags/block/stone.json").is_none());
+        assert!(rbs_recipe_id("data/minecraft/recipe/notjson.txt").is_none());
+    }
+
+    #[test]
+    fn update_recipes_entries_covers_crafting_and_cooking_datapack_recipes() {
+        let entries = update_recipes_entries();
+        // `datapacks/rectest` ships one of each family the packet must carry.
+        for (id, serializer) in [
+            ("rectest:gemforge", 0),
+            ("rectest:woodglass", 0),
+            ("rectest:blend", 1),
+            ("rectest:basaltmelt", 15),
+        ] {
+            assert_eq!(
+                entries.get(id).map(|(s, _)| *s),
+                Some(serializer),
+                "missing {id} in 0x77 entries"
+            );
+        }
+        // The whole packet decodes entry-by-entry through the test codec.
+        let wire = encode_update_recipes_wire(&entries);
+        let mut b: &[u8] = &wire;
+        let count = read_varint(&mut b).expect("count");
+        assert_eq!(count, entries.len() as i64);
+        for _ in 0..count {
+            assert!(rbs_read_recipe_entry(&mut b).is_some());
+        }
+        assert!(b.is_empty(), "every entry consumed exactly");
+    }
+
+    #[test]
+    fn datapack_recipe_file_entries_scopes_to_recipe_directories() {
+        let files = datapack_recipe_file_entries(std::path::Path::new("datapacks/rectest"));
+        assert!(files.iter().any(|(path, _)| path == "data/rectest/recipe/blend.json"));
+        assert!(files.iter().all(|(path, _)| {
+            path.starts_with("data/rectest/recipe/") || path.starts_with("data/rectest/recipes/")
+        }));
     }
 }
