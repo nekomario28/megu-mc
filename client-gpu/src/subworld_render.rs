@@ -2384,7 +2384,20 @@ struct FrameUniforms {
     fog_start: f32,
     fog_color: vec3<f32>,
     fog_end: f32,
-    _pad: vec2<f32>,
+    _pad: vec4<f32>,
+    // Camera-relative lane: `camera_pos = camera_anchor + camera_frac`
+    // splits the eye into an exact integer block anchor plus a sub-block
+    // fraction, so `section.origin_i - camera_anchor` stays a small exact
+    // integer difference at any world coordinate. `view_proj_rel` is
+    // `view_proj * T(camera_pos)` — it maps camera-relative positions
+    // straight to clip space, keeping far-world vertices at f32
+    // sub-millimeter precision instead of jittering on the 0.0625-block
+    // quantum an absolute `vec3<f32>` position carries at X/Z = 1e6.
+    camera_anchor: vec3<i32>,
+    _pad_anchor: i32,
+    camera_frac: vec3<f32>,
+    _pad_frac: f32,
+    view_proj_rel: mat4x4<f32>,
 };
 
 struct SectionUniforms {
@@ -2392,6 +2405,11 @@ struct SectionUniforms {
     _pad0: f32,
     biome_tint: vec3<f32>,
     biome_tint_strength: f32,
+    // Exact integer section min (`coord * 16`) — the camera-relative
+    // decode subtracts `frame.camera_anchor` in i32 before widening to
+    // f32, so the origin never passes through an absolute f32.
+    origin_i: vec3<i32>,
+    _pad_origin_i: i32,
 };
 
 struct DrawUniforms {
@@ -2783,8 +2801,10 @@ fn terrain_atlas_sample(
 // for a spherical one. `env.atmo.y` gates the retired non-vanilla
 // exponential term (`1 - exp(-d · density)`) so the vanilla path is a pure
 // smoothstep and an artistic tier can still opt in.
-fn fog_factor_at(world: vec3<f32>) -> f32 {
-    let offset = world - frame.camera_pos;
+fn fog_factor_at(world_rel: vec3<f32>) -> f32 {
+    // `world_rel` is already camera-relative (`world - camera_pos`), so the
+    // distance metric runs on small exact coordinates at any world origin.
+    let offset = world_rel;
     var dist = length(offset);
     if (env.atmo.z >= 0.5) {
         dist = max(length(offset.xz), abs(offset.y));
@@ -2891,7 +2911,12 @@ fn terrain_vs(in: TerrainVertex) -> TerrainFragment {
     // so a fluid face never z-fights the block face it touches. The packed
     // cell coordinate has no lane for a 0.001 offset, so the vertex stage
     // applies it to the whole coplanar quad.
-    let world = section.origin + vec3<f32>(lx, ly, lz)
+    // Camera-relative decode: `origin_i - camera_anchor` is an exact i32
+    // difference (both integer block coordinates), `camera_frac` carries
+    // the eye's sub-block offset, and `view_proj_rel` maps the result to
+    // clip space — no absolute f32 position ever enters the transform.
+    let world_rel = vec3<f32>(section.origin_i - frame.camera_anchor)
+        + vec3<f32>(lx, ly, lz) - frame.camera_frac
         - face_normal(direction) * select(0.0, FLUID_FACE_INSET, fluid);
 
     let flow_byte = (attr >> 20u) & 0xffu;
@@ -2913,8 +2938,8 @@ fn terrain_vs(in: TerrainVertex) -> TerrainFragment {
     }
 
     var out: TerrainFragment;
-    out.clip = frame.view_proj * vec4<f32>(world, 1.0);
-    out.world = world;
+    out.clip = frame.view_proj_rel * vec4<f32>(world_rel, 1.0);
+    out.world = world_rel;
     out.normal = face_normal(direction);
     out.albedo = albedo * shade;
     out.light = sample_lightmap(light_uv);
@@ -2927,7 +2952,7 @@ fn terrain_vs(in: TerrainVertex) -> TerrainFragment {
         fluid_flow_trig(flow_byte),
     );
     out.fluid_flow = f32(flow_byte);
-    out.fog = fog_factor_at(world);
+    out.fog = fog_factor_at(world_rel);
     return out;
 }
 
@@ -2973,7 +2998,9 @@ fn terrain_translucent_vs(in: TranslucentVertex) -> TranslucentFragment {
     // Same `LiquidBlockRenderer` face inset as the opaque stage: every fluid
     // face is pulled 0.001 back along its own normal so it never z-fights the
     // block face it touches.
-    let world = section.origin + vec3<f32>(lx, ly, lz)
+    // Same camera-relative decode as `terrain_vs` — see the comment there.
+    let world_rel = vec3<f32>(section.origin_i - frame.camera_anchor)
+        + vec3<f32>(lx, ly, lz) - frame.camera_frac
         - face_normal(direction) * select(0.0, FLUID_FACE_INSET, fluid);
 
     let flow_byte = (attr >> 20u) & 0xffu;
@@ -2997,15 +3024,15 @@ fn terrain_translucent_vs(in: TranslucentVertex) -> TranslucentFragment {
     let shade = face_shade(direction) * AO_SHADE[min(ao, 3u)];
 
     var out: TranslucentFragment;
-    out.clip = frame.view_proj * vec4<f32>(world, 1.0);
-    out.world = world;
+    out.clip = frame.view_proj_rel * vec4<f32>(world_rel, 1.0);
+    out.world = world_rel;
     out.normal = face_normal(direction);
     out.albedo = albedo * shade;
     out.alpha = alpha;
     out.uv = fluid_uv_stage(vec3<f32>(lx, ly, lz), direction, corner, fluid);
     out.atlas_rect = sprite.rect;
     out.atlas_anim = sprite.anim;
-    out.fog = fog_factor_at(world);
+    out.fog = fog_factor_at(world_rel);
     out.light = sample_lightmap(light_uv);
     out.fluid = vec4<f32>(
         select(0.0, f32(fluid_kind), fluid),
@@ -3025,7 +3052,7 @@ alias DynLightScalar = f32;
 // `f16` range (±32000; real light radii are orders of magnitude smaller).
 // Every fragment stage stays one source of truth, so f16 can never drift on
 // fluid sampling, mip gradients, or the cutout_mipped threshold.
-fn accumulate_dyn_lights(world: vec3<f32>, n: vec3<f32>, surface: vec3<f32>) -> vec3<f32> {
+fn accumulate_dyn_lights(world_rel: vec3<f32>, n: vec3<f32>, surface: vec3<f32>) -> vec3<f32> {
     var light_mask = draw_light_mask(min(dyn_lights.light_count.x, 64u));
     var acc = DynLightVec(0.0);
     let n_l = DynLightVec(n);
@@ -3036,8 +3063,11 @@ fn accumulate_dyn_lights(world: vec3<f32>, n: vec3<f32>, surface: vec3<f32>) -> 
             break;
         }
         let pl = dyn_lights.lights[i];
+        // `world_rel` is camera-relative while light positions stay
+        // absolute — rebase the eye once per light instead of once per
+        // fragment so the subtraction happens in small coordinates.
         let delta = DynLightVec(clamp(
-            pl.position_radius.xyz - world,
+            pl.position_radius.xyz - frame.camera_pos - world_rel,
             vec3<f32>(-32000.0),
             vec3<f32>(32000.0),
         ));
@@ -3504,7 +3534,7 @@ alias DynLightScalar = f32;
 // swaps only the two aliases above to `vec3<f16>`/`f16`). Keeping one `lit_fs`
 // guarantees the shadow-sampling splice (`composed_shadow_wgsl`) and every
 // cutout/fog/grade rule match across both precision tiers by construction.
-fn accumulate_dyn_lights(world: vec3<f32>, n: vec3<f32>, surface: vec3<f32>) -> vec3<f32> {
+fn accumulate_dyn_lights(world_rel: vec3<f32>, n: vec3<f32>, surface: vec3<f32>) -> vec3<f32> {
     var light_mask = draw_light_mask(min(dyn_lights.light_count.x, 64u));
     var acc = DynLightVec(0.0);
     let n_l = DynLightVec(n);
@@ -3515,8 +3545,11 @@ fn accumulate_dyn_lights(world: vec3<f32>, n: vec3<f32>, surface: vec3<f32>) -> 
             break;
         }
         let pl = dyn_lights.lights[i];
+        // `world_rel` is camera-relative while light positions stay
+        // absolute — rebase the eye once per light instead of once per
+        // fragment so the subtraction happens in small coordinates.
         let delta = DynLightVec(clamp(
-            pl.position_radius.xyz - world,
+            pl.position_radius.xyz - frame.camera_pos - world_rel,
             vec3<f32>(-32000.0),
             vec3<f32>(32000.0),
         ));
@@ -3585,7 +3618,9 @@ fn lit_fs(in: LitFragment) -> @location(0) vec4<f32> {
         }
     }
     var color = surface * light;
-    color += accumulate_dyn_lights(in.world, n, surface);
+    // Lit vertices stay absolute (`draw.model` carries world-space
+    // translations), so rebase to the shared camera-relative light walk.
+    color += accumulate_dyn_lights(in.world - frame.camera_pos, n, surface);
     color = mix(color, color * env.depth_tint.rgb, env.depth_tint.w);
     // Cubic x realistic hybrid cloud optics: crisp voxel silhouettes
     // shaded by analytic light transport — a Henyey-Greenstein

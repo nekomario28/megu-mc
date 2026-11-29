@@ -190,7 +190,7 @@ fn univ_front_to_back_sky_equal_tbdr_discard_and_vertex_hoisted_wgsl() {
         "opaque terrain must carry atlas_rect as a flat interpolant"
     );
     assert!(
-        COMPOSITE_TERRAIN_WGSL.contains("out.fog = fog_factor_at(world);"),
+        COMPOSITE_TERRAIN_WGSL.contains("out.fog = fog_factor_at(world_rel);"),
         "terrain_vs must compute the fog factor per vertex"
     );
     let module = wgsl::parse_str(COMPOSITE_TERRAIN_WGSL).unwrap_or_else(|err| {
@@ -213,8 +213,12 @@ fn univ_front_to_back_sky_equal_tbdr_discard_and_vertex_hoisted_wgsl() {
         return;
     };
     let mut bank = SubWorldRenderBank::new();
+    // The floor must reach the bottom-center sample ray: the camera at
+    // z=14 pitched -30° crosses the y=0 plane around z≈10 for the lowest
+    // rows, so the slab extends to z=16 (its far half simply sits behind
+    // the camera and clips away).
     let (floor_vertices, floor_indices) =
-        box_mesh([-8.0, -0.2, -8.0], [8.0, 0.0, 8.0], [0.6, 0.6, 0.6]);
+        box_mesh([-8.0, -0.2, -8.0], [8.0, 0.0, 16.0], [0.6, 0.6, 0.6]);
     bank.upsert(SubWorldRenderEntry::new(
         21,
         SubWorldTransform::IDENTITY,

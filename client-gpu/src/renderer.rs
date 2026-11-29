@@ -597,8 +597,8 @@ pub fn select_composed_depth_store_op(
 // ---------------------------------------------------------------------------
 
 /// `frame` uniform for both terrain WGSL modules. Mirrors `FrameUniforms`
-/// in shaders.rs: WGSL rounds the struct to 16 B alignment, so this is
-/// 112 B, not the 104 B `repr(C)` field sum.
+/// in shaders.rs: WGSL rounds the struct to 16 B alignment, so the
+/// camera-relative tail lands on the same 16 B boundaries here.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct FrameUniforms {
@@ -608,6 +608,18 @@ pub struct FrameUniforms {
     pub fog_color: [f32; 3],
     pub fog_end: f32,
     pub _pad: [f32; 4],
+    /// Camera-relative lane (WGSL `camera_anchor`/`camera_frac`): the eye
+    /// split into an exact integer block anchor plus its sub-block
+    /// fraction, so `section.origin_i - camera_anchor` is a small exact
+    /// i32 difference at any world coordinate.
+    pub camera_anchor: [i32; 3],
+    pub _pad_anchor: i32,
+    pub camera_frac: [f32; 3],
+    pub _pad_frac: f32,
+    /// `view_proj * T(camera_pos)` — maps camera-relative positions to
+    /// clip space, keeping far-world terrain at f32 sub-millimeter
+    /// precision instead of jittering on the absolute-position quantum.
+    pub view_proj_rel: [[f32; 4]; 4],
 }
 
 /// `sky_frame` uniform (binding 1 of the sky dome's group 0): the vanilla
@@ -696,7 +708,55 @@ pub struct SectionUniforms {
     pub _pad0: f32,
     pub biome_tint: [f32; 3],
     pub biome_tint_strength: f32,
+    /// Exact integer section min (`coord * EDGE`) — the camera-relative
+    /// vertex decode subtracts `frame.camera_anchor` in i32 before
+    /// widening to f32, so the origin never passes through an absolute
+    /// f32 position.
+    pub origin_i: [i32; 3],
+    pub _pad_origin_i: i32,
 }
+
+/// `m * T(t)` for column-major `Mat4`: the matrix that first translates by
+/// `t` and then applies `m`. With `t = camera_pos` it yields the
+/// camera-relative projection `view_proj_rel` — a camera-relative position
+/// `rel` satisfies `rel + camera_pos = world`, so
+/// `(view_proj * T(cam)) * rel == view_proj * world` exactly, while `rel`
+/// itself stays in the small coordinates f32 represents precisely.
+fn mat4_translate(m: &Mat4, t: [f32; 3]) -> Mat4 {
+    let mut out = *m;
+    for row in 0..4 {
+        out[3][row] += m[0][row] * t[0] + m[1][row] * t[1] + m[2][row] * t[2];
+    }
+    out
+}
+
+/// Split `position` into the `(anchor, frac)` pair the terrain WGSL decode
+/// consumes: `anchor` is `floor(position)` as `i32` — an exact block
+/// coordinate — and `frac = position - anchor` stays in `[0, 1)`, so
+/// `anchor + frac` rebuilds the eye without ever forming an absolute f32
+/// world position. Non-finite input collapses to the origin like the rest
+/// of the camera plumbing.
+fn camera_anchor_frac(position: [f32; 3]) -> ([i32; 3], [f32; 3]) {
+    let mut anchor = [0i32; 3];
+    let mut frac = [0.0f32; 3];
+    for axis in 0..3 {
+        let v = if position[axis].is_finite() {
+            position[axis]
+        } else {
+            0.0
+        };
+        anchor[axis] = v.floor() as i32;
+        frac[axis] = v - anchor[axis] as f32;
+    }
+    (anchor, frac)
+}
+
+/// Byte offset of the `shadow_rel` tail appended after `ShadowUniforms`
+/// in the shadow receiver/caster uniform buffers (the Rust struct is
+/// 432 B; the WGSL decls grow by the 3-matrix array at the same offset).
+const SHADOW_UNIFORM_REL_OFFSET: u64 = std::mem::size_of::<ShadowUniforms>() as u64;
+/// Bytes the `shadow_rel` tail occupies in both uniform buffers.
+const SHADOW_REL_TAIL_BYTES: u64 = 3 * 64;
 
 const TERRAIN_ATTRS: [wgpu::VertexAttribute; 3] = [
     wgpu::VertexAttribute {
@@ -920,6 +980,39 @@ pub fn compact_terrain_wgsl(source: &str, region_opaque_fn: Option<&str>) -> Str
             );
         }
     }
+    // Camera-relative terrain lane. `COMPOSITE_TERRAIN_WGSL` already carries
+    // the new decls and decode natively, so every replace below is a no-op
+    // on it; the simple-path modules (`TERRAIN_OPAQUE_WGSL` /
+    // `TERRAIN_TRANSLUCENT_WGSL`, owned by `client-app`) and the shadow
+    // cutout caster's `ShadowSection` get the same contract spliced in
+    // here — one transform covers every terrain module this helper sees.
+    out = out.replace(
+        "    fog_end: f32,\n    _pad: vec2<f32>,\n};",
+        "    fog_end: f32,\n    _pad: vec4<f32>,\n    camera_anchor: vec3<i32>,\n    _pad_anchor: i32,\n    camera_frac: vec3<f32>,\n    _pad_frac: f32,\n    view_proj_rel: mat4x4<f32>,\n};",
+    );
+    out = out.replace(
+        "    biome_tint_strength: f32,\n};",
+        "    biome_tint_strength: f32,\n    origin_i: vec3<i32>,\n    _pad_origin_i: i32,\n};",
+    );
+    out = out.replace(
+        "let world = section.origin + vec3<f32>(lx, ly, lz);",
+        "let world_rel = vec3<f32>(section.origin_i - frame.camera_anchor) + vec3<f32>(lx, ly, lz) - frame.camera_frac;",
+    );
+    out = out.replace(
+        "out.clip = frame.view_proj * vec4<f32>(world, 1.0);",
+        "out.clip = frame.view_proj_rel * vec4<f32>(world_rel, 1.0);",
+    );
+    out = out.replace(
+        "let dist = distance(world, frame.camera_pos);",
+        "let dist = length(world_rel);",
+    );
+    // A module that still clips through the absolute `view_proj` would
+    // compile (the field remains in the uniform) yet keep far-world f32
+    // jitter — fail the build instead of shipping the silent fallback.
+    assert!(
+        !out.contains("out.clip = frame.view_proj * vec4<f32>(world, 1.0);"),
+        "compact WGSL kept an absolute view_proj terrain clip"
+    );
     out
 }
 
@@ -1318,6 +1411,28 @@ pub fn compact_pack_terrain_wgsl(source: &str) -> String {
     out
 }
 
+/// Minimal view of the shared frame UBO the shadow casters need: the
+/// camera anchor/fraction pair (and `camera_pos` for absolute-space
+/// consumers) at the same offsets `FrameUniforms` declares. The struct
+/// deliberately stops before `view_proj_rel`/`shadow_rel` — casters read
+/// their cascade matrices from the `shadow_rel` tail on their own group-0
+/// uniform instead.
+const CASTER_FRAME_REL_WGSL: &str = r#"
+struct FrameRelUniforms {
+    view_proj: mat4x4<f32>,
+    camera_pos: vec3<f32>,
+    fog_start: f32,
+    fog_color: vec3<f32>,
+    fog_end: f32,
+    _pad: vec4<f32>,
+    camera_anchor: vec3<i32>,
+    _pad_anchor: i32,
+    camera_frac: vec3<f32>,
+    _pad_frac: f32,
+};
+@group(1) @binding(0) var<uniform> frame_rel: FrameRelUniforms;
+"#;
+
 /// The shadow-caster module (`MEGU_SHADOW_DEPTH_WGSL` +
 /// `MEGU_SHADOW_CASTERS_WGSL`) for the compact stream: `vs_terrain`'s
 /// free `@location` parameter becomes `word0..2`, the body rebinds
@@ -1354,10 +1469,89 @@ pub fn compact_caster_wgsl(region: bool) -> String {
             "region caster anchor missing"
         );
     }
+    // Camera-relative caster lane: `ShadowSection` gains the exact integer
+    // origin, `ShadowUniforms` gains the `shadow_rel` tail (written after
+    // `ShadowUniforms` in every caster uniform buffer), and the shared
+    // frame UBO's camera anchor/fraction arrives through `frame_rel`.
+    out = out.replacen(
+        "    celestial_params: vec4<f32>,\n};",
+        "    celestial_params: vec4<f32>,\n    shadow_rel: array<mat4x4<f32>, 3>,\n};",
+        1,
+    );
+    assert!(
+        out.contains("shadow_rel: array<mat4x4<f32>, 3>"),
+        "caster shadow uniform anchor missing"
+    );
+    out = out.replacen(
+        "    biome_tint_strength: f32,\n};",
+        "    biome_tint_strength: f32,\n    origin_i: vec3<i32>,\n    _pad_origin_i: i32,\n};",
+        1,
+    );
+    assert!(
+        out.contains("origin_i: vec3<i32>"),
+        "caster section uniform anchor missing"
+    );
+    out = out.replacen(
+        "let world = section.origin + local;\n    return shadow.light_view_proj[u32(shadow.shadow_params.w)] * vec4<f32>(world, 1.0);",
+        "let world_rel = vec3<f32>(section.origin_i - frame_rel.camera_anchor) + local - frame_rel.camera_frac;\n    return shadow.shadow_rel[u32(shadow.shadow_params.w)] * vec4<f32>(world_rel, 1.0);",
+        1,
+    );
+    assert!(
+        out.contains("shadow.shadow_rel[u32(shadow.shadow_params.w)]"),
+        "caster camera-relative anchor missing"
+    );
+    out.push_str(CASTER_FRAME_REL_WGSL);
     out.push_str(COMPACT_VERTEX_WGSL_UNPACK);
     if region {
         out.push_str(COMPACT_VERTEX_WGSL_UNPACK_REGION);
     }
+    out
+}
+
+/// `MEGU_SHADOW_CUTOUT_DEPTH_WGSL` camera-relative pass, applied after
+/// [`compact_terrain_wgsl`] (which already grew `ShadowSection.origin_i`).
+/// The cutout vertex keeps an absolute `world` for the wind-sway block
+/// phase, but the depth position comes from `world_rel` through the
+/// `shadow_rel` cascade matrices — same contract as `vs_terrain`.
+pub fn cutout_camrel_wgsl(source: &str) -> String {
+    let mut out = source.to_string();
+    out = out.replacen(
+        "    celestial_params: vec4<f32>,\n};",
+        "    celestial_params: vec4<f32>,\n    shadow_rel: array<mat4x4<f32>, 3>,\n};",
+        1,
+    );
+    assert!(
+        out.contains("shadow_rel: array<mat4x4<f32>, 3>"),
+        "cutout shadow uniform anchor missing"
+    );
+    out = out.replacen(
+        "    var world = section.origin + local;",
+        "    var world_rel = vec3<f32>(section.origin_i - frame_rel.camera_anchor) + local - frame_rel.camera_frac;\n    var world = frame_rel.camera_pos + world_rel;",
+        1,
+    );
+    // `compact_terrain_wgsl` already rebound `input.*` to `cv_packed.*`,
+    // so the sway anchors name the packed record's field.
+    out = out.replacen(
+        "        world = world + megu_wind_sway(local, cutout_block_phase(world),\n                                       wind_time, 0.35, cv_packed.sway_kind);",
+        "        let sway = megu_wind_sway(local, cutout_block_phase(world),\n                                       wind_time, 0.35, cv_packed.sway_kind);\n        world = world + sway;\n        world_rel = world_rel + sway;",
+        1,
+    );
+    out = out.replacen(
+        "    out.position = shadow.light_view_proj[\n        min(u32(shadow.shadow_params.w), 2u)] * vec4<f32>(world, 1.0);",
+        "    out.position = shadow.shadow_rel[\n        min(u32(shadow.shadow_params.w), 2u)] * vec4<f32>(world_rel, 1.0);",
+        1,
+    );
+    for anchor in [
+        "world_rel = world_rel + sway;",
+        "vec4<f32>(world_rel, 1.0)",
+        "section.origin_i - frame_rel.camera_anchor",
+    ] {
+        assert!(
+            out.contains(anchor),
+            "cutout camera-relative anchor missing: {anchor}"
+        );
+    }
+    out.push_str(CASTER_FRAME_REL_WGSL);
     out
 }
 
@@ -2748,6 +2942,12 @@ impl RegionArena {
                 _pad0: 0.0,
                 biome_tint: [1.0; 3],
                 biome_tint_strength: 0.0,
+                origin_i: [
+                    origin[0] * EDGE as i32,
+                    origin[1] * EDGE as i32,
+                    origin[2] * EDGE as i32,
+                ],
+                _pad_origin_i: 0,
             }),
         );
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -3404,7 +3604,7 @@ pub fn region_opaque_wgsl(source: &str) -> String {
     );
     for anchor in [
         "let sec = cv_packed.attributes >> 24u;",
-        "section.origin + vec3<f32>(lx, ly, lz)",
+        "vec3<f32>(lx, ly, lz) - frame.camera_frac",
     ] {
         assert!(out.contains(anchor), "region WGSL anchor missing: {anchor}");
     }
@@ -4313,6 +4513,10 @@ pub struct GpuRenderer {
     /// Cascades whose ortho drifted since their last render — bit per
     /// layer, drained one per frame on non-emergency updates.
     pending_cascade_layers: u8,
+    /// Camera position the current frame's shadow matrices were built
+    /// against — the anchor the `shadow_rel` camera-relative matrices in
+    /// the shadow receiver/caster uniform tails are computed with.
+    shadow_frame_camera_pos: [f32; 3],
     /// Composed frames where a pure yaw/pitch camera rotation (static
     /// position, sun, world) reused the shadow map — the
     /// rotation-invariant orthos make the reuse bit-exact.
@@ -6662,19 +6866,56 @@ fn water_fallback_uniforms(
 /// are active. The original shaders and layouts remain usable for Off and
 /// Feather without any shadow texture, binding, or sampling instructions.
 pub fn composed_shadow_wgsl(source: &str, terrain: bool) -> String {
-    let shader = if terrain {
-        source.replacen(
+    // Grow the appended `ShadowUniforms` decl by the `shadow_rel` tail —
+    // the receiver uniform buffer carries it at the same offset.
+    let grown_sampling = MEGU_SHADOW_SAMPLING_WGSL.replacen(
+        "    celestial_params: vec4<f32>,\n};",
+        "    celestial_params: vec4<f32>,\n    shadow_rel: array<mat4x4<f32>, 3>,\n};",
+        1,
+    );
+    assert!(
+        grown_sampling.contains("shadow_rel: array<mat4x4<f32>, 3>"),
+        "shadow uniform decl anchor missing"
+    );
+    if terrain {
+        // Terrain `in.world` is camera-relative now, so the appended
+        // sampling module is rewritten in place: every cascade fetch reads
+        // the `shadow_rel` (`light_view_proj * T(camera_pos)`) tail and the
+        // view-distance dot skips the absolute camera position — `world`
+        // already IS `world - camera_position`. Entry names stay
+        // `shadow_visibility*`, so call sites and WGSL pin tests are
+        // unchanged; only the matrix source moves.
+        let sampling = grown_sampling
+            .replace("shadow.light_view_proj[", "shadow.shadow_rel[")
+            .replace(
+                "dot(world - shadow.camera_position.xyz,\n                                    shadow.camera_forward.xyz)",
+                "dot(world, shadow.camera_forward.xyz)",
+            );
+        for anchor in [
+            "shadow.shadow_rel[",
+            "dot(world, shadow.camera_forward.xyz)",
+        ] {
+            assert!(
+                sampling.contains(anchor),
+                "terrain shadow sampling anchor missing: {anchor}"
+            );
+        }
+        let shader = source.replacen(
             "var color = in.albedo;",
             "var color = in.albedo * (0.38 + 0.62 * shadow_visibility(in.world, n));",
             1,
-        )
+        );
+        format!("{shader}\n{sampling}")
     } else {
-        source.replace(
+        let shader = source.replace(
             "light += vec3<f32>(env.sun.w) * max(dot(n, normalize(env.sun.xyz)), 0.0);",
             "light += vec3<f32>(env.sun.w) * max(dot(n, normalize(env.sun.xyz)), 0.0) * shadow_visibility(in.world, n);",
-        )
-    };
-    format!("{shader}\n{MEGU_SHADOW_SAMPLING_WGSL}")
+        );
+        // Lit receivers keep absolute model-space `in.world`, so they keep
+        // the absolute `light_view_proj` fetches — the `shadow_rel` tail
+        // simply goes unread.
+        format!("{shader}\n{grown_sampling}")
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6961,6 +7202,7 @@ fn build_stable_shadow_uniforms(
     config: CascadeConfig,
     world_time_ticks: u64,
     moon_phase: u8,
+    shadow_far: f32,
 ) -> StableShadow {
     let shadow_camera = ShadowCamera {
         position: camera.position,
@@ -6991,10 +7233,20 @@ fn build_stable_shadow_uniforms(
     } else {
         0.1
     };
-    let far = if camera.far.is_finite() {
+    let camera_far = if camera.far.is_finite() {
         camera.far.max(near + 1.0)
     } else {
         192.0
+    };
+    // Shadow splits only need to cover the fogged view: the ×4 depth far
+    // plane exists to keep the depth buffer from clipping the fog skirt,
+    // not to light it. Deriving cascades from `camera.far` inflates the
+    // near cascade until per-cascade AABB culling can never fire — cap the
+    // split range at the live fog end instead.
+    let far = if shadow_far.is_finite() && shadow_far > near {
+        shadow_far.min(camera_far)
+    } else {
+        camera_far
     };
     let fov = if camera.fov_deg.is_finite() {
         camera
@@ -7082,6 +7334,17 @@ fn build_stable_shadow_uniforms(
             depth_radius,
             axes: [light_right, light_up, caster],
         };
+    }
+    // The receiver picks its cascade by view depth against
+    // `cascade_splits`, so the uniform must carry the same split distances
+    // the ortho volumes were built from — `build_shadow_uniforms_celestial`
+    // derived its copy from the ×4 depth far plane, which no longer bounds
+    // the cascade range.
+    for (index, &end) in splits.iter().enumerate() {
+        uniforms.cascade_splits[index] = end;
+    }
+    for lane in splits.len()..4 {
+        uniforms.cascade_splits[lane] = far;
     }
     StableShadow { uniforms, orthos }
 }
@@ -7727,7 +7990,9 @@ impl ShadowGpu {
         let make_uniform = |label| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
-                size: std::mem::size_of::<ShadowUniforms>() as u64,
+                // `ShadowUniforms` plus the camera-relative `shadow_rel`
+                // tail the terrain receivers and casters sample through.
+                size: std::mem::size_of::<ShadowUniforms>() as u64 + SHADOW_REL_TAIL_BYTES,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             })
@@ -8121,9 +8386,8 @@ impl ShadowGpu {
             });
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("shadow-cutout-depth"),
-                source: wgpu::ShaderSource::Wgsl(Cow::Owned(compact_terrain_wgsl(
-                    MEGU_SHADOW_CUTOUT_DEPTH_WGSL,
-                    None,
+                source: wgpu::ShaderSource::Wgsl(Cow::Owned(cutout_camrel_wgsl(
+                    &compact_terrain_wgsl(MEGU_SHADOW_CUTOUT_DEPTH_WGSL, None),
                 ))),
             });
             let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -9437,6 +9701,8 @@ impl GpuRenderer {
                 _pad0: 0.0,
                 biome_tint: [1.0; 3],
                 biome_tint_strength: 0.0,
+                origin_i: [0; 3],
+                _pad_origin_i: 0,
             }),
         );
         let empty_bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -9835,6 +10101,7 @@ impl GpuRenderer {
             }; 3],
             rendered_lvp: [[[0.0; 4]; 4]; 3],
             pending_cascade_layers: 0,
+            shadow_frame_camera_pos: [0.0; 3],
             shadow_rotation_reuses: 0,
             shadow_regions_culled: 0,
             shadow_caster_draws: 0,
@@ -10509,6 +10776,18 @@ impl GpuRenderer {
         } else {
             0.0
         };
+    }
+
+    /// Forward the item glint settings (`Options.glintSpeed` /
+    /// `Options.glintStrength`) to every pass that scrolls the enchantment
+    /// glint texture matrix: the entity/armor overlay lane and both
+    /// first-person viewmodel lanes.
+    pub fn set_glint_options(&mut self, speed: f32, strength: f32) {
+        self.entity_overlay_pass.set_glint_options(speed, strength);
+        self.viewmodel_pass.set_glint_options(speed, strength);
+        if let Some(offhand) = self.offhand_viewmodel_pass.as_mut() {
+            offhand.set_glint_options(speed, strength);
+        }
     }
 
     /// Quad counts the overlay lane currently holds, `(armor glint, emissive)`.
@@ -12708,6 +12987,8 @@ impl GpuRenderer {
                 _pad0: 0.0,
                 biome_tint: self.biome_tint,
                 biome_tint_strength: self.biome_tint_strength,
+                origin_i: [coord.0 * 16, coord.1 * 16, coord.2 * 16],
+                _pad_origin_i: 0,
             };
             self.ctx
                 .queue
@@ -14279,6 +14560,14 @@ impl GpuRenderer {
             _pad0: 0.0,
             biome_tint: self.biome_tint,
             biome_tint_strength: self.biome_tint_strength,
+            // `origin` arrives as an exact `coord * 16` f32 — recover the
+            // integer block coordinate for the camera-relative decode.
+            origin_i: [
+                origin[0].round() as i32,
+                origin[1].round() as i32,
+                origin[2].round() as i32,
+            ],
+            _pad_origin_i: 0,
         };
         self.ctx
             .queue
@@ -14309,8 +14598,10 @@ impl GpuRenderer {
         let atmosphere = self.resolve_frame_sky(day_time, render_distance_blocks, eye_y);
         self.frame_sky = Some(atmosphere);
         let sky = frame_sky_output(&atmosphere, day_time);
+        let view_proj = camera.view_projection(aspect);
+        let (camera_anchor, camera_frac) = camera_anchor_frac(camera.position);
         let uniforms = FrameUniforms {
-            view_proj: camera.view_projection(aspect),
+            view_proj,
             camera_pos: camera.position,
             fog_start: sky.fog_start,
             // `Vec3.fromRGB24` provenance: the resolved triple is sRGB-encoded
@@ -14318,6 +14609,11 @@ impl GpuRenderer {
             fog_color: srgb_rgb_to_linear(sky.fog_rgb),
             fog_end: sky.fog_end,
             _pad: [0.0; 4],
+            camera_anchor,
+            _pad_anchor: 0,
+            camera_frac,
+            _pad_frac: 0.0,
+            view_proj_rel: mat4_translate(&view_proj, camera.position),
         };
         self.write_frame_ubo_dedup(&uniforms);
         sky
@@ -15495,7 +15791,7 @@ impl GpuRenderer {
         let (width, height) = size;
         let camera = self.window_camera.get().expect("checked by caller");
         let aspect = width.max(1) as f32 / height.max(1) as f32;
-        self.prepare_shadow(&camera, aspect, world_time_ticks);
+        self.prepare_shadow(&camera, aspect, world_time_ticks, sky.fog_end);
         if let Some(stable) = self.frame_stable_shadow.as_mut() {
             stable.uniforms.sun_direction[3] = if rain_wetness.is_finite() {
                 rain_wetness.clamp(0.0, 1.0)
@@ -15892,9 +16188,16 @@ impl GpuRenderer {
         }
     }
 
-    fn prepare_shadow(&mut self, camera: &Camera, aspect: f32, world_time_ticks: u64) {
+    fn prepare_shadow(
+        &mut self,
+        camera: &Camera,
+        aspect: f32,
+        world_time_ticks: u64,
+        shadow_far: f32,
+    ) {
         let sun = compute_sun_direction(world_time_ticks);
         self.refresh_light_texture(world_time_ticks);
+        self.shadow_frame_camera_pos = camera.position;
         // The `Shadows: Off` entity tint scales sky light by the light map's
         // full-block-light sample, so it tracks the live clock and weather
         // through the same table terrain reads (`1.0` noon, `~0.24` night).
@@ -15908,6 +16211,7 @@ impl GpuRenderer {
             self.shadow_quality.config(),
             world_time_ticks,
             ((world_time_ticks / 24_000) % 8) as u8,
+            shadow_far,
         ));
         // The lighting toggles ride the shared uniform's unused
         // `camera_forward.w` lane — rewritten every frame so a Settings ->
@@ -16054,6 +16358,20 @@ impl GpuRenderer {
             0,
             bytemuck::bytes_of(&pack_shadow_uniforms(&uniforms)),
         );
+        // Camera-relative shadow lane: `light_view_proj * T(camera_pos)`
+        // per cascade, appended after `ShadowUniforms` in the receiver
+        // uniform so terrain receivers can transform `world_rel` positions
+        // without re-forming an absolute f32 world coordinate.
+        let cam = self.shadow_frame_camera_pos;
+        let mut rel = [[[0.0f32; 4]; 4]; 3];
+        for (index, lvp) in uniforms.light_view_proj.iter().enumerate() {
+            rel[index] = mat4_translate(lvp, cam);
+        }
+        self.ctx.queue.write_buffer(
+            &shadow.receiver_uniform,
+            SHADOW_UNIFORM_REL_OFFSET,
+            bytemuck::cast_slice(&rel),
+        );
     }
 
     /// Record + execute shadow caster depth for every cascade in `mask`
@@ -16083,6 +16401,19 @@ impl GpuRenderer {
                 bytemuck::bytes_of(&pack_shadow_uniforms(
                     &stable.uniforms.with_active_cascade(layer as u32),
                 )),
+            );
+            // The caster module's `shadow_rel` tail mirrors the same
+            // per-cascade `light_view_proj * T(camera_pos)` the receiver
+            // uniform carries, so depth rendering and shadow sampling
+            // agree on camera-relative coordinates.
+            let cam = self.shadow_frame_camera_pos;
+            let rel: [[[f32; 4]; 4]; 3] = std::array::from_fn(|index| {
+                mat4_translate(&stable.uniforms.light_view_proj[index], cam)
+            });
+            self.ctx.queue.write_buffer(
+                buffer,
+                SHADOW_UNIFORM_REL_OFFSET,
+                bytemuck::cast_slice(&rel),
             );
         }
         let identity: Mat4 = [
@@ -16536,6 +16867,7 @@ impl GpuRenderer {
         world_time_ticks: u64,
     ) {
         let view_proj = camera.view_projection(aspect);
+        let (camera_anchor, camera_frac) = camera_anchor_frac(camera.position);
         let uniforms = FrameUniforms {
             view_proj,
             camera_pos: camera.position,
@@ -16547,6 +16879,11 @@ impl GpuRenderer {
             // `_pad[0]` is `frame._pad.x` in the lit WGSL — world seconds
             // driving the hybrid-cloud wisp shimmer.
             _pad: [world_time_ticks as f32 / 20.0, 0.0, 0.0, 0.0],
+            camera_anchor,
+            _pad_anchor: 0,
+            camera_frac,
+            _pad_frac: 0.0,
+            view_proj_rel: mat4_translate(&view_proj, camera.position),
         };
         self.write_frame_ubo_dedup(&uniforms);
         // The additive overlay lane fades with the same span the lit world
@@ -18330,9 +18667,9 @@ impl GpuRenderer {
             self.ensure_scaled_target(world_w, world_h);
         }
         let aspect = world_w as f32 / world_h as f32;
-        self.prepare_shadow(camera, aspect, frame.world_time_ticks);
-        let decision = self.shadow_decision(camera, frame.world_revision, frame.world_time_ticks);
-
+        // Resolve the frame sky first: the fog end caps the shadow-cascade
+        // split range (`prepare_shadow`), and both consumers read the same
+        // `SkyFogOutput` so they can never disagree.
         let atmosphere = self.resolve_frame_sky(
             frame.world_time_ticks as i64,
             camera.live_render_distance_blocks(),
@@ -18340,6 +18677,8 @@ impl GpuRenderer {
         );
         self.frame_sky = Some(atmosphere);
         let sky = frame_sky_output(&atmosphere, frame.world_time_ticks as i64);
+        self.prepare_shadow(camera, aspect, frame.world_time_ticks, sky.fog_end);
+        let decision = self.shadow_decision(camera, frame.world_revision, frame.world_time_ticks);
         self.write_frame_uniforms(
             camera,
             aspect,
@@ -18480,6 +18819,80 @@ fn index_buffer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The camera-relative terrain decode must keep sub-millimeter world
+    /// precision at vanilla's far coordinates: `world_rel` is rebuilt from
+    /// an exact i32 section origin minus the camera's integer anchor, and
+    /// `view_proj_rel = view_proj * T(camera_pos)` must satisfy the same
+    /// clip transform the absolute path produced — without ever forming
+    /// `world` in f32 (where X/Z = 1e6 quantizes to 0.0625 blocks and
+    /// jittered every vertex differently).
+    #[test]
+    fn camera_relative_terrain_decode_is_sub_millimeter_at_far_coords() {
+        // Eye ~1 000 000 blocks out on every axis with a sub-block
+        // fraction — the case the absolute f32 path could not represent.
+        let camera_pos = [1_000_000.37, 64.5, -999_999.75];
+        let (anchor, frac) = camera_anchor_frac(camera_pos);
+        assert_eq!(anchor, [1_000_000, 64, -1_000_000]);
+        for axis in 0..3 {
+            // `anchor + frac` rebuilds the eye; both halves stay exact.
+            assert!((0.0..1.0).contains(&frac[axis]));
+            assert!(
+                (anchor[axis] as f32 + frac[axis] - camera_pos[axis]).abs() < 0.001,
+                "axis {axis} anchor+frac drifted from the eye"
+            );
+        }
+
+        // A section origin 16 blocks east of the anchor and a vertex near
+        // its far corner: `origin_i - anchor` is an exact small i32
+        // difference, so the f32 widen never sees an absolute coordinate.
+        let origin_i = [1_000_016, 80, -1_000_000];
+        let local = [8.0f32, 4.0, 12.0];
+        let world_rel = [
+            (origin_i[0] - anchor[0]) as f32 + local[0] - frac[0],
+            (origin_i[1] - anchor[1]) as f32 + local[1] - frac[1],
+            (origin_i[2] - anchor[2]) as f32 + local[2] - frac[2],
+        ];
+        // f64 ground truth for `world - camera_pos` — the decode must land
+        // within a millimeter of it.
+        let truth = [
+            f64::from(origin_i[0]) + f64::from(local[0]) - f64::from(camera_pos[0]),
+            f64::from(origin_i[1]) + f64::from(local[1]) - f64::from(camera_pos[1]),
+            f64::from(origin_i[2]) + f64::from(local[2]) - f64::from(camera_pos[2]),
+        ];
+        for axis in 0..3 {
+            assert!(
+                (f64::from(world_rel[axis]) - truth[axis]).abs() < 0.001,
+                "axis {axis}: world_rel={} truth={}",
+                world_rel[axis],
+                truth[axis]
+            );
+        }
+
+        // The algebraic identity the WGSL relies on:
+        // `(view_proj * T(cam)) * world_rel == view_proj * (world_rel + cam)`.
+        // A wrong axis order or sign would show up as an O(1e6) clip error.
+        let view_proj = Camera::default().view_projection(16.0 / 9.0);
+        let rel_clip = crate::mat4_mul_vec4(
+            &mat4_translate(&view_proj, camera_pos),
+            [world_rel[0], world_rel[1], world_rel[2], 1.0],
+        );
+        let shifted = [
+            world_rel[0] + camera_pos[0],
+            world_rel[1] + camera_pos[1],
+            world_rel[2] + camera_pos[2],
+            1.0,
+        ];
+        let abs_clip = crate::mat4_mul_vec4(&view_proj, shifted);
+        for component in 0..4 {
+            assert!(
+                (rel_clip[component] - abs_clip[component]).abs() < 0.5,
+                "clip[{component}] rel={} abs={}",
+                rel_clip[component],
+                abs_clip[component]
+            );
+        }
+    }
 
     /// `TERRAIN_SHEET` particles draw from the blocks atlas, so the instanced
     /// ring hands the terrain records to the leading (block-atlas) draw range
