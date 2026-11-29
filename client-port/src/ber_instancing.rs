@@ -3154,6 +3154,100 @@ fn default_particle_payload(
     }
 }
 
+/// `Particle.tick`'s 20 Hz recurrence state, ported from the pinned 1.21.1
+/// client jar (`gcn.a()V` / `gcn.a(DDD)V`). Vanilla advances these fields in a
+/// fixed operation order — gravity, collision-clipped move, the blocked-Y
+/// speed-up, friction, then the on-ground drag — so a closed-form drag
+/// integrator cannot reproduce the trajectory
+/// (`audit/gfx-particles-effects-jar-audit-20261129.md` PL-1/PL-2).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VanillaParticleTicks {
+    /// Render position — the AABB *bottom* centre, `setLocationFromBoundingbox`.
+    pub pos: [f64; 3],
+    /// `xd`/`yd`/`zd` in blocks per tick.
+    pub vel: [f64; 3],
+    /// Vanilla `gravity`: `yd -= 0.04 * gravity` before every move.
+    pub gravity: f32,
+    /// Vanilla `friction`, `0.98` unless a class overrides it.
+    pub friction: f32,
+    /// `Particle.onGround`, latched by the move.
+    pub on_ground: bool,
+    /// `Particle.stoppedByCollision`: a blocked Y move freezes the particle.
+    pub stopped_by_collision: bool,
+    /// Integrated ticks (`Particle.age`) and the lifetime it removes at.
+    pub age: u32,
+    pub lifetime: u32,
+    /// 20 Hz ticks [`VanillaParticleWorld::step`] has already run.
+    pub integrated: u32,
+}
+
+impl VanillaParticleTicks {
+    /// Vanilla `Particle.setPos` AABB: `p`/`q` are the `0.2F × 0.2F`
+    /// `setSize` values the base constructor passes, with the *bottom* on `y`.
+    fn bounds(&self) -> [f64; 6] {
+        let (x, y, z) = (self.pos[0], self.pos[1], self.pos[2]);
+        [x - 0.1, y, z - 0.1, x + 0.1, y + 0.2, z + 0.1]
+    }
+
+    /// Run `count` whole `Particle.tick()` steps. `blocks` is the
+    /// `CollisionGetter.getBlockCollisions` stand-in: given
+    /// `[min_x, min_y, min_z, max_x, max_y, max_z]` it returns the block boxes
+    /// in that sweep. Returns `false` once the lifetime is spent — the tick
+    /// vanilla calls `remove()` on, after which no further tick runs.
+    pub fn run_ticks<F>(&mut self, count: u32, blocks: &mut F) -> bool
+    where
+        F: FnMut([f64; 6]) -> Vec<[f64; 6]>,
+    {
+        for _ in 0..count {
+            if !terrain_tick(self, blocks) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Vanilla `TerrainParticle` state: the block-sprite sub-cell it picks at
+/// spawn, the `SingleQuadParticle.quadSize` it halves, and the recurrence that
+/// replaces the shared closed-form integrator for block debris.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VanillaTerrainParticle {
+    /// Block-sprite atlas rect in `[u_min, v_min, u_max, v_max]` order — the
+    /// `TextureAtlasSprite` the block's `particle` material resolves to. `None`
+    /// keeps the particle's own atlas sprite.
+    pub sprite: Option<[f32; 4]>,
+    /// `TerrainParticle.uo` / `.vo`: `random.nextFloat() * 3.0F`, the `0..3`
+    /// sub-cell the `/4.0F` UV lookup indexes.
+    pub sub_cell: [f32; 2],
+    /// `SingleQuadParticle.quadSize` after `TerrainParticle`'s `/= 2.0F`.
+    /// Vanilla emits the quad at `±quadSize` around the position, so this is
+    /// the billboard half-size and carries no size-over-life curve.
+    pub quad_size: f32,
+    /// `Particle.tick` recurrence state.
+    pub ticks: VanillaParticleTicks,
+}
+
+impl VanillaTerrainParticle {
+    /// `TerrainParticle.getU0()..getV1()`: the `/4.0F` sub-cell of the block
+    /// sprite as a `[u_min, v_min, u_max, v_max]` rect. Vanilla's `getU0` is
+    /// `sprite.getU((uo + 1.0F) / 4.0F)` (the *upper* edge, because
+    /// `renderVertex` maps it to the `-1` corner); the quad struct here stores
+    /// min/max order, so that becomes `u_max`.
+    pub fn uv_rect(&self) -> Option<[f32; 4]> {
+        let [u0, v0, u1, v1] = self.sprite?;
+        let fu0 = self.sub_cell[0] / 4.0;
+        let fu1 = (self.sub_cell[0] + 1.0) / 4.0;
+        let fv0 = self.sub_cell[1] / 4.0;
+        let fv1 = (self.sub_cell[1] + 1.0) / 4.0;
+        Some([
+            u0 + (u1 - u0) * fu0,
+            v0 + (v1 - v0) * fv0,
+            u0 + (u1 - u0) * fu1,
+            v0 + (v1 - v0) * fv1,
+        ])
+    }
+}
+
 /// One live particle's state, exposed for direct GPU staging and inspection.
 /// Original values are retained in f64 so integration never accumulates
 /// position/velocity error across different frame partitions.
@@ -3166,6 +3260,8 @@ pub struct VanillaParticle {
     pub age_secs: f32,
     pub max_age_secs: f32,
     pub payload: VanillaParticlePayload,
+    /// Block debris state, present for vanilla `TerrainParticle`s.
+    pub terrain: Option<VanillaTerrainParticle>,
     origin: [f64; 3],
     initial_velocity: [f64; 3],
     elapsed: f64,
@@ -3208,6 +3304,16 @@ pub struct VanillaParticleQuad {
     pub color: [f32; 4],
 }
 
+impl VanillaParticleQuad {
+    /// `ParticleRenderType.TERRAIN_SHEET` — vanilla draws `block` debris from
+    /// the *blocks* atlas (the sprite is the block's own `particle` texture),
+    /// which is a different bind than the particle sheet every other quad
+    /// samples.
+    pub fn is_terrain_sheet(&self) -> bool {
+        self.kind.canonical() == VanillaParticleKind::Block
+    }
+}
+
 impl VanillaParticle {
     fn start_delay_secs(&self) -> f64 {
         match self.payload {
@@ -3240,6 +3346,11 @@ impl VanillaParticle {
     pub fn billboard_half_size(&self) -> f32 {
         if self.elapsed < self.start_delay_secs() {
             return 0.0;
+        }
+        // `SingleQuadParticle.getQuadSize` has no size-over-life term, and
+        // `TerrainParticle` halves `quadSize` once in its constructor.
+        if let Some(terrain) = self.terrain {
+            return terrain.quad_size;
         }
         self.kind.radius()
             * self.size_scale
@@ -3440,6 +3551,7 @@ impl VanillaParticleWorld {
             age_secs: 0.0,
             max_age_secs,
             payload,
+            terrain: None,
             origin: pos.map(f64::from),
             initial_velocity: vel.map(f64::from),
             elapsed: 0.0,
@@ -3457,13 +3569,41 @@ impl VanillaParticleWorld {
         &mut self,
         protocol_id: u8,
         pos: [f32; 3],
-        mut vel: [f32; 3],
+        vel: [f32; 3],
         seed: u64,
         payload: VanillaParticlePayload,
+    ) -> bool {
+        self.spawn_protocol_sprite(protocol_id, pos, vel, seed, payload, None)
+    }
+
+    /// [`Self::spawn_protocol`] carrying the block sprite a `block` particle
+    /// samples. Every `block` spawn is a vanilla `TerrainParticle` — the class
+    /// owns the constructor chain, so it takes the dedicated path here.
+    pub fn spawn_protocol_sprite(
+        &mut self,
+        protocol_id: u8,
+        pos: [f32; 3],
+        vel: [f32; 3],
+        seed: u64,
+        payload: VanillaParticlePayload,
+        block_sprite: Option<[f32; 4]>,
     ) -> bool {
         let Some(kind) = VanillaParticleKind::from_protocol_id(protocol_id) else {
             return false;
         };
+        if kind.canonical() == VanillaParticleKind::Block {
+            if let VanillaParticlePayload::BlockState(state) = payload {
+                return self.spawn_block_particle(
+                    protocol_id,
+                    pos.map(f64::from),
+                    vel.map(f64::from),
+                    state,
+                    block_sprite,
+                    seed,
+                );
+            }
+        }
+        let mut vel = vel;
         let spec = kind.spec();
         let spread = spec.max_lifetime_ticks.saturating_sub(spec.min_lifetime_ticks);
         let jitter = if spread == 0 {
@@ -3535,6 +3675,20 @@ impl VanillaParticleWorld {
     /// loop can only evict what it just spawned. Returns the spawn count of
     /// the particles the store admitted.
     pub fn spawn_level_particle(&mut self, burst: VanillaLevelParticleBurst) -> usize {
+        self.spawn_level_particle_with_sprite(burst, None)
+    }
+
+    /// [`Self::spawn_level_particle`] with the block sprite the `block` family
+    /// samples. Vanilla's `TerrainParticle` reads its UVs from the block's own
+    /// `particle` atlas sprite, not from the particle sheet, so the packet
+    /// path resolves that rect at spawn (`audit/gfx-particles-effects-jar-audit-20261129.md`
+    /// IO-1). `block_sprite` is `[u_min, v_min, u_max, v_max]`; every other
+    /// kind ignores it.
+    pub fn spawn_level_particle_with_sprite(
+        &mut self,
+        burst: VanillaLevelParticleBurst,
+        block_sprite: Option<[f32; 4]>,
+    ) -> usize {
         let VanillaLevelParticleBurst {
             protocol_id,
             pos,
@@ -3552,12 +3706,13 @@ impl VanillaParticleWorld {
         }
         if count == 0 {
             let velocity = spread.map(|axis| axis * max_speed);
-            return usize::from(self.spawn_protocol(
+            return usize::from(self.spawn_protocol_sprite(
                 protocol_id,
                 pos.map(|value| value as f32),
                 velocity,
                 seed,
                 payload,
+                block_sprite,
             ));
         }
         if count < 0 {
@@ -3577,9 +3732,201 @@ impl VanillaParticleWorld {
                 draw(4) * max_speed,
                 draw(5) * max_speed,
             ];
-            spawned += usize::from(self.spawn_protocol(protocol_id, at, velocity, stream, payload));
+            spawned += usize::from(self.spawn_protocol_sprite(
+                protocol_id,
+                at,
+                velocity,
+                stream,
+                payload,
+                block_sprite,
+            ));
         }
         spawned
+    }
+
+    /// `ParticleEngine.destroy(BlockPos, BlockState)` — the `0.25`-block
+    /// lattice of `TerrainParticle`s a broken block spawns
+    /// (`gcp.a(Ljd;Ldtc;)V`, lambda `gcp.a(Ljd;Ldtc;DDDDDD)V` in the pinned
+    /// 1.21.1 client jar).
+    ///
+    /// `shape_boxes` are the state's `VoxelShape.forAllBoxes` boxes in block
+    /// space (`[min_x, min_y, min_z, max_x, max_y, max_z]`), and `sprite` is
+    /// the block's `particle` atlas rect. Per axis, `e = min(1, extent)` and
+    /// `n = max(2, ceil(e / 0.25))`, so a full cube is `4×4×4 = 64` particles
+    /// and a bottom slab `4×2×4 = 32`. Each particle spawns at
+    /// `pos + box.min + f * e` with `f = (i + 0.5) / n` on every axis and the
+    /// raw `f - 0.5` velocity the `Particle(level, x, y, z, xd, yd, zd)`
+    /// constructor then jitters (see [`Self::spawn_block_particle`]).
+    ///
+    /// Returns how many particles the store admitted.
+    pub fn spawn_terrain_destroy(
+        &mut self,
+        state: u32,
+        pos: [i32; 3],
+        shape_boxes: &[[f64; 6]],
+        sprite: Option<[f32; 4]>,
+        seed: u64,
+    ) -> usize {
+        let mut spawned = 0;
+        for (box_index, shape) in shape_boxes.iter().enumerate() {
+            if !shape.iter().all(|value| value.is_finite()) {
+                continue;
+            }
+            let extents = [
+                (shape[3] - shape[0]).min(1.0),
+                (shape[4] - shape[1]).min(1.0),
+                (shape[5] - shape[2]).min(1.0),
+            ];
+            if extents.iter().any(|extent| *extent <= 0.0) {
+                continue;
+            }
+            let divisions = extents.map(|extent| {
+                (extent / 0.25)
+                    .ceil()
+                    .max(0.0)
+                    .min(MAX_VANILLA_PARTICLES as f64) as usize
+            });
+            let divisions = divisions.map(|count| count.max(2));
+            for i in 0..divisions[0] {
+                let fx = (i as f64 + 0.5) / divisions[0] as f64;
+                for j in 0..divisions[1] {
+                    let fy = (j as f64 + 0.5) / divisions[1] as f64;
+                    for k in 0..divisions[2] {
+                        let fz = (k as f64 + 0.5) / divisions[2] as f64;
+                        let offset = [
+                            f64::from(pos[0]) + shape[0] + fx * extents[0],
+                            f64::from(pos[1]) + shape[1] + fy * extents[1],
+                            f64::from(pos[2]) + shape[2] + fz * extents[2],
+                        ];
+                        let index = (i * divisions[1] + j) * divisions[2] + k;
+                        let stream = particle_mix(
+                            seed ^ (box_index as u64).wrapping_mul(PARTICLE_GOLDEN)
+                                ^ (index as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9),
+                        );
+                        spawned += usize::from(self.spawn_block_particle(
+                            VanillaParticleKind::Block.protocol_id(),
+                            offset,
+                            [fx - 0.5, fy - 0.5, fz - 0.5],
+                            state,
+                            sprite,
+                            stream,
+                        ));
+                    }
+                }
+            }
+        }
+        spawned
+    }
+
+    /// One vanilla `TerrainParticle` with the class chain's constructor values
+    /// and the `Particle.tick` recurrence instead of the shared closed-form
+    /// integrator.
+    ///
+    /// Draw order is the bytecode order of the constructor chain: the base
+    /// `Particle(level, x, y, z)`, the six-argument velocity jitter, the
+    /// `SingleQuadParticle` `quadSize`, then `TerrainParticle`'s `uo`/`vo`.
+    /// Vanilla draws the jitter from the process-global `Math.random()` and
+    /// the rest from the particle's own `RandomSource`; both are the same
+    /// uniform stream here, keyed on `seed` so a replay is identical (the
+    /// documented divergence the existing packet stream already makes).
+    pub fn spawn_block_particle(
+        &mut self,
+        protocol_id: u8,
+        pos: [f64; 3],
+        vel: [f64; 3],
+        state: u32,
+        sprite: Option<[f32; 4]>,
+        seed: u64,
+    ) -> bool {
+        let Some(kind) = VanillaParticleKind::from_protocol_id(protocol_id) else {
+            return false;
+        };
+        if kind.canonical() != VanillaParticleKind::Block
+            || !pos.iter().chain(vel.iter()).all(|value| value.is_finite())
+        {
+            return false;
+        }
+        let mut stream = particle_mix(seed);
+        // `Particle(ClientLevel, x, y, z)` — `(int)(4.0F / (rand * 0.9F + 0.1F))`.
+        let lifetime = particle_default_lifetime_ticks(particle_unit(&mut stream) as f32);
+        // `Particle(ClientLevel, x, y, z, xd, yd, zd)`: jitter each axis by
+        // `(Math.random() * 2.0 - 1.0) * 0.4`, then rescale the vector to
+        // `(rand + rand + 1.0) * 0.15 * 0.4` with `+0.1` on `yd` alone.
+        let mut jittered = [0.0f64; 3];
+        for axis in 0..3 {
+            jittered[axis] = vel[axis] + (particle_unit(&mut stream) * 2.0 - 1.0) * 0.4;
+        }
+        let speed = (jittered[0] * jittered[0]
+            + jittered[1] * jittered[1]
+            + jittered[2] * jittered[2])
+            .sqrt();
+        let scale = (particle_unit(&mut stream) + particle_unit(&mut stream) + 1.0) * 0.15 * 0.4;
+        // A zero-length velocity (a shape whose middle lattice cell sits
+        // exactly on the centre) divides by zero in vanilla and poisons the
+        // particle; the jittered vector is used unchanged instead.
+        let velocity = if speed > 0.0 {
+            [
+                jittered[0] / speed * scale,
+                jittered[1] / speed * scale + 0.1,
+                jittered[2] / speed * scale,
+            ]
+        } else {
+            jittered
+        };
+        // `SingleQuadParticle` `quadSize` then `TerrainParticle`'s `/= 2.0F`.
+        let quad_size = 0.1 * (particle_unit(&mut stream) as f32 * 0.5 + 0.5) * 2.0 * 0.5;
+        let sub_cell = [
+            particle_unit(&mut stream) as f32 * 3.0,
+            particle_unit(&mut stream) as f32 * 3.0,
+        ];
+        let pos32 = pos.map(|value| value as f32);
+        if !pos32.iter().all(|value| value.is_finite())
+            || !velocity.iter().all(|value| value.is_finite())
+        {
+            return false;
+        }
+        if self.particles.len() == MAX_VANILLA_PARTICLES {
+            self.particles.pop_front();
+        }
+        let motion_seed = pos32[0].to_bits() as u64
+            ^ ((pos32[1].to_bits() as u64) << 21)
+            ^ ((pos32[2].to_bits() as u64) << 42)
+            ^ u64::from(protocol_id);
+        self.particles.push_back(VanillaParticle {
+            kind,
+            pos: pos32,
+            vel: velocity.map(|value| value as f32),
+            // `TerrainParticle` writes `0.6F` to all three channels unless the
+            // block has a `BlockColors` handler (grass block is skipped).
+            color: [0.6, 0.6, 0.6, 1.0],
+            age_secs: 0.0,
+            max_age_secs: lifetime as f32 / 20.0,
+            payload: VanillaParticlePayload::BlockState(state),
+            terrain: Some(VanillaTerrainParticle {
+                sprite,
+                sub_cell,
+                quad_size,
+                ticks: VanillaParticleTicks {
+                    pos,
+                    vel: velocity,
+                    gravity: 1.0,
+                    friction: 0.98,
+                    on_ground: false,
+                    stopped_by_collision: false,
+                    age: 0,
+                    lifetime,
+                    integrated: 0,
+                },
+            }),
+            origin: pos,
+            initial_velocity: velocity,
+            elapsed: 0.0,
+            size_scale: 1.0,
+            motion_phase: particle_hash01(motion_seed) * std::f32::consts::TAU,
+            emit_state: particle_mix(motion_seed),
+            emitted_ticks: 0,
+        });
+        true
     }
 
     /// Advance analytically under `dv/dt = -drag*v + gravity`, using the
@@ -3588,7 +3935,33 @@ impl VanillaParticleWorld {
     /// elapsed time, so 30 FPS and 120 FPS have the same trajectory for the
     /// same elapsed time (within float rounding). Expired and numerically
     /// overflowed particles are removed.
+    ///
+    /// Vanilla `TerrainParticle`s do not take this path: their
+    /// [`VanillaParticle::terrain`] recurrence advances on whole 20 Hz ticks
+    /// with no collision shapes, i.e. as if they fell through every block.
+    /// Callers with world access use [`Self::step_with_collision`].
     pub fn step(&mut self, dt_secs: f32) {
+        self.step_inner(dt_secs, |_: [f64; 6]| Vec::new());
+    }
+
+    /// [`Self::step`] with the world's block-collision boxes: `blocks` is
+    /// queried with a `[min_x, min_y, min_z, max_x, max_y, max_z]` sweep and
+    /// returns the block boxes inside it, the way vanilla
+    /// `CollisionGetter.getBlockCollisions(null, aabb)` feeds
+    /// `Entity.collideBoundingBox`. Terrain particles clip their move against
+    /// those boxes, latch `onGround`, and stop dead on a blocked Y move.
+    pub fn step_with_collision(
+        &mut self,
+        dt_secs: f32,
+        blocks: impl FnMut([f64; 6]) -> Vec<[f64; 6]>,
+    ) {
+        self.step_inner(dt_secs, blocks);
+    }
+
+    fn step_inner<F>(&mut self, dt_secs: f32, mut blocks: F)
+    where
+        F: FnMut([f64; 6]) -> Vec<[f64; 6]>,
+    {
         if !dt_secs.is_finite() || dt_secs <= 0.0 {
             return;
         }
@@ -3596,6 +3969,18 @@ impl VanillaParticleWorld {
         let mut children = Vec::new();
         self.particles.retain_mut(|particle| {
             particle.elapsed += dt;
+            if particle.terrain.is_some() {
+                let VanillaParticle {
+                    pos,
+                    vel,
+                    age_secs,
+                    elapsed,
+                    terrain,
+                    ..
+                } = particle;
+                let terrain = terrain.as_mut().expect("checked above");
+                return advance_terrain_particle(pos, vel, age_secs, *elapsed, terrain, &mut blocks);
+            }
             let t = particle.elapsed - particle.start_delay_secs();
             if t < 0.0 {
                 return true;
@@ -3744,10 +4129,17 @@ impl VanillaParticleWorld {
                 ]
             });
             if positions.iter().flatten().all(|value| value.is_finite()) {
-                let [u0, v0, u1, v1] = uv_rect(
-                    particle.kind.protocol_id().into(),
-                    particle.normalized_age(),
-                );
+                // `TerrainParticle.getU0..getV1` reads the block sprite's `/4`
+                // sub-cell; everything else reads its own particle-atlas frame.
+                let [u0, v0, u1, v1] = particle
+                    .terrain
+                    .and_then(|terrain| terrain.uv_rect())
+                    .unwrap_or_else(|| {
+                        uv_rect(
+                            particle.kind.protocol_id().into(),
+                            particle.normalized_age(),
+                        )
+                    });
                 quads.push(VanillaParticleQuad {
                     kind: particle.kind,
                     positions,
@@ -3797,6 +4189,205 @@ fn append_emitter_children(
         }
         particle.emitted_ticks += 1;
     }
+}
+
+/// `Particle.MAXIMUM_COLLISION_VELOCITY_SQUARED` (`Mth.square(100.0)`, the
+/// `static {}` of `gcn` in the pinned jar): a move faster than 100 blocks per
+/// tick skips collision entirely instead of tunnelling through a loaded chunk.
+const MAXIMUM_COLLISION_VELOCITY_SQUARED: f64 = 10_000.0;
+
+/// Vanilla `Particle.<init>`'s lifetime draw:
+/// `(int)(4.0F / (random.nextFloat() * 0.9F + 0.1F))`, i.e. `4..=40` ticks.
+fn particle_default_lifetime_ticks(draw: f32) -> u32 {
+    let lifetime = (4.0 / (draw.clamp(0.0, 1.0) * 0.9 + 0.1)) as i64;
+    lifetime.clamp(1, 40) as u32
+}
+
+/// Run one `Particle.tick()` per 20 Hz tick `dt_secs` has not covered yet for
+/// a `TerrainParticle`, then mirror the recurrence state onto the particle's
+/// public fields. Returns `false` when the lifetime is spent, which drops the
+/// particle the tick vanilla calls `remove()` on.
+fn advance_terrain_particle<F>(
+    pos: &mut [f32; 3],
+    vel: &mut [f32; 3],
+    age_secs: &mut f32,
+    elapsed: f64,
+    terrain: &mut VanillaTerrainParticle,
+    blocks: &mut F,
+) -> bool
+where
+    F: FnMut([f64; 6]) -> Vec<[f64; 6]>,
+{
+    let due = ((elapsed * 20.0).floor().max(0.0) as u32)
+        .saturating_sub(terrain.ticks.integrated);
+    if !terrain.ticks.run_ticks(due, blocks) {
+        return false;
+    }
+    *pos = terrain.ticks.pos.map(|value| value as f32);
+    *vel = terrain.ticks.vel.map(|value| value as f32);
+    *age_secs = terrain.ticks.age as f32 / 20.0;
+    pos.iter()
+        .chain(vel.iter())
+        .all(|value| value.is_finite())
+}
+
+/// `Particle.tick()` (`gcn.a()V`) in its bytecode order: age test, gravity,
+/// the collision-clipped move, friction, then the on-ground `0.7` on X/Z.
+fn terrain_tick<F>(ticks: &mut VanillaParticleTicks, blocks: &mut F) -> bool
+where
+    F: FnMut([f64; 6]) -> Vec<[f64; 6]>,
+{
+    if ticks.age >= ticks.lifetime {
+        return false;
+    }
+    ticks.age += 1;
+    ticks.vel[1] -= 0.04 * f64::from(ticks.gravity);
+    terrain_move(ticks, blocks);
+    let friction = f64::from(ticks.friction);
+    for velocity in ticks.vel.iter_mut() {
+        *velocity *= friction;
+    }
+    if ticks.on_ground {
+        ticks.vel[0] *= 0.699_999_988_079_071;
+        ticks.vel[2] *= 0.699_999_988_079_071;
+    }
+    ticks.integrated += 1;
+    true
+}
+
+/// `Particle.move(xd, yd, zd)` (`gcn.a(DDD)V`): clip against the block shapes
+/// the sweep touches, latch `onGround`/`stoppedByCollision`, and zero the
+/// horizontal velocity of any axis the clip shortened.
+fn terrain_move<F>(ticks: &mut VanillaParticleTicks, blocks: &mut F)
+where
+    F: FnMut([f64; 6]) -> Vec<[f64; 6]>,
+{
+    if ticks.stopped_by_collision {
+        return;
+    }
+    let applied = ticks.vel;
+    let mut clipped = applied;
+    let squared = clipped[0] * clipped[0] + clipped[1] * clipped[1] + clipped[2] * clipped[2];
+    if (clipped[0] != 0.0 || clipped[1] != 0.0 || clipped[2] != 0.0)
+        && squared < MAXIMUM_COLLISION_VELOCITY_SQUARED
+    {
+        let bounds = ticks.bounds();
+        let sweep = [
+            bounds[0] + clipped[0].min(0.0),
+            bounds[1] + clipped[1].min(0.0),
+            bounds[2] + clipped[2].min(0.0),
+            bounds[3] + clipped[0].max(0.0),
+            bounds[4] + clipped[1].max(0.0),
+            bounds[5] + clipped[2].max(0.0),
+        ];
+        let shapes = blocks(sweep);
+        clipped = collide_with_shapes(clipped, bounds, &shapes);
+    }
+    if clipped[0] != 0.0 || clipped[1] != 0.0 || clipped[2] != 0.0 {
+        // `setLocationFromBoundingbox`: the render position is the moved AABB
+        // bottom centre, which is the old position plus the clipped delta.
+        for (position, delta) in ticks.pos.iter_mut().zip(clipped) {
+            *position += delta;
+        }
+    }
+    if applied[1].abs() >= 1.0e-5 && clipped[1].abs() < 1.0e-5 {
+        ticks.stopped_by_collision = true;
+    }
+    ticks.on_ground = applied[1] != clipped[1] && applied[1] < 0.0;
+    if applied[0] != clipped[0] {
+        ticks.vel[0] = 0.0;
+    }
+    if applied[2] != clipped[2] {
+        ticks.vel[2] = 0.0;
+    }
+}
+
+/// `Entity.collideWithShapes(movement, box, shapes)`: Y first, then the
+/// smaller of |X|/|Z|, then the other one — the order that decides which face
+/// a diagonal move slides along.
+fn collide_with_shapes(movement: [f64; 3], bounds: [f64; 6], shapes: &[[f64; 6]]) -> [f64; 3] {
+    if shapes.is_empty() {
+        return movement;
+    }
+    let [mut dx, mut dy, mut dz] = movement;
+    let mut bounds = bounds;
+    if dy != 0.0 {
+        dy = shapes_collide(1, bounds, shapes, dy);
+        if dy != 0.0 {
+            bounds = moved_bounds(bounds, [0.0, dy, 0.0]);
+        }
+    }
+    let x_first = dx.abs() < dz.abs();
+    if x_first && dz != 0.0 {
+        dz = shapes_collide(2, bounds, shapes, dz);
+        if dz != 0.0 {
+            bounds = moved_bounds(bounds, [0.0, 0.0, dz]);
+        }
+    }
+    if dx != 0.0 {
+        dx = shapes_collide(0, bounds, shapes, dx);
+        if !x_first && dx != 0.0 {
+            bounds = moved_bounds(bounds, [dx, 0.0, 0.0]);
+        }
+    }
+    if !x_first && dz != 0.0 {
+        dz = shapes_collide(2, bounds, shapes, dz);
+    }
+    [dx, dy, dz]
+}
+
+/// `Shapes.collide(axis, box, shapes, movement)`.
+fn shapes_collide(axis: usize, bounds: [f64; 6], shapes: &[[f64; 6]], movement: f64) -> f64 {
+    let mut movement = movement;
+    for shape in shapes {
+        if movement.abs() < 1.0e-7 {
+            return 0.0;
+        }
+        movement = clip_axis(axis, *shape, bounds, movement);
+    }
+    movement
+}
+
+/// `VoxelShape.collide(axis, collisionBox, desiredOffset)` for one box: a
+/// box that does not overlap on the two cross axes clips nothing, and an
+/// overlapping one shortens the move to its face.
+fn clip_axis(axis: usize, block: [f64; 6], bounds: [f64; 6], movement: f64) -> f64 {
+    const EPSILON: f64 = 1.0e-7;
+    let (first, second) = match axis {
+        0 => (1, 2),
+        1 => (0, 2),
+        _ => (0, 1),
+    };
+    if bounds[first + 3] - block[first] <= -EPSILON
+        || bounds[first] - block[first + 3] >= EPSILON
+        || bounds[second + 3] - block[second] <= -EPSILON
+        || bounds[second] - block[second + 3] >= EPSILON
+    {
+        return movement;
+    }
+    if movement > 0.0 {
+        let limit = block[axis] - bounds[axis + 3];
+        if limit >= -EPSILON {
+            return movement.min(limit);
+        }
+    } else {
+        let limit = block[axis + 3] - bounds[axis];
+        if limit <= EPSILON {
+            return movement.max(limit);
+        }
+    }
+    movement
+}
+
+fn moved_bounds(bounds: [f64; 6], delta: [f64; 3]) -> [f64; 6] {
+    [
+        bounds[0] + delta[0],
+        bounds[1] + delta[1],
+        bounds[2] + delta[2],
+        bounds[3] + delta[0],
+        bounds[4] + delta[1],
+        bounds[5] + delta[2],
+    ]
 }
 
 fn apply_vanilla_motion_overlay(particle: &mut VanillaParticle, t: f32) {

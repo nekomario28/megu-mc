@@ -4252,6 +4252,20 @@ pub struct GpuRenderer {
     particle_atlas_frames: Option<VanillaParticleTextureAtlas>,
     entity_env_bg: wgpu::BindGroup,
     particle_env_bg: wgpu::BindGroup,
+    /// Group 2 for `ParticleRenderType.TERRAIN_SHEET` quads: the same layout
+    /// bound to the *blocks* atlas, which is where vanilla draws `block`
+    /// debris (`TerrainParticle.getRenderType`). Rebuilt by
+    /// [`Self::upload_block_atlas`].
+    particle_terrain_env_bg: wgpu::BindGroup,
+    /// Instance range `0..particle_terrain_instances` of the billboard ring
+    /// samples the blocks atlas.
+    particle_terrain_instances: u32,
+    /// Per-instance terrain-sheet flag, pushed in lockstep with
+    /// `particle_instance_scratch`.
+    particle_instance_terrain: Vec<bool>,
+    /// Terrain-sheet quads in the CPU quad stream — always the leading run,
+    /// mirroring the instanced partition.
+    particle_terrain_quads: usize,
     destroy_stage_textures: Vec<wgpu::Texture>,
     world_env_textures: BTreeMap<VanillaEnvTexture, wgpu::Texture>,
     world_overlay_textures: BTreeMap<VanillaMiscOverlay, wgpu::Texture>,
@@ -4809,6 +4823,27 @@ struct ParticleInstanceRing {
     capacity: usize,
     /// Instance count staged for the current frame (`0` = nothing drawn).
     count: u32,
+}
+
+/// Stable-partition `instances` so the terrain-sheet records (`flags[i]`) come
+/// first, and report how many there are. The caller draws `0..count` with the
+/// blocks atlas and `count..len` with the particle atlas — vanilla's
+/// `TERRAIN_SHEET` layer against the rest of `ParticleRenderType`.
+fn partition_terrain_instances(instances: &mut Vec<ParticleInstance>, flags: &[bool]) -> u32 {
+    let terrain = flags.iter().filter(|flag| **flag).count();
+    if terrain == 0 || terrain == instances.len() {
+        return terrain as u32;
+    }
+    let mut ordered = Vec::with_capacity(instances.len());
+    for pass in [true, false] {
+        for (instance, &flag) in instances.iter().zip(flags) {
+            if flag == pass {
+                ordered.push(*instance);
+            }
+        }
+    }
+    *instances = ordered;
+    terrain as u32
 }
 
 /// Upload `instances` into the billboard ring under the same
@@ -8545,6 +8580,13 @@ impl GpuRenderer {
         let bind_group = gpu_atlas.bind_group(device, &self.composite);
         self.composite.atlas = gpu_atlas;
         self.composite.env_bg = bind_group;
+        // Terrain-sheet particles read this atlas, so the block-debris bind
+        // group follows every atlas upload.
+        self.particle_terrain_env_bg = visual_env_bind_group(
+            &self.ctx.device,
+            &self.composite,
+            &self.composite.atlas.texture,
+        );
         self.atlas_epoch += 1;
         Ok(())
     }
@@ -9289,6 +9331,10 @@ impl GpuRenderer {
             upload_color_texture(&ctx, "particle-texture-fallback-white", 1, 1, &[255; 4]);
         let entity_env_bg = visual_env_bind_group(&ctx.device, &composite, &entity_fallback);
         let particle_env_bg = visual_env_bind_group(&ctx.device, &composite, &particle_fallback);
+        // Terrain-sheet particles sample the blocks atlas; before it is
+        // uploaded the white fallback matches every other missing texture.
+        let particle_terrain_env_bg =
+            visual_env_bind_group(&ctx.device, &composite, &particle_fallback);
         Self {
             ctx,
             target_format,
@@ -9566,6 +9612,10 @@ impl GpuRenderer {
             particle_atlas_frames: None,
             entity_env_bg,
             particle_env_bg,
+            particle_terrain_env_bg,
+            particle_terrain_instances: 0,
+            particle_instance_terrain: Vec::with_capacity(MAX_DYNAMIC_QUADS),
+            particle_terrain_quads: 0,
             destroy_stage_textures: Vec::new(),
             world_env_textures: BTreeMap::new(),
             world_overlay_textures: BTreeMap::new(),
@@ -10146,6 +10196,7 @@ impl GpuRenderer {
     pub fn set_particle_billboards(&mut self, quads: &[VanillaParticleQuad]) {
         self.particle_alphas.clear();
         self.particle_instance_scratch.clear();
+        self.particle_instance_terrain.clear();
         self.particle_instances_capped += quads.len().saturating_sub(MAX_DYNAMIC_QUADS) as u64;
         if self.particle_instancing {
             let mut cpu_only = false;
@@ -10154,6 +10205,7 @@ impl GpuRenderer {
                     ParticleBillboardPack::Skip => {}
                     ParticleBillboardPack::Instanced(instance) => {
                         self.particle_instance_scratch.push(instance);
+                        self.particle_instance_terrain.push(quad.is_terrain_sheet());
                     }
                     ParticleBillboardPack::CpuOnly => cpu_only = true,
                 }
@@ -10164,6 +10216,7 @@ impl GpuRenderer {
             }
             self.particle_cpu_fallbacks += 1;
             self.particle_instance_scratch.clear();
+            self.particle_instance_terrain.clear();
         } else {
             self.particle_cpu_fallbacks += 1;
         }
@@ -10172,39 +10225,47 @@ impl GpuRenderer {
         }
         self.particle_vertex_scratch.clear();
         self.particle_index_scratch.clear();
-        for quad in quads.iter().take(MAX_DYNAMIC_QUADS) {
-            if !quad.color.iter().all(|v| v.is_finite()) {
-                continue;
-            }
-            let u = [
-                quad.positions[1][0] - quad.positions[0][0],
-                quad.positions[1][1] - quad.positions[0][1],
-                quad.positions[1][2] - quad.positions[0][2],
-            ];
-            let v = [
-                quad.positions[3][0] - quad.positions[0][0],
-                quad.positions[3][1] - quad.positions[0][1],
-                quad.positions[3][2] - quad.positions[0][2],
-            ];
-            let n = [
-                u[1] * v[2] - u[2] * v[1],
-                u[2] * v[0] - u[0] * v[2],
-                u[0] * v[1] - u[1] * v[0],
-            ];
-            let length = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-            if !length.is_finite() || length <= f32::EPSILON {
-                continue;
-            }
-            let normal = n.map(|component| component / length);
-            if append_dynamic_quad(
-                &mut self.particle_vertex_scratch,
-                &mut self.particle_index_scratch,
-                quad.positions,
-                normal,
-                quad.uv,
-                [quad.color[0], quad.color[1], quad.color[2]],
-            ) {
-                self.particle_alphas.push(quad.color[3].clamp(0.0, 1.0));
+        // Terrain-sheet quads lead the stream so one bind group covers each
+        // contiguous run: vanilla draws that layer from the blocks atlas.
+        self.particle_terrain_quads = 0;
+        for pass in [true, false] {
+            for quad in quads.iter().take(MAX_DYNAMIC_QUADS) {
+                if quad.is_terrain_sheet() != pass || !quad.color.iter().all(|v| v.is_finite()) {
+                    continue;
+                }
+                let u = [
+                    quad.positions[1][0] - quad.positions[0][0],
+                    quad.positions[1][1] - quad.positions[0][1],
+                    quad.positions[1][2] - quad.positions[0][2],
+                ];
+                let v = [
+                    quad.positions[3][0] - quad.positions[0][0],
+                    quad.positions[3][1] - quad.positions[0][1],
+                    quad.positions[3][2] - quad.positions[0][2],
+                ];
+                let n = [
+                    u[1] * v[2] - u[2] * v[1],
+                    u[2] * v[0] - u[0] * v[2],
+                    u[0] * v[1] - u[1] * v[0],
+                ];
+                let length = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                if !length.is_finite() || length <= f32::EPSILON {
+                    continue;
+                }
+                let normal = n.map(|component| component / length);
+                if append_dynamic_quad(
+                    &mut self.particle_vertex_scratch,
+                    &mut self.particle_index_scratch,
+                    quad.positions,
+                    normal,
+                    quad.uv,
+                    [quad.color[0], quad.color[1], quad.color[2]],
+                ) {
+                    self.particle_alphas.push(quad.color[3].clamp(0.0, 1.0));
+                    if pass {
+                        self.particle_terrain_quads += 1;
+                    }
+                }
             }
         }
         let (allocs, reuses) = stage_dynamic_geometry(
@@ -10255,6 +10316,7 @@ impl GpuRenderer {
         if self.particle_instancing {
             self.particle_alphas.clear();
             self.particle_instance_scratch.clear();
+            self.particle_instance_terrain.clear();
             let (right, up) = VanillaParticleWorld::billboard_axes(camera_right, camera_up);
             let particles = world.particles();
             self.particle_instances_capped +=
@@ -10285,6 +10347,7 @@ impl GpuRenderer {
                     uv_dv: [0.0, v0 - v1],
                     color: color.map(|c| c.clamp(0.0, 1.0)),
                 });
+                self.particle_instance_terrain.push(particle.terrain.is_some());
             }
             self.stage_billboard_scratch();
         } else {
@@ -10310,6 +10373,13 @@ impl GpuRenderer {
         if let Some(r) = self.particles.as_mut() {
             r.index_count = 0;
         }
+        // Terrain-sheet instances lead the ring so `0..terrain` draws with the
+        // blocks atlas and the rest with the particle sheet, which is the
+        // layer split vanilla's `ParticleRenderType` makes.
+        self.particle_terrain_instances = partition_terrain_instances(
+            &mut self.particle_instance_scratch,
+            &self.particle_instance_terrain,
+        );
         self.particle_instance_uploads += self.particle_instance_scratch.len() as u64;
         let (allocs, reuses) = stage_particle_instances(
             &self.ctx,
@@ -17439,13 +17509,9 @@ impl GpuRenderer {
         if let Some(ring) = &self.particle_instances {
             if ring.count > 0 {
                 if let Some(billboards) = gpu.billboard.as_ref() {
-                    pass.set_pipeline(
-                        shadow
-                            .and_then(|s| s.billboard_color.as_ref())
-                            .unwrap_or(&billboards.pipeline),
-                    );
+                    let shadow_billboard = shadow.and_then(|s| s.billboard_color.as_ref());
+                    pass.set_pipeline(shadow_billboard.unwrap_or(&billboards.pipeline));
                     pass.set_bind_group(0, &gpu.lit_frame_bg, &[]);
-                    pass.set_bind_group(2, &self.particle_env_bg, &[]);
                     let off = push_lit_draw(
                         draws,
                         view_proj,
@@ -17463,7 +17529,23 @@ impl GpuRenderer {
                         billboards.quad_indices.slice(..),
                         wgpu::IndexFormat::Uint32,
                     );
-                    pass.draw_indexed(0..6, 0, 0..ring.count);
+                    // The shadow billboard shader builds coverage, not an
+                    // albedo sample, so it keeps the particle sheet for the
+                    // whole range; the lit path splits the block-debris run
+                    // onto the blocks atlas.
+                    let terrain = if shadow_billboard.is_some() {
+                        0
+                    } else {
+                        self.particle_terrain_instances.min(ring.count)
+                    };
+                    if terrain > 0 {
+                        pass.set_bind_group(2, &self.particle_terrain_env_bg, &[]);
+                        pass.draw_indexed(0..6, 0, 0..terrain);
+                    }
+                    if ring.count > terrain {
+                        pass.set_bind_group(2, &self.particle_env_bg, &[]);
+                        pass.draw_indexed(0..6, 0, terrain..ring.count);
+                    }
                     pass.set_bind_group(2, &gpu.env_bg, &[]);
                 }
             }
@@ -17472,10 +17554,17 @@ impl GpuRenderer {
         if let Some(mesh) = particles {
             pass.set_pipeline(self.subworld_lit_pipeline(true));
             pass.set_bind_group(0, &gpu.lit_frame_bg, &[]);
-            pass.set_bind_group(2, &self.particle_env_bg, &[]);
             pass.set_vertex_buffer(0, mesh.vertices.slice(..));
             pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
             for (i, &alpha) in self.particle_alphas.iter().enumerate() {
+                // `set_particle_billboards` stages the terrain-sheet quads as
+                // the leading run, so the atlas switches exactly once.
+                let atlas = if i < self.particle_terrain_quads {
+                    &self.particle_terrain_env_bg
+                } else {
+                    &self.particle_env_bg
+                };
+                pass.set_bind_group(2, atlas, &[]);
                 let off = push_lit_draw(
                     draws,
                     view_proj,
@@ -17768,6 +17857,54 @@ fn index_buffer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `TERRAIN_SHEET` particles draw from the blocks atlas, so the instanced
+    /// ring hands the terrain records to the leading (block-atlas) draw range
+    /// and leaves the order inside each run alone.
+    #[test]
+    fn terrain_sheet_instances_lead_the_billboard_ring() {
+        let instance = |x: f32| ParticleInstance {
+            center: [x, 0.0, 0.0],
+            ..ParticleInstance::default()
+        };
+        let mut instances = vec![instance(0.0), instance(1.0), instance(2.0), instance(3.0)];
+        let flags = [false, true, false, true];
+        assert_eq!(partition_terrain_instances(&mut instances, &flags), 2);
+        let centers: Vec<f32> = instances.iter().map(|i| i.center[0]).collect();
+        assert_eq!(centers, vec![1.0, 3.0, 0.0, 2.0]);
+        // An all-particle frame and an all-terrain frame are left untouched.
+        let mut plain = vec![instance(0.0), instance(1.0)];
+        assert_eq!(
+            partition_terrain_instances(&mut plain, &[false, false]),
+            0
+        );
+        assert_eq!(plain[0].center[0], 0.0);
+        let mut debris = vec![instance(0.0), instance(1.0)];
+        assert_eq!(partition_terrain_instances(&mut debris, &[true, true]), 2);
+        assert_eq!(debris[0].center[0], 0.0);
+    }
+
+    /// A `block` quad is the vanilla `TerrainParticle` render type; every
+    /// other staged quad samples the particle sheet.
+    #[test]
+    fn block_quads_are_the_terrain_sheet() {
+        use megu_client_mesh::ber_instancing::{VanillaParticleKind, VanillaParticleQuad};
+        let quad = |kind| VanillaParticleQuad {
+            kind,
+            positions: [[0.0; 3]; 4],
+            uv: [[0.0; 2]; 4],
+            color: [1.0; 4],
+        };
+        assert!(quad(VanillaParticleKind::Block).is_terrain_sheet());
+        for kind in [
+            VanillaParticleKind::BlockMarker,
+            VanillaParticleKind::Dust,
+            VanillaParticleKind::Flame,
+            VanillaParticleKind::PotionSwirl,
+        ] {
+            assert!(!quad(kind).is_terrain_sheet(), "{kind:?}");
+        }
+    }
 
     #[test]
     fn resident_visual_atlases_use_srgb_with_nearest_sampling() {

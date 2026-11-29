@@ -2025,6 +2025,82 @@ fn fluid_face_sprites(
     Some(faces)
 }
 
+/// Resolve `name` against the packed atlas placements the way
+/// `GpuRenderer::atlas_sprite_index` does: exact sprite name first, then the
+/// path part of a `namespace:path` id, then a `minecraft:`-prefixed guess.
+fn sprite_placement<'a>(
+    placements: &'a BTreeMap<String, SpritePlacement>,
+    name: &str,
+) -> Option<&'a SpritePlacement> {
+    if let Some(found) = placements.get(name) {
+        return Some(found);
+    }
+    if let Some((_, path)) = name.split_once(':') {
+        if let Some(found) = placements.get(path) {
+            return Some(found);
+        }
+    }
+    placements.get(&format!("minecraft:{name}"))
+}
+
+/// Normalized `[u0, v0, u1, v1]` rect of one packed block sprite.
+fn sprite_uv_rect(meta: &CompiledAssetMeta, name: &str) -> Option<[f32; 4]> {
+    let placement = sprite_placement(&meta.placements, name)?;
+    let width = meta.atlas_width as f32;
+    let height = meta.atlas_height as f32;
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let x = placement.x as f32;
+    let y = placement.y as f32;
+    Some([
+        x / width,
+        y / height,
+        (x + placement.width as f32) / width,
+        (y + placement.height as f32) / height,
+    ])
+}
+
+/// `BlockState.getParticleIcon`: the block model's `particle` material, which
+/// `block/cube_all`-style models bind to `#all`. A model without an explicit
+/// `particle` key falls back to the face textures, exactly what the model
+/// baker would draw. `None` leaves the particle on its own atlas sprite.
+fn block_particle_sprite(
+    meta: &CompiledAssetMeta,
+    state_name: &str,
+    has_sprite: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let (namespace, block, properties) = parse_block_state_name(state_name).ok()?;
+    let def = meta.blockstates.get(&format!("{namespace}:{block}"))?;
+    let mut props = blockstate::representative_props(def);
+    props.extend(properties);
+    let resolution = blockstate::resolve_blockstate(def, &props, [0, 0, 0]).ok()?;
+    let specs = match resolution {
+        BlockStateResolution::Variant(variant) => vec![variant],
+        BlockStateResolution::Multipart(variants) => variants,
+    };
+    let mut fallback = None;
+    for spec in &specs {
+        let Ok(textures) = meta.model_stack.resolved_textures(&spec.model) else {
+            continue;
+        };
+        if let Some(texture) = textures.get("particle").filter(|t| has_sprite(t)) {
+            return Some(texture.clone());
+        }
+        if fallback.is_none() {
+            fallback = ["all", "texture", "cross", "side", "up"]
+                .iter()
+                .find_map(|key| {
+                    textures
+                        .get(*key)
+                        .filter(|texture| has_sprite(texture.as_str()))
+                        .cloned()
+                });
+        }
+    }
+    fallback
+}
+
 /// Packed cubes use the first model layer facing each direction. The
 /// baked-geometry path draws additional layers such as the grass fringe.
 fn block_face_sprites(
@@ -5792,9 +5868,27 @@ impl LiveSession {
                     self.tactile_sim.step(0.05);
                 }
                 // Particles advance on the fixed 20 Hz clock, like vanilla's
-                // `ParticleEngine.tick`, not on the frame delta.
+                // `ParticleEngine.tick`, not on the frame delta. Terrain
+                // debris clips against the level's collision shapes
+                // (`CollisionGetter.getBlockCollisions(null, sweep)`), which
+                // is what stops a broken block's shards at the floor.
                 if particles_active {
-                    self.vanilla_particles.step(0.05);
+                    let world = &self.world;
+                    self.vanilla_particles.step_with_collision(0.05, |sweep| {
+                        world
+                            .collect_collision_aabbs(Aabb {
+                                min: [sweep[0], sweep[1], sweep[2]],
+                                max: [sweep[3], sweep[4], sweep[5]],
+                            })
+                            .into_iter()
+                            .map(|aabb| {
+                                [
+                                    aabb.min[0], aabb.min[1], aabb.min[2], aabb.max[0],
+                                    aabb.max[1], aabb.max[2],
+                                ]
+                            })
+                            .collect()
+                    });
                 }
                 self.world.tick_entities();
                 self.frame_timings.push_tick(tick_start.elapsed());
@@ -11905,20 +11999,47 @@ impl LiveSession {
             pos[2] as f32 + 0.5,
         ];
         if event == 2001 {
-            // Block break: `data` is the destroyed block-state id —
-            // derive the family break sound and emit the crack burst.
-            let sound =
-                state_block_name(&self.world, self.mod_registry.as_ref(), data.max(0) as u32)
-                    .map(break_sound_for_block)
-                    .unwrap_or("minecraft:block.stone.break");
+            // Block break: `data` is the destroyed block-state id — derive the
+            // family break sound and spawn the vanilla debris lattice.
+            let state = data.max(0) as u32;
+            let sound = state_block_name(&self.world, self.mod_registry.as_ref(), state)
+                .map(break_sound_for_block)
+                .unwrap_or("minecraft:block.stone.break");
             self.emit_effect_sound(sound, 4, 1.0, 0.8, center);
-            let tick = self.next_tactile_event_tick();
-            self.tactile_sim.emit_impact_sparks(
-                center,
-                [0.0, 1.0, 0.0],
-                ImpactMaterial::OreOrStone,
-                tick,
-            );
+            // `ClientLevel.addDestroyBlockEffect` is a one-liner into
+            // `ParticleEngine.destroy(pos, state)`: the state's own shape boxes
+            // seed a `0.25`-block lattice of `TerrainParticle`s. Megu spawned a
+            // fixed `OreOrStone` spark burst here instead
+            // (`audit/gfx-particles-effects-jar-audit-20261129.md` BP-1).
+            let mut boxes = Vec::new();
+            self.world
+                .blocks
+                .push_collision_aabbs(state, pos[0], pos[1], pos[2], &mut boxes);
+            if boxes.is_empty() {
+                // Air, or a state with no shape of its own: vanilla's
+                // `forAllBoxes` visits nothing either.
+                return;
+            }
+            let shapes: Vec<[f64; 6]> = boxes
+                .iter()
+                .map(|aabb| {
+                    // `VoxelShape.forAllBoxes` yields block-space boxes; the
+                    // table returns them already offset by `pos`.
+                    let origin = [pos[0] as f64, pos[1] as f64, pos[2] as f64];
+                    [
+                        aabb.min[0] - origin[0],
+                        aabb.min[1] - origin[1],
+                        aabb.min[2] - origin[2],
+                        aabb.max[0] - origin[0],
+                        aabb.max[1] - origin[1],
+                        aabb.max[2] - origin[2],
+                    ]
+                })
+                .collect();
+            let sprite = self.block_particle_sprite(state);
+            let seed = self.next_particle_seed(center.map(f64::from));
+            self.vanilla_particles
+                .spawn_terrain_destroy(state, pos, &shapes, sprite, seed);
             return;
         }
         if matches!(event, 1505 | 2005) {
@@ -11952,6 +12073,19 @@ impl LiveSession {
         if let Some(sound) = block_event_sound(&name, action, parameter) {
             self.emit_effect_sound(sound, 4, 0.5, 1.0, center);
         }
+    }
+
+    /// `BlockState.getParticleIcon` for one state id, as a normalized block
+    /// atlas rect. `None` until the block atlas metadata has loaded, or when
+    /// the model names no packed sprite — the particle then keeps its own
+    /// atlas sprite.
+    fn block_particle_sprite(&self, state: u32) -> Option<[f32; 4]> {
+        let meta = self.atlas_meta.as_ref()?;
+        let name = state_block_name(&self.world, self.mod_registry.as_ref(), state)?;
+        let sprite = block_particle_sprite(meta, name, |texture| {
+            sprite_placement(&meta.placements, texture).is_some()
+        })?;
+        sprite_uv_rect(meta, &sprite)
     }
 
     /// `level_particles` → the bounded billboard particle store, with
@@ -11990,19 +12124,33 @@ impl LiveSession {
         let Some(kind) = VanillaParticleKind::from_protocol_id(protocol_id) else {
             return;
         };
+        // A `block` packet particle is a vanilla `TerrainParticle`: its UVs
+        // come from the block's own `particle` sprite, not the particle sheet
+        // (IO-1). Every other kind has no block sprite to resolve.
+        let block_sprite = match payload {
+            VanillaParticlePayload::BlockState(state)
+                if kind.canonical() == VanillaParticleKind::Block =>
+            {
+                self.block_particle_sprite(state)
+            }
+            _ => None,
+        };
         // One advancing stream per packet: vanilla draws from the shared
         // client `RandomSource`, so two identical packets still differ.
         let seed = self.next_particle_seed(pos);
         self.vanilla_particles
-            .spawn_level_particle(VanillaLevelParticleBurst {
-                protocol_id,
-                pos,
-                spread,
-                max_speed,
-                count,
-                seed,
-                payload,
-            });
+            .spawn_level_particle_with_sprite(
+                VanillaLevelParticleBurst {
+                    protocol_id,
+                    pos,
+                    spread,
+                    max_speed,
+                    count,
+                    seed,
+                    payload,
+                },
+                block_sprite,
+            );
         if count == 0 {
             return;
         }
@@ -15352,6 +15500,49 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `BlockState.getParticleIcon` is the block model's `particle` material,
+    /// and `TerrainParticle` samples the `/4` sub-cells of that atlas rect —
+    /// the sprite a broken block's debris is cut from (BP-1/IO-1).
+    #[test]
+    fn block_particle_sprite_resolves_the_particle_material_and_atlas_rect() {
+        use megu_client_mesh::model_baker::RawModelJson;
+
+        let stone = RawModelJson::parse(r##"{"textures":{"particle":"stone","all":"stone"}}"##)
+            .unwrap();
+        let meta = CompiledAssetMeta {
+            atlas_width: 256,
+            atlas_height: 128,
+            placements: BTreeMap::from([(
+                "stone".to_string(),
+                SpritePlacement {
+                    x: 32,
+                    y: 16,
+                    width: 16,
+                    height: 16,
+                },
+            )]),
+            blockstates: BTreeMap::from([(
+                "minecraft:stone".into(),
+                BlockStateDef::parse(r#"{"variants":{"":{"model":"block/stone"}}}"#).unwrap(),
+            )]),
+            model_stack: ResourcePackModelStack::new()
+                .with_pack(BTreeMap::from([("block/stone".into(), stone)])),
+            ..CompiledAssetMeta::default()
+        };
+        let has_sprite = |name: &str| sprite_placement(&meta.placements, name).is_some();
+        let sprite = block_particle_sprite(&meta, "minecraft:stone", has_sprite)
+            .expect("the model's particle material");
+        assert_eq!(sprite, "stone");
+        assert_eq!(
+            sprite_uv_rect(&meta, &sprite),
+            Some([32.0 / 256.0, 16.0 / 128.0, 48.0 / 256.0, 32.0 / 128.0])
+        );
+        // An unpacked state and an unknown sprite resolve to nothing, which
+        // leaves the particle on its own atlas frame.
+        assert!(block_particle_sprite(&meta, "minecraft:dirt", has_sprite).is_none());
+        assert_eq!(sprite_uv_rect(&meta, "dirt"), None);
     }
 
     #[test]
@@ -19374,6 +19565,55 @@ mod tests {
             live.vanilla_particles.len(),
             megu_client_mesh::ber_instancing::MAX_VANILLA_PARTICLES
         );
+    }
+
+    /// `level_event` 2001 is `ClientLevel.addDestroyBlockEffect` ->
+    /// `ParticleEngine.destroy`: a `0.25`-block lattice of `TerrainParticle`s
+    /// seeded from the destroyed state's own shape boxes. Megu used to emit a
+    /// fixed `OreOrStone` spark burst here instead (BP-1).
+    #[test]
+    fn block_break_level_event_spawns_the_vanilla_debris_lattice() {
+        let (mut live, _tx) = session();
+        // Builtin fallback table: state 1 is an opaque cube with the unit box.
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::LevelEvent {
+            event: 2001,
+            pos: [4, 64, -3],
+            data: 1,
+            disable_relative_volume: false,
+        }))
+        .unwrap();
+        assert_eq!(live.vanilla_particles.len(), 64);
+        for particle in live.vanilla_particles.particles() {
+            assert_eq!(particle.kind.canonical(), VanillaParticleKind::Block);
+            assert_eq!(particle.payload, VanillaParticlePayload::BlockState(1));
+            let terrain = particle.terrain.expect("TerrainParticle");
+            assert_eq!(terrain.ticks.gravity, 1.0);
+            assert_eq!(terrain.ticks.friction, 0.98);
+            for axis in 0..3 {
+                let local = particle.pos[axis] - [4.0f32, 64.0, -3.0][axis];
+                assert!((0.0..1.0).contains(&local), "{local}");
+            }
+        }
+        // Vanilla spawns no sparks for a block break: the debris *is* the FX.
+        assert!(
+            live.tactile_sim().particles().is_empty(),
+            "the hardcoded spark burst is gone"
+        );
+    }
+
+    /// Air has no shape boxes, so `forAllBoxes` visits nothing and vanilla
+    /// spawns nothing at all.
+    #[test]
+    fn block_break_level_event_on_air_spawns_nothing() {
+        let (mut live, _tx) = session();
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::LevelEvent {
+            event: 2001,
+            pos: [0, 64, 0],
+            data: 0,
+            disable_relative_volume: false,
+        }))
+        .unwrap();
+        assert!(live.vanilla_particles.is_empty());
     }
 
     /// Vanilla builds a new `ParticleEngine` per level, so a dimension
