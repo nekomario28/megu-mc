@@ -3209,15 +3209,6 @@ impl SpatialAudioEngine {
         self.acoustic_class
     }
 
-    /// Listener-space spherical geometry: azimuth (positive = right),
-    /// elevation, and distance.
-    fn spherical(&self) -> (f32, f32, f32) {
-        let d = sub3(self.source.position, self.listener.position);
-        let dist = norm3(d);
-        let (az, el) = self.direction_spherical(d);
-        (az, el, dist)
-    }
-
     /// Azimuth/elevation of an arbitrary world-space direction in listener
     /// space. The vector need not be unit length; degenerate input maps to
     /// dead ahead.

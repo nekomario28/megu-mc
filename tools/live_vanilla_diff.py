@@ -1273,10 +1273,16 @@ def server_properties(port, seed, world_type):
 
 
 def ops_json(name):
-    """Operator entry so the probe may run /gamerule and /scoreboard."""
+    """Operator entry so the probe may run /seed, /gamerule and /scoreboard.
+
+    Level 4 under the probe's exact offline v3 UUID: both servers boot with
+    `online-mode=false`, so the name-only lookup resolves to this entry and the
+    command gate sees a level-4 source. `bypassesPlayerLimit` stays false —
+    the world has eight slots and one player, so the flag changes nothing.
+    """
     return json.dumps([{"uuid": dashed_uuid(offline_uuid(name)),
                         "name": name, "level": 4,
-                        "bypassesPlayerLimit": True}])
+                        "bypassesPlayerLimit": False}])
 
 
 def log_tail(path, limit=4000):
@@ -1398,10 +1404,10 @@ def probe_candidates(name, repo_root=None):
 def resolve_vanilla_jar(explicit=None):
     """--vanilla-server-jar, MEGU_VANILLA_SERVER_JAR, then local candidates."""
     if explicit:
-        return Path(explicit).expanduser()
+        return Path(explicit).expanduser().resolve()
     env = os.environ.get("MEGU_VANILLA_SERVER_JAR")
     if env:
-        return Path(env).expanduser()
+        return Path(env).expanduser().resolve()
     for candidate in probe_candidates("server.jar"):
         if candidate.is_file():
             return candidate
@@ -1411,11 +1417,11 @@ def resolve_vanilla_jar(explicit=None):
 def resolve_megu_bin(explicit=None, repo_root=None):
     """--megu-bin, MEGU_SERVER_BIN / MEGU_BIN, then the workspace target dirs."""
     if explicit:
-        return Path(explicit).expanduser()
+        return Path(explicit).expanduser().resolve()
     for key in ("MEGU_SERVER_BIN", "MEGU_BIN"):
         env = os.environ.get(key)
         if env:
-            return Path(env).expanduser()
+            return Path(env).expanduser().resolve()
     for candidate in probe_candidates("megu", repo_root):
         if candidate.is_file():
             return candidate
@@ -1708,7 +1714,12 @@ def build_parser():
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
-    args.repo_root = args.repo_root or str(Path(__file__).resolve().parents[1])
+    # Launch inputs must be absolute before any server boots: the servers run
+    # with cwd inside a TemporaryDirectory, so a relative --megu-bin or
+    # --vanilla-server-jar would resolve against the wrong directory there.
+    args.repo_root = str(Path(
+        args.repo_root or Path(__file__).resolve().parents[1]
+    ).expanduser().resolve())
     args.mode = "megu-only" if args.megu_only else "dual"
     if args.mode == "megu-only" and args.vanilla_endpoint:
         print("ERROR: --megu-only does not take --vanilla-endpoint",

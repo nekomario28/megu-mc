@@ -689,6 +689,147 @@ class ServerPropertiesTest(unittest.TestCase):
         self.assertIn(lvd.dashed_uuid(raw), lvd.ops_json("DiffProbe"))
 
 
+class OpsJsonTest(unittest.TestCase):
+    """The ops.json body seeded into both server temp dirs."""
+
+    def test_ops_json_pins_the_probe_offline_v3_uuid_at_level_4(self):
+        # MD5("OfflinePlayer:DiffProbe") with the v3 version nibble and the
+        # RFC 4122 variant bits — the exact identity both servers see when
+        # the probe logs in with online-mode=false.
+        self.assertEqual(lvd.dashed_uuid(lvd.offline_uuid("DiffProbe")),
+                         "0f5250cd-5043-3823-aef8-eceffef3df80")
+        self.assertEqual(
+            lvd.ops_json("DiffProbe"),
+            '[{"uuid": "0f5250cd-5043-3823-aef8-eceffef3df80", '
+            '"name": "DiffProbe", "level": 4, '
+            '"bypassesPlayerLimit": false}]')
+        entries = json.loads(lvd.ops_json("DiffProbe"))
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["name"], "DiffProbe")
+        self.assertEqual(entries[0]["level"], 4)
+        self.assertIs(entries[0]["bypassesPlayerLimit"], False)
+
+
+class PathResolutionTest(ServerCase):
+    """Launch inputs become absolute before any server boots in a temp dir."""
+
+    def _chdir(self, path):
+        previous = os.getcwd()
+        os.chdir(path)
+        self.addCleanup(os.chdir, previous)
+
+    def _fake_binary(self, *parts):
+        binary = self.root.joinpath(*parts)
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        binary.chmod(0o755)
+        return binary
+
+    def test_relative_megu_bin_flag_resolves_against_invoking_cwd(self):
+        binary = self._fake_binary("dist", "megu")
+        self._chdir(self.root)
+        resolved = lvd.resolve_megu_bin("dist/megu", self.root)
+        self.assertTrue(resolved.is_absolute())
+        self.assertEqual(resolved, binary.resolve())
+
+    def test_relative_env_megu_bin_resolves_against_invoking_cwd(self):
+        binary = self._fake_binary("envbin", "megu")
+        self._chdir(self.root)
+        with mock.patch.dict(os.environ,
+                             {"MEGU_SERVER_BIN": "envbin/megu"}):
+            resolved = lvd.resolve_megu_bin(None, self.root)
+        self.assertTrue(resolved.is_absolute())
+        self.assertEqual(resolved, binary.resolve())
+
+    def test_relative_vanilla_jar_flag_resolves_against_invoking_cwd(self):
+        jar = self._fake_binary("libs", "server.jar")
+        self._chdir(self.root)
+        resolved = lvd.resolve_vanilla_jar("libs/server.jar")
+        self.assertTrue(resolved.is_absolute())
+        self.assertEqual(resolved, jar.resolve())
+
+    def test_main_resolves_relative_repo_root_for_discovery(self):
+        target = self._fake_binary("target", "debug", "megu")
+        self._chdir(self.root)
+        code, out, _err = run_main(["--megu-only", "--dry-run",
+                                    "--repo-root", ".", "--json"])
+        self.assertEqual(code, lvd.EXIT_PASS)
+        report = json.loads(out)
+        self.assertEqual(report["status"], "PLAN")
+        self.assertTrue(report["ready"])
+        self.assertIn("megu: " + str(target.resolve()), report["plan"])
+
+    def test_relative_megu_bin_flag_reaches_the_plan_as_absolute(self):
+        binary = self._fake_binary("dist", "megu")
+        self._chdir(self.root)
+        code, out, _err = run_main(["--megu-only", "--dry-run",
+                                    "--megu-bin", "dist/megu",
+                                    "--repo-root", self.root, "--json"])
+        self.assertEqual(code, lvd.EXIT_PASS)
+        report = json.loads(out)
+        self.assertTrue(report["ready"])
+        self.assertIn("megu: " + str(binary.resolve()), report["plan"])
+
+    def test_missing_binary_error_reports_the_resolved_path(self):
+        self._chdir(self.root)
+        code, _out, err = run_main(["--megu-bin", "dist/nope",
+                                    "--repo-root", self.root])
+        self.assertEqual(code, lvd.EXIT_MISSING)
+        self.assertIn(str((self.root / "dist" / "nope").resolve()), err)
+
+
+class BootDirTest(ServerCase):
+    """boot_vanilla/boot_megu seed the same files into their temp dirs."""
+
+    def _capture_boot(self, boot, *args):
+        captured = {}
+
+        class FakeProc:
+            def poll(self):
+                return None
+
+            def wait(self, timeout=None):
+                return 0
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+        def fake_popen(cmd, **kwargs):
+            root = Path(kwargs["cwd"])
+            captured["ops.json"] = (root / "ops.json").read_text(
+                encoding="utf-8")
+            captured["server.properties"] = (root / "server.properties") \
+                .read_text(encoding="utf-8")
+            captured["cmd"] = cmd
+            return FakeProc()
+
+        with mock.patch.object(lvd.subprocess, "Popen",
+                               side_effect=fake_popen), \
+                mock.patch.object(lvd, "wait_ready", return_value={}):
+            with boot(*args):
+                pass
+        return captured
+
+    @staticmethod
+    def _without_port(body):
+        return [line for line in body.splitlines()
+                if not line.startswith("server-port=")]
+
+    def test_both_servers_seed_identical_ops_json(self):
+        vanilla = self._capture_boot(lvd.boot_vanilla, "/x/server.jar",
+                                     7, "flat")
+        megu = self._capture_boot(lvd.boot_megu, "/x/megu", self.root,
+                                  7, "flat")
+        self.assertEqual(vanilla["ops.json"], megu["ops.json"])
+        self.assertEqual(json.loads(vanilla["ops.json"]),
+                         json.loads(lvd.ops_json(lvd.PROBE_NAME)))
+        self.assertEqual(self._without_port(vanilla["server.properties"]),
+                         self._without_port(megu["server.properties"]))
+
+
 # ---------------------------------------------------------------------------
 # Live probe against a loopback Protocol 767 server
 # ---------------------------------------------------------------------------
