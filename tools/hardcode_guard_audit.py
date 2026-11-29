@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Guard generic Rust against mod-ID literals and vanilla-only namespace traps.
+"""Guard generic Rust against mod-ID literals and hand-written vanilla registry tables.
 
 Usage: python3 tools/hardcode_guard_audit.py [--root DIR] [--json] [--update-baseline]
 Exit: 0 pass, 1 regression, 2 invalid input or unreadable baseline/source.
@@ -33,8 +33,23 @@ VOCABULARY = Path('assets/vanilla_graphics_facts_1211.json')
 TABLE_MIN = 4
 TABLE_HINT = ('Load assets/vanilla_graphics_facts_1211.json (or the registry it '
               'mirrors) instead of a literal table of vanilla identifiers')
+# The whole block/item/biome registry, not just the dye and effect names the graphics
+# artifact mirrors: a table of eight or more distinct registry ids is a copy of loaded
+# data, whatever it is assigned to. Every source is optional, so a clean-room checkout
+# that carries no game data disables the rule instead of failing it.
+BLOCKS_ASSET = Path('assets/blocks_1211.json')
+BIOME_ASSET = Path('datapacks/vanilla/data/minecraft/worldgen/biome')
+REGISTRY_MIN = 8
+REGISTRY_HINT = ('Read the ids from the vanilla registry assets (assets/blocks_1211.json, '
+                 'assets/vanilla_graphics_facts_1211.json, the biome datapack) instead of a '
+                 'literal table of vanilla block, item or biome names')
+# `gen_vanilla_data.sh` output and other checked-in generators are not hand-written
+# content, so the registry rule reads them as data rather than as a table to fix.
+GENERATED = re.compile(r'(?:@generated|auto-?generated|\bdo not edit\b)', re.I)
+GENERATED_HEAD = 4096
 PLAIN = re.compile(r'"(?P<value>[^"\\]*)"$')
 GAP = re.compile(r'[\s,;:()\[\]{}|=>&+\-*/%^~?#.\d]*$')
+CLIENTS = 'client-*/src'
 
 
 def blank(text):
@@ -155,6 +170,12 @@ def paths(root, directories):
         yield from sorted(base.rglob('*.rs'))
 
 
+def client_prefixes(root):
+    """`client-*/src/` prefixes, discovered so a new client crate is covered on arrival."""
+    return tuple(sorted(path.relative_to(root).as_posix() + '/'
+                        for path in root.glob(CLIENTS) if path.is_dir()))
+
+
 GENERIC_FILES = (
     'client-port/src/dynamic_light_resolver.rs',
     'client-port/src/builtin_shadow_wgsl.rs',
@@ -211,8 +232,74 @@ def vanilla_vocabulary(root):
     return {word for word in words if isinstance(word, str) and word}
 
 
-def literal_tables(visible, literals, vocabulary):
-    """[(offset, matched values)] for runs of adjacent vanilla identifier literals."""
+def read_json(path, source):
+    try:
+        return json.loads(path.read_text(encoding='utf-8'))
+    except json.JSONDecodeError as error:
+        raise ValueError(f'{source} is not valid JSON: {error}') from None
+
+
+def registry_ids(raw, source, field):
+    """The bare names of one artifact list; a present artifact of a wrong shape fails closed."""
+    if not isinstance(raw, list):
+        raise ValueError(f'{source} does not carry a list of registry ids')
+    names = set()
+    for entry in raw:
+        value = entry.get(field) if isinstance(entry, dict) else entry
+        if not isinstance(value, str) or not value:
+            raise ValueError(f'{source} carries a {field} entry that is not a registry name')
+        bare = value.split(':', 1)[-1]
+        if bare:
+            names.add(bare)
+    return names
+
+
+def registry_vocabulary(root):
+    """Vanilla block/item/biome names read from the repository's pinned artifacts.
+
+    Returns `(names, families)`: the bare ids, and how many distinct names each source
+    family contributed. Every family is optional, so a clean-room checkout that carries no
+    game data keeps the rule disabled (`names is None`) instead of reporting a vocabulary
+    it never read. A source that is present but malformed fails closed, so a truncated or
+    hand-edited artifact cannot silently shrink the vocabulary it is supposed to define.
+    """
+    groups = {}
+
+    def add(family, values):
+        if values:
+            groups.setdefault(family, set()).update(values)
+
+    blocks = root / BLOCKS_ASSET
+    if blocks.is_file():
+        add('blocks', registry_ids(read_json(blocks, BLOCKS_ASSET.as_posix()),
+                                   BLOCKS_ASSET.as_posix(), 'name'))
+    facts = root / VOCABULARY
+    if facts.is_file():
+        data = read_json(facts, VOCABULARY.as_posix())
+        if not isinstance(data, dict):
+            raise ValueError(f'{VOCABULARY.as_posix()} is not a facts object')
+        use = data.get('item_use')
+        if use is not None:
+            entries = use.get('entries') if isinstance(use, dict) else use
+            add('items', registry_ids(entries, f'{VOCABULARY.as_posix()}:item_use', 'id'))
+        providers = data.get('block_tint_providers')
+        if providers is not None:
+            if not isinstance(providers, list):
+                raise ValueError(f'{VOCABULARY.as_posix()}:block_tint_providers is not a list')
+            tinted = set()
+            for row in providers:
+                tinted |= registry_ids(row.get('blocks') if isinstance(row, dict) else None,
+                                       f'{VOCABULARY.as_posix()}:block_tint_providers', 'blocks')
+            add('blocks', tinted)
+    biomes = root / BIOME_ASSET
+    if biomes.is_dir():
+        add('biomes', {path.stem for path in biomes.glob('*.json')})
+    names = set().union(*groups.values()) if groups else set()
+    return (names or None), {family: len(values) for family, values in sorted(groups.items())}
+
+
+def literal_chunks(visible, literals):
+    """Runs of literals separated only by punctuation: one table, not separate statements."""
     chunks = []
     run = []
     for start, end, literal in literals:
@@ -222,14 +309,24 @@ def literal_tables(visible, literals, vocabulary):
         run.append((start, end, literal))
     if run:
         chunks.append(run)
+    return chunks
+
+
+def plain_value(literal):
+    """The value of an escape-free string literal, or None for any other literal shape."""
+    match = PLAIN.match(literal)
+    return match.group('value') if match else None
+
+
+def literal_tables(visible, literals, vocabulary):
+    """[(offset, matched values)] for runs of adjacent vanilla identifier literals."""
     tables = []
-    for chunk in chunks:
+    for chunk in literal_chunks(visible, literals):
         if len(chunk) < TABLE_MIN:
             continue
         hits = []
         for _, _, literal in chunk:
-            match = PLAIN.match(literal)
-            value = match.group('value') if match else None
+            value = plain_value(literal)
             if value in vocabulary:
                 hits.append(value)
         if len(hits) >= TABLE_MIN:
@@ -237,39 +334,76 @@ def literal_tables(visible, literals, vocabulary):
     return tables
 
 
-def audit(root, baseline, trap_baseline=None, table_baseline=None, bootstrap=False):
+def registry_tables(visible, literals, names):
+    """[(offset, matched values)] for runs carrying >= REGISTRY_MIN distinct registry ids.
+
+    The run counts distinct ids, not literals: a table of the same eight names repeated
+    four times is still one table of loaded data, and a `match` on ten block names is as
+    much of a copy as a `const` slice. Namespaced and bare spellings both count, because
+    the registries themselves are namespaced while the tables usually are not.
+    """
+    tables = []
+    for chunk in literal_chunks(visible, literals):
+        hits = []
+        for _, _, literal in chunk:
+            value = plain_value(literal)
+            if value is not None and (value in names or value.split(':', 1)[-1] in names):
+                hits.append(value)
+        if len(set(hits)) >= REGISTRY_MIN:
+            tables.append((chunk[0][0], hits))
+    return tables
+
+
+def audit(root, baseline, trap_baseline=None, table_baseline=None,
+          registry_baseline=None, bootstrap=False):
     trap_baseline = trap_baseline or {}
     table_baseline = table_baseline or {}
+    registry_baseline = registry_baseline or {}
     vocabulary = vanilla_vocabulary(root)
-    dirs = ('src', 'client-port/src', 'client-gpu/src', 'client-app/src',
-            'mod-adapter-core/src', 'mod-offload/src', 'server-files/src', 'proto/src',
-            'client-kernel/src', 'wasm-mod-runtime/src', 'core/src', 'state-store/src')
+    names, families = registry_vocabulary(root)
+    clients = client_prefixes(root)
+    dirs = tuple(dict.fromkeys((
+        'src', 'client-port/src', 'client-gpu/src', 'client-app/src',
+        'mod-adapter-core/src', 'mod-offload/src', 'server-files/src', 'proto/src',
+        'client-kernel/src', 'wasm-mod-runtime/src', 'core/src', 'state-store/src',
+        *(prefix.rstrip('/') for prefix in clients))))
     spread_dirs = ('src/', 'client-port/src/', 'client-gpu/src/', 'client-app/src/')
+    registry_dirs = ('src/',) + clients
     excluded = ('src/live_mod_bridge.rs', 'src/mod_offload_bridge.rs')
     findings = []
     counts = {}
     trap_counts = {}
     table_counts = {}
+    registry_counts = {}
     improvements = []
     scanned = 0
     for file in paths(root, dirs):
         path = file.relative_to(root).as_posix()
         # Crates outside SCANNED_PREFIXES/GENERIC_PREFIXES (client-ui's mod
-        # catalogs, the create-adapter) legitimately name the mods they adapt.
-        if not (generic(path) or path.startswith(SCANNED_PREFIXES)):
+        # catalogs, the create-adapter) legitimately name the mods they adapt, but
+        # their vanilla ids are still hand-written content: the registry rule reads
+        # every client crate, the mod-id rules read only the engine surfaces.
+        in_tests = path.endswith('_tests.rs')
+        text = file.read_text(encoding='utf-8')
+        generated = GENERATED.search(text[:GENERATED_HEAD]) is not None
+        standards = generic(path) or path.startswith(SCANNED_PREFIXES)
+        tables_scan = vocabulary is not None and path.startswith(spread_dirs) and not in_tests
+        registry_scan = (names is not None and path.startswith(registry_dirs)
+                         and not in_tests and not generated)
+        if not (standards or tables_scan or registry_scan):
             continue
         scanned += 1
-        text = file.read_text(encoding='utf-8')
         visible, literals = production(text)
         occurrences = []
-        for offset, _, literal in literals:
-            for match in MOD_ID.finditer(literal):
-                line = text.count('\n', 0, offset + match.start()) + 1
-                occurrences.append((line, literal))
-                if generic(path):
-                    findings.append(dict(rule='zero_mod_id_in_generic_engine', file=path,
-                                         line=line, literal=literal, hint=HINT))
-        if path.startswith(spread_dirs) and path not in excluded and not path.endswith('_tests.rs'):
+        if standards:
+            for offset, _, literal in literals:
+                for match in MOD_ID.finditer(literal):
+                    line = text.count('\n', 0, offset + match.start()) + 1
+                    occurrences.append((line, literal))
+                    if generic(path):
+                        findings.append(dict(rule='zero_mod_id_in_generic_engine', file=path,
+                                             line=line, literal=literal, hint=HINT))
+        if standards and path.startswith(spread_dirs) and path not in excluded and not in_tests:
             counts[path] = len(occurrences)
             limit = baseline.get(path, 0)
             if len(occurrences) > limit and not bootstrap:
@@ -278,7 +412,7 @@ def audit(root, baseline, trap_baseline=None, table_baseline=None, bootstrap=Fal
                                          line=line, literal=literal, hint=HINT))
             elif len(occurrences) < limit:
                 improvements.append(dict(file=path, current=len(occurrences), baseline=limit))
-        if vocabulary is not None and path.startswith(spread_dirs) and not path.endswith('_tests.rs'):
+        if tables_scan:
             tables = literal_tables(visible, literals, vocabulary)
             table_counts[path] = len(tables)
             limit = table_baseline.get(path, 0)
@@ -291,6 +425,18 @@ def audit(root, baseline, trap_baseline=None, table_baseline=None, bootstrap=Fal
             elif len(tables) < limit:
                 improvements.append(dict(file=path, current=len(tables), baseline=limit,
                                          rule='vanilla_identifier_table'))
+        if registry_scan:
+            registry_tables_found = registry_tables(visible, literals, names)
+            registry_counts[path] = len(registry_tables_found)
+            limit = registry_baseline.get(path, 0)
+            if len(registry_tables_found) > limit and not bootstrap:
+                for offset, hits in registry_tables_found[limit:]:
+                    line = text.count('\n', 0, offset) + 1
+                    findings.append(dict(rule='vanilla_registry_tables', file=path, line=line,
+                                         literal=', '.join(hits[:4]), hint=REGISTRY_HINT))
+            elif len(registry_tables_found) < limit:
+                improvements.append(dict(file=path, current=len(registry_tables_found),
+                                         baseline=limit, rule='vanilla_registry_tables'))
         if path.startswith(TRAP_PREFIXES):
             traps = []
             if not path.endswith('_tests.rs'):
@@ -308,14 +454,22 @@ def audit(root, baseline, trap_baseline=None, table_baseline=None, bootstrap=Fal
             elif len(traps) < limit:
                 improvements.append(dict(file=path, current=len(traps), baseline=limit,
                                          rule='vanilla_only_namespace_suffix_trap'))
+    # A ceiling for a rule that could not read its vocabulary measures nothing, so
+    # those rules report no DOWN lines instead of claiming debt was removed.
     for path, limit in trap_baseline.items():
         if path not in trap_counts and limit:
             improvements.append(dict(file=path, current=0, baseline=limit,
                                      rule='vanilla_only_namespace_suffix_trap'))
-    for path, limit in table_baseline.items():
-        if path not in table_counts and limit:
-            improvements.append(dict(file=path, current=0, baseline=limit,
-                                     rule='vanilla_identifier_table'))
+    if vocabulary is not None:
+        for path, limit in table_baseline.items():
+            if path not in table_counts and limit:
+                improvements.append(dict(file=path, current=0, baseline=limit,
+                                         rule='vanilla_identifier_table'))
+    if names is not None:
+        for path, limit in registry_baseline.items():
+            if path not in registry_counts and limit:
+                improvements.append(dict(file=path, current=0, baseline=limit,
+                                         rule='vanilla_registry_tables'))
     for path, limit in baseline.items():
         if path not in counts and limit:
             improvements.append(dict(file=path, current=0, baseline=limit))
@@ -324,6 +478,8 @@ def audit(root, baseline, trap_baseline=None, table_baseline=None, bootstrap=Fal
                 improvements=improvements, counts={p: n for p, n in sorted(counts.items()) if n},
                 namespace_traps={p: n for p, n in sorted(trap_counts.items()) if n},
                 vanilla_tables={p: n for p, n in sorted(table_counts.items()) if n},
+                vanilla_registry_tables={p: n for p, n in sorted(registry_counts.items()) if n},
+                registry='absent' if names is None else dict(words=len(names), families=families),
                 vocabulary='absent' if vocabulary is None else len(vocabulary))
 
 
@@ -343,17 +499,20 @@ def main(argv=None):
             baseline = data['counts']
             traps = data['namespace_traps']
             tables = data.get('vanilla_tables', {})
+            registry = data.get('vanilla_registry_tables', {})
             if any(not isinstance(table, dict) or any(not isinstance(k, str) or
                     type(v) is not int or v < 0 for k, v in table.items())
-                   for table in (baseline, traps, tables)):
+                   for table in (baseline, traps, tables, registry)):
                 raise ValueError('baseline counts must be nonnegative integers by file')
         elif args.update_baseline:
             baseline = {}
             traps = {}
             tables = {}
+            registry = {}
         else:
             raise ValueError(f'missing baseline: {baseline_path}')
-        report = audit(root, baseline, traps, tables, bootstrap=not baseline_path.exists())
+        report = audit(root, baseline, traps, tables, registry,
+                       bootstrap=not baseline_path.exists())
         # A baseline update is a ratchet. With the vocabulary absent every
         # `vanilla_tables` ceiling measures 0, so an update would write 0 for
         # every file and the rule would stay off after the artifact comes back:
@@ -363,9 +522,18 @@ def main(argv=None):
                 f'refusing to update the baseline while {VOCABULARY} is absent: the '
                 'vanilla_identifier_table ceilings would all ratchet to 0. Verify the '
                 'artifact with tools/vanilla_graphics_facts_gate.py first')
-        # A baseline that predates the table rule may be seeded with it; every
-        # other ceiling still only moves down.
-        seeding = baseline_path.exists() and 'vanilla_tables' not in data
+        if args.update_baseline and report['registry'] == 'absent' and registry:
+            # Only recorded ceilings are at risk: a missing section is written empty,
+            # which fails loudly the moment the data comes back.
+            raise ValueError(
+                'refusing to update the baseline while no vanilla registry artifact is '
+                f'readable ({BLOCKS_ASSET}, {VOCABULARY}, {BIOME_ASSET}): the recorded '
+                'vanilla_registry_tables ceilings would all ratchet to 0. Regenerate the '
+                'game data with tools/vanilla_data/gen_vanilla_data.sh first')
+        # A baseline that predates a rule may be seeded with it; every other
+        # ceiling still only moves down.
+        seeding = baseline_path.exists() and not {'vanilla_tables',
+                                                  'vanilla_registry_tables'} <= set(data)
         if args.update_baseline and (report['ok'] or seeding):
             baseline_path.parent.mkdir(parents=True, exist_ok=True)
             if report['ok']:
@@ -374,13 +542,16 @@ def main(argv=None):
                 new_traps = {p: min(n, traps.get(p, n))
                              for p, n in report['namespace_traps'].items()}
             else:
-                # Seeding the table rule must not touch the ceilings it found
-                # already failing; those stay exactly as the human set them.
+                # Seeding a rule must not touch the ceilings it found already
+                # failing; those stay exactly as the human set them.
                 new, new_traps = baseline, traps
             new_tables = {p: min(n, tables.get(p, n))
                           for p, n in report['vanilla_tables'].items()}
+            new_registry = {p: min(n, registry.get(p, n))
+                            for p, n in report['vanilla_registry_tables'].items()}
             baseline_path.write_text(json.dumps({'counts': new, 'namespace_traps': new_traps,
-                                                 'vanilla_tables': new_tables},
+                                                 'vanilla_tables': new_tables,
+                                                 'vanilla_registry_tables': new_registry},
                                                 indent=2, sort_keys=True) + '\n',
                                      encoding='utf-8')
             report['improvements'] = []
@@ -393,14 +564,28 @@ def main(argv=None):
         state = ('ABSENT (vanilla_identifier_table disabled)'
                  if report['vocabulary'] == 'absent'
                  else f"{report['vocabulary']} words")
+        registry = report['registry']
+        registry_state = ('ABSENT (vanilla_registry_tables disabled)'
+                          if registry == 'absent'
+                          else '{} ids ({})'.format(
+                              registry['words'],
+                              ', '.join(f'{family} {count}'
+                                        for family, count in registry['families'].items())))
         print(f"hardcode guard: {'PASS' if report['ok'] else 'FAIL'} "
               f"({report['files_scanned']} Rust files, "
-              f"{len(report['findings'])} findings; vocabulary: {state})")
+              f"{len(report['findings'])} findings; vocabulary: {state}; "
+              f"registry: {registry_state})")
         if report['vocabulary'] == 'absent':
             print(f'  NOTE: {VOCABULARY} is absent, so the vanilla_identifier_table rule '
                   'cannot run on this tree.\n'
                   '    Verify it with python3 tools/vanilla_graphics_facts_gate.py; on a '
                   'machine with the pinned client jar that gate fails instead of passing here.')
+        if registry == 'absent':
+            print('  NOTE: {0}, {1} and {2} are all absent, so the vanilla_registry_tables '
+                  'rule cannot run on this tree.\n'
+                  '    Regenerate them with tools/vanilla_data/gen_vanilla_data.sh; '
+                  'gen_vanilla_data.sh --verify checks a tree without the pinned jar.'
+                  .format(BLOCKS_ASSET, VOCABULARY, BIOME_ASSET))
         for finding in report['findings']:
             print(f"  {finding['file']}:{finding['line']}: {finding['rule']}: {finding['literal']}\n    {finding['hint']}")
         for item in report['improvements']:
