@@ -24,7 +24,7 @@
     "src/block_registry.rs": 6,
     "src/chest_loot.rs": 2,
     "src/combat_and_health.rs": 1,
-    "src/commands_core.rs": 3,
+    "src/commands_core.rs": 2,
     "src/commands_execute.rs": 1,
     "src/datapack.rs": 1,
     "src/feature.rs": 2,
@@ -45,7 +45,6 @@
     "src/teams_and_commands.rs": 1,
     "src/template_structures.rs": 3,
     "src/villager_raid.rs": 1,
-    "src/workstations_and_mounts.rs": 1,
     "src/world_mechanisms.rs": 13,
     "src/worldgen.rs": 2
   },
