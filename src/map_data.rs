@@ -382,11 +382,13 @@ pub(crate) fn map_update(
         while row < view_z + n {
             // The four in-range guards, which vanilla keeps inside the row loop:
             // `k1 < 0 || l1 < -1 || k1 >= 128 || l1 >= 128` skip this pixel.
-            if !(0..MAP_SIDE as i32).contains(&column) || !(0..MAP_SIDE as i32).contains(&row) {
+            if !(0..MAP_SIDE as i32).contains(&column) || !(-1..MAP_SIDE as i32).contains(&row) {
                 row += 1;
                 continue;
             }
-            let distance = (column - view_x).abs() + (row - view_z).abs();
+            let dx = column - view_x;
+            let dz = row - view_z;
+            let distance = dx * dx + dz * dz;
             let alternate = distance > (n - 2) * (n - 2);
             let block_x = (center_x / size + column - MAP_HALF) * size;
             let block_z = (center_z / size + row - MAP_HALF) * size;
@@ -461,7 +463,7 @@ pub(crate) fn map_update(
                 }
             } else {
                 let delta =
-                    (height_sum - previous_height) * 4.0 / f64::from(n + 4) + (parity - 0.5) * 0.4;
+                    (height_sum - previous_height) * 4.0 / f64::from(size + 4) + (parity - 0.5) * 0.4;
                 if delta > 0.6 {
                     BRIGHTNESS_HIGH
                 } else if delta < -0.6 {
@@ -471,10 +473,11 @@ pub(crate) fn map_update(
                 }
             };
             previous_height = height_sum;
-            // The bytecode's trailing `l1 < 0`, `distance >= n * n` and alternating-column
-            // guards. The first two cannot fire for the loop ranges above; the alternating one
-            // keeps the checkerboard out of already-brighter pixels.
-            let skip = distance >= n * n || (alternate && ((column + row) & 1) != 0);
+            // The bytecode's trailing guards: `l1 < 0` keeps the shadow row out of the
+            // array (its scan still seeded `previous_height`), `distance >= n * n` clips the
+            // square loop to the circular explore radius, and the alternating-column dither
+            // skips the even checkerboard pixels (`(k1 + l1 & 1) == 0` at bci 925-935).
+            let skip = row < 0 || distance >= n * n || (alternate && ((column + row) & 1) == 0);
             if !skip {
                 let packed = (color << 2) | brightness;
                 let at = column as usize + row as usize * MAP_SIDE;

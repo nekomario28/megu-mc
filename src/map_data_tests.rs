@@ -115,7 +115,7 @@ mod map_data_tests {
         // The fill clock admits columns `k1 & 15 == step & 15` plus the ones a change cascades
         // into, so step 1 opens at column 1 and leaves column 0 for the tick whose step is 0.
         for row in 0..MAP_SIDE {
-            let want = packed(stone, if row == 0 { 2 } else { 1 });
+            let want = packed(stone, 1);
             for column in 1..MAP_SIDE {
                 assert_eq!(
                     colors[column + row * MAP_SIDE],
@@ -203,8 +203,8 @@ mod map_data_tests {
     }
 
     /// A height step brightens the row it lands on and darkens the row that drops back, which is
-    /// the `(d1 - d0) * 4 / (n + 4)` term at `scale = 3` (`n = 16`, so 4/20 per block: an
-    /// 8-block step is 1.6, past the 0.6 threshold either way the parity term lands).
+    /// the `(d1 - d0) * 4 / (size + 4)` term at `scale = 3` (`size = 8`, so 4/12 per block: an
+    /// 8-block step is 2.67, past the 0.6 threshold either way the parity term lands).
     #[test]
     fn height_step_sets_brightness_on_the_step_rows() {
         let stone_state = state("minecraft:stone");
@@ -259,6 +259,49 @@ mod map_data_tests {
                 down[column + 64 * MAP_SIDE],
                 packed(stone, 0),
                 "column {column} drops into LOW"
+            );
+        }
+    }
+
+    /// At scale 0 vanilla divides the height delta by `size + 4 = 5` (`cvc.a` reads `i`,
+    /// the `1 << scale` factor, at bci 831): a two-block step is `2 * 4/5 = 1.6`, past the
+    /// 0.6 threshold no matter how the parity term lands. The `n + 4` misreading (4/132 per
+    /// block) can never shade any natural terrain, so this fails on the old denominator.
+    #[test]
+    fn scale_zero_two_block_step_shades_both_rows() {
+        let stone_state = state("minecraft:stone");
+        let stone = facts().color_of(stone_state);
+        let mut colors = [0u8; MAP_COLORS_LEN];
+        let mut dirty = MapDirty::default();
+        let mut world = TestWorld {
+            height: Box::new(move |_, z| if z >= 0 { 65 } else { 63 }),
+            block: Box::new(move |_, y, _| if y <= 65 { stone_state } else { 0 }),
+        };
+        map_update(
+            &mut world,
+            registry(),
+            facts(),
+            0,
+            (0, 0),
+            (0.5, 0.5),
+            false,
+            -64,
+            1,
+            &mut colors,
+            &mut dirty,
+        );
+        // The carrier sits at pixel (64, 64) over block z = 0, so row 64 is the rise and
+        // row 65 is the flat high plateau behind it.
+        for column in 1..MAP_SIDE {
+            assert_eq!(
+                colors[column + 64 * MAP_SIDE],
+                packed(stone, 2),
+                "column {column} rise must shade HIGH"
+            );
+            assert_eq!(
+                colors[column + 65 * MAP_SIDE],
+                packed(stone, 1),
+                "column {column} plateau stays NORMAL"
             );
         }
     }
