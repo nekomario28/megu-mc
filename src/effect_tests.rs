@@ -88,6 +88,13 @@ fn player_attack_damage_id_uses_the_replayed_registry_order() {
 }
 
 pub(super) fn client_pair() -> (Client, TcpStream) {
+    client_pair_with_eid(4242)
+}
+
+/// The same fixture on a chosen entity id. The Absorption amplifier a client
+/// was last seen carrying lives in a process-wide map, so a test that asserts a
+/// *first* grant needs an id no other test touches.
+pub(super) fn client_pair_with_eid(eid: i32) -> (Client, TcpStream) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let receiver = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     receiver
@@ -96,7 +103,7 @@ pub(super) fn client_pair() -> (Client, TcpStream) {
     let (sender, _) = listener.accept().unwrap();
     let past = Instant::now() - Duration::from_secs(10);
     let client = Client {
-        eid: 4242,
+        eid,
         uuid: [0; 16],
         name: "totem-test".into(),
         player_attack_damage_id: None,
@@ -329,6 +336,296 @@ fn absorption_expiry_removes_unspent_shield() {
         "expired absorption must not intercept damage"
     );
     assert_eq!(*client.absorb.lock().unwrap_or_else(|e| e.into_inner()), 0.0);
+}
+
+/// `AbsorptionMobEffect#onEffectStarted` grants the pool once —
+/// `setAbsorptionAmount(Math.max(getAbsorptionAmount(), 4.0F * (amplifier + 1)))`
+/// — and `#applyEffectTick` answers `getAbsorptionAmount() > 0.0F || level().isClientSide`.
+/// A false return makes `MobEffectInstance#tick` call `entity.removeEffect`,
+/// so a spent pool ends the effect on the server instead of pouring the golden
+/// hearts back on the next tick.
+#[test]
+fn v1211_absorption_pool_is_granted_once_and_a_spent_pool_ends_the_effect() {
+    let (client, _receiver) = client_pair_with_eid(5101);
+    *client.absorb.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
+    *client.effs.lock().unwrap_or_else(|e| e.into_inner()) = vec![Eff {
+        id: 21,
+        amp: 0,
+        left: 600,
+    }];
+
+    effects::tick_effects(&client);
+    assert_eq!(
+        *client.absorb.lock().unwrap_or_else(|e| e.into_inner()),
+        4.0,
+        "the start grant is 4 * (amplifier + 1)"
+    );
+
+    // Damage spends the pool; the tick is not what empties it.
+    assert_eq!(hurt_absorb(&client, 4.0), 0.0);
+    assert_eq!(*client.absorb.lock().unwrap_or_else(|e| e.into_inner()), 0.0);
+
+    effects::tick_effects(&client);
+    assert_eq!(
+        *client.absorb.lock().unwrap_or_else(|e| e.into_inner()),
+        0.0,
+        "a spent pool is never refilled on a tick"
+    );
+    assert!(
+        client
+            .effs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty(),
+        "a spent pool removes the absorption effect"
+    );
+
+    // Having lost the effect, a fresh instance is a fresh start grant again.
+    *client.effs.lock().unwrap_or_else(|e| e.into_inner()) = vec![Eff {
+        id: 21,
+        amp: 0,
+        left: 600,
+    }];
+    effects::tick_effects(&client);
+    assert_eq!(
+        *client.absorb.lock().unwrap_or_else(|e| e.into_inner()),
+        4.0,
+        "a re-granted instance starts a new pool"
+    );
+}
+
+/// A weaker reapplication is a no-op on the pool. `MobEffectInstance#update`
+/// leaves the stronger amplifier in place and `onEffectStarted` takes
+/// `Math.max`, so a lower level can never shrink what is left of a higher one.
+#[test]
+fn v1211_absorption_reapplication_takes_the_max_and_never_shrinks_the_pool() {
+    let (client, _receiver) = client_pair_with_eid(5102);
+    *client.absorb.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
+    *client.effs.lock().unwrap_or_else(|e| e.into_inner()) = vec![Eff {
+        id: 21,
+        amp: 2,
+        left: 600,
+    }];
+    effects::tick_effects(&client);
+    assert_eq!(
+        *client.absorb.lock().unwrap_or_else(|e| e.into_inner()),
+        12.0,
+        "level three grants 4 * 3"
+    );
+
+    assert_eq!(hurt_absorb(&client, 3.0), 0.0);
+    assert_eq!(*client.absorb.lock().unwrap_or_else(|e| e.into_inner()), 9.0);
+
+    *client.effs.lock().unwrap_or_else(|e| e.into_inner()) = vec![Eff {
+        id: 21,
+        amp: 0,
+        left: 600,
+    }];
+    effects::tick_effects(&client);
+    assert_eq!(
+        *client.absorb.lock().unwrap_or_else(|e| e.into_inner()),
+        9.0,
+        "a weaker reapplication takes the max, not the smaller grant"
+    );
+}
+
+/// A stronger reapplication raises the pool to its own `4 * (amplifier + 1)`.
+#[test]
+fn v1211_absorption_upgrade_raises_the_pool_to_the_new_grant() {
+    let (client, _receiver) = client_pair_with_eid(5103);
+    *client.absorb.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
+    *client.effs.lock().unwrap_or_else(|e| e.into_inner()) = vec![Eff {
+        id: 21,
+        amp: 0,
+        left: 600,
+    }];
+    effects::tick_effects(&client);
+    assert_eq!(*client.absorb.lock().unwrap_or_else(|e| e.into_inner()), 4.0);
+
+    *client.effs.lock().unwrap_or_else(|e| e.into_inner()) = vec![Eff {
+        id: 21,
+        amp: 1,
+        left: 600,
+    }];
+    effects::tick_effects(&client);
+    assert_eq!(
+        *client.absorb.lock().unwrap_or_else(|e| e.into_inner()),
+        8.0,
+        "level two grants 8"
+    );
+}
+
+/// Expiry still drops whatever is left: `removeAttributeModifiers` lowers
+/// `generic.max_absorption`, and `LivingEntity#onAttributeUpdated` clamps
+/// `absorptionAmount` to the new maximum, which is `0.0` without another source.
+#[test]
+fn v1211_absorption_expiry_clamps_the_unspent_pool_to_zero() {
+    let (client, _receiver) = client_pair_with_eid(5104);
+    *client.absorb.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
+    *client.effs.lock().unwrap_or_else(|e| e.into_inner()) = vec![Eff {
+        id: 21,
+        amp: 2,
+        left: 3,
+    }];
+    effects::tick_effects(&client);
+    assert_eq!(*client.absorb.lock().unwrap_or_else(|e| e.into_inner()), 12.0);
+    assert_eq!(hurt_absorb(&client, 5.0), 0.0);
+    assert_eq!(*client.absorb.lock().unwrap_or_else(|e| e.into_inner()), 7.0);
+
+    effects::tick_effects(&client);
+    effects::tick_effects(&client);
+    assert!(
+        client
+            .effs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty(),
+        "three ticks carry a three-tick instance out"
+    );
+    assert_eq!(
+        *client.absorb.lock().unwrap_or_else(|e| e.into_inner()),
+        0.0,
+        "expiry clamps the unspent pool to the new maximum"
+    );
+}
+
+/// `HealOrHarmMobEffect#applyEffectTick` heals `Math.max(4 << amplifier, 0)` and
+/// hurts `6 << amplifier` magic damage — four and eight hit points at the first
+/// two levels, never a hardcoded full bar.
+#[test]
+fn v1211_instant_health_heals_four_per_level_not_a_full_bar() {
+    let (client, _receiver) = client_pair();
+
+    *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 10.0;
+    *client.effs.lock().unwrap_or_else(|e| e.into_inner()) = vec![Eff {
+        id: 5,
+        amp: 0,
+        left: 20,
+    }];
+    effects::tick_effects(&client);
+    assert_eq!(
+        *client.hp.lock().unwrap_or_else(|e| e.into_inner()),
+        14.0,
+        "instant health I heals 4, not a full bar"
+    );
+
+    *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 10.0;
+    *client.effs.lock().unwrap_or_else(|e| e.into_inner()) = vec![Eff {
+        id: 5,
+        amp: 1,
+        left: 20,
+    }];
+    effects::tick_effects(&client);
+    assert_eq!(
+        *client.hp.lock().unwrap_or_else(|e| e.into_inner()),
+        18.0,
+        "instant health II heals 8"
+    );
+
+    *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 10.0;
+    *client.effs.lock().unwrap_or_else(|e| e.into_inner()) = vec![Eff {
+        id: 6,
+        amp: 0,
+        left: 20,
+    }];
+    effects::tick_effects(&client);
+    assert_eq!(
+        *client.hp.lock().unwrap_or_else(|e| e.into_inner()),
+        4.0,
+        "instant damage I deals 6"
+    );
+
+    *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 20.0;
+    *client.effs.lock().unwrap_or_else(|e| e.into_inner()) = vec![Eff {
+        id: 6,
+        amp: 1,
+        left: 20,
+    }];
+    effects::tick_effects(&client);
+    assert_eq!(
+        *client.hp.lock().unwrap_or_else(|e| e.into_inner()),
+        8.0,
+        "instant damage II deals 12"
+    );
+}
+
+/// `LivingEntity#tickEffects` has no gamemode gate, so a creative player's
+/// effects still tick, still pay out and still count down. The one thing a
+/// creative player does not take is damage — `Player#isInvulnerableTo` refuses
+/// every ordinary source — so only the harmful arms stand down.
+#[test]
+fn v1211_creative_effects_still_tick_and_only_damage_is_refused() {
+    let (client, _receiver) = client_pair();
+    *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = 1;
+    *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 10.0;
+    *client.food.lock().unwrap_or_else(|e| e.into_inner()) = 10;
+    *client.sat.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
+    *client.effs.lock().unwrap_or_else(|e| e.into_inner()) = vec![
+        Eff {
+            id: 5,
+            amp: 0,
+            left: 20,
+        },
+        Eff {
+            id: 22,
+            amp: 0,
+            left: 20,
+        },
+        Eff {
+            id: 18,
+            amp: 0,
+            left: 25,
+        },
+    ];
+
+    effects::tick_effects(&client);
+    assert_eq!(
+        *client.hp.lock().unwrap_or_else(|e| e.into_inner()),
+        14.0,
+        "instant health still heals a creative player"
+    );
+    assert_eq!(
+        *client.food.lock().unwrap_or_else(|e| e.into_inner()),
+        11,
+        "saturation still restores food"
+    );
+    assert_eq!(
+        client
+            .effs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len(),
+        2,
+        "the instant instance acts once and leaves, the rest keep counting down"
+    );
+    assert!(
+        client
+            .effs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .all(|e| e.id != 5),
+        "the instant instance is gone"
+    );
+
+    // The 25th remaining tick is the poison tick; on a creative player it
+    // lands but cannot bite.
+    *client.effs.lock().unwrap_or_else(|e| e.into_inner()) = vec![Eff {
+        id: 18,
+        amp: 0,
+        left: 25,
+    }];
+    effects::tick_effects(&client);
+    assert_eq!(
+        *client.hp.lock().unwrap_or_else(|e| e.into_inner()),
+        14.0,
+        "poison cannot hurt a creative player"
+    );
+    assert_eq!(
+        client.effs.lock().unwrap_or_else(|e| e.into_inner())[0].left,
+        24,
+        "the instance still counts down in creative"
+    );
 }
 
 /// `LivingEntity.hurt`'s invulnerability rule, checked against what the 1.21.1

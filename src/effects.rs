@@ -957,6 +957,17 @@ fn apply_effect_runtime(c: &Client, summary: &EffectRuntimeSummary) {
         state.dead = dead;
         edges
     };
+    // The recorded Absorption amplifiers ride the same live-client set as the
+    // per-tick state above, so a departed player leaves no entry behind. Taken
+    // as its own step: no two global locks are ever held at once here.
+    let tick = TICK.load(Ordering::Relaxed);
+    if tick != 0 && tick.is_multiple_of(256) {
+        let live: HashSet<i32> = client_snapshot().iter().map(|cl| cl.eid).collect();
+        absorption_levels()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|eid, _| live.contains(eid));
+    }
     if flag_change || flags & 0x60 != 0 {
         broadcast_seen(c.eid, move |_c| {
             (0x58, live_mob_metadata(c.eid, 0, 0, flags))
@@ -981,14 +992,74 @@ fn apply_effect_runtime(c: &Client, summary: &EffectRuntimeSummary) {
     }
 }
 
+/// How many clients one process records an Absorption amplifier for. A departed
+/// player's row is swept with the live-client prune, and this ceiling keeps a
+/// churning id space from growing the table without limit.
+const MAX_ABSORPTION_LEVELS: usize = 4096;
+
+/// The Absorption amplifier each client was last seen carrying. The pool has
+/// exactly one grant site in vanilla — `AbsorptionMobEffect#onEffectStarted`,
+/// which `LivingEntity#addEffect` runs for a fresh instance and for an
+/// upgraded one — and the store here is a bare `Vec<Eff>` with no grant flag of
+/// its own, so the last amplifier seen is what turns "the set carries Absorption
+/// II" into "Absorption II just started".
+fn absorption_levels() -> &'static Mutex<HashMap<i32, i32>> {
+    static LEVELS: OnceLock<Mutex<HashMap<i32, i32>>> = OnceLock::new();
+    LEVELS.get_or_init(Mutex::default)
+}
+
+/// Record `level` as the Absorption amplifier `c` now carries and answer the
+/// `onEffectStarted` grant that transition pays out.
+///
+/// A new or re-levelled instance hands out `4.0 * (amplifier + 1)`; one that was
+/// already there hands out nothing, which is what keeps a spent pool from being
+/// poured back; and a client that lost the effect answers nothing and forgets
+/// its level, so the next instance reads as a fresh start rather than a
+/// continuation.
+fn absorption_start_grant(c: &Client, level: Option<i32>) -> f32 {
+    let mut levels = absorption_levels()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match level {
+        Some(amplifier) => {
+            let previous = levels.insert(c.eid, amplifier);
+            while levels.len() > MAX_ABSORPTION_LEVELS {
+                // Over the ceiling: drop arbitrary rows instead of growing. An
+                // evicted client reads as a fresh start next tick, which is the
+                // one extra grant a reapplication hands out anyway.
+                let Some(evicted) = levels.keys().copied().find(|eid| *eid != c.eid) else {
+                    break;
+                };
+                levels.remove(&evicted);
+            }
+            if previous == Some(amplifier) {
+                0.0
+            } else {
+                4.0 * (amplifier as f32 + 1.0)
+            }
+        }
+        None => {
+            levels.remove(&c.eid);
+            0.0
+        }
+    }
+}
+
 /// Republish the `generic.max_health`/`generic.max_absorption` attribute
 /// bonuses the active set carries. Health Boost feeds `max_hp_of` (food
 /// healing, respawn, attribute reads); when the bonus drops below current
-/// health vanilla clamps `getHealth` to the new maximum. Absorption tops the
-/// damage pool back up to `4.0 * (amplifier + 1)` whenever it has been fully
-/// spent, like `AbsorptionMobEffect#applyEffectTick`, and the summed bonus
-/// caps what other sources can hold.
-fn sync_effect_attribute_bonuses(c: &Client, ef: &[Eff]) {
+/// health vanilla clamps `getHealth` to the new maximum.
+///
+/// Absorption's pool is granted exactly once per instance, by
+/// `AbsorptionMobEffect#onEffectStarted`:
+/// `setAbsorptionAmount(Math.max(getAbsorptionAmount(), 4.0F * (amplifier + 1)))`.
+/// A tick never tops it back up — a spent pool is what makes
+/// `#applyEffectTick` answer false and removes the effect — so only an instance
+/// that started this tick may raise it, through the grant the caller passes as
+/// `started_absorption`. When the last Absorption modifier goes away,
+/// `LivingEntity#onAttributeUpdated` clamps the pool to the new
+/// `generic.max_absorption`, which is `0.0` without another source.
+fn sync_effect_attribute_bonuses(c: &Client, ef: &[Eff], started_absorption: f32) {
     let pairs: Vec<(i32, i32)> = ef
         .iter()
         .filter_map(|e| effect_registry_id_of_internal(e.id).map(|id| (id, e.amp)))
@@ -1006,12 +1077,12 @@ fn sync_effect_attribute_bonuses(c: &Client, ef: &[Eff]) {
         }
     }
     let absorption = effect_attribute_bonus(&pairs, "absorption");
-    if absorption > 0.0 {
+    {
         let mut a = c.absorb.lock().unwrap_or_else(|e| e.into_inner());
-        let next = if *a <= 0.0 {
-            absorption
+        let next = if absorption <= 0.0 {
+            0.0
         } else {
-            (*a).min(absorption)
+            (*a).max(started_absorption)
         };
         if next != *a {
             *a = next;
@@ -1037,14 +1108,30 @@ pub(super) fn tick_effects(c: &Client) {
         drop(ef);
         // `/effect clear` and respawn empty the set out-of-band; the bonus
         // tables still need the all-clear pass.
-        sync_effect_attribute_bonuses(c, &[]);
+        absorption_start_grant(c, None);
+        sync_effect_attribute_bonuses(c, &[], 0.0);
         apply_effect_runtime(c, &summarize_active_effects(&[]));
         return;
+    }
+    // `LivingEntity#addEffect` runs `onEffectStarted` as it adds or upgrades the
+    // instance, before any tick of it, so a started instance fills the pool
+    // here — ahead of the loop that retires a pool nobody filled.
+    let mut started_absorption = absorption_start_grant(
+        c,
+        ef.iter().find(|e| e.id == 21).map(|e| e.amp),
+    );
+    if started_absorption > 0.0 {
+        let mut a = c.absorb.lock().unwrap_or_else(|e| e.into_inner());
+        *a = (*a).max(started_absorption);
     }
     let mut dirty2 = false;
     let mut expired: Vec<i32> = Vec::new();
     let mut grant_totem = false;
-    let creative = *c.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
+    // `LivingEntity#tickEffects` has no gamemode gate: a creative player's
+    // effects still tick, still expire and still pay out. The one thing a
+    // creative player cannot take is damage (`Player#isInvulnerableTo`), so
+    // only the harmful arms below stand down.
+    let damage_blocked = *c.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
     for e in ef.iter_mut() {
         // `MobEffectInstance#tick` samples `shouldApplyEffectTickThisTick`
         // with the *remaining* duration and only then calls
@@ -1053,12 +1140,6 @@ pub(super) fn tick_effects(c: &Client) {
         // periodic effect one tick early and loses the final tick.
         let duration = e.left;
         e.left -= 1;
-        if creative {
-            if e.left <= 0 {
-                expired.push(e.id);
-            }
-            continue;
-        }
         let mut h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
         match e.id {
             // Instant Health (5) and Instant Damage (6). Vanilla
@@ -1073,9 +1154,15 @@ pub(super) fn tick_effects(c: &Client) {
             // it.
             5 | 6 => {
                 let delta = instant_effect_health_delta(e.id == 6, e.amp, false, 1.0);
-                let mh = max_hp_of(&c.name);
-                *h = (*h + delta).clamp(0.0, mh);
-                dirty2 = true;
+                // A creative player's instant damage lands on the invulnerability
+                // wall, so only the healing half can move health.
+                let harm_blocked = damage_blocked && delta < 0.0;
+                if !harm_blocked {
+                    let mh = max_hp_of(&c.name);
+                    let next = (*h + delta).clamp(0.0, mh);
+                    dirty2 |= next != *h;
+                    *h = next;
+                }
                 e.left = 0;
             }
             9 => {
@@ -1089,19 +1176,21 @@ pub(super) fn tick_effects(c: &Client) {
             }
             18 => {
                 let iv = server_ticks(periodic_effect_interval(25, e.amp) as u64) as i32;
-                if duration % iv == 0 && *h > 1.0 {
+                if duration % iv == 0 && *h > 1.0 && !damage_blocked {
                     *h = (*h - poison_damage(e.amp)).max(1.0);
                     dirty2 = true;
                 }
             }
             19 => {
                 let iv = server_ticks(periodic_effect_interval(40, e.amp) as u64) as i32;
-                if duration % iv == 0 {
+                if duration % iv == 0 && !damage_blocked {
                     *h = (*h - wither_damage(e.amp)).max(0.0);
                     dirty2 = true;
                 }
-                if *h <= 0.0 {
-                    // The effect guard is held here; do not re-lock it through totem_check.
+                // A creative player is not knocked down by wither damage, so the
+                // death-protection arm below cannot fire for one either. The
+                // effect guard is held here; do not re-lock it through totem_check.
+                if !damage_blocked && *h <= 0.0 {
                     let mut inv2 = c.inv.lock().unwrap_or_else(|e| e.into_inner());
                     let hk = 36i16 + (*c.held.lock().unwrap_or_else(|e| e.into_inner()));
                     let mut saved = false;
@@ -1138,6 +1227,16 @@ pub(super) fn tick_effects(c: &Client) {
                         let snd = sound_pkt_named("item.totem.use", px, py, pz);
                         broadcast_seen(c.eid, |_c| (0x68, snd.clone()));
                     }
+                }
+            }
+            // Absorption (21). `AbsorptionMobEffect#applyEffectTick` answers
+            // `getAbsorptionAmount() > 0.0F || level().isClientSide`; a false
+            // return makes `MobEffectInstance#tick` call `removeEffect`, so a
+            // spent pool ends the effect on the server instead of refilling
+            // it. The grant itself already happened in `onEffectStarted`.
+            21 => {
+                if *c.absorb.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 {
+                    e.left = 0;
                 }
             }
             // Hunger exhaustion is applied by the existing player-food path.
@@ -1180,9 +1279,6 @@ pub(super) fn tick_effects(c: &Client) {
     }
     for id in &expired {
         ef.retain(|e| e.id != *id);
-        if *id == 21 {
-            *c.absorb.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
-        }
         let pk = remove_effect_pkt(c.eid, *id);
         if let Ok(mut w) = c.sock.lock() {
             let _ = send_packet(&mut w, 0x43, pk.clone());
@@ -1193,7 +1289,14 @@ pub(super) fn tick_effects(c: &Client) {
     if grant_totem {
         grant_totem_effects(c, &mut ef);
     }
-    sync_effect_attribute_bonuses(c, &ef);
+    // An instance that appeared or changed level inside this tick — the death
+    // protection grant replacing Absorption I with Absorption II — is a fresh
+    // `onEffectStarted`, and one that left takes its recorded level with it.
+    started_absorption = started_absorption.max(absorption_start_grant(
+        c,
+        ef.iter().find(|e| e.id == 21).map(|e| e.amp),
+    ));
+    sync_effect_attribute_bonuses(c, &ef, started_absorption);
     let summary = summarize_active_effects(
         &ef.iter()
             .filter_map(|e| effect_registry_id_of_internal(e.id).map(|id| (id, e.amp)))
@@ -1734,7 +1837,9 @@ mod tests {
 
     #[test]
     fn v1211_health_boost_and_absorption_drive_live_attributes() {
-        let (client, _receiver) = crate::effect_tests::client_pair();
+        // A dedicated entity id: the Absorption start edge is recorded per
+        // client, so this test must not share one with another test.
+        let (client, _receiver) = crate::effect_tests::client_pair_with_eid(5105);
         lk(equip_attrs()).remove(&client.name);
         set_effect_max_health_bonus(&client.name, 0.0);
         *client.absorb.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
@@ -1766,8 +1871,9 @@ mod tests {
         assert_eq!(max_hp_of(&client.name), base);
         assert_eq!(*client.hp.lock().unwrap_or_else(|e| e.into_inner()), base);
 
-        // Absorption I fills an empty pool with 4.0 and tops it back up only
-        // once fully spent; a partial pool is left alone.
+        // Absorption I hands out 4.0 once, when the instance starts. A tick
+        // never refills the pool: a partial pool keeps its value and a fully
+        // spent one tears the effect down instead of pouring it back.
         *client.effs.lock().unwrap_or_else(|e| e.into_inner()) =
             vec![Eff { id: 21, amp: 0, left: 600 }];
         tick_effects(&client);
@@ -1777,7 +1883,15 @@ mod tests {
         assert_eq!(*client.absorb.lock().unwrap_or_else(|e| e.into_inner()), 2.0);
         *client.absorb.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
         tick_effects(&client);
-        assert_eq!(*client.absorb.lock().unwrap_or_else(|e| e.into_inner()), 4.0);
+        assert_eq!(*client.absorb.lock().unwrap_or_else(|e| e.into_inner()), 0.0);
+        assert!(
+            client
+                .effs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty(),
+            "a spent pool ends the absorption effect"
+        );
 
         // Amplifier I doubles the pool, and natural expiry clears it.
         *client.effs.lock().unwrap_or_else(|e| e.into_inner()) =
