@@ -5753,7 +5753,9 @@ impl WorldState {
             visual.creeper_charged = as_bool(17);
         }
         visual.villager_data = if entity_name == "minecraft:villager" {
-            match value(17) {
+            // `cmk`'s `DATA_VILLAGER_DATA` sits at 18: `bsl` owns the baby
+            // flag at 16 and `cmf` the unhappy counter at 17.
+            match value(18) {
                 Some(crate::protocol::DecodedEntityMetadataValue::VillagerData {
                     kind,
                     profession,
@@ -5765,7 +5767,9 @@ impl WorldState {
             None
         };
         visual.shulker_peek = if entity_name == "minecraft:shulker" {
-            match value(18) {
+            // `ckj` allocates ATTACH_FACE=16, PEEK=17, COLOR=18 in clinit
+            // order; index 18 is the colour byte, not the peek amount.
+            match value(17) {
                 Some(crate::protocol::DecodedEntityMetadataValue::Byte(peek)) => Some(*peek as u8),
                 _ => None,
             }
@@ -5773,7 +5777,8 @@ impl WorldState {
             None
         };
         visual.wither_invul_ticks = if entity_name == "minecraft:wither" {
-            as_varint(16)
+            // `ciu` allocates TARGET_A/B/C at 16..=18 and ID_INV last at 19.
+            as_varint(19)
         } else {
             None
         };
@@ -9293,7 +9298,11 @@ mod survival_wiring_tests {
     /// `cfh` (VARIANT=19 `CatVariant`, COLLAR=22), parrot `cfu` (VARIANT=19),
     /// fox `cfo`/rabbit `cfy`/axolotl `cgq` (VARIANT=17), frog `cgy`
     /// (VARIANT=17 `FrogVariant`), horse `chk` (`DATA_ID_TYPE_VARIANT`=18
-    /// packed coat|marking), boat `cov` (TYPE=11). Entity-type ids are the
+    /// packed coat|marking — `chk` extends `chi` directly, `chh` is
+    /// Donkey/Mule only), boat `cov` (TYPE=11), sheep `cga` (WOOL=17),
+    /// villager `cmk` (VILLAGER_DATA=18 behind `cmf`'s 17), shulker `ckj`
+    /// (PEEK=17 behind ATTACH_FACE=16), wither `ciu` (ID_INV=19 behind the
+    /// three head-target ids at 16..=18). Entity-type ids are the
     /// protocol-767 `minecraft:entity_type` registry ids.
     #[test]
     fn entity_visual_state_decodes_variant_collar_tame_and_horse_metadata() {
@@ -9413,6 +9422,63 @@ mod survival_wiring_tests {
         assert_eq!(donkey.horse_variant, None);
         assert_eq!(donkey.tame, None);
         assert_eq!(donkey.collar_color, None);
+
+        // Sheep (87): `cga` allocates one accessor, `DATA_WOOL_ID` at 17 —
+        // index 16 is `AgeableMob.DATA_BABY_ID`. The byte packs
+        // `(color & 0x0F) | (sheared ? 0x10 : 0)`.
+        spawn(&mut world, 12, 87);
+        set_meta(&mut world, 12, vec![(17, Meta::Byte(0x2e))]);
+        let sheep = world.entity_visual_state(12).unwrap();
+        assert_eq!(sheep.sheep_color, Some(14));
+        assert_eq!(sheep.sheep_sheared, Some(true));
+
+        // Villager (113): `cmk`'s `DATA_VILLAGER_DATA` is 18 — `bsl` owns
+        // the baby flag at 16 and `cmf` the unhappy counter at 17, so a
+        // VarInt at 17 must not be read as villager data.
+        spawn(&mut world, 13, 113);
+        set_meta(
+            &mut world,
+            13,
+            vec![
+                (17, Meta::VarInt(9)),
+                (
+                    18,
+                    Meta::VillagerData {
+                        kind: 1,
+                        profession: 2,
+                        level: 3,
+                    },
+                ),
+            ],
+        );
+        assert_eq!(
+            world.entity_visual_state(13).unwrap().villager_data,
+            Some((1, 2, 3))
+        );
+
+        // Shulker (88): `ckj` allocates ATTACH_FACE=16, PEEK=17, COLOR=18 in
+        // clinit order — the peek byte is 17, not 18.
+        spawn(&mut world, 14, 88);
+        set_meta(
+            &mut world,
+            14,
+            vec![(17, Meta::Byte(5)), (18, Meta::Byte(9))],
+        );
+        assert_eq!(world.entity_visual_state(14).unwrap().shulker_peek, Some(5));
+
+        // Wither (119): `ciu` allocates TARGET_A/B/C at 16..=18 and
+        // `DATA_ID_INV` last at 19 — index 16 is a head-target id, not the
+        // invulnerability counter.
+        spawn(&mut world, 15, 119);
+        set_meta(
+            &mut world,
+            15,
+            vec![(16, Meta::VarInt(42)), (19, Meta::VarInt(220))],
+        );
+        assert_eq!(
+            world.entity_visual_state(15).unwrap().wither_invul_ticks,
+            Some(220)
+        );
     }
 
     // -----------------------------------------------------------------------

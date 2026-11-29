@@ -6555,12 +6555,25 @@ fn w1_hostile_mob_tick(
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .insert(sheep_eid, 14);
-                    // Sheep color is metadata index 16 (byte); dye 14 = red.
+                    // `Sheep.DATA_WOOL_ID` is index 17 (the packed byte is
+                    // `(color & 0x0F) | (sheared ? 0x10 : 0)`; index 16 is
+                    // `AgeableMob.DATA_BABY_ID`). Dye 14 = red; `setColor`
+                    // preserves the sheared bit.
+                    let wool_byte = 14u8
+                        | if sheared()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .contains(&sheep_eid)
+                        {
+                            0x10
+                        } else {
+                            0
+                        };
                     let mut meta = Vec::new();
                     write_varint(&mut meta, sheep_eid as i64);
-                    meta.push(16);
+                    meta.push(17);
                     write_varint(&mut meta, 0);
-                    meta.push(14);
+                    meta.push(wool_byte);
                     meta.push(0xff);
                     broadcast_seen(m.eid, |_| (0x58, meta.clone()));
                 }

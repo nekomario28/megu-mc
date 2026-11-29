@@ -191,6 +191,15 @@ pub struct VanillaAtmosphereInput {
     pub biome_sky_rgb: [f32; 3],
     pub biome_fog_rgb: [f32; 3],
     pub biome_water_fog_rgb: [f32; 3],
+    /// Camera look vector (`Camera.getLookVector`); only `.x` enters the
+    /// sunrise-axis dot `FogRenderer.setupColor` computes as
+    /// `look · (sign(sin(sunAngle)), 0, 0)`. `[0.0; 3]` keeps the dawn/dusk
+    /// fog tint inert for callers that have no camera yet.
+    pub camera_forward: [f32; 3],
+    /// `GameRenderer.getNightVisionScale(player, partialTick)` — already
+    /// gated on `!hasEffect(DARKNESS)` by the caller. `0.0` (the default)
+    /// leaves the fog colour exactly where `setupColor` left it.
+    pub night_vision_scale: f32,
 }
 
 impl Default for VanillaAtmosphereInput {
@@ -214,6 +223,8 @@ impl Default for VanillaAtmosphereInput {
             biome_sky_rgb: megu_kernel::VANILLA_PLAINS_SKY_RGB,
             biome_fog_rgb: megu_kernel::VANILLA_PLAINS_FOG_RGB,
             biome_water_fog_rgb: megu_kernel::VANILLA_PLAINS_WATER_FOG_RGB,
+            camera_forward: [0.0; 3],
+            night_vision_scale: 0.0,
         }
     }
 }
@@ -515,18 +526,25 @@ pub fn resolve_vanilla_sky(input: VanillaAtmosphereInput) -> VanillaSkyState {
         rain_level: rain,
         thunder_level: input.thunder_strength,
         render_distance_chunks: (input.render_distance_blocks / 16.0).max(0.0) as i32,
-        // `DimensionSpecialEffects.getSunriseColor` is a per-dimension ramp
-        // the live path has not wired yet (audit SKY-6b); `None` keeps the
-        // branch inert and vanilla's dawn fog tint absent.
-        sunrise_color: None,
-        view_dot_sunrise_axis: 0.0,
+        // `DimensionSpecialEffects.getSunriseColor` (`geo.a(FF)[F`) is the
+        // dawn/dusk ramp `FogRenderer.setupColor` blends the fog colour
+        // toward when the camera looks at the sun's axis. Only the End
+        // overrides it to `null`; the Nether inherits the base ramp.
+        sunrise_color: vanilla_sunrise_color(input.dimension, time_of_day),
+        // `look · (sign(sin(sunAngle)), 0, 0)` — `sunAngle` is
+        // `Level.getSunAngle(partial)` = eased `time_of_day * TAU`.
+        view_dot_sunrise_axis: vanilla_sunrise_view_dot(
+            input.camera_forward[0],
+            time_of_day,
+        ),
         eye_y: input.eye_y,
         min_build_y: input.min_build_y,
         clear_color_scale: input.clear_color_scale,
         darken_world: input.darken_world,
-        // Water Vision / night vision are status-effect inputs the live path
-        // does not resolve yet (audit SKY-14/SKY-15).
-        vision_scale: 0.0,
+        // Night vision lifts the fog toward white in `setupColor`; the
+        // caller supplies `GameRenderer.getNightVisionScale` already gated
+        // on `!hasEffect(DARKNESS)`, and `0.0` leaves the colour untouched.
+        vision_scale: clean(input.night_vision_scale, 0.0),
         // `setupColor` replaces the void factor with the resolved
         // `MobEffectFogFunction`'s `getFactor`: `ger$e`'s default eases
         // `1 - duration / 20` over the effect's last second
@@ -585,6 +603,45 @@ pub fn resolve_vanilla_sky(input: VanillaAtmosphereInput) -> VanillaSkyState {
 fn sstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+/// `DimensionSpecialEffects.getSunriseColor(float timeOfDay, float partial)`
+/// (`geo.a(FF)[F`, verified against the pinned 1.21.1 bytecode).
+///
+/// `g = -cos(timeOfDay * TAU)` is the sun's elevation cosine windowed to
+/// `[-0.4, 0.4]` around dawn/dusk; inside it the ramp returns
+/// `(i * 0.3 + 0.7, i² * 0.7 + 0.2, 0.2, alpha²)` with
+/// `i = g / 0.4 * 0.5 + 0.5` and `alpha = 1 - (1 - sin(i * PI)) * 0.99`.
+/// `EndEffects` (`geo$a`) overrides the method to return `null`; the Nether
+/// (`geo$b`) does not, so it inherits this ramp.
+fn vanilla_sunrise_color(
+    dimension: VanillaDimension,
+    time_of_day: f32,
+) -> Option<[f32; 4]> {
+    if matches!(dimension, VanillaDimension::End) || !time_of_day.is_finite() {
+        return None;
+    }
+    let g = -(time_of_day * std::f32::consts::TAU).cos();
+    if !(-0.4..=0.4).contains(&g) {
+        return None;
+    }
+    let i = g * 1.25 + 0.5;
+    let mut alpha = 1.0 - (1.0 - (i * std::f32::consts::PI).sin()) * 0.99;
+    alpha *= alpha;
+    Some([i * 0.3 + 0.7, i * i * 0.7 + 0.2, 0.2, alpha])
+}
+
+/// `FogRenderer.setupColor`'s look-axis dot: the look vector dotted with
+/// `(sign(sin(sunAngle)), 0, 0)` where `sunAngle = timeOfDay * TAU`.
+/// Returns the raw signed dot; the kernel clamps it at `0.0` exactly as
+/// vanilla's `max(0.0)` does.
+fn vanilla_sunrise_view_dot(look_x: f32, time_of_day: f32) -> f32 {
+    let sign = if (time_of_day * std::f32::consts::TAU).sin() > 0.0 {
+        -1.0
+    } else {
+        1.0
+    };
+    clean(look_x, 0.0) * sign
 }
 
 // ---------------------------------------------------------------------------
@@ -3786,5 +3843,116 @@ mod megu_natural_atmosphere_tests {
                 assert_eq!(gated.ambient_rgb, [0.0; 3]);
             }
         }
+    }
+
+    /// `DimensionSpecialEffects.getSunriseColor` is a `[-0.4, 0.4]` window on
+    /// `-cos(tod · τ)`: dawn (tick 0) and dusk (tick 12000) sit inside it,
+    /// noon and midnight outside. The End overrides the ramp to `null`;
+    /// the Nether inherits the base implementation.
+    #[test]
+    fn vanilla_sunrise_color_windows_dawn_and_dusk_per_dimension() {
+        use megu_kernel::vanilla_time_of_day;
+        for (ticks, expect) in [(0u64, true), (6_000, false), (12_000, true), (18_000, false)] {
+            let tod = vanilla_time_of_day(ticks as i64);
+            let color = vanilla_sunrise_color(VanillaDimension::Overworld, tod);
+            assert_eq!(color.is_some(), expect, "tick {ticks} tod {tod}");
+            if let Some([r, g, b, a]) = color {
+                assert!(r > 0.0 && g > 0.0 && b > 0.0 && a > 0.0);
+                assert!(a <= 1.0);
+            }
+        }
+        // EndEffects returns null at every tick; the Nether inherits the ramp.
+        let dawn = vanilla_time_of_day(0);
+        assert_eq!(vanilla_sunrise_color(VanillaDimension::End, dawn), None);
+        assert!(vanilla_sunrise_color(VanillaDimension::Nether, dawn).is_some());
+    }
+
+    /// `FogRenderer.setupColor` blends the fog toward the sunrise colour only
+    /// when `look · (sign(sin(sunAngle)), 0, 0) > 0`. At dawn the axis is
+    /// `+X`; at dusk it flips to `-X`. A zero look vector — the default for
+    /// callers without a camera — must leave the fog bit-identical.
+    #[test]
+    fn sunrise_fog_tint_follows_the_camera_look_axis() {
+        let dawn = VanillaAtmosphereInput {
+            time_of_day_ticks: 0,
+            ..VanillaAtmosphereInput::default()
+        };
+        let noon = VanillaAtmosphereInput {
+            time_of_day_ticks: 6_000,
+            ..VanillaAtmosphereInput::default()
+        };
+        let toward = resolve_vanilla_sky(VanillaAtmosphereInput {
+            camera_forward: [1.0, 0.0, 0.0],
+            ..dawn
+        });
+        let away = resolve_vanilla_sky(VanillaAtmosphereInput {
+            camera_forward: [-1.0, 0.0, 0.0],
+            ..dawn
+        });
+        let unset = resolve_vanilla_sky(dawn);
+        assert_eq!(
+            unset.fog_rgb,
+            resolve_vanilla_sky(VanillaAtmosphereInput {
+                time_of_day_ticks: 0,
+                camera_forward: [0.0; 3],
+                ..VanillaAtmosphereInput::default()
+            })
+            .fog_rgb,
+            "the default look vector keeps dawn fog untouched",
+        );
+        assert_ne!(
+            toward.fog_rgb, unset.fog_rgb,
+            "looking down the dawn axis must tint the fog",
+        );
+        assert_eq!(
+            away.fog_rgb, unset.fog_rgb,
+            "looking away from the dawn axis leaves the fog alone",
+        );
+        // Noon has no sunrise colour regardless of where the camera looks.
+        let noon_toward = resolve_vanilla_sky(VanillaAtmosphereInput {
+            camera_forward: [1.0, 0.0, 0.0],
+            ..noon
+        });
+        assert_eq!(noon_toward.fog_rgb, resolve_vanilla_sky(noon).fog_rgb);
+        // The End never tints, even at dawn looking down the axis.
+        let end = resolve_vanilla_sky(VanillaAtmosphereInput {
+            dimension: VanillaDimension::End,
+            time_of_day_ticks: 0,
+            camera_forward: [1.0, 0.0, 0.0],
+            ..VanillaAtmosphereInput::default()
+        });
+        let end_plain = resolve_vanilla_sky(VanillaAtmosphereInput {
+            dimension: VanillaDimension::End,
+            time_of_day_ticks: 0,
+            ..VanillaAtmosphereInput::default()
+        });
+        assert_eq!(end.fog_rgb, end_plain.fog_rgb);
+    }
+
+    /// `GameRenderer.getNightVisionScale` lifts the fog toward white inside
+    /// `setupColor`; `0.0` — the default — must keep the colour bit-identical.
+    #[test]
+    fn night_vision_scale_lifts_fog_only_when_supplied() {
+        let night = VanillaAtmosphereInput {
+            time_of_day_ticks: 18_000,
+            ..VanillaAtmosphereInput::default()
+        };
+        let plain = resolve_vanilla_sky(night);
+        let lit = resolve_vanilla_sky(VanillaAtmosphereInput {
+            night_vision_scale: 1.0,
+            ..night
+        });
+        assert_eq!(plain.fog_rgb, resolve_vanilla_sky(VanillaAtmosphereInput {
+            time_of_day_ticks: 18_000,
+            night_vision_scale: 0.0,
+            ..VanillaAtmosphereInput::default()
+        }).fog_rgb, "inactive night vision is bit-identical");
+        for (a, b) in lit.fog_rgb.iter().zip(plain.fog_rgb.iter()) {
+            assert!(a >= b, "night vision lifts every channel: {lit:?} vs {plain:?}");
+        }
+        assert_ne!(
+            lit.fog_rgb, plain.fog_rgb,
+            "a supplied scale must actually lift the midnight fog",
+        );
     }
 }

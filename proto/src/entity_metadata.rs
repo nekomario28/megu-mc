@@ -1936,10 +1936,14 @@ mod tests {
             MetaValue::Pose(1),
             MetaValue::CatVariant(4),
             MetaValue::WolfVariant(2),
+            // Registry id zero still encodes as wire value one — zero is
+            // reserved for the inline direct payload, never an id.
+            MetaValue::WolfVariant(0),
             MetaValue::FrogVariant(1),
             MetaValue::OptionalGlobalPos(Some(("minecraft:overworld".into(), 0x40))),
             MetaValue::OptionalGlobalPos(None),
             MetaValue::PaintingVariant(7),
+            MetaValue::PaintingVariant(0),
             MetaValue::SnifferState(2),
             MetaValue::ArmadilloState(1),
             MetaValue::Vector3([0.0, 0.5, 1.0]),
