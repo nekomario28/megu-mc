@@ -1277,6 +1277,313 @@ pub fn resample_linear(pcm: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
     out
 }
 
+// ---------------------------------------------------------------------------
+// MusicManager — vanilla background-music scheduler
+// ---------------------------------------------------------------------------
+//
+// Bytecode citations (megu-1.21.1.jar, javap):
+// * `gva` = `net.minecraft.client.sounds.MusicManager` — `a()` is `tick()`,
+//   `a(avm)` `startPlaying`, `b()`/`b(avm)` `stopPlaying`, `c(avm)`
+//   `isPlayingMusic`; field `e` is `nextSongDelay` (ctor seeds `100`).
+// * `avm` = the `Music` record `{sound: Holder<SoundEvent>, min_delay,
+//   max_delay, replace_current_music}`.
+// * `avn` = the `Music` constants (`MENU`, `CREATIVE`, `CREDITS`,
+//   `END_BOSS`, `END`, `UNDER_WATER`, `GAME`); `a(jm)` builds the
+//   12000–24000 biome/nether track.
+// * `fgo.ak()` = `Minecraft.getSituationalMusic()` — the context picker.
+// * `ayo.a(ayw,II)I` = `Mth.nextInt(RandomSource, min, max)` — *inclusive*
+//   on both ends, `origin` when `origin >= bound`.
+
+/// One background-music track — the vanilla `avm`/`Music` record
+/// `{sound, min_delay, max_delay, replace_current_music}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MusicTrack<'a> {
+    /// Sound event name (`"music.game"`, `"music.overworld.forest"`, …).
+    pub sound: &'a str,
+    /// `min_delay`: upper bound (`min_delay / 2`, inclusive roll) of the
+    /// gap rolled when a `replace_current_music` context cuts the track.
+    pub min_delay: i32,
+    /// `max_delay`: hard ceiling `next_song_delay` is clamped to every
+    /// tick and the upper bound of the post-track gap roll.
+    pub max_delay: i32,
+    /// `replace_current_music`: a different context track stops the
+    /// playing one immediately instead of letting it finish.
+    pub replace_current_music: bool,
+}
+
+impl<'a> MusicTrack<'a> {
+    pub const fn new(sound: &'a str, min_delay: i32, max_delay: i32, replace: bool) -> Self {
+        Self {
+            sound,
+            min_delay,
+            max_delay,
+            replace_current_music: replace,
+        }
+    }
+}
+
+/// `avn.a` — `Music(MUSIC_MENU, 20, 600, true)`.
+pub const MUSIC_MENU: MusicTrack<'static> = MusicTrack::new("music.menu", 20, 600, true);
+/// `avn.b` — `Music(MUSIC_CREATIVE, 12000, 24000, false)`.
+pub const MUSIC_CREATIVE: MusicTrack<'static> =
+    MusicTrack::new("music.creative", 12000, 24000, false);
+/// `avn.c` — `Music(MUSIC_CREDITS, 0, 0, true)`.
+pub const MUSIC_CREDITS: MusicTrack<'static> = MusicTrack::new("music.credits", 0, 0, true);
+/// `avn.d` — `Music(MUSIC_DRAGON, 0, 0, true)`; the End boss track.
+pub const MUSIC_END_BOSS: MusicTrack<'static> = MusicTrack::new("music.dragon", 0, 0, true);
+/// `avn.e` — `Music(MUSIC_END, 6000, 24000, true)`.
+pub const MUSIC_END: MusicTrack<'static> = MusicTrack::new("music.end", 6000, 24000, true);
+/// `avn.a(jm)` applied to `MUSIC_UNDER_WATER` — 12000–24000, no replace.
+pub const MUSIC_UNDER_WATER: MusicTrack<'static> =
+    MusicTrack::new("music.under_water", 12000, 24000, false);
+/// `avn.a(jm)` applied to `MUSIC_GAME` — 12000–24000, no replace.
+pub const MUSIC_GAME: MusicTrack<'static> = MusicTrack::new("music.game", 12000, 24000, false);
+
+/// `avn.a(jm<avo>)`: the shared constructor for biome, Nether and
+/// underwater tracks — `min_delay 12000`, `max_delay 24000`,
+/// `replace_current_music false`.
+pub const fn context_music(sound: &'static str) -> MusicTrack<'static> {
+    MusicTrack::new(sound, 12000, 24000, false)
+}
+
+/// `dcw.i`/`dcw.j`/`dcw.h` — the `ResourceKey<Level>` dimensions
+/// `getSituationalMusic` branches on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MusicDimension {
+    /// `Level.OVERWORLD` (`dcw.h`).
+    Overworld,
+    /// `Level.NETHER` (`dcw.i`) — suppresses the creative-music branch.
+    Nether,
+    /// `Level.END` (`dcw.j`). `dragon_alive` is the `EndDragonFight`
+    /// check (`fhy.j().b()`): alive → `music.dragon`, killed → `music.end`.
+    End { dragon_alive: bool },
+}
+
+/// Inputs to `Minecraft.getSituationalMusic` (`fgo.ak`).
+#[derive(Clone, Debug)]
+pub struct MusicContext<'a> {
+    /// Screen-provided track — the head of `fgo.ak`
+    /// (`x.a(screen, Screen::B)`; the credits/win screens return
+    /// [`MUSIC_CREDITS`]). `None` = no screen override.
+    pub screen_music: Option<MusicTrack<'a>>,
+    /// `None` models `player == null` (title/loading) → [`MUSIC_MENU`].
+    pub dimension: Option<MusicDimension>,
+    /// `LocalPlayer.isEyeInWater` (`geb.bk` → the `cmx` eye-fluid flag).
+    pub eye_in_water: bool,
+    /// The camera biome carries `minecraft:plays_underwater_music`
+    /// (`awd.Z` = `BiomeTags.PLAYS_UNDERWATER_MUSIC`, tested via `jm.a`).
+    pub biome_plays_underwater_music: bool,
+    /// `dimension != NETHER && abilities.instabuild && abilities.mayfly`
+    /// (`cmu.d`/`cmu.c` on `Player.fZ()`): creative *and* spectator both
+    /// carry those ability bits, so both get [`MUSIC_CREATIVE`].
+    pub creative_flight_abilities: bool,
+    /// `Biome.getBackgroundMusic()` (`ddw.o`) — the biome's own
+    /// `min_delay`/`max_delay`/`replace_current_music` triple; `None`
+    /// falls back to [`MUSIC_GAME`] (`avn.g`).
+    pub biome_music: Option<MusicTrack<'a>>,
+}
+
+/// Port of `fgo.ak()` (`Minecraft.getSituationalMusic`): pick this tick's
+/// context track. `playing_underwater_music` is
+/// `MusicManager::is_playing_music(&MUSIC_UNDER_WATER)` — vanilla re-reads
+/// it through `gva.c(avn.f)` so the water track is not re-selected while
+/// it is already the playing one.
+pub fn situational_music<'a>(
+    ctx: &MusicContext<'a>,
+    playing_underwater_music: bool,
+) -> MusicTrack<'a> {
+    // `fgo.ak` head: a screen-provided track wins outright.
+    if let Some(music) = &ctx.screen_music {
+        return music.clone();
+    }
+    // `player == null` (title/loading screens) → MENU (`avn.a`).
+    let Some(dimension) = ctx.dimension else {
+        return MUSIC_MENU;
+    };
+    // END: dragon fight alive → DRAGON (`avn.d`), killed → END (`avn.e`).
+    if let MusicDimension::End { dragon_alive } = dimension {
+        return if dragon_alive {
+            MUSIC_END_BOSS
+        } else {
+            MUSIC_END
+        };
+    }
+    // UNDER_WATER only while the water track isn't already playing and
+    // the biome opts in via `plays_underwater_music` (`awd.Z`).
+    if !playing_underwater_music && ctx.eye_in_water && ctx.biome_plays_underwater_music {
+        return MUSIC_UNDER_WATER;
+    }
+    // Creative/spectator flight abilities outside the Nether → CREATIVE.
+    if dimension != MusicDimension::Nether && ctx.creative_flight_abilities {
+        return MUSIC_CREATIVE;
+    }
+    // Biome background music (`ddw.o`) or `music.game` (`avn.g`).
+    ctx.biome_music.clone().unwrap_or(MUSIC_GAME)
+}
+
+/// Channel command the host must apply after [`MusicManager::tick`] /
+/// [`MusicManager::stop_playing`], in emission order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MusicCommand {
+    /// `gvf.b(channel)` — stop the playing channel.
+    Stop,
+    /// `gvf.a(channel)` after `gtv.a(sound)` — start `sound` as music.
+    Play(String),
+}
+
+/// Deterministic stand-in for vanilla's `ayw`/`RandomSource` (`Util.getRandom`
+/// is nondeterministic; megu seeds the scheduler so replays and tests are
+/// bit-stable).
+#[derive(Clone, Debug)]
+struct MusicRng(u64);
+
+impl MusicRng {
+    fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        // SplitMix64.
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// `ayo.a(ayw, origin, bound)` = `Mth.nextInt(random, min, max)`:
+    /// *inclusive* on both ends, `origin` when `origin >= bound`.
+    fn next_int_inclusive(&mut self, origin: i64, bound: i64) -> i32 {
+        if origin >= bound {
+            return origin.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        }
+        let span = (bound - origin + 1) as u64;
+        // Lemire multiply-high with rejection — unbiased uniform draw.
+        let value = loop {
+            let v = self.next_u64();
+            let m = (v as u128) * (span as u128);
+            if (m as u64) >= span {
+                break (m >> 64) as u64;
+            }
+        };
+        (origin + value as i64).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    }
+}
+
+/// Vanilla `gva`/`MusicManager`: owns `next_song_delay`, the playing
+/// channel's sound, and the delay RNG. [`Self::tick`] runs once per
+/// client tick (20 Hz game clock); the host applies the returned
+/// [`MusicCommand`]s to its audio engine.
+#[derive(Clone, Debug)]
+pub struct MusicManager {
+    /// `gva.e` — ticks until the next track may start. `100` at
+    /// construction, `i32::MAX` while a track plays.
+    next_song_delay: i32,
+    /// Sound event of the playing channel (`d`'s `Sound` location),
+    /// `None` between tracks.
+    playing_sound: Option<String>,
+    rng: MusicRng,
+}
+
+impl Default for MusicManager {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
+impl MusicManager {
+    /// `next_song_delay` starts at `100` (`gva.<init>` `e = 100`).
+    pub fn new(seed: u64) -> Self {
+        Self {
+            next_song_delay: 100,
+            playing_sound: None,
+            rng: MusicRng::new(seed),
+        }
+    }
+
+    /// Current `next_song_delay` (`gva.e`).
+    pub fn next_song_delay(&self) -> i32 {
+        self.next_song_delay
+    }
+
+    /// Sound event of the playing channel, `None` between tracks.
+    pub fn playing_sound(&self) -> Option<&str> {
+        self.playing_sound.as_deref()
+    }
+
+    /// `gva.c(avm)` — `isPlayingMusic`: a channel exists *and* its sound
+    /// location equals the track's.
+    pub fn is_playing_music(&self, music: &MusicTrack) -> bool {
+        self.playing_sound.as_deref() == Some(music.sound)
+    }
+
+    /// Port of `gva.a()` (`MusicManager.tick`). `music` is this tick's
+    /// [`situational_music`] result; `channel_still_playing` reports the
+    /// audio engine's channel liveness (`gvf.c(d)` — `false` once the
+    /// track finished or was stopped). Returns the channel commands to
+    /// apply, in order.
+    pub fn tick(&mut self, music: &MusicTrack, channel_still_playing: bool) -> Vec<MusicCommand> {
+        let mut commands = Vec::new();
+        // A stop issued this tick reads inactive to `gvf.c` — track it
+        // locally so the same tick also runs the finished-channel branch.
+        let mut channel_active = channel_still_playing;
+        if let Some(playing) = self.playing_sound.clone() {
+            // `music.sound != channel.sound && music.replace_current_music`
+            // → stop now and roll `nextInt(0, min_delay / 2)`.
+            if playing != music.sound && music.replace_current_music {
+                commands.push(MusicCommand::Stop);
+                channel_active = false;
+                self.next_song_delay = self
+                    .rng
+                    .next_int_inclusive(0, i64::from(music.min_delay) / 2);
+            }
+            if !channel_active {
+                // Channel ended (`!gvf.c(d)`): drop it and clamp the gap
+                // roll into `[0, max_delay]` — `min(e, nextInt(0, max))`.
+                self.playing_sound = None;
+                self.next_song_delay = self
+                    .next_song_delay
+                    .min(self.rng.next_int_inclusive(0, i64::from(music.max_delay)));
+            }
+        }
+        // Unconditional ceiling: `e = min(e, music.max_delay)`.
+        self.next_song_delay = self.next_song_delay.min(music.max_delay);
+        if self.playing_sound.is_none() {
+            self.next_song_delay -= 1;
+            if self.next_song_delay <= 0 {
+                // `gva.a(avm)` startPlaying: `e = Integer.MAX_VALUE` so the
+                // gap only re-arms once the channel reports finished.
+                commands.push(MusicCommand::Play(music.sound.to_string()));
+                self.playing_sound = Some(music.sound.to_string());
+                self.next_song_delay = i32::MAX;
+            }
+        }
+        commands
+    }
+
+    /// `gva.b()` — `stopPlaying()`: stop the channel if one exists and
+    /// push `next_song_delay` out by 100 ticks (vanilla `e += 100`,
+    /// wrapping like the JVM `iadd`).
+    pub fn stop_playing(&mut self) -> Vec<MusicCommand> {
+        if self.playing_sound.is_none() {
+            return Vec::new();
+        }
+        self.playing_sound = None;
+        self.next_song_delay = self.next_song_delay.wrapping_add(100);
+        vec![MusicCommand::Stop]
+    }
+
+    /// `gva.b(avm)` — `stopPlaying(Music)`: only stops when the playing
+    /// track *is* `music`.
+    pub fn stop_playing_music(&mut self, music: &MusicTrack) -> Vec<MusicCommand> {
+        if self.is_playing_music(music) {
+            self.stop_playing()
+        } else {
+            Vec::new()
+        }
+    }
+}
+
 /// Deterministic placeholder voice for events with no resolvable/decodable
 /// asset: a short decaying sine whose fundamental is hashed from the event
 /// name and shifted per category, so distinct events are audibly distinct
@@ -1453,6 +1760,224 @@ mod tests {
         // A namespaced lookup is not satisfied by another namespace.
         assert!(lib.resolve("othermod:alpaca.ambient", 0).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -- MusicManager (`gva`) ----------------------------------------------
+
+    fn overworld_ctx() -> MusicContext<'static> {
+        MusicContext {
+            screen_music: None,
+            dimension: Some(MusicDimension::Overworld),
+            eye_in_water: false,
+            biome_plays_underwater_music: false,
+            creative_flight_abilities: false,
+            biome_music: None,
+        }
+    }
+
+    #[test]
+    fn music_manager_counts_down_then_starts_context_track() {
+        let mut m = MusicManager::new(7);
+        assert_eq!(m.next_song_delay(), 100);
+        // MENU min/max are 20/600 but the *initial* delay is the ctor's 100.
+        let mut played = None;
+        for tick in 1..=100 {
+            let cmds = m.tick(&MUSIC_MENU, false);
+            if let Some(MusicCommand::Play(s)) =
+                cmds.iter().find(|c| matches!(c, MusicCommand::Play(_)))
+            {
+                played = Some((tick, s.clone()));
+                break;
+            }
+        }
+        // delay 100 → decremented once per tick, fires when it reaches 0.
+        assert_eq!(played, Some((100, "music.menu".to_string())));
+        assert_eq!(m.playing_sound(), Some("music.menu"));
+        assert_eq!(m.next_song_delay(), i32::MAX);
+        // While the channel plays, delay stays pinned at MAX.
+        assert!(m.tick(&MUSIC_MENU, true).is_empty());
+        assert_eq!(m.next_song_delay(), i32::MAX);
+    }
+
+    #[test]
+    fn music_manager_end_boss_replaces_immediately() {
+        let mut m = MusicManager::new(3);
+        m.playing_sound = Some("music.game".to_string());
+        m.next_song_delay = i32::MAX;
+
+        // Context switches to the End with the dragon alive: DRAGON has
+        // min=max=0 and replace=true → Stop+Play in the same tick.
+        let cmds = m.tick(&MUSIC_END_BOSS, true);
+        assert_eq!(
+            cmds,
+            vec![
+                MusicCommand::Stop,
+                MusicCommand::Play("music.dragon".to_string())
+            ]
+        );
+        assert_eq!(m.playing_sound(), Some("music.dragon"));
+        assert_eq!(m.next_song_delay(), i32::MAX);
+    }
+
+    #[test]
+    fn music_manager_menu_context_also_replaces_immediately() {
+        let mut m = MusicManager::new(5);
+        m.playing_sound = Some("music.game".to_string());
+        m.next_song_delay = i32::MAX;
+        // MENU is replace=true with min 20/max 600: stop now, roll
+        // nextInt(0, 10) then clamp — the channel must already be
+        // stopped; a lucky 0 roll may restart `music.menu` the same tick.
+        let cmds = m.tick(&MUSIC_MENU, true);
+        assert_eq!(cmds.first(), Some(&MusicCommand::Stop));
+        assert!(
+            m.playing_sound().is_none() || m.playing_sound() == Some("music.menu"),
+            "unexpected track: {:?}",
+            m.playing_sound()
+        );
+        if m.playing_sound().is_none() {
+            assert!(m.next_song_delay() <= 600);
+            assert!(m.next_song_delay() >= -1);
+        } else {
+            assert_eq!(m.next_song_delay(), i32::MAX);
+        }
+    }
+
+    #[test]
+    fn music_manager_context_switch_clamps_delay_to_track_max() {
+        let mut m = MusicManager::new(11);
+        m.playing_sound = Some("music.game".to_string());
+        m.next_song_delay = i32::MAX;
+        // GAME → CREATIVE: both replace=false, so the channel keeps
+        // playing — but `e = min(e, max_delay)` still applies, so the
+        // parked MAX collapses into the new track's 24000 ceiling.
+        let cmds = m.tick(&MUSIC_CREATIVE, true);
+        assert!(cmds.is_empty(), "non-replace must not stop: {cmds:?}");
+        assert_eq!(m.playing_sound(), Some("music.game"));
+        // Parked Integer.MAX_VALUE collapses to the track's 24000 ceiling.
+        assert_eq!(m.next_song_delay(), 24_000);
+
+        // Same clamp on the finished-channel path: a biome track switch
+        // while the channel ended rolls `min(e, nextInt(0, max_delay))`.
+        let mut m2 = MusicManager::new(11);
+        m2.playing_sound = Some("music.overworld.forest".to_string());
+        m2.next_song_delay = i32::MAX;
+        let biome = MusicTrack::new("music.overworld.desert", 12000, 24000, false);
+        let cmds = m2.tick(&biome, false);
+        // Delay may have hit <= 0 and started the desert track already.
+        if m2.playing_sound().is_none() {
+            assert!(m2.next_song_delay() < 24_000 && m2.next_song_delay() >= -1);
+        } else {
+            assert_eq!(m2.playing_sound(), Some("music.overworld.desert"));
+            assert!(cmds.contains(&MusicCommand::Play("music.overworld.desert".to_string())));
+        }
+    }
+
+    #[test]
+    fn music_manager_non_replace_context_keeps_current_track() {
+        let mut m = MusicManager::new(13);
+        m.playing_sound = Some("music.menu".to_string());
+        m.next_song_delay = i32::MAX;
+        // Title → world join: GAME is replace=false, so the menu track
+        // plays to completion before biome/game music takes over.
+        let cmds = m.tick(&MUSIC_GAME, true);
+        assert!(cmds.is_empty());
+        assert_eq!(m.playing_sound(), Some("music.menu"));
+        assert!(m.is_playing_music(&MUSIC_MENU));
+        assert!(!m.is_playing_music(&MUSIC_GAME));
+    }
+
+    #[test]
+    fn music_manager_finished_channel_rolls_gap_within_max_delay() {
+        let mut m = MusicManager::new(17);
+        m.playing_sound = Some("music.game".to_string());
+        m.next_song_delay = i32::MAX;
+        // Channel finished (`!gvf.c`): delay = min(MAX, nextInt(0, 24000])
+        // then min(·, 24000) → a fresh roll inside [0, 24000], then -1.
+        let cmds = m.tick(&MUSIC_GAME, false);
+        assert_eq!(m.playing_sound(), None);
+        assert!(m.next_song_delay() < 24_000 && m.next_song_delay() >= -1);
+        // Same seed + same inputs → identical roll (deterministic RNG).
+        let mut m2 = MusicManager::new(17);
+        m2.playing_sound = Some("music.game".to_string());
+        m2.next_song_delay = i32::MAX;
+        m2.tick(&MUSIC_GAME, false);
+        assert_eq!(m.next_song_delay(), m2.next_song_delay());
+    }
+
+    #[test]
+    fn music_manager_stop_playing_pushes_delay_by_100() {
+        let mut m = MusicManager::new(19);
+        m.playing_sound = Some("music.game".to_string());
+        m.next_song_delay = i32::MAX;
+        assert_eq!(m.stop_playing(), vec![MusicCommand::Stop]);
+        assert_eq!(m.playing_sound(), None);
+        // wrapping iadd like the JVM: MAX + 100 wraps negative, then the
+        // next tick's `min(e, max_delay)` leaves it negative → immediate
+        // restart, exactly like vanilla's overflow.
+        assert_eq!(m.next_song_delay(), i32::MAX.wrapping_add(100));
+        // stopPlaying(Music) only fires for the playing track.
+        m.playing_sound = Some("music.game".to_string());
+        m.next_song_delay = 500;
+        assert!(m.stop_playing_music(&MUSIC_MENU).is_empty());
+        assert_eq!(m.stop_playing_music(&MUSIC_GAME), vec![MusicCommand::Stop]);
+        assert_eq!(m.next_song_delay(), 600);
+    }
+
+    #[test]
+    fn situational_music_selects_vanilla_contexts() {
+        // No level/player → MENU regardless of anything else.
+        let mut ctx = overworld_ctx();
+        ctx.dimension = None;
+        assert_eq!(situational_music(&ctx, false).sound, "music.menu");
+
+        // Screen override (credits/win screen) wins over everything.
+        ctx.screen_music = Some(MUSIC_CREDITS);
+        assert_eq!(situational_music(&ctx, false).sound, "music.credits");
+        ctx.screen_music = None;
+
+        // End: dragon alive → dragon track; killed → end track.
+        ctx.dimension = Some(MusicDimension::End { dragon_alive: true });
+        assert_eq!(situational_music(&ctx, false).sound, "music.dragon");
+        ctx.dimension = Some(MusicDimension::End {
+            dragon_alive: false,
+        });
+        assert_eq!(situational_music(&ctx, false).sound, "music.end");
+
+        // Underwater: needs eye-in-water AND the biome opt-in, and never
+        // re-selects while the water track is already playing.
+        ctx.dimension = Some(MusicDimension::Overworld);
+        ctx.eye_in_water = true;
+        ctx.biome_plays_underwater_music = true;
+        assert_eq!(situational_music(&ctx, false).sound, "music.under_water");
+        assert_eq!(situational_music(&ctx, true).sound, "music.game");
+        ctx.eye_in_water = false;
+        ctx.biome_plays_underwater_music = false;
+
+        // Creative flight abilities → creative music, except in Nether.
+        ctx.creative_flight_abilities = true;
+        assert_eq!(situational_music(&ctx, false).sound, "music.creative");
+        ctx.dimension = Some(MusicDimension::Nether);
+        assert_eq!(situational_music(&ctx, false).sound, "music.game");
+        ctx.dimension = Some(MusicDimension::Overworld);
+        ctx.creative_flight_abilities = false;
+
+        // Biome background music wins over the game default.
+        let forest = context_music("music.overworld.forest");
+        ctx.biome_music = Some(forest.clone());
+        assert_eq!(situational_music(&ctx, false), forest);
+        ctx.biome_music = None;
+        assert_eq!(situational_music(&ctx, false).sound, "music.game");
+        // Track delay tables match the `avn.a(jm)` constants.
+        assert_eq!(forest.min_delay, 12_000);
+        assert_eq!(forest.max_delay, 24_000);
+        assert!(!forest.replace_current_music);
+        // The vanilla constant table itself.
+        assert_eq!((MUSIC_MENU.min_delay, MUSIC_MENU.max_delay), (20, 600));
+        assert!(MUSIC_MENU.replace_current_music);
+        assert_eq!((MUSIC_END.min_delay, MUSIC_END.max_delay), (6000, 24000));
+        assert!(MUSIC_END.replace_current_music);
+        assert_eq!((MUSIC_END_BOSS.min_delay, MUSIC_END_BOSS.max_delay), (0, 0));
+        assert!(MUSIC_END_BOSS.replace_current_music);
     }
 
     #[test]
