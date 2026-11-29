@@ -409,7 +409,12 @@ fn enchanted_glint_uses_the_vanilla_texture_matrix() {
     // `setupGlintTexturing` matrix and the shader only rolls/scales the UV.
     assert!(VIEWMODEL_WGSL.contains("glint_strength > 0.0"));
     assert!(VIEWMODEL_WGSL.contains("uniforms.glint_matrix.z"));
-    assert!(VIEWMODEL_WGSL.contains("glint_texel.rgb * glint_texel.rgb"));
+    // `rendertype_glint.fsh` emits `texel · fade` and the `SRC_COLOR, ONE`
+    // blend squares the whole emission: the shader composes `(texel·fade)²`,
+    // never the brighter `texel² · fade` that skips squaring the fade.
+    assert!(VIEWMODEL_WGSL.contains("glint_texel.rgb * fade"));
+    assert!(VIEWMODEL_WGSL.contains("emitted * emitted"));
+    assert!(!VIEWMODEL_WGSL.contains("glint_texel.rgb * glint_texel.rgb * fade"));
     assert!(
         !VIEWMODEL_WGSL.contains("shimmer"),
         "the invented shimmer must be gone"

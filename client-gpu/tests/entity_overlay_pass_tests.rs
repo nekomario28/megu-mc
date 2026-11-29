@@ -758,8 +758,10 @@ const QUARTER_SHEET: [u8; 16] = [
 ];
 
 /// A model UV whose `ENTITY_GLINT_TEXTURING` transform (`UV * 0.16`, then the
-/// `Rz(10°)` roll) lands on the red texel at clock zero.
-const RED_TEXEL_UV: [f32; 2] = [0.78125, 3.125];
+/// `Rz(10°)` roll) lands on the centre of the red texel at clock zero: the
+/// inverse roll of the texel centre `[0.125, 0.5]`, divided by the 0.16
+/// scale, is `[1.3120316, 2.9418867]`.
+const RED_TEXEL_UV: [f32; 2] = [1.3120316, 2.9418867];
 
 /// `GLINT_TRANSPARENCY` on a real attachment: the glint adds its own colour
 /// squared times `GlintAlpha`, and leaves the target alpha alone.

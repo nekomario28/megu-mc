@@ -118,11 +118,16 @@ pub fn glint_fade(strength: f32, fog_fade: f32) -> f32 {
     clamp(strength) * clamp(fog_fade)
 }
 
-/// One glint texel's contribution under the squared-additive blend:
-/// `dst += texel² · fade`, matching `SRC_COLOR, ONE` in `GLINT_TRANSPARENCY`.
+/// One glint texel's contribution under the squared-additive blend. The
+/// fragment shader emits `texel · fade` and `SRC_COLOR, ONE` in
+/// `GLINT_TRANSPARENCY` multiplies the contribution by the source colour
+/// itself, so the addition is the whole output squared: `(texel · fade)²`.
 pub fn glint_additive(texel_rgb: [f32; 3], fade: f32) -> [f32; 3] {
     let fade = if fade.is_finite() { fade } else { 0.0 };
-    texel_rgb.map(|channel| channel * channel * fade)
+    texel_rgb.map(|channel| {
+        let emitted = channel * fade;
+        emitted * emitted
+    })
 }
 
 #[cfg(test)]
@@ -176,11 +181,12 @@ mod tests {
         assert!((translated[1] - 0.25).abs() < 1e-6);
     }
 
-    /// GL-2: a 50 %-grey texel contributes `0.25 · fade`, not `0.5 · fade`.
+    /// GL-2: the blend squares the emitted `texel · fade`, so at full fade a
+    /// 50 %-grey texel contributes 0.25 and at half fade `(0.5 · 0.5)²`.
     #[test]
     fn the_glint_blend_adds_its_own_colour_squared() {
         assert_eq!(glint_additive([0.5, 1.0, 0.0], 1.0), [0.25, 1.0, 0.0]);
-        assert_eq!(glint_additive([0.5, 1.0, 0.0], 0.5), [0.125, 0.5, 0.0]);
+        assert_eq!(glint_additive([0.5, 1.0, 0.0], 0.5), [0.0625, 0.25, 0.0]);
         assert_eq!(glint_fade(DEFAULT_GLINT_STRENGTH, 1.0), 0.75);
         assert_eq!(glint_fade(0.0, 1.0), 0.0);
         assert_eq!(glint_fade(f32::NAN, 1.0), 0.0);

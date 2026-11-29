@@ -313,12 +313,14 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let glint_uv = rolled + uniforms.glint_matrix.xy;
         let glint_sample = textureSample(glint_texture, glint_sampler, glint_uv);
         let glint_texel = glint_sample * uniforms.texture_state.y;
-        // `rendertype_glint.fsh` discards below 0.1; the blend is
-        // `SRC_COLOR, ONE`, i.e. the glint adds its own colour squared.
+        // `rendertype_glint.fsh` discards below 0.1 and emits
+        // `texel · fade`; the `SRC_COLOR, ONE` blend then squares the whole
+        // emitted colour, so the addition is `(texel · fade)²`.
         if (glint_texel.a >= 0.1) {
             let fade = uniforms.glint_matrix.w;
+            let emitted = glint_texel.rgb * fade;
             color = vec4<f32>(
-                color.rgb + glint_texel.rgb * glint_texel.rgb * fade,
+                color.rgb + emitted * emitted,
                 color.a,
             );
         }

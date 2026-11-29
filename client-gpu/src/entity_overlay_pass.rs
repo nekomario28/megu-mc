@@ -11,7 +11,7 @@
 //!   model UV through `TextureMat` (the `ENTITY_GLINT_TEXTURING` matrix), the
 //!   fragment stage discards `a < 0.1` and emits `rgb * fade` with
 //!   `fade = linear_fog_fade · GlintAlpha`, and `GLINT_TRANSPARENCY`
-//!   (`blendFuncSeparate(SRC_COLOR, ONE, ZERO, ONE)`) adds `texel² · fade`.
+//!   (`blendFuncSeparate(SRC_COLOR, ONE, ZERO, ONE)`) adds `(texel · fade)²`.
 //!   The texture is `misc/enchanted_glint_entity.png`, which is fully opaque —
 //!   it is sampled standalone with a repeating sampler, never out of the
 //!   entity atlas.
