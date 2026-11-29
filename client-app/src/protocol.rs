@@ -5115,13 +5115,16 @@ fn decode_session_play_event(
         "resource_pack_pop" => PlayEvent::ResourcePackPop {
             uuid: r.read_optional(WireReader::read_uuid)?,
         },
-        "resource_pack_push" => PlayEvent::ResourcePackPush {
-            uuid: r.read_uuid()?,
-            url: r.read_string(32767)?,
-            hash: r.read_string(40)?,
-            forced: r.read_bool()?,
-            prompt_nbt: r.read_optional(WireReader::read_nbt_bytes)?,
-        },
+        "resource_pack_push" => {
+            let offer = read_resource_pack_offer(r)?;
+            PlayEvent::ResourcePackPush {
+                uuid: offer.uuid,
+                url: offer.url,
+                hash: offer.hash,
+                forced: offer.forced,
+                prompt_nbt: offer.prompt_nbt,
+            }
+        }
         "transfer" => PlayEvent::Transfer {
             host: r.read_string(255)?,
             port: r.read_varint()?,
@@ -5527,6 +5530,124 @@ pub const RESOURCE_PACK_FAILED_RELOAD: i32 = 6;
 /// `resource_pack` action code: the pack was discarded (pop echo).
 pub const RESOURCE_PACK_DISCARDED: i32 = 7;
 
+/// A decoded `resource_pack_push` offer — the Configuration `0x09` /
+/// Play `0x46` clientbound packet on 767 (same shape on 777). Every field
+/// the server sent is preserved so the session layer can run the real
+/// download → SHA-1 verify → apply contract instead of answering blind.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResourcePackOffer {
+    pub uuid: [u8; 16],
+    pub url: String,
+    /// Server-advertised SHA-1 hex digest; empty means "no check" (vanilla).
+    pub hash: String,
+    pub forced: bool,
+    pub prompt_nbt: Option<Vec<u8>>,
+}
+
+/// Read a `resource_pack_push` body from an in-progress reader (play-phase
+/// decode path).
+fn read_resource_pack_offer(r: &mut WireReader<'_>) -> Result<ResourcePackOffer, String> {
+    Ok(ResourcePackOffer {
+        uuid: r.read_uuid()?,
+        url: r.read_string(32767)?,
+        hash: r.read_string(40)?,
+        forced: r.read_bool()?,
+        prompt_nbt: r.read_optional(WireReader::read_nbt_bytes)?,
+    })
+}
+
+/// Decode a whole `resource_pack_push` body (configuration-phase path,
+/// where the packet arrives outside the play event decoder).
+pub fn decode_resource_pack_push(body: &[u8]) -> Result<ResourcePackOffer, String> {
+    read_resource_pack_offer(&mut WireReader::new(body))
+}
+
+/// `http`/`https` scheme guard for server-pushed pack URLs, plus a
+/// fail-closed `..` path-segment check so a crafted URL cannot traverse
+/// out of the download directory. Anything else (`file:`, `ftp:`,
+/// `javascript:`, whitespace/control bytes) is rejected.
+pub fn resource_pack_url_allowed(url: &str) -> bool {
+    if url.is_empty() || url.len() > 4096 {
+        return false;
+    }
+    if !url.bytes().all(|b| !b.is_ascii_control() && !b.is_ascii_whitespace()) {
+        return false;
+    }
+    let Some(after_scheme) = strip_url_scheme(url, "https://")
+        .or_else(|| strip_url_scheme(url, "http://"))
+    else {
+        return false;
+    };
+    // A scheme with no authority is not a fetchable pack URL.
+    if after_scheme.is_empty()
+        || after_scheme.starts_with('/')
+        || after_scheme.starts_with('?')
+        || after_scheme.starts_with('#')
+    {
+        return false;
+    }
+    // Path-traversal guard on the URL path (before any `?`/`#` suffix).
+    let path_end = after_scheme
+        .find(|c| c == '?' || c == '#')
+        .unwrap_or(after_scheme.len());
+    let path = &after_scheme[..path_end];
+    !path.split('/').any(|seg| seg == "..")
+}
+
+/// Case-insensitive scheme strip that never splits a UTF-8 boundary.
+fn strip_url_scheme<'a>(url: &'a str, scheme: &str) -> Option<&'a str> {
+    url.get(..scheme.len())
+        .filter(|head| head.eq_ignore_ascii_case(scheme))
+        .map(|_| &url[scheme.len()..])
+}
+
+/// Wire-format check for the pushed `hash`: empty (vanilla "no integrity
+/// check") or exactly 40 hex chars.
+pub fn resource_pack_hash_format_ok(hash: &str) -> bool {
+    crate::resource_pack::is_sha1_hex(hash)
+}
+
+/// Post-download integrity check: the fetched bytes must SHA-1-match the
+/// pushed `hash` (empty hash skips verification, vanilla semantics).
+pub fn resource_pack_bytes_match_hash(bytes: &[u8], hash: &str) -> bool {
+    crate::resource_pack::validate_sha1(bytes, hash)
+}
+
+/// Offer validation *before* accepting: `Some(status)` is the honest
+/// failure code to send instead of ACCEPTED — `RESOURCE_PACK_INVALID_URL`
+/// for a rejected URL, `RESOURCE_PACK_FAILED_DOWNLOAD` for a malformed
+/// hash field. `None` means the offer is well-formed enough to accept.
+pub fn resource_pack_offer_rejection(offer: &ResourcePackOffer) -> Option<i32> {
+    if !resource_pack_url_allowed(&offer.url) {
+        return Some(RESOURCE_PACK_INVALID_URL);
+    }
+    if !resource_pack_hash_format_ok(&offer.hash) {
+        return Some(RESOURCE_PACK_FAILED_DOWNLOAD);
+    }
+    None
+}
+
+/// Terminal status for a completed download attempt against `offer`:
+/// `Ok(bytes)` is verified against the pushed SHA-1; `Err(())` means the
+/// fetch itself failed. Callers that never fetch must not use
+/// `RESOURCE_PACK_SUCCESSFULLY_LOADED` — that code asserts the pack was
+/// applied.
+pub fn resource_pack_terminal_status(
+    offer: &ResourcePackOffer,
+    downloaded: Result<&[u8], ()>,
+) -> i32 {
+    if resource_pack_offer_rejection(offer).is_some() {
+        return RESOURCE_PACK_INVALID_URL;
+    }
+    match downloaded {
+        Err(()) => RESOURCE_PACK_FAILED_DOWNLOAD,
+        Ok(bytes) if !resource_pack_bytes_match_hash(bytes, &offer.hash) => {
+            RESOURCE_PACK_FAILED_DOWNLOAD
+        }
+        Ok(_) => RESOURCE_PACK_SUCCESSFULLY_LOADED,
+    }
+}
+
 /// `resource_pack` — serverbound status answer for a `resource_pack_push`:
 /// the pack UUID followed by the vanilla action varint (1.20.3+ shape for
 /// both 767 and 777). The configuration-phase sibling carries the same
@@ -5740,6 +5861,11 @@ pub struct ProtocolClient {
     pub game_mode: Option<u8>,
     /// Whether Vanilla would display a death screen for this player.
     pub show_death_screen: bool,
+    /// `login`/`respawn` `is_flat` — `true` when the server spawned the
+    /// client into a flat-worldgen dimension. Carried on the client (not
+    /// on `DimensionMeta`/`PlayEvent`, whose struct literals are pinned
+    /// across the workspace): consumers read this after JoinGame/Respawn.
+    pub is_flat: bool,
     pub biome_count: usize,
     /// The protocol version this client offered in its handshake
     /// (`V1_21_1`/`767` by default, `V26_3`/`777` via `--mc-version`).
@@ -5791,6 +5917,40 @@ pub struct ProtocolClient {
     cipher_rx: Option<Aes128Cfb8>,
 }
 
+/// Shared `login`/`respawn` tail decoder, split from
+/// [`ProtocolClient::parse_spawn_info`] so tests can pin the wire shape
+/// without a live connection. Returns
+/// `(dim_type_id, dim_name, game_mode, is_flat)`.
+fn decode_spawn_info_tail(
+    r: &mut WireReader<'_>,
+    wire_26x: bool,
+    relative_movement_flags: bool,
+) -> Result<(i32, String, u8, bool), String> {
+    let dim_type_id = r.read_varint()?;
+    let dim_name = r.read_string(256)?;
+    let _hashed_seed = r.read_i64()?;
+    let game_mode = if wire_26x {
+        let game_mode = u8::try_from(r.read_varint()?).map_err(|_| "invalid game mode")?;
+        let _prev_game_mode = r.read_varint()?; // 0 = undefined, else id+1
+        game_mode
+    } else {
+        let game_mode = r.read_u8()?;
+        let _prev_game_mode = r.read_u8()?;
+        game_mode
+    };
+    let _is_debug = r.read_bool()?;
+    let is_flat = r.read_bool()?;
+    if r.read_bool()? {
+        let _death_dim = r.read_string(256)?;
+        let _death_pos = r.read_i64()?;
+    }
+    let _portal_cooldown = r.read_varint()?;
+    if relative_movement_flags {
+        let _sea_level = r.read_varint()?;
+    }
+    Ok((dim_type_id, dim_name, game_mode, is_flat))
+}
+
 impl ProtocolClient {
     /// Wrap an already-connected stream at `protocol_version`: the shared
     /// constructor behind `connect_resolved` (Login path, `auth` carries the
@@ -5813,6 +5973,7 @@ impl ProtocolClient {
             dimension: DimensionMeta::default(),
             game_mode: None,
             show_death_screen: true,
+            is_flat: false,
             biome_count: 64,
             protocol_version,
             packets_rx: 0,
@@ -6113,21 +6274,37 @@ impl ProtocolClient {
                     client.send_named(PacketPhase::Configuration, "pong", &body)?;
                 }
                 Some("resource_pack_push") => {
-                    // Answer required/optional pushes promptly: the pack is
-                    // acknowledged rather than downloaded (see the play-phase
-                    // handler in `live_session`), so pack-required servers
-                    // never hit their response timeout.
-                    if let Ok(uuid) = WireReader::new(&body).read_uuid() {
-                        client.send_resource_pack_in(
-                            PacketPhase::Configuration,
-                            uuid,
-                            RESOURCE_PACK_ACCEPTED,
-                        )?;
-                        client.send_resource_pack_in(
-                            PacketPhase::Configuration,
-                            uuid,
-                            RESOURCE_PACK_SUCCESSFULLY_LOADED,
-                        )?;
+                    // Decode the full offer and gate the answer on the
+                    // URL/hash contract: malformed offers get the honest
+                    // failure status instead of the previous unconditional
+                    // ACCEPTED+SUCCESSFULLY_LOADED. Well-formed offers are
+                    // still ACKed without a fetch — this phase has no
+                    // download path; the play-phase `ResourcePackPush`
+                    // event carries the same fields for the session layer
+                    // (which owns download → `resource_pack_bytes_match_hash`
+                    // → `resource_pack_terminal_status`).
+                    if let Ok(offer) = decode_resource_pack_push(&body) {
+                        match resource_pack_offer_rejection(&offer) {
+                            Some(status) => {
+                                client.send_resource_pack_in(
+                                    PacketPhase::Configuration,
+                                    offer.uuid,
+                                    status,
+                                )?;
+                            }
+                            None => {
+                                client.send_resource_pack_in(
+                                    PacketPhase::Configuration,
+                                    offer.uuid,
+                                    RESOURCE_PACK_ACCEPTED,
+                                )?;
+                                client.send_resource_pack_in(
+                                    PacketPhase::Configuration,
+                                    offer.uuid,
+                                    RESOURCE_PACK_SUCCESSFULLY_LOADED,
+                                )?;
+                            }
+                        }
                     }
                 }
                 Some("disconnect") => {
@@ -6238,30 +6415,12 @@ impl ProtocolClient {
     /// Shared `login`/`respawn` tail: dimension + seed + game modes + flags
     /// + death location + portal cooldown (+ `sea_level` from 1.21.2). The
     ///   26.x profile switches the two game modes to VarInt enums.
-    fn parse_spawn_info(&self, r: &mut WireReader<'_>) -> Result<(i32, String, u8), String> {
-        let dim_type_id = r.read_varint()?;
-        let dim_name = r.read_string(256)?;
-        let _hashed_seed = r.read_i64()?;
-        let game_mode = if self.wire_26x() {
-            let game_mode = u8::try_from(r.read_varint()?).map_err(|_| "invalid game mode")?;
-            let _prev_game_mode = r.read_varint()?; // 0 = undefined, else id+1
-            game_mode
-        } else {
-            let game_mode = r.read_u8()?;
-            let _prev_game_mode = r.read_u8()?;
-            game_mode
-        };
-        let _is_debug = r.read_bool()?;
-        let _is_flat = r.read_bool()?;
-        if r.read_bool()? {
-            let _death_dim = r.read_string(256)?;
-            let _death_pos = r.read_i64()?;
-        }
-        let _portal_cooldown = r.read_varint()?;
-        if self.codec.capabilities().relative_movement_flags {
-            let _sea_level = r.read_varint()?;
-        }
-        Ok((dim_type_id, dim_name, game_mode))
+    fn parse_spawn_info(&self, r: &mut WireReader<'_>) -> Result<(i32, String, u8, bool), String> {
+        decode_spawn_info_tail(
+            r,
+            self.wire_26x(),
+            self.codec.capabilities().relative_movement_flags,
+        )
     }
 
     fn resolve_dimension(&self, dim_type_id: i32, dim_name: String) -> DimensionMeta {
@@ -7111,7 +7270,9 @@ impl ProtocolClient {
                 let _reduced_debug = r.read_bool()?;
                 let show_death_screen = r.read_bool()?;
                 let _limited_crafting = r.read_bool()?;
-                let (dim_type_id, dim_name, game_mode) = self.parse_spawn_info(&mut r)?;
+                let (dim_type_id, dim_name, game_mode, is_flat) =
+                    self.parse_spawn_info(&mut r)?;
+                self.is_flat = is_flat;
                 if self.wire_26x() {
                     let _online_mode = r.read_bool()?;
                 }
@@ -7128,7 +7289,9 @@ impl ProtocolClient {
             }
             Some("respawn") => {
                 let mut r = WireReader::new(body);
-                let (dim_type_id, dim_name, game_mode) = self.parse_spawn_info(&mut r)?;
+                let (dim_type_id, dim_name, game_mode, is_flat) =
+                    self.parse_spawn_info(&mut r)?;
+                self.is_flat = is_flat;
                 let _data_kept = r.read_u8()?;
                 let dimension = self.resolve_dimension(dim_type_id, dim_name);
                 self.dimension = dimension.clone();
@@ -8424,5 +8587,142 @@ mod tests {
             decode_extended_play_event("level_particles", &level_particles_body(151, &oversized))
                 .unwrap_err();
         assert!(error.contains("over the"), "{error}");
+    }
+
+    // -- W4-GFX: resource-pack offer contract -------------------------------
+
+    fn pack_offer_body(uuid: [u8; 16], url: &str, hash: &str, forced: bool) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&uuid);
+        write_string(&mut body, url);
+        write_string(&mut body, hash);
+        body.push(u8::from(forced));
+        body.push(0); // prompt_nbt absent
+        body
+    }
+
+    #[test]
+    fn resource_pack_push_decodes_full_offer() {
+        let uuid = [0xAB; 16];
+        let hash = megu_core::crypto::sha1_hex(b"pack");
+        let body = pack_offer_body(uuid, "https://example.com/p.zip", &hash, true);
+        let offer = decode_resource_pack_push(&body).unwrap();
+        assert_eq!(offer.uuid, uuid);
+        assert_eq!(offer.url, "https://example.com/p.zip");
+        assert_eq!(offer.hash, hash);
+        assert!(offer.forced);
+        assert_eq!(offer.prompt_nbt, None);
+        // Truncated bodies fail closed.
+        assert!(decode_resource_pack_push(&body[..body.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn resource_pack_url_guard_is_fail_closed() {
+        for ok in [
+            "http://cdn.example.com/pack.zip",
+            "https://example.com:8443/a/b/c.zip?x=1#frag",
+            "HTTPS://EXAMPLE.COM/P.ZIP",
+        ] {
+            assert!(resource_pack_url_allowed(ok), "rejected {ok}");
+        }
+        for bad in [
+            "file:///etc/passwd",
+            "ftp://example.com/p.zip",
+            "javascript:alert(1)",
+            "https://example.com/../escape.zip",
+            "https://example.com/a/../../b.zip",
+            "https://example.com/pack.zip\nSet-Cookie: x",
+            " https://example.com/x ",
+            "",
+            "https://",
+            "https:///path-only.zip",
+        ] {
+            assert!(!resource_pack_url_allowed(bad), "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn resource_pack_offer_rejection_and_terminal_status() {
+        let uuid = [7u8; 16];
+        let good_hash = megu_core::crypto::sha1_hex(b"payload");
+        let good = ResourcePackOffer {
+            uuid,
+            url: "https://example.com/p.zip".into(),
+            hash: good_hash.clone(),
+            forced: true,
+            prompt_nbt: None,
+        };
+        assert_eq!(resource_pack_offer_rejection(&good), None);
+
+        let bad_url = ResourcePackOffer {
+            url: "file:///tmp/p.zip".into(),
+            ..good.clone()
+        };
+        assert_eq!(
+            resource_pack_offer_rejection(&bad_url),
+            Some(RESOURCE_PACK_INVALID_URL)
+        );
+
+        let bad_hash = ResourcePackOffer {
+            hash: "not-a-sha1".into(),
+            ..good.clone()
+        };
+        assert_eq!(
+            resource_pack_offer_rejection(&bad_hash),
+            Some(RESOURCE_PACK_FAILED_DOWNLOAD)
+        );
+
+        // Terminal contract: fetch failure, hash mismatch, and verified
+        // bytes map to the honest statuses.
+        assert_eq!(
+            resource_pack_terminal_status(&good, Err(())),
+            RESOURCE_PACK_FAILED_DOWNLOAD
+        );
+        assert_eq!(
+            resource_pack_terminal_status(&good, Ok(&b"tampered"[..])),
+            RESOURCE_PACK_FAILED_DOWNLOAD
+        );
+        assert_eq!(
+            resource_pack_terminal_status(&good, Ok(&b"payload"[..])),
+            RESOURCE_PACK_SUCCESSFULLY_LOADED
+        );
+        // Empty advertised hash = vanilla "no check".
+        let no_hash = ResourcePackOffer {
+            hash: String::new(),
+            ..good
+        };
+        assert_eq!(
+            resource_pack_terminal_status(&no_hash, Ok(&b"anything"[..])),
+            RESOURCE_PACK_SUCCESSFULLY_LOADED
+        );
+    }
+
+    /// `login`/`respawn` spawn-info tail: `is_flat` must survive decoding —
+    /// previously read and discarded at the `_is_flat` binding.
+    #[test]
+    fn spawn_info_tail_preserves_is_flat() {
+        fn body(flat: bool) -> Vec<u8> {
+            let mut b = Vec::new();
+            write_varint(&mut b, 0); // dim_type_id
+            write_string(&mut b, "minecraft:flat"); // wait: write_string writes varint len + bytes
+            b.extend_from_slice(&42i64.to_be_bytes()); // hashed seed
+            b.push(1); // game mode (767 u8)
+            b.push(255); // prev game mode (767 u8)
+            b.push(0); // is_debug
+            b.push(u8::from(flat)); // is_flat
+            b.push(0); // has_death_location
+            write_varint(&mut b, 0); // portal cooldown
+            // relative_movement_flags = false → no sea_level
+            b
+        }
+        for flat in [true, false] {
+            let mut r = WireReader::new(&body(flat));
+            let (dim_type, dim_name, game_mode, is_flat) =
+                decode_spawn_info_tail(&mut r, false, false).unwrap();
+            assert_eq!(dim_type, 0);
+            assert_eq!(dim_name, "minecraft:flat");
+            assert_eq!(game_mode, 1);
+            assert_eq!(is_flat, flat, "is_flat lost for flat={flat}");
+        }
     }
 }

@@ -23,6 +23,7 @@ pub mod recovery;
 pub mod render;
 pub mod render_graph;
 pub mod replay;
+pub mod resource_pack;
 pub mod seamless_runtime;
 pub mod server_list;
 pub mod session;
