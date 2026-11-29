@@ -226,6 +226,14 @@ pub mod palette {
     pub const XP: UiColor = UiColor::rgb(125, 220, 45);
     /// Vanilla air-bubble blue.
     pub const AIR: UiColor = UiColor::rgb(60, 150, 230);
+    /// Status-effect plate outline — the black ring of
+    /// `hud/effect_background`, used only when the host atlas does not bind
+    /// that sprite.
+    pub const EFFECT_PLATE_OUTLINE: UiColor = UiColor::rgb(0, 0, 0);
+    /// Status-effect plate bevel — the `#555555` ring inside the outline.
+    pub const EFFECT_PLATE_EDGE: UiColor = UiColor::rgb(85, 85, 85);
+    /// Status-effect plate face — the `#212121` body the icon sits on.
+    pub const EFFECT_PLATE_FACE: UiColor = UiColor::rgb(33, 33, 33);
     /// Menu-blur scrim behind overlays — same token as
     /// [`BACKGROUND_TOP`].
     pub const OVERLAY_DIM: UiColor = UiColor::from_rgba8(V.scrim);
@@ -1684,6 +1692,8 @@ pub mod hud_sprite_ids {
     pub const ARMOR_FULL: &str = "hud/armor_full";
     pub const ARMOR_HALF: &str = "hud/armor_half";
     pub const AIR: &str = "hud/air";
+    /// 24×24 plate behind a status-effect icon (`Gui.renderEffects`).
+    pub const EFFECT_BACKGROUND: &str = "hud/effect_background";
     pub const MOB_EFFECT_PREFIX: &str = "mob_effect/";
 }
 

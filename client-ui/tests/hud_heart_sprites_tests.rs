@@ -185,21 +185,188 @@ fn hardcore_wins_over_the_damage_families() {
 #[test]
 fn absorption_draws_absorbing_fills_and_the_hardcore_container() {
     let atlas = heart_atlas(true);
+    // A full bar plus two absorption hearts needs `ceil((20 + 4) / 2 / 10)`
+    // = two rows, so the absorption pair wraps onto the second row and only
+    // those twelve slots get a container.
     let mut ui = hud_ui();
     ui.hud.absorption = 4.0;
     let quads = heart_quads(&render(&mut ui, &atlas));
     assert_eq!(count(&quads, "hud/heart/absorbing_full"), 2);
-    // The absorption row keeps the shared full-width container row.
-    assert_eq!(count(&quads, "hud/heart/container"), 20);
+    assert_eq!(count(&quads, "hud/heart/full"), 10);
+    assert_eq!(count(&quads, "hud/heart/container"), 12);
 
     let mut ui = hud_ui();
     ui.hud.absorption = 4.0;
     ui.hud.hardcore = true;
     let quads = heart_quads(&render(&mut ui, &atlas));
-    // The absorption row keeps its golden fill but takes the hardcore slot.
+    // Absorption keeps its golden fill but takes the hardcore slot.
     assert_eq!(count(&quads, "hud/heart/absorbing_full"), 2);
-    assert_eq!(count(&quads, "hud/heart/container_hardcore"), 20);
+    assert_eq!(count(&quads, "hud/heart/container_hardcore"), 12);
     assert_eq!(count(&quads, "hud/heart/container"), 0);
+}
+
+/// Rect for every emitted heart sprite, in draw order, at the logical
+/// GUI-scale-1 coordinates the layout authored.
+fn logical_quads(list: &UiDrawList) -> Vec<(&'static str, (i32, i32))> {
+    let quads = heart_quads(list);
+    let scale = hud_scale(&quads);
+    quads
+        .iter()
+        .map(|(key, rect)| (*key, (rect.x / scale, rect.y / scale)))
+        .collect()
+}
+
+/// Left x of the hearts column in logical pixels — the leading container of
+/// a full bar sits on it.
+fn hearts_left_x(logical: &[(&'static str, (i32, i32))]) -> i32 {
+    assert_eq!(logical[0].0, "hud/heart/container", "leading quad");
+    logical[0].1 .0
+}
+
+#[test]
+fn absorption_continues_the_health_row_at_the_max_health_slots() {
+    let atlas = heart_atlas(true);
+    let mut ui = hud_ui();
+    // The audit's oracle: ten max health (p = 5) plus eight absorption
+    // (q = 4) puts four absorption hearts at slots 5-8 of row 0.
+    ui.hud.max_health = 10.0;
+    ui.hud.health = 10.0;
+    ui.hud.absorption = 8.0;
+    let list = render(&mut ui, &atlas);
+    let quads = heart_quads(&list);
+    let logical = logical_quads(&list);
+
+    assert_eq!(count(&quads, "hud/heart/container"), 9);
+    assert_eq!(count(&quads, "hud/heart/full"), 5);
+    assert_eq!(count(&quads, "hud/heart/absorbing_full"), 4);
+
+    // Both families share the row: the health band owns slots 0-4, the
+    // absorption band continues at 5-8, never on a row of its own.
+    let resting = logical[0].1 .1;
+    assert_eq!(logical[0].1 .0, hearts_left_x(&logical));
+    for slot in 0..5 {
+        let at = (
+            "hud/heart/full",
+            (hearts_left_x(&logical) + slot * 8, resting),
+        );
+        assert!(logical.contains(&at), "health slot {slot}: {logical:?}");
+    }
+    for slot in 5..9 {
+        let at = (
+            "hud/heart/absorbing_full",
+            (hearts_left_x(&logical) + slot * 8, resting),
+        );
+        assert!(logical.contains(&at), "absorption slot {slot}: {logical:?}");
+    }
+    assert!(
+        logical.iter().all(|(_, (_, y))| *y == resting),
+        "one row only"
+    );
+}
+
+#[test]
+fn absorption_overflow_wraps_and_pushes_the_armor_row() {
+    let atlas = heart_atlas(true);
+    let mut ui = hud_ui();
+    // Twelve slots over a ten-slot row: the two absorption hearts wrap.
+    ui.hud.absorption = 4.0;
+    let list = render(&mut ui, &atlas);
+    let quads = logical_quads(&list);
+    let resting = quads[0].1 .1;
+
+    let wrapped: Vec<(i32, i32)> = quads
+        .iter()
+        .filter(|(key, (_, y))| *key == "hud/heart/absorbing_full" && *y != resting)
+        .map(|(_, pos)| *pos)
+        .collect();
+    assert_eq!(
+        wrapped,
+        vec![
+            (hearts_left_x(&quads), resting - 10),
+            (hearts_left_x(&quads) + 8, resting - 10)
+        ],
+        "{quads:?}"
+    );
+
+    // Vanilla derives the armor row from the heart rows, so two heart rows
+    // put it one full row above the second instead of painting over it.
+    assert_eq!(armor_row_y(4.0), resting - 20, "armor row must clear row 1");
+    // ... and with a single heart row it stays on the vanilla `h-49`.
+    assert_eq!(armor_row_y(0.0), resting - 10);
+}
+
+/// Logical y of the armor row with `absorption` hearts in play, probed
+/// through an atlas that binds only the armor sprites so nothing else can
+/// satisfy the lookup.
+fn armor_row_y(absorption: f32) -> i32 {
+    const ARMOR_KEYS: &[&str] = &["hud/armor_empty", "hud/armor_full", "hud/armor_half"];
+    let mut atlas = GuiSpriteAtlas::default();
+    for (index, key) in ARMOR_KEYS.iter().enumerate() {
+        atlas.insert_named_sprite(*key, entry(index));
+    }
+    let mut ui = hud_ui();
+    ui.hud.armor = 1;
+    ui.hud.absorption = absorption;
+    let list = render(&mut ui, &atlas);
+    let rect = list
+        .commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            UiCommand::ItemIcon { rect, item_id } if item_id.starts_with("@gui_uv:") => Some(*rect),
+            _ => None,
+        })
+        .expect("no armor quad");
+    rect.y / (rect.h as i32 / 9)
+}
+
+#[test]
+fn wither_swaps_the_absorption_fill_to_the_withered_family() {
+    let atlas = heart_atlas(true);
+    let mut ui = hud_ui();
+    ui.hud.max_health = 10.0;
+    ui.hud.health = 10.0;
+    ui.hud.absorption = 4.0;
+    ui.hud.status_effects.push(effect("Wither", 200));
+    let quads = heart_quads(&render(&mut ui, &atlas));
+
+    // Vanilla's absorption layer is `heartType == WITHERED ? WITHERED :
+    // ABSORBING`, so a withering player's absorption hearts darken with the
+    // rest of the row instead of staying gold.
+    assert_eq!(count(&quads, "hud/heart/withered_full"), 7);
+    assert_eq!(count(&quads, "hud/heart/absorbing_full"), 0);
+
+    // Hardcore swaps the container and the health band's fill family, but the
+    // absorption layer is only ever ABSORBING or WITHERED. `hud_heart_style`
+    // lets hardcore mask the wither family outright (`hardcore_wins_over_the
+    // _damage_families` pins that), so the absorption band stays golden while
+    // the dark container runs under both bands.
+    let mut ui = hud_ui();
+    ui.hud.max_health = 10.0;
+    ui.hud.health = 10.0;
+    ui.hud.absorption = 4.0;
+    ui.hud.status_effects.push(effect("Wither", 200));
+    ui.hud.hardcore = true;
+    let quads = heart_quads(&render(&mut ui, &atlas));
+    assert_eq!(count(&quads, "hud/heart/container_hardcore"), 7);
+    assert_eq!(count(&quads, "hud/heart/hardcore_full"), 5);
+    assert_eq!(count(&quads, "hud/heart/absorbing_full"), 2);
+    assert_eq!(count(&quads, "hud/heart/withered_full"), 0);
+}
+
+#[test]
+fn absorption_half_hearts_use_the_half_fill() {
+    let atlas = heart_atlas(true);
+    let mut ui = hud_ui();
+    ui.hud.max_health = 10.0;
+    ui.hud.health = 10.0;
+    ui.hud.absorption = 3.0;
+    let quads = heart_quads(&render(&mut ui, &atlas));
+
+    // Three absorption points are one full heart plus one half heart.
+    assert_eq!(count(&quads, "hud/heart/absorbing_full"), 1);
+    assert_eq!(count(&quads, "hud/heart/absorbing_half"), 1);
+    assert_eq!(count(&quads, "hud/heart/full"), 5);
+    assert_eq!(count(&quads, "hud/heart/container"), 7);
 }
 
 #[test]

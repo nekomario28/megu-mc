@@ -25,15 +25,16 @@ use crate::draw::{
     text_width,
 };
 use crate::hud_sprite_catalog::{
-    HeartAnimation, HeartContainer, HeartFill, HeartJitter, REGENERATION_BOUNCE_PX, blink_ticks,
-    blink_visible, heart_row, regeneration_bounces, regeneration_window_ticks,
+    HeartAnimation, HeartContainer, HeartFill, HeartJitter, HeartRow, REGENERATION_BOUNCE_PX,
+    blink_ticks, blink_visible, heart_row, regeneration_bounces, regeneration_window_ticks,
 };
 use crate::hud_widgets::{HudSnapshot, HudWidgetsRenderer};
 use crate::mod_sync_ui::ModSyncDiffKind;
 use crate::sign_and_chat::SIGN_LINE_COUNT;
 use crate::state::{
-    CompactDebugHudPreset, FPS_CAP_STEPS, HeartStyle, HitRegion, HudState, HudSubtitle, ModSyncChange, Screen,
-    SettingKey, SettingsTab, SubtitleDirection, UiLang, UiModal, UiState, WidgetId, tr,
+    CompactDebugHudPreset, FPS_CAP_STEPS, HeartStyle, HitRegion, HudState, HudSubtitle,
+    LiveStatusEffect, ModSyncChange, Screen, SettingKey, SettingsTab, SubtitleDirection, UiLang,
+    UiModal, UiState, WidgetId, tr,
 };
 use crate::subtitle_hud::SubtitleHudState;
 use crate::vanilla_metrics as vm;
@@ -294,6 +295,51 @@ fn normalized_max_health(max_health: f32) -> f32 {
     }
 }
 
+/// The half-heart slots vanilla's health column paints: `p` max-health
+/// hearts, then `q` absorption hearts continuing the same row.
+///
+/// `Gui.renderPlayerHealth` derives its row count from `p + q`, not from the
+/// maximum health alone, and its row step from that count. Absorption
+/// overflow therefore really does add a row — and the armor and air rows are
+/// derived from it, so they move up with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HeartGrid {
+    /// `p = ceil(maxHealth / 2)`.
+    max_slots: i32,
+    /// `q = ceil(absorption / 2)`.
+    absorption_slots: i32,
+}
+
+impl HeartGrid {
+    fn new(max_health: f32, absorption: f32) -> Self {
+        let absorption = if absorption.is_finite() {
+            absorption.max(0.0)
+        } else {
+            0.0
+        };
+        Self {
+            max_slots: ((normalized_max_health(max_health) / 2.0).ceil() as i32).max(1),
+            absorption_slots: (absorption / 2.0).ceil() as i32,
+        }
+    }
+
+    /// `p + q`, the total half-heart slots the column owns.
+    fn total_slots(self) -> i32 {
+        self.max_slots + self.absorption_slots
+    }
+
+    /// `ceil((p + q) / 10)`, always at least one row.
+    fn rows(self) -> i32 {
+        let row_width = VitalRow::MAX_ICONS;
+        ((self.total_slots() + row_width - 1) / row_width).max(1)
+    }
+
+    /// Slots row `row` paints: a full ten-wide row except for a partial last.
+    fn slots_in_row(self, row: i32) -> i32 {
+        (self.total_slots() - row * VitalRow::MAX_ICONS).clamp(0, VitalRow::MAX_ICONS)
+    }
+}
+
 /// Shared vital-row layout derived once from the HUD state and viewport.
 ///
 /// Both the painter and the occupied-rectangle mirror consume this geometry;
@@ -305,9 +351,8 @@ struct HudVitalsGeometry {
     right_x: i32,
     base_y: i32,
     upper_y: i32,
-    health_rows: i32,
+    hearts: HeartGrid,
     mount_rows: i32,
-    has_absorption: bool,
     has_air: bool,
 }
 
@@ -316,11 +361,12 @@ impl HudVitalsGeometry {
     const ROW_STEP: i32 = 10;
 
     /// Anchor the vitals on the vanilla rows: hearts and food share
-    /// `y = h - 39`, armor and air share `y = h - 49`, hearts start at
-    /// `x = w/2 - 91` and food ends at `x = w/2 + 91`. Extra health,
-    /// absorption, mount and air rows stack upward from those anchors.
+    /// `y = h - 39`, armor and air sit one row above the last heart row,
+    /// hearts start at `x = w/2 - 91` and food ends at `x = w/2 + 91`. Extra
+    /// health, absorption, mount and air rows stack upward from those
+    /// anchors.
     fn new(hud: &HudState, w: i32, h: i32) -> Self {
-        let health_rows = (normalized_max_health(hud.max_health) / 20.0).ceil() as i32;
+        let hearts = HeartGrid::new(hud.max_health, hud.absorption);
         let mount_rows = hud
             .mount_health
             .map(|(_, max)| ((max.max(1.0) / 20.0).ceil() as i32).clamp(1, 3))
@@ -329,10 +375,12 @@ impl HudVitalsGeometry {
             left_x: vm::vitals_left_x(w),
             right_x: vm::vitals_right_x(w),
             base_y: vm::vitals_bottom_row_y(h),
-            upper_y: vm::vitals_upper_row_y(h),
-            health_rows,
+            // Vanilla derives the armor row from the heart rows instead of
+            // pinning it, so every extra heart row pushes it one step up
+            // rather than painting over it.
+            upper_y: vm::vitals_upper_row_y(h) - (hearts.rows() - 1) * Self::ROW_STEP,
+            hearts,
             mount_rows,
-            has_absorption: hud.absorption > 0.0,
             has_air: hud.air < 300,
         }
     }
@@ -343,13 +391,6 @@ impl HudVitalsGeometry {
 
     fn armor_row(self) -> VitalRow {
         VitalRow::left(self.left_x, self.upper_y)
-    }
-
-    fn absorption_row(self) -> Option<VitalRow> {
-        self.has_absorption.then(|| {
-            let armor = self.armor_row();
-            VitalRow::left(self.left_x, armor.y() - Self::ROW_STEP)
-        })
     }
 
     fn hunger_row(self) -> VitalRow {
@@ -377,14 +418,11 @@ impl HudVitalsGeometry {
     }
 
     fn left_top(self) -> i32 {
-        let mut top = self
-            .armor_row()
+        // Absorption lives inside the heart rows, so the armour row is the
+        // top of the left column's heart/armour block by construction.
+        self.armor_row()
             .y()
-            .min(self.base_y - (self.health_rows - 1).max(0) * Self::ROW_STEP);
-        if let Some(absorption) = self.absorption_row() {
-            top = top.min(absorption.y());
-        }
-        top
+            .min(self.base_y - (self.hearts.rows() - 1).max(0) * Self::ROW_STEP)
     }
 
     fn right_top(self) -> i32 {
@@ -624,6 +662,31 @@ impl Ctx<'_> {
         }
         // The binding exists even when this frame clips it away; do not
         // draw fallback vectors underneath unrelated viewport content.
+        true
+    }
+
+    /// [`hud_sprite`](Self::hud_sprite) composited with a colour multiplier —
+    /// vanilla's `GuiGraphics.setColor`. Only the texture quads consume the
+    /// tint; the alpha channel fades the sprite.
+    fn hud_sprite_tinted(
+        &mut self,
+        key: &str,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        tint: UiColor,
+    ) -> bool {
+        let Some(entry) = self.gui_atlas.and_then(|atlas| atlas.named_sprite(key)) else {
+            return false;
+        };
+        if let Some(r) = self.vis(lr(x, y, w, h)) {
+            self.list.push(UiDrawList::texture_uv_tinted_command(
+                self.phys(r),
+                entry,
+                tint,
+            ));
+        }
         true
     }
 
@@ -5027,12 +5090,19 @@ fn hud_screen_overlay(ctx: &mut Ctx, hud: &HudState, w: i32, h: i32) {
     }
 }
 
-/// Top-right status-effect icons with their `name MM:SS` labels.
+/// Vanilla `Gui.renderEffects`: the status-effect HUD as two 24×24 plate
+/// columns anchored at the top-right, each plate carrying its 18×18
+/// `mob_effect/*` icon. Vanilla draws no text here — the `name MM:SS`
+/// readout belongs to the inventory effect panel — so this emits sprite
+/// commands only.
 fn hud_status_effects(ctx: &mut Ctx, hud: &HudState, w: i32) {
-    // Vanilla anchors the effect rows at the top-right corner; the F3
-    // overlay's right-hand column owns the same strip, so while it is
-    // up the stack drops cleanly below whatever it actually rendered
-    // instead of hiding underneath it.
+    if hud.status_effects.is_empty() {
+        return;
+    }
+    // Vanilla anchors the plates at the top-right corner; the F3 overlay's
+    // right-hand column owns the same strip, so while it is up both columns
+    // drop cleanly below whatever it actually rendered instead of hiding
+    // underneath it.
     let debug_bottom =
         HudWidgetsRenderer::debug_right_column_bottom(&ctx.state.hud.debug_overlay, w, ctx.h);
     let top = if ctx.state.hud.debug_overlay.enabled && debug_bottom > 0 {
@@ -5040,53 +5110,121 @@ fn hud_status_effects(ctx: &mut Ctx, hud: &HudState, w: i32) {
     } else {
         0
     };
-    for (i, effect) in hud.status_effects.iter().enumerate() {
-        let level = match effect.amplifier {
-            0 => "",
-            1 => " II",
-            2 => " III",
-            3 => " IV",
-            n => {
-                if n >= 4 {
-                    " V"
-                } else {
-                    ""
-                }
-            }
-        };
-        let label = if effect.duration_ticks == u32::MAX {
-            format!("{}{level} **:**", effect.name)
+    // Vanilla orders the instances with `Ordering.natural().reverse()`; the
+    // effect registry id is the stable natural key the snapshot carries.
+    // `sort_by_key` is stable, so equal ids keep the host's order.
+    let mut ordered: Vec<&LiveStatusEffect> = hud.status_effects.iter().collect();
+    ordered.sort_by_key(|effect| std::cmp::Reverse(effect.effect_id));
+    // Two counters, two columns: beneficial instances fill the first row
+    // leftwards, harmful ones the second, each on its own 25 px pitch.
+    let mut slots = Vec::with_capacity(ordered.len());
+    let (mut beneficial, mut harmful) = (0, 0);
+    for effect in ordered {
+        let index = if effect.beneficial {
+            beneficial += 1;
+            beneficial - 1
         } else {
-            let secs = effect.duration_ticks / 20;
-            format!("{}{level} {:02}:{:02}", effect.name, secs / 60, secs % 60)
+            harmful += 1;
+            harmful - 1
         };
-        // Right-align the row by its measured footprint (icon + label)
-        // so long effect names shift left instead of leaking into the
-        // debug column or off the edge — no fixed `w - 104` anchor.
-        let x = (w - 4 - 19 - text_width(&label, 1) as i32).max(0);
-        let y = top + 8 + i as i32 * 18;
-        let effect_key = format!(
-            "{}{}",
-            hud_sprite_ids::MOB_EFFECT_PREFIX,
-            effect.name.to_ascii_lowercase().replace(' ', "_")
-        );
-        if !ctx.hud_sprite(&effect_key, x, y, 18, 18) {
-            let color = if effect.beneficial {
-                UiColor::rgb(60, 150, 70)
+        let y = top
+            + if effect.beneficial {
+                vm::EFFECT_BENEFICIAL_Y
             } else {
-                UiColor::rgb(160, 55, 55)
+                vm::EFFECT_HARMFUL_Y
             };
-            ctx.fill(x, y, 16, 16, color);
-            ctx.text(
-                x + 3,
-                y + 4,
-                1,
-                pal::TEXT,
-                &effect.effect_id.rem_euclid(10).to_string(),
-            );
-        }
-        ctx.text(x + 19, y + 4, 1, pal::TEXT, &label);
+        slots.push((vm::effect_column_x(w, index), y, effect));
     }
+    // Every plate first, every icon second: vanilla queues the icons as
+    // `Runnable`s that run after the plate loop, so no neighbouring plate
+    // can ever cover an icon.
+    for (x, y, _) in &slots {
+        if !ctx.hud_sprite(
+            hud_sprite_ids::EFFECT_BACKGROUND,
+            *x,
+            *y,
+            vm::EFFECT_CELL,
+            vm::EFFECT_CELL,
+        ) {
+            effect_plate_fallback(ctx, *x, *y);
+        }
+    }
+    for (x, y, effect) in slots {
+        let icon_x = x + vm::EFFECT_ICON_INSET;
+        let icon_y = y + vm::EFFECT_ICON_INSET;
+        let (size, key) = (vm::EFFECT_ICON, effect_icon_key(effect));
+        let alpha = vm::effect_icon_alpha(effect.duration_ticks);
+        let drawn = if alpha >= 1.0 {
+            ctx.hud_sprite(&key, icon_x, icon_y, size, size)
+        } else {
+            // Vanilla composites the fading icon with `(1, 1, 1, alpha)`.
+            let tint = UiColor::rgba(255, 255, 255, (alpha * 255.0).round() as u8);
+            ctx.hud_sprite_tinted(&key, icon_x, icon_y, size, size, tint)
+        };
+        if !drawn {
+            effect_icon_fallback(ctx, icon_x, icon_y, size, effect);
+        }
+    }
+}
+
+/// `mob_effect/<name>` key for one live effect, normalised to the atlas'
+/// lowercase snake-case spelling.
+fn effect_icon_key(effect: &LiveStatusEffect) -> String {
+    format!(
+        "{}{}",
+        hud_sprite_ids::MOB_EFFECT_PREFIX,
+        effect.name.to_ascii_lowercase().replace(' ', "_")
+    )
+}
+
+/// `hud/effect_background` as three concentric rings: the black outline, the
+/// `#555555` bevel, then the `#212121` face the icon sits on. The face is
+/// exactly the icon inset, so the plate reads the same as the vanilla sprite
+/// minus its two-pixel corner chamfer. Only reached when the host atlas has
+/// no plate sprite.
+fn effect_plate_fallback(ctx: &mut Ctx, x: i32, y: i32) {
+    let cell = vm::EFFECT_CELL;
+    let (outline, bevel) = (1, 2);
+    ctx.fill(
+        x + outline,
+        y + outline,
+        cell - outline * 2,
+        cell - outline * 2,
+        pal::EFFECT_PLATE_OUTLINE,
+    );
+    ctx.fill(
+        x + bevel,
+        y + bevel,
+        cell - bevel * 2,
+        cell - bevel * 2,
+        pal::EFFECT_PLATE_EDGE,
+    );
+    ctx.fill(
+        x + vm::EFFECT_ICON_INSET,
+        y + vm::EFFECT_ICON_INSET,
+        vm::EFFECT_ICON,
+        vm::EFFECT_ICON,
+        pal::EFFECT_PLATE_FACE,
+    );
+}
+
+/// Unbound `mob_effect/*` icon: the beneficial/harmful swatch plus the
+/// effect's registry id, so the plate never renders an empty hole.
+fn effect_icon_fallback(ctx: &mut Ctx, x: i32, y: i32, size: i32, effect: &LiveStatusEffect) {
+    let color = if effect.beneficial {
+        UiColor::rgb(60, 150, 70)
+    } else {
+        UiColor::rgb(160, 55, 55)
+    };
+    ctx.fill(x, y, size, size, color);
+    let glyph_inset = (size - 8) / 2;
+    ctx.text(
+        x + glyph_inset,
+        y + glyph_inset,
+        1,
+        pal::TEXT,
+        &effect.effect_id.rem_euclid(10).to_string(),
+    );
 }
 
 /// Procedural tint of one vanilla bossbar color, used when the host atlas
@@ -5221,14 +5359,14 @@ fn hud_hotbar(ctx: &mut Ctx, hud: &HudState, hotbar: HotbarLayout) {
 
 /// Vitals: hearts left, hunger right, armor and air on the upper row.
 fn hud_vitals(ctx: &mut Ctx, hud: &HudState, vitals: HudVitalsGeometry) {
-    // Dynamic max-health rows: each vanilla row carries at most twenty
-    // half-heart units and additional rows stack upward. Status effects
-    // and hardcore swap only the fill sprites; the backing container row
-    // stays the plain slot, except in hardcore worlds where vanilla darkens
-    // it for every heart-shaped row, absorption included.
-    let max_health = normalized_max_health(hud.max_health);
+    // Dynamic max-health rows: each vanilla row carries at most ten heart
+    // slots and additional rows stack upward. Status effects and hardcore
+    // swap only the fill sprites; the backing container row stays the plain
+    // slot, except in hardcore worlds where vanilla darkens it for every
+    // heart-shaped row, absorption included.
     let style = hud_heart_style(hud);
     let animation = hud_heart_animation(hud);
+    let grid = vitals.hearts;
     let mut jitter = HeartJitter::new(animation.jitter_tick, hud.health);
     let health_paint = HeartPaint {
         container: if hud.hardcore {
@@ -5240,16 +5378,31 @@ fn hud_vitals(ctx: &mut Ctx, hud: &HudState, vitals: HudVitalsGeometry) {
         animation,
         color: hud_heart_color(style),
     };
-    for row in 0..vitals.health_rows {
-        let base = row as f32 * 20.0;
-        let row_value = (hud.health - base).clamp(0.0, 20.0);
-        let row_max = (max_health - base).clamp(0.0, 20.0).max(1.0);
+    // Vanilla's absorption layer is `heartType == WITHERED ? WITHERED :
+    // ABSORBING`, so a withering player's absorption hearts darken with the
+    // rest of the row instead of staying gold.
+    let absorption_fill = if style == HeartStyle::Withered {
+        HeartFill::Withered
+    } else {
+        HeartFill::Absorbing
+    };
+    for row in 0..grid.rows() {
+        let slice = HeartRowSlice {
+            slots: grid.slots_in_row(row),
+            // `p - row * 10`: negative once the health band has run out,
+            // which is exactly when the absorption band owns the row.
+            health_slots: grid.max_slots - row * VitalRow::MAX_ICONS,
+            health: hud.health - row as f32 * 20.0,
+            // Absorption is indexed from the global slot: vanilla draws
+            // absorption half-heart `s - p` at slot `s`.
+            absorption: hud.absorption,
+        };
         heart_icon_row(
             ctx,
             vitals.health_row(row),
-            row_value,
-            row_max,
+            slice,
             health_paint,
+            absorption_fill,
             &mut jitter,
         );
     }
@@ -5263,20 +5416,6 @@ fn hud_vitals(ctx: &mut Ctx, hud: &HudState, vitals: HudVitalsGeometry) {
         hud_sprite_ids::ARMOR_FULL,
         hud_sprite_ids::ARMOR_HALF,
     );
-    if let Some(absorption_row) = vitals.absorption_row() {
-        heart_icon_row(
-            ctx,
-            absorption_row,
-            hud.absorption,
-            20.0,
-            HeartPaint {
-                fill: HeartFill::Absorbing,
-                color: pal::ABSORPTION,
-                ..health_paint
-            },
-            &mut jitter,
-        );
-    }
     sprite_icon_row(
         ctx,
         vitals.hunger_row(),
@@ -5301,9 +5440,14 @@ fn hud_vitals(ctx: &mut Ctx, hud: &HudState, vitals: HudVitalsGeometry) {
             heart_icon_row(
                 ctx,
                 vitals.mount_row(row),
-                row_hp,
-                row_max,
+                HeartRowSlice {
+                    slots: ((row_max / 2.0).ceil() as i32).clamp(0, VitalRow::MAX_ICONS),
+                    health_slots: VitalRow::MAX_ICONS,
+                    health: row_hp,
+                    absorption: 0.0,
+                },
                 mount_paint,
+                HeartFill::Absorbing,
                 &mut jitter,
             );
         }
@@ -6531,54 +6675,113 @@ struct HeartPaint {
     color: UiColor,
 }
 
+/// One row of the vanilla half-heart grid.
+///
+/// Vanilla iterates *slots*, not rows: slot `s` carries the health fill for
+/// `s < p` and the absorption fill for `s >= p`, at the same `(x, y)` over the
+/// same container, so absorption simply continues the health row and wraps
+/// onto the next one. `health_slots` is the row-relative slot where that
+/// hand-over happens and is deliberately allowed to go negative: once the
+/// health band has run out it names how far past the boundary the row starts,
+/// which is the offset the absorption band needs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct HeartRowSlice {
+    /// Slots painted in this row — one container each.
+    slots: i32,
+    /// Row-relative slot index of the first absorption heart.
+    health_slots: i32,
+    /// Health half-hearts still in play, counted from this row's slot 0.
+    health: f32,
+    /// Absorption half-hearts, indexed from the *global* slot `p`.
+    absorption: f32,
+}
+
+/// Fill families one heart row can paint: the health family plus the
+/// absorption family that continues the row past the max-health slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HeartFamilies {
+    health: HeartFill,
+    absorption: HeartFill,
+}
+
+impl HeartRowSlice {
+    /// Whether any slot of this row carries an absorption fill.
+    fn has_absorption(self) -> bool {
+        self.slots > self.health_slots.max(0)
+    }
+}
+
 /// One heart row: the Vanilla container under every heart plus the fill
-/// sprite for the row's family, with the regeneration bounce and the
+/// sprite for the slot's family, with the regeneration bounce and the
 /// low-health jitter applied per icon.
 ///
 /// The `_blinking` twins are only used when the host atlas binds all three of
 /// them; an atlas that ships just the resting set keeps drawing resting
 /// hearts instead of half a flicker. With no heart sprites at all the row
-/// falls back to [`procedural_icon_row`], whose vector cells carry no bounce.
+/// falls back to [`procedural_icon_cells`], whose vector cells carry no bounce.
 fn heart_icon_row(
     ctx: &mut Ctx,
     row: VitalRow,
-    value: f32,
-    max: f32,
+    slice: HeartRowSlice,
     paint: HeartPaint,
+    absorption_fill: HeartFill,
     jitter: &mut HeartJitter,
 ) {
-    let Some(atlas) = ctx.gui_atlas else {
-        procedural_icon_row(ctx, row, value, max, paint.color);
+    let families = HeartFamilies {
+        health: paint.fill,
+        // A row with no absorption band reuses the health family, so the
+        // host atlas only has to bind the sprites this row actually draws.
+        absorption: if slice.has_absorption() {
+            absorption_fill
+        } else {
+            paint.fill
+        },
+    };
+    let Some((sprites, absorption_sprites)) = heart_row_sprites(ctx, paint, families) else {
+        let health_slots = slice.health_slots.clamp(0, slice.slots);
+        procedural_icon_cells(ctx, row, 0, health_slots, slice.health, paint.color);
+        if slice.slots > health_slots {
+            procedural_icon_cells(
+                ctx,
+                row,
+                health_slots,
+                slice.slots - health_slots,
+                slice.absorption,
+                pal::ABSORPTION,
+            );
+        }
         return;
     };
-    let blinking = paint.animation.blinking
-        && heart_row(paint.container, paint.fill, true)
-            .present(|key| atlas.has_named_sprite(key));
-    let sprites = heart_row(paint.container, paint.fill, blinking);
-    if !sprites.present(|key| atlas.has_named_sprite(key)) {
-        procedural_icon_row(ctx, row, value, max, paint.color);
-        return;
-    }
-    let icons = ((max / 2.0).ceil() as i32).clamp(0, VitalRow::MAX_ICONS);
-    for i in 0..icons {
-        let units = (value - i as f32 * 2.0).clamp(0.0, 2.0);
+    for i in 0..slice.slots {
+        let (units, fill) = if i < slice.health_slots {
+            ((slice.health - i as f32 * 2.0).clamp(0.0, 2.0), sprites)
+        } else {
+            let band = (i - slice.health_slots) as f32 * 2.0;
+            (
+                (slice.absorption - band).clamp(0.0, 2.0),
+                absorption_sprites,
+            )
+        };
         let fill = if units >= 2.0 {
-            Some(sprites.full)
+            Some(fill.full)
         } else if units >= 1.0 {
-            Some(sprites.half)
+            Some(fill.half)
         } else {
             None
         };
         let bounce = if paint
             .animation
             .sweep
-            .is_some_and(|sweep| regeneration_bounces(sweep, i, icons))
+            .is_some_and(|sweep| regeneration_bounces(sweep, i, slice.slots))
         {
             -REGENERATION_BOUNCE_PX
         } else {
             0
         };
-        let (x, y) = (row.icon_x(i as usize), row.y() + bounce + jitter.next_offset());
+        let (x, y) = (
+            row.icon_x(i as usize),
+            row.y() + bounce + jitter.next_offset(),
+        );
         let size = VitalRow::SPRITE_SIZE;
         ctx.hud_sprite(sprites.container, x, y, size, size);
         if let Some(fill) = fill {
@@ -6587,13 +6790,55 @@ fn heart_icon_row(
     }
 }
 
+/// Resolve both fill families for this frame, folding in the damage blink.
+///
+/// The `_blinking` twins are used only when the host atlas binds the whole
+/// blinking row; otherwise the resting row is drawn instead of half a
+/// flicker. `None` means the atlas cannot bind the family at all and the
+/// caller paints the procedural cells.
+fn heart_row_sprites(
+    ctx: &Ctx,
+    paint: HeartPaint,
+    families: HeartFamilies,
+) -> Option<(HeartRow, HeartRow)> {
+    let atlas = ctx.gui_atlas?;
+    let blinking = paint.animation.blinking;
+    let resolve = |fill: HeartFill| {
+        let lit = heart_row(paint.container, fill, blinking);
+        if lit.present(|key| atlas.has_named_sprite(key)) {
+            return Some(lit);
+        }
+        // No twins in this atlas: fall back to the resting set rather than
+        // emitting half a flicker.
+        let resting = heart_row(paint.container, fill, false);
+        resting
+            .present(|key| atlas.has_named_sprite(key))
+            .then_some(resting)
+    };
+    Some((resolve(families.health)?, resolve(families.absorption)?))
+}
+
 /// Procedural row of 8 px vital cells (half-unit granularity like vanilla
 /// hearts): `value`/`max` in half units. This is the single fallback shared
 /// by health, armor, absorption, hunger, mount health, and air.
 fn procedural_icon_row(ctx: &mut Ctx, row: VitalRow, value: f32, max: f32, color: UiColor) {
     let icons = ((max / 2.0).ceil() as i32).clamp(0, VitalRow::MAX_ICONS);
-    for i in 0..icons {
-        let cell = row.cell_rect(i as usize);
+    procedural_icon_cells(ctx, row, 0, icons, value, color);
+}
+
+/// [`procedural_icon_row`] restricted to `count` cells starting at slot
+/// `start`, so one row can carry the health swatch up to `start` and the
+/// absorption swatch after it.
+fn procedural_icon_cells(
+    ctx: &mut Ctx,
+    row: VitalRow,
+    start: i32,
+    count: i32,
+    value: f32,
+    color: UiColor,
+) {
+    for i in 0..count {
+        let cell = row.cell_rect((start + i) as usize);
         ctx.fill(
             cell.x,
             cell.y,

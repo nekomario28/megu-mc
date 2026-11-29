@@ -227,6 +227,56 @@ pub fn boss_bar_stack_bottom(count: usize, h: i32) -> i32 {
 }
 
 // ---------------------------------------------------------------------------
+// Status-effect HUD (`Gui.renderEffects`)
+// ---------------------------------------------------------------------------
+
+/// Edge of one `hud/effect_background` plate.
+pub const EFFECT_CELL: i32 = 24;
+/// Horizontal distance between two plates of the same column: the 24 px
+/// plate plus a one-pixel gap.
+pub const EFFECT_PITCH: i32 = 25;
+/// Edge of the `mob_effect/*` icon drawn inside a plate.
+pub const EFFECT_ICON: i32 = 18;
+/// Icon inset from the plate's top-left corner, i.e. the `3, 3` the
+/// surrounding 24 px plate leaves free.
+pub const EFFECT_ICON_INSET: i32 = 3;
+/// Top edge of the beneficial column (the first plate of the pair).
+pub const EFFECT_BENEFICIAL_Y: i32 = 1;
+/// Top edge of the harmful column: one plate plus its gap below the
+/// beneficial row, i.e. `EFFECT_BENEFICIAL_Y + 26`.
+pub const EFFECT_HARMFUL_Y: i32 = 27;
+/// Remaining ticks below which vanilla starts fading the icon out; at or
+/// above it the icon is fully opaque.
+pub const EFFECT_FADE_TICKS: u32 = 200;
+
+/// Left edge of plate `index` within one column. Both columns are
+/// right-anchored and grow leftwards from the viewport's right edge.
+pub const fn effect_column_x(w: i32, index: i32) -> i32 {
+    w - EFFECT_PITCH * (index + 1)
+}
+
+/// `Gui.renderEffects`' icon alpha.
+///
+/// Vanilla leaves the icon fully opaque while an effect has
+/// [`EFFECT_FADE_TICKS`] or more left and then composites it with
+/// `clamp(d / 50, 0, 0.5) + cos(d * PI / 5) * clamp((10 - d / 20) / 10 * 0.25,
+/// 0, 0.25)` once the effect is running out, so the plate keeps flickering
+/// over a dissolving icon for the final ten seconds. The result is clamped
+/// into `0.0..=1.0` because the pulse's cosine lobe can dip below zero at
+/// single-digit durations, where the vanilla colour write is caught by the
+/// renderer's own alpha clamp.
+pub fn effect_icon_alpha(duration_ticks: u32) -> f32 {
+    if duration_ticks >= EFFECT_FADE_TICKS {
+        return 1.0;
+    }
+    let remaining = duration_ticks as f32;
+    let fade = ((10.0 - remaining / 20.0) / 10.0 * 0.25).clamp(0.0, 0.25);
+    let base = (remaining / 10.0 / 5.0 * 0.5).clamp(0.0, 0.5);
+    let pulse = (remaining * std::f32::consts::PI / 5.0).cos();
+    (base + pulse * fade).clamp(0.0, 1.0)
+}
+
+// ---------------------------------------------------------------------------
 // Title screen (`TitleScreen.init`)
 // ---------------------------------------------------------------------------
 
@@ -374,6 +424,46 @@ mod tests {
         assert_eq!(boss_bar_stack_bottom(0, 720), 4);
         assert_eq!(boss_bar_stack_bottom(1, 720), 19);
         assert_eq!(boss_bar_stack_bottom(3, 720), 57);
+    }
+
+    #[test]
+    fn effect_columns_pack_leftwards_from_the_right_edge_in_two_rows() {
+        let w = 320;
+        // Two beneficial and two harmful effects occupy the audit's oracle
+        // slots: (w-25,1) (w-50,1) (w-25,27) (w-50,27).
+        assert_eq!(effect_column_x(w, 0), w - 25);
+        assert_eq!(effect_column_x(w, 1), w - 50);
+        assert_eq!(EFFECT_BENEFICIAL_Y, 1);
+        assert_eq!(EFFECT_HARMFUL_Y, 27);
+        // The columns never overlap: the second row starts one plate plus
+        // its one-pixel gap below the first.
+        assert_eq!(EFFECT_HARMFUL_Y - EFFECT_BENEFICIAL_Y, EFFECT_PITCH + 1);
+        // The plate leaves exactly the icon inset free on every side.
+        assert_eq!(EFFECT_CELL - EFFECT_ICON, EFFECT_ICON_INSET * 2);
+    }
+
+    #[test]
+    fn effect_icon_alpha_is_opaque_until_the_fade_window() {
+        // More than ten seconds left (and the infinite sentinel) never fade.
+        assert_eq!(effect_icon_alpha(200), 1.0);
+        assert_eq!(effect_icon_alpha(1200), 1.0);
+        assert_eq!(effect_icon_alpha(u32::MAX), 1.0);
+        // Inside the window the pulse is bounded and actually modulates.
+        for remaining in 0..EFFECT_FADE_TICKS {
+            let alpha = effect_icon_alpha(remaining);
+            assert!(
+                (0.0..=1.0).contains(&alpha),
+                "alpha {alpha} out of range at {remaining} ticks"
+            );
+        }
+        assert!(effect_icon_alpha(199) < 1.0);
+        assert!(
+            (0..10).any(|offset| {
+                (effect_icon_alpha(150 + offset) - effect_icon_alpha(151 + offset)).abs()
+                    > f32::EPSILON
+            }),
+            "the cosine lobe must move the alpha between ticks"
+        );
     }
 
     #[test]
