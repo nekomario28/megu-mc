@@ -2473,6 +2473,9 @@ struct TerrainFragment {
 // East): mirrored from `VANILLA_FACE_SHADE` in this module.
 const FACE_SHADE = array<f32, 6>(0.5, 1.0, 0.8, 0.8, 0.6, 0.6);
 const AO_SHADE = array<f32, 4>(0.4, 0.6, 0.8, 1.0);
+// `LiquidBlockRenderer.a`'s `0.001F`: every fluid face is pulled back along
+// its own normal so it never shares a plane with the block face it touches.
+const FLUID_FACE_INSET = 0.001;
 
 // `level.effects().constantAmbientLight()` for this frame — true only in
 // the Nether (`NetherEffects`). `env.atmo.w` carries the bit.
@@ -2807,7 +2810,15 @@ fn terrain_vs(in: TerrainVertex) -> TerrainFragment {
     let layer = (attr >> 13u) & 0x3u;
     let fluid_kind = (attr >> 15u) & 0x3u;
     let corner = (attr >> 30u) & 0x3u;
-    let world = section.origin + vec3<f32>(lx, ly, lz);
+    let fluid = layer == 3u;
+    // Vanilla `LiquidBlockRenderer` insets every fluid face 0.001 along its
+    // own normal — the `+Y` quad's corners drop to `height - 0.001`, a `-Y`
+    // quad sits at `y + 0.001`, a side face at `p + 0.001` / `p + 1 - 0.001` —
+    // so a fluid face never z-fights the block face it touches. The packed
+    // cell coordinate has no lane for a 0.001 offset, so the vertex stage
+    // applies it to the whole coplanar quad.
+    let world = section.origin + vec3<f32>(lx, ly, lz)
+        - face_normal(direction) * select(0.0, FLUID_FACE_INSET, fluid);
 
     let material = atlas_face_material(in.state_id, direction);
     let sprite = atlas_frame_for(material);
@@ -2819,7 +2830,6 @@ fn terrain_vs(in: TerrainVertex) -> TerrainFragment {
     // resulting colour, which is Vanilla's vertex-stage shape.
     let shade = face_shade(direction) * AO_SHADE[min(ao, 3u)];
 
-    let fluid = layer == 3u;
     var light_uv = world_light_uv(block_light, sky_light);
     if fluid && fluid_kind == 2u {
         // Vanilla `LevelRenderer.getLightColor` short-circuits emissive
@@ -2884,15 +2894,19 @@ fn terrain_translucent_vs(in: TranslucentVertex) -> TranslucentFragment {
     let layer = (attr >> 13u) & 0x3u;
     let fluid_kind = (attr >> 15u) & 0x3u;
     let corner = (attr >> 30u) & 0x3u;
-    let world = section.origin + vec3<f32>(lx, ly, lz);
+    let fluid = layer == 3u;
+    let lava = fluid && fluid_kind == 2u;
+    // Same `LiquidBlockRenderer` face inset as the opaque stage: every fluid
+    // face is pulled 0.001 back along its own normal so it never z-fights the
+    // block face it touches.
+    let world = section.origin + vec3<f32>(lx, ly, lz)
+        - face_normal(direction) * select(0.0, FLUID_FACE_INSET, fluid);
 
     let material = atlas_face_material(in.state_id, direction);
     let sprite = atlas_frame_for(material);
     let tint = select(in.tint, 0u, (material & 0x80000000u) != 0u);
     let albedo = terrain_albedo(in.state_id, tint, sprite.rect);
 
-    let fluid = layer == 3u;
-    let lava = fluid && fluid_kind == 2u;
     // Vanilla `rendertype_translucent`: the out alpha is the sprite's own texel
     // alpha (`water_still`/`water_flow` are 180/255 everywhere and lava's are
     // 0xFF), so a fluid contributes no constant. Glass keeps its own value.
@@ -3775,6 +3789,38 @@ mod light_parity_tests {
         // through `face_shade` so the Nether row can apply.
         assert!(!terrain.contains("FACE_SHADE[min(direction, 5u)]"));
         assert!(terrain.contains("let shade = face_shade(direction) * AO_SHADE[min(ao, 3u)];"));
+    }
+
+    /// FLD-6. Vanilla `LiquidBlockRenderer` applies `0.001F` to all four
+    /// corners of the `+Y` quad, to a `-Y` quad's `y`, and to each side face's
+    /// plane coordinate — in every case pulling the face 0.001 back along its
+    /// own normal, which is `- face_normal(direction) * 0.001F`. Without it a
+    /// fluid face sits exactly on the plane of the block face it touches (ice,
+    /// glass, a wall at the shoreline) and the two z-fight.
+    #[test]
+    fn every_terrain_stage_insets_a_fluid_face_along_its_normal() {
+        let terrain = COMPOSITE_TERRAIN_WGSL;
+        assert!(terrain.contains("const FLUID_FACE_INSET = 0.001;"));
+        // Both vertex stages that can carry a `Layer::Fluid` quad — the opaque
+        // lava stream and the translucent water stream — build `world` through
+        // the inset.
+        assert_eq!(
+            terrain
+                .matches("- face_normal(direction) * select(0.0, FLUID_FACE_INSET, fluid);")
+                .count(),
+            2,
+            "every terrain vertex stage must inset a fluid face"
+        );
+        // No stage may keep the un-inset plane: that is the pre-fix shape.
+        assert!(
+            !terrain.contains("let world = section.origin + vec3<f32>(lx, ly, lz);"),
+            "a vertex stage still places its face exactly on the cell plane"
+        );
+        // The inset is a fluid fact only: block-model faces keep the plane
+        // their model put them on.
+        assert!(
+            !terrain.contains("vec3<f32>(lx, ly, lz) - face_normal(direction) * FLUID_FACE_INSET;")
+        );
     }
 
     /// Split a module at its first `@fragment` entry point and count

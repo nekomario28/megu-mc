@@ -353,9 +353,13 @@ fn lava_ocean_merges_the_same_way() {
 }
 
 #[test]
-fn merged_fluid_quad_packs_real_width_and_height() {
-    // The packed vertex attributes must carry the merged 16x16 extents so
-    // the shader tiles UVs across the whole sheet.
+fn merged_fluid_quad_packs_the_flow_lane_not_extents() {
+    // A fluid quad does not carry its merged extents: `pack_quad` trades the
+    // quad-extent lanes (attributes 20..27) for the quantised vanilla flow
+    // angle, and the terrain fragment stage tiles one sprite per block from
+    // the interpolated position (`fluid_top_uv`'s `fract`). A still sheet
+    // therefore packs the whole lane range as the still marker, and the sheet
+    // itself still spans every cell it merged.
     let section = Section::filled(water(80, 0), Light::new(0, 15));
     let mut planes = test_planes();
     let mut halo = test_halo();
@@ -363,6 +367,13 @@ fn merged_fluid_quad_packs_real_width_and_height() {
     let quads = mesh_section(&view);
     assert_eq!(quads.len(), 1);
     let quad = quads[0];
+    let bounds = |axis: usize| {
+        quad.positions
+            .iter()
+            .map(|p| p[axis] as i32)
+            .fold((i32::MAX, i32::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)))
+    };
+    assert_eq!((bounds(0), bounds(2)), ((0, EDGE as i32), (0, EDGE as i32)));
     let mut output = [PackedVertex::default(); 4];
     let mut count = 0usize;
     // SAFETY: one valid quad and four disjoint writable vertex slots.
@@ -380,8 +391,7 @@ fn merged_fluid_quad_packs_real_width_and_height() {
     );
     assert_eq!(count, 4);
     for vertex in output {
-        assert_eq!((vertex.attributes >> 20) & 31, 16, "packed width");
-        assert_eq!((vertex.attributes >> 25) & 31, 16, "packed height");
+        assert_eq!((vertex.attributes >> 20) & 0xff, 0, "still-flow marker");
         assert_eq!((vertex.attributes >> 15) & 3, u32::from(WATER));
     }
 }

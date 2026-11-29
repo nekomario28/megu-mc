@@ -472,6 +472,67 @@ fn fluid_corner_weights_skip_only_solid_neighbours() {
     );
 }
 
+/// Vanilla `LiquidBlockRenderer` writes **one** light and one `getShade`
+/// value per fluid face: `getLightColor(level, pos)` — `max` of the cell and
+/// the cell above, or of the cell and the cell below for the `-Y` quad — and
+/// no `ModelBlockRenderer$AmbientOcclusionFace` at all. A cube beside a fluid
+/// cell may cull its face, but it can never darken or shade its corners.
+#[test]
+fn fluid_faces_carry_one_light_and_no_ambient_occlusion() {
+    let water = fluid(WATER, 0);
+    let mut section = air();
+    section.set(5, 5, 5, water, Light::new(2, 9));
+    // A wall to the west: the lower cube culls that side face, and the cube
+    // above it sits in the `+Y` face's front plane — the neighbours the model
+    // AO table darkens a corner with.
+    section.set(4, 5, 5, STONE, Light::new(11, 3));
+    section.set(4, 6, 5, STONE, Light::new(11, 3));
+    // Asymmetric light above and below, so the two vanilla light rules
+    // (`pos` vs `pos.below()`) land on different values.
+    section.set(5, 6, 5, Block::AIR, Light::new(4, 15));
+    section.set(5, 4, 5, Block::AIR, Light::new(13, 1));
+    let quads = mesh_section(&section.view());
+
+    let fluid_quads: Vec<&Quad> = quads.iter().filter(|q| q.layer == Layer::Fluid).collect();
+    assert!(!fluid_quads.is_empty(), "scene emitted no fluid quads");
+    for quad in &fluid_quads {
+        assert_eq!(
+            quad.ao, [3; 4],
+            "{:?}: a fluid corner keeps the open level",
+            quad.direction
+        );
+        assert_eq!(quad.diagonal, 0, "no fluid face picks an AO diagonal");
+        assert!(
+            quad.block_light.iter().all(|&l| l == quad.block_light[0]),
+            "{:?}: block light must be one value for the whole face, got {:?}",
+            quad.direction,
+            quad.block_light
+        );
+        assert!(
+            quad.sky_light.iter().all(|&l| l == quad.sky_light[0]),
+            "{:?}: sky light must be one value for the whole face, got {:?}",
+            quad.direction,
+            quad.sky_light
+        );
+    }
+
+    // `+Y` and the four sides take `getLightColor(level, pos)`; `-Y` takes
+    // `getLightColor(level, pos.below())`, and both channels max — including
+    // sky, which the block-model path only reads from the face's own cell.
+    let up = face(&quads, Direction::Up, water.state_id);
+    assert_eq!((up.block_light[0], up.sky_light[0]), (4, 15));
+    let down = face(&quads, Direction::Down, water.state_id);
+    assert_eq!((down.block_light[0], down.sky_light[0]), (13, 9));
+    for direction in [Direction::North, Direction::South, Direction::East] {
+        let side = face(&quads, direction, water.state_id);
+        assert_eq!(
+            (side.block_light[0], side.sky_light[0]),
+            (4, 15),
+            "{direction:?}"
+        );
+    }
+}
+
 #[test]
 fn fluid_flow_byte_quantises_the_vanilla_flow_angle() {
     use crate::packed::{FLUID_FLOW_SHIFT, fluid_flow_byte, pack_quad};
@@ -780,8 +841,10 @@ fn column_stitches_water_and_samples_cardinal_halo_across_y() {
     let lower_side = face(&quads, Direction::East, water.state_id);
     // The lower side reaches the join where the upper water column begins.
     assert_eq!(lower_side.positions.map(|p| p[1]), [15.0, 16.0, 16.0, 15.0]);
-    // The stone one section up in the East neighbor shades one top corner.
-    assert_eq!(lower_side.ao, [3, 2, 3, 3]);
+    // The stone one section up in the East neighbour culls nothing here, and
+    // `LiquidBlockRenderer` has no ambient-occlusion face at all: a fluid
+    // corner keeps the open level no matter what stands beside it.
+    assert_eq!(lower_side.ao, [3, 3, 3, 3]);
 }
 
 mod reference {
@@ -866,6 +929,23 @@ mod reference {
                 Light::new(((block_sum + 2) / 4).max(light.block()), (sky_sum + 2) / 4);
         }
         result
+    }
+
+    /// Vanilla `LiquidBlockRenderer`'s fluid face light: one `(block, sky)`
+    /// pair for the whole face, `max`-ed over the cell and the cell above
+    /// (`getLightColor(level, pos)`) — or over the cell and the cell below for
+    /// the `-Y` quad (`getLightColor(level, pos.below())`) — and no
+    /// `AmbientOcclusionFace` pass, so every corner stays at the open level.
+    fn ref_fluid_shade(view: &SectionView<'_>, p: [i32; 3], direction: Direction) -> RefShade {
+        let own = view.sample(p).light;
+        let vertical = if direction == Direction::Down { -1 } else { 1 };
+        let other = view.sample([p[0], p[1] + vertical, p[2]]).light;
+        let face = Light::new(own.block().max(other.block()), own.sky().max(other.sky()));
+        RefShade {
+            face,
+            ao: [3; 4],
+            corners: [face; 4],
+        }
     }
 
     fn ref_position(slice: usize, u: usize, v: usize, direction: Direction) -> [i32; 3] {
@@ -1033,7 +1113,6 @@ mod reference {
                 (index / FACE_CELLS) as i32,
                 (index / EDGE % EDGE) as i32,
             ];
-            let sample = view.sample(p);
             let mut visible = Direction::ALL.map(|d| {
                 let next = view.sample(d.offset(p)).block;
                 next.fluid() != kind
@@ -1078,7 +1157,7 @@ mod reference {
                     }
                 }
                 let tinted = block.flags & FLUID_TINTED != 0;
-                let s = ref_shade(view, p, direction, sample.light);
+                let s = ref_fluid_shade(view, p, direction);
                 quads.push(Quad {
                     positions,
                     direction,
@@ -1582,12 +1661,16 @@ fn parity_against_scalar_reference_on_bench_and_complex_fixtures() {
         .flat_map(reference::pack_quad_scalar)
         .collect();
     assert_eq!(ow_verts, ow_verts_expected, "overworld packed vertices");
-    assert_eq!(reference::hash_quads(&ow_actual), 0x1c69_0400_f9a6_e7ee);
+    // Re-pinned with the vanilla fluid face light: a fluid face now carries
+    // one `(block, sky)` pair `max`-ed over the cell and its vertical
+    // neighbour, and no `AmbientOcclusionFace` corner level (`LiquidBlockRenderer`
+    // passes a single light to every `vertex(...)` of a face).
+    assert_eq!(reference::hash_quads(&ow_actual), 0x427a_6a1e_43f4_13ac);
     // Re-pinned when fluid vertices started carrying the quantised vanilla
     // flow angle in the dead quad-extent lanes (`packed.rs`
-    // `FLUID_FLOW_SHIFT`); the quad stream itself is unchanged and still
-    // matches bit for bit above.
-    assert_eq!(reference::hash_vertices(&ow_verts), 0x78ce_698b_b147_0766);
+    // `FLUID_FLOW_SHIFT`), and again with the one-light-per-fluid-face rule
+    // above; the vertex stream still matches the scalar reference bit for bit.
+    assert_eq!(reference::hash_vertices(&ow_verts), 0xd433_f773_f3a3_83c8);
 
     // 3. Complex mixed random sections with borders, halo, and both MissingNeighbor modes
     let mut rng = XorShift64(0x9e37_79b9_7f4a_7c15);
@@ -1602,11 +1685,11 @@ fn parity_against_scalar_reference_on_bench_and_complex_fixtures() {
     // quantised vanilla flow angle (byte `0` reserved for a still cell). The
     // quad stream still matches the scalar reference bit for bit above.
     let expected_section_hashes = [
-        (0x0801_7337_53a3_07aeu64, 0x6bc3_3d4a_80bd_5766u64),
-        (0x0801_7337_53a3_07aeu64, 0x6bc3_3d4a_80bd_5766u64),
-        (0x42b9_6aa9_34d7_7aa5u64, 0xfe1e_8745_aaa9_6707u64),
-        (0x70d4_1c30_7ce3_ba47u64, 0x013c_db5d_f7ec_c68cu64),
-        (0xaeb4_57db_7235_0d3cu64, 0xc17e_23f3_f9d4_4288u64),
+        (0x7f52_4082_e193_66d6u64, 0xa711_85c7_a608_8e87u64),
+        (0x7f52_4082_e193_66d6u64, 0xa711_85c7_a608_8e87u64),
+        (0xecff_d606_13fa_ed75u64, 0x1132_0ff3_a7be_1249u64),
+        (0x0683_3c8e_c567_20bau64, 0x6c1f_d445_41fe_3c98u64),
+        (0x456d_56a7_d88c_a485u64, 0x7e99_4e1d_7bad_1434u64),
     ];
 
     for (cfg_idx, (missing, use_borders, use_halo)) in [
@@ -1692,9 +1775,11 @@ fn parity_against_scalar_reference_on_bench_and_complex_fixtures() {
     let east_planes: [[Sample; FACE_CELLS]; 4] = std::array::from_fn(|_| rng.random_border());
     // Re-pinned with the Vanilla `calculateSolid` fluid-corner weights: a
     // skipped corner is now exactly an `isSolid()` neighbour, so a different
-    // fluid (and a solid block that still holds a fluid) moved. The column
-    // still matches the scalar reference bit for bit above.
-    let expected_col_hashes = [0x01e0_737e_e07c_8f41u64, 0xc36a_9baf_fb36_7002u64];
+    // fluid (and a solid block that still holds a fluid) moved. Re-pinned
+    // again with the vanilla fluid face light (one `max`-ed `(block, sky)`
+    // pair per fluid face, no ambient occlusion). The column still matches
+    // the scalar reference bit for bit above.
+    let expected_col_hashes = [0x65d9_aee2_9459_d3cau64, 0x4260_8536_d7ff_3660u64];
     for (m_idx, missing) in [MissingNeighbor::Air, MissingNeighbor::Opaque]
         .into_iter()
         .enumerate()

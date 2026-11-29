@@ -2299,12 +2299,55 @@ unsafe fn fluid_surface(
     }
 }
 
+/// Packed 2-bit corner level of an unoccluded corner: the terrain shader's
+/// `AO_SHADE[3]` is `1.0`, so a corner carrying it takes only the face shade.
+/// The block-model `AO_BRIGHTNESS` ramp counts occluded samples instead, so
+/// the two encodings are not interchangeable.
+const AO_OPEN: u8 = 3;
+
+/// Vanilla `LiquidBlockRenderer.getLightColor(level, pos)`: the one
+/// `(block, sky)` pair a fluid face writes to all four of its vertices,
+/// `max`-ed over the cell and the cell **above** — or, for the `-Y` face, over
+/// the cell and the cell below (`getLightColor(level, pos.below())`).
+///
+/// `LiquidBlockRenderer` never runs `ModelBlockRenderer$AmbientOcclusionFace`:
+/// it passes a single `light` to every `vertex(...)` call of a face, so a
+/// fluid corner keeps the open level and never darkens against a neighbour.
+///
+/// SAFETY: `pad_idx` is an interior padded cell `(1..=16)^3`, so the probe on
+/// either vertical side is inside `0..PAD_CELLS`.
+#[inline(always)]
+unsafe fn fluid_face_light(light: &[u8; PAD_CELLS], pad_idx: usize, direction: Direction) -> Light {
+    // SAFETY: guaranteed by the caller contract on `pad_idx`.
+    let own = unsafe { *light.get_unchecked(pad_idx) };
+    let other_idx = if direction == Direction::Down {
+        pad_idx - PAD_SLICE
+    } else {
+        pad_idx + PAD_SLICE
+    };
+    // SAFETY: the offset stays inside the padded grid for an interior cell.
+    let other = unsafe { *light.get_unchecked(other_idx) };
+    Light((own & 15).max(other & 15) | (((own >> 4).max(other >> 4)) << 4))
+}
+
+/// Four-corner shade word for one fluid face: the vanilla single light on
+/// every corner and no diagonal split, in the packed layout [`shade_fields`]
+/// decodes.
+///
+/// SAFETY: `pad_idx` is an interior padded cell `(1..=16)^3`.
+#[inline(always)]
+unsafe fn fluid_face_shade(light: &[u8; PAD_CELLS], pad_idx: usize, direction: Direction) -> u64 {
+    // SAFETY: guaranteed by the caller contract on `pad_idx`.
+    let l = unsafe { fluid_face_light(light, pad_idx, direction) }.0;
+    let corner = u64::from(l) | (u64::from(AO_OPEN) << 8);
+    corner | (corner << 12) | (corner << 24) | (corner << 36) | (u64::from(l) << 48)
+}
+
 impl FluidCell {
     /// Emits every visible face direction of this cell, deferring flat
     /// top/bottom faces to the per-slice greedy merge buffers.
     fn emit<S: QuadSink>(
         &self,
-        occ: &[u8; PAD_CELLS],
         light: &[u8; PAD_CELLS],
         y_offset: f32,
         down_faces: &mut [Option<FlatFluidFace>; FACE_CELLS],
@@ -2318,11 +2361,8 @@ impl FluidCell {
             let d = vm.trailing_zeros() as usize;
             vm &= vm - 1;
             let direction = Direction::ALL[d];
-            let (_, pad_u, pad_v, pad_step) = DIR_PAD_STRIDES[d];
             // SAFETY: pad_idx is an interior padded cell (1..=16)^3.
-            let s = unsafe {
-                shade_fast(occ, light, self.pad_idx, pad_step, pad_u, pad_v, direction.opposite().bit())
-            };
+            let s = unsafe { fluid_face_shade(light, self.pad_idx, direction) };
             // The merge is compiled out of `cfg(test)` builds: the scalar
             // oracle in tests.rs emits per-cell faces and the parity asserts
             // compare bit-identical quad streams, so unit-test builds keep the
@@ -2446,7 +2486,7 @@ fn mesh_fluids_fast<S: QuadSink>(
                     });
 
                 let cell = FluidCell { block, pad_idx, kind, h, flow, flat_top, vis_mask, p, yf, tint, flags };
-                cell.emit(occ, light, y_offset, &mut down_faces, &mut up_faces, quads);
+                cell.emit(light, y_offset, &mut down_faces, &mut up_faces, quads);
             }
         }
         merge_flat_fluid_faces(&mut down_faces, Direction::Down, y, y_offset, quads);
