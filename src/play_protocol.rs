@@ -31720,3 +31720,179 @@ mod update_recipes_wire_tests {
         }));
     }
 }
+
+#[cfg(test)]
+mod custom_biome_registry_0x07_tests {
+    use super::*;
+
+    /// Decode one `build_registry_data_payloads` payload into
+    /// `(registry_name, [(id, entry_wire_bytes)])`, where each entry's wire
+    /// bytes are the `has_nbt` flag followed by the network NBT.
+    fn decode_payload(payload: &[u8]) -> (String, Vec<(String, Vec<u8>)>) {
+        let mut body = payload;
+        let name = registry_wire_name(&mut body).unwrap().to_string();
+        let count = read_protocol_i32(&mut body).unwrap();
+        assert!(count >= 0);
+        let mut entries = Vec::new();
+        for _ in 0..count {
+            let id = registry_wire_name(&mut body).unwrap().to_string();
+            assert_eq!(body[0], 1, "every synced entry carries NBT");
+            let mut rest = &body[1..];
+            let start = rest;
+            nbt::read_network_nbt(&mut rest).unwrap();
+            let nbt_len = start.len() - rest.len();
+            entries.push((id, body[..1 + nbt_len].to_vec()));
+            body = &body[1 + nbt_len..];
+        }
+        assert!(body.is_empty(), "trailing bytes in registry payload");
+        (name, entries)
+    }
+
+    fn entry_nbt(wire: &[u8]) -> nbt::Tag {
+        let mut input = &wire[1..];
+        nbt::read_network_nbt(&mut input).unwrap()
+    }
+
+    fn compound<'a>(tag: &'a nbt::Tag, what: &str) -> &'a std::collections::BTreeMap<nbt::NbtString, nbt::Tag> {
+        let nbt::Tag::Compound(fields) = tag else {
+            panic!("{what} must be an NBT compound");
+        };
+        fields
+    }
+
+    const PLAINS: &[u8] = br#"{
+        "has_precipitation": false, "temperature": 0.8, "downfall": 0.4,
+        "effects": {"fog_color": 1, "water_color": 2, "water_fog_color": 3, "sky_color": 4}
+    }"#;
+
+    /// A Terralith-style custom-namespace biome: full climate and effects
+    /// plus every worldgen-only field the network codec must strip.
+    const TERRALITH_BIOME: &[u8] = br#"{
+        "has_precipitation": true, "temperature": 0.7, "downfall": 0.8,
+        "effects": {
+            "sky_color": 8103167, "fog_color": 12638463,
+            "water_color": 4159204, "water_fog_color": 329011,
+            "grass_color": 8901234, "foliage_color": 5678901
+        },
+        "carvers": {"air": ["minecraft:cave"]},
+        "features": [["minecraft:lake_lava"]],
+        "spawn_costs": {"monster": {"energy_budget": 0.5, "charge": 1.0}},
+        "spawners": {"monster": {"type": "minecraft:zombie", "weight": 100}},
+        "creature_spawn_probability": 0.01
+    }"#;
+
+    #[test]
+    fn custom_namespace_biome_encodes_full_climate_and_effects_nbt() {
+        let vanilla = [("data/minecraft/worldgen/biome/plains.json", PLAINS)];
+        let terralith = [(
+            "data/terralith/worldgen/biome/alpha_island.json",
+            TERRALITH_BIOME,
+        )];
+        // The vanilla-only baseline is the bit-identical reference: adding a
+        // custom pack must not change a single vanilla entry's wire bytes.
+        let baseline = build_registry_data_payloads([vanilla]).unwrap();
+        let payloads =
+            build_registry_data_payloads([vanilla, terralith]).unwrap();
+        assert_eq!(payloads.len(), 1, "only the biome registry is populated");
+
+        let (name, entries) = decode_payload(&payloads[0]);
+        assert_eq!(name, "minecraft:worldgen/biome");
+        assert_eq!(entries.len(), 2);
+        let ids: Vec<&str> = entries.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["terralith:alpha_island", "minecraft:plains"]);
+        assert_eq!(
+            ids.iter().collect::<std::collections::HashSet<_>>().len(),
+            ids.len(),
+            "zero duplicate registry ids"
+        );
+
+        // The custom entry keeps the full vanilla 1.21.1 network compound:
+        // climate scalars plus the effects block, worldgen fields stripped.
+        let tag = entry_nbt(&entries[0].1);
+        let fields = compound(&tag, "custom biome");
+        assert_eq!(
+            fields
+                .keys()
+                .map(|k| k.to_utf8().unwrap())
+                .collect::<Vec<_>>(),
+            ["downfall", "effects", "has_precipitation", "temperature"]
+        );
+        assert_eq!(
+            fields.get(&nbt::NbtString::text("has_precipitation")),
+            Some(&nbt::Tag::Byte(1))
+        );
+        assert_eq!(
+            fields.get(&nbt::NbtString::text("temperature")),
+            Some(&nbt::Tag::Double(0.7_f64.to_bits()))
+        );
+        assert_eq!(
+            fields.get(&nbt::NbtString::text("downfall")),
+            Some(&nbt::Tag::Double(0.8_f64.to_bits()))
+        );
+        let effects = compound(
+            fields.get(&nbt::NbtString::text("effects")).unwrap(),
+            "biome effects",
+        );
+        for (key, value) in [
+            ("sky_color", 8103167),
+            ("fog_color", 12638463),
+            ("water_color", 4159204),
+            ("water_fog_color", 329011),
+            ("grass_color", 8901234),
+            ("foliage_color", 5678901),
+        ] {
+            assert_eq!(
+                effects.get(&nbt::NbtString::text(key)),
+                Some(&nbt::Tag::Int(value)),
+                "effects.{key}"
+            );
+        }
+
+        // The vanilla plains entry is byte-identical to the baseline build.
+        let (_, baseline_entries) = decode_payload(&baseline[0]);
+        assert_eq!(baseline_entries.len(), 1);
+        assert_eq!(entries[1].0, "minecraft:plains");
+        assert_eq!(entries[1].1, baseline_entries[0].1);
+    }
+
+    #[test]
+    fn custom_biome_overlay_appends_to_registry_preserving_vanilla_entries() {
+        let vanilla = [("data/minecraft/worldgen/biome/plains.json", PLAINS)];
+        let terralith = [(
+            "data/terralith/worldgen/biome/alpha_island.json",
+            TERRALITH_BIOME,
+        )];
+        let baseline = build_registry_data_payloads([vanilla]).unwrap();
+        let overlays =
+            build_registry_data_payloads([vanilla, terralith]).unwrap();
+
+        // A captured-stream stand-in: one 0x07 packet holding only the
+        // vanilla biome registry, exactly what `merge_registry_overlays`
+        // rewrites in place.
+        let mut packet = vec![0x07u8];
+        packet.extend_from_slice(&baseline[0]);
+        let mut config = vec![(0x07i64, packet)];
+        merge_registry_overlays(&mut config, &overlays).unwrap();
+
+        let (_, merged) = config_registry_header(&config[0].1).unwrap();
+        let entries = registry_wire_entries(merged).unwrap();
+        let (_, baseline_entries) = decode_payload(&baseline[0]);
+        assert_eq!(entries.len(), baseline_entries.len() + 1);
+        // Vanilla entries keep their positions and their exact wire bytes;
+        // the custom biome is appended after them.
+        for (merged_entry, (base_id, base_wire)) in
+            entries.iter().zip(baseline_entries.iter())
+        {
+            assert_eq!(merged_entry.0, base_id.as_str());
+            assert_eq!(merged_entry.1, base_wire.as_slice());
+        }
+        assert_eq!(entries.last().unwrap().0, "terralith:alpha_island");
+        // And the appended entry decodes to the same NBT the builder emitted.
+        let (_, overlay_entries) = decode_payload(&overlays[0]);
+        let custom = overlay_entries
+            .iter()
+            .find(|(id, _)| id.as_str() == "terralith:alpha_island")
+            .unwrap();
+        assert_eq!(entries.last().unwrap().1, custom.1.as_slice());
+    }
+}

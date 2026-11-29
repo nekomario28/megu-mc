@@ -14766,6 +14766,11 @@ fn quiescent_chunk_tick() {
     use megu_core::coords::{ChunkKey, DimIndex};
     use megu_core::quiescent::ActivityMask;
 
+    // Mod-armed cell-overlay weather/sunlight pass (snow/season mods). Runs
+    // before the scheduler lock is taken; while no mod has armed the rule it
+    // returns on one mutex read and never touches the overlay store's cells.
+    block_overlay::weather_sunlight_tick_all();
+
     let ticked = ticked_chunks();
     let dims = if ticked.is_empty() {
         Vec::new()
@@ -14876,5 +14881,628 @@ fn quiescent_chunk_tick() {
         let x = cx * 16 + (step % 16) as i32;
         let z = cz * 16 + ((step / 16) % 16) as i32;
         precipitation_tick_at(dim, x, z);
+    }
+}
+
+// ---------- mod-driven cell overlays + weather/sunlight/season tick seam ----------
+//
+// Snow! Real Magic!-style snowlogging, moss, frost, volcanic ash and Create
+// casings are *overlays*: a mod attaches a layer to a cell without replacing
+// the vanilla block underneath, so the host block keeps its state, drops and
+// collisions while the overlay carries the mod's visual/state layer. The
+// store is bounded per dimension and `clear_chunk` drops a chunk's overlays
+// on unload. Nothing here runs unless a mod arms the weather/sunlight pass —
+// vanilla snow rules stay bit-identical while the rule is `None`.
+//
+// `#[allow(dead_code)]`: the mod-facing attach/query/arm surface is the
+// contract snow and season mods code against; the first consumer lanes land
+// separately, so the seam is intentionally wider than today's call graph.
+#[allow(dead_code)]
+mod block_overlay {
+    use super::*;
+
+    /// One overlay layer a mod attached to a cell.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct BlockOverlayEntry {
+        /// Namespaced overlay kind, e.g. `snow_real_magic:snowlog`.
+        pub overlay_id: String,
+        /// Overlay depth; the weather/sunlight pass decrements it toward
+        /// removal. `0` marks a non-meltable overlay (moss, casing, ...) the
+        /// pass skips.
+        pub layers: u8,
+        /// Mod-defined payload (moss stage, casing variant, ...).
+        pub metadata: u16,
+    }
+
+    /// Cells one dimension may hold before `set_overlay` refuses *new*
+    /// positions. Existing cells can still be updated or removed at the cap,
+    /// so a full dimension degrades to "no new overlays" rather than silent
+    /// eviction.
+    pub(crate) const BLOCK_OVERLAY_MAX_CELLS_PER_DIM: usize = 1 << 15;
+
+    /// Longest accepted `overlay_id`; longer ids are rejected, not truncated.
+    const BLOCK_OVERLAY_ID_MAX: usize = 256;
+
+    /// Bounded per-dimension overlay table. Keyed by block position inside
+    /// each dimension; `clear_chunk` is the unload path so overlay cells
+    /// never outlive their chunk.
+    #[derive(Default)]
+    pub(crate) struct BlockOverlayStore {
+        dims: HashMap<DimId, HashMap<BlockPos, BlockOverlayEntry>>,
+    }
+
+    impl BlockOverlayStore {
+        pub(crate) fn new() -> Self {
+            Self::default()
+        }
+
+        /// Attach or replace the overlay on `pos`. Returns `false` — leaving
+        /// the store unchanged — when the id is empty/oversized or the
+        /// dimension is at [`BLOCK_OVERLAY_MAX_CELLS_PER_DIM`] and `pos`
+        /// holds no overlay yet.
+        pub(crate) fn set_overlay(
+            &mut self,
+            dim: DimId,
+            pos: BlockPos,
+            entry: BlockOverlayEntry,
+        ) -> bool {
+            if entry.overlay_id.is_empty() || entry.overlay_id.len() > BLOCK_OVERLAY_ID_MAX {
+                return false;
+            }
+            let cells = self.dims.entry(dim).or_default();
+            if !cells.contains_key(&pos) && cells.len() >= BLOCK_OVERLAY_MAX_CELLS_PER_DIM {
+                return false;
+            }
+            cells.insert(pos, entry);
+            true
+        }
+
+        pub(crate) fn get_overlay(&self, dim: DimId, pos: BlockPos) -> Option<&BlockOverlayEntry> {
+            self.dims.get(&dim)?.get(&pos)
+        }
+
+        /// Remove the overlay on `pos`, answering what was there.
+        pub(crate) fn remove_overlay(
+            &mut self,
+            dim: DimId,
+            pos: BlockPos,
+        ) -> Option<BlockOverlayEntry> {
+            self.dims.get_mut(&dim)?.remove(&pos)
+        }
+
+        /// Drop every overlay whose block column sits inside chunk `(cx, cz)`
+        /// of `dim` — the chunk-unload path. All y layers of the column go
+        /// together.
+        pub(crate) fn clear_chunk(&mut self, dim: DimId, cx: i32, cz: i32) {
+            if let Some(cells) = self.dims.get_mut(&dim) {
+                cells.retain(|&(x, _, z), _| x >> 4 != cx || z >> 4 != cz);
+            }
+        }
+
+        /// Live cell count for `dim`; used by tests and mod diagnostics.
+        pub(crate) fn len(&self, dim: DimId) -> usize {
+            self.dims.get(&dim).map_or(0, HashMap::len)
+        }
+
+        pub(crate) fn is_empty(&self, dim: DimId) -> bool {
+            self.len(dim) == 0
+        }
+
+        /// Snapshot of `dim`'s overlays as owned entries, so a caller can
+        /// read world state without holding the store lock.
+        pub(crate) fn overlay_cells(&self, dim: DimId) -> Vec<(BlockPos, BlockOverlayEntry)> {
+            self.dims.get(&dim).map_or_else(Vec::new, |cells| {
+                cells
+                    .iter()
+                    .map(|(&pos, entry)| (pos, entry.clone()))
+                    .collect()
+            })
+        }
+    }
+
+    fn block_overlay_store() -> &'static Mutex<BlockOverlayStore> {
+        static STORE: OnceLock<Mutex<BlockOverlayStore>> = OnceLock::new();
+        STORE.get_or_init(|| Mutex::new(BlockOverlayStore::new()))
+    }
+
+    /// Mod-facing attach point: overlay `entry` onto `pos` in `dim` without
+    /// touching the block state underneath. `false` means rejected (see
+    /// [`BlockOverlayStore::set_overlay`]).
+    pub(crate) fn block_overlay_set(dim: DimId, pos: BlockPos, entry: BlockOverlayEntry) -> bool {
+        block_overlay_store()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_overlay(dim, pos, entry)
+    }
+
+    /// Mod-facing query: the overlay on `pos`, cloned, or `None`.
+    pub(crate) fn block_overlay_get(dim: DimId, pos: BlockPos) -> Option<BlockOverlayEntry> {
+        block_overlay_store()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_overlay(dim, pos)
+            .cloned()
+    }
+
+    /// Mod-facing removal: clears the overlay on `pos`, answering what was
+    /// there.
+    pub(crate) fn block_overlay_remove(dim: DimId, pos: BlockPos) -> Option<BlockOverlayEntry> {
+        block_overlay_store()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove_overlay(dim, pos)
+    }
+
+    /// Chunk-unload hook: drop every overlay in chunk `(cx, cz)` of `dim`.
+    pub(crate) fn block_overlay_clear_chunk(dim: DimId, cx: i32, cz: i32) {
+        block_overlay_store()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_chunk(dim, cx, cz);
+    }
+
+    /// Everything [`eval_sunny_snow_melt`] needs for one overlay cell.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub(crate) struct WeatherSunlightContext {
+        pub dim: DimId,
+        /// The cell the overlay sits on.
+        pub pos: BlockPos,
+        /// Whether precipitation is falling at the cell's dimension.
+        pub is_raining: bool,
+        /// Sky light level at the cell, 0..=15. `>= 12` is direct sun; lower
+        /// values are shade — a roof, tree canopy or overhang — and spare
+        /// the overlay from melting.
+        pub sky_light: u8,
+        pub block_light: u8,
+        /// The biome's datapack `temperature`, unmodified by season.
+        pub base_temp: f32,
+        /// Seasonal delta a season mod adds on top of `base_temp` (e.g.
+        /// `-0.3` for winter), so `base_temp + season_temp_offset` is the
+        /// temperature the melt rule compares.
+        pub season_temp_offset: f32,
+        pub is_daytime: bool,
+    }
+
+    /// Sunny-day melt rule for snow-type overlays, shared by snow/season
+    /// mods.
+    ///
+    /// Answers `Some(remaining_layers)` — one melt step — only when the cell
+    /// is dry (`!is_raining`), sunlit (`sky_light >= 12`, so shaded snow
+    /// under roofs and trees is preserved) and warm enough
+    /// (`base_temp + season_temp_offset > melt_temp_threshold`, strict, and
+    /// `is_daytime` holds). `Some(0)` means the last layer is gone and the
+    /// overlay should be removed; `None` means no melt this tick.
+    /// Non-finite inputs never melt: `NaN > threshold` is false, and a
+    /// `current_layers` of 0 has nothing to remove.
+    pub(crate) fn eval_sunny_snow_melt(
+        ctx: WeatherSunlightContext,
+        current_layers: u8,
+        melt_temp_threshold: f32,
+    ) -> Option<u8> {
+        if current_layers == 0 || ctx.is_raining || !ctx.is_daytime || ctx.sky_light < 12 {
+            return None;
+        }
+        let effective_temp = ctx.base_temp + ctx.season_temp_offset;
+        (effective_temp > melt_temp_threshold).then_some(current_layers - 1)
+    }
+
+    /// The armed weather/sunlight rule a mod installs. `None` — the default
+    /// — keeps [`weather_sunlight_tick`] a no-op, which is what leaves
+    /// vanilla snow behaviour untouched.
+    #[derive(Clone, Copy)]
+    struct WeatherSunlightRule {
+        season_temp_offset: f32,
+        melt_temp_threshold: f32,
+    }
+
+    fn weather_sunlight_rule() -> &'static Mutex<Option<WeatherSunlightRule>> {
+        static RULE: OnceLock<Mutex<Option<WeatherSunlightRule>>> = OnceLock::new();
+        RULE.get_or_init(|| Mutex::new(None))
+    }
+
+    /// Arm the weather/sunlight overlay pass with the mod's seasonal offset
+    /// and melt threshold. Non-finite values are rejected: they could only
+    /// produce a rule that never melts.
+    pub(crate) fn arm_weather_sunlight_tick(season_temp_offset: f32, melt_temp_threshold: f32) {
+        if !season_temp_offset.is_finite() || !melt_temp_threshold.is_finite() {
+            return;
+        }
+        *weather_sunlight_rule()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(WeatherSunlightRule {
+            season_temp_offset,
+            melt_temp_threshold,
+        });
+    }
+
+    /// Disarm the pass; the next [`weather_sunlight_tick`] is a no-op again.
+    pub(crate) fn disarm_weather_sunlight_tick() {
+        *weather_sunlight_rule()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub(crate) fn weather_sunlight_tick_armed() -> bool {
+        weather_sunlight_rule()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    /// The biome `namespace:path` a cell resolves to, through the same
+    /// blended quart lookup `cold_biome_at` uses.
+    fn overlay_biome_name_at(dim: DimId, x: i32, y: i32, z: i32) -> Option<String> {
+        worldgen::with_gen_dim(dim, |g| {
+            let (_, leaf) = g.biome_blended(x, y, z)?;
+            g.biome_name_of_leaf(leaf)
+        })
+        .flatten()
+    }
+
+    /// `namespace:path` -> datapack `temperature` for every biome JSON the
+    /// resolved packs declare (vanilla jar plus enabled datapacks, custom
+    /// namespaces included). Parsed once per tick pass; a biome whose JSON
+    /// lacks a finite `temperature` has no entry and its overlay cells skip.
+    fn overlay_biome_temperatures() -> HashMap<String, f32> {
+        worldgen::Gen::dp_files("biome")
+            .into_iter()
+            .filter_map(|(name, bytes)| {
+                let value = jparse(&bytes)?;
+                match value.get("temperature") {
+                    Some(J::Num(t)) if t.is_finite() => Some((name, *t as f32)),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    /// One weather/sunlight/season pass over every overlay cell in `dim`.
+    ///
+    /// Strictly opt-in: returns immediately while no mod has armed the
+    /// rule, so the vanilla snow path is bit-identical. Each meltable cell
+    /// (`layers > 0`) loses one layer when [`eval_sunny_snow_melt`] fires;
+    /// reaching 0 removes the overlay. The underlying block state is never
+    /// written — the overlay is the only thing that melts. `is_raining`
+    /// follows the overworld rain flag, matching
+    /// `precipitation_tick_at`'s dimension cut; a mod driving weather in a
+    /// custom dimension supplies its own [`WeatherSunlightContext`] to
+    /// [`eval_sunny_snow_melt`] instead.
+    pub(crate) fn weather_sunlight_tick(dim: DimId) {
+        let rule = *weather_sunlight_rule()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(rule) = rule else {
+            return;
+        };
+        let cells = block_overlay_store()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .overlay_cells(dim);
+        if cells.is_empty() {
+            return;
+        }
+        let Some(reg) = breg() else {
+            return;
+        };
+        let temperatures = overlay_biome_temperatures();
+        let is_daytime = WORLD_TIME.load(Ordering::Relaxed) % 24_000 < 12_000;
+        let is_raining = dim == DimId::Overworld && RAINING.load(Ordering::Relaxed) != 0;
+        // Sky light sections are per chunk column; build each once per pass.
+        let mut sky_sections: HashMap<(i32, i32), Vec<[u8; 2048]>> = HashMap::new();
+        let mut updates: Vec<(BlockPos, BlockOverlayEntry, u8)> = Vec::new();
+        for (pos, entry) in cells {
+            if entry.layers == 0 {
+                continue;
+            }
+            let (x, y, z) = pos;
+            let Some(biome) = overlay_biome_name_at(dim, x, y, z) else {
+                continue;
+            };
+            let Some(&base_temp) = temperatures.get(biome.as_str()) else {
+                continue;
+            };
+            let sky_light = {
+                let key = (x >> 4, z >> 4);
+                let sections = sky_sections
+                    .entry(key)
+                    .or_insert_with(|| sky_light_sections_dim(dim, key.0, key.1));
+                nibble_at_dim(sections.as_slice(), dim, x, y, z) as u8
+            };
+            let ctx = WeatherSunlightContext {
+                dim,
+                pos,
+                is_raining,
+                sky_light,
+                block_light: random_tick_block_light(reg, dim, x, y, z),
+                base_temp,
+                season_temp_offset: rule.season_temp_offset,
+                is_daytime,
+            };
+            if let Some(remaining) =
+                eval_sunny_snow_melt(ctx, entry.layers, rule.melt_temp_threshold)
+            {
+                updates.push((pos, entry, remaining));
+            }
+        }
+        if updates.is_empty() {
+            return;
+        }
+        let mut store = block_overlay_store()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (pos, mut entry, remaining) in updates {
+            if remaining == 0 {
+                store.remove_overlay(dim, pos);
+            } else {
+                entry.layers = remaining;
+                store.set_overlay(dim, pos, entry);
+            }
+        }
+    }
+
+    /// All-dimensions form of [`weather_sunlight_tick`]: one pass per
+    /// registered dimension. This is the hook the world tick calls once per
+    /// tick (`quiescent_chunk_tick`); while no mod has armed the rule every
+    /// call returns before touching the store.
+    pub(crate) fn weather_sunlight_tick_all() {
+        if !weather_sunlight_tick_armed() {
+            return;
+        }
+        for dim in DimId::all_registered() {
+            weather_sunlight_tick(dim);
+        }
+    }
+
+    #[cfg(test)]
+    mod block_overlay_weather_tests {
+        use super::*;
+        use crate::worldgen::DimId;
+
+        fn entry(id: &str, layers: u8) -> BlockOverlayEntry {
+            BlockOverlayEntry {
+                overlay_id: id.to_string(),
+                layers,
+                metadata: 0,
+            }
+        }
+
+        fn ctx(sky_light: u8) -> WeatherSunlightContext {
+            WeatherSunlightContext {
+                dim: DimId::Overworld,
+                pos: (0, 64, 0),
+                is_raining: false,
+                sky_light,
+                block_light: 0,
+                base_temp: 0.8,
+                season_temp_offset: 0.0,
+                is_daytime: true,
+            }
+        }
+
+        #[test]
+        fn block_overlay_store_set_get_remove_and_chunk_clear() {
+            let mut store = BlockOverlayStore::new();
+            let pos = (4, 70, -3);
+            assert!(store.set_overlay(
+                DimId::Overworld,
+                pos,
+                entry("snow_real_magic:snowlog", 3)
+            ));
+            assert_eq!(
+                store.get_overlay(DimId::Overworld, pos),
+                Some(&entry("snow_real_magic:snowlog", 3))
+            );
+            // The overlay is per-dimension: the same position in the Nether
+            // is empty.
+            assert!(store.get_overlay(DimId::Nether, pos).is_none());
+            // set_overlay replaces in place without growing the table.
+            assert!(store.set_overlay(DimId::Overworld, pos, entry("moss:cover", 1)));
+            assert_eq!(store.len(DimId::Overworld), 1);
+            assert_eq!(
+                store.remove_overlay(DimId::Overworld, pos),
+                Some(entry("moss:cover", 1))
+            );
+            assert!(store.get_overlay(DimId::Overworld, pos).is_none());
+            assert!(store.remove_overlay(DimId::Overworld, pos).is_none());
+
+            // clear_chunk drops every y layer of the chunk's columns, both
+            // signs of the coordinate.
+            store.set_overlay(DimId::Overworld, (16, 64, 16), entry("frost:rimed", 2));
+            store.set_overlay(DimId::Overworld, (31, 200, 31), entry("ash:coat", 1));
+            store.set_overlay(DimId::Overworld, (32, 64, 16), entry("casing:plate", 0));
+            store.set_overlay(DimId::Overworld, (16, 64, 32), entry("other:cell", 1));
+            store.clear_chunk(DimId::Overworld, 1, 1);
+            assert!(store.get_overlay(DimId::Overworld, (16, 64, 16)).is_none());
+            assert!(store.get_overlay(DimId::Overworld, (31, 200, 31)).is_none());
+            assert!(store.get_overlay(DimId::Overworld, (32, 64, 16)).is_some());
+            assert!(store.get_overlay(DimId::Overworld, (16, 64, 32)).is_some());
+            // Clearing an unwritten dimension or chunk is a no-op.
+            store.clear_chunk(DimId::End, 9, 9);
+            store.clear_chunk(DimId::Overworld, 40, 40);
+            assert_eq!(store.len(DimId::Overworld), 2);
+        }
+
+        #[test]
+        fn block_overlay_store_is_bounded_and_validates_ids() {
+            let mut store = BlockOverlayStore::new();
+            // Empty and oversized ids are rejected before any capacity
+            // question.
+            assert!(!store.set_overlay(DimId::Overworld, (0, 0, 0), entry("", 1)));
+            let long_id = "m".repeat(BLOCK_OVERLAY_ID_MAX + 1);
+            assert!(!store.set_overlay(
+                DimId::Overworld,
+                (0, 0, 0),
+                entry(&long_id, 1)
+            ));
+            assert_eq!(store.len(DimId::Overworld), 0);
+
+            // Fill the dimension to its bound: every new position is
+            // refused, but an existing cell still updates and a freed slot
+            // accepts a new overlay again.
+            for i in 0..BLOCK_OVERLAY_MAX_CELLS_PER_DIM {
+                assert!(store.set_overlay(
+                    DimId::Overworld,
+                    (i as i32, 0, 0),
+                    entry("mod:layer", 1)
+                ));
+            }
+            assert!(!store.set_overlay(
+                DimId::Overworld,
+                (BLOCK_OVERLAY_MAX_CELLS_PER_DIM as i32, 0, 0),
+                entry("mod:layer", 1)
+            ));
+            assert!(store.set_overlay(
+                DimId::Overworld,
+                (0, 0, 0),
+                entry("mod:layer", 5)
+            ));
+            assert!(store.remove_overlay(DimId::Overworld, (0, 0, 0)).is_some());
+            assert!(store.set_overlay(
+                DimId::Overworld,
+                (BLOCK_OVERLAY_MAX_CELLS_PER_DIM as i32, 0, 0),
+                entry("mod:layer", 1)
+            ));
+        }
+
+        #[test]
+        fn block_overlay_coexists_with_the_underlying_block_state() {
+            let _guard = crate::world_guard();
+            crate::test_support::require_vanilla_data();
+            let reg = crate::block_registry::breg().unwrap();
+            let fence = reg.state_of("minecraft:oak_fence", None);
+            let (x, y, z) = (512, 80, 512);
+            let before = crate::block_at_dim(DimId::Overworld, x, y, z);
+            crate::set_block_dim(DimId::Overworld, x, y, z, fence);
+            // The overlay attaches to the cell; the block underneath is
+            // untouched.
+            assert!(block_overlay_set(
+                DimId::Overworld,
+                (x, y, z),
+                BlockOverlayEntry {
+                    overlay_id: "snow_real_magic:snowlog".to_string(),
+                    layers: 2,
+                    metadata: 7,
+                }
+            ));
+            assert_eq!(
+                crate::block_at_dim(DimId::Overworld, x, y, z),
+                fence,
+                "the host block must keep its state under an overlay"
+            );
+            assert_eq!(
+                block_overlay_get(DimId::Overworld, (x, y, z)),
+                Some(BlockOverlayEntry {
+                    overlay_id: "snow_real_magic:snowlog".to_string(),
+                    layers: 2,
+                    metadata: 7,
+                })
+            );
+            // Removing the overlay leaves the fence exactly as placed.
+            assert!(block_overlay_remove(DimId::Overworld, (x, y, z)).is_some());
+            assert_eq!(crate::block_at_dim(DimId::Overworld, x, y, z), fence);
+            assert!(block_overlay_get(DimId::Overworld, (x, y, z)).is_none());
+            // Restore the cell so no fixture leaks into later world tests.
+            crate::set_block_dim(DimId::Overworld, x, y, z, before);
+        }
+
+        #[test]
+        fn sunny_snow_melt_spares_shade_rain_and_winter() {
+            // Exposed, dry, daytime sun on a warm biome melts one layer per
+            // pass.
+            assert_eq!(eval_sunny_snow_melt(ctx(15), 3, 0.0), Some(2));
+            assert_eq!(eval_sunny_snow_melt(ctx(12), 1, 0.0), Some(0));
+            // Shaded snow — sky light under 12 — never melts, however warm.
+            for sky in [0, 4, 11] {
+                assert_eq!(eval_sunny_snow_melt(ctx(sky), 3, 0.0), None, "sky {sky}");
+            }
+            // Rain and night both stop the melt even in full sun.
+            assert_eq!(
+                eval_sunny_snow_melt(
+                    WeatherSunlightContext {
+                        is_raining: true,
+                        ..ctx(15)
+                    },
+                    3,
+                    0.0
+                ),
+                None
+            );
+            assert_eq!(
+                eval_sunny_snow_melt(
+                    WeatherSunlightContext {
+                        is_daytime: false,
+                        ..ctx(15)
+                    },
+                    3,
+                    0.0
+                ),
+                None
+            );
+            // Winter: the seasonal offset pulls the effective temperature
+            // under the threshold, so the same sunlit cell keeps its snow.
+            assert_eq!(
+                eval_sunny_snow_melt(
+                    WeatherSunlightContext {
+                        season_temp_offset: -0.5,
+                        ..ctx(15)
+                    },
+                    3,
+                    0.5
+                ),
+                None
+            );
+            // The threshold comparison is strict: exactly at it does not
+            // melt.
+            assert_eq!(
+                eval_sunny_snow_melt(
+                    WeatherSunlightContext {
+                        base_temp: 0.5,
+                        ..ctx(15)
+                    },
+                    3,
+                    0.5
+                ),
+                None
+            );
+            // Nothing to melt, and non-finite temperatures fail closed.
+            assert_eq!(eval_sunny_snow_melt(ctx(15), 0, 0.0), None);
+            assert_eq!(
+                eval_sunny_snow_melt(
+                    WeatherSunlightContext {
+                        base_temp: f32::NAN,
+                        ..ctx(15)
+                    },
+                    3,
+                    0.0
+                ),
+                None
+            );
+        }
+
+        #[test]
+        fn weather_sunlight_tick_is_inert_until_a_mod_arms_it() {
+            disarm_weather_sunlight_tick();
+            assert!(!weather_sunlight_tick_armed());
+            // Unarmed: even with overlays present the pass must not touch
+            // them.
+            let pos = (700, 90, 700);
+            block_overlay_set(DimId::Overworld, pos, entry("snow_real_magic:snowlog", 4));
+            weather_sunlight_tick(DimId::Overworld);
+            weather_sunlight_tick_all();
+            assert_eq!(
+                block_overlay_get(DimId::Overworld, pos).map(|e| e.layers),
+                Some(4)
+            );
+            block_overlay_remove(DimId::Overworld, pos);
+
+            // Arming with non-finite parameters is rejected rather than
+            // stored.
+            arm_weather_sunlight_tick(f32::NAN, 0.0);
+            assert!(!weather_sunlight_tick_armed());
+            arm_weather_sunlight_tick(-0.2, 0.4);
+            assert!(weather_sunlight_tick_armed());
+            disarm_weather_sunlight_tick();
+            assert!(!weather_sunlight_tick_armed());
+        }
     }
 }
