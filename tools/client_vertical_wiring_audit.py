@@ -50,6 +50,12 @@ literals and ``#[cfg(test)]`` items are blanked out first — same technique as
    font loader (``GlyphAtlas::load_unifont_hex`` or
    ``vanilla_font::try_load_local_minecraft_fonts``) must be called by
    non-test ``client-gpu/src`` code or the atlas is dead weight.
+8. ``live_client_module_contracts`` — every key client subsystem in
+   ``LIVE_CLIENT_MODULE_CONTRACTS`` must have at least one non-test
+   *use* of its name in ``client-gpu/src`` or ``client-ui/src``: the
+   file(s) that declare the item (``struct``/``enum``/``fn``/``impl``/…)
+   do not count, so a completed rendering/UI module that is defined but
+   never named by live code is reported instead of compiling silently.
 
 Gaps are ratcheted through ``specs/client-vertical-wiring-waivers.json``:
 each entry carries a ``priority`` (``P0``/``P1``/``P2``) and a ``reason``.
@@ -83,9 +89,10 @@ CHECK_SCREENS = "screen_state_reachability"
 CHECK_OVERLAYS = "hud_widget_overlays_wired"
 CHECK_LATEST = "live_session_latest_getters_consumed"
 CHECK_F3_FONT = "no_f3_actionbar_hijack_and_font_loader_wired"
+CHECK_LIVE_MODULES = "live_client_module_contracts"
 CHECKS = (
     CHECK_S2C, CHECK_C2S, CHECK_HUD, CHECK_SCREENS,
-    CHECK_OVERLAYS, CHECK_LATEST, CHECK_F3_FONT,
+    CHECK_OVERLAYS, CHECK_LATEST, CHECK_F3_FONT, CHECK_LIVE_MODULES,
 )
 
 PRIORITIES = ("P0", "P1", "P2")
@@ -651,6 +658,67 @@ def check_no_f3_hijack_and_font_loader(root, sources, gpu_sources):
 
 
 # ---------------------------------------------------------------------------
+# Live client-module contracts — completed rendering/UI modules must be
+# named by live (non-test) code in client-gpu/src or client-ui/src.
+# ---------------------------------------------------------------------------
+
+# symbol -> what the live call site is supposed to drive. A symbol whose
+# only occurrences are its own declaration(s) — or that has no occurrence
+# at all in the two live crates — is an unwired module: it compiles
+# cleanly and silently does nothing.
+LIVE_CLIENT_MODULE_CONTRACTS = {
+    "MenuBlur": "menu-background blur pass set (processBlurEffect port)",
+    "PostChainRuntime": "post-processing chain runtime",
+    "HdrPostPipeline": "HDR post/tonemap pipeline",
+    "VolumetricLightPass": "volumetric light render pass",
+    "AmbientVfxDirector": "ambient VFX director",
+    "MusicManager": "background music scheduler",
+    "ChatSession": "vanilla chat input/suggestion/trust-badge model",
+    "build_viewmodel_geometry_with_face_uvs":
+        "viewmodel geometry builder with face UVs",
+    "builtin_entity_mesh": "builtin entity held-item mesh",
+    "third_person_held_item_chain": "third-person held-item chain",
+    "lightning_bolt_quads": "lightning bolt quad emission",
+    "end_crystal_beam_quads": "end crystal beam quad emission",
+    "step_particle_20hz_with_collision": "20 Hz step particle emission",
+    "cape_visible": "cape visibility predicate",
+    "armor_trim_slots": "armor trim slot resolution",
+    "BlockEntityVisualSnapshot": "block-entity visual snapshot",
+}
+
+# A declaration of `name`: `struct|enum|fn|trait|type|const|static|impl`
+# (optionally `pub`) immediately followed by the identifier. The
+# declaration tokens themselves do not prove a live call site — they are
+# blanked before the use-site search, while every other occurrence in
+# the same file (calls, field types, `Name::` paths) still counts.
+_DECL_KINDS = "struct|enum|fn|trait|type|const|static|impl|mod"
+
+
+def check_live_client_modules(gpu_sources, ui_sources):
+    sources = dict(gpu_sources)
+    sources.update(ui_sources)
+    results = {}
+    for name, hint in LIVE_CLIENT_MODULE_CONTRACTS.items():
+        needle = re.compile(rf"(?<!\w){re.escape(name)}\b")
+        decl = re.compile(
+            rf"\b(?:pub(?:\s*\([^)]*\))?\s+)?(?:{_DECL_KINDS})\s+"
+            rf"{re.escape(name)}\b")
+        use_sites = sorted(
+            path for path, code in sources.items()
+            if needle.search(decl.sub(" ", code)))
+        wired = bool(use_sites)
+        if wired:
+            detail = (f"live call site(s) in {', '.join(use_sites)} "
+                      f"— {hint}")
+        else:
+            detail = (f"0 live call sites — {hint} has no non-test "
+                      "reference in client-gpu/src or client-ui/src "
+                      "beyond its own declaration(s)")
+        results[name] = {"wired": wired, "detail": detail}
+    return results
+
+
+# ---------------------------------------------------------------------------
 # Audit driver
 # ---------------------------------------------------------------------------
 
@@ -695,6 +763,7 @@ def run_audit(root):
         CHECK_LATEST: check_latest_getters_consumed(consumers, gpu_sources),
         CHECK_F3_FONT: check_no_f3_hijack_and_font_loader(
             root, consumers, gpu_sources),
+        CHECK_LIVE_MODULES: check_live_client_modules(gpu_sources, ui_sources),
     }
     return results
 

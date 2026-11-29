@@ -15,7 +15,12 @@
 
 use std::borrow::Cow;
 
-use crate::state::CompactDebugHudAnchor;
+use crate::state::{
+    ChatTrustBadge, CompactDebugHudAnchor, CompactDebugHudPreset, FPS_CAP_STEPS, HeartStyle,
+    HitRegion, HudState, HudSubtitle, LiveStatusEffect, MinimapMode, ModSyncChange, Screen,
+    SettingKey, SettingsLayoutMode, SettingsTab, SubtitleDirection, UiLang, UiModal, UiState,
+    VisualStylePreset, WidgetId, tr,
+};
 use megu_core::i18n::UiTextKey;
 use megu_core::sys_metrics::format_mini_hud_lines as format_compact_debug_hud_lines;
 use megu_core::ui_contract::compute_gui_scale;
@@ -31,11 +36,6 @@ use crate::hud_sprite_catalog::{
 use crate::hud_widgets::{HudSnapshot, HudWidgetsRenderer};
 use crate::mod_sync_ui::ModSyncDiffKind;
 use crate::sign_and_chat::SIGN_LINE_COUNT;
-use crate::state::{
-    CompactDebugHudPreset, FPS_CAP_STEPS, HeartStyle, HitRegion, HudState, HudSubtitle,
-    LiveStatusEffect, MinimapMode, ModSyncChange, Screen, SettingKey, SettingsTab,
-    SubtitleDirection, UiLang, UiModal, UiState, VisualStylePreset, WidgetId, tr,
-};
 use crate::subtitle_hud::SubtitleHudState;
 use crate::vanilla_metrics as vm;
 use crate::vanilla_widgets::{item_cooldown_curtain, ITEM_COOLDOWN_TINT};
@@ -2150,6 +2150,11 @@ fn settings(ctx: &mut Ctx, active: SettingsTab) {
     let lang = ctx.lang;
     let cx = ctx.w / 2;
 
+    if ctx.state.settings_layout_mode() == SettingsLayoutMode::VanillaOptionsGrid {
+        settings_vanilla_options(ctx);
+        return;
+    }
+
     // Vanilla sub-screen header: one plain-font title on the 33px band.
     ctx.ctext(
         cx,
@@ -2246,7 +2251,18 @@ fn settings(ctx: &mut Ctx, active: SettingsTab) {
         );
     }
 
-    // Footer: vanilla's single 200×20 `Done`, centred on the 33px band.
+    settings_footer(ctx);
+}
+
+/// Settings footer shared by the tab strip and the vanilla options
+/// grid: Megu's session actions flank the centred vanilla `Done`, and
+/// the layout toggle sits first on the left so [`pack_footer_buttons`]
+/// sheds trailing buttons before it at squeezed widths.
+fn settings_footer(ctx: &mut Ctx) {
+    let lang = ctx.lang;
+    let cx = ctx.w / 2;
+    let gap = 4;
+    // Vanilla's single 200×20 `Done`, centred on the 33px band.
     // Megu's session actions flank it inside the same band. Each button
     // is sized to its caption (+8 px of chrome, 100 px cap) and trailing
     // buttons drop off until the group fits the gutter beside Done, so
@@ -2255,8 +2271,13 @@ fn settings(ctx: &mut Ctx, active: SettingsTab) {
     // whenever the gutter could not hold seven uniform 64 px cells.
     let footer_y = ctx.h - OPT_FOOTER_H + (OPT_FOOTER_H - OPT_H) / 2;
     let side = cx - OPT_DONE_W / 2 - 8;
+    let toggle_label = match ctx.state.settings_layout_mode() {
+        SettingsLayoutMode::MeguTabbed => tr(lang, "Vanilla Grid", "バニラ表示"),
+        SettingsLayoutMode::VanillaOptionsGrid => tr(lang, "Tabs", "タブ表示"),
+    };
     let left = pack_footer_buttons(
         &[
+            (WidgetId::SettingsLayoutToggle, toggle_label, true),
             (WidgetId::SettingsMods, tr(lang, "Mod Packs", "Modとパック"), true),
             (WidgetId::SettingsAboutMegu, tr(lang, "About", "Megu情報"), true),
         ],
@@ -2311,6 +2332,101 @@ fn settings(ctx: &mut Ctx, active: SettingsTab) {
         tr(lang, "Done", "完了"),
         true,
     );
+}
+
+/// Vanilla 1.21.1 `OptionsScreen` (`options.title` + the two-column
+/// button grid): the `FOV` slider row over `150×20` sub-screen buttons.
+/// Entries open the matching [`SettingsTab`] editor — activation flips
+/// [`UiState::settings_layout`] back to [`SettingsLayoutMode::MeguTabbed`]
+/// so the tab content renders; the footer toggle returns here. `Done`
+/// keeps the shared footer's leave-settings semantics.
+fn settings_vanilla_options(ctx: &mut Ctx) {
+    let lang = ctx.lang;
+    let cx = ctx.w / 2;
+
+    // `options.title` on the same 33px header band the sub-screens use.
+    ctx.ctext(
+        cx,
+        (OPT_HEADER_H - 8) / 2,
+        1,
+        pal::TEXT,
+        tr(lang, "Options", "オプション"),
+    );
+
+    // Content sits between the header and footer bands; nothing here
+    // scrolls (the grid always fits — `active_menu_scroll_*` is inert in
+    // this mode).
+    let band_top = ctx.h - OPT_FOOTER_H;
+    let grid_x = cx - OPT_ROW_W / 2;
+    let mut y = OPT_HEADER_H + 10;
+
+    // `Options.fov` — the slider vanilla parks at the top of the options
+    // screen, full row width, `30..=110` degrees.
+    let fov = ctx.state.settings.fov_deg.clamp(30, 110);
+    let fov_frac = (f32::from(fov - 30)) / 80.0;
+    let fov_caption = opt_value(lang, "FOV", "視野角", fov);
+    if y + OPT_H <= band_top {
+        ctx.slider(
+            WidgetId::OptionsFov,
+            lr(grid_x, y, OPT_ROW_W, OPT_H),
+            fov_frac,
+            &fov_caption,
+        );
+    }
+    y += OPT_H + 10;
+
+    // Two columns of `150×20` buttons on the row rectangle's own metrics
+    // (`width/2 - 155` and `+5`), four rows of eight entries.
+    const GRID_GAP_Y: i32 = 8;
+    const GRID: &[(WidgetId, &str, &str)] = &[
+        (
+            WidgetId::OptionsGridTab(SettingsTab::Video),
+            "Video Settings",
+            "ビデオ設定",
+        ),
+        (
+            WidgetId::OptionsGridTab(SettingsTab::Audio),
+            "Music & Sounds",
+            "音楽とサウンド",
+        ),
+        (
+            WidgetId::OptionsGridTab(SettingsTab::Controls),
+            "Controls",
+            "操作設定",
+        ),
+        (
+            WidgetId::OptionsGridTab(SettingsTab::Language),
+            "Language",
+            "言語",
+        ),
+        (
+            WidgetId::OptionsGridTab(SettingsTab::Shaders),
+            "Shaders",
+            "シェーダー",
+        ),
+        (
+            WidgetId::OptionsGridTab(SettingsTab::Qol),
+            "Quality of Life",
+            "QoL設定",
+        ),
+        (
+            WidgetId::OptionsGridTab(SettingsTab::FairPlay),
+            "Fair Play",
+            "フェアプレイ",
+        ),
+        (WidgetId::SettingsMods, "Resource Packs", "リソースパック"),
+    ];
+    for (index, &(id, en, ja)) in GRID.iter().enumerate() {
+        let row = index / 2;
+        let col = index % 2;
+        let ry = y + row * (OPT_H + GRID_GAP_Y);
+        if ry + OPT_H > band_top {
+            break;
+        }
+        ctx.button(id, lr(grid_x + col * OPT_COL_ADVANCE, ry, OPT_W, OPT_H), tr(lang, en, ja), true);
+    }
+
+    settings_footer(ctx);
 }
 
 // ---------------------------------------------------------------------------
@@ -2883,18 +2999,19 @@ fn video_tab(ctx: &mut Ctx, y0: i32) {
         0.75,
     );
 
-    // `Options.menuBackgroundBlurriness()`.
+    // `Options.menuBackgroundBlurriness()` — the live `0..=10` int the
+    // `MenuBlur` pass set reads through `UiState::menu_blur_state`.
     opt_slider_row(
         ctx,
         row(11, 0),
-        OptSlot::Inert,
+        OptSlot::Live(WidgetId::VideoMenuBlur, SettingKey::VideoMenuBlur),
         &opt_value(
             lang,
             "Menu Background Blur",
             "メニューのぼかし",
-            5,
+            v.menu_background_blurriness,
         ),
-        0.5,
+        v.menu_blur_frac(),
     );
 
     // --- Megu extras, appended after one blank row ----------------------
@@ -4732,8 +4849,10 @@ struct HudStackGeom {
     stack_bottom: i32,
     /// Crafting-conflict switcher: `(label, rect)`.
     conflict: Option<(String, UiRect)>,
-    /// Drawn chat rows as `(text, y, width)`.
-    chat_rows: Vec<(String, i32, i32)>,
+    /// Drawn chat rows as `(text, y, width, trust badge)` — the badge
+    /// comes from [`UiState::chat_session`]'s log when it mirrors
+    /// `hud.chat_lines` one-to-one, else `None`.
+    chat_rows: Vec<(String, i32, i32, Option<ChatTrustBadge>)>,
     /// Chat row pitch — `ChatComponent.getLineHeight()`.
     chat_pitch: i32,
     /// Scroll-lock badge as `(label, y, width)`.
@@ -4908,9 +5027,20 @@ impl HudStackGeom {
             .max(0) as usize;
         let mut chat_top = i32::MAX;
         let mut chat_right = 0i32;
-        let mut chat_rows: Vec<(String, i32, i32)> = Vec::new();
+        let mut chat_rows: Vec<(String, i32, i32, Option<ChatTrustBadge>)> = Vec::new();
         let mut row = 0usize;
-        'messages: for line in hud.chat_lines.iter().rev().skip(scroll_off) {
+        // `ChatSession::chat_log` mirrors `hud.chat_lines` oldest-first;
+        // badges only attach while the two logs are the same length —
+        // a mismatched mirror would paint the wrong badge on a line.
+        let chat_log = state.chat_session.chat_log();
+        let badges_aligned = chat_log.len() == hud.chat_lines.len();
+        'messages: for (msg_index, line) in hud.chat_lines.iter().enumerate().rev().skip(scroll_off)
+        {
+            let badge = if badges_aligned {
+                chat_log.get(msg_index).map(|entry| entry.badge)
+            } else {
+                None
+            };
             // Newest row of the newest message first: rows stack upward.
             for wrapped in crate::draw::split_lines(line, window_px).into_iter().rev() {
                 if row >= visible_rows {
@@ -4941,7 +5071,7 @@ impl HudStackGeom {
                 let tw = text_width(&text, 1) as i32;
                 chat_top = chat_top.min(y - 1);
                 chat_right = chat_right.max(8 + tw);
-                chat_rows.push((text, y, tw));
+                chat_rows.push((text, y, tw, badge));
             }
         }
         // Scroll-lock badge in the freed bottom slot.
@@ -5908,6 +6038,17 @@ fn hud_experience(ctx: &mut Ctx, hud: &HudState) {
     }
 }
 
+/// Left-bar tint for a chat line's [`ChatTrustBadge`]: `Secure` green,
+/// `Modified` yellow, `NotSecure` gray; `System` lines get no bar.
+fn chat_badge_color(badge: ChatTrustBadge) -> Option<UiColor> {
+    match badge {
+        ChatTrustBadge::Secure => Some(pal::ACCENT),
+        ChatTrustBadge::Modified => Some(pal::WARNING),
+        ChatTrustBadge::NotSecure => Some(pal::TEXT_DIM),
+        ChatTrustBadge::System => None,
+    }
+}
+
 /// Bottom-left stack: actionbar, subtitles, conflict switcher, chat
 /// scrollback (+ scroll-lock badge), and the open chat/command input.
 fn hud_lower_stack(ctx: &mut Ctx, hud: &HudState, stack: &HudStackGeom) {
@@ -5922,7 +6063,7 @@ fn hud_lower_stack(ctx: &mut Ctx, hud: &HudState, stack: &HudStackGeom) {
     if let Some((label, r)) = &stack.conflict {
         ctx.btn(WidgetId::CraftConflictNext, *r, label);
     }
-    for (text, y, tw) in &stack.chat_rows {
+    for (text, y, tw, badge) in &stack.chat_rows {
         ctx.fill(
             2,
             y - 1,
@@ -5930,6 +6071,12 @@ fn hud_lower_stack(ctx: &mut Ctx, hud: &HudState, stack: &HudStackGeom) {
             stack.chat_pitch,
             UiColor::rgba(0, 0, 0, 110),
         );
+        // Vanilla `MessageSignature` trust badge: a subtle 2px left bar
+        // on every wrapped row of the line (Secure green, Modified
+        // yellow, NotSecure gray; System lines carry no bar).
+        if let Some(color) = (*badge).and_then(chat_badge_color) {
+            ctx.fill(2, y - 1, 2, stack.chat_pitch, color);
+        }
         ctx.text(4, *y, 1, pal::TEXT, text);
     }
     if let Some((badge, y, bw)) = &stack.chat_badge {
@@ -5965,6 +6112,18 @@ fn hud_chat_input(ctx: &mut Ctx, hud: &HudState, w: i32, h: i32) {
     ctx.text(4, box_y + 2, 1, pal::TEXT, &text);
     let caret_x = (4 + caret_px).min(2 + box_w - 3);
     ctx.fill(caret_x, box_y + 2, 1, 7, pal::TEXT);
+
+    // `ChatSession`'s `CommandSuggestions` state is the authoritative
+    // source: its `suggestion_rows()` window is vanilla `SuggestionsList`'s
+    // 10-row scroll window with the Tab-selected entry highlighted. The
+    // legacy `hud.chat_input.completions` popup stays as the fallback
+    // while the session has no candidates.
+    let session: &crate::state::ChatSession = &ctx.state.chat_session;
+    let (s_start, s_end) = session.suggestion_rows();
+    if s_end > s_start {
+        chat_session_suggestions_popup(ctx, session, s_start, s_end, w, box_y);
+        return;
+    }
     let rows = hud.chat_input.completions.len().min(10);
     if rows > 0 {
         let widest = hud
@@ -5990,6 +6149,52 @@ fn hud_chat_input(ctx: &mut Ctx, hud: &HudState, w: i32, h: i32) {
             write_hud_str(cand, 40, &mut ctx.hud_scratch);
             ctx.paint_hud_text(7, ry + 1, 1, pal::TEXT, pop_w - 10);
         }
+    }
+}
+
+/// Vanilla `SuggestionsList` popup for [`crate::state::ChatSession`]:
+/// the dark translucent `start..end` window (at most
+/// [`crate::state::CHAT_SUGGESTION_MAX_ROWS`] rows) stacked above the
+/// chat input bar, selected entry highlighted yellow.
+fn chat_session_suggestions_popup(
+    ctx: &mut Ctx,
+    session: &crate::state::ChatSession,
+    start: usize,
+    end: usize,
+    w: i32,
+    box_y: i32,
+) {
+    let candidates = &session.suggestions()[start..end];
+    let rows = candidates.len();
+    if rows == 0 {
+        return;
+    }
+    let widest = candidates
+        .iter()
+        .map(|cand| crate::draw::text_width(&hud_str(cand, 40), 1) as i32)
+        .max()
+        .unwrap_or(0);
+    let pop_w = (widest + 8).min(w - 8);
+    let pop_h = rows as i32 * 10 + 2;
+    let pop_y = (box_y - 2 - pop_h).max(2);
+    let selected = session.selected_suggestion();
+    ctx.fill(4, pop_y, pop_w, pop_h, UiColor::rgba(8, 10, 14, 220));
+    ctx.border(4, pop_y, pop_w, pop_h, pal::PANEL_BORDER);
+    for (i, cand) in candidates.iter().enumerate() {
+        let ry = pop_y + 1 + i as i32 * 10;
+        let is_selected = selected == Some(start + i);
+        if is_selected {
+            ctx.fill(5, ry, pop_w - 2, 10, UiColor::rgba(255, 255, 85, 48));
+        }
+        ctx.hud_scratch.clear();
+        write_hud_str(cand, 40, &mut ctx.hud_scratch);
+        ctx.paint_hud_text(
+            7,
+            ry + 1,
+            1,
+            if is_selected { pal::WARNING } else { pal::TEXT },
+            pop_w - 10,
+        );
     }
 }
 
@@ -6796,7 +7001,7 @@ pub fn hud_occupied_rects_into(state: &UiState, width: u32, height: u32, rects: 
         if let Some((_, r)) = &stack.conflict {
             add(r.x, r.y, r.w as i32, r.h as i32);
         }
-        for (_, y, tw) in &stack.chat_rows {
+        for (_, y, tw, _) in &stack.chat_rows {
             add(2, y - 1, tw + 6, stack.chat_pitch);
         }
         // Scroll-lock badge in the freed bottom slot (`hud()` mirror).
@@ -8806,5 +9011,191 @@ mod tests {
             uncovered.iter().map(|c| *c as u32).collect::<Vec<_>>(),
             offenders
         );
+    }
+
+    // -------------------------------------------------------------------
+    // Vanilla 1.21.1 OptionsScreen grid + ChatSession popup pins.
+    // -------------------------------------------------------------------
+
+    /// The vanilla grid emits the FOV slider, all seven sub-screen
+    /// buttons, Resource Packs, Done, and the layout toggle — with no
+    /// tab-strip ids and no overlapping or truncated widgets — in both
+    /// locales at 800x480 and 1280x720.
+    #[test]
+    fn vanilla_options_grid_layout_is_clean_both_locales() {
+        for lang in [UiLang::En, UiLang::Ja] {
+            for (w, h) in [(800u32, 480u32), (1280u32, 720u32)] {
+                let mut ui = menu_state(lang, Screen::Settings(SettingsTab::Video));
+                ui.settings_layout = SettingsLayoutMode::VanillaOptionsGrid;
+                let tag = format!("{lang:?} {w}x{h}");
+                let (draw, regions) = layout_screen(&ui, w, h);
+                let texts: Vec<&str> = draw
+                    .commands
+                    .iter()
+                    .filter_map(|c| match c {
+                        UiCommand::Text { text, .. } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(
+                    texts.iter().any(|t| *t == "Options" || *t == "オプション"),
+                    "{tag}: missing options.title header in {texts:?}"
+                );
+                for id in [
+                    WidgetId::OptionsFov,
+                    WidgetId::SettingsDone,
+                    WidgetId::SettingsLayoutToggle,
+                    WidgetId::SettingsMods,
+                ] {
+                    assert!(
+                        regions.iter().any(|r| r.id == id),
+                        "{tag}: missing {id:?} region"
+                    );
+                }
+                for tab in SettingsTab::ALL {
+                    let id = WidgetId::OptionsGridTab(tab);
+                    assert!(
+                        regions.iter().any(|r| r.id == id),
+                        "{tag}: missing grid entry {id:?}"
+                    );
+                }
+                // The tab strip must not render in grid mode.
+                for tab_id in [
+                    WidgetId::TabVideo,
+                    WidgetId::TabAudio,
+                    WidgetId::TabShaders,
+                    WidgetId::TabQol,
+                    WidgetId::TabFairPlay,
+                    WidgetId::TabLanguage,
+                    WidgetId::TabControls,
+                ] {
+                    assert!(
+                        !regions.iter().any(|r| r.id == tab_id),
+                        "{tag}: tab-strip {tab_id:?} leaked into grid mode"
+                    );
+                }
+                // Grid widgets never overlap each other.
+                let grid_rects: Vec<UiRect> = regions
+                    .iter()
+                    .filter(|r| {
+                        matches!(
+                            r.id,
+                            WidgetId::OptionsFov | WidgetId::OptionsGridTab(_)
+                        )
+                    })
+                    .map(|r| r.rect)
+                    .collect();
+                for (i, a) in grid_rects.iter().enumerate() {
+                    for b in &grid_rects[i + 1..] {
+                        assert!(
+                            !a.intersects(*b),
+                            "{tag}: grid widgets overlap: {a:?} vs {b:?}"
+                        );
+                    }
+                }
+                assert!(
+                    truncated_widget_labels(&ui, w, h).is_empty(),
+                    "{tag}: truncated labels: {:?}",
+                    truncated_widget_labels(&ui, w, h)
+                );
+            }
+        }
+    }
+
+    /// `ChatSession::suggestion_rows()` drives the vanilla
+    /// `SuggestionsList` popup: a dark translucent row stack above the
+    /// input bar with the Tab-selected entry highlighted yellow.
+    #[test]
+    fn chat_session_suggestions_popup_renders_selected_row() {
+        let mut ui = UiState::new();
+        ui.navigate(Screen::InGameHud);
+        ui.hud.chat_input.open = true;
+        ui.hud.chat_input.text = "/gam".to_string();
+        let extras = vec!["/gamma".to_string(), "/gamemode".to_string()];
+        ui.chat_session.set_text("/gam".to_string());
+        ui.chat_session.refresh_suggestions(&[], &extras);
+        // Common prefix equals the token, so Tab cycles to the first
+        // candidate and marks it selected.
+        ui.chat_session.tab(true, &[], &extras);
+        let (start, end) = ui.chat_session.suggestion_rows();
+        assert!(end > start, "expected visible suggestion rows");
+        assert!(ui.chat_session.selected_suggestion().is_some());
+        let (draw, _) = layout_screen(&ui, 800, 480);
+        let texts: Vec<&str> = draw
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                UiCommand::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|t| t.contains("/gamma")),
+            "suggestion popup missing /gamma in {texts:?}"
+        );
+        // The selected row's yellow highlight is the popup's signature
+        // fill — the legacy grey selection tint must not appear.
+        let yellow = UiColor::rgba(255, 255, 85, 48);
+        assert!(
+            draw.commands.iter().any(|c| matches!(
+                c,
+                UiCommand::FillRect { color, .. } if *color == yellow
+            )),
+            "selected suggestion row is not highlighted"
+        );
+        // No session candidates -> the legacy completions path stays
+        // available for hosts that still feed `hud.chat_input`.
+        let mut bare = UiState::new();
+        bare.navigate(Screen::InGameHud);
+        bare.hud.chat_input.open = true;
+        bare.hud.chat_input.text = "/x".to_string();
+        bare.hud.chat_input.completions = vec!["/xyz".to_string()];
+        let (draw2, _) = layout_screen(&bare, 800, 480);
+        assert!(draw2.commands.iter().any(|c| matches!(
+            c,
+            UiCommand::Text { text, .. } if text.contains("/xyz")
+        )));
+    }
+
+    /// Trust badges ride `HudStackGeom::chat_rows` only while the
+    /// `ChatSession` log mirrors `hud.chat_lines`; a mismatched mirror
+    /// must not paint wrong badges.
+    #[test]
+    fn chat_trust_badge_bars_track_the_session_log() {
+        let mut ui = UiState::new();
+        ui.navigate(Screen::InGameHud);
+        ui.hud.chat_lines = vec!["<Steve> hi".to_string(), "raw line".to_string()];
+        ui.chat_session
+            .push_chat_line("<Steve> hi", ChatTrustBadge::Secure);
+        ui.chat_session
+            .push_chat_line("raw line", ChatTrustBadge::NotSecure);
+        let (draw, _) = layout_screen(&ui, 800, 480);
+        // Secure -> accent bar, NotSecure -> dim bar: two distinct 2px
+        // fills at the chat stack's left edge.
+        let bar_colors: Vec<UiColor> = draw
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                UiCommand::FillRect { rect, color, .. }
+                    if rect.w == 2 && rect.x == 2 =>
+                {
+                    Some(*color)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            bar_colors.contains(&pal::ACCENT) && bar_colors.contains(&pal::TEXT_DIM),
+            "trust badge bars missing: {bar_colors:?}"
+        );
+        // Misaligned mirror: a chat_lines entry with no session entry
+        // drops every badge rather than guessing.
+        ui.hud.chat_lines.push("extra".to_string());
+        let (draw2, _) = layout_screen(&ui, 800, 480);
+        assert!(!draw2.commands.iter().any(|c| matches!(
+            c,
+            UiCommand::FillRect { rect, color, .. }
+                if rect.w == 2 && rect.x == 2 && *color == pal::ACCENT
+        )));
     }
 }

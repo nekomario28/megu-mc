@@ -159,6 +159,21 @@ impl SettingsTab {
     }
 }
 
+/// Which chrome [`Screen::Settings`] paints. The vanilla layout is the
+/// shipped 1.21.1 `OptionsScreen` — an FOV slider over a two-column grid
+/// of sub-screen buttons; the Megu layout is the compact seven-tab strip
+/// that hosts the same per-tab editors.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsLayoutMode {
+    /// Vanilla `OptionsScreen` grid; grid entries open the matching
+    /// [`SettingsTab`] editor (which renders the tabbed chrome).
+    VanillaOptionsGrid,
+    /// Megu's tab strip — the default and the layout every settings
+    /// content test pins.
+    #[default]
+    MeguTabbed,
+}
+
 /// The top-level screen the UI is showing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Screen {
@@ -355,6 +370,10 @@ pub const RAM_BUDGET_STEP_MIB: u32 = 512;
 /// Fallback total host RAM (MiB) when `megu_core::sys_metrics` cannot
 /// detect it (tests, unknown platforms).
 pub const DEFAULT_HOST_TOTAL_RAM_MIB: u32 = 8192;
+/// Vanilla `Options.menuBackgroundBlurriness` bounds: the shipped
+/// `options.txt` value is `5` inside the `0..=10` int range.
+pub const MENU_BLUR_BLURRINESS_DEFAULT: u32 = 5;
+pub const MENU_BLUR_BLURRINESS_MAX: u32 = 10;
 
 /// Total host RAM in MiB via `megu_core::sys_metrics`, falling back to
 /// [`DEFAULT_HOST_TOTAL_RAM_MIB`] when the platform probe reports
@@ -461,6 +480,11 @@ pub struct VideoSettings {
     /// fallback). Bounds the [`Self::ram_budget_mib`] slider; not a
     /// persisted setting.
     pub host_total_ram_mib: u32,
+    /// Vanilla `Options.menuBackgroundBlurriness` — the `0..=10` int
+    /// option `GameRenderer.processBlurEffect` feeds to the blur
+    /// post-chain's `Radius` uniform. `0` disables the menu-background
+    /// blur; the shipped default is `5`.
+    pub menu_background_blurriness: u32,
 }
 
 impl Default for VideoSettings {
@@ -484,6 +508,7 @@ impl Default for VideoSettings {
             lazy_catchup_gameplay: false,
             ram_budget_mib: 0,
             host_total_ram_mib: detect_host_total_ram_mib(),
+            menu_background_blurriness: MENU_BLUR_BLURRINESS_DEFAULT,
         }
     }
 }
@@ -572,6 +597,28 @@ impl VideoSettings {
         } else {
             size
         }
+    }
+
+    /// Slider fraction `0.0..=1.0` for [`Self::menu_background_blurriness`]
+    /// across the vanilla `0..=10` int range.
+    pub fn menu_blur_frac(&self) -> f32 {
+        (self.menu_background_blurriness.min(MENU_BLUR_BLURRINESS_MAX) as f32
+            / MENU_BLUR_BLURRINESS_MAX as f32)
+            .clamp(0.0, 1.0)
+    }
+
+    /// Snap a slider fraction `0.0..=1.0` onto the `0..=10` stop grid.
+    pub fn set_menu_blur_frac(&mut self, frac: f32) {
+        self.menu_background_blurriness = (frac.clamp(0.0, 1.0)
+            * MENU_BLUR_BLURRINESS_MAX as f32)
+            .round() as u32;
+    }
+
+    /// Arrow-key step for [`Self::menu_background_blurriness`]: `dir`
+    /// moves one stop inside `0..=10`.
+    pub fn menu_blur_step(&self, dir: i32) -> u32 {
+        (self.menu_background_blurriness as i32 + dir)
+            .clamp(0, MENU_BLUR_BLURRINESS_MAX as i32) as u32
     }
 }
 
@@ -1331,6 +1378,8 @@ pub enum SettingKey {
     VideoDirectionalShadowGameplay,
     VideoLazyCatchupGameplay,
     VideoRamBudget,
+    /// Vanilla `Options.menuBackgroundBlurriness` (`0..=10`).
+    VideoMenuBlur,
     DisplayFullscreen,
     DisplayInvertY,
     DisplayGamma,
@@ -1432,6 +1481,10 @@ impl SettingsTransaction {
                 current.video.lazy_catchup_gameplay == opened.video.lazy_catchup_gameplay
             }
             K::VideoRamBudget => current.video.ram_budget_mib == opened.video.ram_budget_mib,
+            K::VideoMenuBlur => {
+                current.video.menu_background_blurriness
+                    == opened.video.menu_background_blurriness
+            }
             K::DisplayFullscreen => current.fullscreen == opened.fullscreen,
             K::DisplayInvertY => current.mouse_invert_y == opened.mouse_invert_y,
             K::DisplayGamma => current.gamma_pct == opened.gamma_pct,
@@ -1557,6 +1610,10 @@ impl SettingsTransaction {
                 current.video.lazy_catchup_gameplay = opened.video.lazy_catchup_gameplay
             }
             K::VideoRamBudget => current.video.ram_budget_mib = opened.video.ram_budget_mib,
+            K::VideoMenuBlur => {
+                current.video.menu_background_blurriness =
+                    opened.video.menu_background_blurriness
+            }
             K::DisplayFullscreen => current.fullscreen = opened.fullscreen,
             K::DisplayInvertY => current.mouse_invert_y = opened.mouse_invert_y,
             K::DisplayGamma => current.gamma_pct = opened.gamma_pct,
@@ -2812,6 +2869,24 @@ pub enum WidgetId {
     VideoDirectionalShadowGameplay,
     VideoLazyCatchupGameplay,
     VideoRamBudget,
+    /// Vanilla `Options.menuBackgroundBlurriness` slider on the Video
+    /// tab — drives [`VideoSettings::menu_background_blurriness`]
+    /// (`0..=10`) through `OptSlot::Live(WidgetId::VideoMenuBlur,
+    /// SettingKey::VideoMenuBlur)`.
+    VideoMenuBlur,
+    /// Vanilla `OptionsScreen`'s `FOV` slider, painted by the
+    /// [`SettingsLayoutMode::VanillaOptionsGrid`] chrome. Click maps x
+    /// onto the `30..=110` degree track [`UiSettings::fov_deg`] already
+    /// clamps to.
+    OptionsFov,
+    /// One button of the vanilla options grid; the payload is the
+    /// [`SettingsTab`] editor it opens (the grid switches to
+    /// [`SettingsLayoutMode::MeguTabbed`] so the sub-screen content
+    /// renders).
+    OptionsGridTab(SettingsTab),
+    /// Footer toggle flipping [`UiState::settings_layout`] between the
+    /// vanilla options grid and the Megu tab strip.
+    SettingsLayoutToggle,
     // Settings session toolbar (mistake-proof undo/redo/discard/reset)
     SettingsUndo,
     SettingsRedo,
@@ -2963,6 +3038,8 @@ impl WidgetId {
                 | Self::VideoClouds
                 | Self::VideoEntityShadows
                 | Self::VideoRamBudget
+                | Self::VideoMenuBlur
+                | Self::OptionsFov
                 | Self::QolBuiltin(_)
                 | Self::CompactDebugHudSegment(_)
                 | Self::ShadersEnabled
@@ -3500,6 +3577,11 @@ pub struct UiState {
     pub nav_stack: Vec<Screen>,
     /// All player-facing settings.
     pub settings: UiSettings,
+    /// Which chrome [`Screen::Settings`] paints — the vanilla 1.21.1
+    /// options grid or Megu's tab strip. A session-local view choice,
+    /// deliberately outside [`UiSettings`] so it never enters the
+    /// undo/dirty snapshot.
+    pub settings_layout: SettingsLayoutMode,
     /// Selected binding row while waiting for a physical key press.
     pub capturing_key_binding: Option<usize>,
     /// GUI scale: `0` = auto (`height/270`, clamped `1..=4`), else fixed.
@@ -3667,6 +3749,7 @@ impl Default for UiState {
             screen: Screen::Title,
             nav_stack: Vec::new(),
             settings: UiSettings::default(),
+            settings_layout: SettingsLayoutMode::default(),
             capturing_key_binding: None,
             ui_scale: 0,
             modal: None,
@@ -3924,6 +4007,30 @@ impl UiState {
     /// `true` when anything in the session differs from the snapshot.
     pub fn is_session_dirty(&self) -> bool {
         self.settings != self.settings_tx.opened_snapshot
+    }
+
+    /// The [`Screen::Settings`] chrome to paint this frame.
+    pub fn settings_layout_mode(&self) -> SettingsLayoutMode {
+        self.settings_layout
+    }
+
+    /// Inputs for the vanilla `GameRenderer.processBlurEffect` decision,
+    /// as `(menu_screen_open, menu_background_blurriness)`:
+    ///
+    /// * `menu_screen_open` is `true` while any non-HUD screen (or an
+    ///   open modal over one) owns the frame — the in-game HUD, chat
+    ///   input and overlays never blur, matching vanilla where blur only
+    ///   runs behind `Screen`s.
+    /// * the second element is the raw
+    ///   [`VideoSettings::menu_background_blurriness`] option (`0..=10`);
+    ///   the GPU side multiplies by zero-check / adapter scaling inside
+    ///   `client_gpu::menu_blur`.
+    ///
+    /// `window.rs`/`renderer.rs` poll this once per frame and drive the
+    /// `MenuBlur` pass set identically to vanilla.
+    pub fn menu_blur_state(&self) -> (bool, u32) {
+        let menu_open = self.modal.is_some() || self.screen != Screen::InGameHud;
+        (menu_open, self.settings.video.menu_background_blurriness)
     }
 
     /// Begin (or restart) a settings session: snapshot the current
@@ -4351,6 +4458,13 @@ impl UiState {
     }
 
     fn active_menu_scroll_mut(&mut self) -> Option<&mut usize> {
+        // The vanilla options grid has no scrolling list — the wheel is
+        // inert there instead of moving an invisible tab offset.
+        if self.settings_layout == SettingsLayoutMode::VanillaOptionsGrid
+            && matches!(self.screen, Screen::Settings(_))
+        {
+            return None;
+        }
         match self.screen {
             Screen::Settings(tab) => Some(match tab {
                 SettingsTab::Video => &mut self.menu_scroll.settings_video,
@@ -4382,6 +4496,11 @@ impl UiState {
     /// keeps the wheel from both stranding the bottom row under the footer
     /// and scrolling into empty space.
     pub fn active_menu_scroll_limit(&self, logical_w: i32, logical_h: i32) -> usize {
+        if self.settings_layout == SettingsLayoutMode::VanillaOptionsGrid
+            && matches!(self.screen, Screen::Settings(_))
+        {
+            return 0;
+        }
         if let Screen::Settings(tab) = self.screen {
             let footer_top = logical_h - OPT_FOOTER_H;
             return (self.settings_list_bottom(tab, logical_h) - footer_top).max(0) as usize;
@@ -5501,6 +5620,52 @@ impl UiState {
             WidgetId::TabFairPlay => self.select_tab(SettingsTab::FairPlay),
             WidgetId::TabLanguage => self.select_tab(SettingsTab::Language),
             WidgetId::TabControls => self.select_tab(SettingsTab::Controls),
+            WidgetId::OptionsGridTab(tab) => {
+                // Vanilla `OptionsScreen` sub-screen buttons: the grid
+                // entry opens that category's editor, which is the
+                // tabbed chrome — the footer toggle returns to the grid.
+                self.settings_layout = SettingsLayoutMode::MeguTabbed;
+                self.select_tab(tab)
+            }
+            WidgetId::SettingsLayoutToggle => {
+                self.settings_layout = match self.settings_layout {
+                    SettingsLayoutMode::VanillaOptionsGrid => {
+                        SettingsLayoutMode::MeguTabbed
+                    }
+                    SettingsLayoutMode::MeguTabbed => {
+                        SettingsLayoutMode::VanillaOptionsGrid
+                    }
+                };
+                Vec::new()
+            }
+            WidgetId::OptionsFov => {
+                // Slider click: map x onto the 30..=110 degree track.
+                let frac = ((x - rect.x) as f32 / rect.w.max(1) as f32).clamp(0.0, 1.0);
+                let deg = (30.0 + frac * 80.0).round() as u16;
+                let prior = self.settings.clone();
+                self.settings.set_fov_deg(deg);
+                if self.settings == prior {
+                    Vec::new()
+                } else {
+                    self.push_settings_undo(prior);
+                    vec![UiAction::SettingsChanged]
+                }
+            }
+            WidgetId::VideoMenuBlur => {
+                // Slider click: map x onto the vanilla 0..=10 int stops.
+                let frac = ((x - rect.x) as f32 / rect.w.max(1) as f32).clamp(0.0, 1.0);
+                let prior = self.settings.clone();
+                self.settings
+                    .video
+                    .set_menu_blur_frac(frac);
+                self.settings.video.preset = VideoPreset::Custom;
+                if self.settings == prior {
+                    Vec::new()
+                } else {
+                    self.push_settings_undo(prior);
+                    vec![UiAction::SettingsChanged]
+                }
+            }
             WidgetId::ControlKey(index) => {
                 self.capturing_key_binding = (index < 17).then_some(index);
                 Vec::new()
@@ -5909,6 +6074,28 @@ impl UiState {
                 } else {
                     v.ram_budget_mib = next;
                     v.preset = VideoPreset::Custom;
+                    true
+                }
+            }
+            WidgetId::VideoMenuBlur => {
+                let v = &mut self.settings.video;
+                let next = v.menu_blur_step(dir);
+                if next == v.menu_background_blurriness {
+                    false
+                } else {
+                    v.menu_background_blurriness = next;
+                    v.preset = VideoPreset::Custom;
+                    true
+                }
+            }
+            WidgetId::OptionsFov => {
+                // Vanilla `Options.fov` arrow step is one degree.
+                let next = self.settings.fov_deg as i32 + dir;
+                let next = next.clamp(30, 110) as u16;
+                if next == self.settings.fov_deg {
+                    false
+                } else {
+                    self.settings.set_fov_deg(next);
                     true
                 }
             }
@@ -7380,6 +7567,101 @@ mod chat_session_tests {
     fn chat_session_via_ui_state_field_exists() {
         let ui = UiState::new();
         assert!(ui.chat_session.text().is_empty());
+    }
+
+    #[test]
+    fn menu_blur_state_reports_screen_and_option() {
+        let mut ui = UiState::new();
+        // The in-game HUD never blurs; the raw 0..=10 option rides along.
+        assert_eq!(
+            ui.menu_blur_state(),
+            (false, MENU_BLUR_BLURRINESS_DEFAULT)
+        );
+        ui.settings.video.menu_background_blurriness = 7;
+        assert_eq!(ui.menu_blur_state(), (false, 7));
+        // Any non-HUD screen counts as a menu screen, vanilla-style.
+        ui.navigate(Screen::Settings(SettingsTab::Video));
+        assert_eq!(ui.menu_blur_state(), (true, 7));
+        ui.navigate(Screen::Pause);
+        assert_eq!(ui.menu_blur_state(), (true, 7));
+        // A modal over the HUD still counts as a menu screen.
+        ui.navigate(Screen::InGameHud);
+        ui.modal = Some(UiModal::ConfirmResetDefaults);
+        assert_eq!(ui.menu_blur_state(), (true, 7));
+        ui.modal = None;
+        assert_eq!(ui.menu_blur_state(), (false, 7));
+    }
+
+    #[test]
+    fn settings_layout_toggle_and_vanilla_grid_activation() {
+        let mut ui = UiState::new();
+        ui.navigate(Screen::Settings(SettingsTab::Video));
+        // MeguTabbed stays the default so every existing tab test holds.
+        assert_eq!(
+            ui.settings_layout_mode(),
+            SettingsLayoutMode::MeguTabbed
+        );
+        let rect = UiRect::new(0, 0, 100, 20);
+        // The footer toggle flips to the vanilla grid and back.
+        ui.activate(WidgetId::SettingsLayoutToggle, 0, 0, rect);
+        assert_eq!(
+            ui.settings_layout_mode(),
+            SettingsLayoutMode::VanillaOptionsGrid
+        );
+        // A grid entry opens that category's editor in tabbed chrome.
+        ui.activate(
+            WidgetId::OptionsGridTab(SettingsTab::Audio),
+            0,
+            0,
+            rect,
+        );
+        assert_eq!(
+            ui.settings_layout_mode(),
+            SettingsLayoutMode::MeguTabbed
+        );
+        assert_eq!(ui.screen, Screen::Settings(SettingsTab::Audio));
+        // And the toggle returns to the grid.
+        ui.activate(WidgetId::SettingsLayoutToggle, 0, 0, rect);
+        assert_eq!(
+            ui.settings_layout_mode(),
+            SettingsLayoutMode::VanillaOptionsGrid
+        );
+    }
+
+    #[test]
+    fn vanilla_options_grid_sliders_drive_fov_and_menu_blur() {
+        let mut ui = UiState::new();
+        ui.navigate(Screen::Settings(SettingsTab::Video));
+        ui.settings.fov_deg = 70;
+        ui.settings.video.menu_background_blurriness = 5;
+        let rect = UiRect::new(0, 0, 100, 20);
+        // Slider clicks map x onto the vanilla tracks: FOV 30..=110,
+        // menu blur 0..=10.
+        ui.activate(WidgetId::OptionsFov, 50, 0, rect);
+        assert_eq!(ui.settings.fov_deg, 70);
+        ui.activate(WidgetId::OptionsFov, 0, 0, rect);
+        assert_eq!(ui.settings.fov_deg, 30);
+        ui.activate(WidgetId::OptionsFov, 100, 0, rect);
+        assert_eq!(ui.settings.fov_deg, 110);
+        ui.activate(WidgetId::VideoMenuBlur, 50, 0, rect);
+        assert_eq!(ui.settings.video.menu_background_blurriness, 5);
+        ui.activate(WidgetId::VideoMenuBlur, 100, 0, rect);
+        assert_eq!(ui.settings.video.menu_background_blurriness, 10);
+        assert_eq!(ui.settings.video.preset, VideoPreset::Custom);
+        // Arrow-key adjust steps one degree / one blur stop, clamped.
+        ui.adjust(WidgetId::OptionsFov, 1);
+        assert_eq!(ui.settings.fov_deg, 110);
+        ui.adjust(WidgetId::OptionsFov, -1);
+        assert_eq!(ui.settings.fov_deg, 109);
+        ui.adjust(WidgetId::VideoMenuBlur, -1);
+        assert_eq!(ui.settings.video.menu_background_blurriness, 9);
+        // Both edits undo through the shared settings history.
+        assert!(!ui.settings_tx.undo_stack.is_empty());
+        while !ui.settings_tx.undo_stack.is_empty() {
+            ui.undo_settings();
+        }
+        assert_eq!(ui.settings.fov_deg, 70);
+        assert_eq!(ui.settings.video.menu_background_blurriness, 5);
     }
 }
 
