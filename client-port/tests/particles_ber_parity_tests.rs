@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
 use megu_client_mesh::ber_instancing::{
-    build_ber_mesh, build_extended_ber_mesh, BerBellMount, BerChestKind, BerDyeColor, BerSkullKind,
+    build_ber_mesh, build_extended_ber_mesh, moving_piston_offset_blocks, sign_text_metrics,
+    BerBellMount, BerChestKind, BerDyeColor, BerSkullKind,
     VanillaBerExtendedKind, VanillaBerExtendedState, VanillaBerFacing, VanillaLevelParticleBurst,
     VanillaParticleKind, VanillaParticlePayload, VanillaParticlePayloadKind, VanillaParticleWorld,
     MAX_VANILLA_PARTICLES, PROTOCOL767_PARTICLE_COUNT, PROTOCOL767_PARTICLE_KINDS,
@@ -1588,4 +1589,214 @@ fn entity_effect_payload_decodes_rgb_and_keeps_alpha_raw() {
     );
     assert_eq!(particle.color[2], 0.0);
     assert_eq!(particle.color[3], 0.25, "alpha is never gamma-encoded");
+}
+
+#[test]
+fn sign_text_metrics_match_the_vanilla_board_constants() {
+    // `ghn` (standing/wall): lineHeight 10, width budget 90, board scale 2/3.
+    let standing = sign_text_metrics(false);
+    assert_eq!(standing.line_height_px, 10.0);
+    assert_eq!(standing.max_width_px, 90.0);
+    assert!((standing.px_to_block - 0.015625 * (2.0 / 3.0)).abs() < 1e-7);
+    assert!((standing.board_scale - 2.0 / 3.0).abs() < 1e-6);
+    assert_eq!(standing.plane_offset, [0.0, -0.32, 0.073]);
+
+    // `ghj` (hanging): lineHeight 9, width budget 60, board scale 1.0.
+    let hanging = sign_text_metrics(true);
+    assert_eq!(hanging.line_height_px, 9.0);
+    assert_eq!(hanging.max_width_px, 60.0);
+    assert!((hanging.px_to_block - 0.015625 * 0.9).abs() < 1e-7);
+    assert_eq!(hanging.board_scale, 1.0);
+    assert_eq!(hanging.plane_offset, [0.0, -0.32, 0.073]);
+}
+
+#[test]
+fn sign_text_boards_emit_front_and_back_carriers_with_dye_and_glow() {
+    let mesh = build_extended_ber_mesh(
+        VanillaBerExtendedKind::Sign,
+        VanillaBerExtendedState::SignText {
+            wall: false,
+            hanging: false,
+            glowing: false,
+            facing_yaw: 0.0,
+            dye: BerDyeColor::Blue,
+            front_lines: 4,
+            back_lines: 2,
+        },
+    );
+    let tint = BerDyeColor::Blue.tint_index();
+    let carriers: Vec<_> = mesh
+        .quads
+        .iter()
+        .filter(|quad| quad.tint_index == tint)
+        .collect();
+    // One carrier per non-empty side.
+    assert_eq!(carriers.len(), 2, "front+back text carriers expected");
+
+    let metrics = sign_text_metrics(false);
+    let width = (metrics.max_width_px * metrics.px_to_block).min(0.56);
+    let front_height = 4.0 * metrics.line_height_px * metrics.px_to_block;
+    let back_height = 2.0 * metrics.line_height_px * metrics.px_to_block;
+    for quad in &carriers {
+        let z = quad.positions[0][2];
+        let ys: Vec<f32> = quad.positions.iter().map(|p| p[1]).collect();
+        let height = ys.iter().cloned().fold(f32::NEG_INFINITY, f32::max)
+            - ys.iter().cloned().fold(f32::INFINITY, f32::min);
+        if (z - 0.547).abs() < 1e-4 {
+            // Front carrier faces +z on the board's front face.
+            assert!(quad.normal[2] > 0.9, "front carrier normal {:?}", quad.normal);
+            assert!((height - front_height).abs() < 1e-4, "front height {height}");
+        } else {
+            assert!((z - 0.453).abs() < 1e-4, "back carrier z {z}");
+            assert!(quad.normal[2] < -0.9, "back carrier normal {:?}", quad.normal);
+            assert!((height - back_height).abs() < 1e-4, "back height {height}");
+        }
+        let xs: Vec<f32> = quad.positions.iter().map(|p| p[0]).collect();
+        let quad_width = xs.iter().cloned().fold(f32::NEG_INFINITY, f32::max)
+            - xs.iter().cloned().fold(f32::INFINITY, f32::min);
+        assert!((quad_width - width).abs() < 1e-4, "carrier width {quad_width}");
+    }
+
+    // Glowing text rides the fullbright dye lane, not the plain dye tint.
+    let glow = build_extended_ber_mesh(
+        VanillaBerExtendedKind::Sign,
+        VanillaBerExtendedState::SignText {
+            wall: false,
+            hanging: false,
+            glowing: true,
+            facing_yaw: 0.0,
+            dye: BerDyeColor::Blue,
+            front_lines: 1,
+            back_lines: 0,
+        },
+    );
+    assert!(glow
+        .quads
+        .iter()
+        .any(|quad| quad.tint_index == 213 + BerDyeColor::Blue as i32));
+    assert!(!glow.quads.iter().any(|quad| quad.tint_index == tint));
+
+    // A wall sign keeps its bracket and still carries both text boards.
+    let wall = build_extended_ber_mesh(
+        VanillaBerExtendedKind::Sign,
+        VanillaBerExtendedState::SignText {
+            wall: true,
+            hanging: false,
+            glowing: false,
+            facing_yaw: 0.0,
+            dye: BerDyeColor::Red,
+            front_lines: 4,
+            back_lines: 4,
+        },
+    );
+    assert_eq!(
+        wall.quads
+            .iter()
+            .filter(|quad| quad.tint_index == BerDyeColor::Red.tint_index())
+            .count(),
+        2
+    );
+
+    // Empty sides emit no carrier at all.
+    let blank = build_extended_ber_mesh(
+        VanillaBerExtendedKind::Sign,
+        VanillaBerExtendedState::SignText {
+            wall: false,
+            hanging: false,
+            glowing: false,
+            facing_yaw: 0.0,
+            dye: BerDyeColor::White,
+            front_lines: 0,
+            back_lines: 0,
+        },
+    );
+    assert!(!blank
+        .quads
+        .iter()
+        .any(|quad| quad.tint_index == BerDyeColor::White.tint_index()));
+}
+
+#[test]
+fn moving_piston_head_offset_follows_the_vanilla_progress_curve() {
+    // `dsy.e(F)`: extending -> progress - 1, retracting -> 1 - progress.
+    for (progress, extending, expected_z) in [
+        (0.0, true, -1.0),
+        (0.5, true, -0.5),
+        (1.0, true, 0.0),
+        (0.0, false, 1.0),
+        (0.5, false, 0.5),
+        (1.0, false, 0.0),
+    ] {
+        let offset = moving_piston_offset_blocks(VanillaBerFacing::South, progress, extending);
+        assert!((offset[2] - expected_z).abs() < 1e-6, "{progress}/{extending}: {offset:?}");
+        assert_eq!(offset[0], 0.0);
+        assert_eq!(offset[1], 0.0);
+    }
+    // `dsy.a(F)` clamps only the upper bound.
+    let over = moving_piston_offset_blocks(VanillaBerFacing::South, 1.7, true);
+    assert_eq!(over, [0.0, 0.0, 0.0]);
+    let under = moving_piston_offset_blocks(VanillaBerFacing::South, -0.25, true);
+    assert!((under[2] - -1.25).abs() < 1e-6);
+
+    // Cardinal facings map the travel onto the right world axis.
+    assert_eq!(
+        moving_piston_offset_blocks(VanillaBerFacing::North, 0.5, true),
+        [0.0, 0.0, 0.5]
+    );
+    assert_eq!(
+        moving_piston_offset_blocks(VanillaBerFacing::East, 0.5, true),
+        [0.5, 0.0, 0.0]
+    );
+    assert_eq!(
+        moving_piston_offset_blocks(VanillaBerFacing::Up, 0.5, false),
+        [0.0, 0.5, 0.0]
+    );
+
+    // The emitted head plate rides the interpolated travel: at progress 0.5
+    // extending the plate sits centered on z = -0.5 along +z local space.
+    let mesh = |progress: f32| {
+        build_extended_ber_mesh(
+            VanillaBerExtendedKind::MovingPiston,
+            VanillaBerExtendedState::MovingPistonHead {
+                facing: VanillaBerFacing::South,
+                progress,
+                extending: true,
+                short_arm: false,
+                sticky: false,
+            },
+        )
+    };
+    let head_z = |m: &ExtrudedMesh| tint_extents(m, 91)[1][2];
+    let start = mesh(0.0);
+    let mid = mesh(0.5);
+    let end = mesh(1.0);
+    assert!(head_z(&start) < head_z(&mid));
+    assert!(head_z(&mid) < head_z(&end));
+    // Plate leading face: travel + 0.16 (plate depth).
+    assert_close(head_z(&mid), -0.5 + 0.16, 1e-4, "mid plate z");
+    assert_close(head_z(&end), 0.16, 1e-4, "end plate z");
+
+    // `short_arm` shortens only the rear arm, not the plate.
+    let long = build_extended_ber_mesh(
+        VanillaBerExtendedKind::MovingPiston,
+        VanillaBerExtendedState::MovingPistonHead {
+            facing: VanillaBerFacing::South,
+            progress: 1.0,
+            extending: true,
+            short_arm: false,
+            sticky: false,
+        },
+    );
+    let short = build_extended_ber_mesh(
+        VanillaBerExtendedKind::MovingPiston,
+        VanillaBerExtendedState::MovingPistonHead {
+            facing: VanillaBerFacing::South,
+            progress: 1.0,
+            extending: true,
+            short_arm: true,
+            sticky: true,
+        },
+    );
+    assert!(tint_extents(&long, 92)[0][2] < tint_extents(&short, 93)[0][2] - 0.2);
+    assert_eq!(head_z(&long), head_z(&short));
 }

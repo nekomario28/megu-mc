@@ -1424,6 +1424,20 @@ pub enum VanillaBerExtendedState {
     ShulkerBox { open_progress: f32, facing: VanillaBerFacing, dye: BerDyeColor },
     Bed { is_head: bool, facing: VanillaBerFacing, dye: BerDyeColor },
     Sign { wall: bool, hanging: bool, glowing: bool, facing_yaw: f32 },
+    /// `SignRenderer.renderSignText` (`ghn`/`ghj`): the wooden sign body of
+    /// [`Self::Sign`] plus the front/back text carrier quads. `dye` carries
+    /// the text colour; `glowing` selects the fullbright material lane.
+    /// `front_lines`/`back_lines` are the 0..=4 line counts used to size the
+    /// carrier quads — glyph metrics come from [`sign_text_metrics`].
+    SignText {
+        wall: bool,
+        hanging: bool,
+        glowing: bool,
+        facing_yaw: f32,
+        dye: BerDyeColor,
+        front_lines: u8,
+        back_lines: u8,
+    },
     Banner { wall: bool, sway_rad: f32, facing_yaw: f32, dye: BerDyeColor },
     Bell { mount: BerBellMount, facing: VanillaBerFacing, swing_rad: f32 },
     EnchantingTable { facing_yaw: f32, book_yaw_rad: f32, page_open: f32 },
@@ -1457,6 +1471,19 @@ pub enum VanillaBerExtendedState {
     TrialSpawner { spin_rad: f32, active: bool, ominous: bool, mob_scale: f32 },
     Vault { spin_rad: f32, active: bool, ominous: bool },
     MovingPiston { facing: VanillaBerFacing, sticky: bool, extension_progress: f32 },
+    /// `PistonMovingBlockEntity` + `PistonHeadRenderer` (`dsy`/`ghl`): the
+    /// moving head and arm at the bytecode-interpolated travel offset.
+    /// `progress` is the already frame-interpolated `dsy.a(partialTick)`
+    /// value (`Mth.lerp(partial, progressO, progress)` clamped to `<= 1.0`);
+    /// the facing offset is `step * (extending ? progress - 1 : 1 - progress)`
+    /// per `dsy.e(F)`. `short_arm` carries `PistonHeadBlock.SHORT`.
+    MovingPistonHead {
+        facing: VanillaBerFacing,
+        progress: f32,
+        extending: bool,
+        short_arm: bool,
+        sticky: bool,
+    },
     Skull { skull: BerSkullKind, wall: bool, yaw_deg: f32, jaw_open: f32 },
     ItemFrame { facing: VanillaBerFacing, glow: bool, rotation: u8 },
     BrewingStand { bottle_mask: u8 },
@@ -1476,7 +1503,7 @@ impl VanillaBerExtendedState {
             Self::Chest { .. } => VanillaBerExtendedKind::Chest,
             Self::ShulkerBox { .. } => VanillaBerExtendedKind::ShulkerBox,
             Self::Bed { .. } => VanillaBerExtendedKind::Bed,
-            Self::Sign { .. } => VanillaBerExtendedKind::Sign,
+            Self::Sign { .. } | Self::SignText { .. } => VanillaBerExtendedKind::Sign,
             Self::Banner { .. } => VanillaBerExtendedKind::Banner,
             Self::Bell { .. } => VanillaBerExtendedKind::Bell,
             Self::EnchantingTable { .. } => VanillaBerExtendedKind::EnchantingTable,
@@ -1491,7 +1518,7 @@ impl VanillaBerExtendedState {
             Self::BrushableGravel { .. } => VanillaBerExtendedKind::BrushableGravel,
             Self::TrialSpawner { .. } => VanillaBerExtendedKind::TrialSpawner,
             Self::Vault { .. } => VanillaBerExtendedKind::Vault,
-            Self::MovingPiston { .. } => VanillaBerExtendedKind::MovingPiston,
+            Self::MovingPiston { .. } | Self::MovingPistonHead { .. } => VanillaBerExtendedKind::MovingPiston,
             Self::Skull { .. } => VanillaBerExtendedKind::Skull,
             Self::ItemFrame { .. } => VanillaBerExtendedKind::ItemFrame,
             Self::BrewingStand { .. } => VanillaBerExtendedKind::BrewingStand,
@@ -1537,6 +1564,80 @@ impl From<VanillaBerState> for VanillaBerExtendedState {
             VanillaBerState::ShulkerBox { open_progress, facing } => Self::ShulkerBox { open_progress, facing, dye: BerDyeColor::Purple },
         }
     }
+}
+
+/// Vanilla sign text-board metrics from `SignRenderer.renderSignText`
+/// (`ghn` for standing/wall signs, `ghj` for hanging signs).
+///
+/// Font pixels convert to blocks at `0.015625 * c()` — `c()` is `2/3` for
+/// `ghn` and `0.9` for `ghj` — and the wooden board model itself is drawn at
+/// scale `b()` (`2/3` / `1.0`). `plane_offset` is the `exc(0, -0.32, 0.073)`
+/// translation `a(pose, front, offset)` applies between the board pose and
+/// the per-side text scale.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SignTextMetrics {
+    /// Vertical advance per text line in font pixels (`lineHeight`).
+    pub line_height_px: f32,
+    /// Vanilla per-line width budget in font pixels.
+    pub max_width_px: f32,
+    /// Font pixel → block scale, `0.015625 * c()`.
+    pub px_to_block: f32,
+    /// Board model scale `b()`.
+    pub board_scale: f32,
+    /// Text-plane offset `exc(0, -0.32, 0.073)` in the posed board frame.
+    pub plane_offset: [f32; 3],
+}
+
+/// [`SignTextMetrics`] for the standing/wall (`hanging == false`) or hanging
+/// (`hanging == true`) sign text board.
+pub fn sign_text_metrics(hanging: bool) -> SignTextMetrics {
+    if hanging {
+        SignTextMetrics {
+            line_height_px: 9.0,
+            max_width_px: 60.0,
+            px_to_block: 0.015625 * 0.9,
+            board_scale: 1.0,
+            plane_offset: [0.0, -0.32, 0.073],
+        }
+    } else {
+        SignTextMetrics {
+            line_height_px: 10.0,
+            max_width_px: 90.0,
+            px_to_block: 0.015625 * (2.0 / 3.0),
+            board_scale: 2.0 / 3.0,
+            plane_offset: [0.0, -0.32, 0.073],
+        }
+    }
+}
+
+/// `PistonMovingBlockEntity.b/c/d(F)` (`dsy`): the moving head's offset from
+/// the block-entity origin along `facing`, in block units.
+///
+/// `progress` is the frame-interpolated `dsy.a(partialTick)` result
+/// (`Mth.lerp(partial, progressO, progress)`; the bytecode clamps only the
+/// upper bound at `1.0`, so values below `0` are preserved). `dsy.e(F)`
+/// returns `progress - 1` while `extending` and `1 - progress` while
+/// retracting, multiplied by the facing step vector.
+pub fn moving_piston_offset_blocks(
+    facing: VanillaBerFacing,
+    progress: f32,
+    extending: bool,
+) -> [f32; 3] {
+    let p = if progress.is_finite() {
+        progress.min(1.0)
+    } else {
+        0.0
+    };
+    let travel = if extending { p - 1.0 } else { 1.0 - p };
+    let step = match facing {
+        VanillaBerFacing::North => [0.0, 0.0, -1.0],
+        VanillaBerFacing::South => [0.0, 0.0, 1.0],
+        VanillaBerFacing::East => [1.0, 0.0, 0.0],
+        VanillaBerFacing::West => [-1.0, 0.0, 0.0],
+        VanillaBerFacing::Up => [0.0, 1.0, 0.0],
+        VanillaBerFacing::Down => [0.0, -1.0, 0.0],
+    };
+    step.map(|v| v * travel)
 }
 
 /// Type-erased input accepted by the compatibility-preserving generic
@@ -1834,18 +1935,16 @@ pub fn build_extended_ber_mesh(kind: VanillaBerExtendedKind, state: VanillaBerEx
             ber_orient(&mut mesh, facing);
         }
         VanillaBerExtendedState::Sign { wall, hanging, glowing, facing_yaw } => {
+            ber_sign_body(&mut mesh, wall, hanging);
             let text = if glowing { 31 } else { 30 };
             ber_box(&mut mesh, [0.22, 0.42, 0.455], [0.78, 0.72, 0.545], text);
-            if hanging {
-                for x in [0.32, 0.66] {
-                    ber_part_z_chain(&mut mesh, x, 0.71, 0.92);
-                }
-            } else if wall {
-                ber_box(&mut mesh, [0.44, 0.49, 0.34], [0.56, 0.58, 0.455], 32);
-            } else {
-                ber_box(&mut mesh, [0.47, 0.05, 0.47], [0.53, 0.42, 0.53], 32);
-                ber_box(&mut mesh, [0.38, 0.03, 0.38], [0.62, 0.07, 0.62], 32);
-            }
+            ber_rotate_y(&mut mesh, ber_yaw(facing_yaw));
+        }
+        VanillaBerExtendedState::SignText { wall, hanging, glowing, facing_yaw, dye, front_lines, back_lines } => {
+            ber_sign_body(&mut mesh, wall, hanging);
+            let text = if glowing { 31 } else { 30 };
+            ber_box(&mut mesh, [0.22, 0.42, 0.455], [0.78, 0.72, 0.545], text);
+            ber_sign_text_boards(&mut mesh, hanging, dye, front_lines, back_lines, glowing);
             ber_rotate_y(&mut mesh, ber_yaw(facing_yaw));
         }
         VanillaBerExtendedState::Banner { wall, sway_rad, facing_yaw, dye } => {
@@ -2061,6 +2160,24 @@ pub fn build_extended_ber_mesh(kind: VanillaBerExtendedKind, state: VanillaBerEx
             ber_box(&mut mesh, [0.08, 0.08, head_z], [0.92, 0.92, head_z + 0.16], if sticky { 93 } else { 92 });
             ber_orient(&mut mesh, facing);
         }
+        VanillaBerExtendedState::MovingPistonHead { facing, progress, extending, short_arm, sticky } => {
+            // `dsy.a(F)/b(F)/c(F)/d(F)` + `ghl.a(dsy,...)`: the head and arm
+            // ride the interpolated `step * e(progress)` offset along facing.
+            // Geometry is authored in facing-local space (+z = facing) and
+            // shifted by that travel before `ber_orient` turns it; the
+            // facing-local travel is the South-axis component of
+            // [`moving_piston_offset_blocks`].
+            let plate_z = moving_piston_offset_blocks(VanillaBerFacing::South, progress, extending)[2];
+            let mut head = ExtrudedMesh::new();
+            // Head plate: 0.84 x 0.84 x 0.16 slab plus a rear arm reaching
+            // back toward the piston body; `short_arm` shortens the arm.
+            let arm_len = if short_arm { 0.20 } else { 0.50 };
+            ber_box(&mut head, [0.34, 0.34, plate_z - arm_len], [0.66, 0.66, plate_z], if sticky { 93 } else { 92 });
+            ber_box(&mut head, [0.08, 0.08, plate_z], [0.92, 0.92, plate_z + 0.16], 91);
+            ber_box(&mut head, [0.42, 0.42, plate_z + 0.16], [0.58, 0.58, plate_z + 0.20], 90);
+            mesh.append(&head);
+            ber_orient(&mut mesh, facing);
+        }
         VanillaBerExtendedState::Skull { skull, wall, yaw_deg, jaw_open } => {
             let base = match skull {
                 BerSkullKind::Player => 94,
@@ -2153,6 +2270,71 @@ pub fn build_extended_ber_mesh(kind: VanillaBerExtendedKind, state: VanillaBerEx
 fn ber_part_z_chain(mesh: &mut ExtrudedMesh, x: f32, y0: f32, y1: f32) {
     ber_box(mesh, [x - 0.012, y0, 0.47], [x + 0.012, (y0 + y1) * 0.5, 0.53], 32);
     ber_box(mesh, [x + 0.025 - 0.012, (y0 + y1) * 0.5, 0.47], [x + 0.025 + 0.012, y1, 0.53], 32);
+}
+
+/// The wooden sign body shared by [`VanillaBerExtendedState::Sign`] and
+/// [`VanillaBerExtendedState::SignText`]: post/base for standing signs, wall
+/// bracket for wall signs, and the hanging chains.
+fn ber_sign_body(mesh: &mut ExtrudedMesh, wall: bool, hanging: bool) {
+    if hanging {
+        for x in [0.32, 0.66] {
+            ber_part_z_chain(mesh, x, 0.71, 0.92);
+        }
+    } else if wall {
+        ber_box(mesh, [0.44, 0.49, 0.34], [0.56, 0.58, 0.455], 32);
+    } else {
+        ber_box(mesh, [0.47, 0.05, 0.47], [0.53, 0.42, 0.53], 32);
+        ber_box(mesh, [0.38, 0.03, 0.38], [0.62, 0.07, 0.62], 32);
+    }
+}
+
+/// Front and back text carrier quads for [`VanillaBerExtendedState::SignText`].
+///
+/// `SignRenderer.renderSignText` (`ghn`/`ghj`) draws each side's lines on a
+/// plane just proud of the board face: the pose chain is
+/// `translate(0.5, 0.75*b(), 0.5)` → `YP(-facing)` → per-side `a(pose, front,
+/// offset)` (`exc(0, -0.32, 0.073)` then `scale(0.015625*c, -0.015625*c,
+/// 0.015625*c)`). The rig's board is already authored in the 0..1 block frame
+/// facing +z, so the carrier is emitted directly on the board faces: front at
+/// `z = 0.547`, back at `z = 0.453`, each spanning the vanilla width budget
+/// clamped to the board and `lines * lineHeight` of vertical room centred on
+/// the board. `glowing` selects the fullbright dye lane (`213 + dye`, clear of
+/// the `BER_MAT_END_*` 210-212 block); plain text uses `dye.tint_index()`.
+fn ber_sign_text_boards(
+    mesh: &mut ExtrudedMesh,
+    hanging: bool,
+    dye: BerDyeColor,
+    front_lines: u8,
+    back_lines: u8,
+    glowing: bool,
+) {
+    let metrics = sign_text_metrics(hanging);
+    let tint = if glowing {
+        213 + dye as i32
+    } else {
+        dye.tint_index()
+    };
+    let width = (metrics.max_width_px * metrics.px_to_block).min(0.56);
+    let uv = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+    for (lines, z, front) in [
+        (front_lines.min(4), 0.547, true),
+        (back_lines.min(4), 0.453, false),
+    ] {
+        if lines == 0 {
+            continue;
+        }
+        let height = f32::from(lines) * metrics.line_height_px * metrics.px_to_block;
+        let y0 = 0.57 - height * 0.5;
+        let y1 = 0.57 + height * 0.5;
+        let x0 = 0.5 - width * 0.5;
+        let x1 = 0.5 + width * 0.5;
+        let points = if front {
+            [[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]]
+        } else {
+            [[x0, y0, z], [x0, y1, z], [x1, y1, z], [x1, y0, z]]
+        };
+        ber_face(mesh, points, uv, tint);
+    }
 }
 
 

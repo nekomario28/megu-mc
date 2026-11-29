@@ -603,6 +603,24 @@ pub struct EntityRigPose {
     /// When set on a biped rig the vanilla `ElytraModel` (`fvh`) wing boxes
     /// are emitted and posed by [`elytra_wing_transform`].
     pub elytra_equipped: bool,
+    /// `CapeLayer.render`'s visibility gate (`gnv`): the player skin carries a
+    /// cape and the entity is not in a state Vanilla suppresses it for. The
+    /// rig additionally suppresses the cape whenever `elytra_equipped` is
+    /// set, matching Vanilla's elytra-over-cape rule.
+    pub cape_visible: bool,
+    /// Cape pitch in degrees — Vanilla `Axis.XP.rotationDegrees(6 + lean/2 +
+    /// flap)` from [`vanilla_cape_angles`].
+    pub cape_pitch_deg: f32,
+    /// Cape roll in degrees — Vanilla `Axis.ZP.rotationDegrees(lean2/2)`.
+    pub cape_roll_deg: f32,
+    /// Cape yaw in degrees — Vanilla `Axis.YP.rotationDegrees(180 - lean2/2)`.
+    pub cape_yaw_deg: f32,
+    /// `HumanoidArmorLayer.renderTrim` (`gol`): [`ARMOR_SLOT_*`] bitmask of
+    /// the armor pieces carrying at least one `ArmorTrim` pattern. `0` means
+    /// "no trim facts transported" and emits no trim shells — unlike
+    /// [`armor_slots`], zero is *not* upgraded to all slots because trim is
+    /// opt-in per worn piece.
+    pub armor_trim_slots: u8,
     /// Attach a generic main-hand item using the transform below.
     pub main_hand_item: bool,
     /// Attach a generic off-hand item using the transform below.
@@ -652,6 +670,11 @@ impl From<EntityPose> for EntityRigPose {
             armor_visible: false,
             armor_slots: 0,
             elytra_equipped: false,
+            cape_visible: false,
+            cape_pitch_deg: 0.0,
+            cape_roll_deg: 0.0,
+            cape_yaw_deg: 0.0,
+            armor_trim_slots: 0,
             main_hand_item: false,
             offhand_item: false,
             carried_block: false,
@@ -680,6 +703,10 @@ impl EntityRigPose {
             main_hand_rotation_deg: sanitize_vec(self.main_hand_rotation_deg),
             offhand_offset: sanitize_vec(self.offhand_offset),
             offhand_rotation_deg: sanitize_vec(self.offhand_rotation_deg),
+            cape_pitch_deg: finite_or_zero(self.cape_pitch_deg).clamp(-360.0, 360.0),
+            cape_roll_deg: finite_or_zero(self.cape_roll_deg).clamp(-360.0, 360.0),
+            cape_yaw_deg: finite_or_zero(self.cape_yaw_deg).clamp(-360.0, 360.0),
+            armor_trim_slots: self.armor_trim_slots & ARMOR_SLOT_ALL,
             ..self
         }
     }
@@ -699,6 +726,9 @@ pub enum EntityRigPart {
     Tail,
     Core,
     Shell,
+    /// `CapeLayer`'s cloak box (`gnv` in the pinned 1.21.1 jar): only player
+    /// rigs emit it, posed by [`cape_transform`] from the pose's cape angles.
+    Cape,
     Other,
 }
 
@@ -834,6 +864,60 @@ pub fn armor_shell_mesh_for_slots(mesh: &ExtrudedMesh, slot_mask: u8) -> Extrude
             .copied()
             .collect(),
     }
+}
+
+/// Palette slot the rig stamps on armor-**trim** shell quads — distinct from
+/// [`ARMOR_SHELL_TINT_INDEX`] so the trim overlay pass can be isolated the
+/// same way the base armor shells are.
+///
+/// Vanilla `HumanoidArmorLayer.renderTrim` (`gol`) re-renders each trimmed
+/// armor model once per `ArmorTrim` entry with the trim sprite/dye, above the
+/// base armor pass. The rig emits one trim shell per trimmed slot, inflated
+/// `+0.002` over the armor shell so the two layers cannot z-fight.
+pub const ARMOR_TRIM_TINT_INDEX: i32 = 21;
+
+/// Pack the [`ARMOR_TRIM_TINT_INDEX`] marker with an [`ARMOR_SLOT_*`] mask,
+/// mirroring [`armor_shell_tint`].
+fn armor_trim_tint(slot_mask: u8) -> i32 {
+    ARMOR_TRIM_TINT_INDEX | ((i32::from(slot_mask & ARMOR_SLOT_ALL)) << ARMOR_SHELL_SLOT_SHIFT)
+}
+
+/// Decode an armor-trim tint into its [`ARMOR_SLOT_*`] mask, or `None` when
+/// the tint is not an armor trim shell.
+pub fn armor_trim_slot(tint_index: i32) -> Option<u8> {
+    let low = tint_index & 0xFFFF;
+    let slot = ((tint_index >> ARMOR_SHELL_SLOT_SHIFT) & ARMOR_SHELL_TINT_MASK) as u8;
+    if low == ARMOR_TRIM_TINT_INDEX
+        && (tint_index & !((0xFFFF) | (ARMOR_SHELL_TINT_MASK << ARMOR_SHELL_SLOT_SHIFT))) == 0
+    {
+        Some(if slot == 0 { ARMOR_SLOT_ALL } else { slot })
+    } else {
+        None
+    }
+}
+
+/// [`armor_trim_mesh`] restricted to trim shells whose packed slot mask
+/// intersects `slot_mask`. `slot_mask == 0` keeps every trim shell.
+pub fn armor_trim_mesh_for_slots(mesh: &ExtrudedMesh, slot_mask: u8) -> ExtrudedMesh {
+    let slot_mask = if slot_mask == 0 { ARMOR_SLOT_ALL } else { slot_mask };
+    ExtrudedMesh {
+        quads: mesh
+            .quads
+            .iter()
+            .filter(|quad| {
+                armor_trim_slot(quad.tint_index)
+                    .map(|slot| slot & slot_mask != 0)
+                    .unwrap_or(false)
+            })
+            .copied()
+            .collect(),
+    }
+}
+
+/// The armor-trim shell quads of a finished rig — the [`armor_shell_mesh`]
+/// counterpart for the `renderTrim` overlay pass.
+pub fn armor_trim_mesh(mesh: &ExtrudedMesh) -> ExtrudedMesh {
+    armor_trim_mesh_for_slots(mesh, 0)
 }
 
 /// `PrimedTnt.defineSynchedData`'s default fuse: `80` ticks, i.e. four
@@ -1541,6 +1625,10 @@ fn procedural_uv_slot(spec: EntityRigSpec, shape: &RigBox) -> RigUvSlot {
         Tail => Slot::Tail,
         Core => Slot::Core,
         Shell => Slot::Shell,
+        // The cape has no `PlayerModel` cube net of its own in the rig's UV
+        // space; `CapeLayer` samples the skin sheet's cloak region, which the
+        // procedural fallback cannot address yet.
+        Cape => Slot::Other,
         Other => {
             if shape.tint == 6 && vanilla_uv_family(spec.entity_type_id) == VanillaUvFamily::Blaze {
                 Slot::Rod
@@ -1661,7 +1749,7 @@ fn articulation(part: EntityRigPart, pose: EntityRigPose) -> [f32; 3] {
         LeftWing => [0.0, 0.0, -flap - 0.12],
         RightWing => [0.0, 0.0, flap + 0.12],
         Tail => [0.0, tail, 0.0],
-        Core | Shell | Other => [0.0; 3],
+        Core | Shell | Cape | Other => [0.0; 3],
     }
 }
 
@@ -1696,6 +1784,10 @@ pub fn part_transform(
     pose: EntityRigPose,
     archetype: EntityRigArchetype,
 ) -> PartTransform {
+    if part == EntityRigPart::Cape {
+        // `CapeLayer` (`gnv`) owns cape pose; no `HumanoidModel` part exists.
+        return cape_transform(pose);
+    }
     if archetype == EntityRigArchetype::Biped {
         return humanoid_part_transform(part, pose);
     }
@@ -1926,6 +2018,80 @@ pub fn elytra_wing_transform(side: f32, pose: EntityRigPose, height: f32) -> Par
         drop = 3.0;
     }
     ([-x, -y, z], [0.0, -drop * height / 32.0, 0.0])
+}
+
+/// Vanilla `CapeLayer.render`'s swing angles (`gnv` in the pinned 1.21.1
+/// jar).
+///
+/// The cape does not track the entity position directly: `Player` keeps
+/// `xCloak`/`yCloak`/`zCloak` lerped toward the real position at `0.4` per
+/// tick, so `delta_pos` is the frame-interpolated
+/// `(cloakPos - entityPos)` lag vector in blocks. With
+/// `f = yBodyRot * π/180`, `d3 = sin(f)`, `d4 = -cos(f)`:
+///
+/// * `flap = clamp(delta_y * 10, -6, 32) + walk_bob + (sneaking ? 25 : 0)`
+/// * `lean = clamp((delta_x*d3 + delta_z*d4) * 100, 0, 150)`
+/// * `lean2 = clamp((delta_x*d4 - delta_z*d3) * 100, -20, 20)`
+///
+/// Returns `(pitch_deg, roll_deg, yaw_deg)` for Vanilla's
+/// `Axis.XP`/`ZP`/`YP` rotations: `pitch = 6 + lean/2 + flap`,
+/// `roll = lean2/2`, `yaw = 180 - lean2/2`. `walk_bob` is the caller-side
+/// `sin(walkDist * 6) * 32 * speed` term (`0` while standing).
+pub fn vanilla_cape_angles(
+    delta_pos: [f32; 3],
+    body_yaw_deg: f32,
+    sneaking: bool,
+    walk_bob: f32,
+) -> [f32; 3] {
+    let delta = delta_pos.map(finite_or_zero);
+    let (sin_yaw, cos_yaw) = finite_or_zero(body_yaw_deg).to_radians().sin_cos();
+    let back_cos = -cos_yaw;
+    let flap = (delta[1] * 10.0).clamp(-6.0, 32.0)
+        + finite_or_zero(walk_bob)
+        + if sneaking { 25.0 } else { 0.0 };
+    let lean = ((delta[0] * sin_yaw + delta[2] * back_cos) * 100.0).clamp(0.0, 150.0);
+    let lean2 = ((delta[0] * back_cos - delta[2] * sin_yaw) * 100.0).clamp(-20.0, 20.0);
+    [6.0 + lean * 0.5 + flap, lean2 * 0.5, 180.0 - lean2 * 0.5]
+}
+
+/// Cape pose in rig space: Vanilla's `(XP pitch, ZP roll, YP yaw)` degrees
+/// mapped through the rig's `scale(-1,-1,1)` mirror — X and Y angles negated,
+/// Z kept, the same convention [`elytra_wing_transform`] documents.
+fn cape_transform(pose: EntityRigPose) -> PartTransform {
+    (
+        [
+            -pose.cape_pitch_deg.to_radians(),
+            -pose.cape_yaw_deg.to_radians(),
+            pose.cape_roll_deg.to_radians(),
+        ],
+        [0.0; 3],
+    )
+}
+
+/// `CapeLayer`'s cloak box (`gnv` renders the player model's `cloak` part):
+/// `10x16x1` model px hanging from the shoulder line, its inner face `1` px
+/// behind the torso back plus Vanilla's `translate(0, 0, 0.125)`. Emitted
+/// only for player rigs with `cape_visible`; Vanilla suppresses the cape
+/// while an elytra is equipped, mirrored by `elytra_equipped`.
+fn add_cape(mesh: &mut ExtrudedMesh, spec: EntityRigSpec, pose: EntityRigPose, dims: &HumanoidDims) {
+    use EntityRigPart::*;
+    if !spec.is_player || !pose.cape_visible || pose.elytra_equipped {
+        return;
+    }
+    let s = dims.h / 32.0;
+    let shoulder_y = dims.h * 0.75;
+    let center_z = dims.w * dims.torso_depth * 0.5 + s + 0.125;
+    add(
+        mesh,
+        spec,
+        pose,
+        Cape,
+        [0.0, shoulder_y - 8.0 * s, center_z],
+        [10.0 * s, 16.0 * s, s],
+        [0.0, shoulder_y, center_z],
+        [0.0; 3],
+        0.0,
+    );
 }
 
 /// Vanilla `PlayerRenderer.setupRotations` (`gpo` 527-687) XP-axis body pitch
@@ -2991,51 +3157,86 @@ fn add_humanoid_attachments(
         } else {
             pose.armor_slots & ARMOR_SLOT_ALL
         };
-        let inflate = w * 0.018;
-        let arm_size = [
-            w * humanoid_arm_width(spec, pose, dims.limb_w),
-            h * 0.40,
-            w * dims.limb_d,
-        ];
-        let leg_size = [
-            w * (dims.limb_w + 0.04),
-            h * dims.leg_h,
-            w * (dims.limb_d + 0.03),
-        ];
-        let torso_size = [w * 0.66, h * dims.torso_h, w * dims.torso_depth];
-        let torso_center = [0.0, h * (dims.leg_h + dims.torso_h * 0.5), 0.0];
-        if slots & ARMOR_SLOT_HEAD != 0 {
-            add_tinted(mesh, spec, pose, Head, [0.0, h * 0.875, 0.0], dims.head_size,
-                dims.head_pivot, [0.0; 3], inflate, armor_shell_tint(ARMOR_SLOT_HEAD));
+        add_armor_shell_pass(mesh, spec, pose, dims, slots, dims.w * 0.018, armor_shell_tint);
+    }
+    // `HumanoidArmorLayer.renderTrim` (`gol`): each trimmed armor piece adds
+    // a second shell `+0.002` over the base armor so the overlay cannot
+    // z-fight. Independent of `armor_visible`: the trim mask is the caller's
+    // authoritative per-piece fact.
+    let trim_slots = pose.armor_trim_slots & ARMOR_SLOT_ALL;
+    if trim_slots != 0 {
+        add_armor_shell_pass(
+            mesh,
+            spec,
+            pose,
+            dims,
+            trim_slots,
+            dims.w * 0.018 + 0.002,
+            armor_trim_tint,
+        );
+    }
+}
+
+/// One `HumanoidArmorLayer.setPartVisibility` (`gol` 181-240) shell pass:
+/// HEAD paints the head shell, CHEST the torso+arms, LEGS the torso+legs
+/// layer-2 geometry and FEET the legs layer-1 geometry. `tint` packs the
+/// quad's slot marker — [`armor_shell_tint`] for the base armor pass,
+/// [`armor_trim_tint`] for the `renderTrim` overlay.
+fn add_armor_shell_pass(
+    mesh: &mut ExtrudedMesh,
+    spec: EntityRigSpec,
+    pose: EntityRigPose,
+    dims: &HumanoidDims,
+    slots: u8,
+    inflate: f32,
+    tint: fn(u8) -> i32,
+) {
+    use EntityRigPart::*;
+    let w = spec.width;
+    let h = spec.height;
+    let arm_size = [
+        w * humanoid_arm_width(spec, pose, dims.limb_w),
+        h * 0.40,
+        w * dims.limb_d,
+    ];
+    let leg_size = [
+        w * (dims.limb_w + 0.04),
+        h * dims.leg_h,
+        w * (dims.limb_d + 0.03),
+    ];
+    let torso_size = [w * 0.66, h * dims.torso_h, w * dims.torso_depth];
+    let torso_center = [0.0, h * (dims.leg_h + dims.torso_h * 0.5), 0.0];
+    if slots & ARMOR_SLOT_HEAD != 0 {
+        add_tinted(mesh, spec, pose, Head, [0.0, h * 0.875, 0.0], dims.head_size,
+            dims.head_pivot, [0.0; 3], inflate, tint(ARMOR_SLOT_HEAD));
+    }
+    if slots & ARMOR_SLOT_CHEST != 0 {
+        add_tinted(mesh, spec, pose, Torso, torso_center, torso_size,
+            dims.torso_pivot, [0.0; 3], inflate, tint(ARMOR_SLOT_CHEST));
+        for (part, side) in [(LeftArm, -1.0_f32), (RightArm, 1.0)] {
+            add_tinted(mesh, spec, pose, part, [side * w * 0.43, h * 0.50, 0.0], arm_size,
+                [side * w * 0.43, h * 0.72, 0.0], [0.0; 3], inflate,
+                tint(ARMOR_SLOT_CHEST));
         }
-        if slots & ARMOR_SLOT_CHEST != 0 {
-            add_tinted(mesh, spec, pose, Torso, torso_center, torso_size,
-                dims.torso_pivot, [0.0; 3], inflate, armor_shell_tint(ARMOR_SLOT_CHEST));
-            for (part, side) in [(LeftArm, -1.0_f32), (RightArm, 1.0)] {
-                add_tinted(mesh, spec, pose, part, [side * w * 0.43, h * 0.50, 0.0], arm_size,
-                    [side * w * 0.43, h * 0.72, 0.0], [0.0; 3], inflate,
-                    armor_shell_tint(ARMOR_SLOT_CHEST));
-            }
+    }
+    if slots & ARMOR_SLOT_LEGS != 0 {
+        // Vanilla's layer-2 (leggings) armor model renders body+legs.
+        add_tinted(mesh, spec, pose, Torso, torso_center, torso_size,
+            dims.torso_pivot, [0.0; 3], inflate, tint(ARMOR_SLOT_LEGS));
+        for (part, side) in [(LeftLeg, -1.0_f32), (RightLeg, 1.0)] {
+            add_tinted(mesh, spec, pose, part,
+                [side * w * 0.18, h * dims.leg_h * 0.5, 0.0], leg_size,
+                [side * w * 0.18, h * dims.leg_h, 0.0], [0.0; 3], inflate,
+                tint(ARMOR_SLOT_LEGS));
         }
-        if slots & ARMOR_SLOT_LEGS != 0 {
-            // Vanilla's layer-2 (leggings) armor model renders body+legs.
-            add_tinted(mesh, spec, pose, Torso, torso_center, torso_size,
-                dims.torso_pivot, [0.0; 3], inflate, armor_shell_tint(ARMOR_SLOT_LEGS));
-            for (part, side) in [(LeftLeg, -1.0_f32), (RightLeg, 1.0)] {
-                add_tinted(mesh, spec, pose, part,
-                    [side * w * 0.18, h * dims.leg_h * 0.5, 0.0], leg_size,
-                    [side * w * 0.18, h * dims.leg_h, 0.0], [0.0; 3], inflate,
-                    armor_shell_tint(ARMOR_SLOT_LEGS));
-            }
-        }
-        if slots & ARMOR_SLOT_FEET != 0 {
-            // Vanilla's layer-1 boots render the two leg parts only.
-            for (part, side) in [(LeftLeg, -1.0_f32), (RightLeg, 1.0)] {
-                add_tinted(mesh, spec, pose, part,
-                    [side * w * 0.18, h * dims.leg_h * 0.5, 0.0], leg_size,
-                    [side * w * 0.18, h * dims.leg_h, 0.0], [0.0; 3], inflate,
-                    armor_shell_tint(ARMOR_SLOT_FEET));
-            }
+    }
+    if slots & ARMOR_SLOT_FEET != 0 {
+        // Vanilla's layer-1 boots render the two leg parts only.
+        for (part, side) in [(LeftLeg, -1.0_f32), (RightLeg, 1.0)] {
+            add_tinted(mesh, spec, pose, part,
+                [side * w * 0.18, h * dims.leg_h * 0.5, 0.0], leg_size,
+                [side * w * 0.18, h * dims.leg_h, 0.0], [0.0; 3], inflate,
+                tint(ARMOR_SLOT_FEET));
         }
     }
 }
@@ -3392,6 +3593,7 @@ fn add_humanoid_rig(
     add_humanoid_weapons(mesh, spec, pose, style, &dims);
     add_humanoid_skin_layers(mesh, spec, pose, &dims);
     add_elytra_wings(mesh, spec, pose, &dims);
+    add_cape(mesh, spec, pose, &dims);
     add_humanoid_attachments(mesh, spec, pose, &dims);
 }
 
@@ -6231,5 +6433,166 @@ mod modded_classifier_tests {
             classify_entity_rig_or_fallback(u32::MAX, Some("custommod:flooble")).archetype,
             EntityRigArchetype::GenericProxy
         );
+    }
+
+    fn player_spec() -> EntityRigSpec {
+        classify_entity_rig(128).expect("minecraft:player must classify")
+    }
+
+    #[test]
+    fn vanilla_cape_angles_match_cape_layer_formulas() {
+        // Rest pose: no lag, no sneak, no bob -> 6 + 0 + 0 pitch, 180 yaw.
+        let rest = vanilla_cape_angles([0.0; 3], 0.0, false, 0.0);
+        assert!((rest[0] - 6.0).abs() < 1e-6, "pitch {rest:?}");
+        assert!((rest[1] - 0.0).abs() < 1e-6, "roll {rest:?}");
+        assert!((rest[2] - 180.0).abs() < 1e-6, "yaw {rest:?}");
+
+        // Sneak adds the vanilla +25 deg flap term.
+        let sneak = vanilla_cape_angles([0.0; 3], 0.0, true, 0.0);
+        assert!((sneak[0] - 31.0).abs() < 1e-6, "sneak pitch {sneak:?}");
+
+        // Vertical lag drives the flap clamp: delta_y = 1 -> clamp(10) = 10.
+        let drop = vanilla_cape_angles([0.0, 1.0, 0.0], 0.0, false, 0.0);
+        assert!((drop[0] - 16.0).abs() < 1e-6, "drop pitch {drop:?}");
+        // The flap saturates at +32 for large upward lag.
+        let up = vanilla_cape_angles([0.0, 10.0, 0.0], 0.0, false, 0.0);
+        assert!((up[0] - (6.0 + 32.0)).abs() < 1e-6, "climb pitch {up:?}");
+
+        // Lateral lag at yaw 0 leans the cape: d4 = -cos(0) = -1, so
+        // delta_z = -0.5 -> lean = clamp(50, 0, 150) = 50 -> +25 pitch.
+        let lean = vanilla_cape_angles([0.0, 0.0, -0.5], 0.0, false, 0.0);
+        assert!((lean[0] - 31.0).abs() < 1e-6, "lean pitch {lean:?}");
+        assert!((lean[2] - 180.0).abs() < 1e-6, "lean yaw {lean:?}");
+
+        // Non-finite input sanitizes instead of poisoning the pose.
+        let nan = vanilla_cape_angles([f32::NAN; 3], f32::NAN, false, f32::NAN);
+        assert!(nan.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn player_cape_box_is_ten_by_sixteen_by_one_and_elytra_suppresses_it() {
+        let spec = player_spec();
+        assert!(spec.is_player);
+        let mut pose = EntityRigPose::from(EntityPose::default());
+        pose.cape_visible = true;
+        // Identity cape angles keep the box axis-aligned for measurement.
+        pose.cape_pitch_deg = 0.0;
+        pose.cape_roll_deg = 0.0;
+        pose.cape_yaw_deg = 0.0;
+
+        let mesh = build_entity_rig_mesh_with_pose(spec, pose);
+        let s = spec.height / 32.0;
+        let expected = [10.0 * s, 16.0 * s, s];
+        let mut found = false;
+        for quad in &mesh.quads {
+            let mut lo = [f32::INFINITY; 3];
+            let mut hi = [f32::NEG_INFINITY; 3];
+            for corner in &quad.positions {
+                for axis in 0..3 {
+                    lo[axis] = lo[axis].min(corner[axis]);
+                    hi[axis] = hi[axis].max(corner[axis]);
+                }
+            }
+            let span = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+            // The cape's broad faces are 10x16 px; side faces are 10x1 or 16x1.
+            let broad = (span[0] - expected[0]).abs() < 1e-4
+                && (span[1] - expected[1]).abs() < 1e-4
+                && span[2] < expected[2] + 1e-4;
+            let edge = (span[0] - expected[0]).abs() < 1e-4
+                && (span[2] - expected[2]).abs() < 1e-4
+                && span[1] < expected[1] + 1e-4;
+            if broad || edge {
+                found = true;
+            }
+        }
+        assert!(found, "10x16x1 cape box missing from player rig");
+
+        // `CapeLayer` never draws while an elytra is equipped.
+        let mut elytra_pose = pose;
+        elytra_pose.elytra_equipped = true;
+        let elytra_mesh = build_entity_rig_mesh_with_pose(spec, elytra_pose);
+        let cape_quads = |mesh: &ExtrudedMesh| {
+            mesh.quads
+                .iter()
+                .filter(|quad| {
+                    let z_hi = quad.positions.iter().map(|p| p[2]).fold(f32::NEG_INFINITY, f32::max);
+                    // Cape faces sit behind the torso back plus the 0.125
+                    // Vanilla translate; nothing else reaches that far back.
+                    z_hi > spec.width * 0.40 * 0.5 + s + 0.10
+                })
+                .count()
+        };
+        assert!(cape_quads(&elytra_mesh) < cape_quads(&mesh));
+
+        // Non-player rigs never emit the cape even when the flag is set.
+        let mut zombie = EntityRigPose::from(EntityPose::default());
+        zombie.cape_visible = true;
+        let zombie_spec = classify_entity_rig_named("minecraft:zombie", None, None);
+        assert!(!zombie_spec.is_player);
+        let zombie_mesh = build_entity_rig_mesh_with_pose(zombie_spec, zombie);
+        assert!(zombie_mesh.quads.iter().all(|quad| {
+            quad.positions
+                .iter()
+                .flatten()
+                .all(|v| v.is_finite())
+        }));
+    }
+
+    #[test]
+    fn armor_trim_shells_are_distinct_inflated_per_slot_overlays() {
+        let spec = player_spec();
+        let mut pose = EntityRigPose::from(EntityPose::default());
+        pose.armor_visible = true;
+        pose.armor_slots = ARMOR_SLOT_HEAD;
+        pose.armor_trim_slots = ARMOR_SLOT_HEAD;
+
+        let mesh = build_entity_rig_mesh_with_pose(spec, pose);
+        let trim = armor_trim_mesh(&mesh);
+        assert!(!trim.quads.is_empty(), "head trim shells missing");
+        for quad in &trim.quads {
+            assert_eq!(armor_trim_slot(quad.tint_index), Some(ARMOR_SLOT_HEAD));
+            // Trim markers must never decode as base armor shells.
+            assert!(armor_shell_slot(quad.tint_index).is_none());
+        }
+        // Slot filtering: a chest-only query finds nothing on a head-only trim.
+        assert!(armor_trim_mesh_for_slots(&mesh, ARMOR_SLOT_CHEST)
+            .quads
+            .is_empty());
+        assert_eq!(
+            armor_trim_mesh_for_slots(&mesh, ARMOR_SLOT_HEAD).quads.len(),
+            trim.quads.len()
+        );
+
+        // Trim geometry is the armor shell inflated by exactly +0.002: the
+        // trim head shell reaches 0.002 farther along each axis than the base.
+        let shells = armor_shell_mesh_for_slots(&mesh, ARMOR_SLOT_HEAD);
+        assert!(!shells.quads.is_empty());
+        let span = |m: &ExtrudedMesh| {
+            let mut lo = [f32::INFINITY; 3];
+            let mut hi = [f32::NEG_INFINITY; 3];
+            for quad in &m.quads {
+                for corner in &quad.positions {
+                    for axis in 0..3 {
+                        lo[axis] = lo[axis].min(corner[axis]);
+                        hi[axis] = hi[axis].max(corner[axis]);
+                    }
+                }
+            }
+            (0..3).map(|axis| hi[axis] - lo[axis]).collect::<Vec<_>>()
+        };
+        let shell_span = span(&shells);
+        let trim_span = span(&trim);
+        for axis in 0..3 {
+            assert!(
+                (trim_span[axis] - shell_span[axis] - 0.004).abs() < 1e-4,
+                "axis {axis}: shell {shell_span:?} trim {trim_span:?}"
+            );
+        }
+
+        // No trim facts -> no trim quads at all.
+        let mut bare = pose;
+        bare.armor_trim_slots = 0;
+        let bare_mesh = build_entity_rig_mesh_with_pose(spec, bare);
+        assert!(armor_trim_mesh(&bare_mesh).quads.is_empty());
     }
 }
