@@ -228,7 +228,8 @@ use mod_adapter_core::culinary_adapter::{
 #[cfg(feature = "mod-suite")]
 use mod_adapter_core::ecosystem_compat::{
     plan_dual_loader_mods_dir, AccessoryError, AccessoryInventory, AccessoryItem, AttributeTotals,
-    DualLoaderPlan, MissingDependencyPlan, ModDependencyKind, ModEnvironment,
+    DualLoaderPlan, MissingDependencyPlan, ModDependencyKind, ModDependencyOrdering,
+    ModEnvironment,
 };
 #[cfg(feature = "mod-suite")]
 use mod_adapter_core::live_registry_bridge::{
@@ -323,6 +324,230 @@ fn live_mod_flagship_ids() -> BTreeSet<String> {
 const LIVE_MRS_GENERIC_BLOCK_BASE: u32 = 1_000_000;
 #[cfg(feature = "mod-suite")]
 const LIVE_MRS_GENERIC_ITEM_BASE: u32 = 2_000_000;
+
+/// One serviced vanilla registry: its resource location and whether Megu owns a
+/// runtime ID space for it. Only `BLOCK` and `ITEM` do — they are the two the
+/// `S2` wire numbers, because Megu's internal block-state and item tables are
+/// the only cross-side id spaces a mod can collide with.
+#[cfg(feature = "mod-suite")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LiveModRegistrationRegistry {
+    key: &'static str,
+    id_space: bool,
+}
+
+#[cfg(feature = "mod-suite")]
+const fn live_mod_registration(key: &'static str, id_space: bool) -> LiveModRegistrationRegistry {
+    LiveModRegistrationRegistry { key, id_space }
+}
+
+/// Canonical vanilla 1.21.1 registration order for every registry the NeoForge
+/// adapter services, mirrored one-for-one by `net.megu.neoforge.RegistryRoster`.
+///
+/// Two positions are vanilla bootstrap dependencies, not preference: `BLOCK`
+/// precedes `ITEM` (an item factory resolves its deferred block — `Items`
+/// initialises after `Blocks`) and `MOB_EFFECT` precedes `POTION` (potion
+/// entries reference `MobEffects`). The rest are independent of one another, so
+/// they keep the roster order both sides publish. The adapter's `SR1` census
+/// carries this order, and [`live_mod_registration_census_from_wire`] rejects
+/// any census that disagrees with it, so the two lists cannot drift silently.
+#[cfg(feature = "mod-suite")]
+const LIVE_MOD_REGISTRATION_ROSTER: [LiveModRegistrationRegistry; 14] = [
+    live_mod_registration("minecraft:block", true),
+    live_mod_registration("minecraft:item", true),
+    live_mod_registration("minecraft:block_entity_type", false),
+    live_mod_registration("minecraft:entity_type", false),
+    live_mod_registration("minecraft:fluid", false),
+    live_mod_registration("minecraft:menu", false),
+    live_mod_registration("minecraft:sound_event", false),
+    live_mod_registration("minecraft:particle_type", false),
+    live_mod_registration("minecraft:recipe_type", false),
+    live_mod_registration("minecraft:recipe_serializer", false),
+    live_mod_registration("minecraft:creative_mode_tab", false),
+    live_mod_registration("minecraft:data_component_type", false),
+    live_mod_registration("minecraft:mob_effect", false),
+    live_mod_registration("minecraft:potion", false),
+];
+
+/// One decoded `SR1` census: the serviced registries in the adapter's posting
+/// order plus the names each one registered, keyed by registry.
+#[cfg(feature = "mod-suite")]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct LiveModRegistrationCensus {
+    order: Vec<&'static str>,
+    entries: BTreeMap<&'static str, Vec<String>>,
+}
+
+#[cfg(feature = "mod-suite")]
+impl LiveModRegistrationCensus {
+    /// Registered names for one serviced registry; empty when it registered
+    /// nothing (or is not part of this roster at all).
+    fn entries_for(&self, registry: &str) -> &[String] {
+        self.entries
+            .get(registry)
+            .map_or(&[], std::vec::Vec::as_slice)
+    }
+
+    /// Serviced registries the adapter closed, in posting order.
+    fn registry_count(&self) -> usize {
+        self.order.len()
+    }
+
+    /// Every registered name across all serviced registries.
+    fn entry_count(&self) -> usize {
+        self.entries.values().map(Vec::len).sum()
+    }
+}
+
+/// Whether `name` is a legal dynamic registry name: `namespace:path`, a
+/// non-`minecraft` namespace (a mod may not claim vanilla's namespace), and the
+/// same character set the S2 wire enforces.
+#[cfg(feature = "mod-suite")]
+fn live_mod_registration_name_valid(name: &str) -> bool {
+    let common_char =
+        |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"_.-".contains(&byte);
+    let Some((namespace, path)) = name.split_once(':') else {
+        return false;
+    };
+    !namespace.is_empty()
+        && namespace != "minecraft"
+        && namespace.bytes().all(common_char)
+        && !path.is_empty()
+        && path.bytes().all(|byte| common_char(byte) || byte == b'/')
+}
+
+/// Decode the adapter's frozen `SR1` census and prove it is the roster this
+/// bridge services, in the canonical order, with legal names.
+///
+/// Fails closed and whole: an unknown registry, a missing one, a reorder, a
+/// duplicate name, or a name that is out of sorted order rejects the whole
+/// census, so a partial registration set can never be published as if it were
+/// the adapter's.
+#[cfg(feature = "mod-suite")]
+fn live_mod_registration_census_from_wire(wire: &str) -> Result<LiveModRegistrationCensus, String> {
+    let mut lines = wire.split('\n');
+    if lines.next() != Some("SR1") {
+        return Err("invalid SR1 registration census header".into());
+    }
+    let mut census = LiveModRegistrationCensus::default();
+    let mut current: Option<&'static str> = None;
+    let mut terminated = false;
+    for line in lines {
+        if terminated {
+            return Err("trailing records after SR1 census terminator".into());
+        }
+        if line == "end" {
+            terminated = true;
+            continue;
+        }
+        let mut fields = line.split('\t');
+        match fields.next() {
+            Some("R") => {
+                let (Some(key), None) = (fields.next(), fields.next()) else {
+                    return Err(format!("malformed SR1 registry record {line:?}"));
+                };
+                let slot = LIVE_MOD_REGISTRATION_ROSTER
+                    .get(census.order.len())
+                    .ok_or_else(|| {
+                        format!("SR1 census has more registries than the roster: {key:?}")
+                    })?;
+                if slot.key != key {
+                    return Err(format!(
+                        "SR1 registry {key:?} is out of canonical order, expected {:?}",
+                        slot.key
+                    ));
+                }
+                census.order.push(slot.key);
+                census.entries.insert(slot.key, Vec::new());
+                current = Some(slot.key);
+            }
+            Some("E") => {
+                let (Some(registry), Some(name), None) = (fields.next(), fields.next(), fields.next())
+                else {
+                    return Err(format!("malformed SR1 entry record {line:?}"));
+                };
+                let Some(registry) = current.filter(|open| *open == registry) else {
+                    return Err(format!(
+                        "SR1 entry {name:?} for a registry that is not open: {registry:?}"
+                    ));
+                };
+                if !live_mod_registration_name_valid(name) {
+                    return Err(format!("invalid dynamic registry name: {name}"));
+                }
+                let names = census
+                    .entries
+                    .get_mut(registry)
+                    .ok_or("SR1 entry without a registry slot")?;
+                if names.last().is_some_and(|last| last.as_str() >= name) {
+                    return Err(format!(
+                        "duplicate or out-of-order SR1 registry entry {name:?}"
+                    ));
+                }
+                names.push(name.to_string());
+            }
+            _ => return Err(format!("unknown SR1 record {line:?}")),
+        }
+    }
+    if !terminated {
+        return Err("missing SR1 registration census terminator".into());
+    }
+    if census.order.len() != LIVE_MOD_REGISTRATION_ROSTER.len() {
+        return Err(format!(
+            "SR1 census closed {} of {} serviced registries",
+            census.order.len(),
+            LIVE_MOD_REGISTRATION_ROSTER.len()
+        ));
+    }
+    Ok(census)
+}
+
+/// Install the census the mounted NeoForge adapter published at bootstrap.
+///
+/// Returns `None` when no adapter is mounted, so a Rust-only server reports no
+/// registry roster at all instead of an invented one.
+#[cfg(all(feature = "mod-suite", feature = "neoforge-events"))]
+fn live_mod_install_registration_census() -> Option<LiveModRegistrationCensus> {
+    let runtime = java_compat::NEOFORGE.get()?;
+    match live_mod_registration_census_from_wire(runtime.registration_census()) {
+        Ok(census) => {
+            eprintln!(
+                "[live-mods] NeoForge registry roster: {} serviced registr{} in canonical order, {} named entr{}",
+                census.registry_count(),
+                if census.registry_count() == 1 { "y" } else { "ies" },
+                census.entry_count(),
+                if census.entry_count() == 1 { "y" } else { "ies" },
+            );
+            for registry in LIVE_MOD_REGISTRATION_ROSTER.iter().filter(|entry| entry.id_space) {
+                eprintln!(
+                    "[live-mods] NeoForge {}: {} S2-numbered registration(s)",
+                    registry.key,
+                    census.entries_for(registry.key).len(),
+                );
+            }
+            Some(census)
+        }
+        Err(error) => {
+            // A divergent roster is a bridge defect, not a mod's fault: report
+            // it and keep serving with no census rather than a partial one.
+            eprintln!("[live-mods] NeoForge registration census rejected: {error}");
+            None
+        }
+    }
+}
+
+/// Read the adapter's frozen registry census exactly once, on the first tick
+/// that has a live adapter mounted. The Java owner thread starts after
+/// `live_mod_suite_boot`, so the suite boot cannot read it; the tick dispatch
+/// is the first place an adapter is provably present, and one relaxed atomic
+/// load keeps every later tick free.
+#[cfg(all(feature = "mod-suite", feature = "neoforge-events"))]
+fn live_mod_install_registration_census_once() {
+    static PENDING: AtomicBool = AtomicBool::new(true);
+    if !PENDING.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let _ = live_mod_install_registration_census();
+}
 
 #[cfg(all(test, feature = "mod-suite"))]
 mod live_server_perf_bridge_tests {
@@ -520,6 +745,11 @@ struct LiveModSuite {
     admitted_jars: BTreeSet<String>,
     /// Solver-admitted primary mod ids, in the same admission decision.
     admitted_mod_ids: BTreeSet<String>,
+    /// Dependency-first mod load order over the admitted mod set: `BEFORE` and
+    /// `AFTER` edges plus every solver-required edge, ties broken by mod id.
+    /// Adoption and the boot report follow this order, so a JAR that declares
+    /// `before = ["other"]` loads first regardless of its file name.
+    load_order: Vec<String>,
     /// Structured dependency-resolution diagnostics surfaced to operators.
     dependency_resolution: MissingDependencyPlan,
     /// Winning mod loot-table JSON by canonical table id (world datapacks
@@ -617,6 +847,121 @@ fn strict_dependency_admission(
         }
     }
     (jars, ids, diagnostics)
+}
+
+/// Dependency-first mod load order over `plan`'s `BEFORE` / `AFTER` /
+/// solver-`REQUIRED` edges.
+///
+/// Ties break on the mod id, never the JAR file name: two JARs claiming one mod
+/// id, or the same mod set renamed on disk, must produce the identical order,
+/// and a file can never move itself ahead of a declared dependency. Names are
+/// resolved through `declared_mod_ids`, so a mod that declares its id under
+/// nested metadata still orders correctly.
+///
+/// `BEFORE` constrains ordering even for an optional edge; an unordered edge
+/// contributes only when the solver requires it; an `AFTER` edge is the reverse
+/// edge. Config-conditional, incompatible and client-side edges never order a
+/// dedicated server, exactly as in the admission graph.
+#[cfg(feature = "mod-suite")]
+fn live_mod_mod_load_order(plan: &DualLoaderPlan) -> Vec<String> {
+    let mut provider: BTreeMap<&str, &str> = BTreeMap::new();
+    for planned in &plan.unified_mods {
+        for declared in &planned.declared_mod_ids {
+            provider.entry(declared.as_str()).or_insert(planned.mod_id.as_str());
+        }
+    }
+    let mut graph: BTreeMap<String, BTreeSet<String>> = plan
+        .unified_mods
+        .iter()
+        .map(|planned| (planned.mod_id.clone(), BTreeSet::new()))
+        .collect();
+    for planned in &plan.unified_mods {
+        for dependency in &planned.dependencies {
+            if dependency.condition.is_some()
+                || dependency.kind == ModDependencyKind::Incompatible
+                || dependency.side == ModEnvironment::Client
+            {
+                continue;
+            }
+            let Some(dependency_owner) = provider.get(dependency.mod_id.as_str()) else {
+                continue;
+            };
+            let required = dependency.solver_required();
+            match dependency.ordering {
+                // The dependency loads first, whatever its own name.
+                ModDependencyOrdering::Before => {
+                    if let Some(edges) = graph.get_mut(*dependency_owner) {
+                        edges.insert(planned.mod_id.clone());
+                    }
+                }
+                ModDependencyOrdering::None if required => {
+                    if let Some(edges) = graph.get_mut(*dependency_owner) {
+                        edges.insert(planned.mod_id.clone());
+                    }
+                }
+                // `after = [...]`: this mod loads before the named one.
+                ModDependencyOrdering::After => {
+                    if let Some(edges) = graph.get_mut(&planned.mod_id) {
+                        edges.insert((*dependency_owner).to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut indegree: BTreeMap<String, usize> = graph.keys().map(|id| (id.clone(), 0)).collect();
+    for edges in graph.values() {
+        for target in edges {
+            if let Some(degree) = indegree.get_mut(target) {
+                *degree += 1;
+            }
+        }
+    }
+    let mut ready: BTreeSet<String> = indegree
+        .iter()
+        .filter(|(_, degree)| **degree == 0)
+        .map(|(id, _)| id.clone())
+        .collect();
+    let mut order = Vec::with_capacity(indegree.len());
+    while let Some(node) = ready.iter().next().cloned() {
+        ready.remove(&node);
+        for target in graph.get(&node).into_iter().flatten() {
+            if let Some(degree) = indegree.get_mut(target) {
+                *degree -= 1;
+                if *degree == 0 {
+                    ready.insert(target.clone());
+                }
+            }
+        }
+        order.push(node);
+    }
+    // Real cycles keep the orderable prefix and stay visible: the members are
+    // sorted by mod id so the tail is as deterministic as the head, and
+    // `DualLoaderPlan::dependency_cycles` already reports them separately.
+    let mut cyclic: Vec<String> = indegree
+        .into_iter()
+        .filter(|(id, degree)| *degree > 0 && !order.contains(id))
+        .map(|(id, _)| id)
+        .collect();
+    cyclic.sort();
+    order.extend(cyclic);
+    order
+}
+
+/// Adoption rank for one adapted JAR: its position in the dependency order,
+/// then its own mod id, so two rows that resolve to the same position still
+/// sort by id rather than by file name.
+#[cfg(feature = "mod-suite")]
+fn live_mod_adoption_rank(
+    result: Option<&JarAdaptationResult>,
+    file_name: &str,
+    positions: &BTreeMap<String, usize>,
+) -> (usize, String) {
+    let mod_id = result
+        .and_then(JarAdaptationResult::mod_id)
+        .map_or_else(|| live_mod_file_stem(file_name), str::to_string);
+    let position = positions.get(&mod_id).copied().unwrap_or(positions.len());
+    (position, mod_id)
 }
 
 #[cfg(feature = "mod-suite")]
@@ -1217,6 +1562,7 @@ impl LiveModSuite {
             admitted_jars: BTreeSet::new(),
             admitted_mod_ids: BTreeSet::new(),
             dependency_resolution: MissingDependencyPlan::default(),
+            load_order: Vec::new(),
             loot_tables_raw: BTreeMap::new(),
             loot_overlay: ModLootOverlayIndex::new(),
             glm_engine: GlobalLootModifierEngine::new(),
@@ -1618,6 +1964,10 @@ impl LiveModSuite {
         self.admitted_jars = admitted_jars;
         self.admitted_mod_ids = admitted_mod_ids;
         self.dependency_resolution = plan.resolution.clone();
+        self.load_order = live_mod_mod_load_order(plan);
+        if !self.load_order.is_empty() {
+            eprintln!("[live-mods] load order: {}", self.load_order.join(" -> "));
+        }
         for line in &admission_diagnostics {
             eprintln!("[live-mods] admission: {line}");
         }
@@ -1700,7 +2050,27 @@ impl LiveModSuite {
             .chain(&plan.skipped_client_only)
             .map(|jar| jar.jar_name.as_str())
             .collect();
-        for (file_name, result) in adapted {
+        // Adoption follows the dependency-first load order, not the directory
+        // listing: a JAR that declares `before = [...]` contributes its content
+        // (bundles, lifted hooks, registry plan rows) ahead of the mod it
+        // orders against, whatever its file name sorts to.
+        let positions: BTreeMap<String, usize> = self
+            .load_order
+            .iter()
+            .enumerate()
+            .map(|(index, mod_id)| (mod_id.clone(), index))
+            .collect();
+        let mut ranked: Vec<&LiveAdaptedJar> = adapted.iter().collect();
+        ranked.sort_by(|(first_name, first), (second_name, second)| {
+            live_mod_adoption_rank(first.as_ref().ok(), first_name, &positions)
+                .cmp(&live_mod_adoption_rank(
+                    second.as_ref().ok(),
+                    second_name,
+                    &positions,
+                ))
+                .then_with(|| first_name.cmp(second_name))
+        });
+        for (file_name, result) in ranked {
             let solver_admitted = self.admitted_jars.contains(file_name);
             match result {
                 Ok(result) if solver_admitted && live_mod_result_verified(result) => {
@@ -2567,11 +2937,89 @@ fn live_mod_fire_hook(hook: StandardEventHook) -> bool {
 /// vanilla and zero-mod servers pay exactly one relaxed atomic load.
 #[cfg(feature = "mod-suite")]
 fn live_mod_entity_damage_pre(amount: f32) -> Option<f32> {
-    if !live_mod_fire_hook(StandardEventHook::EntityDamagePre) {
-        return Some(amount);
+    let damage = if live_mod_fire_hook(StandardEventHook::EntityDamagePre) {
+        let (damage, cancelled) = live_mod_eval_damage_event(amount);
+        if cancelled {
+            return None;
+        }
+        damage
+    } else {
+        amount
+    };
+    // A mounted NeoForge adapter observes the same pre-absorption phase the
+    // verified `onDamage` bytecode does, so a shim listener and a lifted
+    // binding rewrite the hit in one order: bindings, then listeners.
+    #[cfg(feature = "neoforge-events")]
+    let damage = live_mod_dispatch_living_damage_pre(damage)?;
+    Some(damage)
+}
+
+/// Post `ServerTickEvent.Pre`/`Post` for the mounted NeoForge listener set and
+/// commit whatever those listeners staged, through the same S1 commit path a
+/// block-break callback uses (so a listener's guarded block write, CAS guard and
+/// system message land exactly once, in tick order).
+///
+/// Returns whether an adapter answered at all. A server with no adapter mounted
+/// pays one `OnceLock` probe; an adapter whose frozen listener census proved
+/// empty answers inside `NeoForgeRuntime::server_tick` with no JNI crossing.
+#[cfg(all(feature = "mod-suite", feature = "neoforge-events"))]
+fn live_mod_dispatch_server_tick(pre: bool) -> bool {
+    let Some(runtime) = java_compat::NEOFORGE.get() else {
+        return false;
+    };
+    // First answered tick: the adapter is mounted, so its frozen registry
+    // census is readable now and never changes again.
+    live_mod_install_registration_census_once();
+    let phase = if pre { "pre" } else { "post" };
+    let outcome = match runtime.server_tick(pre, true) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            eprintln!("[live-mods] NeoForge {phase}-tick dispatch failed: {error}");
+            return false;
+        }
+    };
+    match java_compat::apply_s1_outcome(outcome) {
+        Ok(report) => {
+            deliver_neoforge_messages(None, report.system_messages);
+            true
+        }
+        Err(error) => {
+            eprintln!("[live-mods] NeoForge {phase}-tick outcome rejected: {error}");
+            false
+        }
     }
-    let (damage, cancelled) = live_mod_eval_damage_event(amount);
-    (!cancelled).then_some(damage)
+}
+
+/// Post `LivingDamageEvent.Pre` for the mounted NeoForge listener set and return
+/// the amount the listeners settled on. The event is not cancellable, so a hit
+/// never disappears here; a dispatch failure or a rejected outcome keeps the
+/// amount the caller brought, after logging why.
+///
+/// The hurt seam carries the reduced amount only, so the original and reduced
+/// damage the event reports are both that amount — the shim never invents an
+/// armour/enchantment split it cannot observe.
+#[cfg(all(feature = "mod-suite", feature = "neoforge-events"))]
+fn live_mod_dispatch_living_damage_pre(amount: f32) -> Option<f32> {
+    let Some(runtime) = java_compat::NEOFORGE.get() else {
+        return Some(amount);
+    };
+    let (damage, outcome) = match runtime.living_damage_pre(amount, amount) {
+        Ok(dispatched) => dispatched,
+        Err(error) => {
+            eprintln!("[live-mods] NeoForge living-damage dispatch failed: {error}");
+            return Some(amount);
+        }
+    };
+    match java_compat::apply_s1_outcome(outcome) {
+        Ok(report) => {
+            deliver_neoforge_messages(None, report.system_messages);
+            Some(damage)
+        }
+        Err(error) => {
+            eprintln!("[live-mods] NeoForge living-damage outcome rejected: {error}");
+            Some(amount)
+        }
+    }
 }
 
 /// A mod's `Level.explode(...)` request: the vanilla argument list, field for
@@ -4899,6 +5347,8 @@ fn live_mod_tick() {
     // same one-atomic gate as damage dispatch; cooking pots advance on
     // their armed deadlines (empty scheduler = no work).
     live_mod_fire_hook(StandardEventHook::ServerTickPre);
+    #[cfg(feature = "neoforge-events")]
+    live_mod_dispatch_server_tick(true);
     let _completed = live_mod_tick_cooking_pots(TICK_IDX.load(Ordering::Relaxed));
     // XMOD1 duct transfers run in the independently scheduled
     // `live_cap_bus` stage earlier in the same game tick. Calling that pass
@@ -4987,6 +5437,8 @@ fn live_mod_tick() {
         live_mod_appleskin_sync(client);
     }
     live_mod_fire_hook(StandardEventHook::ServerTickPost);
+    #[cfg(feature = "neoforge-events")]
+    live_mod_dispatch_server_tick(false);
 }
 
 /// Serve the armed `megu:mod_sync_v1` (`MSY1`) manifest to a client that
@@ -18412,5 +18864,298 @@ mod live_mod_respawn_tests {
             live_mod_dispatch_respawn(DimId::End, block, resolved, 7),
             resolved
         );
+    }
+}
+
+/// Registry roster, census wire and mod load order: the three contracts the
+/// NeoForge bridge shares with `net.megu.neoforge.RegistryRoster`,
+/// `Bootstrap.registrationCensusEncoded()` and the dependency admission graph.
+#[cfg(all(test, feature = "mod-suite"))]
+mod live_mod_registry_and_load_order_tests {
+    use super::*;
+    use mod_adapter_core::ecosystem_compat::{ModDependency, ModLoaderKind, PlannedMod};
+
+    fn planned(mod_id: &str, jar_name: &str, dependencies: Vec<ModDependency>) -> PlannedMod {
+        PlannedMod {
+            jar_name: jar_name.to_string(),
+            mod_id: mod_id.to_string(),
+            declared_mod_ids: vec![mod_id.to_string()],
+            embedded_mod_ids: Vec::new(),
+            loader: ModLoaderKind::NeoForge,
+            version: "1.0.0".to_string(),
+            environment: ModEnvironment::Both,
+            declared_mc_range: None,
+            mixin_configs: Vec::new(),
+            entrypoints: Vec::new(),
+            dependencies,
+            nested_candidates: Vec::new(),
+            loader_manifests: Vec::new(),
+        }
+    }
+
+    fn edge(
+        target: &str,
+        ordering: ModDependencyOrdering,
+        required: bool,
+    ) -> ModDependency {
+        let mut dependency = ModDependency::new(target, None, required);
+        dependency.ordering = ordering;
+        dependency
+    }
+
+    fn client_edge(target: &str, ordering: ModDependencyOrdering) -> ModDependency {
+        let mut dependency = edge(target, ordering, false);
+        dependency.side = ModEnvironment::Client;
+        dependency
+    }
+
+    /// The roster services every registry the NeoForge adapter closes, exactly
+    /// once each, in an order that respects vanilla's two registration
+    /// dependencies.
+    #[test]
+    fn live_mod_bridge_registration_roster_covers_every_serviced_registry() {
+        let keys: BTreeSet<&str> = LIVE_MOD_REGISTRATION_ROSTER
+            .iter()
+            .map(|registry| registry.key)
+            .collect();
+        assert_eq!(
+            keys.len(),
+            LIVE_MOD_REGISTRATION_ROSTER.len(),
+            "roster repeats a registry"
+        );
+        assert_eq!(keys.len(), 14);
+        for expected in [
+            "minecraft:block",
+            "minecraft:item",
+            "minecraft:block_entity_type",
+            "minecraft:entity_type",
+            "minecraft:fluid",
+            "minecraft:menu",
+            "minecraft:sound_event",
+            "minecraft:particle_type",
+            "minecraft:recipe_type",
+            "minecraft:recipe_serializer",
+            "minecraft:creative_mode_tab",
+            "minecraft:data_component_type",
+            "minecraft:mob_effect",
+            "minecraft:potion",
+        ] {
+            assert!(keys.contains(expected), "roster lost {expected}");
+        }
+        // Only the two Megu owns an id space for are S2-numbered.
+        let numbered: Vec<&str> = LIVE_MOD_REGISTRATION_ROSTER
+            .iter()
+            .filter(|registry| registry.id_space)
+            .map(|registry| registry.key)
+            .collect();
+        assert_eq!(numbered, ["minecraft:block", "minecraft:item"]);
+        // Vanilla bootstrap dependencies, not preference: an item factory
+        // resolves its deferred block, and a potion references its effects.
+        let position = |key: &str| {
+            LIVE_MOD_REGISTRATION_ROSTER
+                .iter()
+                .position(|registry| registry.key == key)
+                .unwrap_or_else(|| panic!("{key} is not serviced"))
+        };
+        assert!(position("minecraft:block") < position("minecraft:item"));
+        assert!(position("minecraft:block") < position("minecraft:block_entity_type"));
+        assert!(position("minecraft:mob_effect") < position("minecraft:potion"));
+    }
+
+    /// The SR1 census decodes into the adapter's posting order and rejects every
+    /// shape a divergent adapter could publish.
+    #[test]
+    fn live_mod_bridge_registration_census_round_trips_and_fails_closed() {
+        let mut wire = String::from("SR1\n");
+        for registry in LIVE_MOD_REGISTRATION_ROSTER {
+            wire.push_str(&format!("R\t{}\n", registry.key));
+        }
+        wire.push_str("E\tminecraft:block\tfirst:stone\n");
+        wire.push_str("E\tminecraft:block\tfirst:zeta\n");
+        wire.push_str("E\tminecraft:sound_event\tfirst:ping\n");
+        wire.push_str("end");
+        let census = live_mod_registration_census_from_wire(&wire).expect("census rejected");
+        assert_eq!(census.registry_count(), LIVE_MOD_REGISTRATION_ROSTER.len());
+        assert_eq!(census.entry_count(), 3);
+        assert_eq!(
+            census.entries_for("minecraft:block").to_vec(),
+            vec!["first:stone".to_string(), "first:zeta".to_string()]
+        );
+        assert_eq!(
+            census.entries_for("minecraft:sound_event").to_vec(),
+            vec!["first:ping".to_string()]
+        );
+        assert!(census.entries_for("minecraft:potion").is_empty());
+        // An empty but complete census is the zero-mod boot.
+        let empty = format!(
+            "SR1\n{}end",
+            LIVE_MOD_REGISTRATION_ROSTER
+                .iter()
+                .map(|registry| format!("R\t{}\n", registry.key))
+                .collect::<String>()
+        );
+        let empty = live_mod_registration_census_from_wire(&empty).expect("empty census rejected");
+        assert_eq!(empty.entry_count(), 0);
+
+        let reordered = wire.replacen(
+            "R\tminecraft:block\nR\tminecraft:item\n",
+            "R\tminecraft:item\nR\tminecraft:block\n",
+            1,
+        );
+        let partial = wire.replacen("R\tminecraft:potion\n", "", 1);
+        let unknown = wire.replacen("R\tminecraft:potion", "R\tminecraft:jukebox_song", 1);
+        let unsorted = wire.replacen(
+            "E\tminecraft:block\tfirst:stone\nE\tminecraft:block\tfirst:zeta\n",
+            "E\tminecraft:block\tfirst:zeta\nE\tminecraft:block\tfirst:stone\n",
+            1,
+        );
+        let vanilla_name = wire.replacen("first:stone", "minecraft:stone", 1);
+        let detached = wire.replacen("E\tminecraft:sound_event", "E\tminecraft:block", 1);
+        for (label, malformed, expected) in [
+            ("header", wire.replacen("SR1", "S2", 1), "invalid SR1"),
+            ("reordered", reordered, "out of canonical order"),
+            ("partial", partial, "closed 13 of 14"),
+            ("unknown", unknown, "out of canonical order"),
+            ("unsorted", unsorted, "duplicate or out-of-order"),
+            ("vanilla namespace", vanilla_name, "invalid dynamic registry name"),
+            ("detached", detached, "not open"),
+            ("open", wire.replacen("end", "", 1), "missing SR1"),
+            ("trailing", format!("{wire}\nextra"), "trailing records"),
+        ] {
+            let error = live_mod_registration_census_from_wire(&malformed)
+                .expect_err(&format!("{label} census accepted"));
+            assert!(
+                error.contains(expected),
+                "{label} census failed with {error:?}, expected {expected:?}"
+            );
+        }
+    }
+
+    /// Load order is dependency-first over `BEFORE` / `AFTER` / solver-`REQUIRED`
+    /// edges, ties break on the mod id, and a real cycle keeps a deterministic
+    /// tail instead of stalling.
+    #[test]
+    fn live_mod_bridge_load_order_is_dependency_first_and_tie_broken_by_mod_id() {
+        let plan = DualLoaderPlan {
+            unified_mods: vec![
+                // Jar names sort against the dependency order on purpose: a
+                // file name must never decide which mod loads first.
+                planned("alpha", "z-alpha.jar", Vec::new()),
+                planned(
+                    "beta",
+                    "a-beta.jar",
+                    vec![edge("alpha", ModDependencyOrdering::Before, false)],
+                ),
+                planned(
+                    "gamma",
+                    "m-gamma.jar",
+                    vec![edge("beta", ModDependencyOrdering::None, true)],
+                ),
+                planned(
+                    "delta",
+                    "a-delta.jar",
+                    vec![edge("alpha", ModDependencyOrdering::After, false)],
+                ),
+                // Independent pair: the tie-break is the mod id, not the JAR.
+                planned("zulu", "0-zulu.jar", Vec::new()),
+                planned("alfa", "9-alfa.jar", Vec::new()),
+                // A real cycle: members keep a sorted, deterministic tail.
+                planned(
+                    "yankee",
+                    "c-yankee.jar",
+                    vec![edge("xray", ModDependencyOrdering::None, true)],
+                ),
+                planned(
+                    "xray",
+                    "d-xray.jar",
+                    vec![edge("yankee", ModDependencyOrdering::None, true)],
+                ),
+            ],
+            ..DualLoaderPlan::default()
+        };
+        assert_eq!(
+            live_mod_mod_load_order(&plan),
+            [
+                "alfa", "delta", "alpha", "beta", "gamma", "zulu", "xray", "yankee"
+            ]
+            .iter()
+            .map(|id| (*id).to_string())
+            .collect::<Vec<_>>()
+        );
+        // An `after` edge is a reverse edge: the declaring mod loads first.
+        let reversed = DualLoaderPlan {
+            unified_mods: vec![
+                planned(
+                    "first",
+                    "b-first.jar",
+                    vec![edge("second", ModDependencyOrdering::After, false)],
+                ),
+                planned("second", "a-second.jar", Vec::new()),
+            ],
+            ..DualLoaderPlan::default()
+        };
+        assert_eq!(
+            live_mod_mod_load_order(&reversed),
+            ["first".to_string(), "second".to_string()]
+        );
+        // A client-side edge never orders a dedicated server: the two mods stay
+        // independent and the tie-break decides.
+        let ignored = DualLoaderPlan {
+            unified_mods: vec![
+                planned(
+                    "client_peer",
+                    "a-client.jar",
+                    vec![client_edge("server_peer", ModDependencyOrdering::Before)],
+                ),
+                planned("server_peer", "z-server.jar", Vec::new()),
+            ],
+            ..DualLoaderPlan::default()
+        };
+        assert_eq!(
+            live_mod_mod_load_order(&ignored),
+            ["client_peer".to_string(), "server_peer".to_string()]
+        );
+        // Adoption rank pairs each row with its load-order slot, so the report
+        // follows the dependency order too.
+        let positions: BTreeMap<String, usize> = ["alfa", "delta", "alpha", "beta"]
+            .iter()
+            .enumerate()
+            .map(|(index, id)| ((*id).to_string(), index))
+            .collect();
+        assert_eq!(
+            live_mod_adoption_rank(None, "z-unknown.jar", &positions),
+            (positions.len(), "z-unknown".to_string())
+        );
+        assert!(
+            live_mod_adoption_rank(None, "alfa.jar", &positions)
+                < live_mod_adoption_rank(None, "0-delta.jar", &positions)
+        );
+    }
+}
+
+/// The two Rust->JVM dispatch seams the NeoForge adapter mounts on the tick and
+/// in front of the hurt pipeline. Both must be free when no adapter is mounted:
+/// a vanilla server pays no JNI crossing and never loses a hit.
+#[cfg(all(test, feature = "mod-suite", feature = "neoforge-events"))]
+mod live_mod_neoforge_dispatch_seam_tests {
+    use super::*;
+
+    /// Owner-thread dispatch can only exist once an adapter is mounted, which
+    /// no unit test does; the seam then answers with its documented no-op shape
+    /// rather than blocking on a JVM that is not there.
+    #[test]
+    fn live_mod_bridge_tick_and_damage_seams_defer_to_an_unmounted_adapter() {
+        let _guard = crate::world_guard();
+        assert!(
+            java_compat::NEOFORGE.get().is_none(),
+            "another test mounted the NeoForge runtime; this seam test needs it unmounted"
+        );
+        assert!(!live_mod_dispatch_server_tick(true));
+        assert!(!live_mod_dispatch_server_tick(false));
+        assert_eq!(live_mod_dispatch_living_damage_pre(7.0), Some(7.0));
+        assert_eq!(live_mod_entity_damage_pre(7.0), Some(7.0));
+        // No adapter means no census: the read answers None instead of
+        // inventing a roster or panicking on the absent JVM.
+        assert!(live_mod_install_registration_census().is_none());
     }
 }

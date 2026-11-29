@@ -410,6 +410,67 @@ pub(crate) fn fetch_registry_snapshot(env: &mut JNIEnv) -> Result<ModRegistrySna
     ModRegistrySnapshot::from_wire(&wire.map_err(|error| java_error(env, error))?)
 }
 
+/// Frozen SR1 registration census from `Bootstrap.registrationCensusEncoded()`.
+/// The host decodes it against its own registry roster; this layer only carries
+/// the wire so a default build (no `mod-suite`) never pays for the decode.
+#[cfg(feature = "neoforge-events")]
+pub(crate) fn fetch_registration_census(env: &mut JNIEnv) -> Result<String, String> {
+    if OWNER.get() != Some(&thread::current().id()) {
+        return Err("SR1 registration census requires the JVM owner thread".into());
+    }
+    note_jni_dispatch();
+    let wire = env.with_local_frame(4, |env| -> jni::errors::Result<String> {
+        let encoded = env
+            .call_static_method(
+                "net/megu/neoforge/Bootstrap",
+                "registrationCensusEncoded",
+                "()Ljava/lang/String;",
+                &[],
+            )?
+            .l()?;
+        let encoded = JString::from(encoded);
+        let wire = env.get_string(&encoded)?.into();
+        Ok(wire)
+    });
+    wire.map_err(|error| java_error(env, error))
+}
+
+/// Call one host dispatch entry point on the JVM owner and return its wire.
+/// Every `dispatch*Encoded` entry has the same contract: stage mutations into
+/// `MutationBuffer` and answer the S1 batch text, so the caller can decode it
+/// with `decode_mutation_batch`.
+#[cfg(all(feature = "neoforge-events", feature = "mod-suite"))]
+fn call_hooks_wire(
+    env: &mut JNIEnv,
+    hooks: &JClass,
+    method: &str,
+    signature: &str,
+    args: &[JValue],
+) -> Result<String, String> {
+    if OWNER.get() != Some(&thread::current().id()) {
+        return Err("Host dispatch requires the JVM owner thread".into());
+    }
+    note_jni_dispatch();
+    let wire = env.with_local_frame(8, |env| -> jni::errors::Result<String> {
+        let result = env.call_static_method(hooks, method, signature, args)?;
+        let encoded = JString::from(result.l()?);
+        Ok(env.get_string(&encoded)?.into())
+    });
+    wire.map_err(|error| java_error(env, error))
+}
+
+/// An S1 batch that staged nothing — the answer of every host dispatch whose
+/// frozen listener census is empty, without a JNI crossing.
+#[cfg(all(feature = "neoforge-events", feature = "mod-suite"))]
+fn idle_s1_batch() -> S1EventOutcome {
+    S1EventOutcome {
+        canceled: false,
+        break_exp: None,
+        chat_message: None,
+        mutations: Vec::new(),
+    }
+}
+
 /// Frozen Java-callback census taken once at bootstrap. `false` means the
 /// adapter proved no game-bus listeners and no S3/S4 registrations exist, so
 /// every post-freeze dispatch is a deterministic no-op the host shortcuts
@@ -1154,6 +1215,10 @@ pub(crate) struct NeoForgeRuntime {
     java_callbacks: bool,
     jobs: std::sync::mpsc::SyncSender<NeoForgeJob>,
     staged: std::sync::Mutex<Option<StagedMods>>,
+    /// Frozen SR1 census: the serviced registries in canonical order and every
+    /// name each one registered. The live bridge decodes it with the same
+    /// roster, so a divergent adapter fails closed at startup.
+    registration_census: String,
 }
 
 #[cfg(feature = "neoforge-events")]
@@ -1185,6 +1250,87 @@ impl NeoForgeRuntime {
 
     pub(crate) fn cleanup_staged_mods(&self) {
         self.staged.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+
+    /// Frozen SR1 registration census, for the live bridge's roster check.
+    #[cfg(feature = "mod-suite")]
+    pub(crate) fn registration_census(&self) -> &str {
+        &self.registration_census
+    }
+
+    /// Post `ServerTickEvent.Pre`/`Post` on the tick head/tail. The Rust tick
+    /// owns the loop and the ordering; this only stages the listeners'
+    /// mutations, which the caller applies through the shared S1 commit path.
+    /// The live bridge is the only driver, so the seam exists with it.
+    #[cfg(feature = "mod-suite")]
+    pub(crate) fn server_tick(&self, pre: bool, has_time: bool) -> Result<S1EventOutcome, String> {
+        if !self.java_callbacks {
+            return Ok(idle_s1_batch());
+        }
+        let outcome = self.call(move |env, hooks, _| {
+            let (method, signature) = if pre {
+                ("dispatchServerTickPreEncoded", "(Z)Ljava/lang/String;")
+            } else {
+                ("dispatchServerTickPostEncoded", "(Z)Ljava/lang/String;")
+            };
+            let wire = call_hooks_wire(env, hooks, method, signature, &[JValue::Bool(has_time.into())])?;
+            let outcome = decode_mutation_batch(&wire)?;
+            validate_s1_outcome(&outcome)?;
+            Ok(outcome)
+        })?;
+        validate_mod_block_states(&self.registry, &outcome)?;
+        Ok(outcome)
+    }
+
+    /// Post `LivingDamageEvent.Pre` before the hurt pipeline absorbs the hit.
+    /// Returns the amount the listeners settled on (already validated) plus the
+    /// S1 batch they staged.
+    #[cfg(feature = "mod-suite")]
+    pub(crate) fn living_damage_pre(
+        &self,
+        original_damage: f32,
+        reduced_damage: f32,
+    ) -> Result<(f32, S1EventOutcome), String> {
+        if !original_damage.is_finite()
+            || original_damage < 0.0
+            || !reduced_damage.is_finite()
+            || reduced_damage < 0.0
+        {
+            return Err("Invalid host damage amount".into());
+        }
+        if !self.java_callbacks {
+            return Ok((reduced_damage, idle_s1_batch()));
+        }
+        let (damage, outcome) = self.call(move |env, hooks, _| {
+            let wire = call_hooks_wire(
+                env,
+                hooks,
+                "dispatchLivingDamagePreEncoded",
+                "(FF)Ljava/lang/String;",
+                &[
+                    JValue::Float(original_damage),
+                    JValue::Float(reduced_damage),
+                ],
+            )?;
+            // `D<tab><damage>\n<S1 batch>`: the rewritten amount first, then the
+            // same batch every other entry point returns.
+            let (damage, batch) = wire
+                .split_once('\n')
+                .ok_or_else(|| "malformed living-damage wire".to_string())?;
+            let damage: f32 = damage
+                .strip_prefix("D\t")
+                .ok_or_else(|| "malformed living-damage header".to_string())?
+                .parse()
+                .map_err(|_| "invalid living-damage amount".to_string())?;
+            if !damage.is_finite() || damage < 0.0 {
+                return Err("invalid living-damage amount".to_string());
+            }
+            let outcome = decode_mutation_batch(batch)?;
+            validate_s1_outcome(&outcome)?;
+            Ok((damage, outcome))
+        })?;
+        validate_mod_block_states(&self.registry, &outcome)?;
+        Ok((damage, outcome))
     }
 
     pub(crate) fn event(&self, event: S1Event<String>) -> Result<S1EventOutcome, String> {
@@ -1735,6 +1881,14 @@ fn serve_neoforge(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let registry = fetch_registry_snapshot(env)?;
     let java_callbacks = fetch_java_callbacks(env)?;
+    let registration_census = fetch_registration_census(env)?;
+    let registry_lines = registration_census
+        .lines()
+        .filter(|line| line.starts_with("R\t"))
+        .count();
+    eprintln!(
+        "[mod-compatibility] NeoForge registration census: {registry_lines} registry line(s)"
+    );
     let outcome = dispatch_s1_event(env, hooks, S1Event::<&str>::RegisterCommands)?;
     validate_mod_block_states(&registry, &outcome)?;
     let mut commands = apply_s1_outcome(outcome)?.registered_commands;
@@ -1782,6 +1936,7 @@ fn serve_neoforge(
             java_callbacks,
             jobs: send,
             staged: std::sync::Mutex::new(staged),
+            registration_census,
         })
         .map_err(|_| "NeoForge runtime already initialized")?;
     ready.send(Ok(())).map_err(|_| "Server startup abandoned")?;
@@ -2701,6 +2856,7 @@ mod tests {
             java_callbacks: false,
             jobs: send,
             staged: std::sync::Mutex::new(None),
+            registration_census: "SR1\nend".to_string(),
         };
         let baseline = jni_dispatch_count();
         for i in 0..1_000 {
@@ -2815,6 +2971,7 @@ mod tests {
             java_callbacks: true,
             jobs: dead_send,
             staged: std::sync::Mutex::new(None),
+            registration_census: "SR1\nend".to_string(),
         };
         for result in [
             subscribed

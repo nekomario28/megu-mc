@@ -112,27 +112,77 @@ public final class ServerHooks {
     }
 
     static DispatchResult onServerTickPre(boolean hasTime) {
-        requireHostDispatch();
-        return dispatch(new ServerTickEvent.Pre(hasTime)).result();
+        return serverTickPre(hasTime).result();
     }
 
     static DispatchResult onServerTickPost(boolean hasTime) {
+        return serverTickPost(hasTime).result();
+    }
+
+    /**
+     * Host entry for the tick head. The Rust tick owns the loop; this only posts
+     * {@code ServerTickEvent.Pre} against the frozen listener set and stages the
+     * listeners' mutations for the host to apply.
+     */
+    public static String dispatchServerTickPreEncoded(boolean hasTime) {
+        return serverTickPre(hasTime).encode();
+    }
+
+    /** Host entry for the tick tail; same staging contract as the head. */
+    public static String dispatchServerTickPostEncoded(boolean hasTime) {
+        return serverTickPost(hasTime).encode();
+    }
+
+    private static PostedEvent serverTickPre(boolean hasTime) {
         requireHostDispatch();
-        return dispatch(new ServerTickEvent.Post(hasTime)).result();
+        return dispatch(new ServerTickEvent.Pre(hasTime));
+    }
+
+    private static PostedEvent serverTickPost(boolean hasTime) {
+        requireHostDispatch();
+        return dispatch(new ServerTickEvent.Post(hasTime));
     }
 
     static DamageResult onLivingDamagePre(LivingEntity entity, float originalDamage, float reducedDamage) {
+        var posted = livingDamagePre(entity, originalDamage, reducedDamage);
+        return new DamageResult(posted.container().getNewDamage(), posted.event().result().mutations());
+    }
+
+    /**
+     * Host entry for the pre-absorption damage phase. The Rust hurt seam is
+     * entity-agnostic (it carries the amount only), so a listener observes this
+     * host living-entity view rather than the damage receiver's identity; the
+     * rewritten amount and the staged mutations are what the host consumes.
+     *
+     * <p>Wire: {@code D<tab><new damage>} then the standard S1 batch for the
+     * staged mutations.
+     */
+    public static String dispatchLivingDamagePreEncoded(float originalDamage, float reducedDamage) {
+        var posted = livingDamagePre(new HostLivingEntity(), originalDamage, reducedDamage);
+        return "D\t" + posted.container().getNewDamage() + "\n" + posted.event().encode();
+    }
+
+    private record DamageDispatch(DamageContainer container, PostedEvent event) { }
+
+    private static DamageDispatch livingDamagePre(LivingEntity entity, float originalDamage, float reducedDamage) {
         requireHostDispatch();
         requireDamage(originalDamage);
         requireDamage(reducedDamage);
         var container = new DamageContainer(originalDamage, reducedDamage);
         var event = new LivingDamageEvent.Pre(Objects.requireNonNull(entity), container);
-        var result = dispatch(event, posted -> {
-            requireDamage(posted.getNewDamage());
+        var posted = dispatch(event, publish -> {
+            requireDamage(publish.getNewDamage());
             return null;
-        }).result();
-        return new DamageResult(container.getNewDamage(), result.mutations());
+        });
+        return new DamageDispatch(container, posted);
     }
+
+    /**
+     * The damage receiver the entity-agnostic host seam can name: a living
+     * entity with no position, dimension, or player identity. A listener that
+     * inspects identity sees this view, never a fabricated player.
+     */
+    static final class HostLivingEntity extends LivingEntity { }
 
     private static void requireHostDispatch() {
         DirectBatchBridge.requireOwner();

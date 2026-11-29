@@ -6,11 +6,8 @@ import java.util.Map;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import net.minecraft.core.Registry;
-import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
-import net.minecraft.world.item.Item;
-import net.minecraft.world.level.block.Block;
 import net.neoforged.bus.api.Event;
 import net.neoforged.fml.event.IModBusEvent;
 
@@ -93,9 +90,16 @@ public class RegisterEvent extends Event implements IModBusEvent {
         return registered.get(name);
     }
 
+    /**
+     * Value class the registration's factory must produce. The serviced
+     * registries and their types live in {@code net.megu.neoforge.RegistryRoster}
+     * so the bootstrap's posting order and this validation can never disagree;
+     * a registry the adapter does not service fails closed here, before any mod
+     * factory runs.
+     */
     static Class<?> valueType(ResourceKey<?> key) {
-        if (key == Registries.BLOCK) return Block.class;
-        if (key == Registries.ITEM) return Item.class;
-        throw new IllegalArgumentException("Unsupported registry key: " + key);
+        Class<?> type = net.megu.neoforge.RegistryRoster.valueType(key);
+        if (type == null) throw new IllegalArgumentException("Unsupported registry key: " + key);
+        return type;
     }
 }

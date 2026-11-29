@@ -29,6 +29,11 @@ import net.neoforged.neoforge.registries.RegisterEvent;
 
 /** Static compatibility gate followed by the supported NeoForge event bootstrap. */
 public final class Bootstrap {
+    /** First free ID in the pinned 1.21.1 vanilla block-state table. */
+    static final int FIRST_MOD_BLOCK_STATE_ID = 26_684;
+    /** First free ID in the pinned 1.21.1 vanilla item table. */
+    static final int FIRST_MOD_ITEM_ID = 1_333;
+
     static Object instance;
     private static URLClassLoader modLoader;
     private static final Map<String, Object> instances = new LinkedHashMap<>();
@@ -36,6 +41,7 @@ public final class Bootstrap {
     private static final Map<String, ModContainer> modContainers = new LinkedHashMap<>();
     private static final List<Class<?>> gameSubscribers = new ArrayList<>();
     private static String frozenRegistry;
+    private static String registrationCensus;
     private static boolean initialized;
 
     private Bootstrap() { }
@@ -134,11 +140,22 @@ public final class Bootstrap {
         DirectBatchBridge.freezeRegistration();
     }
 
+    /**
+     * Close the registration phase for every serviced registry, in the
+     * canonical order {@link RegistryRoster} declares.
+     *
+     * <p>Each registry's event finishes on every mod bus before the next
+     * registry opens, so a later factory sees the earlier registry bound: item
+     * factories resolve deferred blocks, potion factories resolve mob effects.
+     * Only {@code BLOCK} and {@code ITEM} own a Megu runtime ID space, so only
+     * they emit S2 records; every serviced registry contributes to the SR1
+     * census, which carries the posting order and the registered names.
+     */
     private static String freezeRegistries() {
         var wire = new StringBuilder("S2\n");
-        // Registry keys are ordered block, item. Finish the block event on every
-        // mod bus first so item factories can resolve their deferred blocks.
-        for (var key : List.of(Registries.BLOCK, Registries.ITEM)) {
+        var census = new StringBuilder("SR1\n");
+        for (var entry : RegistryRoster.order()) {
+            var key = entry.key();
             var event = new RegisterEvent(key);
             try {
                 for (IEventBus bus : modBuses.values()) bus.post(event);
@@ -148,21 +165,41 @@ public final class Bootstrap {
             var names = event.registeredNames().stream()
                 .sorted(Comparator.comparing(ResourceLocation::getNamespace).thenComparing(ResourceLocation::getPath))
                 .toList();
-            // First free IDs in the pinned 1.21.1 vanilla block-state and item tables.
-            int id = key == Registries.BLOCK ? 26_684 : 1_333;
-            for (ResourceLocation name : names) {
-                Object value = event.registeredValue(name);
-                if (key == Registries.BLOCK) S4CapabilityBridge.bindBlock(id, name, (Block) value);
-                else S4CapabilityBridge.bindItem(id, (Item) value);
-                wire.append(key.location()).append('\t').append(id++).append('\t').append(name).append('\n');
+            census.append("R\t").append(key.location()).append('\n');
+            for (ResourceLocation name : names) census.append("E\t").append(key.location()).append('\t').append(name).append('\n');
+            if (key == Registries.BLOCK) {
+                int id = FIRST_MOD_BLOCK_STATE_ID;
+                for (ResourceLocation name : names) {
+                    S4CapabilityBridge.bindBlock(id, name, (Block) event.registeredValue(name));
+                    wire.append(key.location()).append('\t').append(id++).append('\t').append(name).append('\n');
+                }
+            } else if (key == Registries.ITEM) {
+                int id = FIRST_MOD_ITEM_ID;
+                for (ResourceLocation name : names) {
+                    S4CapabilityBridge.bindItem(id, (Item) event.registeredValue(name));
+                    wire.append(key.location()).append('\t').append(id++).append('\t').append(name).append('\n');
+                }
             }
         }
+        registrationCensus = census.append("end").toString();
         return wire.append("end").toString();
     }
 
     public static synchronized String frozenRegistryEncoded() {
         if (!initialized) throw new IllegalStateException("NeoForge registry is not frozen");
         return frozenRegistry;
+    }
+
+    /**
+     * Frozen SR1 census: one {@code R} record per serviced registry in the
+     * canonical registration order, then one {@code E} record per registered
+     * name. The host decodes it with the same roster, so a divergent order or a
+     * registry the host does not service fails closed at startup instead of
+     * silently dropping registrations.
+     */
+    public static synchronized String registrationCensusEncoded() {
+        if (!initialized) throw new IllegalStateException("NeoForge registry is not frozen");
+        return registrationCensus;
     }
 
     /**
@@ -245,6 +282,7 @@ public final class Bootstrap {
     public static synchronized void close() throws java.io.IOException {
         initialized = false;
         frozenRegistry = null;
+        registrationCensus = null;
         DirectBatchBridge.clearRegistration();
         CommandDispatcher.clearRegisteredCommands();
         S4NetworkBridge.clearRegistration();
