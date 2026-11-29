@@ -3539,7 +3539,11 @@ fn save_world_into_impl(f: &mut Vec<u8>, companion_sink: Option<&mut WorldCompan
                 }
             }
             (
-                board.objectives.values().map(|obj| (obj.name.clone(), obj.criteria)).collect::<Vec<_>>(),
+                board
+                    .objectives
+                    .values()
+                    .map(|obj| (obj.name.clone(), obj.criteria.clone()))
+                    .collect::<Vec<_>>(),
                 board.display(ScoreboardDisplaySlot::Sidebar).unwrap_or_default().to_string(),
             )
         };
@@ -3726,7 +3730,7 @@ fn save_world_into_impl(f: &mut Vec<u8>, companion_sink: Option<&mut WorldCompan
             // Legacy objective criteria and sidebar selection.
             megu_core::varint::write_varlong_i64(scoreboard_objectives.len() as i64, &mut *f);
             for (obj, criterion) in scoreboard_objectives {
-                let name = scoreboard_criterion_name(criterion);
+                let name = scoreboard_criterion_name(&criterion);
                 (*f).extend_from_slice(&(obj.len() as u16).to_be_bytes());
                 (*f).extend_from_slice(obj.as_bytes());
                 (*f).extend_from_slice(&(name.len() as u16).to_be_bytes());
@@ -3896,8 +3900,9 @@ fn save_world_into_impl(f: &mut Vec<u8>, companion_sink: Option<&mut WorldCompan
     // nothing while empty, same default-only convention as WBE1.
     append_bossbar_footer(f);
     append_team_footer(f);
-    // RCP1/STA1 tuck between TEM1 and MOF1: per-player recipe books and stat
-    // counters emit nothing while their registries are empty.
+    // SBC1/RCP1/STA1 tuck between TEM1 and MOF1: per-player recipe books and
+    // stat counters emit nothing while their registries are empty.
+    append_scoreboard_footer(f);
     append_recipe_book_footer(f);
     append_player_stats_footer(f);
     // MOF1/AER1 tuck between WBE1 and WBD1: each is emitted only while its
@@ -6672,10 +6677,8 @@ fn decode_legacy_meta(
                         if let (Some(objective), Some(criterion)) =
                             (board.objectives.get_mut(&on), ScoreboardCriteria::parse(&criterion))
                         {
+                            objective.render_type = criterion.render_type();
                             objective.criteria = criterion;
-                            if criterion == ScoreboardCriteria::Health {
-                                objective.render_type = ScoreboardRenderType::Hearts;
-                            }
                         }
                         p += tl;
                     }
@@ -6860,11 +6863,12 @@ fn decode_world_payload(payload: &[u8]) -> Result<(), &'static str> {
     // MOF1/AER1 tuck between WBE1 and WBD1; footers strip last-written-first.
     let (payload, aer1) = read_mod_bridge_trailer(payload, AERONAUTICS_TRAILER_MAGIC)?;
     let (payload, mof1) = read_mod_bridge_trailer(payload, MOD_OFFLOAD_TRAILER_MAGIC)?;
-    // STA1/RCP1 tuck between MOF1 and TEM1: strip them last-written-first.
+    // STA1/RCP1/SBC1 tuck between MOF1 and TEM1: strip them last-written-first.
     let (payload, saved_stats) = read_player_stats_footer(payload)?;
     let (payload, saved_recipe_books) = read_recipe_book_footer(payload)?;
-    // TEM1/BAR1 tuck between MOF1 and WBE1: strip them last-written-first.
-    let (payload, saved_teams) = read_team_footer(payload)?;
+    let (payload, saved_scoreboard) = read_scoreboard_footer(payload)?;
+    // TEM1/BAR1 tuck between SBC1 and WBE1: strip them last-written-first.
+    let (payload, saved_teams, saved_team_visibilities) = read_team_footer(payload)?;
     let (payload, saved_bossbars) = read_bossbar_footer(payload)?;
     let (payload, wbe_entries) = read_wbe_footer(payload)?;
     let (payload, sign_meta_records) = read_sign_meta_footer(payload)?;
@@ -7366,7 +7370,10 @@ fn decode_world_payload(payload: &[u8]) -> Result<(), &'static str> {
     }
     restore_wbe_entries(wbe_entries);
     restore_saved_bossbars(saved_bossbars);
-    restore_saved_teams(saved_teams);
+    restore_saved_teams(saved_teams, saved_team_visibilities);
+    if let Some(saved_scoreboard) = saved_scoreboard {
+        restore_saved_scoreboard(saved_scoreboard);
+    }
     restore_saved_recipe_books(saved_recipe_books);
     restore_saved_player_stats(saved_stats);
     restore_saved_block_entities(block_entities);
@@ -8048,9 +8055,15 @@ fn restore_wbe_entries(entries: Vec<(DimBlockPos, VanillaBlockEntity)>) {
 
 const BOSSBAR_MAGIC: &[u8; 4] = b"BAR1";
 const TEAM_MAGIC: &[u8; 4] = b"TEM1";
-const GAMEPLAY_REGISTRY_SCHEMA: u8 = 1;
+const SCOREBOARD_MAGIC: &[u8; 4] = b"SBC1";
+/// Schema 2 adds the bossbar property flags to BAR1 and the per-team
+/// `deathMessageVisibility` block to TEM1; readers accept 1 and 2.
+const GAMEPLAY_REGISTRY_SCHEMA: u8 = 2;
+const SCOREBOARD_SCHEMA: u8 = 1;
 const MAX_SAVED_BARS: usize = 4_096;
 const MAX_SAVED_TEAMS: usize = 4_096;
+const MAX_SAVED_OBJECTIVES: usize = 4_096;
+const MAX_SAVED_SCORES: usize = 262_144;
 const MAX_BAR_PLAYERS: usize = 65_536;
 const MAX_TEAM_MEMBERS: usize = 65_536;
 const MAX_REGISTRY_STR: usize = 8_192;
@@ -8105,6 +8118,8 @@ fn append_bossbar_footer(out: &mut Vec<u8>) {
         for uuid in uuids {
             out.extend_from_slice(uuid);
         }
+        // Schema 2: the darken-screen / boss-music / world-fog flag byte.
+        out.push(bar.flags());
     }
     let size = (out.len() - start) as u64;
     save_numbers!(out, size);
@@ -8119,7 +8134,8 @@ fn read_bossbar_footer(
         return Ok((payload, Vec::new()));
     };
     let mut input = SaveInput(body);
-    if input.byte()? != GAMEPLAY_REGISTRY_SCHEMA {
+    let schema = input.byte()?;
+    if !matches!(schema, 1 | GAMEPLAY_REGISTRY_SCHEMA) {
         return Err("unsupported bossbar footer");
     }
     let count = input.var_count(4)?;
@@ -8139,6 +8155,11 @@ fn read_bossbar_footer(
             value: i32::from_be_bytes(input.take()?),
             max: i32::from_be_bytes(input.take()?),
             visible: input.flag()?,
+            // Schema 1 predates the property flags: vanilla `BossEvent`
+            // defaults all three on.
+            darken_screen: true,
+            play_boss_music: true,
+            create_world_fog: true,
             players: HashSet::new(),
         };
         if bar.max <= 0 {
@@ -8154,7 +8175,16 @@ fn read_bossbar_footer(
                 return Err("duplicate bossbar player");
             }
         }
-        let bar = Bossbar { players, ..bar };
+        let mut bar = Bossbar { players, ..bar };
+        if schema >= 2 {
+            let flags = input.byte()?;
+            if flags > 7 {
+                return Err("invalid bossbar flags");
+            }
+            bar.darken_screen = flags & 1 != 0;
+            bar.play_boss_music = flags & 2 != 0;
+            bar.create_world_fog = flags & 4 != 0;
+        }
         bars.push((id, bar));
     }
     if !input.0.is_empty() {
@@ -8186,18 +8216,39 @@ fn append_team_footer(out: &mut Vec<u8>) {
             write_registry_str(out, member);
         }
     }
+    // Schema 2: `deathMessageVisibility` lives outside `Team` (the wire
+    // packet does not carry it), so it round-trips as a trailing
+    // (team, visibility) block. Entries for deleted teams are dropped.
+    {
+        let vis = team_death_message_visibilities()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut entries: Vec<(&String, &String)> = vis
+            .iter()
+            .filter(|(team, _)| reg.teams.contains_key(*team))
+            .collect();
+        entries.sort();
+        megu_core::varint::write_varlong_i64(entries.len() as i64, out);
+        for (team, visibility) in entries {
+            write_registry_str(out, team);
+            write_registry_str(out, visibility);
+        }
+    }
     let size = (out.len() - start) as u64;
     save_numbers!(out, size);
     out.extend_from_slice(TEAM_MAGIC);
 }
 
-fn read_team_footer(payload: &[u8]) -> Result<(&[u8], TeamRegistry), &'static str> {
+fn read_team_footer(
+    payload: &[u8],
+) -> Result<(&[u8], TeamRegistry, HashMap<String, String>), &'static str> {
     let (payload, body) = split_save_footer(payload, TEAM_MAGIC)?;
     let Some(body) = body else {
-        return Ok((payload, TeamRegistry::default()));
+        return Ok((payload, TeamRegistry::default(), HashMap::new()));
     };
     let mut input = SaveInput(body);
-    if input.byte()? != GAMEPLAY_REGISTRY_SCHEMA {
+    let schema = input.byte()?;
+    if !matches!(schema, 1 | GAMEPLAY_REGISTRY_SCHEMA) {
         return Err("unsupported team footer");
     }
     let count = input.var_count(4)?;
@@ -8255,10 +8306,32 @@ fn read_team_footer(payload: &[u8]) -> Result<(&[u8], TeamRegistry), &'static st
             return Err("duplicate team name");
         }
     }
+    let mut visibilities = HashMap::new();
+    if schema >= 2 {
+        let vcount = input.var_count(3)?;
+        if vcount > MAX_SAVED_TEAMS {
+            return Err("invalid team visibility count");
+        }
+        for _ in 0..vcount {
+            let team = read_registry_str(&mut input)?;
+            let visibility = read_registry_str(&mut input)?;
+            if !TEAM_DEATH_MESSAGE_VISIBILITIES.contains(&visibility.as_str()) {
+                return Err("invalid team death message visibility");
+            }
+            // A visibility for a team the save does not carry is corrupt —
+            // the writer filters those out, so only hand edits reach here.
+            if !reg.teams.contains_key(&team) {
+                return Err("team visibility for unknown team");
+            }
+            if visibilities.insert(team, visibility).is_some() {
+                return Err("duplicate team visibility");
+            }
+        }
+    }
     if !input.0.is_empty() {
         return Err("trailing bytes in team footer");
     }
-    Ok((payload, reg))
+    Ok((payload, reg, visibilities))
 }
 
 fn restore_saved_bossbars(entries: SavedBossbars) {
@@ -8266,8 +8339,186 @@ fn restore_saved_bossbars(entries: SavedBossbars) {
         entries.into_iter().collect();
 }
 
-fn restore_saved_teams(reg: TeamRegistry) {
+fn restore_saved_teams(reg: TeamRegistry, death_visibilities: HashMap<String, String>) {
     *teams().lock().unwrap_or_else(|e| e.into_inner()) = reg;
+    *team_death_message_visibilities()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = death_visibilities;
+}
+
+// ---------- scoreboard state (SBC1) ----------
+//
+// The legacy mid-payload scoreboard section only carries objective names,
+// score values and the sidebar slot — display names, render types, criteria
+// names, trigger locks and the other 18 display slots would die on restart.
+// SBC1 tucks between TEM1 and RCP1 and is authoritative for all of it; a
+// save without the footer keeps the legacy sidebar-only behaviour.
+
+/// `(name, criteria, display name, render type)` per saved objective.
+type SavedObjectives = Vec<(String, ScoreboardCriteria, String, ScoreboardRenderType)>;
+/// `(objective, owner, value, trigger enabled)` per saved score row.
+type SavedScores = Vec<(String, String, i32, bool)>;
+
+struct SavedScoreboard {
+    objectives: SavedObjectives,
+    scores: SavedScores,
+    /// All 19 protocol display slots in declaration order.
+    slots: [Option<String>; 19],
+}
+
+fn append_scoreboard_footer(out: &mut Vec<u8>) {
+    let board = scoreboard().lock().unwrap_or_else(|e| e.into_inner());
+    let has_state = !board.objectives.is_empty()
+        || board.scores.values().any(|scores| !scores.is_empty())
+        || board.display_slots.iter().any(Option::is_some);
+    if !has_state {
+        return;
+    }
+    let start = out.len();
+    out.push(SCOREBOARD_SCHEMA);
+    let mut objectives: Vec<&ScoreboardObjective> = board.objectives.values().collect();
+    objectives.sort_by(|a, b| a.name.cmp(&b.name));
+    megu_core::varint::write_varlong_i64(objectives.len() as i64, out);
+    for objective in objectives {
+        write_registry_str(out, &objective.name);
+        write_registry_str(out, objective.criteria.name());
+        write_registry_str(out, &objective.display_name);
+        out.push(match objective.render_type {
+            ScoreboardRenderType::Integer => 0,
+            ScoreboardRenderType::Hearts => 1,
+        });
+    }
+    let mut scores: Vec<(&String, &String, &ScoreboardScore)> = board
+        .scores
+        .iter()
+        .flat_map(|(objective, rows)| {
+            rows.iter()
+                .map(move |(owner, score)| (objective, owner, score))
+        })
+        .collect();
+    scores.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    megu_core::varint::write_varlong_i64(scores.len() as i64, out);
+    for (objective, owner, score) in scores {
+        write_registry_str(out, objective);
+        write_registry_str(out, owner);
+        save_numbers!(out, score.value);
+        out.push(u8::from(score.trigger_enabled));
+    }
+    for slot in &board.display_slots {
+        match slot {
+            Some(name) => {
+                out.push(1);
+                write_registry_str(out, name);
+            }
+            None => out.push(0),
+        }
+    }
+    let size = (out.len() - start) as u64;
+    save_numbers!(out, size);
+    out.extend_from_slice(SCOREBOARD_MAGIC);
+}
+
+fn read_scoreboard_footer(
+    payload: &[u8],
+) -> Result<(&[u8], Option<SavedScoreboard>), &'static str> {
+    let (payload, body) = split_save_footer(payload, SCOREBOARD_MAGIC)?;
+    let Some(body) = body else {
+        return Ok((payload, None));
+    };
+    let mut input = SaveInput(body);
+    if input.byte()? != SCOREBOARD_SCHEMA {
+        return Err("unsupported scoreboard footer");
+    }
+    let ocount = input.var_count(4)?;
+    if ocount > MAX_SAVED_OBJECTIVES {
+        return Err("invalid scoreboard objective count");
+    }
+    let mut objectives = Vec::with_capacity(ocount);
+    for _ in 0..ocount {
+        let name = read_registry_str(&mut input)?;
+        if name.is_empty() {
+            return Err("empty scoreboard objective name");
+        }
+        let criteria_name = read_registry_str(&mut input)?;
+        let criteria = ScoreboardCriteria::parse(&criteria_name)
+            .ok_or("invalid scoreboard criteria")?;
+        let display_name = read_registry_str(&mut input)?;
+        let render_type = match input.byte()? {
+            0 => ScoreboardRenderType::Integer,
+            1 => ScoreboardRenderType::Hearts,
+            _ => return Err("invalid scoreboard render type"),
+        };
+        objectives.push((name, criteria, display_name, render_type));
+    }
+    let scount = input.var_count(4)?;
+    if scount > MAX_SAVED_SCORES {
+        return Err("invalid scoreboard score count");
+    }
+    let mut scores = Vec::with_capacity(scount);
+    for _ in 0..scount {
+        let objective = read_registry_str(&mut input)?;
+        let owner = read_registry_str(&mut input)?;
+        let value = i32::from_be_bytes(input.take()?);
+        let trigger_enabled = input.flag()?;
+        scores.push((objective, owner, value, trigger_enabled));
+    }
+    let mut slots: [Option<String>; 19] = std::array::from_fn(|_| None);
+    for slot in &mut slots {
+        *slot = input.flag()?.then(|| read_registry_str(&mut input)).transpose()?;
+    }
+    if !input.0.is_empty() {
+        return Err("trailing bytes in scoreboard footer");
+    }
+    Ok((
+        payload,
+        Some(SavedScoreboard {
+            objectives,
+            scores,
+            slots,
+        }),
+    ))
+}
+
+fn restore_saved_scoreboard(saved: SavedScoreboard) {
+    let mut board = scoreboard().lock().unwrap_or_else(|e| e.into_inner());
+    for (name, criteria, display_name, render_type) in saved.objectives {
+        if board.objectives.contains_key(&name) {
+            let objective = board.objectives.get_mut(&name).unwrap();
+            objective.criteria = criteria;
+            objective.display_name = display_name;
+            objective.render_type = render_type;
+        } else {
+            board.objectives.insert(
+                name.clone(),
+                ScoreboardObjective {
+                    name,
+                    criteria,
+                    display_name,
+                    render_type,
+                },
+            );
+        }
+    }
+    for (objective, owner, value, trigger_enabled) in saved.scores {
+        // A score row for an objective the save does not carry is corrupt;
+        // the writer emits objectives before scores so this cannot happen
+        // on a footer this build wrote.
+        if !board.objectives.contains_key(&objective) {
+            continue;
+        }
+        if let Ok(score) = board.score_mut(&owner, &objective) {
+            score.value = value;
+            score.trigger_enabled = trigger_enabled;
+        }
+    }
+    // The footer is authoritative for every slot: a save that wrote it saw
+    // the whole 19-slot array, so absent slots are cleared, not preserved.
+    for (index, slot) in saved.slots.iter().enumerate() {
+        board.display_slots[index] = match slot {
+            Some(name) if board.objectives.contains_key(name) => Some(name.clone()),
+            _ => None,
+        };
+    }
 }
 
 // ---------- per-player gameplay state (RCP1 / STA1) ----------
@@ -11031,6 +11282,9 @@ mod fix_save_tests {
                     value: 37,
                     max: 100,
                     visible: true,
+                    darken_screen: false,
+                    play_boss_music: true,
+                    create_world_fog: false,
                     players: [[9u8; 16], [7u8; 16]].into_iter().collect(),
                 },
             );
@@ -11043,6 +11297,9 @@ mod fix_save_tests {
                     value: 0,
                     max: 20,
                     visible: false,
+                    darken_screen: true,
+                    play_boss_music: true,
+                    create_world_fog: true,
                     players: HashSet::new(),
                 },
             );
@@ -11057,6 +11314,8 @@ mod fix_save_tests {
         assert_eq!(raid.name, "{\"text\":\"Raid!\"}");
         assert_eq!((raid.color, raid.style, raid.value, raid.max), (4, 2, 37, 100));
         assert!(raid.visible);
+        assert!(!raid.darken_screen && raid.play_boss_music && !raid.create_world_fog);
+        assert_eq!(raid.flags(), 0b010);
         assert_eq!(raid.players.len(), 2);
         assert!(raid.players.contains(&[9u8; 16]) && raid.players.contains(&[7u8; 16]));
         let quiet = entries.iter().find(|(id, _)| id == "empty:bar").map(|(_, b)| b).unwrap();
@@ -11092,11 +11351,21 @@ mod fix_save_tests {
             reg.join("red", "alice").unwrap();
             reg.join("red", "bob").unwrap();
         }
+        // `deathMessageVisibility` lives outside `Team`; TEM1 schema 2 must
+        // round-trip it or the setting silently resets to `always`.
+        team_death_message_visibilities()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert("red".to_owned(), "hideForOtherTeams".to_owned());
         let mut out = Vec::new();
         append_team_footer(&mut out);
         assert!(out.ends_with(TEAM_MAGIC));
-        let (rest, reg) = read_team_footer(&out).unwrap();
+        let (rest, reg, visibilities) = read_team_footer(&out).unwrap();
         assert!(rest.is_empty());
+        assert_eq!(
+            visibilities.get("red").map(String::as_str),
+            Some("hideForOtherTeams")
+        );
         let team = reg.get("red").unwrap();
         assert_eq!(team.display_name, "Red Team");
         assert_eq!(team.color, 14);
@@ -11132,6 +11401,122 @@ mod fix_save_tests {
         assert!(read_team_footer(&framed).is_err(), "duplicate member in team");
         teams().lock().unwrap_or_else(|e| e.into_inner()).teams.clear();
         teams().lock().unwrap_or_else(|e| e.into_inner()).member_team.clear();
+        team_death_message_visibilities()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    /// SBC1 must round-trip everything the legacy mid-payload scoreboard
+    /// section cannot: criteria names (not just `dummy`), display names,
+    /// render types, trigger locks, score values and all 19 display slots —
+    /// a restart used to silently drop every one of them.
+    #[test]
+    fn save_scoreboard_footer_round_trips_full_board_state() {
+        if test_support::isolated_world_test() {
+            return;
+        }
+        let _guard = world_guard();
+        {
+            let mut board = scoreboard().lock().unwrap_or_else(|e| e.into_inner());
+            *board = ScoreboardEngine::default();
+            board
+                .add_objective(ScoreboardObjective {
+                    name: "jumps".to_owned(),
+                    criteria: ScoreboardCriteria::parse("minecraft.custom:minecraft.jump").unwrap(),
+                    display_name: "Jump Count".to_owned(),
+                    render_type: ScoreboardRenderType::Integer,
+                })
+                .unwrap();
+            board
+                .add_objective(ScoreboardObjective {
+                    name: "health".to_owned(),
+                    criteria: ScoreboardCriteria::Health,
+                    display_name: "Health".to_owned(),
+                    render_type: ScoreboardRenderType::Hearts,
+                })
+                .unwrap();
+            board
+                .set_display(ScoreboardDisplaySlot::Sidebar, Some("jumps"))
+                .unwrap();
+            board
+                .set_display(ScoreboardDisplaySlot::TeamRed, Some("health"))
+                .unwrap();
+            board.set("alice", "jumps", 42).unwrap();
+            board.set("bob", "health", 13).unwrap_err(); // health is read-only
+        }
+        // Trigger lock state needs a trigger objective; add one and arm it.
+        {
+            let mut board = scoreboard().lock().unwrap_or_else(|e| e.into_inner());
+            board
+                .add_objective(ScoreboardObjective {
+                    name: "quest".to_owned(),
+                    criteria: ScoreboardCriteria::Trigger,
+                    display_name: "Quest".to_owned(),
+                    render_type: ScoreboardRenderType::Integer,
+                })
+                .unwrap();
+            board.enable_trigger("carol", "quest").unwrap();
+            board.trigger_add("carol", "quest", 1).unwrap();
+            // trigger_add consumed the lock; re-arm and leave it set so the
+            // footer must carry trigger_enabled = true.
+            board.enable_trigger("carol", "quest").unwrap();
+        }
+        let mut out = b"payload".to_vec();
+        append_scoreboard_footer(&mut out);
+        assert!(out.ends_with(SCOREBOARD_MAGIC));
+        let (rest, saved) = read_scoreboard_footer(&out).unwrap();
+        assert_eq!(rest, b"payload");
+        let saved = saved.expect("footer present");
+        assert_eq!(saved.objectives.len(), 3);
+        let jumps = saved
+            .objectives
+            .iter()
+            .find(|(name, ..)| name == "jumps")
+            .unwrap();
+        assert_eq!(
+            jumps.1,
+            ScoreboardCriteria::parse("minecraft.custom:minecraft.jump").unwrap()
+        );
+        assert_eq!(jumps.2, "Jump Count");
+        assert_eq!(jumps.3, ScoreboardRenderType::Integer);
+        let health = saved
+            .objectives
+            .iter()
+            .find(|(name, ..)| name == "health")
+            .unwrap();
+        assert_eq!(health.3, ScoreboardRenderType::Hearts);
+        assert!(saved
+            .scores
+            .iter()
+            .any(|(o, owner, v, t)| o == "jumps" && owner == "alice" && *v == 42 && !*t));
+        assert!(saved
+            .scores
+            .iter()
+            .any(|(o, owner, v, t)| o == "quest" && owner == "carol" && *v == 1 && *t));
+        assert_eq!(saved.slots[ScoreboardDisplaySlot::Sidebar as usize].as_deref(), Some("jumps"));
+        assert_eq!(
+            saved.slots[ScoreboardDisplaySlot::TeamRed as usize].as_deref(),
+            Some("health")
+        );
+        assert!(saved.slots[ScoreboardDisplaySlot::List as usize].is_none());
+        // Restore into a cleared board and confirm the state lands.
+        {
+            let mut board = scoreboard().lock().unwrap_or_else(|e| e.into_inner());
+            *board = ScoreboardEngine::default();
+        }
+        restore_saved_scoreboard(saved);
+        let board = scoreboard().lock().unwrap_or_else(|e| e.into_inner());
+        let jumps = board.objective("jumps").unwrap();
+        assert_eq!(jumps.criteria.name(), "minecraft.custom:minecraft.jump");
+        assert_eq!(jumps.display_name, "Jump Count");
+        assert_eq!(board.get("alice", "jumps"), Some(42));
+        assert_eq!(board.display(ScoreboardDisplaySlot::Sidebar), Some("jumps"));
+        assert_eq!(board.display(ScoreboardDisplaySlot::TeamRed), Some("health"));
+        // The armed trigger lock survived the round trip.
+        let quest_score = board.scores["quest"]["carol"].trigger_enabled;
+        assert!(quest_score);
+        *scoreboard().lock().unwrap_or_else(|e| e.into_inner()) = ScoreboardEngine::default();
     }
 
     #[test]

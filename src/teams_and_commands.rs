@@ -79,7 +79,9 @@ impl Team {
             display_name: display_name.unwrap_or(name).to_owned(),
             color: 21,
             friendly_fire: true,
-            see_friendly_invisibles: false,
+            // Vanilla `PlayerTeam` defaults `seeFriendlyInvisibles` to true
+            // (`eyb` ctor: both friendly flags start set).
+            see_friendly_invisibles: true,
             nametag_visibility: "always".to_owned(),
             collision_rule: "always".to_owned(),
             prefix: String::new(),
@@ -439,6 +441,75 @@ fn decode_set_player_team(data: &[u8]) -> Option<SetPlayerTeamPacket> {
 fn p3b_broadcast_team_packet(payload: Vec<u8>) {
     let pkt = payload.clone();
     fanout_in(&client_snapshot(), |_| true, |_| (0x60, pkt.clone()));
+}
+
+// ----- join fan-out: teams + scoreboard + bossbars (vanilla placeNewPlayer) -----
+
+/// Vanilla `PlayerList.placeNewPlayer` state push, encoded for one joining
+/// client: every live team as a CreateTeam (mode 0, member list included),
+/// every display-tracked objective with its scores and display slots (the
+/// same set `sync_scoreboard` streams), and every boss bar whose player set
+/// already contains the joiner.
+///
+/// This is a drop-in replacement for the join-time `sync_scoreboard` call —
+/// it emits everything that function sends plus teams and boss bars, so the
+/// caller must swap, not add, to avoid double-sending objectives. The
+/// `board` reference comes from the caller's existing `scoreboard()` guard —
+/// this function must not re-lock it (the session holds it across the send).
+/// Central hook in `play_protocol_session.rs`: replace the join-time
+/// `sync_scoreboard(&mut w, &board)` block with a drain, e.g.
+/// `for (id, body) in encode_join_scoreboard_and_teams_packets(&me.uuid, &board) { let _ = send_packet(&mut w, id, body); }`.
+#[allow(dead_code)] // Lane 6 wires the call site in play_protocol_session.rs.
+fn encode_join_scoreboard_and_teams_packets(
+    player_uuid: &[u8; 16],
+    board: &ScoreboardEngine,
+) -> Vec<WorldMechanismsPacket> {
+    let mut out = Vec::new();
+    {
+        let reg = teams().lock().unwrap_or_else(|e| e.into_inner());
+        for team in reg.list() {
+            let entities: Vec<String> = team.members.iter().cloned().collect();
+            out.push((
+                0x60,
+                set_player_team_packet(&team.name, TEAM_MODE_ADD_TEAM, Some(team), &entities),
+            ));
+        }
+    }
+    // `ServerScoreboard` tracking: a client only receives objectives bound
+    // to a display slot, their scores, and the slot bindings themselves.
+    for objective in board.objectives.values() {
+        if !scoreboard_tracked(board, &objective.name) {
+            continue;
+        }
+        out.push(encode_scoreboard_objective(ScoreboardObjectivePacket::Create(
+            objective, None,
+        )));
+    }
+    for (objective, scores) in &board.scores {
+        if !scoreboard_tracked(board, objective) {
+            continue;
+        }
+        for (owner, score) in scores {
+            out.push(encode_scoreboard_score(owner, objective, score.value, None, None));
+        }
+    }
+    for (slot, objective) in board.display_slots.iter().enumerate() {
+        if let Some(objective) = objective {
+            out.push((0x57, display_pkt(slot as i64, objective)));
+        }
+    }
+    {
+        let bars = bossbars().lock().unwrap_or_else(|e| e.into_inner());
+        let mut ids: Vec<&String> = bars.keys().collect();
+        ids.sort();
+        for id in ids {
+            let bar = &bars[id];
+            if bar.visible && bar.players.contains(player_uuid) {
+                out.push((0x0a, bossbar_pkt(id, 0, Some(bar))));
+            }
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -7828,6 +7899,77 @@ mod teams_and_commands_tests {
         pkt.push(0xaa);
         assert!(decode_set_player_team(&pkt[..pkt.len() - 1]).is_some());
         assert!(decode_set_player_team(&pkt[..2]).is_none());
+    }
+
+    /// Vanilla `PlayerTeam` (`eyb`) defaults `seeFriendlyInvisibles` to true —
+    /// only `friendlyFire` starts unset in some builds; the friendly-flags
+    /// byte for a fresh team is `0b11`, not `0b01`.
+    #[test]
+    fn team_new_defaults_see_friendly_invisibles_true() {
+        let team = Team::new("fresh", None);
+        assert!(team.see_friendly_invisibles);
+        assert_eq!(team.friendly_flags(), 0b11);
+        assert!(team.friendly_fire);
+    }
+
+    /// The join-time state push must emit a mode-0 CreateTeam for every live
+    /// team (members included) alongside the tracked objective/score/display
+    /// packets `sync_scoreboard` already sends — vanilla
+    /// `PlayerList.placeNewPlayer` delivers all of it on join.
+    #[test]
+    fn join_encoder_emits_create_team_and_scoreboard_packets() {
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
+        let _world = world_guard();
+        {
+            let mut reg = teams().lock().unwrap_or_else(|e| e.into_inner());
+            *reg = TeamRegistry::default();
+            reg.add("red", Some("Red Team")).unwrap();
+            reg.join("red", "Alice").unwrap();
+        }
+        let mut board = ScoreboardEngine::default();
+        board
+            .add_objective(ScoreboardObjective {
+                name: "obj".to_owned(),
+                criteria: ScoreboardCriteria::Dummy,
+                display_name: "Obj".to_owned(),
+                render_type: ScoreboardRenderType::Integer,
+            })
+            .unwrap();
+        board
+            .set_display(ScoreboardDisplaySlot::Sidebar, Some("obj"))
+            .unwrap();
+        board.set("Alice", "obj", 5).unwrap();
+
+        let joiner = [7u8; 16];
+        let packets = encode_join_scoreboard_and_teams_packets(&joiner, &board);
+        let team_bodies: Vec<&[u8]> = packets
+            .iter()
+            .filter(|(id, _)| *id == 0x60)
+            .map(|(_, body)| body.as_slice())
+            .collect();
+        assert_eq!(team_bodies.len(), 1, "one CreateTeam per live team");
+        let body = team_bodies[0];
+        // write_str("red") then mode byte 0 (TEAM_MODE_ADD_TEAM).
+        assert_eq!(&body[..5], &[3, b'r', b'e', b'd', 0]);
+        // The member list carries "Alice".
+        assert!(body
+            .windows(8)
+            .any(|w| w == b"\x05Alice"), "member list includes Alice");
+        // Tracked objective: create (0x5e), score (0x61), display slot (0x57).
+        assert!(packets.iter().any(|(id, _)| *id == 0x5e));
+        assert!(packets.iter().any(|(id, _)| *id == 0x61));
+        assert!(packets.iter().any(|(id, _)| *id == 0x57));
+        // No boss bar exists, so no 0x0a add packet.
+        assert!(!packets.iter().any(|(id, _)| *id == 0x0a));
+
+        teams().lock().unwrap_or_else(|e| e.into_inner()).teams.clear();
+        teams()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .member_team
+            .clear();
     }
 
     #[test]

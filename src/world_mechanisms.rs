@@ -3205,7 +3205,12 @@ impl AdvancementDelta {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Vanilla `ObjectiveCriteria` (`eyj`): the writable `dummy`/`trigger` pair,
+/// the six read-only player-stat counters, the `teamkill.<color>` /
+/// `killedByTeam.<color>` families and the namespaced stat criteria (`avw`).
+/// `Other` carries the canonical criterion name for every parameterized
+/// family so nothing is silently rewritten to `dummy`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ScoreboardCriteria {
     Dummy,
     Trigger,
@@ -3213,19 +3218,126 @@ enum ScoreboardCriteria {
     PlayerKillCount,
     TotalKillCount,
     Health,
+    Food,
+    Air,
+    Armor,
+    Xp,
+    Level,
+    /// `teamkill.<color>`, `killedByTeam.<color>` or `<ns>.<kind>:<stat>`.
+    Other(String),
+}
+
+/// The nine vanilla stat registries that back namespaced objective criteria
+/// (`minecraft.custom:…` through `minecraft.killed_by:…`), from `Stats`.
+const STAT_CRITERIA_PREFIXES: [&str; 9] = [
+    "minecraft.custom",
+    "minecraft.mined",
+    "minecraft.crafted",
+    "minecraft.used",
+    "minecraft.broken",
+    "minecraft.picked_up",
+    "minecraft.dropped",
+    "minecraft.killed",
+    "minecraft.killed_by",
+];
+
+/// Upper bound on a parameterized criterion name (`teamkill.<color>`,
+/// `<ns>.<kind>:<stat>`); the fixed literals are all far shorter.
+const SCOREBOARD_CRITERION_NAME_MAX: usize = 1024;
+
+/// The stat half of a namespaced criterion is a vanilla stat id — the same
+/// `[a-z0-9_./-]` alphabet resource-location paths use (the `:` was already
+/// folded to `.` when the criterion name was minted).
+fn stat_criterion_path_ok(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 256
+        && path
+            .chars()
+            .all(|c| matches!(c, 'a'..='z' | '0'..='9' | '_' | '.' | '/' | '-'))
 }
 
 impl ScoreboardCriteria {
+    /// Vanilla `eyj.a(String)`: bare registry names, the two team-kill
+    /// families over the 16 team colours, and `<stat-registry>:<stat>` names
+    /// resolved against the vanilla stat registries. `minecraft:`-prefixed
+    /// core names are not criteria — the namespaced lookup only resolves
+    /// stat registries.
     fn parse(name: &str) -> Option<Self> {
-        Some(match name {
+        let core = match name {
             "dummy" => Self::Dummy,
             "trigger" => Self::Trigger,
             "deathCount" => Self::DeathCount,
             "playerKillCount" => Self::PlayerKillCount,
             "totalKillCount" => Self::TotalKillCount,
             "health" => Self::Health,
-            _ => return None,
-        })
+            "food" => Self::Food,
+            "air" => Self::Air,
+            "armor" => Self::Armor,
+            "xp" => Self::Xp,
+            "level" => Self::Level,
+            _ => return Self::parse_parameterized(name),
+        };
+        Some(core)
+    }
+
+    fn parse_parameterized(name: &str) -> Option<Self> {
+        if name.is_empty() || name.len() > SCOREBOARD_CRITERION_NAME_MAX {
+            return None;
+        }
+        for prefix in ["teamkill.", "killedByTeam."] {
+            if let Some(color) = name.strip_prefix(prefix) {
+                // Vanilla iterates the 16 `ChatFormatting` colours — the same
+                // names `TEAM_FORMATTING_NAMES` carries for team colours.
+                return TEAM_FORMATTING_NAMES[..16]
+                    .contains(&color)
+                    .then(|| Self::Other(name.to_owned()));
+            }
+        }
+        let (registry, stat) = name.split_once(':')?;
+        if STAT_CRITERIA_PREFIXES.contains(&registry) && stat_criterion_path_ok(stat) {
+            return Some(Self::Other(name.to_owned()));
+        }
+        None
+    }
+
+    /// The canonical criterion name — what `eyj.d()` returns and what
+    /// scoreboard.dat stores.
+    fn name(&self) -> &str {
+        match self {
+            Self::Dummy => "dummy",
+            Self::Trigger => "trigger",
+            Self::DeathCount => "deathCount",
+            Self::PlayerKillCount => "playerKillCount",
+            Self::TotalKillCount => "totalKillCount",
+            Self::Health => "health",
+            Self::Food => "food",
+            Self::Air => "air",
+            Self::Armor => "armor",
+            Self::Xp => "xp",
+            Self::Level => "level",
+            Self::Other(name) => name,
+        }
+    }
+
+    /// Vanilla `eyj.e()`: only the six player-stat read-outs refuse
+    /// `/scoreboard players set`; every other criterion — including the
+    /// team-kill and stat families (`avw` constructs through the writable
+    /// `eyj(String)` path) — accepts writes.
+    fn is_read_only(&self) -> bool {
+        matches!(
+            self,
+            Self::Health | Self::Food | Self::Air | Self::Armor | Self::Xp | Self::Level
+        )
+    }
+
+    /// The criterion's default render type (`eyj.f()`): `health` is the only
+    /// HEARTS criterion; everything else is INTEGER.
+    fn render_type(&self) -> ScoreboardRenderType {
+        if matches!(self, Self::Health) {
+            ScoreboardRenderType::Hearts
+        } else {
+            ScoreboardRenderType::Integer
+        }
     }
 }
 
@@ -3554,12 +3666,12 @@ impl ScoreboardEngine {
 
     fn criteria(&self, objective: &str) -> Result<ScoreboardCriteria, ScoreboardError> {
         self.objective(objective)
-            .map(|objective| objective.criteria)
+            .map(|objective| objective.criteria.clone())
             .ok_or(ScoreboardError::UnknownObjective)
     }
 
     fn require_writable(&self, objective: &str) -> Result<(), ScoreboardError> {
-        if self.criteria(objective)? == ScoreboardCriteria::Health {
+        if self.criteria(objective)?.is_read_only() {
             return Err(ScoreboardError::ReadOnlyObjective);
         }
         Ok(())
@@ -3671,11 +3783,7 @@ fn execute_scoreboard_command(
             } else {
                 display.join(" ")
             };
-            let render_type = if criteria == ScoreboardCriteria::Health {
-                ScoreboardRenderType::Hearts
-            } else {
-                ScoreboardRenderType::Integer
-            };
+            let render_type = criteria.render_type();
             engine
                 .add_objective(ScoreboardObjective {
                     name: (*name).into(),
@@ -9735,6 +9843,81 @@ mod world_mechanisms_tests {
         assert_eq!(
             board.trigger_add("Alex", "quest", 1),
             Err(ScoreboardError::TriggerLocked)
+        );
+    }
+
+    /// Vanilla `eyj` (`ObjectiveCriteria`): every criterion name the jar
+    /// registry resolves must round-trip through `parse`/`name` with its own
+    /// `read_only` flag and default render type — nothing may collapse to
+    /// `dummy`, and only the six player-stat read-outs may be read-only.
+    #[test]
+    fn scoreboard_criteria_vanilla_registry_names_survive_parse() {
+        for (name, criteria, read_only, render) in [
+            ("dummy", ScoreboardCriteria::Dummy, false, ScoreboardRenderType::Integer),
+            ("trigger", ScoreboardCriteria::Trigger, false, ScoreboardRenderType::Integer),
+            ("deathCount", ScoreboardCriteria::DeathCount, false, ScoreboardRenderType::Integer),
+            ("playerKillCount", ScoreboardCriteria::PlayerKillCount, false, ScoreboardRenderType::Integer),
+            ("totalKillCount", ScoreboardCriteria::TotalKillCount, false, ScoreboardRenderType::Integer),
+            ("health", ScoreboardCriteria::Health, true, ScoreboardRenderType::Hearts),
+            ("food", ScoreboardCriteria::Food, true, ScoreboardRenderType::Integer),
+            ("air", ScoreboardCriteria::Air, true, ScoreboardRenderType::Integer),
+            ("armor", ScoreboardCriteria::Armor, true, ScoreboardRenderType::Integer),
+            ("xp", ScoreboardCriteria::Xp, true, ScoreboardRenderType::Integer),
+            ("level", ScoreboardCriteria::Level, true, ScoreboardRenderType::Integer),
+        ] {
+            let parsed = ScoreboardCriteria::parse(name).unwrap_or_else(|| panic!("{name}"));
+            assert_eq!(parsed, criteria, "{name}");
+            assert_eq!(parsed.name(), name, "{name}");
+            assert_eq!(parsed.is_read_only(), read_only, "{name}");
+            assert_eq!(parsed.render_type(), render, "{name}");
+        }
+        // Parameterized families keep their exact canonical names.
+        for name in [
+            "teamkill.red",
+            "teamkill.dark_blue",
+            "killedByTeam.white",
+            "minecraft.custom:minecraft.jump",
+            "minecraft.mined:minecraft.stone",
+            "minecraft.crafted:minecraft.stick",
+            "minecraft.used:minecraft.diamond_sword",
+            "minecraft.broken:minecraft.diamond_ore",
+            "minecraft.picked_up:minecraft.apple",
+            "minecraft.dropped:minecraft.rotten_flesh",
+            "minecraft.killed:minecraft.zombie",
+            "minecraft.killed_by:minecraft.creeper",
+        ] {
+            let parsed = ScoreboardCriteria::parse(name)
+                .unwrap_or_else(|| panic!("{name} must parse"));
+            assert_eq!(parsed.name(), name, "{name}");
+            assert!(!parsed.is_read_only(), "{name} stays writable");
+            assert_eq!(parsed.render_type(), ScoreboardRenderType::Integer, "{name}");
+        }
+        // Non-criteria must not parse: unknown colours, unknown stat
+        // registries, non-stat namespaces and the formatting-only colour ids.
+        for name in [
+            "teamkill.magenta",
+            "teamkill.obfuscated",
+            "killedByTeam.bold",
+            "minecraft.custom",
+            "minecraft.enchanted:minecraft.sharpness",
+            "other",
+            "",
+        ] {
+            assert_eq!(ScoreboardCriteria::parse(name), None, "{name}");
+        }
+        // Every new stat criterion is writable on the engine path — only the
+        // six read-outs refuse `players set`.
+        let mut board = ScoreboardEngine::default();
+        board
+            .add_objective(objective("jumps", ScoreboardCriteria::parse("minecraft.custom:minecraft.jump").unwrap()))
+            .unwrap();
+        board
+            .add_objective(objective("hunger", ScoreboardCriteria::Food))
+            .unwrap();
+        assert!(board.set("Alex", "jumps", 3).is_ok());
+        assert_eq!(
+            board.set("Alex", "hunger", 3),
+            Err(ScoreboardError::ReadOnlyObjective)
         );
     }
 

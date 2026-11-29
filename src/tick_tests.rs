@@ -9006,7 +9006,8 @@ fn the_tick_preserves_the_saved_world_payload_byte_for_byte() {
         read_mod_bridge_trailer(before_aeronautics, MOD_OFFLOAD_TRAILER_MAGIC).unwrap();
     let (before_stats, _) = read_player_stats_footer(before_offload).unwrap();
     let (before_recipes, _) = read_recipe_book_footer(before_stats).unwrap();
-    let (before_teams, _) = read_team_footer(before_recipes).unwrap();
+    let (before_scoreboard, _) = read_scoreboard_footer(before_recipes).unwrap();
+    let (before_teams, _, _) = read_team_footer(before_scoreboard).unwrap();
     let (before_bossbars, _) = read_bossbar_footer(before_teams).unwrap();
     let (before_wbe, _) = read_wbe_footer(before_bossbars).unwrap();
     let (before_signs, _) = read_sign_meta_footer(before_wbe).unwrap();

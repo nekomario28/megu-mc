@@ -2977,15 +2977,8 @@ fn spawn_yaw(token: Option<&str>, source: Option<&Arc<Client>>) -> Option<f32> {
 }
 
 // ---------- scoreboard ----------
-fn scoreboard_criterion_name(criterion: ScoreboardCriteria) -> &'static str {
-    match criterion {
-        ScoreboardCriteria::Dummy => "dummy",
-        ScoreboardCriteria::Trigger => "trigger",
-        ScoreboardCriteria::DeathCount => "deathCount",
-        ScoreboardCriteria::PlayerKillCount => "playerKillCount",
-        ScoreboardCriteria::TotalKillCount => "totalKillCount",
-        ScoreboardCriteria::Health => "health",
-    }
+fn scoreboard_criterion_name(criterion: &ScoreboardCriteria) -> &str {
+    criterion.name()
 }
 
 fn scoreboard() -> &'static Mutex<ScoreboardEngine> {
@@ -3136,22 +3129,9 @@ fn scoreboard_entry_available(board: &ScoreboardEngine, owner: &str, objective: 
 }
 
 fn apply_scoreboard_command(board: &mut ScoreboardEngine, args: &[&str]) -> Result<String, String> {
-    // Vanilla accepts every tracked criteria name at parse time. The engine
-    // models `health` natively; the remaining tracked aliases (xp, level,
-    // food, air, armor) map onto the writable `dummy` criterion so the
-    // objective is recognized instead of rejected.
-    let mut rewritten_args;
-    let args = match args {
-        ["objectives", "add", _, criteria, ..]
-            if ScoreboardCriteria::parse(criteria).is_none()
-                && matches!(*criteria, "xp" | "level" | "food" | "air" | "armor") =>
-        {
-            rewritten_args = args.to_vec();
-            rewritten_args[3] = "dummy";
-            &rewritten_args[..]
-        }
-        _ => args,
-    };
+    // Vanilla `ObjectiveCriteria` accepts every core, team-kill and stat
+    // criterion name at parse time; `ScoreboardCriteria::parse` owns that
+    // registry, so no alias is rewritten here.
     let entries = match args {
         ["players", "operation", owner, objective, _, source, source_objective] => {
             &[(*owner, *objective), (*source, *source_objective)][..]
@@ -3958,11 +3938,25 @@ struct Bossbar {
     value: i32,
     max: i32,
     visible: bool,
+    /// Vanilla `BossEvent` properties — `/bossbar` never exposes them, but
+    /// boss-event producers (raids, dragon fight) set them and they ride the
+    /// wire in the add packet's flag byte and UPDATE_PROPERTIES (action 5).
+    darken_screen: bool,
+    play_boss_music: bool,
+    create_world_fog: bool,
     players: HashSet<[u8; 16]>,
 }
 impl Bossbar {
     fn progress(&self) -> f32 {
         (self.value as f32 / self.max as f32).clamp(0.0, 1.0)
+    }
+
+    /// Vanilla `ClientboundBossEventPacket` flag byte:
+    /// `darkenScreen | playBossMusic << 1 | createWorldFog << 2`.
+    fn flags(&self) -> u8 {
+        u8::from(self.darken_screen)
+            | (u8::from(self.play_boss_music) << 1)
+            | (u8::from(self.create_world_fog) << 2)
     }
 
     fn shown_to(&self, player: &Client) -> bool {
@@ -3998,7 +3992,7 @@ fn bossbar_pkt(id: &str, action: u8, bar: Option<&Bossbar>) -> Vec<u8> {
             p.extend_from_slice(&b.progress().to_be_bytes());
             write_varint(&mut p, b.color as i64);
             write_varint(&mut p, b.style as i64);
-            p.push(0);
+            p.push(b.flags());
         }
         (2, Some(b)) => p.extend_from_slice(&b.progress().to_be_bytes()),
         (3, Some(b)) => p.extend_from_slice(&chat_nbt(&b.name)),
@@ -4006,6 +4000,9 @@ fn bossbar_pkt(id: &str, action: u8, bar: Option<&Bossbar>) -> Vec<u8> {
             write_varint(&mut p, b.color as i64);
             write_varint(&mut p, b.style as i64);
         }
+        // UPDATE_PROPERTIES: the darken-screen / boss-music / world-fog flag
+        // byte alone, sent to every player the bar is currently shown to.
+        (5, Some(b)) => p.push(b.flags()),
         _ => {}
     }
     p
@@ -4040,6 +4037,10 @@ fn run_bossbar_command(args: &[&str], source: Option<&Arc<Client>>) -> String {
                 value: 0,
                 max: 100,
                 visible: true,
+                // Vanilla `BossEvent` defaults: all three properties on.
+                darken_screen: true,
+                play_boss_music: true,
+                create_world_fog: true,
                 players: HashSet::new(),
             },
         );
@@ -4183,6 +4184,28 @@ fn run_bossbar_command(args: &[&str], source: Option<&Arc<Client>>) -> String {
         _ => return USAGE.into(),
     }
     format!("Updated bossbar {id}")
+}
+
+/// Vanilla `BossEvent.setDarkenScreen`/`setPlayBossMusic`/`setCreateWorldFog`
+/// fan-out: UPDATE_PROPERTIES (action 5) to every player the bar is shown
+/// to. `/bossbar` never mutates these, so boss-event producers are the only
+/// callers; kept beside the encoder so the action cannot drift.
+#[allow(dead_code)]
+fn bossbar_update_properties(id: &str) {
+    let bars = bossbars().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(bar) = bars.get(id) else {
+        return;
+    };
+    for player in client_snapshot()
+        .iter()
+        .filter(|p| bar.shown_to(p))
+    {
+        let _ = send_packet(
+            &mut player.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            0x0a,
+            bossbar_pkt(id, 5, Some(bar)),
+        );
+    }
 }
 
 fn adv_prog() -> &'static Mutex<Advancements> {

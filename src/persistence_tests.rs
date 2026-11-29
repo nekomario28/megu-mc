@@ -22,7 +22,8 @@ fn full_state_frame(payload: &[u8]) -> std::ops::Range<usize> {
     let (legacy, _) = read_mod_bridge_trailer(legacy, MOD_OFFLOAD_TRAILER_MAGIC).unwrap();
     let (legacy, _) = read_player_stats_footer(legacy).unwrap();
     let (legacy, _) = read_recipe_book_footer(legacy).unwrap();
-    let (legacy, _) = read_team_footer(legacy).unwrap();
+    let (legacy, _) = read_scoreboard_footer(legacy).unwrap();
+    let (legacy, _, _) = read_team_footer(legacy).unwrap();
     let (legacy, _) = read_bossbar_footer(legacy).unwrap();
     let (legacy, _) = read_wbe_footer(legacy).unwrap();
     let (legacy, _) = read_sign_meta_footer(legacy).unwrap();

@@ -5961,6 +5961,10 @@ fn live_raid_bossbar_write(
         value: total,
         max: total,
         visible: true,
+        // Vanilla `BossEvent` defaults: all three properties on.
+        darken_screen: true,
+        play_boss_music: true,
+        create_world_fog: true,
         players: HashSet::new(),
     });
     let previous_players = bar.players.clone();
