@@ -93,8 +93,8 @@ fn pack_normal_octahedral(n: [f32; 3]) -> u32 { 0 }
 fn unpack_normal_octahedral(p: u32) -> [f32; 3] { [0.0; 3] }
 fn pack_albedo_unorm8x4(a: [f32; 3], f: u8) -> u32 { 0 }
 fn unpack_albedo_unorm8x4(p: u32) -> [f32; 3] { [0.0; 3] }
-const LIT_FRAGMENT_F16_WGSL: &str = "";
-fn lit_wgsl_f16() -> String { String::new() }
+const COMPOSITE_LIT_WGSL: &str = "";
+fn lit_wgsl_f16() -> String { COMPOSITE_LIT_WGSL.replace("f32", "f16") }
 fn lit_wgsl(shader_f16: bool) -> String {
     if shader_f16 {
         lit_wgsl_f16()

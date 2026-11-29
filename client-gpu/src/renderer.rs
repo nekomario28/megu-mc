@@ -6681,119 +6681,22 @@ pub fn composed_shadow_wgsl(source: &str, terrain: bool) -> String {
 // SHADER_F16 half-precision fragment variants (capability-gated)
 // ---------------------------------------------------------------------------
 
-/// `enable f16;` replacement for `COMPOSITE_TERRAIN_WGSL`'s two fragment
-/// entry points. The 64 point-light accumulate — the per-pixel ALU hot
-/// path — runs on `vec3<f16>` accumulators: deltas are computed in `f32`
-/// (world coordinates never leave full precision) then clamped into the
-/// finite `f16` range so an extreme coordinate can never feed `inf` into
-/// the half-precision dot products. Every delta beyond ±32000 contributes
-/// zero either way — real light radii are orders of magnitude smaller —
-/// so the clamp is a no-op for reachable geometry. Vertex inputs, varyings,
-/// fog mixes and the filmic shoulder stay `f32`.
-const TERRAIN_FRAGMENT_F16_WGSL: &str = r#"
-@fragment
-fn terrain_fs(in: TerrainFragment) -> @location(0) vec4<f32> {
-    let n = normalize(in.normal);
-    let texel = atlas_sample_rect(in.atlas_rect, in.atlas_anim, in.uv);
-    if texel.a < 0.1 {
-        discard;
-    }
-    var color = in.albedo;
-    let lightmap = in.light;
-    let surface = in.albedo * texel.rgb * lightmap;
-    color *= texel.rgb * lightmap;
-    var light_mask = draw_light_mask(min(dyn_lights.light_count.x, 64u));
-    var light16 = vec3<f16>(0.0);
-    let n16 = vec3<f16>(n);
-    let surface16 = vec3<f16>(surface);
-    loop {
-        let i = light_mask_take(&light_mask);
-        if (i >= 64u) {
-            break;
-        }
-        let pl = dyn_lights.lights[i];
-        let d16 = vec3<f16>(clamp(
-            pl.position_radius.xyz - in.world,
-            vec3<f32>(-32000.0),
-            vec3<f32>(32000.0),
-        ));
-        let radius = f16(max(pl.position_radius.w, 0.01));
-        let dist_sq = dot(d16, d16);
-        if (dist_sq >= radius * radius) {
-            continue;
-        }
-        let dist = sqrt(max(dist_sq, f16(0.0001)));
-        let t = max(f16(1.0) - dist * (f16(1.0) / radius), f16(0.0));
-        let falloff = t * t;
-        let diffuse = max(dot(n16, d16 / dist), f16(0.0));
-        light16 += surface16 * vec3<f16>(pl.color_intensity.xyz)
-            * f16(pl.color_intensity.w) * diffuse * falloff;
-    }
-    color += vec3<f32>(light16);
-    color = mix(color, color * env.depth_tint.rgb, env.depth_tint.w);
-    color = mix(color, frame.fog_color, in.fog);
-    let fade = clamp(draw.params.x, 0.0, 1.0);
-    color = mix(frame.fog_color, color, fade);
-    return vec4<f32>(grade(color), 1.0);
-}
-
-@fragment
-fn terrain_translucent_fs(in: TranslucentFragment) -> @location(0) vec4<f32> {
-    let n = normalize(in.normal);
-    let texel = atlas_sample_rect(in.atlas_rect, in.atlas_anim, in.uv);
-    let surface = in.albedo * texel.rgb * in.light;
-    var color = surface;
-    var light_mask = draw_light_mask(min(dyn_lights.light_count.x, 64u));
-    var light16 = vec3<f16>(0.0);
-    let n16 = vec3<f16>(n);
-    let surface16 = vec3<f16>(surface);
-    loop {
-        let i = light_mask_take(&light_mask);
-        if (i >= 64u) {
-            break;
-        }
-        let pl = dyn_lights.lights[i];
-        let d16 = vec3<f16>(clamp(
-            pl.position_radius.xyz - in.world,
-            vec3<f32>(-32000.0),
-            vec3<f32>(32000.0),
-        ));
-        let radius = f16(max(pl.position_radius.w, 0.01));
-        let dist_sq = dot(d16, d16);
-        if (dist_sq >= radius * radius) {
-            continue;
-        }
-        let dist = sqrt(max(dist_sq, f16(0.0001)));
-        let t = max(f16(1.0) - dist * (f16(1.0) / radius), f16(0.0));
-        let falloff = t * t;
-        let diffuse = max(dot(n16, d16 / dist), f16(0.0));
-        light16 += surface16 * vec3<f16>(pl.color_intensity.xyz)
-            * f16(pl.color_intensity.w) * diffuse * falloff;
-    }
-    color += vec3<f32>(light16);
-    color = mix(color, color * env.depth_tint.rgb, env.depth_tint.w);
-    let fog_smooth = in.fog * in.fog * (3.0 - 2.0 * in.fog);
-    color = mix(color, frame.fog_color, fog_smooth);
-    let fade = clamp(draw.params.x, 0.0, 1.0);
-    color = mix(frame.fog_color, color, fade);
-    return vec4<f32>(grade(color), in.alpha * texel.a * (1.0 - 0.35 * fog_smooth) * fade);
-}
-"#;
-
-/// `COMPOSITE_TERRAIN_WGSL` with `enable f16;` and half-precision fragment
-/// bodies — spliced at the first `@fragment` entry so the shared prefix
-/// (uniforms, vertex shaders, helpers) is inherited verbatim and stays
-/// strictly `f32`.
+/// `COMPOSITE_TERRAIN_WGSL` with `enable f16;` and half-precision dynamic-light
+/// accumulation — derived from the single `COMPOSITE_TERRAIN_WGSL` source by
+/// swapping `DynLightVec`/`DynLightScalar` to `vec3<f16>`/`f16` (the same
+/// alias-swap pattern [`sky_wgsl_f16`] uses). Sharing one fragment source
+/// prevents f16 builds from drifting on fluid sampling, mip gradients, or the
+/// `cutout_mipped` alpha threshold.
 pub fn terrain_wgsl_f16() -> String {
-    const ANCHOR: &str = "@fragment\nfn terrain_fs(in: TerrainFragment)";
-    let split = COMPOSITE_TERRAIN_WGSL
-        .find(ANCHOR)
-        .expect("COMPOSITE_TERRAIN_WGSL fragment anchor missing");
-    format!(
-        "enable f16;\n{}{}",
-        &COMPOSITE_TERRAIN_WGSL[..split],
-        TERRAIN_FRAGMENT_F16_WGSL
-    )
+    let source = COMPOSITE_TERRAIN_WGSL.replace(
+        "alias DynLightVec = vec3<f32>;\nalias DynLightScalar = f32;",
+        "alias DynLightVec = vec3<f16>;\nalias DynLightScalar = f16;",
+    );
+    assert_ne!(
+        source, COMPOSITE_TERRAIN_WGSL,
+        "COMPOSITE_TERRAIN_WGSL dyn-light alias anchor missing"
+    );
+    format!("enable f16;\n{source}")
 }
 
 /// Use half precision for sky color accumulation. Ray directions, hashes,
@@ -19459,11 +19362,36 @@ mod color_space_boundary_tests {
                 "{name}: a fragment still bypasses the tier gate"
             );
         }
-        // The `f16` twins are spliced after the prefix, so they inherit the
-        // helper and only carry the call.
-        let terrain_twin = super::TERRAIN_FRAGMENT_F16_WGSL;
-        assert!(!terrain_twin.contains("fn grade("));
-        assert_eq!(terrain_twin.matches("grade(color),").count(), 2);
+        // The `f16` terrain variant swaps only the dynamic-light aliases, so
+        // its fragment bodies stay byte-identical to `COMPOSITE_TERRAIN_WGSL`
+        // (preventing f16 drift on fluid UVs, mip gradients, cutout_mipped 0.5
+        // threshold, and tier grading).
+        let terrain_f16 = super::terrain_wgsl_f16();
+        assert!(terrain_f16.starts_with("enable f16;\n"));
+        assert!(terrain_f16.contains("alias DynLightVec = vec3<f16>;"));
+        assert_eq!(
+            terrain_f16
+                .matches("fn grade(color: vec3<f32>) -> vec3<f32>")
+                .count(),
+            1
+        );
+        assert_eq!(terrain_f16.matches("grade(color),").count(), 2);
+        let anchor = "@fragment\nfn terrain_fs(in: TerrainFragment)";
+        let f32_frag =
+            &COMPOSITE_TERRAIN_WGSL[COMPOSITE_TERRAIN_WGSL.find(anchor).expect("f32 anchor")..];
+        let f16_frag = &terrain_f16[terrain_f16.find(anchor).expect("f16 anchor")..];
+        assert_eq!(
+            f16_frag, f32_frag,
+            "f16 terrain fragment stages must stay byte-identical to f32"
+        );
+        assert!(
+            f16_frag.contains("terrain_atlas_sample("),
+            "f16 terrain must use terrain_atlas_sample (fluid rotation + mip grad)"
+        );
+        assert!(
+            f16_frag.contains("select(0.1, 0.5, in.atlas_anim.z > 0.5)"),
+            "f16 terrain must keep the leaves-only cutout_mipped 0.5 threshold"
+        );
     }
 
     /// The tint lane is decoded at the producer, before the `unorm8x4` albedo

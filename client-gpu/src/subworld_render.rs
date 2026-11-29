@@ -3016,6 +3016,48 @@ fn terrain_translucent_vs(in: TranslucentVertex) -> TranslucentFragment {
     return out;
 }
 
+alias DynLightVec = vec3<f32>;
+alias DynLightScalar = f32;
+
+// 64-light accumulate shared by both f32 and `SHADER_F16` builds:
+// `terrain_wgsl_f16` swaps only the two aliases above to `vec3<f16>`/`f16`
+// while keeping world-coordinate subtraction in `f32` clamped into finite
+// `f16` range (±32000; real light radii are orders of magnitude smaller).
+// Every fragment stage stays one source of truth, so f16 can never drift on
+// fluid sampling, mip gradients, or the cutout_mipped threshold.
+fn accumulate_dyn_lights(world: vec3<f32>, n: vec3<f32>, surface: vec3<f32>) -> vec3<f32> {
+    var light_mask = draw_light_mask(min(dyn_lights.light_count.x, 64u));
+    var acc = DynLightVec(0.0);
+    let n_l = DynLightVec(n);
+    let surface_l = DynLightVec(surface);
+    loop {
+        let i = light_mask_take(&light_mask);
+        if (i >= 64u) {
+            break;
+        }
+        let pl = dyn_lights.lights[i];
+        let delta = DynLightVec(clamp(
+            pl.position_radius.xyz - world,
+            vec3<f32>(-32000.0),
+            vec3<f32>(32000.0),
+        ));
+        let radius = DynLightScalar(max(pl.position_radius.w, 0.01));
+        let dist_sq = dot(delta, delta);
+        // Outside the bounding sphere the falloff is exactly zero —
+        // skip before paying the sqrt.
+        if (dist_sq >= radius * radius) {
+            continue;
+        }
+        let dist = sqrt(max(dist_sq, DynLightScalar(0.0001)));
+        let t = max(DynLightScalar(1.0) - dist * (DynLightScalar(1.0) / radius), DynLightScalar(0.0));
+        let falloff = t * t;
+        let diffuse = max(dot(n_l, delta / dist), DynLightScalar(0.0));
+        acc += surface_l * DynLightVec(pl.color_intensity.xyz)
+            * DynLightScalar(pl.color_intensity.w) * diffuse * falloff;
+    }
+    return vec3<f32>(acc);
+}
+
 @fragment
 fn terrain_fs(in: TerrainFragment) -> @location(0) vec4<f32> {
     let n = normalize(in.normal);
@@ -3032,28 +3074,7 @@ fn terrain_fs(in: TerrainFragment) -> @location(0) vec4<f32> {
     let lightmap = in.light;
     let surface = in.albedo * texel.rgb * lightmap;
     color *= texel.rgb * lightmap;
-    var light_mask = draw_light_mask(min(dyn_lights.light_count.x, 64u));
-    loop {
-        let i = light_mask_take(&light_mask);
-        if (i >= 64u) {
-            break;
-        }
-        let pl = dyn_lights.lights[i];
-        let delta = pl.position_radius.xyz - in.world;
-        let radius = max(pl.position_radius.w, 0.01);
-        let dist_sq = dot(delta, delta);
-        // Outside the bounding sphere the falloff is exactly zero —
-        // skip before paying the sqrt.
-        if (dist_sq >= radius * radius) {
-            continue;
-        }
-        let dist = sqrt(max(dist_sq, 0.0001));
-        let t = max(1.0 - dist * (1.0 / radius), 0.0);
-        let falloff = t * t;
-        let diffuse = max(dot(n, delta / dist), 0.0);
-        color += surface * pl.color_intensity.xyz * pl.color_intensity.w
-            * diffuse * falloff;
-    }
+    color += accumulate_dyn_lights(in.world, n, surface);
     color = mix(color, color * env.depth_tint.rgb, env.depth_tint.w);
     color = mix(color, frame.fog_color, in.fog);
     let fade = clamp(draw.params.x, 0.0, 1.0);
@@ -3067,26 +3088,7 @@ fn terrain_translucent_fs(in: TranslucentFragment) -> @location(0) vec4<f32> {
     let texel = terrain_atlas_sample(in.atlas_rect, in.atlas_anim, in.uv, in.fluid, in.fluid_flow);
     let surface = in.albedo * texel.rgb * in.light;
     var color = surface;
-    var light_mask = draw_light_mask(min(dyn_lights.light_count.x, 64u));
-    loop {
-        let i = light_mask_take(&light_mask);
-        if (i >= 64u) {
-            break;
-        }
-        let pl = dyn_lights.lights[i];
-        let delta = pl.position_radius.xyz - in.world;
-        let radius = max(pl.position_radius.w, 0.01);
-        let dist_sq = dot(delta, delta);
-        if (dist_sq >= radius * radius) {
-            continue;
-        }
-        let dist = sqrt(max(dist_sq, 0.0001));
-        let t = max(1.0 - dist * (1.0 / radius), 0.0);
-        let falloff = t * t;
-        let diffuse = max(dot(n, delta / dist), 0.0);
-        color += surface * pl.color_intensity.xyz * pl.color_intensity.w
-            * diffuse * falloff;
-    }
+    color += accumulate_dyn_lights(in.world, n, surface);
     color = mix(color, color * env.depth_tint.rgb, env.depth_tint.w);
     let fog_smooth = in.fog * in.fog * (3.0 - 2.0 * in.fog);
     color = mix(color, frame.fog_color, fog_smooth);
@@ -3495,6 +3497,44 @@ fn billboard_vs(quad: BillboardQuadVertex, inst: BillboardInstance) -> LitFragme
     );
 }
 
+alias DynLightVec = vec3<f32>;
+alias DynLightScalar = f32;
+
+// 64-light accumulate shared by both f32 and `SHADER_F16` builds (`lit_wgsl_f16`
+// swaps only the two aliases above to `vec3<f16>`/`f16`). Keeping one `lit_fs`
+// guarantees the shadow-sampling splice (`composed_shadow_wgsl`) and every
+// cutout/fog/grade rule match across both precision tiers by construction.
+fn accumulate_dyn_lights(world: vec3<f32>, n: vec3<f32>, surface: vec3<f32>) -> vec3<f32> {
+    var light_mask = draw_light_mask(min(dyn_lights.light_count.x, 64u));
+    var acc = DynLightVec(0.0);
+    let n_l = DynLightVec(n);
+    let surface_l = DynLightVec(surface);
+    loop {
+        let i = light_mask_take(&light_mask);
+        if (i >= 64u) {
+            break;
+        }
+        let pl = dyn_lights.lights[i];
+        let delta = DynLightVec(clamp(
+            pl.position_radius.xyz - world,
+            vec3<f32>(-32000.0),
+            vec3<f32>(32000.0),
+        ));
+        let radius = DynLightScalar(max(pl.position_radius.w, 0.01));
+        let dist_sq = dot(delta, delta);
+        if (dist_sq >= radius * radius) {
+            continue;
+        }
+        let dist = sqrt(max(dist_sq, DynLightScalar(0.0001)));
+        let t = max(DynLightScalar(1.0) - dist * (DynLightScalar(1.0) / radius), DynLightScalar(0.0));
+        let falloff = t * t;
+        let diffuse = max(dot(n_l, delta / dist), DynLightScalar(0.0));
+        acc += surface_l * DynLightVec(pl.color_intensity.xyz)
+            * DynLightScalar(pl.color_intensity.w) * diffuse * falloff;
+    }
+    return vec3<f32>(acc);
+}
+
 @fragment
 fn lit_fs(in: LitFragment) -> @location(0) vec4<f32> {
     let n = normalize(in.normal);
@@ -3545,26 +3585,7 @@ fn lit_fs(in: LitFragment) -> @location(0) vec4<f32> {
         }
     }
     var color = surface * light;
-    var light_mask = draw_light_mask(min(dyn_lights.light_count.x, 64u));
-    loop {
-        let i = light_mask_take(&light_mask);
-        if (i >= 64u) {
-            break;
-        }
-        let pl = dyn_lights.lights[i];
-        let delta = pl.position_radius.xyz - in.world;
-        let radius = max(pl.position_radius.w, 0.01);
-        let dist_sq = dot(delta, delta);
-        if (dist_sq >= radius * radius) {
-            continue;
-        }
-        let dist = sqrt(max(dist_sq, 0.0001));
-        let t = max(1.0 - dist * (1.0 / radius), 0.0);
-        let falloff = t * t;
-        let diffuse = max(dot(n, delta / dist), 0.0);
-        color += surface * pl.color_intensity.xyz * pl.color_intensity.w
-            * diffuse * falloff;
-    }
+    color += accumulate_dyn_lights(in.world, n, surface);
     color = mix(color, color * env.depth_tint.rgb, env.depth_tint.w);
     // Cubic x realistic hybrid cloud optics: crisp voxel silhouettes
     // shaded by analytic light transport — a Henyey-Greenstein
@@ -3627,154 +3648,21 @@ fn lit_fs(in: LitFragment) -> @location(0) vec4<f32> {
 }
 ";
 
-/// `enable f16;` replacement for `COMPOSITE_LIT_WGSL`'s `lit_fs` — the
-/// same half-precision contract `TERRAIN_FRAGMENT_F16_WGSL` applies to
-/// the composed-terrain module: the 64 point-light accumulate
-/// (the per-pixel ALU hot path) runs on `vec3<f16>` accumulators while
-/// light deltas are computed in `f32` and clamped into finite `f16`
-/// range, so an extreme coordinate can never feed `inf` into the
-/// half-precision dot products. Vertex inputs, varyings, ambient/sun
-/// terms, fog mixes and the filmic shoulder stay `f32`; the
-/// `light += vec3<f32>(env.sun.w) * ...` line is kept byte-identical so
-/// the shadow-sampling splice in
-/// [`crate::renderer::composed_shadow_wgsl`] matches both variants.
-const LIT_FRAGMENT_F16_WGSL: &str = r#"
-@fragment
-fn lit_fs(in: LitFragment) -> @location(0) vec4<f32> {
-    let n = normalize(in.normal);
-    var texel = vec4<f32>(atlas_sample(in.atlas_index, in.uv), 1.0);
-    if (in.mat_flags & MAT_FLAG_ENTITY_TEXTURE_BIT) != 0u {
-        texel = textureSample(atlas_tex, atlas_sampler, in.uv);
-        if texel.a < 0.1 {
-            discard;
-        }
-    } else if draw.params2.w > 1.5 {
-        // Procedural particles and precipitation use a negative UV sentinel.
-        texel = vec4<f32>(1.0);
-        if all(in.uv >= vec2<f32>(0.0)) {
-            texel = textureSampleLevel(atlas_tex, atlas_sampler, in.uv, 0.0);
-        }
-    }
-    let surface = in.albedo * texel.rgb;
-    var light: vec3<f32>;
-    if vertex_light_mode() {
-        // Same light-map response as the f32 `lit_fs`: shaped terrain reads
-        // the vanilla 16x16 table instead of a baked vertex scalar, sampled
-        // per vertex and interpolated.
-        light = in.light;
-    } else {
-        light = env.ambient.rgb * mix(0.55, 1.0, n.y * 0.5 + 0.5)
-            * env.ambient.w;
-        light += vec3<f32>(env.sun.w) * max(dot(n, normalize(env.sun.xyz)), 0.0);
-        light += vec3<f32>(in.light_add);
-        // Same per-sub-world world-light decode as the f32 `lit_fs` —
-        // `params2.z` packs (block | sky << 4 | enable bit 8), `0` disables.
-        let wlight = bitcast<u32>(draw.params2.z);
-        if (wlight & 0x100u) != 0u {
-            let wb = f32(wlight & 0xfu) / 15.0;
-            let ws = f32((wlight >> 4u) & 0xfu) / 15.0;
-            let wday = clamp(env.sun.y * 2.0 + 0.2, 0.0, 1.0);
-            let wblock = wb / (3.0 - 2.0 * wb);
-            let wsky = ws / (3.0 - 2.0 * ws) * wday;
-            light *= clamp(max(wblock, wsky), 0.06, 1.0);
-        }
-    }
-    var color = surface * light;
-    var light_mask = draw_light_mask(min(dyn_lights.light_count.x, 64u));
-    var light16 = vec3<f16>(0.0);
-    let n16 = vec3<f16>(n);
-    let surface16 = vec3<f16>(surface);
-    loop {
-        let i = light_mask_take(&light_mask);
-        if (i >= 64u) {
-            break;
-        }
-        let pl = dyn_lights.lights[i];
-        let d16 = vec3<f16>(clamp(
-            pl.position_radius.xyz - in.world,
-            vec3<f32>(-32000.0),
-            vec3<f32>(32000.0),
-        ));
-        let radius = f16(max(pl.position_radius.w, 0.01));
-        let dist_sq = dot(d16, d16);
-        // Outside the bounding sphere the falloff is exactly zero —
-        // skip before paying the half-precision sqrt.
-        if (dist_sq >= radius * radius) {
-            continue;
-        }
-        let dist = sqrt(max(dist_sq, f16(0.0001)));
-        let t = max(f16(1.0) - dist * (f16(1.0) / radius), f16(0.0));
-        let falloff = t * t;
-        let diffuse = max(dot(n16, d16 / dist), f16(0.0));
-        light16 += surface16 * vec3<f16>(pl.color_intensity.xyz)
-            * f16(pl.color_intensity.w) * diffuse * falloff;
-    }
-    color += vec3<f32>(light16);
-    color = mix(color, color * env.depth_tint.rgb, env.depth_tint.w);
-    // Cubic x realistic hybrid cloud optics — the f32-twin of the
-    // baseline `lit_fs` branch (MAT_FLAG_CLOUD): HG silver lining,
-    // crown-to-belly gradient, wisp shimmer, radial horizon dissolve.
-    var cloud_alpha = 1.0;
-    if (in.mat_flags & MAT_FLAG_CLOUD_BIT) != 0u {
-        let to_frag = in.world - frame.camera_pos;
-        let view_dir = to_frag / max(length(to_frag), 0.001);
-        let sun_dir = normalize(env.sun.xyz);
-        let cos_theta = clamp(dot(view_dir, sun_dir), -1.0, 1.0);
-        let g = 0.56;
-        let hg_den = max(1.0 + g * g - 2.0 * g * cos_theta, 0.0001);
-        let hg = (1.0 - g * g) / (hg_den * sqrt(hg_den));
-        let hg_peak = (1.0 + g) / ((1.0 - g) * (1.0 - g));
-        let silver = clamp(hg / hg_peak, 0.0, 1.0);
-        let edge_glow = pow(1.0 - abs(dot(view_dir, n)), 2.0);
-        let dusk = 1.0 - smoothstep(0.0, 0.45, abs(sun_dir.y));
-        let warm = vec3<f32>(1.0, 0.62, 0.38);
-        color += in.albedo
-            * mix(vec3<f32>(1.0), warm, dusk * 0.8)
-            * silver * (0.35 + 0.65 * edge_glow) * env.sun.w * 0.30;
-        let crown = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
-        color += in.albedo * env.ambient.rgb * crown * 0.08;
-        color += in.albedo * warm * (1.0 - crown) * dusk * 0.18;
-        let t = frame._pad.x;
-        let wisp = sin(in.world.x * 0.061 + t * 0.55)
-            + sin(in.world.z * 0.047 - t * 0.41);
-        color *= 1.0 + wisp * 0.0175;
-        cloud_alpha = 1.0 + wisp * 0.0125;
-        let dist_xz = length(in.world.xz - frame.camera_pos.xz);
-        cloud_alpha *= 1.0 - smoothstep(60.0, 96.0, dist_xz);
-    }
-    // Vanilla `fog.glsl` shape: smoothstep over the cylindrical metric
-    // `max(length(xz), |y|)`; `env.atmo.y` gates the retired non-vanilla
-    // exponential term.
-    let offset = in.world - frame.camera_pos;
-    var dist = length(offset);
-    if (env.atmo.z >= 0.5) {
-        dist = max(length(offset.xz), abs(offset.y));
-    }
-    var fog_factor = smoothstep(frame.fog_start, frame.fog_end, dist);
-    if (env.atmo.y >= 0.5) {
-        fog_factor = max(fog_factor, 1.0 - exp(-dist * env.atmo.x));
-    }
-    color = mix(color, frame.fog_color, clamp(fog_factor, 0.0, 1.0));
-    let fade = clamp(draw.params.x, 0.0, 1.0);
-    color = mix(frame.fog_color, color, fade);
-    return vec4<f32>(grade(color), draw.params.y * fade * in.alpha * cloud_alpha * texel.a);
-}
-"#;
-
-/// `COMPOSITE_LIT_WGSL` with `enable f16;` and the half-precision `lit_fs`
-/// — spliced at the fragment entry so the shared prefix (uniforms, the
-/// packed-vertex decoders, all three vertex stages, helpers) is inherited
-/// verbatim and stays strictly `f32`.
+/// `COMPOSITE_LIT_WGSL` with `enable f16;` and half-precision dynamic-light
+/// accumulation — derived from the single `COMPOSITE_LIT_WGSL` source by
+/// swapping `DynLightVec`/`DynLightScalar` to `vec3<f16>`/`f16`. Keeping one
+/// fragment source guarantees `lit_fs` and the shadow-sampling splice
+/// ([`crate::renderer::composed_shadow_wgsl`]) can never drift across f32/f16.
 pub fn lit_wgsl_f16() -> String {
-    const ANCHOR: &str = "@fragment\nfn lit_fs(in: LitFragment)";
-    let split = COMPOSITE_LIT_WGSL
-        .find(ANCHOR)
-        .expect("COMPOSITE_LIT_WGSL fragment anchor missing");
-    format!(
-        "enable f16;\n{}{}",
-        &COMPOSITE_LIT_WGSL[..split],
-        LIT_FRAGMENT_F16_WGSL
-    )
+    let source = COMPOSITE_LIT_WGSL.replace(
+        "alias DynLightVec = vec3<f32>;\nalias DynLightScalar = f32;",
+        "alias DynLightVec = vec3<f16>;\nalias DynLightScalar = f16;",
+    );
+    assert_ne!(
+        source, COMPOSITE_LIT_WGSL,
+        "COMPOSITE_LIT_WGSL dyn-light alias anchor missing"
+    );
+    format!("enable f16;\n{source}")
 }
 
 /// Capability-gated sub-world lit WGSL, the same gate
@@ -4021,20 +3909,20 @@ mod light_parity_tests {
         assert_eq!(std::mem::size_of::<TerrainVertex>(), 32);
     }
 
-    /// The `f16` lit twin is spliced after the module prefix, so the grade's
-    /// single definition and the tier uniform are inherited rather than copied.
+    /// The `f16` lit variant swaps only the dynamic-light precision aliases,
+    /// so its entire `@fragment fn lit_fs` body is byte-identical to the f32
+    /// baseline — no copy-pasted twin can drift on cutout, lighting, or grade.
     #[test]
     fn the_lit_f16_twin_inherits_the_tier_graded_display() {
-        assert!(!LIT_FRAGMENT_F16_WGSL.contains("fn grade("));
-        assert!(!LIT_FRAGMENT_F16_WGSL.contains("fn filmic("));
-        assert_eq!(LIT_FRAGMENT_F16_WGSL.matches("grade(color),").count(), 1);
-        assert!(COMPOSITE_LIT_WGSL.contains("fn grade(color: vec3<f32>) -> vec3<f32>"));
-        // The twin's splice anchor must stay after the helper definitions.
-        let split = COMPOSITE_LIT_WGSL
-            .find("@fragment\nfn lit_fs(in: LitFragment)")
-            .expect("anchor");
-        assert!(COMPOSITE_LIT_WGSL[..split].contains("fn grade(color:"));
-        assert!(COMPOSITE_LIT_WGSL[..split].contains("tone: vec4<f32>"));
+        let f16_src = lit_wgsl_f16();
+        assert!(f16_src.starts_with("enable f16;\n"));
+        assert!(f16_src.contains("alias DynLightVec = vec3<f16>;"));
+        assert_eq!(f16_src.matches("fn grade(color: vec3<f32>) -> vec3<f32>").count(), 1);
+        assert_eq!(f16_src.matches("grade(color),").count(), 1);
+        let anchor = "@fragment\nfn lit_fs(in: LitFragment)";
+        let f32_frag = &COMPOSITE_LIT_WGSL[COMPOSITE_LIT_WGSL.find(anchor).expect("f32 anchor")..];
+        let f16_frag = &f16_src[f16_src.find(anchor).expect("f16 anchor")..];
+        assert_eq!(f16_frag, f32_frag, "f16 lit_fs must stay byte-identical to f32");
     }
 }
 

@@ -562,7 +562,7 @@ CHECKS = [
      "file": SUBWORLD_RENDER_RS,
      "requirements": [
          _call("lit_wgsl_f16"),
-         _c(r"\bLIT_FRAGMENT_F16_WGSL\b"),
+         _c(r"\bCOMPOSITE_LIT_WGSL\s*\.\s*replace\b"),
      ]},
     {"id": "opt-renderer-lit-wgsl-f16-consumer",
      "summary": "renderer selects lit_wgsl by the SHADER_F16 capability",
