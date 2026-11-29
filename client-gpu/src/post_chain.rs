@@ -1027,10 +1027,14 @@ struct KindResources {
     layout: wgpu::BindGroupLayout,
 }
 
+/// One pass's GPU state: which program to draw, where its output lands, and
+/// the bind group the draw uses. The pass uniform buffer is not retained
+/// here — the bind group owns the buffer for as long as the binding lives
+/// (wgpu clones the handle in `create_bind_group`), and nothing re-uploads
+/// per-pass uniforms after [`PostChainRuntime::new`].
 struct CompiledPass {
     kind: PassKind,
     outtarget: String,
-    uniform: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
 }
 
@@ -1203,7 +1207,6 @@ impl PostChainRuntime {
             passes.push(CompiledPass {
                 kind,
                 outtarget: pass.outtarget.clone(),
-                uniform,
                 bind_group,
             });
         }

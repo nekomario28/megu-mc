@@ -322,12 +322,7 @@ impl RuntimeEntityAppearanceAtlas {
                     .map(|png| (path.clone(), png))
             })
             .collect();
-        let mut composite_sources = official_composite_catalog(extras, atlas_extras);
-        // Carrier slots are every entity path the extended catalog can
-        // preserve inside a composite bin — a selected slot's direct PNG is
-        // dropped from the zip, so only paths whose canonical key is packed
-        // into a composite may carry one.
-        let slots = dynamic_carrier_slots(&composite_sources);
+        let composite_sources = official_composite_catalog(extras, atlas_extras);
         let mut out = Self {
             atlas: base_atlas.clone(),
             revision: 0,
@@ -569,6 +564,10 @@ impl RuntimeEntityAppearanceAtlas {
     }
 
     fn rebuild_atlas(&mut self) {
+        // Carrier slots are every entity path the extended catalog can
+        // preserve inside a composite bin — a selected slot's direct PNG is
+        // dropped from the zip below, so only paths whose canonical key is
+        // packed into a composite may carry one.
         let slots = dynamic_carrier_slots(&self.composite_sources);
         let packed = pack_composite_entries(&self.composite_sources, slots.len());
         let used = packed.len().min(slots.len());

@@ -2652,7 +2652,7 @@ const MAX_TEAM_MEMBERS: usize = 16_384;
 /// against the 1.21.1 server jar — the same artifact the server's
 /// `map_data` pipeline votes with). Map pixels are not block registry IDs:
 /// the wire packs `(MapColor id << 2) | Brightness slot` into one byte.
-struct MapColorFacts {
+pub(crate) struct MapColorFacts {
     /// `MapColor.MATERIAL_COLORS`: sRGB per palette id. Ids 62/63 are unused
     /// (`None`) and `NONE` (0) is transparent.
     material_rgb: Box<[Option<u32>]>,
@@ -2818,6 +2818,17 @@ fn map_color_facts() -> Option<&'static MapColorFacts> {
     match install_map_colors(&[]) {
         MapColorSlot::Loaded(facts) => Some(facts),
         MapColorSlot::Missing(_) => None,
+    }
+}
+
+/// Why the map palette is unavailable, once it has been probed — the same
+/// diagnostic contract [`visual_facts::unavailable_reason`] keeps for the
+/// graphics artifact. `Some` means the artifact is absent or failed
+/// validation, and map pixels stay transparent for that reason.
+pub fn map_colors_unavailable_reason() -> Option<&'static str> {
+    match MAP_COLOR_ACTIVE.get() {
+        Some(MapColorSlot::Missing(reason)) => Some(reason.as_str()),
+        _ => None,
     }
 }
 

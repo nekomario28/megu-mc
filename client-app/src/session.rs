@@ -357,6 +357,13 @@ pub fn online_auth_options(cfg: &CliConfig) -> OnlineAuthOptions {
 /// Listener-space spherical geometry (`azimuth`, `elevation`, `distance`),
 /// using the same convention as `SpatialAudioEngine`: `yaw_deg = 0` faces
 /// +Z, positive yaw rotates toward -X, positive azimuth is to the right.
+///
+/// The basis is `fwd = (cos p sin y, sin p, cos p cos y)`,
+/// `right = cross(fwd, world_up)` and `up = cross(right, fwd)` — the same
+/// basis [`crate::spatial_audio`] uses to lateralize voices. Looking straight
+/// up or down (`pitch = +/-90 deg`) collapses the cross product, so the
+/// yaw-plane right vector takes over there; it must carry the same sign as
+/// the audio engine's fallback or the reported side mirrors the audible ears.
 fn listener_relative(source_pos: [f32; 3], listener: &ListenerPose) -> (f32, f32, f32) {
     let d = [
         source_pos[0] - listener.position[0],
@@ -371,6 +378,7 @@ fn listener_relative(source_pos: [f32; 3], listener: &ListenerPose) -> (f32, f32
     let (sy, cy) = listener.yaw_deg.to_radians().sin_cos();
     let (sp, cp) = listener.pitch_deg.to_radians().sin_cos();
     let fwd = [cp * sy, sp, cp * cy];
+    // `cross(fwd, world_up)` with `world_up = (0, 1, 0)`.
     let right_raw = [
         fwd[1] * 0.0 - fwd[2] * 1.0,
         fwd[2] * 0.0 - fwd[0] * 0.0,
@@ -380,7 +388,11 @@ fn listener_relative(source_pos: [f32; 3], listener: &ListenerPose) -> (f32, f32
         (right_raw[0] * right_raw[0] + right_raw[1] * right_raw[1] + right_raw[2] * right_raw[2])
             .sqrt();
     let right = if right_norm < 1e-6 {
-        [cy, 0.0, -sy]
+        // Straight up/down: the cross product vanishes, so keep the yaw-plane
+        // right `[-cy, 0, sy]` — the `cp -> 0` limit of the normalized cross
+        // product above, and the same fallback `spatial_audio::listener_basis`
+        // applies. Its negation would swap the ears at `pitch = +/-90`.
+        [-cy, 0.0, sy]
     } else {
         [
             right_raw[0] / right_norm,
@@ -1616,6 +1628,59 @@ mod tests {
         assert!(params.wet_send.is_finite());
         assert!(params.rt60_mid_s.is_finite());
         assert!(!params.submerged);
+    }
+
+    /// Looking straight up (`pitch = 90`) or straight down (`pitch = -90`)
+    /// collapses `cross(forward, world_up)`, so the listener basis falls back
+    /// to the yaw-plane right vector. The fallback used to be that vector's
+    /// negation, which reported a source on the listener's right as left while
+    /// the 3D audio engine lateralized it right. Pin one source per (yaw,
+    /// pitch) pair and require the subtitle azimuth and the audible ear gains
+    /// to agree on the side, with the near-vertical non-degenerate pitches
+    /// staying on the same side as the fallback.
+    #[test]
+    fn listener_relative_right_side_survives_degenerate_pitch() {
+        use crate::spatial_audio::vanilla_spatial_gains;
+        use std::f32::consts::FRAC_PI_2;
+
+        for yaw_deg in [0.0f32, 90.0, -135.0] {
+            // Yaw-plane right: where the listener's right ear points no matter
+            // how far the head tips through vertical.
+            let (sy, cy) = yaw_deg.to_radians().sin_cos();
+            let source = [-4.0 * cy, 0.0, 4.0 * sy];
+            for pitch_deg in [90.0f32, 89.9, -90.0, -89.9] {
+                let listener = ListenerPose {
+                    position: [0.0; 3],
+                    yaw_deg,
+                    pitch_deg,
+                    velocity: [0.0; 3],
+                    submerged: false,
+                };
+                let (azimuth_rad, elevation_rad, distance_m) =
+                    listener_relative(source, &listener);
+                assert!(
+                    (distance_m - 4.0).abs() < 1e-4,
+                    "yaw {yaw_deg} pitch {pitch_deg}: distance {distance_m}"
+                );
+                assert!(
+                    (azimuth_rad - FRAC_PI_2).abs() < 1e-3,
+                    "yaw {yaw_deg} pitch {pitch_deg}: a source on the right must report \
+                     azimuth +pi/2, got {azimuth_rad}"
+                );
+                assert!(
+                    elevation_rad.abs() < 1e-3,
+                    "yaw {yaw_deg} pitch {pitch_deg}: no elevation off the lateral plane, \
+                     got {elevation_rad}"
+                );
+                let (left_gain, right_gain) =
+                    vanilla_spatial_gains(&listener, source, 32.0, 1.0);
+                assert!(
+                    right_gain > left_gain,
+                    "yaw {yaw_deg} pitch {pitch_deg}: the audio engine must lateralize the \
+                     same source right, got L {left_gain} R {right_gain}"
+                );
+            }
+        }
     }
 
     #[test]

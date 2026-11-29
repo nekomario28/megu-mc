@@ -1895,6 +1895,12 @@ mod tests {
         // Channel finished (`!gvf.c`): delay = min(MAX, nextInt(0, 24000])
         // then min(·, 24000) → a fresh roll inside [0, 24000], then -1.
         let cmds = m.tick(&MUSIC_GAME, false);
+        // The finished channel is already this track, so vanilla issues no
+        // Stop here and the gap is edited in place.
+        assert!(
+            !cmds.contains(&MusicCommand::Stop),
+            "same-track finished channel must not stop: {cmds:?}"
+        );
         assert_eq!(m.playing_sound(), None);
         assert!(m.next_song_delay() < 24_000 && m.next_song_delay() >= -1);
         // Same seed + same inputs → identical roll (deterministic RNG).

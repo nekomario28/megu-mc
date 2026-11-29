@@ -690,8 +690,10 @@ pub fn lightning_bolt_quads(seed: u64, origin: [f32; 3]) -> Vec<EntityAuxQuad> {
             }
             let mut x = spine_x[start as usize] - fx;
             let mut z = spine_z[start as usize] - fz;
-            let mut old_x = x;
-            let mut old_z = z;
+            // Deferred init: both are written at the top of every iteration
+            // before the quad emit below reads them.
+            let mut old_x;
+            let mut old_z;
             let mut segment = start;
             while segment >= end {
                 old_x = x;
