@@ -513,6 +513,8 @@ pub struct EntityPose {
     pub limb_swing_amount: f32,
     pub head_yaw_deg: f32,
     pub head_pitch_deg: f32,
+    /// Vanilla `getAttackAnim(partial)`: progress through the current swing,
+    /// `0` when the entity is not swinging.
     pub swing_progress: f32,
     pub sneaking: bool,
     pub swimming: bool,
@@ -521,6 +523,10 @@ pub struct EntityPose {
     pub age_ticks: f32,
     pub baby: bool,
     pub enable_skin_3d_layers: bool,
+    /// Vanilla `EntityModel.riding` (`LivingEntityRenderer.render` assigns
+    /// `entity.isPassenger()`): the biped family folds into the seated pose
+    /// `HumanoidModel.setupAnim`'s riding block owns.
+    pub riding: bool,
 }
 
 fn finite_or_zero(value: f32) -> f32 {
@@ -1503,6 +1509,17 @@ impl From<&CemBox> for RigBox {
     }
 }
 
+/// One rigid part transform in the rig's authored space: radians around
+/// X then Y then Z through the part pivot, plus a block-unit translation
+/// applied after the rotation.
+pub type PartTransform = ([f32; 3], [f32; 3]);
+
+/// Articulation for every rig family that has no `HumanoidModel` counterpart.
+///
+/// These are Megu-authored rig conventions, not Vanilla formulas: the swing
+/// amplitude, the wing flap and the tail sweep have no `1.21.1` class behind
+/// them. The biped family deliberately does **not** take this path — see
+/// [`humanoid_part_transform`], which ports `HumanoidModel.setupAnim` exactly.
 fn articulation(part: EntityRigPart, pose: EntityRigPose) -> [f32; 3] {
     use EntityRigPart::*;
     let base = pose.base;
@@ -1520,13 +1537,8 @@ fn articulation(part: EntityRigPart, pose: EntityRigPose) -> [f32; 3] {
     let tail = (base.age_ticks * 0.35 + base.limb_swing).sin() * 0.35;
     let sitting = if pose.sitting { 1.0 } else { 0.0 };
     let sleeping = if pose.sleeping { 1.0 } else { 0.0 };
-    let head_scale = if pose.sleeping { 0.35 } else { 1.0 };
     match part {
-        Head => [
-            base.head_pitch_deg.to_radians() * head_scale + sleeping * 0.35,
-            base.head_yaw_deg.to_radians() * head_scale,
-            0.0,
-        ],
+        Head => head_transform(base, pose),
         Torso => [
             crouch
                 + sleeping * 1.25
@@ -1560,6 +1572,293 @@ fn articulation(part: EntityRigPart, pose: EntityRigPose) -> [f32; 3] {
         Tail => [0.0, tail, 0.0],
         Core | Shell | Other => [0.0; 3],
     }
+}
+
+/// Head rotation for every rig family.
+///
+/// Vanilla stores the head as `(headPitch, netHeadYaw)` degrees, where positive
+/// pitch looks **down** and positive yaw turns **right** (`HumanoidModel`
+/// `head.xRot = headPitch * (π/180)`, `head.yRot = netHeadYaw * (π/180)`).
+/// Rig space is Vanilla's authored model space mirrored through
+/// `scale(-1, -1, 1)` — the same mirror `vanilla_box_face_uvs` documents when
+/// it maps the physical west strip onto the authored east one — and a mirror
+/// conjugates a rotation, which negates the X and Y angles. Without the
+/// negation the head looks up and to the *left* of the direction the wire
+/// reports.
+fn head_transform(base: EntityPose, pose: EntityRigPose) -> [f32; 3] {
+    let head_scale = if pose.sleeping { 0.35 } else { 1.0 };
+    let sleeping = if pose.sleeping { 1.0 } else { 0.0 };
+    [
+        -(base.head_pitch_deg.to_radians() * head_scale) + sleeping * 0.35,
+        -(base.head_yaw_deg.to_radians() * head_scale),
+        0.0,
+    ]
+}
+
+/// A part transform for one rig box: the biped family ports Vanilla's
+/// `HumanoidModel`, every other family keeps [`articulation`].
+///
+/// This is the single owner of "what rotation does this box carry", and the
+/// only seam through which a Vanilla formula reaches the mesh.
+pub fn part_transform(
+    part: EntityRigPart,
+    pose: EntityRigPose,
+    archetype: EntityRigArchetype,
+) -> PartTransform {
+    if archetype == EntityRigArchetype::Biped {
+        return humanoid_part_transform(part, pose);
+    }
+    (articulation(part, pose), [0.0; 3])
+}
+
+// ---------------------------------------------------------------------------
+// Vanilla `HumanoidModel.setupAnim` / `setupAttackAnimation` (biped family)
+// ---------------------------------------------------------------------------
+//
+// 1.21.1 reference: `net.minecraft.client.model.HumanoidModel` (`fvx`) from the
+// pinned client jar, sha1 `30c73b1c5da787909b2f73340419fdf13b9def88`, mapped
+// with the official `client.txt` (md5 `ea40af7f628e9e39334b5c4fb0f031d0`). The
+// bytecode offsets quoted below are into `javap -p -c` output for that class,
+// so every constant can be re-derived instead of trusted.
+//
+// Everything in this section is transcribed in **Vanilla model space** (Y down,
+// face at `-Z`, a positive `xRot` swinging a below-pivot limb backwards), which
+// is the space the javap bodies describe. `from_vanilla_model` is the single
+// conversion into the rig's mirrored space.
+
+/// One `HumanoidModel` part after `setupAnim` + `setupAttackAnimation`.
+///
+/// `rotation` is Vanilla's `(xRot, yRot, zRot)` in radians; `offset` is the
+/// `(x, y, z)` translation in model pixels relative to the part's
+/// `PartPose.offset` rest, which the rig templates already bake.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HumanoidPartPose {
+    pub rotation: [f32; 3],
+    pub offset: [f32; 3],
+}
+
+/// The six `HumanoidModel` parts the biped rig binds.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HumanoidModelPose {
+    pub head: HumanoidPartPose,
+    pub body: HumanoidPartPose,
+    pub right_arm: HumanoidPartPose,
+    pub left_arm: HumanoidPartPose,
+    pub right_leg: HumanoidPartPose,
+    pub left_leg: HumanoidPartPose,
+}
+
+impl HumanoidModelPose {
+    fn part(&self, part: EntityRigPart) -> Option<HumanoidPartPose> {
+        Some(match part {
+            EntityRigPart::Head => self.head,
+            EntityRigPart::Torso => self.body,
+            EntityRigPart::RightArm => self.right_arm,
+            EntityRigPart::LeftArm => self.left_arm,
+            EntityRigPart::RightLeg => self.right_leg,
+            EntityRigPart::LeftLeg => self.left_leg,
+            _ => return None,
+        })
+    }
+}
+
+/// `HumanoidModel.setupAnim` inputs, in Vanilla's own units and order.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HumanoidAnim {
+    /// `limbSwing` — `WalkAnimationState.speed(partial)`.
+    pub limb_swing: f32,
+    /// `limbSwingAmount` — `WalkAnimationState.position(partial)`.
+    pub limb_swing_amount: f32,
+    /// `netHeadYaw` degrees — `rotLerp(partial, yHeadRotO, yHeadRot)` minus the
+    /// body yaw basis `LivingEntityRenderer.render` builds.
+    pub head_yaw_deg: f32,
+    /// `headPitch` degrees — `rotLerp(partial, xRotO, getXRot())`.
+    pub head_pitch_deg: f32,
+    /// `attackTime` — `getAttackAnim(partial)`.
+    pub attack_time: f32,
+    /// `LivingEntity.getMainArm() == RIGHT`. Megu does not decode the
+    /// left-handed shared-flag bit, so the wire default (right) stands.
+    pub right_handed: bool,
+    /// `HumanoidModel.crouching`.
+    pub crouching: bool,
+    /// `EntityModel.riding`.
+    pub riding: bool,
+}
+
+/// Vanilla `HumanoidModel.setupAnim` followed by `setupAttackAnimation`.
+///
+/// The walk cycle is `cos(limbSwing * 0.6662F)` legs at `1.4F` amplitude and
+/// `cos(limbSwing * 0.6662F + π)` arms at `2.0F * 0.5F`, both divided by the
+/// elytra factor `f` (`setupAnim` offsets 175-372). The elytra factor stays
+/// `1.0` here: it needs `deltaMovement.lengthSqr()`, which the pose payload
+/// does not carry, and it is only non-zero while fall-flying — where the
+/// glide arm pose below owns the silhouette anyway.
+pub fn humanoid_setup_anim(anim: HumanoidAnim) -> HumanoidModelPose {
+    let mut pose = HumanoidModelPose::default();
+    let f = 1.0_f32; // `setupAnim` offsets 175-220; see the deferral note above.
+    pose.head.rotation = [
+        anim.head_pitch_deg.to_radians(),
+        anim.head_yaw_deg.to_radians(),
+        0.0,
+    ];
+    // `setupAnim` offsets 220-372: legs alternate on `cos(limbSwing*0.6662)`,
+    // arms run the opposite phase, and both legs carry Vanilla's static
+    // `±0.005F` yaw/roll (offsets 334-372).
+    let phase = anim.limb_swing * 0.6662;
+    let amount = anim.limb_swing_amount;
+    pose.right_arm.rotation = [(phase + PI).cos() * 2.0 * amount * 0.5 / f, 0.0, 0.0];
+    pose.left_arm.rotation = [phase.cos() * 2.0 * amount * 0.5 / f, 0.0, 0.0];
+    pose.right_leg.rotation = [phase.cos() * 1.4 * amount / f, 0.005, 0.005];
+    pose.left_leg.rotation = [(phase + PI).cos() * 1.4 * amount / f, -0.005, -0.005];
+    // `setupAnim` offsets 372-469: the ridden pose replaces the leg angles and
+    // pulls both arms back by `-0.62831855F`.
+    if anim.riding {
+        pose.right_arm.rotation[0] += -0.628_318_55;
+        pose.left_arm.rotation[0] += -0.628_318_55;
+        pose.right_leg.rotation = [-1.413_716_7, 0.314_159_27, 0.078_539_82];
+        pose.left_leg.rotation = [-1.413_716_7, -0.314_159_27, -0.078_539_82];
+    }
+    setup_attack_animation(&mut pose, anim);
+    // `setupAnim` offsets 610-811: the crouch block. Vanilla *assigns* the body
+    // pitch and the part positions; the leg/arm/head y offsets below are the
+    // deltas against the `PartPose.offset` rest this rig bakes in (arms 2,
+    // legs 12 model pixels).
+    if anim.crouching {
+        pose.body.rotation[0] = 0.5;
+        pose.right_arm.rotation[0] += 0.4;
+        pose.left_arm.rotation[0] += 0.4;
+        pose.right_leg.offset = [0.0, 12.2 - 12.0, 4.0];
+        pose.left_leg.offset = [0.0, 12.2 - 12.0, 4.0];
+        pose.head.offset[1] = 4.2;
+        pose.body.offset[1] = 3.2;
+        pose.left_arm.offset[1] += 5.2 - 2.0;
+        pose.right_arm.offset[1] += 5.2 - 2.0;
+    }
+    pose
+}
+
+/// Vanilla `HumanoidModel.setupAttackAnimation` (`fvx` offsets 0-340).
+///
+/// The off-hand keeps `leftArm.xRot += body.yRot` only, exactly as the bytecode
+/// has it; the attacking hand additionally takes the `1 - (1-t)^4` envelope,
+/// the head-pitch coupling and the `-0.4` roll.
+fn setup_attack_animation(pose: &mut HumanoidModelPose, anim: HumanoidAnim) {
+    if anim.attack_time <= 0.0 {
+        return;
+    }
+    let t = anim.attack_time;
+    let left_handed = !anim.right_handed;
+    let mut body_yaw = (t.sqrt() * 6.283_185_5).sin() * 0.2;
+    if left_handed {
+        body_yaw = -body_yaw;
+    }
+    pose.body.rotation[1] = body_yaw;
+    // Vanilla writes the absolute hand positions `x = ∓cos·5`, `z = ±sin·5`
+    // over a rest of `x = ∓5`; only the delta from that rest moves the box.
+    pose.right_arm.offset[2] = body_yaw.sin() * 5.0;
+    pose.right_arm.offset[0] = 5.0 - body_yaw.cos() * 5.0;
+    pose.left_arm.offset[2] = -body_yaw.sin() * 5.0;
+    pose.left_arm.offset[0] = body_yaw.cos() * 5.0 - 5.0;
+    pose.right_arm.rotation[1] += body_yaw;
+    pose.left_arm.rotation[1] += body_yaw;
+    pose.left_arm.rotation[0] += body_yaw;
+    let mut eased = 1.0 - t;
+    eased *= eased;
+    eased *= eased;
+    eased = 1.0 - eased;
+    let envelope = (eased * PI).sin();
+    let head_coupling = (t * PI).sin() * -(pose.head.rotation[0] - 0.7) * 0.75;
+    let arm = if left_handed {
+        &mut pose.left_arm
+    } else {
+        &mut pose.right_arm
+    };
+    arm.rotation[0] -= envelope * 1.2 + head_coupling;
+    arm.rotation[1] += body_yaw * 2.0;
+    arm.rotation[2] += (t * PI).sin() * -0.4;
+}
+
+/// Vanilla model space → rig space.
+///
+/// A rig authors Vanilla's model mirrored (`scale(-1, -1, 1)`): feet at `y = 0`
+/// growing up, and the biped's `LeftArm` on `-x` where Vanilla's authored
+/// `left_arm` sits on `+x`. Conjugating a rotation by that mirror negates the
+/// X and Y angles and leaves Z alone; a translation negates X and Y and scales
+/// model pixels to blocks.
+fn from_vanilla_model(part: HumanoidPartPose) -> PartTransform {
+    (
+        [
+            -part.rotation[0],
+            -part.rotation[1],
+            part.rotation[2],
+        ],
+        [
+            -part.offset[0] / 16.0,
+            -part.offset[1] / 16.0,
+            part.offset[2] / 16.0,
+        ],
+    )
+}
+
+/// Biped rig articulation: Vanilla's `HumanoidModel` port, plus the pose states
+/// whose Vanilla owner is a different class and that this rig still wants to
+/// show (sit/sleep folding, the swim and elytra glide arm) — each marked below.
+fn humanoid_part_transform(part: EntityRigPart, pose: EntityRigPose) -> PartTransform {
+    use EntityRigPart::*;
+    let base = pose.base;
+    let model = humanoid_setup_anim(HumanoidAnim {
+        limb_swing: base.limb_swing,
+        limb_swing_amount: base.limb_swing_amount,
+        head_yaw_deg: base.head_yaw_deg,
+        head_pitch_deg: base.head_pitch_deg,
+        attack_time: base.swing_progress,
+        right_handed: true,
+        crouching: base.sneaking,
+        riding: base.riding,
+    });
+    let Some(ported) = model.part(part) else {
+        // Wings, tails and cores have no `HumanoidModel` part.
+        return (articulation(part, pose), [0.0; 3]);
+    };
+    let (mut rotation, offset) = from_vanilla_model(ported);
+    let sitting = if pose.sitting { 1.0 } else { 0.0 };
+    let sleeping = if pose.sleeping { 1.0 } else { 0.0 };
+    // `HumanoidModel` has no swimming branch: `PlayerModel`/`HumanoidModel`
+    // fold the glide into `swimAmount`, which the rig approximates with one
+    // arm pitch. Same for the sit/sleep limb folding, which Vanilla keeps in
+    // per-family models (`FelineModel`, `QuadrupedModel`, ...).
+    let glide = if base.elytra_flying {
+        -1.15
+    } else if base.swimming {
+        -0.75
+    } else {
+        0.0
+    };
+    match part {
+        Head => rotation = head_transform(base, pose),
+        Torso => {
+            rotation[0] += sitting * 0.12
+                + sleeping * 1.25
+                + if base.swimming || base.elytra_flying {
+                    0.25
+                } else {
+                    0.0
+                };
+        }
+        LeftArm => {
+            rotation[0] += glide + sleeping * 0.7;
+            rotation[2] += sitting * 0.18;
+        }
+        RightArm => {
+            rotation[0] += glide + sleeping * 0.7;
+            rotation[2] -= sitting * 0.18;
+        }
+        LeftLeg | RightLeg => {
+            rotation[0] += -sitting * 1.05 + sleeping * 0.9;
+        }
+        _ => {}
+    }
+    (rotation, offset)
 }
 
 /// Right-handed rotations around X then Y then Z.
@@ -1618,7 +1917,7 @@ fn emit_transformed_quads(
     unposed: &[ExtrudedQuad],
     tint_index: i32,
 ) {
-    let animation = articulation(shape.part, pose);
+    let (animation, shift) = part_transform(shape.part, pose, spec.archetype);
     for source in unposed {
         if mesh.quads.len() >= MAX_UPGRADE_QUADS {
             return;
@@ -1633,9 +1932,9 @@ fn emit_transformed_quads(
             let model_rotated = rotate(relative, shape.rotation);
             let animated = rotate(model_rotated, animation);
             let p = [
-                shape.pivot[0] + animated[0],
-                shape.pivot[1] + animated[1],
-                shape.pivot[2] + animated[2],
+                shape.pivot[0] + animated[0] + shift[0],
+                shape.pivot[1] + animated[1] + shift[1],
+                shape.pivot[2] + animated[2] + shift[2],
             ];
             *dest = baby_scale(shape.part, p, spec.height, pose.base.baby);
         }

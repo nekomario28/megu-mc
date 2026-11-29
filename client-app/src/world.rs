@@ -2567,6 +2567,11 @@ pub const MAX_BLOCK_DESTRUCTIONS: usize = 256;
 /// Vanilla hurt-flash duration in ticks (`Entity#animateHurt` /
 /// `hurt_animation`); `entity_event` status 2 sets the same timer.
 const HURT_FLASH_TICKS: u8 = 10;
+/// Vanilla `LivingEntity.getCurrentSwingDuration()` for the arm-swing
+/// animations the `animate` packet carries (ids 0 and 3): six ticks. The
+/// renderer divides the elapsed share of it out of
+/// [`WorldState::entity_animation_ticks`] to get `getAttackAnim(partial)`.
+pub const ARM_SWING_TICKS: u8 = 6;
 /// `PrimedTnt.DATA_FUSE` tracked-data index (`DataParameter<Integer>`, a
 /// `VarInt` on the wire). The same slot the renderer's `getFuse` reads.
 const TNT_FUSE_INDEX: u8 = 8;
@@ -5106,6 +5111,16 @@ impl WorldState {
         Some(height * scale)
     }
 
+    /// Vanilla `Entity.isPassenger()` for one tracked entity: whether a
+    /// `set_passengers` record lists it as a rider. The server owns the
+    /// relationship, and [`Self::passengers`] stores it vehicle-first, so the
+    /// inverse is one bounded scan of the mounts in view.
+    pub fn entity_is_passenger(&self, eid: i32) -> bool {
+        self.passengers
+            .values()
+            .any(|riders| riders.contains(&eid))
+    }
+
     /// Return the typed visual projection of one tracked entity.
     pub fn entity_visual_state(&self, eid: i32) -> Option<EntityVisualState> {
         let entity = self.entities.get(&eid)?;
@@ -5762,9 +5777,9 @@ impl WorldState {
                 if let Some(entity) = self.entities.get_mut(eid) {
                     entity.last_animation = Some(*animation);
                 }
-                // 0 and 3 are the arm-swing pair (6 ticks); the rest run 5.
+                // 0 and 3 are the arm-swing pair; the rest run 5.
                 let ticks = if *animation == 0 || *animation == 3 {
-                    6
+                    ARM_SWING_TICKS
                 } else {
                     5
                 };

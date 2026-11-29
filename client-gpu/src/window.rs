@@ -63,6 +63,7 @@ use megu_client_mesh::vanilla_plus_3d::{ExtrudedMesh, ExtrudedQuad};
 use megu_client_mesh::vanilla_plus_nature::{NatureParticle, NatureParticleKind};
 use megu_client_mesh::vfx_engine::{ParticleDraw, ParticleOrientation, VfxFrameOutput};
 use megu_core::hash::{FNV1A64_OFFSET_BASIS, FNV1A64_PRIME, Fnv1a64};
+use megu_core::math::Mth;
 use megu_core::math_opt_foundation::exp_decay_exact;
 use megu_core::rev::UiLayer;
 use megu_core::sys_metrics::{CpuSampler, HostMetricsSnapshot, sample_host_metrics};
@@ -14616,9 +14617,15 @@ fn live_entity_pose(
     tracked: Option<&TrackedEntity>,
 ) -> EntityPose {
     let mut pose = EntityPose {
-        head_yaw_deg: tracked.map_or(0.0, |t| t.head_yaw_deg - t.yaw_deg),
+        // Vanilla `Mth.wrapDegrees(f2)` folds the head-vs-body delta into
+        // `[-180, 180)` before `setupAnim`; without it a body yaw crossing the
+        // 0/360 seam snaps the head a full turn.
+        head_yaw_deg: tracked.map_or(0.0, |t| Mth::wrap_degrees_f32(t.head_yaw_deg - t.yaw_deg)),
         head_pitch_deg: tracked.map_or(0.0, |t| t.pitch_deg),
         hurt_flash: tracked.is_some_and(|t| t.hurt_ticks > 0),
+        // Vanilla `Entity.isPassenger()`, which `LivingEntityRenderer.render`
+        // assigns to `EntityModel.riding` before `setupAnim`.
+        riding: live.world.entity_is_passenger(entity_id),
         ..EntityPose::default()
     };
     if let Some(meta) = live.entity_metadata.get(&entity_id) {
@@ -14760,9 +14767,32 @@ fn entity_pose_key(spec: EntityRigSpec, pose: &EntityPose, held_item_id: Option<
         | u64::from(pose.elytra_flying) << 2
         | u64::from(pose.hurt_flash) << 3
         | u64::from(pose.baby) << 4
-        | u64::from(pose.enable_skin_3d_layers) << 5);
+        | u64::from(pose.enable_skin_3d_layers) << 5
+        | u64::from(pose.riding) << 6);
     mix((held_item_id.map_or(0, |id| i64::from(id) + 1)) as u64);
     hash
+}
+
+/// Vanilla `LivingEntity.getAttackAnim(partial)`, reconstructed from the
+/// `animate` packet's countdown.
+///
+/// `updateSwingTime` counts `swingTime` up from `0` over
+/// `getCurrentSwingDuration()` ticks and leaves `attackAnim = swingTime /
+/// duration` for the renderer. The tracked map stores the *remaining* ticks
+/// instead, so the progress is its complement. Only the arm-swing ids (0 main
+/// hand, 3 off hand) advance `attackAnim`: a critical-hit or magic animation
+/// shares the countdown slot but must not move the arms.
+fn entity_swing_progress(tracked: Option<&TrackedEntity>, remaining_ticks: u8) -> f32 {
+    let swinging = matches!(
+        tracked.and_then(|entity| entity.last_animation),
+        Some(0) | Some(3)
+    );
+    let duration = f32::from(megu_client::world::ARM_SWING_TICKS);
+    if !swinging || remaining_ticks == 0 {
+        return 0.0;
+    }
+    let elapsed = duration - f32::from(remaining_ticks.min(megu_client::world::ARM_SWING_TICKS));
+    elapsed / duration
 }
 
 fn entity_rig_pose(live: &LiveSession, eid: i32, tracked: Option<&TrackedEntity>) -> EntityRigPose {
@@ -14785,6 +14815,7 @@ fn entity_rig_pose(live: &LiveSession, eid: i32, tracked: Option<&TrackedEntity>
         .creeper_state
         .map_or(0.0, |state| (state.max(0) as f32 / 2.0).clamp(0.0, 1.0));
     pose.primed_fuse = visual.tnt_fuse;
+    pose.base.swing_progress = entity_swing_progress(tracked, visual.swing_ticks);
     pose.main_hand_item = tracked.is_some_and(|entity| entity.equipment_slots & 1 != 0);
     pose.offhand_item = tracked.is_some_and(|entity| entity.equipment_slots & 2 != 0);
     pose.using_item = tracked.is_some_and(|entity| entity.last_animation == Some(0));
@@ -15287,7 +15318,9 @@ fn stage_live_entity(
 ) {
     let sample = interpolate_entity(cache, eid, pos, tracked, dt);
     let mut pose = entity_rig_pose(live, eid, tracked);
-    pose.base.head_yaw_deg = sample.head_yaw - sample.body_yaw;
+    // Vanilla `Mth.wrapDegrees(f2)` runs before `setupAnim`; the raw delta
+    // jumps a full turn whenever the body yaw crosses the 0/360 seam.
+    pose.base.head_yaw_deg = Mth::wrap_degrees_f32(sample.head_yaw - sample.body_yaw);
     pose.base.head_pitch_deg = sample.pitch;
     pose.base.hurt_flash = sample.hurt_ticks > 0.5;
     pose.base.limb_swing = sample.limb_swing;
@@ -19284,6 +19317,84 @@ mod tests {
         // The whole stack shares one entity id and one packed light — the
         // ENTL-1 single-sample contract, in an unlit offline world (sky 15).
         assert!(stack.iter().all(|(eid, _, _, light)| *eid == 70 && *light == (0, 15)));
+    }
+
+    /// ENTP-4 / ENTP-5 through the real staging path: the `animate` packet's
+    /// countdown has to reach `EntityPose.swing_progress` as Vanilla's
+    /// `getAttackAnim`, and a `set_passengers` record has to reach
+    /// `EntityPose.riding`. Before this slice neither input existed, so the
+    /// biped rig had no attack animation at all and never folded its legs for
+    /// a mount.
+    #[test]
+    fn staged_swing_and_riding_reach_the_biped_pose() {
+        use megu_client::protocol::{ClientPlayEvent, PlayEvent};
+        let mut live = LiveSession::offline_with_null_audio();
+        window_test_add_entity(&mut live, 80, 114, [0.0, 64.0, 0.0]); // zombie
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::Animate {
+            eid: 80,
+            animation: 0,
+        }))
+        .unwrap();
+        let swing = |live: &LiveSession| {
+            let tracked = live.world.entities.get(&80);
+            entity_rig_pose(live, 80, tracked).base.swing_progress
+        };
+        // The packet just arrived: `swingTime` is still 0.
+        assert_eq!(swing(&live), 0.0);
+        assert_eq!(
+            live.world.entity_animation_ticks.get(&80),
+            Some(&megu_client::world::ARM_SWING_TICKS),
+            "the packet arms one full swing"
+        );
+        // Three ticks in, `attackAnim = swingTime / 6 = 0.5`.
+        live.world.entity_animation_ticks.insert(80, 3);
+        assert!((swing(&live) - 0.5).abs() < 1e-6);
+        // A critical hit shares the countdown slot but is not a swing.
+        live.world.entities.get_mut(&80).unwrap().last_animation = Some(4);
+        assert_eq!(swing(&live), 0.0);
+        live.world.entities.get_mut(&80).unwrap().last_animation = Some(0);
+        // The off hand's swing (3) animates the same way.
+        live.world.entities.get_mut(&80).unwrap().last_animation = Some(3);
+        assert!((swing(&live) - 0.5).abs() < 1e-6);
+        live.world.entity_animation_ticks.remove(&80);
+        assert_eq!(swing(&live), 0.0, "the countdown emptying ends the swing");
+
+        // Riding is `Entity.isPassenger()`, which the server owns through
+        // `set_passengers`.
+        let riding = |live: &LiveSession| {
+            let tracked = live.world.entities.get(&80);
+            entity_rig_pose(live, 80, tracked).base.riding
+        };
+        assert!(!riding(&live));
+        live.world.passengers.insert(81, vec![80]);
+        assert!(riding(&live), "a listed rider must fold into the seat pose");
+        live.world.passengers.clear();
+        assert!(!riding(&live));
+    }
+
+    /// Vanilla `Mth.wrapDegrees` on the head-vs-body delta: a body yaw that
+    /// crosses the 0/360 seam is a 20° head turn, not a 340° one, so the mesh
+    /// stops snapping a full turn when a mob spins past north.
+    #[test]
+    fn staged_head_yaw_delta_wraps_degrees() {
+        let mut live = LiveSession::offline_with_null_audio();
+        window_test_add_entity(&mut live, 82, 114, [0.0, 64.0, 0.0]);
+        for (head, body, expected) in [
+            (10.0_f32, 350.0_f32, 20.0_f32),
+            (350.0, 10.0, -20.0),
+            (90.0, 0.0, 90.0),
+            (190.0, 10.0, -180.0),
+        ] {
+            let entity = live.world.entities.get_mut(&82).unwrap();
+            entity.head_yaw_deg = head;
+            entity.yaw_deg = body;
+            let pose = live_entity_pose(&live, 82, live.world.entities.get(&82));
+            assert!(
+                (pose.head_yaw_deg - expected).abs() < 1e-4,
+                "head {head} body {body}: {} != {expected}",
+                pose.head_yaw_deg
+            );
+        }
     }
 
     /// The glint is **not** an albedo rewrite.

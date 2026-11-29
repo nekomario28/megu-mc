@@ -310,8 +310,11 @@ fn golden_fingerprints_cover_all_eight_templates() {
     assert_eq!(
         hashes,
         // Positions, normals and the per-face Vanilla UV layout are hashed.
+        // The player (128) moved when the biped family adopted
+        // `HumanoidModel.setupAnim`: the rest pose now carries Vanilla's
+        // static `±0.005F` leg yaw/roll instead of a bare zero.
         [
-            3592591952937024729,
+            5605357194061650037,
             15085160042208170496,
             10736852550645372078,
             8493232011285385773,
