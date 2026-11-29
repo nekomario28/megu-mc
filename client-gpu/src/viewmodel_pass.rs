@@ -1181,21 +1181,48 @@ impl FirstPersonViewmodelPass {
         depth_load: wgpu::LoadOp<f32>,
     ) -> bool {
         let held_model = self.held_item_model(vm);
-        let Some(info) = build_hand_geometry(
+        // IR-2: `builtin/entity` items (shield, trident, chest, bed, banner,
+        // conduit, decorated pot, shulker box, skull) draw their
+        // `BlockEntityWithoutLevelRenderer` quads — vanilla's
+        // `ItemRenderer.render` returns before the sprite path for them, so
+        // the cuboid builder must not also emit.
+        let builtin = stage_builtin_entity_held_item(
             vm,
-            aspect,
-            time_secs,
+            held_model.as_deref(),
+            None,
+            offhand,
             &mut self.vertices,
             &mut self.indices,
-            offhand,
-            self.arm_model,
-            held_model.as_deref(),
-            // IR-3: the pass does not yet resolve per-face block UVs — the
-            // `HeldItemModel` wire carries only the uniform sprite rect. The
-            // capability is [`HeldFaceUvs`] + [`build_viewmodel_geometry_with_face_uvs`]
-            // for the caller that owns the atlas lookup.
-            None,
-        ) else {
+        );
+        let Some(info) = builtin.or_else(|| {
+            // IR-3: the live pass still resolves no per-face block UVs — the
+            // `HeldItemModel` wire carries only the uniform sprite rect, so
+            // `HeldFaceUvs::UNIFORM` (the documented legacy mapping) is the
+            // resolved value for the asset-free builder, which owns the
+            // face-UV path for callers that do have the atlas lookup.
+            if !offhand && held_model.is_none() && self.arm_model == ArmModel::Wide {
+                build_viewmodel_geometry_with_face_uvs(
+                    vm,
+                    aspect,
+                    Some(&HeldFaceUvs::UNIFORM),
+                    time_secs,
+                    &mut self.vertices,
+                    &mut self.indices,
+                )
+            } else {
+                build_hand_geometry(
+                    vm,
+                    aspect,
+                    time_secs,
+                    &mut self.vertices,
+                    &mut self.indices,
+                    offhand,
+                    self.arm_model,
+                    held_model.as_deref(),
+                    None,
+                )
+            }
+        }) else {
             return false;
         };
         let bare_arm = info.kind == ViewmodelGeometryKind::BareArm;

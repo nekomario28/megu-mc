@@ -60,8 +60,18 @@ use megu_client_mesh::entity_rig::{
 use megu_client_mesh::tactile_effects::{
     TactileEffectsConfig, TactileParticle, TactileParticleKind, TactilePreset,
 };
+use megu_client_mesh::entity_aux_visuals::{
+    EntityAuxQuad, end_crystal_beam_height, end_crystal_beam_quads, lightning_bolt_quads,
+};
+use megu_client_mesh::firework_particles::{
+    VanillaParticleLight, VanillaParticleStep, pack_vanilla_particle_light,
+    step_particle_20hz_with_collision,
+};
 use megu_client_mesh::vanilla_plus_3d::{ExtrudedMesh, ExtrudedQuad};
-use megu_client_mesh::vanilla_plus_nature::{NatureParticle, NatureParticleKind};
+use megu_client_mesh::vanilla_plus_nature::{
+    AmbientParticle, AmbientParticleKind, AmbientVfxDirector, AmbientVfxPreset,
+    NatureParticle, NatureParticleKind, VfxBudgetTier,
+};
 use megu_client_mesh::vfx_engine::{ParticleDraw, ParticleOrientation, VfxFrameOutput};
 use megu_core::hash::{FNV1A64_OFFSET_BASIS, FNV1A64_PRIME, Fnv1a64};
 use megu_core::math::Mth;
@@ -123,8 +133,13 @@ use crate::entity_appearance::{
     RuntimeEntityAppearanceAtlas,
 };
 use crate::item_visuals_3d::{
-    SpriteRgba, build_winit_window_icon, discover_official_builtin_packs, merged_end_credits_lines,
+    BLOCK_THIRD_PERSON_RIGHT_HAND, SpriteRgba, builtin_entity_mesh, build_winit_window_icon,
+    discover_official_builtin_packs, merged_end_credits_lines,
     upgrade_item_icon_atlas_with_3d_block_faces,
+};
+use crate::viewmodel_pass::{
+    ArmModel, HandArm, HandTransform, third_person_held_item_chain,
+    viewmodel_transform_chain_with,
 };
 use crate::live_session::{
     CLOUD_SUBWORLD_ID, CloudDeckMode, CrosshairPick, EntityContactShadowQuad, EntityShadowQuad,
@@ -134,8 +149,9 @@ use crate::live_session::{
 };
 use crate::panorama_pass::vanilla_panorama_angles;
 use crate::renderer::{
-    FirstPersonUseKind, FirstPersonViewmodel, GpuRenderer, SeamlessPortalPassConfig,
-    build_portal_camera_uniforms, request_gpu_device,
+    FirstPersonUseKind, FirstPersonViewmodel, GpuRenderer, LiveMapStageRequest,
+    LiveMapSurfaceKind, SeamlessPortalPassConfig, build_portal_camera_uniforms,
+    one_handed_map_pose, request_gpu_device, two_handed_map_pose,
 };
 use crate::subworld_sync::SubWorldHelmCmd;
 use crate::title_branding::{
@@ -2531,6 +2547,11 @@ pub struct GpuApp {
     /// Per-frame live-particle staging scratch (tactile + ambience + VFX1
     /// billboards) — cleared and refilled only while particles exist.
     particle_scratch: Vec<VanillaParticleQuad>,
+    /// Ambient weather VFX (`vanilla_plus_nature`): preset-driven by the
+    /// visual style — `Off` under `Vanilla`, `Natural` under `MeguNatural`.
+    /// Ticked on the render clock in `stage_live_scene_assets`; its
+    /// particles join the billboard stream in `stage_live_particles`.
+    ambient_vfx: AmbientVfxDirector,
     subworld_light_scratch: Vec<(u64, u8, u8)>,
     debug_line_scratch: Vec<DebugLine>,
     /// `true` while the renderer's particle ring holds a non-empty
@@ -2875,6 +2896,16 @@ struct LiveEntityRenderCache {
     /// Set once the flame pass reported why it produced nothing, so a missing
     /// artifact or atlas sprite is visible in the log without flooding it.
     flame_failure_reported: bool,
+    /// Per-frame scratch holding this frame's entity auxiliary quads —
+    /// lightning bolt sheets and end-crystal beams expanded into the
+    /// particle billboard stream. Re-staged every frame beside the flame
+    /// pass because the beam phase advances on the render clock.
+    entity_aux_quads: Vec<VanillaParticleQuad>,
+    /// Per-refresh scratch holding third-person held-item meshes for
+    /// entities carrying `builtin/entity` items (shield, trident, bed,
+    /// banner, conduit, decorated pot, shulker, skull), posed by
+    /// `third_person_held_item_chain` in `stage_live_entity`.
+    held_item_meshes: Vec<(ExtrudedMesh, [f32; 3], (u8, u8))>,
 }
 
 impl Default for LiveEntityRenderCache {
@@ -2893,6 +2924,8 @@ impl Default for LiveEntityRenderCache {
             staged: false,
             flame_meshes: Vec::new(),
             flame_failure_reported: false,
+            entity_aux_quads: Vec::new(),
+            held_item_meshes: Vec::new(),
         }
     }
 }
@@ -3485,6 +3518,7 @@ impl GpuApp {
             mod_ui_manifest: None,
             ui_anim_epoch: Instant::now(),
             particle_scratch: Vec::new(),
+            ambient_vfx: AmbientVfxDirector::new(AmbientVfxPreset::Off, VfxBudgetTier::Balanced),
             subworld_light_scratch: Vec::new(),
             debug_line_scratch: Vec::new(),
             live_particles_staged: false,
@@ -4893,6 +4927,7 @@ impl GpuApp {
         // vanilla `Entity Shadows` toggle that arms the sun/moon shadow map.
         // Only entities this refresh actually staged may ground a shadow.
         cache.staged_entity_ids.clear();
+        cache.held_item_meshes.clear();
         cache
             .staged_entity_ids
             .extend(entity_refs.iter().map(|(eid, _, _, _)| *eid));
@@ -5027,6 +5062,12 @@ impl GpuApp {
             // mesh-level tint stays white.
             meshes.push((shadow_mesh, [0.0, 0.0, 0.0], *tint, None, None, None));
         }
+        for (held_mesh, tint, light) in &cache.held_item_meshes {
+            // World-space quads — the entity yaw and hand offset are baked
+            // into the vertex positions, so the staging origin stays zero
+            // and the entity's packed light rides the lit-mesh lane.
+            meshes.push((held_mesh, [0.0, 0.0, 0.0], *tint, None, Some(*light), None));
+        }
         for (slot, origin, tint, uv, materials) in ber_refs {
             if let Some(mesh) = cache.ber_meshes[slot].as_ref() {
                 let materials = materials.map(|index| material_arena[index].as_slice());
@@ -5075,6 +5116,8 @@ impl GpuApp {
         scratch: &mut Vec<VanillaParticleQuad>,
         staged: &mut bool,
         renderer: &mut GpuRenderer,
+        ambient: &AmbientVfxDirector,
+        aux_quads: &[VanillaParticleQuad],
     ) {
         scratch.clear();
         let (right, up) =
@@ -5085,12 +5128,16 @@ impl GpuApp {
         for particle in live.nature_ambience.particles() {
             push_nature_particle(scratch, particle, right, up);
         }
+        for particle in ambient.particles() {
+            push_ambient_vfx_particle(scratch, particle, right, up);
+        }
         for particle in &frame.particles {
             push_vfx_particle(scratch, particle, right, up, camera.forward_vector());
         }
         // Packet particles sample their own sprite from the particle atlas,
         // so they stage through the textured expansion instead of the
         // whole-sheet basis the procedural `push_*` helpers use.
+        let vanilla_base = scratch.len();
         stage_vanilla_particle_billboards(
             renderer.particle_atlas(),
             &live.vanilla_particles,
@@ -5099,6 +5146,17 @@ impl GpuApp {
             live.atlas_anim_tick(),
             scratch,
         );
+        // Vanilla `TerrainParticle.getLightColor`: block debris dims under
+        // the world's own light instead of rendering fullbright.
+        tint_terrain_particle_quads_with_world_light(
+            live,
+            &live.vanilla_particles,
+            scratch,
+            vanilla_base,
+        );
+        // Lightning bolts and end-crystal beams were expanded into particle
+        // billboards by `stage_live_entity_aux_quads` this frame.
+        scratch.extend_from_slice(aux_quads);
         if scratch.is_empty() {
             if *staged {
                 renderer.set_particle_billboards(&[]);
@@ -6699,6 +6757,19 @@ impl GpuApp {
             // the sub-toggle — both must be on for stars to draw.
             active.renderer.set_night_sky(
                 settings.visual.world_effects && settings.visual.world_effects_detail.night_sky,
+            );
+            // W9 live style/menu bridges: the visual preset owns the HDR/
+            // volumetric stages (`Vanilla` clears both), and the menu blur
+            // gate mirrors `GameRenderer.processBlurEffect` every frame.
+            active.renderer.set_visual_style(settings.visual.preset);
+            let (blur_active, blur_radius) = self.ui.menu_blur_state();
+            active.renderer.set_menu_blur(blur_active, blur_radius);
+            stage_live_held_map(
+                &self.ui,
+                self.live.as_ref(),
+                self.vanilla_runtime_assets.as_ref(),
+                self.camera.position.map(|v| v as f32),
+                &mut active.renderer,
             );
         }
         // `3D Blocks & Skins` owns the inventory-icon raster: a flip re-stages
@@ -11426,6 +11497,8 @@ impl GpuApp {
         camera: &Camera,
         viewport: [u32; 2],
     ) {
+        // Read before the `live` borrow below: `fov_partial_tick` takes `&self`.
+        let aux_partial_tick = self.fov_partial_tick();
         let Some(live) = &mut self.live else {
             return;
         };
@@ -11433,6 +11506,24 @@ impl GpuApp {
             .active
             .as_mut()
             .expect("visible frame has an active window");
+        // IR-5 ambient VFX: `VisualStylePreset::Vanilla` pins
+        // `AmbientVfxPreset::Off` (zero particles); `MeguNatural` runs
+        // `Natural`. The director ticks on the render clock and its
+        // particles join the billboard stream in `stage_live_particles`.
+        let ambient_preset = if matches!(
+            self.ui.settings.visual.preset,
+            VisualStylePreset::MeguNatural
+        ) {
+            AmbientVfxPreset::Natural
+        } else {
+            AmbientVfxPreset::Off
+        };
+        if self.ambient_vfx.preset() != ambient_preset {
+            self.ambient_vfx.set_preset(ambient_preset);
+        }
+        self.ambient_vfx
+            .set_camera(camera.position.map(|v| v as f32), camera.forward_vector());
+        self.ambient_vfx.tick(dt);
         if live.asset_bundle_pending_upload {
             // Dropping the CPU pixel payloads is part of the upload:
             // after this call VRAM owns the sole copy of the atlas and
@@ -11578,6 +11669,24 @@ impl GpuApp {
                 camera,
                 camera.position.map(f64::from),
                 &planes,
+            );
+        }
+        // `LightningBoltRenderer`'s seeded sheets and
+        // `EndCrystalRenderer`'s beam are entity-space quads whose dedicated
+        // textures are not packed into the uploaded atlases yet; they stage
+        // as particle billboards tinted by vertex colour (see
+        // `stage_live_entity_aux_quads`). Per-frame like the flames — the
+        // beam phase advances on the render clock.
+        {
+            let aspect = viewport[0].max(1) as f32 / viewport[1].max(1) as f32;
+            let planes =
+                crate::renderer::frustum_planes_from_view_proj(&camera.view_projection(aspect));
+            stage_live_entity_aux_quads(
+                live,
+                camera.position.map(f64::from),
+                &planes,
+                aux_partial_tick,
+                &mut self.entity_render_cache.entity_aux_quads,
             );
         }
         // `setupGlintTexturing` scrolls on `Util.getMillis()`, so the matrix
@@ -12223,6 +12332,8 @@ impl GpuApp {
                     &mut self.particle_scratch,
                     &mut self.live_particles_staged,
                     &mut active.renderer,
+                    &self.ambient_vfx,
+                    &self.entity_render_cache.entity_aux_quads,
                 );
                 // Phase-1 seamless dimension transfer: while the
                 // committed crossfade is in flight, fold its eased
@@ -15420,6 +15531,10 @@ const FOX_ENTITY_TYPE_ID: u16 = 42;
 
 /// Vanilla dropped-item entity type id (`minecraft:item`, protocol 767).
 const ITEM_ENTITY_TYPE_ID: u16 = 58;
+/// Canonical 1.21.1 `EntityType` ids for the two entities whose vanilla
+/// renderers emit `EntityAuxQuad` geometry (`entity_aux_visuals`).
+const END_CRYSTAL_ENTITY_TYPE_ID: u16 = 30;
+const LIGHTNING_BOLT_ENTITY_TYPE_ID: u16 = 64;
 
 /// Vanilla `ItemEntity.<init>`: `random.nextFloat() * 2PI` from the entity's
 /// own random source, which the server never sends. The golden-ratio walk
@@ -16388,6 +16503,10 @@ fn stage_live_entity(
         sample.position[2] as f32,
     ];
     let light = entity_packed_light(live, eid, origin, live_entity_on_fire(live, eid));
+    // `ItemInHandLayer.renderArmWithItem`: a `builtin/entity` item in the
+    // entity's main hand draws its BER mesh posed by the third-person
+    // display chain, separate from the rig's own body geometry.
+    stage_entity_held_item(live, cache, eid, spec, sample.body_yaw, origin, light);
     match item_pose {
         // Vanilla `renderMultipleFromCount`: the stack count decides how many
         // item models share the entity origin, each offset in entity space
@@ -16949,6 +17068,410 @@ fn push_tactile_particle(
     } else {
         push_billboard(quads, particle.pos, right, up, half, particle.rgba);
     }
+}
+
+/// Vanilla `EntityRenderer` auxiliary quads — `LightningBoltRenderer`'s
+/// seeded bolt sheets and `EndCrystalRenderer`'s beam — expanded into the
+/// particle billboard stream. Their dedicated entity textures
+/// (`textures/entity/lightning.png`, `end_crystal_beam.png`) are not packed
+/// into the uploaded atlases yet, so each [`EntityAuxQuad`] becomes a
+/// [`VanillaParticleQuad`] on the soft particle sprite tinted by the quad's
+/// vertex colour; per-vertex light/colour detail beyond the first vertex is
+/// the documented loss until an aux-texture lane exists.
+fn stage_live_entity_aux_quads(
+    live: &LiveSession,
+    eye: [f64; 3],
+    planes: &[[f32; 4]],
+    partial_tick: f32,
+    out: &mut Vec<VanillaParticleQuad>,
+) {
+    out.clear();
+    for (eid, spec, pos, _) in live.entity_render_entries() {
+        if Some(eid) == live.world.camera_entity_id
+            || !entity_passes_render_gate(eye, pos, spec.width, spec.height, planes)
+        {
+            continue;
+        }
+        let origin = [pos[0] as f32, pos[1] as f32, pos[2] as f32];
+        match spec.entity_type_id {
+            LIGHTNING_BOLT_ENTITY_TYPE_ID => {
+                // `LightningBoltRenderer.render` seeds `java.util.Random`
+                // from the entity id — the wire never sends the seed, so the
+                // entity id stands in (stable per bolt, different per bolt).
+                for quad in lightning_bolt_quads(eid as u64, origin) {
+                    push_entity_aux_particle_quad(out, &quad);
+                }
+            }
+            END_CRYSTAL_ENTITY_TYPE_ID => {
+                // `EndCrystalRenderer.renderCrystalBeams`: the beam runs from
+                // the crystal to the top face of the first collision block
+                // below it — the obsidian/bedrock it is anchored to.
+                let Some(target) = crystal_beam_target_below(live, origin) else {
+                    continue;
+                };
+                let (block_light, sky_light) =
+                    entity_packed_light(live, eid, origin, live_entity_on_fire(live, eid));
+                // Vanilla phases the beam on `entity.tickCount + partialTick`;
+                // the session's anim clock is the closest monotonic stand-in
+                // (the wire carries no per-entity tick count).
+                let age_ticks = live.atlas_anim_tick() as i32;
+                // `getY(age, partial)` dips the beam's world-space start below
+                // the crystal centre before it runs to the target.
+                let vector = [
+                    target[0] - origin[0],
+                    target[1] - origin[1] + end_crystal_beam_height(age_ticks, partial_tick),
+                    target[2] - origin[2],
+                ];
+                let packed = pack_vanilla_particle_light(block_light, sky_light);
+                for quad in end_crystal_beam_quads(origin, vector, age_ticks, partial_tick, packed)
+                {
+                    push_entity_aux_particle_quad(out, &quad);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// One [`EntityAuxQuad`] → one camera-facing [`VanillaParticleQuad`]. The
+/// particle lane carries a single RGBA per quad, so the first vertex's
+/// colour stands in for the quad (bolt quads are uniformly tinted; beam
+/// quads fade along their length — the head vertex keeps the fade start).
+fn push_entity_aux_particle_quad(out: &mut Vec<VanillaParticleQuad>, quad: &EntityAuxQuad) {
+    let color = quad.vertices[0].color;
+    let positions = quad.vertices.map(|vertex| vertex.position);
+    if !positions.iter().flatten().all(|v| v.is_finite()) || !color.iter().all(|v| v.is_finite()) {
+        return;
+    }
+    out.push(VanillaParticleQuad {
+        kind: megu_client_mesh::ber_instancing::VanillaParticleKind::PotionSwirl,
+        positions,
+        uv: [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]],
+        color,
+    });
+}
+
+/// `EndCrystalRenderer` beam target: the top face of the highest collision
+/// box in the column under the crystal — the block it is anchored to.
+/// `None` when nothing solid sits below (unloaded column or floating crystal).
+fn crystal_beam_target_below(live: &LiveSession, origin: [f32; 3]) -> Option<[f32; 3]> {
+    let sweep = Aabb {
+        min: [
+            f64::from(origin[0]) - 0.2,
+            f64::from(origin[1]) - 48.0,
+            f64::from(origin[2]) - 0.2,
+        ],
+        max: [
+            f64::from(origin[0]) + 0.2,
+            f64::from(origin[1]),
+            f64::from(origin[2]) + 0.2,
+        ],
+    };
+    live.world
+        .collect_collision_aabbs(sweep)
+        .into_iter()
+        .map(|aabb| aabb.max[1])
+        .filter(|y| y.is_finite())
+        .reduce(f64::max)
+        .map(|top| [origin[0], top as f32, origin[2]])
+}
+
+/// Third-person held items (`ItemInHandLayer.renderArmWithItem`): an entity
+/// carrying a `builtin/entity` item gets the item's BER mesh posed by
+/// [`third_person_held_item_chain`] — vanilla's `THIRD_PERSON_*_HAND`
+/// display tail — oriented by the entity yaw and seated at the hand offset.
+/// Sprite items keep the rig's own treatment until an item-atlas lane can
+/// resolve their world-space quads; the builtin/entity family has a mesh
+/// owner (`builtin_entity_mesh`) whose quads the entity lane already lights.
+fn stage_entity_held_item(
+    live: &LiveSession,
+    cache: &mut LiveEntityRenderCache,
+    eid: i32,
+    spec: EntityRigSpec,
+    body_yaw: f32,
+    origin: [f32; 3],
+    light: (u8, u8),
+) {
+    if spec.entity_type_id == ITEM_ENTITY_TYPE_ID
+        || spec.entity_type_id == LIGHTNING_BOLT_ENTITY_TYPE_ID
+        || spec.entity_type_id == END_CRYSTAL_ENTITY_TYPE_ID
+    {
+        return;
+    }
+    let Some(item_id) = live.entity_mainhand_item_id(eid) else {
+        return;
+    };
+    let name = crate::recipe_ingest::item_name_for_id(item_id as u32);
+    let Some(quads) = builtin_entity_mesh(&name) else {
+        return;
+    };
+    // `ItemDisplayContext.THIRD_PERSON_RIGHT_HAND`: blocks carry the
+    // `BLOCK_THIRD_PERSON_RIGHT_HAND` pose; items keep the model default —
+    // per-item `display.thirdperson_*` transforms are not on the wire yet.
+    let display = viewmodel_held_is_block(&name).then_some(BLOCK_THIRD_PERSON_RIGHT_HAND);
+    let chain = third_person_held_item_chain(HandArm::Right, display, None).compose();
+    let mut mesh = ExtrudedMesh::new();
+    for quad in &quads {
+        // `ItemInHandRenderer.renderStatic` centres the model box — the same
+        // `-0.5` shift the first-person BER path applies.
+        let corners = quad.corners.map(|c| [c[0] - 0.5, c[1] - 0.5, c[2] - 0.5]);
+        let e1 = [
+            corners[1][0] - corners[0][0],
+            corners[1][1] - corners[0][1],
+            corners[1][2] - corners[0][2],
+        ];
+        let e2 = [
+            corners[2][0] - corners[0][0],
+            corners[2][1] - corners[0][1],
+            corners[2][2] - corners[0][2],
+        ];
+        let normal = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ];
+        let len = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+        let normal = if len > 1e-6 {
+            [normal[0] / len, normal[1] / len, normal[2] / len]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        let mut positions = corners;
+        for p in &mut positions {
+            *p = chain.transform_point(*p);
+        }
+        // `HandTransform.basis` is row-major like `transform_point`
+        // (`out[i] = offset[i] + Σ_j basis[i][j] * p[j]`); normals rotate by
+        // the same basis without the offset.
+        let rotated_normal = [
+            chain.basis[0][0] * normal[0]
+                + chain.basis[0][1] * normal[1]
+                + chain.basis[0][2] * normal[2],
+            chain.basis[1][0] * normal[0]
+                + chain.basis[1][1] * normal[1]
+                + chain.basis[1][2] * normal[2],
+            chain.basis[2][0] * normal[0]
+                + chain.basis[2][1] * normal[1]
+                + chain.basis[2][2] * normal[2],
+        ];
+        mesh.quads.push(ExtrudedQuad {
+            positions,
+            normal: rotated_normal,
+            uv: quad.uv,
+            tint_index: -1,
+        });
+    }
+    // Orient by the entity yaw and seat the chain origin at the right-hand
+    // offset — vanilla's `applyItemArmTransform` anchor.
+    let orientation = entity_rig_orientation(body_yaw);
+    let hand_local = [0.30, spec.height * 0.72, 0.10];
+    let hand = [
+        origin[0]
+            + orientation[0][0] * hand_local[0]
+            + orientation[0][1] * hand_local[1]
+            + orientation[0][2] * hand_local[2],
+        origin[1]
+            + orientation[1][0] * hand_local[0]
+            + orientation[1][1] * hand_local[1]
+            + orientation[1][2] * hand_local[2],
+        origin[2]
+            + orientation[2][0] * hand_local[0]
+            + orientation[2][1] * hand_local[1]
+            + orientation[2][2] * hand_local[2],
+    ];
+    mesh.affine(orientation, [0.0; 3], hand);
+    cache.held_item_meshes.push((mesh, [1.0, 1.0, 1.0], light));
+}
+
+/// One [`AmbientParticle`] → one camera-facing [`VanillaParticleQuad`] on
+/// the shared particle sprite. The director's kinds carry their own rgb /
+/// alpha payloads; sizes follow the same gentle-fade convention as
+/// [`push_nature_particle`] so expiring particles do not pop.
+fn push_ambient_vfx_particle(
+    quads: &mut Vec<VanillaParticleQuad>,
+    particle: &AmbientParticle,
+    right: [f32; 3],
+    up: [f32; 3],
+) {
+    let life = (particle.age_sec / particle.ttl_sec.max(1e-3)).clamp(0.0, 1.0);
+    let fade = 1.0 - life * life;
+    let (mut color, half, flat) = match particle.kind {
+        AmbientParticleKind::FallingLeaf { rgb, .. } => {
+            ([rgb[0], rgb[1], rgb[2], particle.base_alpha], 0.05, false)
+        }
+        AmbientParticleKind::SunbeamMote { rgb, .. } => {
+            ([rgb[0], rgb[1], rgb[2], particle.base_alpha], 0.04, false)
+        }
+        AmbientParticleKind::WaterfallMist { mist_alpha } => {
+            ([0.9, 0.93, 1.0, mist_alpha.clamp(0.0, 1.0) * 0.6], 0.15, false)
+        }
+        AmbientParticleKind::CaveDrip { rgb } => {
+            ([rgb[0], rgb[1], rgb[2], particle.base_alpha], 0.03, false)
+        }
+        AmbientParticleKind::ValleyMist { rgb, .. } => {
+            ([rgb[0], rgb[1], rgb[2], particle.base_alpha * 0.5], 0.4, true)
+        }
+        AmbientParticleKind::SnowMote { .. } => {
+            ([0.92, 0.95, 1.0, particle.base_alpha], 0.03, false)
+        }
+    };
+    color[3] *= fade;
+    if !color.iter().all(|v| v.is_finite()) {
+        return;
+    }
+    if flat {
+        push_flat_ring(quads, particle.pos, half, color);
+    } else {
+        push_billboard(quads, particle.pos, right, up, half, color);
+    }
+}
+
+/// Vanilla `TerrainParticle.getLightColor`: block debris dims under the
+/// world's own light instead of rendering fullbright. The session's particle
+/// store advances on its own 20 Hz clock, so this is a read-only probe — a
+/// scratch [`VanillaParticleStep`] view is refreshed through
+/// [`step_particle_20hz_with_collision`] with `count = 0` (no integration,
+/// only the packed-light sample), then each emitted quad's colour is scaled
+/// by [`crate::renderer::vanilla_light_brightness`]. Quads are matched to
+/// particles by replaying `append_billboard_quads_with_uvs`' skip predicate
+/// in order, so `base` must be the scratch length before the vanilla
+/// billboards staged.
+fn tint_terrain_particle_quads_with_world_light(
+    live: &LiveSession,
+    world: &VanillaParticleWorld,
+    quads: &mut [VanillaParticleQuad],
+    base: usize,
+) {
+    let daylight = 1.0
+        - crate::lightmap::vanilla_sky_darken(
+            live.world_time_ticks(),
+            live.world.rain_level,
+            live.world.thunder_level,
+        );
+    let mut emitted = 0usize;
+    for particle in world.particles() {
+        let size = particle.billboard_half_size();
+        // Same skip predicate `append_billboard_quads_with_uvs` applies:
+        // non-positive/non-finite size or non-finite positions emit nothing.
+        let emits = size.is_finite()
+            && size > 0.0
+            && particle.pos.iter().all(|v| v.is_finite());
+        if !emits {
+            continue;
+        }
+        if let Some(terrain) = particle.terrain.as_ref() {
+            let mut step = VanillaParticleStep {
+                ticks: terrain.ticks,
+                fullbright: false,
+                world_light: 0,
+            };
+            step_particle_20hz_with_collision(
+                &mut step,
+                0,
+                &mut |_| Vec::new(),
+                &mut |x, y, z| {
+                    let (block_light, sky_light) = live.sample_block_and_sky_light(
+                        x as f32,
+                        y as f32,
+                        z as f32,
+                    );
+                    Some(VanillaParticleLight {
+                        block_light,
+                        sky_light,
+                    })
+                },
+            );
+            // `VanillaParticleLight::pack`: `block << 4 | sky << 20`.
+            let word = step.world_light;
+            let block_light = ((word >> 4) & 0xF) as u8;
+            let sky_light = ((word >> 20) & 0xF) as u8;
+            let brightness =
+                crate::renderer::vanilla_light_brightness(block_light, sky_light, daylight);
+            if let Some(quad) = quads.get_mut(base + emitted) {
+                for channel in &mut quad.color[..3] {
+                    *channel = (*channel * brightness).clamp(0.0, 4.0);
+                }
+            }
+        }
+        emitted += 1;
+    }
+}
+
+/// `HandTransform` → the column-major [`Mat4`] `map_pose_matrix` produces
+/// (`m[col][row]`, translation in `m[3]`), so a [`HandTransformChain`]'s
+/// composed pose can parent [`LiveMapStageRequest`]s.
+fn hand_transform_mat4(transform: &HandTransform) -> crate::Mat4 {
+    let mut m = [[0.0_f32; 4]; 4];
+    for col in 0..3 {
+        for row in 0..3 {
+            m[col][row] = transform.basis[row][col];
+        }
+    }
+    m[3] = [
+        transform.offset[0],
+        transform.offset[1],
+        transform.offset[2],
+        1.0,
+    ];
+    m
+}
+
+/// `ItemInHandRenderer.renderMap` / `ItemFrameRenderer.render` map branch:
+/// stage the held-map surface into the viewmodel pass every frame. The
+/// overlay quad (`set_held_map_overlay`) stays the screen-space fallback;
+/// this is the world-space `MapItemRenderer` path `stage_live_maps` owns.
+/// Item-frame maps have no per-frame wire seam yet (the frame's map id lives
+/// in entity NBT the session does not decode), so only the held map stages.
+fn stage_live_held_map(
+    ui: &UiState,
+    live: Option<&LiveSession>,
+    assets: Option<&VanillaOfficialExtras>,
+    camera_pos: [f32; 3],
+    renderer: &mut GpuRenderer,
+) {
+    let Some(map) = ui.hud.held_map.clone() else {
+        renderer.stage_live_maps(&[]);
+        return;
+    };
+    let Some(live) = live else {
+        renderer.stage_live_maps(&[]);
+        return;
+    };
+    let vm = renderer.first_person_viewmodel().clone();
+    let transform = viewmodel_transform_chain_with(&vm, ArmModel::Wide, false, None).compose();
+    let parent = hand_transform_mat4(&transform);
+    let offhand_map = live
+        .live_offhand_snapshot()
+        .is_some_and(|stack| stack.item_name.contains("map"));
+    let pose_ops = if offhand_map {
+        two_handed_map_pose(vm.use_ticks, 1.0 - vm.equip_progress, vm.swing_progress)
+    } else {
+        one_handed_map_pose(true, 1.0 - vm.equip_progress, vm.swing_progress)
+    };
+    // `MapItemRenderer` lights the surface with the block/sky light at the
+    // camera — the same probe `sample_live_entity_light` uses.
+    let (block_light, sky_light) =
+        live.sample_block_and_sky_light(camera_pos[0], camera_pos[1] + 1.62, camera_pos[2]);
+    let daylight = 1.0
+        - crate::lightmap::vanilla_sky_darken(
+            live.world_time_ticks(),
+            live.world.rain_level,
+            live.world.thunder_level,
+        );
+    let brightness = crate::renderer::vanilla_light_brightness(block_light, sky_light, daylight);
+    let atlas = assets
+        .map(|a| &a.atlas_extras)
+        .filter(|atlas| atlas.from_jar_count() > 0);
+    let requests = [LiveMapStageRequest {
+        map: &map,
+        assets: atlas,
+        pose_ops: &pose_ops,
+        parent,
+        viewmodel_space: true,
+        kind: LiveMapSurfaceKind::FirstPerson,
+        light_rgb: [brightness, brightness, brightness],
+    }];
+    renderer.stage_live_maps(&requests);
 }
 
 fn push_nature_particle(
