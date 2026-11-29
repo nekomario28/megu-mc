@@ -10,7 +10,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use megu_client::visual_facts;
-use megu_client_mesh::entity_rig::classify_entity_rig;
+use megu_client_mesh::entity_rig::{
+    ARMOR_SLOT_CHEST, ARMOR_SLOT_FEET, ARMOR_SLOT_HEAD, ARMOR_SLOT_LEGS, classify_entity_rig,
+};
 use megu_core::dye_and_items::{EquipSlot, equip_slot};
 use megu_core::hash::crc32_ieee;
 
@@ -161,6 +163,25 @@ impl EntityEquipmentSlots {
     /// `true` when no armor slot carries a stack.
     pub fn is_empty(&self) -> bool {
         self.head.is_none() && self.chest.is_none() && self.legs.is_none() && self.feet.is_none()
+    }
+
+    /// Vanilla `EquipmentSlot` bitmask matching `EntityRigPose::armor_slots`
+    /// (`ARMOR_SLOT_*` in `megu_client_mesh::entity_rig`): the slots
+    /// `HumanoidArmorLayer.setPartVisibility` (`gol` 87-249) would paint for
+    /// the worn pieces. `0` when nothing is worn.
+    pub fn armor_slot_mask(&self) -> u8 {
+        (u8::from(self.head.is_some()) * ARMOR_SLOT_HEAD)
+            | (u8::from(self.chest.is_some()) * ARMOR_SLOT_CHEST)
+            | (u8::from(self.legs.is_some()) * ARMOR_SLOT_LEGS)
+            | (u8::from(self.feet.is_some()) * ARMOR_SLOT_FEET)
+    }
+
+    /// Vanilla `ElytraLayer.render`'s chest-slot predicate (`goe` 22-32):
+    /// the chest equipment stack's item is `minecraft:elytra`.
+    pub fn chest_slot_has_elytra(&self) -> bool {
+        self.chest.as_ref().is_some_and(|item| {
+            item.item_name == "elytra" || item.item_name.ends_with(":elytra")
+        })
     }
 }
 

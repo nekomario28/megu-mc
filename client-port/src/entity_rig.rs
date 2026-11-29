@@ -519,6 +519,18 @@ pub struct EntityPose {
     pub sneaking: bool,
     pub swimming: bool,
     pub elytra_flying: bool,
+    /// Vanilla `PlayerModel(boolean slim)` arm selection (`fwp` 87-267):
+    /// `true` builds the 3 px `player_slim` arms, `false` the 4 px `player`
+    /// arms. Resolved from the same UUID skin lookup `resolve_player` uses
+    /// (`default_skin_for_uuid` / the downloaded skin's arm width).
+    pub slim_arms: bool,
+    /// Vanilla `LivingEntity.fallFlyTicks` plus the render partial, in ticks.
+    /// `PlayerRenderer.setupRotations` (`gpo` 527-687) squares it over 100 and
+    /// clamps to `0..=1` for the fall-flying body pitch.
+    pub fall_fly_ticks: f32,
+    /// Vanilla `getSwimAmount(partial)` — the `0..=1` swim blend
+    /// `PlayerRenderer.setupRotations` lerps the body pitch with.
+    pub swim_amount: f32,
     pub hurt_flash: bool,
     pub age_ticks: f32,
     pub baby: bool,
@@ -545,6 +557,8 @@ impl EntityPose {
             head_yaw_deg: finite_or_zero(self.head_yaw_deg).clamp(-180.0, 180.0),
             head_pitch_deg: finite_or_zero(self.head_pitch_deg).clamp(-90.0, 90.0),
             swing_progress: finite_or_zero(self.swing_progress).clamp(0.0, 1.0),
+            fall_fly_ticks: finite_or_zero(self.fall_fly_ticks).clamp(0.0, 10_000.0),
+            swim_amount: finite_or_zero(self.swim_amount).clamp(0.0, 1.0),
             age_ticks: finite_or_zero(self.age_ticks).rem_euclid(10_000.0),
             ..self
         }
@@ -575,6 +589,20 @@ pub struct EntityRigPose {
     pub using_item: bool,
     /// Emit simple armor-layer shells around supported humanoid bodies.
     pub armor_visible: bool,
+    /// Vanilla `EquipmentSlot` bitmask for `HumanoidArmorLayer.setPartVisibility`
+    /// (`gol` 181-240): HEAD paints the head shell, CHEST the torso+arms,
+    /// LEGS the torso+legs layer-2 geometry and FEET the legs layer-1
+    /// geometry. `0` means "slot facts not transported yet" and selects every
+    /// slot so [`armor_visible`] keeps its historical meaning; a caller that
+    /// knows the worn slots (the appearance resolver's
+    /// `EntityEquipmentSlots::armor_slot_mask`) should pass the exact mask so
+    /// a lone helmet cannot paint phantom boots or chestplate shells.
+    pub armor_slots: u8,
+    /// `ElytraLayer.render`'s chest-slot check (`goe` 22-32): the entity wears
+    /// an elytra in the chest armor slot, independent of `elytra_flying`.
+    /// When set on a biped rig the vanilla `ElytraModel` (`fvh`) wing boxes
+    /// are emitted and posed by [`elytra_wing_transform`].
+    pub elytra_equipped: bool,
     /// Attach a generic main-hand item using the transform below.
     pub main_hand_item: bool,
     /// Attach a generic off-hand item using the transform below.
@@ -622,6 +650,8 @@ impl From<EntityPose> for EntityRigPose {
             spellcasting: false,
             using_item: false,
             armor_visible: false,
+            armor_slots: 0,
+            elytra_equipped: false,
             main_hand_item: false,
             offhand_item: false,
             carried_block: false,
@@ -753,6 +783,58 @@ const RIG_TINT_DEFAULT: i32 = i32::MIN;
 /// the marker is not a colour: it is the structural name of the quads
 /// `ARMOR_ENTITY_GLINT` may paint.
 pub const ARMOR_SHELL_TINT_INDEX: i32 = 20;
+
+/// Vanilla `EquipmentSlot` bitmask carried by [`EntityRigPose::armor_slots`]
+/// and packed into armor-shell quad tints so `armor_shell_mesh` consumers can
+/// filter shells per worn slot (`gol` `HumanoidArmorLayer.setPartVisibility`).
+pub const ARMOR_SLOT_HEAD: u8 = 1;
+pub const ARMOR_SLOT_CHEST: u8 = 2;
+pub const ARMOR_SLOT_LEGS: u8 = 4;
+pub const ARMOR_SLOT_FEET: u8 = 8;
+pub const ARMOR_SLOT_ALL: u8 = ARMOR_SLOT_HEAD | ARMOR_SLOT_CHEST | ARMOR_SLOT_LEGS | ARMOR_SLOT_FEET;
+
+const ARMOR_SHELL_SLOT_SHIFT: u32 = 16;
+const ARMOR_SHELL_TINT_MASK: i32 = 0xF;
+
+/// Pack the [`ARMOR_SHELL_TINT_INDEX`] marker with an [`ARMOR_SLOT_*`] mask.
+/// The low 16 bits stay `20`, so the packed-RGB flag (bit 30) and every
+/// palette tint remain distinguishable.
+fn armor_shell_tint(slot_mask: u8) -> i32 {
+    ARMOR_SHELL_TINT_INDEX | ((i32::from(slot_mask & ARMOR_SLOT_ALL)) << ARMOR_SHELL_SLOT_SHIFT)
+}
+
+/// Decode an armor-shell tint into its [`ARMOR_SLOT_*`] mask, or `None` when
+/// the tint is not an armor shell. Shells emitted before slot transport carry
+/// the bare marker (`slot_mask == 0`) and decode as [`ARMOR_SLOT_ALL`].
+pub fn armor_shell_slot(tint_index: i32) -> Option<u8> {
+    let low = tint_index & 0xFFFF;
+    let slot = ((tint_index >> ARMOR_SHELL_SLOT_SHIFT) & ARMOR_SHELL_TINT_MASK) as u8;
+    if low == ARMOR_SHELL_TINT_INDEX
+        && (tint_index & !((0xFFFF) | (ARMOR_SHELL_TINT_MASK << ARMOR_SHELL_SLOT_SHIFT))) == 0
+    {
+        Some(if slot == 0 { ARMOR_SLOT_ALL } else { slot })
+    } else {
+        None
+    }
+}
+
+/// [`armor_shell_mesh`] restricted to shells whose packed slot mask intersects
+/// `slot_mask`. `slot_mask == 0` keeps every shell (legacy whole-armor glint).
+pub fn armor_shell_mesh_for_slots(mesh: &ExtrudedMesh, slot_mask: u8) -> ExtrudedMesh {
+    let slot_mask = if slot_mask == 0 { ARMOR_SLOT_ALL } else { slot_mask };
+    ExtrudedMesh {
+        quads: mesh
+            .quads
+            .iter()
+            .filter(|quad| {
+                armor_shell_slot(quad.tint_index)
+                    .map(|slot| slot & slot_mask != 0)
+                    .unwrap_or(false)
+            })
+            .copied()
+            .collect(),
+    }
+}
 
 /// `PrimedTnt.defineSynchedData`'s default fuse: `80` ticks, i.e. four
 /// seconds at 20 Hz. Read by the rig when tracked data has not arrived yet
@@ -1137,15 +1219,23 @@ fn family_part_cube(family: VanillaUvFamily, slot: RigUvSlot) -> Option<PartCube
 /// Vanilla model-pixel cube dimensions for primary anatomy. These are UV-net
 /// dimensions, not collision geometry: deformation/inflate never changes a
 /// Vanilla cube net, so overlays deliberately reuse the base dimensions.
-fn vanilla_cube_model_size(family: VanillaUvFamily, slot: RigUvSlot) -> Option<[f32; 3]> {
+fn vanilla_cube_model_size(
+    family: VanillaUvFamily,
+    slot: RigUvSlot,
+    slim_arms: bool,
+) -> Option<[f32; 3]> {
     use RigUvSlot::*;
     use VanillaUvFamily::*;
+    // `PlayerModel(boolean slim)` (`fwp` 87-267): the slim variant authors its
+    // arm cubes 3 px wide instead of 4 px. Only `VanillaUvFamily::Player`
+    // reaches this flag — callers gate it on `EntityRigSpec::is_player`.
+    let arm_size = if slim_arms { [3.0, 12.0, 4.0] } else { [4.0, 12.0, 4.0] };
     match family {
         Player | ZombieHumanoid | GenericHumanoid => Some(match slot {
             Head | Hat => [8.0, 8.0, 8.0],
             Torso | TorsoOverlay => [8.0, 12.0, 4.0],
-            LeftArm | LeftArmOverlay | RightArm | RightArmOverlay | LeftLeg | LeftLegOverlay
-            | RightLeg | RightLegOverlay => [4.0, 12.0, 4.0],
+            LeftArm | LeftArmOverlay | RightArm | RightArmOverlay => arm_size,
+            LeftLeg | LeftLegOverlay | RightLeg | RightLegOverlay => [4.0, 12.0, 4.0],
             _ => return None,
         }),
         SkeletonHumanoid => Some(match slot {
@@ -1306,8 +1396,9 @@ fn with_exact_model_size(
     mut cube: PartCubeSpec,
     family: VanillaUvFamily,
     slot: RigUvSlot,
+    slim_arms: bool,
 ) -> PartCubeSpec {
-    if let Some([width, height, depth]) = vanilla_cube_model_size(family, slot) {
+    if let Some([width, height, depth]) = vanilla_cube_model_size(family, slot, slim_arms) {
         cube = cube.sized(width, height, depth);
     }
     cube
@@ -1329,10 +1420,10 @@ fn fallback_slot(slot: RigUvSlot) -> RigUvSlot {
     }
 }
 
-fn part_cube_spec(entity_type_id: u16, slot: RigUvSlot) -> PartCubeSpec {
+fn part_cube_spec(entity_type_id: u16, slot: RigUvSlot, slim_arms: bool) -> PartCubeSpec {
     let family = vanilla_uv_family(entity_type_id);
     if let Some(spec) = family_part_cube(family, slot) {
-        return with_exact_model_size(spec, family, slot);
+        return with_exact_model_size(spec, family, slot, slim_arms);
     }
     let fallback = fallback_slot(slot);
     if fallback != slot {
@@ -1474,8 +1565,8 @@ fn fit_box_uv_to_net(mut box_uv: BoxUv, [width, height, depth]: [f32; 3]) -> Box
     box_uv
 }
 
-fn procedural_part_cube(spec: EntityRigSpec, shape: &RigBox) -> PartCubeSpec {
-    part_cube_spec(spec.entity_type_id, procedural_uv_slot(spec, shape))
+fn procedural_part_cube(spec: EntityRigSpec, shape: &RigBox, slim_arms: bool) -> PartCubeSpec {
+    part_cube_spec(spec.entity_type_id, procedural_uv_slot(spec, shape), slim_arms)
 }
 
 #[derive(Clone, Copy)]
@@ -1800,6 +1891,74 @@ fn from_vanilla_model(part: HumanoidPartPose) -> PartTransform {
     )
 }
 
+/// Vanilla `ElytraModel.setupAnim` wing pose (`fvh` 60-140) in rig space.
+///
+/// `side` is `-1.0` for the rig's `LeftWing` (Vanilla's authored `left_wing`
+/// on `+x`, mirrored to `-x` like every other rig left part) and `+1.0` for
+/// `RightWing`. Vanilla targets, transcribed in model space then converted
+/// through the same mirror as [`from_vanilla_model`]:
+///
+/// * rest: `xRot = 0.2617994`, `yRot = 0`, `zRot = ∓0.2617994`;
+/// * fall-flying (`elytra_flying`, `gpo` `fallFlyTicks²/100` clamped): the
+///   wings open — `xRot += amount * 0.34906584`,
+///   `zRot += amount * -1.5707964` (mirrored for the right wing);
+/// * sneaking without flying: `xRot = 0.6981317`, `yRot = 0.08726646`,
+///   `zRot = ∓0.7853982`, and the wing root drops `3.0` model px.
+///
+/// Vanilla lerps `Player.elytraRot{X,Y,Z}` at `0.1` per frame; the rig pose
+/// is rebuilt per pose snapshot, so the target angles are applied directly.
+pub fn elytra_wing_transform(side: f32, pose: EntityRigPose, height: f32) -> PartTransform {
+    let base = pose.base;
+    // Vanilla left wing values; `mirror` folds the right wing's negated
+    // `yRot`/`zRot` (`fvh`: `right.f = -left.f`, `right.g = -left.g`).
+    let mirror = if side < 0.0 { 1.0 } else { -1.0 };
+    let (mut x, mut y, mut z) = (0.2617994_f32, 0.0_f32, 0.2617994 * side);
+    let mut drop = 0.0_f32;
+    if base.elytra_flying {
+        let ticks = base.fall_fly_ticks;
+        let amount = (ticks * ticks / 100.0).clamp(0.0, 1.0);
+        x += amount * 0.34906584;
+        z -= amount * 1.5707964 * mirror;
+    } else if base.sneaking {
+        x = 0.6981317;
+        y = 0.08726646 * mirror;
+        z = -0.7853982 * mirror;
+        drop = 3.0;
+    }
+    ([-x, -y, z], [0.0, -drop * height / 32.0, 0.0])
+}
+
+/// Vanilla `PlayerRenderer.setupRotations` (`gpo` 527-687) XP-axis body pitch
+/// in degrees for the player rig, or `None` when neither the fall-flying nor
+/// the swimming branch applies.
+///
+/// * Fall-flying: `amount = clamp(fallFlyTicks² / 100, 0, 1)` and
+///   `pitch = amount * (-90 - viewXRot)` (`gpo` 527-620). The turn-banking
+///   `Axis.ZP` rotation that follows needs `deltaMovement`, which the pose
+///   does not transport — it is left for the wire layer.
+/// * Swimming: `pitch = Mth.rotLerp(swimAmount, start, viewXRot)` with
+///   `start = isVisuallySwimming ? -90 - viewXRot : -90` (`gpo` 620-686).
+///   The rig transports `head_pitch_deg` as the view pitch; Vanilla's
+///   `xRotO` previous-pitch term is approximated by interpolating from `0`
+///   because no previous-pitch channel exists yet.
+pub fn vanilla_player_body_pitch_deg(base: &EntityPose) -> Option<f32> {
+    if base.elytra_flying {
+        let ticks = base.fall_fly_ticks;
+        let amount = (ticks * ticks / 100.0).clamp(0.0, 1.0);
+        Some(amount * (-90.0 - base.head_pitch_deg))
+    } else if base.swim_amount > 0.0 {
+        let start = if base.swimming {
+            -90.0 - base.head_pitch_deg
+        } else {
+            -90.0
+        };
+        let delta = (base.head_pitch_deg - start + 180.0).rem_euclid(360.0) - 180.0;
+        Some(start + delta * base.swim_amount)
+    } else {
+        None
+    }
+}
+
 /// Biped rig articulation: Vanilla's `HumanoidModel` port, plus the pose states
 /// whose Vanilla owner is a different class and that this rig still wants to
 /// show (sit/sleep folding, the swim and elytra glide arm) — each marked below.
@@ -1917,7 +2076,29 @@ fn emit_transformed_quads(
     unposed: &[ExtrudedQuad],
     tint_index: i32,
 ) {
-    let (animation, shift) = part_transform(shape.part, pose, spec.archetype);
+    let (animation, shift) = if spec.is_player
+        && pose.elytra_equipped
+        && matches!(shape.part, EntityRigPart::LeftWing | EntityRigPart::RightWing)
+    {
+        // `ElytraModel` (`fvh`) owns wing pose; `HumanoidModel` has no wing
+        // part, so the elytra transform replaces articulation here where the
+        // spec height is available for the sneak drop.
+        let side = if shape.part == EntityRigPart::LeftWing { -1.0 } else { 1.0 };
+        elytra_wing_transform(side, pose, spec.height)
+    } else {
+        part_transform(shape.part, pose, spec.archetype)
+    };
+    // `PlayerRenderer.setupRotations` (`gpo` 527-687) pitches the whole model
+    // about the entity origin for fall-flying and visually swimming states.
+    // Applied after the part transform and before the baby scale, matching
+    // Vanilla's `poseStack` order (scale outermost, rotations innermost).
+    let body_pitch = if spec.is_player {
+        vanilla_player_body_pitch_deg(&pose.base)
+            .map(|degrees| -degrees.to_radians())
+            .unwrap_or(0.0)
+    } else {
+        0.0
+    };
     for source in unposed {
         if mesh.quads.len() >= MAX_UPGRADE_QUADS {
             return;
@@ -1936,7 +2117,12 @@ fn emit_transformed_quads(
                 shape.pivot[1] + animated[1] + shift[1],
                 shape.pivot[2] + animated[2] + shift[2],
             ];
-            *dest = baby_scale(shape.part, p, spec.height, pose.base.baby);
+            let pitched = if body_pitch != 0.0 {
+                rotate(p, [body_pitch, 0.0, 0.0])
+            } else {
+                p
+            };
+            *dest = baby_scale(shape.part, pitched, spec.height, pose.base.baby);
         }
         if let Some(normal) = outward_normal(&positions) {
             if positions.iter().flatten().all(|v| v.is_finite()) {
@@ -1956,12 +2142,12 @@ fn emit_box(mesh: &mut ExtrudedMesh, spec: EntityRigSpec, pose: EntityRigPose, s
     if half.iter().any(|v| !v.is_finite() || *v <= 0.0) {
         return;
     }
-    let tint_index = if shape.tint == ARMOR_SHELL_TINT_INDEX {
+    let tint_index = if armor_shell_slot(shape.tint).is_some() {
         // The armor-shell marker survives the hurt flash: it names the quads
         // the additive glint lane paints and already resolves to the default
         // entity tint, so overriding it would erase the shells' identity
         // without changing a single pixel of the hurt colour.
-        ARMOR_SHELL_TINT_INDEX
+        shape.tint
     } else if pose.base.hurt_flash {
         1
     } else if shape.tint != RIG_TINT_DEFAULT {
@@ -2028,7 +2214,9 @@ fn emit_box(mesh: &mut ExtrudedMesh, spec: EntityRigSpec, pose: EntityRigPose, s
     // ModelPart.Cube UV engine, then articulate its already-correctly-mapped
     // corners through this rig's pivot/baby transform path.
     let mut unposed_mesh = ExtrudedMesh::new();
-    let cube = procedural_part_cube(spec, &shape);
+    // `PlayerModel(boolean slim)` (`fwp` 87-267): only the player rig carries
+    // the slim arm variant; every other biped keeps the 4 px wide arm net.
+    let cube = procedural_part_cube(spec, &shape, spec.is_player && pose.base.slim_arms);
     let exact_model_size = cube.model_size.iter().all(|v| v.is_finite() && *v > 0.0);
     let net_size = if exact_model_size {
         cube.model_size
@@ -2747,10 +2935,39 @@ fn radians3(degrees: [f32; 3]) -> [f32; 3] {
     degrees.map(f32::to_radians)
 }
 
+/// Vanilla `PlayerModel(boolean slim)` arm width as a ratio of the rig's
+/// wide-arm limb width: slim arms are 3 px where wide arms are 4 px
+/// (`fwp` 87-267). Only `EntityRigSpec::is_player` can select the slim arm;
+/// every other biped model has no slim variant.
+fn humanoid_arm_width(spec: EntityRigSpec, pose: EntityRigPose, limb_w: f32) -> f32 {
+    if spec.is_player && pose.base.slim_arms {
+        limb_w * 0.75
+    } else {
+        limb_w
+    }
+}
+
+/// Vanilla second-layer skin-box inflates in blocks: `hat` is inflated
+/// `+0.5` model px and `jacket`/sleeves/pants `+0.25` px (`fwp.createMesh`,
+/// 1/16 block per px).
+const PLAYER_HAT_INFLATE: f32 = 0.5 / 16.0;
+const PLAYER_OVERLAY_INFLATE: f32 = 0.25 / 16.0;
+
 /// Generic hand-item and armor attachment shells. The item prisms are
 /// deliberately simple; their importance is that they bind to the correct
 /// hand pivots and inherit walk/attack articulation.
-fn add_humanoid_attachments(mesh: &mut ExtrudedMesh, spec: EntityRigSpec, pose: EntityRigPose) {
+///
+/// Armor shells follow `HumanoidArmorLayer.setPartVisibility` (`gol` 87-249):
+/// HEAD paints the head shell, CHEST the torso+arms, LEGS the torso+legs
+/// layer-2 geometry and FEET the legs layer-1 geometry. Each shell quad is
+/// tagged with its [`ARMOR_SLOT_*`] mask so a lone helmet cannot paint
+/// phantom boots or chestplate shells.
+fn add_humanoid_attachments(
+    mesh: &mut ExtrudedMesh,
+    spec: EntityRigSpec,
+    pose: EntityRigPose,
+    dims: &HumanoidDims,
+) {
     use EntityRigPart::*;
     let w = spec.width;
     let h = spec.height;
@@ -2769,10 +2986,57 @@ fn add_humanoid_attachments(mesh: &mut ExtrudedMesh, spec: EntityRigSpec, pose: 
             [w * 0.09, h * 0.30, w * 0.09], [-w * 0.43, h * 0.73, 0.0], rotation, 0.0, 19);
     }
     if pose.armor_visible {
-        add_tinted(mesh, spec, pose, Torso, [0.0, h * 0.57, 0.0], [w * 0.70, h * 0.38, w * 0.43],
-            [0.0, h * 0.75, 0.0], [0.0; 3], w * 0.018, ARMOR_SHELL_TINT_INDEX);
-        add_tinted(mesh, spec, pose, Head, [0.0, h * 0.875, 0.0], [w * 0.58, h * 0.21, w * 0.58],
-            [0.0, h * 0.75, 0.0], [0.0; 3], w * 0.018, ARMOR_SHELL_TINT_INDEX);
+        let slots = if pose.armor_slots == 0 {
+            ARMOR_SLOT_ALL
+        } else {
+            pose.armor_slots & ARMOR_SLOT_ALL
+        };
+        let inflate = w * 0.018;
+        let arm_size = [
+            w * humanoid_arm_width(spec, pose, dims.limb_w),
+            h * 0.40,
+            w * dims.limb_d,
+        ];
+        let leg_size = [
+            w * (dims.limb_w + 0.04),
+            h * dims.leg_h,
+            w * (dims.limb_d + 0.03),
+        ];
+        let torso_size = [w * 0.66, h * dims.torso_h, w * dims.torso_depth];
+        let torso_center = [0.0, h * (dims.leg_h + dims.torso_h * 0.5), 0.0];
+        if slots & ARMOR_SLOT_HEAD != 0 {
+            add_tinted(mesh, spec, pose, Head, [0.0, h * 0.875, 0.0], dims.head_size,
+                dims.head_pivot, [0.0; 3], inflate, armor_shell_tint(ARMOR_SLOT_HEAD));
+        }
+        if slots & ARMOR_SLOT_CHEST != 0 {
+            add_tinted(mesh, spec, pose, Torso, torso_center, torso_size,
+                dims.torso_pivot, [0.0; 3], inflate, armor_shell_tint(ARMOR_SLOT_CHEST));
+            for (part, side) in [(LeftArm, -1.0_f32), (RightArm, 1.0)] {
+                add_tinted(mesh, spec, pose, part, [side * w * 0.43, h * 0.50, 0.0], arm_size,
+                    [side * w * 0.43, h * 0.72, 0.0], [0.0; 3], inflate,
+                    armor_shell_tint(ARMOR_SLOT_CHEST));
+            }
+        }
+        if slots & ARMOR_SLOT_LEGS != 0 {
+            // Vanilla's layer-2 (leggings) armor model renders body+legs.
+            add_tinted(mesh, spec, pose, Torso, torso_center, torso_size,
+                dims.torso_pivot, [0.0; 3], inflate, armor_shell_tint(ARMOR_SLOT_LEGS));
+            for (part, side) in [(LeftLeg, -1.0_f32), (RightLeg, 1.0)] {
+                add_tinted(mesh, spec, pose, part,
+                    [side * w * 0.18, h * dims.leg_h * 0.5, 0.0], leg_size,
+                    [side * w * 0.18, h * dims.leg_h, 0.0], [0.0; 3], inflate,
+                    armor_shell_tint(ARMOR_SLOT_LEGS));
+            }
+        }
+        if slots & ARMOR_SLOT_FEET != 0 {
+            // Vanilla's layer-1 boots render the two leg parts only.
+            for (part, side) in [(LeftLeg, -1.0_f32), (RightLeg, 1.0)] {
+                add_tinted(mesh, spec, pose, part,
+                    [side * w * 0.18, h * dims.leg_h * 0.5, 0.0], leg_size,
+                    [side * w * 0.18, h * dims.leg_h, 0.0], [0.0; 3], inflate,
+                    armor_shell_tint(ARMOR_SLOT_FEET));
+            }
+        }
     }
 }
 
@@ -2972,9 +3236,17 @@ fn add_humanoid_arms(
                 [w * 0.52, h * 0.075, w * 0.16], pivot, [0.0, -side * 0.42, side * 0.10], 0.0);
         } else {
             let forward = if style.zombie_forward() { -1.25 } else { 0.0 };
+            // `PlayerModel(boolean slim)` (`fwp` 87-267): slim arms are 3 px
+            // wide and hang 0.5 px lower than the 4 px wide variant.
+            let slim_drop = if spec.is_player && pose.base.slim_arms {
+                0.5 / 16.0
+            } else {
+                0.0
+            };
             add(mesh, spec, pose, part,
-                [ pivot[0], h * 0.50, if style.zombie_forward() { -w * 0.27 } else { 0.0 }, ],
-                [w * limb_w, h * 0.40, w * limb_d], pivot, [forward, 0.0, 0.0], 0.0);
+                [ pivot[0], h * 0.50 - slim_drop, if style.zombie_forward() { -w * 0.27 } else { 0.0 }, ],
+                [w * humanoid_arm_width(spec, pose, limb_w), h * 0.40, w * limb_d],
+                [pivot[0], pivot[1] - slim_drop, pivot[2]], [forward, 0.0, 0.0], 0.0);
         }
     }
 }
@@ -3011,6 +3283,12 @@ fn add_humanoid_weapons(
 
 /// Optional inflated second shell for every body part when the 3D skin-layer
 /// flag is set.
+///
+/// For the player this is Vanilla's `PlayerModel.createMesh` second layer
+/// (`fwp` 268-380): `hat` (+0.5 px), `jacket`, `left_sleeve`,
+/// `right_sleeve`, `left_pants` and `right_pants` (+0.25 px each), all
+/// articulated with their parent part. Other humanoid families keep the
+/// generic stylized overlay.
 fn add_humanoid_skin_layers(
     mesh: &mut ExtrudedMesh,
     spec: EntityRigSpec,
@@ -3025,6 +3303,27 @@ fn add_humanoid_skin_layers(
     let (limb_w, limb_d, leg_h) = (dims.limb_w, dims.limb_d, dims.leg_h);
     let (torso_h, torso_depth) = (dims.torso_h, dims.torso_depth);
     let (head_size, head_pivot, torso_pivot) = (dims.head_size, dims.head_pivot, dims.torso_pivot);
+    if spec.is_player {
+        // Vanilla player second layer: six boxes with the authored px
+        // inflates; UV nets resolve through the overlay `RigUvSlot`s.
+        add(mesh, spec, pose, Head, [0.0, h * 0.875, 0.0], head_size, head_pivot, [0.0; 3],
+            PLAYER_HAT_INFLATE);
+        add(mesh, spec, pose, Torso, [0.0, h * (leg_h + torso_h * 0.5), 0.0],
+            [w * 0.66, h * torso_h, w * torso_depth], torso_pivot, [0.0; 3], PLAYER_OVERLAY_INFLATE);
+        let arm_w = humanoid_arm_width(spec, pose, limb_w);
+        for (part, side) in [(LeftArm, -1.0_f32), (RightArm, 1.0)] {
+            let pivot = [side * w * 0.43, h * 0.72, 0.0];
+            add(mesh, spec, pose, part, [pivot[0], h * 0.50, 0.0],
+                [w * arm_w, h * 0.40, w * limb_d], pivot, [0.0; 3], PLAYER_OVERLAY_INFLATE);
+        }
+        for (part, side) in [(LeftLeg, -1.0_f32), (RightLeg, 1.0)] {
+            let pivot = [side * w * 0.18, h * leg_h, 0.0];
+            add(mesh, spec, pose, part, [pivot[0], h * leg_h * 0.5, 0.0],
+                [w * (limb_w + 0.04), h * leg_h, w * (limb_d + 0.03)], pivot, [0.0; 3],
+                PLAYER_OVERLAY_INFLATE);
+        }
+        return;
+    }
     add(mesh, spec, pose, Head, [0.0, h * 0.875, 0.0], head_size, head_pivot, [0.0; 3],
         w * 0.018);
     add(mesh, spec, pose, Torso, [0.0, h * (leg_h + torso_h * 0.5), 0.0],
@@ -3038,6 +3337,41 @@ fn add_humanoid_skin_layers(
         let pivot = [side * w * 0.18, h * leg_h, 0.0];
         add(mesh, spec, pose, part, [pivot[0], h * leg_h * 0.5, 0.0],
             [w * (limb_w + 0.04), h * leg_h, w * (limb_d + 0.03)], pivot, [0.0; 3], w * 0.010);
+    }
+}
+
+/// Vanilla `ElytraModel` wing geometry (`fvh` `createBodyLayer`): two
+/// `10x20x2` model-px boxes at `texOffs(22, 0)` on the 64x32 elytra sheet,
+/// mirrored, rooted at the shoulder line `(±5, 0, 0)` and extending down the
+/// back. `ElytraLayer` (`goe` 22-32) renders them whenever the chest slot
+/// holds an elytra — `pose.elytra_equipped` — not only while fall-flying.
+///
+/// The rig expresses the model-px units as `height / 32` blocks (the
+/// HumanoidModel is 32 units tall) and anchors the wing roots at the same
+/// shoulder height the body parts already use. Wing UVs stay on the
+/// procedural fallback net: `entity/elytra.png` is a separate layer texture
+/// the rig's entity-sheet UV space cannot address yet.
+fn add_elytra_wings(
+    mesh: &mut ExtrudedMesh,
+    spec: EntityRigSpec,
+    pose: EntityRigPose,
+    dims: &HumanoidDims,
+) {
+    use EntityRigPart::*;
+    if !pose.elytra_equipped || !spec.is_player {
+        return;
+    }
+    let (w, h) = (dims.w, dims.h);
+    let s = h / 32.0;
+    let shoulder_y = h * 0.75;
+    // Inner wing face sits just behind the torso's back face.
+    let wing_z = w * dims.torso_depth * 0.5 + s;
+    for (part, side) in [(LeftWing, -1.0_f32), (RightWing, 1.0)] {
+        add(mesh, spec, pose, part,
+            [side * 10.0 * s, shoulder_y - 10.0 * s, wing_z],
+            [10.0 * s, 20.0 * s, 2.0 * s],
+            [side * 5.0 * s, shoulder_y, wing_z - s],
+            [0.0; 3], 0.0);
     }
 }
 
@@ -3057,7 +3391,8 @@ fn add_humanoid_rig(
     add_humanoid_arms(mesh, spec, pose, style, &dims);
     add_humanoid_weapons(mesh, spec, pose, style, &dims);
     add_humanoid_skin_layers(mesh, spec, pose, &dims);
-    add_humanoid_attachments(mesh, spec, pose);
+    add_elytra_wings(mesh, spec, pose, &dims);
+    add_humanoid_attachments(mesh, spec, pose, &dims);
 }
 
 /// Iron golem (id 57): broad torso, villager-like nose, very long arms, and
@@ -4597,18 +4932,13 @@ pub fn build_entity_rig_mesh_with_pose(spec: EntityRigSpec, pose: EntityRigPose)
 /// Vanilla `HumanoidArmorLayer` re-renders the armoured model parts for every
 /// worn layer and again under `RenderType.armorEntityGlint`, so the additive
 /// glint lane paints these quads and nothing else — a whole-rig glint would
-/// shimmer the mob's skin. The selection is [`ARMOR_SHELL_TINT_INDEX`], which
-/// the rig stamps on exactly the shells `pose.armor_visible` emits; an entity
+/// shimmer the mob's skin. The selection is [`armor_shell_slot`], which the
+/// rig stamps on exactly the shells `pose.armor_visible` emits; an entity
 /// with no shells yields an empty mesh, never a fallback to the body.
+/// [`armor_shell_mesh_for_slots`] narrows the selection to the worn
+/// `ARMOR_SLOT_*` masks transported on the pose.
 pub fn armor_shell_mesh(mesh: &ExtrudedMesh) -> ExtrudedMesh {
-    ExtrudedMesh {
-        quads: mesh
-            .quads
-            .iter()
-            .filter(|quad| quad.tint_index == ARMOR_SHELL_TINT_INDEX)
-            .copied()
-            .collect(),
-    }
+    armor_shell_mesh_for_slots(mesh, 0)
 }
 
 /// [`build_entity_rig_mesh`] plus an optional held mouth item for the fox

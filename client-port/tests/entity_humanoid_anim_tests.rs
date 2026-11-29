@@ -13,11 +13,13 @@
 use std::f32::consts::PI;
 
 use megu_client_mesh::entity_rig::{
-    build_entity_rig_mesh, build_entity_rig_mesh_with_pose, classify_entity_rig,
-    entity_rig_orientation, humanoid_setup_anim, part_transform, EntityPose, EntityRigArchetype,
-    EntityRigPart, EntityRigPose, HumanoidAnim,
+    ARMOR_SLOT_ALL, ARMOR_SLOT_CHEST, ARMOR_SLOT_FEET, ARMOR_SLOT_HEAD, ARMOR_SLOT_LEGS,
+    armor_shell_mesh, armor_shell_slot, build_entity_rig_mesh, build_entity_rig_mesh_with_pose,
+    classify_entity_rig, elytra_wing_transform, entity_rig_orientation, humanoid_setup_anim,
+    part_transform, vanilla_player_body_pitch_deg, EntityPose, EntityRigArchetype, EntityRigPart,
+    EntityRigPose, HumanoidAnim,
 };
-use megu_client_mesh::vanilla_plus_3d::ExtrudedMesh;
+use megu_client_mesh::vanilla_plus_3d::{BoxUv, ExtrudedMesh, vanilla_box_face_uvs};
 
 const EPS: f32 = 1e-5;
 
@@ -481,4 +483,430 @@ fn idle_biped_rests_at_zero() {
             .iter()
             .all(|value| value.is_finite())), "id {id}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// W3-GFX-PLAYER-ARMOR-CAPE-ELYTRA: slim arms, second-layer skin boxes,
+// per-slot armor shells, elytra wings and fall-flying/swimming body pitch.
+// Bytecode owners: `fwp` PlayerModel, `fvh` ElytraModel, `gol`
+// HumanoidArmorLayer, `goe` ElytraLayer, `gpo` PlayerRenderer.
+// ---------------------------------------------------------------------------
+
+fn player_spec() -> megu_client_mesh::entity_rig::EntityRigSpec {
+    classify_entity_rig(128).expect("player rig spec")
+}
+
+/// UVs of every quad whose face net equals the Vanilla cube
+/// `(model_size, tex_off, tex_size, mirror)` — the same engine the rig's
+/// procedural boxes use, so a match pins the authored UV rectangle exactly.
+fn quads_with_cube_uv(
+    mesh: &ExtrudedMesh,
+    model_size: [f32; 3],
+    tex_off: [u16; 2],
+    tex_size: [u16; 2],
+    mirror: bool,
+) -> Vec<[[f32; 2]; 4]> {
+    let uv = BoxUv::new(tex_off[0], tex_off[1], tex_size[0], tex_size[1]).with_mirror(mirror);
+    let expected: Vec<[[f32; 2]; 4]> = vanilla_box_face_uvs(model_size, uv).to_vec();
+    mesh.quads
+        .iter()
+        .filter(|quad| expected.contains(&quad.uv))
+        .map(|quad| quad.uv)
+        .collect()
+}
+
+fn cube_quad_positions(
+    mesh: &ExtrudedMesh,
+    model_size: [f32; 3],
+    tex_off: [u16; 2],
+    tex_size: [u16; 2],
+    mirror: bool,
+) -> Vec<[f32; 3]> {
+    let uv = BoxUv::new(tex_off[0], tex_off[1], tex_size[0], tex_size[1]).with_mirror(mirror);
+    let expected: Vec<[[f32; 2]; 4]> = vanilla_box_face_uvs(model_size, uv).to_vec();
+    mesh.quads
+        .iter()
+        .filter(|quad| expected.contains(&quad.uv))
+        .flat_map(|quad| quad.positions)
+        .collect()
+}
+
+fn x_span(points: &[[f32; 3]]) -> f32 {
+    let lo = points.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
+    let hi = points.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max);
+    hi - lo
+}
+
+/// PSKIN-2. `PlayerModel(boolean slim)` (`fwp` 87-267) authors the slim arms
+/// 3 px wide where the wide variant is 4 px; only the UV *net* changes with
+/// the cube width, the texel origin stays `(40,16)`/`(32,48)` on the 64x64
+/// player sheet.
+#[test]
+fn player_slim_arms_are_three_pixels_wide_with_slim_uv_net() {
+    let spec = player_spec();
+    let wide = build_entity_rig_mesh(spec, EntityPose::default());
+    let slim = build_entity_rig_mesh(
+        spec,
+        EntityPose {
+            slim_arms: true,
+            ..EntityPose::default()
+        },
+    );
+    for (arm, tex_off) in [("right", [40_u16, 16_u16]), ("left", [32, 48])] {
+        let wide_uvs = quads_with_cube_uv(&wide, [4.0, 12.0, 4.0], tex_off, [64, 64], false);
+        let slim_uvs = quads_with_cube_uv(&slim, [3.0, 12.0, 4.0], tex_off, [64, 64], false);
+        assert_eq!(wide_uvs.len(), 6, "{arm}: wide arm is one 4x12x4 cube");
+        assert_eq!(slim_uvs.len(), 6, "{arm}: slim arm is one 3x12x4 cube");
+        assert!(
+            quads_with_cube_uv(&slim, [4.0, 12.0, 4.0], tex_off, [64, 64], false).is_empty(),
+            "{arm}: the slim build must not keep the 4 px net"
+        );
+        let wide_span = x_span(&cube_quad_positions(
+            &wide, [4.0, 12.0, 4.0], tex_off, [64, 64], false,
+        ));
+        let slim_span = x_span(&cube_quad_positions(
+            &slim, [3.0, 12.0, 4.0], tex_off, [64, 64], false,
+        ));
+        close(slim_span / wide_span, 0.75, "{arm}: slim arm is 3/4 of the wide arm width");
+    }
+    // Other bipeds have no slim variant: the flag must not leak sideways.
+    let zombie = classify_entity_rig(124).expect("zombie rig");
+    let zombie_wide = build_entity_rig_mesh(zombie, EntityPose::default());
+    let zombie_slim = build_entity_rig_mesh(
+        zombie,
+        EntityPose {
+            slim_arms: true,
+            ..EntityPose::default()
+        },
+    );
+    assert_eq!(zombie_wide, zombie_slim, "slim_arms is player-only");
+}
+
+/// PSKIN-3. `PlayerModel.createMesh` (`fwp` 268-380) adds six second-layer
+/// boxes — `hat` (32,0 +0.5 px), `jacket` (16,32 +0.25 px), `left_sleeve`
+/// (48,48), `right_sleeve` (40,32), `left_pants` (0,48), `right_pants`
+/// (0,32) — gated on the skin-layers flag and articulated with their parent.
+#[test]
+fn player_second_layer_boxes_match_vanilla_dims_uvs_and_inflate() {
+    let spec = player_spec();
+    let base = build_entity_rig_mesh(spec, EntityPose::default());
+    let layered = build_entity_rig_mesh(
+        spec,
+        EntityPose {
+            enable_skin_3d_layers: true,
+            ..EntityPose::default()
+        },
+    );
+    assert_eq!(layered.quad_count(), base.quad_count() + 36, "six overlay boxes");
+    let cases: [([f32; 3], [u16; 2], &str); 6] = [
+        ([8.0, 8.0, 8.0], [32, 0], "hat"),
+        ([8.0, 12.0, 4.0], [16, 32], "jacket"),
+        ([4.0, 12.0, 4.0], [48, 48], "left_sleeve"),
+        ([4.0, 12.0, 4.0], [40, 32], "right_sleeve"),
+        ([4.0, 12.0, 4.0], [0, 48], "left_pants"),
+        ([4.0, 12.0, 4.0], [0, 32], "right_pants"),
+    ];
+    for (model_size, tex_off, name) in cases {
+        let uvs = quads_with_cube_uv(&layered, model_size, tex_off, [64, 64], false);
+        assert_eq!(uvs.len(), 6, "{name}: exactly one overlay cube");
+    }
+    // Vanilla inflates: hat +0.5 px (0.03125 blocks per side), the rest
+    // +0.25 px (0.015625). The overlay span must exceed its base part span
+    // by exactly twice the inflate on every axis the cube shares.
+    let hat_span = x_span(&cube_quad_positions(
+        &layered, [8.0, 8.0, 8.0], [32, 0], [64, 64], false,
+    ));
+    let head_span = x_span(&cube_quad_positions(
+        &layered, [8.0, 8.0, 8.0], [0, 0], [64, 64], false,
+    ));
+    close(hat_span - head_span, 2.0 * 0.5 / 16.0, "hat inflate +0.5px");
+    let jacket_span = x_span(&cube_quad_positions(
+        &layered, [8.0, 12.0, 4.0], [16, 32], [64, 64], false,
+    ));
+    let torso_span = x_span(&cube_quad_positions(
+        &layered, [8.0, 12.0, 4.0], [16, 16], [64, 64], false,
+    ));
+    close(jacket_span - torso_span, 2.0 * 0.25 / 16.0, "jacket inflate +0.25px");
+    // Slim sleeves follow the slim arm width (`fwp` slim arm = 3 px).
+    let slim_layered = build_entity_rig_mesh(
+        spec,
+        EntityPose {
+            enable_skin_3d_layers: true,
+            slim_arms: true,
+            ..EntityPose::default()
+        },
+    );
+    for tex_off in [[48_u16, 48_u16], [40, 32]] {
+        assert_eq!(
+            quads_with_cube_uv(&slim_layered, [3.0, 12.0, 4.0], tex_off, [64, 64], false).len(),
+            6,
+            "slim sleeve at {tex_off:?} uses the 3 px net"
+        );
+    }
+}
+
+/// PARM-2. `HumanoidArmorLayer.setPartVisibility` (`gol` 87-249) paints head
+/// shells for HEAD, torso+arms for CHEST, torso+legs layer-2 for LEGS and
+/// legs layer-1 for FEET — never the whole rig for a lone piece.
+#[test]
+fn armor_shells_follow_vanilla_equipment_slot_visibility() {
+    let spec = player_spec();
+    let build = |slots: u8| {
+        build_entity_rig_mesh_with_pose(
+            spec,
+            EntityRigPose {
+                armor_visible: true,
+                armor_slots: slots,
+                ..EntityRigPose::from(EntityPose::default())
+            },
+        )
+    };
+    let shells = |slots: u8| armor_shell_mesh(&build(slots));
+    // Helmet only: every shell quad decodes to HEAD and there are no
+    // phantom boots/chestplate quads anywhere in the mesh.
+    let helmet = shells(ARMOR_SLOT_HEAD);
+    assert_eq!(helmet.quads.len(), 6, "one head shell box");
+    assert!(helmet
+        .quads
+        .iter()
+        .all(|quad| armor_shell_slot(quad.tint_index) == Some(ARMOR_SLOT_HEAD)));
+    // Unspecified mask keeps the historical whole-armor behaviour.
+    let all = shells(0);
+    for slot in [ARMOR_SLOT_HEAD, ARMOR_SLOT_CHEST, ARMOR_SLOT_LEGS, ARMOR_SLOT_FEET] {
+        assert!(all.quads.iter().any(|quad| armor_shell_slot(quad.tint_index)
+            .is_some_and(|mask| mask & slot != 0)));
+    }
+    // CHEST paints torso + both arms (3 boxes), LEGS torso + both legs
+    // (layer-2 geometry), FEET the two leg boxes (layer-1 geometry).
+    assert_eq!(shells(ARMOR_SLOT_CHEST).quads.len(), 18);
+    assert_eq!(shells(ARMOR_SLOT_LEGS).quads.len(), 18);
+    assert_eq!(shells(ARMOR_SLOT_FEET).quads.len(), 12);
+    // A combined mask unions the groups; LEG+FEET shares the leg boxes but
+    // tags them per slot, so each leg quad still decodes one mask.
+    let legs_feet = shells(ARMOR_SLOT_LEGS | ARMOR_SLOT_FEET);
+    assert!(legs_feet
+        .quads
+        .iter()
+        .all(|quad| armor_shell_slot(quad.tint_index)
+            .is_some_and(|mask| mask & (ARMOR_SLOT_LEGS | ARMOR_SLOT_FEET) != 0)));
+    assert!(legs_feet.quads.iter().any(|quad| armor_shell_slot(quad.tint_index)
+        == Some(ARMOR_SLOT_LEGS)));
+    assert!(legs_feet.quads.iter().any(|quad| armor_shell_slot(quad.tint_index)
+        == Some(ARMOR_SLOT_FEET)));
+    // The bare pre-transport marker still decodes as the full set.
+    assert_eq!(armor_shell_slot(20), Some(ARMOR_SLOT_ALL));
+}
+
+/// PCAPE-4. `ElytraModel` (`fvh`) authors two mirrored `10x20x2` wing boxes
+/// at `texOffs(22,0)` on the 64x32 elytra sheet; `ElytraLayer` (`goe`)
+/// renders them whenever the chest slot holds an elytra.
+#[test]
+fn elytra_wings_emit_vanilla_geometry_and_pose_angles() {
+    let spec = player_spec();
+    let plain = build_entity_rig_mesh(spec, EntityPose::default());
+    let equipped = build_entity_rig_mesh_with_pose(
+        spec,
+        EntityRigPose {
+            elytra_equipped: true,
+            ..EntityRigPose::from(EntityPose::default())
+        },
+    );
+    assert_eq!(equipped.quads.len(), plain.quads.len() + 12, "two wing boxes");
+    // Wing span: the wings reach well past the arm line (|x| > 0.4 for the
+    // 0.6-wide player spec).
+    let (equipped_lo, equipped_hi) = mesh_bounds(&equipped);
+    let wing_reach = equipped_lo[0].abs().max(equipped_hi[0].abs());
+    let (plain_lo, plain_hi) = mesh_bounds(&plain);
+    let body_reach = plain_lo[0].abs().max(plain_hi[0].abs());
+    assert!(wing_reach > body_reach + 0.2, "elytra wings extend past the arms");
+
+    // Rest pose (`fvh` createBodyLayer + setupAnim defaults).
+    let rest = EntityRigPose::from(EntityPose::default());
+    let left = elytra_wing_transform(-1.0, rest, 1.8);
+    let right = elytra_wing_transform(1.0, rest, 1.8);
+    close(left.0[0], -0.261_799_4, "left wing xRot");
+    close(left.0[2], -0.261_799_4, "left wing zRot");
+    close(right.0[0], -0.261_799_4, "right wing xRot");
+    close(right.0[2], 0.261_799_4, "right wing zRot mirrors");
+    // Fall-flying at full amount (fallFlyTicks^2/100 clamped to 1):
+    // xRot += 0.34906584, zRot += -1.5707964 (left, mirrored right).
+    let flying = EntityRigPose::from(EntityPose {
+        elytra_flying: true,
+        fall_fly_ticks: 10.0,
+        ..EntityPose::default()
+    });
+    let fly_left = elytra_wing_transform(-1.0, flying, 1.8);
+    close(fly_left.0[0], -(0.261_799_4 + 0.349_065_84), "flying left xRot opens");
+    close(fly_left.0[2], -(0.261_799_4 + 1.570_796_4), "flying left zRot opens");
+    let fly_right = elytra_wing_transform(1.0, flying, 1.8);
+    close(fly_right.0[2], 0.261_799_4 + 1.570_796_4, "flying right zRot mirrors");
+    // Sneaking (not flying): the tucked pose plus the 3 px root drop.
+    let sneaking = EntityRigPose::from(EntityPose {
+        sneaking: true,
+        ..EntityPose::default()
+    });
+    let sneak_left = elytra_wing_transform(-1.0, sneaking, 1.8);
+    close(sneak_left.0[0], -0.698_131_7, "sneak left xRot");
+    close(sneak_left.0[1], -0.087_266_46, "sneak left yRot");
+    close(sneak_left.0[2], -0.785_398_2, "sneak left zRot");
+    close(sneak_left.1[1], -3.0 * 1.8 / 32.0, "sneak drops the wing root 3 px");
+    // Non-player rigs never grow elytra wings.
+    let zombie = classify_entity_rig(124).expect("zombie rig");
+    let zombie_wings = build_entity_rig_mesh_with_pose(
+        zombie,
+        EntityRigPose {
+            elytra_equipped: true,
+            ..EntityRigPose::from(EntityPose::default())
+        },
+    );
+    assert_eq!(
+        zombie_wings,
+        build_entity_rig_mesh_with_pose(zombie, EntityRigPose::from(EntityPose::default())),
+        "elytra_equipped is player-only"
+    );
+}
+
+/// PPOSE-1. `PlayerRenderer.setupRotations` (`gpo` 527-687): fall-flying
+/// pitches the whole model by `clamp(fallFlyTicks^2/100) * (-90 - xRot)` and
+/// swimming lerps toward `-90`/`viewXRot` by `swimAmount`.
+#[test]
+fn fall_flying_and_swimming_body_pitch_matches_player_renderer() {
+    // Fall-flying: ticks^2/100 clamped, times (-90 - view pitch).
+    let base = EntityPose {
+        elytra_flying: true,
+        fall_fly_ticks: 10.0,
+        ..EntityPose::default()
+    };
+    close(
+        vanilla_player_body_pitch_deg(&base).unwrap(),
+        -90.0,
+        "full fall-fly amount pitches -90 at level view",
+    );
+    let half = EntityPose {
+        fall_fly_ticks: 5.0,
+        ..base
+    };
+    close(
+        vanilla_player_body_pitch_deg(&half).unwrap(),
+        -22.5,
+        "ticks^2/100 = 0.25",
+    );
+    let looking = EntityPose {
+        head_pitch_deg: 30.0,
+        ..base
+    };
+    close(
+        vanilla_player_body_pitch_deg(&looking).unwrap(),
+        -120.0,
+        "pitch follows -90 - viewXRot",
+    );
+    // Swimming: rotLerp(swimAmount, start, viewXRot), start = -90 - xRot
+    // when visually swimming else -90.
+    let swim = EntityPose {
+        swimming: true,
+        swim_amount: 1.0,
+        ..EntityPose::default()
+    };
+    close(
+        vanilla_player_body_pitch_deg(&swim).unwrap(),
+        0.0,
+        "full swim adopts the view pitch",
+    );
+    let swim_look = EntityPose {
+        head_pitch_deg: 30.0,
+        ..swim
+    };
+    close(
+        vanilla_player_body_pitch_deg(&swim_look).unwrap(),
+        30.0,
+        "full swim at +30 pitch tilts the body +30",
+    );
+    let half_swim = EntityPose {
+        swim_amount: 0.5,
+        ..swim_look
+    };
+    close(
+        vanilla_player_body_pitch_deg(&half_swim).unwrap(),
+        -45.0,
+        "half swim lerps -120 -> +30 to -45",
+    );
+    // Upright idle has no body pitch at all.
+    assert_eq!(vanilla_player_body_pitch_deg(&EntityPose::default()), None);
+
+    // The pitch is a whole-model rotation about the entity origin: at full
+    // fall-fly amount the player's head top collapses from standing height
+    // to near ground level.
+    let spec = player_spec();
+    let standing = build_entity_rig_mesh(spec, EntityPose::default());
+    let flying = build_entity_rig_mesh(
+        spec,
+        EntityPose {
+            elytra_flying: true,
+            fall_fly_ticks: 10.0,
+            ..EntityPose::default()
+        },
+    );
+    let (_, standing_hi) = mesh_bounds(&standing);
+    let (_, flying_hi) = mesh_bounds(&flying);
+    assert!(
+        flying_hi[1] < standing_hi[1] * 0.5,
+        "fall-flying pitches the body horizontal: {flying_hi:?} vs {standing_hi:?}"
+    );
+    // Swimming at full amount with a steep view pitch tilts the mesh
+    // through the rig's mirrored x axis.
+    let swimming = build_entity_rig_mesh(
+        spec,
+        EntityPose {
+            swimming: true,
+            swim_amount: 1.0,
+            head_pitch_deg: 60.0,
+            ..EntityPose::default()
+        },
+    );
+    let (_, swim_hi) = mesh_bounds(&swimming);
+    assert!(swim_hi[1] < standing_hi[1], "swimming pitch lowers the head top");
+    // Non-player rigs never take the player renderer's body pitch: the
+    // fall-fly tick count and swim amount must not move their mesh (the
+    // elytra/swim arm glide is a separate, pre-existing rig convention).
+    let zombie = classify_entity_rig(124).expect("zombie rig");
+    assert_eq!(
+        build_entity_rig_mesh(
+            zombie,
+            EntityPose {
+                elytra_flying: true,
+                fall_fly_ticks: 10.0,
+                ..EntityPose::default()
+            },
+        ),
+        build_entity_rig_mesh(
+            zombie,
+            EntityPose {
+                elytra_flying: true,
+                fall_fly_ticks: 0.0,
+                ..EntityPose::default()
+            },
+        ),
+        "fall_fly_ticks is player-only"
+    );
+    assert_eq!(
+        build_entity_rig_mesh(
+            zombie,
+            EntityPose {
+                swimming: true,
+                swim_amount: 1.0,
+                head_pitch_deg: 60.0,
+                ..EntityPose::default()
+            },
+        ),
+        build_entity_rig_mesh(
+            zombie,
+            EntityPose {
+                swimming: true,
+                swim_amount: 0.0,
+                head_pitch_deg: 60.0,
+                ..EntityPose::default()
+            },
+        ),
+        "swim_amount is player-only"
+    );
 }
