@@ -1179,6 +1179,793 @@ fn classify_entry(
 }
 
 // ---------------------------------------------------------------------------
+// Native `.mmod` / dual-loader `.jar` recognition
+// ---------------------------------------------------------------------------
+
+/// Archive member carrying the megu manifest at the `.mmod` root.
+pub const MEGU_MOD_MANIFEST_MEMBER: &str = "megu-mod.toml";
+/// Alternate manifest location used by dual-loader JARs.
+pub const MEGU_MOD_MANIFEST_META_MEMBER: &str = "META-INF/megu-mod.toml";
+/// NeoForge/Fabric loader manifests that make a megu-carrying JAR dual-native.
+pub const NEOFORGE_MODS_TOML_MEMBER: &str = "META-INF/neoforge.mods.toml";
+pub const FABRIC_MOD_JSON_MEMBER: &str = "fabric.mod.json";
+
+const MAX_MEGU_MANIFEST_FILES: usize = 1024;
+const MEGU_MANIFEST_MAX_TEXT: usize = MAX_MANIFEST_MEMBER_BYTES;
+const WASM_ENTRY_CANDIDATES: &[&str] = &["META-INF/megu/mod.wasm", "mod.wasm", "wasm/mod.wasm"];
+
+/// Which archive shape a megu manifest was found in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MeguModArchiveKind {
+    /// Native `.mmod` package: root `megu-mod.toml`, declarative
+    /// `data/`+`assets/` payload, optional WASM entry, no Java loader metadata.
+    Mmod,
+    /// One `.jar` that also carries `META-INF/neoforge.mods.toml` and/or
+    /// `fabric.mod.json`, so NeoForge/Fabric and Megu can share the artifact.
+    DualCompatibleJar,
+}
+
+/// Java loader manifest present beside the megu manifest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MeguLoaderManifestKind {
+    NeoForgeModsToml,
+    FabricModJson,
+}
+
+/// Vanilla fallback hint parsed from `megu-mod.toml`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MeguVanillaFallbackMode {
+    Disabled,
+    Vanilla,
+    ResourcePack,
+}
+
+impl MeguVanillaFallbackMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::Vanilla => "vanilla",
+            Self::ResourcePack => "resource_pack",
+        }
+    }
+
+    fn from_manifest_str(value: &str) -> Option<Self> {
+        match value {
+            "none" | "disabled" | "blocked" => Some(Self::Disabled),
+            "vanilla" | "full" => Some(Self::Vanilla),
+            "resource_pack" | "data_only" | "declarative" => Some(Self::ResourcePack),
+            _ => None,
+        }
+    }
+}
+
+/// Parsed `megu-mod.toml` fields used by archive recognition. Both the SDK's
+/// flat `mod_id = "..."` shape and the documented `[mod] id = "..."` shape
+/// are accepted; unknown TOML keys are ignored so loader metadata and future
+/// optional fields do not break recognition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MeguModManifest {
+    pub schema: Option<String>,
+    pub mod_id: String,
+    pub version: String,
+    pub license: Option<String>,
+    pub api_version: Option<u32>,
+    pub declarative_files: Vec<String>,
+    pub wasm_entry: Option<String>,
+    pub vanilla_fallback: Option<MeguVanillaFallbackMode>,
+}
+
+/// Result of [`inspect_megu_mod_archive`]: the recognized archive kind, the
+/// manifest location, parsed manifest fields, loader markers, and resolved
+/// payload facts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MeguModArchive {
+    pub kind: MeguModArchiveKind,
+    /// Exact member name the manifest was read from.
+    pub manifest_path: String,
+    pub manifest: MeguModManifest,
+    /// Java loader manifests found beside the megu manifest (empty for `.mmod`).
+    pub loader_manifests: Vec<MeguLoaderManifestKind>,
+    /// Resolved WASM entry when one is declared or discoverable.
+    pub wasm_entry: Option<String>,
+    pub has_data_dir: bool,
+    pub has_assets_dir: bool,
+    pub member_count: usize,
+}
+
+/// Strip a TOML comment outside quotes and skip continuation lines of
+/// unrelated multiline strings, mirroring the runtime's manifest scanner.
+fn megu_manifest_line<'a>(line: &'a str, multiline: &mut Option<u8>) -> Option<&'a str> {
+    let continuation = multiline.is_some();
+    let mut quoted = None;
+    let mut end = line.len();
+    let bytes = line.as_bytes();
+    let mut offset = 0;
+    while let Some(&byte) = bytes.get(offset) {
+        if let Some(quote) = multiline.or(quoted) {
+            if byte == b'\\' && quote == b'"' {
+                offset += 2;
+                continue;
+            }
+            if byte == quote {
+                if multiline.is_some()
+                    && offset + 2 < bytes.len()
+                    && bytes[offset + 1] == quote
+                    && bytes[offset + 2] == quote
+                {
+                    *multiline = None;
+                    offset += 3;
+                    continue;
+                }
+                quoted = None;
+            }
+        } else if matches!(byte, b'"' | b'\'') {
+            if offset + 2 < bytes.len() && bytes[offset + 1] == byte && bytes[offset + 2] == byte {
+                *multiline = Some(byte);
+                offset += 3;
+                continue;
+            }
+            quoted = Some(byte);
+        } else if byte == b'#' {
+            end = offset;
+            break;
+        }
+        offset += 1;
+    }
+    (!continuation).then(|| line[..end].trim())
+}
+
+fn toml_code_lines(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut multiline = None;
+    for raw in text.lines() {
+        if let Some(line) = megu_manifest_line(raw, &mut multiline) {
+            if !line.is_empty() {
+                out.push(line.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn toml_section_header(line: &str) -> Option<String> {
+    let t = line.trim();
+    let inner = if let Some(rest) = t.strip_prefix("[[") {
+        rest.strip_suffix("]]")?
+    } else {
+        t.strip_prefix('[')?.strip_suffix(']')?
+    };
+    let name = inner.trim();
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b' '))
+    {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+fn split_toml_assignment(line: &str) -> Option<(&str, &str)> {
+    let bytes = line.as_bytes();
+    let mut quote = None;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(q) = quote {
+            if q == b'"' && escaped {
+                escaped = false;
+                continue;
+            }
+            if q == b'"' && b == b'\\' {
+                escaped = true;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'=' => return Some((&line[..i], &line[i + 1..])),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn unquote_toml_key(key: &str) -> &str {
+    let t = key.trim();
+    for quote in ['"', '\''] {
+        if let Some(inner) = t.strip_prefix(quote).and_then(|k| k.strip_suffix(quote)) {
+            return inner;
+        }
+    }
+    t
+}
+
+fn toml_value_complete(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let mut quote = None;
+    let mut escaped = false;
+    let mut depth = 0i32;
+    for &b in bytes {
+        if let Some(q) = quote {
+            if q == b'"' && escaped {
+                escaped = false;
+                continue;
+            }
+            if q == b'"' && b == b'\\' {
+                escaped = true;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'[' | b'{' => depth += 1,
+            b']' | b'}' => depth -= 1,
+            _ => {}
+        }
+    }
+    depth <= 0 && quote.is_none()
+}
+
+fn unescape_toml_basic(inner: &str) -> Result<String, ModpackError> {
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('b') => out.push('\u{08}'),
+            Some('f') => out.push('\u{0c}'),
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                return Err(err(format!(
+                    "megu-mod.toml: unsupported string escape '\\{other}'"
+                )))
+            }
+            None => return Err(err("megu-mod.toml: unterminated string escape")),
+        }
+    }
+    Ok(out)
+}
+
+fn parse_toml_string(raw: &str) -> Result<String, ModpackError> {
+    let t = raw.trim();
+    if let Some(rest) = t.strip_prefix('"') {
+        let bytes = rest.as_bytes();
+        let mut escaped = false;
+        for (i, &b) in bytes.iter().enumerate() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if b == b'\\' {
+                escaped = true;
+                continue;
+            }
+            if b == b'"' {
+                if !rest[i + 1..].trim().is_empty() {
+                    return Err(err("megu-mod.toml: trailing data after string"));
+                }
+                return unescape_toml_basic(&rest[..i]);
+            }
+        }
+        return Err(err("megu-mod.toml: unterminated string"));
+    }
+    if let Some(rest) = t.strip_prefix('\'') {
+        if let Some(end) = rest.find('\'') {
+            if !rest[end + 1..].trim().is_empty() {
+                return Err(err("megu-mod.toml: trailing data after string"));
+            }
+            return Ok(rest[..end].to_string());
+        }
+        return Err(err("megu-mod.toml: unterminated literal string"));
+    }
+    Err(err("megu-mod.toml: expected a quoted string"))
+}
+
+fn split_toml_array_items(inner: &str) -> Result<Vec<String>, ModpackError> {
+    let mut items = Vec::new();
+    let mut start = 0usize;
+    let mut quote = None;
+    let mut escaped = false;
+    let bytes = inner.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(q) = quote {
+            if q == b'"' && escaped {
+                escaped = false;
+                continue;
+            }
+            if q == b'"' && b == b'\\' {
+                escaped = true;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b',' => {
+                items.push(inner[start..i].trim().to_string());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    items.push(inner[start..].trim().to_string());
+    Ok(items.into_iter().filter(|s| !s.is_empty()).collect())
+}
+
+fn parse_toml_string_array(raw: &str) -> Result<Vec<String>, ModpackError> {
+    let t = raw.trim();
+    if t.starts_with('"') || t.starts_with('\'') {
+        return Ok(vec![parse_toml_string(t)?]);
+    }
+    if !(t.starts_with('[') && t.ends_with(']')) {
+        return Err(err("megu-mod.toml: expected a string array"));
+    }
+    let inner = &t[1..t.len() - 1];
+    let mut out = Vec::new();
+    for item in split_toml_array_items(inner)? {
+        out.push(parse_toml_string(&item)?);
+    }
+    Ok(out)
+}
+
+fn manifest_field_path(section: &str, key: &str) -> Option<String> {
+    let key = unquote_toml_key(key);
+    if key.contains('.') {
+        return Some(if section.is_empty() {
+            key.to_string()
+        } else {
+            format!("{section}.{key}")
+        });
+    }
+    match section {
+        "" => match key {
+            "schema"
+            | "mod_id"
+            | "version"
+            | "license"
+            | "license_spdx"
+            | "api_version"
+            | "declarative_files"
+            | "wasm_entry"
+            | "vanilla_fallback"
+            | "vanilla_fallback_mode" => Some(key.to_string()),
+            _ => None,
+        },
+        "mod" => match key {
+            "id"
+            | "mod_id"
+            | "version"
+            | "license"
+            | "license_spdx"
+            | "api_version"
+            | "declarative_files"
+            | "wasm_entry"
+            | "vanilla_fallback"
+            | "vanilla_fallback_mode" => Some(format!("mod.{key}")),
+            _ => None,
+        },
+        "declarative" => match key {
+            "files" | "declarative_files" => Some(format!("declarative.{key}")),
+            _ => None,
+        },
+        "wasm" | "runtime" => match key {
+            "entry" | "wasm_entry" | "module" => Some(format!("{section}.{key}")),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn manifest_field_is_file_list(path: &str) -> bool {
+    matches!(
+        path,
+        "declarative_files"
+            | "mod.declarative_files"
+            | "declarative.files"
+            | "declarative.declarative_files"
+    )
+}
+
+fn manifest_string_field(
+    values: &BTreeMap<String, String>,
+    paths: &[&str],
+    field: &str,
+) -> Result<Option<String>, ModpackError> {
+    let mut found: Option<String> = None;
+    for path in paths {
+        let Some(raw) = values.get(*path) else {
+            continue;
+        };
+        let value = parse_toml_string(raw)
+            .map_err(|e| err(format!("megu-mod.toml: {field}: {}", e.reason())))?;
+        if value.is_empty() {
+            return Err(err(format!("megu-mod.toml: {field} must be non-empty")));
+        }
+        if let Some(prev) = &found {
+            if *prev != value {
+                return Err(err(format!(
+                    "megu-mod.toml: conflicting {field} declarations"
+                )));
+            }
+        } else {
+            found = Some(value);
+        }
+    }
+    Ok(found)
+}
+
+fn manifest_u32_field(
+    values: &BTreeMap<String, String>,
+    paths: &[&str],
+    field: &str,
+) -> Result<Option<u32>, ModpackError> {
+    let mut found: Option<u32> = None;
+    for path in paths {
+        let Some(raw) = values.get(*path) else {
+            continue;
+        };
+        let t = raw.trim();
+        let text = if t.starts_with('"') || t.starts_with('\'') {
+            parse_toml_string(t)?
+        } else {
+            t.to_string()
+        };
+        let value: u32 = text
+            .parse()
+            .map_err(|_| err(format!("megu-mod.toml: {field} must be a u32 integer")))?;
+        if let Some(prev) = found {
+            if prev != value {
+                return Err(err(format!(
+                    "megu-mod.toml: conflicting {field} declarations"
+                )));
+            }
+        } else {
+            found = Some(value);
+        }
+    }
+    Ok(found)
+}
+
+fn manifest_file_list_field(
+    values: &BTreeMap<String, String>,
+    paths: &[&str],
+) -> Result<Vec<String>, ModpackError> {
+    let mut parsed: Vec<Vec<String>> = Vec::new();
+    for path in paths {
+        let Some(raw) = values.get(*path) else {
+            continue;
+        };
+        parsed.push(parse_toml_string_array(raw)?);
+    }
+    if parsed.len() > 1 && parsed.iter().any(|v| v != &parsed[0]) {
+        return Err(err(
+            "megu-mod.toml: conflicting declarative_files declarations",
+        ));
+    }
+    let mut out = Vec::new();
+    for item in parsed.into_iter().next().unwrap_or_default() {
+        let normalized = normalize_declared_member_path(&item)?;
+        if !out.contains(&normalized) {
+            out.push(normalized);
+            if out.len() > MAX_MEGU_MANIFEST_FILES {
+                return Err(err("megu-mod.toml: declarative_files exceeds cap"));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn normalize_declared_member_path(path: &str) -> Result<String, ModpackError> {
+    let trimmed = path.trim().trim_end_matches('/');
+    validate_member_path(trimmed, "megu-mod.toml declarative_files")?;
+    Ok(trimmed.to_string())
+}
+
+fn validate_manifest_mod_id(mod_id: &str) -> Result<(), ModpackError> {
+    if mod_id.is_empty()
+        || mod_id.len() > 128
+        || !mod_id
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-' | b'.'))
+    {
+        return Err(err(format!(
+            "megu-mod.toml: mod id {mod_id:?} is empty, over-cap, or has an illegal byte"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_manifest_version(version: &str) -> Result<(), ModpackError> {
+    if version.is_empty()
+        || version.len() > 128
+        || !version.is_ascii()
+        || version.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return Err(err(format!(
+            "megu-mod.toml: version {version:?} is empty, over-cap, or has a control byte"
+        )));
+    }
+    Ok(())
+}
+
+/// Parse `megu-mod.toml` without external crates. Accepts the SDK flat shape
+/// (`mod_id`, `version`, `display_name`, `[[dependencies]]`) and the
+/// documented `[mod]` table shape; required fields are `mod_id`/`version`
+/// (or `[mod] id`/`version`), while `license`, `api_version`,
+/// `declarative_files`, `wasm_entry`, and `vanilla_fallback` are optional but
+/// strictly validated when present.
+pub fn parse_megu_mod_toml(text: &str) -> Result<MeguModManifest, ModpackError> {
+    if text.len() > MEGU_MANIFEST_MAX_TEXT {
+        return Err(err("megu-mod.toml exceeds the manifest size limit"));
+    }
+    let lines = toml_code_lines(text);
+    let mut values: BTreeMap<String, String> = BTreeMap::new();
+    let mut section = String::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let line = lines[i].trim();
+        i += 1;
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(header) = toml_section_header(line) {
+            section = header;
+            continue;
+        }
+        let Some((key, value)) = split_toml_assignment(line) else {
+            continue;
+        };
+        let Some(path) = manifest_field_path(&section, key) else {
+            continue;
+        };
+        let mut value = value.trim().to_string();
+        if manifest_field_is_file_list(&path) && !toml_value_complete(&value) {
+            while i < lines.len() && !toml_value_complete(&value) {
+                value.push('\n');
+                value.push_str(lines[i].trim());
+                i += 1;
+            }
+            if !toml_value_complete(&value) {
+                return Err(err("megu-mod.toml: unterminated declarative_files array"));
+            }
+        }
+        if values.insert(path, value).is_some() {
+            return Err(err("megu-mod.toml: duplicate key"));
+        }
+    }
+
+    let schema = manifest_string_field(&values, &["schema"], "schema")?;
+    if let Some(schema) = &schema {
+        if schema != "megu-mod/1" {
+            return Err(err(format!(
+                "megu-mod.toml: unsupported schema {schema:?} (expected \"megu-mod/1\")"
+            )));
+        }
+    }
+    let mod_id = manifest_string_field(&values, &["mod_id", "mod.id", "mod.mod_id"], "mod_id")?
+        .ok_or_else(|| err("megu-mod.toml: missing mod_id (or [mod] id)"))?;
+    validate_manifest_mod_id(&mod_id)?;
+    let version = manifest_string_field(&values, &["version", "mod.version"], "version")?
+        .ok_or_else(|| err("megu-mod.toml: missing version (or [mod] version)"))?;
+    validate_manifest_version(&version)?;
+    let license = manifest_string_field(
+        &values,
+        &["license", "license_spdx", "mod.license", "mod.license_spdx"],
+        "license",
+    )?;
+    if let Some(license) = &license {
+        if license.len() > 128
+            || !license.is_ascii()
+            || license.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        {
+            return Err(err(
+                "megu-mod.toml: license is empty, over-cap, or has a control byte",
+            ));
+        }
+    }
+    let api_version =
+        manifest_u32_field(&values, &["api_version", "mod.api_version"], "api_version")?;
+    let declarative_files = manifest_file_list_field(
+        &values,
+        &[
+            "declarative_files",
+            "mod.declarative_files",
+            "declarative.files",
+            "declarative.declarative_files",
+        ],
+    )?;
+    let wasm_entry = manifest_string_field(
+        &values,
+        &[
+            "wasm_entry",
+            "mod.wasm_entry",
+            "wasm.entry",
+            "wasm.wasm_entry",
+            "runtime.wasm_entry",
+            "runtime.entry",
+        ],
+        "wasm_entry",
+    )?;
+    if let Some(entry) = &wasm_entry {
+        validate_member_path(entry, "megu-mod.toml wasm_entry")?;
+    }
+    let vanilla_fallback = manifest_vanilla_fallback_field(&values)?;
+
+    Ok(MeguModManifest {
+        schema,
+        mod_id,
+        version,
+        license,
+        api_version,
+        declarative_files,
+        wasm_entry,
+        vanilla_fallback,
+    })
+}
+
+fn manifest_vanilla_fallback_field(
+    values: &BTreeMap<String, String>,
+) -> Result<Option<MeguVanillaFallbackMode>, ModpackError> {
+    let paths = [
+        "vanilla_fallback",
+        "vanilla_fallback_mode",
+        "mod.vanilla_fallback",
+        "mod.vanilla_fallback_mode",
+    ];
+    let mut found: Option<MeguVanillaFallbackMode> = None;
+    for path in paths {
+        let Some(raw) = values.get(path) else {
+            continue;
+        };
+        let t = raw.trim();
+        let value = if t == "true" {
+            MeguVanillaFallbackMode::Vanilla
+        } else if t == "false" {
+            MeguVanillaFallbackMode::Disabled
+        } else {
+            let text = parse_toml_string(t)?;
+            MeguVanillaFallbackMode::from_manifest_str(&text).ok_or_else(|| {
+                err(format!(
+                    "megu-mod.toml: unknown vanilla_fallback mode {text:?}"
+                ))
+            })?
+        };
+        if let Some(prev) = found {
+            if prev != value {
+                return Err(err(
+                    "megu-mod.toml: conflicting vanilla_fallback declarations",
+                ));
+            }
+        } else {
+            found = Some(value);
+        }
+    }
+    Ok(found)
+}
+
+/// Inspect in-memory `.mmod`/`.jar` bytes for a megu manifest. Returns
+/// `Ok(None)` for ordinary archives with no megu manifest; every corrupt,
+/// unsafe, or ambiguous archive shape fails closed.
+///
+/// Recognition rules:
+/// - `META-INF/megu-mod.toml` or root `megu-mod.toml` marks a megu package.
+/// - Any of `META-INF/neoforge.mods.toml` / `fabric.mod.json` upgrades the
+///   result to [`MeguModArchiveKind::DualCompatibleJar`].
+/// - Declared `declarative_files` and `wasm_entry` must resolve to real
+///   archive members; a manifest that lies about its payload is rejected.
+pub fn inspect_megu_mod_archive(
+    bytes: &[u8],
+    display: &str,
+) -> Result<Option<MeguModArchive>, ModpackError> {
+    if find_eocd(bytes).is_none() {
+        return Ok(None);
+    }
+    let members = zip_member_list(bytes, display)?;
+
+    let mut manifest_member: Option<&ZipMemberEntry> = None;
+    let mut manifest_path = MEGU_MOD_MANIFEST_META_MEMBER;
+    for member in &members {
+        if member.name == MEGU_MOD_MANIFEST_META_MEMBER {
+            manifest_member = Some(member);
+            manifest_path = MEGU_MOD_MANIFEST_META_MEMBER;
+            break;
+        }
+    }
+    if manifest_member.is_none() {
+        for member in &members {
+            if member.name == MEGU_MOD_MANIFEST_MEMBER {
+                manifest_member = Some(member);
+                manifest_path = MEGU_MOD_MANIFEST_MEMBER;
+                break;
+            }
+        }
+    }
+    let Some(manifest_member) = manifest_member else {
+        return Ok(None);
+    };
+
+    let member_names: BTreeSet<&str> = members.iter().map(|m| m.name.as_str()).collect();
+    let mut loader_manifests = Vec::new();
+    if member_names.contains(NEOFORGE_MODS_TOML_MEMBER) {
+        loader_manifests.push(MeguLoaderManifestKind::NeoForgeModsToml);
+    }
+    if member_names.contains(FABRIC_MOD_JSON_MEMBER) {
+        loader_manifests.push(MeguLoaderManifestKind::FabricModJson);
+    }
+    loader_manifests.sort();
+    loader_manifests.dedup();
+
+    let manifest_bytes = read_zip_member(bytes, manifest_member, display)?;
+    if manifest_bytes.len() > MEGU_MANIFEST_MAX_TEXT {
+        return Err(err(format!(
+            "{display}: megu-mod.toml exceeds the manifest size limit"
+        )));
+    }
+    let manifest_text = String::from_utf8(manifest_bytes)
+        .map_err(|_| err(format!("{display}: megu-mod.toml is not UTF-8")))?;
+    let manifest = parse_megu_mod_toml(&manifest_text)?;
+
+    for declared in &manifest.declarative_files {
+        let prefix = format!("{declared}/");
+        if !member_names
+            .iter()
+            .any(|name| *name == declared.as_str() || name.starts_with(&prefix))
+        {
+            return Err(err(format!(
+                "{display}: declarative_files entry '{declared}' is not present in the archive"
+            )));
+        }
+    }
+
+    let wasm_entry = if let Some(declared) = &manifest.wasm_entry {
+        if !member_names.contains(declared.as_str()) {
+            return Err(err(format!(
+                "{display}: wasm_entry '{declared}' is not present in the archive"
+            )));
+        }
+        Some(declared.clone())
+    } else {
+        WASM_ENTRY_CANDIDATES
+            .iter()
+            .find(|name| member_names.contains(**name))
+            .map(|name| (*name).to_string())
+    };
+
+    Ok(Some(MeguModArchive {
+        kind: if loader_manifests.is_empty() {
+            MeguModArchiveKind::Mmod
+        } else {
+            MeguModArchiveKind::DualCompatibleJar
+        },
+        manifest_path: manifest_path.to_string(),
+        manifest,
+        loader_manifests,
+        wasm_entry,
+        has_data_dir: member_names.iter().any(|name| name.starts_with("data/")),
+        has_assets_dir: member_names.iter().any(|name| name.starts_with("assets/")),
+        member_count: members.len(),
+    }))
+}
+
+// ---------------------------------------------------------------------------
 // Zero-dependency pack-archive reader (`.mrpack` / `.zip`)
 // ---------------------------------------------------------------------------
 
@@ -2449,5 +3236,250 @@ mod tests {
             .write_all(b"PK\x03\x04not-a-zip")
             .unwrap();
         assert!(ModpackManifest::from_path(&garbage_path).is_err());
+    }
+
+    // -- Native `.mmod` / dual-loader `.jar` recognition --------------------
+
+    /// Multi-member stored ZIP built with the same layout as [`zip_one`].
+    fn zip_entries(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        fn u16le(out: &mut Vec<u8>, v: u16) {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        fn u32le(out: &mut Vec<u8>, v: u32) {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, payload) in entries {
+            let crc = megu_core::hash::crc32_ieee(payload);
+            let local_offset = out.len() as u32;
+            u32le(&mut out, LOCAL_FILE_SIG);
+            u16le(&mut out, 20);
+            u16le(&mut out, 0);
+            u16le(&mut out, 0);
+            u16le(&mut out, 0);
+            u16le(&mut out, 0);
+            u32le(&mut out, crc);
+            u32le(&mut out, payload.len() as u32);
+            u32le(&mut out, payload.len() as u32);
+            u16le(&mut out, name.len() as u16);
+            u16le(&mut out, 0);
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(payload);
+
+            u32le(&mut central, CENTRAL_DIR_SIG);
+            u16le(&mut central, 20);
+            u16le(&mut central, 20);
+            u16le(&mut central, 0);
+            u16le(&mut central, 0);
+            u16le(&mut central, 0);
+            u16le(&mut central, 0);
+            u32le(&mut central, crc);
+            u32le(&mut central, payload.len() as u32);
+            u32le(&mut central, payload.len() as u32);
+            u16le(&mut central, name.len() as u16);
+            u16le(&mut central, 0);
+            u16le(&mut central, 0);
+            u16le(&mut central, 0);
+            u16le(&mut central, 0);
+            u32le(&mut central, 0);
+            u32le(&mut central, local_offset);
+            central.extend_from_slice(name.as_bytes());
+        }
+        let cd_offset = out.len() as u32;
+        out.extend_from_slice(&central);
+        let cd_size = out.len() as u32 - cd_offset;
+        u32le(&mut out, EOCD_SIG);
+        u16le(&mut out, 0);
+        u16le(&mut out, 0);
+        u16le(&mut out, entries.len() as u16);
+        u16le(&mut out, entries.len() as u16);
+        u32le(&mut out, cd_size);
+        u32le(&mut out, cd_offset);
+        u16le(&mut out, 0);
+        out
+    }
+
+    const MEGU_MANIFEST_TOML: &str = r#"schema = "megu-mod/1"
+mod_id = "horizon_demo"
+version = "1.0.0"
+license = "MIT"
+api_version = 1
+display_name = "Horizon Demo"
+declarative_files = ["data/horizon_demo", "assets/horizon_demo"]
+wasm_entry = "META-INF/megu/mod.wasm"
+vanilla_fallback = "resource_pack"
+
+[mod]
+id = "horizon_demo"
+name = "Horizon Demo"
+"#;
+
+    const MEGU_MANIFEST_SDK_TOML: &str = r#"schema = "megu-mod/1"
+mod_id = "flat_demo"
+version = "0.1.0"
+display_name = "Flat Demo"
+"#;
+
+    #[test]
+    fn megu_archive_recognizes_native_mmod() {
+        let wasm = b"\0asm\x01\0\0\0";
+        let zip = zip_entries(&[
+            ("megu-mod.toml", MEGU_MANIFEST_TOML.as_bytes()),
+            ("data/horizon_demo/loot.json", b"{}"),
+            ("assets/horizon_demo/textures/icon.png", b"png"),
+            ("META-INF/megu/mod.wasm", wasm),
+        ]);
+        let archive = inspect_megu_mod_archive(&zip, "demo.mmod")
+            .unwrap()
+            .expect("native .mmod must be recognized");
+        assert_eq!(archive.kind, MeguModArchiveKind::Mmod);
+        assert_eq!(archive.manifest_path, "megu-mod.toml");
+        assert_eq!(archive.manifest.mod_id, "horizon_demo");
+        assert_eq!(archive.manifest.version, "1.0.0");
+        assert_eq!(archive.manifest.license.as_deref(), Some("MIT"));
+        assert_eq!(archive.manifest.api_version, Some(1));
+        assert_eq!(
+            archive.manifest.declarative_files,
+            vec!["data/horizon_demo", "assets/horizon_demo"]
+        );
+        assert_eq!(
+            archive.manifest.wasm_entry.as_deref(),
+            Some("META-INF/megu/mod.wasm")
+        );
+        assert_eq!(
+            archive.manifest.vanilla_fallback,
+            Some(MeguVanillaFallbackMode::ResourcePack)
+        );
+        assert!(archive.loader_manifests.is_empty());
+        assert_eq!(
+            archive.wasm_entry.as_deref(),
+            Some("META-INF/megu/mod.wasm")
+        );
+        assert!(archive.has_data_dir);
+        assert!(archive.has_assets_dir);
+        assert_eq!(archive.member_count, 4);
+    }
+
+    #[test]
+    fn megu_archive_recognizes_dual_compatible_jar() {
+        let zip = zip_entries(&[
+            ("META-INF/megu-mod.toml", MEGU_MANIFEST_SDK_TOML.as_bytes()),
+            ("META-INF/neoforge.mods.toml", b"modLoader=\"javafml\""),
+            ("META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\n"),
+            ("fabric.mod.json", b"{\"schemaVersion\":1}"),
+            ("com/example/Foo.class", b"\xca\xfe\xba\xbe"),
+        ]);
+        let archive = inspect_megu_mod_archive(&zip, "dual.jar")
+            .unwrap()
+            .expect("dual .jar must be recognized");
+        assert_eq!(archive.kind, MeguModArchiveKind::DualCompatibleJar);
+        assert_eq!(archive.manifest_path, "META-INF/megu-mod.toml");
+        assert_eq!(archive.manifest.mod_id, "flat_demo");
+        assert_eq!(archive.manifest.version, "0.1.0");
+        assert_eq!(
+            archive.loader_manifests,
+            vec![
+                MeguLoaderManifestKind::NeoForgeModsToml,
+                MeguLoaderManifestKind::FabricModJson
+            ]
+        );
+        // No WASM payload and no declarative dirs: still a clean parse.
+        assert_eq!(archive.wasm_entry, None);
+        assert!(!archive.has_data_dir);
+        assert!(!archive.has_assets_dir);
+    }
+
+    #[test]
+    fn megu_archive_ignores_plain_jars_and_fails_closed_on_lying_manifests() {
+        // An ordinary NeoForge/Fabric JAR without the megu manifest is not a
+        // megu package — recognition returns None, not an error.
+        let plain = zip_entries(&[
+            ("META-INF/neoforge.mods.toml", b"modLoader=\"javafml\""),
+            ("com/example/Foo.class", b"\xca\xfe\xba\xbe"),
+        ]);
+        assert_eq!(inspect_megu_mod_archive(&plain, "plain.jar").unwrap(), None);
+
+        // A megu manifest that declares payload members the archive does not
+        // contain fails closed.
+        let lying = zip_entries(&[
+            ("megu-mod.toml", MEGU_MANIFEST_TOML.as_bytes()),
+            ("data/other/x.json", b"{}"),
+        ]);
+        let err = inspect_megu_mod_archive(&lying, "lying.mmod").unwrap_err();
+        assert!(
+            err.reason().contains("declarative_files"),
+            "unexpected error: {}",
+            err.reason()
+        );
+
+        // A wasm_entry that does not resolve fails closed too.
+        let bad_wasm = zip_entries(&[
+            ("META-INF/megu-mod.toml", MEGU_MANIFEST_TOML.as_bytes()),
+            ("data/horizon_demo/x.json", b"{}"),
+            ("assets/horizon_demo/x.txt", b"x"),
+        ]);
+        let err = inspect_megu_mod_archive(&bad_wasm, "bad.mmod").unwrap_err();
+        assert!(
+            err.reason().contains("wasm_entry"),
+            "unexpected error: {}",
+            err.reason()
+        );
+    }
+
+    #[test]
+    fn parse_megu_mod_toml_accepts_documented_mod_table_shape() {
+        let text = r#"schema = "megu-mod/1"
+
+[mod]
+id = "table_demo"
+name = "Table Demo"
+version = "2.0.0"
+license_spdx = "Apache-2.0"
+api_version = 1
+vanilla_fallback = "vanilla"
+
+[declarative]
+files = ["data/table_demo"]
+
+[wasm]
+entry = "wasm/table.wasm"
+"#;
+        let parsed = parse_megu_mod_toml(text).unwrap();
+        assert_eq!(parsed.mod_id, "table_demo");
+        assert_eq!(parsed.version, "2.0.0");
+        assert_eq!(parsed.license.as_deref(), Some("Apache-2.0"));
+        assert_eq!(parsed.api_version, Some(1));
+        assert_eq!(parsed.declarative_files, vec!["data/table_demo"]);
+        assert_eq!(parsed.wasm_entry.as_deref(), Some("wasm/table.wasm"));
+        assert_eq!(
+            parsed.vanilla_fallback,
+            Some(MeguVanillaFallbackMode::Vanilla)
+        );
+    }
+
+    #[test]
+    fn parse_megu_mod_toml_rejects_malformed_required_fields() {
+        for (label, text) in [
+            ("missing mod_id", "version = \"1.0.0\"\n"),
+            ("missing version", "mod_id = \"x\"\n"),
+            (
+                "bad schema",
+                "schema = \"megu-mod/2\"\nmod_id = \"x\"\nversion = \"1\"\n",
+            ),
+            (
+                "traversal declarative file",
+                "mod_id = \"x\"\nversion = \"1\"\ndeclarative_files = [\"../escape\"]\n",
+            ),
+            (
+                "non-array declarative_files",
+                "mod_id = \"x\"\nversion = \"1\"\ndeclarative_files = 3\n",
+            ),
+        ] {
+            assert!(
+                parse_megu_mod_toml(text).is_err(),
+                "{label} must fail closed"
+            );
+        }
     }
 }

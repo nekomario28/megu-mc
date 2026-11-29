@@ -78,6 +78,23 @@ pub const TRUSTED_MSY1_CDN_HOSTS: &[&str] = &[
     "mediafilez.forgecdn.net",
 ];
 
+/// Protocol 767 custom-payload channel carrying license-clean `MMT1`
+/// distribution manifests.
+pub const MOD_MANIFEST_CHANNEL: &str = "megu:mod_manifest_v1";
+
+pub const MMT1_MAGIC: [u8; 4] = *b"MMT1";
+pub const MAX_MMT1_ENTRIES: usize = 512;
+pub const MAX_MMT1_ID_LEN: usize = 128;
+pub const MAX_MMT1_VERSION_LEN: usize = 128;
+pub const MAX_MMT1_LICENSE_LEN: usize = 128;
+pub const MAX_MMT1_PROJECT_ID_LEN: usize = 128;
+pub const MAX_MMT1_VERSION_ID_LEN: usize = 128;
+pub const MAX_MMT1_URL_LEN: usize = MAX_MSY1_URL_LEN;
+pub const MAX_MMT1_FRAME_BYTES: usize = 8 * 1024 * 1024;
+/// Smallest legal entry: source tag + two `u16` string lengths + digest +
+/// flags + fallback + license length, with every string empty.
+const MIN_MMT1_ENTRY_WIRE_BYTES: usize = 1 + 2 + 2 + 32 + 1 + 1 + 2;
+
 fn err(message: impl Into<String>) -> String {
     message.into()
 }
@@ -837,6 +854,377 @@ pub fn decode_msy1_manifest(bytes: &[u8]) -> Result<Msy1Manifest, String> {
     Ok(Msy1Manifest { entries })
 }
 
+// ---------------------------------------------------------------------------
+// MMT1 license-clean distribution manifest
+// ---------------------------------------------------------------------------
+
+/// What vanilla clients may do when the native/megu implementation cannot
+/// satisfy a manifest entry. This is a policy hint carried on the wire; the
+/// client still fails closed when `required_on_client` is set and no verified
+/// artifact resolves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModVanillaFallbackMode {
+    /// No vanilla substitute — resolution failure blocks the session.
+    Disabled,
+    /// Vanilla gameplay may continue without the mod's behavior.
+    Vanilla,
+    /// Only the mod's declarative data/assets may be served to vanilla.
+    ResourcePack,
+}
+
+impl ModVanillaFallbackMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::Vanilla => "vanilla",
+            Self::ResourcePack => "resource_pack",
+        }
+    }
+
+    fn from_wire(tag: u8) -> Result<Self, String> {
+        match tag {
+            0 => Ok(Self::Disabled),
+            1 => Ok(Self::Vanilla),
+            2 => Ok(Self::ResourcePack),
+            _ => Err(err("MMT1 unknown vanilla fallback mode")),
+        }
+    }
+
+    fn wire_tag(self) -> u8 {
+        match self {
+            Self::Disabled => 0,
+            Self::Vanilla => 1,
+            Self::ResourcePack => 2,
+        }
+    }
+}
+
+/// Where the client is allowed to obtain the exact artifact bytes named by
+/// [`ModManifestEntry::sha256`]. The server never sends JAR bytes here — only
+/// resolver references.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModDistributionSource {
+    /// Resolve through Modrinth's official CDN. `file_url` must already be a
+    /// canonical `cdn.modrinth.com` HTTPS URL; the client still verifies the
+    /// manifest SHA-256 after download.
+    Modrinth {
+        project_id: String,
+        version_id: String,
+        file_url: String,
+    },
+    /// No network source: only an already verified local artifact with the
+    /// manifest SHA-256 may satisfy this entry.
+    LocalOnly,
+    /// A self-authored resource pack distributed over allowlisted HTTPS.
+    /// `sha1` is the pack checksum carried for resource-pack consumers; the
+    /// artifact pin remains [`ModManifestEntry::sha256`].
+    SelfAuthoredResourcePack { url: String, sha1: [u8; 20] },
+}
+
+/// One license-clean mod distribution reference. Unlike `MSY1`, this frame
+/// carries no file name or byte size and never authorizes server-pushed JAR
+/// bytes — resolution is local-cache or official-HTTPS only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModManifestEntry {
+    pub mod_id: String,
+    pub version: String,
+    /// Raw 32-byte SHA-256 of the exact artifact bytes.
+    pub sha256: [u8; 32],
+    pub required_on_client: bool,
+    pub source: ModDistributionSource,
+    /// SPDX license expression (`MIT`, `Apache-2.0`, …), when declared.
+    pub license_spdx: String,
+    pub vanilla_fallback_mode: ModVanillaFallbackMode,
+}
+
+impl ModManifestEntry {
+    /// Lowercase 64-hex rendering of [`Self::sha256`].
+    pub fn sha256_hex(&self) -> String {
+        msy1_digest_hex(&self.sha256)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModManifest {
+    pub entries: Vec<ModManifestEntry>,
+}
+
+/// Lowercase hex rendering of a 20-byte SHA-1 digest (resource-pack checksums).
+pub fn mod_manifest_sha1_hex(digest: &[u8; 20]) -> String {
+    megu_core::crypto::hex_encode(digest)
+}
+
+/// Parse a strict 40-hex-character SHA-1 digest (either case).
+pub fn parse_mod_manifest_sha1_hex(text: &str) -> Option<[u8; 20]> {
+    if text.len() != 40 || !text.is_ascii() {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut out = [0u8; 20];
+    for i in 0..20 {
+        let hi = (bytes[2 * i] as char).to_digit(16)?;
+        let lo = (bytes[2 * i + 1] as char).to_digit(16)?;
+        out[i] = ((hi << 4) | lo) as u8;
+    }
+    Some(out)
+}
+
+fn valid_mmt1_mod_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_MMT1_ID_LEN
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-' | b'.'))
+}
+
+fn valid_mmt1_version(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_MMT1_VERSION_LEN
+        && value.is_ascii()
+        && !value.bytes().any(|b| b <= 0x20 || b == 0x7f)
+}
+
+fn valid_mmt1_license(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_MMT1_LICENSE_LEN
+        && value.is_ascii()
+        && value.bytes().all(|b| (0x20..=0x7e).contains(&b))
+}
+
+fn valid_mmt1_project_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_MMT1_PROJECT_ID_LEN
+        && value.is_ascii()
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-'))
+}
+
+fn validate_mmt1_source(source: &ModDistributionSource) -> Result<(), String> {
+    match source {
+        ModDistributionSource::Modrinth {
+            project_id,
+            version_id,
+            file_url,
+        } => {
+            if !valid_mmt1_project_id(project_id) {
+                return Err(err("MMT1 Modrinth project id is invalid"));
+            }
+            if !valid_mmt1_project_id(version_id) {
+                return Err(err("MMT1 Modrinth version id is invalid"));
+            }
+            let host = validate_msy1_url_syntax(file_url)
+                .map_err(|e| err(format!("MMT1 Modrinth file URL rejected: {e}")))?;
+            if host != "cdn.modrinth.com" {
+                return Err(err("MMT1 Modrinth file URL is not on cdn.modrinth.com"));
+            }
+        }
+        ModDistributionSource::LocalOnly => {}
+        ModDistributionSource::SelfAuthoredResourcePack { url, .. } => {
+            validate_msy1_url_syntax(url)
+                .map_err(|e| err(format!("MMT1 resource-pack URL rejected: {e}")))?;
+        }
+    }
+    Ok(())
+}
+
+/// Structural validation for one manifest reference: bounded ASCII fields,
+/// a parseable source, and — for Modrinth — the official CDN host. This is
+/// the wire contract; client cache/trust policy lives above it.
+pub fn validate_mod_manifest_entry(entry: &ModManifestEntry) -> Result<(), String> {
+    if !valid_mmt1_mod_id(&entry.mod_id) {
+        return Err(err(
+            "MMT1 mod id is empty, over-cap, or has an illegal byte",
+        ));
+    }
+    if !valid_mmt1_version(&entry.version) {
+        return Err(err(
+            "MMT1 version is empty, over-cap, or has a control byte",
+        ));
+    }
+    if !valid_mmt1_license(&entry.license_spdx) {
+        return Err(err("MMT1 license SPDX expression is missing or invalid"));
+    }
+    validate_mmt1_source(&entry.source)
+}
+
+/// Validate a whole `MMT1` manifest before it is encoded or trusted.
+pub fn validate_mod_manifest(manifest: &ModManifest) -> Result<(), String> {
+    if manifest.entries.len() > MAX_MMT1_ENTRIES {
+        return Err(err("MMT1 entry count exceeds cap"));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in &manifest.entries {
+        validate_mod_manifest_entry(entry)?;
+        if !seen.insert(entry.mod_id.to_ascii_lowercase()) {
+            return Err(err("MMT1 duplicate mod id"));
+        }
+    }
+    Ok(())
+}
+
+fn put_mmt1_string(out: &mut Vec<u8>, value: &str) {
+    put_u16(out, value.len() as u16);
+    out.extend_from_slice(value.as_bytes());
+}
+
+/// Deterministically encode a license-clean `MMT1` manifest. The frame is a
+/// reference handshake only: it can name resolver URLs and digests but can
+/// never carry JAR bytes.
+pub fn encode_mod_manifest(manifest: &ModManifest) -> Result<Vec<u8>, String> {
+    validate_mod_manifest(manifest)?;
+    let mut out = Vec::with_capacity(6 + manifest.entries.len() * 96);
+    out.extend_from_slice(&MMT1_MAGIC);
+    put_u16(&mut out, manifest.entries.len() as u16);
+    for entry in &manifest.entries {
+        let source_tag = match &entry.source {
+            ModDistributionSource::Modrinth { .. } => 0u8,
+            ModDistributionSource::LocalOnly => 1u8,
+            ModDistributionSource::SelfAuthoredResourcePack { .. } => 2u8,
+        };
+        out.push(source_tag);
+        put_mmt1_string(&mut out, &entry.mod_id);
+        put_mmt1_string(&mut out, &entry.version);
+        out.extend_from_slice(&entry.sha256);
+        out.push(u8::from(entry.required_on_client));
+        out.push(entry.vanilla_fallback_mode.wire_tag());
+        put_mmt1_string(&mut out, &entry.license_spdx);
+        match &entry.source {
+            ModDistributionSource::Modrinth {
+                project_id,
+                version_id,
+                file_url,
+            } => {
+                put_mmt1_string(&mut out, project_id);
+                put_mmt1_string(&mut out, version_id);
+                put_mmt1_string(&mut out, file_url);
+            }
+            ModDistributionSource::LocalOnly => {}
+            ModDistributionSource::SelfAuthoredResourcePack { url, sha1 } => {
+                put_mmt1_string(&mut out, url);
+                out.extend_from_slice(sha1);
+            }
+        }
+    }
+    if out.len() > MAX_MMT1_FRAME_BYTES {
+        return Err(err("MMT1 frame exceeds byte budget"));
+    }
+    Ok(out)
+}
+
+struct Mmt1Reader<'a> {
+    bytes: &'a [u8],
+    cursor: usize,
+}
+
+impl<'a> Mmt1Reader<'a> {
+    fn take(&mut self, len: usize) -> Result<&'a [u8], String> {
+        let end = self
+            .cursor
+            .checked_add(len)
+            .filter(|end| *end <= self.bytes.len())
+            .ok_or_else(|| err("truncated MMT1 body"))?;
+        let out = &self.bytes[self.cursor..end];
+        self.cursor = end;
+        Ok(out)
+    }
+
+    fn u8(&mut self) -> Result<u8, String> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u16(&mut self) -> Result<u16, String> {
+        Ok(u16::from_be_bytes(
+            self.take(2)?
+                .try_into()
+                .map_err(|_| err("truncated MMT1 u16"))?,
+        ))
+    }
+
+    fn string(&mut self, cap: usize, what: &str) -> Result<String, String> {
+        let len = usize::from(self.u16()?);
+        if len > cap {
+            return Err(err(format!("MMT1 {what} length exceeds cap")));
+        }
+        let bytes = self.take(len)?;
+        String::from_utf8(bytes.to_vec()).map_err(|_| err(format!("invalid MMT1 {what} UTF-8")))
+    }
+}
+
+/// Decode one `MMT1` manifest fail-closed: bad magic, over-cap or
+/// provably impossible counts, unknown source/fallback tags, unsafe fields,
+/// truncation and trailing bytes all reject the whole frame.
+pub fn decode_mod_manifest(bytes: &[u8]) -> Result<ModManifest, String> {
+    if bytes.len() > MAX_MMT1_FRAME_BYTES {
+        return Err(err("MMT1 frame exceeds byte budget"));
+    }
+    if bytes.len() < 6 {
+        return Err(err("MMT1 body shorter than header"));
+    }
+    if bytes[..4] != MMT1_MAGIC {
+        return Err(err("bad MMT1 magic"));
+    }
+    let count = usize::from(u16::from_be_bytes([bytes[4], bytes[5]]));
+    if count > MAX_MMT1_ENTRIES {
+        return Err(err("MMT1 entry count exceeds cap"));
+    }
+    if count > (bytes.len() - 6) / MIN_MMT1_ENTRY_WIRE_BYTES {
+        return Err(err("MMT1 declared count exceeds remaining body"));
+    }
+    let mut reader = Mmt1Reader { bytes, cursor: 6 };
+    let mut entries = Vec::with_capacity(count);
+    let mut seen_mod_ids = std::collections::BTreeSet::new();
+    for _ in 0..count {
+        let source_tag = reader.u8()?;
+        let mod_id = reader.string(MAX_MMT1_ID_LEN, "mod id")?;
+        let version = reader.string(MAX_MMT1_VERSION_LEN, "version")?;
+        let digest_bytes = reader.take(32)?;
+        let mut sha256 = [0u8; 32];
+        sha256.copy_from_slice(digest_bytes);
+        let flags = reader.u8()?;
+        if flags & !1 != 0 {
+            return Err(err("MMT1 entry has unknown flag bits"));
+        }
+        let required_on_client = flags & 1 != 0;
+        let vanilla_fallback_mode = ModVanillaFallbackMode::from_wire(reader.u8()?)?;
+        let license_spdx = reader.string(MAX_MMT1_LICENSE_LEN, "license SPDX")?;
+        let source = match source_tag {
+            0 => ModDistributionSource::Modrinth {
+                project_id: reader.string(MAX_MMT1_PROJECT_ID_LEN, "Modrinth project id")?,
+                version_id: reader.string(MAX_MMT1_VERSION_ID_LEN, "Modrinth version id")?,
+                file_url: reader.string(MAX_MMT1_URL_LEN, "Modrinth file URL")?,
+            },
+            1 => ModDistributionSource::LocalOnly,
+            2 => {
+                let url = reader.string(MAX_MMT1_URL_LEN, "resource-pack URL")?;
+                let sha1_bytes = reader.take(20)?;
+                let mut sha1 = [0u8; 20];
+                sha1.copy_from_slice(sha1_bytes);
+                ModDistributionSource::SelfAuthoredResourcePack { url, sha1 }
+            }
+            _ => return Err(err("MMT1 unknown distribution source")),
+        };
+        let entry = ModManifestEntry {
+            mod_id,
+            version,
+            sha256,
+            required_on_client,
+            source,
+            license_spdx,
+            vanilla_fallback_mode,
+        };
+        validate_mod_manifest_entry(&entry)?;
+        if !seen_mod_ids.insert(entry.mod_id.to_ascii_lowercase()) {
+            return Err(err("MMT1 duplicate mod id"));
+        }
+        entries.push(entry);
+    }
+    if reader.cursor != bytes.len() {
+        return Err(err("trailing bytes in MMT1 body"));
+    }
+    Ok(ModManifest { entries })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1178,5 +1566,130 @@ mod tests {
         };
         let encoded = encode_msy1_manifest(&manifest).unwrap();
         assert_eq!(decode_msy1_manifest(&encoded).unwrap(), manifest);
+    }
+
+    // -- MMT1 license-clean distribution manifest ---------------------------
+
+    fn mmt1_entry(source: ModDistributionSource) -> ModManifestEntry {
+        ModManifestEntry {
+            mod_id: "sodium".to_string(),
+            version: "0.6.13+mc1.21.1".to_string(),
+            sha256: [0x5a; 32],
+            required_on_client: true,
+            source,
+            license_spdx: "MIT".to_string(),
+            vanilla_fallback_mode: ModVanillaFallbackMode::Vanilla,
+        }
+    }
+
+    #[test]
+    fn mmt1_manifest_round_trip_with_modrinth_metadata_and_sha256() {
+        let mut sha1 = [0u8; 20];
+        sha1[19] = 0xff;
+        let manifest = ModManifest {
+            entries: vec![
+                mmt1_entry(ModDistributionSource::Modrinth {
+                    project_id: "AANobbMI".to_string(),
+                    version_id: "HjCIGFHK".to_string(),
+                    file_url: "https://cdn.modrinth.com/data/AANobbMI/versions/HjCIGFHK/sodium.jar"
+                        .to_string(),
+                }),
+                ModManifestEntry {
+                    mod_id: "local_pack".to_string(),
+                    required_on_client: false,
+                    vanilla_fallback_mode: ModVanillaFallbackMode::ResourcePack,
+                    license_spdx: "CC0-1.0".to_string(),
+                    ..mmt1_entry(ModDistributionSource::LocalOnly)
+                },
+                mmt1_entry(ModDistributionSource::SelfAuthoredResourcePack {
+                    url: "https://cdn.modrinth.com/data/AAAA/versions/B/pack.zip".to_string(),
+                    sha1,
+                }),
+            ],
+        };
+        let encoded = encode_mod_manifest(&manifest).unwrap();
+        assert!(encoded.len() < MAX_MMT1_FRAME_BYTES);
+        let decoded = decode_mod_manifest(&encoded).unwrap();
+        assert_eq!(decoded, manifest);
+        assert_eq!(
+            decoded.entries[0].sha256_hex(),
+            "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+        );
+        assert_eq!(
+            mod_manifest_sha1_hex(&sha1),
+            "00000000000000000000000000000000000000ff"
+        );
+        assert_eq!(
+            parse_mod_manifest_sha1_hex("00000000000000000000000000000000000000FF"),
+            Some(sha1)
+        );
+    }
+
+    #[test]
+    fn mmt1_fails_closed_on_unsafe_references_and_malformed_frames() {
+        // A Modrinth resolver pinned to anything but cdn.modrinth.com cannot
+        // even be encoded — the frame is reference-only by construction.
+        let mut bad = mmt1_entry(ModDistributionSource::Modrinth {
+            project_id: "AANobbMI".to_string(),
+            version_id: "HjCIGFHK".to_string(),
+            file_url: "https://evil.example.com/mod.jar".to_string(),
+        });
+        assert!(encode_mod_manifest(&ModManifest {
+            entries: vec![bad.clone()]
+        })
+        .is_err());
+        bad.source = ModDistributionSource::LocalOnly;
+        bad.mod_id = "bad id".to_string();
+        assert!(validate_mod_manifest_entry(&bad).is_err());
+
+        // Non-HTTPS resource-pack URL is rejected at encode time.
+        let mut pack = mmt1_entry(ModDistributionSource::SelfAuthoredResourcePack {
+            url: "http://cdn.modrinth.com/data/x/y.zip".to_string(),
+            sha1: [0u8; 20],
+        });
+        assert!(encode_mod_manifest(&ModManifest {
+            entries: vec![pack.clone()]
+        })
+        .is_err());
+        pack.source = ModDistributionSource::LocalOnly;
+
+        // Duplicate mod ids and over-cap manifests are rejected.
+        let dup = ModManifest {
+            entries: vec![pack.clone(), pack],
+        };
+        assert!(validate_mod_manifest(&dup).is_err());
+
+        // Wire-level fail-closed checks: bad magic, truncation, trailing
+        // bytes, unknown source tag, and unknown fallback tag.
+        let good = encode_mod_manifest(&ModManifest {
+            entries: vec![mmt1_entry(ModDistributionSource::LocalOnly)],
+        })
+        .unwrap();
+        let mut bad_magic = good.clone();
+        bad_magic[0] = b'X';
+        assert!(decode_mod_manifest(&bad_magic).is_err());
+        assert!(decode_mod_manifest(&good[..good.len() - 1]).is_err());
+        let mut trailing = good.clone();
+        trailing.push(0);
+        assert!(decode_mod_manifest(&trailing).is_err());
+
+        // Flip the source tag (first byte after the 6-byte header) to an
+        // unknown value.
+        let mut unknown_source = good.clone();
+        unknown_source[6] = 9;
+        assert!(decode_mod_manifest(&unknown_source).is_err());
+
+        // Flip the vanilla-fallback tag: layout is source(1) + mod_id(2+len)
+        // + version(2+len) + sha256(32) + flags(1) → fallback byte.
+        let mod_id_len = usize::from(u16::from_be_bytes([good[7], good[8]]));
+        let version_off = 6 + 1 + 2 + mod_id_len;
+        let version_len = usize::from(u16::from_be_bytes([
+            good[version_off],
+            good[version_off + 1],
+        ]));
+        let fallback_off = version_off + 2 + version_len + 32 + 1;
+        let mut unknown_fallback = good.clone();
+        unknown_fallback[fallback_off] = 7;
+        assert!(decode_mod_manifest(&unknown_fallback).is_err());
     }
 }
