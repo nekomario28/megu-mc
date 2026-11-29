@@ -25,6 +25,7 @@ User directive: eliminate defect classes at the owning abstraction and assemble 
 
 ## Graphics branch environment
 
+- ALL cargo invocations (build/test/check/clippy, central and delegate) must go through `bash tools/cargo_memsafe.sh` instead of bare `cargo`. Every lane runs on this one 30 GiB host; a single rustc peaks near 3 GiB, so unserialized parallel cargo commands trigger systemd-oomd and have killed lanes. The wrapper admits two concurrent cargo commands host-wide and queues the rest. Never invoke bare cargo for compilation, and never raise `CARGO_BUILD_JOBS`.
 - Do not push unless explicitly requested.
 - `audit/*.md` reports are intentionally untracked.
 - Use `TMPDIR=/data/tmp` and Cargo target directories on `/data`; `/tmp` can be a small full tmpfs.
