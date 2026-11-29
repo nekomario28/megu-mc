@@ -102,6 +102,10 @@ const MAX_MODEL_COORD: f32 = 32.0;
 /// `parent` links followed before the chain is treated as a cycle.
 const MAX_PARENT_DEPTH: usize = 32;
 
+/// The model `ItemRenderer` treats as "this item is drawn by a
+/// `BlockEntityWithoutLevelRenderer`", as written in the JAR's model JSON.
+const BUILTIN_ENTITY_MODEL: &str = "minecraft:builtin/entity";
+
 /// `textures` entries read from one model file. Vanilla items use `layer0`
 /// and at most a handful of named slots.
 const MAX_TEXTURE_ENTRIES: usize = 16;
@@ -295,6 +299,15 @@ pub struct HeldItemModel {
     pub firstperson_right: Option<ItemDisplayTransform>,
     /// `display.firstperson_lefthand` of the chain, if any ancestor sets it.
     pub firstperson_left: Option<ItemDisplayTransform>,
+    /// The chain reaches `minecraft:builtin/entity`.
+    ///
+    /// Vanilla marks these models out of band — `ItemRenderer.render` hands
+    /// them to `BlockEntityWithoutLevelRenderer.renderByItem` and returns
+    /// **before** any foil branch — so an item with this flag never glints,
+    /// whatever its components say. The flag comes from the model JSON's
+    /// `parent`, which is where the JAR records the fact
+    /// (`models/item/shield.json` -> `"parent": "builtin/entity"`).
+    pub block_entity_model: bool,
 }
 
 impl HeldItemModel {
@@ -696,6 +709,7 @@ pub fn resolve_model_with_spans(
     let mut textures: BTreeMap<String, String> = BTreeMap::new();
     let mut firstperson_right = None;
     let mut firstperson_left = None;
+    let mut block_entity_model = false;
     let mut found = false;
     let mut visited: Vec<String> = Vec::new();
     let mut current = model_id.to_owned();
@@ -719,7 +733,10 @@ pub fn resolve_model_with_spans(
         firstperson_right = firstperson_right.or(model.firstperson_right);
         firstperson_left = firstperson_left.or(model.firstperson_left);
         match model.parent {
-            Some(parent) => current = qualify(&parent),
+            Some(parent) => {
+                current = qualify(&parent);
+                block_entity_model |= current == BUILTIN_ENTITY_MODEL;
+            }
             None => break,
         }
     }
@@ -745,6 +762,7 @@ pub fn resolve_model_with_spans(
         side_elements,
         firstperson_right,
         firstperson_left,
+        block_entity_model,
     })
 }
 
@@ -1453,6 +1471,34 @@ mod tests {
         // unbounded walk.
         let wide = vec![0; 128 * 128 * 4];
         assert_eq!(side_elements_for_sprite(128, 128, &wide), None);
+    }
+
+    /// GL-6: `builtin/entity` is the model-side marker vanilla's
+    /// `ItemRenderer` uses to hand the item to a BER, and it is recorded in
+    /// the JAR's model JSON — `models/item/shield.json` is
+    /// `{"parent": "builtin/entity", ...}`.
+    #[test]
+    fn the_builtin_entity_parent_is_recognised() {
+        let chain = BTreeMap::from([
+            (
+                "minecraft:item/shield".to_owned(),
+                model(r#"{"parent":"builtin/entity","gui_light":"front"}"#),
+            ),
+            (
+                "minecraft:item/apple".to_owned(),
+                model(r#"{"parent":"minecraft:item/generated","textures":{"layer0":"item/apple"}}"#),
+            ),
+            (
+                "minecraft:item/generated".to_owned(),
+                model(r#"{"parent":"builtin/generated","textures":{"layer0":"item/apple"}}"#),
+            ),
+        ]);
+        let resolve = |id: &str| {
+            resolve_model_with_spans(id, |item| chain.get(item).cloned(), |_| None)
+                .expect("chain resolves")
+        };
+        assert!(resolve("minecraft:item/shield").block_entity_model);
+        assert!(!resolve("minecraft:item/apple").block_entity_model);
     }
 
     #[test]

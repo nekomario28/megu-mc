@@ -25,6 +25,7 @@ pub mod draw_order;
 pub mod dynamic_light_resolver;
 pub mod entity_rig;
 pub mod ffi;
+pub mod glint;
 pub mod gpu_pipeline;
 pub mod gpu_residency;
 pub mod inflate;

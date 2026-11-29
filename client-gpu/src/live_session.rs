@@ -46,7 +46,7 @@ use megu_client_mesh::ber_instancing::{
     VanillaLevelParticleBurst, VanillaParticleKind, VanillaParticlePayload, VanillaParticleWorld,
     vanilla_particle_unit,
 };
-use megu_client_mesh::builtin_shadow_wgsl::{BuiltinShadowQuality, enchantment_glint_rgb};
+use megu_client_mesh::builtin_shadow_wgsl::BuiltinShadowQuality;
 use megu_client_mesh::dynamic_light_resolver::{
     BlockLightInput, LightModulation, ResolvedLightEmitter, evaluate_modulated_intensity,
     resolve_block_light_emitter, resolve_entity_light_emitter, resolve_item_light_emitter,
@@ -2721,34 +2721,81 @@ pub struct EntityContactShadowQuad {
 }
 
 // ---------------------------------------------------------------------------
-// 3D enchantment-glint shimmer on enchanted stacks
+// Enchantment glint (foil) predicate
 // ---------------------------------------------------------------------------
 
-/// 1.21.1 data-component type ids whose presence (with a non-empty
-/// entry list) grants the enchantment glint: `minecraft:enchantments`
-/// (`9`) and `minecraft:stored_enchantments` (`23`, enchanted books).
-const ITEM_GLINT_COMPONENT_IDS: [i32; 2] = [9, 23];
 const COMP_MAX_DAMAGE: i32 = 2;
 const COMP_DAMAGE: i32 = 3;
 const COMP_CUSTOM_NAME: i32 = 5;
 const COMP_LORE: i32 = 7;
 const COMP_ENCHANTMENTS: i32 = 9;
+const COMP_ENCHANTMENT_GLINT_OVERRIDE: i32 = 18;
 const COMP_STORED_ENCHANTMENTS: i32 = 23;
+const COMP_DYED_COLOR: i32 = 24;
 const EFFICIENCY_ENCHANTMENT_ID: i32 = 8;
 const AQUA_AFFINITY_ENCHANTMENT_ID: i32 = 0;
 
-/// `true` when the decoded stack carries an enchantment component with
-/// at least one entry — vanilla's `ItemStack.hasGlint` proxy driving
-/// the violet shimmer layer on 3D dropped/held item quads and armor.
-pub fn item_stack_has_glint(stack: &ItemStackComponents) -> bool {
-    stack.item_id > 0
-        && stack.count > 0
+/// Vanilla `ItemStack.hasFoil()` on a decoded 767 component patch.
+///
+/// Bytecode (1.21.1 client jar, `sha1 30c73b1c…bdef88`): `cuq.x` returns
+/// `ENCHANTMENT_GLINT_OVERRIDE` (`kq.t`, component 18) when the stack has it,
+/// else `cul.d_` = `cuq.A` = "`ENCHANTMENTS` (`kq.k`, component 9) is not
+/// empty". `STORED_ENCHANTMENTS` (`kq.y`, component 23) is **not** part of that
+/// predicate — it is read by `EnchantmentHelper`/tooltips only — and the only
+/// `isFoil` override in the jar is `CompassItem` (`csy.d_`, "has
+/// `LODESTONE_TRACKER`").
+///
+/// An enchanted book still glints in vanilla because the item *prototype* sets
+/// `ENCHANTMENT_GLINT_OVERRIDE = true` (`cut.<clinit>` constructs
+/// `EnchantedBookItem` with `kq.t`), and a patch that does not name component
+/// 18 inherits its prototype. Megu has no item-prototype component table — that
+/// is the missing `tools/vanilla_data` extractor — so component 23 stands in as
+/// the per-stack signal for exactly the one item that carries it
+/// (`minecraft:enchanted_book`), which reproduces the shipped glint instead of
+/// dropping it.
+pub fn item_stack_has_foil(stack: &ItemStackComponents) -> bool {
+    if stack.item_id <= 0 || stack.count <= 0 {
+        return false;
+    }
+    if let Some(patch) = stack
+        .added
+        .iter()
+        .find(|patch| patch.type_id == COMP_ENCHANTMENT_GLINT_OVERRIDE)
+    {
+        return patch.data.first().is_some_and(|flag| *flag != 0);
+    }
+    // No override in the patch: `Item.isFoil` answers, and every component it
+    // reads has to survive the patch. A removed override is not a veto — the
+    // vanilla fallback simply runs.
+    if stack.removed.contains(&COMP_ENCHANTMENTS) {
+        return false;
+    }
+    if stack.added.iter().any(|patch| {
+        patch.type_id == COMP_ENCHANTMENTS
+            // First payload byte is the entry-count varint: any non-zero value
+            // means at least one entry.
+            && patch.data.first().is_some_and(|&count| count != 0)
+    }) {
+        return true;
+    }
+    !stack.removed.contains(&COMP_STORED_ENCHANTMENTS)
         && stack.added.iter().any(|patch| {
-            ITEM_GLINT_COMPONENT_IDS.contains(&patch.type_id)
-                // First payload byte is the entry-count varint: any
-                // non-zero value means at least one enchantment.
+            patch.type_id == COMP_STORED_ENCHANTMENTS
                 && patch.data.first().is_some_and(|&count| count != 0)
         })
+}
+
+/// Decoded `minecraft:dyed_color` (`int rgb, bool show_in_tooltip`) as linear
+/// `0.0..=1.0`, or `None` when the stack carries no dye component.
+pub fn item_stack_dyed_tint(stack: &ItemStackComponents) -> Option<[f32; 3]> {
+    let patch = stack
+        .added
+        .iter()
+        .find(|patch| patch.type_id == COMP_DYED_COLOR)?;
+    let bytes: [u8; 4] = patch.data.get(..4)?.try_into().ok()?;
+    let rgb = u32::from_be_bytes(bytes) & 0x00ff_ffff;
+    let channel = |shift: u32| ((rgb >> shift) & 0xff) as f32 / 255.0;
+    Some([channel(16), channel(8), channel(0)])
 }
 
 /// Owns UI-facing world data on the event-loop thread. The worker owns its socket.
@@ -5282,54 +5329,15 @@ impl LiveSession {
         out
     }
 
-    /// The session's glint shimmer clock in seconds — the wall-clock
-    /// `atlas_anim_clock` the texture animations run on, so the 3D glint
-    /// keeps scrolling even while server time stands still.
-    fn glint_time_seconds(&self) -> f32 {
-        self.atlas_anim_clock.max(0.0) as f32
-    }
-
-    /// `base` quad tint with the scrolling violet-lavender enchantment
-    /// glint blended in for an enchanted stack — the 3D counterpart of
-    /// the 2D icon shimmer [`enchantment_glint_rgb`] evaluates. The
-    /// glint peaks under ~0.32 so enchanted items shimmer without
-    /// washing out their colors; non-enchanted stacks pass `base`
-    /// through untouched.
-    pub fn enchanted_item_quad_tint(
-        &self,
-        stack: &ItemStackComponents,
-        base: [f32; 3],
-        uv: [f32; 2],
-    ) -> [f32; 3] {
-        if !item_stack_has_glint(stack) {
-            return base;
-        }
-        let glint = enchantment_glint_rgb(uv, self.glint_time_seconds());
-        [
-            (base[0] + glint[0]).clamp(0.0, 1.0),
-            (base[1] + glint[1]).clamp(0.0, 1.0),
-            (base[2] + glint[2]).clamp(0.0, 1.0),
-        ]
-    }
-
-    /// `true` when a tracked entity should carry the glint on its 3D
-    /// item quads — a dropped enchanted stack (item-entity metadata
-    /// index 8) or any enchanted equipment piece in the vanilla hand /
-    /// armor slots `0..=5`.
-    pub fn entity_enchanted_item_glint(&self, eid: i32) -> bool {
-        if self
-            .entity_metadata
-            .get(&eid)
-            .and_then(|meta| meta.item_stack.as_ref())
-            .is_some_and(item_stack_has_glint)
-        {
-            return true;
-        }
-        (0u8..=5).any(|slot| {
-            self.entity_equipment
-                .get(&(eid, slot))
-                .is_some_and(item_stack_has_glint)
-        })
+    /// Decoded stack worn in vanilla wire equipment slot `slot` — `0`
+    /// mainhand, `1` offhand, `2` feet, `3` legs, `4` chest, `5` head, the
+    /// order `ClientboundSetEquipmentPacket` writes.
+    ///
+    /// This is the transport the armor appearance pass consumes: the decoded
+    /// components never leave the session otherwise, which is why
+    /// `HumanoidArmorLayer`'s equipment layers had no production caller.
+    pub fn entity_equipment_stack(&self, eid: i32, slot: u8) -> Option<&ItemStackComponents> {
+        self.entity_equipment.get(&(eid, slot))
     }
 
     /// Drain the sections whose meshes finished VRAM upload and release
@@ -15107,7 +15115,7 @@ fn live_stack_summary(stack: &ItemStackComponents) -> Option<LiveHotbarStack> {
         damage: component_varint_value(stack, COMP_DAMAGE),
         custom_name: component_text_value(stack, COMP_CUSTOM_NAME),
         lore: component_lore_values(stack),
-        enchanted: item_stack_has_glint(stack),
+        enchanted: item_stack_has_foil(stack),
         count: stack.count,
         item_name,
     })
@@ -20479,71 +20487,127 @@ mod tests {
     }
 
     #[test]
-    fn enchanted_item_glint_modulates_3d_quad_tint() {
-        let (live, _tx) = session();
-        let mut enchanted = stack(item_id("minecraft:diamond_sword"));
-        enchanted
+    fn the_foil_predicate_follows_the_bytecode() {
+        let enchanted = {
+            let mut stack = stack(item_id("minecraft:diamond_sword"));
+            stack
+                .added
+                .push(megu_client::protocol::ItemComponentPatch {
+                    type_id: 9, // minecraft:enchantments
+                    data: vec![1, 0x1d, 0x05, 0x00],
+                });
+            stack
+        };
+        let plain = stack(item_id("minecraft:diamond_sword"));
+        assert!(item_stack_has_foil(&enchanted));
+        assert!(!item_stack_has_foil(&plain));
+
+        // `minecraft:enchantment_glint_override` (18) wins over any
+        // enchantment component in both directions.
+        let mut suppressed = enchanted.clone();
+        suppressed
             .added
             .push(megu_client::protocol::ItemComponentPatch {
-                type_id: 9, // minecraft:enchantments
+                type_id: 18,
+                data: vec![0],
+            });
+        assert!(!item_stack_has_foil(&suppressed));
+        let mut forced = plain.clone();
+        forced
+            .added
+            .push(megu_client::protocol::ItemComponentPatch {
+                type_id: 18,
+                data: vec![1],
+            });
+        assert!(item_stack_has_foil(&forced));
+        // An explicitly removed override falls back to the enchantments.
+        let mut removed = enchanted.clone();
+        removed.removed.push(18);
+        assert!(item_stack_has_foil(&removed));
+
+        // `minecraft:stored_enchantments` (23) is the enchanted book's
+        // prototype-override proxy, never a glint for a plain stack.
+        let mut book = stack(item_id("minecraft:enchanted_book"));
+        book.added
+            .push(megu_client::protocol::ItemComponentPatch {
+                type_id: 23,
                 data: vec![1, 0x1d, 0x05, 0x00],
             });
-        let plain = stack(item_id("minecraft:diamond_sword"));
-
-        assert!(item_stack_has_glint(&enchanted));
-        assert!(!item_stack_has_glint(&plain));
-
-        let base = [0.5, 0.5, 0.5];
-        let glinted = live.enchanted_item_quad_tint(&enchanted, base, [0.0, 0.0]);
+        assert!(item_stack_has_foil(&book));
+        let mut blank_book = stack(item_id("minecraft:enchanted_book"));
+        blank_book
+            .added
+            .push(megu_client::protocol::ItemComponentPatch {
+                type_id: 23,
+                data: vec![0],
+            });
         assert!(
-            glinted.iter().zip(base).any(|(t, b)| *t > b),
-            "enchanted tint must pick up the glint: {glinted:?} vs {base:?}"
-        );
-        // The shimmer stays a subtle violet-lavender highlight.
-        assert!(glinted[2] >= glinted[1], "glint stays violet: {glinted:?}");
-        // Non-enchanted stacks pass the base tint through untouched.
-        assert_eq!(
-            live.enchanted_item_quad_tint(&plain, base, [0.0, 0.0]),
-            base
+            !item_stack_has_foil(&blank_book),
+            "an empty stored_enchantments list grants no glint"
         );
     }
 
     #[test]
-    fn entity_enchanted_item_glint_reads_drops_and_equipment() {
-        let (mut live, _tx) = session();
-        // Dropped enchanted stack: `minecraft:item` (type 58) +
-        // metadata index 8 carrying a component-patched slot.
-        add_entity(&mut live, 40, 58, [0.0, 64.0, 0.0]);
-        let mut item_meta = vec![8u8, 7];
-        item_meta.extend_from_slice(&{
-            let mut wire = Vec::new();
-            write_varint(&mut wire, 1); // stack count
-            write_varint(&mut wire, item_id("minecraft:diamond_sword"));
-            write_varint(&mut wire, 1); // added component count
-            write_varint(&mut wire, 0); // removed component count
-            write_varint(&mut wire, 9); // enchantments component id
-            wire.extend_from_slice(&[1, 0x1d, 0x05, 0x00]); // 1 entry, hidden=false
-            wire
-        });
-        item_meta.push(0xFF);
-        live.apply_event(ClientPlayEvent::Play(PlayEvent::SetEntityData {
-            eid: 40,
-            raw_entries: item_meta,
-        }))
-        .unwrap();
-        assert!(live.entity_enchanted_item_glint(40));
+    fn dyed_tint_reads_the_component_and_fails_closed() {
+        let mut stack = stack(item_id("minecraft:leather_chestplate"));
+        assert_eq!(item_stack_dyed_tint(&stack), None);
+        stack
+            .added
+            .push(megu_client::protocol::ItemComponentPatch {
+                type_id: 24, // minecraft:dyed_color: rgb + show_in_tooltip
+                data: vec![0x00, 0x40, 0x80, 0xc0, 0x01],
+            });
+        let tint = item_stack_dyed_tint(&stack).unwrap();
+        assert!((tint[0] - 64.0 / 255.0).abs() < 1e-6);
+        assert!((tint[1] - 128.0 / 255.0).abs() < 1e-6);
+        assert!((tint[2] - 192.0 / 255.0).abs() < 1e-6);
+        // A truncated payload is not a dye colour.
+        stack.added.last_mut().unwrap().data.truncate(3);
+        assert_eq!(item_stack_dyed_tint(&stack), None);
+    }
 
-        // A plain drop reports no glint.
-        add_entity(&mut live, 41, 58, [1.0, 64.0, 0.0]);
-        let mut plain_meta = vec![8u8, 7];
-        plain_meta.extend_from_slice(&slot_wire(item_id("minecraft:diamond_sword")));
-        plain_meta.push(0xFF);
-        live.apply_event(ClientPlayEvent::Play(PlayEvent::SetEntityData {
-            eid: 41,
-            raw_entries: plain_meta,
-        }))
-        .unwrap();
-        assert!(!live.entity_enchanted_item_glint(41));
+    #[test]
+    fn equipment_stacks_reach_the_appearance_seam() {
+        let (mut live, _tx) = session();
+        // A helmet and an enchanted chestplate in the vanilla armor slots.
+        for (slot, components) in [
+            (5u8, vec![]),
+            (
+                4u8,
+                vec![megu_client::protocol::ItemComponentPatch {
+                    type_id: 9,
+                    data: vec![1, 0x1d, 0x05, 0x00],
+                }],
+            ),
+        ] {
+            let item = if slot == 5 {
+                item_id("minecraft:diamond_helmet")
+            } else {
+                item_id("minecraft:diamond_chestplate")
+            };
+            let mut wire = Vec::new();
+            write_varint(&mut wire, 1);
+            write_varint(&mut wire, item);
+            write_varint(&mut wire, components.len() as i32);
+            write_varint(&mut wire, 0);
+            for patch in &components {
+                write_varint(&mut wire, patch.type_id);
+                wire.extend_from_slice(&patch.data);
+            }
+            live.apply_event(ClientPlayEvent::Play(PlayEvent::SetEquipment {
+                eid: 9,
+                entries: vec![megu_client::protocol::EquipmentEntry {
+                    slot,
+                    item_wire: wire,
+                }],
+            }))
+            .unwrap();
+        }
+        let chest = live.entity_equipment_stack(9, 4).unwrap();
+        assert_eq!(chest.item_id, item_id("minecraft:diamond_chestplate"));
+        assert!(item_stack_has_foil(chest));
+        assert!(live.entity_equipment_stack(9, 5).is_some());
+        assert!(live.entity_equipment_stack(9, 2).is_none());
     }
 
     #[test]

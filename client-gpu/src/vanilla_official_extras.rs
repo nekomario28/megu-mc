@@ -302,6 +302,16 @@ impl VanillaOfficialExtras {
     ) -> Option<&DecodedRgba> {
         self.armor.get(&(material.to_owned(), layer, overlay))
     }
+    /// Every armor layer the JAR ships, as `(material, layer, overlay)`.
+    ///
+    /// Vanilla's armor layer set is data: `textures/models/armor/` names the
+    /// material and the layer index, so consumers enumerate this instead of
+    /// carrying their own material list.
+    pub fn armor_layers(&self) -> impl Iterator<Item = (&str, u8, bool)> {
+        self.armor
+            .keys()
+            .map(|(material, layer, overlay)| (material.as_str(), *layer, *overlay))
+    }
     pub fn entity_variant_rgba(&self, relative_key: &str) -> Option<&DecodedRgba> {
         self.entities
             .get(relative_key.trim_start_matches("textures/entity/"))
@@ -544,19 +554,22 @@ fn skin_key(key: &str) -> Option<(&str, bool)> {
         _ => None,
     }
 }
+/// `models/armor/<material>_layer_<1|2>[_overlay].png` -> its parts.
+///
+/// The material name is whatever the JAR (or a resource pack) uses, matching
+/// vanilla's `ArmorMaterial.Layer` asset ids; a `_overlay` file is vanilla's
+/// `Layer.dyed` marker, so both are read from the file name rather than a
+/// hardcoded material list.
 fn armor_key(key: &str) -> Option<(&str, u8, bool)> {
     let overlay = key.ends_with("_overlay.png");
     let stem = key.strip_suffix(".png")?;
     if overlay {
+        let stem = stem.strip_suffix("_overlay")?;
         let material = stem
-            .strip_suffix("_layer_1_overlay")
-            .or_else(|| stem.strip_suffix("_layer_2_overlay"))?;
-        let layer = if stem.ends_with("_layer_1_overlay") {
-            1
-        } else {
-            2
-        };
-        return (material == "leather").then_some((material, layer, true));
+            .strip_suffix("_layer_1")
+            .or_else(|| stem.strip_suffix("_layer_2"))?;
+        let layer = if stem.ends_with("_layer_1") { 1 } else { 2 };
+        return (!material.is_empty()).then_some((material, layer, true));
     }
     let layer = if stem.ends_with("_layer_1") {
         1
@@ -568,17 +581,7 @@ fn armor_key(key: &str) -> Option<(&str, u8, bool)> {
     let material = stem
         .strip_suffix("_layer_1")
         .or_else(|| stem.strip_suffix("_layer_2"))?;
-    [
-        "leather",
-        "chainmail",
-        "iron",
-        "gold",
-        "diamond",
-        "netherite",
-        "turtle",
-    ]
-    .contains(&material)
-    .then_some((material, layer, false))
+    (!material.is_empty()).then_some((material, layer, false))
 }
 
 fn strings(value: &JsonValue) -> Vec<String> {

@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use megu_client_mesh::entity_rig::classify_entity_rig;
+use megu_core::dye_and_items::{EquipSlot, equip_slot};
 use megu_core::hash::crc32_ieee;
 
 use crate::player_skins::{ResolvedPlayerSkin, normalize_skin_to_64x64};
@@ -28,15 +29,6 @@ const MAX_CAPE_PIXELS: usize = 128 * 64;
 
 const SKIN_NAMES: [&str; 9] = [
     "alex", "ari", "efe", "kai", "makena", "noor", "steve", "sunny", "zuri",
-];
-const ARMOR_MATERIALS: [&str; 7] = [
-    "leather",
-    "chainmail",
-    "iron",
-    "gold",
-    "diamond",
-    "netherite",
-    "turtle",
 ];
 const COLORS: [&str; 16] = [
     "white",
@@ -93,7 +85,6 @@ pub enum EntityOverlayKind {
     HorseMarking,
     HorseArmor,
     Cape,
-    EnchantedGlint,
 }
 
 /// One additional render layer over an entity base texture.
@@ -112,32 +103,81 @@ pub struct EntityVisualLayers {
     pub base_uv: Option<[f32; 4]>,
     pub overlays: Vec<EntityOverlayLayer>,
     pub slim_arms: bool,
+    /// At least one worn armor piece reports `ItemStack.hasFoil()`.
+    ///
+    /// Vanilla draws that as `HumanoidArmorLayer`'s `ARMOR_ENTITY_GLINT` pass:
+    /// additive, lightmap-free, scrolling `misc/enchanted_glint_entity.png`.
+    /// That texture is fully opaque, so it cannot reuse the lit,
+    /// alpha-blended entity stream without hiding the armor it decorates —
+    /// the dedicated additive lane (`EM-1`) is still missing. The fact is
+    /// transported here so that lane can consume it, and nothing paints it
+    /// today.
+    pub armor_glint: bool,
 }
 
-/// One worn armor item. `item_name` accepts either `minecraft:diamond_helmet`
-/// or `diamond_helmet` spellings.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EquipmentItem<'a> {
-    pub item_name: &'a str,
-    pub enchanted: bool,
+/// One worn armor item, resolved to the facts `HumanoidArmorLayer.render`
+/// reads.
+///
+/// Vanilla never re-parses an item id in the armor pass: it reads
+/// `Equippable.assetId` for the layer texture stem, `ArmorMaterial.Layer.dyed`
+/// for the dyeable overlay, `minecraft:dyed_color` (default `-6265536`) for the
+/// tint, and `ItemStack.hasFoil()` for the glint pass. This struct is that
+/// fact set — the owner of the translation is the seam that holds the decoded
+/// `ItemStackComponents`, not the atlas.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EquipmentItem {
+    /// Registry id of the worn stack, e.g. `minecraft:diamond_chestplate`.
+    pub item_name: String,
+    /// Decoded `minecraft:dyed_color` as linear `0.0..=1.0`, `None` when the
+    /// stack carries no dye component.
+    pub tint: Option<[f32; 3]>,
+    /// `ItemStack.hasFoil()` — the armor glint pass.
+    pub glint: bool,
 }
 
-impl<'a> EquipmentItem<'a> {
-    pub fn new(item_name: &'a str, enchanted: bool) -> Self {
+impl EquipmentItem {
+    /// An undyed, non-glinting piece.
+    pub fn new(item_name: impl Into<String>) -> Self {
         Self {
-            item_name,
-            enchanted,
+            item_name: item_name.into(),
+            tint: None,
+            glint: false,
+        }
+    }
+
+    /// An undyed piece that carries the glint.
+    pub fn glinted(item_name: impl Into<String>) -> Self {
+        Self {
+            glint: true,
+            ..Self::new(item_name)
         }
     }
 }
 
-/// Vanilla equipment slots relevant to armor-layer rendering.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct EntityEquipmentSlots<'a> {
-    pub head: Option<EquipmentItem<'a>>,
-    pub chest: Option<EquipmentItem<'a>>,
-    pub legs: Option<EquipmentItem<'a>>,
-    pub feet: Option<EquipmentItem<'a>>,
+/// Vanilla's default tint for a dyed armor layer whose stack has no
+/// `minecraft:dyed_color` component: `HumanoidArmorLayer` calls
+/// `DyedItemColor.getOrDefault(stack, -6265536)`.
+pub const VANILLA_DYED_ARMOR_DEFAULT_TINT: [f32; 3] = [
+    160.0 / 255.0,
+    101.0 / 255.0,
+    64.0 / 255.0,
+];
+
+/// Vanilla equipment slots relevant to armor-layer rendering, in the armor
+/// pass order `CHEST, LEGS, FEET, HEAD` that `HumanoidArmorLayer` walks.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EntityEquipmentSlots {
+    pub head: Option<EquipmentItem>,
+    pub chest: Option<EquipmentItem>,
+    pub legs: Option<EquipmentItem>,
+    pub feet: Option<EquipmentItem>,
+}
+
+impl EntityEquipmentSlots {
+    /// `true` when no armor slot carries a stack.
+    pub fn is_empty(&self) -> bool {
+        self.head.is_none() && self.chest.is_none() && self.legs.is_none() && self.feet.is_none()
+    }
 }
 
 /// Appearance query for a player or mob. `variant` is the primary mob variant
@@ -162,7 +202,7 @@ pub struct EntityAppearanceQuery<'a> {
     pub villager_profession: Option<&'a str>,
     /// Vanilla level 1..=5 (`stone`..`emerald` badges); zero means novice.
     pub villager_level: u8,
-    pub equipment: EntityEquipmentSlots<'a>,
+    pub equipment: EntityEquipmentSlots,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -741,50 +781,106 @@ impl RuntimeEntityAppearanceAtlas {
         }
     }
 
+    /// Vanilla `HumanoidArmorLayer.render` for every worn piece: layer 1 for
+    /// head/chest/feet and layer 2 for the legs, the dyeable `_overlay` layer
+    /// when the material ships one, and — when `ItemStack.hasFoil()` — the
+    /// `ARMOR_ENTITY_GLINT` pass over the same mesh with
+    /// `misc/enchanted_glint_entity.png`.
     fn push_equipment_overlays(
         &self,
         query: &EntityAppearanceQuery<'_>,
         out: &mut EntityVisualLayers,
     ) {
-        let equipment = query.equipment;
-        for (item, layer, kind) in [
-            (equipment.head, 1, EntityOverlayKind::ArmorLayer1),
-            (equipment.chest, 1, EntityOverlayKind::ArmorLayer1),
-            (equipment.legs, 2, EntityOverlayKind::ArmorLayer2),
-            (equipment.feet, 1, EntityOverlayKind::ArmorLayer1),
+        let equipment = &query.equipment;
+        for (item, layer, slot, kind) in [
+            (
+                equipment.head.as_ref(),
+                1,
+                EquipSlot::Head,
+                EntityOverlayKind::ArmorLayer1,
+            ),
+            (
+                equipment.chest.as_ref(),
+                1,
+                EquipSlot::Chest,
+                EntityOverlayKind::ArmorLayer1,
+            ),
+            (
+                equipment.legs.as_ref(),
+                2,
+                EquipSlot::Legs,
+                EntityOverlayKind::ArmorLayer2,
+            ),
+            (
+                equipment.feet.as_ref(),
+                1,
+                EquipSlot::Feet,
+                EntityOverlayKind::ArmorLayer1,
+            ),
         ] {
             let Some(item) = item else { continue };
-            let Some(material) = armor_material(item.item_name) else {
+            let Some(asset) = self.armor_asset(&item.item_name, slot) else {
                 continue;
             };
-            let key = format!("models/armor/{material}_layer_{layer}.png");
-            let tint = if material == "leather" {
-                [0.627, 0.392, 0.216]
-            } else {
-                [1.0, 1.0, 1.0]
+            let base_key = format!("models/armor/{asset}_layer_{layer}.png");
+            let overlay_key = format!("models/armor/{asset}_layer_{layer}_overlay.png");
+            let dyed = self.texture_uv(&overlay_key).is_some();
+            let inflate = armor_inflation(layer);
+            let tint = match (item.tint, dyed) {
+                (Some(tint), _) => tint,
+                (None, true) => VANILLA_DYED_ARMOR_DEFAULT_TINT,
+                (None, false) => [1.0, 1.0, 1.0],
             };
-            self.push_overlay(out, &key, kind, tint, false, armor_inflation(layer));
-            if material == "leather" {
+            self.push_overlay(
+                out,
+                &base_key,
+                kind,
+                tint,
+                false,
+                inflate,
+            );
+            if dyed {
                 self.push_overlay(
                     out,
-                    &format!("models/armor/leather_layer_{layer}_overlay.png"),
+                    &overlay_key,
                     kind,
                     [1.0, 1.0, 1.0],
                     false,
-                    armor_inflation(layer) + 0.005,
+                    inflate + 0.005,
                 );
             }
-            if item.enchanted {
-                self.push_overlay(
-                    out,
-                    "misc/enchanted_glint_entity.png",
-                    EntityOverlayKind::EnchantedGlint,
-                    [1.0, 1.0, 1.0],
-                    true,
-                    armor_inflation(layer) + 0.01,
-                );
+            if item.glint {
+                // The foil is recorded, not painted: `enchanted_glint_entity`
+                // has no texels below `GLINT_DISCARD_ALPHA` to discard and no
+                // alpha in the file, so a lit overlay would cover the piece.
+                out.armor_glint = true;
             }
         }
+    }
+
+    /// The armor layer asset stem for a worn item, resolved against the armor
+    /// textures this atlas actually packed.
+    ///
+    /// Vanilla keys the layer texture on `Equippable.asset_id`, which vanilla
+    /// only code-registers in `Items.<clinit>` (`Equippable.armor(...)`); no
+    /// datapack file carries it and the item-component extractor that would
+    /// publish it does not exist yet. Until it does, the stem is the longest
+    /// armor asset in the atlas that the item id starts with
+    /// (`diamond_chestplate` -> `diamond`, `golden_chestplate` -> `gold`,
+    /// `turtle_helmet` -> `turtle`), guarded by the vanilla equip slot so a
+    /// non-armor stack in an armor slot resolves no layer at all.
+    fn armor_asset(&self, item_name: &str, slot: EquipSlot) -> Option<String> {
+        if equip_slot(item_name) != Some(slot) {
+            return None;
+        }
+        let item = normalize_token(item_name);
+        self.texture_uvs
+            .keys()
+            .filter_map(|key| key.strip_prefix("models/armor/"))
+            .filter_map(|key| key.split("_layer_").next())
+            .filter(|asset| !asset.is_empty() && item.starts_with(*asset))
+            .max_by_key(|asset| asset.len())
+            .map(str::to_owned)
     }
 
     fn push_overlay(
@@ -955,21 +1051,6 @@ fn variant_base_key(query: &EntityAppearanceQuery<'_>, name: &str) -> Option<Str
     Some(key)
 }
 
-fn armor_material(item_name: &str) -> Option<String> {
-    let item = normalize_token(item_name);
-    if item == "turtle_shell" {
-        return Some("turtle".to_owned());
-    }
-    for material in ARMOR_MATERIALS {
-        for suffix in ["helmet", "chestplate", "leggings", "boots"] {
-            if item == format!("{material}_{suffix}") {
-                return Some(material.to_owned());
-            }
-        }
-    }
-    None
-}
-
 fn armor_inflation(layer: u8) -> f32 {
     if layer == 2 { 0.08 } else { 0.06 }
 }
@@ -1063,20 +1144,17 @@ fn official_composite_catalog(extras: &VanillaOfficialExtras) -> BTreeMap<String
             out.insert(key, image);
         }
     }
-    for material in ARMOR_MATERIALS {
-        for layer in [1u8, 2] {
-            let key = format!("models/armor/{material}_layer_{layer}.png");
-            let image = extras
-                .armor_layer_rgba(material, layer, false)
-                .and_then(|image| TexturePixels::new(image.width, image.height, image.rgba.clone()))
-                .unwrap_or_else(|| procedural_texture(&key));
-            out.insert(key, image);
-        }
-    }
-    for layer in [1u8, 2] {
-        let key = format!("models/armor/leather_layer_{layer}_overlay.png");
+    // The armor layer set is whatever the JAR ships under
+    // `textures/models/armor/`, not a fixed material list, so a resource-pack
+    // or datapack material reaches the packer with no code change.
+    for (material, layer, overlay) in extras.armor_layers() {
+        let key = if overlay {
+            format!("models/armor/{material}_layer_{layer}_overlay.png")
+        } else {
+            format!("models/armor/{material}_layer_{layer}.png")
+        };
         let image = extras
-            .armor_layer_rgba("leather", layer, true)
+            .armor_layer_rgba(material, layer, overlay)
             .and_then(|image| TexturePixels::new(image.width, image.height, image.rgba.clone()))
             .unwrap_or_else(|| procedural_texture(&key));
         out.insert(key, image);

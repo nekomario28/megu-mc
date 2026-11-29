@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use megu_client_gpu::item_visuals_3d::{
-    build_winit_window_icon, composite_enchanted_glint_icon, discover_official_builtin_packs,
-    enchanted_glint_uv_transform, merged_end_credits_lines, render_isometric_block_icon_rgba,
+    build_winit_window_icon, discover_official_builtin_packs, merged_end_credits_lines,
+    render_isometric_block_icon_rgba,
     upgrade_item_icon_atlas_with_3d_blocks, SpriteRgba,
 };
 use megu_client_gpu::vanilla_i18n_data::VanillaTextsAndFonts;
@@ -88,50 +88,6 @@ fn atlas_upgrade_generates_icons_for_cube_block_entries() {
         .skip(3)
         .step_by(4)
         .any(|alpha| *alpha != 0));
-}
-
-#[test]
-fn enchanted_glint_scroll_is_monotonic_before_wrap_and_uses_item_tilt() {
-    let (uv0, angle0) = enchanted_glint_uv_transform(0.10);
-    let (uv1, angle1) = enchanted_glint_uv_transform(0.20);
-    assert_eq!(angle0, -50.0);
-    assert_eq!(angle1, -50.0);
-    assert!(uv1[0] < uv0[0], "vanilla U glint scroll moves negative");
-    assert!(uv1[1] > uv0[1], "vanilla V glint scroll moves positive");
-    assert!(uv0.iter().chain(uv1.iter()).all(|v| v.is_finite()));
-}
-
-#[test]
-fn enchanted_glint_composite_only_touches_nontransparent_base_pixels() {
-    let mut base = Vec::new();
-    for _y in 0..8 {
-        for x in 0..8 {
-            if x < 4 {
-                base.extend_from_slice(&[0, 0, 0, 0]);
-            } else {
-                base.extend_from_slice(&[10, 10, 10, 255]);
-            }
-        }
-    }
-    let glint = solid_rgba(2, 2, [120, 40, 220, 255]);
-    let out = composite_enchanted_glint_icon(&base, 8, 8, Some((&glint, 2, 2)), 0.25);
-
-    assert_eq!(out.len(), base.len());
-    for y in 0..8 {
-        for x in 0..8 {
-            let before = pixel(&base, 8, x, y);
-            let after = pixel(&out, 8, x, y);
-            if x < 4 {
-                assert_eq!(
-                    after, before,
-                    "transparent pixel {x},{y} must remain untouched"
-                );
-            } else {
-                assert!(after[0] > before[0] || after[1] > before[1] || after[2] > before[2]);
-                assert_eq!(after[3], before[3]);
-            }
-        }
-    }
 }
 
 fn window_icon(size: u32, fill: u8) -> WindowIconRgba {

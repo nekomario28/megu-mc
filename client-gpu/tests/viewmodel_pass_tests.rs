@@ -5,7 +5,7 @@ use megu_client_gpu::renderer::{
     probe_adapters, request_gpu_device, FirstPersonUseKind, FirstPersonViewmodel,
 };
 use megu_client_gpu::viewmodel_pass::{
-    build_viewmodel_geometry, enchanted_glint_uv_offset, viewmodel_pose, viewmodel_transform_chain,
+    build_viewmodel_geometry, viewmodel_pose, viewmodel_transform_chain,
     ArmModel, FirstPersonViewmodelPass, HandTransformOp, ViewmodelGeometryInfo,
     ViewmodelGeometryKind, ViewmodelPose, ViewmodelVertex, VIEWMODEL_MAX_INDICES,
     VIEWMODEL_MAX_VERTICES, VIEWMODEL_WGSL,
@@ -404,16 +404,19 @@ fn shield_guard_keeps_the_hand_and_the_trident_winds_up() {
 }
 
 #[test]
-fn enchanted_glint_scroll_is_time_animated() {
-    let early = enchanted_glint_uv_offset(0.25);
-    let late = enchanted_glint_uv_offset(1.75);
-    assert_ne!(early, late);
-    for component in early.into_iter().chain(late) {
-        assert!((0.0..1.0).contains(&component));
-    }
+fn enchanted_glint_uses_the_vanilla_texture_matrix() {
+    // The pass no longer invents a scroll: the CPU hands it the vanilla
+    // `setupGlintTexturing` matrix and the shader only rolls/scales the UV.
     assert!(VIEWMODEL_WGSL.contains("glint_strength > 0.0"));
-    assert!(VIEWMODEL_WGSL.contains("fract(in.uv"));
-    assert!(VIEWMODEL_WGSL.contains("time_secs"));
+    assert!(VIEWMODEL_WGSL.contains("uniforms.glint_matrix.z"));
+    assert!(VIEWMODEL_WGSL.contains("glint_texel.rgb * glint_texel.rgb"));
+    assert!(
+        !VIEWMODEL_WGSL.contains("shimmer"),
+        "the invented shimmer must be gone"
+    );
+    // The glint gets its own linear sampler; the icon surface keeps nearest.
+    assert!(VIEWMODEL_WGSL.contains("@group(0) @binding(4) var glint_sampler: sampler;"));
+    assert!(VIEWMODEL_WGSL.contains("textureSample(glint_texture, glint_sampler, glint_uv)"));
 }
 
 #[test]

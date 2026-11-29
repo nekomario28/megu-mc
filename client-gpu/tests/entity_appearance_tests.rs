@@ -176,6 +176,12 @@ fn player_test_extras(uuid: [u8; 16]) -> VanillaOfficialExtras {
             32,
             [130, 130, 140, 255],
         ),
+        (
+            "models/armor/gold_layer_1.png",
+            64,
+            32,
+            [230, 190, 60, 255],
+        ),
     ];
     synthetic_extras(&entries)
 }
@@ -390,10 +396,17 @@ fn mob_variants_state_overlays_villager_layers_armor_and_ber_lookup() {
     let armored = runtime.resolve_entity(&EntityAppearanceQuery {
         entity_name: Some("zombie"),
         equipment: megu_client_gpu::entity_appearance::EntityEquipmentSlots {
-            head: Some(EquipmentItem::new("minecraft:netherite_helmet", false)),
-            chest: Some(EquipmentItem::new("diamond_chestplate", true)),
-            legs: Some(EquipmentItem::new("leather_leggings", false)),
-            feet: Some(EquipmentItem::new("chainmail_boots", false)),
+            head: Some(EquipmentItem::new("minecraft:netherite_helmet")),
+            // A dyed, glinting chestplate: the tint arrives as a fact from the
+            // decoded `minecraft:dyed_color` component and the glint from
+            // `ItemStack.hasFoil()`, so the atlas never re-parses the item id.
+            chest: Some(EquipmentItem {
+                item_name: "diamond_chestplate".to_owned(),
+                tint: Some([0.2, 0.4, 0.6]),
+                glint: true,
+            }),
+            legs: Some(EquipmentItem::new("leather_leggings")),
+            feet: Some(EquipmentItem::new("chainmail_boots")),
         },
         ..Default::default()
     });
@@ -413,14 +426,88 @@ fn mob_variants_state_overlays_villager_layers_armor_and_ber_lookup() {
         2,
         "leather leggings contribute the dyeable overlay as a second layer"
     );
-    assert_eq!(
-        armor_kinds
+    assert!(
+        armored.armor_glint,
+        "the foil on the chestplate reaches the additive glint lane as a fact"
+    );
+    assert!(
+        armored
+            .overlays
             .iter()
-            .filter(|kind| **kind == EntityOverlayKind::EnchantedGlint)
-            .count(),
-        1
+            .all(|layer| Some(layer.uv) != runtime.texture_uv("misc/enchanted_glint_entity.png")),
+        "the glint texture is opaque, so it must not ride the lit overlay stream"
     );
     assert!(armored.overlays.iter().all(|layer| valid_rect(layer.uv)));
+    // The layers are the JAR's armor textures, not a re-derived item name, and
+    // the dye/glint facts arrive with the equipment.
+    let chest_layer = armored
+        .overlays
+        .iter()
+        .find(|layer| {
+            layer.kind == EntityOverlayKind::ArmorLayer1
+                && Some(layer.uv) == runtime.texture_uv("models/armor/diamond_layer_1.png")
+        })
+        .expect("the diamond chestplate resolves its own armor layer");
+    assert_eq!(chest_layer.tint, [0.2, 0.4, 0.6]);
+    // Leather is the JAR's dyeable material: its `_overlay` layer rides the
+    // vanilla `-6265536` default tint when no dye component arrives.
+    let leather_leggings = runtime.resolve_entity(&EntityAppearanceQuery {
+        entity_name: Some("zombie"),
+        equipment: megu_client_gpu::entity_appearance::EntityEquipmentSlots {
+            legs: Some(EquipmentItem::new("leather_leggings")),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let legs_layer = leather_leggings
+        .overlays
+        .iter()
+        .find(|layer| layer.kind == EntityOverlayKind::ArmorLayer2)
+        .expect("layer 2 is the leggings model");
+    assert_eq!(
+        legs_layer.uv,
+        runtime
+            .texture_uv("models/armor/leather_layer_2.png")
+            .unwrap()
+    );
+    assert_eq!(
+        legs_layer.tint,
+        megu_client_gpu::entity_appearance::VANILLA_DYED_ARMOR_DEFAULT_TINT
+    );
+    assert!(
+        !leather_leggings.armor_glint,
+        "a plain stack carries no foil into the armor glint lane"
+    );
+    // Trim-threshold names are not armour-material lookups: `golden` resolves
+    // to the JAR's `gold` layer through the atlas, not a hardcoded table.
+    let golden = runtime.resolve_entity(&EntityAppearanceQuery {
+        entity_name: Some("zombie"),
+        equipment: megu_client_gpu::entity_appearance::EntityEquipmentSlots {
+            head: Some(EquipmentItem::new("minecraft:golden_helmet")),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let helmet = golden
+        .overlays
+        .iter()
+        .find(|layer| layer.kind == EntityOverlayKind::ArmorLayer1)
+        .expect("a golden helmet resolves the gold layer");
+    assert_eq!(
+        helmet.uv,
+        runtime.texture_uv("models/armor/gold_layer_1.png").unwrap()
+    );
+    // A non-armor stack in an armor slot grows no layer at all — vanilla's
+    // equip-slot contract, not item-name matching.
+    let mismatched = runtime.resolve_entity(&EntityAppearanceQuery {
+        entity_name: Some("zombie"),
+        equipment: megu_client_gpu::entity_appearance::EntityEquipmentSlots {
+            chest: Some(EquipmentItem::new("minecraft:diamond_sword")),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    assert!(mismatched.overlays.is_empty());
 
     let red_bed = runtime.resolve_ber("bed", "red").unwrap();
     let blue_bed = runtime.resolve_ber("minecraft:bed", "blue").unwrap();

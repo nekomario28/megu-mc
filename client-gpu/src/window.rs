@@ -27,7 +27,7 @@ use megu_client::friends_store::{
 };
 use megu_client::integrated;
 use megu_client::protocol::{
-    ItemComponentPatch, ItemStackComponents, NbtValue, WireReader, decode_item_stack_components,
+    ItemStackComponents, NbtValue, WireReader, decode_item_stack_components,
     encode_item_stack_components, encode_slot_stack,
 };
 use megu_client::render::{FrameBudgetGovernor, RenderConfig, ThrottleStage};
@@ -46,9 +46,7 @@ use megu_client_mesh::ber_instancing::{
     VanillaBerExtendedState, VanillaBerFacing, VanillaParticleQuad, VanillaParticleWorld,
     build_extended_ber_mesh, classify_vanilla_ber_extended, default_extended_ber_state,
 };
-use megu_client_mesh::builtin_shadow_wgsl::{
-    BuiltinShadowQuality, RenderScalePreset, enchantment_glint_rgb,
-};
+use megu_client_mesh::builtin_shadow_wgsl::{BuiltinShadowQuality, RenderScalePreset};
 #[cfg(test)]
 use megu_client_mesh::entity_rig::build_entity_rig_mesh_with_mouth_item;
 use megu_client_mesh::entity_rig::{
@@ -113,7 +111,10 @@ use winit::window::{CursorGrabMode, Fullscreen, Window, WindowAttributes, Window
 
 use crate::atmosphere::{BiomeAtmosphereBlender, ChunkFadeTracker, blend_dimension_crossfade};
 use crate::clipboard::{ClipboardOutcome, SystemClipboard};
-use crate::entity_appearance::{EntityAppearanceQuery, RuntimeEntityAppearanceAtlas};
+use crate::entity_appearance::{
+    EntityAppearanceQuery, EntityEquipmentSlots, EquipmentItem, EntityOverlayKind,
+    RuntimeEntityAppearanceAtlas,
+};
 use crate::item_visuals_3d::{
     SpriteRgba, build_winit_window_icon, discover_official_builtin_packs, merged_end_credits_lines,
     upgrade_item_icon_atlas_with_3d_block_faces,
@@ -4373,7 +4374,6 @@ impl GpuApp {
         cache: &mut LiveEntityRenderCache,
         renderer: &mut GpuRenderer,
         visual: &VisualStyleSettings,
-        enchantment_glint: bool,
         appearance: Option<&RuntimeEntityAppearanceAtlas>,
         eye: [f64; 3],
         planes: &[[f32; 4]],
@@ -4411,7 +4411,6 @@ impl GpuApp {
                 live,
                 cache,
                 &mut entity_refs,
-                enchantment_glint,
                 appearance,
                 eid,
                 spec,
@@ -4435,7 +4434,6 @@ impl GpuApp {
                 live,
                 cache,
                 &mut entity_refs,
-                enchantment_glint,
                 appearance,
                 eid,
                 spec,
@@ -10282,7 +10280,6 @@ impl GpuApp {
         let font_revision = crate::vanilla_font::font_revision();
         self.build_frame_ui(
             viewport,
-            elapsed_secs,
             font_revision,
             live_hud_metadata.as_ref(),
             goggles_draw,
@@ -10680,10 +10677,15 @@ impl GpuApp {
             .as_deref()
             .and_then(|name| self.item_icon_atlas.uv(name));
         let held_slot = 36 + live.hud.selected_slot.min(8) as i32;
-        let enchanted = live
-            .player_inventory
-            .get(&held_slot)
-            .is_some_and(crate::live_session::item_stack_has_glint);
+        // The Video `enchantment_glint` toggle gates the cost of the glint
+        // shader lane; vanilla has no such switch, so the toggle keeps the
+        // feature rather than changing what the glint looks like.
+        let glint_on = self.ui.settings.video.enchantment_glint && !self.ui.hud.hud_hidden;
+        let enchanted = glint_on
+            && live
+                .player_inventory
+                .get(&held_slot)
+                .is_some_and(crate::live_session::item_stack_has_foil);
         let (block_light, sky_light) = live.sample_block_and_sky_light(
             self.camera.position[0],
             self.camera.position[1],
@@ -10718,10 +10720,11 @@ impl GpuApp {
         let offhand_uv_rect = offhand_name
             .as_deref()
             .and_then(|name| self.item_icon_atlas.uv(name));
-        let offhand_enchanted = live
-            .player_inventory
-            .get(&45)
-            .is_some_and(crate::live_session::item_stack_has_glint);
+        let offhand_enchanted = glint_on
+            && live
+                .player_inventory
+                .get(&45)
+                .is_some_and(crate::live_session::item_stack_has_foil);
         active
             .renderer
             .set_offhand_viewmodel_extras(offhand_uv_rect, offhand_enchanted);
@@ -10973,10 +10976,8 @@ impl GpuApp {
                 &mut self.entity_render_cache,
                 &mut active.renderer,
                 // The invented contact-shadow quads follow the `Megu
-                // Natural` style — read live like `enchantment_glint`
-                // does on the 2D path.
+                // Natural` style, read live.
                 &self.ui.settings.visual,
-                self.ui.settings.video.enchantment_glint,
                 self.entity_appearance.as_ref(),
                 camera.position.map(f64::from),
                 &planes,
@@ -11065,16 +11066,14 @@ impl GpuApp {
     fn build_frame_ui(
         &mut self,
         viewport: [u32; 2],
-        elapsed_secs: f32,
         font_revision: u64,
         live_hud_metadata: Option<&LiveHudMetadata>,
         goggles_draw: Option<UiDrawList>,
     ) {
         self.build_screen_ui(viewport, live_hud_metadata);
         self.update_frame_title_branding(viewport, font_revision);
-        let glint_on = self.ui.settings.video.enchantment_glint && !self.ui.hud.hud_hidden;
-        self.build_mod_hud(viewport, glint_on, elapsed_secs, goggles_draw);
-        self.build_gameplay_overlay(viewport, glint_on, elapsed_secs);
+        self.build_mod_hud(goggles_draw);
+        self.build_gameplay_overlay(viewport);
     }
 
     fn build_screen_ui(&mut self, [w, h]: [u32; 2], metadata: Option<&LiveHudMetadata>) {
@@ -11163,13 +11162,7 @@ impl GpuApp {
         }
     }
 
-    fn build_mod_hud(
-        &mut self,
-        [w, h]: [u32; 2],
-        glint_on: bool,
-        glint_elapsed: f32,
-        goggles_draw: Option<UiDrawList>,
-    ) {
+    fn build_mod_hud(&mut self, goggles_draw: Option<UiDrawList>) {
         self.ui_modhud_list.clear();
         // Live goggles telemetry composites beside the crosshair on the
         // in-game HUD only (hidden behind menus/containers by the
@@ -11177,38 +11170,12 @@ impl GpuApp {
         if let Some(goggles) = goggles_draw {
             self.ui_modhud_list.commands.extend(goggles.commands);
         }
-        // Enchantment glint shimmer over enchanted 2D slots: the same
-        // `enchantment_glint_rgb` the 3D path runs, composited as a
-        // subtle translucent wash inside each slot cell. Hotbar/offhand
-        // read window-0 components directly (36..45 = hotbar, 45 =
-        // offhand) and only while the bare HUD is up — an open container
-        // re-draws every slot through its own overlay pass below.
-        if glint_on
-            && self.ui.screen == Screen::InGameHud
-            && self.ui.hud.game_mode != 3
-            && self.container_screen.is_none()
-        {
-            if let Some(live) = &self.live {
-                let scale = self.ui.effective_scale(h);
-                let slots = (-1..9).map(|index| (index, if index < 0 { 45 } else { 36 + index }));
-                for (index, stack_slot) in slots {
-                    if let Some(stack) = live.player_inventory.get(&stack_slot) {
-                        let rect = hotbar_slot_rect(w, h, scale, index);
-                        if let Some(cmd) =
-                            enchant_glint_overlay_cmd(true, stack, rect, w, h, glint_elapsed)
-                        {
-                            self.ui_modhud_list.commands.push(cmd);
-                        }
-                    }
-                }
-            }
-        }
     }
 
-    fn build_gameplay_overlay(&mut self, viewport: [u32; 2], glint_on: bool, elapsed_secs: f32) {
+    fn build_gameplay_overlay(&mut self, viewport: [u32; 2]) {
         let [w, h] = viewport;
         self.ui_overlay_list.clear();
-        self.build_container_overlay(viewport, glint_on, elapsed_secs);
+        self.build_container_overlay(viewport);
         if self.live.as_ref().is_some_and(LiveSession::is_sleeping) {
             megu_ui::gameplay_screens::BedSleepOverlay { visible: true }.render(
                 w,
@@ -11239,7 +11206,7 @@ impl GpuApp {
         }
     }
 
-    fn build_container_overlay(&mut self, [w, h]: [u32; 2], glint_on: bool, glint_elapsed: f32) {
+    fn build_container_overlay(&mut self, [w, h]: [u32; 2]) {
         // Server-driven container screen draws above the HUD — the
         // `Overlay` layer in the retained cache.
         if let Some(screen) = self
@@ -11268,37 +11235,6 @@ impl GpuApp {
                 }
             } else {
                 self.recipe_overlay_regions.clear();
-            }
-            if glint_on {
-                // The window-0 inventory feeds slots straight from
-                // `live.player_inventory`; a server screen renders
-                // `live.open_screen.slots` instead. Every rendered cell
-                // has a `slot_rect`, so the pass emits one overlay per
-                // enchanted stack and skips empty/unmapped entries.
-                let components: Option<&std::collections::BTreeMap<i32, ItemStackComponents>> =
-                    if self.own_inventory_open {
-                        self.live.as_ref().map(|live| &live.player_inventory)
-                    } else {
-                        self.live
-                            .as_ref()
-                            .and_then(|live| live.open_screen.as_ref())
-                            .map(|open| &open.slots)
-                    };
-                if let Some(components) = components {
-                    let panel = screen.panel_rect(w as f32, h as f32);
-                    for (index, stack) in components {
-                        if let Some(rect) = i16::try_from(*index)
-                            .ok()
-                            .and_then(|index| screen.slot_rect(index, panel))
-                        {
-                            if let Some(cmd) =
-                                enchant_glint_overlay_cmd(true, stack, rect, w, h, glint_elapsed)
-                            {
-                                self.ui_overlay_list.commands.push(cmd);
-                            }
-                        }
-                    }
-                }
             }
         }
     }
@@ -14114,65 +14050,14 @@ fn lazy_catchup_env_value(on: bool) -> &'static str {
     if on { "1" } else { "0" }
 }
 
-/// Overlay alpha for the 2D enchant-glint shimmer — subtle (~0.24) so
-/// item icons stay fully readable under the tint.
-const GLINT_OVERLAY_ALPHA: u8 = 61;
-
 /// Logical-px hotbar slot edge, matching `client-ui`'s `layout.rs`
 /// hotbar grid (`slot = 22`, offhand + 4 px gap + 9 slots).
 const HOTBAR_SLOT_PX: i32 = 22;
 
-/// Vanilla `ItemStack.hasFoil` on raw 767 component patches: a non-empty
-/// `minecraft:enchantments` (9) or `minecraft:stored_enchantments` (23)
-/// list — both wire a VarInt entry count first — or a set
-/// `minecraft:enchantment_glint_override` (18).
-pub fn stack_shows_enchant_glint(stack: &ItemStackComponents) -> bool {
-    if let Some(override_patch) = stack.added.iter().find(|patch| patch.type_id == 18) {
-        return override_patch.data.first().is_some_and(|flag| *flag != 0);
-    }
-    stack.added.iter().any(|patch| match patch.type_id {
-        9 | 23 => patch.data.first().is_some_and(|count| *count != 0),
-        _ => false,
-    })
-}
-
-/// One 2D slot's subtle violet-lavender glint overlay, or `None` while
-/// the Settings → Video `enchantment_glint` switch is off or the stack
-/// shows no foil. The tint samples the same
-/// [`enchantment_glint_rgb`] the 3D WGSL path evaluates per fragment,
-/// keyed by the slot's normalized `[u, v]` (rect center over the
-/// viewport) at `elapsed_sec`, with [`GLINT_OVERLAY_ALPHA`] pinned so
-/// the icon below keeps 100% of its contrast.
-fn enchant_glint_overlay_cmd(
-    enabled: bool,
-    stack: &ItemStackComponents,
-    rect: UiRect,
-    viewport_w: u32,
-    viewport_h: u32,
-    elapsed_sec: f32,
-) -> Option<UiCommand> {
-    if !enabled || !stack_shows_enchant_glint(stack) {
-        return None;
-    }
-    let u = (rect.x as f32 + rect.w as f32 * 0.5) / viewport_w.max(1) as f32;
-    let v = (rect.y as f32 + rect.h as f32 * 0.5) / viewport_h.max(1) as f32;
-    let rgb = enchantment_glint_rgb([u, v], elapsed_sec);
-    let channel = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
-    Some(UiCommand::FillRect {
-        rect,
-        color: UiColor::rgba(
-            channel(rgb[0]),
-            channel(rgb[1]),
-            channel(rgb[2]),
-            GLINT_OVERLAY_ALPHA,
-        ),
-    })
-}
-
 /// Physical-pixel rect of one bottom-row hotbar cell — `index` `0..=8`
 /// is a hotbar slot, `-1` the offhand cell — mirroring the `hud()`
-/// layout math in `client-ui`'s `layout.rs` so the glint lands exactly
-/// on the slot chrome that screen already drew.
+/// layout math in `client-ui`'s `layout.rs` so per-slot metadata lands
+/// exactly on the slot chrome that screen already drew.
 fn hotbar_slot_rect(viewport_w: u32, viewport_h: u32, scale: u32, index: i32) -> UiRect {
     let s = scale.max(1) as i32;
     let logical_w = viewport_w.min(i32::MAX as u32) as i32 / s;
@@ -15079,6 +14964,29 @@ fn vanilla_villager_profession_name(index: i32) -> Option<&'static str> {
     .copied()
 }
 
+/// One worn stack as the armor appearance pass reads it.
+///
+/// The decoded components stay in [`LiveSession`]; this converts the four
+/// vanilla armor slots into the facts `HumanoidArmorLayer.render` needs —
+/// `ItemStack.hasFoil()` for the glint pass and `minecraft:dyed_color` for the
+/// tint — so the renderer never re-parses an item id for them.
+fn equipment_item_for(stack: &ItemStackComponents) -> Option<EquipmentItem> {
+    if stack.item_id <= 0 || stack.count <= 0 {
+        return None;
+    }
+    Some(EquipmentItem {
+        item_name: crate::recipe_ingest::item_name_for_id(stack.item_id as u32),
+        tint: crate::live_session::item_stack_dyed_tint(stack),
+        glint: crate::live_session::item_stack_has_foil(stack),
+    })
+}
+
+/// Vanilla equipment wire slots, in `ClientboundSetEquipmentPacket` order.
+const EQUIPMENT_SLOT_HEAD: u8 = 5;
+const EQUIPMENT_SLOT_CHEST: u8 = 4;
+const EQUIPMENT_SLOT_LEGS: u8 = 3;
+const EQUIPMENT_SLOT_FEET: u8 = 2;
+
 fn entity_appearance_query<'a>(
     live: &LiveSession,
     eid: i32,
@@ -15087,6 +14995,10 @@ fn entity_appearance_query<'a>(
 ) -> EntityAppearanceQuery<'a> {
     let visual = live.world.entity_visual_state(eid);
     let villager = visual.as_ref().and_then(|state| state.villager_data);
+    let slot = |wire: u8| {
+        live.entity_equipment_stack(eid, wire)
+            .and_then(equipment_item_for)
+    };
     EntityAppearanceQuery {
         entity_type_id: Some(spec.entity_type_id),
         entity_name: Some(spec.name),
@@ -15113,7 +15025,20 @@ fn entity_appearance_query<'a>(
         villager_level: villager
             .map(|(_, _, level)| u8::try_from(level.clamp(0, 5)).unwrap_or(0))
             .unwrap_or(0),
-        ..EntityAppearanceQuery::default()
+        // Variant/marking/horse-armor/collar facts still arrive through the
+        // appearance query's named fields only for the mobs the caller
+        // classifies; the session has no decoded source for them yet.
+        variant: None,
+        marking: None,
+        horse_armor: None,
+        collar_color: None,
+        tame: false,
+        equipment: EntityEquipmentSlots {
+            head: slot(EQUIPMENT_SLOT_HEAD),
+            chest: slot(EQUIPMENT_SLOT_CHEST),
+            legs: slot(EQUIPMENT_SLOT_LEGS),
+            feet: slot(EQUIPMENT_SLOT_FEET),
+        },
     }
 }
 
@@ -15149,6 +15074,31 @@ fn entity_appearance_cache_key(
         mix(u64::from(tracked.equipment_slots));
     }
     mix(live.entity_mainhand_item_id(eid).unwrap_or(0).max(0) as u64);
+    // Worn armor reaches the resolver now, so the cache key has to carry it:
+    // a chestplate swap, a dye change or a new foil must re-resolve instead of
+    // keeping the previous layer stack.
+    for wire in [
+        EQUIPMENT_SLOT_HEAD,
+        EQUIPMENT_SLOT_CHEST,
+        EQUIPMENT_SLOT_LEGS,
+        EQUIPMENT_SLOT_FEET,
+    ] {
+        let Some(stack) = live.entity_equipment_stack(eid, wire) else {
+            mix(0);
+            continue;
+        };
+        mix(stack.item_id.max(0) as u64);
+        mix(stack.count.max(0) as u64);
+        for patch in &stack.added {
+            mix(patch.type_id.max(0) as u64);
+            for byte in &patch.data {
+                mix(u64::from(*byte));
+            }
+        }
+        for removed in &stack.removed {
+            mix((*removed).max(0) as u64);
+        }
+    }
     hash
 }
 
@@ -15198,31 +15148,6 @@ fn mouth_item_rgb(item_id: i32) -> [u8; 3] {
     hsv_to_rgb_f32(hue, 0.85, 0.95).map(|c| (c * 255.0).round() as u8)
 }
 
-/// Quad-center UV the whole-mesh 3D glint tint samples — the scroll
-/// comes from [`LiveSession::enchanted_item_quad_tint`]'s shimmer clock,
-/// so one representative texel coordinate per entity is enough.
-const GLINT_SAMPLE_UV: [f32; 2] = [0.5, 0.5];
-
-/// Minimal enchanted stack standing in for the session-private equipment
-/// slots: [`LiveSession::entity_enchanted_item_glint`] already proved a
-/// glinted held/armor stack exists, but the decoded
-/// [`ItemStackComponents`] for equipment never leaves `live_session`, so
-/// this proxy unlocks the shared
-/// [`LiveSession::enchanted_item_quad_tint`] blend. Component id `9` is
-/// `minecraft:enchantments` with a non-empty entry count.
-fn equipment_glint_proxy() -> &'static ItemStackComponents {
-    static PROXY: std::sync::OnceLock<ItemStackComponents> = std::sync::OnceLock::new();
-    PROXY.get_or_init(|| ItemStackComponents {
-        count: 1,
-        item_id: 1,
-        added: vec![ItemComponentPatch {
-            type_id: 9,
-            data: vec![1],
-        }],
-        removed: Vec::new(),
-    })
-}
-
 /// One staged entity draw ref: entity id, world origin, tint, and the single
 /// packed `(block_light, sky_light)` Vanilla samples per entity — the value
 /// [`entity_packed_light`] resolves once and every layer of the entity shares.
@@ -15230,16 +15155,20 @@ type LiveEntityRef = (i32, [f32; 3], [f32; 3], (u8, u8));
 
 /// One live entity staged into the entity/BER draw set: the rig mesh
 /// rebuilds only when the pose fingerprint changes, then
-/// `(eid, world origin, tint)` joins the draw refs. While the
-/// `enchantment_glint` video toggle is on, an entity carrying an
-/// enchanted dropped/held/armor stack gets the violet 3D shimmer folded
-/// into its tint through [`LiveSession::enchanted_item_quad_tint`].
+/// `(eid, world origin, tint)` joins the draw refs.
+///
+/// The glint is **not** folded into the entity tint: vanilla draws it over the
+/// item quads (`ItemRenderer` foil buffer) or the armor mesh
+/// (`ARMOR_ENTITY_GLINT`), and a whole-mesh tint would recolour the mob's skin
+/// instead. Worn armor reports it through
+/// [`EntityVisualLayers::armor_glint`](crate::entity_appearance::EntityVisualLayers::armor_glint)
+/// for the deferred additive armor-glint pass; the dropped-item and held-item
+/// foil passes are tracked separately.
 #[allow(clippy::too_many_arguments)]
 fn stage_live_entity(
     live: &LiveSession,
     cache: &mut LiveEntityRenderCache,
     entity_refs: &mut Vec<LiveEntityRef>,
-    glint_on: bool,
     appearance: Option<&RuntimeEntityAppearanceAtlas>,
     eid: i32,
     spec: EntityRigSpec,
@@ -15262,8 +15191,6 @@ fn stage_live_entity(
     } else {
         None
     };
-    let mut key = extended_entity_pose_key(entity_pose_key(spec, &pose.base, mouth_item_id), &pose);
-    key ^= (f64::from(sample.body_yaw) * 64.0).round() as i64 as u64;
     // Vanilla orientation, and the item-entity spin that replaces it: both are
     // rotations of the finished rig, so neither belongs in the pose payload.
     // The spin *is* geometry once baked, so it joins the fingerprint — 1/4096
@@ -15285,15 +15212,6 @@ fn stage_live_entity(
         || entity_rig_orientation(sample.body_yaw),
         |item| rotation_y(item.spin_rad),
     );
-    if let Some(item) = item_pose {
-        key ^= (f64::from(item.spin_rad) * 4096.0).round() as i64 as u64;
-    }
-    key = key.wrapping_mul(FNV1A64_PRIME);
-    if cache.entity_meshes.get(&eid).is_none_or(|(k, _)| *k != key) {
-        let mut mesh = build_entity_rig_mesh_with_pose(spec, pose);
-        mesh.affine(orientation, [0.0; 3], [0.0; 3]);
-        cache.entity_meshes.insert(eid, (key, mesh));
-    }
     if let Some(appearance) = appearance {
         let visual_key =
             entity_appearance_cache_key(live, eid, spec, tracked, appearance.revision());
@@ -15306,19 +15224,34 @@ fn stage_live_entity(
             let resolved = appearance.resolve_entity(&query);
             cache.entity_visuals.insert(eid, (visual_key, resolved));
         }
-    }
-    let mut tint = live_entity_tint_interpolated(spec, sample.hurt_ticks);
-    if glint_on && live.entity_enchanted_item_glint(eid) {
-        tint = match live
-            .entity_metadata
+        // Vanilla `HumanoidArmorLayer` only runs with a non-empty armor slot,
+        // and the rig only grows the armor shells when it does. The bit comes
+        // from the resolved overlay stack, so a piece whose layer texture did
+        // not resolve adds no shell either.
+        pose.armor_visible = cache
+            .entity_visuals
             .get(&eid)
-            .and_then(|meta| meta.item_stack.as_ref())
-        {
-            // Dropped enchanted stack: its real components drive the tint.
-            Some(stack) => live.enchanted_item_quad_tint(stack, tint, GLINT_SAMPLE_UV),
-            None => live.enchanted_item_quad_tint(equipment_glint_proxy(), tint, GLINT_SAMPLE_UV),
-        };
+            .is_some_and(|(_, layers)| {
+                layers.overlays.iter().any(|layer| {
+                    matches!(
+                        layer.kind,
+                        EntityOverlayKind::ArmorLayer1 | EntityOverlayKind::ArmorLayer2
+                    )
+                })
+            });
     }
+    let mut key = extended_entity_pose_key(entity_pose_key(spec, &pose.base, mouth_item_id), &pose);
+    key ^= (f64::from(sample.body_yaw) * 64.0).round() as i64 as u64;
+    if let Some(item) = item_pose {
+        key ^= (f64::from(item.spin_rad) * 4096.0).round() as i64 as u64;
+    }
+    key = key.wrapping_mul(FNV1A64_PRIME);
+    if cache.entity_meshes.get(&eid).is_none_or(|(k, _)| *k != key) {
+        let mut mesh = build_entity_rig_mesh_with_pose(spec, pose);
+        mesh.affine(orientation, [0.0; 3], [0.0; 3]);
+        cache.entity_meshes.insert(eid, (key, mesh));
+    }
+    let tint = live_entity_tint_interpolated(spec, sample.hurt_ticks);
     let origin = [
         sample.position[0] as f32,
         sample.position[1] as f32,
@@ -18396,13 +18329,11 @@ mod tests {
         assert_eq!(directional_shadow_light_env_value(false), "0");
     }
 
-    /// The 2D glint overlay emits a subtle non-zero shimmer over an
-    /// enchanted stack while enabled, and `None` when the switch is off
-    /// or the stack carries no foil — `enchantments`/`stored_enchantments`
-    /// need a non-empty VarInt count, `enchantment_glint_override` a set
-    /// byte.
+    /// The 2D slot lane carries no glint of its own — vanilla composites the
+    /// foil over the item geometry — so the only predicate left is the shared
+    /// foil check every other lane reads.
     #[test]
-    fn enchant_glint_overlay_is_subtle_shimmer_only_when_enabled_and_enchanted() {
+    fn the_2d_slot_lane_no_longer_invents_a_glint_colour() {
         fn stack(patch: Option<(i32, Vec<u8>)>) -> ItemStackComponents {
             ItemStackComponents {
                 count: 1,
@@ -18420,53 +18351,94 @@ mod tests {
             }
         }
 
-        let rect = UiRect::new(4, 6, 22, 22);
-        let enchanted = stack(Some((9, vec![1, 1, 1])));
-        let stored_enchanted = stack(Some((23, vec![1, 1, 1])));
-        let glint_override = stack(Some((18, vec![1])));
-        let empty_enchantments = stack(Some((9, vec![0, 1])));
-        let plain = stack(None);
-
-        // Enabled + enchanted: a FillRect at the slot with the pinned
-        // subtle alpha and the exact `enchantment_glint_rgb` tint at the
-        // slot's normalized center.
-        let cmd = enchant_glint_overlay_cmd(true, &enchanted, rect, 800, 600, 1.25)
-            .expect("enchanted stack must shimmer while enabled");
-        let expected = enchantment_glint_rgb([(4.0 + 11.0) / 800.0, (6.0 + 11.0) / 600.0], 1.25);
-        let channel = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
-        assert_eq!(
-            cmd,
-            UiCommand::FillRect {
-                rect,
-                color: UiColor::rgba(
-                    channel(expected[0]),
-                    channel(expected[1]),
-                    channel(expected[2]),
-                    GLINT_OVERLAY_ALPHA,
-                ),
-            }
-        );
-        let UiCommand::FillRect { color, .. } = cmd else {
-            unreachable!()
-        };
-        assert_eq!(color.a, GLINT_OVERLAY_ALPHA);
-        assert!(color.r > 0 || color.g > 0 || color.b > 0);
-
-        // Stored enchantments and the explicit override shimmer too.
-        assert!(enchant_glint_overlay_cmd(true, &stored_enchanted, rect, 800, 600, 0.5).is_some());
-        assert!(enchant_glint_overlay_cmd(true, &glint_override, rect, 800, 600, 0.5).is_some());
-
-        // Disabled, unenchanted, and empty-list stacks emit nothing.
-        assert!(enchant_glint_overlay_cmd(false, &enchanted, rect, 800, 600, 1.25).is_none());
-        assert!(enchant_glint_overlay_cmd(true, &plain, rect, 800, 600, 1.25).is_none());
-        assert!(
-            enchant_glint_overlay_cmd(true, &empty_enchantments, rect, 800, 600, 1.25).is_none()
-        );
+        assert!(crate::live_session::item_stack_has_foil(&stack(Some((9, vec![1, 1, 1])))));
+        assert!(crate::live_session::item_stack_has_foil(&stack(Some((23, vec![1, 1, 1])))));
+        assert!(crate::live_session::item_stack_has_foil(&stack(Some((18, vec![1])))));
+        assert!(!crate::live_session::item_stack_has_foil(&stack(Some((9, vec![0, 1])))));
+        assert!(!crate::live_session::item_stack_has_foil(&stack(None)));
+        assert!(!crate::live_session::item_stack_has_foil(&stack(Some((18, vec![0])))));
     }
 
     /// Test-local `add_entity` wire path — mirrors the live_session
     /// fixture so entity/BER staging tests exercise the real session
     /// tracker instead of poking private maps.
+    /// TR-7: `push_equipment_overlays` only ever ran from a test fixture
+    /// because the appearance query shipped `EntityEquipmentSlots::default()`.
+    /// The four vanilla armor slots now reach the query as decoded facts.
+    #[test]
+    fn the_appearance_query_carries_decoded_equipment() {
+        use megu_client::protocol::{
+            ClientPlayEvent, ItemComponentPatch, ItemStackComponents, PlayEvent,
+            encode_item_stack_components,
+        };
+        let mut live = LiveSession::offline_with_null_audio();
+        // A zombie wearing a dyed, glinting diamond chestplate and plain boots.
+        window_test_add_entity(&mut live, 60, 124, [0.0, 64.0, 0.0]);
+        let spec = *live.entity_rig(60).unwrap();
+        // The appearance key the cache holds while nothing is equipped.
+        let bare_key = entity_appearance_cache_key(&live, 60, spec, live.world.entities.get(&60), 0);
+        let item = |name: &str| {
+            megu_proto::table::ProtocolTable::v767_builtin()
+                .registry_id("minecraft:item", name)
+                .unwrap() as i32
+        };
+        let chestplate = ItemStackComponents {
+            count: 1,
+            item_id: item("minecraft:diamond_chestplate"),
+            added: vec![
+                ItemComponentPatch {
+                    type_id: 18, // minecraft:enchantment_glint_override
+                    data: vec![1],
+                },
+                ItemComponentPatch {
+                    type_id: 24, // minecraft:dyed_color: rgb + show_in_tooltip
+                    data: vec![0x00, 0x40, 0x80, 0xc0, 0x01],
+                },
+            ],
+            removed: Vec::new(),
+        };
+        let boots = ItemStackComponents {
+            count: 1,
+            item_id: item("minecraft:iron_boots"),
+            added: Vec::new(),
+            removed: Vec::new(),
+        };
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::SetEquipment {
+            eid: 60,
+            entries: vec![
+                megu_client::protocol::EquipmentEntry {
+                    slot: 4,
+                    item_wire: encode_item_stack_components(&chestplate).unwrap(),
+                },
+                megu_client::protocol::EquipmentEntry {
+                    slot: 2,
+                    item_wire: encode_item_stack_components(&boots).unwrap(),
+                },
+            ],
+        }))
+        .unwrap();
+
+        let spec = *live.entity_rig(60).unwrap();
+        let dressed = entity_appearance_cache_key(&live, 60, spec, live.world.entities.get(&60), 0);
+        assert_ne!(
+            dressed, bare_key,
+            "arriving equipment re-resolves the frame instead of keeping the bare stack"
+        );
+        let tracked = live.world.entities.get(&60);
+        let query = entity_appearance_query(&live, 60, spec, tracked);
+        let chest = query.equipment.chest.expect("chestplate reaches the query");
+        assert_eq!(chest.item_name, "minecraft:diamond_chestplate");
+        assert!(chest.glint, "the glint override travels as a fact");
+        let tint = chest.tint.expect("the dye component travels as a fact");
+        assert!((tint[0] - 64.0 / 255.0).abs() < 1e-6);
+        assert!((tint[1] - 128.0 / 255.0).abs() < 1e-6);
+        let feet = query.equipment.feet.as_ref().expect("boots reach the query");
+        assert_eq!(feet.item_name, "minecraft:iron_boots");
+        assert!(!feet.glint);
+        assert!(query.equipment.head.is_none());
+        assert!(query.equipment.legs.is_none());
+    }
+
     fn window_test_add_entity(live: &mut LiveSession, eid: i32, entity_type: i32, pos: [f64; 3]) {
         use megu_client::protocol::{ClientPlayEvent, PlayEvent};
         live.apply_event(ClientPlayEvent::Play(PlayEvent::AddEntity {
@@ -18703,7 +18675,6 @@ mod tests {
                 &live,
                 &mut cache,
                 &mut refs,
-                false,
                 None,
                 61,
                 spec,
@@ -18787,7 +18758,6 @@ mod tests {
                 &live,
                 &mut cache,
                 &mut refs,
-                false,
                 None,
                 70,
                 spec,
@@ -18829,15 +18799,16 @@ mod tests {
         assert!(stack.iter().all(|(eid, _, _, light)| *eid == 70 && *light == (0, 15)));
     }
 
-    /// The `enchantment_glint` toggle decides whether a staged entity's
-    /// tint picks up the 3D shimmer: enchanted drops shimmer while on
-    /// and fall back to the deterministic per-entity hue while off.
+    /// The glint is **not** an albedo rewrite.
+    ///
+    /// Vanilla draws the foil over the item quads or the armor mesh, so a
+    /// staged entity keeps its deterministic per-entity tint whatever its
+    /// hands or drops carry; the drop is still staged exactly once per count
+    /// layer.
     #[test]
-    fn staged_entity_glint_follows_enchantment_glint_gate() {
+    fn staged_entity_tint_does_not_carry_the_glint() {
         use megu_client::protocol::{ClientPlayEvent, PlayEvent, write_varint};
         let mut live = LiveSession::offline_with_null_audio();
-        // Dropped enchanted stack: `minecraft:item` (type 58) carrying a
-        // component-patched slot at metadata index 8.
         window_test_add_entity(&mut live, 40, 58, [0.0, 64.0, 0.0]);
         let item_id = megu_proto::table::ProtocolTable::v767_builtin()
             .registry_id("minecraft:item", "minecraft:diamond_sword")
@@ -18845,11 +18816,11 @@ mod tests {
         let mut item_meta = vec![8u8, 7];
         item_meta.extend_from_slice(&{
             let mut wire = Vec::new();
-            write_varint(&mut wire, 1); // stack count
+            write_varint(&mut wire, 1);
             write_varint(&mut wire, item_id);
-            write_varint(&mut wire, 1); // added component count
-            write_varint(&mut wire, 0); // removed component count
-            write_varint(&mut wire, 9); // enchantments component id
+            write_varint(&mut wire, 1);
+            write_varint(&mut wire, 0);
+            write_varint(&mut wire, 9); // minecraft:enchantments
             wire.extend_from_slice(&[1, 0x1d, 0x05, 0x00]);
             wire
         });
@@ -18859,67 +18830,26 @@ mod tests {
             raw_entries: item_meta,
         }))
         .unwrap();
-        assert!(live.entity_enchanted_item_glint(40));
-
         let spec = *live.entity_rig(40).unwrap();
         let tracked = live.world.entities.get(&40);
-        let pos = [0.0, 64.0, 0.0];
         let mut cache = LiveEntityRenderCache::default();
         let mut refs = Vec::new();
         stage_live_entity(
             &live,
             &mut cache,
             &mut refs,
-            false,
             None,
             40,
             spec,
-            pos,
+            [0.0, 64.0, 0.0],
             tracked,
             0.05,
         );
-        let base = refs[0].2;
-        assert_eq!(base, live_entity_tint(spec, tracked));
-
-        let mut refs = Vec::new();
-        stage_live_entity(
-            &live,
-            &mut cache,
-            &mut refs,
-            true,
-            None,
-            40,
-            spec,
-            pos,
-            tracked,
-            0.05,
-        );
-        let glinted = refs[0].2;
-        assert_ne!(
-            glinted, base,
-            "enchanted drop must shimmer while the toggle is on"
-        );
-
-        // A plain unenchanted drop keeps the base tint either way.
-        window_test_add_entity(&mut live, 41, 58, [1.0, 64.0, 0.0]);
-        let spec41 = *live.entity_rig(41).unwrap();
-        let mut refs = Vec::new();
-        stage_live_entity(
-            &live,
-            &mut cache,
-            &mut refs,
-            true,
-            None,
-            41,
-            spec41,
-            [1.0, 64.0, 0.0],
-            live.world.entities.get(&41),
-            0.05,
-        );
-        assert_eq!(
-            refs[0].2,
-            live_entity_tint(spec41, live.world.entities.get(&41)),
-            "unenchanted drop must never shimmer"
+        assert!(!refs.is_empty(), "the drop must still stage");
+        let base = live_entity_tint(spec, tracked);
+        assert!(
+            refs.iter().all(|(_, _, tint, _)| *tint == base),
+            "an enchanted drop must not recolour the entity mesh"
         );
     }
 
@@ -18961,7 +18891,6 @@ mod tests {
                 &live,
                 &mut cache,
                 &mut refs,
-                false,
                 None,
                 eid,
                 spec,
@@ -19264,12 +19193,12 @@ mod tests {
             count: 1,
             item_id: 840,
             added: vec![
-                ItemComponentPatch {
+                megu_client::protocol::ItemComponentPatch {
                     // 1561 as a protocol varint: 0x99 (0x19 | continue), 0x0c.
                     type_id: 2,
                     data: vec![0x99, 0x0c],
                 },
-                ItemComponentPatch {
+                megu_client::protocol::ItemComponentPatch {
                     type_id: 3,
                     data: vec![10],
                 },
@@ -19309,7 +19238,7 @@ mod tests {
             ItemStackComponents {
                 count: 4,
                 item_id: 840,
-                added: vec![ItemComponentPatch {
+                added: vec![megu_client::protocol::ItemComponentPatch {
                     // `max_damage` (type 2) as a protocol varint.
                     type_id: 2,
                     data: vec![0x99, 0x0c],

@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::gpu_texture::{create_srgb_color_texture, pixel_art_sampler, write_rgba8_subresource};
+use crate::gpu_texture::{
+    create_srgb_color_texture, linear_color_sampler, pixel_art_sampler, write_rgba8_subresource,
+};
 use crate::held_item_model::{
     HeldItemModel, HeldItemModelIndex, HeldModelBox, HeldModelKind, HeldSideElement, HeldSideFace,
     ItemDisplayTransform, MODEL_UNITS_PER_BLOCK,
@@ -250,14 +252,18 @@ struct ViewmodelUniforms {
     projection: mat4x4<f32>,
     uv_rect: vec4<f32>,
     light_color: vec4<f32>,
+    // x = glint enabled, yzw unused.
     glint_time: vec4<f32>,
     texture_state: vec4<f32>,
+    // Vanilla glint texture matrix: xy translation, z scale, w GlintAlpha.
+    glint_matrix: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> uniforms: ViewmodelUniforms;
 @group(0) @binding(1) var surface_texture: texture_2d<f32>;
 @group(0) @binding(2) var surface_sampler: sampler;
 @group(0) @binding(3) var glint_texture: texture_2d<f32>;
+@group(0) @binding(4) var glint_sampler: sampler;
 
 struct VertexInput {
     @location(0) position: vec3<f32>,
@@ -295,17 +301,27 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     }
     let glint_strength = uniforms.glint_time.x;
     if (glint_strength > 0.0) {
-        let time_secs = uniforms.glint_time.y;
-        let glint_scroll = vec2<f32>(time_secs * 0.135, time_secs * -0.087);
-        let glint_uv = fract(in.uv * vec2<f32>(3.0, 3.0) + glint_scroll);
-        let glint_sample = textureSample(glint_texture, surface_sampler, glint_uv);
+        // Vanilla `setupGlintTexturing` matrix: the CPU put
+        // `T(-f, f1) * Rz(0.17453292) * S(scale)` in `glint_matrix.xyz`, so the
+        // shader only rolls and scales the item UV and applies the scroll.
+        let glint_scale = uniforms.glint_matrix.z;
+        let roll = vec2<f32>(0.98480775, 0.17364818); // Rz(10 deg)
+        let rolled = vec2<f32>(
+            in.uv.x * roll.x - in.uv.y * roll.y,
+            in.uv.x * roll.y + in.uv.y * roll.x,
+        ) * glint_scale;
+        let glint_uv = rolled + uniforms.glint_matrix.xy;
+        let glint_sample = textureSample(glint_texture, glint_sampler, glint_uv);
         let glint_texel = glint_sample * uniforms.texture_state.y;
-        let shimmer = 0.72 + 0.28 * sin(time_secs * 7.0 + in.uv.x * 9.0 + in.uv.y * 5.0);
-        let glint_alpha = clamp(glint_texel.a * glint_strength * shimmer * 0.78, 0.0, 1.0);
-        color = vec4<f32>(
-            mix(color.rgb, glint_texel.rgb, vec3<f32>(glint_alpha, glint_alpha, glint_alpha)),
-            color.a
-        );
+        // `rendertype_glint.fsh` discards below 0.1; the blend is
+        // `SRC_COLOR, ONE`, i.e. the glint adds its own colour squared.
+        if (glint_texel.a >= 0.1) {
+            let fade = uniforms.glint_matrix.w;
+            color = vec4<f32>(
+                color.rgb + glint_texel.rgb * glint_texel.rgb * fade,
+                color.a,
+            );
+        }
     }
     return color;
 }
@@ -612,6 +628,7 @@ struct ViewmodelUniforms {
     light_color: [f32; 4],
     glint_time: [f32; 4],
     texture_state: [f32; 4],
+    glint_matrix: [f32; 4],
 }
 
 const VIEWMODEL_ATTRS: [wgpu::VertexAttribute; 3] = [
@@ -652,6 +669,7 @@ pub struct FirstPersonViewmodelPass {
     glint_texture: wgpu::Texture,
     glint_view: wgpu::TextureView,
     sampler: wgpu::Sampler,
+    glint_sampler: wgpu::Sampler,
     vertices: [ViewmodelVertex; VIEWMODEL_MAX_VERTICES],
     indices: [u16; VIEWMODEL_MAX_INDICES],
     surface_texture_size: (u32, u32),
@@ -708,6 +726,12 @@ impl FirstPersonViewmodelPass {
                         view_dimension: wgpu::TextureViewDimension::D2,
                         multisampled: false,
                     },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
             ],
@@ -796,6 +820,9 @@ impl FirstPersonViewmodelPass {
             create_srgb_color_texture(device, "first-person-viewmodel-glint", 1, 1, 1);
         let glint_view = glint_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let sampler = device.create_sampler(&pixel_art_sampler(wgpu::AddressMode::Repeat));
+        // Vanilla creates both glint textures with `TextureStateShard(loc, true,
+        // false)`: linear magnification, no mip chain, repeat.
+        let glint_sampler = device.create_sampler(&linear_color_sampler(wgpu::AddressMode::Repeat));
         let surface_bind_group = make_bind_group(
             device,
             &bind_group_layout,
@@ -803,6 +830,7 @@ impl FirstPersonViewmodelPass {
             &surface_view,
             &sampler,
             &glint_view,
+            &glint_sampler,
         );
         let arm_skin_bind_group = make_bind_group(
             device,
@@ -811,6 +839,7 @@ impl FirstPersonViewmodelPass {
             &arm_skin_texture.create_view(&wgpu::TextureViewDescriptor::default()),
             &sampler,
             &glint_view,
+            &glint_sampler,
         );
         Self {
             pipeline,
@@ -826,6 +855,7 @@ impl FirstPersonViewmodelPass {
             glint_texture,
             glint_view,
             sampler,
+            glint_sampler,
             vertices: [ViewmodelVertex::ZERO; VIEWMODEL_MAX_VERTICES],
             indices: [0; VIEWMODEL_MAX_INDICES],
             surface_texture_size: (1, 1),
@@ -908,6 +938,7 @@ impl FirstPersonViewmodelPass {
                 .create_view(&wgpu::TextureViewDescriptor::default()),
             &self.sampler,
             &self.glint_view,
+            &self.glint_sampler,
         );
     }
 
@@ -1078,7 +1109,7 @@ impl FirstPersonViewmodelPass {
             aspect,
             light_rgb,
             uv_rect.filter(|_| !bare_arm),
-            enchanted && !bare_arm,
+            held_item_glint_enabled(enchanted && !bare_arm, held_model.as_deref()),
             time_secs,
             bare_arm || self.surface_loaded,
             !bare_arm && self.glint_loaded,
@@ -1128,6 +1159,7 @@ impl FirstPersonViewmodelPass {
             &self.surface_view,
             &self.sampler,
             &self.glint_view,
+            &self.glint_sampler,
         );
     }
 
@@ -1850,14 +1882,6 @@ fn build_hand_geometry(
     })
 }
 
-pub fn enchanted_glint_uv_offset(time_secs: f32) -> [f32; 2] {
-    let time_secs = finite_or(time_secs, 0.0);
-    [
-        fract_positive(time_secs * 0.135),
-        fract_positive(time_secs * -0.087),
-    ]
-}
-
 fn held_color(vm: &FirstPersonViewmodel) -> [f32; 4] {
     let rgb = vm.held_color_rgb.map(|channel| {
         if channel.is_finite() {
@@ -2037,6 +2061,16 @@ fn generated_item_strip(element: &HeldSideElement, origin: [f32; 3]) -> ([[f32; 
     (corners, element.uv)
 }
 
+/// `ItemRenderer.render`'s foil gate.
+///
+/// A `builtin/entity` model is drawn by
+/// `BlockEntityWithoutLevelRenderer.renderByItem` and returns **before** the
+/// foil branch, so a shield, trident, banner or chest never glints however it
+/// is enchanted — not in the hand, not in a slot.
+fn held_item_glint_enabled(enchanted: bool, model: Option<&HeldItemModel>) -> bool {
+    enchanted && !model.is_some_and(|model| model.block_entity_model)
+}
+
 fn make_uniforms(
     aspect: f32,
     light_rgb: [f32; 3],
@@ -2056,6 +2090,12 @@ fn make_uniforms(
     let uv_rect = uv_rect
         .filter(|rect| rect.iter().all(|v| v.is_finite()))
         .unwrap_or([0.0, 0.0, 1.0, 1.0]);
+    // `setupGlintTexturing`: the scroll comes from the wall clock scaled by
+    // `Options.glintSpeed`, and the translation is `(-f, +f1)`.
+    let scroll = megu_client_mesh::glint::glint_scroll(
+        (finite_or(time_secs, 0.0).max(0.0) * 1000.0) as u64,
+        megu_client_mesh::glint::DEFAULT_GLINT_SPEED,
+    );
     ViewmodelUniforms {
         projection: viewmodel_projection(aspect),
         uv_rect,
@@ -2067,6 +2107,15 @@ fn make_uniforms(
             0.0,
         ],
         texture_state: [f32::from(surface_loaded), f32::from(glint_loaded), 0.0, 0.0],
+        glint_matrix: [
+            -scroll[0],
+            scroll[1],
+            megu_client_mesh::glint::GlintVariant::Item.scale(),
+            megu_client_mesh::glint::glint_fade(
+                megu_client_mesh::glint::DEFAULT_GLINT_STRENGTH,
+                1.0,
+            ),
+        ],
     }
 }
 
@@ -2126,6 +2175,7 @@ fn make_bind_group(
     surface_view: &wgpu::TextureView,
     sampler: &wgpu::Sampler,
     glint_view: &wgpu::TextureView,
+    glint_sampler: &wgpu::Sampler,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("first-person-viewmodel-bind-group"),
@@ -2147,6 +2197,10 @@ fn make_bind_group(
                 binding: 3,
                 resource: wgpu::BindingResource::TextureView(glint_view),
             },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::Sampler(glint_sampler),
+            },
         ],
     })
 }
@@ -2165,10 +2219,6 @@ fn finite_or(value: f32, fallback: f32) -> f32 {
 
 fn unit_interval(value: f32) -> f32 {
     finite_or(value, 0.0).clamp(0.0, 1.0)
-}
-
-fn fract_positive(value: f32) -> f32 {
-    value - value.floor()
 }
 
 #[cfg(test)]
@@ -2830,6 +2880,7 @@ mod tests {
             side_elements,
             firstperson_right: None,
             firstperson_left: None,
+            block_entity_model: false,
         }
     }
 
@@ -2841,6 +2892,15 @@ mod tests {
             side_elements: None,
             firstperson_right: None,
             firstperson_left: None,
+            block_entity_model: false,
+        }
+    }
+
+    /// A `builtin/entity` model: drawn by a BER, never by the foil pass.
+    fn block_entity_model() -> HeldItemModel {
+        HeldItemModel {
+            block_entity_model: true,
+            ..solid_model()
         }
     }
 
@@ -2884,6 +2944,62 @@ mod tests {
             *uv = vertices[quad * 4 + slot].uv;
         }
         uvs
+    }
+
+    /// GL-6: a `builtin/entity` model is drawn by a BER and returns before the
+    /// foil branch, so it must never take the glint — while an ordinary item
+    /// model still does.
+    #[test]
+    fn builtin_entity_models_never_glint() {
+        assert!(held_item_glint_enabled(true, None));
+        assert!(held_item_glint_enabled(true, Some(&solid_model())));
+        assert!(held_item_glint_enabled(
+            true,
+            Some(&generated_model(None))
+        ));
+        assert!(!held_item_glint_enabled(true, Some(&block_entity_model())));
+        assert!(!held_item_glint_enabled(
+            false,
+            Some(&generated_model(None))
+        ));
+    }
+
+    /// The pass now feeds the shader the vanilla texturing matrix instead of
+    /// an invented scroll: 8.0 for items, `GlintAlpha` from the shipped
+    /// 0.75 default, and `(-f, +f1)` from `setupGlintTexturing`.
+    #[test]
+    fn the_glint_uniforms_carry_the_vanilla_matrix() {
+        let uniforms = make_uniforms(
+            16.0 / 9.0,
+            [1.0; 3],
+            None,
+            true,
+            0.0,
+            true,
+            true,
+        );
+        assert_eq!(
+            uniforms.glint_matrix[2],
+            megu_client_mesh::glint::GlintVariant::Item.scale()
+        );
+        assert!((uniforms.glint_matrix[3] - 0.75).abs() < 1e-6);
+        assert_eq!(uniforms.glint_matrix[0], 0.0);
+        assert_eq!(uniforms.glint_matrix[1], 0.0);
+        // Half of the U period advances the translation by -0.5; the V phase
+        // keeps its own (faster) period.
+        let half_u = megu_client_mesh::glint::GLINT_U_PERIOD_MILLIS as f32 / 2.0
+            / (megu_client_mesh::glint::DEFAULT_GLINT_SPEED * 8.0)
+            / 1000.0;
+        let advanced = make_uniforms(
+            16.0 / 9.0,
+            [1.0; 3],
+            None,
+            true,
+            half_u,
+            true,
+            true,
+        );
+        assert!((advanced.glint_matrix[0] + 0.5).abs() < 1e-4);
     }
 
     #[test]

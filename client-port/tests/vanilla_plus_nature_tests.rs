@@ -671,11 +671,15 @@ fn wind_sway_wgsl_snippet_is_well_formed() {
 }
 
 // ---------------------------------------------------------------------------
-// Emissive mob eyes
+// Emissive mob hints are mod-provided only
 // ---------------------------------------------------------------------------
 
 #[test]
-fn emissive_mob_eyes_table() {
+fn a_vanilla_mob_name_carries_no_emissive_hint() {
+    // Vanilla eye layers are `EyesLayer` render types owned by
+    // `entity_appearance`; nothing in the nature lane may re-declare them.
+    let mut reg = NatureModRegistry::new();
+    let config = enabled_config();
     for id in [
         "enderman",
         "spider",
@@ -688,38 +692,21 @@ fn emissive_mob_eyes_table() {
         "allay",
         "magma_cube",
     ] {
-        let hint =
-            emissive_mob_feature(id).unwrap_or_else(|| panic!("expected emissive hint for {id}"));
-        for c in hint.rgb {
-            assert!((0.0..=1.0).contains(&c));
-        }
-        assert!((0.0..=1.0).contains(&hint.intensity));
+        assert!(
+            emissive_mob_hint_with_registry(id, &config, &reg).is_none(),
+            "{id} must glow from its own vanilla layer, not a name table"
+        );
     }
-
-    // Namespaced ids resolve identically.
-    assert_eq!(
-        emissive_mob_feature("minecraft:enderman"),
-        emissive_mob_feature("enderman")
+    // A mod can still register one, and only then does it resolve.
+    reg.register_mod_emissive_mob(
+        "enderman",
+        MobEmissiveHint {
+            feature: MobEmissiveFeature::Eyes,
+            rgb: [0.5; 3],
+            intensity: 0.5,
+        },
     );
-
-    for id in ["cow", "villager", "minecraft:sheep", "zombie_piglin"] {
-        assert!(emissive_mob_feature(id).is_none(), "{id} must not glow");
-    }
-}
-
-#[test]
-fn emissive_mob_eyes_respect_config() {
-    let config = VanillaPlusNatureConfig::default();
-    assert!(emissive_mob_hint(&config, "enderman").is_none());
-
-    let config = enabled_config();
-    assert!(emissive_mob_hint(&config, "enderman").is_some());
-
-    let config = VanillaPlusNatureConfig {
-        emissive_mob_eyes: false,
-        ..enabled_config()
-    };
-    assert!(emissive_mob_hint(&config, "enderman").is_none());
+    assert!(emissive_mob_hint_with_registry("enderman", &config, &reg).is_some());
 }
 
 // ---------------------------------------------------------------------------
@@ -1086,13 +1073,12 @@ fn mod_emissive_registry_extends_overrides_and_respects_config() {
     );
     assert!(emissive_mob_hint_with_registry("ars_nouveau:starbuncle", &config, &reg).is_some());
 
-    // Vanilla fallback still resolves untouched mobs.
-    assert_eq!(
-        emissive_mob_hint_with_registry("minecraft:enderman", &config, &reg),
-        emissive_mob_feature("enderman")
+    // A vanilla id resolves nothing until a mod registers it.
+    assert!(
+        emissive_mob_hint_with_registry("minecraft:enderman", &config, &reg).is_none()
     );
 
-    // A registry entry overrides the vanilla table for the same id.
+    // A registry entry is the only source of a hint for one id.
     let custom = MobEmissiveHint {
         feature: MobEmissiveFeature::BodyGlow,
         rgb: [0.10, 1.00, 0.40],

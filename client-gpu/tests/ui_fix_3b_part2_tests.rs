@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
 use megu_client::protocol::{ItemComponentPatch, ItemStackComponents};
-use megu_client_gpu::window::{stack_shows_enchant_glint, vanilla_creative_catalog};
+use megu_client_gpu::live_session::item_stack_has_foil;
+use megu_client_gpu::window::vanilla_creative_catalog;
 use megu_ui::gameplay_screens::BookEditorState;
 
 #[test]
@@ -37,7 +38,7 @@ fn explicit_false_glint_override_suppresses_enchantments() {
         ],
         removed: Vec::new(),
     };
-    assert!(!stack_shows_enchant_glint(&stack));
+    assert!(!item_stack_has_foil(&stack));
 }
 
 #[test]

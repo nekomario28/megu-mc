@@ -2133,67 +2133,32 @@ fn megu_wind_sway_banner(local_pos: vec3<f32>, block_phase: f32, time_sec: f32,
 "#;
 
 // ---------------------------------------------------------------------------
-// Minimal emissive mob eyes
+// Mod-provided emissive mob hints
 // ---------------------------------------------------------------------------
 
-/// Which naturally-glowing vanilla feature the hint applies to.
+/// Which glowing feature a mod-registered hint applies to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MobEmissiveFeature {
-    /// Eye glow mask only (enderman, spiders, phantom, drowned).
+    /// Eye glow mask only.
     Eyes,
-    /// Flame rods / burning core (blaze, magma cube).
+    /// Flame rods / burning core.
     FlameOrCore,
-    /// Full soft body glow (glow squid, allay).
+    /// Full soft body glow.
     BodyGlow,
 }
 
 /// A subtle emissive tint for one mob feature: colour plus `0..=1`
 /// intensity. Purely a glow-mask hint — no geometry, rig or UV change.
+///
+/// Hints come from [`NatureModRegistry::registered_emissive_mob`] only. The
+/// vanilla eye layers are `EyesLayer` render types owned by
+/// `crate::entity_appearance`; a name-keyed vanilla table here would be both a
+/// hardcoded content list and a second owner for the same fact.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MobEmissiveHint {
     pub feature: MobEmissiveFeature,
     pub rgb: [f32; 3],
     pub intensity: f32,
-}
-
-/// Maps vanilla mobs with naturally glowing features to a subtle emissive
-/// hint. `entity_id` may be namespaced (`"minecraft:enderman"`); only the
-/// path component is matched. Returns `None` for everything else — the table
-/// is intentionally minimal.
-pub fn emissive_mob_feature(entity_id: &str) -> Option<MobEmissiveHint> {
-    let path = resource_path(entity_id);
-    let hint = |feature, rgb, intensity| {
-        Some(MobEmissiveHint {
-            feature,
-            rgb,
-            intensity,
-        })
-    };
-    match path {
-        "enderman" => hint(MobEmissiveFeature::Eyes, [0.72, 0.28, 0.88], 0.85),
-        "spider" | "cave_spider" => hint(MobEmissiveFeature::Eyes, [0.90, 0.10, 0.08], 0.70),
-        "phantom" => hint(MobEmissiveFeature::Eyes, [0.62, 0.88, 0.72], 0.60),
-        "drowned" => hint(MobEmissiveFeature::Eyes, [0.20, 0.80, 0.80], 0.55),
-        "blaze" => hint(MobEmissiveFeature::FlameOrCore, [1.00, 0.60, 0.10], 0.90),
-        "magma_cube" => hint(MobEmissiveFeature::FlameOrCore, [1.00, 0.35, 0.05], 0.80),
-        "warden" => hint(MobEmissiveFeature::FlameOrCore, [0.20, 0.90, 0.85], 0.80),
-        "glow_squid" => hint(MobEmissiveFeature::BodyGlow, [0.30, 0.90, 0.85], 0.70),
-        "allay" => hint(MobEmissiveFeature::BodyGlow, [0.55, 0.80, 1.00], 0.50),
-        _ => None,
-    }
-}
-
-/// Config-aware wrapper around [`emissive_mob_feature`]: returns `None`
-/// unless `config.enabled && config.emissive_mob_eyes`.
-pub fn emissive_mob_hint(
-    config: &VanillaPlusNatureConfig,
-    entity_id: &str,
-) -> Option<MobEmissiveHint> {
-    if config.enabled && config.emissive_mob_eyes {
-        emissive_mob_feature(entity_id)
-    } else {
-        None
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2792,11 +2757,9 @@ pub fn classify_mod_biome_ambience(facts: &ModBiomeFacts) -> BiomeAmbienceProfil
     }
 }
 
-/// Registry-aware wrapper around [`emissive_mob_feature`]: returns `None`
-/// unless `config.enabled && config.emissive_mob_eyes`, then checks the
-/// [`NatureModRegistry`] (exact id first, then bare path) before the vanilla
-/// table — so a mod can both add its own glowing mobs and override a vanilla
-/// tint. Glow mask only, zero geometry changes either way.
+/// Registry-only emissive hint: `None` unless `config.enabled &&
+/// config.emissive_mob_eyes`, and then only for an id the loaded mods
+/// registered. Glow mask only, zero geometry changes either way.
 pub fn emissive_mob_hint_with_registry(
     entity_id: &str,
     config: &VanillaPlusNatureConfig,
@@ -2806,7 +2769,6 @@ pub fn emissive_mob_hint_with_registry(
         return None;
     }
     reg.registered_emissive_mob(entity_id)
-        .or_else(|| emissive_mob_feature(entity_id))
 }
 
 /// Atmosphere-gated variant of [`generate_layered_voxel_clouds`]: returns an
