@@ -2843,6 +2843,17 @@ impl VolumetricLightPass {
         (self.half_width, self.half_height)
     }
 
+    /// The `rgba16float` intermediate the raymarch writes (`@binding(3)`)
+    /// and the bilateral upsample reads (`@binding(1)`).
+    ///
+    /// The pass owns the texture rather than relying on the view to keep it
+    /// alive, so the attachment's format and half-res extent stay this
+    /// pass's contract; exposing it lets diagnostics and GPU tests assert
+    /// what was actually allocated without encoding a frame.
+    pub fn scatter_texture(&self) -> &wgpu::Texture {
+        &self.scatter
+    }
+
     /// Dispatch counters proving the GPU path actually ran (CV1: a quiet
     /// frame is not evidence the pass executed).
     pub fn dispatch_counts(&self) -> (u64, u64) {
@@ -3500,6 +3511,41 @@ mod tests {
             vanilla_verts.iter().all(|v| v.material_flags() == 0),
             "vanilla clouds must keep material flags 0",
         );
+    }
+
+    /// The intermediate is the pass's own `rgba16float` storage target at the
+    /// half-resolution the raymarch dispatches over — the pair
+    /// `VOLUMETRIC_RAYMARCH_WGSL` writes and `VOLUMETRIC_BILATERAL_UPSAMPLE_WGSL`
+    /// reads. A size or format mismatch here is a validation error at bind
+    /// time, so it is pinned rather than inferred from the encode path.
+    #[test]
+    fn volumetric_scatter_target_is_halfres_rgba16float() {
+        let Some(ctx) = crate::renderer::gpu_device_for_test(
+            megu_client_mesh::RenderBackendPreference::Auto,
+        ) else {
+            return;
+        };
+        let pass = VolumetricLightPass::new(
+            &ctx.device,
+            128,
+            64,
+            wgpu::TextureFormat::Rgba16Float,
+        );
+        assert_eq!(pass.half_size(), (64, 32));
+        let scatter = pass.scatter_texture();
+        assert_eq!(scatter.width(), 64);
+        assert_eq!(scatter.height(), 32);
+        assert_eq!(scatter.format(), wgpu::TextureFormat::Rgba16Float);
+        assert_eq!(scatter.depth_or_array_layers(), 1);
+        // Odd extents round up, so a 1px-wide viewport still marches 1px.
+        let odd = VolumetricLightPass::new(
+            &ctx.device,
+            3,
+            1,
+            wgpu::TextureFormat::Rgba16Float,
+        );
+        assert_eq!(odd.half_size(), (2, 1));
+        assert_eq!(odd.scatter_texture().width(), 2);
     }
 }
 

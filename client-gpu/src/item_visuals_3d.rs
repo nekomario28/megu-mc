@@ -1387,13 +1387,45 @@ fn skull_texture(layer: SkullLayer) -> &'static str {
 /// component data the id alone cannot carry; the base meshes are emitted and
 /// the texture id is the documented vanilla default for each.
 pub fn builtin_entity_mesh(item_id: &str) -> Option<Vec<EntityQuad<'static>>> {
-    let kind = builtin_entity_kind(item_id)?;
-    let name = item_id.strip_prefix("minecraft:").unwrap_or(item_id);
+    resolve_builtin_entity_item_mesh(item_id, None)
+}
+
+/// One-call live dispatch for the `builtin/entity` families: the geometry
+/// [`builtin_entity_mesh`] emits, plus the out-of-band colour a stack can
+/// carry.
+///
+/// `color_hint` is the `DyeColor` name the stack's components resolved — the
+/// `minecraft:dyed_color` a `shulker_box` stack keeps, or the dye a bed item
+/// was crafted with — and it wins over the colour the item id spells, so
+/// `minecraft:shulker_box` with a `light_blue` hint draws
+/// `entity/shulker/shulker_light_blue` instead of the undyed sheet. Families
+/// whose colour is not part of a texture name ignore it: banner, shield and
+/// decorated-pot geometry is one base layer, and their dye tint, pattern layers
+/// and sherd faces are component data this mesh does not carry.
+pub fn resolve_builtin_entity_item_mesh(
+    item_name: &str,
+    color_hint: Option<&str>,
+) -> Option<Vec<EntityQuad<'static>>> {
+    let kind = builtin_entity_kind(item_name)?;
+    let name = item_name.strip_prefix("minecraft:").unwrap_or(item_name);
+    let hint = color_hint
+        .map(|hint| {
+            hint.trim()
+                .trim_start_matches("minecraft:")
+                .to_ascii_lowercase()
+        })
+        .filter(|hint| !hint.is_empty());
+    let hint = hint.as_deref();
     Some(match kind {
         BuiltinEntityKind::Shield => shield_entity_mesh(false),
         BuiltinEntityKind::Trident => trident_entity_mesh(),
         BuiltinEntityKind::Chest(kind) => chest_entity_mesh(kind),
-        BuiltinEntityKind::Bed => bed_entity_mesh(name.strip_suffix("_bed").unwrap_or("white")),
+        BuiltinEntityKind::Bed => {
+            // `Bed` is only selected by the `_bed` suffix, so the strip always
+            // yields this item's own `DyeColor` name.
+            let name_color = name.strip_suffix("_bed").unwrap_or("white");
+            bed_entity_mesh(hint.unwrap_or(name_color))
+        }
         BuiltinEntityKind::Banner => banner_entity_mesh(),
         BuiltinEntityKind::Conduit => conduit_entity_mesh(),
         BuiltinEntityKind::DecoratedPot => decorated_pot_entity_mesh(
@@ -1406,21 +1438,29 @@ pub fn builtin_entity_mesh(item_id: &str) -> Option<Vec<EntityQuad<'static>>> {
             ],
         ),
         BuiltinEntityKind::ShulkerBox => {
-            let color = name.strip_suffix("_shulker_box").filter(|c| *c != name);
-            shulker_box_entity_mesh(color)
+            // `shulker_box` carries no colour: `strip_suffix` misses and the
+            // undyed sheet is the correct vanilla answer, not a fallback.
+            let name_color = name
+                .strip_suffix("_shulker_box")
+                .filter(|color| !color.is_empty());
+            shulker_box_entity_mesh(hint.or(name_color))
         }
         BuiltinEntityKind::Skull(layer) => {
-            let texture = match layer {
-                SkullLayer::Mob if name == "creeper_head" => "entity/creeper/creeper",
-                SkullLayer::Mob if name == "wither_skeleton_skull" => "entity/skeleton/wither_skeleton",
-                SkullLayer::Mob => "entity/skeleton/skeleton",
-                SkullLayer::Humanoid if name == "zombie_head" => "entity/zombie/zombie",
-                SkullLayer::Humanoid => skull_texture(layer),
-                _ => skull_texture(layer),
-            };
-            skull_entity_mesh(layer, texture)
+            skull_entity_mesh(layer, skull_texture_for_item(name, layer))
         }
     })
+}
+
+/// `SKIN_BY_TYPE` for the head item a skull block entity holds: the per-type
+/// `TextureMapping` overrides in `SkullBlockRenderer.render`, then the layer's
+/// default skin from [`skull_texture`].
+fn skull_texture_for_item(name: &str, layer: SkullLayer) -> &'static str {
+    match (layer, name) {
+        (SkullLayer::Mob, "creeper_head") => "entity/creeper/creeper",
+        (SkullLayer::Mob, "wither_skeleton_skull") => "entity/skeleton/wither_skeleton",
+        (SkullLayer::Humanoid, "zombie_head") => "entity/zombie/zombie",
+        _ => skull_texture(layer),
+    }
 }
 
 #[cfg(test)]
@@ -1694,5 +1734,162 @@ mod tests {
             .iter()
             .all(|q| q.texture == "entity/shield_base_nopattern"));
         assert!(builtin_entity_mesh("minecraft:dirt").is_none());
+    }
+
+    /// The live dispatch reaches every `builtin/entity` family
+    /// `renderByItem` branches on, and each family keeps the vanilla part count
+    /// and sheet the dedicated builder documents.
+    #[test]
+    fn resolve_builtin_entity_item_mesh_dispatches_every_ber_family() {
+        let mesh = |name: &str| {
+            resolve_builtin_entity_item_mesh(name, None)
+                .unwrap_or_else(|| panic!("{name} must resolve a builtin/entity mesh"))
+        };
+        let textured = |name: &str| {
+            let quads = mesh(name);
+            let texture = quads[0].texture.clone();
+            assert!(
+                quads.iter().all(|quad| quad.texture == texture),
+                "{name} must sample one sheet"
+            );
+            (quads.len(), texture)
+        };
+
+        assert_eq!(
+            textured("minecraft:shield"),
+            (2 * 6, "entity/shield_base_nopattern".into())
+        );
+        assert_eq!(textured("minecraft:trident"), (5 * 6, "entity/trident".into()));
+        assert_eq!(
+            textured("minecraft:chest"),
+            (3 * 6, "entity/chest/normal".into())
+        );
+        assert_eq!(
+            textured("minecraft:trapped_chest"),
+            (3 * 6, "entity/chest/trapped".into())
+        );
+        assert_eq!(
+            textured("minecraft:ender_chest"),
+            (3 * 6, "entity/chest/ender".into())
+        );
+        assert_eq!(textured("minecraft:red_bed"), (6 * 6, "entity/bed/red".into()));
+        assert_eq!(
+            textured("minecraft:blue_banner"),
+            (3 * 6, "entity/banner/base".into())
+        );
+        assert_eq!(textured("minecraft:conduit"), (6, "entity/conduit/base".into()));
+        assert_eq!(
+            textured("minecraft:white_shulker_box"),
+            (3 * 6, "entity/shulker/shulker_white".into())
+        );
+        assert_eq!(
+            textured("minecraft:shulker_box"),
+            (3 * 6, "entity/shulker/shulker".into())
+        );
+        // Skull families differ by layer and by the per-type skin override.
+        assert_eq!(
+            textured("minecraft:skeleton_skull"),
+            (6, "entity/skeleton/skeleton".into())
+        );
+        assert_eq!(
+            textured("minecraft:wither_skeleton_skull"),
+            (6, "entity/skeleton/wither_skeleton".into())
+        );
+        assert_eq!(
+            textured("minecraft:creeper_head"),
+            (6, "entity/creeper/creeper".into())
+        );
+        assert_eq!(
+            textured("minecraft:player_head"),
+            (2 * 6, "entity/player/wide/steve".into())
+        );
+        assert_eq!(
+            textured("minecraft:dragon_head"),
+            (7 * 6, "entity/enderdragon/dragon".into())
+        );
+
+        // The decorated pot is the one family with more than one sheet: the
+        // base cubes plus the four single-sided sherd walls, which fall back to
+        // the vanilla `DECORATED_POT_SIDE` pattern.
+        let pot = mesh("minecraft:decorated_pot");
+        assert_eq!(pot.len(), 28);
+        assert_eq!(
+            pot.iter()
+                .filter(|quad| quad.texture == "decorated_pot_base")
+                .count(),
+            24
+        );
+        assert_eq!(
+            pot.iter()
+                .filter(|quad| quad.texture == "decorated_pot_side")
+                .count(),
+            4
+        );
+
+        // A namespace-less registry name resolves identically, which is what
+        // the hotbar snapshot hands the live path.
+        assert_eq!(
+            resolve_builtin_entity_item_mesh("shield", None).unwrap().len(),
+            2 * 6
+        );
+    }
+
+    /// Ordinary items are not `builtin/entity` models: the caller must keep the
+    /// sprite/block path for them instead of drawing a BER mesh.
+    #[test]
+    fn resolve_builtin_entity_item_mesh_returns_none_for_regular_items() {
+        for name in [
+            "minecraft:diamond",
+            "minecraft:iron_ingot",
+            "minecraft:dirt",
+            "minecraft:white_wool",
+            "minecraft:wooden_sword",
+            // A banner *pattern* item is not the banner block's BER model.
+            "minecraft:creeper_banner_pattern",
+            "",
+        ] {
+            assert!(
+                resolve_builtin_entity_item_mesh(name, None).is_none(),
+                "{name} must not resolve a builtin/entity mesh"
+            );
+        }
+    }
+
+    /// The colour hint wins over the colour the item id spells, so a
+    /// component-dyed `shulker_box` reaches its own sheet, and a family whose
+    /// colour is not a texture name ignores the hint.
+    #[test]
+    fn resolve_builtin_entity_item_mesh_applies_the_color_hint() {
+        let dyed = resolve_builtin_entity_item_mesh("minecraft:shulker_box", Some("light_blue"))
+            .expect("dyed shulker box");
+        assert!(dyed
+            .iter()
+            .all(|quad| quad.texture == "entity/shulker/shulker_light_blue"));
+
+        // A bed's dye comes from the item id unless a hint overrides it.
+        let hinted = resolve_builtin_entity_item_mesh(
+            "minecraft:red_bed",
+            Some("minecraft:lime"),
+        )
+        .expect("lime bed");
+        assert!(hinted.iter().all(|quad| quad.texture == "entity/bed/lime"));
+        assert_eq!(
+            resolve_builtin_entity_item_mesh("minecraft:red_bed", None).unwrap()[0].texture,
+            "entity/bed/red"
+        );
+
+        // Blank hints are "no hint", not a colour named "".
+        assert_eq!(
+            resolve_builtin_entity_item_mesh("minecraft:shulker_box", Some("  ")).unwrap()[0]
+                .texture,
+            "entity/shulker/shulker"
+        );
+
+        // A conduit has one sheet; the hint must not invent a suffix.
+        let conduit = resolve_builtin_entity_item_mesh("minecraft:conduit", Some("red"))
+            .expect("conduit");
+        assert!(conduit
+            .iter()
+            .all(|quad| quad.texture == "entity/conduit/base"));
     }
 }

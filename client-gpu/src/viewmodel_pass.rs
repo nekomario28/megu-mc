@@ -14,7 +14,7 @@ use crate::held_item_model::{
     HeldItemModel, HeldItemModelIndex, HeldModelBox, HeldModelKind, HeldSideElement, HeldSideFace,
     ItemDisplayTransform, MODEL_UNITS_PER_BLOCK,
 };
-use crate::item_visuals_3d::third_person_hand_pose;
+use crate::item_visuals_3d::{resolve_builtin_entity_item_mesh, third_person_hand_pose};
 use crate::renderer::{FirstPersonUseKind, FirstPersonViewmodel};
 
 pub const VIEWMODEL_MAX_VERTICES: usize = 256;
@@ -1999,6 +1999,104 @@ pub fn build_offhand_viewmodel_geometry(
     )
 }
 
+/// Stage a `builtin/entity` held item for one hand in a single call.
+///
+/// Vanilla hands these items to
+/// `BlockEntityWithoutLevelRenderer.renderByItem` *inside* `ItemRenderer.render`,
+/// i.e. after `ItemRenderer.renderStatic` applied the model's `display`
+/// transform and its `translate(-0.5, -0.5, -0.5)`. The quads
+/// [`resolve_builtin_entity_item_mesh`] emits are in that same uncentred model
+/// space, so the only geometry work here is the centring shift vanilla does;
+/// their UVs are already per corner, and the foil branch is unreachable for
+/// these models (`held_item_glint_enabled` keeps the glint pass off them).
+///
+/// `model` supplies the item's own `display.firstperson_*` placement — the pass
+/// assets resolve in [`FirstPersonViewmodelPass::encode_hand`] — and [`None`]
+/// keeps the asset-free placement. `color_hint` is the `DyeColor` the stack
+/// resolved, forwarded to the resolver. The result is [`None`] when the hand is
+/// not drawn, when the held stack's item id is not a `builtin/entity` model, or
+/// when the transform produces a non-finite vertex; callers keep the sprite path
+/// in each of those cases, which is why this is a separate entry point rather
+/// than a branch inside [`build_hand_geometry`].
+pub fn stage_builtin_entity_held_item(
+    vm: &FirstPersonViewmodel,
+    model: Option<&HeldItemModel>,
+    color_hint: Option<&str>,
+    offhand: bool,
+    vertices: &mut [ViewmodelVertex],
+    indices: &mut [u16],
+) -> Option<ViewmodelGeometryInfo> {
+    let side = if offhand { HandSide::Off } else { HandSide::Main };
+    if !draws_hand(vm, side) {
+        return None;
+    }
+    let quads = resolve_builtin_entity_item_mesh(vm.held_item_name.as_deref()?, color_hint)?;
+    // The arm model only shapes the bare-arm cuboid, so `HeldItem` reuses the
+    // hand chain's item placement without it.
+    let transform = viewmodel_transform_chain_with(vm, ArmModel::Wide, offhand, model).compose();
+    let color = held_color(vm);
+    let mut writer = GeometryWriter {
+        vertices,
+        indices,
+        vertex_count: 0,
+        index_count: 0,
+    };
+    for quad in &quads {
+        if !writer.has_quad_capacity() {
+            // `VIEWMODEL_MAX_VERTICES` bounds every vanilla BER mesh (the
+            // largest, `decorated_pot`, is 28 quads), so reaching this is a
+            // caller-sized buffer, not a broken item.
+            break;
+        }
+        // `ItemRenderer.renderStatic` centres the model box before the BER
+        // draws into it, so the same shift applies to these quads.
+        let corners = quad.corners.map(|[x, y, z]| [x - 0.5, y - 0.5, z - 0.5]);
+        writer.append_uv_quad(corners, quad.uv, color);
+    }
+    if writer.vertex_count == 0 {
+        return None;
+    }
+    for vertex in &mut writer.vertices[..writer.vertex_count] {
+        vertex.position = transform.transform_point(vertex.position);
+        if !vertex.position.iter().all(|value| value.is_finite()) {
+            return None;
+        }
+    }
+    let transform = if offhand {
+        // The same mirror the hand geometry uses: vanilla writes the chain once
+        // and negates every X term for the left arm, so the exact left-hand
+        // transform is the mirrored right-hand one with the winding flipped.
+        for vertex in &mut writer.vertices[..writer.vertex_count] {
+            vertex.position[0] = -vertex.position[0];
+        }
+        for triangle in writer.indices[..writer.index_count].as_chunks_mut::<3>().0 {
+            triangle.swap(1, 2);
+        }
+        transform.mirrored_x()
+    } else {
+        transform
+    };
+    let mut pose = transform.summary_pose();
+    for value in pose
+        .translation
+        .iter_mut()
+        .chain(pose.rotation.iter_mut())
+        .chain(pose.scale.iter_mut())
+    {
+        if !value.is_finite() {
+            *value = 0.0;
+        }
+    }
+    Some(ViewmodelGeometryInfo {
+        // A BER item is drawn from model quads, never from block elements, so
+        // it is the `HeldItem` kind whatever `vm.is_block` guessed.
+        kind: ViewmodelGeometryKind::HeldItem,
+        vertex_count: writer.vertex_count,
+        index_count: writer.index_count,
+        pose,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_hand_geometry(
     vm: &FirstPersonViewmodel,
@@ -2130,17 +2228,26 @@ impl GeometryWriter<'_> {
         [u0, v0, u1, v1]: [f32; 4],
     ) {
         let uv = [[u0, v1], [u1, v1], [u1, v0], [u0, v0]];
+        let color = [
+            base_color[0] * shade,
+            base_color[1] * shade,
+            base_color[2] * shade,
+            base_color[3],
+        ];
+        self.append_uv_quad(corners, uv, color);
+    }
+
+    /// One quad whose per-corner UVs are already resolved — what a
+    /// `builtin/entity` mesh carries, since `ModelPart.Cube` bakes one UV per
+    /// vertex instead of a rect. Callers bound the buffers with
+    /// [`Self::has_quad_capacity`] first.
+    fn append_uv_quad(&mut self, corners: [[f32; 3]; 4], uv: [[f32; 2]; 4], color: [f32; 4]) {
         let base = self.vertex_count as u16;
         for (corner, uv) in corners.into_iter().zip(uv) {
             self.vertices[self.vertex_count] = ViewmodelVertex {
                 position: corner,
                 uv,
-                color: [
-                    base_color[0] * shade,
-                    base_color[1] * shade,
-                    base_color[2] * shade,
-                    base_color[3],
-                ],
+                color,
             };
             self.vertex_count += 1;
         }
@@ -3579,5 +3686,130 @@ mod tests {
         assert_eq!(ops[4], HandTransformOp::RotateX(75.0_f32.to_radians()));
         assert_eq!(ops[5], HandTransformOp::RotateY((-45.0_f32).to_radians()));
         assert_eq!(ops[6], HandTransformOp::RotateZ(0.0));
+    }
+
+    /// A held `builtin/entity` item stages through one call: the vanilla BER
+    /// quads arrive centred (`ItemRenderer.renderStatic`'s
+    /// `translate(-0.5, -0.5, -0.5)`), carry their own per-corner UVs, and land
+    /// in the pass buffers with every index in range.
+    #[test]
+    fn stage_builtin_entity_held_item_flattens_ber_quads() {
+        let shield = FirstPersonViewmodel {
+            visible: true,
+            held_item_name: Some("minecraft:shield".to_owned()),
+            equip_progress: 1.0,
+            ..Default::default()
+        };
+        let mut vertices = [ViewmodelVertex::ZERO; VIEWMODEL_MAX_VERTICES];
+        let mut indices = [0u16; VIEWMODEL_MAX_INDICES];
+        let info =
+            stage_builtin_entity_held_item(&shield, None, None, false, &mut vertices, &mut indices)
+                .expect("a shield stages through the BER path");
+        assert_eq!(info.kind, ViewmodelGeometryKind::HeldItem);
+        // `ShieldModel`: handle + plate, six quads each.
+        assert_eq!(info.vertex_count, 2 * 6 * 4);
+        assert_eq!(info.index_count, 2 * 6 * 6);
+        assert!(vertices[..info.vertex_count].iter().all(|vertex| {
+            vertex.position.iter().all(|value| value.is_finite())
+                && vertex.uv.iter().all(|uv| (0.0..=1.0).contains(uv))
+        }));
+        assert!(
+            indices[..info.index_count]
+                .iter()
+                .all(|index| usize::from(*index) < info.vertex_count),
+            "every index must address a written vertex"
+        );
+    }
+
+    /// Ordinary items keep the sprite/block path: the staging call reports
+    /// `None` instead of inventing BER geometry, and so does a hand vanilla does
+    /// not draw.
+    #[test]
+    fn stage_builtin_entity_held_item_rejects_non_ber_items() {
+        let stage = |vm: &FirstPersonViewmodel, offhand: bool| {
+            let mut vertices = [ViewmodelVertex::ZERO; VIEWMODEL_MAX_VERTICES];
+            let mut indices = [0u16; VIEWMODEL_MAX_INDICES];
+            stage_builtin_entity_held_item(vm, None, None, offhand, &mut vertices, &mut indices)
+        };
+        for name in ["minecraft:diamond", "minecraft:iron_ingot", "minecraft:stone"] {
+            let item = FirstPersonViewmodel {
+                visible: true,
+                held_item_name: Some(name.to_owned()),
+                equip_progress: 1.0,
+                ..Default::default()
+            };
+            assert!(stage(&item, false).is_none(), "{name} is not a BER model");
+        }
+        // An empty main hand draws nothing in vanilla; a scoping player draws
+        // neither hand whatever the stack is.
+        let empty = FirstPersonViewmodel {
+            visible: true,
+            equip_progress: 1.0,
+            ..Default::default()
+        };
+        assert!(stage(&empty, false).is_none());
+        let scoping = FirstPersonViewmodel {
+            visible: true,
+            scoping: true,
+            held_item_name: Some("minecraft:shield".to_owned()),
+            equip_progress: 1.0,
+            ..Default::default()
+        };
+        assert!(stage(&scoping, false).is_none());
+        assert!(stage(&scoping, true).is_none());
+    }
+
+    /// The off hand mirrors the staged geometry exactly like the hand cuboids
+    /// (x negated, winding flipped), and a caller-sized buffer keeps the quads
+    /// that fit instead of overrunning.
+    #[test]
+    fn stage_builtin_entity_held_item_mirrors_the_offhand_and_bounds_the_buffers() {
+        let trident = FirstPersonViewmodel {
+            visible: true,
+            held_item_name: Some("minecraft:trident".to_owned()),
+            equip_progress: 1.0,
+            ..Default::default()
+        };
+        let mut right = (
+            [ViewmodelVertex::ZERO; VIEWMODEL_MAX_VERTICES],
+            [0u16; VIEWMODEL_MAX_INDICES],
+        );
+        let mut left = (
+            [ViewmodelVertex::ZERO; VIEWMODEL_MAX_VERTICES],
+            [0u16; VIEWMODEL_MAX_INDICES],
+        );
+        let right_info =
+            stage_builtin_entity_held_item(&trident, None, None, false, &mut right.0, &mut right.1)
+                .expect("trident in the right hand");
+        let left_info =
+            stage_builtin_entity_held_item(&trident, None, None, true, &mut left.0, &mut left.1)
+                .expect("trident in the left hand");
+        assert_eq!(right_info.vertex_count, left_info.vertex_count);
+        assert_eq!(right_info.index_count, left_info.index_count);
+        for (main, off) in right.0[..right_info.vertex_count]
+            .iter()
+            .zip(left.0[..left_info.vertex_count].iter())
+        {
+            assert!((main.position[0] + off.position[0]).abs() < 1.0e-5, "x mirrors");
+            assert_eq!(main.position[1], off.position[1]);
+            assert_eq!(main.position[2], off.position[2]);
+            assert_eq!(main.uv, off.uv);
+        }
+        assert_ne!(right.1[..right_info.index_count], left.1[..left_info.index_count]);
+
+        // Two quads fit an eight-vertex / twelve-index buffer.
+        let mut small_vertices = [ViewmodelVertex::ZERO; 8];
+        let mut small_indices = [0u16; 12];
+        let info = stage_builtin_entity_held_item(
+            &trident,
+            None,
+            None,
+            false,
+            &mut small_vertices,
+            &mut small_indices,
+        )
+        .expect("the quads that fit are staged");
+        assert_eq!(info.vertex_count, 8);
+        assert_eq!(info.index_count, 12);
     }
 }

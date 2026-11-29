@@ -1111,6 +1111,41 @@ fn variant_base_key(query: &EntityAppearanceQuery<'_>, name: &str) -> Option<Str
     Some(key)
 }
 
+/// Vanilla 1.21.1 armor-trim sprite id: the `armor_trims` atlas entry the
+/// armor layer binds for one trimmed armor piece.
+///
+/// `assets/minecraft/atlases/armor_trims.json` is a single
+/// `paletted_permutations` source, so every `trims/models/armor/<pattern>` and
+/// `trims/models/armor/<pattern>_leggings` base texture is re-emitted once per
+/// palette as `<texture>_<suffix>` — the resolver in `client-port` composes
+/// exactly `"{namespace}:{path}{separator}{suffix}"`. The sprite key is
+/// therefore `minecraft:trims/models/armor/` + pattern + (`_leggings` for the
+/// layer-2 model) + `_` + the trim material's **asset name**.
+///
+/// That last token is not always the trim material's own id: a trim material
+/// that shares the worn armor's material ships a `_darker` palette, declared in
+/// data as `trim_material/<material>.json`'s
+/// `"override_armor_materials": {"minecraft:<armor>": "<material>_darker"}`
+/// (vanilla overrides iron, gold, diamond and netherite with their own armor
+/// material). `material` is that already-resolved asset name, so an iron trim on
+/// iron armor arrives as `iron_darker`. The override map belongs to the seam
+/// that decoded the stack's components; deriving `_darker` here from a name
+/// match would be a hand-written trim table *and* would darken an iron trim on
+/// diamond armor, which vanilla does not.
+///
+/// An empty pattern or material yields the empty string: there is no trim
+/// sprite to bind, which callers treat as "no trim layer" instead of resolving
+/// the missing-texture checkerboard.
+pub fn resolve_armor_trim_sprite_id(pattern: &str, material: &str, leggings: bool) -> String {
+    let pattern = normalize_token(pattern);
+    let material = normalize_token(material);
+    if pattern.is_empty() || material.is_empty() {
+        return String::new();
+    }
+    let layer = if leggings { "_leggings" } else { "" };
+    format!("minecraft:trims/models/armor/{pattern}{layer}_{material}")
+}
+
 fn armor_inflation(layer: u8) -> f32 {
     if layer == 2 { 0.08 } else { 0.06 }
 }
@@ -1979,6 +2014,51 @@ mod tests {
         assert_ne!(
             alban_layers.base_uv, kebab_layers.base_uv,
             "distinct painting variants must not share one sheet rectangle"
+        );
+    }
+
+    /// `armor_trims.json` re-emits each base texture once per palette, so the
+    /// sprite id is the *base* name plus the material suffix: the leggings
+    /// marker sits inside the base (`coast_leggings`), never between base and
+    /// material, and a raw item id or texture path normalises to the same key.
+    #[test]
+    fn armor_trim_sprite_id_appends_the_palette_after_the_pattern() {
+        assert_eq!(
+            resolve_armor_trim_sprite_id("minecraft:coast", "minecraft:quartz", false),
+            "minecraft:trims/models/armor/coast_quartz"
+        );
+        assert_eq!(
+            resolve_armor_trim_sprite_id("coast", "quartz", true),
+            "minecraft:trims/models/armor/coast_leggings_quartz"
+        );
+        // Normalisation is shared with the rest of the module, so a texture
+        // path and a registry id resolve to the same atlas key.
+        assert_eq!(
+            resolve_armor_trim_sprite_id("coast.png", "iron_darker.png", false),
+            resolve_armor_trim_sprite_id("minecraft:coast", "minecraft:iron_darker", false)
+        );
+        // No pattern or no material means no trim sprite to bind.
+        assert!(resolve_armor_trim_sprite_id("", "iron", false).is_empty());
+        assert!(resolve_armor_trim_sprite_id("coast", "", false).is_empty());
+        assert!(resolve_armor_trim_sprite_id("  ", " ", true).is_empty());
+    }
+
+    /// A trim material that matches the worn armor material reads the
+    /// `_darker` palette: `trim_material/iron.json` declares
+    /// `"override_armor_materials": {"minecraft:iron": "iron_darker"}`, so the
+    /// resolved asset name — not the bare material id — decides the sprite.
+    /// The darker key must stay distinct from the plain one, or iron-on-iron
+    /// silently reuses the brighter palette.
+    #[test]
+    fn armor_trim_sprite_id_uses_the_darker_palette_for_same_material_trims() {
+        let plain = resolve_armor_trim_sprite_id("coast", "iron", false);
+        let darker = resolve_armor_trim_sprite_id("coast", "iron_darker", false);
+        assert_eq!(darker, "minecraft:trims/models/armor/coast_iron_darker");
+        assert_ne!(plain, darker);
+        // `_darker` also applies to the leggings model, after `_leggings`.
+        assert_eq!(
+            resolve_armor_trim_sprite_id("raiser", "netherite_darker", true),
+            "minecraft:trims/models/armor/raiser_leggings_netherite_darker"
         );
     }
 }
