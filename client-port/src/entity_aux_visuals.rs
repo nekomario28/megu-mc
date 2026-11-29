@@ -412,6 +412,468 @@ pub fn entity_shadow_cell_quad(
     })
 }
 
+/// Vertex format for the auxiliary renderers that need more than
+/// [`ExtrudedQuad`] carries: lightning bolt and end-crystal beam vertices keep
+/// vanilla's per-corner colour, UV and packed light instead of collapsing them
+/// into one tint word.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EntityAuxVertex {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+    /// Linear RGBA vertex colour (`setColor` floats).
+    pub color: [f32; 4],
+    /// `LightTexture.pack` word, or the renderer's fixed light override.
+    pub light: u32,
+}
+
+/// One auxiliary quad in vanilla `BufferBuilder.addVertex` order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EntityAuxQuad {
+    pub vertices: [EntityAuxVertex; 4],
+}
+
+/// `java.util.Random` / vanilla `RandomSource` (`ayw`) — the 48-bit LCG every
+/// seeded vanilla particle/entity renderer uses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VanillaRandom {
+    seed: u64,
+}
+
+impl VanillaRandom {
+    const MULTIPLIER: u64 = 0x5DEECE66D;
+    const ADDEND: u64 = 0xB;
+    const MASK: u64 = (1 << 48) - 1;
+
+    fn new(seed: u64) -> Self {
+        Self {
+            seed: (seed ^ Self::MULTIPLIER) & Self::MASK,
+        }
+    }
+
+    fn next_bits(&mut self, bits: u32) -> u32 {
+        self.seed = (self.seed * Self::MULTIPLIER + Self::ADDEND) & Self::MASK;
+        (self.seed >> (48 - bits)) as u32
+    }
+
+    /// `Random.nextInt(bound)` for the positive bounds vanilla uses here.
+    fn next_int(&mut self, bound: i32) -> i32 {
+        debug_assert!(bound > 0);
+        let bound = bound as u32;
+        if bound & bound.wrapping_sub(1) == 0 {
+            return ((bound as u64 * self.next_bits(31) as u64) >> 31) as i32;
+        }
+        loop {
+            let bits = self.next_bits(31);
+            let value = (bits % bound) as i32;
+            let bits = bits as i32;
+            if bits.wrapping_sub(value).wrapping_add(bound as i32 - 1) >= 0 {
+                return value;
+            }
+        }
+    }
+}
+
+fn aux_vertex(
+    position: [f32; 3],
+    normal: [f32; 3],
+    uv: [f32; 2],
+    color: [f32; 4],
+    light: u32,
+) -> EntityAuxVertex {
+    EntityAuxVertex {
+        position,
+        normal,
+        uv,
+        color,
+        light,
+    }
+}
+
+fn aux_quad(
+    positions: [[f32; 3]; 4],
+    normal: [f32; 3],
+    uvs: [[f32; 2]; 4],
+    color: [f32; 4],
+    light: u32,
+) -> EntityAuxQuad {
+    EntityAuxQuad {
+        vertices: [
+            aux_vertex(positions[0], normal, uvs[0], color, light),
+            aux_vertex(positions[1], normal, uvs[1], color, light),
+            aux_vertex(positions[2], normal, uvs[2], color, light),
+            aux_vertex(positions[3], normal, uvs[3], color, light),
+        ],
+    }
+}
+
+fn vec_add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn vec_scale(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+fn vec_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn vec_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn vec_normalize_or(a: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let length = vec_dot(a, a).sqrt();
+    if length > 1e-12 {
+        vec_scale(a, 1.0 / length)
+    } else {
+        fallback
+    }
+}
+
+type Mat3 = [[f32; 3]; 3];
+
+fn mat3_mul(a: Mat3, b: Mat3) -> Mat3 {
+    let mut out = [[0.0; 3]; 3];
+    for row in 0..3 {
+        for col in 0..3 {
+            out[row][col] = a[row][0] * b[0][col] + a[row][1] * b[1][col] + a[row][2] * b[2][col];
+        }
+    }
+    out
+}
+
+fn mat3_vec(m: Mat3, v: [f32; 3]) -> [f32; 3] {
+    [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    ]
+}
+
+/// Rodrigues rotation for a unit axis, matching `Axis.{XP,YP}.rotation`.
+fn axis_rotation(axis: [f32; 3], angle: f32) -> Mat3 {
+    let (x, y, z) = (axis[0], axis[1], axis[2]);
+    let (s, c) = angle.sin_cos();
+    let t = 1.0 - c;
+    [
+        [t * x * x + c, t * x * y - s * z, t * x * z + s * y],
+        [t * x * y + s * z, t * y * y + c, t * y * z - s * x],
+        [t * x * z - s * y, t * y * z + s * x, t * z * z + c],
+    ]
+}
+
+/// `LightningBoltRenderer` (`glj`) constants from `glj.a(LightningBolt, ...)`.
+pub const LIGHTNING_BOLT_SEGMENTS: usize = 8;
+pub const LIGHTNING_BOLT_SEGMENT_HEIGHT: f32 = 16.0;
+pub const LIGHTNING_BOLT_LAYERS: usize = 4;
+pub const LIGHTNING_BOLT_BRANCHES: usize = 3;
+/// `RenderType.lightning()` is `POSITION_COLOR` with no light sampling; vanilla
+/// relies on the additive unlit shader path, so the packed word is fullbright.
+pub const LIGHTNING_BOLT_LIGHT: u32 = crate::firework_particles::VANILLA_PARTICLE_FULL_BRIGHT_LIGHT;
+const LIGHTNING_BOLT_COLOR: [f32; 4] = [0.45, 0.45, 0.5, 0.3];
+
+fn lightning_bolt_quad(
+    mesh: &mut Vec<EntityAuxQuad>,
+    origin: [f32; 3],
+    x: f32,
+    z: f32,
+    segment: i32,
+    old_x: f32,
+    old_z: f32,
+    width_bottom: f32,
+    width_top: f32,
+    flag_a: bool,
+    flag_b: bool,
+    flag_c: bool,
+    flag_d: bool,
+) {
+    let sign = |flag: bool, width: f32| if flag { width } else { -width };
+    let y0 = segment as f32 * LIGHTNING_BOLT_SEGMENT_HEIGHT;
+    let y1 = y0 + LIGHTNING_BOLT_SEGMENT_HEIGHT;
+    let positions = [
+        vec_add(
+            origin,
+            [
+                x + sign(flag_a, width_bottom),
+                y0,
+                z + sign(flag_b, width_bottom),
+            ],
+        ),
+        vec_add(
+            origin,
+            [
+                old_x + sign(flag_a, width_top),
+                y1,
+                old_z + sign(flag_b, width_top),
+            ],
+        ),
+        vec_add(
+            origin,
+            [
+                old_x + sign(flag_c, width_top),
+                y1,
+                old_z + sign(flag_d, width_top),
+            ],
+        ),
+        vec_add(
+            origin,
+            [
+                x + sign(flag_c, width_bottom),
+                y0,
+                z + sign(flag_d, width_bottom),
+            ],
+        ),
+    ];
+    let normal = vec_normalize_or(
+        vec_cross(
+            [
+                positions[1][0] - positions[0][0],
+                positions[1][1] - positions[0][1],
+                positions[1][2] - positions[0][2],
+            ],
+            [
+                positions[2][0] - positions[0][0],
+                positions[2][1] - positions[0][1],
+                positions[2][2] - positions[0][2],
+            ],
+        ),
+        [0.0, 0.0, 1.0],
+    );
+    mesh.push(aux_quad(
+        positions,
+        normal,
+        [[0.0, 0.0]; 4],
+        LIGHTNING_BOLT_COLOR,
+        LIGHTNING_BOLT_LIGHT,
+    ));
+}
+
+/// `LightningBoltRenderer.render` (`glj.a(LightningBolt, ...)`) geometry.
+///
+/// Vanilla seeds a fresh `RandomSource` for the 8-segment spine and then once
+/// per translucent layer, walks X/Z by `nextInt(11) - 5` (or `nextInt(31) - 15`
+/// on the two sub-bolts), and emits four corner-flagged quads per segment.
+/// The returned quads are in world space at `origin` (the bolt entity's
+/// position), with the same RGBA `(0.45, 0.45, 0.5, 0.3)` on every vertex.
+pub fn lightning_bolt_quads(seed: u64, origin: [f32; 3]) -> Vec<EntityAuxQuad> {
+    let mut spine_x = [0.0f32; LIGHTNING_BOLT_SEGMENTS];
+    let mut spine_z = [0.0f32; LIGHTNING_BOLT_SEGMENTS];
+    let mut random = VanillaRandom::new(seed);
+    let mut fx = 0.0f32;
+    let mut fz = 0.0f32;
+    for index in (0..LIGHTNING_BOLT_SEGMENTS).rev() {
+        spine_x[index] = fx;
+        spine_z[index] = fz;
+        fx += random.next_int(11) as f32 - 5.0;
+        fz += random.next_int(11) as f32 - 5.0;
+    }
+
+    let mut quads = Vec::with_capacity(LIGHTNING_BOLT_LAYERS * 56);
+    for layer in 0..LIGHTNING_BOLT_LAYERS {
+        let mut random = VanillaRandom::new(seed);
+        for branch in 0..LIGHTNING_BOLT_BRANCHES {
+            let mut start = LIGHTNING_BOLT_SEGMENTS as i32 - 1;
+            let mut end = 0;
+            if branch > 0 {
+                start -= branch as i32;
+                end = start - 2;
+            }
+            let mut x = spine_x[start as usize] - fx;
+            let mut z = spine_z[start as usize] - fz;
+            let mut old_x = x;
+            let mut old_z = z;
+            let mut segment = start;
+            while segment >= end {
+                old_x = x;
+                old_z = z;
+                if branch == 0 {
+                    x += random.next_int(11) as f32 - 5.0;
+                    z += random.next_int(11) as f32 - 5.0;
+                } else {
+                    x += random.next_int(31) as f32 - 15.0;
+                    z += random.next_int(31) as f32 - 15.0;
+                }
+                // `glj` helper locals f27/f28: the bottom ring (segment*16)
+                // uses `(segment - 1) * 0.1 + 1`, the top ring `(segment + 1) * 16`
+                // uses `segment * 0.1 + 1` on the main bolt only.
+                let mut width_bottom = 0.1 + layer as f32 * 0.2;
+                let mut width_top = width_bottom;
+                if branch == 0 {
+                    width_bottom *= (segment as f32 - 1.0) * 0.1 + 1.0;
+                    width_top *= segment as f32 * 0.1 + 1.0;
+                }
+                let flags: [(bool, bool, bool, bool); 4] = [
+                    (false, false, true, false),
+                    (true, false, true, true),
+                    (true, true, false, true),
+                    (false, true, false, false),
+                ];
+                for (a, b, c, d) in flags {
+                    lightning_bolt_quad(
+                        &mut quads,
+                        origin,
+                        x,
+                        z,
+                        segment,
+                        old_x,
+                        old_z,
+                        width_bottom,
+                        width_top,
+                        a,
+                        b,
+                        c,
+                        d,
+                    );
+                }
+                segment -= 1;
+            }
+        }
+    }
+    quads
+}
+
+/// End-crystal beam constants from `EndCrystalRenderer` (`gkd`) and the shared
+/// `EnderDragonRenderer.renderCrystalBeams` (`gke.a(FFFFI...)`): the beam emits
+/// 8 radial sides, radius `0.75`, inner radius `0.15`, and scrolls
+/// `-(age + partial) * 0.01` along V.
+pub const END_CRYSTAL_BEAM_SIDES: usize = 8;
+pub const END_CRYSTAL_BEAM_OUTER_RADIUS: f32 = 0.75;
+pub const END_CRYSTAL_BEAM_INNER_SCALE: f32 = 0.2;
+
+/// `EndCrystalRenderer.a(chz, partial)` (`gkd.a(Lchz;F)F`): the beam source
+/// height oscillates between roughly `-1.4` and `-0.2`.
+pub fn end_crystal_beam_height(age_ticks: i32, partial_tick: f32) -> f32 {
+    let wave = ((age_ticks as f32 + partial_tick) * 0.2).sin() * 0.5 + 0.5;
+    (wave * wave + wave) * 0.4 - 1.4
+}
+
+/// Beam frame for `renderCrystalBeams` (`gke.a(FBI...)`): local +Z is the beam
+/// axis, the `translate(0, 2, 0)` shift stays in world Y, and the two vanilla
+/// pose rotations become the orthonormal radial basis.
+struct EndCrystalBeamFrame {
+    origin: [f32; 3],
+    axis: [f32; 3],
+    radial_x: [f32; 3],
+    radial_y: [f32; 3],
+    normal: [f32; 3],
+    length: f32,
+}
+
+fn end_crystal_beam_frame(origin: [f32; 3], vector: [f32; 3]) -> Option<EndCrystalBeamFrame> {
+    let [x, y, z] = vector;
+    let length = (x * x + y * y + z * z).sqrt();
+    if !length.is_finite() || length <= 1e-6 {
+        return None;
+    }
+    let horizontal = (x * x + z * z).sqrt();
+    let angle_y = (-(z as f64).atan2(x as f64)) as f32 - core::f32::consts::FRAC_PI_2;
+    let angle_x = (-(horizontal as f64).atan2(y as f64)) as f32 - core::f32::consts::FRAC_PI_2;
+    // `mulPose(YP)` then `mulPose(XP)` composes as `Ry * Rx` in column-vector
+    // order: a local vertex is rotated by XP first, then YP.
+    let rotation = mat3_mul(
+        axis_rotation([0.0, 1.0, 0.0], angle_y),
+        axis_rotation([1.0, 0.0, 0.0], angle_x),
+    );
+    let axis = mat3_vec(rotation, [0.0, 0.0, 1.0]);
+    let radial_x = mat3_vec(rotation, [1.0, 0.0, 0.0]);
+    let radial_y = mat3_vec(rotation, [0.0, 1.0, 0.0]);
+    // Vanilla's `setNormal(0, -1, 0)` is a local-space normal; transform it
+    // with the same rotation so the beam keeps the authored facing.
+    let normal = vec_normalize_or(mat3_vec(rotation, [0.0, -1.0, 0.0]), [0.0, 1.0, 0.0]);
+    Some(EndCrystalBeamFrame {
+        origin: vec_add(origin, [0.0, 2.0, 0.0]),
+        axis,
+        radial_x,
+        radial_y,
+        normal,
+        length,
+    })
+}
+
+fn end_crystal_beam_point(frame: &EndCrystalBeamFrame, radial: [f32; 2], along: f32) -> [f32; 3] {
+    let radial_world = vec_add(
+        vec_scale(frame.radial_x, radial[0]),
+        vec_scale(frame.radial_y, radial[1]),
+    );
+    vec_add(
+        vec_add(frame.origin, radial_world),
+        vec_scale(frame.axis, along),
+    )
+}
+
+/// `EnderDragonRenderer.renderCrystalBeams` / `EndCrystalRenderer` beam
+/// geometry in world space.
+///
+/// `origin` is the pose position vanilla has already translated to (the end
+/// crystal's target centre, or the dragon's render position), and `vector` is
+/// the `(x, y, z)` beam vector those callers pass — for the crystal renderer
+/// that is `(-dx, -dy + getY(age, partial), -dz)`. The result is eight tapered,
+/// counter-rotating-free radial quads with vanilla's black-to-white vertex
+/// gradient and `-(age + partial) * 0.01` V scroll.
+pub fn end_crystal_beam_quads(
+    origin: [f32; 3],
+    vector: [f32; 3],
+    age_ticks: i32,
+    partial_tick: f32,
+    packed_light: u32,
+) -> Vec<EntityAuxQuad> {
+    let Some(frame) = end_crystal_beam_frame(origin, vector) else {
+        return Vec::new();
+    };
+    let scroll = -(age_ticks as f32 + partial_tick) * 0.01;
+    let end_scroll = frame.length / 32.0 + scroll;
+    let mut quads = Vec::with_capacity(END_CRYSTAL_BEAM_SIDES);
+    let mut previous_u = 0.0f32;
+    let mut previous = [0.0f32, END_CRYSTAL_BEAM_OUTER_RADIUS];
+    let inner_color = [0.0, 0.0, 0.0, 1.0];
+    let outer_color = [1.0, 1.0, 1.0, 1.0];
+    for side in 1..=END_CRYSTAL_BEAM_SIDES {
+        let angle = side as f32 * core::f32::consts::TAU / END_CRYSTAL_BEAM_SIDES as f32;
+        let current = [
+            angle.sin() * END_CRYSTAL_BEAM_OUTER_RADIUS,
+            angle.cos() * END_CRYSTAL_BEAM_OUTER_RADIUS,
+        ];
+        let u = side as f32 / END_CRYSTAL_BEAM_SIDES as f32;
+        let inner_previous = [
+            previous[0] * END_CRYSTAL_BEAM_INNER_SCALE,
+            previous[1] * END_CRYSTAL_BEAM_INNER_SCALE,
+        ];
+        let inner_current = [
+            current[0] * END_CRYSTAL_BEAM_INNER_SCALE,
+            current[1] * END_CRYSTAL_BEAM_INNER_SCALE,
+        ];
+        let positions = [
+            end_crystal_beam_point(&frame, inner_previous, 0.0),
+            end_crystal_beam_point(&frame, previous, frame.length),
+            end_crystal_beam_point(&frame, current, frame.length),
+            end_crystal_beam_point(&frame, inner_current, 0.0),
+        ];
+        let uvs = [
+            [previous_u, scroll],
+            [previous_u, end_scroll],
+            [u, end_scroll],
+            [u, scroll],
+        ];
+        let colors = [inner_color, outer_color, outer_color, inner_color];
+        let vertices = [
+            aux_vertex(positions[0], frame.normal, uvs[0], colors[0], packed_light),
+            aux_vertex(positions[1], frame.normal, uvs[1], colors[1], packed_light),
+            aux_vertex(positions[2], frame.normal, uvs[2], colors[2], packed_light),
+            aux_vertex(positions[3], frame.normal, uvs[3], colors[3], packed_light),
+        ];
+        quads.push(EntityAuxQuad { vertices });
+        previous_u = u;
+        previous = current;
+    }
+    quads
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

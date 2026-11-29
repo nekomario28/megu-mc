@@ -28,6 +28,8 @@
 
 use std::sync::Arc;
 
+use crate::ber_instancing::VanillaParticleTicks;
+
 /// `gbx$c` constructor: `this.t = 48 + random.nextInt(12)`.
 pub const SPARK_LIFETIME_BASE_TICKS: u16 = 48;
 /// `random.nextInt(12)` bound of the spark lifetime draw.
@@ -738,6 +740,148 @@ impl VanillaFireworkState {
             Self::Spark { ticks, .. } | Self::Flash { ticks, .. } => ticks.lifetime,
         }
     }
+}
+
+/// Packed light word returned by vanilla `Particle.getLightColor` for the
+/// normal path: `LevelRenderer.getLightColor` packs sky in bits 20..24 and
+/// block in bits 4..8 (`LightTexture.pack`). `0xF0_00F0` is the value vanilla
+/// uses for particles whose `getLightColor` override returns full brightness
+/// (`SimpleAnimatedParticle`, flame/glow ramps at their cap, lava, huge
+/// explosion, gust, and similar classes).
+pub const VANILLA_PARTICLE_FULL_BRIGHT_LIGHT: u32 = 0xF0_00F0;
+
+/// One sample of the two vanilla light layers at a particle position.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VanillaParticleLight {
+    /// Block light layer, clamped to vanilla's 0..=15 range.
+    pub block_light: u8,
+    /// Sky light layer, clamped to vanilla's 0..=15 range.
+    pub sky_light: u8,
+}
+
+impl VanillaParticleLight {
+    /// Pack like `LightTexture.pack(block, sky)` after the 0..=15 clamp used by
+    /// `LevelRenderer.getLightColor`.
+    pub fn pack(self) -> u32 {
+        pack_vanilla_particle_light(self.block_light, self.sky_light)
+    }
+}
+
+/// Pack `(block_light, sky_light)` into the same word `LightTexture.pack`
+/// produces: block in bits 4..8, sky in bits 20..24.
+pub fn pack_vanilla_particle_light(block_light: u8, sky_light: u8) -> u32 {
+    (u32::from(block_light.min(15)) << 4) | (u32::from(sky_light.min(15)) << 20)
+}
+
+/// A generic vanilla 20 Hz particle step with AABB collision and world-light
+/// sampling.
+///
+/// This is the reusable form of `Particle.tick`/`Particle.move` (`gcn`) for
+/// particles that are not firework spark/flash records: gravity is applied as
+/// `yd -= 0.04 * gravity`, movement is resolved against solid block AABBs by
+/// [`VanillaParticleTicks`], and `on_ground` applies vanilla's `0.7` horizontal
+/// drag in addition to the particle's own `friction` multiplier.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VanillaParticleStep {
+    /// Position/velocity/collision state owned by the generic tick recurrence.
+    /// Its `gravity`/`friction` fields carry vanilla `Particle.gravity` and
+    /// `Particle.friction` (`yd -= 0.04 * gravity`, then the per-tick
+    /// multipliers in `terrain_tick`).
+    pub ticks: VanillaParticleTicks,
+    /// Whether this particle class returns `0xF0_00F0` from
+    /// `getLightColor` regardless of the sampled world light.
+    pub fullbright: bool,
+    /// Last packed light word produced by [`Self::world_light_at`].
+    pub world_light: u32,
+}
+
+impl VanillaParticleStep {
+    /// Create a particle at `position` with `velocity`, lifetime, gravity and
+    /// friction in vanilla units.
+    pub fn new(
+        position: [f64; 3],
+        velocity: [f64; 3],
+        gravity: f64,
+        friction: f64,
+        lifetime_ticks: u32,
+        fullbright: bool,
+    ) -> Self {
+        Self {
+            ticks: VanillaParticleTicks {
+                pos: position,
+                vel: velocity,
+                gravity: gravity as f32,
+                friction: friction as f32,
+                on_ground: false,
+                stopped_by_collision: false,
+                age: 0,
+                lifetime: lifetime_ticks,
+                integrated: 0,
+            },
+            fullbright,
+            world_light: 0,
+        }
+    }
+
+    /// Run `count` whole 20 Hz ticks through the shared collision recurrence.
+    /// Returns false once the particle has been removed.
+    pub fn advance_20hz<F>(&mut self, count: u32, blocks: &mut F) -> bool
+    where
+        F: FnMut([f64; 6]) -> Vec<[f64; 6]>,
+    {
+        self.ticks.run_ticks(count, blocks)
+    }
+
+    /// Sample and pack this particle's light at its current position.
+    ///
+    /// `sample` receives `(floor(x), floor(y), floor(z))` and returns the two
+    /// vanilla light layers, or `None` when the world has no light query. The
+    /// TerrainParticle rule is handled by the caller choosing which position
+    /// to sample; this helper only packs the effective layers.
+    pub fn world_light_at<F>(&self, sample: &mut F) -> u32
+    where
+        F: FnMut(i32, i32, i32) -> Option<VanillaParticleLight>,
+    {
+        if self.fullbright {
+            return VANILLA_PARTICLE_FULL_BRIGHT_LIGHT;
+        }
+        let [x, y, z] = self.ticks.pos;
+        sample(x.floor() as i32, y.floor() as i32, z.floor() as i32)
+            .map(VanillaParticleLight::pack)
+            .unwrap_or(0)
+    }
+
+    /// Advance `count` 20 Hz ticks and refresh [`Self::world_light`]. Returns
+    /// false once the particle has been removed.
+    pub fn step_20hz_with_collision<B, L>(
+        &mut self,
+        count: u32,
+        blocks: &mut B,
+        light: &mut L,
+    ) -> bool
+    where
+        B: FnMut([f64; 6]) -> Vec<[f64; 6]>,
+        L: FnMut(i32, i32, i32) -> Option<VanillaParticleLight>,
+    {
+        let alive = self.advance_20hz(count, blocks);
+        self.world_light = self.world_light_at(light);
+        alive
+    }
+}
+
+/// Advance a [`VanillaParticleStep`] by `count` whole 20 Hz ticks and refresh
+/// its packed world light. Returns false once the particle has been removed.
+pub fn step_particle_20hz_with_collision<B, L>(
+    step: &mut VanillaParticleStep,
+    count: u32,
+    blocks: &mut B,
+    light: &mut L,
+) -> bool
+where
+    B: FnMut([f64; 6]) -> Vec<[f64; 6]>,
+    L: FnMut(i32, i32, i32) -> Option<VanillaParticleLight>,
+{
+    step.step_20hz_with_collision(count, blocks, light)
 }
 
 /// The firework master state: the facts plus the live starters and the sound
