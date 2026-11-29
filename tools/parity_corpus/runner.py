@@ -39,6 +39,11 @@ from parity_corpus.corpus import (
 )
 from parity_corpus.jar import Jar, JarError, default_jar
 
+# Corpus modules self-register on import; the package `__init__` pulls in the
+# original five, and this import adds the runtime-diff corpus so `--all` and
+# `--list` see every corpus from the CLI entry point.
+from parity_corpus import runtime_diff_corpus  # noqa: F401
+
 EXIT_PASS = 0
 EXIT_DIVERGENCE = 1
 EXIT_USAGE = 2

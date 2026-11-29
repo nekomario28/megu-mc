@@ -17,7 +17,8 @@ Five groups, separated by what they need:
                         fail and name the break: a tampered biome colour, a
                         deleted sprite, a renamed display slot, a recipe
                         serializer dropped from the registry, and a recorded
-                        loot gap that starts resolving.
+                        loot gap that starts resolving, and `runtime_diff`
+                        source contracts drifting away from the JAR facts.
   LiveCorpora           every corpus against this machine's pinned JAR, with a
                         floor on the check count so a vacuous run cannot pass.
 
@@ -188,6 +189,39 @@ def check_named(result, name):
     )
 
 
+#: Every Megu source file `runtime_diff` reads; a planted root needs all of
+#: them because each contract reader fails closed on a missing anchor.
+RUNTIME_DIFF_SOURCES = (
+    "src/teams_and_commands.rs",
+    "src/datapack.rs",
+    "src/world_mechanisms.rs",
+    "src/landing.rs",
+    "client-app/src/sound_assets.rs",
+    "client-gpu/src/menu_blur.rs",
+    "client-gpu/src/post_chain.rs",
+    "client-gpu/src/window.rs",
+    "client-gpu/src/vanilla_jar.rs",
+    "client-port/src/entity_rig.rs",
+    "client-port/src/ber_instancing.rs",
+    "src/feature.rs",
+    "src/play_protocol.rs",
+    "src/workstations_and_mounts.rs",
+    "src/chest_loot.rs",
+)
+
+
+def runtime_diff_root(test, mutations):
+    """A temp Megu tree for `runtime_diff` with `mutations` planted.
+
+    `mutations` maps a source path to `(anchor, replacement)` pairs applied
+    through [`planted`], so a moved anchor fails the test setup itself.
+    """
+    files = {relative: read_source(relative) for relative in RUNTIME_DIFF_SOURCES}
+    for relative, (anchor, replacement) in mutations.items():
+        files[relative] = planted(relative, anchor, replacement)
+    return plant_root(test, files)
+
+
 class FrameworkVerdictTests(unittest.TestCase):
     """The verdict ladder, without any oracle input."""
 
@@ -230,11 +264,12 @@ class FrameworkVerdictTests(unittest.TestCase):
         self.assertIn("c", failed.detail)
         self.assertIs(contains_all("slots", ["a", "b"], ["a"]).outcome, Outcome.PASS)
 
-    def test_registry_holds_the_five_corpora(self):
+    def test_registry_holds_the_six_corpora(self):
         registered = corpora()
         self.assertEqual(
             sorted(registered),
-            ["chunk_light", "entity_save", "loot_recipe", "scoreboard_cmd", "texture_atlas"],
+            ["chunk_light", "entity_save", "loot_recipe", "runtime_diff",
+             "scoreboard_cmd", "texture_atlas"],
         )
         for name, cls in registered.items():
             self.assertEqual(cls.name, name)
@@ -275,7 +310,7 @@ class RunnerCliTests(unittest.TestCase):
         finished = run_runner("--list")
         self.assertEqual(finished.returncode, EXIT_PASS, finished.stderr)
         for name in ("chunk_light", "loot_recipe", "entity_save",
-                     "scoreboard_cmd", "texture_atlas"):
+                     "scoreboard_cmd", "texture_atlas", "runtime_diff"):
             self.assertIn(name, finished.stdout)
 
     def test_no_selection_is_a_usage_error(self):
@@ -658,6 +693,138 @@ class PlantedDivergenceTests(unittest.TestCase):
         self.assertIs(check_named(result, "entity-type-count").outcome, Outcome.PASS)
 
     @requires_jar
+    @requires_mappings
+    def test_a_dropped_damage_type_id_is_detected(self):
+        """`runtime_diff` must notice `VANILLA_DAMAGE_TYPES` losing a member."""
+        root = runtime_diff_root(self, {
+            "src/teams_and_commands.rs": (
+                'const VANILLA_DAMAGE_TYPES: &[&str] = &[\n    "arrow",\n',
+                'const VANILLA_DAMAGE_TYPES: &[&str] = &[\n'),
+        })
+        with CorpusContext(root=root) as context:
+            result = run_corpus("runtime_diff", context)
+        self.assertIs(result.verdict(), Verdict.DIVERGENCE)
+        ids = check_named(result, "damage-type-ids-megu")
+        self.assertIs(ids.outcome, Outcome.FAIL)
+        self.assertIn("arrow", ids.detail)
+        # The datapack half of the seam is untouched.
+        self.assertIs(check_named(result, "damage-type-ids-data").outcome,
+                      Outcome.PASS)
+
+    @requires_jar
+    @requires_mappings
+    def test_a_shrunk_farm_hydration_box_is_detected(self):
+        root = runtime_diff_root(self, {
+            "src/world_mechanisms.rs": (
+                '(0..=1).any(|dy| {', '(0..=2).any(|dy| {'),
+        })
+        with CorpusContext(root=root) as context:
+            result = run_corpus("runtime_diff", context)
+        self.assertIs(result.verdict(), Verdict.DIVERGENCE)
+        box = check_named(result, "farmblock-hydration-box")
+        self.assertIs(box.outcome, Outcome.FAIL)
+        self.assertIs(check_named(result, "farmblock-trample").outcome,
+                      Outcome.PASS)
+
+    @requires_jar
+    @requires_mappings
+    def test_a_changed_random_tick_bound_is_detected(self):
+        root = runtime_diff_root(self, {
+            "src/world_mechanisms.rs": (
+                'dx * dx + dz * dz < 16384.0', 'dx * dx + dz * dz < 16385.0'),
+        })
+        with CorpusContext(root=root) as context:
+            result = run_corpus("runtime_diff", context)
+        self.assertIs(result.verdict(), Verdict.DIVERGENCE)
+        tick = check_named(result, "random-tick-range")
+        self.assertIs(tick.outcome, Outcome.FAIL)
+
+    @requires_jar
+    @requires_mappings
+    def test_a_changed_cauldron_chance_is_detected(self):
+        root = runtime_diff_root(self, {
+            "src/world_mechanisms.rs": (
+                'CauldronPrecip::Rain => 0.05,', 'CauldronPrecip::Rain => 0.15,'),
+        })
+        with CorpusContext(root=root) as context:
+            result = run_corpus("runtime_diff", context)
+        self.assertIs(result.verdict(), Verdict.DIVERGENCE)
+        cauldron = check_named(result, "cauldron-precipitation")
+        self.assertIs(cauldron.outcome, Outcome.FAIL)
+
+    @requires_jar
+    @requires_mappings
+    def test_a_changed_music_track_window_is_detected(self):
+        root = runtime_diff_root(self, {
+            "client-app/src/sound_assets.rs": (
+                'MusicTrack::new("music.menu", 20, 600, true)',
+                'MusicTrack::new("music.menu", 20, 601, true)'),
+        })
+        with CorpusContext(root=root) as context:
+            result = run_corpus("runtime_diff", context)
+        self.assertIs(result.verdict(), Verdict.DIVERGENCE)
+        track = check_named(result, "music-track-music_menu")
+        self.assertIs(track.outcome, Outcome.FAIL)
+        # The manager timing contract reads a different anchor and still holds.
+        self.assertIs(check_named(result, "music-manager-timing").outcome,
+                      Outcome.PASS)
+
+    @requires_jar
+    @requires_mappings
+    def test_a_removed_piston_clamp_is_detected(self):
+        root = runtime_diff_root(self, {
+            "client-port/src/ber_instancing.rs": (
+                'progress.min(1.0)', 'progress.min(0.9)'),
+        })
+        with CorpusContext(root=root) as context:
+            result = run_corpus("runtime_diff", context)
+        self.assertIs(result.verdict(), Verdict.DIVERGENCE)
+        piston = check_named(result, "piston-moving-progress")
+        self.assertIs(piston.outcome, Outcome.FAIL)
+
+    @requires_jar
+    @requires_mappings
+    def test_a_changed_explosion_survival_threshold_is_detected(self):
+        root = runtime_diff_root(self, {
+            "src/chest_loot.rs": (
+                'rng.next_f32() <= 1.0 / radius',
+                'rng.next_f32() <= 0.5 / radius'),
+        })
+        with CorpusContext(root=root) as context:
+            result = run_corpus("runtime_diff", context)
+        self.assertIs(result.verdict(), Verdict.DIVERGENCE)
+        loot = check_named(result, "explosion-loot")
+        self.assertIs(loot.outcome, Outcome.FAIL)
+
+    @requires_jar
+    @requires_mappings
+    def test_a_moved_end_platform_landing_is_detected(self):
+        root = runtime_diff_root(self, {
+            "client-gpu/src/window.rs": (
+                'END_PORTAL_PLATFORM_LANDING: [f64; 3] = [100.5, 49.0, 0.5]',
+                'END_PORTAL_PLATFORM_LANDING: [f64; 3] = [100.5, 50.0, 0.5]'),
+        })
+        with CorpusContext(root=root) as context:
+            result = run_corpus("runtime_diff", context)
+        self.assertIs(result.verdict(), Verdict.DIVERGENCE)
+        platform = check_named(result, "end-platform")
+        self.assertIs(platform.outcome, Outcome.FAIL)
+
+    @requires_jar
+    @requires_mappings
+    def test_a_drifted_menu_blur_multiplier_is_detected(self):
+        root = runtime_diff_root(self, {
+            "client-gpu/src/menu_blur.rs": (
+                'MENU_BLUR_PASSES: [(f32, f32, f32); 6] = [\n    (1.0, 0.0, 1.0),',
+                'MENU_BLUR_PASSES: [(f32, f32, f32); 6] = [\n    (2.0, 0.0, 1.0),'),
+        })
+        with CorpusContext(root=root) as context:
+            result = run_corpus("runtime_diff", context)
+        self.assertIs(result.verdict(), Verdict.DIVERGENCE)
+        blur = check_named(result, "menu-blur-passes")
+        self.assertIs(blur.outcome, Outcome.FAIL)
+
+    @requires_jar
     def test_the_runner_exits_non_zero_on_a_planted_divergence(self):
         path = biome_jar(self.work / "runner-tamper.jar", sky_color=1)
         finished = run_runner("--corpus", "chunk_light", "--jar", str(path))
@@ -691,7 +858,7 @@ class LiveCorporaTests(unittest.TestCase):
         with contextlib.redirect_stdout(stream):
             code = main(["--all"])
         self.assertEqual(code, EXIT_PASS, stream.getvalue())
-        self.assertIn("5 corpora", stream.getvalue())
+        self.assertIn("6 corpora", stream.getvalue())
         self.assertNotIn("FAIL", stream.getvalue())
 
     @requires_jar
@@ -700,7 +867,7 @@ class LiveCorporaTests(unittest.TestCase):
             results = [run_corpus(name, context) for name in corpora()]
         document = report_json(results, context, evaluate(results))
         self.assertEqual(document["verdict"], "pass")
-        self.assertGreaterEqual(document["checks"], 40)
+        self.assertGreaterEqual(document["checks"], 60)
         self.assertEqual(document["failed"], 0)
         self.assertEqual(len(document["corpora"]), len(corpora()))
 
