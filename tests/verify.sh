@@ -65,6 +65,11 @@ python3 tests/vanilla_java_test.py
 python3 tests/export_block_registry_assets_test.py
 python3 tests/vanilla_graphics_facts_test.py
 python3 tests/vanilla_graphics_facts_gate_test.py
+python3 tests/vanilla_world_facts_test.py
+python3 tests/prepare_vanilla_1211_test.py
+python3 tests/parity_corpus_test.py
+python3 tests/port_ledger_test.py
+python3 tests/check_layers_test.py
 # The GPU-dependent visual tests are the crate's own evidence that it renders.
 # A test that finds no adapter prints SKIP and passes, so the skip message has
 # one owner (client-gpu/src/renderer.rs::skip_without_gpu) and this audit fails

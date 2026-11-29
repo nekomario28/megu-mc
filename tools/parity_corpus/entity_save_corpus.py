@@ -268,8 +268,17 @@ class EntitySaveCorpus(Corpus):
             try:
                 document = json.loads(world.read_text(encoding="utf-8"))
                 entity_section = document["entity_types"]
-                entries = entity_section.get("entries", entity_section)
-                decorations = document["map_decorations"]
+                entries = (
+                    entity_section.get("entries", entity_section)
+                    if isinstance(entity_section, dict)
+                    else entity_section
+                )
+                decorations_raw = document["map_decorations"]
+                decorations = (
+                    decorations_raw.get("entries", decorations_raw)
+                    if isinstance(decorations_raw, dict)
+                    else decorations_raw
+                )
             except (OSError, KeyError, TypeError, ValueError) as error:
                 problems.append(f"{WORLD_ARTIFACT}: {error}")
             else:
@@ -277,16 +286,26 @@ class EntitySaveCorpus(Corpus):
                 if count != pins.ENTITY_TYPE_COUNT:
                     problems.append(f"{WORLD_ARTIFACT}: {count} entity rows, "
                                     f"expected {pins.ENTITY_TYPE_COUNT}")
-                if isinstance(entries, dict):
-                    for identifier, value in sorted(entries.items()):
-                        want = rows.get(identifier)
-                        if want is None:
-                            problems.append(f"{WORLD_ARTIFACT}: {identifier} is not a JAR entity")
-                            continue
-                        got = ((value.get("width"), value.get("height"))
-                               if isinstance(value, dict) else None)
-                        if got != want:
-                            problems.append(f"{WORLD_ARTIFACT}: {identifier} {got} != {want}")
+                by_id = (
+                    entries
+                    if isinstance(entries, dict)
+                    else {
+                        row["id"]: row
+                        for row in entries
+                        if isinstance(row, dict) and isinstance(row.get("id"), str)
+                    }
+                    if isinstance(entries, list)
+                    else {}
+                )
+                for identifier, value in sorted(by_id.items()):
+                    want = rows.get(identifier)
+                    if want is None:
+                        problems.append(f"{WORLD_ARTIFACT}: {identifier} is not a JAR entity")
+                        continue
+                    got = ((value.get("width"), value.get("height"))
+                           if isinstance(value, dict) else None)
+                    if got != want:
+                        problems.append(f"{WORLD_ARTIFACT}: {identifier} {got} != {want}")
                 decorations_len = len(decorations) if isinstance(decorations, (list, dict)) else -1
                 if decorations_len != pins.MAP_DECORATION_COUNT:
                     problems.append(f"{WORLD_ARTIFACT}: {decorations_len} map decorations, "
