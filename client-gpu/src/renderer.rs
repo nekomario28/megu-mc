@@ -1462,6 +1462,45 @@ pub(crate) fn depth_state(write: bool) -> wgpu::DepthStencilState {
     }
 }
 
+/// `RenderType.lines()` depth state: vanilla layers line geometry with
+/// `RenderStateShard.VIEW_OFFSET_Z_LAYERING` (`gfg$aF`), whose
+/// `LayeringStateShard` scales the model-view matrix by `0.99975586`
+/// (`1 - 1/4096`) so the outline wins the coplanar depth test against the
+/// block face it traces. wgpu has no model-view stack, so the same pull
+/// rides the depth bias: `-2` constant plus `-1.0` slope scale, clamped
+/// at zero — a consistent near bias on every fragment of the quad.
+fn debug_line_depth_stencil() -> wgpu::DepthStencilState {
+    wgpu::DepthStencilState {
+        bias: wgpu::DepthBiasState {
+            constant: -2,
+            slope_scale: -1.0,
+            clamp: 0.0,
+        },
+        ..depth_state(false)
+    }
+}
+
+/// Squared distance from `camera` to the centre of section `coord`
+/// (`coord * 16 + 8` per axis) — the translucent pass's far-to-near key.
+fn translucent_section_distance2(coord: SectionCoord, camera: [f32; 3]) -> f32 {
+    let dx = coord.0 as f32 * 16.0 + 8.0 - camera[0];
+    let dy = coord.1 as f32 * 16.0 + 8.0 - camera[1];
+    let dz = coord.2 as f32 * 16.0 + 8.0 - camera[2];
+    dx * dx + dy * dy + dz * dz
+}
+
+/// Far-to-near translucent order: descending squared centre distance,
+/// ascending `coord` on ties so `HashMap` iteration order cannot leak
+/// into the draw order.
+fn translucent_section_order(
+    a: &(f32, SectionCoord),
+    b: &(f32, SectionCoord),
+) -> std::cmp::Ordering {
+    b.0.partial_cmp(&a.0)
+        .unwrap_or(std::cmp::Ordering::Equal)
+        .then_with(|| a.1.cmp(&b.1))
+}
+
 const ALPHA_BLEND: wgpu::BlendState = wgpu::BlendState {
     color: wgpu::BlendComponent {
         src_factor: wgpu::BlendFactor::SrcAlpha,
@@ -4363,6 +4402,26 @@ pub struct GpuRenderer {
     world_env_moon_phase: u8,
     world_env_sun_dir: [f32; 3],
     world_env_time_secs: f32,
+    /// `ClientLevelData.isFlat` — `getClearColorScale` returns `1.0` for a
+    /// flat world and `0.03125` otherwise, scaling the void darkening.
+    world_is_flat: bool,
+    /// `MobEffectInstance` fog drivers for `FogRenderer`'s
+    /// `MobEffectFogFunction` pair (`ger$a`/`ger$b`): Blindness remaining
+    /// duration in ticks (`u32::MAX` reads as `INFINITE_DURATION`) and
+    /// Darkness remaining ticks plus its `getBlendFactor` ramp. `None`
+    /// marks the effect absent.
+    fog_blindness_ticks: Option<u32>,
+    fog_darkness_ticks: Option<u32>,
+    fog_darkness_blend: f32,
+    /// Biome `getSkyColor` / `getFogColor` / `getWaterFogColor` at the
+    /// camera, sRGB `0.0..=1.0`; plains constants until
+    /// `set_biome_sky_fog_colors` runs.
+    biome_sky_rgb: [f32; 3],
+    biome_fog_rgb: [f32; 3],
+    biome_water_fog_rgb: [f32; 3],
+    /// Scratch for the far-to-near translucent section sort — reused every
+    /// frame so the composed pass allocates nothing per frame.
+    translucent_sort_scratch: Vec<(f32, SectionCoord)>,
     /// Night Vision lane of the light map (`GameRenderer.getNightVisionScale`).
     light_night_vision: f32,
     /// Darkness lane (`updateLightTexture`'s `f6`).
@@ -9558,7 +9617,7 @@ impl GpuRenderer {
                         cull_mode: None,
                         ..wgpu::PrimitiveState::default()
                     },
-                    depth_stencil: Some(depth_state(false)),
+                    depth_stencil: Some(debug_line_depth_stencil()),
                     multisample: wgpu::MultisampleState::default(),
                     fragment: Some(wgpu::FragmentState {
                         module: &debug_line_module,
@@ -9927,6 +9986,14 @@ impl GpuRenderer {
             world_env_moon_phase: 0,
             world_env_sun_dir: [0.0; 3],
             world_env_time_secs: 0.0,
+            world_is_flat: false,
+            fog_blindness_ticks: None,
+            fog_darkness_ticks: None,
+            fog_darkness_blend: 1.0,
+            biome_sky_rgb: megu_kernel::VANILLA_PLAINS_SKY_RGB,
+            biome_fog_rgb: megu_kernel::VANILLA_PLAINS_FOG_RGB,
+            biome_water_fog_rgb: megu_kernel::VANILLA_PLAINS_WATER_FOG_RGB,
+            translucent_sort_scratch: Vec::new(),
             light_night_vision: 0.0,
             light_darkness: 0.0,
             light_darken_world: 0.0,
@@ -14380,9 +14447,65 @@ impl GpuRenderer {
             darken_world: self.light_darken_world,
             eye_y: if eye_y.is_finite() { eye_y } else { 64.0 },
             min_build_y: VANILLA_MIN_BUILD_Y,
-            clear_color_scale: 1.0,
+            // `ClientLevelData.getClearColorScale`: `1.0` for flat worlds,
+            // `0.03125` for the procedural ones — the void factor's gain.
+            clear_color_scale: if self.world_is_flat { 1.0 } else { 0.03125 },
+            darkness_blend_factor: self.fog_darkness_blend,
+            biome_sky_rgb: self.biome_sky_rgb,
+            biome_fog_rgb: self.biome_fog_rgb,
+            biome_water_fog_rgb: self.biome_water_fog_rgb,
             ..crate::atmosphere::VanillaAtmosphereInput::default()
         })
+    }
+
+    /// `ClientLevelData.isFlat` — flat worlds lift the void darkening's
+    /// `clear_color_scale` from `0.03125` to `1.0`.
+    pub fn set_world_is_flat(&mut self, is_flat: bool) {
+        self.world_is_flat = is_flat;
+    }
+
+    /// The `MobEffectInstance` state `FogRenderer`'s two
+    /// `MobEffectFogFunction`s resolve: Blindness remaining duration in
+    /// ticks (`u32::MAX` = `INFINITE_DURATION`), Darkness remaining ticks,
+    /// and its `MobEffectInstance.getBlendFactor(entity, partialTick)`
+    /// ramp. `None` marks the effect absent. Blindness resolves before
+    /// Darkness, matching the `ger.c` driver list order.
+    pub fn set_fog_mob_effects(
+        &mut self,
+        blindness_ticks_remaining: Option<u32>,
+        darkness_ticks_remaining: Option<u32>,
+        darkness_blend_factor: f32,
+    ) {
+        self.fog_blindness_ticks = blindness_ticks_remaining;
+        self.fog_darkness_ticks = darkness_ticks_remaining;
+        self.fog_darkness_blend = if darkness_blend_factor.is_finite() {
+            darkness_blend_factor.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+    }
+
+    /// Biome `SpecialEffects` sky/fog/water-fog colours (sRGB
+    /// `0.0..=1.0`) `FogRenderer.setupColor`/`ClientLevel.getSkyColor`
+    /// sample at the camera.
+    pub fn set_biome_sky_fog_colors(
+        &mut self,
+        sky_rgb: [f32; 3],
+        fog_rgb: [f32; 3],
+        water_fog_rgb: [f32; 3],
+    ) {
+        let clean = |rgb: [f32; 3]| {
+            rgb.map(|v| {
+                if v.is_finite() {
+                    v.clamp(0.0, 1.0)
+                } else {
+                    1.0
+                }
+            })
+        };
+        self.biome_sky_rgb = clean(sky_rgb);
+        self.biome_fog_rgb = clean(fog_rgb);
+        self.biome_water_fog_rgb = clean(water_fog_rgb);
     }
 
     /// The medium vanilla `FogRenderer.setupColor` resolves fog colour for.
@@ -14390,18 +14513,36 @@ impl GpuRenderer {
     /// Water, lava and powder snow all come from `Camera.getFluidInCamera()`
     /// evaluated at the render camera, so a third-person camera that is
     /// submerged while the player's eye is dry fogs like vanilla does. The
-    /// water-fog colour still needs a biome water-fog table, so the tint is
-    /// the plains constant (audit SKY-4).
+    /// `MobEffectFogFunction` pair resolves before water in `setupFog`'s
+    /// driver list but after the lava/powder-snow mediums — blindness and
+    /// darkness only ever replace the air/water range.
     fn live_vanilla_fog_override(&self) -> crate::atmosphere::VanillaFogOverride {
         use crate::atmosphere::{CameraFluid, VanillaFogOverride};
+        // `FogRenderer.setupFog` resolves the camera's `FogType` first:
+        // lava and powder snow win over every status effect.
         match self.world_env_camera_fluid {
-            CameraFluid::None => VanillaFogOverride::None,
+            CameraFluid::Lava => return VanillaFogOverride::Lava,
+            CameraFluid::PowderSnow => return VanillaFogOverride::PowderSnow,
+            _ => {}
+        }
+        // Then the `ger.c` driver list in order: `ger$a` (blindness)
+        // before `ger$b` (darkness), each gated on the effect being present.
+        if let Some(ticks) = self.fog_blindness_ticks {
+            return VanillaFogOverride::Blindness {
+                ticks_remaining: ticks,
+            };
+        }
+        if let Some(ticks) = self.fog_darkness_ticks {
+            return VanillaFogOverride::Darkness {
+                ticks_remaining: ticks,
+            };
+        }
+        match self.world_env_camera_fluid {
             CameraFluid::Water => VanillaFogOverride::Underwater {
-                biome_tint: megu_kernel::VANILLA_PLAINS_WATER_FOG_RGB,
+                biome_tint: self.biome_water_fog_rgb,
                 depth_blocks: 0.0,
             },
-            CameraFluid::Lava => VanillaFogOverride::Lava,
-            CameraFluid::PowderSnow => VanillaFogOverride::PowderSnow,
+            _ => VanillaFogOverride::None,
         }
     }
 
@@ -17261,6 +17402,7 @@ impl GpuRenderer {
             .map(|sky| sky.sky_fog_range)
             .unwrap_or_else(|| {
                 megu_kernel::entity_interp::vanilla_sky_fog_distances(
+                    megu_kernel::entity_interp::VanillaFogKind::Air { thick_fog: false },
                     crate::vanilla_render_distance_blocks(12),
                 )
             });
@@ -17934,20 +18076,37 @@ impl GpuRenderer {
     }
 
     fn record_translucent_terrain(
-        &self,
+        &mut self,
         pass: &mut wgpu::RenderPass<'_>,
         target: &ComposedWorldTarget<'_>,
         draws: &mut Vec<CompositeDrawUniforms>,
     ) {
         let gpu = &self.composite;
+        // Vanilla draws translucent chunks back-to-front; `live_sections`
+        // is a `HashMap`, so collect the visible sections into the scratch
+        // vec and sort far-to-near by squared distance to each section
+        // centre (`coord * 16 + 8`), `coord` ascending on ties — the draw
+        // order stays deterministic and allocates nothing per frame.
+        {
+            let camera = target.camera_position;
+            let scratch = &mut self.translucent_sort_scratch;
+            scratch.clear();
+            for (coord, section) in self.live_sections.iter() {
+                if self.cull_result.contains(coord)
+                    || section.terrain.translucent_index_count == 0
+                {
+                    continue;
+                }
+                scratch.push((translucent_section_distance2(*coord, camera), *coord));
+            }
+            scratch.sort_by(translucent_section_order);
+        }
         let scene = self
             .scene
             .iter()
             .map(|scene| (scene, &self.frame_bind_group, 1.0));
-        let live = self.live_sections.iter().filter_map(|(coord, section)| {
-            if self.cull_result.contains(coord) || section.terrain.translucent_index_count == 0 {
-                return None;
-            }
+        let live = self.translucent_sort_scratch.iter().filter_map(|(_, coord)| {
+            let section = self.live_sections.get(coord)?;
             let fade = target.chunk_fades.fade_alpha(coord.0, coord.2);
             Some((&section.terrain, &section.bind_group, fade))
         });
@@ -19313,5 +19472,188 @@ mod color_space_boundary_tests {
         // `0x80` is sRGB 0.502, which is linear 0.2159.
         let tint = entity_quad_tint((1 << 30) | 0x0100_0000 | 0x808080, [1.0; 3]);
         assert!((tint[0] - 0.215_860_5).abs() < 1.0e-6, "{tint:?}");
+    }
+
+    /// The translucent pass draws back-to-front: the sort key is the
+    /// squared distance to the section centre (`coord * 16 + 8`), ties
+    /// break on `coord` so `HashMap` iteration order can never leak into
+    /// the draw order.
+    #[test]
+    fn translucent_sections_sort_far_to_near_with_coord_ties() {
+        let camera = [8.0, 8.0, 8.0];
+        let mut entries = vec![
+            SectionCoord(0, 0, 0),
+            SectionCoord(-1, 0, 0),
+            SectionCoord(0, -1, 0),
+            SectionCoord(1, 0, 0),
+            SectionCoord(2, 0, 0),
+            SectionCoord(0, 0, -3),
+        ]
+        .into_iter()
+        .map(|coord| (translucent_section_distance2(coord, camera), coord))
+        .collect::<Vec<_>>();
+        entries.sort_by(translucent_section_order);
+        let order: Vec<SectionCoord> = entries.iter().map(|(_, coord)| *coord).collect();
+        // Centres: (0,0,-3)→z=-40, (2,0,0)→x=40, then the three 256-distance
+        // ties ordered by coord, then the camera's own section last.
+        assert_eq!(
+            order,
+            vec![
+                SectionCoord(0, 0, -3),
+                SectionCoord(2, 0, 0),
+                SectionCoord(-1, 0, 0),
+                SectionCoord(0, -1, 0),
+                SectionCoord(1, 0, 0),
+                SectionCoord(0, 0, 0),
+            ]
+        );
+        // The sort is a pure function of the keys: shuffling the input
+        // reproduces the identical order.
+        let mut shuffled = entries.clone();
+        shuffled.reverse();
+        shuffled.sort_by(translucent_section_order);
+        assert_eq!(
+            shuffled.iter().map(|(_, c)| *c).collect::<Vec<_>>(),
+            order
+        );
+    }
+
+    /// `RenderType.lines()` layers its geometry with
+    /// `VIEW_OFFSET_Z_LAYERING`; the debug-line pipeline carries the same
+    /// pull as a negative depth bias so coplanar block faces cannot
+    /// z-fight the selection outline.
+    #[test]
+    fn debug_lines_carry_the_view_offset_depth_bias() {
+        let state = debug_line_depth_stencil();
+        assert!(!state.depth_write_enabled.unwrap());
+        assert_eq!(state.depth_compare, Some(wgpu::CompareFunction::LessEqual));
+        let bias = state.bias;
+        assert_eq!(bias.constant, -2);
+        assert_eq!(bias.slope_scale, -1.0);
+        assert_eq!(bias.clamp, 0.0);
+    }
+
+    /// `set_fog_mob_effects`/`set_world_is_flat`/`set_biome_sky_fog_colors`
+    /// feed the live `FogRenderer` producers: the override priority
+    /// (lava/powder snow > blindness > darkness > water > air), the
+    /// `FOG_SKY`/`FOG_TERRAIN` ranges and the `clear_color_scale` void
+    /// darkening all come out of `resolve_frame_sky`.
+    #[test]
+    fn fog_state_setters_drive_the_live_vanilla_sky() {
+        let Ok(ctx) = request_gpu_device(RenderBackendPreference::Auto, None, None) else {
+            crate::renderer::skip_without_gpu("fog state test: no wgpu adapter");
+            return;
+        };
+        let mut renderer = GpuRenderer::new(ctx, OFFSCREEN_FORMAT);
+        let rd = crate::vanilla_render_distance_blocks(12);
+
+        // Default procedural world: air fog, `0.03125` void scale.
+        assert_eq!(
+            renderer.live_vanilla_fog_override(),
+            crate::atmosphere::VanillaFogOverride::None
+        );
+        let base = renderer.resolve_frame_sky(6_000, rd, 64.0);
+        // Terrain keeps the `rd - clamp(rd/10, 4, 64)` near band; the sky
+        // mode resolves `(0, rd)` on the same unfloored distance.
+        assert!((base.fog_range.0 - (rd - (rd / 10.0).clamp(4.0, 64.0))).abs() < 1.0e-4);
+        assert!((base.fog_range.1 - rd).abs() < 1.0e-4);
+        assert_eq!(base.sky_fog_range, (0.0, rd));
+
+        // Blindness with >20 ticks left saturates `ger$a`'s lerp: terrain
+        // `(1.25, 5)`, sky `(0, 4)` at any render distance.
+        renderer.set_fog_mob_effects(Some(100), None, 0.5);
+        let blind = renderer.resolve_frame_sky(6_000, rd, 64.0);
+        assert!((blind.fog_range.0 - 1.25).abs() < 1.0e-4);
+        assert!((blind.fog_range.1 - 5.0).abs() < 1.0e-4);
+        assert!((blind.sky_fog_range.0).abs() < 1.0e-6);
+        assert!((blind.sky_fog_range.1 - 4.0).abs() < 1.0e-4);
+        // The effect factor replaces the void factor: at the world bottom
+        // the fog still reads black, not the `0.03125`-scaled void ramp.
+        let blind_deep = renderer.resolve_frame_sky(6_000, rd, -63.0);
+        assert!(blind_deep.fog_rgb.iter().all(|c| *c <= 0.05));
+
+        // Darkness blend `0.5` lerps the end toward `15.0`:
+        // `f6 = 192 + 0.5 * (15 - 192) = 103.5`.
+        renderer.set_fog_mob_effects(None, Some(240), 0.5);
+        let dark = renderer.resolve_frame_sky(6_000, rd, 64.0);
+        assert!((dark.fog_range.1 - 103.5).abs() < 1.0e-3);
+        assert!((dark.fog_range.0 - 77.625).abs() < 1.0e-3);
+        assert!((dark.sky_fog_range.1 - 103.5).abs() < 1.0e-3);
+        assert_eq!(dark.sky_fog_range.0, 0.0);
+
+        // Both effects: blindness resolves first (`ger.c` list order).
+        renderer.set_fog_mob_effects(Some(100), Some(240), 0.5);
+        let both = renderer.resolve_frame_sky(6_000, rd, 64.0);
+        assert!((both.fog_range.1 - 5.0).abs() < 1.0e-4);
+
+        // Lava/powder snow beat every status effect.
+        renderer.set_world_env_frame(
+            0,
+            0.0,
+            0.0,
+            0,
+            crate::atmosphere::CameraFluid::Lava,
+            false,
+            0,
+            [0.0; 3],
+            0.0,
+        );
+        renderer.set_fog_mob_effects(Some(100), Some(240), 0.5);
+        let lava = renderer.resolve_frame_sky(6_000, rd, 64.0);
+        assert!((lava.fog_range.0 - 0.25).abs() < 1.0e-6);
+        assert!((lava.fog_range.1 - 1.0).abs() < 1.0e-6);
+        renderer.set_world_env_frame(
+            0,
+            0.0,
+            0.0,
+            0,
+            crate::atmosphere::CameraFluid::None,
+            false,
+            0,
+            [0.0; 3],
+            0.0,
+        );
+        renderer.set_fog_mob_effects(None, None, 1.0);
+
+        // `is_flat` lifts `clear_color_scale` to `1.0`: below the build
+        // floor the void factor hits `1.0` far sooner than `0.03125`.
+        let procedural = renderer.resolve_frame_sky(6_000, rd, -40.0);
+        let flat = {
+            renderer.set_world_is_flat(true);
+            renderer.resolve_frame_sky(6_000, rd, -40.0)
+        };
+        renderer.set_world_is_flat(false);
+        // eye -40, min_build -64: procedural factor = 24 * 0.03125 = 0.75
+        // → fog * 0.5625; flat factor = 24 → clamped 1.0 → fog untouched.
+        for i in 0..3 {
+            assert!(
+                flat.fog_rgb[i] > procedural.fog_rgb[i],
+                "flat {flat:?} vs procedural {procedural:?}"
+            );
+        }
+        let flat_deep = {
+            renderer.set_world_is_flat(true);
+            let deep = renderer.resolve_frame_sky(6_000, rd, -63.5);
+            renderer.set_world_is_flat(false);
+            deep
+        };
+        assert!(flat_deep.fog_rgb.iter().all(|c| *c < 0.05));
+
+        // Biome colours reach every producer the input carries.
+        renderer.set_biome_sky_fog_colors([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+        renderer.set_fog_mob_effects(None, None, 1.0);
+        renderer.set_world_env_frame(
+            0,
+            0.0,
+            0.0,
+            0,
+            crate::atmosphere::CameraFluid::Water,
+            false,
+            0,
+            [0.0; 3],
+            0.0,
+        );
+        let water = renderer.resolve_frame_sky(6_000, rd, 64.0);
+        assert!(water.fog_rgb.iter().any(|c| *c > 0.5), "{:?}", water.fog_rgb);
     }
 }

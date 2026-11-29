@@ -369,10 +369,15 @@ pub enum VanillaFogKind {
     },
     /// Inside powder snow.
     PowderSnow { spectator: bool },
-    /// Blindness effect present.
-    Blindness,
-    /// Darkness effect present.
-    Darkness,
+    /// Blindness effect present. `factor` is the lerp delta
+    /// `MobEffectFogFunction.setupFog` eases the fog end between the
+    /// render distance and `5.0` blocks on: `min(1.0, duration_ticks /
+    /// 20.0)` — an infinite-duration effect reads as `1.0`.
+    Blindness { factor: f32 },
+    /// Darkness effect present. `factor` is
+    /// `MobEffectInstance.getBlendFactor(entity, partialTick)` — the same
+    /// `0.0..=1.0` ramp vanilla fades the `15.0`-block fog end in on.
+    Darkness { factor: f32 },
 }
 
 /// Vanilla `FogRenderer.setupFog` distances `(start, end)` in blocks.
@@ -387,15 +392,42 @@ pub enum VanillaFogKind {
 /// three-chunk view still fogs over a 32-block cylinder instead of collapsing
 /// to a 12-block wall.
 pub fn vanilla_fog_distances(kind: VanillaFogKind, render_distance_blocks: f32) -> (f32, f32) {
+    let view = fog_view_distance(render_distance_blocks, true);
+    fog_setup_distances(kind, view, false)
+}
+
+/// Vanilla `LevelRenderer.renderLevel` floor on the render distance it hands
+/// `FogRenderer.setupFog` (`Math.max(renderDistanceBlocks, 32.0f)`).
+pub const VANILLA_FOG_RENDER_DISTANCE_FLOOR: f32 = 32.0;
+
+/// The render distance `setupFog` resolves against: finite values clamp
+/// into `1.0..=4096.0`, anything else reads as 128 blocks. `floored` applies
+/// the terrain call's `Math.max(renderDistanceBlocks, 32.0)`; the
+/// `FOG_SKY` call passes the raw distance instead.
+fn fog_view_distance(render_distance_blocks: f32, floored: bool) -> f32 {
     let view = if render_distance_blocks.is_finite() {
-        render_distance_blocks.clamp(VANILLA_FOG_RENDER_DISTANCE_FLOOR, 4096.0)
+        render_distance_blocks.clamp(1.0, 4096.0)
     } else {
         128.0
     };
+    if floored {
+        view.max(VANILLA_FOG_RENDER_DISTANCE_FLOOR)
+    } else {
+        view
+    }
+}
+
+/// `FogRenderer.setupFog`'s `(start, end)` table for one `FogMode`.
+/// `sky` selects `FogMode.FOG_SKY` — the only branch that differs is the
+/// ordinary-air pair `(0.0, view)` versus the terrain near band, plus the
+/// blindness/darkness multipliers vanilla applies per mode.
+fn fog_setup_distances(kind: VanillaFogKind, view: f32, sky: bool) -> (f32, f32) {
     match kind {
         VanillaFogKind::Air { thick_fog } => {
             if thick_fog {
                 (view * 0.05, view.min(192.0) * 0.5)
+            } else if sky {
+                (0.0, view)
             } else {
                 (view - (view / 10.0).clamp(4.0, 64.0), view)
             }
@@ -431,14 +463,30 @@ pub fn vanilla_fog_distances(kind: VanillaFogKind, render_distance_blocks: f32) 
                 (0.0, 2.0)
             }
         }
-        VanillaFogKind::Blindness => (5.0 * 0.25, 5.0),
-        VanillaFogKind::Darkness => (15.0 * 0.75, 15.0),
+        // `ger$a` (Blindness): `f6 = lerp(min(1, duration/20), rd, 5)`, then
+        // terrain `(0.25 * f6, f6)` vs sky `(0.0, 0.8 * f6)`.
+        VanillaFogKind::Blindness { factor } => {
+            let factor = clean(factor).clamp(0.0, 1.0);
+            let end = view + factor * (5.0 - view);
+            if sky {
+                (0.0, end * 0.8)
+            } else {
+                (end * 0.25, end)
+            }
+        }
+        // `ger$b` (Darkness): `f6 = lerp(getBlendFactor, rd, 15)`, then
+        // terrain `(0.75 * f6, f6)` vs sky `(0.0, f6)`.
+        VanillaFogKind::Darkness { factor } => {
+            let factor = clean(factor).clamp(0.0, 1.0);
+            let end = view + factor * (15.0 - view);
+            if sky {
+                (0.0, end)
+            } else {
+                (end * 0.75, end)
+            }
+        }
     }
 }
-
-/// Vanilla `LevelRenderer.renderLevel` floor on the render distance it hands
-/// `FogRenderer.setupFog` (`Math.max(renderDistanceBlocks, 32.0f)`).
-pub const VANILLA_FOG_RENDER_DISTANCE_FLOOR: f32 = 32.0;
 
 /// Vanilla `FogMode.FOG_SKY` distances `(start, end)` in blocks — the range in
 /// force while `LevelRenderer.renderSky` draws the sky disc.
@@ -453,13 +501,12 @@ pub const VANILLA_FOG_RENDER_DISTANCE_FLOOR: f32 = 32.0;
 ///
 /// The sky call is the one `renderLevel` makes *without* the `32.0` floor, so
 /// this range carries only the sanity clamp — not the terrain floor.
-pub fn vanilla_sky_fog_distances(render_distance_blocks: f32) -> (f32, f32) {
-    let view = if render_distance_blocks.is_finite() {
-        render_distance_blocks.clamp(1.0, 4096.0)
-    } else {
-        128.0
-    };
-    (0.0, view)
+pub fn vanilla_sky_fog_distances(
+    kind: VanillaFogKind,
+    render_distance_blocks: f32,
+) -> (f32, f32) {
+    let view = fog_view_distance(render_distance_blocks, false);
+    fog_setup_distances(kind, view, true)
 }
 
 /// Vanilla `LevelTimeAccess.getTimeOfDay` (`DimensionType.timeOfDay`).
@@ -627,6 +674,13 @@ pub struct VanillaFogColorInput {
     /// Water-vision / night-vision scale blending the fog toward
     /// `min(1 / r, 1 / g, 1 / b)`; `0.0` leaves the colour alone.
     pub vision_scale: f32,
+    /// `MobEffectFogFunction.getFactor` for the frame's fog driver —
+    /// vanilla `setupColor` *replaces* the void-darkening factor with this
+    /// while a Blindness/Darkness function applies (both vanilla
+    /// implementations ignore the incoming void factor). `None` keeps the
+    /// void path. Ignored for the lava and powder-snow mediums, exactly
+    /// like `FogType`'s own guard.
+    pub mob_effect_fog_factor: Option<f32>,
 }
 
 impl Default for VanillaFogColorInput {
@@ -647,6 +701,7 @@ impl Default for VanillaFogColorInput {
             clear_color_scale: 1.0,
             darken_world: 0.0,
             vision_scale: 0.0,
+            mob_effect_fog_factor: None,
         }
     }
 }
@@ -722,20 +777,30 @@ pub fn vanilla_fog_color(input: &VanillaFogColorInput) -> [f32; 3] {
     let powder_snow = input.medium == VanillaFogMedium::PowderSnow;
     let lava = input.medium == VanillaFogMedium::Lava;
     if !lava && !powder_snow {
-        let eye = if input.eye_y.is_finite() {
-            input.eye_y
-        } else {
-            0.0
+        // `setupColor` first computes the void factor from the camera's
+        // block Y, then lets the resolved `MobEffectFogFunction` replace
+        // it outright — neither vanilla implementation reads the incoming
+        // value, so `Some` wins over the void path entirely.
+        let factor = match input.mob_effect_fog_factor {
+            Some(effect) => clean(effect),
+            None => {
+                let eye = if input.eye_y.is_finite() {
+                    input.eye_y
+                } else {
+                    0.0
+                };
+                let clear_scale = if input.clear_color_scale.is_finite() {
+                    input.clear_color_scale
+                } else {
+                    1.0
+                };
+                (eye - input.min_build_y as f32) * clear_scale
+            }
         };
-        let clear_scale = if input.clear_color_scale.is_finite() {
-            input.clear_color_scale
-        } else {
-            1.0
-        };
-        let void = (eye - input.min_build_y as f32) * clear_scale;
-        if void < 1.0 {
-            let void = void.clamp(0.0, 1.0);
-            fog = scale_rgb(fog, void * void);
+        if factor < 1.0 {
+            let factor = factor.clamp(0.0, 1.0);
+            let factor = factor * factor;
+            fog = scale_rgb(fog, factor);
         }
     }
     let darken = if input.darken_world.is_finite() {
@@ -879,9 +944,17 @@ pub fn evaluate_sky_and_fog(input: &SkyFogInput) -> SkyFogOutput {
             water_breathing: false,
         }
     } else if level(input.blindness) > 0.0 {
-        VanillaFogKind::Blindness
+        // `ger$a`: `min(1, duration / 20)` lerp delta — a fully-strength
+        // `SkyFogInput.blindness` of `1.0` maps to a saturated effect.
+        VanillaFogKind::Blindness {
+            factor: level(input.blindness),
+        }
     } else if level(input.darkness) > 0.0 {
-        VanillaFogKind::Darkness
+        // `ger$b`: `MobEffectInstance.getBlendFactor` is the fade ramp;
+        // `SkyFogInput.darkness` already carries it.
+        VanillaFogKind::Darkness {
+            factor: level(input.darkness),
+        }
     } else {
         VanillaFogKind::Air { thick_fog: false }
     };
@@ -1302,13 +1375,14 @@ mod tests {
             ),
             (-8.0, 48.0),
         );
-        // Status effects.
+        // Status effects — a saturated (`factor: 1.0`) driver pins the
+        // vanilla `lerp(1, rd, 5|15)` endpoints.
         close(
-            vanilla_fog_distances(VanillaFogKind::Blindness, 128.0),
+            vanilla_fog_distances(VanillaFogKind::Blindness { factor: 1.0 }, 128.0),
             (1.25, 5.0),
         );
         close(
-            vanilla_fog_distances(VanillaFogKind::Darkness, 128.0),
+            vanilla_fog_distances(VanillaFogKind::Darkness { factor: 1.0 }, 128.0),
             (11.25, 15.0),
         );
         // Non-finite view distances fall back instead of poisoning the range.
@@ -1643,6 +1717,78 @@ mod tests {
         assert_eq!(
             vanilla_fog_distances(VanillaFogKind::Air { thick_fog: false }, 0.0),
             (28.0, 32.0)
+        );
+    }
+
+    /// `FogMode.FOG_SKY` runs the same `setupFog` table as terrain but
+    /// without the `32.0` floor and with the sky-only branch outputs:
+    /// air `(0.0, view)`, blindness `(0.0, 0.8 * f6)`, darkness `(0.0, f6)`.
+    #[test]
+    fn sky_fog_distances_follow_the_fog_sky_mode_table() {
+        fn close(actual: (f32, f32), expected: (f32, f32)) {
+            assert!(
+                (actual.0 - expected.0).abs() < 1.0e-4 && (actual.1 - expected.1).abs() < 1.0e-4,
+                "expected {expected:?}, got {actual:?}"
+            );
+        }
+        let air = VanillaFogKind::Air { thick_fog: false };
+        let water = VanillaFogKind::Water {
+            water_vision: 1.0,
+            water_breathing: false,
+        };
+        let lava = VanillaFogKind::Lava {
+            spectator: false,
+            fire_resistance: false,
+        };
+        let powder = VanillaFogKind::PowderSnow { spectator: false };
+        let nether = VanillaFogKind::Air { thick_fog: true };
+        // Overworld air keeps the raw distance — no 32-block floor.
+        close(vanilla_sky_fog_distances(air, 128.0), (0.0, 128.0));
+        close(vanilla_sky_fog_distances(air, 16.0), (0.0, 16.0));
+        close(vanilla_sky_fog_distances(air, 0.0), (0.0, 1.0));
+        close(vanilla_sky_fog_distances(air, f32::NAN), (0.0, 128.0));
+        // The thick-fog (Nether) medium resolves identically in both modes.
+        close(vanilla_sky_fog_distances(nether, 128.0), (6.4, 64.0));
+        // Water/lava/powder snow ignore the mode entirely.
+        close(vanilla_sky_fog_distances(water, 128.0), (-8.0, 96.0));
+        close(vanilla_sky_fog_distances(water, 48.0), (-8.0, 48.0));
+        close(vanilla_sky_fog_distances(lava, 128.0), (0.25, 1.0));
+        close(vanilla_sky_fog_distances(powder, 128.0), (0.0, 2.0));
+        // Blindness: `f6 = lerp(factor, rd, 5)`, sky end `0.8 * f6`.
+        close(
+            vanilla_sky_fog_distances(VanillaFogKind::Blindness { factor: 1.0 }, 128.0),
+            (0.0, 4.0),
+        );
+        close(
+            vanilla_sky_fog_distances(VanillaFogKind::Blindness { factor: 0.5 }, 128.0),
+            (0.0, 53.2),
+        );
+        // Darkness: `f6 = lerp(factor, rd, 15)`, sky end `f6`.
+        close(
+            vanilla_sky_fog_distances(VanillaFogKind::Darkness { factor: 1.0 }, 128.0),
+            (0.0, 15.0),
+        );
+        close(
+            vanilla_sky_fog_distances(VanillaFogKind::Darkness { factor: 0.5 }, 128.0),
+            (0.0, 71.5),
+        );
+        // Spectator branches still win inside the shared table.
+        close(
+            vanilla_sky_fog_distances(
+                VanillaFogKind::Lava {
+                    spectator: true,
+                    fire_resistance: false,
+                },
+                128.0,
+            ),
+            (-8.0, 64.0),
+        );
+        close(
+            vanilla_sky_fog_distances(
+                VanillaFogKind::PowderSnow { spectator: true },
+                128.0,
+            ),
+            (-8.0, 64.0),
         );
     }
 }

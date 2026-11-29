@@ -181,6 +181,11 @@ pub struct VanillaAtmosphereInput {
     pub min_build_y: i32,
     /// `ClientLevelData.getClearColorScale()`.
     pub clear_color_scale: f32,
+    /// `MobEffectInstance.getBlendFactor(entity, partialTick)` for the
+    /// Darkness fog driver (`ger$b` lerps the fog end toward `15.0` on it
+    /// and `setupColor`'s factor is `1 - blend`). Only read while
+    /// `fog_override` is `Darkness`; `1.0` saturates.
+    pub darkness_blend_factor: f32,
     /// Biome `getSkyColor` / `getFogColor` / `getWaterFogColor`, sRGB
     /// `0.0..=1.0`.
     pub biome_sky_rgb: [f32; 3],
@@ -205,6 +210,7 @@ impl Default for VanillaAtmosphereInput {
             eye_y: 64.0,
             min_build_y: -64,
             clear_color_scale: 1.0,
+            darkness_blend_factor: 1.0,
             biome_sky_rgb: megu_kernel::VANILLA_PLAINS_SKY_RGB,
             biome_fog_rgb: megu_kernel::VANILLA_PLAINS_FOG_RGB,
             biome_water_fog_rgb: megu_kernel::VANILLA_PLAINS_WATER_FOG_RGB,
@@ -263,17 +269,37 @@ pub struct VanillaSkyState {
 /// renderer's dimension/override vocabulary onto that model so the sky
 /// resolver and the kernel cannot disagree. `water_vision` is `1.0` here
 /// because the biome-derived vision scale is a live-player input.
+/// `darkness_blend_factor` is
+/// `MobEffectInstance.getBlendFactor(entity, partialTick)` — `ger$b`'s lerp
+/// delta for the `15.0`-block darkness end.
 pub fn vanilla_fog_distances(
     dimension: VanillaDimension,
     fog_override: VanillaFogOverride,
+    darkness_blend_factor: f32,
     render_distance_blocks: f32,
 ) -> (f32, f32) {
-    use megu_kernel::entity_interp::{vanilla_fog_distances as distances, VanillaFogKind};
+    use megu_kernel::entity_interp::vanilla_fog_distances as distances;
+
+    let kind = vanilla_fog_kind(dimension, fog_override, darkness_blend_factor);
+    distances(kind, render_distance_blocks)
+}
+
+/// The `VanillaFogKind` `FogRenderer.setupFog` resolves for this
+/// dimension/override pair — shared by the terrain range and the
+/// `FOG_SKY` range so the two modes can never disagree about the medium.
+/// `water_vision` is `1.0` because the biome-derived vision scale is a
+/// live-player input.
+fn vanilla_fog_kind(
+    dimension: VanillaDimension,
+    fog_override: VanillaFogOverride,
+    darkness_blend_factor: f32,
+) -> megu_kernel::entity_interp::VanillaFogKind {
+    use megu_kernel::entity_interp::VanillaFogKind;
 
     // The Nether's closed roof keeps the thick fog; the End and the
     // Overworld both use the ordinary terrain range.
     let thick_fog = matches!(dimension, VanillaDimension::Nether);
-    let kind = match fog_override {
+    match fog_override {
         VanillaFogOverride::None => VanillaFogKind::Air { thick_fog },
         VanillaFogOverride::Underwater { .. } => VanillaFogKind::Water {
             water_vision: 1.0,
@@ -284,10 +310,16 @@ pub fn vanilla_fog_distances(
             fire_resistance: false,
         },
         VanillaFogOverride::PowderSnow => VanillaFogKind::PowderSnow { spectator: false },
-        VanillaFogOverride::Blindness { .. } => VanillaFogKind::Blindness,
-        VanillaFogOverride::Darkness { .. } => VanillaFogKind::Darkness,
-    };
-    distances(kind, render_distance_blocks)
+        // `ger$a` lerps the fog end toward `5.0` on `min(1, duration/20)`;
+        // `u32::MAX` (`INFINITE_DURATION`) saturates at `1.0`.
+        VanillaFogOverride::Blindness { ticks_remaining } => VanillaFogKind::Blindness {
+            factor: (ticks_remaining as f32 / 20.0).min(1.0),
+        },
+        // `ger$b` lerps toward `15.0` on `getBlendFactor`.
+        VanillaFogOverride::Darkness { .. } => VanillaFogKind::Darkness {
+            factor: clean(darkness_blend_factor, 1.0).clamp(0.0, 1.0),
+        },
+    }
 }
 
 /// Rain or snow plane type for the deterministic camera-centered sheet.
@@ -489,6 +521,21 @@ pub fn resolve_vanilla_sky(input: VanillaAtmosphereInput) -> VanillaSkyState {
         // Water Vision / night vision are status-effect inputs the live path
         // does not resolve yet (audit SKY-14/SKY-15).
         vision_scale: 0.0,
+        // `setupColor` replaces the void factor with the resolved
+        // `MobEffectFogFunction`'s `getFactor`: `ger$e`'s default eases
+        // `1 - duration / 20` over the effect's last second
+        // (`endsWithin(19)`), `ger$b` returns `1 - getBlendFactor`.
+        mob_effect_fog_factor: match input.fog_override {
+            VanillaFogOverride::Blindness { ticks_remaining } => Some(if ticks_remaining <= 19 {
+                1.0 - ticks_remaining as f32 / 20.0
+            } else {
+                0.0
+            }),
+            VanillaFogOverride::Darkness { .. } => Some(
+                1.0 - clean(input.darkness_blend_factor, 1.0).clamp(0.0, 1.0),
+            ),
+            _ => None,
+        },
     });
     let sky_kind = match (input.dimension, input.fog_override) {
         (VanillaDimension::End, _) => VanillaSkyKind::End,
@@ -508,9 +555,19 @@ pub fn resolve_vanilla_sky(input: VanillaAtmosphereInput) -> VanillaSkyState {
         fog_range: vanilla_fog_distances(
             input.dimension,
             input.fog_override,
+            input.darkness_blend_factor,
             input.render_distance_blocks,
         ),
+        // `FOG_SKY` runs the same `setupFog` table on the raw render
+        // distance — the same medium, blindness/darkness factors and
+        // Nether thick fog as the terrain range, minus the 32-block floor
+        // and with the sky-only branch outputs.
         sky_fog_range: megu_kernel::entity_interp::vanilla_sky_fog_distances(
+            vanilla_fog_kind(
+                input.dimension,
+                input.fog_override,
+                input.darkness_blend_factor,
+            ),
             input.render_distance_blocks,
         ),
         sky_kind,

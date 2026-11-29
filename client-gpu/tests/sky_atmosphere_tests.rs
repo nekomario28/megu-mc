@@ -231,6 +231,7 @@ use megu_client_gpu::atmosphere::{
 };
 use megu_client_mesh::builtin_shadow_wgsl::{
     compute_sun_direction, compute_twilight_handover, rich_mist_density, vanilla_air_fog_range,
+    vanilla_sky_air_fog_range,
 };
 use megu_kernel::entity_interp::{
     vanilla_fog_distances as kernel_fog_distances,
@@ -374,11 +375,13 @@ fn rich_sun_intensity_dies_at_night_instead_of_lighting_cave_undersides() {
     let nether_range = vanilla_fog_distances(
         VanillaDimension::Nether,
         VanillaFogOverride::None,
+        1.0,
         192.0,
     );
     let overworld_range = vanilla_fog_distances(
         VanillaDimension::Overworld,
         VanillaFogOverride::None,
+        1.0,
         192.0,
     );
     assert_eq!(
@@ -673,11 +676,30 @@ fn sky_disc_is_a_position_only_fan_whose_ramp_is_its_fog_distance() {
 
     // `FogMode.FOG_SKY` is `(0, renderDistanceBlocks)`: no near band, and the
     // sky call is the one `renderLevel` makes without the 32-block floor.
-    let range = kernel_sky_fog_distances(128.0);
+    let range = kernel_sky_fog_distances(VanillaFogKind::Air { thick_fog: false }, 128.0);
     assert_eq!(range, (0.0, 128.0));
-    assert_eq!(kernel_sky_fog_distances(16.0), (0.0, 16.0));
+    assert_eq!(
+        kernel_sky_fog_distances(VanillaFogKind::Air { thick_fog: false }, 16.0),
+        (0.0, 16.0)
+    );
     // A degenerate render distance must not leave `smoothstep` an empty edge.
-    assert_eq!(kernel_sky_fog_distances(0.0), (0.0, 1.0));
+    assert_eq!(
+        kernel_sky_fog_distances(VanillaFogKind::Air { thick_fog: false }, 0.0),
+        (0.0, 1.0)
+    );
+    // The dependency-free WGSL mirror agrees on the same unfloored range —
+    // including below the terrain 32-block floor, where they must differ.
+    for view in [16.0f32, 128.0, 192.0, 0.0] {
+        let mirror = vanilla_sky_air_fog_range(view);
+        let kernel =
+            kernel_sky_fog_distances(VanillaFogKind::Air { thick_fog: false }, view);
+        assert_eq!(mirror, kernel, "view {view}");
+    }
+    assert_ne!(
+        vanilla_sky_air_fog_range(16.0),
+        vanilla_air_fog_range(16.0),
+        "the sky mode must not inherit the terrain near band"
+    );
 
     // The cylindrical metric pins the whole upper 45 degrees to one distance,
     // so vanilla's ramp lives in the lower sky and the horizon is fog.
@@ -770,4 +792,221 @@ fn the_frame_producer_hands_the_dome_its_own_fog_output() {
         megu_kernel::VANILLA_PLAINS_FOG_RGB,
         1.0e-5,
     );
+}
+
+// ---------------------------------------------------------------------------
+// Backlog B: `FogMode.FOG_SKY` resolves the same `setupFog` table as terrain —
+// every medium, on the raw (unfloored) render distance — and `setupColor`'s
+// void factor scales by `getClearColorScale` (`0.03125` procedural, `1.0`
+// flat) unless a `MobEffectFogFunction` replaces it.
+// ---------------------------------------------------------------------------
+
+fn sky_at(input: VanillaAtmosphereInput) -> (f32, f32) {
+    resolve_vanilla_sky(input).sky_fog_range
+}
+
+fn fog_at(input: VanillaAtmosphereInput) -> (f32, f32) {
+    resolve_vanilla_sky(input).fog_range
+}
+
+fn close_range(actual: (f32, f32), expected: (f32, f32)) {
+    assert!(
+        (actual.0 - expected.0).abs() < 1.0e-3 && (actual.1 - expected.1).abs() < 1.0e-3,
+        "expected {expected:?}, got {actual:?}"
+    );
+}
+
+#[test]
+fn fog_sky_ranges_follow_the_medium_not_a_flat_air_window() {
+    // 12 chunks → 192 blocks of raw render distance for every case.
+    let rd = 192.0f32;
+    let input = |dimension, fog_override| VanillaAtmosphereInput {
+        dimension,
+        fog_override,
+        render_distance_blocks: rd,
+        ..VanillaAtmosphereInput::default()
+    };
+    // Overworld and End air resolve `(0, rd)`; the Nether's thick fog
+    // resolves `(0.05 * rd, min(rd, 192) * 0.5)` in *both* modes.
+    close_range(
+        sky_at(input(VanillaDimension::Overworld, VanillaFogOverride::None)),
+        (0.0, rd),
+    );
+    close_range(
+        sky_at(input(VanillaDimension::End, VanillaFogOverride::None)),
+        (0.0, rd),
+    );
+    close_range(
+        sky_at(input(VanillaDimension::Nether, VanillaFogOverride::None)),
+        (9.6, 96.0),
+    );
+    // Water caps its end at `96 * water_vision` (min the view distance).
+    close_range(
+        sky_at(input(
+            VanillaDimension::Overworld,
+            VanillaFogOverride::Underwater {
+                biome_tint: megu_kernel::VANILLA_PLAINS_WATER_FOG_RGB,
+                depth_blocks: 0.0,
+            },
+        )),
+        (-8.0, 96.0),
+    );
+    // Lava and powder snow ignore the mode entirely.
+    close_range(
+        sky_at(input(VanillaDimension::Overworld, VanillaFogOverride::Lava)),
+        (0.25, 1.0),
+    );
+    close_range(
+        sky_at(input(
+            VanillaDimension::Overworld,
+            VanillaFogOverride::PowderSnow,
+        )),
+        (0.0, 2.0),
+    );
+    // Blindness `ger$a`: `f6 = lerp(min(1, ticks/20), rd, 5)`; a saturated
+    // effect ends at `0.8 * 5 = 4` on the sky.
+    close_range(
+        sky_at(input(
+            VanillaDimension::Overworld,
+            VanillaFogOverride::Blindness {
+                ticks_remaining: 100,
+            },
+        )),
+        (0.0, 4.0),
+    );
+    // Half-way through the 20-tick lerp: `f6 = 192 + 0.5 * (5 - 192) = 98.5`.
+    close_range(
+        sky_at(input(
+            VanillaDimension::Overworld,
+            VanillaFogOverride::Blindness {
+                ticks_remaining: 10,
+            },
+        )),
+        (0.0, 78.8),
+    );
+    // Darkness `ger$b`: `f6 = lerp(getBlendFactor, rd, 15)`; blend `1.0`
+    // saturates at `15`, blend `0.5` gives `103.5`.
+    close_range(
+        sky_at(VanillaAtmosphereInput {
+            dimension: VanillaDimension::Overworld,
+            fog_override: VanillaFogOverride::Darkness {
+                ticks_remaining: 240,
+            },
+            darkness_blend_factor: 1.0,
+            render_distance_blocks: rd,
+            ..VanillaAtmosphereInput::default()
+        }),
+        (0.0, 15.0),
+    );
+    close_range(
+        sky_at(VanillaAtmosphereInput {
+            dimension: VanillaDimension::Overworld,
+            fog_override: VanillaFogOverride::Darkness {
+                ticks_remaining: 240,
+            },
+            darkness_blend_factor: 0.5,
+            render_distance_blocks: rd,
+            ..VanillaAtmosphereInput::default()
+        }),
+        (0.0, 103.5),
+    );
+    // The terrain mode keeps its own outputs on the same table.
+    close_range(
+        fog_at(input(
+            VanillaDimension::Overworld,
+            VanillaFogOverride::Blindness {
+                ticks_remaining: 100,
+            },
+        )),
+        (1.25, 5.0),
+    );
+    close_range(
+        fog_at(VanillaAtmosphereInput {
+            dimension: VanillaDimension::Overworld,
+            fog_override: VanillaFogOverride::Darkness {
+                ticks_remaining: 240,
+            },
+            darkness_blend_factor: 1.0,
+            render_distance_blocks: rd,
+            ..VanillaAtmosphereInput::default()
+        }),
+        (11.25, 15.0),
+    );
+}
+
+#[test]
+fn clear_color_scale_and_mob_effects_drive_the_fog_colour() {
+    // `setupColor`'s void factor is `(eye_y - min_build_y) * scale`, fog
+    // scaled by `factor²` while `factor < 1`. Procedural worlds scale by
+    // `0.03125`, flat worlds by `1.0`.
+    let noon = |clear_color_scale, eye_y| VanillaAtmosphereInput {
+        time_of_day_ticks: 6_000,
+        clear_color_scale,
+        eye_y,
+        min_build_y: -64,
+        render_distance_blocks: 512.0,
+        ..VanillaAtmosphereInput::default()
+    };
+    let surface = resolve_vanilla_sky(noon(0.03125, 64.0)).fog_rgb;
+    // eye -40 → procedural factor 24 * 0.03125 = 0.75 → fog * 0.5625.
+    let deep = resolve_vanilla_sky(noon(0.03125, -40.0)).fog_rgb;
+    for i in 0..3 {
+        let ratio = deep[i] / surface[i];
+        assert!((ratio - 0.5625).abs() < 1.0e-3, "channel {i}: {ratio}");
+    }
+    // The same eye height in a flat world reads factor 24 → no darkening.
+    let flat = resolve_vanilla_sky(noon(1.0, -40.0)).fog_rgb;
+    close_rgb(flat, surface, 1.0e-5);
+    // Flat worlds only darken inside the bottom block: eye -63.5 → 0.5².
+    let flat_deep = resolve_vanilla_sky(noon(1.0, -63.5)).fog_rgb;
+    for i in 0..3 {
+        let ratio = flat_deep[i] / surface[i];
+        assert!((ratio - 0.25).abs() < 1.0e-3, "channel {i}: {ratio}");
+    }
+    // A `MobEffectFogFunction` replaces the void factor outright: with
+    // blindness active the deep-camera fog is black even at scale 1.0.
+    let blind_deep = resolve_vanilla_sky(VanillaAtmosphereInput {
+        time_of_day_ticks: 6_000,
+        clear_color_scale: 1.0,
+        eye_y: -63.5,
+        fog_override: VanillaFogOverride::Blindness {
+            ticks_remaining: 100,
+        },
+        render_distance_blocks: 512.0,
+        ..VanillaAtmosphereInput::default()
+    })
+    .fog_rgb;
+    assert!(blind_deep.iter().all(|c| *c <= 0.05), "{blind_deep:?}");
+    // Blindness's colour factor is `1 - duration/20` inside the last second:
+    // 10 ticks left → factor 0.5 → fog * 0.25 (void path is 4.0 ≥ 1 anyway).
+    let blind_fading = resolve_vanilla_sky(VanillaAtmosphereInput {
+        time_of_day_ticks: 6_000,
+        eye_y: 64.0,
+        fog_override: VanillaFogOverride::Blindness {
+            ticks_remaining: 10,
+        },
+        render_distance_blocks: 512.0,
+        ..VanillaAtmosphereInput::default()
+    })
+    .fog_rgb;
+    for i in 0..3 {
+        let ratio = blind_fading[i] / surface[i];
+        assert!((ratio - 0.25).abs() < 1.0e-3, "channel {i}: {ratio}");
+    }
+    // Darkness' colour factor is `1 - getBlendFactor`: blend 0.5 → 0.5².
+    let dark_fading = resolve_vanilla_sky(VanillaAtmosphereInput {
+        time_of_day_ticks: 6_000,
+        eye_y: 64.0,
+        fog_override: VanillaFogOverride::Darkness {
+            ticks_remaining: 240,
+        },
+        darkness_blend_factor: 0.5,
+        render_distance_blocks: 512.0,
+        ..VanillaAtmosphereInput::default()
+    })
+    .fog_rgb;
+    for i in 0..3 {
+        let ratio = dark_fading[i] / surface[i];
+        assert!((ratio - 0.25).abs() < 1.0e-3, "channel {i}: {ratio}");
+    }
 }

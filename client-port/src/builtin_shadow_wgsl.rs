@@ -895,6 +895,22 @@ pub fn vanilla_air_fog_range(render_distance_blocks: f32) -> (f32, f32) {
     (view - (view / 10.0).clamp(4.0, 64.0), view)
 }
 
+/// `FogRenderer.setupFog` `FOG_SKY` range `(start, end)` in blocks for
+/// Overworld-style air: `(0.0, view)` on the *raw* render distance — the
+/// sky call is the one `renderLevel` makes without the `32.0` floor.
+///
+/// Mirrors `megu_kernel::entity_interp::vanilla_sky_fog_distances`
+/// (`VanillaFogKind::Air { thick_fog: false }`); cross-checked against the
+/// kernel in `client-gpu/tests/sky_atmosphere_tests.rs`.
+pub fn vanilla_sky_air_fog_range(render_distance_blocks: f32) -> (f32, f32) {
+    let view = if render_distance_blocks.is_finite() {
+        render_distance_blocks.clamp(1.0, 4096.0)
+    } else {
+        128.0
+    };
+    (0.0, view)
+}
+
 /// `-ln(1 - 0.92)`: the optical depth at which the terrain mist
 /// ([`compute_yugen_valley_mist`] and its WGSL twin) reaches the `0.92`
 /// ceiling it clamps at.
