@@ -10,10 +10,8 @@
   "vanilla_registry_tables": {
     "client-app/src/spatial_audio.rs": 2,
     "client-app/src/world.rs": 2,
-    "client-app/src/zsh_command_bar.rs": 3,
     "client-gpu/src/entity_appearance.rs": 1,
     "client-gpu/src/live_session.rs": 7,
-    "client-gpu/src/renderer.rs": 1,
     "client-gpu/src/vanilla_atlas_extras.rs": 1,
     "client-gpu/src/vanilla_jar.rs": 2,
     "client-port/src/entity_rig.rs": 1,
@@ -21,7 +19,6 @@
     "client-port/src/vanilla_plus_3d.rs": 3,
     "client-port/src/vanilla_plus_nature.rs": 1,
     "client-port/src/vanilla_plus_visuals.rs": 1,
-    "client-ui/src/creative_screen.rs": 7,
     "client-ui/src/qol_helpers.rs": 1,
     "src/anticheat.rs": 1,
     "src/block_registry.rs": 6,
@@ -52,11 +49,6 @@
     "src/world_mechanisms.rs": 13,
     "src/worldgen.rs": 2
   },
-  "vanilla_texture_path_tables": {
-    "client-gpu/src/entity_appearance.rs": 1,
-    "client-gpu/src/vanilla_jar.rs": 17,
-    "client-gpu/src/vanilla_world_assets.rs": 1
-  },
   "vanilla_tables": {
     "client-app/src/zsh_command_bar.rs": 2,
     "client-gpu/src/entity_appearance.rs": 1,
@@ -69,5 +61,9 @@
     "src/teams_and_commands.rs": 1,
     "src/villager_raid.rs": 1,
     "src/workstations_and_mounts.rs": 1
+  },
+  "vanilla_texture_path_tables": {
+    "client-gpu/src/vanilla_jar.rs": 17,
+    "client-gpu/src/vanilla_world_assets.rs": 1
   }
 }
