@@ -10795,23 +10795,66 @@ impl GeneratedFluidOwner {
     }
     fn schedule(&mut self, pos: BlockPos, fluid: flowing_fluid::Fluid, now: i64, immediate: bool) {
         self.owned.insert(pos);
-        let block = match (fluid.kind, fluid.source()) {
-            (flowing_fluid::Kind::Water, true) => 0,
-            (flowing_fluid::Kind::Water, false) => 1,
-            (flowing_fluid::Kind::Lava, true) => 2,
-            (flowing_fluid::Kind::Lava, false) => 3,
+        let dim_idx = self.dim_index();
+        let delay = if immediate {
+            0
+        } else {
+            self.spread_delay(fluid, dim_idx, false) as i64
         };
-        let dim_idx = if self.dim == DimId::Nether {
+        self.push_tick(pos, fluid, now, delay);
+    }
+
+    /// Reschedule the cell a fluid tick just rewrote, with vanilla's
+    /// `Fluid.getSpreadDelay`.
+    ///
+    /// `FlowingFluid.tick` computes the delay only on the `!isSource()` arm and only
+    /// schedules when the recomputed state differs, which is exactly when
+    /// `rising_lava_step` can be set: a flag without an `updated_self` is unreachable and
+    /// a `false` flag draws nothing from the level's random stream.
+    fn reschedule_after_tick(
+        &mut self,
+        pos: BlockPos,
+        fluid: flowing_fluid::Fluid,
+        now: i64,
+        rising_lava_step: bool,
+    ) {
+        self.owned.insert(pos);
+        let delay = self.spread_delay(fluid, self.dim_index(), rising_lava_step) as i64;
+        self.push_tick(pos, fluid, now, delay);
+    }
+
+    /// This dimension's protocol index (Overworld 0, Nether -1, End 1), which is what
+    /// decides lava's `getTickDelay`, `getDropOff` and `getSlopeFindDistance`.
+    fn dim_index(&self) -> i32 {
+        if self.dim == DimId::Nether {
             -1
         } else if self.dim == DimId::End {
             1
         } else {
             0
-        };
-        let delay = if immediate {
-            0
-        } else {
-            flowing_fluid::fluid_tick_delay_for_dim(fluid.kind, dim_idx) as i64
+        }
+    }
+
+    /// `Fluid.getSpreadDelay` for a reschedule of `fluid` in this dimension, drawing from
+    /// the level's random stream only when vanilla would.
+    ///
+    /// A plain wake-up (`rising == false`) never draws: `FlowingFluid.getSpreadDelay` is
+    /// `getTickDelay` and water does not override it, so only a lava tick that raises its
+    /// own height spends a `Level.random` value on the `nextInt(4)` that decides between
+    /// the base delay and four times it. See `flowing_fluid::fluid_spread_delay_for_dim`.
+    fn spread_delay(&self, fluid: flowing_fluid::Fluid, dim_idx: i32, rising: bool) -> u64 {
+        flowing_fluid::fluid_spread_delay_for_dim(fluid.kind, dim_idx, rising, || {
+            world_rng::next_below(4)
+        })
+    }
+
+    /// Enqueue one fluid tick of `fluid` at `pos`, `delay` game ticks out.
+    fn push_tick(&mut self, pos: BlockPos, fluid: flowing_fluid::Fluid, now: i64, delay: i64) {
+        let block = match (fluid.kind, fluid.source()) {
+            (flowing_fluid::Kind::Water, true) => 0,
+            (flowing_fluid::Kind::Water, false) => 1,
+            (flowing_fluid::Kind::Lava, true) => 2,
+            (flowing_fluid::Kind::Lava, false) => 3,
         };
         self.queue.schedule(scheduled_ticks::ScheduledTick {
             pos,
@@ -10926,7 +10969,10 @@ impl GeneratedFluidOwner {
                 self.write(pos, cell, now)?;
                 if pos == event.pos {
                     if let Some(f) = plan.updated_self {
-                        self.schedule(pos, f, now, false);
+                        // `FlowingFluid.tick` reschedules itself with `getSpreadDelay`,
+                        // not `getTickDelay`, so a lava step that just rose takes four
+                        // times as long unless the level's roll lands on zero.
+                        self.reschedule_after_tick(pos, f, now, plan.rising_lava_step);
                     }
                 }
             }
@@ -10991,13 +11037,28 @@ fn generated_fluid_tick_inner() {
     }
 }
 
-fn generated_fluid_changed(pos: BlockPos, old: u32, state: u32) -> bool {
+/// `LiquidBlock.updateShape`: the fluid wake a neighbour shape change causes.
+///
+/// Vanilla schedules a tick at each `LiquidBlock` whose own fluid state is a source **or**
+/// whose changed neighbour's fluid state is a source, and it asks only about those two
+/// states: there is no ownership test and no same-fluid test. So a spring the engine has
+/// not scheduled before is just as live as one it has, which is what the old
+/// `owner.owned.contains(&neighbour)` gate got wrong — it left every fluid the engine had
+/// not already touched asleep when the block beside it changed shape.
+///
+/// `dim` is the dimension the write happened in. It is a parameter rather than an
+/// assumption because this is reached from the per-cell write path, which is
+/// dimension-aware; reading `block_at` (the Overworld view) would answer from the wrong
+/// cells in any other dimension.
+///
+/// A cell already waiting for a tick is not queued twice (`ScheduledTicks::schedule`
+/// keys on `(pos, block)`), so a write path that also registers the changed cell itself
+/// still ends up with one pending tick per cell and kind.
+fn generated_fluid_changed(dim: DimId, pos: BlockPos, old: u32, state: u32) -> bool {
     if NATIVE_FLUID_WRITE.with(|v| v.get()) {
         return true;
     }
-    // This probe feeds the Overworld write path (`block_at`/`set_block` are
-    // its reads); dimension write paths have their own change tracking.
-    with_fluid_owner(DimId::Overworld, |owner| {
+    with_fluid_owner(dim, |owner| {
         let controlled = owner.owned.contains(&pos);
         if old == state {
             return controlled;
@@ -11013,17 +11074,36 @@ fn generated_fluid_changed(pos: BlockPos, old: u32, state: u32) -> bool {
         }
         for (dx, dy, dz) in LEAF_NEIGHBORS {
             let n = (pos.0 + dx, pos.1 + dy, pos.2 + dz);
-            if !owner.owned.contains(&n) {
-                continue;
-            }
-            if let Some(fluid) = fluid_from_block(block_at(n.0, n.1, n.2)) {
-                if fluid.source() || current.is_some_and(|f| f.source()) {
+            match fluid_from_block(block_at_dim(dim, n.0, n.1, n.2)) {
+                Some(fluid) if liquid_wakes_on_neighbour_change(fluid, current) => {
                     owner.schedule(n, fluid, now, false);
+                }
+                Some(_) => {}
+                // The neighbour is not a liquid any more, so drop its ownership record.
+                // Without this the set only ever grows, and it now takes every liquid a
+                // shape change touches rather than only the springs generation installed.
+                None => {
+                    owner.owned.remove(&n);
                 }
             }
         }
         controlled
     })
+}
+
+/// `LiquidBlock.updateShape`'s gate for the block *beside* a changed cell: it schedules
+/// its own fluid tick when its own fluid state is a source, or when the changed
+/// neighbour's fluid state is one.
+///
+/// The neighbour need not be the same fluid — vanilla compares two `isSource()` answers
+/// and nothing else — and there is deliberately no ownership or registry test here. A
+/// falling column is not a source, so a column beside a changed block does not re-arm
+/// itself through this rule.
+fn liquid_wakes_on_neighbour_change(
+    own: flowing_fluid::Fluid,
+    changed: Option<flowing_fluid::Fluid>,
+) -> bool {
+    own.source() || changed.is_some_and(|fluid| fluid.source())
 }
 
 fn fluid_from_block(st: u32) -> Option<flowing_fluid::Fluid> {
@@ -13330,7 +13410,7 @@ fn set_block_if_inner_dim(
         }
     }
     note_light_edit(dim, Position::new(x, y, z), old, st);
-    let native_fluid_controlled = generated_fluid_changed((x, y, z), old, st);
+    let native_fluid_controlled = generated_fluid_changed(dim, (x, y, z), old, st);
     if st != old {
         schedule_leaf_neighbors(x, y, z, st);
         // Identity, not state: `Containers.dropContentsOnDestroy` is guarded by
@@ -14182,7 +14262,7 @@ fn set_blocks_bulk_dim(dim: DimId, edits: &[(i32, i32, i32, u32)]) -> usize {
             // Event registration is per changed cell: placing a hopper or a
             // fluid registers it in the same sets the per-block path owns.
             if dim == DimId::Overworld {
-                let native_fluid_controlled = generated_fluid_changed((x, y, z), old, st);
+                let native_fluid_controlled = generated_fluid_changed(dim, (x, y, z), old, st);
                 register_overworld_scheduled(x, y, z, st, native_fluid_controlled);
             } else {
                 register_dim_scheduled(dim, x, y, z, st);

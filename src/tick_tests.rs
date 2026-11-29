@@ -1034,6 +1034,62 @@ fn waterlogged_source_flows_on_fifth_game_tick_without_replacing_its_block() {
     WATERLOGGED_DEFER.with(|v| v.borrow_mut().clear());
 }
 
+/// `LiquidBlock.updateShape` re-arms a block beside a changed cell when either that
+/// block's own fluid or the changed neighbour's fluid is a **source**. That is the whole
+/// predicate: no ownership test, no same-fluid test, no dimension test. A liquid the
+/// engine has never scheduled wakes exactly like one it has, which is what the old
+/// `owner.owned.contains(&neighbour)` gate broke, and a pair of flowing cells does not
+/// wake at all.
+#[test]
+fn a_neighbour_shape_change_rearms_a_liquid_only_through_the_source_test() {
+    let water_source = flowing_fluid::Fluid {
+        kind: flowing_fluid::Kind::Water,
+        level: 0,
+    };
+    let water_flowing = flowing_fluid::Fluid {
+        kind: flowing_fluid::Kind::Water,
+        level: 3,
+    };
+    let water_falling = flowing_fluid::Fluid {
+        kind: flowing_fluid::Kind::Water,
+        level: 8,
+    };
+    let lava_source = flowing_fluid::Fluid {
+        kind: flowing_fluid::Kind::Lava,
+        level: 0,
+    };
+    let lava_flowing = flowing_fluid::Fluid {
+        kind: flowing_fluid::Kind::Lava,
+        level: 2,
+    };
+
+    // Either side being a source is enough, and the two sides need not share a fluid.
+    assert!(liquid_wakes_on_neighbour_change(
+        water_source,
+        Some(lava_flowing)
+    ));
+    assert!(liquid_wakes_on_neighbour_change(
+        water_flowing,
+        Some(lava_source)
+    ));
+    assert!(liquid_wakes_on_neighbour_change(water_source, None));
+    // Two flowing cells are not a source, so vanilla leaves them asleep.
+    assert!(!liquid_wakes_on_neighbour_change(
+        water_flowing,
+        Some(lava_flowing)
+    ));
+    assert!(!liquid_wakes_on_neighbour_change(water_flowing, None));
+    // A falling column is not a source and does not re-arm through this rule.
+    assert!(!liquid_wakes_on_neighbour_change(
+        water_falling,
+        Some(lava_flowing)
+    ));
+    assert!(!liquid_wakes_on_neighbour_change(
+        water_flowing,
+        Some(water_falling)
+    ));
+}
+
 #[cfg(megu_vanilla_data)]
 #[test]
 fn world_mechanisms_fluid_reactions_resolve_vanilla_blocks() {

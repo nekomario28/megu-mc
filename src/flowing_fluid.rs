@@ -119,6 +119,54 @@ pub(crate) fn fluid_tick_delay_for_dim(kind: Kind, dim: i32) -> u64 {
     }
 }
 
+/// `FluidState.getOwnHeight` — `getAmount() / 9` — ordered the way
+/// `LavaFluid.getSpreadDelay` orders it.
+///
+/// Vanilla compares the two heights as floats, but both sides divide by the same `9.0`
+/// and `getAmount()` is an integer, so the comparison is the integer one: a step rises
+/// exactly when its `getAmount()` grows. Neither side may be a falling column — vanilla
+/// short-circuits on the `FALLING` property before it looks at either height — and since
+/// a falling column reports `getAmount() == 8` for every level, the amount ordering and
+/// the `FALLING` test both have to be spelled out.
+fn lava_step_raises_height(old_level: u8, new_level: u8) -> bool {
+    !is_falling_level(old_level)
+        && !is_falling_level(new_level)
+        && amount_of_level(new_level) > amount_of_level(old_level)
+}
+
+/// `LavaFluid.getSpreadDelay`, the delay a fluid tick reschedules *itself* with.
+///
+/// `FlowingFluid.getSpreadDelay` is `return getTickDelay(level)` and `WaterFluid` does
+/// not override it, so water is always [`fluid_tick_delay_for_dim`]. `LavaFluid` does
+/// override it: a step that keeps both states non-empty and non-`FALLING` and raises
+/// the fluid's own height takes **four times** as long, unless
+/// `level.getRandom().nextInt(4)` comes back zero. A rising lava strand therefore
+/// refreshes at 40 game ticks in an ultrawarm dimension and 120 elsewhere in three draws
+/// of four — the divergence that makes a lava fall slower than a straight
+/// `getTickDelay` port.
+///
+/// `roll` is drawn **only** when the structural tests hold, mirroring Java's
+/// short-circuit `&&`. Drawing unconditionally, or drawing for a water tick, shifts every
+/// later consumer of the level's random stream: the override consumes one
+/// `Level.random` value, so a scheduler that always drew would desynchronise lava
+/// adjacent randomness from vanilla even when no delay changed.
+///
+/// `rising` is [`Plan::rising_lava_step`]; a caller with no committed self-update passes
+/// `false` and draws nothing.
+pub(crate) fn fluid_spread_delay_for_dim(
+    kind: Kind,
+    dim: i32,
+    rising: bool,
+    roll: impl FnOnce() -> u32,
+) -> u64 {
+    let base = fluid_tick_delay_for_dim(kind, dim);
+    if matches!(kind, Kind::Lava) && rising && roll() != 0 {
+        base * 4
+    } else {
+        base
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Cell {
     Air,
@@ -341,6 +389,10 @@ pub(crate) struct Plan {
     /// Lava-to-block changes that the caller must apply with its block writer.
     pub solidifications: Vec<(Pos, Solidification)>,
     pub updated_self: Option<Fluid>,
+    /// Whether this tick's own re-liquify rises, i.e. whether the caller's
+    /// [`fluid_spread_delay_for_dim`] has to draw for lava's quadrupled delay. Always
+    /// `false` for a tick that committed no self-update.
+    pub rising_lava_step: bool,
 }
 
 /// One modded fluid's state: its [`CustomFluidRegistry`] id and fluid level.
@@ -382,6 +434,12 @@ struct Flow {
     writes: Vec<(Pos, LiquidCell)>,
     reactions: Vec<(Pos, Reaction)>,
     updated_self: Option<u8>,
+    /// Whether this tick's own re-liquify satisfies the rise test in
+    /// `LavaFluid.getSpreadDelay`. Only lava's override reads it (`getTickDelay * 4` in
+    /// three draws of four); the flag is vocabulary-neutral, so it is computed here where
+    /// both the old and the new level are still in hand instead of being re-read by the
+    /// caller.
+    self_rise: bool,
 }
 
 /// What a contact turned into, in either vocabulary: the vanilla [`Solidification`], or a
@@ -777,6 +835,7 @@ fn run_flow<W: Reader>(
             writes: cx.writes,
             reactions: cx.reactions,
             updated_self: None,
+            self_rise: false,
         });
     };
 
@@ -788,10 +847,13 @@ fn run_flow<W: Reader>(
             writes: cx.writes,
             reactions: cx.reactions,
             updated_self: None,
+            self_rise: false,
         });
     }
     let mut updated_self = None;
+    let mut self_rise = false;
     if !is_source_level(current) {
+        let previous = current;
         match cx.new_liquid(p)? {
             None => {
                 cx.put(p, LiquidCell::Air)?;
@@ -799,6 +861,7 @@ fn run_flow<W: Reader>(
                     writes: cx.writes,
                     reactions: cx.reactions,
                     updated_self,
+                    self_rise: false,
                 });
             }
             Some(next) if next != current => {
@@ -811,6 +874,7 @@ fn run_flow<W: Reader>(
                 )?;
                 current = next;
                 updated_self = Some(next);
+                self_rise = lava_step_raises_height(previous, next);
             }
             Some(_) => {}
         }
@@ -851,6 +915,7 @@ fn run_flow<W: Reader>(
                 writes: cx.writes,
                 reactions: cx.reactions,
                 updated_self,
+                self_rise,
             });
         }
     }
@@ -878,6 +943,7 @@ fn run_flow<W: Reader>(
         writes: cx.writes,
         reactions: cx.reactions,
         updated_self,
+        self_rise,
     })
 }
 
@@ -917,6 +983,10 @@ fn vanilla_plan(kind: Kind, flow: Flow) -> Plan {
             })
             .collect(),
         updated_self: flow.updated_self.map(|level| Fluid { kind, level }),
+        // Only a lava tick can quadruple its own reschedule. The machine measures the rise
+        // for both kinds because the rise test is fluid-agnostic, so the lava-ness gate
+        // belongs here, next to the kind, rather than in the caller.
+        rising_lava_step: flow.self_rise && matches!(kind, Kind::Lava),
     }
 }
 
@@ -2197,6 +2267,149 @@ mod tests {
                 .contains(&((1, 0, 0), Cell::Fluid(fluid(Kind::Lava, 2)))),
             "Overworld lava drops two levels per step: {:?}",
             plan.writes
+        );
+    }
+
+    /// `FlowingFluid.getSpreadDelay` is `getTickDelay`; `WaterFluid` does not override it
+    /// and `LavaFluid` quadruples it for a rising step. The roll is drawn only when the
+    /// rise predicates hold, so neither a water tick nor a flat lava tick may touch the
+    /// level's random stream - a scheduler that always drew would shift every later
+    /// `Level.random` consumer.
+    #[test]
+    fn only_a_rising_lava_step_draws_for_a_quadrupled_reschedule() {
+        for dim in [-1, 0, 1] {
+            let mut rolls = 0;
+            let delay = fluid_spread_delay_for_dim(Kind::Water, dim, true, || {
+                rolls += 1;
+                1
+            });
+            assert_eq!(delay, 5, "water reschedules at getTickDelay in dim {dim}");
+            assert_eq!(rolls, 0, "a water tick must not draw in dim {dim}");
+        }
+
+        for (dim, base) in [(-1, 10), (0, 30), (1, 30)] {
+            let mut rolls = 0;
+            let delay = fluid_spread_delay_for_dim(Kind::Lava, dim, false, || {
+                rolls += 1;
+                1
+            });
+            assert_eq!(delay, base, "flat lava keeps getTickDelay in dim {dim}");
+            assert_eq!(
+                rolls, 0,
+                "lava that did not rise must not draw in dim {dim}"
+            );
+        }
+
+        for (dim, base) in [(-1, 10), (0, 30), (1, 30)] {
+            // `nextInt(4) == 0` keeps the base delay; 1..=3 multiply it by four.
+            assert_eq!(
+                fluid_spread_delay_for_dim(Kind::Lava, dim, true, || 0),
+                base,
+                "roll 0 keeps getTickDelay in dim {dim}"
+            );
+            for roll in 1..=3 {
+                assert_eq!(
+                    fluid_spread_delay_for_dim(Kind::Lava, dim, true, || roll),
+                    base * 4,
+                    "roll {roll} quadruples the delay in dim {dim}"
+                );
+            }
+            // One draw per rising reschedule, not one per candidate value.
+            let mut rolls = 0;
+            fluid_spread_delay_for_dim(Kind::Lava, dim, true, || {
+                rolls += 1;
+                2
+            });
+            assert_eq!(
+                rolls, 1,
+                "a rising reschedule draws exactly once in dim {dim}"
+            );
+        }
+    }
+
+    /// `LavaFluid.getSpreadDelay` reads `FluidState.getHeight`, i.e. `getAmount()/9`, and
+    /// refuses both `FALLING` states before it compares either height.
+    #[test]
+    fn the_lava_rise_test_is_a_height_comparison_over_non_falling_states() {
+        // `getAmount()` grows as the level number falls, so 7 -> 6 is a rise.
+        assert!(lava_step_raises_height(7, 6));
+        assert!(lava_step_raises_height(4, 2));
+        // An unchanged level is not a rise, and a weaker level is a fall.
+        assert!(!lava_step_raises_height(4, 4));
+        assert!(!lava_step_raises_height(2, 4));
+        // A source already reports the full `getAmount() == 8`, so nothing is taller.
+        assert!(!lava_step_raises_height(0, 0));
+        assert!(!lava_step_raises_height(0, 1));
+        // `FALLING` short-circuits vanilla first, and a falling column reports
+        // `getAmount() == 8` whatever its level, so neither side may be one.
+        assert!(!lava_step_raises_height(8, 7));
+        assert!(!lava_step_raises_height(7, 8));
+        assert!(!lava_step_raises_height(8, 8));
+    }
+
+    /// The rise has to be reported by the tick that committed the re-liquify: once the
+    /// write lands the old level is gone, so a scheduler cannot re-derive
+    /// `new.getHeight() > old.getHeight()` from the world afterwards.
+    #[test]
+    fn a_reinforced_flowing_lava_tick_reports_its_rise() {
+        let mut world = ContactWorld::new(0);
+        world.cells.insert((0, -1, 0), Cell::Solid);
+        // Flowing lava at level 4 reinforced by a source: `getNewLiquid` answers
+        // `max(amount) - drop_off` = `8 - 2` = 6, i.e. level 2, so `getAmount` grows
+        // 4 -> 6 and vanilla quadruples the reschedule.
+        world
+            .cells
+            .insert((0, 0, 0), Cell::Fluid(fluid(Kind::Lava, 4)));
+        world
+            .cells
+            .insert((1, 0, 0), Cell::Fluid(fluid(Kind::Lava, 0)));
+        let plan = tick(&mut world, (0, 0, 0), Kind::Lava, false, false).unwrap();
+        assert_eq!(
+            plan.updated_self,
+            Some(fluid(Kind::Lava, 2)),
+            "a reinforced flowing cell re-liquifies to the stronger level"
+        );
+        assert!(
+            plan.rising_lava_step,
+            "level 4 -> 2 raises getAmount 4 -> 6, so the reschedule must draw"
+        );
+
+        // The same geometry for water re-liquifies identically, but `WaterFluid` inherits
+        // `FlowingFluid.getSpreadDelay`, so the plan must not ask for a quadrupled delay.
+        let mut water = ContactWorld::new(0);
+        water.cells.insert((0, -1, 0), Cell::Solid);
+        water
+            .cells
+            .insert((0, 0, 0), Cell::Fluid(fluid(Kind::Water, 4)));
+        water
+            .cells
+            .insert((1, 0, 0), Cell::Fluid(fluid(Kind::Water, 0)));
+        let plan = tick(&mut water, (0, 0, 0), Kind::Water, false, false).unwrap();
+        assert_eq!(plan.updated_self, Some(fluid(Kind::Water, 2)));
+        assert!(
+            !plan.rising_lava_step,
+            "water never quadruples its spread delay"
+        );
+
+        // A lava cell under a lava column becomes a falling column: `getAmount` also grows
+        // 4 -> 8, but `FALLING` refuses the rise test before any height is compared.
+        let mut falling = ContactWorld::new(0);
+        falling.cells.insert((0, -1, 0), Cell::Solid);
+        falling
+            .cells
+            .insert((0, 0, 0), Cell::Fluid(fluid(Kind::Lava, 4)));
+        falling
+            .cells
+            .insert((0, 1, 0), Cell::Fluid(fluid(Kind::Lava, 3)));
+        let plan = tick(&mut falling, (0, 0, 0), Kind::Lava, false, false).unwrap();
+        assert_eq!(
+            plan.updated_self,
+            Some(fluid(Kind::Lava, 8)),
+            "a cell under lava re-liquifies to a falling column"
+        );
+        assert!(
+            !plan.rising_lava_step,
+            "a falling column never quadruples its spread delay"
         );
     }
 
