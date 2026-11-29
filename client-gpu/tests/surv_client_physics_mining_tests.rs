@@ -236,7 +236,7 @@ fn obsidian_diamond_pickaxe_mining_does_not_finish_or_restart_early() {
         "correct 9.375 second obsidian dig must survive two seconds"
     );
     assert!(
-        live.active_block_break_overlay().is_some(),
+        !live.block_break_stage_targets([0.5, 1.5, 0.5]).is_empty(),
         "the same dig attempt must remain active"
     );
     assert!(
@@ -244,7 +244,7 @@ fn obsidian_diamond_pickaxe_mining_does_not_finish_or_restart_early() {
         "dig completes at vanilla time"
     );
     assert!(
-        live.active_block_break_overlay().is_none(),
+        live.block_break_stage_targets([0.5, 1.5, 0.5]).is_empty(),
         "completed attempt waits for the authoritative block update"
     );
     assert!(

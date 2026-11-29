@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use megu_client_gpu::atmosphere::{
     AtmosphereParams, BiomeAtmosphereBlender, CameraFluid, ChunkFadeTracker,
 };
+use megu_client_gpu::crack_overlay_pass::CrackTarget;
 use megu_client_gpu::renderer::{
     block_selection_outline_lines, request_gpu_device, screenshot_output_path, write_rgba_png,
     ComposedFrame, FirstPersonViewmodel, GameplayScreenOverlay, GpuRenderer, OFFSCREEN_FORMAT,
@@ -135,6 +137,52 @@ fn upload_fallback_world_assets(renderer: &mut GpuRenderer) {
     renderer.upload_world_env_assets(&VanillaWorldAssets::fallback());
 }
 
+/// Six outward-counterclockwise unit-cube decal quads — the geometry Vanilla
+/// re-tessellates for a full block, already projected onto the crack texture.
+fn crack_target(pos: [i32; 3], stage: u8) -> CrackTarget {
+    use megu_client_gpu::crack_overlay_pass::{CrackQuad, crack_decal_uv};
+    use megu_client_mesh::Direction;
+
+    let faces = [
+        (
+            Direction::Down,
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+        ),
+        (
+            Direction::Up,
+            [[0.0, 1.0, 0.0], [1.0, 1.0, 0.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]],
+        ),
+        (
+            Direction::North,
+            [[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0]],
+        ),
+        (
+            Direction::South,
+            [[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]],
+        ),
+        (
+            Direction::West,
+            [[0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 1.0], [0.0, 1.0, 0.0]],
+        ),
+        (
+            Direction::East,
+            [[1.0, 0.0, 1.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [1.0, 1.0, 1.0]],
+        ),
+    ];
+    let quads: Vec<CrackQuad> = faces
+        .into_iter()
+        .map(|(face, positions)| CrackQuad {
+            positions,
+            uv: positions.map(|position| crack_decal_uv(position, face)),
+        })
+        .collect();
+    CrackTarget {
+        pos,
+        stage,
+        quads: Arc::from(quads),
+    }
+}
+
 #[test]
 fn gpu_block_break_overlay_renders_changed_crack_pixels() {
     let Some(mut renderer) = visual_renderer() else {
@@ -143,12 +191,37 @@ fn gpu_block_break_overlay_renders_changed_crack_pixels() {
     upload_fallback_world_assets(&mut renderer);
     let camera = visual_camera();
     let baseline = render_visual_frame(&mut renderer, &camera);
-    renderer.set_block_break_overlay(Some(([0, 0, -2], 9)));
+    // A full-block decal in front of the visual camera: the pass draws the
+    // block's own model quads, projected through the crack texture.
+    renderer.set_block_break_targets(vec![crack_target([0, 0, -2], 9)]);
+    assert_eq!(renderer.block_break_targets().len(), 1);
     let cracked = render_visual_frame(&mut renderer, &camera);
     let changed = changed_pixels(&baseline, &cracked);
     assert!(
         changed > 16,
         "block-break overlay must draw non-zero changed crack pixels, got {changed}"
+    );
+    // The multiply blend darkens the destination: a crack frame must never be
+    // brighter on average than the untouched frame.
+    let mean = |pixels: &[u8]| -> f64 {
+        pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| f64::from(px[0]) + f64::from(px[1]) + f64::from(px[2]))
+            .sum::<f64>()
+            / pixels.len() as f64
+    };
+    assert!(
+        mean(&cracked) <= mean(&baseline) + 1.0,
+        "multiply cracks must not brighten the block"
+    );
+    renderer.set_block_break_targets(Vec::new());
+    let restored = render_visual_frame(&mut renderer, &camera);
+    assert_eq!(
+        changed_pixels(&baseline, &restored),
+        0,
+        "clearing the target set must restore the baseline frame"
     );
 }
 

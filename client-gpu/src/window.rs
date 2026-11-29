@@ -10564,10 +10564,12 @@ impl GpuApp {
             .active
             .as_mut()
             .expect("visible frame has an active window");
-        active.renderer.set_player_position(self.camera.position);
-        active
-            .renderer
-            .set_block_break_overlay(live.active_block_break_overlay());
+        let camera_position = self.camera.position;
+        active.renderer.set_player_position(camera_position);
+        // Vanilla culls a destroy progress by its own camera-to-block
+        // distance each frame, so the target set is rebuilt here.
+        let block_break_targets = live.block_break_targets(camera_position.map(f64::from));
+        active.renderer.set_block_break_targets(block_break_targets);
         let dimension_kind = live.dimension_kind();
         let world_time = live.world_time_ticks();
         let sun_dir = megu_client_mesh::builtin_shadow_wgsl::compute_sun_direction(world_time);

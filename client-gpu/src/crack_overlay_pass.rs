@@ -1,35 +1,51 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-//! Standalone block-break crack overlay pass.
+//! Vanilla block-break crack overlay pass.
 //!
-//! The pass renders Vanilla's ten `destroy_stage` textures as one horizontal
-//! strip over a slightly inflated unit cube. All GPU resources are retained by
-//! [`BlockBreakCrackPass`]; once a target is active, encoding a frame performs
-//! one 80-byte uniform write and one indexed draw without heap allocation in
-//! this crate's code.
+//! Mirrors `LevelRenderer.renderLevel`'s `destroyProgress` loop: every
+//! `BlockDestructionProgress` position is re-tessellated with its own block
+//! model geometry (`BlockRenderDispatcher.renderBatched`), the crack texture is
+//! projected onto that geometry from the block-local vertex position and the
+//! face direction (`SheetedDecalTextureGenerator`, whose model UVs are
+//! discarded), and the result is multiplied onto the already-lit destination
+//! (`CRUMBLING_TRANSPARENCY`: `blendFuncSeparate(DST_COLOR, SRC_COLOR, ONE,
+//! ZERO)`) with a polygon offset toward the viewer
+//! (`POLYGON_OFFSET_LAYERING`).
+//!
+//! All decal math runs on the CPU while targets are staged: encoding a frame
+//! performs one 64-byte uniform write and one indexed draw for every target at
+//! once, and staging touches its scratch buffers only when the target set —
+//! position, stage or decal geometry — actually changed.
+//!
+//! Unsupported model classes: geometry comes from the blockstate/model JSON
+//! bake, so blocks Vanilla renders through a block entity (chests, beds,
+//! banners, shulker boxes, signs, bells, conduits) contribute whatever their
+//! model JSON contains — nothing at all when it is element-less — instead of a
+//! `RenderShape`-keyed early-out. Modded dynamic states with no name in the
+//! synced registry draw no crack; a session with no block-model catalog at all
+//! falls back to [`crack_fallback_cube`], since Vanilla itself always has
+//! models and dropping the overlay entirely would hide break progress.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use bytemuck::{Pod, Zeroable};
-use wgpu::util::DeviceExt;
+
+use megu_client_mesh::{BakedModelQuad, Direction};
 
 use crate::vanilla_world_assets::{DecodedRgbaTexture, VanillaWorldAssets};
 
 /// Number of Vanilla block-destruction stages in the horizontal strip.
 pub const CRACK_STAGE_COUNT: u32 = 10;
-/// Distance the crack cube is inflated beyond the targeted block on every side.
-pub const CRACK_CUBE_INFLATION: f32 = 0.003;
-/// Minimum local coordinate of the inflated crack cube.
-pub const CRACK_CUBE_MIN: f32 = -CRACK_CUBE_INFLATION;
-/// Maximum local coordinate of the inflated crack cube.
-pub const CRACK_CUBE_MAX: f32 = 1.0 + CRACK_CUBE_INFLATION;
+/// Highest stage index the overlay accepts (`ModelBakery.DESTROY_TYPES` has 10).
+pub const CRACK_STAGE_MAX: u8 = (CRACK_STAGE_COUNT - 1) as u8;
+/// Vanilla `rendertype_crumbling.fsh` coverage test: `if (color.a < 0.1) discard;`.
+pub const CRACK_ALPHA_DISCARD: f32 = 0.1;
 
-/// WGSL for the world-space crack box. The strip UV is formed in the vertex
-/// shader as `(stage + local_u) / 10`; the stage is clamped defensively even
-/// though the host uniform writer already performs the same clamp.
+/// WGSL for the block-model crack decal. Every vertex already carries its
+/// world position and its final destroy-strip UV, so the shader only applies
+/// the view-projection and the Vanilla alpha coverage test.
 pub const CRACK_OVERLAY_WGSL: &str = r#"
 struct CrackUniforms {
     view_proj: mat4x4<f32>,
-    block_origin_stage: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> uniforms: CrackUniforms;
@@ -43,29 +59,26 @@ struct VertexOutput {
 
 @vertex
 fn vs_crack_overlay(
-    @location(0) local_position: vec3<f32>,
-    @location(1) local_uv: vec2<f32>,
+    @location(0) world_position: vec3<f32>,
+    @location(1) strip_uv: vec2<f32>,
 ) -> VertexOutput {
-    let world_position = uniforms.block_origin_stage.xyz + local_position;
-    let stage = clamp(uniforms.block_origin_stage.w, 0.0, 9.0);
     var out: VertexOutput;
     out.clip_position = uniforms.view_proj * vec4<f32>(world_position, 1.0);
-    out.strip_uv = vec2<f32>((stage + local_uv.x) / 10.0, local_uv.y);
+    out.strip_uv = strip_uv;
     return out;
 }
 
 @fragment
 fn fs_crack_overlay(in: VertexOutput) -> @location(0) vec4<f32> {
     let texel = textureSample(crack_strip, crack_sampler, in.strip_uv);
-    if (texel.a < 0.05) {
+    if (texel.a < 0.1) {
         discard;
     }
     return texel;
 }
 "#;
 
-/// One crack-cube vertex: inflated block-local position plus un-inflated
-/// face-local UV coordinates.
+/// One crack-decal vertex: world position plus the finished destroy-strip UV.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct CrackVertex {
@@ -73,80 +86,17 @@ pub struct CrackVertex {
     pub uv: [f32; 2],
 }
 
-/// Uniform record written by the hot path. The layout is exactly 80 bytes:
-/// one `mat4x4<f32>` followed by `block_origin.xyz` and the clamped stage in
-/// `block_origin_stage.w`.
+/// Uniform record written by the encode path: exactly one `mat4x4<f32>`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct CrackUniforms {
     pub view_proj: [[f32; 4]; 4],
-    pub block_origin_stage: [f32; 4],
 }
 
-const fn crack_vertex(position: [f32; 3], uv: [f32; 2]) -> CrackVertex {
-    CrackVertex { position, uv }
+/// Build the exact uniform value the encode path uploads for a frame.
+pub fn crack_uniform(view_proj: [[f32; 4]; 4]) -> CrackUniforms {
+    CrackUniforms { view_proj }
 }
-
-const fn build_crack_cube_vertices() -> [CrackVertex; 24] {
-    let m = CRACK_CUBE_MIN;
-    let x = CRACK_CUBE_MAX;
-    // Four perimeter vertices per face. UVs always cover the full face; the
-    // ordering rotates the face-local frame where needed so every quad remains
-    // planar and non-self-intersecting.
-    let faces = [
-        // -Y
-        [[m, m, m], [m, m, x], [x, m, x], [x, m, m]],
-        // +Y
-        [[m, x, m], [x, x, m], [x, x, x], [m, x, x]],
-        // -Z
-        [[m, m, m], [x, m, m], [x, x, m], [m, x, m]],
-        // +Z
-        [[m, m, x], [m, x, x], [x, x, x], [x, m, x]],
-        // -X
-        [[m, m, m], [m, x, m], [m, x, x], [m, m, x]],
-        // +X
-        [[x, m, m], [x, m, x], [x, x, x], [x, x, m]],
-    ];
-    let mut out = [crack_vertex([0.0; 3], [0.0; 2]); 24];
-    let mut face = 0;
-    while face < 6 {
-        let mut corner = 0;
-        while corner < 4 {
-            let uv = match corner {
-                0 => [0.0, 1.0],
-                1 => [1.0, 1.0],
-                2 => [1.0, 0.0],
-                _ => [0.0, 0.0],
-            };
-            out[face * 4 + corner] = crack_vertex(faces[face][corner], uv);
-            corner += 1;
-        }
-        face += 1;
-    }
-    out
-}
-
-const fn build_crack_cube_indices() -> [u32; 36] {
-    let mut out = [0u32; 36];
-    let mut face = 0;
-    while face < 6 {
-        let base = (face * 4) as u32;
-        let at = face * 6;
-        out[at] = base;
-        out[at + 1] = base + 2;
-        out[at + 2] = base + 1;
-        out[at + 3] = base;
-        out[at + 4] = base + 3;
-        out[at + 5] = base + 2;
-        face += 1;
-    }
-    out
-}
-
-/// Twenty-four pre-inflated cube vertices, four per face.
-pub const CRACK_CUBE_VERTICES: [CrackVertex; 24] = build_crack_cube_vertices();
-/// Thirty-six cube indices, two triangles per face.
-pub const CRACK_CUBE_INDICES: [u32; 36] = build_crack_cube_indices();
 
 const CRACK_VERTEX_ATTRS: [wgpu::VertexAttribute; 2] = [
     wgpu::VertexAttribute {
@@ -167,18 +117,290 @@ const CRACK_VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBuffe
     attributes: &CRACK_VERTEX_ATTRS,
 };
 
-const CRACK_BLEND: wgpu::BlendState = wgpu::BlendState {
+/// Vanilla `CRUMBLING_TRANSPARENCY`
+/// (`RenderStateShard.lambda$static$8`): `blendFuncSeparate(DST_COLOR,
+/// SRC_COLOR, ONE, ZERO)`. GL blends `src·Fsrc + dst·Fdst`, so the crack texel
+/// and the lit destination multiply each other (`2·src·dst`) while the alpha
+/// channel passes the texel through untouched.
+pub const CRACK_BLEND: wgpu::BlendState = wgpu::BlendState {
     color: wgpu::BlendComponent {
-        src_factor: wgpu::BlendFactor::SrcAlpha,
-        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+        src_factor: wgpu::BlendFactor::Dst,
+        dst_factor: wgpu::BlendFactor::Src,
         operation: wgpu::BlendOperation::Add,
     },
     alpha: wgpu::BlendComponent {
         src_factor: wgpu::BlendFactor::One,
-        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+        dst_factor: wgpu::BlendFactor::Zero,
         operation: wgpu::BlendOperation::Add,
     },
 };
+
+/// Vanilla `POLYGON_OFFSET_LAYERING`: `RenderSystem.polygonOffset(-1.0F,
+/// -10.0F)`. The decal keeps the block's own geometry, so the depth bias — not
+/// an inflated hull — resolves the coplanar z-fight.
+pub const CRACK_DEPTH_BIAS: wgpu::DepthBiasState = wgpu::DepthBiasState {
+    constant: -10,
+    slope_scale: -1.0,
+    clamp: 0.0,
+};
+
+/// One decal quad: the model's block-local corners plus the projected crack
+/// UVs. Model UVs, textures, tint and cull face are intentionally dropped —
+/// Vanilla's decal generator overrides `setUv` with the projected value.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CrackQuad {
+    pub positions: [[f32; 3]; 4],
+    pub uv: [[f32; 2]; 4],
+}
+
+const fn face_normal(direction: Direction) -> [f32; 3] {
+    match direction {
+        Direction::Down => [0.0, -1.0, 0.0],
+        Direction::Up => [0.0, 1.0, 0.0],
+        Direction::North => [0.0, 0.0, -1.0],
+        Direction::South => [0.0, 0.0, 1.0],
+        Direction::West => [-1.0, 0.0, 0.0],
+        Direction::East => [1.0, 0.0, 0.0],
+    }
+}
+
+/// Vanilla `Direction.getNearest`: the axis direction with the largest dot
+/// product against `normal`, ties resolved by `Direction.ALL` order (a zero or
+/// non-axis normal therefore falls back to `Down`). The seed is
+/// `Float.MIN_VALUE` (1.4e-45), the smallest positive `f32`.
+pub fn crack_face_for_normal(normal: [f32; 3]) -> Direction {
+    let mut best = Direction::Down;
+    let mut best_dot = f32::from_bits(1);
+    for direction in Direction::ALL {
+        let step = face_normal(direction);
+        let dot = normal[0] * step[0] + normal[1] * step[1] + normal[2] * step[2];
+        if dot > best_dot {
+            best_dot = dot;
+            best = direction;
+        }
+    }
+    best
+}
+
+fn rotate_y(vector: [f32; 3], angle: f32) -> [f32; 3] {
+    let (sin, cos) = angle.sin_cos();
+    [
+        cos * vector[0] + sin * vector[2],
+        vector[1],
+        -sin * vector[0] + cos * vector[2],
+    ]
+}
+
+fn rotate_z(vector: [f32; 3], angle: f32) -> [f32; 3] {
+    let (sin, cos) = angle.sin_cos();
+    [
+        cos * vector[0] - sin * vector[1],
+        sin * vector[0] + cos * vector[1],
+        vector[2],
+    ]
+}
+
+fn rotate_x(vector: [f32; 3], angle: f32) -> [f32; 3] {
+    let (sin, cos) = angle.sin_cos();
+    [
+        vector[0],
+        cos * vector[1] - sin * vector[2],
+        sin * vector[1] + cos * vector[2],
+    ]
+}
+
+/// `org.joml.Quaternionf.rotationXYZ(x, y, z)` as applied to a vector: the
+/// composed matrix is `Rx · Ry · Rz`, so `Rz` runs first.
+fn rotate_xyz(vector: [f32; 3], x: f32, y: f32, z: f32) -> [f32; 3] {
+    rotate_x(rotate_y(rotate_z(vector, z), y), x)
+}
+
+/// `Direction.getRotation()` (`net.minecraft.core.Direction.b`), the six
+/// `Quaternionf` literals from the enum's switch verbatim.
+fn direction_rotation(vector: [f32; 3], face: Direction) -> [f32; 3] {
+    use std::f32::consts::{FRAC_PI_2, PI};
+    match face {
+        Direction::Down => rotate_x(vector, PI),
+        Direction::Up => vector,
+        Direction::North => rotate_xyz(vector, FRAC_PI_2, 0.0, PI),
+        Direction::South => rotate_x(vector, FRAC_PI_2),
+        Direction::West => rotate_xyz(vector, FRAC_PI_2, 0.0, FRAC_PI_2),
+        Direction::East => rotate_xyz(vector, FRAC_PI_2, 0.0, -FRAC_PI_2),
+    }
+}
+
+/// Vanilla `SheetedDecalTextureGenerator.setNormal` decal UV: the block-local
+/// vertex position is rotated by `Y(π)`, `X(−π/2)` and the face's
+/// `Direction.getRotation()`, and the negated `x`/`y` components become the
+/// texture coordinate with `textureScale = 1.0`. The result is unbounded: one
+/// texture period per block, independent of the model's own UV layout.
+pub fn crack_decal_uv(position: [f32; 3], face: Direction) -> [f32; 2] {
+    use std::f32::consts::{FRAC_PI_2, PI};
+    let rotated = direction_rotation(rotate_x(rotate_y(position, PI), -FRAC_PI_2), face);
+    [-rotated[0], -rotated[1]]
+}
+
+/// Project one model quad onto the crack decal. Winding is preserved from the
+/// baker, so back-face culling matches the terrain pass.
+pub fn crack_quad_from_model(quad: &BakedModelQuad) -> CrackQuad {
+    let face = crack_face_for_normal(quad.normal);
+    CrackQuad {
+        positions: quad.positions,
+        uv: quad
+            .positions
+            .map(|position| crack_decal_uv(position, face)),
+    }
+}
+
+/// Decal geometry for one block state. An empty result is Vanilla's own
+/// outcome for states whose model has no elements (chests, beds, banners and
+/// shulker boxes resolve to an element-less model, and `renderBatched` draws
+/// nothing for a `RenderShape` other than `MODEL`).
+pub fn crack_quads(quads: &[BakedModelQuad]) -> Vec<CrackQuad> {
+    quads.iter().map(crack_quad_from_model).collect()
+}
+
+/// Unit-cube decal used only when the session carries no block-model catalog at
+/// all (a Vanilla-JAR-less fallback run). Vanilla itself always has models, so
+/// this keeps break feedback visible instead of silently dropping the overlay.
+pub fn crack_fallback_cube() -> Vec<CrackQuad> {
+    let cube = [
+        cube_face(
+            [0.0, -1.0, 0.0],
+            [
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 0.0, 1.0],
+                [0.0, 0.0, 1.0],
+            ],
+        ),
+        cube_face(
+            [0.0, 1.0, 0.0],
+            [
+                [0.0, 1.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [1.0, 1.0, 1.0],
+                [0.0, 1.0, 1.0],
+            ],
+        ),
+        cube_face(
+            [0.0, 0.0, -1.0],
+            [
+                [1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [1.0, 1.0, 0.0],
+            ],
+        ),
+        cube_face(
+            [0.0, 0.0, 1.0],
+            [
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 1.0],
+                [1.0, 1.0, 1.0],
+                [0.0, 1.0, 1.0],
+            ],
+        ),
+        cube_face(
+            [-1.0, 0.0, 0.0],
+            [
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [0.0, 1.0, 1.0],
+                [0.0, 1.0, 0.0],
+            ],
+        ),
+        cube_face(
+            [1.0, 0.0, 0.0],
+            [
+                [1.0, 0.0, 1.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [1.0, 1.0, 1.0],
+            ],
+        ),
+    ];
+    crack_quads(&cube)
+}
+
+/// Only positions and normals feed the decal projection; the fallback cube
+/// carries no texture, tint or cull face.
+fn cube_face(normal: [f32; 3], positions: [[f32; 3]; 4]) -> BakedModelQuad {
+    BakedModelQuad {
+        positions,
+        normal,
+        texture: String::new(),
+        uv: [[0.0; 2]; 4],
+        cullface: None,
+        tintindex: -1,
+        shade: true,
+    }
+}
+
+/// Fractional part, the wrap a GL `REPEAT` sampler would give the unbounded
+/// decal UV inside one destroy-stage tile.
+fn decal_fract(value: f32) -> f32 {
+    let fract = value - value.floor();
+    if fract >= 1.0 {
+        0.0
+    } else {
+        fract
+    }
+}
+
+/// Map a projected decal UV into the packed destroy-stage strip: the stage
+/// picks the tile, the wrapped coordinates pick the texel inside it.
+pub fn crack_strip_uv(decal: [f32; 2], stage: u8) -> [f32; 2] {
+    let stage = f32::from(stage.min(CRACK_STAGE_MAX));
+    let tile = f32::from(CRACK_STAGE_COUNT as u16);
+    [
+        (stage + decal_fract(decal[0])) / tile,
+        decal_fract(decal[1]),
+    ]
+}
+
+/// One targeted block: its position, its rendered destroy stage, and the decal
+/// geometry of the block state at that position.
+#[derive(Clone, Debug)]
+pub struct CrackTarget {
+    pub pos: [i32; 3],
+    pub stage: u8,
+    pub quads: Arc<[CrackQuad]>,
+}
+
+impl CrackTarget {
+    fn same_source(&self, other: &Self) -> bool {
+        self.pos == other.pos && self.stage == other.stage && Arc::ptr_eq(&self.quads, &other.quads)
+    }
+}
+
+/// Emit one target's vertices and indices into the shared staging buffers.
+fn push_target_geometry(
+    target: &CrackTarget,
+    vertices: &mut Vec<CrackVertex>,
+    indices: &mut Vec<u32>,
+) {
+    let origin = [
+        target.pos[0] as f32,
+        target.pos[1] as f32,
+        target.pos[2] as f32,
+    ];
+    for quad in target.quads.iter() {
+        let base = vertices.len() as u32;
+        for corner in 0..4 {
+            vertices.push(CrackVertex {
+                position: [
+                    origin[0] + quad.positions[corner][0],
+                    origin[1] + quad.positions[corner][1],
+                    origin[2] + quad.positions[corner][2],
+                ],
+                uv: crack_strip_uv(quad.uv[corner], target.stage),
+            });
+        }
+        // The baker emits outward counterclockwise corners.
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+}
 
 // 64 MiB still admits a full 1024x1024-per-stage resource-pack strip while
 // blocking pathological inputs that amplify one admitted decode into an
@@ -194,20 +416,6 @@ pub struct DestroyStageStrip {
     pub height: u32,
     pub rgba: Vec<u8>,
     pub fallback_stages: [bool; 10],
-}
-
-/// Build the exact uniform value the encode path uploads for a target.
-pub fn crack_uniform(view_proj: [[f32; 4]; 4], target: ([i32; 3], u8)) -> CrackUniforms {
-    let (block_pos, stage) = target;
-    CrackUniforms {
-        view_proj,
-        block_origin_stage: [
-            block_pos[0] as f32,
-            block_pos[1] as f32,
-            block_pos[2] as f32,
-            f32::from(stage.min(9)),
-        ],
-    }
 }
 
 fn texture_is_well_formed(texture: &DecodedRgbaTexture) -> bool {
@@ -451,7 +659,9 @@ fn fracture_order(width: u32, height: u32) -> (Vec<usize>, usize) {
 ///
 /// Later stages activate a strictly larger prefix of the same stable crack
 /// ordering, so coverage increases monotonically from stage 0 through 9 while
-/// preserving a continuous branching fracture shape.
+/// preserving a continuous branching fracture shape. Untouched pixels stay
+/// fully transparent, which the fragment shader's Vanilla `a < 0.1` coverage
+/// test discards before the multiply blend can reach them.
 pub fn procedural_destroy_stage_rgba(stage: u8, width: u32, height: u32) -> Vec<u8> {
     let Some(pixel_count) = (width as usize).checked_mul(height as usize) else {
         return Vec::new();
@@ -463,7 +673,7 @@ pub fn procedural_destroy_stage_rgba(stage: u8, width: u32, height: u32) -> Vec<
     if pixel_count == 0 {
         return rgba;
     }
-    let stage = usize::from(stage.min(9));
+    let stage = usize::from(stage.min(CRACK_STAGE_MAX));
     let (order, crack_len) = fracture_order(width, height);
     let scaled = crack_len * (stage + 1) * 8 / 100;
     let target = (stage + 1).max(scaled).min(pixel_count);
@@ -529,6 +739,12 @@ pub struct BlockBreakCrackPass {
     uniform_buffer: wgpu::Buffer,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
+    vertex_capacity: usize,
+    index_capacity: usize,
+    index_count: u32,
+    staged: Vec<CrackTarget>,
+    scratch_vertices: Vec<CrackVertex>,
+    scratch_indices: Vec<u32>,
     strip_texture: wgpu::Texture,
     sampler: wgpu::Sampler,
     strip_width: u32,
@@ -537,28 +753,23 @@ pub struct BlockBreakCrackPass {
 
 impl BlockBreakCrackPass {
     /// Allocate every static resource used by the render pass. The initial
-    /// strip is transparent until [`upload_destroy_stages`] is called.
+    /// strip is transparent until [`upload_destroy_stages`] is called and the
+    /// geometry buffers stay empty until [`prepare`] stages a target.
     pub fn new(
         device: &wgpu::Device,
         target_format: wgpu::TextureFormat,
         depth_format: wgpu::TextureFormat,
     ) -> Self {
-        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("block-break-crack-vertices"),
-            contents: bytemuck::cast_slice(&CRACK_CUBE_VERTICES),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("block-break-crack-indices"),
-            contents: bytemuck::cast_slice(&CRACK_CUBE_INDICES),
-            usage: wgpu::BufferUsages::INDEX,
-        });
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("block-break-crack-uniforms"),
             size: std::mem::size_of::<CrackUniforms>() as wgpu::BufferAddress,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let vertex_capacity = 0;
+        let index_capacity = 0;
+        let vertex_buffer = create_vertex_buffer(device, vertex_capacity);
+        let index_buffer = create_index_buffer(device, index_capacity);
 
         let initial_width = 16 * CRACK_STAGE_COUNT;
         let initial_height = 16;
@@ -641,7 +852,7 @@ impl BlockBreakCrackPass {
                 depth_write_enabled: Some(false),
                 depth_compare: Some(wgpu::CompareFunction::LessEqual),
                 stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
+                bias: CRACK_DEPTH_BIAS,
             }),
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
@@ -665,11 +876,87 @@ impl BlockBreakCrackPass {
             uniform_buffer,
             vertex_buffer,
             index_buffer,
+            vertex_capacity,
+            index_capacity,
+            index_count: 0,
+            staged: Vec::new(),
+            scratch_vertices: Vec::new(),
+            scratch_indices: Vec::new(),
             strip_texture,
             sampler,
             strip_width: initial_width,
             strip_height: initial_height,
         }
+    }
+
+    /// Stage this frame's crack targets. The geometry buffers are only rebuilt
+    /// when the target set — position, stage or decal geometry — actually
+    /// changed, so holding the same crack for many frames uploads nothing.
+    pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, targets: &[CrackTarget]) {
+        if self.staged.len() == targets.len()
+            && self
+                .staged
+                .iter()
+                .zip(targets.iter())
+                .all(|(staged, next)| staged.same_source(next))
+        {
+            return;
+        }
+
+        self.scratch_vertices.clear();
+        self.scratch_indices.clear();
+        for target in targets {
+            push_target_geometry(
+                target,
+                &mut self.scratch_vertices,
+                &mut self.scratch_indices,
+            );
+        }
+        self.staged.clear();
+        self.staged.extend_from_slice(targets);
+        self.index_count = self.scratch_indices.len() as u32;
+
+        if self.scratch_vertices.is_empty() {
+            return;
+        }
+        if self.scratch_vertices.len() > self.vertex_capacity {
+            self.vertex_capacity = self.scratch_vertices.len().next_power_of_two();
+            self.vertex_buffer = create_vertex_buffer(device, self.vertex_capacity);
+        }
+        if self.scratch_indices.len() > self.index_capacity {
+            self.index_capacity = self.scratch_indices.len().next_power_of_two();
+            self.index_buffer = create_index_buffer(device, self.index_capacity);
+        }
+        queue.write_buffer(
+            &self.vertex_buffer,
+            0,
+            bytemuck::cast_slice(&self.scratch_vertices),
+        );
+        queue.write_buffer(
+            &self.index_buffer,
+            0,
+            bytemuck::cast_slice(&self.scratch_indices),
+        );
+    }
+
+    /// Encode every staged decal in one indexed draw. `None` staging records no
+    /// work. The whole pass costs one 64-byte uniform write plus one draw.
+    pub fn encode(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        queue: &wgpu::Queue,
+        view_proj: [[f32; 4]; 4],
+    ) {
+        if self.index_count == 0 {
+            return;
+        }
+        let uniforms = crack_uniform(view_proj);
+        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+        pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..self.index_count, 0, 0..1);
     }
 
     /// Upload all ten Vanilla destroy stages as one horizontal GPU strip.
@@ -725,28 +1012,32 @@ impl BlockBreakCrackPass {
             },
         );
     }
+}
 
-    /// Encode the crack overlay for one target. `None` records no work. For an
-    /// active target this performs one 80-byte uniform write and exactly one
-    /// indexed draw; it allocates no heap memory in this crate's code.
-    pub fn encode(
-        &self,
-        pass: &mut wgpu::RenderPass<'_>,
-        queue: &wgpu::Queue,
-        view_proj: [[f32; 4]; 4],
-        target: Option<([i32; 3], u8)>,
-    ) {
-        let Some(target) = target else {
-            return;
-        };
-        let uniforms = crack_uniform(view_proj, target);
-        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.bind_group, &[]);
-        pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-        pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(0..36, 0, 0..1);
-    }
+/// Buffer size for `count` elements, never zero and always a multiple of
+/// `COPY_BUFFER_ALIGNMENT` so the staging buffer stays valid before the first
+/// target arrives.
+fn staging_buffer_bytes(count: usize, element_size: usize) -> wgpu::BufferAddress {
+    let bytes = count.saturating_mul(element_size).max(1);
+    (bytes.next_multiple_of(4)) as wgpu::BufferAddress
+}
+
+fn create_vertex_buffer(device: &wgpu::Device, vertices: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("block-break-crack-vertices"),
+        size: staging_buffer_bytes(vertices, std::mem::size_of::<CrackVertex>()),
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn create_index_buffer(device: &wgpu::Device, indices: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("block-break-crack-indices"),
+        size: staging_buffer_bytes(indices, std::mem::size_of::<u32>()),
+        usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
 }
 
 #[cfg(test)]

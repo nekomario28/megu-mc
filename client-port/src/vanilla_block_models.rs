@@ -191,6 +191,25 @@ impl VanillaBlockModelCatalog {
         }
         Some(baked)
     }
+
+    /// Bake one state's model quads at a world position without building a
+    /// state-id cache. The block-break crack overlay re-tessellates one state
+    /// per targeted position, so a [`BakedBlockStateCache`] and its whole
+    /// state-name table would cost more than the single bake. Multipart
+    /// selectors resolve through the same per-selector salt and file order as
+    /// that cache.
+    pub fn bake_state_quads_at(
+        &self,
+        state: &str,
+        world_pos: [i32; 3],
+    ) -> Option<Vec<BakedModelQuad>> {
+        let mut variants = BakedVariants::new();
+        let mut quads = Vec::new();
+        for group in &self.bake_state(state, &mut variants)? {
+            quads.extend_from_slice(&group.at(world_pos)?.quads);
+        }
+        Some(quads)
+    }
 }
 
 #[derive(Clone, Copy)]

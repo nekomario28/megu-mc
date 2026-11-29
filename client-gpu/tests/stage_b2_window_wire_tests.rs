@@ -297,11 +297,20 @@ fn live_mining_item_use_hotkeys_creative_sleep_book_and_credits_dispatch() {
     let mut live = LiveSession::offline_with_null_audio();
     live.world = mining_world_with_stone_at(target);
     live.begin_mining(target, 1);
-    assert_eq!(live.active_block_break_overlay(), Some(([1, 64, -2], 0)));
+    assert!(
+        live.block_break_stage_targets([1.5, 64.5, -1.5])
+            .is_empty(),
+        "a fresh dig carries no crack stage: getDestroyStage is -1 at progress 0"
+    );
     live.tick_mining(0.1, Some(([1, 64, -2], 1)));
-    assert!(live.active_block_break_overlay().is_some());
+    let stages = live.block_break_stage_targets([1.5, 64.5, -1.5]);
+    assert_eq!(stages.len(), 1);
+    assert_eq!(stages[0].0, target);
     live.cancel_mining();
-    assert_eq!(live.active_block_break_overlay(), None);
+    assert_eq!(
+        live.block_break_stage_targets([1.5, 64.5, -1.5]),
+        Vec::new()
+    );
     live.begin_item_use(0, false);
     live.tick_item_use(0.1);
     assert!(live.first_person_viewmodel(true, (0.0, 0.0)).use_progress > 0.0);

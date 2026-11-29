@@ -67,7 +67,7 @@ use crate::vanilla_atlas_extras::VanillaAtlasExtras;
 use winit::event_loop::OwnedDisplayHandle;
 
 use crate::atmosphere::{AtmosphereParams, BiomeAtmosphereBlender, ChunkFadeTracker};
-use crate::crack_overlay_pass::BlockBreakCrackPass;
+use crate::crack_overlay_pass::{BlockBreakCrackPass, CrackTarget};
 use crate::gpu_hiz::{CullStats, CullUniforms, GpuHizCuller, IndirectArgs, SectionGpuRecord};
 use crate::live_session::hw_adaptive_engine::{
     detect_universal_hardware_profile, select_compute_strategy, ComputeStrategy,
@@ -4141,7 +4141,7 @@ pub struct GpuRenderer {
     destroy_stage_textures: Vec<wgpu::Texture>,
     world_env_textures: BTreeMap<VanillaEnvTexture, wgpu::Texture>,
     world_overlay_textures: BTreeMap<VanillaMiscOverlay, wgpu::Texture>,
-    block_break_overlay: Option<([i32; 3], u8)>,
+    block_break_targets: Vec<CrackTarget>,
 }
 
 pub const MAX_DEBUG_LINES: usize = 65_536;
@@ -9077,7 +9077,7 @@ impl GpuRenderer {
             destroy_stage_textures: Vec::new(),
             world_env_textures: BTreeMap::new(),
             world_overlay_textures: BTreeMap::new(),
-            block_break_overlay: None,
+            block_break_targets: Vec::new(),
         }
     }
 
@@ -9423,9 +9423,12 @@ impl GpuRenderer {
         }
     }
 
-    /// Set the targeted block and crack stage for the world overlay pass.
-    pub fn set_block_break_overlay(&mut self, target: Option<([i32; 3], u8)>) {
-        self.block_break_overlay = target.map(|(pos, stage)| (pos, stage.min(9)));
+    /// Stage every live block-break crack decal for the world overlay pass.
+    /// The pass rebuilds its vertex stream only when the target set changes.
+    pub fn set_block_break_targets(&mut self, targets: Vec<CrackTarget>) {
+        self.crack_overlay_pass
+            .prepare(&self.ctx.device, &self.ctx.queue, targets.as_slice());
+        self.block_break_targets = targets;
     }
 
     /// Upload the environment and full-screen overlay images. Missing
@@ -9494,9 +9497,9 @@ impl GpuRenderer {
             + self.world_overlay_textures.len()
     }
 
-    /// Current target of the translucent block-break overlay, if any.
-    pub fn block_break_overlay(&self) -> Option<([i32; 3], u8)> {
-        self.block_break_overlay
+    /// Current block-break crack targets, in `LevelRenderer` draw order.
+    pub fn block_break_targets(&self) -> &[CrackTarget] {
+        &self.block_break_targets
     }
 
     /// Backwards-compatible entity/BER staging entry point. Callers with
@@ -16702,13 +16705,9 @@ impl GpuRenderer {
             }
         }
 
-        if !self.title_panorama_active && self.block_break_overlay.is_some() {
-            self.crack_overlay_pass.encode(
-                pass,
-                &self.ctx.queue,
-                target.view_proj,
-                self.block_break_overlay,
-            );
+        if !self.title_panorama_active && !self.block_break_targets.is_empty() {
+            self.crack_overlay_pass
+                .encode(pass, &self.ctx.queue, target.view_proj);
         }
         instanced_draws
     }

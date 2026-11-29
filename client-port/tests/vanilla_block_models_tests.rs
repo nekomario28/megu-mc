@@ -272,3 +272,70 @@ fn section_bakes_position_weighted_faces_and_preserves_water_and_face_tint() {
     }
     assert_eq!(directions.len(), 2);
 }
+
+#[test]
+fn single_state_bake_matches_the_cache_and_keeps_non_cube_shapes() {
+    // The crack overlay re-tessellates one state per targeted position, so the
+    // standalone bake must agree with the cached section geometry — including
+    // a non-cube element box (a bottom slab).
+    let layers = vec![vec![
+        entry(
+            "assets/minecraft/blockstates/oak_slab.json",
+            r##"{"variants":{"type=bottom":{"model":"minecraft:block/oak_slab"}}}"##,
+        ),
+        entry(
+            "assets/minecraft/models/block/oak_slab.json",
+            r##"{"textures":{"all":"minecraft:block/oak_planks"},"elements":[{"from":[0,0,0],"to":[16,8,16],"faces":{"down":{"texture":"#all","cullface":"down"},"up":{"texture":"#all","cullface":"up"},"north":{"texture":"#all","cullface":"north"},"south":{"texture":"#all","cullface":"south"},"west":{"texture":"#all","cullface":"west"},"east":{"texture":"#all","cullface":"east"}}}]}"##,
+        ),
+    ]];
+    let state = "minecraft:oak_slab[type=bottom]";
+    let catalog = VanillaBlockModelCatalog::new(layers.clone());
+    let baked = catalog
+        .bake_state_quads_at(state, [3, 70, -8])
+        .expect("standalone bake");
+    let mut cache = BakedBlockStateCache::new(
+        VanillaBlockModelCatalog::new(layers),
+        vec![state.into()],
+    );
+    let cached = cache.get_or_bake(0).expect("cached bake");
+    assert_eq!(baked.len(), 6, "a slab keeps its six model faces");
+    assert_eq!(baked.len(), cached.quads.len());
+    assert!(baked
+        .iter()
+        .all(|quad| quad.positions.iter().all(|position| position[1] <= 0.5)));
+    assert!(baked
+        .iter()
+        .filter_map(|quad| quad.cullface)
+        .any(|direction| direction == Direction::Up));
+}
+
+#[test]
+fn single_state_bake_reports_missing_states_and_selector_positions() {
+    let layers = vec![vec![
+        entry(
+            "assets/minecraft/blockstates/oak_fence.json",
+            r##"{"multipart":[{"when":{"north":"true"},"apply":{"model":"minecraft:block/north"}},{"when":{"east":"true"},"apply":{"model":"minecraft:block/east"}}]}"##,
+        ),
+        entry(
+            "assets/minecraft/models/block/north.json",
+            r##"{"elements":[{"from":[0,0,0],"to":[4,16,4],"faces":{"north":{"texture":"minecraft:block/north"}}}]}"##,
+        ),
+        entry(
+            "assets/minecraft/models/block/east.json",
+            r##"{"elements":[{"from":[12,0,12],"to":[16,16,16],"faces":{"east":{"texture":"minecraft:block/east"}}}]}"##,
+        ),
+    ]];
+    let catalog = VanillaBlockModelCatalog::new(layers);
+    assert!(catalog
+        .bake_state_quads_at("minecraft:stone", [0; 3])
+        .is_none());
+    let both = catalog
+        .bake_state_quads_at("minecraft:oak_fence[north=true,east=true]", [0; 3])
+        .expect("multipart bake");
+    assert_eq!(both.len(), 2);
+    let single = catalog
+        .bake_state_quads_at("minecraft:oak_fence[north=true,east=false]", [0; 3])
+        .expect("multipart bake");
+    assert_eq!(single.len(), 1);
+    assert_eq!(single[0].texture, "minecraft:block/north");
+}

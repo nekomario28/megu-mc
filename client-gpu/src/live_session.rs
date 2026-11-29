@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::time::{Duration, Instant};
 
@@ -126,6 +126,9 @@ use hw_adaptive_engine::{
 };
 use sys_metrics::{CpuSampler, FrameTimingStats, sample_host_metrics};
 
+use crate::crack_overlay_pass::{
+    CRACK_STAGE_MAX, CrackQuad, CrackTarget, crack_fallback_cube, crack_quads,
+};
 use crate::mesh_pool::{BakedSectionMeshResult, MeshJob, MeshJobPool, MeshResult, SectionMeshLane};
 use crate::renderer::{
     ExternalSectionMesh, FirstPersonUseKind, FirstPersonViewmodel, GameplayScreenOverlay,
@@ -247,6 +250,38 @@ const PREFETCH_BOOST_BLOCKS_PER_RANK: f32 = 4.0;
 /// the 60 Hz frame cadence and the 50 ms tick cadence so the probe
 /// lands on a different pipeline phase each round.
 const KERNEL_PROBE_INTERVAL_POLLS: u64 = 61;
+
+/// Vanilla's `LevelRenderer` crack cull: `if (d² > 1024.0) continue`.
+const CRACK_TARGET_CULL_SQUARED: f64 = 1024.0;
+/// Hard cap on crack targets drawn in one frame. Vanilla iterates every
+/// `BlockDestructionProgress` in range; the nearest sixteen are kept so the
+/// per-frame staging buffer stays bounded.
+const MAX_CRACK_TARGETS: usize = 16;
+/// Bound on the per-session crack decal geometry cache. Targeted states change
+/// slowly, so a full cache is dropped rather than evicted piecemeal.
+const MAX_CRACK_DECALS: usize = 64;
+
+fn crack_target_distance_sq(pos: [i32; 3], camera: [f64; 3]) -> f64 {
+    let dx = pos[0] as f64 - camera[0];
+    let dy = pos[1] as f64 - camera[1];
+    let dz = pos[2] as f64 - camera[2];
+    dx * dx + dy * dy + dz * dz
+}
+
+fn crack_target_in_range(pos: [i32; 3], camera: [f64; 3]) -> bool {
+    crack_target_distance_sq(pos, camera) <= CRACK_TARGET_CULL_SQUARED
+}
+
+/// Unit-cube decal for sessions without a block-model catalog. Vanilla always
+/// has models, so this only keeps break feedback visible in fallback-asset runs.
+fn fallback_crack_cube() -> Arc<[CrackQuad]> {
+    static CUBE: OnceLock<Arc<[CrackQuad]>> = OnceLock::new();
+    Arc::clone(CUBE.get_or_init(|| Arc::from(crack_fallback_cube())))
+}
+
+/// Crack decal geometry cached per targeted block, keyed by `(state id, world
+/// position)` because multipart selectors are salt-selected by position.
+type CrackDecalCache = BTreeMap<(u32, [i32; 3]), Option<Arc<[CrackQuad]>>>;
 
 /// Minimum accumulated frame time between `sample_host_metrics` calls while
 /// the compact debug HUD is enabled. The `/proc` + DRM sysfs reads are throttled to
@@ -2683,6 +2718,11 @@ pub struct LiveSession {
     eye_height: f32,
     status_effect_accumulator: f32,
     mining: MiningState,
+    /// Crack decal geometry per `(state id, world position)`. Vanilla
+    /// re-tessellates the targeted block every frame, but the geometry only
+    /// depends on the state and the multipart selector salt, so it is baked
+    /// once per targeted block and shared by `Arc` with the render pass.
+    crack_decals: CrackDecalCache,
     item_use: ItemUseState,
     swing_progress: f32,
     attack_cooldown: f32,
@@ -2701,7 +2741,6 @@ pub struct LiveSession {
     ambient_bgm_cooldown: f32,
     ambient_bgm_clock: f32,
     riding_vehicle: Option<i32>,
-    remote_block_destruction: BTreeMap<i32, ([i32; 3], u8)>,
     sleeping: bool,
     /// Entity the crosshair ray currently rests on (see `refresh_target`).
     pub looking_at_entity: Option<i32>,
@@ -4044,6 +4083,7 @@ impl LiveSession {
             eye_height: 1.62,
             status_effect_accumulator: 0.0,
             mining: MiningState::default(),
+            crack_decals: BTreeMap::new(),
             item_use: ItemUseState::default(),
             swing_progress: 0.0,
             attack_cooldown: 1.0,
@@ -4055,7 +4095,6 @@ impl LiveSession {
             ambient_bgm_cooldown: 0.0,
             ambient_bgm_clock: 600.0,
             riding_vehicle: None,
-            remote_block_destruction: BTreeMap::new(),
             sleeping: false,
             looking_at_entity: None,
             open_screen: None,
@@ -6782,13 +6821,90 @@ impl LiveSession {
         self.mining = MiningState::default();
     }
 
-    pub fn active_block_break_overlay(&self) -> Option<([i32; 3], u8)> {
+    /// Vanilla `LevelRenderer` crack targets: every `BlockDestructionProgress`
+    /// within 32 blocks of `camera`, collapsed to the highest stage per
+    /// position (`SortedSet.last()`), with the local player's predicted
+    /// progress merged in. Bounded to [`MAX_CRACK_TARGETS`] nearest entries.
+    pub fn block_break_stage_targets(&self, camera: [f64; 3]) -> Vec<([i32; 3], u8)> {
+        let mut stages: BTreeMap<[i32; 3], u8> = BTreeMap::new();
+        let mut consider = |pos: [i32; 3], stage: u8| {
+            if stage > CRACK_STAGE_MAX || !crack_target_in_range(pos, camera) {
+                return;
+            }
+            let entry = stages.entry(pos).or_insert(stage);
+            *entry = (*entry).max(stage);
+        };
+        for progress in self.world.block_destructions.values() {
+            consider(progress.pos, progress.stage);
+        }
         if let Some((pos, _)) = self.mining.target {
-            if !self.mining.complete {
-                return Some((pos, (self.mining.progress.clamp(0.0, 0.999) * 10.0) as u8));
+            if !self.mining.complete && self.mining.progress > 0.0 {
+                // `MultiPlayerGameMode.getDestroyStage`:
+                // `(int)(destroyProgress * 10.0F)`, cleared to -1 at zero.
+                let stage = (self.mining.progress.clamp(0.0, 0.999) * 10.0) as u8;
+                consider(pos, stage);
             }
         }
-        self.remote_block_destruction.values().next_back().copied()
+        if stages.is_empty() {
+            return Vec::new();
+        }
+        let mut ordered: Vec<([i32; 3], u8)> = stages.into_iter().collect();
+        if ordered.len() > MAX_CRACK_TARGETS {
+            ordered.sort_by(|left, right| {
+                crack_target_distance_sq(left.0, camera)
+                    .total_cmp(&crack_target_distance_sq(right.0, camera))
+                    .then_with(|| left.0.cmp(&right.0))
+            });
+            ordered.truncate(MAX_CRACK_TARGETS);
+        }
+        ordered
+    }
+
+    /// Crack targets with their block-model decal geometry, ready for the
+    /// render pass. States without a baked model (block-entity-rendered blocks,
+    /// modded dynamic states, or a session without the Vanilla JAR) draw no
+    /// overlay — the same outcome as Vanilla's `RenderShape` early-out.
+    pub fn block_break_targets(&mut self, camera: [f64; 3]) -> Vec<CrackTarget> {
+        let stages = self.block_break_stage_targets(camera);
+        let mut targets = Vec::with_capacity(stages.len());
+        for (pos, stage) in stages {
+            if let Some(quads) = self.crack_decals_at(pos) {
+                targets.push(CrackTarget { pos, stage, quads });
+            }
+        }
+        targets
+    }
+
+    /// Baked crack decal geometry for the block state at `pos`.
+    fn crack_decals_at(&mut self, pos: [i32; 3]) -> Option<Arc<[CrackQuad]>> {
+        let state_id = self.world.get_block_state(pos[0], pos[1], pos[2])?;
+        // Global state 0 is air: Vanilla's loop skips it through the model's
+        // empty quad list, and the state-name table has no model for it.
+        if state_id == 0 {
+            return None;
+        }
+        let key = (state_id, pos);
+        if let Some(cached) = self.crack_decals.get(&key) {
+            return cached.clone();
+        }
+        let baked = match self.block_model_catalog.as_ref() {
+            None => Some(fallback_crack_cube()),
+            Some(catalog) => {
+                let name = self
+                    .world
+                    .blocks
+                    .state_names()
+                    .get(usize::try_from(state_id).ok()?)?;
+                let baked_quads = catalog.bake_state_quads_at(name, pos)?;
+                let quads: Arc<[CrackQuad]> = Arc::from(crack_quads(&baked_quads));
+                (!quads.is_empty()).then_some(quads)
+            }
+        };
+        if self.crack_decals.len() >= MAX_CRACK_DECALS {
+            self.crack_decals.clear();
+        }
+        self.crack_decals.insert(key, baked.clone());
+        baked
     }
 
     pub fn begin_item_use(&mut self, hand: i32, on_block: bool) {
@@ -11117,21 +11233,10 @@ impl LiveSession {
 
     fn apply_play_combat_effect_event(&mut self, event: PlayEvent) {
         match event {
-            PlayEvent::BlockDestruction {
-                breaker_eid,
-                pos,
-                stage,
-            } => {
-                if (0..=9).contains(&stage)
-                    && (self.remote_block_destruction.len() < 128
-                        || self.remote_block_destruction.contains_key(&breaker_eid))
-                {
-                    self.remote_block_destruction
-                        .insert(breaker_eid, (pos, stage as u8));
-                } else {
-                    self.remote_block_destruction.remove(&breaker_eid);
-                }
-            }
+            // `WorldState::apply_play_event` already owns the per-breaker
+            // `block_destructions` map this branch used to mirror;
+            // `block_break_stage_targets` reads it directly.
+            PlayEvent::BlockDestruction { .. } => {}
             PlayEvent::Explosion {
                 x,
                 y,
@@ -11974,7 +12079,6 @@ impl LiveSession {
         self.last_motion_delta = [0.0; 2];
         self.open_screen = None;
         self.riding_vehicle = None;
-        self.remote_block_destruction.clear();
         self.item_cooldowns.clear();
         self.sync_hud_item_cooldowns();
         // Interaction acks are dimension/player scoped: a respawn retires
@@ -12035,15 +12139,15 @@ impl LiveSession {
         }
         self.mob_effects.clear();
         // Entity visual state is dimension-scoped: rigs, equipment, the
-        // vehicle anchor, crack overlays and cooldowns all key off entity
-        // ids that the new dimension reuses for different mobs, so a stale
-        // entry would draw an old model, hang a dead vehicle anchor, keep a
-        // destroyed block under a crack overlay, or leave a hotbar wipe
-        // running in the wrong world.
+        // vehicle anchor and cooldowns all key off entity ids that the new
+        // dimension reuses for different mobs, so a stale entry would draw an
+        // old model, hang a dead vehicle anchor or leave a hotbar wipe running
+        // in the wrong world. The crack overlay follows
+        // `WorldState::block_destructions`, which the world's own dimension
+        // reset already clears.
         self.entity_rigs.clear();
         self.entity_equipment.clear();
         self.riding_vehicle = None;
-        self.remote_block_destruction.clear();
         self.item_cooldowns.clear();
         self.sync_hud_item_cooldowns();
         // Vanilla builds a fresh `ParticleEngine` per level, so no particle
@@ -20388,6 +20492,7 @@ mod nature_ambience_cache_tests {
 #[cfg(test)]
 mod survival_wiring_tests {
     use super::*;
+    use megu_client::world::BlockBreakProgress;
 
     #[test]
     fn player_look_at_turns_camera_toward_world_target_smoothly() {
@@ -20663,7 +20768,13 @@ mod survival_wiring_tests {
             },
         );
         live.riding_vehicle = Some(21);
-        live.remote_block_destruction.insert(21, ([4, 5, 6], 3));
+        live.world.block_destructions.insert(
+            21,
+            BlockBreakProgress {
+                pos: [4, 5, 6],
+                stage: 3,
+            },
+        );
         live.item_cooldowns.insert(
             5,
             ItemCooldown {
@@ -20692,7 +20803,7 @@ mod survival_wiring_tests {
         );
         assert!(live.riding_vehicle.is_none(), "no dead vehicle anchor");
         assert!(
-            live.remote_block_destruction.is_empty(),
+            live.world.block_destructions.is_empty(),
             "crack overlays are dimension-scoped"
         );
         assert!(
