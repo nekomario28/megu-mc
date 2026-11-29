@@ -2643,11 +2643,9 @@ fn fluid_sample_uv(uv: vec2<f32>, fluid: vec4<f32>, flow: f32) -> vec2<f32> {
 /// mapping is affine, so the true screen-space derivative is the constant
 /// flow rotation applied to `p`'s own smooth derivative; returns
 /// `(d_uv/dx, d_uv/dy)` in the same cell space `atlas_sample_rect` expects.
-fn fluid_top_grad(p: vec2<f32>, trig: vec2<f32>) -> vec4<f32> {
+fn fluid_top_grad(px: vec2<f32>, py: vec2<f32>, trig: vec2<f32>) -> vec4<f32> {
     let s = trig.x;
     let c = trig.y;
-    let px = dpdx(p);
-    let py = dpdy(p);
     return vec4<f32>(
         0.5 * (s * px.x + c * px.y),
         0.5 * (-c * px.x + s * px.y),
@@ -2771,11 +2769,13 @@ fn terrain_atlas_sample(
     fluid: vec4<f32>,
     flow: f32,
 ) -> vec4<f32> {
+    let px = dpdx(p);
+    let py = dpdy(p);
     if fluid_top_flowing(fluid, flow) {
-        let grad = fluid_top_grad(p, fluid.zw);
+        let grad = fluid_top_grad(px, py, fluid.zw);
         return atlas_sample_rect_grad(rect, anim, fluid_top_uv(p, fluid.zw), grad.xy, grad.zw);
     }
-    return atlas_sample_rect(rect, anim, fluid_sample_uv(p, fluid, flow));
+    return atlas_sample_rect_grad(rect, anim, p, px, py);
 }
 
 // Vanilla `fog.glsl` fog share, once per vertex: `smoothstep` over the
@@ -4672,7 +4672,7 @@ mod fluid_parity_tests {
         // The rotated top's mip gradient comes from the unwrapped cell
         // coordinate, not `dpdx` of the `fract`-wrapped sample UV — that is
         // what keeps flowing-fluid block boundaries off the coarsest mip.
-        assert!(terrain.contains("fn fluid_top_grad(p: vec2<f32>, trig: vec2<f32>) -> vec4<f32>"));
+        assert!(terrain.contains("fn fluid_top_grad(px: vec2<f32>, py: vec2<f32>, trig: vec2<f32>) -> vec4<f32>"));
         assert!(terrain.contains("let px = dpdx(p);"));
         assert!(terrain.contains("fn atlas_sample_rect_grad("));
         assert!(terrain.contains("fn terrain_atlas_sample("));
