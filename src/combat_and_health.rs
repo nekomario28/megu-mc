@@ -5973,6 +5973,17 @@ fn explosion_hurt_entities(
         };
         broadcast_seen(mob.eid, |_c| (0x24, hurt_anim(mob.eid)));
         if hp > 0.0 {
+            // `Explosion.hurtEntities` pushes every entity in range, not just
+            // players: a surviving mob takes the same impulse through
+            // `entity.push`, which `mob_apply_knockback_impulse` models as a
+            // delta-movement addition. The direction uses the eye delta the way
+            // vanilla does for every entity except `PrimedTnt`. No mob in this
+            // server carries a `generic.explosion_knockback_resistance` row, so
+            // the resistance factor is the vanilla default of 0.
+            let eye = my + f64::from(entity_eye_height_1211(mob.etype));
+            let impulse =
+                explosion_knockback_impulse([mx - ex, eye - ey, mz - ez], normalized, exposure, 0.0);
+            mob_apply_knockback_impulse(&mob, impulse);
             continue;
         }
         // `LivingEntity.die` drops loot either way; XP needs player kill credit,
