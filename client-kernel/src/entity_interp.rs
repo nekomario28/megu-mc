@@ -440,6 +440,28 @@ pub fn vanilla_fog_distances(kind: VanillaFogKind, render_distance_blocks: f32) 
 /// `FogRenderer.setupFog` (`Math.max(renderDistanceBlocks, 32.0f)`).
 pub const VANILLA_FOG_RENDER_DISTANCE_FLOOR: f32 = 32.0;
 
+/// Vanilla `FogMode.FOG_SKY` distances `(start, end)` in blocks — the range in
+/// force while `LevelRenderer.renderSky` draws the sky disc.
+///
+/// `FogRenderer.setupFog`'s ordinary-air branch splits on the mode: the terrain
+/// mode keeps the `renderDistance - clamp(renderDistance / 10, 4, 64)` near
+/// band, while the sky mode starts at `0.0` and ends at the far plane. That is
+/// the whole source of vanilla's sky gradient: the disc is one flat `POSITION`
+/// fan tinted by a single uniform colour, so the zenith-to-horizon ramp is the
+/// `position` shader's fog term fading that fan toward `FogColor` over
+/// `0.0..=renderDistance`.
+///
+/// The sky call is the one `renderLevel` makes *without* the `32.0` floor, so
+/// this range carries only the sanity clamp — not the terrain floor.
+pub fn vanilla_sky_fog_distances(render_distance_blocks: f32) -> (f32, f32) {
+    let view = if render_distance_blocks.is_finite() {
+        render_distance_blocks.clamp(1.0, 4096.0)
+    } else {
+        128.0
+    };
+    (0.0, view)
+}
+
 /// Vanilla `LevelTimeAccess.getTimeOfDay` (`DimensionType.timeOfDay`).
 ///
 /// `day_time` is the level day time in ticks. The phase carries the `-0.25`

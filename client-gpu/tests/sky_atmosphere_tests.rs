@@ -19,7 +19,7 @@ fn shared_sky_validates_with_a_vanilla_base_colour_and_only_star_hashing() {
     // before the dome shades anything.
     for term in [
         "@group(0) @binding(1) var<uniform> sky_frame: SkyFrame;",
-        "var color = SkyColor(srgb_to_linear_rgb(sky_frame.color.rgb));",
+        "var color = SkyColor(mix(srgb_to_linear_rgb(sky_frame.color.rgb),",
         "if (sky_frame.color.a >= 0.5) {",
         "twilight = 1.0 - smoothstep",
         "mix(dusk_glow, dawn_glow, dawn_factor)",
@@ -232,7 +232,10 @@ use megu_client_gpu::atmosphere::{
 use megu_client_mesh::builtin_shadow_wgsl::{
     compute_sun_direction, compute_twilight_handover, rich_mist_density, vanilla_air_fog_range,
 };
-use megu_kernel::entity_interp::{vanilla_fog_distances as kernel_fog_distances, VanillaFogKind};
+use megu_kernel::entity_interp::{
+    vanilla_fog_distances as kernel_fog_distances,
+    vanilla_sky_fog_distances as kernel_sky_fog_distances, VanillaFogKind,
+};
 
 #[test]
 fn sun_elevation_matches_the_shared_sun_vector_at_every_hour() {
@@ -575,7 +578,7 @@ fn sky_dome_shader_reads_the_vanilla_lanes_not_a_frozen_palette() {
     // The vanilla colour lane, the dimension branch, and the removal of the
     // frozen plains palette are all wiring, not a comment.
     assert!(sky.contains("@group(0) @binding(1) var<uniform> sky_frame: SkyFrame;"));
-    assert!(sky.contains("var color = SkyColor(srgb_to_linear_rgb(sky_frame.color.rgb));"));
+    assert!(sky.contains("var color = SkyColor(mix(srgb_to_linear_rgb(sky_frame.color.rgb),"));
     assert!(sky.contains("if (sky_frame.color.a >= 0.5) {"));
     assert!(!sky.contains("day_zenith"));
     assert!(!sky.contains("day_horizon"));
@@ -591,4 +594,180 @@ fn sky_dome_shader_reads_the_vanilla_lanes_not_a_frozen_palette() {
         assert!(source.contains("smoothstep(frame.fog_start, frame.fog_end, dist)"));
         assert!(!source.contains("max(linear, expo)"));
     }
+}
+
+// ---------------------------------------------------------------------------
+// Vanilla sky-disc oracle: `LevelRenderer.buildSkyDisc` on
+// `DefaultVertexFormat.POSITION`, shaded only by `position.fsh`'s
+// `linear_fog` under the `FogMode.FOG_SKY` range that runs before
+// `renderSky` draws the fan.
+// ---------------------------------------------------------------------------
+
+/// Read one `const NAME: f32 = <value>;` out of the dome WGSL, so the profile
+/// below is pinned to the constants the shader multiplies by rather than to a
+/// hand-copied second set that could drift from it silently.
+fn wgsl_f32_const(source: &str, name: &str) -> f32 {
+    let needle = format!("const {name}: f32 = ");
+    let start = source
+        .find(&needle)
+        .unwrap_or_else(|| panic!("{name} missing from the dome WGSL"))
+        + needle.len();
+    let rest = &source[start..];
+    let end = rest.find(';').expect("const terminator");
+    rest[..end].trim().parse().expect("const value")
+}
+
+/// `fog.glsl::fog_distance` under `FogShape.CYLINDER` for the sky-disc point a
+/// unit view direction with `view_y = sin(elevation)` meets. The fan is the
+/// plane `y = +16` out to a 512-block radius, so the distance is infinite
+/// below that rim, where the fan covers nothing and the frame keeps its fog
+/// colour.
+fn sky_disc_fog_distance(height: f32, radius: f32, view_y: f32) -> f32 {
+    let rim_y = height / (height * height + radius * radius).sqrt();
+    if view_y < rim_y {
+        return f32::INFINITY;
+    }
+    let along_ray = height / view_y;
+    (along_ray * along_ray - height * height)
+        .max(0.0)
+        .sqrt()
+        .max(height)
+}
+
+/// `fog.glsl::linear_fog`'s fog value: the weight the disc blends toward
+/// `FogColor` with. `1.0` for a direction that misses the fan.
+fn sky_fog_value(distance: f32, range: (f32, f32)) -> f32 {
+    let (start, end) = range;
+    if distance <= start {
+        return 0.0;
+    }
+    if distance >= end {
+        return 1.0;
+    }
+    let t = (distance - start) / (end - start);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[test]
+fn sky_disc_is_a_position_only_fan_whose_ramp_is_its_fog_distance() {
+    let sky = MEGU_SKY_ATMOSPHERE_WGSL;
+    // `buildSkyDisc` is called with `f = 16` from the `LevelRenderer`
+    // constructor: the centre sits `f` above the camera and the rim is
+    // `Math.signum(f) * 512` across `x`, `512` across `z`, all on that plane.
+    let height = wgsl_f32_const(sky, "SKY_DISC_HEIGHT");
+    let radius = wgsl_f32_const(sky, "SKY_DISC_RADIUS");
+    assert_eq!((height, radius), (16.0, 512.0));
+    // A `POSITION` fan has no vertex tint or alpha to interpolate, so the
+    // dome has to derive the ramp from this geometry plus a fog distance.
+    assert!(sky.contains("fn sky_disc_fog_distance(disc_distance: f32) -> f32 {"));
+    assert!(sky.contains("let radius_xz = sqrt(max(disc_distance * disc_distance"));
+    assert!(sky.contains("return max(radius_xz, SKY_DISC_HEIGHT);"));
+    assert!(sky.contains("fn sky_fog_value(distance: f32, start: f32, end: f32) -> f32 {"));
+
+    // The fan only covers elevation >= atan(16 / 512); below the rim vanilla
+    // draws no disc at all and the clear colour (the fog colour) stands.
+    let rim_y = height / (height * height + radius * radius).sqrt();
+    assert!((rim_y.asin().to_degrees() - 1.789_91).abs() < 1.0e-4);
+    assert!(sky.contains("let sky_rim_y = SKY_DISC_HEIGHT"));
+    assert!(sky.contains("if (view.y >= sky_rim_y) {"));
+
+    // `FogMode.FOG_SKY` is `(0, renderDistanceBlocks)`: no near band, and the
+    // sky call is the one `renderLevel` makes without the 32-block floor.
+    let range = kernel_sky_fog_distances(128.0);
+    assert_eq!(range, (0.0, 128.0));
+    assert_eq!(kernel_sky_fog_distances(16.0), (0.0, 16.0));
+    // A degenerate render distance must not leave `smoothstep` an empty edge.
+    assert_eq!(kernel_sky_fog_distances(0.0), (0.0, 1.0));
+
+    // The cylindrical metric pins the whole upper 45 degrees to one distance,
+    // so vanilla's ramp lives in the lower sky and the horizon is fog.
+    for (view_y, distance, fog) in [
+        (1.0, 16.0, 0.042_968_75),
+        ((60.0_f32).to_radians().sin(), 16.0, 0.042_968_75),
+        ((45.0_f32).to_radians().sin(), 16.0, 0.042_968_75),
+        ((30.0_f32).to_radians().sin(), 27.712_813, 0.120_327_53),
+        ((10.0_f32).to_radians().sin(), 90.740_51, 0.795_130_2),
+        (rim_y, 512.0, 1.0),
+        (0.0, f32::INFINITY, 1.0),
+    ] {
+        let got = sky_disc_fog_distance(height, radius, view_y);
+        if distance.is_infinite() {
+            assert_eq!(got, f32::INFINITY, "the fan must not reach view.y {view_y}");
+        } else {
+            assert!(
+                (got - distance).abs() <= 1.0e-4 * distance,
+                "distance at view.y {view_y}: {got} vs {distance}"
+            );
+        }
+        let value = sky_fog_value(got, range);
+        assert!(
+            (value - fog).abs() < 1.0e-4,
+            "fog at view.y {view_y}: {value} vs {fog}"
+        );
+    }
+
+    // The exact pixel pair `gpu_day_sky_matches_between_f32_and_f16` reads: a
+    // 70 deg vertical FOV at pitch 25 in a 96 px square puts the top row
+    // 59.72 deg up and the bottom row 9.72 deg below the horizon.
+    let top = sky_fog_value(
+        sky_disc_fog_distance(height, radius, (59.719_f32).to_radians().sin()),
+        range,
+    );
+    let bottom = sky_fog_value(
+        sky_disc_fog_distance(height, radius, (-9.719_f32).to_radians().sin()),
+        range,
+    );
+    assert!((top - 0.042_968_75).abs() < 1.0e-4, "top row fog {top}");
+    assert_eq!(bottom, 1.0, "the bottom row looks past the rim");
+
+    // The vanilla base is finished before the first rich-tier veil, so the
+    // artistic tiers stay additive on top of vanilla's own ramp.
+    let base = sky
+        .find("var color = SkyColor(mix(srgb_to_linear_rgb(sky_frame.color.rgb),")
+        .expect("vanilla fog base");
+    let first_veil = sky
+        .find("if (shadow.render_params.x >= 1.0) {")
+        .expect("first tier gate");
+    assert!(
+        base < first_veil,
+        "the rich tiers must layer on the vanilla base"
+    );
+    // The ramp reads the frame's own fog producer, never a shader constant.
+    assert!(sky.contains("srgb_to_linear_rgb(sky_frame.fog.rgb)"));
+    assert!(sky.contains("sky_frame.fog_range.x,"));
+    assert!(sky.contains("sky_frame.fog.a"));
+}
+
+#[test]
+fn the_frame_producer_hands_the_dome_its_own_fog_output() {
+    let noon = resolve_vanilla_sky(VanillaAtmosphereInput::default());
+    // `FogMode.FOG_SKY` starts at the camera and ends at the far plane.
+    assert_eq!(noon.sky_fog_range, (0.0, 192.0));
+    // The terrain mode keeps its near band over the same distance, so the two
+    // ranges must stay distinct instead of one pair serving both draws.
+    assert!(
+        (noon.fog_range.0 - 172.8).abs() < 1.0e-3,
+        "terrain near band: {}",
+        noon.fog_range.0
+    );
+    assert_eq!(noon.fog_range.1, 192.0);
+    // A one-chunk view keeps the terrain 32-block floor and no sky floor.
+    let tiny = resolve_vanilla_sky(VanillaAtmosphereInput {
+        render_distance_blocks: 16.0,
+        ..VanillaAtmosphereInput::default()
+    });
+    assert_eq!(tiny.sky_fog_range, (0.0, 16.0));
+    assert_eq!(tiny.fog_range.1, 32.0);
+    // A plain-dimensional fog colour resolves to the biome value over a view
+    // long enough to drop vanilla's sky-darken term, and that is the colour
+    // the dome ramps toward.
+    let long_view = resolve_vanilla_sky(VanillaAtmosphereInput {
+        render_distance_blocks: 32.0 * 16.0,
+        ..VanillaAtmosphereInput::default()
+    });
+    close_rgb(
+        long_view.fog_rgb,
+        megu_kernel::VANILLA_PLAINS_FOG_RGB,
+        1.0e-5,
+    );
 }

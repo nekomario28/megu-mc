@@ -242,6 +242,10 @@ pub struct VanillaSkyState {
     /// Vanilla `FogRenderer.setupFog` `(start, end)` in blocks for the
     /// resolved dimension, medium and render distance.
     pub fog_range: (f32, f32),
+    /// The `FogMode.FOG_SKY` `(start, end)` in blocks — the range in force
+    /// while `renderSky` draws the sky disc, which is what ramps the dome
+    /// from the zenith colour to `fog_rgb` at the horizon.
+    pub sky_fog_range: (f32, f32),
     /// `LevelRenderer.renderSky`'s dimension branch for this frame.
     pub sky_kind: VanillaSkyKind,
     /// `ClientLevel.getSkyColor` for this frame, sRGB `0.0..=1.0` — the dome's
@@ -504,6 +508,9 @@ pub fn resolve_vanilla_sky(input: VanillaAtmosphereInput) -> VanillaSkyState {
         fog_range: vanilla_fog_distances(
             input.dimension,
             input.fog_override,
+            input.render_distance_blocks,
+        ),
+        sky_fog_range: megu_kernel::entity_interp::vanilla_sky_fog_distances(
             input.render_distance_blocks,
         ),
         sky_kind,

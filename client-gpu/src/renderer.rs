@@ -611,8 +611,9 @@ pub struct FrameUniforms {
 }
 
 /// `sky_frame` uniform (binding 1 of the sky dome's group 0): the vanilla
-/// `ClientLevel.getSkyColor` the dome tints with, plus the
-/// `LevelRenderer.renderSky` dimension branch.
+/// `ClientLevel.getSkyColor` the dome tints with, the `FogRenderer` output the
+/// `position` shader fades that disc toward, and the `LevelRenderer.renderSky`
+/// dimension branch.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct SkyFrameUniforms {
@@ -620,6 +621,13 @@ struct SkyFrameUniforms {
     /// linear), `a` = sky kind: `0` Overworld dome, `1` draw nothing (Nether
     /// or a sky-blocking medium), `2` End cube only.
     color: [f32; 4],
+    /// `rgb` = `FogRenderer.setupColor` in sRGB `0.0..=1.0` (its `FogColor`),
+    /// `a` = `FogColor.a`, the weight `fog.glsl::linear_fog` scales the blend
+    /// by.
+    fog: [f32; 4],
+    /// `xy` = the `FogMode.FOG_SKY` `(start, end)` in blocks — the fog range
+    /// `renderSky` runs before it draws the disc. `zw` unused.
+    fog_range: [f32; 4],
 }
 
 /// `sky_frame.color.a` lanes: the dome draws only for `0.0`; `1.0` is the
@@ -17153,8 +17161,25 @@ impl GpuRenderer {
             .frame_sky
             .map(|sky| sky.sky_rgb)
             .unwrap_or(megu_kernel::VANILLA_PLAINS_SKY_RGB);
+        // The dome fades toward the same `FogRenderer` output the world pass
+        // clears and fogs with, over the `FOG_SKY` range that producer
+        // resolved — never a second, shader-side constant.
+        let fog_rgb = self
+            .frame_sky
+            .map(|sky| sky.fog_rgb)
+            .unwrap_or(megu_kernel::VANILLA_PLAINS_FOG_RGB);
+        let sky_fog_range = self
+            .frame_sky
+            .map(|sky| sky.sky_fog_range)
+            .unwrap_or_else(|| {
+                megu_kernel::entity_interp::vanilla_sky_fog_distances(
+                    crate::vanilla_render_distance_blocks(12),
+                )
+            });
         let frame = SkyFrameUniforms {
             color: [sky_rgb[0], sky_rgb[1], sky_rgb[2], kind],
+            fog: [fog_rgb[0], fog_rgb[1], fog_rgb[2], 1.0],
+            fog_range: [sky_fog_range.0, sky_fog_range.1, 0.0, 0.0],
         };
         self.ctx
             .queue

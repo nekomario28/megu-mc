@@ -2398,14 +2398,56 @@ struct ShadowUniforms {
 };
 @group(0) @binding(0) var<uniform> shadow: ShadowUniforms;
 
-// `LevelRenderer.renderSky`'s dimension branch plus the vanilla
-// `ClientLevel.getSkyColor` the sky disc is tinted with — the dome's base
-// colour. `rgb` is sRGB; `a` is the sky kind: 0 Overworld dome, 1 no dome
-// (Nether, or a medium/mob effect that blocks the sky), 2 End cube only.
+// `LevelRenderer.renderSky`'s dimension branch, the vanilla
+// `ClientLevel.getSkyColor` the sky disc is tinted with, and the
+// `FogRenderer` output the `position` shader fades that disc toward.
+// `color.rgb` and `fog.rgb` are sRGB; `color.a` is the sky kind: 0 Overworld
+// dome, 1 no dome (Nether, or a medium/mob effect that blocks the sky), 2 End
+// cube only. `fog.a` is vanilla's `FogColor.a` and `fog_range.xy` the
+// `FogMode.FOG_SKY` `(start, end)` in blocks.
 struct SkyFrame {
     color: vec4<f32>,
+    fog: vec4<f32>,
+    fog_range: vec4<f32>,
 };
 @group(0) @binding(1) var<uniform> sky_frame: SkyFrame;
+
+// Vanilla `LevelRenderer.buildSkyDisc`: the Overworld sky is one TRIANGLE_FAN
+// `POSITION` vertex buffer whose centre sits `SKY_DISC_HEIGHT` blocks above the
+// camera and whose rim, `SKY_DISC_RADIUS` blocks out, stays on that same plane
+// (the fan is `Math.signum(f) * 512` across `x`, `512` across `z`, `f` = 16).
+// Its vertices carry no tint or alpha, so the zenith-to-horizon ramp is not
+// baked anywhere: it is the `position` shader's `linear_fog` term over that
+// fan, which is why the numbers below reproduce geometry and a fog distance
+// rather than a colour profile.
+const SKY_DISC_HEIGHT: f32 = 16.0;
+const SKY_DISC_RADIUS: f32 = 512.0;
+
+// `fog.glsl::fog_distance` for `FogShape.CYLINDER`, the shape
+// `FogRenderer.setupFog` binds: `max(length(pos.xz), abs(pos.y))`. `pos` is the
+// disc point a unit view direction meets at `t = SKY_DISC_HEIGHT / view.y`, so
+// its radius is `sqrt(t * t - SKY_DISC_HEIGHT * SKY_DISC_HEIGHT)` and the
+// fan's own vertex distance is `max(radius, SKY_DISC_HEIGHT)` — flat at
+// `SKY_DISC_HEIGHT` for the whole upper 45 degrees, then opening out to the
+// rim.
+fn sky_disc_fog_distance(disc_distance: f32) -> f32 {
+    let radius_xz = sqrt(max(disc_distance * disc_distance
+                             - SKY_DISC_HEIGHT * SKY_DISC_HEIGHT, 0.0));
+    return max(radius_xz, SKY_DISC_HEIGHT);
+}
+
+// `fog.glsl::linear_fog`'s fog value: the weight the disc blends toward
+// `FogColor` with. `start < end` holds after the two early-outs, so
+// `smoothstep` never sees a degenerate range.
+fn sky_fog_value(distance: f32, start: f32, end: f32) -> f32 {
+    if (distance <= start) {
+        return 0.0;
+    }
+    if (distance >= end) {
+        return 1.0;
+    }
+    return smoothstep(start, end, distance);
+}
 
 fn pow3(x: f32) -> f32 { return x * x * x; }
 fn pow4(x: f32) -> f32 { let x2 = x * x; return x2 * x2; }
@@ -2479,7 +2521,28 @@ fn fs_main(input: SkyOutput) -> @location(0) vec4<f32> {
     // `renderSky` tints its sky disc with, so the biome, the time of day and
     // the weather all reach the sky through one producer. The retired
     // palette baked the plains colours in as constants.
-    var color = SkyColor(srgb_to_linear_rgb(sky_frame.color.rgb));
+    //
+    // Over that uniform tint vanilla draws the disc unblended and lets the
+    // `position` shader's fog term do the shading: the rim sits 512 blocks
+    // out on the `y = +16` plane, so a view direction meets it at
+    // `t = 16 / view.y` and its fog distance grows from `16` at the zenith to
+    // `512` at the rim, then leaves the fan entirely below the rim elevation.
+    // Reproduce exactly that: `FOG_SKY`'s range over the frame's own fog
+    // colour. Below the rim the fan covers nothing, so the horizon is the
+    // fog colour outright — the clear colour vanilla leaves there.
+    let sky_rim_y = SKY_DISC_HEIGHT
+                    * inverseSqrt(SKY_DISC_HEIGHT * SKY_DISC_HEIGHT
+                                  + SKY_DISC_RADIUS * SKY_DISC_RADIUS);
+    var sky_fog = 1.0;
+    if (view.y >= sky_rim_y) {
+        sky_fog = sky_frame.fog.a
+                  * sky_fog_value(sky_disc_fog_distance(SKY_DISC_HEIGHT / view.y),
+                                  sky_frame.fog_range.x,
+                                  sky_frame.fog_range.y);
+    }
+    var color = SkyColor(mix(srgb_to_linear_rgb(sky_frame.color.rgb),
+                             srgb_to_linear_rgb(sky_frame.fog.rgb),
+                             sky_fog));
     let toward_sun = pow4(max(mu, 0.0));
     // Non-vanilla "rich sky" tier (`render_params.x >= 1`): the atmospheric
     // veils layer on top of the vanilla base instead of replacing it, so tier
