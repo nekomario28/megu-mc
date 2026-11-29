@@ -21,6 +21,9 @@ class HardcodeGuardTest(unittest.TestCase):
               'andesite', 'tuff', 'calcite')
     ITEMS = ('apple', 'bread', 'porkchop', 'beef', 'chicken', 'carrot', 'potato', 'kelp')
     BIOMES = ('plains', 'desert', 'ocean', 'taiga', 'jungle', 'savanna', 'swamp', 'badlands')
+    ENTITY_TEXTURES = tuple(f'assets/minecraft/textures/entity/{name}.png' for name in
+                            ('allay/allay', 'armadillo', 'bat', 'bee/bee', 'blaze',
+                             'camel/camel', 'cat/tabby', 'cow/cow'))
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -29,12 +32,14 @@ class HardcodeGuardTest(unittest.TestCase):
         (self.root / 'src').mkdir()
         self.baseline({}, {})
 
-    def baseline(self, counts, traps, registry=None):
+    def baseline(self, counts, traps, registry=None, textures=None):
         file = self.root / 'audit/hardcode_guard_baseline.json'
         file.parent.mkdir(exist_ok=True)
         data = {'counts': counts, 'namespace_traps': traps}
         if registry is not None:
             data['vanilla_registry_tables'] = registry
+        if textures is not None:
+            data['vanilla_texture_path_tables'] = textures
         file.write_text(json.dumps(data))
 
     def facts(self, **sections):
@@ -81,6 +86,16 @@ class HardcodeGuardTest(unittest.TestCase):
             return f'match name {{\n{arms}\n        _ => 0,\n    }}\n'
         values = ', '.join(f'"{name}"' for name in names)
         return f'static VANILLA: [&str; {len(names)}] = [{values}];\n'
+
+    def texture_table(self, paths=None, kind='const', name='VANILLA_ENTITY_TEXTURES'):
+        """A Rust literal table of vanilla texture paths: const slice or match arms."""
+        paths = self.ENTITY_TEXTURES if paths is None else paths
+        if kind == 'match':
+            arms = '\n'.join(f'        "{index}" => "{path}",'
+                             for index, path in enumerate(paths, 1))
+            return f'match name {{\n{arms}\n        _ => "",\n    }}\n'
+        values = ', '.join(f'"{path}"' for path in paths)
+        return f'const {name}: [&str; {len(paths)}] = [{values}];\n'
 
     def run_audit(self, *args):
         return subprocess.run([sys.executable, str(SCRIPT), '--root', str(self.root),
@@ -316,10 +331,119 @@ let value = r#"aether:skyroot"#;
         data = json.loads((self.root / 'audit/hardcode_guard_baseline.json').read_text())
         self.assertNotIn('vanilla_tables', data)
 
+    def test_planted_const_texture_path_table_fails(self):
+        """A freshly planted const of texture paths is a regression, not baseline debt."""
+        self.source('client-gpu/src/entity_paths.rs', self.texture_table())
+        data = self.check(1, 'vanilla_texture_path_tables')
+        self.assertEqual(data['vanilla_texture_path_tables'],
+                         {'client-gpu/src/entity_paths.rs': 1})
+        finding = data['findings'][0]
+        self.assertEqual(finding['line'], 1)
+        self.assertIn('textures/entity/', finding['literal'])
+        self.assertIn('textures/', finding['hint'])
+
+    def test_planted_concat_texture_path_table_fails(self):
+        """`concat!` inlines its arguments, so a path split across literals still counts.
+
+        `ENTITY_TEXTURE_PATHS` is written exactly this way: the table is one `concat!`
+        whose pieces cut paths in half, so a per-literal scan must not be enough.
+        """
+        pieces = []
+        for path in self.ENTITY_TEXTURES:
+            middle = len(path) // 2
+            pieces.append(f'    "{path[:middle]}",\n    "{path[middle:]}",\n')
+        self.source('client-gpu/src/entity_paths.rs',
+                    'const ENTITY_TEXTURE_PATHS: &str = concat!(\n'
+                    + ''.join(pieces) + ');\n')
+        data = self.check(1, 'vanilla_texture_path_tables')
+        self.assertEqual(data['vanilla_texture_path_tables'],
+                         {'client-gpu/src/entity_paths.rs': 1})
+        # Line 2 is the first literal: the table is reported where its data starts.
+        self.assertEqual(data['findings'][0]['line'], 2)
+
+    def test_adjacent_paths_do_not_fuse(self):
+        """Finished paths in adjacent literals stay separate paths, never one merged path."""
+        source = ('const A: [&str; 4] = [\n'
+                  + ''.join(f'    "{path}",\n' for path in self.ENTITY_TEXTURES[:4])
+                  + '];\n')
+        visible, literals = guard.production(source)
+        self.assertEqual([paths for _, paths in guard.texture_tables(visible, literals)],
+                         [['textures/entity/allay/allay.png', 'textures/entity/armadillo.png',
+                           'textures/entity/bat.png', 'textures/entity/bee/bee.png']])
+
+    def test_match_arms_of_texture_paths_fail(self):
+        self.source('client-gpu/src/entity_paths.rs', self.texture_table(kind='match'))
+        self.assertEqual(self.check(1, 'vanilla_texture_path_tables')
+                         ['vanilla_texture_path_tables'],
+                         {'client-gpu/src/entity_paths.rs': 1})
+
+    def test_texture_table_threshold_is_four_distinct_paths(self):
+        self.source('client-gpu/src/entity_paths.rs', self.texture_table(self.ENTITY_TEXTURES[:3]))
+        self.assertEqual(self.check(0)['vanilla_texture_path_tables'], {})
+        # Four literals of three distinct paths are still three paths.
+        self.source('client-gpu/src/entity_paths.rs',
+                    self.texture_table(self.ENTITY_TEXTURES[:3] + self.ENTITY_TEXTURES[0:1]))
+        self.assertEqual(self.check(0)['vanilla_texture_path_tables'], {})
+        self.source('client-gpu/src/entity_paths.rs', self.texture_table(self.ENTITY_TEXTURES[:4]))
+        self.check(1, 'vanilla_texture_path_tables')
+
+    def test_derived_texture_paths_are_not_a_table(self):
+        """A path built from a name is derivation, not a hand-written catalogue."""
+        self.source('client-gpu/src/entity_paths.rs',
+                    'const NAMES: [&str; 5] = ["allay", "bat", "bee", "camel", "cat"];\n'
+                    'for name in NAMES {\n'
+                    '    let path = format!("assets/minecraft/textures/entity/{name}.png");\n'
+                    '}\n')
+        self.assertEqual(self.check(0)['vanilla_texture_path_tables'], {})
+
+    def test_texture_table_inside_cfg_test_is_ignored(self):
+        self.source('src/blocks.rs',
+                    '#[cfg(test)]\nmod tests {\n' + self.texture_table() + '}\n')
+        self.assertEqual(self.check(0)['vanilla_texture_path_tables'], {})
+        # A dedicated `*_tests.rs` file is a fixture for the same reason.
+        self.source('client-gpu/src/entity_paths_tests.rs', self.texture_table())
+        self.assertEqual(self.check(0)['vanilla_texture_path_tables'], {})
+
+    def test_new_client_crate_texture_table_is_scanned(self):
+        """`client-*/src/` is discovered, so a new client crate arrives guarded."""
+        self.source('client-newcrate/src/textures.rs', self.texture_table())
+        self.check(1, 'vanilla_texture_path_tables')
+
+    def test_texture_path_ratchet_never_grows_and_reports_improvement(self):
+        path = 'client-gpu/src/entity_paths.rs'
+        self.baseline({}, {}, None, {path: 1})
+        self.source(path, self.texture_table())
+        self.check(0)
+        self.source(path, self.texture_table()
+                    + self.texture_table(self.ENTITY_TEXTURES[2:], name='MORE_ENTITY_TEXTURES'))
+        self.check(1, 'vanilla_texture_path_tables')
+        self.source(path, 'const BAT: &str = "assets/minecraft/textures/entity/bat.png";')
+        data = self.check(0)
+        self.assertEqual([item for item in data['improvements']
+                          if item.get('rule') == 'vanilla_texture_path_tables'],
+                         [{'file': path, 'current': 0, 'baseline': 1,
+                           'rule': 'vanilla_texture_path_tables'}])
+
+    def test_update_baseline_seeds_texture_path_ceilings(self):
+        """A baseline that predates the rule is seeded, and the ceiling never grows."""
+        self.graphics_facts()
+        self.source('client-gpu/src/entity_paths.rs', self.texture_table())
+        result = self.run_audit('--update-baseline')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        file = self.root / 'audit/hardcode_guard_baseline.json'
+        self.assertEqual(json.loads(file.read_text())['vanilla_texture_path_tables'],
+                         {'client-gpu/src/entity_paths.rs': 1})
+        self.assertEqual(self.run_audit().returncode, 0)
+        self.source('client-gpu/src/entity_paths.rs',
+                    self.texture_table()
+                    + self.texture_table(self.ENTITY_TEXTURES[2:], name='MORE_ENTITY_TEXTURES'))
+        self.assertEqual(self.run_audit().returncode, 1)
+
     def test_live_repository_passes(self):
         result = subprocess.run([sys.executable, str(SCRIPT), '--root', str(ROOT)],
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('texture-path tables:', result.stdout)
 
     def test_ci_calls_both_gates(self):
         workflow = (ROOT / '.github/workflows/ci.yml').read_text()

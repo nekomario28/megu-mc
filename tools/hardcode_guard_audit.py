@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Guard generic Rust against mod-ID literals and hand-written vanilla registry tables.
+"""Guard generic Rust against mod-ID literals and hand-written vanilla data tables.
 
 Usage: python3 tools/hardcode_guard_audit.py [--root DIR] [--json] [--update-baseline]
 Exit: 0 pass, 1 regression, 2 invalid input or unreadable baseline/source.
@@ -43,6 +43,23 @@ REGISTRY_MIN = 8
 REGISTRY_HINT = ('Read the ids from the vanilla registry assets (assets/blocks_1211.json, '
                  'assets/vanilla_graphics_facts_1211.json, the biome datapack) instead of a '
                  'literal table of vanilla block, item or biome names')
+# A catalogue of asset paths is the same class of debt as a table of block ids: the
+# client already carries the loaded pack and the vanilla asset index, so a literal list
+# of texture locations is a second copy of data the jar defines. The rule reads no
+# artifact - it is a pure shape check - so unlike the vocabulary rules it cannot be
+# disabled by a checkout that carries no game data.
+TEXTURE_KINDS = ('models/armor', 'entity', 'block', 'item', 'gui', 'particle',
+                 'painting', 'map', 'misc')
+# One literal path. The per-character lookahead refuses a second `textures/` or a second
+# extension inside one match, so two finished paths that sit in adjacent literals
+# (`.../wood.png`, `assets/...`) can never fuse into a bogus third path.
+TEXTURE_PATH = re.compile(r'textures/(?:' + '|'.join(TEXTURE_KINDS) + r')/'
+                          r'(?:(?!textures/|\.png|\.tga)[\w./-])+\.(?:png|tga)')
+TEXTURE_MIN = 4
+# Longest path either side of a literal boundary that a split can straddle.
+TEXTURE_WINDOW = 128
+TEXTURE_HINT = ('Resolve the texture through the loaded resource pack or the vanilla '
+                'asset index instead of a literal table of textures/... paths')
 # `gen_vanilla_data.sh` output and other checked-in generators are not hand-written
 # content, so the registry rule reads them as data rather than as a table to fix.
 GENERATED = re.compile(r'(?:@generated|auto-?generated|\bdo not edit\b)', re.I)
@@ -354,11 +371,50 @@ def registry_tables(visible, literals, names):
     return tables
 
 
+def spanning_paths(head, tail):
+    """Texture paths stitched across one literal boundary.
+
+    `concat!` inlines its arguments, so a path may be spelled in two pieces
+    (`"...textures/"` + `"entity/spider/cave_spider.png"`). A match counts only when it
+    starts before the boundary and ends after it: a path completed on either side is
+    already found by the per-literal scan.
+    """
+    window = head[-TEXTURE_WINDOW:] + tail[:TEXTURE_WINDOW]
+    boundary = min(len(head), TEXTURE_WINDOW)
+    return [match.group() for match in TEXTURE_PATH.finditer(window)
+            if match.start() < boundary < match.end()]
+
+
+def texture_tables(visible, literals):
+    """[(offset, distinct paths)] for runs enumerating >= TEXTURE_MIN vanilla texture paths.
+
+    Counted per table and per distinct path: the same eight sprites listed twice are one
+    table, and three one-off paths in three statements are not a table at all. Literal
+    boundaries are checked for completions rather than concatenated whole, because
+    joining finished paths would fuse `a.png` with the next `assets/...` into one path.
+    """
+    tables = []
+    for chunk in literal_chunks(visible, literals):
+        values = [plain_value(literal) for _, _, literal in chunk]
+        found = set()
+        for index, value in enumerate(values):
+            if value is None:
+                continue
+            found.update(TEXTURE_PATH.findall(value))
+            following = values[index + 1] if index + 1 < len(values) else None
+            if following is not None:
+                found.update(spanning_paths(value, following))
+        if len(found) >= TEXTURE_MIN:
+            tables.append((chunk[0][0], sorted(found)))
+    return tables
+
+
 def audit(root, baseline, trap_baseline=None, table_baseline=None,
-          registry_baseline=None, bootstrap=False):
+          registry_baseline=None, texture_baseline=None, bootstrap=False):
     trap_baseline = trap_baseline or {}
     table_baseline = table_baseline or {}
     registry_baseline = registry_baseline or {}
+    texture_baseline = texture_baseline or {}
     vocabulary = vanilla_vocabulary(root)
     names, families = registry_vocabulary(root)
     clients = client_prefixes(root)
@@ -369,12 +425,16 @@ def audit(root, baseline, trap_baseline=None, table_baseline=None,
         *(prefix.rstrip('/') for prefix in clients))))
     spread_dirs = ('src/', 'client-port/src/', 'client-gpu/src/', 'client-app/src/')
     registry_dirs = ('src/',) + clients
+    # Texture paths are loaded by the client, so the rule reads the client crates and
+    # the server's own `src/`; `*_tests.rs` and `#[cfg(test)]` fixtures stay out.
+    texture_dirs = ('src/',) + clients
     excluded = ('src/live_mod_bridge.rs', 'src/mod_offload_bridge.rs')
     findings = []
     counts = {}
     trap_counts = {}
     table_counts = {}
     registry_counts = {}
+    texture_counts = {}
     improvements = []
     scanned = 0
     for file in paths(root, dirs):
@@ -390,7 +450,8 @@ def audit(root, baseline, trap_baseline=None, table_baseline=None,
         tables_scan = vocabulary is not None and path.startswith(spread_dirs) and not in_tests
         registry_scan = (names is not None and path.startswith(registry_dirs)
                          and not in_tests and not generated)
-        if not (standards or tables_scan or registry_scan):
+        texture_scan = (path.startswith(texture_dirs) and not in_tests and not generated)
+        if not (standards or tables_scan or registry_scan or texture_scan):
             continue
         scanned += 1
         visible, literals = production(text)
@@ -437,6 +498,20 @@ def audit(root, baseline, trap_baseline=None, table_baseline=None,
             elif len(registry_tables_found) < limit:
                 improvements.append(dict(file=path, current=len(registry_tables_found),
                                          baseline=limit, rule='vanilla_registry_tables'))
+        if texture_scan:
+            texture_tables_found = texture_tables(visible, literals)
+            texture_counts[path] = len(texture_tables_found)
+            limit = texture_baseline.get(path, 0)
+            if len(texture_tables_found) > limit and not bootstrap:
+                for offset, hits in texture_tables_found[limit:]:
+                    line = text.count('\n', 0, offset) + 1
+                    findings.append(dict(rule='vanilla_texture_path_tables', file=path,
+                                         line=line, literal=', '.join(hits[:4]),
+                                         hint=TEXTURE_HINT))
+            elif len(texture_tables_found) < limit:
+                improvements.append(dict(file=path, current=len(texture_tables_found),
+                                         baseline=limit,
+                                         rule='vanilla_texture_path_tables'))
         if path.startswith(TRAP_PREFIXES):
             traps = []
             if not path.endswith('_tests.rs'):
@@ -470,6 +545,10 @@ def audit(root, baseline, trap_baseline=None, table_baseline=None,
             if path not in registry_counts and limit:
                 improvements.append(dict(file=path, current=0, baseline=limit,
                                          rule='vanilla_registry_tables'))
+    for path, limit in texture_baseline.items():
+        if path not in texture_counts and limit:
+            improvements.append(dict(file=path, current=0, baseline=limit,
+                                     rule='vanilla_texture_path_tables'))
     for path, limit in baseline.items():
         if path not in counts and limit:
             improvements.append(dict(file=path, current=0, baseline=limit))
@@ -479,6 +558,8 @@ def audit(root, baseline, trap_baseline=None, table_baseline=None,
                 namespace_traps={p: n for p, n in sorted(trap_counts.items()) if n},
                 vanilla_tables={p: n for p, n in sorted(table_counts.items()) if n},
                 vanilla_registry_tables={p: n for p, n in sorted(registry_counts.items()) if n},
+                vanilla_texture_path_tables={p: n for p, n in sorted(texture_counts.items())
+                                             if n},
                 registry='absent' if names is None else dict(words=len(names), families=families),
                 vocabulary='absent' if vocabulary is None else len(vocabulary))
 
@@ -500,18 +581,20 @@ def main(argv=None):
             traps = data['namespace_traps']
             tables = data.get('vanilla_tables', {})
             registry = data.get('vanilla_registry_tables', {})
+            textures = data.get('vanilla_texture_path_tables', {})
             if any(not isinstance(table, dict) or any(not isinstance(k, str) or
                     type(v) is not int or v < 0 for k, v in table.items())
-                   for table in (baseline, traps, tables, registry)):
+                   for table in (baseline, traps, tables, registry, textures)):
                 raise ValueError('baseline counts must be nonnegative integers by file')
         elif args.update_baseline:
             baseline = {}
             traps = {}
             tables = {}
             registry = {}
+            textures = {}
         else:
             raise ValueError(f'missing baseline: {baseline_path}')
-        report = audit(root, baseline, traps, tables, registry,
+        report = audit(root, baseline, traps, tables, registry, textures,
                        bootstrap=not baseline_path.exists())
         # A baseline update is a ratchet. With the vocabulary absent every
         # `vanilla_tables` ceiling measures 0, so an update would write 0 for
@@ -532,8 +615,8 @@ def main(argv=None):
                 'game data with tools/vanilla_data/gen_vanilla_data.sh first')
         # A baseline that predates a rule may be seeded with it; every other
         # ceiling still only moves down.
-        seeding = baseline_path.exists() and not {'vanilla_tables',
-                                                  'vanilla_registry_tables'} <= set(data)
+        seeding = baseline_path.exists() and not {'vanilla_tables', 'vanilla_registry_tables',
+                                                 'vanilla_texture_path_tables'} <= set(data)
         if args.update_baseline and (report['ok'] or seeding):
             baseline_path.parent.mkdir(parents=True, exist_ok=True)
             if report['ok']:
@@ -549,9 +632,12 @@ def main(argv=None):
                           for p, n in report['vanilla_tables'].items()}
             new_registry = {p: min(n, registry.get(p, n))
                             for p, n in report['vanilla_registry_tables'].items()}
+            new_textures = {p: min(n, textures.get(p, n))
+                            for p, n in report['vanilla_texture_path_tables'].items()}
             baseline_path.write_text(json.dumps({'counts': new, 'namespace_traps': new_traps,
                                                  'vanilla_tables': new_tables,
-                                                 'vanilla_registry_tables': new_registry},
+                                                 'vanilla_registry_tables': new_registry,
+                                                 'vanilla_texture_path_tables': new_textures},
                                                 indent=2, sort_keys=True) + '\n',
                                      encoding='utf-8')
             report['improvements'] = []
@@ -571,10 +657,12 @@ def main(argv=None):
                               registry['words'],
                               ', '.join(f'{family} {count}'
                                         for family, count in registry['families'].items())))
+        textures = report['vanilla_texture_path_tables']
         print(f"hardcode guard: {'PASS' if report['ok'] else 'FAIL'} "
               f"({report['files_scanned']} Rust files, "
               f"{len(report['findings'])} findings; vocabulary: {state}; "
-              f"registry: {registry_state})")
+              f"registry: {registry_state}; "
+              f"texture-path tables: {sum(textures.values())} in {len(textures)} files)")
         if report['vocabulary'] == 'absent':
             print(f'  NOTE: {VOCABULARY} is absent, so the vanilla_identifier_table rule '
                   'cannot run on this tree.\n'

@@ -52,6 +52,11 @@
     "src/world_mechanisms.rs": 13,
     "src/worldgen.rs": 2
   },
+  "vanilla_texture_path_tables": {
+    "client-gpu/src/entity_appearance.rs": 1,
+    "client-gpu/src/vanilla_jar.rs": 17,
+    "client-gpu/src/vanilla_world_assets.rs": 1
+  },
   "vanilla_tables": {
     "client-app/src/zsh_command_bar.rs": 2,
     "client-gpu/src/entity_appearance.rs": 1,
