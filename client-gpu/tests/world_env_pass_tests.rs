@@ -320,3 +320,36 @@ fn sunrise_fan_dissolves_without_a_crease_at_the_band_edge() {
     assert!(sunrise_sunset_alpha(0, 0.5) > 0.0);
     assert!(sunrise_sunset_alpha(0, 2.0) >= 0.0);
 }
+
+/// The overlay lanes are split by purpose: the colour sprites are gamma PNGs
+/// lifted into linear light, while `vignette.r` and `nausea.r` are coverage
+/// weights whose vanilla meaning is the raw byte (they feed a `1 - x`
+/// darkening and an additive weight, never an encode on store).
+#[test]
+fn overlay_decodes_colour_lanes_and_keeps_the_mask_channels_raw() {
+    for colour in [
+        "srgb_to_linear_rgb(underwater.rgb)",
+        "srgb_to_linear_rgb(pumpkin.rgb)",
+        "srgb_to_linear_rgb(powder_snow.rgb)",
+        "srgb_to_linear_rgb(scoped.rgb)",
+    ] {
+        assert!(
+            TEXTURED_OVERLAY_WGSL.contains(colour),
+            "colour lane is not decoded: {colour}"
+        );
+    }
+    // An undecoded colour lane would put a raw gamma triple in a linear mix.
+    for raw in ["underwater.rgb,", "pumpkin.rgb,", "powder_snow.rgb,"] {
+        assert!(
+            !TEXTURED_OVERLAY_WGSL.contains(&format!("        {raw}\n")),
+            "raw colour lane survived: {raw}"
+        );
+    }
+    // The masks stay on the sampled byte.
+    assert!(TEXTURED_OVERLAY_WGSL.contains("vignette.r * overlay.effects_b.z"));
+    assert!(TEXTURED_OVERLAY_WGSL.contains("nausea.r * vec3<f32>(0.2, 0.4, 0.2)"));
+    // A mid colour byte contributes 0.2159, not 0.502: decode once, in linear.
+    let decoded = megu_client_mesh::color::srgb_to_linear(128.0 / 255.0);
+    assert!((decoded - 0.215_860_5).abs() < 1.0e-6, "{decoded}");
+    validate_wgsl("TEXTURED_OVERLAY_WGSL", TEXTURED_OVERLAY_WGSL);
+}

@@ -185,7 +185,16 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 "#;
 
 /// WGSL for the textured full-screen gameplay overlay pass.
-pub const TEXTURED_OVERLAY_WGSL: &str = r#"
+///
+/// The overlay sprites are uploaded as `Rgba8Unorm` (see the texture creation
+/// further down this module) because two of them are *masks*, not colours:
+/// vanilla reads `vignette.png`'s red channel as a multiplicative darkening and
+/// `nausea.png`'s red channel as an additive weight, both straight off a gamma
+/// PNG. Flipping the textures to `Rgba8UnormSrgb` would decode those masks and
+/// silently change their strength. So the format stays, and the *colour* lanes
+/// (`underwater`, `pumpkin`, `powder_snow`, `spyglass`) are decoded here instead
+/// — they feed `overlay_mix` against a linear frame.
+pub const TEXTURED_OVERLAY_WGSL: &str = megu_client_mesh::wgsl_with_srgb_decode!(r#"
 // `effects_a`: hurt, fire, underwater, (reserved: portal-alpha, deferred).
 // `effects_b`: freezing, pumpkin, vignette darkening, spyglass.
 // `screen`: width, height, time, confusion intensity.
@@ -251,6 +260,10 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let underwater = textureSample(underwater_texture, overlay_sampler, water_uv);
     let pumpkin = textureSample(pumpkin_texture, overlay_sampler, uv);
     let powder_snow = textureSample(powder_snow_texture, overlay_sampler, uv);
+    // Colour lanes: gamma PNG bytes lifted into linear light once, here.
+    let underwater_rgb = srgb_to_linear_rgb(underwater.rgb);
+    let pumpkin_rgb = srgb_to_linear_rgb(pumpkin.rgb);
+    let powder_snow_rgb = srgb_to_linear_rgb(powder_snow.rgb);
 
     // Vanilla order inside one frame: `ScreenEffectRenderer` draws water then
     // fire in the world pass, `GameRenderer.renderConfusionOverlay` follows with
@@ -260,7 +273,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     var color = vec4<f32>(0.0);
     color = overlay_mix(
         color,
-        underwater.rgb,
+        underwater_rgb,
         underwater.a * overlay.effects_a.z * 0.82,
     );
 
@@ -290,6 +303,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
             vec2<f32>(1.0),
         );
         let nausea = textureSample(nausea_texture, overlay_sampler, confusion_uv);
+        // `nausea.r` is a coverage weight, not a colour: raw, never decoded.
         color = vec4<f32>(
             color.rgb + nausea.r * vec3<f32>(0.2, 0.4, 0.2) * confusion,
             color.a,
@@ -302,6 +316,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     // alpha-over tint. vignette.png is greyscale with white edges, so `1 - a`
     // on the sampled red channel * brightness is the whole effect.
     let vignette = textureSample(vignette_texture, overlay_sampler, uv);
+    // `vignette.r` is a darkening weight, not a colour: raw, never decoded.
     let darkening = clamp(vignette.r * overlay.effects_b.z, 0.0, 1.0);
     color = vec4<f32>(color.rgb * (1.0 - darkening), color.a);
 
@@ -311,12 +326,12 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     // camera-overlay order.
     color = overlay_mix(
         color,
-        powder_snow.rgb,
+        powder_snow_rgb,
         powder_snow.a * overlay.effects_b.x,
     );
     color = overlay_mix(
         color,
-        pumpkin.rgb,
+        pumpkin_rgb,
         pumpkin.a * overlay.effects_b.y,
     );
 
@@ -342,12 +357,16 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
             centered.y / max(square_half.y * 2.0, 0.0001) * 0.5 + 0.5,
         );
         let scoped = textureSample(spyglass_texture, overlay_sampler, scope_uv);
-        color = overlay_mix(color, scoped.rgb, scoped.a * overlay.effects_b.w);
+        color = overlay_mix(
+            color,
+            srgb_to_linear_rgb(scoped.rgb),
+            scoped.a * overlay.effects_b.w,
+        );
     }
 
     return vec4<f32>(color.rgb, clamp(color.a, 0.0, 1.0));
 }
-"#;
+"#);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]

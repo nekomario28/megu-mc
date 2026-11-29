@@ -2088,6 +2088,10 @@ pub struct CompositeEnvUniforms {
     pub atmo: [f32; 4],
     /// `rgb` = depth tint color, `w` = depth tint strength.
     pub depth_tint: [f32; 4],
+    /// `x` = the Sky Quality tier also written to the sky UBO's
+    /// `render_params.x` (`0` = vanilla parity, no grade; `>= 1` = graded),
+    /// `y`/`z`/`w` reserved.
+    pub tone: [f32; 4],
 }
 
 /// `Pod` mirror of client-port's `GpuPointLight` (32 bytes).
@@ -2360,6 +2364,9 @@ struct EnvUniforms {
     ambient: vec4<f32>,
     atmo: vec4<f32>,
     depth_tint: vec4<f32>,
+    // Sky Quality tier, the same value the sky UBO carries in
+    // `render_params.x`: `0` is vanilla parity (no grade at all).
+    tone: vec4<f32>,
 };
 
 struct PointLight {
@@ -2732,6 +2739,19 @@ fn filmic(color: vec3<f32>) -> vec3<f32> {
     return color * (mapped / max(peak, 0.00001));
 }
 
+// Display grade for this module, on the sky tier's own lane (`env.tone.x` is
+// `render_params.x`, the value `MEGU_SKY_ATMOSPHERE_WGSL` and
+// `MEGU_TERRAIN_LIT_WGSL` grade against). Tier 0 is `Shadows: Off` — vanilla
+// parity — and the fragment must emit exactly what it computed, because
+// 1.21.1 has no tone map at all. Every `f16` fragment twin is spliced after
+// this prefix and calls the same helper, so the two paths cannot drift.
+fn grade(color: vec3<f32>) -> vec3<f32> {
+    if (env.tone.x < 1.0) {
+        return color;
+    }
+    return filmic(color);
+}
+
 @vertex
 fn terrain_vs(in: TerrainVertex) -> TerrainFragment {
     let lx = f32(in.packed_pos & 0x1fu);
@@ -2908,7 +2928,7 @@ fn terrain_fs(in: TerrainFragment) -> @location(0) vec4<f32> {
     color = mix(color, frame.fog_color, in.fog);
     let fade = clamp(draw.params.x, 0.0, 1.0);
     color = mix(frame.fog_color, color, fade);
-    return vec4<f32>(filmic(color), 1.0);
+    return vec4<f32>(grade(color), 1.0);
 }
 
 @fragment
@@ -2942,7 +2962,7 @@ fn terrain_translucent_fs(in: TranslucentFragment) -> @location(0) vec4<f32> {
     color = mix(color, frame.fog_color, fog_smooth);
     let fade = clamp(draw.params.x, 0.0, 1.0);
     color = mix(frame.fog_color, color, fade);
-    return vec4<f32>(filmic(color), in.alpha * texel.a * (1.0 - 0.35 * fog_smooth) * fade);
+    return vec4<f32>(grade(color), in.alpha * texel.a * (1.0 - 0.35 * fog_smooth) * fade);
 }
 "
 );
@@ -2979,6 +2999,9 @@ struct EnvUniforms {
     ambient: vec4<f32>,
     atmo: vec4<f32>,
     depth_tint: vec4<f32>,
+    // Sky Quality tier, the same value the sky UBO carries in
+    // `render_params.x`: `0` is vanilla parity (no grade at all).
+    tone: vec4<f32>,
 };
 
 struct PointLight {
@@ -3169,6 +3192,17 @@ fn filmic(color: vec3<f32>) -> vec3<f32> {
     let mapped = min((peak * (2.51 * peak + 0.03)) /
         max(peak * (2.43 * peak + 0.59) + 0.14, 0.00001), 1.0);
     return color * (mapped / max(peak, 0.00001));
+}
+
+// Same display grade as the terrain module's: the sky tier decides whether a
+// curve runs at all (`env.tone.x` = `render_params.x`; `0` = vanilla parity).
+// Entities, particles and clouds sit in the same frame as the dome, so they
+// have to take the same rung.
+fn grade(color: vec3<f32>) -> vec3<f32> {
+    if (env.tone.x < 1.0) {
+        return color;
+    }
+    return filmic(color);
 }
 
 fn rotate_euler(p: vec3<f32>, rot: vec3<f32>) -> vec3<f32> {
@@ -3443,7 +3477,7 @@ fn lit_fs(in: LitFragment) -> @location(0) vec4<f32> {
     color = mix(color, frame.fog_color, clamp(fog_factor, 0.0, 1.0));
     let fade = clamp(draw.params.x, 0.0, 1.0);
     color = mix(frame.fog_color, color, fade);
-    return vec4<f32>(filmic(color), draw.params.y * fade * in.alpha * cloud_alpha * texel.a);
+    return vec4<f32>(grade(color), draw.params.y * fade * in.alpha * cloud_alpha * texel.a);
 }
 ";
 
@@ -3577,7 +3611,7 @@ fn lit_fs(in: LitFragment) -> @location(0) vec4<f32> {
     color = mix(color, frame.fog_color, clamp(fog_factor, 0.0, 1.0));
     let fade = clamp(draw.params.x, 0.0, 1.0);
     color = mix(frame.fog_color, color, fade);
-    return vec4<f32>(filmic(color), draw.params.y * fade * in.alpha * cloud_alpha * texel.a);
+    return vec4<f32>(grade(color), draw.params.y * fade * in.alpha * cloud_alpha * texel.a);
 }
 "#;
 
@@ -3807,6 +3841,22 @@ mod light_parity_tests {
         assert_eq!(vertex.albedo(), [1.0, 1.0, 1.0]);
         assert_eq!(vertex.atlas_index, 5);
         assert_eq!(std::mem::size_of::<TerrainVertex>(), 32);
+    }
+
+    /// The `f16` lit twin is spliced after the module prefix, so the grade's
+    /// single definition and the tier uniform are inherited rather than copied.
+    #[test]
+    fn the_lit_f16_twin_inherits_the_tier_graded_display() {
+        assert!(!LIT_FRAGMENT_F16_WGSL.contains("fn grade("));
+        assert!(!LIT_FRAGMENT_F16_WGSL.contains("fn filmic("));
+        assert_eq!(LIT_FRAGMENT_F16_WGSL.matches("grade(color),").count(), 1);
+        assert!(COMPOSITE_LIT_WGSL.contains("fn grade(color: vec3<f32>) -> vec3<f32>"));
+        // The twin's splice anchor must stay after the helper definitions.
+        let split = COMPOSITE_LIT_WGSL
+            .find("@fragment\nfn lit_fs(in: LitFragment)")
+            .expect("anchor");
+        assert!(COMPOSITE_LIT_WGSL[..split].contains("fn grade(color:"));
+        assert!(COMPOSITE_LIT_WGSL[..split].contains("tone: vec4<f32>"));
     }
 }
 

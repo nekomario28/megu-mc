@@ -14,13 +14,18 @@
 //!   setting lerps against.
 //! * [`LightTexture`] — the 16×16 table: `x` is block light, `y` is sky
 //!   light, and each texel carries Vanilla's per-channel *block* ramp (the
-//!   torch-orange one) plus the sky light tinted by `getSkyDarken`.
+//!   torch-orange one) plus the sky light tinted by `getSkyDarken`. The bytes
+//!   are linear light: the table is sampled through an `Rgba8Unorm` texture
+//!   and multiplied against a linear sRGB-decoded atlas, so [`lightmap_rgba`]
+//!   is where vanilla's gamma byte stops being a gamma byte.
 //! * [`night_vision_scale`], [`darkness_pulse`], [`block_flicker_step`] —
 //!   the live status-effect and torch-flicker lanes that feed the table's
 //!   parameters.
 //!
 //! Everything is pure and deterministic; [`LightTextureParams`] is the whole
 //! key, so an unchanged parameter set rebuilds nothing.
+
+use megu_client_mesh::color::srgb_to_linear;
 
 /// Edge length of the light map texture (16 block × 16 sky levels).
 pub const LIGHT_TEXTURE_LEN: usize = 16;
@@ -395,12 +400,22 @@ pub fn lightmap_rgb(params: &LightTextureParams, block_light: u8, sky_light: u8)
 /// order. Vanilla packs `0xFF000000 | z<<16 | y<<8 | x` and hands the int to
 /// `NativeImage.setPixelRGBA`, which is a little-endian `memPutInt`: the
 /// byte at offset 0 — texture red — is `x`, the ramp's red.
+///
+/// The stored byte is **linear light**, not vanilla's gamma byte. The table is
+/// uploaded through an `Rgba8Unorm` texture (`create_linear_data_texture`), so
+/// the hardware never decodes it, while the atlas it multiplies *is*
+/// `Rgba8UnormSrgb` and therefore arrives linear. Vanilla multiplies two
+/// gamma bytes into a `GL_RGBA8` surface; to land on the same display value
+/// the whole product has to be linear, so the light map is the lane that has
+/// to cross the boundary. `round` (not vanilla's truncation) keeps the
+/// storage error symmetric around the exact value; the darkest texel is well
+/// under one LSB either way.
 pub fn lightmap_rgba(params: &LightTextureParams, block_light: u8, sky_light: u8) -> [u8; 4] {
     let rgb = lightmap_rgb(params, block_light, sky_light);
     [
-        (rgb[0] * 255.0) as u8,
-        (rgb[1] * 255.0) as u8,
-        (rgb[2] * 255.0) as u8,
+        (srgb_to_linear(rgb[0]) * 255.0).round() as u8,
+        (srgb_to_linear(rgb[1]) * 255.0).round() as u8,
+        (srgb_to_linear(rgb[2]) * 255.0).round() as u8,
         255,
     ]
 }
@@ -460,8 +475,8 @@ impl LightTexture {
             + usize::from(sky_light.min(15))]
     }
 
-    /// The texel's strongest channel as `0.0..=1.0` — what a lit surface
-    /// samples the light map for when it has one scalar to spend.
+    /// The texel's strongest channel as `0.0..=1.0` **linear light** — what a
+    /// lit surface samples the light map for when it has one scalar to spend.
     pub fn brightness(&self, block_light: u8, sky_light: u8) -> f32 {
         let texel = self.texel(block_light, sky_light);
         f32::from(texel[0].max(texel[1]).max(texel[2])) / 255.0
@@ -492,6 +507,26 @@ mod tests {
             (actual - expected).abs() < 1.0e-5,
             "expected {expected}, got {actual}"
         );
+    }
+
+    /// IEC 61966-2-1 EOTF written out here rather than called through
+    /// `megu_client_mesh::color`, so a typo in the shared helper cannot hide
+    /// behind itself in these assertions.
+    fn srgb_eotf(channel: f32) -> f32 {
+        if channel <= 0.04045 {
+            channel / 12.92
+        } else {
+            ((channel + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    /// The inverse (the encode the `_SRGB` attachment performs on store).
+    fn srgb_oetf(channel: f32) -> f32 {
+        if channel <= 0.0031308 {
+            channel * 12.92
+        } else {
+            1.055 * channel.powf(1.0 / 2.4) - 0.055
+        }
     }
 
     #[test]
@@ -609,7 +644,8 @@ mod tests {
 
     /// A full torch in clear weather is white around the clock: the block
     /// ramp never touches `getSkyDarken`. Swapping the two factors made
-    /// midnight torches read `83,83,125`.
+    /// midnight torches read `83,83,125`. The bytes asserted here are the
+    /// linear storage of vanilla's gamma `252`.
     #[test]
     fn torch_holds_its_light_at_both_ends_of_the_day() {
         let day = LightTexture::new(LightTextureParams {
@@ -620,12 +656,14 @@ mod tests {
             sky_darken: vanilla_sky_darken(18_000, 0.0, 0.0),
             ..LightTextureParams::default()
         });
-        assert_eq!(day.texel(15, 0), [252, 252, 252, 255]);
-        assert_eq!(midnight.texel(15, 0), [252, 252, 252, 255]);
+        assert_eq!(day.texel(15, 0), [249, 249, 249, 255]);
+        assert_eq!(midnight.texel(15, 0), [249, 249, 249, 255]);
     }
 
     /// Open sky follows the clock: bright white at noon, dim and blue at
-    /// midnight. The old factor swap left it at `252` all day.
+    /// midnight. The old factor swap left it at `252` all day. The bytes are
+    /// vanilla's gamma `251,251,251` and `80,80,125` decoded into linear
+    /// storage (`246` and `21,21,53`).
     #[test]
     fn open_sky_tracks_the_world_clock() {
         let day = LightTexture::new(LightTextureParams {
@@ -636,8 +674,8 @@ mod tests {
             sky_darken: vanilla_sky_darken(18_000, 0.0, 0.0),
             ..LightTextureParams::default()
         });
-        assert_eq!(day.texel(0, 15), [251, 251, 251, 255]);
-        assert_eq!(midnight.texel(0, 15), [80, 80, 125, 255]);
+        assert_eq!(day.texel(0, 15), [246, 246, 246, 255]);
+        assert_eq!(midnight.texel(0, 15), [21, 21, 53, 255]);
         // Night sky leans blue; the ramp itself is grey for zero block light.
         let [red, _, blue, _] = midnight.texel(0, 15);
         assert!(blue > red);
@@ -645,17 +683,19 @@ mod tests {
 
     /// A half-lit torch keeps Vanilla's warm ramp: red above green above
     /// blue. The old code drove the ramp from sky light, so `(7, 0)` read
-    /// neutral grey `105,105,105`.
+    /// neutral grey `105,105,105`. Vanilla's gamma `133,111,82` stores here as
+    /// the linear `61,41,22`.
     #[test]
     fn mid_torch_keeps_the_warm_ramp() {
         let texture = LightTexture::default();
         let [red, green, blue, alpha] = texture.texel(7, 0);
-        assert_eq!([red, green, blue, alpha], [133, 111, 82, 255]);
+        assert_eq!([red, green, blue, alpha], [61, 41, 22, 255]);
         assert!(red > green && green > blue, "torch ramp is not warm");
     }
 
     /// The same three samples through the float path, so a regression shows
-    /// up in `lightmap_rgb` even if the byte quantization is retuned.
+    /// up in `lightmap_rgb` even if the byte quantization is retuned. The
+    /// stored byte is the *decoded* value: `round(eotf(v) * 255)`.
     #[test]
     fn lightmap_rgb_matches_the_sampled_bytes() {
         let params = LightTextureParams::default();
@@ -665,8 +705,74 @@ mod tests {
             for channel in 0..3 {
                 assert_eq!(
                     bytes[channel],
-                    (rgb[channel] * 255.0) as u8,
+                    (srgb_eotf(rgb[channel]) * 255.0).round() as u8,
                     "channel {channel} at ({block}, {sky})"
+                );
+            }
+            assert_eq!(bytes[3], 255, "alpha is never gamma-encoded");
+        }
+    }
+
+    /// The single defect this migration fixes: the table used to hold vanilla's
+    /// gamma byte and the shader multiplied it against an sRGB-decoded atlas.
+    /// A vanilla `19` (gamma 0.2, the shadow band) now stores as the linear
+    /// `8`, and the encode on store brings it back to `19` instead of `60`.
+    #[test]
+    fn stored_texels_are_linear_light_not_gamma_bytes() {
+        let params = LightTextureParams {
+            sky_darken: 1.0,
+            ..LightTextureParams::default()
+        };
+        for (block, sky) in [(0u8, 0u8), (7, 0), (0, 15), (15, 0), (4, 9)] {
+            let gamma = lightmap_rgb(&params, block, sky);
+            let stored = lightmap_rgba(&params, block, sky);
+            for channel in 0..3 {
+                let vanilla_byte = (gamma[channel] * 255.0) as u8;
+                assert_eq!(
+                    stored[channel],
+                    (srgb_eotf(gamma[channel]) * 255.0).round() as u8,
+                    "channel {channel} at ({block}, {sky}) is not linearised"
+                );
+                // The whole point: the stored value is NOT vanilla's byte.
+                if vanilla_byte > 0 {
+                    assert!(
+                        stored[channel] <= vanilla_byte,
+                        "linear storage must not brighten ({block}, {sky})"
+                    );
+                }
+            }
+        }
+        // A mid-shadow texel loses most of its value on the way to linear.
+        let shadow = lightmap_rgba(&params, 0, 4);
+        assert!(
+            shadow[0] < 32,
+            "a dark texel must land near the bottom of the range, got {shadow:?}"
+        );
+    }
+
+    /// End-to-end byte oracle for the light map lane: a white albedo times the
+    /// stored texel, encoded once by the `_SRGB` attachment, must land on the
+    /// vanilla gamma byte it was derived from. The old code read `+98` here
+    /// (a vanilla `51` displayed as `149`).
+    ///
+    /// The tolerance is the price of storing linear light in eight bits: one
+    /// code is one code everywhere above the shadow band, but near black the
+    /// quantisation step is worth a few display codes — far cheaper than the
+    /// three-fold lift the gamma byte produced.
+    #[test]
+    fn a_white_surface_displays_the_vanilla_light_level() {
+        let params = LightTextureParams::default();
+        for (block, sky) in [(0u8, 15u8), (4, 0), (7, 0), (0, 0)] {
+            let vanilla = lightmap_rgb(&params, block, sky);
+            let stored = lightmap_rgba(&params, block, sky);
+            for channel in 0..3 {
+                let displayed = srgb_oetf(f32::from(stored[channel]) / 255.0) * 255.0;
+                let expected = vanilla[channel] * 255.0;
+                let tolerance = if expected >= 32.0 { 1.5 } else { 4.0 };
+                assert!(
+                    (displayed - expected).abs() <= tolerance,
+                    "({block}, {sky}) channel {channel}: displays {displayed}, \
+                     vanilla writes {expected}"
                 );
             }
         }

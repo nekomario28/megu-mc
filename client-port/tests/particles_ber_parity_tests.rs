@@ -892,3 +892,105 @@ fn huge_explosion_particle_takes_its_quad_size_from_the_spawn_velocity() {
     assert!((half(&world, 0) - 2.0).abs() < 1.0e-5);
     assert!((world.particles()[0].pos[0] - 0.0).abs() < 1.0e-5);
 }
+
+/// Dust-family payload colours are gamma-encoded bytes on the wire
+/// (`DustParticleOptions` builds `red/255, green/255, blue/255`) and vanilla
+/// multiplies them into a gamma sprite. The sprite here is sRGB-decoded, so the
+/// payload lanes have to cross the boundary once, at the producer, while the
+/// alpha lane never does.
+#[test]
+fn dust_payload_colours_are_decoded_into_linear_light() {
+    let spawn_dust = |rgb: [f32; 3]| {
+        let mut world = VanillaParticleWorld::new();
+        let burst = VanillaLevelParticleBurst {
+            protocol_id: VanillaParticleKind::Dust.protocol_id(),
+            pos: [0.0; 3],
+            spread: [0.0; 3],
+            max_speed: 0.0,
+            count: 0,
+            seed: 11,
+            payload: VanillaParticlePayload::Dust { rgb, scale: 1.0 },
+        };
+        assert_eq!(world.spawn_level_particle(burst), 1);
+        world.particles().front().cloned().expect("spawned")
+    };
+    // Pure red is invariant under the transfer; a mid grey is not.
+    let red = spawn_dust([1.0, 0.0, 0.0]);
+    assert_eq!(red.color[0], 1.0);
+    assert_eq!(red.color[1], 0.0);
+    let grey = spawn_dust([0.501_960_8, 0.501_960_8, 0.501_960_8]);
+    // 0x80 sRGB is 0.2159 in linear light, not 0.502.
+    assert!(
+        (grey.color[0] - 0.215_860_5).abs() < 1.0e-5,
+        "{:?}",
+        grey.color
+    );
+    assert_eq!(grey.color[3], 1.0);
+    let aged = grey.color_at_age();
+    assert!((aged[0] - 0.215_860_5).abs() < 1.0e-5, "{aged:?}");
+    assert_eq!(aged[3], grey.color[3]);
+}
+
+/// `dust_color_transition` interpolates the two payload colours in vanilla's
+/// gamma space and decodes the interpolated value, so the transition timing is
+/// unchanged and only the space of the multiply moves.
+#[test]
+fn dust_color_transition_decodes_after_the_vanilla_interpolation() {
+    let mut world = VanillaParticleWorld::new();
+    let burst = VanillaLevelParticleBurst {
+        protocol_id: VanillaParticleKind::DustColorTransition.protocol_id(),
+        pos: [0.0; 3],
+        spread: [0.0; 3],
+        max_speed: 0.0,
+        count: 0,
+        seed: 3,
+        payload: VanillaParticlePayload::DustColorTransition {
+            from_rgb: [0.0, 0.0, 0.0],
+            to_rgb: [0.501_960_8, 0.0, 1.0],
+            scale: 1.0,
+        },
+    };
+    assert_eq!(world.spawn_level_particle(burst), 1);
+    let mut particle = world.particles().front().cloned().expect("spawned");
+    assert_eq!(particle.color[..3], [0.0, 0.0, 0.0]);
+    // At the end of life the transition has reached its target colour; the
+    // decoded value is what the fragment multiplies into the sprite.
+    particle.age_secs = particle.max_age_secs;
+    let aged = particle.color_at_age();
+    assert!((aged[0] - 0.215_860_5).abs() < 1.0e-4, "{aged:?}");
+    assert_eq!(aged[1], 0.0);
+    assert_eq!(aged[2], 1.0);
+    // Half way through, vanilla's gamma-space lerp of 0 and 0.502 is 0.251,
+    // whose linear value is 0.0513 — not the 0.126 a linear lerp would give.
+    particle.age_secs = particle.max_age_secs * 0.5;
+    let half = particle.color_at_age();
+    assert!((half[0] - 0.051_269_4).abs() < 1.0e-4, "{half:?}");
+}
+
+/// `entity_effect` carries an RGBA payload: the RGB lanes are gamma bytes, the
+/// alpha lane is plain coverage and stays untouched.
+#[test]
+fn entity_effect_payload_decodes_rgb_and_keeps_alpha_raw() {
+    let mut world = VanillaParticleWorld::new();
+    let burst = VanillaLevelParticleBurst {
+        protocol_id: VanillaParticleKind::EntityEffect.protocol_id(),
+        pos: [0.0; 3],
+        spread: [0.0; 3],
+        max_speed: 0.0,
+        count: 0,
+        seed: 5,
+        payload: VanillaParticlePayload::EntityEffect {
+            rgba: [1.0, 0.501_960_8, 0.0, 0.25],
+        },
+    };
+    assert_eq!(world.spawn_level_particle(burst), 1);
+    let particle = world.particles().front().cloned().expect("spawned");
+    assert_eq!(particle.color[0], 1.0);
+    assert!(
+        (particle.color[1] - 0.215_860_5).abs() < 1.0e-5,
+        "{:?}",
+        particle.color
+    );
+    assert_eq!(particle.color[2], 0.0);
+    assert_eq!(particle.color[3], 0.25, "alpha is never gamma-encoded");
+}

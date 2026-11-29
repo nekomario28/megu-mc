@@ -2392,8 +2392,12 @@ fn fs_main(input: TerrainOutput) -> @location(0) vec4<f32> {
         color = comfort_soft_shoulder(color);
     }
     // Comfort off below High: linear color passes through untouched.
-    return vec4<f32>(pow(max(color, vec3<f32>(0.0)),
-                         vec3<f32>(1.0 / 2.2)), 1.0);
+    //
+    // No encode here: the pipeline is only ever built against
+    // `GpuRenderer::target_format` (`renderer.rs`), an `_SRGB` attachment that
+    // performs the transfer on store. Vanilla 1.21.1 never encodes either, and
+    // a second `pow(1/2.2)` would show a linear 0.2 as 185 instead of 124.
+    return vec4<f32>(max(color, vec3<f32>(0.0)), 1.0);
 }
 "#;
 
@@ -3454,6 +3458,32 @@ mod tests {
             "no new uniform bindings allowed"
         );
         assert!(terrain.contains("array<PointLight, 64>"));
+    }
+
+    /// Vanilla never encodes — `rendertype_*` write exactly the value they
+    /// computed — and this pipeline only ever targets `GpuRenderer`'s
+    /// `target_format`, an `_SRGB` attachment that performs the transfer on
+    /// store. A second `pow(1/2.2)` displayed a linear `0.2` as `185` instead
+    /// of `124`; the water module already had that splice, this one had not.
+    #[test]
+    fn terrain_lit_wgsl_does_not_self_encode_into_an_srgb_target() {
+        let fragment = MEGU_TERRAIN_LIT_WGSL
+            .rsplit("@fragment")
+            .next()
+            .expect("at least one fragment entry point");
+        assert!(
+            !fragment.contains("1.0 / 2.2"),
+            "the terrain-lit fragment still encodes its own output"
+        );
+        assert!(fragment.contains("return vec4<f32>(max(color, vec3<f32>(0.0)), 1.0);"));
+        // The graded rungs stay on the shared `render_params.x` lane, so the
+        // dome and the receiver path cannot grade on different tiers.
+        assert!(MEGU_TERRAIN_LIT_WGSL.contains("if (shadow.render_params.x >= 3.0)"));
+        assert!(MEGU_TERRAIN_LIT_WGSL.contains("color = aces(color);"));
+        assert!(MEGU_TERRAIN_LIT_WGSL.contains("color = comfort_soft_shoulder(color);"));
+        // The dome, which shares the frame and the same tier lane, has no
+        // encode either: it writes the linear value and the target encodes.
+        assert!(!MEGU_SKY_ATMOSPHERE_WGSL.contains("1.0 / 2.2"));
     }
 
     #[test]

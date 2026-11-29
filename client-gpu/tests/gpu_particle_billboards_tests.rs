@@ -392,7 +392,16 @@ fn gpu_particle_world_samples_the_animation_subrect_and_age_tint_on_both_paths()
         atlas.particle_uv(id, age, 0).expect("visible dust sprite")
     });
     assert_eq!(quads[0].uv, [[u0, v1], [u1, v1], [u1, v0], [u0, v0]]);
-    assert_eq!(quads[0].color, [0.5, 0.5, 0.0, 1.0]);
+    // Half way through the transition vanilla's gamma-space lerp is
+    // `(0.5, 0.5, 0)`, which the producer decodes into linear light before it
+    // ever reaches the (sRGB-decoded) particle sprite.
+    let mid = megu_client_mesh::color::srgb_to_linear(0.5);
+    assert_eq!(quads[0].color, [mid, mid, 0.0, 1.0]);
+    assert!(
+        quads[0].color[0] < 0.25,
+        "a 0.5 gamma lane must not be multiplied as 0.5: {:?}",
+        quads[0].color
+    );
 
     let mut mixed = vec![sample_quad()];
     renderer.append_particle_world_billboards(&world, right, up, &mut mixed);

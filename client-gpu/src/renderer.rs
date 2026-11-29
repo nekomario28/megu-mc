@@ -565,6 +565,28 @@ fn constant_ambient_light_bit(dimension_kind: u8) -> f32 {
     }
 }
 
+/// The Sky Quality tier, exactly as the sky/terrain-lit UBO publishes it in
+/// `render_params.x` (`0` = `Shadows: Off`, the vanilla-parity rung).
+///
+/// The composite world has no shadow UBO of its own, so
+/// `CompositeEnvUniforms::tone` carries the same number into
+/// `COMPOSITE_TERRAIN_WGSL`/`COMPOSITE_LIT_WGSL`. One producer, one value: the
+/// dome and the terrain can never grade on different rungs.
+fn sky_tier(quality: BuiltinShadowQuality) -> f32 {
+    quality.config().shader_tier as f32
+}
+
+/// Decode an sRGB-encoded `0.0..=1.0` RGB triple into linear light.
+///
+/// Vanilla's fog and clear colours are authored as `byte / 255`
+/// (`Vec3.fromRGB24`, `FastColor.channelFromFloat`) and every consumer here is
+/// linear: the frame uniform is mixed inside the world fragments and the
+/// `_SRGB` attachment encodes the result once. So each producer decodes here,
+/// at the boundary, and never in the shader.
+fn srgb_rgb_to_linear(rgb: [f32; 3]) -> [f32; 3] {
+    rgb.map(megu_client_mesh::color::srgb_to_linear)
+}
+
 /// `section` uniform for both terrain WGSL modules (32 B).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -5190,15 +5212,25 @@ pub fn lit_subworld_mesh(
     (vertices, mesh.1.clone())
 }
 
+/// Vanilla `putBulkData`'s dye/team tint for one entity quad.
+///
+/// The packed `0xRRGGBB` word is a *gamma* byte triple
+/// (`FastColor.ARGB32`, authored as `byte / 255`) and vanilla multiplies it
+/// straight into a gamma atlas sample. Here the atlas is
+/// `Rgba8UnormSrgb`, so `texel.rgb` arrives in linear light and the tint has
+/// to cross the same boundary — otherwise a mid-grey dye darkens a wool quad by
+/// `0.502` where the correct factor is `0.216`. The result stays in the
+/// `unorm8x4` albedo lane, which is a quantisation of a linear value and
+/// packs/unpacks symmetrically.
 fn entity_quad_tint(tint_index: i32, base_tint: [f32; 3]) -> [f32; 3] {
     const PACKED_RGB_FLAGS: u32 = 0x0100_0000 | (1 << 30);
     let packed = tint_index as u32;
     if tint_index >= 0 && packed & PACKED_RGB_FLAGS != 0 {
-        let rgb = packed & 0x00ff_ffff;
+        let rgb = SrgbRgb8::from_packed_rgb(packed & 0x00ff_ffff).to_linear().0;
         [
-            ((rgb >> 16) & 0xff) as f32 / 255.0 * base_tint[0],
-            ((rgb >> 8) & 0xff) as f32 / 255.0 * base_tint[1],
-            (rgb & 0xff) as f32 / 255.0 * base_tint[2],
+            rgb[0] * base_tint[0],
+            rgb[1] * base_tint[1],
+            rgb[2] * base_tint[2],
         ]
     } else {
         base_tint
@@ -5393,9 +5425,60 @@ mod entity_lighting_tests {
     #[test]
     fn packed_rgb_tints_decode_while_regular_tint_indices_stay_compatible() {
         let tint = entity_quad_tint((1 << 30) | 0x0100_0000 | 0x804020, [1.0; 3]);
-        assert_eq!(tint, [128.0 / 255.0, 64.0 / 255.0, 32.0 / 255.0]);
+        // `0x80` is sRGB 0.502, which is linear 0.2159 — the constant
+        // `client-port::color`'s own test pins.
+        assert!((tint[0] - 0.2158605).abs() < 1e-6, "{tint:?}");
+        assert!(tint[1] > 0.0 && tint[1] < tint[0], "{tint:?}");
+        assert!(tint[2] > 0.0 && tint[2] < tint[1], "{tint:?}");
         assert_eq!(entity_quad_tint(1, [0.2, 0.4, 0.6]), [0.2, 0.4, 0.6]);
         assert_eq!(entity_quad_tint(-1, [0.2, 0.4, 0.6]), [0.2, 0.4, 0.6]);
+    }
+
+    /// The eleven vanilla dye colours: a dye tint is a gamma byte triple and
+    /// must arrive in linear light, because the entity atlas is decoded.
+    #[test]
+    fn dye_tints_are_decoded_into_linear_light() {
+        // IEC 61966-2-1, written out here so the assertion is independent of
+        // the helper under test.
+        fn eotf(channel: u8) -> f32 {
+            let c = f32::from(channel) / 255.0;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        // White wool is `#FFFFFF`, so the tint *is* the dye colour.
+        let dyes = [
+            ("white", 0x00F9_FFFEu32),
+            ("orange", 0x00F9_800Fu32),
+            ("magenta", 0x00C7_4EBDu32),
+            ("light_blue", 0x003A_B3DAu32),
+            ("yellow", 0x00FE_D83Eu32),
+            ("lime", 0x0080_C71Fu32),
+            ("pink", 0x00F3_8DACu32),
+            ("gray", 0x0047_4F52u32),
+            ("light_gray", 0x008E_8E86u32),
+            ("cyan", 0x0016_9C9Cu32),
+            ("purple", 0x0089_32B5u32),
+        ];
+        for (name, dye) in dyes {
+            let packed = (1 << 30) | 0x0100_0000 | dye;
+            let tint = entity_quad_tint(packed as i32, [1.0; 3]);
+            for channel in 0..3 {
+                let byte = ((dye >> (16 - 8 * channel)) & 0xff) as u8;
+                let expected = eotf(byte);
+                assert!(
+                    (tint[channel] - expected).abs() < 1e-6,
+                    "{name} channel {channel}: {} vs {expected}",
+                    tint[channel]
+                );
+            }
+            // A mid dye is far darker in linear than its gamma byte suggests.
+            if dye == 0x0047_4F52 {
+                assert!(tint[1] < 0.10, "gray dye must not stay at 0.31: {tint:?}");
+            }
+        }
     }
 
     #[test]
@@ -6339,7 +6422,7 @@ fn terrain_fs(in: TerrainFragment) -> @location(0) vec4<f32> {
     color = mix(color, frame.fog_color, in.fog);
     let fade = clamp(draw.params.x, 0.0, 1.0);
     color = mix(frame.fog_color, color, fade);
-    return vec4<f32>(filmic(color), 1.0);
+    return vec4<f32>(grade(color), 1.0);
 }
 
 @fragment
@@ -6381,7 +6464,7 @@ fn terrain_translucent_fs(in: TranslucentFragment) -> @location(0) vec4<f32> {
     color = mix(color, frame.fog_color, fog_smooth);
     let fade = clamp(draw.params.x, 0.0, 1.0);
     color = mix(frame.fog_color, color, fade);
-    return vec4<f32>(filmic(color), in.alpha * texel.a * (1.0 - 0.35 * fog_smooth) * fade);
+    return vec4<f32>(grade(color), in.alpha * texel.a * (1.0 - 0.35 * fog_smooth) * fade);
 }
 "#;
 
@@ -13731,7 +13814,9 @@ impl GpuRenderer {
             view_proj: camera.view_projection(aspect),
             camera_pos: camera.position,
             fog_start: sky.fog_start,
-            fog_color: sky.fog_rgb,
+            // `Vec3.fromRGB24` provenance: the resolved triple is sRGB-encoded
+            // and every fragment mixes it against linear light.
+            fog_color: srgb_rgb_to_linear(sky.fog_rgb),
             fog_end: sky.fog_end,
             _pad: [0.0; 4],
         };
@@ -14609,6 +14694,9 @@ impl GpuRenderer {
         view: &wgpu::TextureView,
         sky: &SkyFogOutput,
     ) {
+        // `sky` still carries `setupColor`'s sRGB triple; the attachment wants
+        // the linear value the world fragments would have written.
+        let clear = srgb_rgb_to_linear(sky.fog_rgb);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("terrain"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -14616,9 +14704,9 @@ impl GpuRenderer {
                 resolve_target: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: f64::from(sky.fog_rgb[0]),
-                        g: f64::from(sky.fog_rgb[1]),
-                        b: f64::from(sky.fog_rgb[2]),
+                        r: f64::from(clear[0]),
+                        g: f64::from(clear[1]),
+                        b: f64::from(clear[2]),
                         a: 1.0,
                     }),
                     store: wgpu::StoreOp::Store,
@@ -14842,6 +14930,9 @@ impl GpuRenderer {
                 atmo.depth_tint_rgb[2],
                 atmo.depth_tint_strength,
             ],
+            // Same rung as the dome's `render_params.x`: tier 0 emits the
+            // computed linear value untouched, exactly like vanilla 1.21.1.
+            tone: [sky_tier(self.shadow_quality), 0.0, 0.0, 0.0],
         };
         self.write_env_ubo_dedup(&env);
         let uniforms = pack_vfx1_lights(lights, self.shadow_quality);
@@ -14873,8 +14964,11 @@ impl GpuRenderer {
         // Vanilla clears the world pass with `setupColor`'s fog colour at
         // alpha 0 (`RenderSystem.clear(16640)` runs right after the fog
         // setup), so the clear colour IS the fog colour — never a blend of an
-        // unrelated sky palette.
-        let clear_rgb = sky.fog_rgb;
+        // unrelated sky palette. It is also the *same* linear value the frame
+        // uniform carries: wgpu converts a clear value for an `_SRGB`
+        // attachment from linear on store, and on a non-sRGB target the world
+        // fragments write linear values too, so the decode is unconditional.
+        let clear_rgb = srgb_rgb_to_linear(sky.fog_rgb);
         // `render_scale < 100%`: the world pass draws into the reduced-res
         // target and the spatial-sharpen pass upscales it onto `view`
         // before the caller's UI overlay (matching the offscreen path).
@@ -15838,7 +15932,9 @@ impl GpuRenderer {
             view_proj: camera.view_projection(aspect),
             camera_pos: camera.position,
             fog_start,
-            fog_color: fog_rgb,
+            // Same boundary as `set_camera`: `fog_rgb` arrives sRGB-encoded
+            // from `FogRenderer.setupColor`.
+            fog_color: srgb_rgb_to_linear(fog_rgb),
             fog_end,
             // `_pad[0]` is `frame._pad.x` in the lit WGSL — world seconds
             // driving the hybrid-cloud wisp shimmer.
@@ -15942,6 +16038,8 @@ impl GpuRenderer {
                 atmo.depth_tint_rgb[2],
                 atmo.depth_tint_strength,
             ],
+            // Same rung as the window path and the dome's `render_params.x`.
+            tone: [sky_tier(self.shadow_quality), 0.0, 0.0, 0.0],
         };
         self.write_env_ubo_dedup(&env);
         let uniforms = pack_vfx1_lights(frame.lights, self.shadow_quality);
@@ -17556,7 +17654,8 @@ impl GpuRenderer {
         // the readback texture at native scale).
         let native_view = self.prepare_offscreen_target(width, height, self.target_format);
         let view_proj = camera.view_projection(world_w as f32 / world_h as f32);
-        let clear_rgb = sky.fog_rgb;
+        // Same clear as the window path — the fog colour, decoded once.
+        let clear_rgb = srgb_rgb_to_linear(sky.fog_rgb);
         let mut encoder = self
             .ctx
             .device
@@ -18259,5 +18358,114 @@ mod tests {
             "a fully staged region must emit no run",
         );
         assert!(records.is_empty() && record_coords.is_empty());
+    }
+}
+
+/// Producer-side colour-space boundaries: fog, clear colour and the composite
+/// grade's tier lane.
+#[cfg(test)]
+mod color_space_boundary_tests {
+    use super::{entity_quad_tint, sky_tier, srgb_rgb_to_linear, COMPOSITE_TERRAIN_WGSL};
+    use crate::subworld_render::COMPOSITE_LIT_WGSL;
+    use megu_client_mesh::builtin_shadow_wgsl::BuiltinShadowQuality;
+
+    /// IEC 61966-2-1 EOTF, written out here so the shared helper cannot hide a
+    /// typo behind itself.
+    fn eotf(channel: f32) -> f32 {
+        if channel <= 0.04045 {
+            channel / 12.92
+        } else {
+            ((channel + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    /// `FogRenderer.setupColor` hands over `byte / 255`; the frame uniform and
+    /// the `_SRGB` clear value want linear light.
+    #[test]
+    fn fog_triples_are_decoded_into_linear_light() {
+        // Noon Overworld fog `#649EC8`, a rainy evening, a Nether orange and
+        // both ends of the transfer function.
+        for fog in [
+            [100.0 / 255.0, 158.0 / 255.0, 200.0 / 255.0],
+            [0.18, 0.20, 0.26],
+            [0.72, 0.28, 0.16],
+            [0.04045, 0.5, 0.9],
+            [0.0, 0.0031308, 1.0],
+        ] {
+            let linear = srgb_rgb_to_linear(fog);
+            for channel in 0..3 {
+                let expected = eotf(fog[channel]);
+                assert!(
+                    (linear[channel] - expected).abs() < 1.0e-6,
+                    "{fog:?} channel {channel}: {} vs {expected}",
+                    linear[channel]
+                );
+            }
+        }
+        // The audit's golden byte: 100 arrives at the shader as 0.1274, not
+        // 0.392, so a fully fogged fragment displays 100 rather than 168.
+        let fog = srgb_rgb_to_linear([100.0 / 255.0; 3]);
+        assert!((fog[0] - 0.127_437_9).abs() < 1.0e-6, "{fog:?}");
+        // White and black are fixed points: a clear can never drift there.
+        assert_eq!(srgb_rgb_to_linear([1.0; 3]), [1.0; 3]);
+        assert_eq!(srgb_rgb_to_linear([0.0; 3]), [0.0; 3]);
+    }
+
+    /// `Shadows: Off` is the vanilla-parity rung: the composite fragments emit
+    /// their computed linear value untouched, which is what makes the horizon
+    /// agree with the (also ungraded) dome.
+    #[test]
+    fn the_vanilla_rung_carries_no_grade() {
+        assert_eq!(sky_tier(BuiltinShadowQuality::Off), 0.0);
+        // Every preset above `Off` is a deliberate divergence and must be on.
+        for quality in [
+            BuiltinShadowQuality::Feather,
+            BuiltinShadowQuality::Low,
+            BuiltinShadowQuality::Natural,
+            BuiltinShadowQuality::Medium,
+            BuiltinShadowQuality::High,
+        ] {
+            assert!(sky_tier(quality) >= 1.0, "{quality:?}");
+        }
+    }
+
+    /// The grade has one definition per world module and every fragment body
+    /// calls it, so the `f16` splice and the `f32` module cannot diverge.
+    #[test]
+    fn both_world_modules_grade_through_the_tier_lane() {
+        for (name, source, callers) in [
+            ("terrain", COMPOSITE_TERRAIN_WGSL, 2),
+            ("lit", COMPOSITE_LIT_WGSL, 1),
+        ] {
+            assert_eq!(
+                source.matches("fn grade(color: vec3<f32>) -> vec3<f32>").count(),
+                1,
+                "{name}: the grade must have exactly one definition"
+            );
+            assert!(source.contains("if (env.tone.x < 1.0) {"), "{name}");
+            assert_eq!(
+                source.matches("grade(color),").count(),
+                callers,
+                "{name}: every fragment must return through the grade"
+            );
+            assert!(
+                !source.contains("(filmic(color),"),
+                "{name}: a fragment still bypasses the tier gate"
+            );
+        }
+        // The `f16` twins are spliced after the prefix, so they inherit the
+        // helper and only carry the call.
+        let terrain_twin = super::TERRAIN_FRAGMENT_F16_WGSL;
+        assert!(!terrain_twin.contains("fn grade("));
+        assert_eq!(terrain_twin.matches("grade(color),").count(), 2);
+    }
+
+    /// The tint lane is decoded at the producer, before the `unorm8x4` albedo
+    /// pack that is symmetric and therefore space-neutral.
+    #[test]
+    fn the_entity_tint_lane_decodes_on_the_producer() {
+        // `0x80` is sRGB 0.502, which is linear 0.2159.
+        let tint = entity_quad_tint((1 << 30) | 0x0100_0000 | 0x808080, [1.0; 3]);
+        assert!((tint[0] - 0.215_860_5).abs() < 1.0e-6, "{tint:?}");
     }
 }

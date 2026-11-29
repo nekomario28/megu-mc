@@ -3248,22 +3248,43 @@ impl VanillaParticle {
 
     /// Color at the current age, including `dust_color_transition`'s vanilla
     /// source-to-target interpolation.
+    ///
+    /// Payload colours are gamma-encoded bytes (`DustParticleOptions` builds
+    /// `new Vector3f(red/255, green/255, blue/255)`) and vanilla multiplies
+    /// them into a gamma sprite. The sprite here is sRGB-decoded, so the
+    /// payload lanes cross the boundary once, at this producer: the alpha lane
+    /// is never gamma-encoded and passes through untouched, and the
+    /// interpolation stays in vanilla's gamma space so the transition timing is
+    /// unchanged. Sprite tints (`VanillaParticleSpec::tint_rgba`) are authored
+    /// in this crate rather than on the wire and keep their own space.
     pub fn color_at_age(&self) -> [f32; 4] {
         let t = self.normalized_age();
         match self.payload {
             VanillaParticlePayload::DustColorTransition {
                 from_rgb, to_rgb, ..
-            } => [
-                from_rgb[0] + (to_rgb[0] - from_rgb[0]) * t,
-                from_rgb[1] + (to_rgb[1] - from_rgb[1]) * t,
-                from_rgb[2] + (to_rgb[2] - from_rgb[2]) * t,
-                self.color[3],
-            ],
-            VanillaParticlePayload::Dust { rgb, .. } => [rgb[0], rgb[1], rgb[2], self.color[3]],
-            VanillaParticlePayload::EntityEffect { rgba } => rgba,
+            } => {
+                let rgb = std::array::from_fn(|channel| {
+                    from_rgb[channel] + (to_rgb[channel] - from_rgb[channel]) * t
+                });
+                let rgb = particle_color_linear(rgb);
+                [rgb[0], rgb[1], rgb[2], self.color[3]]
+            }
+            VanillaParticlePayload::Dust { rgb, .. } => {
+                let rgb = particle_color_linear(rgb);
+                [rgb[0], rgb[1], rgb[2], self.color[3]]
+            }
+            VanillaParticlePayload::EntityEffect { rgba } => {
+                let rgb = particle_color_linear([rgba[0], rgba[1], rgba[2]]);
+                [rgb[0], rgb[1], rgb[2], rgba[3]]
+            }
             _ => self.color,
         }
     }
+}
+
+/// Decode one gamma-authored `0..=1` particle colour triple into linear light.
+fn particle_color_linear(rgb: [f32; 3]) -> [f32; 3] {
+    rgb.map(crate::color::srgb_to_linear)
 }
 
 /// One decoded `level_particles` body — the packet fields
@@ -3452,11 +3473,20 @@ impl VanillaParticleWorld {
         };
         let lifetime = f32::from(spec.min_lifetime_ticks + jitter) / 20.0;
         let color = match payload {
-            VanillaParticlePayload::Dust { rgb, .. } => [rgb[0], rgb[1], rgb[2], 1.0],
-            VanillaParticlePayload::DustColorTransition { from_rgb, .. } => {
-                [from_rgb[0], from_rgb[1], from_rgb[2], 1.0]
+            // Same payload boundary as `color_at_age`: gamma bytes in, linear
+            // light out, so the spawn colour and every later age colour agree.
+            VanillaParticlePayload::Dust { rgb, .. } => {
+                let rgb = particle_color_linear(rgb);
+                [rgb[0], rgb[1], rgb[2], 1.0]
             }
-            VanillaParticlePayload::EntityEffect { rgba } => rgba,
+            VanillaParticlePayload::DustColorTransition { from_rgb, .. } => {
+                let rgb = particle_color_linear(from_rgb);
+                [rgb[0], rgb[1], rgb[2], 1.0]
+            }
+            VanillaParticlePayload::EntityEffect { rgba } => {
+                let rgb = particle_color_linear([rgba[0], rgba[1], rgba[2]]);
+                [rgb[0], rgb[1], rgb[2], rgba[3]]
+            }
             _ => spec.tint_rgba,
         };
         // `HugeExplosionParticle` takes its quad size from the `xd` spawn
