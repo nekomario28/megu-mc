@@ -4170,6 +4170,206 @@ fn dynamic_registries() -> &'static Mutex<DynamicDataRegistries> {
     R.get_or_init(|| Mutex::new(DynamicDataRegistries::default()))
 }
 
+// ---------------------------------------------------------------------------
+// Datapack worldgen biome table — the `worldgen/biome/*.json` entries enabled
+// packs contribute, parsed down to the climate + effects a `0x07`
+// RegistryData consumer or a biome-region overlay needs. Vanilla
+// `minecraft:` ids stay out: the merged pack files already carry their
+// overrides, and this table exists for the *custom* registrations.
+// ---------------------------------------------------------------------------
+
+/// Climate + visual-effects view of one pack-provided `worldgen/biome` entry.
+#[derive(Clone, Debug)]
+pub(crate) struct DatapackCustomBiome {
+    /// Canonical `namespace:path` registry id.
+    pub id: String,
+    /// The winning file body verbatim — a `0x07` sync emits pack bytes, not a
+    /// reserialization.
+    pub raw: String,
+    pub temperature: f64,
+    pub downfall: f64,
+    /// `none` | `rain` | `snow` (`""` when the file omits it).
+    pub precipitation: String,
+    /// `none` | `frozen`.
+    pub temperature_modifier: String,
+    pub has_precipitation: bool,
+    pub sky_color: Option<u32>,
+    pub fog_color: Option<u32>,
+    pub water_color: Option<u32>,
+    pub water_fog_color: Option<u32>,
+    pub grass_color: Option<u32>,
+    pub foliage_color: Option<u32>,
+    /// `none` | `dark_forest` | `swamp`.
+    pub grass_color_modifier: String,
+}
+
+/// One biome JSON color: a decimal/hex `J::Num` or a `"#RRGGBB"` string.
+fn dpj_color(j: &J, key: &str) -> Option<u32> {
+    match j.get(key) {
+        Some(J::Num(n)) if n.is_finite() && *n >= 0.0 && *n <= u32::MAX as f64 => {
+            Some(*n as u32)
+        }
+        Some(J::Str(s)) => u32::from_str_radix(s.trim_start_matches('#'), 16).ok(),
+        _ => None,
+    }
+}
+
+/// Parse one `worldgen/biome` file body into [`DatapackCustomBiome`]. `None`
+/// for a body that is not a JSON object — the entry is then skipped like every
+/// other malformed optional datapack file.
+fn datapack_biome_parse(id: &str, body: &str) -> Option<DatapackCustomBiome> {
+    let j = jparse(body.as_bytes())?;
+    if !matches!(j, J::Obj(_)) {
+        return None;
+    }
+    let effects = j.get("effects");
+    let color = |key: &str| effects.and_then(|e| dpj_color(e, key));
+    Some(DatapackCustomBiome {
+        id: id.to_owned(),
+        raw: body.to_owned(),
+        temperature: dpj_f64(&j, "temperature"),
+        downfall: dpj_f64(&j, "downfall"),
+        precipitation: dpj_str(&j, "precipitation"),
+        temperature_modifier: dpj_str(&j, "temperature_modifier"),
+        has_precipitation: match j.get("has_precipitation") {
+            Some(J::Num(n)) => *n != 0.0,
+            Some(J::Str(s)) => s == "true",
+            _ => false,
+        },
+        sky_color: color("sky_color"),
+        fog_color: color("fog_color"),
+        water_color: color("water_color"),
+        water_fog_color: color("water_fog_color"),
+        grass_color: color("grass_color"),
+        foliage_color: color("foliage_color"),
+        grass_color_modifier: effects.map_or_else(String::new, |e| dpj_str(e, "grass_color_modifier")),
+    })
+}
+
+/// `(id, body)` for every `data/<ns>/worldgen/biome/**/*.json` one enabled pack
+/// source carries — directory walk for dir packs, the bounded ZIP reader for
+/// `.zip` packs. Paths come back pack-relative (`data/...`) like
+/// `directory_datapack_entries`.
+fn datapack_biome_entries(pack: &std::path::Path, zip: bool) -> Vec<(String, String)> {
+    if zip {
+        return zip_datapack_entries(pack)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(path, body)| {
+                let body = std::str::from_utf8(&body).ok()?.to_owned();
+                Some((path, body))
+            })
+            .filter(|(path, _)| datapack_biome_path_id(path).is_some())
+            .collect();
+    }
+    // Walk only the `data/<ns>/worldgen/biome` subtrees — the rest of `data/`
+    // cannot hold a biome file.
+    let mut files = Vec::new();
+    let data = pack.join("data");
+    let Ok(namespaces) = std::fs::read_dir(&data) else {
+        return files;
+    };
+    for namespace in namespaces.flatten() {
+        let biome_dir = namespace.path().join("worldgen/biome");
+        let mut stack = vec![biome_dir];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                if kind.is_dir() {
+                    stack.push(path);
+                } else if kind.is_file()
+                    && path.extension().is_some_and(|ext| ext == "json")
+                {
+                    files.push(path);
+                }
+            }
+        }
+    }
+    files.sort_unstable();
+    files
+        .into_iter()
+        .filter_map(|file| {
+            let rel = file.strip_prefix(pack).ok()?.to_str()?.replace('\\', "/");
+            let body = std::fs::read_to_string(&file).ok()?;
+            Some((rel, body))
+        })
+        .collect()
+}
+
+/// `data/<ns>/worldgen/biome/<path>.json` → the canonical `ns:path` registry
+/// id, or `None` for any other pack path (fail closed).
+fn datapack_biome_path_id(path: &str) -> Option<String> {
+    let (ns, rest) = path.strip_prefix("data/")?.split_once('/')?;
+    let rel = rest
+        .strip_prefix("worldgen/biome/")?
+        .strip_suffix(".json")?;
+    if ns.is_empty() || rel.is_empty() {
+        return None;
+    }
+    Some(format!("{ns}:{rel}"))
+}
+
+/// Every custom-namespace `worldgen/biome` entry the enabled datapacks
+/// contribute, keyed by canonical `ns:path` id in deterministic order. Later
+/// packs override earlier ones (the same low→high merge `reload_datapacks`
+/// applies); the extracted `vanilla` pack and disabled packs are skipped —
+/// vanilla biome ids are not "custom" and already ride the `0x07` merge.
+///
+/// This is the parsed table a configuration-sync lane publishes inside `0x07`
+/// RegistryData and the region overlay validates override targets against.
+pub(crate) fn datapack_custom_biomes() -> std::collections::BTreeMap<String, DatapackCustomBiome> {
+    let mut out = std::collections::BTreeMap::new();
+    let base = std::path::Path::new(DATAPACK_DIRECTORY);
+    let disabled = disabled_datapacks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let mut sources = datapack_sources(base);
+    // Same rank `reload_datapacks` applies: explicit enabled-pack order first,
+    // unranked packs last in name order (`vanilla` is skipped below either way).
+    {
+        let order = datapack_order()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rank: HashMap<&str, usize> = order
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (name.as_str(), i))
+            .collect();
+        sources.sort_by_key(|(name, _, _)| {
+            (rank.get(name.as_str()).copied().unwrap_or(usize::MAX), name.clone())
+        });
+    }
+    for (name, path, zip) in sources {
+        if name == "vanilla" || disabled.contains(&name) {
+            continue;
+        }
+        for (path, body) in datapack_biome_entries(&path, zip) {
+            let Some(id) = datapack_biome_path_id(&path) else {
+                continue;
+            };
+            // Vanilla `minecraft:` biome ids are not custom registrations; a
+            // pack's override of one already wins inside the merged files.
+            let vanilla_id = id
+                .strip_prefix("minecraft:")
+                .is_some_and(|p| VANILLA_BIOMES.contains(&p));
+            if vanilla_id {
+                continue;
+            }
+            if let Some(biome) = datapack_biome_parse(&id, &body) {
+                out.insert(id, biome);
+            }
+        }
+    }
+    out
+}
+
 // ------------------------------------------------------------ p3_parity ---
 
 #[cfg(all(test, megu_vanilla_data))]
@@ -5385,5 +5585,154 @@ mod mod_recipe_type_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+    }
+}
+
+// ------------------------------------------------------------ w7_overlay ---
+#[cfg(test)]
+mod w7_datapack_overlay_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    /// Same fresh-cwd fixture shape as `P5gDirectory`; the unique prefix keeps
+    /// this suite's `datapacks/` tree from colliding with the others.
+    struct W7Directory {
+        path: PathBuf,
+        previous: PathBuf,
+    }
+
+    impl W7Directory {
+        fn enter(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "spine-w7-datapack-{name}-{}",
+                std::process::id()
+            ));
+            std::fs::create_dir(&path).unwrap();
+            let previous = std::env::current_dir().unwrap();
+            std::env::set_current_dir(&path).unwrap();
+            Self { path, previous }
+        }
+    }
+
+    impl std::ops::Drop for W7Directory {
+        fn drop(&mut self) {
+            std::env::set_current_dir(&self.previous).unwrap();
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn write_pack_file(root: &Path, rel: &str, body: &str) {
+        let file = root.join("datapacks").join(rel);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, body).unwrap();
+    }
+
+    const LAVENDER_BIOME: &str = r#"{
+        "temperature": 0.8,
+        "downfall": 0.9,
+        "has_precipitation": true,
+        "precipitation": "rain",
+        "temperature_modifier": "none",
+        "effects": {
+            "sky_color": 8103167,
+            "fog_color": 12638463,
+            "water_color": 4159204,
+            "water_fog_color": 329011,
+            "grass_color": 8900331,
+            "foliage_color": 6975546,
+            "grass_color_modifier": "none"
+        }
+    }"#;
+
+    #[test]
+    fn w7_datapack_custom_biomes_exposes_climate_and_effects() {
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
+        let _dir = W7Directory::enter("custom-biomes");
+        write_pack_file(
+            std::path::Path::new("."),
+            "custompack/data/custompack/worldgen/biome/lavender_valley.json",
+            LAVENDER_BIOME,
+        );
+        // A vanilla-id override is not a custom registration.
+        write_pack_file(
+            std::path::Path::new("."),
+            "custompack/data/minecraft/worldgen/biome/plains.json",
+            r#"{"temperature":0.1,"downfall":0.0,"has_precipitation":true,"precipitation":"rain","effects":{"sky_color":7907327}}"#,
+        );
+        // A second pack at higher priority replaces the first pack's body.
+        write_pack_file(
+            std::path::Path::new("."),
+            "zzpack/data/custompack/worldgen/biome/lavender_valley.json",
+            r#"{"temperature":0.7,"downfall":0.8,"has_precipitation":true,"precipitation":"snow","temperature_modifier":"frozen","effects":{"sky_color":111,"fog_color":222,"water_color":333,"water_fog_color":444,"grass_color":555,"foliage_color":666,"grass_color_modifier":"swamp"}}"#,
+        );
+
+        let biomes = datapack_custom_biomes();
+        assert_eq!(biomes.len(), 1, "only the custom id registers: {biomes:?}");
+        let biome = biomes.get("custompack:lavender_valley").expect("custom biome");
+        // `zzpack` sorts after `custompack`, so its body wins the merge.
+        assert_eq!(biome.temperature, 0.7);
+        assert_eq!(biome.downfall, 0.8);
+        assert_eq!(biome.precipitation, "snow");
+        assert_eq!(biome.temperature_modifier, "frozen");
+        assert!(biome.has_precipitation);
+        assert_eq!(biome.sky_color, Some(111));
+        assert_eq!(biome.fog_color, Some(222));
+        assert_eq!(biome.water_color, Some(333));
+        assert_eq!(biome.water_fog_color, Some(444));
+        assert_eq!(biome.grass_color, Some(555));
+        assert_eq!(biome.foliage_color, Some(666));
+        assert_eq!(biome.grass_color_modifier, "swamp");
+        assert!(biome.raw.contains("\"snow\""), "raw keeps pack bytes");
+        assert!(!biomes.contains_key("minecraft:plains"));
+    }
+
+    #[test]
+    fn w7_datapack_density_function_and_biome_overlay_priority() {
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
+        let _dir = W7Directory::enter("overlay-priority");
+        // Two packs define the same vanilla density_function id; the
+        // alphabetically-later pack must win, exactly like every other
+        // `worldgen/*` merge (`vanilla`/JAR stays the implicit bottom layer).
+        write_pack_file(
+            std::path::Path::new("."),
+            "aa_low/data/minecraft/worldgen/density_function/overworld/sloped_cheese.json",
+            r#"{"type":"minecraft:marker","marker":{"fallback":{"type":"minecraft:noise","noise":"minecraft:test","xz_scale":1.0,"y_scale":1.0},"xz_factor":1.0,"y_factor":1.0}}"#,
+        );
+        write_pack_file(
+            std::path::Path::new("."),
+            "zz_high/data/minecraft/worldgen/density_function/overworld/sloped_cheese.json",
+            r#"{"type":"minecraft:zero"}"#,
+        );
+        write_pack_file(
+            std::path::Path::new("."),
+            "custompack/data/custompack/worldgen/density_function/probe.json",
+            r#"{"type":"minecraft:y"}"#,
+        );
+        write_pack_file(
+            std::path::Path::new("."),
+            "custompack/data/custompack/worldgen/biome/lavender_valley.json",
+            LAVENDER_BIOME,
+        );
+
+        let files = worldgen::Gen::dp_files("density_function");
+        assert_eq!(
+            files.get("minecraft:overworld/sloped_cheese").map(Vec::as_slice),
+            Some(br#"{"type":"minecraft:zero"}"#.as_slice()),
+            "the higher-priority pack's density_function wins"
+        );
+        assert_eq!(
+            worldgen::Gen::dp_resource("worldgen/density_function", "custompack:probe", "json")
+                .as_deref(),
+            Some(br#"{"type":"minecraft:y"}"#.as_slice()),
+            "custom-namespace density functions resolve through the overlay"
+        );
+        assert!(
+            worldgen::Gen::dp_files("biome").contains_key("custompack:lavender_valley"),
+            "custom-namespace biomes register into the worldgen biome inventory"
+        );
     }
 }

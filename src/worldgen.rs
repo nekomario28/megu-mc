@@ -2663,6 +2663,9 @@ pub struct GenData {
     biome_names: Vec<String>,
     biome_ids: Vec<i64>,
     biome_weather: Vec<BiomeWeather>,
+    /// TerraBlender-style region overlay consulted by `biome_quart` after the
+    /// climate tree answers. `is_empty()` is the vanilla-exact fast path.
+    biome_regions: BiomeRegionOverlay,
     pub sea: i32,
     /// The **generator** window from `worldgen/noise_settings/<preset>.json`'s `noise`
     /// object. Terrain, density, aquifers, carvers, surface rules and the biome quart
@@ -3009,6 +3012,229 @@ impl std::ops::DerefMut for Gen {
     fn deref_mut(&mut self) -> &mut Self::Target {
         std::sync::Arc::make_mut(&mut self.data)
     }
+}
+
+// ---------------------------------------------------------------------------
+// TerraBlender-style multi-region biome overlay.
+//
+// Ported from `mod-adapter-core::world_extensions::BiomeRegionBlender`: the
+// adapter crate is an optional dependency, so the deterministic cell pick lives
+// here where `Gen` can reach it unconditionally. `(seed, dimension)` chooses one
+// winning region per jittered-grid Voronoi cell; the winning region's
+// `biome_overrides` remaps the biome the climate tree answered. An empty region
+// set is the vanilla path exactly — `biome_quart` returns before touching any of
+// this.
+// ---------------------------------------------------------------------------
+
+/// Mod id reported for the vanilla baseline region.
+pub const VANILLA_REGION_MOD_ID: &str = "minecraft:vanilla";
+/// Default region cell edge in chunks — 32 chunks = 512 blocks.
+pub const DEFAULT_REGION_SIZE_CHUNKS: i32 = 32;
+
+/// One mod/datapack biome region: when a coordinate's cell picks this region,
+/// its `biome_overrides` map vanilla biome ids onto the region's biomes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorldgenBiomeRegion {
+    /// Region identifier (also the deterministic sort key).
+    pub mod_id: String,
+    /// Relative weight in the per-cell pick; `0` never wins.
+    pub weight: u32,
+    /// Dimension this region applies to (`"minecraft:overworld"` etc.).
+    pub dimension: String,
+    /// `vanilla_biome -> region_biome` substitutions, canonical `ns:path` keys.
+    pub biome_overrides: std::collections::BTreeMap<String, String>,
+}
+
+/// The deterministic multi-region biome overlay [`Gen`] consults after the
+/// climate tree answers. `regions` is a `BTreeMap` so iteration order *is* the
+/// sorted order the weighted pick walks — same contract as the adapter's
+/// `BiomeRegionBlender`.
+#[derive(Clone, Debug)]
+pub struct BiomeRegionOverlay {
+    vanilla_weight: u32,
+    region_size_chunks: i32,
+    regions: std::collections::BTreeMap<String, WorldgenBiomeRegion>,
+}
+
+impl Default for BiomeRegionOverlay {
+    /// Same baseline the adapter's `BiomeRegionBlender::new(1)` callers use:
+    /// vanilla and each weight-1 region split cells evenly.
+    fn default() -> Self {
+        Self::new(1)
+    }
+}
+
+impl BiomeRegionOverlay {
+    /// Overlay with `vanilla_weight` baseline and the default region size.
+    pub fn new(vanilla_weight: u32) -> Self {
+        Self {
+            vanilla_weight,
+            region_size_chunks: DEFAULT_REGION_SIZE_CHUNKS,
+            regions: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// Override the region cell edge in chunks (clamped to >= 1).
+    pub fn with_region_size_chunks(mut self, region_size_chunks: i32) -> Self {
+        self.region_size_chunks = region_size_chunks.max(1);
+        self
+    }
+
+    /// The configured region cell edge in chunks.
+    pub fn region_size_chunks(&self) -> i32 {
+        self.region_size_chunks
+    }
+
+    /// Register (or replace) a region, keyed by `mod_id`.
+    pub fn add_region(&mut self, region: WorldgenBiomeRegion) {
+        self.regions.insert(region.mod_id.clone(), region);
+    }
+
+    /// Drop every region; the overlay answers vanilla from then on.
+    pub fn clear_regions(&mut self) {
+        self.regions.clear();
+    }
+
+    /// Registered regions in deterministic sorted order.
+    pub fn regions(&self) -> &std::collections::BTreeMap<String, WorldgenBiomeRegion> {
+        &self.regions
+    }
+
+    /// `true` when no region can ever win — the state `biome_quart` skips.
+    pub fn is_empty(&self) -> bool {
+        self.regions.is_empty()
+    }
+
+    /// Winning region mod id at `(quart_x, quart_z)` — biome quart
+    /// coordinates, four blocks per unit — in `dimension` under `seed`.
+    /// Returns [`VANILLA_REGION_MOD_ID`] when the baseline bucket wins or no
+    /// region matches the dimension.
+    pub fn winning_region_id(
+        &self,
+        seed: u64,
+        dimension: &str,
+        quart_x: i32,
+        quart_z: i32,
+    ) -> &str {
+        if self.regions.is_empty() {
+            return VANILLA_REGION_MOD_ID;
+        }
+        let (cell_x, cell_z) = self.owning_cell(seed, dimension, quart_x, quart_z);
+        let hash = cell_hash(seed, fnv1a64_str(dimension), cell_x, cell_z);
+        let total: u64 = u64::from(self.vanilla_weight)
+            + self
+                .regions
+                .values()
+                .filter(|r| r.dimension == dimension)
+                .map(|r| u64::from(r.weight))
+                .sum::<u64>();
+        if total == 0 {
+            return VANILLA_REGION_MOD_ID;
+        }
+        let mut roll = hash % total;
+        for region in self.regions.values() {
+            if region.dimension != dimension {
+                continue;
+            }
+            let w = u64::from(region.weight);
+            if roll < w {
+                return region.mod_id.as_str();
+            }
+            roll -= w;
+        }
+        VANILLA_REGION_MOD_ID
+    }
+
+    /// The winning [`WorldgenBiomeRegion`] at the coordinate, or `None` for vanilla.
+    pub fn winning_region(
+        &self,
+        seed: u64,
+        dimension: &str,
+        quart_x: i32,
+        quart_z: i32,
+    ) -> Option<&WorldgenBiomeRegion> {
+        let id = self.winning_region_id(seed, dimension, quart_x, quart_z);
+        self.regions.get(id)
+    }
+
+    /// Resolve the effective biome *name*: the winning region's
+    /// `biome_overrides[vanilla_biome]`, or `vanilla_biome` unchanged when
+    /// vanilla wins or the region does not override that biome.
+    pub fn resolve_biome_name<'a>(
+        &self,
+        seed: u64,
+        dimension: &str,
+        quart_x: i32,
+        quart_z: i32,
+        vanilla_biome: &'a str,
+    ) -> &'a str {
+        match self.winning_region(seed, dimension, quart_x, quart_z) {
+            Some(region) => region
+                .biome_overrides
+                .get(vanilla_biome)
+                .map(String::as_str)
+                .unwrap_or(vanilla_biome),
+            None => vanilla_biome,
+        }
+    }
+
+    /// Jittered-grid Voronoi: find the cell whose deterministic interior site
+    /// is nearest the (quart-center) point. Sites always stay inside their
+    /// own cell, so the 3x3 neighborhood of the point's cell is exhaustive.
+    fn owning_cell(&self, seed: u64, dimension: &str, quart_x: i32, quart_z: i32) -> (i64, i64) {
+        let cell_blocks = i64::from(self.region_size_chunks) * 16;
+        // Quart-center block coordinates keep the point inside its quart.
+        let bx = i64::from(quart_x) * 4 + 2;
+        let bz = i64::from(quart_z) * 4 + 2;
+        let home_x = bx.div_euclid(cell_blocks);
+        let home_z = bz.div_euclid(cell_blocks);
+        let dim_hash = fnv1a64_str(dimension);
+        let mut best = (home_x, home_z);
+        let mut best_dist2 = i64::MAX;
+        for dx in -1..=1i64 {
+            for dz in -1..=1i64 {
+                let cx = home_x + dx;
+                let cz = home_z + dz;
+                let h = cell_hash(seed, dim_hash, cx, cz);
+                let jx = site_jitter(h, cell_blocks);
+                let jz = site_jitter(h.rotate_left(21), cell_blocks);
+                let sx = cx * cell_blocks + jx;
+                let sz = cz * cell_blocks + jz;
+                let ddx = bx - sx;
+                let ddz = bz - sz;
+                let dist2 = ddx * ddx + ddz * ddz;
+                // Deterministic tie-break on (cx, cz) keeps the winner total.
+                if dist2 < best_dist2 || (dist2 == best_dist2 && (cx, cz) < best) {
+                    best_dist2 = dist2;
+                    best = (cx, cz);
+                }
+            }
+        }
+        best
+    }
+}
+
+fn site_jitter(hash: u64, cell_blocks: i64) -> i64 {
+    // Upper 32 bits -> uniform jitter inside [0, cell_blocks).
+    ((hash >> 32) as i64).rem_euclid(cell_blocks)
+}
+
+fn cell_hash(seed: u64, dim_hash: u64, cell_x: i64, cell_z: i64) -> u64 {
+    let mut h = seed ^ mix64(dim_hash);
+    h ^= mix64((cell_x as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    h = mix64(h);
+    h ^= mix64((cell_z as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f));
+    mix64(h)
+}
+
+fn mix64(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+fn fnv1a64_str(text: &str) -> u64 {
+    megu_core::hash::fnv1a64_str(text)
 }
 
 #[derive(Clone)]
@@ -4021,6 +4247,40 @@ fn read_vanilla_jar_resource(path: &str) -> Option<&'static [u8]> {
     (VANILLA_JAR_RESOURCES.get()?.read)(path)
 }
 
+/// One enabled datapack as the worldgen readers see it: a directory root, or
+/// a `.zip` pack's already-extracted `(pack-relative path, bytes)` pairs —
+/// the same split `DatapackDimensionSource` gives the dimension scan, so a
+/// drop-in datapack (Terralith/Tectonic style, distributed as a zip) feeds
+/// worldgen exactly like a directory pack.
+enum WgPack {
+    Dir(std::path::PathBuf),
+    Zip(std::path::PathBuf, std::sync::Arc<Vec<(String, Vec<u8>)>>),
+}
+
+impl WgPack {
+    /// The pack-root-relative `data/...` resource, or `None` when absent.
+    /// `Err` is the directory reader's non-`NotFound` I/O failure, which the
+    /// resource lookup treats as fail-closed like `dp_resource_in` always did.
+    fn read(&self, rel: &str) -> Result<Option<Vec<u8>>, ()> {
+        match self {
+            WgPack::Dir(root) => match std::fs::read(root.join(rel)) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        || e.kind() == std::io::ErrorKind::NotADirectory =>
+                {
+                    Ok(None)
+                }
+                Err(_) => Err(()),
+            },
+            WgPack::Zip(_, entries) => Ok(entries
+                .iter()
+                .find(|(path, _)| path == rel)
+                .map(|(_, body)| body.clone())),
+        }
+    }
+}
+
 impl Gen {
     /// Allocate the per-node visit counters for this generator's `dfs` (diagnostic only).
     fn df_hits_init(&self) {
@@ -4058,12 +4318,147 @@ impl Gen {
         dirs
     }
 
+    /// The enabled packs under `datapacks/` in *precedence* order (lowest first):
+    /// `vanilla` stays the base pack exactly like [`Gen::packs`] ordered it, the
+    /// rest follow by name, disabled packs are skipped, and `.zip` packs join
+    /// the same sequence instead of being invisible to worldgen. This is the
+    /// list every `worldgen/*` overlay read merges over.
+    fn wg_packs() -> Vec<WgPack> {
+        let base = std::path::Path::new(crate::DATAPACK_DIRECTORY);
+        let mut sources = crate::datapack_sources(base);
+        // Same rank `reload_datapacks`/`update_recipe_files` apply: the explicit
+        // enabled-pack order first, unranked packs last in name order. `vanilla`
+        // stays pinned lowest — the extracted/JAR base pack worldgen always fell
+        // back to — while every other pack may outrank it.
+        {
+            let order = crate::datapack_order()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let rank: HashMap<&str, usize> = order
+                .iter()
+                .enumerate()
+                .map(|(i, name)| (name.as_str(), i))
+                .collect();
+            sources.sort_by_key(|(name, _, _)| {
+                (
+                    name != "vanilla",
+                    rank.get(name.as_str()).copied().unwrap_or(usize::MAX),
+                    name.clone(),
+                )
+            });
+        }
+        let disabled = crate::disabled_datapacks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut packs = Vec::new();
+        for (name, path, zip) in sources {
+            if disabled.contains(&name) {
+                continue;
+            }
+            if zip {
+                // An unreadable or invalid archive contributes nothing, the same
+                // fail-closed answer `reload_datapacks` gives it.
+                if let Some(entries) = Self::zip_pack_entries(&path) {
+                    packs.push(WgPack::Zip(path, entries));
+                }
+            } else {
+                packs.push(WgPack::Dir(path));
+            }
+        }
+        packs
+    }
+
+    /// A `.zip` datapack's entries, cached on `(path, len, mtime)` so the per-call
+    /// `dp_files`/`dp_resource` readers do not inflate the same archive for every
+    /// density-function or biome lookup. Bounded: the table is cleared past a
+    /// small size rather than growing with every test fixture ever opened.
+    fn zip_pack_entries(path: &std::path::Path) -> Option<std::sync::Arc<Vec<(String, Vec<u8>)>>> {
+        static CACHE: std::sync::OnceLock<
+            std::sync::Mutex<HashMap<std::path::PathBuf, (u64, u64, std::sync::Arc<Vec<(String, Vec<u8>)>>)>>,
+        > = std::sync::OnceLock::new();
+        let meta = std::fs::metadata(path).ok()?;
+        let modified = meta
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let stamp = (meta.len(), modified);
+        let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::default()));
+        {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() > 64 {
+                guard.clear();
+            }
+            if let Some((s, entries)) = guard.get(path) {
+                if *s == stamp {
+                    return Some(std::sync::Arc::clone(entries));
+                }
+            }
+        }
+        let entries = crate::zip_datapack_file_entries(path)?;
+        let entries = std::sync::Arc::new(entries);
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(path.to_path_buf(), (stamp, std::sync::Arc::clone(&entries)));
+        Some(entries)
+    }
+
+    /// Test-cache fingerprint of [`Gen::wg_packs`]: pack identity plus the zip
+    /// content stamp and the disabled set, so a datapack edit between two
+    /// `Gen::load` calls in one test process cannot serve a stale generator.
+    #[cfg(test)]
+    fn wg_pack_cache_key() -> Vec<String> {
+        let mut disabled: Vec<String> = crate::disabled_datapacks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect();
+        disabled.sort();
+        let mut key = vec![format!("disabled:{disabled:?}")];
+        for pack in Gen::wg_packs() {
+            key.push(match pack {
+                WgPack::Dir(path) => format!("dir:{}", path.display()),
+                WgPack::Zip(path, _) => {
+                    let stamp = std::fs::metadata(&path)
+                        .map(|m| {
+                            let modified = m
+                                .modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| d.as_nanos())
+                                .unwrap_or(0);
+                            format!("{}@{}@{modified}", m.len(), path.display())
+                        })
+                        .unwrap_or_else(|_| path.display().to_string());
+                    format!("zip:{stamp}")
+                }
+            });
+        }
+        key
+    }
+
     /// Read one resource with the same later-pack-wins ordering as JSON inventories.
     pub(crate) fn dp_resource(kind: &str, id: &str, extension: &str) -> Option<Vec<u8>> {
-        Self::dp_resource_in(&Self::packs(), kind, id, extension)
+        Self::dp_resource_wg(&Self::wg_packs(), kind, id, extension)
     }
     fn dp_resource_in(
         packs: &[std::path::PathBuf],
+        kind: &str,
+        id: &str,
+        extension: &str,
+    ) -> Option<Vec<u8>> {
+        let packs: Vec<WgPack> = packs
+            .iter()
+            .map(|p| WgPack::Dir(p.clone()))
+            .collect();
+        Self::dp_resource_wg(&packs, kind, id, extension)
+    }
+    fn dp_resource_wg(
+        packs: &[WgPack],
         kind: &str,
         id: &str,
         extension: &str,
@@ -4094,17 +4489,11 @@ impl Gen {
         };
         for pack in packs.iter().rev() {
             for kind in kinds {
-                let file = pack
-                    .join("data")
-                    .join(namespace)
-                    .join(kind)
-                    .join(format!("{path}.{extension}"));
-                match std::fs::read(file) {
-                    Ok(bytes) => return Some(bytes),
-                    Err(e)
-                        if e.kind() == std::io::ErrorKind::NotFound
-                            || e.kind() == std::io::ErrorKind::NotADirectory => {}
-                    Err(_) => return None,
+                let rel = format!("data/{namespace}/{kind}/{path}.{extension}");
+                match pack.read(&rel) {
+                    Ok(Some(bytes)) => return Some(bytes),
+                    Ok(None) => {}
+                    Err(()) => return None,
                 }
             }
         }
@@ -4132,6 +4521,82 @@ impl Gen {
         m
     }
 
+    /// The pack trees `dp_files` scans, merged low→high: `worldgen/<subdir>`
+    /// JSON under every enabled datapack's `data/` tree — directories and `.zip`
+    /// packs alike — with later packs overriding earlier ones.
+    fn dp_pack_worldgen_files(subdir: &str) -> Vec<(String, Vec<u8>)> {
+        let needle = format!("/worldgen/{subdir}/");
+        let mut out = Vec::new();
+        for pack in Gen::wg_packs() {
+            match pack {
+                WgPack::Dir(root) => {
+                    let data = root.join("data");
+                    if let Ok(nss) = std::fs::read_dir(&data) {
+                        for ns in nss.flatten() {
+                            let dfr = ns.path().join(format!("worldgen/{subdir}"));
+                            let mut stack = vec![dfr.clone()];
+                            while let Some(d) = stack.pop() {
+                                if let Ok(rd) = std::fs::read_dir(&d) {
+                                    for e in rd.flatten() {
+                                        let p = e.path();
+                                        if p.is_dir() {
+                                            stack.push(p);
+                                        } else if p.extension().map(|e| e == "json").unwrap_or(false) {
+                                            if let Ok(rel) = p.strip_prefix(&dfr) {
+                                                if let Ok(b) = std::fs::read(&p) {
+                                                    let key = format!(
+                                                        "{}:{}",
+                                                        ns.file_name().to_string_lossy(),
+                                                        rel.with_extension("")
+                                                            .to_string_lossy()
+                                                            .replace('\\', "/")
+                                                    );
+                                                    out.push((key, b));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                WgPack::Zip(_, entries) => {
+                    for (path, body) in entries.iter() {
+                        if !path.ends_with(".json") {
+                            continue;
+                        }
+                        let Some((namespace, rel_inner)) = path
+                            .strip_prefix("data/")
+                            .and_then(|p| p.split_once(needle.as_str()))
+                            .map(|(ns, inner)| {
+                                (
+                                    ns.trim_end_matches('/'),
+                                    inner.trim_end_matches('/'),
+                                )
+                            })
+                        else {
+                            continue;
+                        };
+                        if namespace.is_empty()
+                            || rel_inner.is_empty()
+                            || namespace.contains('/')
+                        {
+                            continue;
+                        }
+                        let key = format!(
+                            "{}:{}",
+                            namespace,
+                            rel_inner.strip_suffix(".json").unwrap_or(rel_inner)
+                        );
+                        out.push((key, body.clone()));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     fn dp_files_one(subdir: &str) -> HashMap<String, Vec<u8>> {
         let prefix = format!("minecraft/worldgen/{subdir}/");
         let mut m: HashMap<_, _> = VANILLA_JAR_RESOURCES
@@ -4146,42 +4611,11 @@ impl Gen {
                 ))
             })
             .collect();
-        {
-            for p in Gen::packs() {
-                let root = p.join("data");
-                if let Ok(nss) = std::fs::read_dir(&root) {
-                    for ns in nss.flatten() {
-                        let dfr = ns.path().join(format!("worldgen/{}", subdir));
-                        let mut stack = vec![dfr.clone()];
-                        while let Some(d) = stack.pop() {
-                            if let Ok(rd) = std::fs::read_dir(&d) {
-                                for e in rd.flatten() {
-                                    let p = e.path();
-                                    if p.is_dir() {
-                                        stack.push(p);
-                                    } else if p.extension().map(|e| e == "json").unwrap_or(false) {
-                                        if let Ok(rel) = p.strip_prefix(&dfr) {
-                                            let key = format!(
-                                                "{}:{}",
-                                                ns.file_name().to_string_lossy(),
-                                                rel.with_extension("").to_string_lossy()
-                                            );
-                                            if let Ok(b) = std::fs::read(&p) {
-                                                // later packs override earlier ones, and
-                                                // `packs()` puts `vanilla` first (lowest
-                                                // priority). `or_insert` made the first
-                                                // pack win, so a control pack could never
-                                                // override the bundled data.
-                                                m.insert(key, b);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        for (k, v) in Self::dp_pack_worldgen_files(subdir) {
+            // later packs override earlier ones, and `wg_packs` puts `vanilla`
+            // first (lowest priority). `or_insert` made the first pack win, so a
+            // control pack could never override the bundled data.
+            m.insert(k, v);
         }
         m
     }
@@ -4209,7 +4643,7 @@ impl Gen {
                 && std::env::var_os("MEGU_VEINDBG").is_none()
             {
                 use std::sync::{Mutex, OnceLock};
-                type Key = (u64, u8, usize, bool, Vec<std::path::PathBuf>);
+                type Key = (u64, u8, usize, bool, Vec<String>);
                 static CACHE: OnceLock<Mutex<HashMap<Key, Option<std::sync::Arc<GenData>>>>> =
                     OnceLock::new();
                 let preset_id = match preset {
@@ -4218,7 +4652,7 @@ impl Gen {
                     NoisePreset::End => 2,
                 };
                 let noaq = std::env::var_os("MEGU_NOAQ").is_some();
-                let key = (seed, preset_id, res as usize, noaq, Self::packs());
+                let key = (seed, preset_id, res as usize, noaq, Self::wg_pack_cache_key());
                 let cache = CACHE.get_or_init(|| Mutex::new(HashMap::default()));
                 if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
                     return hit
@@ -4295,6 +4729,7 @@ impl Gen {
             biome_names: Vec::new(),
             biome_ids: Vec::new(),
             biome_weather: Vec::new(),
+            biome_regions: BiomeRegionOverlay::default(),
             sea: 63,
             min_y: -64,
             height: 384,
@@ -4339,20 +4774,32 @@ impl Gen {
 
     fn load_noise_settings(&mut self) -> Option<J> {
         let preset = self.preset;
-        // noise settings (sea level, bounds, router names)
+        // noise settings (sea level, bounds, router names). Packs answer
+        // highest-priority first — the same later-pack-wins order every other
+        // `worldgen/*` read uses; iterating `packs()` forward used to hand the
+        // *lowest*-priority pack the win, so a datapack could never override
+        // vanilla noise settings.
         let mut ns_json: Option<J> = None;
-        for p in Gen::packs() {
-            let f = p.join(format!(
+        let mut sourced = false;
+        for pack in Gen::wg_packs().iter().rev() {
+            let rel = format!(
                 "data/minecraft/worldgen/noise_settings/{}.json",
                 preset.name()
-            ));
-            if let Ok(b) = std::fs::read(&f) {
-                ns_json = jparse(&b);
-                self.base = p.to_string_lossy().to_string();
-                break;
+            );
+            let Ok(Some(b)) = pack.read(&rel) else {
+                continue;
+            };
+            sourced = true;
+            ns_json = jparse(&b);
+            // `base` names the directory a companion file (the biome tree)
+            // can be read from; a zip winner has no directory, so the assets
+            // fallback answers exactly like the jar path does.
+            if let WgPack::Dir(root) = pack {
+                self.base = root.to_string_lossy().to_string();
             }
+            break;
         }
-        if self.base.is_empty() {
+        if !sourced {
             ns_json = read_vanilla_jar_resource(&format!(
                 "minecraft/worldgen/noise_settings/{}.json",
                 preset.name()
@@ -4400,24 +4847,11 @@ impl Gen {
         self.world_min_y = self.min_y;
         self.world_height = self.height;
         let file = dimension_type_file(self.preset);
-        let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-        if !self.base.is_empty() {
-            // the pack the noise settings came from answers first, so one pack cannot
-            // contribute a generator and a different pack its world
-            candidates.push(std::path::PathBuf::from(&self.base));
-        }
-        candidates.extend(Gen::packs());
-        let resource = format!("minecraft/dimension_type/{file}.json");
-        let jar = read_vanilla_jar_resource(&resource).map(<[u8]>::to_vec);
-        let (before, after) = if self.base.is_empty() {
-            (jar, None)
-        } else {
-            (None, jar)
-        };
-        let disk = candidates
-            .iter()
-            .filter_map(|p| std::fs::read(p.join("data").join(&resource)).ok());
-        if let Some(b) = before.into_iter().chain(disk).chain(after).next() {
+        // `dimension_type` resolves through the same pack-priority read as the
+        // rest of `worldgen/*`: highest-priority enabled pack wins, the JAR is
+        // the implicit base. The old candidate chain answered the *first*
+        // directory in `packs()` order, so the lowest-priority pack won.
+        if let Some(b) = Gen::dp_resource("dimension_type", &format!("minecraft:{file}"), "json") {
             let json = jparse(&b);
             match json
                 .as_ref()
@@ -4567,17 +5001,40 @@ impl Gen {
             }
         } else {
             let tree_file = "multi_noise_biome_tree.json";
-            let dp_tree = std::path::Path::new(&self.base).join(tree_file);
-            let exported = std::fs::read(&dp_tree).ok().or_else(|| {
-                if !self.base.is_empty() {
-                    return None;
+            // The tree is a companion of the noise settings, but it is not
+            // pack data: a worldgen datapack that wins `noise_settings` (the
+            // Terralith/Tectonic shape) does not ship one, so the lookup walks
+            // the winner first and then every other pack directory — `vanilla`
+            // answers for the packs that do not — before the generated assets
+            // copy. Zip winners contribute no directory and skip straight to
+            // the same fallback chain.
+            let mut tree_candidates: Vec<std::path::PathBuf> = Vec::new();
+            if !self.base.is_empty() {
+                tree_candidates.push(std::path::PathBuf::from(&self.base));
+            }
+            for pack in Gen::wg_packs().iter().rev() {
+                if let WgPack::Dir(root) = pack {
+                    tree_candidates.push(root.clone());
                 }
-                let asset_dir = std::env::var_os("MEGU_VERSION_DIR").map_or_else(
-                    || std::path::PathBuf::from("assets"),
-                    std::path::PathBuf::from,
-                );
-                std::fs::read(asset_dir.join(tree_file)).ok()
-            });
+            }
+            if self.base.is_empty() {
+                // The pre-split reader also tried a bare cwd-relative copy when
+                // no pack directory owned the settings; an empty base joins to
+                // exactly that relative path.
+                tree_candidates.push(std::path::PathBuf::new());
+            }
+            let asset_dir = std::env::var_os("MEGU_VERSION_DIR").map_or_else(
+                || std::path::PathBuf::from("assets"),
+                std::path::PathBuf::from,
+            );
+            tree_candidates.push(asset_dir);
+            let dp_tree = tree_candidates
+                .iter()
+                .map(|dir| dir.join(tree_file))
+                .find(|p| p.is_file());
+            let exported = dp_tree
+                .as_ref()
+                .and_then(|p| std::fs::read(p).ok());
             if let Some(tree) = exported.as_deref().and_then(jparse) {
                 if let Some(branch) = tree.get(preset.name()) {
                     let d = std::sync::Arc::make_mut(&mut self.data);
@@ -4588,7 +5045,10 @@ impl Gen {
                 Self::load_trace(&format!(
                     "no valid {} biome tree at {}",
                     preset.name(),
-                    dp_tree.display()
+                    dp_tree
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "<none>".to_string())
                 ));
                 // The official JAR stores the preset name and biome JSONs, while Java
                 // builds the interval tree in code. Never collapse the dimension to one
@@ -4622,7 +5082,133 @@ impl Gen {
             };
             self.biome_weather.push(weather);
         }
+        // Every `worldgen/biome` id the enabled packs carry that the climate
+        // tree does not already name becomes a real leaf — name, wire id,
+        // weather, `bleaf` — so a region override (or a feature's biome
+        // predicate) resolves a datapack biome exactly like a vanilla one.
+        self.register_datapack_biome_leaves(&biome_files);
+        // `worldgen/biome_region/*.json` files register TerraBlender-style
+        // regions; an empty result leaves `biome_quart` on the vanilla path.
+        self.load_datapack_biome_regions();
         Some(())
+    }
+
+    /// Append one biome leaf per pack-provided `worldgen/biome` id the tree did
+    /// not already name. `leaf_ps` deliberately gets no entry for these: a
+    /// custom leaf fed back as `last` then degrades to the unseeded tree search
+    /// instead of winning on a fabricated climate point, so an empty region
+    /// overlay can never leak a datapack biome into vanilla answers.
+    fn register_datapack_biome_leaves(&mut self, biome_files: &HashMap<String, Vec<u8>>) {
+        let mut extra: Vec<(String, BiomeWeather)> = Vec::new();
+        for (id, bytes) in biome_files {
+            if self.bleaf.contains_key(id) {
+                continue;
+            }
+            let Some(weather) = jparse(bytes).and_then(|j| BiomeWeather::parse(&j)) else {
+                continue;
+            };
+            extra.push((id.clone(), weather));
+        }
+        if extra.is_empty() {
+            return;
+        }
+        extra.sort();
+        let d = std::sync::Arc::make_mut(&mut self.data);
+        for (name, weather) in extra {
+            if d.bleaf.contains_key(&name) {
+                continue;
+            }
+            let leaf = d.biome_names.len() as u16;
+            d.biome_names.push(name.clone());
+            d.bleaf.insert(name.clone(), leaf);
+            d.biome_ids.push(biome_id(&name));
+            d.biome_weather.push(weather);
+        }
+    }
+
+    /// Read `worldgen/biome_region/*.json` datapack files into the region
+    /// overlay. File shape:
+    ///
+    /// ```json
+    /// { "weight": 1, "dimension": "minecraft:overworld",
+    ///   "biomes": { "minecraft:plains": "terralith:lavender_valley" } }
+    /// ```
+    ///
+    /// `weight` defaults to 1, `dimension` to this generator's dimension, and the
+    /// file's resource id is the region's `mod_id` sort key. Malformed files are
+    /// skipped, matching the fail-soft answer every other optional datapack
+    /// reader gives.
+    fn load_datapack_biome_regions(&mut self) {
+        let files = Self::dp_files("biome_region");
+        if files.is_empty() {
+            return;
+        }
+        let mut ids: Vec<&String> = files.keys().collect();
+        ids.sort();
+        let default_dimension = self.preset.dim().dimension_id().to_string();
+        let mut overlay = BiomeRegionOverlay::default();
+        for id in ids {
+            let Some(j) = jparse(&files[id]) else {
+                continue;
+            };
+            let weight = j
+                .get("weight")
+                .map(J::num)
+                .unwrap_or(1.0)
+                .max(0.0) as u32;
+            let dimension = j
+                .get("dimension")
+                .map(J::str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&default_dimension)
+                .to_string();
+            // This generator answers exactly one dimension; a region spelled
+            // for another can never win here, so it is not even installed —
+            // keeping the overlay empty stays the vanilla fast path.
+            if dimension != default_dimension {
+                continue;
+            }
+            let mut biome_overrides = std::collections::BTreeMap::new();
+            if let Some(J::Obj(pairs)) = j.get("biomes") {
+                for (vanilla, region) in pairs {
+                    if !vanilla.is_empty() && !region.str().is_empty() {
+                        biome_overrides.insert(vanilla.clone(), region.str().to_string());
+                    }
+                }
+            }
+            if biome_overrides.is_empty() {
+                continue;
+            }
+            overlay.add_region(WorldgenBiomeRegion {
+                mod_id: id.clone(),
+                weight,
+                dimension,
+                biome_overrides,
+            });
+        }
+        if overlay.is_empty() {
+            return;
+        }
+        std::sync::Arc::make_mut(&mut self.data).biome_regions = overlay;
+    }
+
+    /// Install (or replace) the whole region overlay — the programmatic entry
+    /// point mods and tests use when no `worldgen/biome_region` files exist.
+    /// `Arc::make_mut` keeps the change on this generator only.
+    pub fn install_biome_region_overlay(&mut self, overlay: BiomeRegionOverlay) {
+        std::sync::Arc::make_mut(&mut self.data).biome_regions = overlay;
+    }
+
+    /// Register one region on this generator's overlay.
+    pub fn add_biome_region(&mut self, region: WorldgenBiomeRegion) {
+        std::sync::Arc::make_mut(&mut self.data)
+            .biome_regions
+            .add_region(region);
+    }
+
+    /// The overlay this generator consults, for tests and mod adapters.
+    pub fn biome_region_overlay(&self) -> &BiomeRegionOverlay {
+        &self.data.biome_regions
     }
 
     fn load_surface_rules(
@@ -5236,19 +5822,11 @@ impl Gen {
                 return Some(id);
             }
         }
-        let key = name.rsplit(':').next().unwrap_or(name);
-        let resource = format!("minecraft/worldgen/noise/{key}.json");
-        let b = if self.base.is_empty() {
-            read_vanilla_jar_resource(&resource)?.to_vec()
-        } else {
-            std::fs::read(
-                std::path::Path::new(&self.base)
-                    .join("data")
-                    .join(&resource),
-            )
-            .ok()
-            .or_else(|| read_vanilla_jar_resource(&resource).map(<[u8]>::to_vec))?
-        };
+        // `worldgen/noise` files resolve through the pack-priority read too:
+        // every enabled pack (directories and `.zip`s) may supply or override
+        // one, with the JAR as the implicit base — previously only the
+        // noise-settings-winning pack directory and the JAR were consulted.
+        let b = Self::dp_resource("worldgen/noise", name, "json")?;
         let j = jparse(&b)?;
         // 1.21.1 noise files: `firstOctave` + `amplitudes`. The converted pack re-encoded
         // the same octaves as `base_octave`/`base_amplitude`/`octave_count`; both load,
@@ -16761,6 +17339,47 @@ impl Gen {
         qz: i32,
         last: Option<u16>,
     ) -> Option<(i64, u16)> {
+        let (id, leaf) = self.biome_quart_vanilla(qx, qy, qz, last)?;
+        Some(self.overlay_biome_quart(qx, qz, id, leaf))
+    }
+
+    /// The region-overlay post-pass: remap the tree's `(id, leaf)` through the
+    /// winning region's `biome_overrides`. The override target re-resolves
+    /// through `bleaf`, so a datapack biome leaf registered at load keeps its
+    /// own id/weather/name; an unknown target keeps the vanilla answer. An
+    /// empty overlay returns before any of this runs — the vanilla-exact path.
+    fn overlay_biome_quart(&self, qx: i32, qz: i32, id: i64, leaf: u16) -> (i64, u16) {
+        let regions = &self.biome_regions;
+        if regions.is_empty() {
+            return (id, leaf);
+        }
+        let Some(vanilla_name) = self.biome_names.get(leaf as usize) else {
+            return (id, leaf);
+        };
+        let dimension = self.preset.dim().dimension_id();
+        let resolved = regions.resolve_biome_name(self.world_seed, dimension, qx, qz, vanilla_name);
+        if resolved == vanilla_name.as_str() {
+            return (id, leaf);
+        }
+        match self.bleaf.get(resolved) {
+            Some(&target) => (
+                self.biome_ids.get(target as usize).copied().unwrap_or(id),
+                target,
+            ),
+            None => (id, leaf),
+        }
+    }
+
+    /// The climate-tree biome answer, before the region overlay. Kept separate
+    /// so `bioq_none` caches the vanilla leaf and the overlay stays a pure
+    /// post-pass on `(qx, qz)`.
+    fn biome_quart_vanilla(
+        &mut self,
+        qx: i32,
+        qy: i32,
+        qz: i32,
+        last: Option<u16>,
+    ) -> Option<(i64, u16)> {
         if self.preset == NoisePreset::End {
             let (cx, cz) = (qx.wrapping_mul(4) >> 4, qz.wrapping_mul(4) >> 4);
             let leaf = if i64::from(cx) * i64::from(cx) + i64::from(cz) * i64::from(cz) <= 4096 {
@@ -24366,5 +24985,280 @@ mod dim_biome_registry_tests {
         assert!(!builtin_dimension_spec(DimId::Overworld).expect("row").ultrawarm);
         assert!(builtin_dimension_spec(DimId::Nether).expect("row").ultrawarm);
         assert!(!builtin_dimension_spec(DimId::End).expect("row").ultrawarm);
+    }
+}
+
+/// W7: datapack worldgen overlay + TerraBlender-style region routing.
+#[cfg(all(test, megu_vanilla_data))]
+mod w7_worldgen_overlay_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    /// A `datapacks/<name>` fixture written into the *real* datapacks tree:
+    /// `Gen::load` resolves packs relative to the process cwd, and every other
+    /// worldgen fixture already assumes cwd is the manifest dir, so the pack
+    /// is added and removed in place instead of moving the cwd. The generator
+    /// snapshots everything it needs during `load`, so callers drop the
+    /// fixture as soon as the loads return. Both worldgen test locks are held
+    /// for the fixture's whole life so no sibling load can observe it.
+    struct W7Pack {
+        dir: PathBuf,
+    }
+
+    impl W7Pack {
+        fn create(name: &str) -> Self {
+            let dir = Path::new("datapacks").join(name);
+            assert!(!dir.exists(), "fixture pack {name} already exists");
+            std::fs::create_dir_all(&dir).unwrap();
+            Self { dir }
+        }
+
+        fn write(&self, rel: &str, body: &str) {
+            let file = self.dir.join(rel);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, body).unwrap();
+        }
+    }
+
+    impl std::ops::Drop for W7Pack {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    const LAVENDER_BIOME: &str = r#"{
+        "temperature": 0.8,
+        "downfall": 0.9,
+        "has_precipitation": true,
+        "precipitation": "rain",
+        "temperature_modifier": "none",
+        "effects": {
+            "sky_color": 8103167,
+            "fog_color": 12638463,
+            "water_color": 4159204,
+            "water_fog_color": 329011,
+            "grass_color": 8900331,
+            "foliage_color": 6975546
+        }
+    }"#;
+
+    /// `(biome_id, leaf)` answers over a fixed quart grid — the bit-exact
+    /// comparison surface for the vanilla-only invariant.
+    fn biome_grid(g: &mut Gen) -> Vec<(i32, i32, i32, i64, u16)> {
+        let mut out = Vec::new();
+        for qz in (-12..=12).step_by(3) {
+            for qx in (-12..=12).step_by(3) {
+                let qy = 32;
+                if let Some((id, leaf)) = g.biome_quart(qx, qy, qz, None) {
+                    out.push((qx, qy, qz, id, leaf));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn w7_overlay_empty_regions_leave_seed0_biomes_bit_identical() {
+        crate::test_support::require_vanilla_data();
+        let _gen_lock = lock_gen_for_tests();
+        let _guard = crate::test_support::global_world_test_guard();
+        // The datapacks tree exactly as the checkout ships it — whatever packs
+        // it carries are identical for both generators below.
+        let mut vanilla = Gen::load(0, crate::name_to_state).expect("vanilla gen");
+        let vanilla_grid = biome_grid(&mut vanilla);
+        assert!(vanilla.biome_region_overlay().is_empty());
+
+        // Same seed with a datapack that adds a custom biome but registers NO
+        // region: every biome answer must be bit-identical to the baseline.
+        let pack = W7Pack::create("w7_overlay_a");
+        pack.write(
+            "data/custompack/worldgen/biome/lavender_valley.json",
+            LAVENDER_BIOME,
+        );
+        let mut packed = Gen::load(0, crate::name_to_state).expect("packed gen");
+        drop(pack);
+        assert!(packed.biome_region_overlay().is_empty());
+        // The custom biome really did register as a leaf — the bit-identical
+        // answer below is not vacuous. The pack adds exactly one leaf on top of
+        // whatever the baseline generator carries.
+        let custom_leaf = packed
+            .biome_leaf_of_name("custompack:lavender_valley")
+            .expect("custom biome leaf registered");
+        assert_eq!(
+            packed.biome_name_of_leaf(custom_leaf).as_deref(),
+            Some("custompack:lavender_valley")
+        );
+        assert_eq!(packed.biome_names.len(), vanilla.biome_names.len() + 1);
+        let packed_grid = biome_grid(&mut packed);
+        assert_eq!(
+            vanilla_grid, packed_grid,
+            "an empty region overlay must not move a single biome answer"
+        );
+        // And the custom leaf resolves to its own dynamic wire id.
+        let custom_id = packed.biome_ids[custom_leaf as usize];
+        assert!(custom_id >= BIOME_DYNAMIC_BASE as i64);
+        assert_eq!(
+            biome_name_any(custom_id as usize).as_deref(),
+            Some("custompack:lavender_valley")
+        );
+    }
+
+    #[test]
+    fn w7_overlay_weighted_region_routes_cells_deterministically() {
+        crate::test_support::require_vanilla_data();
+        let _gen_lock = lock_gen_for_tests();
+        let _guard = crate::test_support::global_world_test_guard();
+
+        // Phase 1 — the datapack file path. The pack's `biome_region` file is
+        // parsed into the overlay at load; its override deliberately targets
+        // `minecraft:the_void`, a biome the Overworld climate tree can never
+        // answer, so the registered region is *inert*: it proves the file
+        // pipeline without being able to move any biome answer — including a
+        // sibling test's generator that loads while the fixture exists.
+        let pack = W7Pack::create("w7_overlay_b");
+        pack.write(
+            "data/custompack/worldgen/biome/lavender_valley.json",
+            LAVENDER_BIOME,
+        );
+        pack.write(
+            "data/custompack/worldgen/biome_region/valley.json",
+            r#"{"weight":3,"dimension":"minecraft:overworld","biomes":{"minecraft:the_void":"custompack:lavender_valley"}}"#,
+        );
+        let seed = 0u64;
+        let mut g = Gen::load(seed, crate::name_to_state).expect("region gen");
+        drop(pack);
+        {
+            let overlay = g.biome_region_overlay();
+            assert_eq!(overlay.regions().len(), 1);
+            let region = &overlay.regions()["custompack:valley"];
+            assert_eq!(region.weight, 3);
+            assert_eq!(region.dimension, "minecraft:overworld");
+            assert_eq!(
+                region.biome_overrides.get("minecraft:the_void").map(String::as_str),
+                Some("custompack:lavender_valley")
+            );
+        }
+        // Inert proof: with only the file region installed, every swept answer
+        // equals the vanilla tree answer bit-for-bit.
+        for qz in (-24..=24).step_by(6) {
+            for qx in (-24..=24).step_by(6) {
+                assert_eq!(
+                    g.biome_quart(qx, 32, qz, None),
+                    g.biome_quart_vanilla(qx, 32, qz, None),
+                    "an override that matches no vanilla biome must not move answers"
+                );
+            }
+        }
+
+        // Phase 2 — the routing contract. Install the same weighted region
+        // shape programmatically, now overriding the common overworld biomes
+        // onto the pack-registered `custompack:lavender_valley` leaf. This is
+        // the mod-adapter entry point (`install_biome_region_overlay`) and
+        // needs no pack files, so nothing here is visible to sibling tests.
+        let mut routing = BiomeRegionOverlay::default();
+        routing.add_region(WorldgenBiomeRegion {
+            mod_id: "custompack:valley".to_string(),
+            weight: 3,
+            dimension: "minecraft:overworld".to_string(),
+            biome_overrides: [
+                "minecraft:plains",
+                "minecraft:sunflower_plains",
+                "minecraft:forest",
+                "minecraft:birch_forest",
+                "minecraft:meadow",
+                "minecraft:cherry_grove",
+                "minecraft:flower_forest",
+                "minecraft:jungle",
+                "minecraft:sparse_jungle",
+                "minecraft:bamboo_jungle",
+                "minecraft:savanna",
+                "minecraft:savanna_plateau",
+                "minecraft:desert",
+                "minecraft:badlands",
+                "minecraft:wooded_badlands",
+            ]
+            .iter()
+            .map(|b| (b.to_string(), "custompack:lavender_valley".to_string()))
+            .collect(),
+        });
+        g.install_biome_region_overlay(routing.clone());
+        let overlay = routing;
+        let dim = "minecraft:overworld";
+
+        let mut custom_cells = 0usize;
+        let mut vanilla_cells = 0usize;
+        let mut mismatches = 0usize;
+        // A wide enough sweep that both buckets are certain to appear.
+        for qz in (-48..=48).step_by(4) {
+            for qx in (-48..=48).step_by(4) {
+                let qy = 32;
+                let Some((vid, vleaf)) = g.biome_quart_vanilla(qx, qy, qz, None) else {
+                    continue;
+                };
+                let vname = g.biome_names[vleaf as usize].clone();
+                let winner = overlay.winning_region_id(seed, dim, qx, qz);
+                let (gid, gleaf) = g.biome_quart(qx, qy, qz, None).expect("biome");
+                let gname = g
+                    .biome_names
+                    .get(gleaf as usize)
+                    .cloned()
+                    .unwrap_or_default();
+                let expected_name = overlay.resolve_biome_name(seed, dim, qx, qz, &vname);
+                // The overlay's own contract: a vanilla win returns the tree's
+                // answer bit-for-bit; a region win returns the override target
+                // when the pack registered it as a leaf.
+                let expected = if winner == VANILLA_REGION_MOD_ID
+                    || expected_name == vname.as_str()
+                {
+                    (vid, vleaf)
+                } else {
+                    match g.bleaf.get(expected_name) {
+                        Some(&leaf) => (
+                            g.biome_ids.get(leaf as usize).copied().unwrap_or(vid),
+                            leaf,
+                        ),
+                        None => (vid, vleaf),
+                    }
+                };
+                if (gid, gleaf) != expected {
+                    mismatches += 1;
+                }
+                if gname == "custompack:lavender_valley" {
+                    custom_cells += 1;
+                } else if winner == VANILLA_REGION_MOD_ID {
+                    vanilla_cells += 1;
+                }
+            }
+        }
+        assert_eq!(mismatches, 0, "overlay must match its own resolution contract");
+        assert!(custom_cells > 0, "the weighted region must route some cells");
+        assert!(vanilla_cells > 0, "the vanilla baseline must keep some cells");
+
+        // Determinism: a second, independently-loaded generator over the same
+        // pack contents plus the same installed overlay answers identically.
+        // The fixture takes a fresh pack directory name so the load cache keys
+        // differently and the second `Gen::load` really re-reads the packs
+        // instead of sharing `GenData`.
+        let pack = W7Pack::create("w7_overlay_c");
+        pack.write(
+            "data/custompack/worldgen/biome/lavender_valley.json",
+            LAVENDER_BIOME,
+        );
+        pack.write(
+            "data/custompack/worldgen/biome_region/valley.json",
+            r#"{"weight":3,"dimension":"minecraft:overworld","biomes":{"minecraft:the_void":"custompack:lavender_valley"}}"#,
+        );
+        let mut again = Gen::load(seed, crate::name_to_state).expect("second gen");
+        drop(pack);
+        again.install_biome_region_overlay(overlay);
+        for qz in (-48..=48).step_by(16) {
+            for qx in (-48..=48).step_by(16) {
+                assert_eq!(
+                    g.biome_quart(qx, 32, qz, None),
+                    again.biome_quart(qx, 32, qz, None),
+                    "region routing must be deterministic at ({qx},{qz})"
+                );
+            }
+        }
     }
 }
