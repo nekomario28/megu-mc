@@ -9912,12 +9912,12 @@ impl GpuRenderer {
                     },
                     count: None,
                 },
-                // Bindings 6-7 are the Vanilla 16x16 light map the terrain
-                // fragment stages sample with the per-vertex `(block, sky)`
-                // pair — fragment-only, the vertex stages never sample it.
+                // Bindings 6-7 are the Vanilla 16x16 light map. Terrain
+                // samples it in the vertex stage and interpolates the colour,
+                // while shaped/lit paths may still use it in fragments.
                 wgpu::BindGroupLayoutEntry {
                     binding: 6,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
                         view_dimension: wgpu::TextureViewDimension::D2,
@@ -9927,7 +9927,7 @@ impl GpuRenderer {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 7,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
