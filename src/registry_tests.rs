@@ -1291,17 +1291,17 @@ fn sky_light_reaches_sideways_through_an_opening() {
     // every other cave column's own sky is above its ceiling at 69.
     let mut floors = [69i32; 256];
     floors[(7 << 4) | 10] = 60;
-    let solid = |x: i32, y: i32, z: i32| -> u8 {
+    let solid = |x: i32, y: i32, z: i32| -> LightBlock {
         let (lx, lz) = (x.rem_euclid(16), z.rem_euclid(16));
         if lz == 8 {
-            return 15; // the wall
+            return LightBlock::new(15, 0); // the wall
         }
         let in_cave = lz == 7 && (6..=12).contains(&lx) && (61..=69).contains(&y);
         let ceiling = y == 69 && lz == 7 && lx != 10;
         if in_cave && !ceiling {
-            0
+            LightBlock::new(0, 0)
         } else {
-            15
+            LightBlock::new(15, 0)
         }
     };
     let spill = sky_spill(
@@ -1956,8 +1956,9 @@ fn p5_check_spill_scene(label: &str, solid: impl Fn(i32, i32, i32) -> bool) {
             0
         }
     };
+    let light_block = |x: i32, y: i32, z: i32| -> LightBlock { LightBlock::new(opacity(x, y, z), 0) };
 
-    let dense = sky_spill(DimId::Overworld, 0, 0, floor_of, opacity);
+    let dense = sky_spill(DimId::Overworld, 0, 0, floor_of, light_block);
     let sparse = p5_reference_sky_spill(0, 0, &floor_of, &opacity);
     // A scene that produced nothing would agree trivially, and one that produced only seeds
     // would never enter the BFS at all.
@@ -2289,6 +2290,7 @@ fn m3_p5_hot_path_ab_bench() {
         let floor_of =
             |x: i32, z: i32| -> i32 { floors[(((z & 15) as usize) << 4) | ((x & 15) as usize)] };
         let opacity = |x: i32, y: i32, z: i32| -> u8 { if scene(x, y, z) { 15 } else { 0 } };
+        let light_block = |x: i32, y: i32, z: i32| -> LightBlock { LightBlock::new(opacity(x, y, z), 0) };
         let mut cells = 0usize;
         let old_spill = time(Box::new(|| {
             let spill = p5_reference_sky_spill(0, 0, &floor_of, &opacity);
@@ -2298,7 +2300,7 @@ fn m3_p5_hot_path_ab_bench() {
         }));
         let new_spill = time(Box::new(|| {
             let mut out = sky_light_sections_from(0, 0, &floors);
-            sky_spill_apply(DimId::Overworld, 0, 0, floor_of, opacity, &mut out);
+            sky_spill_apply(DimId::Overworld, 0, 0, floor_of, light_block, &mut out);
             std::hint::black_box(&out);
         }));
         assert!(cells > 256, "{label}: the scene must spread, got {cells} cells");

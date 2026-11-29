@@ -454,7 +454,8 @@ fn call_hooks_wire(
     let wire = env.with_local_frame(8, |env| -> jni::errors::Result<String> {
         let result = env.call_static_method(hooks, method, signature, args)?;
         let encoded = JString::from(result.l()?);
-        Ok(env.get_string(&encoded)?.into())
+        let text: String = env.get_string(&encoded)?.into();
+        Ok(text)
     });
     wire.map_err(|error| java_error(env, error))
 }

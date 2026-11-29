@@ -9684,15 +9684,12 @@ mod world_mechanisms_tests {
     }
 
     fn objective(name: &str, criteria: ScoreboardCriteria) -> ScoreboardObjective {
+        let render_type = criteria.render_type();
         ScoreboardObjective {
             name: name.to_owned(),
             criteria,
             display_name: format!("{name} display"),
-            render_type: if criteria == ScoreboardCriteria::Health {
-                ScoreboardRenderType::Hearts
-            } else {
-                ScoreboardRenderType::Integer
-            },
+            render_type,
         }
     }
 
@@ -9765,7 +9762,7 @@ mod world_mechanisms_tests {
             ("totalKillCount", ScoreboardCriteria::TotalKillCount),
             ("health", ScoreboardCriteria::Health),
         ] {
-            assert_eq!(ScoreboardCriteria::parse(name), Some(criteria));
+            assert_eq!(ScoreboardCriteria::parse(name), Some(criteria.clone()));
             board.add_objective(objective(name, criteria)).unwrap();
         }
         assert_eq!(ScoreboardCriteria::parse("other"), None);

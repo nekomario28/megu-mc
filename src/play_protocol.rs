@@ -10080,7 +10080,7 @@ fn switch_client_dimension(
     *me.in_portal.lock().unwrap_or_else(|e| e.into_inner()) = false;
     *me.fall_from.lock().unwrap_or_else(|e| e.into_inner()) = target.1;
     *ack = ChunkFeedback::new(VANILLA_SEED_CHUNKS_PER_TICK);
-    connection_limits::set_chunk_feedback_window(ack, window_batch(view));
+    connection_limits::set_chunk_feedback_window(&mut ack, window_batch(view));
     let gm = *me.gm.lock().unwrap_or_else(|e| e.into_inner());
     let mut rp = spawn_info_dim(new_dim, gm);
     rp.push(0x03); // data_kept: keep inventory and attributes across the move
@@ -14492,7 +14492,7 @@ fn rbs_write_shapeless(json: &J, out: &mut Vec<u8>) -> Option<()> {
 /// The shared `czm` SimpleCookingSerializer payload: group, category,
 /// ingredient, result, experience (f32 BE), cooking time — the codec's
 /// `cookingtime` default is 200 for every kind.
-fn rbs_write_cooking(json: &J, out: &mut Vec<u8>) -> Option<()> {
+fn rbs_wire_write_cooking(json: &J, out: &mut Vec<u8>) -> Option<()> {
     write_str(out, &dpj_str(json, "group"));
     write_varint(out, i64::from(rbs_cooking_category(json)));
     let ingredient = json.get("ingredient")?;
@@ -14564,7 +14564,7 @@ fn rbs_encode_recipe(body: &str) -> Option<(i32, Vec<u8>)> {
         "crafting_shaped" => rbs_write_shaped(&json, &mut payload)?,
         "crafting_shapeless" => rbs_write_shapeless(&json, &mut payload)?,
         "smelting" | "blasting" | "smoking" | "campfire_cooking" => {
-            rbs_write_cooking(&json, &mut payload)?
+            rbs_wire_write_cooking(&json, &mut payload)?
         }
         "stonecutting" => rbs_write_stonecutting(&json, &mut payload)?,
         "smithing_transform" | "smithing" => rbs_write_smithing(&json, true, &mut payload)?,
@@ -14593,7 +14593,7 @@ fn rbs_recipe_id(path: &str) -> Option<String> {
 fn datapack_recipe_file_entries(base: &std::path::Path) -> Vec<(String, String)> {
     let mut files = Vec::new();
     let Ok(namespaces) = std::fs::read_dir(base.join("data")) else {
-        return files;
+        return Vec::new();
     };
     for ns in namespaces.flatten() {
         let Ok(ns_type) = ns.file_type() else {

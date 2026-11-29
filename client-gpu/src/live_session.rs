@@ -5714,6 +5714,7 @@ impl LiveSession {
                 continue;
             };
             let mut cells = 0usize;
+            let mut column_cache = None;
             for sz in scan.min[2]..=scan.max[2] {
                 for sx in scan.min[0]..=scan.max[0] {
                     for sy in scan.min[1]..=scan.max[1] {
@@ -5725,7 +5726,12 @@ impl LiveSession {
                         // `renderShadowPart`: `pos.down()` supplies the
                         // block state; `pos` (the scan cell) supplies the
                         // light query and the quad's Y.
-                        let Some(state) = self.world.get_block_state(sx, sy - 1, sz) else {
+                        let Some(state) = self.world.get_block_state_column_cached(
+                            sx,
+                            sy - 1,
+                            sz,
+                            &mut column_cache,
+                        ) else {
                             continue;
                         };
                         if state == 0 {

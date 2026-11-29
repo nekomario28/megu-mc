@@ -11076,7 +11076,7 @@ fn perf_sky_floors_fast_matches_reference_cell_for_cell() {
     let dug_y = height_at_dim(dim, 4, 5) - 1;
     set_block_dim(dim, 4, dug_y, 5, 0);
 
-    let op = |x: i32, y: i32, z: i32| opacity_windowed_dim(dim, x, y, z);
+    let op = |x: i32, y: i32, z: i32| light_block_windowed_dim(dim, x, y, z);
 
     // Reference: the same function with the snapshot disabled — every cell resolves
     // through the live section-store/band/overlay/worldgen chain, exactly as before

@@ -2866,7 +2866,7 @@ fn map_pixel_with(facts: Option<&MapColorFacts>, packed: u8) -> [u8; 4] {
     let Some(facts) = facts else {
         return [0; 4];
     };
-    let Some(Some(&rgb)) = facts.material_rgb.get(usize::from(packed >> 2)) else {
+    let Some(&Some(rgb)) = facts.material_rgb.get(usize::from(packed >> 2)) else {
         return [0; 4];
     };
     if rgb == 0 {
@@ -4185,6 +4185,20 @@ impl WorldState {
     }
 
     pub fn get_block_state(&self, x: i32, y: i32, z: i32) -> Option<u32> {
+        let mut cached = None;
+        self.get_block_state_column_cached(x, y, z, &mut cached)
+    }
+
+    /// Block state at `(x, y, z)`, reusing the last looked-up chunk column so
+    /// tight 3D scans (such as entity shadow projection) avoid repeating the
+    /// column `HashMap` lookup on every cell.
+    pub fn get_block_state_column_cached<'a>(
+        &'a self,
+        x: i32,
+        y: i32,
+        z: i32,
+        cached: &mut Option<((i32, i32), &'a ChunkColumn)>,
+    ) -> Option<u32> {
         // `min_y`/`height` come from server-sent dimension_type NBT and may
         // be any i32; widen before adding so hostile values cannot overflow.
         let min_y = i64::from(self.dimension.min_y);
@@ -4195,7 +4209,14 @@ impl WorldState {
         }
         let cx = x.div_euclid(16);
         let cz = z.div_euclid(16);
-        let col = self.columns.get(&(cx, cz))?;
+        let col = match *cached {
+            Some(((ccx, ccz), col)) if ccx == cx && ccz == cz => col,
+            _ => {
+                let col = self.columns.get(&(cx, cz))?;
+                *cached = Some(((cx, cz), col));
+                col
+            }
+        };
         let sec_idx = ((y - min_y) / 16) as usize;
         let sec = col.sections.get(sec_idx)?;
         let idx = section_index(

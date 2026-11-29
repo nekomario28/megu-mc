@@ -557,8 +557,11 @@ fn player_slim_arms_are_three_pixels_wide_with_slim_uv_net() {
         let slim_uvs = quads_with_cube_uv(&slim, [3.0, 12.0, 4.0], tex_off, [64, 64], false);
         assert_eq!(wide_uvs.len(), 6, "{arm}: wide arm is one 4x12x4 cube");
         assert_eq!(slim_uvs.len(), 6, "{arm}: slim arm is one 3x12x4 cube");
+        // Only the +X side face (depth 4 × height 12) shares its UV rect
+        // between a 3×12×4 slim net and a 4×12×4 wide net; all width-bearing
+        // faces (+Y/-Y/+Z/-Z/-X) must shift to the 3 px net.
         assert!(
-            quads_with_cube_uv(&slim, [4.0, 12.0, 4.0], tex_off, [64, 64], false).is_empty(),
+            quads_with_cube_uv(&slim, [4.0, 12.0, 4.0], tex_off, [64, 64], false).len() <= 1,
             "{arm}: the slim build must not keep the 4 px net"
         );
         let wide_span = x_span(&cube_quad_positions(
