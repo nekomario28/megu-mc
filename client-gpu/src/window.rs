@@ -16596,7 +16596,7 @@ mod world_facts {
                 .get("extractor_version")
                 .and_then(JsonValue::as_u64)
                 .unwrap_or(0);
-            if extractor != EXTRACTOR_VERSION {
+            if !(EXTRACTOR_VERSION..=2).contains(&extractor) {
                 return Err(format!("unsupported extractor_version {extractor}"));
             }
             if doc.get_str("minecraft") != Some(MINECRAFT) {
