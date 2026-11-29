@@ -15750,6 +15750,15 @@ fn potion_instant_health(
     ))
 }
 
+/// The Absorption effect's heart grant (`4.0 * (amplifier + 1)`) is a floor,
+/// not an overwrite: a weaker apple must never shrink a higher pool an
+/// enchanted apple or a totem already left behind.
+fn grant_absorption_floor(c: &Client, amp: i32) {
+    let grant = (amp + 1) as f32 * 4.0;
+    let mut absorb = c.absorb.lock().unwrap_or_else(|e| e.into_inner());
+    *absorb = (*absorb).max(grant);
+}
+
 fn potion_apply_instant(c: &Client, kind: PotionKind, scale: f32) {
     // A player is never in `#minecraft:undead`, so the pair never inverts here.
     let Some(amount) = potion_instant_health(kind, false, scale) else {
@@ -15760,20 +15769,11 @@ fn potion_apply_instant(c: &Client, kind: PotionKind, scale: f32) {
     if scaled.abs() < 0.5 {
         return;
     }
-    let now = {
-        let mut hp = c.hp.lock().unwrap_or_else(|e| e.into_inner());
-        if scaled > 0.0 {
-            *hp = (*hp + scaled).min(20.0);
-        } else {
-            *hp = (*hp + scaled).max(0.0);
-        }
-        *hp
-    };
-    let _ = send_packet(
-        &mut c.sock.lock().unwrap_or_else(|e| e.into_inner()),
-        0x5d,
-        health_pkt_c(now, c),
-    );
+    // `HealOrHarmMobEffect`: heal through `LivingEntity.heal` (Health-Boost
+    // cap, no revive) or hurt through `indirect_magic` — the unified pipeline
+    // owns invulnerability, Absorption, Resistance/EPF, the totem check and
+    // the hurt/health/Damage-Event packets.
+    apply_signed_health_delta(c, scaled);
 }
 
 fn potion_apply_to_player(c: &Client, kind: PotionKind, duration_scale: f32, instant_scale: f32) {
@@ -17003,7 +17003,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                         });
                     }
                     if eid2 == 21 {
-                        *me.absorb.lock().unwrap_or_else(|e| e.into_inner()) = (amp + 1) as f32 * 4.0;
+                        grant_absorption_floor(me, amp);
                     }
                     let pk = entity_effect_pkt(me.eid, eid2, amp, ticks);
                     let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x76, pk.clone());
@@ -25006,17 +25006,80 @@ mod jukebox_song_table_and_potion_anvil_wiring_tests {
     fn instant_potion_application_matches_the_delegated_amounts() {
         let (client, _receiver) = crate::effect_tests::client_pair();
         let hp = || *client.hp.lock().unwrap_or_else(|e| e.into_inner());
+        // Instant damage goes through `hurt`, so each application must clear
+        // the invulnerability window the previous one opened — the same
+        // `invulnerableTime`/`lastHurt` pair vanilla ticks down.
+        let fresh_window = || {
+            *client
+                .invulnerable
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = 0;
+            *client.last_hurt.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
+        };
         potion_apply_instant(&client, PotionKind::Healing, 1.0);
         assert_eq!(hp(), 20.0, "a full bar clamps instant health");
         *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 10.0;
         potion_apply_instant(&client, PotionKind::Healing, 1.0);
         assert_eq!(hp(), 14.0);
+        fresh_window();
         potion_apply_instant(&client, PotionKind::StrongHarming, 0.5);
         assert_eq!(hp(), 8.0, "half proximity lands half of the 12 damage");
+        fresh_window();
         potion_apply_instant(&client, PotionKind::StrongHarming, 1.0);
         assert_eq!(hp(), 0.0, "instant damage clamps at zero");
+        // `LivingEntity.heal` is gated on `isAlive`: a dead player does not
+        // come back from a splash of healing.
         potion_apply_instant(&client, PotionKind::StrongHealing, 1.0);
-        assert_eq!(hp(), 8.0);
+        assert_eq!(hp(), 0.0, "a dead player cannot be healed back");
+        *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 4.0;
+        fresh_window();
+        potion_apply_instant(&client, PotionKind::StrongHealing, 1.0);
+        assert_eq!(hp(), 12.0, "strong healing restores 4 << 1 = 8");
+    }
+
+    /// `LivingEntity.heal` caps at `getMaxHealth()`, which includes the
+    /// Health Boost attribute bonus — the old flat `.min(20.0)` truncated a
+    /// boosted player back to the base bar.
+    #[test]
+    fn instant_health_potion_heals_past_twenty_with_health_boost() {
+        let _guard = crate::world_guard();
+        let (client, _receiver) = crate::effect_tests::client_pair();
+        set_effect_max_health_bonus(&client.name, 8.0);
+        *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 18.0;
+        potion_apply_instant(&client, PotionKind::Healing, 1.0);
+        assert_eq!(
+            *client.hp.lock().unwrap_or_else(|e| e.into_inner()),
+            22.0,
+            "18 + 4 under a boosted max of 28"
+        );
+        set_effect_max_health_bonus(&client.name, 0.0);
+    }
+
+    /// The Absorption heart grant is a floor: a plain golden apple (4 hearts)
+    /// must never shrink the pool an enchanted apple (12+) or a totem left.
+    #[test]
+    fn golden_apple_absorption_grant_never_shrinks_the_pool() {
+        let _guard = crate::world_guard();
+        let (client, _receiver) = crate::effect_tests::client_pair();
+        *client.absorb.lock().unwrap_or_else(|e| e.into_inner()) = 12.0;
+        grant_absorption_floor(&client, 0);
+        assert_eq!(
+            *client.absorb.lock().unwrap_or_else(|e| e.into_inner()),
+            12.0,
+            "a 4-heart apple cannot shrink a 12-heart pool"
+        );
+        grant_absorption_floor(&client, 2);
+        assert_eq!(
+            *client.absorb.lock().unwrap_or_else(|e| e.into_inner()),
+            12.0,
+            "an equal grant changes nothing"
+        );
+        grant_absorption_floor(&client, 3);
+        assert_eq!(
+            *client.absorb.lock().unwrap_or_else(|e| e.into_inner()),
+            16.0,
+            "a stronger apple still raises the pool"
+        );
     }
 
     /// `AnvilMenu#createResult` keeps the cost of a refused repair, and the sync

@@ -3054,7 +3054,7 @@ fn trident_restore(c: &Arc<Client>, item: i64, comps: &Comps) {
 }
 // vanilla hurtArmor: each worn piece pays max(1, floor(raw/4)); each
 // piece rolls its own Unbreaking. Returns slots that broke (for resync).
-fn damage_armor(me: &Arc<Client>, raw_dmg: f32) {
+fn damage_armor(me: &Client, raw_dmg: f32) {
     let per = (raw_dmg / 4.0).floor().max(1.0) as i64;
     let mut broke = false;
     {
@@ -6911,7 +6911,7 @@ fn damage_event_packet(victim_eid: i32, source: &DamageSource<'_>) -> Option<Vec
 
 /// Send the Damage Event to the victim and every same-dimension client already
 /// tracking the victim entity (vanilla's `broadcast` to entity trackers).
-fn broadcast_damage_event(victim: &Arc<Client>, source: &DamageSource<'_>) {
+fn broadcast_damage_event(victim: &Client, source: &DamageSource<'_>) {
     let dim = *lk(&victim.dim);
     let victim_eid = victim.eid;
     for viewer in client_snapshot() {
@@ -7351,25 +7351,50 @@ fn player_mechanism_sessions() -> &'static LockedMap<i32, PlayerMechanismSession
     SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// `LivingEntity.onClimbable` (`btn.p_`, offsets 0–69) for a player: not a
+/// spectator, the feet block in `#minecraft:climbable`, or the trapdoor arm —
+/// an open trapdoor at the feet with `Blocks.LADDER` (`dga.cO`) directly
+/// below whose `facing` equals the trapdoor's.
+fn player_on_climbable_dim(c: &Client, x: f64, y: f64, z: f64) -> bool {
+    if *lk(&c.gm) == 3 {
+        return false;
+    }
+    let dim = *lk(&c.dim);
+    let (bx, by, bz) = (x.floor() as i32, y.floor() as i32, z.floor() as i32);
+    let Some(reg) = crate::block_registry::breg() else {
+        return false;
+    };
+    let st = block_at_cached_dim(dim, bx, by, bz);
+    if reg.in_tag(st, "minecraft:climbable") {
+        return true;
+    }
+    if !reg.name_of(st).ends_with("_trapdoor")
+        || reg.get_prop(st, "open").as_deref() != Some("true")
+    {
+        return false;
+    }
+    let facing = reg.get_prop(st, "facing");
+    let below = block_at_cached_dim(dim, bx, by - 1, bz);
+    reg.name_of(below) == "minecraft:ladder"
+        && facing.is_some()
+        && reg.get_prop(below, "facing") == facing
+}
+
+/// `ServerPlayer.checkMovementStatistics` (`aqv.b(DDD)`, offsets 0–452) for
+/// one client per tick. Vanilla returns early for passengers and for
+/// `didNotMove` (every delta exactly `0.0`), then picks exactly one arm:
+/// `isSwimming` / `isEyeInFluid(WATER)` / `isInWater` charge
+/// `0.01 * round(dist * 100) * 0.01` (3-D for the first two, horizontal for
+/// water-walking), the on-ground arm charges `0.1 * cm * 0.01` only while
+/// sprinting — crouching and walking literally multiply by `0.0` — and
+/// climbing, fall-flying and ordinary flight charge nothing at all. Stats
+/// (`awardStat`) have no counterpart here; only the exhaustion arm matters.
 fn player_movement_exhaustion(c: &Client, (x, y, z): (f64, f64, f64)) -> f32 {
     // Once per client per tick, before the health lock is taken downstream:
     // keep the equipment attribute view attr_of reports current.
     refresh_equip_attrs(c);
-    let (last_x, _, last_z) = std::mem::replace(&mut *lk(&c.lastp), (x, y, z));
-    let distance = (x - last_x).hypot(z - last_z);
-    let movement = if distance >= 10.0 {
-        0.0
-    } else if *lk(&c.sprinting) {
-        distance as f32 * 0.1
-    } else if *lk(&c.sneaking) {
-        // Vanilla `generic.sneaking_speed` (Swift Sneak, id 37): the sneak
-        // crawl rises from 0.3 by 0.15 per level (cap 1.0). Exhaustion tracks
-        // the distance covered, normalized on the 0.3 base crawl so an
-        // unenchanted sneak accrues exactly what it did before.
-        distance as f32 * 0.005 * sneak_movement_speed_multiplier(c) / 0.3
-    } else {
-        0.0
-    };
+    let (lx, ly, lz) = std::mem::replace(&mut *lk(&c.lastp), (x, y, z));
+    let (dx, dy, dz) = (x - lx, y - ly, z - lz);
     // Vanilla per-tick enchant consumers that ride the movement hook:
     // Frost Walker's `onEntityMoved` freeze around grounded feet and the
     // fishing rod's Lure / Luck of the Sea on the owner's live bobber.
@@ -7379,6 +7404,40 @@ fn player_movement_exhaustion(c: &Client, (x, y, z): (f64, f64, f64)) -> f32 {
         .iter()
         .find(|effect| effect.id == HUNGER_EFFECT)
         .map_or(0.0, |effect| 0.005 * (effect.amp as f32 + 1.0));
+    let mut movement = 0.0f32;
+    if (dx != 0.0 || dy != 0.0 || dz != 0.0) && vehicle_of(c.eid).is_none() {
+        let dim = *lk(&c.dim);
+        let sneaking = *lk(&c.sneaking);
+        let fall_fly = *lk(&c.fall_fly);
+        let aabb = player_bounding_box(x, y, z, sneaking, fall_fly);
+        // `Player.updateSwimming`: the swim flag is `isSprinting && isInWater`.
+        let swimming =
+            *lk(&c.sprinting) && aabb_in_water_dim(dim, aabb);
+        let cm3 = ((dx * dx + dy * dy + dz * dz).sqrt() * 100.0).round() as i32;
+        let cm2 = ((dx * dx + dz * dz).sqrt() * 100.0).round() as i32;
+        if swimming || eye_in_fluid_with(
+            x,
+            y,
+            z,
+            player_eye_height(sneaking, fall_fly),
+            EntityFluidKind::Water,
+            &|bx, by, bz| block_at_cached_dim(dim, bx, by, bz),
+        ) {
+            // isSwimming and isEyeInFluid(WATER) share the 3-D distance arm.
+            if cm3 > 0 {
+                movement = 0.01 * cm3 as f32 * 0.01;
+            }
+        } else if aabb_in_water_dim(dim, aabb) {
+            if cm2 > 0 {
+                movement = 0.01 * cm2 as f32 * 0.01;
+            }
+        } else if !player_on_climbable_dim(c, x, y, z) {
+            let on_ground = lk(&c.pos).5;
+            if on_ground && cm2 > 0 && *lk(&c.sprinting) {
+                movement = 0.1 * cm2 as f32 * 0.01;
+            }
+        }
+    }
     movement + hunger * GAME_TICKS_PER_TICK as f32
 }
 
@@ -7422,7 +7481,19 @@ fn tick_player_food(c: &Client, hp: &mut f32, max_hp: f32, exhaustion: f32, t: u
         match data.tick(*hp, max_hp, difficulty, natural_regeneration) {
             FoodTick::Heal(amount) => *hp = (*hp + amount).min(max_hp),
             FoodTick::Starve => {
-                *hp = (*hp - 1.0).max(0.0);
+                // `FoodData.starve` → `player.hurt(damageSources().starve(),
+                // 1.0)`: the same typed pipeline under the caller-held hp
+                // lock. `starve` is not `bypasses_invulnerability`, so the
+                // hurt window still applies.
+                let source = DamageSource::new("starve");
+                let flags = damage_source_flags(&source);
+                if let Some((accepted, _)) = damage_after_invulnerability_typed(
+                    c,
+                    1.0,
+                    flags.bypasses_invulnerability,
+                ) {
+                    player_hurt_apply_locked(c, hp, accepted, &source, Some(1.0), &mut data);
+                }
             }
             FoodTick::None => {}
         }
@@ -7610,13 +7681,109 @@ fn hurt_absorb(c: &Client, dmg: f32) -> f32 {
     r
 }
 
+/// `DamageType.exhaustion` for the 1.21.1 registry, pinned from the vanilla
+/// jar's `data/minecraft/damage_type/*.json` (47 entries; `/tmp/dt1211` dump of
+/// `megu-1.21.1.jar`). `datapack_damage_type` only answers ids a loaded pack
+/// ships — the generated `datapacks/vanilla` carries no `damage_type` entries
+/// yet — so a `None` falls back here, the same pinned-file convention the
+/// `DT_*` tag tables in `teams_and_commands.rs` already use. `ender_pearl`
+/// reads as `fall` through `dt_legacy_id` before lookup.
+const VANILLA_DAMAGE_TYPE_EXHAUSTION: &[(&str, f64)] = &[
+    ("arrow", 0.1),
+    ("bad_respawn_point", 0.1),
+    ("cactus", 0.1),
+    ("campfire", 0.1),
+    ("cramming", 0.0),
+    ("dragon_breath", 0.0),
+    ("drown", 0.0),
+    ("dry_out", 0.1),
+    ("explosion", 0.1),
+    ("fall", 0.0),
+    ("falling_anvil", 0.1),
+    ("falling_block", 0.1),
+    ("falling_stalactite", 0.1),
+    ("fireball", 0.1),
+    ("fireworks", 0.1),
+    ("fly_into_wall", 0.0),
+    ("freeze", 0.0),
+    ("generic", 0.0),
+    ("generic_kill", 0.0),
+    ("hot_floor", 0.1),
+    ("in_fire", 0.1),
+    ("in_wall", 0.0),
+    ("indirect_magic", 0.0),
+    ("lava", 0.1),
+    ("lightning_bolt", 0.1),
+    ("magic", 0.0),
+    ("mob_attack", 0.1),
+    ("mob_attack_no_aggro", 0.1),
+    ("mob_projectile", 0.1),
+    ("on_fire", 0.0),
+    ("out_of_world", 0.0),
+    ("outside_border", 0.0),
+    ("player_attack", 0.1),
+    ("player_explosion", 0.1),
+    ("sonic_boom", 0.0),
+    ("spit", 0.1),
+    ("stalagmite", 0.0),
+    ("starve", 0.0),
+    ("sting", 0.1),
+    ("sweet_berry_bush", 0.1),
+    ("thorns", 0.1),
+    ("thrown", 0.1),
+    ("trident", 0.1),
+    ("unattributed_fireball", 0.1),
+    ("wind_charge", 0.1),
+    ("wither", 0.0),
+    ("wither_skull", 0.1),
+];
+
+/// `DamageSource.getFoodExhaustion()`: the type's datapack `exhaustion` field
+/// when a pack ships one, else the pinned 1.21.1 registry value. `None` only
+/// for ids no vanilla entry or pack defines (a `/damage` typo the registry
+/// check already refuses upstream).
+fn damage_type_exhaustion(damage_type: &str) -> Option<f64> {
+    let ty = dt_legacy_id(damage_type.trim_start_matches("minecraft:"));
+    if let Some(profile) = datapack_damage_type(ty) {
+        return Some(profile.exhaustion);
+    }
+    VANILLA_DAMAGE_TYPE_EXHAUSTION
+        .iter()
+        .find(|(name, _)| *name == ty)
+        .map(|(_, exhaustion)| *exhaustion)
+}
+
+/// `LivingEntity.actuallyHurt`'s hp write and the `causeFoodExhaustion`
+/// charge beside it (`btn.f` offsets 85–97): the post-mitigation `taken`
+/// amount first drains the Absorption pool through `hurt_absorb`, and only a
+/// nonzero remainder — vanilla's `f2` — reaches `setHealth` and pays the
+/// source's `getFoodExhaustion()`. Returns the post-write hp and the
+/// exhaustion amount; the caller adds it to *its* FoodData accumulator —
+/// `walk_acc` outside the food tick, the in-flight `FoodData` inside it —
+/// because `tick_player_food` already holds the `walk_acc` lock.
+fn player_hurt_hp_write(
+    c: &Client,
+    h: &mut f32,
+    taken: f32,
+    source: &DamageSource<'_>,
+) -> (f32, f32) {
+    let hp_damage = hurt_absorb(c, taken);
+    *h = (*h - hp_damage).max(0.0);
+    let exhaustion = if hp_damage > 0.0 {
+        damage_type_exhaustion(source.damage_type).unwrap_or(0.0) as f32
+    } else {
+        0.0
+    };
+    (*h, exhaustion)
+}
+
 /// The shared tail of a player hurt: the typed source's armor/enchantment
 /// mitigation, absorption, the hp write, the source-gated totem check, armor
 /// wear, the hurt/health packets to the victim's own socket and the protocol
 /// Damage Event to the victim and its trackers. `armor_basis` is the
 /// `hurtArmor` amount (`None` skips wear). Returns the post-totem hp.
 fn player_hurt_apply(
-    c: &Arc<Client>,
+    c: &Client,
     accepted: f32,
     source: &DamageSource<'_>,
     armor_basis: Option<f32>,
@@ -7624,14 +7791,19 @@ fn player_hurt_apply(
     let taken = damage_source_mitigated(c, accepted, source);
     let flags = damage_source_flags(source);
     let mut h = lk(&c.hp);
-    *h = (*h - hurt_absorb(c, taken)).max(0.0);
-    if *h <= 0.0 {
+    let (mut hh, exhaustion) = player_hurt_hp_write(c, &mut h, taken, source);
+    if exhaustion > 0.0 {
+        // `FoodData.addExhaustion` caps the accumulator at 40.
+        let mut acc = lk(&c.walk_acc);
+        *acc = (*acc + f64::from(exhaustion)).min(40.0);
+    }
+    if hh <= 0.0 {
         drop(h);
         let kind = damage_source_totem_kind(c, source);
         let _ = try_trigger_totem_of_undying(c, 0.0, kind);
         h = lk(&c.hp);
+        hh = *h;
     }
-    let hh = *h;
     drop(h);
     if let Some(raw) = armor_basis {
         if !flags.bypasses_armor {
@@ -7646,13 +7818,95 @@ fn player_hurt_apply(
     hh
 }
 
+/// `player_hurt_apply` for a caller already holding the `hp` lock — the food
+/// tick's starvation arm. Same mitigation, absorption and damage-type
+/// exhaustion through the held guard, then the same hurt/health/Damage-Event
+/// tail. The totem gate cannot run under the held lock
+/// (`try_trigger_totem_of_undying` re-locks `hp`), so a lethal hit leaves
+/// `hp` at 0 for the caller's post-tick `totem_check`, which reproduces the
+/// `Ordinary` kind `starve` resolves to.
+fn player_hurt_apply_locked(
+    c: &Client,
+    hp: &mut f32,
+    accepted: f32,
+    source: &DamageSource<'_>,
+    armor_basis: Option<f32>,
+    food: &mut FoodData,
+) -> f32 {
+    let taken = damage_source_mitigated(c, accepted, source);
+    let flags = damage_source_flags(source);
+    let (hh, exhaustion) = player_hurt_hp_write(c, hp, taken, source);
+    // The caller's in-flight `FoodData` is the accumulator vanilla's
+    // `causeFoodExhaustion` writes; `walk_acc` is already locked here.
+    food.add_exhaustion(exhaustion);
+    if let Some(raw) = armor_basis {
+        if !flags.bypasses_armor {
+            damage_armor(c, raw);
+        }
+    }
+    if let Ok(mut w) = c.sock.lock() {
+        let _ = send_packet(&mut w, 0x24, hurt_anim(c.eid));
+        // `health_pkt_c` would re-lock `food`/`sat`, which the caller holds.
+        let _ = send_packet(
+            &mut w,
+            0x5d,
+            health_pkt(hh, food.food_level, food.saturation),
+        );
+    }
+    broadcast_damage_event(c, source);
+    hh
+}
+
+/// `HealOrHarmMobEffect.applyInstantenousEffect`'s player half, shared by
+/// instant potions and `/effect give`: a positive amount heals through
+/// `LivingEntity.heal` — dead players do not heal and the cap is
+/// `getMaxHealth()` with the Health Boost bonus — while a negative amount
+/// hurts through `indirect_magic`, so the unified pipeline owns the
+/// invulnerability window, Absorption, Resistance/EPF, the totem check and
+/// the hurt/health/Damage-Event packets a raw `hp -=` skipped.
+pub(crate) fn apply_signed_health_delta(c: &Client, delta: f32) {
+    if delta > 0.0 {
+        let mh = max_hp_of(&c.name);
+        let now = {
+            let mut hp = c.hp.lock().unwrap_or_else(|e| e.into_inner());
+            if *hp <= 0.0 {
+                return;
+            }
+            *hp = (*hp + delta).min(mh);
+            *hp
+        };
+        let _ = send_packet(
+            &mut c.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            0x5d,
+            health_pkt_c(now, c),
+        );
+    } else {
+        live_typed_damage(c, -delta, "indirect_magic");
+    }
+}
+
+/// The typed `LivingEntity.hurt` pipeline shared by environmental and
+/// non-environmental sources (instant potions, typed `/damage`-style hits):
+/// the invulnerability window unless the source bypasses it, then
+/// `player_hurt_apply` — armor/enchantment mitigation, absorption, the hp
+/// write, the source-gated totem check, hurt + health packets and the Damage
+/// Event. Returns the post-totem hp, or `None` when the invulnerability
+/// window rejected the hit. Callers must not hold the `hp` lock.
+pub(crate) fn live_typed_damage(c: &Client, raw: f32, damage_type: &str) -> Option<f32> {
+    let source = DamageSource::new(damage_type);
+    let flags = damage_source_flags(&source);
+    let (accepted, _) =
+        damage_after_invulnerability_typed(c, raw, flags.bypasses_invulnerability)?;
+    Some(player_hurt_apply(c, accepted, &source, Some(raw)))
+}
+
 /// Environmental `LivingEntity.baseTick` damage (drowning, lava, standing fire,
 /// freezing, void, suffocation and contact hazards): the same typed pipeline
 /// as combat — the invulnerability window, armor/enchantment mitigation, the
 /// source-gated totem check, hurt + health packets and the Damage Event.
 /// Returns the post-totem hp, or `None` when the invulnerability window
 /// rejected the hit. Callers must not hold the `hp` lock.
-pub(crate) fn live_env_damage(c: &Arc<Client>, raw: f32, damage_type: &str) -> Option<f32> {
+pub(crate) fn live_env_damage(c: &Client, raw: f32, damage_type: &str) -> Option<f32> {
     // `Entity.checkBelowWorld` gates the void arm on the falling entity's own
     // dimension: below `min_y - 64` only. The caller's cheap `y < -64` pre-test
     // is the shared lower bound of the three vanilla dimensions, so the exact
@@ -7663,11 +7917,7 @@ pub(crate) fn live_env_damage(c: &Arc<Client>, raw: f32, damage_type: &str) -> O
             return None;
         }
     }
-    let source = DamageSource::new(damage_type);
-    let flags = damage_source_flags(&source);
-    let (accepted, _) =
-        damage_after_invulnerability_typed(c, raw, flags.bypasses_invulnerability)?;
-    Some(player_hurt_apply(c, accepted, &source, Some(raw)))
+    live_typed_damage(c, raw, damage_type)
 }
 
 // entity attributes: p:<player-name> persistent | e:<eid> transient
@@ -7710,6 +7960,63 @@ const ATTR_KEY_NAMES: [&str; 31] = [
     "minecraft:player.sweeping_damage_ratio",
     "minecraft:generic.water_movement_efficiency",
 ];
+
+/// One vanilla attribute registry row: `(defaultValue, minValue, maxValue)`
+/// exactly as the `Attributes` clinit (`buw`) builds each `RangedAttribute`.
+/// Vanilla attributes are code-registered, not datapack data, so the pinned
+/// jar table is the authoritative source; the row order mirrors
+/// `ATTR_KEY_NAMES` (the registry's own declaration order, fields `a`..`E`).
+#[derive(Clone, Copy)]
+struct VanillaAttrSpec {
+    default: f64,
+    min: f64,
+    max: f64,
+}
+
+/// `buw.<clinit>`: `generic.armor` … `generic.water_movement_efficiency`.
+/// `buy.<init>(desc, default, min, max)`; `buy.a(Z)` (`setSyncable`) does not
+/// change the value or range. `minecraft:` prefix stripped for lookup.
+const VANILLA_ATTR_SPECS: [(&str, f64, f64, f64); 31] = [
+    ("generic.armor", 0.0, 0.0, 30.0),
+    ("generic.armor_toughness", 0.0, 0.0, 20.0),
+    ("generic.attack_damage", 2.0, 0.0, 2048.0),
+    ("generic.attack_knockback", 0.0, 0.0, 5.0),
+    ("generic.attack_speed", 4.0, 0.0, 1024.0),
+    ("player.block_break_speed", 1.0, 0.0, 1024.0),
+    ("player.block_interaction_range", 4.5, 0.0, 64.0),
+    ("generic.burning_time", 1.0, 0.0, 1024.0),
+    ("generic.explosion_knockback_resistance", 0.0, 0.0, 1.0),
+    ("player.entity_interaction_range", 3.0, 0.0, 64.0),
+    ("generic.fall_damage_multiplier", 1.0, 0.0, 100.0),
+    ("generic.flying_speed", 0.4, 0.0, 1024.0),
+    ("generic.follow_range", 32.0, 0.0, 2048.0),
+    ("generic.gravity", 0.08, -1.0, 1.0),
+    ("generic.jump_strength", 0.41999998688697815, 0.0, 32.0),
+    ("generic.knockback_resistance", 0.0, 0.0, 1.0),
+    ("generic.luck", 0.0, -1024.0, 1024.0),
+    ("generic.max_absorption", 0.0, 0.0, 2048.0),
+    ("generic.max_health", 20.0, 1.0, 1024.0),
+    ("player.mining_efficiency", 0.0, 0.0, 1024.0),
+    ("generic.movement_efficiency", 0.0, 0.0, 1.0),
+    ("generic.movement_speed", 0.7, 0.0, 1024.0),
+    ("generic.oxygen_bonus", 0.0, 0.0, 1024.0),
+    ("generic.safe_fall_distance", 3.0, -1024.0, 1024.0),
+    ("generic.scale", 1.0, 0.0625, 16.0),
+    ("player.sneaking_speed", 0.3, 0.0, 1.0),
+    ("zombie.spawn_reinforcements", 0.0, 0.0, 1.0),
+    ("generic.step_height", 0.6, 0.0, 10.0),
+    ("player.submerged_mining_speed", 0.2, 0.0, 20.0),
+    ("player.sweeping_damage_ratio", 0.0, 0.0, 1.0),
+    ("generic.water_movement_efficiency", 0.0, 0.0, 1.0),
+];
+
+fn vanilla_attr_spec(name: &str) -> Option<VanillaAttrSpec> {
+    let n = name.trim_start_matches("minecraft:");
+    VANILLA_ATTR_SPECS
+        .iter()
+        .find(|(key, _, _, _)| *key == n)
+        .map(|&(_, default, min, max)| VanillaAttrSpec { default, min, max })
+}
 
 /// The first attribute id an extension row takes: the dense table's length, so no vanilla
 /// id moves and every extension id is `>=` this one.
@@ -7874,10 +8181,15 @@ fn mod_attribute_spec_by_id(id: i64) -> Option<ModAttributeSpec> {
 }
 
 /// Vanilla clamps an attribute instance to the range its registry row declares on every
-/// read; an extension row carries its own range. A vanilla attribute name is never
-/// registered, so the vanilla answer is unchanged, and the unarmed fast path is one
-/// relaxed load.
+/// read (`AttributeInstance.calculateValue` ends in `RangedAttribute.sanitizeValue`,
+/// `buy.a(D)D`); every 1.21.1 attribute is ranged, so the vanilla rows clamp too.
+/// An extension row carries its own range. A vanilla attribute name is never
+/// registered, so the dynamic lookup only ever answers extension names, and the
+/// unarmed fast path is one relaxed load.
 fn mod_attribute_clamp(name: &str, value: f64) -> f64 {
+    if let Some(spec) = vanilla_attr_spec(name) {
+        return value.clamp(spec.min, spec.max);
+    }
     if !DYNAMIC_ATTRIBUTE_GATE.is_armed() {
         return value;
     }
@@ -7897,14 +8209,35 @@ fn attr_key_id(name: &str) -> Option<i64> {
         // gate load answers "no" on an unmodded server.
         .or_else(|| mod_attribute_slot(name).map(|slot| ATTR_DYNAMIC_BASE + slot as i64))
 }
+/// The default a *player* attribute instance starts from: `Player.createAttributes`
+/// (`cmx.fM`) over `LivingEntity.createLivingAttributes` (`btn.dV`). The registry
+/// `defaultValue` stands everywhere except the two overrides the player builder
+/// writes — `generic.attack_damage` 1.0 and `generic.movement_speed` 0.1
+/// (`0.10000000149011612`, the f32 0.1 widened to f64 as the jar stores it).
+/// `player.block_interaction_range` 4.5 and `player.entity_interaction_range` 3.0
+/// are also named there but equal their registry defaults already.
 fn attr_default(name: &str) -> f64 {
     match name.trim_start_matches("minecraft:") {
-        "generic.max_health" => 20.0,
         "generic.attack_damage" => 1.0,
-        "generic.movement_speed" => 0.1,
-        // An extension attribute starts from the default its pack declared.
-        _ => mod_attribute_spec(name).map_or(0.0, |spec| spec.default_value),
+        "generic.movement_speed" => 0.10000000149011612,
+        _ => vanilla_attr_spec(name).map_or_else(
+            // An extension attribute starts from the default its pack declared.
+            || mod_attribute_spec(name).map_or(0.0, |spec| spec.default_value),
+            |spec| spec.default,
+        ),
     }
+}
+
+/// The default an attribute *instance* starts from for `key`: `p:` rows are
+/// players (`attr_default` above); every other key is a mob, whose supplier is
+/// `btn.dV` — the pure registry `defaultValue` with no overrides.
+fn attr_instance_default(key: &str, name: &str) -> f64 {
+    if !key.starts_with("p:") {
+        if let Some(spec) = vanilla_attr_spec(name) {
+            return spec.default;
+        }
+    }
+    attr_default(name)
 }
 /// `attr_key_id`'s inverse for NBT export (`type` names are namespaced).
 fn attr_key_name(id: i64) -> Option<&'static str> {
@@ -7919,7 +8252,7 @@ fn attr_of(key: &str, name: &str) -> f64 {
         .get(key)
         .and_then(|m| m.get(name))
         .copied()
-        .unwrap_or_else(|| attr_default(name));
+        .unwrap_or_else(|| attr_instance_default(key, name));
     // Vanilla attribute instances resolve equipment modifiers on top of the
     // base. The equipment side is cached (computed without taking locks here:
     // some callers hold the health lock, which orders after inventory).
@@ -12722,5 +13055,257 @@ mod fishing_open_water_tests {
         });
         assert!(!b.open_water);
         assert_eq!(b.out_of_water_time, MAX_OUT_OF_WATER_TIME - 1);
+    }
+}
+
+/// W3 player-mechanics parity pins: magic/wither/instant damage through the
+/// unified `hurt` pipeline (absorption, invulnerability, totem, damage-type
+/// exhaustion), the movement-exhaustion arms of
+/// `Player.checkMovementStatistics`, and the vanilla attribute spec table.
+#[cfg(test)]
+mod player_mechanics_parity_tests {
+    use super::*;
+    use crate::effect_tests::client_pair;
+
+    fn hp_of(c: &Client) -> f32 {
+        *c.hp.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn absorb_of(c: &Client) -> f32 {
+        *c.absorb.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn fresh_hurt_window(c: &Client) {
+        *c.invulnerable.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *c.last_hurt.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
+    }
+
+    /// `magic`/`indirect_magic` are `#minecraft:bypasses_armor` but not
+    /// `bypasses_invulnerability`: the hit drains Absorption before health,
+    /// pays the type's exhaustion (0.0 for magic), and the second in-window
+    /// hit is rejected by `invulnerableTime`.
+    #[test]
+    fn typed_magic_damage_drains_absorption_and_respects_invulnerability() {
+        let _guard = crate::world_guard();
+        let (client, _receiver) = client_pair();
+        let client = Arc::new(client);
+        *lk(&client.hp) = 20.0;
+        *lk(&client.absorb) = 10.0;
+        *lk(&client.armor_pts) = 20;
+        let out = live_typed_damage(&client, 4.0, "magic").expect("first hit applies");
+        assert_eq!(out, 20.0, "absorption absorbs the whole hit");
+        assert_eq!(absorb_of(&client), 6.0, "the pool drains before hp");
+        assert_eq!(hp_of(&client), 20.0);
+        assert_eq!(
+            *lk(&client.walk_acc),
+            0.0,
+            "magic's DamageType.exhaustion is 0.0"
+        );
+        assert!(
+            live_typed_damage(&client, 4.0, "magic").is_none(),
+            "the invulnerability window rejects an equal in-window hit"
+        );
+        fresh_hurt_window(&client);
+        live_typed_damage(&client, 4.0, "indirect_magic").expect("window cleared");
+        assert_eq!(absorb_of(&client), 2.0);
+        assert_eq!(hp_of(&client), 20.0);
+    }
+
+    /// A lethal magic hit reaches `checkTotemDeathProtection` like any other
+    /// `Ordinary` source: the totem pops, hp resets to 1 and Absorption II
+    /// lands — the raw `hp -=` the potion path used to do skipped all of it.
+    #[test]
+    fn typed_magic_damage_triggers_totem_of_undying() {
+        let _guard = crate::world_guard();
+        let (client, _receiver) = client_pair();
+        let client = Arc::new(client);
+        let totem = name_to_item("totem_of_undying").expect("totem_of_undying");
+        lk(&client.inv).insert(45, (totem, 1, Vec::new()));
+        *lk(&client.hp) = 3.0;
+        let out = live_typed_damage(&client, 10.0, "wither").expect("wither applies");
+        assert_eq!(out, 1.0, "the totem keeps the player at 1 hp");
+        assert_eq!(hp_of(&client), 1.0);
+        assert_eq!(absorb_of(&client), 8.0, "totem grants Absorption I");
+        assert!(
+            lk(&client.inv).get(&45).is_none_or(|s| s.1 == 0),
+            "the totem is consumed"
+        );
+    }
+
+    /// `DamageSource.getFoodExhaustion` reads the damage type's `exhaustion`
+    /// field: `mob_attack` charges 0.1 onto `walk_acc`, `magic`/`starve` 0.0 —
+    /// and only the post-Absorption remainder pays it.
+    #[test]
+    fn damage_type_exhaustion_charges_only_the_hp_remainder() {
+        let _guard = crate::world_guard();
+        let (client, _receiver) = client_pair();
+        let client = Arc::new(client);
+        *lk(&client.hp) = 20.0;
+        *lk(&client.absorb) = 0.5;
+        *lk(&client.walk_acc) = 0.0;
+        // 1.0 mob_attack: 0.5 drains absorption, 0.5 hits hp → +0.1 exhaustion.
+        live_typed_damage(&client, 1.0, "mob_attack").expect("mob_attack applies");
+        assert!(
+            (*lk(&client.walk_acc) - 0.1).abs() < 1e-6,
+            "walk_acc = {}",
+            *lk(&client.walk_acc)
+        );
+        // Fully absorbed hit pays no exhaustion.
+        fresh_hurt_window(&client);
+        *lk(&client.absorb) = 10.0;
+        live_typed_damage(&client, 2.0, "mob_attack").expect("absorbed hit applies");
+        assert!(
+            (*lk(&client.walk_acc) - 0.1).abs() < 1e-6,
+            "absorption-covered damage pays no exhaustion"
+        );
+        // Magic family and starve carry exhaustion 0.0 in the 1.21.1 registry.
+        for ty in ["magic", "indirect_magic", "wither", "starve"] {
+            fresh_hurt_window(&client);
+            *lk(&client.absorb) = 0.0;
+            *lk(&client.hp) = 20.0;
+            live_typed_damage(&client, 1.0, ty).expect("{ty} applies");
+            assert!(
+                (*lk(&client.walk_acc) - 0.1).abs() < 1e-6,
+                "{ty} must not add exhaustion"
+            );
+        }
+    }
+
+    /// `Player.checkMovementStatistics` (`aqv.b(DDD)`): sneak and walk charge
+    /// literally `0.0 * cm * 0.01`, sprint on the ground charges
+    /// `0.1 * cm * 0.01`, climbing/fall-flying/flight charge nothing, and a
+    /// passenger or an all-zero delta returns before any arm.
+    #[test]
+    fn movement_exhaustion_sneak_and_walk_are_free_sprint_charges() {
+        let _guard = crate::world_guard();
+        let (client, _receiver) = client_pair();
+        let client = Arc::new(client);
+        *lk(&client.lastp) = (0.0, 200.0, 0.0);
+        *lk(&client.effs) = Vec::new();
+        // 0.2 blocks of horizontal travel → cm2 = round(0.2 * 100) = 20.
+        *lk(&client.sneaking) = true;
+        *lk(&client.sprinting) = false;
+        assert_eq!(
+            player_movement_exhaustion(&client, (0.2, 200.0, 0.0)),
+            0.0,
+            "sneaking charges no exhaustion"
+        );
+        *lk(&client.sneaking) = false;
+        assert_eq!(
+            player_movement_exhaustion(&client, (0.4, 200.0, 0.0)),
+            0.0,
+            "walking charges no exhaustion"
+        );
+        *lk(&client.lastp) = (0.4, 200.0, 0.0);
+        *lk(&client.sprinting) = true;
+        let sprint = player_movement_exhaustion(&client, (0.6, 200.0, 0.0));
+        assert!(
+            (sprint - 0.02).abs() < 1e-6,
+            "sprint ground arm: 0.1 * 20 * 0.01 = {sprint}"
+        );
+        // Not on the ground: the sprint arm needs `onGround`.
+        *lk(&client.lastp) = (0.6, 200.0, 0.0);
+        {
+            let mut p = lk(&client.pos);
+            p.5 = false;
+        }
+        assert_eq!(
+            player_movement_exhaustion(&client, (0.8, 200.0, 0.0)),
+            0.0,
+            "airborne sprinting charges nothing"
+        );
+        {
+            let mut p = lk(&client.pos);
+            p.5 = true;
+        }
+        *lk(&client.sprinting) = false;
+        *lk(&client.lastp) = (0.8, 200.0, 0.0);
+        assert_eq!(
+            player_movement_exhaustion(&client, (0.8, 200.0, 0.0)),
+            0.0,
+            "a zero delta returns before any arm"
+        );
+    }
+
+    /// The water arms share `round(dist * 100)` on the 3-D distance for
+    /// `isSwimming`/`isEyeInFluid(WATER)` and the horizontal distance for
+    /// `isInWater`: 0.2 blocks → `0.01 * 20 * 0.01 = 0.002`.
+    #[cfg(all(test, megu_vanilla_data))]
+    #[test]
+    fn movement_exhaustion_swim_charges_per_block() {
+        let _guard = crate::world_guard();
+        crate::test_support::require_vanilla_data();
+        let reg = crate::block_registry::breg().expect("block registry");
+        let water = reg.state_of("minecraft:water", None);
+        let (client, _receiver) = client_pair();
+        let client = Arc::new(client);
+        let mut lane_blocks = Vec::new();
+        // Water at the feet only (y=64): the eye at y≈65.6 stays in air, so
+        // `isEyeInFluid` fails and the horizontal-only `isInWater`/`cm2` arm
+        // answers instead of the 3-D swim arm.
+        lane_blocks.push((0, 64, 0, crate::block_at_dim(DimId::Overworld, 0, 64, 0)));
+        crate::set_block_dim(DimId::Overworld, 0, 64, 0, water);
+        *lk(&client.pos) = (0.5, 64.0, 0.5, 0.0, 0.0, true);
+        *lk(&client.lastp) = (0.5, 64.0, 0.5);
+        *lk(&client.effs) = Vec::new();
+        *lk(&client.sprinting) = false;
+        *lk(&client.sneaking) = false;
+        let swim = player_movement_exhaustion(&client, (0.7, 64.0, 0.5));
+        assert!(
+            (swim - 0.002).abs() < 1e-6,
+            "isInWater arm: 0.01 * 20 * 0.01 = {swim}"
+        );
+        // Sprinting while in the water flips `isSwimming`: same 3-D arm.
+        *lk(&client.lastp) = (0.7, 64.0, 0.5);
+        *lk(&client.sprinting) = true;
+        let sprint_swim = player_movement_exhaustion(&client, (0.9, 64.0, 0.5));
+        assert!(
+            (sprint_swim - 0.002).abs() < 1e-6,
+            "isSwimming arm: 0.01 * 20 * 0.01 = {sprint_swim}"
+        );
+        *lk(&client.sprinting) = false;
+        for (x, y, z, st) in lane_blocks.drain(..) {
+            crate::set_block_dim(DimId::Overworld, x, y, z, st);
+        }
+    }
+
+    /// The `Attributes` clinit rows: `attr_default` answers the player
+    /// overrides (`Player.createAttributes`), `attr_instance_default` the pure
+    /// registry default for mob keys, and `mod_attribute_clamp` enforces the
+    /// declared `[min, max]` on every read.
+    #[test]
+    fn vanilla_attribute_defaults_and_clamps_match_the_registry() {
+        let _guard = crate::world_guard();
+        assert_eq!(attr_default("generic.max_health"), 20.0);
+        assert_eq!(attr_default("generic.attack_damage"), 1.0);
+        assert_eq!(
+            attr_default("generic.movement_speed"),
+            0.10000000149011612
+        );
+        assert_eq!(attr_default("generic.gravity"), 0.08);
+        assert_eq!(attr_default("generic.step_height"), 0.6);
+        assert_eq!(attr_default("player.block_interaction_range"), 4.5);
+        assert_eq!(attr_default("player.entity_interaction_range"), 3.0);
+        // Mob instances read the pure registry default — no player override.
+        assert_eq!(attr_instance_default("e:1", "generic.attack_damage"), 2.0);
+        assert_eq!(
+            attr_instance_default("e:1", "generic.movement_speed"),
+            0.7
+        );
+        assert_eq!(attr_instance_default("p:x", "generic.attack_damage"), 1.0);
+        // RangedAttribute.sanitizeValue clamps on read.
+        assert_eq!(mod_attribute_clamp("generic.max_health", 0.0), 1.0);
+        assert_eq!(mod_attribute_clamp("generic.max_health", 5000.0), 1024.0);
+        assert_eq!(mod_attribute_clamp("generic.scale", 0.01), 0.0625);
+        assert_eq!(mod_attribute_clamp("generic.luck", 5000.0), 1024.0);
+        assert_eq!(mod_attribute_clamp("generic.gravity", 5.0), 1.0);
+        assert_eq!(mod_attribute_clamp("not-an-attribute", 42.0), 42.0);
+        // The clamp rides `attr_of`, the read `/attribute get` reports through.
+        lk(attrs())
+            .entry("p:attr-clamp-test".to_owned())
+            .or_default()
+            .insert("generic.max_health".to_owned(), 9999.0);
+        assert_eq!(attr_of("p:attr-clamp-test", "generic.max_health"), 1024.0);
+        lk(attrs()).remove("p:attr-clamp-test");
     }
 }

@@ -2086,7 +2086,16 @@ fn run_effect_command_parity(args: &[&str], me: Option<&Arc<Client>>) -> String 
         .iter()
         .filter_map(|t| t.strip_prefix("m:")?.parse().ok())
         .collect();
-    if mob_eids.is_empty() {
+    // Instant health/damage (5|6) applies through `apply_signed_health_delta`
+    // for players too, so the parity path must run even with no mob targets —
+    // the shared `run_effect_command` still carries the raw `hp ±=` arms for
+    // those ids and is only delegated for every other effect.
+    let instant_give = sub == "give"
+        && matches!(
+            name_to_effect(args.get(2).copied().unwrap_or("")),
+            Some(5 | 6)
+        );
+    if mob_eids.is_empty() && !instant_give {
         return run_effect_command(args, me);
     }
     // Validate exactly like run_effect_command before touching mob state: a
@@ -2151,28 +2160,56 @@ fn run_effect_command_parity(args: &[&str], me: Option<&Arc<Client>>) -> String 
                     .cloned();
                 let Some(mob) = mob else { continue };
                 match effect {
-                    // instant_health heals, instant_damage hurts — the same
-                    // mechanical application the player branch performs.
-                    5 => {
-                        let max = entity_spec_by_id(mob.etype)
-                            .map(|spec| spec.max_health)
-                            .unwrap_or(20.0);
-                        let mut hp = mob.hp.lock().unwrap_or_else(|e| e.into_inner());
-                        *hp = (*hp + 4.0 * (amp + 1) as f32).min(max);
-                    }
-                    6 => {
-                        let dead = {
-                            let mut hp =
-                                mob.hp.lock().unwrap_or_else(|e| e.into_inner());
-                            *hp -= 6.0 * (amp + 1) as f32;
-                            *hp <= 0.0
-                        };
-                        if dead {
-                            let (x, y, z) = {
-                                let p = mob.pos.lock().unwrap_or_else(|e| e.into_inner());
-                                (p.0, p.1, p.2)
-                            };
-                            kill_mob(*eid, mob.etype, x, y, z);
+                    // `HealOrHarmMobEffect`: `4 << amp` heal / `6 << amp`
+                    // `magic` damage, the pair swapped on `#minecraft:undead`
+                    // targets (`isInvertedHealAndHarm`) — the same canonical
+                    // amount the player and potion paths read.
+                    5 | 6 => {
+                        let delta = effects::instant_effect_health_delta(
+                            effect == 6,
+                            amp,
+                            enchantment_targets_undead(mob.etype),
+                            1.0,
+                        );
+                        if delta > 0.0 {
+                            // `LivingEntity.heal` caps at max health and is a
+                            // no-op on a dead mob.
+                            let max = entity_spec_by_id(mob.etype)
+                                .map(|spec| spec.max_health)
+                                .unwrap_or(20.0);
+                            let mut hp = mob.hp.lock().unwrap_or_else(|e| e.into_inner());
+                            if *hp > 0.0 {
+                                *hp = (*hp + delta).min(max);
+                            }
+                        } else {
+                            // `hurt(damageSources().magic(), …)`: the mob hurt
+                            // window, then Resistance and protection EPF —
+                            // `magic` is `#minecraft:bypasses_armor`, so the
+                            // melee armor step does not apply.
+                            let amount = -delta;
+                            if let Some(accepted) = mob_melee_hurt_gate(&mob, amount) {
+                                let dmg = (f64::from(accepted)
+                                    * mob_resistance_damage_factor(&mob)
+                                    * (1.0 - 0.04 * mob_melee_epf(&mob) as f64))
+                                    as f32;
+                                if dmg > 0.0 {
+                                    let dead = {
+                                        let mut hp =
+                                            mob.hp.lock().unwrap_or_else(|e| e.into_inner());
+                                        *hp -= dmg;
+                                        *hp <= 0.0
+                                    };
+                                    broadcast_seen(*eid, |_c| (0x24, hurt_anim(*eid)));
+                                    if dead {
+                                        let (x, y, z) = {
+                                            let p =
+                                                mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                                            (p.0, p.1, p.2)
+                                        };
+                                        kill_mob(*eid, mob.etype, x, y, z);
+                                    }
+                                }
+                            }
                         }
                     }
                     _ => {
@@ -2203,13 +2240,35 @@ fn run_effect_command_parity(args: &[&str], me: Option<&Arc<Client>>) -> String 
                 touched += 1;
             }
             // The player half applies through the shared path; the reply just
-            // names the combined touch count Vanilla reports.
-            let _ = run_effect_command(args, me);
+            // names the combined touch count Vanilla reports. Instant
+            // health/damage (5|6) never reaches `run_effect_command`'s raw
+            // `hp ±=` arms: `HealOrHarmMobEffect` on a player heals through
+            // `LivingEntity.heal` or hurts through `indirect_magic`, the same
+            // `apply_signed_health_delta` the potion path uses.
             let cls = client_snapshot();
-            let player_touched = targets
-                .iter()
-                .filter(|t| cls.iter().any(|c| c.eid.to_string() == **t))
-                .count();
+            let player_touched = if effect == 5 || effect == 6 {
+                let mut count = 0usize;
+                for t in &targets {
+                    let Some(c) = cls.iter().find(|c| c.eid.to_string() == *t) else {
+                        continue;
+                    };
+                    count += 1;
+                    let delta = effects::instant_effect_health_delta(
+                        effect == 6,
+                        amp,
+                        false,
+                        1.0,
+                    );
+                    apply_signed_health_delta(c, delta);
+                }
+                count
+            } else {
+                let _ = run_effect_command(args, me);
+                targets
+                    .iter()
+                    .filter(|t| cls.iter().any(|c| c.eid.to_string() == **t))
+                    .count()
+            };
             for (eid, pkt) in &applied {
                 broadcast_seen(*eid, |_c| (0x76, pkt.clone()));
             }
@@ -11691,6 +11750,98 @@ mod issue225_parity_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&mob.eid);
+        c225_remove_client(&client);
+    }
+
+    // #225.3b — mob instant health/damage is `HealOrHarmMobEffect`: the
+    // `4 << amp` / `6 << amp` amounts from `effects::instant_effect_health_delta`
+    // with the `#minecraft:undead` swap, and the damage half runs the mob hurt
+    // window plus Resistance/EPF — not the old linear `4*(amp+1)`/`6*(amp+1)`
+    // raw hp write.
+    #[test]
+    fn effect_instant_health_and_damage_on_mobs_use_vanilla_amounts() {
+        let _guard = crate::world_guard();
+        let ctx = c225_ctx(None);
+        let (client, _rx) = c225_client(7206, "c225-mobfx");
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(client.clone());
+        let summon = |ty: &str| -> Arc<Mob> {
+            assert_eq!(
+                c225_run(&ctx, &format!("/summon minecraft:{ty} 1 64 1")),
+                format!("Summoned minecraft:{ty}")
+            );
+            let etype = name_to_etype(ty).expect("entity type");
+            let mob = mobs()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .rev()
+                .find(|m| m.etype == etype)
+                .cloned()
+                .expect("summoned mob");
+            client
+                .seen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(mob.eid);
+            mob
+        };
+        let hp_of = |mob: &Mob| *mob.hp.lock().unwrap_or_else(|e| e.into_inner());
+        let give = |sel: &str, eff: &str, amp: i32| {
+            c225_run(&ctx, &format!("/effect give @e[type={sel}] {eff} 1 {amp}"))
+        };
+
+        // Instant Health III on a 100 hp iron golem: `4 << 2` = 16, where the
+        // old linear arm paid `4 * (2 + 1)` = 12.
+        let golem = summon("iron_golem");
+        *golem.hp.lock().unwrap_or_else(|e| e.into_inner()) = 50.0;
+        assert_eq!(
+            give("iron_golem", "instant_health", 2),
+            "Applied effect to 1 target(s)"
+        );
+        assert_eq!(hp_of(&golem), 66.0, "4 << 2 heals 16, not 12");
+        // Instant Damage II: `6 << 2` = 24 `magic` damage (bypasses the golem's
+        // armor), leaving 42 where the old arm took `6 * 3` = 18.
+        assert_eq!(
+            give("iron_golem", "instant_damage", 2),
+            "Applied effect to 1 target(s)"
+        );
+        assert_eq!(hp_of(&golem), 42.0, "6 << 2 hurts 24, not 18");
+
+        // `#minecraft:undead` swaps the pair: instant health *damages* a
+        // zombie for `6 << amp` and instant damage *heals* `4 << amp`.
+        let zombie = summon("zombie");
+        *zombie.hp.lock().unwrap_or_else(|e| e.into_inner()) = 10.0;
+        assert_eq!(
+            give("zombie", "instant_health", 0),
+            "Applied effect to 1 target(s)"
+        );
+        assert_eq!(
+            hp_of(&zombie),
+            4.0,
+            "undead inverts: instant health is 6 magic damage"
+        );
+        *zombie.hp.lock().unwrap_or_else(|e| e.into_inner()) = 10.0;
+        assert_eq!(
+            give("zombie", "instant_damage", 0),
+            "Applied effect to 1 target(s)"
+        );
+        assert_eq!(
+            hp_of(&zombie),
+            14.0,
+            "undead inverts: instant damage heals 4"
+        );
+
+        for mob in [golem, zombie] {
+            mobs()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|m| m.eid != mob.eid);
+            clear_entity_dim(mob.eid);
+            lk(mob_last_hurt_amount()).remove(&mob.eid);
+        }
         c225_remove_client(&client);
     }
 
