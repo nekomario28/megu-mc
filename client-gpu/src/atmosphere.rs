@@ -1879,6 +1879,1084 @@ pub fn planet_subworld_transform(placement: &SkyBodyPlacement, distance: f32) ->
 }
 
 // ---------------------------------------------------------------------------
+// W7-MEGUNATURAL-VOLUMETRIC-GODRAYS-CAUSTICS
+// Half-resolution CSM-driven volumetric light shafts + procedural water
+// caustics. Clean-room WGSL + Rust; `VisualStylePreset::Vanilla` resolves to
+// an inert config (every density exactly `0.0`) so the vanilla path is
+// bit-identical to having the pass absent.
+// ---------------------------------------------------------------------------
+
+/// User-facing volumetric shaft budget. Every field is sanitized by
+/// [`Self::resolve`]; `VisualStylePreset::Vanilla` must never reach the GPU
+/// with a nonzero density.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VolumetricLightConfig {
+    /// Master switch. `false` short-circuits [`VolumetricLightPass::encode`].
+    pub enabled: bool,
+    /// March steps per pixel, clamped to `8..=16` on resolve.
+    pub steps: u32,
+    /// March distance in blocks along the view ray (clamped `4..=512`).
+    pub max_distance: f32,
+    /// Henyey-Greenstein anisotropy; the MeguNatural preset stays inside
+    /// `0.65..=0.82` for dramatic forward-scattered crepuscular rays, while
+    /// `resolve` only enforces the finite domain `-0.95..=0.95`.
+    pub scattering_g: f32,
+    /// Base aerial density (exponential height falloff above `sea_level_y`).
+    pub density_air: f32,
+    /// Cave-mist density multiplier before the host's `cave_amount` gate.
+    pub density_cave_mist: f32,
+    /// Water-column density below `water_level_y`.
+    pub density_underwater: f32,
+    /// Near-camera fade distance in blocks; `resolve` enforces `>= 2.0` so
+    /// shafts can never swallow close-up mining/gameplay pixels.
+    pub near_fade_distance: f32,
+    /// Per-channel radiance ceiling applied after accumulation — the
+    /// playability cap that keeps shafts below bloom/white-out territory.
+    pub intensity_cap: f32,
+}
+
+impl VolumetricLightConfig {
+    /// The Vanilla contract: pass disabled *and* every density exactly
+    /// `0.0`, so even a forced encode writes black and composites as a no-op.
+    pub const fn vanilla() -> Self {
+        Self {
+            enabled: false,
+            steps: 8,
+            max_distance: 32.0,
+            scattering_g: 0.0,
+            density_air: 0.0,
+            density_cave_mist: 0.0,
+            density_underwater: 0.0,
+            near_fade_distance: 2.0,
+            intensity_cap: 0.0,
+        }
+    }
+
+    /// The MeguNatural preset: 12-step shafts to 64 blocks, strong forward
+    /// scattering (`g = 0.74`, inside the authored `0.65..=0.82` band), a
+    /// 3-block near fade and a modest intensity ceiling.
+    pub fn megu_natural() -> Self {
+        Self {
+            enabled: true,
+            steps: 12,
+            max_distance: 64.0,
+            scattering_g: 0.74,
+            density_air: 0.010,
+            density_cave_mist: 0.045,
+            density_underwater: 0.30,
+            near_fade_distance: 3.0,
+            intensity_cap: 3.0,
+        }
+    }
+
+    /// Preset -> config mapping owned next to the math so the "Vanilla gets
+    /// zero volumetric density" invariant lives in one place.
+    pub fn for_visual_style(preset: megu_ui::state::VisualStylePreset) -> Self {
+        match preset {
+            megu_ui::state::VisualStylePreset::Vanilla => Self::vanilla(),
+            megu_ui::state::VisualStylePreset::MeguNatural => Self::megu_natural(),
+        }
+    }
+
+    /// Sanitize into the resolved form the WGSL uniform consumes.
+    pub fn resolve(&self) -> VolumetricLightParams {
+        VolumetricLightParams {
+            enabled: self.enabled,
+            steps: self.steps.clamp(8, 16),
+            max_distance: clean(self.max_distance, 32.0).clamp(4.0, 512.0),
+            scattering_g: clean(self.scattering_g, 0.0).clamp(-0.95, 0.95),
+            density_air: clean(self.density_air, 0.0).max(0.0),
+            density_cave_mist: clean(self.density_cave_mist, 0.0).max(0.0),
+            density_underwater: clean(self.density_underwater, 0.0).max(0.0),
+            near_fade_distance: clean(self.near_fade_distance, 2.0).max(2.0),
+            intensity_cap: clean(self.intensity_cap, 0.0).clamp(0.0, 64.0),
+        }
+    }
+}
+
+impl Default for VolumetricLightConfig {
+    /// Defaults are the safe Vanilla contract — a caller must opt in.
+    fn default() -> Self {
+        Self::vanilla()
+    }
+}
+
+/// Sanitized shaft parameters; `is_inert` is the single "contributes
+/// nothing" predicate shared by the host gate and the GPU encode early-out.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VolumetricLightParams {
+    pub enabled: bool,
+    pub steps: u32,
+    pub max_distance: f32,
+    pub scattering_g: f32,
+    pub density_air: f32,
+    pub density_cave_mist: f32,
+    pub density_underwater: f32,
+    pub near_fade_distance: f32,
+    pub intensity_cap: f32,
+}
+
+impl VolumetricLightParams {
+    /// `true` when the pass cannot add light: disabled, or every density
+    /// channel resolved to zero (the Vanilla invariant).
+    pub fn is_inert(&self) -> bool {
+        !self.enabled
+            || self.density_air + self.density_cave_mist + self.density_underwater <= 0.0
+    }
+}
+
+/// Henyey-Greenstein scattering phase function, normalized over the sphere
+/// (`integral = 1`), strictly positive and finite for every
+/// `cos_theta in [-1, 1]` and `g in [-0.95, 0.95]` — including the forward
+/// peak `cos_theta -> 1` where naive formulations overflow. Non-finite or
+/// out-of-domain inputs fail closed to `g = 0` / `cos_theta = 0`.
+pub fn henyey_greenstein_phase(cos_theta: f32, g: f32) -> f32 {
+    let cos = clean(cos_theta, 0.0).clamp(-1.0, 1.0);
+    let gg = clean(g, 0.0).clamp(-0.95, 0.95);
+    let g2 = gg * gg;
+    // `1 + g^2 - 2g cos` is >= (1 - |g|)^2 >= 0.0025 on the clamped domain;
+    // the floor only guards the hostile-input path.
+    let denom = (1.0 + g2 - 2.0 * gg * cos).max(1.0e-6);
+    let phase = (1.0 - g2) / (4.0 * std::f32::consts::PI * denom * denom.sqrt());
+    if phase.is_finite() && phase > 0.0 {
+        phase
+    } else {
+        0.0
+    }
+}
+
+/// Procedural two-layer water-caustic budget (MeguNatural-only light
+/// patterns; never present in Vanilla because `caustic_strength` rides the
+/// same density gate).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VolumetricCaustics {
+    /// Radiance multiplier for the caustic web (`0.0` disables).
+    pub strength: f32,
+    /// Noise frequency of the caustic sheets (higher = finer web).
+    pub scale: f32,
+    /// Time scroll rate.
+    pub speed: f32,
+}
+
+impl Default for VolumetricCaustics {
+    fn default() -> Self {
+        Self {
+            strength: 0.55,
+            scale: 0.85,
+            speed: 1.0,
+        }
+    }
+}
+
+/// One frame's worth of volumetric inputs. Everything the WGSL uniform
+/// needs that is not part of [`VolumetricLightConfig`] lives here: camera
+/// basis, sun, CSM matrices and the medium/environment scalars.
+#[derive(Clone, Copy, Debug)]
+pub struct VolumetricFrame {
+    /// World-space camera position; `.w` of the uniform slot carries
+    /// `time_sec` for caustic/mist drift.
+    pub camera_pos: [f32; 3],
+    /// Normalized camera basis vectors.
+    pub forward: [f32; 3],
+    pub right: [f32; 3],
+    pub up: [f32; 3],
+    /// `tan(fov_x / 2)` and `tan(fov_y / 2)` for the half-res ray rebuild.
+    pub tan_half_fov_x: f32,
+    pub tan_half_fov_y: f32,
+    /// Seconds, drives caustic scroll and mist drift.
+    pub time_sec: f32,
+    /// Direction *toward* the sun/moon, normalized by the shader anyway.
+    pub sun_direction: [f32; 3],
+    /// Linear sun/moon radiance tint.
+    pub sun_color_rgb: [f32; 3],
+    /// Scalar sun intensity folded into `sun_dir.w` of the uniform.
+    pub sun_intensity: f32,
+    /// Resolved shaft budget.
+    pub config: VolumetricLightConfig,
+    /// World Y of the water surface plane.
+    pub water_level_y: f32,
+    /// World Y anchoring the exponential air-density falloff.
+    pub sea_level_y: f32,
+    /// Host sky-light gate for cave mist `0.0..=1.0` (`1` = fully enclosed).
+    pub cave_amount: f32,
+    /// Air-density falloff height scale in blocks.
+    pub height_scale: f32,
+    /// Column-major `light_view_proj` per CSM cascade (same convention as
+    /// the shadow module's `light_view_proj` array).
+    pub light_view_proj: [[[f32; 4]; 4]; 3],
+    /// Active cascade count (`1..=3`).
+    pub cascade_count: u32,
+    /// Shadow map resolution in texels (PCF/bias bookkeeping).
+    pub shadow_resolution: f32,
+    /// Cascade view-depth splits `[near_split, far_split]`.
+    pub cascade_splits: [f32; 2],
+    /// Procedural caustic controls.
+    pub caustics: VolumetricCaustics,
+    /// Multiplier on [`WATER_ABSORPTION_RGB`] for volumetric extinction.
+    pub uw_absorption: f32,
+    /// Depth-difference sigma (in `[0,1]` depth units) for the bilateral
+    /// upsample; larger = softer edge rejection.
+    pub depth_sigma: f32,
+}
+
+impl Default for VolumetricFrame {
+    fn default() -> Self {
+        Self {
+            camera_pos: [0.0, 64.0, 0.0],
+            forward: [0.0, 0.0, -1.0],
+            right: [1.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            tan_half_fov_x: 0.75,
+            tan_half_fov_y: 0.5,
+            time_sec: 0.0,
+            sun_direction: [0.0, 1.0, 0.0],
+            sun_color_rgb: [1.0, 0.95, 0.85],
+            sun_intensity: 1.0,
+            config: VolumetricLightConfig::vanilla(),
+            water_level_y: 63.0,
+            sea_level_y: 63.0,
+            cave_amount: 0.0,
+            height_scale: 48.0,
+            light_view_proj: [[[0.0; 4]; 4]; 3],
+            cascade_count: 1,
+            shadow_resolution: 1024.0,
+            cascade_splits: [0.0, 0.0],
+            caustics: VolumetricCaustics::default(),
+            uw_absorption: 0.6,
+            depth_sigma: 60.0,
+        }
+    }
+}
+
+/// POD mirror of the WGSL `VolumetricUniforms` struct (416 bytes): three
+/// column-major cascade matrices followed by fourteen `vec4` lanes. Every
+/// lane is documented at its WGSL declaration; the Rust field order IS the
+/// wire order.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct VolumetricUniforms {
+    /// `array<mat4x4<f32>, 3>` CSM light view-projections.
+    pub light_view_proj: [[[f32; 4]; 4]; 3],
+    /// xyz = camera world pos, w = `time_sec`.
+    pub camera_pos: [f32; 4],
+    /// xyz = camera forward, w unused.
+    pub forward: [f32; 4],
+    /// xyz = camera right, w unused.
+    pub right: [f32; 4],
+    /// xyz = camera up, w unused.
+    pub up: [f32; 4],
+    /// xyz = direction toward the sun, w = `sun_intensity`.
+    pub sun_dir: [f32; 4],
+    /// rgb = sun radiance tint, w unused.
+    pub sun_color: [f32; 4],
+    /// x = tan(fov_x/2), y = tan(fov_y/2), z/w unused.
+    pub camera_params: [f32; 4],
+    /// x = steps, y = max_distance, z = scattering_g, w = near_fade.
+    pub march_params: [f32; 4],
+    /// x/y/z = air/cave/underwater densities, w = intensity_cap.
+    pub density_params: [f32; 4],
+    /// x = water_level_y, y = sea_level_y, z = cave_amount, w = height_scale.
+    pub medium_params: [f32; 4],
+    /// x = cascade_count, y = shadow_resolution, z/w = split0/split1.
+    pub cascade_params: [f32; 4],
+    /// x = caustic_strength, y = caustic_scale, z = caustic_speed,
+    /// w = uw_absorption multiplier.
+    pub caustic_params: [f32; 4],
+    /// rgb = [`WATER_ABSORPTION_RGB`], w unused.
+    pub absorption: [f32; 4],
+    /// x = bilateral depth sigma, y/z/w unused.
+    pub upsample_params: [f32; 4],
+}
+
+fn clean_vec3(v: [f32; 3], fallback: [f32; 3]) -> [f32; 4] {
+    [
+        clean(v[0], fallback[0]),
+        clean(v[1], fallback[1]),
+        clean(v[2], fallback[2]),
+        0.0,
+    ]
+}
+
+/// Sanitized + normalized direction for the `.xyz` lanes: the shader
+/// rebuilds rays and light offsets assuming unit vectors, so a scaled or
+/// zero input collapses to the fallback axis instead of skewing the march.
+fn clean_dir3(v: [f32; 3], fallback: [f32; 3]) -> [f32; 4] {
+    let d = clean_vec3(v, fallback);
+    let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    if len.is_finite() && len > 1.0e-6 {
+        [d[0] / len, d[1] / len, d[2] / len, 0.0]
+    } else {
+        clean_vec3(fallback, [0.0, 0.0, 1.0])
+    }
+}
+
+/// Identity matrix used when a cascade slot arrives non-finite: an
+/// all-zero `light_view_proj` would project every sample to the same
+/// texel and fabricate one giant shadow, so hostile input degrades to
+/// "everything lit" instead.
+fn clean_mat4(m: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    if m.iter().flatten().all(|v| v.is_finite()) {
+        *m
+    } else {
+        let mut identity = [[0.0f32; 4]; 4];
+        identity[0][0] = 1.0;
+        identity[1][1] = 1.0;
+        identity[2][2] = 1.0;
+        identity[3][3] = 1.0;
+        identity
+    }
+}
+
+impl VolumetricFrame {
+    /// Resolve the frame into the WGSL uniform payload, sanitizing every
+    /// scalar so a NaN camera or hostile config can never poison a buffer.
+    pub fn to_uniforms(&self) -> VolumetricUniforms {
+        let cfg = self.config.resolve();
+        let intensity = clean(self.sun_intensity, 0.0).max(0.0);
+        VolumetricUniforms {
+            light_view_proj: [
+                clean_mat4(&self.light_view_proj[0]),
+                clean_mat4(&self.light_view_proj[1]),
+                clean_mat4(&self.light_view_proj[2]),
+            ],
+            camera_pos: [
+                clean(self.camera_pos[0], 0.0),
+                clean(self.camera_pos[1], 0.0),
+                clean(self.camera_pos[2], 0.0),
+                clean(self.time_sec, 0.0),
+            ],
+            forward: clean_dir3(self.forward, [0.0, 0.0, -1.0]),
+            right: clean_dir3(self.right, [1.0, 0.0, 0.0]),
+            up: clean_dir3(self.up, [0.0, 1.0, 0.0]),
+            sun_dir: {
+                let d = clean_dir3(self.sun_direction, [0.0, 1.0, 0.0]);
+                [d[0], d[1], d[2], intensity]
+            },
+            sun_color: [
+                clean(self.sun_color_rgb[0], 1.0).max(0.0),
+                clean(self.sun_color_rgb[1], 1.0).max(0.0),
+                clean(self.sun_color_rgb[2], 1.0).max(0.0),
+                0.0,
+            ],
+            camera_params: [
+                clean(self.tan_half_fov_x, 0.75).max(0.01),
+                clean(self.tan_half_fov_y, 0.5).max(0.01),
+                0.0,
+                0.0,
+            ],
+            march_params: [
+                cfg.steps as f32,
+                cfg.max_distance,
+                cfg.scattering_g,
+                cfg.near_fade_distance,
+            ],
+            density_params: [
+                cfg.density_air,
+                cfg.density_cave_mist,
+                cfg.density_underwater,
+                cfg.intensity_cap,
+            ],
+            medium_params: [
+                clean(self.water_level_y, 63.0),
+                clean(self.sea_level_y, 63.0),
+                clean(self.cave_amount, 0.0).clamp(0.0, 1.0),
+                clean(self.height_scale, 48.0).max(0.5),
+            ],
+            cascade_params: [
+                self.cascade_count.clamp(1, 3) as f32,
+                clean(self.shadow_resolution, 1024.0).max(1.0),
+                clean(self.cascade_splits[0], 0.0),
+                clean(self.cascade_splits[1], 0.0),
+            ],
+            caustic_params: [
+                clean(self.caustics.strength, 0.0).clamp(0.0, 4.0),
+                clean(self.caustics.scale, 0.85).max(0.05),
+                clean(self.caustics.speed, 1.0),
+                clean(self.uw_absorption, 0.6).max(0.0),
+            ],
+            absorption: [
+                WATER_ABSORPTION_RGB[0],
+                WATER_ABSORPTION_RGB[1],
+                WATER_ABSORPTION_RGB[2],
+                0.0,
+            ],
+            upsample_params: [clean(self.depth_sigma, 60.0).max(0.0), 0.0, 0.0, 0.0],
+        }
+    }
+}
+
+/// Half-resolution volumetric raymarch WGSL (compute). Marches the camera
+/// view ray per half-res texel with interleaved-gradient jitter, samples
+/// CSM depth visibility toward the sun, accumulates Henyey-Greenstein
+/// inscatter through the height/cave-mist/underwater density field, adds
+/// procedural two-layer water caustics and applies Beer-Lambert teal
+/// absorption. Writes `rgba16float` scattering radiance.
+///
+/// Bindings: `0` uniforms, `1` `texture_depth_2d_array` CSM, `2`
+/// `sampler_comparison`, `3` `rgba16float` storage output.
+pub const VOLUMETRIC_RAYMARCH_WGSL: &str = r#"
+struct VolumetricUniforms {
+    light_view_proj: array<mat4x4<f32>, 3>,
+    camera_pos: vec4<f32>,
+    forward: vec4<f32>,
+    right: vec4<f32>,
+    up: vec4<f32>,
+    sun_dir: vec4<f32>,
+    sun_color: vec4<f32>,
+    camera_params: vec4<f32>,
+    march_params: vec4<f32>,
+    density_params: vec4<f32>,
+    medium_params: vec4<f32>,
+    cascade_params: vec4<f32>,
+    caustic_params: vec4<f32>,
+    absorption: vec4<f32>,
+    upsample_params: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: VolumetricUniforms;
+@group(0) @binding(1) var shadow_depth: texture_depth_2d_array;
+@group(0) @binding(2) var shadow_compare: sampler_comparison;
+@group(0) @binding(3) var out_scatter: texture_storage_2d<rgba16float, write>;
+
+// Interleaved-gradient noise: the cheap blue-noise-class dither that
+// decorrelates both the per-pixel sub-texel offset and the per-step
+// stratification below without a blue-noise texture fetch.
+fn ign_scalar(px: vec2<f32>, seed: f32) -> f32 {
+    return fract(52.9829189 * fract(
+        dot(px, vec2<f32>(0.06711056, 0.00583715)) + seed * 0.61803398875));
+}
+
+fn ign2(px: vec2<f32>) -> vec2<f32> {
+    return vec2<f32>(ign_scalar(px, 0.0), ign_scalar(px, 1.0));
+}
+
+fn hash2(p: vec2<f32>) -> f32 {
+    return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453123);
+}
+
+fn hash3(p: vec3<f32>) -> f32 {
+    return fract(sin(dot(p, vec3<f32>(127.1, 311.7, 74.7))) * 43758.5453123);
+}
+
+fn vnoise2(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let w = f * f * (3.0 - 2.0 * f);
+    let a = hash2(i);
+    let b = hash2(i + vec2<f32>(1.0, 0.0));
+    let c = hash2(i + vec2<f32>(0.0, 1.0));
+    let d = hash2(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, w.x), mix(c, d, w.x), w.y);
+}
+
+fn vnoise3(p: vec3<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let w = f * f * (3.0 - 2.0 * f);
+    let c000 = hash3(i);
+    let c100 = hash3(i + vec3<f32>(1.0, 0.0, 0.0));
+    let c010 = hash3(i + vec3<f32>(0.0, 1.0, 0.0));
+    let c110 = hash3(i + vec3<f32>(1.0, 1.0, 0.0));
+    let c001 = hash3(i + vec3<f32>(0.0, 0.0, 1.0));
+    let c101 = hash3(i + vec3<f32>(1.0, 0.0, 1.0));
+    let c011 = hash3(i + vec3<f32>(0.0, 1.0, 1.0));
+    let c111 = hash3(i + vec3<f32>(1.0, 1.0, 1.0));
+    let x00 = mix(c000, c100, w.x);
+    let x10 = mix(c010, c110, w.x);
+    let x01 = mix(c001, c101, w.x);
+    let x11 = mix(c011, c111, w.x);
+    return mix(mix(x00, x10, w.y), mix(x01, x11, w.y), w.z);
+}
+
+// Henyey-Greenstein phase: (1 - g^2) / (4pi (1 + g^2 - 2g cos)^(3/2)).
+// `g` is clamped to the finite domain and the denominator floored so the
+// forward peak stays finite at cos_theta = +/-1 — mirrors
+// `henyey_greenstein_phase` in Rust.
+fn henyey_greenstein(cos_theta: f32, g: f32) -> f32 {
+    let gg = clamp(g, -0.95, 0.95);
+    let g2 = gg * gg;
+    let denom = max(1.0 + g2 - 2.0 * gg * cos_theta, 1.0e-6);
+    return (1.0 - g2) / (12.566370614359172 * denom * sqrt(denom));
+}
+
+fn underwater_factor(y: f32) -> f32 {
+    return 1.0 - smoothstep(u.medium_params.x - 0.35, u.medium_params.x + 0.35, y);
+}
+
+// Sky/cave/underwater density field: exponential height falloff for air,
+// two-octave value-noise mist pockets gated by the host's cave_amount,
+// and a submerged water sheet below water_level_y.
+fn volumetric_density(p: vec3<f32>) -> f32 {
+    let above_sea = max(p.y - u.medium_params.y, 0.0);
+    var d = u.density_params.x * exp(-above_sea / max(u.medium_params.w, 0.5));
+    let drift = vec3<f32>(0.0, u.camera_pos.w * 0.02, 0.0);
+    let n = vnoise3(p * 0.055 + drift) * 0.72
+        + vnoise3(p * 0.16 - drift * 1.6) * 0.28;
+    let mist_mask = 0.30 + 0.70 * smoothstep(0.34, 0.72, n);
+    let below_sea = 1.0 - smoothstep(
+        u.medium_params.y - 4.0, u.medium_params.y + 10.0, p.y);
+    d += u.density_params.y * mist_mask * u.medium_params.z * below_sea;
+    d += u.density_params.z * underwater_factor(p.y);
+    return max(d, 0.0);
+}
+
+// CSM visibility toward the sun for one march sample: picks the cascade
+// by view depth (same split semantics as the shadow module), projects a
+// sun-biased receiver and comparison-samples. Off-map or degenerate
+// projections report lit — the shadow map has no answer there, matching
+// the `sky_open` contract — while `cascade_count == 0` disarms entirely.
+fn shaft_visibility(p: vec3<f32>) -> f32 {
+    let count = u.cascade_params.x;
+    if (count < 0.5) { return 1.0; }
+    let along = dot(p - u.camera_pos.xyz, u.forward.xyz);
+    var layer = 0u;
+    if (count > 1.5 && along > u.cascade_params.z) { layer = 1u; }
+    if (count > 2.5 && along > u.cascade_params.w) { layer = 2u; }
+    let receiver = p + u.sun_dir.xyz * 0.06;
+    let clip = u.light_view_proj[layer] * vec4<f32>(receiver, 1.0);
+    if (clip.w <= 0.0) { return 1.0; }
+    let ndc = clip.xyz / clip.w;
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))
+        || ndc.z <= 0.0 || ndc.z >= 1.0) {
+        return 1.0;
+    }
+    return textureSampleCompareLevel(shadow_depth, shadow_compare, uv,
+        i32(layer), ndc.z - 0.0006);
+}
+
+// One caustic sheet: two domain-warped value-noise fields interfere; the
+// thin ridges where they cancel read as focused light webs.
+fn caustic_sheet(uv: vec2<f32>, t: f32) -> f32 {
+    let drift1 = vec2<f32>(t * 0.11, -t * 0.07);
+    let drift2 = vec2<f32>(-t * 0.08, t * 0.12);
+    let warp_a = vnoise2(uv * 0.31 + drift1 * 0.4);
+    let warp_b = vnoise2(uv * 0.31 - drift2 * 0.4 + vec2<f32>(17.3, 9.1));
+    let q = uv * u.caustic_params.y + vec2<f32>(warp_a, warp_b) * 1.7;
+    let n1 = vnoise2(q + drift1);
+    let n2 = vnoise2(q * 1.37 - drift2 + vec2<f32>(31.7, 11.3));
+    let ridge = clamp((1.0 - abs(n1 - n2)) * 1.85, 0.0, 1.0);
+    return pow(ridge, 7.0);
+}
+
+// Two caustic layers at different scales/drift rates summed into the web.
+fn caustics_2layer(p: vec3<f32>, t: f32) -> f32 {
+    let tt = t * max(u.caustic_params.z, 0.0);
+    let a = caustic_sheet(p.xz, tt);
+    let b = caustic_sheet(p.xz * 1.63 + vec2<f32>(41.0, 11.0), tt * 1.31 + 5.0);
+    return clamp(a * 0.62 + b * 0.48, 0.0, 1.0);
+}
+
+@compute @workgroup_size(8, 8)
+fn cs_volumetric(@builtin(global_invocation_id) id: vec3<u32>) {
+    let dims = textureDimensions(out_scatter);
+    if (id.x >= dims.x || id.y >= dims.y) { return; }
+    let px = vec2<f32>(id.xy);
+    let jitter = ign2(px);
+    // Sub-texel ray jitter: the IGN pair perturbs the ndc position inside
+    // the half-res texel so banding never aligns with the pixel grid.
+    let ndc = vec2<f32>(
+        ((px.x + jitter.x) / f32(dims.x)) * 2.0 - 1.0,
+        1.0 - ((px.y + jitter.y) / f32(dims.y)) * 2.0);
+    let rd = normalize(u.forward.xyz
+        + u.right.xyz * (ndc.x * u.camera_params.x)
+        + u.up.xyz * (ndc.y * u.camera_params.y));
+    let ro = u.camera_pos.xyz;
+    let g = clamp(u.march_params.z, -0.95, 0.95);
+    let near = max(u.march_params.w, 0.0);
+    let far = max(u.march_params.y, near + 0.25);
+    let step_count = u32(clamp(u.march_params.x, 1.0, 16.0));
+    let step_len = (far - near) / f32(step_count);
+    var transmittance = vec3<f32>(1.0);
+    var inscatter = vec3<f32>(0.0);
+    for (var i = 0u; i < step_count; i = i + 1u) {
+        // Stratified step position: per-(pixel, step) IGN decorrelates the
+        // jitter so consecutive steps never share a phase.
+        let sj = ign_scalar(px, f32(i) * 0.7548776662 + 3.0);
+        let t = near + ((f32(i) + sj) / f32(step_count)) * (far - near);
+        let p = ro + rd * t;
+        let d = volumetric_density(p);
+        if (d > 0.00025) {
+            let vis = shaft_visibility(p);
+            if (vis > 0.001) {
+                let cos_theta = clamp(dot(rd, u.sun_dir.xyz), -1.0, 1.0);
+                let phase = henyey_greenstein(cos_theta, g);
+                // Strict near-camera fade: nothing scatters inside
+                // `near_fade_distance` and the ramp eases in over the next
+                // block so close gameplay pixels stay clean.
+                let fade = smoothstep(near, near + 1.0, t);
+                let uw = underwater_factor(p.y);
+                // Beer-Lambert water column above the sample: the shaft
+                // tint slides red -> teal with depth.
+                let depth_below = max(u.medium_params.x - p.y, 0.0) * uw;
+                let beam_rgb = u.sun_color.rgb * u.sun_dir.w
+                    * mix(vec3<f32>(1.0),
+                        exp(-u.absorption.rgb * depth_below), uw);
+                inscatter += transmittance * beam_rgb
+                    * (vis * phase * d * step_len * fade);
+                // Sun-focused caustic web, only where the column is wet.
+                let caus = caustics_2layer(p, u.camera_pos.w)
+                    * u.caustic_params.x * uw;
+                inscatter += transmittance * u.sun_color.rgb * u.sun_dir.w
+                    * (vis * caus * d * step_len * fade * 6.0);
+            }
+        }
+        // Extinction: faint grey air haze, strong channel-split water
+        // absorption so shafts visibly cool with depth.
+        let uw_e = underwater_factor(p.y);
+        let sigma = d * mix(vec3<f32>(0.02, 0.02, 0.02),
+            u.absorption.rgb * max(u.caustic_params.w, 0.0), uw_e);
+        transmittance *= exp(-sigma * step_len);
+    }
+    let cap = max(u.density_params.w, 0.0);
+    let rgb = clamp(inscatter, vec3<f32>(0.0), vec3<f32>(cap));
+    textureStore(out_scatter, vec2<i32>(id.xy), vec4<f32>(rgb, 1.0));
+}
+"#;
+
+/// Depth-aware bilateral upsample WGSL (fullscreen fragment). Rebuilds the
+/// full-res shaft image from the half-res `rgba16float` scatter field:
+/// a 2x2 bilinear footprint weighted by a depth-similarity term sampled
+/// from the scene depth buffer, so shafts never bleed halos across sharp
+/// cave-rock silhouettes.
+///
+/// Bindings: `0` uniforms, `1` half-res scatter `texture_2d<f32>`,
+/// `2` full-res `texture_depth_2d`.
+pub const VOLUMETRIC_BILATERAL_UPSAMPLE_WGSL: &str = r#"
+struct VolumetricUniforms {
+    light_view_proj: array<mat4x4<f32>, 3>,
+    camera_pos: vec4<f32>,
+    forward: vec4<f32>,
+    right: vec4<f32>,
+    up: vec4<f32>,
+    sun_dir: vec4<f32>,
+    sun_color: vec4<f32>,
+    camera_params: vec4<f32>,
+    march_params: vec4<f32>,
+    density_params: vec4<f32>,
+    medium_params: vec4<f32>,
+    cascade_params: vec4<f32>,
+    caustic_params: vec4<f32>,
+    absorption: vec4<f32>,
+    upsample_params: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: VolumetricUniforms;
+@group(0) @binding(1) var scatter_tex: texture_2d<f32>;
+@group(0) @binding(2) var depth_tex: texture_depth_2d;
+
+struct VsOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_fullscreen(@builtin(vertex_index) vertex_index: u32) -> VsOut {
+    var positions = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0));
+    let ndc = positions[vertex_index];
+    var out: VsOut;
+    out.position = vec4<f32>(ndc, 0.0, 1.0);
+    out.uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    return out;
+}
+
+@fragment
+fn fs_upsample(in: VsOut) -> @location(0) vec4<f32> {
+    let full_dims = vec2<i32>(textureDimensions(depth_tex));
+    let half_dims_v = vec2<f32>(textureDimensions(scatter_tex));
+    let half_dims = vec2<i32>(textureDimensions(scatter_tex));
+    let center = vec2<i32>(in.position.xy);
+    let center_depth = textureLoad(depth_tex, center, 0);
+    // Bilinear footprint in half-res texel space: the sample point sits at
+    // uv * half_dims - 0.5, straddling up to four stored texels.
+    let hp = in.uv * half_dims_v - vec2<f32>(0.5);
+    let base = floor(hp);
+    let f = fract(hp);
+    var sum = vec3<f32>(0.0);
+    var weight_sum = 0.0;
+    for (var y = 0; y < 2; y = y + 1) {
+        for (var x = 0; x < 2; x = x + 1) {
+            let tx = clamp(i32(base.x) + x, 0, half_dims.x - 1);
+            let ty = clamp(i32(base.y) + y, 0, half_dims.y - 1);
+            let scatter = textureLoad(scatter_tex, vec2<i32>(tx, ty), 0).rgb;
+            // Depth at the tap's full-res footprint centre drives the
+            // bilateral term: a shaft texel behind a rock silhouette
+            // carries a very different depth and its weight collapses.
+            let tap_uv = (vec2<f32>(vec2<i32>(tx, ty)) + vec2<f32>(0.5))
+                / half_dims_v;
+            let tap_px = vec2<i32>(clamp(
+                tap_uv * vec2<f32>(full_dims),
+                vec2<f32>(0.0),
+                vec2<f32>(full_dims) - vec2<f32>(1.0)));
+            let tap_depth = textureLoad(depth_tex, tap_px, 0);
+            let sx = mix(1.0 - f.x, f.x, f32(x));
+            let sy = mix(1.0 - f.y, f.y, f32(y));
+            let spatial = sx * sy;
+            let bilateral = exp(-abs(tap_depth - center_depth)
+                * max(u.upsample_params.x, 0.0));
+            let w = spatial * bilateral;
+            sum += scatter * w;
+            weight_sum += w;
+        }
+    }
+    let rgb = sum / max(weight_sum, 1.0e-5);
+    return vec4<f32>(rgb, 1.0);
+}
+"#;
+
+/// Retained wgpu runtime for the two-pass volumetric shaft pipeline:
+/// half-res compute raymarch into an `Rgba16Float` scatter field, then a
+/// depth-aware bilateral fullscreen upsample into the caller's target
+/// (additive blend — bind it over the lit scene).
+pub struct VolumetricLightPass {
+    raymarch_pipeline: wgpu::ComputePipeline,
+    upsample_pipeline: wgpu::RenderPipeline,
+    raymarch_layout: wgpu::BindGroupLayout,
+    upsample_layout: wgpu::BindGroupLayout,
+    uniform: wgpu::Buffer,
+    scatter: wgpu::Texture,
+    scatter_view: wgpu::TextureView,
+    half_width: u32,
+    half_height: u32,
+    raymarch_dispatches: std::cell::Cell<u64>,
+    upsample_draws: std::cell::Cell<u64>,
+}
+
+impl VolumetricLightPass {
+    /// Compile both WGSL modules and allocate the half-res scatter target.
+    /// `width`/`height` are the full-res dimensions; the march runs at half
+    /// resolution (minimum 1px per axis).
+    pub fn new(
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        target_format: wgpu::TextureFormat,
+    ) -> Self {
+        let half_width = (width.max(1) + 1) / 2;
+        let half_height = (height.max(1) + 1) / 2;
+
+        let raymarch_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("volumetric-raymarch-layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Depth {
+                                comparison: true,
+                            },
+                            view_dimension: wgpu::TextureViewDimension::D2Array,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Sampler(
+                            wgpu::SamplerBindingType::Comparison,
+                        ),
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::StorageTexture {
+                            access: wgpu::StorageTextureAccess::WriteOnly,
+                            format: wgpu::TextureFormat::Rgba16Float,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        let raymarch_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("volumetric-raymarch-pipeline-layout"),
+                bind_group_layouts: &[Some(&raymarch_layout)],
+                immediate_size: 0,
+            });
+        let raymarch_module = device.create_shader_module(
+            wgpu::ShaderModuleDescriptor {
+                label: Some("volumetric-raymarch-wgsl"),
+                source: wgpu::ShaderSource::Wgsl(
+                    std::borrow::Cow::Borrowed(VOLUMETRIC_RAYMARCH_WGSL),
+                ),
+            },
+        );
+        let raymarch_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("volumetric-raymarch"),
+                layout: Some(&raymarch_pipeline_layout),
+                module: &raymarch_module,
+                entry_point: Some("cs_volumetric"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            });
+
+        let upsample_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("volumetric-upsample-layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float {
+                                filterable: true,
+                            },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Depth {
+                                comparison: false,
+                            },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        let upsample_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("volumetric-upsample-pipeline-layout"),
+                bind_group_layouts: &[Some(&upsample_layout)],
+                immediate_size: 0,
+            });
+        let upsample_module = device.create_shader_module(
+            wgpu::ShaderModuleDescriptor {
+                label: Some("volumetric-upsample-wgsl"),
+                source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(
+                    VOLUMETRIC_BILATERAL_UPSAMPLE_WGSL,
+                )),
+            },
+        );
+        let upsample_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("volumetric-upsampler"),
+                layout: Some(&upsample_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &upsample_module,
+                    entry_point: Some("vs_fullscreen"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &upsample_module,
+                    entry_point: Some("fs_upsample"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target_format,
+                        // Pure additive: shafts add light, never replace it.
+                        blend: Some(wgpu::BlendState {
+                            color: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::One,
+                                dst_factor: wgpu::BlendFactor::One,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                            alpha: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::One,
+                                dst_factor: wgpu::BlendFactor::Zero,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                        }),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
+
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("volumetric-uniforms"),
+            size: std::mem::size_of::<VolumetricUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let scatter = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("volumetric-scatter-halfres"),
+            size: wgpu::Extent3d {
+                width: half_width,
+                height: half_height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let scatter_view = scatter.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("volumetric-scatter-view"),
+            ..Default::default()
+        });
+
+        Self {
+            raymarch_pipeline,
+            upsample_pipeline,
+            raymarch_layout,
+            upsample_layout,
+            uniform,
+            scatter,
+            scatter_view,
+            half_width,
+            half_height,
+            raymarch_dispatches: std::cell::Cell::new(0),
+            upsample_draws: std::cell::Cell::new(0),
+        }
+    }
+
+    /// Half-resolution march dimensions `(width, height)`.
+    pub fn half_size(&self) -> (u32, u32) {
+        (self.half_width, self.half_height)
+    }
+
+    /// Dispatch counters proving the GPU path actually ran (CV1: a quiet
+    /// frame is not evidence the pass executed).
+    pub fn dispatch_counts(&self) -> (u64, u64) {
+        (self.raymarch_dispatches.get(), self.upsample_draws.get())
+    }
+
+    /// Encode one frame: uniform upload, half-res raymarch dispatch, then
+    /// the bilateral fullscreen upsample into `target`. `shadow_depth`
+    /// must be a `texture_depth_2d_array` view and `shadow_compare` a
+    /// comparison sampler (the same pair the lit passes consume);
+    /// `scene_depth` is the full-res `texture_depth_2d` the bilateral
+    /// term reads. Inert configs early-out without touching the encoder.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        queue: &wgpu::Queue,
+        frame: &VolumetricFrame,
+        shadow_depth: &wgpu::TextureView,
+        shadow_compare: &wgpu::Sampler,
+        scene_depth: &wgpu::TextureView,
+        target: &wgpu::TextureView,
+        target_load: wgpu::LoadOp<wgpu::Color>,
+    ) {
+        if frame.config.resolve().is_inert() {
+            return;
+        }
+        let uniforms = frame.to_uniforms();
+        queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniforms));
+
+        let ray_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("volumetric-raymarch-bind"),
+            layout: &self.raymarch_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(shadow_depth),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(shadow_compare),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&self.scatter_view),
+                },
+            ],
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("volumetric-raymarch"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.raymarch_pipeline);
+            pass.set_bind_group(0, &ray_bind, &[]);
+            pass.dispatch_workgroups(
+                self.half_width.div_ceil(8),
+                self.half_height.div_ceil(8),
+                1,
+            );
+        }
+        self.raymarch_dispatches.set(self.raymarch_dispatches.get() + 1);
+
+        let up_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("volumetric-upsample-bind"),
+            layout: &self.upsample_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&self.scatter_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(scene_depth),
+                },
+            ],
+        });
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("volumetric-upsampler"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: target_load,
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.upsample_pipeline);
+        pass.set_bind_group(0, &up_bind, &[]);
+        pass.draw(0..3, 0..1);
+        self.upsample_draws.set(self.upsample_draws.get() + 1);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
