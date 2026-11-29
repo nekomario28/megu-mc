@@ -115,7 +115,7 @@ use crate::clipboard::{ClipboardOutcome, SystemClipboard};
 use crate::entity_appearance::{EntityAppearanceQuery, RuntimeEntityAppearanceAtlas};
 use crate::item_visuals_3d::{
     SpriteRgba, build_winit_window_icon, discover_official_builtin_packs, merged_end_credits_lines,
-    upgrade_item_icon_atlas_with_3d_blocks,
+    upgrade_item_icon_atlas_with_3d_block_faces, upgrade_item_icon_atlas_with_3d_blocks,
 };
 use crate::live_session::{
     CLOUD_SUBWORLD_ID, CloudDeckMode, CrosshairPick, EntityContactShadowQuad, LiveSession,
@@ -10741,7 +10741,10 @@ impl GpuApp {
         }
         if !self.item_icon_atlas_uploaded {
             if let Some(mut atlas) = live.item_icon_atlas.take() {
-                upgrade_ui_item_icon_atlas_with_3d_blocks(&mut atlas);
+                // `atlas_meta` stays resident, so the block-model stack is
+                // available here to resolve each cube's per-face sprites.
+                let models = live.atlas_meta.as_ref().map(|meta| &meta.model_stack);
+                upgrade_ui_item_icon_atlas_with_3d_blocks(&mut atlas, models);
                 // Same RAM/VRAM split as the block atlas: `rgba`
                 // uploads once, the uv map stays CPU-side for
                 // `UiCommand::ItemIcon` tessellation.
@@ -12618,14 +12621,14 @@ fn overlay_hotbar_stack_metadata(
         }
         let count = std::str::from_utf8(&digits[start..]).unwrap_or("1");
         let tx = x + 20 * s - text_width(count, scale.max(1)) as i32;
-        out.text_str(
-            tx + s,
-            y + 13 * s,
+        // Vanilla's stack count: `drawString(..., shadow = true)`.
+        out.text_shadowed_str(
+            tx,
+            y + 12 * s,
             scale.max(1),
-            megu_ui::draw::palette::TEXT_SHADOW,
+            megu_ui::draw::palette::TEXT,
             count,
         );
-        out.text_str(tx, y + 12 * s, scale.max(1), megu_ui::draw::palette::TEXT, count);
     }
     let (Some(damage), Some(max_damage)) = (stack.damage, stack.max_damage) else {
         return;
@@ -14710,33 +14713,164 @@ fn extract_item_icon_cell(atlas: &megu_ui::draw::ItemIconAtlas, name: &str) -> O
     Some(rgba)
 }
 
+/// Face textures one cube-block item model binds, already rewritten into the
+/// item-icon atlas' own id space (`minecraft:block/oak_log_top` →
+/// `minecraft:oak_log_top`, because
+/// [`build_item_icon_atlas`](crate::recipe_ingest::build_item_icon_atlas)
+/// keys `textures/{item,block}/*` by bare stem).
+struct CubeItemFaces {
+    top: String,
+    side: String,
+    /// `grass_block`-style secondary side layer, alpha-composited over
+    /// `side` before lighting.
+    overlay: Option<String>,
+}
+
+/// Resolve a cube-block item's per-face textures from the resident model
+/// stack.
+///
+/// Vanilla's `models/block/cube_column.json` binds `end` to UP/DOWN and `side`
+/// to the four horizontal faces, and `models/item/oak_log.json` is
+/// `{"parent":"minecraft:block/oak_log"}` with
+/// `{"end":"block/oak_log_top","side":"block/oak_log"}` — so the top face of
+/// a log icon is the ring texture, not the bark. `cube_bottom_top` blocks use
+/// `top`/`side`, and grass-family blocks add an `overlay`. Only models that
+/// bind a distinct up-face slot are reported; everything else keeps the
+/// existing single-sprite bake.
+fn cube_item_faces(
+    models: &megu_client_mesh::model_baker::ResourcePackModelStack,
+    item: &str,
+) -> Option<CubeItemFaces> {
+    let (namespace, stem) = item.split_once(':')?;
+    // Block items have no `models/item` file unless one was authored, so try
+    // the item model first (it may carry overrides) and then the block model.
+    for model in [
+        format!("{namespace}:item/{stem}"),
+        format!("{namespace}:block/{stem}"),
+    ] {
+        let Ok(textures) = models.resolved_textures(&model) else {
+            continue;
+        };
+        let top = textures
+            .get("end")
+            .or_else(|| textures.get("top"))
+            .map(String::as_str);
+        let Some(top) = top else {
+            continue;
+        };
+        let side = textures
+            .get("side")
+            .or_else(|| textures.get("all"))
+            .map(String::as_str)
+            .unwrap_or(top);
+        return Some(CubeItemFaces {
+            top: icon_id_from_texture(top),
+            side: icon_id_from_texture(side),
+            overlay: textures.get("overlay").map(|id| icon_id_from_texture(id)),
+        });
+    }
+    None
+}
+
+/// `minecraft:block/oak_log_top` → `minecraft:oak_log_top` — the id
+/// [`build_item_icon_atlas`](crate::recipe_ingest::build_item_icon_atlas)
+/// files that sprite under. Bare ids (`oak_log`) are `minecraft:`-relative.
+fn icon_id_from_texture(texture: &str) -> String {
+    let (namespace, path) = texture
+        .split_once(':')
+        .map_or(("minecraft", texture), |(ns, path)| (ns, path));
+    let stem = path
+        .strip_prefix("block/")
+        .or_else(|| path.strip_prefix("item/"))
+        .unwrap_or(path);
+    format!("{namespace}:{stem}")
+}
+
+/// Rewrite cube-block item icons into isometric cube renders.
+///
+/// `models` is the resident block-model stack
+/// ([`CompiledAssetMeta::model_stack`](crate::live_session::CompiledAssetMeta));
+/// when it is present every block whose model binds a distinct up-face
+/// texture (`cube_column`'s `end`, `cube_bottom_top`'s `top`) is baked from
+/// those faces, and an `overlay` layer is composited over the sides the way
+/// `grass_block` needs. Blocks the stack cannot describe keep the previous
+/// single-sprite cube. Returns the number of atlas cells rewritten.
 pub fn upgrade_ui_item_icon_atlas_with_3d_blocks(
     atlas: &mut megu_ui::draw::ItemIconAtlas,
+    models: Option<&megu_client_mesh::model_baker::ResourcePackModelStack>,
 ) -> usize {
     const CELL: u32 = megu_ui::draw::ITEM_ICON_CELL;
-    let mut extracted = Vec::new();
+    // Every distinct sprite cell the bake needs, owned here so all borrowed
+    // `SpriteRgba` views below outlive the render.
+    let mut cells: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut flat: Vec<(String, usize)> = Vec::new();
+    let mut faced: Vec<(String, usize, usize, Option<usize>)> = Vec::new();
     for item_id in 0..2048u32 {
         let name = crate::recipe_ingest::item_name_for_id(item_id);
         if !probable_cube_block_icon(&name) || !name.contains(':') {
             continue;
         }
-        if let Some(rgba) = extract_item_icon_cell(atlas, &name) {
-            if !extracted
-                .iter()
-                .any(|(existing, _): &(String, Vec<u8>)| *existing == name)
-            {
-                extracted.push((name, rgba));
+        if flat.iter().any(|(existing, _)| *existing == name)
+            || faced.iter().any(|(existing, ..)| *existing == name)
+        {
+            continue;
+        }
+        let Some(base) = extract_item_icon_cell(atlas, &name) else {
+            continue;
+        };
+        if base.len() != (CELL * CELL * 4) as usize {
+            continue;
+        }
+        let faces = models.and_then(|models| cube_item_faces(models, &name));
+        // The base cell is `textures/block/<stem>.png` for overriding models
+        // — the bark of a log — which vanilla uses for both vertical faces.
+        let side_cell = match faces.as_ref() {
+            Some(faces) if faces.side != name => {
+                extract_item_icon_cell(atlas, &faces.side).filter(|rgba| {
+                    rgba.len() == (CELL * CELL * 4) as usize
+                })
             }
-        }
+            _ => None,
+        };
+        let top_cell = faces.as_ref().and_then(|faces| {
+            extract_item_icon_cell(atlas, &faces.top)
+                .filter(|rgba| rgba.len() == (CELL * CELL * 4) as usize)
+        });
+        let (Some(faces), Some(top_cell)) = (faces, top_cell) else {
+            flat.push((name.clone(), cell_slot(&mut cells, &name, base)));
+            continue;
+        };
+        let top = cell_slot(&mut cells, &faces.top, top_cell);
+        let side = match side_cell {
+            Some(rgba) => cell_slot(&mut cells, &faces.side, rgba),
+            None => cell_slot(&mut cells, &name, base),
+        };
+        let overlay = faces.overlay.as_ref().and_then(|overlay| {
+            extract_item_icon_cell(atlas, overlay)
+                .filter(|rgba| rgba.len() == (CELL * CELL * 4) as usize)
+                .map(|rgba| cell_slot(&mut cells, overlay, rgba))
+        });
+        faced.push((name, top, side, overlay));
     }
-    let mut inputs = std::collections::BTreeMap::new();
-    for (name, rgba) in &extracted {
-        if rgba.len() == (CELL * CELL * 4) as usize {
-            let sprite = SpriteRgba::new(CELL, CELL, rgba);
-            inputs.insert(name.clone(), (sprite, sprite, None));
-        }
+
+    let mut flat_inputs = std::collections::BTreeMap::new();
+    for (name, index) in &flat {
+        let sprite = SpriteRgba::new(CELL, CELL, &cells[*index].1);
+        flat_inputs.insert(name.clone(), (sprite, sprite, None));
     }
-    let upgraded = upgrade_item_icon_atlas_with_3d_blocks(&inputs, CELL);
+    let mut faced_inputs = std::collections::BTreeMap::new();
+    for (name, top, side, overlay) in &faced {
+        let top = SpriteRgba::new(CELL, CELL, &cells[*top].1);
+        let side = SpriteRgba::new(CELL, CELL, &cells[*side].1);
+        let overlay = overlay.map(|index| SpriteRgba::new(CELL, CELL, &cells[index].1));
+        faced_inputs.insert(name.clone(), (top, side, side, overlay, None));
+    }
+
+    let mut upgraded = upgrade_item_icon_atlas_with_3d_blocks(&flat_inputs, CELL);
+    upgraded.extend(upgrade_item_icon_atlas_with_3d_block_faces(
+        &faced_inputs,
+        CELL,
+    ));
     let mut replaced = 0usize;
     for (name, rgba) in &upgraded {
         let Some([u0, v0, u1, v1]) = atlas.uv(name) else {
@@ -14758,6 +14892,15 @@ pub fn upgrade_ui_item_icon_atlas_with_3d_blocks(
         replaced += 1;
     }
     replaced
+}
+
+/// Index of `name`'s cell in `cells`, storing `rgba` on first use.
+fn cell_slot(cells: &mut Vec<(String, Vec<u8>)>, name: &str, rgba: Vec<u8>) -> usize {
+    if let Some(index) = cells.iter().position(|(existing, _)| existing == name) {
+        return index;
+    }
+    cells.push((name.to_owned(), rgba));
+    cells.len() - 1
 }
 
 fn vanilla_dye_color_name(color: u8) -> &'static str {
@@ -18708,6 +18851,7 @@ mod title_text_filter_tests {
             scale,
             color: UiColor::rgb(255, 255, 255),
             text: text.to_owned(),
+            shadow: true,
         };
         for scale in 1..=4 {
             assert!(is_builtin_title_text(&text_cmd(3 * scale, "MINECRAFT")));

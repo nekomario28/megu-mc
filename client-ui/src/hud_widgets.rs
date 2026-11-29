@@ -1230,11 +1230,20 @@ impl Ctx<'_> {
     /// Caller guarantees the string fits; only the y bounds and left
     /// edge are checked — pre-clipped strings are the norm here.
     fn emit(&mut self, x: i32, y: i32, m: u32, color: UiColor, s: &str) {
+        self.emit_with_shadow(x, y, m, color, s, false);
+    }
+
+    fn emit_with_shadow(&mut self, x: i32, y: i32, m: u32, color: UiColor, s: &str, shadow: bool) {
         let cell = 8 * m as i32;
         if x < 0 || y < 0 || y + cell > self.h || x >= self.w || s.is_empty() {
             return;
         }
-        self.out.text_str(x * self.s as i32, y * self.s as i32, m * self.s, color, s);
+        let (x, y, scale) = (x * self.s as i32, y * self.s as i32, m * self.s);
+        if shadow {
+            self.out.text_shadowed_str(x, y, scale, color, s);
+        } else {
+            self.out.text_str(x, y, scale, color, s);
+        }
     }
 
     /// Left-aligned text clipped to the cells that fit before the
@@ -1251,10 +1260,9 @@ impl Ctx<'_> {
         self.emit(x, y, m, color, first_chars(s, cells));
     }
 
-    /// Pre-clipped left-aligned text with a 1-logical-px drop shadow.
+    /// Pre-clipped left-aligned text with vanilla's 1-px drop shadow.
     fn shadow(&mut self, x: i32, y: i32, m: u32, color: UiColor, s: &str) {
-        self.emit(x + 1, y + 1, m, palette::TEXT_SHADOW, s);
-        self.emit(x, y, m, color, s);
+        self.emit_with_shadow(x, y, m, color, s, true);
     }
 
     /// Centered text on logical `cx`, clipped to `[EDGE, w-EDGE]`.

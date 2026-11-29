@@ -790,6 +790,10 @@ fn push_bridge_scissor(scissors: &mut Vec<UiRect>, viewport: UiRect, rect: UiRec
 /// bridge validation/diagnostics; the current native renderer has one GUI
 /// atlas binding, so the normalized UV sample is the renderable payload.
 ///
+/// `DrawText` carries no style flags on the wire, so bridge text lowers
+/// flat (`shadow = false`); the `DrawItemIcon` stack count does use
+/// vanilla's font shadow, exactly as `ItemRenderer`'s decorations do.
+///
 /// `PushScissor`/`PopScissor` emit no commands. Defensive extra pops are
 /// ignored; malformed wire batches are already rejected by the codec.
 pub fn lower_bridge_batch_to_draw_list(
@@ -829,6 +833,7 @@ pub fn lower_bridge_batch_to_draw_list(
                             scale: u32::from(*scale).max(1),
                             color: color_of(*rgba),
                             text: text.clone(),
+                            shadow: false,
                         },
                         Some(clip),
                     );
@@ -903,6 +908,7 @@ pub fn lower_bridge_batch_to_draw_list(
                                 x: tx,
                                 y: ty,
                                 scale: 1,
+                                shadow: true,
                                 color: palette::TEXT,
                                 text: label,
                             },
@@ -981,6 +987,7 @@ pub fn lower_bridge_batch_to_draw_cmds(
                         y: *y,
                         scale: u32::from(*scale).max(1),
                         color: color_of(*rgba),
+                        shadow: false,
                         text: text.clone(),
                     });
                 }
@@ -1020,6 +1027,7 @@ pub fn lower_bridge_batch_to_draw_cmds(
                             y: ty,
                             scale: 1,
                             color: palette::TEXT,
+                            shadow: true,
                             text: label,
                         });
                     }

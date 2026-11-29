@@ -621,7 +621,8 @@ pub fn draw_vanilla_separator(list: &mut UiDrawList, kit: &VanillaWidgets, x: i3
     }
 }
 
-/// Text with the 1-px vanilla drop shadow (`#3F3F3F` at +1,+1 logical).
+/// Text with vanilla's 1-px drop shadow: the tessellator paints the dimmed
+/// (`0.25`-brightness) copy of `color` at `+1,+1` first, then the glyphs.
 pub fn draw_text_shadowed(
     list: &mut UiDrawList,
     kit: &VanillaWidgets,
@@ -630,9 +631,7 @@ pub fn draw_text_shadowed(
     color: UiColor,
     text: &str,
 ) {
-    let off = kit.px(1);
-    list.text_str(x + off, y + off, kit.scale, palette::TEXT_SHADOW, text);
-    list.text_str(x, y, kit.scale, color, text);
+    list.text_shadowed_str(x, y, kit.scale, color, text);
 }
 
 /// `rect` shrunk by `m` px on every side (device px, clamped to empty).
@@ -860,8 +859,9 @@ mod tests {
         let mut list = UiDrawList::new();
         let kit = vector_kit();
         draw_vanilla_button(&mut list, &kit, 4, 4, 60, "Done", VanillaButtonState::Normal);
-        // Face + 4 bevel edges + outline + shadow + label.
-        assert!(list.len() >= 8, "button should emit bevel+text cmds");
+        // Face + 4 bevel edges + outline + the shadowed label. The label is
+        // one command: the tessellator emits the dimmed shadow pass itself.
+        assert_eq!(list.len(), 7, "button should emit bevel+text cmds");
         assert!(list.commands.iter().any(|c| matches!(
             c,
             crate::draw::UiCommand::FillRect { color, .. } if *color == palette::BUTTON

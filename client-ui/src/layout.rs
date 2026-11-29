@@ -671,12 +671,30 @@ impl Ctx<'_> {
         let budget = ((self.w - x) / mult as i32).max(0) as usize;
         let s = crate::draw::first_px(s, budget);
         self.list
-            .text_str(x * self.s, y * self.s, mult * self.s as u32, color, s);
+            .text_shadowed_str(x * self.s, y * self.s, mult * self.s as u32, color, s);
     }
 
     /// Centered text: `cx` is the logical center x. Strings wider than
     /// the viewport are clipped so they still fit.
     fn ctext(&mut self, cx: i32, y: i32, mult: u32, color: UiColor, s: &str) {
+        if y < self.clip_top || y + 8 * mult as i32 > self.h {
+            return;
+        }
+        let budget = ((self.w - 8) / mult as i32).max(0) as usize;
+        let s = crate::draw::first_px(s, budget);
+        let w = text_width(s, mult * self.s as u32) as i32;
+        self.list.text_shadowed_str(
+            (cx * self.s - w / 2).max(0),
+            y * self.s,
+            mult * self.s as u32,
+            color,
+            s,
+        );
+    }
+
+    /// [`ctext`](Self::ctext) with vanilla's `shadow = false`: the caller
+    /// paints its own outline (the XP level number does — see GUI-XP-1).
+    fn ctext_flat(&mut self, cx: i32, y: i32, mult: u32, color: UiColor, s: &str) {
         if y < self.clip_top || y + 8 * mult as i32 > self.h {
             return;
         }
@@ -705,7 +723,7 @@ impl Ctx<'_> {
         let budget = ((self.w - x).min(width) / mult as i32).max(0) as usize;
         let clipped = crate::draw::first_px(&self.hud_scratch, budget);
         self.list
-            .text_str(x * self.s, y * self.s, mult * self.s as u32, color, clipped);
+            .text_shadowed_str(x * self.s, y * self.s, mult * self.s as u32, color, clipped);
     }
 
     fn hud_ctext(&mut self, cx: i32, y: i32, mult: u32, color: UiColor, text: &str, limit: usize) {
@@ -717,7 +735,7 @@ impl Ctx<'_> {
         let budget = ((self.w - 8) / mult as i32).max(0) as usize;
         let clipped = crate::draw::first_px(&self.hud_scratch, budget);
         let w = text_width(clipped, mult * self.s as u32) as i32;
-        self.list.text_str(
+        self.list.text_shadowed_str(
             (cx * self.s - w / 2).max(0),
             y * self.s,
             mult * self.s as u32,
@@ -881,12 +899,9 @@ impl Ctx<'_> {
         let ty = y + (h - 8) / 2;
         if use_condensed {
             let tx = x + (w - condensed_width) / 2;
-            self.condensed_text(tx + 1, ty + 1, UiColor::rgba(0, 0, 0, 140), clipped);
             self.condensed_text(tx, ty, fg, clipped);
         } else {
             let (tx, ty) = self.centered_in(x + w / 2, y, h, clipped, 1);
-            // 1-px drop shadow behind the caption for legibility.
-            self.text(tx + 1, ty + 1, 1, UiColor::rgba(0, 0, 0, 140), clipped);
             self.text(tx, ty, 1, fg, clipped);
         }
         if let Some(id) = tag {
@@ -957,7 +972,6 @@ impl Ctx<'_> {
             self.truncated.push(format!("{tag:?}: {label}"));
         }
         let (tx, ty) = self.centered_in(x + w / 2, y, h, clipped, 1);
-        self.text(tx + 1, ty + 1, 1, UiColor::rgba(0, 0, 0, 140), clipped);
         self.text(tx, ty, 1, pal::TEXT, clipped);
         if let Some(id) = tag {
             self.region(id, r);
@@ -1322,7 +1336,6 @@ fn icon_btn(ctx: &mut Ctx, id: WidgetId, r: UiRect, label: &str) {
     }
     ctx.btn(id, r, "");
     let (tx, ty) = ctx.centered_in(r.x + r.w as i32 / 2, r.y, r.h as i32, label, 1);
-    ctx.text(tx + 1, ty + 1, 1, UiColor::rgba(0, 0, 0, 140), label);
     ctx.text(tx, ty, 1, pal::TEXT, label);
 }
 
@@ -5437,11 +5450,13 @@ fn hud_experience(ctx: &mut Ctx, hud: &HudState) {
     }
     if hud.xp_level > 0 {
         // Vanilla's green level text with its dark drop shadow, centered
-        // in the empty middle of the hearts/hunger band.
+        // in the empty middle of the hearts/hunger band. Both passes stay
+        // flat: vanilla paints this number with a four-way opaque outline
+        // rather than the font shadow (see GUI-XP-1).
         let level = hud.xp_level.to_string();
         let y = h - vm::XP_LEVEL_Y_OFFSET;
-        ctx.ctext(cx + 1, y + 1, 1, UiColor::rgba(0, 0, 0, 200), &level);
-        ctx.ctext(cx, y, 1, UiColor::rgb(0x80, 0xff, 0x20), &level);
+        ctx.ctext_flat(cx + 1, y + 1, 1, UiColor::rgba(0, 0, 0, 200), &level);
+        ctx.ctext_flat(cx, y, 1, UiColor::rgb(0x80, 0xff, 0x20), &level);
     }
 }
 
@@ -6096,14 +6111,7 @@ fn layout_sign_editor_impl(
     let label = crate::draw::first_px(label, (done_w - 8).max(0) as usize);
     let label_w = text_width(label, ms) as i32;
     let label_y = done.y + ((done.h as i32 - 8 * ms_i) / 2).max(0);
-    out.text_str(
-        done.x + (done.w as i32 - label_w) / 2 + ms_i,
-        label_y + ms_i,
-        ms,
-        UiColor::rgba(0, 0, 0, 140),
-        label,
-    );
-    out.text_str(
+    out.text_shadowed_str(
         done.x + (done.w as i32 - label_w) / 2,
         label_y,
         ms,

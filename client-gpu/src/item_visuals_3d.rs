@@ -66,33 +66,81 @@ fn in_unit_range(value: f32) -> bool {
     (-EPSILON..=1.0 + EPSILON).contains(&value)
 }
 
+// Vanilla's GUI item transform is the block model's `display.gui`:
+// `rotation [30, 225, 0]`, `scale 0.625`, `gui_light: side`
+// (`assets/minecraft/models/block/block.json`), applied inside
+// `GuiGraphics.renderItem`'s `scale(16, -16, 16)`. Projecting the unit cube
+// through yaw-then-pitch gives a **2:1** top diamond and a silhouette of
+// `√2 × (√2·sin30° + cos30°)` = `1.41421 × 1.57313` model units — taller than
+// it is wide — with each vertical edge projecting to `cos30° = 0.86603` model
+// units, i.e. `cos30°/√2 = 0.6124` diamond widths.
+//
+// The icon cell is normalised so the silhouette's taller axis fills it, which
+// keeps that aspect instead of forcing the cube into a 1:1 square.
+const ISO_COS30: f32 = 0.866_025_4;
+/// `√2` model units — the projected width of the cube.
+const ISO_DIAMOND_WIDTH: f32 = std::f32::consts::SQRT_2;
+/// `√2·sin30° + cos30°` — the projected silhouette height in model units.
+const ISO_SILHOUETTE_HEIGHT: f32 = ISO_DIAMOND_WIDTH * 0.5 + ISO_COS30;
+/// Model unit → cell fraction: the silhouette height fills the cell.
+const ISO_FIT: f32 = 1.0 / ISO_SILHOUETTE_HEIGHT;
+/// Half-width of the top diamond: `√2/2` of a model unit, scaled.
+const ISO_HALF_DIAGONAL: f32 = ISO_FIT * (ISO_DIAMOND_WIDTH * 0.5);
+/// Vertical edge of one side face, in cell fractions.
+const ISO_VERTICAL_EDGE: f32 = ISO_FIT * ISO_COS30;
+/// `√2/4` of a model unit — the diamond's half height, scaled.
+const ISO_HALF_DIAMOND_HEIGHT: f32 = ISO_FIT * (ISO_DIAMOND_WIDTH * 0.25);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum IsoFace {
     Top,
+    /// The `+x` (vanilla EAST) face, on the icon's left.
     Left,
+    /// The `-z` (vanilla NORTH) face, on the icon's right.
     Right,
 }
 
+/// Forward projection of a block-local point (`0..=1` per axis) into the
+/// normalised icon cell — the inverse of [`iso_face_uv`]. Test-only: it exists
+/// so the round-trip tests pin both halves of the mapping.
+#[cfg(test)]
+fn iso_project(x: f32, y: f32, z: f32) -> (f32, f32) {
+    let (a, b, c) = (x - 0.5, y - 0.5, z - 0.5);
+    (
+        0.5 - ISO_HALF_DIAGONAL * (a + c),
+        0.5 - ISO_VERTICAL_EDGE * b + ISO_HALF_DIAMOND_HEIGHT * (a - c),
+    )
+}
+
 /// Classify a point in the unit-square icon projection and return the face's
-/// local UV. The projection uses vertical cube edges and a 2:1 isometric top
-/// diamond. Shared edges are deterministic: top first, then left, then right.
+/// local UV. The two visible vertical faces are vanilla's EAST (`+x`) and
+/// NORTH (`-z`), whose UVs follow `FaceBakery`'s `u = 1 - z` / `u = 1 - x`
+/// with `v = 1 - y`. Shared edges are deterministic: top first, then left,
+/// then right.
 fn iso_face_uv(x: f32, y: f32) -> Option<(IsoFace, f32, f32)> {
-    let top_u = 2.0 * y + x - 0.5;
-    let top_v = 2.0 * y - x + 0.5;
-    if in_unit_range(top_u) && in_unit_range(top_v) {
-        return Some((IsoFace::Top, top_u, top_v));
+    // `a + c` and `b` are recoverable from the horizontal position alone;
+    // `a - c` follows from the vertical position once a face is assumed.
+    let sum = (0.5 - x) / ISO_HALF_DIAGONAL;
+    let difference = (y - (0.5 - ISO_VERTICAL_EDGE * 0.5)) / ISO_HALF_DIAMOND_HEIGHT;
+
+    let a = 0.5 * (sum + difference);
+    let c = 0.5 * (sum - difference);
+    if in_unit_range(a + 0.5) && in_unit_range(c + 0.5) {
+        return Some((IsoFace::Top, a + 0.5, c + 0.5));
     }
 
-    let left_u = 2.0 * x;
-    let left_v = 2.0 * y - 0.5 - x;
-    if in_unit_range(left_u) && in_unit_range(left_v) {
-        return Some((IsoFace::Left, left_u, left_v));
+    // EAST face: `x = 1`, so `c = sum - 0.5` and `a - c = 1 - sum`.
+    let c = sum - 0.5;
+    let b = (0.5 + ISO_HALF_DIAMOND_HEIGHT * (1.0 - sum) - y) / ISO_VERTICAL_EDGE;
+    if in_unit_range(c + 0.5) && in_unit_range(b + 0.5) {
+        return Some((IsoFace::Left, 0.5 - c, 0.5 - b));
     }
 
-    let right_u = 2.0 * x - 1.0;
-    let right_v = 2.0 * y + x - 1.5;
-    if in_unit_range(right_u) && in_unit_range(right_v) {
-        return Some((IsoFace::Right, right_u, right_v));
+    // NORTH face: `z = 0`, so `a = sum + 0.5` and `a - c = sum + 1`.
+    let a = sum + 0.5;
+    let b = (0.5 + ISO_HALF_DIAMOND_HEIGHT * (sum + 1.0) - y) / ISO_VERTICAL_EDGE;
+    if in_unit_range(a + 0.5) && in_unit_range(b + 0.5) {
+        return Some((IsoFace::Right, 0.5 - a, 0.5 - b));
     }
 
     None
@@ -473,4 +521,123 @@ pub fn merged_end_credits_lines(
         append_credit_block(&mut lines, normalized_text_lines(postcredits));
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn close(actual: f32, expected: f32) -> bool {
+        (actual - expected).abs() < 1.0e-4
+    }
+
+    /// GUI-ICON-2: the icon projection is vanilla's `display.gui` transform
+    /// (`rotation [30, 225, 0]`, `scale 0.625`, inside
+    /// `GuiGraphics.renderItem`'s `scale(16, -16, 16)`), so the top diamond is
+    /// 2:1, the silhouette is taller than wide (`1.41421 : 1.57313`) and a
+    /// vertical cube edge is `0.6124` diamond widths — not the `0.5` a square
+    /// 2:1 diamond with a half-height side produces.
+    #[test]
+    fn iso_projection_matches_vanillas_gui_display_transform() {
+        let corners = [
+            iso_project(0.0, 1.0, 0.0),
+            iso_project(1.0, 1.0, 1.0),
+            iso_project(1.0, 1.0, 0.0),
+            iso_project(0.0, 1.0, 1.0),
+        ];
+        let expected = [
+            (0.949_49, 0.224_75),
+            (0.050_51, 0.224_75),
+            (0.5, 0.449_49),
+            (0.5, 0.000_01),
+        ];
+        for (corner, want) in corners.iter().zip(expected) {
+            assert!(
+                close(corner.0, want.0) && close(corner.1, want.1),
+                "top corner {corner:?} != {want:?}"
+            );
+        }
+
+        let diamond_width = corners[0].0 - corners[1].0;
+        assert!(
+            close(ISO_VERTICAL_EDGE / diamond_width, 0.612_37),
+            "vertical edge is {} diamond widths",
+            ISO_VERTICAL_EDGE / diamond_width
+        );
+        assert!(close(diamond_width, 1.414_21 / 1.573_13));
+        assert!(close(1.0 / diamond_width, 1.573_13 / 1.414_21));
+        assert!(
+            close(diamond_width * 0.5, 0.449_49),
+            "top diamond must stay 2:1 ({diamond_width})"
+        );
+        assert_eq!(ISO_DIAMOND_WIDTH, std::f32::consts::SQRT_2);
+    }
+
+    /// The classifier inverts [`iso_project`]: every face's interior round trips
+    /// to its own `(u, v)` instead of the rotated-square mapping the
+    /// 2:1-diamond shortcut produced.
+    #[test]
+    fn iso_face_uv_inverts_the_projection_on_every_face() {
+        // Interior samples: the shared face edges are legitimately ambiguous
+        // and resolve to the top face first (see the test below).
+        for x in [0.25, 0.5, 0.75] {
+            for z in [0.25, 0.5, 0.75] {
+                let (px, py) = iso_project(x, 1.0, z);
+                let (face, u, v) = iso_face_uv(px, py).expect("top face on the projection");
+                assert_eq!(face, IsoFace::Top);
+                assert!(close(u, x) && close(v, z), "top ({u},{v}) != ({x},{z})");
+            }
+        }
+        // EAST (`+x`) is sampled as `u = 1 - z`, `v = 1 - y`.
+        for y in [0.25, 0.5, 0.75] {
+            for z in [0.25, 0.5, 0.75] {
+                let (px, py) = iso_project(1.0, y, z);
+                let (face, u, v) = iso_face_uv(px, py).expect("east face on the projection");
+                assert_eq!(face, IsoFace::Left);
+                assert!(
+                    close(u, 1.0 - z) && close(v, 1.0 - y),
+                    "east ({u},{v}) != ({},{})",
+                    1.0 - z,
+                    1.0 - y
+                );
+            }
+        }
+        // NORTH (`-z`) is sampled as `u = 1 - x`, `v = 1 - y`.
+        for x in [0.25, 0.5, 0.75] {
+            for y in [0.25, 0.5, 0.75] {
+                let (px, py) = iso_project(x, y, 0.0);
+                let (face, u, v) = iso_face_uv(px, py).expect("north face on the projection");
+                assert_eq!(face, IsoFace::Right);
+                assert!(
+                    close(u, 1.0 - x) && close(v, 1.0 - y),
+                    "north ({u},{v}) != ({},{})",
+                    1.0 - x,
+                    1.0 - y
+                );
+            }
+        }
+        // The top diamond's shared edges keep the documented top-first
+        // priority, so the silhouette never shows a seam.
+        let (px, py) = iso_project(0.5, 1.0, 0.0);
+        assert_eq!(
+            iso_face_uv(px, py).map(|(face, ..)| face),
+            Some(IsoFace::Top)
+        );
+    }
+
+    /// The raster covers a tall hexagonal silhouette: square-cell corners stay
+    /// transparent while the cube spans the full cell height.
+    #[test]
+    fn iso_raster_covers_a_tall_hexagon() {
+        let white = [255u8; 16 * 16 * 4];
+        let sprite = SpriteRgba::new(16, 16, &white);
+        let out = render_isometric_block_icon_rgba(&sprite, &sprite, &sprite, 32, None);
+        let opaque = |x: usize, y: usize| out[(y * 32 + x) * 4 + 3] > 0;
+        for (x, y) in [(0usize, 0usize), (31, 0), (0, 31), (31, 31)] {
+            assert!(!opaque(x, y), "corner ({x},{y}) must stay transparent");
+        }
+        assert!(opaque(16, 0) && opaque(16, 31), "cube must fill the height");
+        assert!(opaque(16, 7), "top diamond centre");
+        assert!(!opaque(0, 7), "left of the diamond stays transparent");
+    }
 }

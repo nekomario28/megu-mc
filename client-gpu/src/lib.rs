@@ -1204,6 +1204,7 @@ pub fn fingerprint_draw_list(width: u32, height: u32, list: &UiDrawList) -> u64 
                 scale,
                 color,
                 text,
+                shadow,
             } => {
                 hash.update_u8(2);
                 hash.update_i32(*x);
@@ -1211,6 +1212,9 @@ pub fn fingerprint_draw_list(width: u32, height: u32, list: &UiDrawList) -> u64 
                 hash.update_u32(*scale);
                 fnv1a_color(&mut hash, color);
                 hash.update_str(text);
+                // The drop shadow doubles the emitted glyph quads, so a
+                // flag flip has to invalidate the retained frame.
+                hash.update_u8(u8::from(*shadow));
                 hash.update_u8(0xff);
             }
             UiCommand::ProgressBar {

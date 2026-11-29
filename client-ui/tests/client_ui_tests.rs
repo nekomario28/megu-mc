@@ -1478,6 +1478,7 @@ fn draw_commands_match_spec_shape() {
         scale: 1,
         color: megu_client_ui::draw::UiColor::rgb(255, 255, 255),
         text: "ok".to_string(),
+        shadow: false,
     });
     assert_eq!(list.len(), 3);
     let rgba = rasterize_draw_list(32, 32, &list);

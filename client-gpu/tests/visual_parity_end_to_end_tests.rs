@@ -142,8 +142,77 @@ fn cube_item_icons_are_replaced_with_isometric_pixels() {
     builder.add("minecraft:stone", 16, 16, &sprite);
     let mut atlas = builder.finish();
     let before = atlas.rgba.clone();
-    let replaced = upgrade_ui_item_icon_atlas_with_3d_blocks(&mut atlas);
+    let replaced = upgrade_ui_item_icon_atlas_with_3d_blocks(&mut atlas, None);
     assert!(replaced > 0, "stone must be recognized as a cube block");
     assert_ne!(atlas.rgba, before);
     assert!(atlas.rgba.as_chunks::<4>().0.iter().any(|p| p[3] == 0));
+}
+
+/// GUI-ICON-1: `models/block/cube_column` binds `end` to UP/DOWN and `side`
+/// to N/S/E/W, and `models/item/oak_log` is
+/// `{"end": "block/oak_log_top", "side": "block/oak_log"}`. The icon's top
+/// face therefore has to be the end grain, not the bark the flat cell holds.
+#[test]
+fn cube_column_top_face_comes_from_the_model_end_texture() {
+    /// All-opaque 16×16 cell in one colour.
+    fn cell(color: [u8; 4]) -> Vec<u8> {
+        vec![color; 16 * 16].concat()
+    }
+    let bark = [0x60u8, 0x40, 0x20, 255];
+    let rings = [0xE0u8, 0xC8, 0x80, 255];
+    let mut builder = megu_ui::draw::ItemIconAtlasBuilder::new();
+    builder.add("minecraft:oak_log", 16, 16, &cell(bark));
+    builder.add("minecraft:oak_log_top", 16, 16, &cell(rings));
+    let mut atlas = builder.finish();
+
+    // The resident model stack: an item model parenting the block model,
+    // exactly as the jar ships them.
+    let mut stack = megu_client_mesh::model_baker::ResourcePackModelStack::new();
+    let mut models = std::collections::BTreeMap::new();
+    for (id, json) in [
+        (
+            "block/oak_log",
+            r#"{"parent":"block/cube_column","textures":{"end":"block/oak_log_top","side":"block/oak_log"}}"#,
+        ),
+        (
+            "block/cube_column",
+            r##"{"textures":{"end":"#end","side":"#side"}}"##,
+        ),
+        ("item/oak_log", r#"{"parent":"block/oak_log"}"#),
+    ] {
+        models.insert(
+            id.to_owned(),
+            megu_client_mesh::model_baker::RawModelJson::parse(json).expect("model json parses"),
+        );
+    }
+    stack.push_pack(models);
+
+    let replaced = upgrade_ui_item_icon_atlas_with_3d_blocks(&mut atlas, Some(&stack));
+    assert!(replaced > 0, "oak_log must be rebuilt from its model faces");
+
+    let [u0, v0, u1, _] = atlas.uv("minecraft:oak_log").expect("oak_log cell");
+    let x0 = (u0 * atlas.width as f32).floor() as u32;
+    let y0 = (v0 * atlas.height as f32).floor() as u32;
+    assert_eq!(
+        (u1 * atlas.width as f32).ceil() as u32 - x0,
+        16,
+        "the icon keeps its 16 px cell"
+    );
+    let pixel = |x: u32, y: u32| -> [u8; 4] {
+        let index = (((y0 + y) * atlas.width + x0 + x) * 4) as usize;
+        atlas.rgba[index..index + 4].try_into().unwrap()
+    };
+    // The top diamond is lit at 1.0, so its centre keeps the end-grain hue;
+    // the side faces are bark shaded by the 0.80 / 0.60 directional lights.
+    let top = pixel(8, 3);
+    assert!(
+        top[0] > top[1] && top[1] > top[2] && top[0] >= 0xE0,
+        "top face is not the bright end grain: {top:?}"
+    );
+    let side = pixel(4, 10);
+    assert!(
+        side[2] < 0x40 && side[0] > side[2],
+        "side face is not shaded bark: {side:?}"
+    );
+    assert_ne!(top, bark, "top face still samples the single flat cell");
 }

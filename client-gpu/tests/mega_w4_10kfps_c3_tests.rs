@@ -167,6 +167,7 @@ fn f1_f3_f4_f5_gpu_ui_quads_cull_cache_hud_rev_and_shadow_u64() {
                 "F3 | frame {frame_idx} | {0:.3} ms",
                 frame_idx as f32 * 0.317
             ),
+            shadow: false,
         });
         let mesh = tessellate_draw_list(160, 120, &list);
         assert!(!mesh.indices.is_empty(), "F3 HUD must tessellate");

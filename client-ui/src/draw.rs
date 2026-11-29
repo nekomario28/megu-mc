@@ -263,12 +263,18 @@ pub enum UiCommand {
         thickness: u32,
     },
     /// Bitmap text. `'\n'` starts a new line at the original `x`.
+    ///
+    /// `shadow` is vanilla's `font.drawString(..., dropShadow)` flag: the
+    /// whole string is painted a second time first, one logical pixel right
+    /// and down of the glyphs, in [`text_shadow_color`] — a 0.25-brightness
+    /// copy of `color` whose alpha is preserved — before the glyph pass.
     Text {
         x: i32,
         y: i32,
         scale: u32,
         color: UiColor,
         text: String,
+        shadow: bool,
     },
     /// Horizontal progress bar: border, background, then a fill whose
     /// width is `fraction` (clamped to `0.0..=1.0`) of the interior.
@@ -447,13 +453,41 @@ impl UiDrawList {
         });
     }
 
+    /// Flat text — vanilla's `drawString(..., shadow = false)`. Most GUI
+    /// text wants [`text_shadowed`](Self::text_shadowed) instead.
     pub fn text(&mut self, x: i32, y: i32, scale: u32, color: UiColor, text: impl Into<String>) {
+        self.text_with_shadow(x, y, scale, color, text, false);
+    }
+
+    /// Text carrying vanilla's drop shadow: one dimmed copy of the glyphs at
+    /// `+1,+1` logical px, then the glyphs themselves.
+    pub fn text_shadowed(
+        &mut self,
+        x: i32,
+        y: i32,
+        scale: u32,
+        color: UiColor,
+        text: impl Into<String>,
+    ) {
+        self.text_with_shadow(x, y, scale, color, text, true);
+    }
+
+    fn text_with_shadow(
+        &mut self,
+        x: i32,
+        y: i32,
+        scale: u32,
+        color: UiColor,
+        text: impl Into<String>,
+        shadow: bool,
+    ) {
         self.push(UiCommand::Text {
             x,
             y,
             scale: scale.max(1),
             color,
             text: text.into(),
+            shadow,
         });
     }
 
@@ -461,6 +495,24 @@ impl UiDrawList {
     /// [`clear`](Self::clear)) instead of allocating a fresh `String` —
     /// zero heap traffic on a warm pool.
     pub fn text_str(&mut self, x: i32, y: i32, scale: u32, color: UiColor, text: &str) {
+        self.text_str_with_shadow(x, y, scale, color, text, false);
+    }
+
+    /// [`text_str`](Self::text_str) with vanilla's drop shadow (see
+    /// [`text_shadowed`](Self::text_shadowed)) and the same pooled buffer.
+    pub fn text_shadowed_str(&mut self, x: i32, y: i32, scale: u32, color: UiColor, text: &str) {
+        self.text_str_with_shadow(x, y, scale, color, text, true);
+    }
+
+    fn text_str_with_shadow(
+        &mut self,
+        x: i32,
+        y: i32,
+        scale: u32,
+        color: UiColor,
+        text: &str,
+        shadow: bool,
+    ) {
         let mut owned = self.string_pool.pop().unwrap_or_default();
         owned.clear();
         owned.push_str(text);
@@ -470,6 +522,7 @@ impl UiDrawList {
             scale: scale.max(1),
             color,
             text: owned,
+            shadow,
         });
     }
 
@@ -2264,124 +2317,140 @@ pub fn tessellate_draw_list_full_into(
                 push_ui_border(vertices, indices, *rect, *color, *thickness, clip);
             }
             UiCommand::Text {
-                x,
-                y,
+                x: base_x,
+                y: base_y,
                 scale,
-                color,
+                color: base_color,
                 text,
+                shadow,
             } => {
                 let cell = GLYPH_SIZE * scale;
-                let (mut cx, mut cy) = (*x, *y);
-                for ch in text.chars() {
-                    if ch == '\n' {
-                        cx = *x;
-                        cy += cell as i32;
-                        continue;
-                    }
-                    if let Some(glyph) = ascii_glyph(ch) {
-                        if glyph.width > 0 && ch != ' ' {
-                            if glyph.external {
-                                // External fonts do not occupy a baked atlas tile.
-                                for (col, row) in glyph.pixels() {
-                                    push_ui_quad_clipped(
-                                        vertices,
-                                        indices,
-                                        UiRect::new(
-                                            cx + (col * scale) as i32,
-                                            cy + (row * scale) as i32,
-                                            *scale,
-                                            *scale,
-                                        ),
-                                        white,
-                                        *color,
-                                        clip,
-                                    );
-                                }
-                            } else {
-                                let mut uv = tile_uv(glyph_index(ch));
-                                uv[0] += glyph.left as f32 / FONT_ATLAS_WIDTH as f32;
-                                uv[2] = uv[0] + glyph.width as f32 / FONT_ATLAS_WIDTH as f32;
-                                push_ui_quad_clipped(
-                                    vertices,
-                                    indices,
-                                    UiRect::new(
-                                        cx + (glyph.bearing * scale) as i32,
-                                        cy,
-                                        glyph.width * scale,
-                                        cell,
-                                    ),
-                                    uv,
-                                    *color,
-                                    clip,
-                                );
-                            }
+                // Vanilla's `Font.drawInternal` runs the whole string through
+                // the shadow pose first — same glyphs, one logical pixel right
+                // and down, `0.25` brightness — then the glyphs themselves.
+                let shadow_pass = shadow.then(|| {
+                    (
+                        TEXT_SHADOW_OFFSET[0] * *scale as i32,
+                        TEXT_SHADOW_OFFSET[1] * *scale as i32,
+                        text_shadow_color(*base_color),
+                    )
+                });
+                for (off_x, off_y, ink) in shadow_pass.into_iter().chain([(0, 0, *base_color)]) {
+                    let x = *base_x + off_x;
+                    let y = *base_y + off_y;
+                    let color = &ink;
+                    let (mut cx, mut cy) = (x, y);
+                    for ch in text.chars() {
+                        if ch == '\n' {
+                            cx = x;
+                            cy += cell as i32;
+                            continue;
                         }
-                        cx += (glyph.advance * scale) as i32;
-                        continue;
-                    }
-                    let wide = glyph_cells(ch) >= 2;
-                    let adv = if wide {
-                        FULLWIDTH_PX * scale
-                    } else {
-                        GLYPH_SIZE * scale
-                    };
-                    if ch != '\u{3000}' {
-                        let mut emitted = false;
-                        if let Some(g) = crate::font_cjk::external_unifont_glyph(ch) {
-                            // Un-squashed 16-row Unifont: per-pixel quads
-                            // squeezed into the advance×line-height cell.
-                            for dy in 0..cell {
-                                for dx in 0..adv {
-                                    if scaled_unifont_lit(&g, dx, dy, adv, cell) {
+                        if let Some(glyph) = ascii_glyph(ch) {
+                            if glyph.width > 0 && ch != ' ' {
+                                if glyph.external {
+                                    // External fonts do not occupy a baked atlas tile.
+                                    for (col, row) in glyph.pixels() {
                                         push_ui_quad_clipped(
                                             vertices,
                                             indices,
-                                            UiRect::new(cx + dx as i32, cy + dy as i32, 1, 1),
+                                            UiRect::new(
+                                                cx + (col * scale) as i32,
+                                                cy + (row * scale) as i32,
+                                                *scale,
+                                                *scale,
+                                            ),
                                             white,
                                             *color,
                                             clip,
                                         );
                                     }
+                                } else {
+                                    let mut uv = tile_uv(glyph_index(ch));
+                                    uv[0] += glyph.left as f32 / FONT_ATLAS_WIDTH as f32;
+                                    uv[2] = uv[0] + glyph.width as f32 / FONT_ATLAS_WIDTH as f32;
+                                    push_ui_quad_clipped(
+                                        vertices,
+                                        indices,
+                                        UiRect::new(
+                                            cx + (glyph.bearing * scale) as i32,
+                                            cy,
+                                            glyph.width * scale,
+                                            cell,
+                                        ),
+                                        uv,
+                                        *color,
+                                        clip,
+                                    );
                                 }
                             }
-                            emitted = true;
+                            cx += (glyph.advance * scale) as i32;
+                            continue;
                         }
-                        if !emitted {
-                            let base = glyph_index(ch);
-                            if wide {
-                                // Full-width art squeezes 16 -> FULLWIDTH_PX
-                                // columns: each 8-px tile paints into half
-                                // the advance so strokes compress before scissor cropping.
-                                let half = adv / 2;
-                                push_ui_quad_clipped(
-                                    vertices,
-                                    indices,
-                                    UiRect::new(cx, cy, half, cell),
-                                    tile_uv(base),
-                                    *color,
-                                    clip,
-                                );
-                                push_ui_quad_clipped(
-                                    vertices,
-                                    indices,
-                                    UiRect::new(cx + half as i32, cy, adv - half, cell),
-                                    tile_uv(base + 1),
-                                    *color,
-                                    clip,
-                                );
-                            } else {
-                                push_ui_quad_clipped(
-                                    vertices,
-                                    indices,
-                                    UiRect::new(cx, cy, cell, cell),
-                                    tile_uv(base),
-                                    *color,
-                                    clip,
-                                );
+                        let wide = glyph_cells(ch) >= 2;
+                        let adv = if wide {
+                            FULLWIDTH_PX * scale
+                        } else {
+                            GLYPH_SIZE * scale
+                        };
+                        if ch != '\u{3000}' {
+                            let mut emitted = false;
+                            if let Some(g) = crate::font_cjk::external_unifont_glyph(ch) {
+                                // Un-squashed 16-row Unifont: per-pixel quads
+                                // squeezed into the advance×line-height cell.
+                                for dy in 0..cell {
+                                    for dx in 0..adv {
+                                        if scaled_unifont_lit(&g, dx, dy, adv, cell) {
+                                            push_ui_quad_clipped(
+                                                vertices,
+                                                indices,
+                                                UiRect::new(cx + dx as i32, cy + dy as i32, 1, 1),
+                                                white,
+                                                *color,
+                                                clip,
+                                            );
+                                        }
+                                    }
+                                }
+                                emitted = true;
+                            }
+                            if !emitted {
+                                let base = glyph_index(ch);
+                                if wide {
+                                    // Full-width art squeezes 16 -> FULLWIDTH_PX
+                                    // columns: each 8-px tile paints into half
+                                    // the advance so strokes compress before scissor cropping.
+                                    let half = adv / 2;
+                                    push_ui_quad_clipped(
+                                        vertices,
+                                        indices,
+                                        UiRect::new(cx, cy, half, cell),
+                                        tile_uv(base),
+                                        *color,
+                                        clip,
+                                    );
+                                    push_ui_quad_clipped(
+                                        vertices,
+                                        indices,
+                                        UiRect::new(cx + half as i32, cy, adv - half, cell),
+                                        tile_uv(base + 1),
+                                        *color,
+                                        clip,
+                                    );
+                                } else {
+                                    push_ui_quad_clipped(
+                                        vertices,
+                                        indices,
+                                        UiRect::new(cx, cy, cell, cell),
+                                        tile_uv(base),
+                                        *color,
+                                        clip,
+                                    );
+                                }
                             }
                         }
+                        cx += adv as i32;
                     }
-                    cx += adv as i32;
                 }
             }
             UiCommand::ProgressBar {
@@ -2686,7 +2755,21 @@ pub fn rasterize_draw_list(width: u32, height: u32, list: &UiDrawList) -> Vec<u8
                     scale,
                     color,
                     text,
-                } => frame.text(*x, *y, *scale, *color, text),
+                    shadow,
+                } => {
+                    // Same two-pass order as the tessellator: dimmed copy at
+                    // `+1,+1` logical px first, then the glyphs.
+                    if *shadow {
+                        frame.text(
+                            *x + TEXT_SHADOW_OFFSET[0] * *scale as i32,
+                            *y + TEXT_SHADOW_OFFSET[1] * *scale as i32,
+                            *scale,
+                            text_shadow_color(*color),
+                            text,
+                        );
+                    }
+                    frame.text(*x, *y, *scale, *color, text);
+                }
                 UiCommand::ProgressBar {
                     rect,
                     fraction,

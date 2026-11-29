@@ -154,6 +154,7 @@ fn install_ui_mesh(renderer: &mut GpuRenderer) {
         scale: 2,
         color: palette::TEXT,
         text: "F3 | ultra-gpu-3".to_owned(),
+        shadow: false,
     });
     let mesh = tessellate_draw_list(160, 120, &list);
     assert!(!mesh.indices.is_empty(), "HUD must tessellate");

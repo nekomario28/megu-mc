@@ -325,6 +325,7 @@ fn texts_at(list: &UiDrawList, y: i32) -> Vec<(String, i32, UiColor, u32)> {
                 scale,
                 color,
                 text,
+                ..
             } if *ty == y => Some((text.clone(), *x, *color, *scale)),
             _ => None,
         })
@@ -737,4 +738,135 @@ fn font_line_advance_is_nine_pixels_for_stacked_lines() {
     assert_eq!(text_height("A\nB\nC", 1), 8 + 2 * 9);
     assert_eq!(text_height("A\nB", 2), (8 + 9) * 2);
     assert_eq!(text_height("", 1), 8);
+}
+
+// ---------------------------------------------------------------------------
+// GUI-TXT-1: vanilla's font drop shadow
+// ---------------------------------------------------------------------------
+//
+// `Font.drawInternal` renders the whole string twice when `dropShadow`:
+// once through the shadow pose (`x + off, y + off`) and then the glyphs, and
+// `StringRenderOutput` scales the shadow pass by `dimFactor = 0.25`. The
+// dimming truncates each channel (`(rgb & 0xFC) >> 2`), so `#FFFFFF` lands on
+// `#3F3F3F`. Both facts are pinned here against the tessellated quads, which
+// is the last pure-`std` point before the GPU.
+
+/// Top-left position and colour of every quad in `mesh`, in emission order.
+fn quads_of(mesh: &megu_client_ui::draw::UiMesh) -> Vec<([f32; 2], [f32; 4])> {
+    assert_eq!(mesh.vertices.len() % 4, 0, "quads are four vertices each");
+    mesh.vertices
+        .chunks(4)
+        .map(|quad| (quad[0].position, quad[0].color))
+        .collect()
+}
+
+#[test]
+fn text_shadow_is_a_quarter_bright_second_pass_at_plus_one() {
+    let mut list = UiDrawList::new();
+    list.text_shadowed(4, 6, 1, UiColor::rgb(0xff, 0xff, 0xff), "A");
+    let mesh = megu_client_ui::draw::tessellate_draw_list(64, 32, &list);
+    let quads = quads_of(&mesh);
+    assert_eq!(quads.len(), 2, "one shadow quad and one glyph quad");
+    // The shadow pass comes first so the glyphs paint over it.
+    assert_eq!(quads[0].0, [5.0, 7.0], "shadow sits at +1,+1");
+    assert_eq!(
+        quads[0].1,
+        UiColor::rgb(0x3f, 0x3f, 0x3f).as_f32(),
+        "#FFFFFF dims to #3F3F3F, not a rounded 25 %"
+    );
+    assert_eq!(quads[1].0, [4.0, 6.0], "the glyph stays on the pen");
+    assert_eq!(quads[1].1, UiColor::rgb(0xff, 0xff, 0xff).as_f32());
+    // Same atlas tile: the shadow is the same glyph, only dimmed.
+    assert_eq!(mesh.vertices[0].uv, mesh.vertices[4].uv);
+}
+
+#[test]
+fn text_shadow_offset_scales_with_the_glyph_cell() {
+    // Vanilla applies the +1 inside the font's pose, so a 2× scaled run
+    // shadows 2 px away in the same way a 1× run shadows 1 px.
+    let mut list = UiDrawList::new();
+    list.text_shadowed(0, 0, 2, UiColor::rgb(0xff, 0xff, 0xff), "A");
+    let quads = quads_of(&megu_client_ui::draw::tessellate_draw_list(64, 32, &list));
+    assert_eq!(quads[0].0, [2.0, 2.0]);
+    assert_eq!(quads[1].0, [0.0, 0.0]);
+}
+
+#[test]
+fn text_without_shadow_stays_a_single_pass() {
+    let mut list = UiDrawList::new();
+    list.text(4, 6, 1, UiColor::rgb(0xff, 0xff, 0xff), "A");
+    let mesh = megu_client_ui::draw::tessellate_draw_list(64, 32, &list);
+    assert_eq!(quads_of(&mesh).len(), 1);
+}
+
+#[test]
+fn software_rasterizer_paints_the_shadow_under_the_glyphs() {
+    // The rasterizer is `client-app`'s fallback path, so it has to dim the
+    // same way the tessellator does rather than painting flat text.
+    let mut flat = UiDrawList::new();
+    flat.text(8, 8, 1, UiColor::rgb(0xff, 0xff, 0xff), "H");
+    let mut shadowed = UiDrawList::new();
+    shadowed.text_shadowed(8, 8, 1, UiColor::rgb(0xff, 0xff, 0xff), "H");
+    let (w, h) = (64u32, 32u32);
+    let flat_px = megu_client_ui::draw::rasterize_draw_list(w, h, &flat);
+    let shadow_px = megu_client_ui::draw::rasterize_draw_list(w, h, &shadowed);
+
+    let dim = [0x3f, 0x3f, 0x3f, 0xff];
+    let mut dimmed = 0usize;
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let i = (y * w as usize + x) * 4;
+            if shadow_px[i..i + 4] != dim {
+                continue;
+            }
+            dimmed += 1;
+            // Every shadow texel sits one pixel right and down of ink.
+            let src = ((y - 1) * w as usize + (x - 1)) * 4;
+            assert!(
+                flat_px[src + 3] > 0,
+                "dim texel at ({x},{y}) has no glyph ink at +1,+1"
+            );
+        }
+    }
+    assert!(dimmed > 0, "the shadow pass never reached the framebuffer");
+}
+
+#[test]
+fn hud_and_button_labels_carry_the_vanilla_shadow() {
+    // End-to-end wiring: vanilla's `drawString` defaults to `shadow = true`,
+    // so a title masthead and a button caption are shadowed text commands.
+    let mut ui = UiState::new();
+    ui.ui_scale = 1;
+    ui.screen = Screen::Title;
+    let list = ui.render(LW, LH);
+    for label in ["MINECRAFT", "Singleplayer"] {
+        let shadow = list
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                UiCommand::Text { text, shadow, .. } if text == label => Some(*shadow),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no text command for {label:?}"));
+        assert!(shadow, "{label:?} is flat; vanilla draws it shadowed");
+    }
+}
+
+#[test]
+fn xp_level_keeps_its_own_outline_rather_than_the_font_shadow() {
+    // GUI-XP-1: vanilla paints the level number with `shadow = false` and a
+    // four-way opaque outline, so the HUD funnel must stay out of its way.
+    let mut ui = hud_state();
+    ui.hud.xp_level = 7;
+    let list = ui.render(LW, LH);
+    let levels: Vec<bool> = list
+        .commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            UiCommand::Text { text, shadow, .. } if text == "7" => Some(*shadow),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(levels.len(), 2, "outline pass plus the green number");
+    assert!(levels.iter().all(|shadow| !shadow));
 }
