@@ -102,6 +102,18 @@ pub fn block_atlas_sampler() -> SamplerDescriptor<'static> {
     }
 }
 
+/// Vanilla `LightTexture`: a `DynamicTexture(16, 16, blur = false)`, i.e.
+/// `AbstractTexture.setFilter(false, ..)` = `GL_NEAREST` on the min and mag
+/// filters. The terrain vertex stages look a texel up by its corner's UV2
+/// and interpolate the resulting colour, so linear filtering here would
+/// blend two light levels per lookup instead of one.
+pub fn vanilla_lightmap_sampler() -> SamplerDescriptor<'static> {
+    SamplerDescriptor {
+        label: Some("vanilla-lightmap-sampler"),
+        ..pixel_art_sampler(AddressMode::ClampToEdge)
+    }
+}
+
 pub fn linear_color_sampler(address: AddressMode) -> SamplerDescriptor<'static> {
     SamplerDescriptor {
         label: Some("linear-color-sampler"),
@@ -119,5 +131,29 @@ pub fn shadow_compare_sampler() -> SamplerDescriptor<'static> {
         label: Some("shadow-compare-sampler"),
         compare: Some(wgpu::CompareFunction::LessEqual),
         ..linear_color_sampler(AddressMode::ClampToEdge)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Audit LGHT-6: Vanilla's light map is a `DynamicTexture(16, 16, blur =
+    /// false)` — `AbstractTexture.setFilter(false, ..)` leaves `GL_NEAREST`
+    /// on both filters — with clamped addressing, so a corner lookup
+    /// resolves exactly one texel.
+    #[test]
+    fn the_lightmap_sampler_is_nearest_and_clamped() {
+        let sampler = vanilla_lightmap_sampler();
+        assert_eq!(sampler.mag_filter, FilterMode::Nearest);
+        assert_eq!(sampler.min_filter, FilterMode::Nearest);
+        assert_eq!(sampler.mipmap_filter, MipmapFilterMode::Nearest);
+        for address in [
+            sampler.address_mode_u,
+            sampler.address_mode_v,
+            sampler.address_mode_w,
+        ] {
+            assert_eq!(address, AddressMode::ClampToEdge);
+        }
     }
 }

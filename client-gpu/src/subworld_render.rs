@@ -152,8 +152,40 @@ impl TerrainVertex {
 /// (Down, Up, North, South, West, East): `{0.5, 1.0, 0.8, 0.8, 0.6, 0.6}`.
 /// The composed-terrain WGSL mirrors it as `FACE_SHADE` (guarded by
 /// `face_shade_is_the_vanilla_direction_table`), and the CPU bake in
-/// [`crate::renderer`] indexes this array directly.
+/// [`crate::renderer`] indexes this array through [`vanilla_face_shade`].
 pub const VANILLA_FACE_SHADE: [f32; 6] = [0.5, 1.0, 0.8, 0.8, 0.6, 0.6];
+
+/// The `constantAmbientLight` face shade Vanilla substitutes for DOWN and
+/// UP (`ClientLevel.getShade`, and the unshaded row too).
+pub const CONSTANT_AMBIENT_FACE_SHADE: f32 = 0.9;
+
+/// Vanilla `ClientLevel.getShade(Direction, boolean shaded)`.
+///
+/// `flag = level.effects().constantAmbientLight()` — set by the Nether's
+/// `NetherEffects` and by nothing else:
+///
+/// ```text
+/// if (!shaded) return flag ? 0.9 : 1.0;
+/// DOWN/UP     -> flag ? 0.9 : table
+/// N/S, W/E    -> table            (never overridden)
+/// ```
+///
+/// `direction` is the atlas face-slot index; out-of-range values clamp to
+/// East rather than panicking.
+pub fn vanilla_face_shade(direction: u32, shaded: bool, constant_ambient_light: bool) -> f32 {
+    if !shaded {
+        return if constant_ambient_light {
+            CONSTANT_AMBIENT_FACE_SHADE
+        } else {
+            1.0
+        };
+    }
+    let dir = (direction as usize).min(VANILLA_FACE_SHADE.len() - 1);
+    if constant_ambient_light && dir <= 1 {
+        return CONSTANT_AMBIENT_FACE_SHADE;
+    }
+    VANILLA_FACE_SHADE[dir]
+}
 
 /// Octahedral-encode a (not necessarily unit) direction into two
 /// `unorm16` lanes packed in one `u32`. The lower hemisphere folds onto
@@ -2050,7 +2082,9 @@ pub struct CompositeEnvUniforms {
     pub ambient: [f32; 4],
     /// `x` = exponential fog density (the non-vanilla tier's term),
     /// `y` = `1.0` enables that exponential term, `z` = `1.0` uses vanilla's
-    /// cylindrical `max(length(xz), |y|)` fog metric, `w` reserved.
+    /// cylindrical `max(length(xz), |y|)` fog metric, `w` = the frame's
+    /// `level.effects().constantAmbientLight()` bit (`1.0` in the Nether),
+    /// which the terrain vertex stage folds into `ClientLevel.getShade`.
     pub atmo: [f32; 4],
     /// `rgb` = depth tint color, `w` = depth tint strength.
     pub depth_tint: [f32; 4],
@@ -2373,7 +2407,7 @@ struct TerrainFragment {
     @location(0) world: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) albedo: vec3<f32>,
-    @location(3) light_uv: vec2<f32>,
+    @location(3) light: vec3<f32>,
     @location(4) uv: vec2<f32>,
     @location(5) @interpolate(flat) atlas_rect: vec4<f32>,
     @location(6) fog: f32,
@@ -2391,10 +2425,28 @@ struct TerrainFragment {
 const FACE_SHADE = array<f32, 6>(0.5, 1.0, 0.8, 0.8, 0.6, 0.6);
 const AO_SHADE = array<f32, 4>(0.4, 0.6, 0.8, 1.0);
 
+// `level.effects().constantAmbientLight()` for this frame — true only in
+// the Nether (`NetherEffects`). `env.atmo.w` carries the bit.
+fn constant_ambient_light() -> bool {
+    return env.atmo.w >= 0.5;
+}
+
+// Vanilla `ClientLevel.getShade(Direction, shaded)`. The
+// `constantAmbientLight` override covers DOWN and UP only; North, South,
+// West and East keep their table entry in every dimension.
+fn face_shade(direction: u32) -> f32 {
+    let dir = min(direction, 5u);
+    if constant_ambient_light() && dir < 2u {
+        return 0.9;
+    }
+    return FACE_SHADE[dir];
+}
+
 // Vanilla `sample_lightmap` (`minecraft:light.glsl`): UV2 carries
 // `(block_light * 16, sky_light * 16)` and the 16x16 table is sampled at
-// the clamped texel centers, so a quad's four corner lights blend across
-// the face exactly like Vanilla's.
+// the clamped texel centers. Vanilla calls this from the vertex stage of
+// `rendertype_solid.vsh` / `rendertype_translucent.vsh` and interpolates
+// the resulting colour, so the caller must be a `@vertex` entry point.
 fn sample_lightmap(uv: vec2<f32>) -> vec3<f32> {
     return textureSampleLevel(
         lightmap_tex,
@@ -2692,10 +2744,10 @@ fn terrain_vs(in: TerrainVertex) -> TerrainFragment {
     let tint = select(in.tint, 0u, (material & 0x80000000u) != 0u);
     let albedo = terrain_albedo(in.state_id, tint, sprite.rect);
 
-    // The light map owns every light-level response: the vertex stage
-    // only carries the raw `(block, sky)` pair and the directional
-    // face/AO shade Vanilla bakes into the vertex color.
-    let shade = FACE_SHADE[min(direction, 5u)] * AO_SHADE[min(ao, 3u)];
+    // The light map owns every light-level response: this corner samples
+    // its own clamped `UV2` texel and the rasterizer interpolates the
+    // resulting colour, which is Vanilla's vertex-stage shape.
+    let shade = face_shade(direction) * AO_SHADE[min(ao, 3u)];
 
     let fluid = layer == 3u;
     var light_uv = world_light_uv(block_light, sky_light);
@@ -2710,7 +2762,7 @@ fn terrain_vs(in: TerrainVertex) -> TerrainFragment {
     out.world = world;
     out.normal = face_normal(direction);
     out.albedo = albedo * shade;
-    out.light_uv = light_uv;
+    out.light = sample_lightmap(light_uv);
     out.uv = fluid_uv_stage(vec3<f32>(lx, ly, lz), direction, corner, fluid);
     out.atlas_rect = sprite.rect;
     out.atlas_anim = sprite.anim;
@@ -2742,7 +2794,7 @@ struct TranslucentFragment {
     @location(5) @interpolate(flat) atlas_rect: vec4<f32>,
     @location(6) fog: f32,
     @location(7) @interpolate(flat) atlas_anim: vec4<f32>,
-    @location(8) light_uv: vec2<f32>,
+    @location(8) light: vec3<f32>,
     // Same `(fluid_kind, direction, sin(flow), cos(flow))` and flow-byte lanes
     // as the opaque fragment; `x > 0` selects the vanilla liquid UV rule.
     @location(9) @interpolate(flat) fluid: vec4<f32>,
@@ -2783,7 +2835,7 @@ fn terrain_translucent_vs(in: TranslucentVertex) -> TranslucentFragment {
         light_uv = world_light_uv(15.0, 15.0);
     }
 
-    let shade = FACE_SHADE[min(direction, 5u)] * AO_SHADE[min(ao, 3u)];
+    let shade = face_shade(direction) * AO_SHADE[min(ao, 3u)];
 
     var out: TranslucentFragment;
     out.clip = frame.view_proj * vec4<f32>(world, 1.0);
@@ -2795,7 +2847,7 @@ fn terrain_translucent_vs(in: TranslucentVertex) -> TranslucentFragment {
     out.atlas_rect = sprite.rect;
     out.atlas_anim = sprite.anim;
     out.fog = fog_factor_at(world);
-    out.light_uv = light_uv;
+    out.light = sample_lightmap(light_uv);
     let flow_byte = (attr >> 20u) & 0xffu;
     out.fluid = vec4<f32>(
         select(0.0, f32(fluid_kind), fluid),
@@ -2814,7 +2866,7 @@ fn terrain_fs(in: TerrainFragment) -> @location(0) vec4<f32> {
         discard;
     }
     var color = in.albedo;
-    let lightmap = sample_lightmap(in.light_uv);
+    let lightmap = in.light;
     let surface = in.albedo * texel.rgb * lightmap;
     color *= texel.rgb * lightmap;
     var light_mask = draw_light_mask(min(dyn_lights.light_count.x, 64u));
@@ -2850,7 +2902,7 @@ fn terrain_fs(in: TerrainFragment) -> @location(0) vec4<f32> {
 fn terrain_translucent_fs(in: TranslucentFragment) -> @location(0) vec4<f32> {
     let n = normalize(in.normal);
     let texel = atlas_sample_rect(in.atlas_rect, in.atlas_anim, fluid_sample_uv(in.uv, in.fluid, in.fluid_flow));
-    let surface = in.albedo * texel.rgb * sample_lightmap(in.light_uv);
+    let surface = in.albedo * texel.rgb * in.light;
     var color = surface;
     var light_mask = draw_light_mask(min(dyn_lights.light_count.x, 64u));
     loop {
@@ -2970,7 +3022,7 @@ struct LitFragment {
     @location(5) @interpolate(flat) atlas_index: u32,
     @location(6) alpha: f32,
     @location(7) @interpolate(flat) mat_flags: u32,
-    @location(8) light_uv: vec2<f32>,
+    @location(8) light: vec3<f32>,
 };
 
 // `draw.params.z` selects the vertex-light mode: `1` = this draw's
@@ -2983,7 +3035,9 @@ fn vertex_light_mode() -> bool {
 
 // Vanilla `sample_lightmap` (`minecraft:light.glsl`): UV2 is
 // `(block_light * 16, sky_light * 16)` and the table is sampled at the
-// clamped texel centers.
+// clamped texel centers. Vanilla resolves it once per vertex and
+// interpolates the colour, so this must only be called from a `@vertex`
+// stage (`lit_emit`).
 fn sample_lightmap(uv: vec2<f32>) -> vec3<f32> {
     return textureSampleLevel(
         lightmap_tex,
@@ -3171,7 +3225,7 @@ fn lit_emit(
     out.atlas_index = atlas_index;
     out.alpha = alpha;
     out.mat_flags = mat_flags;
-    out.light_uv = light_uv;
+    out.light = sample_lightmap(light_uv);
     return out;
 }
 
@@ -3269,8 +3323,9 @@ fn lit_fs(in: LitFragment) -> @location(0) vec4<f32> {
     if vertex_light_mode() {
         // Vanilla terrain: the 16x16 light map is the whole light-level
         // response, so sky darkness, gamma and the dimension ambient floor
-        // all reach the surface without a CPU re-mesh.
-        light = sample_lightmap(in.light_uv);
+        // all reach the surface without a CPU re-mesh. The lookup happens
+        // per vertex in `lit_emit` and is interpolated from there.
+        light = in.light;
     } else {
         light = env.ambient.rgb * mix(0.55, 1.0, n.y * 0.5 + 0.5)
             * env.ambient.w;
@@ -3406,8 +3461,9 @@ fn lit_fs(in: LitFragment) -> @location(0) vec4<f32> {
     var light: vec3<f32>;
     if vertex_light_mode() {
         // Same light-map response as the f32 `lit_fs`: shaped terrain reads
-        // the vanilla 16x16 table instead of a baked vertex scalar.
-        light = sample_lightmap(in.light_uv);
+        // the vanilla 16x16 table instead of a baked vertex scalar, sampled
+        // per vertex and interpolated.
+        light = in.light;
     } else {
         light = env.ambient.rgb * mix(0.55, 1.0, n.y * 0.5 + 0.5)
             * env.ambient.w;
@@ -3567,13 +3623,86 @@ mod light_parity_tests {
         );
     }
 
+    /// Audit LGHT-4: `ClientLevel.getShade(Direction, shaded)` against the
+    /// `constantAmbientLight` flag, whose only `true` producer is the
+    /// Nether's `NetherEffects`.
     #[test]
-    fn every_terrain_module_samples_the_uploaded_lightmap() {
+    fn vanilla_face_shade_matches_client_level_get_shade() {
+        // Direction order is Down, Up, North, South, West, East.
+        for (dir, table_shade) in VANILLA_FACE_SHADE.iter().enumerate() {
+            let dir = dir as u32;
+            let overridden = dir <= 1;
+            // Overworld and End: the plain `Direction` table.
+            assert_eq!(vanilla_face_shade(dir, true, false), *table_shade);
+            // Nether: DOWN and UP flatten to 0.9, N/S/W/E are untouched.
+            let expected = if overridden {
+                CONSTANT_AMBIENT_FACE_SHADE
+            } else {
+                *table_shade
+            };
+            assert_eq!(vanilla_face_shade(dir, true, true), expected);
+        }
+        // `!shaded` is 1.0, or the override value under `constantAmbientLight`.
+        assert_eq!(vanilla_face_shade(0, false, false), 1.0);
+        assert_eq!(vanilla_face_shade(3, false, false), 1.0);
+        assert_eq!(vanilla_face_shade(0, false, true), 0.9);
+        assert_eq!(vanilla_face_shade(3, false, true), 0.9);
+        // Out-of-range directions clamp to East instead of panicking.
+        assert_eq!(vanilla_face_shade(99, true, false), 0.6);
+        assert_eq!(vanilla_face_shade(99, true, true), 0.6);
+    }
+
+    /// The terrain WGSL must implement the same branch with the same
+    /// constant and read the flag from the frame env uniform.
+    #[test]
+    fn the_terrain_wgsl_implements_the_nether_shade_override() {
+        let terrain = COMPOSITE_TERRAIN_WGSL;
+        assert!(terrain.contains("fn face_shade(direction: u32) -> f32"));
+        assert!(terrain.contains(&format!("return {CONSTANT_AMBIENT_FACE_SHADE:?};")));
+        assert!(terrain.contains("if constant_ambient_light() && dir < 2u"));
+        assert!(terrain.contains("return env.atmo.w >= 0.5;"));
+        // The unconditional table lookup is gone: DOWN and UP must route
+        // through `face_shade` so the Nether row can apply.
+        assert!(!terrain.contains("FACE_SHADE[min(direction, 5u)]"));
+        assert!(terrain.contains("let shade = face_shade(direction) * AO_SHADE[min(ao, 3u)];"));
+    }
+
+    /// Split a module at its first `@fragment` entry point and count
+    /// `needle` in the vertex-side prefix and the fragment-side suffix.
+    fn call_sites(source: &str, needle: &str) -> (usize, usize) {
+        let split = source
+            .find("@fragment")
+            .expect("module declares a fragment entry point");
+        (
+            source[..split].matches(needle).count(),
+            source[split..].matches(needle).count(),
+        )
+    }
+
+    /// Audit LGHT-6. Vanilla `rendertype_solid.vsh` and
+    /// `rendertype_translucent.vsh` call
+    /// `minecraft_sample_lightmap(Sampler2, UV2)` in the *vertex* stage and
+    /// hand the resulting colour to the rasterizer as a varying, so every
+    /// terrain module — the f32 pair and their `SHADER_F16` fragment twins —
+    /// must resolve the lookup before `@fragment` and interpolate `in.light`.
+    #[test]
+    fn every_terrain_module_samples_the_lightmap_per_vertex() {
+        let terrain_f16 = crate::renderer::terrain_wgsl_f16();
         let lit_f16 = lit_wgsl_f16();
-        for (name, source) in [
-            ("COMPOSITE_TERRAIN_WGSL", COMPOSITE_TERRAIN_WGSL),
-            ("COMPOSITE_LIT_WGSL", COMPOSITE_LIT_WGSL),
-            ("lit_wgsl_f16", lit_f16.as_str()),
+        // Two opaque/translucent corners in the packed module, one
+        // `lit_emit` for the shaped module.
+        let terrain_call = "out.light = sample_lightmap(";
+        let lit_call = "out.light = sample_lightmap(light_uv);";
+        for (name, source, call, vertex_calls) in [
+            (
+                "COMPOSITE_TERRAIN_WGSL",
+                COMPOSITE_TERRAIN_WGSL,
+                terrain_call,
+                2,
+            ),
+            ("terrain_wgsl_f16", terrain_f16.as_str(), terrain_call, 2),
+            ("COMPOSITE_LIT_WGSL", COMPOSITE_LIT_WGSL, lit_call, 1),
+            ("lit_wgsl_f16", lit_f16.as_str(), lit_call, 1),
         ] {
             assert!(
                 source.contains("@group(2) @binding(6) var lightmap_tex: texture_2d<f32>;"),
@@ -3583,25 +3712,36 @@ mod light_parity_tests {
                 source.contains("@group(2) @binding(7) var lightmap_sampler: sampler;"),
                 "{name}: light map sampler binding missing"
             );
+            assert!(
+                source.contains("fn sample_lightmap(uv: vec2<f32>) -> vec3<f32>"),
+                "{name}: light map helper missing"
+            );
+            assert_eq!(
+                call_sites(source, call),
+                (vertex_calls, 0),
+                "{name}: the light map lookup must live in the vertex stage"
+            );
         }
         // Terrain resolves the raw nibble pair into Vanilla's UV2 and
         // samples the table instead of baking `max(block, sky)`.
         let terrain = COMPOSITE_TERRAIN_WGSL;
-        assert!(terrain.contains("fn sample_lightmap(uv: vec2<f32>) -> vec3<f32>"));
         assert!(terrain.contains("var light_uv = world_light_uv(block_light, sky_light);"));
         assert!(
             terrain.contains("light_uv = world_light_uv(15.0, 15.0);"),
             "lava must short-circuit to the Vanilla emissive light map texel"
         );
-        assert!(terrain.contains("out.light_uv = light_uv;"));
-        assert!(terrain.contains("sample_lightmap(in.light_uv)"));
+        assert!(terrain.contains("out.light = sample_lightmap(light_uv);"));
+        assert!(terrain.contains("let lightmap = in.light;"));
         assert!(!terrain.contains("0.25 + 0.75 * light"));
         assert!(!terrain.contains("max(block_light, sky_light)"));
-        // The lit module drives the same lane for shaped terrain.
+        // The lit module drives the same lane for shaped terrain, and both
+        // fragment twins consume the interpolated colour instead of a UV.
         let lit = COMPOSITE_LIT_WGSL;
         assert!(lit.contains("fn vertex_light_mode() -> bool"));
-        assert!(lit.contains("light = sample_lightmap(in.light_uv);"));
+        assert!(lit.contains("light = in.light;"));
         assert!(!lit.contains("0.25 + 0.75 * light"));
+        assert!(terrain_f16.contains("let lightmap = in.light;"));
+        assert!(lit_f16.contains("light = in.light;"));
     }
 
     #[test]

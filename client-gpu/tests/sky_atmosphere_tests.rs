@@ -57,9 +57,9 @@ fn sky_variants_share_all_shading_and_differ_only_in_accumulator_types() {
 // ---------------------------------------------------------------------------
 
 use megu_client_gpu::lightmap::{
-    dimension_ambient_light, dimension_has_constant_ambient_light, gamma_curve, get_brightness,
-    light_curve, vanilla_sky_darken, LightTexture, LightTextureParams, END_AMBIENT_LIGHT,
-    END_CONSTANT_AMBIENT_BLEND, END_CONSTANT_AMBIENT_TINT, NETHER_AMBIENT_LIGHT,
+    dimension_ambient_light, dimension_constant_ambient_light, dimension_force_bright_lightmap,
+    gamma_curve, get_brightness, light_curve, vanilla_sky_darken, LightTexture, LightTextureParams,
+    END_AMBIENT_LIGHT, END_CONSTANT_AMBIENT_BLEND, END_CONSTANT_AMBIENT_TINT, NETHER_AMBIENT_LIGHT,
     OVERWORLD_AMBIENT_LIGHT,
 };
 use megu_client_gpu::world_env_pass::{
@@ -94,8 +94,13 @@ fn lightmap_ramp_is_the_vanilla_four_minus_three_curve() {
         ],
         [0.0, 0.1, 0.25]
     );
-    assert!(dimension_has_constant_ambient_light(2));
-    assert!(!dimension_has_constant_ambient_light(0));
+    // LGHT-3: the light map's brightening flag is the End's
+    // `forceBrightLightmap`; `constantAmbientLight` is the Nether's and
+    // drives the face shade instead, so the two must never be swapped.
+    assert!(dimension_force_bright_lightmap(2));
+    assert!(!dimension_force_bright_lightmap(0));
+    assert!(dimension_constant_ambient_light(1));
+    assert!(!dimension_constant_ambient_light(2));
 }
 
 #[test]
@@ -115,7 +120,7 @@ fn light_texture_is_sixteen_square_and_end_tinted() {
     // The End's constant-ambient matrix keeps its texels inside the unit cube.
     let end = LightTexture::new(LightTextureParams {
         ambient_light: END_AMBIENT_LIGHT,
-        constant_ambient_light_end: true,
+        force_bright_lightmap: true,
         ..LightTextureParams::default()
     });
     assert!(end.brightness(0, 0) > 0.0);

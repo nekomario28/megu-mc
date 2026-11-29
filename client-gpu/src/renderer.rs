@@ -93,7 +93,8 @@ use crate::vanilla_world_assets::{
 };
 use crate::gpu_texture::{
     block_atlas_sampler, create_linear_data_texture, create_srgb_color_texture,
-    linear_color_sampler, pixel_art_sampler, shadow_compare_sampler, write_rgba8_subresource,
+    linear_color_sampler, pixel_art_sampler, shadow_compare_sampler, vanilla_lightmap_sampler,
+    write_rgba8_subresource,
 };
 use crate::vanilla_jar::VanillaParticleTextureAtlas;
 use crate::viewmodel_pass::FirstPersonViewmodelPass;
@@ -546,6 +547,17 @@ fn frame_sky_output(state: &crate::atmosphere::VanillaSkyState, day_time: i64) -
         fog_rgb: state.fog_rgb,
         fog_start: state.fog_range.0,
         fog_end: state.fog_range.1,
+    }
+}
+
+/// `level.effects().constantAmbientLight()` as the `env.atmo.w` bit the
+/// terrain vertex stage folds into `ClientLevel.getShade`: `1.0` in the
+/// Nether's `NetherEffects`, `0.0` for every other dimension.
+fn constant_ambient_light_bit(dimension_kind: u8) -> f32 {
+    if crate::lightmap::dimension_constant_ambient_light(dimension_kind) {
+        1.0
+    } else {
+        0.0
     }
 }
 
@@ -1846,28 +1858,34 @@ fn shaped_entry_coord(entry: &crate::subworld_render::GpuSubWorldEntry) -> Secti
     )
 }
 
-fn face_shade_for_normal(normal: [f32; 3], enabled: bool) -> f32 {
-    if !enabled {
-        return 1.0;
-    }
-    // Vanilla's diffuse face shade is axis based: Y+ = 1.0, Y- = 0.5,
-    // Z faces = 0.8 and X faces = 0.6 (`VANILLA_FACE_SHADE` in the atlas
-    // face-slot order). Model normals can be diagonal after rotation, so
-    // choose the dominant axis exactly like the nearest-face lighting
-    // approximation used by the rest of this renderer.
-    let shade = crate::subworld_render::VANILLA_FACE_SHADE;
+/// The dominant axis of `normal` as a `Direction` index in the atlas
+/// face-slot order (Down, Up, North, South, West, East).
+///
+/// Audit LGHT-5 (still open): vanilla takes the face shade from the quad's
+/// declared `Direction` (`BakedQuad.getDirection`) rather than from
+/// geometry, but the baked-face stream carries no direction, so the axis
+/// pick stays until that finding is taken.
+fn dominant_face_direction(normal: [f32; 3]) -> u32 {
     let abs = [normal[0].abs(), normal[1].abs(), normal[2].abs()];
     if abs[1] >= abs[0] && abs[1] >= abs[2] {
         if normal[1] >= 0.0 {
-            shade[1]
+            1 // Up
         } else {
-            shade[0]
+            0 // Down
         }
     } else if abs[2] >= abs[0] {
-        shade[2]
+        2 // North (South shares the `0.8` entry)
     } else {
-        shade[4]
+        4 // West (East shares the `0.6` entry)
     }
+}
+
+fn face_shade_for_normal(normal: [f32; 3], shaded: bool, constant_ambient_light: bool) -> f32 {
+    crate::subworld_render::vanilla_face_shade(
+        dominant_face_direction(normal),
+        shaded,
+        constant_ambient_light,
+    )
 }
 
 fn registry_tint_linear(tint: u32) -> [f32; 3] {
@@ -1954,13 +1972,14 @@ fn append_baked_face(
     face: &BakedTerrainFace,
     atlas_index: impl Fn(&str) -> Option<u32>,
     uv_shrink: f32,
+    constant_ambient_light: bool,
 ) {
     let translucent = face.layer == Layer::Translucent;
     let normal = face.quad.normal;
     // Directional shade only: the light-level response belongs to the
-    // fragment stage's light map sample from this vertex's raw
+    // vertex stage's light map sample from this vertex's raw
     // `(block, sky)` pair.
-    let shade = face_shade_for_normal(normal, face.quad.shade);
+    let shade = face_shade_for_normal(normal, face.quad.shade, constant_ambient_light);
     let tile = face
         .biome_tint
         .map(registry_tint_linear)
@@ -2045,7 +2064,7 @@ fn baked_face_uvs_shrink_toward_the_face_centre_like_vanilla() {
     };
     let uvs_for = |uv_shrink: f32| {
         let mut geometry = ShapedTerrainGeometry::default();
-        append_baked_face(&mut geometry, &face, |_| Some(0), uv_shrink);
+        append_baked_face(&mut geometry, &face, |_| Some(0), uv_shrink, false);
         geometry
             .opaque_vertices
             .iter()
@@ -2088,6 +2107,7 @@ fn append_unpacked_quad(
     geometry: &mut ShapedTerrainGeometry,
     quad: &Quad,
     face_material: impl Fn(u32, Direction) -> u32,
+    constant_ambient_light: bool,
 ) {
     let translucent = quad.layer == Layer::Translucent;
     let normal = quad_normal(&quad.positions);
@@ -2096,7 +2116,7 @@ fn append_unpacked_quad(
         2 | 3 => (0, 1),
         _ => (2, 1),
     };
-    let shade = face_shade_for_normal(normal, true);
+    let shade = face_shade_for_normal(normal, true, constant_ambient_light);
     let material = face_material(quad.state_id, quad.direction);
     let tint = if quad.tint != 0 && material & UNTINTED_FACE == 0 {
         registry_tint_linear(quad.tint)
@@ -3555,9 +3575,10 @@ pub struct GpuRenderer {
     /// moving contraption sub-worlds so either domain can sync without
     /// evicting the other).
     shaped_terrain_gpu: SubWorldGpuCache,
-    /// `(mesh/content revision, atlas epoch)` per section currently mirrored
-    /// in `shaped_terrain_bank`; equality skips all conversion work.
-    shaped_terrain_revisions: HashMap<SectionCoord, (u64, u64)>,
+    /// `(mesh/content revision, atlas epoch, constantAmbientLight)` per
+    /// section currently mirrored in `shaped_terrain_bank`; equality skips
+    /// all conversion work.
+    shaped_terrain_revisions: HashMap<SectionCoord, (u64, u64, bool)>,
     /// Cumulative shaped-terrain vertex uploads admitted through the
     /// revision-gated lane (test/telemetry surface).
     pub shaped_terrain_uploads: u64,
@@ -5967,7 +5988,7 @@ fn terrain_fs(in: TerrainFragment) -> @location(0) vec4<f32> {
         discard;
     }
     var color = in.albedo;
-    let lightmap = sample_lightmap(in.light_uv);
+    let lightmap = in.light;
     let surface = in.albedo * texel.rgb * lightmap;
     color *= texel.rgb * lightmap;
     var light_mask = draw_light_mask(min(dyn_lights.light_count.x, 64u));
@@ -6009,7 +6030,7 @@ fn terrain_fs(in: TerrainFragment) -> @location(0) vec4<f32> {
 fn terrain_translucent_fs(in: TranslucentFragment) -> @location(0) vec4<f32> {
     let n = normalize(in.normal);
     let texel = atlas_sample_rect(in.atlas_rect, in.atlas_anim, in.uv);
-    let surface = in.albedo * texel.rgb * sample_lightmap(in.light_uv);
+    let surface = in.albedo * texel.rgb * in.light;
     var color = surface;
     var light_mask = draw_light_mask(min(dyn_lights.light_count.x, 64u));
     var light16 = vec3<f16>(0.0);
@@ -10233,12 +10254,10 @@ impl GpuRenderer {
             &crate::lightmap::LightTexture::default().upload_bytes(),
         );
         let lightmap_view = lightmap_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        // Linear + clamped like Vanilla's light map sampler, so a quad's
-        // interpolated `UV2` blends between table texels.
-        let lightmap_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("vanilla-lightmap-sampler"),
-            ..linear_color_sampler(wgpu::AddressMode::ClampToEdge)
-        });
+        // `GL_NEAREST` + clamp like Vanilla's light map sampler: the terrain
+        // vertex stages look up one texel per corner and interpolate the
+        // colour, so the sampler must never blend two light levels.
+        let lightmap_sampler = device.create_sampler(&vanilla_lightmap_sampler());
         let env_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("composite-env-bind-group"),
             layout: &env_layout,
@@ -10937,11 +10956,19 @@ impl GpuRenderer {
             self.remove_shaped_terrain_section(coord);
             return;
         };
-        let key = (revision, self.atlas_epoch);
+        let key = (
+            revision,
+            self.atlas_epoch,
+            // The baked face shade carries the dimension's
+            // `constantAmbientLight` row, so a dimension switch must
+            // rebuild the section even when the mesh revision is unchanged.
+            crate::lightmap::dimension_constant_ambient_light(self.world_env_dimension_kind),
+        );
         if self.shaped_terrain_revisions.get(&coord) == Some(&key) {
             return;
         }
 
+        let constant_ambient_light = key.2;
         let mut geometry = ShapedTerrainGeometry::default();
         let sprite_indices = &self.composite.atlas.sprite_indices;
         let state_sprites = &self.composite.atlas.state_sprite_indices;
@@ -10954,6 +10981,7 @@ impl GpuRenderer {
                         face,
                         |texture| sprite_index_of(sprite_indices, texture),
                         uv_shrink,
+                        constant_ambient_light,
                     );
                 }
             }
@@ -10965,6 +10993,7 @@ impl GpuRenderer {
                         face,
                         |texture| sprite_index_of(sprite_indices, texture),
                         uv_shrink,
+                        constant_ambient_light,
                     );
                 }
             }
@@ -10979,6 +11008,7 @@ impl GpuRenderer {
                                 .copied()
                                 .unwrap_or(NO_FACE_SPRITE)
                         },
+                        constant_ambient_light,
                     );
                 }
             }
@@ -14375,7 +14405,15 @@ impl GpuRenderer {
                 atmo.ambient_rgb[2],
                 f32::from(self.gamma_pct) / 100.0,
             ],
-            atmo: [atmo.fog_density, 0.0, 1.0, 0.0],
+            // `w` is the frame's `constantAmbientLight` bit — the Nether's
+            // flat `0.9` face shade, which is frame state rather than
+            // per-section or per-vertex state.
+            atmo: [
+                atmo.fog_density,
+                0.0,
+                1.0,
+                constant_ambient_light_bit(self.world_env_dimension_kind),
+            ],
             depth_tint: [
                 atmo.depth_tint_rgb[0],
                 atmo.depth_tint_rgb[1],
@@ -14657,7 +14695,10 @@ impl GpuRenderer {
             darkness_pulse: crate::lightmap::darkness_pulse(tick, 0.0),
             darken_world: self.light_darken_world,
             ambient_light: crate::lightmap::dimension_ambient_light(self.world_env_dimension_kind),
-            constant_ambient_light_end: crate::lightmap::dimension_has_constant_ambient_light(
+            // The End's `forceBrightLightmap` gates the bright light map;
+            // the Nether's `constantAmbientLight` is unrelated and reaches
+            // the terrain stage through `env.atmo.w` instead.
+            force_bright_lightmap: crate::lightmap::dimension_force_bright_lightmap(
                 self.world_env_dimension_kind,
             ),
         }
@@ -15466,7 +15507,13 @@ impl GpuRenderer {
                 atmo.ambient_rgb[2],
                 f32::from(self.gamma_pct) / 100.0,
             ],
-            atmo: [atmo.fog_density, 0.0, 1.0, 0.0],
+            // Same `constantAmbientLight` lane as the window path.
+            atmo: [
+                atmo.fog_density,
+                0.0,
+                1.0,
+                constant_ambient_light_bit(self.world_env_dimension_kind),
+            ],
             depth_tint: [
                 atmo.depth_tint_rgb[0],
                 atmo.depth_tint_rgb[1],

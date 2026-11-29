@@ -169,9 +169,19 @@ pub fn dimension_ambient_light(dimension_kind: u8) -> f32 {
     }
 }
 
-/// `DimensionType.hasConstantAmbientLight()` — The End only.
-pub fn dimension_has_constant_ambient_light(dimension_kind: u8) -> bool {
+/// `DimensionType.forceBrightLightmap()` — the End only. This is the flag
+/// `LightTexture.updateLightTexture` gates the bright light map on, so it
+/// belongs to the light map and to nothing else.
+pub fn dimension_force_bright_lightmap(dimension_kind: u8) -> bool {
     dimension_kind == 2
+}
+
+/// `DimensionType.hasConstantAmbientLight()` — the Nether only
+/// (`NetherEffects`). This is the flag `ClientLevel.getShade` flattens the
+/// DOWN and UP face shade with; it is *not* the light map's brightening
+/// gate, which is [`dimension_force_bright_lightmap`].
+pub fn dimension_constant_ambient_light(dimension_kind: u8) -> bool {
+    dimension_kind == 1
 }
 
 fn level(value: f32) -> f32 {
@@ -236,9 +246,9 @@ pub struct LightTextureParams {
     pub darken_world: f32,
     /// `DimensionType.ambientLight()` — see [`dimension_ambient_light`].
     pub ambient_light: f32,
-    /// `DimensionType.hasConstantAmbientLight()` — see
-    /// [`dimension_has_constant_ambient_light`].
-    pub constant_ambient_light_end: bool,
+    /// `DimensionType.forceBrightLightmap()` — see
+    /// [`dimension_force_bright_lightmap`]. The End, and only the End.
+    pub force_bright_lightmap: bool,
 }
 
 impl Default for LightTextureParams {
@@ -255,7 +265,7 @@ impl Default for LightTextureParams {
             darkness_pulse: 0.0,
             darken_world: 0.0,
             ambient_light: OVERWORLD_AMBIENT_LIGHT,
-            constant_ambient_light_end: false,
+            force_bright_lightmap: false,
         }
     }
 }
@@ -330,7 +340,7 @@ pub fn lightmap_rgb(params: &LightTextureParams, block_light: u8, sky_light: u8)
     // lift `sky_brightness()` applies.
     let sky_darken = level(params.sky_darken);
     let sky_tint = lerp3([sky_darken, sky_darken, 1.0], [1.0; 3], 0.35);
-    if params.constant_ambient_light_end {
+    if params.force_bright_lightmap {
         // The End replaces block light with a flat constant ambient tint.
         color = clamp3(lerp3(
             color,
@@ -363,7 +373,7 @@ pub fn lightmap_rgb(params: &LightTextureParams, block_light: u8, sky_light: u8)
             color = lerp3(color, normalized, night_vision);
         }
     }
-    if !params.constant_ambient_light_end {
+    if !params.force_bright_lightmap {
         let shade = params.darkness_shade();
         if shade > 0.0 {
             color = [color[0] - shade, color[1] - shade, color[2] - shade];
@@ -776,7 +786,7 @@ mod tests {
         let nether_texture = LightTexture::new(nether);
         let end = LightTextureParams {
             ambient_light: END_AMBIENT_LIGHT,
-            constant_ambient_light_end: true,
+            force_bright_lightmap: true,
             ..LightTextureParams::default()
         };
         let end_texture = LightTexture::new(end);
@@ -815,8 +825,51 @@ mod tests {
         approx(dimension_ambient_light(1), NETHER_AMBIENT_LIGHT);
         approx(dimension_ambient_light(2), END_AMBIENT_LIGHT);
         approx(dimension_ambient_light(9), OVERWORLD_AMBIENT_LIGHT);
-        assert!(!dimension_has_constant_ambient_light(0));
-        assert!(!dimension_has_constant_ambient_light(1));
-        assert!(dimension_has_constant_ambient_light(2));
+    }
+
+    /// Audit LGHT-3: the two `DimensionSpecialEffects` booleans are distinct
+    /// and belong to different dimensions — `forceBrightLightmap` is the End
+    /// (`EndEffects` ctor `(.., iconst_1, iconst_0)`) and
+    /// `constantAmbientLight` is the Nether (`NetherEffects` ctor
+    /// `(.., iconst_0, iconst_1)`). Overworld sets neither.
+    #[test]
+    fn the_dimension_predicates_are_not_interchangeable() {
+        // dimension kind, forceBrightLightmap, constantAmbientLight
+        let table = [
+            (0u8, false, false), // OverworldEffects (192.0, true, NORMAL, 0, 0)
+            (1u8, false, true),  // NetherEffects    (NaN, true, NONE, 0, 1)
+            (2u8, true, false),  // EndEffects       (NaN, false, END, 1, 0)
+        ];
+        for (kind, force_bright, constant_ambient) in table {
+            assert_eq!(
+                dimension_force_bright_lightmap(kind),
+                force_bright,
+                "forceBrightLightmap for dimension kind {kind}"
+            );
+            assert_eq!(
+                dimension_constant_ambient_light(kind),
+                constant_ambient,
+                "constantAmbientLight for dimension kind {kind}"
+            );
+        }
+        // Unknown ids read as Overworld, exactly like `dimension_ambient_light`.
+        assert!(!dimension_force_bright_lightmap(9));
+        assert!(!dimension_constant_ambient_light(9));
+    }
+
+    /// The light map's brightening block follows `forceBrightLightmap`, so it
+    /// must trip on the End and stay off in the Nether — the Nether's flat
+    /// `0.9` is a face shade, not a light map tint.
+    #[test]
+    fn only_the_end_brightens_the_light_map() {
+        let params_with = |force: bool| LightTextureParams {
+            force_bright_lightmap: force,
+            ..LightTextureParams::default()
+        };
+        let plain = LightTexture::new(params_with(false));
+        let bright = LightTexture::new(params_with(true));
+        assert!(bright.brightness(0, 0) > plain.brightness(0, 0));
+        assert!(dimension_force_bright_lightmap(2));
+        assert!(!dimension_force_bright_lightmap(1));
     }
 }
