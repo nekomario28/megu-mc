@@ -17741,6 +17741,9 @@ impl GpuRenderer {
         let ComposedWorldTarget {
             view, clear_rgb, ..
         } = *target;
+        // Sort visible translucent sections while `&mut self` is unborrowed
+        // (before `pass` holds `&self.depth_view`).
+        self.sort_visible_translucent_sections(target.camera_position);
         let depth_view = self.depth_view.as_ref().expect("depth ensured");
         let depth_store = self.depth_store_op();
         if depth_store == wgpu::StoreOp::Discard {
@@ -18075,32 +18078,30 @@ impl GpuRenderer {
         }
     }
 
-    fn record_translucent_terrain(
-        &mut self,
-        pass: &mut wgpu::RenderPass<'_>,
-        target: &ComposedWorldTarget<'_>,
-        draws: &mut Vec<CompositeDrawUniforms>,
-    ) {
-        let gpu = &self.composite;
+    fn sort_visible_translucent_sections(&mut self, camera: [f32; 3]) {
         // Vanilla draws translucent chunks back-to-front; `live_sections`
         // is a `HashMap`, so collect the visible sections into the scratch
         // vec and sort far-to-near by squared distance to each section
         // centre (`coord * 16 + 8`), `coord` ascending on ties — the draw
         // order stays deterministic and allocates nothing per frame.
-        {
-            let camera = target.camera_position;
-            let scratch = &mut self.translucent_sort_scratch;
-            scratch.clear();
-            for (coord, section) in self.live_sections.iter() {
-                if self.cull_result.contains(coord)
-                    || section.terrain.translucent_index_count == 0
-                {
-                    continue;
-                }
-                scratch.push((translucent_section_distance2(*coord, camera), *coord));
+        let scratch = &mut self.translucent_sort_scratch;
+        scratch.clear();
+        for (coord, section) in self.live_sections.iter() {
+            if self.cull_result.contains(coord) || section.terrain.translucent_index_count == 0 {
+                continue;
             }
-            scratch.sort_by(translucent_section_order);
+            scratch.push((translucent_section_distance2(*coord, camera), *coord));
         }
+        scratch.sort_by(translucent_section_order);
+    }
+
+    fn record_translucent_terrain(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        target: &ComposedWorldTarget<'_>,
+        draws: &mut Vec<CompositeDrawUniforms>,
+    ) {
+        let gpu = &self.composite;
         let scene = self
             .scene
             .iter()
