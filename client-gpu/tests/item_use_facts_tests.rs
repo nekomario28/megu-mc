@@ -211,7 +211,7 @@ fn artifact_header_drift_fails_closed() {
             "30c73b1c5da787909b2f73340419fdf13b9def88",
             "30c73b1c5da787909b2f73340419fdf13b9def89",
         ),
-        ("\"extractor_version\":2", "\"extractor_version\":1"),
+        ("\"extractor_version\":4", "\"extractor_version\":1"),
         ("\"minecraft\":\"1.21.1\"", "\"minecraft\":\"1.21.2\""),
     ] {
         let tampered = artifact().replace(needle, replacement);

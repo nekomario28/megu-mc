@@ -9987,7 +9987,7 @@ mod spawn_info_dim_tests {
     fn flag_bytes(info: &[u8]) -> [u8; 4] {
         let mut b = info;
         let _dim_type = read_varint(&mut b);
-        let name_len = read_varint(&mut b) as usize;
+        let name_len = read_varint(&mut b).expect("dimension name length") as usize;
         b = &b[name_len..];
         b = &b[8..]; // seed
         [b[0], b[1], b[2], b[3]]

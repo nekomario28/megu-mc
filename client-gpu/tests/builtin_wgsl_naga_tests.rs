@@ -477,8 +477,9 @@ fn dynamic_light_loops_walk_region_mask_and_validate_with_naga() {
             "{name} lost the per-draw params2 mask read"
         );
     }
-    // Opaque + translucent terrain loops each walk the mask (2 sites),
-    // and the f16 splices inherit the prefix helpers verbatim.
+    // Opaque + translucent terrain stages both route through the shared
+    // `accumulate_dyn_lights` helper (1 `light_mask_take` loop, 2 callers),
+    // and the f16 variant inherits both verbatim via alias swap.
     for (name, source) in [
         ("COMPOSITE_TERRAIN_WGSL", COMPOSITE_TERRAIN_WGSL),
         ("terrain_wgsl(f32)", terrain_f32.as_ref()),
@@ -486,8 +487,13 @@ fn dynamic_light_loops_walk_region_mask_and_validate_with_naga() {
     ] {
         assert_eq!(
             source.matches("light_mask_take(&light_mask)").count(),
+            1,
+            "{name} must keep one shared accumulate_dyn_lights mask walk"
+        );
+        assert_eq!(
+            source.matches("accumulate_dyn_lights(in.world, n, surface)").count(),
             2,
-            "{name} must walk the mask in both opaque and translucent loops"
+            "{name} must call accumulate_dyn_lights in both opaque and translucent stages"
         );
     }
 }

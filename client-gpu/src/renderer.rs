@@ -19565,7 +19565,9 @@ mod color_space_boundary_tests {
         }
         let flat_deep = {
             renderer.set_world_is_flat(true);
-            let deep = renderer.resolve_frame_sky(6_000, rd, -63.5);
+            // At eye -63.8 (0.2 above min_build -64), flat clear_color_scale=1.0
+            // yields factor 0.2 -> squared 0.04 < 0.05.
+            let deep = renderer.resolve_frame_sky(6_000, rd, -63.8);
             renderer.set_world_is_flat(false);
             deep
         };

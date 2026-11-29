@@ -137,6 +137,15 @@ fn loads_crops_and_bridges_every_container_and_workstation_texture() {
     assert_eq!(atlas.named_entries, atlas_again.named_entries);
     let ui_atlas = atlas.to_gui_sprite_atlas();
     for menu_id in 0..=24 {
+        if menu_id == 17 {
+            // Menu 17 is Lectern (`BookViewScreen`, `book.png`); vanilla 1.21.1
+            // ships no `container/lectern.png`.
+            assert!(
+                ui_atlas.container_panel_sprite(17).is_none(),
+                "lectern has no container panel sprite in vanilla 1.21.1"
+            );
+            continue;
+        }
         assert!(
             ui_atlas.container_panel_sprite(menu_id).is_some(),
             "menu id {menu_id} resolves"

@@ -3697,7 +3697,7 @@ fn qol_tab(ctx: &mut Ctx, y0: i32) {
         ),
         Acc::Slider(
             "Text BG Opacity",
-            "テキスト背景の透過度",
+            "テキストバックグラウンドのオパシティ",
             100,
         ),
         Acc::Cycle("Text Background", "テキストバックグラウンド", "ON", "オン"),
