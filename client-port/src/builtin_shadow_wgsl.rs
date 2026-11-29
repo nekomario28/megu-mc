@@ -1788,6 +1788,13 @@ fn shadow_visibility_open(world: vec3<f32>, n: vec3<f32>, sky_open: f32) -> f32 
     if (horizon_fade <= 0.0) { return 1.0; }
     let count = u32(shadow.shadow_params.y);
     if (count == 0u) { return 1.0; }
+    // Zero configured filter taps means the preset bought no soft-shadow
+    // budget. The lit-terrain receiver (`sample_cascade`) already answers
+    // "unshadowed" for that case, so this composite receiver must agree
+    // instead of clamping the tap count up to one and running a biased tap —
+    // two receivers of the same map disagreeing is how a single stale tap
+    // shows up as acne on one pass and not the other.
+    if (u32(clamp(shadow.shadow_params.z, 0.0, 32.0)) == 0u) { return 1.0; }
     // Caster-backface early-out: a face strictly turned away from the
     // active caster — the sun by day, the moon at -sun by night — is
     // self-shadowed by its own block, so no shadow tap is ever needed.
@@ -3539,6 +3546,122 @@ mod tests {
             "refract(-shadow.sun_direction.xyz, normal,",
         ] {
             assert!(water.contains(needle), "water WGSL missing {needle}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// W6 MeguNatural root-fix: one authority per physical fact
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod megu_natural_shadow_tests {
+    use super::*;
+
+    /// The sealed-cave contract, stated once: `sky_light == 0` means zero direct
+    /// sun *and* the shader must read that same gate. Before this guard the
+    /// atmosphere channel carried its own opinion and a roofed cell could still
+    /// be lit from above.
+    #[test]
+    fn cave_gate_is_the_vanilla_ramp_and_the_shader_reads_it() {
+        assert_eq!(compute_direct_light_gate(0.0), 0.0, "sealed cave: zero sun");
+        assert_eq!(compute_sky_light_factor(0.0), 0.0, "sealed cave: zero sky ambient");
+        assert_eq!(compute_direct_light_gate(f32::NAN), 0.0, "non-finite fails closed");
+        assert_eq!(compute_sky_openness(0.0), 0.0);
+
+        let mut previous = -1.0f32;
+        for level in 0..=15u8 {
+            let level = f32::from(level);
+            let gate = compute_direct_light_gate(level);
+            assert_eq!(
+                gate,
+                vanilla_sky_light_response(level),
+                "the gate must *be* the vanilla light-map ramp at {level}",
+            );
+            assert!(gate >= previous, "the gate must not fall as sky_light rises");
+            previous = gate;
+        }
+        assert_eq!(compute_direct_light_gate(15.0), 1.0, "open sky: full sun");
+
+        // The lit terrain shader derives its direct term from the same curve,
+        // and no retired loose threshold may come back.
+        assert!(
+            MEGU_TERRAIN_LIT_WGSL.contains("let direct_gate = sky_light_curve(sky_light);"),
+            "the shader must gate direct light on the vanilla ramp",
+        );
+        assert!(
+            !MEGU_TERRAIN_LIT_WGSL.contains("smoothstep(0.0, 2.0, sky_light)"),
+            "the retired `smoothstep(0, 2, sky_light)` gate leaked 50% into caves",
+        );
+    }
+
+    /// Two receivers read one shadow map. A preset with zero filter taps must
+    /// produce the same answer on both, or one pass shows acne the other never
+    /// gets.
+    #[test]
+    fn both_shadow_receivers_agree_on_zero_taps() {
+        assert!(
+            MEGU_SHADOW_SAMPLING_WGSL
+                .contains("if (u32(clamp(shadow.shadow_params.z, 0.0, 32.0)) == 0u) { return 1.0; }"),
+            "the composite receiver must answer unshadowed for zero taps",
+        );
+        assert!(
+            MEGU_TERRAIN_LIT_WGSL.contains("if (taps == 0u)"),
+            "the lit receiver already answers unshadowed for zero taps",
+        );
+    }
+
+    /// Grazing-angle water: `dot(N, V) -> 0` must not hand a NaN or an
+    /// out-of-range reflectance to the water pass, and reflectance must rise
+    /// monotonically toward the horizon (Fresnel), never spike.
+    #[test]
+    fn water_fresnel_is_monotone_and_finite_at_grazing_incidence() {
+        let mut previous = f32::NEG_INFINITY;
+        for step in 0..=200u32 {
+            // Includes exactly cos == 0.0: the true grazing view.
+            let cos = step as f32 / 200.0;
+            for underwater in [false, true] {
+                let (depth, fresnel) = water_refracted_optical_depth_and_fresnel(cos, 3.0, underwater);
+                assert!(depth.is_finite() && depth >= 0.0, "depth {depth} at cos {cos}");
+                assert!(
+                    fresnel.is_finite() && (0.0..=1.0).contains(&fresnel),
+                    "fresnel {fresnel} at cos {cos} underwater {underwater}",
+                );
+            }
+            let (_, air) = water_refracted_optical_depth_and_fresnel(cos, 3.0, false);
+            assert!(
+                air <= previous + 1.0e-9,
+                "air-side reflectance must fall as the view turns head-on (cos {cos})",
+            );
+            previous = air;
+        }
+        let (_, grazing) = water_refracted_optical_depth_and_fresnel(0.0, 3.0, false);
+        assert!((grazing - 1.0).abs() < 1.0e-6, "grazing view is near-total reflectance");
+        let (_, head_on) = water_refracted_optical_depth_and_fresnel(1.0, 3.0, false);
+        assert!((head_on - 0.0204).abs() < 1.0e-6, "head-on view is the F0 water minimum");
+        // Total internal reflection saturates instead of dividing by zero.
+        let (tir_depth, tir_fresnel) = water_refracted_optical_depth_and_fresnel(0.0, 4.0, true);
+        assert_eq!(tir_fresnel, 1.0);
+        assert!(tir_depth.is_finite() && tir_depth > 0.0);
+    }
+
+    /// Hostile geometry never reaches a frame uniform through the shared
+    /// helpers this module owns.
+    #[test]
+    fn shared_optical_helpers_stay_bounded_on_hostile_input() {
+        for hostile in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -8.0, 1.0e12] {
+            let transmittance = atmospheric_sun_transmittance([hostile, hostile, hostile]);
+            assert!(transmittance
+                .iter()
+                .all(|c| c.is_finite() && *c >= 0.0));
+            let shoulder = comfort_soft_shoulder([hostile; 3]);
+            assert!(shoulder.iter().all(|c| c.is_finite() && (0.0..=1.0).contains(c)));
+            let mist = compute_yugen_valley_mist(hostile, hostile, hostile, hostile, hostile);
+            assert!(mist.is_finite() && (0.0..=0.92).contains(&mist));
+            let ripple = compute_sky_rain_ripple([hostile; 2], hostile, hostile, hostile, hostile);
+            assert!(ripple.is_finite() && (0.0..=1.0).contains(&ripple));
+            let wetness = compute_sky_rain_wetness(hostile, hostile, hostile);
+            assert!(wetness.is_finite() && (0.0..=1.0).contains(&wetness));
         }
     }
 }

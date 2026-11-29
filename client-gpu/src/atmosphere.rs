@@ -436,7 +436,13 @@ pub fn resolve_vanilla_sky(input: VanillaAtmosphereInput) -> VanillaSkyState {
         atmosphere.fog_rgb = atmosphere.sky_horizon_rgb;
         atmosphere.fog_density = (atmosphere.fog_density * (1.0 + weather * 0.7)).clamp(0.0, 4.0);
     }
-    if flash > 0.0 {
+    // Lightning lifts the *sky* palette, and only a dimension that draws a sky
+    // dome owns one: `LevelRenderer.renderSky` returns before the dome for the
+    // Nether (no `SkyType`) and draws the End cube instead, so an invented
+    // white lift there painted a flash the player can never see the source of.
+    // `sky_enabled` is already the dimension-isolation contract for the
+    // time-of-day tint above; the flash belongs to the same gate.
+    if sky_enabled && flash > 0.0 {
         atmosphere.sky_zenith_rgb = lerp3(atmosphere.sky_zenith_rgb, [1.0, 1.0, 1.0], flash * 0.82);
         atmosphere.sky_horizon_rgb = lerp3(atmosphere.sky_horizon_rgb, [1.0, 1.0, 1.0], flash * 0.82);
         atmosphere.fog_rgb = lerp3(atmosphere.fog_rgb, [1.0; 3], flash * 0.82);
@@ -606,6 +612,40 @@ pub const DEFAULT_WATER_TINT_RGB: [f32; 3] = [0.10, 0.30, 0.42];
 pub fn sun_elevation(world_time_ticks: u64) -> f32 {
     let ticks = (world_time_ticks % TICKS_PER_DAY) as f32;
     (std::f32::consts::TAU * ticks / TICKS_PER_DAY as f32).sin()
+}
+
+/// Radiance the rich palette keeps at deep midnight, as a fraction of its
+/// noon value.
+///
+/// Vanilla's own daylight weight reaches exactly `0.0` at midnight, so the
+/// literal authored sky at `18_000` is black. The Megu palette keeps a
+/// moonlit floor instead: enough for silhouettes and the moon's own rim to
+/// read, far below the `0.83` a hue-only multiply used to leave behind.
+pub const MOONLIT_NIGHT_RADIANCE_FLOOR: f32 = 0.06;
+
+/// Vanilla's own daylight weight for one tick of the day.
+///
+/// `ClientLevel.getSkyColor` and `DimensionSpecialEffects.getBrightnessDependentFogColor`
+/// both scale the biome palette by
+/// [`megu_kernel::vanilla_day_brightness`] of the level's time of day; this is
+/// that same weight, so the rich palette cannot invent a second brightness
+/// curve that disagrees with the light map, the fog colour and the sky disc.
+pub fn vanilla_daylight_weight(world_time_ticks: u64) -> f32 {
+    let ticks = (world_time_ticks % TICKS_PER_DAY) as i64;
+    megu_kernel::vanilla_day_brightness(megu_kernel::vanilla_time_of_day(ticks))
+}
+
+/// Scalar radiance gain the rich sky/fog/ambient palette carries for one tick:
+/// vanilla's daylight weight lifted off zero by
+/// [`MOONLIT_NIGHT_RADIANCE_FLOOR`].
+///
+/// `1.0` at noon, `~0.94` at sunrise and sunset, [`MOONLIT_NIGHT_RADIANCE_FLOOR`]
+/// at midnight, continuous across the whole clock. Multiplying every authored
+/// channel by one *scalar* keeps the palette's hue — including the warm dusk
+/// rim — intact while the magnitude follows the vanilla day.
+pub fn moonlit_radiance_gain(world_time_ticks: u64) -> f32 {
+    let daylight = vanilla_daylight_weight(world_time_ticks).clamp(0.0, 1.0);
+    MOONLIT_NIGHT_RADIANCE_FLOOR + (1.0 - MOONLIT_NIGHT_RADIANCE_FLOOR) * daylight
 }
 
 /// Time-of-day color temperature as a multiplicative `[r, g, b]` tint for
@@ -803,12 +843,19 @@ impl AtmosphereParams {
     }
 
     /// Time-of-day tinted copy: multiplies sky, fog and ambient channels by
-    /// [`time_of_day_color_temperature`] so the whole palette shares one
-    /// warm/cool rhythm; `sun_intensity` tracks the tint luminance (storms
-    /// dim the sun) *and* the sun's own elevation, so the directional term
-    /// the composed passes read dies at night and never paints fake sunlight
-    /// onto a surface whose normal happens to face the set sun. Depth fields
-    /// are untouched — water tints stay physical.
+    /// [`time_of_day_color_temperature`] *and* by the scalar
+    /// [`moonlit_radiance_gain`], so the whole palette shares one warm/cool
+    /// rhythm **and** one radiance rhythm; `sun_intensity` tracks the tint
+    /// luminance (storms dim the sun) *and* the sun's own elevation, so the
+    /// directional term the composed passes read dies at night and never
+    /// paints fake sunlight onto a surface whose normal happens to face the set
+    /// sun. Depth fields are untouched — water tints stay physical.
+    ///
+    /// The radiance term is the fix for the washed-out night: a hue-only
+    /// multiply left midnight at ~`0.83` of the noon magnitude, roughly 14x
+    /// brighter than the `0.0` vanilla's daylight weight hands the sky colour.
+    /// Because it is one scalar for all three channels, dusk keeps its warm
+    /// red-over-blue rim.
     pub fn with_time_of_day(&self, world_time_ticks: u64, rain_strength: f32) -> Self {
         let temp = time_of_day_color_temperature(world_time_ticks, rain_strength);
         let p = self.sanitized();
@@ -817,31 +864,68 @@ impl AtmosphereParams {
         // sun's elevation) so the rich sun and the rich shadow map fade
         // together instead of one outliving the other across the horizon.
         let daylight = sstep(-0.12, 0.12, sun_elevation(world_time_ticks));
+        let radiance = moonlit_radiance_gain(world_time_ticks);
         Self {
             sky_zenith_rgb: clamp_rgb([
-                p.sky_zenith_rgb[0] * temp[0],
-                p.sky_zenith_rgb[1] * temp[1],
-                p.sky_zenith_rgb[2] * temp[2],
+                p.sky_zenith_rgb[0] * temp[0] * radiance,
+                p.sky_zenith_rgb[1] * temp[1] * radiance,
+                p.sky_zenith_rgb[2] * temp[2] * radiance,
             ]),
             sky_horizon_rgb: clamp_rgb([
-                p.sky_horizon_rgb[0] * temp[0],
-                p.sky_horizon_rgb[1] * temp[1],
-                p.sky_horizon_rgb[2] * temp[2],
+                p.sky_horizon_rgb[0] * temp[0] * radiance,
+                p.sky_horizon_rgb[1] * temp[1] * radiance,
+                p.sky_horizon_rgb[2] * temp[2] * radiance,
             ]),
             fog_rgb: clamp_rgb([
-                p.fog_rgb[0] * temp[0],
-                p.fog_rgb[1] * temp[1],
-                p.fog_rgb[2] * temp[2],
+                p.fog_rgb[0] * temp[0] * radiance,
+                p.fog_rgb[1] * temp[1] * radiance,
+                p.fog_rgb[2] * temp[2] * radiance,
             ]),
             fog_density: p.fog_density,
             depth_tint_rgb: p.depth_tint_rgb,
             depth_tint_strength: p.depth_tint_strength,
             ambient_rgb: clamp_rgb([
-                p.ambient_rgb[0] * temp[0],
-                p.ambient_rgb[1] * temp[1],
-                p.ambient_rgb[2] * temp[2],
+                p.ambient_rgb[0] * temp[0] * radiance,
+                p.ambient_rgb[1] * temp[1] * radiance,
+                p.ambient_rgb[2] * temp[2] * radiance,
             ]),
             sun_intensity: (p.sun_intensity * lum * daylight).clamp(0.0, 16.0),
+        }
+    }
+
+    /// The sky-light gate: the copy this tuple hands a shaded surface that only
+    /// sees `sky_light` (a vanilla `0..=15` nibble).
+    ///
+    /// The shadow module already owns the physical fact
+    /// ([`megu_client_mesh::builtin_shadow_wgsl::compute_direct_light_gate`] is
+    /// the light map's `l / (4 - 3l)` ramp and
+    /// [`megu_client_mesh::builtin_shadow_wgsl::compute_sky_light_factor`] is its
+    /// `l^1.8` ambient twin), but the rich atmosphere channel carried no such
+    /// gate — a sealed cave at noon therefore still received full
+    /// `sun_intensity` and full sky ambient from this tuple and lit its own
+    /// underside. Delegating here means the atmosphere cannot disagree with the
+    /// shader about how much sky a cell sees:
+    ///
+    /// * `sky_light <= 0` (sealed cave, solid overhang) kills `sun_intensity`
+    ///   and `ambient_rgb` to exactly zero,
+    /// * `sky_light == 15` (open sky) reproduces the sanitized input,
+    /// * values in between follow the vanilla ramp, so a roofed cell leaks
+    ///   exactly what a vanilla light-map texel leaks.
+    ///
+    /// Sky and fog colour are deliberately untouched: a cave mouth still sees
+    /// the same sky the open ground does.
+    pub fn apply_sky_light(&self, sky_light: f32) -> Self {
+        use megu_client_mesh::builtin_shadow_wgsl::{
+            compute_direct_light_gate, compute_sky_light_factor,
+        };
+
+        let p = self.sanitized();
+        let direct = compute_direct_light_gate(sky_light);
+        let ambient = compute_sky_light_factor(sky_light);
+        Self {
+            sun_intensity: (p.sun_intensity * direct).clamp(0.0, 16.0),
+            ambient_rgb: clamp_rgb(scale3(p.ambient_rgb, ambient)),
+            ..p
         }
     }
 
@@ -2342,5 +2426,245 @@ mod tests {
             vanilla_verts.iter().all(|v| v.material_flags() == 0),
             "vanilla clouds must keep material flags 0",
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// W6 MeguNatural root-fix isolation & physical-response tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod megu_natural_atmosphere_tests {
+    use super::*;
+
+    const TICKS: u64 = 24_000;
+
+    /// The author's ruling: the vanilla sky/fog channel is the kernel's own
+    /// output, so it must be *bit-identical* to the kernel producer for the
+    /// same input no matter what the Megu palette does. This is the "zero leak
+    /// into `VisualStylePreset::Vanilla`" contract expressed against the
+    /// authority, not against a frozen constant.
+    #[test]
+    fn vanilla_sky_channel_is_the_kernel_producer_bit_for_bit() {
+        for ticks in [0u64, 1_300, 6_000, 11_999, 18_000, 23_999] {
+            for rain in [0.0f32, 0.35, 1.0] {
+                let input = VanillaAtmosphereInput {
+                    time_of_day_ticks: ticks,
+                    rain_strength: rain,
+                    ..VanillaAtmosphereInput::default()
+                };
+                let state = resolve_vanilla_sky(input);
+                let time_of_day = megu_kernel::vanilla_time_of_day(ticks as i64);
+                let expected = megu_kernel::vanilla_sky_color(
+                    input.biome_sky_rgb,
+                    time_of_day,
+                    input.rain_strength,
+                    input.thunder_strength,
+                    input.sky_flash_ticks,
+                    0.0,
+                );
+                assert_eq!(
+                    state.sky_rgb, expected,
+                    "getSkyColor must stay the kernel producer at tick {ticks} rain {rain}",
+                );
+                assert_eq!(
+                    state.fog_range,
+                    megu_kernel::entity_interp::vanilla_fog_distances(
+                        megu_kernel::entity_interp::VanillaFogKind::Air { thick_fog: false },
+                        input.render_distance_blocks,
+                    ),
+                    "setupFog must stay the kernel producer at tick {ticks}",
+                );
+            }
+        }
+    }
+
+    /// Night used to keep ~`0.83` of its noon magnitude because the palette was
+    /// only hue-tinted; vanilla's own daylight weight hands midnight `0.0`, so
+    /// the honest reading is a ~14x error. The gain is now anchored to that
+    /// weight with a moonlit floor, which is both continuous and monotone
+    /// across twilight.
+    #[test]
+    fn night_radiance_is_anchored_to_the_vanilla_daylight_weight() {
+        assert_eq!(moonlit_radiance_gain(6_000), 1.0, "noon is full radiance");
+        assert_eq!(
+            moonlit_radiance_gain(18_000),
+            MOONLIT_NIGHT_RADIANCE_FLOOR,
+            "midnight sits exactly on the moonlit floor",
+        );
+        assert_eq!(vanilla_daylight_weight(18_000), 0.0, "vanilla midnight is dark");
+        assert_eq!(vanilla_daylight_weight(6_000), 1.0, "vanilla noon is full");
+
+        // Dusk keeps most of the day; the floor only bites at deep night.
+        let dusk = moonlit_radiance_gain(12_000);
+        assert!((0.9..1.0).contains(&dusk), "dusk radiance {dusk} must stay near daylight");
+
+        // Ten ticks is 0.15 degrees: the gain may not step more than a couple
+        // of percent, so no threshold can show up as a visible sky pop.
+        let mut previous = moonlit_radiance_gain(0);
+        for tick in (10..TICKS).step_by(10) {
+            let gain = moonlit_radiance_gain(tick);
+            assert!(gain.is_finite() && (0.0..=1.0).contains(&gain));
+            assert!((gain - previous).abs() < 0.02, "radiance jumped at tick {tick}");
+            previous = gain;
+        }
+
+        // End to end: the authored noon sky is untouched, midnight is dark.
+        let noon = AtmosphereParams::default().with_time_of_day(6_000, 0.0);
+        let midnight = AtmosphereParams::default().with_time_of_day(18_000, 0.0);
+        assert!((noon.sky_zenith_rgb[0] - 0.30).abs() < 1.0e-6, "noon is untouched");
+        for (night_channel, noon_channel) in midnight
+            .sky_zenith_rgb
+            .iter()
+            .zip(noon.sky_zenith_rgb.iter())
+        {
+            let ratio = night_channel / noon_channel;
+            assert!(
+                (ratio - MOONLIT_NIGHT_RADIANCE_FLOOR).abs() < 0.25,
+                "night ratio {ratio} must land near the moonlit floor",
+            );
+        }
+        assert!(
+            midnight.sky_zenith_rgb[0] < noon.sky_zenith_rgb[0] * 0.2,
+            "the washed-out night is gone",
+        );
+        // Dusk still leans warm: the radiance multiply is a single scalar.
+        let dusk_params = AtmosphereParams::default().with_time_of_day(12_000, 0.0);
+        assert!(
+            dusk_params.sky_horizon_rgb[0] > dusk_params.sky_horizon_rgb[2],
+            "dusk must keep its warm red-over-blue rim",
+        );
+    }
+
+    /// A sealed cave sees no sky. The rich channel now asks the shadow module's
+    /// vanilla light-map ramp instead of carrying its own opinion, so a roofed
+    /// cell cannot glow and cannot be sunlit.
+    #[test]
+    fn sealed_caves_lose_both_the_sun_and_the_sky_ambient() {
+        let noon = AtmosphereParams::default().with_time_of_day(6_000, 0.0);
+        let sealed = noon.apply_sky_light(0.0);
+        assert_eq!(sealed.sun_intensity, 0.0, "sky_light == 0 kills the sun");
+        assert_eq!(sealed.ambient_rgb, [0.0; 3], "sky_light == 0 kills sky ambient");
+        // Sky and fog colour stay: a cave mouth still sees the same sky.
+        assert_eq!(sealed.sky_zenith_rgb, noon.sky_zenith_rgb);
+        assert_eq!(sealed.fog_rgb, noon.fog_rgb);
+
+        // Open sky reproduces the input exactly.
+        let open = noon.apply_sky_light(15.0);
+        assert_eq!(open, noon.sanitized());
+
+        // Monotone in between, and it *is* the shadow module's gate.
+        let mut previous = -1.0f32;
+        for level in 0..=15u8 {
+            let gated = noon.apply_sky_light(f32::from(level));
+            assert!(
+                gated.sun_intensity >= previous,
+                "the sun gate must not fall as sky_light rises (level {level})",
+            );
+            previous = gated.sun_intensity;
+            assert!(
+                gated.ambient_rgb.iter().all(|c| c.is_finite() && *c >= 0.0),
+                "ambient must stay finite and non-negative at level {level}",
+            );
+        }
+        assert_eq!(
+            noon.apply_sky_light(9.0).sun_intensity,
+            noon.sun_intensity
+                * megu_client_mesh::builtin_shadow_wgsl::compute_direct_light_gate(9.0),
+            "one authority: the shadow module owns the ramp",
+        );
+
+        // Hostile inputs fail closed to the sealed-cave answer.
+        for hostile in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -4.0] {
+            let gated = noon.apply_sky_light(hostile);
+            assert_eq!(gated.sun_intensity, 0.0, "hostile sky_light {hostile} fails closed");
+            assert_eq!(gated.ambient_rgb, [0.0; 3]);
+        }
+    }
+
+    /// The Nether draws no sky dome and the End draws a cube instead of one, so
+    /// no Overworld sky/sun enhancement may reach either dimension: their rich
+    /// atmosphere must ignore the clock, the weather and the lightning lane.
+    #[test]
+    fn nether_and_end_ignore_overworld_sky_enhancements() {
+        for dimension in [VanillaDimension::Nether, VanillaDimension::End] {
+            let baseline = resolve_vanilla_sky(VanillaAtmosphereInput {
+                dimension,
+                ..VanillaAtmosphereInput::default()
+            });
+            assert_eq!(baseline.atmosphere.sun_intensity, 0.0, "no sun in that dimension");
+            for (ticks, rain, snow, flash) in [
+                (0u64, 0.0f32, 0.0f32, 0.0f32),
+                (6_000, 1.0, 1.0, 1.0),
+                (18_000, 0.0, 0.0, 1.0),
+                (12_000, 0.9, 0.4, 0.6),
+            ] {
+                let moved = resolve_vanilla_sky(VanillaAtmosphereInput {
+                    dimension,
+                    time_of_day_ticks: ticks,
+                    rain_strength: rain,
+                    snow_strength: snow,
+                    lightning_flash: flash,
+                    ..VanillaAtmosphereInput::default()
+                });
+                assert_eq!(
+                    moved.atmosphere, baseline.atmosphere,
+                    "{dimension:?} rich atmosphere must not follow {ticks}/{rain}/{snow}/{flash}",
+                );
+                assert_eq!(moved.sky_kind, baseline.sky_kind);
+            }
+        }
+
+        // Non-vacuous: the Overworld *does* respond to the same lanes.
+        let noon = resolve_vanilla_sky(VanillaAtmosphereInput::default());
+        let midnight = resolve_vanilla_sky(VanillaAtmosphereInput {
+            time_of_day_ticks: 18_000,
+            ..VanillaAtmosphereInput::default()
+        });
+        assert_ne!(noon.atmosphere.sky_zenith_rgb, midnight.atmosphere.sky_zenith_rgb);
+        let flash = resolve_vanilla_sky(VanillaAtmosphereInput {
+            lightning_flash: 1.0,
+            ..VanillaAtmosphereInput::default()
+        });
+        assert!(
+            flash.atmosphere.sky_zenith_rgb[0] > noon.atmosphere.sky_zenith_rgb[0],
+            "an Overworld flash still lifts the sky",
+        );
+    }
+
+    /// Physical sweep: every tick of the day, four rain levels and every cave
+    /// depth must stay finite, non-negative and inside the linear-light bound.
+    /// A single NaN or a negative albedo here paints a black or neon frame.
+    #[test]
+    fn megu_palette_stays_finite_bounded_and_linear_over_a_whole_day() {
+        for tick in 0..TICKS {
+            for rain in [0.0f32, 0.35, 0.75, 1.0] {
+                let p = AtmosphereParams::default().with_time_of_day(tick, rain);
+                for channel in p
+                    .sky_zenith_rgb
+                    .iter()
+                    .chain(p.sky_horizon_rgb.iter())
+                    .chain(p.fog_rgb.iter())
+                    .chain(p.ambient_rgb.iter())
+                {
+                    assert!(
+                        channel.is_finite() && *channel >= 0.0 && *channel <= 1.0 + 1.0e-6,
+                        "tick {tick} rain {rain} produced {channel}",
+                    );
+                }
+                assert!(
+                    p.sun_intensity.is_finite()
+                        && (0.0..=1.0 + 1.0e-6).contains(&p.sun_intensity),
+                );
+                assert!(p.depth_tint_rgb.iter().all(|c| *c > 0.0), "water stays physical");
+                assert!((0.0..=1.0).contains(&p.depth_tint_strength));
+
+                // Cave, night and dimension combinations must not resurrect a
+                // channel the sweep above just bounded.
+                let gated = p.apply_sky_light(0.0);
+                assert_eq!(gated.sun_intensity, 0.0);
+                assert_eq!(gated.ambient_rgb, [0.0; 3]);
+            }
+        }
     }
 }

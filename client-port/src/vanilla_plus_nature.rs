@@ -2016,26 +2016,35 @@ pub fn wind_sway_params(
 ///
 /// Output is always finite; non-finite `local` components fall back to the
 /// pinned position (0.0 for plants, 1.0 for lanterns and banners).
+///
+/// The `params` are sanitized here too — a caller that hands this function a
+/// `WindSwayParams` built outside [`wind_sway_params`] (a replay, a mod, a
+/// captured frame) would otherwise propagate a non-finite `strength` straight
+/// into vertex positions, which is the "teleporting vertices" failure class.
+/// Non-finite `strength`/`time_sec`/`frequency` read as `0.0`, so the output is
+/// exactly the pinned rest pose.
 pub fn compute_wind_sway(
     params: &WindSwayParams,
     category: WindSwayCategory,
     block: [i32; 3],
     local: [f32; 3],
 ) -> [f32; 3] {
-    let phase = params.time_sec * params.frequency + block_phase(block);
+    let strength = finite_or(params.strength, 0.0);
+    let phase = finite_or(params.time_sec, 0.0) * finite_or(params.frequency, 0.0)
+        + block_phase(block);
     let s0 = phase.sin();
     let s1 = (phase * 0.63 + 1.3).sin();
     match category {
         WindSwayCategory::ShortGrass | WindSwayCategory::Crop => {
             let attach = finite_or(local[1], 0.0).clamp(0.0, 1.0);
-            let amp = params.strength * 0.12 * attach;
+            let amp = strength * 0.12 * attach;
             [amp * s0, 0.0, amp * s1 * 0.6]
         }
         WindSwayCategory::Leaves => {
             let lx = finite_or(local[0], 0.0);
             let ly = finite_or(local[1], 0.0);
             let lz = finite_or(local[2], 0.0);
-            let amp = params.strength * 0.05;
+            let amp = strength * 0.05;
             [
                 amp * (phase * 1.7 + lx * 3.1).sin(),
                 amp * 0.4 * (phase * 1.9 + ly * 2.3).cos(),
@@ -2044,7 +2053,7 @@ pub fn compute_wind_sway(
         }
         WindSwayCategory::HangingLantern => {
             let attach = (1.0 - finite_or(local[1], 1.0)).clamp(0.0, 1.0);
-            let amp = params.strength * 0.10 * attach;
+            let amp = strength * 0.10 * attach;
             [amp * s0, 0.0, amp * s1]
         }
         WindSwayCategory::Banner => {
@@ -2053,7 +2062,7 @@ pub fn compute_wind_sway(
             let attach = (1.0 - finite_or(local[1], 1.0)).clamp(0.0, 1.0);
             let ly = finite_or(local[1], 1.0).clamp(0.0, 1.0);
             let flutter = 0.7 * s0 + 0.3 * (phase * 2.1 - ly * 4.0).sin();
-            let amp = params.strength * 0.14 * attach;
+            let amp = strength * 0.14 * attach;
             [
                 amp * flutter,
                 0.0,
@@ -3494,5 +3503,144 @@ mod tests {
         // Soft visibility stays bounded and deterministic.
         assert!((0.0..=1.0).contains(&soft));
         assert_eq!(soft, voxel_point_light_soft_visibility(light, target, 24, wall));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// W6 MeguNatural root-fix: wind sway isolation, determinism and NaN safety
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod megu_natural_nature_tests {
+    use super::*;
+
+    const ALL_CATEGORIES: [WindSwayCategory; 5] = [
+        WindSwayCategory::ShortGrass,
+        WindSwayCategory::Crop,
+        WindSwayCategory::Leaves,
+        WindSwayCategory::HangingLantern,
+        WindSwayCategory::Banner,
+    ];
+
+    /// `VanillaPlusNatureConfig::default()` is fully vanilla, so the sway field
+    /// must be exactly the rest pose for every category — the pack cannot nudge
+    /// a single vertex while the user has not opted in.
+    #[test]
+    fn vanilla_default_config_sways_nothing() {
+        let config = VanillaPlusNatureConfig::default();
+        assert!(!config.enabled, "the pack is off by default");
+        for weather in [WeatherKind::Clear, WeatherKind::Rain, WeatherKind::Thunder] {
+            let params = wind_sway_params(&config, weather, 6_000);
+            assert_eq!(params.strength, 0.0, "no strength while the pack is off");
+            for category in ALL_CATEGORIES {
+                for block in [[0, 64, 0], [-999, 12, 1234]] {
+                    for local in [[0.0, 0.0, 0.0], [0.5, 0.5, 0.5], [0.0, 1.0, 0.0]] {
+                        assert_eq!(
+                            compute_wind_sway(&params, category, block, local),
+                            [0.0; 3],
+                            "the vanilla preset must stay byte-clean ({category:?})",
+                        );
+                    }
+                }
+            }
+        }
+        // An explicit opt-in *does* move vertices, so the test above is not
+        // vacuous.
+        let enabled = VanillaPlusNatureConfig { enabled: true, ..config };
+        let params = wind_sway_params(&enabled, WeatherKind::Rain, 6_000);
+        assert!(params.strength > 0.0);
+        assert_ne!(
+            compute_wind_sway(&params, WindSwayCategory::ShortGrass, [3, 70, -8], [0.0, 1.0, 0.0]),
+            [0.0; 3],
+        );
+    }
+
+    /// The documented "output is always finite" invariant used to be false: a
+    /// non-finite `strength` went straight into vertex positions, which is the
+    /// teleporting-vertices class. It is now a pinned rest pose.
+    #[test]
+    fn hostile_wind_parameters_cannot_produce_nan_vertices() {
+        let hostile = [
+            WindSwayParams { strength: f32::NAN, time_sec: 1.0, frequency: 1.4 },
+            WindSwayParams { strength: f32::INFINITY, time_sec: 1.0, frequency: 1.4 },
+            WindSwayParams { strength: 1.0, time_sec: f32::NAN, frequency: 1.4 },
+            WindSwayParams { strength: 1.0, time_sec: 1.0, frequency: f32::INFINITY },
+            WindSwayParams { strength: f32::INFINITY, time_sec: f32::NAN, frequency: f32::NAN },
+        ];
+        for params in hostile {
+            for category in ALL_CATEGORIES {
+                for local in [[0.0, 0.0, 0.0], [0.3, 0.7, -0.2], [0.0, 1.0, 0.0]] {
+                    let offset =
+                        compute_wind_sway(&params, category, [17, 63, -42], local);
+                    assert_eq!(
+                        offset, [0.0; 3],
+                        "hostile params must collapse to the pinned pose ({category:?})",
+                    );
+                }
+            }
+        }
+    }
+
+    /// Roots stay attached and the phase stays continuous across chunk borders
+    /// and at the far edges of the world: the phase is a hash of *integer* block
+    /// coordinates plus a wrapped clock, never an f32 world position.
+    #[test]
+    fn sway_is_root_pinned_and_stable_at_chunk_borders_and_far_coordinates() {
+        let config = VanillaPlusNatureConfig { enabled: true, ..VanillaPlusNatureConfig::default() };
+        let params = wind_sway_params(&config, WeatherKind::Rain, 4_321);
+        for category in [
+            WindSwayCategory::ShortGrass,
+            WindSwayCategory::Crop,
+            WindSwayCategory::HangingLantern,
+            WindSwayCategory::Banner,
+        ] {
+            let pin = if matches!(
+                category,
+                WindSwayCategory::HangingLantern | WindSwayCategory::Banner
+            ) {
+                1.0
+            } else {
+                0.0
+            };
+            for block in [[15, 64, -1], [16, 64, 0], [-1, 64, 15], [0, 64, 16], [29_999_984, 64, -29_999_984]] {
+                let offset = compute_wind_sway(&params, category, block, [0.0, pin, 0.0]);
+                assert_eq!(
+                    offset, [0.0; 3],
+                    "{category:?} pivot at local_y {pin} must be pinned at {block:?}",
+                );
+                let tip = compute_wind_sway(&params, category, block, [0.0, 1.0 - pin, 0.0]);
+                assert!(
+                    tip.iter().all(|c| c.is_finite() && c.abs() <= 0.2),
+                    "{category:?} tip {tip:?} at {block:?} must stay bounded",
+                );
+            }
+        }
+        // The animation clock wraps, so a full wrap reproduces the same pose
+        // exactly instead of drifting once `time_sec` loses f32 precision.
+        let wrapped = wind_sway_params(&config, WeatherKind::Rain, 4_321 + WIND_TIME_WRAP_TICKS);
+        assert_eq!(params, wrapped, "the sway clock must wrap exactly");
+        // Adjacent blocks are out of phase, so a field never moves in lockstep.
+        assert_ne!(
+            block_phase([0, 64, 0]),
+            block_phase([1, 64, 0]),
+            "neighbouring plants need distinct phases",
+        );
+    }
+
+    /// The CPU sway and the GPU sway are the same motion: the frequency the
+    /// shader hardcodes must equal the shared constant, or a swaying leaf and
+    /// its cutout shadow drift apart.
+    #[test]
+    fn sway_shader_frequency_is_the_shared_constant() {
+        let literal = format!("time_sec * {WIND_SWAY_FREQUENCY}");
+        for (name, source) in [
+            ("MEGU_WIND_SWAY_WGSL_FN", MEGU_WIND_SWAY_WGSL_FN),
+            ("MEGU_WIND_SWAY_BANNER_WGSL_FN", MEGU_WIND_SWAY_BANNER_WGSL_FN),
+        ] {
+            assert!(
+                source.contains(&literal),
+                "{name} must use the shared sway frequency {WIND_SWAY_FREQUENCY}",
+            );
+        }
     }
 }

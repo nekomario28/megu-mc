@@ -4640,3 +4640,75 @@ mod fluid_parity_tests {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// W6 MeguNatural root-fix: vanilla pass isolation + f32/f16 single source
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod megu_natural_isolation_tests {
+    use super::*;
+
+    const F32_ALIAS_FRAGMENT: &str =
+        "alias DynLightVec = vec3<f32>;\nalias DynLightScalar = f32;";
+    const F16_ALIAS_FRAGMENT: &str =
+        "alias DynLightVec = vec3<f16>;\nalias DynLightScalar = f16;";
+
+    /// The f32 and f16 lit modules must stay one source with one swapped
+    /// fragment. Any other difference means `lit_fs` and the shadow-sampling
+    /// splice can drift apart across capabilities.
+    #[test]
+    fn f32_and_f16_lit_modules_differ_only_in_the_alias_fragment() {
+        assert_eq!(
+            lit_wgsl(false).as_ref(),
+            COMPOSITE_LIT_WGSL,
+            "the baseline branch must be the single f32 source verbatim",
+        );
+        let f16_source = lit_wgsl_f16();
+        let body = f16_source
+            .strip_prefix("enable f16;\n")
+            .expect("the f16 module is the f32 module plus `enable f16;`");
+        assert_eq!(
+            body,
+            COMPOSITE_LIT_WGSL.replace(F32_ALIAS_FRAGMENT, F16_ALIAS_FRAGMENT),
+            "the f16 module may only swap the dyn-light alias fragment",
+        );
+        // Exactly one alias site, so no stray hand-written vec3<f16> can exist.
+        assert_eq!(COMPOSITE_LIT_WGSL.matches(F32_ALIAS_FRAGMENT).count(), 1);
+        assert!(!COMPOSITE_LIT_WGSL.contains(F16_ALIAS_FRAGMENT));
+    }
+
+    /// MeguNatural's water optics (Fresnel, refraction, reflection) live in the
+    /// opt-in water pass. The vanilla terrain and lit passes must not grow one,
+    /// or turning the preset off would still shade vanilla water with it.
+    #[test]
+    fn vanilla_terrain_pass_carries_no_water_optics() {
+        for shader in [COMPOSITE_TERRAIN_WGSL, COMPOSITE_LIT_WGSL, DEBUG_LINE_WGSL] {
+            for needle in ["fresnel", "Fresnel", "refract", "reflection", "Snell"] {
+                assert!(
+                    !shader.contains(needle),
+                    "`{needle}` belongs to the opt-in water pass, not vanilla terrain",
+                );
+            }
+        }
+        // The opt-in water pass is a separate module, so the gate is structural.
+        let water = megu_client_mesh::builtin_shadow_wgsl::MEGU_WATER_SURFACE_WGSL;
+        assert!(water.contains("fresnel"), "the water pass owns the Fresnel term");
+        assert_ne!(water, COMPOSITE_TERRAIN_WGSL);
+    }
+
+    /// The world-light decode stays two independent nibbles: a MeguNatural
+    /// ambient term must never be able to stand in for the vanilla sky sample.
+    #[test]
+    fn vanilla_light_decode_keeps_block_and_sky_independent() {
+        let word = pack_subworld_light(9, 3);
+        assert_eq!(unpack_subworld_light(word), Some((9, 3)));
+        assert_eq!(word & 0x00ff, 9 | (3 << 4));
+        assert_eq!(
+            pack_subworld_light(15, 0) & 0x00ff,
+            u32::from(15u8),
+            "a torch in a sealed cave keeps block light 15 and sky light 0",
+        );
+        assert_eq!(unpack_subworld_light(0), None, "an unpacked nibble pair is not a sample");
+    }
+}

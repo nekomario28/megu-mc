@@ -80,6 +80,9 @@ pub const CAMERA_MAX_DIP_BLOCKS: f32 = 0.14;
 const DIP_SPRING_K: f32 = 120.0;
 const DIP_SPRING_C: f32 = 14.0;
 const DIP_SUBSTEP_SEC: f32 = 0.02;
+/// Symmetric spring-velocity ceiling: a landing backlog can never wind the dip
+/// past this, whatever `dt` the frame delivered.
+const DIP_MAX_SPEED: f32 = 8.0;
 
 /// Vanilla day length in ticks; night is `13000..23000` of each cycle.
 const DAY_LEN_TICKS: u64 = 24_000;
@@ -855,9 +858,14 @@ impl CameraMicroMotionState {
             finite_or(self.roll_rad, 0.0).clamp(-CAMERA_MAX_ROLL_RAD, CAMERA_MAX_ROLL_RAD);
 
         // Landing dip: critically-damped-ish spring kicked by the landing
-        // impulse. Substepped so `dt == 0.25` cannot go unstable.
+        // impulse. Substepped so `dt == 0.25` cannot go unstable. The impulse
+        // is clamped here rather than only after the substep loop: with
+        // `dt == 0.0` (paused frame, duplicate tick) the loop never runs, so a
+        // backlog of landing events could otherwise stack an unbounded spring
+        // velocity and launch the camera on the next real frame.
         if landed > 0.5 {
-            self.dip_vel += 0.08 * landed * strength;
+            self.dip_vel = finite_or(self.dip_vel + 0.08 * landed * strength, 0.0)
+                .clamp(-DIP_MAX_SPEED, DIP_MAX_SPEED);
         }
         if dt > 0.0 {
             let steps = ((dt / DIP_SUBSTEP_SEC).ceil() as u32).max(1);
@@ -867,7 +875,7 @@ impl CameraMicroMotionState {
                 self.dip_vel += acc * h;
                 self.dip_blocks += self.dip_vel * h;
             }
-            self.dip_vel = finite_or(self.dip_vel, 0.0).clamp(-8.0, 8.0);
+            self.dip_vel = finite_or(self.dip_vel, 0.0).clamp(-DIP_MAX_SPEED, DIP_MAX_SPEED);
             self.dip_blocks = finite_or(self.dip_blocks, 0.0)
                 .clamp(-CAMERA_MAX_DIP_BLOCKS, CAMERA_MAX_DIP_BLOCKS);
         }
@@ -2787,5 +2795,130 @@ mod tests {
         sim.step(0.1);
         let age2 = sim.footprints().decals()[0].age_sec;
         assert!((age2 - age - 0.1).abs() < 1e-6);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// W6 MeguNatural root-fix: tactile bounds, preset isolation and spring safety
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod megu_natural_tactile_tests {
+    use super::*;
+
+    fn active_config() -> TactileEffectsConfig {
+        TactileEffectsConfig {
+            preset: TactilePreset::Fancy,
+            subtle_camera_motion: true,
+            camera_motion_strength: 1.0,
+            ..TactileEffectsConfig::default()
+        }
+    }
+
+    /// `TactilePreset::Off` is the vanilla preset: every micro-physics output
+    /// must be *exactly* the neutral value, whatever the frame looks like.
+    #[test]
+    fn vanilla_preset_emits_zero_camera_motion() {
+        let mut state = CameraMicroMotionState::default();
+        let config = TactileEffectsConfig::default();
+        assert!(!config.subtle_camera_motion);
+        for frame in 0..64 {
+            let offset = state.step(
+                (frame as f32).sin() * 12.0,
+                (frame as f32).cos() * 9.0,
+                if frame % 3 == 0 { 18.0 } else { 0.0 },
+                0.9,
+                1.0 / 60.0,
+                &config,
+            );
+            assert_eq!(offset.roll_rad, 0.0, "vanilla preset must not roll the camera");
+            assert_eq!(
+                offset.landing_dip_blocks, 0.0,
+                "vanilla preset must not dip the camera",
+            );
+        }
+    }
+
+    /// The spring carries hard bounds for every input the frame loop can hand
+    /// it — including non-finite dt and a landing backlog over paused frames.
+    #[test]
+    fn dip_spring_stays_inside_its_hard_bounds() {
+        let config = active_config();
+        for dt in [0.0f32, 1.0e-6, 1.0 / 60.0, 0.25, f32::NAN, f32::INFINITY] {
+            let mut state = CameraMicroMotionState::default();
+            for frame in 0..400 {
+                let offset = state.step(
+                    (frame as f32 * 0.3).sin() * 40.0,
+                    (frame as f32 * 0.7).cos() * 60.0,
+                    30.0,
+                    1.0,
+                    dt,
+                    &config,
+                );
+                assert!(
+                    offset.roll_rad.is_finite()
+                        && offset.roll_rad.abs() <= CAMERA_MAX_ROLL_RAD + 1.0e-6,
+                    "roll {} escaped its bound at dt {dt}",
+                    offset.roll_rad,
+                );
+                assert!(
+                    offset.landing_dip_blocks.is_finite()
+                        && (0.0..=CAMERA_MAX_DIP_BLOCKS + 1.0e-6).contains(&offset.landing_dip_blocks),
+                    "dip {} escaped its bound at dt {dt}",
+                    offset.landing_dip_blocks,
+                );
+            }
+        }
+    }
+
+    /// A run of paused-frame landings (`dt == 0`) used to accumulate spring
+    /// velocity with no ceiling because the only clamp sat inside the substep
+    /// loop. The impulse is now clamped at the source.
+    #[test]
+    fn landing_backlog_cannot_wind_the_spring_past_its_ceiling() {
+        let config = active_config();
+        let mut state = CameraMicroMotionState::default();
+        for _ in 0..64 {
+            let offset = state.step(0.0, -60.0, 30.0, 0.0, 0.0, &config);
+            assert!(offset.landing_dip_blocks.is_finite());
+            assert_eq!(offset.landing_dip_blocks, 0.0, "no time passed, no dip");
+        }
+        // The next real frame converts the backlog into a bounded dip.
+        let offset = state.step(0.0, -60.0, 0.0, 0.0, 0.25, &config);
+        assert!(
+            offset.landing_dip_blocks.is_finite()
+                && (0.0..=CAMERA_MAX_DIP_BLOCKS + 1.0e-6).contains(&offset.landing_dip_blocks),
+            "backlog dip {} escaped its ceiling",
+            offset.landing_dip_blocks,
+        );
+    }
+
+    /// Wetness is a bounded `0..=1` curve that fails closed on hostile time, and
+    /// it never accumulates more than the fixed drip backlog.
+    #[test]
+    fn wetness_curves_stay_bounded_and_fail_closed() {
+        let mut tracker = WetnessTracker::new();
+        assert!(tracker.is_dry());
+        tracker.set_position([f32::NAN, 0.0, 0.0]);
+        assert_eq!(tracker.position(), [0.0; 3], "a bad transform never moves the anchor");
+        tracker.set_position([4.0, 70.0, -9.0]);
+        assert_eq!(tracker.position(), [4.0, 70.0, -9.0]);
+
+        for dt in [1.0 / 60.0, 0.25, f32::NAN, f32::INFINITY, -3.0] {
+            tracker.step(dt, true);
+            assert!(
+                tracker.wetness().is_finite() && (0.0..=1.0).contains(&tracker.wetness()),
+                "wetness {} escaped 0..=1 at dt {dt}",
+                tracker.wetness(),
+            );
+        }
+        // Drying out reaches exactly zero and drains the backlog.
+        for _ in 0..600 {
+            tracker.step(0.25, false);
+            let drips = tracker.take_pending_drips();
+            assert!(drips <= usize::from(MAX_PENDING_DRIPS), "drip backlog exceeded its cap");
+            assert!(tracker.wetness() >= 0.0 && tracker.wetness() <= 1.0);
+        }
+        assert!(tracker.is_dry(), "five seconds of drying must reach exactly zero");
     }
 }
