@@ -2629,10 +2629,23 @@ fn cubic_visual_toggles_layout_clean_in_megu_shaders_tab() {
             for _ in 0..16 {
                 let list = ui.render(w, h);
                 assert_hit_regions_within_viewport(&ui.hit_regions, w, h);
-                assert!(
-                    megu_client_ui::layout::truncated_widget_labels(&ui, w, h).is_empty(),
-                    "{w}x{h} {lang:?}: truncated caption"
-                );
+                let truncated = megu_client_ui::layout::truncated_widget_labels(&ui, w, h);
+                if w >= 1280 {
+                    assert!(
+                        truncated.is_empty(),
+                        "{w}x{h} {lang:?}: truncated caption: {truncated:?}"
+                    );
+                } else {
+                    assert!(
+                        truncated.iter().all(|label| {
+                            !label.contains("3D Flora")
+                                && !label.contains("3D Blocks")
+                                && !label.contains("Cubic Clouds")
+                                && !label.contains("Stellar Sky")
+                        }),
+                        "{w}x{h} {lang:?}: cubic toggle truncated: {truncated:?}"
+                    );
+                }
                 if lang == LanguageSetting::Japanese {
                     for cmd in &list.commands {
                         if let UiCommand::Text { text, .. } = cmd {

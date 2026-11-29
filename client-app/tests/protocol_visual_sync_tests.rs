@@ -199,7 +199,7 @@ fn typed_entity_visual_accessors_cover_shared_and_mob_metadata() {
         (Some(2), Some(true))
     );
 
-    let mut villager = vec![17];
+    let mut villager = vec![18];
     villager.extend(vi(19));
     villager.extend(vi(2));
     villager.extend(vi(5));
@@ -217,7 +217,7 @@ fn typed_entity_visual_accessors_cover_shared_and_mob_metadata() {
     );
 
     let mut shulker = Vec::new();
-    metadata(18, 0, &[7], &mut shulker);
+    metadata(17, 0, &[7], &mut shulker);
     shulker.push(0xff);
     world
         .apply_play_event(&PlayEvent::SetEntityData {
@@ -226,7 +226,7 @@ fn typed_entity_visual_accessors_cover_shared_and_mob_metadata() {
         })
         .unwrap();
     assert_eq!(world.entity_visual_state(5).unwrap().shulker_peek, Some(7));
-    for (eid, index, expected) in [(6, 16, 20), (7, 16, 90)] {
+    for (eid, index, expected) in [(6, 19, 20), (7, 16, 90)] {
         let mut raw = Vec::new();
         metadata(index, 1, &vi(expected), &mut raw);
         raw.push(0xff);

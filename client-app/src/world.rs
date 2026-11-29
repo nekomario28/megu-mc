@@ -9427,7 +9427,7 @@ mod survival_wiring_tests {
         // index 16 is `AgeableMob.DATA_BABY_ID`. The byte packs
         // `(color & 0x0F) | (sheared ? 0x10 : 0)`.
         spawn(&mut world, 12, 87);
-        set_meta(&mut world, 12, vec![(17, Meta::Byte(0x2e))]);
+        set_meta(&mut world, 12, vec![(17, Meta::Byte(0x1e))]);
         let sheep = world.entity_visual_state(12).unwrap();
         assert_eq!(sheep.sheep_color, Some(14));
         assert_eq!(sheep.sheep_sheared, Some(true));
