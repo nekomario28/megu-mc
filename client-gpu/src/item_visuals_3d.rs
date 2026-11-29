@@ -459,8 +459,8 @@ mod tests {
             "vertical edge is {} diamond widths",
             ISO_VERTICAL_EDGE / diamond_width
         );
-        assert!(close(diamond_width, 1.414_21 / 1.573_13));
-        assert!(close(1.0 / diamond_width, 1.573_13 / 1.414_21));
+        assert!(close(diamond_width, std::f32::consts::SQRT_2 / 1.573_13));
+        assert!(close(1.0 / diamond_width, 1.573_13 / std::f32::consts::SQRT_2));
         assert!(
             close(diamond_width * 0.5, 0.449_49),
             "top diamond must stay 2:1 ({diamond_width})"

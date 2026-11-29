@@ -1,14 +1,11 @@
 #!/usr/bin/env bash
-# Host-wide cargo build semaphore.
+# Host-wide cargo build semaphore (CENTRAL ONLY — delegated lanes never invoke cargo).
 #
 # Every lane on this host shares one 30 GiB memory budget: a single rustc
-# instance peaks near 3 GiB on the big crates, so a handful of concurrent
-# cargo invocations across worktrees is enough to trigger systemd-oomd
-# (this killed two delegated lanes). All cargo build/test/clippy invocations
-# in this repository — central or delegate — must go through this wrapper,
-# which admits at most two concurrent cargo commands host-wide and queues
-# the rest. `jobs = 1` in .cargo/config.toml caps each cargo at one rustc;
-# this wrapper caps how many cargos run at all.
+# instance peaks near 3 GiB on the big crates. Delegated lanes write code and
+# rustfmt-parse only; ALL cargo build/test/clippy invocations happen centrally
+# through this wrapper, which serializes cargo host-wide (default 1 slot) and
+# ensures TMPDIR=/data/tmp and APPIMAGE is unset.
 #
 # Usage: tools/cargo_memsafe.sh <cargo-args...>
 #   e.g. tools/cargo_memsafe.sh test --manifest-path client-gpu/Cargo.toml
@@ -18,7 +15,10 @@
 # MEGU_CARGO_SLOTS overrides the slot count.
 
 set -u
-slots="${MEGU_CARGO_SLOTS:-2}"
+export TMPDIR="${TMPDIR:-/data/tmp}"
+mkdir -p "$TMPDIR" 2>/dev/null || true
+unset APPIMAGE
+slots="${MEGU_CARGO_SLOTS:-1}"
 lockdir="${MEGU_CARGO_LOCKDIR:-/data/megu-build-locks}"
 mkdir -p "$lockdir" || {
     echo "cargo_memsafe: cannot create $lockdir" >&2

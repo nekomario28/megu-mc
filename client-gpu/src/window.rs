@@ -19088,7 +19088,7 @@ mod tests {
         origin: [f32; 3],
     }
 
-    fn window_test_add_entity(live: &mut LiveSession, eid: i32, entity_type: i32, pos: [f64; 3]) {
+    pub(super) fn window_test_add_entity(live: &mut LiveSession, eid: i32, entity_type: i32, pos: [f64; 3]) {
         use megu_client::protocol::{ClientPlayEvent, PlayEvent};
         live.apply_event(ClientPlayEvent::Play(PlayEvent::AddEntity {
             eid,
