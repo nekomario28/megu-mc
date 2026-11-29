@@ -19,8 +19,8 @@ use megu_client_mesh::{
     ALL_FACES, BakedTerrainFace, Block, BlockShape, COMPACT_VERTEX_MAX_STATE_ID, CUTOUT,
     CompressedSection, DirectionBuckets, FLUID_TINTED, FaceVisibility, LAVA, LIGHT_BYTES, Layer,
     Light, MeshCache, MissingNeighbor, NO_FLUID, OPAQUE, Quad, ReleasedMeshMeta, RenderRegions,
-    SAME_STATE_CULL, SECTION_CELLS, Section, SectionBlocks, SectionCoord, SectionGraph, TINTED,
-    TRANSLUCENT, WATER, section_index,
+    SAME_STATE_CULL, SECTION_CELLS, SOLID, Section, SectionBlocks, SectionCoord, SectionGraph,
+    TINTED, TRANSLUCENT, WATER, section_index,
 };
 use megu_kernel::occlusion_table::{CoalescedLightQueue, QueuedLightEdit};
 use megu_kernel::skeletal_anim::{
@@ -1208,6 +1208,26 @@ impl BlockTable {
     }
 }
 
+/// Vanilla `BlockStateBase.calculateSolid`, the predicate
+/// `LiquidBlockRenderer.addWeightedHeight` folds into a fluid corner: a block
+/// is *solid* when its shape bounds reach `ySize >= 0.7291666666666666` or
+/// `maxY >= 1.0`, so a chest, stair, fence or farmland column is skipped
+/// entirely while a bottom slab, carpet, snow layer or pressure plate still
+/// contributes a zero-height weight. Computed from the loaded collision shape
+/// bounds; the two differ only for blocks whose render shape is smaller than
+/// their collision shape, which lands on the same side of both thresholds.
+fn is_vanilla_solid(shapes: &[LocalBox], collision_shapes: &[u16]) -> bool {
+    let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &index in collision_shapes {
+        let Some(shape) = shapes.get(usize::from(index)) else {
+            continue;
+        };
+        min_y = min_y.min(shape.min[1]);
+        max_y = max_y.max(shape.max[1]);
+    }
+    min_y.is_finite() && (max_y - min_y >= 0.7291666666666666 || max_y >= 1.0)
+}
+
 fn classify_render_shape(name: &str, shapes: &[LocalBox], collision_shapes: &[u16]) -> BlockShape {
     if matches!(
         name,
@@ -1424,6 +1444,9 @@ fn classify_parsed_state(
     };
     let shape = classify_render_shape(short, shapes, collision_shapes);
     let mut block = block.with_shape(shape);
+    if is_vanilla_solid(shapes, collision_shapes) {
+        block.occlusion |= SOLID;
+    }
     if shape == BlockShape::ThinLayer {
         let height = collision_shapes
             .iter()
@@ -6376,6 +6399,50 @@ pub fn evaluate_entity_easter_egg(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Vanilla `BlockStateBase.calculateSolid` thresholds: `ySize >= 0.7291`
+    /// or `maxY >= 1.0`. A chest, stair, fence or farmland column is solid
+    /// (the fluid corner skips it); a bottom slab, carpet or snow layer is
+    /// not (it folds in a zero-height weight).
+    #[test]
+    fn vanilla_solid_follows_the_shape_bounds_not_the_cube_mask() {
+        let shapes = [
+            LocalBox {
+                min: [0.0, 0.0, 0.0],
+                max: [1.0, 0.5, 1.0],
+            }, // bottom slab
+            LocalBox {
+                min: [0.0, 0.0, 0.0],
+                max: [1.0, 1.0, 1.0],
+            }, // full cube
+            LocalBox {
+                min: [0.0625, 0.0, 0.0625],
+                max: [0.9375, 0.875, 0.9375],
+            }, // chest
+            LocalBox {
+                min: [0.0, 0.0, 0.0],
+                max: [1.0, 0.0625, 1.0],
+            }, // carpet / snow layer
+            LocalBox {
+                min: [0.0, 0.0, 0.0],
+                max: [1.0, 0.9375, 1.0],
+            }, // farmland
+            LocalBox {
+                min: [0.125, 0.0, 0.125],
+                max: [0.875, 0.375, 0.875],
+            }, // flower pot
+        ];
+        let solid = |index: &[u16]| is_vanilla_solid(&shapes, index);
+        assert!(!solid(&[0]), "bottom slab is not solid");
+        assert!(solid(&[1]), "full cube is solid");
+        assert!(solid(&[2]), "chest (ySize 0.875) is solid");
+        assert!(!solid(&[3]), "carpet is not solid");
+        assert!(solid(&[4]), "farmland is solid");
+        assert!(!solid(&[5]), "flower pot is not solid");
+        assert!(!solid(&[]), "empty shape is not solid");
+        // Multi-box shapes take the union bounds, like `VoxelShape.bounds()`.
+        assert!(solid(&[0, 4]), "slab + farmland union is solid");
+    }
 
     #[test]
     fn map_patches_preserve_pixels_and_optional_decorations() {

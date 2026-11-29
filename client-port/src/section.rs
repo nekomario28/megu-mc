@@ -90,6 +90,15 @@ pub const SAME_STATE_CULL: u8 = 1 << 6;
 /// A waterlogged cell's level byte holds its solid shape and parameter.
 pub const WATERLOGGED_SHAPE: u8 = 1 << 7;
 pub const ALL_FACES: u8 = 0x3f;
+/// Spare [`Block::occlusion`] bit: the state is `isSolid()` in the Vanilla
+/// `BlockStateBase.calculateSolid` sense — its shape bounds either reach
+/// `ySize >= 0.7291666666666666` or `maxY >= 1.0`. A solid non-fluid neighbour
+/// is *skipped* by `LiquidBlockRenderer.addWeightedHeight` instead of
+/// contributing a zero-height weight, so stairs, chests, fences and farmland
+/// must not slope the water next to them while bottom slabs and carpets must.
+/// Every reader of `occlusion` masks with [`ALL_FACES`], so the bit is inert
+/// for face culling.
+pub const SOLID: u8 = 1 << 6;
 
 pub const NO_FLUID: u8 = 0;
 pub const WATER: u8 = 1;

@@ -1956,6 +1956,38 @@ fn vanilla_particle_payload(
 
 type FaceSprites = [Option<String>; 6];
 
+/// Vanilla `LiquidBlockRenderer.setupSprites` / `tesselate`: `sprites[0]` is
+/// the still sprite for the up **and** down quad and `sprites[1]` is the flow
+/// sprite for every side quad. `water_overlay` (FLD-9) stays unassigned: the
+/// lookup table is per state and per direction, so a rule that selects the
+/// sprite from the *neighbour* block cannot be expressed here.
+fn fluid_face_sprites(
+    namespace: &str,
+    block: &str,
+    has_sprite: &impl Fn(&str) -> bool,
+) -> Option<FaceSprites> {
+    if namespace != "minecraft" {
+        return None;
+    }
+    let (still, flow) = match block {
+        "water" => ("block/water_still", "block/water_flow"),
+        "lava" => ("block/lava_still", "block/lava_flow"),
+        _ => return None,
+    };
+    if !has_sprite(still) || !has_sprite(flow) {
+        return None;
+    }
+    let mut faces = FaceSprites::default();
+    for (direction, face) in faces.iter_mut().enumerate() {
+        *face = Some(match Direction::ALL[direction] {
+            Direction::Down | Direction::Up => still,
+            _ => flow,
+        }
+        .to_string());
+    }
+    Some(faces)
+}
+
 /// Packed cubes use the first model layer facing each direction. The
 /// baked-geometry path draws additional layers such as the grass fringe.
 fn block_face_sprites(
@@ -1964,6 +1996,12 @@ fn block_face_sprites(
     has_sprite: impl Fn(&str) -> bool,
 ) -> Option<FaceSprites> {
     let (namespace, block, properties) = parse_block_state_name(state_name).ok()?;
+    // Real fluids have no `elements`, so the model path below would resolve
+    // every face from the block model's `particle` texture — all six faces
+    // `*_still`. Vanilla never does that: the sides animate with `*_flow`.
+    if let Some(faces) = fluid_face_sprites(&namespace, &block, &has_sprite) {
+        return Some(faces);
+    }
     let def = meta.blockstates.get(&format!("{namespace}:{block}"))?;
     let mut props = blockstate::representative_props(def);
     // Prefer the default upright and snow-free models for registries that
@@ -14929,8 +14967,8 @@ mod tests {
     use super::*;
     use crate::Camera;
     use crate::renderer::{
-        GpuRenderer, OFFSCREEN_FORMAT, RendererError, probe_adapters, request_gpu_device,
-        section_geometry,
+        FluidSurface, GpuRenderer, OFFSCREEN_FORMAT, RendererError, probe_adapters,
+        request_gpu_device, section_geometry,
     };
     use megu_client::protocol::{
         CHANNEL_ANIM_V1, CHANNEL_MAGIC_V1, CHANNEL_MOTION_V1, CHANNEL_SEASON_V1, CHANNEL_VFX_V1,
@@ -14945,6 +14983,40 @@ mod tests {
     use megu_kernel::skeletal_anim::{AnimationTrigger, LoopMode, encode_animation_trigger};
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
+
+    /// Vanilla `LiquidBlockRenderer.setupSprites`: the *still* sprite covers
+    /// the up and down quads and the *flow* sprite every side. Real fluid
+    /// block models carry only a `particle` texture, so the generic model path
+    /// resolved all six faces to `*_still` and nothing ever sampled
+    /// `water_flow`/`lava_flow`.
+    #[test]
+    fn fluid_states_resolve_still_up_and_flow_sides() {
+        let all_present = |_: &str| true;
+        for (fluid, still, flow) in [
+            ("water", "block/water_still", "block/water_flow"),
+            ("lava", "block/lava_still", "block/lava_flow"),
+        ] {
+            let faces = fluid_face_sprites("minecraft", fluid, &all_present)
+                .unwrap_or_else(|| panic!("{fluid} must resolve fluid sprites"));
+            assert_eq!(
+                faces,
+                [
+                    Some(still.to_string()),
+                    Some(still.to_string()),
+                    Some(flow.to_string()),
+                    Some(flow.to_string()),
+                    Some(flow.to_string()),
+                    Some(flow.to_string()),
+                ],
+                "{fluid} face sprites"
+            );
+        }
+        // A modded fluid and a modded namespace keep the blockstate path.
+        assert!(fluid_face_sprites("minecraft", "chocolate", &all_present).is_none());
+        assert!(fluid_face_sprites("create", "water", &all_present).is_none());
+        // A pack without the flow sprite falls back instead of dropping faces.
+        assert!(fluid_face_sprites("minecraft", "water", &|name| name.ends_with("still")).is_none());
+    }
 
     fn session() -> (LiveSession, SyncSender<WorkerMessage>) {
         let (tx, incoming) = mpsc::sync_channel(8);
@@ -16239,6 +16311,7 @@ mod tests {
                 mesh.0 .1 as f32 * 16.0,
                 mesh.0 .2 as f32 * 16.0,
             ],
+            FluidSurface::Vanilla,
         );
         assert!(!geometry.opaque.is_empty());
         let _ = assert_live_gpu_frame(&live.world);
@@ -16854,6 +16927,7 @@ mod tests {
                 mesh.0 .1 as f32 * 16.0,
                 mesh.0 .2 as f32 * 16.0,
             ],
+            FluidSurface::Vanilla,
         );
         assert!(!geometry.opaque.is_empty());
         assert!(!geometry.opaque_indices.is_empty());

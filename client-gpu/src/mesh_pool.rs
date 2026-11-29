@@ -48,7 +48,7 @@ use megu_client_mesh::{
     DIRECTION_BUCKETS,
 };
 
-use crate::renderer::{section_geometry, view_proj_row_major, LiveSectionGeometry};
+use crate::renderer::{section_geometry, view_proj_row_major, FluidSurface, LiveSectionGeometry};
 use crate::Mat4;
 
 /// Coarse depth-grid resolution the live Hi-Z pyramid is built from. Small
@@ -138,6 +138,9 @@ pub enum MeshJob {
         packed: Arc<[PackedVertex]>,
         order: Arc<[u32]>,
         buckets: Option<DirectionBuckets>,
+        /// Water tier the geometry must be built for — the renderer compares
+        /// it before installing a speculative result.
+        fluid_surface: FluidSurface,
     },
     /// Build the next Hi-Z pyramid from this frame's drawn opaque quads.
     HiZDepth {
@@ -162,6 +165,8 @@ pub enum MeshResult {
         /// Per-bucket `(first, count)` ranges into
         /// `geometry.opaque_indices`; `None` when the mesh was unbucketed.
         opaque_bucket_ranges: Option<[(u32, u32); DIRECTION_BUCKETS]>,
+        /// The water tier `geometry` was built for.
+        fluid_surface: FluidSurface,
     },
     /// A pyramid built from a finished frame's drawn occluders.
     HiZDepth {
@@ -426,13 +431,14 @@ fn execute(
             packed,
             order,
             buckets,
+            fluid_surface,
         } => {
             let origin = [
                 coord.0 as f32 * 16.0,
                 coord.1 as f32 * 16.0,
                 coord.2 as f32 * 16.0,
             ];
-            let geometry = section_geometry(&packed, &order, origin);
+            let geometry = section_geometry(&packed, &order, origin, fluid_surface);
             let opaque_bucket_ranges = buckets.map(|b| compute_opaque_bucket_ranges(&packed, b));
             (
                 MeshResult::SectionGeometry {
@@ -440,6 +446,7 @@ fn execute(
                     packed,
                     geometry,
                     opaque_bucket_ranges,
+                    fluid_surface,
                 },
                 None,
             )
@@ -1542,6 +1549,7 @@ mod tests {
             packed: Arc::clone(&packed),
             order,
             buckets: Some(buckets_with_counts([1, 0, 0, 0, 0, 0, 0])),
+            fluid_surface: FluidSurface::Vanilla,
         }));
         let MeshResult::SectionGeometry {
             coord: done,
@@ -1601,6 +1609,7 @@ mod tests {
             packed: Vec::<PackedVertex>::new().into(),
             order: Vec::<u32>::new().into(),
             buckets: None,
+            fluid_surface: FluidSurface::Vanilla,
         }
     }
 

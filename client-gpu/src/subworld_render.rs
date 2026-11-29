@@ -2378,6 +2378,12 @@ struct TerrainFragment {
     @location(5) @interpolate(flat) atlas_rect: vec4<f32>,
     @location(6) fog: f32,
     @location(7) @interpolate(flat) atlas_anim: vec4<f32>,
+    // `(fluid_kind, direction, sin(flow), cos(flow))` — `x == 0` for every
+    // non-fluid quad, which keeps the plain `tiled_uv` path unchanged.
+    @location(8) @interpolate(flat) fluid: vec4<f32>,
+    // Quantised flow byte: `0` marks a still cell, which Vanilla samples with
+    // the whole still sprite instead of the rotated middle half.
+    @location(9) @interpolate(flat) fluid_flow: f32,
 };
 
 // Vanilla `Direction.getShade` table (Down, Up, North, South, West,
@@ -2436,6 +2442,101 @@ fn tiled_uv(p: vec3<f32>, direction: u32) -> vec2<f32> {
     if direction < 2u { return p.xz; }
     if direction < 4u { return p.xy; }
     return p.zy;
+}
+
+// ---------------------------------------------------------------------------
+// Vanilla liquid UVs (`LiquidBlockRenderer.tesselate`). The flow angle rides
+// in attributes bits 20..27 for `MEGU_LAYER_FLUID` quads (`packed.rs`
+// `FLUID_FLOW_SHIFT`); lava reuses the same rule, only its sprites differ.
+// ---------------------------------------------------------------------------
+
+/// One 1/256 turn per byte, matching the CPU-side quantiser.
+const FLUID_FLOW_SCALE = 6.2831855 / 256.0;
+
+/// `(sin f, cos f)` for one packed flow byte, `f = atan2(flow.z, flow.x) -
+/// PI/2`; `packed.rs` `fluid_flow_byte` quantises that to 1/256 turn per byte
+/// and reserves `0` for a still cell.
+fn fluid_flow_trig(byte: u32) -> vec2<f32> {
+    let angle = f32(byte) * FLUID_FLOW_SCALE;
+    return vec2<f32>(sin(angle), cos(angle));
+}
+
+/// `±Y` faces of a *flowing* cell: the flow-rotated sprite sample, per block.
+/// Vanilla maps the middle half of the sprite onto one fluid cell with the
+/// corners at `u = 0.5 -+ 0.25(sin f + cos f)`, `v = 0.5 -+ 0.25(sin f -
+/// cos f)`; the linear form below is that mapping, evaluated per pixel so
+/// greedy-merged sheets still tile one sprite per block.
+fn fluid_top_uv(p: vec2<f32>, trig: vec2<f32>) -> vec2<f32> {
+    let s = trig.x;
+    let c = trig.y;
+    let cell = fract(p);
+    return vec2<f32>(
+        0.5 - 0.25 * (s + c) + 0.5 * s * cell.x + 0.5 * c * cell.y,
+        0.5 + 0.25 * (c - s) - 0.5 * c * cell.x + 0.5 * s * cell.y,
+    );
+}
+
+/// Side faces: `u` spans half the sprite and `v` half a sprite per block, from
+/// the cell floor (`0.5`) up to the fluid surface (`0.5 - 0.5 * height`).
+///
+/// `rectangle_y` orders the four quad corners by the direction's `(u, v)`
+/// tangents while Vanilla emits the left edge first, so which corner sits on
+/// the `u = 0.5` edge and which pair is the top edge both flip per direction:
+/// North/East pair corner 0 with 1, South/West pair 0 with 3.
+fn fluid_side_corner(corner: u32, direction: u32) -> vec2<f32> {
+    // x = sprite `u`, y = `1` on the quad's top pair.
+    if direction == 2u || direction == 5u {
+        return vec2<f32>(
+            select(0.0, 0.5, corner >= 2u),
+            select(0.0, 1.0, corner == 1u || corner == 2u),
+        );
+    }
+    return vec2<f32>(
+        select(0.5, 0.0, corner == 1u || corner == 2u),
+        select(0.0, 1.0, corner >= 2u),
+    );
+}
+
+fn fluid_side_uv(p: vec3<f32>, direction: u32, corner: u32) -> vec2<f32> {
+    let cu = fluid_side_corner(corner, direction);
+    var v = 0.5;
+    if cu.y > 0.5 {
+        // The surface vertex sits at `cell_floor + height`, so its height is
+        // the fractional part of its own Y — except at `height == 1`, where
+        // the vertex lands exactly on the next integer and `fract` wraps. A
+        // zero-height corner emits no side face, so an exact integer can only
+        // mean a full cell.
+        let f = fract(p.y);
+        v = 0.5 * (1.0 - select(f, 1.0, f <= 0.0));
+    }
+    return vec2<f32>(cu.x, v);
+}
+
+/// Final sprite UV for one terrain fragment: the vanilla fluid mapping for
+/// fluid quads, the world-anchored `tiled_uv` otherwise.
+fn fluid_sample_uv(uv: vec2<f32>, fluid: vec4<f32>, flow: f32) -> vec2<f32> {
+    if fluid.x <= 0.0 || fluid.y >= 2.0 {
+        return uv;
+    }
+    // `LiquidBlockRenderer` branches on its flow vector being exactly zero: a
+    // still cell stretches the whole still sprite over the block, a flowing
+    // one samples the rotated middle half.
+    if flow < 0.5 {
+        return uv;
+    }
+    return fluid_top_uv(uv, fluid.zw);
+}
+
+/// Vertex-stage UV. Fluid side faces are fully determined per vertex: the face
+/// is one block wide, so the u tangent fraction is the packed corner's edge,
+/// and the vertical span follows the column height above the cell floor. The
+/// `±Y` faces keep the raw cell coordinate for the fragment's per-pixel
+/// rotation, which is what lets merged sheets tile.
+fn fluid_uv_stage(p: vec3<f32>, direction: u32, corner: u32, fluid: bool) -> vec2<f32> {
+    if !fluid || direction < 2u {
+        return tiled_uv(p, direction);
+    }
+    return fluid_side_uv(p, direction, corner);
 }
 
 // Face slots are Down, Up, North, South, West, East. The high bit
@@ -2581,6 +2682,9 @@ fn terrain_vs(in: TerrainVertex) -> TerrainFragment {
     let ao = (attr >> 3u) & 0x3u;
     let block_light = f32((attr >> 5u) & 0xfu);
     let sky_light = f32((attr >> 9u) & 0xfu);
+    let layer = (attr >> 13u) & 0x3u;
+    let fluid_kind = (attr >> 15u) & 0x3u;
+    let corner = (attr >> 30u) & 0x3u;
     let world = section.origin + vec3<f32>(lx, ly, lz);
 
     let material = atlas_face_material(in.state_id, direction);
@@ -2593,15 +2697,30 @@ fn terrain_vs(in: TerrainVertex) -> TerrainFragment {
     // face/AO shade Vanilla bakes into the vertex color.
     let shade = FACE_SHADE[min(direction, 5u)] * AO_SHADE[min(ao, 3u)];
 
+    let fluid = layer == 3u;
+    var light_uv = world_light_uv(block_light, sky_light);
+    if fluid && fluid_kind == 2u {
+        // Vanilla `LevelRenderer.getLightColor` short-circuits emissive
+        // renders (lava) to the full-bright light map texel.
+        light_uv = world_light_uv(15.0, 15.0);
+    }
+
     var out: TerrainFragment;
     out.clip = frame.view_proj * vec4<f32>(world, 1.0);
     out.world = world;
     out.normal = face_normal(direction);
     out.albedo = albedo * shade;
-    out.light_uv = world_light_uv(block_light, sky_light);
-    out.uv = tiled_uv(vec3<f32>(lx, ly, lz), direction);
+    out.light_uv = light_uv;
+    out.uv = fluid_uv_stage(vec3<f32>(lx, ly, lz), direction, corner, fluid);
     out.atlas_rect = sprite.rect;
     out.atlas_anim = sprite.anim;
+    let flow_byte = (attr >> 20u) & 0xffu;
+    out.fluid = vec4<f32>(
+        select(0.0, f32(fluid_kind), fluid),
+        f32(direction),
+        fluid_flow_trig(flow_byte),
+    );
+    out.fluid_flow = f32(flow_byte);
     out.fog = fog_factor_at(world);
     return out;
 }
@@ -2624,6 +2743,10 @@ struct TranslucentFragment {
     @location(6) fog: f32,
     @location(7) @interpolate(flat) atlas_anim: vec4<f32>,
     @location(8) light_uv: vec2<f32>,
+    // Same `(fluid_kind, direction, sin(flow), cos(flow))` and flow-byte lanes
+    // as the opaque fragment; `x > 0` selects the vanilla liquid UV rule.
+    @location(9) @interpolate(flat) fluid: vec4<f32>,
+    @location(10) @interpolate(flat) fluid_flow: f32,
 };
 
 @vertex
@@ -2638,6 +2761,7 @@ fn terrain_translucent_vs(in: TranslucentVertex) -> TranslucentFragment {
     let sky_light = f32((attr >> 9u) & 0xfu);
     let layer = (attr >> 13u) & 0x3u;
     let fluid_kind = (attr >> 15u) & 0x3u;
+    let corner = (attr >> 30u) & 0x3u;
     let world = section.origin + vec3<f32>(lx, ly, lz);
 
     let material = atlas_face_material(in.state_id, direction);
@@ -2645,11 +2769,18 @@ fn terrain_translucent_vs(in: TranslucentVertex) -> TranslucentFragment {
     let tint = select(in.tint, 0u, (material & 0x80000000u) != 0u);
     let albedo = terrain_albedo(in.state_id, tint, sprite.rect);
 
-    // LAYER_FLUID=3 with FLUID_LAVA=2 is nearly opaque; other fluids and
-    // stained glass stay translucent.
+    let fluid = layer == 3u;
+    let lava = fluid && fluid_kind == 2u;
+    // Vanilla `rendertype_translucent`: the out alpha is the sprite's own texel
+    // alpha (`water_still`/`water_flow` are 180/255 everywhere and lava's are
+    // 0xFF), so a fluid contributes no constant. Glass keeps its own value.
     var alpha = 0.55;
-    if layer == 3u {
-        alpha = select(0.75, 0.95, fluid_kind == 2u);
+    if fluid {
+        alpha = 1.0;
+    }
+    var light_uv = world_light_uv(block_light, sky_light);
+    if lava {
+        light_uv = world_light_uv(15.0, 15.0);
     }
 
     let shade = FACE_SHADE[min(direction, 5u)] * AO_SHADE[min(ao, 3u)];
@@ -2660,18 +2791,25 @@ fn terrain_translucent_vs(in: TranslucentVertex) -> TranslucentFragment {
     out.normal = face_normal(direction);
     out.albedo = albedo * shade;
     out.alpha = alpha;
-    out.uv = tiled_uv(vec3<f32>(lx, ly, lz), direction);
+    out.uv = fluid_uv_stage(vec3<f32>(lx, ly, lz), direction, corner, fluid);
     out.atlas_rect = sprite.rect;
     out.atlas_anim = sprite.anim;
     out.fog = fog_factor_at(world);
-    out.light_uv = world_light_uv(block_light, sky_light);
+    out.light_uv = light_uv;
+    let flow_byte = (attr >> 20u) & 0xffu;
+    out.fluid = vec4<f32>(
+        select(0.0, f32(fluid_kind), fluid),
+        f32(direction),
+        fluid_flow_trig(flow_byte),
+    );
+    out.fluid_flow = f32(flow_byte);
     return out;
 }
 
 @fragment
 fn terrain_fs(in: TerrainFragment) -> @location(0) vec4<f32> {
     let n = normalize(in.normal);
-    let texel = atlas_sample_rect(in.atlas_rect, in.atlas_anim, in.uv);
+    let texel = atlas_sample_rect(in.atlas_rect, in.atlas_anim, fluid_sample_uv(in.uv, in.fluid, in.fluid_flow));
     if texel.a < 0.1 {
         discard;
     }
@@ -2711,7 +2849,7 @@ fn terrain_fs(in: TerrainFragment) -> @location(0) vec4<f32> {
 @fragment
 fn terrain_translucent_fs(in: TranslucentFragment) -> @location(0) vec4<f32> {
     let n = normalize(in.normal);
-    let texel = atlas_sample_rect(in.atlas_rect, in.atlas_anim, in.uv);
+    let texel = atlas_sample_rect(in.atlas_rect, in.atlas_anim, fluid_sample_uv(in.uv, in.fluid, in.fluid_flow));
     let surface = in.albedo * texel.rgb * sample_lightmap(in.light_uv);
     var color = surface;
     var light_mask = draw_light_mask(min(dyn_lights.light_count.x, 64u));
@@ -3450,7 +3588,12 @@ mod light_parity_tests {
         // samples the table instead of baking `max(block, sky)`.
         let terrain = COMPOSITE_TERRAIN_WGSL;
         assert!(terrain.contains("fn sample_lightmap(uv: vec2<f32>) -> vec3<f32>"));
-        assert!(terrain.contains("out.light_uv = world_light_uv(block_light, sky_light);"));
+        assert!(terrain.contains("var light_uv = world_light_uv(block_light, sky_light);"));
+        assert!(
+            terrain.contains("light_uv = world_light_uv(15.0, 15.0);"),
+            "lava must short-circuit to the Vanilla emissive light map texel"
+        );
+        assert!(terrain.contains("out.light_uv = light_uv;"));
         assert!(terrain.contains("sample_lightmap(in.light_uv)"));
         assert!(!terrain.contains("0.25 + 0.75 * light"));
         assert!(!terrain.contains("max(block_light, sky_light)"));
@@ -3807,5 +3950,204 @@ mod voxel_hull_tests {
         for face in 0..6 {
             assert_eq!(areas[face], naive[face] as f32, "face {face} area drifted");
         }
+    }
+}
+
+/// Vanilla liquid UV / alpha parity for the default fluid tier, pinned
+/// against `LiquidBlockRenderer.tesselate`'s own corner expressions.
+#[cfg(test)]
+mod fluid_parity_tests {
+    use super::COMPOSITE_TERRAIN_WGSL;
+    use std::f32::consts::{FRAC_PI_2, TAU};
+
+    /// Direction values (`Down, Up, North, South, West, East`).
+    const NORTH: u32 = 2;
+    const SOUTH: u32 = 3;
+    const WEST: u32 = 4;
+    const EAST: u32 = 5;
+
+    /// The four `(u, v)` corners Vanilla computes for a `±Y` fluid face, one
+    /// per quad corner in `(0,0), (0,1), (1,1), (1,0)` order:
+    /// `g = cos f * 0.25`, `h = sin f * 0.25`,
+    /// `u = {0.5 - h - g, 0.5 - h + g, 0.5 + h + g, 0.5 + h - g}`,
+    /// `v = {0.5 - h + g, 0.5 + h + g, 0.5 + h - g, 0.5 - h - g}`.
+    fn vanilla_top_corners(sin_f: f32, cos_f: f32) -> [[f32; 2]; 4] {
+        let g = cos_f * 0.25;
+        let h = sin_f * 0.25;
+        [
+            [0.5 + (-h - g), 0.5 + (-h + g)],
+            [0.5 + (-h + g), 0.5 + (h + g)],
+            [0.5 + (h + g), 0.5 + (h - g)],
+            [0.5 + (h - g), 0.5 + (-h - g)],
+        ]
+    }
+
+    /// Rust mirror of the WGSL `fluid_top_uv` closed form.
+    fn fluid_top_uv(cell: [f32; 2], sin_f: f32, cos_f: f32) -> [f32; 2] {
+        let (s, c) = (sin_f, cos_f);
+        [
+            0.5 - 0.25 * (s + c) + 0.5 * s * cell[0] + 0.5 * c * cell[1],
+            0.5 + 0.25 * (c - s) - 0.5 * c * cell[0] + 0.5 * s * cell[1],
+        ]
+    }
+
+    /// Rust mirror of the WGSL `fluid_sample_uv`.
+    fn fluid_sample_uv(uv: [f32; 2], fluid: [f32; 4], flow: f32) -> [f32; 2] {
+        if fluid[0] <= 0.0 || fluid[1] >= 2.0 {
+            return uv;
+        }
+        if flow < 0.5 {
+            return uv;
+        }
+        fluid_top_uv(uv, fluid[2], fluid[3])
+    }
+
+    /// Rust mirror of the WGSL `fluid_side_corner`: `(sprite u, is top vertex)`.
+    fn fluid_side_corner(corner: u32, direction: u32) -> [f32; 2] {
+        let pair = corner == 1 || corner == 2;
+        if direction == NORTH || direction == EAST {
+            return [
+                if corner >= 2 { 0.5 } else { 0.0 },
+                if pair { 1.0 } else { 0.0 },
+            ];
+        }
+        [
+            if pair { 0.0 } else { 0.5 },
+            if corner >= 2 { 1.0 } else { 0.0 },
+        ]
+    }
+
+    /// Vanilla side-face `(sprite u, is top vertex)` per packed corner, derived
+    /// from `LiquidBlockRenderer`'s emission order. It emits the `u = 0` edge
+    /// first and walks the horizontal pair 0→1 (North, East) or 1→0 (South,
+    /// West); `tesselate`'s four corner-height slots map onto `rectangle_y`'s
+    /// `(u, v)` tangent order, which is what flips the top pair from `{1, 2}`
+    /// on North/East to `{2, 3}` on South/West.
+    const VANILLA_SIDE_CORNERS: [(u32, [f32; 4], [bool; 4]); 4] = [
+        (NORTH, [0.0, 0.0, 0.5, 0.5], [false, true, true, false]),
+        (SOUTH, [0.5, 0.0, 0.0, 0.5], [false, false, true, true]),
+        (WEST, [0.5, 0.0, 0.0, 0.5], [false, false, true, true]),
+        (EAST, [0.0, 0.0, 0.5, 0.5], [false, true, true, false]),
+    ];
+
+    #[test]
+    fn flow_rotated_top_uv_matches_the_vanilla_corner_expressions() {
+        // Sweep the whole flow circle: the closed form is only valid if it
+        // reproduces all four Vanilla corners at every angle.
+        for step in 0..=16 {
+            let angle = -FRAC_PI_2 + TAU * (step as f32) / 17.0;
+            let (s, c) = (angle.sin(), angle.cos());
+            let expected = vanilla_top_corners(s, c);
+            let corners = [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]]
+                .map(|cell| fluid_top_uv(cell, s, c));
+            for (index, (actual, want)) in corners.iter().zip(expected.iter()).enumerate() {
+                assert!(
+                    (actual[0] - want[0]).abs() < 1e-6 && (actual[1] - want[1]).abs() < 1e-6,
+                    "corner {index} at angle {angle}: got {actual:?}, want {want:?}"
+                );
+            }
+        }
+        // A rotated cell still lands inside the sprite's middle half.
+        for cell in [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]] {
+            let uv = fluid_top_uv(cell, 0.0, 1.0);
+            assert!((0.25..=0.75).contains(&uv[0]) && (0.25..=0.75).contains(&uv[1]));
+        }
+    }
+
+    #[test]
+    fn still_cells_stretch_the_whole_sprite_and_flowing_ones_the_middle_half() {
+        let water = [1.0, 1.0, 0.0, 1.0];
+        let cell = [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]];
+        // `flow.getX() == 0 && flow.getZ() == 0`: Vanilla samples the still
+        // sprite's full `0..1` range across the block, which is the identity
+        // here because `atlas_sample_rect` maps cell space through the rect.
+        for uv in cell {
+            assert_eq!(fluid_sample_uv(uv, water, 0.0), uv, "still {uv:?}");
+        }
+        // Any flowing byte rotates the middle half instead.
+        for uv in cell {
+            let sampled = fluid_sample_uv(uv, water, 192.0);
+            assert_ne!(sampled, uv, "flowing {uv:?} must be rotated");
+        }
+        // Side faces are already resolved in the vertex stage.
+        for uv in cell {
+            assert_eq!(fluid_sample_uv(uv, [1.0, NORTH as f32, 0.0, 1.0], 192.0), uv);
+        }
+        // Non-fluid quads ignore the lane entirely.
+        for uv in cell {
+            assert_eq!(fluid_sample_uv(uv, [0.0, 0.0, 0.0, 1.0], 192.0), uv);
+        }
+    }
+
+    #[test]
+    fn side_faces_follow_the_vanilla_corner_and_height_rules() {
+        for (direction, expected_u, expected_top) in VANILLA_SIDE_CORNERS {
+            for corner in 0..4u32 {
+                let [u, top] = fluid_side_corner(corner, direction);
+                assert_eq!(
+                    u, expected_u[corner as usize],
+                    "direction {direction} corner {corner} u"
+                );
+                assert_eq!(
+                    top > 0.5,
+                    expected_top[corner as usize],
+                    "direction {direction} corner {corner} top pair"
+                );
+            }
+        }
+
+        // `v` runs from the sprite middle at the cell floor to
+        // `(1 - height) * 0.5` at the surface.
+        let side_v = |corner: u32, height: f32| {
+            let top = fluid_side_corner(corner, NORTH)[1] > 0.5;
+            if !top {
+                return 0.5;
+            }
+            // The surface vertex sits at `cell_floor + height`; at exactly
+            // `1` it lands on the next integer, where `fract` wraps.
+            let y = 3.0 + height;
+            let f = y.fract();
+            let height = if f <= 0.0 { 1.0 } else { f };
+            0.5 * (1.0 - height)
+        };
+        for height in [0.25f32, 0.5, 0.888_888_9, 1.0] {
+            let want = 0.5 * (1.0 - height);
+            assert!(
+                (side_v(1, height) - want).abs() < 1e-6,
+                "height {height}: top vertex v {}, want {want}",
+                side_v(1, height)
+            );
+            assert_eq!(side_v(0, height), 0.5, "height {height}: floor vertex v");
+        }
+        // An exact integer is the one ambiguous Y, and only a full cell can
+        // produce it: a zero-height corner emits no side face at all.
+        assert_eq!(side_v(1, 0.0), side_v(1, 1.0));
+    }
+
+    #[test]
+    fn shader_carries_the_vanilla_liquid_rules() {
+        let terrain = COMPOSITE_TERRAIN_WGSL;
+        // The rotated `±Y` mapping and the byte-derived angle.
+        assert!(terrain.contains("fn fluid_flow_trig(byte: u32) -> vec2<f32>"));
+        assert!(terrain.contains("const FLUID_FLOW_SCALE = 6.2831855 / 256.0;"));
+        assert!(terrain.contains("0.5 - 0.25 * (s + c) + 0.5 * s * cell.x"));
+        assert!(terrain.contains("0.5 + 0.25 * (c - s) - 0.5 * c * cell.x"));
+        // Still cells take the whole sprite, flowing ones the rotated half.
+        assert!(terrain.contains("if flow < 0.5 {"));
+        // Side faces: half the sprite, and the `u` edge / top pair the packed
+        // corner order dictates for each horizontal direction.
+        assert!(terrain.contains("fn fluid_side_corner(corner: u32, direction: u32) -> vec2<f32>"));
+        assert!(terrain.contains("if direction == 2u || direction == 5u {"));
+        assert!(terrain.contains("select(0.0, 0.5, corner >= 2u),"));
+        assert!(terrain.contains("select(0.5, 0.0, corner == 1u || corner == 2u),"));
+        assert!(terrain.contains("v = 0.5 * (1.0 - select(f, 1.0, f <= 0.0));"));
+        // Alpha is the sprite's own texel alpha for fluids: no constant.
+        assert!(terrain.contains("if fluid {\n        alpha = 1.0;\n    }"));
+        assert!(!terrain.contains("select(0.75, 0.95, fluid_kind == 2u)"));
+        // Lava short-circuits to the emissive light map texel.
+        assert!(terrain.contains("light_uv = world_light_uv(15.0, 15.0);"));
+        // The vanilla tier samples the atlas through the animated frame
+        // window, so `.mcmeta` ticking reaches water and lava.
+        assert!(terrain.contains("atlas_sample_rect(in.atlas_rect, in.atlas_anim"));
     }
 }

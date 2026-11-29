@@ -43,6 +43,14 @@ enum {
     MEGU_BLOCK_SAME_STATE_CULL = 1 << 6,
     MEGU_BLOCK_WATERLOGGED_SHAPE = 1 << 7,
     MEGU_BLOCK_ALL_FACES = 0x3f,
+    /* Spare occlusion bit: the state is `isSolid()` in the Vanilla
+       `BlockStateBase.calculateSolid` sense (shape bounds reach ySize >=
+       0.7291666666666666 or maxY >= 1.0). A solid non-fluid neighbour is
+       skipped by the fluid corner-height weighting instead of contributing a
+       zero height, so stairs, chests, fences and farmland never slope the
+       water next to them. Producers that leave it clear keep the always-solid
+       full opaque cube. */
+    MEGU_BLOCK_SOLID = 1 << 6,
 };
 
 enum {
@@ -57,7 +65,9 @@ typedef struct megu_mesh_block {
     uint32_t tint;
     uint32_t fluid_tint;
     uint8_t flags;
-    uint8_t occlusion; /* 1 << direction for each fully occluding opaque face */
+    uint8_t occlusion; /* 1 << direction for each fully occluding opaque face, plus
+                          MEGU_BLOCK_SOLID (1 << 6) when the state is
+                          `isSolid()`; face readers mask with 0x3f */
     uint8_t fluid_kind;
     uint8_t fluid_level; /* solid shape and parameter if WATERLOGGED_SHAPE is set */
 } megu_mesh_block;
@@ -163,7 +173,11 @@ int32_t megu_client_mesh_column(const megu_mesh_column_input *input,
    attributes: direction 0..2, corner AO 3..4, block light 5..8, sky light
                9..12, layer 13..14, fluid kind 15..16, diagonal 17,
                quad flags 18..19, U width 20..24, V height 25..29,
-               corner index 30..31.
+               corner index 30..31. For MEGU_LAYER_FLUID quads bits 20..27
+               carry the Vanilla flow angle (atan2(flow.z, flow.x) - PI/2)
+               as one 1/256 turn per byte — the terrain shaders rotate the
+               water_flow/lava_flow sprite with it, and the quad extents are
+               dead on the GPU (`MEGU_FLUID_FLOW_SHIFT` in packed.rs).
    tint:       original quad tint.
    Width and height are 1..16 blocks (1 for fluids). Corner indices 0, 1, 2,
    3 correspond to tiled UVs (0,0), (width,0), (width,height), (0,height).

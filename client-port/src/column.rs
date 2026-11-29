@@ -73,6 +73,7 @@ fn fill_vertical_plane(
     py: usize,
     miss_occ: u8,
     miss_light: u8,
+    miss_fluid: u8,
     load_fluid: bool,
     scratch: &mut MesherScratch,
 ) {
@@ -113,7 +114,7 @@ fn fill_vertical_plane(
                 scratch.occ[dst..dst + EDGE].fill(miss_occ);
                 scratch.light[dst..dst + EDGE].fill(miss_light);
                 if load_fluid {
-                    scratch.fluid[dst..dst + EDGE].fill(0);
+                    scratch.fluid[dst..dst + EDGE].fill(miss_fluid);
                 }
             }
         }
@@ -124,6 +125,7 @@ fn fill_cardinal_missing(
     dir: Direction,
     miss_occ: u8,
     miss_light: u8,
+    miss_fluid: u8,
     load_fluid: bool,
     scratch: &mut MesherScratch,
 ) {
@@ -139,7 +141,7 @@ fn fill_cardinal_missing(
                 scratch.occ[dst..dst + EDGE].fill(miss_occ);
                 scratch.light[dst..dst + EDGE].fill(miss_light);
                 if load_fluid {
-                    scratch.fluid[dst..dst + EDGE].fill(0);
+                    scratch.fluid[dst..dst + EDGE].fill(miss_fluid);
                 }
             }
         }
@@ -155,11 +157,8 @@ fn fill_cardinal_missing(
                     let idx = row_base + (z + 1) * PAD_EDGE;
                     scratch.occ[idx] = miss_occ;
                     scratch.light[idx] = miss_light;
-                }
-                if load_fluid {
-                    for z in 0..EDGE {
-                        let idx = row_base + (z + 1) * PAD_EDGE;
-                        scratch.fluid[idx] = 0;
+                    if load_fluid {
+                        scratch.fluid[idx] = miss_fluid;
                     }
                 }
             }
@@ -176,7 +175,7 @@ fn load_column_shell(
     reuse_missing_sides: bool,
     scratch: &mut MesherScratch,
 ) {
-    let (miss_occ, miss_light) = missing_encoded(sections[index].view.missing);
+    let (miss_occ, miss_light, miss_fluid) = missing_encoded(sections[index].view.missing);
 
     let down_section = index.checked_sub(1).map(|i| &sections[i]);
     let up_section = sections.get(index + 1);
@@ -186,6 +185,7 @@ fn load_column_shell(
         0,
         miss_occ,
         miss_light,
+        miss_fluid,
         load_fluid,
         scratch,
     );
@@ -195,6 +195,7 @@ fn load_column_shell(
         PAD_EDGE - 1,
         miss_occ,
         miss_light,
+        miss_fluid,
         load_fluid,
         scratch,
     );
@@ -206,11 +207,11 @@ fn load_column_shell(
     for (side, neighbor) in CARDINALS.into_iter().zip(neighbors) {
         match neighbor {
             Some(faces) => load_sample_border_plane_into(&faces[index], side, load_fluid, scratch),
-            None => fill_cardinal_missing(side, miss_occ, miss_light, load_fluid, scratch),
+            None => fill_cardinal_missing(side, miss_occ, miss_light, miss_fluid, load_fluid, scratch),
         }
     }
 
-    fill_vertical_edges_and_corners_missing(miss_occ, miss_light, load_fluid, scratch);
+    fill_vertical_edges_and_corners_missing(miss_occ, miss_light, miss_fluid, load_fluid, scratch);
 
     // Horizontal edges at py = 0 (Down) and py = 17 (Up) from cardinal neighbors of adjacent sections.
     for (py, y, other_opt) in [
@@ -241,7 +242,7 @@ fn load_column_shell(
                     scratch.occ[dst..dst + EDGE].fill(miss_occ);
                     scratch.light[dst..dst + EDGE].fill(miss_light);
                     if load_fluid {
-                        scratch.fluid[dst..dst + EDGE].fill(0);
+                        scratch.fluid[dst..dst + EDGE].fill(miss_fluid);
                     }
                 }
             }
@@ -267,7 +268,7 @@ fn load_column_shell(
                         scratch.occ[idx] = miss_occ;
                         scratch.light[idx] = miss_light;
                         if load_fluid {
-                            scratch.fluid[idx] = 0;
+                            scratch.fluid[idx] = miss_fluid;
                         }
                     }
                 }

@@ -8,7 +8,7 @@ use crate::model_baker::BakedModelQuad;
 use crate::section::{
     Block, BlockShape, Direction, Light, MissingNeighbor, Sample, SectionView, ALL_FACES, CUTOUT,
     EDGE, FACE_CELLS, FLUID_TINTED, LIGHT_BYTES, NO_FLUID, OPAQUE, SAME_STATE_CULL, SECTION_CELLS,
-    TINTED, TRANSLUCENT, WATERLOGGED,
+    SOLID, TINTED, TRANSLUCENT, WATERLOGGED,
 };
 use crate::vanilla_block_models::BakedBlockStateCache;
 
@@ -78,6 +78,14 @@ impl Quad {
 pub(crate) const PAD_EDGE: usize = EDGE + 2;
 pub(crate) const PAD_SLICE: usize = PAD_EDGE * PAD_EDGE;
 pub(crate) const PAD_CELLS: usize = PAD_EDGE * PAD_SLICE;
+
+/// `fluid` pad bit 7: the cell's block is `isSolid()` (see [`SOLID`]), so
+/// `LiquidBlockRenderer.addWeightedHeight` skips it rather than folding in a
+/// zero-height weight. Set for a dry solid block and for a solid block that
+/// still holds a fluid (a waterlogged stair), because Vanilla consults
+/// `isSolid()` for *every* neighbour that is not the same fluid. Bits 0..1 hold
+/// the fluid kind and bits 2..5 its amount, so the flag needs its own bit.
+pub(crate) const FLUID_PAD_SOLID: u8 = 1 << 7;
 
 const CUBE_BIT: u8 = 1 << 7;
 const CUBE_FLAGS: u8 = OPAQUE | CUTOUT | TRANSLUCENT;
@@ -334,20 +342,41 @@ pub(crate) fn encode_occ(block: Block) -> u8 {
 
 #[inline(always)]
 pub(crate) fn encode_fluid(block: Block) -> u8 {
+    // `isSolid()` rides its own bit either way: a fluid cell can still be a
+    // solid block (a waterlogged stair), and Vanilla consults `isSolid()` for
+    // every neighbour that is not the same fluid.
+    let solid = if is_solid_block(block) {
+        FLUID_PAD_SOLID
+    } else {
+        0
+    };
     let kind = block.fluid();
     if kind == NO_FLUID {
-        return 0;
+        return solid;
     }
     let level = fluid_level(block);
     let amount = if level < 8 { 8 - level } else { 8 };
-    kind | (amount << 2)
+    kind | (amount << 2) | solid
 }
 
+/// Vanilla `isSolid()` for a non-fluid neighbour: the explicit [`SOLID`] bit
+/// from the loaded shape bounds, plus the always-solid full opaque cube so
+/// producers that predate the bit keep their faces correct.
 #[inline(always)]
-pub(crate) fn missing_encoded(missing: MissingNeighbor) -> (u8, u8) {
+fn is_solid_block(block: Block) -> bool {
+    block.occlusion & SOLID != 0
+        || (block.flags & OPAQUE != 0
+            && block.shape() == BlockShape::Cube
+            && block.occlusion & ALL_FACES == ALL_FACES)
+}
+
+/// Encoded `(occ, light, fluid)` triple for a cell with no block behind it: air
+/// is empty light-less space, opaque is a full cube that is also `isSolid()`.
+#[inline(always)]
+pub(crate) fn missing_encoded(missing: MissingNeighbor) -> (u8, u8, u8) {
     match missing {
-        MissingNeighbor::Air => (0, 0xf0),
-        MissingNeighbor::Opaque => (ALL_FACES | CUBE_BIT, 0x00),
+        MissingNeighbor::Air => (0, 0xf0, 0),
+        MissingNeighbor::Opaque => (ALL_FACES | CUBE_BIT, 0x00, FLUID_PAD_SOLID),
     }
 }
 
@@ -730,7 +759,7 @@ fn scan_interior_row(row_blocks: &[Block], occ_dst: &mut [u8]) -> InteriorRow {
         row.any_shape |= is_shape;
         if !is_shape
             && b.flags == OPAQUE
-            && b.occlusion == ALL_FACES
+            && b.occlusion & ALL_FACES == ALL_FACES
             && b.fluid_kind == NO_FLUID
         {
             let bit = 1u16 << x;
@@ -854,18 +883,14 @@ pub(crate) fn load_interior(
             let pad_y = (y + 1) * PAD_SLICE;
             let sec_y = y * FACE_CELLS;
             for z in 0..EDGE {
-                let row_idx = y * EDGE + z;
                 let pad_base = pad_y + (z + 1) * PAD_EDGE + 1;
                 let dst = &mut scratch.fluid[pad_base..pad_base + EDGE];
-                let mut fm = scratch.fluid_rows[row_idx];
-                dst.fill(0);
-                if fm != 0 {
-                    let row_blocks = &blocks[sec_y + z * EDGE..sec_y + z * EDGE + EDGE];
-                    while fm != 0 {
-                        let x = fm.trailing_zeros() as usize;
-                        fm &= fm - 1;
-                        dst[x] = encode_fluid(row_blocks[x]);
-                    }
+                // Every cell is encoded, not just the fluid ones: a dry cell
+                // still carries the `isSolid()` bit the corner-height probe
+                // needs for its neighbours.
+                let row_blocks = &blocks[sec_y + z * EDGE..sec_y + z * EDGE + EDGE];
+                for (x, &block) in row_blocks.iter().enumerate() {
+                    dst[x] = encode_fluid(block);
                 }
             }
         }
@@ -894,12 +919,13 @@ fn fill_missing_cells(
     len: usize,
     miss_occ: u8,
     miss_light: u8,
+    miss_fluid: u8,
     load_fluid: bool,
 ) {
     scratch.occ[dst..dst + len].fill(miss_occ);
     scratch.light[dst..dst + len].fill(miss_light);
     if load_fluid {
-        scratch.fluid[dst..dst + len].fill(0);
+        scratch.fluid[dst..dst + len].fill(miss_fluid);
     }
 }
 
@@ -910,12 +936,13 @@ fn store_missing(
     idx: usize,
     miss_occ: u8,
     miss_light: u8,
+    miss_fluid: u8,
     load_fluid: bool,
 ) {
     scratch.occ[idx] = miss_occ;
     scratch.light[idx] = miss_light;
     if load_fluid {
-        scratch.fluid[idx] = 0;
+        scratch.fluid[idx] = miss_fluid;
     }
 }
 
@@ -967,7 +994,7 @@ fn load_transposed_plane(
 }
 
 fn load_section_shell(view: &SectionView<'_>, load_fluid: bool, scratch: &mut MesherScratch) {
-    let (miss_occ, miss_light) = missing_encoded(view.missing);
+    let (miss_occ, miss_light, miss_fluid) = missing_encoded(view.missing);
 
     // The four axis-aligned border planes: (direction, first padded index of
     // row 0, stride between rows). Y faces stride PAD_EDGE along z, Z faces
@@ -985,7 +1012,7 @@ fn load_section_shell(view: &SectionView<'_>, load_fluid: bool, scratch: &mut Me
             None => {
                 for row in 0..EDGE {
                     let dst = dst_base + row * row_stride;
-                    fill_missing_cells(scratch, dst, EDGE, miss_occ, miss_light, load_fluid);
+                    fill_missing_cells(scratch, dst, EDGE, miss_occ, miss_light, miss_fluid, load_fluid);
                 }
             }
         }
@@ -998,7 +1025,14 @@ fn load_section_shell(view: &SectionView<'_>, load_fluid: bool, scratch: &mut Me
                 for y in 0..EDGE {
                     let row_base = (y + 1) * PAD_SLICE + px;
                     for z in 0..EDGE {
-                        store_missing(scratch, row_base + (z + 1) * PAD_EDGE, miss_occ, miss_light, load_fluid);
+                        store_missing(
+                            scratch,
+                            row_base + (z + 1) * PAD_EDGE,
+                            miss_occ,
+                            miss_light,
+                            miss_fluid,
+                            load_fluid,
+                        );
                     }
                 }
             }
@@ -1031,7 +1065,7 @@ fn load_section_shell(view: &SectionView<'_>, load_fluid: bool, scratch: &mut Me
             }
         }
         None => {
-            fill_halo_missing(miss_occ, miss_light, load_fluid, scratch);
+            fill_halo_missing(miss_occ, miss_light, miss_fluid, load_fluid, scratch);
         }
     }
 }
@@ -1039,17 +1073,18 @@ fn load_section_shell(view: &SectionView<'_>, load_fluid: bool, scratch: &mut Me
 pub(crate) fn fill_halo_missing(
     miss_occ: u8,
     miss_light: u8,
+    miss_fluid: u8,
     load_fluid: bool,
     scratch: &mut MesherScratch,
 ) {
     for py in [0, PAD_EDGE - 1] {
         for pz in [0, PAD_EDGE - 1] {
             let dst = pad_index(0, py, pz);
-            fill_missing_cells(scratch, dst, PAD_EDGE, miss_occ, miss_light, load_fluid);
+            fill_missing_cells(scratch, dst, PAD_EDGE, miss_occ, miss_light, miss_fluid, load_fluid);
         }
         for z in 1..PAD_EDGE - 1 {
             for px in [0, PAD_EDGE - 1] {
-                store_missing(scratch, pad_index(px, py, z), miss_occ, miss_light, load_fluid);
+                store_missing(scratch, pad_index(px, py, z), miss_occ, miss_light, miss_fluid, load_fluid);
             }
         }
     }
@@ -1057,7 +1092,7 @@ pub(crate) fn fill_halo_missing(
         let base = y * PAD_SLICE;
         for pz in [0, PAD_EDGE - 1] {
             for px in [0, PAD_EDGE - 1] {
-                store_missing(scratch, base + pz * PAD_EDGE + px, miss_occ, miss_light, load_fluid);
+                store_missing(scratch, base + pz * PAD_EDGE + px, miss_occ, miss_light, miss_fluid, load_fluid);
             }
         }
     }
@@ -1066,6 +1101,7 @@ pub(crate) fn fill_halo_missing(
 pub(crate) fn fill_vertical_edges_and_corners_missing(
     miss_occ: u8,
     miss_light: u8,
+    miss_fluid: u8,
     load_fluid: bool,
     scratch: &mut MesherScratch,
 ) {
@@ -1073,7 +1109,7 @@ pub(crate) fn fill_vertical_edges_and_corners_missing(
         let base = y * PAD_SLICE;
         for pz in [0, PAD_EDGE - 1] {
             for px in [0, PAD_EDGE - 1] {
-                store_missing(scratch, base + pz * PAD_EDGE + px, miss_occ, miss_light, load_fluid);
+                store_missing(scratch, base + pz * PAD_EDGE + px, miss_occ, miss_light, miss_fluid, load_fluid);
             }
         }
     }
@@ -2032,12 +2068,7 @@ fn fluid_level(block: Block) -> u8 {
 /// and `py in 1..=16`, so `idx` in `{base_idx - 19, base_idx - 1, base_idx - 18, base_idx}`
 /// and `idx + PAD_SLICE` are all strictly less than `PAD_CELLS`.
 #[inline(always)]
-unsafe fn fluid_corner_fast(
-    occ: &[u8; PAD_CELLS],
-    fluid: &[u8; PAD_CELLS],
-    base_idx: usize,
-    kind: u8,
-) -> f32 {
+unsafe fn fluid_corner_fast(fluid: &[u8; PAD_CELLS], base_idx: usize, kind: u8) -> f32 {
     let mut amount_sum = 0u32;
     let mut weight_sum = 0u32;
     let offsets = [
@@ -2055,15 +2086,30 @@ unsafe fn fluid_corner_fast(
             if (unsafe { *fluid.get_unchecked(idx + PAD_SLICE) } & 3) == kind {
                 return 1.0;
             }
-            let amount = u32::from(f >> 2);
+            let amount = u32::from((f >> 2) & 0xf);
             let weight = if amount == 8 { 10 } else { 1 };
             amount_sum += amount * weight;
             weight_sum += weight;
-        } else if (unsafe { *occ.get_unchecked(idx) } & ALL_FACES) != ALL_FACES {
+        } else if !neighbour_skips_weight(f) {
+            // Vanilla `LiquidBlockRenderer.getHeight`: an `isSolid()` block is
+            // skipped outright, while air, a plant and another fluid type all
+            // fold in a zero-height weight.
             weight_sum += 1;
         }
     }
     amount_sum as f32 / (weight_sum * 9) as f32
+}
+
+/// `true` when a non-matching `fluid` pad byte names a neighbour that must not
+/// contribute a corner weight at all: Vanilla skips exactly the `isSolid()`
+/// states, and [`FLUID_PAD_SOLID`] carries that answer for dry blocks and for
+/// solid blocks that still hold a fluid. Anything else — air, a plant, another
+/// fluid — weighs in with a zero height. `occ` is deliberately not consulted:
+/// the full-cube occlusion mask is a face-culling fact, not the
+/// `calculateSolid` shape bound.
+#[inline(always)]
+fn neighbour_skips_weight(pad: u8) -> bool {
+    (pad & FLUID_PAD_SOLID) != 0
 }
 
 /// 2D greedy merge of one slice's flat fluid faces: the classic
@@ -2206,12 +2252,12 @@ unsafe fn fluid_surface(
         // probes and the up neighbor stay inside the padded grid.
         let h = [
             [
-                fluid_corner_fast(occ, fluid, pad_idx, kind),
-                fluid_corner_fast(occ, fluid, pad_idx + 1, kind),
+                fluid_corner_fast(fluid, pad_idx, kind),
+                fluid_corner_fast(fluid, pad_idx + 1, kind),
             ],
             [
-                fluid_corner_fast(occ, fluid, pad_idx + PAD_EDGE, kind),
-                fluid_corner_fast(occ, fluid, pad_idx + PAD_EDGE + 1, kind),
+                fluid_corner_fast(fluid, pad_idx + PAD_EDGE, kind),
+                fluid_corner_fast(fluid, pad_idx + PAD_EDGE + 1, kind),
             ],
         ];
         if h[0][0] == 1.0

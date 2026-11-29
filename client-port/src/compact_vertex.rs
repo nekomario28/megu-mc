@@ -13,6 +13,21 @@ pub const COMPACT_VERTEX_MAX_STATE_ID: u32 = (1 << 19) - 1;
 /// Largest tint value representable by the compact format (`0x00RRGGBB`).
 pub const COMPACT_VERTEX_MAX_TINT: u32 = 0x00ff_ffff;
 
+/// `PackedVertex.attributes` bits 13..14 carry the layer; `3` is
+/// [`LAYER_FLUID`](crate::Layer::Fluid).
+const PACKED_LAYER_SHIFT: u32 = 13;
+const PACKED_LAYER_FLUID: u32 = 3;
+/// Fluid quads reuse the width/height lanes (bits 20..27) for the vanilla flow
+/// angle (`packed.rs` `FLUID_FLOW_SHIFT`): those lanes are dead on the GPU and
+/// a sloped fluid face always packs a 1x1 footprint, so the compact record
+/// forwards them verbatim instead of applying the `-1` extent transform.
+const PACKED_FLUID_FLOW_MASK: u32 = 0x0ff0_0000;
+
+#[inline(always)]
+fn packed_is_fluid(attributes: u32) -> bool {
+    ((attributes >> PACKED_LAYER_SHIFT) & 0x3) == PACKED_LAYER_FLUID
+}
+
 const POSITION_INDEX_MASK: u32 = COMPACT_VERTEX_SCHEMA[0].mask();
 const POSITION_BASE: u32 = COMPACT_VERTEX_MAX_EDGE + 1;
 const POSITION_Y_STRIDE: u32 = POSITION_BASE * POSITION_BASE;
@@ -133,10 +148,16 @@ fn unpack_compact_voxel_vertex(input: CompactVoxelVertexInput) -> PackedVoxelVer
     out.position = x | (z << 5u) | (y_fixed << 10u);
     out.state_id = ((input.word1 & CV_STATE_ID_LOW_MASK) >> CV_STATE_ID_LOW_SHIFT)
         | (((input.word2 & CV_STATE_ID_HIGH_MASK) >> CV_STATE_ID_HIGH_SHIFT) << 11u);
-    out.attributes = (attr & 0xfffffu)
-        | ((((attr >> 20u) & 15u) + 1u) << 20u)
-        | ((((attr >> 24u) & 15u) + 1u) << 25u)
-        | ((attr & 0x30000000u) << 2u);
+    if ((attr >> 13u) & 3u) == 3u {
+        // Fluid quads forward the extent lanes verbatim: they carry the
+        // vanilla flow angle the terrain shaders rotate the flow sprite with.
+        out.attributes = (attr & 0xfffffu) | (attr & 0x0ff00000u) | ((attr & 0x30000000u) << 2u);
+    } else {
+        out.attributes = (attr & 0xfffffu)
+            | ((((attr >> 20u) & 15u) + 1u) << 20u)
+            | ((((attr >> 24u) & 15u) + 1u) << 25u)
+            | ((attr & 0x30000000u) << 2u);
+    }
     out.tint = (input.word2 & CV_TINT_MASK) >> CV_TINT_SHIFT;
     return out;
 }
@@ -178,10 +199,16 @@ fn unpack_compact_voxel_vertex(input: CompactVoxelVertexInput) -> PackedVoxelVer
     var out: PackedVoxelVertexWords;
     out.position = x | (z << 5u) | (y_fixed << 10u);
     out.state_id = ((input.word1 >> 21u) & 0x7ffu) | ((input.word2 & 0xffu) << 11u);
-    out.attributes = (attr & 0xfffffu)
-        | ((((attr >> 20u) & 15u) + 1u) << 20u)
-        | ((((attr >> 24u) & 15u) + 1u) << 25u)
-        | ((attr & 0x30000000u) << 2u);
+    if ((attr >> 13u) & 3u) == 3u {
+        // Fluid quads forward the extent lanes verbatim: they carry the
+        // vanilla flow angle the terrain shaders rotate the flow sprite with.
+        out.attributes = (attr & 0xfffffu) | (attr & 0x0ff00000u) | ((attr & 0x30000000u) << 2u);
+    } else {
+        out.attributes = (attr & 0xfffffu)
+            | ((((attr >> 20u) & 15u) + 1u) << 20u)
+            | ((((attr >> 24u) & 15u) + 1u) << 25u)
+            | ((attr & 0x30000000u) << 2u);
+    }
     out.tint = input.word2 >> 8u;
     return out;
 }
@@ -227,6 +254,10 @@ impl CompactVoxelVertex {
         let y_fixed = (position >> 10) & 0x000f_ffff;
         let width = (vertex.attributes >> PACKED_WIDTH_SHIFT) & 0x1f;
         let height = (vertex.attributes >> PACKED_HEIGHT_SHIFT) & 0x1f;
+        // Fluid vertices carry the flow angle instead of quad extents.
+        let extents_ok = packed_is_fluid(vertex.attributes)
+            || ((1..=COMPACT_VERTEX_MAX_EDGE).contains(&width)
+                && (1..=COMPACT_VERTEX_MAX_EDGE).contains(&height));
 
         position & 0xc000_0000 == 0
             && x <= COMPACT_VERTEX_MAX_EDGE
@@ -234,8 +265,7 @@ impl CompactVoxelVertex {
             && y_fixed <= COMPACT_VERTEX_MAX_Y_FIXED
             && vertex.state_id <= COMPACT_VERTEX_MAX_STATE_ID
             && vertex.tint <= COMPACT_VERTEX_MAX_TINT
-            && (1..=COMPACT_VERTEX_MAX_EDGE).contains(&width)
-            && (1..=COMPACT_VERTEX_MAX_EDGE).contains(&height)
+            && extents_ok
     }
 
     /// Converts a [`PackedVertex`] without loss when it is representable.
@@ -248,10 +278,16 @@ impl CompactVoxelVertex {
         let y_fixed = (vertex.position >> 10) & 0x000f_ffff;
         let position_index = x + POSITION_BASE * (z + POSITION_BASE * y_fixed);
         let attributes = vertex.attributes;
-        let compact_attributes = (attributes & PACKED_ATTRIBUTE_LOW_MASK)
-            | ((((attributes >> PACKED_WIDTH_SHIFT) & 0x1f) - 1) << 20)
-            | ((((attributes >> PACKED_HEIGHT_SHIFT) & 0x1f) - 1) << 24)
-            | (((attributes >> PACKED_CORNER_SHIFT) & 0x3) << 28);
+        let compact_attributes = if packed_is_fluid(attributes) {
+            (attributes & PACKED_ATTRIBUTE_LOW_MASK)
+                | (attributes & PACKED_FLUID_FLOW_MASK)
+                | (((attributes >> PACKED_CORNER_SHIFT) & 0x3) << 28)
+        } else {
+            (attributes & PACKED_ATTRIBUTE_LOW_MASK)
+                | ((((attributes >> PACKED_WIDTH_SHIFT) & 0x1f) - 1) << 20)
+                | ((((attributes >> PACKED_HEIGHT_SHIFT) & 0x1f) - 1) << 24)
+                | (((attributes >> PACKED_CORNER_SHIFT) & 0x3) << 28)
+        };
         let state_id = vertex.state_id;
         let tint = vertex.tint;
 
@@ -282,14 +318,22 @@ impl CompactVoxelVertex {
         let width = ((attributes >> 20) & 0xf) + 1;
         let height = ((attributes >> 24) & 0xf) + 1;
         let corner = (attributes >> 28) & 0x3;
+        let packed_attributes = if packed_is_fluid(attributes) {
+            // The flow byte rides the extent lanes verbatim.
+            (attributes & PACKED_ATTRIBUTE_LOW_MASK)
+                | (attributes & PACKED_FLUID_FLOW_MASK)
+                | (corner << PACKED_CORNER_SHIFT)
+        } else {
+            (attributes & PACKED_ATTRIBUTE_LOW_MASK)
+                | (width << PACKED_WIDTH_SHIFT)
+                | (height << PACKED_HEIGHT_SHIFT)
+                | (corner << PACKED_CORNER_SHIFT)
+        };
 
         PackedVertex {
             position: x | (z << 5) | (y_fixed << 10),
             state_id,
-            attributes: (attributes & PACKED_ATTRIBUTE_LOW_MASK)
-                | (width << PACKED_WIDTH_SHIFT)
-                | (height << PACKED_HEIGHT_SHIFT)
-                | (corner << PACKED_CORNER_SHIFT),
+            attributes: packed_attributes,
             tint,
         }
     }

@@ -424,6 +424,97 @@ fn all_fluid_levels_control_surfaces_and_side_heights() {
     }
 }
 
+/// Vanilla `LiquidBlockRenderer.getHeight` skips an `isSolid()` neighbour
+/// entirely and folds a zero-height weight in for a non-solid one, so the
+/// `SOLID` classification bit — not the full-cube occlusion mask — decides
+/// whether furniture slopes the water beside it.
+#[test]
+fn fluid_corner_weights_skip_only_solid_neighbours() {
+    // One dry neighbour on the diagonal of the water cell's corner at
+    // (x=5, z=5), so its weight is the only thing that can change.
+    let dry = |occlusion: u8, shape: BlockShape| Block {
+        state_id: 900,
+        flags: CUTOUT,
+        occlusion,
+        ..Block::AIR
+    }
+    .with_shape(shape);
+    let corner_height = |neighbour: Block| {
+        let mut section = air();
+        section.set(5, 5, 5, fluid(WATER, 0), DAY);
+        section.set(4, 5, 4, neighbour, DAY);
+        let quads = mesh_section(&section.view());
+        let top = face(&quads, Direction::Up, fluid(WATER, 0).state_id);
+        top.positions[0][1] - 5.0
+    };
+    // Stair / chest / farmland: solid, so only the water counts.
+    let solid = corner_height(dry(SOLID, BlockShape::Stair));
+    assert!(
+        (solid - 80.0 / (12.0 * 9.0)).abs() < 1e-6,
+        "solid neighbour must be skipped, got {solid}"
+    );
+    // Bottom slab / carpet / snow layer: not solid, so it adds a zero weight.
+    let non_solid = corner_height(dry(0, BlockShape::SlabBottom));
+    assert!(
+        (non_solid - 80.0 / (13.0 * 9.0)).abs() < 1e-6,
+        "non-solid neighbour must still weigh in, got {non_solid}"
+    );
+    assert!(solid > non_solid);
+    // A full-face-occluding but non-solid state (glass, ice) weighs in too:
+    // the old occlusion-mask heuristic dropped it.
+    assert!((corner_height(dry(ALL_FACES, BlockShape::SlabBottom)) - non_solid).abs() < 1e-6);
+    // Another fluid is not `isSolid()` either, so lava always dips the water
+    // beside it instead of being skipped like a wall.
+    let lava = corner_height(fluid(LAVA, 0));
+    assert!(
+        (lava - non_solid).abs() < 1e-6,
+        "a different fluid weighs in like any non-solid block, got {lava}"
+    );
+}
+
+#[test]
+fn fluid_flow_byte_quantises_the_vanilla_flow_angle() {
+    use crate::packed::{FLUID_FLOW_SHIFT, fluid_flow_byte, pack_quad};
+
+    // Vanilla `LiquidBlockRenderer` rotates the `±Y` UVs by
+    // `f = atan2(flow.z, flow.x) - PI/2`, packed as one 1/256 turn per byte.
+    // Byte `0` is reserved for a still cell, so a flowing quad that rounds onto
+    // angle `0` keeps the next representable turn.
+    for (flow, expected) in [
+        ([0.0, 0.0], 0u8),
+        ([1.0, 0.0], 192),  // f = -PI/2
+        ([0.0, 1.0], 1),    // f = 0, nudged off the still marker
+        ([-1.0, 0.0], 64),  // f = PI/2
+        ([0.0, -1.0], 128), // f = -PI
+    ] {
+        assert_eq!(fluid_flow_byte(flow), expected, "flow {flow:?}");
+    }
+    // Only the direction matters, matching `atan2` in the bytecode.
+    assert_eq!(fluid_flow_byte([4.0, 0.0]), fluid_flow_byte([1.0, 0.0]));
+
+    // The byte rides the dead quad-extent lanes and leaves the tint alone.
+    let mut section = air();
+    section.set(5, 5, 5, fluid(WATER, 0), DAY);
+    let quads = mesh_section(&section.view());
+    let top = face(&quads, Direction::Up, fluid(WATER, 0).state_id);
+    assert_eq!(fluid_flow_byte(top.flow), 0);
+    let mut flowing = *top;
+    flowing.tint = 0x0033_66cc;
+    flowing.flow = [1.0, 0.0];
+    for vertex in pack_quad(&flowing) {
+        assert_eq!(vertex.tint, 0x0033_66cc);
+        assert_eq!((vertex.attributes >> FLUID_FLOW_SHIFT) & 0xff, 192);
+    }
+    // Non-fluid quads keep their tint verbatim.
+    let mut stone_section = air();
+    stone_section.set(3, 3, 3, STONE, DAY);
+    let stone_quads = mesh_section(&stone_section.view());
+    let stone_quad = face(&stone_quads, Direction::Up, STONE.state_id);
+    for vertex in pack_quad(stone_quad) {
+        assert_eq!(vertex.tint, stone_quad.tint);
+    }
+}
+
 #[test]
 fn opaque_ceiling_only_occludes_a_fluid_top_that_reaches_it() {
     let mut section = air();
@@ -810,6 +901,16 @@ mod reference {
         }
     }
 
+    /// Vanilla `isSolid()` as the fixtures can express it: the loaded
+    /// [`SOLID`] classification bit, or a full opaque cube (which
+    /// `BlockTable` always marks solid once shape data is loaded).
+    fn ref_is_solid(block: Block) -> bool {
+        block.occlusion & SOLID != 0
+            || (block.flags & OPAQUE != 0
+                && block.shape() == BlockShape::Cube
+                && block.occlusion & ALL_FACES == ALL_FACES)
+    }
+
     fn ref_fluid_corner(view: &SectionView<'_>, x: i32, y: i32, z: i32, kind: u8) -> f32 {
         let mut amount_sum = 0;
         let mut weight_sum = 0;
@@ -825,7 +926,10 @@ mod reference {
                     let weight = if amount == 8 { 10 } else { 1 };
                     amount_sum += u32::from(amount) * weight;
                     weight_sum += weight;
-                } else if block.flags & OPAQUE == 0 || block.occlusion & ALL_FACES != ALL_FACES {
+                } else if !ref_is_solid(block) {
+                    // Vanilla `LiquidBlockRenderer.getHeight`: only an
+                    // `isSolid()` neighbour is skipped, so air, a plant and
+                    // another fluid type all fold in a zero-height weight.
                     weight_sum += 1;
                 }
             }
@@ -1068,22 +1172,30 @@ mod reference {
     }
 
     pub(super) fn pack_quad_scalar(quad: &Quad) -> [PackedVertex; 4] {
-        let [width, height] = if quad.layer == Layer::Fluid {
-            [1u32; 2]
-        } else {
-            let (u, v) = quad.direction.tangents();
-            [
-                (quad.positions[1][u] - quad.positions[0][u]) as u32,
-                (quad.positions[3][v] - quad.positions[0][v]) as u32,
-            ]
-        };
         let attributes = quad.direction as u32
             | ((quad.layer as u32) << 13)
             | (u32::from(quad.fluid_kind) << 15)
             | (u32::from(quad.diagonal) << 17)
             | (u32::from(quad.flags) << 18)
-            | (width << 20)
-            | (height << 25);
+            | if quad.layer == Layer::Fluid {
+                // Fluid quads carry the quantised vanilla flow angle in the
+                // dead extent lanes (`packed.rs` `FLUID_FLOW_SHIFT`); byte `0`
+                // is the still marker, so a rounded-to-zero angle is nudged.
+                let (fx, fz) = (quad.flow[0], quad.flow[1]);
+                let byte = if fx == 0.0 && fz == 0.0 {
+                    0u32
+                } else {
+                    let turns = (fz.atan2(fx) - std::f32::consts::FRAC_PI_2)
+                        / std::f32::consts::TAU;
+                    ((((turns - turns.floor()) * 256.0).round() as i64 & 0xff).max(1)) as u32
+                };
+                byte << 20
+            } else {
+                let (u, v) = quad.direction.tangents();
+                let width = (quad.positions[1][u] - quad.positions[0][u]) as u32;
+                let height = (quad.positions[3][v] - quad.positions[0][v]) as u32;
+                (width << 20) | (height << 25)
+            };
         std::array::from_fn(|corner| {
             let [x, y, z] = quad.positions[corner];
             PackedVertex {
@@ -1471,7 +1583,11 @@ fn parity_against_scalar_reference_on_bench_and_complex_fixtures() {
         .collect();
     assert_eq!(ow_verts, ow_verts_expected, "overworld packed vertices");
     assert_eq!(reference::hash_quads(&ow_actual), 0x1c69_0400_f9a6_e7ee);
-    assert_eq!(reference::hash_vertices(&ow_verts), 0x686f_a1b3_fe5e_67fe);
+    // Re-pinned when fluid vertices started carrying the quantised vanilla
+    // flow angle in the dead quad-extent lanes (`packed.rs`
+    // `FLUID_FLOW_SHIFT`); the quad stream itself is unchanged and still
+    // matches bit for bit above.
+    assert_eq!(reference::hash_vertices(&ow_verts), 0x78ce_698b_b147_0766);
 
     // 3. Complex mixed random sections with borders, halo, and both MissingNeighbor modes
     let mut rng = XorShift64(0x9e37_79b9_7f4a_7c15);
@@ -1479,12 +1595,18 @@ fn parity_against_scalar_reference_on_bench_and_complex_fixtures() {
     let borders: [[Sample; FACE_CELLS]; 6] = std::array::from_fn(|_| rng.random_border());
     let halo = rng.random_halo();
 
+    // Re-pinned with the Vanilla `calculateSolid` fluid-corner weights: only
+    // `isSolid()` (or another fluid, which blocks motion) stays skipped, so
+    // corners next to non-solid shapes and next to a different fluid moved.
+    // The vertex hashes moved again when fluid quads started carrying the
+    // quantised vanilla flow angle (byte `0` reserved for a still cell). The
+    // quad stream still matches the scalar reference bit for bit above.
     let expected_section_hashes = [
-        (0x0801_7337_53a3_07aeu64, 0xe2a8_948a_ded9_a96au64),
-        (0x0801_7337_53a3_07aeu64, 0xe2a8_948a_ded9_a96au64),
-        (0x42b9_6aa9_34d7_7aa5u64, 0x7c6a_a2d5_5375_e5f7u64),
-        (0x70d4_1c30_7ce3_ba47u64, 0xafdd_fe0f_b287_3070u64),
-        (0xaeb4_57db_7235_0d3cu64, 0xae7d_d515_3764_b494u64),
+        (0x0801_7337_53a3_07aeu64, 0x6bc3_3d4a_80bd_5766u64),
+        (0x0801_7337_53a3_07aeu64, 0x6bc3_3d4a_80bd_5766u64),
+        (0x42b9_6aa9_34d7_7aa5u64, 0xfe1e_8745_aaa9_6707u64),
+        (0x70d4_1c30_7ce3_ba47u64, 0x013c_db5d_f7ec_c68cu64),
+        (0xaeb4_57db_7235_0d3cu64, 0xc17e_23f3_f9d4_4288u64),
     ];
 
     for (cfg_idx, (missing, use_borders, use_halo)) in [
@@ -1568,6 +1690,10 @@ fn parity_against_scalar_reference_on_bench_and_complex_fixtures() {
     let south_planes: [[Sample; FACE_CELLS]; 4] = std::array::from_fn(|_| rng.random_border());
     let west_planes: [[Sample; FACE_CELLS]; 4] = std::array::from_fn(|_| rng.random_border());
     let east_planes: [[Sample; FACE_CELLS]; 4] = std::array::from_fn(|_| rng.random_border());
+    // Re-pinned with the Vanilla `calculateSolid` fluid-corner weights: a
+    // skipped corner is now exactly an `isSolid()` neighbour, so a different
+    // fluid (and a solid block that still holds a fluid) moved. The column
+    // still matches the scalar reference bit for bit above.
     let expected_col_hashes = [0x01e0_737e_e07c_8f41u64, 0xc36a_9baf_fb36_7002u64];
     for (m_idx, missing) in [MissingNeighbor::Air, MissingNeighbor::Opaque]
         .into_iter()

@@ -76,6 +76,36 @@ fn extents(quad: &Quad) -> [f32; 2] {
     out
 }
 
+/// `attributes` bits 20..27 of a [`Layer::Fluid`] vertex: Vanilla
+/// `LiquidBlockRenderer`'s per-cell flow angle
+/// (`atan2(flow.z, flow.x) - PI/2`) quantised to one 1/256 turn per byte, so
+/// the terrain shaders can reproduce the rotated `water_flow`/`lava_flow` UVs.
+///
+/// The quad width/height lanes these bits normally hold are dead on the GPU —
+/// every terrain shader derives UVs from the interpolated position — and a
+/// sloped fluid face always packs a 1x1 footprint, so fluids reuse the lane
+/// instead of widening the 12-byte compact vertex (which has no spare bits:
+/// 23 position + 30 attributes + 19 state id + 24 tint fill all 96).
+pub(crate) const FLUID_FLOW_SHIFT: u32 = 20;
+
+/// Quantised flow angle for one fluid quad.
+///
+/// Vanilla branches on `flow.x == 0 && flow.z == 0` *before* rotating: a still
+/// cell maps the whole still sprite across the block, a flowing one the
+/// rotated middle half. Byte `0` is that still marker — a flowing quad whose
+/// angle rounds into it (within half a 1/256 turn) is nudged to `1`, which no
+/// pixel can resolve.
+#[inline(always)]
+pub(crate) fn fluid_flow_byte(flow: [f32; 2]) -> u8 {
+    if flow[0] == 0.0 && flow[1] == 0.0 {
+        return 0;
+    }
+    let angle = flow[1].atan2(flow[0]) - std::f32::consts::FRAC_PI_2;
+    let turns = angle / std::f32::consts::TAU;
+    let byte = ((turns - turns.floor()) * 256.0).round() as i32 & 0xff;
+    byte.max(1) as u8
+}
+
 #[inline(always)]
 pub(crate) fn is_packable(quad: &Quad) -> bool {
     let edge_f = EDGE as f32;
@@ -110,8 +140,13 @@ pub(crate) fn pack_quad(quad: &Quad) -> [PackedVertex; 4] {
         | (u32::from(quad.fluid_kind) << 15)
         | (u32::from(quad.diagonal) << 17)
         | (u32::from(quad.flags) << 18)
-        | (width << 20)
-        | (height << 25);
+        | if quad.layer == Layer::Fluid {
+            // Fluids trade the dead quad-extent lanes for the vanilla flow
+            // angle the terrain shaders rotate the flow sprite with.
+            u32::from(fluid_flow_byte(quad.flow)) << FLUID_FLOW_SHIFT
+        } else {
+            (width << 20) | (height << 25)
+        };
     let state_id = quad.state_id;
     let tint = quad.tint;
 

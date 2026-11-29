@@ -20,8 +20,8 @@ use megu_client::protocol::{DecodedChunk, DecodedLightData, DecodedSection, Dime
 use megu_client::world::{BlockTable, WorldState};
 use megu_client_gpu::atmosphere::{AtmosphereParams, BiomeAtmosphereBlender, ChunkFadeTracker};
 use megu_client_gpu::renderer::{
-    probe_adapters, request_gpu_device, subworld_caster_digest, ComposedFrame, GpuRenderer,
-    RendererError, ShaderpackAttempt, OFFSCREEN_FORMAT,
+    probe_adapters, request_gpu_device, subworld_caster_digest, ComposedFrame, FluidSurface,
+    GpuRenderer, RendererError, ShaderpackAttempt, OFFSCREEN_FORMAT,
 };
 use megu_client_gpu::subworld_render::{
     box_mesh, InstancedPartBatch, InstancedPartRecord, SubWorldRenderBank, SubWorldTransform,
@@ -395,6 +395,9 @@ fn create_contraption_shaderpack_coexistence_real_gpu() {
 
     let mut renderer = GpuRenderer::new(ctx, OFFSCREEN_FORMAT);
     renderer.set_render_scale(RenderScalePreset::Native100);
+    // The default fluid tier keeps water quads on the atlased translucent
+    // terrain stream; this test owns the bespoke water pass, so opt into it.
+    renderer.fluid_surface = FluidSurface::Stylised;
     // Active shadow map is part of the contract; an adapter that cannot
     // run cascades cannot prove coexistence.
     let negotiated = renderer.set_shadow_quality(BuiltinShadowQuality::High);

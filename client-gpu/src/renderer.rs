@@ -1573,6 +1573,40 @@ fn decode_packed_local(position: u32) -> [f32; 3] {
     ]
 }
 
+/// Which water appearance the terrain path draws.
+///
+/// [`FluidSurface::Vanilla`] — the default — keeps fluid quads on the same
+/// packed-translucent path as solid terrain: the real `water_still` /
+/// `water_flow` atlas sprites (animated by their own `.mcmeta`), the light map,
+/// the vanilla rotated flow UVs and the sprite's own texel alpha (`180/255`).
+/// [`FluidSurface::Stylised`] keeps the bespoke
+/// `MEGU_WATER_SURFACE_WGSL` waves/Fresnel/caustics pass as an opt-in tier
+/// (vulkan-audit D1/D3); it decodes water quads into a separate world-space
+/// stream and never samples the atlas.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FluidSurface {
+    #[default]
+    Vanilla,
+    Stylised,
+}
+
+impl FluidSurface {
+    /// `MEGU_FLUID_SURFACE=stylised` opts into the bespoke water shader;
+    /// everything else — including an unset variable — is vanilla.
+    pub fn from_env() -> Self {
+        match std::env::var("MEGU_FLUID_SURFACE").as_deref() {
+            Ok("stylised" | "stylized" | "water_shader") => Self::Stylised,
+            _ => Self::Vanilla,
+        }
+    }
+
+    /// `true` when fluid quads feed the dedicated `MEGU_WATER_SURFACE_WGSL`
+    /// pass instead of the translucent terrain stream.
+    pub fn uses_water_pass(self) -> bool {
+        matches!(self, Self::Stylised)
+    }
+}
+
 /// Split one packed section mesh into the streams the live passes draw:
 /// opaque (+ a shared-buffer cutout index stream for the shadow pass),
 /// ordered translucent, and water quads decoded to world-space
@@ -1583,18 +1617,28 @@ fn decode_packed_local(position: u32) -> [f32; 3] {
 /// the union of `Layer::Translucent` + water quads (the sort the world
 /// produced); a non-matching entry falls both streams back to mesh
 /// order, preserving the pre-change semantics.
+///
+/// [`FluidSurface::Vanilla`] sends water quads down the translucent stream
+/// instead, so they render through `terrain_translucent_fs`; the decoded water
+/// stream then stays empty and the stylised pass draws nothing.
 pub fn section_geometry(
     packed: &[PackedVertex],
     translucent_order: &[u32],
     origin_blocks: [f32; 3],
+    fluid_surface: FluidSurface,
 ) -> LiveSectionGeometry {
+    let water_pass = fluid_surface.uses_water_pass();
     let mut out = LiveSectionGeometry::default();
     let mut translucent = Vec::new();
     let mut water_quads = Vec::new();
     for quad in packed.as_chunks::<4>().0 {
         let (layer, fluid) = packed_layer_fluid(quad[0].attributes);
         if layer == 3 && fluid == 1 {
-            water_quads.push(quad.as_slice());
+            if water_pass {
+                water_quads.push(quad.as_slice());
+            } else {
+                translucent.push(quad.as_slice());
+            }
         } else if layer == 2 {
             translucent.push(quad.as_slice());
         } else {
@@ -1630,7 +1674,11 @@ pub fn section_geometry(
             break;
         }
         if layer == 3 && fluid == 1 {
-            ordered_water.push(quad);
+            if water_pass {
+                ordered_water.push(quad);
+            } else {
+                ordered_translucent.push(quad);
+            }
         } else if layer == 2 {
             ordered_translucent.push(quad);
         } else {
@@ -2240,7 +2288,9 @@ fn reorder_tail_streams(
     tail_indices: &[u32],
     order: &[u32],
     origin_blocks: [f32; 3],
+    fluid_surface: FluidSurface,
 ) -> Option<TailStreams> {
+    let water_pass = fluid_surface.uses_water_pass();
     if tail.is_empty() {
         return None;
     }
@@ -2281,6 +2331,10 @@ fn reorder_tail_streams(
     for quad in ordered {
         let (layer, fluid) = packed_layer_fluid(quad[0].attributes);
         if layer == 3 && fluid == 1 {
+            if !water_pass {
+                append_live_quad(&mut out.translucent, &mut out.translucent_indices, quad);
+                continue;
+            }
             let base = out.water.len() as u32;
             out.water.extend(
                 quad.iter()
@@ -2307,6 +2361,8 @@ struct CompletedSectionGeometry {
     packed: Arc<[PackedVertex]>,
     geometry: LiveSectionGeometry,
     opaque_bucket_ranges: Option<[(u32, u32); DIRECTION_BUCKETS]>,
+    /// Water tier the worker built this geometry for.
+    fluid_surface: FluidSurface,
 }
 
 /// One section's contribution to a [`RegionArena`]: where its repacked
@@ -3910,6 +3966,12 @@ pub struct GpuRenderer {
     /// The negotiated built-in shadow quality (`negotiate_builtin_shadow_quality`
     /// output); `Off` unless [`Self::set_shadow_quality`] ran.
     pub shadow_quality: BuiltinShadowQuality,
+    /// Water appearance tier, read once from `MEGU_FLUID_SURFACE` at
+    /// construction: [`FluidSurface::Vanilla`] (default) keeps fluids on the
+    /// atlased translucent path, [`FluidSurface::Stylised`] opts into the
+    /// bespoke water pass. Fixed for the renderer's lifetime because section
+    /// geometry is built off-thread against it.
+    pub fluid_surface: FluidSurface,
     /// Render-scale preset for the composed world pass (`Native100` = the
     /// world and the UI overlay both render at target resolution).
     pub render_scale: RenderScalePreset,
@@ -8905,6 +8967,7 @@ impl GpuRenderer {
             uploaded_section_coords: Vec::new(),
             atlas_epoch: 0,
             shadow_quality: BuiltinShadowQuality::Off,
+            fluid_surface: FluidSurface::from_env(),
             render_scale: RenderScalePreset::default(),
             shadow_cache: DirtyOnlyShadowCache::new(),
             shadow: None,
@@ -11172,6 +11235,7 @@ impl GpuRenderer {
             packed,
             order,
             buckets,
+            fluid_surface: self.fluid_surface,
         }) {
             self.bg_mesh_jobs_submitted += 1;
         }
@@ -11223,6 +11287,7 @@ impl GpuRenderer {
             packed: external.packed.clone(),
             order: external.order.clone(),
             buckets: external.buckets,
+            fluid_surface: self.fluid_surface,
         }) {
             self.bg_mesh_jobs_submitted += 1;
         }
@@ -11421,7 +11486,7 @@ impl GpuRenderer {
             coord.1 as f32 * 16.0,
             coord.2 as f32 * 16.0,
         ];
-        let geometry = section_geometry(packed, order, origin);
+        let geometry = section_geometry(packed, order, origin, self.fluid_surface);
         let opaque_bucket_ranges = buckets.map(|b| compute_opaque_bucket_ranges(packed, b));
         self.install_live_section_geometry(
             coord,
@@ -11697,9 +11762,13 @@ impl GpuRenderer {
             coord.1 as f32 * 16.0,
             coord.2 as f32 * 16.0,
         ];
-        let Some(streams) =
-            reorder_tail_streams(&section.tail, &section.tail_indices, order, origin)
-        else {
+        let Some(streams) = reorder_tail_streams(
+            &section.tail,
+            &section.tail_indices,
+            order,
+            origin,
+            self.fluid_surface,
+        ) else {
             return false;
         };
         let translucent_count = streams.translucent_indices.len() as u32;
@@ -11837,6 +11906,7 @@ impl GpuRenderer {
                     packed,
                     geometry,
                     opaque_bucket_ranges,
+                    fluid_surface,
                 } => {
                     self.bg_mesh_jobs_completed += 1;
                     self.completed_geometry.insert(
@@ -11845,6 +11915,7 @@ impl GpuRenderer {
                             packed,
                             geometry,
                             opaque_bucket_ranges,
+                            fluid_surface,
                         },
                     );
                 }
@@ -12237,10 +12308,10 @@ impl GpuRenderer {
     /// drain passes. Prefers the worker-built geometry when it is still
     /// for this exact packed payload; otherwise converts inline.
     fn install_pending_upload(&mut self, coord: SectionCoord, pending: PendingSectionUpload) {
-        let completed = self
-            .completed_geometry
-            .remove(&coord)
-            .filter(|done| Arc::ptr_eq(&done.packed, &pending.packed));
+        let fluid_surface = self.fluid_surface;
+        let completed = self.completed_geometry.remove(&coord).filter(|done| {
+            Arc::ptr_eq(&done.packed, &pending.packed) && done.fluid_surface == fluid_surface
+        });
         match completed {
             Some(done) => self.install_live_section_geometry(
                 coord,
@@ -15989,7 +16060,9 @@ impl GpuRenderer {
         // resident section carries decoded water geometry, and refresh
         // its shadow-uniform (stable frame state when shadow resources
         // are active, else a local fallback from the live world clock).
-        if self.water_sections > 0 {
+        // The vanilla fluid tier never decodes that stream, so the pass
+        // and its shader are never created.
+        if self.water_sections > 0 && self.fluid_surface.uses_water_pass() {
             self.ensure_water();
             let mut uniforms = self
                 .frame_stable_shadow
@@ -16735,7 +16808,13 @@ impl GpuRenderer {
         // after every opaque stream so the surface depth-tests
         // against and alpha-blends over submerged water wheels,
         // shafts, contraptions and entities.
-        if let Some(water) = &self.water {
+        //
+        // Only the opt-in [`FluidSurface::Stylised`] tier reaches this
+        // block: the vanilla tier routes fluid quads through the terrain
+        // translucent draw above, so the decoded stream is empty and the
+        // pipeline is never even created.
+        let water_pass = self.fluid_surface.uses_water_pass();
+        if let Some(water) = self.water.as_ref().filter(|_| water_pass) {
             let mut pipeline_set = false;
             for (coord, section) in &self.live_sections {
                 if self.cull_result.contains(coord) || section.terrain.water_index_count == 0 {
@@ -17160,11 +17239,13 @@ mod tests {
         }; 4];
         let mut packed = Vec::from(quad(0x3f76e4));
         packed.extend(quad(0x617b64));
-        let loaded = section_geometry(&packed, &[0, 1], [0.0; 3]);
+        let loaded = section_geometry(&packed, &[0, 1], [0.0; 3], FluidSurface::Stylised);
         assert_eq!(loaded.water[0].tint, 0x3f76e4);
         assert_eq!(loaded.water[4].tint, 0x617b64);
 
-        let reordered = reorder_tail_streams(&packed, &[0, 1], &[1, 0], [0.0; 3]).unwrap();
+        let reordered =
+            reorder_tail_streams(&packed, &[0, 1], &[1, 0], [0.0; 3], FluidSurface::Stylised)
+                .unwrap();
         assert_eq!(reordered.water[0].tint, 0x617b64);
         assert_eq!(reordered.water[4].tint, 0x3f76e4);
     }

@@ -125,3 +125,42 @@ fn unrepresentable_region_quad_is_rejected_not_truncated() {
     vertex.state_id = u32::MAX;
     assert!(!compact_arena_representable(&vertex));
 }
+
+/// Fluid quads reuse the dead quad-extent lanes for the vanilla flow angle
+/// (`packed.rs` `FLUID_FLOW_SHIFT`), so the compact roundtrip must forward
+/// them verbatim instead of applying the `-1` extent transform.
+#[test]
+fn fluid_vertices_roundtrip_with_the_flow_byte_intact() {
+    const LAYER_FLUID: u32 = 3 << 13;
+    for flow in [0u32, 1, 64, 128, 192, 255] {
+        let vertex = PackedVertex {
+            position: 3 | (7 << 5) | (8192 << 10),
+            state_id: 81,
+            attributes: LAYER_FLUID | (1 << 15) | (flow << 20) | (2 << 30),
+            tint: 0x003f_76e4,
+        };
+        assert!(
+            CompactVoxelVertex::is_representable(&vertex),
+            "fluid flow byte {flow} must stay representable"
+        );
+        let compact = CompactVoxelVertex::from_packed(&vertex);
+        assert_eq!(
+            compact.to_packed(),
+            vertex,
+            "flow byte {flow} must survive the compact stream"
+        );
+        let (x, z, y) = (
+            vertex.position & 0x1f,
+            (vertex.position >> 5) & 0x1f,
+            (vertex.position >> 10) & 0x000f_ffff,
+        );
+        assert_eq!(compact.position_fixed(), [x, y, z]);
+    }
+    // A dry vertex keeps the extent transform (and its 5-bit range check).
+    let dry = quad(5)[0];
+    assert_eq!(
+        CompactVoxelVertex::from_packed(&dry).to_packed(),
+        dry,
+        "non-fluid extents must keep the width/height roundtrip"
+    );
+}
