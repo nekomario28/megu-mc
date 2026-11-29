@@ -141,69 +141,100 @@ fn packs_mixed_sizes_with_padding_deterministically() {
 }
 
 // ---------------------------------------------------------------------------
-// Alpha-weighted mipmaps
+// Vanilla mipmaps
 // ---------------------------------------------------------------------------
 
+/// Audit TF-4's two-value oracle: vanilla `MipmapGenerator` averages a 2x2
+/// footprint in `pow(x, 2.2)` space and **always divides by four**, so two
+/// opaque white texels plus two fully transparent ones are half coverage, not
+/// full white: `pow22(1) * 2 / 4 = 0.5`, `pow(0.5, 1 / 2.2) * 255 = 186`.
+///
+/// The retracted kernels are the negative half of the oracle: exact
+/// sRGB-linear plus alpha weighting kept the colour at 255, and the naive
+/// alpha-weighted mean kept it too, with alpha 128.
 #[test]
-fn mipmaps_weight_color_by_alpha_without_black_bleed() {
-    // 4x4 atlas: a column of opaque pure-green texels on the left edge,
-    // fully transparent texels on the right — the cutout-leaf situation.
-    let mut rgba = vec![0u8; 4 * 4 * 4];
-    for y in 0..4u32 {
-        let i = ((y * 4 + 1) * 4) as usize;
-        rgba[i..i + 4].copy_from_slice(&[0, 255, 0, 255]);
-    }
+fn vanilla_mipmaps_divide_by_four_in_pow22_space() {
+    let mut rgba = [
+        [255u8, 255, 255, 255],
+        [255, 255, 255, 255],
+        [0, 0, 0, 0],
+        [0, 0, 0, 0],
+    ]
+    .concat();
     let atlas = PackedAtlas {
-        width: 4,
-        height: 4,
+        width: 2,
+        height: 2,
         padding: 0,
         rgba,
         placements: BTreeMap::new(),
     };
+    let mips = build_mipmaps_vanilla(&atlas, 1).unwrap();
+    assert_eq!((mips[0].level, mips[0].width, mips[0].height), (1, 1, 1));
+    let half_covered = &mips[0].rgba;
+    assert_eq!(half_covered, &[186, 186, 186, 186]);
+    assert_ne!(
+        half_covered,
+        &[255, 255, 255, 128],
+        "the retracted alpha-weighted kernel's output"
+    );
 
-    let mips = build_mipmaps(&atlas, 2).unwrap();
-    assert_eq!(mips.len(), 2);
-    assert_eq!((mips[0].level, mips[0].width, mips[0].height), (1, 2, 2));
-    assert_eq!((mips[1].level, mips[1].width, mips[1].height), (2, 1, 1));
+    // An opaque footprint takes vanilla's other branch (`gammaBlend`, no
+    // cutoff because the base image has no transparent texel) and lands on
+    // the same 186: a gamma-2.2 box filter of sRGB 0 and 255, not the
+    // exact-sRGB-linear 188 the retracted kernel produced.
+    rgba = [
+        [0u8, 0, 0, 255],
+        [255, 255, 255, 255],
+        [0, 0, 0, 255],
+        [255, 255, 255, 255],
+    ]
+    .concat();
+    let atlas = PackedAtlas {
+        width: 2,
+        height: 2,
+        padding: 0,
+        rgba,
+        placements: BTreeMap::new(),
+    };
+    let mips = build_mipmaps_vanilla(&atlas, 1).unwrap();
+    assert_eq!(mips[0].rgba, [186, 186, 186, 255]);
+}
 
-    // Every texel that kept any alpha must be pure green. A naive box
-    // filter would dilute the green to ~64; alpha weighting preserves 255.
-    for mip in &mips {
-        for px in mip.rgba.as_chunks::<4>().0 {
-            if px[3] > 0 {
-                assert_eq!(
-                    &px[..3],
-                    &[0, 255, 0],
-                    "mip level {} texel picked up a bleed colour",
-                    mip.level
-                );
-            }
-        }
-    }
+/// Vanilla `MipmapGenerator.ALPHA_CUTOUT_CUTOFF`: inside the alpha-aware
+/// branch the gamma-encoded average alpha snaps to 0 below 96. One non-zero
+/// texel in the footprint is a quarter of the weight, so the raw alpha byte
+/// that lands on 95 dies while 96 survives — the boundary is alpha 180
+/// versus 181 on the single contributing texel.
+#[test]
+fn vanilla_mipmaps_snap_average_alpha_below_96_to_zero() {
+    let single = |alpha: u8| PackedAtlas {
+        width: 2,
+        height: 2,
+        padding: 0,
+        rgba: [
+            [255u8, 255, 255, alpha],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+        ]
+        .concat(),
+        placements: BTreeMap::new(),
+    };
 
-    // Level 1: the two left-column texels each saw two opaque green source
-    // texels; the two right-column texels saw only transparency and must
-    // stay exactly (0, 0, 0, 0) — no green may bleed sideways.
-    let level1 = &mips[0].rgba;
-    let lit = level1
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .filter(|px| px[3] > 0)
-        .count();
-    assert_eq!(lit, 2);
-    assert_eq!(&level1[4..8], &[0, 0, 0, 0]);
-    assert_eq!(&level1[12..16], &[0, 0, 0, 0]);
-
-    // Level 2: the single texel still resolves to pure green with partial
-    // alpha — no dark fringe anywhere in the chain.
-    let top = &mips[1].rgba[0..4];
-    assert_eq!(&top[..3], &[0, 255, 0]);
-    assert!(top[3] > 0 && top[3] < 255);
+    // pow22(180) / 4 encodes to 95 -> snapped away; the colour the texel
+    // contributed survives untouched, as it does in the jar.
+    let snapped = build_mipmaps_vanilla(&single(180), 1).unwrap();
+    assert_eq!(snapped[0].rgba, [135, 135, 135, 0]);
+    // One step up encodes to 96 and is kept.
+    let kept = build_mipmaps_vanilla(&single(181), 1).unwrap();
+    assert_eq!(kept[0].rgba, [135, 135, 135, 96]);
+    // A fully opaque contributor keeps the half-coverage value instead.
+    let opaque = build_mipmaps_vanilla(&single(255), 1).unwrap();
+    assert_eq!(opaque[0].rgba, [135, 135, 135, 135]);
 }
 
 #[test]
-fn build_mipmaps_rejects_overlong_chains_and_malformed_atlases() {
+fn build_mipmaps_vanilla_rejects_overlong_chains_and_malformed_atlases() {
     let atlas = PackedAtlas {
         width: 4,
         height: 4,
@@ -213,14 +244,14 @@ fn build_mipmaps_rejects_overlong_chains_and_malformed_atlases() {
     };
     // 4x4 supports exactly two halvings (4 -> 2 -> 1).
     assert!(matches!(
-        build_mipmaps(&atlas, 3),
+        build_mipmaps_vanilla(&atlas, 3),
         Err(AtlasError::TooManyMipLevels {
             requested: 3,
             max: 2
         })
     ));
-    assert!(build_mipmaps(&atlas, 2).is_ok());
-    assert!(build_mipmaps(&atlas, 0).unwrap().is_empty());
+    assert!(build_mipmaps_vanilla(&atlas, 2).is_ok());
+    assert!(build_mipmaps_vanilla(&atlas, 0).unwrap().is_empty());
 
     let malformed = PackedAtlas {
         width: 4,
@@ -230,7 +261,7 @@ fn build_mipmaps_rejects_overlong_chains_and_malformed_atlases() {
         placements: BTreeMap::new(),
     };
     assert!(matches!(
-        build_mipmaps(&malformed, 0),
+        build_mipmaps_vanilla(&malformed, 0),
         Err(AtlasError::MalformedAtlas { .. })
     ));
 
@@ -243,7 +274,7 @@ fn build_mipmaps_rejects_overlong_chains_and_malformed_atlases() {
         placements: BTreeMap::new(),
     };
     assert!(matches!(
-        build_mipmaps(&absurd, 0),
+        build_mipmaps_vanilla(&absurd, 0),
         Err(AtlasError::MalformedAtlas { .. })
     ));
 }
@@ -617,7 +648,7 @@ fn extract_sprite_levels_crops_frames_at_every_mip_level() {
         .add("static", 16, 16, solid_rgba(16, 16, [9, 9, 9, 255]))
         .unwrap();
     let atlas = builder.build().unwrap();
-    let mips = build_mipmaps_linear(&atlas, atlas.max_mip_levels(), None).unwrap();
+    let mips = build_mipmaps_vanilla(&atlas, atlas.max_mip_levels()).unwrap();
 
     let source = extract_sprite_levels(&atlas, &mips, "strip").expect("packed sprite");
     assert_eq!((source.width, source.height), (16, 32));
@@ -662,6 +693,74 @@ fn extract_sprite_levels_crops_frames_at_every_mip_level() {
         height: 1,
     };
     assert!(source.frame_pixels(&past).is_none());
+}
+
+/// Vanilla owns an animated frame's mip content through the sprite, not the
+/// atlas: `SpriteContents.byMipLevel` is the chain of the sprite's whole
+/// image, and each tick's upload windows that chain at `(0, frameY >> L)`.
+/// With a gutter-free, mip-grid-aligned placement the two coincide, so the
+/// frame's level-L pixels are vanilla's `pow22` box filter of that frame —
+/// the alpha-weighted "keep the colour at 255" mean is not what it writes.
+#[test]
+fn animated_frame_mip_levels_carry_vanilla_pow22_content() {
+    // 16x32 two-slot strip: slot 0 is a half-covered cutout (left half
+    // opaque white, right half fully transparent), slot 1 solid blue. One
+    // sprite and no padding keeps the origin at (0, 0) on the mip grid.
+    let mut strip = Vec::with_capacity(16 * 32 * 4);
+    for y in 0..32u32 {
+        for x in 0..16u32 {
+            let px = match (y < 16, x < 8) {
+                (true, true) => [255, 255, 255, 255],
+                (true, false) => [0, 0, 0, 0],
+                (false, _) => [0, 0, 255, 255],
+            };
+            strip.extend_from_slice(&px);
+        }
+    }
+    let mut builder = AtlasBuilder::new();
+    builder.set_padding(0).unwrap();
+    builder.add("strip", 16, 32, strip).unwrap();
+    let atlas = builder.build().unwrap();
+    assert_eq!((atlas.width, atlas.height), (16, 32));
+    assert_eq!(
+        placement_rect(atlas.placement("strip").unwrap()),
+        (0, 0, 16, 32)
+    );
+    assert_eq!(atlas.max_mip_levels(), 4);
+
+    let mips = build_mipmaps_vanilla(&atlas, atlas.max_mip_levels()).unwrap();
+    let source = extract_sprite_levels(&atlas, &mips, "strip").expect("packed sprite");
+    let anim = SpriteAnimation::strip(16, 32, 1, false).unwrap();
+    let upload = |slot: u32, level: u32| -> Vec<u8> {
+        let rects = anim.frame_upload_rects((source.x, source.y), slot, mips.len() as u32);
+        let rect = rects
+            .iter()
+            .find(|rect| rect.level == level)
+            .expect("level has an upload rect");
+        source
+            .frame_pixels(rect)
+            .expect("frame cell fits its level")
+    };
+
+    // Level 1, slot 0 is 8x8: columns 0..3 sit inside the opaque half, so
+    // all four contributors are white; columns 4..7 saw only transparency
+    // and stay zero. Coverage only bites where a footprint straddles the
+    // boundary.
+    let level1 = upload(0, 1);
+    assert_eq!(level1.len(), 8 * 8 * 4);
+    assert_eq!(&level1[0..4], &[255, 255, 255, 255]);
+    assert_eq!(&level1[4 * 4..4 * 4 + 4], &[0, 0, 0, 0]);
+    // Level 3, slot 0 is 2x4: one lit column, one empty one.
+    let level3 = upload(0, 3);
+    assert_eq!(level3.len(), 2 * 2 * 4);
+    assert_eq!(&level3[0..4], &[255, 255, 255, 255]);
+    assert_eq!(&level3[4..8], &[0, 0, 0, 0]);
+    // Level 4 is exactly one texel per frame cell. Slot 0's footprint is two
+    // lit leaves of four, and vanilla divides by four regardless: 186, not
+    // the retracted alpha-weighted (255, 255, 255, 128). Slot 1 is untouched
+    // solid blue because nothing wrote over its cell.
+    assert_eq!(upload(0, 4), vec![186, 186, 186, 186]);
+    assert_eq!(upload(1, 4), vec![0, 0, 255, 255]);
 }
 
 /// A `.mcmeta` document is resolved against the sprite's real geometry, so

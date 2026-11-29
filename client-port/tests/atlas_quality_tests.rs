@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
-//! Quality-contract tests for atlas padding fills, gamma-correct mipmaps,
-//! cutout alpha-coverage preservation and tile-safe UV rects.
+//! Quality-contract tests for atlas padding fills, vanilla mipmaps and
+//! tile-safe UV rects.
 
 use std::collections::BTreeMap;
 
@@ -42,17 +42,6 @@ fn buffer_px(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
 
 fn mip_px(mip: &AtlasMip, x: u32, y: u32) -> [u8; 4] {
     buffer_px(&mip.rgba, mip.width, x, y)
-}
-
-/// Fraction of texels in a `width * height` RGBA buffer with `a >= cutoff`.
-fn coverage_fraction(rgba: &[u8], width: u32, height: u32, cutoff: u8) -> f64 {
-    let mut passing = 0u64;
-    for px in rgba.as_chunks::<4>().0 {
-        if px[3] >= cutoff {
-            passing += 1;
-        }
-    }
-    passing as f64 / (u64::from(width) * u64::from(height)) as f64
 }
 
 // ---------------------------------------------------------------------------
@@ -140,7 +129,7 @@ fn clamp_edge_and_wrap_tile_fill_all_sides_and_corners() {
 
     // An opaque block keeps alpha == 255 through mip levels 1 and 2.
     for atlas in [&clamped, &wrapped] {
-        let mips = build_mipmaps(atlas, 2).unwrap();
+        let mips = build_mipmaps_vanilla(atlas, 2).unwrap();
         assert_eq!(mips.len(), 2);
         for mip in &mips {
             for px in mip.rgba.as_chunks::<4>().0 {
@@ -210,22 +199,22 @@ fn transparent_stays_default_and_per_sprite_mode_overrides() {
 }
 
 // ---------------------------------------------------------------------------
-// Gamma-correct mipmaps
+// Vanilla mipmaps
 // ---------------------------------------------------------------------------
 
 #[test]
-fn linear_mipmaps_average_srgb_in_linear_space() {
+fn vanilla_mipmaps_filter_in_pow22_and_always_divide_by_four() {
     // 2x2 atlas: left column sRGB black, right column sRGB white, all
-    // opaque — the classic 0/255 average case.
+    // opaque — the classic 0/255 average case. pow22(255) is exactly 1 and
+    // pow22(0) is 0, so the footprint sums to 2.0, divides by 4 to 0.5 and
+    // encodes to 186: a gamma-2.2 box filter, neither the exact-sRGB-linear
+    // 188 nor the naive sRGB-space 128.
     let mut rgba = vec![0u8; 2 * 2 * 4];
     for px in rgba.as_chunks_mut::<4>().0 {
         px[3] = 255;
     }
-    for y in 0..2u32 {
-        for x in 1..2u32 {
-            let i = ((y * 2 + x) * 4) as usize;
-            rgba[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
-        }
+    for index in [1usize, 3] {
+        rgba[index * 4..index * 4 + 4].copy_from_slice(&[255, 255, 255, 255]);
     }
     let atlas = PackedAtlas {
         width: 2,
@@ -234,78 +223,37 @@ fn linear_mipmaps_average_srgb_in_linear_space() {
         rgba,
         placements: BTreeMap::new(),
     };
+    let mips = build_mipmaps_vanilla(&atlas, 1).unwrap();
+    assert_eq!(mips.len(), 1);
+    assert_eq!((mips[0].level, mips[0].width, mips[0].height), (1, 1, 1));
+    // No transparent texel at level 0, so this is vanilla's `gammaBlend`
+    // branch; for an opaque footprint it is identical to the alpha-aware
+    // branch, and the alpha stays 255.
+    assert_eq!(mip_px(&mips[0], 0, 0), [186, 186, 186, 255]);
 
-    let linear = build_mipmaps_linear(&atlas, 1, None).unwrap();
-    assert_eq!(linear.len(), 1);
-    assert_eq!((linear[0].level, linear[0].width, linear[0].height), (1, 1, 1));
-    let px = mip_px(&linear[0], 0, 0);
-    // Linear mean of sRGB 0 and 1 is 0.5 -> encoded back to ~188, not the
-    // naive sRGB-space ~128.
-    for &channel in &px[..3] {
-        assert!(
-            (180..=200).contains(&channel),
-            "linear mip channel {channel} out of expected ~188 range"
-        );
-        assert!(channel > 140, "channel {channel} looks like naive sRGB averaging");
-    }
-    assert_eq!(px[3], 255);
-
-    // The raw sRGB-space path is unchanged and still averages to ~128.
-    let raw = build_mipmaps(&atlas, 1).unwrap();
-    let raw_px = mip_px(&raw[0], 0, 0);
-    for &channel in &raw_px[..3] {
-        assert!((126..=130).contains(&channel), "raw channel {channel}");
-    }
-    // Alpha handling is identical between the two paths.
-    assert_eq!(px[3], raw_px[3]);
-}
-
-// ---------------------------------------------------------------------------
-// Cutout alpha-coverage preservation
-// ---------------------------------------------------------------------------
-
-#[test]
-fn cutout_coverage_preservation_keeps_half_coverage() {
-    // 8x8 atlas, 50% coverage checkerboard of 4-texel squares: opaque
-    // green where (x / 4 + y / 4) is even.
-    let mut rgba = vec![0u8; 8 * 8 * 4];
-    for y in 0..8u32 {
-        for x in 0..8u32 {
-            if (x / 4 + y / 4) % 2 == 0 {
-                let i = ((y * 8 + x) * 4) as usize;
-                rgba[i..i + 4].copy_from_slice(&[0, 200, 0, 255]);
-            }
-        }
-    }
+    // Half coverage in the alpha-aware branch: two opaque white texels and
+    // two fully transparent ones. The divisor stays 4 and the transparent
+    // texels contribute nothing, so both colour and alpha land on 186 —
+    // above the 96 cutoff, so the texel survives.
+    let mut rgba = vec![0u8; 2 * 2 * 4];
+    rgba[0..4].copy_from_slice(&[255, 255, 255, 255]);
+    rgba[4..8].copy_from_slice(&[255, 255, 255, 255]);
     let atlas = PackedAtlas {
-        width: 8,
-        height: 8,
+        width: 2,
+        height: 2,
         padding: 0,
         rgba,
         placements: BTreeMap::new(),
     };
-
-    let base = coverage_fraction(&atlas.rgba, 8, 8, 128);
-    assert!((base - 0.5).abs() < 1e-9, "base coverage {base}");
-
-    let mips = build_mipmaps_linear(&atlas, 2, Some(128)).unwrap();
-    assert_eq!(mips.len(), 2);
-    for mip in &mips {
-        let frac = coverage_fraction(&mip.rgba, mip.width, mip.height, 128);
-        assert!(
-            (frac - 0.5).abs() < 0.06,
-            "mip {} coverage {frac} drifted from the 50% base",
-            mip.level
-        );
-        assert!(frac >= base, "mip {} coverage {frac} below base", mip.level);
-    }
+    let mips = build_mipmaps_vanilla(&atlas, 1).unwrap();
+    assert_eq!(mip_px(&mips[0], 0, 0), [186, 186, 186, 186]);
 }
 
 #[test]
-fn cutout_coverage_boost_rescues_sparse_foliage() {
-    // Sparse cutout: one opaque texel per 4x4 cell on an 8x8 atlas —
-    // 4/64 = 6.25% base coverage. Naive mipmapping dilutes every mip texel
-    // below the alpha cutoff and the foliage vanishes entirely.
+fn vanilla_cutout_mips_darken_by_coverage_and_drop_sparse_foliage() {
+    // 8x8: one opaque green texel at the corner of each 4x4 cell — the
+    // sparse-foliage fixture the retracted coverage-preserving knob existed
+    // to rescue.
     let mut rgba = vec![0u8; 8 * 8 * 4];
     for &(x, y) in &[(0u32, 0u32), (4, 0), (0, 4), (4, 4)] {
         let i = ((y * 8 + x) * 4) as usize;
@@ -318,21 +266,18 @@ fn cutout_coverage_boost_rescues_sparse_foliage() {
         rgba,
         placements: BTreeMap::new(),
     };
-    let base = coverage_fraction(&atlas.rgba, 8, 8, 128);
-    assert!((base - 0.0625).abs() < 1e-9, "base coverage {base}");
+    let mips = build_mipmaps_vanilla(&atlas, 2).unwrap();
 
-    // Without coverage preservation the mip chain collapses to zero
-    // passing texels; with it the silhouette is rescued.
-    let mips = build_mipmaps_linear(&atlas, 2, Some(128)).unwrap();
-    let mip1 = coverage_fraction(&mips[0].rgba, mips[0].width, mips[0].height, 128);
-    let mip2 = coverage_fraction(&mips[1].rgba, mips[1].width, mips[1].height, 128);
-    assert!(mip1 > 0.0, "mip 1 lost all coverage");
-    assert!(mip2 > 0.0, "mip 2 lost all coverage");
-    assert!(mip1 >= base && mip2 >= base, "coverage fell below base");
-    // The boost restores coverage without inflating it to everything:
-    // mip 1 keeps exactly the four texels that each held one opaque
-    // source texel.
-    assert!((mip1 - 0.25).abs() < 0.01, "mip 1 coverage {mip1}");
+    // Level 1 keeps all four texels but darkens colour and alpha by
+    // coverage: one lit texel of four is a quarter of the pow22 weight.
+    assert_eq!(mip_px(&mips[0], 0, 0), [0, 106, 0, 135]);
+    assert_eq!(mip_px(&mips[0], 1, 0), [0, 0, 0, 0]);
+    // Another quarter puts the average under the 96 cutoff and vanilla
+    // zeroes the alpha outright, leaving the colour bytes untouched. Keeping
+    // those lit would be a deviation from the jar, which is why the
+    // coverage-preserving knob was retracted instead of wired in.
+    assert_eq!(mip_px(&mips[1], 0, 0), [0, 56, 0, 0]);
+    assert_eq!(mip_px(&mips[1], 1, 0), [0, 56, 0, 0]);
 }
 
 // ---------------------------------------------------------------------------

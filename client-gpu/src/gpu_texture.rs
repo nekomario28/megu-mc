@@ -57,7 +57,12 @@ fn create_rgba8_texture(
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        // `COPY_SRC` is what lets a test or an atlas-inspection tool read a
+        // mip level back (`GpuRenderer::read_block_atlas_mip_rgba`); sampling
+        // never needs it and the flag costs no storage.
+        usage: wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     })
 }

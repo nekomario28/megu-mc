@@ -11,7 +11,7 @@ use megu_client_gpu::mesh_pool::{MeshJob, MeshJobPool, MeshResult};
 use megu_client_gpu::renderer::{request_gpu_device, ComposedFrame, GpuRenderer, OFFSCREEN_FORMAT};
 use megu_client_gpu::subworld_render::SubWorldRenderBank;
 use megu_client_gpu::Camera;
-use megu_client_mesh::atlas::{build_mipmaps_linear, AtlasBuilder};
+use megu_client_mesh::atlas::{build_mipmaps_vanilla, AtlasBuilder};
 use megu_client_mesh::vanilla_block_models::VanillaBlockModelCatalog;
 use megu_client_mesh::{Block, BlockShape, Light, MeshCache, Section, SectionCoord, CUTOUT};
 
@@ -478,7 +478,7 @@ fn tiny_block_atlas(renderer: &mut GpuRenderer) {
         .add("minecraft:block/poppy", 16, 16, poppy)
         .expect("cutout poppy atlas sprite");
     let atlas = builder.build().expect("tiny block atlas");
-    let mips = build_mipmaps_linear(&atlas, atlas.max_mip_levels(), None).expect("atlas mips");
+    let mips = build_mipmaps_vanilla(&atlas, atlas.max_mip_levels()).expect("atlas mips");
     renderer
         .upload_block_atlas(&atlas, &mips)
         .expect("upload atlas");

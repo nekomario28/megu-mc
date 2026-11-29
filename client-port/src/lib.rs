@@ -59,7 +59,7 @@ pub mod world;
 mod tests;
 
 pub use atlas::{
-    apply_biome_tint, build_mipmaps, remap_baked_quad_uvs, remap_baked_quad_uvs_inset,
+    apply_biome_tint, build_mipmaps_vanilla, remap_baked_quad_uvs, remap_baked_quad_uvs_inset,
     AnimFrame, AnimationError, AtlasBuilder, AtlasError, AtlasMip, PackedAtlas,
     SpriteAnimation, SpritePlacement, DEFAULT_ATLAS_MAX_DIM, MAX_ANIMATION_FRAMES,
     MAX_ATLAS_DIM, MAX_SPRITE_PADDING,

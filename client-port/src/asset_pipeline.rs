@@ -28,8 +28,8 @@
 //! border. Sprites that are not fully opaque get [`PaddingMode::ClampEdge`]
 //! gutters (cutout/translucent edges replicate instead of wrapping); fully
 //! opaque sprites keep [`PaddingMode::WrapTile`] so tiled block textures
-//! sample seamlessly. The atlas then gets a full gamma-correct mip chain via
-//! [`build_mipmaps_linear`].
+//! sample seamlessly. The atlas then gets vanilla's `MipmapGenerator` chain
+//! via [`build_mipmaps_vanilla`].
 //!
 //! [`CompiledAssetBundle::bake_block_with_uvs`] resolves a block state
 //! through `blockstate::bake_blockstate` (variants, multipart, `x`/`y`,
@@ -45,7 +45,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use crate::atlas::{
-    build_mipmaps_linear, remap_baked_quad_uvs, AnimFrame, AtlasBuilder, AtlasError, AtlasMip,
+    build_mipmaps_vanilla, remap_baked_quad_uvs, AnimFrame, AtlasBuilder, AtlasError, AtlasMip,
     AtlasTileRect, PaddingMode, PackedAtlas, SpriteAnimation,
 };
 use crate::model_baker::blockstate::{self, BlockStateDef};
@@ -594,14 +594,14 @@ pub struct AtlasBakedQuad {
 }
 
 /// The compiled product of [`CompiledAssetBundle::build`]: one packed atlas
-/// with its linear mip chain, merged blockstate definitions, the model
+/// with its vanilla mip chain, merged blockstate definitions, the model
 /// overlay stack, merged animation tables, and a per-entry failure log.
 #[derive(Clone, Debug)]
 pub struct CompiledAssetBundle {
     /// Packed block atlas (`padding = ATLAS_PADDING_TEXELS`).
     pub atlas: PackedAtlas,
-    /// Gamma-correct linear-sRGB mip chain below the atlas base image, down
-    /// to 1x1.
+    /// Vanilla `MipmapGenerator` chain below the atlas base image (a 2x2 box
+    /// filter in `pow(x, 2.2)` space), down to 1x1.
     pub mipmaps: Vec<AtlasMip>,
     /// Merged `namespace:block` -> [`BlockStateDef`], highest-priority-wins.
     pub blockstates: BTreeMap<String, BlockStateDef>,
@@ -754,7 +754,7 @@ impl CompiledAssetBundle {
                 animations.insert(name.clone(), animation);
             }
         }
-        let mipmaps = build_mipmaps_linear(&atlas, atlas.max_mip_levels(), None)
+        let mipmaps = build_mipmaps_vanilla(&atlas, atlas.max_mip_levels())
             .map_err(AssetPipelineError::Atlas)?;
 
         Ok(Self {

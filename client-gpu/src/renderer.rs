@@ -8421,6 +8421,36 @@ impl GpuRenderer {
         width: u32,
         height: u32,
     ) -> Result<Vec<u8>, String> {
+        self.read_texture_level_rgba(texture, 0, width, height)
+    }
+
+    /// Read one mip level of the uploaded block atlas into tightly packed
+    /// RGBA8. Atlas inspection and the mip-content tests use it; rendering
+    /// samples the texture directly and never reads it back.
+    pub fn read_block_atlas_mip_rgba(&self, level: u32) -> Result<Vec<u8>, String> {
+        let texture = &self.composite.atlas.texture;
+        if level >= texture.mip_level_count() {
+            return Err(format!(
+                "mip level {level} is past the {} uploaded atlas levels",
+                texture.mip_level_count()
+            ));
+        }
+        self.read_texture_level_rgba(
+            texture,
+            level,
+            (texture.width() >> level).max(1),
+            (texture.height() >> level).max(1),
+        )
+    }
+
+    /// [`Self::read_texture_rgba`] at an explicit mip level.
+    fn read_texture_level_rgba(
+        &self,
+        texture: &wgpu::Texture,
+        level: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>, String> {
         if width == 0 || height == 0 {
             return Err("screenshot dimensions must be nonzero".into());
         }
@@ -8431,7 +8461,7 @@ impl GpuRenderer {
             .checked_mul(u64::from(height))
             .ok_or("screenshot buffer overflow")?;
         let buffer = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("f2-screenshot-readback"),
+            label: Some("texture-readback"),
             size,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
@@ -8440,12 +8470,12 @@ impl GpuRenderer {
             .ctx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("f2-screenshot-readback"),
+                label: Some("texture-readback"),
             });
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture,
-                mip_level: 0,
+                mip_level: level,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },

@@ -13,7 +13,9 @@ use megu_client_gpu::subworld_render::{
     COMPOSITE_TERRAIN_WGSL,
 };
 use megu_client_gpu::{build_demo_scene, mat4_mul_vec4, Camera, DemoScene};
-use megu_client_mesh::atlas::{build_mipmaps_linear, AtlasBuilder, PaddingMode, SpriteAnimation};
+use megu_client_mesh::atlas::{
+    build_mipmaps_vanilla, AtlasBuilder, PaddingMode, SpriteAnimation,
+};
 use megu_client_mesh::builtin_shadow_wgsl::{
     BuiltinShadowQuality, RenderScalePreset, BUILTIN_SHADOW_SHADERS, MEGU_SHADOW_CASTERS_WGSL,
     MEGU_SHADOW_DEPTH_WGSL,
@@ -174,7 +176,7 @@ fn gpu_atlas_uv_tiling_extrusion_and_cascaded_shadow_pixels() {
         .unwrap();
     builder.add("red", 16, 16, solid([255, 7, 4, 255])).unwrap();
     let atlas = builder.build().unwrap();
-    let mips = build_mipmaps_linear(&atlas, atlas.max_mip_levels(), None).unwrap();
+    let mips = build_mipmaps_vanilla(&atlas, atlas.max_mip_levels()).unwrap();
     renderer.upload_block_atlas(&atlas, &mips).unwrap();
     let blue = renderer
         .atlas_sprite_index("blue")
@@ -380,7 +382,7 @@ fn gpu_atlas_mcmeta_playback_advances_and_blends() {
         .add("green", 16, 16, [0, 255, 0, 255].repeat(16 * 16))
         .unwrap();
     let atlas = builder.build().unwrap();
-    let mips = build_mipmaps_linear(&atlas, atlas.max_mip_levels(), None).unwrap();
+    let mips = build_mipmaps_vanilla(&atlas, atlas.max_mip_levels()).unwrap();
     renderer.upload_block_atlas(&atlas, &mips).unwrap();
     let sprite = renderer
         .atlas_sprite_index("anim_strip")
@@ -471,4 +473,77 @@ fn gpu_atlas_mcmeta_playback_advances_and_blends() {
         blended.2 > 60,
         "interpolated tick did not blend red and blue slots: {blended:?}"
     );
+}
+
+/// Vanilla ownership of an animated frame's mip content, on the real upload
+/// path: `SpriteContents.upload` writes **every** mip level each tick, and the
+/// values are `MipmapGenerator`'s kernel — a footprint that is half covered
+/// averages to 186, not to the alpha-weighted 255 an RGB-preserving filter
+/// leaves behind.
+///
+/// One gutter-free sprite keeps the placement on the mip grid, so a level-L
+/// read is that frame's own texels; the bleed a misaligned or neighbouring
+/// placement adds belongs to the per-sprite-chain lane, not here.
+#[test]
+fn gpu_atlas_mcmeta_upload_rewrites_every_mip_level_with_vanilla_content() {
+    let adapters = probe_adapters(RenderBackendPreference::Auto);
+    if adapters.is_empty() {
+        eprintln!("SKIP atlas mip readback: no GPU adapter");
+        return;
+    }
+    let ctx = request_gpu_device(RenderBackendPreference::Auto, None, None)
+        .expect("adapter was present but device request failed");
+
+    // 16x32 two-slot strip: slot 0 is a half-covered cutout (left half
+    // opaque white, right half fully transparent), slot 1 solid blue.
+    let mut strip = Vec::with_capacity(16 * 32 * 4);
+    for y in 0..32u32 {
+        for x in 0..16u32 {
+            let px = match (y < 16, x < 8) {
+                (true, true) => [255, 255, 255, 255],
+                (true, false) => [0, 0, 0, 0],
+                (false, _) => [0, 0, 255, 255],
+            };
+            strip.extend_from_slice(&px);
+        }
+    }
+    let mut builder = AtlasBuilder::new();
+    builder.set_padding(0).unwrap();
+    builder.add("strip", 16, 32, strip).unwrap();
+    let atlas = builder.build().unwrap();
+    assert_eq!(atlas.max_mip_levels(), 4);
+    let mips = build_mipmaps_vanilla(&atlas, atlas.max_mip_levels()).unwrap();
+
+    let mut renderer = GpuRenderer::new(ctx, OFFSCREEN_FORMAT);
+    renderer.upload_block_atlas(&atlas, &mips).unwrap();
+    // Level 4 is 1x2: slot 0's half-covered cell and slot 1's solid blue.
+    let uploaded = renderer.read_block_atlas_mip_rgba(4).unwrap();
+    assert_eq!(uploaded.len(), 2 * 4);
+    assert_eq!(&uploaded[0..4], &[186, 186, 186, 186]);
+    assert_eq!(&uploaded[4..8], &[0, 0, 255, 255]);
+
+    let mut animations = std::collections::BTreeMap::new();
+    animations.insert(
+        "strip".to_string(),
+        SpriteAnimation::strip(16, 32, 1, false).unwrap(),
+    );
+    assert_eq!(
+        renderer.set_atlas_animations(&animations, &atlas, &mips, 0),
+        1
+    );
+    // Tick 0 re-writes slot 0's windows from the same chain, so the deepest
+    // level keeps slot 0's own vanilla content.
+    let slot0 = renderer.read_block_atlas_mip_rgba(4).unwrap();
+    assert_eq!(&slot0[0..4], &[186, 186, 186, 186]);
+
+    // Tick 1 advances to slot 1 and the write reaches the deepest level: the
+    // level-4 window that held slot 0's coverage average now holds the blue
+    // frame, and level 1 moves with it.
+    renderer.tick_atlas_animations(1);
+    let slot1 = renderer.read_block_atlas_mip_rgba(4).unwrap();
+    assert_eq!(&slot1[0..4], &[0, 0, 255, 255]);
+    assert_eq!(&slot1[4..8], &[0, 0, 255, 255]);
+    let level1 = renderer.read_block_atlas_mip_rgba(1).unwrap();
+    assert_eq!(level1.len(), 8 * 16 * 4);
+    assert_eq!(&level1[0..4], &[0, 0, 255, 255]);
 }

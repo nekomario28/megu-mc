@@ -22,19 +22,14 @@
 //! [`AtlasBuilder::for_blocks`] presets [`PaddingMode::WrapTile`] for
 //! tile-safe block atlases.
 //!
-//! [`build_mipmaps`] downsamples a packed atlas with alpha-weighted
-//! averaging: colour channels are weighted by each texel's alpha, so fully
-//! transparent texels (`a == 0`) contribute nothing and cutout foliage,
-//! flowers and 3D-model leaves keep their pure colours instead of picking up
-//! a black fringe at lower mip levels.
-//!
-//! [`build_mipmaps_linear`] is the gamma-correct variant: RGB is averaged in
-//! linear sRGB space through a deterministic 256-entry decode LUT and
-//! encoded back to sRGB, so averaging sRGB 0 and 255 yields ~188 instead of
-//! the naive ~128. Its optional `cutout_alpha_cutoff` rescales each level's
-//! alpha — deterministically binary-searching a factor in `1.0..=4.0` — so
-//! the fraction of texels passing the cutoff tracks the base image and
-//! distant cutout foliage keeps its silhouette instead of vanishing.
+//! [`build_mipmaps_vanilla`] is vanilla `MipmapGenerator.generateMipLevels`:
+//! a 2x2 box filter in `pow(x, 2.2)` space that always divides by four, so a
+//! partially covered cutout texel darkens by its coverage instead of keeping
+//! full brightness, and an average alpha whose gamma-encoded byte lands below
+//! [`VANILLA_MIP_ALPHA_CUTOFF`] snaps to fully transparent. It is the only
+//! mip kernel this crate ships: the earlier alpha-weighted and exact
+//! sRGB-linear variants were retracted because neither is what the reference
+//! jar generates.
 //!
 //! [`SpriteAnimation`] is the client-side half of the `.mcmeta` animation
 //! section: it resolves a sprite holding a grid of `frame_w x frame_h` cells
@@ -788,7 +783,7 @@ impl PackedAtlas {
 }
 
 // ---------------------------------------------------------------------------
-// Alpha-weighted mipmaps
+// Vanilla mipmap generation
 // ---------------------------------------------------------------------------
 
 /// One downsampled mip level of a [`PackedAtlas`].
@@ -804,56 +799,144 @@ pub struct AtlasMip {
     pub rgba: Vec<u8>,
 }
 
-/// `floor((num + den/2) / den)` clamped to `u8`: round-to-nearest for the
-/// non-negative accumulators the mip kernel produces.
-fn div_round(num: u64, den: u64) -> u8 {
-    debug_assert!(den > 0);
-    ((num + den / 2) / den).min(255) as u8
+/// Vanilla `MipmapGenerator.ALPHA_CUTOUT_CUTOFF` (`gqa.a`): in the
+/// alpha-aware blend branch a gamma-encoded average alpha below this becomes
+/// fully transparent, so a cutout texel whose coverage falls under ~14 % dies
+/// instead of surviving as a grey ghost at distance.
+pub const VANILLA_MIP_ALPHA_CUTOFF: u8 = 96;
+
+/// Vanilla `MipmapGenerator`'s decode exponent: `POW22[i] = pow(i / 255, 2.2)`.
+const MIP_GAMMA: f64 = 2.2;
+
+/// Vanilla `MipmapGenerator`'s encode exponent — the jar's constant-pool
+/// double `0.45454545454545453d`, which is exactly one rounded `1 / 2.2`.
+const MIP_GAMMA_INVERSE: f64 = 1.0 / MIP_GAMMA;
+
+/// Vanilla `MipmapGenerator`'s `POW22` table, computed from the jar's own
+/// single-precision expression `(float) Math.pow(i / 255f, 2.2)` rather than
+/// transcribed. Vanilla builds the same 256 entries in a static initializer.
+fn pow22_table() -> [f32; 256] {
+    let mut table = [0f32; 256];
+    for (i, entry) in table.iter_mut().enumerate() {
+        let srgb = (i as f32) / 255.0;
+        // `f2d`, `Math.pow`, `d2f`: the power is taken in double precision
+        // and stored back as a float, exactly like the jar.
+        *entry = f64::from(srgb).powf(MIP_GAMMA) as f32;
+    }
+    table
 }
 
-/// One 2x2 -> 1x1 alpha-weighted downsample step. Each source texel
-/// contributes its colour premultiplied by its alpha; the output colour is
-/// the alpha-weighted mean and the output alpha is the footprint mean, so
-/// `a == 0` texels carry no colour at all.
-fn mip_half(src_w: u32, src_h: u32, src: &[u8]) -> (u32, u32, Vec<u8>) {
+/// The gamma-encoded average of one channel's four `pow22` samples — the tail
+/// both of vanilla's blend branches share: divide by four, encode with
+/// `pow(1 / 2.2)`, scale to 255 in double precision and truncate.
+///
+/// Vanilla reaches it two ways, `sum / 4.0f` in `alphaBlend` and
+/// `(double) sum * 0.25` in `gammaBlend`. The two are the same value:
+/// dividing by four is a pure exponent shift, and widening an `f32` sum to
+/// `f64` is exact.
+fn gamma_mean(sum: f32) -> u8 {
+    let mean = sum / 4.0f32;
+    let encoded = f64::from(mean).powf(MIP_GAMMA_INVERSE) as f32;
+    (f64::from(encoded) * 255.0) as u8
+}
+
+/// One 2x2 footprint in vanilla `MipmapGenerator`'s read order: top-left,
+/// top-right, bottom-left, bottom-right. The order is observable — the four
+/// contributions accumulate in single precision.
+type MipFootprint = [[u8; 4]; 4];
+
+/// Vanilla `MipmapGenerator`'s texel blend for one 2x2 footprint.
+///
+/// `alpha_blend` is vanilla's `bl` flag — `hasTransparentPixel` on the *base*
+/// image — and it selects between the two branches verbatim:
+///
+/// * `true` (`alphaBlend`): a texel whose alpha is 0 contributes neither
+///   colour nor alpha, **but the divisor stays 4**, so partial coverage
+///   darkens the result (two opaque white texels average to
+///   `pow(0.5, 1/2.2) * 255 = 186`, not 255). The alpha channel then snaps to
+///   0 below [`VANILLA_MIP_ALPHA_CUTOFF`].
+/// * `false` (`gammaBlend`): all four texels contribute to every channel and
+///   there is no cutoff. This is reachable only for a base image that is
+///   opaque everywhere, where it is numerically identical to the branch above
+///   (nothing is skipped, and a full 4.0 sum encodes back to the input).
+fn blend_mip_texel(footprint: MipFootprint, pow22: &[f32; 256], alpha_blend: bool) -> [u8; 4] {
+    let mut out = [0u8; 4];
+    if alpha_blend {
+        let mut alpha_sum = 0f32;
+        let mut colour = [0f32; 3];
+        for texel in footprint {
+            if texel[3] == 0 {
+                continue;
+            }
+            alpha_sum += pow22[usize::from(texel[3])];
+            for (sum, channel) in colour.iter_mut().zip(&texel[..3]) {
+                *sum += pow22[usize::from(*channel)];
+            }
+        }
+        for (slot, sum) in out[..3].iter_mut().zip(colour) {
+            *slot = gamma_mean(sum);
+        }
+        let alpha = gamma_mean(alpha_sum);
+        out[3] = if alpha < VANILLA_MIP_ALPHA_CUTOFF {
+            0
+        } else {
+            alpha
+        };
+        return out;
+    }
+    for (channel, slot) in out.iter_mut().enumerate() {
+        let mut sum = 0f32;
+        for texel in footprint {
+            sum += pow22[usize::from(texel[channel])];
+        }
+        *slot = gamma_mean(sum);
+    }
+    out
+}
+
+/// One 2x2 -> 1x1 downsample step in vanilla's kernel.
+///
+/// Both source dimensions are even at every level of a [`PackedAtlas`] chain
+/// (`max_mip_levels` is a trailing-zero count, so an odd axis can only ask for
+/// zero levels), which is the same precondition vanilla's generator has: it
+/// reads its four texels through `NativeImage.getPixelRGBA`, which throws
+/// outside the image instead of clamping.
+fn mip_half_vanilla(
+    src_w: u32,
+    src_h: u32,
+    src: &[u8],
+    pow22: &[f32; 256],
+    alpha_blend: bool,
+) -> (u32, u32, Vec<u8>) {
+    debug_assert!(
+        src_w.is_multiple_of(2) && src_h.is_multiple_of(2),
+        "a mip source level must be even"
+    );
     let dst_w = src_w / 2;
     let dst_h = src_h / 2;
+    let texel = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * src_w + x) * 4) as usize;
+        [src[i], src[i + 1], src[i + 2], src[i + 3]]
+    };
     let mut dst = vec![0u8; dst_w as usize * dst_h as usize * 4];
     for dy in 0..dst_h {
         for dx in 0..dst_w {
-            let mut alpha_sum = 0u64;
-            let mut color_sum = [0u64; 3];
-            for sy in 0..2u32 {
-                for sx in 0..2u32 {
-                    let px = dx * 2 + sx;
-                    let py = dy * 2 + sy;
-                    if px >= src_w || py >= src_h {
-                        continue;
-                    }
-                    let i = ((py * src_w + px) * 4) as usize;
-                    let a = u64::from(src[i + 3]);
-                    alpha_sum += a;
-                    for (channel, sum) in color_sum.iter_mut().enumerate() {
-                        *sum += u64::from(src[i + channel]) * a;
-                    }
-                }
-            }
+            let (x, y) = (dx * 2, dy * 2);
+            let footprint = [
+                texel(x, y),
+                texel(x + 1, y),
+                texel(x, y + 1),
+                texel(x + 1, y + 1),
+            ];
             let out = ((dy * dst_w + dx) * 4) as usize;
-            if alpha_sum == 0 {
-                // dst is already zeroed: (0, 0, 0, 0).
-                continue;
-            }
-            for (channel, sum) in color_sum.iter().enumerate() {
-                dst[out + channel] = div_round(*sum, alpha_sum);
-            }
-            dst[out + 3] = div_round(alpha_sum, 4);
+            dst[out..out + 4].copy_from_slice(&blend_mip_texel(footprint, pow22, alpha_blend));
         }
     }
     (dst_w, dst_h, dst)
 }
 
 /// Validates an atlas's pixel buffer and the requested mip depth, shared
-/// by [`build_mipmaps`] and [`build_mipmaps_linear`].
+/// by [`build_mipmaps_vanilla`] and the GPU upload guard.
 fn validate_mip_request(atlas: &PackedAtlas, levels: u32) -> Result<(), AtlasError> {
     // u128 math: `PackedAtlas` fields are public, so a hand-built atlas may
     // carry dimensions whose byte count overflows u64; the comparison must
@@ -876,190 +959,36 @@ fn validate_mip_request(atlas: &PackedAtlas, levels: u32) -> Result<(), AtlasErr
 }
 
 /// Generates `levels` downsampled mip levels below the atlas base image
-/// (level 1 is half resolution; the base image itself is not returned).
+/// (level 1 is half resolution; the base image itself is not returned), using
+/// vanilla `MipmapGenerator.generateMipLevels` (`gqa.a(NativeImage[], int)`):
+/// level k halves level k-1, and the blend branch is chosen once from the
+/// **base** image's `hasTransparentPixel`, then reused for every level.
 ///
-/// Every step is alpha-weighted: transparent texels do not bleed black into
-/// cutout sprites. Fails closed with [`AtlasError::MalformedAtlas`] on a
-/// hand-damaged [`PackedAtlas`] or [`AtlasError::TooManyMipLevels`] when the
-/// chain would shrink a dimension below 1 texel.
-pub fn build_mipmaps(atlas: &PackedAtlas, levels: u32) -> Result<Vec<AtlasMip>, AtlasError> {
-    validate_mip_request(atlas, levels)?;
-    let mut mips: Vec<AtlasMip> = Vec::with_capacity(levels as usize);
-    for level in 1..=levels {
-        // Level 1 downsamples the base atlas; level k downsamples level k-1.
-        let (src_w, src_h, src) = if level == 1 {
-            (atlas.width, atlas.height, atlas.rgba.as_slice())
-        } else {
-            let prev = &mips[(level - 2) as usize];
-            (prev.width, prev.height, prev.rgba.as_slice())
-        };
-        let (width, height, rgba) = mip_half(src_w, src_h, src);
-        mips.push(AtlasMip {
-            level,
-            width,
-            height,
-            rgba,
-        });
-    }
-    Ok(mips)
-}
-
-// ---------------------------------------------------------------------------
-// Gamma-correct (linear sRGB) mipmaps
-// ---------------------------------------------------------------------------
-
-/// Deterministic 256-entry sRGB → linear-light decode table (IEC 61966-2-1
-/// EOTF). Index `i` decodes sRGB byte `i` to a linear `f32` in `0.0..=1.0`.
-fn srgb_to_linear_lut() -> [f32; 256] {
-    let mut lut = [0f32; 256];
-    for (i, entry) in lut.iter_mut().enumerate() {
-        let c = i as f32 / 255.0;
-        *entry = if c <= 0.04045 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).powf(2.4)
-        };
-    }
-    lut
-}
-
-/// Encodes a linear-light channel (`0.0..=1.0`, clamped) back to an sRGB
-/// byte with round-to-nearest — the inverse of [`srgb_to_linear_lut`].
-fn linear_to_srgb_u8(linear: f64) -> u8 {
-    let l = linear.clamp(0.0, 1.0);
-    let encoded = if l <= 0.003_130_8 {
-        l * 12.92
-    } else {
-        1.055 * l.powf(1.0 / 2.4) - 0.055
-    };
-    (encoded * 255.0).round().clamp(0.0, 255.0) as u8
-}
-
-/// [`mip_half`] in linear sRGB space: each source texel's RGB is decoded
-/// through `srgb_to_linear`, alpha-weighted averaged, and encoded back.
-/// Alpha handling is identical to [`mip_half`].
-fn mip_half_linear(
-    src_w: u32,
-    src_h: u32,
-    src: &[u8],
-    srgb_to_linear: &[f32; 256],
-) -> (u32, u32, Vec<u8>) {
-    let dst_w = src_w / 2;
-    let dst_h = src_h / 2;
-    let mut dst = vec![0u8; dst_w as usize * dst_h as usize * 4];
-    for dy in 0..dst_h {
-        for dx in 0..dst_w {
-            let mut alpha_sum = 0u64;
-            let mut color_sum = [0f64; 3];
-            for sy in 0..2u32 {
-                for sx in 0..2u32 {
-                    let px = dx * 2 + sx;
-                    let py = dy * 2 + sy;
-                    if px >= src_w || py >= src_h {
-                        continue;
-                    }
-                    let i = ((py * src_w + px) * 4) as usize;
-                    let a = u64::from(src[i + 3]);
-                    alpha_sum += a;
-                    for (channel, sum) in color_sum.iter_mut().enumerate() {
-                        *sum += f64::from(srgb_to_linear[usize::from(src[i + channel])])
-                            * a as f64;
-                    }
-                }
-            }
-            let out = ((dy * dst_w + dx) * 4) as usize;
-            if alpha_sum == 0 {
-                // dst is already zeroed: (0, 0, 0, 0).
-                continue;
-            }
-            let alpha_f = alpha_sum as f64;
-            for (channel, sum) in color_sum.iter().enumerate() {
-                dst[out + channel] = linear_to_srgb_u8(*sum / alpha_f);
-            }
-            dst[out + 3] = div_round(alpha_sum, 4);
-        }
-    }
-    (dst_w, dst_h, dst)
-}
-
-/// Fraction of texels whose alpha — optionally pre-scaled by `scale`
-/// (round-to-nearest, clamped to `u8`) — is `>= cutoff`.
-fn alpha_cutoff_fraction(rgba: &[u8], cutoff: u8, scale: f64) -> f64 {
-    let mut passing = 0u64;
-    let mut total = 0u64;
-    for px in rgba.as_chunks::<4>().0 {
-        total += 1;
-        let boosted = (f64::from(px[3]) * scale).round().min(255.0);
-        if boosted >= f64::from(cutoff) {
-            passing += 1;
-        }
-    }
-    if total == 0 {
-        return 0.0;
-    }
-    passing as f64 / total as f64
-}
-
-/// Upper bound of the cutout-coverage alpha scale search: the boost never
-/// drops below 1.0 (no dimming) nor exceeds 4.0.
-const CUTOUT_ALPHA_SCALE_MAX: f64 = 4.0;
-
-/// Fixed iteration count for the deterministic coverage binary search.
-const CUTOUT_SEARCH_STEPS: usize = 32;
-
-/// Rescales `rgba`'s alpha so the fraction of texels with `a >= cutoff`
-/// keeps tracking `base_fraction` (the fraction measured on the base
-/// image). Returns immediately when the level already passes at least
-/// `base_fraction`; otherwise binary-searches the smallest scale in
-/// `1.0..=4.0` that reaches it — best effort, so 4.0 when even that falls
-/// short — and applies it round-to-nearest.
-fn preserve_cutout_coverage(rgba: &mut [u8], base_fraction: f64, cutoff: u8) {
-    if alpha_cutoff_fraction(rgba, cutoff, 1.0) >= base_fraction {
-        return;
-    }
-    let mut lo = 1.0f64;
-    let mut hi = CUTOUT_ALPHA_SCALE_MAX;
-    for _ in 0..CUTOUT_SEARCH_STEPS {
-        let mid = (lo + hi) * 0.5;
-        if alpha_cutoff_fraction(rgba, cutoff, mid) >= base_fraction {
-            hi = mid;
-        } else {
-            lo = mid;
-        }
-    }
-    for px in rgba.as_chunks_mut::<4>().0 {
-        px[3] = (f64::from(px[3]) * hi).round().min(255.0) as u8;
-    }
-}
-
-/// [`build_mipmaps`] in gamma-correct linear sRGB space.
+/// **Kernel scope is vanilla; chain scope is not (yet).** Vanilla owns one
+/// chain per `SpriteContents` and its `Stitcher` rounds every slot up to a
+/// `2^mipLevel` multiple, so a footprint never leaves its sprite. Megu packs
+/// with a fixed 2-texel gutter and builds one chain over the whole atlas, so a
+/// coarse footprint can straddle a sprite border and a misaligned sprite
+/// origin shifts its first texel column. That bleed belongs to the per-sprite
+/// regeneration + mip-aligned-slot owner, as does the `DEFAULT_ATLAS_MAX_DIM`
+/// growth cap; this function is the kernel owner only.
 ///
-/// RGB channels are decoded through a deterministic 256-entry sRGB→linear
-/// LUT, alpha-weighted averaged, and encoded back to sRGB, so averaging
-/// sRGB 0 and 255 yields ~188 instead of the naive ~128 and mid-tone mip
-/// colours stay perceptually correct. Alpha handling is identical to
-/// [`build_mipmaps`].
+/// Within a sprite's own palette the whole-atlas chain is vanilla-equal,
+/// including the branch choice: a sprite with a transparent texel forces
+/// `hasTransparentPixel` true wherever it is packed, and a fully opaque sprite
+/// is unaffected by a `true` flag because nothing is skipped and a full `4.0`
+/// alpha sum encodes back to 255.
 ///
-/// When `cutout_alpha_cutoff` is `Some(cutoff)`, each level's alpha is
-/// additionally rescaled so the fraction of texels with `a >= cutoff`
-/// keeps tracking the base image — distant cutout foliage and crops retain
-/// their silhouette coverage instead of alpha-diluting below the cutoff
-/// and vanishing.
-///
-/// Shares [`build_mipmaps`]'s fail-closed contract:
-/// [`AtlasError::MalformedAtlas`] on a hand-damaged [`PackedAtlas`] and
-/// [`AtlasError::TooManyMipLevels`] when the chain would shrink a dimension
-/// below 1 texel.
-pub fn build_mipmaps_linear(
+/// Fails closed with [`AtlasError::MalformedAtlas`] on a hand-damaged
+/// [`PackedAtlas`] or [`AtlasError::TooManyMipLevels`] when the chain would
+/// shrink a dimension below 1 texel.
+pub fn build_mipmaps_vanilla(
     atlas: &PackedAtlas,
     levels: u32,
-    cutout_alpha_cutoff: Option<u8>,
 ) -> Result<Vec<AtlasMip>, AtlasError> {
     validate_mip_request(atlas, levels)?;
-    let srgb_to_linear = srgb_to_linear_lut();
-    let base_fraction = cutout_alpha_cutoff.map_or(0.0, |cutoff| {
-        alpha_cutoff_fraction(&atlas.rgba, cutoff, 1.0)
-    });
+    let pow22 = pow22_table();
+    let alpha_blend = atlas.rgba.as_chunks::<4>().0.iter().any(|px| px[3] == 0);
     let mut mips: Vec<AtlasMip> = Vec::with_capacity(levels as usize);
     for level in 1..=levels {
         // Level 1 downsamples the base atlas; level k downsamples level k-1.
@@ -1069,10 +998,7 @@ pub fn build_mipmaps_linear(
             let prev = &mips[(level - 2) as usize];
             (prev.width, prev.height, prev.rgba.as_slice())
         };
-        let (width, height, mut rgba) = mip_half_linear(src_w, src_h, src, &srgb_to_linear);
-        if let Some(cutoff) = cutout_alpha_cutoff {
-            preserve_cutout_coverage(&mut rgba, base_fraction, cutoff);
-        }
+        let (width, height, rgba) = mip_half_vanilla(src_w, src_h, src, &pow22, alpha_blend);
         mips.push(AtlasMip {
             level,
             width,

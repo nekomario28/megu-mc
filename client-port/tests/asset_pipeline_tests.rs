@@ -2,7 +2,7 @@
 
 //! Integration tests for `asset_pipeline`: ordered pack layers compile into
 //! one [`CompiledAssetBundle`] — merged blockstates, overlay model stack,
-//! packed atlas + linear mip chain — and `bake_block_with_uvs` yields quads
+//! packed atlas + vanilla mip chain — and `bake_block_with_uvs` yields quads
 //! whose UVs are already remapped into the atlas.
 
 use std::collections::BTreeMap;
@@ -174,7 +174,7 @@ fn overlay_bundle_bakes_atlas_uv_quads_for_variants_and_multipart() {
     // Namespace-less blockstate key was normalized on merge.
     assert!(bundle.blockstates.contains_key("minecraft:testblock"));
     assert!(bundle.blockstates.contains_key("minecraft:fence"));
-    // A linear mip chain down to 1x1 exists below the atlas base image.
+    // A vanilla mip chain down to 1x1 exists below the atlas base image.
     assert!(!bundle.mipmaps.is_empty());
     assert_eq!(bundle.mipmaps[0].level, 1);
     assert_eq!(bundle.mipmaps[0].width, bundle.atlas.width / 2);
@@ -289,46 +289,39 @@ fn overlay_bundle_bakes_atlas_uv_quads_for_variants_and_multipart() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Gamma-correct mip chain
-// ---------------------------------------------------------------------------
-
+/// Audit TF-4's oracle through the production path: `CompiledAssetBundle::build`
+/// must hand the GPU vanilla `MipmapGenerator` content, so a half-covered
+/// white texel is `(186, 186, 186, 186)` — the colour darkened by coverage and
+/// the average alpha *not* clamped to 255/128 the way an alpha-weighted or
+/// exact-sRGB-linear kernel leaves it.
 #[test]
-fn mipmaps_are_built_in_linear_srgb() {
-    // 2x2 sprite: black, white, white, black — all alpha 255. With padding
-    // 2 the cell is 6x6 so the atlas is 8x8; mip level 1 is 4x4 and texel
-    // (1,1) covers exactly the sprite's four texels.
+fn mipmaps_are_built_with_vanillas_pow22_kernel() {
+    // 2x2 sprite: white, white, transparent, transparent. With padding 2 the
+    // cell is 6x6 so the atlas is 8x8; mip level 1 is 4x4 and texel (1, 1)
+    // covers exactly the sprite's four texels.
     let mut rgba = Vec::with_capacity(16);
     for px in [
-        [0u8, 0, 0, 255],
+        [255u8, 255, 255, 255],
         [255, 255, 255, 255],
-        [255, 255, 255, 255],
-        [0, 0, 0, 255],
+        [0, 0, 0, 0],
+        [0, 0, 0, 0],
     ] {
         rgba.extend_from_slice(&px);
     }
-    let pack = layer(
-        "tiny",
-        &[],
-        &[],
-        &[("minecraft:block/tiny", (2, 2, rgba))],
-    );
+    let pack = layer("tiny", &[], &[], &[("minecraft:block/tiny", (2, 2, rgba))]);
     let bundle = CompiledAssetBundle::build(&[pack]).expect("bundle builds");
     assert_eq!((bundle.atlas.width, bundle.atlas.height), (8, 8));
     // 8 -> 4 -> 2 -> 1: the full chain down to 1x1.
     assert_eq!(bundle.mipmaps.len(), 3);
     let mip1 = &bundle.mipmaps[0];
     assert_eq!((mip1.width, mip1.height), (4, 4));
-    // Linear-light mean of sRGB 0 and 255 is 0.5, which encodes back to
-    // ~188 — the naive sRGB-space average would be ~128. Pinning ~188
-    // proves `build_mipmaps_linear` ran, not `build_mipmaps`.
+    // pow22(1) * 2 / 4 = 0.5 and pow(0.5, 1/2.2) * 255 = 186.
     let texel = (mip1.width as usize + 1) * 4;
-    let red = mip1.rgba[texel];
-    assert!(
-        (185..=190).contains(&red),
-        "linear mip average should be ~188, got {red}"
+    assert_eq!(
+        &mip1.rgba[texel..texel + 4],
+        &[186, 186, 186, 186],
+        "half-covered white texel must be vanilla's 186, not the alpha-weighted 255"
     );
-    assert_eq!(mip1.rgba[texel + 3], 255, "alpha stays fully opaque");
 }
 
 // ---------------------------------------------------------------------------
