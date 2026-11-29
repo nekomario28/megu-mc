@@ -3406,7 +3406,12 @@ impl VanillaParticle {
                 }
                 VanillaFireworkState::Flash { flash, ticks } => {
                     let age_partial = ticks.age as f32 + self.intra_tick_ticks();
-                    flash.quad_size_at(age_partial).max(0.0)
+                    // `gbx$b.b(F)F` is signed and `-5.0205` on the spawn tick.
+                    // Vanilla spends that sign on `Vector3f.mul` where the four
+                    // corners are centre-symmetric, so it draws the same quad
+                    // mirrored; the store carries the extent and keeps its zero
+                    // "no quad this frame" only for the real zero crossing.
+                    flash.quad_size_at(age_partial).abs()
                 }
             };
         }

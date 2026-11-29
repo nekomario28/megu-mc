@@ -696,7 +696,10 @@ impl VanillaFireworkFlash {
         (0.6 - (age_partial - 1.0) * 0.125).clamp(0.0, 1.0)
     }
 
-    /// `gbx$b.b(F)F` — the half extent vanilla hands `getQuadSize`.
+    /// `gbx$b.b(F)F` — the half extent vanilla hands `getQuadSize`. It is
+    /// signed (`-5.0205` on the spawn tick), and vanilla spends the sign on a
+    /// `Vector3f.mul` against centre-symmetric corners, so a consumer that
+    /// expands extents takes [`f32::abs`] of this.
     pub fn quad_size_at(&self, age_partial: f32) -> f32 {
         let angle = (age_partial - 1.0) * 0.25 * std::f32::consts::PI;
         FLASH_QUAD_SIZE * angle.sin()
@@ -859,11 +862,12 @@ impl FireworkRuntime {
         if !dt_secs.is_finite() || dt_secs <= 0.0 {
             return;
         }
-        self.clock_secs_accumulate(f64::from(dt_secs));
+        let due = self.clock_secs_accumulate(f64::from(dt_secs));
         let now = self.clock_ticks;
-        // One trail spark per due tick, then the queue empties: the entity
-        // requeues on its own next tick.
-        if !self.trails.is_empty() {
+        // `FireworkRocketEntity.tick` is a 20 Hz entity tick, so a frame that
+        // covers no whole tick keeps its queue: one trail spark per due tick,
+        // then the queue empties and the entity requeues on its own next tick.
+        if due > 0 && !self.trails.is_empty() {
             let mut rng_seeds = Vec::with_capacity(self.trails.len());
             for (index, (pos, vel, seed)) in self.trails.iter().enumerate() {
                 rng_seeds.push((*pos, *vel, *seed ^ (u64::from(now) << 32) ^ index as u64));
@@ -921,17 +925,21 @@ impl FireworkRuntime {
         }
     }
 
-    fn clock_secs_accumulate(&mut self, dt_secs: f64) {
+    /// Add `dt_secs` to the 20 Hz clock and answer how many whole ticks that
+    /// completed.
+    fn clock_secs_accumulate(&mut self, dt_secs: f64) -> u32 {
         // `clock_ticks` only ever moves forward by whole 20 Hz ticks; the
         // fractional remainder is re-derived from the same accumulation so a
         // variable frame time cannot lose or duplicate a tick.
         self.clock_partial_secs += dt_secs;
         let whole = (self.clock_partial_secs * 20.0).floor();
-        if whole >= 1.0 {
-            let ticks = whole as u32;
-            self.clock_ticks = self.clock_ticks.saturating_add(ticks);
-            self.clock_partial_secs -= f64::from(ticks) / 20.0;
+        if whole < 1.0 {
+            return 0;
         }
+        let ticks = whole as u32;
+        self.clock_ticks = self.clock_ticks.saturating_add(ticks);
+        self.clock_partial_secs -= f64::from(ticks) / 20.0;
+        ticks
     }
 
     /// Take the queued cues. The session turns them into positioned sounds; the

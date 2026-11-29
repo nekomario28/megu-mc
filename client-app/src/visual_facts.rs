@@ -1540,10 +1540,11 @@ mod tests {
             }
         );
         assert_eq!(facts.firework().len(), 1);
-        // The section is required too: a document that does not name
-        // `firework` is a different artifact, not one whose explosions fall
-        // back to a hand-written shape table.
-        let unnamed = artifact().replace("\\\"firework\\\":\\\"bytecode\\\",", "");
+        // The section is required too: a document whose derivation does not
+        // name `firework` is a different artifact, not one whose explosions
+        // fall back to a hand-written shape table.
+        let unnamed = artifact().replace(",\"firework\":\"bytecode\"", "");
+        assert_ne!(unnamed, artifact(), "the fixture names no firework derivation");
         assert!(VisualFacts::parse(&unnamed, Path::new("x")).is_err());
     }
 

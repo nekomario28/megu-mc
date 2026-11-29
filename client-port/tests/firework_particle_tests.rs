@@ -375,9 +375,15 @@ fn the_world_flash_is_the_four_tick_overlay() {
     // `gbx$b.<init>`: `this.t = 4`.
     assert_eq!(flash.max_age_secs, 0.2);
     // The overlay's own quad schedule, not the shared size family:
-    // `7.1F * sin((age + partial - 1) * 0.25F * PI)` is zero at the spawn tick
-    // and half a turn later, so the sheet only appears from the second tick.
-    assert_eq!(flash.billboard_half_size(), 0.0);
+    // `7.1F * sin((age + partial - 1) * 0.25F * PI)` is `-5.0205` at the spawn
+    // tick. Vanilla multiplies that sign into `Vector3f.mul` against corners
+    // that are centre-symmetric, so the sheet is already on screen — mirrored —
+    // and the store carries the extent.
+    let spawn_half_size = flash.billboard_half_size();
+    assert!(
+        (spawn_half_size - 5.020_458).abs() < 1.0e-4,
+        "the spawn overlay draws a 5.02 half extent, not {spawn_half_size}"
+    );
     world.step(0.05);
     // One whole tick in: `sin(0)` is the zero crossing, so the sheet is still
     // dark. The frame-time fraction leaves a hair of `sin` off the crossing,
