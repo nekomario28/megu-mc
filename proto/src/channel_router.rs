@@ -137,7 +137,7 @@ pub struct LenientRegisterPayload {
     pub ignored_count: usize,
 }
 
-/// Decode a NUL-separated `minecraft:register` / `fabric:register` channel list
+/// Decode a NUL-separated `minecraft:register` channel list
 /// the way a loader does.
 ///
 /// A single bad entry never aborts the batch: empty fields and the trailing NUL

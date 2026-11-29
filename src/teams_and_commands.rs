@@ -459,7 +459,6 @@ fn p3b_broadcast_team_packet(payload: Vec<u8>) {
 /// Central hook in `play_protocol_session.rs`: replace the join-time
 /// `sync_scoreboard(&mut w, &board)` block with a drain, e.g.
 /// `for (id, body) in encode_join_scoreboard_and_teams_packets(&me.uuid, &board) { let _ = send_packet(&mut w, id, body); }`.
-#[allow(dead_code)] // Lane 6 wires the call site in play_protocol_session.rs.
 fn encode_join_scoreboard_and_teams_packets(
     player_uuid: &[u8; 16],
     board: &ScoreboardEngine,

@@ -692,7 +692,9 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
             snapshot.finish_lerp(now);
             let (id, body) = snapshot.initialize_packet(now);
             let _ = send_packet(&mut w, id, body);
-            let _ = sync_scoreboard(&mut w, &board);
+            for (pkt_id, pkt_body) in encode_join_scoreboard_and_teams_packets(&me.uuid, &board) {
+                let _ = send_packet(&mut w, pkt_id, pkt_body);
+            }
         }
         send_advancement_delta(&mut tracker, &me, true);
         player_mechanism_sessions()
