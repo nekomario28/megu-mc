@@ -1930,14 +1930,18 @@ pub fn build_3d_moon_mesh(phase: u8) -> ExtrudedMesh {
 }
 
 // ---------------------------------------------------------------------------
-// Procedural 3D crops: three clean-room archetypes
+// Procedural 3D botanical crops & flora: clean-room archetype families
 // ---------------------------------------------------------------------------
 
-/// Broad crop silhouette families for the procedural 3D crop upgrade.
+/// Broad botanical silhouette families for the procedural 3D crop upgrade.
 ///
 /// The archetype is a *shape grammar*, not a texture lookup: every vanilla
 /// and modded crop maps onto exactly one family, so no hand-authored
-/// per-block geometry is ever needed.
+/// per-block geometry is ever needed. The first three variants are the
+/// original sheaf/bulb/vine families kept for pipeline compatibility; the
+/// second set are the craft-grade botanical archetypes — distinct natural
+/// voxel forms built from tapered beams, angled leaf blades and faceted
+/// crowns, never thick flat cross-walls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Crop3dArchetype {
     /// Wheat/rice/corn style: a cluster of tapered stalks that lean
@@ -1950,6 +1954,18 @@ pub enum Crop3dArchetype {
     /// Tomato/berry/pepper style: a supporting vine stem with foliage and
     /// distinct 3D fruit pods that emerge in the upper growth stages.
     VineFruit,
+    /// Grain-crop style: slender stalks bent in two segments so the upper
+    /// third leans naturally, each capped by an awned spike grain head.
+    GrainSheaf,
+    /// Root-vegetable style: a partially-buried tapered root bulb with
+    /// soil-line rootlets and a rosette of thin angled leaf blades.
+    RootBulb,
+    /// Trellised fruit-vine style: a slim stake with perpendicular tie
+    /// bars and clustered voxel fruit pods emerging in the upper stages.
+    TrellisFruit,
+    /// Leafy-head style: stacked faceted drum layers forming a compact
+    /// central head wrapped by outward-opening outer leaves.
+    LayeredHead,
 }
 
 /// Facts the procedural crop builder needs for one block occurrence.
@@ -1970,17 +1986,23 @@ pub struct Crop3dSpec {
 
 /// Growth fraction in `0.0..=1.0`; `max_stage == 0` fails closed to `0.0`.
 fn growth_fraction(spec: &Crop3dSpec) -> f32 {
-    let max = spec.max_stage.max(1) as f32;
-    (spec.stage.min(spec.max_stage) as f32) / max
+    stage_fraction(spec.stage, spec.max_stage)
 }
 
-/// Deterministic `0.0..1.0` value from the spec seed mixed with a salt and
-/// the block position — pure integer mixing, identical on every rebuild.
-fn spec_jitter(spec: &Crop3dSpec, salt: u64) -> f32 {
-    let mut h = spec.seed ^ salt.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    h ^= (spec.block_pos[0] as u32 as u64).wrapping_mul(0x8da6_b343);
-    h ^= (spec.block_pos[1] as u32 as u64).wrapping_mul(0xd816_3841);
-    h ^= (spec.block_pos[2] as u32 as u64).wrapping_mul(0xcb1a_b31f);
+/// Stage/max-stage fraction in `0.0..=1.0`; `max_stage == 0` fails closed
+/// to `0.0` and `stage` is clamped into `0..=max_stage` first.
+fn stage_fraction(stage: u8, max_stage: u8) -> f32 {
+    let max = max_stage.max(1) as f32;
+    (stage.min(max_stage) as f32) / max
+}
+
+/// Deterministic `0.0..1.0` value from a caller seed mixed with a salt and
+/// a block position — pure integer mixing, identical on every rebuild.
+fn pose_jitter(seed: u64, block_pos: [i32; 3], salt: u64) -> f32 {
+    let mut h = seed ^ salt.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    h ^= (block_pos[0] as u32 as u64).wrapping_mul(0x8da6_b343);
+    h ^= (block_pos[1] as u32 as u64).wrapping_mul(0xd816_3841);
+    h ^= (block_pos[2] as u32 as u64).wrapping_mul(0xcb1a_b31f);
     h ^= h >> 30;
     h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
     h ^= h >> 27;
@@ -1990,10 +2012,22 @@ fn spec_jitter(spec: &Crop3dSpec, salt: u64) -> f32 {
     ((h >> 40) & 0x00ff_ffff) as f32 / 16_777_216.0
 }
 
-/// `(lean_x, lean_z)` unit-ish direction scaled to `amount` blocks for `i`.
+/// Deterministic `0.0..1.0` value from the spec seed mixed with a salt and
+/// the block position — pure integer mixing, identical on every rebuild.
+fn spec_jitter(spec: &Crop3dSpec, salt: u64) -> f32 {
+    pose_jitter(spec.seed, spec.block_pos, salt)
+}
+
+/// `(lean_x, lean_z)` unit-ish direction scaled to `amount` blocks.
 fn lean_dir(spec: &Crop3dSpec, salt: u64, amount: f32) -> [f32; 3] {
+    lean_dir_pose(spec.seed, spec.block_pos, salt, amount)
+}
+
+/// [`lean_dir`] for callers that carry a bare `(seed, block_pos)` pose
+/// instead of a [`Crop3dSpec`] (flowers and smart botanical meshes).
+fn lean_dir_pose(seed: u64, block_pos: [i32; 3], salt: u64, amount: f32) -> [f32; 3] {
     // Angle snapped to eighth-turns so lean stays pixel-art friendly.
-    let a = spec_jitter(spec, salt) * 8.0;
+    let a = pose_jitter(seed, block_pos, salt) * 8.0;
     let eighth = (a as u32 & 7) as f32 * (PI * 0.25);
     [eighth.cos() * amount, 0.0, eighth.sin() * amount]
 }
@@ -2003,13 +2037,36 @@ fn lean_dir(spec: &Crop3dSpec, salt: u64, amount: f32) -> [f32; 3] {
 /// All geometry lives in block-local `0..=1` space, grows monotonically with
 /// `stage / max_stage`, and depends only on `spec` — no clock, no RNG, no
 /// external assets. Degenerate specs (`max_stage == 0`) fail closed to the
-/// stage-0 silhouette rather than dividing by zero.
+/// stage-0 silhouette rather than dividing by zero. Every botanical quad's
+/// stored normal is upward-blended via [`foliage_upward_normal`] so the
+/// mesh picks up natural sunlight, shadowing and foliage translucency
+/// instead of harsh black vertical creases.
 pub fn build_3d_crop_mesh(spec: &Crop3dSpec) -> ExtrudedMesh {
-    match spec.archetype {
+    build_crop_mesh(spec, None)
+}
+
+/// [`build_3d_crop_mesh`] with live sprite analysis: `rgba` is a resolved
+/// `16x16` RGBA cross sprite (1024 bytes, row 0 = top). Its silhouette
+/// steers the botanical proportions — crown size follows the sprite's head
+/// band, leaf spread follows its widest row — so modded crops keep their
+/// own silhouette instead of collapsing onto a vanilla-only shape. An
+/// invalid or empty sprite fails open to the archetype defaults.
+pub fn build_3d_crop_mesh_with_sprite(spec: &Crop3dSpec, rgba: &[u8]) -> ExtrudedMesh {
+    build_crop_mesh(spec, analyze_sprite_silhouette(rgba))
+}
+
+fn build_crop_mesh(spec: &Crop3dSpec, guide: Option<SpriteSilhouette>) -> ExtrudedMesh {
+    let mut mesh = match spec.archetype {
         Crop3dArchetype::SheafStalk => build_sheaf_stalk(spec),
         Crop3dArchetype::BulbLeaf => build_bulb_leaf(spec),
         Crop3dArchetype::VineFruit => build_vine_fruit(spec),
-    }
+        Crop3dArchetype::GrainSheaf => build_grain_sheaf(spec, guide),
+        Crop3dArchetype::RootBulb => build_root_bulb(spec, guide),
+        Crop3dArchetype::TrellisFruit => build_trellis_fruit(spec, guide),
+        Crop3dArchetype::LayeredHead => build_layered_head(spec, guide),
+    };
+    apply_foliage_normals(&mut mesh);
+    mesh
 }
 
 /// Wheat/rice/corn: `N` tapered stalks leaning outward from the block
@@ -2127,6 +2184,1166 @@ fn build_vine_fruit(spec: &Crop3dSpec) -> ExtrudedMesh {
             );
         }
     }
+    mesh
+}
+
+// ---------------------------------------------------------------------------
+// Foliage lighting normals
+// ---------------------------------------------------------------------------
+
+/// Minimum `y` component of a foliage-shaded normal. `0.45` keeps every
+/// botanical facet clearly sky-lit (the Backlit Foliage SSS path keys off
+/// the upward component) while preserving enough horizontal facing for the
+/// facet to still read as a side surface.
+pub const FOLIAGE_MIN_UP_NORMAL_Y: f32 = 0.45;
+
+/// Upward bias mixed into geometric normals before the floor is enforced.
+/// `0.75` lifts vertical faces to roughly 45 degrees of skylight response —
+/// enough to kill harsh black creases on dense foliage without flattening
+/// the lighting into a uniform wash.
+const FOLIAGE_UP_BIAS: f32 = 0.75;
+
+/// Upward-blended foliage normal for one botanical quad.
+///
+/// Takes the geometric face normal, biases it toward `+Y` by
+/// [`FOLIAGE_UP_BIAS`], then enforces [`FOLIAGE_MIN_UP_NORMAL_Y`] by
+/// tilting the result toward the zenith until the floor holds. The output
+/// is always finite and unit length; non-finite input fails closed to
+/// `[0, 1, 0]`. Geometry and winding are untouched — this only retunes the
+/// stored lighting normal.
+pub fn foliage_upward_normal(normal: [f32; 3]) -> [f32; 3] {
+    const UP: [f32; 3] = [0.0, 1.0, 0.0];
+    let n = if normal.iter().all(|c| c.is_finite()) {
+        normalize_or(normal, UP)
+    } else {
+        UP
+    };
+    let biased = normalize_or(add_scaled(n, UP, FOLIAGE_UP_BIAS), UP);
+    if biased[1] >= FOLIAGE_MIN_UP_NORMAL_Y {
+        return biased;
+    }
+    // Rebuild at exactly the floor: keep the biased azimuth and scale the
+    // horizontal components so the result is unit length with `y` pinned
+    // to the threshold. A purely vertical result has no azimuth to keep
+    // and fails closed to straight up.
+    let horiz = (biased[0] * biased[0] + biased[2] * biased[2]).sqrt();
+    if horiz <= 1e-6 {
+        return UP;
+    }
+    let s = (1.0 - FOLIAGE_MIN_UP_NORMAL_Y * FOLIAGE_MIN_UP_NORMAL_Y).sqrt() / horiz;
+    [
+        biased[0] * s,
+        FOLIAGE_MIN_UP_NORMAL_Y,
+        biased[2] * s,
+    ]
+}
+
+/// Rewrites every stored normal in `mesh` through
+/// [`foliage_upward_normal`]. Positions, UVs, winding and tint indices are
+/// preserved exactly, so the geometry audit surface is unchanged.
+fn apply_foliage_normals(mesh: &mut ExtrudedMesh) {
+    for q in &mut mesh.quads {
+        q.normal = foliage_upward_normal(q.normal);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tier 2: generic sprite-silhouette analysis (SmartBotanicalExtrude)
+// ---------------------------------------------------------------------------
+
+/// Sprite edge length analysed by [`analyze_sprite_silhouette`]: the
+/// classic 16x16 cross-sprite resolution.
+pub const BOTANICAL_SPRITE_DIM: usize = 16;
+/// Byte length of one `16x16` RGBA sprite (`dim * dim * 4`).
+pub const BOTANICAL_SPRITE_BYTES: usize = BOTANICAL_SPRITE_DIM * BOTANICAL_SPRITE_DIM * 4;
+
+/// Structural analysis of one resolved `16x16` RGBA cross sprite.
+///
+/// The sprite is split into three horizontal bands — top (blossom/fruit
+/// cluster zone), middle (foliage zone) and bottom (stem/soil zone, sprite
+/// row `y` grows downward so the bottom band is the ground end). Every
+/// field is derived from the alpha channel plus mean band colours, so any
+/// vanilla or modded sprite produces a guide with zero hardcoded ids.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SpriteSilhouette {
+    /// Opaque texel count (`alpha >= ALPHA_CUTOFF`). `0` means degenerate.
+    pub opaque_texels: usize,
+    /// Opaque texels in the top band.
+    pub top_opaque: usize,
+    /// Opaque texels in the middle band.
+    pub mid_opaque: usize,
+    /// Opaque texels in the bottom band.
+    pub bottom_opaque: usize,
+    /// Occupancy centroid `[u, v]` in `0..=1`; `v` grows downward like the
+    /// sprite rows.
+    pub centroid: [f32; 2],
+    /// Centroid `[u, v]` of the blossom zone — the top band when it holds
+    /// texels, else the middle band, else the whole sprite. Used as the UV
+    /// sample point for top-facing bloom caps so the cap picks up the real
+    /// atlas colour of the flower/fruit head.
+    pub blossom_center: [f32; 2],
+    /// Widest single-row opaque run inside the blossom zone, in texels
+    /// (`0..=16`). Steers crown radius.
+    pub blossom_width: f32,
+    /// Narrowest non-empty bottom-band row width, in texels — the stem
+    /// thinness signature (`0` when the bottom band is empty).
+    pub stem_width: f32,
+    /// Widest row width anywhere in the sprite as a fraction of the sprite
+    /// width (`0..=1`) — the canopy spread signature.
+    pub spread: f32,
+    /// Mean RGB of opaque texels in the top band (`[0,0,0]` when empty).
+    pub top_color: [u8; 3],
+    /// Mean RGB of opaque texels in the middle band.
+    pub mid_color: [u8; 3],
+    /// Mean RGB of opaque texels in the bottom band.
+    pub bottom_color: [u8; 3],
+}
+
+/// Analyses a resolved `16x16` RGBA sprite (`rgba[y * 16 * 4 + x * 4 + c]`,
+/// row 0 = sprite top, alpha at byte `+3`) into a [`SpriteSilhouette`].
+///
+/// Returns `None` for any length other than [`BOTANICAL_SPRITE_BYTES`] or
+/// for a fully transparent sprite — the fail-closed contract that lets
+/// callers keep the flat 2D path when no usable texture resolved.
+pub fn analyze_sprite_silhouette(rgba: &[u8]) -> Option<SpriteSilhouette> {
+    if rgba.len() != BOTANICAL_SPRITE_BYTES {
+        return None;
+    }
+    let dim = BOTANICAL_SPRITE_DIM;
+    let at = |x: usize, y: usize| y * dim * 4 + x * 4;
+    let opaque = |x: usize, y: usize| rgba[at(x, y) + 3] >= ALPHA_CUTOFF;
+
+    // Per-row opaque run extents.
+    let mut row_min = [dim; dim];
+    let mut row_max = [0usize; dim];
+    let mut row_count = [0usize; dim];
+    for y in 0..dim {
+        for x in 0..dim {
+            if opaque(x, y) {
+                row_min[y] = row_min[y].min(x);
+                row_max[y] = row_max[y].max(x);
+                row_count[y] += 1;
+            }
+        }
+    }
+    let row_width = |y: usize| -> usize {
+        if row_count[y] == 0 {
+            0
+        } else {
+            row_max[y] - row_min[y] + 1
+        }
+    };
+
+    let third = dim / 3;
+    let band_of = |y: usize| -> usize {
+        if y < third {
+            0
+        } else if y < 2 * third {
+            1
+        } else {
+            2
+        }
+    };
+    let mut band_opaque = [0usize; 3];
+    let mut band_sum = [[0u64; 2]; 3]; // per-band sums of x / y texel indices
+    let mut band_rgb = [[0u64; 3]; 3];
+    let mut centroid_sum = [0f64; 2];
+    let mut total = 0usize;
+    let mut widest = 0usize;
+    for y in 0..dim {
+        for x in 0..dim {
+            if !opaque(x, y) {
+                continue;
+            }
+            total += 1;
+            let b = band_of(y);
+            band_opaque[b] += 1;
+            band_sum[b][0] += x as u64;
+            band_sum[b][1] += y as u64;
+            band_rgb[b][0] += rgba[at(x, y)] as u64;
+            band_rgb[b][1] += rgba[at(x, y) + 1] as u64;
+            band_rgb[b][2] += rgba[at(x, y) + 2] as u64;
+            centroid_sum[0] += x as f64 + 0.5;
+            centroid_sum[1] += y as f64 + 0.5;
+        }
+        widest = widest.max(row_width(y));
+    }
+    if total == 0 {
+        return None;
+    }
+
+    let mean_color = |b: usize| -> [u8; 3] {
+        if band_opaque[b] == 0 {
+            return [0, 0, 0];
+        }
+        let n = band_opaque[b] as u64;
+        [
+            (band_rgb[b][0] / n).min(255) as u8,
+            (band_rgb[b][1] / n).min(255) as u8,
+            (band_rgb[b][2] / n).min(255) as u8,
+        ]
+    };
+    let band_centroid = |b: usize| -> Option<[f32; 2]> {
+        (band_opaque[b] > 0).then(|| {
+            [
+                (band_sum[b][0] as f32 / band_opaque[b] as f32 + 0.5) / dim as f32,
+                (band_sum[b][1] as f32 / band_opaque[b] as f32 + 0.5) / dim as f32,
+            ]
+        })
+    };
+
+    // Blossom zone: prefer the top band, fall back to the middle band, then
+    // the whole sprite — whichever band actually carries the head mass.
+    let (blossom_band, blossom_center) = if let Some(c) = band_centroid(0) {
+        (0usize, c)
+    } else if let Some(c) = band_centroid(1) {
+        (1, c)
+    } else {
+        (
+            2,
+            [
+                (centroid_sum[0] / total as f64) as f32 / dim as f32,
+                (centroid_sum[1] / total as f64) as f32 / dim as f32,
+            ],
+        )
+    };
+    let blossom_rows: Vec<usize> = (0..dim).filter(|&y| band_of(y) == blossom_band).collect();
+    let blossom_width = blossom_rows
+        .iter()
+        .map(|&y| row_width(y))
+        .max()
+        .unwrap_or(0) as f32;
+    let stem_width = (2 * third..dim)
+        .filter(|&y| row_count[y] > 0)
+        .map(row_width)
+        .min()
+        .unwrap_or(0) as f32;
+
+    Some(SpriteSilhouette {
+        opaque_texels: total,
+        top_opaque: band_opaque[0],
+        mid_opaque: band_opaque[1],
+        bottom_opaque: band_opaque[2],
+        centroid: [
+            (centroid_sum[0] / total as f64) as f32 / dim as f32,
+            (centroid_sum[1] / total as f64) as f32 / dim as f32,
+        ],
+        blossom_center,
+        blossom_width,
+        stem_width,
+        spread: widest as f32 / dim as f32,
+        top_color: mean_color(0),
+        mid_color: mean_color(1),
+        bottom_color: mean_color(2),
+    })
+}
+
+/// Head-size multiplier derived from a sprite guide: the blossom band width
+/// in texels maps to `0.55..=1.6`. No guide means `1.0` (archetype default).
+fn guide_head_scale(guide: Option<SpriteSilhouette>) -> f32 {
+    guide
+        .map(|g| (g.blossom_width / 10.0).clamp(0.55, 1.6))
+        .unwrap_or(1.0)
+}
+
+/// Leaf/canopy spread multiplier derived from a sprite guide.
+fn guide_spread_scale(guide: Option<SpriteSilhouette>) -> f32 {
+    guide
+        .map(|g| (0.65 + g.spread * 0.7).clamp(0.65, 1.45))
+        .unwrap_or(1.0)
+}
+
+// ---------------------------------------------------------------------------
+// Shared botanical emitters
+// ---------------------------------------------------------------------------
+
+/// Emits `count` petal blades ringing `center` at height `base_y`: each petal
+/// is a flat beam from a point `radius * 0.30` out from the axis to a
+/// tip at `radius` and `tip_lift` above the base, angled outward and upward.
+/// `phase` (in turns, `0..1`) rotates the whole ring so clustered blooms do
+/// not align. Winding stays outward-CCW through [`emit_beam`].
+#[allow(clippy::too_many_arguments)]
+fn emit_petal_ring(
+    mesh: &mut ExtrudedMesh,
+    center: [f32; 2],
+    base_y: f32,
+    radius: f32,
+    tip_lift: f32,
+    count: usize,
+    petal_w: f32,
+    petal_h: f32,
+    phase: f32,
+    seed: u64,
+    block_pos: [i32; 3],
+    tint: i32,
+) {
+    let count = count.max(3);
+    // Keep petal tips far enough inside the block that the beam's horizontal
+    // half-width (`petal_w / 2`) can never push a vertex past `0..=1`.
+    let hi = (0.995 - petal_w * 0.5).min(0.96);
+    let lo = 1.0 - hi;
+    for i in 0..count {
+        // Per-petal angle jitter keeps the ring organic but deterministic.
+        let jitter = pose_jitter(seed, block_pos, 0x710 + i as u64) - 0.5;
+        let a = (phase + i as f32 / count as f32) * PI * 2.0 + jitter * 0.35;
+        let (ca, sa) = (a.cos(), a.sin());
+        let root = [
+            (center[0] + ca * radius * 0.30).clamp(lo, hi),
+            base_y + 0.005,
+            (center[1] + sa * radius * 0.30).clamp(lo, hi),
+        ];
+        let tip = [
+            (center[0] + ca * radius).clamp(lo, hi),
+            (base_y + tip_lift).min(0.96),
+            (center[1] + sa * radius).clamp(lo, hi),
+        ];
+        emit_beam(mesh, root, tip, petal_w, petal_h, tint);
+    }
+}
+
+/// Emits a horizontal sampled cap quad at `y` centred on `(cx, cz)` with
+/// half-extent `half`, UV-pinned to `uv` so the cap picks up one real atlas
+/// texel of blossom colour — the top-down "flower face" that removes the
+/// ugly `+` slit of a pure cross model. Winding matches the `Up` face order
+/// used by [`ExtrudedMesh::push_vanilla_box`], so the geometric normal is
+/// `+Y` before foliage blending.
+fn push_sampled_cap(
+    mesh: &mut ExtrudedMesh,
+    cx: f32,
+    y: f32,
+    cz: f32,
+    half: f32,
+    uv: [f32; 2],
+    tint: i32,
+) {
+    let x0 = (cx - half).clamp(0.0, 1.0);
+    let x1 = (cx + half).clamp(0.0, 1.0);
+    let z0 = (cz - half).clamp(0.0, 1.0);
+    let z1 = (cz + half).clamp(0.0, 1.0);
+    if x1 - x0 <= 1e-6 || z1 - z0 <= 1e-6 {
+        return;
+    }
+    let uv4 = [uv; 4];
+    mesh.push(
+        [[x0, y, z0], [x0, y, z1], [x1, y, z1], [x1, y, z0]],
+        uv4,
+        tint,
+    );
+}
+
+/// Emits one complete voxel bloom: an outward-angled petal ring, a central
+/// tapered bud spike, and a top-facing sampled cap. `base_y` is the height
+/// the bloom grows from; `radius`/`height` are block units. Everything is
+/// clamped inside `0..=1`.
+#[allow(clippy::too_many_arguments)]
+fn emit_bloom(
+    mesh: &mut ExtrudedMesh,
+    center: [f32; 2],
+    base_y: f32,
+    radius: f32,
+    height: f32,
+    petals: usize,
+    phase: f32,
+    cap_uv: [f32; 2],
+    seed: u64,
+    block_pos: [i32; 3],
+    tint: i32,
+) {
+    let base_y = base_y.clamp(0.0, 0.9);
+    let radius = radius.clamp(0.04, 0.26);
+    let height = height.clamp(0.05, 0.3);
+    emit_petal_ring(
+        mesh,
+        center,
+        base_y,
+        radius,
+        height * 0.55,
+        petals,
+        radius * 0.55,
+        0.018,
+        phase,
+        seed,
+        block_pos,
+        tint,
+    );
+    // Central bud: a short spike whose tip carries the sampled cap. The
+    // spike base sits `0.01` above `base_y`, so its top face lands at
+    // `base_y + 0.01 + bud_len`; the cap rides `0.002` above that — close
+    // enough to read as one surface, far enough to never z-fight.
+    let bud_base_y = base_y + 0.01;
+    // Cap the bud length so the spike tip can never crest the block top
+    // even at the clamped extremes of `base_y`/`height`.
+    let bud_len = (height * 0.8).min((0.985 - bud_base_y).max(0.01));
+    emit_spike(
+        mesh,
+        [center[0], bud_base_y, center[1]],
+        [0.0, 1.0, 0.0],
+        bud_len,
+        radius * 0.85,
+        radius * 0.18,
+        tint,
+    );
+    push_sampled_cap(
+        mesh,
+        center[0],
+        (bud_base_y + bud_len + 0.002).min(0.995),
+        center[1],
+        radius * 0.30,
+        cap_uv,
+        tint,
+    );
+}
+
+/// Emits one faceted square/diamond "drum" segment — a frustum whose
+/// bottom and top rings share the same half-extent, used for the layered
+/// leafy head. `diamond` rotates the ring 45 degrees so stacked layers
+/// alternate facet orientation like real cabbage/lettuce leaves.
+fn emit_square_drum(
+    mesh: &mut ExtrudedMesh,
+    cx: f32,
+    cz: f32,
+    y0: f32,
+    y1: f32,
+    half: f32,
+    diamond: bool,
+    tint: i32,
+) {
+    let (u, v) = if diamond {
+        let a = half * 0.7;
+        ([a, 0.0, a], [a, 0.0, -a])
+    } else {
+        ([half, 0.0, 0.0], [0.0, 0.0, -half])
+    };
+    emit_frustum(
+        mesh,
+        &Frustum {
+            c0: [cx, y0, cz],
+            c1: [cx, y1, cz],
+            u0: u,
+            v0: v,
+            u1: u,
+            v1: v,
+        },
+        tint,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Tier 1: craft-grade botanical crop archetypes
+// ---------------------------------------------------------------------------
+
+/// Grain crops (wheat/rice/tall cereals): slender stalks bent in two
+/// segments — a straight lower third and a leaning upper third — each
+/// crowned by an awned spike grain head once growth passes the midpoint.
+fn build_grain_sheaf(spec: &Crop3dSpec, guide: Option<SpriteSilhouette>) -> ExtrudedMesh {
+    let mut mesh = ExtrudedMesh::new();
+    let t = growth_fraction(spec);
+    let head_scale = guide_head_scale(guide) * (0.7 + 0.3 * t);
+    // Stalk bases on a loose ring plus the centre stalk; positions snapped
+    // to roughly texel lanes so the cluster reads intentional.
+    const STALKS: [(f32, f32); 7] = [
+        (0.50, 0.50),
+        (0.30, 0.33),
+        (0.70, 0.33),
+        (0.33, 0.68),
+        (0.67, 0.68),
+        (0.30, 0.62),
+        (0.70, 0.60),
+    ];
+    for (i, &(px, pz)) in STALKS.iter().enumerate() {
+        let jx = spec_jitter(spec, 0x100 + i as u64);
+        let lean = lean_dir(spec, 0x800 + i as u64, 0.03 + 0.07 * jx);
+        // Two-segment bend: lower third vertical, upper two-thirds lean.
+        let h = 0.30 + 0.48 * t;
+        let elbow_y = h * 0.38;
+        let elbow = [
+            px + lean[0] * 0.30,
+            elbow_y,
+            pz + lean[2] * 0.30,
+        ];
+        let top = [
+            (px + lean[0]).clamp(0.05, 0.95),
+            h,
+            (pz + lean[2]).clamp(0.05, 0.95),
+        ];
+        let w = 0.050 - 0.018 * t;
+        // Seat the base ring so the stalk bottom lands exactly on y = 0
+        // (the beam's vertical half-extent is `w * 0.8 / 2`).
+        emit_beam(&mut mesh, [px, w * 0.4, pz], elbow, w, w * 0.8, -1);
+        emit_beam(&mut mesh, elbow, top, w * 0.8, w * 0.6, -1);
+        // Awned grain head: a tapered spike continuing the lean, plus a
+        // shorter counter-awn so the head reads as a bristled ear.
+        if t >= 0.45 {
+            let grow = (t - 0.45) / 0.55;
+            // Capped so the spike tip can never crest the block top even
+            // at maximum sprite-guide scale.
+            let head_len = ((0.10 + 0.08 * grow) * head_scale).min(0.16);
+            let dir = [lean[0] * 0.6, 1.0, lean[2] * 0.6];
+            emit_spike(
+                &mut mesh,
+                top,
+                dir,
+                head_len,
+                0.075 * head_scale,
+                0.015,
+                0,
+            );
+            emit_spike(
+                &mut mesh,
+                top,
+                [-lean[0] * 0.5, 1.0, -lean[2] * 0.5],
+                head_len * 0.55,
+                0.045 * head_scale,
+                0.012,
+                0,
+            );
+        }
+    }
+    mesh
+}
+
+/// Root vegetables (carrots/potatoes/beetroots/onions): a tapered bulb
+/// half-buried in the soil plane with soil-line rootlets, wrapped by a
+/// rosette of thin two-segment leaf blades that open outward with growth.
+fn build_root_bulb(spec: &Crop3dSpec, guide: Option<SpriteSilhouette>) -> ExtrudedMesh {
+    let mut mesh = ExtrudedMesh::new();
+    let t = growth_fraction(spec);
+    let spread = guide_spread_scale(guide);
+    // Bulb: wide at the soil line, tapering to a narrow crown — the
+    // "peeking out of the ground" silhouette. Bottom cap sits flush at
+    // y = 0 like the buried part of the root.
+    let bulb_w = (0.34 + 0.10 * t).min(0.46);
+    emit_spike(
+        &mut mesh,
+        [0.5, 0.0, 0.5],
+        [0.0, 1.0, 0.0],
+        0.15 + 0.10 * t,
+        bulb_w,
+        0.10,
+        0,
+    );
+    // Soil-line rootlets: short spikes angled down-and-out from the bulb
+    // flank. The base sits at y = 0.05 — high enough that even the lowest
+    // rootlet tip (down-tilt plus its own ring half-height) stays above
+    // the floor plane.
+    for i in 0..5u32 {
+        let a = (i as f32 + spec_jitter(spec, 0x310) * 0.6) * (PI / 5.0 * 2.0);
+        let (ca, sa) = (a.cos(), a.sin());
+        let r = bulb_w * 0.34;
+        emit_spike(
+            &mut mesh,
+            [0.5 + ca * r, 0.05, 0.5 + sa * r],
+            [ca * 0.85, -0.22, sa * 0.85],
+            0.07 + 0.03 * t,
+            0.045,
+            0.012,
+            -1,
+        );
+    }
+    // Leaf rosette: thin flat blades, each a root->elbow->tip pair that
+    // opens outward as the plant grows.
+    for i in 0..7u32 {
+        let a = (i as f32 + spec_jitter(spec, 0x320) * 0.5) * (PI / 3.5);
+        let (ca, sa) = (a.cos(), a.sin());
+        let crown_y = 0.10 + 0.10 * t;
+        let inner = bulb_w * 0.28;
+        let reach = ((0.24 + 0.20 * t) * spread).min(0.46);
+        let lift = crown_y + 0.10 + 0.38 * t;
+        let root = [0.5 + ca * inner * 0.4, crown_y * 0.5, 0.5 + sa * inner * 0.4];
+        let elbow = [0.5 + ca * inner, crown_y + (lift - crown_y) * 0.45, 0.5 + sa * inner];
+        let tip = [
+            (0.5 + ca * reach).clamp(0.04, 0.96),
+            lift.min(0.92),
+            (0.5 + sa * reach).clamp(0.04, 0.96),
+        ];
+        emit_beam(&mut mesh, root, elbow, 0.058, 0.02, -1);
+        emit_beam(&mut mesh, elbow, tip, 0.042, 0.014, -1);
+    }
+    mesh
+}
+
+/// Trellised fruit vines (tomatoes/berries trained on a stake): a slim
+/// leaning stake with two perpendicular tie bars, short vine runs, and
+/// clustered voxel fruit pods that pop in node-by-node in the upper stages.
+fn build_trellis_fruit(spec: &Crop3dSpec, guide: Option<SpriteSilhouette>) -> ExtrudedMesh {
+    let mut mesh = ExtrudedMesh::new();
+    let t = growth_fraction(spec);
+    let spread = guide_spread_scale(guide);
+    let lean = lean_dir(spec, 0x400, 0.045);
+    let h = 0.48 + 0.38 * t;
+    // Stake position at height y along its lean.
+    let stake_at = |y: f32| -> [f32; 2] {
+        let f = (y / h).clamp(0.0, 1.0);
+        [0.5 + lean[0] * f, 0.5 + lean[2] * f]
+    };
+    let w = 0.048 - 0.012 * t;
+    emit_beam(
+        &mut mesh,
+        [0.5, w * 0.5, 0.5],
+        [0.5 + lean[0], h, 0.5 + lean[2]],
+        w,
+        w,
+        -1,
+    );
+    // Two perpendicular tie bars at staggered heights — the trellis cage.
+    for (k, &ty) in [0.34 + 0.18 * t, 0.62 + 0.20 * t].iter().enumerate() {
+        let ty = ty.min(0.9);
+        let [sx, sz] = stake_at(ty);
+        let arm = (0.24 + 0.08 * spread) * (if k == 0 { 1.0 } else { 0.8 });
+        emit_beam(
+            &mut mesh,
+            [(sx - arm).clamp(0.03, 0.97), ty, sz],
+            [(sx + arm).clamp(0.03, 0.97), ty, sz],
+            0.022,
+            0.022,
+            -1,
+        );
+        emit_beam(
+            &mut mesh,
+            [sx, ty, (sz - arm * 0.8).clamp(0.03, 0.97)],
+            [sx, ty, (sz + arm * 0.8).clamp(0.03, 0.97)],
+            0.022,
+            0.022,
+            -1,
+        );
+    }
+    // Two vine runs angling off the stake mid-height.
+    for i in 0..2u64 {
+        let a = spec_jitter(spec, 0x810 + i) * 8.0;
+        let eighth = (a as u32 & 7) as f32 * (PI * 0.25);
+        let (ca, sa) = (eighth.cos(), eighth.sin());
+        let vy = h * (0.45 + 0.15 * i as f32);
+        let [sx, sz] = stake_at(vy);
+        emit_beam(
+            &mut mesh,
+            [sx, vy, sz],
+            [
+                (sx + ca * 0.16).clamp(0.05, 0.95),
+                (vy + 0.05 + 0.06 * t).min(0.95),
+                (sz + sa * 0.16).clamp(0.05, 0.95),
+            ],
+            0.035,
+            0.035,
+            -1,
+        );
+    }
+    // Fruit clusters: three node heights; each node holds 1..=3 berries,
+    // more as the vine matures. Pods are small voxel boxes, tint 1.
+    if t > 0.35 {
+        let ripe = t - 0.35;
+        for node in 0..3u64 {
+            let ny = h * (0.55 + 0.13 * node as f32) + spec_jitter(spec, 0x820 + node) * 0.04;
+            let [sx, sz] = stake_at(ny);
+            let berries = 1 + usize::from(ripe > 0.25) + usize::from(ripe > 0.5);
+            for b in 0..berries {
+                let a = spec_jitter(spec, 0x830 + node * 4 + b as u64) * 8.0;
+                let eighth = (a as u32 & 7) as f32 * (PI * 0.25);
+                let pod = 0.045 + 0.03 * ripe;
+                let cx = (sx + eighth.cos() * (0.09 + 0.05 * spread)).clamp(0.10, 0.90);
+                let cz = (sz + eighth.sin() * (0.09 + 0.05 * spread)).clamp(0.10, 0.90);
+                let cy = (ny - pod + spec_jitter(spec, 0x840 + node * 4 + b as u64) * 0.05)
+                    .clamp(0.06, 0.9);
+                push_box(
+                    &mut mesh,
+                    [
+                        (cx - pod).max(0.01),
+                        cy,
+                        (cz - pod).max(0.01),
+                    ],
+                    [
+                        (cx + pod).min(0.98),
+                        (cy + pod * 2.0).min(0.98),
+                        (cz + pod).min(0.98),
+                    ],
+                    1,
+                );
+            }
+        }
+    }
+    mesh
+}
+
+/// Leafy head vegetables (cabbage/lettuce): a compact central head built
+/// from stacked faceted drum layers whose facet orientation alternates, so
+/// the silhouette reads as overlapping leaves rather than a box; a skirt of
+/// outward-opening wrapper leaves completes the rosette.
+fn build_layered_head(spec: &Crop3dSpec, guide: Option<SpriteSilhouette>) -> ExtrudedMesh {
+    let mut mesh = ExtrudedMesh::new();
+    let t = growth_fraction(spec);
+    let spread = guide_spread_scale(guide);
+    let head_scale = guide_head_scale(guide);
+    // Three overlapping drum layers: each successive layer is narrower and
+    // offset upward, and the facet orientation alternates square/diamond.
+    // Overlapping y-ranges keep the joints volumetric — no coplanar caps.
+    let layers = [
+        (0.00, 0.17 + 0.05 * t, 0.215 + 0.035 * t * head_scale, false),
+        (0.14, 0.33 + 0.07 * t, 0.180 + 0.030 * t * head_scale, true),
+        (0.29, 0.48 + 0.09 * t, 0.135 + 0.025 * t * head_scale, false),
+    ];
+    for &(y0, y1, half, diamond) in &layers {
+        emit_square_drum(
+            &mut mesh,
+            0.5,
+            0.5,
+            y0,
+            y1.min(0.9),
+            (half * spread).min(0.30),
+            diamond,
+            0,
+        );
+    }
+    // Wrapper leaves: thin flat blades angling down-and-out from the head
+    // mid-band, opening like a cabbage skirt.
+    for i in 0..6u32 {
+        let a = (i as f32 + spec_jitter(spec, 0x330) * 0.5) * (PI / 3.0);
+        let (ca, sa) = (a.cos(), a.sin());
+        let y_root = 0.16 + 0.10 * t;
+        let root_r = 0.13 + 0.05 * t;
+        let root = [0.5 + ca * root_r, y_root, 0.5 + sa * root_r];
+        let tip = [
+            (0.5 + ca * (0.34 + 0.10 * t) * spread).clamp(0.05, 0.95),
+            (y_root - 0.06 - 0.04 * t).max(0.03),
+            (0.5 + sa * (0.34 + 0.10 * t) * spread).clamp(0.05, 0.95),
+        ];
+        emit_beam(&mut mesh, root, tip, 0.075, 0.02, -1);
+    }
+    // Heart nub on top for the later growth stages — its base rides just
+    // above the tallest drum layer so the spike actually shows.
+    if t > 0.55 {
+        emit_spike(
+            &mut mesh,
+            [0.5, 0.47 + 0.09 * t, 0.5],
+            [0.0, 1.0, 0.0],
+            0.05 + 0.08 * (t - 0.55),
+            0.10,
+            0.03,
+            0,
+        );
+    }
+    mesh
+}
+
+// ---------------------------------------------------------------------------
+// Tier 1: flower archetypes (cupped / rosette / clustered blossoms)
+// ---------------------------------------------------------------------------
+
+/// Flower silhouette families for the procedural 3D flora upgrade.
+///
+/// Every variant shares the same grammar — a slender stem, angled mid
+/// leaves, and a 3D outward-angled petal crown with a top-facing sampled
+/// cap — so a top-down view reads as a real voxel flower instead of the
+/// flat `+` slit a pure cross model produces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flower3dArchetype {
+    /// Single showy bloom on a slender stem (poppy/daisy style): one cupped
+    /// petal crown with a sampled top cap.
+    CuppedFlower,
+    /// Low rosette of outward leaves with a small blossom on a short stem
+    /// (aster/blanket-flower style).
+    RosetteFlower,
+    /// Several small blooms clustered on a branched crown
+    /// (allium/lilac/spire style).
+    ClusterBlossom,
+}
+
+/// Facts the procedural flower builder needs for one block occurrence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Flower3dSpec {
+    /// Which flower family to build.
+    pub archetype: Flower3dArchetype,
+    /// Current growth stage (`0` = freshly planted).
+    pub stage: u8,
+    /// Maximum growth stage. `0` fails closed to the smallest silhouette.
+    pub max_stage: u8,
+    /// Extra caller seed mixed into the deterministic lean/jitter so two
+    /// adjacent identical flowers still vary their pose.
+    pub seed: u64,
+    /// World-space block position, hashed into the pose jitter.
+    pub block_pos: [i32; 3],
+}
+
+/// Default cap UV when no sprite guide is available: samples the upper
+/// middle of the sprite, where cross-flower art concentrates its bloom.
+const FLOWER_DEFAULT_CAP_UV: [f32; 2] = [0.5, 0.22];
+
+/// Builds a deterministic procedural 3D flower for `spec`.
+///
+/// Same contract as [`build_3d_crop_mesh`]: block-local `0..=1` space,
+/// monotonic growth, deterministic pose, and upward-blended foliage
+/// normals on every quad.
+pub fn build_3d_flower_mesh(spec: &Flower3dSpec) -> ExtrudedMesh {
+    build_flower_mesh(spec, None)
+}
+
+/// [`build_3d_flower_mesh`] with live sprite analysis: `rgba` is a resolved
+/// `16x16` RGBA cross sprite. Its blossom band steers the crown radius and
+/// supplies the sampled cap UV, so the flower's top face picks up the real
+/// atlas colour of its own head instead of a generic centre sample.
+pub fn build_3d_flower_mesh_with_sprite(spec: &Flower3dSpec, rgba: &[u8]) -> ExtrudedMesh {
+    build_flower_mesh(spec, analyze_sprite_silhouette(rgba))
+}
+
+fn build_flower_mesh(spec: &Flower3dSpec, guide: Option<SpriteSilhouette>) -> ExtrudedMesh {
+    let t = stage_fraction(spec.stage, spec.max_stage);
+    let head_scale = guide_head_scale(guide);
+    let spread = guide_spread_scale(guide);
+    let cap_uv = guide
+        .map(|g| g.blossom_center)
+        .unwrap_or(FLOWER_DEFAULT_CAP_UV);
+    let mut mesh = match spec.archetype {
+        Flower3dArchetype::CuppedFlower => build_cupped_flower(spec, t, head_scale, spread, cap_uv),
+        Flower3dArchetype::RosetteFlower => {
+            build_rosette_flower(spec, t, head_scale, spread, cap_uv)
+        }
+        Flower3dArchetype::ClusterBlossom => {
+            build_cluster_blossom(spec, t, head_scale, spread, cap_uv)
+        }
+    };
+    apply_foliage_normals(&mut mesh);
+    mesh
+}
+
+/// Stem helper shared by the flower families: a slightly leaning slender
+/// beam from the soil line to `top`, plus two angled mid-leaves.
+fn emit_flower_stem(
+    mesh: &mut ExtrudedMesh,
+    spec_seed: u64,
+    block_pos: [i32; 3],
+    salt: u64,
+    top: [f32; 3],
+    stem_w: f32,
+    leaf_reach: f32,
+    leaf_lift: f32,
+) {
+    let lean = lean_dir_pose(spec_seed, block_pos, salt, 0.05);
+    let top = [
+        (top[0] + lean[0]).clamp(0.05, 0.95),
+        top[1],
+        (top[2] + lean[2]).clamp(0.05, 0.95),
+    ];
+    emit_beam(
+        mesh,
+        [0.5, stem_w * 0.5, 0.5],
+        top,
+        stem_w,
+        stem_w,
+        -1,
+    );
+    // Two mid-stem leaves at staggered heights, angled off the stem.
+    for i in 0..2u64 {
+        let ly = top[1] * (0.35 + 0.18 * i as f32);
+        let f = ly / top[1].max(1e-6);
+        let at = [0.5 + lean[0] * f, ly, 0.5 + lean[2] * f];
+        let a = pose_jitter(spec_seed, block_pos, salt + 0x40 + i) * 8.0;
+        let eighth = (a as u32 & 7) as f32 * (PI * 0.25);
+        let (ca, sa) = (eighth.cos(), eighth.sin());
+        emit_beam(
+            mesh,
+            at,
+            [
+                (at[0] + ca * leaf_reach).clamp(0.05, 0.95),
+                (at[1] + leaf_lift).min(0.95),
+                (at[2] + sa * leaf_reach).clamp(0.05, 0.95),
+            ],
+            0.045,
+            0.016,
+            -1,
+        );
+    }
+}
+
+/// Single showy bloom: slender stem, two mid leaves, one cupped petal
+/// crown whose top cap samples the sprite's blossom texel.
+fn build_cupped_flower(
+    spec: &Flower3dSpec,
+    t: f32,
+    head_scale: f32,
+    spread: f32,
+    cap_uv: [f32; 2],
+) -> ExtrudedMesh {
+    let mut mesh = ExtrudedMesh::new();
+    let stem_h = 0.34 + 0.40 * t;
+    let stem_top = [0.5, stem_h, 0.5];
+    emit_flower_stem(
+        &mut mesh,
+        spec.seed,
+        spec.block_pos,
+        0x900,
+        stem_top,
+        0.065,
+        0.13 * spread,
+        0.07,
+    );
+    // Bloom emerges once the stem is established, swelling with growth.
+    let bloom_t = ((t - 0.30) / 0.70).clamp(0.0, 1.0);
+    if bloom_t > 0.0 {
+        let phase = pose_jitter(spec.seed, spec.block_pos, 0x950);
+        emit_bloom(
+            &mut mesh,
+            [0.5, 0.5],
+            stem_h + 0.01,
+            (0.11 + 0.09 * bloom_t) * head_scale * spread,
+            0.13 + 0.09 * bloom_t,
+            6,
+            phase,
+            cap_uv,
+            spec.seed,
+            spec.block_pos,
+            0,
+        );
+    }
+    mesh
+}
+
+/// Low rosette flower: a flat fan of outward leaves around the soil line
+/// plus a short stem carrying one modest bloom.
+fn build_rosette_flower(
+    spec: &Flower3dSpec,
+    t: f32,
+    head_scale: f32,
+    spread: f32,
+    cap_uv: [f32; 2],
+) -> ExtrudedMesh {
+    let mut mesh = ExtrudedMesh::new();
+    // Rosette fan: six low leaves radiating from the base, tips just above
+    // the soil — the ground-hugging foliage signature.
+    for i in 0..6u32 {
+        let a = (i as f32 + spec_jitter(spec.seed, spec.block_pos, 0x960) * 0.5) * (PI / 3.0);
+        let (ca, sa) = (a.cos(), a.sin());
+        let reach = (0.26 + 0.10 * t) * spread;
+        let tip_y = 0.10 + 0.10 * t + spec_jitter(spec.seed, spec.block_pos, 0x961 + i as u64) * 0.05;
+        emit_beam(
+            &mut mesh,
+            [0.5, 0.03, 0.5],
+            [
+                (0.5 + ca * reach).clamp(0.04, 0.96),
+                tip_y.min(0.4),
+                (0.5 + sa * reach).clamp(0.04, 0.96),
+            ],
+            0.06,
+            0.018,
+            -1,
+        );
+    }
+    let stem_h = 0.26 + 0.30 * t;
+    emit_flower_stem(
+        &mut mesh,
+        spec.seed,
+        spec.block_pos,
+        0x970,
+        [0.5, stem_h, 0.5],
+        0.055,
+        0.10 * spread,
+        0.06,
+    );
+    let bloom_t = ((t - 0.35) / 0.65).clamp(0.0, 1.0);
+    if bloom_t > 0.0 {
+        emit_bloom(
+            &mut mesh,
+            [0.5, 0.5],
+            stem_h + 0.01,
+            (0.085 + 0.055 * bloom_t) * head_scale,
+            0.11 + 0.07 * bloom_t,
+            5,
+            pose_jitter(spec.seed, spec.block_pos, 0x980),
+            cap_uv,
+            spec.seed,
+            spec.block_pos,
+            0,
+        );
+    }
+    mesh
+}
+
+/// Clustered blossom: one main stem splitting into a whorl of small blooms
+/// at staggered heights — the allium/lilac silhouette.
+fn build_cluster_blossom(
+    spec: &Flower3dSpec,
+    t: f32,
+    head_scale: f32,
+    spread: f32,
+    cap_uv: [f32; 2],
+) -> ExtrudedMesh {
+    let mut mesh = ExtrudedMesh::new();
+    let stem_h = 0.40 + 0.38 * t;
+    emit_flower_stem(
+        &mut mesh,
+        spec.seed,
+        spec.block_pos,
+        0x990,
+        [0.5, stem_h, 0.5],
+        0.06,
+        0.11 * spread,
+        0.06,
+    );
+    let bloom_t = ((t - 0.30) / 0.70).clamp(0.0, 1.0);
+    if bloom_t <= 0.0 {
+        return mesh;
+    }
+    // Central bloom crowns the stem.
+    emit_bloom(
+        &mut mesh,
+        [0.5, 0.5],
+        stem_h + 0.01,
+        (0.09 + 0.06 * bloom_t) * head_scale,
+        0.11 + 0.07 * bloom_t,
+        5,
+        pose_jitter(spec.seed, spec.block_pos, 0x9a0),
+        cap_uv,
+        spec.seed,
+        spec.block_pos,
+        0,
+    );
+    // Whorl of smaller satellite blooms on thin branches around the top.
+    let satellites = 1 + usize::from(bloom_t > 0.45) + usize::from(bloom_t > 0.7);
+    for i in 0..satellites {
+        let a = (i as f32 / satellites.max(1) as f32
+            + pose_jitter(spec.seed, spec.block_pos, 0x9b0) * 0.4)
+            * PI
+            * 2.0;
+        let (ca, sa) = (a.cos(), a.sin());
+        let ring_r = (0.09 + 0.05 * bloom_t) * spread;
+        let bx = (0.5 + ca * ring_r).clamp(0.08, 0.92);
+        let bz = (0.5 + sa * ring_r).clamp(0.08, 0.92);
+        let by = stem_h * (0.82 + 0.10 * spec_jitter(spec.seed, spec.block_pos, 0x9c0 + i as u64));
+        // Thin branch from the stem to the satellite.
+        emit_beam(
+            &mut mesh,
+            [0.5 + ca * 0.02, by - 0.05, 0.5 + sa * 0.02],
+            [bx, by, bz],
+            0.025,
+            0.025,
+            -1,
+        );
+        emit_bloom(
+            &mut mesh,
+            [bx, bz],
+            by,
+            (0.055 + 0.035 * bloom_t) * head_scale,
+            0.08 + 0.05 * bloom_t,
+            5,
+            pose_jitter(spec.seed, spec.block_pos, 0x9d0 + i as u64),
+            cap_uv,
+            spec.seed,
+            spec.block_pos,
+            0,
+        );
+    }
+    mesh
+}
+
+// ---------------------------------------------------------------------------
+// Tier 2: SmartBotanicalExtrude — generic modded flora/crops
+// ---------------------------------------------------------------------------
+
+/// Facts the smart botanical builder needs for one modded cross sprite.
+/// Construct via [`analyze_sprite_silhouette`] so every field carries real
+/// measured texture data — there is intentionally no per-mod lookup.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SmartBotanicalSpec {
+    /// Measured sprite silhouette.
+    pub silhouette: SpriteSilhouette,
+    /// Growth fraction in `0.0..=1.0` (clamped; `0` = newly planted).
+    pub growth: f32,
+    /// Caller seed mixed into the deterministic pose jitter.
+    pub seed: u64,
+    /// World-space block position, hashed into the pose jitter.
+    pub block_pos: [i32; 3],
+}
+
+/// Builds a 3D botanical mesh for an arbitrary modded cross sprite purely
+/// from its measured [`SpriteSilhouette`]:
+///
+/// * **lower stem zone** (sprite bottom band) -> a slender central stalk
+///   whose width follows the narrowest bottom-band row;
+/// * **mid foliage zone** -> a fan of thin angled leaf cards whose count
+///   and reach follow the sprite's canopy spread;
+/// * **upper blossom/fruit zone** (sprite top band, falling back to the
+///   middle band) -> a 3D cupped crown whose radius follows the band width
+///   and whose top cap samples the band's real atlas UV.
+///
+/// No block ids, tags or namespaces are consulted — a Quark bloom, a
+/// Farmer's-Delight-style produce sprite and a homebrew addon all flow
+/// through the same measured path. Degenerate silhouettes (zero opaque
+/// texels) fail closed to an empty mesh.
+pub fn build_smart_botanical_mesh(spec: &SmartBotanicalSpec) -> ExtrudedMesh {
+    let mut mesh = ExtrudedMesh::new();
+    let sil = &spec.silhouette;
+    if sil.opaque_texels == 0 {
+        return mesh;
+    }
+    let growth = spec.growth.clamp(0.0, 1.0);
+    let jitter = |salt: u64| pose_jitter(spec.seed, spec.block_pos, salt);
+
+    // --- Lower stem zone: slender central stalk -------------------------
+    let sx = (0.5 + (sil.centroid[0] - 0.5) * 0.5).clamp(0.32, 0.68);
+    let lean = lean_dir_pose(spec.seed, spec.block_pos, 0xB00, 0.05);
+    let stem_w = (sil.stem_width / BOTANICAL_SPRITE_DIM as f32 * 0.9)
+        .clamp(0.03, 0.10)
+        .max(0.03);
+    let stem_h = 0.30 + 0.36 * growth;
+    emit_beam(
+        &mut mesh,
+        [sx, stem_w * 0.5, 0.5],
+        [
+            (sx + lean[0]).clamp(0.05, 0.95),
+            stem_h,
+            (0.5 + lean[2]).clamp(0.05, 0.95),
+        ],
+        stem_w,
+        stem_w,
+        -1,
+    );
+
+    // --- Mid foliage zone: angled thin leaf cards -----------------------
+    let leaf_count = 3 + (sil.spread * 4.0) as usize;
+    let leaf_reach = (0.15 + 0.24 * sil.spread).clamp(0.15, 0.42);
+    for i in 0..leaf_count {
+        let a = (i as f32 / leaf_count as f32 + jitter(0xB10 + i as u64) * 0.5) * PI * 2.0;
+        let (ca, sa) = (a.cos(), a.sin());
+        let ly = stem_h * (0.45 + 0.25 * jitter(0xB20 + i as u64));
+        let f = (ly / stem_h.max(1e-6)).clamp(0.0, 1.0);
+        let at = [sx + lean[0] * f, ly, 0.5 + lean[2] * f];
+        let lift = 0.06 + 0.14 * growth;
+        emit_beam(
+            &mut mesh,
+            at,
+            [
+                (at[0] + ca * leaf_reach).clamp(0.04, 0.96),
+                (at[1] + lift).min(0.95),
+                (at[2] + sa * leaf_reach).clamp(0.04, 0.96),
+            ],
+            0.05,
+            0.016,
+            -1,
+        );
+    }
+
+    // --- Upper blossom/fruit zone: 3D cupped crown ----------------------
+    // The crown only exists once the sprite actually has an upper mass;
+    // its size, petal count and cap UV all come from the measurement.
+    let crown_base = (stem_h * 0.75 + 0.28).clamp(stem_h + 0.06, 0.82);
+    let crown_t = ((growth - 0.25) / 0.75).clamp(0.0, 1.0);
+    if crown_t > 0.0 {
+        let radius = (sil.blossom_width / BOTANICAL_SPRITE_DIM as f32 * 0.85)
+            .clamp(0.06, 0.24)
+            * (0.45 + 0.55 * crown_t);
+        let petals = 5 + (sil.spread * 3.0) as usize;
+        emit_bloom(
+            &mut mesh,
+            [sx, 0.5 + (sil.centroid[1] - 0.5) * 0.1],
+            crown_base,
+            radius,
+            0.10 + 0.09 * crown_t,
+            petals,
+            jitter(0xB30),
+            sil.blossom_center,
+            spec.seed,
+            spec.block_pos,
+            0,
+        );
+    }
+    apply_foliage_normals(&mut mesh);
     mesh
 }
 
