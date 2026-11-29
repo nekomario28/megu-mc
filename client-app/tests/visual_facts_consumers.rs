@@ -84,12 +84,13 @@ fn sentinel_artifact() -> String {
          \"derivation\":{{\"dyes\":\"bytecode\",\"mob_effects\":\"bytecode\",\
          \"dyed_entity_textures\":\"resource\",\"redstone_wire_tint\":\"bytecode\",\
          \"block_tint_providers\":\"bytecode\",\"item_use\":\"bytecode\",\
-         \"crossbow_charge_enchantments\":\"resource\"}},\
+         \"crossbow_charge_enchantments\":\"resource\",\"model_materials\":\"bytecode\"}},\
          \"dyes\":{{\"order\":[],\"entries\":[{}]}},\
          \"mob_effects\":{{\"entries\":[{}]}},\
          \"dyed_entity_textures\":{{\"bed\":{{\"pattern\":\"entity/bed/{{dye}}\",\"by_dye\":{{{}}}}},\
          \"shulker\":{{\"pattern\":\"entity/shulker/shulker_{{dye}}\",\"by_dye\":{{{}}}}}}},\
          \"redstone_wire_tint\":{{\"rgb\":[{}]}},\
+         \"model_materials\":{{\"sentry_fire_0\":{{\"atlas\":\"sentry:atlas\",\"sprite\":\"sentry/fire_0\"}}}},\
          \"block_tint_providers\":[\
          {{\"blocks\":[\"sentry_grass\"],\"kinds\":[\"grass\",\"grass_constant\"],\"constants\":[],\"tint_index_gate\":false,\"returns_missing\":false}},\
          {{\"blocks\":[\"sentry_const\"],\"kinds\":[\"constant\"],\"constants\":[\"#FF0A0B0C\"],\"tint_index_gate\":false,\"returns_missing\":false}},\

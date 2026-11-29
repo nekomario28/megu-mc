@@ -694,7 +694,8 @@ class ConsumerWiring(unittest.TestCase):
         named = set(re.findall(r'"([a-z_]+)"', required.group(1)))
         self.assertEqual(named, {"dyes", "mob_effects", "dyed_entity_textures",
                                  "redstone_wire_tint", "block_tint_providers",
-                                 "item_use", "crossbow_charge_enchantments"})
+                                  "item_use", "crossbow_charge_enchantments",
+                                  "model_materials"})
         for section in named:
             self.assertIn(section, facts_module.DERIVATION,
                           f"{section} must stay a generated section")

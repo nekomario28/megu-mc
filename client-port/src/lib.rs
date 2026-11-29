@@ -23,6 +23,7 @@ mod culler;
 pub mod dir_basis;
 pub mod draw_order;
 pub mod dynamic_light_resolver;
+pub mod entity_aux_visuals;
 pub mod entity_rig;
 pub mod ffi;
 pub mod glint;

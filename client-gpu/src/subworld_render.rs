@@ -3111,6 +3111,25 @@ fn vertex_light_mode() -> bool {
     return draw.params.z >= 0.5;
 }
 
+// `params.z = 2` is vanilla's entity auxiliary lane (`renderFlame` and the
+// other per-entity billboards): the vertices carry the same raw `(block,
+// sky)` nibbles *and* keep the cutout atlas sample, which vanilla gets by
+// hard-coding `setLight(240)` on a quad that is otherwise an ordinary
+// block-atlas sprite. Neither the plain material lane (no light map) nor
+// the shaped-terrain lane (which spends the whole byte on light, so no
+// room for the texture bit) can express both at once.
+fn auxiliary_light_mode() -> bool {
+    return draw.params.z >= 1.5;
+}
+
+// Bit 0 of the packed_albedo flags byte — MAT_FLAG_CLOUD on the CPU
+// side. Cloud-tagged fragments take the analytic hybrid optics branch
+// in `lit_fs`; every other material keeps the plain lit path.
+const MAT_FLAG_CLOUD_BIT: u32 = 1u;
+// Bit 1 tags a quad whose UVs are already in atlas space, so `lit_fs`
+// samples the sheet directly and applies vanilla's 0.1 cutout test.
+const MAT_FLAG_ENTITY_TEXTURE_BIT: u32 = 2u;
+
 // Vanilla `sample_lightmap` (`minecraft:light.glsl`): UV2 is
 // `(block_light * 16, sky_light * 16)` and the table is sampled at the
 // clamped texel centers. Vanilla resolves it once per vertex and
@@ -3323,9 +3342,12 @@ fn lit_vs(in: LitVertex) -> LitFragment {
     let world = (draw.model * vec4<f32>(in.position, 1.0)).xyz;
     let nrm = normalize((draw.model * vec4<f32>(unpack_oct_normal(in.packed_normal), 0.0)).xyz);
     // Shaped terrain spends the flags byte on raw world light; every other
-    // draw keeps it as material flags.
+    // draw keeps it as material flags. The auxiliary lane is the one draw
+    // that needs both at once: the byte is light, and the sheet it samples is
+    // a cutout atlas sprite (vanilla `renderFlame`).
     let packed = (in.packed_albedo >> 24u) & 0xffu;
     let vertex_light = vertex_light_mode();
+    let material = select(packed, 0u, vertex_light);
     return lit_emit(
         draw.mvp * vec4<f32>(in.position, 1.0),
         world,
@@ -3335,7 +3357,7 @@ fn lit_vs(in: LitVertex) -> LitFragment {
         in.uv,
         in.atlas_index,
         1.0,
-        select(packed, 0u, vertex_light),
+        select(material, MAT_FLAG_ENTITY_TEXTURE_BIT, auxiliary_light_mode()),
         select(vec2<f32>(0.0), packed_world_light_uv(packed), vertex_light),
     );
 }
@@ -3384,12 +3406,6 @@ fn billboard_vs(quad: BillboardQuadVertex, inst: BillboardInstance) -> LitFragme
         vec2<f32>(0.0),
     );
 }
-
-// Bit 0 of the packed_albedo flags byte — MAT_FLAG_CLOUD on the CPU
-// side. Cloud-tagged fragments take the analytic hybrid optics branch
-// in `lit_fs`; every other material keeps the plain lit path.
-const MAT_FLAG_CLOUD_BIT: u32 = 1u;
-const MAT_FLAG_ENTITY_TEXTURE_BIT: u32 = 2u;
 
 @fragment
 fn lit_fs(in: LitFragment) -> @location(0) vec4<f32> {

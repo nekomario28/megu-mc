@@ -2494,6 +2494,13 @@ struct LiveEntityRenderCache {
     /// `true` while the renderer's entity/BER ring holds a non-empty
     /// upload — a fully empty world still clears the ring once.
     staged: bool,
+    /// Per-frame scratch holding this frame's flame billboards. The sheets
+    /// face the camera, so they are re-baked every frame rather than cached
+    /// with the pose-keyed rigs.
+    flame_meshes: Vec<ExtrudedMesh>,
+    /// Set once the flame pass reported why it produced nothing, so a missing
+    /// artifact or atlas sprite is visible in the log without flooding it.
+    flame_failure_reported: bool,
 }
 
 impl Default for LiveEntityRenderCache {
@@ -2509,6 +2516,8 @@ impl Default for LiveEntityRenderCache {
             staged_entity_ids: std::collections::HashSet::new(),
             next_refresh: None,
             staged: false,
+            flame_meshes: Vec::new(),
+            flame_failure_reported: false,
         }
     }
 }
@@ -11007,6 +11016,21 @@ impl GpuApp {
                 dt,
             );
         }
+        // Burning-entity flame billboards face the camera, so they cannot ride
+        // the 20 Hz pose refresh above: a stale basis lags a turning view.
+        {
+            let aspect = viewport[0].max(1) as f32 / viewport[1].max(1) as f32;
+            let planes =
+                crate::renderer::frustum_planes_from_view_proj(&camera.view_projection(aspect));
+            stage_live_entity_flames(
+                live,
+                &mut self.entity_render_cache,
+                &mut active.renderer,
+                camera,
+                camera.position.map(f64::from),
+                &planes,
+            );
+        }
         // First live frame on the windowed path: hand the sink to the
         // dedicated real-time `AudioMixThread` so gameplay code
         // submits `AudioCmd`s non-blocking (headless/test sessions
@@ -15523,6 +15547,120 @@ fn contact_shadow_quad_mesh(quad: EntityContactShadowQuad) -> (ExtrudedMesh, [f3
     (mesh, tint)
 }
 
+/// The two block-atlas cells vanilla's `renderFlame` alternates between,
+/// resolved through the graphics facts artifact (which materials) and the
+/// uploaded atlas (which sprite cell each one is).
+///
+/// Both halves are data: `ModelBakery.FIRE_0`/`FIRE_1` come from the jar's own
+/// bytecode via `model_materials`, and the cell comes from the atlas the frame
+/// is actually sampling — nothing here restates a sprite path.
+fn entity_flame_sprite_cells(
+    renderer: &GpuRenderer,
+) -> Result<[megu_client_mesh::entity_aux_visuals::SpriteCell; 2], String> {
+    use megu_client_mesh::entity_aux_visuals::ENTITY_FLAME_MATERIALS;
+    let facts = visual_facts::active()
+        .ok_or_else(|| "graphics facts artifact is not installed".to_owned())?;
+    let mut cells = [[0.0f32; 4]; 2];
+    for (index, key) in ENTITY_FLAME_MATERIALS.iter().enumerate() {
+        let material = facts
+            .model_material(key)
+            .ok_or_else(|| format!("graphics facts carry no model material {key}"))?;
+        cells[index] = renderer
+            .block_atlas_sprite_rect(&material.sprite)
+            .ok_or_else(|| format!("block atlas has no sprite {}", material.sprite))?;
+    }
+    Ok(cells)
+}
+
+/// Stage vanilla's burning-entity flame billboards (`FIR-1`) for this frame.
+///
+/// Vanilla's gate is `Entity.displayFireAnimation()` = `isOnFire() &&
+/// !isFireImmune()`; the immunity half is the *server's* fact (a fire-immune mob
+/// never carries the on-fire flag — `mob_fire_immune` gates the flag on the
+/// authoritative side), so the client's one packet bit is the whole condition
+/// here and no local immunity table is owed.
+///
+/// Re-run every frame, unlike the 20 Hz pose refresh: the sheets face the
+/// camera, so a stale basis would visibly lag a turning view.
+fn stage_live_entity_flames(
+    live: &LiveSession,
+    cache: &mut LiveEntityRenderCache,
+    renderer: &mut GpuRenderer,
+    camera: &Camera,
+    eye: [f64; 3],
+    planes: &[[f32; 4]],
+) {
+    use megu_client_mesh::entity_aux_visuals::FlameBillboard;
+    let billboard = FlameBillboard {
+        right: camera.right_vector(),
+        up: camera.up_vector(),
+        forward: camera.forward_vector(),
+    };
+    cache.flame_meshes.clear();
+    let burning = live_has_burning_entities(live, eye, planes);
+    if !burning {
+        renderer.set_entity_flame_quads(&[]);
+        return;
+    }
+    let cells = match entity_flame_sprite_cells(renderer) {
+        Ok(cells) => cells,
+        Err(reason) => {
+            if !cache.flame_failure_reported {
+                cache.flame_failure_reported = true;
+                eprintln!(
+                    "[{}] burning entities render without flames: {reason}",
+                    crate::CLIENT_GPU_NAME
+                );
+            }
+            renderer.set_entity_flame_quads(&[]);
+            return;
+        }
+    };
+    live_entity_flame_meshes(live, cells, billboard, eye, planes, &mut cache.flame_meshes);
+    let meshes: Vec<&ExtrudedMesh> = cache.flame_meshes.iter().collect();
+    renderer.set_entity_flame_quads(&meshes);
+}
+
+/// `true` while any staged entity carries vanilla's on-fire flag, i.e. while the
+/// flame pass has anything to draw at all.
+fn live_has_burning_entities(live: &LiveSession, eye: [f64; 3], planes: &[[f32; 4]]) -> bool {
+    live.entity_render_entries()
+        .filter(|(eid, _, _, _)| Some(*eid) != live.world.camera_entity_id)
+        .filter(|(eid, _, _, _)| live_entity_on_fire(live, *eid))
+        .any(|(_, spec, pos, _)| {
+            entity_passes_render_gate(eye, pos, spec.width, spec.height, planes)
+        })
+}
+
+/// The production selector and geometry for this frame's flame sheets: every
+/// burning entity the render gate kept, `EntityRenderDispatcher.renderFlame`'s
+/// billboard stack for each, in world space.
+fn live_entity_flame_meshes(
+    live: &LiveSession,
+    cells: [megu_client_mesh::entity_aux_visuals::SpriteCell; 2],
+    billboard: megu_client_mesh::entity_aux_visuals::FlameBillboard,
+    eye: [f64; 3],
+    planes: &[[f32; 4]],
+    out: &mut Vec<ExtrudedMesh>,
+) {
+    out.clear();
+    for (eid, spec, pos, _) in live.entity_render_entries() {
+        if Some(eid) == live.world.camera_entity_id || !live_entity_on_fire(live, eid) {
+            continue;
+        }
+        if !entity_passes_render_gate(eye, pos, spec.width, spec.height, planes) {
+            continue;
+        }
+        out.push(megu_client_mesh::entity_aux_visuals::entity_flame_quads(
+            spec.width,
+            spec.height,
+            [pos[0] as f32, pos[1] as f32, pos[2] as f32],
+            billboard,
+            cells,
+        ));
+    }
+}
+
 /// `hsv_to_rgb` for `0..=1` float inputs.
 fn hsv_to_rgb_f32(h: f32, s: f32, v: f32) -> [f32; 3] {
     let i = (h * 6.0).floor() as i32;
@@ -18520,7 +18658,12 @@ mod tests {
         assert!(query.equipment.legs.is_none());
     }
 
-    fn window_test_add_entity(live: &mut LiveSession, eid: i32, entity_type: i32, pos: [f64; 3]) {
+    pub(super) fn window_test_add_entity(
+        live: &mut LiveSession,
+        eid: i32,
+        entity_type: i32,
+        pos: [f64; 3],
+    ) {
         use megu_client::protocol::{ClientPlayEvent, PlayEvent};
         live.apply_event(ClientPlayEvent::Play(PlayEvent::AddEntity {
             eid,
@@ -20433,5 +20576,118 @@ mod movement_wiring_tests {
             (diagonal[0].hypot(diagonal[2]) - 2.0).abs() < 1e-6,
             "a diagonal must keep the mount speed, got {diagonal:?}"
         );
+    }
+}
+
+/// `FIR-1`: vanilla draws a burning entity's flame billboards from the
+/// *dispatcher* pose, before the model. These tests drive the production
+/// selector and geometry (`live_entity_flame_meshes`) against a real
+/// `LiveSession`; the atlas cell and the light word are pinned in
+/// `tests/entity_flame_tests.rs`, where the artifact and the atlas packer are
+/// reachable without a world.
+#[cfg(test)]
+mod entity_flame_staging_tests {
+    use super::tests::window_test_add_entity;
+    use super::*;
+    use crate::live_session::LiveEntityMeta;
+    use megu_client_mesh::entity_aux_visuals::{entity_flame_quads, FlameBillboard, SpriteCell};
+
+    /// `minecraft:zombie`, 0.6 x 1.95 — tall enough for several sheets.
+    const ZOMBIE: i32 = 124;
+
+    fn cells() -> [SpriteCell; 2] {
+        // Stand-ins for the two `ModelBakery` cells; the production resolver that
+        // reads the artifact and the atlas is `entity_flame_sprite_cells`.
+        [[0.0, 0.0, 0.0625, 0.0625], [0.0625, 0.0, 0.0625, 0.0625]]
+    }
+
+    fn billboard() -> FlameBillboard {
+        FlameBillboard {
+            right: [1.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            forward: [0.0, 0.0, -1.0],
+        }
+    }
+
+    fn burning_session(eid: i32, flags: Option<u8>) -> (LiveSession, [f64; 3]) {
+        let mut live = LiveSession::offline_with_null_audio();
+        let pos = [0.0, 64.0, 0.0];
+        window_test_add_entity(&mut live, eid, ZOMBIE, pos);
+        if let Some(flags) = flags {
+            live.entity_metadata.insert(
+                eid,
+                LiveEntityMeta {
+                    flags: Some(flags),
+                    ..LiveEntityMeta::default()
+                },
+            );
+        }
+        (live, pos)
+    }
+
+    /// A burning mob the render gate kept gets `renderFlame`'s sheet stack, and
+    /// the same mob with the on-fire bit clear gets nothing — the whole
+    /// behaviour this pass adds.
+    #[test]
+    fn burning_entities_stage_vanilla_flame_sheets() {
+        let (live, pos) = burning_session(71, Some(0x01));
+        let spec = *live.entity_rig(71).expect("zombie rig");
+        let eye = [pos[0], pos[1] + 1.62, pos[2]];
+        let mut meshes = Vec::new();
+        live_entity_flame_meshes(&live, cells(), billboard(), eye, &[], &mut meshes);
+        assert_eq!(meshes.len(), 1, "one burning entity, one flame stack");
+        assert!(live_has_burning_entities(&live, eye, &[]));
+        let expected =
+            entity_flame_quads(spec.width, spec.height, [0.0, 64.0, 0.0], billboard(), cells());
+        assert_eq!(meshes[0].quads.len(), expected.quads.len());
+        assert!(
+            meshes[0].quads.len() >= 5,
+            "a 1.95-tall mob stacks several sheets, got {}",
+            meshes[0].quads.len()
+        );
+
+        let (clean, _) = burning_session(71, Some(0x00));
+        live_entity_flame_meshes(&clean, cells(), billboard(), eye, &[], &mut meshes);
+        assert!(meshes.is_empty(), "a mob that is not on fire has no flames");
+
+        let (unseen, _) = burning_session(71, None);
+        live_entity_flame_meshes(&unseen, cells(), billboard(), eye, &[], &mut meshes);
+        assert!(meshes.is_empty(), "no flags byte means no on-fire bit");
+    }
+
+    /// First person: the local player's own rig is not drawn, so its flames must
+    /// not be either.
+    #[test]
+    fn the_camera_entity_stages_no_flames() {
+        let (mut live, pos) = burning_session(72, Some(0x01));
+        let eye = [pos[0], pos[1] + 1.62, pos[2]];
+        live.world.camera_entity_id = Some(72);
+        let mut meshes = Vec::new();
+        live_entity_flame_meshes(&live, cells(), billboard(), eye, &[], &mut meshes);
+        assert!(meshes.is_empty());
+        assert!(!live_has_burning_entities(&live, eye, &[]));
+    }
+
+    /// The sheets face the camera, so the staged geometry tracks the frame's
+    /// basis instead of a cached world axis.
+    #[test]
+    fn flame_sheets_follow_the_frame_camera() {
+        let (live, pos) = burning_session(73, Some(0x01));
+        let eye = [pos[0], pos[1] + 1.62, pos[2]];
+        let mut meshes = Vec::new();
+        live_entity_flame_meshes(&live, cells(), billboard(), eye, &[], &mut meshes);
+        let facing_z = meshes[0].quads[0].positions;
+        // Yaw 90 degrees: `Camera` puts right on +Z and forward on -X.
+        let turned = FlameBillboard {
+            right: [0.0, 0.0, 1.0],
+            up: [0.0, 1.0, 0.0],
+            forward: [-1.0, 0.0, 0.0],
+        };
+        live_entity_flame_meshes(&live, cells(), turned, eye, &[], &mut meshes);
+        let facing_x = meshes[0].quads[0].positions;
+        assert_ne!(facing_z, facing_x, "the sheet must re-bake with the camera");
+        let span = |p: [[f32; 3]; 4], axis: usize| (p[1][axis] - p[0][axis]).abs();
+        assert!(span(facing_z, 0) > 0.1, "flat view spans camera right");
+        assert!(span(facing_x, 2) > 0.1, "turned view spans camera right (Z)");
     }
 }

@@ -3554,6 +3554,18 @@ fn push_lit_draw(
     offset
 }
 
+/// Append the per-draw uniform for vanilla's entity auxiliary lane
+/// (`params.z = 2` in the lit WGSL): the vertices carry raw `(block, sky)`
+/// light *and* keep the cutout atlas sample, which is how
+/// `EntityRenderDispatcher.renderFlame` draws flames with `setLight(240)`.
+fn push_aux_lit_draw(draws: &mut Vec<CompositeDrawUniforms>, view_proj: &Mat4) -> u32 {
+    let offset = push_lit_draw(draws, view_proj, COMPOSITE_IDENTITY, 1.0, 1.0, 0, 0.0, true);
+    if let Some(draw) = draws.last_mut() {
+        draw.params[2] = 2.0;
+    }
+    offset
+}
+
 fn ui_quad_wgsl(target_format: wgpu::TextureFormat) -> String {
     // Vertex colors and color textures are authored in sRGB. Blend in
     // linear space on sRGB attachments, which encode the result on write.
@@ -4144,6 +4156,12 @@ pub struct GpuRenderer {
     debug_line_vertices: Vec<DebugLineVertex>,
     entity_ber: Option<DynamicGeometryRing>,
     entity_ber_scratch: EntityBerGeometry,
+    /// Vanilla's entity auxiliary quads — the burning-body flame billboards
+    /// `EntityRenderDispatcher.renderFlame` emits — sample the **blocks**
+    /// atlas (`Sheets.cutoutBlockSheet`), so they cannot ride `entity_ber`'s
+    /// entity-atlas bind group. Own ring, own draw, same pass and pipeline.
+    entity_flame: Option<DynamicGeometryRing>,
+    entity_flame_scratch: EntityBerGeometry,
     particles: Option<DynamicGeometryRing>,
     particle_alphas: Vec<f32>,
     particle_vertex_scratch: Vec<TerrainVertex>,
@@ -5081,6 +5099,46 @@ fn append_dynamic_quad(
     }
     indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     true
+}
+
+/// Append vanilla's entity auxiliary quads — the burning-body flame sheets —
+/// to a `TerrainVertex` stream.
+///
+/// Positions arrive in world space (the billboards bake the camera basis) and
+/// UVs already in blocks-atlas space, so this only stamps albedo white and
+/// `fireVertex`'s fixed `setLight(240)` word into the flags byte the auxiliary
+/// draw mode reads as `(block 15, sky 0)`. Returns the number of quads appended;
+/// the [`MAX_DYNAMIC_QUADS`] ceiling drops the rest, exactly like the other
+/// dynamic lanes.
+pub fn append_entity_flame_quads(
+    vertices: &mut Vec<TerrainVertex>,
+    indices: &mut Vec<u32>,
+    meshes: &[&ExtrudedMesh],
+) -> usize {
+    let light = megu_client_mesh::entity_aux_visuals::ENTITY_FLAME_LIGHT_WORD;
+    let mut appended = 0usize;
+    'meshes: for mesh in meshes {
+        for quad in &mesh.quads {
+            if vertices.len() / 4 >= MAX_DYNAMIC_QUADS {
+                break 'meshes;
+            }
+            if !append_dynamic_quad(
+                vertices,
+                indices,
+                quad.positions,
+                quad.normal,
+                quad.uv,
+                [1.0; 3],
+            ) {
+                continue;
+            }
+            for vertex in vertices.iter_mut().rev().take(4) {
+                vertex.set_material_flags(light);
+            }
+            appended += 1;
+        }
+    }
+    appended
 }
 
 /// Vanilla entity/BER light brightness: the lightmap's `l / (4 - 3l)`
@@ -8635,6 +8693,32 @@ impl GpuRenderer {
         sprite_index_of(&self.composite.atlas.sprite_indices, name)
     }
 
+    /// Normalized `[u0, v0, u_scale, v_scale]` rect of one block-atlas sprite —
+    /// the same window `atlas_rects` hands the shaders, so a caller that has to
+    /// bake sprite UVs into a vertex stream (vanilla's entity flame billboards
+    /// sample the cutout block sheet by explicit UV) can do it against the
+    /// atlas that is actually uploaded.
+    pub fn block_atlas_sprite_rect(&self, name: &str) -> Option<[f32; 4]> {
+        let index = self.atlas_sprite_index(name)?;
+        self.composite
+            .atlas
+            .tiles
+            .get(index as usize)
+            .map(|tile| [tile.u0, tile.v0, tile.u_scale, tile.v_scale])
+    }
+
+    /// Animated frame count of one block-atlas sprite (`1` for a static sheet,
+    /// `None` when the atlas has no such sprite).
+    pub fn block_atlas_sprite_frames(&self, name: &str) -> Option<usize> {
+        let index = self.atlas_sprite_index(name)?;
+        self.composite
+            .atlas
+            .animated
+            .iter()
+            .find(|entry| entry.index == index)
+            .map_or(Some(1), |entry| Some(entry.animation.frames().len()))
+    }
+
     /// Replace the GPU atlas and its sprite rectangle table atomically.
     /// The caller supplies consecutive mip levels built from `PackedAtlas`.
     pub fn upload_block_atlas(
@@ -9718,6 +9802,13 @@ impl GpuRenderer {
                 vertices: Vec::with_capacity(MAX_DYNAMIC_QUADS * 4),
                 indices: Vec::with_capacity(MAX_DYNAMIC_QUADS * 6),
             },
+            entity_flame: None,
+            entity_flame_scratch: EntityBerGeometry {
+                lit_vertices: Vec::new(),
+                lit_indices: Vec::new(),
+                vertices: Vec::with_capacity(MAX_DYNAMIC_QUADS * 4),
+                indices: Vec::with_capacity(MAX_DYNAMIC_QUADS * 6),
+            },
             particles: None,
             particle_alphas: Vec::with_capacity(MAX_DYNAMIC_QUADS),
             particle_vertex_scratch: Vec::with_capacity(MAX_DYNAMIC_QUADS * 4),
@@ -10343,6 +10434,42 @@ impl GpuRenderer {
         self.dynamic_buffer_allocs += allocs;
         self.dynamic_ring_reuses += reuses;
         self.entity_ber_scratch = geometry;
+    }
+
+    /// Stage vanilla's entity auxiliary quads: the burning-body flame
+    /// billboards `EntityRenderDispatcher.renderFlame` emits before the model.
+    ///
+    /// The meshes are **world space** (the billboards bake the frame's camera
+    /// basis, exactly like vanilla's dispatcher pose, so nothing here can be
+    /// cached against an entity pose) and their UVs are already in block-atlas
+    /// space. Every vertex is stamped with vanilla's fixed
+    /// `setLight(240)` word and drawn on the cutout block sheet with the
+    /// light-map lane, which is what `renderFlame` asks the frame for.
+    pub fn set_entity_flame_quads(&mut self, meshes: &[&ExtrudedMesh]) {
+        let mut geometry = std::mem::take(&mut self.entity_flame_scratch);
+        // The scratch outlives the frame, so an empty list has to clear it —
+        // otherwise the last burning entity's sheets stay on the ring after it
+        // stops burning.
+        geometry.vertices.clear();
+        geometry.indices.clear();
+        append_entity_flame_quads(&mut geometry.vertices, &mut geometry.indices, meshes);
+        let (allocs, reuses) = stage_dynamic_geometry(
+            &self.ctx,
+            &mut self.entity_flame,
+            &geometry.vertices,
+            &geometry.indices,
+        );
+        self.dynamic_buffer_allocs += allocs;
+        self.dynamic_ring_reuses += reuses;
+        self.entity_flame_scratch = geometry;
+    }
+
+    /// Number of flame quads the last [`Self::set_entity_flame_quads`] staged
+    /// (`0` when nothing is burning, or when the pass failed closed).
+    pub fn staged_entity_flame_quads(&self) -> usize {
+        self.entity_flame
+            .as_ref()
+            .map_or(0, |ring| ring.index_count as usize / 6)
     }
 
     /// Upload a fixed-capacity rain/snow sheet through the existing
@@ -17552,6 +17679,22 @@ impl GpuRenderer {
         // Opaque entities and block entities.
         let entity_ber = &self.entity_ber;
         if self.lit_terrain.is_none() {
+            // Vanilla `EntityRenderDispatcher.render` runs `renderFlame`
+            // *before* the entity's own model: the flame sheets write depth
+            // first, so the body then draws over all but their silhouette
+            // edges and the stack above its head.
+            if let Some(mesh) = &self.entity_flame {
+                pass.set_pipeline(self.subworld_lit_pipeline(false));
+                pass.set_bind_group(0, &gpu.lit_frame_bg, &[]);
+                // `Sheets.cutoutBlockSheet()` — the blocks atlas, never the
+                // entity sheet the model below binds.
+                pass.set_bind_group(2, &gpu.env_bg, &[]);
+                let off = push_aux_lit_draw(draws, &target.view_proj);
+                pass.set_bind_group(1, &gpu.draw_bg, &[off]);
+                pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+            }
             if let Some(mesh) = entity_ber {
                 pass.set_pipeline(self.subworld_lit_pipeline(false));
                 pass.set_bind_group(0, &gpu.lit_frame_bg, &[]);

@@ -41,6 +41,11 @@ graphics lanes need, so production Rust never carries a hand-written table:
                        every vanilla enchantment effect carrying
                        `minecraft:crossbow_charge_time` (Quick Charge's per-level
                        reduction and operation)
+  model_materials      every `ModelBakery` static `Material`: the atlas field and the
+                       sprite name it wraps. These are the sheets the client's own
+                       renderers sample outside the model JSON pipeline (the entity
+                       flame billboards read `FIRE_0`/`FIRE_1` directly), so nothing
+                       else can resolve them
 
 Two derivation tiers, both reproducible from pinned inputs:
 
@@ -79,7 +84,7 @@ ASSET = ROOT / "assets/vanilla_graphics_facts_1211.json"
 PIN = ROOT / "tools/vanilla_graphics_facts.pin.json"
 BLOCKS_JSON = ROOT / "assets/blocks_1211.json"
 EXTRACTOR = "tools/vanilla_graphics_facts.py"
-EXTRACTOR_VERSION = 2
+EXTRACTOR_VERSION = 3
 SCHEMA_FORMAT = 1
 MC_VERSION = "1.21.1"
 CLIENT_JAR_SHA1 = "30c73b1c5da787909b2f73340419fdf13b9def88"
@@ -103,6 +108,9 @@ OBF = {
     "Foods": "cps",
     "CrossbowItem": "ctc",
     "LivingEntity": "btn",
+    "ModelBakery": "gss",
+    "Material": "gsq",
+    "ResourceLocation": "akr",
 }
 
 DEFAULT_JAR = Path(os.environ.get(
@@ -569,6 +577,74 @@ def mob_effect_entries(bytecode, mappings):
                 pending = (pending, mappings.named_field(*field))
     if not rows:
         fail("MobEffects static initializer yielded no effects")
+    return rows
+
+
+def field_type(operand):
+    """`// Field a:Lgsq;` -> `Lgsq;`. javap always prints the descriptor."""
+    match = re.search(r"// Field (?:[\w$]+\.)?[\w$]+:(\S+)$", operand)
+    return match.group(1) if match else None
+
+
+def model_materials(bytecode, mappings):
+    """`ModelBakery`'s static `Material` fields -> {key: {atlas, sprite}}.
+
+    These are the sheets the client's own renderers sample *outside* the model
+    JSON pipeline, so nothing else can resolve them: `EntityRenderDispatcher`
+    reads `FIRE_0`/`FIRE_1` directly to build an entity's flame billboards.
+    Every field is built by the same three-instruction sequence
+    (`getstatic` atlas, `ldc` sprite, `ResourceLocation.withDefaultNamespace`,
+    `new Material(...)`, `putstatic`), so a shifted shape fails here instead of
+    silently dropping a material.
+    """
+    owner = OBF["ModelBakery"]
+    material = OBF["Material"]
+    body = bytecode.methods(owner).get("static {}")
+    if body is None:
+        fail("ModelBakery has no static initializer")
+    factory = mappings.method_obf(OBF["ResourceLocation"], "withDefaultNamespace")
+    descriptor = f"(L{OBF['ResourceLocation']};L{OBF['ResourceLocation']};)V"
+    rows = {}
+    atlas = None
+    sprite = None
+    factory_call = None
+    built = None
+    for opcode, operand in body:
+        if opcode == "getstatic":
+            atlas = field_ref(operand, owner)
+        elif opcode in LOADS:
+            kind, value = constant(operand)
+            if kind == "string":
+                sprite = value
+        elif opcode == "invokestatic":
+            factory_call = method_ref(operand, owner)
+        elif opcode == "invokespecial":
+            build = constructor_ref(operand, owner)
+            if build is not None and build[0] == material:
+                if build[1] != descriptor:
+                    fail(f"ModelBakery material constructor is {build[1]}, expected {descriptor}")
+                if factory_call is None or factory_call[:2] != (OBF["ResourceLocation"], factory):
+                    fail(f"ModelBakery material sprite is not built by "
+                         f"ResourceLocation.withDefaultNamespace: {factory_call}")
+                if atlas is None or sprite is None:
+                    fail("ModelBakery material without an atlas and sprite pair")
+                built = (atlas, sprite)
+        elif opcode == "putstatic" and field_type(operand) == f"L{material};":
+            field = field_ref(operand, owner)
+            if field is None or field[0] != owner:
+                continue
+            if built is None:
+                fail(f"ModelBakery.{field[1]} is a Material not built in place")
+            atlas_owner, atlas_field = built[0]
+            key = mappings.named_field(owner, field[1]).lower()
+            rows[key] = {
+                "atlas": f"{simple(mappings.named_class(atlas_owner))}"
+                         f".{mappings.named_field(atlas_owner, atlas_field)}",
+                "sprite": built[1],
+            }
+            atlas = sprite = factory_call = built = None
+    if not rows:
+        fail("ModelBakery static initializer yielded no materials")
     return rows
 
 
@@ -1507,13 +1583,16 @@ DERIVATION = {
                 "getUseDuration/getUseAnimation bodies",
     "crossbow_charge_enchantments": "resource: data/minecraft/enchantment/*.json effects "
                                     "carrying minecraft:crossbow_charge_time",
+    "model_materials": "bytecode: ModelBakery.<clinit> static Material fields, each one's "
+                       "atlas field and the ResourceLocation.withDefaultNamespace sprite "
+                       "name it is constructed with",
 }
 
 
 # Sections that need the bytecode tier and therefore the pinned mappings input.
 BYTECODE_SECTIONS = ("mob_effects", "dyes", "dyed_entity_textures",
                      "redstone_wire_tint", "block_tint_providers", "block_tint_models",
-                     "item_use")
+                     "item_use", "model_materials")
 
 
 def block_registry_names():
@@ -1540,8 +1619,10 @@ def build(jar_path, mappings_path):
             "sprite ids they resolve to, sprite animations, fluid sprites, mob-effect "
             "icons, dye order, dyed entity textures, the redstone wire power tint, "
             "BlockColors registrations, per-block model tintindex data, the per-item "
-            "use duration and use animation the hand reads, and the enchantment "
-            "effects that rewrite the crossbow charge time. `derivation` names the "
+            "use duration and use animation the hand reads, the enchantment "
+            "effects that rewrite the crossbow charge time, and the ModelBakery "
+            "static Material sheets the client's own renderers sample outside the "
+            "model pipeline. `derivation` names the "
             "tier of every section: `resource` reads jar members only, `bytecode` "
             "disassembles the jar's classes with javap and resolves them through the "
             "pinned official mappings. Nothing here is copied from another "
@@ -1622,6 +1703,7 @@ def bytecode_sections(jar, payload, mappings, work):
     facts["block_tint_models"] = model_tint_blocks(
         jar, {block for row in providers for block in row["blocks"]})
     facts["item_use"] = item_use_facts(bytecode, mappings)
+    facts["model_materials"] = model_materials(bytecode, mappings)
     return facts
 
 
@@ -1674,6 +1756,13 @@ def validate(facts):
         fail("artifact does not carry 16 wire power colours")
     if len(facts["block_tint_providers"]) != 12:
         fail("artifact does not carry the 12 BlockColors registrations")
+    materials = facts["model_materials"]
+    for key in ("fire_0", "fire_1"):
+        if key not in materials:
+            fail(f"artifact model materials miss {key}")
+    for key, material in materials.items():
+        if not material["sprite"] or not material["atlas"]:
+            fail(f"artifact model material {key} carries no atlas/sprite pair")
     for sprite, animation in facts["animated_sprites"].items():
         if animation["frame_count"] < 1:
             fail(f"artifact animation {sprite} has no frames")

@@ -53,7 +53,7 @@ pub const CLIENT_JAR_SHA1: &str = "30c73b1c5da787909b2f73340419fdf13b9def88";
 /// Generator epoch this reader understands. The extractor bumps it when a
 /// section's shape changes, so an artifact from another epoch fails closed
 /// instead of being misread.
-pub const SUPPORTED_EXTRACTOR_VERSION: u64 = 2;
+pub const SUPPORTED_EXTRACTOR_VERSION: u64 = 3;
 /// The enchantment effect component that rewrites the crossbow charge time.
 const CROSSBOW_CHARGE_EFFECT: &str = "minecraft:crossbow_charge_time";
 
@@ -445,6 +445,21 @@ impl ItemUseFacts {
         (seconds.max(0.0) * 20.0).floor()
     }
 }
+/// One `ModelBakery` static `Material`: the atlas field it is built against and
+/// the sprite name it wraps.
+///
+/// These are the sheets vanilla's own renderers sample outside the model JSON
+/// pipeline — `EntityRenderDispatcher.renderFlame` reads `FIRE_0`/`FIRE_1`
+/// directly — so a renderer that needs one has no model file to resolve it
+/// from, and no business carrying the sprite path itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelMaterial {
+    /// The mapped static field the material's atlas comes from, e.g.
+    /// `TextureAtlas.LOCATION_BLOCKS`.
+    pub atlas: String,
+    /// The sprite name inside that atlas, e.g. `block/fire_0`.
+    pub sprite: String,
+}
 
 /// The parsed artifact.
 #[derive(Debug)]
@@ -459,6 +474,7 @@ pub struct VisualFacts {
     tint_providers: Vec<TintProvider>,
     tint_by_block: BTreeMap<String, usize>,
     item_use: ItemUseFacts,
+    model_materials: BTreeMap<String, ModelMaterial>,
 }
 
 impl VisualFacts {
@@ -525,6 +541,7 @@ impl VisualFacts {
             "block_tint_providers",
             "item_use",
             "crossbow_charge_enchantments",
+            "model_materials",
         ] {
             let named = derivation.iter().any(|(name, value)| {
                 name == section && value.as_str().is_some_and(|tier| !tier.is_empty())
@@ -549,6 +566,7 @@ impl VisualFacts {
             root.get("item_use").unwrap(),
             root.get("crossbow_charge_enchantments").unwrap(),
         )?;
+        let model_materials = parse_model_materials(root.get("model_materials").unwrap())?;
         Ok(Self {
             source,
             dyes,
@@ -560,6 +578,7 @@ impl VisualFacts {
             tint_providers,
             tint_by_block,
             item_use,
+            model_materials,
         })
     }
 
@@ -677,6 +696,19 @@ impl VisualFacts {
     /// How one block's tint resolves, or `None` when the jar registers none.
     pub fn tint_source(&self, block: &str) -> Option<TintSource> {
         self.tint_provider(block).map(TintProvider::source)
+    }
+
+    /// One `ModelBakery` static `Material`, keyed by the lowercased field name
+    /// the artifact emits (`"fire_0"` for `ModelBakery.FIRE_0`).
+    pub fn model_material(&self, name: &str) -> Option<&ModelMaterial> {
+        self.model_materials.get(name)
+    }
+
+    /// Every `ModelBakery` material the artifact carries.
+    pub fn model_materials(&self) -> impl Iterator<Item = (&str, &ModelMaterial)> {
+        self.model_materials
+            .iter()
+            .map(|(name, material)| (name.as_str(), material))
     }
 
     /// Every registration, sorted the way the extractor emits them.
@@ -820,6 +852,35 @@ fn parse_dyed_textures(
                 "dyed_entity_textures: no {required} textures"
             )));
         }
+    }
+    Ok(out)
+}
+
+fn parse_model_materials(
+    section: &JsonValue,
+) -> Result<BTreeMap<String, ModelMaterial>, FactsError> {
+    let entries = section
+        .as_object()
+        .ok_or_else(|| FactsError::new("model_materials: not an object"))?;
+    let mut out = BTreeMap::new();
+    for (name, body) in entries {
+        let atlas = string(body, "atlas")?;
+        let sprite = string(body, "sprite")?;
+        if atlas.is_empty() || sprite.is_empty() {
+            return Err(FactsError::new(format!(
+                "model_materials: {name} carries an empty atlas or sprite"
+            )));
+        }
+        out.insert(
+            name.clone(),
+            ModelMaterial {
+                atlas: atlas.to_owned(),
+                sprite: sprite.to_owned(),
+            },
+        );
+    }
+    if out.is_empty() {
+        return Err(FactsError::new("model_materials: no entries"));
     }
     Ok(out)
 }
@@ -1262,11 +1323,13 @@ pub(crate) mod test_fixture {
          \"dyed_entity_textures\":\"resource\",\"redstone_wire_tint\":\"bytecode\",\
          \"block_tint_providers\":\"bytecode\",\"item_use\":\"bytecode\",\
          \"crossbow_charge_enchantments\":\"resource\"}},\
+         \"block_tint_providers\":\"bytecode\",\"model_materials\":\"bytecode\"}},\
          \"dyes\":{{\"order\":[],\"entries\":[{}]}},\
          \"mob_effects\":{{\"entries\":[{}]}},\
          \"dyed_entity_textures\":{{\"bed\":{{\"pattern\":\"entity/bed/{{dye}}\",\"by_dye\":{{{}}}}},\
          \"shulker\":{{\"pattern\":\"entity/shulker/shulker_{{dye}}\",\"by_dye\":{{{}}}}}}},\
          \"redstone_wire_tint\":{{\"rgb\":[{}]}},\
+         \"model_materials\":{{\"sentry_fire_0\":{{\"atlas\":\"sentry:atlas\",\"sprite\":\"sentry/fire_0\"}}}},\
          \"block_tint_providers\":[\
          {{\"blocks\":[\"test_grass\",\"test_fern\"],\"kinds\":[\"grass\",\"grass_constant\"],\"constants\":[],\"tint_index_gate\":false,\"returns_missing\":false}},\
          {{\"blocks\":[\"test_lily\"],\"kinds\":[\"constant\"],\"constants\":[\"#FF71C35C\",\"#FF208030\"],\"tint_index_gate\":false,\"returns_missing\":false}},\
@@ -1338,6 +1401,24 @@ mod tests {
         assert_eq!(facts.effect_name(39), None);
         assert_eq!(facts.effect_ordinal("sentry_effect5"), Some(5));
         assert_eq!(facts.effect_sprites().count(), 39);
+    }
+
+    #[test]
+    fn model_materials_read_the_artifact() {
+        let facts = parsed();
+        let material = facts.model_material("sentry_fire_0").expect("sentinel material");
+        assert_eq!(material.atlas, "sentry:atlas");
+        assert_eq!(material.sprite, "sentry/fire_0");
+        assert_eq!(facts.model_material("fire_0"), None);
+        assert_eq!(facts.model_materials().count(), 1);
+        // The section is required, not optional: a document whose materials
+        // carry no sprite is a different artifact, not one whose entity passes
+        // fall back to a table.
+        let stripped = artifact().replace(
+            "\"sprite\":\"sentry/fire_0\"",
+            "\"sprite_unused\":\"sentry/fire_0\"",
+        );
+        assert!(VisualFacts::parse(&stripped, Path::new("x")).is_err());
     }
 
     #[test]
