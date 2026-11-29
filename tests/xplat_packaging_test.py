@@ -4,7 +4,8 @@
 
 Covers the BSD Vulkan unlock in client-gpu/Cargo.toml, the Alpine dynamic-musl
 client image, the Alpine/FreeBSD/Void packaging recipes, and the consistency
-between the release build matrix and the publish-verify target list.
+between the release build matrix (matrix-plan primary + opt-in extras), the
+package-macos universal step, and the publish-verify contract.
 """
 
 import re
@@ -28,16 +29,62 @@ OBSOLETE_LICENSE = " OR ".join(
 
 BSD_OSES = ("freebsd", "openbsd", "netbsd", "dragonfly")
 
+# The public release contract: four universal bundles plus the versioned
+# opt-in extras. matrix-plan primary targets feed these asset names.
+PUBLIC_BUNDLES = {
+    "linux-x64": "megu-linux-x64.tar.gz",
+    "linux-arm64": "megu-linux-arm64.tar.gz",
+    "windows-x64": "megu-windows-x64.zip",
+    "macos-universal": "megu-macos-universal.tar.gz",
+}
+MACOS_SLICES = ("macos-arm64", "macos-x86_64")
+EXTRA_TARGETS = (
+    "linux-x86_64-musl",
+    "linux-arm64-musl",
+    "linux-x86_64-musl-client",
+    "linux-arm64-musl-client",
+    "freebsd-x86_64",
+    "linux-riscv64",
+    "windows-arm64",
+)
+
 
 def workflow_text():
     return WORKFLOW.read_text(encoding="utf-8")
 
 
-def matrix_targets():
-    return re.findall(
-        r"(?m)^          - os: [\w.-]+\s*\n            target: ([\w-]+)",
+def job_text(name):
+    """Return the body of one top-level job without a YAML dependency."""
+    match = re.search(
+        rf"(?ms)^  {re.escape(name)}:\n(.*?)(?=^  [A-Za-z][\w-]*:|\Z)",
         workflow_text(),
     )
+    assert match is not None, f"job {name} not found"
+    return match.group(1)
+
+
+def matrix_plan_lists():
+    """Split matrix-plan's `primary`/`extras` Python lists into target names."""
+    plan = job_text("matrix-plan")
+    primary = re.search(r"primary = \[(.*?)\]", plan, re.S)
+    extras = re.search(r"extras = \[(.*?)\]", plan, re.S)
+    assert primary is not None and extras is not None
+    return (
+        re.findall(r'"target": "([\w-]+)"', primary.group(1)),
+        re.findall(r'"target": "([\w-]+)"', extras.group(1)),
+    )
+
+
+def publish_contract():
+    """Parse publish-release's `primary` asset map and `extras` tuple."""
+    publish = job_text("publish-release")
+    primary = re.search(r"primary = \{(.*?)\}", publish, re.S)
+    extras = re.search(r"extras = \((.*?)\)", publish, re.S)
+    assert primary is not None and extras is not None
+    bundles = dict(
+        re.findall(r"'([\w-]+)': '([\w.-]+)'", primary.group(1))
+    )
+    return bundles, re.findall(r"'([\w-]+)'", extras.group(1))
 
 
 class ClientGpuBsdVulkanTest(unittest.TestCase):
@@ -138,31 +185,81 @@ class PackagingRecipesTest(unittest.TestCase):
 
 
 class ReleaseMatrixConsistencyTest(unittest.TestCase):
-    def test_matrix_targets_match_publish_verify_tuple(self):
-        built = matrix_targets()
-        publish = re.search(
-            r"targets = \(([^)]*)\)",
-            workflow_text().split("publish-release:", 1)[1],
+    def test_matrix_plan_primary_and_extras_match_contract(self):
+        primary, extras = matrix_plan_lists()
+        # Five always-on lanes: the three single-target universals plus the
+        # two macOS slices that package-macos lipo-combines.
+        self.assertEqual(
+            set(primary),
+            {"linux-x64", "linux-arm64", "windows-x64"} | set(MACOS_SLICES),
         )
-        self.assertIsNotNone(publish)
-        published = set(re.findall(r"'([\w-]+)'", publish.group(1)))
-        self.assertEqual(set(built), published)
-        self.assertEqual(len(built), len(published))
+        self.assertEqual(len(primary), 5)
+        self.assertEqual(set(extras), set(EXTRA_TARGETS))
+        self.assertEqual(len(extras), 7)
+        self.assertFalse(set(primary) & set(extras))
+
+    def test_publish_maps_primary_to_four_universal_bundles(self):
+        bundles, published_extras = publish_contract()
+        self.assertEqual(bundles, PUBLIC_BUNDLES)
+        self.assertEqual(set(published_extras), set(EXTRA_TARGETS))
+
+    def test_every_matrix_target_is_accounted_for_in_publish(self):
+        primary, extras = matrix_plan_lists()
+        bundles, published_extras = publish_contract()
+        # Non-macOS primary lanes publish under their own target label;
+        # the two macOS slices publish only as macos-universal.
+        expected_primary = (
+            set(primary) - set(MACOS_SLICES)
+        ) | {"macos-universal"}
+        self.assertEqual(set(bundles), expected_primary)
+        self.assertEqual(set(published_extras), set(extras))
+
+    def test_include_extra_targets_is_dispatch_only_and_default_off(self):
+        text = workflow_text()
+        self.assertIn("include_extra_targets:", text)
+        self.assertIn("type: boolean", text)
+        self.assertRegex(
+            text,
+            r"include_extra_targets:\s*\n"
+            r"\s+description:[^\n]*\n"
+            r"\s+type: boolean\s*\n"
+            r"\s+default: false",
+        )
+        self.assertIn("inputs.include_extra_targets", text)
+        self.assertIn('os.environ.get("INCLUDE_EXTRA") == "true"', text)
+        # Tag pushes can never smuggle extras in: the gate requires a
+        # workflow_dispatch event AND the explicit input.
+        self.assertIn(
+            "github.event_name == 'workflow_dispatch'", text)
+
+    def test_package_macos_produces_the_universal_artifact(self):
+        macos = job_text("package-macos")
+        self.assertIn("lipo -create", macos)
+        self.assertIn("--target macos-universal", macos)
+        self.assertIn("release-macos-universal", macos)
+        # The publish job consumes the universal artifact folder.
+        publish = job_text("publish-release")
+        self.assertIn("'macos-universal'", publish)
+        self.assertNotIn("'macos-arm64'", publish)
+        self.assertNotIn("'macos-x86_64'", publish)
 
     def test_every_target_name_matches_release_bundle_label(self):
         # tools/release_bundle.py::_NAME_RE gates artifact labels.
         name_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+~-]*$")
-        for target in matrix_targets():
+        primary, extras = matrix_plan_lists()
+        for target in primary + extras:
             with self.subTest(target=target):
                 self.assertRegex(target, name_re)
                 self.assertNotIn("..", target)
 
     def test_new_lane_kinds_are_wired_to_toolchain_steps(self):
         text = workflow_text()
+        build = job_text("build-matrix")
+        plan = job_text("matrix-plan")
         for kind in ("musl-client", "bsd", "riscv"):
             with self.subTest(kind=kind):
-                self.assertIn(f"kind: {kind}", text)
-                self.assertIn(f"if: matrix.kind == '{kind}'", text)
+                self.assertIn(f'"kind": "{kind}"', plan)
+                self.assertIn(f"if: matrix.kind == '{kind}'", build)
         # The musl-client lanes must never hit the +crt-static host path:
         # their step runs docker build, not cargo/musl-gcc on the runner.
         step = re.search(
@@ -175,11 +272,16 @@ class ReleaseMatrixConsistencyTest(unittest.TestCase):
         self.assertNotIn("cargo build", block)
         self.assertNotIn("musl-tools", block)
 
-    def test_platform_doc_lists_every_release_target(self):
+    def test_platform_doc_lists_every_extra_target(self):
+        # PLATFORMS.md documents the narrow opt-in lanes; the four
+        # universal bundle asset names are the publish contract pinned
+        # above.
         text = NEW_DOCS.read_text(encoding="utf-8")
-        for target in matrix_targets():
+        for target in EXTRA_TARGETS:
             with self.subTest(target=target):
                 self.assertIn(target, text)
+        self.assertIn("megu-client-gpu", text)
+        self.assertIn("megu-installer", text)
 
 
 if __name__ == "__main__":

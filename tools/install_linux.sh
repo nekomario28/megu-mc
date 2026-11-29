@@ -9,7 +9,9 @@
 #   sh tools/install_linux.sh [client|prism|server --dir <path>|uninstall|--binaries-only]
 #
 # Environment:
-#   MEGU_TARGET         Override the detected release target (e.g. linux-x86_64-musl)
+#   MEGU_TARGET         Override the detected release target: linux-x64 or
+#                       linux-arm64 for the universal bundles, or an opt-in
+#                       extra lane such as linux-x86_64-musl
 #   MEGU_VERSION        Release tag to install (default: v0.1.0-beta.2)
 #   MEGU_GITHUB_REPO    owner/repo override (default: nekomario28/megu-mc)
 #   MEGU_RELEASE_BASE_URL  Full base URL override for mirrors
@@ -70,17 +72,17 @@ ARCH="$(uname -m)"
 if [ -n "${MEGU_TARGET:-}" ]; then
     TARGET="$MEGU_TARGET"
 else
-    LIBC="gnu"
-    if is_musl; then LIBC="musl"; fi
     case "$ARCH" in
-        x86_64|amd64)
-            if [ "$LIBC" = "musl" ]; then TARGET="linux-x86_64-musl"; else TARGET="linux-x86_64"; fi
-            ;;
-        aarch64|arm64)
-            if [ "$LIBC" = "musl" ]; then TARGET="linux-arm64-musl"; else TARGET="linux-arm64"; fi
-            ;;
-        *) die "unsupported Linux architecture: $ARCH (supported: x86_64/amd64 -> linux-x86_64 or linux-x86_64-musl, aarch64/arm64 -> linux-arm64 or linux-arm64-musl; override with MEGU_TARGET)" ;;
+        x86_64|amd64) TARGET="linux-x64" ;;
+        aarch64|arm64) TARGET="linux-arm64" ;;
+        *) die "unsupported Linux architecture: $ARCH (supported: x86_64/amd64 -> linux-x64, aarch64/arm64 -> linux-arm64; musl and other extra lanes via MEGU_TARGET, e.g. linux-x86_64-musl)" ;;
     esac
+    # The universal bundles are glibc builds; musl hosts must opt into the
+    # extra lanes explicitly (those assets only exist on releases cut with
+    # include_extra_targets).
+    if is_musl; then
+        die "musl libc detected: the universal linux-x64/linux-arm64 bundles are glibc builds and will not run here; set MEGU_TARGET to a musl lane (linux-x86_64-musl or linux-arm64-musl) on a release published with include_extra_targets"
+    fi
 fi
 
 CLIENT_TARGET=""
@@ -89,8 +91,19 @@ case "$TARGET" in
     *-musl-client)
         die "MEGU_TARGET must be the server target (linux-*-musl), not the client-only target ($TARGET); the installer downloads both halves itself"
         ;;
+    linux-x64|linux-arm64)
+        # The four public bundles use versionless asset names, but the
+        # tarball still extracts to megu-<version>-<target>/.
+        ARCHIVE="megu-${TARGET}.tar.gz"
+        ;;
     *-musl)
         CLIENT_TARGET="${TARGET}-client"
+        CLIENT_ARCHIVE="megu-${VERSION}-${CLIENT_TARGET}.tar.gz"
+        ARCHIVE="megu-${VERSION}-${TARGET}.tar.gz"
+        ;;
+    *)
+        # Opt-in extra lanes keep the versioned per-target asset names.
+        ARCHIVE="megu-${VERSION}-${TARGET}.tar.gz"
         ;;
 esac
 
@@ -102,23 +115,25 @@ need_cmd awk
 need_cmd sha256sum
 need_cmd mktemp
 
-ARCHIVE="megu-${VERSION}-${TARGET}.tar.gz"
-if [ -n "$CLIENT_TARGET" ]; then
-    CLIENT_ARCHIVE="megu-${VERSION}-${CLIENT_TARGET}.tar.gz"
-fi
 JAR="megu-bootstrapper.jar"
-SUMS="SHA256SUMS-all.txt"
+SUMS="SHA256SUMS.txt"
 BASE_URL="${MEGU_RELEASE_BASE_URL:-https://github.com/${REPO}/releases/download/${VERSION}}"
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/megu-install.XXXXXXXX")"
 cleanup() {
-    rm -f "$WORK/$ARCHIVE" "$WORK/$CLIENT_ARCHIVE" "$WORK/$JAR" "$WORK/$SUMS" "$WORK/check.sums" 2>/dev/null || true
+    rm -f "$WORK/$ARCHIVE" "$WORK/$CLIENT_ARCHIVE" "$WORK/$JAR" \
+        "$WORK/SHA256SUMS.txt" "$WORK/SHA256SUMS-all.txt" "$WORK/check.sums" 2>/dev/null || true
     rmdir "$WORK" 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM
 
 say "Downloading Megu ${VERSION} (${TARGET}) from ${BASE_URL} ..."
-http_get "${BASE_URL}/${SUMS}" "${WORK}/${SUMS}" || die "download failed: ${BASE_URL}/${SUMS}"
+if ! http_get "${BASE_URL}/${SUMS}" "${WORK}/${SUMS}"; then
+    # Older releases only published the SHA256SUMS-all.txt alias.
+    SUMS="SHA256SUMS-all.txt"
+    http_get "${BASE_URL}/${SUMS}" "${WORK}/${SUMS}" \
+        || die "download failed: ${BASE_URL}/${SUMS}"
+fi
 http_get "${BASE_URL}/${ARCHIVE}" "${WORK}/${ARCHIVE}" || die "download failed: ${BASE_URL}/${ARCHIVE}"
 if [ -n "$CLIENT_ARCHIVE" ]; then
     http_get "${BASE_URL}/${CLIENT_ARCHIVE}" "${WORK}/${CLIENT_ARCHIVE}" || die "download failed: ${BASE_URL}/${CLIENT_ARCHIVE}"

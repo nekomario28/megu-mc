@@ -9,7 +9,38 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/release.yml"
 TOOLCHAIN = ROOT / "rust-toolchain.toml"
-REQUIRED_JOBS = {"preflight", "build-matrix", "docker-check", "publish-release"}
+REQUIRED_JOBS = {
+    "preflight", "matrix-plan", "build-matrix", "package-macos",
+    "docker-check", "publish-release",
+}
+# matrix-plan `primary`: the lanes that always build. The two macOS slices
+# are lipo-combined into the single published megu-macos-universal bundle.
+PRIMARY_MATRIX = (
+    ("ubuntu-22.04", "linux-x64"),
+    ("ubuntu-22.04-arm", "linux-arm64"),
+    ("windows-latest", "windows-x64"),
+    ("macos-latest", "macos-arm64"),
+    ("macos-latest", "macos-x86_64"),
+)
+# matrix-plan `extras`: only built when workflow_dispatch sets
+# include_extra_targets=true; tag releases never see them.
+EXTRA_MATRIX = (
+    ("ubuntu-22.04", "linux-x86_64-musl"),
+    ("ubuntu-22.04-arm", "linux-arm64-musl"),
+    ("ubuntu-22.04", "linux-x86_64-musl-client"),
+    ("ubuntu-22.04-arm", "linux-arm64-musl-client"),
+    ("ubuntu-22.04", "freebsd-x86_64"),
+    ("ubuntu-22.04", "linux-riscv64"),
+    ("windows-11-arm", "windows-arm64"),
+)
+# The four universal bundles every release publishes, mapped from the
+# build-matrix/package-macos artifact target to the public asset name.
+PUBLIC_BUNDLES = {
+    "linux-x64": "megu-linux-x64.tar.gz",
+    "linux-arm64": "megu-linux-arm64.tar.gz",
+    "windows-x64": "megu-windows-x64.zip",
+    "macos-universal": "megu-macos-universal.tar.gz",
+}
 # The full desktop+server lanes ship exactly these three end-user binaries.
 BINARIES = ("megu", "megu-client-gpu", "megu-installer")
 # Internal/companion tools stay source-buildable but must not be built,
@@ -51,6 +82,14 @@ class ReleaseWorkflowTest(unittest.TestCase):
         self.assertRegex(events, r"(?m)^        required: true\s*$")
         self.assertRegex(events, r"(?m)^      draft:\s*$")
         self.assertRegex(events, r"(?m)^        default: true\s*$")
+        # Extra lanes are strictly opt-in: default false, boolean input.
+        self.assertRegex(
+            events,
+            r"(?m)^      include_extra_targets:\s*\n"
+            r"        description:[^\n]*\n"
+            r"        type: boolean\s*\n"
+            r"        default: false\s*$",
+        )
 
     def test_least_privilege_and_checkout_safety(self):
         self.assertRegex(self.top["permissions"], r"(?m)^  contents: read\s*$")
@@ -65,7 +104,7 @@ class ReleaseWorkflowTest(unittest.TestCase):
             r"        with:\s*\n          persist-credentials: false\s*$",
             self.workflow,
         )
-        self.assertEqual(len(checkout), 4)
+        self.assertEqual(len(checkout), 5)
         self.assertEqual(len(protected), len(checkout))
 
     def test_all_actions_are_pinned_to_full_commit(self):
@@ -99,27 +138,43 @@ class ReleaseWorkflowTest(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertIn(command, preflight)
         self.assertIn("python3 tests/release_workflow_test.py", preflight)
+        self.assertIn("python3 tests/xplat_packaging_test.py", preflight)
         self.assertIn("docker build -f docker/Dockerfile .", self.jobs["docker-check"])
 
-    def test_platform_matrix_builds_every_binary(self):
+    def test_matrix_plan_splits_primary_and_opt_in_extra_targets(self):
+        plan = self.jobs["matrix-plan"]
+        self.assertRegex(plan, r"(?m)^    needs: preflight\s*$")
+        self.assertIn("include: ${{ steps.plan.outputs.include }}", plan)
+        # The opt-in gate: extras join the matrix only on a
+        # workflow_dispatch run that explicitly sets include_extra_targets.
+        self.assertIn(
+            "INCLUDE_EXTRA: ${{ github.event_name == 'workflow_dispatch'"
+            " && inputs.include_extra_targets || 'false' }}",
+            plan,
+        )
+        self.assertIn(
+            'include = primary + (extras if os.environ.get("INCLUDE_EXTRA")'
+            ' == "true" else [])',
+            plan,
+        )
+        for os_name, target in PRIMARY_MATRIX:
+            with self.subTest(primary=target):
+                self.assertIn(
+                    f'"os": "{os_name}", "target": "{target}"', plan)
+        for os_name, target in EXTRA_MATRIX:
+            with self.subTest(extra=target):
+                self.assertIn(
+                    f'"os": "{os_name}", "target": "{target}"', plan)
+        # Exactly five always-on lanes and seven opt-in extras.
+        self.assertEqual(len(re.findall(r'"target": "', plan.split("extras = [")[0])), 5)
+        self.assertEqual(len(re.findall(r'"target": "', plan.split("extras = [")[1])), 7)
+
+    def test_build_matrix_consumes_plan_and_builds_every_binary(self):
         job = self.jobs["build-matrix"]
-        self.assertRegex(job, r"(?m)^    needs: preflight\s*$")
-        for runner, target in (
-            ("ubuntu-22.04", "linux-x86_64"),
-            ("ubuntu-22.04", "linux-x86_64-musl"),
-            ("ubuntu-22.04-arm", "linux-arm64"),
-            ("ubuntu-22.04-arm", "linux-arm64-musl"),
-            ("ubuntu-22.04", "linux-x86_64-musl-client"),
-            ("ubuntu-22.04-arm", "linux-arm64-musl-client"),
-            ("ubuntu-22.04", "freebsd-x86_64"),
-            ("ubuntu-22.04", "linux-riscv64"),
-            ("macos-latest", "macos-arm64"),
-            ("macos-latest", "macos-x86_64"),
-            ("windows-latest", "windows-x86_64"),
-            ("windows-11-arm", "windows-arm64"),
-        ):
-            self.assertIn(f"- os: {runner}\n            target: {target}", job)
-        self.assertEqual(len(re.findall(r"(?m)^          - os:", job)), 12)
+        self.assertRegex(job, r"(?m)^    needs: \[preflight, matrix-plan\]\s*$")
+        self.assertIn(
+            "include: ${{ fromJSON(needs.matrix-plan.outputs.include) }}", job)
+        self.assertIn("runs-on: ${{ matrix.os }}", job)
         for manifest in ("server-files/Cargo.toml", "client-gpu/Cargo.toml"):
             self.assertIn(manifest, job)
         # The dropped companion crates must not be built for release.
@@ -158,12 +213,13 @@ class ReleaseWorkflowTest(unittest.TestCase):
 
     def test_musl_static_targets_build_server_and_installer(self):
         job = self.jobs["build-matrix"]
+        plan = self.jobs["matrix-plan"]
         self.assertIn("rustup target add", job)
         self.assertIn("musl-tools", job)
         self.assertIn("musl-gcc", job)
         self.assertIn("linux-musl-gcc", job)
-        self.assertIn("x86_64-unknown-linux-musl", job)
-        self.assertIn("aarch64-unknown-linux-musl", job)
+        self.assertIn("x86_64-unknown-linux-musl", plan)
+        self.assertIn("aarch64-unknown-linux-musl", plan)
         # The musl toolchain step must not run on non-Ubuntu runners.
         self.assertIn("if: matrix.kind == 'musl'", job)
         self.assertIn("if: matrix.kind == 'cross'", job)
@@ -180,15 +236,20 @@ class ReleaseWorkflowTest(unittest.TestCase):
         )
         self.assertIn('server-files/target/$RUST_TARGET/release/megu-installer$suffix', job)
         self.assertIn('target/$RUST_TARGET/release/megu$suffix', job)
-        # glibc runners moved to the 2.35 baseline for Debian 12+ compatibility.
-        self.assertNotIn("ubuntu-latest\n            target: linux", job)
-        self.assertNotIn("ubuntu-24.04-arm", job)
+        # glibc runners stay on the 2.35 baseline (Ubuntu 22.04) for
+        # Debian 12+ compatibility; the plan never uses ubuntu-latest for
+        # Linux lanes.
+        self.assertIn('"os": "ubuntu-22.04", "target": "linux-x64"', plan)
+        self.assertIn('"os": "ubuntu-22.04-arm", "target": "linux-arm64"', plan)
+        self.assertNotIn('"os": "ubuntu-latest"', plan)
+        self.assertNotIn("ubuntu-24.04", plan)
 
-    def test_xplat_server_and_musl_client_lanes(self):
+    def test_xplat_server_and_musl_client_lanes_are_opt_in_extras(self):
+        plan = self.jobs["matrix-plan"]
         job = self.jobs["build-matrix"]
         # Dynamic-musl GPU client: dedicated container step, never the host
         # musl-gcc path (that one must stay +crt-static for `FROM scratch`).
-        self.assertIn("kind: musl-client", job)
+        self.assertIn('"kind": "musl-client"', plan)
         self.assertIn("if: matrix.kind == 'musl-client'", job)
         self.assertIn("-f packaging/docker/Dockerfile.alpine-client", job)
         self.assertIn('--build-arg RUST_TARGET="$RUST_TARGET"', job)
@@ -196,9 +257,9 @@ class ReleaseWorkflowTest(unittest.TestCase):
         self.assertIn('readelf -l dist-bin/megu-client-gpu | grep -q', job)
         # FreeBSD server: clang+lld against a checksum-pinned base.txz
         # sysroot — every input is first-party, no third-party VM action.
-        self.assertIn("kind: bsd", job)
+        self.assertIn('"kind": "bsd"', plan)
         self.assertIn("if: matrix.kind == 'bsd'", job)
-        self.assertIn("x86_64-unknown-freebsd", job)
+        self.assertIn("x86_64-unknown-freebsd", plan)
         self.assertIn("base.txz", job)
         self.assertIn("sha256sum -c -", job)
         self.assertIn(
@@ -206,10 +267,10 @@ class ReleaseWorkflowTest(unittest.TestCase):
         self.assertIn("CC_x86_64_unknown_freebsd=clang", job)
         self.assertIn("--sysroot=$FREEBSD_SYSROOT", job)
         # RISC-V 64 server: Ubuntu gcc-riscv64-linux-gnu cross toolchain.
-        self.assertIn("kind: riscv", job)
+        self.assertIn('"kind": "riscv"', plan)
         self.assertIn("if: matrix.kind == 'riscv'", job)
         self.assertIn("gcc-riscv64-linux-gnu", job)
-        self.assertIn("riscv64gc-unknown-linux-gnu", job)
+        self.assertIn("riscv64gc-unknown-linux-gnu", plan)
         self.assertIn(
             "CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER="
             "riscv64-linux-gnu-gcc",
@@ -223,21 +284,50 @@ class ReleaseWorkflowTest(unittest.TestCase):
             ' || "$MATRIX_KIND" == riscv',
             job,
         )
+        # Every xplat lane lives in the opt-in extras list, never primary.
+        primary_section = plan.split("extras = [")[0]
+        for target in (
+            "linux-x86_64-musl", "linux-arm64-musl",
+            "linux-x86_64-musl-client", "linux-arm64-musl-client",
+            "freebsd-x86_64", "linux-riscv64", "windows-arm64",
+        ):
+            self.assertNotIn(f'"target": "{target}"', primary_section)
+
+    def test_package_macos_lipoes_slices_into_universal_bundle(self):
+        job = self.jobs["package-macos"]
+        self.assertRegex(job, r"(?m)^    needs: \[preflight, build-matrix\]\s*$")
+        self.assertIn("runs-on: macos-latest", job)
+        self.assertIn("pattern: release-macos-*", job)
+        self.assertIn("lipo -create", job)
+        self.assertIn("--target macos-universal", job)
+        self.assertIn("megu-$RELEASE_VERSION-macos-universal.tar.gz", job)
+        self.assertIn("release-macos-universal", job)
+        # Both slices feed the universal archive; neither is published raw.
+        self.assertIn("for slice in arm64 x86_64", job)
+        self.assertIn("release-macos-$slice", job)
+        self.assertIn("megu-$RELEASE_VERSION-macos-$slice.tar.gz", job)
+        self.assertIn("tools/release_bundle.py verify", job)
 
     def test_macos_deployment_target_and_extended_platforms(self):
         job = self.jobs["build-matrix"]
+        plan = self.jobs["matrix-plan"]
         # macOS binaries must target macOS 11 Big Sur or dyld refuses them
         # on anything older than the runner's SDK default.
         self.assertIn('MACOSX_DEPLOYMENT_TARGET: "11.0"', job)
-        self.assertIn("x86_64-apple-darwin", job)
-        self.assertIn("target: macos-x86_64", job)
-        self.assertIn("target: windows-arm64", job)
-        self.assertIn("windows-11-arm", job)
+        self.assertIn('"rust_target": "x86_64-apple-darwin"', plan)
+        self.assertIn('"target": "macos-x86_64"', plan)
+        self.assertIn('"target": "macos-arm64"', plan)
+        self.assertIn('"target": "windows-arm64"', plan)
+        self.assertIn('"os": "windows-11-arm"', plan)
         # The cross-compiled x86_64 probe cannot run on an ARM64 runner.
         self.assertIn('RUNNER_ARCH" != "X64', job)
         publish = self.jobs["publish-release"]
-        for target in ("macos-x86_64", "windows-arm64"):
-            self.assertIn(target, publish)
+        # windows-arm64 ships as an opt-in extra; the raw macOS slices are
+        # intermediates — only the lipo'd macos-universal bundle publishes.
+        self.assertIn("'windows-arm64'", publish)
+        self.assertIn("'macos-universal'", publish)
+        self.assertNotIn("'macos-x86_64'", publish)
+        self.assertNotIn("'macos-arm64'", publish)
 
     def test_publish_release_includes_bootstrapper_prism_integrated_mod_and_sbom(self):
         job = self.jobs["publish-release"]
@@ -281,33 +371,25 @@ class ReleaseWorkflowTest(unittest.TestCase):
 
     def test_publishing_checksums_and_release_flags(self):
         job = self.jobs["publish-release"]
-        self.assertIn("needs: [preflight, build-matrix, docker-check]", job)
+        self.assertIn(
+            "needs: [preflight, build-matrix, package-macos, docker-check]", job)
         self.assertIn("pattern: release-*", job)
+        # The four universal bundles map build targets to public asset names.
+        for target, asset in PUBLIC_BUNDLES.items():
+            with self.subTest(bundle=asset):
+                self.assertIn(f"'{target}': '{asset}'", job)
+        # Opt-in extras keep versioned per-target tarballs.
         self.assertIn(
-            "targets = ('linux-x86_64', 'linux-x86_64-musl', 'linux-arm64',",
-            job,
-        )
+            "'linux-x86_64-musl', 'linux-arm64-musl',", job)
         self.assertIn(
-            "'linux-arm64-musl', 'linux-x86_64-musl-client',",
-            job,
-        )
+            "'linux-x86_64-musl-client', 'linux-arm64-musl-client',", job)
         self.assertIn(
-            "'linux-arm64-musl-client', 'freebsd-x86_64',",
-            job,
-        )
-        self.assertIn(
-            "'linux-riscv64', 'macos-arm64', 'macos-x86_64',",
-            job,
-        )
-        self.assertIn(
-            "'windows-x86_64', 'windows-arm64')",
-            job,
-        )
+            "'freebsd-x86_64', 'linux-riscv64', 'windows-arm64',", job)
         for target in (
-            "linux-x86_64", "linux-x86_64-musl", "linux-arm64", "linux-arm64-musl",
+            "linux-x64", "linux-arm64", "windows-x64", "macos-universal",
+            "linux-x86_64-musl", "linux-arm64-musl",
             "linux-x86_64-musl-client", "linux-arm64-musl-client",
-            "freebsd-x86_64", "linux-riscv64",
-            "macos-arm64", "macos-x86_64", "windows-x86_64", "windows-arm64",
+            "freebsd-x86_64", "linux-riscv64", "windows-arm64",
         ):
             self.assertIn(f"'{target}'", job)
         self.assertIn(
@@ -320,18 +402,28 @@ class ReleaseWorkflowTest(unittest.TestCase):
         self.assertIn("target.endswith('-musl-client')", job)
         self.assertIn("target.endswith('-musl')", job)
         self.assertIn("tools/release_bundle.py', 'verify'", job)
+        # Windows ships a real zip: the verified tarball is repacked
+        # member-for-member under the public asset name.
+        self.assertIn("megu-windows-x64.zip", job)
+        self.assertIn("zipfile.ZipFile", job)
+        self.assertIn("startswith(b'PK')", job)
         # Every archive is still verified against its per-target
         # release-manifest.json, but only one aggregated manifest is
-        # published — the twelve release-manifest-<target>.json files must
-        # never reach dist/publish.
+        # published — the per-target release-manifest-<target>.json files
+        # must never reach dist/publish.
         self.assertIn("'release-manifest.json'", job)
         self.assertIn("manifests[target] = metadata", job)
         self.assertIn(
-            'f\'megu-{os.environ["RELEASE_VERSION"]}-release-manifest.json\'',
+            "'megu-{version}-release-manifest.json'",
             job,
         )
         self.assertNotIn("release-manifest-{target}", job)
-        self.assertNotIn("release-manifest-{", job)
+        self.assertNotIn("release-manifest-{}", job)
+        # Missing extra-lane folders are skipped, not fatal: they only run
+        # on opt-in dispatches.
+        self.assertIn("if not folder.is_dir():", job)
+        self.assertIn("continue", job)
+        self.assertIn("SHA256SUMS.txt", job)
         self.assertIn("SHA256SUMS-all.txt", job)
         self.assertIn("--verify-tag", job)
         self.assertIn("--target", job)

@@ -19,6 +19,10 @@ ROOT = Path(__file__).resolve().parents[1]
 INSTALLER = ROOT / "tools" / "install_linux.sh"
 VERSION = "v0.1.0-beta.2"
 
+# The four universal bundles publish under versionless asset names; every
+# opt-in extra lane keeps the versioned per-target name.
+UNIFIED_TARGETS = ("linux-x64", "linux-arm64")
+
 # Real tools the script may invoke before it dies on the (failing) fake
 # download; resolved from the usual binary directories at probe time.
 REAL_TOOLS = (
@@ -61,7 +65,7 @@ if [ -n "${FIXTURE_DIR:-}" ] && [ -f "${FIXTURE_DIR}/${url##*/}" ]; then
     cp "${FIXTURE_DIR}/${url##*/}" "$out" && exit 0
 fi
 case "$url" in
-    *SHA256SUMS-all.txt)
+    *SHA256SUMS*.txt)
         printf '0000000000000000000000000000000000000000000000000000000000000000  megu-bootstrapper.jar\\n' > "$out"
         ;;
     *)
@@ -93,7 +97,7 @@ if [ -n "${FIXTURE_DIR:-}" ] && [ -f "${FIXTURE_DIR}/${url##*/}" ]; then
     cp "${FIXTURE_DIR}/${url##*/}" "$out" && exit 0
 fi
 case "$url" in
-    *SHA256SUMS-all.txt)
+    *SHA256SUMS*.txt)
         printf '0000000000000000000000000000000000000000000000000000000000000000  megu-bootstrapper.jar\\n' > "$out"
         ;;
     *)
@@ -112,19 +116,27 @@ def _link_real_tools(bin_dir):
                 break
 
 
+def _asset_name(target):
+    if target in UNIFIED_TARGETS:
+        return f"megu-{target}.tar.gz"
+    return f"megu-{VERSION}-{target}.tar.gz"
+
+
 def _release_url(target):
     return (
         "https://github.com/nekomario28/megu-mc/releases/download/"
-        f"{VERSION}/megu-{VERSION}-{target}.tar.gz"
+        f"{VERSION}/{_asset_name(target)}"
     )
 
 
 def _write_release_fixture(fixture_dir, target, binaries):
-    """Write a fake release under `fixture_dir`: a `megu-<ver>-<target>`
-    bundle tarball containing `binaries` (name/body/mode triples), a fake
-    bootstrapper JAR, and a SHA256SUMS-all.txt with *real* digests so the
+    """Write a fake release under `fixture_dir`: the target's bundle
+    tarball containing `binaries` (name/body/mode triples), a fake
+    bootstrapper JAR, and SHA256SUMS.txt with *real* digests so the
     installer's `sha256sum -c` stage passes offline. Repeated calls (e.g.
     the split musl server + client halves) accumulate into one sums file.
+    The tarball always extracts to `megu-<version>-<target>/` even though
+    the unified bundles publish under versionless asset names.
     """
     bundle = f"megu-{VERSION}-{target}"
     staging = fixture_dir / "_staging" / bundle
@@ -133,7 +145,7 @@ def _write_release_fixture(fixture_dir, target, binaries):
         path = staging / name
         path.write_text(body, encoding="utf-8")
         path.chmod(mode)
-    archive = fixture_dir / f"{bundle}.tar.gz"
+    archive = fixture_dir / _asset_name(target)
     with tarfile.open(archive, "w:gz") as tar:
         tar.add(staging, arcname=bundle)
     jar = fixture_dir / "megu-bootstrapper.jar"
@@ -142,19 +154,19 @@ def _write_release_fixture(fixture_dir, target, binaries):
     def sha256(path):
         return hashlib.sha256(path.read_bytes()).hexdigest()
 
-    sums = fixture_dir / "SHA256SUMS-all.txt"
     entries = {}
-    if sums.exists():
-        for line in sums.read_text(encoding="utf-8").splitlines():
-            digest, _, name = line.partition("  ")
-            if name:
-                entries[name] = digest
+    for sums_name in ("SHA256SUMS.txt", "SHA256SUMS-all.txt"):
+        sums = fixture_dir / sums_name
+        if sums.exists():
+            for line in sums.read_text(encoding="utf-8").splitlines():
+                digest, _, name = line.partition("  ")
+                if name:
+                    entries[name] = digest
     entries[archive.name] = sha256(archive)
     entries[jar.name] = sha256(jar)
-    sums.write_text(
-        "".join(f"{digest}  {name}\n" for name, digest in entries.items()),
-        encoding="utf-8",
-    )
+    text = "".join(f"{digest}  {name}\n" for name, digest in entries.items())
+    (fixture_dir / "SHA256SUMS.txt").write_text(text, encoding="utf-8")
+    (fixture_dir / "SHA256SUMS-all.txt").write_text(text, encoding="utf-8")
 
 
 class InstallLinuxArchitectureTest(unittest.TestCase):
@@ -262,31 +274,96 @@ class InstallLinuxArchitectureTest(unittest.TestCase):
         ):
             self.assertNotIn(dropped, text)
 
-    def test_supported_linux_architectures_select_release_assets(self):
-        for uname_m, libc, target in (
-            ("x86_64", "gnu", "linux-x86_64"),
-            ("amd64", "gnu", "linux-x86_64"),
-            ("aarch64", "gnu", "linux-arm64"),
-            ("arm64", "gnu", "linux-arm64"),
-            ("x86_64", "musl", "linux-x86_64-musl"),
-            ("amd64", "musl", "linux-x86_64-musl"),
-            ("aarch64", "musl", "linux-arm64-musl"),
-            ("arm64", "musl", "linux-arm64-musl"),
+    def test_glibc_hosts_select_the_universal_bundles(self):
+        for uname_m, target in (
+            ("x86_64", "linux-x64"),
+            ("amd64", "linux-x64"),
+            ("aarch64", "linux-arm64"),
+            ("arm64", "linux-arm64"),
         ):
-            with self.subTest(uname_m=uname_m, libc=libc):
+            with self.subTest(uname_m=uname_m):
                 result, curl_requests, wget_requests = self.probe(
-                    uname_m, libc=libc
+                    uname_m, libc="gnu"
                 )
                 self.assertIn(f"({target})", result.stdout)
-                self.assertIn(_release_url(target), curl_requests + wget_requests)
+                self.assertIn(
+                    _release_url(target), curl_requests + wget_requests)
+
+    def test_musl_hosts_require_an_explicit_target_override(self):
+        """The universal bundles are glibc builds; on musl the installer
+        must refuse to pick one silently and point at MEGU_TARGET."""
+        for uname_m in ("x86_64", "aarch64"):
+            with self.subTest(uname_m=uname_m):
+                result, curl_requests, wget_requests = self.probe(
+                    uname_m, libc="musl"
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("musl libc detected", result.stderr)
+                self.assertIn("MEGU_TARGET", result.stderr)
+                self.assertIn("linux-x86_64-musl", result.stderr)
+                self.assertIn("linux-arm64-musl", result.stderr)
+                self.assertEqual(curl_requests + wget_requests, [])
+
+    def test_explicit_musl_override_uses_versioned_extra_assets(self):
+        """MEGU_TARGET=<lane>-musl pulls the versioned server half plus the
+        matching -musl-client half and SHA256SUMS.txt — never the
+        versionless universal asset names."""
+        for uname_m, target in (
+            ("x86_64", "linux-x86_64-musl"),
+            ("aarch64", "linux-arm64-musl"),
+        ):
+            with self.subTest(target=target):
+                with tempfile.TemporaryDirectory(
+                    prefix="megu-install-musl-"
+                ) as tmp:
+                    work = Path(tmp)
+                    fixtures = work / "fixtures"
+                    fixtures.mkdir()
+                    _write_release_fixture(
+                        fixtures,
+                        target,
+                        [
+                            ("megu", "#!/bin/sh\nexit 0\n", 0o755),
+                            ("megu-installer", "#!/bin/sh\nexit 0\n", 0o755),
+                        ],
+                    )
+                    _write_release_fixture(
+                        fixtures,
+                        f"{target}-client",
+                        [
+                            ("megu-client-gpu", "#!/bin/sh\nexit 0\n", 0o755),
+                        ],
+                    )
+                    result, curl_requests, wget_requests = self.probe(
+                        uname_m,
+                        libc="musl",
+                        megu_target=target,
+                        fixtures=fixtures,
+                        work=work,
+                    )
+                    self.assertEqual(
+                        result.returncode, 0, result.stderr + result.stdout
+                    )
+                    self.assertIn(f"({target})", result.stdout)
+                    requests = curl_requests + wget_requests
+                    sums_url = (
+                        "https://github.com/nekomario28/megu-mc/releases/download/"
+                        f"{VERSION}/SHA256SUMS.txt"
+                    )
+                    self.assertIn(sums_url, requests)
+                    self.assertIn(_release_url(target), requests)
+                    self.assertIn(_release_url(f"{target}-client"), requests)
+                    self.assertNotIn(
+                        f"/{_asset_name('linux-x64')}", " ".join(requests)
+                    )
 
     def test_wget_only_environment_downloads_release(self):
         result, curl_requests, wget_requests = self.probe(
-            "x86_64", libc="musl", downloader="wget"
+            "x86_64", libc="gnu", downloader="wget"
         )
-        self.assertIn("(linux-x86_64-musl)", result.stdout)
+        self.assertIn("(linux-x64)", result.stdout)
         self.assertEqual(curl_requests, [])
-        self.assertIn(_release_url("linux-x86_64-musl"), wget_requests)
+        self.assertIn(_release_url("linux-x64"), wget_requests)
 
     def test_curl_is_preferred_and_wget_is_the_fallback(self):
         result, curl_requests, wget_requests = self.probe(
@@ -295,7 +372,7 @@ class InstallLinuxArchitectureTest(unittest.TestCase):
         self.assertIn("(linux-arm64)", result.stdout)
         sums_url = (
             "https://github.com/nekomario28/megu-mc/releases/download/"
-            f"{VERSION}/SHA256SUMS-all.txt"
+            f"{VERSION}/SHA256SUMS.txt"
         )
         # The first (sums) download succeeds via curl, so wget never sees it;
         # the failing archive fetch falls back to wget.
@@ -315,19 +392,19 @@ class InstallLinuxArchitectureTest(unittest.TestCase):
 
     def test_megu_target_override_selects_artifact(self):
         result, curl_requests, _wget_requests = self.probe(
-            "x86_64", libc="gnu", megu_target="linux-x86_64-musl"
+            "x86_64", libc="gnu", megu_target="linux-arm64"
         )
-        self.assertIn("(linux-x86_64-musl)", result.stdout)
-        self.assertIn(_release_url("linux-x86_64-musl"), curl_requests)
+        self.assertIn("(linux-arm64)", result.stdout)
+        self.assertIn(_release_url("linux-arm64"), curl_requests)
 
     def test_unsupported_architecture_lists_supported_targets(self):
         result, curl_requests, wget_requests = self.probe("riscv64")
         self.assertEqual(result.returncode, 1)
         self.assertIn("unsupported Linux architecture: riscv64", result.stderr)
         for needle in (
-            "x86_64", "amd64", "linux-x86_64", "linux-x86_64-musl",
-            "aarch64", "arm64", "linux-arm64", "linux-arm64-musl",
-            "MEGU_TARGET",
+            "x86_64", "amd64", "linux-x64",
+            "aarch64", "arm64", "linux-arm64",
+            "linux-x86_64-musl", "MEGU_TARGET",
         ):
             self.assertIn(needle, result.stderr)
         self.assertEqual(curl_requests + wget_requests, [])
@@ -364,6 +441,7 @@ class InstallLinuxArchitectureTest(unittest.TestCase):
             result, _, _ = self.probe(
                 "x86_64",
                 libc="musl",
+                megu_target="linux-x86_64-musl",
                 installer_args=("client",),
                 fixtures=fixtures,
                 work=work,
@@ -406,6 +484,7 @@ class InstallLinuxArchitectureTest(unittest.TestCase):
             result, _, _ = self.probe(
                 "x86_64",
                 libc="musl",
+                megu_target="linux-x86_64-musl",
                 installer_args=("client",),
                 fixtures=fixtures,
                 work=work,
@@ -425,7 +504,7 @@ class InstallLinuxArchitectureTest(unittest.TestCase):
             fixtures.mkdir()
             _write_release_fixture(
                 fixtures,
-                "linux-x86_64",
+                "linux-x64",
                 [
                     ("megu", "#!/bin/sh\nexit 0\n", 0o755),
                     ("megu-installer", "#!/bin/sh\nexit 0\n", 0o755),
@@ -447,8 +526,8 @@ class InstallLinuxArchitectureTest(unittest.TestCase):
             self.assertTrue((mc_bin / "megu").is_file())
             self.assertFalse((mc_bin / "megu-client-gpu").exists())
 
-    def test_glibc_bundle_installs_gpu_client_binary(self):
-        """A bundle that does ship `megu-client-gpu` installs it into
+    def test_universal_bundle_installs_gpu_client_binary(self):
+        """A universal bundle that ships `megu-client-gpu` installs it into
         `~/.minecraft/bin` executable, with no skip note."""
         with tempfile.TemporaryDirectory(prefix="megu-install-glibc-") as tmp:
             work = Path(tmp)
@@ -456,7 +535,7 @@ class InstallLinuxArchitectureTest(unittest.TestCase):
             fixtures.mkdir()
             _write_release_fixture(
                 fixtures,
-                "linux-x86_64",
+                "linux-x64",
                 [
                     ("megu", "#!/bin/sh\nexit 0\n", 0o755),
                     ("megu-client-gpu", "#!/bin/sh\nexit 0\n", 0o755),
