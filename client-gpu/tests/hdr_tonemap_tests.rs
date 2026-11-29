@@ -489,7 +489,7 @@ fn agx_and_aces_compress_hdr_skylight_without_clipping() {
                 "{mode:?} rock channel {channel}: got {got}, expected ~{want}"
             );
         }
-        let spread = rock.iter().max().unwrap() - rock.iter().min().unwrap();
+        let spread = rock[..3].iter().max().unwrap() - rock[..3].iter().min().unwrap();
         assert!(spread <= 12, "{mode:?} neutral rock channels diverged: {rock:?}");
 
         // The 4.5/4.0/3.5 probe stays below the skylight but above mid gray.
@@ -509,9 +509,16 @@ fn dual_kawase_bloom_halos_bright_pixels_only() {
     };
     let (w, h) = (64u32, 64u32);
 
-    // Dark cave floor with a single HDR light pixel at the center.
+    // Dark cave floor with a small 3x3 HDR skylight patch at the center
+    // (a 1x1 impulse is intentionally suppressed by Karis anti-firefly weighting).
     let mut pixels = vec![[0.02f32, 0.02, 0.02, 1.0]; (w * h) as usize];
-    pixels[((h / 2) * w + (w / 2)) as usize] = [12.0, 12.0, 12.0, 1.0];
+    for dy in -1i32..=1 {
+        for dx in -1i32..=1 {
+            let px = (w as i32 / 2 + dx) as u32;
+            let py = (h as i32 / 2 + dy) as u32;
+            pixels[(py * w + px) as usize] = [12.0, 12.0, 12.0, 1.0];
+        }
+    }
     let input = hdr_input_texture(&ctx.device, &ctx.queue, w, h, &pixels);
     let input_view = input.create_view(&wgpu::TextureViewDescriptor::default());
 

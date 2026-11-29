@@ -526,11 +526,14 @@ fn gpu_cave_skylight_aperture_shaft_vs_solid_roof() {
         [0.0, 0.0, 0.5, 1.0],          // col3: clip.z offset + w = 1
     ];
     let mut frame = VolumetricFrame {
-        camera_pos: [0.0, -3.0, 0.0],
-        // Aperture centre is world (2, 4, -2): forward tilts up-forward.
-        forward: [0.265, 0.927, -0.265],
-        right: [-0.962, 0.275, 0.0],
-        up: [-0.073, -0.255, -0.965],
+        // Place the camera well back inside the cave so the vertical skylight
+        // column at world (2, y, -2) (radius 1.5) sits squarely in the centre
+        // of the frame and all four screen corners stay strictly under the
+        // solid ceiling for the entire march.
+        camera_pos: [-8.0, -4.0, 8.0],
+        forward: [0.6917, 0.2075, -0.6917],
+        right: [0.7071, 0.0, 0.7071],
+        up: [-0.1467, 0.9782, 0.1467],
         tan_half_fov_x: 0.5,
         tan_half_fov_y: 0.38,
         time_sec: 12.5,
