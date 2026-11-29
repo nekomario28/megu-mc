@@ -234,8 +234,19 @@ fn yaw_sin_cos(degrees: f32) -> (f64, f64) {
     )
 }
 
-// Entity.getInputVector: normalize diagonals, then rotate by float yaw.
-fn relative_input(strafe: f32, forward: f32, amount: f32, yaw: f32) -> [f64; 3] {
+/// `Entity.getInputVector(Vec3, float, float)`: normalize diagonals, scale by
+/// `amount`, then rotate the input by the float body yaw.
+///
+/// `strafe` is vanilla's `xxa`, which is positive to the **left**, and
+/// `forward` is `zza` (`+1` walks toward the crosshair). `yaw` is the vanilla
+/// body yaw in degrees (`0` faces `+Z`, `90` faces `-X`), so the rotated
+/// vector is already in world space and needs no further axis swap.
+///
+/// This is the only owner of the input-vector rotation. Callers that carry the
+/// window's right-positive lateral axis (the GPU client's mount steering) flip
+/// it into `xxa` once, at the call site, instead of re-deriving the rotation
+/// with the opposite sign convention.
+pub fn relative_input(strafe: f32, forward: f32, amount: f32, yaw: f32) -> [f64; 3] {
     let length_sq = f64::from(strafe) * f64::from(strafe) + f64::from(forward) * f64::from(forward);
     if length_sq < 1.0e-7 {
         return [0.0; 3];

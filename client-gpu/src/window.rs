@@ -10521,13 +10521,14 @@ impl GpuApp {
                 if let Some(vpos) = live.riding_vehicle_position() {
                     let yaw = (self.camera.yaw_deg - 180.0).rem_euclid(360.0);
                     let pitch = -self.camera.pitch_deg;
-                    let yaw_rad = yaw.to_radians() as f64;
-                    let speed = 6.0 * f64::from(dt.min(0.1));
-                    let fwd = f64::from(input.forward) * speed;
-                    let strafe = f64::from(input.strafe) * speed;
-                    let vx = vpos[0] - yaw_rad.sin() * fwd + yaw_rad.cos() * strafe;
-                    let vz = vpos[2] + yaw_rad.cos() * fwd + yaw_rad.sin() * strafe;
-                    live.send_move_vehicle(vx, vpos[1], vz, yaw, pitch);
+                    let delta = mount_move_delta(input, yaw, 6.0 * f64::from(dt.min(0.1)));
+                    live.send_move_vehicle(
+                        vpos[0] + delta[0],
+                        vpos[1],
+                        vpos[2] + delta[2],
+                        yaw,
+                        pitch,
+                    );
                 }
             }
             // 6-DOF subworld helm: while an SW6D snapshot binds the player
@@ -14529,6 +14530,19 @@ fn live_entity_pose(
         pose.elytra_flying = meta.pose == Some(1) || meta.flags.is_some_and(|f| f & 0x80 != 0);
     }
     pose
+}
+
+/// World-space displacement one frame of `input` steers a ridden mount.
+///
+/// `MoveInput::strafe` is the window's right-positive lateral axis while
+/// vanilla's `Entity.getInputVector` takes the left-positive `xxa`, so the
+/// sign flips once here and the rotation comes from the kernel's single owner
+/// — the same function the walking step funnels its input through. Deriving
+/// the rotation locally with the unflipped value steered `D` to the left.
+fn mount_move_delta(input: MoveInput, yaw_deg: f32, speed: f64) -> [f64; 3] {
+    let vector =
+        megu_kernel::player_physics::relative_input(-input.strafe, input.forward, 1.0, yaw_deg);
+    [vector[0] * speed, 0.0, vector[2] * speed]
 }
 
 /// Helm frame for `subworld_id` built from the shared FPS move input:
@@ -20141,5 +20155,161 @@ mod particle_staging_tests {
             "the whole particle atlas is not one sprite"
         );
         assert_eq!(scratch[0].kind, VanillaParticleKind::Dust);
+    }
+}
+
+/// The window's key set, the vanilla sign convention it feeds, and the seam
+/// that translates right-positive lateral input for the other consumers. A
+/// mirrored strafe passes "forward still works" and fails here.
+#[cfg(test)]
+mod movement_wiring_tests {
+    use super::*;
+    use megu_client::protocol::{ClientPlayEvent, PlayEvent, TeleportSync};
+
+    /// Playing app standing in the middle of the seeded floor column, so every
+    /// horizontal axis has room to walk without meeting a chunk edge.
+    fn playing_app(yaw_deg: f32) -> GpuApp {
+        let mut live = LiveSession::offline_with_null_audio();
+        super::tests::window_test_seed_floor_column(&mut live);
+        live.status = SessionStatus::Playing;
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::Teleport(TeleportSync {
+            x: 8.5,
+            y: 65.0,
+            z: 8.5,
+            yaw: yaw_deg,
+            pitch: 0.0,
+            flags: 0,
+            teleport_id: 1,
+        })))
+        .unwrap();
+        let mut app = GpuApp::new(GpuCliConfig::default());
+        app.ui.screen = Screen::InGameHud;
+        app.attach_live(live);
+        app
+    }
+
+    /// World-space horizontal displacement of one held key over `frames`
+    /// rendered frames, measured after the player has settled on the floor.
+    fn held_key_displacement(yaw_deg: f32, keys: Keys, frames: usize) -> [f64; 2] {
+        let mut app = playing_app(yaw_deg);
+        app.keys = keys;
+        for _ in 0..30 {
+            app.advance_frame_movement(1.0 / 60.0, false);
+        }
+        let start = app.camera.position;
+        for _ in 0..frames {
+            app.advance_frame_movement(1.0 / 60.0, false);
+        }
+        let end = app.camera.position;
+        [
+            f64::from(end[0] - start[0]),
+            f64::from(end[2] - start[2]),
+        ]
+    }
+
+    #[test]
+    fn movement_keys_steer_the_vanilla_world_axes() {
+        // Vanilla yaw 0 looks at +Z; its right-hand side is -X. `D` is the
+        // window's right key, so the walk must follow the camera right.
+        let forward = held_key_displacement(
+            0.0,
+            Keys {
+                forward: true,
+                ..Keys::default()
+            },
+            20,
+        );
+        assert!(
+            forward[1] > 0.5 && forward[0].abs() < forward[1] * 0.05,
+            "W at yaw 0 must walk +Z, moved {forward:?}"
+        );
+        let right = held_key_displacement(
+            0.0,
+            Keys {
+                right: true,
+                ..Keys::default()
+            },
+            20,
+        );
+        assert!(
+            right[0] < -0.5 && right[1].abs() < right[0].abs() * 0.05,
+            "D at yaw 0 must strafe to the camera right (-X), moved {right:?}"
+        );
+        let left = held_key_displacement(
+            0.0,
+            Keys {
+                left: true,
+                ..Keys::default()
+            },
+            20,
+        );
+        assert!(
+            left[0] > 0.5 && left[1].abs() < left[0] * 0.05,
+            "A at yaw 0 must strafe to the camera left (+X), moved {left:?}"
+        );
+        let back = held_key_displacement(
+            0.0,
+            Keys {
+                back: true,
+                ..Keys::default()
+            },
+            20,
+        );
+        assert!(
+            back[1] < -0.5 && back[0].abs() < back[1].abs() * 0.05,
+            "S at yaw 0 must walk -Z, moved {back:?}"
+        );
+    }
+
+    /// `move_vehicle` carries an absolute world pose, so the same keys have to
+    /// translate into the same world axes as the walking step. `MoveInput`
+    /// strafe is right-positive and vanilla's input vector is left-positive:
+    /// this seam is where the two meet.
+    #[test]
+    fn mount_steering_agrees_with_the_walking_axes() {
+        for yaw in [0.0f32, 90.0, 180.0, 270.0] {
+            let (sin, cos) = (f64::from(yaw.to_radians().sin()), f64::from(yaw.to_radians().cos()));
+            let look = [-sin, cos];
+            let right = [-cos, -sin];
+            let walk = mount_move_delta(
+                MoveInput {
+                    forward: 1.0,
+                    ..MoveInput::default()
+                },
+                yaw,
+                1.0,
+            );
+            assert!(
+                (walk[0] - look[0]).abs() < 0.01 && (walk[2] - look[1]).abs() < 0.01,
+                "yaw {yaw}: the mount must drive along the look vector {look:?}, drove {walk:?}"
+            );
+            let strafe = mount_move_delta(
+                MoveInput {
+                    strafe: 1.0,
+                    ..MoveInput::default()
+                },
+                yaw,
+                1.0,
+            );
+            assert!(
+                (strafe[0] - right[0]).abs() < 0.01 && (strafe[2] - right[1]).abs() < 0.01,
+                "yaw {yaw}: D must steer the mount to the camera right {right:?}, \
+                 steered {strafe:?}"
+            );
+        }
+        // The rotation normalizes the diagonal instead of scaling it by sqrt(2).
+        let diagonal = mount_move_delta(
+            MoveInput {
+                forward: 1.0,
+                strafe: 1.0,
+                ..MoveInput::default()
+            },
+            0.0,
+            2.0,
+        );
+        assert!(
+            (diagonal[0].hypot(diagonal[2]) - 2.0).abs() < 1e-6,
+            "a diagonal must keep the mount speed, got {diagonal:?}"
+        );
     }
 }

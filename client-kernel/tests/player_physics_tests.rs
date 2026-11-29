@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 use megu_kernel::player_physics::{
-    apply_knockback, step_player_physics, PlayerInputState, PlayerPhysicsState, SurfaceKind,
+    apply_knockback, relative_input, step_player_physics, PlayerInputState, PlayerPhysicsState,
+    SurfaceKind,
 };
 use megu_kernel::{Aabb, Error, FluidCell, FluidKind};
 
@@ -1105,4 +1106,60 @@ fn gliding_steps_up_onto_a_slab() {
         "expected the slab top, got {}",
         state.pos[1]
     );
+}
+
+/// `Entity.getInputVector` is the only owner of the forward/strafe -> world
+/// rotation: `xxa` is left-positive, `zza` walks toward the crosshair, and the
+/// vanilla yaw turns the pair (yaw 0 faces `+Z`, yaw increases to the right).
+/// A sign flip here reverses every movement path that funnels through it.
+#[test]
+fn input_vector_uses_vanilla_strafe_sign_and_yaw_sense() {
+    let near = |actual: [f64; 3], expected: [f64; 3]| {
+        (0..3).all(|axis| (actual[axis] - expected[axis]).abs() < 1e-6)
+    };
+    // Walk: yaw 0 -> +Z, 90 -> -X, 180 -> -Z, 270 -> +X.
+    for (yaw, expected) in [
+        (0.0, [0.0, 0.0, 1.0]),
+        (90.0, [-1.0, 0.0, 0.0]),
+        (180.0, [0.0, 0.0, -1.0]),
+        (270.0, [1.0, 0.0, 0.0]),
+    ] {
+        let walked = relative_input(0.0, 1.0, 1.0, yaw);
+        assert!(
+            near(walked, expected),
+            "forward at yaw {yaw} must walk {expected:?}, got {walked:?}"
+        );
+    }
+    // Left-positive strafe: the left key is the camera's left at every yaw.
+    for (yaw, expected) in [
+        (0.0, [1.0, 0.0, 0.0]),
+        (90.0, [0.0, 0.0, 1.0]),
+        (180.0, [-1.0, 0.0, 0.0]),
+        (270.0, [0.0, 0.0, -1.0]),
+    ] {
+        let strafed = relative_input(1.0, 0.0, 1.0, yaw);
+        assert!(
+            near(strafed, expected),
+            "left strafe at yaw {yaw} must move {expected:?}, got {strafed:?}"
+        );
+        let mirrored = relative_input(-1.0, 0.0, 1.0, yaw);
+        assert!(
+            near(mirrored, [-expected[0], 0.0, -expected[2]]),
+            "right strafe at yaw {yaw} must mirror the left axis, got {mirrored:?}"
+        );
+    }
+    // A positive yaw turns the walk vector toward -X: yaw increases to the
+    // right, so a negated or left-hand-rule yaw would land at +X here.
+    let turned = relative_input(0.0, 1.0, 1.0, 10.0);
+    assert!(turned[0] < -0.17 && turned[2] > 0.98, "yaw sense: {turned:?}");
+    // Diagonals normalize before the scale, so a crouch diagonal keeps the
+    // full `amount` length instead of the `sqrt(2)` overshoot.
+    let diagonal = relative_input(1.0, 1.0, 0.1, 0.0);
+    let length = diagonal[0].hypot(diagonal[2]);
+    assert!(
+        (length - 0.1).abs() < 1e-6,
+        "diagonal must normalize to amount, got {length}"
+    );
+    // An empty input is exactly zero instead of a NaN direction.
+    assert_eq!(relative_input(0.0, 0.0, 0.1, 42.0), [0.0; 3]);
 }
