@@ -2029,9 +2029,14 @@ pub fn compute_wind_sway(
     block: [i32; 3],
     local: [f32; 3],
 ) -> [f32; 3] {
-    let strength = finite_or(params.strength, 0.0);
-    let phase = finite_or(params.time_sec, 0.0) * finite_or(params.frequency, 0.0)
-        + block_phase(block);
+    if !params.strength.is_finite()
+        || !params.time_sec.is_finite()
+        || !params.frequency.is_finite()
+    {
+        return [0.0; 3];
+    }
+    let strength = params.strength;
+    let phase = params.time_sec * params.frequency + block_phase(block);
     let s0 = phase.sin();
     let s1 = (phase * 0.63 + 1.3).sin();
     match category {

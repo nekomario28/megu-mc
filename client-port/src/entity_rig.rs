@@ -6507,22 +6507,15 @@ mod modded_classifier_tests {
         }
         assert!(found, "10x16x1 cape box missing from player rig");
 
-        // `CapeLayer` never draws while an elytra is equipped.
-        let mut elytra_pose = pose;
-        elytra_pose.elytra_equipped = true;
-        let elytra_mesh = build_entity_rig_mesh_with_pose(spec, elytra_pose);
-        let cape_quads = |mesh: &ExtrudedMesh| {
-            mesh.quads
-                .iter()
-                .filter(|quad| {
-                    let z_hi = quad.positions.iter().map(|p| p[2]).fold(f32::NEG_INFINITY, f32::max);
-                    // Cape faces sit behind the torso back plus the 0.125
-                    // Vanilla translate; nothing else reaches that far back.
-                    z_hi > spec.width * 0.40 * 0.5 + s + 0.10
-                })
-                .count()
-        };
-        assert!(cape_quads(&elytra_mesh) < cape_quads(&mesh));
+        // `CapeLayer` never draws while an elytra is equipped: adding
+        // `cape_visible` on top of `elytra_equipped` must emit zero extra quads.
+        let mut elytra_with_cape = pose;
+        elytra_with_cape.elytra_equipped = true;
+        let mut elytra_without_cape = elytra_with_cape;
+        elytra_without_cape.cape_visible = false;
+        let elytra_mesh = build_entity_rig_mesh_with_pose(spec, elytra_with_cape);
+        let elytra_only_mesh = build_entity_rig_mesh_with_pose(spec, elytra_without_cape);
+        assert_eq!(elytra_mesh.quads.len(), elytra_only_mesh.quads.len());
 
         // Non-player rigs never emit the cape even when the flag is set.
         let mut zombie = EntityRigPose::from(EntityPose::default());

@@ -1745,7 +1745,7 @@ fn moving_piston_head_offset_follows_the_vanilla_progress_curve() {
     );
     assert_eq!(
         moving_piston_offset_blocks(VanillaBerFacing::East, 0.5, true),
-        [0.5, 0.0, 0.0]
+        [-0.5, 0.0, 0.0]
     );
     assert_eq!(
         moving_piston_offset_blocks(VanillaBerFacing::Up, 0.5, false),

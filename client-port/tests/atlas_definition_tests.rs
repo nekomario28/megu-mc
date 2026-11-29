@@ -377,8 +377,8 @@ fn paletted_permutations_synthesize_every_trim_sprite() {
         128, 128, 128, 128, // hit key1, alpha 128
         0, 0, 0, 0, // transparent -> untouched even though rgb == key2
     ];
-    let iron_rgba = vec![200, 200, 200, 255, 0, 0, 0, 0, 100, 100, 100, 200];
-    let gold_rgba = vec![250, 200, 0, 255, 0, 0, 0, 0, 250, 200, 0, 200];
+    let iron_rgba = vec![200, 200, 200, 255, 100, 100, 100, 200, 0, 0, 0, 0];
+    let gold_rgba = vec![250, 200, 0, 255, 250, 200, 0, 200, 0, 0, 0, 0];
     let assets = provider(&[
         (
             "assets/minecraft/textures/trims/color_palettes/trim_palette.png",

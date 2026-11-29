@@ -1546,9 +1546,9 @@ impl MusicManager {
                     .min(self.rng.next_int_inclusive(0, i64::from(music.max_delay)));
             }
         }
-        // Unconditional ceiling: `e = min(e, music.max_delay)`.
-        self.next_song_delay = self.next_song_delay.min(music.max_delay);
         if self.playing_sound.is_none() {
+            // Ceiling while idle: `e = min(e, music.max_delay)`.
+            self.next_song_delay = self.next_song_delay.min(music.max_delay);
             self.next_song_delay -= 1;
             if self.next_song_delay <= 0 {
                 // `gva.a(avm)` startPlaying: `e = Integer.MAX_VALUE` so the

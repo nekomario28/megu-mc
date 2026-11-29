@@ -352,7 +352,7 @@ fn rgba_texture(
 fn readback_rgba(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    encoder: wgpu::CommandEncoder,
+    mut encoder: wgpu::CommandEncoder,
     texture: &wgpu::Texture,
     width: u32,
     height: u32,

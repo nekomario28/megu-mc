@@ -9920,6 +9920,7 @@ mod survival_wiring_tests {
         )
         .expect("the graphics fixture must parse");
         let layers = [
+            "minecraft:beacon",
             "minecraft:sentry1_stained_glass",
             "minecraft:air",
             "minecraft:sentry1_stained_glass",

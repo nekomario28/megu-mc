@@ -452,7 +452,11 @@ impl VanillaRandom {
     }
 
     fn next_bits(&mut self, bits: u32) -> u32 {
-        self.seed = (self.seed * Self::MULTIPLIER + Self::ADDEND) & Self::MASK;
+        self.seed = self
+            .seed
+            .wrapping_mul(Self::MULTIPLIER)
+            .wrapping_add(Self::ADDEND)
+            & Self::MASK;
         (self.seed >> (48 - bits)) as u32
     }
 

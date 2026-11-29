@@ -3420,10 +3420,11 @@ mod dsp_root_cause_tests {
     /// a flat gain drop.
     #[test]
     fn occlusion_is_a_lowpass_not_a_flat_attenuation() {
-        // Stone slab x∈[-12,11], y∈[-8,11], z∈[2,5] fully between the ends.
+        // Single-block stone wall x∈[-12,11], y∈[-8,11], z=2 between the ends
+        // (a 4-block stone bunker attenuates even 300 Hz by ~40 dB).
         let stone = AcousticMaterial::from_class(MaterialClass::StoneLike);
         let mut grid = DenseVoxelGrid::new([-24, -16, -24], [48, 32, 48], AcousticMaterial::AIR);
-        grid.fill_box([-12, -8, 2], [11, 11, 5], stone);
+        grid.fill_box([-12, -8, 2], [11, 11, 2], stone);
         let listener = ListenerPose {
             position: [0.5, 0.5, -4.5],
             ..ListenerPose::default()

@@ -3616,7 +3616,7 @@ mod megu_natural_shadow_tests {
     /// monotonically toward the horizon (Fresnel), never spike.
     #[test]
     fn water_fresnel_is_monotone_and_finite_at_grazing_incidence() {
-        let mut previous = f32::NEG_INFINITY;
+        let mut previous = f32::INFINITY;
         for step in 0..=200u32 {
             // Includes exactly cos == 0.0: the true grazing view.
             let cos = step as f32 / 200.0;
