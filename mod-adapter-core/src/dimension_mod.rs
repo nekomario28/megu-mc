@@ -6,6 +6,21 @@
 //! environment profiles, and multi-word light masks for tall custom
 //! dimensions.
 //!
+//! Three further owners live here, each one the single place its behavior is
+//! decided:
+//!
+//! * [`ProgressionShieldRule`] + [`eval_progression_shield`] — Twilight
+//!   Forest's progression lock as data: a chunk region in a dimension stays
+//!   closed to entry/break/place until one advancement completes.
+//! * [`CustomFluidSpec`] + [`BlockTransformRule`] + [`step_block_transform`] —
+//!   a modded fluid the engine's vanilla fluid table does not know
+//!   (TofuCraftReload's soymilk) and the deterministic block hardening/soaking
+//!   that consumes it, evaluated from caller-supplied ticks and roll.
+//! * [`portal_rule_to_immersive_gate`] — the bridge from a declarative
+//!   [`PortalRule`] to the field-for-field parameters of an immersive gate, so
+//!   every dimension mod (Twilight Forest, Eternal Starlight, TofuCraft) feeds
+//!   one gate record instead of a per-mod portal path.
+//!
 //! Pure-`std` and free of external crates: all JSON goes through
 //! [`crate::data_loader::parse_json`], and the portal detectors are pure
 //! functions over a caller-supplied block accessor so the same code validates
@@ -951,6 +966,557 @@ pub fn build_teleport_intent(
 }
 
 // ---------------------------------------------------------------------------
+// Immersive gate bridge
+// ---------------------------------------------------------------------------
+
+/// Default number of nested destination views an immersive gate renders. One
+/// level is "the destination world seen through the gate"; more levels are
+/// gates seen inside gates.
+pub const DEFAULT_GATE_MAX_RECURSION: u8 = 1;
+
+const GATE_AXIS_EPSILON: f32 = 1e-6;
+const GATE_WORLD_UP: [f32; 3] = [0.0, 1.0, 0.0];
+
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn len3(v: [f32; 3]) -> f32 {
+    dot3(v, v).max(0.0).sqrt()
+}
+
+fn normalize3_or(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let len = len3(v);
+    if !len.is_finite() || len <= GATE_AXIS_EPSILON {
+        fallback
+    } else {
+        [v[0] / len, v[1] / len, v[2] / len]
+    }
+}
+
+/// Right-handed rotation of `v` about the world `+Y` axis by `deg` degrees.
+/// Mirrors the gate transform's convention on the wire side.
+fn rotate_y_deg(v: [f32; 3], deg: f32) -> [f32; 3] {
+    let rad = deg.to_radians();
+    let (sin, cos) = (rad.sin(), rad.cos());
+    [v[0] * cos + v[2] * sin, v[1], -v[0] * sin + v[2] * cos]
+}
+
+/// Orthonormal `(right, up, normal)` gate basis. Same fallback ladder as the
+/// wire crate's frame builder so a malformed rule can never produce a NaN
+/// destination frame.
+fn orthonormal_axes(
+    normal: [f32; 3],
+    right_hint: [f32; 3],
+    up_hint: [f32; 3],
+) -> ([f32; 3], [f32; 3], [f32; 3]) {
+    let n = normalize3_or(normal, [0.0, 0.0, 1.0]);
+    let mut right = [
+        right_hint[0] - n[0] * dot3(right_hint, n),
+        right_hint[1] - n[1] * dot3(right_hint, n),
+        right_hint[2] - n[2] * dot3(right_hint, n),
+    ];
+    if len3(right) <= GATE_AXIS_EPSILON {
+        right = cross3(up_hint, n);
+    }
+    if len3(right) <= GATE_AXIS_EPSILON {
+        right = cross3(GATE_WORLD_UP, n);
+    }
+    let right = normalize3_or(right, [1.0, 0.0, 0.0]);
+    let up = normalize3_or(cross3(n, right), [0.0, 1.0, 0.0]);
+    (right, up, n)
+}
+
+/// The source-side rectangle of a detected portal, in world coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GateFrameSpec {
+    pub center: [f64; 3],
+    pub normal: [f32; 3],
+    pub right: [f32; 3],
+    pub up: [f32; 3],
+}
+
+impl GateFrameSpec {
+    /// A gate facing `normal` with its up axis along the world up axis — what
+    /// every vertical portal (Aether, Undergarden, Deeper & Darker, vanilla)
+    /// looks like. A footprint gate whose normal *is* the world up axis falls
+    /// back to a horizontal basis, so a flat pool portal still gets a coherent
+    /// rectangle.
+    pub fn facing(center: [f64; 3], normal: [f32; 3]) -> Self {
+        let n = normalize3_or(normal, [0.0, 0.0, 1.0]);
+        // The in-plane "right" of a vertical gate is horizontal: it is the
+        // world up axis crossed into the gate normal. A flat gate has no such
+        // axis, and the helper's fallback ladder then picks a horizontal basis.
+        let (right, up, normal) =
+            orthonormal_axes(n, cross3(GATE_WORLD_UP, n), [0.0, 0.0, 1.0]);
+        Self {
+            center,
+            normal,
+            right,
+            up,
+        }
+    }
+}
+
+/// Field-for-field parameters of one immersive gate, ready to become a
+/// `megu_proto::seamless_portal::ImmersiveGateSpec` (this crate stays
+/// protocol-agnostic, so the server copies these fields into the wire record
+/// verbatim and no per-mod portal path ever exists).
+///
+/// * `source_dim` ← the caller's dimension id, `target_dim` ←
+///   [`PortalRule::target_dim`];
+/// * `source_center`/`source_normal`/`source_right`/`source_up` ← the detected
+///   [`GateFrameSpec`];
+/// * `half_width`/`half_height` ← the trigger's own interior size (see
+///   [`portal_rule_to_immersive_gate`]);
+/// * `target_center` ← [`compute_portal_destination`], the coordinate-scaled
+///   landing point where the arrival platform (and its return portal) is
+///   stamped — dimension `coordinate_scale` lives here, never in the rectangle;
+/// * `target_normal` ← the source normal rotated by `yaw_delta_deg`;
+/// * `scale_ratio` ← `1.0`: [`arrival_platform`] stamps the destination portal
+///   at the source portal's own size, so the window is not magnified even when
+///   the two dimensions use different coordinate scales;
+/// * `max_recursion` ← [`DEFAULT_GATE_MAX_RECURSION`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImmersiveGateParams {
+    pub gate_id: u64,
+    pub source_dim: String,
+    pub target_dim: String,
+    pub source_center: [f64; 3],
+    pub source_normal: [f32; 3],
+    pub source_right: [f32; 3],
+    pub source_up: [f32; 3],
+    pub half_width: f32,
+    pub half_height: f32,
+    pub target_center: [f64; 3],
+    pub target_normal: [f32; 3],
+    pub yaw_delta_deg: f32,
+    pub scale_ratio: f32,
+    pub max_recursion: u8,
+}
+
+/// Bridge a declarative [`PortalRule`] plus its detected shape into immersive
+/// gate parameters.
+///
+/// The rectangle comes from the trigger itself — a `VerticalFrame` uses its
+/// `min_width`/`min_height` interior (the smallest shape the rule accepts, which
+/// is what a freshly lit portal is), a `HorizontalPool` its `min_size` cells
+/// squared up, and the non-rectangular triggers (`AltitudeThreshold`,
+/// `DirectBlockInteract`) degenerate to a point gate at the frame centre
+/// because they have no plane a player walks through.
+///
+/// `source_coord_scale` is the source dimension's `coordinate_scale` and
+/// `target` supplies the destination's, so the returned `target_center` is
+/// exactly the landing point [`compute_portal_destination`] reports.
+/// `yaw_delta_deg` is the in-plane rotation between the two gates (0 for a
+/// vanilla-style portal that keeps its facing, 180 for one that faces back,
+/// ±90 for a turned frame).
+pub fn portal_rule_to_immersive_gate(
+    rule: &PortalRule,
+    gate_id: u64,
+    source_dim: &str,
+    source_frame: &GateFrameSpec,
+    source_coord_scale: f64,
+    target: &DimTypeDescriptor,
+    yaw_delta_deg: f32,
+) -> ImmersiveGateParams {
+    let (raw_half_width, raw_half_height) = match &rule.trigger {
+        PortalTrigger::VerticalFrame {
+            min_width,
+            min_height,
+            ..
+        } => (*min_width as f32 * 0.5, *min_height as f32 * 0.5),
+        PortalTrigger::HorizontalPool { min_size, .. } => {
+            // A square footprint of `min_size` cells: side = sqrt(min_size).
+            let half = 0.5 * (*min_size as f32).max(0.0).sqrt();
+            (half, half)
+        }
+        PortalTrigger::AltitudeThreshold { .. } | PortalTrigger::DirectBlockInteract { .. } => {
+            (0.0, 0.0)
+        }
+    };
+    ImmersiveGateParams {
+        gate_id,
+        source_dim: source_dim.to_string(),
+        target_dim: rule.target_dim.clone(),
+        source_center: source_frame.center,
+        source_normal: source_frame.normal,
+        source_right: source_frame.right,
+        source_up: source_frame.up,
+        half_width: raw_half_width,
+        half_height: raw_half_height,
+        target_center: compute_portal_destination(source_frame.center, source_coord_scale, target),
+        target_normal: normalize3_or(
+            rotate_y_deg(source_frame.normal, gate_yaw_delta(yaw_delta_deg)),
+            source_frame.normal,
+        ),
+        yaw_delta_deg: gate_yaw_delta(yaw_delta_deg),
+        // The arrival platform stamps the return portal at the source portal's
+        // own size, so a player looks through a 1:1 window. Coordinate scaling
+        // is a property of the landing point (`target_center`), not of the
+        // rectangle; a mod that ships genuinely different gate sizes overrides
+        // this field after the bridge.
+        scale_ratio: 1.0,
+        max_recursion: DEFAULT_GATE_MAX_RECURSION,
+    }
+}
+
+/// Clamped gate yaw delta (`-360..=360`); non-finite input becomes 0.
+fn gate_yaw_delta(deg: f32) -> f32 {
+    if deg.is_finite() {
+        deg.clamp(-360.0, 360.0)
+    } else {
+        0.0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Progression-locked areas (Twilight Forest progression gate)
+// ---------------------------------------------------------------------------
+
+/// One progression-locked chunk region of one dimension.
+///
+/// Twilight Forest's design owner is the *advancement*: a biome stays closed
+/// until its boss advancement completes. This record carries that rule as data
+/// — region, owning advancement, and what a locked player is denied — so the
+/// server enforces it from a table instead of a hardcoded biome list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProgressionShieldRule {
+    pub rule_id: String,
+    /// Dimension the region lives in (`"twilightforest:twilight_forest"`).
+    pub dimension: String,
+    /// Advancement that unlocks the region once completed.
+    pub required_advancement: String,
+    /// Inclusive minimum chunk coordinate (`[cx, cz]`).
+    pub min_chunk: [i32; 2],
+    /// Inclusive maximum chunk coordinate (`[cx, cz]`).
+    pub max_chunk: [i32; 2],
+    /// Deny block breaking inside the region while locked.
+    pub deny_block_break: bool,
+    /// Deny block placing inside the region while locked.
+    pub deny_block_place: bool,
+    /// Status effect applied to a player who attempts entry while locked
+    /// (`None` for a silent, ordinary denial).
+    pub entry_status_effect: Option<String>,
+}
+
+impl ProgressionShieldRule {
+    /// A locking rule that denies entry, breaking and placing until
+    /// `required_advancement` completes.
+    pub fn new(
+        rule_id: impl Into<String>,
+        dimension: impl Into<String>,
+        required_advancement: impl Into<String>,
+        min_chunk: [i32; 2],
+        max_chunk: [i32; 2],
+    ) -> Self {
+        Self {
+            rule_id: rule_id.into(),
+            dimension: dimension.into(),
+            required_advancement: required_advancement.into(),
+            min_chunk,
+            max_chunk,
+            deny_block_break: true,
+            deny_block_place: true,
+            entry_status_effect: None,
+        }
+    }
+
+    /// Whether `chunk` lies in the locked region. Bounds are normalized per
+    /// axis, so a rule whose corners were written in either order describes the
+    /// same rectangle.
+    pub fn contains_chunk(&self, chunk: [i32; 2]) -> bool {
+        let (min_x, max_x) = (
+            self.min_chunk[0].min(self.max_chunk[0]),
+            self.min_chunk[0].max(self.max_chunk[0]),
+        );
+        let (min_z, max_z) = (
+            self.min_chunk[1].min(self.max_chunk[1]),
+            self.min_chunk[1].max(self.max_chunk[1]),
+        );
+        (min_x..=max_x).contains(&chunk[0]) && (min_z..=max_z).contains(&chunk[1])
+    }
+}
+
+/// What [`eval_progression_shield`] decided for one chunk this tick.
+///
+/// `shield_active` is the single predicate a caller switches on; the individual
+/// denials are carried explicitly so a server, a command, and a test read the
+/// same decision instead of re-deriving it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProgressionShieldVerdict {
+    /// Chunk is inside the rule's region.
+    pub in_region: bool,
+    /// The unlocking advancement is already complete.
+    pub advancement_completed: bool,
+    /// Entry into the region is refused.
+    pub entry_denied: bool,
+    /// Block breaking is refused.
+    pub block_break_denied: bool,
+    /// Block placing is refused.
+    pub block_place_denied: bool,
+    /// Effect applied to a refused entry attempt, if the rule defines one.
+    pub entry_status_effect: Option<String>,
+}
+
+impl ProgressionShieldVerdict {
+    /// `true` while the region is inside the rule and still locked.
+    pub fn shield_active(&self) -> bool {
+        self.in_region && !self.advancement_completed
+    }
+}
+
+/// Evaluate one [`ProgressionShieldRule`] against a chunk and the player's
+/// completed advancements.
+///
+/// Locked is exactly "inside the region and the advancement is not complete":
+/// the moment the advancement lands the same chunk answers fully unlocked, with
+/// no intermediate state and no tick delay — which is what Twilight Forest does
+/// when a boss dies mid-fight.
+pub fn eval_progression_shield(
+    rule: &ProgressionShieldRule,
+    chunk: [i32; 2],
+    completed_advancements: &BTreeSet<String>,
+) -> ProgressionShieldVerdict {
+    let in_region = rule.contains_chunk(chunk);
+    let advancement_completed = completed_advancements.contains(&rule.required_advancement);
+    let locked = in_region && !advancement_completed;
+    ProgressionShieldVerdict {
+        in_region,
+        advancement_completed,
+        entry_denied: locked,
+        block_break_denied: locked && rule.deny_block_break,
+        block_place_denied: locked && rule.deny_block_place,
+        entry_status_effect: if locked {
+            rule.entry_status_effect.clone()
+        } else {
+            None
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Custom fluids and block hardening/soaking (TofuCraftReload)
+// ---------------------------------------------------------------------------
+
+/// A modded fluid the engine's vanilla fluid table does not know, declared as
+/// data: the two block forms it renders as plus the physics NeoForge's
+/// `FluidType` carries.
+///
+/// TofuCraftReload's `soymilk` is the reference case — a water-like fluid whose
+/// block hardens into tofu — but nothing here is specific to it: a mod that
+/// ships a `megu` fluid declaration becomes a first-class fluid with no engine
+/// change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomFluidSpec {
+    /// Fluid id (`"tofucraft:soymilk"`).
+    pub fluid_id: String,
+    /// Still block id the fluid renders as when stationary.
+    pub still_block: String,
+    /// Flowing block id the fluid renders as while spreading.
+    pub flowing_block: String,
+    /// Bucket item that places and picks up this fluid, if the mod ships one.
+    pub bucket_item: Option<String>,
+    /// NeoForge `density` property value (water `1000`, lava `3000`, gas
+    /// `-1000`): negative fluids float above positive ones.
+    pub density: i32,
+    /// NeoForge `viscosity` property value (water `1000`): higher spreads
+    /// slower.
+    pub viscosity: i32,
+    /// Ticks between two spread steps of a flowing cell.
+    pub tick_delay_ticks: u32,
+}
+
+impl CustomFluidSpec {
+    /// A water-like declaration (`density`/`viscosity` `1000`, five-tick spread
+    /// — the NeoForge defaults for a water-like `FluidType`). Every field is
+    /// meant to be overridden from the mod's own shipped declaration.
+    pub fn new(
+        fluid_id: impl Into<String>,
+        still_block: impl Into<String>,
+        flowing_block: impl Into<String>,
+    ) -> Self {
+        Self {
+            fluid_id: fluid_id.into(),
+            still_block: still_block.into(),
+            flowing_block: flowing_block.into(),
+            bucket_item: None,
+            density: 1000,
+            viscosity: 1000,
+            tick_delay_ticks: 5,
+        }
+    }
+
+    /// Whether `block_id` is either of this fluid's block forms.
+    pub fn is_fluid_block(&self, block_id: &str) -> bool {
+        block_id == self.still_block || block_id == self.flowing_block
+    }
+
+    /// The block id this fluid renders as, still or flowing.
+    pub fn block_for(&self, flowing: bool) -> &str {
+        if flowing {
+            &self.flowing_block
+        } else {
+            &self.still_block
+        }
+    }
+}
+
+/// What a [`BlockTransformRule`] needs besides its own source block.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BlockTransformRequirement {
+    /// A specific neighbouring block, either a literal id or a
+    /// `"#namespace:tag"` reference the caller expands into the
+    /// `neighbor_blocks` set passed to [`step_block_transform`].
+    Neighbor {
+        block_or_tag: String,
+        /// Offset from the transformed block (`[0, -1, 0]` = the block below).
+        offset: [i32; 3],
+    },
+    /// A weighted random tick: the rule fires only when `roll < weight`, with
+    /// `weight` clamped into `0.0..=1.0`.
+    Weight(f32),
+}
+
+/// One deterministic block transformation: `source_block` becomes
+/// `target_block` after `min_ticks` of elapsed ticks once its requirement
+/// holds, optionally producing/consuming `custom_fluid_id`.
+///
+/// TofuCraftReload's soymilk is the reference: a soymilk cell beside a heat
+/// source hardens into tofu after a fixed number of ticks, and a soaking tofu
+/// block turns back into a fluid. The rule itself is data — no block ids are
+/// hardcoded anywhere in this module.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlockTransformRule {
+    /// Block the rule transforms away from.
+    pub source_block: String,
+    /// Neighbour or weighted gate that must hold first.
+    pub required_neighbor_or_weight: Option<BlockTransformRequirement>,
+    /// Ticks the block must have been scheduled before it can transform.
+    pub min_ticks: u32,
+    /// Block the source becomes.
+    pub target_block: String,
+    /// Fluid this transformation consumes or produces, if any.
+    pub custom_fluid_id: Option<String>,
+}
+
+impl BlockTransformRule {
+    /// An unconditioned transformation that fires after `min_ticks`.
+    pub fn new(
+        source_block: impl Into<String>,
+        target_block: impl Into<String>,
+        min_ticks: u32,
+    ) -> Self {
+        Self {
+            source_block: source_block.into(),
+            target_block: target_block.into(),
+            required_neighbor_or_weight: None,
+            min_ticks,
+            custom_fluid_id: None,
+        }
+    }
+}
+
+/// The transformation a [`step_block_transform`] evaluation resolved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockTransform {
+    pub source_block: String,
+    pub target_block: String,
+    pub custom_fluid_id: Option<String>,
+}
+
+/// Outcome of one [`step_block_transform`] evaluation. Every non-transform
+/// answer names *why* nothing happened, so a silent no-op is impossible.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BlockTransformVerdict {
+    /// `pos` does not hold the rule's source block.
+    NotSourceBlock,
+    /// Fewer than `min_ticks` have elapsed since the block was scheduled.
+    Accumulating {
+        elapsed_ticks: u32,
+        required_ticks: u32,
+    },
+    /// The neighbour requirement is not satisfied.
+    RequirementMissing { required: String },
+    /// The weighted gate rejected this evaluation.
+    WeightRejected { roll: f32, weight: f32 },
+    /// The transformation applies this tick.
+    Transformed(BlockTransform),
+}
+
+/// Evaluate one [`BlockTransformRule`] for the block at `pos`.
+///
+/// `elapsed_ticks` is the caller's scheduled-block age, `roll` the caller's
+/// deterministic random value for the `Weight` branch (ignored otherwise), and
+/// `neighbor_blocks` the caller-resolved expansion of a `#tag` requirement
+/// (ignored for literal ids). Pure and side-effect free: the caller applies the
+/// returned [`BlockTransform`] itself, exactly like the portal detectors, so
+/// datapack fixtures and live worlds evaluate identically.
+///
+/// A malformed requirement never transforms: a non-finite `weight` becomes
+/// `0.0` and a non-finite `roll` fails the gate, both observable through
+/// [`BlockTransformVerdict::WeightRejected`].
+pub fn step_block_transform(
+    rule: &BlockTransformRule,
+    pos: [i32; 3],
+    elapsed_ticks: u32,
+    roll: f32,
+    block_at: &dyn Fn(i32, i32, i32) -> Option<String>,
+    neighbor_blocks: &BTreeSet<String>,
+) -> BlockTransformVerdict {
+    if block_at(pos[0], pos[1], pos[2]).as_deref() != Some(rule.source_block.as_str()) {
+        return BlockTransformVerdict::NotSourceBlock;
+    }
+    if elapsed_ticks < rule.min_ticks {
+        return BlockTransformVerdict::Accumulating {
+            elapsed_ticks,
+            required_ticks: rule.min_ticks,
+        };
+    }
+    match &rule.required_neighbor_or_weight {
+        None => {}
+        Some(BlockTransformRequirement::Neighbor {
+            block_or_tag,
+            offset,
+        }) => {
+            let neighbor = block_at(pos[0] + offset[0], pos[1] + offset[1], pos[2] + offset[2]);
+            let satisfied = match block_or_tag.strip_prefix('#') {
+                Some(_) => neighbor.is_some_and(|id| neighbor_blocks.contains(&id)),
+                None => neighbor.as_deref() == Some(block_or_tag.as_str()),
+            };
+            if !satisfied {
+                return BlockTransformVerdict::RequirementMissing {
+                    required: block_or_tag.clone(),
+                };
+            }
+        }
+        Some(BlockTransformRequirement::Weight(raw_weight)) => {
+            let weight = if raw_weight.is_finite() {
+                raw_weight.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            if !(roll.is_finite() && roll < weight) {
+                return BlockTransformVerdict::WeightRejected { roll, weight };
+            }
+        }
+    }
+    BlockTransformVerdict::Transformed(BlockTransform {
+        source_block: rule.source_block.clone(),
+        target_block: rule.target_block.clone(),
+        custom_fluid_id: rule.custom_fluid_id.clone(),
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Per-dimension environment profile
 // ---------------------------------------------------------------------------
 
@@ -1713,5 +2279,387 @@ mod tests {
         // Truncated read: missing words answer false, extra bits are dropped.
         assert_eq!(unpack_light_mask_longs(&[], 3), vec![false; 3]);
         assert_eq!(unpack_light_mask_longs(&[-1i64], 4).len(), 4);
+    }
+
+    // -- Progression shields (Twilight Forest) ------------------------------
+
+    fn twilight_shield() -> ProgressionShieldRule {
+        ProgressionShieldRule {
+            entry_status_effect: Some("twilightforest:progression_locked".to_string()),
+            ..ProgressionShieldRule::new(
+                "twilightforest:lich_tower_lock",
+                "twilightforest:twilight_forest",
+                "twilightforest:progression:kill_lich",
+                [-8, -8],
+                [8, 8],
+            )
+        }
+    }
+
+    #[test]
+    fn eval_progression_shield_locks_until_advancement_completes() {
+        let rule = twilight_shield();
+        let mut completed: BTreeSet<String> = BTreeSet::new();
+
+        // Locked: entry, breaking and placing are all refused, and the rule's
+        // effect is what a refused entry attempt applies.
+        let locked = eval_progression_shield(&rule, [0, 0], &completed);
+        assert!(locked.in_region);
+        assert!(!locked.advancement_completed);
+        assert!(locked.shield_active());
+        assert!(locked.entry_denied);
+        assert!(locked.block_break_denied);
+        assert!(locked.block_place_denied);
+        assert_eq!(
+            locked.entry_status_effect.as_deref(),
+            Some("twilightforest:progression_locked")
+        );
+
+        // Region edges are inclusive.
+        assert!(eval_progression_shield(&rule, [-8, 8], &completed).shield_active());
+
+        // Completing the advancement unlocks the same chunk immediately.
+        completed.insert("twilightforest:progression:kill_lich".to_string());
+        let open = eval_progression_shield(&rule, [0, 0], &completed);
+        assert!(open.in_region);
+        assert!(open.advancement_completed);
+        assert!(!open.shield_active());
+        assert!(!open.entry_denied);
+        assert!(!open.block_break_denied);
+        assert!(!open.block_place_denied);
+        assert_eq!(open.entry_status_effect, None);
+
+        // Outside the region nothing is shielded, even while locked.
+        let outside = eval_progression_shield(&rule, [64, 0], &BTreeSet::new());
+        assert!(!outside.in_region);
+        assert!(!outside.advancement_completed);
+        assert!(!outside.shield_active());
+        assert!(!outside.entry_denied);
+        assert!(!outside.block_break_denied);
+        assert!(!outside.block_place_denied);
+        assert_eq!(outside.entry_status_effect, None);
+
+        // A rule with one denial switched off keeps the other and still blocks
+        // entry — the denials are independent data, not one flag.
+        let break_allowed = ProgressionShieldRule {
+            deny_block_break: false,
+            ..twilight_shield()
+        };
+        let verdict = eval_progression_shield(&break_allowed, [0, 0], &BTreeSet::new());
+        assert!(verdict.shield_active());
+        assert!(!verdict.block_break_denied);
+        assert!(verdict.block_place_denied);
+        assert!(verdict.entry_denied);
+
+        // Corners written in either order describe the same rectangle.
+        let mut reversed = twilight_shield();
+        reversed.min_chunk = [8, 8];
+        reversed.max_chunk = [-8, -8];
+        assert!(reversed.contains_chunk([0, 0]));
+        assert!(reversed.contains_chunk([-8, -8]));
+        assert!(!reversed.contains_chunk([9, 0]));
+    }
+
+    // -- Custom fluids and block hardening (TofuCraftReload) ----------------
+
+    #[test]
+    fn custom_fluid_spec_matches_its_two_block_forms() {
+        let fluid = CustomFluidSpec::new(
+            "tofucraft:soymilk",
+            "tofucraft:soymilk",
+            "tofucraft:flowing_soymilk",
+        );
+        assert_eq!(fluid.fluid_id, "tofucraft:soymilk");
+        assert!(fluid.is_fluid_block("tofucraft:soymilk"));
+        assert!(fluid.is_fluid_block("tofucraft:flowing_soymilk"));
+        assert!(!fluid.is_fluid_block("minecraft:water"));
+        assert_eq!(fluid.block_for(false), "tofucraft:soymilk");
+        assert_eq!(fluid.block_for(true), "tofucraft:flowing_soymilk");
+        // Water-like NeoForge defaults until the mod overrides them.
+        assert_eq!(fluid.density, 1000);
+        assert_eq!(fluid.viscosity, 1000);
+        assert_eq!(fluid.tick_delay_ticks, 5);
+        assert_eq!(fluid.bucket_item, None);
+
+        let salted = CustomFluidSpec {
+            density: 1200,
+            viscosity: 4000,
+            tick_delay_ticks: 10,
+            bucket_item: Some("tofucraft:soymilk_bucket".to_string()),
+            ..CustomFluidSpec::new(
+                "tofucraft:salted_soymilk",
+                "tofucraft:salted_soymilk",
+                "tofucraft:flowing_salted_soymilk",
+            )
+        };
+        assert_eq!(salted.tick_delay_ticks, 10);
+        assert!(salted.is_fluid_block("tofucraft:flowing_salted_soymilk"));
+        assert!(!salted.is_fluid_block("tofucraft:soymilk"));
+    }
+
+    /// A soymilk cell above magma that hardens into tofu after 20 ticks.
+    fn tofu_hardening_rule() -> BlockTransformRule {
+        BlockTransformRule {
+            required_neighbor_or_weight: Some(BlockTransformRequirement::Neighbor {
+                block_or_tag: "minecraft:magma_block".to_string(),
+                offset: [0, -1, 0],
+            }),
+            custom_fluid_id: Some("tofucraft:soymilk".to_string()),
+            ..BlockTransformRule::new("tofucraft:soymilk", "tofucraft:tofu_block", 20)
+        }
+    }
+
+    fn tofu_world() -> Map<(i32, i32, i32), String> {
+        let mut w = world();
+        set(&mut w, 0, 60, 0, "tofucraft:soymilk");
+        set(&mut w, 0, 59, 0, "minecraft:magma_block");
+        set(&mut w, 3, 60, 0, "tofucraft:tofu_block");
+        w
+    }
+
+    #[test]
+    fn step_block_transform_hardens_tofu_after_required_ticks() {
+        let rule = tofu_hardening_rule();
+        let w = tofu_world();
+        let at = block_at(&w);
+        let no_tags: BTreeSet<String> = BTreeSet::new();
+
+        // One tick early: still accumulating, and it says exactly how far off.
+        assert_eq!(
+            step_block_transform(&rule, [0, 60, 0], 19, 0.0, &at, &no_tags),
+            BlockTransformVerdict::Accumulating {
+                elapsed_ticks: 19,
+                required_ticks: 20,
+            }
+        );
+
+        // At the required tick, with the heat source below: hardens, carrying
+        // the fluid it consumed.
+        let BlockTransformVerdict::Transformed(transform) =
+            step_block_transform(&rule, [0, 60, 0], 20, 0.0, &at, &no_tags)
+        else {
+            panic!("expected Transformed after 20 ticks");
+        };
+        assert_eq!(transform.source_block, "tofucraft:soymilk");
+        assert_eq!(transform.target_block, "tofucraft:tofu_block");
+        assert_eq!(
+            transform.custom_fluid_id.as_deref(),
+            Some("tofucraft:soymilk")
+        );
+
+        // Without the heat source the tick budget alone never transforms.
+        let mut cold = world();
+        set(&mut cold, 0, 60, 0, "tofucraft:soymilk");
+        let cold_at = block_at(&cold);
+        assert_eq!(
+            step_block_transform(&rule, [0, 60, 0], 400, 0.0, &cold_at, &no_tags),
+            BlockTransformVerdict::RequirementMissing {
+                required: "minecraft:magma_block".to_string(),
+            }
+        );
+
+        // A block that is not the rule's source is never touched.
+        assert_eq!(
+            step_block_transform(&rule, [3, 60, 0], 400, 0.0, &at, &no_tags),
+            BlockTransformVerdict::NotSourceBlock
+        );
+
+        // Tag requirements read the caller's expanded member set.
+        let tag_rule = BlockTransformRule {
+            required_neighbor_or_weight: Some(BlockTransformRequirement::Neighbor {
+                block_or_tag: "#minecraft:heat_sources".to_string(),
+                offset: [0, -1, 0],
+            }),
+            ..tofu_hardening_rule()
+        };
+        let mut heat: BTreeSet<String> = BTreeSet::new();
+        heat.insert("minecraft:magma_block".to_string());
+        assert!(matches!(
+            step_block_transform(&tag_rule, [0, 60, 0], 20, 0.0, &at, &heat),
+            BlockTransformVerdict::Transformed(_)
+        ));
+        assert!(matches!(
+            step_block_transform(&tag_rule, [0, 60, 0], 20, 0.0, &at, &no_tags),
+            BlockTransformVerdict::RequirementMissing { .. }
+        ));
+
+        // The weighted branch is deterministic: only a roll below the weight
+        // fires, and a malformed weight never transforms.
+        let weighted = BlockTransformRule {
+            required_neighbor_or_weight: Some(BlockTransformRequirement::Weight(0.25)),
+            ..BlockTransformRule::new("tofucraft:tofu_block", "tofucraft:soymilk", 0)
+        };
+        assert!(matches!(
+            step_block_transform(&weighted, [3, 60, 0], 0, 0.1, &at, &no_tags),
+            BlockTransformVerdict::Transformed(_)
+        ));
+        assert_eq!(
+            step_block_transform(&weighted, [3, 60, 0], 0, 0.5, &at, &no_tags),
+            BlockTransformVerdict::WeightRejected {
+                roll: 0.5,
+                weight: 0.25,
+            }
+        );
+        let malformed = BlockTransformRule {
+            required_neighbor_or_weight: Some(BlockTransformRequirement::Weight(f32::NAN)),
+            ..BlockTransformRule::new("tofucraft:tofu_block", "tofucraft:soymilk", 0)
+        };
+        assert_eq!(
+            step_block_transform(&malformed, [3, 60, 0], 0, 0.0, &at, &no_tags),
+            BlockTransformVerdict::WeightRejected {
+                roll: 0.0,
+                weight: 0.0,
+            }
+        );
+    }
+
+    // -- Immersive gate bridge ---------------------------------------------
+
+    #[test]
+    fn portal_rule_to_immersive_gate_bridges_trigger_shape() {
+        let profiles = builtin_dimension_mod_profiles();
+        let tf = profiles
+            .iter()
+            .find(|p| p.mod_id == "twilightforest")
+            .expect("twilight forest profile");
+        let pool_rule = &tf.portal_rules[0];
+        let target = &tf.dimension_types[0];
+        let frame = GateFrameSpec::facing([100.0, 64.0, -50.0], [0.0, 0.0, 1.0]);
+
+        let gate = portal_rule_to_immersive_gate(
+            pool_rule,
+            7,
+            "minecraft:overworld",
+            &frame,
+            1.0,
+            target,
+            0.0,
+        );
+        assert_eq!(gate.gate_id, 7);
+        assert_eq!(gate.source_dim, "minecraft:overworld");
+        assert_eq!(gate.target_dim, "twilightforest:twilight_forest");
+        // The pool trigger's shape is its own rectangle: 4 cells = 2x2.
+        assert_eq!(gate.half_width, 1.0);
+        assert_eq!(gate.half_height, 1.0);
+        // Vertical-facing gate: the world-up-derived basis.
+        assert_eq!(gate.source_normal, [0.0, 0.0, 1.0]);
+        assert_eq!(gate.source_right, [1.0, 0.0, 0.0]);
+        assert_eq!(gate.source_up, [0.0, 1.0, 0.0]);
+        // No yaw change keeps the destination facing the source's way.
+        assert_eq!(gate.target_normal, [0.0, 0.0, 1.0]);
+        assert_eq!(gate.yaw_delta_deg, 0.0);
+        // 1:1 coordinate scale, and the landing point is the target centre.
+        assert_eq!(gate.scale_ratio, 1.0);
+        assert_eq!(
+            gate.target_center,
+            compute_portal_destination([100.0, 64.0, -50.0], 1.0, target)
+        );
+        assert_eq!(gate.max_recursion, DEFAULT_GATE_MAX_RECURSION);
+
+        // A 180° gate mirrors the destination facing.
+        let flipped = portal_rule_to_immersive_gate(
+            pool_rule,
+            8,
+            "minecraft:overworld",
+            &frame,
+            1.0,
+            target,
+            180.0,
+        );
+        assert!((flipped.target_normal[2] + 1.0).abs() < 1e-6);
+        assert!(flipped.target_normal[0].abs() < 1e-6);
+        assert_eq!(flipped.yaw_delta_deg, 180.0);
+
+        // A vertical-frame rule uses its interior size; the destination's
+        // 8x coordinate scale moves only the landing point.
+        let aether = profiles
+            .iter()
+            .find(|p| p.mod_id == "aether")
+            .expect("aether profile");
+        let frame_rule = &aether.portal_rules[0];
+        let netherish = DimTypeDescriptor {
+            coordinate_scale: 8.0,
+            ..DimTypeDescriptor::defaults("minecraft:the_nether", 0, 256)
+        };
+        let gate = portal_rule_to_immersive_gate(
+            frame_rule,
+            9,
+            "minecraft:overworld",
+            &frame,
+            1.0,
+            &netherish,
+            0.0,
+        );
+        assert_eq!(gate.half_width, 1.0); // min_width 2 / 2
+        assert_eq!(gate.half_height, 1.5); // min_height 3 / 2
+        // The window is 1:1 even though the destination is 8x denser; the
+        // coordinate scale only moves the landing point.
+        assert_eq!(gate.scale_ratio, 1.0);
+        // 80 blocks in the overworld lands 10 blocks out in the nether, the
+        // same destination compute_portal_destination reports.
+        let gate = portal_rule_to_immersive_gate(
+            frame_rule,
+            10,
+            "minecraft:overworld",
+            &GateFrameSpec::facing([80.0, 64.0, -160.0], [0.0, 0.0, 1.0]),
+            1.0,
+            &netherish,
+            0.0,
+        );
+        assert_eq!(gate.target_center, [10.0, 64.0, -20.0]);
+
+        // A trigger with no rectangle degenerates to a point gate at the
+        // frame centre instead of inventing a size.
+        let ad_astra = profiles
+            .iter()
+            .find(|p| p.mod_id == "ad_astra")
+            .expect("ad astra profile");
+        let rocket = &ad_astra.portal_rules[0];
+        let point = portal_rule_to_immersive_gate(
+            rocket,
+            11,
+            "minecraft:overworld",
+            &GateFrameSpec::facing([0.0, 600.0, 0.0], [0.0, 0.0, 1.0]),
+            1.0,
+            &ad_astra.dimension_types[0],
+            0.0,
+        );
+        assert_eq!(point.half_width, 0.0);
+        assert_eq!(point.half_height, 0.0);
+        assert_eq!(point.target_dim, "ad_astra:moon");
+
+        // A degenerate normal and a malformed coordinate scale still produce a
+        // finite frame instead of NaN geometry.
+        let broken = portal_rule_to_immersive_gate(
+            pool_rule,
+            12,
+            "minecraft:overworld",
+            &GateFrameSpec::facing([0.0, 64.0, 0.0], [0.0, 0.0, 0.0]),
+            f64::NAN,
+            &DimTypeDescriptor {
+                coordinate_scale: 0.0,
+                ..DimTypeDescriptor::defaults("test:broken", 0, 256)
+            },
+            f32::NAN,
+        );
+        assert_eq!(broken.scale_ratio, 1.0);
+        assert_eq!(broken.yaw_delta_deg, 0.0);
+        let axes = broken
+            .source_normal
+            .into_iter()
+            .chain(broken.source_right)
+            .chain(broken.source_up)
+            .chain(broken.target_normal)
+            .chain([broken.scale_ratio, broken.yaw_delta_deg]);
+        for v in axes {
+            assert!(v.is_finite(), "gate bridge leaked a non-finite value");
+        }
+        let centers = broken
+            .source_center
+            .into_iter()
+            .chain(broken.target_center);
+        for v in centers {
+            assert!(v.is_finite(), "gate bridge leaked a non-finite centre");
+        }
     }
 }

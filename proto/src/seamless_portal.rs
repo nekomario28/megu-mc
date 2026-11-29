@@ -7,6 +7,12 @@
 //! cache while the player is still approaching the portal, then commits the
 //! dimension swap in a single frame while the atmosphere crossfades.
 //!
+//! The same frame also carries the *generic immersive gate*: one
+//! dimension-agnostic gate record (rectangle, frame, destination transform)
+//! plus destination chunk slices, so a vanilla Nether/End portal and a Twilight
+//! Forest, Eternal Starlight or TofuCraft portal travel over the exact same
+//! contract and render through the same camera math.
+//!
 //! ## `MSP1` wire shape
 //!
 //! Every packet is `b"MSP1"` + `version(1)` + `tag(1)` + a big-endian field
@@ -28,6 +34,19 @@
 //!   sky/fog crossfade.
 //! * tag `0x04` [`SeamlessPortalPacket::PrefetchAck`] — C2S: how many
 //!   destination chunks are hot in standby RAM.
+//! * tag `0x05` [`SeamlessPortalPacket::RegisterGate`] — S2C: declare one
+//!   [`ImmersiveGateSpec`], the dimension-agnostic rectangle + frame +
+//!   destination transform a client renders seamlessly.
+//! * tag `0x06` [`SeamlessPortalPacket::RemoveGate`] — S2C: unregister a gate
+//!   by id once its frame breaks or the portal closes.
+//! * tag `0x07` [`SeamlessPortalPacket::PortalChunkSlice`] — S2C: one
+//!   destination chunk slice streamed *through* a gate so the window view has
+//!   geometry without a dimension transfer, bounded to
+//!   [`MAX_PORTAL_CHUNK_SLICE_BYTES`].
+//!
+//! Tags `0x01`–`0x04` keep their original meaning and byte values; the
+//! immersive-gate additions are strictly additive so a Phase-1 peer keeps
+//! interoperating.
 //!
 //! ## Layers
 //!
@@ -44,6 +63,13 @@
 //!   crossfade state machine driving
 //!   [`SeamlessDimTransitionState::blended_sky_and_fog`] and
 //!   [`SeamlessDimTransitionState::should_suppress_loading_screen`].
+//! * [`ImmersiveGateSpec`] + [`portal_virtual_camera`] +
+//!   [`oblique_clip_projection`] + [`cross_portal_step`] — the generic
+//!   immersive gate: one dimension-agnostic wire spec (vanilla Nether/End and
+//!   every mod portal share it) plus the exact destination-camera transform,
+//!   the oblique near-plane projection that turns the gate rectangle into the
+//!   clip plane at the projection's own depth scale, and the one-way
+//!   walk-through detector.
 //!
 //! Everything is tick/`Instant`-free on the server side: the tracker takes
 //! `now_tick: u64` from the caller, so no `SystemTime` appears anywhere.
@@ -82,11 +108,45 @@ pub const OVERWORLD_SPAWN_FALLBACK: [f64; 3] = [0.0, 64.0, 0.0];
 /// Hard cap on a dimension id's *byte* length on the wire.
 pub const MAX_DIM_ID_BYTES: usize = 128;
 
+/// Hard cap on [`ImmersiveGateSpec::max_recursion`]: every extra level is a
+/// full destination render pass, so a gate may request at most eight.
+pub const MAX_GATE_RECURSION: u8 = 8;
+
+/// Default [`ImmersiveGateSpec::max_recursion`] for a freshly registered gate:
+/// one nested destination view (the gate itself seen through a gate).
+pub const DEFAULT_GATE_MAX_RECURSION: u8 = 1;
+
+/// Hard cap on a gate rectangle's half extents, in blocks. A 64-block-tall
+/// gate is already far past anything vanilla or a dimension mod ships.
+pub const MAX_GATE_HALF_EXTENT: f32 = 32.0;
+
+/// Hard cap on [`ImmersiveGateSpec::scale_ratio`] (source gate size →
+/// destination gate size). Vanilla's 1:8 nether *coordinate* scale is a
+/// separate concern owned by [`resolve_portal_destination`].
+pub const MAX_GATE_SCALE_RATIO: f32 = 4096.0;
+
+/// Hard cap on one [`SeamlessPortalPacket::PortalChunkSlice`] payload, in
+/// bytes. A single section/border slice of a destination chunk is well under
+/// this; a forged length can never trigger a larger allocation.
+pub const MAX_PORTAL_CHUNK_SLICE_BYTES: usize = 64 * 1024;
+
+/// Length under which a gate axis is treated as degenerate, so the frame
+/// builder falls back to a canonical orthonormal basis instead of dividing by
+/// (almost) zero.
+const GATE_EPSILON: f32 = 1e-6;
+
+/// The world's up axis, used only as a last-resort right-vector hint when a
+/// gate supplies neither `source_right` nor `source_up` information.
+const GATE_WORLD_UP: [f32; 3] = [0.0, 1.0, 0.0];
+
 /// Packet discriminants inside the `MSP1` frame.
 const TAG_PREFETCH_HINT: u8 = 0x01;
 const TAG_PREFETCH_CANCEL: u8 = 0x02;
 const TAG_COMMIT_TRANSFER: u8 = 0x03;
 const TAG_PREFETCH_ACK: u8 = 0x04;
+const TAG_REGISTER_GATE: u8 = 0x05;
+const TAG_REMOVE_GATE: u8 = 0x06;
+const TAG_PORTAL_CHUNK_SLICE: u8 = 0x07;
 
 /// Every failure the `MSP1` codec or helpers can produce. Wire-level
 /// truncation/UTF-8/length failures surface as [`Self::Wire`]; everything
@@ -105,6 +165,11 @@ pub enum SeamlessPortalError {
     DimIdTooLong { bytes: usize, max: usize },
     /// `prefetch_radius` exceeded [`MAX_PREFETCH_RADIUS`].
     RadiusOutOfBounds { radius: u8, max: u8 },
+    /// An immersive-gate field decoded outside its documented bound.
+    GateFieldOutOfBounds { field: &'static str },
+    /// A [`PortalChunkPayload`] was larger than
+    /// [`MAX_PORTAL_CHUNK_SLICE_BYTES`].
+    ChunkPayloadTooLarge { bytes: usize, max: usize },
     /// Low-level wire failure (truncation, bad UTF-8, forged lengths).
     Wire(ProtoError),
 }
@@ -121,6 +186,12 @@ impl fmt::Display for SeamlessPortalError {
             }
             Self::RadiusOutOfBounds { radius, max } => {
                 write!(f, "prefetch radius {radius} exceeds {max}")
+            }
+            Self::GateFieldOutOfBounds { field } => {
+                write!(f, "immersive gate field {field} is out of bounds")
+            }
+            Self::ChunkPayloadTooLarge { bytes, max } => {
+                write!(f, "portal chunk slice payload of {bytes} bytes exceeds {max}")
             }
             Self::Wire(e) => write!(f, "wire error: {e}"),
         }
@@ -178,8 +249,343 @@ pub struct SeamlessDimCommit {
     pub keep_momentum: bool,
 }
 
-/// The four `MSP1` packet variants. Direction is implied by the variant:
-/// hints/cancels/commits are S2C, acks are C2S.
+/// One immersive gate, dimension-agnostic by construction: the same wire
+/// record describes a vanilla nether portal, a Twilight Forest pool portal, an
+/// Eternal Starlight / Aether frame and a TofuCraft interact pad, so every
+/// portal in the game shares one codec, one camera transform and one
+/// walk-through detector.
+///
+/// The source gate is the rectangle in `source_dim` centred at
+/// [`Self::source_center`], spanned by `source_right`/`source_up` (half extents
+/// [`Self::half_width`]/[`Self::half_height`]) and facing
+/// `source_normal`: the "front" is the `+normal` side, which is where a player
+/// stands before walking in. `target_center`/`target_normal` describe the
+/// corresponding rectangle in `target_dim`; `yaw_delta_deg` carries the
+/// in-plane rotation between the two frames and `scale_ratio` the size ratio
+/// (source half extents × `scale_ratio` = destination half extents).
+///
+/// Wire bounds: ids ≤ [`MAX_DIM_ID_BYTES`], every float finite, half extents
+/// in `0.0..=`[`MAX_GATE_HALF_EXTENT`], `yaw_delta_deg` in `-360.0..=360.0`,
+/// `scale_ratio` in `0.0..=`[`MAX_GATE_SCALE_RATIO`] (exclusive of 0) and
+/// `max_recursion` ≤ [`MAX_GATE_RECURSION`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImmersiveGateSpec {
+    /// Stable gate identity; [`SeamlessPortalPacket::RemoveGate`] and
+    /// [`SeamlessPortalPacket::PortalChunkSlice`] address it.
+    pub gate_id: u64,
+    /// Dimension the rectangle lives in (`"minecraft:overworld"`, …).
+    pub source_dim: String,
+    /// Dimension seen through the rectangle.
+    pub target_dim: String,
+    /// Rectangle centre in `source_dim`.
+    pub source_center: [f64; 3],
+    /// Unit plane normal in `source_dim`; `+normal` is the approaching side.
+    pub source_normal: [f32; 3],
+    /// Unit in-plane axis; `source_right × source_up == source_normal`.
+    pub source_right: [f32; 3],
+    /// Unit in-plane axis pointing at the top of the rectangle.
+    pub source_up: [f32; 3],
+    /// Half the rectangle's width, in blocks.
+    pub half_width: f32,
+    /// Half the rectangle's height, in blocks.
+    pub half_height: f32,
+    /// Rectangle centre in `target_dim`.
+    pub target_center: [f64; 3],
+    /// Unit plane normal of the destination rectangle.
+    pub target_normal: [f32; 3],
+    /// In-plane rotation from the source frame to the destination frame, in
+    /// degrees about the world `+Y` axis; also the yaw the player gains when
+    /// walking through (a proper rotation — a person is never mirrored).
+    pub yaw_delta_deg: f32,
+    /// Destination size / source size. `1.0` keeps the rectangle identical.
+    pub scale_ratio: f32,
+    /// Nested destination views this gate may render, capped at
+    /// [`MAX_GATE_RECURSION`].
+    pub max_recursion: u8,
+}
+
+impl ImmersiveGateSpec {
+    /// A gate on the canonical `+Z` frame with unit half extents and the
+    /// identity destination transform: the destination faces the same way, no
+    /// yaw change, no scaling, one recursion level. Built-in profiles and the
+    /// mod adapter start here and override the frame, size and destination from
+    /// the portal shape they actually detected.
+    pub fn new(
+        gate_id: u64,
+        source_dim: impl Into<String>,
+        target_dim: impl Into<String>,
+        source_center: [f64; 3],
+        target_center: [f64; 3],
+    ) -> Self {
+        Self {
+            gate_id,
+            source_dim: source_dim.into(),
+            target_dim: target_dim.into(),
+            source_center,
+            source_normal: [0.0, 0.0, 1.0],
+            source_right: [1.0, 0.0, 0.0],
+            source_up: [0.0, 1.0, 0.0],
+            half_width: 1.0,
+            half_height: 1.0,
+            target_center,
+            target_normal: [0.0, 0.0, 1.0],
+            yaw_delta_deg: 0.0,
+            scale_ratio: 1.0,
+            max_recursion: DEFAULT_GATE_MAX_RECURSION,
+        }
+    }
+
+    /// Sanitized, orthonormal source frame of this gate.
+    pub fn source_frame(&self) -> GateFrame {
+        let (right, up, normal) = orthonormal_gate_axes(
+            sanitize_f32x3(self.source_normal),
+            sanitize_f32x3(self.source_right),
+            sanitize_f32x3(self.source_up),
+        );
+        GateFrame {
+            center: sanitize_f64x3(self.source_center),
+            right,
+            up,
+            normal,
+            half_width: sanitize_half_extent(self.half_width),
+            half_height: sanitize_half_extent(self.half_height),
+        }
+    }
+
+    /// Sanitized destination frame: `target_center` + `target_normal` with the
+    /// in-plane roll carried by `yaw_delta_deg` and the extents scaled by
+    /// `scale_ratio`.
+    pub fn destination_frame(&self) -> GateFrame {
+        let source = self.source_frame();
+        let yaw = sanitize_yaw_delta(self.yaw_delta_deg);
+        let scale = sanitize_scale_ratio(self.scale_ratio);
+        let (right, up, normal) = orthonormal_gate_axes(
+            sanitize_f32x3(self.target_normal),
+            rotate_y_deg(source.right, yaw),
+            rotate_y_deg(source.up, yaw),
+        );
+        GateFrame {
+            center: sanitize_f64x3(self.target_center),
+            right,
+            up,
+            normal,
+            half_width: sanitize_half_extent(source.half_width * scale),
+            half_height: sanitize_half_extent(source.half_height * scale),
+        }
+    }
+
+    /// Every bound this spec must satisfy before a server registers it: ids
+    /// non-empty and within [`MAX_DIM_ID_BYTES`], all floats finite, extents
+    /// inside [`MAX_GATE_HALF_EXTENT`], `yaw_delta_deg` inside `±360`,
+    /// `scale_ratio` in `0 < r ≤` [`MAX_GATE_SCALE_RATIO`], `max_recursion` ≤
+    /// [`MAX_GATE_RECURSION`], and a non-degenerate source basis.
+    ///
+    /// The encoder repairs what it can (it substitutes a canonical basis for a
+    /// degenerate one), so this is the *pre-flight* check a server runs before
+    /// registering a gate — a rejected spec is a broken portal shape, never a
+    /// silent visual fallback.
+    pub fn validate(&self) -> Result<(), SeamlessPortalError> {
+        if self.source_dim.is_empty() || self.source_dim.len() > MAX_DIM_ID_BYTES {
+            return Err(SeamlessPortalError::GateFieldOutOfBounds {
+                field: "source_dim",
+            });
+        }
+        if self.target_dim.is_empty() || self.target_dim.len() > MAX_DIM_ID_BYTES {
+            return Err(SeamlessPortalError::GateFieldOutOfBounds {
+                field: "target_dim",
+            });
+        }
+        for (field, v) in [
+            ("source_center", self.source_center[0]),
+            ("source_center", self.source_center[1]),
+            ("source_center", self.source_center[2]),
+            ("target_center", self.target_center[0]),
+            ("target_center", self.target_center[1]),
+            ("target_center", self.target_center[2]),
+        ] {
+            if !v.is_finite() {
+                return Err(SeamlessPortalError::NonFiniteFloat(field));
+            }
+        }
+        for (field, v) in [
+            ("source_normal", self.source_normal),
+            ("source_right", self.source_right),
+            ("source_up", self.source_up),
+            ("target_normal", self.target_normal),
+        ] {
+            if !all_finite3(v) {
+                return Err(SeamlessPortalError::NonFiniteFloat(field));
+            }
+        }
+        for (field, axis) in [
+            ("source_normal", self.source_normal),
+            ("source_right", self.source_right),
+            ("source_up", self.source_up),
+            ("target_normal", self.target_normal),
+        ] {
+            if len3(axis) <= GATE_EPSILON {
+                return Err(SeamlessPortalError::GateFieldOutOfBounds { field });
+            }
+        }
+        for (field, v) in [
+            ("half_width", self.half_width),
+            ("half_height", self.half_height),
+        ] {
+            if !v.is_finite() || !(0.0..=MAX_GATE_HALF_EXTENT).contains(&v) {
+                return Err(SeamlessPortalError::GateFieldOutOfBounds { field });
+            }
+        }
+        if !self.yaw_delta_deg.is_finite() || self.yaw_delta_deg.abs() > 360.0 {
+            return Err(SeamlessPortalError::GateFieldOutOfBounds {
+                field: "yaw_delta_deg",
+            });
+        }
+        if !self.scale_ratio.is_finite()
+            || self.scale_ratio <= 0.0
+            || self.scale_ratio > MAX_GATE_SCALE_RATIO
+        {
+            return Err(SeamlessPortalError::GateFieldOutOfBounds {
+                field: "scale_ratio",
+            });
+        }
+        if self.max_recursion > MAX_GATE_RECURSION {
+            return Err(SeamlessPortalError::GateFieldOutOfBounds {
+                field: "max_recursion",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// An orthonormal gate frame in one dimension's coordinates: the rectangle a
+/// player walks through, plus its half extents.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GateFrame {
+    /// Rectangle centre.
+    pub center: [f64; 3],
+    /// Unit in-plane axis; `right × up == normal`.
+    pub right: [f32; 3],
+    /// Unit in-plane axis pointing at the top of the rectangle.
+    pub up: [f32; 3],
+    /// Unit plane normal; `+normal` is the front of the gate.
+    pub normal: [f32; 3],
+    pub half_width: f32,
+    pub half_height: f32,
+}
+
+impl GateFrame {
+    /// Frame from raw parts, `right`/`up`/`normal` orthonormalized.
+    pub fn new(
+        center: [f64; 3],
+        normal: [f32; 3],
+        right: [f32; 3],
+        up: [f32; 3],
+        half_width: f32,
+        half_height: f32,
+    ) -> Self {
+        let (right, up, normal) = orthonormal_gate_axes(normal, right, up);
+        Self {
+            center,
+            right,
+            up,
+            normal,
+            half_width,
+            half_height,
+        }
+    }
+
+    /// Signed distance of `pos` from the gate plane: positive in front.
+    pub fn signed_distance(&self, pos: [f64; 3]) -> f64 {
+        dot_pos_dir(sub_pos(pos, self.center), self.normal)
+    }
+
+    /// Gate-local `[right, up, normal]` offsets of `pos`.
+    pub fn local(&self, pos: [f64; 3]) -> [f64; 3] {
+        let rel = sub_pos(pos, self.center);
+        [
+            dot_pos_dir(rel, self.right),
+            dot_pos_dir(rel, self.up),
+            dot_pos_dir(rel, self.normal),
+        ]
+    }
+
+    /// Whether in-plane offsets are inside the rectangle (edges inclusive).
+    pub fn contains_local(&self, right_offset: f64, up_offset: f64) -> bool {
+        right_offset.abs() <= f64::from(self.half_width)
+            && up_offset.abs() <= f64::from(self.half_height)
+    }
+}
+
+/// A bounded [`SeamlessPortalPacket::PortalChunkSlice`] payload.
+///
+/// The bytes are a caller-owned opaque chunk slice (palette, biome and
+/// block-entity bytes for one chunk), so the wire layer never interprets them
+/// and never truncates them: an over-size payload is refused at construction
+/// ([`Self::new`]) and by the decoder's length bound
+/// ([`SeamlessPortalError::Wire`] with `LengthOutOfBounds`). Silently cutting a
+/// chunk payload in half would ship corrupt geometry, which is why this is a
+/// newtype instead of a bare `Vec<u8>`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PortalChunkPayload(Vec<u8>);
+
+impl PortalChunkPayload {
+    /// Empty payload (a slice that only carries structure so far).
+    pub fn empty() -> Self {
+        Self(Vec::new())
+    }
+
+    /// Wrap an opaque chunk slice, refusing anything above
+    /// [`MAX_PORTAL_CHUNK_SLICE_BYTES`].
+    pub fn new(bytes: Vec<u8>) -> Result<Self, SeamlessPortalError> {
+        if bytes.len() > MAX_PORTAL_CHUNK_SLICE_BYTES {
+            return Err(SeamlessPortalError::ChunkPayloadTooLarge {
+                bytes: bytes.len(),
+                max: MAX_PORTAL_CHUNK_SLICE_BYTES,
+            });
+        }
+        Ok(Self(bytes))
+    }
+
+    /// The opaque payload bytes.
+    pub fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Payload length in bytes.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether the slice carries no bytes yet.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The payload bytes, by value.
+    pub fn into_vec(self) -> Vec<u8> {
+        self.0
+    }
+}
+
+impl AsRef<[u8]> for PortalChunkPayload {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl TryFrom<Vec<u8>> for PortalChunkPayload {
+    type Error = SeamlessPortalError;
+
+    fn try_from(value: Vec<u8>) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+/// The `MSP1` packet variants. Direction is implied by the variant:
+/// hints/cancels/commits/gates/slices are S2C, acks are C2S.
+///
+/// Tags `0x01`–`0x04` are frozen from Phase 1; `0x05`–`0x07` are the additive
+/// immersive-gate family.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SeamlessPortalPacket {
     PrefetchHint(PortalPrefetchHint),
@@ -193,6 +599,133 @@ pub enum SeamlessPortalPacket {
         ready_chunks: u16,
         total_chunks: u16,
     },
+    /// S2C: declare (or replace) one immersive gate.
+    RegisterGate(ImmersiveGateSpec),
+    /// S2C: drop a gate whose frame broke or whose portal closed.
+    RemoveGate {
+        /// [`ImmersiveGateSpec::gate_id`] being released.
+        gate_id: u64,
+    },
+    /// S2C: one destination chunk slice streamed through a gate so the window
+    /// view is complete without a dimension transfer.
+    PortalChunkSlice {
+        /// Gate this slice is visible through.
+        gate_id: u64,
+        /// Dimension the chunk lives in.
+        dim_id: String,
+        cx: i32,
+        cz: i32,
+        /// Opaque chunk bytes, bounded by [`MAX_PORTAL_CHUNK_SLICE_BYTES`].
+        chunk_payload: PortalChunkPayload,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// Vector helpers (gate frames only; everything here is fail-closed)
+// ---------------------------------------------------------------------------
+
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn len3(v: [f32; 3]) -> f32 {
+    dot3(v, v).max(0.0).sqrt()
+}
+
+fn normalize3_or(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let len = len3(v);
+    if !len.is_finite() || len <= GATE_EPSILON {
+        fallback
+    } else {
+        [v[0] / len, v[1] / len, v[2] / len]
+    }
+}
+
+/// Right-handed rotation of `v` about the world `+Y` axis by `deg` degrees.
+fn rotate_y_deg(v: [f32; 3], deg: f32) -> [f32; 3] {
+    let rad = deg.to_radians();
+    let (sin, cos) = (rad.sin(), rad.cos());
+    [v[0] * cos + v[2] * sin, v[1], -v[0] * sin + v[2] * cos]
+}
+
+fn sub_pos(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+/// Dot product of a world position and a unit direction.
+fn dot_pos_dir(pos: [f64; 3], dir: [f32; 3]) -> f64 {
+    pos[0] * f64::from(dir[0]) + pos[1] * f64::from(dir[1]) + pos[2] * f64::from(dir[2])
+}
+
+/// Orthonormal `(right, up, normal)` basis from a gate's declared axes.
+///
+/// `normal` is authoritative; `right` is the hint projected into the plane;
+/// `up` is only consulted when the right hint is degenerate, and the world up
+/// axis is the last resort. Every step falls back instead of dividing by a
+/// near-zero length, so a malformed gate renders as a canonical `+Z` rectangle
+/// rather than producing NaN view matrices. [`ImmersiveGateSpec::validate`]
+/// reports such a gate so the server can refuse to register it.
+fn orthonormal_gate_axes(
+    normal: [f32; 3],
+    right_hint: [f32; 3],
+    up_hint: [f32; 3],
+) -> ([f32; 3], [f32; 3], [f32; 3]) {
+    let n = normalize3_or(normal, [0.0, 0.0, 1.0]);
+    let projected = [
+        right_hint[0] - n[0] * dot3(right_hint, n),
+        right_hint[1] - n[1] * dot3(right_hint, n),
+        right_hint[2] - n[2] * dot3(right_hint, n),
+    ];
+    let mut right = projected;
+    if len3(right) <= GATE_EPSILON {
+        right = cross3(up_hint, n);
+    }
+    if len3(right) <= GATE_EPSILON {
+        right = cross3(GATE_WORLD_UP, n);
+    }
+    let right = normalize3_or(right, [1.0, 0.0, 0.0]);
+    let up = normalize3_or(cross3(n, right), [0.0, 1.0, 0.0]);
+    (right, up, n)
+}
+
+/// Gate-local offsets of `point` in `from`, re-expressed in `to` with the
+/// depth axis negated — the standard portalling transform, applied to a free
+/// vector (forward/up/velocity).
+fn gate_direction_to_destination(from: &GateFrame, to: &GateFrame, dir: [f32; 3]) -> [f32; 3] {
+    let a = dot3(dir, from.right);
+    let b = dot3(dir, from.up);
+    let c = dot3(dir, from.normal);
+    [
+        a * to.right[0] + b * to.up[0] - c * to.normal[0],
+        a * to.right[1] + b * to.up[1] - c * to.normal[1],
+        a * to.right[2] + b * to.up[2] - c * to.normal[2],
+    ]
+}
+
+/// `point` re-expressed in `to`'s frame from `from`'s, depth axis negated and
+/// lateral offsets scaled by `scale`.
+fn gate_point_to_destination(
+    from: &GateFrame,
+    to: &GateFrame,
+    point: [f64; 3],
+    scale: f64,
+) -> [f64; 3] {
+    let [u, v, w] = from.local(point);
+    let mut out = to.center;
+    for (axis, component) in out.iter_mut().enumerate() {
+        *component += scale
+            * (u * f64::from(to.right[axis]) + v * f64::from(to.up[axis])
+                - w * f64::from(to.normal[axis]));
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -221,6 +754,40 @@ fn sanitize_f64x3(v: [f64; 3]) -> [f64; 3] {
 
 fn sanitize_f32x3(v: [f32; 3]) -> [f32; 3] {
     [sanitize_f32(v[0]), sanitize_f32(v[1]), sanitize_f32(v[2])]
+}
+
+/// Clamp a gate half extent into `0.0..=`[`MAX_GATE_HALF_EXTENT`]; a
+/// non-finite extent becomes 0.0 (a point gate) rather than poisoning the
+/// rectangle.
+fn sanitize_half_extent(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, MAX_GATE_HALF_EXTENT)
+    } else {
+        0.0
+    }
+}
+
+/// Clamp a gate yaw delta into `-360.0..=360.0` degrees.
+fn sanitize_yaw_delta(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(-360.0, 360.0)
+    } else {
+        0.0
+    }
+}
+
+/// Positive, finite, bounded gate scale ratio; degenerate input becomes `1.0`
+/// (identical gate on both sides) instead of a collapsed or infinite portal.
+fn sanitize_scale_ratio(v: f32) -> f32 {
+    if v.is_finite() && v > 0.0 {
+        v.min(MAX_GATE_SCALE_RATIO)
+    } else {
+        1.0
+    }
+}
+
+fn all_finite3(v: [f32; 3]) -> bool {
+    v.iter().all(|x| x.is_finite())
 }
 
 /// Truncate `s` to at most [`MAX_DIM_ID_BYTES`] bytes on a UTF-8 boundary so
@@ -369,11 +936,156 @@ fn decode_commit(r: &mut WireReader<'_>) -> Result<SeamlessDimCommit, SeamlessPo
     })
 }
 
+fn encode_gate(w: &mut WireWriter, g: &ImmersiveGateSpec) {
+    w.write_u64(g.gate_id);
+    write_dim_id(w, sanitize_dim_id(&g.source_dim));
+    write_dim_id(w, sanitize_dim_id(&g.target_dim));
+    write_f64x3(w, sanitize_f64x3(g.source_center));
+    let normal = sanitize_f32x3(g.source_normal);
+    let right = sanitize_f32x3(g.source_right);
+    let up = sanitize_f32x3(g.source_up);
+    let (normal, right, up) =
+        if len3(normal) <= GATE_EPSILON || len3(right) <= GATE_EPSILON || len3(up) <= GATE_EPSILON {
+            // No usable plane: emit the canonical +Z frame instead of a
+            // rectangle the decoder could not orient at all.
+            ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+        } else {
+            (normal, right, up)
+        };
+    write_f32x3(w, normal);
+    write_f32x3(w, right);
+    write_f32x3(w, up);
+    w.write_f32(sanitize_half_extent(g.half_width));
+    w.write_f32(sanitize_half_extent(g.half_height));
+    write_f64x3(w, sanitize_f64x3(g.target_center));
+    let target_normal = sanitize_f32x3(g.target_normal);
+    let target_normal = if len3(target_normal) <= GATE_EPSILON {
+        [0.0, 0.0, 1.0]
+    } else {
+        target_normal
+    };
+    write_f32x3(w, target_normal);
+    w.write_f32(sanitize_yaw_delta(g.yaw_delta_deg));
+    w.write_f32(sanitize_scale_ratio(g.scale_ratio));
+    w.write_u8(g.max_recursion.min(MAX_GATE_RECURSION));
+}
+
+fn decode_gate(r: &mut WireReader<'_>) -> Result<ImmersiveGateSpec, SeamlessPortalError> {
+    let gate_id = r.read_u64()?;
+    let source_dim = read_dim_id(r)?;
+    let target_dim = read_dim_id(r)?;
+    let source_center = read_f64x3(r, "source_center")?;
+    let source_normal = read_f32x3(r, "source_normal")?;
+    let source_right = read_f32x3(r, "source_right")?;
+    let source_up = read_f32x3(r, "source_up")?;
+    // A gate with no usable plane is rejected rather than rendered against a
+    // silently substituted canonical frame: [`ImmersiveGateSpec::validate`]
+    // reports the same thing, and the encoder repairs a degenerate basis before
+    // it ever reaches this point.
+    for (field, axis) in [
+        ("source_normal", source_normal),
+        ("source_right", source_right),
+        ("source_up", source_up),
+    ] {
+        if len3(axis) <= GATE_EPSILON {
+            return Err(SeamlessPortalError::GateFieldOutOfBounds { field });
+        }
+    }
+    let half_width = read_f32_checked(r, "half_width")?;
+    if !(0.0..=MAX_GATE_HALF_EXTENT).contains(&half_width) {
+        return Err(SeamlessPortalError::GateFieldOutOfBounds {
+            field: "half_width",
+        });
+    }
+    let half_height = read_f32_checked(r, "half_height")?;
+    if !(0.0..=MAX_GATE_HALF_EXTENT).contains(&half_height) {
+        return Err(SeamlessPortalError::GateFieldOutOfBounds {
+            field: "half_height",
+        });
+    }
+    let target_center = read_f64x3(r, "target_center")?;
+    let target_normal = read_f32x3(r, "target_normal")?;
+    if len3(target_normal) <= GATE_EPSILON {
+        return Err(SeamlessPortalError::GateFieldOutOfBounds {
+            field: "target_normal",
+        });
+    }
+    let yaw_delta_deg = read_f32_checked(r, "yaw_delta_deg")?;
+    if yaw_delta_deg.abs() > 360.0 {
+        return Err(SeamlessPortalError::GateFieldOutOfBounds {
+            field: "yaw_delta_deg",
+        });
+    }
+    let scale_ratio = read_f32_checked(r, "scale_ratio")?;
+    if scale_ratio <= 0.0 || scale_ratio > MAX_GATE_SCALE_RATIO {
+        return Err(SeamlessPortalError::GateFieldOutOfBounds {
+            field: "scale_ratio",
+        });
+    }
+    let max_recursion = r.read_u8()?;
+    if max_recursion > MAX_GATE_RECURSION {
+        return Err(SeamlessPortalError::GateFieldOutOfBounds {
+            field: "max_recursion",
+        });
+    }
+    Ok(ImmersiveGateSpec {
+        gate_id,
+        source_dim,
+        target_dim,
+        source_center,
+        source_normal,
+        source_right,
+        source_up,
+        half_width,
+        half_height,
+        target_center,
+        target_normal,
+        yaw_delta_deg,
+        scale_ratio,
+        max_recursion,
+    })
+}
+
+fn encode_portal_chunk_slice(
+    w: &mut WireWriter,
+    gate_id: u64,
+    dim_id: &str,
+    cx: i32,
+    cz: i32,
+    payload: &PortalChunkPayload,
+) {
+    w.write_u64(gate_id);
+    write_dim_id(w, sanitize_dim_id(dim_id));
+    w.write_i32(cx);
+    w.write_i32(cz);
+    // The newtype already bounds the payload, so this write is exact.
+    w.write_bytes(payload.as_slice());
+}
+
+fn decode_portal_chunk_slice(
+    r: &mut WireReader<'_>,
+) -> Result<SeamlessPortalPacket, SeamlessPortalError> {
+    let gate_id = r.read_u64()?;
+    let dim_id = read_dim_id(r)?;
+    let cx = r.read_i32()?;
+    let cz = r.read_i32()?;
+    let raw = r.read_bytes(MAX_PORTAL_CHUNK_SLICE_BYTES)?;
+    Ok(SeamlessPortalPacket::PortalChunkSlice {
+        gate_id,
+        dim_id,
+        cx,
+        cz,
+        chunk_payload: PortalChunkPayload::new(raw.to_vec())?,
+    })
+}
+
 /// Encode one `MSP1` packet. The encoder is total and fail-closed: it
 /// sanitizes rather than emits anything the decoder would reject — non-finite
 /// floats become `0.0`, `prefetch_radius` clamps to
 /// [`MAX_PREFETCH_RADIUS`], `crossfade_ms` clamps to [`MAX_CROSSFADE_MS`],
-/// and dimension ids truncate to [`MAX_DIM_ID_BYTES`] on a UTF-8 boundary.
+/// dimension ids truncate to [`MAX_DIM_ID_BYTES`] on a UTF-8 boundary, and
+/// immersive-gate fields clamp to their wire bounds (a degenerate gate basis is
+/// replaced wholesale by the canonical `+Z` frame).
 pub fn encode_seamless_portal_packet(packet: &SeamlessPortalPacket) -> Vec<u8> {
     let mut w = WireWriter::new();
     w.raw(&SEAMLESS_PORTAL_MAGIC);
@@ -400,6 +1112,24 @@ pub fn encode_seamless_portal_packet(packet: &SeamlessPortalPacket) -> Vec<u8> {
             w.write_u64(*transfer_id);
             w.write_u16(*ready_chunks);
             w.write_u16(*total_chunks);
+        }
+        SeamlessPortalPacket::RegisterGate(gate) => {
+            w.write_u8(TAG_REGISTER_GATE);
+            encode_gate(&mut w, gate);
+        }
+        SeamlessPortalPacket::RemoveGate { gate_id } => {
+            w.write_u8(TAG_REMOVE_GATE);
+            w.write_u64(*gate_id);
+        }
+        SeamlessPortalPacket::PortalChunkSlice {
+            gate_id,
+            dim_id,
+            cx,
+            cz,
+            chunk_payload,
+        } => {
+            w.write_u8(TAG_PORTAL_CHUNK_SLICE);
+            encode_portal_chunk_slice(&mut w, *gate_id, dim_id, *cx, *cz, chunk_payload);
         }
     }
     w.into_vec()
@@ -435,10 +1165,249 @@ pub fn decode_seamless_portal_packet(
             ready_chunks: r.read_u16()?,
             total_chunks: r.read_u16()?,
         },
+        TAG_REGISTER_GATE => SeamlessPortalPacket::RegisterGate(decode_gate(&mut r)?),
+        TAG_REMOVE_GATE => SeamlessPortalPacket::RemoveGate {
+            gate_id: r.read_u64()?,
+        },
+        TAG_PORTAL_CHUNK_SLICE => decode_portal_chunk_slice(&mut r)?,
         other => return Err(SeamlessPortalError::UnknownTag(other)),
     };
     r.finish()?;
     Ok(packet)
+}
+
+// ---------------------------------------------------------------------------
+// Immersive gate math: destination camera, oblique clip, walk-through
+// ---------------------------------------------------------------------------
+
+/// The destination-frame camera a renderer must use to draw the world behind
+/// an immersive gate: where the viewer is in the destination dimension, which
+/// way that camera looks, and the destination gate plane expressed in its view
+/// space ready for [`oblique_clip_projection`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PortalVirtualCamera {
+    /// Eye position in `target_dim`.
+    pub pos: [f64; 3],
+    /// Unit forward axis in `target_dim`.
+    pub forward: [f32; 3],
+    /// Unit up axis in `target_dim` (orthogonalized against `forward`).
+    pub up: [f32; 3],
+    /// Unit right axis in `target_dim`; `right × up == -forward`.
+    pub right: [f32; 3],
+    /// Yaw, in degrees, the player's camera advances when walking through —
+    /// the gate's `yaw_delta_deg` echoed so a caller never re-derives it.
+    pub yaw_delta_deg: f32,
+    /// The destination gate plane in this camera's view space, normalized with
+    /// the kept side (everything visible through the gate) positive. Feed it
+    /// straight to [`oblique_clip_projection`]. All zeros when the gate has no
+    /// usable plane, which that function treats as "keep your own near plane".
+    pub near_clip_plane_view: [f32; 4],
+}
+
+/// Transform a viewer's camera from the source side of `gate` into the
+/// destination dimension's coordinate frame.
+///
+/// The transform is exact and mirror-in-depth, the standard portal transform:
+///
+/// 1. decompose the eye's offset from the source rectangle into
+///    gate-local `(right, up, normal)`;
+/// 2. re-express those offsets in the destination frame with the **depth axis
+///    negated** and every gate-local offset (depth included) scaled by
+///    [`ImmersiveGateSpec::scale_ratio`], so a viewer standing in front of the
+///    source gate becomes a viewer behind the destination gate looking through
+///    it — the window illusion — and a viewer who has just crossed lands
+///    continuously on the destination's front side;
+/// 3. apply the same depth-negating re-expression to `forward`/`up`, then
+///    re-orthonormalize.
+///
+/// At the crossing plane the mirrored depth is zero, so position and direction
+/// are continuous: nothing snaps, and a caller never has to blend two cameras.
+/// Everything is total: a malformed gate falls back to a canonical `+Z`
+/// rectangle and non-finite camera input is sanitized, never propagated.
+pub fn portal_virtual_camera(
+    cam_pos: [f64; 3],
+    cam_forward: [f32; 3],
+    cam_up: [f32; 3],
+    gate: &ImmersiveGateSpec,
+) -> PortalVirtualCamera {
+    let source = gate.source_frame();
+    let destination = gate.destination_frame();
+    let scale = f64::from(sanitize_scale_ratio(gate.scale_ratio));
+
+    let pos = gate_point_to_destination(
+        &source,
+        &destination,
+        sanitize_f64x3(cam_pos),
+        scale,
+    );
+    let forward = normalize3_or(
+        gate_direction_to_destination(
+            &source,
+            &destination,
+            sanitize_f32x3(cam_forward),
+        ),
+        [0.0, 0.0, -1.0],
+    );
+    let up_hint = gate_direction_to_destination(&source, &destination, sanitize_f32x3(cam_up));
+    let right = normalize3_or(cross3(forward, up_hint), [1.0, 0.0, 0.0]);
+    let up = normalize3_or(cross3(right, forward), [0.0, 1.0, 0.0]);
+
+    // The destination gate plane, in this camera's view space. View space here
+    // is wgpu's: +x right, +y up, -z forward, so the plane's normal components
+    // are the destination normal dotted into that basis and its offset is the
+    // signed distance from the eye along the plane's normal.
+    let plane_normal = destination.normal;
+    let plane_offset = dot_pos_dir(sub_pos(pos, destination.center), plane_normal) as f32;
+    let view_normal = [
+        dot3(right, plane_normal),
+        dot3(up, plane_normal),
+        -dot3(forward, plane_normal),
+    ];
+    let plane_len = len3(view_normal);
+
+    PortalVirtualCamera {
+        pos,
+        forward,
+        up,
+        right,
+        yaw_delta_deg: sanitize_yaw_delta(gate.yaw_delta_deg),
+        near_clip_plane_view: if plane_len <= GATE_EPSILON {
+            [0.0, 0.0, 0.0, 0.0]
+        } else {
+            [
+                view_normal[0] / plane_len,
+                view_normal[1] / plane_len,
+                view_normal[2] / plane_len,
+                plane_offset / plane_len,
+            ]
+        },
+    }
+}
+
+/// Replace a projection's depth row with the oblique near plane defined by
+/// `clip_plane_view`, for wgpu's `[0, 1]` depth range.
+///
+/// `proj` is row-major (`clip = proj · view_pos`) and `clip_plane_view` is the
+/// plane in *view* space as `nx·x + ny·y + nz·z + d`, with its normal pointing
+/// at the half-space to KEEP. The result is `proj` with row 2 replaced by
+/// `depth_scale · plane/|plane_normal|`, where `depth_scale = |proj[2].xyz|`
+/// is the incoming projection's own depth coefficient per view-space unit.
+///
+/// What that buys, all pinned by tests:
+///
+/// * every point on the plane maps to `clip_z == 0`, so `z_ndc == 0.0` —
+///   wgpu's near plane — and the destination world is clipped exactly at the
+///   portal rectangle with no depth leak;
+/// * points behind the plane map to `z_ndc < 0.0` and are discarded;
+/// * the depth slope per view-space unit is the projection's own, so geometry
+///   the unmodified projection kept inside its far plane cannot be newly
+///   clipped (`z_ndc` only shrinks once the portal plane is at or beyond the
+///   original near plane);
+/// * rows 0, 1 and 3 are untouched, so the frustum shape and `w` are unchanged.
+///
+/// Degenerate input — a non-finite matrix or plane, a zero-length plane
+/// normal, or a projection with no depth row — returns `proj` verbatim: the
+/// caller keeps its own near plane rather than receiving a NaN matrix. This
+/// targets the standard `near == 0`, `far == 1` convention; a reversed-Z
+/// projection would need the plane mapped to 1 instead and must not use it.
+pub fn oblique_clip_projection(proj: [[f32; 4]; 4], clip_plane_view: [f32; 4]) -> [[f32; 4]; 4] {
+    if !matrix4_finite(&proj) || !clip_plane_view.iter().all(|v| v.is_finite()) {
+        return proj;
+    }
+    let normal_len = len3([
+        clip_plane_view[0],
+        clip_plane_view[1],
+        clip_plane_view[2],
+    ]);
+    if normal_len <= GATE_EPSILON {
+        return proj;
+    }
+    let depth_scale = len3([proj[2][0], proj[2][1], proj[2][2]]);
+    if !depth_scale.is_finite() || depth_scale <= GATE_EPSILON {
+        return proj;
+    }
+    let k = depth_scale / normal_len;
+    let mut out = proj;
+    out[2] = [
+        clip_plane_view[0] * k,
+        clip_plane_view[1] * k,
+        clip_plane_view[2] * k,
+        clip_plane_view[3] * k,
+    ];
+    out
+}
+
+fn matrix4_finite(m: &[[f32; 4]; 4]) -> bool {
+    m.iter().all(|row| row.iter().all(|v| v.is_finite()))
+}
+
+/// Detect a seamless walk-through of `gate` between two consecutive entity
+/// positions, returning `(new_pos_in_target_dim, yaw_delta_degrees)`.
+///
+/// The test is deliberately one-way and edge-exclusive so a player is never
+/// transferred twice and never rubber-bands:
+///
+/// * the previous position must be strictly on the gate's front side
+///   (`signed_distance > 0.0`), so once an entity *is* the destination side a
+///   second call cannot fire again;
+/// * the next position must be on or behind the plane (`<= 0.0`);
+/// * the segment's intersection with the plane must fall inside the rectangle
+///   (`|right| ≤ half_width`, `|up| ≤ half_height`, edges inclusive), so
+///   walking *beside* or past the gate is `None`;
+/// * the returned position is the post-step position mapped into the
+///   destination frame by the same depth-mirroring transform
+///   [`portal_virtual_camera`] uses, which is continuous at the plane (a
+///   sub-block step maps to a sub-block step, not a jump) and is applied
+///   exactly once because of the one-way test above.
+///
+/// The returned yaw delta is the gate's `yaw_delta_deg`: a proper rotation
+/// about the world `+Y` axis, so the player's head is never mirrored. Both
+/// positions must be finite and a zero-length step, a non-finite endpoint or a
+/// gate with no plane all answer `None` — a transfer is a *decision*, so it
+/// fails closed instead of swapping in a sanitized position the caller never
+/// asked for.
+pub fn cross_portal_step(
+    prev_pos: [f64; 3],
+    next_pos: [f64; 3],
+    gate: &ImmersiveGateSpec,
+) -> Option<([f64; 3], f32)> {
+    if !prev_pos.iter().all(|v| v.is_finite()) || !next_pos.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let source = gate.source_frame();
+    let destination = gate.destination_frame();
+
+    let prev_distance = source.signed_distance(prev_pos);
+    let next_distance = source.signed_distance(next_pos);
+    if !prev_distance.is_finite() || !next_distance.is_finite() {
+        return None;
+    }
+    if prev_distance <= 0.0 || next_distance > 0.0 {
+        return None;
+    }
+    let span = prev_distance - next_distance;
+    if !span.is_finite() || span <= 0.0 {
+        return None;
+    }
+    let t = prev_distance / span;
+    if !(0.0..=1.0).contains(&t) {
+        return None;
+    }
+    let crossing = [
+        prev_pos[0] + (next_pos[0] - prev_pos[0]) * t,
+        prev_pos[1] + (next_pos[1] - prev_pos[1]) * t,
+        prev_pos[2] + (next_pos[2] - prev_pos[2]) * t,
+    ];
+    let [right_offset, up_offset, _] = source.local(crossing);
+    if !source.contains_local(right_offset, up_offset) {
+        return None;
+    }
+
+    let scale = f64::from(sanitize_scale_ratio(gate.scale_ratio));
+    Some((
+        gate_point_to_destination(&source, &destination, next_pos, scale),
+        sanitize_yaw_delta(gate.yaw_delta_deg),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1429,5 +2398,564 @@ mod tests {
         let (sky, _, p) = state.blended_sky_and_fog().unwrap();
         assert!(p.is_finite() && p > 0.0);
         assert_eq!(sky, [1.0, 1.0, 1.0]);
+    }
+
+    // -- 6. Immersive gate wire contract ------------------------------------
+
+    fn sample_gate() -> ImmersiveGateSpec {
+        ImmersiveGateSpec {
+            gate_id: 0xfeed_face,
+            source_dim: "minecraft:overworld".to_string(),
+            target_dim: "minecraft:the_nether".to_string(),
+            source_center: [0.0, 64.0, 0.0],
+            source_normal: [0.0, 0.0, 1.0],
+            source_right: [1.0, 0.0, 0.0],
+            source_up: [0.0, 1.0, 0.0],
+            half_width: 2.0,
+            half_height: 3.0,
+            target_center: [100.0, 64.0, 0.0],
+            target_normal: [0.0, 0.0, -1.0],
+            yaw_delta_deg: 180.0,
+            scale_ratio: 1.0,
+            max_recursion: DEFAULT_GATE_MAX_RECURSION,
+        }
+    }
+
+    /// Hand-build a raw RegisterGate body so tests can inject values the
+    /// encoder would clamp, repair or sanitize.
+    fn raw_register_gate(
+        source_normal: [f32; 3],
+        half_width: f32,
+        half_height: f32,
+        yaw_delta_deg: f32,
+        scale_ratio: f32,
+        max_recursion: u8,
+    ) -> Vec<u8> {
+        let mut w = WireWriter::new();
+        w.raw(&SEAMLESS_PORTAL_MAGIC);
+        w.write_u8(SEAMLESS_PORTAL_VERSION);
+        w.write_u8(TAG_REGISTER_GATE);
+        w.write_u64(9);
+        w.write_bytes(b"minecraft:overworld");
+        w.write_bytes(b"minecraft:the_nether");
+        for _ in 0..3 {
+            w.write_f64(0.0);
+        }
+        for component in source_normal {
+            w.write_f32(component);
+        }
+        for axis in 0..3 {
+            w.write_f32(if axis == 0 { 1.0 } else { 0.0 }); // source_right
+        }
+        for axis in 0..3 {
+            w.write_f32(if axis == 1 { 1.0 } else { 0.0 }); // source_up
+        }
+        w.write_f32(half_width);
+        w.write_f32(half_height);
+        for _ in 0..3 {
+            w.write_f64(0.0);
+        }
+        for axis in 0..3 {
+            w.write_f32(if axis == 2 { 1.0 } else { 0.0 }); // target_normal
+        }
+        w.write_f32(yaw_delta_deg);
+        w.write_f32(scale_ratio);
+        w.write_u8(max_recursion);
+        w.into_vec()
+    }
+
+    fn raw_portal_chunk_slice(payload_len: usize) -> Vec<u8> {
+        let mut w = WireWriter::new();
+        w.raw(&SEAMLESS_PORTAL_MAGIC);
+        w.write_u8(SEAMLESS_PORTAL_VERSION);
+        w.write_u8(TAG_PORTAL_CHUNK_SLICE);
+        w.write_u64(3);
+        w.write_bytes(b"minecraft:the_nether");
+        w.write_i32(-4);
+        w.write_i32(9);
+        w.write_bytes(&vec![0x5au8; payload_len]);
+        w.into_vec()
+    }
+
+    fn chunk_payload() -> PortalChunkPayload {
+        PortalChunkPayload::new(vec![1, 2, 3, 4, 5, 6, 7, 8]).expect("bounded payload")
+    }
+
+    #[test]
+    fn immersive_gate_wire_roundtrip_keeps_legacy_tag_bytes() {
+        // Phase-1 discrimants are frozen: a Phase-1 peer must keep decoding.
+        let legacy = [
+            (
+                0x01,
+                SeamlessPortalPacket::PrefetchHint(sample_hint()),
+            ),
+            (
+                0x02,
+                SeamlessPortalPacket::PrefetchCancel { transfer_id: 42 },
+            ),
+            (
+                0x03,
+                SeamlessPortalPacket::CommitTransfer(sample_commit()),
+            ),
+            (
+                0x04,
+                SeamlessPortalPacket::PrefetchAck {
+                    transfer_id: 42,
+                    ready_chunks: 3,
+                    total_chunks: 25,
+                },
+            ),
+        ];
+        for (tag, packet) in &legacy {
+            let bytes = encode_seamless_portal_packet(packet);
+            assert_eq!(&bytes[..4], b"MSP1");
+            assert_eq!(bytes[4], SEAMLESS_PORTAL_VERSION);
+            assert_eq!(bytes[5], *tag, "frozen legacy tag byte drifted");
+            assert_eq!(&decode_seamless_portal_packet(&bytes).unwrap(), packet);
+        }
+
+        let gates = [
+            (
+                0x05,
+                SeamlessPortalPacket::RegisterGate(sample_gate()),
+            ),
+            (
+                0x06,
+                SeamlessPortalPacket::RemoveGate { gate_id: 0xfeed_face },
+            ),
+            (
+                0x07,
+                SeamlessPortalPacket::PortalChunkSlice {
+                    gate_id: 0xfeed_face,
+                    dim_id: "minecraft:the_nether".to_string(),
+                    cx: -4,
+                    cz: 9,
+                    chunk_payload: chunk_payload(),
+                },
+            ),
+        ];
+        for (tag, packet) in &gates {
+            let bytes = encode_seamless_portal_packet(packet);
+            assert_eq!(&bytes[..4], b"MSP1");
+            assert_eq!(bytes[4], SEAMLESS_PORTAL_VERSION);
+            assert_eq!(bytes[5], *tag);
+            let decoded = decode_seamless_portal_packet(&bytes).unwrap();
+            assert_eq!(&decoded, packet);
+        }
+
+        // The gate spec survives verbatim: no silent normalization of a valid
+        // frame, and the constructor defaults are the identity transform.
+        let SeamlessPortalPacket::RegisterGate(decoded) =
+            decode_seamless_portal_packet(&encode_seamless_portal_packet(
+                &SeamlessPortalPacket::RegisterGate(sample_gate()),
+            ))
+            .unwrap()
+        else {
+            panic!("expected RegisterGate");
+        };
+        assert_eq!(decoded, sample_gate());
+        assert!(decoded.validate().is_ok());
+
+        let identity = ImmersiveGateSpec::new(
+            5,
+            "minecraft:overworld",
+            "minecraft:the_end",
+            [1.0, 2.0, 3.0],
+            [4.0, 5.0, 6.0],
+        );
+        assert_eq!(identity.source_normal, [0.0, 0.0, 1.0]);
+        assert_eq!(identity.source_right, [1.0, 0.0, 0.0]);
+        assert_eq!(identity.source_up, [0.0, 1.0, 0.0]);
+        assert_eq!((identity.half_width, identity.half_height), (1.0, 1.0));
+        assert_eq!(identity.target_normal, identity.source_normal);
+        assert_eq!(identity.yaw_delta_deg, 0.0);
+        assert_eq!(identity.scale_ratio, 1.0);
+        assert_eq!(identity.max_recursion, DEFAULT_GATE_MAX_RECURSION);
+        assert!(identity.validate().is_ok());
+    }
+
+    #[test]
+    fn immersive_gate_wire_rejects_out_of_bounds_fields() {
+        // Baseline raw frame decodes.
+        assert!(decode_seamless_portal_packet(&raw_register_gate(
+            [0.0, 0.0, 1.0],
+            2.0,
+            3.0,
+            180.0,
+            1.0,
+            DEFAULT_GATE_MAX_RECURSION
+        ))
+        .is_ok());
+
+        for (frame, field) in [
+            (
+                raw_register_gate([0.0, 0.0, 1.0], MAX_GATE_HALF_EXTENT + 1.0, 3.0, 0.0, 1.0, 1),
+                "half_width",
+            ),
+            (
+                raw_register_gate([0.0, 0.0, 1.0], -1.0, 3.0, 0.0, 1.0, 1),
+                "half_width",
+            ),
+            (
+                raw_register_gate([0.0, 0.0, 1.0], 2.0, MAX_GATE_HALF_EXTENT + 1.0, 0.0, 1.0, 1),
+                "half_height",
+            ),
+            (
+                raw_register_gate([0.0, 0.0, 1.0], 2.0, 3.0, 400.0, 1.0, 1),
+                "yaw_delta_deg",
+            ),
+            (
+                raw_register_gate([0.0, 0.0, 1.0], 2.0, 3.0, 0.0, 0.0, 1),
+                "scale_ratio",
+            ),
+            (
+                raw_register_gate(
+                    [0.0, 0.0, 1.0],
+                    2.0,
+                    3.0,
+                    0.0,
+                    MAX_GATE_SCALE_RATIO * 2.0,
+                    1,
+                ),
+                "scale_ratio",
+            ),
+            (
+                raw_register_gate([0.0, 0.0, 1.0], 2.0, 3.0, 0.0, 1.0, MAX_GATE_RECURSION + 1),
+                "max_recursion",
+            ),
+            // A forged gate with no plane fails closed instead of being drawn
+            // against a substituted frame.
+            (
+                raw_register_gate([0.0, 0.0, 0.0], 2.0, 3.0, 0.0, 1.0, 1),
+                "source_normal",
+            ),
+        ] {
+            assert!(
+                matches!(
+                    decode_seamless_portal_packet(&frame),
+                    Err(SeamlessPortalError::GateFieldOutOfBounds { field: got }) if got == field
+                ),
+                "expected the wire to reject out-of-bounds {field}"
+            );
+        }
+
+        // Non-finite gate floats fail closed like every other float field.
+        assert!(matches!(
+            decode_seamless_portal_packet(&raw_register_gate(
+                [0.0, 0.0, 1.0],
+                f32::NAN,
+                3.0,
+                0.0,
+                1.0,
+                1
+            )),
+            Err(SeamlessPortalError::NonFiniteFloat(_))
+        ));
+
+        // The chunk-slice payload is bounded, exactly and on decode.
+        assert!(decode_seamless_portal_packet(&raw_portal_chunk_slice(
+            MAX_PORTAL_CHUNK_SLICE_BYTES
+        ))
+        .is_ok());
+        assert!(matches!(
+            decode_seamless_portal_packet(&raw_portal_chunk_slice(
+                MAX_PORTAL_CHUNK_SLICE_BYTES + 1
+            )),
+            Err(SeamlessPortalError::Wire(
+                ProtoError::LengthOutOfBounds { .. }
+            ))
+        ));
+        // ... and cannot be constructed over-size either, so the encoder never
+        // truncates a chunk payload behind the caller's back.
+        assert!(matches!(
+            PortalChunkPayload::new(vec![0u8; MAX_PORTAL_CHUNK_SLICE_BYTES + 1]),
+            Err(SeamlessPortalError::ChunkPayloadTooLarge { .. })
+        ));
+        assert!(PortalChunkPayload::empty().is_empty());
+        assert_eq!(
+            chunk_payload().as_slice(),
+            [1u8, 2, 3, 4, 5, 6, 7, 8].as_slice()
+        );
+
+        // Trailing garbage and undefined tags stay rejected.
+        let mut good =
+            encode_seamless_portal_packet(&SeamlessPortalPacket::RegisterGate(sample_gate()));
+        good.push(0);
+        assert!(decode_seamless_portal_packet(&good).is_err());
+        let mut bad_tag =
+            encode_seamless_portal_packet(&SeamlessPortalPacket::RemoveGate { gate_id: 1 });
+        bad_tag[5] = 0x08;
+        assert_eq!(
+            decode_seamless_portal_packet(&bad_tag),
+            Err(SeamlessPortalError::UnknownTag(0x08))
+        );
+
+        // The pre-flight validator reports what the encoder had to repair.
+        let mut degenerate = sample_gate();
+        degenerate.source_normal = [0.0, 0.0, 0.0];
+        assert!(matches!(
+            degenerate.validate(),
+            Err(SeamlessPortalError::GateFieldOutOfBounds { field }) if field == "source_normal"
+        ));
+        // Repaired on the wire: a gate with no plane still round-trips as a
+        // canonical +Z frame instead of emitting anything undecodable.
+        let repaired = decode_seamless_portal_packet(&encode_seamless_portal_packet(
+            &SeamlessPortalPacket::RegisterGate(degenerate),
+        ))
+        .unwrap();
+        let SeamlessPortalPacket::RegisterGate(repaired) = repaired else {
+            panic!("expected RegisterGate");
+        };
+        assert_eq!(repaired.source_normal, [0.0, 0.0, 1.0]);
+        assert!(repaired.validate().is_ok());
+    }
+
+    // -- 7. Immersive gate camera + clip + walk-through ---------------------
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() <= 1e-5
+    }
+
+    fn close3(a: [f32; 3], b: [f32; 3]) -> bool {
+        close(a[0], b[0]) && close(a[1], b[1]) && close(a[2], b[2])
+    }
+
+    fn close4(a: [f32; 4], b: [f32; 4]) -> bool {
+        close(a[0], b[0]) && close(a[1], b[1]) && close(a[2], b[2]) && close(a[3], b[3])
+    }
+
+    /// A 180° gate: the destination faces the opposite way, one block offset.
+    fn opposite_gate(scale_ratio: f32) -> ImmersiveGateSpec {
+        ImmersiveGateSpec {
+            scale_ratio,
+            ..sample_gate()
+        }
+    }
+
+    /// A 90° gate: the destination plane is the `-Z` plane, reached by walking
+    /// along `+X` into the source plane.
+    fn quarter_turn_gate() -> ImmersiveGateSpec {
+        ImmersiveGateSpec {
+            source_normal: [1.0, 0.0, 0.0],
+            source_right: [0.0, 0.0, -1.0],
+            source_up: [0.0, 1.0, 0.0],
+            target_center: [500.0, 64.0, 0.0],
+            target_normal: [0.0, 0.0, -1.0],
+            yaw_delta_deg: 90.0,
+            ..sample_gate()
+        }
+    }
+
+    #[test]
+    fn portal_virtual_camera_matches_180_and_90_degree_gate_rotation() {
+        // 180°: eye two blocks in front of the source gate looking into it.
+        let camera = portal_virtual_camera(
+            [0.0, 64.0, 2.0],
+            [0.0, 0.0, -1.0],
+            [0.0, 1.0, 0.0],
+            &opposite_gate(1.0),
+        );
+        // The destination normal is flipped, so the mirrored 2-block depth
+        // offset lands two blocks along -(-Z) on the destination side.
+        assert_eq!(camera.pos, [100.0, 64.0, 2.0]);
+        assert!(close3(camera.forward, [0.0, 0.0, -1.0]));
+        assert!(close3(camera.up, [0.0, 1.0, 0.0]));
+        assert!(close3(camera.right, [1.0, 0.0, 0.0]));
+        assert!(close(camera.yaw_delta_deg, 180.0));
+        // The destination plane sits 2 blocks in front of the virtual camera,
+        // with the kept side positive.
+        assert!(close4(camera.near_clip_plane_view, [0.0, 0.0, -1.0, -2.0]));
+
+        // The identity-destination gate keeps the eye's lateral offset and
+        // mirrors its depth: a viewer at +Z of the source becomes a viewer at
+        // -Z of the destination, i.e. behind the window.
+        let identity = ImmersiveGateSpec {
+            target_normal: [0.0, 0.0, 1.0],
+            yaw_delta_deg: 0.0,
+            ..sample_gate()
+        };
+        let camera = portal_virtual_camera(
+            [1.5, 65.0, 2.0],
+            [0.0, 0.0, -1.0],
+            [0.0, 1.0, 0.0],
+            &identity,
+        );
+        assert_eq!(camera.pos, [101.5, 65.0, -2.0]);
+        assert!(close4(camera.near_clip_plane_view, [0.0, 0.0, -1.0, -2.0]));
+
+        // scale_ratio is the destination/source size ratio, so a 1:2 gate
+        // doubles the eye's distance from the plane.
+        let camera = portal_virtual_camera(
+            [0.0, 64.0, 2.0],
+            [0.0, 0.0, -1.0],
+            [0.0, 1.0, 0.0],
+            &opposite_gate(2.0),
+        );
+        assert_eq!(camera.pos, [100.0, 64.0, 4.0]);
+        assert!(close4(camera.near_clip_plane_view, [0.0, 0.0, -1.0, -4.0]));
+
+        // 90°: walking along +X into a +X-facing gate lands on the destination
+        // -Z plane, with the camera looking down -Z through it.
+        let camera = portal_virtual_camera(
+            [3.0, 64.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            &quarter_turn_gate(),
+        );
+        assert_eq!(camera.pos, [500.0, 64.0, 3.0]);
+        assert!(close3(camera.forward, [0.0, 0.0, -1.0]));
+        assert!(close3(camera.up, [0.0, 1.0, 0.0]));
+        assert!(close3(camera.right, [1.0, 0.0, 0.0]));
+        assert!(close(camera.yaw_delta_deg, 90.0));
+        assert!(close4(camera.near_clip_plane_view, [0.0, 0.0, -1.0, -3.0]));
+
+        // Total on hostile input: NaN positions and a zero-length gate basis
+        // never produce a non-finite camera.
+        let mut broken = sample_gate();
+        broken.source_normal = [f32::NAN, 0.0, 0.0];
+        broken.source_right = [0.0, 0.0, 0.0];
+        broken.source_up = [0.0, 0.0, 0.0];
+        let camera = portal_virtual_camera(
+            [f64::NAN, 64.0, 0.0],
+            [f32::NAN, 0.0, 0.0],
+            [0.0, f32::INFINITY, 0.0],
+            &broken,
+        );
+        for v in camera
+            .pos
+            .iter()
+            .map(|v| *v as f32)
+            .chain(camera.forward)
+            .chain(camera.up)
+            .chain(camera.right)
+            .chain(camera.near_clip_plane_view)
+        {
+            assert!(v.is_finite(), "virtual camera leaked a non-finite value");
+        }
+    }
+
+    /// Row-major, right-handed wgpu perspective: view space looks down `-Z`,
+    /// `w = -z`, and depth spans `[0, 1]` from `near` to `far`.
+    fn perspective_wgpu(near: f32, far: f32) -> [[f32; 4]; 4] {
+        [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, far / (near - far), far * near / (near - far)],
+            [0.0, 0.0, -1.0, 0.0],
+        ]
+    }
+
+    fn clip(m: &[[f32; 4]; 4], v: [f32; 4]) -> [f32; 4] {
+        let mut out = [0.0f32; 4];
+        for (row, value) in out.iter_mut().enumerate() {
+            *value = m[row][0] * v[0] + m[row][1] * v[1] + m[row][2] * v[2] + m[row][3] * v[3];
+        }
+        out
+    }
+
+    fn ndc_z(m: &[[f32; 4]; 4], point: [f32; 3]) -> f32 {
+        let clip = clip(m, [point[0], point[1], point[2], 1.0]);
+        clip[2] / clip[3]
+    }
+
+    #[test]
+    fn oblique_clip_projection_puts_the_gate_plane_at_zero_depth() {
+        let projection = perspective_wgpu(0.1, 1000.0);
+        // A portal plane two blocks in front of the camera, keeping everything
+        // beyond it.
+        let plane = [0.0, 0.0, -1.0, -2.0];
+        let oblique = oblique_clip_projection(projection, plane);
+
+        // The frustum's shape rows and the w row are untouched.
+        for row in [0usize, 1, 3] {
+            assert_eq!(oblique[row], projection[row]);
+        }
+
+        // Every point on the plane lands exactly on wgpu's near plane.
+        for point in [
+            [0.0, 0.0, -2.0],
+            [1.5, 2.5, -2.0],
+            [-3.25, 0.75, -2.0],
+        ] {
+            let z = ndc_z(&oblique, point);
+            assert!(z.abs() <= 1e-5, "plane point mapped to z_ndc {z}");
+            assert_eq!(z, 0.0, "plane point must be exactly on the near plane");
+        }
+
+        // Behind the plane: negative, so the GPU discards it. In front:
+        // inside [0, 1] and increasing with depth.
+        for point in [[0.0, 0.0, -1.0], [0.5, -0.5, -0.25]] {
+            assert!(ndc_z(&oblique, point) < 0.0);
+        }
+        for point in [[0.0, 0.0, -2.5], [1.0, 1.0, -5.0], [0.0, 0.0, -64.0]] {
+            let z = ndc_z(&oblique, point);
+            assert!((0.0..=1.0).contains(&z), "kept point clipped: z_ndc {z}");
+        }
+        assert!(ndc_z(&oblique, [0.0, 0.0, -3.0]) < ndc_z(&oblique, [0.0, 0.0, -10.0]));
+
+        // The plane is a projective object: scaling it changes nothing.
+        let scaled = oblique_clip_projection(projection, [0.0, 0.0, -10.0, -20.0]);
+        assert!(close4(scaled[2], oblique[2]));
+
+        // Degenerate input keeps the caller's own near plane instead of
+        // returning a NaN matrix.
+        assert_eq!(
+            oblique_clip_projection(projection, [0.0, 0.0, 0.0, -2.0]),
+            projection
+        );
+        assert_eq!(
+            oblique_clip_projection(projection, [0.0, 0.0, f32::NAN, -2.0]),
+            projection
+        );
+        let no_depth_row = [[0.0f32; 4]; 4];
+        assert_eq!(oblique_clip_projection(no_depth_row, plane), no_depth_row);
+    }
+
+    #[test]
+    fn cross_portal_step_crosses_only_inside_the_gate_rectangle() {
+        let gate = opposite_gate(1.0);
+
+        // Front → back, through the middle of the rectangle.
+        let (pos, yaw) = cross_portal_step([0.0, 64.0, 1.0], [0.0, 64.0, -0.5], &gate)
+            .expect("centre crossing must fire");
+        assert_eq!(pos, [100.0, 64.0, -0.5]);
+        assert!(close(yaw, 180.0));
+        // The step is continuous: a sub-block step maps to a sub-block step,
+        // never a teleport across the destination.
+        assert!((pos[0] - 100.0).abs() < f64::EPSILON && pos[2].abs() < 1.0);
+
+        // Walking beside, above or below the rectangle is ignored.
+        assert!(cross_portal_step([2.5, 64.0, 1.0], [2.5, 64.0, -0.5], &gate).is_none());
+        assert!(cross_portal_step([0.0, 68.0, 1.0], [0.0, 68.0, -0.5], &gate).is_none());
+        assert!(cross_portal_step([0.0, 60.5, 1.0], [0.0, 60.5, -0.5], &gate).is_none());
+        // ... while the exact rectangle edge still counts.
+        assert!(cross_portal_step([2.0, 64.0, 1.0], [2.0, 64.0, -0.5], &gate).is_some());
+
+        // Approaching without crossing, and walking away, never fire.
+        assert!(cross_portal_step([0.0, 64.0, 1.0], [0.0, 64.0, 0.5], &gate).is_none());
+        assert!(cross_portal_step([0.0, 64.0, -1.0], [0.0, 64.0, -2.0], &gate).is_none());
+        // Sitting exactly on the plane cannot re-trigger a second transfer.
+        assert!(cross_portal_step([0.0, 64.0, 0.0], [0.0, 64.0, -0.5], &gate).is_none());
+        // A step that lands exactly on the plane counts once (the arrival
+        // side), and the next step from there is already non-triggering.
+        let landed = cross_portal_step([0.0, 64.0, 1.0], [0.0, 64.0, 0.0], &gate);
+        assert!(landed.is_some());
+        // Non-finite input fails closed.
+        assert!(cross_portal_step([f64::NAN, 64.0, 1.0], [0.0, 64.0, -1.0], &gate).is_none());
+
+        // A zero-length step and a degenerate gate never panic or fire.
+        assert!(cross_portal_step([0.0, 64.0, 1.0], [0.0, 64.0, 1.0], &gate).is_none());
+        let mut broken = sample_gate();
+        broken.source_normal = [0.0, 0.0, 0.0];
+        broken.source_right = [0.0, 0.0, 0.0];
+        broken.source_up = [0.0, 0.0, 0.0];
+        let _ = cross_portal_step([0.0, 64.0, 1.0], [0.0, 64.0, -1.0], &broken);
+
+        // The 90° gate crosses on its own axis.
+        let (pos, yaw) =
+            cross_portal_step([1.0, 64.0, 0.0], [-0.5, 64.0, 0.0], &quarter_turn_gate())
+                .expect("quarter-turn crossing must fire");
+        assert_eq!(pos, [500.0, 64.0, -0.5]);
+        assert!(close(yaw, 90.0));
     }
 }
