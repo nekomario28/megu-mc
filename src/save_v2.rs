@@ -1909,7 +1909,9 @@ fn clone_furnace_for_footer(fr: &Furnace) -> Furnace {
         cook_total: fr.cook_total,
         progress: fr.progress,
         dirty: false,
-        xp: 0.0,
+        // The binary furnace record has no xp field, but the anvil NBT path
+        // does (`Xp`); the clone carries it so that writer sees the real total.
+        xp: fr.xp,
         recipe_cache: CachedLookup::default(),
         fuel_cache: CachedLookup::default(),
     }
@@ -3823,6 +3825,8 @@ fn save_world_into_impl(f: &mut Vec<u8>, companion_sink: Option<&mut WorldCompan
     if !xp_orb_models.is_empty() {
         append_xp_orb_model_footer(f, &xp_orb_models);
     }
+    append_furnace_extras_footer(f);
+    append_command_block_footer(f);
     let mut block_loot: Vec<(BlockPos, PendingBlockLoot)> = Vec::new();
     for (&(dim, x, y, z), entry) in pending_block_loot().lock().unwrap_or_else(|e| e.into_inner()).iter() {
         if dim == DimId::Overworld {
@@ -5491,6 +5495,210 @@ fn read_xp_orb_model_footer(
     }
     Ok((&payload[..start], out))
 }
+
+// ---------- furnace extras + command blocks (FEX1 / CBE1) ----------
+//
+// The binary furnace record carries stacks, burn, and cook progress but not
+// `CookTimeTotal`, the smelt-xp float, or the per-recipe ledger — vanilla keeps
+// all three on the block entity (`CookTimeTotal`, `Xp`, `RecipesUsed`), so a
+// restart that drops them loses in-progress cook timing and banked smelt xp.
+// Command-block records live outside every block-entity store, so their
+// `CommandBlockEntity` NBT fields (`Command`, `TrackOutput`, `LastOutput`,
+// `SuccessCount`, `conditionMet`, `auto`, `UpdateLastExecution`) need a footer
+// of their own; mode/facing/conditional stay on the block state.
+
+const FURNACE_EXTRA_MAGIC: &[u8; 4] = b"FEX1";
+const COMMAND_BLOCK_MAGIC: &[u8; 4] = b"CBE1";
+const MAX_SAVED_FURNACE_EXTRAS: usize = 65_536;
+const MAX_SAVED_COMMAND_BLOCKS: usize = 65_536;
+const MAX_SAVED_LEDGER: usize = 4_096;
+
+/// `(dim, x, y, z, cook_total, xp, ledger)` rows the `FEX1` footer round-trips.
+type SavedFurnaceExtras = Vec<(DimId, i32, i32, i32, i32, f32, Vec<(u64, u32, f32)>)>;
+
+fn append_furnace_extras_footer(out: &mut Vec<u8>) {
+    let mut entries = furnace_extras_snapshot();
+    if entries.is_empty() {
+        return;
+    }
+    entries.sort_by_key(|(pos, ..)| (dim_key(pos.0), pos.1, pos.2, pos.3));
+    let start = out.len();
+    out.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+    for ((dim, x, y, z), cook_total, xp, ledger) in entries {
+        let key = dim_key(dim);
+        out.extend_from_slice(&(key.len() as u16).to_be_bytes());
+        out.extend_from_slice(key.as_bytes());
+        save_numbers!(out, x, y, z);
+        out.extend_from_slice(&cook_total.to_be_bytes());
+        out.extend_from_slice(&xp.to_be_bytes());
+        out.extend_from_slice(&(ledger.len() as u16).to_be_bytes());
+        for (recipe, count, recipe_xp) in ledger {
+            out.extend_from_slice(&recipe.to_be_bytes());
+            out.extend_from_slice(&count.to_be_bytes());
+            out.extend_from_slice(&recipe_xp.to_be_bytes());
+        }
+    }
+    out.extend_from_slice(&((out.len() - start) as u64).to_be_bytes());
+    out.extend_from_slice(FURNACE_EXTRA_MAGIC);
+}
+
+fn read_furnace_extras_footer(payload: &[u8]) -> Result<(&[u8], SavedFurnaceExtras), &'static str> {
+    let (payload, body) = split_save_footer(payload, FURNACE_EXTRA_MAGIC)?;
+    let Some(body) = body else {
+        return Ok((payload, Vec::new()));
+    };
+    let mut input = SaveInput(body);
+    let count = u32::from_be_bytes(input.take()?) as usize;
+    // One entry is at least 2 + 12 + 4 + 4 + 2 bytes; a larger count is corrupt.
+    if count > MAX_SAVED_FURNACE_EXTRAS || count > input.0.len() / 24 {
+        return Err("invalid FEX1 entry count");
+    }
+    let mut entries = Vec::with_capacity(count);
+    let mut positions = HashSet::new();
+    for _ in 0..count {
+        let key_len = usize::from(u16::from_be_bytes(input.take()?));
+        let key = std::str::from_utf8(input.bytes(key_len)?)
+            .map_err(|_| "invalid FEX1 dimension key")?
+            .to_owned();
+        let (x, y, z) = (
+            i32::from_be_bytes(input.take()?),
+            i32::from_be_bytes(input.take()?),
+            i32::from_be_bytes(input.take()?),
+        );
+        let cook_total = i32::from_be_bytes(input.take()?);
+        let xp = f32::from_be_bytes(input.take()?);
+        let ledger_len = usize::from(u16::from_be_bytes(input.take()?));
+        if ledger_len > MAX_SAVED_LEDGER || ledger_len > input.0.len() / 16 {
+            return Err("invalid FEX1 ledger count");
+        }
+        let mut ledger = Vec::with_capacity(ledger_len);
+        for _ in 0..ledger_len {
+            ledger.push((
+                u64::from_be_bytes(input.take()?),
+                u32::from_be_bytes(input.take()?),
+                f32::from_be_bytes(input.take()?),
+            ));
+        }
+        // Same convention as DXT1: a dropped datapack's dimension keeps nothing.
+        let Some(dim) = dxt_dim(&key) else {
+            continue;
+        };
+        if !positions.insert((dim, x, y, z)) {
+            return Err("duplicate FEX1 furnace position");
+        }
+        entries.push((dim, x, y, z, cook_total, xp, ledger));
+    }
+    if !input.0.is_empty() {
+        return Err("trailing bytes in FEX1 footer");
+    }
+    Ok((payload, entries))
+}
+
+/// `(dim, x, y, z, save fields)` rows the `CBE1` footer round-trips.
+type SavedCommandBlocks = Vec<((DimId, i32, i32, i32), CommandBlockSave)>;
+
+const MAX_SAVED_COMMAND_STR: usize = 1 << 20;
+
+/// Command blocks accept vanilla's 32,500-char commands, well past the
+/// registry-string 8 KiB cap, so this footer carries its own u32-length codec.
+fn write_command_str(out: &mut Vec<u8>, value: &str) {
+    assert!(
+        value.len() <= MAX_SAVED_COMMAND_STR,
+        "command-block string exceeds save bound"
+    );
+    out.extend_from_slice(&(value.len() as u32).to_be_bytes());
+    out.extend_from_slice(value.as_bytes());
+}
+
+fn read_command_str(input: &mut SaveInput<'_>) -> Result<String, &'static str> {
+    let len = u32::from_be_bytes(input.take()?) as usize;
+    if len > MAX_SAVED_COMMAND_STR {
+        return Err("invalid CBE1 string length");
+    }
+    std::str::from_utf8(input.bytes(len)?)
+        .map(str::to_owned)
+        .map_err(|_| "invalid CBE1 string UTF-8")
+}
+
+fn append_command_block_footer(out: &mut Vec<u8>) {
+    let entries = command_block_save_records();
+    if entries.is_empty() {
+        return;
+    }
+    let start = out.len();
+    out.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+    for ((dim, x, y, z), save) in entries {
+        let key = dim_key(dim);
+        out.extend_from_slice(&(key.len() as u16).to_be_bytes());
+        out.extend_from_slice(key.as_bytes());
+        save_numbers!(out, x, y, z);
+        write_command_str(out, &save.command);
+        write_command_str(out, &save.last_output);
+        out.push(u8::from(save.track_output));
+        out.push(u8::from(save.automatic));
+        out.push(u8::from(save.condition_met));
+        out.push(u8::from(save.update_last_execution));
+        out.extend_from_slice(&save.success_count.to_be_bytes());
+    }
+    out.extend_from_slice(&((out.len() - start) as u64).to_be_bytes());
+    out.extend_from_slice(COMMAND_BLOCK_MAGIC);
+}
+
+fn read_command_block_footer(payload: &[u8]) -> Result<(&[u8], SavedCommandBlocks), &'static str> {
+    let (payload, body) = split_save_footer(payload, COMMAND_BLOCK_MAGIC)?;
+    let Some(body) = body else {
+        return Ok((payload, Vec::new()));
+    };
+    let mut input = SaveInput(body);
+    let count = u32::from_be_bytes(input.take()?) as usize;
+    // One entry is at least 2 + 12 + 4 + 4 bytes; a larger count is corrupt.
+    if count > MAX_SAVED_COMMAND_BLOCKS || count > input.0.len() / 22 {
+        return Err("invalid CBE1 entry count");
+    }
+    let mut entries = Vec::with_capacity(count);
+    let mut positions = HashSet::new();
+    for _ in 0..count {
+        let key_len = usize::from(u16::from_be_bytes(input.take()?));
+        let key = std::str::from_utf8(input.bytes(key_len)?)
+            .map_err(|_| "invalid CBE1 dimension key")?
+            .to_owned();
+        let (x, y, z) = (
+            i32::from_be_bytes(input.take()?),
+            i32::from_be_bytes(input.take()?),
+            i32::from_be_bytes(input.take()?),
+        );
+        let command = read_command_str(&mut input)?;
+        let last_output = read_command_str(&mut input)?;
+        let track_output = input.byte()? != 0;
+        let automatic = input.byte()? != 0;
+        let condition_met = input.byte()? != 0;
+        let update_last_execution = input.byte()? != 0;
+        let success_count = i32::from_be_bytes(input.take()?);
+        let Some(dim) = dxt_dim(&key) else {
+            continue;
+        };
+        if !positions.insert((dim, x, y, z)) {
+            return Err("duplicate CBE1 command block position");
+        }
+        entries.push((
+            (dim, x, y, z),
+            CommandBlockSave {
+                command,
+                track_output,
+                last_output,
+                automatic,
+                success_count,
+                condition_met,
+                update_last_execution,
+            },
+        ));
+    }
+    if !input.0.is_empty() {
+        return Err("trailing bytes in CBE1 footer");
+    }
+    Ok((payload, entries))
+}
+
 fn read_drop_owners_footer(
     payload: &[u8],
 ) -> Result<(&[u8], Vec<DropOwnerIndex>), &'static str> {
@@ -6661,6 +6869,9 @@ fn decode_world_payload(payload: &[u8]) -> Result<(), &'static str> {
     let (payload, dim2) = read_dim2_footer(payload)?;
     let (payload, dim_signs, dim_players) = read_dim_footer(payload)?;
     let (payload, block_loot) = read_block_loot_footer(payload)?;
+    // CBE1/FEX1 tuck between block-loot and XPO1: strip them last-written-first.
+    let (payload, saved_command_blocks) = read_command_block_footer(payload)?;
+    let (payload, furnace_extras) = read_furnace_extras_footer(payload)?;
     let (payload, xp_orb_models) = read_xp_orb_model_footer(payload)?;
     let (payload, drop_owners) = read_drop_owners_footer(payload)?;
     let (payload, raid_totals) = read_raid_totals_footer(payload)?;
@@ -7138,6 +7349,15 @@ fn decode_world_payload(payload: &[u8]) -> Result<(), &'static str> {
     }
     *saved_raids().lock().unwrap_or_else(|e| e.into_inner()) = raids;
     *live_brewing_stands().lock().unwrap_or_else(|e| e.into_inner()) = brewing;
+    // FEX1/CBE1 apply after every furnace/container restore above so the extras
+    // land on the records those paths placed; a command block whose block is
+    // gone simply keeps no record.
+    for (dim, x, y, z, cook_total, xp, ledger) in furnace_extras {
+        restore_furnace_extras((dim, x, y, z), cook_total, xp, ledger);
+    }
+    for ((dim, x, y, z), save) in &saved_command_blocks {
+        command_block_save_apply(dim, (x, y, z), save);
+    }
     restore_wbe_entries(wbe_entries);
     restore_saved_bossbars(saved_bossbars);
     restore_saved_teams(saved_teams);

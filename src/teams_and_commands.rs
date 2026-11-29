@@ -7090,6 +7090,80 @@ fn remove_command_block(
         .remove(&(dim, pos.0, pos.1, pos.2))
 }
 
+/// The `CommandBlockEntity` NBT fields a save round-trips. Mode, facing, and
+/// `conditional` live on the block state in vanilla too, so they are not
+/// carried here — `command_block_record_of` re-derives them from the block at
+/// the position on restore. `powered`/`last_powered` are runtime redstone edge
+/// state and likewise restart unpowered.
+#[derive(Clone)]
+pub(crate) struct CommandBlockSave {
+    pub command: String,
+    pub track_output: bool,
+    pub last_output: String,
+    pub automatic: bool,
+    pub success_count: i32,
+    pub condition_met: bool,
+    pub update_last_execution: bool,
+}
+
+/// Every live command block as `(key, save fields)`, sorted for a stable wire.
+pub(crate) fn command_block_save_records() -> Vec<((DimId, i32, i32, i32), CommandBlockSave)> {
+    let mut records: Vec<_> = live_command_blocks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(&key, rec)| {
+            (
+                key,
+                CommandBlockSave {
+                    command: rec.command.clone(),
+                    track_output: rec.track_output,
+                    last_output: rec.last_output.clone(),
+                    automatic: rec.automatic,
+                    success_count: rec.success_count,
+                    condition_met: rec.condition_met,
+                    update_last_execution: rec.update_last_execution,
+                },
+            )
+        })
+        .collect();
+    records.sort_by_key(|(key, _)| {
+        (
+            key.0.dimension_id().to_string(),
+            key.1,
+            key.2,
+            key.3,
+        )
+    });
+    records
+}
+
+/// Install one saved record over the block state at `pos`; `false` when the
+/// position no longer holds a command block (the record is then stale and the
+/// caller drops it, matching `retire_block_entity_dim` cleanup).
+pub(crate) fn command_block_save_apply(
+    dim: DimId,
+    pos: (i32, i32, i32),
+    save: &CommandBlockSave,
+) -> bool {
+    let Some(reg) = breg() else {
+        return false;
+    };
+    let state = block_at_dim(dim, pos.0, pos.1, pos.2);
+    let Some(mut rec) = command_block_record_of(reg, state, dim, pos) else {
+        return false;
+    };
+    rec.command = save.command.clone();
+    rec.track_output = save.track_output;
+    rec.last_output = save.last_output.clone();
+    rec.automatic = save.automatic;
+    rec.success_count = save.success_count;
+    rec.condition_met = save.condition_met;
+    rec.update_last_execution = save.update_last_execution;
+    upsert_command_block(rec);
+    true
+}
+
 /// Register a live command minecart (spawn or `set_command_minecart` edit).
 fn upsert_command_minecart(rec: CommandMinecartRecord) {
     command_minecarts()

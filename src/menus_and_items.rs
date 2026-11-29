@@ -1789,21 +1789,30 @@ fn ensure_drop_cells() {
     dc.built_tick = tick;
     dc.map = map;
 }
-/// The exact `hopper_suck` window, evaluated on any position triple.
+/// The exact `hopper_suck` window: vanilla `HopperBlockEntity` collects
+/// `ItemEntity`s whose bounding box intersects the hopper's own block cell —
+/// `drh.b(dcw,drg)` builds `[hx,hy,hz]..[hx+1,hy+1,hz+1]` around the block
+/// position and `Level.getEntitiesOfClass` keeps intersecting boxes. A
+/// drop's box is `[x-0.125,x+0.125] x [y,y+0.25] x [z-0.125,z+0.125]`
+/// (`Drop::bounding_box`), so the center must land in
+/// `[hx-0.125,hx+1.125] x [hy-0.25,hy+1] x [hz-0.125,hz+1.125]`. Vanilla's
+/// `AABB.intersects` is strict, so the bounds stay strict too.
 #[inline]
 fn in_suction_cell(x: f64, y: f64, z: f64, hx: i32, hy: i32, hz: i32) -> bool {
-    (x - (hx as f64 + 0.5)).abs() < 0.7
-        && y > hy as f64 + 0.4
-        && y < hy as f64 + 1.6
-        && (z - (hz as f64 + 0.5)).abs() < 0.7
+    x - 0.125 < hx as f64 + 1.0
+        && x + 0.125 > hx as f64
+        && y < hy as f64 + 1.0
+        && y + 0.25 > hy as f64
+        && z - 0.125 < hz as f64 + 1.0
+        && z + 0.125 > hz as f64
 }
 /// The cell range the suction window can touch for integer hopper coords:
-/// x/z span `(h ± 0.2, h + 1.2)` → cells `h-1..=h+1`; y spans `(hy+0.4,
-/// hy+1.6)` → cells `hy..=hy+1`. The predicate re-checks every snap exactly,
-/// so the coarse range only bounds the lookup count.
+/// x/z span `(h - 0.125, h + 1.125)` → cells `h-1..=h+1`; y spans
+/// `(hy-0.25, hy+1)` → cells `hy-1..=hy+1`. The predicate re-checks every
+/// snap exactly, so the coarse range only bounds the lookup count.
 fn each_suction_cell(hx: i32, hy: i32, hz: i32, mut f: impl FnMut(i32, i32, i32) -> bool) -> bool {
     for cx in hx - 1..=hx + 1 {
-        for cy in hy..=hy + 1 {
+        for cy in hy - 1..=hy + 1 {
             for cz in hz - 1..=hz + 1 {
                 if f(cx, cy, cz) {
                     return true;
@@ -2224,11 +2233,19 @@ fn hopper_tick() {
             hopper_sleep().lock().unwrap_or_else(|e| e.into_inner()).remove(&(hx, hy, hz));
             continue;
         };
+        hopper_note_visit(DimId::Overworld, (hx, hy, hz));
         if !enabled {
             sched_result(hx, hy, hz, false);
             requeue_hopper(hx, hy, hz);
             continue;
         } // powered(disabled) hopper holds items
+        if hopper_on_cooldown(DimId::Overworld, (hx, hy, hz)) {
+            // `drh.u()` gates `tryMoveItems` entirely; the visit above still
+            // refreshed `tickedGameTime`, and no backoff entry grows because
+            // vanilla pays no transfer work on a cooldown tick either.
+            requeue_hopper(hx, hy, hz);
+            continue;
+        }
         let (dx, dy, dz) = facing.offset();
         let dst = (hx + dx, hy + dy, hz + dz);
         // Idle-sleep probe: only a hopper whose last scan moved nothing can
@@ -2299,6 +2316,23 @@ fn hopper_tick() {
 /// container the registry does not name) answers as a generic 27-slot
 /// container so hoppers reach it too.
 const HOPPER_SLOTS: i16 = HOPPER_INVENTORY_SIZE as i16;
+/// Vanilla `Hopper.addItem` destination scan (`drh.a(bqk,bqk,cuq,ji)` →
+/// `b(bqk,bqk,cuq,int,ji)`): slots are tried in `getSlotsForFace` order and
+/// the first that is empty or already holds a mergeable stack with room
+/// takes the item — mergeable stacks get no priority over earlier empty
+/// slots, and `canPlaceItem` gates each candidate (a hopper accepts all).
+fn hopper_dest_slot(
+    slots: &HashMap<i16, Stack>,
+    limit: i16,
+    item: i64,
+    comps: &Comps,
+    stack_max: u8,
+) -> Option<i16> {
+    (0..limit).find(|slot| match slots.get(slot) {
+        None => true,
+        Some(stack) => stack.0 == item && stack.2 == *comps && stack.1 < stack_max,
+    })
+}
 fn hopper_container_slots(dim: DimId, pos: BlockPos) -> Option<i16> {
     let state = block_at_dim(dim, pos.0, pos.1, pos.2);
     let store_backed = chests()
@@ -2437,14 +2471,73 @@ fn hopper_transfer_dim(dim: DimId, pos: BlockPos, state: u32) -> Option<(BlockPo
     Some((dst, did))
 }
 
-/// Vanilla `HopperBlockEntity.tryMoveInItem` cooldown override: a transfer
-/// into an already-empty hopper earlier in the tick order shortens the mover's
-/// delay to `8 - 1`. `hopper_push_dim` records the shortened value here and
-/// `hopper_sched_result` consumes it, so both transfer call sites
-/// (`hopper_tick`, `dim_hopper_tick`) honor it without a signature change.
-fn hopper_cooldown_overrides() -> &'static Mutex<HashMap<(DimId, BlockPos), i64>> {
-    static OVERRIDES: OnceLock<Mutex<HashMap<(DimId, BlockPos), i64>>> = OnceLock::new();
-    OVERRIDES.get_or_init(Mutex::default)
+/// Vanilla `HopperBlockEntity` transfer state (`drh` fields `h`/`i`):
+/// `cooldown_until` mirrors `cooldownTime` — set to 8 ticks by a successful
+/// `tryMoveItems` on the mover, and to `8` or `8 - 1` on a *receiving*
+/// hopper through `hopper_note_receiver_cooldown`; `last_tick` mirrors
+/// `tickedGameTime`, refreshed on every block-entity tick because vanilla
+/// updates it before the transfer attempt.
+#[derive(Clone, Copy, Default)]
+struct HopperMark {
+    cooldown_until: u64,
+    last_tick: u64,
+}
+
+fn hopper_marks() -> &'static Mutex<HashMap<(DimId, BlockPos), HopperMark>> {
+    static MARKS: OnceLock<Mutex<HashMap<(DimId, BlockPos), HopperMark>>> = OnceLock::new();
+    MARKS.get_or_init(Mutex::default)
+}
+
+/// `drh.i = level.getGameTime()`: every visit counts, including powered-off
+/// and cooldown-waiting hoppers — vanilla refreshes `tickedGameTime` on each
+/// block-entity tick regardless of the transfer outcome.
+fn hopper_note_visit(dim: DimId, pos: BlockPos) {
+    hopper_marks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry((dim, pos))
+        .or_default()
+        .last_tick = TICK_IDX.load(Ordering::Relaxed);
+}
+
+/// `drh.u()`: `cooldownTime > 0` gates the whole `tryMoveItems` — no eject,
+/// no pull, no entity suction while it runs.
+fn hopper_on_cooldown(dim: DimId, pos: BlockPos) -> bool {
+    let now = TICK_IDX.load(Ordering::Relaxed);
+    hopper_marks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(dim, pos))
+        .is_some_and(|m| m.cooldown_until > now)
+}
+
+/// `drh.b(bqk,bqk,cuq,int,ji)` receiver hook: a successful insert into a
+/// hopper whose inventory was empty beforehand sets *that* hopper's
+/// cooldown — `8`, shortened to `7` when the receiver already ticked this
+/// game tick (`dest.tickedGameTime >= src.tickedGameTime`, and the pusher's
+/// own `tickedGameTime` is the current tick by construction). A receiver
+/// already on a custom cooldown (`h > 8`) keeps it. The backoff entry is
+/// bounded at the cooldown's last tick so the receiver resumes on time.
+fn hopper_note_receiver_cooldown(dim: DimId, dst: BlockPos, src: BlockPos) {
+    let now = TICK_IDX.load(Ordering::Relaxed);
+    let mut marks = hopper_marks().lock().unwrap_or_else(|e| e.into_inner());
+    let src_last = marks.get(&(dim, src)).map(|m| m.last_tick).unwrap_or(0);
+    let mark = marks.entry((dim, dst)).or_default();
+    if mark.cooldown_until.saturating_sub(now)
+        > server_ticks(HOPPER_TRANSFER_COOLDOWN as u64)
+    {
+        return;
+    }
+    // `src_last == now` proves the pusher is a hopper that ticked this visit;
+    // `mark.last_tick >= src_last` then means the receiver already ticked.
+    let shorter = u64::from(src_last == now && mark.last_tick >= src_last);
+    let until = now + server_ticks((HOPPER_TRANSFER_COOLDOWN - shorter as i64) as u64);
+    mark.cooldown_until = until;
+    drop(marks);
+    backoff()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((dim, dst.0, dst.1, dst.2), (until, 0));
 }
 
 /// Record the vanilla transfer delay in the shared dimension-keyed scheduler
@@ -2452,16 +2545,20 @@ fn hopper_cooldown_overrides() -> &'static Mutex<HashMap<(DimId, BlockPos), i64>
 fn hopper_sched_result(dim: DimId, pos: BlockPos, did_work: bool) {
     sched_result_dim(dim, pos.0, pos.1, pos.2, did_work);
     if did_work {
-        let cooldown = hopper_cooldown_overrides()
+        // `drh.d(8)`: the mover's own cooldown is always the full 8 — the
+        // shortened `8 - 1` only ever lands on a receiving hopper.
+        let until = TICK_IDX.load(Ordering::Relaxed)
+            + server_ticks(HOPPER_TRANSFER_COOLDOWN as u64);
+        hopper_marks()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&(dim, pos))
-            .unwrap_or(HOPPER_TRANSFER_COOLDOWN);
-        let due = TICK_IDX.load(Ordering::Relaxed) + server_ticks(cooldown as u64);
+            .entry((dim, pos))
+            .or_default()
+            .cooldown_until = until;
         backoff()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert((dim, pos.0, pos.1, pos.2), (due, 0));
+            .insert((dim, pos.0, pos.1, pos.2), (until, 0));
     }
 }
 
@@ -3067,18 +3164,10 @@ fn hopper_push_dim(dim: DimId, hx: i32, hy: i32, hz: i32, dst: BlockPos) -> bool
                     .get(&target_pos)
                     .is_none_or(|slots| slots.values().all(|stack| stack.1 == 0));
             let target = all.entry(target_pos).or_default();
-            let slot = target
-                .iter()
-                .filter(|(slot, stack)| {
-                    **slot < *limit
-                        && stack.0 == item
-                        && stack.2 == comps
-                        && stack.1 < stack_max
-                })
-                .map(|(slot, _)| *slot)
-                .min()
-                .or_else(|| (0..*limit).find(|slot| !target.contains_key(slot)));
-            let Some(slot) = slot else { continue };
+            let Some(slot) = hopper_dest_slot(target, *limit, item, &comps, stack_max)
+            else {
+                continue;
+            };
             let count = target.get(&slot).map(|stack| stack.1).unwrap_or(0);
             target.insert(slot, (item, count + 1, comps.clone()));
             let mut remove_source = false;
@@ -3092,14 +3181,15 @@ fn hopper_push_dim(dim: DimId, hx: i32, hy: i32, hz: i32, dst: BlockPos) -> bool
             if remove_source {
                 all.get_mut(&source_pos).map(|slots| slots.remove(&source_slot));
             }
-            // `HopperBlockEntity.tryMoveInItem` shortens the mover's cooldown
-            // to `8 - 1` when the item lands in a hopper that was already
-            // empty earlier in the tick order.
+            drop(all);
+            // `drh.b(bqk,bqk,cuq,int,ji)`: the insert landed in a hopper
+            // whose inventory was empty beforehand, so the *receiver* takes
+            // the cooldown — `8`, or `7` when it already ticked this game
+            // tick. The mover's own delay stays the full `HOPPER_TRANSFER_COOLDOWN`.
+            // The marks/backoff locks are taken only after `chests()` is
+            // released so no new lock edge reaches the scheduler maps.
             if receiver_empty_hopper {
-                hopper_cooldown_overrides()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert((dim, (hx, hy, hz)), HOPPER_TRANSFER_COOLDOWN - 1);
+                hopper_note_receiver_cooldown(dim, *pos, (hx, hy, hz));
             }
             return true;
         }
@@ -3119,15 +3209,9 @@ fn hopper_pull_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
         let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
         let own = all.entry(own_pos).or_default();
         let max = item_stack_max(item, &comps) as u8;
-        let slot = own
-            .iter()
-            .filter(|(slot, stack)| {
-                **slot < HOPPER_SLOTS && stack.0 == item && stack.2 == comps && stack.1 < max
-            })
-            .map(|(slot, _)| *slot)
-            .min()
-            .or_else(|| (0..HOPPER_SLOTS).find(|slot| !own.contains_key(slot)));
-        let Some(slot) = slot else { return false };
+        let Some(slot) = hopper_dest_slot(own, HOPPER_SLOTS, item, &comps, max) else {
+            return false;
+        };
         let count = own.get(&slot).map(|stack| stack.1).unwrap_or(0);
         own.insert(slot, (item, count + 1, comps));
         drop(all);
@@ -3144,22 +3228,12 @@ fn hopper_pull_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
         };
         let own_pos = ContainerKey::Block((dim, hx, hy, hz));
         let max = item_stack_max(item, &comps) as u8;
-        // Find the landing slot without mutating: merge onto the lowest
-        // matching partial stack, else the lowest empty of the five slots.
+        // Find the landing slot without mutating: vanilla `addItem` slot
+        // order — first empty or mergeable-with-room of the five slots.
         let landing = {
             let all = chests().lock().unwrap_or_else(|e| e.into_inner());
             match all.get(&own_pos) {
-                Some(own) => own
-                    .iter()
-                    .filter(|(slot, stack)| {
-                        **slot < HOPPER_SLOTS
-                            && stack.0 == item
-                            && stack.2 == comps
-                            && stack.1 < max
-                    })
-                    .map(|(slot, _)| *slot)
-                    .min()
-                    .or_else(|| (0..HOPPER_SLOTS).find(|slot| !own.contains_key(slot))),
+                Some(own) => hopper_dest_slot(own, HOPPER_SLOTS, item, &comps, max),
                 None => Some(0),
             }
         };
@@ -3178,18 +3252,8 @@ fn hopper_pull_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
         // Recompute the landing for the actually-taken stack — a concurrent
         // GUI edit may have swapped the slot's contents since the peek.
         let max = item_stack_max(taken_item, &taken_comps) as u8;
-        let slot = own
-            .iter()
-            .filter(|(slot, stack)| {
-                **slot < HOPPER_SLOTS
-                    && stack.0 == taken_item
-                    && stack.2 == taken_comps
-                    && stack.1 < max
-            })
-            .map(|(slot, _)| *slot)
-            .min()
-            .or_else(|| (0..HOPPER_SLOTS).find(|slot| !own.contains_key(slot)));
-        let Some(slot) = slot else {
+        let Some(slot) = hopper_dest_slot(own, HOPPER_SLOTS, taken_item, &taken_comps, max)
+        else {
             drop(all);
             hopper_return_crafter_item(dim, src, index, taken);
             return false;
@@ -3233,15 +3297,9 @@ fn hopper_pull_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
             let max = item_stack_max(item, &comps) as u8;
             let own_key = ContainerKey::Block((dim, hx, hy, hz));
             let own = all.entry(own_key).or_default();
-            let slot = own
-                .iter()
-                .filter(|(slot, stack)| {
-                    **slot < HOPPER_SLOTS && stack.0 == item && stack.2 == comps && stack.1 < max
-                })
-                .map(|(slot, _)| *slot)
-                .min()
-                .or_else(|| (0..HOPPER_SLOTS).find(|slot| !own.contains_key(slot)));
-            let Some(slot) = slot else { continue };
+            let Some(slot) = hopper_dest_slot(own, HOPPER_SLOTS, item, &comps, max) else {
+                continue;
+            };
             let current = own.get(&slot).map(|stack| stack.1).unwrap_or(0);
             own.insert(slot, (item, current + 1, comps.clone()));
             let source_key = ContainerKey::Block((dim, src_pos.0, src_pos.1, src_pos.2));
@@ -3274,6 +3332,40 @@ fn hopper_pull_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
 fn hopper_suck(hx: i32, hy: i32, hz: i32) -> bool {
     hopper_suck_in_dim(DimId::Overworld, hx, hy, hz)
 }
+/// Whether vanilla `HopperBlockEntity.getContainerAt` would resolve a
+/// container in the cell above the hopper — the same set `hopper_pull_dim`
+/// can draw from: furnace/crafter/brewing live entities, registered
+/// container blocks, store-backed containers, and (mod-suite) capability
+/// endpoints. Any hit takes `suckInItems`' container branch, so the
+/// item-entity scan below never runs.
+fn hopper_container_above_present(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
+    let above = (hx, hy + 1, hz);
+    if hopper_furnace_pos(dim, above).is_some()
+        || hopper_crafter_at(dim, above)
+        || hopper_container_slots(dim, above).is_some()
+        || live_brewing_stands()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&(dim, above.0, above.1, above.2))
+    {
+        return true;
+    }
+    #[cfg(feature = "mod-suite")]
+    return hopper_cap_endpoint_present(dim, above);
+    #[cfg(not(feature = "mod-suite"))]
+    return false;
+}
+
+/// `drh.a(dcw,drg)` collision guard: a block above the hopper whose
+/// collision shape is a full block stops item suction unless it sits in
+/// `BlockTags.DOES_NOT_BLOCK_HOPPERS` — in 1.21.1 that tag holds only
+/// `#minecraft:beehives`, and no beehive state has a full collision shape,
+/// so the pinned collision-shape fact alone reproduces the tag check.
+fn hopper_above_blocks_suction(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
+    let Some(reg) = breg() else { return false };
+    reg.is_collision_shape_full_block(block_at_dim(dim, hx, hy + 1, hz))
+}
+
 /// `hopper_suck` in `dim`: only drops spawned in `dim` are candidates — a
 /// Nether drop resting at the same coordinates as the Overworld suction cell
 /// is a different entity entirely.
@@ -3285,6 +3377,10 @@ fn hopper_suck_in_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
     if !suction_nonempty_in(dim, hx, hy, hz) {
         return false;
     }
+    if hopper_container_above_present(dim, hx, hy, hz) || hopper_above_blocks_suction(dim, hx, hy, hz)
+    {
+        return false;
+    }
     let mut cell = HOPPER_CELL_SCRATCH.with(scratch_take);
     {
         let dl = drops().lock().unwrap_or_else(|e| e.into_inner());
@@ -3293,59 +3389,66 @@ fn hopper_suck_in_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
             dl.iter()
                 .filter(|d| {
                     dims.get(&d.eid).copied().unwrap_or(DimId::Overworld) == dim
-                        && (d.x - (hx as f64 + 0.5)).abs() < 0.7
-                        && d.y > hy as f64 + 0.4
-                        && d.y < hy as f64 + 1.6
-                        && (d.z - (hz as f64 + 0.5)).abs() < 0.7
+                        && in_suction_cell(d.x, d.y, d.z, hx, hy, hz)
                 })
                 .map(|d| (d.eid, d.item, d.cnt, d.comps.clone())),
         );
     }
     cell.sort_by_key(|(eid, ..)| *eid);
-    let mut sucked = false;
+    let mut consumed = false;
     for (deid, item, cnt, dcp) in cell.drain(..) {
         let smax = item_stack_max(item, &dcp) as u8;
         let mut remaining = cnt;
-        let moved = {
+        {
             let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
             let own = all.entry(ContainerKey::at(dim, (hx, hy, hz))).or_default();
-            let mut moved = 0u8;
-            while remaining > 0 {
-                let slot = own
-                    .iter()
-                    .filter(|(s, v)| {
-                        **s < HOPPER_SLOTS && v.0 == item && v.2 == dcp && v.1 < smax
-                    })
-                    .map(|(s, _)| *s)
-                    .min()
-                    .or_else(|| (0..HOPPER_SLOTS).find(|sl| !own.contains_key(sl)));
-                let Some(slot) = slot else { break };
-                let cur = own.get(&slot).map(|v| v.1).unwrap_or(0);
-                let take = remaining.min(smax - cur);
-                own.insert(slot, (item, cur + take, dcp.clone()));
+            // `Hopper.addItem` fills the five slots in order: each takes
+            // `min(remaining, space)` where space is `smax` for an empty
+            // slot or `smax - count` for a mergeable partial.
+            for s in 0..HOPPER_SLOTS {
+                if remaining == 0 {
+                    break;
+                }
+                let space = match own.get(&s) {
+                    None => smax,
+                    Some(v) if v.0 == item && v.2 == dcp => smax.saturating_sub(v.1),
+                    _ => 0,
+                };
+                if space == 0 {
+                    continue;
+                }
+                let take = remaining.min(space);
+                let cur = own.get(&s).map(|v| v.1).unwrap_or(0);
+                own.insert(s, (item, cur + take, dcp.clone()));
                 remaining -= take;
-                moved += take;
             }
-            moved
-        };
-        if moved == 0 {
-            continue;
         }
         if remaining == 0 {
+            // `drh.a(bqk,cjh)`: a fully consumed entity is discarded and the
+            // scan stops — the activation reports success and owes the
+            // mover its cooldown.
             drops().lock().unwrap_or_else(|e| e.into_inner()).retain(|d| d.eid != deid);
             let mut p = Vec::new();
             write_varint(&mut p, 1);
             write_varint(&mut p, deid as i64);
             broadcast_seen(deid, |_c| (0x42, p.clone()));
-        } else if let Some(d) = drops().lock().unwrap_or_else(|e| e.into_inner()).iter_mut().find(|d| d.eid == deid)
+            consumed = true;
+            break;
+        }
+        if let Some(d) = drops()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter_mut()
+            .find(|d| d.eid == deid)
         {
             d.cnt = remaining;
         }
-        sucked = true;
-        break;
+        // A partial take leaves the remainder on the entity and vanilla
+        // keeps scanning later entities; the activation only reports
+        // success on a full consume, so no cooldown is owed yet.
     }
     HOPPER_CELL_SCRATCH.with(|s| scratch_return(s, cell));
-    sucked
+    consumed
 }
 
 // ---------------------------------------------------------------------------
@@ -4678,6 +4781,58 @@ const FURNACE_XP_LEGACY_KEY: u64 = u64::MAX;
 
 fn furnace_xp_used() -> &'static LockedMap<DimBlockPos, Vec<(u64, u32, f32)>> {
     FURNACE_XP_USED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The smelt ledger one furnace position banks — `(recipe key, times smelted,
+/// xp per item)` — for persistence paths that carry it beside the furnace.
+pub(crate) fn furnace_xp_ledger(pos: DimBlockPos) -> Vec<(u64, u32, f32)> {
+    furnace_xp_used()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&pos)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Furnace state the binary furnace record does not carry, as
+/// `(pos, cook_total, xp, ledger)` for every furnace holding any of it.
+/// Vanilla persists `CookTimeTotal`, `Xp`, and `RecipesUsed` on the block
+/// entity; the ledger is Megu's `recipesUsedAndXp` equivalent.
+pub(crate) fn furnace_extras_snapshot() -> Vec<(DimBlockPos, i32, f32, Vec<(u64, u32, f32)>)> {
+    let fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
+    let used = furnace_xp_used().lock().unwrap_or_else(|e| e.into_inner());
+    fs.iter()
+        .filter_map(|(&pos, f)| {
+            let ledger = used.get(&pos).cloned().unwrap_or_default();
+            (f.cook_total != 0 || f.xp > 0.0 || !ledger.is_empty())
+                .then_some((pos, f.cook_total, f.xp, ledger))
+        })
+        .collect()
+}
+
+/// Install saved furnace extras over the record a restore already placed;
+/// positions with no live furnace keep only their ledger (the pop path keys
+/// on the position, and a later placement re-banks against it).
+pub(crate) fn restore_furnace_extras(
+    pos: DimBlockPos,
+    cook_total: i32,
+    xp: f32,
+    ledger: Vec<(u64, u32, f32)>,
+) {
+    if let Some(f) = furnaces()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_mut(&pos)
+    {
+        f.cook_total = cook_total;
+        f.xp = xp;
+    }
+    if !ledger.is_empty() {
+        furnace_xp_used()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(pos, ledger);
+    }
 }
 
 /// The furnace `(px,py,pz)`'s player has open, if any. `furnace_xp_pop` only
@@ -17677,7 +17832,7 @@ mod p6c_hopper_parity_tests {
         drops().lock().unwrap_or_else(|e| e.into_inner()).push(Drop {
             eid: 9001,
             x: 0.5,
-            y: hy as f64 + 1.0,
+            y: hy as f64 + 0.9,
             z: 0.5,
             item,
             cnt: 10,
@@ -17700,7 +17855,7 @@ mod p6c_hopper_parity_tests {
         drops().lock().unwrap_or_else(|e| e.into_inner()).push(Drop {
             eid: 9002,
             x: 0.5,
-            y: hy as f64 + 1.0,
+            y: hy as f64 + 0.9,
             z: 0.5,
             item,
             cnt: 64,
@@ -18941,7 +19096,7 @@ mod bot_hopper_tests {
         drops().lock().unwrap_or_else(|e| e.into_inner()).push(Drop {
             eid: 71001,
             x: victim2.0 as f64 + 0.5,
-            y: victim2.1 as f64 + 1.0,
+            y: victim2.1 as f64 + 0.9,
             z: victim2.2 as f64 + 0.5,
             item,
             cnt: 3,
@@ -23300,7 +23455,7 @@ mod s5_multidim_tests {
             DimId::Nether,
             DropSpawn {
                 x: hx as f64 + 0.5,
-                y: hy as f64 + 1.2,
+                y: hy as f64 + 0.9,
                 z: hz as f64 + 0.5,
                 item: 803,
                 cnt: 3,

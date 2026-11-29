@@ -5264,6 +5264,7 @@ fn snapshot_chunk_block_entities(dim: DimId, cx: i32, cz: i32) -> Vec<AnvilNbt> 
     snapshot_chest_records(dim, cx, cz, &mut by_pos, &mut items_at);
     snapshot_furnace_records(dim, cx, cz, &mut by_pos, &mut items_at);
     snapshot_brewing_stand_records(dim, cx, cz, &mut by_pos, &mut items_at);
+    snapshot_command_block_records(dim, cx, cz, &mut by_pos);
     // The pending pass skips those positions, so an imported tag that still
     // named a table loses it here instead of shipping both.
     for pos in &items_at {
@@ -5392,7 +5393,66 @@ fn snapshot_furnace_records(
             "CookTime",
             AnvilNbt::Short(fr.progress.clamp(0, i32::from(i16::MAX)) as i16),
         );
+        // Vanilla `saveAdditional` keys: `CookTimeTotal`, `Xp`, and the
+        // per-recipe smelt ledger. `RecipesUsed` itself is keyed by recipe id
+        // strings the u64 ledger keys cannot reproduce, so the ledger rides
+        // under a Megu key vanilla ignores rather than writing malformed ids.
+        anvil_put(fields, "CookTimeTotal", AnvilNbt::Int(fr.cook_total));
+        if fr.xp > 0.0 {
+            anvil_put(fields, "Xp", AnvilNbt::Float(fr.xp.to_bits()));
+        }
+        let ledger = furnace_xp_ledger((dim, x, y, z));
+        if !ledger.is_empty() {
+            anvil_put(
+                fields,
+                "MeguXpUsed",
+                anvil_list(
+                    ledger
+                        .iter()
+                        .map(|&(key, count, xp)| {
+                            anvil_obj(&[
+                                ("k", AnvilNbt::Long(key as i64)),
+                                ("count", AnvilNbt::Int(count as i32)),
+                                ("xp", AnvilNbt::Float(xp.to_bits())),
+                            ])
+                        })
+                        .collect(),
+                ),
+            );
+        }
         items_at.insert((x, y, z));
+    }
+}
+
+/// Merge live command-block records as `minecraft:command_block` entities with
+/// the `CommandBlockEntity` NBT fields vanilla writes (`Command`,
+/// `SuccessCount`, `TrackOutput`, `LastOutput`, `conditionMet`, `auto`,
+/// `UpdateLastExecution`). Mode/facing/conditional stay on the block state.
+fn snapshot_command_block_records(
+    dim: DimId,
+    cx: i32,
+    cz: i32,
+    by_pos: &mut std::collections::BTreeMap<(i32, i32, i32), AnvilNbt>,
+) {
+    let records = command_block_save_records();
+    for ((d, x, y, z), save) in records {
+        if d != dim || !anvil_in_chunk(cx, cz, x, z) {
+            continue;
+        }
+        let Some(fields) = anvil_be_fields(by_pos, x, y, z, "minecraft:command_block") else {
+            continue;
+        };
+        anvil_put(fields, "Command", anvil_s(&save.command));
+        anvil_put(fields, "SuccessCount", AnvilNbt::Int(save.success_count));
+        anvil_put(fields, "TrackOutput", AnvilNbt::Byte(i8::from(save.track_output)));
+        anvil_put(fields, "LastOutput", anvil_s(&save.last_output));
+        anvil_put(fields, "conditionMet", AnvilNbt::Byte(i8::from(save.condition_met)));
+        anvil_put(fields, "auto", AnvilNbt::Byte(i8::from(save.automatic)));
+        anvil_put(
+            fields,
+            "UpdateLastExecution",
+            AnvilNbt::Byte(i8::from(save.update_last_execution)),
+        );
     }
 }
 
@@ -5616,6 +5676,9 @@ mod anvil_chunk_reload_testsupport {
             if id.ends_with(":sign") || id.ends_with(":hanging_sign") {
                 apply_chunk_sign(key, entity);
             }
+            if id == "minecraft:command_block" {
+                apply_chunk_command_block(key, entity);
+            }
             let _ = restore_live_block_entity(key, entity);
             // A `LootTable` next to materialized `Items` was already rolled: the
             // live container owns the cell, so only an Items-less record restores
@@ -5659,6 +5722,24 @@ mod anvil_chunk_reload_testsupport {
         anvil_lock(sign_meta()).insert((dim, x, y, z), meta);
     }
 
+    /// Re-home one `minecraft:command_block` record's `CommandBlockEntity`
+    /// fields; mode/facing/conditional re-derive from the block state inside
+    /// `command_block_save_apply`, and a position that no longer holds a
+    /// command block keeps no record.
+    fn apply_chunk_command_block(key: DimBlockPos, entity: &AnvilNbt) {
+        let (dim, x, y, z) = key;
+        let save = CommandBlockSave {
+            command: anvil_str(entity, "Command").unwrap_or_default(),
+            track_output: anvil_num(entity, "TrackOutput", 0) != 0,
+            last_output: anvil_str(entity, "LastOutput").unwrap_or_default(),
+            automatic: anvil_num(entity, "auto", 0) != 0,
+            success_count: anvil_num(entity, "SuccessCount", 0) as i32,
+            condition_met: anvil_num(entity, "conditionMet", 0) != 0,
+            update_last_execution: anvil_num(entity, "UpdateLastExecution", 1) != 0,
+        };
+        command_block_save_apply(dim, (x, y, z), &save);
+    }
+
     /// Hand one record's `Items` to the store its container kind owns; `false` when
     /// no store took them (an unknown kind or no parseable `Items`).
     fn apply_chunk_container(key: DimBlockPos, id: &str, entity: &AnvilNbt) -> bool {
@@ -5686,6 +5767,27 @@ mod anvil_chunk_reload_testsupport {
                         recipe_cache: CachedLookup::default(),
                         fuel_cache: CachedLookup::default(),
                     },
+                );
+                // `CookTimeTotal`, `Xp`, and the `MeguXpUsed` ledger land on the
+                // record just placed; absent keys restore the zero defaults.
+                let ledger = match entity.get("MeguXpUsed") {
+                    Some(AnvilNbt::List(_, items)) => items
+                        .iter()
+                        .filter_map(|item| {
+                            Some((
+                                anvil_i64(item, "k")? as u64,
+                                anvil_num(item, "count", 0) as u32,
+                                anvil_f32(item, "xp")?,
+                            ))
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                restore_furnace_extras(
+                    key,
+                    anvil_i32(entity, "CookTimeTotal").unwrap_or(0),
+                    anvil_f32(entity, "Xp").unwrap_or(0.0),
+                    ledger,
                 );
                 wake_furnace_at(key.0, key.1, key.2, key.3);
                 true

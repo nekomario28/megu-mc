@@ -14050,11 +14050,16 @@ fn dim_hopper_tick(dim: DimId) {
                 .remove(&(dim, hx, hy, hz));
             continue;
         };
+        hopper_note_visit(dim, (hx, hy, hz));
         if !enabled {
             sched_result_dim(dim, hx, hy, hz, false);
             requeue_fluid_dim(dim_hopper_queues(), dim, (hx, hy, hz), 1);
             continue;
         } // powered(disabled) hopper holds items
+        if hopper_on_cooldown(dim, (hx, hy, hz)) {
+            requeue_fluid_dim(dim_hopper_queues(), dim, (hx, hy, hz), 1);
+            continue;
+        }
         let (dx, dy, dz) = facing.offset();
         let dst = (hx + dx, hy + dy, hz + dz);
         unpack_block_loot_if_needed((dim, hx, hy, hz));
