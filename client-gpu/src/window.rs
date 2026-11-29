@@ -3677,6 +3677,14 @@ impl GpuApp {
             self.vanilla_ascii_loaded |= load.ascii_ready();
             self.vanilla_unifont_loaded |= load.unifont_ready();
             megu_ui::font_cjk::install_external_font(load.into_atlas());
+            // Bake the resolved provider cells into the glyph sheet and hand
+            // it to the GPU: the tessellator samples provider art through it,
+            // so the sheet and the atlas must be installed together.
+            let sheet = megu_ui::draw::build_font_atlas();
+            megu_ui::draw::install_font_atlas(sheet.clone());
+            if let Some(active) = self.active.as_mut() {
+                active.renderer.upload_font_atlas(&sheet);
+            }
         }
     }
 

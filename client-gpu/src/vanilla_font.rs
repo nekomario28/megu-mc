@@ -6,13 +6,13 @@
 //! Megu. Every failure degrades to "no external font", so offline hosts
 //! and CI never notice the path exists.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 use megu_client_mesh::png_decode::decode_png_rgba;
 use megu_core::json::{parse_json_with_limits, JsonLimits, JsonValue};
-use megu_ui::font_cjk::{GlyphAtlas, GlyphBitmap};
+use megu_ui::font_cjk::{GlyphAtlas, GlyphBitmap, ProviderCell};
 
 use crate::live_session::SessionPaths;
 use crate::vanilla_bootstrap::{
@@ -379,6 +379,9 @@ pub struct VanillaGlyphMetric {
     pub ascent: Option<i32>,
     pub ink_box: Option<(i32, i32)>,
     pub provider: VanillaFontMetricProvider,
+    /// Index of the winning provider in the flattened definition order — the
+    /// provenance the glyph sheet is baked from.
+    pub provider_rank: u8,
 }
 
 /// Vanilla's `Font` line advance in logical pixels: 9 px per line, so stacked
@@ -404,18 +407,14 @@ impl VanillaFontMetrics {
     /// Convert the metric machine into the UI crate's installed advance table.
     ///
     /// This is the bridge that ends the metric table's isolation: the UI
-    /// renders on integer pixels, so a fractional advance rounds here, and a
-    /// bitmap cell with no ink carries no advance of its own in Vanilla (the
-    /// `space` provider supplies it), so those entries are dropped instead of
-    /// installing a zero width that would collapse words.
+    /// renders on integer pixels, so a fractional advance rounds here. Every
+    /// resolved codepoint is published, including a `bitmap` cell with no ink
+    /// — Vanilla registers those too, and their advance
+    /// `int(0.5 + 0 * scale) + 1 = 1` is what keeps the pen on the provider's
+    /// own grid.
     pub fn text_metrics(&self) -> megu_ui::draw::TextMetrics {
         let mut out = megu_ui::draw::TextMetrics::with_line_height(self.line_height());
         for (&codepoint, metric) in &self.glyphs {
-            if metric.provider == VanillaFontMetricProvider::Bitmap
-                && metric.ink_box == Some((0, 0))
-            {
-                continue;
-            }
             let Some(c) = char::from_u32(codepoint) else {
                 continue;
             };
@@ -464,6 +463,7 @@ fn bitmap_metrics(
     ascent: i32,
     chars: &[String],
     png: &[u8],
+    provider_rank: u8,
 ) {
     let Some(logical) = texture_logical_path(file) else { return; };
     let _ = logical;
@@ -487,6 +487,7 @@ fn bitmap_metrics(
                 ascent: Some(ascent),
                 ink_box: Some((0, ink as i32)),
                 provider: VanillaFontMetricProvider::Bitmap,
+                provider_rank,
             });
         }
     }
@@ -527,7 +528,12 @@ fn unihex_advance(left: i32, right: i32) -> f32 {
     ((right - left + 1) / 2 + 1) as f32
 }
 
-fn unihex_metrics(metrics: &mut VanillaFontMetrics, zip_bytes: &[u8], overrides: &[UnihexSizeOverride]) {
+fn unihex_metrics(
+    metrics: &mut VanillaFontMetrics,
+    zip_bytes: &[u8],
+    overrides: &[UnihexSizeOverride],
+    provider_rank: u8,
+) {
     let Ok(mut layer) = AssetLayer::from_bytes(zip_bytes, false, |name| name.ends_with(".hex")) else { return; };
     let names = layer.names().to_vec();
     let mut bounds = BTreeMap::<u32, (i32, i32)>::new();
@@ -552,20 +558,34 @@ fn unihex_metrics(metrics: &mut VanillaFontMetrics, zip_bytes: &[u8], overrides:
             ascent: None,
             ink_box: Some((left, right)),
             provider: VanillaFontMetricProvider::Unihex,
+            provider_rank,
         });
     }
 }
 
 /// Compute the exact metric table for a flattened font definition through
 /// the same asset chain. Earlier providers win per codepoint, like Vanilla.
+///
+/// This is the one resolution pass the whole font pipeline shares: the
+/// installed advance table and the baked glyph sheet both read it, so the pen
+/// and the art can never disagree about which provider owns a codepoint.
 pub fn compute_vanilla_font_metrics(definition: &VanillaFontDefinition, chain: &AssetPackChain) -> VanillaFontMetrics {
     let mut metrics = VanillaFontMetrics::default();
-    for provider in &definition.providers {
+    for (index, provider) in definition.providers.iter().enumerate() {
+        let provider_rank = index.min(u8::MAX as usize) as u8;
         match &provider.kind {
             VanillaFontProviderKind::Bitmap { file, height, ascent, chars } => {
                 if let Some(logical) = texture_logical_path(file) {
                     if let Some(bytes) = chain.read_asset(&logical, 32 * 1024 * 1024) {
-                        bitmap_metrics(&mut metrics, file, *height, *ascent, chars, &bytes);
+                        bitmap_metrics(
+                            &mut metrics,
+                            file,
+                            *height,
+                            *ascent,
+                            chars,
+                            &bytes,
+                            provider_rank,
+                        );
                     }
                 }
             }
@@ -577,13 +597,14 @@ pub fn compute_vanilla_font_metrics(definition: &VanillaFontDefinition, chain: &
                         ascent: None,
                         ink_box: None,
                         provider: VanillaFontMetricProvider::Space,
+                        provider_rank,
                     });
                 }
             }
             VanillaFontProviderKind::Unihex { hex_file, size_overrides } => {
                 if let Some(logical) = direct_logical_path(hex_file) {
                     if let Some(bytes) = chain.read_asset(&logical, 32 * 1024 * 1024) {
-                        unihex_metrics(&mut metrics, &bytes, size_overrides);
+                        unihex_metrics(&mut metrics, &bytes, size_overrides, provider_rank);
                     }
                 }
             }
@@ -911,13 +932,70 @@ fn bitmap_cell_to_glyph(
     GlyphBitmap { cells: 1, tiles: [tile, [0; 8]] }
 }
 
+/// Read one bitmap-provider grid cell at native resolution — the
+/// [`ProviderCell`] Vanilla bakes into its glyph sheet.
+///
+/// `height` is the provider's declared box height and `ascent` its baseline
+/// distance; Vanilla scales the cell by `height / cell_h`, so the runtime cell
+/// keeps the source pixels and the renderer derives the box from them. Cells
+/// larger than the 16×16 transport canvas (`hdp` packs) are skipped — the
+/// decimated 8×8 compatibility glyph still loads, and
+/// [`PROVIDER_CELL_MAX_PX`] names the limit.
+fn bitmap_provider_cell(
+    image_w: u32,
+    cell_w: u32,
+    cell_h: u32,
+    col: u32,
+    row: u32,
+    rgba: &[u8],
+    height: i32,
+    ascent: i32,
+    provider: u8,
+) -> Option<ProviderCell> {
+    if cell_w == 0 || cell_h == 0 || cell_w > PROVIDER_CELL_MAX_PX || cell_h > PROVIDER_CELL_MAX_PX {
+        return None;
+    }
+    if !(1..=i32::from(u8::MAX)).contains(&height) || !(i32::from(i8::MIN)..=i32::from(i8::MAX)).contains(&ascent) {
+        return None;
+    }
+    let mut rows = [0u16; 16];
+    for dy in 0..cell_h {
+        let mut bits = 0u16;
+        for dx in 0..cell_w {
+            let offset = ((row * cell_h + dy) * image_w + col * cell_w + dx) as usize * 4 + 3;
+            if rgba.get(offset).copied().unwrap_or(0) != 0 {
+                bits |= 0x8000u16 >> dx;
+            }
+        }
+        rows[dy as usize] = bits;
+    }
+    Some(ProviderCell {
+        cell_w: cell_w as u8,
+        cell_h: cell_h as u8,
+        height: height as u8,
+        ascent: ascent as i8,
+        provider,
+        rows,
+    })
+}
+
+/// Cell edge length beyond which a `bitmap` provider cell is not carried at
+/// native resolution — the [`ProviderCell`] ink canvas is 16×16.
+pub const PROVIDER_CELL_MAX_PX: u32 = 16;
+
 /// Load every bitmap provider in the flattened vanilla default-font chain.
-/// Returns `(glyphs_inserted, ascii_png_loaded)`. Bitmaps intentionally load
-/// after Unifont data at the call site and overwrite it: in Vanilla's provider
-/// order the bitmap providers precede Unihex, so their shared codepoints win.
+/// Returns `(glyphs_inserted, ascii_png_loaded)`.
+///
+/// A codepoint is claimed only when `metrics` resolved it to *this* provider:
+/// the metric table is Vanilla's first-provider-wins resolution across every
+/// provider kind, so the sheet's art and the pen's advance always name the
+/// same provider — a `bitmap` grid that lists `U+0020` behind the `space`
+/// provider, or a codepoint a preceding Unihex provider owns, keeps that
+/// provider's glyph instead of gaining a transparent cell here.
 fn load_vanilla_bitmap_fonts(
     chain: &AssetPackChain,
     definition: Option<&VanillaFontDefinition>,
+    metrics: Option<&VanillaFontMetrics>,
     atlas: &mut GlyphAtlas,
 ) -> (usize, bool) {
     let Some(definition) = definition else {
@@ -925,11 +1003,9 @@ fn load_vanilla_bitmap_fonts(
     };
     let mut inserted = 0usize;
     let mut ascii_loaded = false;
-    // First provider wins per codepoint, consistent with the metric table's
-    // `or_insert` precedence and Vanilla's glyph-provider ordering.
-    let mut bitmap_seen = BTreeSet::new();
-    for provider in &definition.providers {
-        let VanillaFontProviderKind::Bitmap { file, chars, .. } = &provider.kind else {
+    for (provider_rank, provider) in definition.providers.iter().enumerate() {
+        let provider_rank = provider_rank.min(u8::MAX as usize) as u8;
+        let VanillaFontProviderKind::Bitmap { file, height, ascent, chars } = &provider.kind else {
             continue;
         };
         let Some(logical) = texture_logical_path(file) else { continue; };
@@ -945,9 +1021,29 @@ fn load_vanilla_bitmap_fonts(
         for (row, text) in chars.iter().enumerate() {
             for (col, c) in text.chars().enumerate() {
                 let cp = c as u32;
-                if cp == 0 || !bitmap_seen.insert(cp) { continue; }
+                if cp == 0 { continue; }
+                let owns = metrics
+                    .and_then(|metrics| metrics.glyphs.get(&cp))
+                    .is_some_and(|metric| {
+                        metric.provider == VanillaFontMetricProvider::Bitmap
+                            && metric.provider_rank == provider_rank
+                    });
+                if !owns { continue; }
                 let glyph = bitmap_cell_to_glyph(image_w, cell_w, cell_h, col as u32, row as u32, &rgba);
                 atlas.insert(c, glyph);
+                if let Some(cell) = bitmap_provider_cell(
+                    image_w,
+                    cell_w,
+                    cell_h,
+                    col as u32,
+                    row as u32,
+                    &rgba,
+                    *height,
+                    *ascent,
+                    provider_rank,
+                ) {
+                    atlas.insert_cell(c, cell);
+                }
                 provider_inserted += 1;
             }
         }
@@ -1018,11 +1114,19 @@ fn try_load_fonts_from_detailed(
     }
     let chain = AssetPackChain::for_session(paths);
     // One flattened default-font definition feeds both the glyph atlas and the
-    // exact metric table, so the provider chain is parsed once instead of per
-    // consumer.
+    // exact metric table, and the metric table is the single resolution pass:
+    // it decides which provider owns each codepoint, and the provider cells
+    // (and the baked sheet) are taken from that decision.
     let definition = load_vanilla_font_definition(&chain);
-    let (bitmap_glyphs, mut ascii_loaded) =
-        load_vanilla_bitmap_fonts(&chain, definition.as_ref(), &mut atlas);
+    let metrics = definition
+        .as_ref()
+        .map(|definition| compute_vanilla_font_metrics(definition, &chain));
+    let (bitmap_glyphs, mut ascii_loaded) = load_vanilla_bitmap_fonts(
+        &chain,
+        definition.as_ref(),
+        metrics.as_ref(),
+        &mut atlas,
+    );
     if bitmap_glyphs == 0 {
         // Compatibility fallback for a partial or pre-flattened synthetic JAR:
         // direct ascii.png loading preserves the historical zero-setup path.
@@ -1037,10 +1141,11 @@ fn try_load_fonts_from_detailed(
     if bitmap_glyphs == 0 && !ascii_loaded && !unifont_loaded {
         return None;
     }
-    if let Some(definition) = &definition {
-        // `megu_ui::draw::glyph_advance` consumes this table: installing it here
-        // is what keeps the vanilla advances live instead of dead metrics.
-        compute_vanilla_font_metrics(definition, &chain).install_text_metrics();
+    if let Some(metrics) = &metrics {
+        // `megu_ui::draw::glyph_advance` consumes this table: installing the
+        // same resolution pass that chose the provider cells is what keeps the
+        // vanilla advances live while the pen and the art stay in sync.
+        metrics.install_text_metrics();
     }
     Some(VanillaFontLoad {
         atlas,

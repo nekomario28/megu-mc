@@ -1814,8 +1814,8 @@ fn fullwidth_advance_is_near_square() {
     assert_eq!(text_width("あいう", 1), 3 * FULLWIDTH_PX);
     assert_eq!(text_width("あいう", 2), 6 * FULLWIDTH_PX);
     assert_eq!(text_width("aあb", 1), 12 + FULLWIDTH_PX);
-    assert_eq!(measure_text_px("日本語", 1), (3 * FULLWIDTH_PX, 8));
-    assert_eq!(measure_text_px("日本語", 2), (6 * FULLWIDTH_PX, 16));
+    assert_eq!(measure_text_px("日本語", 1), (3 * FULLWIDTH_PX, 9));
+    assert_eq!(measure_text_px("日本語", 2), (6 * FULLWIDTH_PX, 18));
     // Ideographic space advances like every full-width glyph but paints
     // nothing.
     assert_eq!(text_width("　", 1), FULLWIDTH_PX);

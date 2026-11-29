@@ -65,7 +65,7 @@ use megu_core::render_cs::{
 use megu_kernel::debug_chords::{voxel_shape_edges, DebugLine};
 use megu_kernel::entity_interp::SkyFogOutput;
 use megu_kernel::Aabb;
-use megu_ui::draw::{font_atlas_rgba, UiMesh, UiRect, FONT_ATLAS_HEIGHT, FONT_ATLAS_WIDTH};
+use megu_ui::draw::{font_atlas, UiMesh, UiRect};
 use megu_ui::state::{HudMap, HudMapIcon};
 
 use crate::vanilla_atlas_extras::VanillaAtlasExtras;
@@ -9199,18 +9199,19 @@ impl GpuRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let font_sheet = font_atlas();
         let ui_font_texture = create_linear_data_texture(
             &ctx.device,
             "ui-font-atlas",
-            FONT_ATLAS_WIDTH,
-            FONT_ATLAS_HEIGHT,
+            font_sheet.width,
+            font_sheet.height,
             1,
         );
         write_rgba8_subresource(
             &ctx.queue,
             ui_font_texture.as_image_copy(),
             ui_font_texture.size(),
-            &font_atlas_rgba(),
+            &font_sheet.rgba,
         );
         let ui_font_view = ui_font_texture.create_view(&wgpu::TextureViewDescriptor::default());
         // Vanilla's glyph atlas is *not* linearly filtered. `FontTexture` never
@@ -14486,6 +14487,40 @@ impl GpuRenderer {
         );
         self.ui_quad.icon_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         self.ui_quad._icon_texture = texture;
+        self.rebuild_ui_quad_bind_group();
+    }
+
+    /// Replace the UI font sheet (`binding 1` of the ui_quad bind group) with
+    /// a freshly baked [`megu_ui::draw::FontAtlas`] — the built-in tiles plus
+    /// every `bitmap` provider cell the installed font chain resolved — and
+    /// rebuild the overlay bind group around it.
+    ///
+    /// The sheet is rebuilt once per font install, right after
+    /// `megu_ui::font_cjk::install_external_font`; it grows downwards, so the
+    /// built-in tiles keep their coordinates and only the texture size and the
+    /// provider UVs change.
+    pub fn upload_font_atlas(&mut self, atlas: &megu_ui::draw::FontAtlas) {
+        if atlas.width == 0 || atlas.height == 0 {
+            return;
+        }
+        if atlas.rgba.len() < (atlas.width as usize * atlas.height as usize * 4) {
+            return;
+        }
+        let texture = create_linear_data_texture(
+            &self.ctx.device,
+            "ui-font-atlas",
+            atlas.width,
+            atlas.height,
+            1,
+        );
+        write_rgba8_subresource(
+            &self.ctx.queue,
+            texture.as_image_copy(),
+            texture.size(),
+            &atlas.rgba,
+        );
+        self.ui_quad.font_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.ui_quad._font_texture = texture;
         self.rebuild_ui_quad_bind_group();
     }
 

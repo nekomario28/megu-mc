@@ -743,6 +743,226 @@ pub fn line_height() -> u32 {
 }
 
 // ---------------------------------------------------------------------------
+// Baked glyph sheet
+// ---------------------------------------------------------------------------
+
+/// One baked provider glyph inside a [`FontAtlas`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SheetCell {
+    /// Normalized `[u0, v0, u1, v1]` of the glyph's whole source cell.
+    pub uv: [f32; 4],
+    /// Glyph box size in scale-1 font pixels (`pixelWidth / oversample`,
+    /// `pixelHeight / oversample`).
+    pub box_w: u32,
+    pub box_h: u32,
+    /// Box top relative to the baseline: Vanilla's `SheetGlyphInfo.getUp()`,
+    /// i.e. `7 - ascent` — negative when the cell hangs below the baseline.
+    pub up: i32,
+    /// Index of the winning provider in the flattened definition order.
+    pub provider: u8,
+}
+
+/// Vanilla's baked glyph sheet: the built-in 8×8 tiles every fallback path
+/// samples, plus one rect per codepoint an installed `bitmap` provider
+/// covers.
+///
+/// Vanilla owns this shape: `FontManager` bakes each provider cell into a
+/// shared sheet (`FontTexture`/`SheetGlyphInfo`) once, and every glyph is
+/// then a single textured quad whose destination box is the provider's own
+/// `pixelWidth/oversample × pixelHeight/oversample` with the cell top at
+/// `7 - ascent`. Baking the same way keeps one quad per glyph and hands the
+/// tessellator the provider's real cell instead of a decimated tile.
+#[derive(Clone, Debug)]
+pub struct FontAtlas {
+    /// Sheet width in pixels.
+    pub width: u32,
+    /// Sheet height in pixels.
+    pub height: u32,
+    /// Tightly packed `width * height * 4` RGBA8: white ink on transparent,
+    /// so a vertex colour tints it exactly like Vanilla's glyph texture.
+    pub rgba: Vec<u8>,
+    cells: std::collections::BTreeMap<u32, SheetCell>,
+}
+
+impl FontAtlas {
+    /// The built-in sheet: [`FONT_ATLAS_WIDTH`]×[`FONT_ATLAS_HEIGHT`] with
+    /// every built-in tile at its published [`glyph_index`] coordinates and
+    /// no provider cells.
+    pub fn builtin() -> Self {
+        Self {
+            width: FONT_ATLAS_WIDTH,
+            height: FONT_ATLAS_HEIGHT,
+            rgba: builtin_font_atlas_rgba(),
+            cells: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// Baked provider glyph for `c`, when an installed provider owns it.
+    pub fn cell(&self, c: char) -> Option<SheetCell> {
+        self.cells.get(&(c as u32)).copied()
+    }
+
+    /// Number of baked provider glyphs on the sheet.
+    pub fn cell_count(&self) -> usize {
+        self.cells.len()
+    }
+
+    /// `(pixel_x, pixel_y)` of the top-left texel of the glyph for `c` —
+    /// the provenance hook tests read the baked ink back through.
+    pub fn cell_origin(&self, c: char) -> Option<(u32, u32)> {
+        let cell = self.cell(c)?;
+        Some((
+            (cell.uv[0] * self.width as f32).round() as u32,
+            (cell.uv[1] * self.height as f32).round() as u32,
+        ))
+    }
+
+    /// Alpha of sheet pixel `(x, y)`, `0` outside the sheet.
+    pub fn alpha_at(&self, x: u32, y: u32) -> u8 {
+        if x >= self.width || y >= self.height {
+            return 0;
+        }
+        let offset = (y * self.width + x) as usize * 4 + 3;
+        self.rgba.get(offset).copied().unwrap_or(0)
+    }
+}
+
+/// Shelf width for the provider region baked below the built-in tiles. The
+/// shipped `default` chain resolves 2,413 provider cells (≈207k px, so a few
+/// hundred rows here) — the widest cell is the 9 px `accented.png` one.
+const PROVIDER_SHELF_WIDTH: u32 = 1024;
+
+static FONT_ATLAS: std::sync::RwLock<Option<FontAtlas>> = std::sync::RwLock::new(None);
+/// `width << 32 | height` of the active sheet; `0` means the built-in one.
+/// Kept outside the lock because [`tile_uv`] runs per quad.
+static FONT_ATLAS_DIMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Physical dimensions of the active sheet — the divisor every built-in tile
+/// UV needs.
+fn atlas_dims() -> (u32, u32) {
+    let packed = FONT_ATLAS_DIMS.load(std::sync::atomic::Ordering::Relaxed);
+    if packed == 0 {
+        (FONT_ATLAS_WIDTH, FONT_ATLAS_HEIGHT)
+    } else {
+        ((packed >> 32) as u32, packed as u32)
+    }
+}
+
+/// Bake the installed provider cells into a [`FontAtlas`].
+///
+/// The built-in tile region keeps its published coordinates — so
+/// [`glyph_index`] and every fallback quad stay valid — and each resolved
+/// `bitmap` provider cell is appended below it at its native size. A
+/// codepoint the chain resolved to a provider therefore paints its own cell
+/// (`9×12` for an accented glyph) instead of a decimated 8×8 tile.
+pub fn build_font_atlas() -> FontAtlas {
+    let mut base = FontAtlas::builtin();
+    let cells = crate::font_cjk::external_provider_cells();
+    if cells.is_empty() {
+        return base;
+    }
+    let shelf_width = PROVIDER_SHELF_WIDTH.max(base.width);
+    let mut placements: Vec<(u32, crate::font_cjk::ProviderCell, u32, u32)> =
+        Vec::with_capacity(cells.len());
+    let (mut x, mut y, mut shelf_h) = (0u32, base.height, 0u32);
+    for (cp, cell) in cells {
+        let (w, h) = (u32::from(cell.cell_w), u32::from(cell.cell_h));
+        if w == 0 || h == 0 {
+            continue;
+        }
+        if x + w > shelf_width {
+            x = 0;
+            y += shelf_h;
+            shelf_h = 0;
+        }
+        placements.push((cp, cell, x, y));
+        x += w;
+        shelf_h = shelf_h.max(h);
+    }
+    let height = y + shelf_h;
+    if placements.is_empty() || height <= base.height {
+        return base;
+    }
+
+    let width = shelf_width;
+    let mut rgba = vec![0u8; (width * height * 4) as usize];
+    for row in 0..base.height {
+        let src = (row * base.width) as usize * 4;
+        let dst = (row * width) as usize * 4;
+        let len = base.width as usize * 4;
+        rgba[dst..dst + len].copy_from_slice(&base.rgba[src..src + len]);
+    }
+    for (_, cell, origin_x, origin_y) in &placements {
+        for py in 0..u32::from(cell.cell_h) {
+            for px in 0..u32::from(cell.cell_w) {
+                if !cell.lit(px, py) {
+                    continue;
+                }
+                let offset = (((origin_y + py) * width) + origin_x + px) as usize * 4;
+                rgba[offset..offset + 4].copy_from_slice(&[0xff, 0xff, 0xff, 0xff]);
+            }
+        }
+    }
+    for (cp, cell, origin_x, origin_y) in placements {
+        let uv = [
+            origin_x as f32 / width as f32,
+            origin_y as f32 / height as f32,
+            (origin_x + u32::from(cell.cell_w)) as f32 / width as f32,
+            (origin_y + u32::from(cell.cell_h)) as f32 / height as f32,
+        ];
+        base.cells.insert(
+            cp,
+            SheetCell {
+                uv,
+                box_w: cell.box_w(),
+                box_h: cell.box_h(),
+                up: cell.up(),
+                provider: cell.provider,
+            },
+        );
+    }
+    base.width = width;
+    base.height = height;
+    base.rgba = rgba;
+    base
+}
+
+/// Install `atlas` as the sheet both renderers sample, and publish its
+/// dimensions for the tile UVs. Hosts call this (and
+/// `GpuRenderer::upload_font_atlas`) right after
+/// [`crate::font_cjk::install_external_font`].
+pub fn install_font_atlas(atlas: FontAtlas) {
+    let packed = (u64::from(atlas.width) << 32) | u64::from(atlas.height);
+    *FONT_ATLAS.write().unwrap_or_else(|e| e.into_inner()) = Some(atlas);
+    FONT_ATLAS_DIMS.store(packed, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Drop the installed sheet, restoring the built-in atlas.
+pub fn clear_font_atlas() {
+    *FONT_ATLAS.write().unwrap_or_else(|e| e.into_inner()) = None;
+    FONT_ATLAS_DIMS.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The active sheet — installed provider cells when a host baked one, the
+/// built-in atlas otherwise.
+pub fn font_atlas() -> FontAtlas {
+    FONT_ATLAS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_else(FontAtlas::builtin)
+}
+
+/// Baked provider glyph for `c`, if the active sheet has one.
+fn sheet_cell(c: char) -> Option<SheetCell> {
+    FONT_ATLAS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|atlas| atlas.cell(c))
+}
+
+// ---------------------------------------------------------------------------
 // Built-in clean-room 8x8 bitmap font
 // ---------------------------------------------------------------------------
 
@@ -1142,17 +1362,19 @@ fn estimated_ascii_advance(c: char, ink_span: u32) -> u32 {
 
 /// Logical pixel advance at scale 1.
 ///
-/// An installed [`TextMetrics`] table is the single source of truth when the
-/// host loaded the local Minecraft font: its ASCII advances are Vanilla's own
-/// bitmap metrics (`int(0.5 + (rightmost_ink_col + 1) * scale) + 1`), measured
-/// on the source PNG at provider scale with the glyph's leading gutter kept in
-/// the box. The ink-derived estimate below cannot reproduce either term — it
-/// measures the decimated 8×8 cell and trims the gutter — so whenever the
-/// provider chain is available the table wins, and no glyph is measured one
-/// gutter short of its Vanilla box. Without a table, and for every non-ASCII
-/// glyph, the width class decides: [`FULLWIDTH_PX`] when the glyph is
-/// full-width, [`GLYPH_SIZE`] otherwise.
+/// The installed [`TextMetrics`] table is the single source of truth for
+/// *every* codepoint when the host loaded the local Minecraft font: Vanilla
+/// makes an advance a property of the resolved glyph, so a `bitmap` cell
+/// advances `int(0.5 + ink * scale) + 1`, the `space` provider supplies its
+/// floats verbatim (`" ": 4`, `"\u{200c}": 0`), and a 16-px Unihex glyph
+/// advances `width / 2 + 1` = 9. Without a table — and for codepoints it
+/// does not cover — the width class decides: [`FULLWIDTH_PX`] for a
+/// full-width glyph, [`GLYPH_SIZE`] otherwise, which is the only estimate
+/// that keeps a host with no local assets self-consistent.
 pub fn glyph_advance(c: char) -> u32 {
+    if let Some(advance) = installed_advance(c) {
+        return advance;
+    }
     if let Some(glyph) = ascii_glyph(c) {
         glyph.advance
     } else if glyph_cells(c) >= 2 {
@@ -1302,12 +1524,13 @@ pub fn last_px(text: &str, limit_px: usize) -> &str {
     text
 }
 
-/// Pixel height of `text` rendered at `scale`: one [`GLYPH_SIZE`]-tall line
-/// plus [`line_height`] for every additional line, so stacked vanilla labels
-/// never touch — the same 9 px advance the shipped font uses between lines.
+/// Pixel height of `text` rendered at `scale`: Vanilla's `Font.lineHeight`
+/// per line (`9` px in the shipped font), so an `n`-line block is
+/// `9n × scale` tall — the same measure `ChatComponent` rows, tooltip rows
+/// and book pages step by.
 pub fn text_height(text: &str, scale: u32) -> u32 {
     let lines = text.lines().count().max(1) as u32;
-    (GLYPH_SIZE + (lines - 1) * line_height()) * scale
+    lines * line_height() * scale
 }
 
 // ---------------------------------------------------------------------------
@@ -1333,11 +1556,12 @@ pub const WHITE_TILE_INDEX: u32 = (FONT_GLYPH_COUNT as u32) + 1;
 pub const FONT_ATLAS_WIDTH: u32 = ATLAS_COLS * GLYPH_SIZE;
 pub const FONT_ATLAS_HEIGHT: u32 = ATLAS_ROWS * GLYPH_SIZE;
 
-/// The one texture the WGSL path needs: `FONT_ATLAS_WIDTH`×
-/// `FONT_ATLAS_HEIGHT` RGBA8. Glyph tiles are white-on-transparent (alpha =
-/// ink mask) so vertex colors tint them; tile [`WHITE_TILE_INDEX`] is a
-/// solid opaque white square used by every non-text quad.
-pub fn font_atlas_rgba() -> Vec<u8> {
+/// The built-in tile region: `FONT_ATLAS_WIDTH`×`FONT_ATLAS_HEIGHT` RGBA8
+/// with glyph tiles white-on-transparent (alpha = ink mask) so vertex colors
+/// tint them, and tile [`WHITE_TILE_INDEX`] a solid opaque white square used
+/// by every non-text quad. [`FontAtlas::builtin`] is this image; an installed
+/// provider chain extends it downwards (see [`build_font_atlas`]).
+fn builtin_font_atlas_rgba() -> Vec<u8> {
     let w = FONT_ATLAS_WIDTH as usize;
     let h = FONT_ATLAS_HEIGHT as usize;
     let mut out = vec![0u8; w * h * 4];
@@ -1380,15 +1604,26 @@ pub fn font_atlas_rgba() -> Vec<u8> {
     out
 }
 
+/// RGBA8 of the active sheet — the built-in tiles, plus every installed
+/// `bitmap` provider cell appended below them. [`font_atlas`] carries the
+/// matching dimensions and per-codepoint rects.
+pub fn font_atlas_rgba() -> Vec<u8> {
+    font_atlas().rgba
+}
+
 /// Normalized UV rectangle of atlas `tile` (the region one quad samples).
+///
+/// Divider is the active sheet's size: installing a provider sheet appends
+/// rows below the built-in tiles without moving them.
 fn tile_uv(tile: u32) -> [f32; 4] {
+    let (width, height) = atlas_dims();
     let tx = (tile % ATLAS_COLS) as f32 * GLYPH_SIZE as f32;
     let ty = (tile / ATLAS_COLS) as f32 * GLYPH_SIZE as f32;
     [
-        tx / FONT_ATLAS_WIDTH as f32,
-        ty / FONT_ATLAS_HEIGHT as f32,
-        (tx + GLYPH_SIZE as f32) / FONT_ATLAS_WIDTH as f32,
-        (ty + GLYPH_SIZE as f32) / FONT_ATLAS_HEIGHT as f32,
+        tx / width as f32,
+        ty / height as f32,
+        (tx + GLYPH_SIZE as f32) / width as f32,
+        (ty + GLYPH_SIZE as f32) / height as f32,
     ]
 }
 
@@ -2342,6 +2577,7 @@ pub fn tessellate_draw_list_full_into(
                 shadow,
             } => {
                 let cell = GLYPH_SIZE * scale;
+                let line = line_height() * scale;
                 // Vanilla's `Font.drawInternal` runs the whole string through
                 // the shadow pose first — same glyphs, one logical pixel right
                 // and down, `0.25` brightness — then the glyphs themselves.
@@ -2360,7 +2596,31 @@ pub fn tessellate_draw_list_full_into(
                     for ch in text.chars() {
                         if ch == '\n' {
                             cx = x;
-                            cy += cell as i32;
+                            cy += line as i32;
+                            continue;
+                        }
+                        if let Some(baked) = sheet_cell(ch) {
+                            // A `bitmap` provider won this codepoint: one
+                            // textured quad of the provider's own cell, its box
+                            // top at `7 - ascent` (so a 9×12 accented cell hangs
+                            // 3 px below the baseline) and the pen from the
+                            // installed advance table.
+                            if baked.box_w > 0 && baked.box_h > 0 {
+                                push_ui_quad_clipped(
+                                    vertices,
+                                    indices,
+                                    UiRect::new(
+                                        cx,
+                                        cy + baked.up * *scale as i32,
+                                        baked.box_w * scale,
+                                        baked.box_h * scale,
+                                    ),
+                                    baked.uv,
+                                    *color,
+                                    clip,
+                                );
+                            }
+                            cx += (glyph_advance(ch) * scale) as i32;
                             continue;
                         }
                         if let Some(glyph) = ascii_glyph(ch) {
@@ -2713,12 +2973,37 @@ impl Frame<'_> {
     }
 
     fn text(&mut self, x: i32, y: i32, scale: u32, color: UiColor, text: &str) {
-        let cell = (GLYPH_SIZE * scale) as i32;
+        let line = (line_height() * scale) as i32;
         let (mut cx, mut cy) = (x, y);
         for ch in text.chars() {
             if ch == '\n' {
                 cx = x;
-                cy += cell;
+                cy += line;
+                continue;
+            }
+            if let Some(baked) = sheet_cell(ch) {
+                // Same baked provider cell the GPU path samples, painted from
+                // its native ink at the provider's own box geometry.
+                if let Some(cell) = crate::font_cjk::external_provider_cell(ch) {
+                    for dy in 0..baked.box_h {
+                        for dx in 0..baked.box_w {
+                            let (sx, sy) = cell.source_pixel(dx, dy);
+                            if !cell.lit(sx, sy) {
+                                continue;
+                            }
+                            self.fill(
+                                UiRect::new(
+                                    cx + (dx * scale) as i32,
+                                    cy + (baked.up + dy as i32) * scale as i32,
+                                    scale,
+                                    scale,
+                                ),
+                                color,
+                            );
+                        }
+                    }
+                }
+                cx += (glyph_advance(ch) * scale) as i32;
                 continue;
             }
             if let Some(glyph) = ascii_glyph(ch) {
@@ -2923,8 +3208,10 @@ mod tests {
     fn line_height_and_shadow_follow_vanilla() {
         assert_eq!(line_height(), 9);
         assert_eq!(line_height(), crate::vanilla_metrics::FONT_LINE_HEIGHT);
-        assert_eq!(text_height("a\nb\nc", 1), GLYPH_SIZE + 2 * 9);
-        assert_eq!(text_height("a", 2), 2 * GLYPH_SIZE);
+        // Vanilla's `Font.lineHeight` is the height of *every* line, the first
+        // one included, so an `n`-line block is `9n` tall.
+        assert_eq!(text_height("a\nb\nc", 1), 3 * 9);
+        assert_eq!(text_height("a", 2), 2 * 9);
 
         assert_eq!(TEXT_SHADOW_OFFSET, [1, 1]);
         assert_eq!(text_shadow_color(palette::TEXT), palette::TEXT_SHADOW);

@@ -6237,13 +6237,86 @@ impl GlyphRows16 {
     }
 }
 
-/// Runtime glyph map built from an external Unifont-style `.hex` pack
-/// plus an optional vanilla `ascii.png` cell table. Glyphs are stored
-/// un-squashed as full 16-row [`GlyphRows16`]; the built-in 8-row canvas
-/// form is produced on demand via [`GlyphRows16::decimate`].
+/// One Vanilla `bitmap` font-provider cell at its own resolution.
+///
+/// Vanilla bakes each provider grid cell into a glyph sheet with
+/// `scale = height / cellHeight`, so the painted box is
+/// `cell_w * height / cell_h` wide and `height` tall, with its top
+/// `7 - ascent` pixels above the baseline (`SheetGlyphInfo.getUp() =
+/// 7 - bearingY`, `getDown() = getUp() + pixelHeight / oversample`).
+/// Decimating the cell into the built-in 8×8 canvas loses both numbers — a
+/// `9×12` accented cell becomes 8×8 and its 3 px of ascent offset is dropped
+/// — so the native cell travels here instead and every renderer samples it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProviderCell {
+    /// Cell columns in the provider PNG (source pixels).
+    pub cell_w: u8,
+    /// Cell rows in the provider PNG (source pixels).
+    pub cell_h: u8,
+    /// Provider-declared glyph box height in font pixels.
+    pub height: u8,
+    /// Provider-declared baseline distance in font pixels. Vanilla accepts a
+    /// negative `ascent` (a cell entirely below the baseline), so it is signed.
+    pub ascent: i8,
+    /// Index of the winning provider in the flattened definition order —
+    /// provenance for diagnostics and the pipeline tests.
+    pub provider: u8,
+    /// Native ink: `rows[y]` bit `x` set = pixel `(x, y)` opaque, with
+    /// `x < cell_w` and `y < cell_h`; unused rows stay zero.
+    pub rows: [u16; 16],
+}
+
+impl ProviderCell {
+    /// Glyph box top relative to the baseline (`7 - bearingY`), negative
+    /// when the provider cell hangs below the baseline.
+    pub fn up(&self) -> i32 {
+        7 - i32::from(self.ascent)
+    }
+
+    /// Glyph box height in font pixels (`getDown() - getUp()`).
+    pub fn box_h(&self) -> u32 {
+        u32::from(self.height.max(1))
+    }
+
+    /// Glyph box width in font pixels (`pixelWidth / oversample`), i.e. the
+    /// cell scaled to the provider's declared height.
+    pub fn box_w(&self) -> u32 {
+        let cell_h = u32::from(self.cell_h.max(1));
+        let scaled = u32::from(self.cell_w) * self.box_h();
+        scaled.div_ceil(cell_h).max(1)
+    }
+
+    /// `true` when native cell pixel `(x, y)` is opaque.
+    pub fn lit(&self, x: u32, y: u32) -> bool {
+        x < u32::from(self.cell_w)
+            && y < u32::from(self.cell_h)
+            && self.rows[y as usize] & (0x8000u16 >> x) != 0
+    }
+
+    /// Native cell pixel sampled for glyph-box pixel `(x, y)` — the
+    /// `height / cell_h` scale Vanilla's `SheetGlyphInfo` overrides
+    /// (`oversample = cell_h / height`).
+    pub fn source_pixel(&self, x: u32, y: u32) -> (u32, u32) {
+        let (box_w, box_h) = (self.box_w().max(1), self.box_h().max(1));
+        (
+            x * u32::from(self.cell_w) / box_w,
+            y * u32::from(self.cell_h) / box_h,
+        )
+    }
+}
+
+/// Runtime glyph map built from a Vanilla font-provider chain: `bitmap`
+/// provider cells at native resolution ([`ProviderCell`]) and Unifont-style
+/// `.hex` glyphs stored un-squashed as full 16-row [`GlyphRows16`], whose
+/// built-in 8-row canvas form is produced on demand via
+/// [`GlyphRows16::decimate`].
 #[derive(Clone, Debug, Default)]
 pub struct GlyphAtlas {
     glyphs: BTreeMap<u32, GlyphRows16>,
+    /// `bitmap` provider cells keyed by codepoint. A codepoint listed here
+    /// resolved to a real provider bitmap; `glyphs` only carries its
+    /// decimated compatibility view.
+    cells: BTreeMap<u32, ProviderCell>,
     /// Vanilla `ascii.png` 8×8 cells indexed by raw codepoint 0x00–0x7F
     /// (cell index = row*16+col of the png's 16×16 grid).
     ascii: Option<Box<[[u8; 8]; 128]>>,
@@ -6272,6 +6345,29 @@ impl GlyphAtlas {
         self.glyphs.get(&(c as u32)).copied()
     }
 
+    /// `bitmap` provider cell for `c` at native resolution, when a provider
+    /// bitmap — not Unifont — won the codepoint.
+    pub fn provider_cell(&self, c: char) -> Option<ProviderCell> {
+        self.cells.get(&(c as u32)).copied()
+    }
+
+    /// Number of codepoints owned by a `bitmap` provider cell.
+    pub fn cell_count(&self) -> usize {
+        self.cells.len()
+    }
+
+    /// Every resolved provider cell, for baking the glyph sheet.
+    pub fn cells(&self) -> impl Iterator<Item = (u32, ProviderCell)> + '_ {
+        self.cells.iter().map(|(&cp, &cell)| (cp, cell))
+    }
+
+    /// Record `cell` as the art source for `c`, replacing any previous one.
+    /// Provider precedence is the caller's: Vanilla resolves a codepoint to
+    /// the first provider that declares it.
+    pub fn insert_cell(&mut self, c: char, cell: ProviderCell) {
+        self.cells.insert(c as u32, cell);
+    }
+
     /// Install the vanilla `ascii.png` table: 128 8×8 bitmaps indexed by
     /// raw codepoint (cell `row*16+col` of the png grid = codepoint).
     pub fn set_ascii_bitmap(&mut self, cells: Box<[[u8; 8]; 128]>) {
@@ -6290,6 +6386,9 @@ impl GlyphAtlas {
     pub fn absorb(&mut self, other: GlyphAtlas) {
         for (cp, glyph) in other.glyphs {
             self.glyphs.insert(cp, glyph);
+        }
+        for (cp, cell) in other.cells {
+            self.cells.insert(cp, cell);
         }
         if other.ascii.is_some() {
             self.ascii = other.ascii;
@@ -6459,6 +6558,7 @@ impl GlyphAtlas {
         }
         Ok(Self {
             glyphs,
+            cells: BTreeMap::new(),
             ascii: None,
         })
     }
@@ -6580,4 +6680,29 @@ pub fn external_ascii_glyph(c: char) -> Option<[u8; 8]> {
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .and_then(|atlas| atlas.ascii_glyph(c))
+}
+
+/// Native `bitmap` provider cell for `c` from the installed external pack.
+///
+/// This is the production art source for a codepoint a `bitmap` provider
+/// declares: the provider chain resolves the codepoint once at install
+/// time (first provider wins), so the renderers never have to choose
+/// between a provider bitmap and a Unifont `.hex` glyph.
+pub fn external_provider_cell(c: char) -> Option<ProviderCell> {
+    EXTERNAL_FONT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|atlas| atlas.provider_cell(c))
+}
+
+/// Every `bitmap` provider cell of the installed external pack, ordered by
+/// codepoint — the input for baking the glyph sheet.
+pub fn external_provider_cells() -> Vec<(u32, ProviderCell)> {
+    EXTERNAL_FONT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|atlas| atlas.cells().collect())
+        .unwrap_or_default()
 }
