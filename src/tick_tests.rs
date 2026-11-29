@@ -3355,6 +3355,10 @@ fn the_production_arrow_loop_decays_horizontal_velocity() {
         pierce: 0,
         last_hit: -1,
         stuck: false,
+        dmg_base: 0.0,
+        crit: false,
+        shake: 0,
+        pickup: 1,
     });
     let (mut prev_x, mut prev_v) = (0.5f64, 1.0f64);
     let mut steps = Vec::new();
@@ -5717,6 +5721,10 @@ fn arrow_sweep_outcome(target_x: f64, velocity: f64) -> (Option<f32>, Option<f64
         kind: 0,
         loy: 0,
         ret_item: 0,
+        dmg_base: 0.0,
+        crit: false,
+        shake: 0,
+        pickup: 1,
         ret_comps: Vec::new(),
         pierce: 0,
         last_hit: -1,

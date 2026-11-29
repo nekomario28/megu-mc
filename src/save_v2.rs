@@ -6374,6 +6374,12 @@ fn decode_legacy_meta(
                         pierce: 0,
                         last_hit: -1,
                         stuck,
+                        // The ARW row carries no damage fields; 0 keeps the
+                        // legacy baked-`dmg` impact path.
+                        dmg_base: 0.0,
+                        crit: false,
+                        shake: 0,
+                        pickup: 1,
                     });
                     bump(eid, &mut mx);
                 }

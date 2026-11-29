@@ -611,6 +611,10 @@ fn saving_neither_mutates_live_state_nor_loses_resting_tridents() {
         pierce: 0,
         last_hit: -1,
         stuck: true,
+        dmg_base: 0.0,
+        crit: false,
+        shake: 0,
+        pickup: 1,
     });
     arrows().lock().unwrap_or_else(|e| e.into_inner()).push(Arrow {
         eid: 7002,
@@ -628,6 +632,10 @@ fn saving_neither_mutates_live_state_nor_loses_resting_tridents() {
         kind: 0,
         loy: 0,
         ret_item: 0,
+        dmg_base: 0.0,
+        crit: false,
+        shake: 0,
+        pickup: 1,
         ret_comps: Vec::new(),
         pierce: 0,
         last_hit: -1,

@@ -4821,7 +4821,16 @@ fn live_skeleton_shoot(mob: &Mob, pos: [f64; 3], target: (f64, f64, f64)) {
     }
     *last_hit = Instant::now();
     let [x, y, z] = [pos[0], pos[1] + 1.6, pos[2]];
-    let [dx, dy, dz] = mob_behavior_unit([target.0 - x, target.1 + 1.2 - y, target.2 - z]);
+    // `AbstractSkeleton.performRangedAttack` (`cjl.a(btn,F)`): the aim adds
+    // `horizontalDist * 0.2` to the Y delta, then `shoot(…, 1.6F,
+    // 14 - difficulty.getId() * 4)` — the same triangular spread every
+    // `Projectile.shoot` caller uses.
+    let vx = target.0 - x;
+    let vz = target.2 - z;
+    let horiz = (vx * vx + vz * vz).sqrt();
+    let aim = [vx, target.1 + 1.2 - y + horiz * 0.2, vz];
+    let inaccuracy = (14 - i32::from(DIFFICULTY.load(Ordering::Relaxed)) * 4) as f64;
+    let [dx, dy, dz] = projectile_launch_velocity(aim, 1.6, inaccuracy);
     let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
     set_entity_dim(eid, mob.dim);
     arrows()
@@ -4838,6 +4847,9 @@ fn live_skeleton_shoot(mob: &Mob, pos: [f64; 3], target: (f64, f64, f64)) {
             dz,
             ttl: server_ticks(MOB_ARROW_TTL_GT) as i32,
             dmg: diff_mob_dmg(3.0),
+            // Mob arrows keep the baked difficulty-scaled damage; vanilla's
+            // `setBaseDamage` difficulty factor is not separable here.
+            dmg_base: 0.0,
             fire: 0,
             punch: 0,
             kind: 0,
@@ -4847,6 +4859,9 @@ fn live_skeleton_shoot(mob: &Mob, pos: [f64; 3], target: (f64, f64, f64)) {
             pierce: 0,
             last_hit: -1,
             stuck: false,
+            crit: false,
+            shake: 0,
+            pickup: 1,
         });
 }
 

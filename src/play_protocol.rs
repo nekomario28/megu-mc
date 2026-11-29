@@ -15853,6 +15853,9 @@ fn play_c2s_world_interaction(
                     };
                     let bow_full_ticks = server_ticks(20).max(1);
                     let charge_t = ((draw_t as f32) / bow_full_ticks as f32).min(1.0);
+                    // `BowItem.a(int)`: `(t² + 2t) / 3` capped at 1.0; the
+                    // release fires only when that power reaches 0.1.
+                    let pow_f = (charge_t * charge_t + 2.0 * charge_t) / 3.0;
                     let qc = {
                         let i2 = me.inv.lock().unwrap_or_else(|e| e.into_inner());
                         enchant_level(
@@ -15865,7 +15868,7 @@ fn play_c2s_world_interaction(
                     let quick_charge_ticks = u64::from((qc as u8).min(5)) * 5;
                     let crossbow_charge_ticks = server_ticks(25_u64.saturating_sub(quick_charge_ticks).max(1));
                     let can_fire = if hit == 801 {
-                        charge_t >= 0.1
+                        pow_f >= 0.1
                     } else {
                         draw_t >= crossbow_charge_ticks
                     };
@@ -15919,7 +15922,6 @@ fn play_c2s_world_interaction(
                     if let (true, true, Some(asl)) =
                         ((hit == 801 || hit == 1192), can_fire, arrow_slot)
                     {
-                        let pow_f = (charge_t * charge_t + 2.0 * charge_t) / 3.0;
                         let inf = {
                             let i2 = me.inv.lock().unwrap_or_else(|e| e.into_inner());
                             enchant_level(
@@ -15961,17 +15963,32 @@ fn play_c2s_world_interaction(
                             0
                         };
                         let projectile_dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+                        // `BowItem.releaseUsing`/`performShooting`: velocity
+                        // is power*3.0 (bow) or 3.15 (crossbow), inaccuracy
+                        // 1.0 through `Projectile.shoot`'s triangular spread,
+                        // and `critArrow` only on a fully-drawn bow.
+                        let pow = f64::from(pow_f);
+                        let (velocity, crit) = if hit == 1192 {
+                            (3.15 * pow, false)
+                        } else {
+                            (3.0 * pow, pow_f >= 1.0)
+                        };
+                        let aim = [-yr.sin() * pr.cos(), -pr.sin(), yr.cos() * pr.cos()];
+                        let [dx, dy, dz] = projectile_launch_velocity(aim, velocity, 1.0);
                         let a = Arrow {
                             eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
                             owner: me.eid,
                             x,
                             y: y + 1.5,
                             z,
-                            dx: -yr.sin() * pr.cos() * 2.5 * pow_f as f64,
-                            dy: -pr.sin() * 2.5 * pow_f as f64,
-                            dz: yr.cos() * pr.cos() * 2.5 * pow_f as f64,
+                            dx,
+                            dy,
+                            dz,
                             ttl: server_ticks(ARROW_TTL_GT) as i32,
                             dmg: 6.0 * pow_f * (1.0 + 0.25 * pw as f32),
+                            // `AbstractArrow.baseDamage` 2.0 plus the power
+                            // enchantment's `+0.5*level` on `#minecraft:arrows`.
+                            dmg_base: 2.0 + 0.5 * pw as f32,
                             fire: if fl > 0 { server_ticks(100) as i32 } else { 0 },
                             punch: pu as i32,
                             kind: 0,
@@ -15981,15 +15998,34 @@ fn play_c2s_world_interaction(
                             pierce: pi as i32,
                             last_hit: -1,
                             stuck: false,
+                            crit,
+                            shake: 0,
+                            pickup: 1,
                         };
-                        let (admg, afire, apunch, apierce) = (a.dmg, a.fire, a.punch, a.pierce);
+                        let (admg, afire, apunch, apierce, adbase, acrit) =
+                            (a.dmg, a.fire, a.punch, a.pierce, a.dmg_base, a.crit);
                         let arrow_eid = a.eid;
                         arrows().lock().unwrap_or_else(|e| e.into_inner()).push(a);
                         set_entity_dim(arrow_eid, projectile_dim);
-                        // multishot (crossbow): +2 arrows spread +-10deg
+                        // multishot (crossbow): `cvn.a(Laqu;…)` fans the
+                        // projectiles by rotating the view vector about
+                        // `getUpVector` — `projectile_spread_degrees` gives
+                        // {0, -10, +10} for the three `projectile_count`
+                        // entries multishot's `+2` effect produces.
                         if hit == 1192 && enchant_level(&held_c, 23) > 0 {
-                            for off in [-0.1745f64, 0.1745] {
-                                let yr2 = yr + off;
+                            let up = megu_core::projectile::up_vector(
+                                f64::from(pitch),
+                                f64::from(yaw),
+                            );
+                            for index in 1..3usize {
+                                let dir = megu_core::projectile::spread_projectile_direction(
+                                    aim,
+                                    up,
+                                    megu_core::projectile::projectile_spread_degrees(
+                                        index, 3, 10.0,
+                                    ),
+                                );
+                                let [dx2, dy2, dz2] = projectile_launch_velocity(dir, 3.15, 1.0);
                                 let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
                                 arrows().lock().unwrap_or_else(|e| e.into_inner()).push(Arrow {
                                     eid,
@@ -15997,11 +16033,12 @@ fn play_c2s_world_interaction(
                                     x,
                                     y: y + 1.5,
                                     z,
-                                    dx: -yr2.sin() * pr.cos() * 2.5 * pow_f as f64,
-                                    dy: -pr.sin() * 2.5 * pow_f as f64,
-                                    dz: yr2.cos() * pr.cos() * 2.5 * pow_f as f64,
+                                    dx: dx2,
+                                    dy: dy2,
+                                    dz: dz2,
                                     ttl: server_ticks(ARROW_TTL_GT) as i32,
                                     dmg: admg,
+                                    dmg_base: adbase,
                                     fire: afire,
                                     punch: apunch,
                                     kind: 0,
@@ -16011,6 +16048,9 @@ fn play_c2s_world_interaction(
                                     pierce: apierce,
                                     last_hit: -1,
                                     stuck: false,
+                                    crit: acrit,
+                                    shake: 0,
+                                    pickup: 1,
                                 });
                                 set_entity_dim(eid, projectile_dim);
                             }
@@ -16079,17 +16119,28 @@ fn play_c2s_world_interaction(
                         let pr = (pitch as f64).to_radians();
                         let projectile_dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
                         let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
+                        // `TridentItem.releaseUsing`: `shootFromRotation(…,
+                        // 2.5, 1.0)`; creative holders get
+                        // `Pickup.CREATIVE_ONLY` (`cnd$a.c`).
+                        let aim = [-yr.sin() * pr.cos(), -pr.sin(), yr.cos() * pr.cos()];
+                        let [dx, dy, dz] = projectile_launch_velocity(aim, 2.5, 1.0);
+                        let pickup: u8 = if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1 {
+                            2
+                        } else {
+                            1
+                        };
                         arrows().lock().unwrap_or_else(|e| e.into_inner()).push(Arrow {
                             eid,
                             owner: me.eid,
                             x,
                             y: y + 1.5,
                             z,
-                            dx: -yr.sin() * pr.cos() * 2.2,
-                            dy: -pr.sin() * 2.2,
-                            dz: yr.cos() * pr.cos() * 2.2,
+                            dx,
+                            dy,
+                            dz,
                             ttl: server_ticks(ARROW_TTL_GT) as i32,
                             dmg: 8.0 + imp,
+                            dmg_base: 0.0,
                             fire: 0,
                             punch: chan as i32,
                             kind: 1,
@@ -16099,6 +16150,9 @@ fn play_c2s_world_interaction(
                             pierce: 0,
                             last_hit: -1,
                             stuck: false,
+                            crit: false,
+                            shake: 0,
+                            pickup,
                         });
                         set_entity_dim(eid, projectile_dim);
                         inventory_slot_resync(&me, held_player_menu_slot(held_slot));
@@ -24401,6 +24455,10 @@ mod p5c_live_tests {
             pierce: 0,
             last_hit: -1,
             stuck: false,
+            dmg_base: 0.0,
+            crit: false,
+            shake: 0,
+            pickup: 1,
         });
         for _ in 0..3 {
             game_tick(|name, tick| {

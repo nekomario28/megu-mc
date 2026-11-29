@@ -3792,6 +3792,7 @@ fn dispense_launch_projectile(dim: DimId, pos: BlockPos, facing: (i32, i32, i32)
                     dz: velocity[2],
                     ttl: server_ticks(ARROW_TTL_GT) as i32,
                     dmg: 2.0,
+                    dmg_base: 2.0,
                     fire: 0,
                     punch: 0,
                     kind: 0,
@@ -3801,6 +3802,9 @@ fn dispense_launch_projectile(dim: DimId, pos: BlockPos, facing: (i32, i32, i32)
                     pierce: 0,
                     last_hit: -1,
                     stuck: false,
+                    crit: false,
+                    shake: 0,
+                    pickup: 1,
                 });
         }
         "snowball" | "egg" => {
@@ -22083,18 +22087,32 @@ fn crossbow_fire_loaded(me: &Arc<Client>, held_slot: i16) {
     let pr = (pitch as f64).to_radians();
     let multi = enchant_level(&held.2, 23) > 0;
     let rocket_item = name_to_item("firework_rocket").unwrap_or(-1);
-    let launch = |proj: &Stack, spread: f64| {
-        let yr2 = yr + spread;
-        let (dx, dy, dz) = (
-            -yr2.sin() * pr.cos() * 3.15,
-            -pr.sin() * 3.15,
-            yr2.cos() * pr.cos() * 3.15,
-        );
+    let pw = enchant_level(&held.2, 25);
+    // `cvn.a(Laqu;…)`/`ctc.a(btn,cnp,I,FFF,btn)`: each projectile's view
+    // vector is rotated about `getUpVector` by its fan offset — the
+    // `projectile_spread_degrees` schedule, 10° total for multishot.
+    let view = [-yr.sin() * pr.cos(), -pr.sin(), yr.cos() * pr.cos()];
+    let up = megu_core::projectile::up_vector(f64::from(pitch), f64::from(yaw));
+    let fan_dir = |index: usize, count: usize| {
+        megu_core::projectile::spread_projectile_direction(
+            view,
+            up,
+            megu_core::projectile::projectile_spread_degrees(
+                index,
+                count,
+                if multi { 10.0 } else { 0.0 },
+            ),
+        )
+    };
+    let launch = |proj: &Stack, dir: [f64; 3]| {
+        let aim = dir;
         if proj.0 == rocket_item {
             let (flight, explosions) = comp_get(&proj.2, COMP_FIREWORKS)
                 .and_then(decode_fireworks)
                 .unwrap_or((1, 0));
             let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
+            // `CrossbowItem.a(cxg)`: a firework-charged shot travels at 1.6.
+            let [dx, dy, dz] = projectile_launch_velocity(aim, 1.6, 1.0);
             fireworks().lock().unwrap_or_else(|e| e.into_inner()).push(Firework {
                 eid,
                 owner: me.eid,
@@ -22109,6 +22127,8 @@ fn crossbow_fire_loaded(me: &Arc<Client>, held_slot: i16) {
             });
             set_entity_dim(eid, *me.dim.lock().unwrap_or_else(|e| e.into_inner()));
         } else {
+            // Projectile-charged crossbow shots travel at 3.15.
+            let [dx, dy, dz] = projectile_launch_velocity(aim, 3.15, 1.0);
             arrows().lock().unwrap_or_else(|e| e.into_inner()).push(Arrow {
                 eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
                 owner: me.eid,
@@ -22120,6 +22140,7 @@ fn crossbow_fire_loaded(me: &Arc<Client>, held_slot: i16) {
                 dz,
                 ttl: server_ticks(ARROW_TTL_GT) as i32,
                 dmg: 9.0,
+                dmg_base: 2.0 + 0.5 * pw as f32,
                 fire: 0,
                 punch: 0,
                 kind: 0,
@@ -22129,16 +22150,19 @@ fn crossbow_fire_loaded(me: &Arc<Client>, held_slot: i16) {
                 pierce: enchant_level(&held.2, 24).clamp(0, 4) as i32,
                 last_hit: -1,
                 stuck: false,
+                crit: false,
+                shake: 0,
+                pickup: 1,
             });
         }
     };
     for (i, proj) in projectiles.iter().enumerate() {
-        let spread = if projectiles.len() > 1 { (i as f64 - 1.0) * 0.1745 } else { 0.0 };
-        launch(proj, spread);
+        launch(proj, fan_dir(i, projectiles.len()));
     }
     if multi && projectiles.len() == 1 {
-        launch(&projectiles[0], -0.1745);
-        launch(&projectiles[0], 0.1745);
+        for index in 1..3 {
+            launch(&projectiles[0], fan_dir(index, 3));
+        }
     }
     if damage_inv_slot(me, selected) {
         let snd = sound_pkt_named("entity.item.break", x, y + 1.0, z);

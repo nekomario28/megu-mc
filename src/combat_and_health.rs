@@ -31,6 +31,18 @@ struct Arrow {
     pierce: i32,
     last_hit: i32,
     stuck: bool,
+    // `AbstractArrow.baseDamage`: the pre-enchant damage scaled by `speed`
+    // at impact. 0 means legacy save/test rows that only carry the baked
+    // `dmg` value (tridents compute their own damage).
+    dmg_base: f32,
+    // `AbstractArrow.critArrow`: crit flag set at launch (bow full draw,
+    // crossbow). Adds `nextInt(dmg / 2 + 2)` on a successful hit.
+    crit: bool,
+    // `AbstractArrow.shakeTime`: 7 on block impact; each stuck tick
+    // decrements it and discards at <= 0 (client shake counter).
+    shake: i32,
+    // `AbstractArrow.Pickup`: 0 DISALLOWED, 1 ALLOWED, 2 CREATIVE_ONLY.
+    pickup: u8,
 }
 static ARROWS: OnceLock<Mutex<Vec<Arrow>>> = OnceLock::new();
 fn arrows() -> &'static Mutex<Vec<Arrow>> {
@@ -2757,6 +2769,53 @@ fn thrown_trident_hit_damage(a: &Arrow, etype: Option<i64>) -> f32 {
         + etype.map_or(0.0, |t| typed_damage_bonus(&a.ret_comps, t))
 }
 
+/// `AbstractArrow.a(LivingEntity)`'s integer damage:
+/// `Mth.ceil(clamp(speed * baseDamage, 0, 2^31-1))`, then a `critArrow`
+/// hit adds `nextInt(dmg / 2 + 2)` capped at `Integer.MAX_VALUE`.
+/// `speed` is the velocity the collision sweep travelled with — vanilla
+/// reads `getDeltaMovement().length()` at impact, before this tick's
+/// drag/gravity update.
+fn arrow_speed_damage(speed: f64, base: f64, crit: bool) -> f32 {
+    let dmg = megu_core::projectile::arrow_impact_damage(speed, base);
+    if crit && dmg > 0 {
+        let bound = megu_core::projectile::arrow_crit_roll_bound(dmg);
+        let roll = world_rng::next_below(bound);
+        return megu_core::projectile::arrow_crit_damage(dmg, roll) as f32;
+    }
+    dmg as f32
+}
+
+/// The damage an arrow-family projectile deals on entity impact. Arrows
+/// scale `baseDamage` (2.0 plus the weapon's power-enchantment bonus) by
+/// impact speed; `ThrownTrident.a(Lewz;)` instead passes a flat
+/// enchant-adjusted 8.0 to `hurt` — no speed term, no crit bonus. Rows
+/// saved before `dmg_base` existed (`0.0`) keep the baked `dmg`.
+fn arrow_impact_damage(a: &Arrow, speed: f64, etype: Option<i64>) -> f32 {
+    if a.kind == 1 {
+        return thrown_trident_hit_damage(a, etype);
+    }
+    if a.dmg_base > 0.0 {
+        return arrow_speed_damage(speed, f64::from(a.dmg_base), a.crit);
+    }
+    a.dmg
+}
+
+/// `Projectile.shoot`'s launch vector (`cnp.d(DDDFF)`): the aim direction
+/// is normalized, each axis gains `(nextDouble - nextDouble) *
+/// 0.0172275 * inaccuracy`, and the result is scaled by `velocity`.
+/// Delegates to `megu_core::projectile::projectile_launch_velocity` with the
+/// world RNG stream.
+fn projectile_launch_velocity(aim: [f64; 3], velocity: f64, inaccuracy: f64) -> [f64; 3] {
+    let mut rand = world_rng::next_f64;
+    megu_core::projectile::projectile_launch_velocity(aim, velocity, inaccuracy, &mut rand)
+}
+
+/// `Entity.getLookAngle` from stored yaw/pitch — the direction
+/// `ProjectileDeflection` (`cnq.b`) hands a deflected projectile.
+fn entity_look_vector(yaw: f32, pitch: f32) -> [f64; 3] {
+    megu_core::projectile::view_vector(f64::from(pitch), f64::from(yaw))
+}
+
 /// `ThrownTrident.tick`'s return whoosh: `playSound(TRIDENT_RETURN, 10.0F,
 /// 1.0F)` from the entity's own `SoundSource.NEUTRAL`, once per return.
 fn trident_return_whoosh(a: &Arrow) {
@@ -4145,8 +4204,23 @@ fn apply_arrow_punch(mob: &Mob, dx: f64, dz: f64, level: i32) {
     broadcast_seen(mob.eid, |_| (0x70, entity_teleport(mob.eid, x, y, z, yaw, pitch, true)));
 }
 
-/// (victim eid, dmg, arrow x, z, owner eid, kind, custom-named stack)
-type ArrowHit = (DimId, i32, f32, f64, f64, i32, u8, Option<String>);
+/// One recorded projectile hit on a player victim: shield gate,
+/// invulnerability, absorption/armor/totem and the hurt+health packets,
+/// then the vanilla death line when the hit killed.
+struct ArrowHit {
+    dim: DimId,
+    victim: i32,
+    dmg: f32,
+    ax: f64,
+    az: f64,
+    owner: i32,
+    kind: u8,
+    weapon: Option<String>,
+    arrow: i32,
+    /// `AbstractArrow.pierceLevel` at contact time: a stood `hurt` only
+    /// discards the projectile while this is 0.
+    pierce: i32,
+}
 
 /// Trident pre-flight gate for `arrow_tick`: Loyalty return flight and the
 /// first-observation Riptide resolve. `true` means the projectile was consumed
@@ -4280,26 +4354,43 @@ fn arrow_trident_gate(
 }
 
 /// Stuck-arrow TTL countdown and the survival pickup pass
-/// (`AbstractArrow.tryPickup`). Always consumes the tick.
+/// (`AbstractArrow.tryPickup`/`b_(cmx)`). Always consumes the tick.
 fn arrow_stuck_step(a: &mut Arrow, eid: i32, adim: DimId, dead: &mut Vec<i32>) {
+    // `AbstractArrow.l()`: `shakeTime` decrements every tick; `b_(cmx)`
+    // refuses pickup while it is still positive.
+    if a.shake > 0 {
+        a.shake -= 1;
+    }
     a.ttl -= 1;
     if a.ttl <= 0 {
         dead.push(eid);
         return;
     }
-    // `intangible_projectile` arrows (pillager shots) are never
-    // picked up: vanilla `AbstractArrow.tryPickup` refuses them.
-    if comp_get(&a.ret_comps, COMP_INTANGIBLE_PROJECTILE).is_some() {
+    if a.shake > 0 {
         return;
     }
-    // Vanilla: a stuck arrow is picked up on contact (survival only).
+    // `intangible_projectile` ammo maps to `Pickup.CREATIVE_ONLY`: only a
+    // creative player can lift it (`cnd(bsx,DDD,…)` ctor).
+    let pickup_mode = if comp_get(&a.ret_comps, COMP_INTANGIBLE_PROJECTILE).is_some() {
+        2
+    } else {
+        a.pickup
+    };
+    if pickup_mode == 0 {
+        return;
+    }
+    let creative_only = pickup_mode == 2;
+    // Vanilla: a stuck arrow is picked up on contact. `b_(cmx)` gates on
+    // the pickup enum — DISALLOWED never, ALLOWED for any non-spectator,
+    // CREATIVE_ONLY for creative only.
     let (ax, ay, az) = (a.x, a.y, a.z);
     let grab = {
         lk(clients())
             .iter()
-            .filter(|c| *lk(&c.gm) != 1)
+            .filter(|c| *lk(&c.dim) == adim && *lk(&c.hp) > 0.0)
             .find(|c| {
-                if *lk(&c.dim) != adim {
+                let gm = *lk(&c.gm);
+                if gm == 3 || (creative_only && gm != 1) {
                     return false;
                 }
                 let p = lk(&c.pos);
@@ -4308,35 +4399,48 @@ fn arrow_stuck_step(a: &mut Arrow, eid: i32, adim: DimId, dead: &mut Vec<i32>) {
             })
             .cloned()
     };
-    if let Some(c) = grab {
-        let slot: i16 = {
-            let mut inv = lk(&c.inv);
-            let slot: i16 = (9..=44i16)
-                .find(|sl| {
-                    inv.get(sl)
-                        .map(|(i, c2, _)| *i == 802 && *c2 < 64)
-                        .unwrap_or(false)
-                })
-                .or_else(|| (9..=44).find(|sl| !inv.contains_key(sl)))
-                .unwrap_or(9);
-            let mut st = inv.get(&slot).cloned().unwrap_or((802, 0, Vec::new()));
-            st.1 += 1;
-            inv.insert(slot, st);
-            slot
+    let Some(c) = grab else {
+        return;
+    };
+    // `player.getInventory().add(stack)`: merge into a matching partial
+    // stack first, then the first empty slot; a full inventory refuses
+    // the pickup and the arrow stays put.
+    let pickup_stack = if a.ret_item != 0 {
+        (a.ret_item, 1, a.ret_comps.clone())
+    } else {
+        (802, 1, Vec::new())
+    };
+    let slot: i16 = {
+        let mut inv = lk(&c.inv);
+        let merge = (9..=44i16).find(|sl| {
+            inv.get(sl)
+                .map(|(i, n, cp)| *i == pickup_stack.0 && *cp == pickup_stack.2 && *n < 64)
+                .unwrap_or(false)
+        });
+        let empty = (9..=44i16).find(|sl| !inv.contains_key(sl));
+        let Some(slot) = merge.or(empty) else {
+            return;
         };
-        let st = lk(&c.inv)
+        let mut st = inv
             .get(&slot)
             .cloned()
-            .unwrap_or((802, 1, Vec::new()));
-        let mut p = vec![0u8];
-        write_varint(&mut p, i64::from(inv_state_next(&c)));
-        p.extend_from_slice(&slot.to_be_bytes());
-        p.extend_from_slice(&slot_wire(&st));
-        if let Ok(mut w) = c.sock.lock() {
-            let _ = send_packet(&mut w, 0x15, p);
-        }
-        dead.push(eid);
+            .unwrap_or((pickup_stack.0, 0, pickup_stack.2));
+        st.1 += 1;
+        inv.insert(slot, st);
+        slot
+    };
+    let st = lk(&c.inv)
+        .get(&slot)
+        .cloned()
+        .unwrap_or((pickup_stack.0, 1, Vec::new()));
+    let mut p = vec![0u8];
+    write_varint(&mut p, i64::from(inv_state_next(&c)));
+    p.extend_from_slice(&slot.to_be_bytes());
+    p.extend_from_slice(&slot_wire(&st));
+    if let Ok(mut w) = c.sock.lock() {
+        let _ = send_packet(&mut w, 0x15, p);
     }
+    dead.push(eid);
 }
 
 /// Snapshot target geometry once per projectile family, without retaining
@@ -4357,7 +4461,10 @@ fn projectile_targets(players: &[Arc<Client>]) -> Vec<(DimId, i32, ProjectileBou
         ));
     }
     for c in players {
-        if matches!(*lk(&c.gm), 1 | 3) || *lk(&c.hp) <= 0.0 {
+        // Vanilla `Entity.canBeHitByProjectile` excludes only spectators;
+        // creative players still collide — `hurt` fails and the arrow
+        // deflects instead of being skipped outright.
+        if *lk(&c.gm) == 3 || *lk(&c.hp) <= 0.0 {
             continue;
         }
         let dim = *lk(&c.dim);
@@ -4471,12 +4578,20 @@ fn arrow_channeling_effect(m: &Mob, mx: f64, my: f64, mz: f64) {
 }
 
 /// Apply mob damage and its effects. The flight loop resolves piercing and Loyalty.
-fn arrow_strike_mob(
-    a: &Arrow,
-    m: &Mob,
-    dead: &mut Vec<i32>,
-    mob_dead: &mut Vec<(i32, i64, f64, f64, f64)>,
-) {
+/// `ArrowStrike::Failed` mirrors vanilla `hurt` answering false — the
+/// projectile takes `AbstractArrow.a(Lewz;)`'s deflect branch.
+/// `AbstractArrow.onHitEntity`'s three exits for a mob contact: `hurt`
+/// answered false (deflect), a landed hit, or the `bsx.H` (enderman)
+/// early `return` — damage is applied but the projectile is neither
+/// discarded nor damped and keeps flying.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArrowStrike {
+    Failed,
+    Hit,
+    Enderman,
+}
+
+fn arrow_strike_mob(a: &Arrow, m: &Mob, mob_dead: &mut Vec<(i32, i64, f64, f64, f64)>) -> ArrowStrike {
     let (mx, my, mz, ..) = *lk(&m.pos);
     let kind = match a.kind {
         0 => BossHit::Arrow,
@@ -4484,21 +4599,16 @@ fn arrow_strike_mob(
         _ => BossHit::Other,
     };
     if !live_mob_hit_allowed(m, a.owner, kind) {
-        dead.push(a.eid);
-        return;
+        return ArrowStrike::Failed;
     }
-    // Mod-suite `EntityDamagePre` for the struck mob: a
-    // cancelled hit is consumed like any other impact
-    // but deals nothing.
-    let raw = if a.kind == 1 {
-        // `ThrownTrident.onHitEntity`: 8.0 base plus the trident's own
-        // type-gated enchantment damage against *this* victim.
-        thrown_trident_hit_damage(a, Some(m.etype))
-    } else {
-        a.dmg
-    };
+    let speed = (a.dx * a.dx + a.dy * a.dy + a.dz * a.dz).sqrt();
+    // `AbstractArrow.a(LivingEntity)`: impact damage scales the base by the
+    // velocity the sweep travelled with, not a value baked at launch.
+    // Mod-suite `EntityDamagePre` for the struck mob: a cancelled hit is
+    // consumed like any other failed `hurt`.
+    let raw = arrow_impact_damage(a, speed, Some(m.etype));
     let Some(dmg) = live_mod_entity_damage_pre(raw) else {
-        return;
+        return ArrowStrike::Failed;
     };
     // `Wolf.actuallyHurt` runs inside `hurt`: an armored wolf's body stack eats
     // the arrow or trident (neither is in `#minecraft:bypasses_wolf_armor`) and
@@ -4511,17 +4621,7 @@ fn arrow_strike_mob(
         *h -= dmg;
         *h
     };
-    if a.fire > 0 && !mob_fire_immune(m.etype) {
-        *lk(&m.fire_ticks) = a.fire;
-        ignite_mob(m.eid, a.fire.max(0) as u32);
-    }
-    if a.punch > 0 && a.kind == 0 {
-        apply_arrow_punch(m, a.dx, a.dz, a.punch);
-    }
     broadcast_seen(m.eid, |_c| (0x24, hurt_anim(m.eid)));
-    if arrow_channeling_hit(a, mx, my, mz, m.dim) {
-        arrow_channeling_effect(m, mx, my, mz);
-    }
     if dh <= 0.0 {
         mob_dead.push((m.eid, m.etype, mx, my, mz));
         let on = lk(clients())
@@ -4532,6 +4632,23 @@ fn arrow_strike_mob(
             adv_event(&on, "player_killed_entity", Some(m.etype));
         }
     }
+    // `bsx.H` is `EntityType.ENDERMAN` (registry 33): `onHitEntity` returns
+    // right after `hurt`, skipping the ignite guard, punch, post-hit
+    // enchants and the discard/damp tail — the projectile flies on.
+    if m.etype == 33 {
+        return ArrowStrike::Enderman;
+    }
+    if a.fire > 0 && !mob_fire_immune(m.etype) {
+        *lk(&m.fire_ticks) = a.fire;
+        ignite_mob(m.eid, a.fire.max(0) as u32);
+    }
+    if a.punch > 0 && a.kind == 0 {
+        apply_arrow_punch(m, a.dx, a.dz, a.punch);
+    }
+    if arrow_channeling_hit(a, mx, my, mz, m.dim) {
+        arrow_channeling_effect(m, mx, my, mz);
+    }
+    ArrowStrike::Hit
 }
 
 /// Thrown tridents land as pickupable drops; loyalty returns at the owner's feet.
@@ -4592,19 +4709,47 @@ fn arrow_land_tridents(
 
 /// One recorded projectile hit on a player victim: shield gate,
 /// invulnerability, absorption/armor/totem and the hurt+health packets,
-/// then the vanilla death line when the hit killed.
-fn arrow_apply_hit((dim, veid, admg, ax, az, owner_eid, proj_kind, proj_weapon): ArrowHit) {
+/// then the vanilla death line when the hit killed. `Ok(())` means the hit
+/// stood (or, for a trident, that its post-hit tail already ran);
+/// `Err(vel)` is `AbstractArrow.a(Lewz;)`'s deflect branch — the projectile
+/// survives with `vel` as its new delta movement.
+fn arrow_apply_hit(hit: ArrowHit) -> Result<(), [f64; 3]> {
+    let ArrowHit {
+        dim,
+        victim: veid,
+        dmg: admg,
+        ax,
+        az,
+        owner: owner_eid,
+        kind: proj_kind,
+        weapon: proj_weapon,
+        ..
+    } = hit;
     let cls: Vec<Arc<Client>> = client_snapshot();
     let Some(c) = cls.iter().find(|c| c.eid == veid && *lk(&c.dim) == dim) else {
-        return;
+        return Ok(());
+    };
+    // `ProjectileDeflection` (`cnq.b`): the victim's look direction at
+    // 0.2× — arrows only; `ThrownTrident.a(Lewz;)` has no deflect branch.
+    let deflect_vel = || {
+        let (_, _, _, yaw, pitch, _) = *lk(&c.pos);
+        let look = entity_look_vector(yaw, pitch);
+        [look[0] * 0.2, look[1] * 0.2, look[2] * 0.2]
+    };
+    let failed = || {
+        if proj_kind == 1 {
+            Ok(())
+        } else {
+            Err(deflect_vel())
+        }
     };
     if *lk(&c.gm) == 1 {
-        return;
+        return failed();
     }
     // Mod-suite `EntityDamagePre` for the struck player: a cancelled
-    // hit skips this victim entirely.
+    // hit counts as a failed `hurt`.
     let Some(admg) = live_mod_entity_damage_pre(admg) else {
-        return;
+        return failed();
     };
     // the evaluator's raise clock already tracks `blocking` — a lowered
     // shield reports 0 raised ticks, below the warmup gate
@@ -4620,7 +4765,9 @@ fn arrow_apply_hit((dim, veid, admg, ax, az, owner_eid, proj_kind, proj_weapon):
     // refreshes the 20-tick window nor seeds `lastHurt`.
     let Some((ad, _)) = damage_after_invulnerability(c, if blocked_ar { 0.0 } else { admg })
     else {
-        return;
+        // `invulnerableTime > 10 && amount <= lastHurt`: `hurt` returns
+        // false, so the projectile takes the deflect branch.
+        return failed();
     };
     let damage_type = if proj_kind == 1 { "trident" } else { "arrow" };
     let source = if owner_eid >= 0 {
@@ -4647,6 +4794,7 @@ fn arrow_apply_hit((dim, veid, admg, ax, az, owner_eid, proj_kind, proj_weapon):
         ));
         broadcast(-1, |_c| (0x6c, line.clone()));
     }
+    Ok(())
 }
 
 fn arrow_tick() {
@@ -4709,57 +4857,140 @@ fn arrow_tick() {
                 };
                 [a.x, a.y, a.z] = hit.point;
                 let ProjectileContact::Entity(id) = hit.contact else {
-                    if a.kind == 1 {
-                        if a.loy > 0 {
-                            trident_return_whoosh(a);
-                            returning.insert(eid);
-                        } else {
-                            dead.push(eid);
-                        }
+                    if a.kind == 1 && a.loy > 0 {
+                        // Loyalty trident: `ThrownTrident.tick`'s return
+                        // branch (`l()`), whoosh once on the first tick.
+                        trident_return_whoosh(a);
+                        returning.insert(eid);
                     } else {
+                        // `AbstractArrow.a(Lewy;)`: inGround + shakeTime 7 —
+                        // tridents included; a loyalty-0 trident sticks and
+                        // stays pickup-able exactly like an arrow.
                         a.stuck = true;
+                        a.shake = 7;
                         a.ttl = server_ticks(ARROW_TTL_GT) as i32;
                         [a.dx, a.dy, a.dz] = [0.0; 3];
                     }
                     break;
                 };
+                let speed = (vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]).sqrt();
                 let mob = lk(mobs())
                     .iter()
                     .find(|m| m.eid == id && m.dim == adim)
                     .cloned();
-                if let Some(m) = mob {
-                    arrow_strike_mob(a, &m, &mut dead, &mut mob_dead);
-                } else {
-                    hits.push((
-                        adim,
-                        id,
-                        if a.kind == 1 {
-                            thrown_trident_hit_damage(a, None)
-                        } else {
-                            a.dmg
-                        },
-                        a.x,
-                        a.z,
-                        a.owner,
-                        a.kind,
-                        renamed_custom_name(&a.ret_comps),
-                    ));
+                if a.kind == 1 && a.last_hit == -2 {
+                    // `ThrownTrident.a(exc,exc)`: once `dealtDamage` is set
+                    // the entity sweep reports nothing — a trident can only
+                    // ever strike one entity.
+                    flight.pierced.push(id);
+                    continue;
                 }
-                if dead.contains(&eid) {
-                    break;
-                }
-                if a.pierce <= 0 {
-                    if a.kind == 1 && a.loy > 0 {
+                if a.kind == 1 {
+                    // `ThrownTrident.a(Lewz;)`: flat enchant-adjusted damage,
+                    // then `deltaMovement *= (-0.01, -0.1, -0.01)` plus
+                    // `item.trident.hit`. The trident never discards on an
+                    // entity hit; only a successful hit on an enderman
+                    // (`bsx.H`, registry 33) skips the damp tail.
+                    let mut damp = true;
+                    match &mob {
+                        Some(m) => {
+                            damp = !(arrow_strike_mob(a, m, &mut mob_dead)
+                                == ArrowStrike::Enderman);
+                        }
+                        None => {
+                            hits.push(ArrowHit {
+                                dim: adim,
+                                victim: id,
+                                dmg: arrow_impact_damage(a, speed, None),
+                                ax: a.x,
+                                az: a.z,
+                                owner: a.owner,
+                                kind: a.kind,
+                                weapon: renamed_custom_name(&a.ret_comps),
+                                arrow: eid,
+                                pierce: a.pierce,
+                            });
+                        }
+                    }
+                    if damp {
+                        [a.dx, a.dy, a.dz] = [a.dx * -0.01, a.dy * -0.1, a.dz * -0.01];
+                        let snd = sound_pkt_named_ex(
+                            "item.trident.hit",
+                            SOUND_SOURCE_NEUTRAL,
+                            a.x,
+                            a.y,
+                            a.z,
+                            1.0,
+                            1.0,
+                        );
+                        broadcast_seen(eid, |_c| (0x68, snd.clone()));
+                    }
+                    if a.loy > 0 {
                         trident_return_whoosh(a);
                         returning.insert(eid);
-                    } else {
-                        dead.push(eid);
                     }
+                    a.last_hit = -2;
                     break;
                 }
-                a.pierce -= 1;
+                // `AbstractArrow.a(Lewz;)`: the hit set grows before `hurt`
+                // runs; a contact beyond `pierceLevel + 1` entries discards
+                // the arrow without touching the victim.
+                if a.pierce > 0 && flight.pierced.len() >= a.pierce as usize + 1 {
+                    dead.push(eid);
+                    break;
+                }
+                if a.pierce > 0 && !flight.pierced.contains(&id) {
+                    flight.pierced.push(id);
+                }
+                if let Some(m) = mob {
+                    match arrow_strike_mob(a, &m, &mut mob_dead) {
+                        ArrowStrike::Failed => {
+                            // `hurt` failed: the deflect branch hands the
+                            // projectile the victim's look direction at 0.2× —
+                            // it survives and keeps flying.
+                            let (_, _, _, yaw, pitch) = *lk(&m.pos);
+                            let look = entity_look_vector(yaw, pitch);
+                            [a.dx, a.dy, a.dz] = [look[0] * 0.2, look[1] * 0.2, look[2] * 0.2];
+                            break;
+                        }
+                        ArrowStrike::Enderman => {
+                            // `bsx.H` early `return`: the arrow passed
+                            // through — it is not discarded and keeps
+                            // scanning this tick's segment. The pierce>0
+                            // pre-check above already recorded the id.
+                            if !flight.pierced.contains(&id) {
+                                flight.pierced.push(id);
+                            }
+                            a.last_hit = id;
+                            continue;
+                        }
+                        ArrowStrike::Hit => {
+                            if a.pierce <= 0 {
+                                dead.push(eid);
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    hits.push(ArrowHit {
+                        dim: adim,
+                        victim: id,
+                        dmg: arrow_impact_damage(a, speed, None),
+                        ax: a.x,
+                        az: a.z,
+                        owner: a.owner,
+                        kind: a.kind,
+                        weapon: renamed_custom_name(&a.ret_comps),
+                        arrow: eid,
+                        pierce: a.pierce,
+                    });
+                    if a.pierce <= 0 {
+                        // Vanilla decides discard-vs-deflect only after
+                        // `hurt` returns; `arrow_apply_hit` resolves it.
+                        break;
+                    }
+                }
                 a.last_hit = id;
-                flight.pierced.push(id);
             }
             flight.age_ticks = flight.age_ticks.saturating_add(1);
             broadcast_seen(eid, |_c| {
@@ -4771,12 +5002,41 @@ fn arrow_tick() {
     for (deid, etype, mx, my, mz) in mob_dead {
         kill_mob(deid, etype, mx, my, mz);
     }
+    // `AbstractArrow.a(Lewz;)` resolves discard-vs-deflect only after
+    // `hurt` returns: a stood hit on a non-piercing arrow discards it, a
+    // failed hit deflects it (the projectile survives on the victim's
+    // look direction) and voids every hit queued behind it.
+    let mut failed_arrows: HashSet<i32> = HashSet::new();
+    let mut deflected: Vec<(i32, [f64; 3])> = Vec::new();
+    for hit in hits {
+        if failed_arrows.contains(&hit.arrow) {
+            continue;
+        }
+        let arrow_eid = hit.arrow;
+        let (hit_kind, hit_pierce) = (hit.kind, hit.pierce);
+        match arrow_apply_hit(hit) {
+            Ok(()) => {
+                if hit_kind != 1 && hit_pierce <= 0 && !dead.contains(&arrow_eid) {
+                    dead.push(arrow_eid);
+                }
+            }
+            Err(vel) => {
+                failed_arrows.insert(arrow_eid);
+                deflected.push((arrow_eid, vel));
+            }
+        }
+    }
+    if !deflected.is_empty() {
+        let mut ar = lk(arrows());
+        for (eid, vel) in deflected {
+            if let Some(a) = ar.iter_mut().find(|a| a.eid == eid) {
+                [a.dx, a.dy, a.dz] = vel;
+            }
+        }
+    }
     for eid in &dead {
         broadcast_seen_destroy(*eid);
         clear_entity_dim(*eid);
-    }
-    for hit in hits {
-        arrow_apply_hit(hit);
     }
 }
 // ---------- MEGA-SCALE T1: power-aware batched & tick-sliced explosions ----------
@@ -9856,6 +10116,10 @@ mod vanilla_combat2_tests {
             pierce: 0,
             last_hit: -1,
             stuck: false,
+            dmg_base: 0.0,
+            crit: false,
+            shake: 0,
+            pickup: 1,
         });
         lk(trident_returning())
             .insert(99901);
@@ -9998,6 +10262,10 @@ mod vanilla_combat2_tests {
             kind: 1,
             loy: 2,
             ret_item: 9999,
+            dmg_base: 0.0,
+            crit: false,
+            shake: 0,
+            pickup: 1,
             ret_comps: comps,
             pierce: 0,
             last_hit: -1,
@@ -10016,6 +10284,185 @@ mod vanilla_combat2_tests {
             ((a.x - 16.0).powi(2) + (a.y - 70.9).powi(2)).sqrt()
         };
         assert!(after < before, "loyalty trident returns through arrow_tick");
+    }
+
+    fn bare_arrow(eid: i32) -> Arrow {
+        Arrow {
+            eid,
+            owner: -1,
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            dx: 0.0,
+            dy: 0.0,
+            dz: 0.0,
+            ttl: 100,
+            dmg: 0.0,
+            fire: 0,
+            punch: 0,
+            kind: 0,
+            loy: 0,
+            ret_item: 0,
+            ret_comps: Vec::new(),
+            pierce: 0,
+            last_hit: -1,
+            stuck: false,
+            dmg_base: 0.0,
+            crit: false,
+            shake: 0,
+            pickup: 1,
+        }
+    }
+
+    #[test]
+    fn vanilla_arrow_speed_damage_formula() {
+        let _guard = crate::world_guard();
+        // `AbstractArrow.a(LivingEntity)`: ceil(clamp(speed * baseDamage)).
+        assert_eq!(arrow_speed_damage(1.5, 2.0, false), 3.0);
+        assert_eq!(arrow_speed_damage(0.4, 2.0, false), 1.0);
+        // The upper clamp is Integer.MAX_VALUE before ceil.
+        assert_eq!(
+            arrow_speed_damage(1.0e10, 2.0, false),
+            2_147_483_647.0
+        );
+        // crit adds nextInt(dmg / 2 + 2): the bonus stays inside [0, bound).
+        for _ in 0..64 {
+            let d = arrow_speed_damage(1.0, 2.0, true);
+            assert!((2.0..=4.0).contains(&d), "crit damage out of range: {d}");
+        }
+        // A zero-speed hit deals nothing and never rolls the crit bonus.
+        assert_eq!(arrow_speed_damage(0.0, 2.0, true), 0.0);
+    }
+
+    #[test]
+    fn vanilla_arrow_impact_damage_owner() {
+        let _guard = crate::world_guard();
+        let mut a = bare_arrow(1);
+        // `dmg_base == 0` rows (pre-field saves, legacy tests) keep the
+        // baked `dmg` fallback.
+        a.dmg = 6.0;
+        assert_eq!(arrow_impact_damage(&a, 3.0, None), 6.0);
+        // Bow-launched rows carry baseDamage 2.0 + power bonus and scale
+        // by the impact speed the sweep travelled with.
+        a.dmg_base = 2.0;
+        a.dmg = 6.0;
+        assert_eq!(arrow_impact_damage(&a, 1.5, None), 3.0);
+        // `ThrownTrident.a(Lewz;)` passes a flat enchant-adjusted 8.0 to
+        // `hurt` — the speed term never applies, whatever `dmg_base` says.
+        a.kind = 1;
+        a.dmg = 8.0;
+        a.dmg_base = 2.0;
+        assert_eq!(arrow_impact_damage(&a, 0.01, Some(0)), 8.0);
+        assert_eq!(arrow_impact_damage(&a, 50.0, Some(0)), 8.0);
+    }
+
+    #[test]
+    fn vanilla_projectile_launch_velocity_spread() {
+        let _guard = crate::world_guard();
+        // Inaccuracy 0 collapses the triangular spread term: the result is
+        // exactly aim * velocity (`Projectile.shoot`'s per-axis sum).
+        let v = projectile_launch_velocity([0.0, 1.0, 0.0], 2.5, 0.0);
+        assert!((v[0]).abs() < 1e-9 && (v[1] - 2.5).abs() < 1e-9 && (v[2]).abs() < 1e-9);
+        // A normalized aim keeps its direction; spread only perturbs it.
+        let aim = [3.0, 4.0, 0.0];
+        let v = projectile_launch_velocity(aim, 1.0, 1.0);
+        let dot = (v[0] * 0.6 + v[1] * 0.8) / (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        assert!(dot > 0.99, "launch velocity must stay near the aim: {v:?}");
+        // The triangular term is bounded by 0.0172275 * inaccuracy per axis.
+        for _ in 0..256 {
+            let v = projectile_launch_velocity([1.0, 0.0, 0.0], 1.0, 1.0);
+            for axis in v {
+                assert!(axis > -0.02 && axis < 1.02, "spread out of bounds: {axis}");
+            }
+        }
+        // A zero aim vector launches nothing rather than dividing by zero.
+        assert_eq!(projectile_launch_velocity([0.0; 3], 1.0, 1.0), [0.0; 3]);
+    }
+
+    #[test]
+    fn vanilla_arrow_stuck_pickup_rules() {
+        let _guard = crate::world_guard();
+        let _g = LaneGuard::new();
+        let (c, _r) = client_pair();
+        {
+            let mut p = lk(&c.pos);
+            p.0 = 16.0;
+            p.1 = 70.0;
+            p.2 = 10.0;
+        }
+        *lk(&c.gm) = 0;
+        *lk(&c.hp) = 20.0;
+        let c = Arc::new(c);
+        lk(clients()).push(c.clone());
+        let mut dead = Vec::new();
+
+        // shakeTime gate: `b_(cmx)` refuses contact while shake > 0 — the
+        // counter decrements but no pickup happens on the first ticks.
+        let mut a = bare_arrow(5001);
+        a.x = 16.0;
+        a.y = 70.9;
+        a.z = 10.0;
+        a.shake = 3;
+        a.ttl = 100;
+        arrow_stuck_step(&mut a, 5001, DimId::Overworld, &mut dead);
+        assert_eq!(a.shake, 2);
+        assert!(dead.is_empty() && lk(&c.inv).is_empty());
+
+        // ALLOWED pickup: contact within the bounding-box reach merges the
+        // arrow item (802) into the first free inventory slot.
+        a.shake = 0;
+        arrow_stuck_step(&mut a, 5001, DimId::Overworld, &mut dead);
+        assert!(dead.contains(&5001), "stuck arrow must be picked up");
+        assert!(lk(&c.inv).values().any(|(i, n, _)| *i == 802 && *n == 1));
+
+        // DISALLOWED (`Pickup` 0, e.g. dispenser arrows in creative-only
+        // contexts): the same contact never picks up.
+        let (c2, _r2) = client_pair();
+        {
+            let mut p = lk(&c2.pos);
+            p.0 = 30.0;
+            p.1 = 70.0;
+            p.2 = 10.0;
+        }
+        *lk(&c2.gm) = 0;
+        *lk(&c2.hp) = 20.0;
+        let c2 = Arc::new(c2);
+        lk(clients()).push(c2.clone());
+        let mut a2 = bare_arrow(5002);
+        a2.x = 30.0;
+        a2.y = 70.9;
+        a2.z = 10.0;
+        a2.pickup = 0;
+        a2.ttl = 100;
+        let mut dead2 = Vec::new();
+        arrow_stuck_step(&mut a2, 5002, DimId::Overworld, &mut dead2);
+        assert!(dead2.is_empty() && lk(&c2.inv).is_empty());
+
+        // CREATIVE_ONLY (`intangible_projectile` ammo / creative trident):
+        // survival refuses, creative lifts.
+        let (c3, _r3) = client_pair();
+        {
+            let mut p = lk(&c3.pos);
+            p.0 = 40.0;
+            p.1 = 70.0;
+            p.2 = 10.0;
+        }
+        *lk(&c3.gm) = 0;
+        *lk(&c3.hp) = 20.0;
+        let c3 = Arc::new(c3);
+        lk(clients()).push(c3.clone());
+        let mut a3 = bare_arrow(5003);
+        a3.x = 40.0;
+        a3.y = 70.9;
+        a3.z = 10.0;
+        a3.pickup = 2;
+        a3.ttl = 100;
+        let mut dead3 = Vec::new();
+        arrow_stuck_step(&mut a3, 5003, DimId::Overworld, &mut dead3);
+        assert!(dead3.is_empty() && lk(&c3.inv).is_empty());
+        *lk(&c3.gm) = 1;
+        arrow_stuck_step(&mut a3, 5003, DimId::Overworld, &mut dead3);
+        assert!(dead3.contains(&5003), "creative player lifts CREATIVE_ONLY");
     }
 }
 
@@ -10500,6 +10947,10 @@ mod dim_entity_tests {
             ttl: 100,
             dmg: 5.0,
             fire: 0,
+            dmg_base: 0.0,
+            crit: false,
+            shake: 0,
+            pickup: 1,
             punch: 0,
             kind: 0,
             loy: 0,
@@ -11347,6 +11798,10 @@ mod fix_p0_trident_tests {
             z: 10.0,
             dx: 0.0,
             dy: 0.0,
+            dmg_base: 0.0,
+            crit: false,
+            shake: 0,
+            pickup: 1,
             dz: 0.0,
             ttl: 100,
             dmg,
@@ -11826,6 +12281,10 @@ mod fix_p0_trident_tests {
             eid: 910_040,
             owner: 42,
             x: 0.0,
+            dmg_base: 0.0,
+            crit: false,
+            shake: 0,
+            pickup: 1,
             y: 64.0,
             z: 0.0,
             dx: 0.0,

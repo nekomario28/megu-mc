@@ -50,6 +50,12 @@ pub(crate) fn next_u64() -> u64 {
     x.wrapping_mul(GOLDEN)
 }
 
+/// Uniform double in `[0, 1)`, matching `java.util.Random.nextDouble`
+/// (`(nextLong() >>> 11) * 2^-53`).
+pub(crate) fn next_f64() -> f64 {
+    ((next_u64() >> 11) as f64) * (1.0 / 9007199254740992.0)
+}
+
 /// A value in `0..bound`. `bound` of zero has no value to return, so it yields zero
 /// rather than dividing by it.
 pub(crate) fn next_below(bound: u32) -> u32 {
