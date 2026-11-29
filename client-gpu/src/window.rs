@@ -345,7 +345,7 @@ fn protocol_767_table() -> &'static megu_proto::ProtocolTable {
     TABLE.get_or_init(megu_proto::ProtocolTable::v767_builtin)
 }
 
-fn decode_stack_component(
+pub(crate) fn decode_stack_component(
     stack: &ItemStackComponents,
     component_name: &str,
 ) -> Option<megu_proto::item_components::VerifiedComponent> {

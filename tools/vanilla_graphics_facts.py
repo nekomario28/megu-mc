@@ -84,7 +84,7 @@ ASSET = ROOT / "assets/vanilla_graphics_facts_1211.json"
 PIN = ROOT / "tools/vanilla_graphics_facts.pin.json"
 BLOCKS_JSON = ROOT / "assets/blocks_1211.json"
 EXTRACTOR = "tools/vanilla_graphics_facts.py"
-EXTRACTOR_VERSION = 3
+EXTRACTOR_VERSION = 4
 SCHEMA_FORMAT = 1
 MC_VERSION = "1.21.1"
 CLIENT_JAR_SHA1 = "30c73b1c5da787909b2f73340419fdf13b9def88"
@@ -111,6 +111,9 @@ OBF = {
     "ModelBakery": "gss",
     "Material": "gsq",
     "ResourceLocation": "akr",
+    "FireworkParticles$Starter": "gbx$e",
+    "FireworkParticles$1": "gbx$1",
+    "FireworkExplosion$Shape": "cxl$a",
 }
 
 DEFAULT_JAR = Path(os.environ.get(
@@ -520,6 +523,37 @@ def constant(operand):
         if value is not None:
             return kind, value
     return None, None
+
+
+DCONST = {"dconst_0": 0.0, "dconst_1": 1.0}
+ICONST = {f"iconst_{n}": n for n in range(6)}
+ICONST["iconst_m1"] = -1
+
+
+def double_comment(operand):
+    match = re.search(r"// double (\S+)$", operand)
+    return float(match.group(1).rstrip("d")) if match else None
+
+
+def pushed_double(instruction):
+    """The double one instruction pushes, whether `dconst_N` or `ldc2_w`."""
+    opcode, operand = instruction
+    if opcode in DCONST:
+        return DCONST[opcode]
+    if opcode in LOADS:
+        return double_comment(operand)
+    return None
+
+
+def pushed_int(instruction):
+    """The small int one instruction pushes (`iconst_N`/`bipush`/`sipush`)."""
+    opcode, operand = instruction
+    if opcode in ICONST:
+        return ICONST[opcode]
+    if opcode in ("bipush", "sipush"):
+        digits = operand.split()[0] if operand else ""
+        return int(digits) if re.fullmatch(r"-?\d+", digits) else None
+    return None
 
 
 # --- bytecode facts --------------------------------------------------------
@@ -1586,13 +1620,17 @@ DERIVATION = {
     "model_materials": "bytecode: ModelBakery.<clinit> static Material fields, each one's "
                        "atlas field and the ResourceLocation.withDefaultNamespace sprite "
                        "name it is constructed with",
+    "firework": "bytecode: FireworkExplosion$Shape.<clinit> declaration order, ids and "
+                "serialized names; FireworkParticles$1.<clinit>'s $SwitchMap case per "
+                "shape; FireworkParticles$Starter.tick's per-case createParticle* "
+                "arguments; and Starter.<clinit>'s static double[][] star/creeper outlines",
 }
 
 
 # Sections that need the bytecode tier and therefore the pinned mappings input.
 BYTECODE_SECTIONS = ("mob_effects", "dyes", "dyed_entity_textures",
                      "redstone_wire_tint", "block_tint_providers", "block_tint_models",
-                     "item_use", "model_materials")
+                     "item_use", "model_materials", "firework")
 
 
 def block_registry_names():
@@ -1603,6 +1641,266 @@ def block_registry_names():
              "the bytecode tier's block names against the pinned registry)")
     return {entry["name"].split(":", 1)[-1]
             for entry in json.loads(BLOCKS_JSON.read_text())}
+
+
+FIREWORK_SPAWN_DESCRIPTORS = {
+    "(DILit/unimi/dsi/fastutil/ints/IntList;Lit/unimi/dsi/fastutil/ints/IntList;ZZ)V": "ball",
+    "(D[[DLit/unimi/dsi/fastutil/ints/IntList;Lit/unimi/dsi/fastutil/ints/IntList;ZZZ)V": "shape",
+    "(Lit/unimi/dsi/fastutil/ints/IntList;Lit/unimi/dsi/fastutil/ints/IntList;ZZ)V": "burst",
+}
+CASE_END_OPCODES = {"goto", "return", "ireturn", "areturn", "athrow"}
+
+
+def raw_instructions(bytecode, obf):
+    """`[(offset, opcode, operand)]` for one class, straight from javap.
+
+    `parse_methods` stops at the first line it cannot classify, and a
+    `tableswitch` body is exactly such a run, so the firework reader walks the
+    raw disassembly and picks case targets out of the switch printout itself.
+    """
+    rows = []
+    for line in bytecode.text(obf).splitlines():
+        match = INSTRUCTION.match(line)
+        if not match:
+            continue
+        opcode = match.group("opcode")
+        # A `tableswitch` body prints `    <case>: <offset>`, which the same
+        # grammar would read as an instruction named after the offset.
+        if opcode.isdigit():
+            continue
+        rows.append((int(match.group("offset")), opcode,
+                     (match.group("operand") or "").strip()))
+    return rows
+
+
+def switch_targets(bytecode, obf, anchor):
+    """`tableswitch` cases of the enum switch in `obf`.
+
+    Returns `(case index, target offset)` pairs. `anchor` names the diagnostic
+    context only: the switch is located by its `tableswitch` printout, and the
+    preceding `iaload` (the `$SwitchMap[...]` read) is what proves it is the
+    enum switch rather than some other table.
+    """
+    lines = bytecode.text(obf).splitlines()
+    for index, line in enumerate(lines):
+        if "tableswitch" not in line:
+            continue
+        window = lines[max(0, index - 8):index]
+        if not any("iaload" in entry for entry in window):
+            continue
+        targets = {}
+        for body_line in lines[index + 1:]:
+            stripped = body_line.strip()
+            if stripped.startswith("}"):
+                break
+            case = re.fullmatch(r"(\d+): (\d+)", stripped)
+            if case:
+                targets[int(case.group(1))] = int(case.group(2))
+        if not targets:
+            fail(f"{obf} tableswitch yielded no cases")
+        return sorted(targets.items())
+    fail(f"{obf} has no iastore/iaload tableswitch for {anchor}")
+
+
+def case_body(rows, target):
+    """Instructions from `target` up to the case's terminating branch."""
+    body = []
+    started = False
+    for offset, opcode, operand in rows:
+        if not started:
+            if offset == target:
+                started = True
+            continue
+        if opcode in CASE_END_OPCODES:
+            break
+        body.append((opcode, operand))
+    if not started:
+        fail(f"no instruction at switch target offset {target}")
+    return body
+
+
+def firework_shape_enum(bytecode):
+    """`FireworkExplosion$Shape.<clinit>` -> [(static field, name, id), ...]."""
+    owner = OBF["FireworkExplosion$Shape"]
+    body = bytecode.methods(owner).get("static {}")
+    if body is None:
+        fail("FireworkExplosion$Shape has no static initializer")
+    rows = []
+    current = None
+    for opcode, operand in body:
+        if opcode == "new" and class_ref(operand) == owner:
+            current = {"strings": [], "ints": []}
+            continue
+        if current is None:
+            continue
+        # The enum's synthetic constructor is `(String name, int ordinal, int
+        # id, String serialized)`, so the id arrives as an `iconst_N` rather
+        # than an `ldc` constant.
+        int_value = pushed_int((opcode, operand))
+        if opcode in LOADS:
+            kind, value = constant(operand)
+            if kind == "string":
+                current["strings"].append(value)
+            elif kind == "int":
+                current["ints"].append(value)
+        elif int_value is not None:
+            current["ints"].append(int_value)
+        elif opcode == "putstatic":
+            field = field_ref(operand, owner)
+            if field is None or len(current["ints"]) < 2:
+                fail(f"FireworkExplosion$Shape constant is not (id, name): {current}")
+            if len(current["strings"]) < 2:
+                fail(f"FireworkExplosion$Shape constant has no serialized name: {current}")
+            rows.append((field[1], current["strings"][1], current["ints"][1]))
+            current = None
+    if not rows:
+        fail("FireworkExplosion$Shape static initializer yielded no constants")
+    return rows
+
+
+def firework_switch_map(bytecode):
+    """`FireworkParticles$1.<clinit>` -> {shape static field: case index}."""
+    owner = OBF["FireworkParticles$1"]
+    shape = OBF["FireworkExplosion$Shape"]
+    body = bytecode.methods(owner).get("static {}")
+    if body is None:
+        fail("FireworkParticles$1 has no static initializer")
+    rows = {}
+    pending = None
+    value = None
+    for opcode, operand in body:
+        if opcode == "getstatic":
+            field = field_ref(operand, owner)
+            if field is not None and field[0] == shape:
+                pending = field[1]
+                value = None
+            continue
+        if opcode == "iastore":
+            if pending is not None and value is not None:
+                rows[pending] = value
+            pending = None
+            value = None
+            continue
+        int_value = pushed_int((opcode, operand))
+        if int_value is not None and pending is not None:
+            value = int_value
+    if not rows:
+        fail("FireworkParticles$1 static initializer yielded no switch entries")
+    return rows
+
+
+def firework_coord_tables(bytecode, field_names, wanted):
+    """`FireworkParticles$Starter.<clinit>` -> {field: [[x, y], ...]}.
+
+    Each static `double[][]` is a run of `newarray double` rows whose
+    `dconst_N`/`ldc2_w` values are `dastore`d in order, the rows `aastore`d into
+    the outer array, and the result `putstatic`ed. Only the fields the switch
+    cases actually read are returned.
+    """
+    owner = OBF["FireworkParticles$Starter"]
+    tables = {}
+    rows = []
+    row = None
+    for _, opcode, operand in raw_instructions(bytecode, owner):
+        if opcode == "newarray" and operand.startswith("double"):
+            row = []
+            continue
+        if row is not None:
+            value = pushed_double((opcode, operand))
+            if value is not None:
+                row.append(value)
+        if opcode == "aastore" and row is not None:
+            rows.append(row)
+            row = None
+        elif opcode == "putstatic":
+            field = field_ref(operand, owner)
+            if field is None:
+                continue
+            name = field[1]
+            if name in wanted:
+                if not rows or any(len(entry) != 2 for entry in rows):
+                    fail(f"Starter coordinate table {name} is not a [[x, y]] array")
+                tables[name] = rows
+            rows = []
+    missing = sorted(wanted - set(tables))
+    if missing:
+        fail(f"Starter has no coordinate table for {missing}")
+    return tables
+
+
+def firework_shapes(bytecode, mappings):
+    """The `FireworkExplosion$Shape` table and its per-shape spawn parameters.
+
+    Three bytecode facts are joined: the enum's declaration order and ids
+    (`cxl$a.<clinit>`), the `$SwitchMap` case each constant dispatches to
+    (`gbx$1.<clinit>`), and the constants each `Starter.tick` case passes to
+    `createParticleBall` / `createParticleShape` / `createParticleBurst`.
+    """
+    starter = OBF["FireworkParticles$Starter"]
+    enum_rows = firework_shape_enum(bytecode)
+    switch_map = firework_switch_map(bytecode)
+    order = [field for field, _, _ in enum_rows]
+    if sorted(switch_map) != sorted(order):
+        fail(f"firework $SwitchMap fields {sorted(switch_map)} are not the shape enum {order}")
+    for index, field in enumerate(order):
+        if switch_map.get(field) != index + 1:
+            fail(f"firework $SwitchMap assigns {field} case {switch_map.get(field)}, "
+                 f"expected {index + 1}: the switch order is no longer the "
+                 f"declaration order")
+    rows = raw_instructions(bytecode, starter)
+    cases = switch_targets(bytecode, starter, "$SwitchMap$net$minecraft$world$item$component$FireworkExplosion$Shape")
+    by_case = dict(cases)
+    wanted_tables = set()
+    parsed = {}
+    for field, name, shape_id in enum_rows:
+        case = switch_map[field]
+        target = by_case.get(case)
+        if target is None:
+            fail(f"firework switch has no case {case} for {name}")
+        body = case_body(rows, target)
+        doubles = [value for value in (pushed_double(op) for op in body)
+                   if value is not None]
+        ints = [value for value in (pushed_int(op) for op in body)
+                if value is not None]
+        call = None
+        table = None
+        for opcode, operand in body:
+            if opcode == "getstatic":
+                ref = field_ref(operand, starter)
+                if ref is not None and "[[D" in operand:
+                    table = ref[1]
+                    wanted_tables.add(table)
+            elif opcode == "invokevirtual":
+                ref = method_ref(operand, starter)
+                if ref is not None and ref[2] in FIREWORK_SPAWN_DESCRIPTORS:
+                    call = ref[2]
+        if call is None:
+            fail(f"firework switch case {case} ({name}) calls no createParticle* method")
+        family = FIREWORK_SPAWN_DESCRIPTORS[call]
+        entry = {"id": shape_id, "name": name, "spawn": family}
+        if family == "ball":
+            if len(doubles) != 1 or len(ints) != 1:
+                fail(f"firework ball case {name} is not (radius, steps): "
+                     f"{doubles} {ints}")
+            entry["radius"] = doubles[0]
+            entry["steps"] = ints[0]
+        elif family == "shape":
+            if len(doubles) != 1 or len(ints) != 1 or table is None:
+                fail(f"firework shape case {name} is not (scale, table, mirror): "
+                     f"{doubles} {ints} {table}")
+            entry["scale"] = doubles[0]
+            entry["mirror"] = bool(ints[0])
+            entry["coords_table"] = table
+        parsed[name] = entry
+    tables = firework_coord_tables(bytecode, mappings, wanted_tables)
+    shapes = []
+    for field, name, shape_id in enum_rows:
+        entry = dict(parsed[name])
+        table = entry.pop("coords_table", None)
+        if table is not None:
+            entry["coords"] = tables[table]
+        shapes.append(entry)
+    return sorted(shapes, key=lambda row: row["id"])
 
 
 def build(jar_path, mappings_path):
@@ -1704,6 +2002,7 @@ def bytecode_sections(jar, payload, mappings, work):
         jar, {block for row in providers for block in row["blocks"]})
     facts["item_use"] = item_use_facts(bytecode, mappings)
     facts["model_materials"] = model_materials(bytecode, mappings)
+    facts["firework"] = {"shapes": firework_shapes(bytecode, mappings)}
     return facts
 
 
@@ -1794,6 +2093,26 @@ def validate(facts):
     for row in dependent:
         if not row["source"] or row["use_anim"] == "NONE":
             fail(f"artifact stack-dependent row {row['id']} carries no derivation")
+    shapes = facts["firework"]["shapes"]
+    if not shapes:
+        fail("artifact carries no firework explosion shape")
+    ids = [row["id"] for row in shapes]
+    if ids != sorted(set(ids)):
+        fail("artifact firework shapes are unsorted or duplicated")
+    names = [row["name"] for row in shapes]
+    if len(set(names)) != len(names):
+        fail("artifact firework shape names are duplicated")
+    for row in shapes:
+        if row["spawn"] == "ball":
+            if row["radius"] <= 0 or row["steps"] < 1:
+                fail(f"artifact firework ball shape {row['name']} is degenerate")
+        elif row["spawn"] == "shape":
+            if row["scale"] <= 0 or len(row["coords"]) < 2:
+                fail(f"artifact firework shape outline {row['name']} is degenerate")
+            if any(len(point) != 2 for point in row["coords"]):
+                fail(f"artifact firework outline {row['name']} is not [[x, y]]")
+        elif row["spawn"] != "burst":
+            fail(f"artifact firework shape {row['name']} has an unknown spawn family")
     return facts
 
 

@@ -659,9 +659,16 @@ mod layout_tests {
 // Vanilla block-entity geometry
 // ---------------------------------------------------------------------------
 
+use crate::firework_particles::{
+    FireworkCue, FireworkExplosion, FireworkFacts, FireworkFlashSpawn, FireworkRng,
+    FireworkRuntime, FireworkSparkSpawn, VanillaFireworkFlash, VanillaFireworkSpark,
+    VanillaFireworkState, FLASH_LIFETIME_TICKS, SPARK_LIFETIME_BASE_TICKS,
+    SPARK_LIFETIME_JITTER_TICKS, SPARK_QUAD_SIZE_BASE, SPARK_QUAD_SIZE_SCALE,
+};
 use crate::vanilla_plus_3d::{cuboid_face_uvs, ExtrudedMesh, ExtrudedQuad, MAX_UPGRADE_QUADS};
 use crate::Direction;
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 /// Vanilla block-entity renderer families supported by [`build_ber_mesh`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2209,7 +2216,7 @@ impl VanillaParticleSpec {
                 s.gravity_per_sec2 = 0.0;
                 s.tint_rgba = [0.45, 0.75, 1.0, 0.95];
             }
-            P::EndRod | P::Firework | P::Flash | P::Glow | P::ElectricSpark => {
+            P::EndRod | P::Glow | P::ElectricSpark => {
                 s.min_lifetime_ticks = 8;
                 s.max_lifetime_ticks = 40;
                 s.base_radius = 0.075;
@@ -2223,13 +2230,45 @@ impl VanillaParticleSpec {
                 } else {
                     [1.0, 0.9, 0.55, 1.0]
                 };
-                if matches!(kind.canonical(), P::Flash) {
-                    s.motion = M::Static;
-                    s.size_curve = Curve::Flash;
-                    s.base_radius = 0.50;
-                    s.drag_per_sec = 0.0;
-                    s.gravity_per_sec2 = 0.0;
-                }
+            }
+            P::Firework => {
+                // `FireworkParticles.SparkParticle` (`gbx$c`): lifetime
+                // `48 + random.nextInt(12)` and the `SimpleAnimatedParticle`
+                // full-bright light `15728880`. The per-particle `quadSize`,
+                // the fade curve and the trail/twinkle schedule are exact
+                // recurrence state, so they live in
+                // [`crate::firework_particles::VanillaFireworkSpark`]; the
+                // generic closed-form motion constants here are only what a
+                // particle store without that state would fall back to.
+                s.min_lifetime_ticks = 48;
+                s.max_lifetime_ticks = 59;
+                s.base_radius = 0.075;
+                s.size_curve = Curve::Constant;
+                s.drag_per_sec = 0.0;
+                s.gravity_per_sec2 = 0.0;
+                s.fullbright = true;
+                s.tint_rgba = [1.0, 1.0, 1.0, 0.99];
+            }
+            P::Flash => {
+                // The vanilla `flash` particle is
+                // `FireworkParticles.OverlayParticle` (`gbx$b`): four ticks and
+                // an `quadSize = 7.1F * Mth.sin((age + partial - 1) * 0.25F *
+                // PI)` schedule that no size family can express, so the state in
+                // [`crate::firework_particles`] owns it. This entry is only what
+                // a *legacy logical* `LightningFlash`-style spawn reads; the
+                // protocol `flash` and the explosion centre both take the
+                // overlay state instead, which is why the values here stay the
+                // pre-existing billboard rather than changing an unrelated
+                // visual.
+                s.min_lifetime_ticks = 8;
+                s.max_lifetime_ticks = 40;
+                s.base_radius = 0.50;
+                s.size_curve = Curve::Flash;
+                s.motion = M::Static;
+                s.drag_per_sec = 0.0;
+                s.gravity_per_sec2 = 0.0;
+                s.fullbright = true;
+                s.tint_rgba = [1.0, 0.9, 0.55, 1.0];
             }
             P::ExplosionEmitter => {
                 // `HugeExplosionSeedParticle`: eight ticks of lifetime, no
@@ -3262,6 +3301,11 @@ pub struct VanillaParticle {
     pub payload: VanillaParticlePayload,
     /// Block debris state, present for vanilla `TerrainParticle`s.
     pub terrain: Option<VanillaTerrainParticle>,
+    /// Firework family state — `FireworkParticles.SparkParticle` or
+    /// `OverlayParticle`. Those classes move and size themselves on whole 20 Hz
+    /// ticks with per-particle state the shared spec cannot carry, so they skip
+    /// the closed-form integrator below.
+    pub firework: Option<VanillaFireworkState>,
     origin: [f64; 3],
     initial_velocity: [f64; 3],
     elapsed: f64,
@@ -3347,6 +3391,25 @@ impl VanillaParticle {
         if self.elapsed < self.start_delay_secs() {
             return 0.0;
         }
+        // The firework classes own their own quad schedule: `SparkParticle`
+        // keeps the constructor's randomised `quadSize` for its whole life and
+        // hides on its twinkle off-frames, `OverlayParticle` grows on
+        // `7.1F * sin(...)`. Zero is the store's "no quad this frame".
+        if let Some(firework) = &self.firework {
+            return match firework {
+                VanillaFireworkState::Spark { spark, ticks } => {
+                    if spark.renders_at(ticks.age, ticks.lifetime) {
+                        spark.quad_size
+                    } else {
+                        0.0
+                    }
+                }
+                VanillaFireworkState::Flash { flash, ticks } => {
+                    let age_partial = ticks.age as f32 + self.intra_tick_ticks();
+                    flash.quad_size_at(age_partial).max(0.0)
+                }
+            };
+        }
         // `SingleQuadParticle.getQuadSize` has no size-over-life term, and
         // `TerrainParticle` halves `quadSize` once in its constructor.
         if let Some(terrain) = self.terrain {
@@ -3355,6 +3418,13 @@ impl VanillaParticle {
         self.kind.radius()
             * self.size_scale
             * self.kind.spec().size_curve.scale(self.normalized_age())
+    }
+
+    /// Fraction of the current 20 Hz tick already elapsed — vanilla's
+    /// `partialTick` argument to `getQuadSize`/`render`.
+    fn intra_tick_ticks(&self) -> f32 {
+        let ticks = self.elapsed * 20.0;
+        (ticks - ticks.floor()) as f32
     }
 
     /// Color at the current age, including `dust_color_transition`'s vanilla
@@ -3369,6 +3439,29 @@ impl VanillaParticle {
     /// unchanged. Sprite tints (`VanillaParticleSpec::tint_rgba`) are authored
     /// in this crate rather than on the wire and keep their own space.
     pub fn color_at_age(&self) -> [f32; 4] {
+        // `SimpleAnimatedParticle.tick()` fades a spark toward its
+        // `setFadeColor` target after half life and drains its alpha linearly;
+        // `OverlayParticle.render` walks `0.6F - (age + partial - 1) * 0.125F`.
+        // Both are gamma-authored on the wire, so they cross into linear light
+        // here exactly once, like every other payload colour.
+        if let Some(firework) = &self.firework {
+            return match firework {
+                VanillaFireworkState::Spark { spark, ticks } => {
+                    let rgb = particle_color_linear(spark.color_at(ticks.age, ticks.lifetime));
+                    let alpha = spark.alpha_at(ticks.age, ticks.lifetime).clamp(0.0, 1.0);
+                    [rgb[0], rgb[1], rgb[2], alpha]
+                }
+                VanillaFireworkState::Flash { flash, ticks } => {
+                    let age_partial = ticks.age as f32 + self.intra_tick_ticks();
+                    [
+                        self.color[0],
+                        self.color[1],
+                        self.color[2],
+                        flash.alpha_at(age_partial),
+                    ]
+                }
+            };
+        }
         let t = self.normalized_age();
         match self.payload {
             VanillaParticlePayload::DustColorTransition {
@@ -3425,13 +3518,182 @@ pub struct VanillaLevelParticleBurst {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VanillaParticleWorld {
     particles: VecDeque<VanillaParticle>,
+    /// `FireworkParticles.Starter` instances and their sound cues. Starters are
+    /// not registry particles, so they are not in the FIFO.
+    firework: FireworkRuntime,
 }
 
 impl VanillaParticleWorld {
     pub fn new() -> Self {
         Self {
             particles: VecDeque::with_capacity(MAX_VANILLA_PARTICLES),
+            firework: FireworkRuntime::default(),
         }
+    }
+
+    /// Install the generated `FireworkExplosion$Shape` facts. Until this runs,
+    /// [`Self::spawn_firework_starter`] refuses every explosion — the
+    /// documented no-fact path.
+    pub fn set_firework_facts(&mut self, facts: FireworkFacts) {
+        self.firework.set_facts(Arc::new(facts));
+    }
+
+    pub fn firework_facts(&self) -> Option<&FireworkFacts> {
+        self.firework.facts()
+    }
+
+    pub fn firework(&self) -> &FireworkRuntime {
+        &self.firework
+    }
+
+    /// Live `FireworkParticles.Starter` count.
+    pub fn firework_starters(&self) -> usize {
+        self.firework.starter_count()
+    }
+
+    /// Take this frame's firework sound cues (`FIREWORK_ROCKET_BLAST` and
+    /// friends). The session owns audio; the store only queues.
+    pub fn drain_firework_cues(&mut self) -> Vec<FireworkCue> {
+        self.firework.drain_cues()
+    }
+
+    /// `ClientLevel.createFireworks` with a non-empty explosion list: queue one
+    /// `FireworkParticles.Starter` at `pos` with the rocket's velocity.
+    ///
+    /// The caller resolves the explosion list from the rocket item's
+    /// `minecraft:fireworks` component; an empty list is vanilla's cloud
+    /// branch and belongs to the caller, not here.
+    pub fn spawn_firework_starter(
+        &mut self,
+        pos: [f64; 3],
+        vel: [f64; 3],
+        explosions: Vec<FireworkExplosion>,
+        seed: u64,
+    ) -> bool {
+        self.firework.spawn_starter(pos, vel, explosions, seed)
+    }
+
+    /// `FireworkRocketEntity.tick`'s client `addParticle(FIREWORK, ...)`: the
+    /// next whole 20 Hz tick spawns one trail spark at `pos`.
+    pub fn queue_firework_rocket_trail(&mut self, pos: [f64; 3], vel: [f64; 3], seed: u64) {
+        self.firework.queue_rocket_trail(pos, vel, seed);
+    }
+
+    /// Spawn one `FireworkParticles.SparkParticle` from a spawn record the
+    /// starter or a trailed spark produced.
+    pub fn spawn_firework_spark(&mut self, spawn: FireworkSparkSpawn) -> bool {
+        let lifetime = u32::from(spawn.lifetime_ticks).max(1);
+        let mut ticks = VanillaParticleTicks {
+            pos: spawn.pos,
+            vel: spawn.vel,
+            // `SimpleAnimatedParticle` builder: `friction = 0.91F`,
+            // `gravity = 0.1F` (the `gbx$c` super() argument).
+            gravity: 0.1,
+            friction: 0.91,
+            on_ground: false,
+            stopped_by_collision: false,
+            age: u32::from(spawn.initial_age_ticks).min(lifetime.saturating_sub(1)),
+            lifetime,
+            integrated: 0,
+        };
+        // The trail-child age is set by direct field write in vanilla
+        // (`sparkParticle.age = sparkParticle.lifetime / 2`), so the ticks it
+        // never ran are not integrated: start the count at the same age so the
+        // first `run` call is a no-op only when the child is already expired.
+        ticks.integrated = ticks.age;
+        // `setColor(int)` stays gamma-encoded, the same boundary as the dust
+        // payload; the sprite is sRGB-decoded, so the tint crosses here once.
+        let rgb = particle_color_linear(spawn.color);
+        let firework = VanillaFireworkState::Spark {
+            spark: VanillaFireworkSpark {
+                trail: spawn.trail,
+                twinkle: spawn.twinkle,
+                spawn_color: spawn.color,
+                fade_color: spawn.fade,
+                quad_size: spawn.quad_size,
+                rng_seed: particle_mix(
+                    spawn.pos[0].to_bits()
+                        ^ (spawn.pos[1].to_bits() << 13)
+                        ^ (spawn.pos[2].to_bits() << 29)
+                        ^ u64::from(lifetime),
+                ),
+            },
+            ticks,
+        };
+        if !self.particles.is_empty() && self.particles.len() == MAX_VANILLA_PARTICLES {
+            self.particles.pop_front();
+        }
+        self.particles.push_back(VanillaParticle {
+            kind: VanillaParticleKind::Firework,
+            pos: spawn.pos.map(|value| value as f32),
+            vel: spawn.vel.map(|value| value as f32),
+            color: [rgb[0], rgb[1], rgb[2], 0.99],
+            age_secs: ticks.age as f32 / 20.0,
+            max_age_secs: lifetime as f32 / 20.0,
+            payload: VanillaParticlePayload::None,
+            terrain: None,
+            firework: Some(firework),
+            origin: spawn.pos,
+            initial_velocity: spawn.vel,
+            elapsed: ticks.age as f64 / 20.0,
+            size_scale: 1.0,
+            motion_phase: 0.0,
+            emit_state: 0,
+            emitted_ticks: 0,
+        });
+        true
+    }
+
+    /// Spawn one `FireworkParticles.OverlayParticle` (`flash`) at the centre of
+    /// an explosion that just fired.
+    pub fn spawn_firework_flash(&mut self, spawn: FireworkFlashSpawn) -> bool {
+        if !spawn.pos.iter().all(|value| value.is_finite()) {
+            return false;
+        }
+        let ticks = VanillaParticleTicks {
+            pos: spawn.pos,
+            vel: [0.0; 3],
+            // `OverlayParticle` never moves: `TextureSheetParticle`'s own
+            // default gravity is `0.0F` and it is spawned with no velocity.
+            gravity: 0.0,
+            friction: 0.98,
+            on_ground: false,
+            stopped_by_collision: false,
+            age: 0,
+            lifetime: u32::from(FLASH_LIFETIME_TICKS),
+            integrated: 0,
+        };
+        let firework = VanillaFireworkState::Flash {
+            flash: VanillaFireworkFlash {
+                lifetime_ticks: FLASH_LIFETIME_TICKS,
+            },
+            ticks,
+        };
+        if self.particles.len() == MAX_VANILLA_PARTICLES {
+            self.particles.pop_front();
+        }
+        // `gbx$e.tick` calls `setColor(channel / 255.0F)` on the overlay, so the
+        // tint is the first explosion colour and the schedule owns the alpha.
+        let rgb = particle_color_linear(spawn.color);
+        self.particles.push_back(VanillaParticle {
+            kind: VanillaParticleKind::Flash,
+            pos: spawn.pos.map(|value| value as f32),
+            vel: [0.0; 3],
+            color: [rgb[0], rgb[1], rgb[2], 0.6],
+            age_secs: 0.0,
+            max_age_secs: f32::from(FLASH_LIFETIME_TICKS) / 20.0,
+            payload: VanillaParticlePayload::None,
+            terrain: None,
+            firework: Some(firework),
+            origin: spawn.pos,
+            initial_velocity: [0.0; 3],
+            elapsed: 0.0,
+            size_scale: 1.0,
+            motion_phase: 0.0,
+            emit_state: 0,
+            emitted_ticks: 0,
+        });
+        true
     }
 
     pub fn len(&self) -> usize {
@@ -3444,6 +3706,7 @@ impl VanillaParticleWorld {
 
     pub fn clear(&mut self) {
         self.particles.clear();
+        self.firework.clear();
     }
 
     pub fn particles(&self) -> &VecDeque<VanillaParticle> {
@@ -3552,6 +3815,7 @@ impl VanillaParticleWorld {
             max_age_secs,
             payload,
             terrain: None,
+            firework: None,
             origin: pos.map(f64::from),
             initial_velocity: vel.map(f64::from),
             elapsed: 0.0,
@@ -3602,6 +3866,39 @@ impl VanillaParticleWorld {
                     seed,
                 );
             }
+        }
+        // `ParticleTypes.FIREWORK` is `SparkParticle` and `ParticleTypes.FLASH`
+        // is `OverlayParticle`. Both own per-particle state the shared spec
+        // cannot hold, so a packet-spawned one takes the same path the starter's
+        // children do — one owner, no second behaviour for the same sprite.
+        match kind.canonical() {
+            VanillaParticleKind::Firework => {
+                let mut rng = FireworkRng::new(seed);
+                let lifetime_ticks = SPARK_LIFETIME_BASE_TICKS
+                    + rng.next_int(u32::from(SPARK_LIFETIME_JITTER_TICKS)) as u16;
+                return self.spawn_firework_spark(FireworkSparkSpawn {
+                    pos: pos.map(f64::from),
+                    vel: vel.map(f64::from),
+                    // `addParticle` leaves the sprite's own white tint.
+                    color: [1.0; 3],
+                    fade: None,
+                    trail: false,
+                    twinkle: false,
+                    quad_size: SPARK_QUAD_SIZE_BASE
+                        * (rng.next_float() * 0.5 + 0.5)
+                        * 2.0
+                        * SPARK_QUAD_SIZE_SCALE,
+                    lifetime_ticks,
+                    initial_age_ticks: 0,
+                });
+            }
+            VanillaParticleKind::Flash => {
+                return self.spawn_firework_flash(FireworkFlashSpawn {
+                    pos: pos.map(f64::from),
+                    color: [1.0; 3],
+                });
+            }
+            _ => {}
         }
         let mut vel = vel;
         let spec = kind.spec();
@@ -3918,6 +4215,7 @@ impl VanillaParticleWorld {
                     integrated: 0,
                 },
             }),
+            firework: None,
             origin: pos,
             initial_velocity: velocity,
             elapsed: 0.0,
@@ -3966,9 +4264,23 @@ impl VanillaParticleWorld {
             return;
         }
         let dt = f64::from(dt_secs);
+        // `FireworkParticles.Starter` instances and the rocket trail each own a
+        // 20 Hz clock of their own, so they advance outside the FIFO pass.
+        let mut firework_sparks: Vec<FireworkSparkSpawn> = Vec::new();
+        let mut firework_flashes: Vec<FireworkFlashSpawn> = Vec::new();
+        self.firework
+            .advance(dt_secs, &mut firework_sparks, &mut firework_flashes);
         let mut children = Vec::new();
+        let mut trail_children: Vec<FireworkSparkSpawn> = Vec::new();
         self.particles.retain_mut(|particle| {
             particle.elapsed += dt;
+            if particle.firework.is_some() {
+                return advance_firework_particle(
+                    particle,
+                    &mut blocks,
+                    &mut trail_children,
+                );
+            }
             if particle.terrain.is_some() {
                 let VanillaParticle {
                     pos,
@@ -4045,6 +4357,15 @@ impl VanillaParticleWorld {
                 seed,
                 VanillaParticlePayload::None,
             );
+        }
+        for spawn in firework_sparks {
+            self.spawn_firework_spark(spawn);
+        }
+        for spawn in firework_flashes {
+            self.spawn_firework_flash(spawn);
+        }
+        for spawn in trail_children {
+            self.spawn_firework_spark(spawn);
         }
     }
 
@@ -4201,6 +4522,87 @@ const MAXIMUM_COLLISION_VELOCITY_SQUARED: f64 = 10_000.0;
 fn particle_default_lifetime_ticks(draw: f32) -> u32 {
     let lifetime = (4.0 / (draw.clamp(0.0, 1.0) * 0.9 + 0.1)) as i64;
     lifetime.clamp(1, 40) as u32
+}
+
+/// Advance one firework-family particle on whole 20 Hz ticks and mirror the
+/// recurrence onto the particle's public fields.
+///
+/// `gbx$c.tick()` (`SparkParticle`) is `super.tick()` followed by the trail
+/// check, so the child spawn happens *after* the parent's own move. The child
+/// is a fresh `gbx$c` with the parent's colour, both flags, no velocity, and
+/// `age = lifetime / 2`.
+fn advance_firework_particle<F>(
+    particle: &mut VanillaParticle,
+    blocks: &mut F,
+    trail_children: &mut Vec<FireworkSparkSpawn>,
+) -> bool
+where
+    F: FnMut([f64; 6]) -> Vec<[f64; 6]>,
+{
+    let due = (particle.elapsed * 20.0).floor().max(0.0) as u32;
+    let state = particle.firework;
+    match state {
+        Some(VanillaFireworkState::Spark { spark, mut ticks }) => {
+            let want = due.saturating_sub(ticks.integrated);
+            for _ in 0..want {
+                if !terrain_tick(&mut ticks, blocks) {
+                    return false;
+                }
+                if spark.trail_child_due(ticks.age, ticks.lifetime) {
+                    trail_children.push(trail_child_spawn(&spark, &ticks));
+                }
+            }
+            particle.pos = ticks.pos.map(|value| value as f32);
+            particle.vel = ticks.vel.map(|value| value as f32);
+            particle.age_secs = ticks.age as f32 / 20.0;
+            particle.firework = Some(VanillaFireworkState::Spark { spark, ticks });
+        }
+        Some(VanillaFireworkState::Flash { flash, mut ticks }) => {
+            let want = due.saturating_sub(ticks.integrated);
+            for _ in 0..want {
+                // `Particle.tick()`: the age test runs before the increment, so
+                // the overlay renders at ages `0..lifetime` and is removed by
+                // the tick that would push `age` to `lifetime + 1`.
+                if ticks.age >= ticks.lifetime {
+                    return false;
+                }
+                ticks.age += 1;
+                ticks.integrated += 1;
+            }
+            particle.age_secs = ticks.age as f32 / 20.0;
+            particle.firework = Some(VanillaFireworkState::Flash { flash, ticks });
+        }
+        None => {}
+    }
+    particle
+        .pos
+        .iter()
+        .chain(particle.vel.iter())
+        .all(|value| value.is_finite())
+}
+
+/// `gbx$c.tick()V:38-155` — the trail child record.
+fn trail_child_spawn(spark: &VanillaFireworkSpark, ticks: &VanillaParticleTicks) -> FireworkSparkSpawn {
+    let mut rng = FireworkRng::new(spark.rng_seed ^ (u64::from(ticks.age) << 32));
+    let lifetime_ticks = SPARK_LIFETIME_BASE_TICKS
+        + rng.next_int(u32::from(SPARK_LIFETIME_JITTER_TICKS)) as u16;
+    FireworkSparkSpawn {
+        // `new SparkParticle(level, x, y, z, 0.0, 0.0, 0.0, engine, sprites)`:
+        // the child sits where the parent is and inherits its colour, its fade
+        // target and both flags, but not its velocity.
+        pos: ticks.pos,
+        vel: [0.0; 3],
+        color: spark.spawn_color,
+        fade: spark.fade_color,
+        trail: spark.trail,
+        twinkle: spark.twinkle,
+        quad_size: SPARK_QUAD_SIZE_BASE
+            * (rng.next_float() * 0.5 + 0.5)
+            * 2.0
+            * SPARK_QUAD_SIZE_SCALE,
+        lifetime_ticks,
+        initial_age_ticks: lifetime_ticks / 2,
+    }
 }
 
 /// Run one `Particle.tick()` per 20 Hz tick `dt_secs` has not covered yet for

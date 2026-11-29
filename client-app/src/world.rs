@@ -3110,7 +3110,9 @@ fn protocol_767_visual_block_entity(kind: i32) -> Option<&'static str> {
     })
 }
 
-fn protocol_767_entity_name(entity_type: i32) -> Option<&'static str> {
+/// `EntityType.getKey()` for a protocol-767 entity-type registry id, through one
+/// process-wide table. `None` for an id the pinned table does not know.
+pub fn protocol_767_entity_name(entity_type: i32) -> Option<&'static str> {
     static TABLE: OnceLock<megu_proto::ProtocolTable> = OnceLock::new();
     TABLE
         .get_or_init(megu_proto::ProtocolTable::v767_builtin)

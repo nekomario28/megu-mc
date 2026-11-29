@@ -1775,6 +1775,22 @@ pub fn particle_texture_paths_for_id(particle_id: u16) -> &'static [&'static str
         "assets/minecraft/textures/particle/spark_6.png",
         "assets/minecraft/textures/particle/spark_7.png",
     ];
+    // `assets/minecraft/particles/firework.json` lists the spark frames in
+    // *reverse* declaration order, and `SimpleAnimatedParticle.setSpriteFromAge`
+    // plays the set in list order, so the firework set is not `SPARK`.
+    const FIREWORK_SPARK: &[&str] = &[
+        "assets/minecraft/textures/particle/spark_7.png",
+        "assets/minecraft/textures/particle/spark_6.png",
+        "assets/minecraft/textures/particle/spark_5.png",
+        "assets/minecraft/textures/particle/spark_4.png",
+        "assets/minecraft/textures/particle/spark_3.png",
+        "assets/minecraft/textures/particle/spark_2.png",
+        "assets/minecraft/textures/particle/spark_1.png",
+        "assets/minecraft/textures/particle/spark_0.png",
+    ];
+    // `assets/minecraft/particles/flash.json`: the single `flash` sprite the
+    // firework overlay expands over four ticks.
+    const FLASH: &[&str] = &["assets/minecraft/textures/particle/flash.png"];
     const DRIP_HANG: &[&str] = &["assets/minecraft/textures/particle/drip_hang.png"];
     const DRIP_FALL: &[&str] = &["assets/minecraft/textures/particle/drip_fall.png"];
     const DRIP_LAND: &[&str] = &["assets/minecraft/textures/particle/drip_land.png"];
@@ -1856,6 +1872,11 @@ pub fn particle_texture_paths_for_id(particle_id: u16) -> &'static [&'static str
         "effect" | "instant_effect" | "entity_effect" => EFFECT,
         "crit" | "damage_indicator" => &["assets/minecraft/textures/particle/critical_hit.png"],
         "electric_spark" | "enchanted_hit" | "end_rod" => SPARK,
+        // `ParticleTypes.FIREWORK` = the `firework` sprite set above;
+        // `ParticleTypes.FLASH` = the single `flash` sprite the explosion's
+        // overlay expands.
+        "firework" => FIREWORK_SPARK,
+        "flash" => FLASH,
         "dripping_lava"
         | "dripping_water"
         | "dripping_honey"
@@ -1895,13 +1916,11 @@ pub fn particle_texture_paths_for_id(particle_id: u16) -> &'static [&'static str
         | "dust_color_transition"
         | "elder_guardian"
         | "falling_dust"
-        | "firework"
         | "fishing"
         | "infested"
         | "sculk_charge"
         | "sculk_charge_pop"
         | "soul"
-        | "flash"
         | "happy_villager"
         | "composter"
         | "item"

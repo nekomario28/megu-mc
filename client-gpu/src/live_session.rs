@@ -39,7 +39,7 @@ use megu_client::visual_facts;
 use megu_client::world::{
     BlockAtlasSpriteLookup, BlockTable, RESPAWN_KEEP_ALL, RESPAWN_KEEP_ATTRIBUTES,
     RESPAWN_KEEP_TRACKED_DATA, WorldState, block_state_base_name, is_cutout_mipped_block,
-    pack_vertices, sort_translucent,
+    pack_vertices, protocol_767_entity_name, sort_translucent,
 };
 use megu_client_mesh::asset_pipeline::{CompiledAssetBundle, ResourcePackLayer};
 use megu_client_mesh::atlas::{AtlasMip, PackedAtlas, SpriteAnimation, SpritePlacement};
@@ -53,6 +53,10 @@ use megu_client_mesh::dynamic_light_resolver::{
     resolve_block_light_emitter, resolve_entity_light_emitter, resolve_item_light_emitter,
 };
 use megu_client_mesh::entity_rig::{EntityRigArchetype, EntityRigSpec, classify_entity_rig};
+use megu_client_mesh::firework_particles::{
+    FAR_BLAST_DISTANCE_SQUARED, FireworkCue, FireworkExplosion, FireworkRng,
+};
+use megu_proto::item_components::VerifiedComponent;
 use megu_client_mesh::mesher::{
     BlockVisualEnhancementResult, BlockVisualInput, VanillaPlusPipelineConfig, torch_flame_kind,
     torch_flame_world_offset,
@@ -1739,6 +1743,23 @@ fn demo_hint_line(value: i32) -> Option<&'static str> {
         104 => "Demo: press E to open the inventory",
         _ => return None,
     })
+}
+
+/// `FireworkRocketEntity`'s explode broadcast status
+/// (`level.broadcastEntityEvent(this, (byte) 17)` in `cnk.v()`).
+pub const FIREWORK_EXPLODE_STATUS: i8 = 17;
+
+/// `FireworkParticles.Starter.isFarAwayFromCamera` (`gbx$e.c()Z`):
+/// `camera.distanceToSqr(x, y, z) >= 256.0`, i.e. 16 blocks.
+fn firework_is_far(camera: Option<[f64; 3]>, pos: [f64; 3]) -> bool {
+    let Some(camera) = camera else {
+        return false;
+    };
+    let squared: f64 = (0..3)
+        .map(|axis| pos[axis] - camera[axis])
+        .map(|delta| delta * delta)
+        .sum();
+    squared >= FAR_BLAST_DISTANCE_SQUARED
 }
 
 /// `level_event` id → `(sound name, source category, volume, pitch)` —
@@ -4107,6 +4128,7 @@ impl LiveSession {
             Self::with_channels_and_sink(incoming, outgoing, AudioSinkKind::Auto, paths);
         session.client_view_distance = view_distance;
         session.adopt_installed_item_use_facts();
+        session.adopt_installed_firework_facts();
         session
     }
 
@@ -5738,6 +5760,148 @@ impl LiveSession {
                 .wrapping_mul(0x9e37_79b9_7f4a_7c15)
     }
 
+    /// `FireworkRocketEntity.handleEntityEvent((byte) 17)` on the client:
+    /// `level.createFireworks(x, y, z, xd, yd, zd, getExplosions())`.
+    ///
+    /// The rocket's explosion list lives in the `minecraft:fireworks` component
+    /// of its item (`FireworkRocketEntity.getItem()`, tracked at metadata index
+    /// 8); an empty list is vanilla's cloud branch — `random.nextInt(3) + 2`
+    /// zero-velocity `CLOUD` puffs instead of a starter.
+    fn spawn_firework_explosion(&mut self, eid: i32) {
+        let Some(entity) = self.world.entities.get(&eid).cloned() else {
+            return;
+        };
+        if protocol_767_entity_name(entity.entity_type) != Some("minecraft:firework_rocket") {
+            return;
+        }
+        let pos = entity.pos;
+        let vel = entity.vel;
+        let explosions = self.firework_explosions(eid);
+        let seed = self.next_particle_seed(pos);
+        if explosions.is_empty() {
+            let mut rng = FireworkRng::new(seed);
+            for index in 0..(2 + rng.next_int(2)) {
+                let velocity = [
+                    rng.next_gaussian() * 0.05,
+                    0.005,
+                    rng.next_gaussian() * 0.05,
+                ];
+                self.vanilla_particles.spawn_protocol(
+                    VanillaParticleKind::Cloud.protocol_id(),
+                    pos.map(|value| value as f32),
+                    velocity.map(|value| value as f32),
+                    seed ^ (u64::from(index) << 47),
+                    VanillaParticlePayload::None,
+                );
+            }
+            return;
+        }
+        self.vanilla_particles
+            .spawn_firework_starter(pos, vel, explosions, seed);
+    }
+
+    /// The rocket item's `minecraft:fireworks` explosion list, decoded through
+    /// the verified component table by registry name (no hardcoded component
+    /// id). A stack without the component, or a payload the verified decoder
+    /// refuses, yields no explosions — the cloud branch.
+    fn firework_explosions(&self, eid: i32) -> Vec<FireworkExplosion> {
+        let Some(stack) = self
+            .entity_metadata
+            .get(&eid)
+            .and_then(|meta| meta.item_stack.as_ref())
+        else {
+            return Vec::new();
+        };
+        let Some(VerifiedComponent::Fireworks { explosions, .. }) =
+            crate::window::decode_stack_component(stack, "minecraft:fireworks")
+        else {
+            return Vec::new();
+        };
+        explosions
+            .iter()
+            .map(|explosion| FireworkExplosion {
+                shape: i32::from(explosion.shape),
+                colors: explosion.colors.clone(),
+                fade_colors: explosion.fade_colors.clone(),
+                trail: explosion.trail,
+                flicker: explosion.twinkle,
+            })
+            .collect()
+    }
+
+    /// `FireworkRocketEntity.tick()`'s client branch: one `firework` spark at
+    /// every live rocket each tick, handed to the particle store so the level
+    /// owns the spawn exactly like `level.addParticle` does in vanilla.
+    fn queue_firework_rocket_trails(&mut self) {
+        let rockets: Vec<([f64; 3], [f64; 3])> = self
+            .world
+            .entities
+            .values()
+            .filter(|entity| {
+                protocol_767_entity_name(entity.entity_type) == Some("minecraft:firework_rocket")
+            })
+            .map(|entity| (entity.pos, entity.vel))
+            .collect();
+        for (pos, vel) in rockets {
+            let seed = self.next_particle_seed(pos);
+            self.vanilla_particles
+                .queue_firework_rocket_trail(pos, vel, seed);
+        }
+    }
+
+    /// Play this tick's firework sounds.
+    ///
+    /// The starter produces cues instead of touching audio, so the far/near
+    /// variant is resolved here against the local camera — the distance test
+    /// vanilla performs inside `FireworkParticles.Starter.isFarAwayFromCamera`.
+    fn play_firework_cues(&mut self) {
+        let cues = self.vanilla_particles.drain_firework_cues();
+        if cues.is_empty() {
+            return;
+        }
+        let anchor = self.firework_camera_anchor();
+        for cue in cues {
+            let (name, volume, pitch, pos) = match cue {
+                FireworkCue::Blast { pos, big, pitch } => {
+                    let far = firework_is_far(anchor, pos);
+                    let name = match (big, far) {
+                        // `SoundEvents.FIREWORK_ROCKET_{LARGE_,}{BLAST,}_FAR`
+                        // (`avp.iL`..`avp.iO`).
+                        (true, true) => "minecraft:entity.firework_rocket.large_blast_far",
+                        (true, false) => "minecraft:entity.firework_rocket.large_blast",
+                        (false, true) => "minecraft:entity.firework_rocket.blast_far",
+                        (false, false) => "minecraft:entity.firework_rocket.blast",
+                    };
+                    (name, 20.0, pitch, pos)
+                }
+                FireworkCue::Twinkle { pos, pitch } => {
+                    let far = firework_is_far(anchor, pos);
+                    // `SoundEvents.FIREWORK_ROCKET_TWINKLE{,_FAR}` (`avp.iR`/`iS`).
+                    let name = if far {
+                        "minecraft:entity.firework_rocket.twinkle_far"
+                    } else {
+                        "minecraft:entity.firework_rocket.twinkle"
+                    };
+                    (name, 20.0, pitch, pos)
+                }
+            };
+            // `SoundSource.AMBIENT` (`avq.i`, ordinal 8).
+            self.emit_effect_sound(name, 8, volume, pitch, pos.map(|value| value as f32));
+        }
+    }
+
+    /// The local camera the firework distance test measures from: the frame's
+    /// installed eye origin, or the player pose's eye before the window has
+    /// installed one (`None` only in tests, which reads as "near" — the louder
+    /// in-range variant).
+    fn firework_camera_anchor(&self) -> Option<[f64; 3]> {
+        if let Some(pose) = self.render_frame_pose {
+            return Some(pose.eye);
+        }
+        self.pose
+            .map(|pose| [pose.feet[0], pose.feet[1] + 1.62, pose.feet[2]])
+    }
+
     /// Tick the client-side entities and spawn what their own `tick()`
     /// reaches the level for.
     ///
@@ -5905,7 +6069,8 @@ impl LiveSession {
                 || !self.nature_ambience.particles().is_empty();
             let tactile_active =
                 self.tactile_sim.config().preset.is_active() || !self.tactile_sim.is_empty();
-            let particles_active = !self.vanilla_particles.is_empty();
+            let particles_active = !self.vanilla_particles.is_empty()
+                || !self.vanilla_particles.firework().is_empty();
             for _ in 0..elapsed_ticks.min(4) {
                 // Time each client sim-tick step so the Compact Debug HUD's MSPT/TPS
                 // segments get a live reading — `FrameTimingStats::push_tick`
@@ -5918,12 +6083,19 @@ impl LiveSession {
                 if tactile_active {
                     self.tactile_sim.step(0.05);
                 }
+                // `FireworkRocketEntity.tick()`'s own `addParticle(FIREWORK,
+                // ...)` trail, queued before the step so the spark lands on the
+                // same 20 Hz tick the rocket ticked on.
+                self.queue_firework_rocket_trails();
                 // Particles advance on the fixed 20 Hz clock, like vanilla's
                 // `ParticleEngine.tick`, not on the frame delta. Terrain
                 // debris clips against the level's collision shapes
                 // (`CollisionGetter.getBlockCollisions(null, sweep)`), which
                 // is what stops a broken block's shards at the floor.
-                if particles_active {
+                // A rocket's queued trail makes the store non-empty even when
+                // it held nothing at the top of the frame, so the gate re-checks
+                // it instead of skipping the step that would consume it.
+                if particles_active || !self.vanilla_particles.firework().is_empty() {
                     let world = &self.world;
                     self.vanilla_particles.step_with_collision(0.05, |sweep| {
                         world
@@ -5945,6 +6117,9 @@ impl LiveSession {
                 // level through `level.addParticle(SMOKE, x, y + 0.5, z, 0, 0, 0)`
                 // while the fuse it just decremented stays positive.
                 self.emit_primed_tnt_fuse_smoke();
+                // The starters and the trail sparks the step just produced only
+                // become sounds once the mixer has them.
+                self.play_firework_cues();
                 self.frame_timings.push_tick(tick_start.elapsed());
             }
             self.world
@@ -7330,6 +7505,30 @@ impl LiveSession {
                 visual_facts::unavailable_reason().unwrap_or("no graphics-facts artifact")
             ),
         }
+    }
+
+    /// Install the generated `FireworkExplosion$Shape` facts.
+    ///
+    /// Same adoption contract as [`Self::adopt_installed_item_use_facts`]: the
+    /// artifact is parsed once per process and every session shares it. Without
+    /// it no explosion can spawn a shape, and the missing-fact path is reported
+    /// rather than replaced by an invented table.
+    pub fn adopt_installed_firework_facts(&mut self) {
+        let Some(facts) = visual_facts::active() else {
+            eprintln!(
+                "megu-client firework facts: unavailable ({}); firework explosions \
+                 spawn no shape",
+                visual_facts::unavailable_reason().unwrap_or("no graphics-facts artifact")
+            );
+            return;
+        };
+        self.vanilla_particles
+            .set_firework_facts(facts.firework().clone());
+        eprintln!(
+            "megu-client firework facts: {} ({} explosion shapes)",
+            facts.source().path.display(),
+            facts.firework().len()
+        );
     }
 
     /// `Item.getUseAnimation` for `name`, as the hand pose it drives.
@@ -10354,6 +10553,12 @@ impl LiveSession {
             PlayEvent::EntityEvent { eid, status } if Some(eid) == self.player_entity_id && (24..=28).contains(&status) => {
                 self.permission_level = (status - 24) as u8;
             }
+            // `FireworkRocketEntity.handleEntityEvent((byte) 17)`
+            // (`cnk.b(B)V`): the server's explode broadcast is the client's only
+            // trigger for `ClientLevel.createFireworks`.
+            PlayEvent::EntityEvent { eid, status } if status == FIREWORK_EXPLODE_STATUS => {
+                self.spawn_firework_explosion(eid);
+            }
             PlayEvent::TabList { .. } => {
                 self.sync_hud_tab_list();
                 self.bump_hud_revision();
@@ -10923,6 +11128,18 @@ impl LiveSession {
                         let _ = self.world.animations.bind_entity(eid, cem_name);
                         self.entity_rigs.insert(eid, spec);
                     }
+                }
+                // `FireworkRocketEntity.tick()` at `life == 0` plays
+                // `SoundEvents.FIREWORK_ROCKET_LAUNCH` (volume 3, pitch 1) once
+                // per rocket, so the entity's own spawn is the trigger.
+                if protocol_767_entity_name(entity_type) == Some("minecraft:firework_rocket") {
+                    self.emit_effect_sound(
+                        "minecraft:entity.firework_rocket.launch",
+                        8,
+                        3.0,
+                        1.0,
+                        [x as f32, y as f32, z as f32],
+                    );
                 }
             }
             PlayEvent::RemoveEntities { eids } => {

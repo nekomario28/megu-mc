@@ -84,13 +84,15 @@ fn sentinel_artifact() -> String {
          \"derivation\":{{\"dyes\":\"bytecode\",\"mob_effects\":\"bytecode\",\
          \"dyed_entity_textures\":\"resource\",\"redstone_wire_tint\":\"bytecode\",\
          \"block_tint_providers\":\"bytecode\",\"item_use\":\"bytecode\",\
-         \"crossbow_charge_enchantments\":\"resource\",\"model_materials\":\"bytecode\"}},\
+         \"crossbow_charge_enchantments\":\"resource\",\"model_materials\":\"bytecode\",
+         \"firework\":\"bytecode\"}},\
          \"dyes\":{{\"order\":[],\"entries\":[{}]}},\
          \"mob_effects\":{{\"entries\":[{}]}},\
          \"dyed_entity_textures\":{{\"bed\":{{\"pattern\":\"entity/bed/{{dye}}\",\"by_dye\":{{{}}}}},\
          \"shulker\":{{\"pattern\":\"entity/shulker/shulker_{{dye}}\",\"by_dye\":{{{}}}}}}},\
          \"redstone_wire_tint\":{{\"rgb\":[{}]}},\
-         \"model_materials\":{{\"sentry_fire_0\":{{\"atlas\":\"sentry:atlas\",\"sprite\":\"sentry/fire_0\"}}}},\
+         \"model_materials\":{{\"sentry_fire_0\":{{\"atlas\":\"sentry:atlas\",\"sprite\":\"sentry/fire_0\"}}}},
+         \"firework\":{{\"shapes\":[{{\"id\":0,\"name\":\"sentry_ball\",\"spawn\":\"ball\",\"radius\":0.25,\"steps\":2}}]}},\
          \"block_tint_providers\":[\
          {{\"blocks\":[\"sentry_grass\"],\"kinds\":[\"grass\",\"grass_constant\"],\"constants\":[],\"tint_index_gate\":false,\"returns_missing\":false}},\
          {{\"blocks\":[\"sentry_const\"],\"kinds\":[\"constant\"],\"constants\":[\"#FF0A0B0C\"],\"tint_index_gate\":false,\"returns_missing\":false}},\
@@ -186,6 +188,21 @@ fn block_tint_and_wire_colours_come_from_the_artifact() {
     // Constant lane: the lambda's own integer, and no colormap override.
     assert_eq!(table.mesh_block(17).tint, 0x0A0B0C);
     assert_eq!(table.biome_tint_kind(17), None);
+
+    // The firework shape table is the artifact's too: the sentinel shape is the
+    // only one, and it keeps the radius/steps the generator read out of
+    // `FireworkParticles$Starter.tick`.
+    let firework = facts.firework();
+    assert_eq!(firework.len(), 1);
+    let shape = firework.shape(0).expect("sentry shape");
+    assert_eq!(shape.name, "sentry_ball");
+    assert_eq!(
+        shape.spawn,
+        megu_client_mesh::firework_particles::FireworkShapeSpawn::Ball {
+            radius: 0.25,
+            steps: 2,
+        }
+    );
 
     let _ = std::fs::remove_dir_all(&root);
 }

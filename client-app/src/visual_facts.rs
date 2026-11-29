@@ -22,6 +22,9 @@
 //!   class override, and the items whose duration is stack component data
 //! - `crossbow_charge_enchantments` — the `minecraft:crossbow_charge_time`
 //!   effects that define `CrossbowItem.getChargeDuration`'s Quick Charge curve
+//! - `firework` — `FireworkExplosion$Shape` ids/names and the per-shape
+//!   `createParticle*` arguments the starter dispatches, including the star and
+//!   creeper outline tables
 //!
 //! A consumer that cannot read a fact renders the documented no-fact path
 //! (untinted, unnamed, no icon). There is no approximate stand-in: the whole
@@ -32,6 +35,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use megu_client_mesh::firework_particles::{FireworkFacts, FireworkShape, FireworkShapeSpawn};
 use megu_core::json::{parse_json_with_limits, JsonLimits, JsonValue};
 
 /// Artifact file name, inside the host's `assets/` directory.
@@ -53,7 +57,7 @@ pub const CLIENT_JAR_SHA1: &str = "30c73b1c5da787909b2f73340419fdf13b9def88";
 /// Generator epoch this reader understands. The extractor bumps it when a
 /// section's shape changes, so an artifact from another epoch fails closed
 /// instead of being misread.
-pub const SUPPORTED_EXTRACTOR_VERSION: u64 = 3;
+pub const SUPPORTED_EXTRACTOR_VERSION: u64 = 4;
 /// The enchantment effect component that rewrites the crossbow charge time.
 const CROSSBOW_CHARGE_EFFECT: &str = "minecraft:crossbow_charge_time";
 
@@ -475,6 +479,7 @@ pub struct VisualFacts {
     tint_by_block: BTreeMap<String, usize>,
     item_use: ItemUseFacts,
     model_materials: BTreeMap<String, ModelMaterial>,
+    firework: FireworkFacts,
 }
 
 impl VisualFacts {
@@ -542,6 +547,7 @@ impl VisualFacts {
             "item_use",
             "crossbow_charge_enchantments",
             "model_materials",
+            "firework",
         ] {
             let named = derivation.iter().any(|(name, value)| {
                 name == section && value.as_str().is_some_and(|tier| !tier.is_empty())
@@ -567,6 +573,7 @@ impl VisualFacts {
             root.get("crossbow_charge_enchantments").unwrap(),
         )?;
         let model_materials = parse_model_materials(root.get("model_materials").unwrap())?;
+        let firework = parse_firework(root.get("firework").unwrap())?;
         Ok(Self {
             source,
             dyes,
@@ -579,6 +586,7 @@ impl VisualFacts {
             tint_by_block,
             item_use,
             model_materials,
+            firework,
         })
     }
 
@@ -704,6 +712,12 @@ impl VisualFacts {
         self.model_materials.get(name)
     }
 
+    /// `FireworkExplosion$Shape` table: ids, serialized names and each shape's
+    /// spawn parameters, as `FireworkParticles$Starter.tick` dispatches them.
+    pub fn firework(&self) -> &FireworkFacts {
+        &self.firework
+    }
+
     /// Every `ModelBakery` material the artifact carries.
     pub fn model_materials(&self) -> impl Iterator<Item = (&str, &ModelMaterial)> {
         self.model_materials
@@ -743,6 +757,20 @@ fn float(root: &JsonValue, key: &str) -> Result<f32, FactsError> {
         return Err(FactsError::new(format!("{key} is not finite")));
     }
     Ok(value as f32)
+}
+
+/// [`float`] without the single-precision narrowing: the firework outlines and
+/// their scales are `double[][]` in the jar, and rounding them to `f32` here
+/// would move every star point.
+fn double(root: &JsonValue, key: &str) -> Result<f64, FactsError> {
+    let value = root
+        .get(key)
+        .and_then(JsonValue::as_f64)
+        .ok_or_else(|| FactsError::new(format!("{key} is not a number")))?;
+    if !value.is_finite() {
+        return Err(FactsError::new(format!("{key} is not finite")));
+    }
+    Ok(value)
 }
 
 fn hex_color(text: &str, what: &str) -> Result<u32, FactsError> {
@@ -883,6 +911,83 @@ fn parse_model_materials(
         return Err(FactsError::new("model_materials: no entries"));
     }
     Ok(out)
+}
+
+fn parse_firework(section: &JsonValue) -> Result<FireworkFacts, FactsError> {
+    let shapes = section
+        .get("shapes")
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| FactsError::new("firework: no shapes array"))?;
+    let mut parsed = Vec::with_capacity(shapes.len());
+    for entry in shapes {
+        let id = entry
+            .get("id")
+            .and_then(JsonValue::as_i64)
+            .ok_or_else(|| FactsError::new("firework: a shape carries no id"))?;
+        let name = string(entry, "name")?.to_owned();
+        let spawn = match string(entry, "spawn")? {
+            "ball" => FireworkShapeSpawn::Ball {
+                radius: double(entry, "radius")?,
+                steps: i32::try_from(
+                    entry
+                        .get("steps")
+                        .and_then(JsonValue::as_i64)
+                        .ok_or_else(|| FactsError::new("firework: ball without steps"))?,
+                )
+                .map_err(|_| FactsError::new("firework: ball steps out of range"))?,
+            },
+            "shape" => {
+                let coords = entry
+                    .get("coords")
+                    .and_then(JsonValue::as_array)
+                    .ok_or_else(|| {
+                        FactsError::new(format!("firework: shape {name} has no outline"))
+                    })?;
+                let mut points = Vec::with_capacity(coords.len());
+                for point in coords {
+                    let pair = point.as_array().ok_or_else(|| {
+                        FactsError::new(format!("firework: shape {name} has a non-pair point"))
+                    })?;
+                    if pair.len() != 2 {
+                        return Err(FactsError::new(format!(
+                            "firework: shape {name} has a point with {} coordinates",
+                            pair.len()
+                        )));
+                    }
+                    let values: Vec<f64> = pair.iter().filter_map(JsonValue::as_f64).collect();
+                    if values.len() != 2 {
+                        return Err(FactsError::new(format!(
+                            "firework: shape {name} has a non-numeric point"
+                        )));
+                    }
+                    points.push([values[0], values[1]]);
+                }
+                FireworkShapeSpawn::Shape {
+                    scale: double(entry, "scale")?,
+                    coords: points,
+                    mirror: entry
+                        .get("mirror")
+                        .and_then(JsonValue::as_bool)
+                        .unwrap_or(false),
+                }
+            }
+            "burst" => FireworkShapeSpawn::Burst,
+            other => {
+                return Err(FactsError::new(format!(
+                    "firework: shape {name} has unknown spawn family {other:?}"
+                )))
+            }
+        };
+        parsed.push(FireworkShape {
+            id: i32::try_from(id)
+                .map_err(|_| FactsError::new("firework: shape id out of range"))?,
+            name,
+            spawn,
+        });
+    }
+    FireworkFacts::new(parsed).ok_or_else(|| {
+        FactsError::new("firework: the shape table is empty, duplicated or degenerate")
+    })
 }
 
 fn parse_wire(section: &JsonValue) -> Result<[u32; 16], FactsError> {
@@ -1322,14 +1427,15 @@ pub(crate) mod test_fixture {
          \"derivation\":{{\"dyes\":\"bytecode\",\"mob_effects\":\"bytecode\",\
          \"dyed_entity_textures\":\"resource\",\"redstone_wire_tint\":\"bytecode\",\
          \"block_tint_providers\":\"bytecode\",\"item_use\":\"bytecode\",\
-         \"crossbow_charge_enchantments\":\"resource\"}},\
-         \"block_tint_providers\":\"bytecode\",\"model_materials\":\"bytecode\"}},\
+         \"crossbow_charge_enchantments\":\"resource\",\
+         \"model_materials\":\"bytecode\",\"firework\":\"bytecode\"}},\
          \"dyes\":{{\"order\":[],\"entries\":[{}]}},\
          \"mob_effects\":{{\"entries\":[{}]}},\
          \"dyed_entity_textures\":{{\"bed\":{{\"pattern\":\"entity/bed/{{dye}}\",\"by_dye\":{{{}}}}},\
          \"shulker\":{{\"pattern\":\"entity/shulker/shulker_{{dye}}\",\"by_dye\":{{{}}}}}}},\
          \"redstone_wire_tint\":{{\"rgb\":[{}]}},\
          \"model_materials\":{{\"sentry_fire_0\":{{\"atlas\":\"sentry:atlas\",\"sprite\":\"sentry/fire_0\"}}}},\
+         \"firework\":{{\"shapes\":[{{\"id\":0,\"name\":\"sentry_ball\",\"spawn\":\"ball\",\"radius\":0.25,\"steps\":2}}]}},\
          \"block_tint_providers\":[\
          {{\"blocks\":[\"test_grass\",\"test_fern\"],\"kinds\":[\"grass\",\"grass_constant\"],\"constants\":[],\"tint_index_gate\":false,\"returns_missing\":false}},\
          {{\"blocks\":[\"test_lily\"],\"kinds\":[\"constant\"],\"constants\":[\"#FF71C35C\",\"#FF208030\"],\"tint_index_gate\":false,\"returns_missing\":false}},\
@@ -1419,6 +1525,26 @@ mod tests {
             "\"sprite_unused\":\"sentry/fire_0\"",
         );
         assert!(VisualFacts::parse(&stripped, Path::new("x")).is_err());
+    }
+
+    #[test]
+    fn firework_shapes_read_the_artifact() {
+        let facts = parsed();
+        let shape = facts.firework().shape(0).expect("sentinel shape");
+        assert_eq!(shape.name, "sentry_ball");
+        assert_eq!(
+            shape.spawn,
+            FireworkShapeSpawn::Ball {
+                radius: 0.25,
+                steps: 2,
+            }
+        );
+        assert_eq!(facts.firework().len(), 1);
+        // The section is required too: a document that does not name
+        // `firework` is a different artifact, not one whose explosions fall
+        // back to a hand-written shape table.
+        let unnamed = artifact().replace("\\\"firework\\\":\\\"bytecode\\\",", "");
+        assert!(VisualFacts::parse(&unnamed, Path::new("x")).is_err());
     }
 
     #[test]

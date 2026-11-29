@@ -99,7 +99,11 @@ const REMAINING_SECTIONS: &str = r##",
   "block_tint_providers": [
     {"blocks": ["sentry_grass"], "kinds": ["grass"], "constants": [],
      "tint_index_gate": false, "returns_missing": false}
-  ],"##;
+  ],
+  "model_materials": {"sentry_fire_0": {"atlas": "sentry:atlas", "sprite": "sentry/fire_0"}},
+  "firework": {"shapes": [
+    {"id": 0, "name": "small_ball", "spawn": "ball", "radius": 0.25, "steps": 2}
+  ]},"##;
 
 /// A whole artifact document with the two sections above, and the pinned header
 /// the reader demands.
@@ -110,7 +114,8 @@ fn artifact() -> String {
   "derivation":{{"dyes":"bytecode","mob_effects":"bytecode",
   "dyed_entity_textures":"resource","redstone_wire_tint":"bytecode",
   "block_tint_providers":"bytecode","item_use":"bytecode",
-  "crossbow_charge_enchantments":"resource"}}{remaining}{item_use}}}"#,
+  "crossbow_charge_enchantments":"resource",
+  "model_materials":"bytecode","firework":"bytecode"}}{remaining}{item_use}}}"#,
         format = megu_client::visual_facts::SUPPORTED_FORMAT,
         minecraft = megu_client::visual_facts::MINECRAFT,
         jar_sha1 = megu_client::visual_facts::CLIENT_JAR_SHA1,
