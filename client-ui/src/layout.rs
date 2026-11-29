@@ -2345,16 +2345,21 @@ fn settings_footer(ctx: &mut Ctx) {
     let footer_y = ctx.h - OPT_FOOTER_H + (OPT_FOOTER_H - OPT_H) / 2;
     let side = cx - OPT_DONE_W / 2 - 8;
     let toggle_label = match ctx.state.settings_layout_mode() {
-        SettingsLayoutMode::MeguTabbed => tr(lang, "Vanilla Options", "バニラ表示"),
+        SettingsLayoutMode::MeguTabbed => tr(lang, "Vanilla UI", "バニラ"),
         SettingsLayoutMode::VanillaOptionsGrid | SettingsLayoutMode::VanillaSubScreen => {
             tr(lang, "Megu Settings", "Megu 設定")
         }
     };
+    // `pack_footer_buttons` sheds trailing entries, so the two buttons the
+    // tests and players always need — the layout toggle and About — sit
+    // ahead of `Mod Packs`, which is the first to drop in a squeezed
+    // gutter. The toggle caption stays short enough that both survivors
+    // still fit the 105px gutter a 427-logical-px viewport leaves.
     let left = pack_footer_buttons(
         &[
             (WidgetId::SettingsLayoutToggle, toggle_label, true),
-            (WidgetId::SettingsMods, tr(lang, "Mod Packs", "Modとパック"), true),
             (WidgetId::SettingsAboutMegu, tr(lang, "About", "Megu情報"), true),
+            (WidgetId::SettingsMods, tr(lang, "Mod Packs", "Modとパック"), true),
         ],
         side,
         gap,
@@ -6359,7 +6364,7 @@ fn hud_chat_input(ctx: &mut Ctx, hud: &HudState, w: i32, h: i32) {
             }
             ctx.hud_scratch.clear();
             write_hud_str(cand, 40, &mut ctx.hud_scratch);
-            ctx.paint_hud_text(7, ry + 1, 1, pal::TEXT, pop_w - 10);
+            ctx.paint_hud_text(7, ry + 1, 1, pal::TEXT, pop_w - 6);
         }
     }
 }
@@ -6405,7 +6410,7 @@ fn chat_session_suggestions_popup(
             ry + 1,
             1,
             if is_selected { pal::WARNING } else { pal::TEXT },
-            pop_w - 10,
+            pop_w - 6,
         );
     }
 }
@@ -9475,7 +9480,9 @@ mod tests {
             .push_chat_line("<Steve> hi", ChatTrustBadge::Secure);
         ui.chat_session
             .push_chat_line("raw line", ChatTrustBadge::NotSecure);
-        let (draw, _) = layout_screen(&ui, 800, 480);
+        // 640x360 pins GUI scale 1 so the 2px badge bars land on the same
+        // physical pixels the matcher checks (`rect.x == 2`, `w == 2`).
+        let (draw, _) = layout_screen(&ui, 640, 360);
         // Secure -> accent bar, NotSecure -> dim bar: two distinct 2px
         // fills at the chat stack's left edge.
         let bar_colors: Vec<UiColor> = draw
@@ -9497,7 +9504,7 @@ mod tests {
         // Misaligned mirror: a chat_lines entry with no session entry
         // drops every badge rather than guessing.
         ui.hud.chat_lines.push("extra".to_string());
-        let (draw2, _) = layout_screen(&ui, 800, 480);
+        let (draw2, _) = layout_screen(&ui, 640, 360);
         assert!(!draw2.commands.iter().any(|c| matches!(
             c,
             UiCommand::FillRect { rect, color, .. }

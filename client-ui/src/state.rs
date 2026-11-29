@@ -149,10 +149,10 @@ impl SettingsTab {
     pub fn label(self, lang: UiLang) -> &'static str {
         match self {
             Self::Video => tr(lang, "Video", "ビデオ"),
-            Self::Audio => tr(lang, "Audio", "オーディオ"),
+            Self::Audio => tr(lang, "Audio", "サウンド"),
             Self::Shaders => tr(lang, "Shaders", "シェーダー"),
             Self::Qol => tr(lang, "QoL", "QoL"),
-            Self::FairPlay => tr(lang, "Fair-Play", "フェアプレイ"),
+            Self::FairPlay => tr(lang, "Fair-Play", "公平"),
             Self::Language => tr(lang, "Language", "言語"),
             Self::Controls => tr(lang, "Controls", "操作設定"),
         }
@@ -2952,8 +2952,8 @@ pub enum WidgetId {
     /// which hosts every non-vanilla setting (MeguNatural style,
     /// shaderpacks, spatial audio, QoL, fair-play, custom framerate).
     SettingsMeguSettings,
-    /// Footer button on Megu's extras screen: `Vanilla Options` /
-    /// `バニラ表示` returns to the vanilla options grid
+    /// Footer button on Megu's extras screen: `Vanilla UI` / `バニラ`
+    /// returns to the vanilla options grid
     /// ([`SettingsLayoutMode::VanillaOptionsGrid`]).
     SettingsLayoutToggle,
     // Settings session toolbar (mistake-proof undo/redo/discard/reset)
@@ -4096,10 +4096,14 @@ impl UiState {
     /// Inputs for the vanilla `GameRenderer.processBlurEffect` decision,
     /// as `(menu_screen_open, menu_background_blurriness)`:
     ///
-    /// * `menu_screen_open` is `true` while any non-HUD screen (or an
-    ///   open modal over one) owns the frame — the in-game HUD, chat
-    ///   input and overlays never blur, matching vanilla where blur only
-    ///   runs behind `Screen`s.
+    /// * `menu_screen_open` mirrors vanilla's per-screen
+    ///   `Screen.renderBackground` → `applyBlur` gate: every menu screen
+    ///   blurs behind its background except [`Screen::Title`] (the
+    ///   panorama paints directly, no `renderBackground` blur), the
+    ///   in-game HUD (no `Screen` owns the frame at all) and
+    ///   [`Screen::Death`] (a flat gradient, like vanilla
+    ///   `DeathScreen`). An open modal always counts — its own
+    ///   `renderBackground` applies the blur even over the HUD.
     /// * the second element is the raw
     ///   [`VideoSettings::menu_background_blurriness`] option (`0..=10`);
     ///   the GPU side multiplies by zero-check / adapter scaling inside
@@ -4108,7 +4112,11 @@ impl UiState {
     /// `window.rs`/`renderer.rs` poll this once per frame and drive the
     /// `MenuBlur` pass set identically to vanilla.
     pub fn menu_blur_state(&self) -> (bool, u32) {
-        let menu_open = self.modal.is_some() || self.screen != Screen::InGameHud;
+        let menu_open = self.modal.is_some()
+            || !matches!(
+                self.screen,
+                Screen::Title | Screen::InGameHud | Screen::Death
+            );
         (menu_open, self.settings.video.menu_background_blurriness)
     }
 
