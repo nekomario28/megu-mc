@@ -525,7 +525,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         textureSample(tex, samp, in.uv + vec2<f32>( offset.x, -offset.y)) +
         textureSample(tex, samp, in.uv + vec2<f32>(-offset.x,  offset.y)) +
         textureSample(tex, samp, in.uv + vec2<f32>( offset.x,  offset.y));
-    return vec4<f32>(sum.rgb * 0.25, 1.0);
+    // Weighted contribution for additive pyramid accumulation (`mip[k] += 0.35 * up(mip[k+1])`),
+    // preserving tight near-source halos without flat wide-mip washout.
+    return vec4<f32>(sum.rgb * (0.25 * 0.35), 1.0);
 }
 "#);
 
@@ -851,10 +853,22 @@ impl HdrPostPipeline {
                 bind_group_layouts: &[Some(&kawase_layout)],
                 immediate_size: 0,
             });
-        let make_render_pipeline = |label: &str, source: &'static str, layout: &wgpu::PipelineLayout, format: wgpu::TextureFormat| {
+        let make_render_pipeline = |label: &str,
+                                    source: &'static str,
+                                    layout: &wgpu::PipelineLayout,
+                                    format: wgpu::TextureFormat,
+                                    additive: bool| {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
                 source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(source)),
+            });
+            let blend = additive.then_some(wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent::REPLACE,
             });
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
@@ -874,7 +888,7 @@ impl HdrPostPipeline {
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
-                        blend: None,
+                        blend,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                 }),
@@ -882,10 +896,20 @@ impl HdrPostPipeline {
                 cache: None,
             })
         };
-        let down_pipeline =
-            make_render_pipeline("hdr-kawase-downsample", KAWASE_DOWNSAMPLE_WGSL, &kawase_pipeline_layout, HDR_INPUT_FORMAT);
-        let up_pipeline =
-            make_render_pipeline("hdr-kawase-upsample", KAWASE_UPSAMPLE_WGSL, &kawase_pipeline_layout, HDR_INPUT_FORMAT);
+        let down_pipeline = make_render_pipeline(
+            "hdr-kawase-downsample",
+            KAWASE_DOWNSAMPLE_WGSL,
+            &kawase_pipeline_layout,
+            HDR_INPUT_FORMAT,
+            false,
+        );
+        let up_pipeline = make_render_pipeline(
+            "hdr-kawase-upsample",
+            KAWASE_UPSAMPLE_WGSL,
+            &kawase_pipeline_layout,
+            HDR_INPUT_FORMAT,
+            true,
+        );
 
         // Composite layout: uniform + two textures + sampler.
         let composite_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -908,6 +932,7 @@ impl HdrPostPipeline {
             HDR_COMPOSITE_WGSL,
             &composite_pipeline_layout,
             HDR_OUTPUT_FORMAT,
+            false,
         );
 
         // Histogram compute: uniform + non-filterable texture + storage bins.
@@ -1373,19 +1398,44 @@ impl HdrPostPipeline {
                 &targets.down_tail_bind_groups[i - 1],
             );
         }
-        // Upsample: pass i reads mips[4-i]; dst is mips[3-i] for i<4 else bloom_out.
+        // Upsample: pass i reads mips[4-i]; intermediate passes additively blend
+        // into mips[3-i] so tight near-source halos survive alongside wider mips;
+        // the final pass clears and writes into `bloom_out_view`.
         for i in 0..TONEMAP_BLOOM_MIP_COUNT {
-            let dst: &wgpu::TextureView = if i + 1 == TONEMAP_BLOOM_MIP_COUNT {
+            let is_final = i + 1 == TONEMAP_BLOOM_MIP_COUNT;
+            let dst: &wgpu::TextureView = if is_final {
                 &targets.bloom_out_view
             } else {
                 &targets.mip_views[TONEMAP_BLOOM_MIP_COUNT - 2 - i]
             };
-            self.encode_pass(
-                encoder,
-                &self.up_pipeline,
-                dst,
-                &targets.up_bind_groups[i],
-            );
+            if is_final {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("hdr-bloom-final-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: dst,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&self.up_pipeline);
+                pass.set_bind_group(0, &targets.up_bind_groups[i], &[]);
+                pass.draw(0..3, 0..1);
+            } else {
+                self.encode_pass(
+                    encoder,
+                    &self.up_pipeline,
+                    dst,
+                    &targets.up_bind_groups[i],
+                );
+            }
         }
     }
 
