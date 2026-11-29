@@ -549,9 +549,164 @@ fn extended_ber_classifier_covers_vanilla_registry_families() {
         assert_eq!(classify_vanilla_ber_extended(id), Some(kind), "{id}");
         let state = default_extended_ber_state(kind);
         assert_eq!(state.kind(), kind);
-        assert!(!build_extended_ber_mesh(kind, state).quads.is_empty());
+        if matches!(
+            kind,
+            VanillaBerExtendedKind::Lectern
+                | VanillaBerExtendedKind::Campfire
+                | VanillaBerExtendedKind::Beacon
+        ) {
+            // All three are state-gated in Vanilla: `LecternRenderer.render`
+            // returns before drawing when `HAS_BOOK` is false,
+            // `CampfireRenderer.render` draws only the slots of `Items`, and
+            // `BeaconRenderer.render` draws one beam per
+            // `BeaconBlockEntity` beam section, which an unpowered beacon has
+            // none of. The stateless template is therefore legitimately empty
+            // and the positive cases live in
+            // `ber_draws_only_what_the_block_model_does_not`.
+            continue;
+        }
+        assert!(
+            !build_extended_ber_mesh(kind, state).quads.is_empty(),
+            "{id}"
+        );
     }
     assert_eq!(classify_vanilla_ber_extended("minecraft:stone"), None);
+}
+
+/// A BER draws only the part its block model does not.
+///
+/// The jar is the contract, and both halves are checkable from it:
+///
+/// * `models/block/lectern.json` carries 3 elements and
+///   `LecternRenderer.render` (`ghk.a`) opens with
+///   `if (!state.getValue(LecternBlock.HAS_BOOK)) return;` before drawing the
+///   single `BookModel` with `EnchantTableRenderer.BOOK_LOCATION`.
+/// * `models/block/enchanting_table.json` carries 1 element and
+///   `EnchantTableRenderer.render` (`ghi.a`) draws the book at
+///   `translate(0.5, 0.75, 0.5)` + `Mth.sin(f * 0.1f) * 0.01f` and nothing
+///   else.
+/// * `models/block/beacon.json` carries 3 elements and `BeaconRenderer`
+///   draws only the beam, coloured by the packed rgb the block entity
+///   reports.
+/// * `models/block/template_campfire.json` carries 7 elements and
+///   `CampfireRenderer.render` (`ghe.a`) walks `Items` — four `ber_box`es and
+///   nothing else. A soul campfire is that same model with
+///   `fire`/`lit_log` swapped for `soul_fire`/`soul_lit_log`, so it has no
+///   renderer branch of its own.
+///
+/// Drawing the model-owned body here would put a second copy inside the jar
+/// model's own volume, and the depth winner would decide which one is seen.
+#[test]
+fn ber_draws_only_what_the_block_model_does_not() {
+    use megu_client_mesh::ber_instancing::{ber_packed_rgb, BER_PACKED_RGB_FLAG};
+
+    let tints = |kind: VanillaBerExtendedKind, state: VanillaBerExtendedState| -> Vec<i32> {
+        let mut ids: Vec<i32> = build_extended_ber_mesh(kind, state)
+            .quads
+            .iter()
+            .map(|quad| quad.tint_index)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    };
+
+    let book_only = vec![62, 63];
+    assert_eq!(
+        tints(
+            VanillaBerExtendedKind::Lectern,
+            VanillaBerExtendedState::Lectern {
+                has_book: true,
+                facing: VanillaBerFacing::South
+            }
+        ),
+        book_only,
+        "a lectern with a book emits the book and no base, column or desk"
+    );
+    assert!(
+        tints(
+            VanillaBerExtendedKind::Lectern,
+            VanillaBerExtendedState::Lectern {
+                has_book: false,
+                facing: VanillaBerFacing::South
+            }
+        )
+        .is_empty(),
+        "`LecternRenderer` returns before drawing when `HAS_BOOK` is false"
+    );
+
+    assert_eq!(
+        tints(
+            VanillaBerExtendedKind::EnchantingTable,
+            VanillaBerExtendedState::EnchantingTable {
+                facing_yaw: 0.0,
+                book_yaw_rad: 0.0,
+                page_open: 0.5
+            }
+        ),
+        vec![42, 43],
+        "an enchanting table emits the book and no table body"
+    );
+
+    let beam = tints(
+        VanillaBerExtendedKind::Beacon,
+        VanillaBerExtendedState::Beacon {
+            beam_height: 12.0,
+            active: true,
+            rgb: [1.0, 0.0, 0.0],
+            beam_yaw: 0.0,
+        },
+    );
+    assert!(
+        !beam.is_empty() && beam.iter().all(|id| id & BER_PACKED_RGB_FLAG != 0),
+        "an active beacon emits only the packed-colour beam, got {beam:?}"
+    );
+    assert_eq!(
+        beam,
+        vec![ber_packed_rgb([1.0, 0.0, 0.0])],
+        "the beam's material is the block entity's own colour word"
+    );
+    assert!(
+        tints(
+            VanillaBerExtendedKind::Beacon,
+            VanillaBerExtendedState::Beacon {
+                beam_height: 12.0,
+                active: false,
+                rgb: [1.0, 0.0, 0.0],
+                beam_yaw: 0.0
+            }
+        )
+        .is_empty(),
+        "an inactive beacon draws no beam and owns no base geometry"
+    );
+
+    for soul in [false, true] {
+        assert_eq!(
+            tints(
+                VanillaBerExtendedKind::Campfire,
+                VanillaBerExtendedState::Campfire {
+                    lit: true,
+                    item_count: 2,
+                    soul
+                }
+            ),
+            vec![55, 56],
+            "a campfire emits one box per held item; soul={soul} is a \
+             block-model texture swap, not a renderer branch"
+        );
+        assert!(
+            tints(
+                VanillaBerExtendedKind::Campfire,
+                VanillaBerExtendedState::Campfire {
+                    lit: true,
+                    item_count: 0,
+                    soul
+                }
+            )
+            .is_empty(),
+            "an empty campfire has no BER geometry; soul={soul}"
+        );
+    }
 }
 
 /// R-1: a catalogue mesh names a material per quad, and the ids must be the

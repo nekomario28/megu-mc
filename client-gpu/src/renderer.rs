@@ -5918,8 +5918,9 @@ mod entity_lighting_tests {
             1.0,
         );
         assert!(!geometry.vertices.is_empty());
-        // Only the beam quads carry the packed colour; the rest of the beacon
-        // family keeps its own tint.
+        // The beam is the beacon family's only BER geometry — its base, glass
+        // and cap are `models/block/beacon.json` — so every quad here carries
+        // the packed colour.
         let red: Vec<_> = geometry
             .vertices
             .chunks(4)

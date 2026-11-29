@@ -1587,9 +1587,11 @@ pub fn build_extended_ber_mesh(kind: VanillaBerExtendedKind, state: VanillaBerEx
             ber_orient(&mut mesh, facing);
         }
         VanillaBerExtendedState::EnchantingTable { facing_yaw, book_yaw_rad, page_open } => {
-            ber_box(&mut mesh, [0.10, 0.05, 0.10], [0.90, 0.20, 0.90], 40);
-            ber_box(&mut mesh, [0.17, 0.20, 0.17], [0.83, 0.66, 0.83], 41);
-            ber_box(&mut mesh, [0.20, 0.66, 0.20], [0.80, 0.72, 0.80], 40);
+            // `models/block/enchanting_table.json` owns the table: one
+            // `0..16 x 0..12 x 0..16` cube, baked for every state by
+            // `vanilla_block_models`. `EnchantTableRenderer.render` adds the
+            // book and nothing else, so drawing the base, column and top here
+            // would be a second copy inside the jar model's own volume.
             let mut book = ExtrudedMesh::new();
             let open = ber_unit(page_open);
             ber_box(&mut book, [0.28, 0.76, 0.38], [0.49, 0.80, 0.66], 42);
@@ -1601,10 +1603,9 @@ pub fn build_extended_ber_mesh(kind: VanillaBerExtendedKind, state: VanillaBerEx
             ber_rotate_y(&mut mesh, ber_yaw(facing_yaw));
         }
         VanillaBerExtendedState::Beacon { beam_height, active, rgb, beam_yaw } => {
-            ber_box(&mut mesh, [0.07, 0.04, 0.07], [0.93, 0.18, 0.93], 44);
-            ber_box(&mut mesh, [0.15, 0.18, 0.15], [0.85, 0.67, 0.85], 45);
-            ber_box(&mut mesh, [0.24, 0.67, 0.24], [0.76, 0.73, 0.76], 44);
-            ber_box(&mut mesh, [0.36, 0.29, 0.36], [0.64, 0.57, 0.64], 46);
+            // `models/block/beacon.json` owns the obsidian base, the glass
+            // column and the beacon cap. `BeaconRenderer.render` draws only
+            // the beam and its inner core.
             let height = if beam_height.is_nan() { 0.0 } else { beam_height.clamp(0.0, 384.0) };
             if active && height > 0.0 {
                 // `BeaconRenderer.renderBeaconBeam` colours the beam with the
@@ -1629,16 +1630,13 @@ pub fn build_extended_ber_mesh(kind: VanillaBerExtendedKind, state: VanillaBerEx
                 ber_part_y(&mut mesh, [0.47, 0.47, 0.20], [0.53, 0.53, 0.80], 49, yaw + offset);
             }
         }
-        VanillaBerExtendedState::Campfire { lit, item_count, soul } => {
-            for angle in [std::f32::consts::FRAC_PI_4, -std::f32::consts::FRAC_PI_4] {
-                ber_part_y(&mut mesh, [0.20, 0.08, 0.43], [0.80, 0.23, 0.57], 50, angle);
-            }
-            ber_box(&mut mesh, [0.23, 0.23, 0.23], [0.77, 0.29, 0.77], if soul { 52 } else { 51 });
-            if lit {
-                for (height, width) in [(0.53, 0.10), (0.76, 0.045)] {
-                    ber_box(&mut mesh, [0.5 - width, 0.29, 0.5 - width], [0.5 + width, height, 0.5 + width], if soul { 54 } else { 53 });
-                }
-            }
+        VanillaBerExtendedState::Campfire { item_count, .. } => {
+            // `models/block/template_campfire.json` owns the four logs, the
+            // ash base and the flame quad; a soul campfire is that same model
+            // with `fire`/`lit_log` swapped for `soul_fire`/`soul_lit_log`,
+            // not a renderer branch. `CampfireRenderer.render` walks `Items`
+            // and draws the four occupied slots, so the only BER-owned
+            // geometry here is the item row.
             for i in 0..usize::from(item_count.min(4)) {
                 let x = 0.28 + (i % 2) as f32 * 0.31;
                 let z = 0.28 + (i / 2) as f32 * 0.31;
@@ -1646,17 +1644,19 @@ pub fn build_extended_ber_mesh(kind: VanillaBerExtendedKind, state: VanillaBerEx
             }
         }
         VanillaBerExtendedState::Lectern { has_book, facing } => {
-            ber_box(&mut mesh, [0.22, 0.03, 0.22], [0.78, 0.14, 0.78], 60);
-            ber_box(&mut mesh, [0.41, 0.14, 0.41], [0.59, 0.64, 0.59], 61);
-            let mut desk = ExtrudedMesh::new();
-            ber_box(&mut desk, [0.20, 0.63, 0.23], [0.80, 0.70, 0.77], 60);
-            if has_book {
-                ber_box(&mut desk, [0.28, 0.70, 0.30], [0.49, 0.735, 0.70], 62);
-                ber_box(&mut desk, [0.51, 0.70, 0.30], [0.72, 0.735, 0.70], 62);
-                ber_box(&mut desk, [0.49, 0.70, 0.30], [0.51, 0.75, 0.70], 63);
+            // `LecternRenderer.render` returns before drawing when the block
+            // has no book, and the only thing it draws is the book model; the
+            // base, column and desk are `models/block/lectern.json`'s three
+            // elements, already baked for every state.
+            if !has_book {
+                return mesh;
             }
-            ber_rotate_x(&mut desk, -0.18, [0.5, 0.65, 0.5]);
-            mesh.append(&desk);
+            let mut book = ExtrudedMesh::new();
+            ber_box(&mut book, [0.28, 0.70, 0.30], [0.49, 0.735, 0.70], 62);
+            ber_box(&mut book, [0.51, 0.70, 0.30], [0.72, 0.735, 0.70], 62);
+            ber_box(&mut book, [0.49, 0.70, 0.30], [0.51, 0.75, 0.70], 63);
+            ber_rotate_x(&mut book, -0.18, [0.5, 0.65, 0.5]);
+            mesh.append(&book);
             ber_orient(&mut mesh, facing);
         }
         VanillaBerExtendedState::DecoratedPot { facing, wobble, sherds } => {
