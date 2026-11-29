@@ -17,6 +17,7 @@ use megu_core::dye_and_items::{EquipSlot, equip_slot};
 use megu_core::hash::crc32_ieee;
 
 use crate::player_skins::{ResolvedPlayerSkin, normalize_skin_to_64x64};
+use crate::vanilla_atlas_extras::VanillaAtlasExtras;
 use crate::vanilla_jar::{
     VanillaEntityTextureAtlas, ber_texture_path_for_name, entity_texture_path_for_id,
     load_vanilla_entity_atlas_from_jar_bytes,
@@ -168,12 +169,22 @@ impl EntityEquipmentSlots {
     /// Vanilla `EquipmentSlot` bitmask matching `EntityRigPose::armor_slots`
     /// (`ARMOR_SLOT_*` in `megu_client_mesh::entity_rig`): the slots
     /// `HumanoidArmorLayer.setPartVisibility` (`gol` 87-249) would paint for
-    /// the worn pieces. `0` when nothing is worn.
+    /// the worn pieces. Only wearable armor counts — the `*_helmet` /
+    /// `*_chestplate` / `*_leggings` / `*_boots` families. Non-armor
+    /// equippables share the wire slots (carved-pumpkin and mob-head gear
+    /// on head, the elytra on chest) but render through `CustomHeadLayer` /
+    /// `ElytraLayer`, never the armor shells, so they must not raise a bit.
+    /// `0` when nothing wearable is worn.
     pub fn armor_slot_mask(&self) -> u8 {
-        (u8::from(self.head.is_some()) * ARMOR_SLOT_HEAD)
-            | (u8::from(self.chest.is_some()) * ARMOR_SLOT_CHEST)
-            | (u8::from(self.legs.is_some()) * ARMOR_SLOT_LEGS)
-            | (u8::from(self.feet.is_some()) * ARMOR_SLOT_FEET)
+        let armor = |item: &Option<EquipmentItem>, suffix: &str| {
+            u8::from(item.as_ref().is_some_and(|item| {
+                normalize_token(&item.item_name).ends_with(suffix)
+            }))
+        };
+        (armor(&self.head, "_helmet") * ARMOR_SLOT_HEAD)
+            | (armor(&self.chest, "_chestplate") * ARMOR_SLOT_CHEST)
+            | (armor(&self.legs, "_leggings") * ARMOR_SLOT_LEGS)
+            | (armor(&self.feet, "_boots") * ARMOR_SLOT_FEET)
     }
 
     /// Vanilla `ElytraLayer.render`'s chest-slot predicate (`goe` 22-32):
@@ -278,34 +289,45 @@ pub struct RuntimeEntityAppearanceAtlas {
     composite_sources: BTreeMap<String, TexturePixels>,
     dynamic_players: BTreeMap<[u8; 16], DynamicPlayerAppearance>,
     texture_uvs: BTreeMap<String, [f32; 4]>,
+    /// `minecraft:painting_variant` registry asset ids in registry order —
+    /// the index a wire `PaintingVariant` id resolves through. Populated
+    /// from the jar's `data/minecraft/painting_variant/*.json` entries,
+    /// whose datapack path order is the registry order the synced
+    /// `minecraft:painting_variant` registry assigns ids by.
+    painting_variants: Vec<String>,
 }
 
 impl RuntimeEntityAppearanceAtlas {
     /// Build a unified atlas from the existing representative entity atlas and
     /// the complete official extras catalog.
     pub fn new(base_atlas: &VanillaEntityTextureAtlas, extras: &VanillaOfficialExtras) -> Self {
+        Self::new_with_atlas_extras(base_atlas, extras, None)
+    }
+
+    /// [`Self::new`] plus the shared atlas-extras loader that owns
+    /// `textures/painting/` pixels — `VanillaOfficialExtras` only decodes
+    /// `textures/entity/`, so painting variant sheets arrive through
+    /// [`VanillaAtlasExtras::texture`]. `None` keeps deterministic
+    /// placeholders for every painting sheet.
+    pub fn new_with_atlas_extras(
+        base_atlas: &VanillaEntityTextureAtlas,
+        extras: &VanillaOfficialExtras,
+        atlas_extras: Option<&VanillaAtlasExtras>,
+    ) -> Self {
         let direct_images = extract_base_images(base_atlas);
-        let direct_png_entries = direct_images
+        let direct_png_entries: BTreeMap<String, Vec<u8>> = direct_images
             .iter()
             .filter_map(|(path, image)| {
                 encode_png_rgba(image.width, image.height, &image.rgba)
                     .map(|png| (path.clone(), png))
             })
             .collect();
-        let mut composite_sources = official_composite_catalog(extras);
-        // Carrier slots are chosen among entity paths already represented in
-        // the extended catalog wherever possible. If a rarer base carrier is
-        // selected for a very large dynamic-skin workload, keep its original
-        // texture available inside that composite too.
-        for slot in carrier_slots() {
-            let key = canonical_key(slot.path);
-            if let std::collections::btree_map::Entry::Vacant(entry) = composite_sources.entry(key)
-            {
-                if let Some(image) = direct_images.get(slot.path) {
-                    entry.insert(image.clone());
-                }
-            }
-        }
+        let mut composite_sources = official_composite_catalog(extras, atlas_extras);
+        // Carrier slots are every entity path the extended catalog can
+        // preserve inside a composite bin — a selected slot's direct PNG is
+        // dropped from the zip, so only paths whose canonical key is packed
+        // into a composite may carry one.
+        let slots = dynamic_carrier_slots(&composite_sources);
         let mut out = Self {
             atlas: base_atlas.clone(),
             revision: 0,
@@ -314,6 +336,7 @@ impl RuntimeEntityAppearanceAtlas {
             composite_sources,
             dynamic_players: BTreeMap::new(),
             texture_uvs: BTreeMap::new(),
+            painting_variants: painting_variant_assets(extras),
         };
         out.rebuild_atlas();
         out
@@ -445,6 +468,25 @@ impl RuntimeEntityAppearanceAtlas {
             .and_then(|_| self.texture_uv(&dynamic_cape_key(uuid)))
     }
 
+    /// UV of the vanilla elytra layer sheet (`textures/entity/elytra.png`,
+    /// the texture `ElytraLayer` binds). The rig's wing boxes still sample
+    /// the procedural net until the port UV space can address a second
+    /// sheet; this is the resolved atlas fact for that consumer.
+    pub fn elytra_texture_uv(&self) -> Option<[f32; 4]> {
+        self.texture_uv("entity/elytra.png")
+    }
+
+    /// `minecraft:painting_variant` registry asset id for a wire
+    /// `PaintingVariant` id — the index into the synced registry the
+    /// metadata value carries. `None` when the jar catalog did not provide
+    /// the registry or the id is out of range.
+    pub fn painting_variant_name(&self, id: i32) -> Option<&str> {
+        usize::try_from(id)
+            .ok()
+            .and_then(|index| self.painting_variants.get(index))
+            .map(String::as_str)
+    }
+
     /// Resolve a complete entity appearance, including variant selection,
     /// state overlays, armor layers and player capes.
     pub fn resolve_entity(&self, query: &EntityAppearanceQuery<'_>) -> EntityVisualLayers {
@@ -527,8 +569,8 @@ impl RuntimeEntityAppearanceAtlas {
     }
 
     fn rebuild_atlas(&mut self) {
-        let packed = pack_composite_entries(&self.composite_sources);
-        let slots = carrier_slots();
+        let slots = dynamic_carrier_slots(&self.composite_sources);
+        let packed = pack_composite_entries(&self.composite_sources, slots.len());
         let used = packed.len().min(slots.len());
         let selected_paths: BTreeSet<&str> =
             slots.iter().take(used).map(|slot| slot.path).collect();
@@ -1058,6 +1100,13 @@ fn variant_base_key(query: &EntityAppearanceQuery<'_>, name: &str) -> Option<Str
             };
             format!("entity/{directory}/{wood}.png")
         }
+        // `PaintingVariant` metadata resolves through
+        // `RuntimeEntityAppearanceAtlas::painting_variant_name` to the
+        // variant's `asset_id`; the sheet is `textures/painting/<asset>.png`,
+        // outside the `entity/` tree the rest of this table addresses. An
+        // empty variant keeps the entity's registered base texture
+        // (`painting/kebab.png` in `ENTITY_TEXTURE_PATHS`).
+        "painting" if !variant.is_empty() => format!("painting/{variant}.png"),
         _ => return None,
     };
     Some(key)
@@ -1136,7 +1185,10 @@ fn extract_rect(atlas: &VanillaEntityTextureAtlas, uv: [f32; 4]) -> Option<Textu
     TexturePixels::new(w as u32, h as u32, rgba)
 }
 
-fn official_composite_catalog(extras: &VanillaOfficialExtras) -> BTreeMap<String, TexturePixels> {
+fn official_composite_catalog(
+    extras: &VanillaOfficialExtras,
+    atlas_extras: Option<&VanillaAtlasExtras>,
+) -> BTreeMap<String, TexturePixels> {
     let mut out = BTreeMap::new();
     for name in SKIN_NAMES {
         for slim in [false, true] {
@@ -1173,6 +1225,39 @@ fn official_composite_catalog(extras: &VanillaOfficialExtras) -> BTreeMap<String
             .and_then(|image| TexturePixels::new(image.width, image.height, image.rgba.clone()))
             .unwrap_or_else(|| procedural_texture(&canonical));
         out.insert(canonical, image);
+    }
+    // Painting variant sheets live under `textures/painting/`, outside the
+    // `textures/entity/` prefix `VanillaOfficialExtras` decodes. Variant
+    // names and `asset_id`s come from the jar's `painting_variant` registry
+    // JSON; pixels come from the shared atlas-extras loader (or a
+    // deterministic placeholder when no jar is installed).
+    for (key, value) in &extras.registries.raw {
+        let Some(name) = key
+            .strip_prefix("painting_variant/")
+            .and_then(|stem| stem.strip_suffix(".json"))
+        else {
+            continue;
+        };
+        let asset = value
+            .get("asset_id")
+            .and_then(|asset| asset.as_str())
+            .unwrap_or(name);
+        let tex_key = format!(
+            "painting/{}.png",
+            asset
+                .trim()
+                .trim_start_matches("minecraft:")
+                .to_ascii_lowercase()
+                .replace([' ', '-'], "_")
+        );
+        if out.contains_key(&tex_key) {
+            continue;
+        }
+        let image = atlas_extras
+            .and_then(|extras| extras.texture(&tex_key))
+            .and_then(|image| TexturePixels::new(image.width, image.height, image.rgba.clone()))
+            .unwrap_or_else(|| procedural_texture(&tex_key));
+        out.insert(tex_key, image);
     }
     for key in [
         "misc/enchanted_glint_entity.png",
@@ -1375,31 +1460,17 @@ fn entity_catalog_keys() -> Vec<String> {
     keys
 }
 
-fn carrier_slots() -> Vec<CarrierSlot> {
-    const DESIRED: &[&str] = &[
-        "assets/minecraft/textures/entity/player/wide/steve.png",
-        "assets/minecraft/textures/entity/cat/tabby.png",
-        "assets/minecraft/textures/entity/horse/horse_chestnut.png",
-        "assets/minecraft/textures/entity/boat/oak.png",
-        "assets/minecraft/textures/entity/villager/villager.png",
-        "assets/minecraft/textures/entity/wolf/wolf.png",
-        "assets/minecraft/textures/entity/sheep/sheep.png",
-        "assets/minecraft/textures/entity/shulker/shulker.png",
-        "assets/minecraft/textures/painting/kebab.png",
-        "assets/minecraft/textures/entity/armorstand/wood.png",
-        "assets/minecraft/textures/entity/experience_orb.png",
-        "assets/minecraft/textures/entity/phantom.png",
-        "assets/minecraft/textures/entity/fox/fox.png",
-        "assets/minecraft/textures/entity/frog/temperate_frog.png",
-        "assets/minecraft/textures/entity/parrot/parrot_red_blue.png",
-        "assets/minecraft/textures/entity/panda/panda.png",
-    ];
-    DESIRED
-        .iter()
-        .filter_map(|&path| {
-            (0..130u16)
-                .find(|id| entity_texture_path_for_id(*id) == Some(path))
-                .map(|entity_type_id| CarrierSlot {
+/// Carrier slots are derived, not listed: every protocol-767 entity whose
+/// texture path the extended catalog packs into a composite bin. A path
+/// outside the catalog keeps its own direct PNG in the stored zip instead,
+/// so its slot is never replaced by pixels that cannot show its texture.
+fn dynamic_carrier_slots(composite_sources: &BTreeMap<String, TexturePixels>) -> Vec<CarrierSlot> {
+    (0..130u16)
+        .filter_map(|entity_type_id| {
+            let path = entity_texture_path_for_id(entity_type_id)?;
+            composite_sources
+                .contains_key(&canonical_key(path))
+                .then_some(CarrierSlot {
                     entity_type_id,
                     path,
                 })
@@ -1407,13 +1478,44 @@ fn carrier_slots() -> Vec<CarrierSlot> {
         .collect()
 }
 
-fn pack_composite_entries(entries: &BTreeMap<String, TexturePixels>) -> Vec<PackedComposite> {
+/// `minecraft:painting_variant` asset ids in registry order, read from the
+/// jar's `data/minecraft/painting_variant/*.json` catalog the extras loader
+/// indexes. `BTreeMap` order is the datapack path order, which is the order
+/// the synced registry assigns ids for the built-in set.
+fn painting_variant_assets(extras: &VanillaOfficialExtras) -> Vec<String> {
+    extras
+        .registries
+        .raw
+        .iter()
+        .filter_map(|(key, value)| {
+            let name = key
+                .strip_prefix("painting_variant/")?
+                .strip_suffix(".json")?;
+            let asset = value
+                .get("asset_id")
+                .and_then(|asset| asset.as_str())
+                .unwrap_or(name);
+            Some(
+                asset
+                    .trim()
+                    .trim_start_matches("minecraft:")
+                    .to_ascii_lowercase()
+                    .replace([' ', '-'], "_"),
+            )
+        })
+        .collect()
+}
+
+fn pack_composite_entries(
+    entries: &BTreeMap<String, TexturePixels>,
+    carrier_count: usize,
+) -> Vec<PackedComposite> {
     if entries.is_empty() {
         return Vec::new();
     }
     for &target in COMPOSITE_TARGETS {
         let bins = split_composite_entries(entries, target);
-        if bins.len() > carrier_slots().len() {
+        if bins.len() > carrier_count {
             continue;
         }
         let packed: Vec<_> = bins
@@ -1430,7 +1532,7 @@ fn pack_composite_entries(entries: &BTreeMap<String, TexturePixels>) -> Vec<Pack
     }
     split_composite_entries(entries, *COMPOSITE_TARGETS.last().unwrap_or(&400_000))
         .iter()
-        .take(carrier_slots().len())
+        .take(carrier_count)
         .filter_map(|bin| pack_one_composite(bin))
         .collect()
 }
@@ -1814,4 +1916,70 @@ fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
     w32(&mut out, central_offset);
     w16(&mut out, 0);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use megu_core::json::JsonValue;
+
+    /// `VanillaOfficialExtras` with a two-entry `painting_variant` registry
+    /// catalog — enough to pin the wire-id -> asset-id -> sheet-path chain
+    /// without a client jar.
+    fn painting_extras() -> VanillaOfficialExtras {
+        let mut extras = VanillaOfficialExtras::default();
+        for (key, asset) in [
+            ("painting_variant/alban.json", "minecraft:alban"),
+            ("painting_variant/kebab.json", "minecraft:kebab"),
+        ] {
+            extras.registries.raw.insert(
+                key.to_owned(),
+                JsonValue::Object(vec![(
+                    "asset_id".to_owned(),
+                    JsonValue::String(asset.to_owned()),
+                )]),
+            );
+        }
+        extras
+    }
+
+    /// A wire `PaintingVariant` id indexes the synced registry; the resolved
+    /// name must select that variant's own `textures/painting/<asset>.png`
+    /// sheet instead of collapsing every painting onto `kebab.png`.
+    #[test]
+    fn painting_variant_resolves_its_own_sheet() {
+        let base = load_vanilla_entity_atlas_from_jar_bytes(&[], &[]);
+        let extras = painting_extras();
+        let atlas = RuntimeEntityAppearanceAtlas::new_with_atlas_extras(&base, &extras, None);
+        assert_eq!(atlas.painting_variant_name(0), Some("alban"));
+        assert_eq!(atlas.painting_variant_name(1), Some("kebab"));
+        assert_eq!(atlas.painting_variant_name(2), None);
+        assert_eq!(atlas.painting_variant_name(-1), None);
+
+        let alban = EntityAppearanceQuery {
+            entity_name: Some("minecraft:painting"),
+            variant: atlas.painting_variant_name(0),
+            ..EntityAppearanceQuery::default()
+        };
+        assert_eq!(
+            variant_base_key(&alban, "painting").as_deref(),
+            Some("painting/alban.png")
+        );
+        let kebab = EntityAppearanceQuery {
+            entity_name: Some("minecraft:painting"),
+            variant: atlas.painting_variant_name(1),
+            ..EntityAppearanceQuery::default()
+        };
+        assert_eq!(
+            variant_base_key(&kebab, "painting").as_deref(),
+            Some("painting/kebab.png")
+        );
+        let alban_layers = atlas.resolve_entity(&alban);
+        let kebab_layers = atlas.resolve_entity(&kebab);
+        assert!(alban_layers.base_uv.is_some());
+        assert_ne!(
+            alban_layers.base_uv, kebab_layers.base_uv,
+            "distinct painting variants must not share one sheet rectangle"
+        );
+    }
 }

@@ -1135,6 +1135,18 @@ pub struct LiveEntityMeta {
     pub item_stack: Option<ItemStackComponents>,
 }
 
+/// Per-entity motion facts vanilla derives locally on the game-tick
+/// accumulator instead of networking: `LivingEntity.fallFlyTicks` (the
+/// elytra body-pitch ramp input) and `Entity.swimAmount` (the `0..=1`
+/// swim blend behind `getSwimAmount`).
+#[derive(Clone, Copy, Debug, Default)]
+struct EntityMotionFacts {
+    /// Ticks spent under the fall-flying flag/pose; `0` while not gliding.
+    fall_fly_ticks: f32,
+    /// `Entity.swimAmount` — chases `1.0` while visually swimming.
+    swim_amount: f32,
+}
+
 /// One active mob-effect instance on a tracked entity
 /// (`update_mob_effect` / `remove_mob_effect`).
 #[derive(Clone, Copy, Debug)]
@@ -3021,6 +3033,12 @@ pub struct LiveSession {
     /// (`parse_entity_metadata`) — flags, air, custom name, pose, health,
     /// absorption and item-entity stacks.
     pub entity_metadata: BTreeMap<i32, LiveEntityMeta>,
+    /// Client-ticked `LivingEntity.fallFlyTicks` / `Entity.swimAmount`
+    /// reconstruction per entity — vanilla computes both on the 20 Hz
+    /// game-tick accumulator from the same shared flags/pose bits the
+    /// server sends, so they ride the same accumulator here.
+    entity_motion: BTreeMap<i32, EntityMotionFacts>,
+    entity_motion_accumulator: f32,
     /// Active mob effects per entity from `update_mob_effect` /
     /// `remove_mob_effect` (bounded per entity).
     pub mob_effects: BTreeMap<i32, BTreeMap<i32, LiveMobEffect>>,
@@ -4427,6 +4445,8 @@ impl LiveSession {
             entity_rigs: BTreeMap::new(),
             entity_equipment: BTreeMap::new(),
             entity_metadata: BTreeMap::new(),
+            entity_motion: BTreeMap::new(),
+            entity_motion_accumulator: 0.0,
             mob_effects: BTreeMap::new(),
             sneaking: false,
             physics_state: PlayerPhysicsState::default(),
@@ -5771,6 +5791,52 @@ impl LiveSession {
     /// `HumanoidArmorLayer`'s equipment layers had no production caller.
     pub fn entity_equipment_stack(&self, eid: i32, slot: u8) -> Option<&ItemStackComponents> {
         self.entity_equipment.get(&(eid, slot))
+    }
+
+    /// `LivingEntity.fallFlyTicks` reconstruction for the elytra body-pitch
+    /// ramp (`PlayerRenderer.setupRotations`): counts 20 Hz game ticks while
+    /// the shared fall-flying flag/pose is set and resets when it clears.
+    /// Vanilla never networks this counter — it is derived locally from the
+    /// same flags the server sends.
+    pub fn entity_fall_fly_ticks(&self, eid: i32) -> f32 {
+        self.entity_motion
+            .get(&eid)
+            .map_or(0.0, |facts| facts.fall_fly_ticks)
+    }
+
+    /// `Entity.getSwimAmount(partial)` reconstruction — the `0..=1` swim
+    /// blend `PlayerRenderer.setupRotations` lerps the body pitch with.
+    pub fn entity_swim_amount(&self, eid: i32) -> f32 {
+        self.entity_motion
+            .get(&eid)
+            .map_or(0.0, |facts| facts.swim_amount)
+    }
+
+    /// Advance the client-ticked motion facts once per 20 Hz game tick.
+    ///
+    /// `LivingEntity.fallFlyTicks` increments while `isFallFlying()` holds
+    /// (shared flag `0x80` or pose `STANDING`→fall-fly id 1); `Entity`'s
+    /// `swimAmount`/`swimAmountO` pair chases the visually-swimming target
+    /// (`flags 0x10` or pose 3) at vanilla's `0.2`-per-tick lerp.
+    fn tick_entity_motion_facts(&mut self, ticks: u32) {
+        let mut motion = std::mem::take(&mut self.entity_motion);
+        motion.retain(|eid, _| self.entity_metadata.contains_key(eid));
+        for (eid, meta) in &self.entity_metadata {
+            let fall_flying =
+                meta.pose == Some(1) || meta.flags.is_some_and(|flags| flags & 0x80 != 0);
+            let swimming = meta.pose == Some(3) || meta.flags.is_some_and(|flags| flags & 0x10 != 0);
+            let facts = motion.entry(*eid).or_default();
+            facts.fall_fly_ticks = if fall_flying {
+                (facts.fall_fly_ticks + ticks as f32).min(10_000.0)
+            } else {
+                0.0
+            };
+            let target = if swimming { 1.0 } else { 0.0 };
+            for _ in 0..ticks {
+                facts.swim_amount += (target - facts.swim_amount) * 0.2;
+            }
+        }
+        self.entity_motion = motion;
     }
 
     /// Drain the sections whose meshes finished VRAM upload and release
@@ -12780,6 +12846,12 @@ impl LiveSession {
         self.ambient_bgm_cooldown = (self.ambient_bgm_cooldown - dt).max(0.0);
         self.status_effect_accumulator += dt;
         let effect_ticks = (self.status_effect_accumulator / 0.05).floor() as i32;
+        self.entity_motion_accumulator += dt;
+        let motion_ticks = (self.entity_motion_accumulator / 0.05).floor() as i32;
+        if motion_ticks > 0 {
+            self.entity_motion_accumulator -= motion_ticks as f32 * 0.05;
+            self.tick_entity_motion_facts(motion_ticks as u32);
+        }
         if effect_ticks > 0 {
             self.status_effect_accumulator -= effect_ticks as f32 * 0.05;
             if let Some(effects) = self

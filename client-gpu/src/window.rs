@@ -139,7 +139,7 @@ use crate::subworld_sync::SubWorldHelmCmd;
 use crate::title_branding::{
     TitleBrandingAssets, configured_title_jar, resolve_title_jar, title_mod_jars,
 };
-use crate::vanilla_official_extras::VanillaOfficialExtras;
+use crate::vanilla_official_extras::{VanillaOfficialExtras, default_skin_for_uuid};
 use crate::{
     Camera, DisplayPresentationPolicy, GpuCliConfig, MoveInput, build_demo_scene,
     detect_display_server_kind, fingerprint_draw_list, preferred_alpha_mode, present_mode_for,
@@ -3380,9 +3380,21 @@ impl GpuApp {
         ) else {
             return;
         };
-        self.entity_appearance = Some(RuntimeEntityAppearanceAtlas::new(
+        // The world-facts artifact sits beside the graphics-facts one in the
+        // host assets directory; installing here gives the game-dir copy the
+        // same precedence the repository `assets/` root gets by default.
+        if let Some(dir) = self
+            .session_paths
+            .assets_dir
+            .as_ref()
+            .filter(|path| path.is_dir())
+        {
+            world_facts::install_from_assets_dir(dir);
+        }
+        self.entity_appearance = Some(RuntimeEntityAppearanceAtlas::new_with_atlas_extras(
             &runtime.entity_atlas,
             extras,
+            Some(&runtime.atlas_extras),
         ));
     }
 
@@ -10866,6 +10878,25 @@ impl GpuApp {
             darkness_ticks,
             darkness_blend,
         );
+        // `ClientLevel.getSkyColor`/`FogRenderer.setupColor` read the biome
+        // `SpecialEffects` at the camera: `biome_visuals` in
+        // `assets/vanilla_world_facts_1211.json` carries the sky, fog and
+        // water-fog colours the biome palette id at the camera selects.
+        if let Some((sky, fog, water_fog)) =
+            live_biome_atmosphere(live, camera_position.map(f64::from))
+        {
+            active
+                .renderer
+                .set_biome_sky_fog_colors(sky, fog, water_fog);
+        }
+        // `ItemInHandRenderer`/`LevelRenderer` glint uniforms: vanilla has
+        // no speed/strength settings, so the pinned defaults are the live
+        // values `GpuRenderer::set_glint_options` forwards to every glint
+        // lane (entity overlay, viewmodel, offhand).
+        active.renderer.set_glint_options(
+            megu_client_mesh::glint::DEFAULT_GLINT_SPEED,
+            megu_client_mesh::glint::DEFAULT_GLINT_STRENGTH,
+        );
         // `GameRenderer.renderLevel`'s hand gate is first person, not
         // sleeping, game mode not spectator and GUI not hidden. Megu has no
         // F1 source for the last term; screens and the pause menu are *not*
@@ -14931,6 +14962,8 @@ fn entity_pose_key(spec: EntityRigSpec, pose: &EntityPose, held_item_id: Option<
         pose.head_yaw_deg,
         pose.head_pitch_deg,
         pose.swing_progress,
+        pose.fall_fly_ticks,
+        pose.swim_amount,
         pose.age_ticks,
     ] {
         mix((f64::from(v) * 64.0).round() as i64 as u64);
@@ -14941,7 +14974,8 @@ fn entity_pose_key(spec: EntityRigSpec, pose: &EntityPose, held_item_id: Option<
         | u64::from(pose.hurt_flash) << 3
         | u64::from(pose.baby) << 4
         | u64::from(pose.enable_skin_3d_layers) << 5
-        | u64::from(pose.riding) << 6);
+        | u64::from(pose.riding) << 6
+        | u64::from(pose.slim_arms) << 7);
     mix((held_item_id.map_or(0, |id| i64::from(id) + 1)) as u64);
     hash
 }
@@ -14970,6 +15004,33 @@ fn entity_swing_progress(tracked: Option<&TrackedEntity>, remaining_ticks: u8) -
 
 fn entity_rig_pose(live: &LiveSession, eid: i32, tracked: Option<&TrackedEntity>) -> EntityRigPose {
     let mut pose = EntityRigPose::from(live_entity_pose(live, eid, tracked));
+    // `HumanoidArmorLayer.setPartVisibility` / `ElytraLayer.render` equipment
+    // facts: the four armor wire slots decoded in the session, through the
+    // same `EntityEquipmentSlots` projection the appearance query uses.
+    let equipment = EntityEquipmentSlots {
+        head: live
+            .entity_equipment_stack(eid, EQUIPMENT_SLOT_HEAD)
+            .and_then(equipment_item_for),
+        chest: live
+            .entity_equipment_stack(eid, EQUIPMENT_SLOT_CHEST)
+            .and_then(equipment_item_for),
+        legs: live
+            .entity_equipment_stack(eid, EQUIPMENT_SLOT_LEGS)
+            .and_then(equipment_item_for),
+        feet: live
+            .entity_equipment_stack(eid, EQUIPMENT_SLOT_FEET)
+            .and_then(equipment_item_for),
+    };
+    pose.armor_slots = equipment.armor_slot_mask();
+    pose.elytra_equipped = equipment.chest_slot_has_elytra();
+    // `PlayerModel(boolean slim)` arm selection: the same UUID hash
+    // `default_skin_for_uuid`/`resolve_player` reads picks `player_slim`.
+    // Only `EntityRigSpec::is_player` rigs consume the flag.
+    pose.base.slim_arms = tracked.is_some_and(|entity| default_skin_for_uuid(entity.uuid).1);
+    // `LivingEntity.fallFlyTicks` / `Entity.getSwimAmount` are client-ticked
+    // reconstruction in the session's 20 Hz accumulator.
+    pose.base.fall_fly_ticks = live.entity_fall_fly_ticks(eid);
+    pose.base.swim_amount = live.entity_swim_amount(eid);
     let Some(visual) = live.world.entity_visual_state(eid) else {
         return pose;
     };
@@ -14993,6 +15054,51 @@ fn entity_rig_pose(live: &LiveSession, eid: i32, tracked: Option<&TrackedEntity>
     pose.offhand_item = tracked.is_some_and(|entity| entity.equipment_slots & 2 != 0);
     pose.using_item = tracked.is_some_and(|entity| entity.last_animation == Some(0));
     pose
+}
+
+/// Biome palette id at a world position, read straight from the resident
+/// chunk column's quart biome cells — the same storage
+/// `WorldState::biome_at_quart` samples for tint rings, addressed here at
+/// block precision for the camera `SpecialEffects` lookup.
+fn biome_id_at_position(world: &megu_client::world::WorldState, position: [f64; 3]) -> Option<u32> {
+    let (bx, by, bz) = (
+        position[0].floor() as i32,
+        position[1].floor() as i32,
+        position[2].floor() as i32,
+    );
+    let column = world
+        .columns
+        .get(&(bx.div_euclid(16), bz.div_euclid(16)))?;
+    let section_index = usize::try_from(by.div_euclid(16) - world.dimension.min_section_y()).ok()?;
+    let section = column.sections.get(section_index)?;
+    // Quart cells are 4 per block; `StoredSection::biomes` lays them out
+    // `(quart_y * 16) + (quart_z * 4) + quart_x`.
+    let (qx, qy, qz) = (
+        usize::try_from(bx.rem_euclid(16) / 4).ok()?,
+        usize::try_from(by.rem_euclid(16) / 4).ok()?,
+        usize::try_from(bz.rem_euclid(16) / 4).ok()?,
+    );
+    section.biomes.get(qy * 16 + qz * 4 + qx).copied()
+}
+
+/// `ClientLevel.getSkyColor`/`FogRenderer.setupColor` biome `SpecialEffects`
+/// triple for the camera position: `[sky, fog, water_fog]` as the sRGB
+/// `0.0..=1.0` floats `GpuRenderer::set_biome_sky_fog_colors` expects,
+/// sourced from `biome_visuals` in `assets/vanilla_world_facts_1211.json`.
+fn live_biome_atmosphere(
+    live: &LiveSession,
+    position: [f64; 3],
+) -> Option<([f32; 3], [f32; 3], [f32; 3])> {
+    let biome_id = biome_id_at_position(&live.world, position)?;
+    let colors = world_facts::active()?.biome_sky_fog(biome_id)?;
+    let rgb = |color: u32| {
+        [
+            ((color >> 16) & 0xff) as f32 / 255.0,
+            ((color >> 8) & 0xff) as f32 / 255.0,
+            (color & 0xff) as f32 / 255.0,
+        ]
+    };
+    Some((rgb(colors.sky), rgb(colors.fog), rgb(colors.water_fog)))
 }
 
 fn extract_item_icon_cell(atlas: &megu_ui::draw::ItemIconAtlas, name: &str) -> Option<Vec<u8>> {
@@ -15271,86 +15377,23 @@ fn vanilla_villager_profession_name(index: i32) -> Option<&'static str> {
     .copied()
 }
 
-// Serialized mob-variant names in the order the pinned 1.21.1 jar assigns
-// registry/enum ids: the `wolf_variant`/`cat_variant`/`frog_variant`
-// registration order (`cgj`/`cfi`/`cfp` clinit) and the `cfo$v`/`cfy$g`/
-// `cgq$d`/`cfu$b`/`cov$b` enum ordinals. No generated artifact carries these
-// orders yet (the jar ships `data/minecraft/wolf_variant/*.json` names but no
-// id order, and cat/frog variants are code-registered), so the lists stay
-// bytecode-verified literals until a variant-registry extractor exists.
-const WOLF_VARIANT_NAMES: &[&str] = &[
-    "pale", "spotted", "snowy", "black", "ashen", "rusty", "woods", "chestnut", "striped",
-];
-const CAT_VARIANT_NAMES: &[&str] = &[
-    "tabby",
-    "black",
-    "red",
-    "siamese",
-    "british_shorthair",
-    "calico",
-    "persian",
-    "ragdoll",
-    "white",
-    "jellie",
-    "all_black",
-];
-const FROG_VARIANT_NAMES: &[&str] = &["temperate", "warm", "cold"];
-const FOX_VARIANT_NAMES: &[&str] = &["red", "snow"];
-const AXOLOTL_VARIANT_NAMES: &[&str] = &["lucy", "wild", "gold", "cyan", "blue"];
-const PARROT_VARIANT_NAMES: &[&str] = &["red_blue", "blue", "green", "yellow_blue", "gray"];
-const BOAT_VARIANT_NAMES: &[&str] = &[
-    "oak", "spruce", "birch", "jungle", "acacia", "cherry", "dark_oak", "mangrove", "bamboo",
-];
-
+// Serialized mob-variant names come from `mob_variants` in
+// `assets/vanilla_world_facts_1211.json` — the extractor's registration-order
+// tables for the `wolf_variant`/`cat_variant`/`frog_variant` registries and
+// the `Boat.Type`/`Fox.Type`/`Axolotl.Variant`/`Parrot.Variant`/
+// `Rabbit.Variant`/`Horse.Variant`/`FrogVariant` enums. `chest_boat` shares
+// the boat table.
 fn vanilla_mob_variant_name(entity: &str, id: i32) -> Option<&'static str> {
-    let index = usize::try_from(id).ok()?;
-    let names: &[&str] = match entity {
-        "wolf" => WOLF_VARIANT_NAMES,
-        "cat" => CAT_VARIANT_NAMES,
-        "frog" => FROG_VARIANT_NAMES,
-        "fox" => FOX_VARIANT_NAMES,
-        "rabbit" => return vanilla_rabbit_variant_name(id),
-        "axolotl" => AXOLOTL_VARIANT_NAMES,
-        "parrot" => PARROT_VARIANT_NAMES,
-        "boat" | "chest_boat" => BOAT_VARIANT_NAMES,
-        _ => return None,
-    };
-    names.get(index).copied()
+    let kind = if entity == "chest_boat" { "boat" } else { entity };
+    world_facts::active()?.mob_variant_name(kind, id)
 }
 
-/// `cfy$g` rabbit variant ids: `0..=5` are the spawned variants and `EVIL`
-/// sits outside the run at `bipush 99`.
-fn vanilla_rabbit_variant_name(id: i32) -> Option<&'static str> {
-    match id {
-        0 => Some("brown"),
-        1 => Some("white"),
-        2 => Some("black"),
-        3 => Some("white_splotched"),
-        4 => Some("gold"),
-        5 => Some("salt"),
-        99 => Some("evil"),
-        _ => None,
-    }
-}
-
-/// `chr` coat-color name for one horse-variant low byte (`chk.s()`); the
-/// `Variant`/`Color` enum ordinals are white, creamy, chestnut, brown, black,
-/// gray, dark brown.
-fn vanilla_horse_color_name(id: i32) -> Option<&'static str> {
-    match id {
-        0 => Some("white"),
-        1 => Some("creamy"),
-        2 => Some("chestnut"),
-        3 => Some("brown"),
-        4 => Some("black"),
-        5 => Some("gray"),
-        6 => Some("dark_brown"),
-        _ => None,
-    }
-}
-
-/// `chm` marking name for one horse-variant high byte (`chk.t()`); `NONE`
-/// (id 0) has no overlay sheet, so it resolves to `None`.
+/// Horse-variant marking name for one horse-variant high byte (`chk.t()`);
+/// `NONE` (id 0) has no overlay sheet, so it resolves to `None`.
+///
+/// `vanilla_world_facts_1211.json` carries no horse-marking table (the
+/// markings are a second enum the extractor does not yet cover), so this
+/// four-entry ordinal list stays until that extractor slice lands.
 fn vanilla_horse_marking_name(id: i32) -> Option<&'static str> {
     ["white", "whitefield", "whitedots", "blackdots"]
         .get(usize::try_from(id).ok()?.checked_sub(1)?)
@@ -15396,11 +15439,27 @@ const EQUIPMENT_SLOT_FEET: u8 = 2;
 /// `EquipmentSlot.BODY` — where `AbstractHorse` keeps its armor stack.
 const EQUIPMENT_SLOT_BODY: u8 = 6;
 
+/// `minecraft:painting_variant` registry id from the entity's decoded
+/// metadata — scanned by value rather than index, because the painting's
+/// synched-data index is entity-class state the session does not otherwise
+/// project.
+fn live_painting_variant_id(live: &LiveSession, eid: i32) -> Option<i32> {
+    live.world
+        .entity_metadata
+        .get(&eid)?
+        .iter()
+        .find_map(|entry| match &entry.value {
+            megu_client::protocol::DecodedEntityMetadataValue::PaintingVariant(id) => Some(*id),
+            _ => None,
+        })
+}
+
 fn entity_appearance_query<'a>(
     live: &LiveSession,
     eid: i32,
     spec: EntityRigSpec,
     tracked: Option<&TrackedEntity>,
+    appearance: Option<&'a RuntimeEntityAppearanceAtlas>,
 ) -> EntityAppearanceQuery<'a> {
     let visual = live.world.entity_visual_state(eid);
     let villager = visual.as_ref().and_then(|state| state.villager_data);
@@ -15417,7 +15476,10 @@ fn entity_appearance_query<'a>(
             .and_then(|state| state.horse_variant)
             .map(|packed| {
                 (
-                    vanilla_horse_color_name(packed & 0xff),
+                    // `chr` coat color: the `Horse.Variant` enum ordinal is
+                    // the `mob_variants.horse` registration order.
+                    world_facts::active()
+                        .and_then(|facts| facts.mob_variant_name("horse", (packed & 0xff) as i32)),
                     vanilla_horse_marking_name((packed >> 8) & 0xff),
                 )
             })
@@ -15430,6 +15492,18 @@ fn entity_appearance_query<'a>(
                 .and_then(|id| vanilla_mob_variant_name(entity_path, id)),
             None,
         )
+    };
+    // `Painting`'s variant metadata is a `minecraft:painting_variant`
+    // registry id; the resolver maps it to the variant's `asset_id`, and
+    // `variant_base_key` turns that into `textures/painting/<asset>.png`.
+    // Without the atlas (or an unknown id) the entity's registered base
+    // texture (`painting/kebab.png`) stays.
+    let variant: Option<&'a str> = if entity_path == "painting" {
+        live_painting_variant_id(live, eid)
+            .and_then(|id| appearance.and_then(|atlas| atlas.painting_variant_name(id)))
+            .or(variant)
+    } else {
+        variant
     };
     let horse_armor = if entity_path == "horse" {
         live.entity_equipment_stack(eid, EQUIPMENT_SLOT_BODY)
@@ -15518,6 +15592,7 @@ fn entity_appearance_cache_key(
         mix(visual.warden_anger.unwrap_or(0).max(0) as u64);
         mix(visual.mob_variant.unwrap_or(-1).max(-1) as u64);
         mix(visual.horse_variant.unwrap_or(-1).max(-1) as u64);
+        mix(live_painting_variant_id(live, eid).unwrap_or(-1).max(-1) as u64);
         mix(visual.collar_color.unwrap_or(-1).max(-1) as u64);
         mix(u64::from(visual.tame.unwrap_or(false)));
     }
@@ -15576,7 +15651,11 @@ fn extended_entity_pose_key(mut key: u64, pose: &EntityRigPose) -> u64 {
         | u64::from(pose.wither_armored) << 8
         | u64::from(pose.rolled_up) << 9
         | u64::from(pose.screaming) << 10;
-    (key ^ flags).wrapping_mul(FNV1A64_PRIME)
+    // `HumanoidArmorLayer.setPartVisibility`'s exact slot mask and
+    // `ElytraLayer.render`'s chest-slot predicate change the emitted shell
+    // set, so they join the fingerprint like the other rig-level bits.
+    let equipment = u64::from(pose.armor_slots) | u64::from(pose.elytra_equipped) << 8;
+    (key ^ flags ^ equipment).wrapping_mul(FNV1A64_PRIME)
 }
 
 /// Per-entity tint: hurt flash overrides, otherwise the golden-ratio
@@ -15686,7 +15765,7 @@ fn stage_live_entity(
             .get(&eid)
             .is_none_or(|(key, _)| *key != visual_key)
         {
-            let query = entity_appearance_query(live, eid, spec, tracked);
+            let query = entity_appearance_query(live, eid, spec, tracked, Some(appearance));
             let resolved = appearance.resolve_entity(&query);
             cache.entity_visuals.insert(eid, (visual_key, resolved));
         }
@@ -16432,6 +16511,284 @@ pub fn run(config: GpuCliConfig) -> Result<(), String> {
     }
 }
 
+/// Cached reader for `assets/vanilla_world_facts_1211.json` — the Wave-3
+/// extractor's jar-derived biome visuals and mob-variant registries.
+///
+/// This is deliberately a sibling of `megu_client::visual_facts` rather than
+/// an extension of it: that module owns `vanilla_graphics_facts_1211.json`
+/// (extractor version 4, its own schema and pin), while this artifact is a
+/// different document (`format`/`extractor_version` 1, `biome_visuals` +
+/// `mob_variants`). Both pin the same 1.21.1 client jar.
+mod world_facts {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::OnceLock;
+
+    use megu_core::json::{JsonLimits, JsonValue, parse_json_with_limits};
+
+    /// Artifact file name, inside the host's `assets/` directory.
+    pub const ARTIFACT: &str = "vanilla_world_facts_1211.json";
+    const ARTIFACT_RELATIVE: &str = "assets/vanilla_world_facts_1211.json";
+    const FORMAT: u64 = 1;
+    const EXTRACTOR_VERSION: u64 = 1;
+    const MINECRAFT: &str = "1.21.1";
+    /// The pinned 1.21.1 client jar `tools/vanilla_world_facts.py` and
+    /// `tools/vanilla_graphics_facts.py` both extract from.
+    const JAR_SHA1: &str = "30c73b1c5da787909b2f73340419fdf13b9def88";
+    const MAX_BYTES: usize = 16 * 1024 * 1024;
+
+    /// `biome_visuals` colour triple for one biome registry id: the
+    /// `SpecialEffects` sky/fog/water-fog colours `ClientLevel.getSkyColor`
+    /// and `FogRenderer.setupColor` read, as `0xRRGGBB`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct BiomeSkyFog {
+        pub sky: u32,
+        pub fog: u32,
+        pub water_fog: u32,
+    }
+
+    #[derive(Clone, Debug)]
+    struct BiomeVisual {
+        sky: u32,
+        fog: u32,
+        water_fog: u32,
+    }
+
+    #[derive(Clone, Debug)]
+    struct MobVariantEntry {
+        /// The id the wire carries: the `ordinal` for enum kinds and the
+        /// array index for `kind: registry` entries (which carry no
+        /// `ordinal` field). Rabbit's `EVIL` constant is the one exception —
+        /// `cfy$g` serializes it as `bipush 99` outside the `0..=6` run.
+        wire_id: i32,
+        /// `minecraft:`-stripped asset id, e.g. `pale`, `british_shorthair`.
+        name: String,
+    }
+
+    #[derive(Debug)]
+    pub struct WorldFacts {
+        biome_visuals: Vec<BiomeVisual>,
+        mob_variants: BTreeMap<String, Vec<MobVariantEntry>>,
+    }
+
+    impl WorldFacts {
+        /// Parse and validate one artifact file. Exposed for tests; runtime
+        /// consumers go through [`active`]/[`install_from_assets_dir`].
+        pub(crate) fn load(path: &Path) -> Result<Self, String> {
+            let bytes = std::fs::read(path)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            if bytes.len() > MAX_BYTES {
+                return Err(format!("{}: artifact exceeds {MAX_BYTES} bytes", path.display()));
+            }
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            let doc = parse_json_with_limits(text, JsonLimits::default(), true)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            Self::from_json(&doc).map_err(|error| format!("{}: {error}", path.display()))
+        }
+
+        fn from_json(doc: &JsonValue) -> Result<Self, String> {
+            let format = doc.get("format").and_then(JsonValue::as_u64).unwrap_or(0);
+            if format != FORMAT {
+                return Err(format!("unsupported format {format}"));
+            }
+            let extractor = doc
+                .get("extractor_version")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0);
+            if extractor != EXTRACTOR_VERSION {
+                return Err(format!("unsupported extractor_version {extractor}"));
+            }
+            if doc.get_str("minecraft") != Some(MINECRAFT) {
+                return Err("artifact is not for minecraft 1.21.1".to_owned());
+            }
+            if doc.get_str("jar_sha1") != Some(JAR_SHA1) {
+                return Err("artifact was not extracted from the pinned 1.21.1 jar".to_owned());
+            }
+            let mut biome_visuals = Vec::new();
+            let entries = doc
+                .get("biome_visuals")
+                .and_then(|section| section.get("entries"))
+                .and_then(JsonValue::as_object)
+                .ok_or("biome_visuals.entries is not an object")?;
+            for (_name, value) in entries {
+                let color = |key: &str| -> Result<u32, String> {
+                    let raw = value
+                        .get(key)
+                        .and_then(JsonValue::as_i64)
+                        .ok_or_else(|| format!("biome entry missing {key}"))?;
+                    u32::try_from(raw).map_err(|_| format!("biome {key} out of range"))
+                };
+                biome_visuals.push(BiomeVisual {
+                    sky: color("sky_color")?,
+                    fog: color("fog_color")?,
+                    water_fog: color("water_fog_color")?,
+                });
+            }
+            let mut mob_variants = BTreeMap::new();
+            let variants = doc
+                .get("mob_variants")
+                .and_then(JsonValue::as_object)
+                .ok_or("mob_variants is not an object")?;
+            for (kind, section) in variants {
+                let Some(list) = section.get("entries").and_then(JsonValue::as_array) else {
+                    continue;
+                };
+                let entries = list
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, entry)| {
+                        let name = entry
+                            .get_str("id")?
+                            .trim_start_matches("minecraft:")
+                            .to_owned();
+                        let constant = entry.get_str("constant").unwrap_or("").to_owned();
+                        // `cfy$g.EVIL` serializes as wire id 99
+                        // (`bipush 99`), outside its `0..=6` ordinal run —
+                        // the one variant whose wire id is not its ordinal.
+                        let ordinal = if kind.as_str() == "rabbit" && constant == "EVIL" {
+                            99
+                        } else {
+                            entry
+                                .get("ordinal")
+                                .and_then(JsonValue::as_i64)
+                                .map_or(index as i64, |ordinal| ordinal)
+                                .clamp(i32::MIN as i64, i32::MAX as i64)
+                                as i32
+                        };
+                        Some(MobVariantEntry {
+                            wire_id: ordinal,
+                            name,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                mob_variants.insert(kind.clone(), entries);
+            }
+            Ok(Self {
+                biome_visuals,
+                mob_variants,
+            })
+        }
+
+        /// `biome_visuals` colours for one biome registry id. The extractor
+        /// emits `entries` in datapack path order, which for the 64 built-in
+        /// 1.21.1 biomes is the alphabetical registry order the chunk biome
+        /// palette ids index — verified against `VANILLA_BIOME_CLIMATES`'s
+        /// pinned positions (`end_midlands` = 18, `the_void` = 56).
+        pub fn biome_sky_fog(&self, biome_id: u32) -> Option<BiomeSkyFog> {
+            let entry = self
+                .biome_visuals
+                .get(usize::try_from(biome_id).ok()?)?;
+            Some(BiomeSkyFog {
+                sky: entry.sky,
+                fog: entry.fog,
+                water_fog: entry.water_fog,
+            })
+        }
+
+        /// Serialized mob-variant name for one wire id, from the artifact's
+        /// `mob_variants` registration order. `kind` is the registry key
+        /// (`wolf`, `cat`, `frog`, `fox`, `rabbit`, `axolotl`, `parrot`,
+        /// `horse`, `boat`). Enum kinds wire their ordinal; `kind: registry`
+        /// kinds (wolf, cat, frog) wire the registry id, which is the same
+        /// index here. Rabbit's `EVIL` constant carries wire id `99`
+        /// (`cfy$g` `bipush 99`) — outside the `0..=6` ordinal run — which
+        /// the loader records as that entry's `wire_id`.
+        pub fn mob_variant_name(&self, kind: &str, wire_id: i32) -> Option<&str> {
+            let entries = self.mob_variants.get(kind)?;
+            entries
+                .iter()
+                .find(|entry| entry.wire_id == wire_id)
+                .map(|entry| entry.name.as_str())
+        }
+    }
+
+    /// A process-wide cache slot: either the validated facts or why absent.
+    enum Slot {
+        Loaded(&'static WorldFacts),
+        Missing(String),
+    }
+
+    static ACTIVE: OnceLock<Slot> = OnceLock::new();
+
+    /// Install the facts from one host assets directory, or return the ones
+    /// already installed. `assets_dir` holds the artifact (the repository
+    /// `assets/`, `<game dir>/assets`, or a test fixture directory).
+    pub fn install_from_assets_dir(assets_dir: &Path) -> Option<&'static WorldFacts> {
+        match install(&[assets_dir.join(ARTIFACT)]) {
+            Slot::Loaded(facts) => Some(facts),
+            Slot::Missing(_) => None,
+        }
+    }
+
+    /// The process-wide facts, loaded from the standard asset roots on first
+    /// use. One of those roots is the directory the graphics-facts artifact
+    /// resolved from, so a `<game dir>/assets` install found by
+    /// `visual_facts::install_from_assets_dir` is searched here too.
+    pub fn active() -> Option<&'static WorldFacts> {
+        match install(&[]) {
+            Slot::Loaded(facts) => Some(facts),
+            Slot::Missing(_) => None,
+        }
+    }
+
+    fn install(extra: &[PathBuf]) -> &'static Slot {
+        ACTIVE.get_or_init(|| {
+            let mut candidates: Vec<PathBuf> = extra.to_vec();
+            candidates.extend(default_candidates());
+            let mut searched: Vec<String> = Vec::new();
+            for candidate in candidates {
+                searched.push(candidate.display().to_string());
+                if !candidate.is_file() {
+                    continue;
+                }
+                return match WorldFacts::load(&candidate) {
+                    Ok(facts) => Slot::Loaded(Box::leak(Box::new(facts))),
+                    Err(error) => {
+                        let reason = format!("{}: {error}", candidate.display());
+                        report(&reason);
+                        Slot::Missing(reason)
+                    }
+                };
+            }
+            let reason = format!(
+                "{ARTIFACT_RELATIVE} not found (searched {}); biome sky/fog and \
+                 mob-variant facts are unavailable until it is generated",
+                searched.join(", ")
+            );
+            report(&reason);
+            Slot::Missing(reason)
+        })
+    }
+
+    fn default_candidates() -> Vec<PathBuf> {
+        let mut paths = vec![
+            PathBuf::from(ARTIFACT_RELATIVE),
+            PathBuf::from(format!("../{ARTIFACT_RELATIVE}")),
+        ];
+        // The graphics-facts artifact and this one are generated into the
+        // same assets directory; when `visual_facts` already resolved its
+        // path (typically `<game dir>/assets`), look beside it.
+        if let Some(source) = megu_client::visual_facts::active_source() {
+            if let Some(dir) = source.path.parent() {
+                paths.push(dir.join(ARTIFACT));
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            for ancestor in exe.ancestors().skip(1).take(4) {
+                paths.push(ancestor.join(ARTIFACT_RELATIVE));
+            }
+        }
+        paths
+    }
+
+    /// One line, once per process: a missing artifact is a defect, not a
+    /// variant.
+    fn report(reason: &str) {
+        eprintln!("megu-client: world facts: {reason}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -16540,36 +16897,53 @@ mod tests {
         assert_eq!(live_entity_tint_interpolated(spec, 0.4), live_entity_tint(spec, None));
     }
 
-    /// The metadata-id -> variant-name tables are the jar-bytecode orders
-    /// (`cgj`/`cfi`/`cfp` clinit and the `cfo$v`/`cfy$g`/`cgq$d`/`cfu$b`/`cov$b`
-    /// enum ordinals); these pins keep a reorder from silently swapping
-    /// textures. Out-of-range ids must resolve to `None` so the entity keeps
-    /// its default sheet.
+    /// The generated world-facts artifact the wave pipeline drops into
+    /// `<repo>/assets/`; resolved relative to this crate so the wave build's
+    /// generated output is what the assertions read.
+    fn world_facts_test() -> &'static world_facts::WorldFacts {
+        let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
+        world_facts::install_from_assets_dir(&assets)
+            .expect("assets/vanilla_world_facts_1211.json must be generated for the wave build")
+    }
+
+    /// The metadata-id -> variant-name tables now come from `mob_variants`
+    /// in `assets/vanilla_world_facts_1211.json` (the extractor's
+    /// registration-order tables); these pins keep a reorder from silently
+    /// swapping textures. Out-of-range ids must resolve to `None` so the
+    /// entity keeps its default sheet.
     #[test]
     fn mob_variant_names_follow_the_pinned_jar_orders() {
-        assert_eq!(vanilla_mob_variant_name("wolf", 0), Some("pale"));
-        assert_eq!(vanilla_mob_variant_name("wolf", 8), Some("striped"));
-        assert_eq!(vanilla_mob_variant_name("wolf", 9), None);
-        assert_eq!(vanilla_mob_variant_name("cat", 0), Some("tabby"));
-        assert_eq!(vanilla_mob_variant_name("cat", 10), Some("all_black"));
-        assert_eq!(vanilla_mob_variant_name("cat", 11), None);
-        assert_eq!(vanilla_mob_variant_name("frog", 2), Some("cold"));
-        assert_eq!(vanilla_mob_variant_name("fox", 1), Some("snow"));
-        assert_eq!(vanilla_mob_variant_name("axolotl", 4), Some("blue"));
-        assert_eq!(vanilla_mob_variant_name("parrot", 0), Some("red_blue"));
-        assert_eq!(vanilla_mob_variant_name("boat", 8), Some("bamboo"));
-        assert_eq!(vanilla_mob_variant_name("chest_boat", 0), Some("oak"));
-        assert_eq!(vanilla_mob_variant_name("rabbit", 5), Some("salt"));
-        // `cfy$g.EVIL` sits outside the `0..=5` run at `bipush 99`.
-        assert_eq!(vanilla_mob_variant_name("rabbit", 99), Some("evil"));
-        assert_eq!(vanilla_mob_variant_name("rabbit", 6), None);
-        assert_eq!(vanilla_mob_variant_name("cow", 0), None);
+        let facts = world_facts_test();
+        assert_eq!(facts.mob_variant_name("wolf", 0), Some("pale"));
+        assert_eq!(facts.mob_variant_name("wolf", 8), Some("striped"));
+        assert_eq!(facts.mob_variant_name("wolf", 9), None);
+        assert_eq!(facts.mob_variant_name("cat", 0), Some("tabby"));
+        assert_eq!(facts.mob_variant_name("cat", 10), Some("all_black"));
+        assert_eq!(facts.mob_variant_name("cat", 11), None);
+        assert_eq!(facts.mob_variant_name("frog", 2), Some("cold"));
+        assert_eq!(facts.mob_variant_name("fox", 1), Some("snow"));
+        assert_eq!(facts.mob_variant_name("axolotl", 4), Some("blue"));
+        assert_eq!(facts.mob_variant_name("parrot", 0), Some("red_blue"));
+        assert_eq!(facts.mob_variant_name("boat", 8), Some("bamboo"));
+        assert_eq!(facts.mob_variant_name("horse", 0), Some("white"));
+        assert_eq!(facts.mob_variant_name("horse", 6), Some("dark_brown"));
+        assert_eq!(facts.mob_variant_name("horse", 7), None);
+        assert_eq!(facts.mob_variant_name("rabbit", 5), Some("salt"));
+        // `cfy$g.EVIL` sits outside the `0..=6` ordinal run at `bipush 99`.
+        assert_eq!(facts.mob_variant_name("rabbit", 99), Some("evil"));
+        assert_eq!(facts.mob_variant_name("rabbit", 6), None);
+        assert_eq!(facts.mob_variant_name("cow", 0), None);
 
-        assert_eq!(vanilla_horse_color_name(0), Some("white"));
-        assert_eq!(vanilla_horse_color_name(6), Some("dark_brown"));
-        assert_eq!(vanilla_horse_color_name(7), None);
+        // The production seam resolves through the same artifact: the
+        // process-wide install above is what `vanilla_mob_variant_name`
+        // reads, and `chest_boat` shares the boat table.
+        assert_eq!(vanilla_mob_variant_name("wolf", 0), Some("pale"));
+        assert_eq!(vanilla_mob_variant_name("chest_boat", 0), Some("oak"));
+        assert_eq!(vanilla_mob_variant_name("rabbit", 99), Some("evil"));
+
         // `chm` marking id 0 is `NONE` (no overlay sheet); ids 1..=4 name
-        // the four marking sheets.
+        // the four marking sheets. Markings have no world-facts coverage
+        // yet, so the ordinal list stays.
         assert_eq!(vanilla_horse_marking_name(0), None);
         assert_eq!(vanilla_horse_marking_name(1), Some("white"));
         assert_eq!(vanilla_horse_marking_name(4), Some("blackdots"));
@@ -16578,6 +16952,108 @@ mod tests {
         assert_eq!(horse_armor_material("minecraft:diamond_horse_armor"), Some("diamond"));
         assert_eq!(horse_armor_material("minecraft:iron_horse_armor"), Some("iron"));
         assert_eq!(horse_armor_material("minecraft:diamond_chestplate"), None);
+    }
+
+    /// `biome_visuals` drives the camera `SpecialEffects` colours: swamp
+    /// and nether_wastes must not collapse onto the plains defaults the
+    /// renderer falls back to, and the palette id lookup must land on the
+    /// artifact's own `0xRRGGBB` values.
+    #[test]
+    fn biome_atmosphere_colors_come_from_world_facts() {
+        let facts = world_facts_test();
+        // Palette ids are the alphabetical registry order: plains = 39,
+        // swamp = 53, nether_wastes = 34 (pinned by
+        // `VANILLA_BIOME_CLIMATES_1_21_1`'s positions).
+        let plains = facts.biome_sky_fog(39).expect("plains biome visuals");
+        let swamp = facts.biome_sky_fog(53).expect("swamp biome visuals");
+        let nether = facts.biome_sky_fog(34).expect("nether_wastes biome visuals");
+        // Swamp shares plains' sky/fog but not its water-fog; the Nether
+        // biome differs on sky and fog.
+        assert_ne!(swamp.water_fog, plains.water_fog);
+        assert_ne!(nether.sky, plains.sky);
+        assert_ne!(nether.fog, plains.fog);
+        // `live_biome_atmosphere` converts the artifact's `0xRRGGBB` into
+        // the sRGB floats `set_biome_sky_fog_colors` consumes; with no
+        // resident chunk column it must degrade to `None`, not a guess.
+        let live = LiveSession::offline_with_null_audio();
+        assert!(live_biome_atmosphere(&live, [0.5, 64.0, 0.5]).is_none());
+    }
+
+    /// Helmet-only equipment must stage `ARMOR_SLOT_HEAD` alone — a lone
+    /// helmet cannot paint phantom boots or chestplate shells — and a
+    /// chest-slot elytra must raise `elytra_equipped` for
+    /// `ElytraLayer.render`'s gate.
+    #[test]
+    fn rig_pose_carries_exact_armor_slots_and_elytra() {
+        use megu_client::protocol::{
+            ClientPlayEvent, ItemComponentPatch, ItemStackComponents, PlayEvent,
+            encode_item_stack_components,
+        };
+        let mut live = LiveSession::offline_with_null_audio();
+        window_test_add_entity(&mut live, 61, 128, [0.0, 64.0, 0.0]);
+        let item = |name: &str| {
+            megu_proto::table::ProtocolTable::v767_builtin()
+                .registry_id("minecraft:item", name)
+                .unwrap() as i32
+        };
+        let stack = |item_name: &str| ItemStackComponents {
+            count: 1,
+            item_id: item(item_name),
+            added: vec![ItemComponentPatch {
+                type_id: 18,
+                data: vec![1],
+            }],
+            removed: Vec::new(),
+        };
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::SetEquipment {
+            eid: 61,
+            entries: vec![megu_client::protocol::EquipmentEntry {
+                slot: EQUIPMENT_SLOT_HEAD,
+                item_wire: encode_item_stack_components(&stack("minecraft:iron_helmet")).unwrap(),
+            }],
+        }))
+        .unwrap();
+        let tracked = live.world.entities.get(&61);
+        let pose = entity_rig_pose(&live, 61, tracked);
+        assert_eq!(pose.armor_slots, megu_client_mesh::entity_rig::ARMOR_SLOT_HEAD);
+        assert!(!pose.elytra_equipped);
+
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::SetEquipment {
+            eid: 61,
+            entries: vec![megu_client::protocol::EquipmentEntry {
+                slot: EQUIPMENT_SLOT_CHEST,
+                item_wire: encode_item_stack_components(&stack("minecraft:elytra")).unwrap(),
+            }],
+        }))
+        .unwrap();
+        let tracked = live.world.entities.get(&61);
+        let pose = entity_rig_pose(&live, 61, tracked);
+        // The elytra equips the chest slot but is not a wearable armor
+        // piece, so the armor mask stays head-only while `elytra_equipped`
+        // opens `ElytraLayer.render`.
+        assert_eq!(pose.armor_slots, megu_client_mesh::entity_rig::ARMOR_SLOT_HEAD);
+        assert!(pose.elytra_equipped, "chest-slot elytra opens ElytraLayer");
+    }
+
+    /// `slim_arms` follows the same UUID parity `resolve_player`/
+    /// `default_skin_for_uuid` reads: two player entities whose UUIDs hash
+    /// to different arm widths must stage different `slim_arms` values.
+    #[test]
+    fn rig_pose_slim_arms_follows_player_uuid_parity() {
+        let mut live = LiveSession::offline_with_null_audio();
+        // `window_test_add_entity` derives the UUID from the entity id
+        // (`[eid; 16]`); find one id per arm width through the same oracle
+        // the skin resolver uses.
+        let (slim_eid, wide_eid) = (1..200i32)
+            .find(|eid| default_skin_for_uuid([*eid as u8; 16]).1)
+            .zip((1..200i32).find(|eid| !default_skin_for_uuid([*eid as u8; 16]).1))
+            .expect("UUID parity covers both arm widths in 1..200");
+        window_test_add_entity(&mut live, slim_eid, 128, [0.0, 64.0, 0.0]);
+        window_test_add_entity(&mut live, wide_eid, 128, [8.0, 64.0, 0.0]);
+        let slim_tracked = live.world.entities.get(&slim_eid);
+        let wide_tracked = live.world.entities.get(&wide_eid);
+        assert!(entity_rig_pose(&live, slim_eid, slim_tracked).base.slim_arms);
+        assert!(!entity_rig_pose(&live, wide_eid, wide_tracked).base.slim_arms);
     }
 
     #[test]
@@ -19195,7 +19671,7 @@ mod tests {
             "arriving equipment re-resolves the frame instead of keeping the bare stack"
         );
         let tracked = live.world.entities.get(&60);
-        let query = entity_appearance_query(&live, 60, spec, tracked);
+        let query = entity_appearance_query(&live, 60, spec, tracked, None);
         let chest = query.equipment.chest.expect("chestplate reaches the query");
         assert_eq!(chest.item_name, "minecraft:diamond_chestplate");
         assert!(chest.glint, "the glint override travels as a fact");
