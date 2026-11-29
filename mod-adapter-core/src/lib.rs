@@ -208,6 +208,26 @@
 //!   `#c:<family>/<material>` (`#forge:*` spellings included) tag member
 //!   onto one namespace-priority-ranked canonical item, with a
 //!   per-item exclusion list and a disabled-by-default passthrough.
+//! - [`mod_api_contract`]: unified version-independent mod API contract —
+//!   side-split [`mod_api_contract::ServerHost`]/[`mod_api_contract::ClientHost`]
+//!   traits over a shared [`mod_api_contract::CommonHost`], zero-overhead
+//!   [`mod_api_contract::HookSubscriptionMask`] hot-path gating, one
+//!   [`mod_api_contract::ModRegistrar`] funnel across all fourteen vanilla
+//!   registries plus typed `BlockPart`/`ItemPart`/`BlockEntityPart`/
+//!   `MenuPart`/`EntityPart` payloads and declarative
+//!   [`mod_api_contract::AttachmentSchema`]s, and the single canonical
+//!   [`mod_api_contract::ModWireEnvelope`] binary codec shared by WASM,
+//!   native, and declarative mod backends.
+//! - [`engine_primitives`]: declarative parallel engine primitives —
+//!   [`engine_primitives::ItemStorageSpec`]/[`engine_primitives::FluidTankSpec`]/
+//!   [`engine_primitives::EnergyBufferSpec`]/[`engine_primitives::PipeNetworkSpec`],
+//!   [`engine_primitives::RecipeProcessorSpec`] with multi-input
+//!   item/fluid matching, below-block heat/catalyst/power requirements,
+//!   container remainders and tick durations, [`engine_primitives::KineticNodeSpec`]
+//!   RPM/direction/stress solving with gear ratios and meshing reversal,
+//!   and [`engine_primitives::AnimatedBerSpec`] GPU-ready client transforms —
+//!   all pure steppers for `mod-offload` parallel regions and client
+//!   instancing with zero per-tick guest callbacks.
 
 #![deny(unsafe_code)]
 
@@ -225,6 +245,7 @@ pub mod data_loader;
 pub mod dep_resolver;
 pub mod dimension_mod;
 pub mod ecosystem_compat;
+pub mod engine_primitives;
 pub mod fallback;
 pub mod hard_mod_primitives;
 pub mod intermediary_map;
@@ -234,6 +255,7 @@ pub mod loot_modifier_engine;
 pub mod magic_primitives;
 pub mod mine_cut_all;
 pub mod mixin_lifter;
+pub mod mod_api_contract;
 pub mod mod_router;
 pub mod mod_sync;
 pub mod mod_tick_runtime;
