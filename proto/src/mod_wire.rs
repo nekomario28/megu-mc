@@ -1616,7 +1616,7 @@ mod tests {
         assert_eq!(decoded, manifest);
         assert_eq!(
             decoded.entries[0].sha256_hex(),
-            "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+            "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
         );
         assert_eq!(
             mod_manifest_sha1_hex(&sha1),

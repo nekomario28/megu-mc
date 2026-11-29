@@ -509,7 +509,7 @@ fn candidate_client_jars() -> Vec<PathBuf> {
 fn real_jar_atlases_parse_and_resolve_with_zero_missingno() {
     // Find a client JAR carrying the vanilla atlas documents; portable skip
     // on hosts without one (same convention as the gpu visual-parity tests).
-    let mut index = None;
+    let mut found = None;
     for jar in candidate_client_jars() {
         if !jar.is_file() {
             continue;
@@ -517,22 +517,24 @@ fn real_jar_atlases_parse_and_resolve_with_zero_missingno() {
         let Ok(bytes) = std::fs::read(&jar) else {
             continue;
         };
-        let Ok(candidate) = ZipSliceIndex::open(&bytes) else {
-            continue;
-        };
-        let has_atlases = candidate
-            .entries()
-            .iter()
-            .any(|entry| entry.name == "assets/minecraft/atlases/blocks.json");
+        let has_atlases = ZipSliceIndex::open(&bytes)
+            .ok()
+            .is_some_and(|candidate| {
+                candidate
+                    .entries()
+                    .iter()
+                    .any(|entry| entry.name == "assets/minecraft/atlases/blocks.json")
+            });
         if has_atlases {
-            index = Some((jar, bytes, candidate));
+            found = Some((jar, bytes));
             break;
         }
     }
-    let Some((jar, bytes, index)) = index else {
+    let Some((jar, bytes)) = found else {
         eprintln!("no vanilla client JAR with atlases found; skipping contract test");
         return;
     };
+    let index = ZipSliceIndex::open(&bytes).expect("open verified client JAR");
     let atlas_names: Vec<String> = index
         .entries()
         .iter()

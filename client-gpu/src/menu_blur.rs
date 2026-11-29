@@ -391,7 +391,7 @@ impl MenuBlur {
                 out_size: if index == MENU_BLUR_PASSES.len() - 1 {
                     [output_size.0 as f32, output_size.1 as f32, 0.0, 0.0]
                 } else {
-                    work_size
+                    [work_size[0], work_size[1], 0.0, 0.0]
                 },
                 params: [*dir_x, *dir_y, radius, *multiplier],
             };

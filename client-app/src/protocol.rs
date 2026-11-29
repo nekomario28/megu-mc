@@ -8716,7 +8716,8 @@ mod tests {
             b
         }
         for flat in [true, false] {
-            let mut r = WireReader::new(&body(flat));
+            let raw = body(flat);
+            let mut r = WireReader::new(&raw);
             let (dim_type, dim_name, game_mode, is_flat) =
                 decode_spawn_info_tail(&mut r, false, false).unwrap();
             assert_eq!(dim_type, 0);

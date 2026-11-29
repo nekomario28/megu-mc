@@ -70,6 +70,10 @@ pub use megu_core::crypto::{sha256, sha256_hex, Sha256};
 /// Protocol 767 `CustomPacketPayload` channel carrying `MSY1` sync bodies.
 pub const MOD_SYNC_CHANNEL: &str = "megu:mod_sync_v1";
 
+/// Protocol 767 `CustomPacketPayload` channel carrying license-clean `MMT1`
+/// distribution manifests (mirrored from `proto::mod_wire::MOD_MANIFEST_CHANNEL`).
+pub const MOD_MANIFEST_CHANNEL: &str = "megu:mod_manifest_v1";
+
 /// 4-byte magic prefix of every [`encode_sync_manifest`] body. The `1` is
 /// the wire version: a future incompatible frame bumps the magic, so old
 /// decoders fail closed on the magic check instead of misparsing.

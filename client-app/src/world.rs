@@ -8886,7 +8886,7 @@ mod tests {
 
     #[test]
     fn redstone_wire_power_gradient_matches_the_vanilla_sixteen_entries() {
-        let Some(facts) = graphics_facts() else {
+        let Some(facts) = crate::visual_facts::active() else {
             return;
         };
         assert_eq!(facts.wire_colors(), &REDSTONE_POWER_COLORS);
@@ -9084,7 +9084,7 @@ mod tests {
     /// grass colour and the petals are untinted by their model.
     #[test]
     fn flower_pot_and_pink_petals_use_the_grass_lambda() {
-        let Some(facts) = graphics_facts() else {
+        let Some(facts) = crate::visual_facts::active() else {
             return;
         };
         assert_eq!(state_tint("potted_fern", ""), (0x79c05a, true));
@@ -9867,7 +9867,7 @@ mod survival_wiring_tests {
     /// artifact's own `DyeColor` colours.
     #[test]
     fn beacon_visual_snapshot_walks_stained_glass_into_beam_sections() {
-        let Some(facts) = graphics_facts() else {
+        let Some(facts) = crate::visual_facts::active() else {
             return;
         };
         let table = snapshot_table();
