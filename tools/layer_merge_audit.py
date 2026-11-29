@@ -122,9 +122,6 @@ SITES = {
         'test-only copy of the production assembler with the same order. It '
         'shadows the production function inside the test module, so it must '
         'stay identical (reported as duplicate-owner debt).'),
-    ('src/worldgen.rs', 'dp_files_one'): (
-        'low-to-high', 'last-wins', 'high',
-        'test helper that models the datapack tag-file overlay in pack order.'),
     ('src/block_registry.rs', 'dp_tag_files'): (
         'low-to-high', 'last-wins', 'high',
         'walks `Gen::packs()`, so the layers arrive low-to-high '
@@ -176,6 +173,10 @@ EXTRAS = {
         'single-layer', 'last-wins', 'high',
         'folds the official JAR, the lowest layer; resource packs fold after '
         'it in the caller.'),
+    ('src/worldgen.rs', 'dp_files_one'): (
+        'low-to-high', 'delegated', 'high',
+        'walks `dp_pack_worldgen_files` (low-to-high over `wg_packs`) and inserts '
+        'each key over the vanilla JAR base so later packs win.'),
     ('src/worldgen.rs', 'register_datapack_dimensions'): (
         'low-to-high', 'last-wins', 'high',
         'dimension sources arrive in pack order; a later pack re-registers '
@@ -287,6 +288,14 @@ def audit(root):
                                      function=name, line=0, hint=HINT_MISSING))
                 continue
             if inferred:
+                if key not in found:
+                    findings.append(dict(
+                        rule='layer_merge_shape_drift', file=relative,
+                        function=name, line=0,
+                        declared=f'{walk}/{admission}',
+                        observed='not-inferred',
+                        hint=HINT_DRIFT))
+                    continue
                 observed, line = found[key]
                 if admission != 'delegated' and observed != (walk, admission):
                     findings.append(dict(
