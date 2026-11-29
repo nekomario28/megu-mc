@@ -2446,7 +2446,10 @@ impl Goal for TemptGoal {
 #[derive(Debug)]
 pub(crate) struct BreedGoal {
     pub priority: i32,
-    nearby_ticks: u32,
+    /// Vanilla `BreedGoal.timer`: counts every goal tick from `start`, not
+    /// just the close ones; the `< 9.0` partner distance only gates the tick
+    /// the threshold is crossed on.
+    love_ticks: u32,
     completed: bool,
 }
 
@@ -2454,7 +2457,7 @@ impl BreedGoal {
     pub fn new(priority: i32) -> Self {
         Self {
             priority,
-            nearby_ticks: 0,
+            love_ticks: 0,
             completed: false,
         }
     }
@@ -2479,20 +2482,28 @@ impl Goal for BreedGoal {
         }
         Self::valid_mate(ctx).is_some() && !self.completed
     }
+    fn can_continue_to_use(&mut self, ctx: &GoalContext<'_>) -> bool {
+        // Vanilla `BreedGoal.canContinueToUse`: the partner must still be in
+        // love and `timer` must stay below 60; the mob's own love flag and the
+        // partner distance are not re-checked here. `completed` stands in for
+        // the love both parents lose to `spawnChildFromBreeding`.
+        !self.completed
+            && self.love_ticks < 60
+            && ctx.mate.is_some_and(|mate| mate.in_love)
+    }
     fn start(&mut self, _: &GoalContext<'_>) {
-        self.nearby_ticks = 0;
+        self.love_ticks = 0;
     }
     fn tick(&mut self, ctx: &GoalContext<'_>) -> Option<GoalOutput> {
+        // Vanilla increments `timer` unconditionally at the top of `tick`;
+        // walking to the partner keeps counting even while it is out of reach.
+        self.love_ticks = self.love_ticks.saturating_add(1);
         let mate = Self::valid_mate(ctx)?;
-        let nearby = entity_distance_sq(ctx.position, mate.position) <= 9.0;
-        self.nearby_ticks = if nearby {
-            self.nearby_ticks.saturating_add(1)
-        } else {
-            0
-        };
-        // Vanilla `loveTime >= adjustedTickDelay(60)`.
-        let breed_target =
-            (self.nearby_ticks >= self.adjusted_tick_delay(60)).then_some(mate.entity_id);
+        // Vanilla `timer >= adjustedTickDelay(60) && distanceToSqr < 9.0`.
+        let breed_target = (!self.completed
+            && self.love_ticks >= self.adjusted_tick_delay(60)
+            && entity_distance_sq(ctx.position, mate.position) < 9.0)
+            .then_some(mate.entity_id);
         if breed_target.is_some() {
             self.completed = true;
         }
@@ -2504,7 +2515,7 @@ impl Goal for BreedGoal {
         })
     }
     fn stop(&mut self, _: &GoalContext<'_>) {
-        self.nearby_ticks = 0;
+        self.love_ticks = 0;
     }
 }
 
@@ -5076,7 +5087,9 @@ mod mob_ai_tests {
         selector.tick(&ctx);
         assert_eq!(selector.running_count(), 0);
         ctx.nearest_player = Some(player);
-        for _ in 0..98 {
+        // Vanilla `calmDown = reducedTickDelay(100)` = 50 selector updates;
+        // the goal re-arms on the 51st.
+        for _ in 0..50 {
             assert!(selector.tick(&ctx).move_target.is_none());
         }
         assert_eq!(selector.tick(&ctx).move_target, Some(player.position));
@@ -5097,7 +5110,9 @@ mod mob_ai_tests {
             in_love: true,
             ..GoalContext::default()
         };
-        for _ in 0..59 {
+        // Vanilla fires on goal-tick `adjustedTickDelay(60)` = 30 selector
+        // updates (60 entity ticks), the first tick the partner is inside 3.
+        for _ in 0..29 {
             assert_eq!(selector.tick(&ctx).breed_target, None);
         }
         assert_eq!(selector.tick(&ctx).breed_target, Some(16));
@@ -5220,11 +5235,15 @@ mod mob_ai_tests {
                 (0.4, 0.0, 0.0)
             );
         }
-        // Once the impulse ends the melee chase stride returns.
+        // Once the impulse ends the leap goal keeps its flags until the next
+        // selector update tick's cleanup, so an off-phase tick emits no stride;
+        // the melee chase stride returns on the following full tick.
         let mut stride = None;
         for _ in 0..60 {
             let step = tick_mob_ai_step(&mut profile, &ctx);
-            if step.movement_delta != (0.4, 0.0, 0.0) {
+            if step.movement_delta != (0.4, 0.0, 0.0)
+                && step.movement_delta != (0.0, 0.0, 0.0)
+            {
                 stride = Some(step);
                 break;
             }
@@ -6238,15 +6257,16 @@ mod mob_ai_tests {
         assert!(selector_full_tick(3, 1));
         assert!(!selector_full_tick(4, 1));
         assert!(selector_full_tick(4, 2));
-        // Over a hundred ticks each entity gets the odd ticks or the even ones,
-        // plus the two-tick warm-up at the start.
+        // Over a hundred ticks an even-id entity gets the even ticks plus the
+        // tick-1 warm-up (51); an odd-id entity's phase already covers tick 1,
+        // so it gets exactly the 50 odd ticks.
         let window = |entity_id| {
             (1..=100u32)
                 .filter(|&tick| selector_full_tick(tick, entity_id))
                 .count()
         };
         assert_eq!(window(0), 51);
-        assert_eq!(window(5), 51);
+        assert_eq!(window(5), 50);
         // Neighbouring ids are on opposite phases.
         for tick in 3..=20u32 {
             assert_ne!(selector_full_tick(tick, 4), selector_full_tick(tick, 5));

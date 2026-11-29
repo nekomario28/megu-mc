@@ -2374,8 +2374,11 @@ mod tests {
             "level 4 -> 2 raises getAmount 4 -> 6, so the reschedule must draw"
         );
 
-        // The same geometry for water re-liquifies identically, but `WaterFluid` inherits
-        // `FlowingFluid.getSpreadDelay`, so the plan must not ask for a quadrupled delay.
+        // The same geometry for water re-liquifies stronger, not identically:
+        // `WaterFluid.getDropOff` is 1, so `getNewLiquid` answers LEVEL 7
+        // (Megu level 1) instead of lava's LEVEL 6 (Megu level 2). `WaterFluid`
+        // inherits `FlowingFluid.getSpreadDelay`, so the plan must not ask for
+        // a quadrupled delay.
         let mut water = ContactWorld::new(0);
         water.cells.insert((0, -1, 0), Cell::Solid);
         water
@@ -2385,7 +2388,7 @@ mod tests {
             .cells
             .insert((1, 0, 0), Cell::Fluid(fluid(Kind::Water, 0)));
         let plan = tick(&mut water, (0, 0, 0), Kind::Water, false, false).unwrap();
-        assert_eq!(plan.updated_self, Some(fluid(Kind::Water, 2)));
+        assert_eq!(plan.updated_self, Some(fluid(Kind::Water, 1)));
         assert!(
             !plan.rising_lava_step,
             "water never quadruples its spread delay"

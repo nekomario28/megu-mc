@@ -893,7 +893,17 @@ mod entity_push_tests {
             }
         }
         // The pile is still lethal, just at vanilla's rate (4 accepted hits, 10 ticks apart).
+        // Vanilla wander and the push response itself drift the cows apart, so the
+        // fixture re-stacks them each tick: the window-limited rate is what is
+        // under test, not pile stability.
         for _ in 0..80 {
+            {
+                let ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
+                for (i, m) in ms.iter().enumerate() {
+                    *m.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+                        (0.5 + (i as f64) * 1e-4, 64.0, 4.5, 0.0, 0.0);
+                }
+            }
             TICK.fetch_add(1, Ordering::Relaxed);
             mob_tick();
             if mobs().lock().unwrap_or_else(|e| e.into_inner()).len() < 25 {

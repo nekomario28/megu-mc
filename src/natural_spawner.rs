@@ -295,6 +295,7 @@ impl NaturalSpawnState {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn count(&self, category: MobCategory) -> u64 {
         self.counts[category.index()]
     }
@@ -3098,12 +3099,16 @@ fn try_spawn_mob_group(
     }
 
     #[test]
-    fn pack_stops_at_global_cap_without_overshooting() {
+    fn pack_gate_is_read_once_and_the_admitted_pack_overshoots() {
         let mut world = MockWorld::new();
         let mut state = NaturalSpawnState::new(289, true);
         for _ in 0..69 {
             state.count_existing(MobCategory::Monster, pos(300, 65, 300), None, &[7]);
         }
+        // `spawnForChunk` reads `canSpawnForCategory` once per (chunk,
+        // category): 69 < 70 admits the pass, and `spawnCategoryForPosition`
+        // never re-reads the counters, so the whole pack lands on top of the
+        // census instead of stopping at the cap.
         let n = try_spawn_mob_group(
             &mut world,
             &mut state,
@@ -3111,17 +3116,18 @@ fn try_spawn_mob_group(
             pos(0, 65, 0),
             &mut Lcg::new(17),
         );
-        assert_eq!(n, 1);
-        assert_eq!(state.count(MobCategory::Monster), 70);
-        assert_eq!(world.inserted.len(), 1);
+        assert_eq!(n, 12);
+        assert_eq!(state.count(MobCategory::Monster), 81);
+        assert_eq!(world.inserted.len(), 12);
         assert_eq!(
             state
                 .local_caps
                 .as_ref()
                 .unwrap()
                 .count(7, MobCategory::Monster),
-            70
+            81
         );
+        // The next chunk's gate reads the overshot census and refuses.
         assert_eq!(
             try_spawn_mob_group(
                 &mut world,
