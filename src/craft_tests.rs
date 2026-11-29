@@ -291,10 +291,12 @@ fn crafting_shift_click_moves_each_available_result_and_consumes_inputs() {
     let mut grid = HashMap::from([(1, (log, 2, Vec::new()))]);
     let mut inv = HashMap::new();
 
-    let overflow = quick_move_crafting_result(&mut inv, &mut grid, 1..=4, craft_result);
+    let overflow = quick_move_crafting_result(&mut inv, &mut grid, 1..=4, craft_result, 0);
 
     assert!(overflow.is_empty());
-    assert_eq!(inv.get(&9), Some(&(planks, 8, Vec::new())));
+    // The result moves into the player slots reversed — hotbar first — so the
+    // first stack lands on inventory key 44, not the main-inventory head.
+    assert_eq!(inv.get(&44), Some(&(planks, 8, Vec::new())));
     assert!(grid.is_empty());
 }
 
@@ -514,4 +516,296 @@ fn vanilla_decorated_pot_keeps_north_east_south_west_decoration_order() {
         north_east_south_west[3],
     ];
     assert_eq!(eval_decorated_pot(&recipe, &invalid), None);
+}
+
+/// Packet-path container click tests: each builds the real `0x0e`
+/// ServerboundContainerClick body and drives `play_c2s_window_click`, so the
+/// assertions pin the wire-visible state vanilla's `doClick` produces.
+mod container_click_wire_tests {
+    use super::*;
+
+    fn click_packet(wid: u8, slot: i16, btn: u8, mode: i32) -> Vec<u8> {
+        let mut b = vec![wid];
+        write_varint(&mut b, 0);
+        b.extend_from_slice(&slot.to_be_bytes());
+        b.push(btn);
+        write_varint(&mut b, i64::from(mode));
+        b
+    }
+
+    fn window_click(me: &Arc<Client>, wid: u8, slot: i16, btn: u8, mode: i32) {
+        let now = Instant::now();
+        let mut retry_chunks = false;
+        let mut keepalive = connection_limits::KeepaliveState::new(now);
+        let mut keepalive_sent_at = None;
+        let mut view = 8;
+        let mut held_slot = 0;
+        let mut chat_throttle = connection_limits::ChatThrottle::new(now);
+        let mut move_guard = ingress_guard::MovementFloodGuard::new();
+        let mut cx = PlayPacketContext {
+            me,
+            retry_chunks: &mut retry_chunks,
+            keepalive: &mut keepalive,
+            keepalive_sent_at: &mut keepalive_sent_at,
+            view: &mut view,
+            held_slot: &mut held_slot,
+            chat_throttle: &mut chat_throttle,
+            move_guard: &mut move_guard,
+        };
+        let _ = play_c2s_window_click(&mut cx, &click_packet(wid, slot, btn, mode));
+    }
+
+    fn cursor(me: &Client) -> Stack {
+        me.cursor.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn inv_stack(me: &Client, key: i16) -> Option<Stack> {
+        me.inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+    }
+
+    #[test]
+    fn furnace_output_quickmove_scans_player_slots_hotbar_first() {
+        let _guard = crate::world_guard();
+        let (me, _peer) = crate::effect_tests::client_pair();
+        let me = Arc::new(me);
+        let fp: DimBlockPos = (DimId::Overworld, 11, 70, 11);
+        *me.open_furnace.lock().unwrap_or_else(|e| e.into_inner()) = Some(fp);
+        let cooked = name_to_item("cooked_beef").unwrap();
+        furnaces().lock().unwrap_or_else(|e| e.into_inner()).insert(
+            fp,
+            Furnace {
+                output: (cooked, 64, Vec::new()),
+                ..Furnace::empty()
+            },
+        );
+
+        // Shift-click the output (window slot 2): vanilla
+        // `moveItemStackTo(stack, 3, 39, true)` scans the player slots in
+        // reverse, so the stack lands on hotbar key 44, not main key 9.
+        window_click(&me, 2, 2, 0, 1);
+
+        assert_eq!(
+            inv_stack(&me, 44),
+            Some((cooked, 64, Vec::new())),
+            "furnace output quick-move must fill the hotbar end first"
+        );
+        assert_eq!(inv_stack(&me, 9), None);
+        assert!(
+            furnaces()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&fp)
+                .is_none_or(|f| f.output.1 == 0),
+            "the output slot drains once everything fits"
+        );
+        furnaces().lock().unwrap_or_else(|e| e.into_inner()).remove(&fp);
+    }
+
+    #[test]
+    fn furnace_fuel_slot_enforces_mayplace_and_bucket_cap() {
+        let _guard = crate::world_guard();
+        let (me, _peer) = crate::effect_tests::client_pair();
+        let me = Arc::new(me);
+        let fp: DimBlockPos = (DimId::Overworld, 12, 70, 12);
+        *me.open_furnace.lock().unwrap_or_else(|e| e.into_inner()) = Some(fp);
+        let dirt = name_to_item("dirt").unwrap();
+        let bucket = name_to_item("bucket").unwrap();
+        let lava_bucket = name_to_item("lava_bucket").unwrap();
+
+        // `FurnaceFuelSlot.mayPlace` = isFuel || Items.BUCKET: dirt is refused
+        // outright — slot and cursor both stay put.
+        *me.cursor.lock().unwrap_or_else(|e| e.into_inner()) = (dirt, 5, Vec::new());
+        window_click(&me, 2, 1, 0, 0);
+        assert_eq!(cursor(&me), (dirt, 5, Vec::new()));
+        {
+            let fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(fs.get(&fp).map(|f| f.fuel.1).unwrap_or(0), 0);
+        }
+
+        // The empty bucket is placeable but `getMaxStackSize` caps it at one.
+        *me.cursor.lock().unwrap_or_else(|e| e.into_inner()) = (bucket, 2, Vec::new());
+        window_click(&me, 2, 1, 0, 0);
+        {
+            let fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(fs.get(&fp).map(|f| f.fuel.clone()), Some((bucket, 1, Vec::new())));
+        }
+        assert_eq!(cursor(&me), (bucket, 1, Vec::new()));
+
+        // A real fuel stack merges up to the slot/item max.
+        *me.cursor.lock().unwrap_or_else(|e| e.into_inner()) = (lava_bucket, 1, Vec::new());
+        window_click(&me, 2, 1, 0, 0);
+        {
+            let fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
+            // Different item: the carried stack (count 1) fits the slot max,
+            // so vanilla swaps — bucket goes to the cursor, lava to the slot.
+            assert_eq!(fs.get(&fp).map(|f| f.fuel.0), Some(lava_bucket));
+        }
+        assert_eq!(cursor(&me).0, bucket);
+        furnaces().lock().unwrap_or_else(|e| e.into_inner()).remove(&fp);
+    }
+
+    #[test]
+    fn throw_click_requires_an_empty_cursor() {
+        let _guard = crate::world_guard();
+        let (me, _peer) = crate::effect_tests::client_pair();
+        let me = Arc::new(me);
+        let stone = name_to_item("stone").unwrap();
+        let coal = name_to_item("coal").unwrap();
+        me.inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(9, (stone, 3, Vec::new()));
+        *me.cursor.lock().unwrap_or_else(|e| e.into_inner()) = (coal, 1, Vec::new());
+        let drops_before = drops().lock().unwrap_or_else(|e| e.into_inner()).len();
+
+        // `doClick`'s THROW arm starts with `carried.isEmpty()`: a cursor-held
+        // stack makes the click a no-op even though the slot has items.
+        window_click(&me, 0, 9, 0, 4);
+        assert_eq!(inv_stack(&me, 9), Some((stone, 3, Vec::new())));
+        assert_eq!(cursor(&me), (coal, 1, Vec::new()));
+        assert_eq!(
+            drops().lock().unwrap_or_else(|e| e.into_inner()).len(),
+            drops_before
+        );
+
+        // With an empty cursor, button 0 throws one and any other button the
+        // whole stack.
+        *me.cursor.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0, Vec::new());
+        window_click(&me, 0, 9, 0, 4);
+        assert_eq!(inv_stack(&me, 9), Some((stone, 2, Vec::new())));
+        window_click(&me, 0, 9, 2, 4);
+        assert_eq!(inv_stack(&me, 9), None);
+        assert_eq!(
+            drops().lock().unwrap_or_else(|e| e.into_inner()).len(),
+            drops_before + 2
+        );
+    }
+
+    #[test]
+    fn craft_result_right_click_takes_half_and_consumes_once() {
+        let _guard = crate::world_guard();
+        let (me, _peer) = crate::effect_tests::client_pair();
+        let me = Arc::new(me);
+        let log = name_to_item("oak_log").unwrap();
+        let planks = name_to_item("oak_planks").unwrap();
+        // Two logs in the 2x2 grid: each take consumes one and crafts four
+        // planks.
+        me.craft
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(1, (log, 2, Vec::new()));
+
+        // ResultSlot (`mayPlace` false): right-click with an empty cursor
+        // takes `(count+1)/2` = 2 of the 4-plank result and still consumes
+        // the single log through `onTake`.
+        window_click(&me, 0, 0, 1, 0);
+        assert_eq!(cursor(&me), (planks, 2, Vec::new()));
+        assert_eq!(
+            me.craft
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&1),
+            Some(&(log, 1, Vec::new())),
+            "one take consumes exactly one log"
+        );
+
+        // The cursor already holds the result item, so the same-item path
+        // tops it up by the whole fresh result (2 + 4 <= 64).
+        window_click(&me, 0, 0, 1, 0);
+        assert_eq!(cursor(&me), (planks, 6, Vec::new()));
+        assert!(
+            me.craft
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn craft_result_quickmove_prefers_the_hotbar_end() {
+        let _guard = crate::world_guard();
+        let (me, _peer) = crate::effect_tests::client_pair();
+        let me = Arc::new(me);
+        let planks = name_to_item("oak_planks").unwrap();
+        let table = name_to_item("crafting_table").unwrap();
+        {
+            let mut grid = me.craft.lock().unwrap_or_else(|e| e.into_inner());
+            for slot in 1..=4 {
+                grid.insert(slot, (planks, 1, Vec::new()));
+            }
+        }
+
+        // Shift-click the 2x2 result: `quickMoveStack` moves into the player
+        // slots reversed — hotbar key 44 first, not main key 9.
+        window_click(&me, 0, 0, 0, 1);
+        assert_eq!(inv_stack(&me, 44), Some((table, 1, Vec::new())));
+        assert_eq!(inv_stack(&me, 9), None);
+        assert!(
+            me.craft
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn crafting_table_shift_click_fills_the_grid_before_swapping_halves() {
+        let _guard = crate::world_guard();
+        let (me, _peer) = crate::effect_tests::client_pair();
+        let me = Arc::new(me);
+        *me.open_table.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        let stone = name_to_item("stone").unwrap();
+        me.inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(9, (stone, 5, Vec::new()));
+
+        // Window slot 10 is inventory key 9. `CraftingMenu.quickMoveStack`
+        // tries the 3x3 grid (slots 1..10) before the hotbar/main swap, so a
+        // plain stack lands in craft grid slot 1.
+        window_click(&me, 3, 10, 0, 1);
+        assert_eq!(
+            me.craft9
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&1),
+            Some(&(stone, 5, Vec::new()))
+        );
+        assert_eq!(inv_stack(&me, 9), None);
+    }
+
+    #[test]
+    fn pickup_all_needs_an_empty_clicked_slot_and_runs_two_passes() {
+        let _guard = crate::world_guard();
+        let (me, _peer) = crate::effect_tests::client_pair();
+        let me = Arc::new(me);
+        let stone = name_to_item("stone").unwrap();
+        me.inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(9, (stone, 64, Vec::new()));
+        me.inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(10, (stone, 3, Vec::new()));
+        *me.cursor.lock().unwrap_or_else(|e| e.into_inner()) = (stone, 1, Vec::new());
+
+        // Double-click on an occupied pickable slot is a vanilla no-op.
+        window_click(&me, 0, 9, 0, 6);
+        assert_eq!(cursor(&me), (stone, 1, Vec::new()));
+        assert_eq!(inv_stack(&me, 9), Some((stone, 64, Vec::new())));
+
+        // Double-click on an empty slot gathers: pass 0 skips the full stack
+        // and takes the partial one first, pass 1 drains the rest of the full
+        // stack — cursor caps at 64, leaving 4 behind in slot 9.
+        window_click(&me, 0, 11, 0, 6);
+        assert_eq!(cursor(&me).1, 64);
+        assert_eq!(inv_stack(&me, 9), Some((stone, 4, Vec::new())));
+        assert_eq!(inv_stack(&me, 10), None);
+        assert_eq!(inv_stack(&me, 11), None);
+    }
 }

@@ -5851,7 +5851,15 @@ fn consume_crafting_grid(
         } else {
             grid.insert(slot, (item, count - 1, comps));
             if let Some(remainder) = remainder {
-                overflow.push(remainder);
+                // `ResultSlot.onTake`: a remainder identical to the stack left
+                // in the slot merges into it; anything else joins the
+                // inventory through the caller's `Inventory.add` path.
+                let left = grid.get(&slot).cloned().unwrap_or_default();
+                if left.1 > 0 && left.0 == remainder.0 && left.2 == remainder.2 {
+                    grid.insert(slot, (remainder.0, remainder.1 + left.1, remainder.2));
+                } else {
+                    overflow.push(remainder);
+                }
             }
         }
     }
@@ -5872,28 +5880,50 @@ fn return_crafting_grid_to_inventory(
     overflow
 }
 
+/// `doClick`'s QUICK_MOVE retry on a craft result: `quickMoveStack` moves the
+/// result into the player slots in reverse (hotbar first — vanilla
+/// `moveItemStackTo(9, 45, true)` / `(10, 46, true)`), consumes one recipe on
+/// a successful move, drops what did not fit (`player.drop(rem, false)`), and
+/// repeats while the slot's new result is the same item as the copy taken
+/// before the move. `selected` is the hotbar index `Inventory.add` merges
+/// remainders toward first. Returns the stacks that must drop.
 fn quick_move_crafting_result(
     inv: &mut HashMap<i16, Stack>,
     grid: &mut HashMap<i16, Stack>,
     slots: std::ops::RangeInclusive<i16>,
     result: fn(&HashMap<i16, Stack>) -> Option<Stack>,
+    selected: i16,
 ) -> Vec<Stack> {
-    let mut overflow = Vec::new();
-    for _ in 0..64 {
-        let Some(output) = result(grid) else { break };
-        let mut trial = inv.clone();
-        if move_to_slots(&mut trial, 9..=44, output).1 > 0 {
+    let mut drops = Vec::new();
+    let mut previous = None;
+    loop {
+        let Some(output) = result(grid) else {
+            break;
+        };
+        // `ItemStack.isSameItem` between consecutive results: a changed result
+        // item ends the retry, matching the doClick while-condition.
+        if previous.is_some_and(|item| item != output.0) {
             break;
         }
-        *inv = trial;
-        for remainder in consume_crafting_grid(grid, slots.clone()) {
-            let remainder = move_to_slots(inv, 9..=44, remainder);
+        previous = Some(output.0);
+        let count = output.1;
+        let rem = move_to_slots(inv, (9..=44).rev(), output);
+        if rem.1 == count {
+            // `moveItemStackTo` moved nothing: `quickMoveStack` returns EMPTY
+            // and the result slot keeps its stack.
+            break;
+        }
+        if rem.1 > 0 {
+            drops.push(rem);
+        }
+        for mut remainder in consume_crafting_grid(grid, slots.clone()) {
+            pickup_into_inventory(inv, selected, false, &mut remainder);
             if remainder.1 > 0 {
-                overflow.push(remainder);
+                drops.push(remainder);
             }
         }
     }
-    overflow
+    drops
 }
 
 /// Hurt Animation (`0x24`): entity id + the hurt direction yaw vanilla computes

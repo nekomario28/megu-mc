@@ -11024,8 +11024,10 @@ fn creative_slot_clamp(st: &mut Stack) {
     }
 }
 
+/// `handleSetCreativeModeSlot` accepts exactly the player-menu storage
+/// slots: 1..=45. Slot 0 is the crafting output and 46+ do not exist.
 fn creative_inventory_slot(slot: i16) -> bool {
-    (0..=45).contains(&slot)
+    (1..=45).contains(&slot)
 }
 
 #[cfg(test)]
@@ -11058,7 +11060,10 @@ mod creative_slot_wire_tests {
     #[test]
     fn creative_slot_range_matches_player_menu() {
         assert!(!creative_inventory_slot(-1));
-        assert!(creative_inventory_slot(0));
+        // Slot 0 is the crafting output: `handleSetCreativeModeSlot` only
+        // stores slots 1..=45.
+        assert!(!creative_inventory_slot(0));
+        assert!(creative_inventory_slot(1));
         assert!(creative_inventory_slot(45));
         assert!(!creative_inventory_slot(46));
     }
@@ -11275,6 +11280,12 @@ fn pickup_is_damaged(st: &Stack) -> bool {
             .or_else(|| armor_max_damage(st.0))
             .is_some_and(|max| max > 0)
 }
+/// `ItemStack.isStackable` (1.21.1 `cuq.k`): `getMaxStackSize() > 1` and not a
+/// damaged damageable item, so `moveItemStackTo`'s merge pass skips a
+/// nearly-broken tool and sends it to an empty slot instead.
+fn stack_is_stackable(st: &Stack) -> bool {
+    stack_max_of(st) > 1 && !pickup_is_damaged(st)
+}
 fn pickup_slot_with_space(map: &HashMap<i16, Stack>, selected: i16, source: &Stack) -> Option<i16> {
     [36 + selected, 45]
         .into_iter()
@@ -11334,7 +11345,7 @@ fn merge_into_slots(
     order: impl Iterator<Item = i16>,
     source: &mut Stack,
 ) {
-    if stack_max_of(source) <= 1 {
+    if !stack_is_stackable(source) {
         return;
     }
     for slot in order {
@@ -11347,7 +11358,8 @@ fn merge_into_slots(
     }
 }
 // Horizon menu::move_to's two phases (MIT): merge first, then one empty slot.
-// The order is supplied by the menu; a chest sends items to inventory in reverse.
+// The order is supplied by the menu; result slots pass the player range
+// reversed (hotbar first), container menus pass it forward.
 fn move_to_slots(
     map: &mut HashMap<i16, Stack>,
     order: impl Iterator<Item = i16> + Clone,
@@ -11364,6 +11376,23 @@ fn move_to_slots(
         }
     }
     source
+}
+/// `doClick`'s QUICK_MOVE retry: `quickMoveStack` is one `moveItemStackTo`
+/// pass, and the click repeats it while the source slot still holds the same
+/// item — so unstackable items fan out one-per-slot and partial fills keep
+/// going until a whole pass moves nothing.
+fn move_to_slots_retry(
+    map: &mut HashMap<i16, Stack>,
+    order: impl Iterator<Item = i16> + Clone,
+    mut source: Stack,
+) -> Stack {
+    loop {
+        let before = source.1;
+        source = move_to_slots(map, order.clone(), source);
+        if source.1 == 0 || source.1 == before {
+            return source;
+        }
+    }
 }
 // ---------- QOL-DEATH: opt-in death-drop original-slot restore ----------
 // Strictly opt-in: `drop_tick` only consults the hint table while this flag is
@@ -11558,27 +11587,38 @@ fn quick_move_chest(
             _ => (cp, slot),
         };
         if let Some(st) = map_take(all.entry(pos).or_default(), key, u8::MAX) {
-            let rem = move_to_slots(inv, (9..=44).rev(), st);
+            // `ChestMenu.quickMoveStack`: container -> player is
+            // `moveItemStackTo(stack, rows * 9, size, true)` — the player
+            // slots scanned in reverse, hotbar first — retried by `doClick`.
+            let rem = move_to_slots_retry(inv, (9..=44).rev(), st);
             if rem.1 > 0 {
                 all.entry(pos).or_default().insert(key, rem);
             }
         }
     } else if let Some(mut rem) = map_take(inv, slot - rows + 9, u8::MAX) {
-        // Merge across BOTH halves before considering any empty slot.
-        for pos in [cp].into_iter().chain(cp2) {
-            merge_into_slots(all.entry(pos).or_default(), 0..27, &mut rem);
-        }
-        'empty: for pos in [cp].into_iter().chain(cp2) {
-            if rem.1 == 0 {
-                break;
+        loop {
+            let before = rem.1;
+            // Merge across BOTH halves before considering any empty slot.
+            for pos in [cp].into_iter().chain(cp2) {
+                merge_into_slots(all.entry(pos).or_default(), 0..27, &mut rem);
             }
-            let map = all.entry(pos).or_default();
-            for key in 0..27 {
-                if map.get(&key).is_none_or(|st| st.1 == 0) {
-                    let amount = rem.1;
-                    insert_into_slot(map, key, &mut rem, amount);
-                    break 'empty;
+            if rem.1 > 0 {
+                'empty: for pos in [cp].into_iter().chain(cp2) {
+                    if rem.1 == 0 {
+                        break;
+                    }
+                    let map = all.entry(pos).or_default();
+                    for key in 0..27 {
+                        if map.get(&key).is_none_or(|st| st.1 == 0) {
+                            let amount = rem.1;
+                            insert_into_slot(map, key, &mut rem, amount);
+                            break 'empty;
+                        }
+                    }
                 }
+            }
+            if rem.1 == 0 || rem.1 == before {
+                break;
             }
         }
         if rem.1 > 0 {
@@ -14364,9 +14404,11 @@ impl ClickType {
     /// slot click here.
     fn button_allowed(self, button: i8) -> bool {
         match self {
-            Self::Pickup | Self::QuickMove | Self::Throw | Self::PickupAll => {
-                matches!(button, 0 | 1)
-            }
+            Self::Pickup | Self::QuickMove => matches!(button, 0 | 1),
+            // `doClick`'s THROW arm reads `button == 0` vs anything else and
+            // PICKUP_ALL reads `button == 0` vs anything else, so neither arm
+            // has a button guard.
+            Self::Throw | Self::PickupAll => true,
             Self::Swap => (0..9).contains(&button) || button == 40,
             Self::Clone => true,
             Self::QuickCraft => false,
@@ -14402,8 +14444,9 @@ fn move_item_stack_to(
         range.collect()
     };
     let mut moved = false;
-    // `ItemStack.isStackable`: a stack capped at one item never merges.
-    if stack_max_of(source) > 1 {
+    // `ItemStack.isStackable`: a stack capped at one item or a damaged
+    // damageable item never merges.
+    if stack_is_stackable(source) {
         for slot in &order {
             if source.1 == 0 {
                 break;

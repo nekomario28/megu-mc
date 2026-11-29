@@ -72,6 +72,31 @@ fn play_c2s_place_recipe(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacket
     PlayPacketControl::Handled
 }
 
+/// `ServerGamePacketListenerImpl.r`: the creative negative-slot drop budget —
+/// a 200-tick credit that each drop charges 20 against and that decays 1 per
+/// tick, so a burst of ten drops is followed by roughly one per tick.
+static CREATIVE_DROP_STATE: std::sync::OnceLock<Mutex<(i32, u64)>> = std::sync::OnceLock::new();
+fn creative_drop_throttle_allows() -> bool {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let mut st = CREATIVE_DROP_STATE
+        .get_or_init(|| Mutex::new((0, now)))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let elapsed_ticks = now.saturating_sub(st.1) / 50;
+    st.0 =
+        st.0.saturating_sub(elapsed_ticks.min(i32::MAX as u64) as i32);
+    st.1 = now;
+    if st.0 < 200 {
+        st.0 += 20;
+        true
+    } else {
+        false
+    }
+}
+
 fn play_c2s_set_creative_slot(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacketControl {
     let me = Arc::clone(cx.me);
     // set_creative_slot: slot i16 + slot data (creative only)
@@ -79,9 +104,11 @@ fn play_c2s_set_creative_slot(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayP
         let Some((slot, mut st)) = slot_read_wire(b) else {
             return PlayPacketControl::Skip;
         };
-        // Player inventory menu slots are crafting output/input, armor,
-        // inventory, hotbar and offhand (0..=45).
-        if !creative_inventory_slot(slot) {
+        // `handleSetCreativeModeSlot`: negative slots drop the stack under a
+        // throttle instead of storing; slots 0 and 46+ are rejected; a stack
+        // over its max stack size is voided, never clamped.
+        let negative = slot < 0;
+        if slot >= 0 && !creative_inventory_slot(slot) {
             return PlayPacketControl::Skip;
         }
         // fail-closed bomb guard: a stack whose added components
@@ -90,22 +117,38 @@ fn play_c2s_set_creative_slot(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayP
         if !creative_slot_acceptable(&st) {
             return PlayPacketControl::Skip;
         }
-        creative_slot_clamp(&mut st);
+        let count_ok = st.1 == 0 || i64::from(st.1) <= item_stack_max(st.0, &st.2);
+        if !count_ok {
+            return PlayPacketControl::Skip;
+        }
+        if negative {
+            if st.1 > 0 && creative_drop_throttle_allows() {
+                let (px, py, pz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                drop_live_stack((px, py + 1.3, pz), st);
+            }
+            return PlayPacketControl::Handled;
+        }
         // MEGA-W2 §3.1: `ac_sanitize_creative_item` clamps the
         // count for everyone and strips dangerous NBT-bearing
         // components (command/spawner/spawn data, attribute
         // modifiers) from non-operator submissions.
         ac_sanitize_creative_item(&mut st, client_permission_level(&me));
-        if st.1 > 0 {
-            me.inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(slot, st.clone());
+        // Menu slots 1-4 are the 2x2 crafting grid, which lives in `me.craft`,
+        // not the flat `me.inv` map every other slot uses.
+        if (1..=4).contains(&slot) {
+            let mut grid = me.craft.lock().unwrap_or_else(|e| e.into_inner());
+            if st.1 > 0 {
+                grid.insert(slot, st.clone());
+            } else {
+                grid.remove(&slot);
+            }
         } else {
-            me.inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&slot);
+            let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+            if st.1 > 0 {
+                inv.insert(slot, st.clone());
+            } else {
+                inv.remove(&slot);
+            }
         }
         {
             let iv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
@@ -333,6 +376,11 @@ fn play_c2s_window_click_mode0(
     btn: u8,
     click_tail: &[u8],
 ) -> PlayPacketControl {
+    // `doClick`'s PICKUP arm only accepts buttons 0 and 1; any other button
+    // makes the whole click a no-op before any slot is touched.
+    if btn > 1 {
+        return PlayPacketControl::Handled;
+    }
     let chest_pos = *me.open_chest.lock().unwrap_or_else(|e| e.into_inner());
     let shulker_rows = chest_pos.and_then(open_shulker_window_rows);
     if let Some((cp, cp2)) = chest_pos {
@@ -455,17 +503,35 @@ fn play_c2s_window_click_mode0(
             }
         } else if (0..39).contains(&slot) {
             if slot == 2 {
-                // output: take only, merge onto cursor
-                if f.output.1 > 0
-                    && (cur.1 == 0
-                        || (cur.0 == f.output.0
-                            && cur.2 == f.output.2
-                            && cur.1 + f.output.1 <= item_stack_max(f.output.0, &f.output.2) as u8))
-                {
-                    let got = f.output.1;
-                    *cur = (f.output.0, cur.1 + got, f.output.2.clone());
-                    f.output = (0, 0, Vec::new());
+                // output (`FurnaceResultSlot`, `mayPlace` false): whole stack on
+                // left-click with an empty cursor, `(count+1)/2` on right-click,
+                // top-up to the item max when the cursor already holds it.
+                let take = if btn > 1 || f.output.1 == 0 {
+                    0
+                } else if cur.1 == 0 {
+                    if btn == 0 {
+                        f.output.1
+                    } else {
+                        (f.output.1 + 1) / 2
+                    }
+                } else if cur.0 == f.output.0 && cur.2 == f.output.2 {
+                    f.output.1.min(
+                        (item_stack_max(f.output.0, &f.output.2) as i64 - i64::from(cur.1)).max(0)
+                            as u8,
+                    )
+                } else {
+                    0
+                };
+                if take > 0 {
+                    let (out_item, out_comps) = (f.output.0, f.output.2.clone());
+                    f.output.1 -= take;
+                    if f.output.1 == 0 {
+                        f.output = (0, 0, Vec::new());
+                    }
                     f.dirty = true;
+                    *cur = (out_item, cur.1 + take, out_comps);
+                    // `FurnaceResultSlot.onTake` awards the stored xp once per
+                    // take, however many items left the slot.
                     let (px, py, pz, ..) = {
                         let p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
                         *p
@@ -476,26 +542,61 @@ fn play_c2s_window_click_mode0(
                 let m = if slot == 0 { &mut f.input } else { &mut f.fuel };
                 let sv = if m.1 == 0 { None } else { Some(m.clone()) };
                 let cv = cur.clone();
-                if btn == 0 {
+                // `FurnaceFuelSlot`: `mayPlace` = `isFuel || stack == Items.BUCKET`
+                // and `getMaxStackSize` caps the empty bucket at one. The input
+                // slot is a plain `Slot` — anything fits at the item max.
+                let fuel_slot = slot == 1;
+                let may_place = |st: &Stack| {
+                    !fuel_slot
+                        || st.1 == 0
+                        || fuel_ticks(st.0) > 0
+                        || st.0 == name_to_item("bucket").unwrap_or(-1)
+                };
+                let slot_cap = |st: &Stack| -> u8 {
+                    if fuel_slot && st.0 == name_to_item("bucket").unwrap_or(-1) {
+                        1
+                    } else {
+                        item_stack_max(st.0, &st.2).min(64) as u8
+                    }
+                };
+                if !may_place(&cv) {
+                    // A refused placement is a vanilla no-op: slot and cursor
+                    // both stay put.
+                } else if btn == 0 {
                     if cv.1 == 0 {
                         if let Some(s) = sv {
                             *cur = s;
                             *m = (0, 0, Vec::new());
                         }
                     } else {
+                        let cap = slot_cap(&cv);
                         match sv {
                             None => {
-                                *m = cv;
-                                *cur = (0, 0, Vec::new());
+                                let t = cv.1.min(cap);
+                                *m = (cv.0, t, cv.2.clone());
+                                *cur = if t >= cv.1 {
+                                    (0, 0, Vec::new())
+                                } else {
+                                    (cv.0, cv.1 - t, cv.2)
+                                };
                             }
                             Some((si, sc, _cc)) => {
-                                if si == cv.0
-                                    && _cc == cv.2
-                                    && sc as i64 + cv.1 as i64 <= item_stack_max(si, &_cc)
-                                {
-                                    *m = (si, sc + cv.1, _cc);
-                                    *cur = (0, 0, Vec::new());
-                                } else {
+                                if si == cv.0 && _cc == cv.2 {
+                                    // Same item: merge up to the slot cap and
+                                    // keep the overflow on the cursor.
+                                    let room =
+                                        (i64::from(slot_cap(&cv)) - i64::from(sc)).max(0) as u8;
+                                    let t = cv.1.min(room);
+                                    *m = (si, sc + t, _cc);
+                                    *cur = if t >= cv.1 {
+                                        (0, 0, Vec::new())
+                                    } else {
+                                        (cv.0, cv.1 - t, cv.2)
+                                    };
+                                } else if cv.1 <= cap {
+                                    // Vanilla swaps only when the carried stack
+                                    // fits the slot max; an oversized different
+                                    // stack is a no-op.
                                     *m = cv;
                                     *cur = (si, sc, _cc);
                                 }
@@ -516,11 +617,13 @@ fn play_c2s_window_click_mode0(
                     } else {
                         match sv {
                             None => {
-                                *m = (cv.0, 1, cv.2.clone());
+                                *m = (cv.0, 1.min(slot_cap(&cv)), cv.2.clone());
                                 *cur = (cv.0, cv.1 - 1, cv.2);
                             }
                             Some((si, sc, _cc)) => {
-                                if si == cv.0 && _cc == cv.2 && sc < item_stack_max(si, &_cc) as u8
+                                if si == cv.0
+                                    && _cc == cv.2
+                                    && sc < slot_cap(&cv)
                                 {
                                     *m = (si, sc + 1, _cc);
                                     *cur = (cv.0, cv.1 - 1, cv.2);
@@ -610,18 +713,36 @@ fn play_c2s_window_click_mode0(
             }
         } else if slot == 0 {
             if let Some((ri, rc, _rc)) = craft3_result(&grid) {
-                if cur.1 == 0
-                    || (cur.0 == ri && cur.2 == _rc && cur.1 + rc <= item_stack_max(ri, &_rc) as u8)
-                {
+                // ResultSlot (`mayPlace` false): an empty cursor takes the whole
+                // result on left-click or `(count+1)/2` on right-click; a cursor
+                // holding the same item tops up to its max on either button.
+                // Every take fires `onTake` once — one recipe consumed.
+                let take = if btn > 1 {
+                    0
+                } else if cur.1 == 0 {
+                    if btn == 0 {
+                        rc
+                    } else {
+                        (rc + 1) / 2
+                    }
+                } else if cur.0 == ri && cur.2 == _rc {
+                    rc.min(
+                        (item_stack_max(ri, &_rc) as i64 - i64::from(cur.1)).max(0) as u8,
+                    )
+                } else {
+                    0
+                };
+                if take > 0 {
                     let overflow = consume_crafting_grid(&mut grid, 1..=9);
+                    let selected = *me.held.lock().unwrap_or_else(|e| e.into_inner());
                     let (px, py, pz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
-                    for remainder in overflow {
-                        let remainder = move_to_slots(&mut inv, 9..=44, remainder);
+                    for mut remainder in overflow {
+                        pickup_into_inventory(&mut inv, selected, false, &mut remainder);
                         if remainder.1 > 0 {
                             drop_live_stack((px, py + 1.3, pz), remainder);
                         }
                     }
-                    *cur = (ri, cur.1 + rc, _rc.clone());
+                    *cur = (ri, cur.1 + take, _rc.clone());
                 }
             }
         } else if (1..=9).contains(&slot) {
@@ -725,13 +846,29 @@ fn play_c2s_window_click_mode0(
         let mut cur = me.cursor.lock().unwrap_or_else(|e| e.into_inner());
         let mut grid = me.craft.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((ri, rc, _rc)) = craft_result(&grid) {
-            if cur.1 == 0
-                || (cur.0 == ri && cur.2 == _rc && cur.1 + rc <= item_stack_max(ri, &_rc) as u8)
-            {
+            // Same ResultSlot take rules as the 3x3 table: whole stack on
+            // left-click with an empty cursor, `(count+1)/2` on right-click,
+            // top-up to the item max when the cursor already holds the result.
+            let take = if btn > 1 {
+                0
+            } else if cur.1 == 0 {
+                if btn == 0 {
+                    rc
+                } else {
+                    (rc + 1) / 2
+                }
+            } else if cur.0 == ri && cur.2 == _rc {
+                rc.min(
+                    (item_stack_max(ri, &_rc) as i64 - i64::from(cur.1)).max(0) as u8,
+                )
+            } else {
+                0
+            };
+            if take > 0 {
                 let overflow = consume_crafting_grid(&mut grid, 1..=4);
                 drop(grid);
                 return_live_inputs(me, overflow);
-                *cur = (ri, cur.1 + rc, _rc.clone());
+                *cur = (ri, cur.1 + take, _rc.clone());
             }
         }
     } else if (1..=4).contains(&slot) {
@@ -1014,22 +1151,48 @@ fn play_c2s_crafting_table_click(me: &Arc<Client>, slot: i16, button: u8, mode: 
     let before = inv.clone();
     let mut outgoing = Vec::new();
     match (mode, slot) {
-        (1, 0) => outgoing.extend(quick_move_crafting_result(&mut inv, &mut grid, 1..=9, craft3_result)),
+        (1, 0) => outgoing.extend(quick_move_crafting_result(
+            &mut inv,
+            &mut grid,
+            1..=9,
+            craft3_result,
+            *me.held.lock().unwrap_or_else(|e| e.into_inner()),
+        )),
         (1, 1..=9) => {
-            if let Some(stack) = map_take(&mut grid, slot, u8::MAX) {
-                let remainder = move_to_slots(&mut inv, 9..=44, stack);
-                if remainder.1 > 0 {
-                    grid.insert(slot, remainder);
+            if let Some(mut stack) = map_take(&mut grid, slot, u8::MAX) {
+                // `CraftingMenu.quickMoveStack` grid -> player is one
+                // `moveItemStackTo(10, 46, false)` pass, retried by `doClick`.
+                stack = move_to_slots_retry(&mut inv, 9..=44, stack);
+                if stack.1 > 0 {
+                    grid.insert(slot, stack);
                 }
             }
         }
         (1, 10..=45) => {
             let index = slot - 1;
-            let destination = if slot <= 36 { 36..=44 } else { 9..=35 };
-            if let Some(stack) = map_take(&mut inv, index, u8::MAX) {
-                let remainder = move_to_slots(&mut inv, destination, stack);
-                if remainder.1 > 0 {
-                    inv.insert(index, remainder);
+            if let Some(mut stack) = map_take(&mut inv, index, u8::MAX) {
+                // `CraftingMenu.quickMoveStack`: every inventory slot first
+                // tries the crafting grid; only a full refusal falls through
+                // to the hotbar/main swap, and `doClick` retries the whole
+                // `quickMoveStack` while the slot keeps the same item.
+                loop {
+                    let before = stack.1;
+                    let remainder = move_to_slots(&mut grid, 1..=9, stack);
+                    stack = if remainder.1 == before {
+                        if slot <= 36 {
+                            move_to_slots(&mut inv, 36..=44, remainder)
+                        } else {
+                            move_to_slots(&mut inv, 9..=35, remainder)
+                        }
+                    } else {
+                        remainder
+                    };
+                    if stack.1 == 0 || stack.1 == before {
+                        break;
+                    }
+                }
+                if stack.1 > 0 {
+                    inv.insert(index, stack);
                 }
             }
         }
@@ -1041,7 +1204,15 @@ fn play_c2s_crafting_table_click(me: &Arc<Client>, slot: i16, button: u8, mode: 
                 0 if inv.get(&hand).is_none_or(|stack| stack.1 == 0) => {
                     if let Some(result) = craft3_result(&grid) {
                         inv.insert(hand, result);
-                        outgoing.extend(consume_crafting_grid(&mut grid, 1..=9));
+                        // `ResultSlot.onTake` remainders join the inventory
+                        // first and only drop what does not fit.
+                        let selected = *me.held.lock().unwrap_or_else(|e| e.into_inner());
+                        for mut remainder in consume_crafting_grid(&mut grid, 1..=9) {
+                            pickup_into_inventory(&mut inv, selected, false, &mut remainder);
+                            if remainder.1 > 0 {
+                                outgoing.push(remainder);
+                            }
+                        }
                     }
                 }
                 1..=9 => {
@@ -1057,15 +1228,24 @@ fn play_c2s_crafting_table_click(me: &Arc<Client>, slot: i16, button: u8, mode: 
                 _ => {}
             }
         }
-        (4, 0) if button <= 1 => {
+        // THROW requires an empty carried stack and reads `button == 0` as
+        // one item, anything else as the whole stack.
+        (4, 0) if me.cursor.lock().unwrap_or_else(|e| e.into_inner()).1 == 0 => {
             if let Some(result) = craft3_result(&grid) {
-                outgoing.push(result);
-                outgoing.extend(consume_crafting_grid(&mut grid, 1..=9));
+                let n = if button == 0 { 1.min(result.1) } else { result.1 };
+                outgoing.push((result.0, n, result.2.clone()));
+                let selected = *me.held.lock().unwrap_or_else(|e| e.into_inner());
+                for mut remainder in consume_crafting_grid(&mut grid, 1..=9) {
+                    pickup_into_inventory(&mut inv, selected, false, &mut remainder);
+                    if remainder.1 > 0 {
+                        outgoing.push(remainder);
+                    }
+                }
             }
         }
-        (4, _) if button <= 1 => {
+        (4, _) if me.cursor.lock().unwrap_or_else(|e| e.into_inner()).1 == 0 => {
             let (slots, index) = if slot <= 9 { (&mut *grid, slot) } else { (&mut *inv, slot - 1) };
-            outgoing.extend(map_take(slots, index, if button == 1 { u8::MAX } else { 1 }));
+            outgoing.extend(map_take(slots, index, if button == 0 { 1 } else { u8::MAX }));
         }
         _ => return,
     }
@@ -1087,9 +1267,77 @@ fn play_c2s_crafting_table_click(me: &Arc<Client>, slot: i16, button: u8, mode: 
     resend_container_content(me, 3);
 }
 
-fn play_c2s_window_click_mode6(me: &Arc<Client>, creative: bool) -> PlayPacketControl {
-    // double-click: gather all matching stacks in the
-    // window onto the cursor (up to stack cap)
+/// One `PICKUP_ALL` pass over an ordered slot list: fills the cursor from
+/// every stack matching it (`isSameItemSameComponents`). `full_pass` is
+/// `doClick`'s second sweep, which also drains stacks that were already full
+/// on the first pass.
+fn pickup_all_pass_map(
+    map: &mut HashMap<i16, Stack>,
+    keys: &[i16],
+    cursor: &mut Stack,
+    cap: i64,
+    full_pass: bool,
+) -> bool {
+    let mut changed = false;
+    for &key in keys {
+        if i64::from(cursor.1) >= cap {
+            break;
+        }
+        let Some(slot) = map.get_mut(&key) else {
+            continue;
+        };
+        if slot.1 == 0 || slot.0 != cursor.0 || slot.2 != cursor.2 {
+            continue;
+        }
+        let room = cap - i64::from(cursor.1);
+        if !full_pass && i64::from(slot.1) >= stack_max_of(slot) {
+            continue;
+        }
+        let take = slot.1.min(room.min(i64::from(u8::MAX)) as u8);
+        if take == 0 {
+            continue;
+        }
+        cursor.1 += take;
+        slot.1 -= take;
+        changed = true;
+        if slot.1 == 0 {
+            map.remove(&key);
+        }
+    }
+    changed
+}
+
+fn pickup_all_pass_stack(slot: &mut Stack, cursor: &mut Stack, cap: i64, full_pass: bool) -> bool {
+    if slot.1 == 0 || cursor.1 == 0 || slot.0 != cursor.0 || slot.2 != cursor.2 {
+        return false;
+    }
+    let room = cap - i64::from(cursor.1);
+    if room <= 0 || (!full_pass && i64::from(slot.1) >= stack_max_of(slot)) {
+        return false;
+    }
+    let take = slot.1.min(room.min(i64::from(u8::MAX)) as u8);
+    if take == 0 {
+        return false;
+    }
+    cursor.1 += take;
+    slot.1 -= take;
+    if slot.1 == 0 {
+        *slot = (0, 0, Vec::new());
+    }
+    true
+}
+
+fn play_c2s_window_click_mode6(
+    me: &Arc<Client>,
+    creative: bool,
+    slot: i16,
+    button: u8,
+) -> PlayPacketControl {
+    // `doClick`'s PICKUP_ALL arm: gathers only while the carried stack is
+    // non-empty AND the clicked slot is empty or unpickable; every slot this
+    // server exposes is pickable, so an occupied click is a no-op. `button ==
+    // 0` walks the menu slots forward, anything else walks them backward, and
+    // each direction runs two passes — partial stacks first, then full ones.
     let chest_pos = *me.open_chest.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((cp, cp2)) = chest_pos {
         if !window_live_for(me, (cp, cp2)) {
@@ -1097,65 +1345,195 @@ fn play_c2s_window_click_mode6(me: &Arc<Client>, creative: bool) -> PlayPacketCo
             return PlayPacketControl::Skip;
         }
     }
+    let furnace_pos = *me.open_furnace.lock().unwrap_or_else(|e| e.into_inner());
+    let table_open = *me.open_table.lock().unwrap_or_else(|e| e.into_inner());
+    let forward = button == 0;
+
     let mut cur = me.cursor.lock().unwrap_or_else(|e| e.into_inner());
-    let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
-    if cur.1 > 0 {
-        let cap = item_stack_max(cur.0, &cur.2);
-        if let Some((cp, cp2)) = chest_pos {
-            let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
-            for pos in [cp].into_iter().chain(cp2) {
-                let m = all.entry(pos).or_default();
-                let ks: Vec<i16> = m
-                    .iter()
-                    .filter(|(_, v)| v.0 == cur.0 && v.2 == cur.2)
-                    .map(|(&k, _)| k)
-                    .collect();
-                for k in ks {
-                    if cur.1 as i64 >= cap {
-                        break;
-                    }
-                    let mut remove = false;
-                    if let Some(entry) = m.get_mut(&k) {
-                        let take = (cap - cur.1 as i64).min(entry.1 as i64) as u8;
-                        entry.1 -= take;
-                        cur.1 += take;
-                        remove = entry.1 == 0;
-                    }
-                    if remove {
-                        m.remove(&k);
-                    }
-                }
-            }
-        }
-        if (cur.1 as i64) < cap {
-            let ks: Vec<i16> = inv
-                .iter()
-                .filter(|(&slot, stack)| {
-                    stack.0 == cur.0
-                        && stack.2 == cur.2
-                        && !armor_removal_blocked(slot, Some(stack), creative)
-                })
-                .map(|(&k, _)| k)
-                .collect();
-            for k in ks {
-                if cur.1 as i64 >= cap {
-                    break;
-                }
-                let mut remove = false;
-                if let Some(entry) = inv.get_mut(&k) {
-                    let take = (cap - cur.1 as i64).min(entry.1 as i64) as u8;
-                    entry.1 -= take;
-                    cur.1 += take;
-                    remove = entry.1 == 0;
-                }
-                if remove {
-                    inv.remove(&k);
-                }
-            }
-        }
+    if cur.1 == 0 {
+        return PlayPacketControl::Handled;
     }
+    let cap = item_stack_max(cur.0, &cur.2);
+
+    // Resolve the clicked slot; an occupied pickable slot suppresses the
+    // gather entirely.
+    let clicked_occupied = {
+        let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+        let grid = me.craft.lock().unwrap_or_else(|e| e.into_inner());
+        let grid9 = me.craft9.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cp, cp2)) = chest_pos {
+            let rows = if cp2.is_some() { 54i16 } else { 27i16 };
+            if !(0..rows + 36).contains(&slot) {
+                true
+            } else if slot < rows {
+                let (key, index) = if slot < 27 {
+                    (cp, slot)
+                } else if let Some(partner) = cp2 {
+                    (partner, slot - 27)
+                } else {
+                    return PlayPacketControl::Skip;
+                };
+                chests()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&key)
+                    .and_then(|m| m.get(&index))
+                    .is_some_and(|st| st.1 > 0)
+            } else {
+                inv.get(&(slot - rows + 9)).is_some_and(|st| st.1 > 0)
+            }
+        } else if let Some(fp) = furnace_pos {
+            if !(0..39).contains(&slot) {
+                true
+            } else if slot < 3 {
+                furnaces()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&fp)
+                    .map(|f| match slot {
+                        0 => f.input.1,
+                        1 => f.fuel.1,
+                        _ => f.output.1,
+                    })
+                    .unwrap_or(0)
+                    > 0
+            } else {
+                inv.get(&(slot + 6)).is_some_and(|st| st.1 > 0)
+            }
+        } else if table_open {
+            if !(0..=45).contains(&slot) {
+                true
+            } else if slot == 0 {
+                craft3_result(&grid9).is_some()
+            } else if (1..=9).contains(&slot) {
+                grid9.get(&slot).is_some_and(|st| st.1 > 0)
+            } else {
+                inv.get(&(slot - 1)).is_some_and(|st| st.1 > 0)
+            }
+        } else {
+            if slot == 0 {
+                craft_result(&grid).is_some()
+            } else if (1..=4).contains(&slot) {
+                grid.get(&slot).is_some_and(|st| st.1 > 0)
+            } else if (5..=8).contains(&slot) || (9..=44).contains(&slot) || slot == 45 {
+                inv.get(&slot).is_some_and(|st| st.1 > 0)
+            } else {
+                true
+            }
+        }
+    };
+    if clicked_occupied {
+        drop(cur);
+        return PlayPacketControl::Handled;
+    }
+
+    let gather = |cur: &mut Stack| {
+        for pass in 0..2 {
+            if i64::from(cur.1) >= cap {
+                break;
+            }
+            let full_pass = pass == 1;
+            if let Some((cp, cp2)) = chest_pos {
+                let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
+                let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                let positions: Vec<_> = [cp].into_iter().chain(cp2).collect();
+                if forward {
+                    for pos in &positions {
+                        let m = all.entry(*pos).or_default();
+                        // `doClick` walks `menu.slots` in index order; the
+                        // chest map is a HashMap, so sort the keys back into
+                        // slot order or the gather order is arbitrary.
+                        let mut keys: Vec<i16> = m.keys().copied().collect();
+                        keys.sort_unstable();
+                        pickup_all_pass_map(m, &keys, cur, cap, full_pass);
+                    }
+                    let keys: Vec<i16> = (9..=44).collect();
+                    pickup_all_pass_map(&mut inv, &keys, cur, cap, full_pass);
+                } else {
+                    // Backward walks the whole slot list in reverse: player
+                    // inventory first, then the container halves.
+                    let keys: Vec<i16> = (9..=44).rev().collect();
+                    pickup_all_pass_map(&mut inv, &keys, cur, cap, full_pass);
+                    for pos in positions.iter().rev() {
+                        let m = all.entry(*pos).or_default();
+                        let mut keys: Vec<i16> = m.keys().copied().collect();
+                        keys.sort_unstable_by(|a, b| b.cmp(a));
+                        pickup_all_pass_map(m, &keys, cur, cap, full_pass);
+                    }
+                }
+            } else if let Some(fp) = furnace_pos {
+                let mut fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
+                let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(f) = fs.get_mut(&fp) {
+                    let out_before = f.output.1;
+                    pickup_all_pass_stack(&mut f.input, cur, cap, full_pass);
+                    pickup_all_pass_stack(&mut f.fuel, cur, cap, full_pass);
+                    pickup_all_pass_stack(&mut f.output, cur, cap, full_pass);
+                    // `FurnaceResultSlot.onTake` fires per `safeTake`: the
+                    // stored xp pops once the output actually gave items.
+                    if f.output.1 < out_before {
+                        let (px, py, pz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                        furnace_xp_pop(f, px, py, pz);
+                    }
+                }
+                let keys: Vec<i16> = if forward {
+                    (9..=44).collect()
+                } else {
+                    (9..=44).rev().collect()
+                };
+                pickup_all_pass_map(&mut inv, &keys, cur, cap, full_pass);
+            } else if table_open {
+                let mut grid9 = me.craft9.lock().unwrap_or_else(|e| e.into_inner());
+                let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                let keys: Vec<i16> = if forward {
+                    (1..=9).collect()
+                } else {
+                    (1..=9).rev().collect()
+                };
+                pickup_all_pass_map(&mut grid9, &keys, cur, cap, full_pass);
+                let keys: Vec<i16> = if forward {
+                    (9..=44).collect()
+                } else {
+                    (9..=44).rev().collect()
+                };
+                pickup_all_pass_map(&mut inv, &keys, cur, cap, full_pass);
+            } else {
+                let mut grid = me.craft.lock().unwrap_or_else(|e| e.into_inner());
+                let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                let craft_keys: Vec<i16> = if forward {
+                    (1..=4).collect()
+                } else {
+                    (1..=4).rev().collect()
+                };
+                pickup_all_pass_map(&mut grid, &craft_keys, cur, cap, full_pass);
+                // Vanilla order: craft grid, armor, main inventory, hotbar,
+                // offhand — `doClick` walks the whole slot list.
+                let inv_keys: Vec<i16> = if forward {
+                    [5, 6, 7, 8]
+                        .into_iter()
+                        .chain(9..=35)
+                        .chain(36..=44)
+                        .chain([45])
+                        .collect()
+                } else {
+                    [45].into_iter()
+                        .chain((36..=44).rev())
+                        .chain((9..=35).rev())
+                        .chain((5..=8).rev())
+                        .collect()
+                };
+                let allowed: Vec<i16> = inv_keys
+                    .into_iter()
+                    .filter(|k| {
+                        !matches!(*k, 5..=8) || !armor_removal_blocked(*k, inv.get(k), creative)
+                    })
+                    .collect();
+                pickup_all_pass_map(&mut inv, &allowed, cur, cap, full_pass);
+            }
+        }
+    };
+    gather(&mut cur);
     let cp2 = cur.clone();
-    drop(inv);
     drop(cur);
     // cursor echo (window slot -1) + whole-inventory refresh is cheapest
     let mut pc = vec![0u8];
@@ -1216,10 +1594,14 @@ fn play_c2s_window_click_mode14(
         let rows = if cp2.is_some() { 54i16 } else { 27i16 };
         let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
         let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
-        if slot >= 0 && slot < rows + 36 {
+        // `doClick`'s THROW arm requires an empty carried stack; a cursor-held
+        // stack makes the whole click a no-op.
+        let cursor_empty = me.cursor.lock().unwrap_or_else(|e| e.into_inner()).1 == 0;
+        if slot >= 0 && slot < rows + 36 && (mode != 4 || cursor_empty) {
             let in_cont = slot < rows;
             if mode == 4 {
-                let n = if btn == 1 { 255 } else { 1 };
+                // `button == 0` throws one, anything else throws the stack.
+                let n = if btn == 0 { 1 } else { 255 };
                 let got = if in_cont {
                     let (pos, gslot) = if slot < 27 {
                         (cp, slot)
@@ -1236,7 +1618,8 @@ fn play_c2s_window_click_mode14(
                     throw!(st);
                 }
             } else {
-                let get_slot = |index, all: &HashMap<ContainerKey, HashMap<i16, Stack>>,
+                let get_slot = |index,
+                                all: &HashMap<ContainerKey, HashMap<i16, Stack>>,
                                 inv: &HashMap<i16, Stack>| {
                     if index >= rows {
                         inv.get(&(index - rows + 9)).cloned().unwrap_or_default()
@@ -1248,7 +1631,10 @@ fn play_c2s_window_click_mode14(
                         } else {
                             return Stack::default();
                         };
-                        all.get(&key).and_then(|map| map.get(&index)).cloned().unwrap_or_default()
+                        all.get(&key)
+                            .and_then(|map| map.get(&index))
+                            .cloned()
+                            .unwrap_or_default()
                     }
                 };
                 // `ShulkerBoxMenu.quickMoveStack` from the inventory half cannot land
@@ -1260,10 +1646,7 @@ fn play_c2s_window_click_mode14(
                         .get(&(slot - rows + 9))
                         .is_some_and(|st| st.1 > 0 && !shulker_menu_slot_accepts(st.0))
                 {
-                    let st = inv
-                        .get(&(slot - rows + 9))
-                        .cloned()
-                        .unwrap_or_default();
+                    let st = inv.get(&(slot - rows + 9)).cloned().unwrap_or_default();
                     drop(inv);
                     drop(all);
                     resync_slot(me, 1, slot, &st);
@@ -1271,7 +1654,8 @@ fn play_c2s_window_click_mode14(
                 }
                 let before: Vec<_> = (0..rows + 36).map(|i| get_slot(i, &all, &inv)).collect();
                 quick_move_chest(&mut all, &mut inv, cp, cp2, slot);
-                let changed: Vec<_> = (0..rows + 36).zip(before)
+                let changed: Vec<_> = (0..rows + 36)
+                    .zip(before)
                     .filter_map(|(i, old)| {
                         let stack = get_slot(i, &all, &inv);
                         (i == slot || old != stack).then_some((i, stack))
@@ -1310,10 +1694,11 @@ fn play_c2s_window_click_mode14(
         // window: 0 input,1 fuel,2 output | 3..38 inv(key=slot+6)
         let mut fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
         let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
-        if (0..39).contains(&slot) {
+        let cursor_empty = me.cursor.lock().unwrap_or_else(|e| e.into_inner()).1 == 0;
+        if (0..39).contains(&slot) && (mode != 4 || cursor_empty) {
             if mode == 4 {
                 if slot >= 3 {
-                    if let Some(st) = map_take(&mut inv, slot + 6, if btn == 1 { 255 } else { 1 }) {
+                    if let Some(st) = map_take(&mut inv, slot + 6, if btn == 0 { 1 } else { 255 }) {
                         throw!(st);
                     }
                 } else {
@@ -1335,7 +1720,7 @@ fn play_c2s_window_click_mode14(
                     } else {
                         &mut f.output
                     };
-                    let n = if btn == 1 { m.1 } else { 1.min(m.1) };
+                    let n = if btn == 0 { 1.min(m.1) } else { m.1 };
                     if n > 0 {
                         let st = (m.0, n, m.2.clone());
                         m.1 -= n;
@@ -1369,15 +1754,26 @@ fn play_c2s_window_click_mode14(
                 if f.output.1 > 0 {
                     let st = std::mem::take(&mut f.output);
                     f.dirty = true;
-                    let (px, py, pz, ..) = {
-                        let p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
-                        *p
-                    };
-                    furnace_xp_pop(f, px, py, pz);
-                    let rem = move_to_slots(&mut inv, 9..=44, st);
+                    // `AbstractFurnaceMenu.quickMoveStack` slot 2:
+                    // `moveItemStackTo(stack, 3, 39, true)` — the player slots
+                    // scanned in reverse, hotbar first — retried by `doClick`.
+                    let total = st.1;
+                    let rem = move_to_slots_retry(&mut inv, (9..=44).rev(), st);
+                    let moved = rem.1 < total;
                     if rem.1 > 0 {
                         if let Some(f2) = fs.get_mut(&fp) {
                             f2.output = rem;
+                        }
+                    }
+                    // `FurnaceResultSlot.onTake` pops the stored xp only when
+                    // the move actually took something.
+                    if moved {
+                        let (px, py, pz, ..) = {
+                            let p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                            *p
+                        };
+                        if let Some(f2) = fs.get_mut(&fp) {
+                            furnace_xp_pop(f2, px, py, pz);
                         }
                     }
                 }
@@ -1398,7 +1794,10 @@ fn play_c2s_window_click_mode14(
                 if m.1 > 0 {
                     let st = std::mem::take(m);
                     f.dirty = true;
-                    let rem = move_to_slots(&mut inv, 9..=44, st);
+                    // `AbstractFurnaceMenu.quickMoveStack` slots 0/1:
+                    // `moveItemStackTo(stack, 3, 39, false)` — main inventory
+                    // first — retried by `doClick`.
+                    let rem = move_to_slots_retry(&mut inv, 9..=44, st);
                     if rem.1 > 0 {
                         if let Some(f2) = fs.get_mut(&fp) {
                             if slot == 0 {
@@ -1410,8 +1809,11 @@ fn play_c2s_window_click_mode14(
                     }
                 }
             } else {
-                // shift inv -> furnace input/fuel by type, else stays
+                // shift inv -> furnace input/fuel by type; a stack that is
+                // neither smeltable nor fuel swaps main<->hotbar instead, per
+                // `AbstractFurnaceMenu.quickMoveStack`'s trailing arms.
                 if let Some(st) = inv.get(&(slot + 6)).cloned() {
+                    let key = slot + 6;
                     let f = fs.entry(fp).or_insert(Furnace {
                         input: (0, 0, Vec::new()),
                         fuel: (0, 0, Vec::new()),
@@ -1432,17 +1834,21 @@ fn play_c2s_window_click_mode14(
                     };
                     if dst >= 0 {
                         let m = if dst == 0 { &mut f.input } else { &mut f.fuel };
+                        // `FurnaceFuelSlot.getMaxStackSize` caps an empty
+                        // bucket at one even though the item max is 16.
+                        let slot_cap = if dst == 1 && st.0 == name_to_item("bucket").unwrap_or(-1) {
+                            1
+                        } else {
+                            item_stack_max(st.0, &st.2).min(255) as u8
+                        };
                         let fits = m.1 == 0
-                            || (m.0 == st.0
-                                && m.2 == st.2
-                                && (m.1 as i64) < item_stack_max(m.0, &m.2));
+                            || (m.0 == st.0 && m.2 == st.2 && (m.1 as i64) < i64::from(slot_cap));
                         if fits {
-                            inv.remove(&(slot + 6));
-                            let room = item_stack_max(st.0, &st.2).min(255) as u8;
+                            inv.remove(&key);
                             let t = if m.1 == 0 {
-                                room.min(st.1)
+                                slot_cap.min(st.1)
                             } else {
-                                (room - m.1).min(st.1)
+                                (slot_cap - m.1).min(st.1)
                             };
                             if m.1 == 0 {
                                 *m = (st.0, t, st.2.clone());
@@ -1451,8 +1857,21 @@ fn play_c2s_window_click_mode14(
                             }
                             f.dirty = true;
                             if t < st.1 {
-                                inv.insert(slot + 6, (st.0, st.1 - t, st.2));
+                                inv.insert(key, (st.0, st.1 - t, st.2));
                             }
+                        }
+                    } else {
+                        inv.remove(&key);
+                        let other: std::ops::RangeInclusive<i16> = if (9..=35).contains(&key) {
+                            36..=44
+                        } else {
+                            9..=35
+                        };
+                        // The trailing `moveItemStackTo` arm is retried by
+                        // `doClick` like every other quick-move pass.
+                        let rem = move_to_slots_retry(&mut inv, other, st);
+                        if rem.1 > 0 {
+                            inv.insert(key, rem);
                         }
                     }
                 }
@@ -1477,11 +1896,32 @@ fn play_c2s_window_click_mode14(
     {
         let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
         let mut grid = me.craft.lock().unwrap_or_else(|e| e.into_inner());
-        if mode == 4 {
-            let got = if (5..=8).contains(&slot) || (9..=44).contains(&slot) || slot == 45 {
-                map_take(&mut inv, slot, if btn == 1 { 255 } else { 1 })
+        let cursor_empty = me.cursor.lock().unwrap_or_else(|e| e.into_inner()).1 == 0;
+        if mode == 4 && !cursor_empty {
+            // THROW with a carried stack is a vanilla no-op; fall through to
+            // the resync below with nothing changed.
+        } else if mode == 4 {
+            let got = if slot == 0 {
+                // THROW on the 2x2 result slot is vanilla too: `safeTake`
+                // runs `ResultSlot.onTake`, which consumes the grid once and
+                // routes remainders through the inventory first.
+                if let Some(result) = craft_result(&grid) {
+                    let n = if btn == 0 { 1.min(result.1) } else { result.1 };
+                    let (px, py, pz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                    drop_live_stack((px, py + 1.3, pz), (result.0, n, result.2.clone()));
+                    let selected = *me.held.lock().unwrap_or_else(|e| e.into_inner());
+                    for mut remainder in consume_crafting_grid(&mut grid, 1..=4) {
+                        pickup_into_inventory(&mut inv, selected, false, &mut remainder);
+                        if remainder.1 > 0 {
+                            drop_live_stack((px, py + 1.3, pz), remainder);
+                        }
+                    }
+                }
+                None
+            } else if (5..=8).contains(&slot) || (9..=44).contains(&slot) || slot == 45 {
+                map_take(&mut inv, slot, if btn == 0 { 1 } else { 255 })
             } else if (1..=4).contains(&slot) {
-                map_take(&mut grid, slot, if btn == 1 { 255 } else { 1 })
+                map_take(&mut grid, slot, if btn == 0 { 1 } else { 255 })
             } else {
                 None
             };
@@ -1495,7 +1935,9 @@ fn play_c2s_window_click_mode14(
                 &inv.get(&slot).cloned().unwrap_or((0, 0, Vec::new())),
             );
         } else if slot == 0 {
-            let overflow = quick_move_crafting_result(&mut inv, &mut grid, 1..=4, craft_result);
+            let selected = *me.held.lock().unwrap_or_else(|e| e.into_inner());
+            let overflow =
+                quick_move_crafting_result(&mut inv, &mut grid, 1..=4, craft_result, selected);
             let (px, py, pz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
             for remainder in overflow {
                 drop_live_stack((px, py + 1.3, pz), remainder);
@@ -1510,25 +1952,54 @@ fn play_c2s_window_click_mode14(
                     inv.insert(asl, st);
                 } else {
                     inv.remove(&slot);
-                    let rem = move_to_slots(&mut inv, player_hotbar_menu_slots(), st);
+                    // `InventoryMenu.quickMoveStack` main -> hotbar is
+                    // `moveItemStackTo(36, 45, false)`, retried by `doClick`.
+                    let rem = move_to_slots_retry(&mut inv, player_hotbar_menu_slots(), st);
                     if rem.1 > 0 {
                         inv.insert(slot, rem);
                     }
                 }
             }
         } else if hotbar_slot_from_menu(slot).is_some() {
+            // `InventoryMenu.quickMoveStack` tries the equipment slot before
+            // the hotbar -> main swap.
             if let Some(st) = inv.get(&slot).cloned() {
-                inv.remove(&slot);
-                let rem = move_to_slots(&mut inv, 9..=35, st);
-                if rem.1 > 0 {
-                    inv.insert(slot, rem);
+                let asl = armor_slot_for(st.0);
+                if asl >= 0 && !inv.contains_key(&asl) {
+                    inv.remove(&slot);
+                    resync_slot(me, 0, asl, &st);
+                    inv.insert(asl, st);
+                } else {
+                    inv.remove(&slot);
+                    // hotbar -> main is `moveItemStackTo(9, 36, false)`.
+                    let rem = move_to_slots_retry(&mut inv, 9..=35, st);
+                    if rem.1 > 0 {
+                        inv.insert(slot, rem);
+                    }
                 }
             }
-        } else if (5..=8).contains(&slot) || slot == 45 {
-            // unequip into inventory
+        } else if slot == 45 {
+            // offhand shift-click: same equipment-slot probe, then
+            // `moveItemStackTo(9, 45, false)` over the whole player range.
+            if let Some(st) = inv.get(&slot).cloned() {
+                let asl = armor_slot_for(st.0);
+                if asl >= 0 && !inv.contains_key(&asl) {
+                    inv.remove(&slot);
+                    resync_slot(me, 0, asl, &st);
+                    inv.insert(asl, st);
+                } else {
+                    inv.remove(&slot);
+                    let rem = move_to_slots_retry(&mut inv, 9..=44, st);
+                    if rem.1 > 0 {
+                        inv.insert(slot, rem);
+                    }
+                }
+            }
+        } else if (5..=8).contains(&slot) {
+            // unequip into inventory: `moveItemStackTo(9, 45, false)`.
             if let Some(st) = inv.get(&slot).cloned() {
                 inv.remove(&slot);
-                let rem = move_to_slots(&mut inv, 9..=44, st);
+                let rem = move_to_slots_retry(&mut inv, 9..=44, st);
                 if rem.1 > 0 {
                     inv.insert(slot, rem);
                 }
@@ -1536,7 +2007,8 @@ fn play_c2s_window_click_mode14(
         } else if (1..=4).contains(&slot) {
             if let Some(st) = grid.get(&slot).cloned() {
                 grid.remove(&slot);
-                let rem = move_to_slots(&mut inv, 9..=44, st);
+                // craft grid -> player is `moveItemStackTo(9, 45, false)`.
+                let rem = move_to_slots_retry(&mut inv, 9..=44, st);
                 if rem.1 > 0 {
                     grid.insert(slot, rem);
                 }
@@ -1690,7 +2162,7 @@ fn play_c2s_window_click(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacket
         } else if mode == 2 {
             return play_c2s_window_click_mode2(&me, slot, btn);
         } else if mode == 6 {
-            return play_c2s_window_click_mode6(&me, creative);
+            return play_c2s_window_click_mode6(&me, creative, slot, btn);
         } else if mode == 5 {
             // drag-paint: btn 0/4 start (left/right), 1/5 add slot, 2/6 end
             if wid == 3 && matches!(btn, 1 | 5) && !(1..=45).contains(&slot) {
