@@ -74,6 +74,47 @@ DECORATION_ORDER = [
     "SAVANNA_VILLAGE", "SNOWY_VILLAGE", "TAIGA_VILLAGE", "JUNGLE_TEMPLE", "SWAMP_HUT",
     "TRIAL_CHAMBERS",
 ]
+# The renderer table and the tab row are pinned the same way: a handful of jar
+# values quoted here, so a reader regression cannot pass by agreeing with its own
+# output. The two radii worth reading twice are cave_spider, whose constructor
+# scales the field after the super call (0.8f * 0.7f), and falling_block, whose
+# constructor stores the field itself instead of passing a radius up.
+SHADOW_RADII = {
+    "minecraft:allay": 0.4, "minecraft:armadillo": 0.4, "minecraft:bat": 0.25,
+    "minecraft:blaze": 0.5, "minecraft:boat": 0.8, "minecraft:cave_spider": 0.56,
+    "minecraft:chicken": 0.3, "minecraft:cow": 0.7, "minecraft:creeper": 0.5,
+    "minecraft:experience_orb": 0.15, "minecraft:falling_block": 0.5,
+    "minecraft:giant": 3.0, "minecraft:horse": 0.75, "minecraft:item": 0.15,
+    "minecraft:leash_knot": 0.0, "minecraft:lightning_bolt": 0.0,
+    "minecraft:minecart": 0.7, "minecraft:pig": 0.7, "minecraft:sheep": 0.7,
+    "minecraft:skeleton": 0.5, "minecraft:slime": 0.25, "minecraft:wither": 1.0,
+    "minecraft:zombie": 0.5,
+}
+TEXTURE_CONSTANTS = {
+    "minecraft:allay": "entity/allay/allay", "minecraft:armadillo": "entity/armadillo",
+    "minecraft:bat": "entity/bat", "minecraft:cow": "entity/cow/cow",
+    "minecraft:creeper": "entity/creeper/creeper", "minecraft:giant": "entity/zombie/zombie",
+    "minecraft:leash_knot": "entity/lead_knot",
+    "minecraft:skeleton": "entity/skeleton/skeleton", "minecraft:zombie": "entity/zombie/zombie",
+}
+TEXTURE_SOURCES = {"constant": 77, "state": 38, "choice": 15}
+# (id, title key, row, column, icon item, item count), in enum constant order.
+TAB_TABLE = [
+    ("minecraft:building_blocks", "itemGroup.buildingBlocks", "TOP", 0, "minecraft:bricks", 402),
+    ("minecraft:colored_blocks", "itemGroup.coloredBlocks", "TOP", 1, "minecraft:cyan_wool", 198),
+    ("minecraft:natural_blocks", "itemGroup.natural", "TOP", 2, "minecraft:grass_block", 226),
+    ("minecraft:functional_blocks", "itemGroup.functional", "TOP", 3, "minecraft:oak_sign", 178),
+    ("minecraft:redstone_blocks", "itemGroup.redstone", "TOP", 4, "minecraft:redstone", 68),
+    ("minecraft:hotbar", "itemGroup.hotbar", "TOP", 5, "minecraft:bookshelf", 0),
+    ("minecraft:search", "itemGroup.search", "TOP", 6, "minecraft:compass", 0),
+    ("minecraft:tools_and_utilities", "itemGroup.tools", "BOTTOM", 0, "minecraft:diamond_pickaxe", 103),
+    ("minecraft:combat", "itemGroup.combat", "BOTTOM", 1, "minecraft:netherite_sword", 55),
+    ("minecraft:food_and_drinks", "itemGroup.foodAndDrink", "BOTTOM", 2, "minecraft:golden_apple", 41),
+    ("minecraft:ingredients", "itemGroup.ingredients", "BOTTOM", 3, "minecraft:iron_ingot", 144),
+    ("minecraft:spawn_eggs", "itemGroup.spawnEggs", "BOTTOM", 4, "minecraft:pig_spawn_egg", 80),
+    ("minecraft:op_blocks", "itemGroup.op", "BOTTOM", 5, "minecraft:command_block", 10),
+    ("minecraft:inventory", "itemGroup.inventory", "BOTTOM", 6, "minecraft:chest", 0),
+]
 
 
 def load_artifact():
@@ -384,6 +425,152 @@ class ArtifactFacts(unittest.TestCase):
         self.assertEqual(boats[5]["plank_block"], "minecraft:cherry_planks")
 
 
+    def test_entity_shadow_radii_cover_every_entity(self):
+        rows = self.facts["entity_shadow_radii"]
+        self.assertEqual(len(rows), ENTITY_COUNT)
+        # The registry order, not the provider map's order: a consumer that
+        # indexes the table by entity type needs both sections to line up.
+        self.assertEqual([row["id"] for row in rows],
+                         [row["id"] for row in self.facts["entity_types"]])
+        for row in rows:
+            self.assertRegex(row["renderer"], r"^net\.minecraft\.client\.renderer\.")
+            self.assertIsInstance(row["radius"], (int, float), row["id"])
+            self.assertGreaterEqual(row["radius"], 0.0, row["id"])
+            self.assertLessEqual(row["radius"], 4.0, row["id"])
+            self.assertRegex(row["origin"], r"^[A-Za-z]+$", row["id"])
+
+    def test_shadow_radius_is_the_float_the_constructor_stores(self):
+        by_id = {row["id"]: row for row in self.facts["entity_shadow_radii"]}
+        for identifier, radius in SHADOW_RADII.items():
+            self.assertAlmostEqual(by_id[identifier]["radius"], radius, places=6,
+                                   msg=identifier)
+        # CaveSpiderRenderer passes 0.8f to super and then scales the stored
+        # field by 0.7f, so the answer is a product: a reader that only read the
+        # super call's argument would report 0.8.
+        spider = by_id["minecraft:cave_spider"]
+        self.assertEqual(spider["radius"], 0.56)
+        self.assertEqual(spider["origin"], "CaveSpiderRenderer")
+        # FallingBlockRenderer passes no radius to super at all and assigns the
+        # field itself: a reader that only read super arguments would report the
+        # EntityRenderer default of 0.0.
+        block = by_id["minecraft:falling_block"]
+        self.assertEqual(block["radius"], 0.5)
+        self.assertEqual(block["origin"], "FallingBlockRenderer")
+        # A renderer that inherits the field keeps the subclass as its origin,
+        # because the subclass is the constructor that stored the number.
+        self.assertEqual(by_id["minecraft:giant"]["origin"], "LivingEntityRenderer")
+        self.assertEqual(by_id["minecraft:area_effect_cloud"]["origin"], "default")
+        self.assertEqual(by_id["minecraft:area_effect_cloud"]["radius"], 0.0)
+
+    def test_entity_default_textures_cover_every_entity(self):
+        rows = self.facts["entity_default_textures"]
+        self.assertEqual(len(rows), ENTITY_COUNT)
+        self.assertEqual([row["id"] for row in rows],
+                         [row["id"] for row in self.facts["entity_types"]])
+        sources = {}
+        for row in rows:
+            sources[row["source"]] = sources.get(row["source"], 0) + 1
+        self.assertEqual(sources, TEXTURE_SOURCES)
+        for row in rows:
+            self.assertRegex(row["renderer"], r"^net\.minecraft\.client\.renderer\.")
+            self.assertRegex(row["constant"], r"^net\.minecraft\.")
+            for path in [row["texture"]] + row.get("candidates", []):
+                if path is None:
+                    continue
+                # An atlas member, not a file path: no prefix, no extension, and
+                # no capitals, which is what the atlas itself holds.
+                self.assertRegex(path, r"^[a-z0-9_]+(/[a-z0-9_]+)*$", row["id"])
+
+    def test_texture_constants_are_the_jar_strings(self):
+        by_id = {row["id"]: row for row in self.facts["entity_default_textures"]}
+        for identifier, texture in TEXTURE_CONSTANTS.items():
+            self.assertEqual(by_id[identifier]["texture"], texture, identifier)
+            self.assertEqual(by_id[identifier]["source"], "constant", identifier)
+        # The giant renders through the zombie model, so it shares its texture.
+        self.assertEqual(by_id["minecraft:giant"]["texture"],
+                         by_id["minecraft:zombie"]["texture"])
+        # The arrow selects between its plain and tipped sprite from a static
+        # table; neither is the one answer the method returns.
+        arrow = by_id["minecraft:arrow"]
+        self.assertEqual(arrow["source"], "choice")
+        self.assertIsNone(arrow["texture"])
+        self.assertEqual(arrow["candidates"],
+                         ["entity/projectiles/tipped_arrow", "entity/projectiles/arrow"])
+        # The wither picks an invulnerable sprite while the fight's opening runs.
+        self.assertEqual(by_id["minecraft:wither"]["candidates"],
+                         ["entity/wither/wither", "entity/wither/wither_invulnerable"])
+        # A renderer that reads entity state has no constant to report, and the
+        # artifact must say so rather than guess a default.
+        for identifier in ("minecraft:cat", "minecraft:horse", "minecraft:parrot",
+                           "minecraft:player", "minecraft:wolf", "minecraft:boat"):
+            self.assertEqual(by_id[identifier]["source"], "state", identifier)
+            self.assertIsNone(by_id[identifier]["texture"], identifier)
+
+    def test_creative_tabs_are_the_enum_constant_order(self):
+        tabs = self.facts["creative_tabs"]
+        self.assertEqual(tabs["count"], len(TAB_TABLE))
+        self.assertEqual([(tab["id"], tab["count"]) for tab in tabs["tabs"]],
+                         [(row[0], row[5]) for row in TAB_TABLE])
+        for tab, row in zip(tabs["tabs"], TAB_TABLE):
+            identifier, title, where, column, icon, _ = row
+            self.assertEqual(tab["title"], title, identifier)
+            self.assertEqual((tab["row"], tab["column"]), (where, column), identifier)
+            self.assertEqual(tab["icon"], icon, identifier)
+            self.assertEqual(len(tab["items"]), tab["count"], identifier)
+            for item in tab["items"]:
+                self.assertRegex(item, r"^minecraft:[a-z0-9_]+$", identifier)
+        # SEARCH takes its items from the registry the player types into, and
+        # HOTBAR and INVENTORY are filled by the game, so the jar registers none.
+        self.assertEqual({tab["id"] for tab in tabs["tabs"] if not tab["items"]},
+                         {"minecraft:hotbar", "minecraft:search", "minecraft:inventory"})
+        self.assertEqual(sum(tab["count"] for tab in tabs["tabs"]), 1505)
+
+    def test_creative_tab_items_are_the_bootstrap_order(self):
+        by_id = {tab["id"]: tab for tab in self.facts["creative_tabs"]["tabs"]}
+        self.assertEqual(by_id["minecraft:building_blocks"]["items"][:3],
+                         ["minecraft:oak_log", "minecraft:oak_wood",
+                          "minecraft:stripped_oak_log"])
+        self.assertEqual(by_id["minecraft:colored_blocks"]["items"][:3],
+                         ["minecraft:white_wool", "minecraft:light_gray_wool",
+                          "minecraft:gray_wool"])
+        self.assertEqual(by_id["minecraft:spawn_eggs"]["items"][:3],
+                         ["minecraft:spawner", "minecraft:trial_spawner",
+                          "minecraft:allay_spawn_egg"])
+        self.assertEqual(by_id["minecraft:op_blocks"]["items"],
+                         ["minecraft:command_block", "minecraft:chain_command_block",
+                          "minecraft:repeating_command_block",
+                          "minecraft:command_block_minecart", "minecraft:jigsaw",
+                          "minecraft:structure_block", "minecraft:structure_void",
+                          "minecraft:barrier", "minecraft:debug_stick",
+                          "minecraft:light"])
+        # A tab that ends with an item a block registry would never produce keeps
+        # the appended tail in order.
+        self.assertEqual(by_id["minecraft:ingredients"]["items"][-2:],
+                         ["minecraft:trial_key", "minecraft:ominous_trial_key"])
+
+    def test_creative_tab_generators_keep_their_position(self):
+        by_id = {tab["id"]: tab for tab in self.facts["creative_tabs"]["tabs"]}
+        # The banner generator is the one that reads a registry, so it is the one
+        # a consumer has to expand itself.
+        self.assertEqual(by_id["minecraft:functional_blocks"]["generators"],
+                         [{"after": 160, "generator": "getLeaderBannerInstance",
+                           "registry": "minecraft:banner_pattern"}])
+        self.assertEqual(
+            [(marker["after"], marker["generator"])
+             for marker in by_id["minecraft:food_and_drinks"]["generators"]],
+            [(39, "generateSuspiciousStews"), (41, "generateOminousVials")])
+        self.assertEqual(
+            [(marker["after"], marker["generator"])
+             for marker in by_id["minecraft:tools_and_utilities"]["generators"]],
+            [(54, "generateFireworksAllDurations")])
+        for identifier in ("minecraft:tools_and_utilities", "minecraft:combat",
+                           "minecraft:food_and_drinks"):
+            for marker in by_id[identifier]["generators"]:
+                # A generator that mints items from nothing has no registry to
+                # expand, so it carries none.
+                self.assertNotIn("registry", marker, identifier)
+
+
 class GeneratorParity(unittest.TestCase):
     """The committed pin must be exactly what the generator produces."""
 
@@ -509,9 +696,60 @@ class GeneratorParity(unittest.TestCase):
         self.assertIn("bytecode tier unverified", result.stderr)
 
 
-def javap(methods, name="obf"):
+    def test_validator_rejects_a_texture_its_source_cannot_justify(self):
+        if not mappings_available():
+            self.skipTest(f"pinned inputs absent (jar {JAR}, mappings {MAPPINGS})")
+        facts, _ = facts_module.build(JAR, MAPPINGS)
+
+        def tampered(section, identifier, **changes):
+            rows = [dict(row) for row in facts[section]]
+            row = next(row for row in rows if row["id"] == identifier)
+            row.update(changes)
+            return {**facts, section: rows}
+
+        constant = next(row for row in facts["entity_default_textures"]
+                        if row["source"] == "constant")
+        state = next(row for row in facts["entity_default_textures"]
+                     if row["source"] == "state")
+        with self.assertRaisesRegex(facts_module.FactsError,
+                                    "carries a texture its source cannot justify"):
+            facts_module.validate(tampered("entity_default_textures", constant["id"],
+                                           texture=None))
+        with self.assertRaisesRegex(facts_module.FactsError,
+                                    "carries a texture its source cannot justify"):
+            facts_module.validate(tampered("entity_default_textures", state["id"],
+                                           texture="entity/pig/pig"))
+
+    def test_validator_rejects_a_tab_that_disagrees_with_its_items(self):
+        if not mappings_available():
+            self.skipTest(f"pinned inputs absent (jar {JAR}, mappings {MAPPINGS})")
+        facts, _ = facts_module.build(JAR, MAPPINGS)
+        tabs = [dict(tab) for tab in facts["creative_tabs"]["tabs"]]
+        tabs[0]["count"] = tabs[0]["count"] + 1
+        broken = {**facts, "creative_tabs": {**facts["creative_tabs"], "tabs": tabs}}
+        with self.assertRaisesRegex(facts_module.FactsError,
+                                    "counts \\d+ items but carries \\d+"):
+            facts_module.validate(broken)
+
+    def test_every_default_texture_is_a_jar_member(self):
+        """A texture path the jar does not ship is a path nobody measured."""
+        if not JAR.is_file():
+            self.skipTest(f"pinned client jar absent ({JAR})")
+        if not ASSET.is_file():
+            self.skipTest(f"artifact absent ({ASSET})")
+        jar = facts_module.Jar(JAR.read_bytes())
+        for row in load_artifact()["entity_default_textures"]:
+            for path in [row["texture"]] + row.get("candidates", []):
+                if path is None:
+                    continue
+                member = "assets/minecraft/textures/" + path + ".png"
+                self.assertTrue(jar.has(member), f"{row['id']} names {member}")
+
+
+def javap(methods, name="obf", parent=None):
     """Assemble a javap-shaped class dump: {signature: [(opcode, operand)]}."""
-    lines = ['Compiled from "SourceFile"', f"public final class {name} {{"]
+    header = f"public final class {name} " + (f"extends {parent} " if parent else "") + "{"
+    lines = ['Compiled from "SourceFile"', header]
     for signature, body in methods.items():
         lines.append(f"  {signature};")
         lines.append("    Code:")
@@ -525,9 +763,15 @@ class _Shim:
     """Minimal stand-in for Bytecode: named classes and their `-c` text."""
 
     def __init__(self, classes):
+        self._text = dict(classes)
         self._classes = {obf: graphics_module.parse_methods(text)
                          for obf, text in classes.items()}
         self.jar = None
+
+    def add(self, obf, text):
+        """One more class, for a shape a single test needs."""
+        self._text[obf] = text
+        self._classes[obf] = graphics_module.parse_methods(text)
 
     def methods(self, obf):
         if obf not in self._classes:
@@ -535,14 +779,21 @@ class _Shim:
         return self._classes[obf]
 
     def text(self, obf):
-        return self._classes[obf]
+        return self._text[obf]
 
 
 class _MappingsShim:
     """Mapping lookups synthetic shapes need, without a 9 MB input."""
 
-    def __init__(self, fields):
+    def __init__(self, fields, classes=None):
         self._fields = fields
+        self.classes = classes or {}
+        self.fields = {}
+        for (owner, obf), named in fields.items():
+            self.fields.setdefault(owner, {}).setdefault(obf, []).append(named)
+
+    def named_class(self, obf):
+        return self.classes.get(obf)
 
     def named_field(self, owner, obf):
         key = (owner, obf)
@@ -799,6 +1050,236 @@ class BytecodeShapes(unittest.TestCase):
         with self.assertRaisesRegex(facts_module.FactsError, "without a name"):
             facts_module.enum_rows(_Shim({"cov$b": text}), _MappingsShim({}), "cov$b",
                                    "Boat$Type")
+
+
+    def test_parameters_match_reads_the_erasure_of_a_signature(self):
+        self.assertEqual(facts_module.descriptor_tokens("(Lgkj$a;F)V"), ["Lgkj$a;", "F"])
+        self.assertEqual(facts_module.descriptor_tokens("([Ljava/lang/String;IZ)V"),
+                         ["[Ljava/lang/String;", "I", "Z"])
+        self.assertEqual(facts_module.descriptor_tokens("()V"), [])
+        self.assertEqual(facts_module.signature_tokens("public glp(gkj$a, M, float)"),
+                         ["Lgkj$a;", None, "F"])
+        # The lambda handle carries the erasure, so a javap type variable is a
+        # wildcard and a concrete type has to agree.
+        self.assertTrue(facts_module.parameters_match("(Lgkj$a;F)V",
+                                                     "public glp(gkj$a, float)"))
+        self.assertTrue(facts_module.parameters_match("(Lgkj$a;Lfyi;)V",
+                                                     "public glp(gkj$a, M)"))
+        self.assertFalse(facts_module.parameters_match("(Lgkj$a;F)V",
+                                                      "public glp(gkj$a)"))
+        self.assertFalse(facts_module.parameters_match("(Lgkj$a;F)V",
+                                                      "public glp(gkj$a, double)"))
+
+    def test_same_field_accepts_the_owner_javap_omits(self):
+        wanted = ("gln", "e")
+        # `// Field e:F` inside LivingEntityRenderer: javap drops the owner, and
+        # field_ref fills in the class being disassembled rather than the class
+        # that declares the field.
+        self.assertTrue(facts_module.same_field(("gfk", "e"), "gfk", wanted))
+        self.assertTrue(facts_module.same_field(wanted, "gfk", wanted))
+        self.assertFalse(facts_module.same_field(("gfk", "d"), "gfk", wanted))
+        self.assertFalse(facts_module.same_field(("gjk", "e"), "gfk", wanted))
+        self.assertFalse(facts_module.same_field(None, "gfk", wanted))
+
+    def test_field_obf_refuses_an_ambiguous_letter(self):
+        mappings = _MappingsShim({("gln", "e"): "shadowRadius"})
+        self.assertEqual(facts_module.field_obf(mappings, "gln", "shadowRadius"), "e")
+        with self.assertRaisesRegex(facts_module.FactsError, "no unique shadowRadius"):
+            facts_module.field_obf(_MappingsShim({("gln", "e"): "shadowRadius",
+                                                  ("gln", "f"): "shadowRadius"}),
+                                   "gln", "shadowRadius")
+
+    def test_constructor_events_models_a_super_call_then_a_store(self):
+        body = [("aload_0", ""), ("aload_1", ""),
+                ("invokespecial", '#1 // Method gln."<init>":(Lgkj$a;)V'),
+                ("aload_0", ""), ("aload_0", ""), ("getfield", "#2 // Field e:F"),
+                ("ldc", "#3 // float 0.7f"), ("fmul", ""),
+                ("putfield", "#4 // Field e:F"), ("return", "")]
+        events, branches = facts_module.constructor_events(body, "gku", "gku.<init>",
+                                                          ("gln", "e"))
+        self.assertEqual(branches, 0)
+        self.assertEqual(events[0], ("call", "gln", [("param", 1)], "(Lgkj$a;)V"))
+        self.assertEqual(events[1], ("store", ("arith", "fmul", ("shadow",),
+                                               ("float", 0.7))))
+        # A conditional is counted, so the caller can refuse a class whose radius
+        # store it would otherwise skip.
+        body.insert(4, ("ifne", "24"))
+        _, branches = facts_module.constructor_events(body, "gku", "gku.<init>",
+                                                      ("gln", "e"))
+        self.assertEqual(branches, 1)
+
+    def test_constructor_events_fails_closed_on_an_unmodelled_instruction(self):
+        with self.assertRaisesRegex(facts_module.FactsError, "unmodelled instruction"):
+            facts_module.constructor_events([("athrow", "")], "gku", "gku.<init>",
+                                            ("gln", "e"))
+
+    def test_float_of_and_resolve_value_follow_a_scaled_shadow(self):
+        scaled = ("arith", "fmul", ("shadow",), ("float", 0.7))
+        self.assertAlmostEqual(facts_module.float_of(scaled, {}, 0.8), 0.56)
+        self.assertEqual(facts_module.float_of(("param", 2), {2: 3.0}, None), 3.0)
+        self.assertIsNone(facts_module.float_of(("param", 2), {}, 0.8))
+        self.assertIsNone(facts_module.float_of(("other",), {}, 0.8))
+        self.assertEqual(facts_module.resolve_value(("float", 0.5), {}, None, "w"), 0.5)
+        self.assertEqual(facts_module.resolve_value(("shadow",), {}, 0.4, "w"), 0.4)
+        with self.assertRaisesRegex(facts_module.FactsError,
+                                   "reads shadowRadius before any constructor"):
+            facts_module.resolve_value(("shadow",), {}, None, "w")
+        with self.assertRaisesRegex(facts_module.FactsError,
+                                   "does not fix to a constant"):
+            facts_module.resolve_value(("param", 3), {}, 0.4, "w")
+
+    def test_shadow_radius_follows_the_chain_from_leaf_to_base(self):
+        chain = _split_chain()
+        mappings = _MappingsShim({("gln", "e"): "shadowRadius"})
+        obf = {"entity_renderer": "gln"}
+        # The leaf passes 0.8f up and then scales the field by 0.7f, so the base
+        # store alone would answer 0.8.
+        radius, origin = facts_module.shadow_radius(
+            chain, mappings, "gku", "(Lgkj$a;)V", obf, "CaveSpiderRenderer")
+        self.assertAlmostEqual(radius, 0.56)
+        self.assertEqual(origin, "gku")
+        # The leaf that passes a raw radius leaves the origin at the base store.
+        plain = facts_module.shadow_radius(
+            chain, mappings, "gkx", "(Lgkj$a;)V", obf, "SpiderRenderer")
+        self.assertAlmostEqual(plain[0], 0.8)
+        self.assertEqual(plain[1], "gfk")
+        # A provider that fixes the radius as a constructor argument reaches the
+        # same store through the parameter slot it occupies.
+        # `seed` is the provider's whole argument list, context included, so the
+        # radius sits in the second slot its constructor reads.
+        seeded = facts_module.shadow_radius(
+            chain, mappings, "gky", "(Lgkj$a;F)V", obf, "GiantMobRenderer",
+            seed=[("other",), ("float", 3.0)])
+        self.assertAlmostEqual(seeded[0], 3.0)
+        self.assertEqual(seeded[1], "gfk")
+
+    def test_shadow_radius_refuses_a_store_behind_a_branch(self):
+        chain = _split_chain()
+        body = javap({"public gkz(gkj$a)": [
+            ("aload_0", ""), ("aload_1", ""), ("ldc", "#1 // float 0.5f"),
+            ("invokespecial", '#2 // Method gfk."<init>":(Lgkj$a;F)V'),
+            ("aload_0", ""), ("iconst_1", ""), ("ifne", "26"),
+            ("aload_0", ""), ("ldc", "#3 // float 0.9f"),
+            ("putfield", "#4 // Field e:F"),
+            ("return", "")]}, name="gkz", parent="gfk")
+        chain.add("gkz", body)
+        with self.assertRaisesRegex(facts_module.FactsError,
+                                    "stores shadowRadius behind 1 branch"):
+            facts_module.shadow_radius(chain, _MappingsShim({("gln", "e"):
+                                                            "shadowRadius"}),
+                                       "gkz", "(Lgkj$a;)V",
+                                       {"entity_renderer": "gln"}, "EndCrystalRenderer")
+
+    def test_texture_bridge_only_matches_a_forwarding_override(self):
+        bridging = [("aload_0", ""), ("aload_1", ""),
+                    ("checkcast", "#1 // class cgk"),
+                    ("invokevirtual", "#2 // Method a:(Lcgk;)Lakr;"), ("areturn", "")]
+        self.assertTrue(facts_module.texture_bridge(bridging))
+        # The real override selects a table, so it is not the synthetic bridge.
+        self.assertFalse(facts_module.texture_bridge(
+            [("aload_1", ""), ("getstatic", "#1 // Field a:Ljava/util/Map;"),
+             ("invokeinterface", "#2 // InterfaceMethod java/util/Map.get:(Lgkn;)Lakr;"),
+             ("areturn", "")]))
+        self.assertFalse(facts_module.texture_bridge([("ldc", "#1 // String x"),
+                                                      ("areturn", "")]))
+
+    def test_texture_paths_reads_the_static_table_the_method_selects(self):
+        text = javap({
+            "static {}": [
+                ("ldc", "#1 // String textures/entity/projectiles/tipped_arrow.png"),
+                ("putstatic", "#2 // Field a:Lakr;"),
+                ("ldc", "#3 // String textures/entity/projectiles/arrow.png"),
+                ("putstatic", "#4 // Field b:Lakr;"),
+                ("return", "")],
+            "public akr a(gkn)": [
+                ("getstatic", "#5 // Field a:Lakr;"),
+                ("aload_1", ""),
+                ("invokevirtual", "#6 // Method gkn.f:()Z"),
+                ("ifeq", "22"),
+                ("getstatic", "#7 // Field b:Lakr;"),
+                ("areturn", "")]}, name="gkr")
+        shim = _Shim({"gkr": text})
+        body = shim.methods("gkr")["public akr a(gkn)"]
+        self.assertEqual(facts_module.texture_paths(shim, "gkr", body),
+                         ["textures/entity/projectiles/tipped_arrow.png",
+                          "textures/entity/projectiles/arrow.png"])
+        self.assertEqual(facts_module.trim_texture(
+            "textures/entity/projectiles/arrow.png"), "entity/projectiles/arrow")
+
+    def test_string_constant_and_texture_strings_keep_only_atlas_paths(self):
+        self.assertEqual(
+            facts_module.string_constant("ldc", "#1 // String textures/entity/bat.png"),
+            "textures/entity/bat.png")
+        self.assertIsNone(facts_module.string_constant("ldc", "#1 // int 3"))
+        self.assertIsNone(facts_module.string_constant("getstatic",
+                                                      "#1 // Field a:Lakr;"))
+        pending = [("ldc", "#1 // String textures/entity/bat.png"),
+                   ("ldc", "#2 // String allay"),
+                   ("invokevirtual", "#3 // Method a:()V")]
+        self.assertEqual(facts_module.texture_strings(pending),
+                         ["textures/entity/bat.png"])
+
+    def test_bootstrap_handles_keeps_the_constructor_owner(self):
+        text = "\n".join([
+            'Compiled from "EntityRenderers.java"',
+            "public class gko {",
+            "BootstrapMethods:",
+            "  0: #120 REF_invokeStatic java/lang/invoke/LambdaMetafactory.metafactory:"
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;"
+            "Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+            "    Method arguments:",
+            "      #121 (Lgkj$a;)V",
+            '      #122 REF_invokeSpecial gku."<init>":(Lgkj$a;)V',
+            "  1: #130 REF_invokeStatic java/lang/invoke/LambdaMetafactory.metafactory:"
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;"
+            "Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+            "    Method arguments:",
+            "      #131 (Lgkj$a;)Lglq;",
+            "      #132 REF_invokeStatic gko.a:(Lgkj$a;)Lglq;",
+            "}"]) + "\n"
+        self.assertEqual(facts_module.bootstrap_handles(text),
+                         {0: ("gku", "<init>", "(Lgkj$a;)V"),
+                          1: ("gko", "a", "(Lgkj$a;)Lglq;")})
+        with self.assertRaisesRegex(facts_module.FactsError,
+                                   "no bootstrap method table"):
+            facts_module.bootstrap_handles('public class gko {\n  static {};\n}\n')
+
+    def test_static_field_fills_the_owner_and_keeps_the_type(self):
+        self.assertEqual(facts_module.static_field("  #1 // Field akh.e:Lakq;", "obf"),
+                         ("akh", "e", "Lakq;"))
+        self.assertEqual(facts_module.static_field("  #1 // Field e:Lakq;", "gko"),
+                         ("gko", "e", "Lakq;"))
+        self.assertIsNone(facts_module.static_field("  #1 // int 3", "gko"))
+
+
+def _split_chain():
+    """Three renderer classes: the leaf, the class that stores, and the root."""
+    return _Shim({
+        "gln": javap({"public gln(gkj$a)": [
+            ("aload_0", ""), ("aload_1", ""),
+            ("invokespecial", '#1 // Method java/lang/Object."<init>":()V'),
+            ("return", "")]}, name="gln"),
+        "gfk": javap({"public gfk(gkj$a, float)": [
+            ("aload_0", ""), ("aload_1", ""),
+            ("invokespecial", '#1 // Method gln."<init>":(Lgkj$a;)V'),
+            ("aload_0", ""), ("fload_2", ""), ("putfield", "#2 // Field e:F"),
+            ("return", "")]}, name="gfk", parent="gln"),
+        "gku": javap({"public gku(gkj$a)": [
+            ("aload_0", ""), ("aload_1", ""), ("ldc", "#1 // float 0.8f"),
+            ("invokespecial", '#2 // Method gfk."<init>":(Lgkj$a;F)V'),
+            ("aload_0", ""), ("aload_0", ""), ("getfield", "#3 // Field e:F"),
+            ("ldc", "#4 // float 0.7f"), ("fmul", ""),
+            ("putfield", "#5 // Field e:F"),
+            ("return", "")]}, name="gku", parent="gfk"),
+        "gkx": javap({"public gkx(gkj$a)": [
+            ("aload_0", ""), ("aload_1", ""), ("ldc", "#1 // float 0.8f"),
+            ("invokespecial", '#2 // Method gfk."<init>":(Lgkj$a;F)V'),
+            ("return", "")]}, name="gkx", parent="gfk"),
+        "gky": javap({"public gky(gkj$a, float)": [
+            ("aload_0", ""), ("aload_1", ""), ("fload_2", ""),
+            ("invokespecial", '#2 // Method gfk."<init>":(Lgkj$a;F)V'),
+            ("return", "")]}, name="gky", parent="gfk"),
+    })
 
 
 if __name__ == "__main__":

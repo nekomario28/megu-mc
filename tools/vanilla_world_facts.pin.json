@@ -1,9 +1,9 @@
 {
   "artifact": "assets/vanilla_world_facts_1211.json",
-  "artifact_bytes": 71032,
-  "artifact_sha256": "aed74349bf5225b21d0148f58a85a4223d27b60ebcae57e9d068a34067388be4",
+  "artifact_bytes": 194056,
+  "artifact_sha256": "f958be278071e8f8c219cc6d45a559b8227bcaad80f6191685e7efdcfad33f13",
   "extractor": "tools/vanilla_world_facts.py",
-  "extractor_version": 1,
+  "extractor_version": 2,
   "format": 1,
   "jar_sha1": "30c73b1c5da787909b2f73340419fdf13b9def88",
   "mappings_sha256": "140c47931cccc8fc9e4c22d7603e2d714d1a953a146f51ea7397d95c955536ec",

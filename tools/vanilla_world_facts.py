@@ -29,6 +29,21 @@ visual facts, so production Rust never carries a hand-written table:
                        rabbit, axolotl, horse and boat variant enums, in the
                        order the jar registers them, with the asset each one
                        resolves to
+  entity_shadow_radii  every registered renderer's `EntityRenderer.shadowRadius`
+                       in `EntityType` registry order, followed up the
+                       constructor chain the renderer provider instantiates, so
+                       the value is the one `LivingEntityRenderer.<init>` stores
+                       (or a subclass's own `*= scale`), never a guess
+  entity_default_textures
+                       the `ResourceLocation` each renderer's
+                       `getTextureLocation` returns, or the ordered candidate
+                       paths it selects between, resolved through the static
+                       field or inline constant the method actually returns
+  creative_tabs        every `CreativeModeTabs.bootstrap` registration: tab id,
+                       constant, title key, row/column, icon item, and the
+                       ordered `CreativeModeTab$Output.accept` item list its
+                       display-items method emits, with each registry-driven
+                       generator recorded at the position it fills
 
 Two derivation tiers, both reproducible from pinned inputs:
 
@@ -49,6 +64,18 @@ Two derivation tiers, both reproducible from pinned inputs:
 The JVM disassembly and mappings machinery is `tools/vanilla_graphics_facts.py`'s,
 imported rather than copied so the two artifact tiers cannot drift apart in how
 they read a class file. This module owns only the world facts on top of it.
+
+Three of the sections exist because the client renders things vanilla describes
+nowhere else: `EntityRenderers.<clinit>` says which renderer serves each entity
+type, that renderer's constructor chain fixes its shadow radius, and
+`CreativeModeTabs.bootstrap` fixes the tab row and the order of every item in
+it. They follow the same rule as the rest of the file: a value comes from the
+instruction that produces it, and a shape the reader does not model fails closed
+instead of being approximated. A renderer whose `getTextureLocation` picks its
+texture from entity state carries no constant to read, so it reports
+`texture: null` with `source: "state"` and the candidate paths it can reach,
+rather than a fabricated default; the mob variant registry in `mob_variants` is
+the data path for those families.
 
 `--verify` regenerates in memory and compares against the pin, and against the
 artifact when one is present, so a hand edit or a drifted jar/mappings fails the
@@ -77,7 +104,7 @@ ASSET = ROOT / "assets/vanilla_world_facts_1211.json"
 PIN = ROOT / "tools/vanilla_world_facts.pin.json"
 PACK = ROOT / "datapacks/vanilla"
 EXTRACTOR = "tools/vanilla_world_facts.py"
-EXTRACTOR_VERSION = 1
+EXTRACTOR_VERSION = 2
 SCHEMA_FORMAT = 1
 MC_VERSION = "1.21.1"
 CLIENT_JAR_SHA1 = "30c73b1c5da787909b2f73340419fdf13b9def88"
@@ -117,6 +144,22 @@ CLASSES = {
     "axolotl_variant": "net.minecraft.world.entity.animal.axolotl.Axolotl$Variant",
     "horse_variant": "net.minecraft.world.entity.animal.horse.Variant",
     "boat_type": "net.minecraft.world.entity.vehicle.Boat$Type",
+    "entity_renderers": "net.minecraft.client.renderer.entity.EntityRenderers",
+    "entity_renderer": "net.minecraft.client.renderer.entity.EntityRenderer",
+    "resource_location": "net.minecraft.resources.ResourceLocation",
+    "resource_key": "net.minecraft.resources.ResourceKey",
+    "items": "net.minecraft.world.item.Items",
+    "item": "net.minecraft.world.item.Item",
+    "item_stack": "net.minecraft.world.item.ItemStack",
+    "block": "net.minecraft.world.level.block.Block",
+    "registries": "net.minecraft.core.registries.Registries",
+    "creative_mode_tabs": "net.minecraft.world.item.CreativeModeTabs",
+    "creative_mode_tab": "net.minecraft.world.item.CreativeModeTab",
+    "creative_mode_tab_builder": "net.minecraft.world.item.CreativeModeTab$Builder",
+    "creative_mode_tab_row": "net.minecraft.world.item.CreativeModeTab$Row",
+    "creative_mode_tab_output": "net.minecraft.world.item.CreativeModeTab$Output",
+    "display_items_generator": "net.minecraft.world.item.CreativeModeTab$DisplayItemsGenerator",
+    "item_display_parameters": "net.minecraft.world.item.CreativeModeTab$ItemDisplayParameters",
 }
 
 # The variant tables the jar registers as a registry entry instead of an enum.
@@ -145,6 +188,9 @@ EXPECTED = {
     "biomes": 64,
     "map_decorations": 35,
     "entity_types": 130,
+    "entity_shadow_radii": 130,
+    "entity_default_textures": 130,
+    "creative_tabs": 14,
     "variants": {"wolf": 9, "cat": 11, "frog": 3, "parrot": 5, "fox": 2,
                  "rabbit": 7, "axolotl": 5, "horse": 7, "boat": 9},
 }
@@ -172,17 +218,39 @@ DERIVATION = {
     "mob_variants": "bytecode: CatVariant/FrogVariant/WolfVariants key order and "
                     "bootstrap asset strings, and every variant enum's static "
                     "initializer; resource: data/minecraft/wolf_variant/*.json",
+    "entity_shadow_radii": "bytecode: EntityRenderers.<clinit> provider map, each "
+                           "provider's constructor chain followed to the "
+                           "EntityRenderer.shadowRadius store it performs, with "
+                           "every float scaled by the arithmetic the subclass "
+                           "applies to the field",
+    "entity_default_textures": "bytecode: each renderer's getTextureLocation, "
+                               "resolved through the ResourceLocation constant it "
+                               "returns or the static table it selects from; a "
+                               "renderer that picks by entity state reports state",
+    "creative_tabs": "bytecode: CreativeModeTabs.bootstrap builder chains and "
+                     "each tab's display-items method, with every "
+                     "CreativeModeTab$Output.accept item resolved through "
+                     "Items.<clinit>, and each registry-driven generator kept at "
+                     "the position it contributes",
 }
 
 # The sections that cannot be regenerated without the mappings input.
-BYTECODE_SECTIONS = ("map_decorations", "entity_types", "mob_variants")
+BYTECODE_SECTIONS = ("map_decorations", "entity_types", "mob_variants",
+                     "entity_shadow_radii", "entity_default_textures",
+                     "creative_tabs")
 
 LOAD_KINDS = ("aload", "iload", "fload", "lload", "dload")
 STORE_KINDS = ("astore", "istore", "fstore", "lstore", "dstore")
 ARRAY_STORES = ("aastore", "fastore", "iastore", "bastore", "castore", "sastore",
                 "lastore", "dastore")
 DCONST = {"dconst_0": 0.0, "dconst_1": 1.0}
+JAVA_PRIMITIVES = {"void": "V", "int": "I", "boolean": "Z", "byte": "B", "char": "C",
+                   "short": "S", "long": "J", "float": "F", "double": "D"}
 RETURN_OPCODES = ("return", "areturn", "ireturn", "lreturn", "freturn", "dreturn")
+BRANCH_OPCODES = ("ifeq", "ifne", "iflt", "ifgt", "ifle", "ifge", "if_acmpeq",
+                  "if_acmpne", "if_icmpeq", "if_icmpne", "if_icmplt", "if_icmpge",
+                  "if_icmpgt", "if_icmple", "ifnull", "ifnonnull", "goto",
+                  "tableswitch", "lookupswitch", "iinc")
 
 
 # --- pinned inputs ---------------------------------------------------------
@@ -733,6 +801,822 @@ def entity_types(bytecode, mappings, obf):
     return rows
 
 
+# --- static stores and registry ids -----------------------------------------
+
+STORE_FIELD = re.compile(r"// Field (?:[\w$]+\.)?([\w$]+):(\S+)$")
+STATIC_FIELD = re.compile(r"// Field (?:([\w$]+)\.)?([\w$]+):(\S+)$")
+
+
+def static_field(operand, current):
+    """`// Field akh.e:Lakq;` -> ('akh', 'e', 'Lakq;')."""
+    match = STATIC_FIELD.search(operand)
+    if match is None:
+        return None
+    return (match.group(1) or current, match.group(2), match.group(3))
+
+
+def store_groups(body, current):
+    """[(field, declared type, instructions since the previous store)]."""
+    groups = []
+    pending = []
+    for instruction in body:
+        if instruction[0] != "putstatic":
+            pending.append(instruction)
+            continue
+        field = field_ref(instruction[1], current)
+        match = STORE_FIELD.search(instruction[1])
+        groups.append((field, match.group(2) if match else None, pending))
+        pending = []
+    return groups
+
+
+def key_path(bytecode, mappings, reference):
+    """The string a `ResourceKey` constant was built from.
+
+    `Registries`-style classes keep their keys as `createKey("pumpkin")` stores,
+    so a field reference to one resolves to the registry path the class itself
+    pushes, which is exactly the id every consumer keys off.
+    """
+    owner, field = reference
+    named = mappings.named_class(owner) or owner
+    body = bytecode.methods(owner).get("static {}")
+    if body is None:
+        fail(f"{named} has no static initializer to key {field}")
+    for stored, _, pending in store_groups(body, owner):
+        if stored is None or stored[1] != field:
+            continue
+        identifiers = strings_in(pending)
+        if len(identifiers) > 1:
+            fail(f"{named}.{field} is built from {len(identifiers)} strings: "
+                 f"{identifiers}")
+        if identifiers:
+            return identifiers[0]
+        nested = [field_ref(operand, owner) for opcode, operand in pending
+                  if opcode == "getstatic"]
+        nested = [item for item in nested if item is not None and item[0] != owner]
+        if len(nested) == 1:
+            return key_path(bytecode, mappings, nested[0])
+        fail(f"{named}.{field} is neither a key literal nor an alias")
+    fail(f"{named} does not store {field}")
+
+
+def registry_stores(bytecode, owner, named, value_class):
+    """{field: [instructions since the previous store]} for `value_class` stores."""
+    body = static_body(bytecode, owner, named)
+    return {field[1]: pending
+            for field, declared, pending in store_groups(body, owner)
+            if field is not None and declared == "L" + value_class + ";"}
+
+
+def registry_resolver(bytecode, mappings, obf):
+    """`(Items|Blocks, field)` -> registry id, resolved on demand and memoised.
+
+    The item and block tables are what the creative tab list depends on, not
+    sections of their own, so only the fields a tab names are resolved: an entry
+    vanilla never lists would otherwise be able to fail the run for an id
+    nothing reads.
+
+    A block item carries no id of its own: vanilla names it after the block it
+    wraps (`registerBlock`), so the first block the store reads supplies it. Any
+    other item passes its id string to `registerItem`. A block that vanilla
+    keeps as a reference-class key resolves through that class's key literal.
+    """
+    items = registry_stores(bytecode, obf["items"], CLASSES["items"], obf["item"])
+    blocks = registry_stores(bytecode, obf["blocks"], CLASSES["blocks"], obf["block"])
+    table = {}
+
+    def block_id(field):
+        pending = blocks.get(field)
+        if pending is None:
+            fail(f"{CLASSES['blocks']} declares no block {field}")
+        identifiers = strings_in(pending)
+        if len(identifiers) == 1:
+            return identifiers[0]
+        if len(identifiers) > 1:
+            fail(f"{CLASSES['blocks']}.{field} is built from {len(identifiers)} strings")
+        # A reference-class block stores its own `ResourceKey` first, then any
+        # further keys the block type itself takes (a double plant names its two
+        # halves), so only the key-typed reads are candidates and the first one
+        # is the entry's own.
+        keys = [static_field(operand, obf["blocks"]) for opcode, operand in pending
+                if opcode == "getstatic"]
+        keys = [key for key in keys
+                if key is not None and key[2] == "L" + obf["resource_key"] + ";"]
+        if not keys:
+            fail(f"{CLASSES['blocks']}.{field} is neither a key literal nor a keyed "
+                 "reference")
+        return key_path(bytecode, mappings, (keys[0][0], keys[0][1]))
+
+    def item_id(field):
+        pending = items.get(field)
+        if pending is None:
+            fail(f"{CLASSES['items']} declares no item {field}")
+        identifiers = strings_in(pending)
+        if len(identifiers) > 1:
+            fail(f"{CLASSES['items']}.{field} is built from {len(identifiers)} strings")
+        if identifiers:
+            return identifiers[0]
+        wrapped = [field_ref(operand, obf["items"]) for opcode, operand in pending
+                   if opcode == "getstatic"]
+        wrapped = [item for item in wrapped
+                   if item is not None and item[0] == obf["blocks"]]
+        if not wrapped:
+            fail(f"{CLASSES['items']}.{field} is neither an id literal nor a block item")
+        return block_id(wrapped[0][1])
+
+    def resolve(owner, field):
+        key = (owner, field)
+        if key not in table:
+            if owner == obf["items"]:
+                table[key] = item_id(field)
+            elif owner == obf["blocks"]:
+                table[key] = block_id(field)
+            else:
+                fail(f"{mappings.named_class(owner) or owner}.{field} names no item")
+        return table[key]
+
+    return resolve
+
+
+# --- entity renderers: shadow radii and default textures --------------------
+
+def bootstrap_handles(text):
+    """{bootstrap index: (owner, member)} from `javap -v`'s BootstrapMethods.
+
+    `vanilla_graphics_facts.bootstrap_lambdas` keeps only `REF_invokeStatic`
+    members, which is enough for a colour lambda. An entity renderer provider is
+    a *constructor* reference (`REF_newInvokeSpecial`), so its owner is the
+    renderer class and the owner has to be part of the answer.
+    """
+    handles = {}
+    inside = False
+    index = None
+    for line in text.splitlines():
+        if line.startswith("BootstrapMethods:"):
+            inside = True
+            continue
+        if not inside:
+            continue
+        if line and not line.startswith(" "):
+            break
+        head = re.match(r"^  (\d+): ", line)
+        if head:
+            index = int(head.group(1))
+            continue
+        handle = re.match(r'\s+#\d+ REF_\w+ ([\w$/]+)\.("?[\w$<>]+?"?):'
+                          r'(\([^)]*\)\S+)?$', line)
+        if handle and index is not None and index not in handles:
+            handles[index] = (handle.group(1), handle.group(2).strip('"'),
+                              handle.group(3) or "")
+    if not handles:
+        fail("javap printed no bootstrap method table")
+    return handles
+
+
+def parameters_of(descriptor):
+    """`(Lgkj$a;Lfyi;)V` -> `(Lgkj$a;Lfyi;)`."""
+    end = descriptor.find(")")
+    return descriptor[:end + 1] if end > 0 else descriptor
+
+
+def descriptor_tokens(descriptor):
+    """`(Lgkj$a;F)V` -> `['Lgkj$a;', 'F']`."""
+    body = parameters_of(descriptor)[1:-1]
+    tokens = []
+    index = 0
+    while index < len(body):
+        start = index
+        while body[index] == "[":
+            index += 1
+        if body[index] == "L":
+            index = body.find(";", index) + 1
+        else:
+            index += 1
+        tokens.append(body[start:index])
+    return tokens
+
+
+def signature_tokens(signature):
+    """`public glp(gkj$a, M, float)` -> `['Lgkj$a;', None, 'F']`.
+
+    javap prints a class type parameter as the bare letter, so it stays a
+    wildcard: the lambda handle's descriptor carries the erasure, and only the
+    erasure can match.
+    """
+    _, _, params = signature.partition("(")
+    params = params.rsplit(")", 1)[0]
+    parts = [part.strip() for part in params.split(",")] if params.strip() else []
+    tokens = []
+    for part in parts:
+        name = part.split("<")[0].strip()
+        if len(name) == 1 and name.isupper():
+            tokens.append(None)
+        elif name.endswith("[]"):
+            tokens.append("[L" + name[:-2] + ";")
+        elif name in JAVA_PRIMITIVES:
+            tokens.append(JAVA_PRIMITIVES[name])
+        else:
+            tokens.append("L" + name + ";")
+    return tokens
+
+
+def parameters_match(descriptor, signature):
+    """True when one javap signature can be the constructor `descriptor` names."""
+    expected = descriptor_tokens(descriptor)
+    found = signature_tokens(signature)
+    if len(expected) != len(found):
+        return False
+    return all(want is None or want == have for want, have in zip(found, expected))
+
+
+def superclass(bytecode, klass, named):
+    """The obf superclass the class header names, or None when there is none.
+
+    javap prints generics inline (`class gjf extends glp<cgk, fug>`), and a type
+    parameter can carry its own `extends` bound, so the generic blocks are
+    removed before the header is read.
+    """
+    header = None
+    for line in bytecode.text(klass).splitlines():
+        if re.search(r"\bclass " + re.escape(klass) + r"\b", line):
+            header = line
+            break
+    if header is None:
+        fail(f"javap printed no class header for {named} ({klass})")
+    for _ in range(4):
+        header = re.sub(r"<[^<>]*>", "", header)
+    match = re.search(r" extends ([\w$]+)", header)
+    return match.group(1) if match else None
+
+
+def constructor(bytecode, klass, named, descriptor=None):
+    """The constructor body of a renderer class in a provider chain.
+
+    A renderer with several constructors (the skeleton and horse renderers take
+    their textures as arguments) is narrowed to the one the provider's lambda
+    handle names, so the chain starts at the constructor vanilla actually calls.
+    """
+    bodies = [(signature, body) for signature, body in bytecode.methods(klass).items()
+              if signature.split("(")[0].split()[-1] == klass]
+    if descriptor:
+        narrowed = [(signature, body) for signature, body in bodies
+                    if parameters_match(descriptor, signature)]
+        if not narrowed:
+            fail(f"{named} ({klass}) has no constructor taking "
+                 f"{parameters_of(descriptor)}")
+        bodies = narrowed
+    if len(bodies) != 1:
+        fail(f"{named} ({klass}) declares {len(bodies)} constructors: "
+             f"{[signature for signature, _ in bodies]}")
+    return bodies[0][1]
+
+
+def field_obf(mappings, owner, named):
+    """The obf field `owner` declares under one official name."""
+    found = sorted(obf for obf in mappings.fields.get(owner, {})
+                   if mappings.try_named_field(owner, obf) == named)
+    if len(found) != 1:
+        fail(f"mapping has no unique {named} on {owner}: {found}")
+    return found[0]
+
+
+ARITHMETIC = {"fmul": lambda a, b: a * b, "fdiv": lambda a, b: a / b,
+              "fadd": lambda a, b: a + b, "fsub": lambda a, b: a - b}
+
+
+def same_field(reference, owner, wanted):
+    """True when a javap field operand names the field `wanted`.
+
+    javap omits the owner when the reference resolves against the class being
+    disassembled, which includes a field the superclass declares: the
+    `EntityRenderer.shadowRadius` store in `LivingEntityRenderer.<init>` prints
+    as `// Field e:F`, with no owner at all. So an omitted owner matches by name,
+    and an explicit owner has to be the class that declares it.
+    """
+    if reference is None:
+        return False
+    if reference == wanted:
+        return True
+    return reference[0] == owner and reference[1] == wanted[1]
+
+
+def constructor_events(body, owner, where, shadow):
+    """([(kind, payload)], branches) for one constructor's super call and stores.
+
+    The values the machine keeps are symbolic so a radius can be followed up the
+    chain: a `fload_3` is the third parameter, `getfield shadowRadius` is the
+    value the superclass already stored, and `fmul` is a product of the two.
+    Anything outside that grammar fails closed, because a silently skipped
+    instruction would hand the artifact a number the jar never computed.
+
+    A conditional is a no-op here: a renderer constructor uses one to choose a
+    model layer, and the values it leaves behind sit below the arguments the
+    next call consumes. The caller still refuses a class that hides a
+    `shadowRadius` store behind one, so a branching radius cannot slip through.
+    """
+    stack = []
+    events = []
+    branches = 0
+    for instruction in body:
+        opcode, operand = instruction
+        if opcode in RETURN_OPCODES:
+            break
+        if opcode in BRANCH_OPCODES:
+            branches += 1
+            continue
+        value = pushed_value(instruction)
+        if value is not None:
+            stack.append(("float", value[1]) if value[0] == "float" else ("other",))
+            continue
+        base = opcode.split("_")[0]
+        if base in LOAD_KINDS:
+            index = int(opcode.rsplit("_", 1)[1]) if "_" in opcode else int(operand)
+            stack.append(("this",) if base == "aload" and index == 0 else ("param", index))
+            continue
+        if opcode in ("dup", "pop", "checkcast") or base in STORE_KINDS:
+            if opcode == "dup":
+                if not stack:
+                    fail(f"{where}: dup on an empty stack")
+                stack.append(stack[-1])
+            continue
+        if opcode == "new":
+            stack.append(("other",))
+            continue
+        if opcode in ("getstatic", "invokedynamic"):
+            stack.append(("other",))
+            continue
+        if opcode in ("anewarray", "newarray"):
+            take(stack, 1, where)
+            stack.append(("other",))
+            continue
+        if opcode in ARRAY_STORES:
+            take(stack, 3, where)
+            continue
+        if opcode == "getfield":
+            reference = field_ref(operand, owner)
+            if not stack:
+                fail(f"{where}: getfield {operand} on an empty stack")
+            stack.pop()
+            stack.append(("shadow",) if same_field(reference, owner, shadow)
+                         else ("other",))
+            continue
+        if opcode in ARITHMETIC:
+            if len(stack) < 2:
+                fail(f"{where}: {opcode} on a stack of {len(stack)}")
+            right = stack.pop()
+            left = stack.pop()
+            stack.append(("arith", opcode, left, right))
+            continue
+        if opcode == "putfield":
+            reference = field_ref(operand, owner)
+            if len(stack) < 2:
+                fail(f"{where}: putfield {operand} on a stack of {len(stack)}")
+            stored = stack.pop()
+            stack.pop()
+            if same_field(reference, owner, shadow):
+                events.append(("store", stored))
+            continue
+        if opcode.startswith("invoke"):
+            ref = call_ref(operand, owner)
+            if ref is None:
+                fail(f"{where}: unmodelled {opcode} {operand}")
+            arguments = take(stack, descriptor_arity(ref[2]), where)
+            if opcode != "invokestatic":
+                if not stack:
+                    fail(f"{where}: {opcode} {ref[1]} without a receiver")
+                stack.pop()
+            if opcode == "invokespecial" and ref[1] == "<init>":
+                events.append(("call", ref[0], arguments, ref[2]))
+                continue
+            stack.append(("other",))
+            continue
+        fail(f"{where}: unmodelled instruction {opcode} {operand}".strip())
+    return events, branches
+
+
+def float_of(expression, bound, running):
+    """The float a symbolic value stands for, or None when it is not a constant.
+
+    `bound` holds the floats each constructor's parameters are known to receive,
+    keyed by JVM local slot (an instance method's first argument is slot 1).
+    """
+    kind = expression[0]
+    if kind == "float":
+        return expression[1]
+    if kind == "shadow":
+        return running
+    if kind == "param":
+        return bound.get(expression[1])
+    if kind == "arith":
+        left = float_of(expression[2], bound, running)
+        right = float_of(expression[3], bound, running)
+        if left is None or right is None:
+            return None
+        return ARITHMETIC[expression[1]](left, right)
+    return None
+
+
+def resolve_value(expression, bound, running, where):
+    """The float a shadow store's value stands for, or a fail-closed error."""
+    value = float_of(expression, bound, running)
+    if value is None:
+        if expression == ("shadow",) and running is None:
+            fail(f"{where} reads shadowRadius before any constructor stores it")
+        fail(f"{where} shadows from {expression}, which the provider does not "
+             "fix to a constant")
+    return value
+
+
+def shadow_radius(bytecode, mappings, renderer, descriptor, obf, where, seed=()):
+    """(radius, origin) for one renderer, following its constructor chain.
+
+    The radius is not a field store on the renderer: vanilla passes it to
+    `LivingEntityRenderer.<init>`, which stores it in `EntityRenderer`. So the
+    chain is walked leaf to base to bind each constructor's arguments, then base
+    to leaf to evaluate the stores in the order the JVM performs them.
+
+    `seed` is what the provider factory hands the leaf constructor: a renderer
+    that takes its radius as a parameter (`GiantMobRenderer(ctx, 6.0f)`) has no
+    other place to get it from.
+    """
+    shadow = (obf["entity_renderer"],
+              field_obf(mappings, obf["entity_renderer"], "shadowRadius"))
+    frames = []
+    klass = renderer
+    call = descriptor
+    known = {}
+    for position, expression in enumerate(seed):
+        value = float_of(expression, {}, None)
+        if value is not None:
+            known[position + 1] = value
+    steps = 0
+    while klass is not None:
+        steps += 1
+        if steps > 8:
+            fail(f"{where} does not reach a root constructor")
+        named = mappings.named_class(klass) or klass
+        parent = superclass(bytecode, klass, named)
+        if parent == "java/lang/Object":
+            parent = None
+        body = constructor(bytecode, klass, named, call)
+        events, branches = constructor_events(body, klass, f"{named}.<init>", shadow)
+        if branches and any(event[0] == "store" for event in events):
+            fail(f"{named}.<init> stores shadowRadius behind {branches} branch(es)")
+        # `this(...)` picks another constructor of the same class; the radius
+        # lives in the one it delegates to, not in the thin one.
+        delegation = next((event for event in events
+                           if event[0] == "call" and event[1] == klass), None)
+        if delegation is not None:
+            call = delegation[3]
+            known = {position + 1: value
+                     for position, expression in enumerate(delegation[2])
+                     for value in [float_of(expression, known, None)]
+                     if value is not None}
+            continue
+        super_call = next((event for event in events
+                           if event[0] == "call" and event[1] == parent), None)
+        frames.append((klass, events, parent, super_call))
+        call = super_call[3] if super_call is not None else ""
+        klass = parent
+    if not frames:
+        fail(f"{where} has no constructor chain")
+    bindings = [known]
+    for index in range(len(frames) - 1):
+        super_call = frames[index][3]
+        if super_call is None:
+            bindings.append({})
+            continue
+        bound = {}
+        for position, expression in enumerate(super_call[2]):
+            value = float_of(expression, bindings[index], None)
+            if value is not None:
+                bound[position + 1] = value
+        bindings.append(bound)
+    radius = None
+    origin = "default"
+    for index in range(len(frames) - 1, -1, -1):
+        klass, events = frames[index][0], frames[index][1]
+        named = mappings.named_class(klass) or klass
+        for event in events:
+            if event[0] != "store":
+                continue
+            bound = bindings[index] if index < len(bindings) else {}
+            radius = resolve_value(event[1], bound, radius, f"{named}.<init>")
+            origin = named.rsplit(".", 1)[-1]
+    # A scaled radius (`0.8f * 0.7f`) is a float product, so the double product
+    # carries digits the JVM never had: rounded to six places it is the number
+    # vanilla stores, and every unscaled radius passes through unchanged.
+    return round(0.0 if radius is None else radius, 6), origin
+
+
+def renderer_providers(bytecode, mappings, obf):
+    """{EntityType field: renderer class} from `EntityRenderers.<clinit>`.
+
+    Every provider is a lambda whose implementation is either the renderer's
+    constructor or a synthetic factory the compiler emitted for a renderer that
+    needs more than the context; the factory's body is read for the class it
+    returns. Vanilla keeps the player renderers in a second map keyed by skin
+    model, so a type with no entry in the first map is looked up there.
+    """
+    owner = obf["entity_renderers"]
+    named = CLASSES["entity_renderers"]
+    handles = bootstrap_handles(bytecode.verbose(owner))
+    entity = obf["entity_type"]
+    providers = {}
+    player = []
+    pending = None
+    for opcode, operand in static_body(bytecode, owner, named):
+        if opcode == "getstatic":
+            reference = field_ref(operand, owner)
+            matches = reference is not None and reference[0] == entity
+            pending = reference[1] if matches else None
+            continue
+        if opcode != "invokedynamic":
+            continue
+        match = re.search(r"InvokeDynamic #(\d+)", operand)
+        if match is None:
+            fail(f"{named} has an indy without a bootstrap index: {operand}")
+        handle = handles.get(int(match.group(1)))
+        if handle is None:
+            fail(f"{named} bootstrap #{match.group(1)} has no method handle")
+        renderer = provider_renderer(bytecode, mappings, handle, owner, named)
+        if pending is None:
+            player.append(renderer)
+        else:
+            if pending in providers:
+                fail(f"{named} registers {pending} twice")
+            providers[pending] = renderer
+        pending = None
+    if not providers:
+        fail(f"{named} registers no entity renderer")
+    return providers, player
+
+
+def provider_renderer(bytecode, mappings, handle, owner, named):
+    """(renderer class, constructor descriptor, arguments) for one provider lambda."""
+    holder, member, descriptor = handle
+    if member == "<init>":
+        return holder, descriptor, []
+    if holder != owner:
+        fail(f"{named} provider points at {holder}.{member}, not at a renderer")
+    bodies = [(signature, body) for signature, body in bytecode.methods(owner).items()
+              if signature.split("(")[0].split()[-1] == member]
+    if len(bodies) != 1:
+        fail(f"{named}.{member} is not a single factory: "
+             f"{[signature for signature, _ in bodies]}")
+    where = f"{named}.{member}"
+    built = returned_construction(bodies[0][1], owner, where)
+    if built is None:
+        fail(f"{where} returns no constructed renderer")
+    return built
+
+
+def returned_construction(body, owner, where):
+    """(class, constructor descriptor, arguments) of the instance one factory returns.
+
+    A factory that nests renderers (`new WitherRenderer(ctx, new SkullRenderer(..))`
+    for the wither's two heads) pushes several `new` markers, so the answer is
+    the marker left on the stack at `areturn`, not the last `new` printed; the
+    descriptor comes from the `<init>` call that initialised that class, and the
+    arguments are what that constructor is handed, which is where a renderer with
+    a radius parameter (`GiantMobRenderer`) gets its number.
+    """
+    stack = []
+    initialized = {}
+    for instruction in body:
+        opcode, operand = instruction
+        if opcode == "areturn":
+            top = stack[-1] if stack else None
+            if top is None or top[0] != "new":
+                return None
+            descriptor, arguments = initialized.get(top[1], ("", []))
+            return top[1], descriptor, arguments
+        value = pushed_value(instruction)
+        if value is not None:
+            stack.append(("float", value[1]) if value[0] == "float" else ("value",))
+            continue
+        base = opcode.split("_")[0]
+        if base in LOAD_KINDS:
+            stack.append(("value",))
+            continue
+        if opcode == "new":
+            stack.append(("new", class_ref(operand)))
+            continue
+        if opcode == "dup":
+            if not stack:
+                fail(f"{where}: dup on an empty stack")
+            stack.append(stack[-1])
+            continue
+        if opcode in ("pop", "checkcast") or base in STORE_KINDS:
+            continue
+        if opcode == "getstatic":
+            stack.append(("value",))
+            continue
+        if opcode.startswith("invoke"):
+            ref = call_ref(operand, owner)
+            if ref is None:
+                fail(f"{where}: unmodelled {opcode} {operand}")
+            arguments = take(stack, descriptor_arity(ref[2]), where)
+            if opcode == "invokestatic":
+                stack.append(("value",))
+                continue
+            if not stack:
+                fail(f"{where}: {opcode} {ref[1]} without a receiver")
+            receiver = stack.pop()
+            # A constructor consumes the `dup` copy `new` pushed and leaves the
+            # surviving copy standing for the initialised object.
+            if opcode == "invokespecial" and ref[1] == "<init>":
+                if receiver[0] == "new":
+                    initialized[receiver[1]] = (ref[2], arguments)
+                continue
+            stack.append(("value",))
+            continue
+        fail(f"{where}: unmodelled instruction {opcode} {operand}".strip())
+    return None
+
+
+def entity_registry(bytecode, mappings, obf):
+    """{EntityType field: registry id} in `EntityType.<clinit>` order."""
+    owner = obf["entity_type"]
+    named = CLASSES["entity_type"]
+    builder = obf["entity_type_builder"]
+    order = []
+    for field, pending in putstatic_groups(static_body(bytecode, owner, named), owner):
+        if field is None:
+            continue
+        events = simulate(pending, owner, f"{named}.{field[1]}")
+        if not any(ref[0] == builder for _, ref, _ in events):
+            continue
+        identifiers = strings_in(pending)
+        if len(identifiers) != 1:
+            fail(f"{named}.{field[1]} has {len(identifiers)} id constants")
+        order.append((field[1], identifiers[0]))
+    if not order:
+        fail(f"{named} registers no entity type")
+    return order
+
+
+def texture_location(bytecode, mappings, renderer, obf):
+    """(declaring class, body) for the `getTextureLocation` a renderer resolves to.
+
+    A renderer may inherit it, so the chain is searched from the leaf up. The
+    member is identified by its mapped name *and* by returning a
+    `ResourceLocation` from one parameter, because `EntityRenderer` spells its
+    renderer members with the same obfuscated letter. A generic override also
+    emits a bridge that forwards its argument, and that bridge is not the
+    renderer's own answer.
+    """
+    klass = renderer
+    while klass is not None:
+        named = mappings.named_class(klass) or klass
+        names = mappings.declared_methods(klass).get("getTextureLocation", set())
+        bodies = []
+        for signature, body in bytecode.methods(klass).items():
+            if "(" not in signature:
+                continue
+            head, params = signature.split("(", 1)
+            words = head.split()
+            if len(words) < 2 or words[-1] not in names:
+                continue
+            # A variant helper can share the letter and the return type
+            # (`ParrotRenderer.getVariantTexture`), but the override is an
+            # instance member.
+            if "static" in words:
+                continue
+            if words[-2] != obf["resource_location"]:
+                continue
+            if len(params.split(",")) != 1:
+                continue
+            bodies.append(body)
+        specific = [body for body in bodies if not texture_bridge(body)]
+        if len(specific) > 1:
+            fail(f"{named} declares {len(specific)} getTextureLocation methods the "
+                 "reader cannot choose between")
+        if specific:
+            return klass, specific[0]
+        # A class that only declares the bridge inherits its real answer, so the
+        # search continues with the ancestor that implements it.
+        klass = superclass(bytecode, klass, named)
+    fail(f"{mappings.named_class(renderer) or renderer} inherits no getTextureLocation")
+
+
+def texture_bridge(body):
+    """True for the synthetic override bridge that only forwards its argument.
+
+    A generic renderer emits `public akr a(Entity)` beside `public akr a(Cat)`;
+    the first loads itself and its one parameter, casts and calls the second.
+    """
+    opcodes = [opcode for opcode, _ in body]
+    if len(opcodes) < 3 or opcodes[-1] != "areturn":
+        return False
+    if opcodes[0] != "aload_0" or opcodes[1] != "aload_1":
+        return False
+    middle = opcodes[2:-1]
+    forwarding = {"checkcast", "invokevirtual", "invokespecial", "invokeinterface"}
+    return bool(middle) and set(middle) <= forwarding \
+        and any(opcode.startswith("invoke") for opcode in middle)
+
+
+def texture_strings(pending):
+    """The texture paths a static store or a method body pushes, in order."""
+    paths = []
+    for opcode, operand in pending:
+        value = string_constant(opcode, operand)
+        if value is not None and value.startswith("textures/") and value.endswith(".png"):
+            paths.append(value)
+    return paths
+
+
+def string_constant(opcode, operand):
+    if opcode not in LOADS:
+        return None
+    kind, value = constant(operand)
+    return value if kind == "string" else None
+
+
+def static_texture_strings(bytecode, reference):
+    """The texture paths `reference`'s own static store pushes, in order."""
+    owner, field = reference
+    body = bytecode.methods(owner).get("static {}")
+    if body is None:
+        return []
+    for stored, _, pending in store_groups(body, owner):
+        if stored is None or stored[1] != field:
+            continue
+        return texture_strings(pending)
+    return []
+
+
+def texture_paths(bytecode, klass, body):
+    """Ordered texture paths `getTextureLocation` can return for one entity.
+
+    A single constant is the answer. A static table (the horse coat map, the
+    arrow's tipped variant) is where the method selects from, so its entries are
+    the candidates; a method that reads entity state and no constant has none.
+    """
+    paths = []
+    for opcode, operand in body:
+        value = string_constant(opcode, operand)
+        if value is not None:
+            if value.startswith("textures/") and value.endswith(".png"):
+                paths.append(value)
+            continue
+        if opcode != "getstatic":
+            continue
+        reference = field_ref(operand, klass)
+        if reference is None:
+            continue
+        for path in static_texture_strings(bytecode, reference):
+            if path not in paths:
+                paths.append(path)
+    return paths
+
+
+def trim_texture(path):
+    """`textures/entity/cat/tabby.png` -> `entity/cat/tabby`, the atlas member."""
+    return path[len("textures/"):-len(".png")]
+
+
+def entity_renderer_facts(bytecode, mappings, obf):
+    """The shadow radius and the default texture of every registered entity."""
+    providers, player = renderer_providers(bytecode, mappings, obf)
+    order = entity_registry(bytecode, mappings, obf)
+    if len(order) != len(providers) + (1 if player else 0):
+        fail(f"{CLASSES['entity_renderers']} registers {len(providers)} + "
+             f"{len(player)} renderers for {len(order)} entity types")
+    if len({provider[0] for provider in player}) > 1:
+        fail(f"the player renderer map names "
+             f"{sorted({provider[0] for provider in player})}")
+    shadows = []
+    textures = []
+    for field, identifier in order:
+        provider = providers.get(field)
+        if provider is None:
+            if not player:
+                fail(f"entity type {identifier} has no renderer provider")
+            provider = player[0]
+        renderer, descriptor, seed = provider
+        named = mappings.named_class(renderer) or renderer
+        radius, origin = shadow_radius(bytecode, mappings, renderer, descriptor, obf,
+                                       f"{CLASSES['entity_renderers']}.{identifier}", seed)
+        shadows.append({"id": "minecraft:" + identifier,
+                        "renderer": named,
+                        "radius": radius,
+                        "origin": origin})
+        klass, body = texture_location(bytecode, mappings, renderer, obf)
+        paths = texture_paths(bytecode, klass, body)
+        source = "constant" if len(paths) == 1 else ("choice" if paths else "state")
+        row = {"id": "minecraft:" + identifier,
+               "renderer": named,
+               "constant": mappings.named_class(klass) or klass,
+               "source": source,
+               "texture": trim_texture(paths[0]) if len(paths) == 1 else None}
+        if len(paths) > 1:
+            row["candidates"] = [trim_texture(path) for path in paths]
+        textures.append(row)
+    return shadows, textures
+
+
 # --- mob variants ----------------------------------------------------------
 
 def enum_rows(bytecode, mappings, owner, named):
@@ -944,6 +1828,260 @@ def mob_variants(bytecode, mappings, obf):
     return variants
 
 
+# --- creative tabs ---------------------------------------------------------
+
+def key_fields(bytecode, mappings, owner, named, key_class):
+    """{field: registry path} for the `ResourceKey` constants `owner` keeps."""
+    table = {}
+    for field, declared, pending in store_groups(static_body(bytecode, owner, named),
+                                                 owner):
+        if field is None or declared != "L" + key_class + ";":
+            continue
+        identifiers = strings_in(pending)
+        if len(identifiers) != 1:
+            fail(f"{named}.{field[1]} is built from {len(identifiers)} strings, "
+                 "expected one key path")
+        table[field[1]] = identifiers[0]
+    if not table:
+        fail(f"{named} declares no registry key")
+    return table
+
+
+def single_body(bytecode, owner, member, descriptor, where):
+    """The single method `owner.member` the lambda handle's descriptor names.
+
+    `CreativeModeTabs` spells several of its helpers with the same letter, so a
+    name and a parameter count are not enough: the handle's descriptor is.
+    """
+    bodies = [(signature, body) for signature, body in bytecode.methods(owner).items()
+              if "(" in signature
+              and signature.split("(")[0].split()[-1] == member
+              and parameters_match(descriptor, signature)]
+    if len(bodies) != 1:
+        fail(f"{where}.{member} is not a single {parameters_of(descriptor)} method: "
+             f"{[signature for signature, _ in bodies]}")
+    return bodies[0][1]
+
+
+def tab_bootstrap_body(bytecode, mappings, obf):
+    """The body of `CreativeModeTabs.bootstrap(Registry)`."""
+    owner = obf["creative_mode_tabs"]
+    named = CLASSES["creative_mode_tabs"]
+    names = mappings.declared_methods(owner).get("bootstrap", set())
+    tab = obf["creative_mode_tab"]
+    bodies = [(signature, body) for signature, body in bytecode.methods(owner).items()
+              if "(" in signature
+              and signature.split("(")[0].split()[-1] in names
+              and param_count(signature) == 1
+              and signature.split("(")[0].split()[-2] == tab]
+    if len(bodies) != 1:
+        fail(f"{named} has {len(bodies)} bootstrap methods: "
+             f"{[signature for signature, _ in bodies]}")
+    return bodies[0][1]
+
+
+def tab_icon_item(body, obf, where):
+    """The item or block one `CreativeModeTab.Builder.icon` factory puts in a stack.
+
+    The icon is an `ItemStack`, so the factory hands it an `ItemLike`: an `Items`
+    constant, or a `Blocks` constant for the tabs whose icon is a plain block.
+    """
+    for opcode, operand in body:
+        if opcode != "getstatic":
+            continue
+        reference = field_ref(operand, obf["creative_mode_tabs"])
+        if reference is not None and reference[0] in (obf["items"], obf["blocks"]):
+            return reference
+    fail(f"{where} names no icon item")
+
+
+def generator_name(bytecode, mappings, obf, reference):
+    """The generator a registry-driven display section fills from.
+
+    The registry section is a consumer lambda that forwards to a `generateX`
+    helper, so the helper is what the artifact names; a lambda that does not
+    forward to exactly one of the tab class's own helpers stays unnamed.
+    """
+    holder, member = reference
+    owner = obf["creative_mode_tabs"]
+    if holder != owner or member == "<init>":
+        return None
+    bodies = [(signature, body) for signature, body in bytecode.methods(owner).items()
+              if "(" in signature and signature.split("(")[0].split()[-1] == member]
+    if len(bodies) != 1:
+        return None
+    found = []
+    for opcode, operand in bodies[0][1]:
+        if opcode != "invokestatic":
+            continue
+        ref = call_ref(operand, owner)
+        if ref is None or ref[0] != owner or ref[1] == "<init>":
+            continue
+        name = mappings.try_overload_name(ref[0], ref[1], ref[2])
+        if name is not None:
+            found.append(name)
+    return found[0] if len(set(found)) == 1 else None
+
+
+def tab_contents(bytecode, mappings, obf, body, item_id, where):
+    """([item ids], [generator markers]) for one tab's display-items method.
+
+    Each `CreativeModeTab$Output.accept` consumes the `Items` or `Blocks`
+    constant pushed for it, so the list is the accept order. A section vanilla
+    fills from a registry is recorded at its position instead of being expanded,
+    because its entries only exist once the registry is read: that covers a
+    helper call (`generateSuspiciousStews`) and a single stack built from a
+    registry lookup (the ominous banner).
+    """
+    owner = obf["creative_mode_tabs"]
+    output = obf["creative_mode_tab_output"]
+    registries = obf["registries"]
+    ordered = []
+    generators = []
+    item = None
+    registry = None
+    handle = None
+    handles = None
+    last_call = None
+    for opcode, operand in body:
+        if opcode == "getstatic":
+            reference = field_ref(operand, owner)
+            if reference is None:
+                continue
+            if reference[0] in (obf["items"], obf["blocks"]):
+                item = reference
+            elif reference[0] == registries:
+                registry = key_path(bytecode, mappings, reference)
+            continue
+        if opcode == "invokedynamic":
+            match = re.search(r"InvokeDynamic #(\d+)", operand)
+            handle = int(match.group(1)) if match else None
+            continue
+        if not opcode.startswith("invoke"):
+            continue
+        ref = call_ref(operand, owner)
+        if ref is None:
+            fail(f"{where}: unmodelled {opcode} {operand}")
+        name = mappings.try_overload_name(ref[0], ref[1], ref[2])
+        if ref[0] == output and name == "accept":
+            if item is not None:
+                ordered.append("minecraft:" + item_id(*item))
+                item = None
+                continue
+            if last_call is None and registry is None:
+                fail(f"{where} accepts a stack the reader cannot name")
+            marker = {"after": len(ordered), "generator": last_call or "registry"}
+            if registry is not None:
+                marker["registry"] = "minecraft:" + registry
+            generators.append(marker)
+            registry = None
+            last_call = None
+            continue
+        if name == "ifPresent":
+            marker = {"after": len(ordered)}
+            if registry is not None:
+                marker["registry"] = "minecraft:" + registry
+            if handle is not None:
+                if handles is None:
+                    handles = bootstrap_handles(bytecode.verbose(owner))
+                resolved = generator_name(bytecode, mappings, obf, handles.get(handle))
+                if resolved is not None:
+                    marker["generator"] = resolved
+            if len(marker) == 1:
+                fail(f"{where} fills a section from a registry it does not name")
+            generators.append(marker)
+            registry = None
+            handle = None
+            continue
+        if ref[0] == owner and ref[2].startswith("(L" + output + ";"):
+            marker = {"after": len(ordered), "generator": name or ref[1]}
+            generators.append(marker)
+            continue
+        last_call = name or f"{mappings.named_class(ref[0]) or ref[0]}.{ref[1]}"
+    return ordered, generators
+
+
+def creative_tabs(bytecode, mappings, obf):
+    """Every `CreativeModeTabs.bootstrap` registration with its ordered items."""
+    owner = obf["creative_mode_tabs"]
+    named = CLASSES["creative_mode_tabs"]
+    keys = key_fields(bytecode, mappings, owner, named, obf["resource_key"])
+    handles = bootstrap_handles(bytecode.verbose(owner))
+    display = "L" + obf["display_items_generator"] + ";"
+    icon = "()Ljava/util/function/Supplier;"
+    item_id = registry_resolver(bytecode, mappings, obf)
+    tabs = []
+    current = None
+    column_pending = False
+    previous = None
+    for opcode, operand in tab_bootstrap_body(bytecode, mappings, obf):
+        was = previous
+        previous = opcode
+        if opcode == "getstatic":
+            reference = field_ref(operand, owner)
+            if reference is None:
+                continue
+            # A tab starts where the registry is loaded and its key is pushed;
+            # a key mentioned anywhere else is an argument (`withTabsBefore`).
+            if reference[1] in keys and was == "aload_0":
+                current = {"id": "minecraft:" + keys[reference[1]],
+                           "constant": mappings.named_field(owner, reference[1]),
+                           "items": [],
+                           "generators": []}
+                tabs.append(current)
+                column_pending = False
+                continue
+            if current is None:
+                continue
+            if reference[0] == obf["creative_mode_tab_row"]:
+                current["row"] = mappings.named_field(reference[0], reference[1])
+                column_pending = True
+            continue
+        if opcode in ICONST or opcode in ("bipush", "sipush"):
+            value = pushed_value((opcode, operand))
+            if column_pending and value is not None and value[0] == "int":
+                current["column"] = value[1]
+                column_pending = False
+            continue
+        if opcode in LOADS:
+            kind, value = constant(operand)
+            if kind == "string" and value is not None \
+                    and value.startswith("itemGroup."):
+                current["title"] = value
+            continue
+        if opcode != "invokedynamic":
+            continue
+        if current is None:
+            fail(f"{named} builds a tab before naming its key")
+        match = re.search(r"InvokeDynamic #(\d+):\S*:(\([^)]*\)\S+)$", operand)
+        if match is None:
+            fail(f"{named} has an indy without a factory type: {operand}")
+        handle = handles.get(int(match.group(1)))
+        if handle is None:
+            fail(f"{named} bootstrap #{match.group(1)} has no method handle")
+        factory = match.group(2)
+        if factory == icon:
+            logo = tab_icon_item(single_body(bytecode, owner, handle[1], handle[2],
+                                             f"{named}.{handle[1]}"),
+                                 obf, f"{named}.{handle[1]}")
+            current["icon"] = "minecraft:" + item_id(*logo)
+            continue
+        if not factory.endswith(display):
+            continue
+        body = single_body(bytecode, owner, handle[1], handle[2],
+                           f"{named}.{handle[1]}")
+        current["items"], current["generators"] = tab_contents(
+            bytecode, mappings, obf, body, item_id,
+            f"{named}.{handle[1]} ({current['id']})")
+    if len(tabs) != EXPECTED["creative_tabs"]:
+        fail(f"{named} builds {len(tabs)} tabs, expected {EXPECTED['creative_tabs']}")
+    for tab in tabs:
+        tab["count"] = len(tab["items"])
+        if "title" not in tab or "row" not in tab or "column" not in tab:
+            fail(f"{named} {tab['id']} misses its title or place")
+    return {"count": len(tabs), "tabs": tabs}
+
+
 # --- biome visuals ---------------------------------------------------------
 
 def biome_visuals(jar, pack):
@@ -1025,7 +2163,9 @@ def build(jar_path, mappings_path, pack=None):
             "World facts the 1.21.1 jar itself carries: per-biome effects colours and "
             "climate, the map decoration table with its sprite and record flags, every "
             "entity type's dimensions, category, fire immunity and client tracking "
-            "range, and the mob variant registries and enums in registration order. "
+            "range, the mob variant registries and enums in registration order, "
+            "every entity renderer's shadow radius and default texture, and every "
+            "creative tab's ordered item list. "
             "`derivation` names the tier of every section: `resource` reads jar members "
             "only, `bytecode` disassembles the jar's classes with javap and resolves "
             "them through the pinned official mappings. Nothing here is copied from "
@@ -1050,6 +2190,10 @@ def build(jar_path, mappings_path, pack=None):
         facts["map_decorations"] = map_decorations(bytecode, mappings, obf)
         facts["entity_types"] = entity_types(bytecode, mappings, obf)
         facts["mob_variants"] = mob_variants(bytecode, mappings, obf)
+        shadows, textures = entity_renderer_facts(bytecode, mappings, obf)
+        facts["entity_shadow_radii"] = shadows
+        facts["entity_default_textures"] = textures
+        facts["creative_tabs"] = creative_tabs(bytecode, mappings, obf)
     finally:
         shutil.rmtree(work, ignore_errors=True)
     return facts, pack_state
@@ -1179,6 +2323,67 @@ def validate(facts):
     for row in variants["wolf"]["entries"]:
         if sorted(row["assets"]) != ["angry", "tame", "wild"]:
             fail(f"artifact wolf variant {row['id']} misses an asset")
+    registry = [row["id"] for row in entities]
+    for section, expected in (("entity_shadow_radii", EXPECTED["entity_shadow_radii"]),
+                              ("entity_default_textures",
+                               EXPECTED["entity_default_textures"])):
+        rows = facts[section]
+        if len(rows) != expected:
+            fail(f"artifact carries {len(rows)} {section} rows, expected {expected}")
+        if [row["id"] for row in rows] != registry:
+            fail(f"artifact {section} does not follow the entity type registry order")
+        for row in rows:
+            if not row["renderer"].startswith("net.minecraft."):
+                fail(f"artifact {section} {row['id']} names no renderer class")
+    for row in facts["entity_shadow_radii"]:
+        radius = row["radius"]
+        if not isinstance(radius, (int, float)) or not radius >= 0:
+            fail(f"artifact shadow radius {row['id']} is not a non-negative number")
+        if not row["origin"]:
+            fail(f"artifact shadow radius {row['id']} names no origin")
+    for row in facts["entity_default_textures"]:
+        # `constant` is the one answer the method returns; `choice` is a table it
+        # selects from, and `state` is a method with no constant at all.
+        if row["source"] not in ("constant", "choice", "state"):
+            fail(f"artifact texture {row['id']} has no known source: {row['source']}")
+        if (row["texture"] is None) != (row["source"] != "constant"):
+            fail(f"artifact texture {row['id']} carries a texture its source cannot "
+                 f"justify ({row['source']})")
+        if row["source"] == "choice" and len(row.get("candidates", [])) < 2:
+            fail(f"artifact texture {row['id']} chooses between fewer than two paths")
+        if row["source"] == "state" and row.get("candidates"):
+            fail(f"artifact texture {row['id']} is state-driven but carries candidates")
+        for path in [row["texture"]] + row.get("candidates", []):
+            if path is not None and not re.fullmatch(r"[a-z0-9_/]+", path):
+                fail(f"artifact texture {row['id']} carries a malformed path: {path}")
+    tabs = facts["creative_tabs"]
+    if tabs["count"] != EXPECTED["creative_tabs"] or len(tabs["tabs"]) != tabs["count"]:
+        fail(f"artifact carries {len(tabs['tabs'])} creative tabs, expected "
+             f"{EXPECTED['creative_tabs']}")
+    seen = set()
+    for tab in tabs["tabs"]:
+        if tab["id"] in seen:
+            fail(f"artifact creative tab {tab['id']} is duplicated")
+        seen.add(tab["id"])
+        if len(tab["items"]) != tab["count"]:
+            fail(f"artifact creative tab {tab['id']} counts {tab['count']} items but "
+                 f"carries {len(tab['items'])}")
+        for item in tab["items"]:
+            if not item.startswith("minecraft:"):
+                fail(f"artifact creative tab {tab['id']} carries an unnamespaced item "
+                     f"{item}")
+        if not tab["title"].startswith("itemGroup."):
+            fail(f"artifact creative tab {tab['id']} carries no translation key")
+        if not isinstance(tab["column"], int) or tab["column"] < 0:
+            fail(f"artifact creative tab {tab['id']} has no column")
+        positions = [marker["after"] for marker in tab["generators"]]
+        if positions != sorted(positions) or any(position > tab["count"]
+                                                 for position in positions):
+            fail(f"artifact creative tab {tab['id']} places a generator outside its "
+                 f"item list: {positions}")
+        for marker in tab["generators"]:
+            if not marker.get("generator"):
+                fail(f"artifact creative tab {tab['id']} has a nameless generator")
     return facts
 
 
