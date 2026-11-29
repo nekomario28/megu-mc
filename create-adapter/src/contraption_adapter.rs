@@ -26,7 +26,10 @@ use mod_adapter_core::blockstates::{format_canonical, BlockRegistry};
 use mod_offload::contraption::{Aabb, BlockCluster, ClusterError, Contraption, Pose};
 
 use crate::blockstates::CreateBlockRegistry;
-use crate::factory::DimBlockPos;
+use crate::create_compat::{
+    evaluate_kinetic_ber_transform, KineticBerDescriptor, KineticBerRuntime, KineticBerTransform,
+};
+use crate::factory::{Axis, DimBlockPos};
 
 /// Maximum block count allowed in one assembled contraption (safety bound).
 pub const DEFAULT_MAX_CONTRAPTION_BLOCKS: usize = 2048;
@@ -542,6 +545,28 @@ pub struct ContraptionSnapshot {
     pub actors: Vec<ContraptionActor>,
 }
 
+/// One animated kinetic BER part riding a contraption, resolved into world
+/// space. The animation itself is evaluated block-locally by
+/// [`evaluate_kinetic_ber_transform`]; this is only the rigid-pose composition,
+/// so a shaft spinning on a rotated bearing keeps a correct world axis with no
+/// per-block renderer code.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContraptionBerPart {
+    /// Local contraption cell the part is mounted in.
+    pub local: [i32; 3],
+    /// Canonical block id the descriptor matched.
+    pub block: String,
+    /// World-space centre of the cell the part pivots about.
+    pub origin: [f64; 3],
+    /// World-space unit axis `transform.angle_deg` rotates about.
+    pub axis: [f64; 3],
+    /// Block-local animation for this sample.
+    pub transform: KineticBerTransform,
+    /// `transform.translation` rotated into world space (still relative to
+    /// `origin`, so a belt item slides but never jumps).
+    pub world_translation: [f64; 3],
+}
+
 impl LiveContraption {
     /// Assemble a contraption by 6-connected flood-fill from `seed` over
     /// `attached_blocks` (representing superglued / chassis-bound world blocks).
@@ -734,6 +759,75 @@ impl LiveContraption {
 
     pub fn pose(&self) -> Pose {
         self.inner.pose()
+    }
+
+    /// Resolve every declared kinetic BER part riding this contraption into
+    /// world space, in deterministic local-cell order.
+    ///
+    /// `descriptors` is the data-driven block-to-part table the loaded mod
+    /// manifest declares
+    /// ([`create_native_manifest_summary`](crate::create_compat::create_native_manifest_summary)),
+    /// `rpm_of` serves the kinetic speed of a local cell, and `runtime_of`
+    /// supplies that cell's press/belt runtime values. The rotation axis
+    /// resolves from the blockstate `axis` property first and the descriptor
+    /// second, so per-state facts always beat a manifest default. Cells without
+    /// a declaration are skipped — nothing here knows a block id, so an addon
+    /// shaft or cogwheel animates with zero extra code.
+    pub fn kinetic_ber_parts(
+        &self,
+        registry: &CreateBlockRegistry,
+        descriptors: &[KineticBerDescriptor],
+        rpm_of: impl Fn([i32; 3]) -> f32,
+        runtime_of: impl Fn([i32; 3]) -> KineticBerRuntime,
+        elapsed_secs: f32,
+        partial_tick: f32,
+    ) -> Vec<ContraptionBerPart> {
+        if descriptors.is_empty() {
+            return Vec::new();
+        }
+        let by_block: BTreeMap<&str, &KineticBerDescriptor> = descriptors
+            .iter()
+            .map(|descriptor| (descriptor.block.as_str(), descriptor))
+            .collect();
+        let pose = self.pose();
+        let rotation = pose.rotation();
+        let translation = pose.translation();
+        let mut parts = Vec::new();
+        for (local @ [lx, ly, lz], state_id) in self.inner.cluster().blocks() {
+            let Some(canonical) = registry.encode_canonical(state_id) else {
+                continue;
+            };
+            let (id, state) = split_canonical_state(canonical);
+            let Some(descriptor) = by_block.get(id) else {
+                continue;
+            };
+            let axis = state_property(state, "axis")
+                .and_then(Axis::from_name)
+                .or(descriptor.axis)
+                .unwrap_or(Axis::Y);
+            let transform = evaluate_kinetic_ber_transform(
+                descriptor.part(runtime_of(local)),
+                axis,
+                rpm_of(local),
+                elapsed_secs,
+                partial_tick,
+            );
+            let centre = [f64::from(lx) + 0.5, f64::from(ly) + 0.5, f64::from(lz) + 0.5];
+            parts.push(ContraptionBerPart {
+                local,
+                block: id.to_string(),
+                origin: pose_apply(rotation, translation, centre),
+                axis: pose_apply(rotation, [0.0; 3], axis_unit(axis)),
+                transform,
+                world_translation: pose_apply(
+                    rotation,
+                    [0.0; 3],
+                    transform.translation.map(f64::from),
+                ),
+            });
+        }
+        parts.sort_by_key(|part| (part.local[0], part.local[1], part.local[2]));
+        parts
     }
 
     /// Advance the contraption by one game tick according to its motion driver.
@@ -1244,6 +1338,39 @@ impl LiveContraption {
             inner,
         })
     }
+}
+
+/// Split a canonical blockstate string (`ns:path[prop=value,…]`) into its block
+/// id and the bracketed property suffix (`""` when the block is propertyless).
+fn split_canonical_state(canonical: &str) -> (&str, &str) {
+    match canonical.find('[') {
+        Some(index) => (&canonical[..index], &canonical[index..]),
+        None => (canonical, ""),
+    }
+}
+
+/// Value of one `prop=value` entry inside a bracketed canonical property suffix.
+fn state_property<'a>(state: &'a str, key: &str) -> Option<&'a str> {
+    let body = state.strip_prefix('[')?.strip_suffix(']')?;
+    body.split(',').find_map(|entry| {
+        let (name, value) = entry.split_once('=')?;
+        (name == key).then_some(value)
+    })
+}
+
+/// `world[i] = dot(rotation[i], point) + translation[i]` — the same row-major
+/// convention [`Pose::rotation`] and the contraption cell-centre map share.
+fn pose_apply(rotation: [[f64; 3]; 3], translation: [f64; 3], point: [f64; 3]) -> [f64; 3] {
+    std::array::from_fn(|i| {
+        (0..3).map(|j| rotation[i][j] * point[j]).sum::<f64>() + translation[i]
+    })
+}
+
+/// Unit vector of a grid axis.
+fn axis_unit(axis: Axis) -> [f64; 3] {
+    let mut unit = [0.0; 3];
+    unit[axis.index()] = 1.0;
+    unit
 }
 
 /// Compose a `rotate_state(state_id, rot)` closure over a [`BlockRegistry`]
@@ -1757,5 +1884,63 @@ mod tests {
         assert_eq!(t.pivot, [0.0; 3]);
         let w = t.local_to_world([0.0, 0.0, 0.0]).unwrap();
         assert_eq!(w, [10.0, 64.0, 10.0]);
+    }
+
+    #[test]
+    fn contraption_kinetic_ber_parts_compose_live_pose_and_state_axis() {
+        use crate::create_compat::KineticBerKind;
+
+        let reg = core_create_registry(DEFAULT_BASE_STATE_ID);
+        let shaft = reg.default_state("create:shaft").unwrap();
+        let mut world = BTreeMap::new();
+        world.insert([10, 64, 10], shaft);
+        world.insert([11, 64, 10], shaft);
+        let (mut contraption, _) = LiveContraption::assemble_from_world(
+            9,
+            0,
+            [10, 64, 10],
+            [10, 64, 10],
+            &world,
+            ContraptionKind::Bearing {
+                angular_deg_per_tick: 90.0,
+            },
+            DEFAULT_MAX_CONTRAPTION_BLOCKS,
+        )
+        .unwrap();
+
+        // The manifest declares a `y` fallback axis; the `[axis=x]` state
+        // property must win, since per-state facts beat manifest defaults.
+        let descriptors = [KineticBerDescriptor {
+            block: "create:shaft".to_string(),
+            kind: KineticBerKind::Shaft,
+            axis: Some(Axis::Y),
+        }];
+        let runtime = |_local: [i32; 3]| KineticBerRuntime::default();
+        let parts = contraption.kinetic_ber_parts(&reg, &descriptors, |_| 32.0, runtime, 1.0, 0.0);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].local, [0, 0, 0]);
+        assert_eq!(parts[1].local, [1, 0, 0]);
+        assert_eq!(parts[0].block, "create:shaft");
+        assert_eq!(parts[0].transform.axis, Axis::X);
+        assert!((parts[0].origin[0] - 10.5).abs() < 1e-9);
+        assert!((parts[0].origin[1] - 64.5).abs() < 1e-9);
+        assert!((parts[0].origin[2] - 10.5).abs() < 1e-9);
+        assert!((parts[1].origin[0] - 11.5).abs() < 1e-9);
+        // 32 RPM for one second integrates to 192 degrees.
+        assert!((parts[0].transform.angle_deg - 192.0).abs() < 1e-4);
+
+        // One 90-degree bearing tick carries the whole pose: the shaft axis
+        // rotates from world +X to world -Z and the pivot orbits the anchor.
+        assert!(contraption.step_tick().unwrap());
+        let rotated = contraption.kinetic_ber_parts(&reg, &descriptors, |_| 32.0, runtime, 1.0, 0.0);
+        assert!((rotated[0].origin[0] - 10.5).abs() < 1e-9);
+        assert!((rotated[0].origin[2] - 9.5).abs() < 1e-9);
+        assert!(rotated[0].axis[0].abs() < 1e-9);
+        assert!((rotated[0].axis[2] + 1.0).abs() < 1e-9);
+
+        // No declaration means no renderer: nothing is invented per block id.
+        assert!(contraption
+            .kinetic_ber_parts(&reg, &[], |_| 32.0, runtime, 1.0, 0.0)
+            .is_empty());
     }
 }

@@ -253,6 +253,15 @@ fn tool_action_matches(action: &str, tool: &str, tags: &TagIndex) -> bool {
     path.split('_').any(|token| token == family)
 }
 
+/// Public tool-category test used by the cutting board: can `tool_item` perform
+/// the `action` (`knife`, `axe`, `pickaxe`, `shears`, `axe_strip`, …)? It
+/// resolves through `c:tools/<action>`, any namespace's `*:tools/<action>`, and
+/// the tool id's own path tokens, so `flint_knife` cuts and `iron_axe` strips
+/// with no hand-written per-tool table.
+pub fn tool_matches_action(action: &str, tool_item: &str, tags: &TagIndex) -> bool {
+    tool_action_matches(action, &normalize_id(tool_item), tags)
+}
+
 // ---------------------------------------------------------------------------
 // Data model
 // ---------------------------------------------------------------------------
@@ -444,6 +453,46 @@ impl CookingPotState {
         !self.heated || self.next_completion_tick.is_none()
     }
 
+    /// Banked cook-time fraction in `[0.0..=1.0]` for the armed recipe, as of
+    /// the last [`refresh`](Self::refresh) / [`advance_to`](Self::advance_to).
+    /// A pot that loses its heat keeps its banked progress, so this still
+    /// reports the paused fraction while [`is_sleeping`](Self::is_sleeping) is
+    /// true; a fresh craft always starts again from `0.0`.
+    pub fn cook_progress(&self, registry: &CulinaryRegistry) -> f32 {
+        let Some(recipe) = self
+            .active_recipe
+            .and_then(|index| registry.cooking_recipes.get(index))
+        else {
+            return 0.0;
+        };
+        if recipe.cooking_time == 0 {
+            return 1.0;
+        }
+        (self.progress_ticks as f32 / recipe.cooking_time as f32).clamp(0.0, 1.0)
+    }
+
+    /// Live cook-time fraction in `[0.0..=1.0]` at `now`, derived from the
+    /// armed `next_completion_tick` instead of the banked ticks — this is the
+    /// value a HUD bar or a client BER animation samples between ticks. Zero
+    /// while the pot sleeps, `1.0` once the completion tick has arrived.
+    pub fn cook_progress_at(&self, registry: &CulinaryRegistry, now: u64) -> f32 {
+        let Some(recipe) = self
+            .active_recipe
+            .and_then(|index| registry.cooking_recipes.get(index))
+        else {
+            return 0.0;
+        };
+        let Some(next) = self.next_completion_tick else {
+            return 0.0;
+        };
+        let total = u64::from(recipe.cooking_time);
+        if total == 0 {
+            return 1.0;
+        }
+        let remaining = next.saturating_sub(now).min(total);
+        ((total - remaining) as f32 / total as f32).clamp(0.0, 1.0)
+    }
+
     /// Would `recipe`'s result fit the output slot right now?
     fn output_accepts(&self, recipe: &CookingRecipe) -> bool {
         match &self.output {
@@ -548,6 +597,304 @@ impl CookingPotState {
         self.progress_ticks = 0;
         self.refresh(registry, next);
         Some(result)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cutting board & stove — declarative kitchen primitives + client BER data
+// ---------------------------------------------------------------------------
+
+/// Local pivot height of an item rendered on a kitchen counter block: the
+/// block top face plus half a pixel (`1.0 + 1/32`; one block pixel is `1/16`).
+pub const KITCHEN_ITEM_Y: f32 = 1.0 + 0.03125;
+
+/// Cutting board input: one stored stack, tool-gated cut.
+///
+/// The board owns no timer and no per-tick work: [`place`](Self::place) stores
+/// what a player set down, [`accepts_tool`](Self::accepts_tool) is the client's
+/// "the held tool would cut this" predicate, and [`cut`](Self::cut) commits one
+/// recipe execution through [`CulinaryRegistry::execute_cutting`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CuttingBoardState {
+    /// The single stored stack.
+    pub input: Option<SlotStack>,
+}
+
+impl CuttingBoardState {
+    /// Empty board.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `true` when nothing is set down.
+    pub fn is_empty(&self) -> bool {
+        self.input.is_none()
+    }
+
+    /// Set `(item, count)` down. Returns `false` when the board already holds
+    /// something or `count` is zero — the single input slot never silently
+    /// merges two different items.
+    pub fn place(&mut self, item: &str, count: u16) -> bool {
+        if self.input.is_some() || count == 0 {
+            return false;
+        }
+        self.input = Some((normalize_id(item), count));
+        true
+    }
+
+    /// Remove the stored stack.
+    pub fn take(&mut self) -> Option<SlotStack> {
+        self.input.take()
+    }
+
+    /// Would `tool_item` cut the stored item under any loaded `*:cutting`
+    /// recipe? This is the board's tool gate: `knife`, `axe`, `pickaxe` and
+    /// `shears` all resolve through the loaded tags, so addon tools work
+    /// without a per-tool table.
+    pub fn accepts_tool(&self, registry: &CulinaryRegistry, tool_item: &str) -> bool {
+        let Some((item, _)) = &self.input else {
+            return false;
+        };
+        let tool = normalize_id(tool_item);
+        registry.cutting_recipes.iter().any(|recipe| {
+            recipe.ingredient.matches(item, &registry.tags)
+                && recipe.tool.matches(&tool, &registry.tags)
+        })
+    }
+
+    /// Cut the stored item with `tool_item`: runs the first matching cutting
+    /// recipe, consumes one stored unit, and returns the main result together
+    /// with every `chance` roll that passed. A wrong tool or an unmatched item
+    /// leaves the board untouched.
+    pub fn cut(
+        &mut self,
+        registry: &CulinaryRegistry,
+        tool_item: &str,
+        seed: u64,
+    ) -> Option<CuttingOutcome> {
+        let (item, _) = self.input.clone()?;
+        let outcome = registry.execute_cutting(&item, tool_item, seed)?;
+        if let Some((_, count)) = &mut self.input {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.input = None;
+            }
+        }
+        Some(outcome)
+    }
+}
+
+/// How a cutting board renders the item standing on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CuttingBoardItemOrientation {
+    /// A plain item is laid flat on the board's top face.
+    LayingFlat,
+    /// A block item is carved/stood upright as its own block model.
+    CarvedBlock,
+}
+
+/// Client BER placement for the cutting board's stored item.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CuttingBoardBerPlacement {
+    pub orientation: CuttingBoardItemOrientation,
+    /// Local-space item pivot above the block centre.
+    pub offset: [f32; 3],
+    /// Yaw in degrees the item is rendered with; the caller passes the board's
+    /// own block facing so the item turns with the board.
+    pub yaw_deg: f32,
+}
+
+/// Client BER placement for the cutting board's stored item.
+///
+/// `item_renders_as_block` is the loaded registry fact that the stack's item is
+/// a `BlockItem`: block items stand (`CarvedBlock`), everything else lies flat
+/// on the board face. Both share [`KITCHEN_ITEM_Y`], so a swap never jumps.
+pub fn cutting_board_ber_placement(
+    item_renders_as_block: bool,
+    facing_yaw_deg: f32,
+) -> CuttingBoardBerPlacement {
+    CuttingBoardBerPlacement {
+        orientation: if item_renders_as_block {
+            CuttingBoardItemOrientation::CarvedBlock
+        } else {
+            CuttingBoardItemOrientation::LayingFlat
+        },
+        offset: [0.5, KITCHEN_ITEM_Y, 0.5],
+        yaw_deg: if facing_yaw_deg.is_finite() {
+            facing_yaw_deg.rem_euclid(360.0)
+        } else {
+            0.0
+        },
+    }
+}
+
+/// Stove top-surface slots: a 3-wide by 2-deep grid of six items.
+pub const STOVE_SLOTS: usize = 6;
+
+/// Stove grid columns along the block's local +X before facing rotation.
+pub const STOVE_COLUMNS: usize = 3;
+
+/// Stove grid rows along the block's local +Z before facing rotation.
+pub const STOVE_ROWS: usize = 2;
+
+/// Horizontal facing of a stove block (vanilla `facing` property).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoveFacing {
+    North,
+    East,
+    South,
+    West,
+}
+
+impl StoveFacing {
+    /// `north`/`east`/`south`/`west` block-state name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::North => "north",
+            Self::East => "east",
+            Self::South => "south",
+            Self::West => "west",
+        }
+    }
+
+    /// Parse a block-state `facing` value.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "north" => Some(Self::North),
+            "east" => Some(Self::East),
+            "south" => Some(Self::South),
+            "west" => Some(Self::West),
+            _ => None,
+        }
+    }
+
+    /// Quarter turns clockwise seen from above (`north` `0` … `west` `3`).
+    pub fn quarter_turns(self) -> u8 {
+        match self {
+            Self::North => 0,
+            Self::East => 1,
+            Self::South => 2,
+            Self::West => 3,
+        }
+    }
+}
+
+/// One occupied stove slot resolved to a GPU item transform.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StoveItemPlacement {
+    /// Grid slot index in `0..STOVE_SLOTS`, the same order
+    /// [`StoveState::items`] uses.
+    pub slot: usize,
+    /// Local-space item pivot; `y` is always [`KITCHEN_ITEM_Y`].
+    pub offset: [f32; 3],
+    /// Yaw in degrees the item is rendered with, following the stove facing.
+    pub yaw_deg: f32,
+}
+
+/// Exact 3×2 top-surface grid for a stove facing: column centres at
+/// `1/6, 1/2, 5/6` and row centres at `1/4, 3/4` of the block face, every item
+/// pivot at `y = 1.0 + 0.03125`, then quarter-turned by the facing so the 3-wide
+/// axis turns with the block (columns land on `z` for an east/west facing and on
+/// `x` for north/south), matching the BE grid order `slot = row * 3 + column`.
+pub fn stove_item_placements(facing: StoveFacing) -> [StoveItemPlacement; STOVE_SLOTS] {
+    let quarter_turns = facing.quarter_turns();
+    std::array::from_fn(|slot| {
+        let column = slot % STOVE_COLUMNS;
+        let row = slot / STOVE_COLUMNS;
+        let local_x = (column as f32 + 0.5) / STOVE_COLUMNS as f32 - 0.5;
+        let local_z = (row as f32 + 0.5) / STOVE_ROWS as f32 - 0.5;
+        let (dx, dz) = rotate_local_xz(local_x, local_z, quarter_turns);
+        StoveItemPlacement {
+            slot,
+            offset: [0.5 + dx, KITCHEN_ITEM_Y, 0.5 + dz],
+            yaw_deg: f32::from(quarter_turns) * 90.0,
+        }
+    })
+}
+
+/// Quarter-turn map about the block centre: the same `(x, z) -> (z, -x)`
+/// convention the Create contraption pose and disassembly share.
+fn rotate_local_xz(x: f32, z: f32, quarter_turns: u8) -> (f32, f32) {
+    match quarter_turns % 4 {
+        0 => (x, z),
+        1 => (z, -x),
+        2 => (-x, -z),
+        _ => (-z, x),
+    }
+}
+
+/// Six-slot stove surface. A lit stove is itself a heat source, so a pot
+/// standing on it is heated through [`is_heated`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoveState {
+    /// Six grid slots in BER order (`slot = row * STOVE_COLUMNS + column`).
+    pub items: [Option<SlotStack>; STOVE_SLOTS],
+    /// Whether the stove is lit.
+    pub lit: bool,
+}
+
+impl Default for StoveState {
+    fn default() -> Self {
+        Self {
+            items: std::array::from_fn(|_| None),
+            lit: false,
+        }
+    }
+}
+
+impl StoveState {
+    /// Empty, unlit stove.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Put `(item, count)` into `slot`. An empty slot accepts any item; an
+    /// occupied slot only accepts the same item. The stack is accepted whole or
+    /// not at all — the slot never silently truncates a count that would exceed
+    /// the 64-item ceiling, so `true` means all of `count` landed.
+    pub fn place(&mut self, slot: usize, item: &str, count: u16) -> bool {
+        if count == 0 || count > MAX_STACK {
+            return false;
+        }
+        let item = normalize_id(item);
+        let Some(target) = self.items.get_mut(slot) else {
+            return false;
+        };
+        if let Some((held, stacked)) = target {
+            if *held != item {
+                return false;
+            }
+            if MAX_STACK.saturating_sub(*stacked) < count {
+                return false;
+            }
+            *stacked += count;
+            return true;
+        }
+        *target = Some((item, count));
+        true
+    }
+
+    /// Fill the first free slot; returns the index used, or `None` when no slot
+    /// accepts the stack (stove full, or `count` is zero / over the ceiling).
+    pub fn place_any(&mut self, item: &str, count: u16) -> Option<usize> {
+        let slot = self.items.iter().position(Option::is_none)?;
+        self.place(slot, item, count).then_some(slot)
+    }
+
+    /// Remove the stack in `slot`.
+    pub fn take(&mut self, slot: usize) -> Option<SlotStack> {
+        self.items.get_mut(slot)?.take()
+    }
+
+    /// Occupied slots in slot order, resolved to GPU item transforms.
+    pub fn ber_placements(&self, facing: StoveFacing) -> Vec<StoveItemPlacement> {
+        let grid = stove_item_placements(facing);
+        self.items
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.is_some())
+            .map(|(index, _)| grid[index])
+            .collect()
     }
 }
 
@@ -1712,5 +2059,294 @@ mod heat_source_family_tests {
         // Nested `#` members resolve through the same tag walk.
         assert!(is_heated("farmersdelight:stove", None, &tags));
         assert!(!is_heated("minecraft:stone", None, &tags));
+    }
+}
+
+#[cfg(test)]
+mod kitchen_primitives_tests {
+    use super::*;
+
+    fn soup_registry() -> CulinaryRegistry {
+        let mut registry = CulinaryRegistry::new();
+        registry.tags.insert(
+            "mymod:vegetables".to_string(),
+            ["mymod:tomato".to_string()].into_iter().collect(),
+        );
+        registry.tags.insert(
+            "c:tools/knife".to_string(),
+            ["mymod:flint_knife".to_string()].into_iter().collect(),
+        );
+        registry.cooking_recipes.push(CookingRecipe {
+            id: "testmod:vegetable_soup".to_string(),
+            recipe_type: "testmod:cooking".to_string(),
+            ingredients: vec![
+                IngredientMatcher::Item("minecraft:carrot".to_string()),
+                IngredientMatcher::Tag("mymod:vegetables".to_string()),
+                IngredientMatcher::Item("mymod:onion".to_string()),
+            ],
+            container: Some("minecraft:bowl".to_string()),
+            result_item: "testmod:vegetable_soup".to_string(),
+            result_count: 1,
+            cooking_time: 200,
+            experience: 1.0,
+        });
+        registry
+    }
+
+    #[test]
+    fn cooking_pot_needs_heat_below_bowl_container_and_six_slot_match() {
+        let registry = soup_registry();
+
+        // Heat below: the vanilla direct sources, a lit stove in any
+        // namespace, and nothing else.
+        let tags = TagIndex::new();
+        assert!(is_heated("minecraft:campfire", None, &tags));
+        assert!(is_heated("minecraft:fire", None, &tags));
+        assert!(is_heated("minecraft:magma_block", None, &tags));
+        assert!(is_heated("farmersdelight:stove[lit=true]", None, &tags));
+        assert!(!is_heated("farmersdelight:stove[lit=false]", None, &tags));
+        assert!(!is_heated("minecraft:stone", None, &tags));
+
+        // Fully matched, but with no heat source the pot never cooks.
+        let mut pot = CookingPotState::new();
+        assert!(pot.insert_input("minecraft:carrot", 1));
+        assert!(pot.insert_input("mymod:tomato", 1));
+        assert!(pot.insert_input("mymod:onion", 1));
+        pot.container = Some(("minecraft:bowl".to_string(), 2));
+        pot.refresh(&registry, 0);
+        assert!(pot.is_sleeping());
+        assert_eq!(pot.cook_progress(&registry), 0.0);
+        assert_eq!(pot.cook_progress_at(&registry, 5_000), 0.0);
+        assert!(pot.advance_to(100_000, &registry).is_none());
+        assert_eq!(pot.output, None);
+
+        // Heated without the required container: still sleeping.
+        let mut no_bowl = pot.clone();
+        no_bowl.container = None;
+        no_bowl.heated = true;
+        no_bowl.refresh(&registry, 0);
+        assert!(no_bowl.is_sleeping());
+
+        // Heated + bowl: the six-slot unordered match arms and progress runs.
+        pot.heated = true;
+        pot.refresh(&registry, 0);
+        assert!(!pot.is_sleeping());
+        assert_eq!(pot.cook_progress(&registry), 0.0);
+        assert_eq!(pot.cook_progress_at(&registry, 0), 0.0);
+        assert!((pot.cook_progress_at(&registry, 50) - 0.25).abs() < 1e-6);
+        assert!(pot.advance_to(100, &registry).is_none());
+        assert!((pot.cook_progress(&registry) - 0.5).abs() < 1e-6);
+
+        // The completion consumes one unit of every matched input and one
+        // container, and lands the result in the output slot.
+        let result = pot.advance_to(200, &registry).expect("soup completes");
+        assert_eq!(result.recipe_id, "testmod:vegetable_soup");
+        assert_eq!(result.result_item, "testmod:vegetable_soup");
+        assert_eq!(result.completed_tick, 200);
+        assert_eq!(
+            pot.output,
+            Some(("testmod:vegetable_soup".to_string(), 1))
+        );
+        assert_eq!(pot.container, Some(("minecraft:bowl".to_string(), 1)));
+        assert!(pot.inputs.iter().all(Option::is_none));
+
+        // Slot count is part of the match: an unrelated fourth item means the
+        // three-ingredient recipe no longer bijects the occupied slots.
+        let mut overfull = CookingPotState::new();
+        assert!(overfull.insert_input("minecraft:carrot", 1));
+        assert!(overfull.insert_input("mymod:tomato", 1));
+        assert!(overfull.insert_input("mymod:onion", 1));
+        assert!(overfull.insert_input("minecraft:stick", 1));
+        overfull.container = Some(("minecraft:bowl".to_string(), 1));
+        overfull.heated = true;
+        overfull.refresh(&registry, 0);
+        assert!(overfull.is_sleeping());
+    }
+
+    #[test]
+    fn cutting_board_tool_gated_cut_and_ber_orientation() {
+        let mut registry = CulinaryRegistry::new();
+        registry.tags.insert(
+            "c:tools/knife".to_string(),
+            ["mymod:flint_knife".to_string()].into_iter().collect(),
+        );
+        registry.cutting_recipes.push(CuttingRecipe {
+            id: "testmod:fish_slice".to_string(),
+            ingredient: IngredientMatcher::Item("mymod:fish".to_string()),
+            tool: ToolMatcher::ToolAction("knife".to_string()),
+            results: vec![
+                CuttingOutput {
+                    item: "mymod:fish_slice".to_string(),
+                    count: 1,
+                    chance: 1.0,
+                },
+                CuttingOutput {
+                    item: "mymod:fish_bone".to_string(),
+                    count: 1,
+                    chance: 1.0,
+                },
+                CuttingOutput {
+                    item: "testmod:never".to_string(),
+                    count: 1,
+                    chance: 0.0,
+                },
+            ],
+            sound: None,
+        });
+
+        // Tool categories resolve through tags and through the id's own tokens.
+        assert!(tool_matches_action("knife", "mymod:flint_knife", &registry.tags));
+        assert!(tool_matches_action("knife", "mymod:gold_knife", &registry.tags));
+        assert!(tool_matches_action("axe", "minecraft:iron_axe", &registry.tags));
+        assert!(tool_matches_action(
+            "pickaxe",
+            "minecraft:stone_pickaxe",
+            &registry.tags
+        ));
+        assert!(tool_matches_action("shears", "minecraft:shears", &registry.tags));
+        assert!(!tool_matches_action("knife", "minecraft:bowl", &registry.tags));
+
+        // One single input slot: a second placement never merges silently.
+        let mut board = CuttingBoardState::new();
+        assert!(board.place("mymod:fish", 1));
+        assert!(!board.place("mymod:carrot", 1));
+        assert!(!board.accepts_tool(&registry, "minecraft:bowl"));
+        assert!(board.accepts_tool(&registry, "mymod:flint_knife"));
+
+        // A wrong tool cuts nothing and leaves the board untouched.
+        assert!(board.cut(&registry, "minecraft:bowl", 7).is_none());
+        assert_eq!(board.input, Some(("mymod:fish".to_string(), 1)));
+
+        // The right tool yields the main result plus the chance rolls that
+        // passed, in recipe order.
+        let outcome = board.cut(&registry, "mymod:flint_knife", 7).expect("cut");
+        assert_eq!(outcome.recipe_id, "testmod:fish_slice");
+        assert_eq!(
+            outcome.outputs,
+            vec![
+                ("mymod:fish_slice".to_string(), 1),
+                ("mymod:fish_bone".to_string(), 1),
+            ]
+        );
+        assert!(board.is_empty());
+
+        // The chance rolls are deterministic per seed.
+        let mut repeat = CuttingBoardState::new();
+        assert!(repeat.place("mymod:fish", 1));
+        assert_eq!(repeat.cut(&registry, "mymod:flint_knife", 7), Some(outcome));
+
+        // BER: block items stand, plain items lie flat, same pivot height.
+        let flat = cutting_board_ber_placement(false, 90.0);
+        let carved = cutting_board_ber_placement(true, 90.0);
+        assert_eq!(flat.orientation, CuttingBoardItemOrientation::LayingFlat);
+        assert_eq!(carved.orientation, CuttingBoardItemOrientation::CarvedBlock);
+        assert_eq!(flat.offset, [0.5, KITCHEN_ITEM_Y, 0.5]);
+        assert_eq!(carved.offset, flat.offset);
+        assert!((flat.offset[1] - 1.03125).abs() < 1e-6);
+        assert!((flat.yaw_deg - 90.0).abs() < 1e-6);
+        assert!((carved.yaw_deg - 90.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn stove_six_slot_top_surface_ber_grid_rotates_with_facing() {
+        assert_eq!(STOVE_SLOTS, STOVE_COLUMNS * STOVE_ROWS);
+        assert_eq!(StoveFacing::from_name("east"), Some(StoveFacing::East));
+        assert_eq!(StoveFacing::West.name(), "west");
+        assert_eq!(StoveFacing::West.quarter_turns(), 3);
+
+        // North: 3 columns along X, 2 rows along Z, every pivot at y = 1.03125.
+        let north = stove_item_placements(StoveFacing::North);
+        assert_eq!(north.len(), STOVE_SLOTS);
+        let thousandths = |value: f32| (value * 1000.0).round() as i32;
+        let coords: BTreeSet<(i32, i32)> = north
+            .iter()
+            .map(|placement| {
+                (
+                    thousandths(placement.offset[0]),
+                    thousandths(placement.offset[2]),
+                )
+            })
+            .collect();
+        assert_eq!(coords.len(), STOVE_SLOTS);
+        assert_eq!(
+            coords,
+            BTreeSet::from([
+                (167, 250),
+                (500, 250),
+                (833, 250),
+                (167, 750),
+                (500, 750),
+                (833, 750),
+            ])
+        );
+        for placement in &north {
+            assert!((placement.offset[1] - (1.0 + 0.03125)).abs() < 1e-6);
+            assert_eq!(placement.offset[1], KITCHEN_ITEM_Y);
+            assert_eq!(placement.yaw_deg, 0.0);
+        }
+
+        // East: the 3-wide axis turns onto Z and the item yaw follows.
+        let east = stove_item_placements(StoveFacing::East);
+        let columns: BTreeSet<i32> = east
+            .iter()
+            .map(|placement| thousandths(placement.offset[2]))
+            .collect();
+        let rows: BTreeSet<i32> = east
+            .iter()
+            .map(|placement| thousandths(placement.offset[0]))
+            .collect();
+        assert_eq!(columns, BTreeSet::from([167, 500, 833]));
+        assert_eq!(rows, BTreeSet::from([250, 750]));
+        for placement in &east {
+            assert_eq!(placement.yaw_deg, 90.0);
+        }
+
+        // South/West are the remaining quarter turns of the same grid.
+        let south = stove_item_placements(StoveFacing::South);
+        let west = stove_item_placements(StoveFacing::West);
+        assert_eq!(south[0].yaw_deg, 180.0);
+        assert_eq!(west[0].yaw_deg, 270.0);
+        assert_eq!(thousandths(west[0].offset[0]), 750);
+
+        // Placement: six slots fill in order, stacking only the same item, and
+        // a stack is accepted whole or not at all.
+        let mut stove = StoveState::new();
+        assert!(stove.place(0, "minecraft:beef", 1));
+        assert!(!stove.place(1, "minecraft:beef", MAX_STACK + 1));
+        assert!(stove.items[1].is_none());
+        assert!(stove.place(0, "minecraft:beef", 2));
+        assert_eq!(stove.items[0], Some(("minecraft:beef".to_string(), 3)));
+        assert!(!stove.place(0, "minecraft:beef", MAX_STACK));
+        assert_eq!(stove.items[0], Some(("minecraft:beef".to_string(), 3)));
+        assert!(stove.place(0, "minecraft:beef", MAX_STACK - 3));
+        assert_eq!(stove.items[0], Some(("minecraft:beef".to_string(), MAX_STACK)));
+        assert!(!stove.place(0, "minecraft:porkchop", 1));
+        assert!(!stove.place(STOVE_SLOTS, "minecraft:beef", 1));
+        for slot in 1..STOVE_SLOTS {
+            assert_eq!(stove.place_any("minecraft:potato", 1), Some(slot));
+        }
+        assert_eq!(stove.place_any("minecraft:potato", 1), None);
+
+        let placements = stove.ber_placements(StoveFacing::South);
+        assert_eq!(placements.len(), STOVE_SLOTS);
+        assert_eq!(placements[0].slot, 0);
+        assert!(placements
+            .iter()
+            .all(|placement| (placement.offset[1] - KITCHEN_ITEM_Y).abs() < 1e-6));
+        assert!(placements
+            .iter()
+            .all(|placement| (placement.yaw_deg - 180.0).abs() < 1e-6));
+
+        // Removing a slot frees exactly that grid cell.
+        assert_eq!(
+            stove.take(3),
+            Some(("minecraft:potato".to_string(), 1))
+        );
+        let remaining = stove.ber_placements(StoveFacing::North);
+        assert_eq!(remaining.len(), STOVE_SLOTS - 1);
+        assert!(remaining.iter().all(|placement| placement.slot != 3));
+        assert!(!stove.lit);
+        stove.lit = true;
+        assert!(is_heated("farmersdelight:stove[lit=true]", None, &TagIndex::new()));
     }
 }
