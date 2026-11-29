@@ -16,8 +16,8 @@
 //!   a modded fluid the engine's vanilla fluid table does not know
 //!   (TofuCraftReload's soymilk) and the deterministic block hardening/soaking
 //!   that consumes it, evaluated from caller-supplied ticks and roll.
-//! * [`portal_rule_to_immersive_gate`] — the bridge from a declarative
-//!   [`PortalRule`] to the field-for-field parameters of an immersive gate, so
+//! * [`portal_rule_to_seamless_gate`] — the bridge from a declarative
+//!   [`PortalRule`] to the field-for-field parameters of an seamless gate, so
 //!   every dimension mod (Twilight Forest, Eternal Starlight, TofuCraft) feeds
 //!   one gate record instead of a per-mod portal path.
 //!
@@ -966,10 +966,10 @@ pub fn build_teleport_intent(
 }
 
 // ---------------------------------------------------------------------------
-// Immersive gate bridge
+// Seamless gate bridge
 // ---------------------------------------------------------------------------
 
-/// Default number of nested destination views an immersive gate renders. One
+/// Default number of nested destination views an seamless gate renders. One
 /// level is "the destination world seen through the gate"; more levels are
 /// gates seen inside gates.
 pub const DEFAULT_GATE_MAX_RECURSION: u8 = 1;
@@ -1066,8 +1066,8 @@ impl GateFrameSpec {
     }
 }
 
-/// Field-for-field parameters of one immersive gate, ready to become a
-/// `megu_proto::seamless_portal::ImmersiveGateSpec` (this crate stays
+/// Field-for-field parameters of one seamless gate, ready to become a
+/// `megu_proto::seamless_portal::SeamlessGateSpec` (this crate stays
 /// protocol-agnostic, so the server copies these fields into the wire record
 /// verbatim and no per-mod portal path ever exists).
 ///
@@ -1076,7 +1076,7 @@ impl GateFrameSpec {
 /// * `source_center`/`source_normal`/`source_right`/`source_up` ← the detected
 ///   [`GateFrameSpec`];
 /// * `half_width`/`half_height` ← the trigger's own interior size (see
-///   [`portal_rule_to_immersive_gate`]);
+///   [`portal_rule_to_seamless_gate`]);
 /// * `target_center` ← [`compute_portal_destination`], the coordinate-scaled
 ///   landing point where the arrival platform (and its return portal) is
 ///   stamped — dimension `coordinate_scale` lives here, never in the rectangle;
@@ -1086,7 +1086,7 @@ impl GateFrameSpec {
 ///   the two dimensions use different coordinate scales;
 /// * `max_recursion` ← [`DEFAULT_GATE_MAX_RECURSION`].
 #[derive(Clone, Debug, PartialEq)]
-pub struct ImmersiveGateParams {
+pub struct SeamlessGateParams {
     pub gate_id: u64,
     pub source_dim: String,
     pub target_dim: String,
@@ -1119,7 +1119,7 @@ pub struct ImmersiveGateParams {
 /// `yaw_delta_deg` is the in-plane rotation between the two gates (0 for a
 /// vanilla-style portal that keeps its facing, 180 for one that faces back,
 /// ±90 for a turned frame).
-pub fn portal_rule_to_immersive_gate(
+pub fn portal_rule_to_seamless_gate(
     rule: &PortalRule,
     gate_id: u64,
     source_dim: &str,
@@ -1127,7 +1127,7 @@ pub fn portal_rule_to_immersive_gate(
     source_coord_scale: f64,
     target: &DimTypeDescriptor,
     yaw_delta_deg: f32,
-) -> ImmersiveGateParams {
+) -> SeamlessGateParams {
     let (raw_half_width, raw_half_height) = match &rule.trigger {
         PortalTrigger::VerticalFrame {
             min_width,
@@ -1143,7 +1143,7 @@ pub fn portal_rule_to_immersive_gate(
             (0.0, 0.0)
         }
     };
-    ImmersiveGateParams {
+    SeamlessGateParams {
         gate_id,
         source_dim: source_dim.to_string(),
         target_dim: rule.target_dim.clone(),
@@ -2513,10 +2513,10 @@ mod tests {
         );
     }
 
-    // -- Immersive gate bridge ---------------------------------------------
+    // -- Seamless gate bridge ---------------------------------------------
 
     #[test]
-    fn portal_rule_to_immersive_gate_bridges_trigger_shape() {
+    fn portal_rule_to_seamless_gate_bridges_trigger_shape() {
         let profiles = builtin_dimension_mod_profiles();
         let tf = profiles
             .iter()
@@ -2526,7 +2526,7 @@ mod tests {
         let target = &tf.dimension_types[0];
         let frame = GateFrameSpec::facing([100.0, 64.0, -50.0], [0.0, 0.0, 1.0]);
 
-        let gate = portal_rule_to_immersive_gate(
+        let gate = portal_rule_to_seamless_gate(
             pool_rule,
             7,
             "minecraft:overworld",
@@ -2557,7 +2557,7 @@ mod tests {
         assert_eq!(gate.max_recursion, DEFAULT_GATE_MAX_RECURSION);
 
         // A 180° gate mirrors the destination facing.
-        let flipped = portal_rule_to_immersive_gate(
+        let flipped = portal_rule_to_seamless_gate(
             pool_rule,
             8,
             "minecraft:overworld",
@@ -2581,7 +2581,7 @@ mod tests {
             coordinate_scale: 8.0,
             ..DimTypeDescriptor::defaults("minecraft:the_nether", 0, 256)
         };
-        let gate = portal_rule_to_immersive_gate(
+        let gate = portal_rule_to_seamless_gate(
             frame_rule,
             9,
             "minecraft:overworld",
@@ -2597,7 +2597,7 @@ mod tests {
         assert_eq!(gate.scale_ratio, 1.0);
         // 80 blocks in the overworld lands 10 blocks out in the nether, the
         // same destination compute_portal_destination reports.
-        let gate = portal_rule_to_immersive_gate(
+        let gate = portal_rule_to_seamless_gate(
             frame_rule,
             10,
             "minecraft:overworld",
@@ -2615,7 +2615,7 @@ mod tests {
             .find(|p| p.mod_id == "ad_astra")
             .expect("ad astra profile");
         let rocket = &ad_astra.portal_rules[0];
-        let point = portal_rule_to_immersive_gate(
+        let point = portal_rule_to_seamless_gate(
             rocket,
             11,
             "minecraft:overworld",
@@ -2630,7 +2630,7 @@ mod tests {
 
         // A degenerate normal and a malformed coordinate scale still produce a
         // finite frame instead of NaN geometry.
-        let broken = portal_rule_to_immersive_gate(
+        let broken = portal_rule_to_seamless_gate(
             pool_rule,
             12,
             "minecraft:overworld",

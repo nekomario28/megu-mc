@@ -7,7 +7,7 @@
 //! cache while the player is still approaching the portal, then commits the
 //! dimension swap in a single frame while the atmosphere crossfades.
 //!
-//! The same frame also carries the *generic immersive gate*: one
+//! The same frame also carries the *generic seamless gate*: one
 //! dimension-agnostic gate record (rectangle, frame, destination transform)
 //! plus destination chunk slices, so a vanilla Nether/End portal and a Twilight
 //! Forest, Eternal Starlight or TofuCraft portal travel over the exact same
@@ -35,7 +35,7 @@
 //! * tag `0x04` [`SeamlessPortalPacket::PrefetchAck`] — C2S: how many
 //!   destination chunks are hot in standby RAM.
 //! * tag `0x05` [`SeamlessPortalPacket::RegisterGate`] — S2C: declare one
-//!   [`ImmersiveGateSpec`], the dimension-agnostic rectangle + frame +
+//!   [`SeamlessGateSpec`], the dimension-agnostic rectangle + frame +
 //!   destination transform a client renders seamlessly.
 //! * tag `0x06` [`SeamlessPortalPacket::RemoveGate`] — S2C: unregister a gate
 //!   by id once its frame breaks or the portal closes.
@@ -63,9 +63,9 @@
 //!   crossfade state machine driving
 //!   [`SeamlessDimTransitionState::blended_sky_and_fog`] and
 //!   [`SeamlessDimTransitionState::should_suppress_loading_screen`].
-//! * [`ImmersiveGateSpec`] + [`portal_virtual_camera`] +
+//! * [`SeamlessGateSpec`] + [`portal_virtual_camera`] +
 //!   [`oblique_clip_projection`] + [`cross_portal_step`] — the generic
-//!   immersive gate: one dimension-agnostic wire spec (vanilla Nether/End and
+//!   seamless gate: one dimension-agnostic wire spec (vanilla Nether/End and
 //!   every mod portal share it) plus the exact destination-camera transform,
 //!   the oblique near-plane projection that turns the gate rectangle into the
 //!   clip plane at the projection's own depth scale, and the one-way
@@ -108,11 +108,11 @@ pub const OVERWORLD_SPAWN_FALLBACK: [f64; 3] = [0.0, 64.0, 0.0];
 /// Hard cap on a dimension id's *byte* length on the wire.
 pub const MAX_DIM_ID_BYTES: usize = 128;
 
-/// Hard cap on [`ImmersiveGateSpec::max_recursion`]: every extra level is a
+/// Hard cap on [`SeamlessGateSpec::max_recursion`]: every extra level is a
 /// full destination render pass, so a gate may request at most eight.
 pub const MAX_GATE_RECURSION: u8 = 8;
 
-/// Default [`ImmersiveGateSpec::max_recursion`] for a freshly registered gate:
+/// Default [`SeamlessGateSpec::max_recursion`] for a freshly registered gate:
 /// one nested destination view (the gate itself seen through a gate).
 pub const DEFAULT_GATE_MAX_RECURSION: u8 = 1;
 
@@ -120,7 +120,7 @@ pub const DEFAULT_GATE_MAX_RECURSION: u8 = 1;
 /// gate is already far past anything vanilla or a dimension mod ships.
 pub const MAX_GATE_HALF_EXTENT: f32 = 32.0;
 
-/// Hard cap on [`ImmersiveGateSpec::scale_ratio`] (source gate size →
+/// Hard cap on [`SeamlessGateSpec::scale_ratio`] (source gate size →
 /// destination gate size). Vanilla's 1:8 nether *coordinate* scale is a
 /// separate concern owned by [`resolve_portal_destination`].
 pub const MAX_GATE_SCALE_RATIO: f32 = 4096.0;
@@ -188,7 +188,7 @@ impl fmt::Display for SeamlessPortalError {
                 write!(f, "prefetch radius {radius} exceeds {max}")
             }
             Self::GateFieldOutOfBounds { field } => {
-                write!(f, "immersive gate field {field} is out of bounds")
+                write!(f, "seamless gate field {field} is out of bounds")
             }
             Self::ChunkPayloadTooLarge { bytes, max } => {
                 write!(f, "portal chunk slice payload of {bytes} bytes exceeds {max}")
@@ -249,7 +249,7 @@ pub struct SeamlessDimCommit {
     pub keep_momentum: bool,
 }
 
-/// One immersive gate, dimension-agnostic by construction: the same wire
+/// One seamless gate, dimension-agnostic by construction: the same wire
 /// record describes a vanilla nether portal, a Twilight Forest pool portal, an
 /// Eternal Starlight / Aether frame and a TofuCraft interact pad, so every
 /// portal in the game shares one codec, one camera transform and one
@@ -269,7 +269,7 @@ pub struct SeamlessDimCommit {
 /// `scale_ratio` in `0.0..=`[`MAX_GATE_SCALE_RATIO`] (exclusive of 0) and
 /// `max_recursion` ≤ [`MAX_GATE_RECURSION`].
 #[derive(Clone, Debug, PartialEq)]
-pub struct ImmersiveGateSpec {
+pub struct SeamlessGateSpec {
     /// Stable gate identity; [`SeamlessPortalPacket::RemoveGate`] and
     /// [`SeamlessPortalPacket::PortalChunkSlice`] address it.
     pub gate_id: u64,
@@ -304,7 +304,7 @@ pub struct ImmersiveGateSpec {
     pub max_recursion: u8,
 }
 
-impl ImmersiveGateSpec {
+impl SeamlessGateSpec {
     /// A gate on the canonical `+Z` frame with unit half extents and the
     /// identity destination transform: the destination faces the same way, no
     /// yaw change, no scaling, one recursion level. Built-in profiles and the
@@ -599,11 +599,11 @@ pub enum SeamlessPortalPacket {
         ready_chunks: u16,
         total_chunks: u16,
     },
-    /// S2C: declare (or replace) one immersive gate.
-    RegisterGate(ImmersiveGateSpec),
+    /// S2C: declare (or replace) one seamless gate.
+    RegisterGate(SeamlessGateSpec),
     /// S2C: drop a gate whose frame broke or whose portal closed.
     RemoveGate {
-        /// [`ImmersiveGateSpec::gate_id`] being released.
+        /// [`SeamlessGateSpec::gate_id`] being released.
         gate_id: u64,
     },
     /// S2C: one destination chunk slice streamed through a gate so the window
@@ -671,7 +671,7 @@ fn dot_pos_dir(pos: [f64; 3], dir: [f32; 3]) -> f64 {
 /// `up` is only consulted when the right hint is degenerate, and the world up
 /// axis is the last resort. Every step falls back instead of dividing by a
 /// near-zero length, so a malformed gate renders as a canonical `+Z` rectangle
-/// rather than producing NaN view matrices. [`ImmersiveGateSpec::validate`]
+/// rather than producing NaN view matrices. [`SeamlessGateSpec::validate`]
 /// reports such a gate so the server can refuse to register it.
 fn orthonormal_gate_axes(
     normal: [f32; 3],
@@ -936,7 +936,7 @@ fn decode_commit(r: &mut WireReader<'_>) -> Result<SeamlessDimCommit, SeamlessPo
     })
 }
 
-fn encode_gate(w: &mut WireWriter, g: &ImmersiveGateSpec) {
+fn encode_gate(w: &mut WireWriter, g: &SeamlessGateSpec) {
     w.write_u64(g.gate_id);
     write_dim_id(w, sanitize_dim_id(&g.source_dim));
     write_dim_id(w, sanitize_dim_id(&g.target_dim));
@@ -970,7 +970,7 @@ fn encode_gate(w: &mut WireWriter, g: &ImmersiveGateSpec) {
     w.write_u8(g.max_recursion.min(MAX_GATE_RECURSION));
 }
 
-fn decode_gate(r: &mut WireReader<'_>) -> Result<ImmersiveGateSpec, SeamlessPortalError> {
+fn decode_gate(r: &mut WireReader<'_>) -> Result<SeamlessGateSpec, SeamlessPortalError> {
     let gate_id = r.read_u64()?;
     let source_dim = read_dim_id(r)?;
     let target_dim = read_dim_id(r)?;
@@ -979,7 +979,7 @@ fn decode_gate(r: &mut WireReader<'_>) -> Result<ImmersiveGateSpec, SeamlessPort
     let source_right = read_f32x3(r, "source_right")?;
     let source_up = read_f32x3(r, "source_up")?;
     // A gate with no usable plane is rejected rather than rendered against a
-    // silently substituted canonical frame: [`ImmersiveGateSpec::validate`]
+    // silently substituted canonical frame: [`SeamlessGateSpec::validate`]
     // reports the same thing, and the encoder repairs a degenerate basis before
     // it ever reaches this point.
     for (field, axis) in [
@@ -1028,7 +1028,7 @@ fn decode_gate(r: &mut WireReader<'_>) -> Result<ImmersiveGateSpec, SeamlessPort
             field: "max_recursion",
         });
     }
-    Ok(ImmersiveGateSpec {
+    Ok(SeamlessGateSpec {
         gate_id,
         source_dim,
         target_dim,
@@ -1177,11 +1177,11 @@ pub fn decode_seamless_portal_packet(
 }
 
 // ---------------------------------------------------------------------------
-// Immersive gate math: destination camera, oblique clip, walk-through
+// Seamless gate math: destination camera, oblique clip, walk-through
 // ---------------------------------------------------------------------------
 
 /// The destination-frame camera a renderer must use to draw the world behind
-/// an immersive gate: where the viewer is in the destination dimension, which
+/// an seamless gate: where the viewer is in the destination dimension, which
 /// way that camera looks, and the destination gate plane expressed in its view
 /// space ready for [`oblique_clip_projection`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1213,7 +1213,7 @@ pub struct PortalVirtualCamera {
 ///    gate-local `(right, up, normal)`;
 /// 2. re-express those offsets in the destination frame with the **depth axis
 ///    negated** and every gate-local offset (depth included) scaled by
-///    [`ImmersiveGateSpec::scale_ratio`], so a viewer standing in front of the
+///    [`SeamlessGateSpec::scale_ratio`], so a viewer standing in front of the
 ///    source gate becomes a viewer behind the destination gate looking through
 ///    it — the window illusion — and a viewer who has just crossed lands
 ///    continuously on the destination's front side;
@@ -1228,7 +1228,7 @@ pub fn portal_virtual_camera(
     cam_pos: [f64; 3],
     cam_forward: [f32; 3],
     cam_up: [f32; 3],
-    gate: &ImmersiveGateSpec,
+    gate: &SeamlessGateSpec,
 ) -> PortalVirtualCamera {
     let source = gate.source_frame();
     let destination = gate.destination_frame();
@@ -1369,7 +1369,7 @@ fn matrix4_finite(m: &[[f32; 4]; 4]) -> bool {
 pub fn cross_portal_step(
     prev_pos: [f64; 3],
     next_pos: [f64; 3],
-    gate: &ImmersiveGateSpec,
+    gate: &SeamlessGateSpec,
 ) -> Option<([f64; 3], f32)> {
     if !prev_pos.iter().all(|v| v.is_finite()) || !next_pos.iter().all(|v| v.is_finite()) {
         return None;
@@ -2400,10 +2400,10 @@ mod tests {
         assert_eq!(sky, [1.0, 1.0, 1.0]);
     }
 
-    // -- 6. Immersive gate wire contract ------------------------------------
+    // -- 6. Seamless gate wire contract ------------------------------------
 
-    fn sample_gate() -> ImmersiveGateSpec {
-        ImmersiveGateSpec {
+    fn sample_gate() -> SeamlessGateSpec {
+        SeamlessGateSpec {
             gate_id: 0xfeed_face,
             source_dim: "minecraft:overworld".to_string(),
             target_dim: "minecraft:the_nether".to_string(),
@@ -2482,7 +2482,7 @@ mod tests {
     }
 
     #[test]
-    fn immersive_gate_wire_roundtrip_keeps_legacy_tag_bytes() {
+    fn seamless_gate_wire_roundtrip_keeps_legacy_tag_bytes() {
         // Phase-1 discrimants are frozen: a Phase-1 peer must keep decoding.
         let legacy = [
             (
@@ -2556,7 +2556,7 @@ mod tests {
         assert_eq!(decoded, sample_gate());
         assert!(decoded.validate().is_ok());
 
-        let identity = ImmersiveGateSpec::new(
+        let identity = SeamlessGateSpec::new(
             5,
             "minecraft:overworld",
             "minecraft:the_end",
@@ -2575,7 +2575,7 @@ mod tests {
     }
 
     #[test]
-    fn immersive_gate_wire_rejects_out_of_bounds_fields() {
+    fn seamless_gate_wire_rejects_out_of_bounds_fields() {
         // Baseline raw frame decodes.
         assert!(decode_seamless_portal_packet(&raw_register_gate(
             [0.0, 0.0, 1.0],
@@ -2710,7 +2710,7 @@ mod tests {
         assert!(repaired.validate().is_ok());
     }
 
-    // -- 7. Immersive gate camera + clip + walk-through ---------------------
+    // -- 7. Seamless gate camera + clip + walk-through ---------------------
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() <= 1e-5
@@ -2725,8 +2725,8 @@ mod tests {
     }
 
     /// A 180° gate: the destination faces the opposite way, one block offset.
-    fn opposite_gate(scale_ratio: f32) -> ImmersiveGateSpec {
-        ImmersiveGateSpec {
+    fn opposite_gate(scale_ratio: f32) -> SeamlessGateSpec {
+        SeamlessGateSpec {
             scale_ratio,
             ..sample_gate()
         }
@@ -2734,8 +2734,8 @@ mod tests {
 
     /// A 90° gate: the destination plane is the `-Z` plane, reached by walking
     /// along `+X` into the source plane.
-    fn quarter_turn_gate() -> ImmersiveGateSpec {
-        ImmersiveGateSpec {
+    fn quarter_turn_gate() -> SeamlessGateSpec {
+        SeamlessGateSpec {
             source_normal: [1.0, 0.0, 0.0],
             source_right: [0.0, 0.0, -1.0],
             source_up: [0.0, 1.0, 0.0],
@@ -2769,7 +2769,7 @@ mod tests {
         // The identity-destination gate keeps the eye's lateral offset and
         // mirrors its depth: a viewer at +Z of the source becomes a viewer at
         // -Z of the destination, i.e. behind the window.
-        let identity = ImmersiveGateSpec {
+        let identity = SeamlessGateSpec {
             target_normal: [0.0, 0.0, 1.0],
             yaw_delta_deg: 0.0,
             ..sample_gate()

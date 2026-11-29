@@ -4481,7 +4481,10 @@ impl GpuApp {
             SeamlessPortalPacket::CommitTransfer(commit) => {
                 self.seamless_portal.on_commit_transfer(&commit);
             }
-            SeamlessPortalPacket::PrefetchAck { .. } => {}
+            SeamlessPortalPacket::PrefetchAck { .. }
+            | SeamlessPortalPacket::RegisterGate(_)
+            | SeamlessPortalPacket::RemoveGate { .. }
+            | SeamlessPortalPacket::PortalChunkSlice { .. } => {}
         }
         true
     }
