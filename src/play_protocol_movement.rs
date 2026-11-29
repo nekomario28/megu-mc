@@ -2,10 +2,24 @@ fn play_c2s_teleport_confirm(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPa
     let me = Arc::clone(cx.me);
     let mut payload = b;
     if let Some(id) = read_protocol_i32(&mut payload).filter(|_| payload.is_empty()) {
-        me.teleport
+        let verdict = me
+            .teleport
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .confirm(id);
+        // `handleAcceptTeleportPacket`: an id that matches `awaitingTeleport`
+        // with no awaited position behind it is a protocol break, not a no-op.
+        if verdict == connection_limits::TeleportConfirm::InvalidMovement {
+            eprintln!(
+                "[spine] {} disconnected: teleport confirmation without an awaited position",
+                me.name
+            );
+            play_disconnect_key(
+                &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                "multiplayer.disconnect.invalid_player_movement",
+            );
+            return PlayPacketControl::Break;
+        }
         // v2: the confirm echoes the matching transaction —
         // pending velocity/teleport grants activate and the
         // confirmed RTT folds into lag compensation.
@@ -13,6 +27,44 @@ fn play_c2s_teleport_confirm(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPa
         *cx.retry_chunks = pump_client_chunks(&me, false);
     }
     PlayPacketControl::Handled
+}
+
+/// `updateAwaitingTeleport`: while a teleport is unconfirmed every movement
+/// frame is swallowed, and once the tick count has moved more than
+/// `TELEPORT_RESEND_TICKS` past the last send the same transform goes out
+/// again under a fresh id. `true` means the caller drops the frame.
+///
+/// Without it a lost confirm froze the player forever: this server discarded
+/// every frame and nothing ever re-sent the teleport the client was waiting on.
+fn awaiting_teleport_gate(me: &Arc<Client>) -> bool {
+    if me
+        .teleport
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .movement_allowed()
+    {
+        return false;
+    }
+    let tick = server_tick();
+    // `ac_setback` takes the same three locks in this order; the gate only
+    // reaches for them on the retry path, not on every frame.
+    let mut sock = me.sock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut teleport = me.teleport.lock().unwrap_or_else(|e| e.into_inner());
+    if teleport.movement_allowed() {
+        return false;
+    }
+    let Some((x, y, z)) = teleport.resend_due(tick) else {
+        return true;
+    };
+    // Vanilla re-sends `awaitingPositionFromClient` with the player's *current*
+    // rotations.
+    let (yaw, pitch) = {
+        let p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
+        (p.3, p.4)
+    };
+    let id = teleport.begin();
+    send_prepared_teleport(&mut sock, &mut teleport, (x, y, z, yaw, pitch), id);
+    true
 }
 
 fn play_c2s_player_movement(
@@ -39,17 +91,23 @@ fn play_c2s_player_movement(
             f64::from_be_bytes(*py_b),
             f64::from_be_bytes(*pz_b),
         );
-        if !me
-            .teleport
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .movement_allowed()
-        {
+        if awaiting_teleport_gate(&me) {
             return PlayPacketControl::Skip;
         }
         // Anti-cheat runs before any lock is taken: it reads attributes, effects
         // and blocks around the player, and may pull the player back.
         let before = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+        // Vanilla `handleMovePlayer` returns a passenger's frame after moving
+        // nothing but the look: the seat owns the position
+        // (`Entity.positionRider`), so the packet's coordinates are discarded
+        // and never priced against the foot allowance. A rider following its
+        // own seat otherwise reads as a speed hack.
+        let riding = vehicle_of(me.eid).is_some();
+        let (px, py, pz) = if riding {
+            (before.0, before.1, before.2)
+        } else {
+            (px, py, pz)
+        };
         let claimed = if pid == 0x1b && b.len() >= 33 {
             b[32] != 0
         } else if pid == 0x1a && b.len() >= 25 {
@@ -61,7 +119,9 @@ fn play_c2s_player_movement(
         // packets skip the anti-cheat envelope when the rule is on —
         // vanilla skips the same moved-too-quickly check for
         // `isFallFlying` under the gamerule.
-        let checked_gnd = if *me.fall_fly.lock().unwrap_or_else(|e| e.into_inner())
+        let checked_gnd = if riding {
+            before.5
+        } else if *me.fall_fly.lock().unwrap_or_else(|e| e.into_inner())
             && gamerule_live_value("disableElytraMovementCheck") != 0
         {
             claimed
@@ -158,6 +218,9 @@ fn play_c2s_player_rotation(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPac
         if !yaw.is_finite() || !pitch.is_finite() {
             return PlayPacketControl::Skip;
         }
+        if awaiting_teleport_gate(&me) {
+            return PlayPacketControl::Skip;
+        }
         let teleport = me.teleport.lock().unwrap_or_else(|e| e.into_inner());
         if !teleport.movement_allowed() {
             return PlayPacketControl::Skip;
@@ -236,6 +299,9 @@ fn play_c2s_player_flying(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacke
     let me = Arc::clone(cx.me);
     // flying: onGround only
     if !b.is_empty() {
+        if awaiting_teleport_gate(&me) {
+            return PlayPacketControl::Skip;
+        }
         let teleport = me.teleport.lock().unwrap_or_else(|e| e.into_inner());
         if !teleport.movement_allowed() {
             return PlayPacketControl::Skip;
@@ -261,9 +327,24 @@ fn play_c2s_move_vehicle(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacket
     // vehicle. `step_live_vehicle` runs the vanilla speed gate and
     // credits the carry to anti-cheat, so riding never trips the
     // mover checks.
-    if let Some(pkt) = decode_move_vehicle(b) {
-        step_live_vehicle(&me, &pkt);
+    //
+    // `handleMoveVehicle` starts with the same `updateAwaitingTeleport`
+    // gate the foot frames take, so a vehicle frame cannot move anything
+    // while the client is still being placed.
+    if awaiting_teleport_gate(&me) {
+        return PlayPacketControl::Skip;
     }
+    let Some(pkt) = decode_move_vehicle(b) else {
+        // `containsInvalidValues`: a vehicle frame that is not finite is a
+        // protocol break, and vanilla answers it with this key.
+        eprintln!("[spine] {} disconnected: malformed vehicle move", me.name);
+        play_disconnect_key(
+            &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            "multiplayer.disconnect.invalid_vehicle_movement",
+        );
+        return PlayPacketControl::Break;
+    };
+    step_live_vehicle(&me, &pkt);
     PlayPacketControl::Handled
 }
 

@@ -1,6 +1,6 @@
 fn play_c2s_keepalive(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacketControl {
     let me = Arc::clone(cx.me);
-    if !cx.keepalive.reply(Instant::now(), b) {
+    if !cx.keepalive.reply(b) {
         play_disconnect(
             &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
             "Timed out",

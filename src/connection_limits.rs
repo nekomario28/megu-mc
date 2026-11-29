@@ -1183,8 +1183,10 @@ pub(crate) fn within_broadcast_range(
 
 // ---------------------------------------------------------- play keepalive
 
-/// Vanilla 1.21.1 sends a keepalive every 15 seconds and expects the matching
-/// response within the same interval. This state is owned by one connection.
+/// Vanilla 1.21.1 sends a keepalive every 15 seconds and disconnects a
+/// connection whose challenge is still unanswered on the next pass of that
+/// cadence (`ServerCommonPacketListenerImpl.keepConnectionAlive`). This state is
+/// owned by one connection.
 pub(crate) const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1221,13 +1223,16 @@ impl KeepaliveState {
         KeepaliveAction::Send(id)
     }
 
-    pub(crate) fn reply(&mut self, now: Instant, payload: &[u8]) -> bool {
+    /// `handleKeepAlive` compares the echoed id and nothing else: a matching
+    /// answer clears the outstanding challenge however late it lands, and any
+    /// other answer (or an answer with no challenge outstanding) is the
+    /// timeout-level protocol break. There is no reply-age window — the
+    /// deadline lives in `tick`, which is `keepConnectionAlive`'s own pass.
+    pub(crate) fn reply(&mut self, payload: &[u8]) -> bool {
         let Ok(bytes) = <[u8; 8]>::try_from(payload) else {
             return false;
         };
-        if now.saturating_duration_since(self.last_sent) >= KEEPALIVE_INTERVAL
-            || self.pending != Some(i64::from_be_bytes(bytes))
-        {
+        if self.pending != Some(i64::from_be_bytes(bytes)) {
             return false;
         }
         self.pending = None;
@@ -1248,13 +1253,34 @@ mod keepalive_tests {
         assert_eq!(state.tick(sent, -9), KeepaliveAction::Send(-9));
         let reply = sent + Duration::from_secs(1);
         assert_eq!(state.tick(reply, 4), KeepaliveAction::Wait);
-        assert!(!state.reply(reply, &4i64.to_be_bytes()));
-        assert!(!state.reply(reply, &(-9i64).to_be_bytes()[..7]));
-        assert!(state.reply(reply, &(-9i64).to_be_bytes()));
+        assert!(!state.reply(&4i64.to_be_bytes()));
+        assert!(!state.reply(&(-9i64).to_be_bytes()[..7]));
+        assert!(state.reply(&(-9i64).to_be_bytes()));
         assert_eq!(
             state.tick(sent + KEEPALIVE_INTERVAL, 4),
             KeepaliveAction::Send(4)
         );
+    }
+
+    #[test]
+    fn late_reply_still_clears_the_challenge() {
+        // `handleKeepAlive` compares the echoed id and nothing else: an answer
+        // that lands past the 15 s cadence — a stalled or suspended client —
+        // still clears the outstanding challenge. Rejecting it by age was this
+        // server's own rule, and it turned a slow client into a `Timed out`
+        // disconnect the connection's own deadline had not reached yet.
+        let start = Instant::now();
+        let sent = start + KEEPALIVE_INTERVAL;
+        let mut state = KeepaliveState::new(start);
+        assert_eq!(state.tick(sent, 1), KeepaliveAction::Send(1));
+        let late = sent + KEEPALIVE_INTERVAL * 4;
+        assert!(
+            state.reply(&1i64.to_be_bytes()),
+            "a late answer is still the answer"
+        );
+        // Cleared, so the next cadence opens a fresh challenge instead of
+        // reading the connection as timed out.
+        assert_eq!(state.tick(late, 2), KeepaliveAction::Send(2));
     }
 
     #[test]
@@ -1270,7 +1296,6 @@ mod keepalive_tests {
             );
         }
         let deadline = sent + KEEPALIVE_INTERVAL;
-        assert!(!state.reply(deadline, &1i64.to_be_bytes()));
         assert_eq!(state.tick(deadline, 2), KeepaliveAction::TimedOut);
     }
 }
@@ -1283,16 +1308,50 @@ enum TeleportPhase {
     Sent,
 }
 
+/// `updateAwaitingTeleport`'s retry window: a movement frame reaching a
+/// connection whose teleport is still unconfirmed re-sends that teleport once
+/// the tick count is more than this many ticks past the last send. Vanilla
+/// compares with `bipush 20` and `if_icmple`, so the twenty-first tick is the
+/// first retry.
+pub(crate) const TELEPORT_RESEND_TICKS: i64 = 20;
+
+/// What one `accept_teleportation` means for the connection, mirroring
+/// `ServerGamePacketListenerImpl.handleAcceptTeleportPacket`: a stale id is
+/// ignored, the current id with a published position resyncs and unblocks
+/// movement, and the current id without one is a protocol break.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TeleportConfirm {
+    /// The current id and a position the client was told about: movement is
+    /// allowed again.
+    Accepted,
+    /// An id that is not the outstanding one; vanilla ignores it.
+    Ignored,
+    /// The current id, but no awaited position is on the wire behind it.
+    /// Vanilla disconnects with `multiplayer.disconnect.invalid_player_movement`.
+    InvalidMovement,
+}
+
 #[derive(Default)]
 pub(crate) struct TeleportSync {
     id: i32,
     phase: TeleportPhase,
+    /// `awaitingPositionFromClient`: the transform published with `id`. Set
+    /// when the teleport reaches the wire and held until the client confirms,
+    /// so `updateAwaitingTeleport` can re-send it verbatim.
+    awaited: Option<(f64, f64, f64)>,
+    /// `awaitingTeleportTime`: the server tick `id` was last published on.
+    awaited_tick: i64,
 }
 
 impl TeleportSync {
+    /// `teleport`'s id bump: `awaitingTeleport + 1`, wrapped to zero when the
+    /// increment reaches `i32::MAX` — so the maximum itself is never handed
+    /// out (`ldc 2147483647; if_icmpne`).
     pub(crate) fn begin(&mut self) -> i32 {
         self.id = (self.id + 1) % i32::MAX;
         self.phase = TeleportPhase::Preparing;
+        // A fresh id has no position behind it until `publish` puts one there.
+        self.awaited = None;
         self.id
     }
 
@@ -1300,18 +1359,43 @@ impl TeleportSync {
         self.phase == TeleportPhase::Preparing && self.id == id
     }
 
-    pub(crate) fn sent(&mut self) {
+    /// `awaitingPositionFromClient = new Vec3(x, y, z)` plus
+    /// `awaitingTeleportTime = tickCount`, the two fields vanilla writes
+    /// before it puts the packet on the wire.
+    pub(crate) fn publish(&mut self, at: (f64, f64, f64), tick: i64) {
         self.phase = TeleportPhase::Sent;
+        self.awaited = Some(at);
+        self.awaited_tick = tick;
     }
 
-    pub(crate) fn confirm(&mut self, id: i32) {
-        if self.phase == TeleportPhase::Sent && self.id == id {
-            self.phase = TeleportPhase::Idle;
+    /// `handleAcceptTeleportPacket`. `awaitingTeleport` keeps its id after a
+    /// confirm, so a repeated confirm of the same id is the "no awaited
+    /// position" case, not a stale one — the same shape vanilla reads.
+    pub(crate) fn confirm(&mut self, id: i32) -> TeleportConfirm {
+        if self.id != id {
+            return TeleportConfirm::Ignored;
         }
+        if self.phase != TeleportPhase::Sent || self.awaited.is_none() {
+            return TeleportConfirm::InvalidMovement;
+        }
+        self.phase = TeleportPhase::Idle;
+        self.awaited = None;
+        TeleportConfirm::Accepted
     }
 
     pub(crate) fn movement_allowed(&self) -> bool {
         self.phase == TeleportPhase::Idle
+    }
+
+    /// `updateAwaitingTeleport`'s first half: the transform to re-send when the
+    /// outstanding teleport has gone unconfirmed past the retry window. `None`
+    /// while nothing is awaiting or the window has not elapsed.
+    pub(crate) fn resend_due(&self, tick: i64) -> Option<(f64, f64, f64)> {
+        if self.phase != TeleportPhase::Sent {
+            return None;
+        }
+        let at = self.awaited?;
+        (tick.saturating_sub(self.awaited_tick) > TELEPORT_RESEND_TICKS).then_some(at)
     }
 }
 
@@ -1321,19 +1405,71 @@ fn teleport_only_accepts_the_current_sent_id() {
     let mut sync = TeleportSync::default();
     assert!(sync.movement_allowed());
     let first = sync.begin();
-    sync.sent();
+    sync.publish((0.5, 65.0, 0.5), 1);
     let current = sync.begin();
     assert_ne!(first, current);
     assert!(sync.preparing(current));
-    sync.confirm(current);
-    assert!(!sync.movement_allowed());
-    sync.sent();
-    sync.confirm(first);
-    assert!(!sync.movement_allowed());
-    sync.confirm(current);
-    assert!(sync.movement_allowed());
+    sync.publish((0.5, 65.0, 0.5), 2);
+    assert_eq!(sync.confirm(first), TeleportConfirm::Ignored);
+    assert!(
+        !sync.movement_allowed(),
+        "a stale teleport id must not unblock movement"
+    );
+    assert_eq!(sync.confirm(current), TeleportConfirm::Accepted);
+    assert!(sync.movement_allowed(), "the current sent id confirms");
     sync.id = i32::MAX - 1;
     assert_eq!(sync.begin(), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn teleport_confirm_without_an_awaited_position_is_invalid_movement() {
+    // Vanilla `handleAcceptTeleportPacket`: a matching id with
+    // `awaitingPositionFromClient == null` disconnects
+    // `multiplayer.disconnect.invalid_player_movement` instead of no-opping.
+    let mut sync = TeleportSync::default();
+    let initial = sync.id;
+    assert_eq!(
+        sync.confirm(initial),
+        TeleportConfirm::InvalidMovement,
+        "the initial awaitingTeleport has no position behind it"
+    );
+    let id = sync.begin();
+    assert_eq!(
+        sync.confirm(id),
+        TeleportConfirm::InvalidMovement,
+        "an id assigned before the position is published has no position yet"
+    );
+    sync.publish((0.5, 65.0, 0.5), 1);
+    assert_eq!(sync.confirm(id), TeleportConfirm::Accepted);
+    assert_eq!(
+        sync.confirm(id),
+        TeleportConfirm::InvalidMovement,
+        "a repeated confirm reuses the retained id with no awaited position"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn an_unconfirmed_teleport_is_resent_past_the_retry_window() {
+    // `updateAwaitingTeleport`: inside the window the frame is swallowed and
+    // nothing is re-sent; past it the same transform goes out again with a
+    // fresh id and the window restarts.
+    let mut sync = TeleportSync::default();
+    let at = (0.5, 65.0, 0.5);
+    let first = sync.begin();
+    sync.publish(at, 100);
+    assert_eq!(sync.resend_due(100), None);
+    assert_eq!(sync.resend_due(100 + TELEPORT_RESEND_TICKS), None);
+    assert_eq!(sync.resend_due(100 + TELEPORT_RESEND_TICKS + 1), Some(at));
+    let retry = sync.begin();
+    assert_ne!(retry, first, "the retry carries a fresh teleport id");
+    assert_eq!(sync.resend_due(121), None, "a fresh id starts a new window");
+    sync.publish(at, 121);
+    assert_eq!(sync.resend_due(121 + TELEPORT_RESEND_TICKS + 1), Some(at));
+    // A confirmed teleport is no longer awaiting anything.
+    assert_eq!(sync.confirm(retry), TeleportConfirm::Accepted);
+    assert_eq!(sync.resend_due(1000), None);
 }
 
 fn env_parse<T: std::str::FromStr>(name: &str) -> Option<T> {

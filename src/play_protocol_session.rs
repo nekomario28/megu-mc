@@ -1077,9 +1077,12 @@ fn run_play_session(session: PlaySession) {
         // visibility and every float-to-int conversion behind them.
         if !ingress_guard::valid_movement_frame(pid, &b) {
             eprintln!("[spine] {} disconnected: malformed movement frame", me.name);
-            play_disconnect(
+            // `handleMovePlayer` answers a bad frame with
+            // `multiplayer.disconnect.invalid_player_movement` — a translation
+            // key, so the client renders it in its own language.
+            play_disconnect_key(
                 &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
-                "Invalid move player packet received",
+                "multiplayer.disconnect.invalid_player_movement",
             );
             break 'conn;
         }

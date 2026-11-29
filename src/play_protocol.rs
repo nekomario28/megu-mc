@@ -7087,7 +7087,7 @@ fn config_next_frame(
             ConfigPoll::Serviced
         }
         0x04 => {
-            if link.keepalive.reply(received, &b) {
+            if link.keepalive.reply(&b) {
                 ConfigPoll::Serviced
             } else {
                 send_config_disconnect(s, compression, "Timed out");
@@ -12748,15 +12748,25 @@ fn teleport_in_dimension(
     send_prepared_teleport(sock, &mut teleport, (x, y, z, yaw, pitch), id);
 }
 
+/// The server tick, narrowed to the `i64` the teleport bookkeeping counts in
+/// (`awaitingTeleportTime` is an `int` in vanilla, and tick counts here never
+/// approach `i64::MAX`).
+fn server_tick() -> i64 {
+    i64::try_from(TICK.load(Ordering::Relaxed)).unwrap_or(i64::MAX)
+}
+
 fn send_prepared_teleport(
     sock: &mut TcpStream,
     teleport: &mut connection_limits::TeleportSync,
     (x, y, z, yaw, pitch): (f64, f64, f64, f32, f32),
     id: i32,
 ) {
-    if send_packet(sock, 0x40, teleport_pkt(x, y, z, yaw, pitch, i64::from(id))).is_ok() {
-        teleport.sent();
-    }
+    // Vanilla `teleport` publishes `awaitingPositionFromClient` and
+    // `awaitingTeleportTime` before the send, so a write that fails leaves the
+    // position awaiting rather than the connection stuck mid-prepare: the
+    // `updateAwaitingTeleport` retry is what recovers it.
+    teleport.publish((x, y, z), server_tick());
+    let _ = send_packet(sock, 0x40, teleport_pkt(x, y, z, yaw, pitch, i64::from(id)));
 }
 
 fn teleport_pkt(x: f64, y: f64, z: f64, yaw: f32, pitch: f32, tid: i64) -> Vec<u8> {
@@ -13057,6 +13067,13 @@ fn login_disconnect(s: &mut TcpStream, reason: &str) {
 /// Play-state Disconnect (0x1d); same delivery as the other clientbound packets.
 fn play_disconnect(s: &mut TcpStream, reason: &str) {
     let _ = send_packet(s, 0x1d, chat_nbt(reason));
+}
+
+/// Play-state Disconnect (0x1d) carrying a translation key instead of a literal
+/// string, the shape vanilla's protocol-reason disconnects use so the client
+/// renders them in its own language.
+fn play_disconnect_key(s: &mut TcpStream, key: &str) {
+    let _ = send_packet(s, 0x1d, translate_component_nbt(key));
 }
 
 fn disconnect_all_clients(reason: &str) {
@@ -22797,16 +22814,292 @@ mod p5c_live_tests {
         let second = sync.begin();
         assert_ne!(first, second);
         assert!(sync.preparing(second));
-        sync.sent();
-        sync.confirm(first);
+        sync.publish((0.5, 65.0, 0.5), 1);
+        assert_eq!(
+            sync.confirm(first),
+            connection_limits::TeleportConfirm::Ignored
+        );
         assert!(
             !sync.movement_allowed(),
             "a stale teleport id must not unblock movement"
         );
-        sync.confirm(second + 1);
-        assert!(!sync.movement_allowed(), "a wrong id must not confirm");
-        sync.confirm(second);
+        assert_eq!(
+            sync.confirm(second + 1),
+            connection_limits::TeleportConfirm::Ignored,
+            "a wrong id must not confirm"
+        );
+        assert!(!sync.movement_allowed());
+        assert_eq!(
+            sync.confirm(second),
+            connection_limits::TeleportConfirm::Accepted
+        );
         assert!(sync.movement_allowed(), "the current sent id confirms");
+    }
+
+    // ---------- vanilla move validation, driven through the real frames ----------
+
+    /// `ServerboundMovePlayerPacket.PosRot` (0x1b): three doubles, two floats,
+    /// then the on-ground flag.
+    fn move_pos_rot(x: f64, y: f64, z: f64, yaw: f32, pitch: f32, ground: bool) -> Vec<u8> {
+        let mut b = Vec::with_capacity(33);
+        for v in [x, y, z] {
+            b.extend_from_slice(&v.to_be_bytes());
+        }
+        for v in [yaw, pitch] {
+            b.extend_from_slice(&v.to_be_bytes());
+        }
+        b.push(u8::from(ground));
+        b
+    }
+
+    /// Drive one Play frame through the real handler with a fresh
+    /// per-connection session context.
+    fn dispatch_frame(me: &Arc<Client>, pid: i64, body: &[u8]) -> PlayPacketControl {
+        let now = Instant::now();
+        let mut retry_chunks = false;
+        let mut keepalive = connection_limits::KeepaliveState::new(now);
+        let mut keepalive_sent_at = None;
+        // The session loop hands the handler the connection's own view
+        // distance, so the test does the same.
+        let mut view = *me.view.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held_slot = 0i16;
+        let mut chat_throttle = connection_limits::ChatThrottle::new(now);
+        let mut move_guard = ingress_guard::MovementFloodGuard::new();
+        let mut cx = PlayPacketContext {
+            me,
+            retry_chunks: &mut retry_chunks,
+            keepalive: &mut keepalive,
+            keepalive_sent_at: &mut keepalive_sent_at,
+            view: &mut view,
+            held_slot: &mut held_slot,
+            chat_throttle: &mut chat_throttle,
+            move_guard: &mut move_guard,
+        };
+        match pid {
+            0x00 => play_c2s_teleport_confirm(&mut cx, body),
+            0x1a | 0x1b => play_c2s_player_movement(&mut cx, pid, body),
+            0x1e => play_c2s_move_vehicle(&mut cx, body),
+            other => panic!("unscripted frame 0x{other:x}"),
+        }
+    }
+
+    /// Everything the server has written to the peer so far. The short read
+    /// timeout makes "nothing was sent" a cheap assertion.
+    fn drain_frames(peer: &mut std::net::TcpStream) -> Vec<(i64, Vec<u8>)> {
+        peer.set_read_timeout(Some(Duration::from_millis(50))).ok();
+        let mut pending = Vec::new();
+        let mut buf = [0u8; 8192];
+        while let Ok(n) = peer.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            pending.extend_from_slice(&buf[..n]);
+        }
+        let mut out = Vec::new();
+        let mut s = &pending[..];
+        while !s.is_empty() {
+            let Some(len) = read_varint(&mut s) else { break };
+            let Ok(len) = usize::try_from(len) else {
+                break;
+            };
+            if s.len() < len {
+                break;
+            }
+            let mut frame = &s[..len];
+            s = &s[len..];
+            if let Some(id) = read_varint(&mut frame) {
+                out.push((id, frame.to_vec()));
+            }
+        }
+        out
+    }
+
+    /// `ClientboundPlayerPositionPacket`: three doubles, two floats, the
+    /// relative-flags byte, then the VarInt teleport id.
+    fn decode_player_position(body: &[u8]) -> Option<((f64, f64, f64), (f32, f32), u8, i64)> {
+        let mut s = body;
+        let mut d = [0f64; 3];
+        for v in &mut d {
+            *v = f64::from_be_bytes(s.get(..8)?.try_into().ok()?);
+            s = &s[8..];
+        }
+        let mut f = [0f32; 2];
+        for v in &mut f {
+            *v = f32::from_be_bytes(s.get(..4)?.try_into().ok()?);
+            s = &s[4..];
+        }
+        let relatives = *s.first()?;
+        s = &s[1..];
+        let id = read_varint(&mut s)?;
+        s.is_empty().then_some(((d[0], d[1], d[2]), (f[0], f[1]), relatives, id))
+    }
+
+    /// The translation key inside a Disconnect (0x1d) reason component.
+    fn disconnect_key(body: &[u8]) -> Option<String> {
+        let mut s = body;
+        let tag = crate::nbt::read_network_nbt(&mut s).ok()?;
+        tag.get("translate")
+            .and_then(nbt::Tag::string)
+            .and_then(|k| k.to_utf8().ok())
+    }
+
+    #[test]
+    fn p5c_live_teleport_confirm_without_an_awaited_position_disconnects() {
+        // `handleAcceptTeleportPacket`: an id that matches `awaitingTeleport`
+        // (0 on a fresh connection) with no awaited position behind it is a
+        // protocol break, and vanilla answers it with this translation key.
+        let (me, mut peer) = loopback_client("TeleportAck", 42410);
+        assert!(
+            me.teleport
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .movement_allowed(),
+            "a fresh connection has no outstanding teleport"
+        );
+        let mut body = Vec::new();
+        write_varint(&mut body, 0);
+        assert!(matches!(
+            dispatch_frame(&me, 0x00, &body),
+            PlayPacketControl::Break
+        ));
+        let (id, reason) = read_frame(&mut peer).expect("disconnect frame");
+        assert_eq!(id, 0x1d, "play Disconnect");
+        assert_eq!(
+            disconnect_key(&reason),
+            Some("multiplayer.disconnect.invalid_player_movement".to_string()),
+            "vanilla sends the translation key, not a literal"
+        );
+    }
+
+    #[test]
+    fn p5c_live_an_unconfirmed_teleport_is_resent_after_twenty_ticks() {
+        // `updateAwaitingTeleport`: while the client has not confirmed, every
+        // movement frame is thrown away, and once more than twenty ticks have
+        // passed since the send the same transform goes out again under a
+        // fresh id. Without the retry a lost confirm froze the player.
+        let (me, mut peer) = loopback_client("TeleportRetry", 42412);
+        let saved_tick = TICK.load(Ordering::Relaxed);
+        let at = (8.5, 80.0, 8.5);
+        let first = {
+            let mut sync = me.teleport.lock().unwrap_or_else(|e| e.into_inner());
+            let id = sync.begin();
+            sync.publish(at, i64::try_from(saved_tick).unwrap_or(i64::MAX));
+            id
+        };
+        *me.pos.lock().unwrap_or_else(|e| e.into_inner()) = (at.0, at.1, at.2, 30.0, -5.0, true);
+        let body = move_pos_rot(at.0, at.1, at.2, 30.0, -5.0, true);
+
+        // Inside the window the frame is dropped and nothing goes out.
+        TICK.store(saved_tick + 20, Ordering::Relaxed);
+        assert!(matches!(
+            dispatch_frame(&me, 0x1b, &body),
+            PlayPacketControl::Skip
+        ));
+        assert!(
+            drain_frames(&mut peer).is_empty(),
+            "no retry inside the twenty-tick window"
+        );
+        assert!(
+            !me.teleport
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .movement_allowed(),
+            "a discarded frame never confirms the teleport"
+        );
+
+        // Past it, the awaited transform is re-sent with a fresh id.
+        TICK.store(saved_tick + 21, Ordering::Relaxed);
+        assert!(matches!(
+            dispatch_frame(&me, 0x1b, &body),
+            PlayPacketControl::Skip
+        ));
+        let frames = drain_frames(&mut peer);
+        let retries: Vec<&(i64, Vec<u8>)> = frames.iter().filter(|(id, _)| *id == 0x40).collect();
+        assert_eq!(retries.len(), 1, "exactly one retry frame");
+        let (pos, rot, relatives, resent) =
+            decode_player_position(&retries[0].1).expect("vanilla player-position layout");
+        assert_eq!(pos, at, "the retry targets the awaited position");
+        assert_eq!(rot, (30.0, -5.0), "with the player's own rotation");
+        assert_eq!(relatives, 0, "no relative flags");
+        assert_ne!(resent, i64::from(first), "and a fresh teleport id");
+        TICK.store(saved_tick, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn p5c_live_a_vehicle_frame_with_non_finite_coordinates_disconnects() {
+        // `handleMoveVehicle` -> `containsInvalidValues`: a vehicle frame that
+        // is not finite is a protocol break with its own translation key.
+        let (me, mut peer) = loopback_client("BadVehicle", 42414);
+        let mut body = Vec::with_capacity(32);
+        for v in [0.5f64, f64::NAN, 0.5] {
+            body.extend_from_slice(&v.to_be_bytes());
+        }
+        for v in [0.0f32, 0.0] {
+            body.extend_from_slice(&v.to_be_bytes());
+        }
+        assert!(matches!(
+            dispatch_frame(&me, 0x1e, &body),
+            PlayPacketControl::Break
+        ));
+        let (id, reason) = read_frame(&mut peer).expect("disconnect frame");
+        assert_eq!(id, 0x1d, "play Disconnect");
+        assert_eq!(
+            disconnect_key(&reason),
+            Some("multiplayer.disconnect.invalid_vehicle_movement".to_string()),
+        );
+    }
+
+    #[test]
+    fn p5c_live_a_passenger_frame_keeps_the_seat_position() {
+        // Vanilla `handleMovePlayer`: a passenger's position is owned by
+        // `Entity.positionRider`, so the frame only turns the head — and is
+        // never measured against the foot allowance, however far the seat has
+        // travelled from where the packet claims to be.
+        crate::test_support::require_vanilla_data();
+        let _guard = world_guard();
+        let (me, mut peer) = loopback_client("VanillaRider", 42413);
+        // A one-chunk window whose whole 3x3 ring this client already holds, so
+        // the frame's chunk pump finds nothing to stream and the assertion
+        // measures the seat rule alone.
+        *me.view.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        {
+            let mut sent = me.chunks.lock().unwrap_or_else(|e| e.into_inner());
+            for cx in -1..=1 {
+                for cz in -1..=1 {
+                    sent.insert((cx, cz));
+                }
+            }
+        }
+        let seat = (8.5, 80.35, 8.5);
+        let boat = NEXT_EID.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut live = mounts().lock().unwrap_or_else(|e| e.into_inner());
+            live.registry
+                .register_vehicle(boat, VehicleKind::Boat, [seat.0, 80.0, seat.2]);
+            live.registry.mount(boat, me.eid).expect("one free seat");
+        }
+        *me.pos.lock().unwrap_or_else(|e| e.into_inner()) = (seat.0, seat.1, seat.2, 0.0, 0.0, true);
+        let claim = (seat.0 + 3.0, seat.1, seat.2 - 2.0);
+        let body = move_pos_rot(claim.0, claim.1, claim.2, 90.0, 12.0, false);
+        assert!(matches!(
+            dispatch_frame(&me, 0x1b, &body),
+            PlayPacketControl::Handled
+        ));
+        let corrections: Vec<i64> = drain_frames(&mut peer)
+            .into_iter()
+            .filter(|(id, _)| *id == 0x40)
+            .map(|(id, _)| id)
+            .collect();
+        assert!(
+            corrections.is_empty(),
+            "a passenger must never be corrected for following its seat"
+        );
+        assert_eq!(
+            *me.pos.lock().unwrap_or_else(|e| e.into_inner()),
+            (seat.0, seat.1, seat.2, 90.0, 12.0, true),
+            "the seat owns the position; the packet owns the look"
+        );
+        live_mount_forget(me.eid);
     }
 
     #[test]
