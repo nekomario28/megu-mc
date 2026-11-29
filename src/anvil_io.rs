@@ -26,12 +26,31 @@ const ANVIL_CHUNK_NBT_BUDGET: usize = 64 << 20;
 const ANVIL_LEVEL_NBT_BUDGET: usize = 256 << 20;
 
 // Vanilla's `RegionFileVersion` type 4 wraps a slot in `lz4-java`'s
-// `LZ4BlockOutputStream`: the 8-byte `LZ4Block` magic, a 1-byte token, the LE
-// compressed length, the LE original length, an LE XXH32 trailer (seed
-// `0x9747B28C`), then the LZ4 block itself. The block decoder is
-// `megu_core::lz4`; only this framing lives here.
+// `LZ4BlockOutputStream` / `LZ4BlockInputStream` (`RegionFileVersion.<clinit>`
+// registers id 4 with those two wrappers). The stream is a *sequence* of
+// self-delimiting blocks: every one carries its own 21-byte header — the
+// 8-byte `LZ4Block` magic, a 1-byte `method | block-size-exponent` token, the
+// LE compressed length, the LE original length and the LE XXH32 of the
+// *uncompressed* block (lz4-java's `DEFAULT_SEED`) — and the whole stream ends
+// with one empty header (both lengths zero, checksum zero) that
+// `LZ4BlockOutputStream.finish()` appends. A chunk under 64 KiB is one block;
+// a larger one is several. The block codec is `megu_core::lz4`; only this
+// framing lives here.
 const ANVIL_LZ4_MAGIC: [u8; 8] = *b"LZ4Block";
 const ANVIL_LZ4_HEADER_LEN: usize = 21;
+/// lz4-java's default block size: `LZ4BlockOutputStream(OutputStream)` uses
+/// `1 << 16`, so one header covers at most 64 KiB of uncompressed input.
+const ANVIL_LZ4_BLOCK_SIZE: usize = 64 << 10;
+/// The token's low nibble is the block-size exponent (`10 + nibble`); 6 is
+/// `1 << 16`, which is what every slot a 1.21.1 server writes carries.
+const ANVIL_LZ4_TOKEN_LEVEL: u8 = 6;
+/// The token's high nibble: the block is stored verbatim (it did not shrink).
+const ANVIL_LZ4_METHOD_RAW: u8 = 0x10;
+/// The token's high nibble: the block is LZ4 compressed.
+const ANVIL_LZ4_METHOD_LZ4: u8 = 0x20;
+/// lz4-java's `DEFAULT_SEED`, the seed of the per-block XXH32 trailer that
+/// `LZ4BlockInputStream` verifies (`XXHashFactory.newStreamingHash32(...)`).
+const ANVIL_LZ4_CHECK_SEED: u32 = 0x9747_b28c;
 
 // The Anvil writers use fixed sibling staging names (`.tmp`, `_new`, `_old`).
 // Keep each read/merge/write and level.dat rotation indivisible within this
@@ -465,68 +484,180 @@ fn anvil_decompress(compression: u8, payload: &[u8]) -> Result<Vec<u8>, String> 
 
 /// Decompress one `LZ4Block`-framed (type 4) chunk payload, failing closed.
 ///
-/// The declared original length is checked against `ANVIL_CHUNK_NBT_BUDGET`
-/// before anything is allocated, and the same number is the cap handed to
-/// `megu_core::lz4`, so a crafted token cannot amplify past the budget. Bytes
-/// 1..9 (the lz4-java token) and 17..21 (its XXH32 trailer) are framing the
-/// block decoder does not need: the LZ4 decode plus the exact-length check is
-/// the integrity gate, and enforcing a trailer whose seed cannot be confirmed
-/// from the file would reject valid vanilla chunks.
+/// Walks the stream one 21-byte header at a time, so a chunk that spans several
+/// 64 KiB blocks decodes block by block and stops at the empty terminator
+/// header `LZ4BlockOutputStream.finish()` appends — exactly what
+/// `LZ4BlockInputStream.refill` does. Every declared length is checked against
+/// the remaining budget and against the bytes actually present *before*
+/// allocation, and each block's XXH32 trailer must match the block it guards:
+/// vanilla's reader verifies the same value and fails the chunk on a mismatch,
+/// so a slot this codec accepts is a slot vanilla accepts.
 fn anvil_lz4_decompress(payload: &[u8]) -> Result<Vec<u8>, String> {
-    let header = payload
-        .get(..ANVIL_LZ4_HEADER_LEN)
-        .ok_or_else(|| format!("truncated LZ4 chunk payload: {} bytes", payload.len()))?;
-    if header.get(..8) != Some(ANVIL_LZ4_MAGIC.as_slice()) {
-        return Err("LZ4 chunk payload lacks the LZ4Block magic".to_string());
-    }
-    let compressed_len =
-        u32::from_le_bytes([header[9], header[10], header[11], header[12]]) as usize;
-    let original_len =
-        u32::from_le_bytes([header[13], header[14], header[15], header[16]]) as usize;
-    if original_len > ANVIL_CHUNK_NBT_BUDGET {
-        return Err(format!(
-            "LZ4 chunk declares {original_len} bytes, over the {ANVIL_CHUNK_NBT_BUDGET}-byte budget"
-        ));
-    }
-    let body = &payload[ANVIL_LZ4_HEADER_LEN..];
-    // Vanilla 1.21.1 writes one LZ4 block per chunk, so the header length
-    // delimits it. A stream that instead carries lz4-java's per-block length
-    // prefixes is accepted too (the 64 KiB block size makes multi-block
-    // payloads legal); both arms end in a strict total-length comparison.
-    let single = body.get(..compressed_len).map_or_else(
-        || {
-            Err(format!(
-                "LZ4 chunk header declares {compressed_len} compressed bytes, {} present",
+    let mut out = Vec::new();
+    let mut rest = payload;
+    while !rest.is_empty() {
+        let header = rest
+            .get(..ANVIL_LZ4_HEADER_LEN)
+            .ok_or_else(|| format!("truncated LZ4 block header: {} bytes left", rest.len()))?;
+        if header.get(..8) != Some(ANVIL_LZ4_MAGIC.as_slice()) {
+            return Err("LZ4 chunk payload lacks the LZ4Block magic".to_string());
+        }
+        let method = header[8] & 0xf0;
+        let compressed_len =
+            u32::from_le_bytes([header[9], header[10], header[11], header[12]]) as usize;
+        let original_len =
+            u32::from_le_bytes([header[13], header[14], header[15], header[16]]) as usize;
+        let check = u32::from_le_bytes([header[17], header[18], header[19], header[20]]);
+        // The terminator: `finish()` writes zero lengths and a zero checksum.
+        if original_len == 0 && compressed_len == 0 {
+            if check != 0 {
+                return Err("LZ4 stream terminator carries a checksum".to_string());
+            }
+            return Ok(out);
+        }
+        if !matches!(method, ANVIL_LZ4_METHOD_RAW | ANVIL_LZ4_METHOD_LZ4) {
+            return Err(format!(
+                "LZ4 block declares unknown compression method {method:#04x}"
+            ));
+        }
+        if original_len > ANVIL_LZ4_BLOCK_SIZE {
+            return Err(format!(
+                "LZ4 block declares {original_len} bytes, over the {ANVIL_LZ4_BLOCK_SIZE}-byte block size"
+            ));
+        }
+        if out.len().saturating_add(original_len) > ANVIL_CHUNK_NBT_BUDGET {
+            return Err("chunk NBT exceeds size budget".to_string());
+        }
+        let body = &rest[ANVIL_LZ4_HEADER_LEN..];
+        let block = body.get(..compressed_len).ok_or_else(|| {
+            format!(
+                "LZ4 block declares {compressed_len} compressed bytes, {} present",
                 body.len()
-            ))
-        },
-        |block| {
+            )
+        })?;
+        let block_out = if method == ANVIL_LZ4_METHOD_RAW {
+            // A raw block is stored verbatim, so its lengths must agree.
+            if compressed_len != original_len {
+                return Err("raw LZ4 block lengths disagree".to_string());
+            }
+            block.to_vec()
+        } else {
             megu_core::lz4::decompress_block_exact(block, original_len)
-                .map_err(|e| format!("invalid LZ4 chunk block: {e}"))
-        },
-    );
-    match single {
-        Ok(out) => Ok(out),
-        Err(single_error) => anvil_lz4_block_stream(body, original_len).ok_or(single_error),
+                .map_err(|e| format!("invalid LZ4 chunk block: {e}"))?
+        };
+        if anvil_lz4_check(&block_out) != check {
+            return Err("LZ4 block checksum mismatch".to_string());
+        }
+        out.extend_from_slice(&block_out);
+        rest = &body[compressed_len..];
     }
+    // `LZ4BlockInputStream` is built with `stopOnEmptyBlock`, so a payload that
+    // stops between blocks is a truncated stream, never a clean end.
+    Err(format!(
+        "LZ4 stream ends without its empty terminator block ({} bytes decoded)",
+        out.len()
+    ))
 }
 
-/// The `len | block` framing lz4-java's block stream uses when one chunk spans
-/// several 64 KiB blocks: every block is length-prefixed in the LE original
-/// block size, and the concatenation must be exactly `original_len` bytes.
-fn anvil_lz4_block_stream(body: &[u8], original_len: usize) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(original_len.min(ANVIL_CHUNK_NBT_BUDGET));
-    let mut rest = body;
-    while !rest.is_empty() {
-        let prefix = rest.get(..4)?;
-        let block_len = u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]) as usize;
-        let block = rest.get(4..4usize.checked_add(block_len)?)?;
-        let remaining = original_len.checked_sub(out.len())?;
-        let block_out = megu_core::lz4::decompress_block(block, remaining).ok()?;
-        out.extend_from_slice(&block_out);
-        rest = &rest[4 + block_len..];
+/// Encode one chunk payload as an `LZ4Block` stream: one 21-byte header per
+/// 64 KiB of uncompressed input, then the empty terminator header. The write
+/// lane re-encodes a read slot as deflate (`anvil_writable_compression`), but
+/// decoding and encoding have to agree byte for byte or a round-trip through
+/// an LZ4 slot is impossible.
+fn anvil_lz4_compress(nbt: &[u8]) -> Vec<u8> {
+    let blocks = nbt.len().div_ceil(ANVIL_LZ4_BLOCK_SIZE);
+    let mut out = Vec::with_capacity(nbt.len() + (blocks + 1) * ANVIL_LZ4_HEADER_LEN);
+    for block in nbt.chunks(ANVIL_LZ4_BLOCK_SIZE) {
+        let packed = megu_core::lz4::compress_block(block);
+        // lz4-java stores a block raw whenever compressing it did not shrink
+        // it, so the decoder's `compressed_len != original_len` rule holds.
+        let (method, body) = if packed.len() < block.len() {
+            (ANVIL_LZ4_METHOD_LZ4, packed.as_slice())
+        } else {
+            (ANVIL_LZ4_METHOD_RAW, block)
+        };
+        out.extend_from_slice(&ANVIL_LZ4_MAGIC);
+        out.push(method | ANVIL_LZ4_TOKEN_LEVEL);
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(block.len() as u32).to_le_bytes());
+        out.extend_from_slice(&anvil_lz4_check(block).to_le_bytes());
+        out.extend_from_slice(body);
     }
-    (out.len() == original_len).then_some(out)
+    out.extend_from_slice(&ANVIL_LZ4_MAGIC);
+    out.push(ANVIL_LZ4_METHOD_RAW | ANVIL_LZ4_TOKEN_LEVEL);
+    out.extend_from_slice(&[0u8; 12]);
+    out
+}
+
+/// The per-block XXH32 trailer: lz4-java hashes the *uncompressed* block with
+/// `DEFAULT_SEED`, and `LZ4BlockInputStream` rejects a block whose trailer
+/// disagrees with what it inflated.
+///
+/// The trailer is the hash through lz4-java's `StreamingXXHash32.asChecksum()`
+/// adapter, whose `getValue()` returns `getValue() & 0x0FFFFFFF` — the writer and
+/// the reader both go through it, so the top four bits of the hash never reach
+/// the file and masking here is what makes a written slot readable by vanilla.
+fn anvil_lz4_check(block: &[u8]) -> u32 {
+    anvil_xxh32(block, ANVIL_LZ4_CHECK_SEED) & 0x0fff_ffff
+}
+
+/// XXH32 (32-bit XXHash), the checksum lz4-java's block stream carries per
+/// block. Kept local because this framing is its only consumer in the tree:
+/// [`anvil_lz4_check`] is the trailer, `megu_core` owns the block codec itself.
+fn anvil_xxh32(bytes: &[u8], seed: u32) -> u32 {
+    const P1: u32 = 0x9E37_79B1;
+    const P2: u32 = 0x85EB_CA77;
+    const P3: u32 = 0xC2B2_AE3D;
+    const P4: u32 = 0x27D4_EB2F;
+    const P5: u32 = 0x1656_67B1;
+    let lane =
+        |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+    let mut at = 0usize;
+    let mut hash = if bytes.len() >= 16 {
+        let mut acc = [
+            seed.wrapping_add(P1).wrapping_add(P2),
+            seed.wrapping_add(P2),
+            seed,
+            seed.wrapping_sub(P1),
+        ];
+        while at + 16 <= bytes.len() {
+            for (nth, a) in acc.iter_mut().enumerate() {
+                *a = a
+                    .wrapping_add(lane(at + nth * 4).wrapping_mul(P2))
+                    .rotate_left(13)
+                    .wrapping_mul(P1);
+            }
+            at += 16;
+        }
+        acc[0]
+            .rotate_left(1)
+            .wrapping_add(acc[1].rotate_left(7))
+            .wrapping_add(acc[2].rotate_left(12))
+            .wrapping_add(acc[3].rotate_left(18))
+    } else {
+        seed.wrapping_add(P5)
+    };
+    hash = hash.wrapping_add(bytes.len() as u32);
+    while at + 4 <= bytes.len() {
+        hash = hash
+            .wrapping_add(lane(at).wrapping_mul(P3))
+            .rotate_left(17)
+            .wrapping_mul(P4);
+        at += 4;
+    }
+    while at < bytes.len() {
+        hash = hash
+            .wrapping_add(u32::from(bytes[at]).wrapping_mul(P5))
+            .rotate_left(11)
+            .wrapping_mul(P1);
+        at += 1;
+    }
+    hash ^= hash >> 15;
+    hash = hash.wrapping_mul(P2);
+    hash ^= hash >> 13;
+    hash = hash.wrapping_mul(P3);
+    hash ^= hash >> 16;
+    hash
 }
 
 fn anvil_compress(compression: u8, nbt: &[u8]) -> Result<Vec<u8>, String> {
@@ -544,11 +675,7 @@ fn anvil_compress(compression: u8, nbt: &[u8]) -> Result<Vec<u8>, String> {
                 .map_err(|e| format!("zlib chunk encode failed: {e}"))
         }
         3 => Ok(nbt.to_vec()),
-        4 => Err(
-            "LZ4 chunk compression is read-only: an LZ4Block stream this codec cannot \
-             checksum would be unreadable to vanilla, so the record is re-encoded as deflate"
-                .to_string(),
-        ),
+        4 => Ok(anvil_lz4_compress(nbt)),
         127 => Err(
             "chunk uses custom compression (type 127), which this codec cannot encode".to_string(),
         ),
@@ -557,9 +684,15 @@ fn anvil_compress(compression: u8, nbt: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 /// The compression flavour a region record is *written* with: a chunk read from
-/// an LZ4 slot is re-encoded as deflate. Vanilla inflates either, and a
-/// re-encoded payload always loads, while an LZ4Block stream whose XXH32
-/// trailer this codec cannot reproduce would be a chunk vanilla rejects.
+/// an LZ4 slot is re-encoded as deflate.
+///
+/// Vanilla never carries a slot's previous flavour forward — `RegionFile`'s
+/// `ChunkBuffer` ctor writes `RegionFileVersion.getSelected().getId()` as the
+/// version byte of every slot it stores — so the written flavour is the
+/// configured one, and this codec's configuration is deflate. Deflate also
+/// keeps the external-chunk path (`> 255` sectors) available, whose stub
+/// carries the same selected id. `anvil_compress` still encodes a faithful
+/// type-4 stream, so an LZ4 round-trip is available to the codec.
 #[cfg(test)]
 fn anvil_writable_compression(compression: u8) -> u8 {
     if compression == 4 {
@@ -2187,6 +2320,11 @@ struct AnvilImportReport {
     /// The projection resolves UUID/equipment/passenger identity; the verbatim tag is kept
     /// so unsupported mob-specific fields survive the round trip.
     entities: Vec<(DimId, EntityPersistRecord, AnvilNbt)>,
+    /// `(dimension, cx, cz)` of every entity chunk slot the import read, with or
+    /// without a decodable entity. The export pass clears a slot in this set once
+    /// its entity list has emptied, which is what stops a dead mob's record from
+    /// being copied through and resurrected.
+    entity_chunks: Vec<(DimId, i32, i32)>,
     /// One `data/` lane per dimension, keyed by the canonical dimension id: the
     /// documents that passed the strict `SavedData` envelope plus the ones this
     /// codec refused, whose bytes are kept verbatim. Vanilla keeps one
@@ -2275,8 +2413,10 @@ fn anvil_import_region_dir(
 }
 
 /// Import every entity chunk in one vanilla `entities` region directory. Entity chunks
-/// use the ordinary Anvil region envelope but carry an `Entities` list rather than chunk
-/// sections. Unsupported entity-specific keys stay in the raw tag next to the projection.
+/// use the ordinary Anvil region envelope but carry a `Position`, an `Entities` list and
+/// no chunk sections. Unsupported entity-specific keys stay in the raw tag next to the
+/// projection, and each present slot is remembered so the export pass can clear it once
+/// its last entity goes.
 fn anvil_import_entity_dir(
     dir: &std::path::Path,
     dim: DimId,
@@ -2299,6 +2439,31 @@ fn anvil_import_entity_dir(
                 .map(|e| format!("{}: {e}", file.display())),
         );
         for (&slot, record) in &region.chunks {
+            report.entity_chunks.push((dim, slot.0, slot.1));
+            // Vanilla's `EntityStorage.readChunkPos` cross-checks the slot against
+            // the chunk it names and reports a save that mis-filed it. Both
+            // outcomes are diagnostics there (`Failed to parse chunk {} position
+            // info`, `Chunk file at {} is in the wrong location`), and the
+            // entities still load, so neither costs this import a mob.
+            match anvil_entity_chunk_position(&record.nbt) {
+                Some(pos) if pos == slot => {}
+                Some(pos) => report.chunk_errors.push(format!(
+                    "{} ({},{}): entity chunk is in the wrong location: slot holds ({},{}), Position says ({},{})",
+                    file.display(),
+                    slot.0,
+                    slot.1,
+                    slot.0,
+                    slot.1,
+                    pos.0,
+                    pos.1
+                )),
+                None => report.chunk_errors.push(format!(
+                    "{} ({},{}): entity chunk carries no usable Position int array",
+                    file.display(),
+                    slot.0,
+                    slot.1
+                )),
+            }
             let Some(AnvilNbt::List(_, entities)) = record.nbt.get("Entities") else {
                 continue;
             };
@@ -3025,6 +3190,19 @@ fn apply_anvil_import(report: &AnvilImportReport) {
             entities.insert((*dim, record.uuid), tag.clone());
         }
     }
+    // The chunk positions those records came from, so the export pass can tell an
+    // emptied entity chunk (clear its slot) from a chunk it never read (copy
+    // through).
+    {
+        let mut chunks = anvil_lock(anvil_entity_chunks());
+        chunks.clear();
+        for &key in &report.entity_chunks {
+            if chunks.len() >= ANVIL_MAX_ENTITY_CHUNKS {
+                break;
+            }
+            chunks.insert(key);
+        }
+    }
 }
 
 /// One path segment safe to splice into a world-relative export path: no
@@ -3519,10 +3697,10 @@ fn anvil_export_block_entities(dim: DimId, cx: i32, cz: i32) -> Vec<AnvilNbt> {
 // Vanilla keeps entities out of the chunk records: every mob, item and vehicle
 // lives in its own region tree (`<world>/entities`, `DIM-1/entities`,
 // `DIM1/entities`, `dimensions/<ns>/<path>/entities`) as chunk-shaped slots of
-// `{DataVersion, Entities}` where each list entry is a whole `Entity#save`
-// compound. `anvil_import_entity_dir` already decodes those slots, but nothing
-// wrote them back, so a save produced a directory whose terrain and block
-// entities were current and whose mobs were simply gone.
+// `{DataVersion, Entities, Position}` where each list entry is a whole
+// `Entity#save` compound. `anvil_import_entity_dir` already decodes those slots,
+// but nothing wrote them back, so a save produced a directory whose terrain and
+// block entities were current and whose mobs were simply gone.
 //
 // The store keeps the *verbatim* compound an import read, keyed by dimension and
 // UUID. `EntityPersistRecord` models the fields the simulator consumes; a
@@ -3538,6 +3716,17 @@ fn anvil_entities() -> &'static LockedMap<(DimId, [u8; 16]), AnvilNbt> {
 /// Bound on retained entity records: a real world carries one per entity and the
 /// cap only trims repeated hostile imports from growing the map without limit.
 const ANVIL_MAX_ENTITY_RECORDS: usize = 65_536;
+
+/// Entity chunk positions this process has loaded or stored, keyed by dimension:
+/// the mirror of vanilla's `EntityStorage.emptyChunks`. It is what lets a save
+/// distinguish "this chunk holds no entity any more, clear its slot" from "this
+/// directory holds a chunk no pass of ours ever read, copy it through".
+static ANVIL_ENTITY_CHUNKS: OnceLock<Mutex<HashSet<(DimId, i32, i32)>>> = OnceLock::new();
+fn anvil_entity_chunks() -> &'static Mutex<HashSet<(DimId, i32, i32)>> {
+    ANVIL_ENTITY_CHUNKS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+/// Bound on remembered entity chunks, for the same reason as the record cap.
+const ANVIL_MAX_ENTITY_CHUNKS: usize = 1 << 16;
 
 /// The chunk an entity compound's `Pos` places it in — `ChunkPos.containing`:
 /// `Mth.floor(coord) >> 4`, so a negative coordinate floors into its own chunk
@@ -3557,6 +3746,18 @@ fn anvil_position_component(t: &AnvilNbt) -> Option<f64> {
     match t {
         AnvilNbt::Double(v) => Some(f64::from_bits(*v)),
         AnvilNbt::Float(v) => Some(f64::from(f32::from_bits(*v))),
+        _ => None,
+    }
+}
+
+/// The chunk an entity region slot *claims* to hold: vanilla's
+/// `EntityStorage.readChunkPos` reads the root `Position` IntArray as
+/// `new ChunkPos(arr[0], arr[1])`. A missing key, a wrong tag type or a short
+/// array all fail there (empty array -> the index read throws), so `None` is the
+/// same "no usable position" answer; extra entries are ignored.
+fn anvil_entity_chunk_position(tag: &AnvilNbt) -> Option<(i32, i32)> {
+    match tag.get("Position")? {
+        AnvilNbt::IntArray(values) if values.len() >= 2 => Some((values[0], values[1])),
         _ => None,
     }
 }
@@ -3638,12 +3839,20 @@ fn anvil_export_entities() -> Vec<(DimId, AnvilNbt)> {
 }
 
 /// Write the `entities/` tree for a world directory: one `r.<rx>.<rz>.mca` per
-/// touched region, every slot `{DataVersion, Entities}` — the record shape
-/// vanilla's `EntityStorage` writes and reads. Region files are merged, never
-/// replaced: a slot this pass holds no record for is copied through as its raw
-/// sector run by the updater, so entity chunks the codec never decoded (a mod's,
-/// a future release's) survive a save, and an entity aiming at a directory that
-/// already holds a world never deletes what is in it.
+/// touched region, every slot `{DataVersion, Entities, Position}` — the record
+/// shape vanilla's `EntityStorage.storeEntities` writes and `loadEntities` reads.
+///
+/// Two mutations happen per region, exactly as vanilla's save does them. A chunk
+/// with entities is re-encoded with its `Position` (`writeChunkPos`), and a chunk
+/// this process knows (an import read it, or a previous save wrote it) that has
+/// no entity left is *cleared*: `storeEntities` writes `null` for an empty
+/// `ChunkEntities`, `RegionFileStorage.write(pos, null)` calls
+/// `RegionFile.clear(pos)`, and the slot's location entry is zeroed. Leaving the
+/// old payload in place resurrects every mob the world already lost. A slot in
+/// neither set is copied through as its raw sector run, so entity chunks the
+/// codec never decoded (a mod's, a future release's) survive a save, and an
+/// export aimed at a directory that already holds a world never deletes what is
+/// in it.
 ///
 /// The caller must already hold `anvil_save_transaction_lock`: the write reuses
 /// the fixed `.tmp`/`_new`/`_old` staging names every region writer in this file
@@ -3675,19 +3884,40 @@ fn anvil_write_entity_regions(
             .or_default()
             .push(tag);
     }
+    // Every chunk this process has seen is a candidate for the clear half: one
+    // that took part above writes its entities, one that did not is empty now.
+    // Only the known positions are ever cleared — a slot belonging to a chunk no
+    // pass of ours read is not ours to delete.
+    let known: Vec<(DimId, i32, i32)> = anvil_lock(anvil_entity_chunks()).iter().copied().collect();
+    let mut known_by_region: std::collections::BTreeMap<(DimId, i32, i32), HashSet<(i32, i32)>> =
+        Default::default();
+    for (dim, cx, cz) in known {
+        if anvil_dim_entity_dir(dim).is_none() {
+            continue;
+        }
+        by_region
+            .entry((dim, cx.div_euclid(32), cz.div_euclid(32)))
+            .or_default();
+        known_by_region
+            .entry((dim, cx.div_euclid(32), cz.div_euclid(32)))
+            .or_default()
+            .insert((cx, cz));
+    }
     let timestamp = (border_now_ms() / 1000).min(u64::from(u32::MAX)) as u32;
     let mut files = 0usize;
     let mut records = 0usize;
+    let mut stored: HashSet<(DimId, i32, i32)> = HashSet::new();
     for ((dim, rx, rz), chunks) in by_region {
         let Some(rel) = anvil_dim_entity_dir(dim) else {
             continue;
         };
         let dir = out_dir.join(rel);
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         let mut updates: HashMap<(i32, i32), AnvilChunkRecord> = HashMap::new();
+        let mut present: HashSet<(i32, i32)> = HashSet::new();
         for ((cx, cz), entities) in chunks {
+            present.insert((cx, cz));
             records += entities.len();
+            stored.insert((dim, cx, cz));
             updates.insert(
                 (cx, cz),
                 AnvilChunkRecord {
@@ -3696,16 +3926,125 @@ fn anvil_write_entity_regions(
                     nbt: anvil_obj(&[
                         ("DataVersion", AnvilNbt::Int(data_version)),
                         ("Entities", anvil_list(entities)),
+                        // `EntityStorage.writeChunkPos`: the slot names the chunk
+                        // it holds, so a reader can reject a mis-filed save.
+                        ("Position", AnvilNbt::IntArray(vec![cx, cz])),
                     ]),
                 },
             );
         }
+        let cleared: HashSet<(i32, i32)> = known_by_region
+            .get(&(dim, rx, rz))
+            .map(|known| known.difference(&present).copied().collect())
+            .unwrap_or_default();
         let path = dir.join(format!("r.{rx}.{rz}.mca"));
         let (existing, _on_disk) = read_region_file_selected(&path, &HashSet::new())?;
-        update_region_file_raw_with_existing(&path, &updates, existing.as_deref())?;
+        // A region with nothing to write and nothing to clear on disk stays
+        // untouched, so a save never materializes an `entities/` file for a
+        // region whose chunks are all already absent.
+        if updates.is_empty()
+            && !anvil_entity_region_clears_disk_slot(existing.as_deref(), &cleared, &path)?
+        {
+            continue;
+        }
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        anvil_merge_entity_region(&path, &updates, &cleared, timestamp, existing.as_deref())?;
         files += 1;
     }
+    // A chunk that was written with entities is worth clearing once its last one
+    // goes, so the set keeps it; a chunk that was cleared stays known for the
+    // same reason. The cap is the only bound a long-lived process needs.
+    {
+        let mut chunks = anvil_lock(anvil_entity_chunks());
+        for key in stored {
+            if chunks.len() >= ANVIL_MAX_ENTITY_CHUNKS {
+                break;
+            }
+            chunks.insert(key);
+        }
+    }
     Ok((files, records))
+}
+
+/// Whether any chunk in `clear` still holds a populated slot on disk. The slot
+/// index is `(cx & 31) + (cz & 31) * 32`, the same `ChunkPos` packing
+/// `anvil_merge_entity_region` walks, and the bitmask is the euclidean modulo
+/// for a negative coordinate too.
+fn anvil_entity_region_clears_disk_slot(
+    existing: Option<&[u8]>,
+    clear: &HashSet<(i32, i32)>,
+    path: &std::path::Path,
+) -> Result<bool, String> {
+    let Some(file) = existing else {
+        return Ok(false);
+    };
+    for &(cx, cz) in clear {
+        let slot = ((cx & 31) + (cz & 31) * 32) as usize;
+        if anvil_region_run(file, slot, path)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Merge one entity region file: `updates` are re-encoded records, `clear` are
+/// the chunks that hold no entity any more, and every other populated slot is
+/// copied through as its original sector run.
+///
+/// The clear half is `RegionFile.clear` in file form — the location entry goes
+/// back to zero so nothing can read the old payload again, the timestamp entry
+/// is stamped exactly as `clear` stamps it, and the payload's sectors are simply
+/// not copied. A slot that is already empty keeps its timestamp: `clear` returns
+/// before it writes anything when the offset is zero.
+fn anvil_merge_entity_region(
+    path: &std::path::Path,
+    updates: &HashMap<(i32, i32), AnvilChunkRecord>,
+    clear: &HashSet<(i32, i32)>,
+    timestamp: u32,
+    existing: Option<&[u8]>,
+) -> Result<(), String> {
+    let (rx, rz) = anvil_region_coords(path)?;
+    let mut locations = [0u8; ANVIL_SECTOR];
+    let mut timestamps = [0u8; ANVIL_SECTOR];
+    let mut body = Vec::new();
+    let source_timestamps = existing.map(|file| &file[ANVIL_SECTOR..2 * ANVIL_SECTOR]);
+    for slot in 0..1024usize {
+        let cx = rx * 32 + (slot % 32) as i32;
+        let cz = rz * 32 + (slot / 32) as i32;
+        let pos = (cx, cz);
+        if let Some(record) = updates.get(&pos) {
+            anvil_write_region_record(
+                &mut body,
+                &mut locations,
+                &mut timestamps,
+                slot,
+                record,
+                path,
+            )?;
+            continue;
+        }
+        let Some(file) = existing else { continue };
+        let Some((_offset, sectors, start)) = anvil_region_run(file, slot, path)? else {
+            continue;
+        };
+        if clear.contains(&pos) {
+            // `RegionFile.clear`: the offset is zeroed and the timestamp stamped;
+            // the payload's sectors are dropped from the body entirely.
+            timestamps[slot * 4..slot * 4 + 4].copy_from_slice(&timestamp.to_be_bytes());
+            continue;
+        }
+        let Some(ts) = source_timestamps else {
+            continue;
+        };
+        anvil_copy_region_run(file, &mut body, &mut locations, slot, sectors, start, path)?;
+        timestamps[slot * 4..slot * 4 + 4].copy_from_slice(&ts[slot * 4..slot * 4 + 4]);
+    }
+    let mut out = Vec::with_capacity(2 * ANVIL_SECTOR + body.len());
+    out.extend_from_slice(&locations);
+    out.extend_from_slice(&timestamps);
+    out.extend_from_slice(&body);
+    anvil_atomic_write(path, &out)
 }
 
 /// Export-time knobs: which `DataVersion` the written world claims. Everything
@@ -9462,10 +9801,11 @@ mod anvil_save_interop_tests {
         let block = megu_core::lz4::compress_block(nbt);
         let mut framed = Vec::with_capacity(ANVIL_LZ4_HEADER_LEN + block.len());
         framed.extend_from_slice(&ANVIL_LZ4_MAGIC);
-        framed.push(0x60); // lz4-java method/flag token: framing this codec ignores
+        // `method | block-size-exponent`: an LZ4 block in a 64 KiB window.
+        framed.push(ANVIL_LZ4_METHOD_LZ4 | ANVIL_LZ4_TOKEN_LEVEL);
         framed.extend_from_slice(&(block.len() as u32).to_le_bytes());
         framed.extend_from_slice(&(nbt.len() as u32).to_le_bytes());
-        framed.extend_from_slice(&0u32.to_le_bytes()); // XXH32 trailer
+        framed.extend_from_slice(&anvil_lz4_check(nbt).to_le_bytes());
         framed.extend_from_slice(&block);
         framed
     }
@@ -9540,8 +9880,9 @@ mod anvil_save_interop_tests {
 
     /// `RegionFileVersion` type 4 (LZ4): a chunk written by a 1.21.1 server with
     /// `region-file-compression=lz4` decompresses into the same NBT, is
-    /// re-encoded as deflate on the next write, and every oversized or
-    /// malformed framing is refused instead of trusted.
+    /// re-encoded as deflate on the next write (`RegionFile` stamps the selected
+    /// version on every slot), and every oversized or malformed framing is
+    /// refused instead of trusted.
     #[test]
     fn lz4_type4_chunk_decompresses_reencodes_and_rejects_bombs() {
         let dir = tmp_dir("lz4");
@@ -9559,14 +9900,12 @@ mod anvil_save_interop_tests {
         assert_eq!(region.chunks[&(0, 0)].nbt, nbt);
 
         // Writing that record back normalizes the flavour to deflate: vanilla
-        // inflates it, and no LZ4Block stream this codec cannot checksum is
-        // ever handed to a vanilla reader.
+        // stamps its configured version on every slot, and deflate is this
+        // codec's configuration.
         write_region_file(&path, &region).unwrap();
         let file = std::fs::read(&path).unwrap();
         assert_eq!(file[2 * ANVIL_SECTOR + 4], 2);
         assert_eq!(read_region_file(&path).unwrap().chunks[&(0, 0)].nbt, nbt);
-        let err = anvil_compress(4, &raw).unwrap_err();
-        assert!(err.contains("read-only"), "{err}");
 
         // Declared output past the budget is refused before any allocation.
         let mut oversized = framed.clone();
@@ -9580,12 +9919,20 @@ mod anvil_save_interop_tests {
         bomb_block.push(0x00);
         let mut bomb = Vec::new();
         bomb.extend_from_slice(&ANVIL_LZ4_MAGIC);
-        bomb.push(0x60);
+        bomb.push(ANVIL_LZ4_METHOD_LZ4 | ANVIL_LZ4_TOKEN_LEVEL);
         bomb.extend_from_slice(&(bomb_block.len() as u32).to_le_bytes());
         bomb.extend_from_slice(&64u32.to_le_bytes());
         bomb.extend_from_slice(&0u32.to_le_bytes());
         bomb.extend_from_slice(&bomb_block);
         assert!(anvil_decompress(4, &bomb).is_err());
+        // The same framing one block over the 64 KiB window is refused, and an
+        // unknown method nibble is not a licence to guess.
+        let mut over_block = framed.clone();
+        over_block[13..17].copy_from_slice(&((ANVIL_LZ4_BLOCK_SIZE as u32) + 1).to_le_bytes());
+        assert!(anvil_decompress(4, &over_block).is_err());
+        let mut bad_method = framed.clone();
+        bad_method[8] = 0x60;
+        assert!(anvil_decompress(4, &bad_method).is_err());
 
         // Malformed framings and the custom type vanilla reserves are errors,
         // never a silent fallback to raw bytes.
@@ -10503,16 +10850,17 @@ mod anvil_persistence_followup_tests {
 
     /// The importer keeps mobs in `report.entities` and the export pass used to
     /// drop them. A save now writes `entities/r.<rx>.<rz>.mca` with
-    /// `{DataVersion, Entities}` slots, and a second pass merges into the file
-    /// instead of replacing it.
+    /// `{DataVersion, Entities, Position}` slots, and a chunk whose last entity
+    /// goes has its slot cleared instead of being carried forward.
     #[test]
-    fn entity_regions_round_trip_and_merge_into_the_same_file() {
+    fn entity_regions_round_trip_and_clear_the_emptied_chunk_slot() {
         let _guard = anvil_lock(&FOLLOWUP_LOCK);
         // The live mob store is written by this path too, so hold the world guard
         // the other fixtures use: a mob a neighbouring test spawned in these chunks
         // would otherwise join the file and make the counts a race.
         let _world = crate::world_guard();
         let dir = tmp_dir("entities");
+        anvil_lock(anvil_entity_chunks()).clear();
         {
             let mut store = anvil_lock(anvil_entities());
             store.clear();
@@ -10542,6 +10890,15 @@ mod anvil_persistence_followup_tests {
             anvil_i32(&region.chunks[&(0, 0)].nbt, "DataVersion"),
             Some(ANVIL_DATA_VERSION)
         );
+        // `EntityStorage.writeChunkPos`: the slot names the chunk it holds.
+        assert_eq!(
+            region.chunks[&(0, 0)].nbt.get("Position"),
+            Some(&AnvilNbt::IntArray(vec![0, 0]))
+        );
+        assert_eq!(
+            region.chunks[&(5, 0)].nbt.get("Position"),
+            Some(&AnvilNbt::IntArray(vec![5, 0]))
+        );
         let entities = match region.chunks[&(0, 0)].nbt.get("Entities") {
             Some(AnvilNbt::List(_, list)) => list.clone(),
             other => panic!("chunk (0,0) carries no Entities list: {other:?}"),
@@ -10554,9 +10911,10 @@ mod anvil_persistence_followup_tests {
         );
         assert!(region.chunks.contains_key(&(5, 0)), "chunk (5,0) slot");
 
-        // Forget chunk (0,0)'s entity and write again: the updater merges, so the
-        // slot the pass no longer holds a record for is copied through instead of
-        // being deleted by a file that only knows chunk (5,0).
+        // Forget chunk (0,0)'s entity and write again: `storeEntities` writes
+        // `null` for an empty chunk and `RegionFile.clear` drops the slot, so the
+        // record is gone instead of being copied through and resurrected, while
+        // chunk (5,0)'s record is unaffected.
         {
             let mut store = anvil_lock(anvil_entities());
             store.remove(&(DimId::Overworld, [1; 16]));
@@ -10570,12 +10928,13 @@ mod anvil_persistence_followup_tests {
         }
         let (region, _) = read_region_file_tolerant(&path).expect("merged region parses");
         assert!(
-            region.chunks.contains_key(&(0, 0)),
-            "slot survived the merge"
+            !region.chunks.contains_key(&(0, 0)),
+            "the emptied entity chunk slot is cleared, not carried forward"
         );
         assert!(region.chunks.contains_key(&(5, 0)));
 
         anvil_lock(anvil_entities()).clear();
+        anvil_lock(anvil_entity_chunks()).clear();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

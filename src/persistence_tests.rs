@@ -3580,3 +3580,363 @@ fn save_v2_player_section_corruption_fails_load_without_touching_live_maps() {
     *recipe_books().lock().unwrap_or_else(|e| e.into_inner()) = old_books;
     *player_stats().lock().unwrap_or_else(|e| e.into_inner()) = old_stats;
 }
+
+// ---------- Anvil entity regions and LZ4 region framing ----------
+//
+// Both shapes below are taken from the 1.21.1 jar rather than from this codec's
+// history. `net.minecraft.world.level.chunk.storage.EntityStorage` (obf `dwk`)
+// owns the entity region slot: `storeEntities` writes `DataVersion`, `Entities`
+// and `Position` (`writeChunkPos`), `readChunkPos` cross-checks that `Position`
+// against the slot it was read from, and an *empty* `ChunkEntities` is stored as
+// `null` — which `RegionFileStorage.write` turns into `RegionFile.clear(pos)`.
+// `RegionFileVersion` (obf `dwr`) registers id 4 as lz4-java's
+// `LZ4BlockOutputStream` / `LZ4BlockInputStream`.
+
+/// A deterministic temp directory per fixture, emptied before use.
+fn anvil_persist_dir(tag: &str) -> std::path::PathBuf {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "megu-persist-anvil-{tag}-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// One `Entity#save` compound in the shape a 1.21.1 server writes: `id`, `UUID`
+/// and `Pos` are the three fields `EntityPersistRecord::from_vanilla_nbt` needs.
+fn anvil_persist_pig(uuid: [u8; 16], x: f64, z: f64) -> AnvilNbt {
+    anvil_obj(&[
+        ("id", anvil_s("minecraft:pig")),
+        ("UUID", AnvilNbt::IntArray(uuid_to_int_array(&uuid))),
+        (
+            "Pos",
+            anvil_list(vec![
+                AnvilNbt::Double(x.to_bits()),
+                AnvilNbt::Double(70.0f64.to_bits()),
+                AnvilNbt::Double(z.to_bits()),
+            ]),
+        ),
+    ])
+}
+
+/// One entity region slot. `position: None` is the mis-filed shape a broken tool
+/// writes — no `Position` at all, which vanilla's `readChunkPos` cannot parse.
+fn anvil_persist_entity_slot(
+    position: Option<(i32, i32)>,
+    entities: Vec<AnvilNbt>,
+) -> AnvilChunkRecord {
+    let mut pairs = vec![
+        ("DataVersion", AnvilNbt::Int(ANVIL_DATA_VERSION)),
+        ("Entities", anvil_list(entities)),
+    ];
+    if let Some((cx, cz)) = position {
+        pairs.push(("Position", AnvilNbt::IntArray(vec![cx, cz])));
+    }
+    AnvilChunkRecord {
+        timestamp: 11,
+        compression: 2,
+        nbt: anvil_obj(&pairs),
+    }
+}
+
+/// Every entity region slot must carry `Position: [cx, cz]`, a slot the world has
+/// emptied must be cleared (`RegionFile.clear`) instead of being copied through
+/// with its stale records, and a slot that belongs to a chunk this process never
+/// read must survive the same save untouched.
+#[test]
+fn anvil_entity_region_slots_keep_position_and_an_emptied_chunk_is_cleared() {
+    let _world = crate::world_guard();
+    let saved_entities = anvil_lock(anvil_entities()).clone();
+    let saved_chunks = anvil_lock(anvil_entity_chunks()).clone();
+    // `apply_anvil_import` replaces the `data/` lanes as well; this fixture
+    // imports no `SavedData`, so the store has to be put back by hand.
+    let saved_saved_data = anvil_lock(anvil_saved_data()).clone();
+    let live_mobs = std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner()));
+    let dir = anvil_persist_dir("entity-position");
+    let entity_dir = dir.join("entities");
+    std::fs::create_dir_all(&entity_dir).unwrap();
+
+    // Four slots: two well-formed, one with no `Position`, one whose `Position`
+    // names a different chunk than the slot it sits in.
+    let mut region = AnvilRegion::default();
+    region.chunks.insert(
+        (0, 0),
+        anvil_persist_entity_slot(Some((0, 0)), vec![anvil_persist_pig([1; 16], 8.0, 8.0)]),
+    );
+    region.chunks.insert(
+        (5, 0),
+        anvil_persist_entity_slot(
+            Some((5, 0)),
+            vec![anvil_persist_pig([2; 16], 8.0 + 80.0, 8.0)],
+        ),
+    );
+    region.chunks.insert(
+        (6, 0),
+        anvil_persist_entity_slot(None, vec![anvil_persist_pig([3; 16], 8.0 + 96.0, 8.0)]),
+    );
+    region.chunks.insert(
+        (7, 0),
+        anvil_persist_entity_slot(
+            Some((9, 9)),
+            vec![anvil_persist_pig([4; 16], 8.0 + 112.0, 8.0)],
+        ),
+    );
+    let path = entity_dir.join("r.0.0.mca");
+    write_region_file(&path, &region).expect("entity region fixture");
+
+    // Vanilla's `readChunkPos` reports a mis-filed slot and loads the entities
+    // anyway, so the import must keep all four mobs and record both diagnostics.
+    let mut report = AnvilImportReport::default();
+    anvil_import_entity_dir(&entity_dir, DimId::Overworld, &mut report).expect("entity import");
+    assert_eq!(report.entities.len(), 4, "every entity loaded");
+    assert_eq!(
+        report.entity_chunks,
+        vec![
+            (DimId::Overworld, 0, 0),
+            (DimId::Overworld, 5, 0),
+            (DimId::Overworld, 6, 0),
+            (DimId::Overworld, 7, 0),
+        ],
+        "each present slot is remembered for the clear half"
+    );
+    assert_eq!(
+        report.chunk_errors.len(),
+        2,
+        "one missing Position and one wrong Position: {:?}",
+        report.chunk_errors
+    );
+    assert!(
+        report
+            .chunk_errors
+            .iter()
+            .any(|e| e.contains("(6,0)") && e.contains("no usable Position")),
+        "{:?}",
+        report.chunk_errors
+    );
+    assert!(
+        report
+            .chunk_errors
+            .iter()
+            .any(|e| e.contains("(7,0)") && e.contains("wrong location") && e.contains("(9,9)")),
+        "{:?}",
+        report.chunk_errors
+    );
+    apply_anvil_import(&report);
+    assert_eq!(anvil_lock(anvil_entity_chunks()).len(), 4);
+    // `Position` is read back out of a slot exactly as `readChunkPos` does.
+    assert_eq!(
+        anvil_entity_chunk_position(&region.chunks[&(5, 0)].nbt),
+        Some((5, 0))
+    );
+    assert_eq!(
+        anvil_entity_chunk_position(&region.chunks[&(6, 0)].nbt),
+        None
+    );
+
+    // A slot for a chunk no pass of ours read, dropped into the same file after
+    // the import: the save must copy it through with its payload intact.
+    let (mut on_disk, errors) = read_region_file_tolerant(&path).expect("merge read");
+    assert!(errors.is_empty(), "{errors:?}");
+    on_disk.chunks.insert(
+        (3, 0),
+        anvil_persist_entity_slot(None, vec![anvil_persist_pig([9; 16], 8.0 + 48.0, 8.0)]),
+    );
+    write_region_file(&path, &on_disk).expect("foreign slot fixture");
+
+    // The chunk (0,0) pig dies: its record leaves the store, so the save has to
+    // clear the slot instead of writing the world's dead mob back to disk.
+    anvil_lock(anvil_entities()).remove(&(DimId::Overworld, [1; 16]));
+    {
+        let _transaction = anvil_save_transaction_lock();
+        anvil_write_entity_regions(&dir, ANVIL_DATA_VERSION).expect("entity regions write");
+    }
+
+    let bytes = std::fs::read(&path).expect("region file");
+    let (written, errors) = read_region_file_tolerant(&path).expect("reread");
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(
+        !written.chunks.contains_key(&(0, 0)),
+        "the emptied entity chunk slot is cleared: {:?}",
+        written.chunks.keys().collect::<Vec<_>>()
+    );
+    // `RegionFile.clear` zeroes the location entry (slot 0 of `r.0.0.mca`) and
+    // stamps the timestamp entry; the payload is not carried into the new body.
+    assert_eq!(
+        &bytes[0..4],
+        &[0u8, 0, 0, 0][..],
+        "the cleared slot's location entry is zero"
+    );
+    assert_ne!(
+        &bytes[ANVIL_SECTOR..ANVIL_SECTOR + 4],
+        &[0u8, 0, 0, 0][..],
+        "the cleared slot is stamped like `RegionFile.clear`"
+    );
+    for chunk in [(5, 0), (6, 0), (7, 0)] {
+        assert!(
+            written.chunks.contains_key(&chunk),
+            "chunk {chunk:?} still holds an entity"
+        );
+        assert_eq!(
+            written.chunks[&chunk].nbt.get("Position"),
+            Some(&AnvilNbt::IntArray(vec![chunk.0, chunk.1])),
+            "written slots name the chunk they hold, and a missing Position is repaired"
+        );
+    }
+    assert_eq!(
+        written.chunks[&(5, 0)].nbt.get("DataVersion"),
+        Some(&AnvilNbt::Int(ANVIL_DATA_VERSION))
+    );
+    let foreign = &written.chunks[&(3, 0)];
+    assert!(
+        foreign.nbt.get("Position").is_none(),
+        "a slot this process never read is copied through untouched"
+    );
+    let foreign_entity = match foreign.nbt.get("Entities") {
+        Some(AnvilNbt::List(_, list)) => &list[0],
+        other => panic!("foreign slot lost its Entities list: {other:?}"),
+    };
+    assert_eq!(
+        anvil_str(foreign_entity, "id").as_deref(),
+        Some("minecraft:pig"),
+        "the foreign record's payload survives the merge"
+    );
+
+    *anvil_lock(anvil_entities()) = saved_entities;
+    *anvil_lock(anvil_entity_chunks()) = saved_chunks;
+    *anvil_lock(anvil_saved_data()) = saved_saved_data;
+    *mobs().lock().unwrap_or_else(|e| e.into_inner()) = live_mobs;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Decode a hex literal into bytes.
+fn anvil_unhex(hex: &str) -> Vec<u8> {
+    assert_eq!(hex.len() % 2, 0, "hex literal has an even length");
+    let digit = |b: u8| match b {
+        b'0'..=b'9' => b - b'0',
+        b'a'..=b'f' => b - b'a' + 10,
+        other => panic!("not a hex digit: {}", other as char),
+    };
+    hex.as_bytes()
+        .chunks_exact(2)
+        .map(|pair| digit(pair[0]) << 4 | digit(pair[1]))
+        .collect()
+}
+
+/// The lz4-java block stream, byte for byte: one `LZ4Block` header per 64 KiB
+/// block carrying the XXH32 of the *uncompressed* block, then an empty
+/// terminator header.
+///
+/// The two reference frames were produced by the same lz4-java 1.8.0 jar a 1.21.1
+/// server links, through `new LZ4BlockOutputStream(out)` — the constructor
+/// `RegionFileVersion`'s type-4 wrapper lambda calls —
+/// `write(payload); finish(); close();`.
+#[test]
+fn anvil_lz4_type4_stream_decodes_lz4_java_frames_and_round_trips_multi_block() {
+    // `XXHashFactory.newStreamingHash32(0x9747b28c)`, the seed
+    // `LZ4BlockInputStream` is built with.
+    const SEED: u32 = 0x9747_b28c;
+    // Plain XXH32, against the reference implementation's one-shot hash.
+    assert_eq!(anvil_xxh32(b"", 0), 0x02cc_5d05);
+    assert_eq!(anvil_xxh32(b"abc", 0), 0x32d1_53ff);
+    assert_eq!(anvil_xxh32(b"", SEED), 0x8d3b_42d8);
+    assert_eq!(anvil_xxh32(b"abc", SEED), 0x4d4c_b222);
+    // The trailer the file carries is that hash through lz4-java's
+    // `StreamingXXHash32.asChecksum()` adapter, which masks it to 28 bits.
+    assert_eq!(anvil_lz4_check(b""), 0x0d3b_42d8);
+    assert_eq!(anvil_lz4_check(b"abc"), 0x0d4c_b222);
+    assert_eq!(anvil_lz4_check(&[0u8; 64]), 0x03fa_9904);
+    assert_eq!(anvil_lz4_check(&[0u8; 100]), 0x07f6_a0ea);
+    let happy = [b'a'; 200];
+    assert_eq!(anvil_lz4_check(&happy), 0x035b_d821);
+
+    // "abc" does not shrink, so lz4-java stores the block raw: magic, token
+    // `0x16` (raw | 64 KiB window), lengths 3/3, XXH32, the bytes, terminator.
+    let raw_abc = anvil_unhex(concat!(
+        "4c5a34426c6f636b16030000000300000022b24c0d616263",
+        "4c5a34426c6f636b16000000000000000000000000"
+    ));
+    assert_eq!(&anvil_decompress(4, &raw_abc).unwrap()[..], &b"abc"[..]);
+    // A raw block is verbatim, so the encoder has to reproduce that frame exactly.
+    assert_eq!(anvil_compress(4, b"abc").unwrap(), raw_abc);
+
+    // 200 x 'a' compresses to 11 bytes: token `0x26` (LZ4 | 64 KiB window).
+    let lz4_happy = anvil_unhex(concat!(
+        "4c5a34426c6f636b260b000000c800000021d85b031f610100af506161616161",
+        "4c5a34426c6f636b16000000000000000000000000"
+    ));
+    assert_eq!(&anvil_decompress(4, &lz4_happy).unwrap()[..], &happy[..]);
+    let ours = anvil_compress(4, &happy).unwrap();
+    // The compressor's own output may differ; everything the checksum covers may
+    // not. The header is magic(8) token(1) comp(4) orig(4) xxh32(4).
+    assert_eq!(
+        &ours[..9],
+        &lz4_happy[..9],
+        "magic, token and length prefix"
+    );
+    assert_eq!(
+        &ours[9..13],
+        &(megu_core::lz4::compress_block(&happy).len() as u32).to_le_bytes()[..]
+    );
+    assert_eq!(&ours[13..17], &lz4_happy[13..17], "original length");
+    assert_eq!(
+        &ours[17..21],
+        &lz4_happy[17..21],
+        "the per-block XXH32 trailer"
+    );
+    assert_eq!(&anvil_decompress(4, &ours).unwrap()[..], &happy[..]);
+
+    // Past 64 KiB a chunk is several blocks, each with its own header, then the
+    // empty terminator header: 200 KiB is 3 x 64 KiB + 8 KiB.
+    let big: Vec<u8> = (0..200 * 1024).map(|i| (i % 251) as u8).collect();
+    let stream = anvil_compress(4, &big).unwrap();
+    assert_eq!(&anvil_decompress(4, &stream).unwrap()[..], &big[..]);
+    let mut at = 0usize;
+    let mut blocks: Vec<(u8, usize, usize)> = Vec::new();
+    while at < stream.len() {
+        let header = &stream[at..at + ANVIL_LZ4_HEADER_LEN];
+        assert_eq!(&header[..8], &ANVIL_LZ4_MAGIC[..], "block {at} magic");
+        let method = header[8] & 0xf0;
+        assert!(
+            method == ANVIL_LZ4_METHOD_RAW || method == ANVIL_LZ4_METHOD_LZ4,
+            "block {at} method {method:#04x}"
+        );
+        assert_eq!(
+            header[8] & 0x0f,
+            ANVIL_LZ4_TOKEN_LEVEL,
+            "the token's low nibble is the 64 KiB window lz4-java writes"
+        );
+        let comp = u32::from_le_bytes([header[9], header[10], header[11], header[12]]) as usize;
+        let orig = u32::from_le_bytes([header[13], header[14], header[15], header[16]]) as usize;
+        blocks.push((method, comp, orig));
+        if comp == 0 && orig == 0 {
+            break;
+        }
+        at += ANVIL_LZ4_HEADER_LEN + comp;
+    }
+    assert_eq!(
+        blocks.iter().map(|(_, _, orig)| *orig).collect::<Vec<_>>(),
+        vec![65536, 65536, 65536, 8192, 0],
+        "one 21-byte header per 64 KiB block plus the terminator: {blocks:?}"
+    );
+    assert!(
+        blocks[..4].iter().all(|(_, comp, _)| *comp > 0),
+        "{blocks:?}"
+    );
+
+    // The stream is only complete with its terminator, and a block is only
+    // trusted while its XXH32 trailer matches.
+    let unterminated = &stream[..stream.len() - ANVIL_LZ4_HEADER_LEN];
+    assert!(
+        anvil_decompress(4, unterminated).is_err(),
+        "a stream that stops between blocks is truncated, not complete"
+    );
+    let mut bad_check = stream.clone();
+    bad_check[ANVIL_LZ4_HEADER_LEN + 17] ^= 0x01;
+    assert!(
+        anvil_decompress(4, &bad_check).is_err(),
+        "a flipped checksum byte fails the block"
+    );
+}
