@@ -13,6 +13,108 @@ use megu_core::hash::crc32_ieee;
 
 static NEXT_JAR: AtomicUsize = AtomicUsize::new(0);
 
+/// `assets/vanilla_graphics_facts_1211.json` is generated, gitignored output:
+/// a clean wave checkout has none, so `visual_facts::active()` would answer
+/// `None` and every dyed lookup (`resolve_ber`, dye tints, the dyed-sheet
+/// catalogue in `entity_catalog_keys`) silently drops. This fixture is the
+/// same whole-document shape `item_use_facts_tests` pins, carrying the
+/// artifact's real dye table and dyed-sheet stems — the only sections this
+/// binary reads. Installing it before the first atlas construction wins the
+/// process-wide `OnceLock` deterministically.
+fn install_visual_facts_fixture() {
+    const FIXTURE: &str = r##"{
+  "format": 1, "minecraft": "1.21.1",
+  "jar_sha1": "30c73b1c5da787909b2f73340419fdf13b9def88",
+  "generated_by": "tools/vanilla_graphics_facts.py", "extractor_version": 4,
+  "derivation": {"dyes": "bytecode", "mob_effects": "bytecode",
+    "dyed_entity_textures": "resource", "redstone_wire_tint": "bytecode",
+    "block_tint_providers": "bytecode", "item_use": "bytecode",
+    "crossbow_charge_enchantments": "resource", "model_materials": "bytecode",
+    "firework": "bytecode"},
+  "dyes": {"order": [], "entries": [
+    {"id":0,"name":"white","sRGB":"#F9FFFE","firework":"#F0F0F0","text":"#FFFFFF"},
+    {"id":1,"name":"orange","sRGB":"#F9801D","firework":"#EB8844","text":"#FF681F"},
+    {"id":2,"name":"magenta","sRGB":"#C74EBD","firework":"#C354CD","text":"#FF00FF"},
+    {"id":3,"name":"light_blue","sRGB":"#3AB3DA","firework":"#6689D3","text":"#9AC0CD"},
+    {"id":4,"name":"yellow","sRGB":"#FED83D","firework":"#DECF2A","text":"#FFFF00"},
+    {"id":5,"name":"lime","sRGB":"#80C71F","firework":"#41CD34","text":"#BFFF00"},
+    {"id":6,"name":"pink","sRGB":"#F38BAA","firework":"#D88198","text":"#FF69B4"},
+    {"id":7,"name":"gray","sRGB":"#474F52","firework":"#434343","text":"#808080"},
+    {"id":8,"name":"light_gray","sRGB":"#9D9D97","firework":"#ABABAB","text":"#D3D3D3"},
+    {"id":9,"name":"cyan","sRGB":"#169C9C","firework":"#287697","text":"#00FFFF"},
+    {"id":10,"name":"purple","sRGB":"#8932B8","firework":"#7B2FBE","text":"#A020F0"},
+    {"id":11,"name":"blue","sRGB":"#3C44AA","firework":"#253192","text":null},
+    {"id":12,"name":"brown","sRGB":"#835432","firework":"#51301A","text":"#8B4513"},
+    {"id":13,"name":"green","sRGB":"#5E7C16","firework":"#3B511A","text":"#00FF00"},
+    {"id":14,"name":"red","sRGB":"#B02E26","firework":"#B3312C","text":"#FF0000"},
+    {"id":15,"name":"black","sRGB":"#1D1D21","firework":"#1E1B1B","text":null}
+  ]},
+  "mob_effects": {"entries": [
+    {"id":"speed","sprite":"sentry_sprite","category":"BENEFICIAL","rgb":"#000000"}
+  ]},
+  "dyed_entity_textures": {
+    "bed": {"pattern":"entity/bed/{dye}","by_dye":{
+      "white":"entity/bed/white","orange":"entity/bed/orange",
+      "magenta":"entity/bed/magenta","light_blue":"entity/bed/light_blue",
+      "yellow":"entity/bed/yellow","lime":"entity/bed/lime",
+      "pink":"entity/bed/pink","gray":"entity/bed/gray",
+      "light_gray":"entity/bed/light_gray","cyan":"entity/bed/cyan",
+      "purple":"entity/bed/purple","blue":"entity/bed/blue",
+      "brown":"entity/bed/brown","green":"entity/bed/green",
+      "red":"entity/bed/red","black":"entity/bed/black"}},
+    "shulker": {"pattern":"entity/shulker/shulker_{dye}","by_dye":{
+      "white":"entity/shulker/shulker_white","orange":"entity/shulker/shulker_orange",
+      "magenta":"entity/shulker/shulker_magenta","light_blue":"entity/shulker/shulker_light_blue",
+      "yellow":"entity/shulker/shulker_yellow","lime":"entity/shulker/shulker_lime",
+      "pink":"entity/shulker/shulker_pink","gray":"entity/shulker/shulker_gray",
+      "light_gray":"entity/shulker/shulker_light_gray","cyan":"entity/shulker/shulker_cyan",
+      "purple":"entity/shulker/shulker_purple","blue":"entity/shulker/shulker_blue",
+      "brown":"entity/shulker/shulker_brown","green":"entity/shulker/shulker_green",
+      "red":"entity/shulker/shulker_red","black":"entity/shulker/shulker_black"}}
+  },
+  "redstone_wire_tint": {"rgb": [
+    "#4C0000","#700000","#7A0000","#840000","#8E0000","#990000","#A30000",
+    "#AD0000","#B70000","#C10000","#CC0000","#D60000","#E00000","#EA0600",
+    "#F41B00","#FF3200"
+  ]},
+  "block_tint_providers": [
+    {"blocks":["sentry_grass"],"kinds":["grass"],"constants":[],
+     "tint_index_gate":false,"returns_missing":false}
+  ],
+  "item_use": {
+    "food": {"default_eat_seconds": 1.6, "fast_eat_seconds": 0.8,
+             "ticks": "trunc(eat_seconds * 20)"},
+    "crossbow": {"charge_seconds": 1.25, "charge_ticks": 25,
+                 "use_duration_extra_ticks": 3},
+    "entries": [
+      {"id":"minecraft:apple","use_ticks":32,"use_anim":"EAT",
+       "source":"Item.getUseDuration: minecraft:food eat_seconds=1.6 -> (int) (1.6 * 20)"}
+    ],
+    "stack_dependent": []
+  },
+  "crossbow_charge_enchantments": [
+    {"enchantment":"minecraft:quick_charge",
+     "effect":"minecraft:crossbow_charge_time",
+     "operation":"minecraft:add",
+     "value_type":"minecraft:linear",
+     "base":-0.25,"per_level_above_first":-0.25,"max_level":3}
+  ],
+  "model_materials": {"sentry_fire_0": {"atlas":"sentry:atlas","sprite":"sentry/fire_0"}},
+  "firework": {"shapes": [
+    {"id":0,"name":"small_ball","spawn":"ball","radius":0.25,"steps":2}
+  ]}
+}"##;
+    // Tests run on parallel threads: write the artifact exactly once so no
+    // `VisualFacts::load` can observe a torn file.
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let dir = std::env::temp_dir().join(format!("megu-vf-fixture-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(megu_client::visual_facts::ARTIFACT), FIXTURE).unwrap();
+        megu_client::visual_facts::install_from_assets_dir(&dir);
+    });
+}
+
 fn atlas_pixel(
     atlas: &megu_client_gpu::vanilla_jar::VanillaEntityTextureAtlas,
     uv: [f32; 4],
@@ -28,6 +130,7 @@ fn valid_rect(uv: [f32; 4]) -> bool {
 }
 
 fn synthetic_extras(entries: &[(&str, u32, u32, [u8; 4])]) -> VanillaOfficialExtras {
+    install_visual_facts_fixture();
     let zip_entries: Vec<(String, Vec<u8>)> = entries
         .iter()
         .map(|(key, width, height, color)| {
