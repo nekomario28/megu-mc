@@ -21580,6 +21580,7 @@ mod color_space_boundary_tests {
     /// the stencil quad rasterizer and the fullscreen composite blit.
     #[test]
     fn seamless_portal_wgsl_validates_under_naga() {
+        use super::{PORTAL_COMPOSITE_WGSL, PORTAL_STENCIL_WGSL};
         use wgpu::naga::{
             front::wgsl,
             valid::{Capabilities, ValidationFlags, Validator},
@@ -21598,8 +21599,8 @@ mod color_space_boundary_tests {
 
     /// A gate spec on the `+Z` source frame dead ahead of the camera —
     /// the same canonical shape `SeamlessGateSpec::new` produces.
-    fn portal_test_gate(gate_id: u64, target_dim: &str) -> SeamlessGateSpec {
-        SeamlessGateSpec::new(
+    fn portal_test_gate(gate_id: u64, target_dim: &str) -> megu_proto::seamless_portal::SeamlessGateSpec {
+        megu_proto::seamless_portal::SeamlessGateSpec::new(
             gate_id,
             "minecraft:overworld",
             target_dim,
@@ -21615,6 +21616,7 @@ mod color_space_boundary_tests {
     /// collapse for a gate behind the eye.
     #[test]
     fn portal_camera_uniforms_clip_and_degrade_cleanly() {
+        use super::{build_portal_camera_uniforms, Camera};
         let camera = Camera {
             position: [0.0, 64.0, 10.0],
             yaw_deg: 0.0,
