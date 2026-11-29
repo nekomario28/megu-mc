@@ -65,6 +65,7 @@ pub enum EntityOverlayKind {
     VillagerProfession,
     VillagerLevel,
     WolfCollar,
+    CatCollar,
     HorseMarking,
     HorseArmor,
     Cape,
@@ -683,20 +684,18 @@ impl RuntimeEntityAppearanceAtlas {
                     0.0,
                 );
             }
-            "wolf" if query.tame => {
+            "wolf" | "cat" if query.tame => {
                 let color = query
                     .collar_color
                     .map(normalize_token)
                     .filter(|color| !color.is_empty())
                     .unwrap_or_else(|| "red".to_owned());
-                self.push_overlay(
-                    out,
-                    "entity/wolf/wolf_collar.png",
-                    EntityOverlayKind::WolfCollar,
-                    dye_color(&color),
-                    false,
-                    0.02,
-                );
+                let (sheet, kind) = if name == "cat" {
+                    ("entity/cat/cat_collar.png", EntityOverlayKind::CatCollar)
+                } else {
+                    ("entity/wolf/wolf_collar.png", EntityOverlayKind::WolfCollar)
+                };
+                self.push_overlay(out, sheet, kind, dye_color(&color), false, 0.02);
             }
             "horse" => {
                 if let Some(marking) = query.marking.map(normalize_token).filter(|m| !m.is_empty())

@@ -15227,6 +15227,106 @@ fn vanilla_villager_profession_name(index: i32) -> Option<&'static str> {
     .copied()
 }
 
+// Serialized mob-variant names in the order the pinned 1.21.1 jar assigns
+// registry/enum ids: the `wolf_variant`/`cat_variant`/`frog_variant`
+// registration order (`cgj`/`cfi`/`cfp` clinit) and the `cfo$v`/`cfy$g`/
+// `cgq$d`/`cfu$b`/`cov$b` enum ordinals. No generated artifact carries these
+// orders yet (the jar ships `data/minecraft/wolf_variant/*.json` names but no
+// id order, and cat/frog variants are code-registered), so the lists stay
+// bytecode-verified literals until a variant-registry extractor exists.
+const WOLF_VARIANT_NAMES: &[&str] = &[
+    "pale", "spotted", "snowy", "black", "ashen", "rusty", "woods", "chestnut", "striped",
+];
+const CAT_VARIANT_NAMES: &[&str] = &[
+    "tabby",
+    "black",
+    "red",
+    "siamese",
+    "british_shorthair",
+    "calico",
+    "persian",
+    "ragdoll",
+    "white",
+    "jellie",
+    "all_black",
+];
+const FROG_VARIANT_NAMES: &[&str] = &["temperate", "warm", "cold"];
+const FOX_VARIANT_NAMES: &[&str] = &["red", "snow"];
+const AXOLOTL_VARIANT_NAMES: &[&str] = &["lucy", "wild", "gold", "cyan", "blue"];
+const PARROT_VARIANT_NAMES: &[&str] = &["red_blue", "blue", "green", "yellow_blue", "gray"];
+const BOAT_VARIANT_NAMES: &[&str] = &[
+    "oak", "spruce", "birch", "jungle", "acacia", "cherry", "dark_oak", "mangrove", "bamboo",
+];
+
+fn vanilla_mob_variant_name(entity: &str, id: i32) -> Option<&'static str> {
+    let index = usize::try_from(id).ok()?;
+    let names: &[&str] = match entity {
+        "wolf" => WOLF_VARIANT_NAMES,
+        "cat" => CAT_VARIANT_NAMES,
+        "frog" => FROG_VARIANT_NAMES,
+        "fox" => FOX_VARIANT_NAMES,
+        "rabbit" => return vanilla_rabbit_variant_name(id),
+        "axolotl" => AXOLOTL_VARIANT_NAMES,
+        "parrot" => PARROT_VARIANT_NAMES,
+        "boat" | "chest_boat" => BOAT_VARIANT_NAMES,
+        _ => return None,
+    };
+    names.get(index).copied()
+}
+
+/// `cfy$g` rabbit variant ids: `0..=5` are the spawned variants and `EVIL`
+/// sits outside the run at `bipush 99`.
+fn vanilla_rabbit_variant_name(id: i32) -> Option<&'static str> {
+    match id {
+        0 => Some("brown"),
+        1 => Some("white"),
+        2 => Some("black"),
+        3 => Some("white_splotched"),
+        4 => Some("gold"),
+        5 => Some("salt"),
+        99 => Some("evil"),
+        _ => None,
+    }
+}
+
+/// `chr` coat-color name for one horse-variant low byte (`chk.s()`); the
+/// `Variant`/`Color` enum ordinals are white, creamy, chestnut, brown, black,
+/// gray, dark brown.
+fn vanilla_horse_color_name(id: i32) -> Option<&'static str> {
+    match id {
+        0 => Some("white"),
+        1 => Some("creamy"),
+        2 => Some("chestnut"),
+        3 => Some("brown"),
+        4 => Some("black"),
+        5 => Some("gray"),
+        6 => Some("dark_brown"),
+        _ => None,
+    }
+}
+
+/// `chm` marking name for one horse-variant high byte (`chk.t()`); `NONE`
+/// (id 0) has no overlay sheet, so it resolves to `None`.
+fn vanilla_horse_marking_name(id: i32) -> Option<&'static str> {
+    ["white", "whitefield", "whitedots", "blackdots"]
+        .get(usize::try_from(id).ok()?.checked_sub(1)?)
+        .copied()
+}
+
+/// Horse-armor material name for a `*_horse_armor` item id, or `None` for
+/// any other stack — the armor slot only ever holds the four vanilla
+/// materials, so the suffix strip is the whole lookup.
+fn horse_armor_material(item_name: &str) -> Option<&'static str> {
+    let name = item_name.rsplit(':').next().unwrap_or(item_name);
+    match name.strip_suffix("_horse_armor")? {
+        "leather" => Some("leather"),
+        "iron" => Some("iron"),
+        "gold" => Some("gold"),
+        "diamond" => Some("diamond"),
+        _ => None,
+    }
+}
+
 /// One worn stack as the armor appearance pass reads it.
 ///
 /// The decoded components stay in [`LiveSession`]; this converts the four
@@ -15249,6 +15349,8 @@ const EQUIPMENT_SLOT_HEAD: u8 = 5;
 const EQUIPMENT_SLOT_CHEST: u8 = 4;
 const EQUIPMENT_SLOT_LEGS: u8 = 3;
 const EQUIPMENT_SLOT_FEET: u8 = 2;
+/// `EquipmentSlot.BODY` — where `AbstractHorse` keeps its armor stack.
+const EQUIPMENT_SLOT_BODY: u8 = 6;
 
 fn entity_appearance_query<'a>(
     live: &LiveSession,
@@ -15261,6 +15363,40 @@ fn entity_appearance_query<'a>(
     let slot = |wire: u8| {
         live.entity_equipment_stack(eid, wire)
             .and_then(equipment_item_for)
+    };
+    let entity_path = spec.name.rsplit(':').next().unwrap_or(spec.name);
+    // `Horse.DATA_ID_TYPE_VARIANT` packs coat and markings into one `Int`:
+    // low byte `chr` color, bits 8..=15 `chm` marking (`chk.a(chr, chm)`).
+    let (variant, marking) = if entity_path == "horse" {
+        visual
+            .as_ref()
+            .and_then(|state| state.horse_variant)
+            .map(|packed| {
+                (
+                    vanilla_horse_color_name(packed & 0xff),
+                    vanilla_horse_marking_name((packed >> 8) & 0xff),
+                )
+            })
+            .unwrap_or((None, None))
+    } else {
+        (
+            visual
+                .as_ref()
+                .and_then(|state| state.mob_variant)
+                .and_then(|id| vanilla_mob_variant_name(entity_path, id)),
+            None,
+        )
+    };
+    let horse_armor = if entity_path == "horse" {
+        live.entity_equipment_stack(eid, EQUIPMENT_SLOT_BODY)
+            .filter(|stack| stack.item_id > 0 && stack.count > 0)
+            .and_then(|stack| {
+                horse_armor_material(&crate::recipe_ingest::item_name_for_id(
+                    stack.item_id as u32,
+                ))
+            })
+    } else {
+        None
     };
     EntityAppearanceQuery {
         entity_type_id: Some(spec.entity_type_id),
@@ -15288,14 +15424,18 @@ fn entity_appearance_query<'a>(
         villager_level: villager
             .map(|(_, _, level)| u8::try_from(level.clamp(0, 5)).unwrap_or(0))
             .unwrap_or(0),
-        // Variant/marking/horse-armor/collar facts still arrive through the
-        // appearance query's named fields only for the mobs the caller
-        // classifies; the session has no decoded source for them yet.
-        variant: None,
-        marking: None,
-        horse_armor: None,
-        collar_color: None,
-        tame: false,
+        variant,
+        marking,
+        horse_armor,
+        collar_color: visual
+            .as_ref()
+            .and_then(|state| state.collar_color)
+            .and_then(|color| u8::try_from(color).ok())
+            .map(vanilla_dye_color_name),
+        tame: visual
+            .as_ref()
+            .and_then(|state| state.tame)
+            .unwrap_or(false),
         equipment: EntityEquipmentSlots {
             head: slot(EQUIPMENT_SLOT_HEAD),
             chest: slot(EQUIPMENT_SLOT_CHEST),
@@ -15332,6 +15472,10 @@ fn entity_appearance_cache_key(
             mix((biome as u64) << 32 | (profession as u64) << 8 | level as u64);
         }
         mix(visual.warden_anger.unwrap_or(0).max(0) as u64);
+        mix(visual.mob_variant.unwrap_or(-1).max(-1) as u64);
+        mix(visual.horse_variant.unwrap_or(-1).max(-1) as u64);
+        mix(visual.collar_color.unwrap_or(-1).max(-1) as u64);
+        mix(u64::from(visual.tame.unwrap_or(false)));
     }
     if let Some(tracked) = tracked {
         mix(u64::from(tracked.equipment_slots));
@@ -15345,6 +15489,7 @@ fn entity_appearance_cache_key(
         EQUIPMENT_SLOT_CHEST,
         EQUIPMENT_SLOT_LEGS,
         EQUIPMENT_SLOT_FEET,
+        EQUIPMENT_SLOT_BODY,
     ] {
         let Some(stack) = live.entity_equipment_stack(eid, wire) else {
             mix(0);
@@ -15402,10 +15547,16 @@ fn live_entity_tint(spec: EntityRigSpec, tracked: Option<&TrackedEntity>) -> [f3
 }
 
 fn live_entity_tint_interpolated(spec: EntityRigSpec, hurt_ticks: f32) -> [f32; 3] {
-    let base = live_entity_tint(spec, None);
-    let hurt = [1.0, 0.45, 0.45];
-    let amount = (hurt_ticks / 10.0).clamp(0.0, 1.0);
-    std::array::from_fn(|channel| base[channel] + (hurt[channel] - base[channel]) * amount)
+    // Vanilla `LivingEntityRenderer.getOverlayCoords`: `hurtTime > 0 ||
+    // deathTime > 0` selects the constant red hurt overlay for the whole
+    // window — there is no intensity ramp. The interpolated sample decays
+    // toward zero after the last hurt packet, so the same `> 0.5` threshold
+    // `pose.base.hurt_flash` uses decides when the overlay releases.
+    if hurt_ticks > 0.5 {
+        [1.0, 0.45, 0.45]
+    } else {
+        live_entity_tint(spec, None)
+    }
 }
 
 /// Deterministic vibrant colour for the fox's held mouth item — the
@@ -16288,10 +16439,59 @@ mod tests {
         assert!((next.hurt_ticks - 5.0).abs() < 1.0e-5);
         assert!((next.limb_swing - 8.0f32.rem_euclid(std::f32::consts::TAU)).abs() < 1.0e-5);
         assert!((next.limb_swing_amount - 0.5).abs() < 1.0e-5);
-        assert_ne!(
-            live_entity_tint_interpolated(*live.entity_rig(90).unwrap(), next.hurt_ticks),
-            live_entity_tint(*live.entity_rig(90).unwrap(), None),
+        // Vanilla `getOverlayCoords` is a constant red overlay for the whole
+        // `hurtTime > 0` window — no 10-tick ramp — so every positive sample
+        // reports the same tint and only the release returns to the hue.
+        let spec = *live.entity_rig(90).unwrap();
+        let hurt = [1.0, 0.45, 0.45];
+        assert_eq!(live_entity_tint_interpolated(spec, next.hurt_ticks), hurt);
+        assert_eq!(live_entity_tint_interpolated(spec, 10.0), hurt);
+        assert_eq!(live_entity_tint_interpolated(spec, 0.6), hurt);
+        assert_eq!(
+            live_entity_tint_interpolated(spec, 0.0),
+            live_entity_tint(spec, None)
         );
+        assert_eq!(live_entity_tint_interpolated(spec, 0.4), live_entity_tint(spec, None));
+    }
+
+    /// The metadata-id -> variant-name tables are the jar-bytecode orders
+    /// (`cgj`/`cfi`/`cfp` clinit and the `cfo$v`/`cfy$g`/`cgq$d`/`cfu$b`/`cov$b`
+    /// enum ordinals); these pins keep a reorder from silently swapping
+    /// textures. Out-of-range ids must resolve to `None` so the entity keeps
+    /// its default sheet.
+    #[test]
+    fn mob_variant_names_follow_the_pinned_jar_orders() {
+        assert_eq!(vanilla_mob_variant_name("wolf", 0), Some("pale"));
+        assert_eq!(vanilla_mob_variant_name("wolf", 8), Some("striped"));
+        assert_eq!(vanilla_mob_variant_name("wolf", 9), None);
+        assert_eq!(vanilla_mob_variant_name("cat", 0), Some("tabby"));
+        assert_eq!(vanilla_mob_variant_name("cat", 10), Some("all_black"));
+        assert_eq!(vanilla_mob_variant_name("cat", 11), None);
+        assert_eq!(vanilla_mob_variant_name("frog", 2), Some("cold"));
+        assert_eq!(vanilla_mob_variant_name("fox", 1), Some("snow"));
+        assert_eq!(vanilla_mob_variant_name("axolotl", 4), Some("blue"));
+        assert_eq!(vanilla_mob_variant_name("parrot", 0), Some("red_blue"));
+        assert_eq!(vanilla_mob_variant_name("boat", 8), Some("bamboo"));
+        assert_eq!(vanilla_mob_variant_name("chest_boat", 0), Some("oak"));
+        assert_eq!(vanilla_mob_variant_name("rabbit", 5), Some("salt"));
+        // `cfy$g.EVIL` sits outside the `0..=5` run at `bipush 99`.
+        assert_eq!(vanilla_mob_variant_name("rabbit", 99), Some("evil"));
+        assert_eq!(vanilla_mob_variant_name("rabbit", 6), None);
+        assert_eq!(vanilla_mob_variant_name("cow", 0), None);
+
+        assert_eq!(vanilla_horse_color_name(0), Some("white"));
+        assert_eq!(vanilla_horse_color_name(6), Some("dark_brown"));
+        assert_eq!(vanilla_horse_color_name(7), None);
+        // `chm` marking id 0 is `NONE` (no overlay sheet); ids 1..=4 name
+        // the four marking sheets.
+        assert_eq!(vanilla_horse_marking_name(0), None);
+        assert_eq!(vanilla_horse_marking_name(1), Some("white"));
+        assert_eq!(vanilla_horse_marking_name(4), Some("blackdots"));
+        assert_eq!(vanilla_horse_marking_name(5), None);
+
+        assert_eq!(horse_armor_material("minecraft:diamond_horse_armor"), Some("diamond"));
+        assert_eq!(horse_armor_material("minecraft:iron_horse_armor"), Some("iron"));
+        assert_eq!(horse_armor_material("minecraft:diamond_chestplate"), None);
     }
 
     #[test]

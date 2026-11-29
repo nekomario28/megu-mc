@@ -2831,6 +2831,23 @@ pub struct EntityVisualState {
     /// `PrimedTnt` tracked data (`DATA_BLOCK_STATE`, index 9): the block
     /// whose model vanilla renders, default `minecraft:tnt`.
     pub tnt_block_state: Option<i32>,
+    /// Mob variant id decoded from `set_entity_data`, normalized to the
+    /// zero-based id vanilla's variant enum/registry assigns: the wolf/cat/
+    /// frog registry ids (the wolf holder codec's wire `id + 1` is already
+    /// removed) and the fox/rabbit/axolotl/parrot/boat enum ordinals. `None`
+    /// for entities without a variant slot.
+    pub mob_variant: Option<i32>,
+    /// `Horse.DATA_ID_TYPE_VARIANT` (`chk.cc`): the packed coat/markings word
+    /// — low byte is the `chr` color id, bits 8..=15 the `chm` marking id
+    /// (`chk.a(chr, chm)` shifts the marking left by 8 and masks with
+    /// `0xFF00`).
+    pub horse_variant: Option<i32>,
+    /// `DyeColor` ordinal from the wolf (`cgh.ci`) or cat (`cfh.cm`) collar
+    /// metadata; both are `Int` slots holding the dye id.
+    pub collar_color: Option<i32>,
+    /// `TamableAnimal.DATA_FLAGS_ID` (`bul.cd`) tame bit `0x04` — set when the
+    /// owner UUID lands (`bul.b(ZZ)`), read for wolf/cat/parrot.
+    pub tame: Option<bool>,
 }
 
 /// Decoded visual state for a tracked block entity or its latest `0x55` event.
@@ -5144,6 +5161,12 @@ impl WorldState {
             Some(crate::protocol::DecodedEntityMetadataValue::Bool(value)) => Some(*value),
             _ => None,
         };
+        let as_byte = |index| match value(index) {
+            Some(crate::protocol::DecodedEntityMetadataValue::Byte(bits)) => {
+                Some(*bits as u8)
+            }
+            _ => None,
+        };
         let entity_name = protocol_767_entity_name(entity.entity_type).unwrap_or("");
         let mut visual = EntityVisualState {
             on_fire: flags & 0x01 != 0,
@@ -5247,6 +5270,64 @@ impl WorldState {
         } else {
             None
         };
+        // Variant/collar/tame slots, indices verified against the pinned
+        // 1.21.1 jar's `defineSynchedData` (`aka$a.a` calls in clinit order):
+        // wolf `cgh` (VARIANT=22 holder, COLLAR=20, FLAGS=17 via `bul`),
+        // cat `cfh` (VARIANT=19, COLLAR=22), parrot `cfu` (VARIANT=19),
+        // fox `cfo` (VARIANT=17), rabbit `cfy` (VARIANT=17), frog `cgy`
+        // (VARIANT=17), axolotl `cgq` (VARIANT=17), horse `chk` (VARIANT=18),
+        // boat `cov`/`chest_boat` (TYPE=11).
+        match entity_name {
+            "minecraft:wolf" => {
+                visual.tame = as_byte(17).map(|flags| flags & 0x04 != 0);
+                visual.collar_color = as_varint(20);
+                visual.mob_variant = match value(22) {
+                    // `cgh.ck` serializes through `cgi.d`, a
+                    // `ByteBufCodecs.holder`-style codec: the wire varint is
+                    // the registry id + 1 (`write_varint_id_plus_one` in
+                    // proto's `MetaValue::WolfVariant`), so zero-based ids
+                    // arrive one high.
+                    Some(crate::protocol::DecodedEntityMetadataValue::WolfVariant(id)) => {
+                        Some(id.saturating_sub(1))
+                    }
+                    _ => None,
+                };
+            }
+            "minecraft:cat" => {
+                visual.tame = as_byte(17).map(|flags| flags & 0x04 != 0);
+                visual.collar_color = as_varint(22);
+                visual.mob_variant = match value(19) {
+                    Some(crate::protocol::DecodedEntityMetadataValue::CatVariant(id)) => {
+                        Some(*id)
+                    }
+                    _ => None,
+                };
+            }
+            "minecraft:parrot" => {
+                visual.tame = as_byte(17).map(|flags| flags & 0x04 != 0);
+                visual.mob_variant = as_varint(19);
+            }
+            "minecraft:fox"
+            | "minecraft:rabbit"
+            | "minecraft:axolotl" => {
+                visual.mob_variant = as_varint(17);
+            }
+            "minecraft:frog" => {
+                visual.mob_variant = match value(17) {
+                    Some(crate::protocol::DecodedEntityMetadataValue::FrogVariant(id)) => {
+                        Some(*id)
+                    }
+                    _ => None,
+                };
+            }
+            "minecraft:horse" => {
+                visual.horse_variant = as_varint(18);
+            }
+            "minecraft:boat" | "minecraft:chest_boat" => {
+                visual.mob_variant = as_varint(11);
+            }
+            _ => {}
+        }
         Some(visual)
     }
 
@@ -8506,5 +8587,134 @@ mod survival_wiring_tests {
         assert!(world.is_raining);
         assert_eq!(world.rain_level, 0.0);
         assert_eq!(world.thunder_level, thunder);
+    }
+
+    /// `entity_visual_state` must surface the vanilla variant/collar/tame
+    /// slots the appearance query consumes. Slot indices verified against the
+    /// pinned 1.21.1 jar: wolf `cgh` (FLAGS=17 via `bul`, COLLAR=20,
+    /// VARIANT=22 holder codec whose wire varint is registry id + 1), cat
+    /// `cfh` (VARIANT=19 `CatVariant`, COLLAR=22), parrot `cfu` (VARIANT=19),
+    /// fox `cfo`/rabbit `cfy`/axolotl `cgq` (VARIANT=17), frog `cgy`
+    /// (VARIANT=17 `FrogVariant`), horse `chk` (`DATA_ID_TYPE_VARIANT`=18
+    /// packed coat|marking), boat `cov` (TYPE=11). Entity-type ids are the
+    /// protocol-767 `minecraft:entity_type` registry ids.
+    #[test]
+    fn entity_visual_state_decodes_variant_collar_tame_and_horse_metadata() {
+        use crate::protocol::DecodedEntityMetadataValue as Meta;
+        let mut world = WorldState::new(DimensionMeta::default(), BlockTable::builtin());
+        let spawn = |world: &mut WorldState, eid: i32, entity_type: i32| {
+            world.entities.insert(
+                eid,
+                TrackedEntity {
+                    eid,
+                    uuid: [0; 16],
+                    entity_type,
+                    pos_q: [0; 3],
+                    pos: [0.0; 3],
+                    vel: [0.0; 3],
+                    yaw_deg: 0.0,
+                    pitch_deg: 0.0,
+                    head_yaw_deg: 0.0,
+                    on_ground: true,
+                    hurt_ticks: 0,
+                    last_animation: None,
+                    equipment_slots: 0,
+                },
+            );
+        };
+        let set_meta = |world: &mut WorldState, eid: i32, entries: Vec<(u8, Meta)>| {
+            world.entity_metadata.insert(
+                eid,
+                entries
+                    .into_iter()
+                    .map(|(index, value)| DecodedEntityMetadataEntry { index, value })
+                    .collect(),
+            );
+        };
+
+        // Wolf (entity_type 122): tame bit 0x04 in the TamableAnimal flags
+        // byte, collar dye 14, holder-codec variant wire value 2 -> id 1.
+        spawn(&mut world, 1, 122);
+        set_meta(
+            &mut world,
+            1,
+            vec![
+                (17, Meta::Byte(0x04)),
+                (20, Meta::VarInt(14)),
+                (22, Meta::WolfVariant(2)),
+            ],
+        );
+        let wolf = world.entity_visual_state(1).unwrap();
+        assert_eq!(wolf.tame, Some(true));
+        assert_eq!(wolf.collar_color, Some(14));
+        assert_eq!(wolf.mob_variant, Some(1));
+        assert_eq!(wolf.horse_variant, None);
+
+        // Cat (15): variant 6, collar dye 9.
+        spawn(&mut world, 2, 15);
+        set_meta(
+            &mut world,
+            2,
+            vec![
+                (17, Meta::Byte(0x04)),
+                (19, Meta::CatVariant(6)),
+                (22, Meta::VarInt(9)),
+            ],
+        );
+        let cat = world.entity_visual_state(2).unwrap();
+        assert_eq!(cat.tame, Some(true));
+        assert_eq!(cat.mob_variant, Some(6));
+        assert_eq!(cat.collar_color, Some(9));
+
+        // Horse (53): packed variant word, marking in bits 8..=15.
+        spawn(&mut world, 3, 53);
+        set_meta(&mut world, 3, vec![(18, Meta::VarInt(0x0302))]);
+        assert_eq!(world.entity_visual_state(3).unwrap().horse_variant, Some(0x0302));
+
+        // Boat (10) and chest boat (17) share `cov`'s TYPE slot.
+        spawn(&mut world, 4, 10);
+        set_meta(&mut world, 4, vec![(11, Meta::VarInt(4))]);
+        assert_eq!(world.entity_visual_state(4).unwrap().mob_variant, Some(4));
+        spawn(&mut world, 5, 17);
+        set_meta(&mut world, 5, vec![(11, Meta::VarInt(8))]);
+        assert_eq!(world.entity_visual_state(5).unwrap().mob_variant, Some(8));
+
+        // Parrot (75), frog (43), fox (42), rabbit (84), axolotl (5).
+        spawn(&mut world, 6, 75);
+        set_meta(
+            &mut world,
+            6,
+            vec![(17, Meta::Byte(0x04)), (19, Meta::VarInt(2))],
+        );
+        let parrot = world.entity_visual_state(6).unwrap();
+        assert_eq!(parrot.tame, Some(true));
+        assert_eq!(parrot.mob_variant, Some(2));
+
+        spawn(&mut world, 7, 43);
+        set_meta(&mut world, 7, vec![(17, Meta::FrogVariant(1))]);
+        assert_eq!(world.entity_visual_state(7).unwrap().mob_variant, Some(1));
+
+        spawn(&mut world, 8, 42);
+        set_meta(&mut world, 8, vec![(17, Meta::VarInt(1))]);
+        assert_eq!(world.entity_visual_state(8).unwrap().mob_variant, Some(1));
+
+        // The rabbit `EVIL` id rides the same VarInt slot at 99.
+        spawn(&mut world, 9, 84);
+        set_meta(&mut world, 9, vec![(17, Meta::VarInt(99))]);
+        assert_eq!(world.entity_visual_state(9).unwrap().mob_variant, Some(99));
+
+        spawn(&mut world, 10, 5);
+        set_meta(&mut world, 10, vec![(17, Meta::VarInt(4))]);
+        assert_eq!(world.entity_visual_state(10).unwrap().mob_variant, Some(4));
+
+        // Donkey (25) has no variant/collar/tame slots of its own: an
+        // unrelated metadata index must not leak into the visual state.
+        spawn(&mut world, 11, 25);
+        set_meta(&mut world, 11, vec![(18, Meta::VarInt(7))]);
+        let donkey = world.entity_visual_state(11).unwrap();
+        assert_eq!(donkey.mob_variant, None);
+        assert_eq!(donkey.horse_variant, None);
+        assert_eq!(donkey.tame, None);
+        assert_eq!(donkey.collar_color, None);
     }
 }
