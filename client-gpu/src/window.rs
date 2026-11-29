@@ -17044,10 +17044,10 @@ mod tests {
     #[test]
     fn rig_pose_slim_arms_follows_player_uuid_parity() {
         let mut live = LiveSession::offline_with_null_audio();
-        let slim_uuid = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
-        let wide_uuid = [0u8; 16];
-        assert!(default_skin_for_uuid(slim_uuid).1, "odd XOR parity is slim");
-        assert!(!default_skin_for_uuid(wide_uuid).1, "even XOR parity is wide");
+        let slim_uuid = [0u8; 16];
+        let wide_uuid = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9];
+        assert!(default_skin_for_uuid(slim_uuid).1, "hash 0 is slim");
+        assert!(!default_skin_for_uuid(wide_uuid).1, "hash 9 is wide");
         let (slim_eid, wide_eid) = (41, 42);
         window_test_add_entity(&mut live, slim_eid, 128, [0.0, 64.0, 0.0]);
         window_test_add_entity(&mut live, wide_eid, 128, [8.0, 64.0, 0.0]);

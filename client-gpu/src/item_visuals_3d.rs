@@ -1604,7 +1604,8 @@ mod tests {
         assert_eq!(bed_entity_mesh("red").len(), 6 * 6);
         assert_eq!(banner_entity_mesh().len(), 3 * 6);
         assert_eq!(conduit_entity_mesh().len(), 6);
-        assert_eq!(decorated_pot_entity_mesh("base", ["s0", "s1", "s2", "s3"]).len(), 8 * 6);
+        // 4 base cubes (neck/top/bottom/collar = 24 faces) + 4 single-sided sherd walls = 28.
+        assert_eq!(decorated_pot_entity_mesh("base", ["s0", "s1", "s2", "s3"]).len(), 28);
         assert_eq!(skull_entity_mesh(SkullLayer::Mob, "tex").len(), 6);
         assert_eq!(skull_entity_mesh(SkullLayer::Humanoid, "tex").len(), 2 * 6);
         assert_eq!(skull_entity_mesh(SkullLayer::Dragon, "tex").len(), 7 * 6);
