@@ -4252,7 +4252,10 @@ fn datapack_biome_parse(id: &str, body: &str) -> Option<DatapackCustomBiome> {
 /// `directory_datapack_entries`.
 fn datapack_biome_entries(pack: &std::path::Path, zip: bool) -> Vec<(String, String)> {
     if zip {
-        return zip_datapack_entries(pack)
+        let Ok(raw) = std::fs::read(pack) else {
+            return Vec::new();
+        };
+        return zip_datapack_entries(&raw)
             .unwrap_or_default()
             .into_iter()
             .filter_map(|(path, body)| {
@@ -4267,7 +4270,7 @@ fn datapack_biome_entries(pack: &std::path::Path, zip: bool) -> Vec<(String, Str
     let mut files = Vec::new();
     let data = pack.join("data");
     let Ok(namespaces) = std::fs::read_dir(&data) else {
-        return files;
+        return Vec::new();
     };
     for namespace in namespaces.flatten() {
         let biome_dir = namespace.path().join("worldgen/biome");

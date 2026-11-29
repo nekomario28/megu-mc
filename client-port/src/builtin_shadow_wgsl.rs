@@ -1222,11 +1222,7 @@ pub fn foliage_backlit_sss(
     };
     let through = dot(scale(view, -1.0), sun).clamp(0.0, 1.0).powi(3);
     let gain = through * translucency * sky_gate * shadow;
-    albedo
-        .iter()
-        .zip(sun_color.iter())
-        .map(|(&a, &s)| (gain * a * s).clamp(0.0, 4.0))
-        .collect()
+    std::array::from_fn(|i| (gain * albedo[i] * sun_color[i]).clamp(0.0, 4.0))
 }
 
 /// Two-layer world-space wave normal for water surfaces. `world_xz` is the

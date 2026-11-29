@@ -15103,7 +15103,7 @@ mod block_overlay {
     /// Arm the weather/sunlight overlay pass with the mod's seasonal offset
     /// and melt threshold. Non-finite values are rejected: they could only
     /// produce a rule that never melts.
-    pub(crate) fn arm_weather_sunlight_tick(season_temp_offset: f32, melt_temp_threshold: f32) {
+    pub(crate) fn arm_weather_sunlight_rule(season_temp_offset: f32, melt_temp_threshold: f32) {
         if !season_temp_offset.is_finite() || !melt_temp_threshold.is_finite() {
             return;
         }
@@ -15116,7 +15116,7 @@ mod block_overlay {
     }
 
     /// Disarm the pass; the next [`weather_sunlight_tick`] is a no-op again.
-    pub(crate) fn disarm_weather_sunlight_tick() {
+    pub(crate) fn disarm_weather_sunlight_rule() {
         *weather_sunlight_rule()
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
@@ -15481,7 +15481,7 @@ mod block_overlay {
 
         #[test]
         fn weather_sunlight_tick_is_inert_until_a_mod_arms_it() {
-            disarm_weather_sunlight_tick();
+            disarm_weather_sunlight_rule();
             assert!(!weather_sunlight_tick_armed());
             // Unarmed: even with overlays present the pass must not touch
             // them.
@@ -15497,11 +15497,11 @@ mod block_overlay {
 
             // Arming with non-finite parameters is rejected rather than
             // stored.
-            arm_weather_sunlight_tick(f32::NAN, 0.0);
+            arm_weather_sunlight_rule(f32::NAN, 0.0);
             assert!(!weather_sunlight_tick_armed());
-            arm_weather_sunlight_tick(-0.2, 0.4);
+            arm_weather_sunlight_rule(-0.2, 0.4);
             assert!(weather_sunlight_tick_armed());
-            disarm_weather_sunlight_tick();
+            disarm_weather_sunlight_rule();
             assert!(!weather_sunlight_tick_armed());
         }
     }

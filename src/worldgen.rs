@@ -4391,8 +4391,8 @@ impl Gen {
             if guard.len() > 64 {
                 guard.clear();
             }
-            if let Some((s, entries)) = guard.get(path) {
-                if *s == stamp {
+            if let Some((s0, s1, entries)) = guard.get(path) {
+                if (*s0, *s1) == stamp {
                     return Some(std::sync::Arc::clone(entries));
                 }
             }
@@ -4402,7 +4402,7 @@ impl Gen {
         cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(path.to_path_buf(), (stamp, std::sync::Arc::clone(&entries)));
+            .insert(path.to_path_buf(), (stamp.0, stamp.1, std::sync::Arc::clone(&entries)));
         Some(entries)
     }
 
@@ -5112,7 +5112,7 @@ impl Gen {
         if extra.is_empty() {
             return;
         }
-        extra.sort();
+        extra.sort_by(|a, b| a.0.cmp(&b.0));
         let d = std::sync::Arc::make_mut(&mut self.data);
         for (name, weather) in extra {
             if d.bleaf.contains_key(&name) {

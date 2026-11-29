@@ -5141,8 +5141,8 @@ pub(crate) mod generic_structures {
                 None => (0, 0),
                 Some(J::Num(n)) => (*n as i32, *n as i32),
                 Some(o @ J::Obj(_)) => {
-                    let bottom = o.get("bottom").and_then(|b| b.num()).unwrap_or(0.0) as i32;
-                    let top = o.get("top").and_then(|t| t.num()).unwrap_or(0.0) as i32;
+                    let bottom = o.get("bottom").map(|b| b.num()).unwrap_or(0.0) as i32;
+                    let top = o.get("top").map(|t| t.num()).unwrap_or(0.0) as i32;
                     (bottom, top)
                 }
                 _ => return Err("invalid dimension_padding".into()),
@@ -5243,7 +5243,7 @@ pub(crate) mod generic_structures {
                 .ok_or("missing or invalid `structures`")?
                 .iter()
                 .filter_map(|e| {
-                    let structure = ns(jstrf(e, "structure")?);
+                    let structure = ns(&jstrf(e, "structure")?);
                     let weight = e.get("weight").map(|w| w.num()).unwrap_or(1.0) as i32;
                     Some((structure, weight))
                 })
@@ -7017,7 +7017,7 @@ mod template_structures_tests {
 
     /// The oracle's `ScriptedTerrain`, including its `stateAt`/`baseHeight`.
     #[derive(Clone)]
-    struct SceneSpec {
+    pub(super) struct SceneSpec {
         min_y: i32,
         height: i32,
         sea: i32,
@@ -7032,7 +7032,7 @@ mod template_structures_tests {
     }
 
     impl SceneSpec {
-        fn parse(terrain: Option<&J>, reg: &BReg) -> Self {
+        pub(super) fn parse(terrain: Option<&J>, reg: &BReg) -> Self {
             let mut scene = SceneSpec {
                 min_y: -64,
                 height: 384,
@@ -7140,7 +7140,7 @@ mod template_structures_tests {
         }
     }
 
-    struct TestWorld {
+    pub(super) struct TestWorld {
         scene: SceneSpec,
         writes: HashMap<Pos, u32>,
         /// `getRawBrightness(pos, 0)` for the scripted scene: `None` models a world with no
@@ -7150,7 +7150,7 @@ mod template_structures_tests {
     }
 
     impl TestWorld {
-        fn new(scene: SceneSpec) -> Self {
+        pub(super) fn new(scene: SceneSpec) -> Self {
             TestWorld {
                 scene,
                 writes: HashMap::new(),
@@ -9545,10 +9545,12 @@ mod support_shape_matrix_tests {
     /// datapack (structure/structure_set/template_pool/processor_list JSON plus
     /// gzipped `.nbt` templates) expands through the generic jigsaw kernel and
     /// `random_spread` admits deterministically.
+    #[cfg(megu_vanilla_data)]
     mod generic_jigsaw {
         use super::*;
         use crate::block_registry::HeightmapKind;
         use crate::generation_math::Xor;
+        use super::super::template_structures_tests::{SceneSpec, TestWorld};
         use crate::json::jparse;
         use crate::nbt::{NbtString, Tag};
         use crate::structure_template::generic_structures as gj;
