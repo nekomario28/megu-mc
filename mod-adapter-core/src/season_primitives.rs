@@ -33,6 +33,13 @@
 //!    decoded fail-closed (bad magic, wrong version, out-of-range
 //!    sub-season, unknown flag bits, truncation, or trailing bytes all
 //!    reject).
+//! 6. [`SeasonSignal`]: one tiny `Copy` env signal — season phase, temperature
+//!    offset, foliage/grass tint, snow-line shift, leaf-fall / dust-mote /
+//!    firefly rates, snow acoustic absorption — that MeguNatural and spatial
+//!    audio read instead of depending on this module's internals. Any season
+//!    mod (or the built-in `SSN1` stream) drives it with
+//!    [`SeasonSignal::from_season_state`]; vanilla builds get the exact
+//!    identity from [`SeasonSignal::vanilla_default`].
 //!
 //! Clean-room note: every rule, threshold, anchor colour, and wire layout
 //! here is an original declarative design — no code, constants, or data
@@ -1352,4 +1359,357 @@ pub fn decode_ssn1(bytes: &[u8]) -> Option<SeasonSyncState> {
         frozen_season: flags & FLAG_FROZEN_SEASON != 0,
         snow_enabled: flags & FLAG_SNOW_ENABLED != 0,
     })
+}
+
+// ===========================================================================
+// 6. SeasonSignal — the thin env seam consumed by render & audio
+// ===========================================================================
+
+/// Seasonal temperature offsets ordered `Spring, Summer, Autumn, Winter`.
+///
+/// Mirrors [`BiomeClimateRules::default`]'s `temperate_offsets`; the
+/// `season_signal_temp_offsets_mirror_temperate_rules` unit test pins the
+/// two together so they cannot drift.
+const SIGNAL_TEMP_OFFSETS: [f32; 4] = [0.10, 0.30, -0.05, -0.70];
+
+/// Per-season scalar anchors of [`SeasonSignal`], indexed by
+/// [`Season::index`]. Floats outside this table (phase, tints) come from the
+/// existing smooth calendar and anchor-lerp pipelines.
+#[derive(Clone, Copy)]
+struct SignalAnchors {
+    leaf_fall_rate_mul: f32,
+    dust_mote_mul: f32,
+    firefly_mul: f32,
+    snow_acoustic_absorption: f32,
+    snow_line_offset_y: i32,
+}
+
+/// `Spring, Summer, Autumn, Winter` — autumn sheds leaves and warms its
+/// palette, summer swarms fireflies, winter pulls the snow line down and
+/// muffles audio.
+const SIGNAL_ANCHORS: [SignalAnchors; 4] = [
+    SignalAnchors {
+        leaf_fall_rate_mul: 0.25,
+        dust_mote_mul: 2.0,
+        firefly_mul: 0.35,
+        snow_acoustic_absorption: 0.0,
+        snow_line_offset_y: 8,
+    },
+    SignalAnchors {
+        leaf_fall_rate_mul: 1.0,
+        dust_mote_mul: 1.0,
+        firefly_mul: 1.8,
+        snow_acoustic_absorption: 0.0,
+        snow_line_offset_y: 32,
+    },
+    SignalAnchors {
+        leaf_fall_rate_mul: 2.5,
+        dust_mote_mul: 0.5,
+        firefly_mul: 0.6,
+        snow_acoustic_absorption: 0.05,
+        snow_line_offset_y: -4,
+    },
+    SignalAnchors {
+        leaf_fall_rate_mul: 0.5,
+        dust_mote_mul: 0.15,
+        firefly_mul: 0.0,
+        snow_acoustic_absorption: 0.6,
+        snow_line_offset_y: -32,
+    },
+];
+
+/// The whole season → environment seam: one `Copy`, allocation-free struct
+/// that a renderer (MeguNatural foliage/snow-line) or an audio mixer
+/// (spatial tail, snow absorption) reads per frame.
+///
+/// Nothing in this struct is season-mod specific — a Serene Seasons style
+/// mod, a datapack season, the built-in `SSN1` stream, or a mod with its own
+/// calendar all produce it. Consumers therefore depend on
+/// [`SeasonSignal`] alone and never on [`SeasonState`], [`Season`], or the
+/// tinting rules, which is what keeps the core season surface from bloating
+/// per consumer.
+///
+/// Vanilla builds use [`SeasonSignal::vanilla_default`], whose multipliers
+/// are the exact identity (`1.0`) and whose offsets are `0`, so an
+/// unpatched host renders and mixes bit-identically to no-signal at all.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SeasonSignal {
+    /// `false` when no season source drives the world — consumers must fall
+    /// back to their vanilla path and ignore every other field.
+    pub active: bool,
+    /// Position in the year, `0.0..1.0` (`0.0` = `EarlySpring` start,
+    /// `0.75` = `EarlyWinter` start).
+    pub season_phase: f32,
+    /// Temperature offset added to a column's base temperature
+    /// (negative in winter, positive in summer).
+    pub temp_offset: f32,
+    /// Foliage RGB multiplier (autumn amber, winter frost).
+    pub foliage_tint_mul: [f32; 3],
+    /// Grass RGB multiplier — milder than foliage so lawns stay readable.
+    pub grass_tint_mul: [f32; 3],
+    /// Snow-line altitude shift in blocks: positive raises the line (less
+    /// snow, summer), negative lowers it (more snow, winter).
+    pub snow_line_offset_y: i32,
+    /// Leaf-fall particle rate multiplier (peaks in autumn).
+    pub leaf_fall_rate_mul: f32,
+    /// Drifting dust-mote particle rate multiplier (peaks in spring).
+    pub dust_mote_mul: f32,
+    /// Firefly particle/ambience multiplier (peaks on summer nights).
+    pub firefly_mul: f32,
+    /// Snow acoustic absorption, `0.0..=1.0` — how much a spatial-audio
+    /// tail is muffled by snow cover (`0.0` = no snow, dry mix).
+    pub snow_acoustic_absorption: f32,
+}
+
+impl SeasonSignal {
+    /// The exact vanilla identity: inactive, every multiplier `1.0`, every
+    /// offset `0`. Rendering or mixing with this signal is a no-op.
+    pub const fn vanilla_default() -> Self {
+        Self {
+            active: false,
+            season_phase: 0.0,
+            temp_offset: 0.0,
+            foliage_tint_mul: [1.0, 1.0, 1.0],
+            grass_tint_mul: [1.0, 1.0, 1.0],
+            snow_line_offset_y: 0,
+            leaf_fall_rate_mul: 1.0,
+            dust_mote_mul: 1.0,
+            firefly_mul: 1.0,
+            snow_acoustic_absorption: 0.0,
+        }
+    }
+
+    /// `true` when this signal is the untouched vanilla identity — a cheap
+    /// consumer-side short circuit before touching any tint or rate.
+    pub fn is_vanilla_identity(&self) -> bool {
+        *self == Self::vanilla_default()
+    }
+
+    /// `true` when every scalar and tint channel is finite. A consumer that
+    /// feeds these values into a shader or a mix gain checks this once
+    /// instead of defending each field.
+    pub fn is_finite(&self) -> bool {
+        self.season_phase.is_finite()
+            && self.temp_offset.is_finite()
+            && self.foliage_tint_mul.iter().all(|c| c.is_finite())
+            && self.grass_tint_mul.iter().all(|c| c.is_finite())
+            && self.leaf_fall_rate_mul.is_finite()
+            && self.dust_mote_mul.is_finite()
+            && self.firefly_mul.is_finite()
+            && self.snow_acoustic_absorption.is_finite()
+    }
+
+    /// Derive the env signal from a calendar snapshot.
+    ///
+    /// Tints come from the module's smooth anchor lerp at default autumn
+    /// strength with no biome preservation (the signal is global, a biome
+    /// refinement stays the caller's job); the temperature offset is the
+    /// temperate seasonal offset; the particle rates and acoustic absorption
+    /// come from the per-season anchor table.
+    pub fn from_season_state(state: &SeasonState) -> Self {
+        let idx = state.season.index() as usize;
+        let anchors = SIGNAL_ANCHORS[idx];
+        Self {
+            active: true,
+            season_phase: clamp_unit(state.year_phase),
+            temp_offset: SIGNAL_TEMP_OFFSETS[idx],
+            foliage_tint_mul: lerp_anchors(&FOLIAGE_ANCHORS, state),
+            grass_tint_mul: lerp_anchors(&GRASS_ANCHORS, state),
+            snow_line_offset_y: anchors.snow_line_offset_y,
+            leaf_fall_rate_mul: anchors.leaf_fall_rate_mul,
+            dust_mote_mul: anchors.dust_mote_mul,
+            firefly_mul: anchors.firefly_mul,
+            snow_acoustic_absorption: anchors.snow_acoustic_absorption,
+        }
+    }
+}
+
+impl Default for SeasonSignal {
+    /// [`SeasonSignal::vanilla_default`] — never the derived `0.0`
+    /// multipliers a plain `derive(Default)` would produce.
+    fn default() -> Self {
+        Self::vanilla_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn season_state(season: Season) -> SeasonState {
+        // Day 0 of the middle sub-season of `season` gives progress 0.0 at
+        // the anchor the season is named for.
+        let sub = SubSeason::from_index(season.index() * 3 + 1).expect("sub-season index");
+        let cfg = SeasonCalendarConfig::default();
+        let day = u64::from(sub.index()) * u64::from(cfg.days_per_sub_season);
+        SeasonState::from_world_ticks(day * cfg.ticks_per_day, &cfg)
+    }
+
+    #[test]
+    fn season_signal_vanilla_default_is_exact_identity() {
+        let signal = SeasonSignal::vanilla_default();
+        assert!(!signal.active);
+        assert_eq!(signal.season_phase, 0.0);
+        assert_eq!(signal.temp_offset, 0.0);
+        assert_eq!(signal.foliage_tint_mul, [1.0, 1.0, 1.0]);
+        assert_eq!(signal.grass_tint_mul, [1.0, 1.0, 1.0]);
+        assert_eq!(signal.snow_line_offset_y, 0);
+        assert_eq!(signal.leaf_fall_rate_mul, 1.0);
+        assert_eq!(signal.dust_mote_mul, 1.0);
+        assert_eq!(signal.firefly_mul, 1.0);
+        assert_eq!(signal.snow_acoustic_absorption, 0.0);
+        assert!(signal.is_vanilla_identity());
+        // `Default` must be the identity, not the derived zeros.
+        assert_eq!(SeasonSignal::default(), signal);
+        // Every value is finite, so no consumer divides by NaN later.
+        for v in [
+            signal.season_phase,
+            signal.temp_offset,
+            signal.leaf_fall_rate_mul,
+            signal.dust_mote_mul,
+            signal.firefly_mul,
+            signal.snow_acoustic_absorption,
+        ] {
+            assert!(v.is_finite());
+        }
+    }
+
+    #[test]
+    fn season_signal_autumn_has_high_leaf_fall_and_warm_foliage() {
+        let autumn = SeasonSignal::from_season_state(&season_state(Season::Autumn));
+        assert!(autumn.active);
+        for other in [Season::Spring, Season::Summer, Season::Winter] {
+            let o = SeasonSignal::from_season_state(&season_state(other));
+            assert!(
+                autumn.leaf_fall_rate_mul > o.leaf_fall_rate_mul,
+                "autumn leaf fall {} must exceed {other:?} {}",
+                autumn.leaf_fall_rate_mul,
+                o.leaf_fall_rate_mul
+            );
+        }
+        assert!(autumn.leaf_fall_rate_mul >= 2.0);
+        // Warm = red lifted, blue pulled down, still in autumn's amber band.
+        let f = autumn.foliage_tint_mul;
+        assert!(f[0] > f[1] && f[1] > f[2], "autumn foliage is warm: {f:?}");
+        assert!(f[0] > 1.0, "autumn lifts red: {f:?}");
+        assert!(f[2] < 0.8, "autumn pulls blue: {f:?}");
+    }
+
+    #[test]
+    fn season_signal_winter_has_negative_temp_offset_and_snow_absorption() {
+        let winter = SeasonSignal::from_season_state(&season_state(Season::Winter));
+        assert!(
+            winter.temp_offset < 0.0,
+            "winter temp {}",
+            winter.temp_offset
+        );
+        assert!(
+            winter.snow_acoustic_absorption > 0.0,
+            "winter snow must absorb: {}",
+            winter.snow_acoustic_absorption
+        );
+        assert!(winter.snow_acoustic_absorption <= 1.0);
+        // Snow line drops below sea level in winter, rises in summer.
+        assert!(winter.snow_line_offset_y < 0);
+        let summer = SeasonSignal::from_season_state(&season_state(Season::Summer));
+        assert!(summer.snow_line_offset_y > winter.snow_line_offset_y);
+        assert!(summer.temp_offset > winter.temp_offset);
+        // No other season muffles audio as much as winter.
+        for other in [Season::Spring, Season::Summer, Season::Autumn] {
+            let o = SeasonSignal::from_season_state(&season_state(other));
+            assert!(
+                winter.snow_acoustic_absorption > o.snow_acoustic_absorption,
+                "winter absorption must exceed {other:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn season_signal_spring_has_high_dust_motes() {
+        let spring = SeasonSignal::from_season_state(&season_state(Season::Spring));
+        assert!(spring.dust_mote_mul >= 2.0);
+        for other in [Season::Summer, Season::Autumn, Season::Winter] {
+            let o = SeasonSignal::from_season_state(&season_state(other));
+            assert!(
+                spring.dust_mote_mul > o.dust_mote_mul,
+                "spring dust {} must exceed {other:?} {}",
+                spring.dust_mote_mul,
+                o.dust_mote_mul
+            );
+        }
+    }
+
+    #[test]
+    fn season_signal_summer_has_high_fireflies() {
+        let summer = SeasonSignal::from_season_state(&season_state(Season::Summer));
+        assert!(summer.firefly_mul >= 1.8);
+        for other in [Season::Spring, Season::Autumn, Season::Winter] {
+            let o = SeasonSignal::from_season_state(&season_state(other));
+            assert!(
+                summer.firefly_mul > o.firefly_mul,
+                "summer fireflies {} must exceed {other:?} {}",
+                summer.firefly_mul,
+                o.firefly_mul
+            );
+        }
+    }
+
+    #[test]
+    fn season_signal_all_four_seasons_are_distinct() {
+        let mut signals = Vec::new();
+        for season in [
+            Season::Spring,
+            Season::Summer,
+            Season::Autumn,
+            Season::Winter,
+        ] {
+            let signal = SeasonSignal::from_season_state(&season_state(season));
+            assert!(signal.active);
+            assert!(signal.is_finite());
+            assert!(!signal.is_vanilla_identity());
+            assert!((0.0..1.0).contains(&signal.season_phase));
+            assert!(signals.iter().all(|s: &SeasonSignal| *s != signal));
+            signals.push(signal);
+        }
+        assert_eq!(signals.len(), 4);
+    }
+
+    #[test]
+    fn season_signal_tints_match_the_public_default_tint_pipeline() {
+        // The signal must not fork the tint math: at default autumn
+        // strength and Temperate, the public helper agrees channel for
+        // channel at every sub-season midpoint.
+        let rules = SeasonalTintRules::default();
+        for sub in SubSeason::ALL {
+            let cfg = SeasonCalendarConfig::default();
+            let day = u64::from(sub.index()) * u64::from(cfg.days_per_sub_season)
+                + u64::from(cfg.days_per_sub_season) / 2;
+            let state = SeasonState::from_world_ticks(day * cfg.ticks_per_day, &cfg);
+            let signal = SeasonSignal::from_season_state(&state);
+            let expected_foliage = seasonal_foliage_tint(
+                &state,
+                BiomeClimateClass::Temperate,
+                "minecraft:plains",
+                &rules,
+            );
+            let expected_grass = seasonal_grass_tint(&state, BiomeClimateClass::Temperate, &rules);
+            assert_eq!(signal.foliage_tint_mul, expected_foliage, "{sub:?}");
+            assert_eq!(signal.grass_tint_mul, expected_grass, "{sub:?}");
+            assert!((signal.season_phase - state.year_phase).abs() < f32::EPSILON);
+        }
+    }
+
+    #[test]
+    fn season_signal_temp_offsets_mirror_temperate_rules() {
+        let rules = BiomeClimateRules::default();
+        for season in [
+            Season::Spring,
+            Season::Summer,
+            Season::Autumn,
+            Season::Winter,
+        ] {
+            let expected = rules.temperate_offsets[season.index() as usize];
+            assert_eq!(SIGNAL_TEMP_OFFSETS[season.index() as usize], expected);
+        }
+    }
 }

@@ -30,6 +30,16 @@
 //!   WASM and native mods alike: magic + version + kind + backend tag +
 //!   mod id + length-prefixed payload, CRC-32 sealed. One ABI means the
 //!   runtime never branches on backend kind to decode a frame.
+//! * **Declarative block overlays.** [`BlockOverlaySpec`] +
+//!   [`OverlayModelSpec`] describe a snow/moss/frost/ash/casing layer stack
+//!   as pure data — snowlogging on fences, stairs, slabs and flowers, or a
+//!   Create-style casing, needs no renderer code and no core branch.
+//!   [`HookKind::BlockOverlayChanged`] reports when a stack changed.
+//! * **Weather/sunlight ticks.** [`WeatherSunlightTickPayload`] carries the
+//!   per-position column state a melt rule needs — rain, daytime, sky and
+//!   block light, base temperature plus the season offset — and encodes
+//!   into a [`ModWireEnvelope`] payload, so sunny-day snow melt is a mod,
+//!   not a hardcoded tick handler.
 //!
 //! The module is pure `std` — no I/O, no clock, no allocator tricks — so
 //! both the server `mod-offload` lanes and the client kernel embed it
@@ -259,12 +269,234 @@ pub struct ParticleFactorySpec {
 }
 
 // ---------------------------------------------------------------------------
+// Declarative block overlays — snow / moss / frost / ash / casing as data
+// ---------------------------------------------------------------------------
+
+/// Hard cap on an overlay's layer stack — vanilla snow layers go `1..=8`
+/// and no shipped overlay needs more.
+pub const MAX_OVERLAY_LAYERS: u8 = 8;
+
+/// How an overlay sprite picks its per-block colour multiplier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum OverlayTintMode {
+    /// Untinted: the texture is drawn exactly as authored (snow, frost,
+    /// ash).
+    None,
+    /// The host's vanilla biome foliage colour (moss, leaves).
+    BiomeFoliage,
+    /// The host's vanilla biome grass colour.
+    BiomeGrass,
+    /// Biome foliage colour multiplied by the season env signal's foliage
+    /// tint (autumn amber, winter frost).
+    SeasonFoliage,
+    /// Biome grass colour multiplied by the season env signal's grass tint.
+    SeasonGrass,
+}
+
+impl OverlayTintMode {
+    /// Every defined tint mode in tag order.
+    pub const ALL: [OverlayTintMode; 5] = [
+        OverlayTintMode::None,
+        OverlayTintMode::BiomeFoliage,
+        OverlayTintMode::BiomeGrass,
+        OverlayTintMode::SeasonFoliage,
+        OverlayTintMode::SeasonGrass,
+    ];
+
+    /// `true` when this mode reads the season env signal's tint
+    /// multipliers, so the renderer knows to consult it at bake time.
+    pub const fn reads_season_tint(self) -> bool {
+        matches!(self, Self::SeasonFoliage | Self::SeasonGrass)
+    }
+}
+
+/// The geometric shape an overlay renders in.
+///
+/// The three variants cover every shipped overlay family: snowlogged caps
+/// on non-full blocks, thin skins over full blocks, and stacked height
+/// layers. Anything a mod adds is a *spec*, never a renderer.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OverlayModelSpec {
+    /// A top cap plus a side skirt clipped to the host block's own outline
+    /// — realistic snow on fence posts, stair treads, slab halves, wall
+    /// tops and flower heads.
+    TopCapAndSideSkirt {
+        /// Texture the cap/skirt samples.
+        texture_key: ResourceLocation,
+        /// How the sprite is tinted per block.
+        tint_mode: OverlayTintMode,
+    },
+    /// A thin full-cube skin wrapped around the host block (frost on glass,
+    /// moss on stone, ash dusting, a Create-style casing). Always a single
+    /// layer: `max_layers` must be `1`.
+    FullBlockCasing {
+        /// Texture the casing samples.
+        texture_key: ResourceLocation,
+    },
+    /// Stacked horizontal layers, each `height_per_layer` blocks tall
+    /// (vanilla snow is `0.125`).
+    LayeredHeight {
+        /// Texture the layers sample.
+        texture_key: ResourceLocation,
+        /// Height of one layer in blocks, in `(0.0, 1.0]`.
+        height_per_layer: f32,
+    },
+}
+
+impl OverlayModelSpec {
+    /// The texture this model samples.
+    pub fn texture_key(&self) -> &ResourceLocation {
+        match self {
+            Self::TopCapAndSideSkirt { texture_key, .. }
+            | Self::FullBlockCasing { texture_key }
+            | Self::LayeredHeight { texture_key, .. } => texture_key,
+        }
+    }
+
+    /// `true` when the shape stacks (only [`Self::LayeredHeight`] does).
+    pub const fn is_layered(&self) -> bool {
+        matches!(self, Self::LayeredHeight { .. })
+    }
+}
+
+/// Overlay-spec validation failure.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OverlaySpecError {
+    /// `max_layers == 0` — an overlay that never draws is a bug, not a
+    /// no-op.
+    ZeroLayers,
+    /// `max_layers` above [`MAX_OVERLAY_LAYERS`].
+    TooManyLayers(u8),
+    /// [`OverlayModelSpec::FullBlockCasing`] declared with a layer stack.
+    LayersUnsupportedByModel {
+        /// The declared `max_layers`.
+        max_layers: u8,
+    },
+    /// [`OverlayModelSpec::LayeredHeight`] height outside `(0.0, 1.0]` or
+    /// non-finite.
+    BadLayerHeight(f32),
+}
+
+impl fmt::Display for OverlaySpecError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ZeroLayers => write!(f, "overlay max_layers must be >= 1"),
+            Self::TooManyLayers(n) => {
+                write!(f, "overlay max_layers {n} exceeds {MAX_OVERLAY_LAYERS}")
+            }
+            Self::LayersUnsupportedByModel { max_layers } => write!(
+                f,
+                "FullBlockCasing is single-layer but max_layers is {max_layers}"
+            ),
+            Self::BadLayerHeight(h) => {
+                write!(f, "overlay height_per_layer {h} is outside (0.0, 1.0]")
+            }
+        }
+    }
+}
+
+impl std::error::Error for OverlaySpecError {}
+
+/// `true` when `h` describes real geometry: finite, above zero, and no taller
+/// than the block it covers.
+fn usable_layer_height(h: f32) -> bool {
+    if !h.is_finite() {
+        return false;
+    }
+    if h <= 0.0 {
+        return false;
+    }
+    h <= 1.0
+}
+
+/// A declarative block-overlay registration: what covers a block, how many
+/// layers may stack, and whether it composes with other overlays instead of
+/// replacing them.
+///
+/// One spec is all snow, moss, frost, ash and casing mods need — the host
+/// resolves `render_mode` against `texture_key` and consults the season env
+/// signal only for the tint modes that ask for it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlockOverlaySpec {
+    /// Overlay id the mod owns, e.g. `"snowrealmagic:snow"`.
+    pub overlay_id: ResourceLocation,
+    /// Maximum layers that may stack at one position
+    /// (`1..=MAX_OVERLAY_LAYERS`).
+    pub max_layers: u8,
+    /// Whether the overlay applies through the host's block tags
+    /// (snowlogging fences/stairs/slabs/flowers) instead of an explicit
+    /// block list.
+    pub supports_tags: bool,
+    /// `true` when this overlay coexists with other overlays at the same
+    /// position (snow over moss) instead of replacing them.
+    pub coexists_without_replacing: bool,
+    /// The shape the overlay renders in.
+    pub render_mode: OverlayModelSpec,
+}
+
+impl BlockOverlaySpec {
+    /// Canonical vanilla block tags a snowlogging overlay covers — the
+    /// non-full blocks that visibly hold a snow cap.
+    pub const SNOWLOGGED_TAGS: [&'static str; 7] = [
+        "minecraft:fences",
+        "minecraft:wooden_fences",
+        "minecraft:walls",
+        "minecraft:stairs",
+        "minecraft:slabs",
+        "minecraft:small_flowers",
+        "minecraft:leaves",
+    ];
+
+    /// Whether this overlay applies to blocks carrying `tag`: only when the
+    /// spec opted into tags, and only for a canonical snowlogged tag.
+    /// Fail-closed — an unknown tag never widens the overlay's reach.
+    pub fn supports_tag(&self, tag: &str) -> bool {
+        self.supports_tags && Self::SNOWLOGGED_TAGS.contains(&tag)
+    }
+
+    /// Validate the spec: a non-zero, capped layer count, and a layer shape
+    /// whose geometry is usable.
+    pub fn validate(&self) -> Result<(), OverlaySpecError> {
+        if self.max_layers == 0 {
+            return Err(OverlaySpecError::ZeroLayers);
+        }
+        if self.max_layers > MAX_OVERLAY_LAYERS {
+            return Err(OverlaySpecError::TooManyLayers(self.max_layers));
+        }
+        match &self.render_mode {
+            OverlayModelSpec::FullBlockCasing { .. } => {
+                if self.max_layers != 1 {
+                    return Err(OverlaySpecError::LayersUnsupportedByModel {
+                        max_layers: self.max_layers,
+                    });
+                }
+            }
+            OverlayModelSpec::LayeredHeight {
+                height_per_layer, ..
+            } => {
+                if !usable_layer_height(*height_per_layer) {
+                    return Err(OverlaySpecError::BadLayerHeight(*height_per_layer));
+                }
+            }
+            OverlayModelSpec::TopCapAndSideSkirt { .. } => {}
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
 // HookSubscriptionMask — zero-overhead hook gating
 // ---------------------------------------------------------------------------
 
 /// The hook kinds a mod may subscribe to. Each maps to exactly one bit of
 /// [`HookSubscriptionMask`]; the enum is `#[repr(u8)]` so the bit index is
 /// the discriminant.
+///
+/// Bits `0..=31` are the original lifecycle/client set — they keep their
+/// wire meaning forever so an existing mask stays valid. Bits `32..=33`
+/// were appended for the overlay and weather/sunlight lanes, which is what
+/// lets `Snow! Real Magic!`-style snowlogging and sunny-day melt ship as
+/// plain mods off this contract.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum HookKind {
@@ -332,13 +564,22 @@ pub enum HookKind {
     ChatMessage = 29,
     /// The client connected to a server (login accepted).
     ClientConnected = 30,
-    /// Reserved headroom — never assign a shipped hook here.
+    /// Reserved headroom — never assign a shipped hook here. New hooks
+    /// append at bit 32 and above, past this one.
     Reserved31 = 31,
+    /// A block position's weather/sunlight column is re-evaluated: rain
+    /// state, daytime, sky light and block light. The resident payload is
+    /// [`WeatherSunlightTickPayload`] — this is the seam that lets a mod
+    /// melt seasonal or snowlogged overlays in open daytime sun.
+    ChunkWeatherSunlightTick = 32,
+    /// The [`BlockOverlaySpec`] layer stack at a position changed (a layer
+    /// was added, thickened, removed or melted).
+    BlockOverlayChanged = 33,
 }
 
 impl HookKind {
     /// Total number of defined hook kinds.
-    pub const COUNT: usize = 32;
+    pub const COUNT: usize = 34;
 
     /// Every hook kind in bit order.
     pub const ALL: [HookKind; HookKind::COUNT] = [
@@ -374,6 +615,8 @@ impl HookKind {
         HookKind::ChatMessage,
         HookKind::ClientConnected,
         HookKind::Reserved31,
+        HookKind::ChunkWeatherSunlightTick,
+        HookKind::BlockOverlayChanged,
     ];
 
     /// The `u64` bit this hook occupies in [`HookSubscriptionMask`].
@@ -840,6 +1083,26 @@ fn get_u32(bytes: &[u8], cur: &mut usize) -> Option<u32> {
     Some(v)
 }
 
+fn put_i32(out: &mut Vec<u8>, v: i32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn get_i32(bytes: &[u8], cur: &mut usize) -> Option<i32> {
+    let v = i32::from_le_bytes(bytes.get(*cur..*cur + 4)?.try_into().ok()?);
+    *cur += 4;
+    Some(v)
+}
+
+fn put_f32(out: &mut Vec<u8>, v: f32) {
+    out.extend_from_slice(&v.to_bits().to_le_bytes());
+}
+
+fn get_f32(bytes: &[u8], cur: &mut usize) -> Option<f32> {
+    // Bit-exact by construction: the wire carries `to_bits`, so a decoded
+    // payload compares equal to the encoded one field for field.
+    get_u32(bytes, cur).map(f32::from_bits)
+}
+
 impl ModWireEnvelope {
     /// Encode into the canonical binary frame. Layout:
     ///
@@ -925,6 +1188,186 @@ impl ModWireEnvelope {
             mod_id,
             payload,
         })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WeatherSunlightTickPayload — the melt/overlay column event
+// ---------------------------------------------------------------------------
+
+/// Maximum dimension-id length accepted when decoding a
+/// [`WeatherSunlightTickPayload`].
+pub const MAX_DIMENSION_ID_LEN: usize = 256;
+
+const WEATHER_FLAG_RAINING: u8 = 1 << 0;
+const WEATHER_FLAG_DAYTIME: u8 = 1 << 1;
+const WEATHER_FLAG_KNOWN_MASK: u8 = WEATHER_FLAG_RAINING | WEATHER_FLAG_DAYTIME;
+
+/// One [`HookKind::ChunkWeatherSunlightTick`] event: everything a
+/// snow-melt, moss-growth, frost or overlay-decay rule needs about a single
+/// block column, with no callback and no borrowed world state.
+///
+/// `season_temp_offset` is the season env signal's temperature offset for
+/// the column (0.0 when no season mod is driving one), so a melt mod needs
+/// only this struct and never a season dependency.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WeatherSunlightTickPayload {
+    /// Dimension the column lives in.
+    pub dim: ResourceLocation,
+    /// Block position `[x, y, z]`.
+    pub pos: [i32; 3],
+    /// Whether precipitation is falling in this dimension right now.
+    pub is_raining: bool,
+    /// Whether the column is in daytime.
+    pub is_daytime: bool,
+    /// Sky light level `0..=15` at the position.
+    pub sky_light: u8,
+    /// Block light level `0..=15` at the position.
+    pub block_light: u8,
+    /// Biome base temperature before any season offset (vanilla `0.0..=2.0`).
+    pub base_temp: f32,
+    /// Season temperature offset added on top of `base_temp` (`0.0` when no
+    /// season mod is active).
+    pub season_temp_offset: f32,
+}
+
+/// Decode failure for [`WeatherSunlightTickPayload`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WeatherPayloadError {
+    /// Frame ended before every field was read.
+    Truncated,
+    /// Bytes remained after the last field — fail closed.
+    TrailingBytes,
+    /// Dimension id empty, oversized, non-UTF-8, or not a valid id.
+    BadDimension,
+    /// Flag bits outside the known mask.
+    UnknownFlags(u8),
+    /// The envelope was not a [`EnvelopeKind::HookEvent`] frame.
+    WrongEnvelopeKind(EnvelopeKind),
+}
+
+impl fmt::Display for WeatherPayloadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Truncated => write!(f, "weather payload truncated"),
+            Self::TrailingBytes => write!(f, "weather payload has trailing bytes"),
+            Self::BadDimension => write!(f, "weather payload dimension id is invalid"),
+            Self::UnknownFlags(bits) => write!(f, "weather payload flag bits {bits:#04x} unknown"),
+            Self::WrongEnvelopeKind(kind) => {
+                write!(f, "weather payload envelope kind {kind:?} is not HookEvent")
+            }
+        }
+    }
+}
+
+impl std::error::Error for WeatherPayloadError {}
+
+impl WeatherSunlightTickPayload {
+    /// Encode into the canonical little-endian payload layout:
+    ///
+    /// ```text
+    /// [u16 dim_len][dim utf8][i32 x][i32 y][i32 z][u8 flags]
+    /// [u8 sky_light][u8 block_light][f32 base_temp][f32 season_temp_offset]
+    /// ```
+    ///
+    /// Floats cross the wire as `to_bits`, so the round trip is bit-exact
+    /// and a melt rule never sees a quantization surprise. [`Self::decode`]
+    /// caps `dim` at [`MAX_DIMENSION_ID_LEN`], matching how the envelope
+    /// itself bounds `mod_id`.
+    pub fn encode(&self) -> Vec<u8> {
+        let dim = self.dim.as_str();
+        let mut out = Vec::with_capacity(2 + dim.len() + 12 + 3 + 8);
+        put_u16(&mut out, dim.len() as u16);
+        out.extend_from_slice(dim.as_bytes());
+        put_i32(&mut out, self.pos[0]);
+        put_i32(&mut out, self.pos[1]);
+        put_i32(&mut out, self.pos[2]);
+        let mut flags = 0u8;
+        if self.is_raining {
+            flags |= WEATHER_FLAG_RAINING;
+        }
+        if self.is_daytime {
+            flags |= WEATHER_FLAG_DAYTIME;
+        }
+        out.push(flags);
+        out.push(self.sky_light);
+        out.push(self.block_light);
+        put_f32(&mut out, self.base_temp);
+        put_f32(&mut out, self.season_temp_offset);
+        out
+    }
+
+    /// Decode a payload produced by [`Self::encode`], fail-closed on
+    /// truncation, trailing bytes, an invalid dimension id, or unknown flag
+    /// bits.
+    pub fn decode(bytes: &[u8]) -> Result<Self, WeatherPayloadError> {
+        let mut cur = 0usize;
+        let dim_len = get_u16(bytes, &mut cur).ok_or(WeatherPayloadError::Truncated)? as usize;
+        if dim_len == 0 || dim_len > MAX_DIMENSION_ID_LEN {
+            return Err(WeatherPayloadError::BadDimension);
+        }
+        let dim_bytes = bytes
+            .get(cur..cur + dim_len)
+            .ok_or(WeatherPayloadError::Truncated)?;
+        cur += dim_len;
+        let dim_text =
+            std::str::from_utf8(dim_bytes).map_err(|_| WeatherPayloadError::BadDimension)?;
+        let dim =
+            ResourceLocation::parse(dim_text).map_err(|_| WeatherPayloadError::BadDimension)?;
+        let x = get_i32(bytes, &mut cur).ok_or(WeatherPayloadError::Truncated)?;
+        let y = get_i32(bytes, &mut cur).ok_or(WeatherPayloadError::Truncated)?;
+        let z = get_i32(bytes, &mut cur).ok_or(WeatherPayloadError::Truncated)?;
+        let flags = *bytes.get(cur).ok_or(WeatherPayloadError::Truncated)?;
+        cur += 1;
+        if flags & !WEATHER_FLAG_KNOWN_MASK != 0 {
+            return Err(WeatherPayloadError::UnknownFlags(
+                flags & !WEATHER_FLAG_KNOWN_MASK,
+            ));
+        }
+        let sky_light = *bytes.get(cur).ok_or(WeatherPayloadError::Truncated)?;
+        cur += 1;
+        let block_light = *bytes.get(cur).ok_or(WeatherPayloadError::Truncated)?;
+        cur += 1;
+        let base_temp = get_f32(bytes, &mut cur).ok_or(WeatherPayloadError::Truncated)?;
+        let season_temp_offset = get_f32(bytes, &mut cur).ok_or(WeatherPayloadError::Truncated)?;
+        if cur != bytes.len() {
+            return Err(WeatherPayloadError::TrailingBytes);
+        }
+        Ok(Self {
+            dim,
+            pos: [x, y, z],
+            is_raining: flags & WEATHER_FLAG_RAINING != 0,
+            is_daytime: flags & WEATHER_FLAG_DAYTIME != 0,
+            sky_light,
+            block_light,
+            base_temp,
+            season_temp_offset,
+        })
+    }
+
+    /// Wrap this payload in a [`EnvelopeKind::HookEvent`] frame — the exact
+    /// shape a host sends a subscriber of
+    /// [`HookKind::ChunkWeatherSunlightTick`].
+    pub fn to_envelope(
+        &self,
+        mod_id: impl Into<String>,
+        backend: ModBackendKind,
+    ) -> ModWireEnvelope {
+        ModWireEnvelope {
+            kind: EnvelopeKind::HookEvent,
+            backend,
+            mod_id: mod_id.into(),
+            payload: self.encode(),
+        }
+    }
+
+    /// Decode the payload of a [`EnvelopeKind::HookEvent`] frame; any other
+    /// frame kind is rejected rather than reinterpreted.
+    pub fn from_envelope(envelope: &ModWireEnvelope) -> Result<Self, WeatherPayloadError> {
+        if envelope.kind != EnvelopeKind::HookEvent {
+            return Err(WeatherPayloadError::WrongEnvelopeKind(envelope.kind));
+        }
+        Self::decode(&envelope.payload)
     }
 }
 
@@ -1609,5 +2052,362 @@ mod tests {
                 id: rl("m:occupied"),
             }
         );
+    }
+
+    // -- Overlay + weather/sunlight hooks --------------------------------
+
+    #[test]
+    fn hook_mask_skips_weather_sunlight_tick_when_unsubscribed() {
+        // A mod that never asked for the weather lane: 1000 columns pass by
+        // and neither the payload nor the subscriber call is built.
+        let mask = HookSubscriptionMask::EMPTY
+            .with(HookKind::ServerTickStart)
+            .with(HookKind::BlockChanged);
+        assert!(!mask.contains(HookKind::ChunkWeatherSunlightTick));
+
+        let mut constructed = 0u32;
+        let mut delivered = 0u32;
+        for _ in 0..1000 {
+            let did = mask.dispatch(HookKind::ChunkWeatherSunlightTick, || {
+                // Everything below is the "expensive" path a clear bit
+                // must skip: id parse, payload build, delivery.
+                let payload = WeatherSunlightTickPayload {
+                    dim: rl("minecraft:overworld"),
+                    pos: [0, 64, 0],
+                    is_raining: false,
+                    is_daytime: true,
+                    sky_light: 15,
+                    block_light: 0,
+                    base_temp: 0.8,
+                    season_temp_offset: 0.3,
+                };
+                constructed += payload.sky_light as u32;
+                delivered += 1;
+            });
+            assert!(!did);
+        }
+        assert_eq!(constructed, 0, "unsubscribed hook built payloads");
+        assert_eq!(delivered, 0, "unsubscribed hook delivered events");
+
+        // Subscribing flips exactly this hook on and delivers it.
+        let subscribed = mask.with(HookKind::ChunkWeatherSunlightTick);
+        assert_eq!(subscribed.len(), mask.len() + 1);
+        let mut fired = 0u32;
+        assert!(subscribed.dispatch(HookKind::ChunkWeatherSunlightTick, || fired += 1));
+        assert_eq!(fired, 1);
+
+        // The overlay lane is gated by its own bit, not by the weather one.
+        assert!(!subscribed.contains(HookKind::BlockOverlayChanged));
+        assert!(!subscribed.dispatch(HookKind::BlockOverlayChanged, || fired += 1));
+        assert_eq!(fired, 1);
+    }
+
+    #[test]
+    fn new_hooks_occupy_bits_32_and_33_without_disturbing_the_old_set() {
+        // Wire compatibility: the original 32 bits keep their meaning and
+        // the new hooks append above them.
+        assert_eq!(HookKind::ChunkWeatherSunlightTick as u8, 32);
+        assert_eq!(HookKind::BlockOverlayChanged as u8, 33);
+        assert_eq!(HookKind::ChunkWeatherSunlightTick.bit(), 1u64 << 32);
+        assert_eq!(HookKind::BlockOverlayChanged.bit(), 1u64 << 33);
+        assert_eq!(HookKind::Reserved31 as u8, 31);
+        assert_eq!(HookKind::ClientConnected as u8, 30);
+        assert_eq!(HookKind::COUNT, 34);
+        assert_eq!(HookKind::ALL.len(), HookKind::COUNT);
+        assert_eq!(
+            HookKind::from_bit(32),
+            Some(HookKind::ChunkWeatherSunlightTick)
+        );
+        assert_eq!(HookKind::from_bit(33), Some(HookKind::BlockOverlayChanged));
+        assert_eq!(HookKind::from_bit(34), None);
+        // `ALL` covers both new hooks and still reports 34 members.
+        assert!(HookSubscriptionMask::ALL.contains(HookKind::ChunkWeatherSunlightTick));
+        assert!(HookSubscriptionMask::ALL.contains(HookKind::BlockOverlayChanged));
+        assert_eq!(HookSubscriptionMask::ALL.len(), 34);
+        assert_eq!(
+            HookSubscriptionMask::ALL
+                .without(HookKind::BlockOverlayChanged)
+                .len(),
+            33
+        );
+        // Round-trip through the raw bit pattern keeps the high bits.
+        let bits = HookSubscriptionMask::EMPTY
+            .with(HookKind::BlockOverlayChanged)
+            .bits();
+        assert_eq!(bits, 1u64 << 33);
+        assert!(HookSubscriptionMask::from_bits(bits).contains(HookKind::BlockOverlayChanged));
+    }
+
+    fn snowlogged_overlay() -> BlockOverlaySpec {
+        BlockOverlaySpec {
+            overlay_id: rl("testmod:snow"),
+            max_layers: 1,
+            supports_tags: true,
+            coexists_without_replacing: true,
+            render_mode: OverlayModelSpec::TopCapAndSideSkirt {
+                texture_key: rl("minecraft:block/snow"),
+                tint_mode: OverlayTintMode::None,
+            },
+        }
+    }
+
+    #[test]
+    fn block_overlay_spec_validates_snowlogged_tags() {
+        let snow = snowlogged_overlay();
+        assert_eq!(snow.validate(), Ok(()));
+        // Snowlogging reaches exactly the non-full blocks that hold a cap.
+        for tag in [
+            "minecraft:fences",
+            "minecraft:wooden_fences",
+            "minecraft:walls",
+            "minecraft:stairs",
+            "minecraft:slabs",
+            "minecraft:small_flowers",
+            "minecraft:leaves",
+        ] {
+            assert!(snow.supports_tag(tag), "snowlogging must cover {tag}");
+        }
+        assert_eq!(BlockOverlaySpec::SNOWLOGGED_TAGS.len(), 7);
+        // Fail closed: an unknown tag never widens the overlay's reach.
+        for tag in ["minecraft:stone", "minecraft:air", "fences", ""] {
+            assert!(!snow.supports_tag(tag), "{tag:?} must not be snowlogged");
+        }
+        // A spec that did not opt into tags supports none of them.
+        let untagged = BlockOverlaySpec {
+            supports_tags: false,
+            ..snowlogged_overlay()
+        };
+        for tag in BlockOverlaySpec::SNOWLOGGED_TAGS {
+            assert!(!untagged.supports_tag(tag));
+        }
+        // Composition flag is honoured as data, not inferred.
+        assert!(snow.coexists_without_replacing);
+        assert_eq!(snow.max_layers, 1);
+    }
+
+    #[test]
+    fn block_overlay_spec_validates_overlay_model_spec() {
+        // LayeredHeight: one vanilla snow layer is 0.125 blocks.
+        let layered = BlockOverlaySpec {
+            overlay_id: rl("testmod:layered_snow"),
+            max_layers: MAX_OVERLAY_LAYERS,
+            supports_tags: false,
+            coexists_without_replacing: false,
+            render_mode: OverlayModelSpec::LayeredHeight {
+                texture_key: rl("minecraft:block/snow"),
+                height_per_layer: 0.125,
+            },
+        };
+        assert_eq!(layered.validate(), Ok(()));
+        assert!(layered.render_mode.is_layered());
+        assert_eq!(
+            layered.render_mode.texture_key(),
+            &rl("minecraft:block/snow")
+        );
+
+        // Layer count bounds.
+        assert_eq!(
+            BlockOverlaySpec {
+                max_layers: 0,
+                ..layered.clone()
+            }
+            .validate(),
+            Err(OverlaySpecError::ZeroLayers)
+        );
+        assert_eq!(
+            BlockOverlaySpec {
+                max_layers: MAX_OVERLAY_LAYERS + 1,
+                ..layered.clone()
+            }
+            .validate(),
+            Err(OverlaySpecError::TooManyLayers(MAX_OVERLAY_LAYERS + 1))
+        );
+
+        // A layer height must be usable geometry.
+        for bad in [0.0f32, -0.125, 1.5, f32::NAN, f32::INFINITY] {
+            let spec = BlockOverlaySpec {
+                render_mode: OverlayModelSpec::LayeredHeight {
+                    texture_key: rl("minecraft:block/snow"),
+                    height_per_layer: bad,
+                },
+                ..layered.clone()
+            };
+            assert!(
+                matches!(spec.validate(), Err(OverlaySpecError::BadLayerHeight(_))),
+                "height {bad} must be rejected"
+            );
+        }
+
+        // FullBlockCasing is a single skin: a layer stack is a spec bug.
+        let casing = BlockOverlaySpec {
+            overlay_id: rl("testmod:moss"),
+            max_layers: 1,
+            supports_tags: true,
+            coexists_without_replacing: true,
+            render_mode: OverlayModelSpec::FullBlockCasing {
+                texture_key: rl("minecraft:block/moss_block"),
+            },
+        };
+        assert_eq!(casing.validate(), Ok(()));
+        assert!(!casing.render_mode.is_layered());
+        assert_eq!(
+            BlockOverlaySpec {
+                max_layers: 2,
+                ..casing.clone()
+            }
+            .validate(),
+            Err(OverlaySpecError::LayersUnsupportedByModel { max_layers: 2 })
+        );
+
+        // Tint modes are distinct, and only the season ones read the signal.
+        let mut seen: Vec<OverlayTintMode> = Vec::new();
+        for mode in OverlayTintMode::ALL {
+            assert!(!seen.contains(&mode));
+            seen.push(mode);
+        }
+        assert_eq!(seen.len(), 5);
+        assert!(!OverlayTintMode::None.reads_season_tint());
+        assert!(!OverlayTintMode::BiomeFoliage.reads_season_tint());
+        assert!(!OverlayTintMode::BiomeGrass.reads_season_tint());
+        assert!(OverlayTintMode::SeasonFoliage.reads_season_tint());
+        assert!(OverlayTintMode::SeasonGrass.reads_season_tint());
+
+        // Errors render, so operators get a real message.
+        assert!(OverlaySpecError::ZeroLayers
+            .to_string()
+            .contains("max_layers"));
+        assert!(OverlaySpecError::BadLayerHeight(f32::NAN)
+            .to_string()
+            .contains("height_per_layer"));
+    }
+
+    fn weather_payload() -> WeatherSunlightTickPayload {
+        WeatherSunlightTickPayload {
+            dim: rl("minecraft:overworld"),
+            pos: [-1234, 71, 5678],
+            is_raining: true,
+            is_daytime: true,
+            sky_light: 13,
+            block_light: 4,
+            base_temp: 0.8,
+            season_temp_offset: -0.7,
+        }
+    }
+
+    #[test]
+    fn weather_sunlight_tick_payload_roundtrips_through_mod_wire_envelope() {
+        let payload = weather_payload();
+        assert_eq!(
+            WeatherSunlightTickPayload::decode(&payload.encode()),
+            Ok(payload.clone())
+        );
+
+        // Bit-exact floats: the wire carries `to_bits`.
+        let decoded = WeatherSunlightTickPayload::decode(&payload.encode()).unwrap();
+        assert_eq!(decoded.base_temp.to_bits(), payload.base_temp.to_bits());
+        assert_eq!(
+            decoded.season_temp_offset.to_bits(),
+            payload.season_temp_offset.to_bits()
+        );
+
+        // The real frame path a subscriber sees.
+        for backend in [
+            ModBackendKind::WasmComponentAot,
+            ModBackendKind::NativeRust,
+            ModBackendKind::DeclarativeOnly,
+        ] {
+            let envelope = payload.to_envelope("testmod:melt", backend);
+            assert_eq!(envelope.kind, EnvelopeKind::HookEvent);
+            assert_eq!(envelope.backend, backend);
+            let wire = envelope.encode();
+            let restored = ModWireEnvelope::decode(&wire).expect("envelope decode");
+            assert_eq!(restored, envelope);
+            assert_eq!(
+                WeatherSunlightTickPayload::from_envelope(&restored),
+                Ok(payload.clone())
+            );
+        }
+
+        // Flags are independent bits.
+        let dry_night = WeatherSunlightTickPayload {
+            is_raining: false,
+            is_daytime: false,
+            ..weather_payload()
+        };
+        let back = WeatherSunlightTickPayload::decode(&dry_night.encode()).unwrap();
+        assert!(!back.is_raining);
+        assert!(!back.is_daytime);
+
+        // A negative position survives the signed encoding.
+        assert_eq!(
+            WeatherSunlightTickPayload::decode(&payload.encode())
+                .unwrap()
+                .pos,
+            [-1234, 71, 5678]
+        );
+    }
+
+    #[test]
+    fn weather_sunlight_payload_rejects_malformed_frames() {
+        let good = weather_payload().encode();
+
+        // Truncation anywhere is `Truncated`, never a partial payload.
+        for cut in [0usize, 1, 2, 5, good.len() - 1] {
+            assert_eq!(
+                WeatherSunlightTickPayload::decode(&good[..cut]),
+                Err(WeatherPayloadError::Truncated),
+                "cut at {cut}"
+            );
+        }
+
+        // Trailing bytes fail closed rather than being ignored.
+        let mut extended = good.clone();
+        extended.push(0x00);
+        assert_eq!(
+            WeatherSunlightTickPayload::decode(&extended),
+            Err(WeatherPayloadError::TrailingBytes)
+        );
+
+        // Unknown flag bits are rejected, not masked away.
+        let mut bad_flags = good.clone();
+        let flags_at = good.len() - 11;
+        bad_flags[flags_at] |= 0b1000_0000;
+        assert_eq!(
+            WeatherSunlightTickPayload::decode(&bad_flags),
+            Err(WeatherPayloadError::UnknownFlags(0b1000_0000))
+        );
+
+        // An empty or unparseable dimension id is refused.
+        let mut empty_dim = Vec::new();
+        put_u16(&mut empty_dim, 0);
+        assert_eq!(
+            WeatherSunlightTickPayload::decode(&empty_dim),
+            Err(WeatherPayloadError::BadDimension)
+        );
+        let mut bad_dim = Vec::new();
+        put_u16(&mut bad_dim, 7);
+        bad_dim.extend_from_slice(b"UPPERCASE");
+        assert_eq!(
+            WeatherSunlightTickPayload::decode(&bad_dim),
+            Err(WeatherPayloadError::BadDimension)
+        );
+
+        // Only HookEvent frames carry this payload.
+        let wrong_kind = ModWireEnvelope {
+            kind: EnvelopeKind::StateSync,
+            backend: ModBackendKind::NativeRust,
+            mod_id: "testmod:melt".to_string(),
+            payload: good,
+        };
+        assert_eq!(
+            WeatherSunlightTickPayload::from_envelope(&wrong_kind),
+            Err(WeatherPayloadError::WrongEnvelopeKind(
+                EnvelopeKind::StateSync
+            ))
+        );
+        // And every error renders.
+        assert!(WeatherPayloadError::Truncated
+            .to_string()
+            .contains("truncated"));
     }
 }
