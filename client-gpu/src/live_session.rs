@@ -3441,6 +3441,35 @@ pub struct LiveSession {
     /// that are still unmeshed and loaded. Pruned by
     /// [`Self::submit_offthread_sections`] each poll.
     offthread_candidates: BTreeSet<SectionCoord>,
+    /// Megu Settings → Video → Lazy Cave Meshing (default off pending
+    /// central measurement): gates every meshing drain — the two
+    /// `rebuild_dirty_bounded_ordered` calls and the off-thread
+    /// `SectionMesh` candidate set — to sections the renderer's portal
+    /// BFS can reach plus a one-ring prefetch. Already-built meshes are
+    /// untouched; deferred sections stay dirty until wanted.
+    pub lazy_cave_meshing: bool,
+    /// Last computed wanted set — `Some` only while the toggle is on and
+    /// a recompute has run. `mesh_cache.set_wanted_sections` mirrors it
+    /// into the drains.
+    mesh_wanted: Option<BTreeSet<SectionCoord>>,
+    /// Camera section the current `mesh_wanted` was computed for.
+    mesh_wanted_camera: Option<SectionCoord>,
+    /// `WorldState::visibility_revision` the current `mesh_wanted`
+    /// reflects.
+    mesh_wanted_graph_rev: u64,
+    /// When `mesh_wanted` was last recomputed — the 1 Hz fallback tick
+    /// and the rate limit for mesh-install-triggered recomputes.
+    mesh_wanted_at: Instant,
+    /// A poll rebuilt sections since the last recompute: newly measured
+    /// protrusion metadata can extend the renderer's reachable set, so
+    /// the wanted set recomputes (rate-limited) on the next poll.
+    mesh_wanted_rebuild_pending: bool,
+    /// F3 gauge: dirty coords currently outside `mesh_wanted` (0 while
+    /// the toggle is off).
+    pub lazy_deferred_sections: usize,
+    /// Wall time of the last poll's mesh-rebuild drains in
+    /// milliseconds — the F3 "mesh build ms" reading.
+    pub mesh_build_ms_last_poll: f64,
     /// `MeshJob::SectionMesh` jobs accepted by the worker queue,
     /// cumulative — proves the off-thread lane submits live.
     pub offthread_mesh_submitted: u64,
@@ -4634,6 +4663,14 @@ impl LiveSession {
             section_mesh_workers: None,
             section_mesh_lane: SectionMeshLane::default(),
             offthread_candidates: BTreeSet::new(),
+            lazy_cave_meshing: false,
+            mesh_wanted: None,
+            mesh_wanted_camera: None,
+            mesh_wanted_graph_rev: 0,
+            mesh_wanted_at: Instant::now(),
+            mesh_wanted_rebuild_pending: false,
+            lazy_deferred_sections: 0,
+            mesh_build_ms_last_poll: 0.0,
             offthread_mesh_submitted: 0,
             offthread_mesh_completed: 0,
             offthread_mesh_stale: 0,
@@ -6540,7 +6577,14 @@ impl LiveSession {
         }
         // Preserve the last received terrain even if the peer closes immediately
         // after sending chunk data.
-        let had_pending = self.world.pending_mesh_sections() > 0;
+        // Lazy meshing defers unreachable dirty coords without dequeuing
+        // them — the admitted count is what still needs this frame's
+        // drains, so `terrain_dirty` does not latch on deferred work.
+        let had_pending = if self.lazy_cave_meshing {
+            self.world.mesh_cache.pending_admitted() > 0
+        } else {
+            self.world.pending_mesh_sections() > 0
+        };
         // A committed translucent re-sort can rewrite resident orders far
         // outside the event-marked dirty set — the renderer runs its cheap
         // order sweep on this sync instead of a full section scan.
@@ -6555,17 +6599,25 @@ impl LiveSession {
         // results publish into `external_sections`, stale ones (the
         // section re-dirtied after its snapshot) drop.
         self.drain_offthread_sections(camera_position);
+        // Lazy cave meshing: refresh the wanted set before any drain so
+        // this poll's rebuilds and off-thread submissions already see it.
+        self.update_mesh_wanted(camera_position);
         // Priority-0 lane: a degenerate all-inclusive frustum plane set
         // collapses the ordered rebuild's queue key to pure distance, so
         // the nearest one or two dirty sections rebuild inline — and get
         // their world artifacts derived — this same frame, even when a
         // block edit landed behind the camera.
+        let mesh_phase_start = Instant::now();
+        let mut p0_rebuilt = 0usize;
         match self.world.rebuild_dirty_bounded_ordered(
             PRIORITY_ZERO_INLINE_MAX,
             camera_position,
             &ALL_INCLUSIVE_PLANES,
         ) {
-            Ok(rebuilt) => self.priority_zero_meshes += rebuilt as u64,
+            Ok(rebuilt) => {
+                p0_rebuilt = rebuilt;
+                self.priority_zero_meshes += rebuilt as u64;
+            }
             Err(error) if !matches!(self.status, SessionStatus::Disconnected(_)) => {
                 self.status = SessionStatus::Failed(format!("mesh: {error}"));
                 return;
@@ -6573,12 +6625,14 @@ impl LiveSession {
             Err(_) => {}
         }
         let rebuild_start = Instant::now();
+        let mut ordered_rebuilt = 0usize;
         match self.world.rebuild_dirty_bounded_ordered(
             self.mesh_rebuild_budget(),
             camera_position,
             frustum_planes,
         ) {
             Ok(rebuilt) => {
+                ordered_rebuilt = rebuilt;
                 self.terrain_dirty |= rebuilt != 0 || had_pending;
                 self.ordered_rebuilds_count += rebuilt as u64;
                 if rebuilt != 0 {
@@ -6603,6 +6657,30 @@ impl LiveSession {
                 return;
             }
             Err(_) => {}
+        }
+        self.mesh_build_ms_last_poll = mesh_phase_start.elapsed().as_secs_f64() * 1000.0;
+        if self.lazy_cave_meshing {
+            // Fresh meshes carry newly measured protrusion metadata that
+            // can extend the renderer's reachable set — recompute the
+            // wanted set on a later poll (rate-limited inside
+            // `update_mesh_wanted`).
+            if p0_rebuilt != 0 || ordered_rebuilt != 0 {
+                self.mesh_wanted_rebuild_pending = true;
+            }
+            // Deferred gauge for the F3 line: dirty coords the wanted
+            // set currently excludes — they stay queued, not dropped.
+            let deferred = match &self.mesh_wanted {
+                Some(wanted) => self
+                    .world
+                    .mesh_cache
+                    .dirty_coords()
+                    .filter(|coord| !wanted.contains(coord))
+                    .count(),
+                None => 0,
+            };
+            self.lazy_deferred_sections = deferred;
+        } else {
+            self.lazy_deferred_sections = 0;
         }
         // Bulk/streaming tail: sections still dirty after the inline
         // budget get `Arc`-snapshotted into `MeshJob::SectionMesh`
@@ -6853,6 +6931,48 @@ impl LiveSession {
         }
     }
 
+    /// Refresh the lazy-cave-meshing wanted set (Megu Settings → Video →
+    /// Lazy Cave Meshing). Recomputes when the toggle flips, the camera
+    /// crosses a section boundary, a visibility-graph edit lands, or a
+    /// mesh install may have extended the renderer's reachable set via
+    /// newly measured protrusion metadata (rate-limited to 4 Hz so a
+    /// streaming burst does not flood the BFS). While the toggle is off
+    /// the cache's wanted filter stays `None` — the mesh-everything
+    /// default — so behaviour is byte-identical to before.
+    fn update_mesh_wanted(&mut self, camera_position: [f32; 3]) {
+        if !self.lazy_cave_meshing {
+            if self.mesh_wanted.is_some() {
+                self.mesh_wanted = None;
+                self.mesh_wanted_camera = None;
+                self.world.mesh_cache.set_wanted_sections(None);
+            }
+            self.mesh_wanted_rebuild_pending = false;
+            self.lazy_deferred_sections = 0;
+            return;
+        }
+        let camera_section = SectionCoord(
+            (camera_position[0] / 16.0).floor() as i32,
+            (camera_position[1] / 16.0).floor() as i32,
+            (camera_position[2] / 16.0).floor() as i32,
+        );
+        let graph_rev = self.world.visibility_revision();
+        let structural = self.mesh_wanted.is_none()
+            || self.mesh_wanted_camera != Some(camera_section)
+            || self.mesh_wanted_graph_rev != graph_rev;
+        let pending_ok = self.mesh_wanted_rebuild_pending
+            && self.mesh_wanted_at.elapsed() >= Duration::from_millis(250);
+        if !structural && !pending_ok {
+            return;
+        }
+        let wanted = self.world.mesh_wanted_sections(camera_position);
+        self.world.mesh_cache.set_wanted_sections(wanted.clone());
+        self.mesh_wanted = wanted;
+        self.mesh_wanted_camera = Some(camera_section);
+        self.mesh_wanted_graph_rev = graph_rev;
+        self.mesh_wanted_at = Instant::now();
+        self.mesh_wanted_rebuild_pending = false;
+    }
+
     /// Snapshot still-dirty candidate sections beyond this poll's inline
     /// reach and submit bounded `MeshJob::SectionMesh` work. Ordering
     /// mirrors `MeshCache::rebuild_dirty_ordered` (in-frustum first, then
@@ -6902,6 +7022,13 @@ impl LiveSession {
         for coord in order {
             if submitted >= submit_cap {
                 break;
+            }
+            // Lazy cave meshing: unreachable coords stay in the candidate
+            // set (they may become wanted later without a re-dirty) but
+            // must not burn worker time on meshes the draw list cannot
+            // reach this frame.
+            if !self.world.mesh_cache.wanted_admits(coord) {
+                continue;
             }
             if !self.section_mesh_lane.can_submit(coord) {
                 continue;
@@ -13597,6 +13724,15 @@ impl LiveSession {
         self.clear_external_sections();
         self.offthread_candidates.clear();
         self.section_mesh_lane.clear();
+        // The old dimension's wanted set references coordinates the fresh
+        // world may not share — drop it; the next poll recomputes against
+        // the new visibility graphs (the fresh `MeshCache` already
+        // carries `wanted: None`).
+        self.mesh_wanted = None;
+        self.mesh_wanted_camera = None;
+        self.mesh_wanted_graph_rev = 0;
+        self.mesh_wanted_rebuild_pending = false;
+        self.lazy_deferred_sections = 0;
         // The dimension's whole block store swapped out under the same
         // section coordinates — the placed-light scan cache cannot
         // survive even if every key field happens to compare equal.

@@ -3492,6 +3492,19 @@ fn video_megu_rows(ctx: &mut Ctx, y0: i32) {
         ("Unloaded Catch-Up", "未読込の追いつき"),
         onoff(v.lazy_catchup_gameplay),
     );
+    // Client-side render deferral — unlike the gameplay rows above it
+    // applies on remote servers too, so it gets its own row below the
+    // "local & hosted worlds" hint.
+    opt_cycle(
+        ctx,
+        row(20, 0),
+        OptSlot::Live(
+            WidgetId::VideoLazyCaveMeshing,
+            SettingKey::VideoLazyCaveMeshing,
+        ),
+        ("Lazy Cave Meshing", "洞窟メッシュ遅延"),
+        onoff(v.lazy_cave_meshing),
+    );
 
     // FPS-field validation and the scope of the opt-in gameplay toggles
     // share the last row's second cell.

@@ -298,6 +298,7 @@ const SEARCH_CATALOG: &[SettingsSearchEntry] = &[
     entry(SettingKey::VideoIndirectLightBounce, SettingsTab::Video, "Indirect Light Bounce", "間接光バウンス", &["bounce", "indirect", "gi", "lighting", "間接光", "光"]),
     entry(SettingKey::VideoDirectionalShadowGameplay, SettingsTab::Video, "Directional Shadow Gameplay", "方向性シャドウ", &["shadow", "影", "directional", "gameplay"]),
     entry(SettingKey::VideoLazyCatchupGameplay, SettingsTab::Video, "Lazy Chunk Catch-Up", "遅延チャンク更新", &["chunk", "catchup", "lazy", "チャンク", "かまど"]),
+    entry(SettingKey::VideoLazyCaveMeshing, SettingsTab::Video, "Lazy Cave Meshing", "洞窟メッシュ遅延", &["cave", "mesh", "meshing", "lazy", "洞窟", "メッシュ", "地形"]),
     entry(SettingKey::VideoRamBudget, SettingsTab::Video, "RAM Budget", "RAM使用量上限", &["ram", "memory", "メモリ", "cache", "上限"]),
     entry(SettingKey::DisplayFullscreen, SettingsTab::Video, "Fullscreen", "フルスクリーン", &["fullscreen", "window", "screen", "全画面", "フルスクリーン"]),
     entry(SettingKey::DisplayInvertY, SettingsTab::Controls, "Invert Y Axis", "Y軸反転", &["invert", "mouse", "y axis", "反転", "マウス"]),

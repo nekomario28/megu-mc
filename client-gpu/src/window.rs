@@ -4281,6 +4281,19 @@ impl GpuApp {
         overlay.entity_count = Some(live.world.entities.len() as u32);
         overlay.loaded_chunks = Some(live.world.loaded_chunks() as u32);
         overlay.render_distance = Some(live.client_view_distance.max(0) as u32);
+        // Lazy cave meshing counters: `deferred` is the dirty coords the
+        // wanted set currently holds back (0 with the toggle off),
+        // `rebuilt` the lifetime inline+ordered mesh count, packed MiB
+        // the resident 16-byte-vertex footprint, and build ms the last
+        // poll's drain wall time — the measurement surface for the
+        // central RX 7800 XT A/B.
+        overlay.megu_debug_lines.push(format!(
+            "Megu lazy mesh: {} deferred, {} rebuilt, {:.1} MiB packed, {:.2} ms build",
+            live.lazy_deferred_sections,
+            live.world.metrics.sections_rebuilt,
+            live.world.metrics.packed_vertices as f64 * 16.0 / (1024.0 * 1024.0),
+            live.mesh_build_ms_last_poll,
+        ));
         // `F3DebugOverlay` is owned by client-ui and has no survival-state
         // extension point yet, so these server facts ride the dimension line
         // in a compact truthful suffix instead of inventing renderer-only data.
@@ -4826,6 +4839,10 @@ impl GpuApp {
         // sliders before the first packet can start a voice.
         live.set_audio_volumes(&audio_settings);
         live.set_chat_history_limit(self.ui.settings.qol.chat_history_lines);
+        // Seed the lazy-meshing gate the same way `apply_settings`
+        // maintains it — a session attached after boot never saw the
+        // settings pass that ran before `live` existed.
+        live.lazy_cave_meshing = self.ui.settings.video.lazy_cave_meshing;
         for message in self.ui.hud.chat_lines.iter().cloned() {
             live.push_chat_line(message);
         }
@@ -7009,6 +7026,10 @@ impl GpuApp {
                 SpatialAudioPreset::Off
             };
             live.set_spatial_audio_preset(preset);
+            // Lazy cave meshing gates the session's mesh drains; a flip
+            // takes effect on the next poll (the wanted filter clears
+            // back to admit-everything when off).
+            live.lazy_cave_meshing = video.lazy_cave_meshing;
             // After the preset (it replaces the mixer wholesale): master
             // + per-category gains and the limiter ceiling apply live on
             // both the sync mixer and the dedicated mix thread.
@@ -15106,6 +15127,7 @@ fn apply_client_settings_to_ui(src: &ClientSettings, ui: &mut UiSettings) {
     ui.video.indirect_light_bounce = src.indirect_light_bounce;
     ui.video.directional_shadow_gameplay = src.directional_shadow_gameplay;
     ui.video.lazy_catchup_gameplay = src.lazy_catchup_gameplay;
+    ui.video.lazy_cave_meshing = src.lazy_cave_meshing;
     ui.video.ram_budget_mib = src.ram_budget_mib;
     // Refresh the detected host-RAM bound so the budget slider always
     // reflects the real machine, not a stale boot-time probe.
@@ -15316,6 +15338,7 @@ fn ui_to_client_settings(ui: &UiSettings, base: &ClientSettings) -> ClientSettin
     out.indirect_light_bounce = ui.video.indirect_light_bounce;
     out.directional_shadow_gameplay = ui.video.directional_shadow_gameplay;
     out.lazy_catchup_gameplay = ui.video.lazy_catchup_gameplay;
+    out.lazy_cave_meshing = ui.video.lazy_cave_meshing;
     out.ram_budget_mib = ui.video.ram_budget_mib;
     out.volume_master = ui.audio.master;
     out.volume_music = ui.audio.music;
@@ -21890,6 +21913,7 @@ mod tests {
             indirect_light_bounce: false,
             directional_shadow_gameplay: true,
             lazy_catchup_gameplay: true,
+            lazy_cave_meshing: true,
             ..ClientSettings::default()
         };
 
@@ -21901,6 +21925,7 @@ mod tests {
         assert!(!ui.video.indirect_light_bounce);
         assert!(ui.video.directional_shadow_gameplay);
         assert!(ui.video.lazy_catchup_gameplay);
+        assert!(ui.video.lazy_cave_meshing);
 
         ui.video.comfort_exposure = true;
         ui.video.dynamic_lights = true;
@@ -21908,6 +21933,7 @@ mod tests {
         ui.video.indirect_light_bounce = true;
         ui.video.directional_shadow_gameplay = false;
         ui.video.lazy_catchup_gameplay = false;
+        ui.video.lazy_cave_meshing = false;
         let out = ui_to_client_settings(&ui, &client);
         assert!(out.comfort_exposure);
         assert!(out.dynamic_lights);
@@ -21915,6 +21941,7 @@ mod tests {
         assert!(out.indirect_light_bounce);
         assert!(!out.directional_shadow_gameplay);
         assert!(!out.lazy_catchup_gameplay);
+        assert!(!out.lazy_cave_meshing);
         // File-only fields ride `base` untouched through the overlay.
         assert_eq!(out.shader_pack, client.shader_pack);
         assert_eq!(out.report_endpoint, client.report_endpoint);

@@ -573,6 +573,12 @@ pub struct MeshCache {
     mesh_revisions: HashMap<SectionCoord, u64>,
     next_mesh_revision: u64,
     dirty: BTreeSet<SectionCoord>,
+    /// Lazy-cave-meshing admission set (Megu Settings → Video → Lazy Cave
+    /// Meshing): when `Some`, the ordered rebuild drains skip dirty
+    /// coords outside the set *without* dequeuing them — the section
+    /// stays dirty and rebuilds the poll it becomes wanted again. `None`
+    /// is the always-mesh-everything default.
+    wanted: Option<BTreeSet<SectionCoord>>,
     /// Exact `4³`-sub-tile dirty locality for each coordinate in `dirty`:
     /// single-block edits keep their 1–8 sub-tile footprint instead of
     /// degrading to a whole-section remesh. Invariant: an entry exists for
@@ -614,6 +620,7 @@ impl Default for MeshCache {
             mesh_revisions: HashMap::new(),
             next_mesh_revision: 0,
             dirty: BTreeSet::new(),
+            wanted: None,
             subtile_masks: HashMap::new(),
             rebuilt: VecDeque::new(),
             rebuilt_pending: HashSet::new(),
@@ -925,6 +932,37 @@ impl MeshCache {
         self.dirty.len()
     }
 
+    /// Install or clear the lazy-meshing wanted set consulted by the
+    /// ordered drains. `Some(set)` defers every dirty coord outside `set`;
+    /// `None` restores the mesh-everything default. Deferred coords are
+    /// never dequeued, so promotion on becoming wanted needs no re-dirty.
+    pub fn set_wanted_sections(&mut self, wanted: Option<BTreeSet<SectionCoord>>) {
+        self.wanted = wanted;
+    }
+
+    /// Whether `coord` is currently admitted to the ordered drains.
+    pub fn wanted_admits(&self, coord: SectionCoord) -> bool {
+        self.wanted
+            .as_ref()
+            .is_none_or(|wanted| wanted.contains(&coord))
+    }
+
+    /// Dirty sections the wanted filter currently admits — the effective
+    /// pending count while lazy meshing holds unreachable sections back,
+    /// so `terrain_dirty` does not stay latched on deferred work.
+    pub fn pending_admitted(&self) -> usize {
+        self.dirty
+            .iter()
+            .filter(|&&coord| self.wanted_admits(coord))
+            .count()
+    }
+
+    /// Iterate the coords currently queued for rebuild. The lazy-meshing
+    /// deferral gauge and tests read this; the drains own removal.
+    pub fn dirty_coords(&self) -> impl Iterator<Item = SectionCoord> + '_ {
+        self.dirty.iter().copied()
+    }
+
     /// Mark every loaded section dirty without discarding its current mesh.
     /// Catalog or mesher-configuration changes use this compatibility-invalidation
     /// form; ordinary block edits keep using the narrow dirty paths above.
@@ -1012,6 +1050,9 @@ impl MeshCache {
         });
         let mut rebuilt = Vec::new();
         for coord in order {
+            if !self.wanted_admits(coord) {
+                continue;
+            }
             if rebuilt.len() >= limit || self.upload_budget.remaining_uploads() == 0 {
                 break;
             }
@@ -1072,6 +1113,9 @@ impl MeshCache {
         let mut rebuilt = Vec::new();
         let mut baked = Vec::new();
         for coord in order {
+            if !self.wanted_admits(coord) {
+                continue;
+            }
             if rebuilt.len() >= limit || self.upload_budget.remaining_uploads() == 0 {
                 break;
             }
@@ -1134,6 +1178,7 @@ impl MeshCache {
             .iter()
             .map(|&coord| (Self::camera_distance2(coord, camera), coord))
             .filter(|&(dist2, _)| dist2 <= radius2.max(0.0).to_bits() as u64)
+            .filter(|&(_, coord)| self.wanted_admits(coord))
             .collect();
         near.sort_unstable_by_key(|&(dist2, coord)| (dist2, coord));
         let mut rebuilt = Vec::new();
@@ -1783,6 +1828,57 @@ mod tests {
         assert!(cache.translucent_resort_due([5.0, 8.0, 8.0]));
         assert!(cache.resort_translucent([5.0, 8.0, 8.0]).is_empty());
         assert_eq!(cache.meshes[&coord][0], near_quad);
+    }
+
+    /// Lazy cave meshing: a wanted set defers dirty coords out of every
+    /// rebuild lane without dequeuing them; widening the set meshes them
+    /// with no re-dirty, and `None` restores the mesh-everything default.
+    #[test]
+    fn wanted_sections_defer_and_promote_dirty_coords() {
+        let mut cache = MeshCache::default();
+        let wanted = SectionCoord(0, 0, 0);
+        let deferred = SectionCoord(4, 0, 0);
+        for coord in [wanted, deferred] {
+            cache.insert(coord, Section::filled(Block::AIR, Light::new(0, 15)));
+        }
+        cache.set_wanted_sections(Some(BTreeSet::from([wanted])));
+
+        // The ordered drain skips the deferred coord entirely: it stays
+        // dirty, unmeshed, and does not consume the rebuild budget.
+        let rebuilt = cache.rebuild_dirty_ordered(usize::MAX, [8.0; 3], &[]);
+        assert_eq!(rebuilt, [wanted]);
+        assert!(cache.mesh(wanted).is_some());
+        assert!(cache.mesh(deferred).is_none());
+        assert!(cache.dirty.contains(&deferred));
+        assert_eq!(cache.pending(), 1);
+        assert_eq!(cache.pending_admitted(), 0);
+
+        // The priority-zero lane honours the same gate.
+        let p0 = cache.rebuild_dirty_priority_zero([8.0; 3], 1024.0, usize::MAX);
+        assert!(p0.is_empty());
+        assert!(cache.mesh(deferred).is_none());
+
+        // Promotion needs no re-dirty: widening the wanted set meshes the
+        // deferred section on the next drain.
+        cache.set_wanted_sections(Some(BTreeSet::from([wanted, deferred])));
+        let rebuilt = cache.rebuild_dirty_ordered(usize::MAX, [8.0; 3], &[]);
+        assert_eq!(rebuilt, [deferred]);
+        assert!(cache.mesh(deferred).is_some());
+        assert_eq!(cache.pending(), 0);
+
+        // `None` restores the mesh-everything default — toggle-off parity.
+        let late = SectionCoord(8, 0, 0);
+        cache.insert(late, Section::filled(Block::AIR, Light::new(0, 15)));
+        cache.set_wanted_sections(Some(BTreeSet::new()));
+        assert!(
+            cache
+                .rebuild_dirty_ordered(usize::MAX, [8.0; 3], &[])
+                .is_empty(),
+            "an empty wanted set defers everything"
+        );
+        cache.set_wanted_sections(None);
+        let rebuilt = cache.rebuild_dirty_ordered(usize::MAX, [8.0; 3], &[]);
+        assert_eq!(rebuilt, [late]);
     }
 
     #[test]

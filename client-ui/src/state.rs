@@ -567,6 +567,10 @@ pub struct VideoSettings {
     /// chunk stays unloaded). Remote servers keep their host settings.
     /// Default `false`.
     pub lazy_catchup_gameplay: bool,
+    /// Opt-in lazy cave meshing (Megu Settings → Video): unreachable
+    /// sections stay queued instead of meshing eagerly. Default `false`
+    /// pending central measurement.
+    pub lazy_cave_meshing: bool,
     /// Free host-RAM cache budget in MiB (`ram_budget_mib`): `0` = Auto
     /// lets the runtime pick a sane share of the detected host RAM;
     /// `> 0` caps how much RAM the chunk/asset caches may hold. The live
@@ -605,6 +609,7 @@ impl Default for VideoSettings {
             indirect_light_bounce: false,
             directional_shadow_gameplay: false,
             lazy_catchup_gameplay: false,
+            lazy_cave_meshing: false,
             ram_budget_mib: 0,
             host_total_ram_mib: detect_host_total_ram_mib(),
             menu_background_blurriness: MENU_BLUR_BLURRINESS_DEFAULT,
@@ -1580,6 +1585,7 @@ pub enum SettingKey {
     VideoIndirectLightBounce,
     VideoDirectionalShadowGameplay,
     VideoLazyCatchupGameplay,
+    VideoLazyCaveMeshing,
     VideoRamBudget,
     /// Vanilla `Options.menuBackgroundBlurriness` (`0..=10`).
     VideoMenuBlur,
@@ -1689,6 +1695,9 @@ impl SettingsTransaction {
             }
             K::VideoLazyCatchupGameplay => {
                 current.video.lazy_catchup_gameplay == opened.video.lazy_catchup_gameplay
+            }
+            K::VideoLazyCaveMeshing => {
+                current.video.lazy_cave_meshing == opened.video.lazy_cave_meshing
             }
             K::VideoRamBudget => current.video.ram_budget_mib == opened.video.ram_budget_mib,
             K::VideoMenuBlur => {
@@ -1835,6 +1844,9 @@ impl SettingsTransaction {
             }
             K::VideoLazyCatchupGameplay => {
                 current.video.lazy_catchup_gameplay = opened.video.lazy_catchup_gameplay
+            }
+            K::VideoLazyCaveMeshing => {
+                current.video.lazy_cave_meshing = opened.video.lazy_cave_meshing
             }
             K::VideoRamBudget => current.video.ram_budget_mib = opened.video.ram_budget_mib,
             K::VideoMenuBlur => {
@@ -3110,6 +3122,7 @@ pub enum WidgetId {
     VideoIndirectLightBounce,
     VideoDirectionalShadowGameplay,
     VideoLazyCatchupGameplay,
+    VideoLazyCaveMeshing,
     VideoRamBudget,
     /// Vanilla `Options.menuBackgroundBlurriness` slider on the Video
     /// tab — drives [`VideoSettings::menu_background_blurriness`]
@@ -6509,6 +6522,9 @@ impl UiState {
             }),
             WidgetId::VideoLazyCatchupGameplay => self.edit_video(|v| {
                 v.lazy_catchup_gameplay = !v.lazy_catchup_gameplay;
+            }),
+            WidgetId::VideoLazyCaveMeshing => self.edit_video(|v| {
+                v.lazy_cave_meshing = !v.lazy_cave_meshing;
             }),
             WidgetId::VideoRamBudget => {
                 let v = &mut self.settings.video;

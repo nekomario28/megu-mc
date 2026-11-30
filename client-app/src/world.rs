@@ -8,8 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use megu_core::coords::CoordMap;
-use megu_core::render_cs::SectionRenderMetadata;
+use megu_core::coords::{CoordMap, DimIndex, SectionKey};
+use megu_core::render_cs::{
+    bfs_visible_sections, BfsScratch, SectionRenderMetadata, SectionVisBits,
+};
 
 use megu_client_mesh::ffi::{
     ABI_OK, PackedVertex, megu_client_mesh_pack_vertices, megu_client_mesh_sort_translucent,
@@ -3956,6 +3958,10 @@ pub struct WorldState {
     /// Per-section 6x6 face-to-face visibility graph (including uniform-air
     /// sections) plus the renderable flag fed to `GraphCuller`.
     visibility: HashMap<SectionCoord, SectionVisibility>,
+    /// Bumped on every `visibility` insert/remove — the lazy-cave-meshing
+    /// wanted-set recompute trigger, so a block edit that opens a sealed
+    /// cave re-admits its sections without polling the whole map.
+    visibility_revision: u64,
     /// Per-section direction-bucket ranges over the grouped packed mesh.
     direction_buckets: CoordMap<SectionCoord, DirectionBuckets>,
     /// Shared 8x4x8-section arena producing batched multi-draw submissions.
@@ -4292,6 +4298,7 @@ impl WorldState {
             released_translucent_slots: CoordMap::default(),
             quad_counts: CoordMap::default(),
             visibility: HashMap::new(),
+            visibility_revision: 0,
             direction_buckets: CoordMap::default(),
             render_regions: RenderRegions::default(),
             chunks_decoded: 0,
@@ -4545,6 +4552,7 @@ impl WorldState {
         self.released_translucent_slots.clear();
         self.quad_counts.clear();
         self.visibility.clear();
+        self.visibility_revision = self.visibility_revision.wrapping_add(1);
         self.direction_buckets.clear();
         self.render_regions = RenderRegions::default();
         self.recompute_live_totals();
@@ -5330,7 +5338,9 @@ impl WorldState {
         self.released_translucent_slots.remove(&coord);
         self.quad_counts.remove(&coord);
         self.direction_buckets.remove(&coord);
-        self.visibility.remove(&coord);
+        if self.visibility.remove(&coord).is_some() {
+            self.visibility_revision = self.visibility_revision.wrapping_add(1);
+        }
         self.render_regions.remove(coord);
     }
 
@@ -5345,6 +5355,14 @@ impl WorldState {
     ) {
         self.visibility
             .insert(coord, SectionVisibility { faces, renderable });
+        self.visibility_revision = self.visibility_revision.wrapping_add(1);
+    }
+
+    /// Revision of the `visibility` graph map — bumped on every node
+    /// insert/remove. Consumers comparing it across polls detect graph
+    /// changes (chunk decode, block edits, unloads) without rescanning.
+    pub fn visibility_revision(&self) -> u64 {
+        self.visibility_revision
     }
 
     /// Run a bounded greedy-meshing pass on dirty sections, then pack vertices
@@ -5532,6 +5550,107 @@ impl WorldState {
                 },
             )
         })
+    }
+
+    /// Lazy-cave-meshing wanted set (Megu Settings → Video → Lazy Cave
+    /// Meshing): the renderable sections the renderer's own portal BFS —
+    /// [`bfs_visible_sections`] over these same block-data graphs — can
+    /// reach from `camera_position`, plus the full 3×3×3 one-ring
+    /// prefetch around them. The flood is deliberately frustum-free,
+    /// exactly like `GpuRenderer::cull_live_sections`, so the wanted set
+    /// stays a superset of everything the per-frame cull could draw:
+    /// reachable-but-unmeshed geometry can never be needed by the draw
+    /// list, and the ring covers the BFS's one-section protrusion scan
+    /// plus diagonal peeks. Sections outside the set stay in
+    /// `MeshCache::dirty` — block edits there wait for reachability
+    /// instead of being discarded, and becoming wanted needs no re-dirty.
+    ///
+    /// Non-renderable (uniform-air) nodes still propagate sight but emit
+    /// no geometry, so they are not admitted themselves; the camera seed
+    /// always is, mirroring the renderer's unconditional seed.
+    ///
+    /// `None` means the world carries no visibility graphs at all — the
+    /// renderer then runs no portal BFS and every meshed section is a
+    /// draw candidate, so the caller must admit everything (`None` wanted
+    /// filter) rather than fence the world down to the camera ring.
+    pub fn mesh_wanted_sections(
+        &self,
+        camera_position: [f32; 3],
+    ) -> Option<BTreeSet<SectionCoord>> {
+        if self.visibility.is_empty() {
+            return None;
+        }
+        /// Protrusion scan reach for the wanted-set flood — the same
+        /// one-section radius `GpuRenderer`'s cull BFS uses
+        /// (`BFS_PROTRUSION_SCAN_BLOCKS`), so both floods reveal the same
+        /// overhanging-model neighbours.
+        const WANTED_PROTRUSION_SCAN_BLOCKS: u8 = 16;
+        let camera_section = SectionCoord(
+            (camera_position[0] / 16.0).floor() as i32,
+            (camera_position[1] / 16.0).floor() as i32,
+            (camera_position[2] / 16.0).floor() as i32,
+        );
+        let camera_key = SectionKey {
+            dim: DimIndex::OVERWORLD,
+            cx: camera_section.0,
+            sy: camera_section.1,
+            cz: camera_section.2,
+        };
+        // Node lookup mirrors the renderer's `meta` closure: portal bits
+        // from the graph plus the build-measured protrusion metadata —
+        // absent until a section's first mesh on both sides, so the two
+        // floods see identical inputs and produce identical reachability.
+        let mut nodes: HashMap<SectionCoord, (SectionRenderMetadata, bool)> =
+            HashMap::with_capacity(self.visibility.len());
+        for (&coord, &entry) in &self.visibility {
+            let mut meta = self.mesh_cache.render_meta(coord).unwrap_or_default();
+            meta.vis_bits = entry.faces.to_vis_bits();
+            nodes.insert(coord, (meta, entry.renderable));
+        }
+        let meta = |key: SectionKey| -> Option<SectionRenderMetadata> {
+            let coord = SectionCoord(key.cx, key.sy, key.cz);
+            if key == camera_key {
+                let mut m = nodes.get(&coord).map(|(m, _)| *m).unwrap_or_default();
+                if !nodes.contains_key(&coord) {
+                    // The camera seed expands unconditionally — open air
+                    // when no graph covers it, like the renderer's seed.
+                    m.vis_bits = SectionVisBits::ALL;
+                }
+                return Some(m);
+            }
+            nodes.get(&coord).map(|(m, _)| *m)
+        };
+        let mut scratch = BfsScratch::default();
+        let mut reached = Vec::new();
+        bfs_visible_sections(
+            camera_key,
+            meta,
+            WANTED_PROTRUSION_SCAN_BLOCKS,
+            &mut scratch,
+            &mut reached,
+        );
+        let mut wanted = BTreeSet::new();
+        for key in reached {
+            let coord = SectionCoord(key.cx, key.sy, key.cz);
+            // An untracked camera seed counts as wanted — its section may
+            // hold blocks the graph never recorded.
+            let renderable = nodes.get(&coord).map(|(_, renderable)| *renderable).unwrap_or(true);
+            if !renderable {
+                continue;
+            }
+            wanted.insert(coord);
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    for dx in -1..=1 {
+                        if dx == 0 && dy == 0 && dz == 0 {
+                            continue;
+                        }
+                        wanted.insert(SectionCoord(coord.0 + dx, coord.1 + dy, coord.2 + dz));
+                    }
+                }
+            }
+        }
+        Some(wanted)
     }
 
     /// Direction-bucket ranges for one section, in grouped packed-vertex
@@ -10275,5 +10394,64 @@ mod survival_wiring_tests {
         track_block_entity(&mut world, [0, 0, 0], 1, nbt_compound(Vec::new()));
         assert_eq!(world.block_entity_visual_snapshot([0, 0, 0]), None);
         assert_eq!(world.block_entity_visual_snapshot([9, 0, 9]), None);
+    }
+
+    /// Lazy cave meshing wanted set: an open corridor meshes, a sealed
+    /// pocket two sections behind a `sealed_solid` wall does not — while
+    /// the wall itself and its one-ring prefetch stay admitted. This is
+    /// the superset property the renderer's own portal BFS relies on:
+    /// anything `bfs_visible_sections` can reach is wanted before the
+    /// per-frame cull ever asks for it.
+    #[test]
+    fn mesh_wanted_sections_admits_reachable_and_defers_sealed_cave() {
+        let mut world = WorldState::new(DimensionMeta::default(), BlockTable::builtin());
+        let open = FaceVisibility::uniform_air();
+        let sealed = FaceVisibility::sealed_solid();
+        // Open corridor along +x at y=0, z=0: camera section plus three
+        // reachable renderable sections.
+        for x in 0..=3 {
+            world.set_section_visibility(SectionCoord(x, 0, 0), open, true);
+        }
+        // A sealed wall at x=4 blocks the flood; the pocket at x=6 sits
+        // one section past the wall's prefetch ring.
+        world.set_section_visibility(SectionCoord(4, 0, 0), sealed, true);
+        world.set_section_visibility(SectionCoord(5, 0, 0), open, true);
+        world.set_section_visibility(SectionCoord(6, 0, 0), sealed, true);
+
+        let wanted = world
+            .mesh_wanted_sections([8.0, 8.0, 8.0])
+            .expect("a populated graph yields a wanted set");
+        for x in 0..=4 {
+            assert!(
+                wanted.contains(&SectionCoord(x, 0, 0)),
+                "reachable corridor section x={x} must be wanted"
+            );
+        }
+        // x=5 is inside the wall's one-ring prefetch — admitted early so
+        // the pocket meshes the moment its portal opens.
+        assert!(wanted.contains(&SectionCoord(5, 0, 0)));
+        assert!(
+            !wanted.contains(&SectionCoord(6, 0, 0)),
+            "sealed pocket two sections behind the wall stays deferred"
+        );
+        // Diagonal neighbours of reachable sections ride the same ring.
+        assert!(wanted.contains(&SectionCoord(4, 1, 1)));
+
+        // Moving the camera into the pocket recentres the flood: the
+        // pocket's own section is the unconditional seed.
+        let wanted_inside = world
+            .mesh_wanted_sections([6.0 * 16.0 + 8.0, 8.0, 8.0])
+            .expect("a populated graph yields a wanted set");
+        assert!(wanted_inside.contains(&SectionCoord(6, 0, 0)));
+        assert!(wanted_inside.contains(&SectionCoord(5, 0, 0)));
+    }
+
+    /// A world with no visibility graphs at all must admit everything —
+    /// the renderer runs no portal BFS there, so every meshed section is
+    /// a draw candidate.
+    #[test]
+    fn mesh_wanted_sections_is_none_without_graphs() {
+        let world = WorldState::new(DimensionMeta::default(), BlockTable::builtin());
+        assert_eq!(world.mesh_wanted_sections([8.0, 8.0, 8.0]), None);
     }
 }

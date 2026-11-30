@@ -594,6 +594,13 @@ pub struct ClientSettings {
     /// their chunk stays unloaded). Remote servers keep their own host
     /// settings. Default `false`.
     pub lazy_catchup_gameplay: bool,
+    /// Opt-in lazy cave meshing (Megu Settings → Video): sections the
+    /// renderer's portal BFS cannot reach from the camera stay queued in
+    /// `MeshCache::dirty` instead of burning mesh-build time, plus a
+    /// one-ring prefetch. Vanilla draws only reachable sections anyway,
+    /// so the drawn set is unchanged; default `false` pending central
+    /// RX 7800 XT measurement.
+    pub lazy_cave_meshing: bool,
     /// `30..=110` degrees.
     pub fov: u8,
     /// Mouse-look sensitivity percent `10..=200` (`100` = 1.0×).
@@ -849,6 +856,7 @@ define_setting_key_handlers! {
         ("indirect_light_bounce", indirect_light_bounce),
         ("directional_shadow_gameplay", directional_shadow_gameplay),
         ("lazy_catchup_gameplay", lazy_catchup_gameplay),
+        ("lazy_cave_meshing", lazy_cave_meshing),
         ("vsync", vsync),
         ("fullscreen", fullscreen),
         ("mouse_invert_y", mouse_invert_y),
@@ -917,6 +925,7 @@ impl ClientSettings {
             indirect_light_bounce: false,
             directional_shadow_gameplay: false,
             lazy_catchup_gameplay: false,
+            lazy_cave_meshing: false,
             fov: DEFAULT_FOV,
             mouse_sensitivity_pct: 100,
             volume_master: 50,
@@ -1068,6 +1077,7 @@ impl ClientSettings {
              indirect_light_bounce = {}\n\
              directional_shadow_gameplay = {}\n\
              lazy_catchup_gameplay = {}\n\
+             lazy_cave_meshing = {}\n\
              fov = {}\n\
              mouse_sensitivity_pct = {}\n\
              volume_master = {}\n\
@@ -1126,6 +1136,7 @@ impl ClientSettings {
             self.indirect_light_bounce,
             self.directional_shadow_gameplay,
             self.lazy_catchup_gameplay,
+            self.lazy_cave_meshing,
             self.fov,
             self.mouse_sensitivity_pct,
             self.volume_master,
@@ -1804,6 +1815,7 @@ mod tests {
             indirect_light_bounce: true,
             directional_shadow_gameplay: true,
             lazy_catchup_gameplay: true,
+            lazy_cave_meshing: true,
             fov: 90,
             mouse_sensitivity_pct: 150,
             volume_master: 80,
@@ -2042,6 +2054,7 @@ mod tests {
         assert!(!s.indirect_light_bounce);
         assert!(!s.directional_shadow_gameplay);
         assert!(!s.lazy_catchup_gameplay);
+        assert!(!s.lazy_cave_meshing);
 
         // Files written before these keys existed keep the defaults.
         let (s, warnings) = ClientSettings::from_toml("view_distance = 20\n");
@@ -2052,6 +2065,7 @@ mod tests {
         assert!(!s.indirect_light_bounce);
         assert!(!s.directional_shadow_gameplay);
         assert!(!s.lazy_catchup_gameplay);
+        assert!(!s.lazy_cave_meshing);
 
         // Explicit values parse in both directions and round-trip, so the
         // enhancements stay reachable for a player who asked for them.
@@ -2061,7 +2075,8 @@ mod tests {
              enchantment_glint = false\n\
              indirect_light_bounce = true\n\
              directional_shadow_gameplay = true\n\
-             lazy_catchup_gameplay = true\n",
+             lazy_catchup_gameplay = true\n\
+             lazy_cave_meshing = true\n",
         );
         assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
         assert!(s.comfort_exposure);
@@ -2070,6 +2085,7 @@ mod tests {
         assert!(s.indirect_light_bounce);
         assert!(s.directional_shadow_gameplay);
         assert!(s.lazy_catchup_gameplay);
+        assert!(s.lazy_cave_meshing);
         let (back, warnings) = ClientSettings::from_toml(&s.to_toml());
         assert_eq!(back, s);
         assert!(warnings.is_empty());
