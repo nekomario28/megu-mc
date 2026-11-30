@@ -514,6 +514,91 @@ def _nbt_length(reader):
     return length
 
 
+def read_typed_nbt(reader, depth=0):
+    """Network NBT keeping every node's tag type: `(tag, value)` all the way down.
+
+    `read_nbt` returns bare Python values, which is enough for a heightmap but
+    not for a registry payload: a synced registry entry's NBT tag *is* the
+    vanilla codec's type, so `TAG_Float 0.5` against `TAG_Double 0.5` (or
+    `TAG_Int 18000` against `TAG_Long 18000`) is a wire difference even when the
+    numbers are equal. Compound values stay `{key: (tag, value)}`, lists become
+    `(element tag, [(tag, value), ...])`, arrays keep their scalar tag.
+    """
+    if depth > MAX_NBT_DEPTH:
+        raise WireError("nbt nesting too deep")
+    tag = reader.number("B")
+    return tag, _typed_nbt_payload(reader, tag, depth)
+
+
+def _typed_nbt_payload(reader, tag, depth):
+    if tag == 0:
+        return None
+    if tag in (1, 2, 3, 4, 5, 6):
+        return _nbt_payload(reader, tag, depth)
+    if tag == 7:
+        return reader.take(_nbt_length(reader))
+    if tag == 8:
+        return reader.take(reader.number(">H")).decode("utf-8", "replace")
+    if tag == 9:
+        element = reader.number("B")
+        return (element, [(element, _typed_nbt_payload(reader, element, depth + 1))
+                          for _ in range(_nbt_length(reader))])
+    if tag == 10:
+        out = {}
+        while True:
+            child = reader.number("B")
+            if child == 0:
+                return out
+            name = reader.take(reader.number(">H")).decode("utf-8", "replace")
+            out[name] = (child, _typed_nbt_payload(reader, child, depth + 1))
+        # unreachable; the tag-0 child ends the compound
+    if tag in (11, 12):
+        return _nbt_payload(reader, tag, depth)
+    raise WireError("unknown nbt tag " + str(tag))
+
+
+def typed_nbt_digest(tag_and_value):
+    """sha1 of one typed NBT node: order-independent, type-exact."""
+    return hashlib.sha1(_canonical_typed_nbt(*tag_and_value)).hexdigest()
+
+
+def _canonical_typed_nbt(tag, value):
+    if tag == 0 or value is None:
+        return b"0;"
+    if tag == 10:
+        return (b"c" + str(len(value)).encode() + b"{"
+                + b"".join(key.encode("utf-8", "replace") + b"="
+                           + _canonical_typed_nbt(*value[key])
+                           for key in sorted(value))
+                + b"}")
+    if tag == 9:
+        element, items = value
+        return (b"l" + str(element).encode() + b"[" + b"".join(
+            _canonical_typed_nbt(*item) for item in items) + b"]")
+    if tag == 5:
+        return b"F" + struct.pack(">f", value)
+    if tag == 6:
+        return b"D" + struct.pack(">d", value)
+    if tag == 1:
+        return b"B" + struct.pack(">b", value)
+    if tag == 2:
+        return b"S" + struct.pack(">h", value)
+    if tag == 3:
+        return b"I" + struct.pack(">i", value)
+    if tag == 4:
+        return b"L" + struct.pack(">q", value)
+    if tag == 7:
+        return b"b" + str(len(value)).encode() + b":" + value + b";"
+    if tag == 8:
+        raw = value.encode("utf-8", "replace")
+        return b"s" + str(len(raw)).encode() + b":" + raw + b";"
+    if tag == 11:
+        return (b"i[" + b"".join(struct.pack(">i", n) for n in value) + b"]")
+    if tag == 12:
+        return (b"q[" + b"".join(struct.pack(">q", n) for n in value) + b"]")
+    raise WireError("unknown nbt tag " + str(tag))
+
+
 def nbt_digest(tag, value):
     """sha1 of one anonymous NBT value in a canonical, order-independent form.
 
@@ -726,15 +811,19 @@ def parse_status(text):
     }
 
 
-def nbt_field_digests(value):
-    """One digest per top-level compound key, so a payload diff names a field.
+def typed_nbt_field_digests(tag_and_value):
+    """One type-exact digest per top-level compound key, so a diff names a field.
 
     A single digest per entry answers "does this registry match"; the per-key
-    digests answer "which fact moved", which is what a parity fix needs.
+    digests answer "which fact moved", which is what a parity fix needs. The
+    digest keeps the NBT tag, because a registry entry's tag is the vanilla
+    codec's type: `ambient_light` is a float and `fixed_time` a long, and a
+    double/int carrying the same number is still a wire difference.
     """
-    if not isinstance(value, dict):
-        return {"": nbt_digest(None, value)}
-    return {key: nbt_digest(None, value[key]) for key in value}
+    tag, value = tag_and_value
+    if tag != 10 or not isinstance(value, dict):
+        return {"": typed_nbt_digest((tag, value))}
+    return {key: typed_nbt_digest(value[key]) for key in value}
 
 
 def parse_registry_data(body):
@@ -754,8 +843,7 @@ def parse_registry_data(body):
         entries.append(reader.string(256))
         if reader.boolean():
             with_data += 1
-            _tag, value = read_nbt(reader)
-            digests.append(nbt_field_digests(value))
+            digests.append(typed_nbt_field_digests(read_typed_nbt(reader)))
         else:
             digests.append(None)
     return {

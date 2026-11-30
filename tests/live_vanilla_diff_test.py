@@ -950,6 +950,27 @@ class ParserTest(unittest.TestCase):
         self.assertIsNone(parsed["entry_digests"][2])
         self.assertEqual(len(parsed["payload_sha"]), 40)
 
+    def test_registry_entry_digests_keep_the_nbt_tag(self):
+        """A payload's NBT tag is the vanilla codec's type, so value equality
+        is not payload equality: float 0.5 vs double 0.5 and int 18000 vs
+        long 18000 both digest differently."""
+        def payload(tag, body):
+            return (lvd.mc_string("minecraft:test/registry") + lvd.vint(1)
+                    + lvd.mc_string("minecraft:test_a") + b"\x01"
+                    + root_compound([nbt_tag(tag, "ambient_light", body)]))
+
+        as_float = lvd.parse_registry_data(payload(5, struct.pack(">f", 0.5)))
+        as_double = lvd.parse_registry_data(payload(6, struct.pack(">d", 0.5)))
+        as_int = lvd.parse_registry_data(payload(3, struct.pack(">i", 18000)))
+        as_long = lvd.parse_registry_data(payload(4, struct.pack(">q", 18000)))
+        self.assertNotEqual(as_float["entry_digests"],
+                            as_double["entry_digests"])
+        self.assertNotEqual(as_int["entry_digests"], as_long["entry_digests"])
+        self.assertNotEqual(as_float["payload_sha"], as_double["payload_sha"])
+        # The same tag with the same value still digests equal.
+        again = lvd.parse_registry_data(payload(5, struct.pack(">f", 0.5)))
+        self.assertEqual(as_float["payload_sha"], again["payload_sha"])
+
     def test_tag_contents_resolve_entry_ids_through_the_registry(self):
         parsed = lvd.parse_update_tags(
             tags_body([("minecraft:test/block",
