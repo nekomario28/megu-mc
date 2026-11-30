@@ -14700,7 +14700,7 @@ pub fn discover_asset_layers(
 
 /// Decode an anonymous-NBT text component (title/subtitle/action-bar payloads)
 /// into plain text via `NbtValue::extract_text`.
-fn nbt_text(nbt_bytes: &[u8]) -> Option<String> {
+pub(crate) fn nbt_text(nbt_bytes: &[u8]) -> Option<String> {
     let text = WireReader::new(nbt_bytes).read_nbt().ok()?.extract_text();
     (!text.is_empty()).then_some(text)
 }

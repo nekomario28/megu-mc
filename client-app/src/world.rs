@@ -3086,6 +3086,27 @@ pub struct EntityVisualState {
     /// pattern id (`shape.c | slot << 8`), bits 16..=23 the body `DyeColor`
     /// id (`cge.s`), bits 24..=31 the pattern `DyeColor` id (`cge.t`).
     pub tropical_fish_variant: Option<i32>,
+    /// `ItemFrame`/`GlowItemFrame` held-stack projection — `None` for every
+    /// other entity and for frames whose metadata never arrived.
+    pub item_frame: Option<ItemFrameVisual>,
+}
+
+/// Renderer-facing projection of one tracked item frame's framed stack.
+///
+/// Vanilla owners: `cja.f` `DATA_ITEM` (`ajy.h` Slot serializer, metadata
+/// index 8) carries the `cuq` stack whose `kq.B` (`minecraft:map_id`)
+/// component `cja.a(cuq)` reads for the map branch, and `cja.g`
+/// `DATA_ROTATION` (`ajy.b` Int serializer, index 9) is the 0..=7 spin
+/// `glg` snaps to facings with (`F() % 4 * 2` while a map is held).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ItemFrameVisual {
+    /// Registry id of the framed item; `0` is the empty stack (`cuq.l`).
+    pub item_id: i32,
+    /// `minecraft:map_id` component value, `None` when the stack carries no
+    /// map — the `eqr` non-null check `ItemFrameRenderer` runs.
+    pub map_id: Option<i32>,
+    /// `DATA_ROTATION`, already reduced mod 8 like `cja.b(int)` stores it.
+    pub rotation: i32,
 }
 
 /// Decoded visual state for a tracked block entity or its latest `0x55` event.
@@ -3681,6 +3702,42 @@ pub fn protocol_767_entity_name(entity_type: i32) -> Option<&'static str> {
     TABLE
         .get_or_init(megu_proto::ProtocolTable::v767_builtin)
         .registry_name("minecraft:entity_type", u32::try_from(entity_type).ok()?)
+}
+
+/// Decode one item frame's `DATA_ITEM` slot value plus `DATA_ROTATION`
+/// into the renderer-facing [`ItemFrameVisual`].
+///
+/// The slot wire is the same `Slot` payload `decode_item_stack_components`
+/// walks for container packets; the `minecraft:map_id` component id comes
+/// from the pinned component registry (`megu_proto::component_id_by_name`)
+/// and its payload is the varint map id `src/map_data.rs` writes.
+fn item_frame_visual(
+    item: Option<&crate::protocol::DecodedEntityMetadataValue>,
+    rotation: Option<i32>,
+) -> ItemFrameVisual {
+    let mut visual = ItemFrameVisual {
+        rotation: rotation.unwrap_or(0).rem_euclid(8),
+        ..ItemFrameVisual::default()
+    };
+    let Some(crate::protocol::DecodedEntityMetadataValue::ItemStack(wire)) = item else {
+        return visual;
+    };
+    let Ok((stack, _)) = crate::protocol::decode_item_stack_components(wire) else {
+        return visual;
+    };
+    visual.item_id = stack.item_id;
+    let Some(map_id_type) = megu_proto::component_id_by_name("minecraft:map_id") else {
+        return visual;
+    };
+    visual.map_id = stack
+        .added
+        .iter()
+        .find(|patch| patch.type_id == map_id_type as i32)
+        .and_then(|patch| {
+            let mut reader = WireReader::new(&patch.data);
+            reader.read_varint().ok()
+        });
+    visual
 }
 
 /// Vanilla entity types with a baby variant; metadata index 16 is the baby
@@ -5914,6 +5971,12 @@ impl WorldState {
             // classes `cgg`/`btw`/`cfd` define no slots of their own.
             "minecraft:tropical_fish" => {
                 visual.tropical_fish_variant = as_varint(17);
+            }
+            // `cja.f`/`cja.g`: `ajy.h` Slot serializer (`DATA_ITEM`) at index
+            // 8 and `ajy.b` Int (`DATA_ROTATION`) at 9 — `ciz`'s shared
+            // prefix owns 0..=7, `HangingEntity` adds nothing.
+            "minecraft:item_frame" | "minecraft:glow_item_frame" => {
+                visual.item_frame = Some(item_frame_visual(value(8), as_varint(9)));
             }
             "minecraft:boat" | "minecraft:chest_boat" => {
                 visual.mob_variant = as_varint(11);
@@ -9542,6 +9605,112 @@ mod survival_wiring_tests {
             world.entity_visual_state(17).unwrap().tropical_fish_variant,
             Some(918_529)
         );
+    }
+
+    /// `entity_visual_state` must surface the item frame's `DATA_ITEM` slot
+    /// and `DATA_ROTATION`: `cja.f` is the `ajy.h` Slot serializer at index
+    /// 8 and `cja.g` the `ajy.b` Int at 9. The slot wire is the same
+    /// component-patch shape `decode_item_stack_components` walks, and the
+    /// `minecraft:map_id` component id comes from the pinned registry.
+    #[test]
+    fn entity_visual_state_decodes_item_frame_stack_and_rotation() {
+        use crate::protocol::DecodedEntityMetadataValue as Meta;
+        fn varint(mut value: i64, out: &mut Vec<u8>) {
+            loop {
+                let byte = (value & 0x7f) as u8;
+                value >>= 7;
+                if value == 0 {
+                    out.push(byte);
+                    return;
+                }
+                out.push(byte | 0x80);
+            }
+        }
+        let mut world = WorldState::new(DimensionMeta::default(), BlockTable::builtin());
+        let map_item =
+            i64::from(megu_proto::item_id_by_name("minecraft:filled_map").expect("filled_map id"));
+        let map_id_type = i64::from(
+            megu_proto::component_id_by_name("minecraft:map_id").expect("map_id component id"),
+        );
+        // Slot wire: count 1, item id, one added component (`map_id` = 42),
+        // zero removed.
+        let mut wire = Vec::new();
+        varint(1, &mut wire);
+        varint(map_item, &mut wire);
+        varint(1, &mut wire);
+        varint(0, &mut wire);
+        varint(map_id_type, &mut wire);
+        varint(42, &mut wire);
+        world.entities.insert(
+            1,
+            TrackedEntity {
+                eid: 1,
+                uuid: [0; 16],
+                entity_type: 60,
+                pos_q: [0; 3],
+                pos: [0.0; 3],
+                vel: [0.0; 3],
+                yaw_deg: 0.0,
+                pitch_deg: 0.0,
+                head_yaw_deg: 0.0,
+                on_ground: true,
+                hurt_ticks: 0,
+                last_animation: None,
+                equipment_slots: 0,
+                spawn_data: 3,
+            },
+        );
+        world.entity_metadata.insert(
+            1,
+            vec![
+                DecodedEntityMetadataEntry {
+                    index: 8,
+                    value: Meta::ItemStack(wire.clone()),
+                },
+                DecodedEntityMetadataEntry {
+                    index: 9,
+                    value: Meta::VarInt(3),
+                },
+            ],
+        );
+        let frame = world
+            .entity_visual_state(1)
+            .and_then(|visual| visual.item_frame)
+            .expect("item frame visual");
+        assert_eq!(frame.item_id, map_item as i32);
+        assert_eq!(frame.map_id, Some(42));
+        assert_eq!(frame.rotation, 3);
+
+        // A non-map stack keeps the item id but no map id; rotation defaults
+        // to 0 until `DATA_ROTATION` arrives.
+        world.entities.insert(
+            2,
+            TrackedEntity {
+                eid: 2,
+                entity_type: 47,
+                ..world.entities.get(&1).unwrap().clone()
+            },
+        );
+        let sword = i64::from(megu_proto::item_id_by_name("minecraft:iron_sword").unwrap());
+        let mut plain = Vec::new();
+        varint(1, &mut plain);
+        varint(sword, &mut plain);
+        varint(0, &mut plain);
+        varint(0, &mut plain);
+        world.entity_metadata.insert(
+            2,
+            vec![DecodedEntityMetadataEntry {
+                index: 8,
+                value: Meta::ItemStack(plain),
+            }],
+        );
+        let glow = world
+            .entity_visual_state(2)
+            .and_then(|visual| visual.item_frame)
+            .expect("glow frame visual");
+        assert_eq!(glow.item_id, sword as i32);
+        assert_eq!(glow.map_id, None);
+        assert_eq!(glow.rotation, 0);
     }
 
     // -----------------------------------------------------------------------

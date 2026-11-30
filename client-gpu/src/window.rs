@@ -40,7 +40,7 @@ use megu_client::settings::{
 };
 use megu_client::spatial_audio::{AcousticEnvironment, SpatialAudioPreset, TerrainEchoProbe};
 use megu_client::visual_facts;
-use megu_client::world::{TrackedBlockEntity, TrackedEntity};
+use megu_client::world::{TrackedBlockEntity, TrackedEntity, protocol_767_entity_name};
 use megu_client::zsh_command_bar::{ZshCommandBar, is_allowed_chat_character};
 use megu_client_mesh::{entity_passes_render_gate, ChunkUploadBudget};
 use megu_client_mesh::ber_instancing::{
@@ -141,8 +141,8 @@ use crate::item_visuals_3d::{
     upgrade_item_icon_atlas_with_3d_block_faces,
 };
 use crate::viewmodel_pass::{
-    ArmModel, HandArm, HandTransform, third_person_held_item_chain,
-    viewmodel_transform_chain_with,
+    ArmModel, HandArm, HandTransform, HandTransformChain, HandTransformOp,
+    third_person_held_item_chain, viewmodel_transform_chain_with,
 };
 use crate::live_session::{
     CLOUD_SUBWORLD_ID, CloudDeckMode, ClientInformationOptions, CrosshairPick,
@@ -152,8 +152,9 @@ use crate::live_session::{
 };
 use crate::panorama_pass::vanilla_panorama_angles;
 use crate::renderer::{
-    FirstPersonUseKind, FirstPersonViewmodel, GpuRenderer, LiveMapStageRequest,
-    LiveMapSurfaceKind, SeamlessPortalPassConfig, build_portal_camera_uniforms,
+    FirstPersonUseKind, FirstPersonViewmodel, GpuRenderer, ITEM_FRAME_GLOW_MAP_LIGHT,
+    LiveMapStageRequest, LiveMapSurfaceKind, MapPoseOp, SeamlessPortalPassConfig,
+    build_portal_camera_uniforms, item_frame_map_light, item_frame_map_pose,
     one_handed_map_pose, request_gpu_device, two_handed_map_pose,
 };
 use crate::subworld_sync::SubWorldHelmCmd;
@@ -2934,6 +2935,12 @@ struct LiveEntityRenderCache {
     /// viewmodel pass uses, kept here so entity staging resolves models
     /// without borrowing the renderer's pass.
     held_item_models: HeldItemModelIndex,
+    /// `Arc<HudMap>` projections for the map ids item frames currently
+    /// reference. The renderer's map-texture cache keys on `Arc` identity,
+    /// so the snapshot must be reused across frames while the underlying
+    /// [`megu_client::world::TrackedMap`] is unchanged — rebuilding it
+    /// every frame would re-upload the 128×128 composed texture.
+    map_snapshots: std::collections::HashMap<i32, Arc<megu_ui::state::HudMap>>,
 }
 
 impl Default for LiveEntityRenderCache {
@@ -2956,6 +2963,7 @@ impl Default for LiveEntityRenderCache {
             entity_fx_quads: Vec::new(),
             held_item_meshes: Vec::new(),
             held_item_models: HeldItemModelIndex::new(),
+            map_snapshots: std::collections::HashMap::new(),
         }
     }
 }
@@ -6865,6 +6873,7 @@ impl GpuApp {
             stage_live_held_map(
                 &self.ui,
                 self.live.as_ref(),
+                &mut self.entity_render_cache,
                 self.vanilla_runtime_assets.as_ref(),
                 self.camera.position.map(|v| v as f32),
                 &mut active.renderer,
@@ -16729,6 +16738,18 @@ fn stage_live_entity(
     // entity's main hand draws its BER mesh posed by the third-person
     // display chain, separate from the rig's own body geometry.
     stage_entity_held_item(live, cache, eid, spec, sample.body_yaw, origin, light);
+    // `ItemFrameRenderer.render`'s non-map branch: a framed non-map item
+    // draws its `builtin/entity` mesh under the `fixed` display transform.
+    stage_item_frame_item(
+        live,
+        cache,
+        eid,
+        spec,
+        sample.body_yaw,
+        sample.pitch,
+        origin,
+        light,
+    );
     match item_pose {
         // Vanilla `renderMultipleFromCount`: the stack count decides how many
         // item models share the entity origin, each offset in entity space
@@ -17444,10 +17465,42 @@ fn stage_entity_held_item(
             None,
         ),
     };
-    let chain =
-        third_person_held_item_chain(HandArm::Right, display_right, display_left).compose();
+    let chain = third_person_held_item_chain(HandArm::Right, display_right, display_left).compose();
+    let mut mesh = extrude_builtin_entity_quads(&quads, &chain);
+    // Orient by the entity yaw and seat the chain origin at the right-hand
+    // offset — vanilla's `applyItemArmTransform` anchor.
+    let orientation = entity_rig_orientation(body_yaw);
+    let hand_local = [0.30, spec.height * 0.72, 0.10];
+    let hand = [
+        origin[0]
+            + orientation[0][0] * hand_local[0]
+            + orientation[0][1] * hand_local[1]
+            + orientation[0][2] * hand_local[2],
+        origin[1]
+            + orientation[1][0] * hand_local[0]
+            + orientation[1][1] * hand_local[1]
+            + orientation[1][2] * hand_local[2],
+        origin[2]
+            + orientation[2][0] * hand_local[0]
+            + orientation[2][1] * hand_local[1]
+            + orientation[2][2] * hand_local[2],
+    ];
+    mesh.affine(orientation, [0.0; 3], hand);
+    cache.held_item_meshes.push((mesh, [1.0, 1.0, 1.0], light));
+}
+
+/// `ItemInHandRenderer.renderStatic`'s shared tail for `builtin/entity`
+/// item geometry: centre the quad soup (`-0.5`), run every corner through
+/// the composed [`HandTransform`], and emit lit [`ExtrudedQuad`]s. Normals
+/// rotate by the same basis without the offset — `HandTransform.basis` is
+/// row-major like `transform_point`
+/// (`out[i] = offset[i] + Σ_j basis[i][j] * p[j]`).
+fn extrude_builtin_entity_quads(
+    quads: &[crate::item_visuals_3d::EntityQuad<'_>],
+    chain: &HandTransform,
+) -> ExtrudedMesh {
     let mut mesh = ExtrudedMesh::new();
-    for quad in &quads {
+    for quad in quads {
         // `ItemInHandRenderer.renderStatic` centres the model box — the same
         // `-0.5` shift the first-person BER path applies.
         let corners = quad.corners.map(|c| [c[0] - 0.5, c[1] - 0.5, c[2] - 0.5]);
@@ -17476,9 +17529,6 @@ fn stage_entity_held_item(
         for p in &mut positions {
             *p = chain.transform_point(*p);
         }
-        // `HandTransform.basis` is row-major like `transform_point`
-        // (`out[i] = offset[i] + Σ_j basis[i][j] * p[j]`); normals rotate by
-        // the same basis without the offset.
         let rotated_normal = [
             chain.basis[0][0] * normal[0]
                 + chain.basis[0][1] * normal[1]
@@ -17497,25 +17547,123 @@ fn stage_entity_held_item(
             tint_index: -1,
         });
     }
-    // Orient by the entity yaw and seat the chain origin at the right-hand
-    // offset — vanilla's `applyItemArmTransform` anchor.
-    let orientation = entity_rig_orientation(body_yaw);
-    let hand_local = [0.30, spec.height * 0.72, 0.10];
-    let hand = [
-        origin[0]
-            + orientation[0][0] * hand_local[0]
-            + orientation[0][1] * hand_local[1]
-            + orientation[0][2] * hand_local[2],
-        origin[1]
-            + orientation[1][0] * hand_local[0]
-            + orientation[1][1] * hand_local[1]
-            + orientation[1][2] * hand_local[2],
-        origin[2]
-            + orientation[2][0] * hand_local[0]
-            + orientation[2][1] * hand_local[1]
-            + orientation[2][2] * hand_local[2],
-    ];
-    mesh.affine(orientation, [0.0; 3], hand);
+    mesh
+}
+
+/// `Direction.get3DDataValue()` (`ji.d()`) → block-space normal, the
+/// `kh` step each `ItemFrame`/`GlowItemFrame` spawn packet carries as
+/// `AddEntity.data` (`abv` → `cja.a(abv)` → `ji.a(data)`). Values are the
+/// enum's declaration order `down, up, north, south, west, east`.
+fn item_frame_direction_normal(spawn_data: i32) -> Option<[f32; 3]> {
+    Some(match spawn_data {
+        0 => [0.0, -1.0, 0.0],
+        1 => [0.0, 1.0, 0.0],
+        2 => [0.0, 0.0, -1.0],
+        3 => [0.0, 0.0, 1.0],
+        4 => [-1.0, 0.0, 0.0],
+        5 => [1.0, 0.0, 0.0],
+        _ => return None,
+    })
+}
+
+/// `glg.a`'s entity-space anchor before `XP`/`YP`: the negated
+/// `getRenderOffset` (`exc(dir*0.3, -0.25, dir*0.3)` → `T(-dir.xz*0.3,
+/// +0.25, -dir.z*0.3)`, where `dir.x`/`dir.z` are the horizontal step
+/// components) composed with `T(dir*0.46875)`. The two translates commute,
+/// so they net to `dir.xz*0.16875` plus `0.25 + dir.y*0.46875` on y — for
+/// the vertical facings the horizontal terms are zero and only the y step
+/// survives.
+fn item_frame_anchor(normal: [f32; 3], origin: [f32; 3]) -> [f32; 3] {
+    [
+        origin[0] + normal[0] * 0.16875,
+        origin[1] + 0.25 + normal[1] * 0.46875,
+        origin[2] + normal[2] * 0.16875,
+    ]
+}
+
+/// `ItemFrameRenderer.render`'s non-map branch (`glg.a`): a framed item that
+/// is not a map draws through `ItemRenderer.renderStatic` with
+/// `ItemDisplayContext.FIXED`, inside the frame's own oriented space —
+/// `translate(0,0,0.4375|0.5)`, `ZP rotation*45°`, `scale(0.5)`, then the
+/// model's `display.fixed` entry and the renderer's `-0.5` centre. Glow item
+/// frames force fullbright light (`a(entity, 15728880, packed)`). Only
+/// `builtin/entity` items have mesh data today — the same coverage the
+/// third-person held-item lane has — so flat/block framed items still stage
+/// nothing.
+fn stage_item_frame_item(
+    live: &LiveSession,
+    cache: &mut LiveEntityRenderCache,
+    eid: i32,
+    spec: EntityRigSpec,
+    body_yaw: f32,
+    pitch: f32,
+    origin: [f32; 3],
+    light: (u8, u8),
+) {
+    let glow = spec.name == "minecraft:glow_item_frame";
+    if !glow && spec.name != "minecraft:item_frame" {
+        return;
+    }
+    let Some(visual) = live.world.entity_visual_state(eid) else {
+        return;
+    };
+    let Some(frame) = visual.item_frame else {
+        return;
+    };
+    // The map branch owns framed maps; empty frames draw nothing.
+    if frame.map_id.is_some() || frame.item_id <= 0 {
+        return;
+    }
+    let Some(normal) = live
+        .world
+        .entities
+        .get(&eid)
+        .and_then(|tracked| item_frame_direction_normal(tracked.spawn_data))
+    else {
+        return;
+    };
+    let item_name = crate::recipe_ingest::item_name_for_id(frame.item_id as u32);
+    let Some(quads) = builtin_entity_mesh(&item_name) else {
+        return;
+    };
+    let mut chain = HandTransformChain::new();
+    // Entity-level orientation: `glg.a`'s anchor translate (the negated
+    // `getRenderOffset` plus `T(dir*0.46875)`, netted by
+    // [`item_frame_anchor`]) then `XP(xRot)` and `YP(180 - yRot)` in vanilla
+    // call order.
+    chain.push(HandTransformOp::Translate(item_frame_anchor(
+        normal, origin,
+    )));
+    chain.push(HandTransformOp::RotateX(pitch.to_radians()));
+    chain.push(HandTransformOp::RotateY((180.0 - body_yaw).to_radians()));
+    chain.push(HandTransformOp::Translate([
+        0.0,
+        0.0,
+        if visual.invisible { 0.5 } else { 0.4375 },
+    ]));
+    chain.push(HandTransformOp::RotateZ(
+        frame.rotation as f32 * std::f32::consts::FRAC_PI_4,
+    ));
+    chain.push(HandTransformOp::Scale([0.5, 0.5, 0.5]));
+    // `ItemRenderer.render`: the baked model's `display.fixed` entry
+    // resolved through the `parent` chain, then the `-0.5` centre.
+    if let Some(fixed) = cache
+        .held_item_models
+        .model_for(&item_name)
+        .and_then(|model| model.fixed)
+        .filter(|display| !display.is_identity())
+    {
+        let pose = fixed.for_hand(false);
+        chain.push(HandTransformOp::Translate(pose.translation_blocks));
+        chain.push(HandTransformOp::RotateX(pose.rotation_radians[0]));
+        chain.push(HandTransformOp::RotateY(pose.rotation_radians[1]));
+        chain.push(HandTransformOp::RotateZ(pose.rotation_radians[2]));
+        chain.push(HandTransformOp::Scale(pose.scale));
+    }
+    chain.push(HandTransformOp::Translate([-0.5, -0.5, -0.5]));
+    let mesh = extrude_builtin_entity_quads(&quads, &chain.compose());
+    // `glg.a(entity, 15728880, packedLight)` — glow frames fullbright.
+    let light = if glow { (15, 15) } else { light };
     cache.held_item_meshes.push((mesh, [1.0, 1.0, 1.0], light));
 }
 
@@ -17921,61 +18069,203 @@ fn hand_transform_mat4(transform: &HandTransform) -> crate::Mat4 {
     m
 }
 
+/// `Arc<HudMap>` for one world map id — the same projection
+/// `LiveSession::sync_hud_map` applies to the held map (icon `display.name`
+/// NBT through `nbt_text`), cached on
+/// [`LiveEntityRenderCache::map_snapshots`] and reused while the underlying
+/// `TrackedMap` fields are unchanged so the renderer's `Arc`-identity
+/// texture cache stays warm.
+fn live_map_snapshot(
+    cache: &mut LiveEntityRenderCache,
+    live: &LiveSession,
+    id: i32,
+) -> Option<Arc<megu_ui::state::HudMap>> {
+    let map = live.world.maps.get(&id)?;
+    let icons = map
+        .icons
+        .iter()
+        .map(|icon| megu_ui::state::HudMapIcon {
+            kind: icon.kind,
+            x: icon.x,
+            z: icon.z,
+            direction: icon.direction,
+            label: icon
+                .name_nbt
+                .as_deref()
+                .and_then(crate::live_session::nbt_text),
+        })
+        .collect::<Vec<_>>();
+    if let Some(old) = cache.map_snapshots.get(&id) {
+        if old.scale == map.scale
+            && old.locked == map.locked
+            && Arc::ptr_eq(&old.pixels, &map.pixels)
+            && old.icons == icons
+        {
+            return Some(old.clone());
+        }
+    }
+    let snapshot = Arc::new(megu_ui::state::HudMap {
+        id,
+        scale: map.scale,
+        locked: map.locked,
+        pixels: map.pixels.clone(),
+        icons,
+    });
+    cache.map_snapshots.insert(id, snapshot.clone());
+    Some(snapshot)
+}
+
 /// `ItemInHandRenderer.renderMap` / `ItemFrameRenderer.render` map branch:
-/// stage the held-map surface into the viewmodel pass every frame. The
-/// overlay quad (`set_held_map_overlay`) stays the screen-space fallback;
-/// this is the world-space `MapItemRenderer` path `stage_live_maps` owns.
-/// Item-frame maps have no per-frame wire seam yet (the frame's map id lives
-/// in entity NBT the session does not decode), so only the held map stages.
+/// stage every live map surface into the world pass — the first-person held
+/// map into the viewmodel pass, and each tracked item frame whose
+/// `DATA_ITEM` stack carries a `minecraft:map_id` component into world
+/// space. The overlay quad (`set_held_map_overlay`) stays the screen-space
+/// fallback; this is the `MapItemRenderer` path `stage_live_maps` owns.
 fn stage_live_held_map(
     ui: &UiState,
     live: Option<&LiveSession>,
+    entity_cache: &mut LiveEntityRenderCache,
     assets: Option<&crate::vanilla_assets_bridge::VanillaRuntimeAssets>,
     camera_pos: [f32; 3],
     renderer: &mut GpuRenderer,
 ) {
-    let Some(map) = ui.hud.held_map.clone() else {
-        renderer.stage_live_maps(&[]);
-        return;
-    };
-    let Some(live) = live else {
-        renderer.stage_live_maps(&[]);
-        return;
-    };
-    let vm = renderer.first_person_viewmodel().clone();
-    let transform = viewmodel_transform_chain_with(&vm, ArmModel::Wide, false, None).compose();
-    let parent = hand_transform_mat4(&transform);
-    let offhand_map = live
-        .live_offhand_snapshot()
-        .is_some_and(|stack| stack.item_name.contains("map"));
-    let pose_ops = if offhand_map {
-        two_handed_map_pose(vm.use_ticks, 1.0 - vm.equip_progress, vm.swing_progress)
-    } else {
-        one_handed_map_pose(true, 1.0 - vm.equip_progress, vm.swing_progress)
-    };
-    // `MapItemRenderer` lights the surface with the block/sky light at the
-    // camera — the same probe `sample_live_entity_light` uses.
-    let (block_light, sky_light) =
-        live.sample_block_and_sky_light(camera_pos[0], camera_pos[1] + 1.62, camera_pos[2]);
-    let daylight = 1.0
-        - crate::lightmap::vanilla_sky_darken(
-            live.world_time_ticks(),
-            live.world.rain_level,
-            live.world.thunder_level,
-        );
-    let brightness = crate::renderer::vanilla_light_brightness(block_light, sky_light, daylight);
     let atlas = assets
         .map(|a| &a.atlas_extras)
         .filter(|atlas| atlas.from_jar_count() > 0);
-    let requests = [LiveMapStageRequest {
-        map: &map,
-        assets: atlas,
-        pose_ops: &pose_ops,
-        parent,
-        viewmodel_space: true,
-        kind: LiveMapSurfaceKind::FirstPerson,
-        light_rgb: [brightness, brightness, brightness],
-    }];
+    let daylight = live.map_or(0.0, |live| {
+        1.0 - crate::lightmap::vanilla_sky_darken(
+            live.world_time_ticks(),
+            live.world.rain_level,
+            live.world.thunder_level,
+        )
+    });
+
+    // Owned staging records first: a [`LiveMapStageRequest`] borrows its
+    // `HudMap`/pose ops, so the maps and op lists must be fully collected
+    // before any request references them (a growing `Vec` would invalidate
+    // earlier borrows).
+    struct OwnedMapStage {
+        map: Arc<megu_ui::state::HudMap>,
+        pose_ops: Vec<MapPoseOp>,
+        parent: crate::Mat4,
+        viewmodel_space: bool,
+        kind: LiveMapSurfaceKind,
+        light_rgb: [f32; 3],
+    }
+    let mut staged: Vec<OwnedMapStage> = Vec::new();
+
+    if let (Some(map), Some(live)) = (ui.hud.held_map.clone(), live) {
+        let vm = renderer.first_person_viewmodel().clone();
+        let transform = viewmodel_transform_chain_with(&vm, ArmModel::Wide, false, None).compose();
+        let parent = hand_transform_mat4(&transform);
+        let offhand_map = live
+            .live_offhand_snapshot()
+            .is_some_and(|stack| stack.item_name.contains("map"));
+        // `MapItemRenderer` lights the held surface with the block/sky
+        // light at the camera — the same probe `sample_live_entity_light`
+        // uses.
+        let (block_light, sky_light) =
+            live.sample_block_and_sky_light(camera_pos[0], camera_pos[1] + 1.62, camera_pos[2]);
+        let brightness =
+            crate::renderer::vanilla_light_brightness(block_light, sky_light, daylight);
+        staged.push(OwnedMapStage {
+            map,
+            pose_ops: if offhand_map {
+                two_handed_map_pose(vm.use_ticks, 1.0 - vm.equip_progress, vm.swing_progress)
+            } else {
+                one_handed_map_pose(true, 1.0 - vm.equip_progress, vm.swing_progress)
+            },
+            parent,
+            viewmodel_space: true,
+            kind: LiveMapSurfaceKind::FirstPerson,
+            light_rgb: [brightness, brightness, brightness],
+        });
+    }
+
+    if let Some(live) = live {
+        let mut used_map_ids: Vec<i32> = Vec::new();
+        for (&eid, tracked) in &live.world.entities {
+            let entity_name = protocol_767_entity_name(tracked.entity_type);
+            let glow = entity_name == Some("minecraft:glow_item_frame");
+            if !glow && entity_name != Some("minecraft:item_frame") {
+                continue;
+            }
+            let Some(visual) = live.world.entity_visual_state(eid) else {
+                continue;
+            };
+            // Invisible entities are not rendered at all unless the glowing
+            // flag forces the outline pass — the frame's map goes with it.
+            if visual.invisible && !visual.glowing {
+                continue;
+            }
+            let Some(frame) = visual.item_frame else {
+                continue;
+            };
+            let Some(map_id) = frame.map_id else {
+                continue;
+            };
+            let (Some(map), Some(normal)) = (
+                live_map_snapshot(entity_cache, live, map_id),
+                item_frame_direction_normal(tracked.spawn_data),
+            ) else {
+                continue;
+            };
+            let sample = entity_cache.entity_interpolation.get(&eid);
+            let position = sample.map_or(tracked.pos, |sample| sample.position);
+            let origin = [position[0] as f32, position[1] as f32, position[2] as f32];
+            let yaw = sample.map_or(tracked.yaw_deg, |sample| sample.body_yaw);
+            let pitch = sample.map_or(tracked.pitch_deg, |sample| sample.pitch);
+            // `glg`'s entity-level ops: the anchor translate
+            // ([`item_frame_anchor`] — negated `getRenderOffset` composed
+            // with `T(dir*0.46875)`), then `XP(xRot)` and `YP(180 - yRot)` —
+            // the parent [`item_frame_map_pose`] hangs its ops under.
+            let mut parent_chain = HandTransformChain::new();
+            parent_chain.push(HandTransformOp::Translate(item_frame_anchor(
+                normal, origin,
+            )));
+            parent_chain.push(HandTransformOp::RotateX(pitch.to_radians()));
+            parent_chain.push(HandTransformOp::RotateY((180.0 - yaw).to_radians()));
+            // `item_frame_map_light`: glow frames force `15728850`; every
+            // other frame keeps the entity's packed light, decoded through
+            // the same brightness ramp the held map uses.
+            let (block_light, sky_light) =
+                entity_packed_light(live, eid, origin, live_entity_on_fire(live, eid));
+            let packed =
+                item_frame_map_light(glow, i32::from(block_light) | (i32::from(sky_light) << 4));
+            let frame_brightness = if packed == ITEM_FRAME_GLOW_MAP_LIGHT {
+                1.0
+            } else {
+                crate::renderer::vanilla_light_brightness(block_light, sky_light, daylight)
+            };
+            used_map_ids.push(map_id);
+            staged.push(OwnedMapStage {
+                map,
+                pose_ops: item_frame_map_pose(visual.invisible, frame.rotation, true),
+                parent: hand_transform_mat4(&parent_chain.compose()),
+                viewmodel_space: false,
+                kind: LiveMapSurfaceKind::ItemFrame,
+                light_rgb: [frame_brightness, frame_brightness, frame_brightness],
+            });
+        }
+        // Snapshots for ids no frame references any more are dead weight —
+        // the cache must not grow with session history.
+        entity_cache
+            .map_snapshots
+            .retain(|id, _| used_map_ids.contains(id));
+    }
+
+    let requests: Vec<LiveMapStageRequest<'_>> = staged
+        .iter()
+        .map(|stage| LiveMapStageRequest {
+            map: &stage.map,
+            assets: atlas,
+            pose_ops: &stage.pose_ops,
+            parent: stage.parent,
+            viewmodel_space: stage.viewmodel_space,
+            kind: stage.kind,
+            light_rgb: stage.light_rgb,
+        })
+        .collect();
     renderer.stage_live_maps(&requests);
 }
 
@@ -24005,5 +24295,42 @@ mod entity_flame_staging_tests {
         );
         let clear_env = acoustic_environment_snapshot(0.0, &SeasonAmbienceInput::seasonless(), &[]);
         assert_eq!(clear_env.snow_acoustic_absorption, 0.0);
+    }
+
+    /// `ItemFrameRenderer`'s parent transform: the spawn packet's
+    /// `Direction.get3DDataValue` (`ji.d()`, declaration order
+    /// down/up/north/south/west/east) places the `0.46875` hanging offset,
+    /// and `XP(xRot)`/`YP(180 - yRot)` orient the frame-local ops.
+    #[test]
+    fn item_frame_direction_and_parent_anchor_match_vanilla() {
+        assert_eq!(item_frame_direction_normal(0), Some([0.0, -1.0, 0.0]));
+        assert_eq!(item_frame_direction_normal(1), Some([0.0, 1.0, 0.0]));
+        assert_eq!(item_frame_direction_normal(2), Some([0.0, 0.0, -1.0]));
+        assert_eq!(item_frame_direction_normal(3), Some([0.0, 0.0, 1.0]));
+        assert_eq!(item_frame_direction_normal(4), Some([-1.0, 0.0, 0.0]));
+        assert_eq!(item_frame_direction_normal(5), Some([1.0, 0.0, 0.0]));
+        assert_eq!(item_frame_direction_normal(6), None);
+        assert_eq!(item_frame_direction_normal(-1), None);
+
+        // South wall (data 3 → `+Z` normal): `glg.a`'s negated
+        // `getRenderOffset` (`-dir.xz*0.3`, `+0.25`) composed with
+        // `T(dir*0.46875)` nets `+Z*0.16875` and `+0.25` on y, so the anchor
+        // is `[10, 64.25, 20.16875]` — not the bare `0.46875` step.
+        let anchor = item_frame_anchor([0.0, 0.0, 1.0], [10.0, 64.0, 20.0]);
+        assert!((anchor[0] - 10.0).abs() < 1e-6);
+        assert!((anchor[1] - 64.25).abs() < 1e-6);
+        assert!((anchor[2] - 20.16875).abs() < 1e-6);
+
+        // `YP(180°)` flips local X/Z, so a frame-local `+X` point lands at
+        // world `-X` of the anchor.
+        let mut chain = HandTransformChain::new();
+        chain.push(HandTransformOp::Translate(anchor));
+        chain.push(HandTransformOp::RotateX(0.0));
+        chain.push(HandTransformOp::RotateY(std::f32::consts::PI));
+        let transform = chain.compose();
+        let point = transform.transform_point([1.0, 0.0, 0.0]);
+        assert!((point[0] - 9.0).abs() < 1e-5);
+        assert!((point[1] - 64.25).abs() < 1e-5);
+        assert!((point[2] - 20.16875).abs() < 1e-5);
     }
 }
