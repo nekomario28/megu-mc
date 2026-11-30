@@ -223,6 +223,27 @@ fn tag_member_resolvable(category: &str, member: &str) -> bool {
     }
 }
 
+/// The built-in `block`/`item` tag maps, for tags no enabled pack defines.
+///
+/// Vanilla's `TagLoader` publishes exactly what the enabled packs resolved to,
+/// and `update_tags` (0x0d) carries that resolved map to the client, so a
+/// built-in member appended to a pack-defined tag changes vanilla's bytes. The
+/// built-in maps therefore sit *below* the packs as a fallback layer, consulted
+/// only for tags the packs never mention — which is the case a server booted
+/// without the vanilla pack still has to answer (`#minecraft:logs` for recipe
+/// matching). They are not a second data source for a pack-resolved tag.
+fn seed_builtin_tag_fallbacks(tags: &mut HashMap<String, HashMap<String, Vec<String>>>) {
+    for (category, builtin) in [
+        ("block", builtin_block_tags()),
+        ("item", builtin_item_tags()),
+    ] {
+        let map = tags.entry(category.to_owned()).or_default();
+        for (tag, members) in builtin {
+            map.entry(tag).or_insert(members);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tag query — nested `#ref` expansion with a cycle guard.
 // ---------------------------------------------------------------------------
@@ -462,7 +483,10 @@ fn datapack_registry() -> &'static Mutex<DatapackRegistry> {
 // invalidation as well. The snapshot reader below never trusts cache lengths.
 
 const DPC1_MAGIC: &[u8; 4] = b"DPC1";
-const DPC1_VERSION: u32 = 2;
+// v3: the cached registry stores only pack-resolved tags; the built-in tag
+// fallback is applied after the snapshot loads, so a v2 snapshot (which baked
+// the built-ins into pack-defined tags) must not be reused.
+const DPC1_VERSION: u32 = 3;
 const DPC1_HEADER_LEN: usize = 4 + 4 + 32 + 8 + 4;
 const DPC1_MAX_PAYLOAD: usize = 64 * 1024 * 1024;
 const DPC1_MAX_ENTRIES: usize = 1_000_000;
@@ -4645,6 +4669,26 @@ mod p3_datapack_tests {
         assert!(
             block.contains_key("minecraft:logs"),
             "well-known vanilla tag missing"
+        );
+        // A pack-defined tag is exactly the pack's member set: the built-in
+        // fallback map may only answer tags no pack defines, or `update_tags`
+        // (0x0d) carries members vanilla never sent. `#minecraft:dirt` is the
+        // 1.21.1 jar's `data/minecraft/tags/block/dirt.json` — nine entries, no
+        // `dirt_path`/`farmland` — and 13 block tags nest it.
+        assert_eq!(
+            datapack_tag_members("block", "minecraft:dirt"),
+            [
+                "minecraft:dirt",
+                "minecraft:grass_block",
+                "minecraft:podzol",
+                "minecraft:coarse_dirt",
+                "minecraft:mycelium",
+                "minecraft:rooted_dirt",
+                "minecraft:moss_block",
+                "minecraft:mud",
+                "minecraft:muddy_mangrove_roots",
+            ],
+            "the built-in tag fallback must not widen a pack-defined tag"
         );
         // `tags/worldgen/biome/has_structure/*.json` lands under the two-level
         // `worldgen/biome` category — proving the nested category split.

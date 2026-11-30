@@ -1139,20 +1139,13 @@ fn dpc1_warm_entry_cached(path: &str) -> bool {
 /// Feed one `RawDatapack` list through `read_entry` in load order. `warm`
 /// skips the entries the DPC1 snapshot already covers; the caller overlays
 /// `snapshot.registry` afterwards either way, so both paths publish the same
-/// content.
+/// content. Only packs contribute here: the built-in tag maps are a fallback
+/// layer, applied by `seed_builtin_tag_fallbacks` after the snapshot lands.
 fn parse_raw_datapacks(
     raw_packs: &[RawDatapack],
     content: &mut DatapackContent,
     warm: bool,
 ) {
-    content
-        .registry
-        .tags
-        .insert("block".to_owned(), builtin_block_tags());
-    content
-        .registry
-        .tags
-        .insert("item".to_owned(), builtin_item_tags());
     for raw in raw_packs {
         if matches!(raw.name.as_str(), "vanilla" | "vanilla_jar") {
             content.vanilla_recipe_sources |= raw.entries.iter().any(|(path, _)| {
@@ -1418,10 +1411,12 @@ fn reload_datapacks(
         custom_recipes: retained_recipes,
         loot_json: _,
     } = snapshot;
-    // The snapshot's registry is the complete one (builtins + every tag +
-    // extended recipe, optional members already resolved): it overlays the
-    // parsed staging registry identically on cold and warm reloads.
+    // The snapshot's registry is the complete one (every pack tag + extended
+    // recipe, optional members already resolved): it overlays the parsed
+    // staging registry identically on cold and warm reloads. The built-in tag
+    // maps then fill in the tags no pack defined, below the pack layer.
     content.registry = registry;
+    seed_builtin_tag_fallbacks(&mut content.registry.tags);
     // Same for the retained non-vanilla recipes: the warm path skipped every recipe
     // file, so the snapshot is the only place they can come from.
     content.custom_recipes = retained_recipes;
@@ -3443,9 +3438,10 @@ fn prop_match(name: &str, st: u32, k: &str, v: &str) -> bool {
         _ => true,
     }
 }
-// block tags: vanilla `#namespace:tag` predicates — datapack-loaded
-// members merge onto a small built-in set (vanilla replace:false
-// semantics default to merging for non-vanilla namespaces)
+// block tags: vanilla `#namespace:tag` predicates. The enabled packs are the
+// authority (vanilla `TagLoader`); `builtin_block_tags` is the fallback used
+// only for tags no pack defines, and its members are the 1.21.1 jar data —
+// drop them for a tag a pack resolves.
 fn block_tags() -> &'static Mutex<HashMap<String, Vec<String>>> {
     static T: OnceLock<Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
     T.get_or_init(|| Mutex::new(builtin_block_tags()))
@@ -3537,8 +3533,7 @@ fn builtin_block_tags() -> HashMap<String, Vec<String>> {
                 "mycelium",
                 "coarse_dirt",
                 "rooted_dirt",
-                "dirt_path",
-                "farmland",
+                "moss_block",
                 "mud",
                 "muddy_mangrove_roots",
             ][..],
