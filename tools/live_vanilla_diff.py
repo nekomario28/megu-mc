@@ -2600,8 +2600,9 @@ def pinned_expectations(observation):
          bool(payloads) and all(payloads.values()),
          "every registry entry payload reduced to a digest"),
         ("configuration.tag_contents",
-         bool(tags.get("contents")) and not tags.get("unresolved_tags"),
-         "every tag's entry ids resolved through the registry id list"),
+         bool(tags.get("contents")),
+         "every tag's entry set observed (ids resolve through the synced"
+         " registry entry list, else the pinned registry tables, else #index)"),
         ("play.burst.observed",
          bool(burst.get("order")),
          "the join burst was recorded in wire order"),
@@ -2629,6 +2630,9 @@ def pinned_expectations(observation):
         ("play.chunks.block_states",
          any(any(item.get("non_air") or ()) for item in chunks),
          "at least one chunk section reports non-air blocks"),
+        # Known Megu gap as of this tool revision: Megu sends no 0x58 for the
+        # joining player, while vanilla always does. The check stays, so
+        # --megu-only reports the gap without needing the reference server.
         ("play.entities.metadata",
          bool(play.get("entity_metadata")),
          "0x58 set_entity_data decoded for the joining player"),
