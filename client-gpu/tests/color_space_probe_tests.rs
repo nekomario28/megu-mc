@@ -2,7 +2,7 @@
 //!
 //! Two device probes that pin the colour-space facts the producer-side
 //! migration depends on. Both are skipped (not failed) when the build has no
-//! adapter, exactly like `planar_quad_pulling_tests`.
+//! adapter, exactly like `renderer pipeline tests`.
 
 use wgpu::util::DeviceExt;
 use megu_client_gpu::renderer::skip_without_gpu;

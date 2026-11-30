@@ -30,7 +30,6 @@ pub mod ffi;
 pub mod firework_particles;
 pub mod glint;
 pub mod gpu_pipeline;
-pub mod gpu_residency;
 pub mod inflate;
 pub mod hiz_culler;
 mod lod;
@@ -44,7 +43,6 @@ mod region;
 mod section;
 pub mod shaderpack;
 pub mod shaderpack_reflect;
-pub mod shape_templates;
 pub mod space_sky_bridge;
 pub mod tactile_effects;
 pub mod upload_budget;
@@ -56,7 +54,6 @@ pub mod vfx_engine;
 pub mod visibility;
 pub mod voxel_dda_shadows;
 pub mod wgsl_common;
-pub mod world;
 
 #[cfg(test)]
 mod tests;
@@ -112,10 +109,6 @@ pub use gpu_pipeline::{
     MAX_QUADS_PER_MESHLET, MIN_GUARANTEED_UBO_BYTES, REQUIRED_MESH_OUTPUT_PRIMITIVES,
     REQUIRED_MESH_OUTPUT_VERTICES,
 };
-pub use gpu_residency::{
-    GpuResidencyManager, ResidencyBudget, ResidencyFramePlan, ResidencyStats,
-    SectionResidencyState,
-};
 pub use ffi::PackedVertex;
 pub use hiz_culler::{HiZCullStats, HiZError, HiZPyramid, MAX_DEPTH_DIMENSION};
 pub use lod::{summarize_column, LodCell, LodSummary, LOD_COARSE, LOD_FINE};
@@ -151,10 +144,6 @@ pub use shaderpack::{
     MAX_PACK_FILES, MAX_PACK_UNPACKED_BYTES, MAX_PROPERTIES_BYTES, MAX_SHADER_FILE_BYTES,
     MAX_TOTAL_INCLUDES, MAX_ZIP_FILE_BYTES, MEGU_WGSL_MANIFEST,
 };
-pub use shape_templates::{
-    MaterialBinding, MaterialSlotBinding, ShapeArchetype, ShapeTemplate, ShapeTemplateRegistry,
-    StairShape, TemplateQuad, TemplateSavingsReport, WallSide, InstantiatedQuad,
-};
 pub use upload_budget::{
     ChunkUploadBudget, UploadBudget, UploadBudgetProfile, DEFAULT_MAX_UPLOADS_PER_FRAME,
     DEFAULT_MAX_UPLOAD_BYTES_PER_FRAME, DEFAULT_MAX_UPLOAD_WORK_US_PER_FRAME,
@@ -168,7 +157,6 @@ pub use voxel_dda_shadows::{
     DEFAULT_LIGHT_RADIUS, MAX_DDA_STEPS, VOXEL_DDA_SHADOW_WGSL, VOXEL_GRID_BYTES, VOXEL_GRID_CELLS,
     VOXEL_GRID_DIM, VOXEL_GRID_WORDS,
 };
-pub use world::WorldState;
 
 /// Wire protocol version for the simulated target release (1.21.1 = 767),
 /// sourced from the canonical [`megu_core::version`] registry.

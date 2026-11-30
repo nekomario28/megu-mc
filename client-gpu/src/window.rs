@@ -1565,36 +1565,6 @@ fn session_use_item_name(live: &LiveSession) -> Option<&str> {
     (!name.is_empty()).then_some(name)
 }
 
-/// Dirty-only gate for the software-rasterized UI framebuffer: remembers
-/// the `(width, height, fingerprint)` of the last uploaded frame so
-/// `render_frame` skips `rasterize_draw_list` + the PCIe texture upload on
-/// frames where the HUD did not change (the common case at 240+ FPS). The
-/// counters let tests prove zero redundant uploads.
-#[derive(Default)]
-pub struct UiUploadCache {
-    last_upload: Option<(u32, u32, u64)>,
-    /// Frames that rasterized and uploaded (first frame, HUD change, resize).
-    pub ui_uploads_performed: u64,
-    /// Frames skipped because `(w, h, fingerprint)` matched the last upload.
-    pub ui_uploads_skipped: u64,
-}
-
-impl UiUploadCache {
-    /// `true` when this `(width, height, fingerprint)` differs from the
-    /// last upload (or none has happened yet); records the key and counts
-    /// the decision either way.
-    pub fn should_upload(&mut self, width: u32, height: u32, fingerprint: u64) -> bool {
-        let key = (width, height, fingerprint);
-        if self.last_upload == Some(key) {
-            self.ui_uploads_skipped += 1;
-            return false;
-        }
-        self.last_upload = Some(key);
-        self.ui_uploads_performed += 1;
-        true
-    }
-}
-
 /// GPU-side state that exists only once the window + surface are up.
 struct ActiveWindow {
     window: Arc<Window>,
@@ -19717,34 +19687,6 @@ mod tests {
             host_ram_pressure(&snap(Some(4096), None, None), 0, 8192),
             HostRamPressure::Clear
         );
-    }
-
-    #[test]
-    fn ui_upload_cache_uploads_first_frame_and_skips_identical() {
-        let mut cache = UiUploadCache::default();
-        // First frame always uploads.
-        assert!(cache.should_upload(1280, 720, 0xaaaa));
-        assert_eq!(cache.ui_uploads_performed, 1);
-        assert_eq!(cache.ui_uploads_skipped, 0);
-        // An identical second frame (same size + fingerprint) is skipped.
-        assert!(!cache.should_upload(1280, 720, 0xaaaa));
-        assert!(!cache.should_upload(1280, 720, 0xaaaa));
-        assert_eq!(cache.ui_uploads_performed, 1);
-        assert_eq!(cache.ui_uploads_skipped, 2);
-    }
-
-    #[test]
-    fn ui_upload_cache_reuploads_on_hud_change_and_resize() {
-        let mut cache = UiUploadCache::default();
-        assert!(cache.should_upload(1280, 720, 0xaaaa));
-        // HUD text updated -> new fingerprint -> upload.
-        assert!(cache.should_upload(1280, 720, 0xbbbb));
-        // Resize -> upload even when the fingerprint collides.
-        assert!(cache.should_upload(1920, 1080, 0xbbbb));
-        assert_eq!(cache.ui_uploads_performed, 3);
-        // Steady state resumes skipping.
-        assert!(!cache.should_upload(1920, 1080, 0xbbbb));
-        assert_eq!(cache.ui_uploads_skipped, 1);
     }
 
     /// The window half of the death loop, driven through the same

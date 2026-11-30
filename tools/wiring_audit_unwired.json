@@ -8,16 +8,6 @@
       "date": "2026-11-23"
     },
     {
-      "module": "client-port/src/world.rs",
-      "reason": "WorldState facade staged for the embedding-friendly client split; client-app uses its own world module today",
-      "date": "2026-11-23"
-    },
-    {
-      "module": "client-gpu/src/pipeline_cache_store.rs",
-      "reason": "Disk pipeline-cache store is implemented and tested, but the renderer has not yet negotiated wgpu PIPELINE_CACHE or connected load/save at pipeline creation; retained as an explicitly staged alpha4 performance feature",
-      "date": "2026-11-25"
-    },
-    {
       "module": "client-port/src/voxel_dda_shadows.rs",
       "reason": "Voxel DDA shadow traversal is experimental renderer infrastructure with no live client-gpu consumer yet; retained as explicitly staged rendering work rather than treated as a production path",
       "date": "2026-11-25"
@@ -65,21 +55,6 @@
     {
       "module": "state-store/src/delta_world.rs",
       "reason": "Delta-world generations are staged for the sharded deterministic store cutover; the store is not yet the live world backend",
-      "date": "2026-11-27"
-    },
-    {
-      "module": "client-port/src/gpu_residency.rs",
-      "reason": "GPU section residency planning is staged renderer infrastructure; the client render loop does not yet consume its eviction/rebake plans",
-      "date": "2026-11-27"
-    },
-    {
-      "module": "client-port/src/shape_templates.rs",
-      "reason": "Shape-template geometry reuse is staged meshing infrastructure with no live block-model consumer yet",
-      "date": "2026-11-27"
-    },
-    {
-      "module": "client-gpu/src/planar_quad_pulling.rs",
-      "reason": "Planar quad pulling is newly staged renderer infrastructure awaiting integration behind the production terrain pipeline",
       "date": "2026-11-27"
     },
     {
