@@ -5090,6 +5090,13 @@ impl GpuApp {
                 let mesh = &cached.mesh;
                 let layers = cache.entity_visuals.get(&eid).map(|(_, layers)| layers);
                 let base_uv = layers.and_then(|layers| layers.base_uv);
+                // `TropicalFishRenderer` dyes the whole model with the
+                // variant's body `DyeColor`; multiply it into the same tint
+                // slot the hurt flash uses so both still compose.
+                let tint = layers
+                    .and_then(|layers| layers.base_tint)
+                    .map(|base| [base[0] * tint[0], base[1] * tint[1], base[2] * tint[2]])
+                    .unwrap_or(tint);
                 // One packed light for the model and for every lit layer over
                 // it — Vanilla forwards the entity's single
                 // `getPackedLightCoords` int to the model and each layer.
@@ -16380,6 +16387,12 @@ fn entity_appearance_query<'a>(
         variant_text: visual
             .as_ref()
             .and_then(|state| state.mob_variant_text.clone()),
+        // `TropicalFish.DATA_VARIANT` (`cge.d`, Int slot 17): the packed word
+        // `resolve_entity` decodes into base sheet, body dye and pattern
+        // layer for `tropical_fish` only.
+        tropical_fish_variant: visual
+            .as_ref()
+            .and_then(|state| state.tropical_fish_variant),
         marking,
         horse_armor,
         collar_color: visual
@@ -16428,6 +16441,7 @@ fn entity_appearance_cache_key(
         }
         mix(visual.warden_anger.unwrap_or(0).max(0) as u64);
         mix(visual.mob_variant.unwrap_or(-1).max(-1) as u64);
+        mix(visual.tropical_fish_variant.unwrap_or(-1).max(-1) as u64);
         mix(visual.horse_variant.unwrap_or(-1).max(-1) as u64);
         mix(live_painting_variant_id(live, eid).unwrap_or(-1).max(-1) as u64);
         mix(visual.collar_color.unwrap_or(-1).max(-1) as u64);
@@ -21423,6 +21437,7 @@ mod tests {
         // foil asks for one glint draw over the shells.
         let foiled = EntityVisualLayers {
             base_uv: Some([0.0, 0.0, 0.5, 0.5]),
+            base_tint: None,
             overlays: vec![EntityOverlayLayer {
                 uv: armor_uv,
                 tint: [0.25, 0.5, 0.75],
@@ -21490,6 +21505,7 @@ mod tests {
         // and tint, and nothing on the lit stream.
         let eyes = EntityVisualLayers {
             base_uv: Some([0.0, 0.0, 0.5, 0.5]),
+            base_tint: None,
             overlays: vec![EntityOverlayLayer {
                 uv: eyes_uv,
                 tint: [1.0, 1.0, 1.0],

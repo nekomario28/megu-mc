@@ -72,6 +72,9 @@ pub enum EntityOverlayKind {
     HorseMarking,
     HorseArmor,
     Cape,
+    /// `TropicalFishPatternLayer` (`gpf`): the pattern sheet `cge.b` selects,
+    /// tinted by the pattern `DyeColor` (`cge.t`).
+    TropicalFishPattern,
 }
 
 /// One additional render layer over an entity base texture.
@@ -88,6 +91,11 @@ pub struct EntityOverlayLayer {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EntityVisualLayers {
     pub base_uv: Option<[f32; 4]>,
+    /// Multiply tint for the base sheet, separate from the hurt-flash tint the
+    /// draw loop already carries. `TropicalFishRenderer` (`gna.a`) calls
+    /// `model.setColor(variant.body_dye().d())` before `super.render`, so the
+    /// whole fish model is dyed — overlays keep their own tints.
+    pub base_tint: Option<[f32; 3]>,
     pub overlays: Vec<EntityOverlayLayer>,
     pub slim_arms: bool,
     /// At least one worn armor piece reports `ItemStack.hasFoil()`.
@@ -210,6 +218,11 @@ pub struct EntityAppearanceQuery<'a> {
     /// mob_variant_text`), e.g. `MushroomCow.DATA_TYPE`'s `"red"`/`"brown"`.
     /// Owned because the wire string has no `'static` facts-table backing.
     pub variant_text: Option<String>,
+    /// `TropicalFish.DATA_VARIANT` (`cge.d`, Int slot 17): the packed variant
+    /// word `cge.a(pattern, body_dye, pattern_dye)` — low 16 bits the `cge.b`
+    /// pattern id, bits 16..=23 the body `DyeColor` id, bits 24..=31 the
+    /// pattern `DyeColor` id.
+    pub tropical_fish_variant: Option<i32>,
     pub color: Option<&'a str>,
     pub sheared: bool,
     pub powered: bool,
@@ -495,6 +508,9 @@ impl RuntimeEntityAppearanceAtlas {
             self.resolve_player(query, &mut out);
         } else {
             out.base_uv = self.resolve_mob_base_uv(query, &name);
+            if name == "tropical_fish" {
+                self.apply_tropical_fish(query, &mut out);
+            }
         }
         self.push_mob_state_overlays(query, &name, &mut out);
         self.push_equipment_overlays(query, &mut out);
@@ -650,6 +666,49 @@ impl RuntimeEntityAppearanceAtlas {
             ));
             out.slim_arms = slim;
         }
+    }
+
+    /// `TropicalFishRenderer` (`gna`) + `TropicalFishPatternLayer` (`gpf`).
+    ///
+    /// `cge.a(pattern, body_dye, pattern_dye)` packs the variant as
+    /// `pattern.r | body_dye << 16 | pattern_dye << 24`, where `cge.b.r =
+    /// shape.c | slot << 8` — `cge.a.a` is shape 0 (`tropical_a.png`),
+    /// `cge.a.b` is shape 1 (`tropical_b.png`), and the slot 0..=5 selects
+    /// `tropical_{shape}_pattern_{slot + 1}.png`. The renderer binds the base
+    /// sheet by shape, calls `model.setColor(body_dye.d())` for the whole
+    /// model (`gna.a`), and the pattern layer binds its sheet tinted by the
+    /// pattern dye (`gpf.a`, `cge.t`). A missing, negative or out-of-range
+    /// word keeps the registered `tropical_a.png` base — the sheet the
+    /// `DATA_VARIANT` zero default resolves to.
+    fn apply_tropical_fish(&self, query: &EntityAppearanceQuery<'_>, out: &mut EntityVisualLayers) {
+        let Some(packed) = query
+            .tropical_fish_variant
+            .and_then(|word| u32::try_from(word).ok())
+        else {
+            return;
+        };
+        let Some((shape, slot, body_dye, pattern_dye)) = tropical_fish_variant_parts(packed) else {
+            return;
+        };
+        let (Some(body), Some(pattern)) = (dye_id_color(body_dye), dye_id_color(pattern_dye))
+        else {
+            return;
+        };
+        let shape_name = if shape == 0 { "a" } else { "b" };
+        if shape != 0 {
+            if let Some(uv) = self.texture_uv(&format!("entity/fish/tropical_{shape_name}.png")) {
+                out.base_uv = Some(uv);
+            }
+        }
+        out.base_tint = Some(body);
+        self.push_overlay(
+            out,
+            &format!("entity/fish/tropical_{shape_name}_pattern_{}.png", slot + 1),
+            EntityOverlayKind::TropicalFishPattern,
+            pattern,
+            false,
+            0.02,
+        );
     }
 
     fn resolve_mob_base_uv(
@@ -1172,20 +1231,51 @@ fn armor_inflation(layer: u8) -> f32 {
     if layer == 2 { 0.08 } else { 0.06 }
 }
 
-/// `DyeColor.getTextureDiffuseColors()`: each channel of the diffuse int over
-/// 255. The ints are `dyes` in [`megu_client::visual_facts`]; an unknown dye
-/// name keeps the untinted white the tint multiply used before.
-fn dye_color(color: &str) -> [f32; 3] {
-    let Some(srgb) = visual_facts::active()
-        .and_then(|facts| facts.dye_srgb(&normalize_token(color)))
-    else {
-        return [1.0, 1.0, 1.0];
-    };
+/// Decode the packed `cge.d` `DATA_VARIANT` word into
+/// `(shape, slot, body_dye_id, pattern_dye_id)`: `cge.a` packs it as
+/// `pattern.r | body_dye << 16 | pattern_dye << 24` where `cge.b.r =
+/// shape.c | slot << 8`. `cge.a` has exactly two shapes (0 = `a`,
+/// 1 = `b`) and `cge.b` six slots per shape; a word outside that cannot
+/// name a pattern and vanilla's `IntFunction` lookup would not resolve it
+/// either, so it returns `None`.
+fn tropical_fish_variant_parts(packed: u32) -> Option<(u8, u8, u32, u32)> {
+    let pattern_word = packed & 0xFFFF;
+    let shape = u8::try_from(pattern_word & 0xFF).ok()?;
+    let slot = u8::try_from((pattern_word >> 8) & 0xFF).ok()?;
+    if shape > 1 || slot > 5 {
+        return None;
+    }
+    Some((shape, slot, (packed >> 16) & 0xFF, packed >> 24))
+}
+
+fn dye_srgb_to_rgb(srgb: u32) -> [f32; 3] {
     [
         f32::from((srgb >> 16) as u8) / 255.0,
         f32::from((srgb >> 8) as u8) / 255.0,
         f32::from(srgb as u8) / 255.0,
     ]
+}
+
+/// `DyeColor` by metadata id (`cti.a(int)`): the `dyes` facts table is in
+/// `DyeColor.<clinit>` declaration order, which is the id order, so the id
+/// indexes it directly. `None` when the facts table or the id is unavailable.
+fn dye_id_color(id: u32) -> Option<[f32; 3]> {
+    let dye = visual_facts::active()?
+        .dyes()
+        .get(usize::try_from(id).ok()?)?;
+    Some(dye_srgb_to_rgb(dye.srgb))
+}
+
+/// `DyeColor.getTextureDiffuseColors()`: each channel of the diffuse int over
+/// 255. The ints are `dyes` in [`megu_client::visual_facts`]; an unknown dye
+/// name keeps the untinted white the tint multiply used before.
+fn dye_color(color: &str) -> [f32; 3] {
+    let Some(srgb) =
+        visual_facts::active().and_then(|facts| facts.dye_srgb(&normalize_token(color)))
+    else {
+        return [1.0, 1.0, 1.0];
+    };
+    dye_srgb_to_rgb(srgb)
 }
 
 fn extract_base_images(atlas: &VanillaEntityTextureAtlas) -> BTreeMap<String, TexturePixels> {
@@ -1515,6 +1605,16 @@ fn entity_catalog_keys() -> Vec<String> {
     // the entity's registered texture (`ENTITY_TEXTURE_ALIASES`), so only
     // the brown variant needs a catalog slot.
     keys.push("cow/brown_mooshroom.png".to_owned());
+    // `TropicalFishRenderer` (`gna.a`) binds `tropical_{a|b}.png` by the
+    // `cge.a` shape and `TropicalFishPatternLayer` (`gpf.a`) one of the six
+    // `tropical_{shape}_pattern_{1..6}.png` sheets per shape — the two enum
+    // cardinalities (`cge.a` a/b, `cge.b` six slots each) fix the family.
+    for shape in ["a", "b"] {
+        keys.push(format!("fish/tropical_{shape}.png"));
+        for pattern in 1..=6 {
+            keys.push(format!("fish/tropical_{shape}_pattern_{pattern}.png"));
+        }
+    }
     keys.sort();
     keys.dedup();
     keys
@@ -2069,6 +2169,73 @@ mod tests {
                 Some("entity/cow/red_mooshroom.png")
             );
         }
+    }
+
+    /// The packed `cge.d` `DATA_VARIANT` word decodes exactly like
+    /// `cge.s`/`cge.t`/`cge.b.a`: pattern id in the low 16 bits
+    /// (`shape.c | slot << 8`), body dye at bits 16..=23, pattern dye at
+    /// bits 24..=31. `betty` is `cge.d(cge.b.k, cti.o, cti.a)` — shape `b`,
+    /// slot 4, dyes 14 and 0.
+    #[test]
+    fn tropical_fish_variant_word_decodes_shape_slot_and_dyes() {
+        assert_eq!(tropical_fish_variant_parts(918_529), Some((1, 4, 14, 0)));
+        // Shape `a`, slot 0, both dyes white — the `DATA_VARIANT` zero
+        // default decodes to the `kob` pattern on `tropical_a.png`.
+        assert_eq!(tropical_fish_variant_parts(0), Some((0, 0, 0, 0)));
+        // Shape and slot are bounded by the `cge.a`/`cge.b` enums.
+        assert_eq!(tropical_fish_variant_parts(2 | (0 << 8)), None);
+        assert_eq!(tropical_fish_variant_parts(0 | (6 << 8)), None);
+    }
+
+    /// `TropicalFishRenderer` (`gna`) + `TropicalFishPatternLayer` (`gpf`)
+    /// through the production resolver: the packed variant selects the `b`
+    /// base sheet, the body-dye model tint and the slot's pattern overlay
+    /// tinted by the pattern dye.
+    #[test]
+    fn tropical_fish_resolve_entity_selects_variant_sheet_tint_and_pattern() {
+        let base = load_vanilla_entity_atlas_from_jar_bytes(&[], &[]);
+        let atlas = RuntimeEntityAppearanceAtlas::new(&base, &VanillaOfficialExtras::default());
+        let query = EntityAppearanceQuery {
+            entity_name: Some("minecraft:tropical_fish"),
+            entity_type_id: Some(110),
+            tropical_fish_variant: Some(918_529),
+            ..EntityAppearanceQuery::default()
+        };
+        let layers = atlas.resolve_entity(&query);
+        assert_eq!(
+            layers.base_uv,
+            atlas.texture_uv("entity/fish/tropical_b.png"),
+            "shape `b` must bind tropical_b.png, not the registered tropical_a.png"
+        );
+        assert_eq!(layers.base_tint, dye_id_color(14));
+        let pattern = layers
+            .overlays
+            .iter()
+            .find(|layer| layer.kind == EntityOverlayKind::TropicalFishPattern)
+            .expect("the packed variant must stage the pattern layer");
+        assert_eq!(
+            pattern.uv,
+            atlas.texture_uv("entity/fish/tropical_b_pattern_5.png")
+        );
+        assert_eq!(pattern.tint, dye_id_color(0).unwrap());
+        assert!(!pattern.emissive);
+
+        // No variant word: the registered `tropical_a.png` base, no dye,
+        // no pattern layer.
+        let plain = atlas.resolve_entity(&EntityAppearanceQuery {
+            entity_name: Some("minecraft:tropical_fish"),
+            entity_type_id: Some(110),
+            ..EntityAppearanceQuery::default()
+        });
+        assert_eq!(
+            plain.base_uv,
+            atlas.texture_uv("entity/fish/tropical_a.png")
+        );
+        assert_eq!(plain.base_tint, None);
+        assert!(plain
+            .overlays
+            .iter()
+            .all(|layer| layer.kind != EntityOverlayKind::TropicalFishPattern));
     }
 
     /// `armor_trims.json` re-emits each base texture once per palette, so the

@@ -3081,6 +3081,11 @@ pub struct EntityVisualState {
     /// (`cfr.cc`, `ajy.e` String serializer at index 17): the wire carries
     /// the `MushroomType` name (`"red"`/`"brown"`, `cfr.a.d`) verbatim.
     pub mob_variant_text: Option<String>,
+    /// `TropicalFish.DATA_VARIANT` (`cge.d`, `ajy.b` Int serializer at index
+    /// 17): the packed variant word — the low 16 bits are the `cge.b`
+    /// pattern id (`shape.c | slot << 8`), bits 16..=23 the body `DyeColor`
+    /// id (`cge.s`), bits 24..=31 the pattern `DyeColor` id (`cge.t`).
+    pub tropical_fish_variant: Option<i32>,
 }
 
 /// Decoded visual state for a tracked block entity or its latest `0x55` event.
@@ -5902,6 +5907,13 @@ impl WorldState {
                     }
                     _ => None,
                 };
+            }
+            // `cge.d` `DATA_VARIANT`: `ajy.b` Int serializer. Index 17 follows
+            // the `Entity` (8) / `LivingEntity` (7) / `Mob` (1) /
+            // `AbstractFish` (`cfb`'s `FromBucket` flag, 1) prefix; the fish
+            // classes `cgg`/`btw`/`cfd` define no slots of their own.
+            "minecraft:tropical_fish" => {
+                visual.tropical_fish_variant = as_varint(17);
             }
             "minecraft:boat" | "minecraft:chest_boat" => {
                 visual.mob_variant = as_varint(11);
@@ -9517,6 +9529,18 @@ mod survival_wiring_tests {
                 .mob_variant_text
                 .as_deref(),
             Some("brown")
+        );
+
+        // Tropical fish (110): `cge.d` `DATA_VARIANT` is the `ajy.b` Int slot
+        // at index 17 carrying the packed word verbatim — e.g. the `betty`
+        // combination `cge.d(cge.b.k, cti.o, cti.a)`: pattern `k` is shape
+        // `b` (1) slot 4, so `r = 1 | 4 << 8 = 1025`, body dye `o` = 14, pattern
+        // dye `a` = 0 → `1025 | 14 << 16`.
+        spawn(&mut world, 17, 110);
+        set_meta(&mut world, 17, vec![(17, Meta::VarInt(918_529))]);
+        assert_eq!(
+            world.entity_visual_state(17).unwrap().tropical_fish_variant,
+            Some(918_529)
         );
     }
 

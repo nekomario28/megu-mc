@@ -288,6 +288,7 @@ fn lit_layer(uv: [f32; 4]) -> EntityOverlayLayer {
 fn the_emissive_and_lit_streams_partition_the_transported_layers() {
     let layers = EntityVisualLayers {
         base_uv: Some([0.0, 0.0, 0.25, 0.25]),
+        base_tint: None,
         overlays: vec![
             lit_layer([0.1, 0.1, 0.2, 0.2]),
             emissive_layer([0.3, 0.3, 0.4, 0.4], [1.0; 3]),
@@ -352,6 +353,7 @@ fn the_lit_entity_stream_stages_the_partition_not_the_raw_overlay_stack() {
 fn unarmored_entities_produce_zero_overlay_geometry() {
     let bare = EntityVisualLayers {
         base_uv: Some([0.0, 0.0, 0.25, 0.25]),
+        base_tint: None,
         overlays: vec![lit_layer([0.1, 0.1, 0.2, 0.2])],
         slim_arms: false,
         armor_glint: false,
