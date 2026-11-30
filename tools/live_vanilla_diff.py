@@ -1358,7 +1358,7 @@ def packet_name_table(repo_root=None):
 
 
 def packet_name(packet_id, repo_root=None):
-    return packet_name_table(repo_root).get(packet_id, "0x%02x" % packet_id)
+    return packet_name_table(repo_root).get(packet_id, f"0x{packet_id:02x}")
 
 
 # Entity-metadata serializer ids of protocol 767 (`EntityDataSerializers`).
@@ -2601,8 +2601,9 @@ def pinned_expectations(observation):
          "every registry entry payload reduced to a digest"),
         ("configuration.tag_contents",
          bool(tags.get("contents")),
-         "every tag's entry set observed (ids resolve through the synced"
-         " registry entry list, else the pinned registry tables, else #index)"),
+         ("every tag's entry set observed (ids resolve through the synced"
+          " registry entry list, else the pinned registry tables, else"
+          " #index)")),
         ("play.burst.observed",
          bool(burst.get("order")),
          "the join burst was recorded in wire order"),

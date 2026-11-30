@@ -157,7 +157,7 @@ def paletted_indirect(values, bits=None):
     for value in palette:
         out += lvd.vint(value)
     out += lvd.vint(len(longs))
-    return out + struct.pack(">%dQ" % len(longs), *longs)
+    return out + struct.pack(f">{len(longs)}Q", *longs)
 
 
 def paletted_direct(values, bits=9):
@@ -170,7 +170,7 @@ def paletted_direct(values, bits=9):
             word |= value << (bits * offset)
         longs.append(word)
     return bytes([bits]) + lvd.vint(len(longs)) + struct.pack(
-        ">%dQ" % len(longs), *longs)
+        f">{len(longs)}Q", *longs)
 
 
 def default_sections(seed=0):
@@ -1503,8 +1503,9 @@ class DifferentialTest(ServerCase):
         code, out, _err = self.dual(mock_spec(), broken, extra=("--json",))
         self.assertEqual(code, lvd.EXIT_DIFF)
         report = json.loads(out)
-        row = [row for row in report["diffs"]
-               if row["field"] == "minecraft:test/dimension_type.entry_payloads"][0]
+        row = next(row for row in report["diffs"]
+                   if row["field"]
+                   == "minecraft:test/dimension_type.entry_payloads")
         self.assertEqual(row["reference"]["differing"],
                          {"minecraft:test_overworld": ["height"]})
         self.assertEqual(row["candidate"]["differing"],
