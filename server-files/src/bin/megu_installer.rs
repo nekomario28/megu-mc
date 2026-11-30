@@ -811,11 +811,20 @@ const EXPORT_BLOCK_REGISTRY_ASSETS_PY: &str =
     include_str!("../../../tools/vanilla_data/export_block_registry_assets.py");
 const BLOCK_PREDICATE_ORACLE_PY: &str = include_str!("../../../tools/block_predicate_oracle.py");
 const BLOCK_STATE_FACTS_FROM_JAR_PY: &str = include_str!("../../../tools/block_state_facts_from_jar.py");
+const BLOCK_BEHAVIOUR_FACTS_PY: &str = include_str!("../../../tools/block_behaviour_facts.py");
+/// The tracked protocol item table the behaviour-facts extractor cross-checks
+/// the jar's `Item.getId` order against. The installer has no crate source
+/// tree beside its staged tools, so the same tracked file is embedded and
+/// written next to them instead of the extractor reading a second copy of the
+/// item registry order.
+const PROTO_DATA_V767_RS: &str = include_str!("../../../proto/src/data_v767.rs");
 const STRUCTURE_TRANSFORM_ORACLE_PY: &str = include_str!("../../../tools/structure_transform_oracle.py");
 const BLOCK_PREDICATE_ORACLE_JAVA: &str =
     include_str!("../../../tools/block-predicate-oracle/BlockPredicateOracle.java");
 const BLOCK_STATE_FACTS_ORACLE_JAVA: &str =
     include_str!("../../../tools/block-state-facts-oracle/BlockStateFactsOracle.java");
+const BLOCK_BEHAVIOUR_FACTS_ORACLE_JAVA: &str =
+    include_str!("../../../tools/block-behaviour-facts-oracle/BlockBehaviourFactsOracle.java");
 const MINESHAFT_SUPPORT_ORACLE_JAVA: &str =
     include_str!("../../../tools/structure-oracle/MineshaftSupportOracle.java");
 const NATIVE_HARNESS_JAVA: &str = include_str!("../../../tools/structure-oracle/NativeHarness.java");
@@ -826,12 +835,13 @@ const STRUCTURE_TRANSFORM_ORACLE_JAVA: &str =
 const FEATURE_ORDER_ORACLE_JAVA: &str =
     include_str!("../../../tools/structure-oracle/FeatureOrderOracle.java");
 
-const RUNTIME_REQUIRED: [&str; 22] = [
+const RUNTIME_REQUIRED: [&str; 23] = [
     "config_packets.bin",
     "assets/block_states_1211.json",
     "assets/blocks_1211.json",
     "assets/block_predicates_1211.bin",
     "assets/block_state_facts_1211.bin",
+    "assets/block_behaviour_facts_1211.json",
     "assets/collision_shape_full_1211.bin",
     "assets/mineshaft_support_1211.bin",
     "assets/multiface_support_1211.bin",
@@ -857,6 +867,10 @@ fn invalid_runtime(message: impl Into<String>) -> io::Error {
 
 const BLOCK_COUNT: usize = 1_060;
 const BLOCK_STATE_COUNT: usize = 26_684;
+const ITEM_COUNT: usize = 1_333;
+/// The only producer whose artifact is read as data (`src/datapack.rs` rejects
+/// any other `generated_by`), recorded in the header.
+const BEHAVIOUR_FACTS_GENERATOR: &str = "tools/block_behaviour_facts.py";
 
 fn json_u64(value: &Json) -> Option<u64> {
     let n = value.as_f64()?;
@@ -1176,6 +1190,103 @@ fn feature_order_asset_valid(path: &Path) -> bool {
     true
 }
 
+/// `assets/block_behaviour_facts_1211.json`: the pinned per-block/item registry
+/// facts the server reads for push reaction, note-block instrument, container
+/// size, food, compost and furnace fuel.
+///
+/// The header is provenance, not decoration: an artifact from another generator
+/// or another jar is not read as data. Both sections and their required columns
+/// are checked because a truncated section would otherwise install and silently
+/// drop every consumer to its registry default, which is the defect class the
+/// artifact exists to remove.
+fn behaviour_facts_asset_valid(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let limits = megu_core::json::JsonLimits {
+        max_nodes: 4_000_000,
+        max_bytes: 64 * 1024 * 1024,
+        ..Default::default()
+    };
+    let Ok(asset) = megu_core::json::parse_json_with_limits(&text, limits, false) else {
+        return false;
+    };
+    if asset.get("format").and_then(Json::as_f64) != Some(1.0)
+        || asset.get("extractor_version").and_then(Json::as_f64) != Some(1.0)
+        || asset.get("generated_by").and_then(Json::as_str) != Some(BEHAVIOUR_FACTS_GENERATOR)
+        || asset.get("minecraft").and_then(Json::as_str) != Some("1.21.1")
+        || asset.get("jar_sha1").and_then(Json::as_str) != Some(VANILLA_SERVER_SHA1)
+    {
+        return false;
+    }
+    let Some(blocks) = asset.get("blocks").and_then(Json::as_array) else {
+        return false;
+    };
+    if blocks.len() != BLOCK_COUNT {
+        return false;
+    }
+    let mut block_names = std::collections::HashSet::new();
+    for block in blocks {
+        let Some(name) = block.get("name").and_then(Json::as_str) else {
+            return false;
+        };
+        if !valid_minecraft_name(name) || !block_names.insert(name) {
+            return false;
+        }
+        let column = |key: &str| {
+            block
+                .get(key)
+                .and_then(Json::as_str)
+                .is_some_and(|value| !value.is_empty())
+        };
+        let slots = block.get("containerSlots").and_then(Json::as_f64);
+        if !column("pushReaction")
+            || !column("instrument")
+            || slots.is_none_or(|slots| !(0.0..=64.0).contains(&slots) || slots.fract() != 0.0)
+        {
+            return false;
+        }
+        match block.get("blockEntityType") {
+            Some(megu_core::json::JsonValue::Null) | None => {}
+            Some(value) if value.as_str().is_some_and(valid_namespaced_name) => {}
+            Some(_) => return false,
+        }
+    }
+    let Some(items) = asset.get("items").and_then(Json::as_array) else {
+        return false;
+    };
+    if items.len() != ITEM_COUNT {
+        return false;
+    }
+    let mut item_names = std::collections::HashSet::new();
+    for item in items {
+        let Some(name) = item.get("name").and_then(Json::as_str) else {
+            return false;
+        };
+        if !valid_minecraft_name(name) || !item_names.insert(name) {
+            return false;
+        }
+        if item.get("nutrition").and_then(Json::as_f64).is_none()
+            || item.get("saturation").and_then(Json::as_f64).is_none()
+            || item.get("burnTicks").and_then(Json::as_f64).is_none()
+        {
+            return false;
+        }
+        match item.get("composterChance") {
+            Some(megu_core::json::JsonValue::Null) | None => {}
+            Some(value) => {
+                if value
+                    .as_f64()
+                    .is_none_or(|chance| !(0.0..=1.0).contains(&chance))
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 fn binary_runtime_asset_valid(path: &Path, rel: &str) -> bool {
     let Ok(data) = std::fs::read(path) else {
         return false;
@@ -1235,6 +1346,7 @@ fn runtime_asset_file_valid(path: &Path, rel: &str) -> bool {
     match rel {
         "assets/blocks_1211.json" => canonical_blocks_asset_valid(path),
         "assets/feature_order_1211.json" => feature_order_asset_valid(path),
+        "assets/block_behaviour_facts_1211.json" => behaviour_facts_asset_valid(path),
         _ => binary_runtime_asset_valid(path, rel),
     }
 }
@@ -1452,9 +1564,15 @@ fn write_embedded_python_tools(dir: &Path) -> io::Result<PathBuf> {
         ("export_block_registry_assets.py", EXPORT_BLOCK_REGISTRY_ASSETS_PY),
         ("block_predicate_oracle.py", BLOCK_PREDICATE_ORACLE_PY),
         ("block_state_facts_from_jar.py", BLOCK_STATE_FACTS_FROM_JAR_PY),
+        ("block_behaviour_facts.py", BLOCK_BEHAVIOUR_FACTS_PY),
+        ("data_v767.rs", PROTO_DATA_V767_RS),
         ("structure_transform_oracle.py", STRUCTURE_TRANSFORM_ORACLE_PY),
         ("BlockPredicateOracle.java", BLOCK_PREDICATE_ORACLE_JAVA),
         ("BlockStateFactsOracle.java", BLOCK_STATE_FACTS_ORACLE_JAVA),
+        (
+            "BlockBehaviourFactsOracle.java",
+            BLOCK_BEHAVIOUR_FACTS_ORACLE_JAVA,
+        ),
         ("MineshaftSupportOracle.java", MINESHAFT_SUPPORT_ORACLE_JAVA),
         ("NativeHarness.java", NATIVE_HARNESS_JAVA),
         ("StructureTemplateOracle.java", STRUCTURE_TEMPLATE_ORACLE_JAVA),
@@ -1529,7 +1647,7 @@ fn run_python_script(script: &Path, args: &[&str]) -> io::Result<()> {
     )))
 }
 
-const RUNTIME_OUTPUT_MAPPINGS: [(&str, &str); 12] = [
+const RUNTIME_OUTPUT_MAPPINGS: [(&str, &str); 13] = [
     ("datapacks/vanilla", "datapacks/vanilla"),
     (
         "assets/block_states_1211.json",
@@ -1539,6 +1657,10 @@ const RUNTIME_OUTPUT_MAPPINGS: [(&str, &str); 12] = [
     ("assets/blocks_1211.json", "assets/blocks_1211.json"),
     ("assets/block_predicates_1211.bin", "assets/block_predicates_1211.bin"),
     ("assets/block_state_facts_1211.bin", "assets/block_state_facts_1211.bin"),
+    (
+        "assets/block_behaviour_facts_1211.json",
+        "assets/block_behaviour_facts_1211.json",
+    ),
     ("assets/collision_shape_full_1211.bin", "assets/collision_shape_full_1211.bin"),
     ("assets/mineshaft_support_1211.bin", "assets/mineshaft_support_1211.bin"),
     ("assets/multiface_support_1211.bin", "assets/multiface_support_1211.bin"),
@@ -3306,6 +3428,38 @@ mod tests {
         out
     }
 
+    /// A structurally valid behaviour-facts artifact: the header pins the
+    /// generator and jar, and both sections carry the registry row counts.
+    fn behaviour_facts_json() -> String {
+        let mut out = String::from(
+            "{\"format\":1,\"extractor_version\":1,\"generated_by\":\
+             \"tools/block_behaviour_facts.py\",\"minecraft\":\"1.21.1\",\"jar_sha1\":\"",
+        );
+        out.push_str(VANILLA_SERVER_SHA1);
+        out.push_str("\",\"blocks\":[");
+        for index in 0..BLOCK_COUNT {
+            if index != 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"name\":\"block{index}\",\"pushReaction\":\"normal\",\
+                 \"instrument\":\"harp\",\"blockEntityType\":null,\"containerSlots\":0}}"
+            ));
+        }
+        out.push_str("],\"items\":[");
+        for index in 0..ITEM_COUNT {
+            if index != 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"name\":\"item{index}\",\"nutrition\":0,\"saturation\":0.0,\
+                 \"composterChance\":null,\"burnTicks\":0}}"
+            ));
+        }
+        out.push_str("]}");
+        out
+    }
+
     fn write_valid_binary_assets(root: &Path) {
         let assets = root.join("assets");
         let mut predicates = vec![31u8; 26_684];
@@ -3383,6 +3537,11 @@ mod tests {
         )
         .unwrap();
         std::fs::write(
+            root.join("assets/block_behaviour_facts_1211.json"),
+            behaviour_facts_json(),
+        )
+        .unwrap();
+        std::fs::write(
             root.join("datapacks/vanilla/pack.mcmeta"),
             br#"{"pack":{"pack_format":48,"description":"test"}}"#,
         )
@@ -3441,6 +3600,47 @@ mod tests {
         assert_eq!(
             missing_runtime_data(&root),
             vec!["assets/feature_order_1211.json"]
+        );
+    }
+
+    #[test]
+    fn runtime_data_detection_rejects_a_foreign_behaviour_facts_artifact() {
+        let root = scratch_dir("behaviour-facts");
+        write_minimal_runtime_tree(&root);
+        assert!(
+            missing_runtime_data(&root).is_empty(),
+            "missing {:?}",
+            missing_runtime_data(&root)
+        );
+
+        // A hand-written table is not data: the header names the only producer
+        // `src/datapack.rs` accepts.
+        let path = root.join("assets/block_behaviour_facts_1211.json");
+        let hand_written = behaviour_facts_json().replacen(
+            "tools/block_behaviour_facts.py",
+            "a hand-written table",
+            1,
+        );
+        std::fs::write(&path, hand_written).unwrap();
+        assert_eq!(
+            missing_runtime_data(&root),
+            vec!["assets/block_behaviour_facts_1211.json"]
+        );
+
+        // A truncated item section installs and silently degrades every item
+        // fact, so the row count is part of the install contract.
+        std::fs::write(
+            &path,
+            behaviour_facts_json().replace(
+                ",{\"name\":\"item1332\",\"nutrition\":0,\"saturation\":0.0,\
+             \"composterChance\":null,\"burnTicks\":0}",
+                "",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            missing_runtime_data(&root),
+            vec!["assets/block_behaviour_facts_1211.json"]
         );
     }
 
