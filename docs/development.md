@@ -50,17 +50,18 @@ python3 tools/vanilla_data/export_block_registry_assets.py \
   --out-dir assets
 ```
 
-`export_block_registry_assets.py` は pinned jar の sha1 と blocks json の sha256 を検証し、物理事実 table・per-block/item の behaviour fact（`assets/block_behaviour_facts_1211.json`）・per-state の block-entity wire fact（`assets/block_entity_facts_1211.json`）を利用者の jar から生成します。installer は明示的な EULA/runtime-data 同意後にこの取得・生成経路を自動実行し、不完全な runtime を fail-closed で拒否します。
+`export_block_registry_assets.py` は pinned jar の sha1 と blocks json の sha256 を検証し、物理事実 table・per-block/item の behaviour fact（`assets/block_behaviour_facts_1211.json`）・per-state の block-entity wire fact（`assets/block_entity_facts_1211.json`）・villager の type/profession registry id と biome→type 表（`assets/villager_type_facts_1211.json`）を利用者の jar から生成します。installer は明示的な EULA/runtime-data 同意後にこの取得・生成経路を自動実行し、不完全な runtime を fail-closed で拒否します。
 
-同じ behaviour fact は開発ツリーでは `tools/block_behaviour_facts.py` が単体でも生成でき、`tools/prepare_vanilla_1211.py --write` が server jar tier（`behaviour_facts`）として digest pin と一緒に再生成・照合します。block-entity wire fact も同様に `tools/block_entity_facts_from_jar.py` が単体で生成し、prepare の server jar tier（`block_entity_facts`）が `tools/vanilla_block_entity_facts.pin.json` と照合します。
+同じ behaviour fact は開発ツリーでは `tools/block_behaviour_facts.py` が単体でも生成でき、`tools/prepare_vanilla_1211.py --write` が server jar tier（`behaviour_facts`）として digest pin と一緒に再生成・照合します。block-entity wire fact も同様に `tools/block_entity_facts_from_jar.py` が単体で生成し、prepare の server jar tier（`block_entity_facts`）が `tools/vanilla_block_entity_facts.pin.json` と照合します。villager fact も同様に `tools/villager_type_facts.py` が単体で生成し、prepare の server jar tier（`villager_type_facts`）が `tools/villager_type_facts.pin.json` と照合します。
 
 ```sh
 python3 tools/block_behaviour_facts.py --write --jar /path/to/server.jar
 python3 tools/block_entity_facts_from_jar.py --write --jar /path/to/server.jar
+python3 tools/villager_type_facts.py --write --jar /path/to/server.jar
 python3 tools/prepare_vanilla_1211.py --status   # artifact と pin の一致
 ```
 
-`assets/block_entity_facts_1211.json` は chunk packet の `BlockEntityInfo` 行、`0x07` の block-entity 更新、piston の `hasBlockEntity` 判定が共有する唯一の表です。パックに無い場合（古い install や生成前の checkout）サーバーは起動時にどのファイルと生成器が欠けているかを 1 行 log し、consumer は registry 既定値へ退避します。
+`assets/block_entity_facts_1211.json` は chunk packet の `BlockEntityInfo` 行、`0x07` の block-entity 更新、piston の `hasBlockEntity` 判定が共有する唯一の表です。パックに無い場合（古い install や生成前の checkout）サーバーは起動時にどのファイルと生成器が欠けているかを 1 行 log し、consumer は registry 既定値へ退避します。`assets/villager_type_facts_1211.json` も同じ扱いで、`VillagerData` の kind/profession は registry id なので登録順を Rust に書きません。無い場合は villager が spawn できなくなるのではなく、`src/entity_synched_data.rs` が 1 行 log（ファイル・生成器・何が plains 既定へ落ちるか）を出して plains で spawn します。
 
 ### 2.2.1 描画側の visual fact
 

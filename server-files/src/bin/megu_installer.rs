@@ -829,6 +829,9 @@ const BLOCK_ENTITY_FACTS_FROM_JAR_PY: &str =
     include_str!("../../../tools/block_entity_facts_from_jar.py");
 const BLOCK_ENTITY_FACTS_ORACLE_JAVA: &str =
     include_str!("../../../tools/block-entity-facts-oracle/BlockEntityFactsOracle.java");
+const VILLAGER_TYPE_FACTS_PY: &str = include_str!("../../../tools/villager_type_facts.py");
+const VILLAGER_TYPE_FACTS_ORACLE_JAVA: &str =
+    include_str!("../../../tools/villager-type-facts-oracle/VillagerTypeFactsOracle.java");
 const MINESHAFT_SUPPORT_ORACLE_JAVA: &str =
     include_str!("../../../tools/structure-oracle/MineshaftSupportOracle.java");
 const NATIVE_HARNESS_JAVA: &str = include_str!("../../../tools/structure-oracle/NativeHarness.java");
@@ -839,7 +842,7 @@ const STRUCTURE_TRANSFORM_ORACLE_JAVA: &str =
 const FEATURE_ORDER_ORACLE_JAVA: &str =
     include_str!("../../../tools/structure-oracle/FeatureOrderOracle.java");
 
-const RUNTIME_REQUIRED: [&str; 24] = [
+const RUNTIME_REQUIRED: [&str; 25] = [
     "config_packets.bin",
     "assets/block_states_1211.json",
     "assets/blocks_1211.json",
@@ -847,6 +850,7 @@ const RUNTIME_REQUIRED: [&str; 24] = [
     "assets/block_state_facts_1211.bin",
     "assets/block_behaviour_facts_1211.json",
     "assets/block_entity_facts_1211.json",
+    "assets/villager_type_facts_1211.json",
     "assets/collision_shape_full_1211.bin",
     "assets/mineshaft_support_1211.bin",
     "assets/multiface_support_1211.bin",
@@ -885,6 +889,17 @@ const BLOCK_ENTITY_TYPE_COUNT: usize = 44;
 const BLOCK_ENTITY_STATE_COUNT: usize = 3_455;
 /// The only producer `src/block_registry.rs` accepts, recorded in the header.
 const BLOCK_ENTITY_FACTS_GENERATOR: &str = "tools/block_entity_facts_from_jar.py";
+/// The `VILLAGER_TYPE` / `VILLAGER_PROFESSION` registry sizes and the number of
+/// biomes `VillagerType.BY_BIOME` names in the pinned 1.21.1 build.
+/// `src/entity_synched_data.rs` reads the same table for the `VillagerData` kind
+/// it sends at spawn, so a truncated one installs and sends the plains default
+/// (id 2) for every villager of a missing biome, which is the defect class the
+/// artifact exists to remove.
+const VILLAGER_TYPE_COUNT: usize = 7;
+const VILLAGER_PROFESSION_COUNT: usize = 15;
+const VILLAGER_TYPE_BIOME_COUNT: usize = 29;
+/// The only producer the villager artifact's header may name.
+const VILLAGER_TYPE_FACTS_GENERATOR: &str = "tools/villager_type_facts.py";
 /// `NbtIo.writeTag`'s compound type byte: the first byte of every deduplicated
 /// `getUpdateTag` payload (an empty compound is that byte followed by `TAG_End`).
 const NBT_TAG_COMPOUND: u8 = 10;
@@ -1411,6 +1426,96 @@ fn block_entity_facts_asset_valid(path: &Path) -> bool {
     true
 }
 
+/// `assets/villager_type_facts_1211.json`: the pinned `VillagerData` registry
+/// ids and the `VillagerType.byBiome` table `src/entity_synched_data.rs` reads
+/// when a villager spawns.
+///
+/// The header is provenance, not decoration: an artifact from another generator
+/// or another jar is not read as data. Both registry row counts, the default's
+/// membership and the biome table size are checked because a truncated table
+/// installs and silently sends every villager of the missing biomes as the
+/// plains default, which is the defect class the artifact exists to remove.
+fn villager_type_facts_asset_valid(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let limits = megu_core::json::JsonLimits {
+        max_nodes: 100_000,
+        max_bytes: 8 * 1024 * 1024,
+        ..Default::default()
+    };
+    let Ok(asset) = megu_core::json::parse_json_with_limits(&text, limits, false) else {
+        return false;
+    };
+    if asset.get("format").and_then(Json::as_f64) != Some(1.0)
+        || asset.get("extractor_version").and_then(Json::as_f64) != Some(1.0)
+        || asset.get("extractor").and_then(Json::as_str) != Some(VILLAGER_TYPE_FACTS_GENERATOR)
+        || asset.get("minecraft").and_then(Json::as_str) != Some("1.21.1")
+        || asset.get("jar_sha1").and_then(Json::as_str) != Some(VANILLA_SERVER_SHA1)
+    {
+        return false;
+    }
+    let Some(types) = asset.get("villager_type_order").and_then(Json::as_array) else {
+        return false;
+    };
+    if types.len() != VILLAGER_TYPE_COUNT {
+        return false;
+    }
+    let mut type_names = std::collections::HashSet::new();
+    for name in types {
+        let Some(name) = name.as_str() else {
+            return false;
+        };
+        if !valid_minecraft_name(name) || !type_names.insert(name) {
+            return false;
+        }
+    }
+    let Some(professions) = asset
+        .get("villager_profession_order")
+        .and_then(Json::as_array)
+    else {
+        return false;
+    };
+    if professions.len() != VILLAGER_PROFESSION_COUNT {
+        return false;
+    }
+    let mut profession_names = std::collections::HashSet::new();
+    for name in professions {
+        let Some(name) = name.as_str() else {
+            return false;
+        };
+        if !valid_minecraft_name(name) || !profession_names.insert(name) {
+            return false;
+        }
+    }
+    let Some(default) = asset.get("default_villager_type").and_then(Json::as_str) else {
+        return false;
+    };
+    // The default is a registry id like any other, so a value outside the table
+    // would send a kind the client cannot resolve.
+    if !type_names.contains(default) {
+        return false;
+    }
+    let Some(biomes) = asset
+        .get("biome_to_villager_type")
+        .and_then(Json::as_object)
+    else {
+        return false;
+    };
+    if biomes.len() != VILLAGER_TYPE_BIOME_COUNT {
+        return false;
+    }
+    for (biome, kind) in biomes {
+        let Some(kind) = kind.as_str() else {
+            return false;
+        };
+        if !valid_namespaced_name(biome) || !type_names.contains(kind) {
+            return false;
+        }
+    }
+    true
+}
+
 /// The first decoded byte of a base64 payload, after the charset and padding
 /// rules every `NbtIo.writeTag` payload in this artifact satisfies.
 fn base64_first_byte(text: &str) -> Option<u8> {
@@ -1496,6 +1601,7 @@ fn runtime_asset_file_valid(path: &Path, rel: &str) -> bool {
         "assets/feature_order_1211.json" => feature_order_asset_valid(path),
         "assets/block_behaviour_facts_1211.json" => behaviour_facts_asset_valid(path),
         "assets/block_entity_facts_1211.json" => block_entity_facts_asset_valid(path),
+        "assets/villager_type_facts_1211.json" => villager_type_facts_asset_valid(path),
         _ => binary_runtime_asset_valid(path, rel),
     }
 }
@@ -1715,6 +1821,7 @@ fn write_embedded_python_tools(dir: &Path) -> io::Result<PathBuf> {
         ("block_state_facts_from_jar.py", BLOCK_STATE_FACTS_FROM_JAR_PY),
         ("block_behaviour_facts.py", BLOCK_BEHAVIOUR_FACTS_PY),
         ("block_entity_facts_from_jar.py", BLOCK_ENTITY_FACTS_FROM_JAR_PY),
+        ("villager_type_facts.py", VILLAGER_TYPE_FACTS_PY),
         ("data_v767.rs", PROTO_DATA_V767_RS),
         ("structure_transform_oracle.py", STRUCTURE_TRANSFORM_ORACLE_PY),
         ("BlockPredicateOracle.java", BLOCK_PREDICATE_ORACLE_JAVA),
@@ -1726,6 +1833,10 @@ fn write_embedded_python_tools(dir: &Path) -> io::Result<PathBuf> {
         (
             "BlockEntityFactsOracle.java",
             BLOCK_ENTITY_FACTS_ORACLE_JAVA,
+        ),
+        (
+            "VillagerTypeFactsOracle.java",
+            VILLAGER_TYPE_FACTS_ORACLE_JAVA,
         ),
         ("MineshaftSupportOracle.java", MINESHAFT_SUPPORT_ORACLE_JAVA),
         ("NativeHarness.java", NATIVE_HARNESS_JAVA),
@@ -1801,7 +1912,7 @@ fn run_python_script(script: &Path, args: &[&str]) -> io::Result<()> {
     )))
 }
 
-const RUNTIME_OUTPUT_MAPPINGS: [(&str, &str); 14] = [
+const RUNTIME_OUTPUT_MAPPINGS: [(&str, &str); 15] = [
     ("datapacks/vanilla", "datapacks/vanilla"),
     (
         "assets/block_states_1211.json",
@@ -1818,6 +1929,10 @@ const RUNTIME_OUTPUT_MAPPINGS: [(&str, &str); 14] = [
     (
         "assets/block_entity_facts_1211.json",
         "assets/block_entity_facts_1211.json",
+    ),
+    (
+        "assets/villager_type_facts_1211.json",
+        "assets/villager_type_facts_1211.json",
     ),
     ("assets/collision_shape_full_1211.bin", "assets/collision_shape_full_1211.bin"),
     ("assets/mineshaft_support_1211.bin", "assets/mineshaft_support_1211.bin"),
@@ -3646,6 +3761,43 @@ mod tests {
         out
     }
 
+    /// A structurally valid villager-type-facts artifact: the header pins the
+    /// generator and jar, both registries carry their bootstrap row counts and
+    /// the biome table carries one row per biome `VillagerType.BY_BIOME` names.
+    fn villager_type_facts_json() -> String {
+        let mut out = String::from(
+            "{\"format\":1,\"extractor\":\"tools/villager_type_facts.py\",\
+             \"extractor_version\":1,\"minecraft\":\"1.21.1\",\"jar_sha1\":\"",
+        );
+        out.push_str(VANILLA_SERVER_SHA1);
+        out.push_str("\",\"villager_type_order\":[");
+        for index in 0..VILLAGER_TYPE_COUNT {
+            if index != 0 {
+                out.push(',');
+            }
+            out.push_str(&format!("\"type{index}\""));
+        }
+        out.push_str("],\"villager_profession_order\":[");
+        for index in 0..VILLAGER_PROFESSION_COUNT {
+            if index != 0 {
+                out.push(',');
+            }
+            out.push_str(&format!("\"profession{index}\""));
+        }
+        out.push_str("],\"biome_to_villager_type\":{");
+        for index in 0..VILLAGER_TYPE_BIOME_COUNT {
+            if index != 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "\"minecraft:biome{index}\":\"type{}\"",
+                index % VILLAGER_TYPE_COUNT
+            ));
+        }
+        out.push_str("},\"default_villager_type\":\"type0\"}");
+        out
+    }
+
     fn write_valid_binary_assets(root: &Path) {
         let assets = root.join("assets");
         let mut predicates = vec![31u8; 26_684];
@@ -3730,6 +3882,11 @@ mod tests {
         std::fs::write(
             root.join("assets/block_entity_facts_1211.json"),
             block_entity_facts_json(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("assets/villager_type_facts_1211.json"),
+            villager_type_facts_json(),
         )
         .unwrap();
         std::fs::write(
@@ -3882,6 +4039,59 @@ mod tests {
         assert_eq!(
             missing_runtime_data(&root),
             vec!["assets/block_entity_facts_1211.json"]
+        );
+    }
+
+    #[test]
+    fn runtime_data_detection_rejects_a_foreign_villager_type_facts_artifact() {
+        let root = scratch_dir("villager-type-facts");
+        write_minimal_runtime_tree(&root);
+        assert!(
+            missing_runtime_data(&root).is_empty(),
+            "missing {:?}",
+            missing_runtime_data(&root)
+        );
+
+        // A hand-written table is not data: the header names the only producer.
+        let path = root.join("assets/villager_type_facts_1211.json");
+        let hand_written = villager_type_facts_json().replacen(
+            "tools/villager_type_facts.py",
+            "a hand-written table",
+            1,
+        );
+        std::fs::write(&path, hand_written).unwrap();
+        assert_eq!(
+            missing_runtime_data(&root),
+            vec!["assets/villager_type_facts_1211.json"]
+        );
+
+        // A truncated biome table installs and sends every villager of the
+        // missing biomes as the plains default, so the row count is part of the
+        // install contract.
+        std::fs::write(
+            &path,
+            villager_type_facts_json().replacen(",\"minecraft:biome28\":\"type0\"", "", 1),
+        )
+        .unwrap();
+        assert_eq!(
+            missing_runtime_data(&root),
+            vec!["assets/villager_type_facts_1211.json"]
+        );
+
+        // A biome row naming a type outside the registry would send a kind id
+        // the client cannot resolve.
+        std::fs::write(
+            &path,
+            villager_type_facts_json().replacen(
+                "\"minecraft:biome1\":\"type1\"",
+                "\"minecraft:biome1\":\"type9\"",
+                1,
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            missing_runtime_data(&root),
+            vec!["assets/villager_type_facts_1211.json"]
         );
     }
 

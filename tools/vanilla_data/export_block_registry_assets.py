@@ -3,12 +3,12 @@
 
 The block topology/gameplay metadata input (`blocks_1211.json`) is the pinned MIT
 PrismarineJS minecraft-data file documented in NOTICE/THIRD_PARTY.md. Every binary
-physical-fact table, the per-block/item behaviour facts and the per-state
-block-entity wire facts are measured from the user's own pinned vanilla server jar
-at install time; no generated output is committed. The complete pack needs a JDK
-with both java and javac on PATH: the mineshaft support probe is multi-source, and
-the pinned Java 21 runtime's source-file launcher cannot compile that shape
-without javac.
+physical-fact table, the per-block/item behaviour facts, the per-state block-entity
+wire facts and the villager type facts are measured from the user's own pinned
+vanilla server jar at install time; no generated output is committed. The complete
+pack needs a JDK with both java and javac on PATH: the mineshaft support probe is
+multi-source, and the pinned Java 21 runtime's source-file launcher cannot compile
+that shape without javac.
 
 Usage:
   export_block_registry_assets.py --jar server.jar --blocks-json blocks.json --out-dir assets
@@ -37,6 +37,9 @@ from block_entity_facts_from_jar import (  # noqa: E402
 )
 from block_predicate_oracle import encode as encode_predicates  # noqa: E402
 from structure_transform_oracle import encode as encode_transforms  # noqa: E402
+from villager_type_facts import (  # noqa: E402
+    collect as collect_villager_type_facts,
+)
 
 BLOCKS_SHA256 = "7d1d95c4e0255f9f269293e8077c7923c9ec0ff902a9a475ed131da8b26bc654"
 REQUIRED_BLOCK_FIELDS = {
@@ -47,6 +50,7 @@ OUTPUTS = (
     "blocks_1211.json",
     "block_behaviour_facts_1211.json",
     "block_entity_facts_1211.json",
+    "villager_type_facts_1211.json",
     "block_predicates_1211.bin",
     "block_state_facts_1211.bin",
     "collision_shape_full_1211.bin",
@@ -180,6 +184,14 @@ def export_assets(jar, blocks_json, out_dir):
             oracle=probe_source("block-entity-facts-oracle/BlockEntityFactsOracle.java",
                                 "BlockEntityFactsOracle.java"))
 
+        # The two `VillagerData` registry orders and the `VillagerType.BY_BIOME`
+        # map: both ids are registry ids, so only the jar's own bootstrap order
+        # fixes what the spawn packet carries.
+        written["villager_type_facts_1211.json"] = collect_villager_type_facts(
+            work, classpath, jar_sha1,
+            oracle=probe_source("villager-type-facts-oracle/VillagerTypeFactsOracle.java",
+                                "VillagerTypeFactsOracle.java"))
+
         support_out = work / "mineshaft-support.tsv"
         run_probe(work, classpath,
                   probe_source("structure-oracle/MineshaftSupportOracle.java",
@@ -239,6 +251,8 @@ def export_assets(jar, blocks_json, out_dir):
         raise ValueError("block_behaviour_facts_1211.json is empty")
     if not written["block_entity_facts_1211.json"]:
         raise ValueError("block_entity_facts_1211.json is empty")
+    if not written["villager_type_facts_1211.json"]:
+        raise ValueError("villager_type_facts_1211.json is empty")
     for name in OUTPUTS:
         atomic_write(out_dir / name, written[name])
     return {name: len(written[name]) for name in OUTPUTS}
