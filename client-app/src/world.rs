@@ -3926,10 +3926,16 @@ pub struct WorldState {
     /// Lazy state-id baker for the synchronous meshing path. World meshing is
     /// single-threaded, so the cache lives directly in `WorldState`.
     block_model_cache: Option<BakedBlockStateCache>,
+    /// Bumped on every [`Self::set_block_model_catalog`] so the mesh cache's
+    /// baked content-hash key invalidates whenever the catalog, state names
+    /// or sprite lookup change.
+    baked_catalog_epoch: u64,
     /// Floating-point official baked terrain sidecar keyed by section. Legacy
     /// packed terrain cannot represent fractional positions/UVs, so consumers
-    /// use this stream for the shaped replacement geometry.
-    baked_terrain: CoordMap<SectionCoord, Vec<BakedTerrainFace>>,
+    /// use this stream for the shaped replacement geometry. `Arc`-shared with
+    /// the mesh cache's dedupe payload so identical-content rebuilds never
+    /// deep-copy the sidecar.
+    baked_terrain: CoordMap<SectionCoord, Arc<Vec<BakedTerrainFace>>>,
     /// Shaped non-cube terrain quads whose fractional coordinates/extents
     /// cannot be encoded by the integer-grid `PackedVertex` C ABI.
     unpacked_terrain: CoordMap<SectionCoord, Vec<Quad>>,
@@ -4288,6 +4294,7 @@ impl WorldState {
             section_dynamic_states: CoordMap::default(),
             block_model_catalog: None,
             block_model_cache: None,
+            baked_catalog_epoch: 0,
             baked_terrain: CoordMap::default(),
             unpacked_terrain: CoordMap::default(),
             packed_meshes: HashMap::new(),
@@ -4379,6 +4386,7 @@ impl WorldState {
             move |_state_id, quad| lookup(quad.texture.as_str()).is_some(),
         ));
         self.block_model_catalog = Some(catalog);
+        self.baked_catalog_epoch = self.baked_catalog_epoch.wrapping_add(1);
         self.baked_terrain.clear();
         self.mesh_cache.mark_all_sections_dirty();
     }
@@ -4396,7 +4404,7 @@ impl WorldState {
     /// coordinates; `None` means the section is absent, not yet rebuilt, or
     /// had no non-full-cube baked replacement geometry.
     pub fn baked_terrain_faces(&self, coord: SectionCoord) -> Option<&[BakedTerrainFace]> {
-        self.baked_terrain.get(&coord).map(Vec::as_slice)
+        self.baked_terrain.get(&coord).map(|faces| faces.as_slice())
     }
 
     /// Non-cube shaped terrain quads whose fractional coordinates cannot be
@@ -5397,9 +5405,13 @@ impl WorldState {
         if limit != 0 && self.mesh_cache.pending() != 0 {
             let t_mesh = Instant::now();
             let rebuilt = if let Some(cache) = self.block_model_cache.as_mut() {
-                let (rebuilt, baked) = self
-                    .mesh_cache
-                    .rebuild_dirty_ordered_with_baked_models(limit, camera, planes, cache);
+                let (rebuilt, baked) = self.mesh_cache.rebuild_dirty_ordered_with_baked_models(
+                    limit,
+                    camera,
+                    planes,
+                    cache,
+                    self.baked_catalog_epoch,
+                );
                 for coord in &rebuilt {
                     self.baked_terrain.remove(coord);
                 }

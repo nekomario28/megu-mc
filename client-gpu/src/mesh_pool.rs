@@ -43,10 +43,12 @@ use std::collections::HashMap;
 use megu_client_mesh::ffi::PackedVertex;
 use megu_client_mesh::vanilla_block_models::{BakedBlockStateCache, VanillaBlockModelCatalog};
 use megu_client_mesh::{
-    build_and_pack_section_mesh, build_and_pack_section_mesh_with_baked_models, BakedTerrainFace,
-    BuiltSectionMesh, DirectionBuckets, HiZPyramid, Quad, SectionCoord, SectionMeshInput,
-    DIRECTION_BUCKETS,
+    baked_mesh_fingerprint_key, build_and_pack_section_mesh,
+    build_and_pack_section_mesh_with_baked_models, section_mesh_input_fingerprint,
+    section_mesh_input_fingerprint_with_key, BakedTerrainFace, BuiltSectionMesh, DirectionBuckets,
+    HiZPyramid, Quad, SectionCoord, SectionMeshInput, DIRECTION_BUCKETS,
 };
+use megu_core::mesh_elision::{ContentHashMeshCache, SectionContentFingerprint};
 
 use crate::renderer::{section_geometry, view_proj_row_major, FluidSurface, LiveSectionGeometry};
 use crate::Mat4;
@@ -114,6 +116,43 @@ struct SharedBakedModelConfig {
 struct BakedWorkerScratch {
     epoch: u64,
     cache: Option<BakedBlockStateCache>,
+}
+
+/// Retention bound for the worker lane's content-hash dedupe: enough
+/// distinct section contents that streamed terrain almost never evicts a
+/// still-live fingerprint before its section re-dirties.
+const WORKER_MESH_CACHE_CAPACITY: usize = 2048;
+
+/// One content-addressed `SectionMesh` result: the full
+/// [`BuiltSectionMesh`] (its `coord`/`revision` are per-submission stamps
+/// overwritten on a dedupe hit) plus the baked sidecar streams the same
+/// fingerprint produces, so a hit reproduces the shaped-geometry channel
+/// entry too.
+#[derive(Clone)]
+struct WorkerMeshEntry {
+    built: BuiltSectionMesh,
+    baked_faces: Vec<BakedTerrainFace>,
+    unpacked: Vec<Quad>,
+}
+
+/// Shared content-hash dedupe for `SectionMesh` jobs across every worker,
+/// keyed on [`section_mesh_input_fingerprint`] of the exact mesher preimage
+/// — center blocks, both light arrays, the 26-neighbor halo and the missing
+/// policy — plus the `(tag, catalog epoch, world origin)` suffix when a
+/// baked catalog is active, since baked multipart selectors hash world
+/// position. Lookups stay outside the mesher's hot path: workers `get`
+/// before building and `insert` after, so the expensive build never runs
+/// under the cache lock.
+type WorkerMeshDedupe = Arc<Mutex<ContentHashMeshCache<WorkerMeshEntry>>>;
+
+fn worker_mesh_fingerprint(input: &SectionMeshInput, epoch: Option<u64>) -> SectionContentFingerprint {
+    match epoch {
+        Some(epoch) => section_mesh_input_fingerprint_with_key(
+            input,
+            &baked_mesh_fingerprint_key(epoch, input.coord),
+        ),
+        None => section_mesh_input_fingerprint(input),
+    }
 }
 
 fn new_worker_baked_cache(config: &SharedBakedModelConfig) -> BakedBlockStateCache {
@@ -198,6 +237,7 @@ pub struct MeshJobPool {
     shutdown: Arc<AtomicBool>,
     baked_config: Arc<RwLock<Option<SharedBakedModelConfig>>>,
     baked_config_epoch: u64,
+    mesh_dedupe: WorkerMeshDedupe,
 }
 
 impl MeshJobPool {
@@ -213,6 +253,9 @@ impl MeshJobPool {
         let job_rx = Arc::new(Mutex::new(job_rx));
         let shutdown = Arc::new(AtomicBool::new(false));
         let baked_config = Arc::new(RwLock::new(None));
+        let mesh_dedupe: WorkerMeshDedupe = Arc::new(Mutex::new(ContentHashMeshCache::new(
+            WORKER_MESH_CACHE_CAPACITY,
+        )));
         let workers = (0..threads)
             .filter_map(|index| {
                 let rx = Arc::clone(&job_rx);
@@ -220,9 +263,12 @@ impl MeshJobPool {
                 let baked_tx = baked_tx.clone();
                 let shutdown = Arc::clone(&shutdown);
                 let baked_config = Arc::clone(&baked_config);
+                let mesh_dedupe = Arc::clone(&mesh_dedupe);
                 std::thread::Builder::new()
                     .name(format!("mesh-job-{index}"))
-                    .spawn(move || worker_loop(rx, tx, baked_tx, shutdown, baked_config))
+                    .spawn(move || {
+                        worker_loop(rx, tx, baked_tx, shutdown, baked_config, mesh_dedupe)
+                    })
                     .ok()
             })
             .collect();
@@ -235,6 +281,7 @@ impl MeshJobPool {
             shutdown,
             baked_config,
             baked_config_epoch: 0,
+            mesh_dedupe,
         }
     }
 
@@ -353,6 +400,7 @@ fn worker_loop(
     baked_tx: SyncSender<BakedSectionMeshResult>,
     shutdown: Arc<AtomicBool>,
     baked_config: Arc<RwLock<Option<SharedBakedModelConfig>>>,
+    mesh_dedupe: WorkerMeshDedupe,
 ) {
     // Retained Hi-Z scratch: the depth grid and compact occluder stream
     // stay allocated across jobs, so steady-state frames never allocate
@@ -373,7 +421,13 @@ fn worker_loop(
         let Ok(job) = job else {
             return;
         };
-        let (result, baked) = execute(job, &mut hiz_scratch, &mut baked_scratch, &baked_config);
+        let (result, baked) = execute(
+            job,
+            &mut hiz_scratch,
+            &mut baked_scratch,
+            &baked_config,
+            &mesh_dedupe,
+        );
         if let Some(baked) = baked {
             // The sidecar must never become a second source of backpressure
             // for the primary mesh stream: consumers drain it alongside
@@ -392,6 +446,7 @@ fn execute(
     hiz_scratch: &mut HiZScratch,
     baked_scratch: &mut BakedWorkerScratch,
     baked_config: &Arc<RwLock<Option<SharedBakedModelConfig>>>,
+    mesh_dedupe: &WorkerMeshDedupe,
 ) -> (MeshResult, Option<BakedSectionMeshResult>) {
     match job {
         MeshJob::SectionMesh { input } => {
@@ -399,12 +454,41 @@ fn execute(
                 .read()
                 .unwrap_or_else(|error| error.into_inner())
                 .clone();
-            if let Some(config) = config {
+            let epoch = config.as_ref().map(|config| config.epoch);
+            let fp = worker_mesh_fingerprint(&input, epoch);
+            // Content-hash dedupe: identical mesher inputs already built on
+            // any worker clone the cached payload — meshing, packing and
+            // the occluder pass all skip. The catalog epoch inside the key
+            // invalidates every entry the moment the baked configuration
+            // changes.
+            if let Ok(dedupe) = mesh_dedupe.lock() {
+                if let Some(entry) = dedupe.get(fp) {
+                    let mut built = entry.built.clone();
+                    built.coord = input.coord;
+                    built.revision = input.revision;
+                    let baked =
+                        (!entry.baked_faces.is_empty() || !entry.unpacked.is_empty()).then(|| {
+                            BakedSectionMeshResult {
+                                coord: input.coord,
+                                revision: input.revision,
+                                faces: entry.baked_faces.clone(),
+                                unpacked: entry.unpacked.clone(),
+                            }
+                        });
+                    return (MeshResult::SectionMesh { built }, baked);
+                }
+            }
+            // `baked_active` records which mesher actually ran so the
+            // dedupe publish below never stores a non-baked payload under
+            // an epoch-keyed fingerprint (or vice versa).
+            let mut baked_active = false;
+            let (result, baked) = if let Some(config) = config {
                 if baked_scratch.epoch != config.epoch || baked_scratch.cache.is_none() {
                     baked_scratch.cache = Some(new_worker_baked_cache(&config));
                     baked_scratch.epoch = config.epoch;
                 }
                 if let Some(cache) = baked_scratch.cache.as_mut() {
+                    baked_active = true;
                     let (built, faces, unpacked) =
                         build_and_pack_section_mesh_with_baked_models(&input, cache);
                     let baked = (!faces.is_empty() || !unpacked.is_empty()).then_some(
@@ -431,7 +515,30 @@ fn execute(
                     },
                     None,
                 )
+            };
+            // Publish the freshly built payload for later identical inputs.
+            // A concurrent duplicate build simply overwrites — the mesher is
+            // a pure function of the fingerprinted inputs, so either entry
+            // is correct.
+            if baked_active == epoch.is_some() {
+                if let MeshResult::SectionMesh { built } = &result {
+                    let (baked_faces, unpacked) = match &baked {
+                        Some(sidecar) => (sidecar.faces.clone(), sidecar.unpacked.clone()),
+                        None => (Vec::new(), Vec::new()),
+                    };
+                    if let Ok(mut dedupe) = mesh_dedupe.lock() {
+                        dedupe.insert(
+                            fp,
+                            WorkerMeshEntry {
+                                built: built.clone(),
+                                baked_faces,
+                                unpacked,
+                            },
+                        );
+                    }
+                }
             }
+            (result, baked)
         }
         MeshJob::SectionGeometry {
             coord,
@@ -1756,6 +1863,47 @@ mod tests {
             visibility_mask: 0,
             render_meta: megu_core::render_cs::SectionRenderMetadata::default(),
         }
+    }
+
+    /// Two `SectionMesh` jobs with identical mesher inputs — different
+    /// coords, same content — share one cached build: the second is a
+    /// dedupe hit and still carries its own coord/revision stamps.
+    #[test]
+    fn section_mesh_lane_dedupes_identical_content() {
+        use megu_client_mesh::{Block, Light, MeshCache, MissingNeighbor, Section};
+
+        let mut world = MeshCache::new(MissingNeighbor::Air);
+        let a = SectionCoord(0, 0, 0);
+        let b = SectionCoord(4, 0, 0);
+        let make = || Section::filled(Block::opaque_cube(1), Light::new(0, 15));
+        world.insert(a, make());
+        world.insert(b, make());
+        let input_a = world.snapshot_section_input(a, 1).expect("center loaded");
+        let input_b = world.snapshot_section_input(b, 1).expect("center loaded");
+        let pool = MeshJobPool::new(1);
+        assert!(pool.try_submit(MeshJob::SectionMesh { input: input_a }));
+        assert!(pool.try_submit(MeshJob::SectionMesh { input: input_b }));
+        let mut results = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while results.len() < 2 {
+            pool.drain(|result| {
+                if let MeshResult::SectionMesh { built } = result {
+                    results.push(built);
+                }
+            });
+            assert!(
+                std::time::Instant::now() < deadline,
+                "dedupe results timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        results.sort_by_key(|entry| entry.coord);
+        assert_eq!(results[0].coord, a);
+        assert_eq!(results[1].coord, b);
+        assert_eq!(results[0].opaque_packed, results[1].opaque_packed);
+        let dedupe = pool.mesh_dedupe.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(dedupe.misses(), 1);
+        assert_eq!(dedupe.hits(), 1);
     }
 
     /// Cross-dimension safety: a worker completion produced before a

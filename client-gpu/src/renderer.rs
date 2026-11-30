@@ -306,6 +306,66 @@ pub struct GpuDevice {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub report: AdapterReport,
+    /// Driver pipeline cache negotiated via `Features::PIPELINE_CACHE` and
+    /// seeded from [`crate::pipeline_cache_store::PipelineCacheStore`] at
+    /// device creation (`None` when the adapter lacks the feature or no
+    /// cache directory is available). Pipeline descriptors reference it
+    /// through [`Self::pipeline_cache`]; [`Self::save_pipeline_cache`]
+    /// persists `get_data` back to the store.
+    pipeline_cache: Option<wgpu::PipelineCache>,
+    /// `(store, key)` backing [`Self::pipeline_cache`]; `None` whenever the
+    /// cache itself is `None`.
+    pipeline_cache_store: Option<(
+        crate::pipeline_cache_store::PipelineCacheStore,
+        crate::pipeline_cache_store::PipelineCacheKey,
+    )>,
+}
+
+impl GpuDevice {
+    /// The negotiated pipeline cache for `RenderPipelineDescriptor::cache` /
+    /// `ComputePipelineDescriptor::cache`, or `None` when the feature was
+    /// not granted.
+    pub fn pipeline_cache(&self) -> Option<&wgpu::PipelineCache> {
+        self.pipeline_cache.as_ref()
+    }
+
+    /// Persist the pipeline cache blob through the store (atomic write +
+    /// prune). Observable: logs the byte count on success, the reason on
+    /// failure. No-op without a negotiated cache.
+    pub fn save_pipeline_cache(&self) {
+        let Some((store, key)) = &self.pipeline_cache_store else {
+            return;
+        };
+        let Some(cache) = &self.pipeline_cache else {
+            return;
+        };
+        match cache.get_data() {
+            Some(data) => match store.save_atomic(key, &data) {
+                Ok(()) => {
+                    eprintln!(
+                        "pipeline cache: saved {} bytes to {}",
+                        data.len(),
+                        store.dir().display()
+                    );
+                }
+                Err(error) => {
+                    eprintln!("pipeline cache: save failed: {error}");
+                }
+            },
+            None => {
+                eprintln!("pipeline cache: driver returned no data to persist");
+            }
+        }
+    }
+}
+
+impl Drop for GpuDevice {
+    /// Shutdown persist: the driver pipeline cache only fills as pipelines
+    /// are created, so the last `get_data` snapshot is written once when
+    /// the device is torn down (window close, quit, session end).
+    fn drop(&mut self) {
+        self.save_pipeline_cache();
+    }
 }
 
 /// Request a real adapter + logical device for `pref`. `display` is the
@@ -384,13 +444,98 @@ pub fn request_gpu_device(
         ..wgpu::DeviceDescriptor::default()
     }))
     .map_err(|e| RendererError::Device(e.to_string()))?;
+
+    // Disk-backed pipeline cache: only when the adapter granted
+    // `Features::PIPELINE_CACHE`. The store keys entries on the full
+    // `(vendor, device, backend, driver, shader-source hash, version)`
+    // identity, so a driver/GPU/shader/client change lands on a fresh
+    // file instead of a stale hit. `store.load` is fail-closed — its
+    // output is always bytes a previous `PipelineCache::get_data`
+    // produced, which is exactly the safety precondition of
+    // `Device::create_pipeline_cache`'s `data` field.
+    let mut pipeline_cache = None;
+    let mut pipeline_cache_store = None;
+    if required_features.contains(wgpu::Features::PIPELINE_CACHE) {
+        let shader_source = pipeline_cache_shader_source();
+        let key = crate::pipeline_cache_store::PipelineCacheKey::from_adapter_info(
+            &adapter.get_info(),
+            &shader_source,
+            env!("CARGO_PKG_VERSION"),
+        );
+        let store = crate::vanilla_bootstrap::default_vanilla_cache_dir()
+            .map(|dir| dir.join("pipeline-cache"))
+            .and_then(|dir| {
+                crate::pipeline_cache_store::PipelineCacheStore::open(
+                    dir,
+                    crate::pipeline_cache_store::DEFAULT_MAX_ENTRIES,
+                )
+                .map_err(|error| {
+                    eprintln!("pipeline cache: cannot open store: {error}");
+                    error
+                })
+                .ok()
+            });
+        if let Some(store) = store {
+            let data = store.load(&key);
+            match &data {
+                Some(blob) => {
+                    eprintln!(
+                        "pipeline cache: loaded {} bytes for {}",
+                        blob.len(),
+                        key.backend
+                    );
+                }
+                None => {
+                    eprintln!("pipeline cache: miss — compiling cold");
+                }
+            }
+            // SAFETY: `data` is `None` or bytes `PipelineCacheStore::load`
+            // verified came from an earlier `PipelineCache::get_data` on
+            // this same key (adapter+driver+version+shader identity).
+            let cache = unsafe {
+                device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                    label: Some("megu-pipeline-cache"),
+                    data: data.as_deref(),
+                    fallback: true,
+                })
+            };
+            pipeline_cache = Some(cache);
+            pipeline_cache_store = Some((store, key));
+        } else {
+            eprintln!("pipeline cache: no cache directory — session-only caching disabled");
+        }
+    }
     Ok(GpuDevice {
         instance,
         adapter,
         device,
         queue,
         report,
+        pipeline_cache,
+        pipeline_cache_store,
     })
+}
+
+/// Shader-source identity hashed into [`PipelineCacheKey`]: every builtin
+/// WGSL module the renderer can compile, concatenated with its file name
+/// so reordering cannot alias. Runtime shaderpack sources are not
+/// enumerable here — the wgpu cache keys pipelines internally, so this
+/// hash only decides which on-disk envelope the blob lives in.
+fn pipeline_cache_shader_source() -> Vec<u8> {
+    use megu_client_mesh::builtin_shadow_wgsl::{
+        BUILTIN_SHADOW_CASTER_SHADERS, BUILTIN_SHADOW_SHADERS,
+    };
+    let mut out = Vec::new();
+    for (name, source) in BUILTIN_SHADOW_SHADERS
+        .iter()
+        .chain(BUILTIN_SHADOW_CASTER_SHADERS.iter())
+    {
+        out.extend_from_slice(name.as_bytes());
+        out.push(0);
+        out.extend_from_slice(source.as_bytes());
+        out.push(0);
+    }
+    out
 }
 
 /// Error text when neither the hardware pass nor the software-fallback
@@ -567,12 +712,17 @@ pub fn negotiated_device_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
 
 /// Optional device features the renderer opportunistically requests:
 /// `SHADER_F16` (the `enable f16;` fragment variants selected by
-/// [`terrain_wgsl`]/[`sky_wgsl`]) and `SUBGROUP` (subgroup-op shaders).
-/// The result is `supported` intersected with that set — a bit the
-/// adapter does not advertise is never requested, so `request_device`
-/// stays infallible on adapters lacking either feature.
+/// [`terrain_wgsl`]/[`sky_wgsl`]), `SUBGROUP` (subgroup-op shaders), and
+/// `PIPELINE_CACHE` (the disk-backed [`wgpu::PipelineCache`] persisted by
+/// [`crate::pipeline_cache_store::PipelineCacheStore`]). The result is
+/// `supported` intersected with that set — a bit the adapter does not
+/// advertise is never requested, so `request_device` stays infallible on
+/// adapters lacking any of them.
 pub fn optional_device_features(supported: wgpu::Features) -> wgpu::Features {
-    supported & (wgpu::Features::SHADER_F16 | wgpu::Features::SUBGROUP)
+    supported
+        & (wgpu::Features::SHADER_F16
+            | wgpu::Features::SUBGROUP
+            | wgpu::Features::PIPELINE_CACHE)
 }
 
 /// Depth-store policy for the final world pass. Tile-based deferred
@@ -4090,6 +4240,15 @@ pub struct GpuRenderer {
     /// `upload_frame_p95_us` refills it instead of collecting a fresh
     /// `Vec` every rendered frame.
     upload_p95_scratch: Vec<f64>,
+    /// Last windowed frame-P95 [`Self::begin_render_upload_frame`] measured,
+    /// in microseconds — the same observation `observe_frame_p95_ms`
+    /// adapts `upload_budget` on. `window.rs` forwards it into the live
+    /// world's `MeshCache::report_frame_time_p95_us` so the mesher-side
+    /// `ChunkUploadBudget` gets the identical feedback edge.
+    last_upload_frame_p95_us: f64,
+    /// Last time the driver pipeline cache was flushed to disk — the
+    /// periodic half of the shutdown/periodic persist contract.
+    pipeline_cache_save_at: std::time::Instant,
     /// Retained coord list for `drain_pending_uploads`' P0-first
     /// ordering — refilled in two passes instead of `partition` +
     /// `chain` allocating a pair of vectors per drain.
@@ -5602,6 +5761,7 @@ fn post_blit_pipeline(
     format: wgpu::TextureFormat,
     blend: Option<wgpu::BlendState>,
     label: &str,
+    pipeline_cache: Option<&wgpu::PipelineCache>,
 ) -> wgpu::RenderPipeline {
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
@@ -5634,7 +5794,7 @@ fn post_blit_pipeline(
             })],
         }),
         multiview_mask: None,
-        cache: None,
+        cache: pipeline_cache,
     })
 }
 
@@ -5643,6 +5803,7 @@ impl PostFxGpu {
         device: &wgpu::Device,
         target_format: wgpu::TextureFormat,
         size: (u32, u32),
+        pipeline_cache: Option<&wgpu::PipelineCache>,
     ) -> Self {
         let (width, height) = (size.0.max(1), size.1.max(1));
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -5714,6 +5875,7 @@ impl PostFxGpu {
                 HDR_INPUT_FORMAT,
                 None,
                 "post-fx-to-hdr",
+                pipeline_cache,
             ),
             to_ldr_pipeline: post_blit_pipeline(
                 device,
@@ -5721,6 +5883,7 @@ impl PostFxGpu {
                 OFFSCREEN_FORMAT,
                 None,
                 "post-fx-to-ldr",
+                pipeline_cache,
             ),
             present_pipeline: post_blit_pipeline(
                 device,
@@ -5728,6 +5891,7 @@ impl PostFxGpu {
                 target_format,
                 None,
                 "post-fx-present",
+                pipeline_cache,
             ),
             // The outline mask composites onto `ldr_a` (`OFFSCREEN_FORMAT`)
             // before the blur/present stages — never onto the surface.
@@ -5737,6 +5901,7 @@ impl PostFxGpu {
                 OFFSCREEN_FORMAT,
                 Some(ALPHA_BLEND),
                 "post-fx-overlay",
+                pipeline_cache,
             ),
             layout,
             sampler: device
@@ -6520,10 +6685,13 @@ struct MapStageGpu {
     sampler: wgpu::Sampler,
     vertices: wgpu::Buffer,
     vertex_capacity: usize,
+    /// Negotiated driver pipeline cache — cloned handle so lazily built
+    /// pipelines in [`Self::pipeline_for`] share it.
+    pipeline_cache: Option<wgpu::PipelineCache>,
 }
 
 impl MapStageGpu {
-    fn new(device: &wgpu::Device) -> Self {
+    fn new(device: &wgpu::Device, pipeline_cache: Option<&wgpu::PipelineCache>) -> Self {
         let uniform_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("map-stage-uniform-layout"),
@@ -6602,6 +6770,7 @@ impl MapStageGpu {
             sampler,
             vertices,
             vertex_capacity: 4096 / std::mem::size_of::<MapStageVertex>(),
+            pipeline_cache: pipeline_cache.cloned(),
         }
     }
 
@@ -6650,7 +6819,7 @@ impl MapStageGpu {
                 })],
             }),
             multiview_mask: None,
-            cache: None,
+            cache: self.pipeline_cache.as_ref(),
         });
         self.pipelines.push((format, pipeline.clone()));
         pipeline
@@ -8602,6 +8771,9 @@ struct ShadowGpu {
     terrain_region_depth: wgpu::RenderPipeline,
     lit_depth: wgpu::RenderPipeline,
     instanced_depth: wgpu::RenderPipeline,
+    /// Negotiated driver pipeline cache — lazily built cutout/stained
+    /// pipelines in `ensure_*` share it.
+    pipeline_cache: Option<wgpu::PipelineCache>,
     terrain_color: wgpu::RenderPipeline,
     /// Shadow-sampling `terrain_vs` variant for region-arena draws.
     terrain_region_color: wgpu::RenderPipeline,
@@ -9923,6 +10095,7 @@ impl ShadowGpu {
             label: Some("shadow-caster-region-module"),
             source: wgpu::ShaderSource::Wgsl(Cow::Owned(compact_caster_wgsl(true))),
         });
+        let pipeline_cache = ctx.pipeline_cache();
         let depth_pipeline =
             |label,
              module: &wgpu::ShaderModule,
@@ -9955,7 +10128,7 @@ impl ShadowGpu {
                     multisample: Default::default(),
                     fragment: None,
                     multiview_mask: None,
-                    cache: None,
+                    cache: pipeline_cache,
                 })
             };
         let terrain_depth = depth_pipeline(
@@ -10048,7 +10221,7 @@ impl ShadowGpu {
                     })],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: pipeline_cache,
             })
         };
         let terrain_color = color_pipeline(
@@ -10143,6 +10316,7 @@ impl ShadowGpu {
             lit_alpha_color,
             instanced_color,
             billboard_color,
+            pipeline_cache: pipeline_cache.cloned(),
             draw_pool_epoch: 0,
             cascade_bundles: [None, None, None],
             caster_scratch: CasterScratch::default(),
@@ -10289,7 +10463,7 @@ impl ShadowGpu {
                     targets: &[],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: self.pipeline_cache.as_ref(),
             });
             self.cutout = Some(CutoutGpu {
                 pipeline,
@@ -10362,7 +10536,7 @@ impl ShadowGpu {
                     })],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: self.pipeline_cache.as_ref(),
             });
             let color_view = (0..self.config.cascade_count)
                 .map(|_| {
@@ -10573,7 +10747,7 @@ impl SkyGpu {
                 }),
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
-                cache: None,
+                cache: ctx.pipeline_cache(),
             });
         let uniform = ctx.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sky-shadow-uniform"),
@@ -10715,7 +10889,7 @@ impl StellarSkyGpu {
                 }),
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
-                cache: None,
+                cache: ctx.pipeline_cache(),
             });
         let uniform = ctx.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("stellar-sky-uniform"),
@@ -11324,6 +11498,9 @@ impl GpuRenderer {
 
     /// Build all pipelines against `target_format` on `ctx`.
     pub fn new(ctx: GpuDevice, target_format: wgpu::TextureFormat) -> Self {
+        // Cloned handle: `ctx` moves into `Self` below while the pipeline
+        // descriptors below still need `Option<&PipelineCache>`.
+        let pipeline_cache = ctx.pipeline_cache.clone();
         let frame_ubo = ctx.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("frame-uniforms"),
             size: std::mem::size_of::<FrameUniforms>() as u64,
@@ -11364,12 +11541,26 @@ impl GpuRenderer {
                 immediate_size: 0,
             });
 
-        let terrain_pipeline =
-            Self::build_terrain_pipeline(&ctx.device, &pipeline_layout, target_format, false);
-        let translucent_pipeline =
-            Self::build_terrain_pipeline(&ctx.device, &pipeline_layout, target_format, true);
-        let terrain_region_pipeline =
-            Self::build_terrain_region_pipeline(&ctx.device, &pipeline_layout, target_format);
+        let terrain_pipeline = Self::build_terrain_pipeline(
+            &ctx.device,
+            &pipeline_layout,
+            target_format,
+            false,
+            pipeline_cache.as_ref(),
+        );
+        let translucent_pipeline = Self::build_terrain_pipeline(
+            &ctx.device,
+            &pipeline_layout,
+            target_format,
+            true,
+            pipeline_cache.as_ref(),
+        );
+        let terrain_region_pipeline = Self::build_terrain_region_pipeline(
+            &ctx.device,
+            &pipeline_layout,
+            target_format,
+            pipeline_cache.as_ref(),
+        );
         let empty_vertex_buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("empty-vertex"),
             size: 16,
@@ -11448,7 +11639,7 @@ impl GpuRenderer {
                     })],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: pipeline_cache.as_ref(),
             });
         let ui_sampler = ctx
             .device
@@ -11548,7 +11739,7 @@ impl GpuRenderer {
                     })],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: pipeline_cache.as_ref(),
             });
         let ui_quad_uniform = ctx.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ui-quad-uniform"),
@@ -11831,7 +12022,7 @@ impl GpuRenderer {
                         })],
                     }),
                     multiview_mask: None,
-                    cache: None,
+                    cache: pipeline_cache.as_ref(),
                 });
         // Seed the non-visual strategy outputs at construction: the same
         // pure `select_compute_strategy` the live session runs, so the
@@ -11973,6 +12164,8 @@ impl GpuRenderer {
             live_sections: HashMap::new(),
             water_sections: 0,
             upload_p95_scratch: Vec::new(),
+            last_upload_frame_p95_us: 0.0,
+            pipeline_cache_save_at: std::time::Instant::now(),
             upload_drain_scratch: Vec::new(),
             upload_budget,
             pending_uploads: BTreeMap::new(),
@@ -13470,7 +13663,7 @@ impl GpuRenderer {
                         })],
                     }),
                     multiview_mask: None,
-                    cache: None,
+                    cache: ctx.pipeline_cache(),
                 })
             };
         let terrain_buffers = [Some(TERRAIN_VERTEX_LAYOUT)];
@@ -13781,6 +13974,7 @@ impl GpuRenderer {
         layout: &wgpu::PipelineLayout,
         target_format: wgpu::TextureFormat,
         translucent: bool,
+        pipeline_cache: Option<&wgpu::PipelineCache>,
     ) -> wgpu::RenderPipeline {
         let (source, label) = if translucent {
             (TERRAIN_TRANSLUCENT_WGSL, "terrain-translucent")
@@ -13805,6 +13999,7 @@ impl GpuRenderer {
             &[Some(TERRAIN_VERTEX_LAYOUT)],
             translucent,
             label,
+            pipeline_cache,
         )
     }
 
@@ -13815,6 +14010,7 @@ impl GpuRenderer {
         device: &wgpu::Device,
         layout: &wgpu::PipelineLayout,
         target_format: wgpu::TextureFormat,
+        pipeline_cache: Option<&wgpu::PipelineCache>,
     ) -> wgpu::RenderPipeline {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("terrain-region-opaque"),
@@ -13831,6 +14027,7 @@ impl GpuRenderer {
             &[Some(TERRAIN_VERTEX_LAYOUT)],
             false,
             "terrain-region-opaque",
+            pipeline_cache,
         )
     }
 
@@ -13844,6 +14041,7 @@ impl GpuRenderer {
         buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
         translucent: bool,
         label: &str,
+        pipeline_cache: Option<&wgpu::PipelineCache>,
     ) -> wgpu::RenderPipeline {
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
@@ -13875,7 +14073,7 @@ impl GpuRenderer {
                 })],
             }),
             multiview_mask: None,
-            cache: None,
+            cache: pipeline_cache,
         })
     }
 
@@ -13931,7 +14129,7 @@ impl GpuRenderer {
                     })],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: self.ctx.pipeline_cache(),
             });
         match pollster::block_on(scope.pop()) {
             None => Some(pipeline),
@@ -14174,6 +14372,7 @@ impl GpuRenderer {
                         &[Some(TERRAIN_VERTEX_LAYOUT)],
                         false,
                         "megu-pack-terrain",
+                        self.ctx.pipeline_cache(),
                     )
                 });
             let error = pollster::block_on(scope.pop());
@@ -15642,13 +15841,22 @@ impl GpuRenderer {
             // No measured interval yet — `adapt(0)` reads as "no
             // evidence of stress" and lets the adaptive cap regrow.
             self.upload_budget.adapt(0.0);
+            self.last_upload_frame_p95_us = 0.0;
         } else {
             // The counted live feedback edge: real measured frame P95.
             let p95_ms = self.upload_frame_p95_us() / 1_000.0;
+            self.last_upload_frame_p95_us = p95_ms * 1_000.0;
             self.observe_frame_p95_ms(p95_ms);
         }
         self.drain_pending_uploads();
         self.flush_region_arenas();
+        // Periodic pipeline-cache persist: `get_data` snapshots the
+        // driver cache accumulated since the last flush; shutdown covers
+        // the final write via `GpuDevice::drop`.
+        if self.pipeline_cache_save_at.elapsed() >= std::time::Duration::from_secs(30) {
+            self.pipeline_cache_save_at = std::time::Instant::now();
+            self.ctx.save_pipeline_cache();
+        }
     }
 
     /// Windowed P95 of recent rendered-frame intervals, in microseconds —
@@ -16335,6 +16543,15 @@ impl GpuRenderer {
         self.upload_budget_p95_observations += 1;
     }
 
+    /// The windowed frame-P95 [`Self::begin_render_upload_frame`] last
+    /// measured, in microseconds (`0.0` before the first interval). The
+    /// window loop forwards it to the live world's
+    /// `MeshCache::report_frame_time_p95_us` so the mesher-side upload
+    /// budget adapts on the same observation.
+    pub fn last_upload_frame_p95_us(&self) -> f64 {
+        self.last_upload_frame_p95_us
+    }
+
     /// Real P95 observations fed through [`Self::observe_frame_p95_ms`].
     pub fn upload_budget_p95_observations(&self) -> u64 {
         self.upload_budget_p95_observations
@@ -16955,7 +17172,7 @@ impl GpuRenderer {
                 }),
                 multisample: Default::default(),
                 multiview_mask: None,
-                cache: None,
+                cache: self.ctx.pipeline_cache(),
             });
         let stencil_uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("portal-stencil-uniforms"),
@@ -17043,7 +17260,7 @@ impl GpuRenderer {
                 }),
                 multisample: Default::default(),
                 multiview_mask: None,
-                cache: None,
+                cache: self.ctx.pipeline_cache(),
             });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("portal-composite-sampler"),
@@ -17778,7 +17995,12 @@ impl GpuRenderer {
             }
             None => {
                 self.post_fx =
-                    Some(PostFxGpu::new(&self.ctx.device, self.target_format, size));
+                    Some(PostFxGpu::new(
+                        &self.ctx.device,
+                        self.target_format,
+                        size,
+                        self.ctx.pipeline_cache(),
+                    ));
             }
         }
     }
@@ -19335,7 +19557,13 @@ impl GpuRenderer {
         } else {
             0.0
         };
-        let decision = self.shadow_decision(&camera, 0, world_time_ticks);
+        // `cull_world_revision` is the renderer's world-content revision —
+        // it advances on every section upload/removal, the same signal the
+        // shadow cascade bundle key (`world_rev`) and the offscreen
+        // `ComposedFrame::world_revision` path feed the dirty-only shadow
+        // cache. Passing `0` pinned `last_world_revision` so the
+        // `WorldChanged` rerender trigger could never fire on the live seam.
+        let decision = self.shadow_decision(&camera, self.cull_world_revision, world_time_ticks);
         self.dispatch_shadow_work(encoder, &camera, aspect, decision);
 
         let atmo = atmosphere.current();
@@ -20756,7 +20984,7 @@ impl GpuRenderer {
                     })],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: self.ctx.pipeline_cache(),
             });
             let uniform = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("sharpen-uniform"),
@@ -20900,7 +21128,7 @@ impl GpuRenderer {
                     })],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: self.ctx.pipeline_cache(),
             });
             let uniform = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("water-uniform"),
@@ -21063,7 +21291,7 @@ impl GpuRenderer {
                     })],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: self.ctx.pipeline_cache(),
             });
             self.lit_terrain = Some(LitTerrainGpu {
                 pipeline,
@@ -21613,7 +21841,10 @@ impl GpuRenderer {
         // work can happen inside the pass.
         if !map_stages.is_empty() {
             if self.map_stage_gpu.is_none() {
-                self.map_stage_gpu = Some(MapStageGpu::new(&self.ctx.device));
+                self.map_stage_gpu = Some(MapStageGpu::new(
+                    &self.ctx.device,
+                    self.ctx.pipeline_cache(),
+                ));
             }
             if let Some(gpu) = self.map_stage_gpu.as_mut() {
                 gpu.prepare_stages(&self.ctx.device, target.format, &map_stages);
@@ -22321,7 +22552,10 @@ impl GpuRenderer {
             // the world `view_proj`. Pipeline/vertex prep runs before the
             // pass opens, like the composed world pass.
             if self.map_stage_gpu.is_none() {
-                self.map_stage_gpu = Some(MapStageGpu::new(&self.ctx.device));
+                self.map_stage_gpu = Some(MapStageGpu::new(
+                    &self.ctx.device,
+                    self.ctx.pipeline_cache(),
+                ));
             }
             if let Some(gpu) = self.map_stage_gpu.as_mut() {
                 gpu.prepare_stages(&self.ctx.device, target_format, &map_stages);

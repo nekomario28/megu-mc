@@ -172,8 +172,9 @@ fn block_render_traits(block: Block) -> BlockRenderTraits {
 
 /// Result of [`build_and_pack_section_mesh`]: the fully packed, upload-ready
 /// mesh for one [`SectionMeshInput`]. `Send` so workers can hand it back
-/// through a channel.
-#[derive(Debug, PartialEq)]
+/// through a channel. `Clone` backs the worker lane's content-hash dedupe:
+/// a fingerprint hit clones the cached payload instead of re-meshing.
+#[derive(Clone, Debug, PartialEq)]
 pub struct BuiltSectionMesh {
     /// Section coordinate the mesh was built for.
     pub coord: SectionCoord,
@@ -496,6 +497,113 @@ fn sample_neighbor_halo<'a>(
     (borders, edges)
 }
 
+/// Serializes one block into the fingerprint word stream as
+/// `(state_id, tint, fluid_tint, packed flags)` — every field the mesher
+/// can branch on, including the block-entity/fluid flag bits.
+fn fingerprint_push_block(words: &mut Vec<u32>, block: Block) {
+    words.push(block.state_id);
+    words.push(block.tint);
+    words.push(block.fluid_tint);
+    words.push(
+        u32::from(block.flags)
+            | u32::from(block.occlusion) << 8
+            | u32::from(block.fluid_kind) << 16
+            | u32::from(block.fluid_level) << 24,
+    );
+}
+
+/// Fills `words`/`bytes` with the exact mesher preimage for `coord`: the
+/// center section's blocks, both light arrays, and every halo sample's
+/// block and light resolved through `section_at` (unresolved neighbors
+/// take the `missing` policy, exactly like the mesher's `SectionView`).
+/// `center == None` yields the empty-section stream. Shared by
+/// [`MeshCache::mesh_fingerprint`], its baked variant, and the
+/// [`SectionMeshInput`] fingerprint so every lane keys on identical bytes.
+fn fill_fingerprint_streams<'a>(
+    coord: SectionCoord,
+    missing: MissingNeighbor,
+    center: Option<&'a CompressedSection>,
+    section_at: impl FnMut(SectionCoord, [i32; 3]) -> Option<&'a CompressedSection>,
+    words: &mut Vec<u32>,
+    bytes: &mut Vec<u8>,
+) {
+    words.clear();
+    bytes.clear();
+    let Some(stored) = center else {
+        return;
+    };
+    for index in 0..SECTION_CELLS {
+        fingerprint_push_block(words, stored.blocks.cell(index));
+    }
+    bytes.extend_from_slice(&stored.block_light);
+    bytes.extend_from_slice(&stored.sky_light);
+    let (borders, edges) = sample_neighbor_halo(coord, missing, section_at);
+    for border in &borders {
+        for sample in border {
+            fingerprint_push_block(words, sample.block);
+            bytes.push(sample.light.0);
+        }
+    }
+    for sample in &edges {
+        fingerprint_push_block(words, sample.block);
+        bytes.push(sample.light.0);
+    }
+}
+
+/// Fingerprint of a [`SectionMeshInput`]'s mesher inputs — the identical
+/// stream [`MeshCache::mesh_fingerprint`] serializes, computed over the
+/// lock-free snapshot so off-thread lanes can key their own content-hash
+/// dedupe without a [`MeshCache`].
+pub fn section_mesh_input_fingerprint(input: &SectionMeshInput) -> SectionContentFingerprint {
+    let mut words = Vec::new();
+    let mut bytes = Vec::new();
+    fill_fingerprint_streams(
+        input.coord,
+        input.missing,
+        input.cells[0].as_deref(),
+        |_, offset| input.cell_at_offset(offset),
+        &mut words,
+        &mut bytes,
+    );
+    compute_section_fingerprint(&words, &bytes)
+}
+
+/// [`section_mesh_input_fingerprint`] with `key` appended to the word
+/// stream. Baked worker lanes pass their catalog epoch, world origin and
+/// domain tag here so a baked build never aliases the plain fingerprint of
+/// the same section inputs.
+pub fn section_mesh_input_fingerprint_with_key(
+    input: &SectionMeshInput,
+    key: &[u32],
+) -> SectionContentFingerprint {
+    let mut words = Vec::new();
+    let mut bytes = Vec::new();
+    fill_fingerprint_streams(
+        input.coord,
+        input.missing,
+        input.cells[0].as_deref(),
+        |_, offset| input.cell_at_offset(offset),
+        &mut words,
+        &mut bytes,
+    );
+    words.extend_from_slice(key);
+    compute_section_fingerprint(&words, &bytes)
+}
+
+/// Suffix words for the worker lane's baked fingerprint: the same
+/// `(tag, epoch, origin)` layout [`MeshCache::baked_mesh_fingerprint`]
+/// appends, tagged for the off-thread lane's own cache.
+pub fn baked_mesh_fingerprint_key(epoch: u64, coord: SectionCoord) -> [u32; 6] {
+    [
+        BAKED_FINGERPRINT_TAG,
+        epoch as u32,
+        (epoch >> 32) as u32,
+        coord.0 as u32,
+        coord.1 as u32,
+        coord.2 as u32,
+    ]
+}
+
 /// Default camera displacement, in blocks, that re-triggers a translucent
 /// sort. Below it the previous back-to-front order is kept.
 pub const DEFAULT_RESORT_THRESHOLD: f32 = 1.0;
@@ -528,6 +636,23 @@ pub struct ReleasedMeshMeta {
     pub kept_translucent_quads: usize,
 }
 
+/// Domain-separation word prefixed to the baked-path fingerprint suffix so
+/// a baked key can never alias the plain content fingerprint of the same
+/// section inputs.
+const BAKED_FINGERPRINT_TAG: u32 = 0xB4ED_0001;
+
+/// Mesh payload shared through [`MeshCache::content_meshes`]: the quad
+/// stream every consumer reads plus the baked-model sidecar the
+/// official-catalog build emits. Non-baked builds leave `baked_faces`
+/// empty; identical fingerprints share one `Arc` so dedupe hits never
+/// deep-copy geometry. `Clone` backs `Arc::make_mut` copy-on-write in the
+/// translucent re-sort and CPU-mesh release paths.
+#[derive(Clone)]
+struct MeshPayload {
+    quads: Vec<Quad>,
+    baked_faces: Arc<Vec<BakedTerrainFace>>,
+}
+
 /// Retention bound for [`MeshCache::content_meshes`]: enough distinct
 /// section contents that a streamed world almost never evicts a still-live
 /// fingerprint before its `meshes` entry dies anyway.
@@ -546,13 +671,14 @@ pub struct MeshCache {
     /// [`set_cell`](Self::set_cell) copy-on-writes through `Arc::make_mut`.
     sections: HashMap<SectionCoord, Arc<CompressedSection>>,
     /// Shared mesh payloads: identical section content across the world
-    /// reuses one `Arc<Vec<Quad>>` via `content_meshes`.
-    meshes: HashMap<SectionCoord, Arc<Vec<Quad>>>,
+    /// reuses one `Arc<MeshPayload>` via `content_meshes`.
+    meshes: HashMap<SectionCoord, Arc<MeshPayload>>,
     /// Bounded LRU content-hash cache keyed on
     /// [`compute_section_fingerprint`] of the exact mesher preimage
-    /// (blocks + light + neighbor halo). A hit hands the already-built
-    /// `Arc` to `meshes` without re-meshing.
-    content_meshes: ContentHashMeshCache<Vec<Quad>>,
+    /// (blocks + light + neighbor halo, plus catalog epoch/origin/tag on
+    /// the baked path). A hit hands the already-built `Arc` to `meshes`
+    /// without re-meshing.
+    content_meshes: ContentHashMeshCache<MeshPayload>,
     /// Per-section render-trait occupancy feeding
     /// [`SectionOcclusionMask::classify_section_mutation`]: kept in sync
     /// with `sections` on every write path so buried strict-occluder
@@ -860,7 +986,9 @@ impl MeshCache {
         if self.dirty.contains(&coord) {
             return None;
         }
-        self.meshes.get(&coord).map(|mesh| mesh.as_slice())
+        self.meshes
+            .get(&coord)
+            .map(|payload| payload.quads.as_slice())
     }
 
     /// The render descriptor the last mesh build measured for `coord`
@@ -1093,16 +1221,23 @@ impl MeshCache {
     /// Baked-model counterpart of [`rebuild_dirty_ordered`](Self::rebuild_dirty_ordered).
     /// Dirty ordering, upload budgeting, revision bumps and dirty-queue bookkeeping
     /// are identical; only mesh construction switches to the official baked
-    /// model cache. The baked sidecar is returned beside the rebuilt coords —
-    /// it is deliberately kept out of the legacy content-hash cache because a
-    /// block-content fingerprint does not describe the active model catalog.
+    /// model cache. The content-hash cache keys on the section fingerprint
+    /// plus `catalog_epoch` (bumped by the owner whenever the baked catalog,
+    /// state names or sprite lookup change) and the section's world origin —
+    /// baked multipart selectors hash world position — so the baked output
+    /// stays a pure function of its inputs. The baked sidecar rides inside
+    /// the shared [`MeshPayload`] and is returned beside the rebuilt coords.
     pub fn rebuild_dirty_ordered_with_baked_models(
         &mut self,
         limit: usize,
         camera: [f32; 3],
         planes: &[[f32; 4]],
         cache: &mut BakedBlockStateCache,
-    ) -> (Vec<SectionCoord>, Vec<(SectionCoord, Vec<BakedTerrainFace>)>) {
+        catalog_epoch: u64,
+    ) -> (
+        Vec<SectionCoord>,
+        Vec<(SectionCoord, Arc<Vec<BakedTerrainFace>>)>,
+    ) {
         self.upload_budget.begin_frame();
         let normal_byte_cap = self.upload_budget.max_upload_bytes_per_frame;
         let normal_work_cap = self.upload_budget.max_upload_work_us_per_frame;
@@ -1111,7 +1246,7 @@ impl MeshCache {
             Self::queue_key(*a, camera, planes).cmp(&Self::queue_key(*b, camera, planes))
         });
         let mut rebuilt = Vec::new();
-        let mut baked = Vec::new();
+        let mut baked: Vec<(SectionCoord, Arc<Vec<BakedTerrainFace>>)> = Vec::new();
         for coord in order {
             if !self.wanted_admits(coord) {
                 continue;
@@ -1119,14 +1254,24 @@ impl MeshCache {
             if rebuilt.len() >= limit || self.upload_budget.remaining_uploads() == 0 {
                 break;
             }
-            let (mesh, faces) =
-                Self::build_sections_with_baked_models(&self.sections, self.missing, coord, cache);
+            let fp = self.baked_mesh_fingerprint(coord, catalog_epoch);
+            let sections = &self.sections;
+            let missing = self.missing;
+            let (payload, _hit) = self.content_meshes.get_or_build(fp, || {
+                let (quads, faces) =
+                    Self::build_sections_with_baked_models(sections, missing, coord, cache);
+                MeshPayload {
+                    quads,
+                    baked_faces: Arc::new(faces),
+                }
+            });
             self.compact_dense_snapshot(coord);
             let bytes_per_quad = 4 * std::mem::size_of::<crate::packed::PackedVertex>()
                 + 6 * std::mem::size_of::<u32>();
-            let bytes = mesh
+            let bytes = payload
+                .quads
                 .len()
-                .saturating_add(faces.len())
+                .saturating_add(payload.baked_faces.len())
                 .saturating_mul(bytes_per_quad);
             let cost_us = u64::try_from(bytes.div_ceil(2_048)).unwrap_or(u64::MAX);
             if self.upload_budget.used_uploads() == 0 {
@@ -1142,9 +1287,13 @@ impl MeshCache {
             self.subtile_masks.remove(&coord);
             self.render_metas.insert(
                 coord,
-                render_meta_for_geometry(&mesh, Some(scan_baked_render_geometry(&faces))),
+                render_meta_for_geometry(
+                    &payload.quads,
+                    Some(scan_baked_render_geometry(payload.baked_faces.as_slice())),
+                ),
             );
-            self.meshes.insert(coord, Arc::new(mesh));
+            let faces = Arc::clone(&payload.baked_faces);
+            self.meshes.insert(coord, payload);
             self.bump_mesh_revision(coord);
             self.released_meta.remove(&coord);
             self.note_rebuilt(coord);
@@ -1261,7 +1410,8 @@ impl MeshCache {
         };
         // A shared content-hash payload must not mutate in place:
         // `Arc::make_mut` clones only when another section aliases it.
-        let mesh = Arc::make_mut(mesh);
+        let payload = Arc::make_mut(mesh);
+        let mesh = &mut payload.quads;
         let mut meta = ReleasedMeshMeta {
             quad_count: mesh.len(),
             vertex_count: mesh.len() * 4,
@@ -1391,7 +1541,7 @@ impl MeshCache {
             let mut keys = Vec::new();
             let mut slots = Vec::new();
             let mut quads = Vec::new();
-            for (slot, quad) in mesh.iter().enumerate() {
+            for (slot, quad) in mesh.quads.iter().enumerate() {
                 if !is_translucent(quad) {
                     continue;
                 }
@@ -1423,9 +1573,9 @@ impl MeshCache {
             if order.iter().is_sorted() {
                 continue;
             }
-            let mesh = Arc::make_mut(mesh);
+            let payload = Arc::make_mut(mesh);
             for (slot, &source) in slots.iter().zip(order.iter()) {
-                mesh[*slot] = quads[source as usize];
+                payload.quads[*slot] = quads[source as usize];
             }
             changed.push(coord);
         }
@@ -1479,59 +1629,63 @@ impl MeshCache {
     /// [`ContentHashMeshCache`]: identical content — wherever it lives —
     /// yields the same mesh and shares one `Arc`.
     fn mesh_fingerprint(&mut self, coord: SectionCoord) -> SectionContentFingerprint {
-        self.fp_words.clear();
-        self.fp_bytes.clear();
-        let Some(stored) = self.sections.get(&coord) else {
-            return compute_section_fingerprint(&self.fp_words, &self.fp_bytes);
-        };
-        for index in 0..SECTION_CELLS {
-            Self::fingerprint_push_block(&mut self.fp_words, stored.blocks.cell(index));
-        }
-        self.fp_bytes.extend_from_slice(&stored.block_light);
-        self.fp_bytes.extend_from_slice(&stored.sky_light);
-        let (borders, edges) = sample_neighbor_halo(coord, self.missing, |neighbor, _| {
-            self.sections.get(&neighbor).map(|arc| &**arc)
-        });
-        for border in &borders {
-            for sample in border {
-                Self::fingerprint_push_block(&mut self.fp_words, sample.block);
-                self.fp_bytes.push(sample.light.0);
-            }
-        }
-        for sample in &edges {
-            Self::fingerprint_push_block(&mut self.fp_words, sample.block);
-            self.fp_bytes.push(sample.light.0);
-        }
+        let sections = &self.sections;
+        fill_fingerprint_streams(
+            coord,
+            self.missing,
+            sections.get(&coord).map(|arc| &**arc),
+            |neighbor, _| sections.get(&neighbor).map(|arc| &**arc),
+            &mut self.fp_words,
+            &mut self.fp_bytes,
+        );
         compute_section_fingerprint(&self.fp_words, &self.fp_bytes)
     }
 
-    fn fingerprint_push_block(words: &mut Vec<u32>, block: Block) {
-        words.push(block.state_id);
-        words.push(block.tint);
-        words.push(block.fluid_tint);
-        words.push(
-            u32::from(block.flags)
-                | u32::from(block.occlusion) << 8
-                | u32::from(block.fluid_kind) << 16
-                | u32::from(block.fluid_level) << 24,
+    /// Baked-path fingerprint: the same content stream plus a suffix naming
+    /// the catalog epoch, the section's world origin — baked multipart
+    /// selectors hash world position, so the origin is a mesher input — and
+    /// a domain tag, so a baked build can never alias a non-baked or
+    /// differently-cataloged entry in `content_meshes`.
+    fn baked_mesh_fingerprint(
+        &mut self,
+        coord: SectionCoord,
+        catalog_epoch: u64,
+    ) -> SectionContentFingerprint {
+        let sections = &self.sections;
+        fill_fingerprint_streams(
+            coord,
+            self.missing,
+            sections.get(&coord).map(|arc| &**arc),
+            |neighbor, _| sections.get(&neighbor).map(|arc| &**arc),
+            &mut self.fp_words,
+            &mut self.fp_bytes,
         );
+        self.fp_words.push(BAKED_FINGERPRINT_TAG);
+        self.fp_words.push(catalog_epoch as u32);
+        self.fp_words.push((catalog_epoch >> 32) as u32);
+        self.fp_words.push(coord.0 as u32);
+        self.fp_words.push(coord.1 as u32);
+        self.fp_words.push(coord.2 as u32);
+        compute_section_fingerprint(&self.fp_words, &self.fp_bytes)
     }
 
     /// Rebuild `coord`'s mesh through the content-hash cache: the
     /// fingerprint lookup returns the shared `Arc` on a hit and only the
     /// miss path runs the mesher. Reused `fp_words`/`fp_bytes` keep the
     /// fingerprint allocation-free past warm-up.
-    fn build_shared(&mut self, coord: SectionCoord) -> Arc<Vec<Quad>> {
+    fn build_shared(&mut self, coord: SectionCoord) -> Arc<MeshPayload> {
         let fp = self.mesh_fingerprint(coord);
         let sections = &self.sections;
         let missing = self.missing;
-        let (mesh, _hit) = self
-            .content_meshes
-            .get_or_build(fp, || Self::build_sections(sections, missing, coord));
+        let (payload, _hit) = self.content_meshes.get_or_build(fp, || MeshPayload {
+            quads: Self::build_sections(sections, missing, coord),
+            baked_faces: Arc::new(Vec::new()),
+        });
         // Identical content fingerprints produce identical quads, so the
         // dedup-hit path still derives the same descriptor.
-        self.render_metas.insert(coord, quads_render_meta(&mesh));
-        mesh
+        self.render_metas
+            .insert(coord, quads_render_meta(&payload.quads));
+        payload
     }
 
     #[cfg(test)]
@@ -1794,40 +1948,48 @@ mod tests {
         let near_quad = quad_at(2.0, Layer::Translucent);
         let far_quad = quad_at(6.0, Layer::Translucent);
         let opaque_quad = quad_at(9.0, Layer::Opaque);
-        cache
-            .meshes
-            .insert(coord, Arc::new(vec![near_quad, far_quad, opaque_quad]));
-        cache
-            .meshes
-            .insert(stale, Arc::new(vec![near_quad, far_quad]));
+        cache.meshes.insert(
+            coord,
+            Arc::new(MeshPayload {
+                quads: vec![near_quad, far_quad, opaque_quad],
+                baked_faces: Arc::new(Vec::new()),
+            }),
+        );
+        cache.meshes.insert(
+            stale,
+            Arc::new(MeshPayload {
+                quads: vec![near_quad, far_quad],
+                baked_faces: Arc::new(Vec::new()),
+            }),
+        );
         cache.dirty.insert(stale);
 
         // First sort always runs; camera at x=4 makes x=6.5 the far quad.
         assert!(cache.translucent_resort_due([4.0, 8.0, 8.0]));
         assert_eq!(cache.resort_translucent([4.0, 8.0, 8.0]), [coord]);
-        assert_eq!(cache.meshes[&coord][0], far_quad);
-        assert_eq!(cache.meshes[&coord][1], near_quad);
+        assert_eq!(cache.meshes[&coord].quads[0], far_quad);
+        assert_eq!(cache.meshes[&coord].quads[1], near_quad);
         // The opaque quad and the dirty section are untouched.
-        assert_eq!(cache.meshes[&coord][2], opaque_quad);
-        assert_eq!(cache.meshes[&stale][0], near_quad);
+        assert_eq!(cache.meshes[&coord].quads[2], opaque_quad);
+        assert_eq!(cache.meshes[&stale].quads[0], near_quad);
 
         // Small movement stays under the threshold: no work, origin kept.
         assert!(!cache.translucent_resort_due([4.5, 8.0, 8.0]));
         assert!(cache.resort_translucent([4.5, 8.0, 8.0]).is_empty());
-        assert_eq!(cache.meshes[&coord][0], far_quad);
+        assert_eq!(cache.meshes[&coord].quads[0], far_quad);
 
         // Crossing the threshold re-sorts; x=5 flips which quad is farther.
         assert!(cache.translucent_resort_due([5.0, 8.0, 8.0]));
         assert_eq!(cache.resort_translucent([5.0, 8.0, 8.0]), [coord]);
-        assert_eq!(cache.meshes[&coord][0], near_quad);
-        assert_eq!(cache.meshes[&coord][1], far_quad);
+        assert_eq!(cache.meshes[&coord].quads[0], near_quad);
+        assert_eq!(cache.meshes[&coord].quads[1], far_quad);
 
         // A threshold of zero makes every movement a re-sort trigger, but an
         // unchanged order still reports nothing.
         cache.set_resort_threshold(0.0);
         assert!(cache.translucent_resort_due([5.0, 8.0, 8.0]));
         assert!(cache.resort_translucent([5.0, 8.0, 8.0]).is_empty());
-        assert_eq!(cache.meshes[&coord][0], near_quad);
+        assert_eq!(cache.meshes[&coord].quads[0], near_quad);
     }
 
     /// Lazy cave meshing: a wanted set defers dirty coords out of every
@@ -1947,5 +2109,93 @@ mod tests {
             cache.take_section_subtile_mask(coord),
             SubtileDiffMask::EMPTY
         );
+    }
+
+    /// Identical content at two coordinates shares one non-baked mesh, and
+    /// the baked path keys on fingerprint + catalog epoch + world origin:
+    /// re-dirtying unchanged inputs hits, while a neighbor edge-cell edit
+    /// or an epoch bump misses.
+    #[test]
+    fn content_hash_dedupe_covers_baked_and_plain_paths() {
+        use crate::vanilla_block_models::VanillaBlockModelCatalog;
+
+        let mut cache = MeshCache::default();
+        let a = SectionCoord(0, 0, 0);
+        let b = SectionCoord(3, 0, 0);
+        for coord in [a, b] {
+            cache.insert(coord, dense_two_block_section());
+        }
+
+        // Plain path: identical content at different coords shares the
+        // payload `Arc`.
+        cache.rebuild_dirty(usize::MAX);
+        assert!(Arc::ptr_eq(&cache.meshes[&a], &cache.meshes[&b]));
+
+        // Baked path: an empty catalog still exercises the epoch/origin
+        // key — every state misses the baker, which is fine, the dedupe
+        // counters are what this test pins.
+        let mut baked = BakedBlockStateCache::new(
+            VanillaBlockModelCatalog::new(Vec::new()),
+            vec!["minecraft:air".into(), "minecraft:stone".into()],
+        );
+        let hits_before = cache.content_meshes.hits();
+        let misses_before = cache.content_meshes.misses();
+        for coord in [a, b] {
+            cache.dirty.insert(coord);
+        }
+        let (rebuilt, _) =
+            cache.rebuild_dirty_ordered_with_baked_models(usize::MAX, [0.0; 3], &[], &mut baked, 1);
+        assert_eq!(rebuilt.len(), 2);
+        // Baked keys carry the world origin, so distinct coords never
+        // alias: two misses, zero hits.
+        assert_eq!(cache.content_meshes.misses(), misses_before + 2);
+        assert_eq!(cache.content_meshes.hits(), hits_before);
+
+        // Unchanged inputs + same epoch: re-dirty and rebuild hits the
+        // content cache for both sections.
+        for coord in [a, b] {
+            cache.dirty.insert(coord);
+        }
+        let (rebuilt, _) =
+            cache.rebuild_dirty_ordered_with_baked_models(usize::MAX, [0.0; 3], &[], &mut baked, 1);
+        assert_eq!(rebuilt.len(), 2);
+        assert_eq!(cache.content_meshes.hits(), hits_before + 2);
+        assert_eq!(cache.content_meshes.misses(), misses_before + 2);
+
+        // Catalog epoch bump invalidates every baked entry.
+        for coord in [a, b] {
+            cache.dirty.insert(coord);
+        }
+        let (rebuilt, _) =
+            cache.rebuild_dirty_ordered_with_baked_models(usize::MAX, [0.0; 3], &[], &mut baked, 2);
+        assert_eq!(rebuilt.len(), 2);
+        assert_eq!(cache.content_meshes.misses(), misses_before + 4);
+
+        // A neighbor edge-cell edit changes the halo stream: the section
+        // whose fingerprint covers that cell misses even at the same epoch.
+        // `b` sits at x=3; its west halo samples section x=2 — insert an
+        // opaque block on `b`'s own west boundary? No: the halo is sampled
+        // from NEIGHBORS, so edit the neighbor at SectionCoord(2,0,0)'s
+        // east face which `b` samples... `b`'s west neighbor is x=2. Place
+        // the neighbor and give it a boundary block `b`'s mesher reads.
+        let west = SectionCoord(2, 0, 0);
+        let mut neighbor_blocks = Box::new([Block::AIR; SECTION_CELLS]);
+        neighbor_blocks[section_index(15, 8, 8)] = Block::opaque_cube(9);
+        cache.insert(
+            west,
+            Section {
+                blocks: neighbor_blocks,
+                block_light: [0; crate::LIGHT_BYTES],
+                sky_light: [0xff; crate::LIGHT_BYTES],
+            },
+        );
+        cache.rebuild_dirty(usize::MAX);
+        // `b`'s fingerprint now differs (new halo sample) -> miss.
+        cache.dirty.insert(b);
+        let misses_now = cache.content_meshes.misses();
+        let (rebuilt, _) =
+            cache.rebuild_dirty_ordered_with_baked_models(usize::MAX, [0.0; 3], &[], &mut baked, 2);
+        assert!(rebuilt.contains(&b));
+        assert!(cache.content_meshes.misses() > misses_now);
     }
 }

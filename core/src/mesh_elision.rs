@@ -609,6 +609,41 @@ impl<M> ContentHashMeshCache<M> {
         }
     }
 
+    /// Shared mesh for `fp` without building, `None` on a miss. Unlike
+    /// [`get_or_build`](Self::get_or_build) this never runs a builder, so
+    /// callers can keep the expensive build outside a lock and publish the
+    /// result afterwards.
+    #[must_use]
+    pub fn get(&self, fp: SectionContentFingerprint) -> Option<Arc<M>> {
+        self.entries.get(&fp).map(|(mesh, _)| Arc::clone(mesh))
+    }
+
+    /// Retain `value` under `fp`, replacing any existing entry and
+    /// refreshing its recency. A no-op when `capacity` is zero. Unlike
+    /// [`get_or_build`](Self::get_or_build) this does not touch the
+    /// hit/miss counters — pair it with [`get`](Self::get) when the caller
+    /// owns the lookup/build split.
+    pub fn insert(&mut self, fp: SectionContentFingerprint, value: M) {
+        if self.capacity == 0 {
+            return;
+        }
+        if let Some((_, generation)) = self.entries.get(&fp) {
+            self.recency.remove(&(*generation, fp));
+        }
+        while self.entries.len() >= self.capacity {
+            let Some((recency_key, ())) = self.recency.iter().next() else {
+                break;
+            };
+            let recency_key = *recency_key;
+            self.recency.remove(&recency_key);
+            self.entries.remove(&recency_key.1);
+        }
+        self.clock = self.clock.wrapping_add(1);
+        let generation = self.clock;
+        self.entries.insert(fp, (Arc::new(value), generation));
+        self.recency.insert((generation, fp), ());
+    }
+
     /// Number of retained distinct meshes.
     #[must_use]
     pub fn len(&self) -> usize {

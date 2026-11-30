@@ -12958,12 +12958,20 @@ impl GpuApp {
         // observation so the loop is provably live, not dead code. The
         // Jain–Chlamtac P² streaming P95 is the primary source once its
         // five markers bootstrap; the ring-window P95 covers startup.
-        if let (Some(live), Some(active)) = (&self.live, &mut self.active) {
+        if let (Some(live), Some(active)) = (&mut self.live, &mut self.active) {
             let p95_ms = live
                 .p95_frame_ms()
                 .unwrap_or_else(|| live.frame_timings.frame_ms_p95());
             if p95_ms.is_finite() && p95_ms > 0.0 {
                 active.renderer.observe_frame_p95_ms(p95_ms);
+            }
+            // The same measured P95 feeds the mesher-side upload budget
+            // inside the live world — `MeshCache::report_frame_time_p95_us`
+            // adapts `MeshCache::upload_budget`, which previously had no
+            // production caller.
+            let mesh_p95_us = active.renderer.last_upload_frame_p95_us();
+            if mesh_p95_us.is_finite() && mesh_p95_us > 0.0 {
+                live.world.mesh_cache.report_frame_time_p95_us(mesh_p95_us);
             }
         }
         self.apply_governor_stage(stage);
