@@ -74,6 +74,7 @@ include!("workstations_and_mounts.rs");
 include!("map_data.rs");
 include!("combat_and_health.rs");
 include!("play_protocol.rs");
+include!("entity_synched_data.rs");
 include!("lod_protocol.rs");
 include!("anvil_io.rs");
 include!("recipes_and_stats.rs");
@@ -3980,6 +3981,7 @@ fn remove_live_mob(eid: i32) -> Option<(Arc<Mob>, Option<LiveMobState>)> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&eid);
+    forget_mob_meta(eid);
     // Vanilla `Entity.remove` drops the leash at the dying entity; any tether
     // this mob anchored (a mob cannot hold a lead, but the generic table does
     // not know that) detaches with its own drop at the other end.
@@ -4881,13 +4883,10 @@ fn live_mob_metadata(eid: i32, index: u8, kind: u8, value: u8) -> Vec<u8> {
 
 fn live_mob_spawn_packets(mob: &Mob) -> Vec<(i64, Vec<u8>)> {
     let mut packets = vec![(0x01, spawn_mob(mob))];
-    if let Some(name) = mob_custom_names()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&mob.eid)
-    {
-        packets.push((0x58, mob_custom_name_meta_pkt(mob.eid, name)));
-    }
+    // Vanilla's spawn `ClientboundSetEntityDataPacket` carries the whole
+    // non-default `SynchedEntityData` set in one body — custom name, tamable
+    // flags, collar, variant/state fields — right after `AddEntity`.
+    packets.push((0x58, mob_spawn_meta_packet(mob)));
     if let Some(tether) = entity_tethers()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -4904,19 +4903,6 @@ fn live_mob_spawn_packets(mob: &Mob) -> Vec<(i64, Vec<u8>)> {
         .unwrap_or_else(|e| e.into_inner())
         .get(&mob.eid)
     {
-        match &state.behavior {
-            Some(MobBehaviorState::Slime { behavior, .. }) => {
-                packets.push((0x58, live_mob_metadata(mob.eid, 16, 1, behavior.size as u8)));
-            }
-            Some(MobBehaviorState::Blaze(_)) if state.blaze_charged => {
-                packets.push((0x58, live_mob_metadata(mob.eid, 16, 0, 1)));
-            }
-            Some(MobBehaviorState::Wolf(pet) | MobBehaviorState::Cat(pet)) => {
-                let flags = u8::from(pet.sitting) | (u8::from(pet.owner.is_some()) << 2);
-                packets.push((0x58, live_mob_metadata(mob.eid, 17, 0, flags)));
-            }
-            _ => {}
-        }
         let now = TICK.load(Ordering::Relaxed);
         for &(potion, until) in &state.potions {
             if until > now {
@@ -4931,18 +4917,6 @@ fn live_mob_spawn_packets(mob: &Mob) -> Vec<(i64, Vec<u8>)> {
                 ));
             }
         }
-    }
-    // `AgeableMob.DATA_BABY_ID`: a bred newborn is small from the first frame.
-    if live_mob_ages()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&mob.eid)
-        .is_some_and(|age| *age < 0)
-    {
-        packets.push((
-            0x58,
-            live_mob_metadata(mob.eid, MOB_BABY_META_INDEX, MOB_BABY_META_KIND, 1),
-        ));
     }
     packets
 }
@@ -7616,6 +7590,9 @@ fn live_mob_tick_dimension(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&m.eid);
+            // `Sheep.setSheared(false)` regrows the wool: the `0x10` bit of
+            // `DATA_WOOL_ID` (index 17) clears for every tracker.
+            broadcast_sheep_wool(m.eid);
             note_block_update(bx, by - 1, bz, name_to_state("dirt").unwrap_or(0));
         }
 

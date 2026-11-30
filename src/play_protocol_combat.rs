@@ -124,15 +124,51 @@ fn mob_xyz(mob: &Mob) -> (f64, f64, f64) {
 /// `Sheep.getColor()`'s wool item: the sheep's dye id selects one of the
 /// sixteen vanilla `<colour>_wool` items, white when no colour was recorded.
 fn sheep_wool_item(eid: i32) -> i64 {
-    let color = w1_wool_colors()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&eid)
-        .copied()
-        .unwrap_or(0);
+    let color = sheep_wool_color(eid);
     let name = megu_core::dye_and_items::DyeColor::by_id(color)
         .unwrap_or(megu_core::dye_and_items::DyeColor::White);
     name_to_item(&format!("{}_wool", name.name())).unwrap_or(animal_items().white_wool)
+}
+
+/// `DyeItem.interactLivingEntity` on `Sheep`: `setColor` writes
+/// `DATA_WOOL_ID` (index 17 — dye id in the low nibble, sheared bit `0x10`)
+/// for every tracker and consumes one dye. Works on sheared sheep too, like
+/// vanilla.
+fn sheep_dye_interact(me: &Arc<Client>, target: i32, slot: i16) -> bool {
+    if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 3
+        || !me
+            .seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&target)
+    {
+        return false;
+    }
+    let is_sheep = mobs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|m| m.eid == target && m.etype == animal_etype("sheep"));
+    if !is_sheep {
+        return false;
+    }
+    let item = me
+        .inv
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&slot)
+        .map(|stack| stack.0)
+        .unwrap_or(0);
+    let Some(color) = pet_dye_color(item) else {
+        return false;
+    };
+    w1_wool_colors()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(target, color);
+    broadcast_sheep_wool(target);
+    consume_one_item(me, slot);
+    true
 }
 
 /// `MushroomCow.Variant.BROWN`. The variant rides the entity data in vanilla;
@@ -272,6 +308,9 @@ fn play_c2s_use_entity_interact(
     if pet_collar_or_parrot_interact(me, target, hand_slot) {
         return PlayPacketControl::Skip;
     }
+    if sheep_dye_interact(me, target, hand_slot) {
+        return PlayPacketControl::Skip;
+    }
     // `IronGolem`/`SnowGolem`/`Allay` `mobInteract` — ingot
     // repair, pumpkin shear, and the allay's sample give/take
     // ride the same lane as the pet paths.
@@ -325,6 +364,9 @@ fn play_c2s_use_entity_interact(
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .insert(target);
+                    // `Sheep.setSheared` dirties `DATA_WOOL_ID` (index 17):
+                    // the sheared bit flips for every tracker.
+                    broadcast_sheep_wool(target);
                     // `Sheep.shear` plays `entity.sheep.shear` via
                     // `playSound` on the sheep — entity-attached, in
                     // the `players` source, for every tracker.

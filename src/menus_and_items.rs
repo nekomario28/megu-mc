@@ -3940,6 +3940,8 @@ fn dispense_shears(dim: DimId, pos: BlockPos) -> bool {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(mob.eid);
+        // `Sheep.setSheared` dirties `DATA_WOOL_ID` (index 17) for trackers.
+        broadcast_sheep_wool(mob.eid);
         broadcast_entity_sound(mob.eid, "minecraft:entity.sheep.shear", SOUND_SOURCE_PLAYERS);
         let (mx, my, mz) = mob_xyz(&mob);
         if mob.etype == sheep_etype {

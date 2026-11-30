@@ -65,6 +65,19 @@ const META_SERIALIZER_INT: u8 = 1; // 1  — `int`, a VarInt
 const META_SERIALIZER_FLOAT: u8 = 3; // 3  — four big-endian bytes
 const META_SERIALIZER_OPTIONAL_BLOCK_POS: u8 = 11; // 11 — flag + packed pos
 const META_SERIALIZER_POSE: u8 = 21; // 21 — `pose`, a VarInt ordinal
+const META_SERIALIZER_OPTIONAL_COMPONENT: u8 = 6; // 6 — `optional_component`
+const META_SERIALIZER_STRING: u8 = 4; // 4 — `string`
+const META_SERIALIZER_ITEM_STACK: u8 = 7; // 7 — `item_stack`
+const META_SERIALIZER_BOOLEAN: u8 = 8; // 8 — `boolean`
+const META_SERIALIZER_ROTATIONS: u8 = 9; // 9 — `rotations`
+const META_SERIALIZER_DIRECTION: u8 = 12; // 12 — `direction`
+const META_SERIALIZER_OPTIONAL_UUID: u8 = 13; // 13 — `optional_uuid`
+const META_SERIALIZER_VILLAGER_DATA: u8 = 19; // 19 — `villager_data`
+const META_SERIALIZER_OPTIONAL_UNSIGNED_INT: u8 = 20; // 20 — `optional_unsigned_int`
+const META_SERIALIZER_CAT_VARIANT: u8 = 22; // 22 — `cat_variant` holder
+const META_SERIALIZER_WOLF_VARIANT: u8 = 23; // 23 — `wolf_variant` holder
+const META_SERIALIZER_FROG_VARIANT: u8 = 24; // 24 — `frog_variant` holder
+const META_SERIALIZER_PAINTING_VARIANT: u8 = 26; // 26 — `painting_variant` holder
 
 /// The 1.21.1 class-tree index of every entity-data field this binary writes,
 /// named for the class that owns it (the rows of
@@ -104,6 +117,37 @@ enum MetaValue {
     OptionalBlockPos(Option<(i32, i32, i32)>),
     /// `Pose` — a `VarInt` pose ordinal.
     Pose(i32),
+    /// `OptionalComponent` — presence byte, then the raw NBT payload
+    /// (`Entity.DATA_CUSTOM_NAME`).
+    OptionalComponent(Option<Vec<u8>>),
+    /// `String` — `VarInt` byte length plus UTF-8 (`mooshroom` variant).
+    String(String),
+    /// `ItemStack` — one pre-encoded 1.21.1 `Slot` payload (`item_frame`).
+    ItemStack(Vec<u8>),
+    /// `Boolean` — one byte, `EntityDataSerializers.BOOLEAN`.
+    Boolean(bool),
+    /// `Rotations` — three big-endian floats (armor-stand pose).
+    Rotations([f32; 3]),
+    /// `Direction` — `VarInt` direction ordinal (shulker attach face).
+    Direction(i32),
+    /// `OptionalUuid` — presence byte, then sixteen UUID bytes (fox trusted).
+    OptionalUuid(Option<[u8; 16]>),
+    /// `VillagerData` — kind/profession/level `VarInt`s.
+    VillagerData {
+        kind: i32,
+        profession: i32,
+        level: i32,
+    },
+    /// `OptionalUnsignedInt` — `VarInt` id offset by one, `0` when absent
+    /// (frog tongue target).
+    OptionalUnsignedInt(Option<u32>),
+    /// `CatVariant`/`WolfVariant`/`FrogVariant`/`PaintingVariant` — registry
+    /// holder `VarInt` id offset by one (`ByteBufCodecs.holder` reference
+    /// kind). The serializer id distinguishes the four registries.
+    CatVariant(u32),
+    WolfVariant(u32),
+    FrogVariant(u32),
+    PaintingVariant(u32),
 }
 
 impl MetaValue {
@@ -115,6 +159,19 @@ impl MetaValue {
             Self::Float(_) => META_SERIALIZER_FLOAT,
             Self::OptionalBlockPos(_) => META_SERIALIZER_OPTIONAL_BLOCK_POS,
             Self::Pose(_) => META_SERIALIZER_POSE,
+            Self::OptionalComponent(_) => META_SERIALIZER_OPTIONAL_COMPONENT,
+            Self::String(_) => META_SERIALIZER_STRING,
+            Self::ItemStack(_) => META_SERIALIZER_ITEM_STACK,
+            Self::Boolean(_) => META_SERIALIZER_BOOLEAN,
+            Self::Rotations(_) => META_SERIALIZER_ROTATIONS,
+            Self::Direction(_) => META_SERIALIZER_DIRECTION,
+            Self::OptionalUuid(_) => META_SERIALIZER_OPTIONAL_UUID,
+            Self::VillagerData { .. } => META_SERIALIZER_VILLAGER_DATA,
+            Self::OptionalUnsignedInt(_) => META_SERIALIZER_OPTIONAL_UNSIGNED_INT,
+            Self::CatVariant(_) => META_SERIALIZER_CAT_VARIANT,
+            Self::WolfVariant(_) => META_SERIALIZER_WOLF_VARIANT,
+            Self::FrogVariant(_) => META_SERIALIZER_FROG_VARIANT,
+            Self::PaintingVariant(_) => META_SERIALIZER_PAINTING_VARIANT,
         }
     }
 
@@ -131,6 +188,51 @@ impl MetaValue {
                 }
                 None => out.push(0),
             },
+            Self::OptionalComponent(component) => match component {
+                Some(bytes) => {
+                    out.push(1);
+                    out.extend_from_slice(bytes);
+                }
+                None => out.push(0),
+            },
+            Self::String(value) => write_str(out, value),
+            Self::ItemStack(slot) => out.extend_from_slice(slot),
+            Self::Boolean(value) => out.push(u8::from(*value)),
+            Self::Rotations([x, y, z]) => {
+                out.extend_from_slice(&x.to_be_bytes());
+                out.extend_from_slice(&y.to_be_bytes());
+                out.extend_from_slice(&z.to_be_bytes());
+            }
+            Self::Direction(value) => write_varint(out, i64::from(*value)),
+            Self::OptionalUuid(uuid) => match uuid {
+                Some(uuid) => {
+                    out.push(1);
+                    out.extend_from_slice(uuid);
+                }
+                None => out.push(0),
+            },
+            Self::VillagerData {
+                kind,
+                profession,
+                level,
+            } => {
+                write_varint(out, i64::from(*kind));
+                write_varint(out, i64::from(*profession));
+                write_varint(out, i64::from(*level));
+            }
+            Self::OptionalUnsignedInt(id) => match id {
+                Some(id) => write_varint(out, i64::from(*id) + 1),
+                None => write_varint(out, 0),
+            },
+            Self::CatVariant(id) | Self::FrogVariant(id) => {
+                // Bootstrap registries: the client resolves the plain
+                // `VarInt` registry id without a synced-registry payload.
+                write_varint(out, i64::from(*id));
+            }
+            Self::WolfVariant(id) | Self::PaintingVariant(id) => {
+                // `ByteBufCodecs.holder` reference kind: registry id + 1.
+                write_varint(out, i64::from(*id) + 1);
+            }
         }
     }
 }
@@ -161,10 +263,80 @@ const META_FIELD_TABLE: &[(u8, u8)] = &[
     (META_INDEX_POSE, META_SERIALIZER_POSE),
     (META_INDEX_HEALTH, META_SERIALIZER_FLOAT),
     (META_INDEX_SLEEPING_POS, META_SERIALIZER_OPTIONAL_BLOCK_POS),
+    (2, META_SERIALIZER_OPTIONAL_COMPONENT),
+    (3, META_SERIALIZER_BOOLEAN),
     (META_INDEX_SNOW_GOLEM_PUMPKIN, META_SERIALIZER_BYTE),
     (META_INDEX_TAMABLE_FLAGS, META_SERIALIZER_BYTE),
     (META_INDEX_WOLF_COLLAR, META_SERIALIZER_INT),
     (META_INDEX_CAT_COLLAR, META_SERIALIZER_INT),
+    // Mob-metadata rows verified against the 1.21.1 `defineSynchedData`
+    // declaration order (`aka.a` field order through the class hierarchy).
+    // AgeableMob baby flag: boolean at 16.
+    (16, META_SERIALIZER_BOOLEAN),
+    // Mob.DATA_MOB_FLAGS / blaze charged flags: byte at 15/16.
+    (15, META_SERIALIZER_BYTE),
+    (16, META_SERIALIZER_BYTE),
+    // Slime/MagmaCube ID_SIZE and creeper DATA_SWELL_DIR / panda counters /
+    // llama strength+variant / rabbit type / tropical fish packed variant /
+    // horse packed variant / axolotl variant / parrot variant / fox type:
+    // `int` (VarInt) payloads.
+    (16, META_SERIALIZER_INT),
+    (17, META_SERIALIZER_INT),
+    (18, META_SERIALIZER_INT),
+    (19, META_SERIALIZER_INT),
+    (20, META_SERIALIZER_INT),
+    (21, META_SERIALIZER_INT),
+    // Sheep wool byte, fox flags byte, panda gene/flag bytes, goat horn and
+    // screaming booleans-as-bytes? — booleans use serializer 8; plain `byte`
+    // fields (sheep wool, fox flags, shulker peek/colour) use serializer 0.
+    (17, META_SERIALIZER_BOOLEAN),
+    (18, META_SERIALIZER_BOOLEAN),
+    (19, META_SERIALIZER_BOOLEAN),
+    (20, META_SERIALIZER_BOOLEAN),
+    (21, META_SERIALIZER_BOOLEAN),
+    (22, META_SERIALIZER_BOOLEAN),
+    // Panda main/hidden gene bytes are `byte` serializer 0 at 20/21.
+    (20, META_SERIALIZER_BYTE),
+    (21, META_SERIALIZER_BYTE),
+    // Cat lying/relax, wolf interested, axolotl playing-dead/from-bucket,
+    // creeper powered/ignited, shulker? guardian moving, llama chested,
+    // zombie-villager converting: boolean serializer 8.
+    (18, META_SERIALIZER_BOOLEAN),
+    // String variant (mooshroom) at 17.
+    (17, META_SERIALIZER_STRING),
+    // Shulker attach face `direction` at 16, peek/colour bytes at 17/18.
+    (16, META_SERIALIZER_DIRECTION),
+    (17, META_SERIALIZER_BYTE),
+    (18, META_SERIALIZER_BYTE),
+    // Guardian attack-target entity id `int` at 17.
+    (17, META_SERIALIZER_INT),
+    // Fox trusted UUIDs `optional_uuid` at 19/20; TamableAnimal owner uuid
+    // at 18; frog tongue target `optional_unsigned_int` at 18.
+    (18, META_SERIALIZER_OPTIONAL_UUID),
+    (19, META_SERIALIZER_OPTIONAL_UUID),
+    (20, META_SERIALIZER_OPTIONAL_UUID),
+    (18, META_SERIALIZER_OPTIONAL_UNSIGNED_INT),
+    // Registry-holder variants: cat 19/22? — cat variant holder at 19,
+    // wolf at 22, frog at 17, painting at 8.
+    (8, META_SERIALIZER_PAINTING_VARIANT),
+    (17, META_SERIALIZER_FROG_VARIANT),
+    (19, META_SERIALIZER_CAT_VARIANT),
+    (22, META_SERIALIZER_WOLF_VARIANT),
+    // VillagerData at villager 18 / zombie-villager 20.
+    (18, META_SERIALIZER_VILLAGER_DATA),
+    (20, META_SERIALIZER_VILLAGER_DATA),
+    // Armor-stand client flags byte at 15 and the six `rotations` poses at
+    // 16..=21.
+    (16, META_SERIALIZER_ROTATIONS),
+    (17, META_SERIALIZER_ROTATIONS),
+    (18, META_SERIALIZER_ROTATIONS),
+    (19, META_SERIALIZER_ROTATIONS),
+    (20, META_SERIALIZER_ROTATIONS),
+    (21, META_SERIALIZER_ROTATIONS),
+    // Item-frame/glow-item-frame item stack at 8 (`item_stack` serializer 7)
+    // and rotation `int` at 9.
+    (8, META_SERIALIZER_ITEM_STACK),
+    (9, META_SERIALIZER_INT),
 ];
 
 /// A complete `set_entity_data` body: the entity id, each entry's
@@ -3594,7 +3766,11 @@ impl SpawnDescriptor {
                 (0x58, frame_meta_pkt(frame)),
             ],
             Self::Mob(mob) if mob.etype == PAINTING_ENTITY_TYPE => {
-                vec![(0x01, spawn_live_painting(mob))]
+                let mut packets = vec![(0x01, spawn_live_painting(mob))];
+                // `HangingEntity`'s variant holder rides the same spawn
+                // `set_entity_data` every other mob gets.
+                packets.push((0x58, mob_spawn_meta_packet(mob)));
+                packets
             }
             Self::Mob(mob) => {
                 let mut packets = live_mob_spawn_packets(mob);
@@ -15809,14 +15985,19 @@ fn place_painting(
     // A painting has no health in the registry; one point keeps the live-entity
     // pass from reaping it as a corpse before that pass skips the zero-health
     // types outright.
-    if !insert_live_mob(
+    let Some(mob) = insert_live_mob_entity(
         PAINTING_ENTITY_TYPE,
         dim,
         (position.0, position.1, position.2, hanging_spawn_yaw(face), 0.0),
         1.0,
         None,
-    ) {
+    ) else {
         return false;
+    };
+    // `HangingEntity`'s `DATA_VARIANT` holder: the registry_data position of
+    // the chosen `painting_variant`, sent in the spawn `set_entity_data`.
+    if let Some(registry_id) = painting_variant_registry_id(variant.name) {
+        note_painting_variant(mob.eid, registry_id);
     }
     play_world_sound(
         dim,

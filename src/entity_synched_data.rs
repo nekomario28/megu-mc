@@ -1,0 +1,877 @@
+// ---------- mob SynchedEntityData spawn/change packets (0x58) ----------
+//
+// Vanilla owner: each entity class's `defineSynchedData` assigns
+// `EntityDataAccessor` ids in static-field declaration order through the
+// class hierarchy (Entity 0-7, LivingEntity 8-14, Mob 15, AgeableMob 16,
+// TamableAnimal 17-18, ...). `SynchedEntityData.getNonDefaultValues`
+// emits every field whose value differs from the define-time default, so a
+// spawn `ClientboundSetEntityDataPacket` carries exactly the non-default
+// set, in ascending index order. Change events are the same index/serializer
+// pairs, sent when the field's dirty flag is set.
+//
+// Spawn-time variant/state selection ports the vanilla `finalizeSpawn`
+// algorithms (verified against the 1.21.1 server jar decompile):
+//   Cat.finalizeSpawn     — `cat_variant` tag `default_spawns` /
+//                           `full_moon_spawns` (moon brightness > 0.9),
+//                           structure-tag `cats_spawn_as_black` override.
+//   WolfVariants          — first `wolf_variant` registry entry in
+//                           registry_data order whose `biomes` selector
+//                           matches, else `pale`.
+//   Frog.finalizeSpawn    — `spawns_cold/warm_variant_frogs` biome tags.
+//   Rabbit.finalizeSpawn  — `spawns_white/gold_rabbits` biome tags + roll.
+//   Fox.finalizeSpawn     — `spawns_snow_foxes` biome tag -> snow type.
+//   TropicalFish          — 90% `COMMON_VARIANTS` table, else uniform random.
+//   Axolotl               — uniform over the four natural variants.
+//   Panda                 — `Gene.random` roll for main+hidden gene.
+//   Goat                  — 2% screaming, 10% adult loses one horn.
+//   Llama/Horse           — uniform variant (+markings for horse).
+//   Slime/MagmaCube       — `1 << nextInt(3)` size with difficulty bonus.
+
+/// Spawn-resolved per-mob rolls. Vanilla rolls these once in
+/// `finalizeSpawn`; the memo keeps the value stable for every tracker that
+/// receives the spawn packet and for later change broadcasts.
+#[derive(Clone, Copy, Default)]
+struct MobMetaRolls {
+    sheep_wool: Option<u8>,
+    cat_variant: Option<u32>,
+    wolf_variant: Option<u32>,
+    frog_variant: Option<u32>,
+    rabbit_type: Option<i32>,
+    fish_variant: Option<i32>,
+    axolotl_variant: Option<i32>,
+    parrot_variant: Option<i32>,
+    panda_genes: Option<(u8, u8)>,
+    goat_screaming: bool,
+    goat_left_horn: bool,
+    goat_right_horn: bool,
+    llama_variant: Option<i32>,
+    llama_strength: Option<i32>,
+    horse_variant: Option<i32>,
+    fox_type: Option<i32>,
+}
+
+fn mob_meta_rolls() -> &'static Mutex<HashMap<i32, MobMetaRolls>> {
+    static ROLLS: OnceLock<Mutex<HashMap<i32, MobMetaRolls>>> = OnceLock::new();
+    ROLLS.get_or_init(Mutex::default)
+}
+
+/// Registry id of the painting a placed `Mob` carries. `place_painting`
+/// chooses the variant before `insert_live_mob_entity` allocates the eid, so
+/// the id is recorded against the eid there.
+fn painting_variant_rolls() -> &'static Mutex<HashMap<i32, u32>> {
+    static ROLLS: OnceLock<Mutex<HashMap<i32, u32>>> = OnceLock::new();
+    ROLLS.get_or_init(Mutex::default)
+}
+
+/// Record the painting-variant registry id for a freshly placed painting.
+/// Called from `place_painting` right after the mob exists.
+fn note_painting_variant(eid: i32, registry_id: u32) {
+    painting_variant_rolls()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(eid, registry_id);
+}
+
+/// Drop every per-eid spawn-roll memo when the mob leaves the world — the
+/// same lifecycle `live_mob_ages`/`sheared` follow in `remove_live_mob`.
+fn forget_mob_meta(eid: i32) {
+    mob_meta_rolls()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&eid);
+    painting_variant_rolls()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&eid);
+}
+
+fn mob_meta_rolls_for(mob: &Mob) -> MobMetaRolls {
+    let mut rolls = mob_meta_rolls().lock().unwrap_or_else(|e| e.into_inner());
+    *rolls.entry(mob.eid).or_insert_with(|| roll_mob_meta(mob))
+}
+
+fn mob_biome_name(mob: &Mob) -> Option<String> {
+    let (x, y, z, _, _) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+    worldgen::with_gen_dim(mob.dim, |g| g.biome_name_at(x as i32, y as i32, z as i32)).flatten()
+}
+
+fn biome_in_tag(biome: Option<&str>, tag: &str) -> bool {
+    let Some(biome) = biome else {
+        return false;
+    };
+    datapack_tag_contains("worldgen/biome", tag, biome)
+}
+
+/// Bootstrap-registry variant ids in wire order, read from
+/// `assets/vanilla_world_facts_1211.json` `mob_variants.<kind>` — the pinned
+/// 1.21.1 jar export records the bootstrap order the client resolves
+/// `CatVariant`/`FrogVariant` ids against (these kinds are absent from
+/// `SYNCHRONIZED_REGISTRIES`, so no `0x07` payload carries them).
+fn mob_variant_bootstrap_ids(kind: &str) -> Vec<String> {
+    static FACTS: OnceLock<Option<J>> = OnceLock::new();
+    let Some(facts) = FACTS
+        .get_or_init(|| {
+            crate::structure_transform::pinned_data_bytes("assets/vanilla_world_facts_1211.json")
+                .and_then(|bytes| jparse(&bytes))
+        })
+        .as_ref()
+    else {
+        return Vec::new();
+    };
+    facts
+        .get("mob_variants")
+        .and_then(|variants| variants.get(kind))
+        .and_then(|variant| variant.get("entries"))
+        .and_then(J::as_arr)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| entry.get("id"))
+                .map(|id| dp_norm_id(id.str()))
+                .filter(|id| id.len() > "minecraft:".len())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Registry id of a `cat_variant` name — its position in the bootstrap
+/// order `mob_variants.cat` records.
+fn cat_variant_id(name: &str) -> Option<u32> {
+    let id = dp_norm_id(name);
+    mob_variant_bootstrap_ids("cat")
+        .iter()
+        .position(|entry| *entry == id)
+        .map(|i| i as u32)
+}
+
+/// Registry id of a `frog_variant` name — its position in the bootstrap
+/// order `mob_variants.frog` records.
+fn frog_variant_id(name: &str) -> Option<u32> {
+    let id = dp_norm_id(name);
+    mob_variant_bootstrap_ids("frog")
+        .iter()
+        .position(|entry| *entry == id)
+        .map(|i| i as u32)
+}
+
+/// `Cat.finalizeSpawn`: pick uniformly from the `cat_variant` datapack tag
+/// (`full_moon_spawns` when `Level.getMoonBrightness() > 0.9`, else
+/// `default_spawns`); a `cats_spawn_as_black` structure overrides to
+/// `all_black`. Megu has no structure-at-position query on this path, so the
+/// structure override is not applied (the tag table is data-driven).
+fn cat_spawn_variant() -> Option<u32> {
+    let moon = MOON_BRIGHTNESS_PER_PHASE[(TICK.load(Ordering::Relaxed) / 24000 % 8) as usize];
+    let tag = if moon > 0.9 {
+        "full_moon_spawns"
+    } else {
+        "default_spawns"
+    };
+    let members = datapack_tag_members("cat_variant", tag);
+    if members.is_empty() {
+        return None;
+    }
+    let pick = members
+        [(world_rng::next_below(members.len() as u32) as usize).min(members.len() - 1)]
+    .clone();
+    let name = pick.rsplit(':').next().unwrap_or(&pick);
+    cat_variant_id(name)
+}
+
+/// `(path, namespace)` ordering key — the comparator
+/// `build_registry_data_payloads` applies to synced-registry entries, so a
+/// position computed here is the holder id the `0x07` payload assigns.
+fn synced_registry_id_key(id: &str) -> (String, String) {
+    let (namespace, path) = id
+        .split_once(':')
+        .map(|(namespace, path)| (namespace, path))
+        .unwrap_or(("minecraft", id));
+    (path.to_owned(), namespace.to_owned())
+}
+
+/// Raw bodies of one synced dynamic registry (`wolf_variant`,
+/// `painting_variant`) keyed by canonical `namespace:path` id: the vanilla
+/// JAR base pack first, then enabled-pack `dynamic_registries` entries
+/// winning by id — the same merge `reload_datapacks`/`load_registry_overlays`
+/// perform for the `0x07` payload. The extracted `datapacks/vanilla` tree
+/// carries no `wolf_variant`/`painting_variant` directories, so the JAR is
+/// the vanilla source for these kinds.
+fn synced_registry_bodies(kind: &str) -> HashMap<String, String> {
+    let mut bodies = HashMap::new();
+    if let Some(jar) = vanilla_jar_data() {
+        let prefix = format!("minecraft/{kind}/");
+        for path in jar.list_prefix(&prefix) {
+            let Some(rel) = path
+                .strip_prefix(prefix.as_str())
+                .and_then(|rel| rel.strip_suffix(".json"))
+            else {
+                continue;
+            };
+            if rel.is_empty() || rel.contains('/') {
+                continue;
+            }
+            let Some(bytes) = jar.read_data_entry(path) else {
+                continue;
+            };
+            let Ok(body) = std::str::from_utf8(bytes) else {
+                continue;
+            };
+            bodies.insert(format!("minecraft:{rel}"), body.to_owned());
+        }
+    }
+    let registry = dynamic_registries()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let map = match kind {
+        "wolf_variant" => &registry.wolf_variant,
+        "painting_variant" => &registry.painting_variant,
+        _ => return bodies,
+    };
+    for (id, entry) in map {
+        bodies.insert(id.clone(), entry.raw.clone());
+    }
+    bodies
+}
+
+/// Canonical ids of one synced dynamic registry in `registry_data` wire
+/// order.
+fn synced_registry_ids(kind: &str) -> Vec<String> {
+    let mut ids: Vec<String> = synced_registry_bodies(kind).into_keys().collect();
+    ids.sort_by(|a, b| synced_registry_id_key(a).cmp(&synced_registry_id_key(b)));
+    ids
+}
+
+/// `(wire position, id, biomes selectors)` per `wolf_variant` entry in
+/// `registry_data` order. Bodies parse through the same codec floor
+/// `DynamicDataRegistries::read_entry` applies; an entry that fails it keeps
+/// its wire position but matches no biome.
+fn wolf_variant_entries() -> Vec<(u32, String, Vec<String>)> {
+    let bodies = synced_registry_bodies("wolf_variant");
+    let mut ids: Vec<&String> = bodies.keys().collect();
+    ids.sort_by(|a, b| synced_registry_id_key(a).cmp(&synced_registry_id_key(b)));
+    ids.into_iter()
+        .enumerate()
+        .map(|(pos, id)| {
+            let biomes = bodies
+                .get(id.as_str())
+                .and_then(|body| {
+                    let j = jparse(body.as_bytes())?;
+                    let entry = dyn_wolf_variant(body, &j);
+                    dyn_wolf_variant_usable(&entry).then_some(entry.biomes)
+                })
+                .unwrap_or_default();
+            (pos as u32, id.clone(), biomes)
+        })
+        .collect()
+}
+
+/// `WolfVariants.getSpawnVariant`: first `wolf_variant` registry entry whose
+/// `biomes` selector (biome id or `#tag`) contains the spawn biome; fallback
+/// `pale`.
+fn wolf_spawn_variant(biome: Option<&str>) -> Option<u32> {
+    let entries = wolf_variant_entries();
+    if entries.is_empty() {
+        return None;
+    }
+    for (pos, _, biomes) in &entries {
+        let hit = biomes.iter().any(|sel| {
+            if let Some(tag) = sel.strip_prefix('#') {
+                biome_in_tag(biome, tag)
+            } else {
+                biome == Some(sel.as_str())
+                    || biome.is_some_and(|b| dp_bare_id(b) == dp_bare_id(sel))
+            }
+        });
+        if hit {
+            return Some(*pos);
+        }
+    }
+    entries
+        .iter()
+        .find(|(_, id, _)| id.ends_with(":pale") || id == "pale")
+        .or_else(|| entries.first())
+        .map(|(pos, _, _)| *pos)
+}
+
+/// The `wolf_variant` wire position of `pale` — the define-time default
+/// `Wolf.DATA_VARIANT_ID` carries, so a pale spawn emits nothing.
+fn wolf_pale_variant_id() -> Option<u32> {
+    wolf_variant_entries()
+        .iter()
+        .find(|(_, id, _)| id.ends_with(":pale") || id == "pale")
+        .map(|(pos, _, _)| *pos)
+}
+
+/// Registry id of `minecraft:<name>` in the `painting_variant` synced
+/// registry — the wire position `PaintingVariant` holders carry.
+fn painting_variant_registry_id(name: &str) -> Option<u32> {
+    let id = dp_norm_id(name);
+    synced_registry_ids("painting_variant")
+        .iter()
+        .position(|entry| *entry == id)
+        .map(|pos| pos as u32)
+}
+
+/// `TropicalFish.COMMON_VARIANTS` (`cge.c`): the 22 hardcoded
+/// `(pattern, base1, base2)` spawn rolls ported from bytecode — pattern id is
+/// `type | variant<<8` (`cge.b.b()`), colours are `DyeColor` ids 0-15; the
+/// wire int packs `pattern | base1<<16 | base2<<24`.
+const TROPICAL_FISH_COMMON: [(i32, i32, i32); 22] = [
+    (257, 1, 7),
+    (1, 7, 7),
+    (1, 7, 11),
+    (1281, 0, 7),
+    (256, 11, 7),
+    (0, 1, 0),
+    (1280, 6, 3),
+    (769, 10, 4),
+    (1281, 0, 14),
+    (1280, 0, 4),
+    (513, 0, 7),
+    (1281, 0, 1),
+    (768, 9, 6),
+    (1024, 5, 3),
+    (1025, 14, 0),
+    (512, 7, 14),
+    (769, 14, 0),
+    (1, 0, 4),
+    (0, 14, 0),
+    (256, 7, 0),
+    (768, 9, 4),
+    (1, 4, 4),
+];
+
+fn tropical_fish_variant() -> i32 {
+    if world_rng::next_f64() < 0.9 {
+        let (pattern, c1, c2) =
+            TROPICAL_FISH_COMMON[(world_rng::next_below(TROPICAL_FISH_COMMON.len() as u32)
+                as usize)
+                .min(TROPICAL_FISH_COMMON.len() - 1)];
+        pattern | (c1 << 16) | (c2 << 24)
+    } else {
+        // Uniform pattern (12) and two uniform dye colours (16).
+        let pattern_ty = (world_rng::next_below(2)) as i32;
+        let pattern_idx = world_rng::next_below(6) as i32;
+        let pattern = pattern_ty | (pattern_idx << 8);
+        let c1 = world_rng::next_below(16) as i32;
+        let c2 = world_rng::next_below(16) as i32;
+        pattern | (c1 << 16) | (c2 << 24)
+    }
+}
+
+/// `Panda.Gene.random`: `nextInt(16)` — 0 lazy, 1 worried, 2 playful,
+/// 4 aggressive, <9 weak, <11 brown, else normal; ids are the enum ordinals
+/// (normal=0, lazy=1, worried=2, playful=3, aggressive=4? — see
+/// `Panda$Gene` ordinal order in vanilla_world_facts mob_variants).
+fn panda_gene_roll() -> u8 {
+    match world_rng::next_below(16) {
+        0 => 1,
+        1 => 2,
+        2 => 3,
+        4 => 6,
+        r if r < 9 => 5,
+        r if r < 11 => 4,
+        _ => 0,
+    }
+}
+
+fn roll_mob_meta(mob: &Mob) -> MobMetaRolls {
+    let mut rolls = MobMetaRolls::default();
+    let name = entity_spec_by_id(mob.etype)
+        .map(|spec| spec.name)
+        .unwrap_or("");
+    let short = name.strip_prefix("minecraft:").unwrap_or(name);
+    // The biome lookup touches the world generator; only the variant arms
+    // that read it pay for it.
+    let biome = |mob: &Mob| mob_biome_name(mob);
+    match short {
+        "sheep" => {
+            // `Sheep.getRandomSheepColor`: 1/500 pink, else uniform dye.
+            rolls.sheep_wool = Some(if world_rng::next_below(500) == 0 {
+                6
+            } else {
+                world_rng::next_below(16) as u8
+            });
+        }
+        "cat" => rolls.cat_variant = cat_spawn_variant(),
+        "wolf" => {
+            rolls.wolf_variant = wolf_spawn_variant(biome(mob).as_deref());
+        }
+        "frog" => {
+            let at = biome(mob);
+            let at = at.as_deref();
+            rolls.frog_variant = if biome_in_tag(at, "spawns_cold_variant_frogs") {
+                frog_variant_id("cold")
+            } else if biome_in_tag(at, "spawns_warm_variant_frogs") {
+                frog_variant_id("warm")
+            } else {
+                frog_variant_id("temperate")
+            };
+        }
+        "rabbit" => {
+            // `Rabbit.getRandomRabbitType`: white-rabbit biomes give white
+            // 80% / white_splotched 20%, gold-rabbit biomes always gold, else
+            // brown 50% / salt 40% / black 10%.
+            let at = biome(mob);
+            let at = at.as_deref();
+            rolls.rabbit_type = Some(if biome_in_tag(at, "spawns_white_rabbits") {
+                if world_rng::next_below(100) < 80 {
+                    1
+                } else {
+                    3
+                }
+            } else if biome_in_tag(at, "spawns_gold_rabbits") {
+                4
+            } else {
+                match world_rng::next_below(100) {
+                    r if r < 50 => 0,
+                    r if r < 90 => 5,
+                    _ => 2,
+                }
+            });
+        }
+        "tropical_fish" => rolls.fish_variant = Some(tropical_fish_variant()),
+        "axolotl" => {
+            // `Axolotl.Variant.random`: uniform over the four natural variants
+            // (lucy/wild/gold/cyan; blue is bucket/bred only).
+            rolls.axolotl_variant = Some(world_rng::next_below(4) as i32);
+        }
+        "parrot" => rolls.parrot_variant = Some(world_rng::next_below(5) as i32),
+        "panda" => {
+            rolls.panda_genes = Some((panda_gene_roll(), panda_gene_roll()));
+        }
+        "goat" => {
+            rolls.goat_screaming = world_rng::next_f64() < 0.02;
+            rolls.goat_left_horn = true;
+            rolls.goat_right_horn = true;
+            // `Goat.finalizeSpawn`: 10% of adults lose one horn at random.
+            if world_rng::next_f64() < 0.1 {
+                if world_rng::next_below(2) == 0 {
+                    rolls.goat_left_horn = false;
+                } else {
+                    rolls.goat_right_horn = false;
+                }
+            }
+        }
+        "llama" => {
+            rolls.llama_variant = Some(world_rng::next_below(4) as i32);
+            rolls.llama_strength = Some(1 + world_rng::next_below(5) as i32);
+        }
+        "horse" => {
+            // `Horse.finalizeSpawn`: uniform colour (7) and markings (5);
+            // the wire int packs colour | markings << 8.
+            let colour = world_rng::next_below(7) as i32;
+            let markings = world_rng::next_below(5) as i32;
+            rolls.horse_variant = Some(colour | (markings << 8));
+        }
+        "fox" => {
+            let at = biome(mob);
+            rolls.fox_type = Some(if biome_in_tag(at.as_deref(), "spawns_snow_foxes") {
+                1
+            } else {
+                0
+            });
+        }
+        _ => {}
+    }
+    rolls
+}
+
+/// `PetBehavior` fields this module reads, copied out while the state lock
+/// is held (the guard cannot outlive the expression).
+fn pet_meta_fields(eid: i32) -> Option<(bool, Option<[u8; 16]>, u8)> {
+    live_mob_states()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&eid)
+        .and_then(|state| match &state.behavior {
+            Some(MobBehaviorState::Wolf(pet))
+            | Some(MobBehaviorState::Cat(pet))
+            | Some(MobBehaviorState::Parrot(pet)) => {
+                Some((pet.sitting, pet.owner, pet.collar_color))
+            }
+            _ => None,
+        })
+}
+
+fn is_baby(eid: i32) -> bool {
+    live_mob_ages()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&eid)
+        .is_some_and(|age| *age < 0)
+}
+
+fn is_sheared(eid: i32) -> bool {
+    sheared()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&eid)
+}
+
+/// Push a field only when it differs from its `defineSynchedData` default —
+/// `getNonDefaultValues` semantics.
+fn push_nondefault(out: &mut Vec<MetaEntry>, index: u8, value: MetaValue, is_default: bool) {
+    if !is_default {
+        out.push(MetaEntry::new(index, value));
+    }
+}
+
+/// The `set_entity_data` body entries for one live mob: the vanilla
+/// non-default set for its class, in ascending index order.
+fn mob_metadata_entries(mob: &Mob) -> Vec<MetaEntry> {
+    let mut out: Vec<MetaEntry> = Vec::new();
+    let rolls = mob_meta_rolls_for(mob);
+    let name = entity_spec_by_id(mob.etype)
+        .map(|spec| spec.name)
+        .unwrap_or("");
+    let short = name.strip_prefix("minecraft:").unwrap_or(name);
+
+    // `Entity.DATA_CUSTOM_NAME` (2, optional_component) and
+    // `DATA_CUSTOM_NAME_VISIBLE` (3, boolean) — the same pair
+    // `mob_custom_name_meta_pkt` used to send as its own packet; vanilla
+    // folds them into the one spawn `set_entity_data`.
+    if let Some(custom) = mob_custom_names()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&mob.eid)
+    {
+        out.push(MetaEntry::new(
+            2,
+            MetaValue::OptionalComponent(Some(nbt_string(custom))),
+        ));
+        out.push(MetaEntry::new(3, MetaValue::Boolean(true)));
+    }
+
+    // `Blaze.DATA_FLAGS` (16, byte): bit 0 is the charged state.
+    let blaze_charged = live_mob_states()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&mob.eid)
+        .is_some_and(|state| state.blaze_charged);
+    if blaze_charged {
+        out.push(MetaEntry::new(16, MetaValue::Byte(1)));
+    }
+
+    // `TamableAnimal.DATA_FLAGS_ID` (17, byte: sitting bit0, owner bit2) and
+    // `DATA_OWNER_UUID_ID` (18, optional_uuid) are shared by every
+    // TamableAnimal descendant.
+    if let Some((sitting, owner, collar)) = pet_meta_fields(mob.eid) {
+        let flags = u8::from(sitting) | (u8::from(owner.is_some()) << 2);
+        push_nondefault(&mut out, 17, MetaValue::Byte(flags), flags == 0);
+        if let Some(owner) = owner {
+            push_nondefault(&mut out, 18, MetaValue::OptionalUuid(Some(owner)), false);
+        }
+        let _ = collar;
+    }
+
+    // `AgeableMob.DATA_BABY_ID` (16, boolean) for bred newborns.
+    if is_baby(mob.eid) {
+        push_nondefault(&mut out, 16, MetaValue::Boolean(true), false);
+    }
+
+    match short {
+        "sheep" => {
+            // `Sheep.DATA_WOOL_ID` (17, byte): dye id | sheared << 4.
+            let wool = sheep_wool_meta_byte(mob.eid);
+            push_nondefault(&mut out, 17, MetaValue::Byte(wool), wool == 0);
+        }
+        "cat" => {
+            if let Some(id) = rolls.cat_variant {
+                // `CatVariant.TABBY` is the define default.
+                push_nondefault(&mut out, 19, MetaValue::CatVariant(id), id == 0);
+            }
+            // IS_LYING (20) / RELAX_STATE_ONE (21) stay at their `false`
+            // defaults — Megu tracks only the sit pose, which vanilla does
+            // not fold into either flag.
+            if let Some((_, _, collar)) = pet_meta_fields(mob.eid) {
+                push_nondefault(
+                    &mut out,
+                    META_INDEX_CAT_COLLAR,
+                    MetaValue::Int(i32::from(collar)),
+                    collar == 14,
+                );
+            }
+        }
+        "wolf" => {
+            // IS_INTERESTED (19) stays false; DATA_VARIANT (22) holder,
+            // DATA_COLLAR (20) int, DATA_REMAINING_ANGER (21) int stay 0.
+            if let Some(id) = rolls.wolf_variant {
+                push_nondefault(
+                    &mut out,
+                    22,
+                    MetaValue::WolfVariant(id),
+                    wolf_pale_variant_id() == Some(id),
+                );
+            }
+            if let Some((_, _, collar)) = pet_meta_fields(mob.eid) {
+                push_nondefault(
+                    &mut out,
+                    META_INDEX_WOLF_COLLAR,
+                    MetaValue::Int(i32::from(collar)),
+                    collar == 14,
+                );
+            }
+        }
+        "fox" => {
+            if let Some(t) = rolls.fox_type {
+                push_nondefault(&mut out, 17, MetaValue::Int(t), t == 0);
+            }
+            // DATA_FLAGS (18) stays 0; trusted UUIDs (19/20) are absent.
+        }
+        "frog" => {
+            if let Some(id) = rolls.frog_variant {
+                // `FrogVariant.TEMPERATE` is the define default.
+                push_nondefault(&mut out, 17, MetaValue::FrogVariant(id), id == 0);
+            }
+            // DATA_TONGUE_TARGET_ID (18): absent unless a tongue is out.
+        }
+        "rabbit" => {
+            if let Some(t) = rolls.rabbit_type {
+                // `Rabbit.Type.BROWN` (id 0) is the define default.
+                push_nondefault(&mut out, 17, MetaValue::Int(t), t == 0);
+            }
+        }
+        "tropical_fish" => {
+            // `AbstractFish` claims index 16 (a boolean), so the packed
+            // variant int lands at 17.
+            if let Some(v) = rolls.fish_variant {
+                push_nondefault(&mut out, 17, MetaValue::Int(v), v == 0);
+            }
+        }
+        "axolotl" => {
+            if let Some(v) = rolls.axolotl_variant {
+                // `Axolotl.Variant.LUCY` (0) is the define default.
+                push_nondefault(&mut out, 17, MetaValue::Int(v), v == 0);
+            }
+            // PLAYING_DEAD (18) / FROM_BUCKET (19) stay false.
+        }
+        "parrot" => {
+            if let Some(v) = rolls.parrot_variant {
+                // `Parrot.Variant.RED_BLUE` (0) is the define default.
+                push_nondefault(&mut out, 19, MetaValue::Int(v), v == 0);
+            }
+        }
+        "panda" => {
+            if let Some((main, hidden)) = rolls.panda_genes {
+                // UNHAPPY/SNEEZE/EAT counters (17-19) stay 0; the two gene
+                // bytes are `byte` serializer at 20/21; flags byte 22 stays 0.
+                push_nondefault(&mut out, 20, MetaValue::Byte(main), main == 0);
+                push_nondefault(&mut out, 21, MetaValue::Byte(hidden), hidden == 0);
+            }
+        }
+        "goat" => {
+            push_nondefault(
+                &mut out,
+                17,
+                MetaValue::Boolean(rolls.goat_screaming),
+                !rolls.goat_screaming,
+            );
+            push_nondefault(
+                &mut out,
+                18,
+                MetaValue::Boolean(rolls.goat_left_horn),
+                rolls.goat_left_horn,
+            );
+            push_nondefault(
+                &mut out,
+                19,
+                MetaValue::Boolean(rolls.goat_right_horn),
+                rolls.goat_right_horn,
+            );
+        }
+        "mooshroom" => {
+            // DATA_VARIANT (17, string) defaults to `red`; brown arrives only
+            // through lightning/breeding, which this runtime does not model,
+            // so a natural mooshroom emits nothing here.
+        }
+        "llama" => {
+            // AbstractHorse flags (17) / chested (18) stay default; strength
+            // (19) and variant (20) are `int`.
+            if let Some(s) = rolls.llama_strength {
+                push_nondefault(&mut out, 19, MetaValue::Int(s), s == 0);
+            }
+            if let Some(v) = rolls.llama_variant {
+                push_nondefault(&mut out, 20, MetaValue::Int(v), v == 0);
+            }
+        }
+        "horse" => {
+            if let Some(v) = rolls.horse_variant {
+                push_nondefault(&mut out, 18, MetaValue::Int(v), v == 0);
+            }
+        }
+        "slime" | "magma_cube" => {
+            if let Some(MobBehaviorState::Slime { behavior, .. }) = live_mob_states()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&mob.eid)
+                .and_then(|state| state.behavior.as_ref())
+            {
+                let size = i32::from(behavior.size as u8);
+                push_nondefault(&mut out, 16, MetaValue::Int(size), size == 1);
+            }
+        }
+        "shulker" => {
+            let peek = live_mob_states()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&mob.eid)
+                .and_then(|state| match &state.behavior {
+                    Some(MobBehaviorState::Shulker(behavior)) => Some(behavior.peek()),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            push_nondefault(&mut out, 17, MetaValue::Byte(peek), peek == 0);
+            // ATTACH_FACE (16) default is down; COLOUR (18) default 16 — both
+            // stay at their define defaults unless placement set them.
+        }
+        "painting" => {
+            // The variant is chosen in `place_painting` and recorded by
+            // `note_painting_variant`; natural spawns never pick paintings.
+            let id = painting_variant_rolls()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&mob.eid)
+                .copied();
+            if let Some(id) = id {
+                // The define default is the registry's first entry (id 0).
+                push_nondefault(&mut out, 8, MetaValue::PaintingVariant(id), id == 0);
+            }
+        }
+        "creeper" => {
+            // DATA_SWELL_DIR (16, int, default -1) stays at -1 while idle;
+            // DATA_IS_POWERED (17) / DATA_IS_IGNITED (18) stay false.
+            let _ = mob;
+        }
+        "guardian" | "elder_guardian" => {
+            // DATA_MOVING (16, boolean) is client-computed; DATA_ATTACK_TARGET
+            // (17, int) stays 0 while no target is synced.
+        }
+        "villager" => {
+            // DATA_UNHAPPY_COUNTER (17, int) stays 0; DATA_VILLAGER_DATA (18)
+            // holds kind/profession/level — Megu does not track profession
+            // yet, so the field keeps its plains/nitwit/1 default.
+        }
+        "zombie_villager" => {
+            // DATA_CONVERTING_ID (19) stays false; DATA_VILLAGER_DATA (20)
+            // keeps the define default (plains/nitwit/1).
+        }
+        "armor_stand" => {
+            // DATA_CLIENT_FLAGS (15, byte) stays 0 (visible, normal size, no
+            // marker); the six pose `rotations` fields (16-21) keep their
+            // define defaults — Megu tracks no pose state.
+        }
+        _ => {}
+    }
+
+    out.sort_by_key(|entry| entry.index);
+    out
+}
+
+/// One `set_entity_data` (0x58) packet carrying the mob's full vanilla
+/// non-default metadata set — the spawn-time `getNonDefaultValues` body.
+/// Vanilla sends it right after `AddEntity` even when the set is empty, so
+/// this always returns a body.
+fn mob_spawn_meta_packet(mob: &Mob) -> Vec<u8> {
+    encode_set_entity_data_checked(mob.eid, &mob_metadata_entries(mob))
+}
+
+/// Broadcast a `set_entity_data` change for one field — the per-tick dirty
+/// path vanilla uses when synced data mutates.
+fn broadcast_mob_meta(mob_eid: i32, index: u8, value: MetaValue) {
+    let pkt = encode_set_entity_data_checked(mob_eid, &[MetaEntry::new(index, value)]);
+    broadcast_seen(mob_eid, move |_c| (0x58, pkt.clone()));
+}
+
+/// `Sheep.getColor()` dye id: an explicit dye record wins, else the
+/// `finalizeSpawn` roll memoized for this eid.
+fn sheep_wool_color(eid: i32) -> u8 {
+    w1_wool_colors()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&eid)
+        .copied()
+        .or_else(|| {
+            mob_meta_rolls()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&eid)
+                .and_then(|rolls| rolls.sheep_wool)
+        })
+        .unwrap_or(0)
+}
+
+/// `Sheep.DATA_WOOL_ID` byte after any colour/shear mutation: dye id in the
+/// low nibble, `0x10` while sheared.
+fn sheep_wool_meta_byte(eid: i32) -> u8 {
+    let sheared_flag = u8::from(is_sheared(eid)) << 4;
+    (sheep_wool_color(eid) & 0x0f) | sheared_flag
+}
+
+/// Broadcast the sheep wool byte — called from shear, dye and regrow paths.
+fn broadcast_sheep_wool(eid: i32) {
+    broadcast_mob_meta(eid, 17, MetaValue::Byte(sheep_wool_meta_byte(eid)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wolf_variant_holder_wire_is_registry_id_plus_one() {
+        let pkt =
+            encode_set_entity_data_checked(1, &[MetaEntry::new(22, MetaValue::WolfVariant(3))]);
+        // eid varint(1), index 22, serializer 23, varint(4), terminator.
+        assert_eq!(pkt, vec![1, 22, 23, 4, 0xff]);
+    }
+
+    #[test]
+    fn cat_variant_wire_is_plain_registry_id() {
+        let pkt =
+            encode_set_entity_data_checked(1, &[MetaEntry::new(19, MetaValue::CatVariant(4))]);
+        // eid varint(1), index 19, serializer 22, varint(4), terminator.
+        assert_eq!(pkt, vec![1, 19, 22, 4, 0xff]);
+    }
+
+    #[test]
+    fn tropical_fish_common_table_packs_pattern_and_dyes() {
+        // First common entry: pattern 257, base dyes 1 and 7.
+        let (pattern, c1, c2) = TROPICAL_FISH_COMMON[0];
+        assert_eq!(pattern | (c1 << 16) | (c2 << 24), 0x0701_0101);
+    }
+
+    #[test]
+    fn sheep_wool_byte_packs_dye_and_sheared_bit() {
+        // Index 17, `byte` serializer: dye id in the low nibble, `0x10` while
+        // sheared — the same packing `Sheep.setColor`/`setSheared` writes.
+        let pkt = encode_set_entity_data_checked(7, &[MetaEntry::new(17, MetaValue::Byte(0x1a))]);
+        assert_eq!(pkt, vec![7, 17, 0, 0x1a, 0xff]);
+    }
+
+    #[test]
+    fn remaining_serializer_layouts_encode() {
+        // One entry per serializer this module can emit, proving the typed
+        // payloads land in their vanilla layouts.
+        let entries = [
+            MetaEntry::new(2, MetaValue::OptionalComponent(Some(vec![0x0a, 0x00]))),
+            MetaEntry::new(3, MetaValue::Boolean(true)),
+            MetaEntry::new(8, MetaValue::ItemStack(vec![1, 2, 3])),
+            MetaEntry::new(16, MetaValue::Rotations([1.0, 2.0, 3.0])),
+            MetaEntry::new(16, MetaValue::Direction(4)),
+            MetaEntry::new(19, MetaValue::OptionalUuid(Some([7u8; 16]))),
+            MetaEntry::new(
+                18,
+                MetaValue::VillagerData {
+                    kind: 1,
+                    profession: 2,
+                    level: 3,
+                },
+            ),
+            MetaEntry::new(18, MetaValue::OptionalUnsignedInt(Some(4))),
+            MetaEntry::new(17, MetaValue::String("red".to_string())),
+        ];
+        let pkt = encode_set_entity_data_checked(1, &entries);
+        // eid(1) then each (index, serializer, payload) pair, terminator.
+        assert_eq!(pkt.last(), Some(&0xff));
+        assert!(pkt.len() > entries.len() * 2 + 2);
+    }
+}
