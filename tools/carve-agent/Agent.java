@@ -1196,6 +1196,7 @@ public class Agent {
             if ("eim".equals(name) && System.getProperty("celchunk") != null) return instrumentCelLayers(buf);
             if ("edq".equals(name)) return instrumentFeatureOrigin(buf, "tree");
             if ("edc".equals(name) && System.getProperty("patchchunk") != null) return instrumentFeatureOrigin(buf, "patch");
+            if ("edt".equals(name) && System.getProperty("vegpatchchunk") != null) return instrumentFeatureOrigin(buf, "vegpatch");
             if ("eck".equals(name) && System.getProperty("geodechunk") != null) return instrumentFeatureOrigin(buf, "geode");
             if ("duz".equals(name)) return instrumentDimension(buf);
             if ("deg".equals(name)) return instrumentBiomes(buf);

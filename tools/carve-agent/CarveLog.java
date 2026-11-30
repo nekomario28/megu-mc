@@ -288,6 +288,24 @@ public class CarveLog {
         System.out.println("PATCH " + x + " " + y + " " + z + " feature=" + f[0] + "," + f[1]);
     }
 
+    /** `edt` (VegetationPatchFeature; `edw` inherits its `place`) origins: `-Dvegpatchchunk=` is
+     *  `*` or a `;`-separated `cx,cz` list of the *decorating* chunk. `pop=` repeats that chunk so
+     *  a line groups without a second lookup. */
+    public static void vegpatch(int x, int y, int z) {
+        String want = System.getProperty("vegpatchchunk");
+        int[] c = CHUNK.get(), f = FEAT.get();
+        if (want == null || !overworld()) return;
+        boolean ok = want.equals("*");
+        if (!ok) {
+            for (String p : want.split(";")) {
+                if (p.equals(c[0] + "," + c[1])) { ok = true; break; }
+            }
+        }
+        if (!ok) return;
+        System.out.println("VPATCH " + x + " " + y + " " + z + " feature=" + f[0] + "," + f[1]
+            + " pop=" + c[0] + "," + c[1]);
+    }
+
     static final java.util.Set<String> FEATURE_CELLS = new java.util.HashSet<>(
         java.util.Arrays.asList(System.getProperty("featurecell", "").split(";")));
     static final java.util.Set<String> RUNTIME_CELLS = new java.util.HashSet<>(
