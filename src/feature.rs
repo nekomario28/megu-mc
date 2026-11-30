@@ -3526,7 +3526,8 @@ fn spc_can_place_growth(ctx: &mut FC, reg: &BReg, pos: (i32, i32, i32)) -> bool 
     // `$$1.d()` is `above()`, and the growth branch writes at `$$7.d()` too: the cell the
     // check inspects is the growth target, not the cell below the cursor.
     let target = ctx.get(pos.0, pos.1 + 1, pos.2);
-    let water_source = reg.name_of(target) == "minecraft:water";
+    let water_source =
+        reg.name_of(target) == "minecraft:water" && reg.fluid_name(target) == "minecraft:water";
     if !reg.is_air(target) && !water_source {
         return false;
     }
@@ -7344,7 +7345,10 @@ fn gen_vein_impl<T>(
                             eprintln!("OTEST {xx} {yy} {zz} state={cur} ok={ok}");
                         }
                         if ok {
-                            ctx.set(xx, yy, zz, *st);
+                            // `OreFeature` writes straight into the section (`dvj.a`), so
+                            // unlike `WorldGenRegion.setBlock` this does not raise the live
+                            // heightmaps or file post-process marks.
+                            ctx.set_direct_section(xx, yy, zz, *st);
                             break;
                         }
                     }

@@ -859,6 +859,18 @@ impl<'a> FC<'a> {
         (self.get(x, y, z), tag)
     }
     pub(crate) fn set(&mut self, x: i32, y: i32, z: i32, st: u32) {
+        self.set_impl(x, y, z, st, true);
+    }
+
+    /// `OreFeature`'s non-scattered vein writes straight into `LevelChunkSection`
+    /// (`dvj.a(localX, localY, localZ, state, false)`), not through
+    /// `WorldGenRegion.setBlock`. The cell still lands in the feature layer, but the
+    /// owning chunk's heightmap and post-process marks do not see the write.
+    pub(crate) fn set_direct_section(&mut self, x: i32, y: i32, z: i32, st: u32) {
+        self.set_impl(x, y, z, st, false);
+    }
+
+    fn set_impl(&mut self, x: i32, y: i32, z: i32, st: u32, chunk_update: bool) {
         // Refused before anything about this write is recorded (the override map, the
         // feature heightmap tally and the writer's own later reads), because vanilla's
         // `WorldGenRegion.ensureCanWrite` drops the write and reports only a log line.
@@ -916,9 +928,11 @@ impl<'a> FC<'a> {
         // heightmap on every setBlock). This layer classifies the state, because
         // the block knowledge sits below worldgen and worldgen may not reach for it.
         let reg = breg();
-        let solid = reg.map(|r| r.is_solid(st)).unwrap_or(false);
-        let air = reg.map(|r| r.is_air(st)).unwrap_or(st == 0);
-        self.g.note_feature_write(x, y, z, solid, air);
+        if chunk_update {
+            let solid = reg.map(|r| r.is_solid(st)).unwrap_or(false);
+            let air = reg.map(|r| r.is_air(st)).unwrap_or(st == 0);
+            self.g.note_feature_write(x, y, z, solid, air);
+        }
         // `WorldGenRegion.setBlock`'s last two statements: the state that was actually
         // written is asked `hasPostProcess`, and if it answers true the *owning* chunk
         // (`getChunk(pos)`, not the chunk being generated) files the cell with
@@ -929,7 +943,10 @@ impl<'a> FC<'a> {
         // the promotion pass itself writes to a `LevelChunk` (outside this function) - a
         // mark filed by the pass would be a mark nothing consumes or a second pass over an
         // already-promoted chunk.
-        if self.g.pop_active.is_some() && reg.is_some_and(|r| r.has_post_process(st)) {
+        if chunk_update
+            && self.g.pop_active.is_some()
+            && reg.is_some_and(|r| r.has_post_process(st))
+        {
             self.shape_marks.push((x, y, z));
         }
     }

@@ -1520,6 +1520,36 @@ fn sculk_growth_density_counts_sensors_not_sculk_floor() {
 }
 
 #[test]
+fn sculk_growth_accepts_only_a_water_source_target() {
+    let reg = breg().unwrap();
+    let mut g = Gen::load(0, crate::name_to_state).unwrap();
+    for x in -1..=1 {
+        for y in 79..=81 {
+            for z in -1..=1 {
+                g.feat_write(x, y, z, 0);
+            }
+        }
+    }
+    let mut ctx = context(&mut g);
+    let water = reg.state_of("minecraft:water", None);
+    let source = reg.with_prop(water, "level", "0");
+    let flowing = reg.with_prop(water, "level", "4");
+    assert_eq!(reg.fluid_name(source), "minecraft:water");
+    assert_eq!(reg.fluid_name(flowing), "minecraft:flowing_water");
+
+    ctx.set(0, 81, 0, source);
+    assert!(
+        super::spc_can_place_growth(&mut ctx, reg, (0, 80, 0)),
+        "vanilla SculkBlock.canPlaceGrowth accepts a source target"
+    );
+    ctx.set(0, 81, 0, flowing);
+    assert!(
+        !super::spc_can_place_growth(&mut ctx, reg, (0, 80, 0)),
+        "vanilla's isSource() gate rejects flowing water"
+    );
+}
+
+#[test]
 fn sculk_regrow_restores_supported_remembered_faces() {
     let reg = breg().unwrap();
     for waterlogged in [false, true] {
@@ -3398,6 +3428,38 @@ fn ore_uses_frozen_worldgen_floor() {
         "native early-out RNG"
     );
     assert_eq!(ctx.wr.len(), 1, "vein must not run above the frozen floor");
+}
+
+/// Non-scattered `OreFeature` writes directly into `LevelChunkSection`: the block is
+/// visible to later feature reads, but the owning chunk's live heightmap tally is not.
+#[cfg(megu_vanilla_data)]
+#[test]
+fn ore_vein_writes_bypass_live_heightmap_update() {
+    let mut g = Gen::load(0, crate::name_to_state).expect("data pack");
+    let reg = breg().expect("blocks");
+    let mut ctx = context(&mut g);
+    let before = ctx.hm_oc(0, 0);
+    let stone = reg.state_of("minecraft:stone", None);
+    let targets = [(RT::True, stone)];
+    let mut rng = Xor::seed(0);
+    // A size-one sphere at a cell centre writes exactly the centre cell. The manually
+    // supplied endpoint fields are the same inputs the production `gen_ore_impl` computes
+    // before calling `gen_vein_impl`; exercising the helper here avoids the feature's
+    // unrelated frozen-floor early-out while still testing the production write path.
+    super::gen_vein_impl(
+        &mut ctx, &mut rng, 0.5, 0.5, 0.5, 0.5, 300.5, 300.5, -8, 290, -8, 16, 32, 1, 0.0,
+        &targets, false, test_rt,
+    );
+    assert_eq!(
+        ctx.get(0, 300, 0),
+        stone,
+        "the direct section write must still land in the feature layer"
+    );
+    assert_eq!(
+        ctx.hm_oc(0, 0),
+        before,
+        "OreFeature's direct section write must not update the live heightmap"
+    );
 }
 
 /// The actual patch_grass_forest origins from neighbouring chunk (-64,33).
