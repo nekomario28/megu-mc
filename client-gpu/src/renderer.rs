@@ -4757,6 +4757,8 @@ pub struct GpuRenderer {
     entity_atlas_texture: wgpu::Texture,
     /// Additive, lightmap-free entity overlay lane (`armorEntityGlint` + `eyes`).
     entity_overlay_pass: crate::entity_overlay_pass::EntityOverlayPass,
+    /// `RenderType.lightning()` lane — untextured additive bolt quads.
+    entity_fx_pass: crate::entity_fx_pass::EntityFxPass,
     /// Wall clock (seconds) the glint texture matrix scrolls on. Staged by
     /// [`Self::set_entity_overlay_clock`] every frame, never by the 20 Hz
     /// entity staging cadence.
@@ -11872,6 +11874,8 @@ impl GpuRenderer {
             &ctx.queue,
             target_format,
         );
+        let entity_fx_pass =
+            crate::entity_fx_pass::EntityFxPass::new(&ctx.device, &ctx.queue, target_format);
         Self {
             ctx,
             target_format,
@@ -12194,6 +12198,7 @@ impl GpuRenderer {
             biome_tint_strength: 0.0,
             entity_atlas_texture: entity_fallback,
             entity_overlay_pass,
+            entity_fx_pass,
             entity_overlay_clock: 0.0,
             particle_atlas_texture: particle_fallback,
             particle_atlas_frames: None,
@@ -12859,6 +12864,23 @@ impl GpuRenderer {
         } else {
             0.0
         };
+    }
+
+    /// Stage this frame's lightning-bolt quads for the
+    /// `RenderType.lightning()` lane. Called every frame beside the aux-quad
+    /// particle staging — the bolt geometry is world-space and carries its
+    /// own per-vertex colour, so it never touches the billboard stream.
+    pub fn stage_entity_fx_lightning(
+        &mut self,
+        quads: &[megu_client_mesh::entity_aux_visuals::EntityAuxQuad],
+    ) {
+        self.entity_fx_pass
+            .stage(&self.ctx.device, &self.ctx.queue, quads);
+    }
+
+    /// Lightning quads currently staged in the fx lane.
+    pub fn entity_fx_lightning_quad_count(&self) -> usize {
+        self.entity_fx_pass.quad_count()
     }
 
     /// Forward the item glint settings (`Options.glintSpeed` /
@@ -20382,6 +20404,16 @@ impl GpuRenderer {
             self.entity_overlay_clock,
             (fog_start, fog_end),
         );
+        // The lightning lane fades with the same `linear_fog_fade` span and
+        // shares the overlay lane's wall clock (it has no scroll of its own,
+        // but the uniform layout is identical).
+        self.entity_fx_pass.write_frame_uniforms(
+            &self.ctx.queue,
+            view_proj,
+            camera.position,
+            self.entity_overlay_clock,
+            (fog_start, fog_end),
+        );
     }
 
     /// Byte-compared upload of `env_ubo` — steady frames upload zero bytes.
@@ -21769,6 +21801,7 @@ impl GpuRenderer {
         // independent of the shadow receiver, so the lit-terrain path above
         // does not own them.
         self.entity_overlay_pass.encode(pass);
+        self.entity_fx_pass.encode(pass);
 
         if !self.title_panorama_active && !self.block_break_targets.is_empty() {
             self.crack_overlay_pass

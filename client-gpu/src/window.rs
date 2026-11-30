@@ -2918,6 +2918,11 @@ struct LiveEntityRenderCache {
     /// particle billboard stream. Re-staged every frame beside the flame
     /// pass because the beam phase advances on the render clock.
     entity_aux_quads: Vec<VanillaParticleQuad>,
+    /// Per-frame scratch holding lightning-bolt [`EntityAuxQuad`]s for the
+    /// `RenderType.lightning()` lane (`entity_fx_pass`). Same cadence and
+    /// clock as `entity_aux_quads` — the bolt geometry is re-emitted per
+    /// frame while the beam phase advances on the render clock.
+    entity_fx_quads: Vec<EntityAuxQuad>,
     /// Per-refresh scratch holding third-person held-item meshes for
     /// entities carrying `builtin/entity` items (shield, trident, bed,
     /// banner, conduit, decorated pot, shulker, skull), posed by
@@ -2942,6 +2947,7 @@ impl Default for LiveEntityRenderCache {
             flame_meshes: Vec::new(),
             flame_failure_reported: false,
             entity_aux_quads: Vec::new(),
+            entity_fx_quads: Vec::new(),
             held_item_meshes: Vec::new(),
         }
     }
@@ -11776,7 +11782,11 @@ impl GpuApp {
                 &planes,
                 aux_partial_tick,
                 &mut self.entity_render_cache.entity_aux_quads,
+                &mut self.entity_render_cache.entity_fx_quads,
             );
+            active
+                .renderer
+                .stage_entity_fx_lightning(&self.entity_render_cache.entity_fx_quads);
         }
         // `setupGlintTexturing` scrolls on `Util.getMillis()`, so the matrix
         // is rewritten every frame while the geometry above is only restaged
@@ -17186,10 +17196,11 @@ fn push_tactile_particle(
 }
 
 /// Vanilla `EntityRenderer` auxiliary quads — `LightningBoltRenderer`'s
-/// seeded bolt sheets and `EndCrystalRenderer`'s beam — expanded into the
-/// particle billboard stream. Their dedicated entity textures
-/// (`textures/entity/lightning.png`, `end_crystal_beam.png`) are not packed
-/// into the uploaded atlases yet, so each [`EntityAuxQuad`] becomes a
+/// seeded bolt sheets and `EndCrystalRenderer`'s beam. The bolt's
+/// `RenderType.lightning()` quads collect into `fx_out` for the dedicated
+/// untextured additive lane (`entity_fx_pass`); the beam's dedicated
+/// `entity_smooth_cutout` texture is not packed into the uploaded atlases
+/// yet, so each [`EntityAuxQuad`] becomes a
 /// [`VanillaParticleQuad`] on the soft particle sprite tinted by the quad's
 /// vertex colour; per-vertex light/colour detail beyond the first vertex is
 /// the documented loss until an aux-texture lane exists.
@@ -17199,8 +17210,10 @@ fn stage_live_entity_aux_quads(
     planes: &[[f32; 4]],
     partial_tick: f32,
     out: &mut Vec<VanillaParticleQuad>,
+    fx_out: &mut Vec<EntityAuxQuad>,
 ) {
     out.clear();
+    fx_out.clear();
     for (eid, spec, pos, _) in live.entity_render_entries() {
         if Some(eid) == live.world.camera_entity_id
             || !entity_passes_render_gate(eye, pos, spec.width, spec.height, planes)
@@ -17213,9 +17226,10 @@ fn stage_live_entity_aux_quads(
                 // `LightningBoltRenderer.render` seeds `java.util.Random`
                 // from the entity id — the wire never sends the seed, so the
                 // entity id stands in (stable per bolt, different per bolt).
-                for quad in lightning_bolt_quads(eid as u64, origin) {
-                    push_entity_aux_particle_quad(out, &quad);
-                }
+                // The quads ride the `RenderType.lightning()` lane
+                // (`entity_fx_pass`): untextured `POSITION_COLOR`,
+                // `SRC_ALPHA, ONE`, depth-writing — not the billboard stream.
+                fx_out.extend(lightning_bolt_quads(eid as u64, origin));
             }
             END_CRYSTAL_ENTITY_TYPE_ID => {
                 // `EndCrystalRenderer.renderCrystalBeams`: the beam runs from
