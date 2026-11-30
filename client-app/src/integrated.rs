@@ -151,6 +151,184 @@ impl Drop for SingleplayerServer {
     }
 }
 
+/// The `[anticheat]` anti-xray family toggles the Megu Settings
+/// Fair-Play tab owns per hosted world. Persisted in the world's own
+/// `server.toml` — the same file the integrated server reads at boot
+/// (`server_config_boot`) and re-reads on `/reload` — so the values are
+/// per-world by construction, default off, and survive restarts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorldHostAntiCheat {
+    /// `[anticheat] antixray` — hide buried ores/chests from x-ray clients.
+    pub anti_xray: bool,
+    /// `[anticheat] hide_underground` — hide deep sections as rock.
+    pub hide_underground: bool,
+    /// `[anticheat] antifullbright` — hide sealed-cave light.
+    pub anti_fullbright: bool,
+}
+
+impl WorldHostAntiCheat {
+    /// `(toml key, value)` triples in the server's `[anticheat]` table.
+    fn keys(self) -> [(&'static str, bool); 3] {
+        [
+            ("antixray", self.anti_xray),
+            ("hide_underground", self.hide_underground),
+            ("antifullbright", self.anti_fullbright),
+        ]
+    }
+}
+
+/// `true`/`false` TOML scalar (trailing `#` comments tolerated), else `None`.
+fn ac_toml_bool(text: &str) -> Option<bool> {
+    let value = text.split('#').next().unwrap_or("").trim();
+    match value {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// `key = value` line matcher: the trimmed line must start with `key`
+/// followed by optional whitespace and `=`.
+fn ac_key_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let rest = line.strip_prefix(key)?;
+    let rest = rest.trim_start();
+    rest.strip_prefix('=')
+}
+
+/// Read the world's `[anticheat]` toggles from `<world_dir>/server.toml`.
+/// Missing file or keys mean off — the server defaults.
+pub fn read_world_anticheat(world_dir: &Path) -> WorldHostAntiCheat {
+    let mut cfg = WorldHostAntiCheat::default();
+    let Ok(text) = fs::read_to_string(world_dir.join("server.toml")) else {
+        return cfg;
+    };
+    let mut in_section = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_section = trimmed.trim_start_matches('[').trim_end_matches(']') == "anticheat";
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        for (key, slot) in [
+            ("antixray", &mut cfg.anti_xray),
+            ("hide_underground", &mut cfg.hide_underground),
+            ("antifullbright", &mut cfg.anti_fullbright),
+        ] {
+            if let Some(value) = ac_key_value(trimmed, key).and_then(ac_toml_bool) {
+                *slot = value;
+            }
+        }
+    }
+    cfg
+}
+
+/// Persist the toggles into `<world_dir>/server.toml`, preserving every
+/// other line (comments, other tables, other keys). Keys absent from an
+/// existing `[anticheat]` table are appended at the end of that table;
+/// a missing table is appended at end of file. Returns `Ok(false)` when
+/// the file already matched — the caller can skip the `/reload`.
+pub fn write_world_anticheat(world_dir: &Path, cfg: &WorldHostAntiCheat) -> Result<bool, String> {
+    let path = world_dir.join("server.toml");
+    let existed = path.exists();
+    let text = if existed {
+        fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?
+    } else {
+        String::new()
+    };
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+
+    // Locate the `[anticheat]` table: header index and the index of the
+    // next table header (or EOF) that closes it.
+    let mut span: Option<(usize, usize)> = None;
+    for (i, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('[') {
+            continue;
+        }
+        let name = trimmed.trim_start_matches('[').trim_end_matches(']');
+        if name == "anticheat" {
+            let mut end = lines.len();
+            for (j, next) in lines.iter().enumerate().skip(i + 1) {
+                if next.trim_start().starts_with('[') {
+                    end = j;
+                    break;
+                }
+            }
+            span = Some((i, end));
+            break;
+        }
+    }
+
+    let wanted = cfg.keys();
+    let mut wrote = false;
+    match span {
+        Some((start, end)) => {
+            let mut found = [false; 3];
+            for i in (start + 1)..end {
+                let trimmed = lines[i].trim().to_owned();
+                for (k, (key, value)) in wanted.iter().enumerate() {
+                    if ac_key_value(&trimmed, key).is_some() {
+                        let indent = lines[i].len() - lines[i].trim_start().len();
+                        let newline = format!(
+                            "{}{} = {}",
+                            " ".repeat(indent),
+                            key,
+                            if *value { "true" } else { "false" }
+                        );
+                        if lines[i] != newline {
+                            lines[i] = newline;
+                            wrote = true;
+                        }
+                        found[k] = true;
+                    }
+                }
+            }
+            let missing: Vec<String> = wanted
+                .iter()
+                .enumerate()
+                .filter(|(k, _)| !found[*k])
+                .map(|(_, (key, value))| {
+                    format!("{key} = {}", if *value { "true" } else { "false" })
+                })
+                .collect();
+            if !missing.is_empty() {
+                for (offset, key_line) in missing.iter().enumerate() {
+                    lines.insert(end + offset, key_line.clone());
+                }
+                wrote = true;
+            }
+        }
+        None => {
+            if !existed {
+                lines.push(
+                    "# megu settings. Every key is optional; delete this file to get it back."
+                        .into(),
+                );
+                lines.push("# Environment variables (MEGU_*) override anything set here.".into());
+                lines.push(String::new());
+            }
+            lines.push("[anticheat]".to_string());
+            for (key, value) in wanted {
+                lines.push(format!("{key} = {}", if value { "true" } else { "false" }));
+            }
+            wrote = true;
+        }
+    }
+
+    if !wrote && existed {
+        return Ok(false);
+    }
+    let mut out = lines.join("\n");
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    fs::write(&path, out).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    Ok(true)
+}
+
 /// Fail-closed world-name validation: the name becomes a single path
 /// component under `<gameDir>/saves/`, so separators, traversal segments,
 /// dot names, empty strings and control characters are all rejected.
@@ -1386,5 +1564,56 @@ mod tests {
                 "world name {bad:?} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn world_anticheat_round_trips_through_server_toml() {
+        let root = std::env::temp_dir().join(format!(
+            "megu-world-ac-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let world = root.join("saves").join("Test World");
+        fs::create_dir_all(&world).unwrap();
+
+        // Missing file: all off, and writing only happens on demand.
+        assert_eq!(read_world_anticheat(&world), WorldHostAntiCheat::default());
+
+        // First write creates a minimal file the server still parses.
+        let on = WorldHostAntiCheat {
+            anti_xray: true,
+            hide_underground: true,
+            anti_fullbright: false,
+        };
+        assert!(write_world_anticheat(&world, &on).unwrap());
+        assert_eq!(read_world_anticheat(&world), on);
+        // Idempotent: identical values write nothing.
+        assert!(!write_world_anticheat(&world, &on).unwrap());
+
+        // Flip one key off; the others and unrelated content survive.
+        fs::write(
+            world.join("server.toml"),
+            "[server]\nport = 25566\n\n[anticheat]\nenabled = true\nantixray = true # keep me\n\n[other]\nx = 1\n",
+        )
+        .unwrap();
+        let off = WorldHostAntiCheat {
+            anti_xray: false,
+            hide_underground: true,
+            anti_fullbright: true,
+        };
+        assert!(write_world_anticheat(&world, &off).unwrap());
+        let text = fs::read_to_string(world.join("server.toml")).unwrap();
+        assert!(text.contains("port = 25566"));
+        assert!(text.contains("enabled = true"));
+        assert!(text.contains("[other]"));
+        assert!(text.contains("antixray = false"));
+        assert!(text.contains("hide_underground = true"));
+        assert!(text.contains("antifullbright = true"));
+        assert_eq!(read_world_anticheat(&world), off);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -348,6 +348,9 @@ const SEARCH_CATALOG: &[SettingsSearchEntry] = &[
     entry(SettingKey::FpAllowMobRadar, SettingsTab::FairPlay, "Mob Radar", "モブレーダー", &["radar", "mob", "レーダー", "mob radar"]),
     entry(SettingKey::FpPlayerRadarScope, SettingsTab::FairPlay, "Player Radar Scope", "プレイヤーレーダー範囲", &["radar", "player", "プレイヤー", "scope", "範囲"]),
     entry(SettingKey::FpAllowWaypointTeleport, SettingsTab::FairPlay, "Waypoint Teleport", "ウェイポイントテレポート", &["waypoint", "teleport", "テレポート", "ウェイポイント"]),
+    entry(SettingKey::FpHostAntiXray, SettingsTab::FairPlay, "Anti-X-Ray", "アンチX線", &["xray", "x-ray", "ore", "x線", "鉱石", "透視"]),
+    entry(SettingKey::FpHostHideUnderground, SettingsTab::FairPlay, "Hide Underground", "地下を隠す", &["cave", "underground", "洞窟", "地下", "隠す"]),
+    entry(SettingKey::FpHostAntiFullbright, SettingsTab::FairPlay, "Anti-Fullbright", "アンチフルブライト", &["fullbright", "gamma", "light", "フルブライト", "光"]),
     entry(SettingKey::Language, SettingsTab::Language, "Language", "言語", &["language", "lang", "locale", "言語", "日本語", "japanese", "english"]),
 ];
 

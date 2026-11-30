@@ -3611,6 +3611,11 @@ impl GpuApp {
         for message in startup_status {
             app.status_line(message);
         }
+        // `--quickPlaySingleplayer`: the Fair-Play tab's per-world
+        // `[anticheat]` toggles mirror the world's own `server.toml`.
+        if let Some(world) = app.active_singleplayer_world.clone() {
+            app.load_host_anticheat_for_world(&world);
+        }
         // Lane GPU-RECIPE-TUTORIAL-WIRE: feed `ui.recipe_browser.index` real
         // datapack content — `<gameDir>/mods/*.jar`, the vanilla version
         // JAR, and datapack dirs — all through the lazy ZIP index with
@@ -5346,6 +5351,9 @@ impl GpuApp {
                 {
                     self.status_line(format!("Settings save: {err}"));
                 }
+                // Per-world host toggles persist into the hosted world's
+                // own `server.toml`, not the global client settings.
+                self.sync_host_anticheat_toggles();
             }
             UiAction::StartSingleplayer => {
                 if let Err(err) = self.start_singleplayer() {
@@ -7836,9 +7844,68 @@ impl GpuApp {
         let addr = server.addr();
         self.singleplayer_server = Some(server);
         self.active_singleplayer_world = Some(world.to_owned());
+        self.load_host_anticheat_for_world(world);
         self.connect_to(addr.ip().to_string(), addr.port());
         self.maybe_start_friend_share();
         Ok(())
+    }
+
+    /// `<gameDir>/saves/<world>` for the currently hosted singleplayer
+    /// world — the directory the integrated server runs in, so its
+    /// `server.toml` is the per-world host settings file.
+    fn host_anticheat_world_dir(&self) -> Option<std::path::PathBuf> {
+        let world = self.active_singleplayer_world.as_ref()?;
+        let game_dir = self
+            .config
+            .game_dir
+            .clone()
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        integrated::world_save_dir(&game_dir, world).ok()
+    }
+
+    /// File → UI: mirror the hosted world's `[anticheat]` toggles into
+    /// the Fair-Play tab so the settings screen shows what the server
+    /// will actually boot with.
+    fn load_host_anticheat_for_world(&mut self, world: &str) {
+        let game_dir = self
+            .config
+            .game_dir
+            .clone()
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let Ok(world_dir) = integrated::world_save_dir(&game_dir, world) else {
+            return;
+        };
+        let cfg = integrated::read_world_anticheat(&world_dir);
+        let fp = &mut self.ui.settings.fair_play;
+        fp.host_anti_xray = cfg.anti_xray;
+        fp.host_hide_underground = cfg.hide_underground;
+        fp.host_anti_fullbright = cfg.anti_fullbright;
+    }
+
+    /// UI → file: write the Fair-Play tab's per-world `[anticheat]`
+    /// toggles into the hosted world's `server.toml`. A running
+    /// integrated server re-reads the file on `/reload`
+    /// (`ac_reload_quiet`), so toggles apply without a world restart;
+    /// the next launch reads them at boot either way.
+    fn sync_host_anticheat_toggles(&mut self) {
+        let Some(world_dir) = self.host_anticheat_world_dir() else {
+            return;
+        };
+        let fp = &self.ui.settings.fair_play;
+        let cfg = integrated::WorldHostAntiCheat {
+            anti_xray: fp.host_anti_xray,
+            hide_underground: fp.host_hide_underground,
+            anti_fullbright: fp.host_anti_fullbright,
+        };
+        match integrated::write_world_anticheat(&world_dir, &cfg) {
+            Ok(true) => {
+                if let Some(live) = self.live.as_mut() {
+                    live.send_chat("/reload");
+                }
+            }
+            Ok(false) => {}
+            Err(err) => self.status_line(format!("server.toml anticheat: {err}")),
+        }
     }
 
     /// Refresh the Singleplayer screen's world list from

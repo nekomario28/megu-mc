@@ -1034,6 +1034,12 @@ pub struct FairPlaySettings {
     pub allow_mob_radar: bool,
     pub player_radar_scope: PlayerRadarScope,
     pub allow_waypoint_teleport: bool,
+    /// Per-world `[anticheat]` toggles for worlds this client hosts —
+    /// session state mirrored into the world's `server.toml`, never
+    /// persisted into the global client settings.
+    pub host_anti_xray: bool,
+    pub host_hide_underground: bool,
+    pub host_anti_fullbright: bool,
 }
 
 impl Default for FairPlaySettings {
@@ -1044,6 +1050,9 @@ impl Default for FairPlaySettings {
             allow_mob_radar: true,
             player_radar_scope: PlayerRadarScope::All,
             allow_waypoint_teleport: true,
+            host_anti_xray: false,
+            host_hide_underground: false,
+            host_anti_fullbright: false,
         }
     }
 }
@@ -1627,6 +1636,9 @@ pub enum SettingKey {
     FpAllowMobRadar,
     FpPlayerRadarScope,
     FpAllowWaypointTeleport,
+    FpHostAntiXray,
+    FpHostHideUnderground,
+    FpHostAntiFullbright,
     Language,
 }
 
@@ -1779,6 +1791,15 @@ impl SettingsTransaction {
                 current.fair_play.allow_waypoint_teleport
                     == opened.fair_play.allow_waypoint_teleport
             }
+            K::FpHostAntiXray => {
+                current.fair_play.host_anti_xray == opened.fair_play.host_anti_xray
+            }
+            K::FpHostHideUnderground => {
+                current.fair_play.host_hide_underground == opened.fair_play.host_hide_underground
+            }
+            K::FpHostAntiFullbright => {
+                current.fair_play.host_anti_fullbright == opened.fair_play.host_anti_fullbright
+            }
             K::Language => current.language == opened.language && current.locale == opened.locale,
         }
     }
@@ -1913,6 +1934,13 @@ impl SettingsTransaction {
             }
             K::FpAllowWaypointTeleport => {
                 current.fair_play.allow_waypoint_teleport = opened.fair_play.allow_waypoint_teleport
+            }
+            K::FpHostAntiXray => current.fair_play.host_anti_xray = opened.fair_play.host_anti_xray,
+            K::FpHostHideUnderground => {
+                current.fair_play.host_hide_underground = opened.fair_play.host_hide_underground
+            }
+            K::FpHostAntiFullbright => {
+                current.fair_play.host_anti_fullbright = opened.fair_play.host_anti_fullbright
             }
             K::Language => {
                 current.language = opened.language;
@@ -3170,6 +3198,9 @@ pub enum WidgetId {
     FpMobRadar,
     FpRadarScope,
     FpWaypointTeleport,
+    FpAntiXray,
+    FpHideUnderground,
+    FpAntiFullbright,
     // Language tab
     LanguageChoice,
     LanguageDetectOs,
@@ -3320,6 +3351,9 @@ impl WidgetId {
                 | Self::FpMobRadar
                 | Self::FpRadarScope
                 | Self::FpWaypointTeleport
+                | Self::FpAntiXray
+                | Self::FpHideUnderground
+                | Self::FpAntiFullbright
                 | Self::LanguageChoice
                 | Self::FriendsShareMode
                 | Self::FriendSelected(_)
@@ -4847,8 +4881,8 @@ impl UiState {
                 let last = last_qol + 1 + 12;
                 top + last * step + row_h
             }
-            // Five opt-in rows, then the scope note under the last one.
-            SettingsTab::FairPlay => opt_row_bottom(3, line_row),
+            // Eight opt-in rows, then the scope note under the last one.
+            SettingsTab::FairPlay => opt_row_bottom(4, line_row),
             // `LanguageSelectScreen`'s 18px locale rows, then the Megu
             // locale cycle and the detected-locale note one row below it.
             SettingsTab::Language => {
@@ -6683,6 +6717,9 @@ impl UiState {
             WidgetId::FpWaypointTeleport => {
                 flip(&mut self.settings.fair_play.allow_waypoint_teleport)
             }
+            WidgetId::FpAntiXray => flip(&mut self.settings.fair_play.host_anti_xray),
+            WidgetId::FpHideUnderground => flip(&mut self.settings.fair_play.host_hide_underground),
+            WidgetId::FpAntiFullbright => flip(&mut self.settings.fair_play.host_anti_fullbright),
             _ => false,
         }
     }

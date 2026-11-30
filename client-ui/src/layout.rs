@@ -4367,6 +4367,36 @@ fn fairplay_tab(ctx: &mut Ctx, y0: i32) {
                 f.allow_waypoint_teleport,
             ),
         ),
+        (
+            WidgetId::FpAntiXray,
+            SettingKey::FpHostAntiXray,
+            toggle_label(
+                lang,
+                "Anti-X-Ray (hosted world)",
+                "アンチX線（ホスト）",
+                f.host_anti_xray,
+            ),
+        ),
+        (
+            WidgetId::FpHideUnderground,
+            SettingKey::FpHostHideUnderground,
+            toggle_label(
+                lang,
+                "Hide Underground (hosted world)",
+                "地下を隠す（ホスト）",
+                f.host_hide_underground,
+            ),
+        ),
+        (
+            WidgetId::FpAntiFullbright,
+            SettingKey::FpHostAntiFullbright,
+            toggle_label(
+                lang,
+                "Anti-Fullbright (hosted world)",
+                "アンチフルブライト（ホスト）",
+                f.host_anti_fullbright,
+            ),
+        ),
     ];
     // Vanilla parity rows: two 150px cells per 310px row.
     for (index, (id, key, label)) in rows.iter().enumerate() {
@@ -4379,7 +4409,7 @@ fn fairplay_tab(ctx: &mut Ctx, y0: i32) {
     // the opt-in host switches self-explanatory).
     ctx.ctext(
         ctx.w / 2,
-        opt_row_y(y0, 3) + 6,
+        opt_row_y(y0, 4) + 6,
         1,
         pal::TEXT_DIM,
         tr(
