@@ -8345,7 +8345,13 @@ fn generated_spawner_chunk_entities(dim: DimId, cx: i32, cz: i32) -> Vec<ChunkBl
             let mut bytes = crate::nbt::write_named(&crate::nbt::NbtString::text(""), tag)
                 .expect("owned spawner NBT");
             bytes.drain(1..3); // anonymous network NBT omits the root name length.
-            Some((pos, 9, bytes)) // native BuiltInRegistries.BLOCK_ENTITY_TYPE mob_spawner
+            // mob_spawner's registry id comes from the pinned table; 9 is the
+            // vanilla id the oracle anchors, kept only for a pack without it.
+            let ty = crate::block_registry::block_entity_facts()
+                .and_then(|facts| facts.type_id_of("minecraft:mob_spawner"))
+                .map(i64::from)
+                .unwrap_or(9);
+            Some((pos, ty, bytes))
         })
         .collect()
 }
@@ -19650,6 +19656,39 @@ fn underground_occlude_ceil(dim: DimId, cx: i32, cz: i32) -> Option<i32> {
     Some(occlusion_ceil_from_hmin(hmin))
 }
 
+/// Append one `BlockEntityInfo` row per cell of `states` — 4096 section-local
+/// entries in `(ly << 8) | (lz << 4) | lx` order — whose state carries a block
+/// entity. `sy` is the section's base y; the emitted tag is the pinned
+/// `getUpdateTag` answer, with the empty compound written as the single
+/// `TAG_End` byte `ClientboundLevelChunkPacketData` produces for it.
+fn be_rows_for_states(
+    facts: &crate::block_registry::BlockEntityFacts,
+    cx: i32,
+    cz: i32,
+    sy: i32,
+    states: &[u32; 4096],
+    out: &mut Vec<ChunkBlockEntity>,
+) {
+    for (idx, &st) in states.iter().enumerate() {
+        let Some((type_id, tag)) = facts.state_entry(st) else {
+            continue;
+        };
+        let nbt = match tag {
+            None => vec![0u8],
+            Some(bytes) => bytes.to_vec(),
+        };
+        out.push((
+            (
+                cx * 16 + (idx & 15) as i32,
+                sy + (idx >> 8) as i32,
+                cz * 16 + ((idx >> 4) & 15) as i32,
+            ),
+            i64::from(type_id),
+            nbt,
+        ));
+    }
+}
+
 fn chunk_data_lane(
     cx: i32,
     cz: i32,
@@ -19658,8 +19697,32 @@ fn chunk_data_lane(
     prefetch: bool,
     occluded: bool,
 ) -> Vec<u8> {
+    chunk_data_lane_inner(cx, cz, dim, gen, prefetch, occluded, None)
+}
+
+/// The `0x27` block-entity rows a section encode observed: every cell whose
+/// *sent* state sits in a `BlockEntityType.validBlocks` set contributes one
+/// `(pos, type id, update-tag NBT)` triple, exactly the `BlockEntityInfo`
+/// `ClientboundLevelChunkPacketData` writes per block entity in the chunk.
+/// Positions carrying a richer live record (signs, generated spawners, the
+/// live block-entity store) are filtered out by the caller.
+fn chunk_data_lane_inner(
+    cx: i32,
+    cz: i32,
+    dim: DimId,
+    gen: &mut GenSources,
+    prefetch: bool,
+    occluded: bool,
+    mut be_out: Option<&mut Vec<ChunkBlockEntity>>,
+) -> Vec<u8> {
     let mut data = Vec::new();
     let reg = crate::block_registry::breg();
+    // The pinned `BlockEntityType` table drives both the per-section palette
+    // probe and the per-cell emission below; absent it (an incomplete pack)
+    // the scan simply stays off, the same degradation `breg()` already has.
+    let be_facts = be_out
+        .as_ref()
+        .and_then(|_| crate::block_registry::block_entity_facts());
     let mut gen_sources_here: Vec<((i32, i32, i32), u8)> = Vec::new();
     // One short lock for this chunk's edits, then work off the copy. The section loop
     // below used to hold `world()` while it encoded 4096 cells per section, and the tick
@@ -19740,6 +19803,21 @@ fn chunk_data_lane(
     if let Some(t) = __tb_all {
         chunkprof::add(&chunkprof::BIOMES, t);
     }
+    // Sections that can hold a BE-bearing *sent* state from the overlay alone:
+    // the uniform and zero-repack paths never unpack a palette, so the terrain
+    // probe below cannot see an edit's contribution — this one pass can.
+    let mut overlay_be_secs = vec![false; sections as usize];
+    if let Some(facts) = be_facts {
+        for (&cell, &st) in &overlay {
+            if facts.state_entry(st).is_none() {
+                continue;
+            }
+            let ey = MIN_Y + (cell >> 8) as i32;
+            if let Some(idx) = section_index_dim(dim, ey & !15) {
+                overlay_be_secs[idx] = true;
+            }
+        }
+    }
     for sec in 0..sections {
         let sy = sec * 16 + min_y;
         let biomes = &cached_biomes[sec as usize];
@@ -19769,6 +19847,28 @@ fn chunk_data_lane(
             // A uniform section's wire is just its header; `single` avoids both the
             // 4096-cell stack array and the 4096-cell scan the legacy encoder would do.
             PalettedSection::single(st, false, false).write_wire(biomes, &mut data);
+            // The uniform state is the sent state of every cell, so a BE-bearing
+            // one (an `end_portal` fill, a wall of `soul_campfire`) still owes
+            // the packet one `BlockEntityInfo` per cell.
+            if let (Some(out), Some(facts)) = (be_out.as_deref_mut(), be_facts) {
+                if let Some((type_id, tag)) = facts.state_entry(st) {
+                    let nbt = match tag {
+                        None => vec![0u8],
+                        Some(bytes) => bytes.to_vec(),
+                    };
+                    for ly in 0..16i32 {
+                        for lz in 0..16i32 {
+                            for lx in 0..16i32 {
+                                out.push((
+                                    (cx * 16 + lx, sy + ly, cz * 16 + lz),
+                                    i64::from(type_id),
+                                    nbt.clone(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
         } else {
             let mut arr = [0u32; 4096];
             // One terrain pass for the section: the previous shape took the worldgen
@@ -20109,11 +20209,36 @@ fn chunk_data_lane(
             if zero_repack {
                 // Byte-identical to `section_encode_into(&arr, &biomes)` for the states
                 // `pack_section` was given, but written straight from the stored palette.
-                base.as_ref()
-                    .expect("zero_repack requires a section")
-                    .write_wire(biomes, &mut data);
+                let sec = base
+                    .as_ref()
+                    .expect("zero_repack requires a section");
+                // `arr` is never materialized on this path, so the BE scan asks
+                // the palette first and only unpacks the rare section that can
+                // hold a block entity (a stronghold chest, a sculk patch).
+                if let (Some(out), Some(facts)) = (be_out.as_deref_mut(), be_facts) {
+                    if sec.any_palette_entry(|st| facts.state_entry(st).is_some()) {
+                        let mut scan = [0u32; 4096];
+                        sec.unpack_into(&mut scan);
+                        be_rows_for_states(facts, cx, cz, sy, &scan, out);
+                    }
+                }
+                sec.write_wire(biomes, &mut data);
             } else {
                 section_encode_into(&mut data, &arr, biomes);
+                // `arr` now holds the *sent* states — overlay edits and the
+                // anti-xray filler included — so the scan sees exactly what the
+                // wire carries. The palette/overlay probes keep the 4096-cell
+                // pass off sections that cannot hold a block entity.
+                if let (Some(out), Some(facts)) = (be_out.as_deref_mut(), be_facts) {
+                    let may_have_be = !has_base
+                        || overlay_be_secs[sec as usize]
+                        || base.as_ref().is_some_and(|s| {
+                            s.any_palette_entry(|st| facts.state_entry(st).is_some())
+                        });
+                    if may_have_be {
+                        be_rows_for_states(facts, cx, cz, sy, &arr, out);
+                    }
+                }
             }
             if let Some(t) = __tl {
                 chunkprof::add(&chunkprof::ENC_SECTION, t);
@@ -20674,7 +20799,19 @@ fn build_map_chunk_lane(
     }
     p.extend_from_slice(&heightmaps_nbt_dim(&tops, &ws_tops, dim.min_y()));
     let __td = chunkprof::enabled().then(std::time::Instant::now);
-    let data = chunk_data_lane(cx, cz, dim, gen, chunk_prefetch_enabled(), occluded);
+    // The section encode reports every BE-bearing state it sent; vanilla's
+    // `ClientboundLevelChunkPacketData` owes the packet one `BlockEntityInfo`
+    // for each, worldgen placements included.
+    let mut be_cells: Vec<ChunkBlockEntity> = Vec::new();
+    let data = chunk_data_lane_inner(
+        cx,
+        cz,
+        dim,
+        gen,
+        chunk_prefetch_enabled(),
+        occluded,
+        Some(&mut be_cells),
+    );
     if let Some(t) = __td {
         chunkprof::add(&chunkprof::DATA, t);
     }
@@ -20711,7 +20848,13 @@ fn build_map_chunk_lane(
             );
             nbt_named_byte(&mut n, "is_waxed", u8::from(meta.is_waxed));
             n.push(0);
-            ((x, y, z), 7i64, n)
+            // `sign`=7 / `hanging_sign`=8 from the same pinned table; 7 is the
+            // vanilla id the oracle anchors, kept only for a pack without it.
+            let ty = crate::block_registry::block_entity_facts()
+                .and_then(|facts| facts.state_entry(block_at_dim(dim, x, y, z)))
+                .map(|(t, _)| i64::from(t))
+                .unwrap_or(7);
+            ((x, y, z), ty, n)
         })
         .collect();
     let hide_buried = anti_xray_enabled();
@@ -20720,6 +20863,25 @@ fn build_map_chunk_lane(
             .into_iter()
             .filter(|&((x, y, z), _, _)| !hide_buried || block_exposed_dim(dim, x, y, z)),
     );
+    // Every other BE-bearing state the encode saw gets the pinned fresh-entity
+    // `getUpdateTag` — unless the position already carries a richer record:
+    // the signs and generated spawners above, or a live block entity the
+    // `splice_chunk_block_entities` merge adds after this payload (containers,
+    // banners, skulls, spawners, beds...). One `BlockEntityInfo` per position,
+    // like vanilla's per-chunk block-entity map.
+    if !be_cells.is_empty() {
+        let mut claimed: HashSet<(i32, i32, i32)> =
+            be.iter().map(|&((x, y, z), _, _)| (x, y, z)).collect();
+        claimed.extend(
+            live_chunk_block_entities(dim, cx, cz)
+                .iter()
+                .map(|&((x, y, z), _, _)| (x, y, z)),
+        );
+        be.extend(be_cells.into_iter().filter(|&((x, y, z), _, _)| {
+            !claimed.contains(&(x, y, z))
+                && (!hide_buried || block_exposed_dim(dim, x, y, z))
+        }));
+    }
     // Occluded lane: stronghold chests, spawners and buried bases must not leak
     // through block-entity NBT either — everything under the ceiling is dropped.
     if let Some(ceil) = occlude_ceil_y {

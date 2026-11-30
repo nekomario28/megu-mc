@@ -9354,25 +9354,14 @@ fn push_debug_tick_sample(tick_us: u32) {
     }
 }
 
-/// `BuiltInRegistries.BLOCK_ENTITY_TYPE` ids in 1.21.1 for the twelve
-/// `live_block_entity_id` families (sign=7 and mob_spawner=9 are already
-/// pinned by `sign_entity_pkt` and `generated_spawner_chunk_entities`).
+/// `BuiltInRegistries.BLOCK_ENTITY_TYPE` ids for the `live_block_entity_id`
+/// families, read from the pinned `block_entity_facts` table — the same
+/// registry order `sign_entity_pkt` (sign=7) and
+/// `generated_spawner_chunk_entities` (mob_spawner=9) already agree with.
 fn live_block_entity_wire_id(id: &str) -> Option<i64> {
-    Some(match id {
-        "minecraft:jukebox" => 4,
-        "minecraft:beacon" => 14,
-        "minecraft:skull" => 15,
-        "minecraft:banner" => 19,
-        "minecraft:lectern" => 29,
-        "minecraft:campfire" => 32,
-        "minecraft:chiseled_bookshelf" => 38,
-        "minecraft:brushable_block" => 39,
-        "minecraft:decorated_pot" => 40,
-        "minecraft:crafter" => 41,
-        "minecraft:trial_spawner" => 42,
-        "minecraft:vault" => 43,
-        _ => return None,
-    })
+    crate::block_registry::block_entity_facts()
+        .and_then(|facts| facts.type_id_of(id))
+        .map(i64::from)
 }
 
 /// Chunk block-entity NBT is visible to clients before the container menu is
@@ -12691,7 +12680,14 @@ fn sign_entity_pkt(dim: DimId, x: i32, y: i32, z: i32) -> Vec<u8> {
     let meta = sign_meta_at(dim, x, y, z);
     let mut p = Vec::new();
     write_pos(&mut p, x, y, z);
-    write_varint(&mut p, 7); // block entity type: sign
+    // The type id comes from the same pinned `block_entity_facts` table the
+    // chunk packet reads; 7 is the vanilla `sign` registry id the oracle
+    // anchors, kept only for a pack that lacks the table.
+    let ty = crate::block_registry::block_entity_facts()
+        .and_then(|facts| facts.state_entry(block_at_dim(dim, x, y, z)))
+        .map(|(t, _)| i64::from(t))
+        .unwrap_or(7);
+    write_varint(&mut p, ty);
     p.push(10); // root compound (anonymousNbt)
     sign_side_nbt_meta(
         &mut p,

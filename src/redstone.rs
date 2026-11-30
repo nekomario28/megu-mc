@@ -1595,60 +1595,6 @@ fn rs_push_block_of(block: RsBlock) -> RsPushBlock {
     }
 }
 
-/// Blocks whose class implements `EntityBlock` (`hasBlockEntity`),
-/// extracted from the `BlockEntityType` valid-block sets.
-///
-/// DEBT (AGENTS.md exception): superseded by
-/// `assets/block_behaviour_facts_1211.json`'s `blockEntityType` column — the same
-/// `BlockEntityType` valid-block membership, read from the jar — and
-/// [`rs_push_block_of_name`] now prefers that column. The table stays only as the
-/// artifact-absent fallback; removing it is a one-line delete once the generated
-/// artifact is a hard runtime input.
-const RS_BLOCK_ENTITY_BLOCKS: &[&str] = &[
-    "acacia_hanging_sign", "acacia_sign", "acacia_wall_hanging_sign", "acacia_wall_sign",
-    "bamboo_hanging_sign", "bamboo_sign", "bamboo_wall_hanging_sign", "bamboo_wall_sign",
-    "barrel", "beacon", "bee_nest", "beehive", "bell", "birch_hanging_sign", "birch_sign",
-    "birch_wall_hanging_sign", "birch_wall_sign", "black_banner", "black_bed",
-    "black_shulker_box", "black_wall_banner", "blast_furnace", "blue_banner", "blue_bed",
-    "blue_shulker_box", "blue_wall_banner", "brewing_stand", "brown_banner", "brown_bed",
-    "brown_shulker_box", "brown_wall_banner", "calibrated_sculk_sensor", "campfire",
-    "chain_command_block", "cherry_hanging_sign", "cherry_sign", "cherry_wall_hanging_sign",
-    "cherry_wall_sign", "chest", "chiseled_bookshelf", "command_block", "comparator",
-    "conduit", "crafter", "creeper_head", "creeper_wall_head", "crimson_hanging_sign",
-    "crimson_sign", "crimson_wall_hanging_sign", "crimson_wall_sign", "cyan_banner",
-    "cyan_bed", "cyan_shulker_box", "cyan_wall_banner", "dark_oak_hanging_sign",
-    "dark_oak_sign", "dark_oak_wall_hanging_sign", "dark_oak_wall_sign", "daylight_detector",
-    "decorated_pot", "dispenser", "dragon_head", "dragon_wall_head", "dropper",
-    "enchanting_table", "end_gateway", "end_portal", "ender_chest", "furnace", "gray_banner",
-    "gray_bed", "gray_shulker_box", "gray_wall_banner", "green_banner", "green_bed",
-    "green_shulker_box", "green_wall_banner", "hopper", "jigsaw", "jukebox",
-    "jungle_hanging_sign", "jungle_sign", "jungle_wall_hanging_sign", "jungle_wall_sign",
-    "lectern", "light_blue_banner", "light_blue_bed", "light_blue_shulker_box",
-    "light_blue_wall_banner", "light_gray_banner", "light_gray_bed", "light_gray_shulker_box",
-    "light_gray_wall_banner", "lime_banner", "lime_bed", "lime_shulker_box",
-    "lime_wall_banner", "magenta_banner", "magenta_bed", "magenta_shulker_box",
-    "magenta_wall_banner", "mangrove_hanging_sign", "mangrove_sign",
-    "mangrove_wall_hanging_sign", "mangrove_wall_sign", "moving_piston", "oak_hanging_sign",
-    "oak_sign", "oak_wall_hanging_sign", "oak_wall_sign", "orange_banner", "orange_bed",
-    "orange_shulker_box", "orange_wall_banner", "piglin_head", "piglin_wall_head",
-    "pink_banner", "pink_bed", "pink_shulker_box", "pink_wall_banner", "player_head",
-    "player_wall_head", "purple_banner", "purple_bed", "purple_shulker_box",
-    "purple_wall_banner", "red_banner", "red_bed", "red_shulker_box", "red_wall_banner",
-    "repeating_command_block", "sculk_catalyst", "sculk_sensor", "sculk_shrieker",
-    "shulker_box", "skeleton_skull", "skeleton_wall_skull", "smoker", "soul_campfire",
-    "spawner", "spruce_hanging_sign", "spruce_sign", "spruce_wall_hanging_sign",
-    "spruce_wall_sign", "structure_block", "suspicious_gravel", "suspicious_sand",
-    "trapped_chest", "trial_spawner", "vault", "warped_hanging_sign", "warped_sign",
-    "warped_wall_hanging_sign", "warped_wall_sign", "white_banner", "white_bed",
-    "white_shulker_box", "white_wall_banner", "wither_skeleton_skull",
-    "wither_skeleton_wall_skull", "yellow_banner", "yellow_bed", "yellow_shulker_box",
-    "yellow_wall_banner", "zombie_head", "zombie_wall_head",
-];
-
-fn rs_registry_name_in(table: &[&str], name: &str) -> bool {
-    table.binary_search(&name).is_ok()
-}
-
 /// `PistonBaseBlock.isPushable` for a raw registry state: the block's
 /// namespaced name selects the vanilla `PushReaction`, the `EntityBlock`
 /// flag and the slime/honey glue; `hardness < 0` is the `destroySpeed == -1`
@@ -1656,12 +1602,18 @@ fn rs_registry_name_in(table: &[&str], name: &str) -> bool {
 fn rs_push_block_of_state(reg: &BReg, state: u32) -> RsPushBlock {
     let name = reg.name_of(state);
     let name = name.strip_prefix("minecraft:").unwrap_or(name);
-    rs_push_block_of_name(
+    let mut block = rs_push_block_of_name(
         name,
         reg.is_air(state),
         reg.hardness_of(state),
         reg.get_prop(state, "extended").as_deref() == Some("true"),
-    )
+    );
+    // `hasBlockEntity` is a per-state fact: `moving_piston` sits in the piston
+    // type's `validBlocks` yet its block never implements `EntityBlock`, so the
+    // name-level answer is wrong there — the state row is authoritative.
+    block.block_entity = crate::block_registry::block_entity_facts()
+        .is_some_and(|facts| facts.state_entry(state).is_some());
+    block
 }
 
 /// `PushReaction` as `assets/block_behaviour_facts_1211.json` spells it.
@@ -1707,13 +1659,12 @@ fn rs_push_block_of_name(name: &str, is_air: bool, hardness: f32, extended: bool
         unbreakable: hardness < 0.0,
         piston_base,
         extended: piston_base && extended,
-        // `hasBlockEntity` is `block.entityType != null`: the artifact's
-        // `blockEntityType` column is the `BlockEntityType` registry's own valid-block
-        // membership, so this is the jar's answer. The name table stays as the fallback
-        // for a checkout with no generated data.
-        block_entity: fact.map_or_else(
-            || rs_registry_name_in(RS_BLOCK_ENTITY_BLOCKS, name),
-            |fact| fact.block_entity_type.is_some(),
+        // `hasBlockEntity` is `block.entityType != null`: the pinned
+        // `BlockEntityType.validBlocks` facts answer it; the behaviour facts'
+        // `blockEntityType` column is the same membership from the same jar.
+        block_entity: crate::block_registry::block_entity_facts().map_or_else(
+            || fact.is_some_and(|fact| fact.block_entity_type.is_some()),
+            |facts| facts.block_has_block_entity(name),
         ),
         reaction: rs_push_reaction(fact),
         sticky: match name {
@@ -4916,6 +4867,111 @@ mod redstone_tests {
         let bedrock = rs_push_block_of_name("bedrock", false, -1.0, false);
         assert!(bedrock.unbreakable);
         assert!(!rs_piston_is_pushable(&bedrock, true, true));
+    }
+
+    /// `PistonBaseBlock.isPushable`'s `state.hasBlockEntity()` reads the same
+    /// pinned `BlockEntityType.validBlocks`/`EntityBlock` facts the chunk
+    /// packet emits — a state-level check so `moving_piston` (in `validBlocks`
+    /// but never an `EntityBlock`) does not leak the name-level answer.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn block_entity_flag_agrees_with_pinned_facts_per_state() {
+        let _guard = crate::world_guard();
+        let reg = breg().unwrap();
+        let facts = crate::block_registry::block_entity_facts()
+            .expect("block_entity_facts pack file");
+        for name in [
+            "chest",
+            "trapped_chest",
+            "ender_chest",
+            "furnace",
+            "blast_furnace",
+            "smoker",
+            "barrel",
+            "hopper",
+            "dispenser",
+            "dropper",
+            "brewing_stand",
+            "enchanting_table",
+            "beacon",
+            "jukebox",
+            "lectern",
+            "bell",
+            "campfire",
+            "soul_campfire",
+            "beehive",
+            "bee_nest",
+            "sculk_sensor",
+            "calibrated_sculk_sensor",
+            "sculk_catalyst",
+            "sculk_shrieker",
+            "decorated_pot",
+            "chiseled_bookshelf",
+            "crafter",
+            "trial_spawner",
+            "vault",
+            "conduit",
+            "red_bed",
+            "red_shulker_box",
+            "oak_sign",
+            "oak_wall_sign",
+            "oak_hanging_sign",
+            "suspicious_sand",
+            "suspicious_gravel",
+        ] {
+            let state = registered(reg, name, &[]);
+            let block = rs_push_block_of_state(reg, state);
+            assert!(
+                block.block_entity,
+                "{name}: pinned facts say this state has a block entity"
+            );
+            assert!(
+                facts.state_entry(state).is_some(),
+                "{name}: facts table must carry the same state"
+            );
+        }
+        // `PushReaction.NORMAL` + `hasBlockEntity` is immovable; `DESTROY`
+        // cells (bell, decorated_pot, ...) break instead, so only the normal
+        // containers/signs/beds pin the unpushable outcome here.
+        for name in [
+            "chest",
+            "furnace",
+            "barrel",
+            "hopper",
+            "enchanting_table",
+            "beacon",
+            "jukebox",
+            "lectern",
+            "beehive",
+            "sculk_sensor",
+            "red_bed",
+            "red_shulker_box",
+            "oak_sign",
+            "chiseled_bookshelf",
+            "crafter",
+        ] {
+            let state = registered(reg, name, &[]);
+            let block = rs_push_block_of_state(reg, state);
+            assert!(block.block_entity, "{name}");
+            assert_eq!(
+                block.reaction,
+                RsPushReaction::Normal,
+                "{name}: expected NORMAL push reaction"
+            );
+            assert!(!rs_piston_is_pushable(&block, true, true), "{name}");
+        }
+        for name in ["stone", "dirt", "oak_planks", "air", "moving_piston"] {
+            let state = registered(reg, name, &[]);
+            let block = rs_push_block_of_state(reg, state);
+            assert!(
+                !block.block_entity,
+                "{name}: pinned facts say this state has no block entity"
+            );
+            assert!(
+                facts.state_entry(state).is_none(),
+                "{name}: facts table must agree"
+            );
+        }
     }
 
     #[test]

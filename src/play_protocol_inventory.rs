@@ -279,7 +279,14 @@ fn play_c2s_set_beacon_effect(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayP
                 if let Ok(nbt) = crate::nbt::write_network_nbt(&tag) {
                     let mut pkt = Vec::new();
                     write_pos(&mut pkt, bx, by, bz);
-                    write_varint(&mut pkt, 14); // block entity type: beacon
+                    // The type id comes from the same pinned table the chunk
+                    // packet reads; 14 is the vanilla `beacon` registry id the
+                    // oracle anchors, kept only for a pack without it.
+                    let ty = crate::block_registry::block_entity_facts()
+                        .and_then(|facts| facts.state_entry(block_at_dim(bdim, bx, by, bz)))
+                        .map(|(t, _)| t)
+                        .unwrap_or(14);
+                    write_varint(&mut pkt, i64::from(ty));
                     pkt.extend_from_slice(&nbt);
                     broadcast_chunk_dim_packet(bdim, bx >> 4, bz >> 4, 0x07, &pkt);
                     held_slot_resync(&me);
