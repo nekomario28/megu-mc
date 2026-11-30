@@ -302,6 +302,37 @@ fn anvil_list(kind_items: Vec<AnvilNbt>) -> AnvilNbt {
     AnvilNbt::List(kind, kind_items)
 }
 
+/// Lower one NBT subtree into the shared [`crate::json::J`] value shape so a
+/// `level.dat` `WorldGenSettings` generator parses through the same code a
+/// `world_preset` JSON does. Numeric tags become `J::Num`; compounds/arrays
+/// recurse; tags with no JSON analogue (`End`, byte/int/long arrays) yield
+/// `J::Null`.
+fn anvil_nbt_to_j(t: &AnvilNbt) -> Option<crate::json::J> {
+    use crate::json::J;
+    Some(match t {
+        AnvilNbt::End => J::Null,
+        AnvilNbt::Byte(v) => J::Num(f64::from(*v)),
+        AnvilNbt::Short(v) => J::Num(f64::from(*v)),
+        AnvilNbt::Int(v) => J::Num(f64::from(*v)),
+        AnvilNbt::Long(v) => J::Num(*v as f64),
+        AnvilNbt::Float(v) => J::Num(f64::from(f32::from_bits(*v))),
+        AnvilNbt::Double(v) => J::Num(f64::from_bits(*v)),
+        AnvilNbt::ByteArray(_) | AnvilNbt::IntArray(_) | AnvilNbt::LongArray(_) => J::Null,
+        AnvilNbt::String(s) => J::Str(s.to_utf8().unwrap_or_default()),
+        AnvilNbt::List(_, items) => J::Arr(
+            items
+                .iter()
+                .map(anvil_nbt_to_j)
+                .collect::<Option<Vec<_>>>()?,
+        ),
+        AnvilNbt::Compound(map) => J::Obj(
+            map.iter()
+                .map(|(k, v)| Some((k.to_utf8().ok()?, anvil_nbt_to_j(v)?)))
+                .collect::<Option<Vec<_>>>()?,
+        ),
+    })
+}
+
 // ---------- bit-packed LongArray (1.16+ non-spanning layout) ----------
 //
 // Vanilla's SimpleBitStorage: `values_per_long = 64 / bits`, entries never cross
@@ -1693,6 +1724,19 @@ impl AnvilLevelDat {
             .and_then(|w| anvil_i64(w, "seed"))
             .unwrap_or(0)
     }
+    /// `WorldGenSettings.dimensions."minecraft:overworld".generator` lowered to
+    /// the shared [`crate::json::J`] shape — the same object a world preset's
+    /// `generator` field carries, so `worldgen::parse_overworld_generator`
+    /// reads an imported world's persisted generator verbatim.
+    pub(crate) fn worldgen_overworld_generator(&self) -> Option<crate::json::J> {
+        let generator = self
+            .data()
+            .get("WorldGenSettings")?
+            .get("dimensions")?
+            .get("minecraft:overworld")?
+            .get("generator")?;
+        anvil_nbt_to_j(generator)
+    }
     /// (SpawnX, SpawnY, SpawnZ, SpawnAngle).
     fn spawn(&self) -> (i32, i32, i32, f32) {
         (
@@ -1891,15 +1935,18 @@ fn anvil_level_dimensions() -> AnvilNbt {
             ("preset", anvil_s(preset)),
         ])
     };
+    // The overworld generator is the world preset's resolved choice — flat and
+    // debug presets persist their effective settings exactly like vanilla's
+    // `WorldGenSettings`; `None` (pre-init diagnostics) keeps the normal noise
+    // generator this function always wrote.
+    let overworld_generator = anvil_overworld_generator_nbt()
+        .unwrap_or_else(|| noise("minecraft:overworld", multi_noise("minecraft:overworld")));
     let mut dims = anvil_obj(&[
         (
             "minecraft:overworld",
             anvil_obj(&[
                 ("type", anvil_s("minecraft:overworld")),
-                (
-                    "generator",
-                    noise("minecraft:overworld", multi_noise("minecraft:overworld")),
-                ),
+                ("generator", overworld_generator),
             ]),
         ),
         (
@@ -2035,6 +2082,81 @@ fn anvil_custom_dim_generator_nbt(spec: &worldgen::DimensionSpec) -> AnvilNbt {
             ("type", anvil_s("minecraft:debug")),
             ("biome", anvil_s(biome)),
         ]),
+    }
+}
+
+/// The resolved overworld world preset as a level.dat `generator` compound —
+/// `worldgen::OverworldGenerator` in the same shape `parse_overworld_generator`
+/// reads back, so an export -> import round-trip restores flat layers, the
+/// fixed biome source and the debug generator verbatim. `None` before
+/// `worldgen::init_overworld` has run.
+fn anvil_overworld_generator_nbt() -> Option<AnvilNbt> {
+    use worldgen::{OverworldBiomeSource, OverworldGenerator};
+    match worldgen::overworld_generator()? {
+        OverworldGenerator::Noise {
+            settings,
+            biome_source,
+        } => {
+            let biome_source = match biome_source {
+                OverworldBiomeSource::MultiNoise(tree) => anvil_obj(&[
+                    ("type", anvil_s("minecraft:multi_noise")),
+                    ("preset", anvil_s(&format!("minecraft:{tree}"))),
+                ]),
+                OverworldBiomeSource::Fixed(biome) => anvil_obj(&[
+                    ("type", anvil_s("minecraft:fixed")),
+                    ("biome", anvil_s(&biome)),
+                ]),
+            };
+            Some(anvil_obj(&[
+                ("type", anvil_s("minecraft:noise")),
+                ("settings", anvil_s(&settings)),
+                ("biome_source", biome_source),
+            ]))
+        }
+        OverworldGenerator::Flat(flat) => {
+            let layer_nbt: Vec<AnvilNbt> = flat
+                .layers
+                .iter()
+                .enumerate()
+                .map(|(i, &(state, height))| {
+                    let name = flat
+                        .layer_blocks
+                        .get(i)
+                        .cloned()
+                        .or_else(|| breg().map(|r| r.name_of(u32::from(state)).to_string()))
+                        .unwrap_or_else(|| "minecraft:air".to_string());
+                    anvil_obj(&[
+                        ("block", anvil_s(&name)),
+                        ("height", AnvilNbt::Int(height as i32)),
+                    ])
+                })
+                .collect();
+            let mut settings = vec![
+                ("layers", anvil_list(layer_nbt)),
+                ("biome", anvil_s(&flat.biome)),
+                ("lakes", AnvilNbt::Byte(i8::from(flat.lakes))),
+                ("features", AnvilNbt::Byte(i8::from(flat.features))),
+            ];
+            if !flat.structure_overrides.is_empty() {
+                settings.push((
+                    "structure_overrides",
+                    anvil_list(
+                        flat.structure_overrides
+                            .iter()
+                            .map(|name| anvil_s(name))
+                            .collect(),
+                    ),
+                ));
+            }
+            Some(anvil_obj(&[
+                ("type", anvil_s("minecraft:flat")),
+                ("settings", anvil_obj(&settings)),
+            ]))
+        }
+        OverworldGenerator::Debug { biome, .. } => Some(anvil_obj(&[
+            ("type", anvil_s("minecraft:debug")),
+            ("biome", anvil_s(&biome)),
+        ])),
     }
 }
 

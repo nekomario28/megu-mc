@@ -3909,6 +3909,20 @@ fn save_world_into_impl(f: &mut Vec<u8>, companion_sink: Option<&mut WorldCompan
     // mod bridge holds state, so an untouched vanilla save keeps the exact
     // pre-record tail byte-for-byte.
     append_mod_bridge_trailers(f);
+    // WGS1 tucks beneath WBD1: the overworld world preset (flat layers, fixed
+    // biome source, debug generator, non-default noise settings) persists like
+    // vanilla's level.dat WorldGenSettings, and only a non-default preset emits
+    // a byte. The decoded record is the fallback for a process that saves
+    // without worldgen initialized.
+    let worldgen_record = worldgen::overworld_save_record().or_else(|| {
+        SAVED_WORLDGEN_RECORD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    });
+    if let Some(record) = worldgen_record {
+        append_worldgen_footer(f, &record);
+    }
     // WBD1 rides alongside VER1 beneath the seed trailer and, like every other
     // additive footer, is emitted only when it would say something a default
     // save does not already imply.
@@ -4372,6 +4386,72 @@ fn apply_saved_world_config(config: Option<WorldConfigSave>) {
     ALLOW_COMMANDS.store(config.allow_commands, Ordering::Relaxed);
 }
 
+// ---------- world generator record ----------
+//
+// The overworld world preset — vanilla level.dat's `WorldGenSettings` generator
+// choice (`level-type`/`generator-settings`, or an imported world's persisted
+// settings): flat layers, the fixed biome source, the debug generator and
+// non-default noise settings all persist here so a restart regenerates the
+// same world. The body is produced by `worldgen::overworld_save_record`;
+// worldgen owns the semantics and this footer only frames them. WGS1 tucks
+// beneath WBD1 — appended before it, so it sits deeper in the tail — and is
+// emitted only for a non-default preset, keeping a normal save's tail
+// byte-for-byte the pre-record layout.
+
+const WORLDGEN_MAGIC: &[u8; 4] = b"WGS1";
+
+/// The WGS1 body the last decoded save carried. `decode_world_payload` records
+/// it so a process that rewrites a save without ever running
+/// `worldgen::init_overworld` (snapshot restore, `megu-world-migrate`) still
+/// emits the generator choice instead of silently dropping it.
+static SAVED_WORLDGEN_RECORD: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
+
+/// `[schema u8][worldgen record]`, framed `[body][body size u64][WGS1]` like
+/// the other save-state footers.
+fn append_worldgen_footer(out: &mut Vec<u8>, record: &[u8]) {
+    let start = out.len();
+    out.push(1); // WGS1 schema version
+    out.extend_from_slice(record);
+    let size = (out.len() - start) as u64;
+    save_numbers!(out, size);
+    out.extend_from_slice(WORLDGEN_MAGIC);
+}
+
+/// The WGS1 record body in `payload`, if present — the worldgen-owned bytes
+/// after the schema byte. Sits beneath WBD1/WCF1/VER1 and the seed trailer.
+fn read_worldgen_footer(payload: &[u8]) -> Result<Option<&[u8]>, &'static str> {
+    let (payload, _) = strip_world_seed_footer(payload)?;
+    let (payload, _) = split_save_footer(payload, SAVE_VERSION_MAGIC)?;
+    let (payload, _) = split_save_footer(payload, WORLD_CONFIG_MAGIC)?;
+    let (payload, _) = split_save_footer(payload, WORLD_BORDER_MAGIC)?;
+    let (_, body) = split_save_footer(payload, WORLDGEN_MAGIC)?;
+    let Some(body) = body else { return Ok(None) };
+    let mut input = SaveInput(body);
+    if input.byte()? != 1 {
+        return Err("unsupported world generator footer");
+    }
+    // Everything after the schema byte is the worldgen-owned record; its own
+    // decoder validates the shape.
+    Ok(Some(input.0))
+}
+
+/// The overworld worldgen record an existing save carries, read before
+/// `worldgen::init_overworld` — the boot-time counterpart of
+/// [`load_world_seed_in`]. `Ok(None)` for a missing save or a pre-record
+/// (normal-preset) world.
+pub(crate) fn load_worldgen_save_in(
+    dir: &std::path::Path,
+) -> Result<Option<Vec<u8>>, &'static str> {
+    let path = dim_overlay_path(dir, DimId::Overworld);
+    let raw = match std::fs::read(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("failed to read world save"),
+    };
+    let payload = unwrap_world_payload(raw)?;
+    Ok(read_worldgen_footer(&payload)?.map(<[u8]>::to_vec))
+}
+
 fn append_world_seed_footer(out: &mut Vec<u8>, seed: u64) {
     out.extend_from_slice(&seed.to_be_bytes());
     out.extend_from_slice(WORLD_SEED_MAGIC);
@@ -4379,12 +4459,13 @@ fn append_world_seed_footer(out: &mut Vec<u8>, seed: u64) {
 
 fn read_world_seed_footer(payload: &[u8]) -> Result<(&[u8], Option<u64>), &'static str> {
     let (payload, seed) = strip_world_seed_footer(payload)?;
-    // The VER1 record rides just beneath the seed trailer, WCF1 beneath VER1
-    // and WBD1 beneath WCF1: peel all three too, so callers that strip the tail
-    // by hand see the same boundary a pre-record save had.
+    // The VER1 record rides just beneath the seed trailer, WCF1 beneath VER1,
+    // WBD1 beneath WCF1 and WGS1 beneath WBD1: peel all four too, so callers
+    // that strip the tail by hand see the same boundary a pre-record save had.
     let (payload, _) = split_save_footer(payload, SAVE_VERSION_MAGIC)?;
     let (payload, _) = split_save_footer(payload, WORLD_CONFIG_MAGIC)?;
     let (payload, _) = split_save_footer(payload, WORLD_BORDER_MAGIC)?;
+    let (payload, _) = split_save_footer(payload, WORLDGEN_MAGIC)?;
     Ok((payload, seed))
 }
 
@@ -6854,6 +6935,12 @@ fn decode_world_payload(payload: &[u8]) -> Result<(), &'static str> {
     // install the world's own settings — a save without the record is a
     // pre-record world and means the defaults.
     let world_config_save = read_world_config_footer(payload)?;
+    // WGS1 rides beneath WBD1: the worldgen record is already applied — boot
+    // resolved the generator from this same file before `init_overworld` — so
+    // the decode only keeps it for rewrites of this payload.
+    *SAVED_WORLDGEN_RECORD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = read_worldgen_footer(payload)?.map(<[u8]>::to_vec);
     // Footers are stripped last-written-first.
     let (payload, _) = read_world_seed_footer(payload)?;
     if let Some(border) = world_border_save {

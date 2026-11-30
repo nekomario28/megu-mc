@@ -733,6 +733,14 @@ pub(crate) fn reset_dimension_registry() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .truncate(DimId::ALL.len());
+    // The world preset is boot state too: a flat/debug fixture must not leak
+    // its `isFlat` answer or layer cells into the next test's normal world.
+    *OVERWORLD_GENERATOR
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    *OVERWORLD_NOISE_SEL
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// `j.num()` as an integer, or `None` when the field is absent or not a whole number.
@@ -1211,16 +1219,254 @@ fn register_dimension_maps(
     Ok(registered)
 }
 
-/// The generated state for one cell of a `Flat`/`Void` custom dimension, without a
-/// generator. `Noise` specs, vanilla dimensions and unregistered slots answer `None`:
-/// their `Gen` owns the answer.
-pub(crate) fn custom_dim_state(dimension: DimId, _x: i32, y: i32, _z: i32) -> Option<u32> {
-    let spec = dimension_spec(dimension)?;
-    match &spec.generator {
-        CustomGeneratorKind::Void { .. } => Some(0),
-        CustomGeneratorKind::Flat { layers, .. } => {
-            let mut top = i64::from(spec.min_y);
-            for &(state, height) in layers {
+/// The generated state for one cell of a `Flat`/`Void` custom dimension, or of a
+/// flat/debug overworld preset, without a generator. `Noise` specs, vanilla
+/// dimensions and unregistered slots answer `None`: their `Gen` owns the answer.
+pub(crate) fn custom_dim_state(dimension: DimId, x: i32, y: i32, z: i32) -> Option<u32> {
+    if let Some(spec) = dimension_spec(dimension) {
+        return match &spec.generator {
+            CustomGeneratorKind::Void { .. } => Some(0),
+            CustomGeneratorKind::Flat { layers, .. } => {
+                let mut top = i64::from(spec.min_y);
+                for &(state, height) in layers {
+                    top += i64::from(height);
+                    if i64::from(y) < top {
+                        return Some(u32::from(state));
+                    }
+                }
+                Some(0)
+            }
+            CustomGeneratorKind::Noise { .. } => None,
+        };
+    }
+    if dimension == DimId::Overworld {
+        return overworld_preset_state(x, y, z);
+    }
+    None
+}
+
+/// The uniform biome id a `Flat`/`Void` custom dimension — or a flat/debug
+/// overworld preset — reports, or `None`.
+fn custom_biome_id(dimension: DimId) -> Option<i64> {
+    if let Some(spec) = dimension_spec(dimension) {
+        return match spec.generator {
+            CustomGeneratorKind::Flat { biome_id, .. } | CustomGeneratorKind::Void { biome_id } => {
+                Some(biome_id)
+            }
+            CustomGeneratorKind::Noise { .. } => None,
+        };
+    }
+    if dimension == DimId::Overworld {
+        return overworld_preset_biome();
+    }
+    None
+}
+
+/// One 16³ section of a `Flat`/`Void` custom dimension — or of the flat/debug
+/// overworld preset — or `None` when the dimension has a real generator (vanilla
+/// or custom `Noise`) that must answer instead.
+fn custom_terrain_section(dimension: DimId, cx: i32, sy: i32, cz: i32) -> Option<Box<[u32; 4096]>> {
+    if let Some(spec) = dimension_spec(dimension) {
+        return match &spec.generator {
+            CustomGeneratorKind::Noise { .. } => None,
+            CustomGeneratorKind::Void { .. } => Some(Box::new([0; 4096])),
+            CustomGeneratorKind::Flat { layers, .. } => {
+                Some(flat_layer_section(spec.min_y, layers, sy))
+            }
+        };
+    }
+    if dimension == DimId::Overworld {
+        return overworld_preset_section(cx, sy, cz);
+    }
+    None
+}
+
+/// The layer stack of a `FlatLevelGeneratorSettings` as one chunk section:
+/// bottom-up layers from `min_y`, air above the stack.
+fn flat_layer_section(min_y: i32, layers: &[(u16, u32)], sy: i32) -> Box<[u32; 4096]> {
+    let mut arr = Box::new([0u32; 4096]);
+    let mut top = i64::from(min_y);
+    for &(state, height) in layers {
+        let bottom = top;
+        top += i64::from(height);
+        for ly in 0..16i64 {
+            let y = i64::from(sy) + ly;
+            if y >= bottom && y < top {
+                let row = ly as usize * 256;
+                arr[row..row + 256].fill(u32::from(state));
+            }
+        }
+    }
+    arr
+}
+
+/// The column surface a `Flat`/`Void` custom dimension — or the flat/debug
+/// overworld preset — reports for the light and height paths: the top of its
+/// layer stack (`min_y` for a void). `None` for anything with a real generator.
+pub(crate) fn custom_surface_height(dimension: DimId) -> Option<i32> {
+    if let Some(spec) = dimension_spec(dimension) {
+        return match &spec.generator {
+            CustomGeneratorKind::Flat { layers, .. } => Some(
+                spec.min_y
+                    .saturating_add(layers.iter().map(|(_, height)| *height as i32).sum::<i32>()),
+            ),
+            CustomGeneratorKind::Void { .. } => Some(spec.min_y),
+            CustomGeneratorKind::Noise { .. } => None,
+        };
+    }
+    if dimension == DimId::Overworld {
+        return overworld_preset_surface();
+    }
+    None
+}
+
+// ---------- overworld world preset (`level-type` / `generator-settings`) ----------
+//
+// Vanilla owner: `DedicatedServerProperties.worldDimensionData` reads
+// `level-type` into a `WorldPresets` key and `generator-settings` into a JSON
+// object; `data/<ns>/worldgen/world_preset/<path>.json` then names the
+// overworld `ChunkGenerator` (`minecraft:noise` / `minecraft:flat` /
+// `minecraft:debug`). The choice is persisted in level.dat's
+// `WorldGenSettings`; here it is the `WGS1` world-save footer plus, for an
+// imported Anvil world, that same `WorldGenSettings` compound. A noise
+// generator still loads through `Gen`; flat and debug answer from the preset
+// itself, so no `Gen` is installed and `GEN_READY` stays clear — every
+// `worldgen::enabled()` consumer keeps its no-generator path, which the
+// `custom_dim_state`/`custom_terrain_section`/`custom_surface_height`
+// overworld arms below make flat/debug-aware.
+
+/// The `biome_source` of an overworld `minecraft:noise` generator.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum OverworldBiomeSource {
+    /// `minecraft:multi_noise` over the named preset (the climate tree key is
+    /// the preset's path part).
+    MultiNoise(String),
+    /// `minecraft:fixed`: every quart answers this one biome.
+    Fixed(String),
+}
+
+/// The resolved overworld `ChunkGenerator`, reduced to what this engine loads.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum OverworldGenerator {
+    /// `minecraft:noise` over `noise_settings/<settings>` with `biome_source`.
+    Noise {
+        settings: String,
+        biome_source: OverworldBiomeSource,
+    },
+    /// `minecraft:flat` with the effective `FlatLevelGeneratorSettings`.
+    Flat(FlatOverworld),
+    /// `minecraft:debug` (`DebugLevelSource`): a barrier floor at y=60 and the
+    /// all-block-states palette grid at y=70.
+    Debug { biome: String, barrier: u32 },
+}
+
+/// `FlatLevelGeneratorSettings` for the overworld: `layers` bottom-up from the
+/// overworld `min_y`, `biome` for every quart, plus the codec fields the
+/// level.dat export and the save record carry verbatim.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FlatOverworld {
+    /// `(block state id, layer height)`, as `FlatLevelGeneratorSettings.layers`.
+    pub layers: Vec<(u16, u32)>,
+    /// The `block` strings the states were parsed from, kept for the level.dat
+    /// export and the `WGS1` record (state ids alone cannot name properties).
+    pub layer_blocks: Vec<String>,
+    /// Canonical `"namespace:path"` biome name.
+    pub biome: String,
+    pub biome_id: i64,
+    pub lakes: bool,
+    pub features: bool,
+    /// Canonical structure ids from `structure_overrides`.
+    pub structure_overrides: Vec<String>,
+}
+
+impl OverworldGenerator {
+    /// `minecraft:normal`: the world every pre-preset save was generated with.
+    /// `settings` is the canonical noise-settings key; `MultiNoise` holds the
+    /// climate-tree path part.
+    pub(crate) fn normal() -> Self {
+        OverworldGenerator::Noise {
+            settings: "minecraft:overworld".into(),
+            biome_source: OverworldBiomeSource::MultiNoise("overworld".into()),
+        }
+    }
+
+    /// Whether this is the default preset — the only answer that writes no
+    /// `WGS1` record, so old saves stay byte-identical.
+    fn is_default(&self) -> bool {
+        matches!(
+            self,
+            OverworldGenerator::Noise {
+                settings,
+                biome_source: OverworldBiomeSource::MultiNoise(tree),
+            } if settings == "minecraft:overworld" && tree == "overworld"
+        )
+    }
+}
+
+static OVERWORLD_GENERATOR: std::sync::RwLock<Option<OverworldGenerator>> =
+    std::sync::RwLock::new(None);
+
+/// The noise-settings/biome-tree override an overworld `minecraft:noise`
+/// generator needs when it is not `minecraft:overworld`/`minecraft:overworld`.
+/// `Gen::load_preset_inner` applies it to the Overworld slot only; custom
+/// dimensions keep their own presets.
+#[derive(Clone)]
+struct OverworldNoiseSel {
+    /// Canonical `"namespace:path"` `noise_settings` key.
+    settings: String,
+    /// `multi_noise_biome_tree.json` branch key (the biome_source preset path).
+    biome_tree: String,
+    /// `minecraft:fixed` biome name; `None` for `multi_noise`.
+    fixed_biome: Option<String>,
+}
+
+static OVERWORLD_NOISE_SEL: std::sync::RwLock<Option<OverworldNoiseSel>> =
+    std::sync::RwLock::new(None);
+
+/// The overworld generator the boot resolved, or `None` before
+/// [`init_overworld`] runs (and after a `MEGU_WG=old` boot, which never sets it).
+pub(crate) fn overworld_generator() -> Option<OverworldGenerator> {
+    OVERWORLD_GENERATOR
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// `level.isFlatWorld()`: a world property — the overworld generator being
+/// `minecraft:flat` — not a per-dimension one, so every dimension's spawn info
+/// answers the same byte.
+pub(crate) fn world_is_flat() -> bool {
+    matches!(overworld_generator(), Some(OverworldGenerator::Flat(_)))
+}
+
+/// `level.isDebugWorld()`: likewise a world property.
+pub(crate) fn world_is_debug() -> bool {
+    matches!(
+        overworld_generator(),
+        Some(OverworldGenerator::Debug { .. })
+    )
+}
+
+/// `(isDebug, isFlat)` for `CommonPlayerSpawnInfo`, both read off the world's
+/// level data exactly like vanilla's `PrimaryLevelData`/`DerivedLevelData`.
+pub(crate) fn world_spawn_flags() -> (bool, bool) {
+    (world_is_debug(), world_is_flat())
+}
+
+/// The flat/debug overworld cell answer, or `None` for a noise generator (whose
+/// `Gen` owns the cell). Mirrors `FlatLevelSource.fillFromNoise` /
+/// `DebugLevelSource.fillFromNoise`.
+fn overworld_preset_state(x: i32, y: i32, z: i32) -> Option<u32> {
+    match overworld_generator().as_ref()? {
+        OverworldGenerator::Noise { .. } => None,
+        OverworldGenerator::Flat(flat) => {
+            let min_y = OVERWORLD_DIMENSION_FACTS.min_y;
+            let top_y = min_y + OVERWORLD_DIMENSION_FACTS.height;
+            if y < min_y || y >= top_y {
+                return Some(0);
+            }
+            let mut top = i64::from(min_y);
+            for &(state, height) in &flat.layers {
                 top += i64::from(height);
                 if i64::from(y) < top {
                     return Some(u32::from(state));
@@ -1228,38 +1474,80 @@ pub(crate) fn custom_dim_state(dimension: DimId, _x: i32, y: i32, _z: i32) -> Op
             }
             Some(0)
         }
-        CustomGeneratorKind::Noise { .. } => None,
-    }
-}
-
-/// The uniform biome id a `Flat`/`Void` custom dimension reports, or `None`.
-fn custom_biome_id(dimension: DimId) -> Option<i64> {
-    match dimension_spec(dimension)?.generator {
-        CustomGeneratorKind::Flat { biome_id, .. } | CustomGeneratorKind::Void { biome_id } => {
-            Some(biome_id)
+        OverworldGenerator::Debug { barrier, .. } => {
+            if y == 60 {
+                return Some(*barrier);
+            }
+            if y == 70 && x > 0 && z > 0 && x % 2 != 0 && z % 2 != 0 {
+                return Some(debug_palette_state(x / 2, z / 2));
+            }
+            Some(0)
         }
-        CustomGeneratorKind::Noise { .. } => None,
     }
 }
 
-/// One 16³ section of a `Flat`/`Void` custom dimension, or `None` when the dimension
-/// has a real generator (vanilla or custom `Noise`) that must answer instead.
-fn custom_terrain_section(dimension: DimId, sy: i32) -> Option<Box<[u32; 4096]>> {
-    let spec = dimension_spec(dimension)?;
-    match &spec.generator {
-        CustomGeneratorKind::Noise { .. } => None,
-        CustomGeneratorKind::Void { .. } => Some(Box::new([0; 4096])),
-        CustomGeneratorKind::Flat { layers, .. } => {
+/// `DebugLevelSource.a(x, z)`: the all-block-states palette. `j`/`k` are
+/// `Mth.ceil(Mth.sqrt(count))` / `Mth.ceil(count / j)` over the registry's state
+/// list — float math, like the bytecode; the answer is the `abs(x*j+z)`-th
+/// state, air when out of range. Megu's state ids enumerate the same registry
+/// order, so the index is the id.
+fn debug_palette_state(hx: i32, hz: i32) -> u32 {
+    let Some(count) = breg().map(|r| r.state_count()) else {
+        return 0;
+    };
+    if count == 0 {
+        return 0;
+    }
+    let j = (count as f32).sqrt().ceil() as i64;
+    let k = ((count as f32) / j as f32).ceil() as i64;
+    if i64::from(hx) > j || i64::from(hz) > k {
+        return 0;
+    }
+    let idx = (i64::from(hx) * j + i64::from(hz)).abs();
+    u32::try_from(idx)
+        .ok()
+        .filter(|&i| i < count as u32)
+        .unwrap_or(0)
+}
+
+/// The uniform biome id a flat/debug overworld reports (`FlatLevelGeneratorSettings.biome`,
+/// or the debug codec's default holder — `minecraft:plains`).
+fn overworld_preset_biome() -> Option<i64> {
+    match overworld_generator().as_ref()? {
+        OverworldGenerator::Flat(flat) => Some(flat.biome_id),
+        OverworldGenerator::Debug { biome, .. } => Some(biome_id(biome)),
+        OverworldGenerator::Noise { .. } => None,
+    }
+}
+
+/// One chunk section of the flat/debug overworld preset.
+fn overworld_preset_section(cx: i32, sy: i32, cz: i32) -> Option<Box<[u32; 4096]>> {
+    match overworld_generator().as_ref()? {
+        OverworldGenerator::Noise { .. } => None,
+        OverworldGenerator::Flat(flat) => Some(flat_layer_section(
+            OVERWORLD_DIMENSION_FACTS.min_y,
+            &flat.layers,
+            sy,
+        )),
+        OverworldGenerator::Debug { barrier, .. } => {
             let mut arr = Box::new([0u32; 4096]);
-            let mut top = i64::from(spec.min_y);
-            for &(state, height) in layers {
-                let bottom = top;
-                top += i64::from(height);
-                for ly in 0..16i64 {
-                    let y = i64::from(sy) + ly;
-                    if y >= bottom && y < top {
-                        let row = ly as usize * 256;
-                        arr[row..row + 256].fill(u32::from(state));
+            // `DebugLevelSource.fillFromNoise`: barrier at y=60 in every column,
+            // palette-or-air at y=70, keyed on *world* x/z parity. `sy` is the
+            // section's world-Y base, like `flat_layer_section` reads it.
+            for ly in 0..16i32 {
+                let y = sy + ly;
+                if y != 60 && y != 70 {
+                    continue;
+                }
+                let row = ly as usize * 256;
+                for lz in 0..16usize {
+                    for lx in 0..16usize {
+                        let (wx, wz) = (cx * 16 + lx as i32, cz * 16 + lz as i32);
+                        arr[row + lz * 16 + lx] = if y == 60 {
+                            *barrier
+                        } else {
+                            debug_palette_state_at(wx, wz)
+                        };
                     }
                 }
             }
@@ -1268,18 +1556,415 @@ fn custom_terrain_section(dimension: DimId, sy: i32) -> Option<Box<[u32; 4096]>>
     }
 }
 
-/// The column surface a `Flat`/`Void` custom dimension reports for the light and
-/// height paths: the top of its layer stack (`min_y` for a void). `None` for anything
-/// with a real generator.
-pub(crate) fn custom_surface_height(dimension: DimId) -> Option<i32> {
-    let spec = dimension_spec(dimension)?;
-    match &spec.generator {
-        CustomGeneratorKind::Flat { layers, .. } => Some(
-            spec.min_y
-                .saturating_add(layers.iter().map(|(_, height)| *height as i32).sum::<i32>()),
-        ),
-        CustomGeneratorKind::Void { .. } => Some(spec.min_y),
-        CustomGeneratorKind::Noise { .. } => None,
+/// The y=70 palette answer for one world column (`a(x,z)` returns the barrier
+/// default `d` — air here — off the qualifying odd-positive grid).
+fn debug_palette_state_at(x: i32, z: i32) -> u32 {
+    if x <= 0 || z <= 0 || x % 2 == 0 || z % 2 == 0 {
+        return 0;
+    }
+    debug_palette_state(x / 2, z / 2)
+}
+
+/// The column surface a flat/debug overworld reports: flat is
+/// `min_y + min(world height, layer height sum)` — the first air above the
+/// stack, the same answer `custom_surface_height` gives a custom flat
+/// dimension (vanilla's `FlatLevelSource.getSpawnHeight` differs by reading
+/// `layers.size()` instead of the height sum; the heightmap-driven spawn
+/// search never consumes it). Debug's barrier floor makes 61 the surface.
+fn overworld_preset_surface() -> Option<i32> {
+    match overworld_generator().as_ref()? {
+        OverworldGenerator::Flat(flat) => {
+            let stack: i64 = flat.layers.iter().map(|&(_, h)| i64::from(h)).sum();
+            let min_y = i64::from(OVERWORLD_DIMENSION_FACTS.min_y);
+            let height = i64::from(OVERWORLD_DIMENSION_FACTS.height);
+            Some((min_y + stack.min(height)) as i32)
+        }
+        OverworldGenerator::Debug { .. } => Some(61),
+        OverworldGenerator::Noise { .. } => None,
+    }
+}
+
+/// Read one `worldgen/*` JSON through the pack-priority chain
+/// (`wg_packs` iterated in reverse so the highest-priority pack wins), with no
+/// jar fallback — the caller adds the namespace-specific fallback.
+fn wg_worldgen_json(rel: &str) -> Option<J> {
+    for pack in Gen::wg_packs().iter().rev() {
+        if let Ok(Some(body)) = pack.read(rel) {
+            return jparse(&body);
+        }
+    }
+    None
+}
+
+/// Resolve `level-type` + `generator-settings` into the overworld generator,
+/// mirroring `DedicatedServerProperties.worldDimensionData`: the level type is
+/// lowercased, the legacy `default`/`largebiomes` spellings map onto the
+/// `minecraft:` presets, an unparseable or unknown preset falls back to
+/// `minecraft:normal` with a diagnostic, and `generator-settings` only replaces
+/// the flat preset's settings object.
+pub(crate) fn resolve_overworld_generator(
+    level_type: &str,
+    generator_settings: &str,
+    res: fn(&str) -> Option<u32>,
+) -> OverworldGenerator {
+    let trimmed = level_type.trim();
+    let key = if trimmed.is_empty() {
+        "minecraft:normal".to_string()
+    } else {
+        match trimmed.to_ascii_lowercase().as_str() {
+            "default" => "minecraft:normal".to_string(),
+            "largebiomes" => "minecraft:large_biomes".to_string(),
+            other => other.to_string(),
+        }
+    };
+    let normal = OverworldGenerator::normal();
+    let Some(canonical) = canonical_key(&key) else {
+        eprintln!("[wg] Failed to parse level-type '{key}'");
+        return normal;
+    };
+    let Some((ns, path)) = canonical.split_once(':') else {
+        return normal;
+    };
+    let rel = format!("data/{ns}/worldgen/world_preset/{path}.json");
+    let preset = wg_worldgen_json(&rel).or_else(|| {
+        read_vanilla_jar_resource(&format!("{ns}/worldgen/world_preset/{path}.json"))
+            .and_then(jparse)
+    });
+    let Some(preset) = preset else {
+        eprintln!("[wg] Failed to parse level-type '{key}'");
+        return normal;
+    };
+    let Some(generator) = preset
+        .get("dimensions")
+        .and_then(|d| d.get("minecraft:overworld"))
+        .and_then(|d| d.get("generator"))
+    else {
+        eprintln!("[wg] world preset '{key}' has no overworld generator");
+        return normal;
+    };
+    let settings_override = {
+        let text = generator_settings.trim();
+        (!text.is_empty())
+            .then(|| jparse(text.as_bytes()))
+            .flatten()
+    };
+    match parse_overworld_generator(generator, settings_override.as_ref(), res) {
+        Some(gen) => gen,
+        None => {
+            eprintln!("[wg] Failed to parse level-type '{key}'");
+            normal
+        }
+    }
+}
+
+/// Parse the overworld `generator` object of a world preset (or a level.dat
+/// `WorldGenSettings` generator, which has the same shape). `settings_override`
+/// is the `generator-settings` JSON and applies only to `minecraft:flat`,
+/// exactly like vanilla.
+pub(crate) fn parse_overworld_generator(
+    generator: &J,
+    settings_override: Option<&J>,
+    res: fn(&str) -> Option<u32>,
+) -> Option<OverworldGenerator> {
+    match generator.get("type").map(J::str) {
+        Some("minecraft:noise") => {
+            let settings = canonical_key(jstring(generator, "settings")?)?;
+            let biome_source = match generator.get("biome_source") {
+                Some(bs) => match bs.get("type").map(J::str) {
+                    Some("minecraft:multi_noise") => OverworldBiomeSource::MultiNoise(
+                        canonical_key(jstring(bs, "preset")?)?
+                            .rsplit(':')
+                            .next()
+                            .unwrap_or("")
+                            .to_string(),
+                    ),
+                    Some("minecraft:fixed") => {
+                        OverworldBiomeSource::Fixed(canonical_key(jstring(bs, "biome")?)?)
+                    }
+                    _ => return None,
+                },
+                // Vanilla's noise codec defaults `biome_source` to multi_noise
+                // over `minecraft:overworld` when the field is absent.
+                None => OverworldBiomeSource::MultiNoise("overworld".into()),
+            };
+            Some(OverworldGenerator::Noise {
+                settings,
+                biome_source,
+            })
+        }
+        Some("minecraft:flat") => {
+            let settings = settings_override.or_else(|| generator.get("settings"))?;
+            parse_flat_overworld(settings, res)
+        }
+        Some("minecraft:debug") => {
+            // The codec's `biome` holder defaults to plains when absent — the
+            // bundled `debug_all_block_states` preset omits it.
+            let biome = generator
+                .get("biome")
+                .and_then(|b| canonical_key(b.str()))
+                .unwrap_or_else(|| "minecraft:plains".into());
+            Some(OverworldGenerator::Debug {
+                biome,
+                barrier: res("minecraft:barrier").unwrap_or(0),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Parse a `FlatLevelGeneratorSettings` object: `layers` bottom-up, `biome`,
+/// `lakes`/`features` flags and `structure_overrides`. Returns `None` when the
+/// codec's own validation fails — a missing/out-of-range layer `height` or a
+/// layer stack taller than the 384-block world window.
+fn parse_flat_overworld(settings: &J, res: fn(&str) -> Option<u32>) -> Option<FlatOverworld> {
+    let layers_j = settings.get("layers").and_then(J::as_arr)?;
+    let mut layers = Vec::with_capacity(layers_j.len());
+    let mut layer_blocks = Vec::with_capacity(layers_j.len());
+    let mut total_height = 0u64;
+    for layer in layers_j {
+        // `FlatLayerInfo`: `height` is `intRange(0, 384)` and `block` is a
+        // plain block id defaulting to air — a zero-height layer still counts
+        // in `layers.size()`, which `FlatLevelSource.getSpawnHeight` reads.
+        let name = jstring(layer, "block").unwrap_or("minecraft:air");
+        let height = jint(layer, "height")?;
+        if !(0..=i64::from(OVERWORLD_DIMENSION_FACTS.height)).contains(&height) {
+            return None;
+        }
+        let state = flat_layer_state(name, res).filter(|&s| s <= u32::from(u16::MAX))?;
+        total_height += height as u64;
+        layers.push((state as u16, height as u32));
+        layer_blocks.push(name.to_string());
+    }
+    // `FlatLevelGeneratorSettings` refuses a stack taller than the world window
+    // (`dwy.c` = 384 in the codec's `a()` sum check).
+    if total_height > u64::from(OVERWORLD_DIMENSION_FACTS.height) {
+        return None;
+    }
+    let biome = settings
+        .get("biome")
+        .and_then(|b| canonical_key(b.str()))
+        .unwrap_or_else(|| "minecraft:plains".into());
+    let structure_overrides = settings
+        .get("structure_overrides")
+        .and_then(J::as_arr)
+        .map(|list| list.iter().filter_map(|s| canonical_key(s.str())).collect())
+        .unwrap_or_default();
+    Some(FlatOverworld {
+        layers,
+        layer_blocks,
+        biome_id: biome_id(&biome),
+        biome,
+        lakes: jbool(settings, "lakes", false),
+        features: jbool(settings, "features", false),
+        structure_overrides,
+    })
+}
+
+/// Resolve one flat `block` string — `"minecraft:oak_planks"` or
+/// `"minecraft:oak_planks[facing=north]"` — to a state id. The registry's
+/// `checked_state` owns the `[k=v,...]` grammar; the bare-name arm keeps the
+/// `res` lookup the custom-dimension parser uses so a stripped registry still
+/// answers plain names.
+fn flat_layer_state(name: &str, res: fn(&str) -> Option<u32>) -> Option<u32> {
+    let name = name.trim();
+    if let Some(open) = name.find('[') {
+        let block = &name[..open];
+        let props_src = name[open + 1..].strip_suffix(']')?;
+        let mut props: Vec<(String, String)> = Vec::new();
+        for pair in props_src.split(',') {
+            let (k, v) = pair.split_once('=')?;
+            props.push((k.trim().to_string(), v.trim().to_string()));
+        }
+        return breg()?.checked_state(block, &props);
+    }
+    match breg() {
+        Some(reg) => reg.checked_state(name, &[]).or_else(|| res(name)),
+        None => res(name),
+    }
+}
+
+/// The level.dat `WorldGenSettings.dimensions."minecraft:overworld".generator`
+/// object as a [`J`], for an imported Anvil world. `None` when the compound is
+/// absent or not a generator object.
+pub(crate) fn overworld_gen_from_json(
+    generator: &J,
+    res: fn(&str) -> Option<u32>,
+) -> Option<OverworldGenerator> {
+    parse_overworld_generator(generator, None, res)
+}
+
+// ---- WGS1 save record -----------------------------------------------------
+//
+// The record body is worldgen-owned binary; `save_v2` only frames it with the
+// `WGS1` magic. Strings are `u16` length + UTF-8, matching the other footers.
+
+fn wgs_put_str(out: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    out.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn wgs_get_str<'a>(input: &mut &'a [u8]) -> Option<&'a str> {
+    if input.len() < 2 {
+        return None;
+    }
+    let len = u16::from_be_bytes([input[0], input[1]]) as usize;
+    *input = &input[2..];
+    if input.len() < len {
+        return None;
+    }
+    let (body, rest) = input.split_at(len);
+    *input = rest;
+    std::str::from_utf8(body).ok()
+}
+
+/// The `WGS1` body for the resolved overworld generator, or `None` for the
+/// default normal preset (which keeps pre-preset saves byte-identical).
+pub(crate) fn overworld_save_record() -> Option<Vec<u8>> {
+    let gen = overworld_generator()?;
+    if gen.is_default() {
+        return None;
+    }
+    let mut out = Vec::new();
+    match &gen {
+        OverworldGenerator::Noise {
+            settings,
+            biome_source,
+        } => {
+            out.push(1);
+            wgs_put_str(&mut out, settings);
+            match biome_source {
+                OverworldBiomeSource::MultiNoise(tree) => {
+                    out.push(0);
+                    wgs_put_str(&mut out, tree);
+                }
+                OverworldBiomeSource::Fixed(biome) => {
+                    out.push(1);
+                    wgs_put_str(&mut out, biome);
+                }
+            }
+        }
+        OverworldGenerator::Flat(flat) => {
+            out.push(2);
+            wgs_put_str(&mut out, &flat.biome);
+            out.push(u8::from(flat.lakes));
+            out.push(u8::from(flat.features));
+            out.extend_from_slice(&(flat.structure_overrides.len() as u16).to_be_bytes());
+            for name in &flat.structure_overrides {
+                wgs_put_str(&mut out, name);
+            }
+            // Re-derive the `block` strings from the resolved states when the
+            // parse-time strings are absent (a decoded-then-reencoded record).
+            out.extend_from_slice(&(flat.layers.len() as u16).to_be_bytes());
+            for (i, &(state, height)) in flat.layers.iter().enumerate() {
+                let name = flat
+                    .layer_blocks
+                    .get(i)
+                    .cloned()
+                    .or_else(|| breg().map(|r| r.name_of(u32::from(state)).to_string()))
+                    .unwrap_or_default();
+                wgs_put_str(&mut out, &name);
+                out.extend_from_slice(&height.to_be_bytes());
+            }
+        }
+        OverworldGenerator::Debug { biome, barrier } => {
+            out.push(3);
+            wgs_put_str(&mut out, biome);
+            out.extend_from_slice(&barrier.to_be_bytes());
+        }
+    }
+    Some(out)
+}
+
+/// Decode a `WGS1` body back into the overworld generator. `res` is the same
+/// block-name lookup [`init`] receives. `None` on any malformed input — the
+/// caller decides whether that is fatal.
+pub(crate) fn overworld_gen_from_save(
+    body: &[u8],
+    res: fn(&str) -> Option<u32>,
+) -> Option<OverworldGenerator> {
+    let mut input = body;
+    let kind = *input.first()?;
+    input = &input[1..];
+    match kind {
+        1 => {
+            let settings = wgs_get_str(&mut input)?.to_string();
+            let bs_kind = *input.first()?;
+            input = &input[1..];
+            let name = wgs_get_str(&mut input)?.to_string();
+            let biome_source = match bs_kind {
+                0 => OverworldBiomeSource::MultiNoise(name),
+                1 => OverworldBiomeSource::Fixed(name),
+                _ => return None,
+            };
+            if !input.is_empty() {
+                return None;
+            }
+            Some(OverworldGenerator::Noise {
+                settings,
+                biome_source,
+            })
+        }
+        2 => {
+            let biome = wgs_get_str(&mut input)?.to_string();
+            if input.len() < 2 {
+                return None;
+            }
+            let lakes = input[0] != 0;
+            let features = input[1] != 0;
+            input = &input[2..];
+            if input.len() < 2 {
+                return None;
+            }
+            let so_count = u16::from_be_bytes([input[0], input[1]]) as usize;
+            input = &input[2..];
+            let mut structure_overrides = Vec::with_capacity(so_count);
+            for _ in 0..so_count {
+                structure_overrides.push(wgs_get_str(&mut input)?.to_string());
+            }
+            if input.len() < 2 {
+                return None;
+            }
+            let layer_count = u16::from_be_bytes([input[0], input[1]]) as usize;
+            input = &input[2..];
+            let mut layers = Vec::with_capacity(layer_count);
+            let mut layer_blocks = Vec::with_capacity(layer_count);
+            for _ in 0..layer_count {
+                let block = wgs_get_str(&mut input)?.to_string();
+                if input.len() < 4 {
+                    return None;
+                }
+                let height = u32::from_be_bytes(input[..4].try_into().ok()?);
+                input = &input[4..];
+                let state = flat_layer_state(&block, res).filter(|&s| s <= u32::from(u16::MAX))?;
+                layers.push((state as u16, height));
+                layer_blocks.push(block);
+            }
+            if !input.is_empty()
+                || layers.iter().map(|&(_, h)| u64::from(h)).sum::<u64>()
+                    > u64::from(OVERWORLD_DIMENSION_FACTS.height)
+            {
+                return None;
+            }
+            Some(OverworldGenerator::Flat(FlatOverworld {
+                layers,
+                layer_blocks,
+                biome_id: biome_id(&biome),
+                biome,
+                lakes,
+                features,
+                structure_overrides,
+            }))
+        }
+        3 => {
+            let biome = wgs_get_str(&mut input)?.to_string();
+            if input.len() != 4 {
+                return None;
+            }
+            let barrier = u32::from_be_bytes(input.try_into().ok()?);
+            Some(OverworldGenerator::Debug { biome, barrier })
+        }
+        _ => None,
     }
 }
 
@@ -2631,6 +3316,17 @@ fn compile_deep_fast(
 #[derive(Clone)]
 pub struct GenData {
     pub(crate) preset: NoisePreset,
+    /// `noise_settings/<name>.json` this generator loaded — the preset's own
+    /// name, or the world preset's `settings` for a non-default overworld.
+    noise_settings_name: String,
+    /// `multi_noise_biome_tree.json` branch this generator's biomes come from:
+    /// the preset name, or the overworld preset's `biome_source` preset path.
+    biome_tree_key: String,
+    /// `minecraft:fixed` biome_source biome (canonical name); every quart
+    /// answers its leaf. `None` for `multi_noise`.
+    fixed_biome: Option<String>,
+    /// The `bleaf` index `fixed_biome` resolved to after `load_biomes`.
+    fixed_biome_leaf: Option<u16>,
     dfs: Vec<DF>,
     names: HashMap<String, usize>,
     noises: Vec<Normal>,
@@ -4679,7 +5375,18 @@ impl Gen {
         res: fn(&str) -> Option<u32>,
         preset: NoisePreset,
     ) -> Option<Gen> {
-        Self::load_preset_inner(seed, res, preset, true)
+        Self::load_preset_inner(seed, res, preset, true, None)
+    }
+
+    /// The Overworld `Gen` for a non-default world preset: same preset slot,
+    /// but `noise_settings`/`biome_source` come from the preset's generator
+    /// (`large_biomes`, `amplified`, `single_biome_surface`, ...).
+    fn load_overworld_sel(
+        seed: u64,
+        res: fn(&str) -> Option<u32>,
+        sel: &OverworldNoiseSel,
+    ) -> Option<Gen> {
+        Self::load_preset_inner(seed, res, NoisePreset::Overworld, true, Some(sel))
     }
 
     /// The unfolded twin of [`Gen::load_preset_uncached`], for the
@@ -4692,7 +5399,7 @@ impl Gen {
         res: fn(&str) -> Option<u32>,
         preset: NoisePreset,
     ) -> Option<Gen> {
-        Self::load_preset_inner(seed, res, preset, false)
+        Self::load_preset_inner(seed, res, preset, false, None)
     }
 
     fn load_preset_inner(
@@ -4700,14 +5407,32 @@ impl Gen {
         res: fn(&str) -> Option<u32>,
         preset: NoisePreset,
         fold_dfs: bool,
+        sel: Option<&OverworldNoiseSel>,
     ) -> Option<Gen> {
         let files = Self::df_files();
         let mut g = Self::new_preset(seed, res, preset);
+        if let Some(sel) = sel {
+            let d = std::sync::Arc::make_mut(&mut g.data);
+            d.noise_settings_name = sel.settings.clone();
+            d.biome_tree_key = sel.biome_tree.clone();
+            d.fixed_biome = sel.fixed_biome.clone();
+        }
         let ns = g.load_noise_settings()?;
         let router = ns.get("noise_router");
         g.load_world_window();
         g.load_density_router(&ns, router, &files, res)?;
         g.load_biomes()?;
+        // A `minecraft:fixed` biome_source names one biome outright; resolve it
+        // to its leaf so `biome_quart_vanilla` can answer it for every quart.
+        if let Some(name) = g.data.fixed_biome.clone() {
+            if let Some(&leaf) = g.bleaf.get(name.as_str()) {
+                std::sync::Arc::make_mut(&mut g.data).fixed_biome_leaf = Some(leaf);
+            } else {
+                Self::load_trace(&format!(
+                    "fixed biome_source biome {name:?} is not in the biome table"
+                ));
+            }
+        }
         g.load_surface_rules(&ns, router, &files, res)?;
         g.load_aquifer(&ns, router, &files, res);
         g.finish_loading(fold_dfs);
@@ -4717,6 +5442,10 @@ impl Gen {
     fn new_preset(seed: u64, res: fn(&str) -> Option<u32>, preset: NoisePreset) -> Self {
         Self::fresh_scratch(std::sync::Arc::new(GenData {
             preset,
+            noise_settings_name: format!("minecraft:{}", preset.name()),
+            biome_tree_key: preset.name().to_string(),
+            fixed_biome: None,
+            fixed_biome_leaf: None,
             dfs: vec![],
             names: HashMap::default(),
             noises: vec![],
@@ -4778,6 +5507,14 @@ impl Gen {
 
     fn load_noise_settings(&mut self) -> Option<J> {
         let preset = self.preset;
+        // `noise_settings_name` is the canonical `"namespace:path"` registry key;
+        // the vanilla presets all live under `minecraft`.
+        let settings_key = self.noise_settings_name.clone();
+        let (settings_ns, settings_path) = settings_key
+            .split_once(':')
+            .map(|(ns, p)| (ns.to_string(), p.to_string()))
+            .unwrap_or_else(|| ("minecraft".to_string(), settings_key.clone()));
+        let settings_display = format!("{settings_ns}:{settings_path}");
         // noise settings (sea level, bounds, router names). Packs answer
         // highest-priority first — the same later-pack-wins order every other
         // `worldgen/*` read uses; iterating `packs()` forward used to hand the
@@ -4787,8 +5524,7 @@ impl Gen {
         let mut sourced = false;
         for pack in Gen::wg_packs().iter().rev() {
             let rel = format!(
-                "data/minecraft/worldgen/noise_settings/{}.json",
-                preset.name()
+                "data/{settings_ns}/worldgen/noise_settings/{settings_path}.json"
             );
             let Ok(Some(b)) = pack.read(&rel) else {
                 continue;
@@ -4803,10 +5539,9 @@ impl Gen {
             }
             break;
         }
-        if !sourced {
+        if !sourced && settings_ns == "minecraft" {
             ns_json = read_vanilla_jar_resource(&format!(
-                "minecraft/worldgen/noise_settings/{}.json",
-                preset.name()
+                "minecraft/worldgen/noise_settings/{settings_path}.json"
             ))
             .and_then(jparse);
         }
@@ -4814,8 +5549,7 @@ impl Gen {
             Some(j) => j,
             None => {
                 Self::load_trace(&format!(
-                    "noise_settings/{}.json was not found or is not JSON",
-                    preset.name()
+                    "noise_settings/{settings_display}.json was not found or is not JSON"
                 ));
                 return None;
             }
@@ -5054,7 +5788,7 @@ impl Gen {
                 .as_ref()
                 .and_then(|p| std::fs::read(p).ok());
             if let Some(tree) = exported.as_deref().and_then(jparse) {
-                if let Some(branch) = tree.get(preset.name()) {
+                if let Some(branch) = tree.get(self.biome_tree_key.as_str()) {
                     let d = std::sync::Arc::make_mut(&mut self.data);
                     d.btree = bt_parse(branch, &mut d.biome_names, &mut d.bleaf, &mut d.leaf_ps);
                 }
@@ -10733,8 +11467,23 @@ pub(crate) fn init_preset(seed: u64, res: fn(&str) -> Option<u32>, preset: Noise
 fn install(dimension: DimId, seed: u64, res: fn(&str) -> Option<u32>, activate: bool) -> bool {
     let preset = dimension.preset();
     let generator = match preset {
-        NoisePreset::Overworld => Gen::load(seed, res),
-        NoisePreset::End | NoisePreset::Nether => Gen::load_preset(seed, res, preset),
+        // The overworld world preset's `noise` generator may name different
+        // noise settings / a biome source than `minecraft:overworld`; only the
+        // real overworld slot (no custom-dimension spec) takes that selector —
+        // a custom `Noise` dimension keeps its own preset's files.
+        NoisePreset::Overworld if dimension_spec(dimension).is_none() => {
+            let sel = OVERWORLD_NOISE_SEL
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            match sel {
+                Some(sel) => Gen::load_overworld_sel(seed, res, &sel),
+                None => Gen::load(seed, res),
+            }
+        }
+        NoisePreset::Overworld | NoisePreset::End | NoisePreset::Nether => {
+            Gen::load_preset(seed, res, preset)
+        }
     };
     let Some(mut g) = generator else { return false };
     // Published before the generator, in the order a reader needs them: once a reader can see
@@ -10818,6 +11567,50 @@ fn install(dimension: DimId, seed: u64, res: fn(&str) -> Option<u32>, activate: 
     }
     true
 }
+/// Boot entry point: install the overworld generator the world preset resolved
+/// to (`level-type`/`generator-settings`, a saved `WGS1` record, or an Anvil
+/// level.dat's `WorldGenSettings`). A `Noise` generator goes through the normal
+/// [`init`] path with the preset's selector published first; `Flat`/`Debug`
+/// publish the seed and block lookup but no `Gen` — the preset answers cells,
+/// sections and surface heights through the `custom_*` overworld arms and
+/// [`enabled`] stays false, exactly like a custom Flat dimension.
+pub fn init_overworld(seed: u64, res: fn(&str) -> Option<u32>, gen: OverworldGenerator) -> bool {
+    *OVERWORLD_GENERATOR
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = Some(gen.clone());
+    match &gen {
+        OverworldGenerator::Noise {
+            settings,
+            biome_source,
+        } => {
+            let (tree, fixed) = match biome_source {
+                OverworldBiomeSource::MultiNoise(key) => (key.clone(), None),
+                OverworldBiomeSource::Fixed(biome) => {
+                    ("overworld".to_string(), Some(biome.clone()))
+                }
+            };
+            *OVERWORLD_NOISE_SEL
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = Some(OverworldNoiseSel {
+                settings: settings.clone(),
+                biome_tree: tree,
+                fixed_biome: fixed,
+            });
+            init(seed, res)
+        }
+        OverworldGenerator::Flat(_) | OverworldGenerator::Debug { .. } => {
+            *OVERWORLD_NOISE_SEL
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            GEN_SEED.store(seed, std::sync::atomic::Ordering::Relaxed);
+            *BLOCK_LOOKUP.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+            ACTIVE_DIM.store(0, std::sync::atomic::Ordering::Relaxed);
+            GEN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            true
+        }
+    }
+}
+
 /// `MEGU_DFDUMP=x,y,z` diagnostic: print the vein-sampler inputs.
 pub fn dfdump(spec: &str) {
     let p: Vec<i32> = spec.split(',').filter_map(|n| n.parse().ok()).collect();
@@ -16104,6 +16897,11 @@ pub fn block_state(
     z: i32,
     populate: impl FnMut(&mut Gen, i32, i32),
 ) -> Option<u32> {
+    // A flat/debug overworld preset — or a Flat/Void custom dimension made
+    // active — answers without a `Gen`; `Noise` and vanilla dims fall through.
+    if let Some(st) = custom_dim_state(active_dim(), x, y, z) {
+        return Some(st);
+    }
     let mut guard = gen_lock();
     Some(guard.as_mut()?.block_state_at(x, y, z, populate))
 }
@@ -16144,7 +16942,7 @@ pub fn terrain_section_dim(
     cz: i32,
     populate: impl FnMut(&mut Gen, i32, i32),
 ) -> Option<Box<[u32; 4096]>> {
-    if let Some(section) = custom_terrain_section(dimension, sy) {
+    if let Some(section) = custom_terrain_section(dimension, cx, sy, cz) {
         return Some(section);
     }
     ensure_dim_generator(dimension);
@@ -17598,6 +18396,11 @@ impl Gen {
                 }
             };
             return Some((*self.biome_ids.get(leaf)?, leaf as u16));
+        }
+        // `minecraft:fixed` biome_source (`single_biome_surface`): every quart
+        // answers the named biome's leaf.
+        if let Some(leaf) = self.fixed_biome_leaf {
+            return self.biome_ids.get(leaf as usize).map(|&id| (id, leaf));
         }
         if last.is_none() {
             if let Some(&leaf) = self.bioq_none.get(&(qx, qy, qz)) {
@@ -25453,5 +26256,405 @@ mod w7_worldgen_overlay_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod world_preset_tests {
+    use super::*;
+
+    /// Block-name -> state-id stub for preset parsing: `flat_layer_state`
+    /// prefers the live registry when one is installed, so assertions below
+    /// pin layer *names and heights* (and relative cell answers), never raw
+    /// state ids.
+    fn stub_res(name: &str) -> Option<u32> {
+        Some(match name {
+            "minecraft:air" => 0,
+            "minecraft:bedrock" => 1,
+            "minecraft:dirt" => 2,
+            "minecraft:grass_block" => 3,
+            "minecraft:stone" => 4,
+            "minecraft:barrier" => 9,
+            _ => return None,
+        })
+    }
+
+    /// Run `f` with `gen` published as the overworld generator, restoring every
+    /// global `init_overworld` touches afterwards — the preset statics are
+    /// process-wide and a leaked flat answer would flip other tests' `isFlat`.
+    fn with_overworld_gen<R>(gen: OverworldGenerator, f: impl FnOnce() -> R) -> R {
+        let prev_gen = overworld_generator();
+        let prev_sel = OVERWORLD_NOISE_SEL
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let prev_lookup = BLOCK_LOOKUP
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let prev_active = ACTIVE_DIM.load(Ordering::Relaxed);
+        let prev_seed = GEN_SEED.load(Ordering::Relaxed);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            *OVERWORLD_GENERATOR
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = Some(gen);
+            f()
+        }));
+        *OVERWORLD_GENERATOR
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = prev_gen;
+        *OVERWORLD_NOISE_SEL
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = prev_sel;
+        *BLOCK_LOOKUP.lock().unwrap_or_else(|e| e.into_inner()) = prev_lookup;
+        ACTIVE_DIM.store(prev_active, Ordering::Relaxed);
+        GEN_SEED.store(prev_seed, Ordering::Relaxed);
+        result.unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+    }
+
+    /// The `minecraft:flat` world preset's overworld generator, verbatim shape
+    /// from `data/minecraft/worldgen/world_preset/flat.json`.
+    fn preset_generator_json() -> J {
+        jparse(
+            br#"{"type":"minecraft:flat","settings":{"biome":"minecraft:plains",
+            "features":false,"lakes":false,
+            "layers":[{"block":"minecraft:bedrock","height":1},
+                      {"block":"minecraft:dirt","height":2},
+                      {"block":"minecraft:grass_block","height":1}],
+            "structure_overrides":["minecraft:strongholds","minecraft:villages"]}}"#,
+        )
+        .expect("preset generator JSON")
+    }
+
+    fn flat_gen() -> OverworldGenerator {
+        let OverworldGenerator::Flat(flat) =
+            parse_overworld_generator(&preset_generator_json(), None, stub_res)
+                .expect("flat generator parses")
+        else {
+            panic!("expected Flat");
+        };
+        OverworldGenerator::Flat(flat)
+    }
+
+    #[test]
+    fn parse_flat_generator_reads_layers_biome_and_overrides() {
+        let OverworldGenerator::Flat(flat) = flat_gen() else {
+            unreachable!()
+        };
+        assert_eq!(
+            flat.layer_blocks,
+            [
+                "minecraft:bedrock",
+                "minecraft:dirt",
+                "minecraft:grass_block"
+            ]
+        );
+        assert_eq!(
+            flat.layers.iter().map(|&(_, h)| h).collect::<Vec<_>>(),
+            [1, 2, 1]
+        );
+        assert_eq!(flat.biome, "minecraft:plains");
+        assert!(!flat.lakes && !flat.features);
+        assert_eq!(
+            flat.structure_overrides,
+            ["minecraft:strongholds", "minecraft:villages"]
+        );
+    }
+
+    #[test]
+    fn generator_settings_override_replaces_the_preset_settings() {
+        let override_j = jparse(
+            br#"{"biome":"minecraft:desert","lakes":true,"features":true,
+            "layers":[{"block":"minecraft:stone","height":40}]}"#,
+        )
+        .expect("override JSON");
+        let gen = parse_overworld_generator(&preset_generator_json(), Some(&override_j), stub_res)
+            .expect("flat generator with override parses");
+        let OverworldGenerator::Flat(flat) = gen else {
+            panic!("expected Flat");
+        };
+        assert_eq!(flat.layer_blocks, ["minecraft:stone"]);
+        assert_eq!(flat.layers[0].1, 40);
+        assert_eq!(flat.biome, "minecraft:desert");
+        assert!(flat.lakes && flat.features);
+        assert!(flat.structure_overrides.is_empty());
+    }
+
+    #[test]
+    fn codec_validation_rejects_bad_flat_settings() {
+        for body in [
+            // height outside `intRange(0, 384)`
+            r#"{"layers":[{"block":"minecraft:stone","height":385}]}"#,
+            // negative height
+            r#"{"layers":[{"block":"minecraft:stone","height":-1}]}"#,
+            // missing height
+            r#"{"layers":[{"block":"minecraft:stone"}]}"#,
+            // layer stack taller than the 384-block window
+            r#"{"layers":[{"block":"minecraft:stone","height":384},
+                        {"block":"minecraft:stone","height":1}]}"#,
+            // unresolvable block
+            r#"{"layers":[{"block":"minecraft:not_a_block","height":1}]}"#,
+            // missing layers
+            r#"{"biome":"minecraft:plains"}"#,
+        ] {
+            let gen =
+                jparse(format!(r#"{{"type":"minecraft:flat","settings":{body}}}"#).as_bytes())
+                    .expect("generator JSON");
+            assert!(
+                parse_overworld_generator(&gen, None, stub_res).is_none(),
+                "{body} must fail the FlatLevelGeneratorSettings codec"
+            );
+        }
+    }
+
+    #[test]
+    fn flat_layer_height_zero_is_legal_and_missing_block_is_air() {
+        let gen = jparse(
+            br#"{"type":"minecraft:flat","settings":{"layers":[
+                {"height":0},{"block":"minecraft:stone","height":2}]}}"#,
+        )
+        .expect("generator JSON");
+        let OverworldGenerator::Flat(flat) =
+            parse_overworld_generator(&gen, None, stub_res).expect("parses")
+        else {
+            panic!("expected Flat");
+        };
+        // A height-0 layer still occupies a `layers` entry (`getSpawnHeight`
+        // counts entries); a missing `block` is the codec's air default.
+        assert_eq!(flat.layers.len(), 2);
+        assert_eq!(flat.layer_blocks[0], "minecraft:air");
+        assert_eq!(flat.layers[1].1, 2);
+        assert_eq!(flat.biome, "minecraft:plains");
+    }
+
+    #[test]
+    fn noise_generator_variants_parse() {
+        // `minecraft:overworld` noise + multi_noise preset (the normal shape).
+        let gen = jparse(
+            br#"{"type":"minecraft:noise","settings":"minecraft:large_biomes",
+            "biome_source":{"type":"minecraft:multi_noise","preset":"minecraft:overworld"}}"#,
+        )
+        .expect("noise JSON");
+        assert_eq!(
+            parse_overworld_generator(&gen, None, stub_res),
+            Some(OverworldGenerator::Noise {
+                settings: "minecraft:large_biomes".into(),
+                biome_source: OverworldBiomeSource::MultiNoise("overworld".into()),
+            })
+        );
+        // `minecraft:fixed` biome source (single_biome_surface).
+        let gen = jparse(
+            br#"{"type":"minecraft:noise","settings":"minecraft:overworld",
+            "biome_source":{"type":"minecraft:fixed","biome":"minecraft:plains"}}"#,
+        )
+        .expect("noise JSON");
+        assert_eq!(
+            parse_overworld_generator(&gen, None, stub_res),
+            Some(OverworldGenerator::Noise {
+                settings: "minecraft:overworld".into(),
+                biome_source: OverworldBiomeSource::Fixed("minecraft:plains".into()),
+            })
+        );
+        // Absent biome_source defaults to multi_noise/minecraft:overworld.
+        let gen = jparse(br#"{"type":"minecraft:noise","settings":"minecraft:amplified"}"#)
+            .expect("noise JSON");
+        assert_eq!(
+            parse_overworld_generator(&gen, None, stub_res),
+            Some(OverworldGenerator::Noise {
+                settings: "minecraft:amplified".into(),
+                biome_source: OverworldBiomeSource::MultiNoise("overworld".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn debug_generator_parses_with_plains_default_biome() {
+        let gen = jparse(br#"{"type":"minecraft:debug"}"#).expect("debug JSON");
+        assert_eq!(
+            parse_overworld_generator(&gen, None, stub_res),
+            Some(OverworldGenerator::Debug {
+                biome: "minecraft:plains".into(),
+                barrier: 9, // stub_res("minecraft:barrier")
+            })
+        );
+    }
+
+    #[test]
+    fn unknown_generator_type_is_rejected() {
+        let gen = jparse(br#"{"type":"minecraft:void"}"#).expect("gen JSON");
+        assert!(parse_overworld_generator(&gen, None, stub_res).is_none());
+        let gen = jparse(br#"{"settings":{}}"#).expect("gen JSON");
+        assert!(parse_overworld_generator(&gen, None, stub_res).is_none());
+    }
+
+    #[test]
+    fn wgs1_record_round_trips_every_generator_kind() {
+        let cases = [
+            OverworldGenerator::Noise {
+                settings: "minecraft:large_biomes".into(),
+                biome_source: OverworldBiomeSource::MultiNoise("overworld".into()),
+            },
+            OverworldGenerator::Noise {
+                settings: "minecraft:overworld".into(),
+                biome_source: OverworldBiomeSource::Fixed("minecraft:plains".into()),
+            },
+            flat_gen(),
+            OverworldGenerator::Debug {
+                biome: "minecraft:plains".into(),
+                barrier: 9,
+            },
+        ];
+        for gen in cases {
+            with_overworld_gen(gen.clone(), || {
+                let body = overworld_save_record().expect("non-default preset writes a record");
+                let decoded = overworld_gen_from_save(&body, stub_res).expect("record decodes");
+                assert_eq!(decoded, gen, "WGS1 round-trip for {gen:?}");
+            });
+        }
+        // The default preset writes no record, keeping old saves byte-identical.
+        with_overworld_gen(OverworldGenerator::normal(), || {
+            assert!(overworld_save_record().is_none());
+        });
+    }
+
+    #[test]
+    fn flat_overworld_answers_cells_sections_surface_and_flags() {
+        let _gen_lock = lock_gen_for_tests();
+        let _guard = crate::test_support::global_world_test_guard();
+        with_overworld_gen(flat_gen(), || {
+            assert!(init_overworld(7, stub_res, flat_gen()));
+            // `FlatLevelSource.fillFromNoise`: bedrock -64, dirt -63/-62,
+            // grass -61, air from -60 up — distinct states per layer.
+            let bedrock = custom_dim_state(DimId::Overworld, 3, -64, -5).unwrap();
+            let dirt = custom_dim_state(DimId::Overworld, 3, -63, -5).unwrap();
+            let dirt2 = custom_dim_state(DimId::Overworld, 3, -62, -5).unwrap();
+            let grass = custom_dim_state(DimId::Overworld, 3, -61, -5).unwrap();
+            let air = custom_dim_state(DimId::Overworld, 3, -60, -5).unwrap();
+            let deep_air = custom_dim_state(DimId::Overworld, 3, -65, -5).unwrap();
+            assert_ne!(bedrock, dirt);
+            assert_eq!(dirt, dirt2);
+            assert_ne!(dirt, grass);
+            assert_eq!(air, 0);
+            assert_eq!(deep_air, 0);
+            // The uniform biome and the layer-top surface.
+            assert!(custom_biome_id(DimId::Overworld).is_some());
+            assert_eq!(custom_surface_height(DimId::Overworld), Some(-60));
+            // World-level spawn flags: flat sets isFlat, not isDebug.
+            assert_eq!(world_spawn_flags(), (false, true));
+            // A section answers the same stack layout.
+            let section =
+                custom_terrain_section(DimId::Overworld, 0, -64, 0).expect("flat section");
+            assert_eq!(section[0], u32::from(bedrock));
+            assert!(overworld_save_record().is_some());
+        });
+    }
+
+    #[test]
+    fn debug_overworld_sets_debug_flag_and_barrier_floor() {
+        let _gen_lock = lock_gen_for_tests();
+        let _guard = crate::test_support::global_world_test_guard();
+        with_overworld_gen(
+            OverworldGenerator::Debug {
+                biome: "minecraft:plains".into(),
+                barrier: 9,
+            },
+            || {
+                assert!(init_overworld(
+                    7,
+                    stub_res,
+                    OverworldGenerator::Debug {
+                        biome: "minecraft:plains".into(),
+                        barrier: 9,
+                    }
+                ));
+                assert_eq!(world_spawn_flags(), (true, false));
+                assert_eq!(custom_surface_height(DimId::Overworld), Some(61));
+                assert_eq!(custom_dim_state(DimId::Overworld, 0, 60, 0), Some(9));
+                assert_eq!(custom_dim_state(DimId::Overworld, 0, 61, 0), Some(0));
+                assert!(overworld_save_record().is_some());
+            },
+        );
+    }
+
+    #[test]
+    fn resolve_overworld_generator_falls_back_to_normal() {
+        let _gen_lock = lock_gen_for_tests();
+        let _guard = crate::test_support::global_world_test_guard();
+        // Unknown preset key, unparseable key and the empty default all answer
+        // the normal noise generator — file presence cannot change that.
+        for level_type in ["", "bogus:missing", "not a preset!!"] {
+            let gen = resolve_overworld_generator(level_type, "", stub_res);
+            assert_eq!(gen, OverworldGenerator::normal(), "{level_type}");
+        }
+    }
+
+    /// A `datapacks/<name>` fixture in the `w7_worldgen_overlay_tests` shape:
+    /// created in place (the suite's cwd is the manifest dir) and removed on
+    /// drop, with both worldgen locks held for its whole life so no sibling
+    /// pack scan can observe it.
+    struct PresetPack {
+        dir: std::path::PathBuf,
+    }
+
+    impl PresetPack {
+        fn create(name: &str) -> Self {
+            let dir: std::path::PathBuf = std::path::Path::new("datapacks").join(name);
+            assert!(!dir.exists(), "fixture pack {name} already exists");
+            std::fs::create_dir_all(&dir).unwrap();
+            Self { dir }
+        }
+
+        fn write(&self, rel: &str, body: &str) {
+            let file = self.dir.join(rel);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, body).unwrap();
+        }
+    }
+
+    impl Drop for PresetPack {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// `level-type` end to end: a datapack world preset resolves through
+    /// `wg_packs`, and `generator-settings` overrides the flat settings exactly
+    /// like `DedicatedServerProperties.worldDimensionData`.
+    #[test]
+    fn resolve_overworld_generator_reads_datapack_preset() {
+        let _gen_lock = lock_gen_for_tests();
+        let _guard = crate::test_support::global_world_test_guard();
+        let pack = PresetPack::create("w12_preset_probe");
+        pack.write(
+            "data/w12test/worldgen/world_preset/myflat.json",
+            r#"{"dimensions":{"minecraft:overworld":{"type":"minecraft:overworld",
+            "generator":{"type":"minecraft:flat","settings":{
+            "biome":"minecraft:plains","layers":[
+            {"block":"minecraft:bedrock","height":1},
+            {"block":"minecraft:grass_block","height":3}]}}}}}"#,
+        );
+        let gen = resolve_overworld_generator("w12test:myflat", "", stub_res);
+        let OverworldGenerator::Flat(flat) = gen else {
+            panic!("datapack preset should resolve Flat, got {gen:?}");
+        };
+        assert_eq!(
+            flat.layer_blocks,
+            ["minecraft:bedrock", "minecraft:grass_block"]
+        );
+        assert_eq!(
+            flat.layers.iter().map(|&(_, h)| h).collect::<Vec<_>>(),
+            [1, 3]
+        );
+        // `generator-settings` overrides the preset's settings object.
+        let gen = resolve_overworld_generator(
+            "w12test:myflat",
+            r#"{"layers":[{"block":"minecraft:stone","height":9}]}"#,
+            stub_res,
+        );
+        let OverworldGenerator::Flat(flat) = gen else {
+            panic!("override should still resolve Flat");
+        };
+        assert_eq!(flat.layer_blocks, ["minecraft:stone"]);
+        assert_eq!(flat.layers[0].1, 9);
     }
 }

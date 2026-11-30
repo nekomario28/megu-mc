@@ -291,12 +291,31 @@ fn spawn_pos_in_chunk(dim: DimId, cx: i32, cz: i32) -> Option<(i32, i32, i32)> {
 /// `getSpawnPosInChunk` answer. `None` when the dimension has no vanilla
 /// generator, so the caller keeps its own fallback.
 fn vanilla_initial_world_spawn(dim: DimId) -> Option<(i32, i32, i32)> {
-    if !worldgen::enabled() {
-        return None;
+    // `MinecraftServer.setInitialSpawn`: `WorldData.isDebugWorld()` short-
+    // circuits to `BlockPos.ZERO.above(80)` — above the debug palette plane.
+    if dim == DimId::Overworld && worldgen::world_is_debug() {
+        return Some((0, 80, 0));
     }
-    let (sx, sz) = worldgen::with_gen_dim(dim, |g| g.find_spawn_position())??;
-    let (ccx, ccz) = (sx >> 4, sz >> 4);
-    let mut spawn = (ccx * 16 + 8, NOISE_GENERATOR_SPAWN_HEIGHT, ccz * 16 + 8);
+    // A flat overworld's `findSpawnPosition` has no climate spawn target, so the
+    // search starts at the origin chunk exactly like vanilla's.
+    let (ccx, ccz) = if dim == DimId::Overworld && worldgen::world_is_flat() {
+        (0, 0)
+    } else {
+        if !worldgen::enabled() {
+            return None;
+        }
+        let (sx, sz) = worldgen::with_gen_dim(dim, |g| g.find_spawn_position())??;
+        (sx >> 4, sz >> 4)
+    };
+    // Only the no-answer fallback uses this Y — every in-range chunk goes
+    // through `getSpawnPosInChunk`'s heightmaps. Flat reports its layer top
+    // (first air); noise keeps the base 64.
+    let spawn_height = if dim == DimId::Overworld && worldgen::world_is_flat() {
+        worldgen::custom_surface_height(dim).unwrap_or(NOISE_GENERATOR_SPAWN_HEIGHT)
+    } else {
+        NOISE_GENERATOR_SPAWN_HEIGHT
+    };
+    let mut spawn = (ccx * 16 + 8, spawn_height, ccz * 16 + 8);
     let (mut x, mut z, mut dx, mut dz) = (0i32, 0i32, 0i32, -1i32);
     for _ in 0..11 * 11 {
         if (-5..=5).contains(&x) && (-5..=5).contains(&z) {

@@ -9927,15 +9927,13 @@ fn spawn_info_dim(dim: DimId, gm: u8) -> Vec<u8> {
     );
     p.push(gm);
     p.push(255); // prev -1
-    p.push(0); // isDebug=false
-    // `isFlat` follows the dimension's generator: only a `minecraft:flat`
-    // generator (a custom datapack dimension) sets it. Vanilla noise worlds
-    // and void generators answer false — a hardcoded true collapses the
-    // client's Y<63 void horizon (`horizonHeight = 63`).
-    p.push(u8::from(matches!(
-        worldgen::dimension_spec(dim).map(|spec| spec.generator),
-        Some(worldgen::CustomGeneratorKind::Flat { .. })
-    )));
+
+    // `isDebug`/`isFlat` are level-data flags — `PrimaryLevelData`'s worldgen
+    // type — so every dimension's spawn info answers the world's overworld
+    // preset, not the dimension's own generator.
+    let (is_debug, is_flat) = worldgen::world_spawn_flags();
+    p.push(u8::from(is_debug));
+    p.push(u8::from(is_flat));
     p.push(0); // no death loc
     write_varint(&mut p, 0);
     p
@@ -9981,6 +9979,33 @@ mod spawn_info_dim_tests {
                 "{dim:?}: normal worlds must not claim isFlat"
             );
         }
+    }
+
+    /// `CommonPlayerSpawnInfo.isFlat` is the level-data flag
+    /// (`WorldData.isFlatWorld`), so a `minecraft:flat` overworld preset flips
+    /// it for every dimension's spawn info — the byte the official server sent
+    /// `true` for in the `level-type=minecraft\:flat` evidence.
+    #[test]
+    fn spawn_info_is_flat_follows_the_overworld_preset() {
+        let _world = crate::world_guard();
+        let gen = worldgen::OverworldGenerator::Flat(worldgen::FlatOverworld {
+            layers: vec![(1, 4)],
+            layer_blocks: vec!["minecraft:bedrock".to_string()],
+            biome: "minecraft:plains".to_string(),
+            biome_id: 0,
+            lakes: false,
+            features: false,
+            structure_overrides: vec![],
+        });
+        assert!(worldgen::init_overworld(1, crate::name_to_state, gen));
+        for dim in DimId::all_registered() {
+            assert_eq!(
+                flag_bytes(&spawn_info_dim(dim, 0)),
+                [0, 255, 0, 1],
+                "{dim:?}: a flat overworld reports isFlat on every dimension"
+            );
+        }
+        worldgen::reset_dimension_registry();
     }
 }
 /// Push the live world border to one connection as `initialize_border` (`0x25`).

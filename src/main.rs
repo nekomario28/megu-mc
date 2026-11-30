@@ -9673,6 +9673,10 @@ fn vnoise(x: f64, z: f64, cell: i32) -> f64 {
 }
 // surface height: gentle hills, roughly 8..=22
 fn height_at(x: i32, z: i32) -> i32 {
+    // A flat/debug overworld preset answers its layer top without a generator.
+    if let Some(h) = worldgen::custom_surface_height(DimId::Overworld) {
+        return h;
+    }
     if worldgen::enabled() {
         return worldgen::chunk_cols(x >> 4, z >> 4)
             .map(|c| c.surface((x & 15) as usize, (z & 15) as usize))
@@ -21489,7 +21493,13 @@ fn pre_edit_light_chunk(
         .unwrap_or_default();
     let min_y = dim.min_y();
     let mut blocks = Vec::with_capacity(dim.height() as usize * 256);
-    let flat_heights = (dim == DimId::Overworld && !worldgen::enabled()).then(|| {
+    // The fake-terrain shortcut is only for a world with no generator at all;
+    // a flat/debug overworld preset answers through `terrain_section_dim` like
+    // a custom Flat dimension does.
+    let flat_heights = (dim == DimId::Overworld
+        && !worldgen::enabled()
+        && worldgen::custom_surface_height(dim).is_none())
+    .then(|| {
         std::array::from_fn::<_, 256, _>(|i| {
             height_at(cx * 16 + (i & 15) as i32, cz * 16 + (i >> 4) as i32)
         })
@@ -24983,6 +24993,48 @@ fn write_server_fatal_crash_report(panic_msg: &str) {
     }
 }
 
+/// The overworld `ChunkGenerator` this boot installs, resolved like vanilla's
+/// persisted `WorldGenSettings`: an existing save_v2 world's `WGS1` record wins
+/// (a pre-record save means the normal preset), then an imported Anvil
+/// level.dat's `WorldGenSettings.dimensions."minecraft:overworld".generator`,
+/// and only a genuinely new world reads `level-type`/`generator-settings`.
+fn boot_overworld_generator(anvil_level: Option<&AnvilLevelDat>) -> worldgen::OverworldGenerator {
+    let save_dir = world_save_dir();
+    if dim_overlay_path(&save_dir, DimId::Overworld).exists() {
+        match load_worldgen_save_in(&save_dir) {
+            Ok(Some(record)) => match worldgen::overworld_gen_from_save(&record, name_to_state) {
+                Some(gen) => return gen,
+                None => {
+                    eprintln!("[spine] refusing world save: corrupt world generator record");
+                    std::process::exit(1);
+                }
+            },
+            // A save without the record predates world presets: it is a normal
+            // noise world, and `level-type` must not rewrite it.
+            Ok(None) => return worldgen::OverworldGenerator::normal(),
+            Err(error) => {
+                eprintln!("[spine] refusing world save: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if let Some(level) = anvil_level {
+        if let Some(generator) = level.worldgen_overworld_generator() {
+            match worldgen::overworld_gen_from_json(&generator, name_to_state) {
+                Some(gen) => return gen,
+                None => eprintln!(
+                    "[wg] level.dat WorldGenSettings overworld generator did not parse; using minecraft:normal"
+                ),
+            }
+        }
+    }
+    worldgen::resolve_overworld_generator(
+        &std::env::var("MEGU_LEVEL_TYPE").unwrap_or_default(),
+        &std::env::var("MEGU_GENERATOR_SETTINGS").unwrap_or_default(),
+        name_to_state,
+    )
+}
+
 fn main() {
     // `MEGU_STARTUP_PROFILE=1` prints one `[startup]` line per stage to stderr
     // (src/startup_bench.rs); unarmed it costs one `OnceLock` read per mark.
@@ -26100,10 +26152,10 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let anvil_seed = match anvil_world_dir_from_env() {
+    let anvil_level = match anvil_world_dir_from_env() {
         Some(dir) if dir.join("level.dat").is_file() => {
             match read_level_dat_path(&dir.join("level.dat")) {
-                Ok(level) => Some(level.seed() as u64),
+                Ok(level) => Some(level),
                 Err(error) => {
                     eprintln!("[spine] refusing Anvil world seed: {error}");
                     std::process::exit(1);
@@ -26112,6 +26164,7 @@ fn main() {
         }
         _ => None,
     };
+    let anvil_seed = anvil_level.as_ref().map(|level| level.seed() as u64);
     if matches!((saved_seed, anvil_seed), (Some(saved), Some(anvil)) if saved != anvil) {
         eprintln!("[spine] refusing world start: save_v2 and Anvil level.dat world seeds disagree");
         std::process::exit(1);
@@ -26130,7 +26183,12 @@ fn main() {
         let _ = vanilla_jar_data();
     }
     if std::env::var("MEGU_WG").ok().as_deref() != Some("old") {
-        if worldgen::init(wg_seed, name_to_state) {
+        // The overworld world preset resolves like vanilla's
+        // `WorldGenSettings`: an existing save's WGS1 record — or an imported
+        // Anvil level.dat's generator — wins; `level-type`/
+        // `generator-settings` only choose a NEW world's generator.
+        let overworld_gen = boot_overworld_generator(anvil_level.as_ref());
+        if worldgen::init_overworld(wg_seed, name_to_state, overworld_gen) {
             // The Nether and the End are generated by the same seed with their own noise
             // settings, so they are installed here, once, next to the Overworld: a streamed
             // Nether section must not depend on a diagnostic having loaded the Nether first.
@@ -26145,8 +26203,12 @@ fn main() {
                     );
                 }
             }
+            // A flat/debug overworld has no density field to scan; its surface
+            // is the preset's layer top (first air), like `getSpawnHeight`.
+            let spawn_surface = worldgen::custom_surface_height(DimId::Overworld)
+                .unwrap_or_else(|| worldgen::surface_of(0, 0));
             *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) =
-                (0.5, worldgen::surface_of(0, 0) as f64 + 0.5, 0.5, 0.0);
+                (0.5, spawn_surface as f64 + 0.5, 0.5, 0.0);
             eprintln!("[wg] vanilla datapack worldgen active (seed {})", wg_seed);
             if let Ok(spec) = std::env::var("MEGU_DFDUMP") {
                 worldgen::dfdump(&spec);

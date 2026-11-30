@@ -353,7 +353,15 @@ const SERVER_PROPERTIES_KEYS: &[(&str, &str)] = &[
     ("motd", "MEGU_MOTD"),
     ("max-players", "MEGU_MAX_PLAYERS"),
     ("level-seed", "MEGU_SEED"),
-    ("network-compression-threshold", "MEGU_COMPRESSION_THRESHOLD"),
+    // Vanilla's world preset selection (`DedicatedServerProperties`): the world
+    // preset key and the flat generator's settings JSON. They only choose a NEW
+    // world's generator — an existing save's WGS1 record wins, like level.dat.
+    ("level-type", "MEGU_LEVEL_TYPE"),
+    ("generator-settings", "MEGU_GENERATOR_SETTINGS"),
+    (
+        "network-compression-threshold",
+        "MEGU_COMPRESSION_THRESHOLD",
+    ),
     ("enforce-whitelist", "MEGU_WHITELIST_ENABLED"),
     ("white-list", "MEGU_WHITELIST_ENABLED"),
     ("difficulty", "MEGU_DIFFICULTY"),
@@ -549,6 +557,11 @@ const SERVER_CONFIG_KEYS: &[(&str, &str)] = &[
     ("motd", "MEGU_MOTD"),
     ("max_players", "MEGU_MAX_PLAYERS"),
     ("seed", "MEGU_SEED"),
+    // The world preset (`level-type`/`generator-settings` in server.properties
+    // land on the same variables): only a NEW world's generator — an existing
+    // save's WGS1 record wins, like vanilla's level.dat WorldGenSettings.
+    ("level_type", "MEGU_LEVEL_TYPE"),
+    ("generator_settings", "MEGU_GENERATOR_SETTINGS"),
     ("compression_threshold", "MEGU_COMPRESSION_THRESHOLD"),
     ("allowlist", "MEGU_ALLOWLIST"),
     ("idle_timeout_secs", "MEGU_IDLE_TIMEOUT_SECS"),
@@ -1592,9 +1605,12 @@ mod server_config_tests {
              white-list=true\n\
              enforce-whitelist=false\n\
              escaped\\=key=v\n\
-             unicode=\\u00e9\n",
+             unicode=\\u00e9\n\
+             level-type=minecraft\\:flat\n\
+             generator-settings={\"layers\":[{\"block\":\"minecraft:stone\",\"height\":9}]}\n",
         );
         assert_eq!(props["server-port"], "25565");
+        assert_eq!(props["level-type"], "minecraft:flat");
         assert_eq!(props["motd"], "A: escaped server\nline two");
         assert_eq!(props["max-players"], "5");
         assert_eq!(props["escaped=key"], "v");
@@ -1611,8 +1627,15 @@ mod server_config_tests {
         assert!(!got.contains_key("MEGU_MOTD")); // environment won
         assert!(!got.contains_key("MEGU_BIND_ADDR")); // `server-ip=` skipped
         assert_eq!(got["MEGU_MAX_PLAYERS"], "5");
+        // `level-type`/`generator-settings` land on the worldgen variables.
+        assert_eq!(got["MEGU_LEVEL_TYPE"], "minecraft:flat");
+        assert_eq!(
+            got["MEGU_GENERATOR_SETTINGS"],
+            "{\"layers\":[{\"block\":\"minecraft:stone\",\"height\":9}]}"
+        );
         assert_eq!(got["MEGU_IDLE_TIMEOUT_SECS"], "600"); // minutes × 60
         assert_eq!(got["MEGU_OP_PERMISSION_LEVEL"], "4"); // clamped to 1..=4
+
         // `enforce-whitelist` wins over `white-list` for the shared variable.
         assert_eq!(got["MEGU_WHITELIST_ENABLED"], "false");
     }
