@@ -206,6 +206,10 @@ pub struct EntityAppearanceQuery<'a> {
     pub entity_name: Option<&'a str>,
     pub uuid: Option<[u8; 16]>,
     pub variant: Option<&'a str>,
+    /// Raw String-serialized variant metadata (`EntityVisualState::
+    /// mob_variant_text`), e.g. `MushroomCow.DATA_TYPE`'s `"red"`/`"brown"`.
+    /// Owned because the wire string has no `'static` facts-table backing.
+    pub variant_text: Option<String>,
     pub color: Option<&'a str>,
     pub sheared: bool,
     pub powered: bool,
@@ -1099,6 +1103,24 @@ fn variant_base_key(query: &EntityAppearanceQuery<'_>, name: &str) -> Option<Str
             };
             format!("entity/{directory}/{wood}.png")
         }
+        // `MushroomCowRenderer.getTextureLocation` (`glq.a`): the renderer's
+        // static `Map<MushroomType, ResourceLocation>` picks
+        // `brown_mooshroom.png` for `cfr.a.b` and `red_mooshroom.png`
+        // otherwise — `cfr.a.a` ("red") is also the `DATA_TYPE` SynchedEntityData
+        // default (`aka.a(cfr.class, ajy.e)`), so an absent/unknown string keeps
+        // the red sheet exactly like vanilla's `t()` fallback.
+        "mooshroom" => {
+            let variant = query
+                .variant_text
+                .as_deref()
+                .map(normalize_token)
+                .unwrap_or_default();
+            if variant == "brown" {
+                "entity/cow/brown_mooshroom.png".to_owned()
+            } else {
+                "entity/cow/red_mooshroom.png".to_owned()
+            }
+        }
         // `PaintingVariant` metadata resolves through
         // `RuntimeEntityAppearanceAtlas::painting_variant_name` to the
         // variant's `asset_id`; the sheet is `textures/painting/<asset>.png`,
@@ -1489,6 +1511,10 @@ fn entity_catalog_keys() -> Vec<String> {
     }
     keys.push("boat/pale_oak.png".to_owned());
     keys.push("chest_boat/pale_oak.png".to_owned());
+    // `MushroomCowRenderer`'s variant sheet (`glq.a` map): the red sheet is
+    // the entity's registered texture (`ENTITY_TEXTURE_ALIASES`), so only
+    // the brown variant needs a catalog slot.
+    keys.push("cow/brown_mooshroom.png".to_owned());
     keys.sort();
     keys.dedup();
     keys
@@ -2015,6 +2041,34 @@ mod tests {
             alban_layers.base_uv, kebab_layers.base_uv,
             "distinct painting variants must not share one sheet rectangle"
         );
+    }
+
+    /// `MushroomCowRenderer.getTextureLocation` (`glq.a`) picks the sheet
+    /// from `MushroomCow.DATA_TYPE` (`cfr.cc`, String at index 17): `"brown"`
+    /// selects `brown_mooshroom.png`, everything else — including the
+    /// `cfr.a.a` SynchedEntityData default `"red"` — keeps `red_mooshroom.png`.
+    #[test]
+    fn mooshroom_variant_selects_the_renderer_texture() {
+        let brown = EntityAppearanceQuery {
+            entity_name: Some("minecraft:mooshroom"),
+            variant_text: Some("brown".to_owned()),
+            ..EntityAppearanceQuery::default()
+        };
+        assert_eq!(
+            variant_base_key(&brown, "mooshroom").as_deref(),
+            Some("entity/cow/brown_mooshroom.png")
+        );
+        for absent in [None, Some("red".to_owned()), Some("unexpected".to_owned())] {
+            let query = EntityAppearanceQuery {
+                entity_name: Some("minecraft:mooshroom"),
+                variant_text: absent,
+                ..EntityAppearanceQuery::default()
+            };
+            assert_eq!(
+                variant_base_key(&query, "mooshroom").as_deref(),
+                Some("entity/cow/red_mooshroom.png")
+            );
+        }
     }
 
     /// `armor_trims.json` re-emits each base texture once per palette, so the

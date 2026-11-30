@@ -2964,6 +2964,12 @@ pub struct TrackedEntity {
     pub last_animation: Option<u8>,
     /// Bitmask of equipment slot IDs seen in `set_equipment` (bits 0..=7).
     pub equipment_slots: u8,
+    /// `add_entity` object data (`ClientboundAddEntityPacket.data`) —
+    /// entity-type-specific spawn data. For `ItemFrame`/`GlowItemFrame` it is
+    /// `Direction.get3DDataValue()` of the wall the frame hangs on
+    /// (`ItemFrame.createSpawnPacket` →
+    /// `new ClientboundAddEntityPacket(this, direction.get3DDataValue(), pos)`).
+    pub spawn_data: i32,
 }
 
 /// One block entity tracked from chunk payloads and `block_entity_data`
@@ -3071,6 +3077,10 @@ pub struct EntityVisualState {
     /// `TamableAnimal.DATA_FLAGS_ID` (`bul.cd`) tame bit `0x04` — set when the
     /// owner UUID lands (`bul.b(ZZ)`), read for wolf/cat/parrot.
     pub tame: Option<bool>,
+    /// String-serialized mob variant, e.g. `MushroomCow.DATA_TYPE`
+    /// (`cfr.cc`, `ajy.e` String serializer at index 17): the wire carries
+    /// the `MushroomType` name (`"red"`/`"brown"`, `cfr.a.d`) verbatim.
+    pub mob_variant_text: Option<String>,
 }
 
 /// Decoded visual state for a tracked block entity or its latest `0x55` event.
@@ -5881,6 +5891,18 @@ impl WorldState {
             "minecraft:horse" => {
                 visual.horse_variant = as_varint(18);
             }
+            "minecraft:mooshroom" => {
+                // `cfr.cc` `DATA_TYPE`: `ajy.e` String serializer; index 17
+                // follows the shared `Entity`/`AgeableMob`/`Animal`/`Cow`
+                // prefix exactly like the other mob slots above. The value
+                // is the `MushroomType` serialized name (`cfr.a.d`).
+                visual.mob_variant_text = match value(17) {
+                    Some(crate::protocol::DecodedEntityMetadataValue::String(name)) => {
+                        Some(name.clone())
+                    }
+                    _ => None,
+                };
+            }
             "minecraft:boat" | "minecraft:chest_boat" => {
                 visual.mob_variant = as_varint(11);
             }
@@ -6054,6 +6076,7 @@ impl WorldState {
                 vx,
                 vy,
                 vz,
+                data,
                 ..
             } => {
                 // Bounded: a full table ignores excess spawns; re-spawning a
@@ -6074,6 +6097,7 @@ impl WorldState {
                         hurt_ticks: 0,
                         last_animation: None,
                         equipment_slots: 0,
+                        spawn_data: *data,
                     };
                     self.entities.insert(*eid, entity);
                 }
@@ -9325,6 +9349,7 @@ mod survival_wiring_tests {
                     hurt_ticks: 0,
                     last_animation: None,
                     equipment_slots: 0,
+                    spawn_data: 0,
                 },
             );
         };
@@ -9478,6 +9503,20 @@ mod survival_wiring_tests {
         assert_eq!(
             world.entity_visual_state(15).unwrap().wither_invul_ticks,
             Some(220)
+        );
+
+        // Mooshroom (70): `cfr.cc` `DATA_TYPE` is the `ajy.e` String slot at
+        // index 17 carrying the `MushroomType` serialized name
+        // (`cfr.a.d` — `"red"`/`"brown"`).
+        spawn(&mut world, 16, 70);
+        set_meta(&mut world, 16, vec![(17, Meta::String("brown".to_owned()))]);
+        assert_eq!(
+            world
+                .entity_visual_state(16)
+                .unwrap()
+                .mob_variant_text
+                .as_deref(),
+            Some("brown")
         );
     }
 

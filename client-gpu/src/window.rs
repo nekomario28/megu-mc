@@ -16374,6 +16374,12 @@ fn entity_appearance_query<'a>(
             .map(|(_, _, level)| u8::try_from(level.clamp(0, 5)).unwrap_or(0))
             .unwrap_or(0),
         variant,
+        // String-serialized variants bypass the `mob_variants` facts table:
+        // `MushroomCow.DATA_TYPE` ships the `MushroomType` name on the wire
+        // and `variant_base_key` maps it to the renderer's texture pair.
+        variant_text: visual
+            .as_ref()
+            .and_then(|state| state.mob_variant_text.clone()),
         marking,
         horse_armor,
         collar_color: visual
@@ -16426,6 +16432,12 @@ fn entity_appearance_cache_key(
         mix(live_painting_variant_id(live, eid).unwrap_or(-1).max(-1) as u64);
         mix(visual.collar_color.unwrap_or(-1).max(-1) as u64);
         mix(u64::from(visual.tame.unwrap_or(false)));
+        if let Some(text) = visual.mob_variant_text.as_deref() {
+            for byte in text.bytes() {
+                mix(u64::from(byte));
+            }
+            mix(0xff);
+        }
     }
     if let Some(tracked) = tracked {
         mix(u64::from(tracked.equipment_slots));
