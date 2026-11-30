@@ -6787,6 +6787,16 @@ impl GpuApp {
             active.renderer.set_visual_style(settings.visual.preset);
             let (blur_active, blur_radius) = self.ui.menu_blur_state();
             active.renderer.set_menu_blur(blur_active, blur_radius);
+            // W11 opt-in visual producers: the procedural stellar night
+            // sky and the hybrid cubic-cloud ground shadows are
+            // independent of the preset — `Vanilla` + both toggles off
+            // stays pixel-pure (zero allocations, bit-identical sky).
+            active
+                .renderer
+                .set_stellar_night_sky(settings.visual.stellar_night_sky);
+            active
+                .renderer
+                .set_hybrid_cubic_clouds(settings.visual.hybrid_cubic_clouds);
             stage_live_held_map(
                 &self.ui,
                 self.live.as_ref(),
@@ -11300,6 +11310,14 @@ impl GpuApp {
                 .renderer
                 .set_biome_sky_fog_colors(sky, fog, water_fog);
         }
+        // The opt-in stellar sky's aurora gate reads the camera biome's
+        // vanilla climate temperature — the same
+        // `VANILLA_BIOME_CLIMATES_1_21_1` table the tint resolver installs.
+        // `None` (no resident chunk) fails closed to warm/`0`.
+        active.renderer.set_world_env_cold_biome(live_cold_biome_amount(
+            live,
+            camera_position.map(f64::from),
+        ));
         // `ItemInHandRenderer`/`LevelRenderer` glint uniforms: vanilla has
         // no speed/strength settings, so the pinned defaults are the live
         // values `GpuRenderer::set_glint_options` forwards to every glint
@@ -15812,6 +15830,32 @@ fn live_biome_atmosphere(
         ]
     };
     Some((rgb(colors.sky), rgb(colors.fog), rgb(colors.water_fog)))
+}
+
+/// Cold-biome `0..=1` aurora gate for the opt-in stellar sky: the camera
+/// biome's vanilla climate temperature mapped onto the `StellarSkyFrame`
+/// `cold_biome` lane. Vanilla snow starts below temperature `0.15`
+/// (`Biome.climateSettings.temperature` drives `coldEnoughToSnow`), and
+/// `-0.7` (frozen/jagged peaks) saturates the gate at `1.0`. Unknown
+/// biomes and missing chunk columns fail closed to `0` — warm, no
+/// aurora.
+fn live_cold_biome_amount(live: &LiveSession, position: Option<[f64; 3]>) -> f32 {
+    const SNOW_TEMPERATURE: f32 = 0.15;
+    const COLDEST_TEMPERATURE: f32 = -0.7;
+    let Some(position) = position else {
+        return 0.0;
+    };
+    let Some(biome_id) = biome_id_at_position(&live.world, position) else {
+        return 0.0;
+    };
+    let Some(entry) = megu_client::world::VANILLA_BIOME_CLIMATES_1_21_1
+        .iter()
+        .find(|entry| entry.biome_id == biome_id)
+    else {
+        return 0.0;
+    };
+    ((SNOW_TEMPERATURE - entry.temperature) / (SNOW_TEMPERATURE - COLDEST_TEMPERATURE))
+        .clamp(0.0, 1.0)
 }
 
 fn extract_item_icon_cell(atlas: &megu_ui::draw::ItemIconAtlas, name: &str) -> Option<Vec<u8>> {

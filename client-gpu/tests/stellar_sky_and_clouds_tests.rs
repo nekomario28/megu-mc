@@ -13,18 +13,27 @@
 //!   Greenstein silver lining), darkens undersides, stays bounded and
 //!   finite, and [`sample_cloud_shadow_attenuation`] stays inside
 //!   `0.65..=1.0`, deterministic and coverage-scaled.
+//! - W11 live wiring: `GpuRenderer::set_stellar_night_sky` /
+//!   `set_hybrid_cubic_clouds` drive the real composed-frame path —
+//!   the opt-in pass stays unallocated in `Vanilla`, lazily allocates on
+//!   an enabled night frame, respects the exposure override, and adds
+//!   light to real readback pixels.
 
-use megu_client_gpu::renderer::gpu_device_for_test;
+use megu_client_gpu::atmosphere::{AtmosphereParams, BiomeAtmosphereBlender, ChunkFadeTracker};
+use megu_client_gpu::live_session::LiveSession;
+use megu_client_gpu::renderer::{gpu_device_for_test, ComposedFrame, GpuRenderer, OFFSCREEN_FORMAT};
 use megu_client_gpu::world_env_pass::{
     evaluate_stellar_sky, star_blackbody_rgb, stellar_exposure_gain,
     stellar_sky_gpu_uniform, StellarDimensionKind, StellarSkyFrame, StellarSkyGpuUniform,
     StellarSkyProfile, STELLAR_SKY_WGSL,
 };
+use megu_client_gpu::Camera;
 use megu_client_mesh::vanilla_plus_nature::{
     evaluate_hybrid_cubic_cloud_face, sample_cloud_shadow_attenuation,
     sample_cloud_shadow_attenuation_with, HybridCloudShadingParams,
     CLOUD_SHADOW_ATTENUATION_FLOOR,
 };
+use megu_client_mesh::vfx_engine::DynamicColoredLight;
 use megu_client_mesh::RenderBackendPreference;
 use wgpu::naga::front::wgsl;
 use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
@@ -420,4 +429,127 @@ fn hybrid_cloud_shadow_attenuation_is_soft_bounded_and_deterministic() {
     let early = sample_cloud_shadow_attenuation([40.0, 40.0], 0.0, 1.0);
     let late = sample_cloud_shadow_attenuation([40.0, 40.0], 30.0, 1.0);
     assert_ne!(early, late, "shadow field must advect with time");
+}
+
+// ---------------------------------------------------------------------------
+// W11 live wiring: the opt-in passes inside `GpuRenderer`
+// ---------------------------------------------------------------------------
+
+/// One composed offscreen frame at `world_time_ticks` (20 ticks/sec day
+/// cycle: 6000 = noon, 18000 = midnight) over an empty live session.
+fn render_live_frame(renderer: &mut GpuRenderer, world_time_ticks: u64) -> Vec<u8> {
+    let mut live = LiveSession::offline_with_null_audio();
+    renderer.update_live_terrain(&live.world);
+    let blender = BiomeAtmosphereBlender::new(AtmosphereParams::default());
+    let tracker = ChunkFadeTracker::new();
+    let lights: [DynamicColoredLight; 0] = [];
+    let camera = Camera {
+        position: [8.0, 64.0, 32.0],
+        yaw_deg: 0.0,
+        pitch_deg: -10.0,
+        ..Camera::default()
+    };
+    let mut frame = ComposedFrame {
+        subworlds: &mut live.subworlds,
+        lights: &lights,
+        atmosphere: &blender,
+        chunk_fades: &tracker,
+        ui_rgba: None,
+        world_revision: 1,
+        world_time_ticks,
+    };
+    renderer
+        .render_offscreen_composed_frame(160, 120, &camera, &mut frame)
+        .expect("composed frame")
+}
+
+fn try_gpu_renderer() -> Option<GpuRenderer> {
+    let ctx = gpu_device_for_test(RenderBackendPreference::Auto)?;
+    Some(GpuRenderer::new(ctx, OFFSCREEN_FORMAT))
+}
+
+/// (a) `set_stellar_night_sky(false)` — the `Vanilla` default — keeps the
+/// pass unallocated through real composed frames; enabling it lazily
+/// allocates on the next encoded frame and disabling drops it again.
+#[test]
+fn stellar_night_sky_toggle_is_zero_cost_until_enabled() {
+    let Some(mut renderer) = try_gpu_renderer() else {
+        return;
+    };
+    assert!(!renderer.stellar_sky_gpu_allocated());
+    // A composed midnight frame with the toggle off must not allocate.
+    let _ = render_live_frame(&mut renderer, 18_000);
+    assert!(!renderer.stellar_sky_gpu_allocated());
+    assert!(renderer.last_stellar_sky_uniform().is_none());
+
+    renderer.set_stellar_night_sky(true);
+    // The toggle alone allocates nothing — the pass is lazy.
+    assert!(!renderer.stellar_sky_gpu_allocated());
+    let _ = render_live_frame(&mut renderer, 18_000);
+    assert!(
+        renderer.stellar_sky_gpu_allocated(),
+        "an enabled night frame must allocate the stellar pass"
+    );
+    let uniform = renderer
+        .last_stellar_sky_uniform()
+        .expect("enabled frame staged the uniform");
+    assert_eq!(uniform.gates[0], 1.0, "enabled gate must reach the shader");
+    assert!(
+        uniform.gates[1] > 0.9,
+        "midnight must resolve full night: gates={:?}",
+        uniform.gates
+    );
+
+    renderer.set_stellar_night_sky(false);
+    assert!(!renderer.stellar_sky_gpu_allocated());
+    assert!(renderer.last_stellar_sky_uniform().is_none());
+}
+
+/// (b) An enabled pass adds real light to night-sky readback pixels, and
+/// the exposure override reaches the uploaded uniform (`adapted_ev`'s
+/// stand-in until the HDR chain drives it live).
+#[test]
+fn stellar_night_sky_adds_light_and_respects_exposure() {
+    let Some(mut renderer) = try_gpu_renderer() else {
+        return;
+    };
+    // Dark-adapted exposure resolves the faint emitters an LDR 8-bit
+    // target would otherwise quantize away.
+    renderer.set_stellar_sky_exposure_override(Some(-2.0));
+    let vanilla = render_live_frame(&mut renderer, 18_000);
+    renderer.set_stellar_night_sky(true);
+    let stellar = render_live_frame(&mut renderer, 18_000);
+
+    let brighter = vanilla
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(stellar.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| (0..3).any(|c| b[c] as i32 > a[c] as i32))
+        .count();
+    assert!(
+        brighter > 0,
+        "the stellar pass must brighten real sky pixels"
+    );
+    let uniform = renderer
+        .last_stellar_sky_uniform()
+        .expect("enabled frame staged the uniform");
+    assert!(
+        (uniform.exposure[0] + 2.0).abs() < 1.0e-6,
+        "exposure override must reach the uniform: {:?}",
+        uniform.exposure
+    );
+
+    // A torch-lit exposure (`ev > +2`) suppresses the faint field — the
+    // uniform lane tracks it exactly.
+    renderer.set_stellar_sky_exposure_override(Some(2.5));
+    let _ = render_live_frame(&mut renderer, 18_000);
+    let bright = renderer
+        .last_stellar_sky_uniform()
+        .expect("second enabled frame staged the uniform");
+    assert!(
+        (bright.exposure[0] - 2.5).abs() < 1.0e-6,
+        "bright exposure must reach the uniform: {:?}",
+        bright.exposure
+    );
 }

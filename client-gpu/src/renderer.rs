@@ -40,6 +40,9 @@ use megu_client_mesh::compact_vertex::{
 };
 use megu_client_mesh::ffi::PackedVertex;
 use megu_client_mesh::vanilla_plus_3d::{ExtrudedMesh, ExtrudedQuad};
+use megu_client_mesh::vanilla_plus_nature::{
+    evaluate_weather_cloud_conditions, WeatherForecastState,
+};
 use megu_client_mesh::vfx_engine::DynamicColoredLight;
 use megu_client_mesh::{
     ao_brightness, box_in_frustum, face_dir_direction, BakedTerrainFace, ChunkUploadBudget,
@@ -115,7 +118,9 @@ use crate::gpu_texture::{
 use crate::vanilla_jar::VanillaParticleTextureAtlas;
 use crate::viewmodel_pass::{draws_hand, FirstPersonViewmodelPass, HandSide};
 use crate::world_env_pass::{
-    CelestialWeatherFrame, TexturedCelestialWeatherPass, TexturedGameplayOverlayPass,
+    sample_cloud_shadow_attenuation_with, stellar_sky_gpu_uniform, CelestialWeatherFrame,
+    HybridCloudShadingParams, StellarSkyFrame, StellarSkyGpuUniform, StellarSkyProfile,
+    TexturedCelestialWeatherPass, TexturedGameplayOverlayPass, STELLAR_SKY_WGSL,
 };
 use crate::{
     build_index_buffer, gpu_capabilities_for, gpu_shader_caps_for, mat4_mul_vec4,
@@ -4687,6 +4692,38 @@ pub struct GpuRenderer {
     /// `ClientLevelData.isFlat` — `getClearColorScale` returns `1.0` for a
     /// flat world and `0.03125` otherwise, scaling the void darkening.
     world_is_flat: bool,
+    /// Settings -> Visual `stellar_night_sky` toggle — opt-in procedural
+    /// Milky Way/aurora pass over `STELLAR_SKY_WGSL`. `false` (the
+    /// `Vanilla` default) keeps [`Self::stellar_sky_gpu`] unallocated and
+    /// nothing drawn.
+    stellar_night_sky: bool,
+    /// Lazily-allocated stellar pass; rebuilt if the target format
+    /// changes (surface reconfigure).
+    stellar_sky_gpu: Option<StellarSkyGpu>,
+    /// Settings -> Visual `hybrid_cubic_clouds` toggle — opt-in drifting
+    /// cubic decks that soften `VolumetricFrame::sun_intensity` through
+    /// `sample_cloud_shadow_attenuation`. `false` returns exactly `1.0`,
+    /// bit-identical in `Vanilla`.
+    hybrid_cubic_clouds: bool,
+    /// `HybridCloudShadingParams` for the live cloud-shadow field — the
+    /// nature pack's canonical weather defaults.
+    hybrid_cloud_params: HybridCloudShadingParams,
+    /// Last [`StellarSkyGpuUniform`] uploaded, kept for diagnostics and
+    /// tests; `None` until an enabled composed frame encodes one.
+    last_stellar_uniform: Option<StellarSkyGpuUniform>,
+    /// Diagnostics/test override for the stellar sky's exposure feed;
+    /// `Some(ev)` pins `StellarSkyProfile::exposure_ev`, `None` restores
+    /// the live `HdrPostPipeline::adapted_ev()` read. Live rendering
+    /// never sets this.
+    stellar_exposure_ev_override: Option<f32>,
+    /// Live cold-biome `0..=1` aurora gate sampled by the window from
+    /// the camera biome's vanilla climate temperature.
+    world_env_cold_biome: f32,
+    /// This frame's camera forward look vector (unit-ish, raw basis
+    /// row) staged by `set_camera`/`render_offscreen_composed_frame` so
+    /// `resolve_frame_sky` — which runs `&self` — can feed the dawn/dusk
+    /// sunrise-fog look-axis tint and the night-vision fog lift.
+    frame_camera_forward: [f32; 3],
     /// `MobEffectInstance` fog drivers for `FogRenderer`'s
     /// `MobEffectFogFunction` pair (`ger$a`/`ger$b`): Blindness remaining
     /// duration in ticks (`u32::MAX` reads as `INFINITE_DURATION`) and
@@ -10559,6 +10596,136 @@ impl SkyGpu {
     }
 }
 
+/// Lazily-allocated opt-in stellar sky pass (`settings.visual.
+/// stellar_night_sky`): [`STELLAR_SKY_WGSL`] drawn additively onto the
+/// depth-1.0 sky pixels the dome just resolved, so terrain-occluded
+/// pixels never reach its fragment stage. `None` while the toggle is
+/// off — the `VisualStylePreset::Vanilla` zero-cost contract.
+struct StellarSkyGpu {
+    pipeline: wgpu::RenderPipeline,
+    uniform: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    format: wgpu::TextureFormat,
+}
+
+impl StellarSkyGpu {
+    fn new(ctx: &GpuDevice, format: wgpu::TextureFormat) -> Self {
+        // `STELLAR_SKY_WGSL`'s vertex emits the fullscreen triangle at
+        // NDC z = 0; the composed pass keeps untouched sky pixels at
+        // depth 1.0 (`SKY_DEPTH_COMPARE`), so the live variant re-seats
+        // the triangle at far depth — a one-token transform that
+        // leaves every fragment term (and the CPU mirror) untouched.
+        let source = STELLAR_SKY_WGSL.replacen(
+            "positions[vertex_index], 0.0, 1.0",
+            "positions[vertex_index], 1.0, 1.0",
+            1,
+        );
+        debug_assert_ne!(
+            source, STELLAR_SKY_WGSL,
+            "STELLAR_SKY_WGSL vertex depth seat moved — update the far-depth patch"
+        );
+        let module = ctx
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("stellar-sky"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Owned(source)),
+            });
+        let layout = ctx
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("stellar-sky-layout"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<
+                            StellarSkyGpuUniform,
+                        >() as u64),
+                    },
+                    count: None,
+                }],
+            });
+        let pipeline_layout = ctx
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("stellar-sky-pipeline-layout"),
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            });
+        let pipeline = ctx
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("stellar-sky-pipeline"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        // `SRC_ALPHA, ONE`: `fs_main`'s alpha carries the
+                        // peak channel so dim emitters composite correctly.
+                        blend: Some(wgpu::BlendState {
+                            color: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::SrcAlpha,
+                                dst_factor: wgpu::BlendFactor::One,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                            alpha: wgpu::BlendComponent::REPLACE,
+                        }),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..wgpu::PrimitiveState::default()
+                },
+                // Same depth-1.0 equality contract as
+                // `MEGU_SKY_ATMOSPHERE_WGSL`: only pixels no geometry
+                // touched reach the fragment stage.
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(SKY_DEPTH_COMPARE),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+        let uniform = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("stellar-sky-uniform"),
+            size: std::mem::size_of::<StellarSkyGpuUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("stellar-sky-bind-group"),
+            layout: &layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform.as_entire_binding(),
+            }],
+        });
+        Self {
+            pipeline,
+            uniform,
+            bind_group,
+            format,
+        }
+    }
+}
+
 struct OffscreenTarget {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
@@ -12002,6 +12169,14 @@ impl GpuRenderer {
             world_env_time_secs: 0.0,
             world_env_cave_amount: 0.0,
             world_is_flat: false,
+            stellar_night_sky: false,
+            stellar_sky_gpu: None,
+            hybrid_cubic_clouds: false,
+            hybrid_cloud_params: HybridCloudShadingParams::default(),
+            last_stellar_uniform: None,
+            stellar_exposure_ev_override: None,
+            world_env_cold_biome: 0.0,
+            frame_camera_forward: [0.0, 0.0, 0.0],
             fog_blindness_ticks: None,
             fog_darkness_ticks: None,
             fog_darkness_blend: 1.0,
@@ -12259,6 +12434,57 @@ impl GpuRenderer {
     pub fn set_world_env_cave_amount(&mut self, cave_amount: f32) {
         self.world_env_cave_amount = if cave_amount.is_finite() {
             cave_amount.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// Settings -> Visual `stellar_night_sky` toggle. `true` lazily
+    /// allocates the additive [`STELLAR_SKY_WGSL`] pass on the next
+    /// composed frame; `false` drops it so `VisualStylePreset::Vanilla`
+    /// keeps the zero-cost contract in both directions.
+    pub fn set_stellar_night_sky(&mut self, enabled: bool) {
+        self.stellar_night_sky = enabled;
+        if !enabled {
+            self.stellar_sky_gpu = None;
+            self.last_stellar_uniform = None;
+        }
+    }
+
+    /// `true` while the opt-in stellar pass holds GPU resources — the
+    /// Vanilla contract is `false` (nothing allocated, nothing drawn).
+    pub fn stellar_sky_gpu_allocated(&self) -> bool {
+        self.stellar_sky_gpu.is_some()
+    }
+
+    /// The uniform last uploaded to the stellar pass, for diagnostics and
+    /// tests; `None` until an enabled composed frame encodes one.
+    pub fn last_stellar_sky_uniform(&self) -> Option<StellarSkyGpuUniform> {
+        self.last_stellar_uniform
+    }
+
+    /// Settings -> Visual `hybrid_cubic_clouds` toggle: drifting cubic
+    /// decks softly attenuate volumetric `sun_intensity` through
+    /// `sample_cloud_shadow_attenuation`. `false` keeps the factor at
+    /// exactly `1.0` — bit-identical in `Vanilla`.
+    pub fn set_hybrid_cubic_clouds(&mut self, enabled: bool) {
+        self.hybrid_cubic_clouds = enabled;
+    }
+
+    /// Diagnostics/test override for the stellar sky's exposure feed.
+    /// `Some(ev)` pins `StellarSkyProfile::exposure_ev` (the profile
+    /// sanitizes to `-8..=8`); `None` restores the live
+    /// `HdrPostPipeline::adapted_ev()` read. Live rendering never sets
+    /// this.
+    pub fn set_stellar_sky_exposure_override(&mut self, ev: Option<f32>) {
+        self.stellar_exposure_ev_override = ev.filter(|v| v.is_finite());
+    }
+
+    /// Live cold-biome `0..=1` aurora gate the window samples from the
+    /// camera biome's vanilla climate temperature.
+    pub fn set_world_env_cold_biome(&mut self, cold_biome: f32) {
+        self.world_env_cold_biome = if cold_biome.is_finite() {
+            cold_biome.clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -16451,6 +16677,9 @@ impl GpuRenderer {
         let eye_y = camera.position[1];
         let camera = camera.with_vanilla_clip_planes();
         self.window_camera.set(Some(camera));
+        // Staged for `resolve_frame_sky`'s `&self` read: the dawn/dusk
+        // fog tint is the camera look-axis dot.
+        self.frame_camera_forward = camera.forward_vector();
         let day_time = self.live_day_time_ticks();
         let atmosphere = self.resolve_frame_sky(day_time, render_distance_blocks, eye_y);
         self.frame_sky = Some(atmosphere);
@@ -16510,6 +16739,19 @@ impl GpuRenderer {
             biome_sky_rgb: self.biome_sky_rgb,
             biome_fog_rgb: self.biome_fog_rgb,
             biome_water_fog_rgb: self.biome_water_fog_rgb,
+            // `Camera.getLookVector` staged by `set_camera` /
+            // `render_offscreen_composed_frame`: `FogRenderer.setupColor`'s
+            // dawn/dusk fog tint is the look-axis dot against the sunrise
+            // direction, so a zero vector keeps that term inert.
+            camera_forward: self.frame_camera_forward,
+            // `GameRenderer.getNightVisionScale` is gated on
+            // `!hasEffect(DARKNESS)`: the live Darkness lane suppresses the
+            // Night Vision fog lift exactly like vanilla.
+            night_vision_scale: if self.light_darkness > 0.0 {
+                0.0
+            } else {
+                self.light_night_vision
+            },
             ..crate::atmosphere::VanillaAtmosphereInput::default()
         })
     }
@@ -17552,6 +17794,18 @@ impl GpuRenderer {
         }
         if let Some(sky) = &self.frame_sky {
             frame.sun_intensity = sky.atmosphere.sun_intensity.max(0.0);
+            // W11 opt-in hybrid cubic clouds: the drifting deck's
+            // ground-shadow field softly attenuates the same sun term the
+            // god-ray march reads. Disabled — or a `0` coverage — returns
+            // exactly `1.0`, so `Vanilla` stays bit-identical.
+            if self.hybrid_cubic_clouds {
+                frame.sun_intensity *= sample_cloud_shadow_attenuation_with(
+                    self.hybrid_cloud_params,
+                    [camera.position[0], camera.position[2]],
+                    frame.time_sec,
+                    self.cloud_shadow_coverage(),
+                );
+            }
             // Cave mist gate: the atmosphere's own "inside a medium"
             // factor (`depth_tint_strength` is 0 in dry air) OR-ed with
             // the window's live sky-light enclosure probe, so walking
@@ -17565,6 +17819,120 @@ impl GpuRenderer {
                 .clamp(0.0, 1.0);
         }
         frame
+    }
+
+    /// Broken-cloud coverage `0..=1` for the hybrid cloud-shadow field —
+    /// the nature pack's own [`evaluate_weather_cloud_conditions`] fed
+    /// with the live rain ramp. No forecast channel reaches the renderer
+    /// on external servers, so `ticks_until_rain_change` stays `None`
+    /// and the vanilla early-ramp path drives the gather; the documented
+    /// neutral `0.5` biome humidity is the pack's plains/forest midpoint.
+    fn cloud_shadow_coverage(&self) -> f32 {
+        evaluate_weather_cloud_conditions(&WeatherForecastState {
+            rain_strength: self.world_env_rain_level,
+            ticks_until_rain_change: None,
+            currently_raining: self.world_env_rain_level > 0.0,
+            biome_humidity: 0.5,
+        })
+        .broken_cloud_coverage
+    }
+
+    /// Exposure the stellar profile samples: the test override when set,
+    /// else the live HDR auto-exposure read — `0.0` EV when the HDR chain
+    /// is inactive (Vanilla LDR), matching the CPU mirror's neutral.
+    fn stellar_exposure_ev(&self) -> f32 {
+        self.stellar_exposure_ev_override.unwrap_or_else(|| {
+            self.hdr_pipeline
+                .as_ref()
+                .map(|hdr| hdr.adapted_ev())
+                .unwrap_or(0.0)
+        })
+    }
+
+    /// Lazily (re)build the stellar pass for `format`; a format change
+    /// (surface reconfigure) rebuilds rather than reusing a mismatched
+    /// pipeline.
+    fn ensure_stellar_sky_gpu(&mut self, format: wgpu::TextureFormat) {
+        if self
+            .stellar_sky_gpu
+            .as_ref()
+            .map_or(true, |gpu| gpu.format != format)
+        {
+            self.stellar_sky_gpu = Some(StellarSkyGpu::new(&self.ctx, format));
+        }
+    }
+
+    /// Decide + stage this frame's stellar draw. Returns `true` only when
+    /// the toggle is on, the resolved sky admits a dome (`Normal`/`End`),
+    /// and the dimension profile is enabled — every other combination is
+    /// the zero-cost Vanilla path. Uploads the
+    /// [`StellarSkyGpuUniform`] the pass binds.
+    fn prepare_stellar_sky_frame(&mut self, target: &ComposedWorldTarget<'_>) -> bool {
+        if !self.stellar_night_sky {
+            return false;
+        }
+        let Some(sky_kind) = self.frame_sky.map(|sky| sky.sky_kind) else {
+            return false;
+        };
+        if !matches!(
+            sky_kind,
+            crate::atmosphere::VanillaSkyKind::Normal | crate::atmosphere::VanillaSkyKind::End
+        ) {
+            return false;
+        }
+        // Any medium/status override replaces the ordinary sky — stars,
+        // aurora and coronae must not composite over lava, water, powder
+        // snow, blindness or darkness fog.
+        if !matches!(
+            self.live_vanilla_fog_override(),
+            crate::atmosphere::VanillaFogOverride::None
+        ) {
+            return false;
+        }
+        let mut profile =
+            StellarSkyProfile::for_dimension_kind(u32::from(self.world_env_dimension_kind));
+        profile.exposure_ev = self.stellar_exposure_ev();
+        if !profile.enabled {
+            return false;
+        }
+        let sun = compute_sun_direction(target.world_time_ticks);
+        let sun_elevation = sun[1].clamp(-1.0, 1.0);
+        // The same twilight ramp `resolve_vanilla_sky` folds into
+        // `night_strength`: smooth `-0.12..=0.12` around the horizon, no
+        // threshold.
+        let t = ((sun_elevation + 0.12) / 0.24).clamp(0.0, 1.0);
+        let night_factor = 1.0 - t * t * (3.0 - 2.0 * t);
+        let frame = StellarSkyFrame {
+            night_factor,
+            // Rain overcast is the live occlusion the shader's
+            // `darkness = night * (1 - cloud)` gate reads; snow is weather,
+            // not a cloud deck.
+            cloud_occlusion: self.world_env_rain_level,
+            cold_biome: self.world_env_cold_biome,
+            sun_dir: sun,
+            sun_elevation,
+            moon_dir: [-sun[0], -sun[1], -sun[2]],
+            time_sec: target.world_time_ticks as f32 / 20.0,
+        }
+        .sanitized();
+        let aspect = target.size.0.max(1) as f32 / target.size.1.max(1) as f32;
+        let tan_half_fov_y = (target.camera.fov_deg.to_radians() * 0.5).tan();
+        let uniform = stellar_sky_gpu_uniform(
+            &profile,
+            &frame,
+            target.camera.forward_vector(),
+            target.camera.right_vector(),
+            target.camera.up_vector(),
+            tan_half_fov_y,
+            aspect,
+        );
+        self.last_stellar_uniform = Some(uniform);
+        self.ensure_stellar_sky_gpu(target.format);
+        let gpu = self.stellar_sky_gpu.as_ref().expect("stellar sky ensured");
+        self.ctx
+            .queue
+            .write_buffer(&gpu.uniform, 0, bytemuck::bytes_of(&uniform));
+        true
     }
 
     /// Run the post stages between the offscreen world image and the
@@ -21139,6 +21507,11 @@ impl GpuRenderer {
         if depth_store == wgpu::StoreOp::Discard {
             self.tbdr_depth_discards += 1;
         }
+        // W11 opt-in stellar sky: stage the uniform + lazily allocate the
+        // pass BEFORE the render pass opens (`&mut self` is unavailable
+        // inside it). The draw itself lands right after the sky dome so
+        // it composites onto the same depth-1.0 sky pixels.
+        let stellar_draw = self.prepare_stellar_sky_frame(target);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("composed-world"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -21210,6 +21583,16 @@ impl GpuRenderer {
         pass.set_pipeline(&self.sky.pipeline);
         pass.set_bind_group(0, &self.sky.bind_group, &[]);
         pass.draw(0..3, 0..1);
+        // W11 opt-in stellar sky: same depth-1.0 equality contract as the
+        // dome, so stars only land on untouched sky pixels and never
+        // brighten terrain. Additive `SRC_ALPHA, ONE` composites the
+        // Milky Way/aurora emitters over the resolved dome colour.
+        if stellar_draw {
+            let gpu = self.stellar_sky_gpu.as_ref().expect("stellar pass prepared above");
+            pass.set_pipeline(&gpu.pipeline);
+            pass.set_bind_group(0, &gpu.bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
 
         // All depth-writing world objects precede glass and water. Alpha
         // sub-worlds, particles and debug lines draw over those surfaces.
@@ -21901,6 +22284,9 @@ impl GpuRenderer {
             self.ensure_scaled_target(world_w, world_h);
         }
         let aspect = world_w as f32 / world_h as f32;
+        // Stage the look vector for `resolve_frame_sky`'s `&self` read —
+        // this path bypasses `set_camera`, so it sets it directly.
+        self.frame_camera_forward = camera.forward_vector();
         // Resolve the frame sky first: the fog end caps the shadow-cascade
         // split range (`prepare_shadow`), and both consumers read the same
         // `SkyFogOutput` so they can never disagree.
@@ -23441,6 +23827,161 @@ mod color_space_boundary_tests {
         );
         let water = renderer.resolve_frame_sky(6_000, rd, 64.0);
         assert!(water.fog_rgb.iter().any(|c| *c > 0.5), "{:?}", water.fog_rgb);
+    }
+
+    /// W11 live wiring: `set_camera` stages the camera look vector into
+    /// `resolve_frame_sky`, so the dawn/dusk sunrise fog tint follows the
+    /// actual view direction; the Night Vision lane feeds
+    /// `night_vision_scale` only while the Darkness lane is off.
+    #[test]
+    fn live_camera_and_light_lanes_feed_the_frame_sky() {
+        use super::{request_gpu_device, GpuRenderer, OFFSCREEN_FORMAT};
+        use crate::Camera;
+        use megu_client_mesh::RenderBackendPreference;
+        let Ok(ctx) = request_gpu_device(RenderBackendPreference::Auto, None, None) else {
+            crate::renderer::skip_without_gpu("live sky input test: no wgpu adapter");
+            return;
+        };
+        let mut renderer = GpuRenderer::new(ctx, OFFSCREEN_FORMAT);
+        // `set_world_env_frame` is the window's per-frame producer; its
+        // `sun_dir` lane is what `live_day_time_ticks` reads back.
+        let env = |renderer: &mut GpuRenderer, ticks: u64| {
+            renderer.set_world_env_frame(
+                0,
+                0.0,
+                0.0,
+                0,
+                crate::atmosphere::CameraFluid::None,
+                false,
+                0,
+                megu_client_mesh::builtin_shadow_wgsl::compute_sun_direction(ticks),
+                0.0,
+            );
+        };
+        let position = [8.0, 64.0, 8.0];
+        let camera = |yaw: f32| Camera {
+            position,
+            yaw_deg: yaw,
+            pitch_deg: 0.0,
+            ..Camera::default()
+        };
+        let aspect = 16.0 / 9.0;
+
+        // Dawn (tick 0): the +X look axis tints the fog, -X leaves it
+        // vanilla — `set_camera` must stage `forward_vector`, not leave
+        // the inert `[0; 3]` default.
+        env(&mut renderer, 0);
+        let toward = renderer.set_camera(&camera(90.0), aspect);
+        let away = renderer.set_camera(&camera(-90.0), aspect);
+        assert_ne!(
+            toward.fog_rgb, away.fog_rgb,
+            "dawn fog tint must follow the staged look vector: {toward:?} vs {away:?}"
+        );
+
+        // Noon (tick 6000): no sunrise colour, the look axis is inert.
+        env(&mut renderer, 6_000);
+        let noon_toward = renderer.set_camera(&camera(90.0), aspect);
+        let noon_away = renderer.set_camera(&camera(-90.0), aspect);
+        assert_eq!(noon_toward.fog_rgb, noon_away.fog_rgb);
+
+        // Midnight (tick 18000): Night Vision lifts the fog; the Darkness
+        // lane suppresses it exactly like vanilla's
+        // `hasEffect(DARKNESS)` gate on `getNightVisionScale`.
+        env(&mut renderer, 18_000);
+        renderer.set_light_effect_state(0.0, 0.0, 0.0);
+        let nv_off = renderer.set_camera(&camera(0.0), aspect);
+        renderer.set_light_effect_state(1.0, 0.0, 0.0);
+        let nv_on = renderer.set_camera(&camera(0.0), aspect);
+        assert_ne!(
+            nv_on.fog_rgb, nv_off.fog_rgb,
+            "night vision must lift the live midnight fog"
+        );
+        renderer.set_light_effect_state(1.0, 1.0, 0.0);
+        let nv_dark = renderer.set_camera(&camera(0.0), aspect);
+        assert_eq!(
+            nv_dark.fog_rgb, nv_off.fog_rgb,
+            "the Darkness effect suppresses the Night Vision fog lift"
+        );
+    }
+
+    /// W11: `set_hybrid_cubic_clouds` modulates
+    /// `VolumetricFrame::sun_intensity` through the live cloud-shadow
+    /// field — `1.0`/bit-identical while disabled, the sampled
+    /// attenuation while enabled.
+    #[test]
+    fn hybrid_cloud_toggle_scales_volumetric_sun_intensity() {
+        use super::{request_gpu_device, GpuRenderer, OFFSCREEN_FORMAT};
+        use crate::world_env_pass::{
+            sample_cloud_shadow_attenuation_with, HybridCloudShadingParams,
+        };
+        use crate::Camera;
+        use megu_client_mesh::RenderBackendPreference;
+        let Ok(ctx) = request_gpu_device(RenderBackendPreference::Auto, None, None) else {
+            crate::renderer::skip_without_gpu("cloud shadow test: no wgpu adapter");
+            return;
+        };
+        let mut renderer = GpuRenderer::new(ctx, OFFSCREEN_FORMAT);
+        renderer.set_world_env_frame(
+            0,
+            1.0,
+            0.0,
+            0,
+            crate::atmosphere::CameraFluid::None,
+            false,
+            0,
+            megu_client_mesh::builtin_shadow_wgsl::compute_sun_direction(6_000),
+            0.0,
+        );
+        let camera = Camera {
+            position: [12.0, 64.0, -8.0],
+            yaw_deg: 0.0,
+            pitch_deg: -10.0,
+            ..Camera::default()
+        };
+        let _ = renderer.set_camera(&camera, 16.0 / 9.0);
+        let world_time_ticks = 6_000u64;
+
+        // Disabled (Vanilla default): the sun term passes through
+        // untouched — `sun_intensity` is exactly the atmosphere value.
+        renderer.set_hybrid_cubic_clouds(false);
+        let plain = renderer.volumetric_frame(&camera, world_time_ticks, 16.0 / 9.0);
+        let atmosphere = renderer
+            .frame_sky
+            .expect("set_camera staged the frame sky")
+            .atmosphere
+            .sun_intensity
+            .max(0.0);
+        assert!(atmosphere > 0.0, "noon sun must be lit: {atmosphere}");
+        assert_eq!(
+            plain.sun_intensity, atmosphere,
+            "disabled hybrid clouds must keep sun_intensity bit-identical"
+        );
+
+        // Enabled under full rain the deck coverage is high; the field
+        // attenuation at this site/time must reproduce exactly.
+        renderer.set_hybrid_cubic_clouds(true);
+        let coverage = renderer.cloud_shadow_coverage();
+        assert!(coverage > 0.0, "full rain must raise cloud coverage");
+        let shaded = renderer.volumetric_frame(&camera, world_time_ticks, 16.0 / 9.0);
+        let expected = atmosphere
+            * sample_cloud_shadow_attenuation_with(
+                HybridCloudShadingParams::default(),
+                [camera.position[0], camera.position[2]],
+                shaded.time_sec,
+                coverage,
+            );
+        assert!(
+            (shaded.sun_intensity - expected).abs() < 1.0e-6,
+            "enabled hybrid clouds must apply the sampled attenuation: {} vs {expected}",
+            shaded.sun_intensity
+        );
+        assert!(
+            shaded.sun_intensity <= plain.sun_intensity
+                && shaded.sun_intensity >= plain.sun_intensity * 0.6,
+            "attenuation stays inside the soft floor: {} vs {}",
+            shaded.sun_intensity,
+            plain.sun_intensity
+        );
     }
 
     /// Both seamless-portal WGSL stages parse and validate under naga —
