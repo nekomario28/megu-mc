@@ -9058,10 +9058,15 @@ mod p5d_parity_tests {
             apply_scoreboard_command(&mut board, &["objectives", "add", "bad", "notacriterion"]),
             Err("Unknown scoreboard criterion: notacriterion".into())
         );
-        // the stat aliases map onto a usable objective (writable dummy form).
+        // xp is a read-only player-stat criterion; writes use the writable
+        // dummy/trigger objectives instead.
         assert_eq!(
             apply_scoreboard_command(&mut board, &["players", "set", "s1", "obj_xp", "9"]),
-            Ok("s1 has 9 in obj_xp".into())
+            Err("Objective is read-only".into())
+        );
+        assert_eq!(
+            apply_scoreboard_command(&mut board, &["players", "set", "s1", "obj_dummy", "9"]),
+            Ok("s1 has 9 in obj_dummy".into())
         );
 
         // objectives modify displayname + rendertype.
@@ -9111,15 +9116,15 @@ mod p5d_parity_tests {
         );
 
         // players list: all tracked holders, then per-holder breakdown.
-        apply_scoreboard_command(&mut board, &["players", "set", "s2", "obj_xp", "4"]).unwrap();
-        apply_scoreboard_command(&mut board, &["players", "set", "s1", "obj_air", "2"]).unwrap();
+        apply_scoreboard_command(&mut board, &["players", "set", "s2", "obj_dummy", "4"]).unwrap();
+        apply_scoreboard_command(&mut board, &["players", "set", "s1", "obj_trigger", "2"]).unwrap();
         assert_eq!(
             apply_scoreboard_command(&mut board, &["players", "list"]),
             Ok("2 score holders: s1, s2".into())
         );
         assert_eq!(
             apply_scoreboard_command(&mut board, &["players", "list", "s1"]),
-            Ok("2 scores for s1: [2] obj_air, [9] obj_xp".into())
+            Ok("2 scores for s1: [9] obj_dummy, [2] obj_trigger".into())
         );
         assert_eq!(
             apply_scoreboard_command(&mut board, &["players", "list", "ghost"]),
@@ -9131,7 +9136,7 @@ mod p5d_parity_tests {
             Some(2)
         );
         assert_eq!(
-            execute_legacy_result("scoreboard", "2 scores for s1: [2] obj_air, [9] obj_xp"),
+            execute_legacy_result("scoreboard", "2 scores for s1: [9] obj_dummy, [2] obj_trigger"),
             Some(2)
         );
     }
@@ -11968,6 +11973,31 @@ mod parity_51_gr_tests {
         }
     }
 
+    /// `@e` reads both global entity registries. Tests in this module add only
+    /// their own clients, but earlier serial tests can leave entities behind;
+    /// park the whole pair so fanout assertions measure this fixture rather
+    /// than the size of the suite that ran before it.
+    struct P51Entities {
+        clients: Vec<Arc<Client>>,
+        mobs: Vec<Arc<Mob>>,
+    }
+
+    impl P51Entities {
+        fn take() -> Self {
+            Self {
+                clients: std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner())),
+                mobs: std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner())),
+            }
+        }
+    }
+
+    impl std::ops::Drop for P51Entities {
+        fn drop(&mut self) {
+            *clients().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.clients);
+            *mobs().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.mobs);
+        }
+    }
+
     fn p51_put_block(
         dim: DimId,
         pos: (i32, i32, i32),
@@ -12138,6 +12168,7 @@ mod parity_51_gr_tests {
     #[test]
     fn parity_51_gr_max_command_fork_count_caps_execute_fanout() {
         let _world = world_guard();
+        let _entities = P51Entities::take();
         let players: Vec<Arc<Client>> = (0..3)
             .map(|i| p51_client(95_120 + i, &format!("p51_gr_fork{i}")).0)
             .collect();

@@ -4674,7 +4674,10 @@ mod p3_datapack_tests {
         // fallback map may only answer tags no pack defines, or `update_tags`
         // (0x0d) carries members vanilla never sent. `#minecraft:dirt` is the
         // 1.21.1 jar's `data/minecraft/tags/block/dirt.json` — nine entries, no
-        // `dirt_path`/`farmland` — and 13 block tags nest it.
+        // `dirt_path`/`farmland` — and 13 block tags nest it. The expansion
+        // helper takes this same registry lock, so the direct category checks
+        // must not still hold it here.
+        drop(registry);
         assert_eq!(
             datapack_tag_members("block", "minecraft:dirt"),
             [
@@ -4692,6 +4695,7 @@ mod p3_datapack_tests {
         );
         // `tags/worldgen/biome/has_structure/*.json` lands under the two-level
         // `worldgen/biome` category — proving the nested category split.
+        let registry = datapack_registry().lock().unwrap_or_else(|e| e.into_inner());
         let biome = registry
             .tags
             .get("worldgen/biome")

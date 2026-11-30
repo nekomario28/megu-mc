@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Export exact compressed templates and structure biome tags from pinned 1.21.1."""
+"""Export the exact runtime vanilla datapack members from pinned 1.21.1.
+
+This covers the complete built-in server data pack except the nested opt-in
+`data/minecraft/datapacks/` feature-pack sources. Structure templates keep their
+original compressed bytes; JSON members are byte exact as well.
+"""
 import argparse
 import hashlib
 import io
@@ -10,9 +15,25 @@ import zipfile
 from vanilla_java import DEFAULT_JAR, JAR_SHA1
 
 ROOT = Path(__file__).resolve().parents[1]
-PREFIXES = {'data/minecraft/structure/': ('.nbt', 1180),
-            'data/minecraft/tags/worldgen/biome/': ('.json', 70),
-            'data/minecraft/tags/worldgen/structure/': ('.json', 13)}
+PREFIXES = {
+    'data/minecraft/advancement/': ('.json', 1399),
+    'data/minecraft/banner_pattern/': ('.json', 43),
+    'data/minecraft/chat_type/': ('.json', 7),
+    'data/minecraft/damage_type/': ('.json', 47),
+    'data/minecraft/dimension_type/': ('.json', 4),
+    'data/minecraft/enchantment/': ('.json', 42),
+    'data/minecraft/enchantment_provider/': ('.json', 7),
+    'data/minecraft/jukebox_song/': ('.json', 19),
+    'data/minecraft/loot_table/': ('.json', 1178),
+    'data/minecraft/painting_variant/': ('.json', 50),
+    'data/minecraft/recipe/': ('.json', 1290),
+    'data/minecraft/structure/': ('.nbt', 1180),
+    'data/minecraft/tags/': ('.json', 530),
+    'data/minecraft/trim_material/': ('.json', 10),
+    'data/minecraft/trim_pattern/': ('.json', 18),
+    'data/minecraft/wolf_variant/': ('.json', 9),
+    'data/minecraft/worldgen/': ('.json', 896),
+}
 
 
 def export(jar, output, write):
@@ -58,7 +79,7 @@ def export(jar, output, write):
         expected = {name for name in files if name.startswith(prefix)}
         if installed != expected:
             raise ValueError('unexpected assets under ' + prefix)
-    print(f'pinned structure assets: {len(files)-1} exact members; ' + ('written' if write else 'match'))
+    print(f'pinned vanilla datapack assets: {len(files)-1} exact members; ' + ('written' if write else 'match'))
 
 
 def main():

@@ -4790,8 +4790,6 @@ mod redstone_tests {
             "daylight_detector",
             "oak_sign",
             "red_banner",
-            "red_bed",
-            "red_shulker_box",
         ] {
             assert!(!pushable(name), "{name} must be immovable (block entity)");
         }
@@ -4814,6 +4812,8 @@ mod redstone_tests {
             "oak_sapling",
             "wheat",
             "decorated_pot",
+            "red_bed",
+            "red_shulker_box",
             "bell",
             "lantern",
         ] {
@@ -4947,8 +4947,6 @@ mod redstone_tests {
             "lectern",
             "beehive",
             "sculk_sensor",
-            "red_bed",
-            "red_shulker_box",
             "oak_sign",
             "chiseled_bookshelf",
             "crafter",

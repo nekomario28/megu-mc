@@ -7153,7 +7153,9 @@ mod mob_ai_tests {
         dragon.set_phase(DragonBossPhase::SittingFlaming);
         assert!(!dragon.damage_while_sitting(49.0));
         assert_eq!(dragon.phase, DragonBossPhase::SittingFlaming);
-        assert!(dragon.damage_while_sitting(1.0), "50 > 25% of 200");
+        assert!(!dragon.damage_while_sitting(1.0), "exactly 25% does not exceed the cap");
+        assert_eq!(dragon.phase, DragonBossPhase::SittingFlaming);
+        assert!(dragon.damage_while_sitting(0.1), "past 25% forces takeoff");
         assert_eq!(dragon.phase, DragonBossPhase::Takeoff);
         assert_eq!(dragon.ticks_in_phase, 0);
     }

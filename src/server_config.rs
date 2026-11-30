@@ -1535,9 +1535,9 @@ mod server_config_tests {
             ]
         );
         assert_eq!(doc["anticheat"]["enabled"], ServerConfigValue::Bool(true));
-        assert_eq!(doc["anticheat"]["antixray"], ServerConfigValue::Bool(true));
-        assert_eq!(doc["anticheat"]["antifullbright"], ServerConfigValue::Bool(true));
-        assert_eq!(doc["anticheat"]["hide_underground"], ServerConfigValue::Bool(true));
+        assert_eq!(doc["anticheat"]["antixray"], ServerConfigValue::Bool(false));
+        assert_eq!(doc["anticheat"]["antifullbright"], ServerConfigValue::Bool(false));
+        assert_eq!(doc["anticheat"]["hide_underground"], ServerConfigValue::Bool(false));
         assert_eq!(doc["anticheat"]["check_ops"], ServerConfigValue::Bool(false));
         let c = AcConfig::from_doc(&doc, |_| None);
         assert_eq!(c, AcConfig::default());
@@ -1651,10 +1651,10 @@ mod server_config_tests {
         let _ = std::fs::remove_file(&path);
         let doc = server_config_read_or_create(&path);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), SERVER_CONFIG_DEFAULT_FILE);
-        assert_eq!(doc["anticheat"]["antixray"], ServerConfigValue::Bool(true));
-        std::fs::write(&path, "[anticheat]\nantixray = false\n").unwrap();
-        let doc = server_config_read_or_create(&path);
         assert_eq!(doc["anticheat"]["antixray"], ServerConfigValue::Bool(false));
+        std::fs::write(&path, "[anticheat]\nantixray = true\n").unwrap();
+        let doc = server_config_read_or_create(&path);
+        assert_eq!(doc["anticheat"]["antixray"], ServerConfigValue::Bool(true));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

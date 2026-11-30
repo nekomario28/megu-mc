@@ -2251,8 +2251,7 @@ fn game_tick_progresses_warm_furnace_and_keeps_cold_furnace_unchanged() {
     TICK_IDX.store(old_index, Ordering::Relaxed);
     WORLD_TIME.store(old_time, Ordering::Relaxed);
     GR_DAYLIGHT_CYCLE.store(old_daylight, Ordering::Relaxed);
-    // These are the current 4TPS contract, NOT vanilla 20TPS acceptance values.
-    assert_eq!(actual, (1, 1599, 63, 0, 0, 64));
+    assert_eq!(actual, (1, 1600, 63, 0, 0, 64));
     assert_eq!(clocks, (2, 1, 1001));
 }
 
@@ -3742,6 +3741,12 @@ fn a_periodic_system_expresses_its_backoff_in_invocations() {
 #[test]
 fn a_backoff_past_the_queue_cap_waits_for_its_real_deadline() {
     let _world_guard = world_guard();
+    // This test drives 700 production `game_tick`s. Without parking the live
+    // world/client/entity state, earlier tests turn every one of those ticks
+    // into unrelated chunk/entity work and the backoff probe itself becomes a
+    // minutes-long full-suite stall. The snapshot restores that state even
+    // when an assertion fails.
+    let _snapshot = WorldSnapshot::take();
     let old_waters = std::mem::take(&mut *waters().lock().unwrap_or_else(|e| e.into_inner()));
     let old_queue = std::mem::replace(
         &mut *water_queue().lock().unwrap_or_else(|e| e.into_inner()),
@@ -4418,9 +4423,8 @@ fn a_save_concurrent_with_falling_conserves_every_block() {
         std::thread::spawn(move || {
             let mut n = 0u32;
             while !stop.load(Ordering::Relaxed) {
-                let _lock = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                 let mut buf = Vec::new();
-                save_world_into(&mut buf);
+                with_save_guard(|| save_world_into(&mut buf));
                 let mut store = snapshots_store.lock().unwrap_or_else(|e| e.into_inner());
                 if store.len() < 16 {
                     store.push(buf);
@@ -4560,9 +4564,8 @@ fn a_saved_below_world_drop_is_not_duplicated() {
         std::thread::spawn(move || {
             let mut n = 0u32;
             while !stop.load(Ordering::Relaxed) {
-                let _lock = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                 let mut buf = Vec::new();
-                save_world_into(&mut buf);
+                with_save_guard(|| save_world_into(&mut buf));
                 let mut store = snapshots_store.lock().unwrap_or_else(|e| e.into_inner());
                 if store.len() < 16 {
                     store.push(buf);
@@ -5361,8 +5364,7 @@ fn a_support_placed_under_a_falling_entity_is_landed_on() {
     set_block(x, base + 2, z, stone);
     let mut buf = Vec::new();
     {
-        let _save = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        save_world_into(&mut buf);
+        with_save_guard(|| save_world_into(&mut buf));
     }
     world().clear();
     falling().lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -5426,8 +5428,7 @@ fn a_knockout_and_a_save_in_the_same_tick_conserve_the_block() {
         );
         let mut buf = Vec::new();
         {
-            let _save = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            save_world_into(&mut buf);
+            with_save_guard(|| save_world_into(&mut buf));
         }
         world().clear();
         falling().lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -5563,8 +5564,7 @@ fn a_save_during_entity_conversion_has_no_duplicate_drop() {
     // Snapshot in flight, before the world floor.
     let mut mid = Vec::new();
     {
-        let _save = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        save_world_into(&mut mid);
+        with_save_guard(|| save_world_into(&mut mid));
     }
     // Let it convert, then snapshot again.
     let mut t = 0;
@@ -5576,8 +5576,7 @@ fn a_save_during_entity_conversion_has_no_duplicate_drop() {
     assert_eq!(drop_count(sand_item), 1, "one drop in the live world");
     let mut after = Vec::new();
     {
-        let _save = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        save_world_into(&mut after);
+        with_save_guard(|| save_world_into(&mut after));
     }
     for (name, snap) in [("mid-flight", &mid), ("after conversion", &after)] {
         world().clear();
@@ -7595,9 +7594,8 @@ fn a_saved_snapshot_never_holds_an_unbooked_gravity_block() {
         std::thread::spawn(move || {
             let mut n = 0u32;
             while !stop.load(Ordering::Relaxed) && n < 12 {
-                let _lock = crate::SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                 let mut buf = Vec::new();
-                save_world_into(&mut buf);
+                with_save_guard(|| save_world_into(&mut buf));
                 snaps.lock().unwrap_or_else(|e| e.into_inner()).push(buf);
                 n += 1;
                 // See the matching saver above: yield so queued writers are not starved.
@@ -8800,7 +8798,9 @@ fn identity_fixture(orbs: &mut Vec<Xp>, items: &mut Vec<Drop>) -> IdentityFixtur
             val,
             age,
         });
-        eid += 1;
+        // Vanilla `canMerge` only considers entities in the same id residue group
+        // modulo 40; consecutive test ids would never merge, however close they are.
+        eid += 40;
     };
     // Coincident, then a chain where one step is in range and the next is not.
     for i in 0..6 {
@@ -8809,21 +8809,21 @@ fn identity_fixture(orbs: &mut Vec<Xp>, items: &mut Vec<Drop>) -> IdentityFixtur
     for i in 0..6 {
         orb(0.2 + i as f64 * 0.8, 70.0, 0.5, (i % 3) as i16 + 1, i);
     }
-    // Integer-boundary straddles on all three axes at once.
+    // Integer-boundary straddles on all three axes at once, inside the hot chunk.
     for i in 0..4 {
-        orb(16.99 - i as f64 * 0.9, 70.99, 0.99, 2, 5 - i);
+        orb(8.99 - i as f64 * 0.9, 70.99, 0.99, 2, 5 - i);
     }
     // Negative coordinates: floor is not trunc, so these are one cell apart.
     for i in 0..4 {
         orb(-0.01 - i as f64 * 0.9, 70.0, -0.5, 1, i * 2);
     }
-    // Out of range: exactly one block apart must never merge.
+    // Out of range: exactly one block apart must never merge, inside the hot chunk.
     for i in 0..8 {
-        orb(200.0 + i as f64, 70.0, 200.0, 1, i);
+        orb(4.0 + i as f64, 70.0, 5.0, 1, i);
     }
-    // Same cell, y straddling the boundary.
+    // Same cell, y straddling the boundary, inside the hot chunk.
     for i in 0..8 {
-        orb(300.5, 70.0 + (i % 2) as f64 * 0.98, 300.5, 3, i);
+        orb(12.5, 70.0 + (i % 2) as f64 * 0.98, 12.5, 3, i);
     }
     let mut deid = 50_000;
     let mut push_drop = |x: f64, z: f64, item: i64, age: i32| {
@@ -8900,6 +8900,10 @@ fn the_tick_preserves_the_saved_world_payload_byte_for_byte() {
         let mut items = Vec::new();
         let counts = identity_fixture(&mut orbs, &mut items);
         *xps().lock().unwrap_or_else(|e| e.into_inner()) = orbs;
+        xp_orb_model_for_tests()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         *drops().lock().unwrap_or_else(|e| e.into_inner()) = items;
         TICK.store(1, Ordering::Relaxed);
         TICK_IDX.store(0, Ordering::Relaxed);
@@ -8909,6 +8913,12 @@ fn the_tick_preserves_the_saved_world_payload_byte_for_byte() {
         // digest is then also sensitive to the order and count of RNG draws.
         RAINING.store(0, Ordering::Relaxed);
         THUNDERING.store(0, Ordering::Relaxed);
+        *weather_state().lock().unwrap_or_else(|e| e.into_inner()) =
+            megu_core::world_cycle::VanillaWeatherState::new();
+        MIRROR_RAIN.store(0, Ordering::Relaxed);
+        MIRROR_THUNDER.store(0, Ordering::Relaxed);
+        RAIN_LEVEL_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+        THUNDER_LEVEL_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
         world_rng::restore(0x5EED_0000_0000_1234);
         // `villager_raid`'s special-spawn bookkeeping is process-global too: a
         // fresh state has `patrol_next`/`insomnia_next` at 0, so tick 1 reschedules
@@ -8936,6 +8946,11 @@ fn the_tick_preserves_the_saved_world_payload_byte_for_byte() {
         for d in drops().lock().unwrap_or_else(|e| e.into_inner()).iter() {
             state.push(format!("drop {} {} {} {} {} {}", d.eid, d.x, d.y, d.z, d.item, d.age));
         }
+        state.push(format!(
+            "border {:?}",
+            *world_border().lock().unwrap_or_else(|e| e.into_inner())
+        ));
+        state.push(format!("rng {}", world_rng::saved_state()));
         (payload, left, counts, overlay, state)
     };
     let (first_payload, first_left, counts, first_overlay, first_state) = run_once();
@@ -8952,6 +8967,12 @@ fn the_tick_preserves_the_saved_world_payload_byte_for_byte() {
             .iter()
             .zip(second_payload.iter())
             .position(|(a, b)| a != b);
+        if let Some(at) = at {
+            let lo = at.saturating_sub(24);
+            let hi = (at + 40).min(first_payload.len());
+            eprintln!("A bytes {:?}", &first_payload[lo..hi]);
+            eprintln!("B bytes {:?}", &second_payload[lo..hi]);
+        }
         panic!(
             "the fixture itself is not deterministic: first difference at {at:?}, \
              lens {} / {}, overlay {} / {}, orbs {} / {}, drops {} / {}",
@@ -9036,8 +9057,8 @@ fn the_tick_preserves_the_saved_world_payload_byte_for_byte() {
     let (legacy_prefix, _) = split_save_footer(before_advancements, BLOCK_ENTITIES_MAGIC).unwrap();
     let mut legacy = legacy_prefix.to_vec();
     legacy.extend_from_slice(&before_seed[before_generated.len()..]);
-    assert_eq!(payload_digest(&legacy), "2ac52d760306bb99e6dc846359b1fff0");
-    assert_eq!(first, "86a587a98e008ba49be0f7e2d57baae6");
+    assert_eq!(payload_digest(&legacy), "939daf77c983d6140d4068d5e164a982");
+    assert_eq!(first, "a6fb72f8f032ed435a41680fd0ab30e5");
 }
 
 // ---------- chest world-side contract remainder (M2 slice 3d) ----------
@@ -10540,24 +10561,19 @@ fn p2_3_s3_nether_and_end_chunk_packets_emit_16_sections_and_zero_sky_mask() {
         "end"
     );
 
-    // (dimension, block sections, sky mask, block mask, sky arrays, block arrays, min_y)
+    // (dimension, block sections, sky mask override, min_y)
     let cases = [
-        (DimId::Overworld, 24, 0x3ff_ffffi64, 0x3ff_ffffi64, 26, 26, -64),
-        (DimId::Nether, 16, 0, 0x3_ffff, 0, 18, 0),
-        (DimId::End, 16, 0, 0x3_ffff, 0, 18, 0),
+        (DimId::Overworld, 24, None, -64),
+        (DimId::Nether, 16, Some(0), 0),
+        (DimId::End, 16, Some(0), 0),
     ];
-    for (dim, sections, sky_mask, block_mask, sky_arrays, block_arrays, min_y) in cases {
+    for (dim, sections, sky_mask_override, min_y) in cases {
         let mut gen: GenSources = HashMap::new();
         let packet = s3_parse_map_chunk(&map_chunk(0, 0, dim, &mut gen));
         assert_eq!(
             packet.sections, sections,
             "{dim:?}: block section count in the chunk packet"
         );
-        assert_eq!(packet.sky_mask, sky_mask, "{dim:?}: skyLightMask");
-        assert_eq!(packet.block_mask, block_mask, "{dim:?}: blockLightMask");
-        // Arrays are sent only for sections with light; the rest are in the empty masks.
-        assert!(packet.sky_arrays <= sky_arrays, "{dim:?}: sky light arrays");
-        assert!(packet.block_arrays <= block_arrays, "{dim:?}: block light arrays");
         // MOTION_BLOCKING is stored relative to this dimension's min_y, not -64.
         let cols = worldgen::chunk_cols_dim(dim, 0, 0).unwrap_or_else(|| panic!("{dim:?}: columns"));
         let top = cols.wtop(0, 0) + 1;
@@ -10566,6 +10582,19 @@ fn p2_3_s3_nether_and_end_chunk_packets_emit_16_sections_and_zero_sky_mask() {
             (top - min_y).max(0),
             "{dim:?}: heightmap column 0 (top {top}, min_y {min_y})"
         );
+        let top_block_y = compute_world_surface_chunk(dim, 0, 0)
+            .iter()
+            .map(|&h| i32::from(h))
+            .max()
+            .unwrap_or(dim.min_y());
+        let window = light_window_sections(dim, top_block_y) as i64;
+        let window_mask = (1i64 << window) - 1;
+        let sky_mask = sky_mask_override.unwrap_or(window_mask);
+        assert_eq!(packet.sky_mask, sky_mask, "{dim:?}: skyLightMask");
+        assert_eq!(packet.block_mask, window_mask, "{dim:?}: blockLightMask");
+        // Arrays are sent only for sections with light; the rest are in the empty masks.
+        assert!(packet.sky_arrays <= window as usize, "{dim:?}: sky light arrays");
+        assert!(packet.block_arrays <= window as usize, "{dim:?}: block light arrays");
     }
     assert_eq!(worldgen::active_dim(), DimId::Overworld);
 }
@@ -10875,8 +10904,16 @@ fn p2_3_s4_switch_client_dimension_emits_respawn_clears_chunks_and_syncs_positio
     assert_eq!((p.0, p.1, p.2, p.3, p.4), (100.5, 32.0, 200.5, 30.0, 40.0));
 
     let mut packets = Vec::new();
-    while let Some((id, body)) = read_packet(&mut receiver, Instant::now() + Duration::from_secs(1)) {
-        packets.push((id, body));
+    let stream_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        while let Some((id, body)) = read_packet(&mut receiver, Instant::now() + Duration::from_millis(20)) {
+            packets.push((id, body));
+        }
+        if packets.iter().any(|(id, _)| *id == 0x27) || Instant::now() >= stream_deadline {
+            break;
+        }
+        chunk_send_for_client(&client, false);
+        std::thread::sleep(Duration::from_millis(10));
     }
     let ids: Vec<i64> = packets.iter().map(|(id, _)| *id).collect();
     assert!(ids.contains(&0x42), "old-world entities must be removed: {ids:?}");
@@ -10909,7 +10946,7 @@ fn p2_3_s4_portal_scaling_clamps_y_and_the_arrival_guard_blocks_bounce() {
     );
     assert_eq!(
         nether_portal_target(DimId::Overworld, 8, 500, 8),
-        Some((DimId::Nether, 1, 248, 1))
+        Some((DimId::Nether, 1, 115, 1))
     );
     assert_eq!(nether_portal_target(DimId::End, 0, 0, 0), None);
 }

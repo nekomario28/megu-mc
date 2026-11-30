@@ -6940,8 +6940,36 @@ fn overlay_onto_reference(
         }
         return nbt::Tag::Compound(out);
     }
-    if let (nbt::Tag::List(kind, base), nbt::Tag::List(over_kind, over)) = (reference, overlay) {
-        if kind == over_kind && base.len() == over.len() {
+    // JSON has no byte/int/long array syntax. As with scalar numbers, the
+    // reference payload owns the container type while the overlay owns the
+    // values; vanilla uses integer arrays for block-position offsets in
+    // `frost_walker` even though the datapack JSON writes ordinary lists.
+    if let (nbt::Tag::ByteArray(_), nbt::Tag::List(_, over)) = (reference, overlay) {
+        let values: Option<Vec<u8>> = over.iter().map(|v| nbt_number(v).map(|n| n as i8 as u8)).collect();
+        if let Some(values) = values {
+            return nbt::Tag::ByteArray(values);
+        }
+    }
+    if let (nbt::Tag::IntArray(_), nbt::Tag::List(_, over)) = (reference, overlay) {
+        let values: Option<Vec<i32>> = over.iter().map(|v| nbt_number(v).map(|n| n as i32)).collect();
+        if let Some(values) = values {
+            return nbt::Tag::IntArray(values);
+        }
+    }
+    if let (nbt::Tag::LongArray(_), nbt::Tag::List(_, over)) = (reference, overlay) {
+        let values: Option<Vec<i64>> = over.iter().map(|v| nbt_number(v).map(|n| n as i64)).collect();
+        if let Some(values) = values {
+            return nbt::Tag::LongArray(values);
+        }
+    }
+    if let (nbt::Tag::List(kind, base), nbt::Tag::List(_, over)) = (reference, overlay) {
+        if base.len() == over.len() {
+            // Datapack JSON cannot express the difference between float and
+            // double lists (both are decimal literals), so the element kind
+            // cannot be part of the match. The reference list owns the wire
+            // type and each element coerces through the same numeric rule as
+            // a scalar field; `wind_burst`'s lookup values are the load-bearing
+            // vanilla case (`1.2`/`2.2` are float32 in the codec).
             return nbt::Tag::List(
                 *kind,
                 base.iter()
@@ -22669,6 +22697,8 @@ mod w3_tests {
         let mut interact = Vec::new();
         write_varint(&mut interact, i64::from(boat_eid));
         write_varint(&mut interact, 0);
+        write_varint(&mut interact, 0);
+        interact.push(0);
         send_packet(&mut cli, 0x16, interact).unwrap();
         let body = w3_read_until(&mut cli, 0x5f).expect("set passengers on mount");
         let rest = &body[..];
@@ -22773,17 +22803,24 @@ mod w3_tests {
         // The chunk-join writer: the sky half is empty for a no-skylight dim;
         // the block half carries the full 2-word masks rather than a single
         // saturated u64.
+        let reg = breg().expect("block registry");
+        let stone = reg.state_of("minecraft:stone", None);
+        let before = block_at_dim(tall, 0, 1023, 0);
+        set_block_dim(tall, 0, 1023, 0, stone);
         let gen = GenSources::new();
         let mut p = Vec::new();
         write_light_arrays(&mut p, 0, 0, tall, &gen);
+        set_block_dim(tall, 0, 1023, 0, before);
         let mut light = &p[..];
         let sky_mask = w3_read_bitset(&mut light).expect("sky mask bitset");
         let block_mask = w3_read_bitset(&mut light).expect("block mask bitset");
         let sky_empty = w3_read_bitset(&mut light).expect("sky empty bitset");
         let block_empty = w3_read_bitset(&mut light).expect("block empty bitset");
         assert!(sky_mask.is_empty() && sky_empty.is_empty());
-        // Words are trimmed like `BitSet.toLongArray`, so cover every section
-        // index across mask+empty rather than comparing word vectors blindly.
+        // Sections above the top-block window are intentionally omitted from
+        // both masks. With the edited block at y=1023 the materialized window
+        // reaches light-section bit 64, which already exercises the second
+        // bitset word without inventing data for the empty upper guard.
         let cover: Vec<u64> = (0..tall.light_mask_longs().len())
             .map(|i| {
                 block_mask.get(i).copied().unwrap_or(0)
@@ -22792,8 +22829,8 @@ mod w3_tests {
             .collect();
         assert_eq!(
             cover,
-            tall.light_mask_longs(),
-            "every light section must sit in mask or empty for all 66 sections"
+            vec![u64::MAX, 0b01],
+            "every materialized light section must sit in mask or empty through bit 64"
         );
 
         // The update writer over a synthetic 130-section payload: the lit
@@ -23058,6 +23095,8 @@ mod fix_tame_rejoin_tests {
             }
             if pid == 0x40 {
                 send_packet(&mut cli, 0x00, body[33..].to_vec()).unwrap();
+            }
+            if !center.is_empty() {
                 break;
             }
         }
@@ -24468,9 +24507,11 @@ mod p5c_live_tests {
         let addr = listener.local_addr().unwrap();
         let stream = std::net::TcpStream::connect(addr).unwrap();
         let (peer, _) = listener.accept().unwrap();
+        let mut uuid = [0x5cu8; 16];
+        uuid[..4].copy_from_slice(&eid.to_be_bytes());
         let me = Arc::new(Client {
             eid,
-            uuid: [0x5cu8; 16],
+            uuid,
             name: name.to_string(),
             player_attack_damage_id: None,
             pos: Mutex::new((0.5, 65.0, 0.5, 0.0, 0.0, true)),

@@ -11,7 +11,7 @@ fixed list of seven worldgen directories, so a jar whose datagen output had move
 that dropped a directory - produced a tree that still loaded and still ran, with different
 terrain. Counting the inventory and hashing the members is what turns that into a failure.
 
-The inventory below is the pinned version's, measured once and frozen: it is a claim about the
+The inventory below is the pinned version's complete runtime pack, measured once and frozen: it is a claim about the
 1.21.1 jar, and a different jar (or a corrupt one) breaks it. Every check here fails closed and
 prints what it expected, so "verify" is not a pass on an empty tree.
 
@@ -50,9 +50,23 @@ DATAGEN = {
 # The jar's own members, by prefix, with the exact count and suffix. `structure-provenance.json`
 # records one hash per member, so the count is checked twice: here and against that manifest.
 JAR = {
+    "data/minecraft/advancement": (".json", 1399),
+    "data/minecraft/banner_pattern": (".json", 43),
+    "data/minecraft/chat_type": (".json", 7),
+    "data/minecraft/damage_type": (".json", 47),
+    "data/minecraft/dimension_type": (".json", 4),
+    "data/minecraft/enchantment": (".json", 42),
+    "data/minecraft/enchantment_provider": (".json", 7),
+    "data/minecraft/jukebox_song": (".json", 19),
+    "data/minecraft/loot_table": (".json", 1178),
+    "data/minecraft/painting_variant": (".json", 50),
+    "data/minecraft/recipe": (".json", 1290),
     "data/minecraft/structure": (".nbt", 1180),
-    "data/minecraft/tags/worldgen/biome": (".json", 70),
-    "data/minecraft/tags/worldgen/structure": (".json", 13),
+    "data/minecraft/tags": (".json", 530),
+    "data/minecraft/trim_material": (".json", 10),
+    "data/minecraft/trim_pattern": (".json", 18),
+    "data/minecraft/wolf_variant": (".json", 9),
+    "data/minecraft/worldgen": (".json", 896),
 }
 PACK_FORMAT = 48
 
@@ -103,13 +117,22 @@ def check_inventory(pack):
 
     # An unexpected directory is not harmless: it is either a stale version's data that the
     # consumer would now read, or a generator change this inventory has not been told about.
-    expected_top = {"dimension_type", "structure", "tags", "worldgen"}
+    expected_top = {
+        "advancement", "banner_pattern", "chat_type", "damage_type",
+        "dimension_type", "enchantment", "enchantment_provider", "jukebox_song",
+        "loot_table", "painting_variant", "recipe", "structure", "tags",
+        "trim_material", "trim_pattern", "wolf_variant", "worldgen",
+    }
     got_top = {p.name for p in data.iterdir() if p.is_dir()}
     require(
         got_top == expected_top,
         f"data/minecraft holds {sorted(got_top)}, expected {sorted(expected_top)}",
     )
-    expected_tags = {"block", "worldgen"}
+    expected_tags = {
+        "banner_pattern", "block", "cat_variant", "damage_type", "enchantment",
+        "entity_type", "fluid", "game_event", "instrument", "item",
+        "painting_variant", "point_of_interest_type", "worldgen",
+    }
     got_tags = {p.name for p in (data / "tags").iterdir() if p.is_dir()}
     require(
         got_tags == expected_tags,

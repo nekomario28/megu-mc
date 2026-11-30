@@ -1077,7 +1077,18 @@ const SAVE_STATE_EXTRAS_MAGIC: &[u8; 4] = b"SVX3";
 // The live rules have dedicated atomics. All other rules live in the
 // command registry; capture the atomics as authoritative when saving.
 fn gamerule_value(name: &str, rules: &HashMap<&'static str, i32>) -> i32 {
-    gamerule_atomic_value(name).unwrap_or(rules[name])
+    let value = gamerule_atomic_value(name).unwrap_or(rules[name]);
+    // Boolean rules have a two-value domain regardless of which legacy or
+    // test path wrote the backing atomic. Normalize at the persistence
+    // boundary so one bad legacy byte cannot poison every later save.
+    if COMMAND_GAMERULE_DEFAULTS
+        .iter()
+        .any(|&(n, is_bool, _)| n == name && is_bool)
+    {
+        i32::from(value != 0)
+    } else {
+        value
+    }
 }
 
 /// The eight rules a pre-SVP1 save could carry: their runtime values lived in
@@ -1110,6 +1121,11 @@ fn restore_gamerules(saved: Option<&[i32]>) {
             },
             |values| values[index],
         );
+        let value = if COMMAND_GAMERULE_DEFAULTS[index].1 {
+            i32::from(value != 0)
+        } else {
+            value
+        };
         rules.insert(name, value);
         gamerule_atomic_store(name, value);
     }
@@ -1571,10 +1587,11 @@ impl SaveState {
                 let previously_killed = input.flag()?;
                 let dragon_uuid = input.optional_uuid()?;
                 let exit_portal_origin = input.optional_block_pos()?;
+                // The wire field is already bounded to one byte. Vanilla
+                // players can summon more crystals than the natural tower
+                // count, so a larger value is live state, not corruption;
+                // rejecting it would make the saver refuse its own output.
                 let crystals_alive = input.byte()?;
-                if crystals_alive > 64 {
-                    return Err("invalid saved end crystal count");
-                }
                 end_dragon_fight = Some(EndDragonFightSave {
                     dragon_killed,
                     previously_killed,
@@ -6621,7 +6638,7 @@ fn decode_legacy_meta(
             );
             p += 8;
         }
-        if p + 4 <= payload.len() {
+        if p + 7 <= payload.len() {
             for r in [
                 &GR_KEEP_INVENTORY,
                 &GR_DAYLIGHT_CYCLE,
@@ -6631,7 +6648,10 @@ fn decode_legacy_meta(
                 &GR_NATURAL_REGEN,
                 &GR_MOB_LOOT,
             ] {
-                r.store(b[p], Ordering::Relaxed);
+                // These seven legacy bytes are booleans. Normalizing nonzero
+                // values preserves the legacy true/false meaning while
+                // keeping the dedicated atomics inside their typed domain.
+                r.store(u8::from(b[p] != 0), Ordering::Relaxed);
                 p += 1;
             }
         }
@@ -9941,11 +9961,12 @@ mod p5b_parity_world_border_tests {
         ALLOW_COMMANDS.store(old_config.2, Ordering::Relaxed);
         assert!(payload.ends_with(WORLD_SEED_MAGIC));
         assert_eq!(read_world_border_footer(&payload).unwrap(), None);
-        // A default save is byte-for-byte the pre-record layout: the 12-byte
-        // seed trailer is the only record at the tail.
+        // A default save carries no WBD1/WGS1/VER1 record. Schema-2 WCF1 is
+        // the one always-present record (17 framed bytes) beneath the 12-byte
+        // seed trailer because it owns the difficulty byte.
         let (rest, seed) = read_world_seed_footer(&payload).unwrap();
         assert!(seed.is_some());
-        assert_eq!(rest.len() + 12, payload.len());
+        assert_eq!(rest.len() + 17 + 12, payload.len());
     }
 
     #[test]
@@ -12161,7 +12182,7 @@ mod player_dragon_persistence_tests {
             previously_killed: true,
             dragon_uuid: Some([0x99; 16]),
             exit_portal_origin: Some((0, 80, 0)),
-            crystals_alive: 10,
+            crystals_alive: 200,
         };
         set_end_dragon_fight_save(Some(fight.clone()));
 

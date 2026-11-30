@@ -19511,12 +19511,18 @@ mod wg_tests {
         let cc = g.cols(6, -33).expect("columns for the measured chunk");
         let water = breg().expect("registry").state_of("minecraft:water", None);
 
-        let (state, marked) = g.terrain_cell_marked(&cc, 98, 19, -513);
-        assert_eq!(state, water, "the fill writes the aquifer's water here");
+        // Probe the aquifer's own decision for this cell first: the lazy
+        // surface-material scan inside `terrain_cell_marked` can legitimately
+        // ask the aquifer about neighbouring cells afterwards, and those later
+        // probes overwrite the generator-wide last-call flag.
+        let d = g.block_density(&cc, 98, 19, -513);
+        assert_eq!(g.aq_state(98, 19, -513, d), Some(water));
         assert!(
             g.aq_schedule_fluid_update(),
             "the aquifer calls this cell settled"
         );
+        let (state, marked) = g.terrain_cell_marked(&cc, 98, 19, -513);
+        assert_eq!(state, water, "the fill writes the aquifer's water here");
         assert_eq!(marked, MARK_FILL, "so the fill files one mark for it");
 
         // Below the fluid the fill wrote stone: no fluid, no mark, whatever the flag says.

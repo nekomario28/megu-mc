@@ -301,6 +301,7 @@ fn zero_light_sections_use_the_empty_masks_losslessly() {
     assert!(worldgen::init(0, crate::name_to_state));
     ac_test_set_anti_fullbright(Some(false));
     let mut gen: GenSources = HashMap::new();
+    let n = DimId::Overworld.light_sections();
     let mut saved = 0;
     for (cx, cz) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
         chunk_data_opt(cx, cz, DimId::Overworld, &mut gen, true);
@@ -480,6 +481,7 @@ fn buried_block_entity_nbt_is_suppressed_until_exposed() {
 #[test]
 #[cfg(megu_vanilla_data)]
 fn conventional_c_and_forge_ore_tags_auto_register_for_antixray() {
+    ac_test_set_anti_xray(Some(true));
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("target/tmp")
         .join(format!("ac-tag-ores-{}", std::process::id()));
@@ -522,6 +524,7 @@ fn conventional_c_and_forge_ore_tags_auto_register_for_antixray() {
         extra.remove(&iron);
     }
     let _ = std::fs::remove_dir_all(&dir);
+    ac_test_set_anti_xray(None);
 }
 
 // ---------------------------------------------------------------------------

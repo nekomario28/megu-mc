@@ -330,6 +330,11 @@ fn xp_orb_model() -> &'static Mutex<HashMap<i32, xp_orbs::XpOrb>> {
     XP_ORB_MODEL.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+#[cfg(test)]
+pub(crate) fn xp_orb_model_for_tests() -> &'static Mutex<HashMap<i32, xp_orbs::XpOrb>> {
+    xp_orb_model()
+}
+
 /// The largest point total one row can carry: `Xp.val` is an `i16`.
 const XP_ROW_MAX_POINTS: i32 = i16::MAX as i32;
 
@@ -9937,21 +9942,24 @@ mod vanilla_combat2_tests {
             *lk(&c.fall_from),
             70.0
         );
-        // A velocity packet with a negative-Z push reached the wire.
+        // The launch rides in this viewer's `ClientboundExplodePacket` as an
+        // additive impulse, not as a velocity-replacing 0x5a packet.
         let dl = Instant::now() + Duration::from_secs(1);
-        let mut saw_vel = false;
+        let mut saw_burst = false;
         while let Some((id, body)) = read_packet(&mut r, dl) {
-            if id == 0x5a {
-                assert_eq!(body.len(), 8);
-                let vy = i16::from_be_bytes([body[4], body[5]]);
-                let vz = i16::from_be_bytes([body[6], body[7]]);
-                assert!(vz > 0, "burst pushes away from impact, vz={vz}");
-                assert_ne!(vy, 0);
-                saw_vel = true;
+            if id == 0x20 {
+                let mut cursor = &body[28..];
+                assert_eq!(read_varint(&mut cursor), Some(0), "no cells break");
+                assert!(cursor.len() >= 12, "motion vector is present");
+                let vy = f32::from_be_bytes(cursor[4..8].try_into().unwrap());
+                let vz = f32::from_be_bytes(cursor[8..12].try_into().unwrap());
+                assert!(vz > 0.0, "burst pushes away from impact, vz={vz}");
+                assert_ne!(vy, 0.0);
+                saw_burst = true;
                 break;
             }
         }
-        assert!(saw_vel, "expected a 0x5a velocity packet");
+        assert!(saw_burst, "expected a 0x20 explosion packet");
     }
 
     // ---------- shield ----------
@@ -10255,7 +10263,7 @@ mod vanilla_combat2_tests {
         // Below the overworld floor: fellOutOfWorld bypasses protection.
         {
             let mut p = lk(&c.pos);
-            p.1 = f64::from(DimId::Overworld.min_y()) - 5.0;
+            p.1 = f64::from(DimId::Overworld.min_y()) - 65.0;
         }
         *lk(&c.hp) = 0.0;
         totem_check(&c);
@@ -10769,8 +10777,13 @@ mod vanilla_combat2_tests {
                 assert!(axis > -0.02 && axis < 1.02, "spread out of bounds: {axis}");
             }
         }
-        // A zero aim vector launches nothing rather than dividing by zero.
-        assert_eq!(projectile_launch_velocity([0.0; 3], 1.0, 1.0), [0.0; 3]);
+        // A zero aim vector contributes no direction, but positive inaccuracy
+        // still adds the bounded triangular spread; zero inaccuracy collapses
+        // the whole launch to zero.
+        assert_eq!(projectile_launch_velocity([0.0; 3], 1.0, 0.0), [0.0; 3]);
+        for axis in projectile_launch_velocity([0.0; 3], 1.0, 1.0) {
+            assert!(axis.abs() <= 0.0172275, "spread-only launch out of bounds: {axis}");
+        }
     }
 
     #[test]

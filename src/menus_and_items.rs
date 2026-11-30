@@ -25506,8 +25506,9 @@ mod vanilla_1211_parity_tests {
                 .map(|x| x.val)
                 .collect::<Vec<_>>()
         };
-        assert!(
-            live_orbs().contains(&8),
+        assert_eq!(
+            live_orbs().iter().map(|v| i32::from(*v)).sum::<i32>(),
+            8,
             "per-recipe roll must award floor(2*1)+floor(3*2)=8, got {:?}",
             live_orbs()
         );
@@ -25522,8 +25523,9 @@ mod vanilla_1211_parity_tests {
         f2.xp = 7.0;
         furnace_xp_pop(&mut f2, 88_001.0, 64.0, 88_001.0);
         assert_eq!(f2.xp, 0.0);
-        assert!(
-            live_orbs().contains(&7),
+        assert_eq!(
+            live_orbs().iter().map(|v| i32::from(*v)).sum::<i32>(),
+            15,
             "stale ledger must fall back to the float-total roll, got {:?}",
             live_orbs()
         );
@@ -25973,6 +25975,12 @@ mod vanilla_1211_parity_tests {
         let sponge = name_to_item("sponge").expect("sponge");
         let bucket = name_to_item("bucket").expect("bucket");
         let water = name_to_item("water_bucket").expect("water_bucket");
+        let saved_smelts = std::mem::take(&mut *json_smelts().lock().unwrap_or_else(|e| e.into_inner()));
+        json_smelts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((Ingr::Item(wet), sponge, 1, 0.1));
+        CONTENT_REVISION.fetch_add(1, Ordering::Relaxed);
         let total = server_ticks(200) as i32;
         let (_, f) = drive_furnace_full(
             probe_furnace(
@@ -25992,6 +26000,8 @@ mod vanilla_1211_parity_tests {
             "the fuel bucket becomes a water bucket on the burn tick"
         );
         assert_eq!(f.input, (0, 0, Vec::new()), "the input was consumed");
+        *json_smelts().lock().unwrap_or_else(|e| e.into_inner()) = saved_smelts;
+        CONTENT_REVISION.fetch_add(1, Ordering::Relaxed);
     }
 
     /// `setItem` slot-0 rule: `ItemStack.matches` ignores count, so growing
@@ -26188,6 +26198,7 @@ mod vanilla_1211_parity_tests {
         let _guard = world_guard();
         let _w = FurnaceXpWorld::take();
         let pos = ow_block((0, 70, 0));
+        test_region_warm_insert((0, 0));
         let (client, mut rx) = client_pair();
         *client.open_furnace.lock().unwrap_or_else(|e| e.into_inner()) = Some(pos);
         clients()
@@ -26241,7 +26252,11 @@ mod vanilla_1211_parity_tests {
             "prop 1 is litDuration"
         );
         assert_eq!(props.get(&2).copied(), Some(41), "prop 2 is cookingProgress");
-        assert_eq!(props.get(&3).copied(), Some(200), "prop 3 is cookingTotalTime");
+        assert_eq!(
+            props.get(&3).copied(),
+            Some((server_ticks(200) as i32).min(i16::MAX as i32) as i16),
+            "prop 3 is cookingTotalTime"
+        );
 
         furnaces().lock().unwrap_or_else(|e| e.into_inner()).clear();
         furnace_due_queue()

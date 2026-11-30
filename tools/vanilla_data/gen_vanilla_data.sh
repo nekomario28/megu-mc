@@ -2,18 +2,15 @@
 # Regenerate every Minecraft 1.21.1 data file megu reads, from the vanilla server jar:
 #
 #   assets/block_states_1211.json               per-state light, flags, solid faces and collision boxes
-#   datapacks/vanilla/data/minecraft/           the game's own worldgen data (biome, configured_carver,
-#                                               configured_feature, density_function, noise,
-#                                               noise_settings, placed_feature, processor_list,
-#                                               structure, structure_set, template_pool, world_preset,
-#                                               flat_level_generator_preset,
-#                                               multi_noise_biome_source_parameter_list),
-#                                               tags/block and dimension_type - the data generator's
-#                                               --server output
-#   datapacks/vanilla/data/minecraft/structure/ the 1,180 structure templates, and the worldgen biome
-#                                               and structure tags, taken from the jar's own members
-#                                               (tools/vanilla_structure_assets.py, which records one
-#                                               sha256 per member in structure-provenance.json)
+#   datapacks/vanilla/data/minecraft/           the complete runtime vanilla datapack: worldgen,
+#                                               recipes, loot tables, advancements, registries and
+#                                               tags. Existing worldgen members still come from the
+#                                               data generator's --server output, and the exact byte
+#                                               members are installed/verified through
+#                                               tools/vanilla_structure_assets.py (one sha256 per
+#                                               member in structure-provenance.json). Nested opt-in
+#                                               feature packs under data/minecraft/datapacks/ are
+#                                               intentionally not part of the root vanilla pack.
 #   datapacks/vanilla/multi_noise_biome_tree.json  the climate search tree src/worldgen.rs reads
 #                                               (tools/biome_tree_from_jar.py)
 #   datapacks/vanilla/pack.mcmeta
@@ -143,8 +140,8 @@ for d in "${WORLDGEN[@]}"; do
 done
 cp -r "$GEN/tags/block" "$STAGE/data/minecraft/tags/block"
 cp -r "$GEN/dimension_type" "$STAGE/data/minecraft/dimension_type"
-# Templates and worldgen tags are jar members, not datagen output; that tool fails closed on a
-# member count or an unexpected path, and records one sha256 per member.
+# The runtime datapack members are jar data, not all datagen output; that tool fails
+# closed on a member count or an unexpected path, and records one sha256 per member.
 python3 "$ROOT/tools/vanilla_structure_assets.py" --jar "$JAR" --output "$STAGE" --write
 python3 "$ROOT/tools/biome_tree_from_jar.py" --jar "$JAR" --output "$STAGE/multi_noise_biome_tree.json"
 printf '{"pack": {"pack_format": 48, "description": "vanilla worldgen data"}}\n' > "$STAGE/pack.mcmeta"

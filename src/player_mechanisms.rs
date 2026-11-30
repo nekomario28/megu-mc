@@ -1923,20 +1923,18 @@ mod player_mechanisms_combat_mining_durability_tests {
             .unwrap_or_else(|e| e.into_inner())
             .insert(7, enchanted_item("iron_leggings", &[(37, 5)]));
         assert_eq!(sneak_movement_speed_multiplier(&client), 1.0);
-        // Live wiring: the sneak exhaustion term scales with the multiplier.
+        // Swift Sneak changes movement speed only. Vanilla's exhaustion
+        // hook still multiplies crouched ground movement by zero.
         *client.sneaking.lock().unwrap_or_else(|e| e.into_inner()) = true;
         let ex = player_movement_exhaustion(&client, (1.0, 70.0, 0.0));
-        assert!(
-            (ex - 0.005 * 1.0 / 0.3).abs() < 1e-6,
-            "capped sneak exhausts at 1.0/0.3 of base, got {ex}"
-        );
+        assert_eq!(ex, 0.0, "enchanted crouching charges no exhaustion");
         client
             .inv
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&7);
         let ex = player_movement_exhaustion(&client, (2.0, 70.0, 0.0));
-        assert!((ex - 0.005).abs() < 1e-6, "bare sneak exhausts at base, got {ex}");
+        assert_eq!(ex, 0.0, "bare crouching charges no exhaustion");
     }
 
     #[test]
@@ -1948,6 +1946,14 @@ mod player_mechanisms_combat_mining_durability_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(36, enchanted_item("fishing_rod", &[(20, 2), (21, 2)]));
+        bobbers()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|b| b.eid != 99905);
+        fishing_lure_applied()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&99905);
         bobbers().lock().unwrap_or_else(|e| e.into_inner()).push(Bobber {
             eid: 99905,
             owner: 4242,
@@ -1972,9 +1978,17 @@ mod player_mechanisms_combat_mining_durability_tests {
         let shift = wait - lure_wait_ticks(wait, 2);
         assert_eq!(wait, 377, "the eid stands in for the 100..=600 wait roll");
         assert_eq!(shift, 200, "lure II subtracts 100 ticks per level");
+        let fixture_age = || {
+            bobbers()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .find(|b| b.eid == 99905)
+                .map(|b| b.age)
+        };
         assert_eq!(
-            bobbers().lock().unwrap_or_else(|e| e.into_inner())[0].age,
-            shift,
+            fixture_age(),
+            Some(shift),
             "lure II shifts the bobber age by its 100*level reduction"
         );
         assert_eq!(
@@ -1992,10 +2006,7 @@ mod player_mechanisms_combat_mining_durability_tests {
         );
         // The shift lands once per cast — a second tick does not re-apply it.
         player_movement_exhaustion(&client, (0.0, 70.0, 0.0));
-        assert_eq!(
-            bobbers().lock().unwrap_or_else(|e| e.into_inner())[0].age,
-            shift
-        );
+        assert_eq!(fixture_age(), Some(shift));
         // With the bobber gone the catch weights drop out of the map.
         bobbers()
             .lock()

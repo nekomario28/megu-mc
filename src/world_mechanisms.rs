@@ -5905,7 +5905,7 @@ mod w_be_integration_tests {
 
     #[test]
     #[cfg(megu_vanilla_data)]
-    fn w_be_campfire_keeps_unsupported_saved_input() {
+    fn w_be_campfire_drops_unsupported_saved_input() {
         // Writes into the shared live `world()` overlay — must
         // not run beside other world fixtures.
         let _guard = world_guard();
@@ -5917,9 +5917,23 @@ mod w_be_integration_tests {
         let mut fire = CampfireBlockEntity::default();
         fire.place("minecraft:diamond", 1).expect("free slot");
         place(dim, pos, VanillaBlockEntity::Campfire(fire));
+        let diamond = name_to_item("minecraft:diamond").expect("diamond item");
+        let before = drops()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|drop| drop.item == diamond)
+            .count();
         assert!(tick_world_block_entities(dim, 0, &[], 17).is_empty());
         let VanillaBlockEntity::Campfire(fire) = remove(dim, pos) else { panic!("campfire") };
-        assert_eq!(fire.slots[0], Some(("minecraft:diamond".into(), 0, 1)));
+        assert_eq!(fire.slots[0], None);
+        let dropped = drops()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|drop| drop.item == diamond)
+            .count();
+        assert_eq!(dropped, before + 1, "the unsupported input drops as its raw item");
     }
 
     #[test]
@@ -14116,24 +14130,30 @@ mod vanilla_blocks_tests {
         if !crate::block_behaviour_facts_test_ready() {
             return;
         }
-        assert_eq!(composter_chance("minecraft:wheat_seeds"), Some(0.3));
-        assert_eq!(composter_chance("minecraft:oak_leaves"), Some(0.3));
-        assert_eq!(composter_chance("minecraft:kelp"), Some(0.3));
-        assert_eq!(composter_chance("minecraft:pumpkin_seeds"), Some(0.3));
-        assert_eq!(composter_chance("minecraft:melon_seeds"), Some(0.3));
-        assert_eq!(composter_chance("minecraft:cactus"), Some(0.5));
-        assert_eq!(composter_chance("minecraft:sugar_cane"), Some(0.5));
-        assert_eq!(composter_chance("minecraft:melon_slice"), Some(0.5));
-        assert_eq!(composter_chance("minecraft:apple"), Some(0.65));
-        assert_eq!(composter_chance("minecraft:wheat"), Some(0.65));
-        assert_eq!(composter_chance("minecraft:potato"), Some(0.65));
-        assert_eq!(composter_chance("minecraft:pumpkin"), Some(0.65));
-        assert_eq!(composter_chance("minecraft:baked_potato"), Some(0.85));
-        assert_eq!(composter_chance("minecraft:bread"), Some(0.85));
-        assert_eq!(composter_chance("minecraft:hay_block"), Some(0.85));
-        assert_eq!(composter_chance("minecraft:cookie"), Some(0.85));
-        assert_eq!(composter_chance("minecraft:cake"), Some(1.0));
-        assert_eq!(composter_chance("minecraft:pumpkin_pie"), Some(1.0));
+        fn chance_at(actual: Option<f64>, expected: f32) {
+            assert!(
+                actual.is_some_and(|actual| (actual - f64::from(expected)).abs() <= f64::from(f32::EPSILON)),
+                "expected {expected}, got {actual:?}"
+            );
+        }
+        chance_at(composter_chance("minecraft:wheat_seeds"), 0.3);
+        chance_at(composter_chance("minecraft:oak_leaves"), 0.3);
+        chance_at(composter_chance("minecraft:kelp"), 0.3);
+        chance_at(composter_chance("minecraft:pumpkin_seeds"), 0.3);
+        chance_at(composter_chance("minecraft:melon_seeds"), 0.3);
+        chance_at(composter_chance("minecraft:cactus"), 0.5);
+        chance_at(composter_chance("minecraft:sugar_cane"), 0.5);
+        chance_at(composter_chance("minecraft:melon_slice"), 0.5);
+        chance_at(composter_chance("minecraft:apple"), 0.65);
+        chance_at(composter_chance("minecraft:wheat"), 0.65);
+        chance_at(composter_chance("minecraft:potato"), 0.65);
+        chance_at(composter_chance("minecraft:pumpkin"), 0.65);
+        chance_at(composter_chance("minecraft:baked_potato"), 0.85);
+        chance_at(composter_chance("minecraft:bread"), 0.85);
+        chance_at(composter_chance("minecraft:hay_block"), 0.85);
+        chance_at(composter_chance("minecraft:cookie"), 0.85);
+        chance_at(composter_chance("minecraft:cake"), 1.0);
+        chance_at(composter_chance("minecraft:pumpkin_pie"), 1.0);
         // `ComposterBlock.COMPOSTABLES` stops at cake and pumpkin pie at 1.0;
         // bone meal is not compostable in 1.21.1.
         assert_eq!(composter_chance("minecraft:bone_meal"), None);

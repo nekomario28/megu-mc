@@ -245,6 +245,7 @@ fn a_removed_generated_emitter_stops_lighting() {
         .entry((DimId::Overworld, 0, 0))
         .or_default()
         .insert(local_idx(5, 70, 7), 0);
+    bump_world_epoch_dim(DimId::Overworld, 5, 7);
     let dark = block_light_sections(0, 0, &gen);
     assert_eq!(
         nib(&dark, 70, 5, 7),
@@ -257,6 +258,7 @@ fn a_removed_generated_emitter_stops_lighting() {
         .entry((DimId::Overworld, 0, 0))
         .or_default()
         .remove(&local_idx(5, 70, 7));
+    bump_world_epoch_dim(DimId::Overworld, 5, 7);
     let back = block_light_sections(0, 0, &gen);
     assert_eq!(
         nib(&back, 70, 5, 7),
