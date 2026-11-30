@@ -385,19 +385,25 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
         initial_gm,
         false,
     );
-    stream_chunks(
-        &mut s,
-        &mut sent,
-        &mut gen,
-        &mut chunk_ack,
-        saved_dim,
-        initial_window,
-        syaw,
-        true,
-        Some(&mut chunk_delivery),
-        initial_occluded,
-        initial_gm != 3 || gamerule_live_value("spectatorsGenerateChunks") != 0,
-    );
+    // Pre-registration stream: this thread owns the login socket outright, so
+    // there is no `Client.sock` mutex to share yet — `ChunkSock::Raw` borrows
+    // it directly for the same per-operation shape the play pump uses.
+    {
+        let mut csock = ChunkSock::Raw(&mut s);
+        stream_chunks(
+            &mut csock,
+            &mut sent,
+            &mut gen,
+            &mut chunk_ack,
+            saved_dim,
+            initial_window,
+            syaw,
+            true,
+            Some(&mut chunk_delivery),
+            initial_occluded,
+            initial_gm != 3 || gamerule_live_value("spectatorsGenerateChunks") != 0,
+        );
+    }
     let mut tm = Vec::new();
     tm.extend_from_slice(&0i64.to_be_bytes());
     tm.extend_from_slice(&6000i64.to_be_bytes());
@@ -741,11 +747,18 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
         );
     }
     {
-        // Match bossbar command lock order so a joining member receives one Add.
-        let bars = bossbars().lock().unwrap_or_else(|e| e.into_inner());
-        let mut cls = clients().lock().unwrap_or_else(|e| e.into_inner());
+        // Registry reads happen under `clients()`/`bossbars()`; every socket
+        // write runs after both are dropped. A peer that stopped reading must
+        // never park the locks login admission and the tick's block-entity
+        // path need — the W12 deadlock was exactly this edge (`clients()` held
+        // across a blocking `sock` write while the tick held `SAVE_LOCK`
+        // waiting on `clients()`).
         *me.chunks.lock().unwrap_or_else(|e| e.into_inner()) = sent;
-        for c in cls.iter() {
+        let others: Vec<Arc<Client>> = {
+            let cls = clients().lock().unwrap_or_else(|e| e.into_inner());
+            cls.iter().cloned().collect()
+        };
+        for c in others.iter() {
             // tab-list info is global (vanilla keeps it world-wide);
             // the ENTITY spawn is interest-gated — the sweep sends it
             // only once the other player enters visible range.
@@ -759,10 +772,13 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
                 let _ = send_packet(&mut w, 0x3e, pi.clone());
             }
         }
-        cls.push(me.clone());
         // Vanilla `PlayerList.placeNewPlayer` chat completions: the joiner
         // gets `add` for every online name, everyone else `add` for theirs.
-        let names: Vec<String> = cls.iter().map(|c| c.name.clone()).collect();
+        let names: Vec<String> = {
+            let mut cls = clients().lock().unwrap_or_else(|e| e.into_inner());
+            cls.push(me.clone());
+            cls.iter().map(|c| c.name.clone()).collect()
+        };
         let (_, all_names) = encode_play_custom_chat_completions(0, &names);
         let _ = send_packet(
             &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
@@ -771,18 +787,26 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
         );
         let (_, joined_name) =
             encode_play_custom_chat_completions(0, std::slice::from_ref(&me.name));
-        for c in cls.iter().filter(|c| c.eid != me.eid) {
+        for c in others.iter() {
             let _ = send_packet(
                 &mut c.sock.lock().unwrap_or_else(|e| e.into_inner()),
                 0x18,
                 joined_name.clone(),
             );
         }
-        for (id, bar) in bars.iter().filter(|(_, bar)| bar.shown_to(&me)) {
+        // Match bossbar command lock order so a joining member receives one Add.
+        let bar_packets: Vec<Vec<u8>> = {
+            let bars = bossbars().lock().unwrap_or_else(|e| e.into_inner());
+            bars.iter()
+                .filter(|(_, bar)| bar.shown_to(&me))
+                .map(|(id, bar)| bossbar_pkt(id, 0, Some(bar)))
+                .collect()
+        };
+        for body in bar_packets {
             let _ = send_packet(
                 &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
                 0x0a,
-                bossbar_pkt(id, 0, Some(bar)),
+                body,
             );
         }
     }

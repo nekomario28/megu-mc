@@ -74,6 +74,30 @@ impl Ticket {
         }
     }
 
+    /// One bounded slice of [`Ticket::wait`]: `Some(ok)` once the ticket
+    /// resolves, `None` when `dur` elapsed with it still pending. The
+    /// connection thread uses this to re-check its socket between slices — a
+    /// peer that closed mid-batch must not stay parked behind a slow
+    /// generation lane (vanilla `channelInactive` removes the session
+    /// immediately).
+    pub(crate) fn wait_timeout(&self, dur: std::time::Duration) -> Option<bool> {
+        let mut outcome = self.0.outcome.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(ok) = *outcome {
+                return Some(ok);
+            }
+            let (guard, timeout) = self
+                .0
+                .ready
+                .wait_timeout(outcome, dur)
+                .unwrap_or_else(|e| e.into_inner());
+            outcome = guard;
+            if timeout.timed_out() {
+                return None;
+            }
+        }
+    }
+
     /// The resolved outcome without blocking, for tests and counters.
     #[cfg(test)]
     fn peek(&self) -> Option<bool> {
@@ -613,6 +637,29 @@ mod tests {
         gate.1.notify_all();
         assert!(a.wait());
         assert!(b.wait());
+    }
+
+    #[test]
+    fn wait_timeout_reports_pending_then_resolution() {
+        // The connection thread slices ticket waits so it can re-probe its
+        // socket: a parked prepare must surface as `None` (still pending),
+        // then resolve `Some` once the gate opens — never an unbounded park.
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut job = TestJob::new();
+        job.gate = Some(gate.clone());
+        let q = Arc::new(Queue::new(job, 1, 64));
+        let t = q.request(key(1), 1).unwrap();
+        assert_eq!(
+            t.wait_timeout(std::time::Duration::from_millis(20)),
+            None,
+            "a gated prepare must report pending, not block"
+        );
+        *gate.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        gate.1.notify_all();
+        assert_eq!(
+            t.wait_timeout(std::time::Duration::from_secs(5)),
+            Some(true)
+        );
     }
 
     #[test]

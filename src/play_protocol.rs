@@ -2379,13 +2379,16 @@ fn load_skin_properties(name: &str) -> Option<(String, String)> {
 fn apply_skin(t: &Arc<Client>, res: Option<(String, String)>) {
     if let Some((v, sig)) = res {
         *t.skin.lock().unwrap_or_else(|e| e.into_inner()) = Some((v.clone(), sig.clone()));
-        // re-add player info so already-connected viewers pick up the skin
-        let cs = clients().lock().unwrap_or_else(|e| e.into_inner());
-        if !cs.iter().any(|c| Arc::ptr_eq(c, t)) {
+        // re-add player info so already-connected viewers pick up the skin.
+        // Snapshot the audience and drop `clients()` before any socket write:
+        // a peer that stopped reading must never park the registry lock every
+        // login admission check and the tick's block-entity path need.
+        let audience = client_snapshot();
+        if !audience.iter().any(|c| Arc::ptr_eq(c, t)) {
             return;
         }
         let pi = player_info_add(t);
-        for c in cs.iter() {
+        for c in audience {
             let _ = send_packet(&mut c.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x3e, pi.clone());
         }
     }
@@ -7487,22 +7490,29 @@ fn play_reconfigure_exchange(
     // Rejoin `returnToWorld`-style: rebuild the tab list both ways (the
     // re-entering client's list was reset by the phase flip), refresh the
     // name-completion sets, then let the respawn+chunk+teleport lane rebuild
-    // the world view.
+    // the world view. Registry reads happen under `clients()`; every socket
+    // write runs after it is dropped — a stalled peer must not park the
+    // lock login admission and the tick's block-entity path need.
     {
-        let mut cls = clients().lock().unwrap_or_else(|e| e.into_inner());
-        let pi = player_info_add(me);
-        let mut names: Vec<String> = cls.iter().map(|c| c.name.clone()).collect();
-        names.push(me.name.clone());
-        let (_, all_names) = encode_play_custom_chat_completions(0, &names);
-        let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x18, all_names);
+        let cls_snapshot = {
+            let cls = clients().lock().unwrap_or_else(|e| e.into_inner());
+            cls.iter().cloned().collect::<Vec<_>>()
+        };
         let (_, joined_name) =
             encode_play_custom_chat_completions(0, std::slice::from_ref(&me.name));
-        for c in cls.iter() {
+        let pi = player_info_add(me);
+        for c in cls_snapshot.iter() {
             let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x3e, player_info_add(c));
             let _ = send_packet(&mut c.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x3e, pi.clone());
             let _ = send_packet(&mut c.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x18, joined_name.clone());
         }
-        cls.push(me.clone());
+        let names = {
+            let mut cls = clients().lock().unwrap_or_else(|e| e.into_inner());
+            cls.push(me.clone());
+            cls.iter().map(|c| c.name.clone()).collect::<Vec<_>>()
+        };
+        let (_, all_names) = encode_play_custom_chat_completions(0, &names);
+        let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x18, all_names);
     }
     let (dim, pos) = (
         *me.dim.lock().unwrap_or_else(|e| e.into_inner()),
@@ -7622,6 +7632,49 @@ mod sent_chunks_bound_tests {
         }
         assert!(sent.len() <= sent_chunks_bound(window.radius));
         assert!(sent.iter().all(|&c| window.contains(c)));
+    }
+}
+
+#[cfg(test)]
+mod chunk_sock_tests {
+    use super::*;
+
+    fn socket_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let client = TcpStream::connect(listener.local_addr().expect("addr")).expect("connect");
+        let (server, _) = listener.accept().expect("accept");
+        (client, server)
+    }
+
+    /// The W12 close-detection contract: the chunk pump's ticket waits re-probe
+    /// the peer through `ChunkSock`, so an orderly close must surface as
+    /// `peer_socket_open == false` while an open quiet peer stays `true`.
+    #[test]
+    fn peer_socket_open_tracks_peer_close() {
+        let (client, server) = socket_pair();
+        // Keep the probe itself bounded: a quiet open peer answers
+        // WouldBlock/TimedOut, which still counts as alive.
+        client.set_read_timeout(Some(Duration::from_millis(50))).ok();
+        let sock = Mutex::new(client);
+        let mut csock = ChunkSock::Locked(&sock);
+        assert!(peer_socket_open(&mut csock), "open peer must probe alive");
+        server.shutdown(std::net::Shutdown::Both).ok();
+        for _ in 0..100 {
+            if !peer_socket_open(&mut csock) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("peer close was not observed through ChunkSock::Locked");
+    }
+
+    #[test]
+    fn chunk_sock_raw_borrows_the_stream() {
+        let (client, _server) = socket_pair();
+        client.set_read_timeout(Some(Duration::from_millis(50))).ok();
+        let mut raw = client;
+        let mut csock = ChunkSock::Raw(&mut raw);
+        assert!(peer_socket_open(&mut csock));
     }
 }
 
@@ -8119,6 +8172,87 @@ fn gen_neighborhood(gen: &GenSources, cx: i32, cz: i32) -> GenSources {
     out
 }
 
+/// How often a chunk-delivery wait re-probes the peer socket. Vanilla removes
+/// the session on `channelInactive`; the read loop can only observe EOF
+/// between blocking waits, so each ticket wait slices at this cadence and
+/// probes instead of parking behind a stalled generation/build lane.
+const CHUNK_WAIT_PROBE: Duration = Duration::from_millis(200);
+
+/// Run one wire operation under the client's socket mutex. The chunk pump
+/// locks `client.sock` only for the duration of a single send or lookup —
+/// never across chunk generation — so a tick that holds `SAVE_LOCK` and needs
+/// this socket for a block-entity update cannot deadlock against a stalled
+/// delivery wait (the W12 `sock → SAVE_LOCK → sock` cycle).
+fn with_sock<T>(sock: &Mutex<TcpStream>, f: impl FnOnce(&mut TcpStream) -> T) -> T {
+    let mut guard = sock.lock().unwrap_or_else(|e| e.into_inner());
+    f(&mut guard)
+}
+
+/// How `stream_chunks` reaches the peer socket. Play sessions pass the
+/// client's `sock` mutex so a delivery wait never parks it; the pre-play
+/// initial stream still owns its raw login socket and has no mutex to share.
+enum ChunkSock<'a> {
+    Locked(&'a Mutex<TcpStream>),
+    Raw(&'a mut TcpStream),
+}
+
+impl ChunkSock<'_> {
+    fn with<T>(&mut self, f: impl FnOnce(&mut TcpStream) -> T) -> T {
+        match self {
+            Self::Locked(m) => with_sock(m, f),
+            Self::Raw(s) => f(s),
+        }
+    }
+}
+
+/// `true` while the peer socket is alive. `peek` inherits the socket's read
+/// timeout, so a quiet-but-open peer answers `WouldBlock`/`TimedOut` (still
+/// alive — pending bytes stay queued for the read loop), an orderly close
+/// answers `Ok(0)`, and a reset or other error answers `Err`.
+fn peer_socket_open(sock: &mut ChunkSock) -> bool {
+    sock.with(|s| {
+        let mut b = [0u8; 1];
+        match s.peek(&mut b) {
+            Ok(0) => false,
+            Ok(_) => true,
+            Err(e) => matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ),
+        }
+    })
+}
+
+/// Bounded `stream_gen::Ticket::wait` for the connection thread: resolves like
+/// `wait`, or returns `None` when the socket closed first — the caller aborts
+/// the pump so the read loop's next `RxOut::Closed` runs disconnect cleanup.
+fn streamgen_wait_or_closed(sock: &mut ChunkSock, ticket: &stream_gen::Ticket) -> Option<bool> {
+    loop {
+        if let Some(ok) = ticket.wait_timeout(CHUNK_WAIT_PROBE) {
+            return Some(ok);
+        }
+        if !peer_socket_open(sock) {
+            return None;
+        }
+    }
+}
+
+/// Bounded `async_chunk_delivery::Ticket::wait` for the connection thread —
+/// same contract as [`streamgen_wait_or_closed`].
+fn frame_wait_or_closed(
+    sock: &mut ChunkSock,
+    ticket: &async_chunk_delivery::Ticket<FrameOutcome>,
+) -> Option<Option<Arc<FrameOutcome>>> {
+    loop {
+        if let Some(done) = ticket.wait_timeout(CHUNK_WAIT_PROBE) {
+            return Some(done);
+        }
+        if !peer_socket_open(sock) {
+            return None;
+        }
+    }
+}
+
 /// One pending slot in the batch send order.
 enum FrameSlot {
     /// The shared cache already holds the frame — write it now, ~0 ms.
@@ -8138,7 +8272,7 @@ enum FrameSlot {
 /// identical to the synchronous arm. Returns `false` on a socket error.
 #[allow(clippy::too_many_arguments)]
 fn stream_chunk_frames_async(
-    s: &mut TcpStream,
+    sock: &mut ChunkSock<'_>,
     sent: &mut std::collections::HashSet<(i32, i32)>,
     gen: &mut GenSources,
     dirty: &mut std::collections::HashSet<(i32, i32)>,
@@ -8197,33 +8331,40 @@ fn stream_chunk_frames_async(
                     // keeps the synchronous arm's exact wait-then-build shape.
                     if allow_generate {
                         if let Some(ticket) = stream_gen::request(dim, *cx, *cz) {
-                            let _ = ticket.wait();
+                            if streamgen_wait_or_closed(sock, &ticket).is_none() {
+                                return false;
+                            }
                         }
                     }
                     cached_chunk_frame(compression, gen, dim, *cx, *cz, occluded)
                 }
-                FrameSlot::Pending(ticket) => match ticket.wait().as_deref() {
-                    Some(FrameOutcome::Uncached {
-                        packet,
-                        own_emitters,
-                    }) => {
-                        gen.insert((*cx, *cz), own_emitters.clone());
-                        connection_limits::ChunkPacketCache::frame_uncached(packet, compression)
+                FrameSlot::Pending(ticket) => {
+                    let Some(done) = frame_wait_or_closed(sock, &ticket) else {
+                        return false;
+                    };
+                    match done.as_deref() {
+                        Some(FrameOutcome::Uncached {
+                            packet,
+                            own_emitters,
+                        }) => {
+                            gen.insert((*cx, *cz), own_emitters.clone());
+                            connection_limits::ChunkPacketCache::frame_uncached(packet, compression)
+                        }
+                        // `Cached` — the build landed in the shared cache primed
+                        // for this socket's compression — a declined generation, a
+                        // failed build, or a shared ticket resolved under inputs
+                        // that no longer hold: every one of them takes the normal
+                        // lookup, which hits the frame this build (or another
+                        // requester's) just stored, or rebuilds inline — the same
+                        // path the synchronous arm runs per chunk.
+                        _ => cached_chunk_frame(compression, gen, dim, *cx, *cz, occluded),
                     }
-                    // `Cached` — the build landed in the shared cache primed
-                    // for this socket's compression — a declined generation, a
-                    // failed build, or a shared ticket resolved under inputs
-                    // that no longer hold: every one of them takes the normal
-                    // lookup, which hits the frame this build (or another
-                    // requester's) just stored, or rebuilds inline — the same
-                    // path the synchronous arm runs per chunk.
-                    _ => cached_chunk_frame(compression, gen, dim, *cx, *cz, occluded),
-                },
+                }
             };
-            if write_shared_frame_arc(s, frame).is_err() {
+            if sock.with(|s| write_shared_frame_arc(s, frame)).is_err() {
                 return false;
             }
-            note_chunk_delivered(s, sent, gen, dirty, dim, *cx, *cz);
+            note_chunk_delivered(sock, sent, gen, dirty, dim, *cx, *cz);
         }
     }
     true
@@ -8233,7 +8374,7 @@ fn stream_chunk_frames_async(
 /// collect the light-dirty neighbours the resend pass recomputes, and emit one
 /// block-entity packet per sign position. Identical for both delivery arms.
 fn note_chunk_delivered(
-    s: &mut TcpStream,
+    sock: &mut ChunkSock<'_>,
     sent: &mut std::collections::HashSet<(i32, i32)>,
     gen: &mut GenSources,
     dirty: &mut std::collections::HashSet<(i32, i32)>,
@@ -8255,7 +8396,8 @@ fn note_chunk_delivered(
         }
     }
     for (sx, sy, sz) in positions {
-        let _ = send_packet(s, 0x07, sign_entity_pkt(dim, sx, sy, sz));
+        let pkt = sign_entity_pkt(dim, sx, sy, sz);
+        let _ = sock.with(|s| send_packet(s, 0x07, pkt));
     }
 }
 
@@ -8265,7 +8407,7 @@ fn note_chunk_delivered(
 /// the serial per-chunk build/write loop.
 #[allow(clippy::too_many_arguments)]
 fn stream_chunk_frames_sync(
-    s: &mut TcpStream,
+    sock: &mut ChunkSock<'_>,
     sent: &mut std::collections::HashSet<(i32, i32)>,
     gen: &mut GenSources,
     dirty: &mut std::collections::HashSet<(i32, i32)>,
@@ -8320,8 +8462,12 @@ fn stream_chunk_frames_sync(
             if let Some(ticket) = ticket {
                 // A false wait means the worker could not generate it; the
                 // frame builder's own `ensure_populated` covers that chunk
-                // inline exactly as before.
-                let _ = ticket.wait();
+                // inline exactly as before. A closed peer aborts the batch so
+                // the read loop can run disconnect cleanup.
+                if streamgen_wait_or_closed(sock, ticket).is_none() {
+                    failed = true;
+                    break 'delivery;
+                }
             }
             let __cf = Instant::now();
             let frame = cached_chunk_frame(compression, gen, dim, *cx, *cz, occluded);
@@ -8329,11 +8475,11 @@ fn stream_chunk_frames_sync(
             if conn_prof() && __cfe > Duration::from_millis(50) {
                 eprintln!("[conn-prof] chunk_frame ({cx},{cz}) {:?}", __cfe);
             }
-            if write_shared_frame_arc(s, frame).is_err() {
+            if sock.with(|s| write_shared_frame_arc(s, frame)).is_err() {
                 failed = true;
                 break 'delivery;
             }
-            note_chunk_delivered(s, sent, gen, dirty, dim, *cx, *cz);
+            note_chunk_delivered(sock, sent, gen, dirty, dim, *cx, *cz);
         }
     }
     if let Some(round) = delivery_round {
@@ -8345,7 +8491,7 @@ fn stream_chunk_frames_sync(
 
 #[allow(clippy::too_many_arguments)]
 fn stream_chunks(
-    s: &mut TcpStream,
+    sock: &mut ChunkSock<'_>,
     sent: &mut std::collections::HashSet<(i32, i32)>,
     gen: &mut GenSources,
     ack: &mut ChunkFeedback,
@@ -8376,7 +8522,7 @@ fn stream_chunks(
     let (previous, news) = if let Some(delivery) = initial_delivery {
         select(delivery)
     } else {
-        with_play_wire(s, |play| select(&mut play.chunk_delivery))
+        sock.with(|s| with_play_wire(s, |play| select(&mut play.chunk_delivery)))
             .unwrap_or_else(|| select(&mut connection_limits::ChunkDelivery::default()))
     };
     let news = if allow_generate {
@@ -8424,7 +8570,7 @@ fn stream_chunks(
         let mut p = Vec::with_capacity(8);
         p.extend_from_slice(&c.1.to_be_bytes()); // wire order: chunkZ, chunkX
         p.extend_from_slice(&c.0.to_be_bytes());
-        if send_packet(s, 0x21, p).is_err() {
+        if sock.with(|s| send_packet(s, 0x21, p)).is_err() {
             return;
         }
         sent.remove(&c);
@@ -8443,7 +8589,7 @@ fn stream_chunks(
         let mut vp = Vec::new();
         write_varint(&mut vp, i64::from(window.center.0));
         write_varint(&mut vp, i64::from(window.center.1));
-        if send_packet(s, 0x54, vp).is_err() {
+        if sock.with(|s| send_packet(s, 0x54, vp)).is_err() {
             return;
         }
     }
@@ -8451,11 +8597,11 @@ fn stream_chunks(
         return;
     }
     let batch = news.len();
-    if send_packet(s, 0x0d, vec![]).is_err() {
+    if sock.with(|s| send_packet(s, 0x0d, vec![])).is_err() {
         return;
     }
     let mut dirty: std::collections::HashSet<(i32, i32)> = std::collections::HashSet::new();
-    let compression = socket_compression(s);
+    let compression = sock.with(|s| socket_compression(s));
     // The default arm builds misses on the bounded async delivery pool: cache
     // hits write immediately, misses build on background workers while earlier
     // frames go out, and the send loop only waits on the chunk it is about to
@@ -8463,7 +8609,7 @@ fn stream_chunks(
     // for deterministic tests and serial CPU comparisons.
     let delivered = if async_chunk_delivery::enabled() {
         stream_chunk_frames_async(
-            s,
+            sock,
             sent,
             gen,
             &mut dirty,
@@ -8475,7 +8621,7 @@ fn stream_chunks(
         )
     } else {
         stream_chunk_frames_sync(
-            s,
+            sock,
             sent,
             gen,
             &mut dirty,
@@ -8509,13 +8655,13 @@ fn stream_chunks(
             chunkprof::add(&chunkprof::RE_LIGHT, t);
             chunkprof::RE_LIGHT_N.fetch_add(1, Ordering::Relaxed);
         }
-        if send_packet(s, 0x2a, pkt).is_err() {
+        if sock.with(|s| send_packet(s, 0x2a, pkt)).is_err() {
             return;
         }
     }
     let mut bf = Vec::new();
     write_varint(&mut bf, batch as i64);
-    if send_packet(s, 0x0c, bf).is_ok() {
+    if sock.with(|s| send_packet(s, 0x0c, bf)).is_ok() {
         ack.sent_batch(Instant::now(), batch);
     }
 }
@@ -9047,7 +9193,9 @@ fn tag_query_reply(tx_id: i32, nbt: Option<Tag>) -> Vec<u8> {
 /// the head of `Entity#saveWithoutId`. Players report as `minecraft:player`,
 /// mobs by their 1.21.1 registry name.
 fn entity_tag_nbt(entity_id: i32) -> Option<Tag> {
-    for c in clients().lock().unwrap_or_else(|e| e.into_inner()).iter() {
+    // Snapshot before touching per-client locks: `clients()` must never be
+    // held across another mutex acquisition (W12 lock-order audit).
+    for c in client_snapshot().iter() {
         if c.eid == entity_id {
             let (x, y, z, yaw, pitch, _) =
                 *c.pos.lock().unwrap_or_else(|e| e.into_inner());
@@ -9762,16 +9910,22 @@ fn pump_client_chunks(client: &Client, announce_center: bool) -> bool {
     let __t = Instant::now();
     let occluded = update_underground_lane(client);
     let __t0 = __t.elapsed();
+    // Same-dimension teleports also hold the writer while changing position.
+    // Read it before the batch guards: `client_dim_pos` takes `dim`/`pos`,
+    // and holding `chunks`/`gen` across that acquisition would invert the
+    // `dim → chunks` order other readers use.
+    let (dim, x, _, z, yaw, _) = client_dim_pos(client);
     let mut ack = client.chunk_ack.lock().unwrap_or_else(|e| e.into_inner());
     let view = *client.view.lock().unwrap_or_else(|e| e.into_inner());
     let mut chunks = client.chunks.lock().unwrap_or_else(|e| e.into_inner());
     let mut gen = client.gen_sources.lock().unwrap_or_else(|e| e.into_inner());
-    let mut socket = client.sock.lock().unwrap_or_else(|e| e.into_inner());
     let __t1 = __t.elapsed();
-    // Same-dimension teleports also hold the writer while changing position.
-    let (dim, x, _, z, yaw, _) = client_dim_pos(client);
+    // `client.sock` is deliberately NOT held here: `stream_chunks` locks it
+    // per wire operation so a delivery wait on `SAVE_LOCK`/worldgen never
+    // parks the mutex a tick-side block-entity send needs.
+    let mut csock = ChunkSock::Locked(&client.sock);
     stream_chunks(
-        &mut socket,
+        &mut csock,
         &mut chunks,
         &mut gen,
         &mut ack,
@@ -9788,7 +9942,10 @@ fn pump_client_chunks(client: &Client, announce_center: bool) -> bool {
         eprintln!("[conn-prof] pump stages lane={__t0:?} locks={:?} stream={:?}", __t1 - __t0, __t2 - __t1);
     }
     !ack.awaiting()
-        && with_play_wire(&socket, |play| play.chunk_delivery.has_pending()).unwrap_or(false)
+        && with_sock(&client.sock, |s| {
+            with_play_wire(s, |play| play.chunk_delivery.has_pending())
+        })
+        .unwrap_or(false)
 }
 
 /// Skip one **unnamed-root** network NBT value (the shape carried inside a
@@ -10105,8 +10262,9 @@ fn switch_client_dimension(
     {
         let mut ch = me.chunks.lock().unwrap_or_else(|e| e.into_inner());
         let mut gen = me.gen_sources.lock().unwrap_or_else(|e| e.into_inner());
+        let mut csock = ChunkSock::Locked(&me.sock);
         stream_chunks(
-            &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut csock,
             &mut ch,
             &mut gen,
             &mut ack,

@@ -37,6 +37,39 @@ MAX_PROXY_PASSES = 6
 HINT = ('Acquire global locks in one consistent order, or drop each guard before '
         'taking the next; holding three or more global locks at once is forbidden')
 
+# The W12 login wedge was not a global-lock ABBA the edge pass can see: a
+# connection thread held the per-client `Client.sock` mutex across chunk
+# generation (SAVE_LOCK/worldgen waits) while the tick held SAVE_LOCK and
+# blocked on that same mutex for a block-entity send. `client.sock` is tracked
+# as a pseudo-lock so the blocking-call rule below can flag a socket or
+# client-registry guard held across work that can park on SAVE_LOCK, worldgen,
+# a ticket wait, or the peer's TCP buffer. It never joins the edge/peak
+# accounting — per-client mutexes are not one lock.
+SOCK_PSEUDO_LOCK = 'client.sock'
+CLIENTS_LOCK_IDS = frozenset({'CLIENTS', 'clients'})
+# Calls that can block on SAVE_LOCK/worldgen/a ticket while a `client.sock`
+# guard is held. Sends through the guard are the mutex's purpose and are NOT
+# listed; generation, save-guard and wait entry points are.
+SOCK_BLOCKING_CALLS = frozenset({
+    'stream_chunks', 'pump_client_chunks', 'resend_loaded_chunks',
+    'with_save_guard', 'materialize_pending_generation', 'ensure_populated',
+    'cached_chunk_frame', 'build_chunk_frame_inline', 'map_chunk_lane',
+    'prefetch_terrain', 'prefetch_terrain_group', 'prefetch_terrain_group_dim',
+    'wait', 'wait_timeout', 'recv',
+})
+# The registry mutex must be a leaf: snapshot-then-send is the rule
+# (`client_snapshot` exists for exactly this). Holding it across socket
+# acquisition or any send/save/generation call re-creates the W12 cycle.
+CLIENTS_BLOCKING_CALLS = frozenset({
+    'send_packet', 'send_broadcast_frame', 'write_frame', 'send_frame',
+    'with_save_guard', 'materialize_pending_generation', 'ensure_populated',
+    'client_snapshot', 'stream_chunks', 'pump_client_chunks',
+    'resend_loaded_chunks',
+})
+BLOCKING_HINT = ('Drop the socket/registry guard before blocking on generation, '
+                 'SAVE_LOCK or the peer; snapshot the audience and send after '
+                 'the guard is released (see client_snapshot/with_sock)')
+
 TOKEN_RE = re.compile(r"""
     (?P<ident>[A-Za-z_]\w*)
   | (?P<num>\d[\d_]*(?:\.\d+)?)
@@ -322,6 +355,24 @@ def match_static_chain(tokens, i, hi):
     return None
 
 
+def match_sock_lock(tokens, i, hi):
+    """`sock.lock()` / `<expr>.sock.lock()` at ident i -> pseudo acquisition.
+
+    Matches the *following* `.lock()` so both a field access (`me.sock`) and
+    a `&Mutex` parameter named `sock` count; `try_lock` is non-blocking and
+    deliberately not matched.
+    """
+    if tokens[i][0] != 'ident' or tokens[i][1] != 'sock':
+        return None
+    if i + 4 >= hi:
+        return None
+    if tokens[i + 1][1] != '.' or tokens[i + 2][0] != 'ident' \
+            or tokens[i + 2][1] != 'lock' \
+            or tokens[i + 3][1] != '(' or tokens[i + 4][1] != ')':
+        return None
+    return dict(locks=[SOCK_PSEUDO_LOCK], method='lock', end=i + 5, tpos=i)
+
+
 def match_acquisition(tokens, i, hi, providers):
     """At ident token i, try accessor/static/wrapper/proxy patterns."""
     name = tokens[i][1]
@@ -396,11 +447,18 @@ def record_acquisition(st, acq, tokens):
     hi = st['hi']
     held_locks = {e['lock'] for e in st['held']}
     for lock in acq['locks']:
+        if lock == SOCK_PSEUDO_LOCK:
+            # The registry mutex must never be held across a socket lock:
+            # that is the `clients() -> sock` edge of the W12 deadlock.
+            if held_locks & CLIENTS_LOCK_IDS:
+                st['blocking'].append(
+                    ('clients', '<socket-lock>', tokens[acq['tpos']][2]))
+            continue
         for other in held_locks:
-            if other != lock:
+            if other != lock and other != SOCK_PSEUDO_LOCK:
                 st['edges'].append((other, lock, tokens[acq['tpos']][2]))
     simultaneous = held_locks | set(acq['locks'])
-    if len(simultaneous) > st['peak']:
+    if SOCK_PSEUDO_LOCK not in simultaneous and len(simultaneous) > st['peak']:
         st['peak'] = len(simultaneous)
         st['peak_locks'] = sorted(simultaneous)
     # bound vs temporary: a transparent tail ending at ';' keeps the let binding
@@ -438,7 +496,7 @@ def let_token(st, tokens, i):
 def new_state(hi):
     return {'held': [], 'pending': [], 'let': None, 'paren': 0, 'brack': 0,
             'brace': 0, 'prev': None, 'hi': hi, 'edges': [], 'peak': 0,
-            'peak_locks': [], 'acquisitions': []}
+            'peak_locks': [], 'acquisitions': [], 'blocking': []}
 
 
 def scan_fn_segment(tokens, lo, hi, providers, st):
@@ -478,6 +536,25 @@ def scan_fn_segment(tokens, lo, hi, providers, st):
             if acq is not None:
                 record_acquisition(st, acq, tokens)
                 i = acq['end']
+        # `<expr>.sock.lock()` / `sock.lock()`: the per-client socket mutex,
+        # tracked as a pseudo-lock for the blocking-call rule. It is matched
+        # on the *following* `.lock()` so a field access (`me.sock`) counts
+        # even though `sock` itself is preceded by '.'.
+        if kind == 'ident' and text == 'sock':
+            sacq = match_sock_lock(tokens, i, hi)
+            if sacq is not None:
+                record_acquisition(st, sacq, tokens)
+                i = sacq['end']
+        # A call while a guard is held: the W12 defect class. `ident (` is a
+        # call for both free fns and method calls (`.wait(`), so receiver
+        # shape does not matter — any blocking entry point under the guard
+        # counts.
+        if kind == 'ident' and i + 1 < hi and tokens[i + 1][1] == '(':
+            held_locks = {e['lock'] for e in st['held']}
+            if SOCK_PSEUDO_LOCK in held_locks and text in SOCK_BLOCKING_CALLS:
+                st['blocking'].append(('sock', text, pos))
+            if held_locks & CLIENTS_LOCK_IDS and text in CLIENTS_BLOCKING_CALLS:
+                st['blocking'].append(('clients', text, pos))
         if kind == 'ident' and text == 'drop' and st['prev'] != '.':
             var = drop_arg(tokens, i, hi)
             if var:
@@ -573,7 +650,8 @@ def scan_prepared(prep, providers):
         exit_set = exit_regions(tokens, prep['segments'][idx])
         results.append(dict(path=prep['path'], fn=fn, edges=st['edges'],
                             peak=st['peak'], peak_locks=st['peak_locks'],
-                            escapes=compute_escapes(st, tokens, exit_set)))
+                            escapes=compute_escapes(st, tokens, exit_set),
+                            blocking=st['blocking']))
     return results
 
 
@@ -674,6 +752,14 @@ def audit(root, baseline, bootstrap=False):
         findings.append(dict(rule='multi_global_lock', file=fid[0], fn=fid[1],
                              line=line_of(texts[fid[0]], fid[2]),
                              locks=res['peak_locks'], hint=HINT))
+    for res in results:
+        fid = (res['path'], res['fn']['name'], res['fn']['body_open'])
+        for guard, call, pos in res['blocking']:
+            findings.append(dict(rule='guard_held_across_blocking',
+                                 file=fid[0], fn=fid[1],
+                                 line=line_of(texts[fid[0]], pos),
+                                 locks=sorted({guard, call}),
+                                 hint=BLOCKING_HINT))
     # per-file finding lists -> ceiling check
     by_file = {}
     for finding in findings:

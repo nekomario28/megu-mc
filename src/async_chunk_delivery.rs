@@ -65,6 +65,30 @@ impl<R> Ticket<R> {
         }
     }
 
+    /// One bounded slice of [`Ticket::wait`]: `Some(inner)` mirrors `wait`'s
+    /// result once the job resolves, `None` when `dur` elapsed with it still
+    /// running. The connection thread uses this to re-check its socket
+    /// between slices — a peer that closed mid-batch must not stay parked
+    /// behind a slow build (vanilla `channelInactive` removes the session
+    /// immediately).
+    pub(crate) fn wait_timeout(&self, dur: std::time::Duration) -> Option<Option<Arc<R>>> {
+        let mut outcome = self.0.outcome.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(done) = &*outcome {
+                return Some(done.clone().ok());
+            }
+            let (guard, timeout) = self
+                .0
+                .ready
+                .wait_timeout(outcome, dur)
+                .unwrap_or_else(|e| e.into_inner());
+            outcome = guard;
+            if timeout.timed_out() {
+                return None;
+            }
+        }
+    }
+
     /// The resolved outcome without blocking, for tests and counters.
     /// `None` while the job is still running.
     #[cfg(test)]
@@ -423,6 +447,38 @@ mod tests {
             assert_eq!(t.wait().as_deref(), Some(&70));
         }
         assert_eq!(builds.load(Ordering::Relaxed), 1, "dedup must build once");
+        pool.shutdown();
+    }
+
+    #[test]
+    fn wait_timeout_reports_pending_then_resolution() {
+        // The connection thread slices frame waits so it can re-probe its
+        // socket: a parked build must surface as `None` (still pending),
+        // then resolve once the gate opens — never an unbounded park.
+        let pool = Pool::<u64, Job, u64>::new(1, 64, run);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let ticket = pool
+            .request(
+                3,
+                Job {
+                    gate: Some(gate.clone()),
+                    ..job(3)
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            ticket.wait_timeout(Duration::from_millis(20)),
+            None,
+            "a gated build must report pending, not block"
+        );
+        *gate.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        gate.1.notify_all();
+        assert_eq!(
+            ticket
+                .wait_timeout(Duration::from_secs(5))
+                .map(|done| done.map(|arc| *arc)),
+            Some(Some(30))
+        );
         pool.shutdown();
     }
 
