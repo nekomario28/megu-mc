@@ -949,6 +949,16 @@ pub(crate) fn has_fluid_state(reg: &BReg, st: u32) -> bool {
     reg.fluid_name(st) != "minecraft:empty"
 }
 
+/// `BushBlock.mayPlaceOn`'s soil test, plus the `dirt_path` case the port accepts (see
+/// `generation_contract_tests::bush_block_family_support_is_the_dirt_tag_or_farmland`).
+///
+/// DEBT (AGENTS.md exception): the membership is vanilla's `minecraft:dirt` block tag,
+/// which the function already reads first, so this list is the fallback for a checkout
+/// with no mounted vanilla block tags — the public clean-room tree carries no
+/// `datapacks/vanilla`, and a mounted-but-tagless registry would otherwise stop every
+/// grass/fern/sapling placement. The data path exists (`reg.in_tag`); the missing piece
+/// is treating the vanilla block tags as a hard runtime input (or shipping the tag
+/// contents in an artifact like `assets/blocks_1211.json`), not an extractor.
 pub(crate) fn is_dirtish(reg: &BReg, st: u32) -> bool {
     let n = reg.name_of(st);
     matches!(

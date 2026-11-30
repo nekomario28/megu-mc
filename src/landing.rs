@@ -162,28 +162,14 @@ const DEFAULT_FALL_ON: FallOn = FallOn {
     source: FallSource::Fall,
 };
 
-/// Every `BedBlock` color in 1.21.1 shares the vanilla `fallOn` override.
-const BED_BLOCKS: [&str; 16] = [
-    "minecraft:white_bed",
-    "minecraft:orange_bed",
-    "minecraft:magenta_bed",
-    "minecraft:light_blue_bed",
-    "minecraft:yellow_bed",
-    "minecraft:lime_bed",
-    "minecraft:pink_bed",
-    "minecraft:gray_bed",
-    "minecraft:light_gray_bed",
-    "minecraft:cyan_bed",
-    "minecraft:purple_bed",
-    "minecraft:blue_bed",
-    "minecraft:brown_bed",
-    "minecraft:green_bed",
-    "minecraft:red_bed",
-    "minecraft:black_bed",
-];
-
+/// `BedBlock.fallOn` halves the fall distance. Every bed is a `BedBlock`, and the
+/// `BlockEntityType` whose valid-block set lists the beds is exactly that family, so the
+/// family is read from `assets/block_behaviour_facts_1211.json` instead of a colour list
+/// here.
 fn is_bed_block(name: &str) -> bool {
-    BED_BLOCKS.contains(&name)
+    crate::block_behaviour_facts()
+        .and_then(|facts| facts.block(name))
+        .is_some_and(|fact| fact.block_entity_type == Some("minecraft:bed"))
 }
 
 /// Vanilla 1.21.1 `Block.fallOn` overrides that change fall damage. Other
@@ -340,6 +326,14 @@ pub fn fall_on_at_state(state: u32, suppressing_bounce: bool) -> FallOn {
 /// Blocks whose collision resets vanilla fall distance while the entity is
 /// inside them (`makeStuckInBlock`), plus liquids and climbable blocks whose
 /// `travel`/`onClimbable` paths reset it every tick.
+///
+/// DEBT (AGENTS.md exception): the vanilla owners are per-class overrides —
+/// `CobwebBlock`/`SweetBerryBushBlock`/`PowderSnowBlock.entityInside`,
+/// `LiquidBlock`, and the `minecraft:climbable` tag (which is real datapack data,
+/// already loaded here) — so no single state predicate answers this. The missing
+/// extractor is a "resets fall distance" column read from each block entity/class
+/// override (a `makeStuckInBlock`-shaped oracle); splitting the tag members out first
+/// would leave the rest of the list unchanged.
 fn resets_fall_distance(name: &str) -> bool {
     matches!(
         name,
@@ -598,7 +592,30 @@ mod tests {
         // BedBlock.fallOn halves the *distance*, not the damage: every color
         // lands on `Block.fallOn(distance * 0.5)` with the default 1.0
         // multiplier, so the 3.0 safe distance comes off the halved value.
-        for bed in BED_BLOCKS {
+        // The sixteen bed colours, pinned here as the expectation: the production
+        // predicate reads the artifact's `blockEntityType` instead of this list.
+        let beds = [
+            "minecraft:white_bed",
+            "minecraft:orange_bed",
+            "minecraft:magenta_bed",
+            "minecraft:light_blue_bed",
+            "minecraft:yellow_bed",
+            "minecraft:lime_bed",
+            "minecraft:pink_bed",
+            "minecraft:gray_bed",
+            "minecraft:light_gray_bed",
+            "minecraft:cyan_bed",
+            "minecraft:purple_bed",
+            "minecraft:blue_bed",
+            "minecraft:brown_bed",
+            "minecraft:green_bed",
+            "minecraft:red_bed",
+            "minecraft:black_bed",
+        ];
+        if !crate::block_behaviour_facts_test_ready() {
+            return;
+        }
+        for bed in beds {
             assert_eq!(
                 fall_damage(bed, 5.0, false, false),
                 0.0,

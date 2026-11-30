@@ -30,7 +30,7 @@
     "src/feature.rs": 2,
     "src/generation_providers.rs": 1,
     "src/jigsaw_structures.rs": 1,
-    "src/landing.rs": 2,
+    "src/landing.rs": 1,
     "src/main.rs": 10,
     "src/menus_and_items.rs": 6,
     "src/mob_ai.rs": 2,
