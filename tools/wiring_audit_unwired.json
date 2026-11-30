@@ -8,11 +8,6 @@
       "date": "2026-11-23"
     },
     {
-      "module": "client-port/src/voxel_dda_shadows.rs",
-      "reason": "Voxel DDA shadow traversal is experimental renderer infrastructure with no live client-gpu consumer yet; retained as explicitly staged rendering work rather than treated as a production path",
-      "date": "2026-11-25"
-    },
-    {
       "module": "core/src/os_desktop.rs",
       "reason": "Windows/macOS desktop integration helpers are implemented as a platform API but no live shell/UI consumer uses them in alpha4; retained as explicitly staged platform integration",
       "date": "2026-11-25"

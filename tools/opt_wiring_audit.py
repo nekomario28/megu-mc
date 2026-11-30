@@ -20,6 +20,17 @@ Check kinds:
 * ``contains`` — every regex in ``patterns`` must match the masked file.
 * ``call`` — ``name`` must have at least one non-test call site
   (``name(`` occurrences that are not the item's own ``fn`` definition).
+* ``call_any`` — at least one of ``names`` must have a non-test call site.
+* ``result_consumed`` — ``patterns`` are regexes that must match the masked
+  file *in order*: the first match is the produced value, each later match
+  is a consumer reading it downstream. A computed value that is never read
+  where it matters (result dropped on the floor) fails this check.
+  ``file`` optionally selects another audited file.
+* ``setter_called_from_non_test`` — ``name`` must have a non-test call site
+  in ``file`` (default: the check's file), proving a feedback edge: a
+  setter/observer defined in one module is actually invoked from production
+  code, possibly in a different file. ``defined_in`` additionally requires
+  a ``fn name(`` definition in that file.
 * ``simd_guards`` — every ``#[target_feature]`` kernel in the file must
   (a) still have a non-test call site and (b) have every call site guarded
   by ``is_x86_feature_detected!`` (directly, through a same-file detector
@@ -70,6 +81,8 @@ ENTITY_SPATIAL_RS = "src/entity_spatial.rs"
 SERVER_RELIABILITY_RS = "src/server_reliability.rs"
 MENUS_AND_ITEMS_RS = "src/menus_and_items.rs"
 COMBAT_AND_HEALTH_RS = "src/combat_and_health.rs"
+CACHE_RS = "client-port/src/cache.rs"
+MESH_POOL_RS = "client-gpu/src/mesh_pool.rs"
 
 # ---------------------------------------------------------------------------
 # Rust source masking — mirrors tools/client_vertical_wiring_audit.py so
@@ -776,6 +789,61 @@ CHECKS = [
      "summary": "state-store anvil inspector uses inflate_raw_rfc1951_with_consumed",
      "file": ANVIL_INSPECT_RS,
      "requirements": [_call("inflate_raw_rfc1951_with_consumed")]},
+    # -- W12 render-opt wiring ---------------------------------------------
+    {"id": "opt-mesh-dedupe-baked-path",
+     "summary": "baked-model rebuild shares MeshPayload via content_meshes",
+     "file": CACHE_RS,
+     "requirements": [
+         _call("baked_mesh_fingerprint"),
+         {"kind": "result_consumed",
+          "patterns": [r"content_meshes\.get_or_build", r"baked\.push"]},
+     ]},
+    {"id": "opt-mesh-dedupe-worker-lane",
+     "summary": "off-thread SectionMesh lane dedupes on worker_mesh_fingerprint",
+     "file": MESH_POOL_RS,
+     "requirements": [
+         _call("worker_mesh_fingerprint"),
+         {"kind": "result_consumed",
+          "patterns": [r"dedupe\.get\(fp\)", r"dedupe\.insert"]},
+     ]},
+    {"id": "opt-upload-budget-p95-feedback",
+     "summary": "renderer upload P95 feeds MeshCache::report_frame_time_p95_us",
+     "file": WINDOW_RS,
+     "requirements": [
+         {"kind": "result_consumed",
+          "patterns": [r"last_upload_frame_p95_us\(\)",
+                       r"report_frame_time_p95_us\("]},
+         {"kind": "setter_called_from_non_test",
+          "name": "report_frame_time_p95_us",
+          "defined_in": CACHE_RS},
+     ]},
+    {"id": "opt-shadow-live-world-revision",
+     "summary": "live shadow_decision receives cull_world_revision, not 0",
+     "file": RENDERER_RS,
+     "requirements": [
+         _c(r"shadow_decision\s*\(\s*&camera\s*,\s*self\.cull_world_revision"),
+     ]},
+    {"id": "opt-pipeline-cache-wired",
+     "summary": "wgpu::PipelineCache negotiated, fed to descriptors, saved via store",
+     "file": RENDERER_RS,
+     "requirements": [
+         _c(r"Features\s*::\s*PIPELINE_CACHE"),
+         _call("create_pipeline_cache"),
+         _call("save_pipeline_cache"),
+         _call("save_atomic"),
+         {"kind": "result_consumed",
+          "patterns": [r"create_pipeline_cache",
+                       r"save_pipeline_cache\s*\("]},
+         _c(r"cache:\s*[^\n]*pipeline_cache"),
+     ]},
+    {"id": "opt-pipeline-cache-store-live",
+     "summary": "PipelineCacheStore::open/load/save_atomic have non-test callers",
+     "file": RENDERER_RS,
+     "requirements": [
+         _c(r"PipelineCacheStore::open"),
+         _c(r"\.load\s*\(\s*&key"),
+         _call("save_atomic"),
+     ]},
 ]
 
 CHECK_IDS = [check["id"] for check in CHECKS]
@@ -785,11 +853,13 @@ CHECK_IDS = [check["id"] for check in CHECKS]
 # Audit driver
 # ---------------------------------------------------------------------------
 
-def _eval_requirement(requirement, code, raw):
+def _eval_requirement(requirement, code, raw, masked=None, default_file=""):
     """Return (ok, detail) for one requirement against masked file text.
 
     `raw` is the unmasked source at identical offsets — only the simd_guards
     check needs it, to read `"aarch64"`/`"neon"` strings that masking blanks.
+    `masked` maps every audited relpath to its masked source so cross-file
+    kinds can inspect sibling files; `default_file` is the check's own file.
     """
     kind = requirement["kind"]
     if kind == "contains":
@@ -808,6 +878,31 @@ def _eval_requirement(requirement, code, raw):
         if any(call_sites(code, name) for name in names):
             return True, ""
         return False, "no non-test call site for any of: " + ", ".join(names)
+    if kind == "result_consumed":
+        target = (masked or {}).get(requirement.get("file", default_file), code)
+        pos = 0
+        for pat in requirement["patterns"]:
+            match = re.search(pat, target[pos:])
+            if not match:
+                return False, (
+                    "result-consumed: consumer pattern not found after "
+                    f"producer: {pat}"
+                )
+            pos += match.end()
+        return True, ""
+    if kind == "setter_called_from_non_test":
+        name = requirement["name"]
+        call_code = (masked or {}).get(
+            requirement.get("file", default_file), code
+        )
+        if not call_sites(call_code, name):
+            return False, f"{name}: no non-test call site (feedback edge dead)"
+        defined_in = requirement.get("defined_in")
+        if defined_in is not None:
+            def_code = (masked or {}).get(defined_in, "")
+            if not re.search(rf"\bfn\s+{re.escape(name)}\s*\(", def_code):
+                return False, f"{name}: no fn definition in {defined_in}"
+        return True, ""
     if kind == "simd_guards":
         violations = simd_guard_violations(code, raw)
         if violations:
@@ -831,7 +926,9 @@ def audit_sources(raw_sources):
         raw = raw_sources.get(check["file"], "")
         problems = []
         for requirement in check["requirements"]:
-            ok, detail = _eval_requirement(requirement, code, raw)
+            ok, detail = _eval_requirement(
+                requirement, code, raw, masked, check["file"]
+            )
             if not ok:
                 problems.append(detail)
         results[check["id"]] = {
@@ -843,8 +940,21 @@ def audit_sources(raw_sources):
     return results
 
 
+def _referenced_files():
+    """Every file the audit must read: check files plus files named by
+    cross-file requirement keys (``file``/``defined_in``)."""
+    files = set()
+    for check in CHECKS:
+        files.add(check["file"])
+        for req in check["requirements"]:
+            for key in ("file", "defined_in"):
+                if key in req:
+                    files.add(req[key])
+    return files
+
+
 def run_audit(root):
-    files = sorted({check["file"] for check in CHECKS})
+    files = sorted(_referenced_files())
     raw = {}
     for rel in files:
         path = root / rel
