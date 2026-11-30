@@ -4889,6 +4889,16 @@ pub struct FirstPersonViewmodel {
     pub walk_bob_x: f32,
     pub walk_bob_y: f32,
     pub equip_progress: f32,
+    /// `Options.mainHand` resolved to a bool (`client_information`'s
+    /// `main_hand == 0` means left). Vanilla `ItemInHandRenderer` draws the
+    /// main hand on `options.mainHand().getArm()` and the off hand on its
+    /// opposite, so this swaps which physical arm each `HandSide` lands on.
+    pub main_hand_left: bool,
+    /// `Options.ax()`'s model-part bitmask (`cmy` ordinal bits). The first-
+    /// person arm reads the sleeve bits: bit 2 (`left_sleeve`) for the left
+    /// arm, bit 3 (`right_sleeve`) for the right arm; `0x7f` is vanilla's
+    /// all-on default.
+    pub skin_parts: u8,
 }
 
 impl Default for FirstPersonViewmodel {
@@ -4906,6 +4916,8 @@ impl Default for FirstPersonViewmodel {
             walk_bob_x: 0.0,
             walk_bob_y: 0.0,
             equip_progress: 0.0,
+            main_hand_left: false,
+            skin_parts: 0x7f,
         }
     }
 }

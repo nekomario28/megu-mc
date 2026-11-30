@@ -8070,6 +8070,15 @@ impl LiveSession {
             )
     }
 
+    /// The `client_information` options last announced to the server —
+    /// the session's source of truth for `Options.ax()`'s model-part
+    /// mask and `Options.mainHand`. The first-person viewmodel reads them
+    /// through [`Self::first_person_viewmodel`]; third-person/inventory
+    /// consumers (entity appearance) read them here.
+    pub fn client_information_options(&self) -> &ClientInformationOptions {
+        &self.client_information_options
+    }
+
     pub fn first_person_viewmodel(
         &self,
         visible: bool,
@@ -8101,6 +8110,8 @@ impl LiveSession {
             walk_bob_x: walk_bob.0,
             walk_bob_y: walk_bob.1,
             equip_progress: 1.0,
+            main_hand_left: self.client_information_options.main_hand == 0,
+            skin_parts: self.client_information_options.skin_parts,
         }
     }
 

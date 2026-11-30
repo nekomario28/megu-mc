@@ -534,6 +534,8 @@ fn offhand_first_person_viewmodel(
         walk_bob_x: main.walk_bob_x,
         walk_bob_y: main.walk_bob_y,
         equip_progress: main.equip_progress,
+        main_hand_left: main.main_hand_left,
+        skin_parts: main.skin_parts,
     }
 }
 
@@ -23245,6 +23247,7 @@ mod viewmodel_wiring_tests {
             walk_bob_x: 0.1,
             walk_bob_y: -0.05,
             equip_progress: 0.75,
+            ..Default::default()
         }
     }
 

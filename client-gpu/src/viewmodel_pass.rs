@@ -1395,6 +1395,32 @@ pub fn draws_hand(vm: &FirstPersonViewmodel, side: HandSide) -> bool {
     }
 }
 
+/// Vanilla `ItemInHandRenderer.renderArmWithItem`'s arm choice: the main
+/// hand draws `options.mainHand().getArm()` and the off hand draws its
+/// opposite. `main_hand_left` therefore swaps which physical arm each
+/// `InteractionHand` lands on, so every "is this geometry the left arm"
+/// decision — the X mirror and the `firstperson_lefthand` display entry —
+/// is `offhand XOR main_hand_left`.
+fn hand_draws_left_arm(vm: &FirstPersonViewmodel, offhand: bool) -> bool {
+    offhand != vm.main_hand_left
+}
+
+/// `PlayerModelPart` sleeve bit for one physical arm: bit 2 is
+/// `left_sleeve`, bit 3 is `right_sleeve` in `cmy` ordinal order.
+fn sleeve_part_shown(skin_parts: u8, left_arm: bool) -> bool {
+    let bit = if left_arm { 0x04 } else { 0x08 };
+    skin_parts & bit != 0
+}
+
+/// [`arm_face_uvs`] shifted onto the skin's second (overlay) layer: every
+/// `V` texel row moves down one 32-row layer, where the `PlayerModelPart`
+/// overlays live. UVs are normalised, so the shift is `0.5`.
+fn arm_overlay_face_uvs(model: ArmModel) -> [[f32; 4]; 6] {
+    model
+        .face_uvs()
+        .map(|[u0, v0, u1, v1]| [u0, (v0 + 0.5).min(1.0), u1, (v1 + 0.5).min(1.0)])
+}
+
 /// Geometry kind for the held item, preferring the resolved model.
 ///
 /// Vanilla never looks at the item registry here: `ItemRenderer` asks the baked
@@ -2059,8 +2085,11 @@ pub fn stage_builtin_entity_held_item(
     }
     let quads = resolve_builtin_entity_item_mesh(vm.held_item_name.as_deref()?, color_hint)?;
     // The arm model only shapes the bare-arm cuboid, so `HeldItem` reuses the
-    // canonical right-hand item placement and mirrors X once below for offhand.
-    let transform = viewmodel_transform_chain_with(vm, ArmModel::Wide, false, model).compose();
+    // canonical right-hand item placement and mirrors X once below for the
+    // left arm (`hand_draws_left_arm`), matching vanilla's two reflections.
+    let left_arm = hand_draws_left_arm(vm, offhand);
+    let transform =
+        viewmodel_transform_chain_with(vm, ArmModel::Wide, left_arm, model).compose();
     let color = held_color(vm);
     let mut writer = GeometryWriter {
         vertices,
@@ -2089,7 +2118,7 @@ pub fn stage_builtin_entity_held_item(
             return None;
         }
     }
-    let transform = if offhand {
+    let transform = if left_arm {
         // The same mirror the hand geometry uses: vanilla writes the chain once
         // and negates every X term for the left arm, so the exact left-hand
         // transform is the mirrored right-hand one with the winding flipped.
@@ -2147,7 +2176,8 @@ fn build_hand_geometry(
         return None;
     }
     let kind = classify_held_model(vm, model);
-    let transform = viewmodel_transform_chain_with(vm, arm_model, offhand, model).compose();
+    let left_arm = hand_draws_left_arm(vm, offhand);
+    let transform = viewmodel_transform_chain_with(vm, arm_model, left_arm, model).compose();
     let mut writer = GeometryWriter {
         vertices,
         indices,
@@ -2157,13 +2187,29 @@ fn build_hand_geometry(
     if !write_hand_model_geometry(&mut writer, kind, arm_model, vm, model, face_uvs) {
         return None;
     }
+    // Vanilla `ItemInHandRenderer.renderPlayerArm` re-renders the arm cuboid
+    // against the skin's overlay layer when the physical arm's sleeve
+    // `PlayerModelPart` is shown; the pass's alpha blend makes the mostly
+    // empty overlay texels invisible, matching vanilla's translucent pass.
+    if kind == ViewmodelGeometryKind::BareArm
+        && sleeve_part_shown(vm.skin_parts, left_arm)
+        && writer.vertex_count + 24 <= vertices.len()
+        && writer.index_count + 36 <= indices.len()
+    {
+        let _ = writer.append_box(
+            arm_model.half_extents(),
+            [1.0, 0.55, 0.82, 0.90, 0.68, 0.78],
+            [1.0; 4],
+            arm_overlay_face_uvs(arm_model),
+        );
+    }
     for vertex in &mut writer.vertices[..writer.vertex_count] {
         vertex.position = transform.transform_point(vertex.position);
         if !vertex.position.iter().all(|value| value.is_finite()) {
             return None;
         }
     }
-    let transform = if offhand {
+    let transform = if left_arm {
         // Vanilla writes the hand chain once and negates every X term for the
         // left arm, so the exact left-hand transform is the mirrored right-hand
         // one; mirroring the symmetric cuboid with it and flipping the winding
@@ -2900,7 +2946,10 @@ mod tests {
             build_offhand_viewmodel_geometry(&vm, 16.0 / 9.0, 0.0, &mut vertices, &mut indices)
                 .unwrap();
         assert_eq!(info.kind, ViewmodelGeometryKind::BareArm);
-        assert_eq!((info.vertex_count, info.index_count), (24, 36));
+        // Vanilla `renderPlayerArm` emits the arm twice when the left
+        // sleeve part is shown: the base layer plus the skin's overlay
+        // layer (v + 32 texels), so 48 vertices / 72 indices here.
+        assert_eq!((info.vertex_count, info.index_count), (48, 72));
         let faces = [
             (WIDE_ARM_UVS[0], 1.0),
             (WIDE_ARM_UVS[1], 0.55),
@@ -2945,6 +2994,77 @@ mod tests {
 
         let fov_y = 2.0 * (1.0 / viewmodel_projection(16.0 / 9.0)[1][1]).atan();
         assert!((fov_y.to_degrees() - 70.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn main_hand_left_swaps_the_physical_arm_and_its_sleeve_layer() {
+        // `Options.mainHand = LEFT` (`client_information.main_hand == 0`):
+        // vanilla's `renderArmWithItem` puts the main hand on the left arm
+        // and the off hand on the right, so the off-hand pass now mirrors
+        // nothing and reads the right-sleeve bit instead.
+        let mut vm = bare_arm();
+        vm.main_hand_left = true;
+        let mut vertices = [ViewmodelVertex::ZERO; VIEWMODEL_MAX_VERTICES];
+        let mut indices = [0; VIEWMODEL_MAX_INDICES];
+        for (skin_parts, expected) in [(0x08u8, (48, 72)), (0x04, (24, 36)), (0x00, (24, 36))] {
+            vm.skin_parts = skin_parts;
+            let info = build_offhand_viewmodel_geometry(
+                &vm,
+                16.0 / 9.0,
+                0.0,
+                &mut vertices,
+                &mut indices,
+            )
+            .unwrap();
+            assert_eq!(
+                (info.vertex_count, info.index_count),
+                expected,
+                "skin_parts {skin_parts:#04x}"
+            );
+        }
+
+        // The same swap mirrors the main hand's held-item geometry: every
+        // vertex lands at the negated X of the right-hand pose.
+        let right = held_item_vm();
+        let mut left = right.clone();
+        left.main_hand_left = true;
+        let mut right_vertices = [ViewmodelVertex::ZERO; VIEWMODEL_MAX_VERTICES];
+        let mut right_indices = [0; VIEWMODEL_MAX_INDICES];
+        let mut left_vertices = [ViewmodelVertex::ZERO; VIEWMODEL_MAX_VERTICES];
+        let mut left_indices = [0; VIEWMODEL_MAX_INDICES];
+        let right_info = build_hand_geometry(
+            &right,
+            16.0 / 9.0,
+            0.0,
+            &mut right_vertices,
+            &mut right_indices,
+            false,
+            ArmModel::Wide,
+            None,
+            None,
+        )
+        .unwrap();
+        let left_info = build_hand_geometry(
+            &left,
+            16.0 / 9.0,
+            0.0,
+            &mut left_vertices,
+            &mut left_indices,
+            false,
+            ArmModel::Wide,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(left_info.vertex_count, right_info.vertex_count);
+        for (r, l) in right_vertices[..right_info.vertex_count]
+            .iter()
+            .zip(left_vertices[..left_info.vertex_count].iter())
+        {
+            assert!((l.position[0] + r.position[0]).abs() < 1e-5);
+            assert!((l.position[1] - r.position[1]).abs() < 1e-5);
+            assert!((l.position[2] - r.position[2]).abs() < 1e-5);
+        }
     }
 
     #[test]
