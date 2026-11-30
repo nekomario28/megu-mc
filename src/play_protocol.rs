@@ -6776,7 +6776,13 @@ fn registry_wire_entries(mut input: &[u8]) -> Option<Vec<(&str, &[u8])>> {
 /// carried. Entries the reference does not define
 /// (a pack's own registry additions) keep the builder's JSON shape, which is
 /// the only shape available for them.
-fn overlay_registry_entry(reference: &[u8], overlay: &[u8]) -> Option<Vec<u8>> {
+///
+/// Debt: a pack that adds a field vanilla's own entry for that id did not carry
+/// (say `effects.particle` on a biome vanilla leaves particle-free) has no
+/// reference tag to inherit, so the field is dropped and named in the log
+/// instead of being typed from a guess. Giving it a type needs a per-registry
+/// field-path type index built from every reference payload of the registry.
+fn overlay_registry_entry(reference: &[u8], overlay: &[u8], entry: &str) -> Option<Vec<u8>> {
     let (Some((&1, reference_body)), Some((&1, overlay_body))) =
         (reference.split_first(), overlay.split_first())
     else {
@@ -6787,7 +6793,13 @@ fn overlay_registry_entry(reference: &[u8], overlay: &[u8]) -> Option<Vec<u8>> {
     let reference_tag = nbt::read_network_nbt(&mut input).ok()?;
     let mut input = overlay_body;
     let overlay_tag = nbt::read_network_nbt(&mut input).ok()?;
-    let merged = overlay_onto_reference(&reference_tag, &overlay_tag);
+    let mut undeclared = Vec::new();
+    let merged = overlay_onto_reference(&reference_tag, &overlay_tag, entry, &mut undeclared);
+    if !undeclared.is_empty() {
+        eprintln!(
+            "[spine] registry overlay for {entry} supplies fields the vanilla payload does not declare: {undeclared:?}"
+        );
+    }
     if merged == reference_tag {
         // Nothing a pack changed: keep the reference bytes, order included.
         return Some(reference.to_vec());
@@ -6811,13 +6823,28 @@ fn nbt_number(value: &nbt::Tag) -> Option<f64> {
     }
 }
 
-/// `overlay`'s values carried in `reference`'s NBT types.
-fn overlay_onto_reference(reference: &nbt::Tag, overlay: &nbt::Tag) -> nbt::Tag {
+/// `overlay`'s values carried in `reference`'s NBT types. Overlay fields the
+/// reference does not declare are appended to `undeclared` (`trail/field`), so
+/// a caller can report a pack field it could not type instead of dropping it
+/// silently.
+fn overlay_onto_reference(
+    reference: &nbt::Tag,
+    overlay: &nbt::Tag,
+    trail: &str,
+    undeclared: &mut Vec<String>,
+) -> nbt::Tag {
     if let (nbt::Tag::Compound(base), nbt::Tag::Compound(over)) = (reference, overlay) {
         let mut out = base.clone();
         for (key, value) in over {
-            if let Some(existing) = base.get(key) {
-                out.insert(key.clone(), overlay_onto_reference(existing, value));
+            let path = format!("{trail}/{}", key.to_utf8().unwrap_or_default());
+            match base.get(key) {
+                Some(existing) => {
+                    out.insert(
+                        key.clone(),
+                        overlay_onto_reference(existing, value, &path, undeclared),
+                    );
+                }
+                None => undeclared.push(path),
             }
         }
         return nbt::Tag::Compound(out);
@@ -6828,7 +6855,9 @@ fn overlay_onto_reference(reference: &nbt::Tag, overlay: &nbt::Tag) -> nbt::Tag 
                 *kind,
                 base.iter()
                     .zip(over)
-                    .map(|(existing, value)| overlay_onto_reference(existing, value))
+                    .map(|(existing, value)| {
+                        overlay_onto_reference(existing, value, trail, undeclared)
+                    })
                     .collect(),
             );
         }
@@ -6867,7 +6896,8 @@ fn merge_registry_overlays(config: &mut [(i64, Vec<u8>)], overlays: &[Vec<u8>]) 
             .collect();
         for (id, payload) in &mut ordered {
             if let Some(replacement) = overrides.remove(id) {
-                let Some(merged) = overlay_registry_entry(payload.as_slice(), replacement) else {
+                let Some(merged) = overlay_registry_entry(payload.as_slice(), replacement, *id)
+                else {
                     eprintln!(
                         "[spine] registry overlay for {name}/{} does not decode against the reference payload",
                         *id

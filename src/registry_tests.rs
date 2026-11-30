@@ -363,7 +363,8 @@ fn registry_overlay_entry_keeps_the_reference_nbt_types() {
     let mut overlay = vec![1];
     overlay.extend(nbt::write_network_nbt(&overlay_tag).unwrap());
 
-    let merged = overlay_registry_entry(&reference, &overlay).expect("both payloads decode");
+    let merged = overlay_registry_entry(&reference, &overlay, "minecraft:test")
+        .expect("both payloads decode");
     assert_eq!(
         merged, reference,
         "the reference tag types and field set survive an unchanged overlay"
@@ -374,7 +375,8 @@ fn registry_overlay_entry_keeps_the_reference_nbt_types() {
         nbt::registry_json_to_nbt(br#"{"ambient_light":0.25,"fixed_time":6000}"#).unwrap();
     let mut changed_wire = vec![1];
     changed_wire.extend(nbt::write_network_nbt(&changed).unwrap());
-    let merged = overlay_registry_entry(&reference, &changed_wire).expect("both payloads decode");
+    let merged = overlay_registry_entry(&reference, &changed_wire, "minecraft:test")
+        .expect("both payloads decode");
     let mut input = &merged[1..];
     let tag = nbt::read_network_nbt(&mut input).unwrap();
     assert_eq!(
