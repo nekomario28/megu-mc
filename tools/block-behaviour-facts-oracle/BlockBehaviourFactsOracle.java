@@ -1,0 +1,369 @@
+package dev.megu.tools;
+
+import java.lang.reflect.*;
+import java.nio.file.*;
+import java.util.*;
+
+/**
+ * Pinned 1.21.1 per-block and per-item behaviour facts, read from the live registries.
+ *
+ * <p>The server used to carry these as hand-written literal tables in Rust
+ * ({@code RS_PUSH_*_BLOCKS}, the note-block instrument match, the container-size match,
+ * the food/composter/fuel matches). Every one of them is the same class of debt: a copy of a
+ * fact the jar already owns. This probe reads the owning object instead:
+ *
+ * <ul>
+ *   <li>{@code pushReaction} — {@code BlockBehaviour.BlockStateBase.pushReaction}, the field
+ *       {@code BlockStateBase.getPistonPushReaction()} returns. Vanilla sets it from
+ *       {@code BlockBehaviour.Properties.pushReaction(...)}.</li>
+ *   <li>{@code instrument} — {@code BlockStateBase.instrument}, the field
+ *       {@code BlockStateBase.instrument()} returns, set by
+ *       {@code BlockBehaviour.Properties.instrument(...)}. Blocks that never set one answer
+ *       {@code HARP}.</li>
+ *   <li>{@code blockEntityType} — the {@code BlockEntityType} whose {@code validBlocks} set
+ *       lists the block, keyed by its registry id.</li>
+ *   <li>{@code containerSlots} — {@code Container.getContainerSize()} on the block entity the
+ *       type creates, or 0 when the block entity is not a {@code Container} or the block has
+ *       no block entity.</li>
+ *   <li>{@code nutrition}/{@code saturation} — the {@code FoodProperties} record the item's
+ *       {@code DataComponents.FOOD} default carries.</li>
+ *   <li>{@code composterChance} — {@code ComposterBlock.COMPOSTABLES}'s value for the item.</li>
+ *   <li>{@code burnTicks} — {@code AbstractFurnaceBlockEntity.getFuel()}'s value for the item.</li>
+ * </ul>
+ *
+ * <p>Everything is discovered by behaviour, not by obfuscated member name: the two state fields
+ * are found by looking for a field whose enum type carries the constant
+ * ({@code PUSH_ONLY} / {@code DIDGERIDOO}) and the valid-block set is the one {@code Set} field
+ * on {@code BlockEntityType}. Only the class names the mappings pin
+ * ({@code dfy} = Block, {@code dtb$a} = BlockStateBase, {@code dqj} = BlockEntityType,
+ * {@code bqk} = Container, {@code jz} = Registry, {@code lt} = BuiltInRegistries,
+ * {@code cul} = Item, {@code kq} = DataComponents, {@code cpr} = FoodProperties,
+ * {@code dhj} = ComposterBlock, {@code dpv} = AbstractFurnaceBlockEntity) are spelled here.
+ *
+ * <p>Row format: {@code B TAB name TAB pushReaction TAB instrument TAB blockEntityType[-]
+ * TAB containerSlots} and
+ * {@code I TAB protocolId TAB name TAB nutrition[-] TAB saturation[-] TAB composterChance[-]
+ * TAB burnTicks[-]}. Item rows are emitted in {@code Item.getId} order, i.e. the protocol item
+ * registry order, so the extractor can check the exported ids are dense.
+ *
+ * <p>The anchors at the end pin every column: a shifted field, a swapped enum, or a container
+ * that resolved against the wrong block entity fails the run instead of writing a plausible
+ * table.
+ */
+public class BlockBehaviourFactsOracle {
+    static final String[] PUSH_CONSTANTS = {"NORMAL", "DESTROY", "BLOCK", "IGNORE", "PUSH_ONLY"};
+    static final String[] INSTRUMENT_CONSTANTS = {
+        "HARP", "BASEDRUM", "SNARE", "HAT", "BASS", "FLUTE", "BELL", "GUITAR", "CHIME",
+        "XYLOPHONE", "IRON_XYLOPHONE", "COW_BELL", "DIDGERIDOO", "BIT", "BANJO", "PLING",
+        "ZOMBIE", "SKELETON", "CREEPER", "DRAGON", "WITHER_SKELETON", "PIGLIN", "CUSTOM_HEAD"
+    };
+    static final int BLOCK_COUNT = 1060;
+    static final int ITEM_COUNT = 1333;
+
+    public static void main(String[] args) throws Exception {
+        Class.forName("ab").getMethod("a").invoke(null);   // SharedConstants.tryDetectVersion
+        Class.forName("akt").getMethod("a").invoke(null);  // Bootstrap.bootStrap
+
+        Class<?> blockClass = Class.forName("dfy");
+        Class<?> stateBase = Class.forName("dtb$a");
+        Class<?> stateClass = Class.forName("dtc");
+        Class<?> betClass = Class.forName("dqj");
+        Class<?> containerClass = Class.forName("bqk");
+        Class<?> posClass = Class.forName("jd");
+        Class<?> registryClass = Class.forName("jz");
+        Class<?> builtin = Class.forName("lt");
+        Class<?> itemClass = Class.forName("cul");
+
+        Field pushField = enumField(stateBase, "PUSH_ONLY");
+        Field instrumentField = enumField(stateBase, "DIDGERIDOO");
+        Method getBlock = zeroArity(stateBase, blockClass);
+        Method defaultState = zeroArity(blockClass, stateClass);
+        require(defaultState != null, "Block.defaultBlockState");
+
+        // ---- blocks: one row per block, in Block.BLOCK_STATE_REGISTRY id order ----
+        Object stateRegistry = blockClass.getField("q").get(null);
+        LinkedHashMap<String, Object> states = new LinkedHashMap<>();
+        IdentityHashMap<Object, String> blocks = new IdentityHashMap<>();
+        for (Object state : (Iterable<?>) stateRegistry) {
+            String text = state.toString();
+            require(text.startsWith("Block{minecraft:"), "state text " + text);
+            String name = text.substring("Block{minecraft:".length(), text.indexOf('}', 6));
+            Object block = getBlock.invoke(state);
+            blocks.putIfAbsent(block, name);
+            Object previous = states.putIfAbsent(name, state);
+            if (previous != null) {
+                require(pushField.get(previous).toString().equals(pushField.get(state).toString()),
+                        "pushReaction differs between states of " + name);
+                require(instrumentField.get(previous).toString()
+                                .equals(instrumentField.get(state).toString()),
+                        "instrument differs between states of " + name);
+            }
+        }
+        require(states.size() == BLOCK_COUNT, "block count " + states.size());
+        require(blocks.size() == BLOCK_COUNT, "block identity count " + blocks.size());
+
+        // ---- block entity types: valid-block sets, their registry ids, container size ----
+        Object betRegistry = builtin.getField("j").get(null);
+        Method registryKey = registryClass.getMethod("b", Object.class);
+        Method create = betClass.getMethod("a", posClass, stateClass);
+        Object zero = posClass.getConstructor(int.class, int.class, int.class)
+                .newInstance(0, 0, 0);
+        Field validField = null;
+        for (Field field : betClass.getDeclaredFields()) {
+            if (Set.class.isAssignableFrom(field.getType())) {
+                require(validField == null, "more than one Set field on BlockEntityType");
+                validField = field;
+            }
+        }
+        require(validField != null, "BlockEntityType.validBlocks");
+        validField.setAccessible(true);
+        // `Container.getContainerSize` is `bqk.b` (mappings `Container.getContainerSize -> b`);
+        // the interface's other zero-arity int method is the inherited `getMaxStackSize`
+        // (`al_`), which answers a different question. Both are declared on the interface, so
+        // the name is pinned here and the anchors below prove it is the size: a swapped pair
+        // would make every container report 99.
+        int intAccessors = 0;
+        for (Method method : containerClass.getDeclaredMethods())
+            if (method.getParameterCount() == 0 && method.getReturnType() == int.class)
+                intAccessors++;
+        require(intAccessors == 2, "Container zero-arity int accessors " + intAccessors);
+        Method containerSize = containerClass.getDeclaredMethod("b");
+        Map<String, String> blockEntityType = new HashMap<>();
+        Map<String, Integer> containerSlots = new HashMap<>();
+        int typeCount = 0;
+        for (Object type : (Iterable<?>) betRegistry) {
+            typeCount++;
+            Object key = registryKey.invoke(betRegistry, type);
+            require(key != null, "block entity type without a registry key");
+            String typeId = key.toString();
+            @SuppressWarnings("unchecked")
+            Set<Object> valid = (Set<Object>) validField.get(type);
+            require(valid != null && !valid.isEmpty(), typeId + " has no valid blocks");
+            Object sample = null;
+            int slots = 0;
+            for (Object block : valid) {
+                String name = blocks.get(block);
+                require(name != null, typeId + " lists an unregistered block");
+                require(blockEntityType.put(name, typeId) == null,
+                        name + " is listed by two block entity types");
+                if (sample == null) {
+                    sample = block;
+                    Object state = defaultState.invoke(block);
+                    Object entity = create.invoke(type, zero, state);
+                    require(entity != null, typeId + " created no block entity for " + name);
+                    if (containerClass.isInstance(entity))
+                        slots = (int) containerSize.invoke(entity);
+                }
+                containerSlots.put(name, slots);
+            }
+        }
+        require(typeCount > 40, "block entity type count " + typeCount);
+
+        // ---- items: food, composter chance, furnace fuel, in protocol id order ----
+        Object itemRegistry = builtin.getField("g").get(null);
+        Method itemId = itemClass.getMethod("a", itemClass);
+        Method components = itemClass.getMethod("p");
+        Class<?> componentsClass = components.getReturnType();
+        Method componentGet = componentsClass.getMethod("a", Class.forName("kq").getField("v")
+                .getType());
+        Object foodType = Class.forName("kq").getField("v").get(null);
+        Class<?> foodClass = Class.forName("cpr");
+        Method nutrition = foodClass.getMethod("b");
+        Method saturation = foodClass.getMethod("c");
+
+        Class.forName("dhj").getMethod("b").invoke(null); // ComposterBlock.bootStrap
+        @SuppressWarnings("unchecked")
+        Map<Object, Float> compostables =
+                (Map<Object, Float>) Class.forName("dhj").getField("f").get(null);
+        require(!compostables.isEmpty(), "ComposterBlock.COMPOSTABLES is empty");
+        @SuppressWarnings("unchecked")
+        Map<Object, Integer> fuel =
+                (Map<Object, Integer>) Class.forName("dpv").getMethod("g").invoke(null);
+        require(!fuel.isEmpty(), "AbstractFurnaceBlockEntity.getFuel is empty");
+
+        IdentityHashMap<Object, Object> compostByItem = new IdentityHashMap<>();
+        for (Map.Entry<Object, Float> entry : compostables.entrySet())
+            compostByItem.put(entry.getKey(), entry.getValue());
+        IdentityHashMap<Object, Object> fuelByItem = new IdentityHashMap<>();
+        for (Map.Entry<Object, Integer> entry : fuel.entrySet())
+            fuelByItem.put(entry.getKey(), entry.getValue());
+
+        String[] items = new String[ITEM_COUNT];
+        for (Object item : (Iterable<?>) itemRegistry) {
+            int id = (int) itemId.invoke(null, item);
+            require(id >= 0 && id < ITEM_COUNT, "item id " + id);
+            require(items[id] == null, "duplicate item id " + id);
+            Object key = registryKey.invoke(itemRegistry, item);
+            require(key != null, "item without a registry key");
+            String name = key.toString().substring("minecraft:".length());
+            items[id] = name;
+            Object food = componentGet.invoke(components.invoke(item), foodType);
+            Integer nut = null;
+            Float sat = null;
+            if (food != null) {
+                nut = (Integer) nutrition.invoke(food);
+                sat = (Float) saturation.invoke(food);
+            }
+            Float compost = (Float) compostByItem.get(item);
+            Integer burn = (Integer) fuelByItem.get(item);
+            itemFacts.put(name, new Object[]{nut, sat, compost, burn});
+        }
+        for (int id = 0; id < ITEM_COUNT; id++)
+            require(items[id] != null, "item id " + id + " is missing");
+
+        // ---- anchors ----
+        require(push(states, "stone").equals("NORMAL"), "stone push");
+        require(push(states, "torch").equals("DESTROY"), "torch push");
+        require(push(states, "piston_head").equals("BLOCK"), "piston_head push");
+        require(push(states, "white_glazed_terracotta").equals("PUSH_ONLY"), "glazed push");
+        require(push(states, "bedrock").equals("BLOCK") || push(states, "bedrock").equals("NORMAL"),
+                "bedrock push " + push(states, "bedrock"));
+        require(instrument(states, "air").equals("HARP"), "air instrument");
+        require(instrument(states, "stone").equals("BASEDRUM"), "stone instrument");
+        require(instrument(states, "oak_planks").equals("BASS"), "oak_planks instrument");
+        require(instrument(states, "sand").equals("SNARE"), "sand instrument");
+        require(instrument(states, "glass").equals("HAT"), "glass instrument");
+        require(instrument(states, "white_wool").equals("GUITAR"), "wool instrument");
+        require(instrument(states, "gold_block").equals("BELL"), "gold instrument");
+        require(instrument(states, "clay").equals("FLUTE"), "clay instrument");
+        require(instrument(states, "packed_ice").equals("CHIME"), "packed_ice instrument");
+        require(instrument(states, "bone_block").equals("XYLOPHONE"), "bone instrument");
+        require(instrument(states, "iron_block").equals("IRON_XYLOPHONE"), "iron instrument");
+        require(instrument(states, "soul_sand").equals("COW_BELL"), "soul_sand instrument");
+        require(instrument(states, "pumpkin").equals("DIDGERIDOO"), "pumpkin instrument");
+        require(instrument(states, "emerald_block").equals("BIT"), "emerald instrument");
+        require(instrument(states, "hay_block").equals("BANJO"), "hay instrument");
+        require(instrument(states, "glowstone").equals("PLING"), "glowstone instrument");
+        require(instrument(states, "zombie_head").equals("ZOMBIE"), "zombie_head instrument");
+        require(instrument(states, "player_head").equals("CUSTOM_HEAD"), "player_head instrument");
+        require("minecraft:chest".equals(blockEntityType.get("chest")), "chest type");
+        require("minecraft:hopper".equals(blockEntityType.get("hopper")), "hopper type");
+        require("minecraft:campfire".equals(blockEntityType.get("soul_campfire")),
+                "soul_campfire type " + blockEntityType.get("soul_campfire"));
+        require(containerSlots.get("chest") == 27, "chest slots " + containerSlots.get("chest"));
+        require(containerSlots.get("hopper") == 5, "hopper slots");
+        require(containerSlots.get("furnace") == 3, "furnace slots");
+        require(containerSlots.get("brewing_stand") == 5, "brewing_stand slots");
+        require(containerSlots.get("dispenser") == 9, "dispenser slots");
+        require(containerSlots.get("barrel") == 27, "barrel slots");
+        require(containerSlots.get("shulker_box") == 27, "shulker slots");
+        require(containerSlots.get("crafter") == 9, "crafter slots");
+        require(containerSlots.get("decorated_pot") == 1, "decorated_pot slots");
+        require(containerSlots.get("jukebox") == 1, "jukebox slots");
+        require(containerSlots.get("chiseled_bookshelf") == 6,
+                "chiseled_bookshelf slots " + containerSlots.get("chiseled_bookshelf"));
+        // A beacon, a campfire and a lectern have a block entity and one or four item slots,
+        // but their block entity is not a `Container`: the column answers the interface, not
+        // "has a slot", which is exactly the question the server's container paths ask.
+        require(containerSlots.get("beacon") == 0, "beacon slots " + containerSlots.get("beacon"));
+        require(containerSlots.get("campfire") == 0, "campfire slots");
+        require(containerSlots.get("lectern") == 0, "lectern slots");
+        require(!containerSlots.containsKey("stone"), "stone has no container");
+        Object[] apple = itemFacts.get("apple");
+        require(apple[0] != null && (int) apple[0] == 4, "apple nutrition " + apple[0]);
+        require(Math.abs((float) apple[1] - 2.4f) < 1e-4, "apple saturation " + apple[1]);
+        require(Math.abs((float) apple[2] - 0.65f) < 1e-4, "apple composter " + apple[2]);
+        Object[] beef = itemFacts.get("cooked_beef");
+        require((int) beef[0] == 8 && Math.abs((float) beef[1] - 12.8f) < 1e-4, "cooked_beef food");
+        require(itemFacts.get("stone")[0] == null, "stone is not food");
+        // The fuel map holds one entry per literal `add(...)` call: the calls that add a whole
+        // item tag resolve against the tag bindings, which `Bootstrap.bootStrap` has not
+        // installed yet, so only the singles are present. The server resolves the tag half from
+        // the loaded item tags; these anchors pin that split, and a probe that bound tags first
+        // would fail them instead of silently widening the column.
+        require(fuel.size() == 41, "fuel singles " + fuel.size());
+        require((int) itemFacts.get("stick")[3] == 100, "stick burn " + itemFacts.get("stick")[3]);
+        require((int) itemFacts.get("coal")[3] == 1600, "coal burn");
+        require((int) itemFacts.get("lava_bucket")[3] == 20000, "lava_bucket burn");
+        require((int) itemFacts.get("dried_kelp_block")[3] == 4001, "dried_kelp_block burn");
+        require(itemFacts.get("oak_planks")[3] == null, "tag members stay out of the singles map");
+        require(itemFacts.get("white_wool")[3] == null, "wool is a tag member");
+        require(itemFacts.get("crimson_planks")[3] == null, "crimson_planks is never fuel");
+
+        List<String> rows = new ArrayList<>();
+        for (Map.Entry<String, Object> entry : states.entrySet()) {
+            String name = entry.getKey();
+            rows.add("B\t" + name + "\t" + push(states, name) + "\t" + instrument(states, name)
+                    + "\t" + blockEntityType.getOrDefault(name, "-")
+                    + "\t" + containerSlots.getOrDefault(name, 0));
+        }
+        for (int id = 0; id < ITEM_COUNT; id++) {
+            Object[] f = itemFacts.get(items[id]);
+            rows.add("I\t" + id + "\t" + items[id] + "\t" + dash(f[0]) + "\t" + dash(f[1])
+                    + "\t" + dash(f[2]) + "\t" + dash(f[3]));
+        }
+        Path output = Path.of(args[0]);
+        Files.write(output, rows);
+        System.out.println(states.size() + " block and " + ITEM_COUNT + " item fact rows");
+    }
+
+    static final Map<String, Object[]> itemFacts = new HashMap<>();
+
+    static String push(Map<String, Object> states, String name) throws IllegalAccessException {
+        return String.valueOf(pushOf(states.get(name)));
+    }
+
+    static String instrument(Map<String, Object> states, String name) throws IllegalAccessException {
+        return String.valueOf(instrumentOf(states.get(name)));
+    }
+
+    static Object pushOf(Object state) throws IllegalAccessException {
+        return PUSH_FIELD.get(state);
+    }
+
+    static Object instrumentOf(Object state) throws IllegalAccessException {
+        return INSTRUMENT_FIELD.get(state);
+    }
+
+    static Field PUSH_FIELD;
+    static Field INSTRUMENT_FIELD;
+
+    static String dash(Object value) {
+        return value == null ? "-" : value.toString();
+    }
+
+    static Field enumField(Class<?> owner, String constant) {
+        Field found = null;
+        for (Class<?> type = owner; type != null && type != Object.class; type = type.getSuperclass()) {
+            for (Field field : type.getDeclaredFields()) {
+                Class<?> fieldType = field.getType();
+                if (!fieldType.isEnum())
+                    continue;
+                for (Object candidate : fieldType.getEnumConstants()) {
+                    if (candidate.toString().equals(constant)) {
+                        field.setAccessible(true);
+                        if (constant.equals("PUSH_ONLY")) {
+                            PUSH_FIELD = field;
+                        } else {
+                            INSTRUMENT_FIELD = field;
+                        }
+                        found = field;
+                        break;
+                    }
+                }
+                if (found != null)
+                    break;
+            }
+            if (found != null)
+                break;
+        }
+        require(found != null, "no enum field carrying " + constant);
+        return found;
+    }
+
+    static Method zeroArity(Class<?> owner, Class<?> result) {
+        Method found = null;
+        for (Method method : owner.getMethods()) {
+            if (method.getParameterCount() == 0 && method.getReturnType() == result) {
+                require(found == null || found.equals(method), "ambiguous " + result.getName());
+                found = method;
+            }
+        }
+        return found;
+    }
+
+    static void require(boolean ok, String what) {
+        if (!ok)
+            throw new IllegalStateException(what);
+    }
+}

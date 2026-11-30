@@ -1,0 +1,11 @@
+{
+  "artifact": "assets/block_behaviour_facts_1211.json",
+  "artifact_bytes": 326208,
+  "artifact_sha256": "dc9e2dffa99f0b2477bec3849999d3cf8e9c4608b12180917bf1c0f00db4ad69",
+  "extractor": "tools/block_behaviour_facts.py",
+  "extractor_version": 1,
+  "format": 1,
+  "jar_sha1": "59353fb40c36d304f2035d51e7d6e6baa98dc05c",
+  "minecraft": "1.21.1",
+  "note": "Digests only: the generated artifact itself is a local output that .gitignore keeps out of the index, the same as every other assets/**/*_1211* table. tools/block_behaviour_facts.py --verify regenerates from the pinned jar and fails when either the artifact or this manifest no longer matches the generator."
+}

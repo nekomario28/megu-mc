@@ -1,0 +1,295 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Export the pinned 1.21.1 per-block and per-item behaviour facts.
+
+    block_behaviour_facts.py --write [--jar PATH]
+    block_behaviour_facts.py --verify [--allow-missing-oracle]
+    block_behaviour_facts.py --dump SECTION
+
+`--write` produces the artifact `assets/block_behaviour_facts_1211.json` (a local
+generator output that `.gitignore` keeps out of the index, exactly like every other
+`assets/**/*_1211*` table) and `tools/block_behaviour_facts.pin.json`, the tracked
+digest manifest with no content in it. Production Rust reads the artifact at runtime
+through `src/datapack.rs`; it never carries a copy of the facts.
+
+The facts, and the vanilla object each one is read from by
+`tools/block-behaviour-facts-oracle/BlockBehaviourFactsOracle.java`:
+
+  pushReaction       BlockBehaviour.BlockStateBase.pushReaction, the field
+                     BlockStateBase.getPistonPushReaction() returns
+  instrument         BlockBehaviour.BlockStateBase.instrument, the field
+                     BlockStateBase.instrument() returns (HARP when never set)
+  blockEntityType    the BlockEntityType whose validBlocks set lists the block
+  containerSlots     Container.getContainerSize() of the block entity that type creates,
+                     or 0 when it is not a Container
+  nutrition          FoodProperties.nutrition() from the item's DataComponents.FOOD
+  saturation         FoodProperties.saturation(), already nutrition * modifier * 2
+  composterChance    ComposterBlock.COMPOSTABLES' value for the item
+  burnTicks          AbstractFurnaceBlockEntity.getFuel()'s value for the item
+
+Blocks are emitted in `assets/blocks_1211.json` order, so the artifact shares the
+block-registry numbering every other `*_1211` table uses. Items are emitted in
+`Item.getId` order, which is the protocol item registry order; the extractor checks
+that order against the tracked `proto/src/data_v767.rs` `V767_ITEMS` table, so a
+drifted item id fails the export instead of writing a plausible table.
+
+The oracle reflection reads the jar's live registries; the obfuscated class names it
+spells (`dfy`, `dtb$a`, `dqj`, `bqk`, `jz`, `lt`, `cul`, `kq`, `cpr`, `dhj`, `dpv`) are
+the pinned mappings' names for Block, BlockStateBase, BlockEntityType, Container,
+Registry, BuiltInRegistries, Item, DataComponents, FoodProperties, ComposterBlock and
+AbstractFurnaceBlockEntity, and the oracle asserts named anchors per column so a
+wrong name fails the run.
+
+Exit status: 0 match, 1 mismatch, 2 invalid input (including a missing oracle input,
+which is never reported as a pass).
+"""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import sys
+
+from vanilla_java import DEFAULT_JAR, pinned_runtime, run_probe
+
+ROOT = Path(__file__).resolve().parent.parent
+ASSET = ROOT / "assets/block_behaviour_facts_1211.json"
+PIN = ROOT / "tools/block_behaviour_facts.pin.json"
+BLOCKS = ROOT / "assets/blocks_1211.json"
+PROTO = ROOT / "proto/src/data_v767.rs"
+ORACLE = ROOT / "tools/block-behaviour-facts-oracle/BlockBehaviourFactsOracle.java"
+MAIN = "dev.megu.tools.BlockBehaviourFactsOracle"
+EXTRACTOR = "tools/block_behaviour_facts.py"
+EXTRACTOR_VERSION = 1
+FORMAT = 1
+MINECRAFT = "1.21.1"
+PREFIX = "minecraft:"
+BLOCK_COUNT = 1060
+ITEM_COUNT = 1333
+PUSH_REACTIONS = ("normal", "destroy", "block", "ignore", "push_only")
+INSTRUMENTS = (
+    "harp", "basedrum", "snare", "hat", "bass", "flute", "bell", "guitar", "chime",
+    "xylophone", "iron_xylophone", "cow_bell", "didgeridoo", "bit", "banjo", "pling",
+    "zombie", "skeleton", "creeper", "dragon", "wither_skeleton", "piglin", "custom_head",
+)
+DERIVATION = {
+    "bytecode": (
+        "tools/block_behaviour_facts.py runs BlockBehaviourFactsOracle against the pinned "
+        "server jar's live registries: Block.BLOCK_STATE_REGISTRY for the state fields, "
+        "BuiltInRegistries.BLOCK_ENTITY_TYPE validBlocks plus Container.getContainerSize() on "
+        "the type's own block entity for the container columns, and "
+        "BuiltInRegistries.ITEM's DataComponents.FOOD / ComposterBlock.COMPOSTABLES / "
+        "AbstractFurnaceBlockEntity.getFuel() for the item columns"
+    ),
+    "resource": (
+        "assets/blocks_1211.json supplies the block order and proto/src/data_v767.rs "
+        "V767_ITEMS the item order; the extractor fails when the jar registries and those "
+        "orders disagree"
+    ),
+}
+PIN_NOTE = (
+    "Digests only: the generated artifact itself is a local output that .gitignore keeps out "
+    "of the index, the same as every other assets/**/*_1211* table. "
+    "tools/block_behaviour_facts.py --verify regenerates from the pinned jar and fails when "
+    "either the artifact or this manifest no longer matches the generator."
+)
+
+
+def fail(message):
+    raise SystemExit(f"block behaviour facts: {message}")
+
+
+def read_blocks():
+    raw = json.loads(BLOCKS.read_text(encoding="utf-8"))
+    if not isinstance(raw, list) or len(raw) != BLOCK_COUNT:
+        fail(f"{BLOCKS.name} must carry {BLOCK_COUNT} blocks")
+    names = []
+    for entry in raw:
+        name = entry.get("name") if isinstance(entry, dict) else None
+        if not isinstance(name, str) or not name:
+            fail(f"{BLOCKS.name} carries a block without a name")
+        names.append(name)
+    if len(set(names)) != len(names):
+        fail(f"{BLOCKS.name} repeats a block name")
+    return names
+
+
+def read_proto_items():
+    source = PROTO.read_text(encoding="utf-8")
+    start = source.find("V767_ITEMS:")
+    if start < 0:
+        fail(f"{PROTO} has no V767_ITEMS table")
+    start = source.find("[", start)
+    end = source.find("];", start)
+    if start < 0 or end < 0:
+        fail(f"{PROTO} V767_ITEMS table is unterminated")
+    names = re.findall(r'"([^"]+)"', source[start:end])
+    if len(names) != ITEM_COUNT:
+        fail(f"{PROTO} V767_ITEMS has {len(names)} names, expected {ITEM_COUNT}")
+    return [name.removeprefix(PREFIX) for name in names]
+
+
+def parse(rows, blocks, proto_items):
+    """Turn the oracle's TSV into the artifact's two sections."""
+    by_block = {}
+    items = []
+    for row in rows.splitlines():
+        fields = row.split("\t")
+        if fields[0] == "B":
+            if len(fields) != 6:
+                fail("invalid block row: " + row)
+            _, name, push, instrument, entity_type, slots = fields
+            if name in by_block:
+                fail("duplicate block row: " + name)
+            if push.lower() not in PUSH_REACTIONS:
+                fail(f"{name}: unexpected pushReaction {push}")
+            if instrument.lower() not in INSTRUMENTS:
+                fail(f"{name}: unexpected instrument {instrument}")
+            if not (slots.isdigit() and int(slots) <= 64):
+                fail(f"{name}: invalid containerSlots {slots}")
+            by_block[name] = {
+                "name": name,
+                "pushReaction": push.lower(),
+                "instrument": instrument.lower(),
+                "blockEntityType": None if entity_type == "-" else entity_type,
+                "containerSlots": int(slots),
+            }
+        elif fields[0] == "I":
+            if len(fields) != 7:
+                fail("invalid item row: " + row)
+            _, item_id, name, nutrition, saturation, composter, burn = fields
+            if int(item_id) != len(items):
+                fail(f"item {name} has out-of-order id {item_id}")
+            items.append({
+                "name": name,
+                # A non-food row carries zeros: `FoodProperties` has no "absent" answer
+                # once the item has no `food` component, and 0 nutrition is exactly
+                # what the consumers test for.
+                "nutrition": 0 if nutrition == "-" else int(nutrition),
+                "saturation": 0.0 if saturation == "-" else float(saturation),
+                "composterChance": None if composter == "-" else float(composter),
+                "burnTicks": 0 if burn == "-" else int(burn),
+            })
+        else:
+            fail("unknown row kind: " + row)
+    invented = sorted(set(by_block) - set(blocks))
+    missing = sorted(set(blocks) - set(by_block))
+    if invented or missing:
+        fail(f"block set differs from {BLOCKS.name}: "
+             f"invented={invented[:4]} missing={missing[:4]}")
+    if [item["name"] for item in items] != proto_items:
+        at = next((i for i, (a, b) in enumerate(zip(items, proto_items))
+                   if a["name"] != b) if len(items) == len(proto_items) else None)
+        fail(f"item order differs from {PROTO.name} V767_ITEMS"
+             + (f" at id {at}: {items[at]['name']!r} vs {proto_items[at]!r}"
+                if at is not None else ""))
+    return {"blocks": [by_block[block] for block in blocks], "items": items}
+
+
+def render(facts, jar_sha1):
+    artifact = {
+        "format": FORMAT,
+        "extractor_version": EXTRACTOR_VERSION,
+        "generated_by": EXTRACTOR,
+        "minecraft": MINECRAFT,
+        "jar_sha1": jar_sha1,
+        "derivation": DERIVATION,
+        "blocks": facts["blocks"],
+        "items": facts["items"],
+    }
+    return json.dumps(artifact, indent=1, ensure_ascii=False) + "\n"
+
+
+def generate(jar):
+    if not ORACLE.is_file():
+        fail(f"missing oracle {ORACLE}")
+    payload = jar.read_bytes()
+    jar_sha1 = hashlib.sha1(payload).hexdigest()
+    blocks = read_blocks()
+    proto_items = read_proto_items()
+    with pinned_runtime(jar) as (work, classpath, _):
+        rows = work / "block-behaviour-facts.tsv"
+        run_probe(work, classpath, ORACLE, MAIN, rows)
+        facts = parse(rows.read_text(encoding="utf-8"), blocks, proto_items)
+    return render(facts, jar_sha1).encode("utf-8"), jar_sha1
+
+
+def manifest(data, jar_sha1):
+    return json.dumps({
+        "artifact": ASSET.relative_to(ROOT).as_posix(),
+        "artifact_bytes": len(data),
+        "artifact_sha256": hashlib.sha256(data).hexdigest(),
+        "extractor": EXTRACTOR,
+        "extractor_version": EXTRACTOR_VERSION,
+        "format": FORMAT,
+        "jar_sha1": jar_sha1,
+        "minecraft": MINECRAFT,
+        "note": PIN_NOTE,
+    }, indent=2) + "\n"
+
+
+def verify(jar, allow_missing):
+    try:
+        data, jar_sha1 = generate(jar)
+    except (OSError, ValueError) as error:
+        if allow_missing and isinstance(error, FileNotFoundError):
+            print(f"block behaviour facts: no pinned jar ({error}); skipped")
+            return 0
+        fail(str(error))
+    pin = json.loads(PIN.read_text(encoding="utf-8")) if PIN.is_file() else None
+    expected = manifest(data, jar_sha1)
+    problems = []
+    if pin is None:
+        problems.append(f"missing {PIN.relative_to(ROOT).as_posix()}")
+    else:
+        for key, value in json.loads(expected).items():
+            if pin.get(key) != value:
+                problems.append(f"{key}: pin {pin.get(key)!r} != generated {value!r}")
+    if ASSET.is_file():
+        current = ASSET.read_bytes()
+        if current != data:
+            problems.append(f"{ASSET.name} differs from the pinned classes")
+    if problems:
+        for problem in problems:
+            print(f"block behaviour facts: FAIL {problem}", file=sys.stderr)
+        return 1
+    print(f"block behaviour facts: {json.loads(expected)['artifact_bytes']} bytes match")
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--write", action="store_true")
+    mode.add_argument("--verify", action="store_true")
+    mode.add_argument("--dump", metavar="SECTION")
+    parser.add_argument("--jar", type=Path, default=DEFAULT_JAR)
+    parser.add_argument("--allow-missing-oracle", action="store_true")
+    args = parser.parse_args()
+    if args.dump:
+        artifact = json.loads(ASSET.read_text(encoding="utf-8"))
+        if args.dump not in artifact:
+            fail(f"no section {args.dump}")
+        print(json.dumps(artifact[args.dump], indent=1))
+        return 0
+    if args.verify:
+        try:
+            return verify(args.jar, args.allow_missing_oracle)
+        except (OSError, ValueError) as error:
+            print(f"block behaviour facts: FAIL {error}", file=sys.stderr)
+            return 1
+    try:
+        data, jar_sha1 = generate(args.jar)
+    except (OSError, ValueError) as error:
+        print(f"block behaviour facts: FAIL {error}", file=sys.stderr)
+        return 1
+    ASSET.write_bytes(data)
+    PIN.write_text(manifest(data, jar_sha1), encoding="utf-8")
+    print(f"block behaviour facts: wrote {ASSET.relative_to(ROOT).as_posix()} "
+          f"({len(data)} bytes) and {PIN.relative_to(ROOT).as_posix()}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

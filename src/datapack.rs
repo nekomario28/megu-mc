@@ -1798,6 +1798,15 @@ fn dp_smithing(body: &str, with_result: bool) -> Option<SmithingRecipe> {
 /// Vanilla 1.21.1 `minecraft:worldgen/biome` registry order — identical to
 /// `worldgen.rs`'s `BIOME64`, so `worldgen::biome_at`'s `i64` indexes this
 /// list. Copied because `BIOME64` is private to the worldgen owner file.
+///
+/// DEBT (AGENTS.md exception): the data path exists twice over — the extracted
+/// `datapacks/vanilla/data/minecraft/worldgen/biome/` registry (which the guard's own
+/// vocabulary reads) and the pinned `assets/vanilla_world_facts_1211.json`
+/// `biome_visuals` section — but neither is reachable *from this file* as an ordered
+/// registry: `worldgen.rs` owns `biome_at`/`BIOME64` and is outside this lane, and a
+/// directory listing cannot stand in for registry ids. The missing piece is not an
+/// extractor; it is exposing the worldgen biome registry (or loading the artifact's
+/// biome order here) so `biome_at`'s index and this table cannot drift.
 const VANILLA_BIOMES: [&str; 64] = [
     "badlands",
     "bamboo_jungle",
@@ -5736,6 +5745,359 @@ mod w7_datapack_overlay_tests {
         assert!(
             worldgen::Gen::dp_files("biome").contains_key("custompack:lavender_valley"),
             "custom-namespace biomes register into the worldgen biome inventory"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pinned block/item behaviour facts (`assets/block_behaviour_facts_1211.json`).
+//
+// Vanilla owns these facts in code, not in a datapack: `BlockBehaviour.Properties
+// .pushReaction(...)`/`.instrument(...)`, the `BlockEntityType` valid-block sets, the
+// `Container` a block entity type creates, the `FoodProperties` an item's `food`
+// component default carries, `ComposterBlock.COMPOSTABLES` and
+// `AbstractFurnaceBlockEntity.getFuel()`. The server used to spell each of them as a
+// hand-written Rust table, which is the defect class the data-driven rule targets: a
+// partial copy cannot fail, it just answers wrongly for the blocks it forgot.
+//
+// `tools/block_behaviour_facts.py` reads them from the pinned jar's live registries
+// and writes `assets/block_behaviour_facts_1211.json`; this loader is the only reader.
+// Rows are keyed by bare registry name (`oak_planks`, not `minecraft:oak_planks`), the
+// spelling every consumer here already has.
+static BLOCK_BEHAVIOUR_FACTS: OnceLock<Option<BlockBehaviourFacts>> = OnceLock::new();
+
+/// The generator, pinned in the artifact header so a hand-written or stale file is
+/// rejected instead of being read as data.
+const BEHAVIOUR_FACTS_GENERATOR: &str = "tools/block_behaviour_facts.py";
+/// Format and extractor versions the loader understands.
+const BEHAVIOUR_FACTS_FORMAT: u64 = 1;
+const BEHAVIOUR_FACTS_EXTRACTOR_VERSION: u64 = 1;
+/// The 1.21.1 server jar every fact was read from, the same digest
+/// `tools/vanilla_java.py` pins.
+const BEHAVIOUR_FACTS_JAR_SHA1: &str = "59353fb40c36d304f2035d51e7d6e6baa98dc05c";
+const BEHAVIOUR_FACTS_MINECRAFT: &str = "1.21.1";
+/// Artifact stem; the pack's version tag is appended, so `MEGU_VERSION_DIR` selects a
+/// matching file the same way `block_registry`'s pack files do (`blocks_1211.json` /
+/// `blocks.json` -> `block_behaviour_facts_1211.json` / `block_behaviour_facts.json`).
+const BEHAVIOUR_FACTS_STEM: &str = "block_behaviour_facts";
+
+/// The per-block behaviour facts a consumer needs, in the artifact's own vocabulary.
+pub(crate) struct BlockBehaviourFact {
+    /// `BlockStateBase.getPistonPushReaction()`, lower-case (`normal`, `destroy`,
+    /// `block`, `push_only`, `ignore`).
+    pub(crate) push_reaction: &'static str,
+    /// `BlockStateBase.instrument()`, the vanilla `NoteBlockInstrument` serialized name.
+    pub(crate) instrument: &'static str,
+    /// The `BlockEntityType` registry id that lists this block, if any.
+    pub(crate) block_entity_type: Option<&'static str>,
+    /// `Container.getContainerSize()` of that block entity, or 0 when it is not a
+    /// `Container` (a beacon or a campfire has a block entity and slots but is not a
+    /// `Container`, which is the question the container paths ask).
+    pub(crate) container_slots: u16,
+}
+
+/// The per-item behaviour facts a consumer needs.
+pub(crate) struct ItemBehaviourFact {
+    /// `FoodProperties.nutrition()`; 0 for a non-food item.
+    pub(crate) nutrition: u8,
+    /// `FoodProperties.saturation()`, already `nutrition * modifier * 2`.
+    pub(crate) saturation: f32,
+    /// `ComposterBlock.COMPOSTABLES`' chance for the item.
+    pub(crate) composter_chance: Option<f32>,
+    /// `AbstractFurnaceBlockEntity.getFuel()`'s single-item value. Tag-driven fuel is
+    /// resolved by the caller from the loaded item tags, exactly like vanilla.
+    pub(crate) burn_ticks: i32,
+}
+
+/// The loaded artifact: bare-name lookups for both sections.
+pub(crate) struct BlockBehaviourFacts {
+    blocks: std::collections::HashMap<&'static str, BlockBehaviourFact>,
+    items: std::collections::HashMap<&'static str, ItemBehaviourFact>,
+}
+
+impl BlockBehaviourFacts {
+    /// The facts for a block id, bare or `minecraft:`-prefixed. A name outside the
+    /// `minecraft` namespace is a modded block and has no vanilla fact.
+    pub(crate) fn block(&self, name: &str) -> Option<&BlockBehaviourFact> {
+        self.blocks.get(behaviour_fact_key(name)?)
+    }
+
+    /// The facts for an item id, bare or `minecraft:`-prefixed.
+    pub(crate) fn item(&self, name: &str) -> Option<&ItemBehaviourFact> {
+        self.items.get(behaviour_fact_key(name)?)
+    }
+
+    /// Parse one artifact document. Header fields are checked here, not at the call
+    /// site, so every consumer gets the same fail-closed answer.
+    fn parse(bytes: &[u8]) -> Result<BlockBehaviourFacts, String> {
+        let doc = jparse(bytes).ok_or("not a JSON document")?;
+        if crate::json::jnum(&doc, "format") != Some(BEHAVIOUR_FACTS_FORMAT as f64) {
+            return Err(format!("format {:?} != {BEHAVIOUR_FACTS_FORMAT}",
+                               crate::json::jnum(&doc, "format")));
+        }
+        if crate::json::jnum(&doc, "extractor_version") != Some(BEHAVIOUR_FACTS_EXTRACTOR_VERSION as f64) {
+            return Err(format!("extractor_version {:?} != {BEHAVIOUR_FACTS_EXTRACTOR_VERSION}",
+                               crate::json::jnum(&doc, "extractor_version")));
+        }
+        if crate::json::jstr(&doc, "generated_by").as_deref() != Some(BEHAVIOUR_FACTS_GENERATOR) {
+            return Err(format!("generated_by {:?} != {BEHAVIOUR_FACTS_GENERATOR}",
+                               crate::json::jstr(&doc, "generated_by")));
+        }
+        if crate::json::jstr(&doc, "minecraft").as_deref() != Some(BEHAVIOUR_FACTS_MINECRAFT) {
+            return Err(format!("minecraft {:?} != {BEHAVIOUR_FACTS_MINECRAFT}",
+                               crate::json::jstr(&doc, "minecraft")));
+        }
+        if crate::json::jstr(&doc, "jar_sha1").as_deref() != Some(BEHAVIOUR_FACTS_JAR_SHA1) {
+            return Err("jar_sha1 is not the pinned 1.21.1 server jar".to_string());
+        }
+        let mut blocks = std::collections::HashMap::new();
+        for row in crate::json::jarr(&doc, "blocks").ok_or("no blocks array")? {
+            let name = behaviour_text(row, "name").ok_or("block row without a name")?;
+            let push_reaction =
+                behaviour_text(row, "pushReaction").ok_or("block row without pushReaction")?;
+            let instrument =
+                behaviour_text(row, "instrument").ok_or("block row without instrument")?;
+            let slots = behaviour_number(row, "containerSlots")
+                .ok_or("block row without containerSlots")?;
+            if !(0.0..=64.0).contains(&slots) || slots.fract() != 0.0 {
+                return Err(format!("{name}: containerSlots {slots} out of range"));
+            }
+            let fact = BlockBehaviourFact {
+                push_reaction: leak_str(push_reaction),
+                instrument: leak_str(instrument),
+                block_entity_type: behaviour_text(row, "blockEntityType").map(leak_str),
+                container_slots: slots as u16,
+            };
+            if blocks.insert(leak_str(name), fact).is_some() {
+                return Err("artifact repeats a block name".to_string());
+            }
+        }
+        let mut items = std::collections::HashMap::new();
+        for row in crate::json::jarr(&doc, "items").ok_or("no items array")? {
+            let name = behaviour_text(row, "name").ok_or("item row without a name")?;
+            let nutrition = behaviour_number(row, "nutrition")
+                .ok_or("item row without nutrition")?;
+            let saturation = behaviour_number(row, "saturation")
+                .ok_or("item row without saturation")?;
+            let burn = behaviour_number(row, "burnTicks").ok_or("item row without burnTicks")?;
+            if !(0.0..=255.0).contains(&nutrition) || nutrition.fract() != 0.0 {
+                return Err(format!("{name}: nutrition {nutrition} out of range"));
+            }
+            if !(0.0..=100_000.0).contains(&burn) || burn.fract() != 0.0 {
+                return Err(format!("{name}: burnTicks {burn} out of range"));
+            }
+            let fact = ItemBehaviourFact {
+                nutrition: nutrition as u8,
+                saturation: saturation as f32,
+                composter_chance: behaviour_number(row, "composterChance")
+                    .map(|chance| chance as f32),
+                burn_ticks: burn as i32,
+            };
+            if items.insert(leak_str(name), fact).is_some() {
+                return Err("artifact repeats an item name".to_string());
+            }
+        }
+        if blocks.is_empty() || items.is_empty() {
+            return Err("artifact section is empty".to_string());
+        }
+        Ok(BlockBehaviourFacts { blocks, items })
+    }
+}
+
+/// A required string field. Unlike [`jstr`], a JSON `null` is not "" here: a missing
+/// value in this artifact is a broken row, not an empty string.
+fn behaviour_text(row: &J, key: &str) -> Option<String> {
+    match crate::json::js(row, key) {
+        Some(J::Str(value)) => Some(value.clone()),
+        _ => None,
+    }
+}
+
+/// An optional-or-required number field; `null` and a non-number both answer `None`.
+fn behaviour_number(row: &J, key: &str) -> Option<f64> {
+    match crate::json::js(row, key) {
+        Some(J::Num(value)) => Some(*value),
+        _ => None,
+    }
+}
+
+/// The bare-name key for a registry id: `minecraft:oak_planks` -> `oak_planks`, a
+/// modded id -> `None` (the artifact only carries vanilla facts).
+fn behaviour_fact_key(name: &str) -> Option<&str> {
+    match name.split_once(':') {
+        Some(("minecraft", path)) => Some(path),
+        Some(_) => None,
+        None => Some(name),
+    }
+}
+
+fn leak_str(value: String) -> &'static str {
+    Box::leak(value.into_boxed_str())
+}
+
+/// The pack file this artifact lives at, derived from the block pack's own name so the
+/// version tag is the pack's and not a literal here.
+fn behaviour_facts_path() -> Option<std::path::PathBuf> {
+    let blocks = crate::block_registry::VersionAssetPaths::resolve().blocks;
+    let dir = blocks.parent()?;
+    let stem = blocks.file_stem()?.to_str()?;
+    let tag = stem.strip_prefix("blocks")?;
+    Some(dir.join(format!("{BEHAVIOUR_FACTS_STEM}{tag}.json")))
+}
+
+fn install_block_behaviour_facts() -> &'static Option<BlockBehaviourFacts> {
+    BLOCK_BEHAVIOUR_FACTS.get_or_init(|| {
+        let Some(path) = behaviour_facts_path() else {
+            eprintln!("megu-server: block behaviour facts: no block pack directory");
+            return None;
+        };
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                // The generated artifact is a local input, so an absent file is a
+                // checkout/regeneration problem: say which file and which tool.
+                eprintln!(
+                    "megu-server: block behaviour facts: {}: {error} (run \
+                     `python3 {BEHAVIOUR_FACTS_GENERATOR} --write`); vanilla block and item \
+                     behaviour falls back to the registry defaults",
+                    path.display()
+                );
+                return None;
+            }
+        };
+        match BlockBehaviourFacts::parse(&bytes) {
+            Ok(facts) => Some(facts),
+            Err(error) => {
+                eprintln!(
+                    "megu-server: block behaviour facts: {}: {error}; vanilla block and item \
+                     behaviour falls back to the registry defaults",
+                    path.display()
+                );
+                None
+            }
+        }
+    })
+}
+
+/// The pinned behaviour facts, or `None` when the artifact is absent or fails its
+/// header (already logged). Callers answer with the registry default in that case.
+pub(crate) fn block_behaviour_facts() -> Option<&'static BlockBehaviourFacts> {
+    install_block_behaviour_facts().as_ref()
+}
+
+/// Test hook: `true` when the pinned artifact loaded, `false` (with one line naming the
+/// generator) when this checkout has no generated data. Tests that assert vanilla
+/// answers read the artifact through the production loader, so they skip instead of
+/// failing in a clean-room checkout that carries no game data.
+#[cfg(test)]
+pub(crate) fn block_behaviour_facts_test_ready() -> bool {
+    if block_behaviour_facts().is_some() {
+        return true;
+    }
+    eprintln!(
+        "skipping a behaviour-facts assertion: run `python3 {BEHAVIOUR_FACTS_GENERATOR}          --write` to generate the pinned artifact"
+    );
+    false
+}
+
+#[cfg(test)]
+mod block_behaviour_facts_tests {
+    use super::*;
+
+    /// A minimal provenance-valid document with two blocks and two items, used to prove
+    /// the loader's header and key handling without the generated artifact.
+    fn fixture() -> String {
+        r#"{"format":1,"extractor_version":1,
+            "generated_by":"tools/block_behaviour_facts.py","minecraft":"1.21.1",
+            "jar_sha1":"59353fb40c36d304f2035d51e7d6e6baa98dc05c",
+            "blocks":[
+              {"name":"stone","pushReaction":"normal","instrument":"basedrum",
+               "blockEntityType":null,"containerSlots":0},
+              {"name":"chest","pushReaction":"normal","instrument":"bass",
+               "blockEntityType":"minecraft:chest","containerSlots":27}],
+            "items":[
+              {"name":"apple","nutrition":4,"saturation":2.4,"composterChance":0.65,
+               "burnTicks":0},
+              {"name":"coal","nutrition":0,"saturation":0.0,"composterChance":null,
+               "burnTicks":1600}]}"#
+            .to_string()
+    }
+
+    #[test]
+    fn facts_loader_reads_both_sections_and_rejects_a_foreign_document() {
+        let facts = BlockBehaviourFacts::parse(fixture().as_bytes()).expect("fixture parses");
+        let chest = facts.block("chest").expect("chest row");
+        assert_eq!(chest.container_slots, 27);
+        assert_eq!(chest.block_entity_type, Some("minecraft:chest"));
+        assert_eq!(chest.instrument, "bass");
+        assert_eq!(facts.block("minecraft:chest").map(|f| f.container_slots), Some(27));
+        assert!(facts.block("create:chest").is_none(), "modded ids have no vanilla fact");
+        let coal = facts.item("coal").expect("coal row");
+        assert_eq!(coal.burn_ticks, 1600);
+        assert_eq!(facts.item("apple").map(|f| f.nutrition), Some(4));
+        let apple_saturation = facts.item("apple").map(|f| f.saturation).unwrap_or_default();
+        assert!((apple_saturation - 2.4).abs() < 1e-6);
+
+        let edited = fixture().replace(
+            "59353fb40c36d304f2035d51e7d6e6baa98dc05c",
+            "0000000000000000000000000000000000000000",
+        );
+        assert!(BlockBehaviourFacts::parse(edited.as_bytes()).is_err(),
+                "a document from another jar is not read as data");
+        let edited = fixture().replace("tools/block_behaviour_facts.py", "hand-written");
+        assert!(BlockBehaviourFacts::parse(edited.as_bytes()).is_err(),
+                "a hand-written table is not read as data");
+    }
+
+    #[test]
+    fn pinned_artifact_carries_the_jar_answers() {
+        if !block_behaviour_facts_test_ready() {
+            return;
+        }
+        let facts = block_behaviour_facts().expect("artifact loaded");
+        // `Container.getContainerSize()` on the block entity each type creates.
+        for (block, slots) in [("chest", 27u16), ("barrel", 27), ("hopper", 5),
+                               ("furnace", 3), ("dispenser", 9), ("shulker_box", 27),
+                               ("chiseled_bookshelf", 6), ("brewing_stand", 5)] {
+            let fact = facts.block(block).unwrap_or_else(|| panic!("{block} row"));
+            assert_eq!(fact.container_slots, slots, "{block}");
+        }
+        // A block entity that is not a `Container` answers 0 even though it has slots.
+        for block in ["beacon", "campfire", "lectern", "stone"] {
+            let fact = facts.block(block).unwrap_or_else(|| panic!("{block} row"));
+            assert_eq!(fact.container_slots, 0, "{block}");
+        }
+        // `BlockEntityType` registry ids, including the shared families.
+        assert_eq!(facts.block("chest").and_then(|f| f.block_entity_type),
+                   Some("minecraft:chest"));
+        assert_eq!(facts.block("soul_campfire").and_then(|f| f.block_entity_type),
+                   Some("minecraft:campfire"));
+        assert_eq!(facts.block("white_banner").and_then(|f| f.block_entity_type),
+                   Some("minecraft:banner"));
+        assert_eq!(facts.block("stone").and_then(|f| f.block_entity_type), None);
+        // `PushReaction` and `NoteBlockInstrument` columns.
+        assert_eq!(facts.block("torch").map(|f| f.push_reaction), Some("destroy"));
+        assert_eq!(facts.block("white_glazed_terracotta").map(|f| f.push_reaction),
+                   Some("push_only"));
+        assert_eq!(facts.block("oak_planks").map(|f| f.instrument), Some("bass"));
+        assert_eq!(facts.block("air").map(|f| f.instrument), Some("harp"));
+        // `FoodProperties`, `COMPOSTABLES` and `getFuel`.
+        assert_eq!(facts.item("cooked_beef").map(|f| f.nutrition), Some(8));
+        assert_eq!(facts.item("wheat_seeds").and_then(|f| f.composter_chance), Some(0.3));
+        assert_eq!(facts.item("coal").map(|f| f.burn_ticks), Some(1600));
+        assert_eq!(facts.item("diamond").map(|f| f.burn_ticks), Some(0));
+    }
+
+    #[test]
+    fn facts_path_follows_the_pack_tag() {
+        let path = behaviour_facts_path().expect("pack path");
+        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+        assert!(name.starts_with(BEHAVIOUR_FACTS_STEM), "{name}");
+        assert!(name.ends_with(".json"), "{name}");
+        assert_eq!(
+            path.parent(),
+            crate::block_registry::VersionAssetPaths::resolve().blocks.parent(),
+            "the artifact lives beside the block pack it is ordered like"
         );
     }
 }
