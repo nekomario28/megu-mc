@@ -611,9 +611,11 @@ fn map_chunk_block_entities(payload: &[u8]) -> Vec<(i32, i32, i32)> {
         let y = i16::from_be_bytes(payload[i..i + 2].try_into().unwrap()) as i32;
         i += 2;
         rv(payload, &mut i); // block entity type
-        assert_eq!(payload[i], 10, "block entity NBT root");
+        // The update tag is `NbtIo.writeTag` output: a lone TAG_End byte for
+        // the empty compound, or a typed root (compound in practice).
+        let tag = payload[i];
         i += 1;
-        skip_nbt(payload, &mut i, 10);
+        skip_nbt(payload, &mut i, tag);
         out.push(((xz >> 4) as i32, y, (xz & 15) as i32));
     }
     out
@@ -642,12 +644,178 @@ fn map_chunk_light(payload: &[u8], dim: DimId) -> (Vec<[u8; 2048]>, Vec<[u8; 204
     for _ in 0..n {
         i += 3; // packed x/z and the y short
         rv(payload, &mut i);
-        assert_eq!(payload[i], 10, "block entity NBT root");
+        let tag = payload[i];
         i += 1;
-        skip_nbt(payload, &mut i, 10);
+        skip_nbt(payload, &mut i, tag);
     }
     let (sky, block, _) = read_light(&payload[i..], dim.light_sections());
     (sky, block)
+}
+
+/// Every `BlockEntityInfo` row of a `map_chunk` payload as
+/// `(local x, y, local z, BLOCK_ENTITY_TYPE id, writeTag bytes)` — the same
+/// record `ClientboundLevelChunkPacketData` writes per block entity.
+#[cfg(megu_vanilla_data)]
+fn map_chunk_block_entity_rows(payload: &[u8]) -> Vec<(i32, i32, i32, i64, Vec<u8>)> {
+    let mut i = 8; // chunk x and z
+    assert_eq!(payload[i], 10, "heightmaps compound");
+    i += 1;
+    skip_nbt(payload, &mut i, 10);
+    let data_len = rv(payload, &mut i) as usize;
+    i += data_len;
+    let n = rv(payload, &mut i);
+    let mut out = Vec::new();
+    for _ in 0..n {
+        let xz = payload[i];
+        i += 1;
+        let y = i16::from_be_bytes(payload[i..i + 2].try_into().unwrap()) as i32;
+        i += 2;
+        let ty = rv(payload, &mut i);
+        // `NbtIo.writeTag` output: a lone TAG_End byte for the empty compound,
+        // or a typed root (compound in practice) — keep the raw bytes.
+        let nbt_start = i;
+        let tag = payload[i];
+        i += 1;
+        skip_nbt(payload, &mut i, tag);
+        out.push((
+            (xz >> 4) as i32,
+            y,
+            (xz & 15) as i32,
+            ty,
+            payload[nbt_start..i].to_vec(),
+        ));
+    }
+    out
+}
+
+/// W12-CHUNK-BLOCK-ENTITIES: a live edit that places a BE-bearing block owes
+/// the `0x27` payload a `BlockEntityInfo` row with the pinned type id and the
+/// fresh `getUpdateTag` bytes — the same record worldgen placements get.
+#[test]
+#[cfg(megu_vanilla_data)]
+fn edited_block_entity_blocks_ride_the_chunk_packet() {
+    if crate::test_support::isolated_world_test() {
+        return;
+    }
+    let _guard = WORLD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = crate::worldgen::lock_gen_for_tests();
+    assert!(worldgen::init(0, crate::name_to_state));
+    let facts = crate::block_registry::block_entity_facts().expect("block entity facts");
+    // High in the air so both cells are exposed and neither is a hidden block.
+    let chest = name_to_state("chest").expect("chest state");
+    let sensor = name_to_state("sculk_sensor").expect("sculk_sensor state");
+    set_block(1, 100, 1, chest);
+    set_block(2, 100, 1, sensor);
+    let mut gen = GenSources::new();
+    let rows = map_chunk_block_entity_rows(&map_chunk(0, 0, DimId::Overworld, &mut gen));
+    for (x, st) in [(1, chest), (2, sensor)] {
+        let (ty, tag) = facts.state_entry(st).expect("BE-bearing state");
+        let want_nbt = tag.map(|t| t.to_vec()).unwrap_or_else(|| vec![0u8]);
+        let row = rows
+            .iter()
+            .find(|&&(lx, y, lz, _, _)| lx == x && y == 100 && lz == 1)
+            .unwrap_or_else(|| panic!("no block entity row for the edited block at x={x}"));
+        assert_eq!(row.3, i64::from(ty), "type id at ({x},100,1)");
+        assert_eq!(row.4, want_nbt, "update tag at ({x},100,1)");
+    }
+}
+
+/// W12: vanilla's `ClientboundLevelChunkPacketData` writes one
+/// `BlockEntityInfo` per block entity in the chunk — the dual-server diff that
+/// motivated this lane saw ten sculk-sensor/catalyst entities on vanilla and
+/// zero on Megu in seed 12345's chunk (6,-2). Every BE-bearing *sent* state in
+/// the generated chunk must produce exactly one row whose type id and
+/// `getUpdateTag` bytes come from the pinned `block_entity_facts` table.
+#[test]
+#[cfg(megu_vanilla_data)]
+fn worldgen_chunk_packet_lists_every_be_bearing_state() {
+    if crate::test_support::isolated_world_test() {
+        return;
+    }
+    let _guard = WORLD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = crate::worldgen::lock_gen_for_tests();
+    // The audit's seed and evidence chunk, plus its neighbours so a sculk-free
+    // (6,-2) cannot silently pass.
+    assert!(worldgen::init(12345, crate::name_to_state));
+    let dim = DimId::Overworld;
+    let facts = crate::block_registry::block_entity_facts().expect("block entity facts");
+    let reg = breg().unwrap();
+    let sculk_types: Vec<i64> = [
+        "minecraft:sculk_sensor",
+        "minecraft:calibrated_sculk_sensor",
+        "minecraft:sculk_catalyst",
+        "minecraft:sculk_shrieker",
+    ]
+    .iter()
+    .map(|name| i64::from(facts.type_id_of(name).expect("sculk type")))
+    .collect();
+    let hide_buried = anti_xray_enabled();
+    let mut saw_rows = 0usize;
+    let mut saw_sculk = false;
+    for (cx, cz) in [
+        (6, -2),
+        (7, -2),
+        (5, -2),
+        (6, -1),
+        (6, -3),
+        (7, -1),
+        (5, -1),
+        (7, -3),
+        (5, -3),
+    ] {
+        let mut gen = GenSources::new();
+        let sent = wire_states(dim, cx, cz, &mut gen);
+        // The expected `BlockEntityInfo` set: every sent state with a pinned
+        // entry, minus the anti-xray buried filter the encoder applies.
+        let mut expected: std::collections::BTreeMap<(i32, i32, i32), (i64, Vec<u8>, u32)> =
+            std::collections::BTreeMap::new();
+        for (sec, section) in sent.iter().enumerate() {
+            let sy = dim.min_y() + sec as i32 * 16;
+            for (idx, &st) in section.iter().enumerate() {
+                let Some((ty, tag)) = facts.state_entry(st) else {
+                    continue;
+                };
+                let (lx, lz, ly) = (idx & 15, (idx >> 4) & 15, idx >> 8);
+                let (wx, wy, wz) = (
+                    cx * 16 + lx as i32,
+                    sy + ly as i32,
+                    cz * 16 + lz as i32,
+                );
+                if hide_buried && !block_exposed_dim(dim, wx, wy, wz) {
+                    continue;
+                }
+                let nbt = tag.map(|t| t.to_vec()).unwrap_or_else(|| vec![0u8]);
+                expected.insert((lx as i32, wy, lz as i32), (i64::from(ty), nbt, st));
+            }
+        }
+        let rows = map_chunk_block_entity_rows(&map_chunk(cx, cz, dim, &mut gen));
+        assert_eq!(
+            rows.len(),
+            expected.len(),
+            "chunk ({cx},{cz}): row count vs BE-bearing sent states"
+        );
+        for (lx, y, lz, ty, nbt) in &rows {
+            let (ety, enbt, st) = expected.get(&(*lx, *y, *lz)).unwrap_or_else(|| {
+                panic!("unexpected BE row at ({lx},{y},{lz}) in ({cx},{cz})")
+            });
+            assert_eq!(ty, ety, "type id at ({lx},{y},{lz}) in ({cx},{cz})");
+            // Generated spawners carry their rich saved NBT instead of the
+            // fresh-entity tag; every other row is the pinned update tag.
+            if !reg.name_of(*st).ends_with("spawner") {
+                assert_eq!(nbt, enbt, "update tag at ({lx},{y},{lz}) in ({cx},{cz})");
+            }
+            if sculk_types.contains(ty) {
+                saw_sculk = true;
+            }
+        }
+        saw_rows += rows.len();
+    }
+    assert!(saw_rows > 0, "no block entity rows in the scanned chunks");
+    assert!(
+        saw_sculk,
+        "seed 12345's deep-dark chunks must carry sculk block entities \
+         (the dual-server diff's ten vanilla rows)"
+    );
 }
 
 /// The surface player's occluded lane: every section whose top is at or below

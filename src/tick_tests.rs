@@ -10477,7 +10477,10 @@ fn s3_parse_map_chunk(bytes: &[u8]) -> S3Packet {
     for _ in 0..entities {
         s3_take(&mut b, 3); // packed x/z and the y short
         s3_varint(&mut b); // block entity type
-        s3_skip_nbt(&mut b, 10); // anonymous root compound
+        // `NbtIo.writeTag` output: TAG_End alone for the empty compound,
+        // a typed root otherwise — read the tag byte, then skip its payload.
+        let tag = s3_take(&mut b, 1)[0];
+        s3_skip_nbt(&mut b, tag);
     }
 
     // Four bitsets: sky, block, empty sky, empty block. Each is zero or one long here.
