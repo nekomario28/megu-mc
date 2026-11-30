@@ -3205,9 +3205,24 @@ pub(crate) fn spawn_scatter_offsets(
     let start = (start_roll % area as u32) as i32;
     let side = side as i32;
     (0..area).map(move |i| {
-        let cell = (start + step.wrapping_mul(i)) % area;
+        // Java `int` arithmetic: both the multiply and the add wrap.
+        let cell = start.wrapping_add(step.wrapping_mul(i)).rem_euclid(area);
         (cell % side - radius, cell / side - radius)
     })
+}
+
+/// A fresh unseeded value, the role of `RandomSource.create()`
+/// (`RandomSupport.generateUniqueSeed`): process-unique and time-mixed,
+/// independent of the saved deterministic world stream.
+fn throwaway_random_u64() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+    if let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        hasher.write_u128(now.as_nanos());
+    }
+    hasher.finish()
 }
 
 /// The standing player box at a block position (`atBottomCenterOf`).
@@ -3257,7 +3272,9 @@ pub(crate) fn resolve_safe_world_spawn_pos(
         }
         let side = i64::from(radius) * 2 + 1;
         let area = (side * side).min(i64::from(i32::MAX)) as u32;
-        let start = (world_rng::next_u64() % u64::from(area)) as u32;
+        // Vanilla draws from a throwaway `RandomSource.create()`, never from
+        // a persistent stream, so the saved world RNG must not advance here.
+        let start = (throwaway_random_u64() % u64::from(area)) as u32;
         for (dx, dz) in spawn_scatter_offsets(radius, start) {
             if let Some(found) = overworld_respawn_pos(dim, sx + dx, sz + dz) {
                 if player_box_free(found.0, found.1, found.2) {

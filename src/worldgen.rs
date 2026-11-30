@@ -2660,7 +2660,7 @@ pub struct GenData {
     biome_zoom: i64,
     /// `NoiseGeneratorSettings.spawnTarget`: the climate points
     /// `Climate.SpawnFinder` ranks world-spawn candidates against.
-    spawn_target: Vec<ClimateParameterPoint>,
+    spawn_target: Option<Vec<ClimateParameterPoint>>,
     btree: Option<BT>,
     leaf_ps: Vec<[[i32; 2]; 7]>,
     biome_names: Vec<String>,
@@ -4727,7 +4727,7 @@ impl Gen {
             climate: None,
             depth_split: None,
             biome_zoom: crate::generation_math::biome_zoom_seed(seed),
-            spawn_target: Vec::new(),
+            spawn_target: Some(Vec::new()),
             btree: None,
             leaf_ps: Vec::new(),
             biome_names: Vec::new(),
@@ -4821,13 +4821,19 @@ impl Gen {
             }
         };
         self.sea = ns.get("sea_level").map(J::num).unwrap_or(63.0) as i32;
+        // Vanilla's codec fails the whole noise-settings decode on a bad
+        // `spawn_target`; an absent key and a malformed one must stay
+        // distinct so the spawn finder never reads "malformed" as "empty".
         self.spawn_target = match ns.get("spawn_target").map(parse_spawn_target) {
-            Some(Some(points)) => points,
+            Some(Some(points)) => Some(points),
             Some(None) => {
-                Self::load_trace("noise_settings spawn_target is malformed");
-                Vec::new()
+                eprintln!(
+                    "[wg] {} noise_settings spawn_target is malformed; the vanilla world spawn search is disabled",
+                    self.preset.name()
+                );
+                None
             }
-            None => Vec::new(),
+            None => Some(Vec::new()),
         };
         self.legacy_random_source = jbool(&ns, "legacy_random_source", false);
         if let Some(n) = ns.get("noise") {
@@ -17270,7 +17276,10 @@ fn parse_climate_parameter(json: &J) -> Option<[i64; 2]> {
         ),
         _ => return None,
     };
-    (min <= max).then(|| [quantize_coord(min), quantize_coord(max)])
+    // `Codec.floatRange(-2.0F, 2.0F)` on each end, then "min > max" refused.
+    let in_range = |v: f64| (-2.0..=2.0).contains(&(v as f32));
+    (in_range(min) && in_range(max) && min <= max)
+        .then(|| [quantize_coord(min), quantize_coord(max)])
 }
 
 fn parse_spawn_target(json: &J) -> Option<Vec<ClimateParameterPoint>> {
@@ -17295,13 +17304,53 @@ fn parse_spawn_target(json: &J) -> Option<Vec<ClimateParameterPoint>> {
         .collect()
 }
 
+#[cfg(test)]
+mod climate_spawn_target_tests {
+    use super::*;
+
+    /// `Climate.quantizeCoord` narrows to `float` before the `float` scale:
+    /// 0.8907999697228128 truncates to 8907 in `double` but 8908 in vanilla.
+    #[test]
+    fn quantize_coord_narrows_to_float_before_scaling() {
+        assert_eq!(quantize_coord(0.8907999697228128), 8908);
+        assert_ne!((0.8907999697228128f64 * 10000.0) as i64, 8908);
+        assert_eq!(quantize_coord(-0.11), -1100);
+        assert_eq!(quantize_coord(0.16), 1600);
+    }
+
+    /// The 1.21.1 `minecraft:overworld` noise settings' `spawn_target`
+    /// literal decodes to two points; malformed and out-of-range spans fail.
+    #[test]
+    fn spawn_target_parses_the_overworld_literal_and_refuses_bad_spans() {
+        let text = r#"[{"continentalness":[-0.11,1.0],"depth":0.0,"erosion":[-1.0,1.0],"humidity":[-1.0,1.0],"offset":0.0,"temperature":[-1.0,1.0],"weirdness":[-1.0,-0.16]},{"continentalness":[-0.11,1.0],"depth":0.0,"erosion":[-1.0,1.0],"humidity":[-1.0,1.0],"offset":0.0,"temperature":[-1.0,1.0],"weirdness":[0.16,1.0]}]"#;
+        let points = parse_spawn_target(&jparse(text.as_bytes()).expect("json")).expect("decodes");
+        assert_eq!(points.len(), 2);
+        assert_eq!(points[0].spans[2], [-1100, 10000]);
+        assert_eq!(points[0].spans[4], [0, 0]);
+        assert_eq!(points[0].spans[5], [-10000, -1600]);
+        assert_eq!(points[1].spans[5], [1600, 10000]);
+        // Inside every span (depth 0) the fitness is zero; outside it is the
+        // squared distance to the nearest bound.
+        assert_eq!(points[0].fitness(&[0, 0, 0, 0, 0, -5000]), 0);
+        assert_eq!(points[0].fitness(&[0, 0, -1200, 0, 0, -5000]), 100 * 100);
+        for bad in [
+            r#"[{"continentalness":[1.0,-1.0],"depth":0.0,"erosion":0.0,"humidity":0.0,"offset":0.0,"temperature":0.0,"weirdness":0.0}]"#,
+            r#"[{"continentalness":3.0,"depth":0.0,"erosion":0.0,"humidity":0.0,"offset":0.0,"temperature":0.0,"weirdness":0.0}]"#,
+            r#"[{"depth":0.0,"erosion":0.0,"humidity":0.0,"offset":0.0,"temperature":0.0,"weirdness":0.0}]"#,
+        ] {
+            assert!(parse_spawn_target(&jparse(bad.as_bytes()).expect("json")).is_none(), "{bad}");
+        }
+    }
+}
+
 impl Gen {
     /// `Climate.Sampler.findSpawnPosition`: `Climate.SpawnFinder` ranks the
     /// origin, then two radial sweeps (radius 2048 step 512, then 512 step
     /// 32) around the best point so far. An empty `spawn_target` answers
-    /// `BlockPos.ZERO`. `None` only when the generator has no climate router.
+    /// `BlockPos.ZERO`. `None` when the generator has no climate router or
+    /// its `spawn_target` failed to decode.
     pub(crate) fn find_spawn_position(&mut self) -> Option<(i32, i32)> {
-        if self.spawn_target.is_empty() {
+        if self.spawn_target.as_ref()?.is_empty() {
             return Some((0, 0));
         }
         let mut best = self.spawn_candidate(0, 0)?;
@@ -17322,6 +17371,7 @@ impl Gen {
         let fitness = self
             .spawn_target
             .iter()
+            .flatten()
             .map(|point| point.fitness(&target))
             .min()
             .unwrap_or(i64::MAX);

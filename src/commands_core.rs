@@ -3242,20 +3242,34 @@ fn apply_scoreboard_command(board: &mut ScoreboardEngine, args: &[&str]) -> Resu
             encode_scoreboard_objective(ScoreboardObjectivePacket::Remove(name))
         }
         ["objectives", "setdisplay", slot, ..] => {
+            // `ServerScoreboard.setDisplayObjective`: an objective leaving the
+            // slot either keeps another slot (the slot's new binding is
+            // broadcast) or stops being tracked (`getStopTrackingPackets`:
+            // the remove packet); the new objective then gets a display
+            // packet when already tracked, or `getStartTrackingPackets`.
             let slot = ScoreboardDisplaySlot::parse(slot).unwrap();
-            // `startTrackingObjective`: binding a slot to an objective nobody
-            // tracked yet broadcasts `getStartTrackingPackets` — the create
-            // packet, then a display packet for every slot showing it, then
-            // every existing score — instead of the lone display packet.
-            if let Some(name) = board.display(slot) {
-                if !was_tracked(name) {
+            let old = prior_display[slot as usize].clone();
+            let new = board.display(slot);
+            if let Some(old) = old.as_deref().filter(|old| Some(*old) != new) {
+                if board.display_slots.iter().flatten().any(|s| s.as_str() == old) {
+                    let (id, body) = encode_scoreboard_display(slot, new);
+                    broadcast_packet(-1, id, &body);
+                } else {
+                    let (id, body) =
+                        encode_scoreboard_objective(ScoreboardObjectivePacket::Remove(old));
+                    broadcast_packet(-1, id, &body);
+                }
+            }
+            match new {
+                Some(name) if !was_tracked(name) => {
                     for (id, body) in scoreboard_start_tracking_packets(board, name) {
                         broadcast_packet(-1, id, &body);
                     }
                     return Ok(reply);
                 }
+                Some(_) => encode_scoreboard_display(slot, new),
+                None => return Ok(reply),
             }
-            encode_scoreboard_display(slot, board.display(slot))
         }
         ["objectives", "modify", name, ..] => {
             if !tracked(name) {

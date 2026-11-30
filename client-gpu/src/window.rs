@@ -11766,12 +11766,12 @@ impl GpuApp {
                 &planes,
             );
         }
-        // `LightningBoltRenderer`'s seeded sheets and
-        // `EndCrystalRenderer`'s beam are entity-space quads whose dedicated
-        // textures are not packed into the uploaded atlases yet; they stage
-        // as particle billboards tinted by vertex colour (see
-        // `stage_live_entity_aux_quads`). Per-frame like the flames — the
-        // beam phase advances on the render clock.
+        // `LightningBoltRenderer`'s seeded sheets stage into the untextured
+        // `RenderType.lightning()` lane (`entity_fx_pass`); the
+        // `EndCrystalRenderer` beam still stages as a particle billboard
+        // until its textured lane lands (see `stage_live_entity_aux_quads`).
+        // Per-frame like the flames — the beam phase advances on the render
+        // clock.
         {
             let aspect = viewport[0].max(1) as f32 / viewport[1].max(1) as f32;
             let planes =

@@ -205,6 +205,8 @@ fn buried_valuables_never_reach_the_wire_and_visible_ones_do() {
 #[test]
 #[cfg(megu_vanilla_data)]
 fn hidden_set_covers_every_state_and_see_through_blocks_expose() {
+    // Anti-xray is opt-in; this fixture exercises the enabled hidden set.
+    ac_test_set_anti_xray(Some(true));
     let reg = breg().unwrap();
     for name in [
         "redstone_ore",
@@ -233,7 +235,7 @@ fn hidden_set_covers_every_state_and_see_through_blocks_expose() {
     }
     for name in ["stone", "deepslate", "netherrack", "dirt", "diamond_ore"] {
         assert!(!exposes(name_to_state(name).unwrap()), "{name}");
-    }
+    }    ac_test_set_anti_xray(None);
 }
 #[cfg(megu_vanilla_data)]
 fn nibble(arr: &[u8; 2048], k: usize) -> u8 {
@@ -803,6 +805,7 @@ fn underground_occlusion_masks_caves_and_stronghold_sections_for_surface_player(
         set_block(x, y, z, st);
     }
     ac_test_set_underground_occlusion(None);
+    ac_test_set_anti_xray(None);
 }
 
 /// Lane hysteresis and the seamless reveal: `should_occlude_underground` keeps
@@ -813,6 +816,8 @@ fn underground_occlusion_masks_caves_and_stronghold_sections_for_surface_player(
 #[test]
 #[cfg(megu_vanilla_data)]
 fn underground_occlusion_reveals_on_descent_and_hysteresis() {
+    // Occlusion is part of the opt-in anti-xray family: enable both.
+    ac_test_set_anti_xray(Some(true));
     ac_test_set_underground_occlusion(Some(true));
     let ow = DimId::Overworld;
     // A surface player (still occluded) stays occluded…
@@ -891,6 +896,7 @@ fn underground_occlusion_reveals_on_descent_and_hysteresis() {
     assert_eq!(f1, *near, "resurfacing re-arms the occluded lane first");
     assert_eq!(f2, *far);
     ac_test_set_underground_occlusion(None);
+    ac_test_set_anti_xray(None);
 }
 
 /// Read one length-prefixed wire frame; `None` when nothing was sent.
@@ -926,8 +932,12 @@ fn recv_wire_frame(s: &mut std::net::TcpStream) -> Option<Vec<u8>> {
 #[test]
 #[cfg(megu_vanilla_data)]
 fn underground_occlusion_skips_spectators_and_nether_end_and_config_off() {
+    ac_test_set_anti_xray(Some(true));
     ac_test_set_underground_occlusion(Some(true));
     let ow = DimId::Overworld;
+    // Positive control: with both switches on a surface player is occluded,
+    // so every negative below is a real off-switch, not the off default.
+    assert!(should_occlude_underground(ow, 70.0, 64, 0, false));
     // Spectator mode always reveals, whatever height it is at.
     assert!(!should_occlude_underground(ow, 70.0, 64, 3, false));
     assert!(!should_occlude_underground(ow, 30.0, 64, 3, false));
@@ -944,9 +954,10 @@ fn underground_occlusion_skips_spectators_and_nether_end_and_config_off() {
     // `antixray = false` turns it off too: occlusion is part of anti-xray.
     ac_test_set_anti_xray(Some(false));
     assert!(!should_occlude_underground(ow, 70.0, 64, 0, false));
-    ac_test_set_anti_xray(None);
+    ac_test_set_anti_xray(Some(true));
 
     if crate::test_support::isolated_world_test() {
+        ac_test_set_anti_xray(None);
         ac_test_set_underground_occlusion(None);
         return;
     }
@@ -969,6 +980,7 @@ fn underground_occlusion_skips_spectators_and_nether_end_and_config_off() {
     let rev_frame = cached_chunk_frame(None, &mut gen, DimId::Nether, 0, 0, false);
     assert_eq!(occ_frame, rev_frame);
     ac_test_set_underground_occlusion(None);
+    ac_test_set_anti_xray(None);
 }
 
 /// The ceiling comes from the chunk's lowest surface column, so where the
@@ -1037,4 +1049,5 @@ fn underground_occlusion_preserves_open_ravines_and_oceans() {
     }
     assert!(open, "ceil {ceil} never dropped below a real section");
     ac_test_set_underground_occlusion(None);
+    ac_test_set_anti_xray(None);
 }

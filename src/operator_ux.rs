@@ -1114,6 +1114,9 @@ mod operator_ux_tests {
             ("oak_slab", &[("type", "bottom")][..], false),
             ("oak_fence", &[][..], false),
             ("white_carpet", &[][..], false),
+            // 15/16 tall: the top slice at y=0.9999999 is empty.
+            ("dirt_path", &[][..], false),
+            ("oak_stairs", &[("half", "top")][..], true),
             ("air", &[][..], false),
         ] {
             assert_eq!(
