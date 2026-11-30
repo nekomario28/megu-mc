@@ -22,16 +22,59 @@ each server:
     handshake(767, next_state=2) -> login_start -> login_success
     -> login_acknowledged
     -> configuration: select_known_packs (0x0e echo), registry_data (0x07:
-       registry id + every entry id + entry count), update_tags (0x0d),
-       feature_flags (0x0c), finish_configuration (0x03) acknowledge
-    -> play: login (0x2b: dimension, max players, is_flat, seed hash),
-       level_chunk_with_light (0x27: chunk position, light masks), set_time
-       (0x64), game_event (0x22), and the command roundtrips /seed, /gamerule
-       and /scoreboard (0x5e set_objective + 0x61 set_score feedback).
+       registry id + every entry id + per-entry payload digest), update_tags
+       (0x0d: every tag's entry id set), feature_flags (0x0c),
+       finish_configuration (0x03) acknowledge
+    -> play join burst, in wire order up to the first level chunk: login
+       (0x2b), change_difficulty (0x0b), player_abilities (0x38),
+       set_carried_item (0x53), update_recipes (0x77), entity_event (0x1f),
+       commands (0x11: node count, root children names, structure digest),
+       recipe book (0x41), player_position (0x40), server_data (0x4b),
+       player_info (0x3e), initialize_border (0x25), set_time (0x64),
+       set_default_spawn_position (0x56), game_event (0x22),
+       ticking_state/step (0x71/0x72), set_chunk_cache_center (0x54),
+       container_set_content (0x13), set_entity_data (0x58),
+       update_advancements (0x74), set_health (0x5d), set_experience (0x5c)
+    -> chunks: every level_chunk_with_light (0x27) inside a fixed radius
+       around the world spawn, decoded into per-section block-state digests,
+       biome palette digests, heightmap digests, light array digests and
+       block-entity (type, position) sets
+    -> entities: add_entity (0x01) type/position/velocity sets and
+       set_entity_data (0x58) metadata index sets per entity type, over a
+       bounded listen window
+    -> the command roundtrips /seed, /gamerule and /scoreboard (0x5e
+       set_objective + 0x61 set_score feedback).
 
 Every invariant that either server should produce is compared field by field.
-An invariant that NEITHER server produced is still a diff: a missing
-observation is a failure, never a skip.
+An invariant that NEITHER server produced is still a diff for the mandatory
+join packets: a missing observation is a failure, never a skip. Packets
+vanilla only sends when something changes (set_simulation_distance,
+set_chunk_cache_radius, tab_list, player_info) are compared by presence, so
+"absent on both" passes and "present on one" is a diff.
+
+Vanilla randomizes exactly two things in the compared window, and this tool
+records their values instead of requiring equality (the rest of the burst is
+set-compared or required):
+
+  * the player's spawn scatter (`adjustSpawnLocation`), which moves the first
+    player_position and the set_chunk_cache_center it causes;
+  * the order of entries inside update_recipes (a map iteration order) and
+    update_advancements, which is why the recipe list is compared by count and
+    body length and the advancement list by entry-id keyed sets;
+  * `add_entity` membership: vanilla spawns mobs from per-tick randomness, so
+    the entity set is not stable across two boots either (measured: 147 vs 160
+    entities in the same join window).
+
+Measured caveat for the chunk category: two boots of the pinned server.jar
+with the SAME seed and the SAME server.properties are not bit-identical in the
+feature-placed cells. Three measured boots produced 1913 differing block cells
+in one spawn-area chunk (deepslate/tuff/sculk patches and dark oak leaves, i.e.
+feature placement plus leaf updates), and 18 of 25 spawn-radius chunks differed
+in at least one section. Terrain, biomes and the world spawn did not move. A
+chunk digest row is therefore a real difference but a lower bound on one: a
+lane fixing chunk parity should compare against a *saved* reference world, and
+should read the row as "Megu's sections differ" rather than as an exact cell
+count. This tool reports it as measured instead of hiding it.
 
 Clean-room: no server jar, Mojang artifact or generated vanilla file is copied
 into the repository. The jar is only executed inside a temporary directory that
@@ -64,6 +107,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import struct
@@ -122,21 +166,46 @@ LOGIN_S2C_LOGIN_SUCCESS = 0x02
 LOGIN_S2C_SET_COMPRESSION = 0x03
 LOGIN_S2C_LOGIN_PLUGIN_REQUEST = 0x04
 
-# Play phase S2C, protocol 767 (mirrored from proto/src/data_v767.rs).
+# Play phase S2C, protocol 767 (mirrored from proto/src/data_v767.rs, which is
+# the canonical in-repo id table; `packet_name_table` reads that file so the
+# report and the burst-order rows use the same names).
+PLAY_S2C_ADD_ENTITY = 0x01
+PLAY_S2C_CHANGE_DIFFICULTY = 0x0B
 PLAY_S2C_CHUNK_BATCH_FINISHED = 0x0C
+PLAY_S2C_CHUNK_BATCH_START = 0x0D
+PLAY_S2C_COMMANDS = 0x11
+PLAY_S2C_CONTAINER_SET_CONTENT = 0x13
 PLAY_S2C_DISCONNECT = 0x1D
+PLAY_S2C_ENTITY_EVENT = 0x1F
 PLAY_S2C_GAME_EVENT = 0x22
+PLAY_S2C_INITIALIZE_BORDER = 0x25
 PLAY_S2C_KEEP_ALIVE = 0x26
 PLAY_S2C_LEVEL_CHUNK_WITH_LIGHT = 0x27
 PLAY_S2C_LOGIN = 0x2B
 PLAY_S2C_PING = 0x35
+PLAY_S2C_PLAYER_ABILITIES = 0x38
+PLAY_S2C_PLAYER_INFO_UPDATE = 0x3E
 PLAY_S2C_PLAYER_POSITION = 0x40
+PLAY_S2C_RECIPE_BOOK = 0x41
 PLAY_S2C_RESET_SCORE = 0x44
+PLAY_S2C_SERVER_DATA = 0x4B
+PLAY_S2C_SET_CARRIED_ITEM = 0x53
+PLAY_S2C_SET_CHUNK_CACHE_CENTER = 0x54
+PLAY_S2C_SET_CHUNK_CACHE_RADIUS = 0x55
+PLAY_S2C_SET_DEFAULT_SPAWN_POSITION = 0x56
+PLAY_S2C_SET_ENTITY_DATA = 0x58
+PLAY_S2C_SET_EXPERIENCE = 0x5C
+PLAY_S2C_SET_HEALTH = 0x5D
 PLAY_S2C_SET_OBJECTIVE = 0x5E
 PLAY_S2C_SET_SCORE = 0x61
-PLAY_S2C_SET_DEFAULT_SPAWN_POSITION = 0x56
+PLAY_S2C_SET_SIMULATION_DISTANCE = 0x62
 PLAY_S2C_SET_TIME = 0x64
 PLAY_S2C_SYSTEM_CHAT = 0x6C
+PLAY_S2C_TAB_LIST = 0x6D
+PLAY_S2C_TICKING_STATE = 0x71
+PLAY_S2C_TICKING_STEP = 0x72
+PLAY_S2C_UPDATE_ADVANCEMENTS = 0x74
+PLAY_S2C_UPDATE_RECIPES = 0x77
 
 PLAY_C2S_ACCEPT_TELEPORTATION = 0x00
 PLAY_C2S_CHAT_COMMAND = 0x04
@@ -177,6 +246,51 @@ CHUNK_INVARIANTS = (
     "block_entities",
 )
 COMMAND_INVARIANTS = ("seed", "gamerule_set", "gamerule_query")
+DEFAULT_CHUNK_RADIUS = 2
+DEFAULT_ENTITY_LISTEN = 3.0
+
+# Join-burst packets vanilla 1.21.1 always sends before the first level chunk.
+# A packet in this set that neither server produced is a diff (fail closed);
+# the same packet absent on one side only is always a diff. Provenance: the
+# ordered burst this tool measured on the pinned server.jar (documented in the
+# module docstring).
+MANDATORY_BURST = (
+    "change_difficulty",
+    "player_abilities",
+    "set_carried_item",
+    "commands",
+    "recipe",
+    "player_position",
+    "server_data",
+    "initialize_border",
+    "ticking_state",
+    "ticking_step",
+    "set_chunk_cache_center",
+    "container_set_content",
+    "update_advancements",
+    "set_health",
+    "set_experience",
+)
+# Packets vanilla only sends when the underlying state changes; presence is the
+# invariant, so "absent on both servers" passes.
+OPTIONAL_BURST = (
+    "update_recipes",
+    "entity_event",
+    "player_info_update",
+    "set_chunk_cache_radius",
+    "set_simulation_distance",
+    "tab_list",
+    "set_entity_data",
+)
+# Fields inside the burst whose exact value vanilla randomizes per session.
+RANDOMIZED_BURST_FIELDS = (
+    "player_position",
+    "set_chunk_cache_center",
+)
+CHUNK_SECTIONS = 24
+CHUNK_DATA_SECTIONS = 24
+CHUNK_BIOME_ENTRIES = 64
+CHUNK_STATE_ENTRIES = 4096
 
 
 class WireError(Exception):
@@ -400,6 +514,115 @@ def _nbt_length(reader):
     return length
 
 
+def nbt_digest(tag, value):
+    """sha1 of one anonymous NBT value in a canonical, order-independent form.
+
+    Registry entry payloads and chunk heightmaps are the only NBT this tool
+    compares, and both are compounds of scalars, arrays and lists, so the form
+    is: a type letter, then the payload, with compound keys sorted and floats
+    written as their IEEE-754 bytes (never their decimal repr).
+    """
+    return hashlib.sha1(_canonical_nbt(tag, value)).hexdigest()
+
+
+def _canonical_nbt(tag, value):
+    if tag == 0 or value is None:
+        return b"0;"
+    if isinstance(value, bytes):
+        return b"b" + str(len(value)).encode() + b":" + value + b";"
+    if isinstance(value, str):
+        raw = value.encode("utf-8", "replace")
+        return b"s" + str(len(raw)).encode() + b":" + raw + b";"
+    if isinstance(value, list):
+        return (b"l" + str(len(value)).encode() + b"["
+                + b"".join(_canonical_nbt(None, item) for item in value)
+                + b"]")
+    if isinstance(value, dict):
+        return (b"c" + str(len(value)).encode() + b"{"
+                + b"".join(key.encode("utf-8", "replace") + b"="
+                           + _canonical_nbt(None, value[key])
+                           for key in sorted(value))
+                + b"}")
+    if isinstance(value, float):
+        return b"f" + struct.pack(">d", value)
+    if isinstance(value, bool):
+        return b"z" + (b"1" if value else b"0")
+    if isinstance(value, int):
+        return b"i" + str(value).encode() + b";"
+    return b"?" + repr(value).encode() + b";"
+
+
+def read_paletted_container(reader, entry_count, indirect_max=8):
+    """One 1.21.1 `PalettedContainer` from the wire, as a content digest.
+
+    Wire form: `bits` byte, the palette (`VarInt` single value when bits is 0,
+    otherwise `VarInt count` + `VarInt` entries while bits <= `indirect_max`,
+    otherwise the entries are global ids and no palette is sent), then the
+    packed long array as `VarInt count` + longs. A single-valued container
+    still writes its (empty) long array, so the trailing `VarInt 0` is part of
+    the format.
+
+    The digest is taken over the *expanded* values, not the raw bytes: vanilla
+    picks the storage width from the palette size, and two encodings of the
+    same section must compare equal. `digest` is therefore a content digest.
+    """
+    if entry_count <= 0 or entry_count > 1 << 16:
+        raise WireError("paletted container entry count out of range")
+    bits = reader.number("B")
+    if bits == 0:
+        single = reader.varint()
+        if reader.varint() != 0:
+            raise WireError("single-valued container carries a long array")
+        value = _varint_bytes(single, 4) * entry_count
+        return {"bits": 0, "palette": 1, "longs": 0, "direct": False,
+                "digest": hashlib.sha1(value).hexdigest()}
+    if bits > 16:
+        raise WireError("paletted container width " + str(bits) + " out of range")
+    palette = None
+    if bits <= indirect_max:
+        count = reader.count(1 << 16)
+        if count < 1 or count > 1 << bits:
+            raise WireError("palette size " + str(count) + " exceeds "
+                            + str(bits) + " bits")
+        palette = [reader.varint() for _ in range(count)]
+    per_word = 64 // bits
+    expected = (entry_count + per_word - 1) // per_word
+    long_count = reader.count(1 << 20)
+    if long_count != expected:
+        raise WireError("paletted container holds " + str(long_count)
+                        + " longs, expected " + str(expected))
+    longs = struct.unpack(f">{long_count}Q", reader.take(8 * long_count))
+    mask = (1 << bits) - 1
+    resolved = ([_varint_bytes(value, 4) for value in palette]
+                if palette is not None else {})
+    direct_cache = {}
+    digest = hashlib.sha1()
+    remaining = entry_count
+    for word in longs:
+        take = min(per_word, remaining)
+        parts = []
+        for step in range(take):
+            value = (word >> (bits * step)) & mask
+            if palette is not None:
+                parts.append(resolved[value])
+            else:
+                encoded = direct_cache.get(value)
+                if encoded is None:
+                    encoded = direct_cache[value] = _varint_bytes(value, 4)
+                parts.append(encoded)
+        digest.update(b"".join(parts))
+        remaining -= take
+        if not remaining:
+            break
+    return {"bits": bits, "palette": len(palette) if palette is not None else None,
+            "longs": long_count, "direct": bits > indirect_max,
+            "digest": digest.hexdigest()}
+
+
+def _varint_bytes(value, width):
+    return (value & 0xFFFFFFFF).to_bytes(width, "big")
+
+
 def component_text(component):
     """Render a chat component to a comparable string, without a translations table.
 
@@ -503,44 +726,104 @@ def parse_status(text):
     }
 
 
+def nbt_field_digests(value):
+    """One digest per top-level compound key, so a payload diff names a field.
+
+    A single digest per entry answers "does this registry match"; the per-key
+    digests answer "which fact moved", which is what a parity fix needs.
+    """
+    if not isinstance(value, dict):
+        return {"": nbt_digest(None, value)}
+    return {key: nbt_digest(None, value[key]) for key in value}
+
+
 def parse_registry_data(body):
-    """0x07 registry_data: registry id, entry count, then (entry id, has data, NBT)."""
+    """0x07 registry_data: registry id, entry count, then (entry id, has data, NBT).
+
+    Every entry payload is reduced to a sha1 of its canonical NBT form, so a
+    registry whose contents Megu claims to match is compared entry by entry
+    instead of only by id list.
+    """
     reader = Reader(body)
     registry = reader.string(256)
     entry_count = reader.count()
     entries = []
+    digests = []
     with_data = 0
     for _ in range(entry_count):
         entries.append(reader.string(256))
         if reader.boolean():
             with_data += 1
-            read_nbt(reader)
+            _tag, value = read_nbt(reader)
+            digests.append(nbt_field_digests(value))
+        else:
+            digests.append(None)
     return {
         "registry": registry,
         "entry_count": entry_count,
         "entries": entries,
+        "entry_digests": digests,
+        "payload_sha": _payload_sha(entries, digests),
         "entries_with_data": with_data,
         "trailing_bytes": reader.remaining(),
     }
 
 
-def parse_update_tags(body):
-    """0x0d update_tags: per registry, a tag name and a VarInt list of entry ids."""
+def _payload_sha(entries, digests):
+    """One digest over (entry id, payload digest) pairs, sorted by id.
+
+    Sorted so the digest does not depend on the registry's iteration order,
+    which vanilla randomizes for the registries it builds from a map.
+    """
+    lines = []
+    for name, digest in sorted(zip(entries, digests)):
+        if digest is None:
+            lines.append(name + "=-")
+            continue
+        for key in sorted(digest):
+            lines.append(name + "/" + key + "=" + digest[key])
+    return hashlib.sha1("\n".join(lines).encode()).hexdigest()
+
+
+def parse_update_tags(body, registry_entries=None, fallback_names=None):
+    """0x0d update_tags: per registry, every tag name and its entry id set.
+
+    Entry ids are resolved through `registry_entries` (the id lists the same
+    connection sent in 0x07), so the comparison is over names, not over the
+    index positions one server happened to assign. A registry vanilla does not
+    sync (block, item, entity_type) falls back to the pinned in-repo registry
+    tables; anything else keeps its index, marked `#n`.
+    """
     reader = Reader(body)
     registries = {}
+    contents = {}
     order = []
     total = 0
+    unresolved = 0
     for _ in range(reader.count(1024)):
         registry = reader.string(256)
+        names = (registry_entries or {}).get(registry)
+        if names is None:
+            names = (fallback_names or {}).get(registry)
         tag_count = reader.count(1 << 16)
+        registry_contents = {}
         for _ in range(tag_count):
-            reader.string(256)
-            for _ in range(reader.count(1 << 16)):
-                reader.varint()
+            tag = reader.string(256)
+            count = reader.count(1 << 16)
+            indexes = [reader.varint() for _ in range(count)]
+            if names is None:
+                unresolved += 1
+                ids = ["#" + str(index) for index in indexes]
+            else:
+                ids = [names[index] if 0 <= index < len(names)
+                       else "#out-of-range:" + str(index) for index in indexes]
+            registry_contents[tag] = ids
         registries[registry] = tag_count
+        contents[registry] = registry_contents
         order.append(registry)
         total += tag_count
     return {"registries": registries, "order": order, "total_tags": total,
+            "contents": contents, "unresolved_tags": unresolved,
             "trailing_bytes": reader.remaining()}
 
 
@@ -587,34 +870,48 @@ def parse_login_play(body):
 
 
 def parse_level_chunk_with_light(body):
-    """0x27 level_chunk_with_light: position, heightmaps, sections, light masks."""
+    """0x27 level_chunk_with_light: position, heightmaps, sections, light.
+
+    The chunk data buffer interleaves one block-state container per section
+    with that section's 4x4x4 biome container, each block section prefixed by
+    its non-air block count (`short`). Both containers are reduced to content
+    digests (see `read_paletted_container`), and the heightmaps, the four light
+    masks and both light array lists get their own digests, so a chunk can be
+    compared category by category without shipping the section bytes.
+    """
     reader = Reader(body)
     chunk_x = reader.number(">i")
     chunk_z = reader.number(">i")
-    read_nbt(reader)  # heightmaps
+    heightmap_tag, heightmaps = read_nbt(reader)
     data_size = reader.count(MAX_FRAME)
-    reader.take(data_size)
-    block_entities = reader.count(1 << 16)
-    for _ in range(block_entities):
-        reader.number("B")   # packed chunk-relative xz
-        reader.number(">h")  # y
-        reader.varint()      # block entity type
+    data = Reader(reader.take(data_size))
+    state_digests = []
+    biome_digests = []
+    non_air = []
+    for _ in range(CHUNK_DATA_SECTIONS):
+        non_air.append(data.number(">h"))
+        state_digests.append(read_paletted_container(data, CHUNK_STATE_ENTRIES))
+        biome_digests.append(read_paletted_container(data, CHUNK_BIOME_ENTRIES, 3))
+    section_trailing = data.remaining()
+    block_entities = []
+    for _ in range(reader.count(1 << 16)):
+        xz = reader.number("B")
+        y = reader.number(">h")
+        kind = reader.varint()
         read_nbt(reader)
+        block_entities.append([xz, y, kind])
     sky_longs, sky_bits = read_bit_set(reader)
     block_longs, block_bits = read_bit_set(reader)
     _empty_sky_longs, empty_sky_bits = read_bit_set(reader)
     _empty_block_longs, empty_block_bits = read_bit_set(reader)
-    sky_arrays = reader.count(1 << 10)
-    for _ in range(sky_arrays):
-        reader.take(reader.count(4096))
-    block_arrays = reader.count(1 << 10)
-    for _ in range(block_arrays):
-        reader.take(reader.count(4096))
+    sky_sha, sky_arrays = _read_light_arrays(reader, sky_bits, "sky")
+    block_sha, block_arrays = _read_light_arrays(reader, block_bits, "block")
     return {
         "chunk_x": chunk_x,
         "chunk_z": chunk_z,
         "data_bytes": data_size,
-        "block_entities": block_entities,
+        "block_entities": len(block_entities),
+        "block_entity_set": sorted(block_entities),
         "sky_light_bits": sky_bits,
         "block_light_bits": block_bits,
         "empty_sky_light_bits": empty_sky_bits,
@@ -623,9 +920,37 @@ def parse_level_chunk_with_light(body):
         "block_light_arrays": block_arrays,
         "sky_light_longs": sky_longs,
         "block_light_longs": block_longs,
+        "sky_light_sha": sky_sha,
+        "block_light_sha": block_sha,
+        "heightmaps_sha": nbt_digest(heightmap_tag, heightmaps),
+        "heightmap_keys": sorted(heightmaps) if isinstance(heightmaps, dict) else None,
+        "state_sha": [item["digest"] for item in state_digests],
+        "state_bits": [item["bits"] for item in state_digests],
+        "biome_sha": [item["digest"] for item in biome_digests],
+        "non_air": non_air,
+        "section_trailing_bytes": section_trailing,
         "lights_parsed": True,
         "trailing_bytes": reader.remaining(),
     }
+
+
+def _read_light_arrays(reader, mask_bits, kind):
+    """Read one light array list; returns (digest of the arrays, array count).
+
+    `mask_bits` is the number of set bits in the matching mask, which is
+    exactly how many 2048-byte nibble arrays follow.
+    """
+    count = reader.count(1 << 10)
+    if count != mask_bits:
+        raise WireError(kind + " light array count " + str(count)
+                        + " does not match its mask (" + str(mask_bits) + ")")
+    digest = hashlib.sha1()
+    for _ in range(count):
+        length = reader.count(4096)
+        if length != 2048:
+            raise WireError(kind + " light array length " + str(length))
+        digest.update(reader.take(length))
+    return digest.hexdigest(), count
 
 
 def parse_game_event(body):
@@ -673,8 +998,484 @@ def parse_set_score(body):
 def parse_player_position(body):
     reader = Reader(body)
     reader.take(24 + 8)  # three doubles + two floats
-    reader.number("B")   # relative flags
-    return {"teleport_id": reader.varint()}
+    relative = reader.number("B")   # relative flags
+    return {"teleport_id": reader.varint(), "relative_flags": relative}
+
+
+def signed_varint(value):
+    """A VarInt's 32-bit two's complement value (the protocol's signed form)."""
+    return value - (1 << 32) if value >= 1 << 31 else value
+
+
+def parse_change_difficulty(body):
+    reader = Reader(body)
+    return {"difficulty": reader.number("B"), "locked": reader.boolean()}
+
+
+def parse_player_abilities(body):
+    reader = Reader(body)
+    return {"flags": reader.number("B"),
+            "flying_speed": reader.number(">f"),
+            "walking_speed": reader.number(">f")}
+
+
+def parse_initialize_border(body):
+    reader = Reader(body)
+    return {"x": reader.number(">d"), "z": reader.number(">d"),
+            "old_diameter": reader.number(">d"),
+            "new_diameter": reader.number(">d"),
+            "lerp_ms": reader.varlong(),
+            "portal_boundary": reader.varint(),
+            "warning_blocks": reader.varint(),
+            "warning_time": reader.varint()}
+
+
+def parse_set_health(body):
+    reader = Reader(body)
+    return {"health": reader.number(">f"), "food": reader.varint(),
+            "saturation": reader.number(">f")}
+
+
+def parse_set_experience(body):
+    reader = Reader(body)
+    return {"bar": reader.number(">f"), "level": reader.varint(),
+            "total": reader.varint()}
+
+
+def parse_ticking_state(body):
+    reader = Reader(body)
+    return {"tick_rate": reader.number(">f"), "frozen": reader.boolean()}
+
+
+def parse_ticking_step(body):
+    return {"steps": Reader(body).varint()}
+
+
+def parse_chunk_cache_center(body):
+    reader = Reader(body)
+    return {"x": signed_varint(reader.varint()),
+            "z": signed_varint(reader.varint())}
+
+
+def parse_server_data(body):
+    """0x4b server_data: the MOTD component plus an optional favicon."""
+    reader = Reader(body)
+    _tag, motd = read_nbt(reader)
+    icon = None
+    if reader.boolean():
+        icon = reader.count(MAX_FRAME)
+        reader.take(icon)
+    return {"motd": component_text(motd), "icon_bytes": icon}
+
+
+def parse_container_set_content(body):
+    """0x13 container_set_content: window, state id, slot list, carried slot.
+
+    Slots are reduced to a digest: the count prefix is a VarInt, and a non-empty
+    slot continues with an item id and its component payloads, which this
+    reader does not decode (an empty inventory has none). An unreadable slot
+    therefore ends the walk and leaves `parsed` false, which is compared too.
+    """
+    reader = Reader(body)
+    window = reader.number("B")
+    state_id = reader.varint()
+    count = reader.count(1 << 16)
+    slots = []
+    parsed = True
+    for _ in range(count):
+        try:
+            slots.append(_empty_slot(reader))
+        except WireError:
+            parsed = False
+            break
+    carried = None
+    if parsed and reader.remaining():
+        carried = _empty_slot(reader)
+    return {"window": window, "state_id": state_id, "slot_count": count,
+            "empty_slots": sum(1 for slot in slots if slot), "carried": carried,
+            "slots_sha": hashlib.sha1(repr(slots).encode()).hexdigest(),
+            "parsed": parsed, "trailing_bytes": reader.remaining()}
+
+
+def _empty_slot(reader):
+    """True for an empty `Slot`, False otherwise; raises when it cannot skip."""
+    if reader.varint() == 0:
+        return True
+    raise WireError("non-empty slot")
+
+
+def parse_recipe_book(body):
+    """0x41 recipe book: action, eight page flags, recipe list, highlight list."""
+    reader = Reader(body)
+    action = reader.varint()
+    settings = [reader.boolean() for _ in range(8)]
+    recipes = [reader.string(256) for _ in range(reader.count(1 << 17))]
+    highlight = []
+    if action == 0 and reader.remaining():
+        highlight = [reader.string(256) for _ in range(reader.count(1 << 17))]
+    return {"action": action,
+            "settings": [1 if flag else 0 for flag in settings],
+            "recipes": sorted(recipes), "to_highlight": sorted(highlight),
+            "recipe_count": len(recipes),
+            "trailing_bytes": reader.remaining()}
+
+
+def parse_update_recipes(body):
+    """0x77 update_recipes: recipe count, then per recipe id + serializer + payload.
+
+    Only the count is read: every entry continues with a serializer-specific
+    payload (the recipe stream codecs) that this tool does not decode, and
+    vanilla writes the entries in map iteration order, so the body digest is
+    recorded for drill-down but not compared. The count and the body length
+    are the wire invariants.
+    """
+    reader = Reader(body)
+    return {"recipe_count": reader.count(1 << 20), "bytes": len(body),
+            "sha": hashlib.sha1(body).hexdigest()}
+
+
+def parse_commands(body):
+    """0x11 commands: node count, root children names, whole-body digest.
+
+    Node order is breadth-first, so the root's children are nodes 1..N and are
+    all literals: their names and child counts are readable without decoding
+    any argument node's parser payloads. The structure digest covers the whole
+    body, i.e. every node, child edge, redirect, parser id and suggestion
+    provider, so a tree difference can never be missed even though this reader
+    stops at the first argument node.
+    """
+    reader = Reader(body)
+    node_count = reader.count(1 << 24)
+    names = []
+    child_counts = []
+    if node_count:
+        flags = reader.number("B")
+        if flags & 0x03 not in (0x00, 0x01, 0x02):
+            raise WireError("root node has an invalid type")
+        children = [reader.varint() for _ in range(reader.count(1 << 16))]
+        if flags & 0x08:
+            reader.varint()
+        for _ in children:
+            node_flags = reader.number("B")
+            count = reader.count(1 << 16)
+            [reader.varint() for _ in range(count)]
+            if node_flags & 0x08:
+                reader.varint()
+            if not node_flags & 0x01:
+                break       # an argument node carries parser payloads: stop here
+            names.append(reader.string(256))
+            child_counts.append(count)
+    return {"node_count": node_count, "root_children": names,
+            "root_child_counts": child_counts, "bytes": len(body),
+            "structure_sha": hashlib.sha1(body).hexdigest()}
+
+
+def parse_update_advancements(body):
+    """0x74 update_advancements: reset flag, then the first packet's summary.
+
+    Every entry is decoded down to its id, parent, requirements and telemetry
+    flag; an entry whose display carries a non-empty item slot stops the walk
+    (component payloads are unbounded here) and `opaque` records that. Vanilla
+    writes the entries in map order, so the entries are compared as an id
+    keyed map, never as an ordered list.
+    """
+    reader = Reader(body)
+    reset = reader.boolean()
+    count = reader.count(1 << 16)
+    added = {}
+    opaque = False
+    for _ in range(count):
+        try:
+            name = reader.string(256)
+            parent = reader.string(256) if reader.boolean() else None
+            display = _read_advancement_display(reader)
+            requirements = []
+            for _ in range(reader.count(1 << 10)):
+                requirements.append([reader.string(256)
+                                     for _ in range(reader.count(1 << 10))])
+            telemetry = reader.boolean()
+        except WireError:
+            opaque = True
+            break
+        added[name] = {"parent": parent, "display": display,
+                       "requirements": requirements, "telemetry": telemetry}
+    removed = []
+    progress = {}
+    if not opaque:
+        removed = [reader.string(256) for _ in range(reader.count(1 << 16))]
+        for _ in range(reader.count(1 << 16)):
+            name = reader.string(256)
+            criteria = {}
+            for _ in range(reader.count(1 << 10)):
+                criterion = reader.string(256)
+                if reader.boolean():
+                    reader.number(">q")   # wall-clock instant: not comparable
+                    criteria[criterion] = True
+                else:
+                    criteria[criterion] = False
+            progress[name] = criteria
+    return {"reset": reset, "added_count": count, "added": added,
+            "removed": sorted(removed), "progress": progress,
+            "opaque": opaque, "bytes": len(body),
+            "trailing_bytes": reader.remaining()}
+
+
+def _read_advancement_display(reader):
+    """Advancement display, or None; raises WireError on a non-empty icon."""
+    if not reader.boolean():
+        return None
+    title_tag, title = read_nbt(reader)
+    description_tag, description = read_nbt(reader)
+    if reader.varint() != 0:
+        raise WireError("advancement icon carries an item stack")
+    frame = reader.varint()
+    flags = reader.number(">i")
+    background = reader.string(256) if flags & 0x01 else None
+    return {"title": component_text(title), "title_tag": title_tag,
+            "description": component_text(description),
+            "description_tag": description_tag, "frame": frame,
+            "flags": flags, "background": background,
+            "x": reader.number(">f"), "y": reader.number(">f")}
+
+
+def parse_add_entity(body):
+    """0x01 add_entity: entity id, uuid, type, position, angles, velocity."""
+    reader = Reader(body)
+    return {"entity_id": reader.varint(), "uuid": reader.take(16).hex(),
+            "type": reader.varint(),
+            "x": reader.number(">d"), "y": reader.number(">d"),
+            "z": reader.number(">d"),
+            "pitch": reader.number("b"), "yaw": reader.number("b"),
+            "head_yaw": reader.number("b"),
+            "data": reader.varint(),
+            "vx": reader.number(">h"), "vy": reader.number(">h"),
+            "vz": reader.number(">h"),
+            "trailing_bytes": reader.remaining()}
+
+
+def parse_entity_event(body):
+    """0x1f entity_event: a fixed i32 entity id and a status byte.
+
+    Vanilla sends the joining player's op level as status 24 + level, so the
+    status is the comparable invariant and the entity id is per-session.
+    """
+    reader = Reader(body)
+    return {"entity_id": reader.number(">i"), "status": reader.number("b")}
+
+
+def parse_player_info_update(body):
+    """0x3e player_info_update: the action bitset and the entry count.
+
+    Entry payloads are per-action and per-session (uuids, latencies), so only
+    the action bitset and the number of entries are compared.
+    """
+    reader = Reader(body)
+    actions = reader.number("B")
+    count = reader.count(1 << 16)
+    return {"actions": actions, "entries": count}
+
+
+def parse_tab_list(body):
+    reader = Reader(body)
+    header_tag, header = read_nbt(reader)
+    footer_tag, footer = read_nbt(reader)
+    return {"header": component_text(header), "header_tag": header_tag,
+            "footer": component_text(footer), "footer_tag": footer_tag}
+
+
+_TAG_NAMES_BY_ROOT = {}
+
+
+def tag_entry_names(repo_root=None):
+    """{registry id: [entry name]} for the tag registries vanilla does not sync.
+
+    `ClientboundRegistryDataPacket` only carries the synced registries, so a
+    `minecraft:block` tag's `VarInt` entries arrive without a name table on the
+    wire. The canonical in-repo tables in `proto/src/data_v767.rs` carry the
+    block, item and entity_type registry order, so those three tag registries
+    resolve to names; anything else keeps its registry index, marked `#n`.
+    """
+    root = Path(repo_root) if repo_root else Path(__file__).resolve().parents[1]
+    key = str(root)
+    if key in _TAG_NAMES_BY_ROOT:
+        return _TAG_NAMES_BY_ROOT[key]
+    table_path = root / "proto" / "src" / "data_v767.rs"
+    try:
+        text = table_path.read_text(encoding="utf-8")
+    except OSError:
+        _TAG_NAMES_BY_ROOT[key] = {}
+        return {}
+    names = {}
+    for registry, symbol in (("minecraft:block", "V767_BLOCKS"),
+                             ("minecraft:item", "V767_ITEMS"),
+                             ("minecraft:entity_type", "V767_ENTITY_TYPES")):
+        start = text.find("static " + symbol + ":")
+        if start < 0:
+            continue
+        open_bracket = text.find("[", text.find("=", start))
+        close = text.find("];", open_bracket)
+        if open_bracket < 0 or close < 0:
+            continue
+        values = re.findall(r'"([^"]+)"', text[open_bracket:close])
+        if values:
+            names[registry] = values
+    _TAG_NAMES_BY_ROOT[key] = names
+    return names
+
+
+# Names for the join-burst report. `proto/src/data_v767.rs` is the canonical
+# in-repo id table, so it is read instead of duplicated here; when it is not
+# reachable the report falls back to the bare hex id, which never changes what
+# is compared (the diff is keyed by id).
+_PACKET_NAMES = {}
+
+
+def packet_name_table(repo_root=None):
+    """{protocol_id: resource_name} for clientbound play packets."""
+    global _PACKET_NAMES
+    if _PACKET_NAMES:
+        return _PACKET_NAMES
+    root = Path(repo_root) if repo_root else Path(__file__).resolve().parents[1]
+    table_path = root / "proto" / "src" / "data_v767.rs"
+    names = {}
+    try:
+        text = table_path.read_text(encoding="utf-8")
+    except OSError:
+        text = ""
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith("(PacketPhase::Play, PacketDir::Clientbound"):
+            continue
+        try:
+            name = line.split('"')[1]
+            packet_id = int(line.rstrip("),").rsplit(",", 1)[1].strip(), 16)
+        except (IndexError, ValueError):
+            continue
+        names[packet_id] = name
+    if names:
+        _PACKET_NAMES = names
+    return names
+
+
+def packet_name(packet_id, repo_root=None):
+    return packet_name_table(repo_root).get(packet_id, "0x%02x" % packet_id)
+
+
+# Entity-metadata serializer ids of protocol 767 (`EntityDataSerializers`).
+# Payload sizes are the wire format, not content: (0, 8) are one byte, the
+# numeric/holder types are one VarInt, and the bounded composite types are
+# skipped by size. Types whose payload is unbounded here end the walk, which
+# the observation records.
+META_BYTE = (0, 8)
+META_VARINT = (1, 12, 14, 15, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31)
+META_FLOAT = (3,)
+META_STRING = (4,)
+META_COMPONENT = (5, 16)
+META_OPTIONAL_COMPONENT = (6,)
+META_OPTIONAL_BLOCK_POS = (11,)
+META_OPTIONAL_UUID = (13,)
+META_VILLAGER = (19,)
+META_OPTIONAL_VARINT = (20,)
+META_VECTOR3 = (9, 32)
+META_QUATERNION = (33,)
+META_LONG = (2,)
+META_SLOT = (7,)
+
+
+def parse_set_entity_data(body):
+    """0x58 set_entity_data: entity id plus its (index, serializer) pairs.
+
+    Only the index set is kept; values are stepped over by serializer size.
+    `complete` is false when a value carries a payload this reader cannot
+    bound (an item stack's components), so a partial walk is visible.
+    """
+    reader = Reader(body)
+    entity_id = reader.varint()
+    indexes = []
+    complete = True
+    while reader.remaining():
+        index = reader.number("B")
+        if index == 0xFF:
+            break
+        serializer = reader.varint()
+        if not _skip_metadata_value(reader, serializer):
+            complete = False
+            break
+        indexes.append(index)
+    return {"entity_id": entity_id, "indexes": sorted(set(indexes)),
+            "serializers": indexes, "complete": complete,
+            "trailing_bytes": reader.remaining()}
+
+
+def _skip_metadata_value(reader, serializer):
+    if serializer in META_BYTE:
+        reader.take(1)
+    elif serializer in META_VARINT:
+        reader.varint()
+    elif serializer in META_LONG:
+        reader.varlong()
+    elif serializer in META_FLOAT:
+        reader.take(4)
+    elif serializer in META_STRING:
+        reader.take(reader.varint())
+    elif serializer in META_COMPONENT:
+        read_nbt(reader)
+    elif serializer in META_OPTIONAL_COMPONENT:
+        if reader.boolean():
+            read_nbt(reader)
+    elif serializer in META_OPTIONAL_BLOCK_POS:
+        if reader.boolean():
+            reader.take(8)
+    elif serializer in META_OPTIONAL_UUID:
+        if reader.boolean():
+            reader.take(16)
+    elif serializer in META_VILLAGER:
+        reader.varint()
+        reader.varint()
+        reader.varint()
+    elif serializer in META_OPTIONAL_VARINT:
+        if reader.boolean():
+            reader.varint()
+    elif serializer in META_VECTOR3:
+        reader.take(12)
+    elif serializer in META_QUATERNION:
+        reader.take(16)
+    elif serializer in META_SLOT:
+        return reader.varint() == 0
+    else:
+        return False
+    return True
+
+
+# One parsed record per join-burst packet, keyed by protocol id. Every parser
+# here reads a packet vanilla sends once inside the burst; repeated packets
+# (player_position, player_info_update, entity_event) are folded by
+# `_observe_play` into their own observation lists.
+BURST_PARSERS = {
+    PLAY_S2C_CHANGE_DIFFICULTY: parse_change_difficulty,
+    PLAY_S2C_PLAYER_ABILITIES: parse_player_abilities,
+    PLAY_S2C_SET_CARRIED_ITEM: lambda body: {"slot": Reader(body).number("b")},
+    PLAY_S2C_COMMANDS: parse_commands,
+    PLAY_S2C_UPDATE_RECIPES: parse_update_recipes,
+    PLAY_S2C_RECIPE_BOOK: parse_recipe_book,
+    PLAY_S2C_SERVER_DATA: parse_server_data,
+    PLAY_S2C_INITIALIZE_BORDER: parse_initialize_border,
+    PLAY_S2C_SET_HEALTH: parse_set_health,
+    PLAY_S2C_SET_EXPERIENCE: parse_set_experience,
+    PLAY_S2C_TICKING_STATE: parse_ticking_state,
+    PLAY_S2C_TICKING_STEP: parse_ticking_step,
+    PLAY_S2C_SET_CHUNK_CACHE_CENTER: parse_chunk_cache_center,
+    PLAY_S2C_SET_CHUNK_CACHE_RADIUS: lambda body: {"radius": Reader(body).varint()},
+    PLAY_S2C_SET_SIMULATION_DISTANCE: lambda body: {"distance": Reader(body).varint()},
+    PLAY_S2C_TAB_LIST: parse_tab_list,
+    PLAY_S2C_CONTAINER_SET_CONTENT: parse_container_set_content,
+    PLAY_S2C_UPDATE_ADVANCEMENTS: parse_update_advancements,
+    PLAY_S2C_ADD_ENTITY: parse_add_entity,
+    PLAY_S2C_SET_ENTITY_DATA: parse_set_entity_data,
+    PLAY_S2C_ENTITY_EVENT: parse_entity_event,
+    PLAY_S2C_PLAYER_POSITION: parse_player_position,
+    PLAY_S2C_PLAYER_INFO_UPDATE: parse_player_info_update,
+}
 
 
 # ---------------------------------------------------------------------------
@@ -690,8 +1491,10 @@ class ProbeClient:
     is driven by what arrived rather than by sleeps.
     """
 
-    def __init__(self, endpoint, name=PROBE_NAME, timeout=DEFAULT_PROBE_TIMEOUT):
+    def __init__(self, endpoint, name=PROBE_NAME, timeout=DEFAULT_PROBE_TIMEOUT,
+                 tag_names=None):
         self.endpoint = endpoint
+        self.tag_names = tag_names or {}
         self.name = name
         self.timeout = timeout
         self.compression = -1
@@ -759,6 +1562,8 @@ class ProbeClient:
         observation = {
             "registries": {},
             "registry_entries": {},
+            "entry_digests": {},
+            "payload_sha": {},
             "entries_with_data": {},
             "registry_bytes": {},
             "registry_order": [],
@@ -779,12 +1584,17 @@ class ProbeClient:
                 name = registry["registry"]
                 observation["registries"][name] = registry["entry_count"]
                 observation["registry_entries"][name] = registry["entries"]
+                observation["entry_digests"][name] = registry["entry_digests"]
+                observation["payload_sha"][name] = registry["payload_sha"]
                 observation["entries_with_data"][name] = (
                     registry["entries_with_data"])
                 observation["registry_bytes"][name] = len(body)
                 observation["registry_order"].append(name)
             elif packet_id == CONFIG_S2C_UPDATE_TAGS:
-                observation["tags"] = parse_update_tags(body)
+                # Tag contents are compared by entry name, so the registry id
+                # lists this connection already sent resolve each VarInt index.
+                observation["tags"] = parse_update_tags(
+                    body, observation["registry_entries"], self.tag_names)
             elif packet_id == CONFIG_S2C_SELECT_KNOWN_PACKS:
                 packs = parse_select_known_packs(body)
                 if observation["known_packs_offered"] is None:
@@ -815,53 +1625,161 @@ class ProbeClient:
             raise ProbeError("finish_configuration never arrived")
         return observation
 
-    def play_start(self, chunk_goal=1):
-        """Read play packets until the login and `chunk_goal` chunks arrived.
+    def play_start(self, chunk_goal=1, chunk_radius=DEFAULT_CHUNK_RADIUS,
+                   entity_listen=DEFAULT_ENTITY_LISTEN, quiet=2.0):
+        """Read play packets through the join burst and the spawn-area chunks.
 
-        The mandatory part is the login plus the spawn chunk. The initial
-        `set_time` is collected while the budget lasts: a server that never
-        sends it still yields an observation, which the diff then reports as a
-        missing invariant instead of a probe failure.
+        The observation has three layers: `burst` (every packet id in wire order
+        up to the first level chunk, plus one parsed record per join packet),
+        `chunks` (every level chunk within `chunk_radius` of the world spawn)
+        and `entities` (add_entity / set_entity_data seen during the join and
+        the `entity_listen` grace window after the spawn-area chunks arrived).
+
+        Nothing here decides what is *required*: a packet neither server sends
+        simply stays absent and the diff reports it. The loop ends as soon as
+        the spawn-area chunk set is complete plus the grace window, or when the
+        stream goes `quiet` seconds without a packet (a server that sends fewer
+        chunks must not hang the probe).
         """
-        observation = {"login": None, "chunks": [], "chunk_count": 0,
-                       "set_time": None, "game_event": None,
-                       "spawn_position": None}
+        observation = {
+            "login": None,
+            "chunks": [],
+            "chunk_count": 0,
+            "chunks_seen": [],
+            "set_time": None,
+            "game_event": None,
+            "spawn_position": None,
+            "burst": {"order": [], "names": [], "counts": {}, "fields": {},
+                      "first_chunk_index": None,
+                      "first_chunk_batch_index": None},
+            "entity_events": [],
+            "entities": {},
+            "entity_metadata": {},
+            "chunk_batch": {"start": 0, "finished": 0},
+            "game_events": [],
+            "player_positions": [],
+            "player_info": [],
+            "entity_data_incomplete": 0,
+        }
+        expected = None
         deadline = time.monotonic() + self.timeout
-        for _ in range(20000):
-            complete = observation["login"] is not None and \
-                observation["chunk_count"] >= chunk_goal
-            if complete and observation["set_time"] is not None and \
-                    spawn_chunk(observation) is not None:
-                return observation
-            left = deadline - time.monotonic()
-            if left <= 0:
+        last_progress = time.monotonic()
+        entity_deadline = None
+        for _ in range(200000):
+            now = time.monotonic()
+            complete = expected is not None and expected <= set(
+                observation["chunks_seen"])
+            if complete and entity_deadline is None:
+                entity_deadline = now + entity_listen
+            if entity_deadline is not None and now >= entity_deadline:
+                break
+            if now >= deadline:
+                break
+            if now - last_progress >= quiet and observation["chunks"]:
                 break
             try:
-                packet_id, body = self.read(timeout=max(0.05, left))
+                packet_id, body = self.read(timeout=0.25)
             except socket.timeout:
-                break
+                continue
             except WireError as exc:
-                if complete and "end of stream" in str(exc):
+                if "end of stream" in str(exc) and observation["chunks"]:
                     break
                 raise
+            last_progress = time.monotonic()
             self._answer_play(packet_id, body)
-            if packet_id == PLAY_S2C_LOGIN:
-                observation["login"] = parse_login_play(body)
-            elif packet_id == PLAY_S2C_LEVEL_CHUNK_WITH_LIGHT:
-                observation["chunks"].append(parse_level_chunk_with_light(body))
-                observation["chunk_count"] = len(observation["chunks"])
-            elif packet_id == PLAY_S2C_SET_DEFAULT_SPAWN_POSITION and \
-                    observation["spawn_position"] is None:
-                observation["spawn_position"] = parse_spawn_position(body)
-            elif packet_id == PLAY_S2C_SET_TIME and observation["set_time"] is None:
-                observation["set_time"] = parse_set_time(body)
-            elif packet_id == PLAY_S2C_GAME_EVENT and \
-                    observation["game_event"] is None:
-                observation["game_event"] = parse_game_event(body)
+            self._observe_play(observation, packet_id, body, chunk_radius)
+            if observation["spawn_position"] is not None and expected is None:
+                spawn = observation["spawn_position"]
+                center = (spawn["x"] >> 4, spawn["z"] >> 4)
+                expected = {(center[0] + dx, center[1] + dz)
+                            for dx in range(-chunk_radius, chunk_radius + 1)
+                            for dz in range(-chunk_radius, chunk_radius + 1)}
+            if expected is None and observation["login"] is not None and \
+                    observation["chunk_count"] >= chunk_goal:
+                # No spawn position yet: fall back to the first chunk's area so
+                # the probe still finishes even if 0x56 never arrived.
+                first = observation["chunks"][0]
+                center = (first["chunk_x"], first["chunk_z"])
+                expected = {(center[0] + dx, center[1] + dz)
+                            for dx in range(-chunk_radius, chunk_radius + 1)
+                            for dz in range(-chunk_radius, chunk_radius + 1)}
         if observation["login"] is None or \
                 observation["chunk_count"] < chunk_goal:
             raise ProbeError("play login or spawn chunk never arrived")
         return observation
+
+    def _observe_play(self, observation, packet_id, body, chunk_radius):
+        """Fold one play packet into the observation (never raises on content)."""
+        burst = observation["burst"]
+        if burst["first_chunk_index"] is None:
+            burst["order"].append(packet_id)
+        burst["counts"][str(packet_id)] = burst["counts"].get(str(packet_id), 0) + 1
+        name = packet_name(packet_id)
+        if packet_id == PLAY_S2C_CHUNK_BATCH_START and \
+                burst["first_chunk_batch_index"] is None:
+            burst["first_chunk_batch_index"] = len(burst["order"]) - 1
+        if packet_id == PLAY_S2C_LEVEL_CHUNK_WITH_LIGHT:
+            if burst["first_chunk_index"] is None:
+                burst["first_chunk_index"] = len(burst["order"]) - 1
+            chunk = parse_level_chunk_with_light(body)
+            observation["chunks_seen"].append((chunk["chunk_x"], chunk["chunk_z"]))
+            spawn = observation["spawn_position"]
+            center = ((spawn["x"] >> 4, spawn["z"] >> 4) if spawn is not None
+                      else (chunk["chunk_x"], chunk["chunk_z"]))
+            if (abs(chunk["chunk_x"] - center[0]) <= chunk_radius
+                    and abs(chunk["chunk_z"] - center[1]) <= chunk_radius):
+                observation["chunks"].append(chunk)
+            observation["chunk_count"] = len(observation["chunks_seen"])
+            burst["names"].append(name)
+            return
+        if burst["first_chunk_index"] is None:
+            burst["names"].append(name)
+        if packet_id == PLAY_S2C_LOGIN:
+            observation["login"] = parse_login_play(body)
+        elif packet_id == PLAY_S2C_SET_DEFAULT_SPAWN_POSITION and \
+                observation["spawn_position"] is None:
+            observation["spawn_position"] = parse_spawn_position(body)
+        elif packet_id == PLAY_S2C_SET_TIME and observation["set_time"] is None:
+            observation["set_time"] = parse_set_time(body)
+        elif packet_id == PLAY_S2C_GAME_EVENT:
+            event = parse_game_event(body)
+            observation["game_events"].append([event["event"], event["value"]])
+            if observation["game_event"] is None:
+                observation["game_event"] = event
+        elif packet_id == PLAY_S2C_CHUNK_BATCH_START:
+            observation["chunk_batch"]["start"] += 1
+        elif packet_id == PLAY_S2C_CHUNK_BATCH_FINISHED:
+            observation["chunk_batch"]["finished"] += 1
+        elif packet_id == PLAY_S2C_ADD_ENTITY:
+            entity = parse_add_entity(body)
+            observation["entities"][str(entity["entity_id"])] = entity
+        elif packet_id == PLAY_S2C_SET_ENTITY_DATA:
+            data = parse_set_entity_data(body)
+            if not data["complete"]:
+                observation["entity_data_incomplete"] += 1
+            key = str(data["entity_id"])
+            previous = observation["entity_metadata"].get(key) or []
+            observation["entity_metadata"][key] = sorted(
+                set(previous) | set(data["indexes"]))
+        else:
+            parser = BURST_PARSERS.get(packet_id)
+            if parser is None:
+                return
+            try:
+                parsed = parser(body)
+            except (WireError, struct.error) as exc:
+                burst["fields"].setdefault(name, {})["error"] = str(exc)
+                return
+            if packet_id == PLAY_S2C_PLAYER_POSITION:
+                observation["player_positions"].append(parsed)
+                return
+            if packet_id == PLAY_S2C_PLAYER_INFO_UPDATE:
+                observation["player_info"].append(parsed)
+                return
+            if packet_id == PLAY_S2C_ENTITY_EVENT:
+                observation["entity_events"].append(parsed)
+                return
+            burst["fields"][name] = parsed
 
     def _answer_play(self, packet_id, body):
         try:
@@ -1001,7 +1919,10 @@ def status_probe(endpoint, timeout=5.0):
 
 def probe_observation(endpoint, label, name=PROBE_NAME,
                       timeout=DEFAULT_PROBE_TIMEOUT,
-                      command_timeout=DEFAULT_COMMAND_TIMEOUT):
+                      command_timeout=DEFAULT_COMMAND_TIMEOUT,
+                      chunk_radius=DEFAULT_CHUNK_RADIUS,
+                      entity_listen=DEFAULT_ENTITY_LISTEN,
+                      repo_root=None):
     """Everything one live server told this probe, as JSON-ready data.
 
     A probe failure is recorded in `error` instead of being raised: the diff
@@ -1022,10 +1943,12 @@ def probe_observation(endpoint, label, name=PROBE_NAME,
     }
     try:
         observation["status"] = status_probe(endpoint, timeout)
-        with ProbeClient(endpoint, name, timeout) as client:
+        with ProbeClient(endpoint, name, timeout,
+                         tag_entry_names(repo_root)) as client:
             observation["login"] = client.login()
             observation["configuration"] = client.configuration()
-            observation["play"] = client.play_start()
+            observation["play"] = client.play_start(
+                chunk_radius=chunk_radius, entity_listen=entity_listen)
             observation["commands"] = client.command_probe(
                 "difficulty_probe", command_timeout)
     except (WireError, ProbeError, OSError, ValueError, struct.error) as exc:
@@ -1073,6 +1996,60 @@ class InvariantDiff:
             self.rows.append({"section": section, "field": field,
                               "reference": missing, "candidate": extra,
                               "reason": "entry set differs"})
+
+    def compare_sets_named(self, section, field, reference, candidate):
+        """Set comparison for ordered-but-session-variable lists (packet ids)."""
+        self.compared += 1
+        missing = sorted(set(reference) - set(candidate))
+        extra = sorted(set(candidate) - set(reference))
+        if missing or extra:
+            self.rows.append({"section": section, "field": field,
+                              "reference": missing, "candidate": extra,
+                              "reason": "present on one server only"})
+
+    def compare_presence(self, section, field, reference, candidate):
+        """Optional packet: absent on both passes, present on one is a diff."""
+        self.compared += 1
+        if reference is None and candidate is None:
+            return
+        if candidate is None:
+            self.rows.append(_row(section, field, reference, candidate,
+                                  "not observed on the candidate server"))
+        elif reference is None:
+            self.rows.append(_row(section, field, reference, candidate,
+                                  "not observed on the reference server"))
+        elif reference != candidate:
+            self.rows.append(_row(section, field, reference, candidate,
+                                  "value differs"))
+
+    def compare_presence_only(self, section, field, reference, candidate):
+        """A field vanilla randomizes: only "was it sent" is an invariant."""
+        self.compared += 1
+        has_reference = reference is not None
+        has_candidate = candidate is not None
+        if has_reference != has_candidate:
+            self.rows.append(_row(
+                section, field, has_reference, has_candidate,
+                "present on one server only (values are session-random)"))
+
+    def compare_aggregate(self, section, field, differences, total, reason,
+                          reference_example=None, candidate_example=None):
+        """One row per category: how many members differed, plus one example.
+
+        `differences` is the list of members that differed and `total` the
+        number compared, so a category with no difference still counts towards
+        the invariant total without producing a row.
+        """
+        self.compared += 1
+        if not differences:
+            return
+        self.rows.append({
+            "section": section, "field": field,
+            "reference": {"differing": len(differences), "compared": total,
+                          "example": reference_example},
+            "candidate": {"differing": len(differences), "compared": total,
+                          "example": candidate_example},
+            "reason": reason})
 
 
 def _row(section, field, reference, candidate, reason):
@@ -1125,6 +2102,47 @@ def diff_observations(reference, candidate):
         diff.compare("configuration", name + ".tags",
                      (reference_tags.get("registries") or {}).get(name),
                      (candidate_tags.get("registries") or {}).get(name))
+        _compare_tag_contents(
+            diff, name,
+            (reference_tags.get("contents") or {}).get(name),
+            (candidate_tags.get("contents") or {}).get(name))
+
+    diff.compare("configuration", "feature_flags",
+                 _section(reference, "configuration", "feature_flags"),
+                 _section(candidate, "configuration", "feature_flags"))
+    # Registry entry payloads: one digest per registry over every entry's
+    # canonical NBT, so "Megu claims to match this registry" is measured on the
+    # contents, not only on the id list. The tag index->name mapping makes the
+    # entry order irrelevant, and `_payload_sha` sorts by id for the same
+    # reason vanilla's own map order is not an invariant.
+    for name in names:
+        diff.compare("configuration", name + ".entries_with_data",
+                     _section(reference, "configuration", "entries_with_data",
+                              name),
+                     _section(candidate, "configuration", "entries_with_data",
+                              name))
+        reference_payload = _section(reference, "configuration",
+                                     "payload_sha", name)
+        candidate_payload = _section(candidate, "configuration",
+                                     "payload_sha", name)
+        if reference_payload is None and candidate_payload is None:
+            diff.compare("configuration", name + ".entry_payloads",
+                         reference_payload, candidate_payload)
+            continue
+        diff.compared += 1
+        if reference_payload != candidate_payload:
+            diff.rows.append({
+                "section": "configuration",
+                "field": name + ".entry_payloads",
+                "reference": {"sha": reference_payload,
+                              "differing": _differing_entries(reference,
+                                                              candidate, name,
+                                                              "reference")},
+                "candidate": {"sha": candidate_payload,
+                              "differing": _differing_entries(reference,
+                                                              candidate, name,
+                                                              "candidate")},
+                "reason": "registry entry payload digests differ"})
 
     diff.compare("configuration", "known_packs",
                  _section(reference, "configuration", "known_packs_offered"),
@@ -1166,6 +2184,13 @@ def diff_observations(reference, candidate):
                  _section(reference, "play", "set_time") is not None,
                  _section(candidate, "play", "set_time") is not None)
 
+    _diff_burst(diff, reference.get("play") or {},
+                candidate.get("play") or {})
+    _diff_chunks(diff, reference.get("play") or {},
+                 candidate.get("play") or {})
+    _diff_entities(diff, reference.get("play") or {},
+                   candidate.get("play") or {})
+
     for field in COMMAND_INVARIANTS:
         diff.compare("commands", field,
                      _section(reference, "commands", field),
@@ -1174,6 +2199,301 @@ def diff_observations(reference, candidate):
                  _section(reference, "commands", "scoreboard"),
                  _section(candidate, "commands", "scoreboard"))
     return diff
+
+
+def _differing_entries(reference, candidate, registry, side):
+    """Up to three entries whose payload moved, with the keys that moved.
+
+    Each payload digest is per top-level NBT key, so the report can say
+    "minecraft:the_nether: ambient_light, fixed_time" instead of only "this
+    registry differs".
+    """
+    def field_map(observation):
+        names = _section(observation, "configuration", "registry_entries",
+                         registry) or []
+        digests = _section(observation, "configuration", "entry_digests",
+                           registry) or []
+        return {name: (digests[index] if index < len(digests) else None)
+                for index, name in enumerate(names)}
+
+    reference_map = field_map(reference)
+    candidate_map = field_map(candidate)
+    differing = {}
+    for name in sorted(set(reference_map) | set(candidate_map)):
+        left = reference_map.get(name)
+        right = candidate_map.get(name)
+        if left == right:
+            continue
+        if not isinstance(left, dict) or not isinstance(right, dict):
+            differing[name] = "payload present on one side only"
+            continue
+        keys = [key for key in sorted(set(left) | set(right))
+                if left.get(key) != right.get(key)]
+        differing[name] = keys[:4]
+    chosen = dict(list(differing.items())[:3])
+    if len(differing) > 3:
+        chosen[f"(+{len(differing) - 3} more)"] = len(differing)
+    return chosen
+
+
+def _compare_tag_contents(diff, registry, reference, candidate):
+    """Compare every tag's entry id set inside one registry.
+
+    One row per registry: the count of differing tags plus the first three
+    tags named with the entries present on only one side. The full per-tag
+    detail is in the observation JSON, and reporting it as one row per tag
+    would bury the rest of the report under a registry that is broadly wrong.
+    """
+    diff.compared += 1
+    if reference is None and candidate is None:
+        diff.rows.append(_row("configuration", registry + ".tag_contents",
+                              reference, candidate,
+                              "tag contents not observed by either server"))
+        return
+    reference = reference or {}
+    candidate = candidate or {}
+    examples = []
+    differing = 0
+    for tag in sorted(set(reference) | set(candidate)):
+        left = sorted(set(reference.get(tag) or ()))
+        right = sorted(set(candidate.get(tag) or ()))
+        if left == right:
+            continue
+        differing += 1
+        if len(examples) < 3:
+            examples.append({"tag": tag,
+                             "missing": sorted(set(left) - set(right))[:4],
+                             "extra": sorted(set(right) - set(left))[:4]})
+    if differing:
+        diff.rows.append({
+            "section": "configuration", "field": registry + ".tag_contents",
+            "reference": {"differing": differing, "tags": len(reference),
+                          "examples": examples},
+            "candidate": {"differing": differing, "tags": len(candidate)},
+            "reason": "tag entry sets differ (ids resolved through the synced"
+                      " registry entry list, else the pinned in-repo registry"
+                      " tables)"})
+
+
+def _diff_burst(diff, reference, candidate):
+    """The ordered join burst and every parsed field inside it."""
+    reference_burst = reference.get("burst") or {}
+    candidate_burst = candidate.get("burst") or {}
+    reference_order = list(reference_burst.get("order") or ())
+    candidate_order = list(candidate_burst.get("order") or ())
+
+    diff.compared += 1
+    if reference_order != candidate_order:
+        first = 0
+        for index, (left, right) in enumerate(zip(reference_order,
+                                                  candidate_order)):
+            if left != right:
+                first = index
+                break
+        else:
+            first = min(len(reference_order), len(candidate_order))
+        diff.rows.append({
+            "section": "play.burst", "field": "order",
+            "reference": reference_order[first:first + 8],
+            "candidate": candidate_order[first:first + 8],
+            "reason": "burst order differs from index " + str(first)
+                      + " (" + str(len(reference_order)) + " vs "
+                      + str(len(candidate_order)) + " packets)"})
+
+    reference_names = list(reference_burst.get("names") or ())
+    candidate_names = list(candidate_burst.get("names") or ())
+    diff.compare_sets_named("play.burst", "packets", reference_names,
+                            candidate_names)
+    diff.compare("play.burst", "counts", reference_burst.get("counts"),
+                 candidate_burst.get("counts"))
+
+    reference_fields = reference_burst.get("fields") or {}
+    candidate_fields = candidate_burst.get("fields") or {}
+    for name in MANDATORY_BURST:
+        if name in RANDOMIZED_BURST_FIELDS:
+            diff.compare_presence_only("play.burst", name,
+                                       reference_fields.get(name),
+                                       candidate_fields.get(name))
+            continue
+        diff.compare("play.burst", name, reference_fields.get(name),
+                     candidate_fields.get(name))
+    for name in OPTIONAL_BURST:
+        diff.compare_presence("play.burst", name, reference_fields.get(name),
+                              candidate_fields.get(name))
+
+    # 0x1f op level: vanilla sends the joining player's permission level as
+    # status 24 + level, so the status is the invariant and the entity id is
+    # per-session.
+    reference_status = sorted(item["status"] for item in
+                              reference.get("entity_events") or ())
+    candidate_status = sorted(item["status"] for item in
+                              candidate.get("entity_events") or ())
+    diff.compare("play.burst", "entity_event_status", reference_status,
+                 candidate_status)
+
+    # Game events are compared as a sorted set: the same event can be emitted
+    # at a different point of the tick.
+    reference_events = sorted(tuple(event) for event in
+                              reference.get("game_events") or ())
+    candidate_events = sorted(tuple(event) for event in
+                              candidate.get("game_events") or ())
+    diff.compare("play.burst", "game_events", reference_events,
+                 candidate_events)
+
+    # The chunk batch brackets the chunk burst: 0x0d before the first 0x27 and
+    # 0x0c after the last one, which is what a client's loading screen reads.
+    diff.compare("play.burst", "chunk_batch", reference.get("chunk_batch"),
+                 candidate.get("chunk_batch"))
+    diff.compare("play.burst", "chunk_batch_start_before_first_chunk",
+                 reference_burst.get("first_chunk_batch_index") is not None
+                 and reference_burst.get("first_chunk_index") is not None
+                 and reference_burst["first_chunk_batch_index"]
+                 <= reference_burst["first_chunk_index"],
+                 candidate_burst.get("first_chunk_batch_index") is not None
+                 and candidate_burst.get("first_chunk_index") is not None
+                 and candidate_burst["first_chunk_batch_index"]
+                 <= candidate_burst["first_chunk_index"])
+    # The teleport target is where `adjustSpawnLocation` scattered the player,
+    # so only "was a teleport sent" and its relative flags are invariants.
+    diff.compared += 1
+    reference_flags = sorted({item["relative_flags"]
+                              for item in reference.get("player_positions") or ()})
+    candidate_flags = sorted({item["relative_flags"]
+                              for item in candidate.get("player_positions") or ()})
+    if reference_flags != candidate_flags:
+        diff.rows.append(_row("play.burst", "player_position.relative_flags",
+                              reference_flags, candidate_flags,
+                              "teleport relative flags differ"))
+
+
+def _diff_chunks(diff, reference, candidate):
+    """Every chunk inside the spawn radius, compared category by category."""
+    reference_chunks = {(chunk["chunk_x"], chunk["chunk_z"]): chunk
+                        for chunk in reference.get("chunks") or ()}
+    candidate_chunks = {(chunk["chunk_x"], chunk["chunk_z"]): chunk
+                        for chunk in candidate.get("chunks") or ()}
+    diff.compared += 1
+    missing = sorted(set(reference_chunks) - set(candidate_chunks))
+    extra = sorted(set(candidate_chunks) - set(reference_chunks))
+    if missing or extra:
+        diff.rows.append({"section": "play.chunks", "field": "positions",
+                          "reference": missing[:8], "candidate": extra[:8],
+                          "reason": "chunk set inside the spawn radius differs"
+                                    + " (" + str(len(missing)) + " only on the"
+                                    " reference, " + str(len(extra))
+                                    + " only on the candidate)"})
+    common = sorted(set(reference_chunks) & set(candidate_chunks))
+
+    categories = {name: []
+                  for name in ("block_states", "biomes", "light_sky",
+                               "light_block", "heightmaps", "section_non_air",
+                               "block_entities", "decode_trailing")}
+    for position in common:
+        left = reference_chunks[position]
+        right = candidate_chunks[position]
+        for index, (left_sha, right_sha) in enumerate(
+                zip(left.get("state_sha") or (), right.get("state_sha") or ())):
+            if left_sha != right_sha:
+                categories["block_states"].append(
+                    (position, index, left_sha, right_sha,
+                     (left.get("non_air") or [None] * 24)[index],
+                     (right.get("non_air") or [None] * 24)[index]))
+        for index, (left_sha, right_sha) in enumerate(
+                zip(left.get("biome_sha") or (), right.get("biome_sha") or ())):
+            if left_sha != right_sha:
+                categories["biomes"].append(
+                    (position, index, left_sha, right_sha, None, None))
+        for index, (left_count, right_count) in enumerate(
+                zip(left.get("non_air") or (), right.get("non_air") or ())):
+            if left_count != right_count:
+                categories["section_non_air"].append(
+                    (position, index, left_count, right_count, None, None))
+        for name, left_sha, right_sha in (
+                ("light_sky", left.get("sky_light_sha"),
+                 right.get("sky_light_sha")),
+                ("light_block", left.get("block_light_sha"),
+                 right.get("block_light_sha")),
+                ("heightmaps", left.get("heightmaps_sha"),
+                 right.get("heightmaps_sha"))):
+            if left_sha != right_sha:
+                categories[name].append(
+                    (position, None, left_sha, right_sha, None, None))
+        if (left.get("block_entity_set") or []) != \
+                (right.get("block_entity_set") or []):
+            categories["block_entities"].append(
+                (position, None, left.get("block_entity_set"),
+                 right.get("block_entity_set"), None, None))
+        if left.get("trailing_bytes") or right.get("trailing_bytes") or \
+                left.get("section_trailing_bytes") or \
+                right.get("section_trailing_bytes"):
+            categories["decode_trailing"].append(
+                (position, None, left.get("trailing_bytes"),
+                 right.get("trailing_bytes"),
+                 left.get("section_trailing_bytes"),
+                 right.get("section_trailing_bytes")))
+
+    reasons = {
+        "block_states": "block-state section digests differ (vanilla's own"
+                        " fresh-world boots also vary in a few feature-placed"
+                        " cells; see the module docstring)",
+        "biomes": "biome section digests differ",
+        "light_sky": "sky light array digests differ (a block difference moves"
+                     " the light too)",
+        "light_block": "block light array digests differ",
+        "heightmaps": "heightmap digests differ (a feature-placed block moves"
+                      " the heightmap too)",
+        "section_non_air": "section non-air block counts differ",
+        "block_entities": "block entity (position, type) sets differ",
+        "decode_trailing": "chunk packet has undecoded trailing bytes",
+    }
+    for name, differences in categories.items():
+        if not differences:
+            diff.compare_aggregate("play.chunks", name, [], len(common), "")
+            continue
+        position, index, left_value, right_value, left_extra, right_extra = \
+            differences[0]
+        diff.compare_aggregate(
+            "play.chunks", name, differences, len(common), reasons[name],
+            reference_example={"chunk": list(position), "section": index,
+                               "value": left_value, "extra": left_extra},
+            candidate_example={"chunk": list(position), "section": index,
+                               "value": right_value, "extra": right_extra})
+    if not common:
+        diff.compare("play.chunks", "compared_chunks", None, None)
+
+
+def _diff_entities(diff, reference, candidate):
+    """add_entity identity sets and per-entity-type metadata index sets."""
+    def entity_set(play):
+        return sorted((entity["type"], round(entity["x"], 4),
+                       round(entity["y"], 4), round(entity["z"], 4),
+                       entity["vx"], entity["vy"], entity["vz"])
+                      for entity in (play.get("entities") or {}).values())
+
+    def metadata_by_type(play):
+        types = {str(key): entity["type"]
+                 for key, entity in (play.get("entities") or {}).items()}
+        login = play.get("login") or {}
+        if login.get("entity_id") is not None:
+            types[str(login["entity_id"])] = "self"
+        grouped = {}
+        for key, indexes in (play.get("entity_metadata") or {}).items():
+            entity_type = types.get(str(key), "unattributed")
+            grouped.setdefault(str(entity_type), set()).update(indexes)
+        return {name: sorted(indexes) for name, indexes in grouped.items()}
+
+    reference_entities = entity_set(reference)
+    candidate_entities = entity_set(candidate)
+    diff.compare_sets("play.entities", "add_entity",
+                      reference_entities, candidate_entities)
+    diff.compare("play.entities", "metadata_indexes",
+                 metadata_by_type(reference), metadata_by_type(candidate))
+    diff.compare_presence_only("play.entities", "metadata",
+                               reference.get("entity_metadata") or None,
+                               candidate.get("entity_metadata") or None)
+    diff.compare("play.entities", "metadata_unparsed",
+                 reference.get("entity_data_incomplete"),
+                 candidate.get("entity_data_incomplete"))
 
 
 def first_chunk(observation):
@@ -1205,8 +2525,12 @@ def pinned_expectations(observation):
     registries = _section(observation, "configuration", "registries") or {}
     entries = _section(observation, "configuration", "registry_entries") or {}
     tags = _section(observation, "configuration", "tags") or {}
+    payloads = _section(observation, "configuration", "payload_sha") or {}
     login = _section(observation, "play", "login") or {}
+    play = observation.get("play") or {}
+    chunks = play.get("chunks") or []
     chunk = first_chunk(observation) or {}
+    burst = play.get("burst") or {}
     commands = _section(observation, "commands") or {}
     checks = (
         ("status.protocol",
@@ -1269,6 +2593,42 @@ def pinned_expectations(observation):
         ("commands.scoreboard",
          commands.get("scoreboard") is not None,
          "0x5e set_objective and 0x61 set_score roundtrip"),
+        ("configuration.registry_payloads",
+         bool(payloads) and all(payloads.values()),
+         "every registry entry payload reduced to a digest"),
+        ("configuration.tag_contents",
+         bool(tags.get("contents")) and not tags.get("unresolved_tags"),
+         "every tag's entry ids resolved through the registry id list"),
+        ("play.burst.observed",
+         bool(burst.get("order")),
+         "the join burst was recorded in wire order"),
+        ("play.burst.commands",
+         isinstance((burst.get("fields") or {}).get("commands"), dict)
+         and (burst["fields"]["commands"].get("root_children") or []),
+         "0x11 commands tree carries root children names"),
+        ("play.burst.container",
+         isinstance((burst.get("fields") or {}).get("container_set_content"),
+                    dict),
+         "0x13 container_set_content decoded"),
+        ("play.burst.advancements",
+         isinstance((burst.get("fields") or {}).get("update_advancements"),
+                    dict),
+         "0x74 update_advancements decoded"),
+        ("play.chunks.decoded",
+         bool(chunks) and all(len(item.get("state_sha") or ()) == CHUNK_SECTIONS
+                              and len(item.get("biome_sha") or ())
+                              == CHUNK_SECTIONS
+                              and item.get("lights_parsed")
+                              and not item.get("trailing_bytes")
+                              and not item.get("section_trailing_bytes")
+                              for item in chunks),
+         "every spawn-area chunk decoded to section, biome and light digests"),
+        ("play.chunks.block_states",
+         any(any(item.get("non_air") or ()) for item in chunks),
+         "at least one chunk section reports non-air blocks"),
+        ("play.entities.metadata",
+         bool(play.get("entity_metadata")),
+         "0x58 set_entity_data decoded for the joining player"),
     )
     return [{"name": name, "ok": bool(ok), "detail": detail}
             for name, ok, detail in checks]
@@ -1698,9 +3058,16 @@ def build_plan(args, jar, binary):
         plan.append("megu cwd: fresh temp dir (assets/ + config_packets.bin "
                     "symlinked, MEGU_PORT/MEGU_BIND_ADDR set)")
     plan.append("probes: handshake(767) -> login -> configuration "
-                "(0x07 registry_data, 0x0d update_tags, 0x0e known packs, "
-                "0x03 finish) -> play (0x2b login, 0x27 chunk, 0x64 set_time, "
-                "0x22 game_event) -> /seed, /gamerule, /scoreboard")
+                "(0x07 registry_data + entry payload digests, 0x0d update_tags "
+                "+ tag contents, 0x0c feature_flags, 0x0e known packs, 0x03 "
+                "finish) -> play join burst in wire order (0x11 commands, 0x41 "
+                "recipe book, 0x77 update_recipes, 0x13 container, 0x74 "
+                "advancements, 0x25 border, 0x4b server_data, 0x38 abilities, "
+                "0x1f entity_event, ...) -> chunks in a radius of "
+                + str(args.chunk_radius) + " around the world spawn (section, "
+                "biome, heightmap, light and block-entity digests) -> entities "
+                "(0x01, 0x58) over " + str(args.entity_listen) + "s -> "
+                "/seed, /gamerule, /scoreboard")
     return plan
 
 
@@ -1738,10 +3105,12 @@ def run(args):
         if vanilla_endpoint is not None:
             observations["vanilla"] = probe_observation(
                 vanilla_endpoint, "vanilla", args.name, args.probe_timeout,
-                args.command_timeout)
+                args.command_timeout, args.chunk_radius, args.entity_listen,
+                args.repo_root)
         observations["megu"] = probe_observation(
             megu_endpoint, "megu", args.name, args.probe_timeout,
-            args.command_timeout)
+            args.command_timeout, args.chunk_radius, args.entity_listen,
+            args.repo_root)
 
     if args.mode == "megu-only":
         expectations = pinned_expectations(observations["megu"])
@@ -1804,6 +3173,13 @@ def build_parser():
     parser.add_argument("--command-timeout", type=float,
                         default=DEFAULT_COMMAND_TIMEOUT,
                         help="seconds to wait for one command roundtrip")
+    parser.add_argument("--chunk-radius", type=int, default=DEFAULT_CHUNK_RADIUS,
+                        help="compare every chunk this many chunks around the "
+                             "world spawn (Chebyshev radius)")
+    parser.add_argument("--entity-listen", type=float,
+                        default=DEFAULT_ENTITY_LISTEN,
+                        help="seconds to keep collecting add_entity and "
+                             "set_entity_data after the spawn chunks arrived")
     return parser
 
 

@@ -123,21 +123,172 @@ def bitset(mask):
     return lvd.vint(1) + struct.pack(">q", mask)
 
 
+def bitset_from_sections(sections):
+    """A light mask BitSet whose set bits are `sections`."""
+    mask = 0
+    for section in sections:
+        mask |= 1 << section
+    return bitset(mask)
+
+
+def paletted_single(value):
+    """A single-valued 1.21.1 PalettedContainer: value plus its empty long array."""
+    return b"\x00" + lvd.vint(value) + lvd.vint(0)
+
+
+def paletted_indirect(values, bits=None):
+    """An indirect PalettedContainer: palette in insertion order plus packed longs."""
+    palette = []
+    indexes = []
+    for value in values:
+        if value not in palette:
+            palette.append(value)
+        indexes.append(palette.index(value))
+    if bits is None:
+        bits = max(1, (len(palette) - 1).bit_length())
+    per_word = 64 // bits
+    longs = []
+    for start in range(0, len(indexes), per_word):
+        word = 0
+        for offset, index in enumerate(indexes[start:start + per_word]):
+            word |= index << (bits * offset)
+        longs.append(word)
+    out = bytes([bits]) + lvd.vint(len(palette))
+    for value in palette:
+        out += lvd.vint(value)
+    out += lvd.vint(len(longs))
+    return out + struct.pack(">%dQ" % len(longs), *longs)
+
+
+def paletted_direct(values, bits=9):
+    """A direct (global-palette) PalettedContainer: no palette, raw ids."""
+    per_word = 64 // bits
+    longs = []
+    for start in range(0, len(values), per_word):
+        word = 0
+        for offset, value in enumerate(values[start:start + per_word]):
+            word |= value << (bits * offset)
+        longs.append(word)
+    return bytes([bits]) + lvd.vint(len(longs)) + struct.pack(
+        ">%dQ" % len(longs), *longs)
+
+
+def default_sections(seed=0):
+    """24 (non-air, block container, biome container) triples.
+
+    Section 0 uses an indirect palette and section 1 a direct one so both
+    container encodings are exercised by the same fixture; the rest are
+    single-valued. `seed` shifts every value so two chunks differ.
+    """
+    sections = []
+    for index in range(24):
+        biome = paletted_single(1 + (seed + index) % 3)
+        if index == 0:
+            container = paletted_indirect([1, 2, 1, 3] * 1024)
+            non_air = 4096
+        elif index == 1:
+            container = paletted_direct([1 + (seed % 4)] * 4096)
+            non_air = 4096
+        else:
+            container = paletted_single((index + seed) % 7)
+            non_air = 0 if index > 20 else 4096
+        sections.append((non_air, container, biome))
+    return sections
+
+
 def chunk_body(chunk):
     body = struct.pack(">ii", chunk["x"], chunk["z"])
     body += b"\x0a\x00"  # empty heightmaps compound
-    data = chunk["data"]
+    data = b"".join(struct.pack(">h", non_air) + container + biome
+                    for non_air, container, biome in chunk["sections"])
     body += lvd.vint(len(data)) + data
-    body += lvd.vint(0)  # no block entities
-    body += bitset(chunk["sky_mask"]) + bitset(chunk["block_mask"])
-    body += bitset(chunk["empty_sky_mask"]) + bitset(chunk["empty_block_mask"])
-    body += lvd.vint(len(chunk["sky_arrays"]))
-    for array in chunk["sky_arrays"]:
-        body += lvd.vint(len(array)) + array
-    body += lvd.vint(len(chunk["block_arrays"]))
-    for array in chunk["block_arrays"]:
-        body += lvd.vint(len(array)) + array
+    entities = chunk.get("block_entities") or []
+    body += lvd.vint(len(entities))
+    for xz, y, kind in entities:
+        body += bytes([xz]) + struct.pack(">h", y) + lvd.vint(kind)
+        body += b"\x0a\x00"  # empty block entity nbt
+    body += bitset_from_sections(chunk["sky_sections"])
+    body += bitset_from_sections(chunk["block_sections"])
+    body += bitset_from_sections(chunk["empty_sky_sections"])
+    body += bitset_from_sections(chunk["empty_block_sections"])
+    for sections, nibble in ((chunk["sky_sections"], chunk["sky_nibble"]),
+                             (chunk["block_sections"], chunk["block_nibble"])):
+        body += lvd.vint(len(sections))
+        for _ in sections:
+            array = bytes([nibble]) * 2048
+            body += lvd.vint(len(array)) + array
     return body
+
+
+def update_recipes_body(burst):
+    """0x77 body: the recipe count then opaque per-serializer payload bytes."""
+    count = burst["recipe_count"]
+    return lvd.vint(count) + bytes([0xA5]) * count
+
+
+def commands_body(children):
+    """0x11 body: a root whose children are all literals, then the root index."""
+    body = lvd.vint(len(children) + 1)
+    body += bytes([0x00]) + lvd.vint(len(children))
+    for index in range(len(children)):
+        body += lvd.vint(index + 1)
+    for name in children:
+        body += bytes([0x01]) + lvd.vint(0) + lvd.mc_string(name)
+    body += lvd.vint(0)
+    return body
+
+
+def recipe_book_body(book):
+    body = lvd.vint(book["action"])
+    body += bytes(1 if flag else 0 for flag in book["settings"])
+    for key in ("recipes", "to_highlight"):
+        values = book[key]
+        body += lvd.vint(len(values))
+        for value in values:
+            body += lvd.mc_string(value)
+    return body
+
+
+def container_body(container):
+    body = bytes([container["window"]]) + lvd.vint(container["state_id"])
+    body += lvd.vint(container["slots"])
+    body += b"\x00" * container["slots"]
+    body += b"\x00" if container.get("carried") else b"\x01\x00"
+    return body
+
+
+def advancements_body(advancements):
+    body = bytes([1 if advancements["reset"] else 0])
+    added = advancements["added"]
+    body += lvd.vint(len(added))
+    for name, parent, requirements, telemetry in added:
+        body += lvd.mc_string(name)
+        body += (b"\x01" + lvd.mc_string(parent)) if parent else b"\x00"
+        body += b"\x00"  # no display
+        body += lvd.vint(len(requirements))
+        for group in requirements:
+            body += lvd.vint(len(group))
+            for criterion in group:
+                body += lvd.mc_string(criterion)
+        body += bytes([1 if telemetry else 0])
+    body += lvd.vint(len(advancements["removed"]))
+    for name in advancements["removed"]:
+        body += lvd.mc_string(name)
+    progress = advancements["progress"]
+    body += lvd.vint(len(progress))
+    for name, criteria in progress.items():
+        body += lvd.mc_string(name) + lvd.vint(len(criteria))
+        for criterion, achieved in criteria.items():
+            body += lvd.mc_string(criterion)
+            body += (b"\x01" + struct.pack(">q", 1234)) if achieved else b"\x00"
+    return body
+
+
+def add_entity_body(entity):
+    kind, x, y, z, vx, vy, vz = entity
+    return (lvd.vint(900) + lvd.offline_uuid("DiffProbe") + lvd.vint(kind)
+            + struct.pack(">ddd", x, y, z) + bytes([0, 0, 0]) + lvd.vint(0)
+            + struct.pack(">hhh", vx, vy, vz))
 
 
 def login_play_body(login):
@@ -182,6 +333,13 @@ def tags_body(tags):
             body += lvd.mc_string(name) + lvd.vint(len(entries))
             for entry in entries:
                 body += lvd.vint(entry)
+    return body
+
+
+def feature_flags_body(flags):
+    body = lvd.vint(len(flags))
+    for flag in flags:
+        body += lvd.mc_string(flag)
     return body
 
 
@@ -309,6 +467,9 @@ class MockProtocolServer:
             for registry_id, entries in self.spec["registries"]:
                 link.send(lvd.CONFIG_S2C_REGISTRY_DATA,
                           registry_body(registry_id, entries))
+        if "feature_flags" in self.spec:
+            link.send(lvd.CONFIG_S2C_FEATURE_FLAGS,
+                      feature_flags_body(self.spec["feature_flags"]))
         if "update_tags" not in omitted:
             link.send(lvd.CONFIG_S2C_UPDATE_TAGS, tags_body(self.spec["tags"]))
         link.send(lvd.CONFIG_S2C_FINISH_CONFIGURATION)
@@ -318,20 +479,76 @@ class MockProtocolServer:
         self._play(link)
 
     def _play(self, link):
-        link.send(lvd.PLAY_S2C_LOGIN, login_play_body(self.spec["login"]))
-        link.send(lvd.PLAY_S2C_LEVEL_CHUNK_WITH_LIGHT,
-                  chunk_body(self.spec["chunk"]))
-        # The join burst up to the probe's completion gate (login + chunk +
-        # 0x64 set_time); the game event sits inside it so both parsers are
-        # exercised by the same deterministic burst.
-        link.send(lvd.PLAY_S2C_GAME_EVENT, b"\x0d" + struct.pack(">f", 0.5))
-        spawn = self.spec.get("spawn", (8, 70, 8))
+        """One fixture join burst, in the order a 1.21.1 server emits it.
+
+        The burst stops at the first level chunk (that is what the tool's
+        burst-order invariant covers); the chunk batch, the block entities and
+        the command roundtrips follow. Every packet is built from `self.spec`
+        so a single overridden field produces exactly one diff row.
+        """
+        spec = self.spec
+        burst = spec["burst"]
+        omitted_burst = set(spec.get("omit_burst") or ())
+
+        def send(packet_id, body=b""):
+            if lvd.packet_name(packet_id) not in omitted_burst:
+                link.send(packet_id, body)
+
+        link.send(lvd.PLAY_S2C_LOGIN, login_play_body(spec["login"]))
+        send(lvd.PLAY_S2C_CHANGE_DIFFICULTY,
+                  bytes([burst["difficulty"][0], burst["difficulty"][1]]))
+        send(lvd.PLAY_S2C_PLAYER_ABILITIES,
+                  bytes([burst["abilities"][0]])
+                  + struct.pack(">ff", burst["abilities"][1],
+                                burst["abilities"][2]))
+        send(lvd.PLAY_S2C_SET_CARRIED_ITEM, bytes([burst["carried"]]))
+        send(lvd.PLAY_S2C_UPDATE_RECIPES, update_recipes_body(burst))
+        send(lvd.PLAY_S2C_ENTITY_EVENT,
+                  struct.pack(">ib", spec["login"]["entity_id"],
+                              burst["op_level_status"]))
+        send(lvd.PLAY_S2C_COMMANDS, commands_body(burst["commands"]))
+        send(lvd.PLAY_S2C_RECIPE_BOOK, recipe_book_body(burst["recipe_book"]))
+        send(lvd.PLAY_S2C_PLAYER_POSITION,
+                  struct.pack(">dddffB", 8.0, 70.0, 8.0, 0.0, 0.0,
+                              burst["relative_flags"]) + lvd.vint(1))
+        send(lvd.PLAY_S2C_SERVER_DATA,
+                  b"\x08\x00\x0b" + b"mock server" + b"\x00")
+        send(lvd.PLAY_S2C_PLAYER_INFO_UPDATE, b"\x3f\x00")
+        send(lvd.PLAY_S2C_INITIALIZE_BORDER,
+                  struct.pack(">dddd", 0.0, 0.0, 59999968.0, 59999968.0)
+                  + lvd.varlong(0) + lvd.vint(29999984) + lvd.vint(5)
+                  + lvd.vint(15))
+        spawn = spec.get("spawn", (8, 70, 8))
         if spawn is not None:
             x, y, z = spawn
             packed = ((x & 0x3FFFFFF) << 38) | ((z & 0x3FFFFFF) << 12) | (y & 0xFFF)
-            link.send(lvd.PLAY_S2C_SET_DEFAULT_SPAWN_POSITION,
-                      struct.pack(">qf", packed - (1 << 64) if packed >> 63 else packed, 0.0))
-        link.send(lvd.PLAY_S2C_SET_TIME, struct.pack(">qq", 1200, 6000))
+            send(lvd.PLAY_S2C_SET_DEFAULT_SPAWN_POSITION,
+                  struct.pack(">qf",
+                              packed - (1 << 64) if packed >> 63 else packed,
+                              0.0))
+        send(lvd.PLAY_S2C_SET_TIME, struct.pack(">qq", 1200, 6000))
+        send(lvd.PLAY_S2C_GAME_EVENT, b"\x0d" + struct.pack(">f", 0.5))
+        send(lvd.PLAY_S2C_TICKING_STATE, struct.pack(">fB", 20.0, 0))
+        send(lvd.PLAY_S2C_TICKING_STEP, lvd.vint(0))
+        send(lvd.PLAY_S2C_SET_CHUNK_CACHE_CENTER,
+                  lvd.vint(burst["cache_center"][0] & 0xFFFFFFFF)
+                  + lvd.vint(burst["cache_center"][1] & 0xFFFFFFFF))
+        send(lvd.PLAY_S2C_CONTAINER_SET_CONTENT,
+                  container_body(burst["container"]))
+        send(lvd.PLAY_S2C_SET_ENTITY_DATA,
+                  bytes([spec["login"]["entity_id"]]) + burst["entity_data"])
+        send(lvd.PLAY_S2C_UPDATE_ADVANCEMENTS,
+                  advancements_body(burst["advancements"]))
+        send(lvd.PLAY_S2C_SET_HEALTH,
+                  struct.pack(">f", 20.0) + lvd.vint(20) + struct.pack(">f", 5.0))
+        send(lvd.PLAY_S2C_SET_EXPERIENCE,
+                  struct.pack(">f", 0.0) + lvd.vint(0) + lvd.vint(0))
+        for entity in burst["entities"]:
+            send(lvd.PLAY_S2C_ADD_ENTITY, add_entity_body(entity))
+        send(lvd.PLAY_S2C_CHUNK_BATCH_START)
+        for chunk in spec["chunks"]:
+            send(lvd.PLAY_S2C_LEVEL_CHUNK_WITH_LIGHT, chunk_body(chunk))
+        send(lvd.PLAY_S2C_CHUNK_BATCH_FINISHED, lvd.vint(len(spec["chunks"])))
         while True:
             try:
                 packet_id, body = link.read(timeout=5.0)
@@ -389,6 +606,15 @@ class Link:
                                           self.compression))
 
 
+def mock_chunk(x, z, seed=0):
+    """One fixture chunk: 24 decoded sections, light on two section lists."""
+    return {"x": x, "z": z, "sections": default_sections(seed),
+            "sky_sections": [0, 2], "block_sections": [],
+            "empty_sky_sections": [22], "empty_block_sections": [22],
+            "sky_nibble": 0x10 + seed, "block_nibble": 0x00,
+            "block_entities": [(0, 64, 1)]}
+
+
 def mock_spec(**overrides):
     """A complete protocol-767 fixture; `overrides` mutate one observation."""
     spec = {
@@ -402,9 +628,10 @@ def mock_spec(**overrides):
               ("minecraft:test_forest", {"depth": 0.25})]),
         ],
         "tags": [
-            ("minecraft:test/block",
-             [("minecraft:test_a", [0, 1]), ("minecraft:test_b", [2])]),
+            ("minecraft:test/worldgen/biome",
+             [("minecraft:test_a", [0]), ("minecraft:test_b", [1])]),
         ],
+        "feature_flags": ["minecraft:vanilla"],
         "known_packs": [("minecraft", "core", "1.21.1")],
         "login": {
             "entity_id": 41,
@@ -425,10 +652,32 @@ def mock_spec(**overrides):
             "is_flat": 0,
             "secure_chat": 0,
         },
-        "chunk": {"x": 0, "z": 0, "data": b"\x02\x00\x00", "sky_mask": 0b101,
-                  "block_mask": 0b1, "empty_sky_mask": 0b0,
-                  "empty_block_mask": 0b0,
-                  "sky_arrays": [b"\x00" * 2048], "block_arrays": [b"\x00" * 2048]},
+        "chunks": [mock_chunk(0, 0, 0)],
+        "burst": {
+            "difficulty": (1, 0),
+            "abilities": (0, 0.05, 0.1),
+            "carried": 0,
+            "recipe_count": 3,
+            "op_level_status": 28,
+            "commands": ["alpha", "beta", "gamma"],
+            "recipe_book": {"action": 0, "settings": [0] * 8,
+                            "recipes": [], "to_highlight": []},
+            "relative_flags": 0,
+            "cache_center": (0, 0),
+            "container": {"window": 0, "state_id": 1, "slots": 46,
+                          "carried": True},
+            "entity_data": b"\x09\x03" + struct.pack(">f", 20.0)
+                            + b"\x11\x00\x00\xff",
+            "advancements": {
+                "reset": True,
+                "added": [("minecraft:test/a", None, [["c1"]], False),
+                          ("minecraft:test/b", "minecraft:test/a", [["c2"]],
+                           False)],
+                "removed": [],
+                "progress": {"minecraft:test/b": {"c2": True}},
+            },
+            "entities": [],
+        },
         "seed_feedback": {"translate": "commands.seed.success",
                           "with": [{"text": "12345"}]},
         "gamerule_set": {"translate": "commands.gamerule.set",
@@ -475,14 +724,18 @@ class ServerCase(unittest.TestCase):
         self.addCleanup(server.close)
         return server
 
+    # The probe's chunk radius and entity window are CLI knobs, so the fixture
+    # runs with the smallest window that still exercises the collection code.
+    PROBE_ARGS = ("--chunk-radius", "0", "--entity-listen", "0.1")
+
     def dual(self, reference_spec, candidate_spec, extra=()):
         reference = self.mock_server(reference_spec)
         candidate = self.mock_server(candidate_spec)
         return run_main(["--vanilla-endpoint", reference.endpoint_text,
                          "--megu-endpoint", candidate.endpoint_text,
                          "--repo-root", self.root,
-                         "--probe-timeout", "5",
-                         "--command-timeout", "5", *extra])
+                         "--probe-timeout", "4",
+                         "--command-timeout", "4", *self.PROBE_ARGS, *extra])
 
 
 # ---------------------------------------------------------------------------
@@ -656,14 +909,110 @@ class ParserTest(unittest.TestCase):
 
     def test_chunk_parses_position_and_light_masks(self):
         parsed = lvd.parse_level_chunk_with_light(
-            chunk_body(mock_spec()["chunk"]))
+            chunk_body(mock_spec()["chunks"][0]))
         self.assertEqual(parsed["chunk_x"], 0)
         self.assertEqual(parsed["chunk_z"], 0)
         self.assertEqual(parsed["sky_light_bits"], 2)
-        self.assertEqual(parsed["block_light_bits"], 1)
-        self.assertEqual(parsed["sky_light_arrays"], 1)
+        self.assertEqual(parsed["block_light_bits"], 0)
+        self.assertEqual(parsed["sky_light_arrays"], 2)
+        self.assertEqual(parsed["block_light_arrays"], 0)
+        self.assertEqual(parsed["empty_sky_light_bits"], 1)
         self.assertTrue(parsed["lights_parsed"])
         self.assertEqual(parsed["trailing_bytes"], 0)
+        self.assertEqual(parsed["section_trailing_bytes"], 0)
+        self.assertEqual(len(parsed["state_sha"]), lvd.CHUNK_SECTIONS)
+        self.assertEqual(len(parsed["biome_sha"]), lvd.CHUNK_SECTIONS)
+        self.assertEqual(parsed["non_air"][0], 4096)
+        self.assertEqual(parsed["block_entity_set"], [[0, 64, 1]])
+        self.assertEqual(parsed["heightmap_keys"], [])
+
+    def test_section_digest_is_palette_encoding_independent(self):
+        """The same block layout in a different container encoding digests equal."""
+        values = [1, 2, 3, 1] * 1024
+        indirect = lvd.parse_level_chunk_with_light(chunk_body({
+            **mock_chunk(0, 0), "sections": [(4096, paletted_indirect(values),
+                                              paletted_single(1))]
+            + default_sections(0)[1:]}))
+        direct = lvd.parse_level_chunk_with_light(chunk_body({
+            **mock_chunk(0, 0), "sections": [
+                (4096, paletted_direct(values, bits=9), paletted_single(1))]
+            + default_sections(0)[1:]}))
+        self.assertEqual(indirect["state_sha"][0], direct["state_sha"][0])
+
+    def test_registry_entry_payloads_are_digested_per_entry(self):
+        parsed = lvd.parse_registry_data(registry_body(
+            "minecraft:test/registry",
+            [("minecraft:test_a", {"height": 384}),
+             ("minecraft:test_b", {"height": 384}),
+             ("minecraft:test_c", None)]))
+        self.assertEqual(parsed["entries_with_data"], 2)
+        self.assertEqual(parsed["entry_digests"][0], parsed["entry_digests"][1])
+        self.assertIsNone(parsed["entry_digests"][2])
+        self.assertEqual(len(parsed["payload_sha"]), 40)
+
+    def test_tag_contents_resolve_entry_ids_through_the_registry(self):
+        parsed = lvd.parse_update_tags(
+            tags_body([("minecraft:test/block",
+                        [("minecraft:test_a", [0, 1])])]),
+            {"minecraft:test/block": ["minecraft:one", "minecraft:two"]})
+        self.assertEqual(parsed["contents"]["minecraft:test/block"]
+                         ["minecraft:test_a"], ["minecraft:one", "minecraft:two"])
+        self.assertEqual(parsed["unresolved_tags"], 0)
+        unresolved = lvd.parse_update_tags(
+            tags_body([("minecraft:test/block",
+                        [("minecraft:test_a", [0])])]))
+        self.assertEqual(unresolved["unresolved_tags"], 1)
+
+    def test_commands_parses_root_children_and_digests_the_body(self):
+        parsed = lvd.parse_commands(commands_body(["alpha", "beta"]))
+        self.assertEqual(parsed["node_count"], 3)
+        self.assertEqual(parsed["root_children"], ["alpha", "beta"])
+        self.assertEqual(parsed["root_child_counts"], [0, 0])
+        changed = lvd.parse_commands(commands_body(["alpha", "gamma"]))
+        self.assertNotEqual(parsed["structure_sha"], changed["structure_sha"])
+
+    def test_recipe_book_parses_the_page_flags_and_recipe_list(self):
+        parsed = lvd.parse_recipe_book(recipe_book_body(
+            {"action": 0, "settings": [1, 0, 0, 1, 0, 0, 0, 0],
+             "recipes": ["minecraft:test"], "to_highlight": []}))
+        self.assertEqual(parsed["action"], 0)
+        self.assertEqual(parsed["settings"], [1, 0, 0, 1, 0, 0, 0, 0])
+        self.assertEqual(parsed["recipes"], ["minecraft:test"])
+        self.assertEqual(parsed["trailing_bytes"], 0)
+
+    def test_container_set_content_reads_an_empty_inventory(self):
+        parsed = lvd.parse_container_set_content(container_body(
+            {"window": 0, "state_id": 1, "slots": 46, "carried": True}))
+        self.assertEqual(parsed["window"], 0)
+        self.assertEqual(parsed["state_id"], 1)
+        self.assertEqual(parsed["slot_count"], 46)
+        self.assertEqual(parsed["empty_slots"], 46)
+        self.assertTrue(parsed["parsed"])
+        self.assertEqual(parsed["trailing_bytes"], 0)
+
+    def test_update_advancements_keys_entries_by_id(self):
+        parsed = lvd.parse_update_advancements(advancements_body(
+            mock_spec()["burst"]["advancements"]))
+        self.assertTrue(parsed["reset"])
+        self.assertEqual(parsed["added_count"], 2)
+        self.assertEqual(sorted(parsed["added"]), ["minecraft:test/a",
+                                                   "minecraft:test/b"])
+        self.assertEqual(parsed["added"]["minecraft:test/b"]["parent"],
+                         "minecraft:test/a")
+        self.assertEqual(parsed["progress"]["minecraft:test/b"],
+                         {"c2": True})
+        self.assertFalse(parsed["opaque"])
+
+    def test_set_entity_data_indexes_survive_a_value_walk(self):
+        parsed = lvd.parse_set_entity_data(
+            b"\x07" + mock_spec()["burst"]["entity_data"])
+        self.assertEqual(parsed["entity_id"], 7)
+        self.assertEqual(parsed["indexes"], [9, 17])
+        self.assertTrue(parsed["complete"])
+
+    def test_chunk_cache_center_sign_extends_its_varints(self):
+        body = lvd.vint(5) + lvd.vint(-3 & 0xFFFFFFFF)
+        self.assertEqual(lvd.parse_chunk_cache_center(body), {"x": 5, "z": -3})
 
     def test_system_chat_fingerprints_a_translatable_component(self):
         parsed = lvd.parse_system_chat(system_chat_body(
@@ -890,7 +1239,8 @@ class LiveProbeTest(ServerCase):
     def probe(self, **overrides):
         server = self.mock_server(mock_spec(**overrides))
         observation = lvd.probe_observation(server.endpoint, "mock",
-                                            timeout=5, command_timeout=5)
+                                            timeout=4, command_timeout=4,
+                                            chunk_radius=0, entity_listen=0.1)
         return server, observation
 
     def test_full_sequence_reconstructs_every_field(self):
@@ -905,8 +1255,9 @@ class LiveProbeTest(ServerCase):
             configuration["registries"],
             {"minecraft:test/dimension_type": 1,
              "minecraft:test/worldgen/biome": 2})
-        self.assertEqual(configuration["registry_entries"]["minecraft:test/worldgen/biome"],
-                         ["minecraft:test_plains", "minecraft:test_forest"])
+        self.assertEqual(
+            configuration["registry_entries"]["minecraft:test/worldgen/biome"],
+            ["minecraft:test_plains", "minecraft:test_forest"])
         self.assertEqual(configuration["entries_with_data"],
                          {"minecraft:test/dimension_type": 1,
                           "minecraft:test/worldgen/biome": 2})
@@ -922,10 +1273,34 @@ class LiveProbeTest(ServerCase):
         self.assertEqual(play["login"]["dimension"], "minecraft:test_overworld")
         self.assertEqual(play["chunk_count"], 1)
         self.assertEqual(play["chunks"][0]["sky_light_bits"], 2)
+        self.assertEqual(play["chunks"][0]["block_light_bits"], 0)
+        self.assertEqual(len(play["chunks"][0]["state_sha"]), 24)
         self.assertEqual(play["set_time"]["day_time"], 6000)
         self.assertEqual(play["game_event"]["event"], 0x0D)
         self.assertEqual(play["spawn_position"],
                          {"x": 8, "y": 70, "z": 8, "angle": 0.0})
+        self.assertEqual(play["game_events"], [[0x0D, 0.5]])
+        self.assertEqual(play["chunk_batch"], {"start": 1, "finished": 1})
+        self.assertEqual(play["entity_events"], [{"entity_id": 41,
+                                                  "status": 28}])
+        self.assertEqual(play["entity_metadata"], {"41": [9, 17]})
+        fields = play["burst"]["fields"]
+        self.assertEqual(fields["change_difficulty"],
+                         {"difficulty": 1, "locked": False})
+        self.assertEqual(fields["commands"]["root_children"],
+                         ["alpha", "beta", "gamma"])
+        self.assertEqual(fields["recipe"]["recipe_count"], 0)
+        self.assertEqual(fields["container_set_content"]["slot_count"], 46)
+        self.assertEqual(fields["update_advancements"]["added_count"], 2)
+        self.assertEqual(fields["update_recipes"]["recipe_count"], 3)
+        self.assertEqual(fields["set_carried_item"], {"slot": 0})
+        self.assertEqual(fields["server_data"]["motd"], "text:mock server")
+        self.assertEqual(fields["initialize_border"]["portal_boundary"],
+                         29999984)
+        self.assertEqual(play["burst"]["names"][0], "login")
+        self.assertEqual(play["burst"]["order"][0], lvd.PLAY_S2C_LOGIN)
+        self.assertEqual(play["burst"]["order"][-1],
+                         lvd.PLAY_S2C_LEVEL_CHUNK_WITH_LIGHT)
 
         commands = observation["commands"]
         self.assertEqual(commands["seed"],
@@ -1076,6 +1451,257 @@ class DifferentialTest(ServerCase):
         rows = [row for row in report["diffs"] if row["field"] == "seed"]
         self.assertEqual(len(rows), 1)
         self.assertIsNone(rows[0]["candidate"])
+
+    def test_tag_entry_set_difference_is_reported_per_registry(self):
+        broken = mock_spec(tags=[
+            ("minecraft:test/worldgen/biome", [("minecraft:test_a", [0])])])
+        code, out, _err = self.dual(mock_spec(), broken, extra=("--json",))
+        self.assertEqual(code, lvd.EXIT_DIFF)
+        report = json.loads(out)
+        rows = [row for row in report["diffs"]
+                if row["field"] == "minecraft:test/worldgen/biome.tag_contents"]
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(rows[0]["reason"].startswith("tag entry sets differ"))
+        self.assertEqual(rows[0]["reference"]["differing"], 1)
+        self.assertEqual(rows[0]["reference"]["examples"][0]["tag"],
+                         "minecraft:test_b")
+        self.assertEqual(rows[0]["reference"]["examples"][0]["missing"],
+                         ["minecraft:test_forest"])
+        self.assertEqual(rows[0]["reference"]["examples"][0]["extra"], [])
+
+    def test_registry_entry_payload_difference_names_the_entries(self):
+        broken = mock_spec(registries=[
+            ("minecraft:test/dimension_type",
+             [("minecraft:test_overworld", {"height": 256, "min_y": -64})]),
+            ("minecraft:test/worldgen/biome",
+             [("minecraft:test_plains", {"depth": 0.125}),
+              ("minecraft:test_forest", {"depth": 0.25})]),
+        ])
+        code, out, _err = self.dual(mock_spec(), broken, extra=("--json",))
+        self.assertEqual(code, lvd.EXIT_DIFF)
+        report = json.loads(out)
+        rows = [row for row in report["diffs"]
+                if row["field"] == "minecraft:test/dimension_type.entry_payloads"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["reference"]["differing"],
+                         {"minecraft:test_overworld":
+                          rows[0]["reference"]["differing"][
+                              "minecraft:test_overworld"]})
+        self.assertIn("minecraft:test_overworld", rows[0]["candidate"]["differing"])
+        biome_rows = [row for row in report["diffs"]
+                      if row["field"] == "minecraft:test/worldgen/biome.entry_payloads"]
+        self.assertEqual(biome_rows, [])
+
+    def test_registry_payload_row_names_the_changed_keys(self):
+        broken = mock_spec(registries=[
+            ("minecraft:test/dimension_type",
+             [("minecraft:test_overworld", {"height": 256, "min_y": -64})]),
+            ("minecraft:test/worldgen/biome",
+             [("minecraft:test_plains", {"depth": 0.125}),
+              ("minecraft:test_forest", {"depth": 0.25})]),
+        ])
+        code, out, _err = self.dual(mock_spec(), broken, extra=("--json",))
+        self.assertEqual(code, lvd.EXIT_DIFF)
+        report = json.loads(out)
+        row = [row for row in report["diffs"]
+               if row["field"] == "minecraft:test/dimension_type.entry_payloads"][0]
+        self.assertEqual(row["reference"]["differing"],
+                         {"minecraft:test_overworld": ["height"]})
+        self.assertEqual(row["candidate"]["differing"],
+                         {"minecraft:test_overworld": ["height"]})
+
+    def test_tag_entry_names_come_from_the_pinned_registry_tables(self):
+        """Block/item/entity_type tags resolve via data_v767.rs, not a table."""
+        names = lvd.tag_entry_names()
+        self.assertIn("minecraft:block", names)
+        self.assertEqual(names["minecraft:block"][0], "minecraft:air")
+        items = names["minecraft:item"]
+        self.assertEqual(len(items), len(set(items)))
+        # The table is read from the repo, so a repo without it degrades to
+        # index labels instead of guessing names.
+        self.assertEqual(lvd.tag_entry_names(str(self.root)), {})
+
+    def test_feature_flags_difference_is_reported(self):
+        broken = mock_spec(feature_flags=["minecraft:vanilla", "minecraft:test"])
+        code, out, _err = self.dual(mock_spec(), broken, extra=("--json",))
+        self.assertEqual(code, lvd.EXIT_DIFF)
+        report = json.loads(out)
+        rows = [row for row in report["diffs"]
+                if row["field"] == "feature_flags"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["candidate"],
+                         ["minecraft:vanilla", "minecraft:test"])
+
+    def test_burst_order_difference_is_reported_separately(self):
+        broken = mock_spec(omit_burst=("set_carried_item",))
+        code, out, _err = self.dual(mock_spec(), broken, extra=("--json",))
+        self.assertEqual(code, lvd.EXIT_DIFF)
+        report = json.loads(out)
+        order = [row for row in report["diffs"] if row["field"] == "order"]
+        self.assertEqual(len(order), 1)
+        self.assertIn("burst order differs", order[0]["reason"])
+        missing = [row for row in report["diffs"]
+                   if row["field"] == "set_carried_item"]
+        self.assertEqual(len(missing), 1)
+        self.assertIsNone(missing[0]["candidate"])
+        self.assertIn("not observed", missing[0]["reason"])
+
+    def test_missing_packet_is_named_in_the_packet_set_row(self):
+        broken = mock_spec(omit_burst=("commands",))
+        code, out, _err = self.dual(mock_spec(), broken, extra=("--json",))
+        self.assertEqual(code, lvd.EXIT_DIFF)
+        report = json.loads(out)
+        rows = [row for row in report["diffs"] if row["field"] == "packets"]
+        self.assertEqual(len(rows), 1)
+        self.assertIn("commands", rows[0]["reference"])
+        self.assertEqual(rows[0]["candidate"], [])
+
+    def test_container_content_difference_is_reported(self):
+        broken = mock_spec()
+        broken["burst"] = dict(broken["burst"],
+                               container={"window": 0, "state_id": 1,
+                                          "slots": 45, "carried": True})
+        code, out, _err = self.dual(mock_spec(), broken, extra=("--json",))
+        self.assertEqual(code, lvd.EXIT_DIFF)
+        report = json.loads(out)
+        rows = [row for row in report["diffs"]
+                if row["field"] == "container_set_content"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["reference"]["slot_count"], 46)
+        self.assertEqual(rows[0]["candidate"]["slot_count"], 45)
+
+    def test_update_recipes_count_difference_is_reported(self):
+        broken = mock_spec()
+        broken["burst"] = dict(broken["burst"], recipe_count=4)
+        code, out, _err = self.dual(mock_spec(), broken, extra=("--json",))
+        self.assertEqual(code, lvd.EXIT_DIFF)
+        report = json.loads(out)
+        rows = [row for row in report["diffs"] if row["field"] == "update_recipes"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["reference"]["recipe_count"],
+                          rows[0]["candidate"]["recipe_count"]), (3, 4))
+
+    def test_advancement_entry_difference_is_reported_by_id(self):
+        broken = mock_spec()
+        advancements = json.loads(json.dumps(broken["burst"]["advancements"]))
+        advancements["progress"] = {"minecraft:test/b": {"c2": False}}
+        broken["burst"] = dict(broken["burst"], advancements=advancements)
+        code, out, _err = self.dual(mock_spec(), broken, extra=("--json",))
+        self.assertEqual(code, lvd.EXIT_DIFF)
+        report = json.loads(out)
+        rows = [row for row in report["diffs"]
+                if row["field"] == "update_advancements"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["candidate"]["progress"],
+                         {"minecraft:test/b": {"c2": False}})
+
+    def test_entity_metadata_index_difference_is_reported(self):
+        broken = mock_spec()
+        broken["burst"] = dict(
+            broken["burst"],
+            entity_data=b"\x11\x00\x00\xff")   # index 9 (health) dropped
+        code, out, _err = self.dual(mock_spec(), broken, extra=("--json",))
+        self.assertEqual(code, lvd.EXIT_DIFF)
+        report = json.loads(out)
+        rows = [row for row in report["diffs"]
+                if row["field"] == "metadata_indexes"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["reference"], {"self": [9, 17]})
+        self.assertEqual(rows[0]["candidate"], {"self": [17]})
+
+    def test_extra_add_entity_is_reported_as_a_set_difference(self):
+        broken = mock_spec()
+        broken["burst"] = dict(broken["burst"], entities=[(7, 8.0, 70.0, 8.0,
+                                                          0, 0, 0)])
+        code, out, _err = self.dual(mock_spec(), broken, extra=("--json",))
+        self.assertEqual(code, lvd.EXIT_DIFF)
+        report = json.loads(out)
+        rows = [row for row in report["diffs"] if row["field"] == "add_entity"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["reference"], [])
+        self.assertEqual(rows[0]["candidate"], [[7, 8.0, 70.0, 8.0, 0, 0, 0]])
+
+    def test_optional_packet_passes_when_absent_on_both(self):
+        """A packet vanilla only sends on change is not required on both sides."""
+        reference = {"play": {"burst": {"fields": {}}}}
+        candidate = {"play": {"burst": {"fields": {}}}}
+        diff = lvd.diff_observations(reference, candidate)
+        self.assertEqual([row for row in diff.rows
+                          if row["field"] in lvd.OPTIONAL_BURST], [])
+
+    def test_optional_packet_present_on_one_side_is_reported(self):
+        reference = {"play": {"burst": {"fields": {}}}}
+        candidate = {"play": {"burst": {"fields": {
+            "tab_list": {"header": "text:x"}}}}}
+        diff = lvd.diff_observations(reference, candidate)
+        rows = [row for row in diff.rows if row["field"] == "tab_list"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["reason"],
+                         "not observed on the reference server")
+
+    def test_randomized_cache_center_values_do_not_fail(self):
+        broken = mock_spec()
+        broken["burst"] = dict(broken["burst"], cache_center=(9, -4))
+        code, out, _err = self.dual(mock_spec(), broken, extra=("--json",))
+        self.assertEqual(code, lvd.EXIT_PASS, out)
+        report = json.loads(out)
+        self.assertEqual(report["diffs"], [])
+
+    def test_chunk_section_digest_difference_is_summarized(self):
+        broken = mock_spec(chunks=[mock_chunk(0, 0, 3)])
+        code, out, _err = self.dual(mock_spec(), broken, extra=("--json",))
+        self.assertEqual(code, lvd.EXIT_DIFF)
+        report = json.loads(out)
+        rows = [row for row in report["diffs"] if row["field"] == "block_states"]
+        self.assertEqual(len(rows), 1)
+        # Section 0 is the same in both fixtures: only the seeded sections move.
+        self.assertEqual(rows[0]["reference"]["differing"], 23)
+        self.assertEqual(rows[0]["reference"]["compared"], 1)
+        self.assertEqual(rows[0]["reference"]["example"]["chunk"], [0, 0])
+
+    def test_chunk_light_digest_difference_is_summarized(self):
+        chunk = mock_chunk(0, 0)
+        chunk["sky_nibble"] = 0x77
+        code, out, _err = self.dual(mock_spec(), mock_spec(chunks=[chunk]),
+                                    extra=("--json",))
+        self.assertEqual(code, lvd.EXIT_DIFF)
+        report = json.loads(out)
+        rows = [row for row in report["diffs"] if row["field"] == "light_sky"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["reference"]["differing"], 1)
+
+    def test_chunk_set_difference_is_reported(self):
+        # Radius 1 puts the candidate's (1, 0) chunk inside the compared area.
+        code, out, _err = self.dual(
+            mock_spec(), mock_spec(chunks=[mock_chunk(1, 0)]),
+            extra=("--json", "--chunk-radius", "1", "--entity-listen", "0.1"))
+        self.assertEqual(code, lvd.EXIT_DIFF)
+        report = json.loads(out)
+        rows = [row for row in report["diffs"] if row["field"] == "positions"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["reference"], [[0, 0]])
+        self.assertEqual(rows[0]["candidate"], [[1, 0]])
+
+    def test_block_entity_difference_is_reported(self):
+        chunk = mock_chunk(0, 0)
+        chunk["block_entities"] = [(0, 64, 1), (1, 64, 1)]
+        code, out, _err = self.dual(mock_spec(), mock_spec(chunks=[chunk]),
+                                    extra=("--json",))
+        self.assertEqual(code, lvd.EXIT_DIFF)
+        report = json.loads(out)
+        # The spawn chunk's own 0x27 summary compares the count, and the
+        # radius-wide category compares the (position, type) sets.
+        rows = [row for row in report["diffs"]
+                if row["field"] == "block_entities"
+                and row["section"] == "play.chunks"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["reference"]["example"]["value"], [[0, 64, 1]])
+        self.assertEqual(rows[0]["candidate"]["example"]["value"],
+                         [[0, 64, 1], [1, 64, 1]])
+        rows = [row for row in report["diffs"]
+                if row["field"] == "block_entities"
+                and row["section"] == "play.chunks"]
+        self.assertEqual(len(rows), 1)
 
     def test_probe_error_is_reported_not_hidden(self):
         with socket.socket() as sock:
