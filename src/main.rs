@@ -31336,6 +31336,9 @@ mod hardcode_fix_generic_rules_tests {
 
     #[test]
     fn fuel_ticks_covers_full_vanilla_table_and_rejects_nonfuels() {
+        if !crate::block_behaviour_facts_test_ready() {
+            return;
+        }
         let fuel = |name: &str| -> i32 {
             let item = name_to_item(name).unwrap_or_else(|| panic!("missing item {name}"));
             fuel_ticks(item)

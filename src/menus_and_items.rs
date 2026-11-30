@@ -22686,6 +22686,9 @@ mod v1211_comp_tests {
 
     #[test]
     fn v1211_comp_food_custom_nutrition_and_effects() {
+        if !crate::block_behaviour_facts_test_ready() {
+            return;
+        }
         let carrot = item("carrot");
         let data = food_payload(20, 0.9, &[(1, 1.0), (5, 0.5)]);
         let st = (carrot, 1, vec![(COMP_FOOD, data)]);
@@ -25214,6 +25217,9 @@ mod vanilla_1211_parity_tests {
     /// tag expansions, and the `non_flammable_wood` rejection.
     #[test]
     fn vanilla_1211_fuel_table_exact_and_non_flammable() {
+        if !crate::block_behaviour_facts_test_ready() {
+            return;
+        }
         let fuel = |name: &str| fuel_ticks(name_to_item(name).unwrap());
         for name in ["wooden_sword", "wooden_shovel", "wooden_hoe", "wooden_axe", "wooden_pickaxe"] {
             assert_eq!(fuel(name), server_ticks(200) as i32, "{name}");

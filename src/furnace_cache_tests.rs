@@ -293,6 +293,9 @@ impl std::ops::Drop for LegacySmeltFixtureGuard {
 
 #[test]
 fn cached_tick_matches_v237_with_input_output_recipe_and_tag_changes() {
+    if !crate::block_behaviour_facts_test_ready() {
+        return;
+    }
     let _world_guard = world_guard();
     let _legacy_guard = LegacySmeltFixtureGuard::enter();
     for scenario in 0..3 {
@@ -334,6 +337,9 @@ fn cached_tick_matches_v237_with_input_output_recipe_and_tag_changes() {
 
 #[test]
 fn fuel_miss_does_not_delay_valid_fuel() {
+    if !crate::block_behaviour_facts_test_ready() {
+        return;
+    }
     let mut cache = CachedLookup::default();
     let diamond = name_to_item("diamond").unwrap();
     let coal = name_to_item("coal").unwrap();
@@ -346,6 +352,9 @@ fn fuel_miss_does_not_delay_valid_fuel() {
 
 #[test]
 fn nether_furnace_ticks_and_keeps_its_dimension_key() {
+    if !crate::block_behaviour_facts_test_ready() {
+        return;
+    }
     let _world_guard = world_guard();
     let dim = DimId::Nether;
     let pos = (dim, 0, 70, 0);

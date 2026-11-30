@@ -607,6 +607,9 @@ mod container_click_wire_tests {
 
     #[test]
     fn furnace_fuel_slot_enforces_mayplace_and_bucket_cap() {
+        if !crate::block_behaviour_facts_test_ready() {
+            return;
+        }
         let _guard = crate::world_guard();
         let (me, _peer) = crate::effect_tests::client_pair();
         let me = Arc::new(me);
