@@ -732,6 +732,36 @@ class WriteOrder(TreeCase):
         self.assertTrue(any('is unhappy' in text for text in report['findings']),
                         'the extractor stderr is carried into the report')
 
+    def test_write_aborts_when_a_required_input_is_missing(self):
+        """A server-tier extractor is keyed by a pinned table; absent it, nothing runs.
+
+        `block_entity_facts` reads `assets/blocks_1211.json` for the state-id
+        numbering it emits, so a tree without that table must stop before the
+        extractor writes rows for ids nothing else agrees with.
+        """
+        tree = self.tree()
+        server_jar = tree.write('inputs/server.jar', 'a cooperating server jar')
+        client_jar = tree.write('inputs/client.jar', 'a cooperating client jar')
+        mappings = tree.write('inputs/client.txt', 'cooperating mappings')
+        tree.write('tools/unit.py', EXTRACTOR_SOURCE.format(version=1))
+        recorder = Recording(tree.root)
+        item = entry('unit', requires=(prepare.REFERENCE_BLOCKS,),
+                     jar=prepare.SERVER_JAR, mappings=False)
+        with mock.patch.multiple(
+                prepare,
+                SERVER_JAR_SHA1=prepare.sha1_file(server_jar),
+                CLIENT_JAR_SHA1=prepare.sha1_file(client_jar),
+                MAPPINGS_SHA256=prepare.sha256_file(mappings)):
+            report = prepare.write_all(tree.root, registry=(item,), jar=client_jar,
+                                       mappings=mappings, server_jar=server_jar,
+                                       runner=recorder)
+        self.assertFalse(report['ok'])
+        self.assertEqual(recorder.order, [], 'nothing runs on an unprepared tree')
+        self.assertTrue(any(prepare.REFERENCE_BLOCKS in text
+                            for text in report['findings']), report['findings'])
+        self.assertTrue(any('unit' in text for text in report['findings']),
+                        'the finding names the entry that needs it')
+
     def test_write_stops_at_the_first_failure(self):
         tree = self.tree()
         jar = tree.write('inputs/client.jar', 'a cooperating jar')
@@ -870,6 +900,29 @@ class ThisTree(unittest.TestCase):
         self.assertTrue(report['ok'], report['findings'])
         self.assertTrue(report['clean_room']['ok'])
         self.assertEqual([], report['findings'])
+
+    def test_block_entity_facts_is_a_server_jar_tier(self):
+        """The 9th pack file's extractor boots the server's live registries.
+
+        It reads the pinned block table for the state-id numbering it emits, so
+        it must be keyed by that table and recorded against the server jar —
+        with no mappings input to record.
+        """
+        rows = [row for row in prepare.REGISTRY if row.id == 'block_entity_facts']
+        self.assertEqual(len(rows), 1, 'register block_entity_facts exactly once')
+        row = rows[0]
+        self.assertEqual(row.extractor, 'tools/block_entity_facts_from_jar.py')
+        self.assertEqual(row.artifact, 'assets/block_entity_facts_1211.json')
+        self.assertEqual(row.requires, (prepare.REFERENCE_BLOCKS,))
+        self.assertEqual(row.jar, prepare.SERVER_JAR)
+        self.assertFalse(row.mappings)
+        pin = json.loads((ROOT / row.pin).read_text())
+        self.assertEqual(pin['jar_sha1'], prepare.SERVER_JAR_SHA1)
+        self.assertNotIn('mappings_sha256', pin,
+                         'a live-registry pin has no mappings to record')
+        self.assertEqual(pin['extractor'], row.extractor)
+        self.assertEqual(pin['extractor_version'],
+                         prepare.extractor_version(ROOT, row))
 
     def test_verify_agrees_with_the_tracked_pin_files(self):
         _, report = self.verify()

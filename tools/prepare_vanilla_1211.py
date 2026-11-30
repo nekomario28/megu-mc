@@ -22,10 +22,10 @@ Two halves, split the way `.gitignore` splits the tree:
 
 Two pinned jars, split by what the extractor reads: the client jar for the
 visual/resource tier (`graphics_facts`, `world_facts`) and the bundler server jar
-for the live-registry tier (`behaviour_facts`, whose oracle boots the server's
-`Bootstrap` and reads `BlockStateBase`/`Item`/`BlockEntityType` objects). A
-server-tier extractor takes no `--mappings`: it resolves names through the jar's
-own registries, not through obfuscated class names.
+for the live-registry tier (`behaviour_facts`, `block_entity_facts`, whose oracles
+boot the server's `Bootstrap` and read `BlockStateBase`/`Item`/`BlockEntityType`
+objects). A server-tier extractor takes no `--mappings`: it resolves names through
+the jar's own registries, not through obfuscated class names.
 
 Modes:
 
@@ -167,6 +167,19 @@ REGISTRY = (
           artifact='assets/block_behaviour_facts_1211.json',
           pin='tools/block_behaviour_facts.pin.json',
           requires=(REFERENCE_BLOCKS, 'proto/src/data_v767.rs'),
+          depends_on=(),
+          jar=SERVER_JAR,
+          mappings=False),
+    # The chunk packet's `BlockEntityInfo` rows, the `0x07` block-entity update
+    # packets and the piston `hasBlockEntity` predicate all read this one table,
+    # so it is generated once from the jar's own `BlockEntityType` factories
+    # rather than transcribed per consumer. `assets/blocks_1211.json` fixes the
+    # state-id numbering the extractor's rows are keyed by.
+    Entry(id='block_entity_facts',
+          extractor='tools/block_entity_facts_from_jar.py',
+          artifact='assets/block_entity_facts_1211.json',
+          pin='tools/vanilla_block_entity_facts.pin.json',
+          requires=(REFERENCE_BLOCKS,),
           depends_on=(),
           jar=SERVER_JAR,
           mappings=False),

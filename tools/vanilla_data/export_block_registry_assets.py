@@ -3,11 +3,12 @@
 
 The block topology/gameplay metadata input (`blocks_1211.json`) is the pinned MIT
 PrismarineJS minecraft-data file documented in NOTICE/THIRD_PARTY.md. Every binary
-physical-fact table and the per-block/item behaviour facts are measured from the
-user's own pinned vanilla server jar at install time; no generated output is
-committed. The complete pack needs a JDK with both java and javac on PATH: the
-mineshaft support probe is multi-source, and the pinned Java 21 runtime's
-source-file launcher cannot compile that shape without javac.
+physical-fact table, the per-block/item behaviour facts and the per-state
+block-entity wire facts are measured from the user's own pinned vanilla server jar
+at install time; no generated output is committed. The complete pack needs a JDK
+with both java and javac on PATH: the mineshaft support probe is multi-source, and
+the pinned Java 21 runtime's source-file launcher cannot compile that shape
+without javac.
 
 Usage:
   export_block_registry_assets.py --jar server.jar --blocks-json blocks.json --out-dir assets
@@ -31,6 +32,9 @@ from block_behaviour_facts import (  # noqa: E402
     collect as collect_behaviour_facts,
     read_proto_items,
 )
+from block_entity_facts_from_jar import (  # noqa: E402
+    collect as collect_block_entity_facts,
+)
 from block_predicate_oracle import encode as encode_predicates  # noqa: E402
 from structure_transform_oracle import encode as encode_transforms  # noqa: E402
 
@@ -42,6 +46,7 @@ REQUIRED_BLOCK_FIELDS = {
 OUTPUTS = (
     "blocks_1211.json",
     "block_behaviour_facts_1211.json",
+    "block_entity_facts_1211.json",
     "block_predicates_1211.bin",
     "block_state_facts_1211.bin",
     "collision_shape_full_1211.bin",
@@ -168,6 +173,13 @@ def export_assets(jar, blocks_json, out_dir):
             oracle=probe_source("block-behaviour-facts-oracle/BlockBehaviourFactsOracle.java",
                                 "BlockBehaviourFactsOracle.java"))
 
+        # The same `assets/blocks_1211.json` state-id numbering the predicates
+        # above are keyed by, so the rows land on the ids the server resolves.
+        written["block_entity_facts_1211.json"] = collect_block_entity_facts(
+            work, classpath, blocks, jar_sha1,
+            oracle=probe_source("block-entity-facts-oracle/BlockEntityFactsOracle.java",
+                                "BlockEntityFactsOracle.java"))
+
         support_out = work / "mineshaft-support.tsv"
         run_probe(work, classpath,
                   probe_source("structure-oracle/MineshaftSupportOracle.java",
@@ -225,6 +237,8 @@ def export_assets(jar, blocks_json, out_dir):
             raise ValueError(f"{name}: generated {len(written[name])} bytes, expected {size}")
     if not written["block_behaviour_facts_1211.json"]:
         raise ValueError("block_behaviour_facts_1211.json is empty")
+    if not written["block_entity_facts_1211.json"]:
+        raise ValueError("block_entity_facts_1211.json is empty")
     for name in OUTPUTS:
         atomic_write(out_dir / name, written[name])
     return {name: len(written[name]) for name in OUTPUTS}

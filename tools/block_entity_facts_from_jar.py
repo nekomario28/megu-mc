@@ -22,6 +22,12 @@ anchors pin the registry size and the wire ids other lanes already spell.
 
     block_entity_facts_from_jar.py --write
     block_entity_facts_from_jar.py           # verify the artifact matches
+
+The artifact and its digest-only pin are local outputs (`.gitignore` keeps
+`assets/**/*_1211*` out of the index). `collect()` is the single extraction step
+shared with the installer's `tools/vanilla_data/export_block_registry_assets.py`,
+which runs this oracle inside the pinned runtime it already opened instead of
+unpacking the jar a second time.
 """
 import argparse
 import base64
@@ -34,7 +40,9 @@ from vanilla_java import DEFAULT_JAR, JAR_SHA1, pinned_runtime, run_probe
 
 ROOT = Path(__file__).resolve().parent.parent
 ASSET = ROOT / "assets/block_entity_facts_1211.json"
+BLOCKS = ROOT / "assets/blocks_1211.json"
 PIN = ROOT / "tools/vanilla_block_entity_facts.pin.json"
+EXTRACTOR = "tools/block_entity_facts_from_jar.py"
 ORACLE = ROOT / "tools/block-entity-facts-oracle/BlockEntityFactsOracle.java"
 ORACLE_MAIN = "dev.megu.tools.BlockEntityFactsOracle"
 EXTRACTOR_VERSION = 1
@@ -145,33 +153,59 @@ def encode(rows_text, blocks):
     }
 
 
+def read_blocks(path=None):
+    """The pinned block table, whose state-id numbering this artifact shares."""
+    return json.loads((BLOCKS if path is None else Path(path)).read_text())
+
+
+def collect(work, classpath, blocks, jar_sha1, oracle=None):
+    """Run the oracle in an already-open pinned runtime and render the artifact.
+
+    Split out so the installer's `export_block_registry_assets.py` can reuse the
+    one extraction step with the runtime it already opened. The caller supplies
+    the parsed block table (`assets/blocks_1211.json` order and state ids) and
+    the sha1 of the jar it opened, which is recorded in the header.
+    """
+    output = work / "block-entity-facts.tsv"
+    run_probe(work, classpath, ORACLE if oracle is None else oracle, ORACLE_MAIN, output)
+    return artifact_bytes(encode(output.read_text(), blocks))
+
+
+def generate(jar, blocks=None):
+    """The artifact bytes and the pinned-jar sha1, from one runtime."""
+    jar_sha1 = hashlib.sha1(Path(jar).read_bytes()).hexdigest()
+    blocks = read_blocks() if blocks is None else blocks
+    with pinned_runtime(Path(jar)) as (work, classpath, _):
+        return collect(work, classpath, blocks, jar_sha1), jar_sha1
+
+
+def manifest(data, jar_sha1):
+    return json.dumps({
+        "artifact": "assets/block_entity_facts_1211.json",
+        "artifact_bytes": len(data),
+        "artifact_sha256": hashlib.sha256(data).hexdigest(),
+        "extractor": EXTRACTOR,
+        "extractor_version": EXTRACTOR_VERSION,
+        "format": 1,
+        "jar_sha1": JAR_SHA1,
+        "minecraft": "1.21.1",
+        "note": "Digests only: the generated artifact itself is a local output that "
+                ".gitignore keeps out of the index, the same as every other "
+                "assets/**/*_1211* table. tools/block_entity_facts_from_jar.py "
+                "--write regenerates both files from the pinned jar.",
+    }, indent=2) + "\n"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--jar", type=Path, default=DEFAULT_JAR)
     parser.add_argument("--write", action="store_true")
     args = parser.parse_args()
-    with pinned_runtime(args.jar) as (work, classpath, _):
-        output = work / "block-entity-facts.tsv"
-        run_probe(work, classpath, ORACLE, ORACLE_MAIN, output)
-        doc = encode(output.read_text(), json.loads((ROOT / "assets/blocks_1211.json").read_text()))
-    data = artifact_bytes(doc)
+    data, jar_sha1 = generate(args.jar)
+    doc = json.loads(data)
     if args.write:
         ASSET.write_bytes(data)
-        digest = hashlib.sha256(data).hexdigest()
-        PIN.write_text(json.dumps({
-            "artifact": "assets/block_entity_facts_1211.json",
-            "artifact_bytes": len(data),
-            "artifact_sha256": digest,
-            "extractor": "tools/block_entity_facts_from_jar.py",
-            "extractor_version": EXTRACTOR_VERSION,
-            "format": 1,
-            "jar_sha1": JAR_SHA1,
-            "minecraft": "1.21.1",
-            "note": "Digests only: the generated artifact itself is a local output that "
-                    ".gitignore keeps out of the index, the same as every other "
-                    "assets/**/*_1211* table. tools/block_entity_facts_from_jar.py "
-                    "--write regenerates both files from the pinned jar.",
-        }, indent=2) + "\n")
+        PIN.write_text(manifest(data, jar_sha1))
     elif data != ASSET.read_bytes():
         raise SystemExit(f"{ASSET.name} differs from the pinned classes")
     print(f"block entity facts oracle: {len(doc['types'])} types, "
