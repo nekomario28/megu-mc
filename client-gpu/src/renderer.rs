@@ -10804,6 +10804,33 @@ pub struct ComposedFrame<'a> {
     pub world_time_ticks: u64,
 }
 
+/// F3 `getSectionStatistics` (`gex.g`) inputs plus Megu's renderer
+/// counters. Vanilla counts *rendered* sections as dispatcher
+/// entries whose render chunk is not culled (`k()`), *total* as the
+/// whole tracked-section array, and appends the dispatcher's
+/// `pC/pU/aB` pending-compile/upload/arena counts (`gia.a()`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct F3SectionStats {
+    /// Sections the composed pass will draw — tracked minus culled.
+    pub rendered: usize,
+    /// Every section tracked in the view area.
+    pub total: usize,
+    /// Sections the CPU cull marked invisible this frame.
+    pub culled: usize,
+    /// Lifetime Hi-Z depth-test culls.
+    pub hiz_culled: u64,
+    /// Lifetime sub-pixel fast-reject culls.
+    pub subpixel_culled: u64,
+    /// Mesh jobs in flight (submitted minus completed).
+    pub mesh_jobs_pending: u64,
+    /// Section uploads awaiting budget admission.
+    pub pending_uploads: usize,
+    /// Upload admissions the budget deferred, cumulative.
+    pub deferred_uploads: u64,
+    /// Mesh worker threads (`aB` analogue: live mesh capacity).
+    pub mesh_workers: u32,
+}
+
 impl GpuRenderer {
     /// Read an RGBA8 render target into tightly packed CPU pixels. Used by
     /// the F2 screenshot path after the current frame has been rendered.
@@ -16656,33 +16683,6 @@ impl GpuRenderer {
     /// marked invisible — the same verdicts the composed pass skips.
     pub fn culled_sections(&self) -> &CullVerdicts {
         &self.cull_result
-    }
-
-    /// F3 `getSectionStatistics` (`gex.g`) inputs plus Megu's renderer
-    /// counters. Vanilla counts *rendered* sections as dispatcher
-    /// entries whose render chunk is not culled (`k()`), *total* as the
-    /// whole tracked-section array, and appends the dispatcher's
-    /// `pC/pU/aB` pending-compile/upload/arena counts (`gia.a()`).
-    #[derive(Clone, Copy, Debug, Default)]
-    pub struct F3SectionStats {
-        /// Sections the composed pass will draw — tracked minus culled.
-        pub rendered: usize,
-        /// Every section tracked in the view area.
-        pub total: usize,
-        /// Sections the CPU cull marked invisible this frame.
-        pub culled: usize,
-        /// Lifetime Hi-Z depth-test culls.
-        pub hiz_culled: u64,
-        /// Lifetime sub-pixel fast-reject culls.
-        pub subpixel_culled: u64,
-        /// Mesh jobs in flight (submitted minus completed).
-        pub mesh_jobs_pending: u64,
-        /// Section uploads awaiting budget admission.
-        pub pending_uploads: usize,
-        /// Upload admissions the budget deferred, cumulative.
-        pub deferred_uploads: u64,
-        /// Mesh worker threads (`aB` analogue: live mesh capacity).
-        pub mesh_workers: u32,
     }
 
     /// Snapshot the section/culling counters behind the F3 `C:` line.
