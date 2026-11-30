@@ -4876,6 +4876,9 @@ mod redstone_tests {
     #[test]
     #[cfg(megu_vanilla_data)]
     fn block_entity_flag_agrees_with_pinned_facts_per_state() {
+        if !crate::block_registry::block_entity_facts_test_ready() {
+            return;
+        }
         let _guard = crate::world_guard();
         let reg = breg().unwrap();
         let facts = crate::block_registry::block_entity_facts()

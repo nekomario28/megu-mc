@@ -3509,6 +3509,20 @@ pub(crate) fn breg() -> Option<&'static BReg> {
 // the chunk packet, the redstone `hasBlockEntity` predicate and any per-change
 // `block_entity_data` packet all read it here instead of keeping their own
 // lists.
+//
+// The artifact is a generated local output (`.gitignore` keeps
+// `assets/**/*_1211*` out of the index), so the loader's absent/damaged path is
+// a supported state: it logs the file and the generator once and every consumer
+// answers its registry default, never a panic and never a silent drop.
+
+/// The generator recorded in the artifact header. A file from another producer
+/// is not read as data.
+const BLOCK_ENTITY_FACTS_GENERATOR: &str = "tools/block_entity_facts_from_jar.py";
+const BLOCK_ENTITY_FACTS_EXTRACTOR_VERSION: f64 = 1.0;
+/// The 1.21.1 server jar every row was measured from, the same digest
+/// `tools/vanilla_java.py` pins.
+const BLOCK_ENTITY_FACTS_JAR_SHA1: &str = "59353fb40c36d304f2035d51e7d6e6baa98dc05c";
+const BLOCK_ENTITY_FACTS_MINECRAFT: &str = "1.21.1";
 
 /// The loaded `block_entity_facts` pack file.
 pub(crate) struct BlockEntityFacts {
@@ -3567,62 +3581,135 @@ fn b64_decode(s: &str) -> Option<Vec<u8>> {
 }
 
 fn load_block_entity_facts(paths: &VersionAssetPaths) -> Option<BlockEntityFacts> {
-    let doc = jparse(&std::fs::read(&paths.block_entity_facts).ok()?)?;
-    let mut types = Vec::new();
-    for t in jarr(&doc, "types")? {
-        match t {
-            J::Str(s) => types.push(s.clone()),
-            _ => return None,
+    let path = &paths.block_entity_facts;
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            // A generated local input, not a committed pack file: an absent one
+            // is a checkout/regeneration problem, so name the file and the tool
+            // instead of dropping every block entity silently. The fallbacks
+            // are listed because they are observable answers, not vanilla ones.
+            eprintln!(
+                "megu-server: block entity facts: {}: {error} (run `python3 {} \
+                 --write`); chunk block-entity rows, 0x07 block-entity updates and the \
+                 piston hasBlockEntity predicate fall back to their registry defaults",
+                path.display(),
+                BLOCK_ENTITY_FACTS_GENERATOR,
+            );
+            return None;
+        }
+    };
+    match parse_block_entity_facts(&bytes) {
+        Ok(facts) => Some(facts),
+        Err(error) => {
+            eprintln!(
+                "megu-server: block entity facts: {}: {error}; chunk block-entity rows, \
+                 0x07 block-entity updates and the piston hasBlockEntity predicate fall \
+                 back to their registry defaults",
+                path.display(),
+            );
+            None
         }
     }
+}
+
+/// The header the loader accepts and one entry per state whose block has a
+/// block entity. A document from another generator or another jar is refused:
+/// the state ids and `getUpdateTag` bytes are only meaningful for the pinned
+/// build.
+fn parse_block_entity_facts(bytes: &[u8]) -> Result<BlockEntityFacts, String> {
+    let doc = jparse(bytes).ok_or("not a JSON document")?;
+    if jnum(&doc, "extractor_version") != Some(BLOCK_ENTITY_FACTS_EXTRACTOR_VERSION) {
+        return Err(format!(
+            "extractor_version {:?} != {BLOCK_ENTITY_FACTS_EXTRACTOR_VERSION}",
+            jnum(&doc, "extractor_version")
+        ));
+    }
+    if jstr(&doc, "extractor").as_deref() != Some(BLOCK_ENTITY_FACTS_GENERATOR) {
+        return Err(format!(
+            "extractor {:?} != {BLOCK_ENTITY_FACTS_GENERATOR}",
+            jstr(&doc, "extractor")
+        ));
+    }
+    if jstr(&doc, "minecraft").as_deref() != Some(BLOCK_ENTITY_FACTS_MINECRAFT) {
+        return Err(format!(
+            "minecraft {:?} != {BLOCK_ENTITY_FACTS_MINECRAFT}",
+            jstr(&doc, "minecraft")
+        ));
+    }
+    if jstr(&doc, "jar_sha1").as_deref() != Some(BLOCK_ENTITY_FACTS_JAR_SHA1) {
+        return Err("jar_sha1 is not the pinned 1.21.1 server jar".to_string());
+    }
+    let mut types = Vec::new();
+    for t in jarr(&doc, "types").ok_or("no types array")? {
+        match t {
+            J::Str(s) => types.push(s.clone()),
+            _ => return Err("types carries a non-string entry".to_string()),
+        }
+    }
+    if types.is_empty() {
+        return Err("types is empty".to_string());
+    }
     let mut tags = Vec::new();
-    for t in jarr(&doc, "tags")? {
-        tags.push(b64_decode(match t {
+    for t in jarr(&doc, "tags").ok_or("no tags array")? {
+        let text = match t {
             J::Str(s) => s,
-            _ => return None,
-        })?);
+            _ => return Err("tags carries a non-string entry".to_string()),
+        };
+        tags.push(b64_decode(text).ok_or("tags carries invalid base64")?);
     }
     let mut max_state = 0usize;
-    let state_obj = match js(&doc, "states")? {
-        J::Obj(entries) => {
+    let state_obj = match js(&doc, "states") {
+        Some(J::Obj(entries)) => {
             for (k, _) in entries {
-                max_state = max_state.max(k.parse::<usize>().ok()?);
+                let sid = k
+                    .parse::<usize>()
+                    .map_err(|_| format!("state key {k:?} is not a state id"))?;
+                max_state = max_state.max(sid);
             }
             entries
         }
-        _ => return None,
+        _ => return Err("states is not an object".to_string()),
     };
     let mut states = vec![0u32; max_state + 1];
     for (k, v) in state_obj {
-        let sid = k.parse::<usize>().ok()?;
-        let pair = v.as_arr()?;
+        let sid = k
+            .parse::<usize>()
+            .map_err(|_| format!("state key {k:?} is not a state id"))?;
+        let pair = v
+            .as_arr()
+            .ok_or_else(|| format!("state {sid} is not a (type, tag) pair"))?;
         if pair.len() != 2 {
-            return None;
+            return Err(format!("state {sid} is not a (type, tag) pair"));
         }
         let type_id = pair[0].num();
         let tag_idx = pair[1].num();
         if !(type_id >= 0.0
-            && type_id < 256.0
+            && type_id < types.len() as f64
             && tag_idx >= -1.0
             && tag_idx < tags.len() as f64)
         {
-            return None;
+            return Err(format!(
+                "state {sid} names type {type_id} of {} or tag {tag_idx} of {}",
+                types.len(),
+                tags.len()
+            ));
         }
         // `tag_idx + 1` keeps the empty-compound marker at slot 0; a bare
         // `as u32` cast would saturate -1 to 0 and alias tag table entry 0.
         states[sid] = (((type_id as u32) + 1) << 8) | ((tag_idx + 1.0) as u32);
     }
     let mut blocks = Vec::new();
-    for b in jarr(&doc, "blocks")? {
+    for b in jarr(&doc, "blocks").ok_or("no blocks array")? {
         match b {
             J::Str(s) => blocks.push(s.clone()),
-            _ => return None,
+            _ => return Err("blocks carries a non-string entry".to_string()),
         }
     }
     if !blocks.windows(2).all(|w| w[0] <= w[1]) {
-        return None;
+        return Err("blocks is not sorted, so membership lookup is wrong".to_string());
     }
-    Some(BlockEntityFacts {
+    Ok(BlockEntityFacts {
         types,
         tags,
         states,
@@ -3635,12 +3722,37 @@ static BLOCK_ENTITY_FACTS: std::sync::OnceLock<Option<BlockEntityFacts>> =
 
 /// The pinned `BlockEntityType` facts for this version pack, `None` when the
 /// pack does not carry `block_entity_facts` (same degradation contract as
-/// `breg()`).
+/// `breg()`; the loader logged the file and the generator once).
 pub(crate) fn block_entity_facts() -> Option<&'static BlockEntityFacts> {
     BLOCK_ENTITY_FACTS
         .get_or_init(|| load_block_entity_facts(&VersionAssetPaths::resolve()))
         .as_ref()
 }
+
+/// Test hook: `true` when the pinned artifact loaded, `false` (with one line
+/// naming the generator) when this checkout has no generated data. Tests that
+/// assert vanilla block-entity rows read the artifact through the production
+/// loader, so they skip instead of failing in a checkout that carries the
+/// committed pack but has not run this extractor.
+#[cfg(test)]
+pub(crate) fn block_entity_facts_test_ready() -> bool {
+    if block_entity_facts().is_some() {
+        return true;
+    }
+    eprintln!(
+        "skipping a block-entity-facts assertion: run `python3 {} --write` to generate \
+         the pinned artifact",
+        BLOCK_ENTITY_FACTS_GENERATOR
+    );
+    false
+}
+
+/// The probe is only reachable from `#[cfg(megu_vanilla_data)]` tests, so a
+/// test build without the committed pack would otherwise report it as dead
+/// code. One signature pin, the same idiom the loader-only entry points above
+/// use, keeps the build warning-free in every configuration.
+#[cfg(test)]
+const _: fn() -> bool = block_entity_facts_test_ready;
 
 impl BlockEntityFacts {
     /// The `BLOCK_ENTITY_TYPE` wire id and `getUpdateTag` bytes a fresh block
@@ -3751,12 +3863,57 @@ mod tag_tests {
 
 #[cfg(test)]
 mod block_entity_facts_tests {
+    /// A minimal provenance-valid document, used to prove the loader's header
+    /// check without the generated artifact: two types, one tag, two states.
+    fn fixture() -> String {
+        r#"{"extractor":"tools/block_entity_facts_from_jar.py",
+            "extractor_version":1,"jar_sha1":
+            "59353fb40c36d304f2035d51e7d6e6baa98dc05c","minecraft":"1.21.1",
+            "types":["minecraft:chest","minecraft:sign"],
+            "tags":["CgA="],
+            "states":{"3":[0,-1],"9":[1,0]},
+            "blocks":["chest","oak_sign"]}"#
+            .to_string()
+    }
+
+    /// The header is what makes the table data: a document from another
+    /// generator or another jar must not be read as the pinned build's rows.
+    #[test]
+    fn facts_loader_rejects_a_document_from_another_jar_or_generator() {
+        let facts = super::parse_block_entity_facts(fixture().as_bytes())
+            .expect("fixture parses");
+        assert_eq!(facts.type_id_of("minecraft:sign"), Some(1));
+        assert_eq!(facts.state_entry(3), Some((0, None)));
+        assert_eq!(facts.state_entry(9), Some((1, Some(&[10, 0][..]))));
+        assert!(facts.state_entry(4).is_none(), "state without a row");
+        assert!(facts.block_has_block_entity("oak_sign"));
+        assert!(!facts.block_has_block_entity("sign"));
+
+        for edited in [
+            fixture().replace(
+                "59353fb40c36d304f2035d51e7d6e6baa98dc05c",
+                "0000000000000000000000000000000000000000",
+            ),
+            fixture().replace("tools/block_entity_facts_from_jar.py", "hand-written"),
+            // A type index past the registry is a broken row, not type 0.
+            fixture().replace("\"9\":[1,0]", "\"9\":[2,0]"),
+        ] {
+            assert!(
+                super::parse_block_entity_facts(edited.as_bytes()).is_err(),
+                "accepted a document the pinned jar did not produce: {edited}"
+            );
+        }
+    }
+
     /// The `BLOCK_ENTITY_TYPE` wire ids the oracle anchored against the ids
     /// other lanes already spelled by hand, plus the fresh-entity
     /// `getUpdateTag` shapes `ClientboundLevelChunkPacketData` writes.
     #[test]
     #[cfg(megu_vanilla_data)]
     fn facts_pin_registry_ids_membership_and_update_tags() {
+        if !super::block_entity_facts_test_ready() {
+            return;
+        }
         let facts = super::block_entity_facts().expect("block entity facts");
         let reg = super::breg().expect("registry");
         for (name, id) in [
@@ -3860,9 +4017,18 @@ mod version_asset_tests {
             &paths.multiface_support,
             &paths.template_solid,
             &paths.map_colors,
-            &paths.block_entity_facts,
         ] {
             assert!(path.is_file(), "bundled pack missing {}", path.display());
+        }
+        // `block_entity_facts` is a generated local output like the behaviour
+        // facts, not a committed pack file: the resolver still names its path,
+        // and only a checkout that ran the extractor can claim the file.
+        if super::block_entity_facts_test_ready() {
+            assert!(
+                paths.block_entity_facts.is_file(),
+                "bundled pack missing {}",
+                paths.block_entity_facts.display()
+            );
         }
     }
 

@@ -697,6 +697,11 @@ fn edited_block_entity_blocks_ride_the_chunk_packet() {
     if crate::test_support::isolated_world_test() {
         return;
     }
+    // The type ids and update tags are the generated artifact's, so a checkout
+    // that has not run the extractor skips instead of failing.
+    if !crate::block_registry::block_entity_facts_test_ready() {
+        return;
+    }
     let _guard = WORLD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _g = crate::worldgen::lock_gen_for_tests();
     assert!(worldgen::init(0, crate::name_to_state));
@@ -734,6 +739,10 @@ fn worldgen_chunk_packet_lists_every_be_bearing_state() {
     }
     let _guard = WORLD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _g = crate::worldgen::lock_gen_for_tests();
+    // The per-state rows this asserts are the generated artifact's.
+    if !crate::block_registry::block_entity_facts_test_ready() {
+        return;
+    }
     // The audit's seed and evidence chunk, plus its neighbours so a sculk-free
     // (6,-2) cannot silently pass.
     assert!(worldgen::init(12345, crate::name_to_state));
