@@ -754,6 +754,7 @@ impl FirstPersonViewmodelPass {
         device: &wgpu::Device,
         target_format: wgpu::TextureFormat,
         depth_format: wgpu::TextureFormat,
+        pipeline_cache: Option<&wgpu::PipelineCache>,
     ) -> Self {
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("first-person-viewmodel-layout"),
@@ -844,7 +845,7 @@ impl FirstPersonViewmodelPass {
                 })],
             }),
             multiview_mask: None,
-            cache: None,
+            cache: pipeline_cache,
         });
         Self::with_pipeline(device, pipeline, bind_group_layout)
     }
@@ -3194,6 +3195,7 @@ mod tests {
             &ctx.device,
             wgpu::TextureFormat::Rgba8UnormSrgb,
             wgpu::TextureFormat::Depth32Float,
+            ctx.pipeline_cache(),
         );
         let arm = bare_arm();
         let held = FirstPersonViewmodel {

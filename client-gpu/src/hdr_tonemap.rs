@@ -795,7 +795,11 @@ pub struct HdrPostPipeline {
 impl HdrPostPipeline {
     /// Build the pipeline for [`HDR_INPUT_FORMAT`] -> [`HDR_OUTPUT_FORMAT`].
     /// Pyramid textures are allocated lazily on the first [`Self::apply`].
-    pub fn new(device: &wgpu::Device, config: HdrTonemapConfig) -> Self {
+    pub fn new(
+        device: &wgpu::Device,
+        config: HdrTonemapConfig,
+        pipeline_cache: Option<&wgpu::PipelineCache>,
+    ) -> Self {
         let config = config.normalized();
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -893,7 +897,7 @@ impl HdrPostPipeline {
                     })],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: pipeline_cache,
             })
         };
         let down_pipeline = make_render_pipeline(
@@ -970,7 +974,7 @@ impl HdrPostPipeline {
                 module: &histogram_module,
                 entry_point: Some("histogram_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                cache: None,
+                cache: pipeline_cache,
             });
 
         // 64-byte uniform buffers cover the largest block (48 bytes).

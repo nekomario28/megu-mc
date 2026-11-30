@@ -469,7 +469,7 @@ fn v4_gpu_compute_hiz_and_section_cull_execute_on_real_gpu_zero_false_negatives(
         },
     );
 
-    let mut culler = GpuHizCuller::new(device, W, H);
+    let mut culler = GpuHizCuller::new(device, W, H, None);
     let src_view = src.create_view(&wgpu::TextureViewDescriptor::default());
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("hiz-build"),

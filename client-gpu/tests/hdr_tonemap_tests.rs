@@ -443,6 +443,7 @@ fn agx_and_aces_compress_hdr_skylight_without_clipping() {
         let mut pipeline = HdrPostPipeline::new(
             &ctx.device,
             pinned_exposure_config(mode, 0.0),
+            ctx.pipeline_cache(),
         );
         let output = srgb_output_texture(&ctx.device, w, h);
         let output_view = output.create_view(&wgpu::TextureViewDescriptor::default());
@@ -526,6 +527,7 @@ fn dual_kawase_bloom_halos_bright_pixels_only() {
         let mut pipeline = HdrPostPipeline::new(
             &ctx.device,
             pinned_exposure_config(TonemapMode::Agx, bloom_intensity),
+            ctx.pipeline_cache(),
         );
         let output = srgb_output_texture(&ctx.device, w, h);
         let output_view = output.create_view(&wgpu::TextureViewDescriptor::default());
@@ -604,7 +606,8 @@ fn vanilla_bypass_passes_pixels_through_untouched() {
             ..pinned_exposure_config(TonemapMode::Agx, 0.5)
         },
     ] {
-        let mut pipeline = HdrPostPipeline::new(&ctx.device, config);
+        let mut pipeline =
+            HdrPostPipeline::new(&ctx.device, config, ctx.pipeline_cache());
         let output = srgb_output_texture(&ctx.device, w, h);
         let output_view = output.create_view(&wgpu::TextureViewDescriptor::default());
         pipeline
@@ -645,6 +648,7 @@ fn apply_rejects_zero_sized_targets() {
     let mut pipeline = HdrPostPipeline::new(
         &ctx.device,
         pinned_exposure_config(TonemapMode::VanillaBypass, 0.0),
+        ctx.pipeline_cache(),
     );
     let tex = srgb_output_texture(&ctx.device, 8, 8);
     let view = tex.create_view(&wgpu::TextureViewDescriptor::default());

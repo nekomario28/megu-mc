@@ -572,7 +572,7 @@ impl Probe {
 
     fn with_format(format: wgpu::TextureFormat) -> Option<Self> {
         let ctx = gpu_device_for_test(RenderBackendPreference::Auto)?;
-        let pass = EntityOverlayPass::new(&ctx.device, &ctx.queue, format);
+        let pass = EntityOverlayPass::new(&ctx.device, &ctx.queue, format, ctx.pipeline_cache());
         let target = offscreen(&ctx.device, format);
         let depth = depth_target(&ctx.device);
         Some(Self {

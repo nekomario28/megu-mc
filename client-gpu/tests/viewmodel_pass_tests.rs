@@ -450,6 +450,7 @@ fn glint_options_reach_the_viewmodel_pass() {
         &ctx.device,
         wgpu::TextureFormat::Rgba8UnormSrgb,
         wgpu::TextureFormat::Depth32Float,
+        ctx.pipeline_cache(),
     );
     assert_eq!(
         pass.glint_options(),
@@ -496,6 +497,7 @@ fn pass_encodes_visible_pixels_on_real_headless_gpu_when_available() {
         &ctx.device,
         wgpu::TextureFormat::Rgba8Unorm,
         wgpu::TextureFormat::Depth32Float,
+        ctx.pipeline_cache(),
     );
     assert_eq!(pass.vertex_capacity(), VIEWMODEL_MAX_VERTICES);
     assert_eq!(pass.index_capacity(), VIEWMODEL_MAX_INDICES);

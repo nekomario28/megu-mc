@@ -1065,6 +1065,7 @@ impl PostChainRuntime {
         width: u32,
         height: u32,
         format: wgpu::TextureFormat,
+        pipeline_cache: Option<&wgpu::PipelineCache>,
     ) -> Result<Self, PostChainError> {
         if width == 0 || height == 0 {
             return Err(PostChainError::Malformed {
@@ -1127,7 +1128,10 @@ impl PostChainRuntime {
 
         let mut kinds = BTreeMap::new();
         for kind in kinds_used {
-            kinds.insert(kind, create_kind_resources(device, format, kind)?);
+            kinds.insert(
+                kind,
+                create_kind_resources(device, format, kind, pipeline_cache)?,
+            );
         }
 
         let size = [width as f32, height as f32];
@@ -1412,6 +1416,7 @@ fn create_kind_resources(
     device: &wgpu::Device,
     format: wgpu::TextureFormat,
     kind: PassKind,
+    pipeline_cache: Option<&wgpu::PipelineCache>,
 ) -> Result<KindResources, PostChainError> {
     let dual_texture = kind.has_aux_sampler();
     let mut entries = vec![
@@ -1500,7 +1505,7 @@ fn create_kind_resources(
             })],
         }),
         multiview_mask: None,
-        cache: None,
+        cache: pipeline_cache,
     });
     Ok(KindResources { pipeline, layout })
 }

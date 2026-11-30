@@ -12073,21 +12073,37 @@ impl GpuRenderer {
         let gpu_paradigm = profile.gpu_paradigm;
         let sky = SkyGpu::new(&ctx, target_format);
         let visual_assets = VanillaWorldAssets::fallback();
-        let viewmodel_pass =
-            FirstPersonViewmodelPass::new(&ctx.device, target_format, DEPTH_FORMAT);
-        let crack_overlay_pass = BlockBreakCrackPass::new(&ctx.device, target_format, DEPTH_FORMAT);
-        let panorama_pass = TitlePanoramaPass::new(&ctx.device, &ctx.queue, target_format);
+        let viewmodel_pass = FirstPersonViewmodelPass::new(
+            &ctx.device,
+            target_format,
+            DEPTH_FORMAT,
+            ctx.pipeline_cache(),
+        );
+        let crack_overlay_pass = BlockBreakCrackPass::new(
+            &ctx.device,
+            target_format,
+            DEPTH_FORMAT,
+            ctx.pipeline_cache(),
+        );
+        let panorama_pass = TitlePanoramaPass::new(
+            &ctx.device,
+            &ctx.queue,
+            target_format,
+            ctx.pipeline_cache(),
+        );
         let celestial_weather_pass = TexturedCelestialWeatherPass::new(
             &ctx.device,
             &ctx.queue,
             target_format,
             &visual_assets,
+            ctx.pipeline_cache(),
         );
         let textured_overlay_pass = TexturedGameplayOverlayPass::new(
             &ctx.device,
             &ctx.queue,
             target_format,
             &visual_assets,
+            ctx.pipeline_cache(),
         );
         let entity_fallback =
             upload_color_texture(&ctx, "entity-texture-fallback-white", 1, 1, &[255; 4]);
@@ -12103,12 +12119,14 @@ impl GpuRenderer {
             &ctx.device,
             &ctx.queue,
             target_format,
+            ctx.pipeline_cache(),
         );
         let entity_fx_pass = crate::entity_fx_pass::EntityFxPass::new(
             &ctx.device,
             &ctx.queue,
             target_format,
             &composite.lightmap_view,
+            ctx.pipeline_cache(),
         );
         Self {
             ctx,
@@ -12915,12 +12933,14 @@ impl GpuRenderer {
             &self.ctx.queue,
             self.target_format,
             assets,
+            self.ctx.pipeline_cache(),
         );
         self.textured_overlay_pass = TexturedGameplayOverlayPass::new(
             &self.ctx.device,
             &self.ctx.queue,
             self.target_format,
             assets,
+            self.ctx.pipeline_cache(),
         );
         if let Some(glint) = assets
             .misc_overlays
@@ -16337,7 +16357,12 @@ impl GpuRenderer {
             .as_ref()
             .is_some_and(|hiz| hiz.resolution() != (width, height));
         if stale || self.gpu_hiz.is_none() {
-            self.gpu_hiz = Some(GpuHizCuller::new(&self.ctx.device, width, height));
+            self.gpu_hiz = Some(GpuHizCuller::new(
+                &self.ctx.device,
+                width,
+                height,
+                self.ctx.pipeline_cache(),
+            ));
         }
         self.gpu_hiz.as_mut().expect("gpu hiz created")
     }
@@ -18013,6 +18038,7 @@ impl GpuRenderer {
                 &self.ctx.device,
                 OFFSCREEN_FORMAT,
                 adapter_is_software_fallback(self.ctx.report.device_type),
+                self.ctx.pipeline_cache(),
             ));
         }
     }
@@ -18040,6 +18066,7 @@ impl GpuRenderer {
                     width.max(1),
                     height.max(1),
                     OFFSCREEN_FORMAT,
+                    self.ctx.pipeline_cache(),
                 )
             });
         match built {
@@ -18063,8 +18090,11 @@ impl GpuRenderer {
     /// called while [`Self::visual_style`] is `MeguNatural`.
     fn ensure_megu_natual_stages(&mut self, width: u32, height: u32) {
         if self.hdr_pipeline.is_none() {
-            self.hdr_pipeline =
-                Some(HdrPostPipeline::new(&self.ctx.device, HdrTonemapConfig::default()));
+            self.hdr_pipeline = Some(HdrPostPipeline::new(
+                &self.ctx.device,
+                HdrTonemapConfig::default(),
+                self.ctx.pipeline_cache(),
+            ));
         }
         let size = (width.max(1), height.max(1));
         if self.volumetric_size != size {
@@ -18073,6 +18103,7 @@ impl GpuRenderer {
                 size.0,
                 size.1,
                 HDR_INPUT_FORMAT,
+                self.ctx.pipeline_cache(),
             ));
             self.volumetric_size = size;
         }

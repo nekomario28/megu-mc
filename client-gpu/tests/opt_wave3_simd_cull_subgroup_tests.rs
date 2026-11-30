@@ -685,7 +685,7 @@ fn gpu_hiz_culler_picks_subgroup_pipeline_from_device_features() {
     };
     let device = &ctx.device;
     let has_subgroup = device.features().contains(wgpu::Features::SUBGROUP);
-    let culler = GpuHizCuller::new(device, 64, 64);
+    let culler = GpuHizCuller::new(device, 64, 64, ctx.pipeline_cache());
     assert_eq!(
         culler.subgroup_cull_active(),
         has_subgroup,

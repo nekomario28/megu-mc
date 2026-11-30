@@ -472,7 +472,12 @@ impl GpuHizCuller {
     /// Allocate the `width`x`height` `R32Float` pyramid and compile both
     /// compute pipelines. `width`/`height` should match the depth source
     /// for mip 0 to be a faithful copy.
-    pub fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
+    pub fn new(
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        pipeline_cache: Option<&wgpu::PipelineCache>,
+    ) -> Self {
         let max_dim = width.max(height).max(1);
         let mip_count = 32 - max_dim.leading_zeros();
         let pyramid = device.create_texture(&wgpu::TextureDescriptor {
@@ -655,7 +660,7 @@ impl GpuHizCuller {
                 module,
                 entry_point: Some(ep),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                cache: None,
+                cache: pipeline_cache,
             })
         };
         let depth_to_mip0 = pipeline(&depth_src_layout, &build_module, "cs_depth_to_mip0");

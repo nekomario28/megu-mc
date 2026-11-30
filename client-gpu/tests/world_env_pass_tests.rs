@@ -121,9 +121,20 @@ fn gpu_passes_construct_and_encode_without_validation_errors() {
 
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let assets = VanillaWorldAssets::fallback();
-    let environment_pass =
-        TexturedCelestialWeatherPass::new(&ctx.device, &ctx.queue, format, &assets);
-    let overlay_pass = TexturedGameplayOverlayPass::new(&ctx.device, &ctx.queue, format, &assets);
+    let environment_pass = TexturedCelestialWeatherPass::new(
+        &ctx.device,
+        &ctx.queue,
+        format,
+        &assets,
+        ctx.pipeline_cache(),
+    );
+    let overlay_pass = TexturedGameplayOverlayPass::new(
+        &ctx.device,
+        &ctx.queue,
+        format,
+        &assets,
+        ctx.pipeline_cache(),
+    );
     let color = ctx.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("world-env-test-color"),
         size: wgpu::Extent3d {

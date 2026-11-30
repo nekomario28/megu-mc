@@ -2691,6 +2691,7 @@ impl VolumetricLightPass {
         width: u32,
         height: u32,
         target_format: wgpu::TextureFormat,
+        pipeline_cache: Option<&wgpu::PipelineCache>,
     ) -> Self {
         let half_width = (width.max(1) + 1) / 2;
         let half_height = (height.max(1) + 1) / 2;
@@ -2760,7 +2761,7 @@ impl VolumetricLightPass {
                 module: &raymarch_module,
                 entry_point: Some("cs_volumetric"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                cache: None,
+                cache: pipeline_cache,
             });
 
         let upsample_layout =
@@ -2851,7 +2852,7 @@ impl VolumetricLightPass {
                     })],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: pipeline_cache,
             });
 
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
@@ -3587,6 +3588,7 @@ mod tests {
             128,
             64,
             wgpu::TextureFormat::Rgba16Float,
+            ctx.pipeline_cache(),
         );
         assert_eq!(pass.half_size(), (64, 32));
         let scatter = pass.scatter_texture();
@@ -3600,6 +3602,7 @@ mod tests {
             3,
             1,
             wgpu::TextureFormat::Rgba16Float,
+            ctx.pipeline_cache(),
         );
         assert_eq!(odd.half_size(), (2, 1));
         assert_eq!(odd.scatter_texture().width(), 2);

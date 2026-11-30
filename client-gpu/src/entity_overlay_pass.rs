@@ -681,6 +681,7 @@ impl EntityOverlayPass {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         target_format: wgpu::TextureFormat,
+        pipeline_cache: Option<&wgpu::PipelineCache>,
     ) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("entity-overlay-layout"),
@@ -763,7 +764,7 @@ impl EntityOverlayPass {
                     })],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: pipeline_cache,
             })
         });
         let uniforms = EntityOverlayUniforms::default();

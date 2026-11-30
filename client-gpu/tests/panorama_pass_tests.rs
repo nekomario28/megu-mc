@@ -203,7 +203,12 @@ fn gpu_constructor_upload_and_encode_smoke() {
         skip_without_gpu("panorama GPU smoke test: no wgpu adapter");
         return;
     };
-    let mut pass = TitlePanoramaPass::new(&ctx.device, &ctx.queue, OFFSCREEN_FORMAT);
+    let mut pass = TitlePanoramaPass::new(
+        &ctx.device,
+        &ctx.queue,
+        OFFSCREEN_FORMAT,
+        ctx.pipeline_cache(),
+    );
     assert!(!pass.has_panorama());
     assert_eq!(pass.face_size(), 1);
 

@@ -348,6 +348,7 @@ impl EntityFxPass {
         queue: &wgpu::Queue,
         target_format: wgpu::TextureFormat,
         lightmap_view: &wgpu::TextureView,
+        pipeline_cache: Option<&wgpu::PipelineCache>,
     ) -> Self {
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("entity-fx-layout"),
@@ -454,7 +455,7 @@ impl EntityFxPass {
                 })],
             }),
             multiview_mask: None,
-            cache: None,
+            cache: pipeline_cache,
         });
         let lit_pipelines = EntityFxLitLane::ALL.map(|lane| {
             let (blend, depth_write, depth_compare, cull) = lane.pipeline_state();
@@ -494,7 +495,7 @@ impl EntityFxPass {
                     })],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: pipeline_cache,
             })
         });
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {

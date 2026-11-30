@@ -745,6 +745,7 @@ fn create_environment_pipeline(
     target_format: wgpu::TextureFormat,
     blend: wgpu::BlendState,
     label: &str,
+    pipeline_cache: Option<&wgpu::PipelineCache>,
 ) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(label),
@@ -779,7 +780,7 @@ fn create_environment_pipeline(
         }),
         multisample: wgpu::MultisampleState::default(),
         multiview_mask: None,
-        cache: None,
+        cache: pipeline_cache,
     })
 }
 
@@ -1318,6 +1319,7 @@ impl TexturedCelestialWeatherPass {
         queue: &wgpu::Queue,
         target_format: wgpu::TextureFormat,
         assets: &VanillaWorldAssets,
+        pipeline_cache: Option<&wgpu::PipelineCache>,
     ) -> Self {
         let environment_textures = [
             (VanillaEnvTexture::Sun, "world-env-sun", [255, 210, 70, 255]),
@@ -1435,6 +1437,7 @@ impl TexturedCelestialWeatherPass {
             target_format,
             standard_alpha_blend(),
             "world-env-alpha-pipeline",
+            pipeline_cache,
         );
         let additive_pipeline = create_environment_pipeline(
             device,
@@ -1443,6 +1446,7 @@ impl TexturedCelestialWeatherPass {
             target_format,
             additive_celestial_blend(),
             "world-env-additive-pipeline",
+            pipeline_cache,
         );
         Self {
             queue: queue.clone(),
@@ -1612,6 +1616,7 @@ impl TexturedGameplayOverlayPass {
         queue: &wgpu::Queue,
         target_format: wgpu::TextureFormat,
         assets: &VanillaWorldAssets,
+        pipeline_cache: Option<&wgpu::PipelineCache>,
     ) -> Self {
         let overlay_textures = [
             (
@@ -1717,7 +1722,7 @@ impl TexturedGameplayOverlayPass {
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
-            cache: None,
+            cache: pipeline_cache,
         });
         Self {
             queue: queue.clone(),

@@ -430,7 +430,7 @@ fn menu_blur_blurs_step_edge_and_radius_zero_passes_through() {
     let input = rgba_texture(&ctx.device, &ctx.queue, "menu-blur-input", w, h, &frame);
 
     for software in [false, true] {
-        let mut blur = MenuBlur::new(&ctx.device, PROBE_FORMAT, software);
+        let mut blur = MenuBlur::new(&ctx.device, PROBE_FORMAT, software, ctx.pipeline_cache());
         blur.set_blurriness(4.0);
         assert!(blur.is_active());
         let expected_radius = if software { 2.0 } else { 4.0 };
@@ -491,7 +491,7 @@ fn menu_blur_blurs_step_edge_and_radius_zero_passes_through() {
     }
 
     // Radius 0: passthrough — the output is the input frame, byte for byte.
-    let mut passthrough = MenuBlur::new(&ctx.device, PROBE_FORMAT, false);
+    let mut passthrough = MenuBlur::new(&ctx.device, PROBE_FORMAT, false, ctx.pipeline_cache());
     passthrough.set_blurriness(0.0);
     assert!(!passthrough.is_active());
     assert!(!blur_active(0.0, false));
@@ -594,6 +594,7 @@ fn entity_outline_chain_glows_mask_border_on_gpu() {
         w,
         h,
         PROBE_FORMAT,
+        ctx.pipeline_cache(),
     )
     .expect("entity_outline runtime builds");
     assert_eq!(runtime.pass_count(), 4);
@@ -673,6 +674,7 @@ fn invert_chain_runs_on_gpu() {
         w,
         h,
         PROBE_FORMAT,
+        ctx.pipeline_cache(),
     )
     .expect("invert runtime builds");
     let output = runtime

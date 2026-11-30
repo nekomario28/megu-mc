@@ -759,6 +759,7 @@ impl BlockBreakCrackPass {
         device: &wgpu::Device,
         target_format: wgpu::TextureFormat,
         depth_format: wgpu::TextureFormat,
+        pipeline_cache: Option<&wgpu::PipelineCache>,
     ) -> Self {
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("block-break-crack-uniforms"),
@@ -866,7 +867,7 @@ impl BlockBreakCrackPass {
                 })],
             }),
             multiview_mask: None,
-            cache: None,
+            cache: pipeline_cache,
         });
 
         Self {

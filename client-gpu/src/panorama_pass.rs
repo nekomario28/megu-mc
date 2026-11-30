@@ -357,6 +357,7 @@ impl TitlePanoramaPass {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         target_format: wgpu::TextureFormat,
+        pipeline_cache: Option<&wgpu::PipelineCache>,
     ) -> Self {
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("title-panorama-bind-group-layout"),
@@ -431,7 +432,7 @@ impl TitlePanoramaPass {
                 })],
             }),
             multiview_mask: None,
-            cache: None,
+            cache: pipeline_cache,
         });
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("title-panorama-uniform"),

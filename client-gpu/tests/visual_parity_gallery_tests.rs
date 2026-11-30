@@ -841,7 +841,7 @@ fn run_hdr_gallery(
         hdr_enabled: true,
         ..HdrTonemapConfig::default()
     };
-    let mut pipeline = HdrPostPipeline::new(device, config);
+    let mut pipeline = HdrPostPipeline::new(device, config, None);
     let output = srgb_output(device, "gallery-hdr-output");
     let output_view = output.create_view(&wgpu::TextureViewDescriptor::default());
     // dt=0.5s per step: exponential adaptation converges within a few
@@ -1016,7 +1016,7 @@ fn gallery_03_megu_natural_cave_skylight_hdr_volumetric() {
         ..base_frame
     };
 
-    let pass = VolumetricLightPass::new(device, SKY_W, SKY_H, TextureFormat::Rgba16Float);
+    let pass = VolumetricLightPass::new(device, SKY_W, SKY_H, TextureFormat::Rgba16Float, None);
     let compare_sampler = device.create_sampler(&shadow_compare_sampler());
 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1327,7 +1327,7 @@ fn gallery_04_menu_blur_and_entity_outline_postchain() {
 
     let mut blurred_out = None;
     for (label, blurriness) in [("gallery-blur-5", 5.0f32), ("gallery-blur-0", 0.0f32)] {
-        let mut blur = MenuBlur::new(device, PROBE_FORMAT, software);
+        let mut blur = MenuBlur::new(device, PROBE_FORMAT, software, None);
         blur.set_blurriness(blurriness);
         let expected_radius = if software {
             blurriness * 0.5
@@ -1413,8 +1413,9 @@ fn gallery_04_menu_blur_and_entity_outline_postchain() {
     let spec = PostChainSpec::parse("entity_outline", VANILLA_ENTITY_OUTLINE_POST_JSON)
         .expect("entity_outline parses");
     let programs = ProgramSpec::vanilla_defaults();
-    let runtime = PostChainRuntime::new(device, queue, &spec, &programs, ow, oh, PROBE_FORMAT)
-        .expect("entity_outline runtime builds");
+    let runtime =
+        PostChainRuntime::new(device, queue, &spec, &programs, ow, oh, PROBE_FORMAT, None)
+            .expect("entity_outline runtime builds");
     assert_eq!(runtime.pass_count(), 4);
     assert_eq!(runtime.last_outtarget(), "final");
     let outline = runtime

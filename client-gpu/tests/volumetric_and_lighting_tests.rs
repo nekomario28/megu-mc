@@ -410,7 +410,7 @@ fn gpu_cave_skylight_aperture_shaft_vs_solid_roof() {
     const H: u32 = 64;
     const SMAP: u32 = 64;
 
-    let pass = VolumetricLightPass::new(device, W, H, wgpu::TextureFormat::Rgba16Float);
+    let pass = VolumetricLightPass::new(device, W, H, wgpu::TextureFormat::Rgba16Float, None);
     assert_eq!(pass.half_size(), (W / 2, H / 2));
 
     // --- Synthetic CSM -------------------------------------------------

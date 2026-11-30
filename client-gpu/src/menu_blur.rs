@@ -106,6 +106,7 @@ impl MenuBlur {
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
         software_adapter: bool,
+        pipeline_cache: Option<&wgpu::PipelineCache>,
     ) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("menu-blur-bind-group-layout"),
@@ -171,7 +172,7 @@ impl MenuBlur {
                     })],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: pipeline_cache,
             })
         };
         let blur_pipeline = make_pipeline("menu-blur-box-blur", BOX_BLUR_WGSL);
