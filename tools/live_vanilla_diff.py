@@ -2005,7 +2005,8 @@ class InvariantDiff:
         if missing or extra:
             self.rows.append({"section": section, "field": field,
                               "reference": missing, "candidate": extra,
-                              "reason": "present on one server only"})
+                              "reason": "present in one burst only (the burst"
+                                        " stops at the first level chunk)"})
 
     def compare_presence(self, section, field, reference, candidate):
         """Optional packet: absent on both passes, present on one is a diff."""
@@ -2322,14 +2323,16 @@ def _diff_burst(diff, reference, candidate):
                               candidate_fields.get(name))
 
     # 0x1f op level: vanilla sends the joining player's permission level as
-    # status 24 + level, so the status is the invariant and the entity id is
-    # per-session.
-    reference_status = sorted(item["status"] for item in
-                              reference.get("entity_events") or ())
-    candidate_status = sorted(item["status"] for item in
-                              candidate.get("entity_events") or ())
-    diff.compare("play.burst", "entity_event_status", reference_status,
-                 candidate_status)
+    # status 24 + level, so that status is the invariant. Entity ids are
+    # per-session and every other entity event in the window is mob animation
+    # noise, so only the events addressed to the joining player are compared.
+    def self_statuses(play):
+        self_id = (play.get("login") or {}).get("entity_id")
+        return sorted(item["status"] for item in play.get("entity_events") or ()
+                      if item.get("entity_id") == self_id)
+
+    diff.compare("play.burst", "entity_event_status",
+                 self_statuses(reference), self_statuses(candidate))
 
     # Game events are compared as a sorted set: the same event can be emitted
     # at a different point of the tick.

@@ -1555,6 +1555,7 @@ class DifferentialTest(ServerCase):
         self.assertEqual(len(rows), 1)
         self.assertIn("commands", rows[0]["reference"])
         self.assertEqual(rows[0]["candidate"], [])
+        self.assertIn("burst", rows[0]["reason"])
 
     def test_container_content_difference_is_reported(self):
         broken = mock_spec()
@@ -1594,6 +1595,29 @@ class DifferentialTest(ServerCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["candidate"]["progress"],
                          {"minecraft:test/b": {"c2": False}})
+
+    def test_entity_event_status_ignores_mob_events(self):
+        """Only the joining player's 0x1f status is the op-level invariant."""
+        reference = {"play": {"login": {"entity_id": 11}, "entity_events": [
+            {"entity_id": 11, "status": 28}, {"entity_id": 21, "status": 19}]}}
+        candidate = {"play": {"login": {"entity_id": 99}, "entity_events": [
+            {"entity_id": 99, "status": 28}, {"entity_id": 5, "status": 19}]}}
+        diff = lvd.diff_observations(reference, candidate)
+        self.assertEqual([row for row in diff.rows
+                          if row["field"] == "entity_event_status"], [])
+
+    def test_entity_event_status_reports_an_extra_self_status(self):
+        reference = {"play": {"login": {"entity_id": 11}, "entity_events": [
+            {"entity_id": 11, "status": 28}]}}
+        candidate = {"play": {"login": {"entity_id": 11}, "entity_events": [
+            {"entity_id": 11, "status": 23},
+            {"entity_id": 11, "status": 28}]}}
+        diff = lvd.diff_observations(reference, candidate)
+        rows = [row for row in diff.rows
+                if row["field"] == "entity_event_status"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["reference"], [28])
+        self.assertEqual(rows[0]["candidate"], [23, 28])
 
     def test_entity_metadata_index_difference_is_reported(self):
         broken = mock_spec()
