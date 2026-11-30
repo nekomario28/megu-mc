@@ -1821,6 +1821,17 @@ fn execute_block_data(dim: DimId, (x, y, z): BlockPos) -> Option<ExecTag> {
         .split('[')
         .next()?
         .trim_start_matches("minecraft:");
+    // DEBT (AGENTS.md exception): the vanilla half of this is "the block's block
+    // entity serializes its contents under `Items`", which is
+    // `ContainerHelper.saveAllItems` in the block entity's `saveAdditional`.
+    // `assets/block_behaviour_facts_1211.json` carries `containerSlots` (the `Container`
+    // interface, from which chest/barrel/hopper/dispenser/dropper/furnace/shulker follow)
+    // and the `blockEntityType` id, but neither answers which NBT key the entity writes —
+    // a decorated pot writes `item`, a jukebox `RecordItem`, a campfire `Items` with no
+    // `Container` implementation. The missing extractor is a per-block-entity NBT-key
+    // export (the oracle would run `saveAdditional` on an empty entity and record the
+    // root keys); widening this list to `container_slots > 0` instead would answer
+    // `/data get` for a crafter correctly but for a decorated pot incorrectly.
     matches!(
         name,
         "chest"

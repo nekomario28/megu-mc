@@ -665,8 +665,15 @@ impl<'a, W: RedstoneBlockWorld> RedstoneWorldAdapter<'a, W> {
                 RsAnalogSource::CommandBlock { success_count: 0 }
             }
             "crafter" | "brewing_stand" => return Some(0),
-            "shulker_box" | "chest" | "trapped_chest" | "barrel" | "dispenser" | "dropper"
-            | "hopper" | "furnace" | "blast_furnace" | "smoker" => {
+            // Every remaining `Container` block entity: the size is
+            // `Container.getContainerSize()` from
+            // `assets/block_behaviour_facts_1211.json`, and an empty container reads 0.
+            // The families above are matched first because they keep per-family state
+            // (`last_slot`, `song_output`, `success_count`) a container fill cannot see.
+            _ if block_behaviour_facts()
+                .and_then(|facts| facts.block(path))
+                .is_some_and(|fact| fact.container_slots > 0) =>
+            {
                 RsAnalogSource::Container {
                     slots: Vec::new(),
                     num_slots: 1,

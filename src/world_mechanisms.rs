@@ -35,6 +35,13 @@ fn fluid_washes_away(reg: &crate::block_registry::BReg, state: u32) -> bool {
     // cave plants, vines, carpets, webs and redstone parts. Named explicitly
     // so a state whose collision metadata does not report an empty shape
     // still classifies `Passable` instead of stalling the spring tick.
+    //
+    // DEBT (AGENTS.md exception): the vanilla owner is `FlowingFluid`'s
+    // spread/replace path (`canSpreadTo` + `BlockState.canBeReplaced(Fluid)`), and
+    // the list itself is only half of it — the other half is this file's `Passable`
+    // classification, which is Megu's own vocabulary. The missing extractor is a fluid
+    // sprite/spread oracle that exports "water replaces this state" per state id; no
+    // current artifact carries it and the reachability half cannot be read from one.
     if matches!(
         name,
         "minecraft:vine"
@@ -930,6 +937,13 @@ impl AdvancementDefinition {
     }
 }
 
+// DEBT (AGENTS.md exception): the `requirements` lists below are vanilla advancement
+// JSON (`data/minecraft/advancement/**`), compiled into Rust instead of read from data.
+// `minecraft:adventure/adventuring_time` enumerates every biome and
+// `minecraft:husbandry/balanced_diet` every eatable item, so both are copies of jar
+// datapack content. The missing extractor is an advancement export from the pinned jar
+// (the resource tier `tools/vanilla_world_facts.py` already uses for jar JSON) plus a
+// loader here; no artifact in `assets/` carries advancement criteria today.
 const CORE_ADVANCEMENTS: &[AdvancementDefinition] = &[
     AdvancementDefinition {
         id: "minecraft:story/root",
@@ -6766,6 +6780,14 @@ fn eval_random_ticks(
                 section.chunk_z * 16 + rng.next_int(16) as i32,
             );
             let name = block_name(pos);
+            // DEBT (AGENTS.md exception): the membership is vanilla's
+            // `BlockStateBase.isRandomlyTicking()` (a cached state predicate) narrowed to
+            // the families this evaluator models, and the arm bodies are Megu's own
+            // `RandomTickDispatch` vocabulary rather than a vanilla enum. The missing
+            // extractor is an `isRandomlyTicking` + block-class export of the kind
+            // `tools/block_state_facts_from_jar.py` already runs over `BlockStateBase`;
+            // the name list cannot become data until the dispatch families have a
+            // data-side identity.
             let dispatch = if matches!(
                 name.as_str(),
                 "minecraft:wheat"
@@ -12810,6 +12832,40 @@ impl NoteBlockInstrument {
         }
     }
 
+    /// Every instrument, in vanilla's declaration order. The enum's own members: the
+    /// per-block membership lives in `assets/block_behaviour_facts_1211.json`, this is
+    /// only the name <-> variant codec `state_name` is the other half of.
+    const ALL: [NoteBlockInstrument; 23] = [
+        NoteBlockInstrument::Harp,
+        NoteBlockInstrument::Basedrum,
+        NoteBlockInstrument::Snare,
+        NoteBlockInstrument::Hat,
+        NoteBlockInstrument::Bass,
+        NoteBlockInstrument::Flute,
+        NoteBlockInstrument::Bell,
+        NoteBlockInstrument::Guitar,
+        NoteBlockInstrument::Chime,
+        NoteBlockInstrument::Xylophone,
+        NoteBlockInstrument::IronXylophone,
+        NoteBlockInstrument::CowBell,
+        NoteBlockInstrument::Didgeridoo,
+        NoteBlockInstrument::Bit,
+        NoteBlockInstrument::Banjo,
+        NoteBlockInstrument::Pling,
+        NoteBlockInstrument::Zombie,
+        NoteBlockInstrument::Skeleton,
+        NoteBlockInstrument::Creeper,
+        NoteBlockInstrument::Dragon,
+        NoteBlockInstrument::WitherSkeleton,
+        NoteBlockInstrument::Piglin,
+        NoteBlockInstrument::CustomHead,
+    ];
+
+    /// The inverse of [`Self::state_name`], matching vanilla's serialized enum names.
+    pub(crate) fn from_state_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|instrument| instrument.state_name() == name)
+    }
+
     /// `NoteBlockInstrument.worksAboveNoteBlock()`: head instruments play the
     /// skull's ambient sound from the mob head sitting on the note block; the
     /// note block itself does not play a pitched note for them.
@@ -12834,35 +12890,18 @@ impl NoteBlockInstrument {
     }
 }
 
-/// Vanilla `BlockState.instrument()` for 1.21.1: the per-block `instrument`
-/// flag baked into `Blocks` (`dga`). Blocks not listed resolve to HARP, which
-/// is also what wall heads produce (they never register an instrument).
+/// Vanilla `BlockState.instrument()` for 1.21.1: the per-block `instrument` field
+/// `BlockBehaviour.Properties.instrument(...)` bakes into `Blocks`.
+///
+/// The value is `assets/block_behaviour_facts_1211.json`'s `instrument` column, read from
+/// `BlockStateBase.instrument()` on the pinned jar. The 612 blocks that set one and the
+/// HARP default are the jar's registrations, not a list beside them; wall heads never
+/// register an instrument, so they resolve to HARP the same way.
 pub(crate) fn note_block_instrument_from_below(block_name: &str) -> NoteBlockInstrument {
-    match vanilla_id_path(block_name) {
-            "andesite" | "andesite_slab" | "andesite_stairs" | "andesite_wall" | "basalt" | "bedrock" | "black_concrete" | "black_glazed_terracotta" | "black_terracotta" | "blackstone" | "blackstone_slab" | "blackstone_stairs" | "blackstone_wall" | "blast_furnace" | "blue_concrete" | "blue_glazed_terracotta" | "blue_terracotta" | "brain_coral_block" | "brick_slab" | "brick_stairs" | "brick_wall" | "bricks" | "brown_concrete" | "brown_glazed_terracotta" | "brown_terracotta" | "bubble_coral_block" | "calcite" | "chiseled_deepslate" | "chiseled_nether_bricks" | "chiseled_polished_blackstone" | "chiseled_quartz_block" | "chiseled_red_sandstone" | "chiseled_sandstone" | "chiseled_stone_bricks" | "chiseled_tuff" | "chiseled_tuff_bricks" | "coal_block" | "coal_ore" | "cobbled_deepslate" | "cobbled_deepslate_slab" | "cobbled_deepslate_stairs" | "cobbled_deepslate_wall" | "cobblestone" | "cobblestone_slab" | "cobblestone_stairs" | "cobblestone_wall" | "copper_ore" | "cracked_deepslate_bricks" | "cracked_deepslate_tiles" | "cracked_nether_bricks" | "cracked_polished_blackstone_bricks" | "cracked_stone_bricks" | "crimson_nylium" | "crying_obsidian" | "cut_red_sandstone" | "cut_red_sandstone_slab" | "cut_sandstone" | "cut_sandstone_slab" | "cyan_concrete" | "cyan_glazed_terracotta" | "cyan_terracotta" | "dark_prismarine" | "dark_prismarine_slab" | "dark_prismarine_stairs" | "dead_brain_coral" | "dead_brain_coral_block" | "dead_brain_coral_fan" | "dead_brain_coral_wall_fan" | "dead_bubble_coral" | "dead_bubble_coral_block" | "dead_bubble_coral_fan" | "dead_bubble_coral_wall_fan" | "dead_fire_coral" | "dead_fire_coral_block" | "dead_fire_coral_fan" | "dead_fire_coral_wall_fan" | "dead_horn_coral" | "dead_horn_coral_block" | "dead_horn_coral_fan" | "dead_horn_coral_wall_fan" | "dead_tube_coral" | "dead_tube_coral_block" | "dead_tube_coral_fan" | "dead_tube_coral_wall_fan" | "deepslate" | "deepslate_brick_slab" | "deepslate_brick_stairs" | "deepslate_brick_wall" | "deepslate_bricks" | "deepslate_coal_ore" | "deepslate_copper_ore" | "deepslate_diamond_ore" | "deepslate_emerald_ore" | "deepslate_gold_ore" | "deepslate_iron_ore" | "deepslate_lapis_ore" | "deepslate_redstone_ore" | "deepslate_tile_slab" | "deepslate_tile_stairs" | "deepslate_tile_wall" | "deepslate_tiles" | "diamond_ore" | "diorite" | "diorite_slab" | "diorite_stairs" | "diorite_wall" | "dispenser" | "dripstone_block" | "dropper" | "emerald_ore" | "enchanting_table" | "end_portal_frame" | "end_stone" | "end_stone_brick_slab" | "end_stone_brick_stairs" | "end_stone_brick_wall" | "end_stone_bricks" | "ender_chest" | "fire_coral_block" | "furnace" | "gilded_blackstone" | "gold_ore" | "granite" | "granite_slab" | "granite_stairs" | "granite_wall" | "gray_concrete" | "gray_glazed_terracotta" | "gray_terracotta" | "green_concrete" | "green_glazed_terracotta" | "green_terracotta" | "horn_coral_block" | "iron_ore" | "lapis_ore" | "light_blue_concrete" | "light_blue_glazed_terracotta" | "light_blue_terracotta" | "light_gray_concrete" | "light_gray_glazed_terracotta" | "light_gray_terracotta" | "lime_concrete" | "lime_glazed_terracotta" | "lime_terracotta" | "magenta_concrete" | "magenta_glazed_terracotta" | "magenta_terracotta" | "magma_block" | "mossy_cobblestone" | "mossy_cobblestone_slab" | "mossy_cobblestone_stairs" | "mossy_cobblestone_wall" | "mossy_stone_brick_slab" | "mossy_stone_brick_stairs" | "mossy_stone_brick_wall" | "mossy_stone_bricks" | "mud_brick_slab" | "mud_brick_stairs" | "mud_brick_wall" | "mud_bricks" | "nether_brick_fence" | "nether_brick_slab" | "nether_brick_stairs" | "nether_brick_wall" | "nether_bricks" | "nether_gold_ore" | "nether_quartz_ore" | "netherrack" | "observer" | "obsidian" | "orange_concrete" | "orange_glazed_terracotta" | "orange_terracotta" | "petrified_oak_slab" | "pink_concrete" | "pink_glazed_terracotta" | "pink_terracotta" | "pointed_dripstone" | "polished_andesite" | "polished_andesite_slab" | "polished_andesite_stairs" | "polished_basalt" | "polished_blackstone" | "polished_blackstone_brick_slab" | "polished_blackstone_brick_stairs" | "polished_blackstone_brick_wall" | "polished_blackstone_bricks" | "polished_blackstone_pressure_plate" | "polished_blackstone_slab" | "polished_blackstone_stairs" | "polished_blackstone_wall" | "polished_deepslate" | "polished_deepslate_slab" | "polished_deepslate_stairs" | "polished_deepslate_wall" | "polished_diorite" | "polished_diorite_slab" | "polished_diorite_stairs" | "polished_granite" | "polished_granite_slab" | "polished_granite_stairs" | "polished_tuff" | "polished_tuff_slab" | "polished_tuff_stairs" | "polished_tuff_wall" | "prismarine" | "prismarine_brick_slab" | "prismarine_brick_stairs" | "prismarine_bricks" | "prismarine_slab" | "prismarine_stairs" | "prismarine_wall" | "purple_concrete" | "purple_glazed_terracotta" | "purple_terracotta" | "purpur_block" | "purpur_pillar" | "purpur_slab" | "purpur_stairs" | "quartz_block" | "quartz_bricks" | "quartz_pillar" | "quartz_slab" | "quartz_stairs" | "raw_copper_block" | "raw_gold_block" | "raw_iron_block" | "red_concrete" | "red_glazed_terracotta" | "red_nether_brick_slab" | "red_nether_brick_stairs" | "red_nether_brick_wall" | "red_nether_bricks" | "red_sandstone" | "red_sandstone_slab" | "red_sandstone_stairs" | "red_sandstone_wall" | "red_terracotta" | "redstone_ore" | "reinforced_deepslate" | "respawn_anchor" | "sandstone" | "sandstone_slab" | "sandstone_stairs" | "sandstone_wall" | "smoker" | "smooth_basalt" | "smooth_quartz" | "smooth_quartz_slab" | "smooth_quartz_stairs" | "smooth_red_sandstone" | "smooth_red_sandstone_slab" | "smooth_red_sandstone_stairs" | "smooth_sandstone" | "smooth_sandstone_slab" | "smooth_sandstone_stairs" | "smooth_stone" | "smooth_stone_slab" | "spawner" | "stone" | "stone_brick_slab" | "stone_brick_stairs" | "stone_brick_wall" | "stone_bricks" | "stone_pressure_plate" | "stone_slab" | "stone_stairs" | "stonecutter" | "terracotta" | "trial_spawner" | "tube_coral_block" | "tuff" | "tuff_brick_slab" | "tuff_brick_stairs" | "tuff_brick_wall" | "tuff_bricks" | "tuff_slab" | "tuff_stairs" | "tuff_wall" | "vault" | "warped_nylium" | "white_concrete" | "white_glazed_terracotta" | "white_terracotta" | "yellow_concrete" | "yellow_glazed_terracotta" | "yellow_terracotta" => NoteBlockInstrument::Basedrum,
-            "acacia_door" | "acacia_fence" | "acacia_fence_gate" | "acacia_hanging_sign" | "acacia_log" | "acacia_planks" | "acacia_pressure_plate" | "acacia_sign" | "acacia_slab" | "acacia_stairs" | "acacia_trapdoor" | "acacia_wall_hanging_sign" | "acacia_wall_sign" | "acacia_wood" | "bamboo_block" | "bamboo_door" | "bamboo_fence" | "bamboo_fence_gate" | "bamboo_hanging_sign" | "bamboo_mosaic" | "bamboo_mosaic_slab" | "bamboo_mosaic_stairs" | "bamboo_planks" | "bamboo_pressure_plate" | "bamboo_sign" | "bamboo_slab" | "bamboo_stairs" | "bamboo_trapdoor" | "bamboo_wall_hanging_sign" | "bamboo_wall_sign" | "barrel" | "bee_nest" | "beehive" | "birch_door" | "birch_fence" | "birch_fence_gate" | "birch_hanging_sign" | "birch_log" | "birch_planks" | "birch_pressure_plate" | "birch_sign" | "birch_slab" | "birch_stairs" | "birch_trapdoor" | "birch_wall_hanging_sign" | "birch_wall_sign" | "birch_wood" | "black_banner" | "black_wall_banner" | "blue_banner" | "blue_wall_banner" | "bookshelf" | "brown_banner" | "brown_mushroom_block" | "brown_wall_banner" | "campfire" | "cartography_table" | "cherry_door" | "cherry_fence" | "cherry_fence_gate" | "cherry_hanging_sign" | "cherry_log" | "cherry_planks" | "cherry_pressure_plate" | "cherry_sign" | "cherry_slab" | "cherry_stairs" | "cherry_trapdoor" | "cherry_wall_hanging_sign" | "cherry_wall_sign" | "cherry_wood" | "chest" | "chiseled_bookshelf" | "composter" | "crafting_table" | "crimson_door" | "crimson_fence" | "crimson_fence_gate" | "crimson_hanging_sign" | "crimson_hyphae" | "crimson_planks" | "crimson_pressure_plate" | "crimson_sign" | "crimson_slab" | "crimson_stairs" | "crimson_stem" | "crimson_trapdoor" | "crimson_wall_hanging_sign" | "crimson_wall_sign" | "cyan_banner" | "cyan_wall_banner" | "dark_oak_door" | "dark_oak_fence" | "dark_oak_fence_gate" | "dark_oak_hanging_sign" | "dark_oak_log" | "dark_oak_planks" | "dark_oak_pressure_plate" | "dark_oak_sign" | "dark_oak_slab" | "dark_oak_stairs" | "dark_oak_trapdoor" | "dark_oak_wall_hanging_sign" | "dark_oak_wall_sign" | "dark_oak_wood" | "daylight_detector" | "fletching_table" | "gray_banner" | "gray_wall_banner" | "green_banner" | "green_wall_banner" | "jukebox" | "jungle_door" | "jungle_fence" | "jungle_fence_gate" | "jungle_hanging_sign" | "jungle_log" | "jungle_planks" | "jungle_pressure_plate" | "jungle_sign" | "jungle_slab" | "jungle_stairs" | "jungle_trapdoor" | "jungle_wall_hanging_sign" | "jungle_wall_sign" | "jungle_wood" | "lectern" | "light_blue_banner" | "light_blue_wall_banner" | "light_gray_banner" | "light_gray_wall_banner" | "lime_banner" | "lime_wall_banner" | "loom" | "magenta_banner" | "magenta_wall_banner" | "mangrove_door" | "mangrove_fence" | "mangrove_fence_gate" | "mangrove_hanging_sign" | "mangrove_log" | "mangrove_planks" | "mangrove_pressure_plate" | "mangrove_roots" | "mangrove_sign" | "mangrove_slab" | "mangrove_stairs" | "mangrove_trapdoor" | "mangrove_wall_hanging_sign" | "mangrove_wall_sign" | "mangrove_wood" | "mushroom_stem" | "note_block" | "oak_door" | "oak_fence" | "oak_fence_gate" | "oak_hanging_sign" | "oak_log" | "oak_planks" | "oak_pressure_plate" | "oak_sign" | "oak_slab" | "oak_stairs" | "oak_trapdoor" | "oak_wall_hanging_sign" | "oak_wall_sign" | "oak_wood" | "orange_banner" | "orange_wall_banner" | "pink_banner" | "pink_wall_banner" | "purple_banner" | "purple_wall_banner" | "red_banner" | "red_mushroom_block" | "red_wall_banner" | "smithing_table" | "soul_campfire" | "spruce_door" | "spruce_fence" | "spruce_fence_gate" | "spruce_hanging_sign" | "spruce_log" | "spruce_planks" | "spruce_pressure_plate" | "spruce_sign" | "spruce_slab" | "spruce_stairs" | "spruce_trapdoor" | "spruce_wall_hanging_sign" | "spruce_wall_sign" | "spruce_wood" | "stripped_acacia_log" | "stripped_acacia_wood" | "stripped_bamboo_block" | "stripped_birch_log" | "stripped_birch_wood" | "stripped_cherry_log" | "stripped_cherry_wood" | "stripped_crimson_hyphae" | "stripped_crimson_stem" | "stripped_dark_oak_log" | "stripped_dark_oak_wood" | "stripped_jungle_log" | "stripped_jungle_wood" | "stripped_mangrove_log" | "stripped_mangrove_wood" | "stripped_oak_log" | "stripped_oak_wood" | "stripped_spruce_log" | "stripped_spruce_wood" | "stripped_warped_hyphae" | "stripped_warped_stem" | "trapped_chest" | "warped_door" | "warped_fence" | "warped_fence_gate" | "warped_hanging_sign" | "warped_hyphae" | "warped_planks" | "warped_pressure_plate" | "warped_sign" | "warped_slab" | "warped_stairs" | "warped_stem" | "warped_trapdoor" | "warped_wall_hanging_sign" | "warped_wall_sign" | "white_banner" | "white_wall_banner" | "yellow_banner" | "yellow_wall_banner" => NoteBlockInstrument::Bass,
-            "black_concrete_powder" | "blue_concrete_powder" | "brown_concrete_powder" | "cyan_concrete_powder" | "gravel" | "gray_concrete_powder" | "green_concrete_powder" | "heavy_core" | "light_blue_concrete_powder" | "light_gray_concrete_powder" | "lime_concrete_powder" | "magenta_concrete_powder" | "orange_concrete_powder" | "pink_concrete_powder" | "purple_concrete_powder" | "red_concrete_powder" | "red_sand" | "sand" | "suspicious_gravel" | "suspicious_sand" | "white_concrete_powder" | "yellow_concrete_powder" => NoteBlockInstrument::Snare,
-            "beacon" | "black_stained_glass" | "black_stained_glass_pane" | "blue_stained_glass" | "blue_stained_glass_pane" | "brown_stained_glass" | "brown_stained_glass_pane" | "conduit" | "cyan_stained_glass" | "cyan_stained_glass_pane" | "glass" | "glass_pane" | "gray_stained_glass" | "gray_stained_glass_pane" | "green_stained_glass" | "green_stained_glass_pane" | "light_blue_stained_glass" | "light_blue_stained_glass_pane" | "light_gray_stained_glass" | "light_gray_stained_glass_pane" | "lime_stained_glass" | "lime_stained_glass_pane" | "magenta_stained_glass" | "magenta_stained_glass_pane" | "orange_stained_glass" | "orange_stained_glass_pane" | "pink_stained_glass" | "pink_stained_glass_pane" | "purple_stained_glass" | "purple_stained_glass_pane" | "red_stained_glass" | "red_stained_glass_pane" | "sea_lantern" | "tinted_glass" | "white_stained_glass" | "white_stained_glass_pane" | "yellow_stained_glass" | "yellow_stained_glass_pane" => NoteBlockInstrument::Hat,
-            "black_wool" | "blue_wool" | "brown_wool" | "cyan_wool" | "gray_wool" | "green_wool" | "light_blue_wool" | "light_gray_wool" | "lime_wool" | "magenta_wool" | "orange_wool" | "pink_wool" | "purple_wool" | "red_wool" | "white_wool" | "yellow_wool" => NoteBlockInstrument::Guitar,
-            "clay" => NoteBlockInstrument::Flute,
-            "gold_block" => NoteBlockInstrument::Bell,
-            "packed_ice" => NoteBlockInstrument::Chime,
-            "bone_block" => NoteBlockInstrument::Xylophone,
-            "iron_block" => NoteBlockInstrument::IronXylophone,
-            "soul_sand" => NoteBlockInstrument::CowBell,
-            "pumpkin" => NoteBlockInstrument::Didgeridoo,
-            "emerald_block" => NoteBlockInstrument::Bit,
-            "hay_block" => NoteBlockInstrument::Banjo,
-            "glowstone" => NoteBlockInstrument::Pling,
-            "zombie_head" => NoteBlockInstrument::Zombie,
-            "skeleton_skull" => NoteBlockInstrument::Skeleton,
-            "creeper_head" => NoteBlockInstrument::Creeper,
-            "dragon_head" => NoteBlockInstrument::Dragon,
-            "wither_skeleton_skull" => NoteBlockInstrument::WitherSkeleton,
-            "piglin_head" => NoteBlockInstrument::Piglin,
-            "player_head" => NoteBlockInstrument::CustomHead,
-        _ => NoteBlockInstrument::Harp,
-    }
+    block_behaviour_facts()
+        .and_then(|facts| facts.block(vanilla_id_path(block_name)))
+        .and_then(|fact| NoteBlockInstrument::from_state_name(fact.instrument))
+        .unwrap_or(NoteBlockInstrument::Harp)
 }
 
 /// Vanilla `NoteBlock.updateNoteBlockState` (`dlh.b`): a mob head directly
@@ -13231,17 +13270,15 @@ pub(crate) fn cauldron_extinguish(state: CauldronState) -> CauldronState {
     }
 }
 
-/// Vanilla `ComposterBlock.COMPOSTABLES` (1.21.1 `dhj` clinit): the item ->
-/// chance table. Returns None for non-compostable items.
+/// Vanilla `ComposterBlock.COMPOSTABLES` (1.21.1 `dhj` clinit): the item -> chance
+/// table, read from `assets/block_behaviour_facts_1211.json`'s `composterChance`
+/// column. `None` means the item is not compostable.
 pub(crate) fn composter_chance(item_name: &str) -> Option<f64> {
-    match vanilla_id_path(item_name) {
-        "acacia_leaves" | "acacia_sapling" | "azalea_leaves" | "beetroot_seeds" | "birch_leaves" | "birch_sapling" | "cherry_leaves" | "cherry_sapling" | "dark_oak_leaves" | "dark_oak_sapling" | "dried_kelp" | "glow_berries" | "hanging_roots" | "jungle_leaves" | "jungle_sapling" | "kelp" | "mangrove_leaves" | "mangrove_propagule" | "mangrove_roots" | "melon_seeds" | "moss_carpet" | "oak_leaves" | "oak_sapling" | "pink_petals" | "pitcher_pod" | "pumpkin_seeds" | "seagrass" | "short_grass" | "small_dripleaf" | "spruce_leaves" | "spruce_sapling" | "sweet_berries" | "torchflower_seeds" | "wheat_seeds" => Some(0.3),
-        "cactus" | "dried_kelp_block" | "flowering_azalea_leaves" | "glow_lichen" | "melon_slice" | "nether_sprouts" | "sugar_cane" | "tall_grass" | "twisting_vines" | "vine" | "weeping_vines" => Some(0.5),
-        "allium" | "apple" | "azalea" | "azure_bluet" | "beetroot" | "big_dripleaf" | "blue_orchid" | "brown_mushroom" | "carrot" | "carved_pumpkin" | "cocoa_beans" | "cornflower" | "crimson_fungus" | "crimson_roots" | "dandelion" | "fern" | "large_fern" | "lilac" | "lily_of_the_valley" | "lily_pad" | "melon" | "moss_block" | "mushroom_stem" | "nether_wart" | "orange_tulip" | "oxeye_daisy" | "peony" | "pink_tulip" | "poppy" | "potato" | "pumpkin" | "red_mushroom" | "red_tulip" | "rose_bush" | "sea_pickle" | "shroomlight" | "spore_blossom" | "sunflower" | "warped_fungus" | "warped_roots" | "wheat" | "white_tulip" | "wither_rose" => Some(0.65),
-        "baked_potato" | "bread" | "brown_mushroom_block" | "cookie" | "flowering_azalea" | "hay_block" | "nether_wart_block" | "pitcher_plant" | "red_mushroom_block" | "torchflower" | "warped_wart_block" => Some(0.85),
-        "cake" | "pumpkin_pie" => Some(1.0),
-        _ => None,
-    }
+    Some(f64::from(
+        block_behaviour_facts()?
+            .item(vanilla_id_path(item_name))?
+            .composter_chance?,
+    ))
 }
 
 /// Result of a composter insert attempt (`dhj` use path).
@@ -13528,6 +13565,9 @@ mod vanilla_blocks_tests {
 
     #[test]
     fn vanilla_blocks_note_instrument_table() {
+        if !crate::block_behaviour_facts_test_ready() {
+            return;
+        }
         use NoteBlockInstrument::*;
         assert_eq!(note_block_instrument_from_below("minecraft:stone"), Basedrum);
         assert_eq!(note_block_instrument_from_below("minecraft:netherrack"), Basedrum);
@@ -13577,6 +13617,9 @@ mod vanilla_blocks_tests {
 
     #[test]
     fn vanilla_blocks_note_update_instrument_prefers_head_above() {
+        if !crate::block_behaviour_facts_test_ready() {
+            return;
+        }
         use NoteBlockInstrument::*;
         assert_eq!(
             note_block_update_instrument("minecraft:creeper_head", "minecraft:oak_log"),
@@ -13903,6 +13946,9 @@ mod vanilla_blocks_tests {
 
     #[test]
     fn vanilla_blocks_composter_chance_table() {
+        if !crate::block_behaviour_facts_test_ready() {
+            return;
+        }
         assert_eq!(composter_chance("minecraft:wheat_seeds"), Some(0.3));
         assert_eq!(composter_chance("minecraft:oak_leaves"), Some(0.3));
         assert_eq!(composter_chance("minecraft:kelp"), Some(0.3));
@@ -13931,6 +13977,9 @@ mod vanilla_blocks_tests {
 
     #[test]
     fn vanilla_blocks_composter_lifecycle_rng_and_comparator() {
+        if !crate::block_behaviour_facts_test_ready() {
+            return;
+        }
         use ComposterInsert::*;
         // Level >= 7 or non-compostable: PASS — the RNG is not advanced for it.
         assert_eq!(composter_insert(7, "minecraft:apple", 0.0), Rejected);

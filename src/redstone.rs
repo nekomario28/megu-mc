@@ -1595,67 +1595,15 @@ fn rs_push_block_of(block: RsBlock) -> RsPushBlock {
     }
 }
 
-/// Vanilla 1.21.1 `PushReaction.DESTROY` blocks, extracted from the
-/// `Blocks` clinit of the official server jar (names without namespace,
-/// sorted for binary search).
-const RS_PUSH_DESTROY_BLOCKS: &[&str] = &[
-    "acacia_door", "acacia_pressure_plate", "acacia_sapling", "allium", "amethyst_cluster",
-    "attached_melon_stem", "attached_pumpkin_stem", "azalea", "azure_bluet", "bamboo",
-    "bamboo_door", "bamboo_pressure_plate", "bamboo_sapling", "beetroots", "bell",
-    "big_dripleaf", "big_dripleaf_stem", "birch_door", "birch_pressure_plate", "birch_sapling",
-    "blue_orchid", "brain_coral", "brain_coral_fan", "brain_coral_wall_fan", "brown_mushroom",
-    "bubble_column", "bubble_coral", "bubble_coral_fan", "bubble_coral_wall_fan",
-    "budding_amethyst", "cactus", "cake", "carrots", "carved_pumpkin", "cave_vines",
-    "cave_vines_plant", "cherry_door", "cherry_leaves", "cherry_pressure_plate",
-    "cherry_sapling", "chorus_flower", "chorus_plant", "cobweb", "cocoa", "comparator",
-    "copper_door", "cornflower", "creeper_head", "creeper_wall_head", "crimson_door",
-    "crimson_fungus", "crimson_pressure_plate", "crimson_roots", "dandelion", "dark_oak_door",
-    "dark_oak_pressure_plate", "dark_oak_sapling", "dead_bush", "decorated_pot", "dragon_egg",
-    "dragon_head", "dragon_wall_head", "fern", "fire", "fire_coral", "fire_coral_fan",
-    "fire_coral_wall_fan", "flowering_azalea", "frogspawn", "glow_lichen", "hanging_roots",
-    "heavy_weighted_pressure_plate", "horn_coral", "horn_coral_fan", "horn_coral_wall_fan",
-    "iron_door", "jack_o_lantern", "jungle_door", "jungle_pressure_plate", "jungle_sapling",
-    "kelp", "kelp_plant", "ladder", "lantern", "large_fern", "lava", "lever",
-    "light_weighted_pressure_plate", "lilac", "lily_of_the_valley", "lily_pad",
-    "mangrove_door", "mangrove_leaves", "mangrove_pressure_plate", "mangrove_propagule",
-    "melon", "melon_stem", "moss_block", "moss_carpet", "nether_sprouts", "nether_wart",
-    "oak_door", "oak_pressure_plate", "oak_sapling", "orange_tulip", "oxeye_daisy", "peony",
-    "piglin_head", "piglin_wall_head", "pink_petals", "pink_tulip", "pitcher_crop",
-    "pitcher_plant", "player_head", "player_wall_head", "pointed_dripstone",
-    "polished_blackstone_pressure_plate", "poppy", "potatoes", "pumpkin", "pumpkin_stem",
-    "red_mushroom", "red_tulip", "redstone_torch", "redstone_wall_torch", "redstone_wire",
-    "repeater", "rose_bush", "scaffolding", "sculk_vein", "sea_pickle", "seagrass",
-    "short_grass", "skeleton_skull", "skeleton_wall_skull", "small_dripleaf", "snow",
-    "soul_fire", "soul_lantern", "soul_torch", "soul_wall_torch", "spore_blossom",
-    "spruce_door", "spruce_pressure_plate", "spruce_sapling", "stone_pressure_plate",
-    "structure_void", "sugar_cane", "sunflower", "suspicious_gravel", "suspicious_sand",
-    "sweet_berry_bush", "tall_grass", "tall_seagrass", "torch", "torchflower",
-    "torchflower_crop", "tripwire", "tripwire_hook", "tube_coral", "tube_coral_fan",
-    "tube_coral_wall_fan", "turtle_egg", "twisting_vines", "twisting_vines_plant", "vine",
-    "wall_torch", "warped_door", "warped_fungus", "warped_pressure_plate", "warped_roots",
-    "water", "weeping_vines", "weeping_vines_plant", "wheat", "white_tulip", "wither_rose",
-    "wither_skeleton_skull", "wither_skeleton_wall_skull", "zombie_head", "zombie_wall_head",
-];
-
-/// `PushReaction.BLOCK`: immovable regardless of hardness or entities.
-const RS_PUSH_BLOCK_BLOCKS: &[&str] = &[
-    "anvil", "barrier", "chipped_anvil", "damaged_anvil", "end_gateway", "end_portal",
-    "grindstone", "lodestone", "moving_piston", "nether_portal", "piston_head",
-];
-
-/// `PushReaction.PUSH_ONLY`: the sixteen colored glazed terracottas, which
-/// only move when pushed along their facing axis.
-const RS_PUSH_ONLY_BLOCKS: &[&str] = &[
-    "black_glazed_terracotta", "blue_glazed_terracotta", "brown_glazed_terracotta",
-    "cyan_glazed_terracotta", "gray_glazed_terracotta", "green_glazed_terracotta",
-    "light_blue_glazed_terracotta", "light_gray_glazed_terracotta", "lime_glazed_terracotta",
-    "magenta_glazed_terracotta", "orange_glazed_terracotta", "pink_glazed_terracotta",
-    "purple_glazed_terracotta", "red_glazed_terracotta", "white_glazed_terracotta",
-    "yellow_glazed_terracotta",
-];
-
 /// Blocks whose class implements `EntityBlock` (`hasBlockEntity`),
 /// extracted from the `BlockEntityType` valid-block sets.
+///
+/// DEBT (AGENTS.md exception): superseded by
+/// `assets/block_behaviour_facts_1211.json`'s `blockEntityType` column — the same
+/// `BlockEntityType` valid-block membership, read from the jar — and
+/// [`rs_push_block_of_name`] now prefers that column. The table stays only as the
+/// artifact-absent fallback; removing it is a one-line delete once the generated
+/// artifact is a hard runtime input.
 const RS_BLOCK_ENTITY_BLOCKS: &[&str] = &[
     "acacia_hanging_sign", "acacia_sign", "acacia_wall_hanging_sign", "acacia_wall_sign",
     "bamboo_hanging_sign", "bamboo_sign", "bamboo_wall_hanging_sign", "bamboo_wall_sign",
@@ -1716,14 +1664,40 @@ fn rs_push_block_of_state(reg: &BReg, state: u32) -> RsPushBlock {
     )
 }
 
-/// The name-level half of [`rs_push_block_of_state`], split out so the vanilla
-/// 1.21.1 classification table is testable without a loaded registry.
-/// `extended` is the raw `extended` property read — only meaningful on
-/// piston bodies, which [`RsPushBlock::piston_base`] gates anyway.
+/// `PushReaction` as `assets/block_behaviour_facts_1211.json` spells it.
+///
+/// The four-state vocabulary is the vanilla enum's own; the membership is the
+/// artifact's (`BlockStateBase.getPistonPushReaction()`), so a block this tree
+/// has never named still gets the answer the jar gives.
+fn rs_push_reaction(fact: Option<&BlockBehaviourFact>) -> RsPushReaction {
+    match fact.map(|fact| fact.push_reaction) {
+        Some("destroy") => RsPushReaction::Destroy,
+        Some("block") => RsPushReaction::Block,
+        Some("push_only") => RsPushReaction::PushOnly,
+        // `NORMAL` and `IGNORE` are both "no reaction" for `isPushable`: vanilla's
+        // switch only names BLOCK/DESTROY/PUSH_ONLY and falls through for both.
+        _ => RsPushReaction::Normal,
+    }
+}
+
+/// The name-level half of [`rs_push_block_of_state`], split out so
+/// `PistonBaseBlock.isPushable` is testable without a loaded registry.
+/// `extended` is the raw `extended` property read — only meaningful on piston
+/// bodies, which [`RsPushBlock::piston_base`] gates anyway.
+///
+/// The `PushReaction` column is `assets/block_behaviour_facts_1211.json`'s. Vanilla
+/// hard-codes the other three inputs in `PistonBaseBlock.isPushable` itself:
+/// `is(Blocks.OBSIDIAN) || is(CRYING_OBSIDIAN) || is(RESPAWN_ANCHOR) ||
+/// is(REINFORCED_DEEPSLATE)` (the `immovable` flag), the piston-body `is()` pair
+/// checked before the reaction switch (`piston_base`), and `isStickyBlock`
+/// (`sticky`). Those are four and two names plus a two-name membership, not a
+/// registry copy, and no oracle exports them yet: the missing extractor is a
+/// `dsv.a` disassembly of its `is()` constants.
 fn rs_push_block_of_name(name: &str, is_air: bool, hardness: f32, extended: bool) -> RsPushBlock {
     // Vanilla hard-codes piston bodies: retracted bases push, extended ones
     // never move and skip the breakability/reaction checks entirely.
     let piston_base = matches!(name, "piston" | "sticky_piston");
+    let fact = block_behaviour_facts().and_then(|facts| facts.block(name));
     RsPushBlock {
         air: is_air,
         immovable: matches!(
@@ -1733,16 +1707,15 @@ fn rs_push_block_of_name(name: &str, is_air: bool, hardness: f32, extended: bool
         unbreakable: hardness < 0.0,
         piston_base,
         extended: piston_base && extended,
-        block_entity: rs_registry_name_in(RS_BLOCK_ENTITY_BLOCKS, name),
-        reaction: if rs_registry_name_in(RS_PUSH_DESTROY_BLOCKS, name) {
-            RsPushReaction::Destroy
-        } else if rs_registry_name_in(RS_PUSH_BLOCK_BLOCKS, name) {
-            RsPushReaction::Block
-        } else if rs_registry_name_in(RS_PUSH_ONLY_BLOCKS, name) {
-            RsPushReaction::PushOnly
-        } else {
-            RsPushReaction::Normal
-        },
+        // `hasBlockEntity` is `block.entityType != null`: the artifact's
+        // `blockEntityType` column is the `BlockEntityType` registry's own valid-block
+        // membership, so this is the jar's answer. The name table stays as the fallback
+        // for a checkout with no generated data.
+        block_entity: fact.map_or_else(
+            || rs_registry_name_in(RS_BLOCK_ENTITY_BLOCKS, name),
+            |fact| fact.block_entity_type.is_some(),
+        ),
+        reaction: rs_push_reaction(fact),
         sticky: match name {
             "slime_block" => RsSticky::Slime,
             "honey_block" => RsSticky::Honey,
@@ -4767,7 +4740,12 @@ mod redstone_tests {
     fn piston_registry_name_classification_matches_vanilla_1211() {
         // P0-1: `PistonBaseBlock.isPushable` over registry names — the jar's
         // `PushReaction`, `hasBlockEntity`, `destroySpeed == -1` and the
-        // slime/honey glue, exactly as 1.21.1 assigns them.
+        // slime/honey glue, exactly as 1.21.1 assigns them. The reaction column is
+        // `assets/block_behaviour_facts_1211.json`'s, so the test reads the production
+        // data path instead of a table beside it.
+        if !crate::block_behaviour_facts_test_ready() {
+            return;
+        }
         let pushable = |name: &str| {
             rs_piston_is_pushable(&rs_push_block_of_name(name, false, 1.5, false), true, true)
         };
@@ -4789,7 +4767,9 @@ mod redstone_tests {
             "snow_block",
             "slime_block",
             "honey_block",
-            // Buttons are `PushReaction.NORMAL` in the jar — they move.
+            // Buttons are `PushReaction.DESTROY` in the jar — `Blocks`' shared button
+            // factory (`dga.a(dtr)`) sets `.a(epj.b)` — so they resolve only while the
+            // forward walk allows destruction, which this call allows.
             "stone_button",
             "oak_button",
         ] {
@@ -4890,6 +4870,22 @@ mod redstone_tests {
             assert_eq!(block.reaction, RsPushReaction::Destroy, "{name}");
             assert!(rs_piston_is_pushable(&block, true, true), "{name} breaks");
             assert!(!rs_piston_is_pushable(&block, false, true), "{name} held");
+        }
+        // The reaction column is the jar's, not a list beside it: a block the retired
+        // tables forgot still answers DESTROY (leaves come from `dga.a(dnm)`, potted
+        // plants from `dga.a(dfy)`), and the piston bodies the table omitted because
+        // `isPushable` short-circuits them still report the `BLOCK` vanilla assigns.
+        for name in ["acacia_leaves", "birch_leaves", "flower_pot", "potted_poppy",
+                     "white_bed", "white_candle", "red_shulker_box"] {
+            let block = rs_push_block_of_name(name, false, 0.5, false);
+            assert_eq!(block.reaction, RsPushReaction::Destroy, "{name}");
+        }
+        for name in ["piston", "sticky_piston"] {
+            assert_eq!(
+                rs_push_block_of_name(name, false, 1.5, false).reaction,
+                RsPushReaction::Block,
+                "{name} is `PushReaction.BLOCK` in the jar; `isPushable` checks the                  piston-body `is()` pair before the reaction switch"
+            );
         }
         // The sixteen glazed terracottas only move along their facing axis.
         let glazed = rs_push_block_of_name("red_glazed_terracotta", false, 1.4, false);

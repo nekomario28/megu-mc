@@ -184,6 +184,15 @@ fn land_pathfindable(reg: &crate::block_registry::BReg, state: u32, name: &str) 
             .and_then(|layers| layers.parse::<u8>().ok())
             .is_some_and(|layers| layers < 5);
     }
+    // DEBT (AGENTS.md exception): the vanilla owner is
+    // `WalkNodeEvaluator.getBlockPathTypeStatic` -> `getPathTypeFromState`, whose LAND
+    // answer is `!state.isCollisionShapeFullBlock(...)` plus the class-specific
+    // overrides this list approximates for the partial shapes the collision table does
+    // not classify. The tags below are real datapack data; the `matches!` names are not,
+    // and no oracle exports "LAND path type" per state. The missing extractor is a
+    // WalkNodeEvaluator oracle (run against a fixed getter like
+    // `tools/block-state-facts-oracle` does) — reading `isPathfindable` alone would
+    // answer the wrong half of the predicate.
     reg.in_tag(state, "minecraft:climbable")
         || reg.in_tag(state, "minecraft:candles")
         || reg.in_tag(state, "minecraft:wool_carpets")
@@ -3174,6 +3183,14 @@ pub fn ai_phantom_can_target_insomniac(time_since_rest: u32) -> bool {
 
 /// Wolf variant selection by 1.21.1 spawn biome. Unlisted biomes produce the
 /// classic pale wolf.
+///
+/// DEBT (AGENTS.md exception): vanilla owns this as the `minecraft:wolf_variant`
+/// biome tags in the jar (`data/minecraft/tags/wolf_variant/{pale,woods,ashen,black,
+/// chestnut,rusty,spotted,striped,snowy}.json`), i.e. one tag per variant naming its
+/// biomes. The missing extractor is a jar tag export loaded through the same tag
+/// machinery `datapack.rs` uses for block tags (`assets/vanilla_world_facts_1211.json`'s
+/// `mob_variants` section lists the variants but not their biome tags), so this table
+/// has a data path only once item/entity tag directories are mounted.
 pub fn ai_wolf_variant_for_biome(biome: &str) -> &'static str {
     match biome.strip_prefix("minecraft:").unwrap_or(biome) {
         "forest" => "minecraft:woods",

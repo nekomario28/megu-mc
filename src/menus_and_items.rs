@@ -1339,6 +1339,13 @@ fn stripped_cooking_result(kind: CookingKind, item: i64) -> Option<CookingResult
         CookingKind::Campfire if smoker => 600,
         _ => return None,
     };
+    // DEBT (AGENTS.md exception): these are the vanilla smelting recipes'
+    // `experience` fields, which the real path reads from the recipe JSON
+    // (`json_smelts`); this table is the stripped fallback for a checkout with no recipe
+    // data. The vanilla owner is `data/minecraft/recipe/*smelting*.json`, and this tree
+    // has no jar recipe export at all — `VANILLA_COOKING_RECIPES` beside this function is
+    // the same debt for the outputs. The missing extractor is a recipe export from the
+    // pinned jar; the fallback should then disappear rather than be regenerated.
     let experience = match input {
         "raw_gold" => 1.0,
         "raw_iron" | "raw_copper" => 0.7,
@@ -5029,48 +5036,19 @@ fn fuel_ticks(item: i64) -> i32 {
     if ns == "minecraft" && fuel_non_flammable_wood(path) {
         return 0;
     }
-    // Exact `Items`/`Blocks` entries, namespace-locked to `minecraft:` — a
-    // modded `other:lava_bucket` is a different item and stays cold.
+    // `AbstractFurnaceBlockEntity.getFuel()`'s single-item entries, namespace-locked to
+    // `minecraft:` — a modded `other:lava_bucket` is a different item and stays cold.
+    // Tag-driven fuel is resolved below from the loaded item tags, exactly like vanilla.
     let exact = if ns == "minecraft" {
-        match path {
-            "lava_bucket" => Some(20_000),
-            "coal_block" => Some(16_000),
-            "blaze_rod" => Some(2_400),
-            "coal" | "charcoal" => Some(1_600),
-            "bow" | "fishing_rod" | "crossbow" => Some(300),
-            "wooden_sword" | "wooden_shovel" | "wooden_hoe" | "wooden_axe"
-            | "wooden_pickaxe" => Some(200),
-            "stick" | "bowl" => Some(100),
-            "dried_kelp_block" => Some(4_001),
-            "bamboo" | "scaffolding" => Some(50),
-            "dead_bush" | "azalea" | "flowering_azalea" => Some(100),
-            "note_block"
-            | "bookshelf"
-            | "chiseled_bookshelf"
-            | "lectern"
-            | "jukebox"
-            | "chest"
-            | "trapped_chest"
-            | "crafting_table"
-            | "daylight_detector"
-            | "ladder"
-            | "loom"
-            | "barrel"
-            | "cartography_table"
-            | "fletching_table"
-            | "smithing_table"
-            | "composter"
-            | "mangrove_roots"
-            | "bamboo_mosaic"
-            | "bamboo_mosaic_stairs" => Some(300),
-            "bamboo_mosaic_slab" => Some(150),
-            _ => None,
-        }
+        block_behaviour_facts()
+            .and_then(|facts| facts.item(path))
+            .map(|fact| fact.burn_ticks)
+            .filter(|ticks| *ticks > 0)
     } else {
         None
     };
     if let Some(ticks) = exact {
-        return server_ticks(ticks) as i32;
+        return server_ticks(ticks as u64) as i32;
     }
     // Tag expansions: real datapack/legacy tag membership first (covers
     // modded members), then the vanilla tag contents as name patterns —
@@ -6620,6 +6598,15 @@ fn dye_color_value_for_item(item: i64) -> Option<megu_core::dye_and_items::DyeCo
 fn dye_color_for_item(item: i64) -> Option<&'static str> {
     dye_color_value_for_item(item).map(|color| color.name())
 }
+// DEBT (AGENTS.md exception): this is the protocol item registry, byte-identical to the
+// tracked generated table `proto/src/data_v767.rs` `V767_ITEMS` (bare spelling) — a copy
+// of data that already exists in the tree. Two structural blockers keep it here:
+// `landing_types.rs` reads `crate::ITEM_NAMES.len()` as the registry size (that file is
+// outside this lane), and the server binary does not depend on `megu_proto`, so the
+// generated table is not reachable from this crate. The fix is a Cargo/layer change
+// (depend on `megu_proto` and read `data_v767::item_name_by_id`) or an item-order column
+// in `assets/block_behaviour_facts_1211.json`; the missing extractor is neither — the
+// data exists — so this is a wiring debt, not a missing oracle.
 static ITEM_NAMES: [&str; 1333] = [
     "air", "stone", "granite", "polished_granite", "diorite", "polished_diorite",
     "andesite", "polished_andesite", "deepslate", "cobbled_deepslate", "polished_deepslate", "calcite",
@@ -9483,6 +9470,14 @@ enum LiveBlockEntity {
     Vault(Vault),
 }
 
+// DEBT (AGENTS.md exception): half of this answers a vanilla fact — the
+// `BlockEntityType` registry's block -> type mapping, which
+// `assets/block_behaviour_facts_1211.json` now carries as `blockEntityType` — and half
+// answers Megu's own question: which block-entity families this module materializes as
+// `LiveBlockEntity` variants (`load` below). A data version of the second half would be a
+// block-entity-type membership list, i.e. the same registry copy in a new place. The
+// missing extractor is nothing here; the missing piece is a data-side identity for the
+// model families, so the vanilla half cannot be separated from the model half today.
 fn live_block_entity_id(name: &str) -> Option<&'static str> {
     let bare = name.strip_prefix("minecraft:").unwrap_or(name);
     Some(match bare {
@@ -12240,6 +12235,13 @@ fn fireworks_data(flight: i64, explosions: &[Vec<u8>]) -> Vec<u8> {
     data
 }
 
+// DEBT (AGENTS.md exception): the vanilla owner is `FlowerBlock.getSuspiciousEffects()`
+// — each flower block's `SuspiciousStewEffects` list of (MobEffect, duration), which
+// `assets/block_behaviour_facts_1211.json` could carry as another blocks column. The
+// missing extractor is that column (the oracle would read the `FlowerBlock` field and
+// resolve the effect holder's registry key); the server then needs a
+// `effects::effect_registry_id(name)` lookup per entry, which exists but is unused here
+// because the artifact has no column to feed it yet.
 fn suspicious_stew_flower_effect(item: i64) -> Option<(i64, i64)> {
     // Vanilla `SuspiciousStewEffects` flower table. Durations are game ticks.
     Some(match item_to_name(item)? {
@@ -13069,22 +13071,28 @@ pub(crate) fn live_comparator_signal_at(dim: DimId, x: i32, y: i32, z: i32) -> O
             .unwrap_or_default();
         return Some(container_analog_output_signal(&slots, 5));
     }
-    let size = match name {
-        "minecraft:chest" | "minecraft:trapped_chest" | "minecraft:barrel" => 27,
-        "minecraft:dispenser" | "minecraft:dropper" => 9,
-        "minecraft:hopper" => 5,
-        "minecraft:furnace" | "minecraft:blast_furnace" | "minecraft:smoker" => {
-            let furnaces = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-            let slots = furnaces
-                .get(&(dim, x, y, z))
-                .map(|f| [&f.input, &f.fuel, &f.output].map(fullness));
-            return Some(container_analog_output_signal(
-                slots.as_ref().map_or(&[], |s| &s[..]),
-                3,
-            ));
-        }
-        _ => return None,
-    };
+    // The furnace family carries a live record, so its fill is read from that record
+    // rather than from an empty container of the wrong size.
+    if matches!(
+        name,
+        "minecraft:furnace" | "minecraft:blast_furnace" | "minecraft:smoker"
+    ) {
+        let furnaces = furnaces().lock().unwrap_or_else(|e| e.into_inner());
+        let slots = furnaces
+            .get(&(dim, x, y, z))
+            .map(|f| [&f.input, &f.fuel, &f.output].map(fullness));
+        return Some(container_analog_output_signal(
+            slots.as_ref().map_or(&[], |s| &s[..]),
+            3,
+        ));
+    }
+    // Every other container's size is `Container.getContainerSize()` of the block
+    // entity vanilla creates, from `assets/block_behaviour_facts_1211.json`; a block
+    // with no `Container` block entity reports 0 and is not a comparator source.
+    let size = usize::from(block_behaviour_facts()?.block(name)?.container_slots);
+    if size == 0 {
+        return None;
+    }
     let chests = chests().lock().unwrap_or_else(|e| e.into_inner());
     let window = chest_window_dim(dim, x, y, z);
     let containers = [Some(window.0), window.1];
@@ -16313,78 +16321,33 @@ fn always_edible(item: i64) -> bool {
     ]
     .contains(&Some(item))
 }
+/// The item's vanilla `FoodProperties`, from
+/// `assets/block_behaviour_facts_1211.json`'s `nutrition`/`saturation` columns. Those
+/// are the `food` component default `Items.<clinit>` installs, so a food this tree
+/// never listed still answers its jar values (and a non-food answers `None`).
+fn food_facts(item: i64) -> Option<&'static ItemBehaviourFact> {
+    block_behaviour_facts()?.item(item_to_name(item)?)
+}
+
 fn sat_value(item: i64) -> f32 {
-    for (n, v) in [
-        ("cooked_beef", 12.8f32),
-        ("cooked_porkchop", 12.8),
-        ("cooked_mutton", 9.6),
-        ("cooked_rabbit", 10.0),
-        ("cooked_chicken", 7.2),
-        ("golden_apple", 9.6),
-        ("enchanted_golden_apple", 9.6),
-        ("bread", 6.0),
-        ("baked_potato", 6.0),
-        ("carrot", 3.6),
-        ("apple", 2.4),
-        ("chorus_fruit", 2.4),
-        ("honey_bottle", 1.2),
-        ("melon_slice", 1.2),
-        ("beef", 1.8),
-        ("porkchop", 1.8),
-        ("mutton", 1.2),
-        ("rabbit", 1.8),
-        ("chicken", 1.2),
-        ("potato", 0.6),
-        ("beetroot", 1.2),
-        ("rotten_flesh", 0.8),
-        ("cookie", 0.4),
-        ("dried_kelp", 0.2),
-    ] {
-        if name_to_item(n) == Some(item) {
-            return v;
-        }
-    }
-    0.0
+    food_facts(item).map_or(0.0, |facts| facts.saturation)
 }
 
 fn food_value(item: i64) -> i32 {
-    for (n, v) in [
-        ("cooked_beef", 8),
-        ("cooked_porkchop", 8),
-        ("cooked_chicken", 6),
-        ("cooked_mutton", 6),
-        ("bread", 5),
-        ("baked_potato", 5),
-        ("cooked_rabbit", 5),
-        ("apple", 4),
-        ("rotten_flesh", 4),
-        ("carrot", 3),
-        ("beef", 3),
-        ("porkchop", 3),
-        ("rabbit", 3),
-        ("mutton", 2),
-        ("melon_slice", 2),
-        ("cookie", 2),
-        ("chicken", 1),
-        ("potato", 1),
-        ("beetroot", 1),
-        ("dried_kelp", 1),
-        ("honey_bottle", 6),
-        ("chorus_fruit", 4),
-        ("golden_apple", 4),
-        ("enchanted_golden_apple", 4),
-    ] {
-        if name_to_item(n) == Some(item) {
-            return v;
-        }
-    }
-    0
+    i32::from(food_facts(item).map_or(0, |facts| facts.nutrition))
 }
 
 fn item_tags() -> &'static Mutex<HashMap<String, Vec<String>>> {
     static T: OnceLock<Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
     T.get_or_init(|| Mutex::new(builtin_item_tags()))
 }
+// DEBT (AGENTS.md exception): the vanilla owner is the jar's
+// `data/minecraft/tags/item/*.json`, which this tree does not extract: block tags are
+// loaded from the mounted datapack (`datapack.rs`), item tags are not, so this table is
+// the fallback the fuel/recipe tag checks read when no pack carries them. The missing
+// extractor is an item-tag export from the pinned jar (resource tier) loaded through the
+// same tag machinery as the block tags; until then a data-driven rewrite would silently
+// turn every vanilla item-tag membership into "not a member".
 fn builtin_item_tags() -> HashMap<String, Vec<String>> {
     [
         (
@@ -27728,5 +27691,70 @@ mod a3_click_type_parity_tests {
         assert_eq!(inventory.get(&40).map(|st| st.1), Some(0));
         assert_eq!(inventory.get(&20).map(|st| st.1), Some(0));
         assert_eq!(menu[0].1, 0);
+    }
+}
+
+/// The item-side vanilla facts this module answers (food, furnace fuel, container
+/// size, analog-output containers) are the pinned artifact's, not tables beside it.
+/// These tests read the production helpers, so a wrong or missing artifact fails them
+/// instead of leaving a stale table silently right.
+#[cfg(test)]
+mod vanilla_behaviour_facts_wiring_tests {
+    use super::*;
+
+    fn item(name: &str) -> i64 {
+        name_to_item(name).unwrap_or_else(|| panic!("unknown item {name}"))
+    }
+
+    #[test]
+    fn food_nutrition_and_saturation_come_from_the_pinned_facts() {
+        if !crate::block_behaviour_facts_test_ready() {
+            return;
+        }
+        // Raw chicken is 2 nutrition / 0.3 modifier in the jar; the retired table
+        // listed 1, so the stack's food component was wrong for it.
+        let chicken = item("chicken");
+        assert_eq!(food_value(chicken), 2);
+        assert!((sat_value(chicken) - 1.2).abs() < 1e-6);
+        let food = stack_food(&(chicken, 1, Vec::new())).expect("chicken is edible");
+        assert_eq!(food.nutrition, 2);
+        // A food the retired table never listed: cooked cod is 5 / 6.0.
+        let cod = item("cooked_cod");
+        assert_eq!(food_value(cod), 5);
+        assert!((sat_value(cod) - 6.0).abs() < 1e-6);
+        assert!(stack_food(&(cod, 1, Vec::new())).is_some());
+        // Non-foods stay non-foods: the artifact has no `food` component for them.
+        assert_eq!(food_value(item("stone")), 0);
+        assert!(stack_food(&(item("stone"), 1, Vec::new())).is_none());
+    }
+
+    #[test]
+    fn furnace_fuel_singles_come_from_the_pinned_facts() {
+        if !crate::block_behaviour_facts_test_ready() {
+            return;
+        }
+        for (name, ticks) in [
+            ("lava_bucket", 20_000),
+            ("coal_block", 16_000),
+            ("blaze_rod", 2_400),
+            ("coal", 1_600),
+            ("charcoal", 1_600),
+            ("stick", 100),
+            ("bowl", 100),
+            ("dried_kelp_block", 4_001),
+            ("bamboo", 50),
+            ("scaffolding", 50),
+            ("dead_bush", 100),
+            ("note_block", 300),
+            ("bamboo_mosaic_slab", 150),
+        ] {
+            assert_eq!(
+                fuel_ticks(item(name)),
+                server_ticks(ticks) as i32,
+                "{name} burn time"
+            );
+        }
+        // A single item the fuel map does not list is cold.
+        assert_eq!(fuel_ticks(item("diamond")), 0);
     }
 }
