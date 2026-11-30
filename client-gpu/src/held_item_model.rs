@@ -299,6 +299,12 @@ pub struct HeldItemModel {
     pub firstperson_right: Option<ItemDisplayTransform>,
     /// `display.firstperson_lefthand` of the chain, if any ancestor sets it.
     pub firstperson_left: Option<ItemDisplayTransform>,
+    /// `display.thirdperson_righthand` of the chain, if any ancestor sets it.
+    pub thirdperson_right: Option<ItemDisplayTransform>,
+    /// `display.thirdperson_lefthand` of the chain, if any ancestor sets it.
+    pub thirdperson_left: Option<ItemDisplayTransform>,
+    /// `display.fixed` of the chain, if any ancestor sets it.
+    pub fixed: Option<ItemDisplayTransform>,
     /// The chain reaches `minecraft:builtin/entity`.
     ///
     /// Vanilla marks these models out of band — `ItemRenderer.render` hands
@@ -338,6 +344,19 @@ impl HeldItemModel {
             self.firstperson_left.or(self.firstperson_right)
         } else {
             self.firstperson_right
+        }
+    }
+
+    /// `display.thirdperson_*` of the chain for one hand.
+    ///
+    /// Same fallback rule as [`Self::display_for_arm`]: vanilla's
+    /// `ItemTransforms` deserializer fills a missing lefthand entry from the
+    /// righthand one and `ItemTransform.apply` does the mirroring.
+    pub fn thirdperson_for_arm(&self, left_arm: bool) -> Option<ItemDisplayTransform> {
+        if left_arm {
+            self.thirdperson_left.or(self.thirdperson_right)
+        } else {
+            self.thirdperson_right
         }
     }
 }
@@ -576,6 +595,13 @@ pub struct ItemModelJson {
     pub firstperson_right: Option<ItemDisplayTransform>,
     /// `display.firstperson_lefthand`.
     pub firstperson_left: Option<ItemDisplayTransform>,
+    /// `display.thirdperson_righthand`.
+    pub thirdperson_right: Option<ItemDisplayTransform>,
+    /// `display.thirdperson_lefthand`.
+    pub thirdperson_left: Option<ItemDisplayTransform>,
+    /// `display.fixed` — the `ItemDisplayContext.FIXED` entry item frames,
+    /// item displays and dropped-item stacks pose with.
+    pub fixed: Option<ItemDisplayTransform>,
 }
 
 /// Union `from`/`to` bounds of a model's elements, in `0..16` pixel units.
@@ -616,6 +642,9 @@ impl ItemModelJson {
             textures: value.get("textures").and_then(texture_map),
             firstperson_right: context("firstperson_righthand"),
             firstperson_left: context("firstperson_lefthand"),
+            thirdperson_right: context("thirdperson_righthand"),
+            thirdperson_left: context("thirdperson_lefthand"),
+            fixed: context("fixed"),
         })
     }
 
@@ -709,6 +738,9 @@ pub fn resolve_model_with_spans(
     let mut textures: BTreeMap<String, String> = BTreeMap::new();
     let mut firstperson_right = None;
     let mut firstperson_left = None;
+    let mut thirdperson_right = None;
+    let mut thirdperson_left = None;
+    let mut fixed = None;
     let mut block_entity_model = false;
     let mut found = false;
     let mut visited: Vec<String> = Vec::new();
@@ -732,6 +764,9 @@ pub fn resolve_model_with_spans(
         }
         firstperson_right = firstperson_right.or(model.firstperson_right);
         firstperson_left = firstperson_left.or(model.firstperson_left);
+        thirdperson_right = thirdperson_right.or(model.thirdperson_right);
+        thirdperson_left = thirdperson_left.or(model.thirdperson_left);
+        fixed = fixed.or(model.fixed);
         match model.parent {
             Some(parent) => {
                 current = qualify(&parent);
@@ -762,6 +797,9 @@ pub fn resolve_model_with_spans(
         side_elements,
         firstperson_right,
         firstperson_left,
+        thirdperson_right,
+        thirdperson_left,
+        fixed,
         block_entity_model,
     })
 }
@@ -1241,6 +1279,52 @@ mod tests {
                 .expect("left display")
                 .rotation_degrees,
             [0.0, 90.0, -25.0]
+        );
+    }
+
+    #[test]
+    fn thirdperson_display_entries_merge_through_the_parent_chain() {
+        // `item/chest`'s real shape: the chest model declares only
+        // `thirdperson_righthand`, `fixed`, and `gui` on top of the
+        // `builtin/entity` ancestor — every other context stays absent so the
+        // chain never invents a pose.
+        let chain = std::collections::BTreeMap::from([
+            (
+                "minecraft:item/chest".to_owned(),
+                model(
+                    r#"{"parent":"builtin/entity","display":{"thirdperson_righthand":{"rotation":[75,315,0],"translation":[0,2.5,0],"scale":[0.375,0.375,0.375]},"fixed":{"rotation":[180,0,0],"translation":[0,0,-16],"scale":[0.5,0.5,0.5]}}}"#,
+                ),
+            ),
+            (
+                "minecraft:item/banner".to_owned(),
+                model(
+                    r#"{"parent":"builtin/entity","display":{"thirdperson_righthand":{"rotation":[90,-90,0],"scale":[0.625,0.625,0.625]},"thirdperson_lefthand":{"rotation":[90,90,0],"scale":[0.625,0.625,0.625]}}}"#,
+                ),
+            ),
+        ]);
+        let resolved = resolve_model("minecraft:item/chest", |id| chain.get(id).cloned())
+            .expect("chain resolves");
+        let right = resolved.thirdperson_for_arm(false).expect("chest right");
+        assert_eq!(right.rotation_degrees, [75.0, 315.0, 0.0]);
+        assert_eq!(right.scale, [0.375, 0.375, 0.375]);
+        // An unset left entry falls back to the right one — the same rule
+        // `ItemTransforms.getTransform` applies for `ItemDisplayContext`.
+        assert_eq!(
+            resolved.thirdperson_for_arm(true).unwrap().rotation_degrees,
+            [75.0, 315.0, 0.0]
+        );
+        let fixed = resolved.fixed.as_ref().expect("chest fixed");
+        assert_eq!(fixed.translation_blocks, [0.0, 2.5 / 16.0, 0.0]);
+
+        let banner = resolve_model("minecraft:item/banner", |id| chain.get(id).cloned())
+            .expect("banner chain resolves");
+        assert_eq!(
+            banner
+                .thirdperson_for_arm(true)
+                .expect("banner left")
+                .rotation_degrees,
+            [90.0, 90.0, 0.0],
+            "an explicit lefthand entry wins over the righthand fallback"
         );
     }
 

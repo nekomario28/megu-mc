@@ -134,6 +134,7 @@ use crate::entity_appearance::{
     EntityAppearanceQuery, EntityEquipmentSlots, EquipmentItem, EntityOverlayKind,
     RuntimeEntityAppearanceAtlas,
 };
+use crate::held_item_model::HeldItemModelIndex;
 use crate::item_visuals_3d::{
     BLOCK_THIRD_PERSON_RIGHT_HAND, SpriteRgba, builtin_entity_mesh, build_winit_window_icon,
     discover_official_builtin_packs, merged_end_credits_lines,
@@ -2928,6 +2929,11 @@ struct LiveEntityRenderCache {
     /// banner, conduit, decorated pot, shulker, skull), posed by
     /// `third_person_held_item_chain` in `stage_live_entity`.
     held_item_meshes: Vec<(ExtrudedMesh, [f32; 3], (u8, u8))>,
+    /// Lazily resolved `display.thirdperson_*` transforms for the items the
+    /// held-item lane stages — the same `HeldItemModelIndex` the first-person
+    /// viewmodel pass uses, kept here so entity staging resolves models
+    /// without borrowing the renderer's pass.
+    held_item_models: HeldItemModelIndex,
 }
 
 impl Default for LiveEntityRenderCache {
@@ -2949,6 +2955,7 @@ impl Default for LiveEntityRenderCache {
             entity_aux_quads: Vec::new(),
             entity_fx_quads: Vec::new(),
             held_item_meshes: Vec::new(),
+            held_item_models: HeldItemModelIndex::new(),
         }
     }
 }
@@ -17424,11 +17431,21 @@ fn stage_entity_held_item(
     let Some(quads) = builtin_entity_mesh(&name) else {
         return;
     };
-    // `ItemDisplayContext.THIRD_PERSON_RIGHT_HAND`: blocks carry the
-    // `BLOCK_THIRD_PERSON_RIGHT_HAND` pose; items keep the model default —
-    // per-item `display.thirdperson_*` transforms are not on the wire yet.
-    let display = viewmodel_held_is_block(&name).then_some(BLOCK_THIRD_PERSON_RIGHT_HAND);
-    let chain = third_person_held_item_chain(HandArm::Right, display, None).compose();
+    // `ItemRenderer.render` applies the baked model's
+    // `display.thirdperson_*` entry — resolved through the `parent` chain by
+    // `HeldItemModelIndex`, exactly like the first-person pass. A block item
+    // whose chain never resolved keeps the `block/block` ancestor transform;
+    // every other unresolved item keeps the `NO_TRANSFORM` vanilla gives an
+    // unset context.
+    let (display_right, display_left) = match cache.held_item_models.model_for(&name) {
+        Some(model) => (model.thirdperson_right, model.thirdperson_left),
+        None => (
+            viewmodel_held_is_block(&name).then_some(BLOCK_THIRD_PERSON_RIGHT_HAND),
+            None,
+        ),
+    };
+    let chain =
+        third_person_held_item_chain(HandArm::Right, display_right, display_left).compose();
     let mut mesh = ExtrudedMesh::new();
     for quad in &quads {
         // `ItemInHandRenderer.renderStatic` centres the model box — the same

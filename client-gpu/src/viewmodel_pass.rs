@@ -3212,6 +3212,9 @@ mod tests {
             side_elements,
             firstperson_right: None,
             firstperson_left: None,
+            thirdperson_right: None,
+            thirdperson_left: None,
+            fixed: None,
             block_entity_model: false,
         }
     }
@@ -3224,6 +3227,9 @@ mod tests {
             side_elements: None,
             firstperson_right: None,
             firstperson_left: None,
+            thirdperson_right: None,
+            thirdperson_left: None,
+            fixed: None,
             block_entity_model: false,
         }
     }
