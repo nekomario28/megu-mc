@@ -6845,18 +6845,20 @@ fn tree_decorator_lists_use_hash_bucket_order_then_y() {
     );
 }
 
-/// `TrunkPlacer.setDirtUnderneath` (`ehm.a`) writes the config's dirt under the trunk
-/// when `force_dirt` is set *or* the cell is not in `BlockTags.LOGS` (`awe.u`), and it
-/// writes through the same `BiConsumer` as `placeLog`, so a written dirt position joins
-/// the tree's log list. `tree_dirt_joins` pins that list; `tree_dirt_keeps_a_log_below`
-/// pins the skip, which is *not* the dirt tag: a trunk grown on another tree's log keeps
-/// the log.
+/// `TrunkPlacer.setDirtAt` (`ehm.a`) writes the config's dirt under the trunk
+/// unless `ehm.c` holds — the cell is a `minecraft:dirt` member (`awe.ag`) that
+/// is neither `grass_block` (`dga.i`) nor `mycelium` (`dga.fl`) — or
+/// `force_dirt` is set, and it writes through the same `BiConsumer` as
+/// `placeLog`, so a written dirt position joins the tree's log list. The skip
+/// is the *dirt* tag, not `BlockTags.LOGS`: a log below the trunk is not
+/// protected and is overwritten, while an existing dirt/podzol cell is kept.
 #[test]
-fn trunk_dirt_joins_the_log_list_and_a_log_below_is_kept() {
+fn trunk_dirt_joins_the_log_list_and_only_dirt_members_are_kept() {
     let reg = breg().unwrap();
     let grass = reg.state_of("minecraft:grass_block", None);
     let log = reg.state_of("minecraft:jungle_log", None);
     let dirt = reg.state_of("minecraft:dirt", None);
+    let podzol = reg.state_of("minecraft:podzol", None);
     let provider = crate::generation_providers::p_bsp(
         &jparse(br#"{"type":"minecraft:simple_state_provider","state":{"Name":"minecraft:dirt"}}"#)
             .expect("inline provider"),
@@ -6867,8 +6869,8 @@ fn trunk_dirt_joins_the_log_list_and_a_log_below_is_kept() {
     let mut ctx = context(&mut g);
     ctx.test_no_terrain = true;
     let mut rng = Xor::seed(11);
-    // ground below the trunk, air at the trunk base, and a log below a second trunk
-    for (x, below) in [(5, grass), (9, log), (13, log)] {
+    // ground below the trunk, air at the trunk base, and a log/podzol below later trunks
+    for (x, below) in [(5, grass), (9, log), (13, podzol), (17, podzol)] {
         ctx.test_base_cell((x, 59, 5), below);
         ctx.test_base_cell((x, 60, 5), 0);
     }
@@ -6886,8 +6888,8 @@ fn trunk_dirt_joins_the_log_list_and_a_log_below_is_kept() {
         vec![(5, 59, 5)],
         "the written dirt position is part of the log list"
     );
-    assert_eq!(ctx.get(5, 59, 5), dirt, "dirt replaces a non-log cell");
-    // A log below is kept, and then there is no position to add to the list.
+    assert_eq!(ctx.get(5, 59, 5), dirt, "dirt replaces grass_block");
+    // A log below is *not* in the dirt tag, so vanilla overwrites it.
     let mut logs = Vec::new();
     crate::tree::set_dirt(
         &mut ctx,
@@ -6897,20 +6899,32 @@ fn trunk_dirt_joins_the_log_list_and_a_log_below_is_kept() {
         false,
         &mut logs,
     );
-    assert!(logs.is_empty(), "a skipped dirt write adds no log entry");
-    assert_eq!(ctx.get(9, 59, 5), log, "the log below must survive");
-    // `force_dirt` overrides the log check.
+    assert_eq!(logs, vec![(9, 59, 5)], "a log below does not block the write");
+    assert_eq!(ctx.get(9, 59, 5), dirt, "the log below is overwritten");
+    // A real dirt member (podzol) is kept, and then there is no position to add.
     let mut logs = Vec::new();
     crate::tree::set_dirt(
         &mut ctx,
         &mut rng,
         (13, 59, 5),
         &provider,
+        false,
+        &mut logs,
+    );
+    assert!(logs.is_empty(), "a skipped dirt write adds no log entry");
+    assert_eq!(ctx.get(13, 59, 5), podzol, "the dirt member below must survive");
+    // `force_dirt` overrides the dirt-member check.
+    let mut logs = Vec::new();
+    crate::tree::set_dirt(
+        &mut ctx,
+        &mut rng,
+        (17, 59, 5),
+        &provider,
         true,
         &mut logs,
     );
-    assert_eq!(logs, vec![(13, 59, 5)], "force_dirt writes and records");
-    assert_eq!(ctx.get(13, 59, 5), dirt);
+    assert_eq!(logs, vec![(17, 59, 5)], "force_dirt writes and records");
+    assert_eq!(ctx.get(17, 59, 5), dirt);
 }
 
 /// The four `Heightmap.Types` a feature can read are different quantities, and

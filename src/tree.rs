@@ -297,10 +297,21 @@ pub(crate) fn set_dirt(
     logs: &mut Vec<P3>,
 ) {
     let Some(bsp) = provider else { return };
-    match breg() {
-        Some(reg) if !force && tree_tables(reg).is_log(reg, ctx.get(p.0, p.1, p.2)) => return,
-        Some(_) => {}
-        None => return,
+    let Some(reg) = breg() else { return };
+    if !force {
+        // `TrunkPlacer.setDirtAt` (`ehm.a`) writes the dirt provider state unless
+        // `ehm.c` holds: the cell is a `minecraft:dirt` member that is neither
+        // grass_block nor mycelium. `force_dirt` bypasses the test, and the
+        // provider's `getState` draw only happens on the write path, so the
+        // skip must return before `bsp.get` exactly like vanilla's `if`.
+        let cur = ctx.get(p.0, p.1, p.2);
+        let name = reg.name_of(cur);
+        if reg.in_tag(cur, "minecraft:dirt")
+            && name != "minecraft:grass_block"
+            && name != "minecraft:mycelium"
+        {
+            return;
+        }
     }
     let st = bsp.get(ctx, rng, p.0, p.1, p.2);
     ctx.set(p.0, p.1, p.2, st);
@@ -520,7 +531,11 @@ impl TrunkPl {
                     if is_air_or_leaves(ctx, p) {
                         for (dx, dz) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
                             let pp = (tx + dx, start.1 + dy, tz + dz);
-                            if set_if_can_replace_or_log(ctx, pp, trunk_st) {
+                            // `DarkOakTrunkPlacer` writes through `TrunkPlacer.b`,
+                            // whose cell test is `validTreePos` = air or
+                            // `replaceable_by_trees` - logs are *not* replaceable
+                            // here, so an earlier tree's log survives.
+                            if set_if_can_replace(ctx, pp, trunk_st) {
                                 logs.push(pp);
                             }
                         }
@@ -539,12 +554,14 @@ impl TrunkPl {
                             let len = rng.next_bound(3) + 2;
                             for by in 0..len {
                                 let p = (start.0 + ox, ey - by - 1, start.2 + oz);
-                                if set_if_can_replace_or_log(ctx, p, trunk_st) {
+                                if set_if_can_replace(ctx, p, trunk_st) {
                                     logs.push(p);
                                 }
                             }
+                            // `ehg` anchors branch foliage at the *leaned* trunk
+                            // top (`$$14`/`$$15`), not the placement origin.
                             nodes.push(TreeNode {
-                                center: (start.0 + ox, ey, start.2 + oz),
+                                center: (tx + ox, ey, tz + oz),
                                 foliage_radius: 0,
                                 giant: false,
                             });
@@ -1094,6 +1111,14 @@ fn cherry_branch(
 // ---------- foliage placers ----------
 
 fn leave_pos_invalid(f: &FP, rng: &mut Xor, dx: i32, y: i32, dz: i32, r: i32, giant: bool) -> bool {
+    // `DarkOakFoliagePlacer` overrides the base foliage skip test (`efs.b`):
+    // on the middle layer (`y == 0`) of a giant (top-attachment) blob, the nine
+    // cells where *both* axes sit on the square's rim (`dx` in {-r, r, r+1} and
+    // `dz` in {-r, r, r+1}) are always skipped before the shape test runs.
+    if matches!(f, FP::DarkOak) && giant && y == 0 && (dx == -r || dx >= r) && (dz == -r || dz >= r)
+    {
+        return true;
+    }
     let (x, z) = if giant {
         (dx.abs().min((dx - 1).abs()), dz.abs().min((dz - 1).abs()))
     } else {
@@ -2380,7 +2405,11 @@ pub(crate) fn gen_tree(ctx: &mut FC, rng: &mut Xor, pos: P3, t: &TreeExtra) -> b
                     if ok {
                         continue;
                     }
-                    top = y.saturating_sub(2);
+                    // vanilla returns `y - 2` unclamped; a negative clip only
+                    // survives `clip_allows_top` when `min_clipped_height` is
+                    // negative too, so saturating here would accept trees
+                    // vanilla rejects.
+                    top = y - 2;
                     break 'outer;
                 }
             }
@@ -3910,5 +3939,236 @@ mod tests {
                 xs,
             );
         }
+    }
+
+    /// `DarkOakFoliagePlacer.shouldSkipLocationSigned` (`efs.b`) cuts the nine
+    /// cells where *both* axes sit on the rim (`dx`/`dz` in `{-r, r, r+1}`) of the
+    /// `y == 0` blob of a *giant* (top-attachment) foliage node. With the pinned
+    /// `dark_oak` foliage radius of 0 that blob has `r = 3`; the `-1`/`+1`/`+2`
+    /// blobs and every branch (non-giant) blob keep their rim cells.
+    #[test]
+    fn dark_oak_giant_mid_layer_skips_only_the_nine_rim_corners() {
+        let mut rng = Xor::seed_worldgen(0);
+        let fp = FP::DarkOak;
+        for (dx, dz) in [
+            (-3, -3),
+            (-3, 3),
+            (-3, 4),
+            (3, -3),
+            (3, 3),
+            (3, 4),
+            (4, -3),
+            (4, 3),
+            (4, 4),
+        ] {
+            assert!(
+                leave_pos_invalid(&fp, &mut rng, dx, 0, dz, 3, true),
+                "rim corner ({dx},0,{dz}) of the giant middle layer must be skipped"
+            );
+        }
+        // One good axis is enough to keep the cell.
+        assert!(!leave_pos_invalid(&fp, &mut rng, -3, 0, 0, 3, true));
+        assert!(!leave_pos_invalid(&fp, &mut rng, 0, 0, -3, 3, true));
+        assert!(!leave_pos_invalid(&fp, &mut rng, 0, 0, 0, 3, true));
+        // The cut is only on `y == 0`: the same rim offsets survive on the
+        // lower giant blob (`y == -1`, `r = 2`) and on non-giant blobs.
+        assert!(!leave_pos_invalid(&fp, &mut rng, -2, -1, -2, 2, true));
+        assert!(!leave_pos_invalid(&fp, &mut rng, -2, 1, 0, 2, true));
+        assert!(!leave_pos_invalid(&fp, &mut rng, -1, 0, -1, 1, false));
+    }
+
+    /// `DarkOakFoliagePlacer.createFoliage` (`efs.a`) places the branch
+    /// (non-giant) attachment's two blobs lower-wider first: `radius + 2` at
+    /// `y == -1`, then `radius + 1` at `y == 0`. The shared `radius + 2` at
+    /// `y == -1` line above the `giant` branch already covers the first blob, so
+    /// the non-giant arm must add only the second one — placing `radius + 2`
+    /// twice would duplicate every lower-blob leaf in the tree's leaf list.
+    #[test]
+    fn dark_oak_branch_attachment_places_two_distinct_blobs() {
+        let reg = breg().expect("the block registry must load from assets/");
+        let fst = reg.state_of("minecraft:dark_oak_leaves", None);
+        let mut g = crate::worldgen::Gen::load(0, crate::name_to_state).unwrap();
+        let mut ctx = FC::new(&mut g);
+        ctx.test_default_air = true;
+        let mut rng = Xor::seed_worldgen(0);
+        let fp = FP::DarkOak;
+        let node = TreeNode {
+            center: (0, 0, 0),
+            foliage_radius: 0,
+            giant: false,
+        };
+        let mut out = Vec::new();
+        // `radius` is the configured foliage radius (0 for dark_oak).
+        fp.generate_into(
+            &mut out,
+            0,
+            &IP::Const(0),
+            &mut ctx,
+            &mut rng,
+            &node,
+            4,
+            0,
+            fst,
+        );
+        // Lower blob r=2 at y=-1 loses its four `|dx|==|dz|==2` corners
+        // (`efs.a` -> `a()`: `y == -1 && !giant` skips `dx == r && dz == r`);
+        // upper blob r=1 at y=0 keeps all nine cells.
+        assert_eq!(out.len(), 21 + 9, "unexpected dark oak branch leaf count");
+        assert!(out.contains(&(2, -1, 0)), "lower blob edge leaf missing");
+        assert!(out.contains(&(0, 0, 1)), "upper blob leaf missing");
+        assert!(!out.contains(&(2, -1, 2)), "lower blob corner must be cut");
+        assert!(
+            !out.iter()
+                .any(|p| p.1 == -1 && p.0.abs() > 2 || p.1 == -1 && p.2.abs() > 2),
+            "no leaf may sit outside the r=2 lower blob"
+        );
+    }
+
+    /// `DarkOakTrunkPlacer` (`ehg`) writes its 2x2 log columns and branch
+    /// columns through `TrunkPlacer.b`, whose cell test is `validTreePos` =
+    /// air or `replaceable_by_trees` — logs are *not* replaceable, so a trunk
+    /// must not overwrite an earlier tree's log.
+    #[test]
+    fn dark_oak_trunk_does_not_overwrite_existing_logs() {
+        let reg = breg().expect("the block registry must load from assets/");
+        let oak_log = reg.state_of("minecraft:oak_log", None);
+        let tree = pinned_tree("dark_oak");
+        for seed in 0..32u64 {
+            let mut g = crate::worldgen::Gen::load(0, crate::name_to_state).unwrap();
+            let mut ctx = FC::new(&mut g);
+            ctx.test_default_air = true;
+            let mut rng = Xor::seed(seed);
+            let start = (0, 80, 0);
+            let trunk_st = tree
+                .trunk_bsp
+                .get(&mut ctx, &mut rng, start.0, start.1, start.2);
+            // A foreign log inside the first 2x2 column, off the anchor cell so
+            // the `edq.b` air-or-leaves layer gate still passes.
+            ctx.set(1, 81, 0, oak_log);
+            let (_nodes, logs) = tree.trunk_placer.generate(
+                &mut ctx,
+                &mut rng,
+                8,
+                start,
+                &tree.dirt_provider,
+                trunk_st,
+                &tree,
+            );
+            assert_eq!(
+                ctx.get(1, 81, 0),
+                oak_log,
+                "seed {seed}: dark oak trunk overwrote a foreign log"
+            );
+            assert!(
+                logs.iter().all(|p| *p != (1, 81, 0)),
+                "seed {seed}: the foreign log was recorded as trunk wood"
+            );
+        }
+    }
+
+    /// `ehg` anchors branch foliage nodes at the *leaned* trunk top
+    /// (`$$14`/`$$15`), not the placement origin — the downward branch logs
+    /// still hang off the unleaned start. Pin both halves of that asymmetry.
+    #[test]
+    fn dark_oak_branch_nodes_anchor_at_the_leaned_trunk_top() {
+        let tree = pinned_tree("dark_oak");
+        let mut leaned = 0usize;
+        for seed in 0..64u64 {
+            let mut g = crate::worldgen::Gen::load(0, crate::name_to_state).unwrap();
+            let mut ctx = FC::new(&mut g);
+            ctx.test_default_air = true;
+            let mut rng = Xor::seed(seed);
+            let start = (4, 80, 4);
+            let trunk_st = tree
+                .trunk_bsp
+                .get(&mut ctx, &mut rng, start.0, start.1, start.2);
+            let (nodes, _logs) = tree.trunk_placer.generate(
+                &mut ctx,
+                &mut rng,
+                8,
+                start,
+                &tree.dirt_provider,
+                trunk_st,
+                &tree,
+            );
+            let giant = nodes.first().expect("dark oak always emits its top node");
+            assert!(giant.giant && giant.foliage_radius == 0);
+            if giant.center.0 != start.0 || giant.center.2 != start.2 {
+                leaned += 1;
+            }
+            for node in &nodes[1..] {
+                assert!(!node.giant);
+                assert_eq!(node.center.1, giant.center.1);
+                let (ox, oz) = (
+                    node.center.0 - giant.center.0,
+                    node.center.2 - giant.center.2,
+                );
+                assert!(
+                    (-1..=2).contains(&ox) && (-1..=2).contains(&oz),
+                    "seed {seed}: branch offset ({ox},{oz}) outside the ehg scan"
+                );
+                assert!(
+                    !(0..=1).contains(&ox) || !(0..=1).contains(&oz),
+                    "seed {seed}: branch offset ({ox},{oz}) is inside the trunk 2x2"
+                );
+            }
+        }
+        assert!(
+            leaned > 0,
+            "the seed sweep must exercise at least one leaning trunk"
+        );
+    }
+
+    /// `TrunkPlacer.setDirtAt` (`ehm.a` + `ehm.c`) writes the dirt provider
+    /// state unless the cell already holds a `minecraft:dirt` member other than
+    /// grass_block or mycelium; `force_dirt` bypasses the test. The provider's
+    /// `getState` draw happens only on the write path.
+    #[test]
+    fn set_dirt_skips_only_non_grass_dirt_members() {
+        let reg = breg().expect("the block registry must load from assets/");
+        let provider = || Some(Box::new(Bsp::Simple(reg.state_of("minecraft:dirt", None))));
+        let cases: [(&str, bool); 5] = [
+            ("minecraft:dirt", true),
+            ("minecraft:podzol", true),
+            ("minecraft:moss_block", true),
+            ("minecraft:grass_block", false),
+            ("minecraft:mycelium", false),
+        ];
+        for (name, vanilla_skips) in cases {
+            for force in [false, true] {
+                let mut g = crate::worldgen::Gen::load(0, crate::name_to_state).unwrap();
+                let cur = reg.state_of(name, None);
+                g.feat_write(0, 60, 0, cur);
+                let mut ctx = FC::new(&mut g);
+                ctx.test_default_air = true;
+                let mut rng = Xor::seed_worldgen(0);
+                let mut logs = Vec::new();
+                let prov = provider();
+                set_dirt(&mut ctx, &mut rng, (0, 60, 0), &prov, force, &mut logs);
+                // `logs` records the write attempt; comparing states would miss
+                // a dirt->dirt rewrite that vanilla still performs.
+                assert_eq!(
+                    !logs.is_empty(),
+                    force || !vanilla_skips,
+                    "{name} force={force}: vanilla {} write the dirt provider",
+                    if force || !vanilla_skips {
+                        "must"
+                    } else {
+                        "must not"
+                    }
+                );
+            }
+        }
+        // A non-dirt block (oak_log) is *not* protected: vanilla overwrites it.
+        let log = reg.state_of("minecraft:oak_log", None);
+        let mut g = crate::worldgen::Gen::load(0, crate::name_to_state).unwrap();
+        g.feat_write(0, 60, 0, log);
+        let mut ctx = FC::new(&mut g);
+        ctx.test_default_air = true;
+        let mut rng = Xor::seed_worldgen(0);
+        let mut logs = Vec::new();
+        let prov = provider();
+        set_dirt(&mut ctx, &mut rng, (0, 60, 0), &prov, false, &mut logs);
+        assert_ne!(ctx.get(0, 60, 0), log, "vanilla writes dirt over a log");
     }
 }
