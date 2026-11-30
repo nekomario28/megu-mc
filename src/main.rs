@@ -1115,8 +1115,9 @@ static WORLD_SPAWN: Mutex<(f64, f64, f64, f32)> = Mutex::new((0.5, 16.0, 0.5, 0.
 /// Whether the boot safe-spawn search selected the current world spawn; while
 /// active, spawnRadius scattering must not move a fresh player back onto unsafe ground.
 static SAFE_WORLD_SPAWN_ACTIVE: AtomicBool = AtomicBool::new(false);
-// 0=peaceful 1=easy 2=normal 3=hard; gates hostile night spawns
-static DIFFICULTY: AtomicU8 = AtomicU8::new(2);
+// 0=peaceful 1=easy 2=normal 3=hard; gates hostile night spawns.
+// Vanilla's dedicated-server default is `difficulty=easy`.
+static DIFFICULTY: AtomicU8 = AtomicU8::new(1);
 // vanilla `LevelData.difficultyLocked`, set by the OP-only `lock_difficulty`
 // packet (C2S 0x19). Session-scoped: the level.dat `DifficultyLocked` field is
 // not in this lane's save format, so a restart clears it like a fresh world.
@@ -25151,6 +25152,24 @@ fn main() {
         let doc = server_config_boot();
         ac_install(AcConfig::from_doc(&doc, |name| std::env::var(name).ok()));
         boot_prof.mark("server-config");
+        // Vanilla reads `difficulty=` from server.properties for a new world;
+        // `MEGU_DIFFICULTY` is the explicit override. A persisted level.dat
+        // difficulty still wins on reload, like vanilla's `LevelData`.
+        let configured = std::env::var("MEGU_DIFFICULTY")
+            .ok()
+            .or_else(|| server_properties_lookup("difficulty"));
+        if let Some(raw) = configured {
+            let parsed = match raw.trim().to_ascii_lowercase().as_str() {
+                "peaceful" => Some(0),
+                "easy" => Some(1),
+                "normal" => Some(2),
+                "hard" => Some(3),
+                _ => None,
+            };
+            if let Some(d) = parsed {
+                DIFFICULTY.store(d, Ordering::Relaxed);
+            }
+        }
     }
     // Live mod suite (mod-suite feature): scans MEGU_MODS_DIR and arms the
     // operator mod-sync/progression files. Inert unless the feature is built

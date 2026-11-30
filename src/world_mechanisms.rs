@@ -3045,7 +3045,12 @@ impl AdvancementTracker {
     fn take_delta(&mut self, player: &str, reset: bool) -> Option<AdvancementDelta> {
         let mut delta = AdvancementDelta {
             reset,
-            added: if reset { self.definitions } else { &[] },
+            added: if reset {
+                self.definitions.iter().collect()
+            } else {
+                Vec::new()
+            },
+            removed: Vec::new(),
             progress: Vec::new(),
         };
         let mut visible = PlayerAdvancementProgress::new();
@@ -3080,6 +3085,139 @@ impl AdvancementTracker {
             self.sent_progress.insert(player.to_owned(), visible);
         }
         (reset || !delta.progress.is_empty()).then_some(delta)
+    }
+
+    /// Vanilla `PlayerAdvancements` first flush (`akz.b` -> `afz` with
+    /// `isFirstPacket`): `AdvancementVisibilityEvaluator` (`alq`) walks each
+    /// root's tree — a node is visible when its own subtree contains a
+    /// completed advancement, or when the SHOW rule sits within the top three
+    /// stacked ancestor rules before any HIDE. Only visible definitions are
+    /// added; progress rides for visible definitions that hold a record.
+    fn join_advancement_packet(&mut self, player: &str) -> (i64, Vec<u8>) {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Rule {
+            Show,
+            Hide,
+            Undecided,
+        }
+        fn rule_of(definition: &AdvancementDefinition, done: bool) -> Rule {
+            match &definition.display {
+                None => Rule::Hide,
+                Some(display) => {
+                    if done {
+                        Rule::Show
+                    } else if display.hidden {
+                        Rule::Hide
+                    } else {
+                        Rule::Undecided
+                    }
+                }
+            }
+        }
+        // `alq.a(Stack)`: the top three rules decide — SHOW wins, HIDE stops
+        // the scan, UNDECIDED falls through; nothing decisive hides the node.
+        fn stack_shows(stack: &[Rule]) -> bool {
+            for rule in stack.iter().rev().take(3) {
+                match rule {
+                    Rule::Show => return true,
+                    Rule::Hide => return false,
+                    Rule::Undecided => {}
+                }
+            }
+            false
+        }
+        fn eval(
+            tracker: &AdvancementTracker,
+            player: &str,
+            children: &HashMap<&'static str, Vec<&'static AdvancementDefinition>>,
+            id: &'static str,
+            stack: &mut Vec<Rule>,
+            adds: &mut Vec<&'static AdvancementDefinition>,
+            progress: &mut Vec<(&'static AdvancementDefinition, AdvancementCriteriaProgress)>,
+        ) -> bool {
+            let Some(definition) = tracker.definition(id) else {
+                return false;
+            };
+            let done = tracker.criteria_complete(player, definition);
+            stack.push(rule_of(definition, done));
+            let mut subtree_done = done;
+            if let Some(kids) = children.get(id) {
+                for child in kids {
+                    subtree_done |=
+                        eval(tracker, player, children, child.id, stack, adds, progress);
+                }
+            }
+            let visible = subtree_done || stack_shows(stack);
+            stack.pop();
+            if visible {
+                adds.push(definition);
+                if let Some(criteria) = tracker
+                    .progress
+                    .get(player)
+                    .and_then(|rows| rows.get(definition.id))
+                    .filter(|criteria| !criteria.is_empty())
+                {
+                    progress.push((definition, criteria.clone()));
+                }
+            }
+            subtree_done
+        }
+        let mut children: HashMap<&'static str, Vec<&'static AdvancementDefinition>> =
+            HashMap::new();
+        for definition in self.definitions {
+            if let Some(parent) = definition.parent {
+                children.entry(parent).or_default().push(definition);
+            }
+        }
+        let mut stack = vec![Rule::Undecided; 3];
+        let mut adds = Vec::new();
+        let mut progress = Vec::new();
+        for definition in self
+            .definitions
+            .iter()
+            .filter(|definition| definition.parent.is_none())
+        {
+            eval(
+                self,
+                player,
+                &children,
+                definition.id,
+                &mut stack,
+                &mut adds,
+                &mut progress,
+            );
+        }
+        let packet = AdvancementDelta {
+            reset: true,
+            added: adds,
+            removed: Vec::new(),
+            progress,
+        }
+        .into_packet();
+        // Seed `sent_progress` with what the first packet carried so the next
+        // `take_delta` only reports real changes — the same bookkeeping a
+        // reset `take_delta` performs.
+        let mut visible = PlayerAdvancementProgress::new();
+        for definition in self.definitions {
+            let current = self
+                .progress
+                .get(player)
+                .and_then(|progress| progress.get(definition.id))
+                .filter(|_| {
+                    definition
+                        .parent
+                        .is_none_or(|parent| self.completed(player, parent))
+                });
+            if let Some(criteria) = current {
+                visible.insert(definition.id, criteria.clone());
+            }
+        }
+        if visible.is_empty() {
+            self.sent_progress.remove(player);
+        } else {
+            self.sent_progress.insert(player.to_owned(), visible);
+        }
+        packet
     }
 }
 
@@ -3164,7 +3302,8 @@ const UPDATE_ADVANCEMENTS_PACKET_ID: i64 = 0x74;
 
 struct AdvancementDelta {
     reset: bool,
-    added: &'static [AdvancementDefinition],
+    added: Vec<&'static AdvancementDefinition>,
+    removed: Vec<&'static str>,
     progress: Vec<(&'static AdvancementDefinition, AdvancementCriteriaProgress)>,
 }
 
@@ -3193,7 +3332,10 @@ impl AdvancementDelta {
             }
             out.push(1); // Core definitions send telemetry in 1.21.1.
         }
-        write_varint(&mut out, 0); // The built-in definition set is fixed.
+        write_varint(&mut out, self.removed.len() as i64);
+        for id in self.removed {
+            write_str(&mut out, id);
+        }
         write_varint(&mut out, self.progress.len() as i64);
         for (definition, earned) in self.progress {
             write_str(&mut out, definition.id);
@@ -9192,6 +9334,30 @@ mod world_mechanisms_tests {
         assert!(!tracker.completed("Alex", ARMOR));
         assert!(!tracker.completed("Alex", "minecraft:story/form_obsidian"));
         assert_eq!(tracker.grant_until("Alex", selected, 3), 0);
+    }
+
+    /// `PlayerAdvancements` first flush (`afz` isFirstPacket): the join packet
+    /// adds only what `AdvancementVisibilityEvaluator` marks visible — for a
+    /// fresh player nothing is done, so the add list is empty even though the
+    /// reset flag is set; completing a root exposes it and two levels of
+    /// descendants, never the whole tree.
+    #[test]
+    fn join_advancement_packet_sends_only_visible_entries() {
+        let mut tracker = AdvancementTracker::default();
+        let (id, body) = tracker.join_advancement_packet("Fresh");
+        assert_eq!(id, UPDATE_ADVANCEMENTS_PACKET_ID);
+        assert_eq!(body[0], 1, "isFirstPacket reset flag");
+        assert_eq!(body[1], 0, "no visible additions for a fresh player");
+
+        tracker.grant_only("Fresh", ROOT, 1);
+        let (_, body) = tracker.join_advancement_packet("Fresh");
+        assert_ne!(body[1], 0, "the completed root and its visible kin ship");
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains(ROOT), "completed root is added");
+        assert!(
+            !text.contains("minecraft:adventure/root"),
+            "unrelated trees stay hidden"
+        );
     }
 
     #[test]

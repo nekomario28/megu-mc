@@ -46,6 +46,27 @@ struct PlayPacketContext<'a> {
     move_guard: &'a mut ingress_guard::MovementFloodGuard,
 }
 
+/// Vanilla `PlayerList.disconnectAllPlayersWithProfile`: every live session
+/// carrying this UUID gets the translatable duplicate-login Disconnect and its
+/// socket is shut so the play loop unwinds into the normal save+unregister
+/// teardown. The client list is snapshotted before any socket write — the W12
+/// lock-order rule forbids holding `clients()` across blocking I/O.
+fn kick_duplicate_login_sessions(uuid: &[u8; 16]) {
+    let matches: Vec<Arc<Client>> = client_snapshot()
+        .into_iter()
+        .filter(|c| &c.uuid == uuid)
+        .collect();
+    for c in matches {
+        c.clear_play_backlog();
+        // The socket lock is held only for the Disconnect frame plus shutdown;
+        // a peer that stopped reading is bounded by the socket write timeout.
+        if let Ok(mut w) = c.sock.lock() {
+            play_disconnect_key(&mut w, "multiplayer.disconnect.duplicate_login");
+            let _ = w.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
 fn negotiate_preplay_session(mut s: TcpStream) -> Option<PreplaySession> {
     s.set_nodelay(true).ok();
     let mut peer = s
@@ -192,7 +213,23 @@ fn negotiate_preplay_session(mut s: TcpStream) -> Option<PreplaySession> {
     // Held until this function returns, i.e. through the player's save on
     // logout: a second session under the same identity cannot start from stale
     // saved state or write over this one.
-    let login = match LOGINS.reserve(&name, uuid) {
+    // Vanilla `PlayerList.disconnectAllPlayersWithProfile`: a second login for
+    // a live identity kicks the old session with the translatable
+    // `multiplayer.disconnect.duplicate_login` reason and lets the new one in.
+    // The kicked session's teardown drops its `LoginGuard` after saving, so
+    // the reservation is retried until the old logout completes.
+    let mut login = LOGINS.reserve(&name, uuid);
+    if login.is_err() {
+        kick_duplicate_login_sessions(&uuid);
+        for _ in 0..300 {
+            login = LOGINS.reserve(&name, uuid);
+            if login.is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let login = match login {
         Ok(g) => g,
         Err(why) => {
             eprintln!("[security] duplicate login refused for {name} from {peer}: {why:?}");
@@ -312,19 +349,69 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
             (DimId::Overworld, x, y, z, yaw, 0.0)
         });
     let player_eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
-    let initial_gm = saved_player.as_ref().map_or_else(
-        default_game_mode,
-        |save| save.gamemode,
-    );
+    let initial_gm = saved_player
+        .as_ref()
+        .map_or_else(default_game_mode, |save| save.gamemode);
     let initial_held = saved_player
         .as_ref()
         .map_or(0, |save| save.held.clamp(0, 8));
     if send_packet(&mut s, 0x2b, join_game(saved_dim, initial_gm, player_eid)).is_err() {
         return None;
     }
-    // vanilla `PlayerList.placeNewPlayer` follows Join Game with
-    // `ClientboundServerDataPacket`: the MOTD component plus the optional
-    // server icon (raw PNG bytes when `server-icon.png` validated).
+    // `PlayerList.placeNewPlayer` order (vanilla owner `aur.a(vt,aqv,arj)`):
+    // after Join Game come change_difficulty, player_abilities, the held
+    // slot, update_recipes, the op-level entity event + commands tree, and
+    // the recipe-book init — the whole burst precedes the first level chunk.
+    let _ = send_packet(
+        &mut s,
+        0x0b,
+        vec![
+            DIFFICULTY.load(Ordering::Relaxed),
+            DIFFICULTY_LOCKED.load(Ordering::Relaxed),
+        ],
+    );
+    let _ = send_packet(&mut s, 0x38, player_abilities_payload(initial_gm, false));
+    let _ = send_packet(&mut s, 0x53, vec![initial_held as u8]);
+    let _ = send_packet(&mut s, 0x77, update_recipes_body());
+    let permission_level = verified_permission_level(&uuid_text(&uuid), &name, authenticated);
+    // `PlayerList.sendPlayerPermissionLevel`: entity event 24+level on the
+    // joining entity, then the permission-filtered Brigadier tree.
+    let _ = send_packet(&mut s, 0x1f, permission_event(player_eid, permission_level));
+    if send_commands_at_level(&mut s, permission_level).is_err() {
+        return None;
+    }
+    {
+        // `ServerRecipeBook.sendInitialRecipeBook` (INIT) follows the commands
+        // tree; the tab-list header/footer pair stays opt-in.
+        let book = player_recipe_book(player_uuid);
+        let init = UpdateRecipesBook {
+            action: RecipeBookAction::Init,
+            settings: book.settings,
+            recipes: book.unlocked.iter().cloned().collect(),
+            to_highlight: book.to_highlight(),
+        };
+        let _ = send_packet(&mut s, 0x41, encode_update_recipes_book(&init));
+        if let Ok(header) = std::env::var("MEGU_TABLIST_HEADER") {
+            let footer = std::env::var("MEGU_TABLIST_FOOTER").unwrap_or_default();
+            let _ = send_packet(&mut s, 0x6d, encode_tab_list(&header, &footer));
+        }
+    }
+    {
+        let board = scoreboard().lock().unwrap_or_else(|e| e.into_inner());
+        for (pkt_id, pkt_body) in encode_join_scoreboard_and_teams_packets(&player_uuid, &board) {
+            let _ = send_packet(&mut s, pkt_id, pkt_body);
+        }
+    }
+    let mut teleport = connection_limits::TeleportSync::default();
+    let initial_id = teleport.begin();
+    send_prepared_teleport(
+        &mut s,
+        &mut teleport,
+        (sx, sy, sz, syaw, spitch),
+        initial_id,
+    );
+    // vanilla `ClientboundServerDataPacket` (MOTD + optional server icon)
+    // follows the position sync.
     {
         let motd = std::env::var("MEGU_MOTD").unwrap_or_else(|_| "megu".to_owned());
         let icon = if status_favicon().is_some() {
@@ -338,16 +425,38 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
             encode_play_server_data(&motd, icon.as_deref()).1,
         );
     }
-    send_view_distance(&mut s, client_view.clamp(2, live_view_distance()));
-    let permission_level = verified_permission_level(&uuid_text(&uuid), &name, authenticated);
-    if send_commands_at_level(&mut s, permission_level).is_err() {
-        return None;
+    // `aea.a(this.l)` to the joiner and `aea.a(List.of(player))` broadcast to
+    // everyone else — the full 0x3f action set with real game modes.
+    let others: Vec<Arc<Client>> = client_snapshot();
+    if !others.is_empty() {
+        let _ = send_packet(&mut s, 0x3e, player_info_update_for_clients(&others));
     }
-    let _ = send_packet(&mut s, 0x53, vec![initial_held as u8]);
-    let mut vp = Vec::new();
-    write_varint(&mut vp, i64::from((sx.floor() as i32).div_euclid(16)));
-    write_varint(&mut vp, i64::from((sz.floor() as i32).div_euclid(16)));
-    let _ = send_packet(&mut s, 0x54, vp);
+    {
+        let skin = login_skin.clone();
+        let entry =
+            player_info_update_body(&[(&player_uuid, name.as_str(), &skin, initial_gm, true, 0)]);
+        for c in &others {
+            if let Ok(mut w) = c.sock.lock() {
+                let _ = send_packet(&mut w, 0x3e, entry.clone());
+            }
+        }
+    }
+    // Level info (`PlayerList.a(player, level)` / `aur.java:546`): the
+    // initialize-border packet leads, then set_time, spawn position and the
+    // weather game events — in that order.
+    {
+        let border = world_border().lock().unwrap_or_else(|e| e.into_inner());
+        let now = border_now_ms();
+        let mut snapshot = *border;
+        snapshot.finish_lerp(now);
+        let (id, body) = snapshot.initialize_packet(now);
+        let _ = send_packet(&mut s, id, body);
+    }
+    let mut tm = Vec::new();
+    tm.extend_from_slice(&0i64.to_be_bytes());
+    tm.extend_from_slice(&6000i64.to_be_bytes());
+    tm.push(u8::from(gamerule_live_value("doDaylightCycle") != 0));
+    let _ = send_packet(&mut s, 0x64, tm);
     let spawn = *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
     let _ = send_packet(&mut s, 0x56, spawn_position_packet(spawn));
     let mut gs = vec![13u8];
@@ -357,77 +466,94 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
         let mut rp = vec![1u8];
         rp.extend_from_slice(&0f32.to_be_bytes());
         let _ = send_packet(&mut s, 0x22, rp);
+        let mut rl = vec![7u8];
+        rl.extend_from_slice(&1f32.to_be_bytes());
+        let _ = send_packet(&mut s, 0x22, rl);
         if THUNDERING.load(Ordering::Relaxed) > 0 {
             let mut tp = vec![8u8];
             tp.extend_from_slice(&1f32.to_be_bytes());
             let _ = send_packet(&mut s, 0x22, tp);
         }
     }
-    let mut sent: std::collections::HashSet<(i32, i32)> = std::collections::HashSet::new();
-    let mut gen: GenSources = GenSources::new();
-    let view = client_view.clamp(2, live_view_distance());
-    // Vanilla `PlayerChunkSender` seeds `desiredChunksPerTick` at 9.0: the
-    // first batches trickle at nine chunks a tick until the client's first
-    // Chunk Batch Received raises (or lowers) the pace. `set_window` only
-    // widens the ceiling — it never lifts the seeded rate.
-    let mut chunk_ack = ChunkFeedback::new(VANILLA_SEED_CHUNKS_PER_TICK);
-    connection_limits::set_chunk_feedback_window(&mut chunk_ack, window_batch(view));
-    let mut chunk_delivery = connection_limits::ChunkDelivery::default();
-    let initial_window = initial_chunk_window(sx, sz);
-    // vanilla: a returning player resumes where they logged out — the chunk window,
-    // spawn teleport and authoritative pos all agree. The dimension was read above,
-    // before Join Game, and is threaded through the first stream as well. The join
-    // lane starts occluded unless the saved position is already underground.
-    let initial_occluded = should_occlude_underground(
-        saved_dim,
-        sy,
-        height_at_dim(saved_dim, sx.floor() as i32, sz.floor() as i32),
-        initial_gm,
-        false,
-    );
-    // Pre-registration stream: this thread owns the login socket outright, so
-    // there is no `Client.sock` mutex to share yet — `ChunkSock::Raw` borrows
-    // it directly for the same per-operation shape the play pump uses.
+    // `Level.addNewPlayer` always emits the two gamerule game events:
+    // 11 = doImmediateRespawn, 12 = doLimitedCrafting.
+    for (event, rule) in [(11u8, "doImmediateRespawn"), (12u8, "doLimitedCrafting")] {
+        let mut gp = vec![event];
+        gp.extend_from_slice(
+            &if gamerule_live_value(rule) != 0 {
+                1.0f32
+            } else {
+                0.0
+            }
+            .to_be_bytes(),
+        );
+        let _ = send_packet(&mut s, 0x22, gp);
+    }
     {
-        let mut csock = ChunkSock::Raw(&mut s);
-        stream_chunks(
-            &mut csock,
-            &mut sent,
-            &mut gen,
-            &mut chunk_ack,
-            saved_dim,
-            initial_window,
-            syaw,
-            true,
-            Some(&mut chunk_delivery),
-            initial_occluded,
-            initial_gm != 3 || gamerule_live_value("spectatorsGenerateChunks") != 0,
+        let ctl = tick_controller().lock().unwrap_or_else(|e| e.into_inner());
+        let _ = send_packet(
+            &mut s,
+            0x71,
+            ticking_state_packet(ctl.tick_rate, ctl.frozen),
+        );
+        let _ = send_packet(
+            &mut s,
+            0x72,
+            ticking_step_packet(ctl.step_remaining + ctl.sprint_remaining),
         );
     }
-    let mut tm = Vec::new();
-    tm.extend_from_slice(&0i64.to_be_bytes());
-    tm.extend_from_slice(&6000i64.to_be_bytes());
-    let _ = send_packet(&mut s, 0x64, tm);
-    let mut teleport = connection_limits::TeleportSync::default();
-    let initial_id = teleport.begin();
-    send_prepared_teleport(
+    let mut vp = Vec::new();
+    write_varint(&mut vp, i64::from((sx.floor() as i32).div_euclid(16)));
+    write_varint(&mut vp, i64::from((sz.floor() as i32).div_euclid(16)));
+    let _ = send_packet(&mut s, 0x54, vp);
+    // restore saved inventory for this name — shared by the container packet
+    // below and the `Client` registered after the chunk stream.
+    let saved_inv = saved_player
+        .as_ref()
+        .map(|save| save.inventory.clone())
+        .or_else(|| {
+            inv_store()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&name)
+                .cloned()
+        });
+    // `inventoryMenu.sendAllDataToRemote`: window-0 SetContainerContent whose
+    // stateId consumes the first increment (first slot echo carries state 2).
+    let join_inv = saved_inv.clone().unwrap_or_default();
+    let join_inv_state = AtomicI32::new(0);
+    let join_state_id = (join_inv_state.fetch_add(1, Ordering::Relaxed) + 1) & 0x7fff;
+    let _ = send_packet(
         &mut s,
-        &mut teleport,
-        (sx, sy, sz, syaw, spitch),
-        initial_id,
+        0x13,
+        container_content_body_zero(&join_inv, &Stack::default(), join_state_id),
     );
-    let _ = send_packet(&mut s, 0x38, player_abilities_payload(initial_gm, false));
-    let _ = send_packet(&mut s, 0x1f, permission_event(player_eid, permission_level));
-    let _ = send_packet(&mut s, 0x0b, vec![DIFFICULTY.load(Ordering::Relaxed), 0]);
-    // `GameRules.sendGameRulesToPlayer` on `PlayerList.placeNewPlayer`: entity
-    // event 22 on the joining player's own entity turns reduced F3 debug on,
-    // 23 restores the full readout.
-    let debug_status: i8 = if gamerule_live_value("reducedDebugInfo") != 0 {
-        22
-    } else {
-        23
-    };
-    let _ = send_packet(&mut s, 0x1f, entity_event_pkt(player_eid, debug_status));
+    // The joining player's own entity metadata (`set_entity_data` for self).
+    let join_health = saved_player
+        .as_ref()
+        .map_or_else(|| max_hp_of(&name), |save| save.health);
+    let _ = send_packet(
+        &mut s,
+        0x58,
+        encode_set_entity_data_checked(
+            player_eid,
+            &[
+                MetaEntry::new(META_INDEX_SHARED_FLAGS, MetaValue::Byte(0)),
+                MetaEntry::new(META_INDEX_POSE, MetaValue::Pose(POSE_STANDING)),
+                MetaEntry::new(META_INDEX_HEALTH, MetaValue::Float(join_health)),
+            ],
+        ),
+    );
+    // `PlayerAdvancements` first flush (`akz.b`/`afz` isFirstPacket): only the
+    // advancements `AdvancementVisibilityEvaluator` marks visible are added.
+    {
+        let mut tracker = player_advancements()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        restore_player_advancements(&mut tracker, &name);
+        let (id, body) = tracker.join_advancement_packet(&name);
+        let _ = send_packet(&mut s, id, body);
+    }
     let mut xp = Vec::new();
     xp.extend_from_slice(
         &saved_player
@@ -535,36 +661,49 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
             let _ = send_packet(&mut s, 0x7b, payload);
         }
     }
-    // `PlayerList.placeNewPlayer` recipe-book order: UpdateRecipes, then the
-    // recipe-book INIT carrying the player's settings and highlights; the
-    // tab-list header/footer pair is opt-in like Vanilla's dedicated server
-    // files rather than the single `header` key some forks expose.
+    // Pre-registration chunk stream: the whole `placeNewPlayer` burst above
+    // is on the wire before the first level chunk, matching vanilla where
+    // `placeNewPlayer` completes before the tick loop's chunk sender runs.
+    // This thread owns the login socket outright — `ChunkSock::Raw` borrows
+    // it directly for the same per-operation shape the play pump uses.
+    let mut sent: std::collections::HashSet<(i32, i32)> = std::collections::HashSet::new();
+    let mut gen: GenSources = GenSources::new();
+    let view = client_view.clamp(2, live_view_distance());
+    // Vanilla `PlayerChunkSender` seeds `desiredChunksPerTick` at 9.0: the
+    // first batches trickle at nine chunks a tick until the client's first
+    // Chunk Batch Received raises (or lowers) the pace. `set_window` only
+    // widens the ceiling — it never lifts the seeded rate.
+    let mut chunk_ack = ChunkFeedback::new(VANILLA_SEED_CHUNKS_PER_TICK);
+    connection_limits::set_chunk_feedback_window(&mut chunk_ack, window_batch(view));
+    let mut chunk_delivery = connection_limits::ChunkDelivery::default();
+    let initial_window = initial_chunk_window(sx, sz);
+    // vanilla: a returning player resumes where they logged out — the chunk window,
+    // spawn teleport and authoritative pos all agree. The dimension was read above,
+    // before Join Game, and is threaded through the first stream as well. The join
+    // lane starts occluded unless the saved position is already underground.
+    let initial_occluded = should_occlude_underground(
+        saved_dim,
+        sy,
+        height_at_dim(saved_dim, sx.floor() as i32, sz.floor() as i32),
+        initial_gm,
+        false,
+    );
     {
-        let book = player_recipe_book(player_uuid);
-        let _ = send_packet(&mut s, 0x77, update_recipes_body());
-        let init = UpdateRecipesBook {
-            action: RecipeBookAction::Init,
-            settings: book.settings,
-            recipes: book.unlocked.iter().cloned().collect(),
-            to_highlight: book.to_highlight(),
-        };
-        let _ = send_packet(&mut s, 0x41, encode_update_recipes_book(&init));
-        if let Ok(header) = std::env::var("MEGU_TABLIST_HEADER") {
-            let footer = std::env::var("MEGU_TABLIST_FOOTER").unwrap_or_default();
-            let _ = send_packet(&mut s, 0x6d, encode_tab_list(&header, &footer));
-        }
+        let mut csock = ChunkSock::Raw(&mut s);
+        stream_chunks(
+            &mut csock,
+            &mut sent,
+            &mut gen,
+            &mut chunk_ack,
+            saved_dim,
+            initial_window,
+            syaw,
+            true,
+            Some(&mut chunk_delivery),
+            initial_occluded,
+            initial_gm != 3 || gamerule_live_value("spectatorsGenerateChunks") != 0,
+        );
     }
-    // restore saved inventory for this name
-    let saved_inv = saved_player
-        .as_ref()
-        .map(|save| save.inventory.clone())
-        .or_else(|| {
-            inv_store()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&name)
-                .cloned()
-        });
     eprintln!(
         "[spine] {} joined from {} (uuid {})",
         name,
@@ -666,7 +805,7 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
         lod_v1_enabled: AtomicBool::new(false),
         underground_revealed: AtomicBool::new(!initial_occluded),
         sleeping: Mutex::new(None),
-        inv_state_id: AtomicI32::new(0),
+        inv_state_id: join_inv_state,
         generic_kill_pending: AtomicBool::new(false),
         use_on_resend: Mutex::new(None),
     });
@@ -680,29 +819,11 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
     if !me.enter_play_wire(compression, chunk_delivery) {
         return None;
     }
-    // `PlayerList.placeNewPlayer` -> `inventoryMenu.sendAllDataToRemote`: the
-    // joining client gets one full window-0 SetContainerContent whose stateId
-    // consumes the first increment, so the first slot echo carries state 2.
-    resend_container_content(&me, 0);
+    // The window-0 SetContainerContent, border init, scoreboard/teams,
+    // tab-list info and the first advancement flush all rode the pre-chunk
+    // burst above (`placeNewPlayer` order); only the mechanism session still
+    // needs registering here.
     {
-        let border = world_border().lock().unwrap_or_else(|e| e.into_inner());
-        let board = scoreboard().lock().unwrap_or_else(|e| e.into_inner());
-        let mut tracker = player_advancements()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        restore_player_advancements(&mut tracker, &me.name);
-        {
-            let mut w = me.sock.lock().unwrap_or_else(|e| e.into_inner());
-            let now = border_now_ms();
-            let mut snapshot = *border;
-            snapshot.finish_lerp(now);
-            let (id, body) = snapshot.initialize_packet(now);
-            let _ = send_packet(&mut w, id, body);
-            for (pkt_id, pkt_body) in encode_join_scoreboard_and_teams_packets(&me.uuid, &board) {
-                let _ = send_packet(&mut w, pkt_id, pkt_body);
-            }
-        }
-        send_advancement_delta(&mut tracker, &me, true);
         player_mechanism_sessions()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -758,20 +879,10 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
             let cls = clients().lock().unwrap_or_else(|e| e.into_inner());
             cls.iter().cloned().collect()
         };
-        for c in others.iter() {
-            // tab-list info is global (vanilla keeps it world-wide);
-            // the ENTITY spawn is interest-gated — the sweep sends it
-            // only once the other player enters visible range.
-            let _ = send_packet(
-                &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
-                0x3e,
-                player_info_add(c),
-            );
-            let pi = player_info_add(&me);
-            if let Ok(mut w) = c.sock.lock() {
-                let _ = send_packet(&mut w, 0x3e, pi.clone());
-            }
-        }
+        // The tab-list `player_info_update` entries for joiner and online
+        // players already rode the pre-chunk burst; the ENTITY spawn stays
+        // interest-gated — the sweep sends it only once the other player
+        // enters visible range.
         // Vanilla `PlayerList.placeNewPlayer` chat completions: the joiner
         // gets `add` for every online name, everyone else `add` for theirs.
         let names: Vec<String> = {

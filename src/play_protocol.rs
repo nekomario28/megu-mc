@@ -2607,25 +2607,72 @@ fn kick_skin(name: String, target: &Arc<Client>) {
         apply_skin(&t, r);
     });
 }
-fn player_info_add(c: &Client) -> Vec<u8> {
-    // actions: add_player|update_game_mode|update_listed|update_latency = 0x1d
-    let mut p = vec![0x1du8];
-    write_varint(&mut p, 1);
-    p.extend_from_slice(&c.uuid);
-    write_str(&mut p, &c.name);
-    let skin = c.skin.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    if let Some((v, sig)) = skin {
-        write_varint(&mut p, 1);
-        write_str(&mut p, "textures");
-        write_str(&mut p, &v);
-        p.push(1); // signed
-        write_str(&mut p, &sig);
-    } else {
-        write_varint(&mut p, 0); // properties
+/// One entry of `ClientboundPlayerInfoUpdatePacket` under the full action set
+/// vanilla's `aea.a(Collection)` join burst uses: add_player | update_game_mode
+/// | update_listed | update_latency | update_display_name | update_chat_session
+/// = 0x3f. Display name and chat session ride as absent optionals — offline
+/// players have neither, matching vanilla's `getTabListDisplayName`/`chatSession`
+/// for a non-session profile.
+fn player_info_entry_write(
+    out: &mut Vec<u8>,
+    uuid: &[u8; 16],
+    name: &str,
+    skin: &Option<(String, String)>,
+    gamemode: u8,
+    listed: bool,
+    latency: i32,
+) {
+    out.extend_from_slice(uuid);
+    write_str(out, name);
+    match skin {
+        Some((value, signature)) => {
+            write_varint(out, 1);
+            write_str(out, "textures");
+            write_str(out, value);
+            out.push(1); // signed
+            write_str(out, signature);
+        }
+        None => {
+            write_varint(out, 0); // properties
+        }
     }
-    write_varint(&mut p, 1); // gamemode creative
-    write_varint(&mut p, 1); // listed
-    write_varint(&mut p, 0); // latency
+    write_varint(out, i64::from(gamemode));
+    out.push(u8::from(listed));
+    write_varint(out, i64::from(latency));
+    out.push(0); // no display-name override
+    out.push(0); // no chat session
+}
+
+/// The 0x3e body carrying `entries` — used by the join burst, where the
+/// joining client learns every online player and every online client learns
+/// the joiner, all under the same full action set.
+fn player_info_update_body(
+    entries: &[(&[u8; 16], &str, &Option<(String, String)>, u8, bool, i32)],
+) -> Vec<u8> {
+    let mut p = vec![0x3fu8];
+    write_varint(&mut p, entries.len() as i64);
+    for (uuid, name, skin, gamemode, listed, latency) in entries {
+        player_info_entry_write(&mut p, uuid, name, skin, *gamemode, *listed, *latency);
+    }
+    p
+}
+
+fn player_info_add(c: &Client) -> Vec<u8> {
+    let skin = c.skin.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let gamemode = *c.gm.lock().unwrap_or_else(|e| e.into_inner());
+    player_info_update_body(&[(&c.uuid, c.name.as_str(), &skin, gamemode, true, 0)])
+}
+
+/// The join-burst `0x3e` the joining client receives: one packet whose entries
+/// describe every already-online player (`aea.a(this.l)` in `placeNewPlayer`).
+fn player_info_update_for_clients(others: &[Arc<Client>]) -> Vec<u8> {
+    let mut p = vec![0x3fu8];
+    write_varint(&mut p, others.len() as i64);
+    for c in others {
+        let skin = c.skin.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let gamemode = *c.gm.lock().unwrap_or_else(|e| e.into_inner());
+        player_info_entry_write(&mut p, &c.uuid, &c.name, &skin, gamemode, true, 0);
+    }
     p
 }
 
@@ -2788,6 +2835,25 @@ fn container_state_stale(me: &Client, wid: u8, click_state_id: i32) -> bool {
         _ => return false,
     };
     click_state_id != expected
+}
+
+/// The window-0 `0x13` SetContainerContent body `inventoryMenu.sendAllDataToRemote`
+/// produces during `placeNewPlayer`: stateId, 46 slots, carried item. Built
+/// without a `Client` so the join burst can emit it before registration.
+fn container_content_body_zero(
+    inv: &HashMap<i16, Stack>,
+    cursor: &Stack,
+    state_id: i32,
+) -> Vec<u8> {
+    let empty = Stack::default();
+    let mut q = vec![0u8];
+    write_varint(&mut q, i64::from(state_id));
+    write_varint(&mut q, 46);
+    for slot in 0..46i16 {
+        q.extend_from_slice(&slot_wire(inv.get(&slot).unwrap_or(&empty)));
+    }
+    q.extend_from_slice(&slot_wire(cursor));
+    q
 }
 
 /// Full `0x13` SetContainerContent resync after a stale stateId click: the
@@ -29215,6 +29281,59 @@ mod security_hardening_tests {
             LOGINS.reserve(&me.name, me.uuid).is_ok(),
             "saved disconnect state allows an immediate reconnect"
         );
+    }
+
+    /// Vanilla `aea.a(Collection)`: the join-burst player-info packet carries
+    /// the full six-action bitset (0x3f) and each entry's real game mode —
+    /// not the hardcoded creative the old 0x1d subset sent.
+    #[test]
+    fn player_info_update_body_uses_full_action_set_and_entry_fields() {
+        let uuid = [0x2au8; 16];
+        let skin = Some(("tex-value".to_owned(), "sig".to_owned()));
+        let body = player_info_update_body(&[(&uuid, "Steve", &skin, 1, true, 0)]);
+        assert_eq!(body[0], 0x3f, "add|gamemode|listed|latency|name|session");
+        assert_eq!(body[1], 1, "one entry");
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("Steve"), "entry carries the player name");
+        assert!(
+            text.contains("tex-value"),
+            "entry carries the skin property"
+        );
+        // The entry closes with the two absent optionals (display name, chat
+        // session) — two zero bytes after the latency varint.
+        assert!(
+            body.ends_with(&[0, 0]),
+            "absent display-name and chat-session"
+        );
+    }
+
+    /// Vanilla `PlayerList.disconnectAllPlayersWithProfile`: a duplicate login
+    /// kicks the live session with the translatable disconnect reason instead
+    /// of refusing the new one outright.
+    #[test]
+    fn duplicate_login_kick_sends_translatable_disconnect() {
+        let _world = world_guard();
+        let (mut client, mut peer) = crate::effect_tests::client_pair();
+        client.eid = 97004;
+        client.name = "dupe-kick".to_owned();
+        client.uuid = [0x42; 16];
+        let me = Arc::new(client);
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(me.clone());
+        kick_duplicate_login_sessions(&me.uuid);
+        let mut buf = [0u8; 8192];
+        let n = std::io::Read::read(&mut peer, &mut buf).expect("kick frame");
+        let key = b"multiplayer.disconnect.duplicate_login";
+        assert!(
+            buf[..n].windows(key.len()).any(|w| w == key),
+            "old session receives the translatable duplicate-login disconnect"
+        );
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|c| c.eid != me.eid);
     }
 
     /// H1 (a): a repeat REQ1 for the same `(dim, chunk, resolution)` serves the
