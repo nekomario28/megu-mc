@@ -2000,7 +2000,7 @@ pub(crate) fn structure_tag_contains_pos(
     let active_sets = preset_masks(d, g)
         .map(|p| p.all_valid_sets.as_slice())
         .unwrap_or(&d.all_sets);
-    let [x, y, z] = pos;
+    let (x, y, z) = pos;
     for (ax, az) in window_admitted_chunks(d, g, active_sets, cx, cz) {
         for start in starts_cached(g, ax, az).iter() {
             if wanted.contains(&start.structure)

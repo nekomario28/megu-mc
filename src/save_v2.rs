@@ -12372,10 +12372,11 @@ mod a1_p0_world_config_tests {
                 ..WORLD_CONFIG_SAVE_DEFAULT
             })
         );
-        // The seed strip hides WCF1 exactly like a pre-record save's tail.
+        // The seed strip hides the schema-2 WCF1 frame too: five body bytes,
+        // its u64 size and the four magic bytes, then the 12-byte seed tail.
         let (rest, seed) = read_world_seed_footer(&payload).unwrap();
         assert!(seed.is_some());
-        assert_eq!(rest.len() + 12, payload.len());
+        assert_eq!(rest.len() + 17 + 12, payload.len());
     }
 
     #[test]

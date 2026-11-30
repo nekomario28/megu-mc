@@ -7941,7 +7941,7 @@ fn window_batch(view: i32) -> usize {
         .count()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ChunkWindow {
     center: (i32, i32),
     radius: i32,
@@ -10481,6 +10481,7 @@ fn warm_chunk_frames(
                 let gen_ticket = allow_generate
                     .then(|| stream_gen::request(dim, cx, cz))
                     .flatten();
+                let revision = plan.revision;
                 let job = FrameJob {
                     plan: *plan,
                     gen: gen_neighborhood(&gen, cx, cz),
@@ -10488,7 +10489,7 @@ fn warm_chunk_frames(
                     gen_ticket,
                 };
                 let ticket =
-                    chunk_frame_pool().request((dim, cx, cz, occluded, plan.revision), job);
+                    chunk_frame_pool().request((dim, cx, cz, occluded, revision), job);
                 warm_state.insert(
                     (cx, cz),
                     ChunkWarmEntry {
@@ -10640,7 +10641,7 @@ fn chunk_send_pass_locked(
         // a gated chunk's neighbours already had its emitters recorded when
         // they went out, so resending them would repeat identical bytes.
         for (cx, cz) in dirty {
-            if !sent.contains(&(cx, cz)) || ack.gated_sent_contains(&(cx, cz)) {
+            if !sent.contains(&(cx, cz)) || ack.gated_sent_contains((cx, cz)) {
                 continue;
             }
             let __t = chunkprof::enabled().then(std::time::Instant::now);

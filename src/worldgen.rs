@@ -1694,7 +1694,7 @@ pub(crate) fn parse_overworld_generator(
         }
         Some("minecraft:flat") => {
             let settings = settings_override.or_else(|| generator.get("settings"))?;
-            parse_flat_overworld(settings, res)
+            parse_flat_overworld(settings, res).map(OverworldGenerator::Flat)
         }
         Some("minecraft:debug") => {
             // The codec's `biome` holder defaults to plains when absent — the
@@ -1737,7 +1737,7 @@ fn parse_flat_overworld(settings: &J, res: fn(&str) -> Option<u32>) -> Option<Fl
     }
     // `FlatLevelGeneratorSettings` refuses a stack taller than the world window
     // (`dwy.c` = 384 in the codec's `a()` sum check).
-    if total_height > u64::from(OVERWORLD_DIMENSION_FACTS.height) {
+    if total_height > u64::try_from(OVERWORLD_DIMENSION_FACTS.height).unwrap_or(0) {
         return None;
     }
     let biome = settings
@@ -1942,7 +1942,7 @@ pub(crate) fn overworld_gen_from_save(
             }
             if !input.is_empty()
                 || layers.iter().map(|&(_, h)| u64::from(h)).sum::<u64>()
-                    > u64::from(OVERWORLD_DIMENSION_FACTS.height)
+                    > u64::try_from(OVERWORLD_DIMENSION_FACTS.height).unwrap_or(0)
             {
                 return None;
             }

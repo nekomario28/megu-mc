@@ -346,7 +346,7 @@ impl<J: StreamJob> Queue<J> {
             } else {
                 match prepared {
                     Ok(p) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        self.job.commit(ticket.key, p, ticket.clone())
+                        self.job.commit(ticket.key, p, Ticket(ticket.clone()))
                     }))
                     .unwrap_or(CommitDisposition::Resolve(false)),
                     Err(()) => CommitDisposition::Resolve(false),
@@ -358,7 +358,7 @@ impl<J: StreamJob> Queue<J> {
                         let mut st = self.lock();
                         st.commit_next += 1;
                     }
-                    ticket.resolve(ok);
+                    Ticket(ticket.clone()).resolve(ok);
                     if ok {
                         STREAMGEN_COMMITTED.fetch_add(1, Ordering::Relaxed);
                         prof_note();

@@ -598,13 +598,18 @@ fn synced_registry_bodies(kind: &str) -> HashMap<String, String> {
     let registry = dynamic_registries()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let map = match kind {
-        "wolf_variant" => &registry.wolf_variant,
-        "painting_variant" => &registry.painting_variant,
+    match kind {
+        "wolf_variant" => {
+            for (id, entry) in &registry.wolf_variant {
+                bodies.insert(id.clone(), entry.raw.clone());
+            }
+        }
+        "painting_variant" => {
+            for (id, entry) in &registry.painting_variant {
+                bodies.insert(id.clone(), entry.raw.clone());
+            }
+        }
         _ => return bodies,
-    };
-    for (id, entry) in map {
-        bodies.insert(id.clone(), entry.raw.clone());
     }
     bodies
 }

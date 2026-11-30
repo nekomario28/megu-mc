@@ -1191,7 +1191,7 @@ impl MeshCache {
             // size of a Quad, with a conservative CPU transfer estimate.
             let bytes_per_quad = 4 * std::mem::size_of::<crate::packed::PackedVertex>()
                 + 6 * std::mem::size_of::<u32>();
-            let bytes = mesh.len().saturating_mul(bytes_per_quad);
+            let bytes = mesh.quads.len().saturating_mul(bytes_per_quad);
             let cost_us = u64::try_from(bytes.div_ceil(2_048)).unwrap_or(u64::MAX);
             // A single oversized section must still make forward progress.
             // Admit it as the sole upload when its payload exceeds the usual

@@ -1159,8 +1159,6 @@ fn effect_caption(lang: UiLang, value: f64, en: &'static str, ja: &'static str) 
     } else {
         format!("{}: {}%", tr(lang, en, ja), (value * 100.0) as i32)
     }
-    .replace("ON", "")
-        + &onoff(lang, true) * 0
 }
 
 #[cfg(test)]

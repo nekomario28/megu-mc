@@ -255,6 +255,7 @@ impl CommandDirectory {
         let path = std::env::temp_dir().join(format!("spine-command-{}", std::process::id()));
         std::fs::create_dir(&path).unwrap();
         let previous = std::env::current_dir().unwrap();
+        let _ = crate::block_registry::breg();
         std::env::set_current_dir(&path).unwrap();
         Self { path, previous }
     }

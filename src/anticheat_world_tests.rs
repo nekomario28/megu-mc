@@ -244,7 +244,8 @@ fn nibble(arr: &[u8; 2048], k: usize) -> u8 {
 
 /// Decode the light half of a chunk packet back into full section lists.
 #[cfg(megu_vanilla_data)]
-fn read_light(p: &[u8], sections: usize) -> (Vec<[u8; 2048]>, Vec<[u8; 2048]>, usize) {
+fn read_light(p: &[u8], dim: DimId) -> (Vec<[u8; 2048]>, Vec<[u8; 2048]>, usize) {
+    let sections = dim.light_sections();
     let mut i = 0;
     let mut masks = [0u64; 4];
     for m in &mut masks {
@@ -271,8 +272,16 @@ fn read_light(p: &[u8], sections: usize) -> (Vec<[u8; 2048]>, Vec<[u8; 2048]>, u
         }
         out
     };
-    let sky = read(masks[0], masks[2], &mut i);
+    let mut sky = read(masks[0], masks[2], &mut i);
     let block = read(masks[1], masks[3], &mut i);
+    if dim.has_skylight() {
+        for (index, section) in sky.iter_mut().enumerate() {
+            let bit = 1u64 << index;
+            if masks[0] & bit == 0 && masks[2] & bit == 0 {
+                section.fill(0xff);
+            }
+        }
+    }
     assert_eq!(i, p.len());
     (sky, block, arrays)
 }
@@ -292,7 +301,6 @@ fn zero_light_sections_use_the_empty_masks_losslessly() {
     assert!(worldgen::init(0, crate::name_to_state));
     ac_test_set_anti_fullbright(Some(false));
     let mut gen: GenSources = HashMap::new();
-    let n = DimId::Overworld.light_sections();
     let mut saved = 0;
     for (cx, cz) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
         chunk_data_opt(cx, cz, DimId::Overworld, &mut gen, true);
@@ -300,7 +308,7 @@ fn zero_light_sections_use_the_empty_masks_losslessly() {
     for (cx, cz) in [(0, 0), (1, 1)] {
         let mut p = Vec::new();
         write_light_arrays(&mut p, cx, cz, DimId::Overworld, &gen);
-        let (sky, block, arrays) = read_light(&p, n);
+        let (sky, block, arrays) = read_light(&p, DimId::Overworld);
         assert_eq!(sky, sky_light_sections_dim(DimId::Overworld, cx, cz));
         assert_eq!(
             block,
@@ -648,7 +656,7 @@ fn map_chunk_light(payload: &[u8], dim: DimId) -> (Vec<[u8; 2048]>, Vec<[u8; 204
         i += 1;
         skip_nbt(payload, &mut i, tag);
     }
-    let (sky, block, _) = read_light(&payload[i..], dim.light_sections());
+    let (sky, block, _) = read_light(&payload[i..], dim);
     (sky, block)
 }
 
