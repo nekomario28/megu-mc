@@ -51,8 +51,8 @@ use megu_client_mesh::ber_instancing::{
 };
 use megu_client_mesh::builtin_shadow_wgsl::{BuiltinShadowQuality, RenderScalePreset};
 use megu_client_mesh::entity_aux_visuals::{
-    end_crystal_beam_height, end_crystal_beam_quads, guardian_beam_quads, lightning_bolt_quads,
-    EntityAuxQuad, GUARDIAN_BEAM_DURATION,
+    end_crystal_beam_height, end_crystal_beam_quads, guardian_beam_quads,
+    lightning_bolt_quads_into, EntityAuxQuad, GUARDIAN_BEAM_DURATION,
 };
 #[cfg(test)]
 use megu_client_mesh::entity_rig::build_entity_rig_mesh_with_mouth_item;
@@ -2579,6 +2579,9 @@ pub struct GpuApp {
     /// Live entity + block-entity mesh staging cache (20 Hz throttle —
     /// the server tick cadence positions actually move at).
     entity_render_cache: LiveEntityRenderCache,
+    /// Retained lit-lane staging geometry — cleared and refilled every
+    /// frame so the beams/shell path allocates nothing once warm.
+    entity_fx_lit_scratch: EntityFxLitGeometry,
     /// Phase-1 seamless dimension transfer (`megu:portal_seamless_v1`)
     /// client state machine: standby prefetch + committed crossfade.
     /// Fed by [`Self::apply_seamless_portal_channel`], advanced by the
@@ -3608,6 +3611,7 @@ impl GpuApp {
             debug_line_scratch: Vec::new(),
             live_particles_staged: false,
             entity_render_cache: LiveEntityRenderCache::default(),
+            entity_fx_lit_scratch: EntityFxLitGeometry::default(),
             seamless_portal: SeamlessDimTransitionState::new(),
             portal_world: PortalWorldView::new(),
             portal_world_dim: None,
@@ -12001,7 +12005,7 @@ impl GpuApp {
             let aspect = viewport[0].max(1) as f32 / viewport[1].max(1) as f32;
             let planes =
                 crate::renderer::frustum_planes_from_view_proj(&camera.view_projection(aspect));
-            let mut fx_lit = EntityFxLitGeometry::default();
+            self.entity_fx_lit_scratch.clear();
             stage_live_entity_aux_quads(
                 live,
                 camera.position.map(f64::from),
@@ -12009,7 +12013,7 @@ impl GpuApp {
                 aux_partial_tick,
                 &mut self.entity_render_cache.entity_aux_quads,
                 &mut self.entity_render_cache.entity_fx_quads,
-                &mut fx_lit,
+                &mut self.entity_fx_lit_scratch,
                 self.entity_appearance.as_ref(),
             );
             // `SlimeOuterLayer` (`gpa`): the translucent shell mesh was
@@ -12023,7 +12027,7 @@ impl GpuApp {
                     if cached.translucent_shell.quads.is_empty() {
                         continue;
                     }
-                    fx_lit.build_mesh(
+                    self.entity_fx_lit_scratch.build_mesh(
                         EntityFxLitLane::Translucent,
                         &cached.translucent_shell,
                         *origin,
@@ -12034,10 +12038,13 @@ impl GpuApp {
                     );
                 }
             }
+            active.renderer.stage_entity_fx_lightning(
+                &self.entity_render_cache.entity_fx_quads,
+                camera.position,
+            );
             active
                 .renderer
-                .stage_entity_fx_lightning(&self.entity_render_cache.entity_fx_quads);
-            active.renderer.stage_entity_fx_lit(&fx_lit);
+                .stage_entity_fx_lit(&self.entity_fx_lit_scratch);
         }
         // `setupGlintTexturing` scrolls on `Util.getMillis()`, so the matrix
         // is rewritten every frame while the geometry above is only restaged
@@ -16083,6 +16090,16 @@ fn entity_rig_pose(live: &LiveSession, eid: i32, tracked: Option<&TrackedEntity>
     // `default_skin_for_uuid`/`resolve_player` reads picks `player_slim`.
     // Only `EntityRigSpec::is_player` rigs consume the flag.
     pose.base.slim_arms = tracked.is_some_and(|entity| default_skin_for_uuid(entity.uuid).1);
+    // `PlayerRenderer.setModelProperties` (`gpo` 79-100): for the local
+    // player the announced `client_information` options own the
+    // `PlayerModelPart` mask and the main hand — the same facts the
+    // first-person viewmodel already reads. Remote players keep the
+    // all-parts default until their synced entity data is decoded.
+    if Some(eid) == live.world.local_player_entity_id {
+        let options = live.client_information_options();
+        pose.player_parts_mask = options.skin_parts;
+        pose.main_hand_left = options.main_hand == 0;
+    }
     // `LivingEntity.fallFlyTicks` / `Entity.getSwimAmount` are client-ticked
     // reconstruction in the session's 20 Hz accumulator.
     pose.base.fall_fly_ticks = live.entity_fall_fly_ticks(eid);
@@ -16767,7 +16784,11 @@ fn extended_entity_pose_key(mut key: u64, pose: &EntityRigPose) -> u64 {
         cape_trim = cape_trim.wrapping_mul(FNV1A64_PRIME)
             ^ ((f64::from(angle) * 16.0).round() as i64 as u64);
     }
-    (key ^ flags ^ equipment ^ cape_trim).wrapping_mul(FNV1A64_PRIME)
+    // `setModelProperties`' part mask and main-hand mirror change which
+    // second-layer boxes and which arm the held-item prism ride, so they
+    // fingerprint like the other rig-level bits.
+    let player_parts = u64::from(pose.player_parts_mask) | u64::from(pose.main_hand_left) << 7;
+    (key ^ flags ^ equipment ^ cape_trim ^ player_parts).wrapping_mul(FNV1A64_PRIME)
 }
 
 /// Per-entity tint: hurt flash overrides, otherwise the golden-ratio
@@ -17599,7 +17620,7 @@ fn stage_live_entity_aux_quads(
 ) {
     out.clear();
     fx_out.clear();
-    *lit_out = EntityFxLitGeometry::default();
+    lit_out.clear();
     for (eid, spec, pos, _) in live.entity_render_entries() {
         if Some(eid) == live.world.camera_entity_id
             || !entity_passes_render_gate(eye, pos, spec.width, spec.height, planes)
@@ -17615,7 +17636,7 @@ fn stage_live_entity_aux_quads(
                 // The quads ride the `RenderType.lightning()` lane
                 // (`entity_fx_pass`): untextured `POSITION_COLOR`,
                 // `SRC_ALPHA, ONE`, depth-writing — not the billboard stream.
-                fx_out.extend(lightning_bolt_quads(eid as u64, origin));
+                lightning_bolt_quads_into(eid as u64, origin, fx_out);
             }
             END_CRYSTAL_ENTITY_TYPE_ID => {
                 // `EndCrystalRenderer.renderCrystalBeams`: the beam runs from

@@ -12913,15 +12913,18 @@ impl GpuRenderer {
     }
 
     /// Stage this frame's lightning-bolt quads for the
-    /// `RenderType.lightning()` lane. Called every frame beside the aux-quad
-    /// particle staging — the bolt geometry is world-space and carries its
-    /// own per-vertex colour, so it never touches the billboard stream.
+    /// `RenderType.lightning()` lane, depth-sorted far-to-near around
+    /// `camera_position` like vanilla's `sortOnUpload` upload sort.
+    /// Called every frame beside the aux-quad particle staging — the bolt
+    /// geometry is world-space and carries its own per-vertex colour, so
+    /// it never touches the billboard stream.
     pub fn stage_entity_fx_lightning(
         &mut self,
         quads: &[megu_client_mesh::entity_aux_visuals::EntityAuxQuad],
+        camera_position: [f32; 3],
     ) {
         self.entity_fx_pass
-            .stage(&self.ctx.device, &self.ctx.queue, quads);
+            .stage(&self.ctx.device, &self.ctx.queue, quads, camera_position);
     }
 
     /// Lightning quads currently staged in the fx lane.

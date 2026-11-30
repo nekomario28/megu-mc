@@ -816,13 +816,14 @@ pub fn classify_entity_rig(entity_type_id: u16) -> Option<EntityRigSpec> {
         height,
         proportions: archetype.proportions(),
         is_player: entity_type_id == 128,
-        // `minecraft:slime` (93) and `minecraft:magma_cube` (67): both render
-        // through `SlimeRenderer`, whose constructor adds `SlimeOuterLayer`
-        // (`gpa`) — the `entity_translucent` shell. `minecraft:shulker` (88)
-        // shares the `SlimeCube` archetype but has its own renderer and no
-        // translucent layer, so the flag keys off the type id, not the
-        // archetype.
-        translucent_shell: matches!(entity_type_id, 67 | 93),
+        // `minecraft:slime` (93): `SlimeRenderer` (`gmm`) adds
+        // `SlimeOuterLayer` (`gpa`) — the `entity_translucent` shell.
+        // `minecraft:magma_cube` (67, `gln`) shares the `SlimeCube`
+        // archetype but its renderer adds no outer layer: the whole cube
+        // draws on the opaque lit path, and `minecraft:shulker` (88) has
+        // its own renderer too — so the flag keys off the type id, not
+        // the archetype.
+        translucent_shell: entity_type_id == 93,
     })
 }
 
@@ -1220,6 +1221,16 @@ pub struct EntityRigPose {
     pub offhand_offset: [f32; 3],
     /// Local XYZ rotation in degrees applied to the off-hand item prism.
     pub offhand_rotation_deg: [f32; 3],
+    /// Vanilla `PlayerModelPart` (`cmy`) bitmask —
+    /// `PlayerRenderer.setModelProperties` (`gpo` 79-100) gates the six
+    /// `PlayerModel.createMesh` second-layer boxes and the cape layer on
+    /// `isModelPartShown`. Only `EntityRigSpec::is_player` rigs consume
+    /// it; [`PLAYER_PARTS_ALL`] keeps every layer visible.
+    pub player_parts_mask: u8,
+    /// `LivingEntity.getMainArm() == LEFT`: vanilla mirrors the arm
+    /// assignment — the attack swing, the held-item side and the
+    /// off-hand swap. The wire default (`btg.a` right) is `false`.
+    pub main_hand_left: bool,
 }
 
 impl Default for EntityRigPose {
@@ -1257,6 +1268,8 @@ impl From<EntityPose> for EntityRigPose {
             main_hand_rotation_deg: [0.0; 3],
             offhand_offset: [0.0; 3],
             offhand_rotation_deg: [0.0; 3],
+            player_parts_mask: PLAYER_PARTS_ALL,
+            main_hand_left: false,
         }
     }
 }
@@ -1276,6 +1289,7 @@ impl EntityRigPose {
             cape_roll_deg: finite_or_zero(self.cape_roll_deg).clamp(-360.0, 360.0),
             cape_yaw_deg: finite_or_zero(self.cape_yaw_deg).clamp(-360.0, 360.0),
             armor_trim_slots: self.armor_trim_slots & ARMOR_SLOT_ALL,
+            player_parts_mask: self.player_parts_mask & PLAYER_PARTS_ALL,
             ..self
         }
     }
@@ -2658,7 +2672,14 @@ fn cape_transform(pose: EntityRigPose) -> PartTransform {
 /// while an elytra is equipped, mirrored by `elytra_equipped`.
 fn add_cape(mesh: &mut ExtrudedMesh, spec: EntityRigSpec, pose: EntityRigPose, dims: &HumanoidDims) {
     use EntityRigPart::*;
-    if !spec.is_player || !pose.cape_visible || pose.elytra_equipped {
+    // `LivingEntityRenderer`'s cape gate (`gnv`/`LivingEntityRenderer` 276):
+    // `isModelPartShown(PlayerModelPart.CAPE)` is part of the same
+    // `setModelProperties` mask the second-layer boxes read.
+    if !spec.is_player
+        || !pose.cape_visible
+        || pose.elytra_equipped
+        || pose.player_parts_mask & PLAYER_PART_CAPE == 0
+    {
         return;
     }
     let s = dims.h / 32.0;
@@ -2720,7 +2741,7 @@ fn humanoid_part_transform(part: EntityRigPart, pose: EntityRigPose) -> PartTran
         head_yaw_deg: base.head_yaw_deg,
         head_pitch_deg: base.head_pitch_deg,
         attack_time: base.swing_progress,
-        right_handed: true,
+        right_handed: !pose.main_hand_left,
         crouching: base.sneaking,
         riding: base.riding,
     });
@@ -3734,16 +3755,29 @@ fn add_humanoid_attachments(
     if pose.main_hand_item {
         let offset = pose.main_hand_offset;
         let rotation = radians3(pose.main_hand_rotation_deg);
-        add_tinted(mesh, spec, pose, RightArm,
-            [ w * 0.48 + offset[0], h * 0.43 + offset[1], -w * 0.22 + offset[2], ],
-            [w * 0.09, h * 0.34, w * 0.09], [w * 0.43, h * 0.73, 0.0], rotation, 0.0, 18);
+        // `LivingEntity.getMainArm()`: the main-hand prism rides the
+        // player's dominant arm — `ItemInHandLayer` renders the held item
+        // on `getMainArm()`, mirrored for left-handers.
+        let (part, side) = if pose.main_hand_left {
+            (LeftArm, -1.0)
+        } else {
+            (RightArm, 1.0)
+        };
+        add_tinted(mesh, spec, pose, part,
+            [ side * w * 0.48 + offset[0], h * 0.43 + offset[1], -w * 0.22 + offset[2], ],
+            [w * 0.09, h * 0.34, w * 0.09], [side * w * 0.43, h * 0.73, 0.0], rotation, 0.0, 18);
     }
     if pose.offhand_item {
         let offset = pose.offhand_offset;
         let rotation = radians3(pose.offhand_rotation_deg);
-        add_tinted(mesh, spec, pose, LeftArm,
-            [ -w * 0.48 + offset[0], h * 0.43 + offset[1], -w * 0.22 + offset[2], ],
-            [w * 0.09, h * 0.30, w * 0.09], [-w * 0.43, h * 0.73, 0.0], rotation, 0.0, 19);
+        let (part, side) = if pose.main_hand_left {
+            (RightArm, 1.0)
+        } else {
+            (LeftArm, -1.0)
+        };
+        add_tinted(mesh, spec, pose, part,
+            [ side * w * 0.48 + offset[0], h * 0.43 + offset[1], -w * 0.22 + offset[2], ],
+            [w * 0.09, h * 0.30, w * 0.09], [side * w * 0.43, h * 0.73, 0.0], rotation, 0.0, 19);
     }
     if pose.armor_visible {
         let slots = if pose.armor_slots == 0 {
@@ -4076,6 +4110,18 @@ fn add_humanoid_weapons(
     }
 }
 
+/// `PlayerModelPart` (`cmy`) ordinals in declaration order — bit `i` of the
+/// mask is `1 << i`. Structural enum positions, not content tables.
+pub const PLAYER_PART_CAPE: u8 = 1 << 0;
+pub const PLAYER_PART_JACKET: u8 = 1 << 1;
+pub const PLAYER_PART_LEFT_SLEEVE: u8 = 1 << 2;
+pub const PLAYER_PART_RIGHT_SLEEVE: u8 = 1 << 3;
+pub const PLAYER_PART_LEFT_PANTS: u8 = 1 << 4;
+pub const PLAYER_PART_RIGHT_PANTS: u8 = 1 << 5;
+pub const PLAYER_PART_HAT: u8 = 1 << 6;
+/// Every `PlayerModelPart` shown — vanilla `Options`' default mask.
+pub const PLAYER_PARTS_ALL: u8 = 0x7F;
+
 /// Optional inflated second shell for every body part when the 3D skin-layer
 /// flag is set.
 ///
@@ -4101,17 +4147,40 @@ fn add_humanoid_skin_layers(
     if spec.is_player {
         // Vanilla player second layer: six boxes with the authored px
         // inflates; UV nets resolve through the overlay `RigUvSlot`s.
-        add(mesh, spec, pose, Head, [0.0, h * 0.875, 0.0], head_size, head_pivot, [0.0; 3],
-            PLAYER_HAT_INFLATE);
-        add(mesh, spec, pose, Torso, [0.0, h * (leg_h + torso_h * 0.5), 0.0],
-            [w * 0.66, h * torso_h, w * torso_depth], torso_pivot, [0.0; 3], PLAYER_OVERLAY_INFLATE);
+        // `PlayerRenderer.setModelProperties` (`gpo` 79-100) shows each
+        // box only while its `PlayerModelPart` bit is set — the rig's
+        // `LeftArm`/`RightArm`/`LeftLeg`/`RightLeg` map to Vanilla's
+        // authored `left_*`/`right_*` parts through the same mirror every
+        // other biped part uses.
+        let mask = pose.player_parts_mask;
+        if mask & PLAYER_PART_HAT != 0 {
+            add(mesh, spec, pose, Head, [0.0, h * 0.875, 0.0], head_size, head_pivot, [0.0; 3],
+                PLAYER_HAT_INFLATE);
+        }
+        if mask & PLAYER_PART_JACKET != 0 {
+            add(mesh, spec, pose, Torso, [0.0, h * (leg_h + torso_h * 0.5), 0.0],
+                [w * 0.66, h * torso_h, w * torso_depth], torso_pivot, [0.0; 3],
+                PLAYER_OVERLAY_INFLATE);
+        }
         let arm_w = humanoid_arm_width(spec, pose, limb_w);
-        for (part, side) in [(LeftArm, -1.0_f32), (RightArm, 1.0)] {
+        for (part, side, bit) in [
+            (LeftArm, -1.0_f32, PLAYER_PART_LEFT_SLEEVE),
+            (RightArm, 1.0, PLAYER_PART_RIGHT_SLEEVE),
+        ] {
+            if mask & bit == 0 {
+                continue;
+            }
             let pivot = [side * w * 0.43, h * 0.72, 0.0];
             add(mesh, spec, pose, part, [pivot[0], h * 0.50, 0.0],
                 [w * arm_w, h * 0.40, w * limb_d], pivot, [0.0; 3], PLAYER_OVERLAY_INFLATE);
         }
-        for (part, side) in [(LeftLeg, -1.0_f32), (RightLeg, 1.0)] {
+        for (part, side, bit) in [
+            (LeftLeg, -1.0_f32, PLAYER_PART_LEFT_PANTS),
+            (RightLeg, 1.0, PLAYER_PART_RIGHT_PANTS),
+        ] {
+            if mask & bit == 0 {
+                continue;
+            }
             let pivot = [side * w * 0.18, h * leg_h, 0.0];
             add(mesh, spec, pose, part, [pivot[0], h * leg_h * 0.5, 0.0],
                 [w * (limb_w + 0.04), h * leg_h, w * (limb_d + 0.03)], pivot, [0.0; 3],

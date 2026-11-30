@@ -3,8 +3,9 @@
 use std::f32::consts::FRAC_PI_2;
 
 use megu_client_mesh::entity_rig::{
-    build_entity_from_cem_boxes, build_entity_rig_mesh, classify_entity_rig,
-    entity_mesh_fingerprint, CemBox, EntityPose, EntityRigArchetype, EntityRigPart,
+    build_entity_from_cem_boxes, build_entity_rig_mesh, build_entity_rig_mesh_with_pose,
+    classify_entity_rig, entity_mesh_fingerprint, CemBox, EntityPose, EntityRigArchetype,
+    EntityRigPart, EntityRigPose, PLAYER_PARTS_ALL, PLAYER_PART_HAT,
 };
 use megu_client_mesh::vanilla_plus_3d::ExtrudedMesh;
 
@@ -223,6 +224,68 @@ fn baby_is_shorter_and_skin_overlay_adds_quads() {
         assert_eq!(layered.quad_count(), base.quad_count() + 36);
         verify_mesh(&layered);
     }
+}
+
+/// `PlayerRenderer.setModelProperties` (`gpo` 79-100): the `cmy` mask gates
+/// each `PlayerModel.createMesh` second-layer box independently — mask `0`
+/// drops all six overlays, a single bit keeps exactly its own cube.
+#[test]
+fn player_model_parts_mask_gates_the_second_layer() {
+    let spec = classify_entity_rig(128).unwrap();
+    let base_pose = EntityPose {
+        enable_skin_3d_layers: true,
+        ..EntityPose::default()
+    };
+    let rig = |mask: u8| {
+        build_entity_rig_mesh_with_pose(
+            spec,
+            EntityRigPose {
+                base: base_pose,
+                player_parts_mask: mask,
+                ..EntityRigPose::default()
+            },
+        )
+    };
+    let unlayered = build_entity_rig_mesh(spec, EntityPose::default());
+    let full = rig(PLAYER_PARTS_ALL);
+    assert_eq!(full.quad_count(), unlayered.quad_count() + 36);
+    assert_eq!(rig(0).quad_count(), unlayered.quad_count());
+    // One box is six quads: the hat bit alone adds exactly its cube.
+    assert_eq!(
+        rig(PLAYER_PART_HAT).quad_count(),
+        unlayered.quad_count() + 6
+    );
+    verify_mesh(&rig(PLAYER_PART_HAT));
+}
+
+/// `LivingEntity.getMainArm()`: the held-item prism rides the dominant arm —
+/// left-handed mirrors it to the rig's `LeftArm` (negative X).
+#[test]
+fn main_hand_left_mirrors_the_held_item_prism() {
+    let spec = classify_entity_rig(128).unwrap();
+    let rig = |left: bool| {
+        build_entity_rig_mesh_with_pose(
+            spec,
+            EntityRigPose {
+                main_hand_item: true,
+                main_hand_left: left,
+                ..EntityRigPose::default()
+            },
+        )
+    };
+    let prism_x = |mesh: &ExtrudedMesh| -> Vec<f32> {
+        mesh.quads
+            .iter()
+            .filter(|quad| quad.tint_index == 18)
+            .flat_map(|quad| quad.positions.iter().map(|p| p[0]))
+            .collect()
+    };
+    let right = prism_x(&rig(false));
+    let left = prism_x(&rig(true));
+    assert!(!right.is_empty() && !left.is_empty());
+    assert!(right.iter().all(|x| *x > 0.0), "right hand: {right:?}");
+    assert!(left.iter().all(|x| *x < 0.0), "left hand: {left:?}");
+    verify_mesh(&rig(true));
 }
 
 #[test]

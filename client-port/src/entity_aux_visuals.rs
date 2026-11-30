@@ -661,6 +661,16 @@ fn lightning_bolt_quad(
 /// The returned quads are in world space at `origin` (the bolt entity's
 /// position), with the same RGBA `(0.45, 0.45, 0.5, 0.3)` on every vertex.
 pub fn lightning_bolt_quads(seed: u64, origin: [f32; 3]) -> Vec<EntityAuxQuad> {
+    let mut quads = Vec::with_capacity(LIGHTNING_BOLT_LAYERS * 56);
+    lightning_bolt_quads_into(seed, origin, &mut quads);
+    quads
+}
+
+/// Append form of [`lightning_bolt_quads`] for per-frame staging lanes
+/// that retain their quad buffer across frames — the windowed fx lane
+/// clears and refills one scratch `Vec` instead of allocating a fresh
+/// bolt buffer per entity per frame.
+pub fn lightning_bolt_quads_into(seed: u64, origin: [f32; 3], quads: &mut Vec<EntityAuxQuad>) {
     let mut spine_x = [0.0f32; LIGHTNING_BOLT_SEGMENTS];
     let mut spine_z = [0.0f32; LIGHTNING_BOLT_SEGMENTS];
     let mut random = VanillaRandom::new(seed);
@@ -673,7 +683,6 @@ pub fn lightning_bolt_quads(seed: u64, origin: [f32; 3]) -> Vec<EntityAuxQuad> {
         fz += random.next_int(11) as f32 - 5.0;
     }
 
-    let mut quads = Vec::with_capacity(LIGHTNING_BOLT_LAYERS * 56);
     for layer in 0..LIGHTNING_BOLT_LAYERS {
         let mut random = VanillaRandom::new(seed);
         for branch in 0..LIGHTNING_BOLT_BRANCHES {
@@ -717,7 +726,7 @@ pub fn lightning_bolt_quads(seed: u64, origin: [f32; 3]) -> Vec<EntityAuxQuad> {
                 ];
                 for (a, b, c, d) in flags {
                     lightning_bolt_quad(
-                        &mut quads,
+                        quads,
                         origin,
                         x,
                         z,
@@ -736,7 +745,6 @@ pub fn lightning_bolt_quads(seed: u64, origin: [f32; 3]) -> Vec<EntityAuxQuad> {
             }
         }
     }
-    quads
 }
 
 /// End-crystal beam constants from `EndCrystalRenderer` (`gkd`) and the shared

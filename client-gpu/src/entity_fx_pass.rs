@@ -115,9 +115,58 @@ impl EntityFxGeometry {
     /// untextured bolt draw.
     pub fn build_lightning(quads: &[EntityAuxQuad]) -> Self {
         let mut geometry = Self::default();
-        let vertices = &mut geometry.lightning_vertices;
-        let indices = &mut geometry.lightning_indices;
-        for quad in quads {
+        let mut order = Vec::new();
+        let mut keys = Vec::new();
+        Self::build_lightning_into(
+            quads,
+            None,
+            &mut order,
+            &mut keys,
+            &mut geometry.lightning_vertices,
+            &mut geometry.lightning_indices,
+        );
+        geometry
+    }
+
+    /// `RenderType.lightning()` sorts on upload (`gfh.bH`): when
+    /// `sort_camera` is `Some`, order the quads far-to-near by squared
+    /// distance from the camera to each quad's centroid — vanilla's
+    /// `MeshData.sortQuads` centroid is the midpoint of vertices 0 and 2
+    /// — so nearer bolt quads blend over farther ones. `None` keeps
+    /// input order. `order`, `keys`, `vertices` and `indices` are
+    /// caller-retained scratch, so the per-frame staging path allocates
+    /// nothing once capacities warm up.
+    pub fn build_lightning_into(
+        quads: &[EntityAuxQuad],
+        sort_camera: Option<[f32; 3]>,
+        order: &mut Vec<u32>,
+        keys: &mut Vec<f32>,
+        vertices: &mut Vec<EntityFxVertex>,
+        indices: &mut Vec<u32>,
+    ) {
+        vertices.clear();
+        indices.clear();
+        order.clear();
+        keys.clear();
+        order.extend(0..quads.len() as u32);
+        if let Some(camera) = sort_camera {
+            keys.reserve(quads.len());
+            for quad in quads {
+                let a = quad.vertices[0].position;
+                let b = quad.vertices[2].position;
+                let d = [
+                    (a[0] + b[0]) * 0.5 - camera[0],
+                    (a[1] + b[1]) * 0.5 - camera[1],
+                    (a[2] + b[2]) * 0.5 - camera[2],
+                ];
+                keys.push(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+            }
+            // `VertexSorting.byDistance` merge-sorts descending distance;
+            // `sort_by` is stable, so equal keys keep input order.
+            order.sort_by(|&a, &b| keys[b as usize].total_cmp(&keys[a as usize]));
+        }
+        for &quad_index in order.iter() {
+            let quad = &quads[quad_index as usize];
             if vertices.len() / 4 >= MAX_LIGHTNING_QUADS {
                 break;
             }
@@ -135,7 +184,6 @@ impl EntityFxGeometry {
             }
             indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
         }
-        geometry
     }
 }
 
@@ -221,6 +269,13 @@ pub struct EntityFxPass {
     atlas_resident: bool,
     lightmap_bind_group: wgpu::BindGroup,
     lightmap_resident: bool,
+    // Retained CPU-side scratch for the lightning staging path — taking
+    // and restoring these keeps their capacity across frames so a
+    // steady-state `stage` allocates nothing.
+    scratch_vertices: Vec<EntityFxVertex>,
+    scratch_indices: Vec<u32>,
+    sort_order: Vec<u32>,
+    sort_keys: Vec<f32>,
 }
 
 struct EntityFxRing {
@@ -487,6 +542,10 @@ impl EntityFxPass {
             atlas_resident: false,
             lightmap_bind_group,
             lightmap_resident: true,
+            scratch_vertices: Vec::new(),
+            scratch_indices: Vec::new(),
+            sort_order: Vec::new(),
+            sort_keys: Vec::new(),
         }
     }
 
@@ -515,41 +574,59 @@ impl EntityFxPass {
         self.atlas_resident = true;
     }
 
-    /// Stage one frame of lightning quads. An empty slice clears the lane —
-    /// no bolt geometry is ever invented for an entity that is not a bolt.
-    pub fn stage(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, quads: &[EntityAuxQuad]) {
-        let geometry = EntityFxGeometry::build_lightning(quads);
-        self.quad_count = geometry.lightning_vertices.len() / 4;
-        if geometry.lightning_indices.is_empty() {
+    /// Stage one frame of lightning quads, depth-sorted far-to-near
+    /// around `camera_position` exactly like vanilla's
+    /// `RenderType.lightning()` `sortOnUpload` (`gfh.bH`). An empty slice
+    /// clears the lane — no bolt geometry is ever invented for an entity
+    /// that is not a bolt.
+    pub fn stage(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        quads: &[EntityAuxQuad],
+        camera_position: [f32; 3],
+    ) {
+        let mut vertices = std::mem::take(&mut self.scratch_vertices);
+        let mut indices = std::mem::take(&mut self.scratch_indices);
+        let mut order = std::mem::take(&mut self.sort_order);
+        let mut keys = std::mem::take(&mut self.sort_keys);
+        EntityFxGeometry::build_lightning_into(
+            quads,
+            Some(camera_position),
+            &mut order,
+            &mut keys,
+            &mut vertices,
+            &mut indices,
+        );
+        self.quad_count = vertices.len() / 4;
+        if indices.is_empty() {
             if let Some(ring) = self.ring.as_mut() {
                 ring.index_count = 0;
             }
-            return;
+        } else {
+            let ring = self.ring.get_or_insert_with(|| EntityFxRing {
+                vertices: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("entity-fx-lightning"),
+                    size: (vertices.len() * std::mem::size_of::<EntityFxVertex>()) as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                indices: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("entity-fx-lightning"),
+                    size: (indices.len() * std::mem::size_of::<u32>()) as u64,
+                    usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                vertex_capacity: vertices.len(),
+                index_capacity: indices.len(),
+                index_count: 0,
+            });
+            ring.write(device, queue, &vertices, &indices);
         }
-        let ring = self.ring.get_or_insert_with(|| EntityFxRing {
-            vertices: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("entity-fx-lightning"),
-                size: (geometry.lightning_vertices.len() * std::mem::size_of::<EntityFxVertex>())
-                    as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
-            indices: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("entity-fx-lightning"),
-                size: (geometry.lightning_indices.len() * std::mem::size_of::<u32>()) as u64,
-                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
-            vertex_capacity: geometry.lightning_vertices.len(),
-            index_capacity: geometry.lightning_indices.len(),
-            index_count: 0,
-        });
-        ring.write(
-            device,
-            queue,
-            &geometry.lightning_vertices,
-            &geometry.lightning_indices,
-        );
+        self.scratch_vertices = vertices;
+        self.scratch_indices = indices;
+        self.sort_order = order;
+        self.sort_keys = keys;
     }
 
     /// Stage one frame of lit-lane geometry. An empty geometry clears both
@@ -879,6 +956,16 @@ impl EntityFxLitGeometry {
         )
     }
 
+    /// Empty every lane while retaining buffer capacity — the per-frame
+    /// staging path clears and refills one retained geometry instead of
+    /// assigning a fresh `Default` each frame.
+    pub fn clear(&mut self) {
+        self.cutout_vertices.clear();
+        self.cutout_indices.clear();
+        self.translucent_vertices.clear();
+        self.translucent_indices.clear();
+    }
+
     fn lane_mut(&mut self, lane: EntityFxLitLane) -> (&mut Vec<EntityFxLitVertex>, &mut Vec<u32>) {
         match lane {
             EntityFxLitLane::Cutout => (&mut self.cutout_vertices, &mut self.cutout_indices),
@@ -1191,6 +1278,57 @@ mod tests {
         let many = vec![aux_quad(0); MAX_LIGHTNING_QUADS + 8];
         let geometry = EntityFxGeometry::build_lightning(&many);
         assert_eq!(geometry.lightning_vertices.len(), MAX_LIGHTNING_QUADS * 4);
+    }
+
+    /// `RenderType.lightning()`'s `sortOnUpload` (`gfh.bH` →
+    /// `MeshData.sortQuads`): with a camera, quads emit far-to-near by
+    /// squared centroid distance; the caller-retained scratch buffers
+    /// rebuild contents on the next call.
+    #[test]
+    fn lightning_geometry_sorts_far_to_near_like_vanilla() {
+        let near = aux_quad(1);
+        let far = aux_quad(10);
+        let mut order = Vec::new();
+        let mut keys = Vec::new();
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        EntityFxGeometry::build_lightning_into(
+            &[near, far],
+            Some([0.0, 0.0, 0.0]),
+            &mut order,
+            &mut keys,
+            &mut vertices,
+            &mut indices,
+        );
+        assert_eq!(vertices.len(), 8);
+        // Centroid of each `aux_quad` is (1, seed_offset, 0): the y=10
+        // quad is farther and must emit first.
+        assert_eq!(vertices[0].position, [0.0, 10.0, 0.0]);
+        EntityFxGeometry::build_lightning_into(
+            &[far, near],
+            Some([0.0, 0.0, 0.0]),
+            &mut order,
+            &mut keys,
+            &mut vertices,
+            &mut indices,
+        );
+        assert_eq!(vertices.len(), 8);
+        assert_eq!(vertices[0].position, [0.0, 10.0, 0.0]);
+        // `None` keeps input order — the unsorted `build_lightning`
+        // contract the other tests pin.
+        let mut order = Vec::new();
+        let mut keys = Vec::new();
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        EntityFxGeometry::build_lightning_into(
+            &[near, far],
+            None,
+            &mut order,
+            &mut keys,
+            &mut vertices,
+            &mut indices,
+        );
+        assert_eq!(vertices[0].position, [0.0, 1.0, 0.0]);
     }
 
     /// `entity_smooth_cutout` (`gfh.k`/`bk`, end-crystal beam) and
