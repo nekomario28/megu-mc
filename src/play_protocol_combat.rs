@@ -171,11 +171,244 @@ fn sheep_dye_interact(me: &Arc<Client>, target: i32, slot: i16) -> bool {
     true
 }
 
-/// `MushroomCow.Variant.BROWN`. The variant rides the entity data in vanilla;
-/// this runtime does not carry it yet, so every mooshroom reports the default
-/// red variant and the brown branch below is unreachable until it does.
-fn mooshroom_is_brown(_mob: &Mob) -> bool {
-    false
+/// `Creeper.mobInteract` with flint and steel: `ignite()` sets
+/// `DATA_IS_IGNITED` (the fuse then grows without a target) and the held
+/// item takes one durability point. Vanilla plays `entity.creeper.primed`.
+fn creeper_flint_ignite_interact(me: &Arc<Client>, target: i32, slot: i16) -> bool {
+    if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 3
+        || !me
+            .seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&target)
+    {
+        return false;
+    }
+    let is_creeper = mobs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|m| m.eid == target && m.etype == 23);
+    if !is_creeper {
+        return false;
+    }
+    let held_flint = me
+        .inv
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&slot)
+        .is_some_and(|stack| item_to_name(stack.0) == Some("flint_and_steel"));
+    if !held_flint {
+        return false;
+    }
+    ignite_creeper(target);
+    damage_inv_slot(me, slot);
+    let (x, y, z, ..) = mobs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|m| m.eid == target)
+        .map(|m| *m.pos.lock().unwrap_or_else(|e| e.into_inner()))
+        .unwrap_or((0.0, 0.0, 0.0, 0.0, 0.0));
+    play_world_sound(
+        *me.dim.lock().unwrap_or_else(|e| e.into_inner()),
+        "entity.creeper.primed",
+        SOUND_SOURCE_NEUTRAL,
+        x,
+        y,
+        z,
+        1.0,
+        0.5,
+    );
+    true
+}
+
+/// `ItemFrame.interact` (`cja.a(cmx, bqq)`): an occupied frame rotates on any
+/// hand (`setRotation(F() + 1)`, stored `% 8`); an empty frame takes the held
+/// stack as a `copyWithCount(1)` (`setItem`) and shrinks the hand by one. A
+/// tracked `filled_map` is refused (`MapItem.getSavedData` non-null) so the
+/// map keeps its own use.
+fn frame_interact(me: &Arc<Client>, target: i32, hand_slot: i16) -> bool {
+    if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 3 {
+        return false;
+    }
+    let mut gen = generated_content()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(fi) = gen.frames.iter().position(|f| f.eid == target) else {
+        return false;
+    };
+    let held = me
+        .inv
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&hand_slot)
+        .cloned();
+    let held_empty = held.as_ref().map_or(true, |s| s.0 <= 0 || s.1 == 0);
+    if gen.frames[fi].item().is_some() {
+        let rot = (gen.frames[fi].rotation() + 1).rem_euclid(8);
+        frame_set_field(
+            &mut gen.frames[fi],
+            "ItemRotation",
+            crate::nbt::Tag::Byte(rot as i8),
+        );
+        let dim = gen.frames[fi].dim();
+        let pos = gen.frames[fi].pos().unwrap_or([0.0; 3]);
+        drop(gen);
+        broadcast_frame_rotation(target, rot);
+        play_world_sound(
+            dim,
+            "entity.item_frame.rotate",
+            SOUND_SOURCE_NEUTRAL,
+            pos[0],
+            pos[1],
+            pos[2],
+            1.0,
+            1.0,
+        );
+        return true;
+    }
+    let Some(stack) = held.filter(|_| !held_empty) else {
+        // Empty hand on an empty frame: vanilla answers SUCCESS, nothing moves.
+        return true;
+    };
+    if item_to_name(stack.0) == Some("filled_map")
+        && comp_varint(&stack.2, COMP_MAP_ID).is_some()
+    {
+        return true;
+    }
+    // `setItem` stores `itemstack.copyWithCount(1)` — components included.
+    let stored: Stack = (stack.0, 1, stack.2.clone());
+    let Some(nbt) = stack_to_nbt(0, &stored) else {
+        return true;
+    };
+    frame_set_field(&mut gen.frames[fi], "Item", nbt);
+    let dim = gen.frames[fi].dim();
+    let pos = gen.frames[fi].pos().unwrap_or([0.0; 3]);
+    drop(gen);
+    consume_one_item(me, hand_slot);
+    broadcast_frame_item(target, Some(&stored));
+    play_world_sound(
+        dim,
+        "entity.item_frame.add_item",
+        SOUND_SOURCE_NEUTRAL,
+        pos[0],
+        pos[1],
+        pos[2],
+        1.0,
+        1.0,
+    );
+    true
+}
+
+/// `ItemFrame.hurt` (`cja.a(brk, float)`): while the frame holds a stack and
+/// the hit is not the creative bypass, the item pops off as an entity, the
+/// `Item` tag clears and `DATA_ITEM` broadcasts the empty stack — the frame
+/// itself survives. Otherwise the normal `Entity.hurt` path runs: the frame
+/// breaks and its stack spills like `dropAllDeathLoot` (`dB`).
+fn item_frame_attack(target: i32, creative: bool) -> bool {
+    enum Outcome {
+        Pop {
+            dim: DimId,
+            pos: [f64; 3],
+            stack: Stack,
+        },
+        Break {
+            dim: DimId,
+            pos: [f64; 3],
+            stack: Option<Stack>,
+        },
+    }
+    let outcome = with_save_guard(|| {
+        let mut gen = generated_content()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let fi = gen.frames.iter().position(|f| f.eid == target)?;
+        let frame = gen.frames[fi].clone();
+        let stack = frame_item_stack(&frame);
+        let pos = frame.pos().unwrap_or([0.0; 3]);
+        let dim = frame.dim();
+        if stack.is_some() && !creative {
+            if let crate::nbt::Tag::Compound(fields) = &mut gen.frames[fi].data {
+                fields.remove(&crate::nbt::NbtString::text("Item"));
+            }
+            Some(Outcome::Pop {
+                dim,
+                pos,
+                stack: stack.unwrap(),
+            })
+        } else {
+            gen.frames.remove(fi);
+            Some(Outcome::Break { dim, pos, stack })
+        }
+    });
+    let Some(outcome) = outcome else {
+        return false;
+    };
+    match outcome {
+        Outcome::Pop { dim, pos, stack } => {
+            if gr_do_entity_drops() {
+                spawn_frame_drop(dim, pos, &stack);
+            }
+            broadcast_frame_item(target, None);
+            play_world_sound(
+                dim,
+                "entity.item_frame.remove_item",
+                SOUND_SOURCE_NEUTRAL,
+                pos[0],
+                pos[1],
+                pos[2],
+                1.0,
+                1.0,
+            );
+        }
+        Outcome::Break { dim, pos, stack } => {
+            if !creative && gr_do_entity_drops() {
+                if let Some(s) = &stack {
+                    spawn_frame_drop(dim, pos, s);
+                }
+            }
+            broadcast_seen_destroy(target);
+            play_world_sound(
+                dim,
+                "entity.item_frame.break",
+                SOUND_SOURCE_NEUTRAL,
+                pos[0],
+                pos[1],
+                pos[2],
+                1.0,
+                1.0,
+            );
+        }
+    }
+    true
+}
+
+/// Spawn the popped/framed stack as an item entity, mirroring the drop half
+/// of `break_generated_cart`.
+fn spawn_frame_drop(dim: DimId, pos: [f64; 3], stack: &Stack) {
+    let mut ds = drops().lock().unwrap_or_else(|e| e.into_inner());
+    ds.push(
+        Drop {
+            eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
+            x: pos[0],
+            y: pos[1] + 0.1,
+            z: pos[2],
+            item: stack.0,
+            cnt: stack.1,
+            comps: stack.2.clone(),
+            age: 0,
+            target: None,
+            thrower: None,
+        }
+        .world_scatter(dim),
+    );
+}
+
+/// `MushroomCow.Variant.BROWN` — the `DATA_TYPE` string `thunderHit` and
+/// breeding write; `is_mooshroom_brown` is the synced-data store.
+fn mooshroom_is_brown(mob: &Mob) -> bool {
+    is_mooshroom_brown(mob.eid)
 }
 
 /// The mushroom a sheared mooshroom gives up (`MushroomCow.shear` drops the
@@ -288,6 +521,11 @@ fn play_c2s_use_entity_interact(
         }
         return PlayPacketControl::Skip;
     }
+    // `ItemFrame.interact` (`cja.a(cmx, bqq)`): rotate an occupied frame, or
+    // frame the held stack in an empty one.
+    if frame_interact(me, target, hand_slot) {
+        return PlayPacketControl::Skip;
+    }
     // `LeashFenceKnotEntity.interact` runs `LeadItem.bindPlayerMobs`:
     // every mob leashed to this player re-anchors onto the knot.
     if let Some(&(kdim, kpos)) = leash_knots()
@@ -309,6 +547,10 @@ fn play_c2s_use_entity_interact(
         return PlayPacketControl::Skip;
     }
     if sheep_dye_interact(me, target, hand_slot) {
+        return PlayPacketControl::Skip;
+    }
+    // `Creeper.mobInteract` with flint and steel ignites the fuse.
+    if creeper_flint_ignite_interact(me, target, hand_slot) {
         return PlayPacketControl::Skip;
     }
     // `IronGolem`/`SnowGolem`/`Allay` `mobInteract` — ingot
@@ -854,6 +1096,10 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
     if target != me.eid {
         let gm = *me.gm.lock().unwrap_or_else(|e| e.into_inner());
         if gm != 3 && break_generated_cart(target, gm != 1) {
+            return PlayPacketControl::Skip;
+        }
+        // `ItemFrame.hurt`: pop the framed stack or break the frame.
+        if item_frame_attack(target, gm == 1) {
             return PlayPacketControl::Skip;
         }
         let mut found: Option<(i32, String, f32, f32)> = None;

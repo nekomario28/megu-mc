@@ -5477,6 +5477,9 @@ fn live_villager_tick(tick: u64) {
     let mut family = village_lock(live_villager_family_states());
     family.retain(|eid, _| live_eids.contains(eid));
     let mut farmer_jobs = Vec::new();
+    // `Villager.DATA_VILLAGER_DATA` dirty edges: profession/level mutations
+    // (POI claims, trades, cures) sync after the `live_villagers` lock drops.
+    let mut meta_dirty: Vec<(i32, i32, i32, DimId, BlockPos)> = Vec::new();
     for &(eid, uuid, dim, position) in &live {
         let villager = villagers
             .entry(eid)
@@ -5516,6 +5519,13 @@ fn live_villager_tick(tick: u64) {
         let (activity, _) = with_village_pois(dim, |pois| {
             villager.tick_brain(pois, position, world_time, baby, panicking)
         });
+        meta_dirty.push((
+            eid,
+            villager.profession as i32,
+            villager.level() as i32,
+            dim,
+            position,
+        ));
         if activity == VillagerActivity::Work
             && villager.profession == VillagerProfession::Farmer
         {
@@ -5539,6 +5549,11 @@ fn live_villager_tick(tick: u64) {
     // visiting the villager registry.
     drop(family);
     drop(villagers);
+    for (eid, profession, level, dim, position) in meta_dirty {
+        sync_villager_meta(eid, profession, level, || {
+            villager_kind_at(dim, position.0 as f64, position.1 as f64, position.2 as f64)
+        });
+    }
     if !farmer_jobs.is_empty() && gamerule_live_value("mobGriefing") != 0 {
         if let Some(reg) = breg() {
             for (eid, dim, position, site) in farmer_jobs {

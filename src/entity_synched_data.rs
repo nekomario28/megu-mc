@@ -83,6 +83,336 @@ fn forget_mob_meta(eid: i32) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&eid);
+    mooshroom_brown()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&eid);
+    mooshroom_last_bolt()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&eid);
+    creeper_ignited()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&eid);
+    villager_meta_sent()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&eid);
+    shulker_peek_sent()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&eid);
+    guardian_meta_sent()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&eid);
+    creeper_swell_sent()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&eid);
+}
+
+// ---------- change-event state (lane W12-ENTITY-STATE-METADATA-2) ----------
+//
+// Vanilla's `SynchedEntityData` dirty flags turn every mutation below into a
+// `ClientboundSetEntityDataPacket` the tick it happens. Megu keeps the same
+// facts in per-eid stores here; each `sync_*` compares against the last value
+// this entity's watchers were sent (seeded by the spawn emission) and
+// broadcasts only the changed `(index, serializer)` pair.
+
+/// `MushroomCow` brown-variant eids. Vanilla stores the variant on
+/// `DATA_TYPE` (index 17, `String`); a natural mooshroom is always `red` —
+/// brown arrives only through `MushroomCow.thunderHit` or breeding.
+fn mooshroom_brown() -> &'static Mutex<HashSet<i32>> {
+    static BROWN: OnceLock<Mutex<HashSet<i32>>> = OnceLock::new();
+    BROWN.get_or_init(Mutex::default)
+}
+
+/// The lightning-bolt entity id that last toggled each mooshroom — vanilla's
+/// `MushroomCow.ch` (`lastLightningBoltUUID`): the same bolt cannot toggle a
+/// mooshroom twice.
+fn mooshroom_last_bolt() -> &'static Mutex<HashMap<i32, i32>> {
+    static LAST: OnceLock<Mutex<HashMap<i32, i32>>> = OnceLock::new();
+    LAST.get_or_init(Mutex::default)
+}
+
+/// `MushroomCow.thunderHit`: a bolt that has not already toggled this
+/// mooshroom flips `red`/`brown` and returns `true` (the caller plays the
+/// `entity.mooshroom.convert` sound and broadcasts `DATA_TYPE`).
+fn mooshroom_thunder_hit(eid: i32, bolt_eid: i32) -> bool {
+    let mut last = mooshroom_last_bolt()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if last.get(&eid) == Some(&bolt_eid) {
+        return false;
+    }
+    last.insert(eid, bolt_eid);
+    drop(last);
+    let mut brown = mooshroom_brown().lock().unwrap_or_else(|e| e.into_inner());
+    if brown.contains(&eid) {
+        brown.remove(&eid);
+    } else {
+        brown.insert(eid);
+    }
+    true
+}
+
+/// Whether this mooshroom's `DATA_TYPE` is `brown` — read by the shear drop
+/// (`MushroomCow.shear` picks the variant's mushroom block) and spawn meta.
+fn is_mooshroom_brown(eid: i32) -> bool {
+    mooshroom_brown()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&eid)
+}
+
+/// `Creeper` `DATA_IS_IGNITED` (index 18): flint-and-steel ignition is
+/// irrevocable until the fuse resolves, so this is a set, not a flag that
+/// ticks back down.
+fn creeper_ignited() -> &'static Mutex<HashSet<i32>> {
+    static IGNITED: OnceLock<Mutex<HashSet<i32>>> = OnceLock::new();
+    IGNITED.get_or_init(Mutex::default)
+}
+
+fn is_creeper_ignited(eid: i32) -> bool {
+    creeper_ignited()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&eid)
+}
+
+/// `Creeper.ignite()` (`mobInteract` with flint and steel): set
+/// `DATA_IS_IGNITED` and let the fuse grow regardless of target.
+pub(crate) fn ignite_creeper(eid: i32) {
+    creeper_ignited()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(eid);
+    broadcast_mob_meta(eid, 18, MetaValue::Boolean(true));
+}
+
+/// Last `(kind, profession, level)` `VillagerData` sent for each villager eid
+/// — the spawn emission and every change broadcast update it, so the dirty
+/// check in `live_villager_tick` compares against what watchers hold.
+fn villager_meta_sent() -> &'static Mutex<HashMap<i32, (i32, i32, i32)>> {
+    static SENT: OnceLock<Mutex<HashMap<i32, (i32, i32, i32)>>> = OnceLock::new();
+    SENT.get_or_init(Mutex::default)
+}
+
+/// Last `DATA_PEEK` byte sent for each shulker eid.
+fn shulker_peek_sent() -> &'static Mutex<HashMap<i32, u8>> {
+    static SENT: OnceLock<Mutex<HashMap<i32, u8>>> = OnceLock::new();
+    SENT.get_or_init(Mutex::default)
+}
+
+/// Last `(DATA_ID_MOVING, DATA_ID_ATTACK_TARGET)` pair sent per guardian eid.
+fn guardian_meta_sent() -> &'static Mutex<HashMap<i32, (bool, i32)>> {
+    static SENT: OnceLock<Mutex<HashMap<i32, (bool, i32)>>> = OnceLock::new();
+    SENT.get_or_init(Mutex::default)
+}
+
+/// Last `DATA_SWELL_DIR` int sent per creeper eid.
+fn creeper_swell_sent() -> &'static Mutex<HashMap<i32, i32>> {
+    static SENT: OnceLock<Mutex<HashMap<i32, i32>>> = OnceLock::new();
+    SENT.get_or_init(Mutex::default)
+}
+
+/// `VillagerType.byBiome` kind id for a spawn position: the biome name at
+/// `(dim, x, y, z)` resolved through the bytecode-derived
+/// `biome_to_villager_type` table; unmapped biomes get the `plains` default.
+fn villager_kind_at(dim: DimId, x: f64, y: f64, z: f64) -> i32 {
+    villager_type_facts()
+        .map(|facts| {
+            let biome =
+                worldgen::with_gen_dim(dim, |g| g.biome_name_at(x as i32, y as i32, z as i32))
+                    .flatten();
+            let name = biome.as_deref().unwrap_or("");
+            let normalized = if name.contains(':') {
+                name.to_owned()
+            } else {
+                format!("minecraft:{name}")
+            };
+            facts
+                .get("biome_to_villager_type")
+                .and_then(|map| map.get(normalized.as_str()))
+                .and_then(|ty| villager_type_id(ty.str()))
+                .or_else(|| {
+                    villager_type_id(
+                        facts
+                            .get("default_villager_type")
+                            .map(|d| d.str())
+                            .unwrap_or("plains"),
+                    )
+                })
+                .unwrap_or(2)
+        })
+        .unwrap_or(2)
+}
+
+fn villager_type_facts() -> Option<&'static J> {
+    static FACTS: OnceLock<Option<J>> = OnceLock::new();
+    FACTS
+        .get_or_init(|| {
+            crate::structure_transform::pinned_data_bytes("assets/villager_type_facts_1211.json")
+                .and_then(|bytes| jparse(&bytes))
+        })
+        .as_ref()
+}
+
+/// Registry id of a `villager_type` name — its position in the bootstrap
+/// order `villager_type_order` records (`VillagerType`'s `a(String)`
+/// registration order).
+fn villager_type_id(name: &str) -> Option<i32> {
+    villager_type_facts()?
+        .get("villager_type_order")
+        .and_then(J::as_arr)
+        .and_then(|order| {
+            order
+                .iter()
+                .position(|entry| entry.str() == name)
+                .map(|i| i as i32)
+        })
+}
+
+/// The `(kind, profession, level)` triple `Villager.VillagerData` carries:
+/// kind from `VillagerType.byBiome` at the mob's position (set in vanilla's
+/// `finalizeSpawn`, so it emits even before any trading record exists),
+/// profession/level from the `live_villagers` record — `None`/`Novice`
+/// (profession id 0, level 1) when the villager has not been bound yet.
+/// Profession enum order matches the `VillagerProfession` registry order;
+/// `VillagerLevel` discriminants are 1..=5.
+fn villager_meta_triple(mob: &Mob) -> (i32, i32, i32) {
+    let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let kind = villager_kind_at(mob.dim, x, y, z);
+    let (profession, level) = live_villagers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&mob.eid)
+        .map(|v| (v.profession as i32, v.level() as i32))
+        .unwrap_or((0, 1));
+    (kind, profession, level)
+}
+
+/// Dirty-check one villager's `VILLAGER_DATA` (index 18): compares the
+/// current `(profession, level)` against the last value sent and broadcasts
+/// the change. `kind` is spawn-fixed, so the biome lookup runs lazily through
+/// `kind_at` only when the record is missing or profession/level moved.
+/// Called from `live_villager_tick` after the tick's profession/level
+/// mutations; the caller supplies values it already holds under the
+/// `live_villagers` lock.
+pub(crate) fn sync_villager_meta(
+    eid: i32,
+    profession: i32,
+    level: i32,
+    kind_at: impl FnOnce() -> i32,
+) {
+    let changed = {
+        let mut sent = villager_meta_sent()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match sent.get(&eid).copied() {
+            Some((kind, p, l)) if p == profession && l == level => false,
+            Some((kind, _, _)) => {
+                sent.insert(eid, (kind, profession, level));
+                true
+            }
+            None => {
+                let kind = kind_at();
+                sent.insert(eid, (kind, profession, level));
+                true
+            }
+        }
+    };
+    if changed {
+        if let Some((kind, _, _)) = villager_meta_sent()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&eid)
+            .copied()
+        {
+            broadcast_mob_meta(
+                eid,
+                18,
+                MetaValue::VillagerData {
+                    kind,
+                    profession,
+                    level,
+                },
+            );
+        }
+    }
+}
+
+/// Record the `VILLAGER_DATA` triple the spawn emission just sent, so the
+/// first `sync_villager_meta` of a tick does not rebroadcast it.
+fn note_villager_meta_sent(eid: i32, triple: (i32, i32, i32)) {
+    villager_meta_sent()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(eid, triple);
+}
+
+/// `Guardian.DATA_ID_MOVING`/`DATA_ID_ATTACK_TARGET` dirty check — the beam
+/// the client renders keys off the attack-target entity id.
+pub(crate) fn sync_guardian_meta(eid: i32, moving: bool, target: i32) {
+    let (moving_changed, target_changed) = {
+        let mut sent = guardian_meta_sent()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let last = sent.get(&eid).copied().unwrap_or((false, 0));
+        if last == (moving, target) {
+            (false, false)
+        } else {
+            sent.insert(eid, (moving, target));
+            (last.0 != moving, last.1 != target)
+        }
+    };
+    if moving_changed {
+        broadcast_mob_meta(eid, 16, MetaValue::Boolean(moving));
+    }
+    if target_changed {
+        broadcast_mob_meta(eid, 17, MetaValue::Int(target));
+    }
+}
+
+/// `Shulker.DATA_ID_PEEK` dirty check — vanilla writes the peek byte on every
+/// open/close edge (`setPeekAmount(100)`/`(0)`).
+pub(crate) fn sync_shulker_peek(eid: i32, peek: u8) {
+    let changed = {
+        let mut sent = shulker_peek_sent()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if sent.get(&eid) == Some(&peek) {
+            false
+        } else {
+            sent.insert(eid, peek);
+            true
+        }
+    };
+    if changed {
+        broadcast_mob_meta(eid, 17, MetaValue::Byte(peek));
+    }
+}
+
+/// `Creeper.DATA_SWELL_DIR` dirty check: `1` while the SwellGoal-equivalent
+/// has a valid target (or the creeper is ignited), `-1` otherwise.
+pub(crate) fn sync_creeper_swell(eid: i32, swelling: bool) {
+    let dir = if swelling { 1 } else { -1 };
+    let changed = {
+        let mut sent = creeper_swell_sent()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if sent.get(&eid) == Some(&dir) {
+            false
+        } else {
+            sent.insert(eid, dir);
+            true
+        }
+    };
+    if changed {
+        broadcast_mob_meta(eid, 16, MetaValue::Int(dir));
+    }
 }
 
 fn mob_meta_rolls_for(mob: &Mob) -> MobMetaRolls {
@@ -156,10 +486,10 @@ fn frog_variant_id(name: &str) -> Option<u32> {
 
 /// `Cat.finalizeSpawn`: pick uniformly from the `cat_variant` datapack tag
 /// (`full_moon_spawns` when `Level.getMoonBrightness() > 0.9`, else
-/// `default_spawns`); a `cats_spawn_as_black` structure overrides to
-/// `all_black`. Megu has no structure-at-position query on this path, so the
-/// structure override is not applied (the tag table is data-driven).
-fn cat_spawn_variant() -> Option<u32> {
+/// `default_spawns`); a `cats_spawn_as_black` structure start whose bounding
+/// box contains the spawn point overrides to `all_black`
+/// (`StructureManager.getStructureWithPieceAt`).
+fn cat_spawn_variant(mob: &Mob) -> Option<u32> {
     let moon = MOON_BRIGHTNESS_PER_PHASE[(TICK.load(Ordering::Relaxed) / 24000 % 8) as usize];
     let tag = if moon > 0.9 {
         "full_moon_spawns"
@@ -167,14 +497,33 @@ fn cat_spawn_variant() -> Option<u32> {
         "default_spawns"
     };
     let members = datapack_tag_members("cat_variant", tag);
-    if members.is_empty() {
-        return None;
+    let picked = if members.is_empty() {
+        None
+    } else {
+        let pick = members
+            [(world_rng::next_below(members.len() as u32) as usize).min(members.len() - 1)]
+        .clone();
+        let name = pick.rsplit(':').next().unwrap_or(&pick);
+        cat_variant_id(name)
+    };
+    if cat_in_black_structure(mob) {
+        return cat_variant_id("all_black").or(picked);
     }
-    let pick = members
-        [(world_rng::next_below(members.len() as u32) as usize).min(members.len() - 1)]
-    .clone();
-    let name = pick.rsplit(':').next().unwrap_or(&pick);
-    cat_variant_id(name)
+    picked
+}
+
+/// `Cat.finalizeSpawn`'s `getStructureWithPieceAt(pos,
+/// StructureTags.CATS_SPAWN_AS_BLACK)` probe.
+fn cat_in_black_structure(mob: &Mob) -> bool {
+    let (x, y, z, _, _) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+    worldgen::with_gen_dim(mob.dim, |g| {
+        feature::structure_tag_contains_pos(
+            g,
+            "cats_spawn_as_black",
+            (x as i32, y as i32, z as i32),
+        )
+    })
+    .unwrap_or(false)
 }
 
 /// `(path, namespace)` ordering key — the comparator
@@ -392,7 +741,7 @@ fn roll_mob_meta(mob: &Mob) -> MobMetaRolls {
                 world_rng::next_below(16) as u8
             });
         }
-        "cat" => rolls.cat_variant = cat_spawn_variant(),
+        "cat" => rolls.cat_variant = cat_spawn_variant(mob),
         "wolf" => {
             rolls.wolf_variant = wolf_spawn_variant(biome(mob).as_deref());
         }
@@ -680,9 +1029,11 @@ fn mob_metadata_entries(mob: &Mob) -> Vec<MetaEntry> {
             );
         }
         "mooshroom" => {
-            // DATA_VARIANT (17, string) defaults to `red`; brown arrives only
-            // through lightning/breeding, which this runtime does not model,
-            // so a natural mooshroom emits nothing here.
+            // `MushroomCow.DATA_TYPE` (17, string): `red` is the define
+            // default; `brown` arrives through lightning or breeding.
+            if is_mooshroom_brown(mob.eid) {
+                push_nondefault(&mut out, 17, MetaValue::String("brown".into()), false);
+            }
         }
         "llama" => {
             // AbstractHorse flags (17) / chested (18) stay default; strength
@@ -721,8 +1072,14 @@ fn mob_metadata_entries(mob: &Mob) -> Vec<MetaEntry> {
                 })
                 .unwrap_or(0);
             push_nondefault(&mut out, 17, MetaValue::Byte(peek), peek == 0);
-            // ATTACH_FACE (16) default is down; COLOUR (18) default 16 — both
-            // stay at their define defaults unless placement set them.
+            shulker_peek_sent()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(mob.eid, peek);
+            // ATTACH_FACE (16) default is down — Megu shulkers spawn on the
+            // ground, so the field keeps its define default. COLOUR (18)
+            // default is 16 (uncoloured); dyeing is not modelled, so it is
+            // never emitted.
         }
         "painting" => {
             // The variant is chosen in `place_painting` and recorded by
@@ -738,22 +1095,85 @@ fn mob_metadata_entries(mob: &Mob) -> Vec<MetaEntry> {
             }
         }
         "creeper" => {
-            // DATA_SWELL_DIR (16, int, default -1) stays at -1 while idle;
-            // DATA_IS_POWERED (17) / DATA_IS_IGNITED (18) stay false.
-            let _ = mob;
+            // `Creeper.DATA_SWELL_DIR` (16, int, default -1) is transient and
+            // emitted by `sync_creeper_swell`; `DATA_IS_POWERED` (17) is the
+            // `powered` NBT `Creeper.thunderHit`/`/data` writes, and
+            // `DATA_IS_IGNITED` (18) the flint-and-steel flag.
+            if creeper_powered(mob.eid) {
+                push_nondefault(&mut out, 17, MetaValue::Boolean(true), false);
+            }
+            if is_creeper_ignited(mob.eid) {
+                push_nondefault(&mut out, 18, MetaValue::Boolean(true), false);
+            }
+            // `DATA_SWELL_DIR` is -1 at spawn; the sent-cache records that so
+            // the first `sync_creeper_swell` only fires on a real edge.
+            creeper_swell_sent()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(mob.eid, -1);
         }
         "guardian" | "elder_guardian" => {
-            // DATA_MOVING (16, boolean) is client-computed; DATA_ATTACK_TARGET
-            // (17, int) stays 0 while no target is synced.
+            // `Guardian.DATA_ID_MOVING` (16, boolean) and
+            // `DATA_ID_ATTACK_TARGET` (17, entity-id int, 0 = none): the
+            // client guardian beam needs the target id. Values are kept by
+            // `GuardianBehavior` and synced by `sync_guardian_meta`.
+            let guardian_state = w1_live_mob_ai()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&mob.eid)
+                .and_then(|ai| match ai {
+                    W1LiveMobAi::Guardian(behavior) => {
+                        Some((behavior.moving, behavior.attack_target))
+                    }
+                    _ => None,
+                });
+            if let Some((moving, target)) = guardian_state {
+                push_nondefault(&mut out, 16, MetaValue::Boolean(moving), !moving);
+                push_nondefault(&mut out, 17, MetaValue::Int(target), target == 0);
+                guardian_meta_sent()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(mob.eid, (moving, target));
+            }
         }
         "villager" => {
-            // DATA_UNHAPPY_COUNTER (17, int) stays 0; DATA_VILLAGER_DATA (18)
-            // holds kind/profession/level — Megu does not track profession
-            // yet, so the field keeps its plains/nitwit/1 default.
+            // `DATA_UNHAPPY_COUNTER` (17, int) stays 0;
+            // `DATA_VILLAGER_DATA` (18) is kind/profession/level — kind from
+            // `VillagerType.byBiome` at the spawn biome, profession/level
+            // from the `live_villagers` trading record.
+            let (kind, profession, level) = villager_meta_triple(mob);
+            let is_default = kind == 2 && profession == 0 && level == 1;
+            push_nondefault(
+                &mut out,
+                18,
+                MetaValue::VillagerData {
+                    kind,
+                    profession,
+                    level,
+                },
+                is_default,
+            );
+            // The dirty check must see this triple as already sent even when
+            // it equals the define default and the spawn packet omits it.
+            note_villager_meta_sent(mob.eid, (kind, profession, level));
         }
         "zombie_villager" => {
-            // DATA_CONVERTING_ID (19) stays false; DATA_VILLAGER_DATA (20)
-            // keeps the define default (plains/nitwit/1).
+            // `DATA_CONVERTING_ID` (19) stays false — Megu does not model the
+            // cure conversion flag. `DATA_VILLAGER_DATA` (20) carries the
+            // same biome-derived kind with the `none`/`Novice` defaults a
+            // zombie villager keeps until cured.
+            let (kind, profession, level) = villager_meta_triple(mob);
+            let is_default = kind == 2 && profession == 0 && level == 1;
+            push_nondefault(
+                &mut out,
+                20,
+                MetaValue::VillagerData {
+                    kind,
+                    profession,
+                    level,
+                },
+                is_default,
+            );
         }
         "armor_stand" => {
             // DATA_CLIENT_FLAGS (15, byte) stays 0 (visible, normal size, no
@@ -830,6 +1250,72 @@ mod tests {
             encode_set_entity_data_checked(1, &[MetaEntry::new(19, MetaValue::CatVariant(4))]);
         // eid varint(1), index 19, serializer 22, varint(4), terminator.
         assert_eq!(pkt, vec![1, 19, 22, 4, 0xff]);
+    }
+
+    /// Spawn/change `set_entity_data` bodies for the W12-2 fields: creeper
+    /// swell/powered/ignited, guardian moving+target, mooshroom type, shulker
+    /// peek, villager/zombie-villager `VILLAGER_DATA`.
+    #[test]
+    fn mob_state_metadata_pairs_encode_vanilla_layouts() {
+        // Creeper `defineSynchedData`: SWELL_DIR int(1) at 16,
+        // IS_POWERED/IS_IGNITED booleans(8) at 17/18.
+        let pkt = encode_set_entity_data_checked(
+            9,
+            &[
+                MetaEntry::new(16, MetaValue::Int(1)),
+                MetaEntry::new(17, MetaValue::Boolean(true)),
+                MetaEntry::new(18, MetaValue::Boolean(true)),
+            ],
+        );
+        assert_eq!(pkt, vec![9, 16, 1, 1, 17, 8, 1, 18, 8, 1, 0xff]);
+
+        // Guardian: DATA_ID_MOVING boolean at 16, DATA_ID_ATTACK_TARGET int
+        // at 17 (`0` is the no-target value).
+        let pkt = encode_set_entity_data_checked(
+            9,
+            &[
+                MetaEntry::new(16, MetaValue::Boolean(true)),
+                MetaEntry::new(17, MetaValue::Int(42)),
+            ],
+        );
+        assert_eq!(pkt, vec![9, 16, 8, 1, 17, 1, 42, 0xff]);
+
+        // Mooshroom `DATA_TYPE` string at 17; Shulker `DATA_ID_PEEK` byte at
+        // 17 (the 100/0 open-cycle values fit the byte serializer).
+        let pkt = encode_set_entity_data_checked(
+            9,
+            &[MetaEntry::new(17, MetaValue::String("brown".into()))],
+        );
+        assert_eq!(pkt, vec![9, 17, 4, 5, b'b', b'r', b'o', b'w', b'n', 0xff]);
+        let pkt = encode_set_entity_data_checked(9, &[MetaEntry::new(17, MetaValue::Byte(100))]);
+        assert_eq!(pkt, vec![9, 17, 0, 100, 0xff]);
+
+        // `VillagerData` is three VarInts under serializer 19: villager at
+        // index 18, zombie villager at index 20.
+        let pkt = encode_set_entity_data_checked(
+            9,
+            &[MetaEntry::new(
+                18,
+                MetaValue::VillagerData {
+                    kind: 1,
+                    profession: 5,
+                    level: 3,
+                },
+            )],
+        );
+        assert_eq!(pkt, vec![9, 18, 19, 1, 5, 3, 0xff]);
+        let pkt = encode_set_entity_data_checked(
+            9,
+            &[MetaEntry::new(
+                20,
+                MetaValue::VillagerData {
+                    kind: 2,
+                    profession: 0,
+                    level: 1,
+                },
+            )],
+        );
+        assert_eq!(pkt, vec![9, 20, 19, 2, 0, 1, 0xff]);
     }
 
     #[test]

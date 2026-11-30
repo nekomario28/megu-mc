@@ -6504,9 +6504,8 @@ fn explode_tnt(dim: DimId, pos: [f64; 3], power: f64) {
 
 /// `Creeper.getEntityData().get(DATA_IS_POWERED)`: the `powered` byte the
 /// entity's `/data` NBT carries — `Creeper.readAdditionalSaveData` reads the
-/// same key. Vanilla's other writer is `Creeper.thunderHit`; this server has no
-/// lightning-bolt entity yet, so NBT is the reachable trigger and the flag is
-/// otherwise false.
+/// same key. `Creeper.thunderHit` writes it through [`creeper_set_powered`]
+/// on a lightning strike; `/data` can also set it directly.
 fn creeper_powered(eid: i32) -> bool {
     let extras = data_entity_extras()
         .lock()
@@ -6517,6 +6516,27 @@ fn creeper_powered(eid: i32) -> bool {
             .and_then(|root| root.get("powered")),
         Some(ExecTag::Byte(v)) if *v != 0
     )
+}
+
+/// `Creeper.thunderHit`'s `setPowered(true)`: write the same `powered` byte
+/// `Creeper.readAdditionalSaveData`/`b(ub)` reads into the entity's `/data`
+/// extras, so `creeper_powered` (explosion power, spawn meta) sees it.
+fn creeper_set_powered(eid: i32) {
+    let key = format!("e:{eid}");
+    let mut extras = data_entity_extras()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut root = extras
+        .get(&key)
+        .cloned()
+        .unwrap_or_else(|| ExecTag::Compound(Default::default()));
+    if let ExecTag::Compound(fields) = &mut root {
+        fields.insert(
+            crate::nbt::NbtString::text("powered"),
+            ExecTag::Byte(1),
+        );
+    }
+    extras.insert(key, root);
 }
 
 /// `Creeper.explodeCreeper`'s radius arithmetic in the pinned jar:

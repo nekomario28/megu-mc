@@ -3784,6 +3784,12 @@ pub struct GuardianBehavior {
     elder: bool,
     attack_ticks: u16,
     elder_effect_pending: bool,
+    /// `Guardian.DATA_ID_MOVING` — the guardian is actively closing on a
+    /// target (vanilla's move-control `MOVE_TO` state proxy).
+    pub moving: bool,
+    /// `Guardian.DATA_ID_ATTACK_TARGET` — the entity id the beam/attack
+    /// targets, `0` when none (`SynchedEntityData` int).
+    pub attack_target: i32,
 }
 
 impl GuardianBehavior {
@@ -3792,6 +3798,8 @@ impl GuardianBehavior {
             elder,
             attack_ticks: 0,
             elder_effect_pending: false,
+            moving: false,
+            attack_target: 0,
         }
     }
 
@@ -3815,6 +3823,12 @@ impl GuardianBehavior {
     /// distance)` of a visible victim; the beam needs line of sight the whole
     /// charge, and losing it resets the timer.
     fn laser_events(&mut self, target: Option<(i32, f64)>, events: &mut Vec<GuardianEvent>) {
+        // `Guardian.setTarget`/`attack` goal edges drive
+        // `DATA_ID_ATTACK_TARGET`; `DATA_ID_MOVING` tracks the move control's
+        // active chase. Both mirror the visible-target signal this behavior
+        // already receives.
+        self.attack_target = target.map(|(eid, _)| eid).unwrap_or(0);
+        self.moving = target.is_some();
         let Some((eid, _)) = target.filter(|&(_, d)| d <= GUARDIAN_ATTACK_RANGE) else {
             self.attack_ticks = 0;
             return;

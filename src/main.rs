@@ -1501,6 +1501,31 @@ fn natural_lightning_strike(dim: DimId, x: i32, z: i32) {
             }
         }
         for m in hit {
+            // `Entity.thunderHit` per-type hooks: `Creeper.thunderHit` sets
+            // `DATA_IS_POWERED`; `MushroomCow.thunderHit` toggles the variant
+            // (with the same-bolt uuid guard).
+            if m.etype == 23 {
+                creeper_set_powered(m.eid);
+                broadcast_mob_meta(m.eid, 17, MetaValue::Boolean(true));
+            } else if m.etype == 70 && mooshroom_thunder_hit(m.eid, eid) {
+                let variant = if is_mooshroom_brown(m.eid) {
+                    "brown"
+                } else {
+                    "red"
+                };
+                broadcast_mob_meta(m.eid, 17, MetaValue::String(variant.to_owned()));
+                let (mx, my, mz, ..) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
+                play_world_sound(
+                    dim,
+                    "entity.mooshroom.convert",
+                    SOUND_SOURCE_NEUTRAL,
+                    mx,
+                    my,
+                    mz,
+                    2.0,
+                    1.0,
+                );
+            }
             *m.hp.lock().unwrap_or_else(|e| e.into_inner()) -= 5.0;
             *m.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()) = server_ticks(160) as i32;
             broadcast_seen(m.eid, |_c| (0x24, hurt_anim(m.eid)));
@@ -5397,6 +5422,13 @@ fn live_mob_behavior_step(
         _ => MobBehaviorWorldTick::Basic,
     };
     let mut effects = behavior.step_with_world(&ctx, world);
+    // `Shulker.DATA_ID_PEEK` dirty edge: `open()`/`tick()` flip the peek byte
+    // on open/close; the change broadcast goes out after the states lock is
+    // released below.
+    let shulker_peek = match behavior {
+        MobBehaviorState::Shulker(shulker) => Some(shulker.peek()),
+        _ => None,
+    };
     if matches!(
         behavior,
         MobBehaviorState::Witch(_) | MobBehaviorState::Wither(_)
@@ -5432,6 +5464,10 @@ fn live_mob_behavior_step(
                 }
             }
         }
+    }
+    drop(states);
+    if let Some(peek) = shulker_peek {
+        sync_shulker_peek(mob.eid, peek);
     }
     effects
 }
@@ -6581,7 +6617,11 @@ fn w1_hostile_mob_tick(
                 target,
                 &aura_players,
             );
+            // `Guardian.DATA_ID_MOVING`/`DATA_ID_ATTACK_TARGET` dirty edges —
+            // the client beam keys off the synced target id.
+            let (g_moving, g_target) = (guardian.moving, guardian.attack_target);
             drop(states);
+            sync_guardian_meta(m.eid, g_moving, g_target);
             for event in events {
                 let (victim, damage) = match event {
                     GuardianEvent::Laser { target, damage } => (target, Some(damage)),
@@ -7712,12 +7752,18 @@ fn live_mob_tick_dimension(
             }
         }
         if m.etype == 23 {
-            // Water must not clear an already-active fuse.
+            // Water must not clear an already-active fuse. `Creeper.ignite()`
+            // (flint and steel) makes the fuse grow regardless of target —
+            // vanilla's `isIgnited` bypasses the SwellGoal entirely.
             let swell = result.swell.unwrap_or(false)
+                || is_creeper_ignited(m.eid)
                 || (in_water
                     && nearest.is_some_and(|p| {
                         (p.pos.0 - pos[0]).powi(2) + (p.pos.2 - pos[2]).powi(2) < 9.0
                     }));
+            // `Creeper.DATA_SWELL_DIR`: 1 while the swell goal has a valid
+            // target (or the creeper is lit), -1 otherwise.
+            sync_creeper_swell(m.eid, swell);
             let mut fuse = m.fuse.lock().unwrap_or_else(|e| e.into_inner());
             *fuse = if swell { *fuse + 1 } else { (*fuse - 1).max(0) };
             if *fuse >= server_ticks(CREEPER_IGNITE_GT) as i32 {
@@ -7790,6 +7836,26 @@ fn live_mob_breed(mob: &Mob, mate: &Mob, dim: DimId, a: (f64, f64, f64), b: (f64
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(baby.eid, MOB_BABY_START_AGE);
+    // `MushroomCow.getBreedOffspring`: same-variant parents flip to the
+    // opposite variant on a 1/1024 roll, otherwise the baby takes a random
+    // parent's `DATA_TYPE`.
+    if mob.etype == 70 {
+        let brown_a = is_mooshroom_brown(mob.eid);
+        let brown_b = is_mooshroom_brown(mate.eid);
+        let baby_brown = if brown_a == brown_b && world_rng::next_below(1024) == 0 {
+            !brown_a
+        } else if world_rng::next_below(2) == 0 {
+            brown_a
+        } else {
+            brown_b
+        };
+        if baby_brown {
+            mooshroom_brown()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(baby.eid);
+        }
+    }
     *mob.love.lock().unwrap_or_else(|e| e.into_inner()) = 0;
     *mate.love.lock().unwrap_or_else(|e| e.into_inner()) = 0;
     for parent in [mob, mate] {
@@ -8283,28 +8349,79 @@ fn spawn_generated_frame(frame: &generated_content::Frame) -> Vec<u8> {
         i64::from(facing),
     )
 }
-/// `set_entity_data` for a frame. Both fields are `SynchedEntityData` entries the
-/// `ItemFrame` class defines after `Entity`'s eight, so `ItemFrame`'s item is index 8
-/// (`ItemStack`, type 7) and its rotation index 9 (`INT`, type 1); `HangingEntity`
-/// defines none (its direction is the spawn packet's object data).
+/// The frame's `Item` NBT as a wire `Stack`. Generation entries store
+/// `{id,count}` while player inserts keep the `stack_to_nbt` shape
+/// (`{Slot,id,count,components}`); `items_nbt_to_stacks` decodes both once a
+/// `Slot` byte is present, so components such as `minecraft:map_id` survive
+/// the round trip.
+fn frame_item_stack(frame: &generated_content::Frame) -> Option<Stack> {
+    use crate::nbt::{NbtString, Tag};
+    let mut entry = match frame.data.get("Item")?.clone() {
+        Tag::Compound(fields) => fields,
+        _ => return None,
+    };
+    entry.entry(NbtString::text("Slot")).or_insert(Tag::Byte(0));
+    let stacks = items_nbt_to_stacks(&Tag::List(10, vec![Tag::Compound(entry)])).ok()?;
+    stacks.into_values().next()
+}
+
+/// `set_entity_data` (0x58) for a frame. Vanilla's spawn-time packet carries
+/// `getNonDefaultValues`, so `DATA_ITEM` (index 8, `ITEM_STACK` serializer 7)
+/// appears only for a framed stack — the define default is the empty stack —
+/// and `DATA_ROTATION` (index 9, `INT` serializer 1) only when non-zero.
 fn frame_meta_pkt(frame: &generated_content::Frame) -> Vec<u8> {
     let mut p = Vec::new();
     write_varint(&mut p, frame.eid as i64);
-    if let Some((name, count)) = frame.item() {
-        if let Some(item) = name_to_item(&name) {
-            p.push(8);
-            write_varint(&mut p, 7); // ENTITY_DATA_SERIALIZER id: item stack
-            write_varint(&mut p, i64::from(count));
-            write_varint(&mut p, item);
-            write_varint(&mut p, 0); // added components
-            write_varint(&mut p, 0); // removed components
-        }
+    if let Some(stack) = frame_item_stack(frame) {
+        p.push(8);
+        write_varint(&mut p, 7); // ENTITY_DATA_SERIALIZER id: item stack
+        p.extend_from_slice(&slot_wire(&stack));
     }
-    p.push(9);
-    write_varint(&mut p, 1); // ENTITY_DATA_SERIALIZER id: int
-    write_varint(&mut p, i64::from(frame.rotation()));
+    if frame.rotation() != 0 {
+        p.push(9);
+        write_varint(&mut p, 1); // ENTITY_DATA_SERIALIZER id: int
+        write_varint(&mut p, i64::from(frame.rotation()));
+    }
     p.push(0xff);
     p
+}
+
+/// One-field `set_entity_data` change for a frame — the dirty-value packet
+/// `ItemFrame.setItem`/`setRotation` produce.
+fn frame_meta_change_pkt(eid: i32, index: u8, serializer: i64, payload: &[u8]) -> Vec<u8> {
+    let mut p = Vec::new();
+    write_varint(&mut p, eid as i64);
+    p.push(index);
+    write_varint(&mut p, serializer);
+    p.extend_from_slice(payload);
+    p.push(0xff);
+    p
+}
+
+/// Broadcast a frame's `DATA_ITEM`: the framed stack, or `ItemStack.EMPTY`
+/// (a lone zero count) after the item pops off.
+fn broadcast_frame_item(frame_eid: i32, stack: Option<&Stack>) {
+    let payload = match stack {
+        Some(s) => slot_wire(s),
+        None => slot_wire(&(0, 0, Vec::new())),
+    };
+    let pkt = frame_meta_change_pkt(frame_eid, 8, 7, &payload);
+    broadcast_seen(frame_eid, move |_c| (0x58, pkt.clone()));
+}
+
+/// Broadcast a frame's `DATA_ROTATION` (`ItemFrame.setRotation`'s dirty int).
+fn broadcast_frame_rotation(frame_eid: i32, rotation: i32) {
+    let mut payload = Vec::new();
+    write_varint(&mut payload, i64::from(rotation));
+    let pkt = frame_meta_change_pkt(frame_eid, 9, 1, &payload);
+    broadcast_seen(frame_eid, move |_c| (0x58, pkt.clone()));
+}
+
+/// Replace one top-level key of a frame's save `Tag` (`Item`, `ItemRotation`).
+fn frame_set_field(frame: &mut generated_content::Frame, key: &str, tag: crate::nbt::Tag) {
+    if let crate::nbt::Tag::Compound(fields) = &mut frame.data {
+        fields.insert(crate::nbt::NbtString::text(key), tag);
+    }
 }
 fn generated_spawner_chunk_entities(dim: DimId, cx: i32, cz: i32) -> Vec<ChunkBlockEntity> {
     generated_content()
@@ -28978,11 +29095,34 @@ mod mineshaft_runtime_tests {
         assert_eq!(added, 0, "no added components");
         let (removed, p) = read_varint_at(&meta, p);
         assert_eq!(removed, 0, "no removed components");
-        assert_eq!(meta[p], 9, "index 9 is the item's rotation");
-        let (kind, p) = read_varint_at(&meta, p + 1);
-        assert_eq!(kind, 1, "INT serializer");
-        assert_eq!(read_varint_at(&meta, p).0, 0, "rotation 0");
-        assert_eq!(meta[meta.len() - 1], 0xff);
+        // `getNonDefaultValues`: rotation 0 is the define default, so the
+        // packet terminates right after the item.
+        assert_eq!(meta[p], 0xff, "rotation 0 is not sent");
+
+        // A non-default rotation travels as index 9 / INT.
+        let mut turned = frames[0].clone();
+        frame_set_field(&mut turned, "ItemRotation", crate::nbt::Tag::Byte(3));
+        let meta = frame_meta_pkt(&turned);
+        let pos = meta
+            .windows(2)
+            .position(|w| w == [9, 1])
+            .expect("index 9 INT entry present");
+        let (rot, _) = read_varint_at(&meta, pos + 2);
+        assert_eq!(rot, 3);
+
+        // `setRotation`'s dirty packet is the single index-9 INT entry; the
+        // item pop is index 8 carrying `ItemStack.EMPTY` (a lone zero count).
+        let mut change = Vec::new();
+        write_varint(&mut change, i64::from(frames[0].eid));
+        change.extend_from_slice(&[9, 1, 3, 0xff]);
+        assert_eq!(frame_meta_change_pkt(frames[0].eid, 9, 1, &[3]), change);
+        let mut empty = Vec::new();
+        write_varint(&mut empty, i64::from(frames[0].eid));
+        empty.extend_from_slice(&[8, 7, 0, 0xff]);
+        assert_eq!(
+            frame_meta_change_pkt(frames[0].eid, 8, 7, &slot_wire(&(0, 0, Vec::new()))),
+            empty
+        );
 
         // A client in range is spawned the frame and sent its stack.
         let (client, mut receiver) = effect_tests::client_pair();

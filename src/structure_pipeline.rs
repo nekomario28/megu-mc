@@ -1974,6 +1974,47 @@ pub(crate) fn fortress_spawn_bounds(g: &mut Gen, cx: i32, cz: i32) -> Vec<(BB, V
     bounds
 }
 
+/// `StructureManager.getStructureWithPieceAt(pos, tag)`: whether a start whose
+/// `structure` id is a member of the `worldgen/structure` datapack tag has a
+/// bounding box containing the block position — the query `Cat.finalizeSpawn`
+/// runs against `cats_spawn_as_black`. Vanilla registers a start in every
+/// chunk its box intersects, so the pos chunk alone answers; Megu anchors a
+/// start in one chunk, so the same admitted-chunk window `createReferences`
+/// scans stands in for that index.
+pub(crate) fn structure_tag_contains_pos(
+    g: &mut Gen,
+    tag: &str,
+    pos: (i32, i32, i32),
+) -> bool {
+    let Some(d) = defs() else {
+        return false;
+    };
+    let wanted: std::collections::HashSet<String> =
+        crate::datapack_tag_members("worldgen/structure", tag)
+            .into_iter()
+            .collect();
+    if wanted.is_empty() {
+        return false;
+    }
+    let (cx, cz) = (pos.0.div_euclid(16), pos.2.div_euclid(16));
+    let active_sets = preset_masks(d, g)
+        .map(|p| p.all_valid_sets.as_slice())
+        .unwrap_or(&d.all_sets);
+    let [x, y, z] = pos;
+    for (ax, az) in window_admitted_chunks(d, g, active_sets, cx, cz) {
+        for start in starts_cached(g, ax, az).iter() {
+            if wanted.contains(&start.structure)
+                && (start.bbox[0]..=start.bbox[3]).contains(&x)
+                && (start.bbox[1]..=start.bbox[4]).contains(&y)
+                && (start.bbox[2]..=start.bbox[5]).contains(&z)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 impl References {
     pub(crate) fn collect(g: &mut Gen, cx: i32, cz: i32) -> Self {
         let Some(d) = defs() else {
