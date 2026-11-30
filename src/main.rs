@@ -8935,7 +8935,7 @@ fn materialize_generation_payloads_for_dim(
         }
     }
 }
-fn roll_cart_loot(seed: i64) -> HashMap<i16, Stack> {
+fn roll_cart_loot_fallback(seed: i64) -> HashMap<i16, Stack> {
     let mut out = HashMap::new();
     for entry in crate::chest_loot::abandoned_mineshaft(seed) {
         let Some(item) = name_to_item(entry.item) else {
@@ -8953,6 +8953,20 @@ fn roll_cart_loot(seed: i64) -> HashMap<i16, Stack> {
         out.insert(entry.slot, (item, entry.count, comps));
     }
     out
+}
+
+fn roll_cart_loot(seed: i64) -> HashMap<i16, Stack> {
+    const TABLE: &str = "minecraft:chests/abandoned_mineshaft";
+    // Vanilla fills chest minecarts and chest blocks through the same
+    // `RandomizableContainer.unpackLootTable` path. Prefer the generic table
+    // evaluator whenever the embedded or datapack document is available; the
+    // historical hardcoded roll is only the data-less fallback.
+    if loot_table_json(TABLE).is_some()
+        || crate::chest_loot::vanilla_loot_table_json(TABLE).is_some()
+    {
+        return roll_loot_container_slots(crate::generation_payload::ContainerKind::Chest, TABLE, Some(seed));
+    }
+    roll_cart_loot_fallback(seed)
 }
 fn unpack_cart_loot_if_needed(uuid: [u8; 16]) {
     with_save_guard(|| {

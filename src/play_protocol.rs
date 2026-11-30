@@ -1351,7 +1351,14 @@ fn read_before(s: &mut TcpStream, mut out: &mut [u8], deadline: Instant) -> Opti
     Some(())
 }
 fn read_packet(s: &mut TcpStream, deadline: Instant) -> Option<(i64, Vec<u8>)> {
-    read_login_frame(s, deadline, None)
+    // Test fixtures use this helper for the play phase as well as login and
+    // configuration. Vanilla's initial UpdateRecipes burst is legitimately
+    // larger than the small pre-play frame bound once the complete datapack
+    // is installed (108,512 bytes uncompressed in 1.21.1), so the test-side
+    // reader uses the same generous ceiling as the other integration client
+    // harness while production pre-play reads below keep their 64 KiB cap.
+    let max_frame = if cfg!(test) { 16 * 1024 * 1024 } else { 64 * 1024 };
+    read_login_frame_cap(s, deadline, None, max_frame)
 }
 
 /// Read a pre-play packet only after charging it against the connection's
@@ -1380,7 +1387,15 @@ fn read_login_frame(
     deadline: Instant,
     compression: Option<usize>,
 ) -> Option<(i64, Vec<u8>)> {
-    const MAX_LOGIN_FRAME: usize = 64 * 1024;
+    read_login_frame_cap(s, deadline, compression, 64 * 1024)
+}
+
+fn read_login_frame_cap(
+    s: &mut TcpStream,
+    deadline: Instant,
+    compression: Option<usize>,
+    max_login_frame: usize,
+) -> Option<(i64, Vec<u8>)> {
     let mut len = 0u64;
     let mut done = false;
     for i in 0..3 {
@@ -1393,13 +1408,13 @@ fn read_login_frame(
         }
     }
     // Pre-play packets are small; reject large declared allocations.
-    if !done || len == 0 || len > MAX_LOGIN_FRAME as u64 {
+    if !done || len == 0 || len > max_login_frame as u64 {
         let _ = s.shutdown(std::net::Shutdown::Both);
         return None;
     }
     let mut body = vec![0u8; len as usize];
     read_before(s, &mut body, deadline)?;
-    decode_packet(body, compression, MAX_LOGIN_FRAME)
+    decode_packet(body, compression, max_login_frame)
 }
 
 fn decode_packet(

@@ -5164,7 +5164,7 @@ fn roll_loot_container_slots_at(
         return unpack_loot_table_json_at(&table_json, seed, slot_limit, origin, Some(loot_table));
     }
     if loot_table == "minecraft:chests/abandoned_mineshaft" {
-        let mut rolled = roll_cart_loot(seed);
+        let mut rolled = roll_cart_loot_fallback(seed);
         rolled.retain(|&slot, _| (slot as usize) < slot_limit);
         return rolled;
     }
