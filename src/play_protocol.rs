@@ -9931,7 +9931,11 @@ fn spawn_info_dim(dim: DimId, gm: u8) -> Vec<u8> {
     let mut p = Vec::new();
     write_varint(&mut p, dim_type_wire_id(dim) as i64);
     write_str(&mut p, dim.dimension_id());
-    p.extend_from_slice(&0i64.to_be_bytes());
+    // `hashedSeed` is `BiomeManager.obfuscateSeed(levelSeed)`: the client's
+    // biome zoom reads it, so a zero here shifts every biome-blend boundary.
+    p.extend_from_slice(
+        &crate::generation_math::biome_zoom_seed(WORLD_SEED.load(Ordering::Relaxed)).to_be_bytes(),
+    );
     p.push(gm);
     p.push(255); // prev -1
     p.push(0); // isDebug=false
@@ -9961,6 +9965,22 @@ mod spawn_info_dim_tests {
         b = &b[name_len..];
         b = &b[8..]; // seed
         [b[0], b[1], b[2], b[3]]
+    }
+
+    /// Vanilla sends `BiomeManager.obfuscateSeed(seed)`; the live 1.21.1 server
+    /// answers 293737985876514017 for level seed 12345.
+    #[test]
+    fn spawn_info_carries_the_obfuscated_level_seed() {
+        let _world = crate::world_guard();
+        let prev = WORLD_SEED.swap(12345, Ordering::Relaxed);
+        let info = spawn_info_dim(DimId::Overworld, 0);
+        WORLD_SEED.store(prev, Ordering::Relaxed);
+        let mut b = &info[..];
+        let _dim_type = read_varint(&mut b);
+        let name_len = read_varint(&mut b).expect("dimension name length") as usize;
+        b = &b[name_len..];
+        let hashed = i64::from_be_bytes(b[..8].try_into().expect("seed bytes"));
+        assert_eq!(hashed, 293737985876514017);
     }
 
     #[test]
@@ -29545,11 +29565,10 @@ mod admin_wire_play_tests {
         drop(rules);
 
         assert_eq!(spawn_radius_blocks(), 6);
-        for _ in 0..64 {
-            let [x, y, z] = resolve_world_spawn_pos([100, 70, -40], spawn_radius_blocks(), world_rng::next_u64());
-            assert!((x - 100).abs() <= 6, "x {x}");
-            assert_eq!(y, 70);
-            assert!((z - -40).abs() <= 6, "z {z}");
+        let cells: Vec<_> = spawn_scatter_offsets(spawn_radius_blocks(), 3).collect();
+        assert_eq!(cells.len(), 13 * 13);
+        for (dx, dz) in cells {
+            assert!(dx.abs() <= 6 && dz.abs() <= 6, "offset {dx} {dz}");
         }
 
         let mut rules = command_gamerules().lock().unwrap_or_else(|e| e.into_inner());

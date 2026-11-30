@@ -3072,30 +3072,29 @@ const SCOREBOARD_SLOTS: [ScoreboardDisplaySlot; 19] = [
     ScoreboardDisplaySlot::TeamWhite,
 ];
 
-fn sync_scoreboard(w: &mut TcpStream, board: &ScoreboardEngine) -> std::io::Result<()> {
-    for objective in board.objectives.values() {
-        if !scoreboard_tracked(board, &objective.name) {
-            continue;
+/// `ServerScoreboard.getStartTrackingPackets`: create, a display packet per
+/// slot bound to the objective (in `DisplaySlot` order), then every score.
+fn scoreboard_start_tracking_packets(
+    board: &ScoreboardEngine,
+    name: &str,
+) -> Vec<WorldMechanismsPacket> {
+    let Some(objective) = board.objective(name) else {
+        return Vec::new();
+    };
+    let mut packets = vec![encode_scoreboard_objective(
+        ScoreboardObjectivePacket::Create(objective, None),
+    )];
+    for slot in SCOREBOARD_SLOTS {
+        if board.display(slot) == Some(name) {
+            packets.push(encode_scoreboard_display(slot, Some(name)));
         }
-        let (id, body) =
-            encode_scoreboard_objective(ScoreboardObjectivePacket::Create(objective, None));
-        send_packet(w, id, body)?;
     }
-    for (objective, scores) in &board.scores {
-        if !scoreboard_tracked(board, objective) {
-            continue;
-        }
+    if let Some(scores) = board.scores.get(name) {
         for (owner, score) in scores {
-            let (id, body) = encode_scoreboard_score(owner, objective, score.value, None, None);
-            send_packet(w, id, body)?;
+            packets.push(encode_scoreboard_score(owner, name, score.value, None, None));
         }
     }
-    for (slot, objective) in board.display_slots.iter().enumerate() {
-        if let Some(objective) = objective {
-            send_packet(w, 0x57, display_pkt(slot as i64, objective))?;
-        }
-    }
-    Ok(())
+    packets
 }
 
 fn broadcast_score(board: &ScoreboardEngine, owner: &str, objective: &str) {
@@ -3245,23 +3244,15 @@ fn apply_scoreboard_command(board: &mut ScoreboardEngine, args: &[&str]) -> Resu
         ["objectives", "setdisplay", slot, ..] => {
             let slot = ScoreboardDisplaySlot::parse(slot).unwrap();
             // `startTrackingObjective`: binding a slot to an objective nobody
-            // tracked yet pushes its create packet and every existing score to
-            // all clients ahead of the display-slot packet itself.
+            // tracked yet broadcasts `getStartTrackingPackets` — the create
+            // packet, then a display packet for every slot showing it, then
+            // every existing score — instead of the lone display packet.
             if let Some(name) = board.display(slot) {
                 if !was_tracked(name) {
-                    let objective = board.objective(name).unwrap();
-                    let (id, body) = encode_scoreboard_objective(
-                        ScoreboardObjectivePacket::Create(objective, None),
-                    );
-                    broadcast_packet(-1, id, &body);
-                    if let Some(scores) = board.scores.get(name) {
-                        for (owner, score) in scores {
-                            let (id, body) = encode_scoreboard_score(
-                                owner, name, score.value, None, None,
-                            );
-                            broadcast_packet(-1, id, &body);
-                        }
+                    for (id, body) in scoreboard_start_tracking_packets(board, name) {
+                        broadcast_packet(-1, id, &body);
                     }
+                    return Ok(reply);
                 }
             }
             encode_scoreboard_display(slot, board.display(slot))
@@ -9676,15 +9667,16 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
         }
         "recipe" => run_recipe_command(ctx, &args),
         "seed" => {
-            // Vanilla `SeedCommand` answers `commands.seed.success` with the
-            // seed wrapped as a literal text component — a translatable 0x6c,
-            // not the flat {"text": ...} `system_chat` would build.
-            let seed = WORLD_SEED.load(Ordering::Relaxed);
+            // Vanilla `SeedCommand` answers `commands.seed.success` with
+            // `ComponentUtils.copyOnClickText(String.valueOf(seed))` — a
+            // translatable 0x6c, not the flat {"text": ...} `system_chat` would
+            // build. The seed is a Java `long`, so it prints signed.
+            let seed = (WORLD_SEED.load(Ordering::Relaxed) as i64).to_string();
             command_feedback_translate(
                 "commands.seed.success",
-                vec![literal_text_component(&seed.to_string())],
+                vec![copy_on_click_text_component(&seed)],
             );
-            seed.to_string()
+            seed
         }
         "" => "".into(),
         _ => format!("Unknown command: {}", cmd),
@@ -9823,6 +9815,44 @@ fn literal_text_component(text: &str) -> ExecTag {
         ExecTag::String(NbtString::text(text)),
     );
     ExecTag::Compound(fields)
+}
+
+/// `ComponentUtils.copyOnClickText`: the literal styled green with a
+/// `copy_to_clipboard` click, a `chat.copy.click` hover and the text as its
+/// insertion, then `wrapInSquareBrackets` (`chat.square_brackets`).
+fn copy_on_click_text_component(text: &str) -> ExecTag {
+    fn compound(pairs: Vec<(&str, ExecTag)>) -> ExecTag {
+        ExecTag::Compound(
+            pairs
+                .into_iter()
+                .map(|(k, v)| (NbtString::text(k), v))
+                .collect(),
+        )
+    }
+    let string = |v: &str| ExecTag::String(NbtString::text(v));
+    let literal = compound(vec![
+        ("text", string(text)),
+        ("color", string("green")),
+        (
+            "clickEvent",
+            compound(vec![
+                ("action", string("copy_to_clipboard")),
+                ("value", string(text)),
+            ]),
+        ),
+        (
+            "hoverEvent",
+            compound(vec![
+                ("action", string("show_text")),
+                ("contents", compound(vec![("translate", string("chat.copy.click"))])),
+            ]),
+        ),
+        ("insertion", string(text)),
+    ]);
+    compound(vec![
+        ("translate", string("chat.square_brackets")),
+        ("with", exec_tag_homogeneous_list(vec![literal])),
+    ])
 }
 
 /// Pin the Vanilla translatable feedback component for the command currently
@@ -13203,7 +13233,14 @@ mod vanilla_command_feedback_tests {
         let (tag, overlay) = system_chat_component(&payload);
         assert_eq!(overlay, 0);
         assert_eq!(translate_key(&tag), "commands.seed.success");
-        assert_eq!(with_texts(&tag), vec![reply]);
+        let args = tag.get("with").and_then(ExecTag::list).expect("seed args");
+        assert_eq!(args.len(), 1);
+        assert_eq!(translate_key(&args[0]), "chat.square_brackets");
+        assert_eq!(with_texts(&args[0]), vec![reply.clone()]);
+        let literal = &args[0].get("with").and_then(ExecTag::list).expect("bracket args")[0];
+        for key in ["clickEvent", "hoverEvent", "insertion", "color"] {
+            assert!(literal.get(key).is_some(), "copyOnClickText carries {key}");
+        }
     }
 
     #[test]

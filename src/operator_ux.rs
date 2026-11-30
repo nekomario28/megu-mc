@@ -215,6 +215,105 @@ fn find_safe_world_spawn(dim: DimId) -> (f64, f64, f64) {
     )
 }
 
+/// `ChunkGenerator.getSpawnHeight`: the base answer, which
+/// `NoiseBasedChunkGenerator` does not override.
+const NOISE_GENERATOR_SPAWN_HEIGHT: i32 = 64;
+
+/// The three heightmap tops `PlayerRespawnLogic` reads, each as
+/// `ChunkAccess.getHeight` answers them (the counted block's y, or
+/// `min_y - 1` for an empty column): `[MOTION_BLOCKING, WORLD_SURFACE,
+/// OCEAN_FLOOR]`.
+fn respawn_heightmap_tops(dim: DimId, x: i32, z: i32) -> [i32; 3] {
+    use block_registry::HeightmapKind;
+    const KINDS: [HeightmapKind; 3] = [
+        HeightmapKind::MotionBlocking,
+        HeightmapKind::WorldSurface,
+        HeightmapKind::OceanFloor,
+    ];
+    let min_y = dim.min_y();
+    let mut tops = [min_y - 1; 3];
+    let Some(reg) = breg() else {
+        return tops;
+    };
+    let mut found = [false; 3];
+    // WORLD_SURFACE counts every non-air state, so it bounds the other two.
+    let mut y = world_surface_dim(dim, x, z);
+    while y >= min_y && !found.iter().all(|f| *f) {
+        let st = block_at_dim(dim, x, y, z);
+        for (i, kind) in KINDS.into_iter().enumerate() {
+            if !found[i] && reg.heightmap_counts(st, kind) {
+                found[i] = true;
+                tops[i] = y;
+            }
+        }
+        y -= 1;
+    }
+    tops
+}
+
+/// `PlayerRespawnLogic.getOverworldRespawnPos`: the first block below the
+/// motion-blocking top whose collision shape has a full top face, refused
+/// when the column's top is a fluid surface or a fluid comes first.
+fn overworld_respawn_pos(dim: DimId, x: i32, z: i32) -> Option<(i32, i32, i32)> {
+    let reg = breg()?;
+    let min_y = dim.min_y();
+    let [motion_blocking, world_surface, ocean_floor] = respawn_heightmap_tops(dim, x, z);
+    let top = if worldgen::dimension_facts(dim).has_ceiling {
+        NOISE_GENERATOR_SPAWN_HEIGHT
+    } else {
+        motion_blocking
+    };
+    if top < min_y || (world_surface <= top && world_surface > ocean_floor) {
+        return None;
+    }
+    for y in (min_y..=top + 1).rev() {
+        let st = block_at_dim(dim, x, y, z);
+        if reg.is_liquid(st) {
+            break;
+        }
+        if reg.collision_top_face_full(st) {
+            return Some((x, y + 1, z));
+        }
+    }
+    None
+}
+
+/// `PlayerRespawnLogic.getSpawnPosInChunk`: every column, x outer, z inner.
+fn spawn_pos_in_chunk(dim: DimId, cx: i32, cz: i32) -> Option<(i32, i32, i32)> {
+    (cx * 16..cx * 16 + 16)
+        .flat_map(|x| (cz * 16..cz * 16 + 16).map(move |z| (x, z)))
+        .find_map(|(x, z)| overworld_respawn_pos(dim, x, z))
+}
+
+/// `MinecraftServer.setInitialSpawn` for a noise-generated level: the
+/// climate `SpawnFinder` picks the chunk, the spawn starts at its centre at
+/// the generator's spawn height, and an 11x11 chunk spiral takes the first
+/// `getSpawnPosInChunk` answer. `None` when the dimension has no vanilla
+/// generator, so the caller keeps its own fallback.
+fn vanilla_initial_world_spawn(dim: DimId) -> Option<(i32, i32, i32)> {
+    if !worldgen::enabled() {
+        return None;
+    }
+    let (sx, sz) = worldgen::with_gen_dim(dim, |g| g.find_spawn_position())??;
+    let (ccx, ccz) = (sx >> 4, sz >> 4);
+    let mut spawn = (ccx * 16 + 8, NOISE_GENERATOR_SPAWN_HEIGHT, ccz * 16 + 8);
+    let (mut x, mut z, mut dx, mut dz) = (0i32, 0i32, 0i32, -1i32);
+    for _ in 0..11 * 11 {
+        if (-5..=5).contains(&x) && (-5..=5).contains(&z) {
+            if let Some(found) = spawn_pos_in_chunk(dim, ccx + x, ccz + z) {
+                spawn = found;
+                break;
+            }
+        }
+        if x == z || (x < 0 && x == -z) || (x > 0 && x == 1 - z) {
+            (dx, dz) = (-dz, dx);
+        }
+        x += dx;
+        z += dz;
+    }
+    Some(spawn)
+}
+
 // ---------------------------------------------------------- server list ping
 
 /// RFC 4648 base64, standard alphabet, `=` padding — written out so the favicon
@@ -989,6 +1088,39 @@ mod operator_ux_tests {
             top
         } else {
             0
+        }
+    }
+
+    /// `Block.isFaceFull(collisionShape, UP)` is the respawn floor test:
+    /// a top slab and leaves stand, a bottom slab, a fence and a carpet's
+    /// thin slab do not reach the top slice.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn respawn_floor_uses_the_collision_top_face() {
+        let reg = breg().expect("block registry");
+        let state = |name: &str, props: &[(&str, &str)]| {
+            let props = J::Obj(
+                props
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), J::Str(v.to_string())))
+                    .collect(),
+            );
+            reg.state_of(name, Some(&props))
+        };
+        for (name, props, full) in [
+            ("stone", &[][..], true),
+            ("oak_leaves", &[][..], true),
+            ("oak_slab", &[("type", "top")][..], true),
+            ("oak_slab", &[("type", "bottom")][..], false),
+            ("oak_fence", &[][..], false),
+            ("white_carpet", &[][..], false),
+            ("air", &[][..], false),
+        ] {
+            assert_eq!(
+                reg.collision_top_face_full(state(name, props)),
+                full,
+                "{name} {props:?}"
+            );
         }
     }
 

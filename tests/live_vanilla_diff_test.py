@@ -325,6 +325,12 @@ class MockProtocolServer:
         # 0x64 set_time); the game event sits inside it so both parsers are
         # exercised by the same deterministic burst.
         link.send(lvd.PLAY_S2C_GAME_EVENT, b"\x0d" + struct.pack(">f", 0.5))
+        spawn = self.spec.get("spawn", (8, 70, 8))
+        if spawn is not None:
+            x, y, z = spawn
+            packed = ((x & 0x3FFFFFF) << 38) | ((z & 0x3FFFFFF) << 12) | (y & 0xFFF)
+            link.send(lvd.PLAY_S2C_SET_DEFAULT_SPAWN_POSITION,
+                      struct.pack(">qf", packed - (1 << 64) if packed >> 63 else packed, 0.0))
         link.send(lvd.PLAY_S2C_SET_TIME, struct.pack(">qq", 1200, 6000))
         while True:
             try:
@@ -781,10 +787,30 @@ class PathResolutionTest(ServerCase):
         self.assertIn(str((self.root / "dist" / "nope").resolve()), err)
 
 
+class SpawnPositionTest(unittest.TestCase):
+    def test_packed_block_pos_sign_extends_every_axis(self):
+        for x, y, z in [(0, 0, 0), (-1, -64, -1), (33554431, 2047, -33554432),
+                        (88, 71, -40)]:
+            packed = ((x & 0x3FFFFFF) << 38) | ((z & 0x3FFFFFF) << 12) | (y & 0xFFF)
+            if packed >> 63:
+                packed -= 1 << 64
+            body = struct.pack(">qf", packed, 0.0)
+            self.assertEqual(lvd.parse_spawn_position(body),
+                             {"x": x, "y": y, "z": z, "angle": 0.0})
+
+    def test_spawn_chunk_picks_the_chunk_holding_the_spawn(self):
+        play = {"spawn_position": {"x": -20, "y": 64, "z": 40, "angle": 0.0},
+                "chunks": [{"chunk_x": 0, "chunk_z": 0},
+                           {"chunk_x": -2, "chunk_z": 2}]}
+        self.assertEqual(lvd.spawn_chunk(play), {"chunk_x": -2, "chunk_z": 2})
+        play["chunks"].pop()
+        self.assertIsNone(lvd.spawn_chunk(play))
+
+
 class BootDirTest(ServerCase):
     """boot_vanilla/boot_megu seed the same files into their temp dirs."""
 
-    def _capture_boot(self, boot, *args):
+    def _capture_boot(self, boot, *args, log_line=None, **kwargs):
         captured = {}
 
         class FakeProc:
@@ -807,12 +833,16 @@ class BootDirTest(ServerCase):
             captured["server.properties"] = (root / "server.properties") \
                 .read_text(encoding="utf-8")
             captured["cmd"] = cmd
+            captured["env"] = kwargs.get("env")
+            if log_line is not None:
+                kwargs["stdout"].write(log_line)
+                kwargs["stdout"].flush()
             return FakeProc()
 
         with mock.patch.object(lvd.subprocess, "Popen",
                                side_effect=fake_popen), \
                 mock.patch.object(lvd, "wait_ready", return_value={}):
-            with boot(*args):
+            with boot(*args, **kwargs):
                 pass
         return captured
 
@@ -831,6 +861,24 @@ class BootDirTest(ServerCase):
                          json.loads(lvd.ops_json(lvd.PROBE_NAME)))
         self.assertEqual(self._without_port(vanilla["server.properties"]),
                          self._without_port(megu["server.properties"]))
+
+    def test_megu_gets_the_reference_jar_and_must_report_vanilla_worldgen(self):
+        megu = self._capture_boot(
+            lvd.boot_megu, "/x/megu", self.root, 7, "normal",
+            vanilla_jar="/x/server.jar",
+            log_line=lvd.WORLDGEN_ACTIVE_MARKER + b" (seed 7)\n")
+        self.assertEqual(megu["env"]["MEGU_VANILLA_JAR"], "/x/server.jar")
+        with self.assertRaises(lvd.ProbeError):
+            self._capture_boot(
+                lvd.boot_megu, "/x/megu", self.root, 7, "normal",
+                vanilla_jar="/x/server.jar",
+                log_line=b"[wg] worldgen datapack missing - flat generator.\n")
+        with self.assertRaises(lvd.ProbeError):
+            self._capture_boot(
+                lvd.boot_megu, "/x/megu", self.root, 7, "normal",
+                vanilla_jar="/x/server.jar",
+                log_line=b"[wg] overworld biome tree unavailable; using fallback\n"
+                + lvd.WORLDGEN_ACTIVE_MARKER + b"\n")
 
 
 # ---------------------------------------------------------------------------
@@ -876,6 +924,8 @@ class LiveProbeTest(ServerCase):
         self.assertEqual(play["chunks"][0]["sky_light_bits"], 2)
         self.assertEqual(play["set_time"]["day_time"], 6000)
         self.assertEqual(play["game_event"]["event"], 0x0D)
+        self.assertEqual(play["spawn_position"],
+                         {"x": 8, "y": 70, "z": 8, "angle": 0.0})
 
         commands = observation["commands"]
         self.assertEqual(commands["seed"],

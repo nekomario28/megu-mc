@@ -2658,6 +2658,9 @@ pub struct GenData {
     /// capacity). Diagnostics only.
     ram_trimmed: usize,
     biome_zoom: i64,
+    /// `NoiseGeneratorSettings.spawnTarget`: the climate points
+    /// `Climate.SpawnFinder` ranks world-spawn candidates against.
+    spawn_target: Vec<ClimateParameterPoint>,
     btree: Option<BT>,
     leaf_ps: Vec<[[i32; 2]; 7]>,
     biome_names: Vec<String>,
@@ -4724,6 +4727,7 @@ impl Gen {
             climate: None,
             depth_split: None,
             biome_zoom: crate::generation_math::biome_zoom_seed(seed),
+            spawn_target: Vec::new(),
             btree: None,
             leaf_ps: Vec::new(),
             biome_names: Vec::new(),
@@ -4817,6 +4821,14 @@ impl Gen {
             }
         };
         self.sea = ns.get("sea_level").map(J::num).unwrap_or(63.0) as i32;
+        self.spawn_target = match ns.get("spawn_target").map(parse_spawn_target) {
+            Some(Some(points)) => points,
+            Some(None) => {
+                Self::load_trace("noise_settings spawn_target is malformed");
+                Vec::new()
+            }
+            None => Vec::new(),
+        };
         self.legacy_random_source = jbool(&ns, "legacy_random_source", false);
         if let Some(n) = ns.get("noise") {
             self.min_y = n.get("min_y").map(J::num).unwrap_or(-64.0) as i32;
@@ -17209,7 +17221,140 @@ impl BT {
 // 5 y-independent climate params cached per quart column:
 // [temperature, vegetation, continentalness, erosion, weirdness]
 
+/// `Climate.quantizeCoord`. `Climate.Sampler.sample` narrows every density
+/// answer to `float` and the scale is a `float` multiply, so the truncation
+/// runs on the narrowed product, not on the `double`.
+fn quantize_coord(value: f64) -> i64 {
+    ((value as f32) * 10000.0f32) as i64
+}
+
+/// `Climate.ParameterPoint`: the six quantized `[min, max]` spans in
+/// temperature, humidity, continentalness, erosion, depth, weirdness order,
+/// plus the quantized offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ClimateParameterPoint {
+    spans: [[i64; 2]; 6],
+    offset: i64,
+}
+
+impl ClimateParameterPoint {
+    /// `ParameterPoint.fitness`: the squared `Parameter.distance` per axis
+    /// plus the squared offset.
+    fn fitness(&self, target: &[i64; 6]) -> i64 {
+        let mut fitness = self.offset * self.offset;
+        for (&[min, max], &value) in self.spans.iter().zip(target) {
+            let above = value - max;
+            let distance = if above > 0 { above } else { (min - value).max(0) };
+            fitness += distance * distance;
+        }
+        fitness
+    }
+}
+
+fn json_number(json: &J) -> Option<f64> {
+    match json {
+        J::Num(v) => Some(*v),
+        _ => None,
+    }
+}
+
+/// `Climate.Parameter.CODEC`: a single float, a `[min, max]` list or a
+/// `{min, max}` object, each end quantized as a `float`.
+fn parse_climate_parameter(json: &J) -> Option<[i64; 2]> {
+    let (min, max) = match json {
+        J::Num(v) => (*v, *v),
+        J::Arr(pair) if pair.len() == 2 => (json_number(&pair[0])?, json_number(&pair[1])?),
+        J::Obj(_) => (
+            json_number(json.get("min")?)?,
+            json_number(json.get("max")?)?,
+        ),
+        _ => return None,
+    };
+    (min <= max).then(|| [quantize_coord(min), quantize_coord(max)])
+}
+
+fn parse_spawn_target(json: &J) -> Option<Vec<ClimateParameterPoint>> {
+    const AXES: [&str; 6] = [
+        "temperature",
+        "humidity",
+        "continentalness",
+        "erosion",
+        "depth",
+        "weirdness",
+    ];
+    json.as_arr()?
+        .iter()
+        .map(|point| {
+            let mut spans = [[0i64; 2]; 6];
+            for (span, axis) in spans.iter_mut().zip(AXES) {
+                *span = parse_climate_parameter(point.get(axis)?)?;
+            }
+            let offset = quantize_coord(json_number(point.get("offset")?)?);
+            Some(ClimateParameterPoint { spans, offset })
+        })
+        .collect()
+}
+
 impl Gen {
+    /// `Climate.Sampler.findSpawnPosition`: `Climate.SpawnFinder` ranks the
+    /// origin, then two radial sweeps (radius 2048 step 512, then 512 step
+    /// 32) around the best point so far. An empty `spawn_target` answers
+    /// `BlockPos.ZERO`. `None` only when the generator has no climate router.
+    pub(crate) fn find_spawn_position(&mut self) -> Option<(i32, i32)> {
+        if self.spawn_target.is_empty() {
+            return Some((0, 0));
+        }
+        let mut best = self.spawn_candidate(0, 0)?;
+        self.spawn_radial_search(&mut best, 2048.0, 512.0)?;
+        self.spawn_radial_search(&mut best, 512.0, 32.0)?;
+        Some((best.0, best.1))
+    }
+
+    /// `SpawnFinder.getSpawnPositionAndFitness`: the squared-distance penalty
+    /// plus the best `spawn_target` fitness at depth zero.
+    fn spawn_candidate(&mut self, x: i32, z: i32) -> Option<(i32, i32, i64)> {
+        let scale = 2500.0f64 * 2500.0;
+        let sq = x.wrapping_mul(x).wrapping_add(z.wrapping_mul(z));
+        let ratio = f64::from(sq) / scale;
+        let penalty = (f64::from(10000.0f32 * 10000.0f32) * (ratio * ratio)) as i64;
+        let (c, _) = self.climate_col(x >> 2, z >> 2)?;
+        let target = [c[0], c[1], c[2], c[3], 0, c[4]];
+        let fitness = self
+            .spawn_target
+            .iter()
+            .map(|point| point.fitness(&target))
+            .min()
+            .unwrap_or(i64::MAX);
+        Some((x, z, penalty.wrapping_add(fitness)))
+    }
+
+    /// `SpawnFinder.radialSearch`: float angle and radius, centred on the best
+    /// point at the start of the sweep.
+    fn spawn_radial_search(
+        &mut self,
+        best: &mut (i32, i32, i64),
+        max_radius: f32,
+        step: f32,
+    ) -> Option<()> {
+        let (cx, cz) = (best.0, best.1);
+        let mut angle = 0.0f32;
+        let mut radius = step;
+        while radius <= max_radius {
+            let x = cx + (f64::from(angle).sin() * f64::from(radius)) as i32;
+            let z = cz + (f64::from(angle).cos() * f64::from(radius)) as i32;
+            let candidate = self.spawn_candidate(x, z)?;
+            if candidate.2 < best.2 {
+                *best = candidate;
+            }
+            angle += step / radius;
+            if f64::from(angle) > std::f64::consts::PI * 2.0 {
+                angle = 0.0;
+                radius += step;
+            }
+        }
+        Some(())
+    }
+
     fn climate_col(&mut self, qx: i32, qz: i32) -> Option<([i64; 5], f64)> {
         if let Some(&v) = self.clim_c.get(&(qx, qz)) {
             return Some(v);
@@ -17221,7 +17366,7 @@ impl Gen {
         if wg_count() {
             let mut memo = HashMap::default();
             for (i, &id) in [cl[0], cl[1], cl[2], cl[3], cl[5]].iter().enumerate() {
-                t[i] = (self.eval(id, bx, 0, bz, &mut memo) * 10000.0) as i64;
+                t[i] = quantize_coord(self.eval(id, bx, 0, bz, &mut memo));
             }
             // depth offset term (y-independent part of depth) when splittable
             off = match self.depth_split {
@@ -17233,7 +17378,7 @@ impl Gen {
             flat.next_2d();
             flat.next_3d();
             for (i, &id) in [cl[0], cl[1], cl[2], cl[3], cl[5]].iter().enumerate() {
-                t[i] = (self.eval_flat(id, bx, 0, bz, &mut flat) * 10000.0) as i64;
+                t[i] = quantize_coord(self.eval_flat(id, bx, 0, bz, &mut flat));
             }
             off = match self.depth_split {
                 Some((_, _, _, _, oid)) => self.eval_flat(oid, bx, 0, bz, &mut flat),
@@ -17271,17 +17416,15 @@ impl Gen {
             Some((fc, fv, tc, tv, _)) => {
                 let y = (qy << 2) as f64;
                 let tt = ((y - fc) / (tc - fc)).clamp(0.0, 1.0);
-                ((fv + tt * (tv - fv) + off) * 10000.0) as i64
+                quantize_coord(fv + tt * (tv - fv) + off)
             }
-            None => {
-                (self.eval(
-                    self.climate?[4],
-                    qx << 2,
-                    qy << 2,
-                    qz << 2,
-                    &mut HashMap::default(),
-                ) * 10000.0) as i64
-            }
+            None => quantize_coord(self.eval(
+                self.climate?[4],
+                qx << 2,
+                qy << 2,
+                qz << 2,
+                &mut HashMap::default(),
+            )),
         };
         Some([c5[0], c5[1], c5[2], c5[3], dq, c5[4], 0])
     }

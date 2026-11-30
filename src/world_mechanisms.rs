@@ -331,7 +331,7 @@ impl WorldBorderState {
         )
     }
 
-    #[cfg(test)]
+    /// `WorldBorder.getDistanceToBorder`.
     fn distance_to_border(&self, x: f64, z: f64, now_ms: u64) -> f64 {
         let (min_x, min_z, max_x, max_z) = self.bounds(now_ms);
         (x - min_x).min(max_x - x).min(z - min_z).min(max_z - z)

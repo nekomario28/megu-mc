@@ -2147,6 +2147,39 @@ impl BReg {
         let slice = &self.col_idx[start as usize..start as usize + len as usize];
         slice.iter().map(|&idx| self.shapes[idx as usize])
     }
+    /// `Block.isFaceFull(getCollisionShape(level, pos), Direction.UP)`: the
+    /// collision shape's top slice (`VoxelShape.getFaceShape(UP)` takes the
+    /// layer containing y = 0.9999999) covers the whole unit square. Computed
+    /// from the same pinned collision boxes as [`BReg::collision_boxes`].
+    pub(crate) fn collision_top_face_full(&self, st: u32) -> bool {
+        const TOP_SLICE: f64 = 0.9999999;
+        let top: Vec<([f64; 3], [f64; 3])> = self
+            .collision_boxes(st)
+            .filter(|(min, max)| min[1] <= TOP_SLICE && TOP_SLICE < max[1])
+            .collect();
+        if top.is_empty() {
+            return false;
+        }
+        let edges = |axis: usize| {
+            let mut cuts: Vec<f64> = vec![0.0, 1.0];
+            for (min, max) in &top {
+                cuts.extend([min[axis].clamp(0.0, 1.0), max[axis].clamp(0.0, 1.0)]);
+            }
+            cuts.sort_by(f64::total_cmp);
+            cuts.dedup();
+            cuts
+        };
+        let (xs, zs) = (edges(0), edges(2));
+        xs.windows(2).all(|x| {
+            let cx = (x[0] + x[1]) * 0.5;
+            zs.windows(2).all(|z| {
+                let cz = (z[0] + z[1]) * 0.5;
+                top.iter().any(|(min, max)| {
+                    min[0] <= cx && cx < max[0] && min[2] <= cz && cz < max[2]
+                })
+            })
+        })
+    }
     /// Pinned BlockState.isSolidRender, not isSolid or light opacity: e.g.
     /// tinted glass blocks light but does not orient a dungeon chest.
     pub(crate) fn is_solid_render(&self, st: u32) -> bool {

@@ -447,18 +447,13 @@ fn p3b_broadcast_team_packet(payload: Vec<u8>) {
 
 /// Vanilla `PlayerList.placeNewPlayer` state push, encoded for one joining
 /// client: every live team as a CreateTeam (mode 0, member list included),
-/// every display-tracked objective with its scores and display slots (the
-/// same set `sync_scoreboard` streams), and every boss bar whose player set
+/// every display-tracked objective as `getStartTrackingPackets` (create, its
+/// display slots, then its scores), and every boss bar whose player set
 /// already contains the joiner.
 ///
-/// This is a drop-in replacement for the join-time `sync_scoreboard` call —
-/// it emits everything that function sends plus teams and boss bars, so the
-/// caller must swap, not add, to avoid double-sending objectives. The
-/// `board` reference comes from the caller's existing `scoreboard()` guard —
-/// this function must not re-lock it (the session holds it across the send).
-/// Central hook in `play_protocol_session.rs`: replace the join-time
-/// `sync_scoreboard(&mut w, &board)` block with a drain, e.g.
-/// `for (id, body) in encode_join_scoreboard_and_teams_packets(&me.uuid, &board) { let _ = send_packet(&mut w, id, body); }`.
+/// The `board` reference comes from the caller's existing `scoreboard()`
+/// guard — this function must not re-lock it (the session holds it across the
+/// send).
 fn encode_join_scoreboard_and_teams_packets(
     player_uuid: &[u8; 16],
     board: &ScoreboardEngine,
@@ -474,27 +469,16 @@ fn encode_join_scoreboard_and_teams_packets(
             ));
         }
     }
-    // `ServerScoreboard` tracking: a client only receives objectives bound
-    // to a display slot, their scores, and the slot bindings themselves.
-    for objective in board.objectives.values() {
-        if !scoreboard_tracked(board, &objective.name) {
-            continue;
-        }
-        out.push(encode_scoreboard_objective(ScoreboardObjectivePacket::Create(
-            objective, None,
-        )));
-    }
-    for (objective, scores) in &board.scores {
-        if !scoreboard_tracked(board, objective) {
-            continue;
-        }
-        for (owner, score) in scores {
-            out.push(encode_scoreboard_score(owner, objective, score.value, None, None));
-        }
-    }
-    for (slot, objective) in board.display_slots.iter().enumerate() {
-        if let Some(objective) = objective {
-            out.push((0x57, display_pkt(slot as i64, objective)));
+    // `PlayerList.updateEntireScoreboard`: walk the display slots in
+    // `DisplaySlot` order and send each bound objective's
+    // `getStartTrackingPackets` (create, its slot bindings, its scores) once.
+    let mut sent: Vec<&str> = Vec::new();
+    for slot in SCOREBOARD_SLOTS {
+        if let Some(name) = board.display(slot) {
+            if !sent.contains(&name) {
+                sent.push(name);
+                out.extend(scoreboard_start_tracking_packets(board, name));
+            }
         }
     }
     {
@@ -8013,9 +7997,9 @@ mod teams_and_commands_tests {
     }
 
     /// The join-time state push must emit a mode-0 CreateTeam for every live
-    /// team (members included) alongside the tracked objective/score/display
-    /// packets `sync_scoreboard` already sends — vanilla
-    /// `PlayerList.placeNewPlayer` delivers all of it on join.
+    /// team (members included) alongside the tracked objective's
+    /// `getStartTrackingPackets` — vanilla `PlayerList.placeNewPlayer`
+    /// delivers all of it on join.
     #[test]
     fn join_encoder_emits_create_team_and_scoreboard_packets() {
         if crate::test_support::isolated_world_test() {
@@ -8060,10 +8044,14 @@ mod teams_and_commands_tests {
         assert_eq!(decoded.name, "red");
         assert_eq!(decoded.mode, TEAM_MODE_ADD_TEAM);
         assert_eq!(decoded.entities, vec!["Alice"], "member list includes Alice");
-        // Tracked objective: create (0x5e), score (0x61), display slot (0x57).
-        assert!(packets.iter().any(|(id, _)| *id == 0x5e));
-        assert!(packets.iter().any(|(id, _)| *id == 0x61));
-        assert!(packets.iter().any(|(id, _)| *id == 0x57));
+        // Tracked objective, in `getStartTrackingPackets` order: create
+        // (0x5e), display slot (0x57), then score (0x61).
+        let scoreboard_ids: Vec<i64> = packets
+            .iter()
+            .map(|(id, _)| *id)
+            .filter(|id| matches!(id, 0x5e | 0x57 | 0x61))
+            .collect();
+        assert_eq!(scoreboard_ids, vec![0x5e, 0x57, 0x61]);
         // No boss bar exists, so no 0x0a add packet.
         assert!(!packets.iter().any(|(id, _)| *id == 0x0a));
 

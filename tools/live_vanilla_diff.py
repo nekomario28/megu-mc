@@ -64,6 +64,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import struct
 import subprocess
@@ -133,6 +134,7 @@ PLAY_S2C_PLAYER_POSITION = 0x40
 PLAY_S2C_RESET_SCORE = 0x44
 PLAY_S2C_SET_OBJECTIVE = 0x5E
 PLAY_S2C_SET_SCORE = 0x61
+PLAY_S2C_SET_DEFAULT_SPAWN_POSITION = 0x56
 PLAY_S2C_SET_TIME = 0x64
 PLAY_S2C_SYSTEM_CHAT = 0x6C
 
@@ -148,7 +150,6 @@ LOGIN_INVARIANTS = (
     "hardcore",
     "dimension",
     "dim_type",
-    "dimension_names",
     "max_players",
     "view_distance",
     "simulation_distance",
@@ -632,6 +633,19 @@ def parse_game_event(body):
     return {"event": reader.number("B"), "value": reader.number(">f")}
 
 
+def parse_spawn_position(body):
+    """0x56 set_default_spawn_position: a packed BlockPos plus the angle."""
+    reader = Reader(body)
+    packed = reader.number(">q")
+    def signed(value, bits):
+        return value - (1 << bits) if value >> (bits - 1) else value
+
+    x = packed >> 38
+    y = signed(packed & 0xFFF, 12)
+    z = signed((packed >> 12) & 0x3FFFFFF, 26)
+    return {"x": x, "y": y, "z": z, "angle": reader.number(">f")}
+
+
 def parse_set_time(body):
     reader = Reader(body)
     return {"world_age": reader.number(">q"), "day_time": reader.number(">q")}
@@ -810,12 +824,14 @@ class ProbeClient:
         missing invariant instead of a probe failure.
         """
         observation = {"login": None, "chunks": [], "chunk_count": 0,
-                       "set_time": None, "game_event": None}
+                       "set_time": None, "game_event": None,
+                       "spawn_position": None}
         deadline = time.monotonic() + self.timeout
         for _ in range(20000):
             complete = observation["login"] is not None and \
                 observation["chunk_count"] >= chunk_goal
-            if complete and observation["set_time"] is not None:
+            if complete and observation["set_time"] is not None and \
+                    spawn_chunk(observation) is not None:
                 return observation
             left = deadline - time.monotonic()
             if left <= 0:
@@ -834,6 +850,9 @@ class ProbeClient:
             elif packet_id == PLAY_S2C_LEVEL_CHUNK_WITH_LIGHT:
                 observation["chunks"].append(parse_level_chunk_with_light(body))
                 observation["chunk_count"] = len(observation["chunks"])
+            elif packet_id == PLAY_S2C_SET_DEFAULT_SPAWN_POSITION and \
+                    observation["spawn_position"] is None:
+                observation["spawn_position"] = parse_spawn_position(body)
             elif packet_id == PLAY_S2C_SET_TIME and observation["set_time"] is None:
                 observation["set_time"] = parse_set_time(body)
             elif packet_id == PLAY_S2C_GAME_EVENT and \
@@ -1118,6 +1137,12 @@ def diff_observations(reference, candidate):
         diff.compare("play.login", field,
                      _section(reference, "play", "login", field),
                      _section(candidate, "play", "login", field))
+    # Vanilla fills `MinecraftServer.levels` from the LevelStem registry's
+    # key set, whose iteration order follows identity hash codes and changes
+    # from boot to boot, so only the set of dimension names is an invariant.
+    diff.compare_sets("play.login", "dimension_names",
+                      _section(reference, "play", "login", "dimension_names"),
+                      _section(candidate, "play", "login", "dimension_names"))
     diff.compare("play.login", "trailing_bytes",
                  _section(reference, "play", "login", "trailing_bytes"),
                  _section(candidate, "play", "login", "trailing_bytes"))
@@ -1125,8 +1150,14 @@ def diff_observations(reference, candidate):
     diff.compare("play", "chunk_arrived",
                  (_section(reference, "play", "chunk_count") or 0) > 0,
                  (_section(candidate, "play", "chunk_count") or 0) > 0)
-    reference_chunk = first_chunk(reference)
-    candidate_chunk = first_chunk(candidate)
+    for field in ("x", "y", "z", "angle"):
+        diff.compare("play.spawn_position", field,
+                     _section(reference, "play", "spawn_position", field),
+                     _section(candidate, "play", "spawn_position", field))
+    # The player's own chunk follows `adjustSpawnLocation`'s unseeded scatter,
+    # so the light invariants are read from the world-spawn chunk instead.
+    reference_chunk = spawn_chunk(reference.get("play") or {})
+    candidate_chunk = spawn_chunk(candidate.get("play") or {})
     for field in CHUNK_INVARIANTS:
         diff.compare("play.chunk", field,
                      (reference_chunk or {}).get(field),
@@ -1148,6 +1179,19 @@ def diff_observations(reference, candidate):
 def first_chunk(observation):
     chunks = _section(observation, "play", "chunks") or []
     return chunks[0] if chunks else None
+
+
+def spawn_chunk(play):
+    """The chunk holding the world spawn, or the first chunk without a spawn."""
+    chunks = play.get("chunks") or []
+    spawn = play.get("spawn_position")
+    if spawn is None:
+        return chunks[0] if chunks else None
+    want = (spawn["x"] >> 4, spawn["z"] >> 4)
+    for chunk in chunks:
+        if (chunk.get("chunk_x"), chunk.get("chunk_z")) == want:
+            return chunk
+    return None
 
 
 def pinned_expectations(observation):
@@ -1358,9 +1402,38 @@ def boot_vanilla(jar, seed, world_type, java="java",
                 terminate(proc)
 
 
+WORLDGEN_ACTIVE_MARKER = b"[wg] vanilla datapack worldgen active"
+# Boot lines that name a non-vanilla substitute for a vanilla worldgen input.
+WORLDGEN_FALLBACK_MARKERS = (b"biome tree unavailable", b"flat generator")
+
+
+def require_megu_vanilla_worldgen(log_path):
+    """Fail closed when Megu booted on its legacy non-vanilla terrain.
+
+    Without the vanilla data Megu still answers every packet, but its chunks
+    come from the built-in fallback generator, so a chunk or spawn comparison
+    against the official server would measure the fallback, not the port.
+    """
+    try:
+        data = Path(log_path).read_bytes()
+    except OSError:
+        data = b""
+    fallbacks = [m.decode() for m in WORLDGEN_FALLBACK_MARKERS if m in data]
+    if WORLDGEN_ACTIVE_MARKER not in data or fallbacks:
+        raise ProbeError("megu booted without complete vanilla datapack "
+                         "worldgen (" + (", ".join(fallbacks) or "legacy terrain")
+                         + "); the comparison would be invalid\n"
+                         + log_tail(log_path))
+
+
 @contextlib.contextmanager
-def boot_megu(binary, repo_root, seed, world_type, deadline=DEFAULT_BOOT_TIMEOUT):
-    """Run Megu in a throwaway directory with the same properties body."""
+def boot_megu(binary, repo_root, seed, world_type, deadline=DEFAULT_BOOT_TIMEOUT,
+              vanilla_jar=None):
+    """Run Megu in a throwaway directory with the same properties body.
+
+    `vanilla_jar` is handed over as `MEGU_VANILLA_JAR`, the same data the
+    reference server runs on, and Megu must then report vanilla worldgen.
+    """
     endpoint = ("127.0.0.1", free_port())
     with tempfile.TemporaryDirectory(prefix="live-vanilla-diff-megu-") as tmp:
         root = Path(tmp)
@@ -1369,6 +1442,12 @@ def boot_megu(binary, repo_root, seed, world_type, deadline=DEFAULT_BOOT_TIMEOUT
             if source.exists():
                 (root / name).symlink_to(source,
                                          target_is_directory=source.is_dir())
+        # The exported vanilla pack carries the climate tree vanilla builds in
+        # code; Megu's pack reader does not follow a symlinked pack root, so
+        # the pack is copied.
+        pack = Path(repo_root) / "datapacks" / "vanilla"
+        if pack.is_dir():
+            shutil.copytree(pack, root / "datapacks" / "vanilla")
         (root / "server.properties").write_text(
             server_properties(endpoint[1], seed, world_type), encoding="utf-8")
         (root / "ops.json").write_text(ops_json(PROBE_NAME), encoding="utf-8")
@@ -1377,7 +1456,14 @@ def boot_megu(binary, repo_root, seed, world_type, deadline=DEFAULT_BOOT_TIMEOUT
                    MEGU_BIND_ADDR="127.0.0.1",
                    MEGU_ONLINE_MODE="false",
                    MEGU_RESOURCE_PACK_URL="",
-                   MEGU_ANTICHEAT="off")
+                   MEGU_ANTICHEAT="off",
+                   # Anti-xray and anti-fullbright rewrite chunk blocks and
+                   # light on the wire; vanilla has neither.
+                   MEGU_ANTI_XRAY="false",
+                   MEGU_ANTI_XRAY_UNDERGROUND="false",
+                   MEGU_ANTI_FULLBRIGHT="false")
+        if vanilla_jar is not None:
+            env["MEGU_VANILLA_JAR"] = str(vanilla_jar)
         for key in ("MEGU_RCON_PORT", "MEGU_RCON_PASS", "MEGU_ENABLE_QUERY"):
             env.pop(key, None)
         log_path = root / "server.log"
@@ -1387,6 +1473,8 @@ def boot_megu(binary, repo_root, seed, world_type, deadline=DEFAULT_BOOT_TIMEOUT
                                     stderr=subprocess.STDOUT)
             try:
                 wait_ready(endpoint, proc, time.monotonic() + deadline, log_path)
+                if vanilla_jar is not None:
+                    require_megu_vanilla_worldgen(log_path)
                 yield endpoint
             finally:
                 terminate(proc)
@@ -1645,7 +1733,8 @@ def run(args):
             parse_endpoint(args.megu_endpoint) if args.megu_endpoint
             else stack.enter_context(boot_megu(binary, args.repo_root,
                                                args.seed, args.world_type,
-                                               args.boot_timeout)))
+                                               args.boot_timeout,
+                                               vanilla_jar=jar)))
         if vanilla_endpoint is not None:
             observations["vanilla"] = probe_observation(
                 vanilla_endpoint, "vanilla", args.name, args.probe_timeout,

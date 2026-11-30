@@ -150,10 +150,10 @@ mod main_wire_subsystem_tests {
     fn spawn_radius_selection_scatter_uses_live_gamerule_radius() {
         let spawn = [0, 72, 0];
         let radius = spawn_radius_blocks();
-        let [x, y, z] = resolve_world_spawn_pos(spawn, radius, 0x51_4d_41_49_4e);
-        assert_eq!(y, spawn[1]);
-        assert!((x - spawn[0]).abs() <= radius.max(0));
-        assert!((z - spawn[2]).abs() <= radius.max(0));
+        for (dx, dz) in spawn_scatter_offsets(radius, 0x51_4d_41_49) {
+            assert!((spawn[0] + dx - spawn[0]).abs() <= radius.max(0));
+            assert!((spawn[2] + dz - spawn[2]).abs() <= radius.max(0));
+        }
     }
 
     #[test]
@@ -26019,7 +26019,16 @@ fn main() {
     // The initial-spawn decision happens after the save loads so a recorded
     // `setworldspawn` always wins; only a world with nothing recorded (or an
     // explicit MEGU_SAFE_SPAWN=1) takes the dry-ground search.
-    if safe_spawn_search_enabled(fresh_world) {
+    // A fresh vanilla-generated world takes `MinecraftServer.setInitialSpawn`;
+    // `MEGU_SAFE_SPAWN=1` still opts into the dry-ground search instead.
+    let vanilla_spawn = (fresh_world && std::env::var("MEGU_SAFE_SPAWN").as_deref() != Ok("1"))
+        .then(|| vanilla_initial_world_spawn(DimId::Overworld))
+        .flatten();
+    if let Some((x, y, z)) = vanilla_spawn {
+        let mut spawn = WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+        *spawn = (f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5, 0.0);
+        eprintln!("[spine] vanilla world spawn at {x} {y} {z}");
+    } else if safe_spawn_search_enabled(fresh_world) {
         let (x, y, z) = compute_safe_initial_world_spawn();
         let mut spawn = WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
         *spawn = (x, y, z, spawn.3);

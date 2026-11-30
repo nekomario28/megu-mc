@@ -3191,45 +3191,43 @@ pub(crate) fn spawn_radius_blocks() -> i32 {
     gamerule_live_value("spawnRadius").max(0)
 }
 
-/// `PlayerRespawnLogic`: a uniform offset in `[-radius, radius]` along each
-/// horizontal axis, drawn from one raw roll.
-fn eval_spawn_offset(radius: i32, random_roll: u32) -> i32 {
-    if radius <= 0 {
-        return 0;
-    }
-    let span = (radius * 2 + 1) as u32;
-    (random_roll % span) as i32 - radius
+/// `ServerPlayer.adjustSpawnLocation`'s candidate walk over the
+/// `(2r + 1)^2` square: cell `(start + step * i) % area` for `i` in
+/// `0..area`, with `step = area - 1` for an area up to 16 and 17 otherwise
+/// (`getCoprime`), as `(dx, dz)` offsets from the world spawn.
+pub(crate) fn spawn_scatter_offsets(
+    radius: i32,
+    start_roll: u32,
+) -> impl Iterator<Item = (i32, i32)> {
+    let side = i64::from(radius.max(0)) * 2 + 1;
+    let area = (side * side).min(i64::from(i32::MAX)) as i32;
+    let step = if area <= 16 { area - 1 } else { 17 };
+    let start = (start_roll % area as u32) as i32;
+    let side = side as i32;
+    (0..area).map(move |i| {
+        let cell = (start + step.wrapping_mul(i)) % area;
+        (cell % side - radius, cell / side - radius)
+    })
 }
 
-/// `PlayerRespawnLogic.getSpawnPosInChunk` reduced to the world-spawn
-/// scatter: an independent uniform draw per horizontal axis inside the
-/// `spawnRadius` square around `world_spawn`. A radius of zero keeps the
-/// spawn point exact. The y stays the caller's resolved value — vanilla's
-/// downward column scan is the chunk-height caller's job — so the respawn
-/// path invokes this in one line: `resolve_world_spawn_pos(spawn,
-/// spawn_radius_blocks(), seed)`.
-pub(crate) fn resolve_world_spawn_pos(
-    world_spawn: [i32; 3],
-    spawn_radius: i32,
-    rng_seed: u64,
-) -> [i32; 3] {
-    let radius = spawn_radius.max(0);
-    if radius == 0 {
-        return world_spawn;
-    }
-    let mut rng = Lcg::new(rng_seed);
-    [
-        world_spawn[0].saturating_add(eval_spawn_offset(radius, rng.next_i32() as u32)),
-        world_spawn[1],
-        world_spawn[2].saturating_add(eval_spawn_offset(radius, rng.next_i32() as u32)),
-    ]
+/// The standing player box at a block position (`atBottomCenterOf`).
+fn player_box_at(x: i32, y: i32, z: i32) -> ([f64; 3], [f64; 3]) {
+    let (cx, cz) = (f64::from(x) + 0.5, f64::from(z) + 0.5);
+    let y = f64::from(y);
+    ([cx - 0.3, y, cz - 0.3], [cx + 0.3, y + 1.8, cz + 0.3])
 }
 
-/// Resolve a safe join/respawn coordinate around `world_spawn` in `dim`.
-/// Legacy/flat worlds (`!worldgen::enabled()`) keep their exact fixed spawn;
-/// Vanilla worlds scatter inside `spawnRadius` while probing each candidate
-/// column's real ground height (`safe_feet_y`) so players never spawn over
-/// water, lava, or inside solid terrain.
+fn player_box_free(x: i32, y: i32, z: i32) -> bool {
+    let (min, max) = player_box_at(x, y, z);
+    !aabb_collides_blocks(min, max)
+}
+
+/// `ServerPlayer.adjustSpawnLocation` around `world_spawn` in `dim`: in a
+/// skylit dimension outside Adventure, walk the `spawnRadius` square
+/// (clamped to the border distance, at least 1) and take the first
+/// `getOverworldRespawnPos` column whose player box is free; otherwise keep
+/// the spawn and nudge it up out of collision, then down onto the ground.
+/// Worlds without the vanilla generator keep their exact spawn.
 pub(crate) fn resolve_safe_world_spawn_pos(
     dim: DimId,
     world_spawn: (f64, f64, f64, f32),
@@ -3237,26 +3235,46 @@ pub(crate) fn resolve_safe_world_spawn_pos(
     if !worldgen::enabled() {
         return world_spawn;
     }
-    let radius = spawn_radius_blocks();
-    if radius <= 0 {
-        return world_spawn;
-    }
-    let anchor = [
+    let (sx, sy, sz) = (
         world_spawn.0.floor() as i32,
         world_spawn.1.floor() as i32,
         world_spawn.2.floor() as i32,
-    ];
-    let min_feet_y = dim.min_y() + 1;
-    let max_feet_y = dim.min_y() + dim.height() - 2;
-    let surface = |x: i32, z: i32| height_at_dim(dim, x, z);
-    let block = |x: i32, y: i32, z: i32| block_at_dim(dim, x, y, z);
-    for _ in 0..16 {
-        let [bx, _, bz] = resolve_world_spawn_pos(anchor, radius, world_rng::next_u64());
-        if let Some(feet) = safe_feet_y(&surface, &block, bx, bz, min_feet_y, max_feet_y) {
-            return (bx as f64 + 0.5, feet as f64, bz as f64 + 0.5, world_spawn.3);
+    );
+    let at = |(x, y, z): (i32, i32, i32)| (f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5, world_spawn.3);
+    if worldgen::dimension_facts(dim).has_skylight && default_game_mode() != 2 {
+        let mut radius = spawn_radius_blocks();
+        let border = {
+            let state = *world_border().lock().unwrap_or_else(|e| e.into_inner());
+            state
+                .distance_to_border(f64::from(sx), f64::from(sz), border_now_ms())
+                .floor() as i32
+        };
+        if border < radius {
+            radius = border;
+        }
+        if border <= 1 {
+            radius = 1;
+        }
+        let side = i64::from(radius) * 2 + 1;
+        let area = (side * side).min(i64::from(i32::MAX)) as u32;
+        let start = (world_rng::next_u64() % u64::from(area)) as u32;
+        for (dx, dz) in spawn_scatter_offsets(radius, start) {
+            if let Some(found) = overworld_respawn_pos(dim, sx + dx, sz + dz) {
+                if player_box_free(found.0, found.1, found.2) {
+                    return at(found);
+                }
+            }
         }
     }
-    world_spawn
+    let max_y = dim.min_y() + dim.height();
+    let mut y = sy;
+    while !player_box_free(sx, y, sz) && y < max_y - 1 {
+        y += 1;
+    }
+    while player_box_free(sx, y - 1, sz) && y > dim.min_y() + 1 {
+        y -= 1;
+    }
+    at((sx, y, sz))
 }
 
 /// `playersNetherPortalDefaultDelay` / `playersNetherPortalCreativeDelay`:
@@ -4836,11 +4854,15 @@ mod p2_parity_player_tests {
         assert_eq!(players_nether_portal_delay_ticks(false), 42);
         assert_eq!(players_nether_portal_delay_ticks(true), 3);
         assert_eq!(spawn_radius_blocks(), 7);
-        for roll in 0..1000u32 {
-            let offset = eval_spawn_offset(7, roll);
-            assert!((-7..=7).contains(&offset), "offset {offset} outside ±7");
+        for roll in 0..300u32 {
+            for (dx, dz) in spawn_scatter_offsets(7, roll) {
+                assert!((-7..=7).contains(&dx) && (-7..=7).contains(&dz));
+            }
         }
-        assert_eq!(eval_spawn_offset(0, u32::MAX), 0);
+        assert_eq!(
+            spawn_scatter_offsets(0, u32::MAX).collect::<Vec<_>>(),
+            vec![(0, 0)]
+        );
     }
 
     #[test]
@@ -6464,29 +6486,18 @@ mod player_mechanisms_random_tick_tests {
     use super::*;
     use CopperOxidationStage::*;
 
+    /// `adjustSpawnLocation` walks `(start + 17 * i) % area` over the whole
+    /// square once for a coprime area, and `area - 1` steps for a small one.
     #[test]
-    fn resolve_world_spawn_pos_scatters_inside_the_radius_square() {
-        let spawn = [100, 70, -40];
-        assert_eq!(resolve_world_spawn_pos(spawn, 0, 42), spawn);
-        assert_eq!(resolve_world_spawn_pos(spawn, -5, 42), spawn);
-        for seed in 0..500u64 {
-            let [x, y, z] = resolve_world_spawn_pos(spawn, 7, seed);
-            assert!((-7..=7).contains(&(x - spawn[0])), "seed {seed} x {x}");
-            assert_eq!(y, spawn[1], "the scatter never moves y");
-            assert!((-7..=7).contains(&(z - spawn[2])), "seed {seed} z {z}");
-        }
-        // The draw is deterministic per seed and actually varies.
-        assert_eq!(
-            resolve_world_spawn_pos(spawn, 7, 99),
-            resolve_world_spawn_pos(spawn, 7, 99)
-        );
-        let spread: std::collections::HashSet<_> = (0..40u64)
-            .map(|seed| {
-                let [x, _, z] = resolve_world_spawn_pos(spawn, 7, seed);
-                (x, z)
-            })
-            .collect();
-        assert!(spread.len() > 4, "spawn scatter draws distinct offsets");
+    fn spawn_scatter_walks_the_vanilla_coprime_permutation() {
+        let cells: Vec<_> = spawn_scatter_offsets(10, 5).collect();
+        assert_eq!(cells.len(), 21 * 21);
+        assert_eq!(cells[0], (5 - 10, -10));
+        assert_eq!(cells[1], ((5 + 17) % 21 - 10, (5 + 17) / 21 - 10));
+        let unique: std::collections::HashSet<_> = cells.iter().copied().collect();
+        assert_eq!(unique.len(), 21 * 21, "17 is coprime with 441");
+        let small: Vec<_> = spawn_scatter_offsets(1, 0).collect();
+        assert_eq!(small[..3], [(-1, -1), (1, 1), (0, 1)]);
     }
 
     #[test]
