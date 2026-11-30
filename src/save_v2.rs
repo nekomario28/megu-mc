@@ -3929,9 +3929,10 @@ fn save_world_into_impl(f: &mut Vec<u8>, companion_sink: Option<&mut WorldCompan
     if let Some(border) = save_world_border_record() {
         append_world_border_footer(f, &border);
     }
-    // WCF1 rides above WBD1 under the same rule: a world still at the new-world
-    // defaults writes not one byte, so its tail stays byte-for-byte the layout
-    // a pre-record build wrote.
+    // WCF1 rides above WBD1. Unlike the other footers it is never elided:
+    // vanilla's level.dat always writes `Difficulty`, and dropping the record
+    // for a default-looking world would re-resolve difficulty from the host's
+    // `difficulty=` on the next boot instead of the world's own value.
     if let Some(config) = save_world_config_record() {
         append_world_config_footer(f, &config);
     }
@@ -4288,12 +4289,13 @@ fn apply_saved_world_border(border: &WorldBorderSave) {
 // ---------- world config record ----------
 //
 // The `level.dat` world settings that are neither a live gameplay counter nor a
-// gamerule: `hardcore`, `DifficultyLocked` and `allowCommands`. Vanilla keeps
-// them in level.dat, so a server hosting a vanilla world must write the same
-// three bytes back — exporting a fresh world's constants instead silently
-// demotes a hardcore world to a normal one with cheats on. Written as a WCF1
-// footer above WBD1 and emitted only when a flag differs from the default a new
-// world starts with, so a default save keeps the exact pre-record tail.
+// gamerule: `hardcore`, `DifficultyLocked`, `allowCommands` and `Difficulty`.
+// Vanilla keeps them in level.dat, so a server hosting a vanilla world must
+// write the same values back — exporting a fresh world's constants instead
+// silently demotes a hardcore world to a normal one with cheats on, and
+// dropping `Difficulty` silently re-resolves it from the host's
+// `difficulty=` on the next boot. Written as a schema-2 WCF1 footer above
+// WBD1 on every save; schema-1 records (no difficulty byte) still read.
 
 const WORLD_CONFIG_MAGIC: &[u8; 4] = b"WCF1";
 
@@ -4302,15 +4304,21 @@ struct WorldConfigSave {
     hardcore: bool,
     difficulty_locked: bool,
     allow_commands: bool,
+    /// Vanilla `level.dat` `Difficulty`: travels with the world, so a
+    /// `/difficulty` change survives restarts and the value follows the world
+    /// to whatever host opens it. `None` only for schema-1 records written
+    /// before difficulty was persisted — those fall back to the boot-time
+    /// `difficulty=` resolution, the best a legacy save can do.
+    difficulty: Option<u8>,
 }
 
-/// The three values a world that never imported a `level.dat` carries: the
-/// constants this codec emitted before the record existed — a normal, unlocked
-/// world whose operator has commands.
+/// The values a world that never imported a `level.dat` carried before the
+/// record existed: normal flags and no persisted difficulty.
 const WORLD_CONFIG_SAVE_DEFAULT: WorldConfigSave = WorldConfigSave {
     hardcore: false,
     difficulty_locked: false,
     allow_commands: true,
+    difficulty: None,
 };
 
 fn live_world_config() -> WorldConfigSave {
@@ -4318,24 +4326,29 @@ fn live_world_config() -> WorldConfigSave {
         hardcore: HARDCORE.load(Ordering::Relaxed),
         difficulty_locked: DIFFICULTY_LOCKED.load(Ordering::Relaxed) != 0,
         allow_commands: ALLOW_COMMANDS.load(Ordering::Relaxed),
+        difficulty: Some(DIFFICULTY.load(Ordering::Relaxed).min(3)),
     }
 }
 
-/// The record new snapshots carry, or `None` when the live settings are already
-/// the new-world default.
+/// The record new snapshots carry. Vanilla's `level.dat` always writes
+/// `Difficulty`, so schema 2 always carries it: eliding the record for a
+/// default-looking world would silently re-resolve difficulty from the
+/// host's `difficulty=` on the next boot, losing the world's own value
+/// whenever the world moves or the host configuration changes.
 fn save_world_config_record() -> Option<WorldConfigSave> {
-    let record = live_world_config();
-    (record != WORLD_CONFIG_SAVE_DEFAULT).then_some(record)
+    Some(live_world_config())
 }
 
-/// `[schema u8][hardcore u8][difficulty locked u8][allow commands u8]`, framed
-/// `[body][body size u64][WCF1]` like the other save-state footers.
+/// Schema 2: `[schema u8][hardcore u8][difficulty locked u8][allow commands u8][difficulty u8]`,
+/// framed `[body][body size u64][WCF1]` like the other save-state footers.
+/// Schema 1 lacked the difficulty byte.
 fn append_world_config_footer(out: &mut Vec<u8>, config: &WorldConfigSave) {
     let start = out.len();
-    out.push(1); // WCF1 schema version
+    out.push(2); // WCF1 schema version
     out.push(u8::from(config.hardcore));
     out.push(u8::from(config.difficulty_locked));
     out.push(u8::from(config.allow_commands));
+    out.push(config.difficulty.unwrap_or(1).min(3));
     let size = (out.len() - start) as u64;
     save_numbers!(out, size);
     out.extend_from_slice(WORLD_CONFIG_MAGIC);
@@ -4351,7 +4364,8 @@ fn read_world_config_footer(payload: &[u8]) -> Result<Option<WorldConfigSave>, &
     let (_, body) = split_save_footer(payload, WORLD_CONFIG_MAGIC)?;
     let Some(body) = body else { return Ok(None) };
     let mut input = SaveInput(body);
-    if input.byte()? != 1 {
+    let schema = input.byte()?;
+    if schema != 1 && schema != 2 {
         return Err("unsupported world config footer");
     }
     // Vanilla writes each field as a 0/1 byte; anything else is a corrupt
@@ -4366,6 +4380,15 @@ fn read_world_config_footer(payload: &[u8]) -> Result<Option<WorldConfigSave>, &
     let hardcore = flag(input.byte()?)?;
     let difficulty_locked = flag(input.byte()?)?;
     let allow_commands = flag(input.byte()?)?;
+    let difficulty = if schema == 2 {
+        let raw = input.byte()?;
+        if raw > 3 {
+            return Err("invalid world config footer difficulty");
+        }
+        Some(raw)
+    } else {
+        None
+    };
     if !input.0.is_empty() {
         return Err("trailing bytes in world config footer");
     }
@@ -4373,6 +4396,7 @@ fn read_world_config_footer(payload: &[u8]) -> Result<Option<WorldConfigSave>, &
         hardcore,
         difficulty_locked,
         allow_commands,
+        difficulty,
     }))
 }
 
@@ -4384,6 +4408,13 @@ fn apply_saved_world_config(config: Option<WorldConfigSave>) {
     HARDCORE.store(config.hardcore, Ordering::Relaxed);
     DIFFICULTY_LOCKED.store(u8::from(config.difficulty_locked), Ordering::Relaxed);
     ALLOW_COMMANDS.store(config.allow_commands, Ordering::Relaxed);
+    // A persisted difficulty overrides the boot-time `difficulty=`
+    // resolution, exactly like vanilla's `level.dat` beating the
+    // server.properties value once the world exists. Legacy records carry
+    // no difficulty, so the boot resolution stands for them.
+    if let Some(difficulty) = config.difficulty {
+        DIFFICULTY.store(difficulty, Ordering::Relaxed);
+    }
 }
 
 // ---------- world generator record ----------
@@ -12290,6 +12321,7 @@ mod a1_p0_world_config_tests {
             hardcore: true,
             difficulty_locked: true,
             allow_commands: false,
+            difficulty: Some(0),
         }
     }
 
@@ -12297,6 +12329,9 @@ mod a1_p0_world_config_tests {
         HARDCORE.store(config.hardcore, Ordering::Relaxed);
         DIFFICULTY_LOCKED.store(u8::from(config.difficulty_locked), Ordering::Relaxed);
         ALLOW_COMMANDS.store(config.allow_commands, Ordering::Relaxed);
+        if let Some(difficulty) = config.difficulty {
+            DIFFICULTY.store(difficulty, Ordering::Relaxed);
+        }
     }
 
     #[test]
@@ -12316,22 +12351,28 @@ mod a1_p0_world_config_tests {
     }
 
     #[test]
-    fn a1_p0_world_config_default_save_emits_no_footer() {
+    fn a1_p0_world_config_default_save_carries_the_schema2_record() {
         if crate::test_support::isolated_world_test() {
             return;
         }
         let _guard = crate::test_support::global_world_test_guard();
         store_config(&WORLD_CONFIG_SAVE_DEFAULT);
+        DIFFICULTY.store(1, Ordering::Relaxed);
         let mut payload = Vec::new();
         save_world_into(&mut payload);
         assert!(payload.ends_with(WORLD_SEED_MAGIC));
-        assert_eq!(read_world_config_footer(&payload).unwrap(), None);
-        assert!(
-            !payload.windows(4).any(|w| w == WORLD_CONFIG_MAGIC),
-            "no WCF1 footer in a default save"
+        // Vanilla's `level.dat` always writes `Difficulty`, so even a
+        // default-looking world carries the record: eliding it would
+        // re-resolve difficulty from the host's `difficulty=` on the next
+        // boot and lose the world's own value when the world moves.
+        assert_eq!(
+            read_world_config_footer(&payload).unwrap(),
+            Some(WorldConfigSave {
+                difficulty: Some(1),
+                ..WORLD_CONFIG_SAVE_DEFAULT
+            })
         );
-        // The default tail stays byte-for-byte the pre-record layout: the
-        // 12-byte seed trailer is the only record at the end.
+        // The seed strip hides WCF1 exactly like a pre-record save's tail.
         let (rest, seed) = read_world_seed_footer(&payload).unwrap();
         assert!(seed.is_some());
         assert_eq!(rest.len() + 12, payload.len());
@@ -12365,13 +12406,54 @@ mod a1_p0_world_config_tests {
             return;
         }
         let _guard = crate::test_support::global_world_test_guard();
-        store_config(&WORLD_CONFIG_SAVE_DEFAULT);
-        let mut payload = Vec::new();
-        save_world_into(&mut payload);
+        // A pre-record save has nothing but the seed trailer: the reader
+        // must report the record as absent rather than misparsing.
+        let mut payload = b"save-body".to_vec();
+        append_world_seed_footer(&mut payload, 7);
         assert_eq!(read_world_config_footer(&payload).unwrap(), None);
+        // Applying the absent record resets the flags to the new-world
+        // defaults but leaves difficulty to the boot-time resolution —
+        // a legacy save never persisted one.
         store_config(&custom_config());
-        load_world_from(&payload).unwrap();
-        assert_eq!(live_world_config(), WORLD_CONFIG_SAVE_DEFAULT);
+        DIFFICULTY.store(2, Ordering::Relaxed);
+        apply_saved_world_config(None);
+        assert_eq!(live_world_config().hardcore, false);
+        assert_eq!(live_world_config().difficulty_locked, false);
+        assert_eq!(live_world_config().allow_commands, true);
+        assert_eq!(DIFFICULTY.load(Ordering::Relaxed), 2);
+    }
+
+    /// A schema-1 record (no difficulty byte) still reads: its flags apply
+    /// and difficulty stays with the boot-time resolution.
+    #[test]
+    fn a1_p0_world_config_schema1_record_reads_without_difficulty() {
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
+        let _guard = crate::test_support::global_world_test_guard();
+        let mut payload = b"save-body".to_vec();
+        let start = payload.len();
+        payload.push(1); // schema 1
+        payload.push(1); // hardcore
+        payload.push(0); // difficulty locked
+        payload.push(0); // allow commands
+        let size = (payload.len() - start) as u64;
+        save_numbers!(payload, size);
+        payload.extend_from_slice(WORLD_CONFIG_MAGIC);
+        append_world_seed_footer(&mut payload, 7);
+        let record = read_world_config_footer(&payload).unwrap().expect("schema 1 record");
+        assert_eq!(
+            record,
+            WorldConfigSave {
+                hardcore: true,
+                difficulty_locked: false,
+                allow_commands: false,
+                difficulty: None,
+            }
+        );
+        DIFFICULTY.store(2, Ordering::Relaxed);
+        apply_saved_world_config(Some(record));
+        assert_eq!(DIFFICULTY.load(Ordering::Relaxed), 2, "schema 1 carries no difficulty");
     }
 
     #[test]
@@ -12417,12 +12499,17 @@ mod a1_p0_world_config_tests {
             hardcore: true,
             difficulty_locked: true,
             allow_commands: false,
+            difficulty: Some(3),
         };
         store_config(&WORLD_CONFIG_SAVE_DEFAULT);
+        DIFFICULTY.store(1, Ordering::Relaxed);
         assert_eq!(
             save_world_config_record(),
-            None,
-            "a default world emits no record"
+            Some(WorldConfigSave {
+                difficulty: Some(1),
+                ..WORLD_CONFIG_SAVE_DEFAULT
+            }),
+            "every world emits the record: vanilla's level.dat always carries Difficulty"
         );
         store_config(&hardcore_world);
         let record = save_world_config_record().expect("a hardcore world writes a record");
