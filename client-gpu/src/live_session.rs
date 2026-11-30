@@ -29,7 +29,7 @@ use megu_client::protocol::{
     ProtocolClient, SeasonWireSync, TeleportSync, TransferTarget, VibrationSource, WireReader,
     WireSoundEvent, WireStopSound, decode_boss_bar_action, decode_item_stack_components,
     handle_transfer_packet, offline_uuid, pack_position, parse_entity_metadata, parse_uuid,
-    write_string,
+    write_string, write_varint,
 };
 use megu_client::render::ClientVfxHost;
 use megu_client::render_graph::GpuPipelineKind;
@@ -791,6 +791,41 @@ pub struct AssetDiscovery {
     pub zip_entries_seen: usize,
 }
 
+/// The `client_information` fields beyond view distance that the vanilla
+/// options sub-screens own (`fri`/`frf`/`frb`/`fra`): chat visibility and
+/// colors, the `cmy` model-part bitmask, `btg` main hand, and the
+/// server-listing flag. `language` is the `options.locale`-style tag.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClientInformationOptions {
+    /// Locale tag sent as the packet's first string (`en_us`, `ja_jp`).
+    pub language: String,
+    /// `cmv` chat visibility: `0` shown, `1` commands only, `2` hidden.
+    pub chat_visibility: i32,
+    /// `options.chat.color`.
+    pub chat_colors: bool,
+    /// `Options.ax()` model-part bitmask (`cmy` `1 << ordinal`).
+    pub skin_parts: u8,
+    /// `btg` main hand: `0` left, `1` right.
+    pub main_hand: i32,
+    /// `options.allowServerListing`.
+    pub allow_server_listings: bool,
+}
+
+impl Default for ClientInformationOptions {
+    /// The values vanilla ships and the configuration-phase packet has
+    /// always announced.
+    fn default() -> Self {
+        Self {
+            language: "en_us".to_string(),
+            chat_visibility: 0,
+            chat_colors: true,
+            skin_parts: 0x7f,
+            main_hand: 1,
+            allow_server_listings: true,
+        }
+    }
+}
+
 pub(crate) enum WorkerCommand {
     Movement {
         movement: PlayerMovement,
@@ -955,9 +990,11 @@ pub(crate) enum WorkerCommand {
         status: i32,
     },
     /// `client_information` — play-phase re-announce after the settings
-    /// screen changed render distance while connected.
+    /// screen changed render distance or any vanilla options
+    /// sub-screen field while connected.
     ClientInformation {
         view_distance: i8,
+        options: ClientInformationOptions,
     },
     /// `ping_request` — client-initiated play-phase latency probe whose
     /// server `pong_response` echo supplies real RTT telemetry.
@@ -3163,6 +3200,17 @@ pub struct LiveSession {
     /// settings screen resends on change through
     /// [`Self::resend_client_information`].
     pub client_view_distance: i8,
+    /// The option fields last announced alongside
+    /// [`Self::client_view_distance`]; dedup for
+    /// [`Self::sync_client_information`].
+    client_information_options: ClientInformationOptions,
+    /// `true` while [`Self::client_view_distance`] +
+    /// [`Self::client_information_options`] hold values not yet sent on
+    /// the wire — set by [`Self::sync_client_information`] and flushed by
+    /// [`Self::flush_client_information`] once the session reaches
+    /// `Playing` (the configuration-phase packet cannot carry UI
+    /// options, so the first play-phase announce delivers them).
+    client_information_dirty: bool,
     /// Maximum number of chat lines retained in the HUD scrollback.
     chat_history_limit: usize,
     /// Scoreboard mirror fed by `set_objective`/`set_score`/
@@ -4515,6 +4563,8 @@ impl LiveSession {
             chunk_batch_started_at: None,
             chunk_batch_last_ms: None,
             client_view_distance: 10,
+            client_information_options: ClientInformationOptions::default(),
+            client_information_dirty: false,
             chat_history_limit: 100,
             scoreboard: LiveScoreboard::default(),
             player_info: BTreeMap::new(),
@@ -6430,7 +6480,10 @@ impl LiveSession {
         let kernel_mode = self.dispatch_kernel_mode();
         for _ in 0..32 {
             match self.incoming.try_recv() {
-                Ok(WorkerMessage::Connected) => self.status = SessionStatus::Playing,
+                Ok(WorkerMessage::Connected) => {
+                    self.status = SessionStatus::Playing;
+                    self.flush_client_information();
+                }
                 Ok(WorkerMessage::Play(event)) => {
                     if let Err(error) = self.apply_event(event) {
                         self.status = SessionStatus::Failed(format!("play event: {error}"));
@@ -8293,18 +8346,48 @@ impl LiveSession {
     }
 
     /// `client_information` — play-phase re-announce when the settings
-    /// screen changes render distance mid-session. No-ops when nothing
-    /// changed or the session is not in `Playing` yet.
+    /// screen changes render distance mid-session, keeping whatever
+    /// option fields were last synced. No-ops when nothing changed or
+    /// the session is not in `Playing` yet.
     pub fn resend_client_information(&mut self, view_distance: i8) {
-        if view_distance == self.client_view_distance
-            || !matches!(self.status, SessionStatus::Playing)
+        let options = self.client_information_options.clone();
+        self.sync_client_information(view_distance, options);
+    }
+
+    /// `client_information` — play-phase re-announce carrying the full
+    /// vanilla field set (view distance, locale, chat visibility/colors,
+    /// model-part bitmask, main hand, server listing). Vanilla resends
+    /// the whole packet whenever any of these move, so this no-ops only
+    /// when the complete tuple is unchanged.
+    pub fn sync_client_information(
+        &mut self,
+        view_distance: i8,
+        options: ClientInformationOptions,
+    ) {
+        if view_distance == self.client_view_distance && options == self.client_information_options
         {
             return;
         }
         self.client_view_distance = view_distance;
-        let _ = self
-            .outgoing
-            .try_send(WorkerCommand::ClientInformation { view_distance });
+        self.client_information_options = options;
+        self.client_information_dirty = true;
+        self.flush_client_information();
+    }
+
+    /// Send the pending `client_information` once the session is in
+    /// `Playing`. Called by [`Self::sync_client_information`] and by the
+    /// `WorkerMessage::Connected` transition so options seeded while the
+    /// handshake/configuration phase was still running reach the server
+    /// on the first play tick.
+    fn flush_client_information(&mut self) {
+        if !self.client_information_dirty || !matches!(self.status, SessionStatus::Playing) {
+            return;
+        }
+        self.client_information_dirty = false;
+        let _ = self.outgoing.try_send(WorkerCommand::ClientInformation {
+            view_distance: self.client_view_distance,
+            options: self.client_information_options.clone(),
+        });
     }
 
     /// The sub-world the latest SW6D snapshot flags as player-controlled,
@@ -14102,8 +14185,16 @@ fn run_connection(
                 Ok(WorkerCommand::ResourcePackResponse { uuid, status }) => {
                     client.send_resource_pack(uuid, status)?;
                 }
-                Ok(WorkerCommand::ClientInformation { view_distance }) => {
-                    client.send_client_information(view_distance)?;
+                Ok(WorkerCommand::ClientInformation {
+                    view_distance,
+                    options,
+                }) => {
+                    let payload =
+                        encode_client_information(view_distance, &options, client.protocol_version);
+                    client.send_raw(
+                        client_information_packet_id(client.protocol_version),
+                        &payload,
+                    )?;
                 }
                 Ok(WorkerCommand::PingRequest(id)) => {
                     client.send_ping_request(id)?;
@@ -14720,6 +14811,39 @@ fn seeded_command_dispatcher() -> CommandDispatcher {
         let _ = dispatcher.register_literal(name);
     }
     dispatcher
+}
+
+/// `client_information` C2S packet id for the negotiated protocol:
+/// `0x0a` on the 1.21.x table (`proto/src/data_v767.rs`), `0x0e` on
+/// 26.3 (`data_v777.rs`).
+fn client_information_packet_id(version: megu_proto::ProtocolVersion) -> i32 {
+    match version {
+        megu_proto::ProtocolVersion::V26_3 => 0x0e,
+        _ => 0x0a,
+    }
+}
+
+/// `ClientInformation` packet body — the same field order
+/// `megu_client::protocol::build_client_information` emits, but with the
+/// options the vanilla sub-screens own instead of its constants.
+fn encode_client_information(
+    view_distance: i8,
+    options: &ClientInformationOptions,
+    version: megu_proto::ProtocolVersion,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(24);
+    write_string(&mut out, &options.language);
+    out.push(view_distance as u8);
+    write_varint(&mut out, options.chat_visibility);
+    out.push(u8::from(options.chat_colors));
+    out.push(options.skin_parts);
+    write_varint(&mut out, options.main_hand);
+    out.push(0); // enable_text_filtering
+    out.push(u8::from(options.allow_server_listings));
+    if version.capabilities().split_particle_status {
+        write_varint(&mut out, 0); // particle_status: all (1.21.2+)
+    }
+    out
 }
 
 /// `sign_update` C2S packet id for the negotiated protocol: `0x35` on
@@ -20298,14 +20422,82 @@ mod tests {
         assert!(rx.try_recv().is_err());
         live.resend_client_information(12);
         match rx.try_recv() {
-            Ok(WorkerCommand::ClientInformation { view_distance }) => {
-                assert_eq!(view_distance, 12)
+            Ok(WorkerCommand::ClientInformation {
+                view_distance,
+                options,
+            }) => {
+                assert_eq!(view_distance, 12);
+                assert_eq!(options, ClientInformationOptions::default());
             }
             _ => panic!("expected ClientInformation"),
         }
         assert_eq!(live.client_view_distance, 12);
         live.resend_client_information(12); // second identical call no-ops
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn client_information_options_seeded_pre_play_flush_on_connected() {
+        let (mut live, tx, rx) = session_with_commands();
+        let options = ClientInformationOptions {
+            skin_parts: 0x41, // cape + hat only (`cmy` bits 0 and 6)
+            main_hand: 0,     // left (`btg.a`)
+            chat_visibility: 2,
+            ..ClientInformationOptions::default()
+        };
+        // The settings screen seeds while the handshake/configuration
+        // phase is still running: the tuple is stored but nothing is
+        // sent before `Playing`.
+        live.sync_client_information(10, options.clone());
+        assert_eq!(live.client_information_options, options);
+        assert!(rx.try_recv().is_err());
+
+        tx.send(WorkerMessage::Connected).unwrap();
+        live.poll([0.0; 3], &[]);
+        assert_eq!(live.status, SessionStatus::Playing);
+        match rx.try_recv() {
+            Ok(WorkerCommand::ClientInformation {
+                view_distance,
+                options: sent,
+            }) => {
+                assert_eq!(view_distance, 10);
+                assert_eq!(sent, options);
+            }
+            _ => panic!("expected ClientInformation"),
+        }
+        // The flush is one-shot: further polls never re-announce.
+        live.poll([0.0; 3], &[]);
+        while let Ok(cmd) = rx.try_recv() {
+            assert!(
+                !matches!(cmd, WorkerCommand::ClientInformation { .. }),
+                "duplicate client_information"
+            );
+        }
+    }
+
+    #[test]
+    fn client_information_payload_encodes_vanilla_field_order() {
+        let options = ClientInformationOptions {
+            language: "ja_jp".to_string(),
+            chat_visibility: 2,
+            chat_colors: false,
+            skin_parts: 0x41,
+            main_hand: 0,
+            allow_server_listings: false,
+        };
+        // Protocol 767 has no `split_particle_status` tail.
+        let payload =
+            encode_client_information(12, &options, megu_proto::ProtocolVersion::V1_21_1);
+        let mut expected = vec![0x05];
+        expected.extend_from_slice(b"ja_jp");
+        expected.extend_from_slice(&[12, 0x02, 0x00, 0x41, 0x00, 0x00, 0x00]);
+        assert_eq!(payload, expected);
+        // 26.3 appends the particle-status varint.
+        let payload_777 =
+            encode_client_information(12, &options, megu_proto::ProtocolVersion::V26_3);
+        let mut expected_777 = expected.clone();
+        expected_777.push(0x00);
+        assert_eq!(payload_777, expected_777);
     }
 
     // ------------------------------------------------------------------

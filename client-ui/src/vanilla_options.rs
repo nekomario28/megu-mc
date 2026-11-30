@@ -1,0 +1,1277 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+//! Vanilla 1.21.1 `Options` (`fgs`) fields owned by the five options
+//! sub-screens this client implements — `SkinCustomizationScreen` (`fri`),
+//! `OnlineOptionsScreen` (`frf`), `ChatOptionsScreen` (`frb`),
+//! `AccessibilityOptionsScreen` (`fra`) and `TelemetryInfoScreen` (`fsz`).
+//!
+//! Every field mirrors the shipped `Options` default and carries the same
+//! `options.txt` key and serialized shape `fgs$3` writes through each
+//! option's codec, so a vanilla `options.txt` round-trips through Megu
+//! unchanged. Two accessibility entries deliberately live outside this bag
+//! because Megu already owns their state: `menuBackgroundBlurriness` is
+//! [`crate::state::VideoSettings::menu_background_blurriness`] and
+//! `showSubtitles` is [`crate::state::QolSettings::show_subtitles`]; the
+//! [`crate::state::UiSettings`] codec helpers alias them.
+//!
+//! Bytecode citations (megu-1.21.1.jar, vineflower):
+//! * `fgs` field declarations — defaults, slider ranges and caption
+//!   formatting (`options.percent_value` / `options.pixel_value` /
+//!   `options.generic_value`).
+//! * `fgs.av`/`fgs.aw` — the `options.txt` load/save key list.
+//! * `fri.m`, `frf.a`, `frb.a`, `fra.a`, `fsz.aT_` — screen membership and
+//!   order (this module does not encode order; `layout.rs` does).
+//! * `cmy` — `PlayerModelPart` enum order and `1 << ordinal` bitmask.
+//! * `cmv`/`fgq`/`btg` — the enum codecs behind `chatVisibility`,
+//!   `narrator` and `mainHand`.
+
+use std::collections::BTreeMap;
+
+use crate::state::{tr, UiLang, UiSettings};
+
+/// `Options.chatVisibility` (`cmv`): `0` Shown, `1` Commands Only,
+/// `2` Hidden. Serialized as the bare enum id (`Codec.INT.xmap`).
+pub const CHAT_VISIBILITY_SHOWN: u8 = 0;
+pub const CHAT_VISIBILITY_COMMANDS: u8 = 1;
+pub const CHAT_VISIBILITY_HIDDEN: u8 = 2;
+
+/// `Options.narrator` (`fgq`): `0` OFF, `1` Narrates All, `2` Narrates
+/// Chat, `3` Narrates System. Serialized as the bare enum id.
+pub const NARRATOR_OFF: u8 = 0;
+pub const NARRATOR_ALL: u8 = 1;
+pub const NARRATOR_CHAT: u8 = 2;
+pub const NARRATOR_SYSTEM: u8 = 3;
+
+/// `PlayerModelPart` (`cmy`) declaration order — the same order
+/// `SkinCustomizationScreen` lists its toggles and the bit positions
+/// `Options.ax()` ORs into the `client_information` model bitmask.
+pub const MODEL_PART_ORDER: [&str; 7] = [
+    "cape",
+    "jacket",
+    "left_sleeve",
+    "right_sleeve",
+    "left_pants_leg",
+    "right_pants_leg",
+    "hat",
+];
+
+/// `fin.a(double)` — `chatWidth` slider fraction to pixels
+/// (`Mth.floor(d * 280 + 40)`, range `40..=320`).
+pub fn chat_width_px(chat_width: f64) -> i32 {
+    (chat_width * 280.0 + 40.0).floor() as i32
+}
+
+/// `fin.b(double)` — `chatHeight*` slider fraction to pixels
+/// (`Mth.floor(d * 160 + 20)`, range `20..=180`).
+pub fn chat_height_px(chat_height: f64) -> i32 {
+    (chat_height * 160.0 + 20.0).floor() as i32
+}
+
+/// `fin.i()` — the shipped `chatHeightUnfocused` default
+/// (`70 / (fin.b(1) - 20)` = `0.4375`).
+pub const CHAT_HEIGHT_UNFOCUSED_DEFAULT: f64 = 0.4375;
+
+/// The `client_information` (`aqh`/`ClientInformation`) fields the five
+/// screens can change, in the shape `megu_client::protocol` encodes.
+/// `view_distance` stays with the session layer — it is not an option.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VanillaClientInformation {
+    /// `options.lang` — vanilla sends the raw locale id (`en_us`, `ja_jp`).
+    pub language: String,
+    /// `chatVisibility` varint (`cmv` id).
+    pub chat_visibility: i32,
+    /// `chatColors` bool.
+    pub chat_colors: bool,
+    /// `modelCustomisation` bitmask: bit `i` is `MODEL_PART_ORDER[i]`.
+    pub skin_parts: u8,
+    /// `mainHand` varint (`btg` id: `0` left, `1` right).
+    pub main_hand: i32,
+    /// `enableTextFiltering` — vanilla reads the server's
+    /// `enforcesSecureChat`; Megu has no such gate, stays `false`.
+    pub enable_text_filtering: bool,
+    /// `allowServerListing` bool.
+    pub allow_server_listings: bool,
+}
+
+impl Default for VanillaClientInformation {
+    /// The values `build_client_information` hardcoded before this lane:
+    /// `en_us`, chat shown, colors on, every model part, right hand,
+    /// listings allowed.
+    fn default() -> Self {
+        Self {
+            language: "en_us".to_string(),
+            chat_visibility: i32::from(CHAT_VISIBILITY_SHOWN),
+            chat_colors: true,
+            skin_parts: 0x7f,
+            main_hand: 1,
+            enable_text_filtering: false,
+            allow_server_listings: true,
+        }
+    }
+}
+
+/// Every `Options` field the five sub-screens own, with shipped defaults.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VanillaOptions {
+    // -- SkinCustomizationScreen (`fri`) ---------------------------------
+    /// `modelPart_*` toggles in [`MODEL_PART_ORDER`]; all on by default
+    /// (`EnumSet.allOf(PlayerModelPart)`).
+    pub model_parts: [bool; 7],
+    /// `options.mainHand` (`btg`): `true` = Right (default), `false` = Left.
+    pub main_hand_right: bool,
+
+    // -- OnlineOptionsScreen (`frf`) --------------------------------------
+    /// `options.realmsNotifications` (`br`), default `true`.
+    pub realms_notifications: bool,
+    /// `options.allowServerListing` (`bt`), default `true`.
+    pub allow_server_listing: bool,
+
+    // -- ChatOptionsScreen (`frb`) ----------------------------------------
+    /// `options.chat.visibility` (`aF`/`cmv`), default Shown.
+    pub chat_visibility: u8,
+    /// `options.chat.color` (`bh`), default `true`.
+    pub chat_colors: bool,
+    /// `options.chat.links` (`bi`), default `true`.
+    pub chat_links: bool,
+    /// `options.chat.links.prompt` (`bj`), default `true`.
+    pub chat_links_prompt: bool,
+    /// `options.chat.opacity` (`aG`), `0.0..=1.0`, default `1.0`.
+    pub chat_opacity: f64,
+    /// `options.accessibility.text_background_opacity` (`aL`), default `0.5`.
+    pub text_background_opacity: f64,
+    /// `options.chat.scale` (`aS`), `0.0..=1.0` (`0` = off), default `1.0`.
+    pub chat_scale: f64,
+    /// `options.chat.line_spacing` (`aH`), `0.0..=1.0`, default `0.0`.
+    pub chat_line_spacing: f64,
+    /// `options.chat.delay_instant` (`aW`), `0.0..=6.0` seconds in `0.1`
+    /// steps, default `0.0`.
+    pub chat_delay: f64,
+    /// `options.chat.width` (`aT`), `0.0..=1.0` → [`chat_width_px`].
+    pub chat_width: f64,
+    /// `options.chat.height.focused` (`aV`), `0.0..=1.0`.
+    pub chat_height_focused: f64,
+    /// `options.chat.height.unfocused` (`aU`), default
+    /// [`CHAT_HEIGHT_UNFOCUSED_DEFAULT`].
+    pub chat_height_unfocused: f64,
+    /// `options.narrator` (`ci`/`fgq`), default OFF.
+    pub narrator: u8,
+    /// `options.autoSuggestCommands` (`bg`), default `true`.
+    pub auto_suggest_commands: bool,
+    /// `options.hideMatchedNames` (`bJ`), default `true`.
+    pub hide_matched_names: bool,
+    /// `options.reducedDebugInfo`, default `false`.
+    pub reduced_debug_info: bool,
+    /// `options.onlyShowSecureChat` (`bM`), default `false`.
+    pub only_show_secure_chat: bool,
+
+    // -- AccessibilityOptionsScreen (`fra`) -------------------------------
+    /// `options.accessibility.high_contrast` (`aO`), default `false`.
+    pub high_contrast: bool,
+    /// `options.autoJump` (`be`), default `false`.
+    pub auto_jump: bool,
+    /// `options.accessibility.text_background` (`bA`) — serialized as
+    /// `backgroundForChatOnly`; `true` shows the background behind chat
+    /// only, `false` everywhere. Default `true`.
+    pub background_for_chat_only: bool,
+    /// `options.notifications.display_time` (`aY`), `0.5..=10.0` in `0.1`
+    /// steps, default `1.0`.
+    pub notifications_display_time: f64,
+    /// `options.viewBobbing` (`bD`), default `true`.
+    pub view_bobbing: bool,
+    /// `options.toggleCrouch` (`bG`), default `false`.
+    pub toggle_crouch: bool,
+    /// `options.toggleSprint` (`bH`), default `false`.
+    pub toggle_sprint: bool,
+    /// `options.screenEffectScale` (`bT`), `0.0..=1.0`, default `1.0`.
+    pub screen_effect_scale: f64,
+    /// `options.fovEffectScale` (`bV`), `0.0..=1.0`, default `1.0`.
+    pub fov_effect_scale: f64,
+    /// `options.darknessEffectScale` (`bX`), `0.0..=1.0`, default `1.0`.
+    pub darkness_effect_scale: f64,
+    /// `options.damageTiltStrength` (`cd`), `0.0..=1.0`, default `1.0`.
+    pub damage_tilt_strength: f64,
+    /// `options.glintSpeed` (`bZ`), `0.0..=1.0`, default `0.5`.
+    pub glint_speed: f64,
+    /// `options.glintStrength` (`cb`), `0.0..=1.0`, default `0.75`.
+    pub glint_strength: f64,
+    /// `options.hideLightningFlashes` (`am`), default `false`.
+    pub hide_lightning_flashes: bool,
+    /// `options.darkMojangStudiosBackgroundColor` (`ak`), default `false`.
+    pub dark_mojang_studios_background: bool,
+    /// `options.accessibility.panorama_speed` (`aM`), `0.0..=1.0`,
+    /// default `1.0`.
+    pub panorama_scroll_speed: f64,
+    /// `options.hideSplashTexts` (`ao`), default `false`.
+    pub hide_splash_texts: bool,
+    /// `options.accessibility.narrator_hotkey` (`aP`), default `true`.
+    pub narrator_hotkey: bool,
+
+    // -- TelemetryInfoScreen (`fsz`, option `bR`) --------------------------
+    /// `options.telemetry.button` (`telemetryOptInExtra`), default `false`.
+    /// Only meaningful when the build collects optional telemetry.
+    pub telemetry_opt_in_extra: bool,
+}
+
+impl Default for VanillaOptions {
+    fn default() -> Self {
+        Self {
+            model_parts: [true; 7],
+            main_hand_right: true,
+            realms_notifications: true,
+            allow_server_listing: true,
+            chat_visibility: CHAT_VISIBILITY_SHOWN,
+            chat_colors: true,
+            chat_links: true,
+            chat_links_prompt: true,
+            chat_opacity: 1.0,
+            text_background_opacity: 0.5,
+            chat_scale: 1.0,
+            chat_line_spacing: 0.0,
+            chat_delay: 0.0,
+            chat_width: 1.0,
+            chat_height_focused: 1.0,
+            chat_height_unfocused: CHAT_HEIGHT_UNFOCUSED_DEFAULT,
+            narrator: NARRATOR_OFF,
+            auto_suggest_commands: true,
+            hide_matched_names: true,
+            reduced_debug_info: false,
+            only_show_secure_chat: false,
+            high_contrast: false,
+            auto_jump: false,
+            background_for_chat_only: true,
+            notifications_display_time: 1.0,
+            view_bobbing: true,
+            toggle_crouch: false,
+            toggle_sprint: false,
+            screen_effect_scale: 1.0,
+            fov_effect_scale: 1.0,
+            darkness_effect_scale: 1.0,
+            damage_tilt_strength: 1.0,
+            glint_speed: 0.5,
+            glint_strength: 0.75,
+            hide_lightning_flashes: false,
+            dark_mojang_studios_background: false,
+            panorama_scroll_speed: 1.0,
+            hide_splash_texts: false,
+            narrator_hotkey: true,
+            telemetry_opt_in_extra: false,
+        }
+    }
+}
+
+// `f64` fields keep `Eq` a marker impl: every stored value is clamped to
+// a finite range by the codec/cycle paths, so reflexive equality holds.
+impl Eq for VanillaOptions {}
+
+impl VanillaOptions {
+    /// `Options.ax()`'s model-part bitmask: bit `i` set when
+    /// `MODEL_PART_ORDER[i]` is enabled (`cmy.a()` = `1 << ordinal`).
+    pub fn skin_parts_bitmask(&self) -> u8 {
+        let mut bits = 0u8;
+        for (i, enabled) in self.model_parts.iter().enumerate() {
+            if *enabled {
+                bits |= 1 << i;
+            }
+        }
+        bits
+    }
+
+    /// The `client_information` fields this bag owns. `language` and
+    /// `enable_text_filtering` are supplied by the caller — they are not
+    /// options on these screens.
+    pub fn client_information(&self, language: &str) -> VanillaClientInformation {
+        VanillaClientInformation {
+            language: language.to_string(),
+            chat_visibility: i32::from(self.chat_visibility.min(2)),
+            chat_colors: self.chat_colors,
+            skin_parts: self.skin_parts_bitmask(),
+            main_hand: i32::from(!self.main_hand_right),
+            enable_text_filtering: false,
+            allow_server_listings: self.allow_server_listing,
+        }
+    }
+
+    /// Apply every recognized `key:value` pair from a vanilla
+    /// `options.txt`. Returns `true` when at least one owned key was
+    /// applied; unknown keys are ignored (vanilla's own loader skips
+    /// them the same way). Values accept the exact codec output plus the
+    /// lenient forms hand-edited files use (unquoted strings, `0:name`
+    /// enum pairs, bare ints for doubles).
+    pub fn apply_options_txt(&mut self, text: &str) -> bool {
+        let mut applied = false;
+        for line in text.lines() {
+            let line = line.trim();
+            let Some((key, value)) = line.split_once(':') else {
+                continue;
+            };
+            applied |= self.apply_pair(key.trim(), value.trim());
+        }
+        applied
+    }
+
+    /// One `key:value` line; `false` when `key` is not owned here.
+    fn apply_pair(&mut self, key: &str, raw: &str) -> bool {
+        let value = unquote(raw);
+        macro_rules! boolean {
+            ($field:ident, $name:literal) => {
+                if key == $name {
+                    self.$field = parse_bool(value);
+                    return true;
+                }
+            };
+        }
+        macro_rules! double {
+            ($field:ident, $name:literal) => {
+                if key == $name {
+                    if let Some(v) = parse_f64(value) {
+                        self.$field = v;
+                        return true;
+                    }
+                }
+            };
+        }
+        macro_rules! int_enum {
+            ($field:ident, $name:literal, $max:expr) => {
+                if key == $name {
+                    if let Some(v) = parse_u32(value) {
+                        self.$field = (v as u8).min($max);
+                        return true;
+                    }
+                }
+            };
+        }
+        for (i, part) in MODEL_PART_ORDER.iter().enumerate() {
+            if key == format!("modelPart_{part}") {
+                self.model_parts[i] = parse_bool(value);
+                return true;
+            }
+        }
+        if key == "mainHand" {
+            // `btg` codec: `"left"`/`"right"` (JSON-quoted in the file).
+            self.main_hand_right = !value.eq_ignore_ascii_case("left");
+            return true;
+        }
+        boolean!(realms_notifications, "realmsNotifications");
+        boolean!(allow_server_listing, "allowServerListing");
+        int_enum!(chat_visibility, "chatVisibility", 2);
+        boolean!(chat_colors, "chatColors");
+        boolean!(chat_links, "chatLinks");
+        boolean!(chat_links_prompt, "chatLinksPrompt");
+        double!(chat_opacity, "chatOpacity");
+        double!(text_background_opacity, "textBackgroundOpacity");
+        double!(chat_scale, "chatScale");
+        double!(chat_line_spacing, "chatLineSpacing");
+        double!(chat_delay, "chatDelay");
+        double!(chat_width, "chatWidth");
+        double!(chat_height_focused, "chatHeightFocused");
+        double!(chat_height_unfocused, "chatHeightUnfocused");
+        int_enum!(narrator, "narrator", 3);
+        boolean!(auto_suggest_commands, "autoSuggestions");
+        boolean!(hide_matched_names, "hideMatchedNames");
+        boolean!(reduced_debug_info, "reducedDebugInfo");
+        boolean!(only_show_secure_chat, "onlyShowSecureChat");
+        boolean!(high_contrast, "highContrast");
+        boolean!(auto_jump, "autoJump");
+        boolean!(background_for_chat_only, "backgroundForChatOnly");
+        double!(notifications_display_time, "notificationDisplayTime");
+        boolean!(view_bobbing, "bobView");
+        boolean!(toggle_crouch, "toggleCrouch");
+        boolean!(toggle_sprint, "toggleSprint");
+        double!(screen_effect_scale, "screenEffectScale");
+        double!(fov_effect_scale, "fovEffectScale");
+        double!(darkness_effect_scale, "darknessEffectScale");
+        double!(damage_tilt_strength, "damageTiltStrength");
+        double!(glint_speed, "glintSpeed");
+        double!(glint_strength, "glintStrength");
+        boolean!(hide_lightning_flashes, "hideLightningFlashes");
+        boolean!(
+            dark_mojang_studios_background,
+            "darkMojangStudiosBackground"
+        );
+        double!(panorama_scroll_speed, "panoramaScrollSpeed");
+        boolean!(hide_splash_texts, "hideSplashTexts");
+        boolean!(narrator_hotkey, "narratorHotkey");
+        boolean!(telemetry_opt_in_extra, "telemetryOptInExtra");
+        false
+    }
+
+    /// This bag's `options.txt` lines in vanilla's save order
+    /// (`fgs.aw`/`fgs$3`): `key:value` with codec-shaped values —
+    /// booleans `true`/`false`, doubles via JSON number formatting,
+    /// int-enums bare, `mainHand` a quoted string.
+    pub fn options_txt_lines(&self) -> Vec<(String, String)> {
+        let mut out = Vec::with_capacity(48);
+        for (i, part) in MODEL_PART_ORDER.iter().enumerate() {
+            out.push((format!("modelPart_{part}"), bool_str(self.model_parts[i])));
+        }
+        out.push((
+            "mainHand".into(),
+            format!(
+                "\"{}\"",
+                if self.main_hand_right {
+                    "right"
+                } else {
+                    "left"
+                }
+            ),
+        ));
+        out.push((
+            "realmsNotifications".into(),
+            bool_str(self.realms_notifications),
+        ));
+        out.push((
+            "allowServerListing".into(),
+            bool_str(self.allow_server_listing),
+        ));
+        out.push((
+            "chatVisibility".into(),
+            self.chat_visibility.min(2).to_string(),
+        ));
+        out.push(("chatColors".into(), bool_str(self.chat_colors)));
+        out.push(("chatLinks".into(), bool_str(self.chat_links)));
+        out.push(("chatLinksPrompt".into(), bool_str(self.chat_links_prompt)));
+        out.push(("chatOpacity".into(), json_f64(self.chat_opacity)));
+        out.push((
+            "textBackgroundOpacity".into(),
+            json_f64(self.text_background_opacity),
+        ));
+        out.push(("chatScale".into(), json_f64(self.chat_scale)));
+        out.push(("chatLineSpacing".into(), json_f64(self.chat_line_spacing)));
+        out.push(("chatDelay".into(), json_f64(self.chat_delay)));
+        out.push(("chatWidth".into(), json_f64(self.chat_width)));
+        out.push((
+            "chatHeightFocused".into(),
+            json_f64(self.chat_height_focused),
+        ));
+        out.push((
+            "chatHeightUnfocused".into(),
+            json_f64(self.chat_height_unfocused),
+        ));
+        out.push(("narrator".into(), self.narrator.min(3).to_string()));
+        out.push((
+            "autoSuggestions".into(),
+            bool_str(self.auto_suggest_commands),
+        ));
+        out.push(("hideMatchedNames".into(), bool_str(self.hide_matched_names)));
+        out.push(("reducedDebugInfo".into(), bool_str(self.reduced_debug_info)));
+        out.push((
+            "onlyShowSecureChat".into(),
+            bool_str(self.only_show_secure_chat),
+        ));
+        out.push(("highContrast".into(), bool_str(self.high_contrast)));
+        out.push(("autoJump".into(), bool_str(self.auto_jump)));
+        out.push((
+            "backgroundForChatOnly".into(),
+            bool_str(self.background_for_chat_only),
+        ));
+        out.push((
+            "notificationDisplayTime".into(),
+            json_f64(self.notifications_display_time),
+        ));
+        out.push(("bobView".into(), bool_str(self.view_bobbing)));
+        out.push(("toggleCrouch".into(), bool_str(self.toggle_crouch)));
+        out.push(("toggleSprint".into(), bool_str(self.toggle_sprint)));
+        out.push((
+            "screenEffectScale".into(),
+            json_f64(self.screen_effect_scale),
+        ));
+        out.push(("fovEffectScale".into(), json_f64(self.fov_effect_scale)));
+        out.push((
+            "darknessEffectScale".into(),
+            json_f64(self.darkness_effect_scale),
+        ));
+        out.push((
+            "damageTiltStrength".into(),
+            json_f64(self.damage_tilt_strength),
+        ));
+        out.push(("glintSpeed".into(), json_f64(self.glint_speed)));
+        out.push(("glintStrength".into(), json_f64(self.glint_strength)));
+        out.push((
+            "hideLightningFlashes".into(),
+            bool_str(self.hide_lightning_flashes),
+        ));
+        out.push((
+            "darkMojangStudiosBackground".into(),
+            bool_str(self.dark_mojang_studios_background),
+        ));
+        out.push((
+            "panoramaScrollSpeed".into(),
+            json_f64(self.panorama_scroll_speed),
+        ));
+        out.push(("hideSplashTexts".into(), bool_str(self.hide_splash_texts)));
+        out.push(("narratorHotkey".into(), bool_str(self.narrator_hotkey)));
+        out.push((
+            "telemetryOptInExtra".into(),
+            bool_str(self.telemetry_opt_in_extra),
+        ));
+        out
+    }
+
+    /// Merge this bag's lines into an existing `options.txt` body,
+    /// replacing owned keys in place and appending missing ones — the
+    /// same preserve-everything-else contract
+    /// `persist_resource_pack_stack` uses for `resourcePacks`.
+    pub fn merge_options_txt(&self, existing: &str) -> String {
+        let owned: BTreeMap<String, String> = self.options_txt_lines().into_iter().collect();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut lines: Vec<String> = Vec::new();
+        for line in existing.lines() {
+            let key = line.split_once(':').map(|(k, _)| k.trim().to_string());
+            match key {
+                Some(k) if owned.contains_key(&k) => {
+                    if seen.insert(k.clone()) {
+                        lines.push(format!("{k}:{}", owned[&k]));
+                    }
+                    // Vanilla writes each key once; drop duplicates.
+                }
+                _ => lines.push(line.to_string()),
+            }
+        }
+        for (key, value) in owned {
+            if !seen.contains(&key) {
+                lines.push(format!("{key}:{value}"));
+            }
+        }
+        let mut body = lines.join("\n");
+        body.push('\n');
+        body
+    }
+}
+
+fn bool_str(v: bool) -> String {
+    if v {
+        "true".into()
+    } else {
+        "false".into()
+    }
+}
+
+/// Gson `JsonPrimitive(double).toString()` shape: always a decimal
+/// point, shortest round-trip digits (`1.0`, `0.44366191676144415`).
+fn json_f64(v: f64) -> String {
+    if v.fract() == 0.0 && v.is_finite() {
+        format!("{v:.1}")
+    } else {
+        format!("{v}")
+    }
+}
+
+/// Strip the JSON quotes `Gson.toJson` adds around string codec values
+/// (`mainHand:"right"`).
+fn unquote(value: &str) -> &str {
+    value
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .unwrap_or(value)
+}
+
+fn parse_bool(value: &str) -> bool {
+    value.eq_ignore_ascii_case("true")
+}
+
+/// Double parse accepting `N`, `N.N`, and the `index:name` shape some
+/// enum options wore in older files — only the leading number counts.
+fn parse_f64(value: &str) -> Option<f64> {
+    let head: String = value
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '-' || *c == '+' || *c == '.')
+        .collect();
+    head.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+fn parse_u32(value: &str) -> Option<u32> {
+    let head: String = value.chars().take_while(|c| c.is_ascii_digit()).collect();
+    head.parse::<u32>().ok()
+}
+
+// ---------------------------------------------------------------------------
+// Widget model — one `150×20` `OptionsList` cell per variant
+// ---------------------------------------------------------------------------
+
+/// Identifies one vanilla options row on the five sub-screens. `layout.rs`
+/// paints `WidgetId::VanillaOpt(opt)` cells; `UiState` dispatches clicks and
+/// keyboard adjusts through [`Self::apply_activation`] /
+/// [`Self::adjust`]. Rows that alias state Megu already owns
+/// (`ShowSubtitles` → `qol.show_subtitles`,
+/// `MenuBackgroundBlurriness` → `video.menu_background_blurriness`) write
+/// through to those fields so the option has exactly one source of truth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VanillaOpt {
+    /// `SkinCustomizationScreen` model-part toggle; `0..=6` indexes
+    /// [`MODEL_PART_ORDER`].
+    SkinPart(usize),
+    /// `options.mainHand` cycle (Left / Right).
+    MainHand,
+    /// `options.realmsNotifications`.
+    RealmsNotifications,
+    /// `options.allowServerListing`.
+    AllowServerListing,
+    /// `options.chat.visibility` cycle (Shown / Commands Only / Hidden).
+    ChatVisibility,
+    /// `options.chat.color`.
+    ChatColors,
+    /// `options.chat.links`.
+    ChatLinks,
+    /// `options.chat.links.prompt`.
+    ChatLinksPrompt,
+    /// `options.chat.opacity` slider (`0.0..=1.0`).
+    ChatOpacity,
+    /// `options.accessibility.text_background_opacity` slider — appears on
+    /// both the chat and accessibility screens (same `Options` field).
+    TextBackgroundOpacity,
+    /// `options.chat.scale` slider (`0.0..=1.0`, `0` = off).
+    ChatScale,
+    /// `options.chat.line_spacing` slider.
+    ChatLineSpacing,
+    /// `options.chat.delay_instant` slider (`0.0..=6.0` s, `0.1` steps).
+    ChatDelay,
+    /// `options.chat.width` slider (`0.0..=1.0` → 40..=320 px).
+    ChatWidth,
+    /// `options.chat.height.focused` slider (`0.0..=1.0` → 20..=180 px).
+    ChatHeightFocused,
+    /// `options.chat.height.unfocused` slider.
+    ChatHeightUnfocused,
+    /// `options.narrator` cycle (OFF / All / Chat / System).
+    Narrator,
+    /// `options.autoSuggestCommands`.
+    AutoSuggestCommands,
+    /// `options.hideMatchedNames`.
+    HideMatchedNames,
+    /// `options.reducedDebugInfo`.
+    ReducedDebugInfo,
+    /// `options.onlyShowSecureChat`.
+    OnlyShowSecureChat,
+    /// `options.showSubtitles` — aliases `qol.show_subtitles`.
+    ShowSubtitles,
+    /// `options.accessibility.high_contrast`.
+    HighContrast,
+    /// `options.autoJump`.
+    AutoJump,
+    /// `options.accessibility.menu_background_blurriness` — aliases
+    /// `video.menu_background_blurriness` (`0..=10`).
+    MenuBackgroundBlurriness,
+    /// `options.accessibility.text_background` (`backgroundForChatOnly`).
+    TextBackgroundOnly,
+    /// `options.notifications.display_time` slider (`0.5..=10.0`, `0.1`).
+    NotificationDisplayTime,
+    /// `options.viewBobbing`.
+    ViewBobbing,
+    /// `options.toggleCrouch`.
+    ToggleCrouch,
+    /// `options.toggleSprint`.
+    ToggleSprint,
+    /// `options.screenEffectScale` slider.
+    ScreenEffectScale,
+    /// `options.fovEffectScale` slider.
+    FovEffectScale,
+    /// `options.darknessEffectScale` slider.
+    DarknessEffectScale,
+    /// `options.damageTiltStrength` slider.
+    DamageTiltStrength,
+    /// `options.glintSpeed` slider.
+    GlintSpeed,
+    /// `options.glintStrength` slider.
+    GlintStrength,
+    /// `options.hideLightningFlashes`.
+    HideLightningFlashes,
+    /// `options.darkMojangStudiosBackgroundColor`.
+    DarkMojangStudiosBackground,
+    /// `options.accessibility.panorama_speed` slider.
+    PanoramaScrollSpeed,
+    /// `options.hideSplashTexts`.
+    HideSplashTexts,
+    /// `options.accessibility.narrator_hotkey`.
+    NarratorHotkey,
+}
+
+/// Slider domain `(min, max, keyboard step)` for [`VanillaOpt`] rows that
+/// are `OptionInstance` sliders rather than cycle buttons. `None` means
+/// the row is a cycle.
+fn slider_domain(opt: VanillaOpt) -> Option<(f64, f64, f64)> {
+    Some(match opt {
+        VanillaOpt::ChatOpacity
+        | VanillaOpt::TextBackgroundOpacity
+        | VanillaOpt::ChatScale
+        | VanillaOpt::ChatLineSpacing
+        | VanillaOpt::ChatWidth
+        | VanillaOpt::ChatHeightFocused
+        | VanillaOpt::ChatHeightUnfocused
+        | VanillaOpt::ScreenEffectScale
+        | VanillaOpt::FovEffectScale
+        | VanillaOpt::DarknessEffectScale
+        | VanillaOpt::DamageTiltStrength
+        | VanillaOpt::GlintSpeed
+        | VanillaOpt::GlintStrength
+        | VanillaOpt::PanoramaScrollSpeed => (0.0, 1.0, 0.01),
+        VanillaOpt::ChatDelay => (0.0, 6.0, 0.1),
+        VanillaOpt::NotificationDisplayTime => (0.5, 10.0, 0.1),
+        _ => return None,
+    })
+}
+
+impl VanillaOpt {
+    /// `true` for `OptionInstance` slider rows (click maps x onto the
+    /// track); `false` for `CycleButton` rows.
+    pub fn is_slider(self) -> bool {
+        slider_domain(self).is_some() || self == VanillaOpt::MenuBackgroundBlurriness
+    }
+
+    /// Raw slider value in the option's own domain (`0.0..=6.0` for
+    /// `chatDelay`, `0.5..=10.0` for the notification timer, `0..=10`
+    /// for menu blur), or `None` on cycle rows.
+    fn slider_domain_value(self, s: &UiSettings) -> Option<f64> {
+        let v = &s.vanilla;
+        Some(match self {
+            VanillaOpt::ChatOpacity => v.chat_opacity,
+            VanillaOpt::TextBackgroundOpacity => v.text_background_opacity,
+            VanillaOpt::ChatScale => v.chat_scale,
+            VanillaOpt::ChatLineSpacing => v.chat_line_spacing,
+            VanillaOpt::ChatDelay => v.chat_delay,
+            VanillaOpt::ChatWidth => v.chat_width,
+            VanillaOpt::ChatHeightFocused => v.chat_height_focused,
+            VanillaOpt::ChatHeightUnfocused => v.chat_height_unfocused,
+            VanillaOpt::ScreenEffectScale => v.screen_effect_scale,
+            VanillaOpt::FovEffectScale => v.fov_effect_scale,
+            VanillaOpt::DarknessEffectScale => v.darkness_effect_scale,
+            VanillaOpt::DamageTiltStrength => v.damage_tilt_strength,
+            VanillaOpt::GlintSpeed => v.glint_speed,
+            VanillaOpt::GlintStrength => v.glint_strength,
+            VanillaOpt::PanoramaScrollSpeed => v.panorama_scroll_speed,
+            VanillaOpt::NotificationDisplayTime => v.notifications_display_time,
+            VanillaOpt::MenuBackgroundBlurriness => f64::from(s.video.menu_background_blurriness),
+            _ => return None,
+        })
+    }
+
+    /// Current slider fraction `0.0..=1.0` for painting, normalized
+    /// against [`slider_domain`]; `None` on cycle rows.
+    pub fn slider_frac(self, s: &UiSettings) -> Option<f32> {
+        if self == VanillaOpt::MenuBackgroundBlurriness {
+            return Some(s.video.menu_background_blurriness as f32 / 10.0);
+        }
+        let (min, max, _) = slider_domain(self)?;
+        let value = self.slider_domain_value(s)?;
+        Some(((value - min) / (max - min)).clamp(0.0, 1.0) as f32)
+    }
+
+    /// `Label: value` caption, formatted the way the vanilla option's
+    /// caption function renders (`options.percent_value`,
+    /// `options.pixel_value`, `options.generic_value`, `options.multiplier`).
+    pub fn caption(self, s: &UiSettings, lang: UiLang) -> String {
+        let v = &s.vanilla;
+        let label = |en: &'static str, ja: &'static str| tr(lang, en, ja);
+        let pct = |en: &'static str, ja: &'static str, value: f64| {
+            format!("{}: {}%", label(en, ja), (value * 100.0) as i32)
+        };
+        let generic = |en: &'static str, ja: &'static str, value: String| {
+            format!("{}: {value}", label(en, ja))
+        };
+        match self {
+            VanillaOpt::SkinPart(i) => {
+                let (en, ja) = MODEL_PART_LABELS[i.min(6)];
+                generic(en, ja, onoff(lang, v.model_parts[i.min(6)]))
+            }
+            VanillaOpt::MainHand => generic(
+                "Main Hand",
+                "利き手",
+                if v.main_hand_right { "Right" } else { "Left" }.to_string(),
+            ),
+            VanillaOpt::RealmsNotifications => generic(
+                "Realms News & Invites",
+                "Realmのニュースと招待",
+                onoff(lang, v.realms_notifications),
+            ),
+            VanillaOpt::AllowServerListing => generic(
+                "Allow Server Listings",
+                "サーバーリストの表示を許可",
+                onoff(lang, v.allow_server_listing),
+            ),
+            VanillaOpt::ChatVisibility => generic(
+                "Chat",
+                "チャット",
+                match v.chat_visibility.min(2) {
+                    CHAT_VISIBILITY_COMMANDS => tr(lang, "Commands Only", "コマンドのみ"),
+                    CHAT_VISIBILITY_HIDDEN => tr(lang, "Hidden", "非表示"),
+                    _ => tr(lang, "Shown", "表示"),
+                }
+                .to_string(),
+            ),
+            VanillaOpt::ChatColors => generic("Colors", "カラー", onoff(lang, v.chat_colors)),
+            VanillaOpt::ChatLinks => {
+                generic("Web Links", "ウェブリンク", onoff(lang, v.chat_links))
+            }
+            VanillaOpt::ChatLinksPrompt => generic(
+                "Prompt on Links",
+                "リンクを確認",
+                onoff(lang, v.chat_links_prompt),
+            ),
+            // `chatOpacity` caption shows `(v * 0.9 + 0.1)` as a percent —
+            // the slider's usable floor is 10% (`fgs.aG`).
+            VanillaOpt::ChatOpacity => pct(
+                "Chat Text Opacity",
+                "チャットの文字の不透明度",
+                v.chat_opacity * 0.9 + 0.1,
+            ),
+            VanillaOpt::TextBackgroundOpacity => pct(
+                "Text Background Opacity",
+                "テキストの背景の不透明度",
+                v.text_background_opacity,
+            ),
+            VanillaOpt::ChatScale => {
+                if v.chat_scale == 0.0 {
+                    generic(
+                        "Chat Text Size",
+                        "チャットの文字サイズ",
+                        tr(lang, "OFF", "オフ").into(),
+                    )
+                } else {
+                    pct("Chat Text Size", "チャットの文字サイズ", v.chat_scale)
+                }
+            }
+            VanillaOpt::ChatLineSpacing => pct("Line Spacing", "行間", v.chat_line_spacing),
+            VanillaOpt::ChatDelay => {
+                if v.chat_delay <= 0.0 {
+                    format!(
+                        "{}: {}",
+                        label("Chat Delay", "チャットの遅延"),
+                        tr(lang, "None", "なし")
+                    )
+                } else {
+                    format!(
+                        "{}: {:.1} {}",
+                        label("Chat Delay", "チャットの遅延"),
+                        v.chat_delay,
+                        tr(lang, "seconds", "秒")
+                    )
+                }
+            }
+            VanillaOpt::ChatWidth => format!(
+                "{}: {}px",
+                label("Width", "幅"),
+                chat_width_px(v.chat_width)
+            ),
+            VanillaOpt::ChatHeightFocused => format!(
+                "{}: {}px",
+                label("Focused Height", "フォーカス時の高さ"),
+                chat_height_px(v.chat_height_focused)
+            ),
+            VanillaOpt::ChatHeightUnfocused => format!(
+                "{}: {}px",
+                label("Unfocused Height", "非フォーカス時の高さ"),
+                chat_height_px(v.chat_height_unfocused)
+            ),
+            VanillaOpt::Narrator => generic(
+                "Narrator",
+                "ナレーター",
+                match v.narrator.min(3) {
+                    NARRATOR_ALL => tr(lang, "Narrates All", "すべてを読み上げ"),
+                    NARRATOR_CHAT => tr(lang, "Narrates Chat", "チャットを読み上げ"),
+                    NARRATOR_SYSTEM => tr(lang, "Narrates System", "システムを読み上げ"),
+                    _ => tr(lang, "OFF", "オフ"),
+                }
+                .to_string(),
+            ),
+            VanillaOpt::AutoSuggestCommands => generic(
+                "Command Suggestions",
+                "コマンド候補",
+                onoff(lang, v.auto_suggest_commands),
+            ),
+            VanillaOpt::HideMatchedNames => generic(
+                "Hide Matched Names",
+                "一致した名前を隠す",
+                onoff(lang, v.hide_matched_names),
+            ),
+            VanillaOpt::ReducedDebugInfo => generic(
+                "Reduced Debug Info",
+                "デバッグ情報を簡略化",
+                onoff(lang, v.reduced_debug_info),
+            ),
+            VanillaOpt::OnlyShowSecureChat => generic(
+                "Only Show Secure Chat",
+                "安全なチャットのみ表示",
+                onoff(lang, v.only_show_secure_chat),
+            ),
+            VanillaOpt::ShowSubtitles => {
+                generic("Show Subtitles", "字幕", onoff(lang, s.qol.show_subtitles))
+            }
+            VanillaOpt::HighContrast => generic(
+                "High Contrast",
+                "ハイコントラスト",
+                onoff(lang, v.high_contrast),
+            ),
+            VanillaOpt::AutoJump => generic("Auto-Jump", "自動ジャンプ", onoff(lang, v.auto_jump)),
+            VanillaOpt::MenuBackgroundBlurriness => {
+                let b = s.video.menu_background_blurriness;
+                if b == 0 {
+                    generic(
+                        "Menu Background Blur",
+                        "メニュー背景のぼかし",
+                        tr(lang, "OFF", "オフ").into(),
+                    )
+                } else {
+                    generic(
+                        "Menu Background Blur",
+                        "メニュー背景のぼかし",
+                        b.to_string(),
+                    )
+                }
+            }
+            VanillaOpt::TextBackgroundOnly => generic(
+                "Text Background",
+                "テキストの背景",
+                if v.background_for_chat_only {
+                    tr(lang, "Chat", "チャット")
+                } else {
+                    tr(lang, "Everywhere", "すべて")
+                }
+                .to_string(),
+            ),
+            VanillaOpt::NotificationDisplayTime => generic(
+                "Notification Time",
+                "通知時間",
+                format!("{}x", v.notifications_display_time),
+            ),
+            VanillaOpt::ViewBobbing => {
+                generic("View Bobbing", "視点の揺れ", onoff(lang, v.view_bobbing))
+            }
+            VanillaOpt::ToggleCrouch => generic("Sneak", "スニーク", onoff(lang, v.toggle_crouch)),
+            VanillaOpt::ToggleSprint => {
+                generic("Sprint", "スプリント", onoff(lang, v.toggle_sprint))
+            }
+            VanillaOpt::ScreenEffectScale => effect_caption(
+                lang,
+                v.screen_effect_scale,
+                "Distortion Effects",
+                "画面効果",
+            ),
+            VanillaOpt::FovEffectScale => {
+                effect_caption(lang, v.fov_effect_scale, "FOV Effects", "FOV効果")
+            }
+            VanillaOpt::DarknessEffectScale => effect_caption(
+                lang,
+                v.darkness_effect_scale,
+                "Darkness Pulsing",
+                "暗闇の明滅",
+            ),
+            VanillaOpt::DamageTiltStrength => effect_caption(
+                lang,
+                v.damage_tilt_strength,
+                "Damage Tilt",
+                "ダメージの揺れ",
+            ),
+            VanillaOpt::GlintSpeed => {
+                effect_caption(lang, v.glint_speed, "Glint Speed", "光沢の速度")
+            }
+            VanillaOpt::GlintStrength => {
+                effect_caption(lang, v.glint_strength, "Glint Strength", "光沢の強さ")
+            }
+            VanillaOpt::HideLightningFlashes => generic(
+                "Hide Lightning Flashes",
+                "雷の閃光を隠す",
+                onoff(lang, v.hide_lightning_flashes),
+            ),
+            VanillaOpt::DarkMojangStudiosBackground => generic(
+                "Monochrome Logo",
+                "モノクロロゴ",
+                onoff(lang, v.dark_mojang_studios_background),
+            ),
+            VanillaOpt::PanoramaScrollSpeed => pct(
+                "Panorama Scroll Speed",
+                "パノラマのスクロール速度",
+                v.panorama_scroll_speed,
+            ),
+            VanillaOpt::HideSplashTexts => generic(
+                "Hide Splash Texts",
+                "スプラッシュテキストを隠す",
+                onoff(lang, v.hide_splash_texts),
+            ),
+            VanillaOpt::NarratorHotkey => generic(
+                "Narrator Hotkey",
+                "ナレーターホットキー",
+                onoff(lang, v.narrator_hotkey),
+            ),
+        }
+    }
+
+    /// Click activation: sliders take the x-fraction of the row rect;
+    /// cycles advance one step (vanilla `CycleButton` semantics).
+    /// Returns `true` when the settings actually changed.
+    pub fn apply_activation(self, s: &mut UiSettings, frac: Option<f32>) -> bool {
+        if let Some(frac) = frac {
+            return self.set_slider_frac(s, frac);
+        }
+        self.cycle(s, 1)
+    }
+
+    /// Left/Right keyboard adjust: `dir` is `-1` or `+1`.
+    pub fn adjust(self, s: &mut UiSettings, dir: i32) -> bool {
+        if self.is_slider() && self != VanillaOpt::MenuBackgroundBlurriness {
+            let Some((min, max, step)) = slider_domain(self) else {
+                return false;
+            };
+            let cur = self.slider_domain_value(s).unwrap_or(min);
+            let next = (cur + f64::from(dir) * step).clamp(min, max);
+            return self.set_slider_value(s, next);
+        }
+        self.cycle(s, dir)
+    }
+
+    fn set_slider_frac(self, s: &mut UiSettings, frac: f32) -> bool {
+        if self == VanillaOpt::MenuBackgroundBlurriness {
+            let next = (frac * 10.0).round().clamp(0.0, 10.0) as u32;
+            if s.video.menu_background_blurriness == next {
+                return false;
+            }
+            s.video.menu_background_blurriness = next;
+            return true;
+        }
+        let Some((min, max, _)) = slider_domain(self) else {
+            return false;
+        };
+        self.set_slider_value(s, min + f64::from(frac.clamp(0.0, 1.0)) * (max - min))
+    }
+
+    fn set_slider_value(self, s: &mut UiSettings, value: f64) -> bool {
+        let v = &mut s.vanilla;
+        let slot = match self {
+            VanillaOpt::ChatOpacity => &mut v.chat_opacity,
+            VanillaOpt::TextBackgroundOpacity => &mut v.text_background_opacity,
+            VanillaOpt::ChatScale => &mut v.chat_scale,
+            VanillaOpt::ChatLineSpacing => &mut v.chat_line_spacing,
+            VanillaOpt::ChatDelay => &mut v.chat_delay,
+            VanillaOpt::ChatWidth => &mut v.chat_width,
+            VanillaOpt::ChatHeightFocused => &mut v.chat_height_focused,
+            VanillaOpt::ChatHeightUnfocused => &mut v.chat_height_unfocused,
+            VanillaOpt::ScreenEffectScale => &mut v.screen_effect_scale,
+            VanillaOpt::FovEffectScale => &mut v.fov_effect_scale,
+            VanillaOpt::DarknessEffectScale => &mut v.darkness_effect_scale,
+            VanillaOpt::DamageTiltStrength => &mut v.damage_tilt_strength,
+            VanillaOpt::GlintSpeed => &mut v.glint_speed,
+            VanillaOpt::GlintStrength => &mut v.glint_strength,
+            VanillaOpt::PanoramaScrollSpeed => &mut v.panorama_scroll_speed,
+            VanillaOpt::NotificationDisplayTime => &mut v.notifications_display_time,
+            _ => return false,
+        };
+        let (min, max, _) = slider_domain(self).unwrap();
+        // `chatDelay`/`notificationDisplayTime` ride `0.1` stops
+        // (`fgr.f` int range mapped `/10`); the rest are continuous.
+        let quantized = if matches!(
+            self,
+            VanillaOpt::ChatDelay | VanillaOpt::NotificationDisplayTime
+        ) {
+            (value * 10.0).round() / 10.0
+        } else {
+            value
+        };
+        let next = quantized.clamp(min, max);
+        if *slot == next {
+            return false;
+        }
+        *slot = next;
+        true
+    }
+
+    /// Cycle one step (`dir` `-1`/`+1`, wrapping like vanilla's
+    /// `CycleButton`).
+    fn cycle(self, s: &mut UiSettings, dir: i32) -> bool {
+        let v = &mut s.vanilla;
+        match self {
+            VanillaOpt::SkinPart(i) => {
+                let i = i.min(6);
+                v.model_parts[i] = !v.model_parts[i];
+                true
+            }
+            VanillaOpt::MainHand => {
+                v.main_hand_right = !v.main_hand_right;
+                true
+            }
+            VanillaOpt::RealmsNotifications => flip(&mut v.realms_notifications),
+            VanillaOpt::AllowServerListing => flip(&mut v.allow_server_listing),
+            VanillaOpt::ChatVisibility => {
+                v.chat_visibility = ((v.chat_visibility as i32 + dir).rem_euclid(3)) as u8;
+                true
+            }
+            VanillaOpt::ChatColors => flip(&mut v.chat_colors),
+            VanillaOpt::ChatLinks => flip(&mut v.chat_links),
+            VanillaOpt::ChatLinksPrompt => flip(&mut v.chat_links_prompt),
+            VanillaOpt::Narrator => {
+                v.narrator = ((v.narrator as i32 + dir).rem_euclid(4)) as u8;
+                true
+            }
+            VanillaOpt::AutoSuggestCommands => flip(&mut v.auto_suggest_commands),
+            VanillaOpt::HideMatchedNames => flip(&mut v.hide_matched_names),
+            VanillaOpt::ReducedDebugInfo => flip(&mut v.reduced_debug_info),
+            VanillaOpt::OnlyShowSecureChat => flip(&mut v.only_show_secure_chat),
+            VanillaOpt::ShowSubtitles => {
+                s.qol.show_subtitles = !s.qol.show_subtitles;
+                true
+            }
+            VanillaOpt::HighContrast => flip(&mut v.high_contrast),
+            VanillaOpt::AutoJump => flip(&mut v.auto_jump),
+            VanillaOpt::MenuBackgroundBlurriness => {
+                let next = (s.video.menu_background_blurriness as i32 + dir).rem_euclid(11);
+                s.video.menu_background_blurriness = next as u32;
+                true
+            }
+            VanillaOpt::TextBackgroundOnly => flip(&mut v.background_for_chat_only),
+            VanillaOpt::ViewBobbing => flip(&mut v.view_bobbing),
+            VanillaOpt::ToggleCrouch => flip(&mut v.toggle_crouch),
+            VanillaOpt::ToggleSprint => flip(&mut v.toggle_sprint),
+            VanillaOpt::HideLightningFlashes => flip(&mut v.hide_lightning_flashes),
+            VanillaOpt::DarkMojangStudiosBackground => flip(&mut v.dark_mojang_studios_background),
+            VanillaOpt::HideSplashTexts => flip(&mut v.hide_splash_texts),
+            VanillaOpt::NarratorHotkey => flip(&mut v.narrator_hotkey),
+            _ => false,
+        }
+    }
+}
+
+/// `options.modelPart.*` labels in [`MODEL_PART_ORDER`] — English plus a
+/// compact Japanese gloss for Megu's bilingual `tr` path.
+const MODEL_PART_LABELS: [(&'static str, &'static str); 7] = [
+    ("Cape", "マント"),
+    ("Jacket", "ジャケット"),
+    ("Left Sleeve", "左袖"),
+    ("Right Sleeve", "右袖"),
+    ("Left Pant Leg", "左ズボン"),
+    ("Right Pant Leg", "右ズボン"),
+    ("Hat", "帽子"),
+];
+
+fn flip(v: &mut bool) -> bool {
+    *v = !*v;
+    true
+}
+
+/// `ON`/`OFF` cycle value (`options.on`/`options.off`).
+fn onoff(lang: UiLang, value: bool) -> String {
+    if value {
+        tr(lang, "ON", "オン").to_string()
+    } else {
+        tr(lang, "OFF", "オフ").to_string()
+    }
+}
+
+/// `fgs::b` caption for the `0.0..=1.0` effect sliders: `0` renders the
+/// vanilla `OFF` text, anything else a percent.
+fn effect_caption(lang: UiLang, value: f64, en: &'static str, ja: &'static str) -> String {
+    if value == 0.0 {
+        format!("{}: {}", tr(lang, en, ja), tr(lang, "OFF", "オフ"))
+    } else {
+        format!("{}: {}%", tr(lang, en, ja), (value * 100.0) as i32)
+    }
+    .replace("ON", "")
+        + &onoff(lang, true) * 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_match_vanilla_options() {
+        let o = VanillaOptions::default();
+        assert!(o.model_parts.iter().all(|p| *p));
+        assert!(o.main_hand_right);
+        assert!(o.realms_notifications);
+        assert!(!o.allow_server_listing);
+        assert_eq!(o.chat_visibility, CHAT_VISIBILITY_SHOWN);
+        assert_eq!(o.chat_opacity, 1.0);
+        assert_eq!(o.text_background_opacity, 0.5);
+        assert_eq!(o.chat_height_unfocused, CHAT_HEIGHT_UNFOCUSED_DEFAULT);
+        assert_eq!(o.narrator, NARRATOR_OFF);
+        assert!(o.background_for_chat_only);
+        assert_eq!(o.notifications_display_time, 1.0);
+        assert!(o.view_bobbing);
+        assert_eq!(o.glint_speed, 0.5);
+        assert_eq!(o.glint_strength, 0.75);
+        assert!(o.narrator_hotkey);
+        assert!(!o.telemetry_opt_in_extra);
+    }
+
+    #[test]
+    fn skin_parts_bitmask_follows_cmy_order() {
+        let mut o = VanillaOptions::default();
+        // Only cape (bit0) and hat (bit6): 0b0100_0001 = 0x41.
+        for p in &mut o.model_parts {
+            *p = false;
+        }
+        o.model_parts[0] = true;
+        o.model_parts[6] = true;
+        assert_eq!(o.skin_parts_bitmask(), 0x41);
+        assert_eq!(o.client_information("en_us").skin_parts, 0x41);
+    }
+
+    #[test]
+    fn client_information_maps_chat_and_hand() {
+        let mut o = VanillaOptions::default();
+        o.chat_visibility = CHAT_VISIBILITY_HIDDEN;
+        o.chat_colors = false;
+        o.main_hand_right = false;
+        o.allow_server_listing = false;
+        let info = o.client_information("ja_jp");
+        assert_eq!(info.language, "ja_jp");
+        assert_eq!(info.chat_visibility, 2);
+        assert!(!info.chat_colors);
+        assert_eq!(info.main_hand, 0);
+        assert!(!info.allow_server_listings);
+        assert!(!info.enable_text_filtering);
+    }
+
+    #[test]
+    fn options_txt_round_trip_is_stable() {
+        let o = VanillaOptions::default();
+        let lines = o.options_txt_lines();
+        let mut text = String::from("version:3465\nfoo:bar\n");
+        for (k, v) in &lines {
+            text.push_str(&format!("{k}:{v}\n"));
+        }
+        let merged = o.merge_options_txt(&text);
+        let mut reparsed = VanillaOptions::default();
+        assert!(reparsed.apply_options_txt(&merged));
+        assert_eq!(reparsed, o);
+        // Idempotent: merging again changes nothing.
+        assert_eq!(o.merge_options_txt(&merged), merged);
+    }
+
+    #[test]
+    fn options_txt_parses_vanilla_file_shapes() {
+        let mut o = VanillaOptions::default();
+        // Real vanilla shapes: JSON-quoted mainHand, `0:enabled`-style
+        // leftovers, plain bools/doubles.
+        let text = "chatVisibility:2:hidden\nmainHand:\"left\"\nchatOpacity:0.5\n\
+                    modelPart_cape:false\nmodelPart_hat:false\nnarrator:3\n\
+                    chatDelay:1.5\nnotificationDisplayTime:2.5\nbobView:false\n";
+        assert!(o.apply_options_txt(text));
+        assert_eq!(o.chat_visibility, CHAT_VISIBILITY_HIDDEN);
+        assert!(!o.main_hand_right);
+        assert_eq!(o.chat_opacity, 0.5);
+        assert!(!o.model_parts[0]);
+        assert!(!o.model_parts[6]);
+        assert_eq!(o.narrator, NARRATOR_SYSTEM);
+        assert_eq!(o.chat_delay, 1.5);
+        assert_eq!(o.notifications_display_time, 2.5);
+        assert!(!o.view_bobbing);
+    }
+
+    #[test]
+    fn merge_preserves_foreign_lines_and_drops_duplicates() {
+        let o = VanillaOptions::default();
+        let existing =
+            "version:3465\nresourcePacks:[]\nchatOpacity:0.25\nchatOpacity:0.5\nlang:ja_jp\n";
+        let merged = o.merge_options_txt(existing);
+        assert!(merged.contains("version:3465"));
+        assert!(merged.contains("resourcePacks:[]"));
+        assert!(merged.contains("lang:ja_jp"));
+        assert!(merged.contains("chatOpacity:1.0"));
+        assert!(!merged.contains("chatOpacity:0.25"));
+        assert_eq!(merged.matches("chatOpacity:").count(), 1);
+    }
+
+    #[test]
+    fn chat_pixel_metrics_match_fin() {
+        assert_eq!(chat_width_px(1.0), 320);
+        assert_eq!(chat_width_px(0.0), 40);
+        assert_eq!(chat_height_px(1.0), 180);
+        assert_eq!(chat_height_px(0.0), 20);
+    }
+}

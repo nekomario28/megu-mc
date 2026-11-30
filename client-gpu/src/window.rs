@@ -144,8 +144,8 @@ use crate::viewmodel_pass::{
     viewmodel_transform_chain_with,
 };
 use crate::live_session::{
-    CLOUD_SUBWORLD_ID, CloudDeckMode, CrosshairPick, EntityContactShadowQuad, EntityShadowQuad,
-    LiveSession,
+    CLOUD_SUBWORLD_ID, CloudDeckMode, ClientInformationOptions, CrosshairPick,
+    EntityContactShadowQuad, EntityShadowQuad, LiveSession,
     LiveStatusEffectView, PlayerMovement, PlayerPose, RenderFramePose, SessionPaths,
     SessionStatus, jar_version_ids,
 };
@@ -3257,6 +3257,25 @@ pub(crate) fn persist_resource_pack_stack(
     std::fs::rename(&tmp, &path).map_err(|e| format!("replace {}: {e}", path.display()))
 }
 
+/// Persist the vanilla options sub-screens' `Options` fields into
+/// `options.txt` atomically — `client-ui`'s codec owns the key set and
+/// value formats, so a vanilla file round-trips byte-for-byte on the
+/// keys it shares and every unrelated key survives untouched.
+pub(crate) fn persist_vanilla_options(
+    game_dir: &std::path::Path,
+    settings: &UiSettings,
+) -> Result<(), String> {
+    let path = game_dir.join("options.txt");
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let body = settings.merge_options_txt(&old);
+    if body == old {
+        return Ok(());
+    }
+    let tmp = game_dir.join(".options.txt.megu-tmp");
+    std::fs::write(&tmp, body.as_bytes()).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("replace {}: {e}", path.display()))
+}
+
 impl GpuApp {
     /// Build the app state (no GPU or window yet — `resumed` does that).
     pub fn new(config: GpuCliConfig) -> Self {
@@ -3384,6 +3403,15 @@ impl GpuApp {
         let mut ui = UiState::new();
         apply_megu_default_links(&mut ui);
         apply_client_settings_to_ui(&persisted_settings, &mut ui.settings);
+        // The five vanilla options sub-screens persist through
+        // `options.txt`'s own codec (`client-ui`'s `VanillaOptions`):
+        // import the same file the resource-pack stack reads so a
+        // vanilla `options.txt` round-trips.
+        if let Some(game_dir) = config.game_dir.as_deref() {
+            if let Ok(text) = std::fs::read_to_string(game_dir.join("options.txt")) {
+                ui.settings.apply_options_txt(&text);
+            }
+        }
         // Straight into gameplay when a world/server is already targeted;
         // the title screen otherwise — like a vanilla launch with no
         // quick-play argument.
@@ -4744,6 +4772,15 @@ impl GpuApp {
         for message in self.ui.hud.chat_lines.iter().cloned() {
             live.push_chat_line(message);
         }
+        // Seed the `client_information` option fields while the
+        // handshake is still running: the configuration-phase packet is
+        // already on the wire with vanilla defaults, so the session
+        // marks the tuple dirty and `poll`'s `Connected` transition
+        // flushes it as the first play-phase announce.
+        live.sync_client_information(
+            self.ui.settings.video.view_distance as i8,
+            client_information_options_from_ui(&self.ui.settings),
+        );
         live.hud_revision += 1;
     }
 
@@ -5244,6 +5281,14 @@ impl GpuApp {
                 }
                 self.apply_settings(&settings);
                 self.reload_locale_assets_if_changed();
+                // The vanilla options sub-screens write back through
+                // `options.txt`'s own keys, preserving every key this
+                // client does not own.
+                if let Some(game_dir) = self.session_paths.game_dir.as_deref() {
+                    if let Err(err) = persist_vanilla_options(game_dir, &settings) {
+                        self.status_line(format!("options.txt: {err}"));
+                    }
+                }
                 self.settings_save_guard.mark_dirty();
                 if let Err(err) = self
                     .settings_save_guard
@@ -6866,10 +6911,15 @@ impl GpuApp {
             // + per-category gains and the limiter ceiling apply live on
             // both the sync mixer and the dedicated mix thread.
             live.set_audio_volumes(&settings.audio);
-            // Render-distance changes while connected re-announce
-            // `client_information` so the server re-centers the chunk
-            // view (no-op unless the value actually moved).
-            live.resend_client_information(video.view_distance as i8);
+            // Render-distance and vanilla-options changes while
+            // connected re-announce the whole `client_information`
+            // packet — view distance re-centers the chunk view, the
+            // sub-screen fields carry skin parts/main hand/chat flags
+            // (no-op unless the tuple actually moved).
+            live.sync_client_information(
+                video.view_distance as i8,
+                client_information_options_from_ui(settings),
+            );
         }
     }
 
@@ -14946,6 +14996,20 @@ fn ui_gpu_backend(backend: GpuBackend) -> megu_client_mesh::RenderBackendPrefere
         GpuBackend::ComputeIndirect => megu_client_mesh::RenderBackendPreference::ComputeIndirect,
         GpuBackend::Classic => megu_client_mesh::RenderBackendPreference::Classic,
         GpuBackend::ClassicLowSpec => megu_client_mesh::RenderBackendPreference::ClassicLowSpec,
+    }
+}
+
+/// The `client_information` fields the vanilla options sub-screens own,
+/// read off [`UiSettings::vanilla`] plus the active locale.
+fn client_information_options_from_ui(ui: &UiSettings) -> ClientInformationOptions {
+    let info = ui.vanilla.client_information(ui.locale.code());
+    ClientInformationOptions {
+        language: info.language,
+        chat_visibility: info.chat_visibility,
+        chat_colors: info.chat_colors,
+        skin_parts: info.skin_parts,
+        main_hand: info.main_hand,
+        allow_server_listings: info.allow_server_listings,
     }
 }
 

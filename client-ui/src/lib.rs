@@ -107,4 +107,5 @@ pub mod sign_and_chat;
 pub mod state;
 pub mod subtitle_hud;
 pub mod vanilla_metrics;
+pub mod vanilla_options;
 pub mod vanilla_widgets;

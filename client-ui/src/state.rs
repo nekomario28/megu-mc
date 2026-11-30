@@ -37,6 +37,7 @@ use std::collections::HashMap;
 
 use crate::draw::UiRect;
 use crate::layout;
+use crate::vanilla_options::{VanillaOpt, VanillaOptions};
 
 // ---------------------------------------------------------------------------
 // Language
@@ -132,6 +133,16 @@ pub enum SettingsTab {
     Language,
     /// Rebindable gameplay controls.
     Controls,
+    /// `SkinCustomizationScreen` — vanilla grid entry, not a Megu tab.
+    SkinCustomization,
+    /// `OnlineOptionsScreen` — vanilla grid entry, not a Megu tab.
+    Online,
+    /// `ChatOptionsScreen` — vanilla grid entry, not a Megu tab.
+    ChatSettings,
+    /// `AccessibilityOptionsScreen` — vanilla grid entry, not a Megu tab.
+    AccessibilitySettings,
+    /// `TelemetryInfoScreen` — vanilla grid entry, not a Megu tab.
+    Telemetry,
 }
 
 impl SettingsTab {
@@ -155,6 +166,11 @@ impl SettingsTab {
             Self::FairPlay => tr(lang, "Fair-Play", "フェア"),
             Self::Language => tr(lang, "Language", "言語"),
             Self::Controls => tr(lang, "Controls", "操作設定"),
+            Self::SkinCustomization => tr(lang, "Skin Customization...", "スキンのカスタマイズ..."),
+            Self::Online => tr(lang, "Online...", "オンライン..."),
+            Self::ChatSettings => tr(lang, "Chat Settings...", "チャット設定..."),
+            Self::AccessibilitySettings => tr(lang, "Accessibility Settings...", "ユーザー補助..."),
+            Self::Telemetry => tr(lang, "Telemetry...", "テレメトリー..."),
         }
     }
 }
@@ -170,6 +186,11 @@ pub enum VanillaPage {
     Audio,
     Controls,
     Language,
+    SkinCustomization,
+    Online,
+    ChatSettings,
+    AccessibilitySettings,
+    Telemetry,
 }
 
 impl VanillaPage {
@@ -181,6 +202,11 @@ impl VanillaPage {
             SettingsTab::Audio => Some(Self::Audio),
             SettingsTab::Controls => Some(Self::Controls),
             SettingsTab::Language => Some(Self::Language),
+            SettingsTab::SkinCustomization => Some(Self::SkinCustomization),
+            SettingsTab::Online => Some(Self::Online),
+            SettingsTab::ChatSettings => Some(Self::ChatSettings),
+            SettingsTab::AccessibilitySettings => Some(Self::AccessibilitySettings),
+            SettingsTab::Telemetry => Some(Self::Telemetry),
             SettingsTab::Shaders | SettingsTab::Qol | SettingsTab::FairPlay => None,
         }
     }
@@ -192,6 +218,11 @@ impl VanillaPage {
             Self::Audio => SettingsTab::Audio,
             Self::Controls => SettingsTab::Controls,
             Self::Language => SettingsTab::Language,
+            Self::SkinCustomization => SettingsTab::SkinCustomization,
+            Self::Online => SettingsTab::Online,
+            Self::ChatSettings => SettingsTab::ChatSettings,
+            Self::AccessibilitySettings => SettingsTab::AccessibilitySettings,
+            Self::Telemetry => SettingsTab::Telemetry,
         }
     }
 
@@ -203,6 +234,11 @@ impl VanillaPage {
             Self::Audio => tr(lang, "Music & Sound Options", "音楽とサウンド設定"),
             Self::Controls => tr(lang, "Controls", "操作設定"),
             Self::Language => tr(lang, "Language", "言語"),
+            Self::SkinCustomization => tr(lang, "Skin Customization", "スキンのカスタマイズ"),
+            Self::Online => tr(lang, "Online Options", "オンライン設定"),
+            Self::ChatSettings => tr(lang, "Chat Settings", "チャット設定"),
+            Self::AccessibilitySettings => tr(lang, "Accessibility Settings", "ユーザー補助"),
+            Self::Telemetry => tr(lang, "Telemetry Data Collection", "テレメトリーデータの収集"),
         }
     }
 }
@@ -1304,6 +1340,10 @@ pub struct UiSettings {
     pub locale: BuiltinLocale,
     /// Visual-style preset and the four OFF/ON experience toggles.
     pub visual: VisualStyleSettings,
+    /// The vanilla `Options` fields owned by the five options
+    /// sub-screens (`fri`/`frf`/`frb`/`fra`/`fsz`), persisted through
+    /// `options.txt`'s own key/value codec.
+    pub vanilla: VanillaOptions,
 }
 
 impl Default for UiSettings {
@@ -1330,8 +1370,31 @@ impl Default for UiSettings {
             language: LanguageSetting::Auto,
             locale: BuiltinLocale::EnUs,
             visual: VisualStyleSettings::default(),
+            vanilla: VanillaOptions::default(),
         }
     }
+}
+
+/// Replace the first `key:` line of an `options.txt` body in place, or
+/// append it when absent — the preserve-everything-else merge step for
+/// keys [`UiSettings`] owns outside [`VanillaOptions`].
+fn options_txt_upsert(body: &str, key: &str, value: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut replaced = false;
+    for line in body.lines() {
+        if !replaced && line.split_once(':').is_some_and(|(k, _)| k.trim() == key) {
+            lines.push(format!("{key}:{value}"));
+            replaced = true;
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    if !replaced {
+        lines.push(format!("{key}:{value}"));
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
 }
 
 impl UiSettings {
@@ -1359,6 +1422,58 @@ impl UiSettings {
     /// Effective camera zoom divisor (`1.5..=10.0`).
     pub fn zoom_divisor_f32(&self) -> f32 {
         self.zoom_divisor_tenths.clamp(15, 100) as f32 / 10.0
+    }
+
+    /// `options.txt` import for the five vanilla options sub-screens.
+    /// Every key goes through [`VanillaOptions`] except the two that
+    /// alias state Megu already owns — `showSubtitles` rides
+    /// [`QolSettings::show_subtitles`] and `menuBackgroundBlurriness`
+    /// rides [`VideoSettings::menu_background_blurriness`] — handled
+    /// here so each option keeps exactly one source of truth.
+    pub fn apply_options_txt(&mut self, text: &str) -> bool {
+        let mut applied = false;
+        for line in text.lines() {
+            let line = line.trim();
+            let Some((key, value)) = line.split_once(':') else {
+                continue;
+            };
+            let value = value.trim().trim_matches('"');
+            match key.trim() {
+                "showSubtitles" => {
+                    self.qol.show_subtitles = value.eq_ignore_ascii_case("true");
+                    applied = true;
+                }
+                "menuBackgroundBlurriness" => {
+                    if let Ok(v) = value.trim_matches('"').parse::<u32>() {
+                        self.video.menu_background_blurriness = v.min(10);
+                        applied = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.vanilla.apply_options_txt(text) || applied
+    }
+
+    /// `options.txt` export for the five vanilla options sub-screens:
+    /// [`VanillaOptions::merge_options_txt`] plus the two aliased keys,
+    /// replacing owned keys in place and preserving everything else.
+    pub fn merge_options_txt(&self, existing: &str) -> String {
+        let mut body = self.vanilla.merge_options_txt(existing);
+        body = options_txt_upsert(
+            &body,
+            "showSubtitles",
+            if self.qol.show_subtitles {
+                "true"
+            } else {
+                "false"
+            },
+        );
+        options_txt_upsert(
+            &body,
+            "menuBackgroundBlurriness",
+            &self.video.menu_background_blurriness.to_string(),
+        )
     }
 
     pub fn set_fov_deg(&mut self, value: u16) {
@@ -2983,6 +3098,19 @@ pub enum WidgetId {
     /// [`SettingsLayoutMode::VanillaSubScreen`] so that category's
     /// vanilla rows paint).
     OptionsGridTab(SettingsTab),
+    /// One `150×20` `OptionsList` cell on a vanilla options sub-screen
+    /// (`fri`/`frf`/`frb`/`fra`). Carries the [`VanillaOpt`] so click and
+    /// keyboard adjust share one dispatch.
+    VanillaOpt(VanillaOpt),
+    /// `fsz` footer buttons: privacy statement / feedback URLs and the
+    /// telemetry-data screen entry (`ad.k().a(...)` — Megu has no
+    /// telemetry data screen, so `TelemetryShowData` is painted but
+    /// inert).
+    TelemetryPrivacy,
+    TelemetryFeedback,
+    TelemetryShowData,
+    /// `fra` footer `options.accessibility.link` → `axj.l`.
+    AccessibilityLink,
     /// The grid's one Megu-specific entry, `Megu Settings...` — opens
     /// Megu's tabbed extras screen ([`SettingsLayoutMode::MeguTabbed`]),
     /// which hosts every non-vanilla setting (MeguNatural style,
@@ -3195,6 +3323,7 @@ impl WidgetId {
                 | Self::LanguageChoice
                 | Self::FriendsShareMode
                 | Self::FriendSelected(_)
+                | Self::VanillaOpt(_)
         )
     }
 
@@ -3394,6 +3523,11 @@ pub struct MenuScrollState {
     pub settings_fairplay: usize,
     pub settings_language: usize,
     pub settings_controls: usize,
+    pub settings_skin_customization: usize,
+    pub settings_online: usize,
+    pub settings_chat: usize,
+    pub settings_accessibility: usize,
+    pub settings_telemetry: usize,
     pub singleplayer_create: usize,
     pub friends: usize,
 }
@@ -4608,6 +4742,11 @@ impl UiState {
                 SettingsTab::FairPlay => &mut self.menu_scroll.settings_fairplay,
                 SettingsTab::Language => &mut self.menu_scroll.settings_language,
                 SettingsTab::Controls => &mut self.menu_scroll.settings_controls,
+                SettingsTab::SkinCustomization => &mut self.menu_scroll.settings_skin_customization,
+                SettingsTab::Online => &mut self.menu_scroll.settings_online,
+                SettingsTab::ChatSettings => &mut self.menu_scroll.settings_chat,
+                SettingsTab::AccessibilitySettings => &mut self.menu_scroll.settings_accessibility,
+                SettingsTab::Telemetry => &mut self.menu_scroll.settings_telemetry,
             }),
             Screen::Singleplayer => {
                 if self.singleplayer.create_expanded() {
@@ -4719,6 +4858,11 @@ impl UiState {
             }
             // 17 key binds on two 9-row columns fill rows 5..=13; the
             // capture prompt claims row 14 while a bind is pending.
+            SettingsTab::SkinCustomization
+            | SettingsTab::Online
+            | SettingsTab::ChatSettings
+            | SettingsTab::AccessibilitySettings
+            | SettingsTab::Telemetry => opt_row_bottom(0, OPT_ROW_H),
             SettingsTab::Controls => {
                 if self.capturing_key_binding.is_some() {
                     opt_row_bottom(14, line_row)
@@ -4757,6 +4901,17 @@ impl UiState {
             VanillaPage::Language => {
                 OPT_SUB_FIRST_ROW_Y + ALL_BUILTIN_LOCALES.len() as i32 * OPT_LANG_ROW_H
             }
+            // `fri` rows 0..=3 (7 parts + main hand, two per row).
+            VanillaPage::SkinCustomization => opt_sub_row_bottom(3, OPT_ROW_H),
+            // `frf` row 0 only.
+            VanillaPage::Online => opt_sub_row_bottom(0, OPT_ROW_H),
+            // `frb`'s 17 options fill rows 0..=8.
+            VanillaPage::ChatSettings => opt_sub_row_bottom(8, OPT_ROW_H),
+            // `fra`'s 25 options fill rows 0..=12.
+            VanillaPage::AccessibilitySettings => opt_sub_row_bottom(12, OPT_ROW_H),
+            // `fsz` is a plain `Screen` (no `OptionsList`); its content is
+            // short enough that the scroll limit stays zero.
+            VanillaPage::Telemetry => OPT_SUB_FIRST_ROW_Y,
         }
     }
 
@@ -5972,6 +6127,34 @@ impl UiState {
                 self.fps_field_error = false;
                 Vec::new()
             }
+            WidgetId::VanillaOpt(opt) => {
+                // Slider rows take the click's x-fraction; cycle rows
+                // advance one step (`CycleButton` semantics).
+                let frac = opt
+                    .is_slider()
+                    .then(|| ((x - rect.x) as f32 / rect.w.max(1) as f32).clamp(0.0, 1.0));
+                let prior = self.settings.clone();
+                if opt.apply_activation(&mut self.settings, frac) {
+                    self.push_settings_undo(prior);
+                    vec![UiAction::SettingsChanged]
+                } else {
+                    Vec::new()
+                }
+            }
+            WidgetId::TelemetryPrivacy => vec![UiAction::OpenUrl(
+                "http://go.microsoft.com/fwlink/?LinkId=521839".to_string(),
+            )],
+            WidgetId::TelemetryFeedback => {
+                vec![UiAction::OpenUrl(
+                    "https://aka.ms/javafeedback?ref=game".to_string(),
+                )]
+            }
+            // `ad.k().a(session)` opens vanilla's telemetry-data screen;
+            // Megu collects no telemetry, so the button stays inert.
+            WidgetId::TelemetryShowData => Vec::new(),
+            WidgetId::AccessibilityLink => vec![UiAction::OpenUrl(
+                "https://aka.ms/MinecraftJavaAccessibility".to_string(),
+            )],
             _ => return None,
         })
     }
@@ -6123,7 +6306,8 @@ impl UiState {
             || self.adjust_visual(id, dir)
             || self.adjust_qol(id, dir)
             || self.adjust_controls(id, dir)
-            || self.adjust_fair_play(id, dir);
+            || self.adjust_fair_play(id, dir)
+            || self.adjust_vanilla_opt(id, dir);
         if changed {
             self.push_settings_undo(prior);
             vec![UiAction::SettingsChanged]
@@ -6472,6 +6656,15 @@ impl UiState {
             }
             _ => false,
         }
+    }
+
+    /// Vanilla sub-screen rows (`WidgetId::VanillaOpt`): sliders step by
+    /// their domain, cycles wrap — same code path as a click.
+    fn adjust_vanilla_opt(&mut self, id: WidgetId, dir: i32) -> bool {
+        let WidgetId::VanillaOpt(opt) = id else {
+            return false;
+        };
+        opt.adjust(&mut self.settings, dir)
     }
 
     fn adjust_fair_play(&mut self, id: WidgetId, _dir: i32) -> bool {
@@ -7931,13 +8124,18 @@ mod chat_session_tests {
     }
 
     #[test]
-    fn only_the_four_vanilla_categories_own_a_sub_screen() {
+    fn only_the_vanilla_categories_own_a_sub_screen() {
         let mut ui = UiState::new();
         for tab in [
             SettingsTab::Video,
             SettingsTab::Audio,
             SettingsTab::Controls,
             SettingsTab::Language,
+            SettingsTab::SkinCustomization,
+            SettingsTab::Online,
+            SettingsTab::ChatSettings,
+            SettingsTab::AccessibilitySettings,
+            SettingsTab::Telemetry,
         ] {
             assert!(ui.has_vanilla_sub_screen(tab), "{tab:?} has one");
             // The page mapping round-trips to the tab it paints.

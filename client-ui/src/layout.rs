@@ -38,6 +38,7 @@ use crate::mod_sync_ui::ModSyncDiffKind;
 use crate::sign_and_chat::SIGN_LINE_COUNT;
 use crate::subtitle_hud::SubtitleHudState;
 use crate::vanilla_metrics as vm;
+use crate::vanilla_options::VanillaOpt;
 use crate::vanilla_widgets::{item_cooldown_curtain, ITEM_COOLDOWN_TINT};
 
 const HUD_HOTBAR_MIN_WIDTH: u32 = HotbarLayout::TOTAL_WIDTH as u32;
@@ -2146,6 +2147,11 @@ fn settings_scroll(state: &UiState, tab: SettingsTab) -> usize {
         SettingsTab::FairPlay => state.menu_scroll.settings_fairplay,
         SettingsTab::Language => state.menu_scroll.settings_language,
         SettingsTab::Controls => state.menu_scroll.settings_controls,
+        SettingsTab::SkinCustomization => state.menu_scroll.settings_skin_customization,
+        SettingsTab::Online => state.menu_scroll.settings_online,
+        SettingsTab::ChatSettings => state.menu_scroll.settings_chat,
+        SettingsTab::AccessibilitySettings => state.menu_scroll.settings_accessibility,
+        SettingsTab::Telemetry => state.menu_scroll.settings_telemetry,
     }
 }
 
@@ -2234,6 +2240,10 @@ fn settings(ctx: &mut Ctx, active: SettingsTab) {
                 SettingsTab::FairPlay => WidgetId::TabFairPlay,
                 SettingsTab::Language => WidgetId::TabLanguage,
                 SettingsTab::Controls => WidgetId::TabControls,
+                // The five vanilla-only pages never appear in `ALL`, but
+                // the match stays exhaustive: a stale id still routes to
+                // its options-grid cell.
+                tab => WidgetId::OptionsGridTab(tab),
             };
             let r = lr(strip_x + index as i32 * (tw + gap), strip_y, tw, OPT_H);
             ctx.button(id, r, tab.label(lang), true);
@@ -2261,6 +2271,13 @@ fn settings(ctx: &mut Ctx, active: SettingsTab) {
         SettingsTab::FairPlay => fairplay_tab(ctx, y0),
         SettingsTab::Language => language_tab(ctx, y0),
         SettingsTab::Controls => controls_tab(ctx, y0),
+        // The five vanilla-only pages always open `VanillaSubScreen`;
+        // this arm only keeps the match exhaustive for a stale state.
+        tab => {
+            if let Some(page) = VanillaPage::of(tab) {
+                vanilla_opt_page_rows(ctx, page, y0);
+            }
+        }
     }
     ctx.clip_top = 0;
     ctx.band_top = i32::MAX;
@@ -2305,12 +2322,39 @@ fn settings_vanilla_sub(ctx: &mut Ctx, page: VanillaPage) {
         VanillaPage::Language => {
             language_locale_rows(ctx, y0);
         }
+        page => vanilla_opt_page_rows(ctx, page, y0),
     }
     ctx.clip_top = 0;
     ctx.band_top = i32::MAX;
 
     settings_scroller(ctx, list_top, scroll);
-    settings_vanilla_done(ctx);
+    match page {
+        VanillaPage::Telemetry => telemetry_footer(ctx),
+        // `fra.C()` replaces the default 200px `Done` with a centred
+        // `[link][Done]` pair of default-size (150×20) buttons, 8px apart.
+        VanillaPage::AccessibilitySettings => accessibility_footer(ctx),
+        _ => settings_vanilla_done(ctx),
+    }
+}
+
+/// `fra.C()` footer: `options.accessibility.link` opens the Mojang
+/// accessibility page; the second button is the usual `Done`.
+fn accessibility_footer(ctx: &mut Ctx) {
+    let footer_y = ctx.h - OPT_FOOTER_H + (OPT_FOOTER_H - OPT_H) / 2;
+    let pair_w = OPT_W * 2 + 8;
+    let x0 = ctx.w / 2 - pair_w / 2;
+    ctx.button_unchecked(
+        WidgetId::AccessibilityLink,
+        lr(x0, footer_y, OPT_W, OPT_H),
+        &tr(ctx.lang, "Accessibility Guide", "ユーザー補助ガイド"),
+        true,
+    );
+    ctx.button_unchecked(
+        WidgetId::SettingsDone,
+        lr(x0 + OPT_W + 8, footer_y, OPT_W, OPT_H),
+        &tr(ctx.lang, "Done", "完了"),
+        true,
+    );
 }
 
 /// Vanilla sub-screen footer: only the centred `Done`.
@@ -2324,6 +2368,159 @@ fn settings_vanilla_done(ctx: &mut Ctx) {
         label,
         true,
     );
+}
+
+/// The five vanilla options sub-screens' row tables, in the exact order
+/// each screen's `fgr` array lists them (`fri`/`frf`/`frb`/`fra`).
+
+/// `fri.m()` — `cmy.values()` toggles then `mainHand`.
+const SKIN_CUSTOMIZATION_OPTS: [VanillaOpt; 8] = [
+    VanillaOpt::SkinPart(0),
+    VanillaOpt::SkinPart(1),
+    VanillaOpt::SkinPart(2),
+    VanillaOpt::SkinPart(3),
+    VanillaOpt::SkinPart(4),
+    VanillaOpt::SkinPart(5),
+    VanillaOpt::SkinPart(6),
+    VanillaOpt::MainHand,
+];
+
+/// `frf.m()` — realms notifications then server listing; the optional
+/// `options.difficulty.online` row needs a dedicated server and stays
+/// hidden (vanilla disables it the same way when the option is absent).
+const ONLINE_OPTS: [VanillaOpt; 2] = [
+    VanillaOpt::RealmsNotifications,
+    VanillaOpt::AllowServerListing,
+];
+
+/// `frb.m()` — the 17 chat options in shipped order (`z()` focused
+/// height precedes `y()` unfocused).
+const CHAT_OPTS: [VanillaOpt; 17] = [
+    VanillaOpt::ChatVisibility,
+    VanillaOpt::ChatColors,
+    VanillaOpt::ChatLinks,
+    VanillaOpt::ChatLinksPrompt,
+    VanillaOpt::ChatOpacity,
+    VanillaOpt::TextBackgroundOpacity,
+    VanillaOpt::ChatScale,
+    VanillaOpt::ChatLineSpacing,
+    VanillaOpt::ChatDelay,
+    VanillaOpt::ChatWidth,
+    VanillaOpt::ChatHeightFocused,
+    VanillaOpt::ChatHeightUnfocused,
+    VanillaOpt::Narrator,
+    VanillaOpt::AutoSuggestCommands,
+    VanillaOpt::HideMatchedNames,
+    VanillaOpt::ReducedDebugInfo,
+    VanillaOpt::OnlyShowSecureChat,
+];
+
+/// `fra.m()` — the 25 accessibility options in shipped order.
+const ACCESSIBILITY_OPTS: [VanillaOpt; 25] = [
+    VanillaOpt::Narrator,
+    VanillaOpt::ShowSubtitles,
+    VanillaOpt::HighContrast,
+    VanillaOpt::AutoJump,
+    VanillaOpt::MenuBackgroundBlurriness,
+    VanillaOpt::TextBackgroundOpacity,
+    VanillaOpt::TextBackgroundOnly,
+    VanillaOpt::ChatOpacity,
+    VanillaOpt::ChatLineSpacing,
+    VanillaOpt::ChatDelay,
+    VanillaOpt::NotificationDisplayTime,
+    VanillaOpt::ViewBobbing,
+    VanillaOpt::ToggleCrouch,
+    VanillaOpt::ToggleSprint,
+    VanillaOpt::ScreenEffectScale,
+    VanillaOpt::FovEffectScale,
+    VanillaOpt::DarknessEffectScale,
+    VanillaOpt::DamageTiltStrength,
+    VanillaOpt::GlintSpeed,
+    VanillaOpt::GlintStrength,
+    VanillaOpt::HideLightningFlashes,
+    VanillaOpt::DarkMojangStudiosBackground,
+    VanillaOpt::PanoramaScrollSpeed,
+    VanillaOpt::HideSplashTexts,
+    VanillaOpt::NarratorHotkey,
+];
+
+/// Paint `opts` as vanilla `OptionsList` cells: sequential entries fill
+/// the two 150px columns row-major on the 25px pitch (`fjj.addSmall`).
+fn vanilla_opt_rows(ctx: &mut Ctx, y0: i32, opts: &[VanillaOpt]) {
+    for (index, &opt) in opts.iter().enumerate() {
+        let r = opt_rect(ctx.w, y0, (index / 2) as i32, (index % 2) as i32);
+        let caption = opt.caption(&ctx.state.settings, ctx.lang);
+        if opt.is_slider() {
+            let frac = opt.slider_frac(&ctx.state.settings).unwrap_or(0.0);
+            ctx.slider(WidgetId::VanillaOpt(opt), r, frac, &caption);
+        } else {
+            ctx.btn(WidgetId::VanillaOpt(opt), r, &caption);
+        }
+    }
+}
+
+/// `TelemetryInfoScreen` (`fsz`) body: the centred description text and
+/// the `[Privacy Statement | Give Feedback]` button row. The
+/// `telemetryOptInExtra` checkbox stays hidden — `extraTelemetryAvailable`
+/// is false for a client that collects no telemetry.
+fn telemetry_rows(ctx: &mut Ctx, y0: i32) {
+    let lang = ctx.lang;
+    let cx = ctx.w / 2;
+    let desc = tr(
+        lang,
+        "Collecting this data helps us improve Minecraft by guiding us in directions that are relevant to our players.\nYou can also send in additional feedback to help us keep improving Minecraft.",
+        "このデータの収集は、プレイヤーに関連する方向へMinecraftを改善する助けになります。\nMinecraftの改善を続けるため、追加のフィードバックを送ることもできます。",
+    );
+    let mut ty = y0;
+    for line in desc.lines() {
+        ctx.ctext(cx, ty, 1, pal::TEXT_DIM, line);
+        ty += 10;
+    }
+    let y = ty + 8;
+    ctx.btn(
+        WidgetId::TelemetryPrivacy,
+        lr(opt_col_x(ctx.w, 0), y, OPT_W, OPT_H),
+        &tr(lang, "Privacy Statement", "プライバシー声明"),
+    );
+    ctx.btn(
+        WidgetId::TelemetryFeedback,
+        lr(opt_col_x(ctx.w, 1), y, OPT_W, OPT_H),
+        &tr(lang, "Give Feedback", "フィードバックを送信"),
+    );
+}
+
+/// `fsz` footer: vanilla parks `[View My Data | Done]` in the footer
+/// band instead of the centred single `Done` the other sub-screens use.
+fn telemetry_footer(ctx: &mut Ctx) {
+    let footer_y = ctx.h - OPT_FOOTER_H + (OPT_FOOTER_H - OPT_H) / 2;
+    ctx.button_unchecked(
+        WidgetId::TelemetryShowData,
+        lr(opt_col_x(ctx.w, 0), footer_y, OPT_W, OPT_H),
+        &tr(ctx.lang, "View My Data", "データを見る"),
+        true,
+    );
+    ctx.button_unchecked(
+        WidgetId::SettingsDone,
+        lr(opt_col_x(ctx.w, 1), footer_y, OPT_W, OPT_H),
+        &tr(ctx.lang, "Done", "完了"),
+        true,
+    );
+}
+
+/// Row painter for the five vanilla options sub-screens; the four
+/// already-shipped pages keep their dedicated painters.
+fn vanilla_opt_page_rows(ctx: &mut Ctx, page: VanillaPage, y0: i32) {
+    match page {
+        VanillaPage::SkinCustomization => vanilla_opt_rows(ctx, y0, &SKIN_CUSTOMIZATION_OPTS),
+        VanillaPage::Online => vanilla_opt_rows(ctx, y0, &ONLINE_OPTS),
+        VanillaPage::ChatSettings => vanilla_opt_rows(ctx, y0, &CHAT_OPTS),
+        VanillaPage::AccessibilitySettings => vanilla_opt_rows(ctx, y0, &ACCESSIBILITY_OPTS),
+        VanillaPage::Telemetry => telemetry_rows(ctx, y0),
+        VanillaPage::Video
+        | VanillaPage::Audio
+        | VanillaPage::Controls
+        | VanillaPage::Language => {}
+    }
 }
 
 /// Megu extras footer: Megu's session actions flank the centred `Done`,
@@ -2414,120 +2611,88 @@ fn settings_footer(ctx: &mut Ctx) {
     );
 }
 
-/// Vanilla 1.21.1 `OptionsScreen`: `options.title`, the `FOV` slider, the
-/// authentic two-column grid of sub-screen buttons, and the footer band —
-/// vanilla's centred `Done` plus Megu's one `Megu Settings...` entry.
+/// Vanilla 1.21.1 `OptionsScreen` (`frg`): `options.title`, the
+/// `HeaderAndFooterLayout` 61px header carrying the title and the
+/// `[FOV | Online...]` row, the flush 2×5 `GridLayout` of sub-screen
+/// buttons in the contents band, and the 33px footer `Done`.
 ///
-/// The ten grid cells keep vanilla's own order — `Skin Customization...` /
-/// `Online...`, `Music & Sounds...` / `Video Settings...`, `Controls...` /
-/// `Language...`, `Chat Settings...` / `Resource Packs...`,
-/// `Accessibility Settings...` / `Telemetry...`. The four categories this
-/// client implements open their vanilla 1.21.1 sub-screen; the rest read
-/// as vanilla buttons whose sub-screen is not built yet. Every Megu-only
-/// setting lives behind the one `Megu Settings...` button.
+/// `frg.m()` parks `Online...` beside the FOV slider whenever the client
+/// has no local-world difficulty row (`l.r == null || !l.U()`); Megu is
+/// always a remote client, so the row is permanently `[FOV][Online...]`.
+/// Every grid category opens its vanilla 1.21.1 sub-screen; the last
+/// cell, `Credits & Attribution...` (`fnf`), has no Megu counterpart and
+/// stays inert.
 fn settings_vanilla_options(ctx: &mut Ctx) {
     let lang = ctx.lang;
     let cx = ctx.w / 2;
 
-    // `options.title` on the same 33px header band the sub-screens use.
+    // `flz(this, 61, 33)`: 61px header band, 33px footer band.
+    const HEADER_H: i32 = 61;
+    const CELL_W: i32 = 150;
+    const CELL_H: i32 = 20;
+    const GRID_PAD: i32 = 4; // `fly` layout settings `f(4).e(4)` padding
+    const TOP_ROW_W: i32 = CELL_W * 2 + 8; // fov + spacing + online
+
+    // The header's vertical layout (title + 8px gap + 20px row = 37px)
+    // is centred inside the 61px band; the title is a 9px line.
+    let header_top = (HEADER_H - (9 + 8 + CELL_H)) / 2;
     ctx.ctext(
         cx,
-        (OPT_HEADER_H - 8) / 2,
+        header_top,
         1,
         pal::TEXT,
         tr(lang, "Options", "オプション"),
     );
 
-    // Content sits between the header and footer bands; nothing here
-    // scrolls (the grid always fits — `active_menu_scroll_*` is inert in
-    // this mode).
-    let band_top = ctx.h - OPT_FOOTER_H;
-    let grid_x = cx - OPT_ROW_W / 2;
-    let col_x = |col: i32| grid_x + col * OPT_COL_ADVANCE;
-    let mut y = OPT_HEADER_H + 10;
-
-    // `Options.fov` — the slider vanilla parks at the top of the options
-    // screen, full row width, `30..=110` degrees.
+    // `[FOV][Online...]` — `fmd.e()` spacing 8, both default 150×20.
+    let row_x = cx - TOP_ROW_W / 2;
+    let row_y = header_top + 9 + 8;
     let fov = ctx.state.settings.fov_deg.clamp(30, 110);
     let fov_frac = (f32::from(fov - 30)) / 80.0;
     let fov_caption = opt_value(lang, "FOV", "視野角", fov);
-    if y + OPT_H <= band_top {
-        ctx.slider(
-            WidgetId::OptionsFov,
-            lr(grid_x, y, OPT_ROW_W, OPT_H),
-            fov_frac,
-            &fov_caption,
-        );
-    }
-    y += OPT_H + 10;
+    ctx.slider(
+        WidgetId::OptionsFov,
+        lr(row_x, row_y, CELL_W, CELL_H),
+        fov_frac,
+        &fov_caption,
+    );
+    ctx.tr_btn(
+        WidgetId::OptionsGridTab(SettingsTab::Online),
+        lr(row_x + CELL_W + 8, row_y, CELL_W, CELL_H),
+        "Online...",
+        "オンライン...",
+    );
 
-    // `150×20` cells on the row rectangle's own metrics, two per row. The
-    // reserved footer band stays armed so a short viewport drops whole
-    // cells instead of letting one slide under the footer chrome.
-    const GRID_GAP_Y: i32 = 8;
-    ctx.band_top = band_top;
-    let mut ry = y;
-    // `options.skinCustomisation` / `options.online` — sub-screens this
-    // client does not build yet, so they keep vanilla button chrome.
-    ctx.inert_button(
-        lr(col_x(0), ry, OPT_W, OPT_H),
-        tr(lang, "Skin Customization...", "スキンのカスタマイズ..."),
-    );
-    ctx.inert_button(
-        lr(col_x(1), ry, OPT_W, OPT_H),
-        tr(lang, "Online...", "オンライン..."),
-    );
-    ry += OPT_H + GRID_GAP_Y;
-    // `options.sounds` / `options.video`.
-    ctx.tr_btn(
-        WidgetId::OptionsGridTab(SettingsTab::Audio),
-        lr(col_x(0), ry, OPT_W, OPT_H),
-        "Music & Sounds...",
-        "音楽とサウンド...",
-    );
-    ctx.tr_btn(
-        WidgetId::OptionsGridTab(SettingsTab::Video),
-        lr(col_x(1), ry, OPT_W, OPT_H),
-        "Video Settings...",
-        "ビデオ設定...",
-    );
-    ry += OPT_H + GRID_GAP_Y;
-    // `options.controls` / `options.language`.
-    ctx.tr_btn(
-        WidgetId::OptionsGridTab(SettingsTab::Controls),
-        lr(col_x(0), ry, OPT_W, OPT_H),
-        "Controls...",
-        "操作設定...",
-    );
-    ctx.tr_btn(
-        WidgetId::OptionsGridTab(SettingsTab::Language),
-        lr(col_x(1), ry, OPT_W, OPT_H),
-        "Language...",
-        "言語...",
-    );
-    ry += OPT_H + GRID_GAP_Y;
-    // `options.chat` / `options.resourcepack` — the pack manager is this
-    // client's resource-pack screen.
-    ctx.inert_button(
-        lr(col_x(0), ry, OPT_W, OPT_H),
-        tr(lang, "Chat Settings...", "チャット設定..."),
-    );
-    ctx.tr_btn(
-        WidgetId::SettingsMods,
-        lr(col_x(1), ry, OPT_W, OPT_H),
-        "Resource Packs...",
-        "リソースパック...",
-    );
-    ry += OPT_H + GRID_GAP_Y;
-    // `options.accessibility` / `options.telemetry`.
-    ctx.inert_button(
-        lr(col_x(0), ry, OPT_W, OPT_H),
-        tr(lang, "Accessibility Settings...", "ユーザー補助..."),
-    );
-    ctx.inert_button(
-        lr(col_x(1), ry, OPT_W, OPT_H),
-        tr(lang, "Telemetry...", "テレメトリー..."),
-    );
+    // Contents band: the `fly` grid — two flush columns of 150×20 cells
+    // (spacing 0) in `frg`'s add order, padded 4px, centred horizontally
+    // and parked at `header + 30` like `flz`'s contents layout.
+    let grid_w = CELL_W * 2;
+    let grid_h = CELL_H * 5;
+    let grid_x = cx - grid_w / 2;
+    let grid_top = (HEADER_H + 30).min(ctx.h - OPT_FOOTER_H - grid_h - GRID_PAD * 2);
+    ctx.band_top = ctx.h - OPT_FOOTER_H;
+    let cell = |ctx: &mut Ctx, index: usize, id: Option<WidgetId>, en: &str, ja: &str| {
+        let r = lr(
+            grid_x + (index % 2) as i32 * CELL_W,
+            grid_top + GRID_PAD + (index / 2) as i32 * CELL_H,
+            CELL_W,
+            CELL_H,
+        );
+        match id {
+            Some(id) => ctx.tr_btn(id, r, en, ja),
+            None => ctx.inert_button(r, tr(ctx.lang, en, ja)),
+        }
+    };
+    cell(ctx, 0, Some(WidgetId::OptionsGridTab(SettingsTab::SkinCustomization)), "Skin Customization...", "スキンのカスタマイズ...");
+    cell(ctx, 1, Some(WidgetId::OptionsGridTab(SettingsTab::Audio)), "Music & Sounds...", "音楽とサウンド...");
+    cell(ctx, 2, Some(WidgetId::OptionsGridTab(SettingsTab::Video)), "Video Settings...", "ビデオ設定...");
+    cell(ctx, 3, Some(WidgetId::OptionsGridTab(SettingsTab::Controls)), "Controls...", "操作設定...");
+    cell(ctx, 4, Some(WidgetId::OptionsGridTab(SettingsTab::Language)), "Language...", "言語...");
+    cell(ctx, 5, Some(WidgetId::OptionsGridTab(SettingsTab::ChatSettings)), "Chat Settings...", "チャット設定...");
+    cell(ctx, 6, Some(WidgetId::SettingsMods), "Resource Packs...", "リソースパック...");
+    cell(ctx, 7, Some(WidgetId::OptionsGridTab(SettingsTab::AccessibilitySettings)), "Accessibility Settings...", "ユーザー補助...");
+    cell(ctx, 8, Some(WidgetId::OptionsGridTab(SettingsTab::Telemetry)), "Telemetry Data...", "テレメトリーデータ...");
+    cell(ctx, 9, None, "Credits & Attribution...", "クレジットと帰属...");
     ctx.band_top = i32::MAX;
 
     settings_grid_footer(ctx);
@@ -5261,16 +5426,23 @@ impl HudStackGeom {
         } else {
             0
         };
-        let pitch = vm::chat_line_height(vm::CHAT_LINE_SPACING_DEFAULT).max(1);
-        let visible_rows = vm::chat_visible_rows(
-            vm::chat_window_height(vm::CHAT_HEIGHT_SETTING_DEFAULT),
-            pitch,
-        )
+        // `Options.chatLineSpacing`/`chatHeight*`/`chatWidth` — the live
+        // `options.chat.*` values, focused height while the chat input is
+        // open (vanilla's `getHeight` picks by screen state).
+        let van = &state.settings.vanilla;
+        let chat_height = if state.hud.chat_input.open {
+            van.chat_height_focused
+        } else {
+            van.chat_height_unfocused
+        };
+        let pitch = vm::chat_line_height(van.chat_line_spacing as f32).max(1);
+        let visible_rows =
+            vm::chat_visible_rows(vm::chat_window_height(chat_height as f32), pitch)
         .saturating_sub(usize::from(scroll_locked));
         // The window is 320 px wide by setting; a viewport narrower than that
         // clips the budget to the same 6 px right margin the rows have always
         // had, because the GUI cannot paint past `w`.
-        let window_px = vm::chat_window_width(vm::CHAT_WIDTH_SETTING_DEFAULT)
+        let window_px = vm::chat_window_width(van.chat_width as f32)
             .min(w - 14)
             .max(0) as usize;
         let mut chat_top = i32::MAX;
@@ -6311,21 +6483,27 @@ fn hud_lower_stack(ctx: &mut Ctx, hud: &HudState, stack: &HudStackGeom) {
     if let Some((label, r)) = &stack.conflict {
         ctx.btn(WidgetId::CraftConflictNext, *r, label);
     }
+    // `textBackgroundOpacity` scales the chat-row background and
+    // `chatOpacity` (whose usable floor is 10% — `v * 0.9 + 0.1`) scales
+    // the text alpha, matching `ChatComponent`'s own math.
+    let van = &ctx.state.settings.vanilla;
+    let chat_bg = UiColor::rgba(
+        0,
+        0,
+        0,
+        (110.0 * van.text_background_opacity.clamp(0.0, 1.0)) as u8,
+    );
+    let chat_fg =
+        pal::TEXT.with_alpha(((van.chat_opacity * 0.9 + 0.1).clamp(0.0, 1.0) * 255.0) as u8);
     for (text, y, tw, badge) in &stack.chat_rows {
-        ctx.fill(
-            2,
-            y - 1,
-            tw + 6,
-            stack.chat_pitch,
-            UiColor::rgba(0, 0, 0, 110),
-        );
+        ctx.fill(2, y - 1, tw + 6, stack.chat_pitch, chat_bg);
         // Vanilla `MessageSignature` trust badge: a subtle 2px left bar
         // on every wrapped row of the line (Secure green, Modified
         // yellow, NotSecure gray; System lines carry no bar).
         if let Some(color) = (*badge).and_then(chat_badge_color) {
             ctx.fill(2, y - 1, 2, stack.chat_pitch, color);
         }
-        ctx.text(4, *y, 1, pal::TEXT, text);
+        ctx.text(4, *y, 1, chat_fg, text);
     }
     if let Some((badge, y, bw)) = &stack.chat_badge {
         ctx.fill(2, y - 1, bw + 2, 10, UiColor::rgba(0, 0, 0, 110));
@@ -9541,5 +9719,83 @@ mod tests {
             UiCommand::FillRect { rect, color, .. }
                 if rect.w == 2 && rect.x == 2 && *color == pal::ACCENT
         )));
+    }
+
+    /// The five vanilla sub-screens' row tables must list their options
+    /// in the shipped order — `fri.m()` (`cmy.values()` then main
+    /// hand), `frf.m()` (`T`,`U` then the gated difficulty row),
+    /// `frb.m()` and `fra.m()` getter sequences.
+    #[test]
+    fn vanilla_sub_screen_option_order_matches_jar() {
+        use crate::vanilla_options::VanillaOpt as V;
+        assert_eq!(
+            SKIN_CUSTOMIZATION_OPTS.as_slice(),
+            &[
+                V::SkinPart(0),
+                V::SkinPart(1),
+                V::SkinPart(2),
+                V::SkinPart(3),
+                V::SkinPart(4),
+                V::SkinPart(5),
+                V::SkinPart(6),
+                V::MainHand,
+            ]
+        );
+        assert_eq!(
+            ONLINE_OPTS.as_slice(),
+            &[V::RealmsNotifications, V::AllowServerListing]
+        );
+        assert_eq!(
+            CHAT_OPTS.as_slice(),
+            &[
+                V::ChatVisibility,
+                V::ChatColors,
+                V::ChatLinks,
+                V::ChatLinksPrompt,
+                V::ChatOpacity,
+                V::TextBackgroundOpacity,
+                V::ChatScale,
+                V::ChatLineSpacing,
+                V::ChatDelay,
+                V::ChatWidth,
+                V::ChatHeightFocused,
+                V::ChatHeightUnfocused,
+                V::Narrator,
+                V::AutoSuggestCommands,
+                V::HideMatchedNames,
+                V::ReducedDebugInfo,
+                V::OnlyShowSecureChat,
+            ]
+        );
+        assert_eq!(
+            ACCESSIBILITY_OPTS.as_slice(),
+            &[
+                V::Narrator,
+                V::ShowSubtitles,
+                V::HighContrast,
+                V::AutoJump,
+                V::MenuBackgroundBlurriness,
+                V::TextBackgroundOpacity,
+                V::TextBackgroundOnly,
+                V::ChatOpacity,
+                V::ChatLineSpacing,
+                V::ChatDelay,
+                V::NotificationDisplayTime,
+                V::ViewBobbing,
+                V::ToggleCrouch,
+                V::ToggleSprint,
+                V::ScreenEffectScale,
+                V::FovEffectScale,
+                V::DarknessEffectScale,
+                V::DamageTiltStrength,
+                V::GlintSpeed,
+                V::GlintStrength,
+                V::HideLightningFlashes,
+                V::DarkMojangStudiosBackground,
+                V::PanoramaScrollSpeed,
+                V::HideSplashTexts,
+                V::NarratorHotkey,
+            ]
+        );
     }
 }
