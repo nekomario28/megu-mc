@@ -83,6 +83,11 @@ pub(crate) fn build_registry_data_payloads<'a>(
                 nbt::registry_json_to_nbt(json).map_err(|err| format!("{file}: {err}"))?;
             if kind == "worldgen/biome" {
                 // Biome's network codec carries only the climate and effects.
+                // A reference payload already has that shape, so the merge in
+                // `play_protocol::merge_registry_overlays` drops these fields
+                // again for every entry vanilla defined; this list is what a
+                // pack-added biome has, because no reference shape exists for
+                // an entry the official stream never carried.
                 if let nbt::Tag::Compound(fields) = &mut tag {
                     for field in [
                         "carvers",
@@ -333,6 +338,89 @@ fn registry_data_sends_biome_climate_and_effects() {
         ["downfall", "effects", "has_precipitation", "temperature"]
     );
     assert!(input.is_empty());
+}
+
+#[test]
+fn registry_overlay_entry_keeps_the_reference_nbt_types() {
+    // The shape vanilla's dimension_type codec writes: `ambient_light` is
+    // `Codec.FLOAT` (TAG_Float), `fixed_time` is `Codec.LONG` (TAG_Long), and
+    // the packet is the reference the pack overlay has to reproduce.
+    let reference_tag = nbt::Tag::Compound(BTreeMap::from([
+        (
+            nbt::NbtString::text("ambient_light"),
+            nbt::Tag::Float(0.1f32.to_bits()),
+        ),
+        (nbt::NbtString::text("fixed_time"), nbt::Tag::Long(18_000)),
+        (nbt::NbtString::text("has_skylight"), nbt::Tag::Byte(1)),
+    ]));
+    let mut reference = vec![1];
+    reference.extend(nbt::write_network_nbt(&reference_tag).unwrap());
+    // The pack JSON carries the same values and no types at all: `0.1` is a
+    // JSON fraction (a double literal to `RegistryJson`) and `18000` an integer
+    // literal — neither is the codec's tag.
+    let overlay_json = br#"{"ambient_light":0.1,"fixed_time":18000,"has_skylight":true,"carvers":"minecraft:nether_carvers"}"#;
+    let overlay_tag = nbt::registry_json_to_nbt(overlay_json).unwrap();
+    let mut overlay = vec![1];
+    overlay.extend(nbt::write_network_nbt(&overlay_tag).unwrap());
+
+    let merged = overlay_registry_entry(&reference, &overlay).expect("both payloads decode");
+    assert_eq!(
+        merged, reference,
+        "the reference tag types and field set survive an unchanged overlay"
+    );
+
+    // A changed value keeps the reference's tag and takes the overlay's value.
+    let changed =
+        nbt::registry_json_to_nbt(br#"{"ambient_light":0.25,"fixed_time":6000}"#).unwrap();
+    let mut changed_wire = vec![1];
+    changed_wire.extend(nbt::write_network_nbt(&changed).unwrap());
+    let merged = overlay_registry_entry(&reference, &changed_wire).expect("both payloads decode");
+    let mut input = &merged[1..];
+    let tag = nbt::read_network_nbt(&mut input).unwrap();
+    assert_eq!(
+        tag.get("ambient_light"),
+        Some(&nbt::Tag::Float(0.25f32.to_bits())),
+        "a float field stays a float"
+    );
+    assert_eq!(
+        tag.get("fixed_time"),
+        Some(&nbt::Tag::Long(6_000)),
+        "a long field stays a long"
+    );
+    assert_eq!(
+        tag.get("has_skylight"),
+        Some(&nbt::Tag::Byte(1)),
+        "a field the overlay omits keeps its reference value"
+    );
+}
+
+#[test]
+fn registry_overlay_replays_the_vanilla_capture_byte_identically() {
+    // The vanilla pack is the same data the official server loaded, so merging
+    // it over the captured stream must not move a byte: any difference is the
+    // overlay re-encode disagreeing with the vanilla codec's NBT form.
+    let _guard = world_guard();
+    let Some(mut config) = captured_config_packets() else {
+        return; // the blob is absent in data-less builds
+    };
+    let overlays = load_registry_overlays(std::path::Path::new(DATAPACK_DIRECTORY))
+        .expect("the vanilla datapack supplies every synced registry");
+    let baseline = config.clone();
+    merge_registry_overlays(&mut config, &overlays).expect("the vanilla pack merges");
+    for ((id, before), (_, after)) in baseline.iter().zip(&config) {
+        if *id == CONFIG_S2C_REGISTRY_DATA_767 {
+            assert_eq!(
+                before, after,
+                "0x07 payload moved when the vanilla pack was merged"
+            );
+        }
+    }
+    assert!(
+        baseline
+            .iter()
+            .any(|(id, _)| *id == CONFIG_S2C_REGISTRY_DATA_767),
+        "the capture must carry registry_data packets"
+    );
 }
 
 #[test]

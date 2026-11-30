@@ -6757,6 +6757,96 @@ fn registry_wire_entries(mut input: &[u8]) -> Option<Vec<(&str, &[u8])>> {
     input.is_empty().then_some(entries)
 }
 
+/// One registry entry payload (`[has-data][network NBT]`) re-encoded against
+/// the reference payload the official server sent for the same registry entry.
+///
+/// Vanilla packs a synced registry with each element's codec bound to `NbtOps`
+/// (`RegistrySynchronization.packRegistry`), so a field's NBT tag *is* the
+/// codec's type — `Codec.FLOAT` writes TAG_Float (`ambient_light`,
+/// `temperature`, `downfall`, `particle.probability`), `Codec.LONG` writes
+/// TAG_Long (`fixed_time`) — and a JSON key the codec never declares is
+/// ignored. A datapack JSON object carries no types at all: `RegistryJson`
+/// has to guess from the literal, which writes a synced `0.95` as TAG_Double
+/// and `18000` as TAG_Int. The reference payload is the type oracle, so every
+/// field it declares keeps the reference tag and takes only its value from the
+/// overlay, and an overlay field the reference does not declare is dropped
+/// exactly as the codec would ignore it. A field the overlay omits keeps the
+/// reference value: an entry a pack did not touch is then the reference byte
+/// for byte, and a pack cannot unset a codec-optional field vanilla's own entry
+/// carried. Entries the reference does not define
+/// (a pack's own registry additions) keep the builder's JSON shape, which is
+/// the only shape available for them.
+fn overlay_registry_entry(reference: &[u8], overlay: &[u8]) -> Option<Vec<u8>> {
+    let (Some((&1, reference_body)), Some((&1, overlay_body))) =
+        (reference.split_first(), overlay.split_first())
+    else {
+        // One side carries no payload: there is no reference shape to inherit.
+        return Some(overlay.to_vec());
+    };
+    let mut input = reference_body;
+    let reference_tag = nbt::read_network_nbt(&mut input).ok()?;
+    let mut input = overlay_body;
+    let overlay_tag = nbt::read_network_nbt(&mut input).ok()?;
+    let merged = overlay_onto_reference(&reference_tag, &overlay_tag);
+    if merged == reference_tag {
+        // Nothing a pack changed: keep the reference bytes, order included.
+        return Some(reference.to_vec());
+    }
+    let mut out = vec![1];
+    out.extend(nbt::write_network_nbt(&merged).ok()?);
+    Some(out)
+}
+
+/// The numeric value of any NBT number, so a field keeps the reference's tag
+/// and takes the overlay's value.
+fn nbt_number(value: &nbt::Tag) -> Option<f64> {
+    match value {
+        nbt::Tag::Byte(v) => Some(f64::from(*v)),
+        nbt::Tag::Short(v) => Some(f64::from(*v)),
+        nbt::Tag::Int(v) => Some(f64::from(*v)),
+        nbt::Tag::Long(v) => Some(*v as f64),
+        nbt::Tag::Float(v) => Some(f64::from(f32::from_bits(*v))),
+        nbt::Tag::Double(v) => Some(f64::from_bits(*v)),
+        _ => None,
+    }
+}
+
+/// `overlay`'s values carried in `reference`'s NBT types.
+fn overlay_onto_reference(reference: &nbt::Tag, overlay: &nbt::Tag) -> nbt::Tag {
+    if let (nbt::Tag::Compound(base), nbt::Tag::Compound(over)) = (reference, overlay) {
+        let mut out = base.clone();
+        for (key, value) in over {
+            if let Some(existing) = base.get(key) {
+                out.insert(key.clone(), overlay_onto_reference(existing, value));
+            }
+        }
+        return nbt::Tag::Compound(out);
+    }
+    if let (nbt::Tag::List(kind, base), nbt::Tag::List(over_kind, over)) = (reference, overlay) {
+        if kind == over_kind && base.len() == over.len() {
+            return nbt::Tag::List(
+                *kind,
+                base.iter()
+                    .zip(over)
+                    .map(|(existing, value)| overlay_onto_reference(existing, value))
+                    .collect(),
+            );
+        }
+    }
+    let Some(number) = nbt_number(overlay) else {
+        return overlay.clone();
+    };
+    match reference {
+        nbt::Tag::Byte(_) => nbt::Tag::Byte(number as i8),
+        nbt::Tag::Short(_) => nbt::Tag::Short(number as i16),
+        nbt::Tag::Int(_) => nbt::Tag::Int(number as i32),
+        nbt::Tag::Long(_) => nbt::Tag::Long(number as i64),
+        nbt::Tag::Float(_) => nbt::Tag::Float((number as f32).to_bits()),
+        nbt::Tag::Double(_) => nbt::Tag::Double(number.to_bits()),
+        _ => overlay.clone(),
+    }
+}
+
 fn merge_registry_overlays(config: &mut [(i64, Vec<u8>)], overlays: &[Vec<u8>]) -> Option<()> {
     let mut pending = HashMap::new();
     for payload in overlays {
@@ -6771,10 +6861,20 @@ fn merge_registry_overlays(config: &mut [(i64, Vec<u8>)], overlays: &[Vec<u8>]) 
             continue;
         };
         let mut overrides: HashMap<_, _> = entries.iter().copied().collect();
-        let mut ordered = registry_wire_entries(body)?;
+        let mut ordered: Vec<(&str, Vec<u8>)> = registry_wire_entries(body)?
+            .into_iter()
+            .map(|(id, payload)| (id, payload.to_vec()))
+            .collect();
         for (id, payload) in &mut ordered {
             if let Some(replacement) = overrides.remove(id) {
-                *payload = replacement;
+                let Some(merged) = overlay_registry_entry(payload.as_slice(), replacement) else {
+                    eprintln!(
+                        "[spine] registry overlay for {name}/{} does not decode against the reference payload",
+                        *id
+                    );
+                    return None;
+                };
+                *payload = merged;
             }
         }
         // Keep baseline numeric IDs stable for Update Tags, chunk biome IDs and
@@ -6782,14 +6882,15 @@ fn merge_registry_overlays(config: &mut [(i64, Vec<u8>)], overlays: &[Vec<u8>]) 
         ordered.extend(
             entries
                 .into_iter()
-                .filter(|(id, _)| overrides.contains_key(id)),
+                .filter(|(id, _)| overrides.contains_key(id))
+                .map(|(id, payload)| (id, payload.to_vec())),
         );
         let mut merged = vec![0x07];
         write_str(&mut merged, name);
         write_varint(&mut merged, ordered.len() as i64);
         for (id, payload) in ordered {
             write_str(&mut merged, id);
-            merged.extend_from_slice(payload);
+            merged.extend_from_slice(&payload);
         }
         replacements.push((index, merged));
     }
@@ -6942,7 +7043,15 @@ fn load_config_packets() -> Vec<(i64, Vec<u8>)> {
         Some(config) => config,
         None if !std::path::Path::new("config_packets.bin").exists() => {
             match synthesize_vanilla_config_packets() {
-                Ok(config) => config,
+                Ok(config) => {
+                    // No reference payloads exist on this path, so each entry's
+                    // numeric NBT tags follow the pack JSON literal instead of
+                    // the vanilla codec type. Say so rather than look vanilla.
+                    eprintln!(
+                        "[spine] configuration stream synthesised from the datapack (no reference registry payloads): numeric registry fields carry the JSON literal's NBT type, not the vanilla codec type"
+                    );
+                    config
+                }
                 Err(error) => {
                     eprintln!(
                         "[spine] missing config_packets.bin and no complete vanilla datapack stream: {error}. {}",
