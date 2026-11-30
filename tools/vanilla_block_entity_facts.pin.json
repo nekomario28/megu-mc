@@ -1,0 +1,11 @@
+{
+  "artifact": "assets/block_entity_facts_1211.json",
+  "artifact_bytes": 56700,
+  "artifact_sha256": "3c93eeb1aab3726502576a0a1bf820f963646ac389930d22e7f9a3dbf1af18d9",
+  "extractor": "tools/block_entity_facts_from_jar.py",
+  "extractor_version": 1,
+  "format": 1,
+  "jar_sha1": "59353fb40c36d304f2035d51e7d6e6baa98dc05c",
+  "minecraft": "1.21.1",
+  "note": "Digests only: the generated artifact itself is a local output that .gitignore keeps out of the index, the same as every other assets/**/*_1211* table. tools/block_entity_facts_from_jar.py --write regenerates both files from the pinned jar."
+}
