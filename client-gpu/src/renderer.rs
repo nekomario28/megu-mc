@@ -21502,7 +21502,6 @@ impl GpuRenderer {
                 gpu.prepare_stages(&self.ctx.device, target.format, &map_stages);
             }
         }
-        let depth_view = self.depth_view.as_ref().expect("depth ensured");
         let depth_store = self.depth_store_op();
         if depth_store == wgpu::StoreOp::Discard {
             self.tbdr_depth_discards += 1;
@@ -21512,6 +21511,7 @@ impl GpuRenderer {
         // inside it). The draw itself lands right after the sky dome so
         // it composites onto the same depth-1.0 sky pixels.
         let stellar_draw = self.prepare_stellar_sky_frame(target);
+        let depth_view = self.depth_view.as_ref().expect("depth ensured");
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("composed-world"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {

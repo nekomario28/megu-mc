@@ -11316,7 +11316,7 @@ impl GpuApp {
         // `None` (no resident chunk) fails closed to warm/`0`.
         active.renderer.set_world_env_cold_biome(live_cold_biome_amount(
             live,
-            camera_position.map(f64::from),
+            Some(camera_position.map(f64::from)),
         ));
         // `ItemInHandRenderer`/`LevelRenderer` glint uniforms: vanilla has
         // no speed/strength settings, so the pinned defaults are the live

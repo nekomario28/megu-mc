@@ -13322,8 +13322,8 @@ mod vanilla_command_feedback_tests {
         );
         let score_packet = packet_until(&mut rx, 0x61, objective);
         let (owner, used) = packet_string(&score_packet, 0);
-        let (obj, used) = packet_string(&score_packet, used);
-        let mut cursor = &score_packet[used..];
+        let (obj, obj_used) = packet_string(&score_packet, used);
+        let mut cursor = &score_packet[used + obj_used..];
         let value = read_varint(&mut cursor).expect("score value");
         assert_eq!(owner, "lv19probe");
         assert_eq!(obj, objective);
