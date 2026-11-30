@@ -22,10 +22,11 @@ Two halves, split the way `.gitignore` splits the tree:
 
 Two pinned jars, split by what the extractor reads: the client jar for the
 visual/resource tier (`graphics_facts`, `world_facts`) and the bundler server jar
-for the live-registry tier (`behaviour_facts`, `block_entity_facts`, whose oracles
-boot the server's `Bootstrap` and read `BlockStateBase`/`Item`/`BlockEntityType`
-objects). A server-tier extractor takes no `--mappings`: it resolves names through
-the jar's own registries, not through obfuscated class names.
+for the live-registry tier (`behaviour_facts`, `block_entity_facts`,
+`villager_type_facts`, whose oracles boot the server's `Bootstrap` and read
+`BlockStateBase`/`Item`/`BlockEntityType`/`VillagerType` objects). A server-tier
+extractor takes no `--mappings`: it resolves names through the jar's own
+registries, not through obfuscated class names.
 
 Modes:
 
@@ -180,6 +181,19 @@ REGISTRY = (
           artifact='assets/block_entity_facts_1211.json',
           pin='tools/vanilla_block_entity_facts.pin.json',
           requires=(REFERENCE_BLOCKS,),
+          depends_on=(),
+          jar=SERVER_JAR,
+          mappings=False),
+    # `VillagerData` carries two registry ids (villager type and profession) and
+    # the type `VillagerType.byBiome` answers at a spawn position. Vanilla owns
+    # all three in `VillagerType`'s static biome map plus both registries'
+    # bootstrap order, so the jar's live objects are the only source; nothing
+    # else fixes those ids.
+    Entry(id='villager_type_facts',
+          extractor='tools/villager_type_facts.py',
+          artifact='assets/villager_type_facts_1211.json',
+          pin='tools/villager_type_facts.pin.json',
+          requires=(),
           depends_on=(),
           jar=SERVER_JAR,
           mappings=False),

@@ -924,6 +924,49 @@ class ThisTree(unittest.TestCase):
         self.assertEqual(pin['extractor_version'],
                          prepare.extractor_version(ROOT, row))
 
+    def test_villager_type_facts_is_a_server_jar_tier(self):
+        """The villager table's extractor reads the jar's live `VillagerType`.
+
+        `VillagerData` carries two registry ids and the biome -> type map is
+        `VillagerType`'s static one, so the artifact is recorded against the
+        server jar with no mappings input and no reference table: the jar's own
+        objects answer every row.
+        """
+        rows = [row for row in prepare.REGISTRY if row.id == 'villager_type_facts']
+        self.assertEqual(len(rows), 1, 'register villager_type_facts exactly once')
+        row = rows[0]
+        self.assertEqual(row.extractor, 'tools/villager_type_facts.py')
+        self.assertEqual(row.artifact, 'assets/villager_type_facts_1211.json')
+        self.assertEqual(row.pin, 'tools/villager_type_facts.pin.json')
+        self.assertEqual(row.requires, ())
+        self.assertEqual(row.jar, prepare.SERVER_JAR)
+        self.assertFalse(row.mappings)
+        pin = json.loads((ROOT / row.pin).read_text())
+        self.assertEqual(pin['artifact'], row.artifact)
+        self.assertEqual(pin['jar_sha1'], prepare.SERVER_JAR_SHA1)
+        self.assertNotIn('mappings_sha256', pin,
+                         'a live-registry pin has no mappings to record')
+        self.assertEqual(pin['extractor'], row.extractor)
+        self.assertEqual(pin['extractor_version'],
+                         prepare.extractor_version(ROOT, row))
+
+    def test_villager_type_facts_extractor_stages_the_oracle_it_names(self):
+        """The oracle is a separate source file; a typo would only fail with the jar.
+
+        Neither the pinned jar nor the artifact is available in a clean-room
+        checkout, so the pin check above cannot notice a missing oracle path.
+        The extractor's own recorded oracle and main class are checked here.
+        """
+        source = ROOT / 'tools/villager_type_facts.py'
+        self.assertTrue(source.is_file())
+        text = source.read_text()
+        oracle = 'tools/villager-type-facts-oracle/VillagerTypeFactsOracle.java'
+        self.assertIn(oracle, text)
+        self.assertTrue((ROOT / oracle).is_file(),
+                        'the oracle the extractor names is in this tree')
+        self.assertIn('dev.megu.tools.VillagerTypeFactsOracle', text)
+        self.assertIn("EXTRACTOR_VERSION = 1", text)
+
     def test_verify_agrees_with_the_tracked_pin_files(self):
         _, report = self.verify()
         for row in report['artifacts']:

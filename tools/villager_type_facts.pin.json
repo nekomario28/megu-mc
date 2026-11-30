@@ -1,0 +1,11 @@
+{
+  "artifact": "assets/villager_type_facts_1211.json",
+  "artifact_bytes": 2511,
+  "artifact_sha256": "2b3794230c47631aa1ae1b940c8c71b26c8ecbda6bfb066b6b961e711f0426f1",
+  "extractor": "tools/villager_type_facts.py",
+  "extractor_version": 1,
+  "format": 1,
+  "jar_sha1": "59353fb40c36d304f2035d51e7d6e6baa98dc05c",
+  "minecraft": "1.21.1",
+  "note": "Digests only: the generated artifact itself is a local output that .gitignore keeps out of the index, the same as every other assets/**/*_1211* table. tools/villager_type_facts.py --verify regenerates from the pinned jar and fails when either the artifact or this manifest no longer matches the generator."
+}
