@@ -99,6 +99,7 @@ fn buried_valuables_never_reach_the_wire_and_visible_ones_do() {
     let _g = crate::worldgen::lock_gen_for_tests();
     assert!(worldgen::init(0, crate::name_to_state));
     assert!(worldgen::init_dim(DimId::Nether, 0, crate::name_to_state));
+    ac_test_set_anti_xray(Some(true));
     assert!(anti_xray_enabled());
     let reg = breg().unwrap();
     for (dim, chunks) in [
@@ -423,6 +424,7 @@ fn buried_block_entity_nbt_is_suppressed_until_exposed() {
     let _guard = WORLD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _g = crate::worldgen::lock_gen_for_tests();
     assert!(worldgen::init(0, crate::name_to_state));
+    ac_test_set_anti_xray(Some(true));
     assert!(anti_xray_enabled());
 
     let stone = name_to_state("stone").unwrap();
@@ -663,6 +665,7 @@ fn underground_occlusion_masks_caves_and_stronghold_sections_for_surface_player(
     let _guard = WORLD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _g = crate::worldgen::lock_gen_for_tests();
     assert!(worldgen::init(0, crate::name_to_state));
+    ac_test_set_anti_xray(Some(true));
     assert!(anti_xray_enabled());
     ac_test_set_underground_occlusion(Some(true));
 

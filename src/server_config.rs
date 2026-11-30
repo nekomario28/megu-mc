@@ -35,12 +35,12 @@ const SERVER_CONFIG_DEFAULT_FILE: &str = r#"# megu settings. Every key is option
 [anticheat]
 # Enable or disable movement, fall-damage and placement checks (creative/spectator and ops are skipped by default).
 enabled = true
-# Hide buried ores (vanilla + #c:ores / #forge:ores), chests and buried block-entity NBT from x-ray clients and mods.
-antixray = true
-# Hide whole deep sections (caves, mineshafts, strongholds) as solid rock until a player descends; needs antixray.
-hide_underground = true
-# Hide light from sealed underground caves (gamma/fullbright can't be blocked by a server).
-antifullbright = true
+# Opt-in (off = vanilla wire data): hide buried ores (vanilla + #c:ores / #forge:ores), chests and buried block-entity NBT from x-ray clients and mods.
+antixray = false
+# Opt-in: hide whole deep sections (caves, mineshafts, strongholds) as solid rock until a player descends; needs antixray.
+hide_underground = false
+# Opt-in: hide light from sealed underground caves (gamma/fullbright can't be blocked by a server).
+antifullbright = false
 # Set true to check operators too (creative and spectator players are never checked).
 check_ops = false
 "#;

@@ -76,9 +76,12 @@ impl Default for AcConfig {
             alerts: true,
             exempt: Vec::new(),
             check_ops: false,
-            anti_xray: true,
-            anti_fullbright: true,
-            hide_underground: true,
+            // Off by default: both rewrite the blocks and light a vanilla
+            // server sends, so the vanilla-parity default leaves them to the
+            // server or LAN host to opt into.
+            anti_xray: false,
+            anti_fullbright: false,
+            hide_underground: false,
             notes: Vec::new(),
         }
     }
@@ -281,15 +284,15 @@ fn ac_unbooted_default() -> AcConfig {
         },
         anti_xray: std::env::var("MEGU_ANTI_XRAY")
             .map(|v| ac_env_bool(&v))
-            .unwrap_or(true),
+            .unwrap_or(false),
         anti_fullbright: std::env::var("MEGU_ANTI_FULLBRIGHT")
             .map(|v| ac_env_bool(&v))
-            .unwrap_or(!cfg!(test)),
+            .unwrap_or(false),
         // Same fixture rule as anti-fullbright: tests keep byte-identical chunks
         // unless a fixture opts the occlusion in explicitly.
         hide_underground: std::env::var("MEGU_ANTI_XRAY_UNDERGROUND")
             .map(|v| ac_env_bool(&v))
-            .unwrap_or(!cfg!(test)),
+            .unwrap_or(false),
         ..AcConfig::default()
     }
 }
@@ -2481,8 +2484,9 @@ mod anticheat_unit_tests {
                 d.check_ops,
                 d.alerts
             ),
-            (AcPreset::Standard, true, true, false, true)
+            (AcPreset::Standard, false, false, false, true)
         );
+        assert!(!d.hide_underground, "anti-xray family defaults off");
         let c = cfg(
             "[anticheat]\nantixray = false\nantifullbright = false\ncheck_ops = true\n",
             &[],
@@ -2522,7 +2526,12 @@ mod anticheat_unit_tests {
         }
         // A wrong type is reported, not fatal.
         let c = cfg("[anticheat]\nantixray = \"yes\"\n", &[]);
-        assert!(c.anti_xray && c.notes.len() == 1, "{:?}", c.notes);
+        assert!(!c.anti_xray && c.notes.len() == 1, "{:?}", c.notes);
+        let c = cfg(
+            "[anticheat]\nantixray = true\nantifullbright = true\nhide_underground = true\n",
+            &[],
+        );
+        assert!(c.anti_xray && c.anti_fullbright && c.hide_underground);
         // The environment wins: on/off and the old preset names.
         let env = [
             ("MEGU_ANTICHEAT", "off"),
