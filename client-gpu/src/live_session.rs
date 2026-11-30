@@ -792,39 +792,10 @@ pub struct AssetDiscovery {
 }
 
 /// The `client_information` fields beyond view distance that the vanilla
-/// options sub-screens own (`fri`/`frf`/`frb`/`fra`): chat visibility and
-/// colors, the `cmy` model-part bitmask, `btg` main hand, and the
-/// server-listing flag. `language` is the `options.locale`-style tag.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ClientInformationOptions {
-    /// Locale tag sent as the packet's first string (`en_us`, `ja_jp`).
-    pub language: String,
-    /// `cmv` chat visibility: `0` shown, `1` commands only, `2` hidden.
-    pub chat_visibility: i32,
-    /// `options.chat.color`.
-    pub chat_colors: bool,
-    /// `Options.ax()` model-part bitmask (`cmy` `1 << ordinal`).
-    pub skin_parts: u8,
-    /// `btg` main hand: `0` left, `1` right.
-    pub main_hand: i32,
-    /// `options.allowServerListing`.
-    pub allow_server_listings: bool,
-}
-
-impl Default for ClientInformationOptions {
-    /// The values vanilla ships and the configuration-phase packet has
-    /// always announced.
-    fn default() -> Self {
-        Self {
-            language: "en_us".to_string(),
-            chat_visibility: 0,
-            chat_colors: true,
-            skin_parts: 0x7f,
-            main_hand: 1,
-            allow_server_listings: true,
-        }
-    }
-}
+/// options sub-screens own — defined on the wire side
+/// (`megu_client::protocol`) so the configuration-phase packet and the
+/// play-phase re-announce share one source of truth.
+pub use megu_client::protocol::ClientInformationOptions;
 
 pub(crate) enum WorkerCommand {
     Movement {
@@ -4346,6 +4317,7 @@ impl LiveSession {
             None,
             None,
             CONNECT_VIEW_DISTANCE,
+            ClientInformationOptions::default(),
         )
     }
 
@@ -4371,6 +4343,7 @@ impl LiveSession {
         access_token: Option<SecretString>,
         account_uuid: Option<String>,
         view_distance: i8,
+        client_information: ClientInformationOptions,
     ) -> Self {
         let auth = OnlineAuthOptions {
             access_token: access_token
@@ -4396,11 +4369,17 @@ impl LiveSession {
                 tx,
                 rx,
                 view_distance,
+                client_information,
             )
         });
         let mut session =
             Self::with_channels_and_sink(incoming, outgoing, AudioSinkKind::Auto, paths);
         session.client_view_distance = view_distance;
+        // The configuration-phase packet already announced these exact
+        // values (vanilla's login-finished `client_information`), so the
+        // session's dedup baseline matches what the server heard — no
+        // redundant play-phase re-announce on `Connected`.
+        session.client_information_options = client_information;
         session.adopt_installed_item_use_facts();
         session.adopt_installed_firework_facts();
         session
@@ -13903,6 +13882,7 @@ fn run_worker(
     tx: SyncSender<WorkerMessage>,
     rx: Receiver<WorkerCommand>,
     view_distance: i8,
+    client_information: ClientInformationOptions,
 ) {
     let result = run_connection(
         &host,
@@ -13914,6 +13894,7 @@ fn run_worker(
         &tx,
         rx,
         view_distance,
+        client_information,
     );
     if let Err(error) = result {
         let _ = tx.send(WorkerMessage::Closed(error));
@@ -13965,9 +13946,10 @@ fn run_connection(
     tx: &SyncSender<WorkerMessage>,
     rx: Receiver<WorkerCommand>,
     view_distance: i8,
+    client_information: ClientInformationOptions,
 ) -> Result<(), String> {
     let protocol = megu_client::cli::parse_mc_version(version)?;
-    let (mut client, _) = ProtocolClient::connect_for_version_with_auth(
+    let (mut client, _) = ProtocolClient::connect_for_version_with_auth_and_info(
         host,
         port,
         username,
@@ -13976,6 +13958,7 @@ fn run_connection(
         Duration::from_secs(8),
         protocol,
         auth,
+        client_information,
     )?;
     // GPU session owns the sink and spatial world. Prevent any global
     // headless audio configuration from creating a second active playback.

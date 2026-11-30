@@ -3376,6 +3376,7 @@ impl GpuApp {
                 config.access_token.clone(),
                 config.uuid.clone(),
                 persisted_settings.view_distance as i8,
+                startup_client_information_options(&persisted_settings, config.game_dir.as_deref()),
             ))
         } else {
             config.connect.as_ref().map(|(host, port)| {
@@ -3388,6 +3389,10 @@ impl GpuApp {
                     config.access_token.clone(),
                     config.uuid.clone(),
                     persisted_settings.view_distance as i8,
+                    startup_client_information_options(
+                        &persisted_settings,
+                        config.game_dir.as_deref(),
+                    ),
                 )
             })
         };
@@ -7525,6 +7530,7 @@ impl GpuApp {
             self.config.access_token.clone(),
             self.config.uuid.clone(),
             self.ui.settings.video.view_distance as i8,
+            client_information_options_from_ui(&self.ui.settings),
         );
         // Windowed path: the dedicated real-time `AudioMixThread` owns the
         // cpal stream; gameplay code enqueues `AudioCmd`s non-blocking.
@@ -15034,6 +15040,26 @@ fn client_information_options_from_ui(ui: &UiSettings) -> ClientInformationOptio
         main_hand: info.main_hand,
         allow_server_listings: info.allow_server_listings,
     }
+}
+
+/// Connect-time `client_information` for the startup paths that run
+/// before `UiState` exists (`--connect`, `--quickPlaySingleplayer`):
+/// hydrate a throwaway [`UiSettings`] exactly the way `GpuApp::new`
+/// does — persisted `ClientSettings`, then the `options.txt` import —
+/// so the configuration-phase packet announces the same values the
+/// settings screen will later diff against.
+fn startup_client_information_options(
+    settings: &ClientSettings,
+    game_dir: Option<&std::path::Path>,
+) -> ClientInformationOptions {
+    let mut ui_settings = UiSettings::default();
+    apply_client_settings_to_ui(settings, &mut ui_settings);
+    if let Some(game_dir) = game_dir {
+        if let Ok(text) = std::fs::read_to_string(game_dir.join("options.txt")) {
+            ui_settings.apply_options_txt(&text);
+        }
+    }
+    client_information_options_from_ui(&ui_settings)
 }
 
 /// Overlay the UI-visible settings onto `base` (the last loaded file

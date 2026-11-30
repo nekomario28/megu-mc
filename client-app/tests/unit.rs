@@ -246,9 +246,13 @@ fn protocol767_compressed_handshake_mock_server() {
         ls.push(0);
         sock.write_all(&encode_packet(0x02, &ls, comp)).unwrap();
 
-        // Expect Login Ack (0x03)
+        // Expect Login Ack (0x03), then the configuration-phase
+        // client_information (0x00) vanilla sends the moment login
+        // finishes — ahead of every server config packet.
         let (pid, _) = read_pkt(&mut sock, comp);
         assert_eq!(pid, 0x03);
+        let (pid, _) = read_pkt(&mut sock, comp);
+        assert_eq!(pid, 0x00); // client_information
 
         // Configuration: KeepAlive (0x04), Known Packs (0x0E), Finish Config (0x03)
         sock.write_all(&encode_packet(0x04, &42i64.to_be_bytes(), comp))
@@ -261,8 +265,6 @@ fn protocol767_compressed_handshake_mock_server() {
         write_varint(&mut kp, 0);
         sock.write_all(&encode_packet(0x0e, &kp, comp)).unwrap();
 
-        let (pid, _) = read_pkt(&mut sock, comp);
-        assert_eq!(pid, 0x00); // Client Info
         let (pid, _) = read_pkt(&mut sock, comp);
         assert_eq!(pid, 0x07); // Known Packs
 
@@ -1285,15 +1287,9 @@ fn protocol777_login_config_play_keepalive_mock_server() {
         let (pid, _) = read_mock_frame(&mut sock);
         assert_eq!(pid, 0x03, "login_acknowledged");
 
-        // Configuration keepalive (0x04) -> echo on 0x04.
-        sock.write_all(&encode_packet(0x04, &42i64.to_be_bytes(), None))
-            .unwrap();
-        let (pid, ka) = read_mock_frame(&mut sock);
-        assert_eq!(pid, 0x04);
-        assert_eq!(ka, 42i64.to_be_bytes());
-
-        // Finish Configuration (0x03) -> client_information (0x00) + ack (0x03).
-        sock.write_all(&encode_packet(0x03, &[], None)).unwrap();
+        // client_information (0x00) arrives first — vanilla's
+        // login-finished announce — then Configuration keepalive (0x04)
+        // -> echo on 0x04, then Finish Configuration (0x03) -> ack (0x03).
         let (pid, info) = read_mock_frame(&mut sock);
         assert_eq!(pid, 0x00, "client_information");
         // 26.3 client_information carries the extra particle_status VarInt.
@@ -1307,6 +1303,14 @@ fn protocol777_login_config_play_keepalive_mock_server() {
         let _filter = r.read_u8().unwrap();
         let _listings = r.read_u8().unwrap();
         assert_eq!(r.read_varint().unwrap(), 0, "particle_status present");
+
+        sock.write_all(&encode_packet(0x04, &42i64.to_be_bytes(), None))
+            .unwrap();
+        let (pid, ka) = read_mock_frame(&mut sock);
+        assert_eq!(pid, 0x04);
+        assert_eq!(ka, 42i64.to_be_bytes());
+
+        sock.write_all(&encode_packet(0x03, &[], None)).unwrap();
         let (pid, _) = read_mock_frame(&mut sock);
         assert_eq!(pid, 0x03, "finish_configuration ack");
 
@@ -1635,9 +1639,12 @@ fn protocol777_chunk_blockupdate_chat_disconnect_render_e2e() {
         let (pid, _) = read_mock_frame(&mut sock);
         assert_eq!(pid, 0x03, "login_acknowledged");
 
-        // Configuration keep_alive -> echo, then select_known_packs ->
-        // client_information + select_known_packs response, then
-        // finish_configuration -> ack.
+        // client_information leads the configuration phase (vanilla's
+        // login-finished announce), then keep_alive -> echo, then
+        // select_known_packs -> response, then finish_configuration -> ack.
+        let (pid, _info) = read_mock_frame(&mut sock);
+        assert_eq!(pid, c2s_cfg("client_information"));
+
         send(&mut sock, s2c_cfg("keep_alive"), &42i64.to_be_bytes());
         let (pid, ka) = read_mock_frame(&mut sock);
         assert_eq!(pid, c2s_cfg("keep_alive"));
@@ -1646,8 +1653,6 @@ fn protocol777_chunk_blockupdate_chat_disconnect_render_e2e() {
         let mut packs = Vec::new();
         write_varint(&mut packs, 0);
         send(&mut sock, s2c_cfg("select_known_packs"), &packs);
-        let (pid, _info) = read_mock_frame(&mut sock);
-        assert_eq!(pid, c2s_cfg("client_information"));
         let (pid, _packs) = read_mock_frame(&mut sock);
         assert_eq!(pid, c2s_cfg("select_known_packs"));
 
@@ -2323,7 +2328,11 @@ fn protocol767_death_respawn_loop_mock_server() {
         let (pid, _) = read_mock_frame(&mut sock);
         assert_eq!(pid, 0x03);
 
-        // Configuration: keep_alive echo, known_packs, finish ack.
+        // Configuration: client_information first (vanilla's
+        // login-finished announce), then keep_alive echo, known_packs,
+        // finish ack.
+        let (pid, _) = read_mock_frame(&mut sock);
+        assert_eq!(pid, 0x00); // client_information
         send(&mut sock, 0x04, &42i64.to_be_bytes());
         let (pid, ka) = read_mock_frame(&mut sock);
         assert_eq!(pid, 0x04);
@@ -2331,8 +2340,6 @@ fn protocol767_death_respawn_loop_mock_server() {
         let mut kp = Vec::new();
         write_varint(&mut kp, 0);
         send(&mut sock, 0x0e, &kp);
-        let (pid, _) = read_mock_frame(&mut sock);
-        assert_eq!(pid, 0x00); // client_information
         let (pid, _) = read_mock_frame(&mut sock);
         assert_eq!(pid, 0x07); // select_known_packs
         send(&mut sock, 0x03, &[]);
@@ -2497,5 +2504,106 @@ fn protocol767_death_respawn_loop_mock_server() {
             other => panic!("unexpected play event: {other:?}"),
         }
     }
+    server.join().unwrap();
+}
+
+/// The configuration-phase `client_information` carries the caller's
+/// `ClientInformationOptions` — the same fields vanilla's options screens
+/// own — on the very first packet after login, matching vanilla's
+/// login-finished announce.
+#[test]
+fn configuration_client_information_carries_ui_options() {
+    use megu_client::protocol::ClientInformationOptions;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().unwrap().port();
+
+    let server = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().expect("accept");
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+        let read_pkt = |s: &mut std::net::TcpStream| -> (i32, Vec<u8>) {
+            let mut len = 0u32;
+            for i in 0..5 {
+                let mut b = [0u8; 1];
+                s.read_exact(&mut b).unwrap();
+                len |= u32::from(b[0] & 0x7f) << (7 * i);
+                if b[0] & 0x80 == 0 {
+                    break;
+                }
+            }
+            let mut body = vec![0u8; len as usize];
+            s.read_exact(&mut body).unwrap();
+            decode_packet_body(&body, None).unwrap()
+        };
+
+        // Handshake + Login Start.
+        let (pid, _) = read_pkt(&mut sock);
+        assert_eq!(pid, 0x00);
+        let (pid, _) = read_pkt(&mut sock);
+        assert_eq!(pid, 0x00);
+
+        // Login Success (0x02): uuid + name + 0 properties + online=false.
+        let mut ls = Vec::new();
+        ls.extend_from_slice(&offline_uuid("Tester"));
+        write_string(&mut ls, "Tester");
+        write_varint(&mut ls, 0);
+        ls.push(0);
+        sock.write_all(&encode_packet(0x02, &ls, None)).unwrap();
+
+        // Login Ack (0x03), then the eager client_information (0x00).
+        let (pid, _) = read_pkt(&mut sock);
+        assert_eq!(pid, 0x03);
+        let (pid, info) = read_pkt(&mut sock);
+        assert_eq!(pid, 0x00, "client_information leads configuration");
+
+        let mut r = WireReader::new(&info);
+        assert_eq!(r.read_string(16).unwrap(), "ja_jp");
+        assert_eq!(r.read_u8().unwrap(), 5, "view distance");
+        assert_eq!(
+            r.read_varint().unwrap(),
+            1,
+            "chat visibility: commands only"
+        );
+        assert_eq!(r.read_u8().unwrap(), 0, "chat colors off");
+        assert_eq!(r.read_u8().unwrap(), 0x05, "skin parts mask");
+        assert_eq!(r.read_varint().unwrap(), 0, "main hand: left");
+        assert_eq!(r.read_u8().unwrap(), 0, "text filtering off");
+        assert_eq!(r.read_u8().unwrap(), 0, "server listings off");
+
+        // Finish the configuration phase so connect() returns.
+        let mut kp = Vec::new();
+        write_varint(&mut kp, 0);
+        sock.write_all(&encode_packet(0x0e, &kp, None)).unwrap();
+        let (pid, _) = read_pkt(&mut sock);
+        assert_eq!(pid, 0x07);
+        sock.write_all(&encode_packet(0x03, &[], None)).unwrap();
+        let (pid, _) = read_pkt(&mut sock);
+        assert_eq!(pid, 0x03);
+    });
+
+    let info = ClientInformationOptions {
+        language: "ja_jp".to_string(),
+        chat_visibility: 1,
+        chat_colors: false,
+        skin_parts: 0x05,
+        main_hand: 0,
+        allow_server_listings: false,
+    };
+    let (cli, report) = ProtocolClient::connect_resolved_with_info(
+        "127.0.0.1",
+        port,
+        "Tester",
+        offline_uuid("Tester"),
+        5,
+        Duration::from_secs(5),
+        megu_proto::ProtocolVersion::V1_21_1,
+        move |h, p| Ok(vec![format!("{h}:{p}").parse().unwrap()]),
+        megu_client::protocol::OnlineAuthOptions::default(),
+        info,
+    )
+    .expect("connect with custom client_information");
+    assert!(report.login_ok && report.config_ok);
+    drop(cli);
     server.join().unwrap();
 }

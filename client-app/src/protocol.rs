@@ -6132,6 +6132,37 @@ impl ProtocolClient {
         )
     }
 
+    /// `connect_for_version_with_auth` carrying the UI's
+    /// [`ClientInformationOptions`] into the configuration-phase
+    /// `client_information` packet — the same fields vanilla's options
+    /// screens own, announced on the first packet like vanilla's
+    /// login-finished handler.
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_for_version_with_auth_and_info(
+        host: &str,
+        port: u16,
+        username: &str,
+        uuid: [u8; 16],
+        view_distance: i8,
+        timeout: Duration,
+        protocol_version: megu_proto::ProtocolVersion,
+        auth: OnlineAuthOptions,
+        info: ClientInformationOptions,
+    ) -> Result<(Self, HandshakeReport), String> {
+        Self::connect_resolved_with_info(
+            host,
+            port,
+            username,
+            uuid,
+            view_distance,
+            timeout,
+            protocol_version,
+            |h, p| megu_proto::resolve_server_address(h, p).map_err(|e| e.to_string()),
+            auth,
+            info,
+        )
+    }
+
     /// `connect_for_version` with the `_minecraft._tcp` SRV / address lookup
     /// injected, so loopback tests can prove both the SRV redirect and the
     /// original-host-preservation rule without live DNS.
@@ -6146,6 +6177,38 @@ impl ProtocolClient {
         protocol_version: megu_proto::ProtocolVersion,
         resolve: impl FnOnce(&str, u16) -> Result<Vec<SocketAddr>, String>,
         auth: OnlineAuthOptions,
+    ) -> Result<(Self, HandshakeReport), String> {
+        Self::connect_resolved_with_info(
+            host,
+            port,
+            username,
+            uuid,
+            view_distance,
+            timeout,
+            protocol_version,
+            resolve,
+            auth,
+            ClientInformationOptions::default(),
+        )
+    }
+
+    /// `connect_resolved` carrying the UI's `client_information` options:
+    /// the configuration-phase packet announces them exactly like
+    /// vanilla's login-finished handler does (`fgs.ax()` →
+    /// `ServerboundClientInformationPacket` sent the moment configuration
+    /// begins), so the server never sees a defaults-only first announce.
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_resolved_with_info(
+        host: &str,
+        port: u16,
+        username: &str,
+        uuid: [u8; 16],
+        view_distance: i8,
+        timeout: Duration,
+        protocol_version: megu_proto::ProtocolVersion,
+        resolve: impl FnOnce(&str, u16) -> Result<Vec<SocketAddr>, String>,
+        auth: OnlineAuthOptions,
+        info: ClientInformationOptions,
     ) -> Result<(Self, HandshakeReport), String> {
         let codec = megu_proto::VersionRouter::with_v767_and_v777()
             .select(protocol_version.number())
@@ -6228,10 +6291,18 @@ impl ProtocolClient {
             }
         };
 
-        // 4. Configuration loop
-        let mut sent_client_info = false;
+        // 4. Configuration loop. Vanilla's login-finished handler sends
+        //    `client_information` the moment configuration begins — ahead
+        //    of every clientbound config packet — built from the live
+        //    `Options` (`fgs.ax()`), so the first announce already carries
+        //    the player's locale/chat/model-part/main-hand choices.
         let client_info_payload =
-            build_client_information(view_distance, client.codec.capabilities());
+            build_client_information(view_distance, client.codec.capabilities(), &info);
+        client.send_named(
+            PacketPhase::Configuration,
+            "client_information",
+            &client_info_payload,
+        )?;
         let config_deadline = Instant::now() + timeout;
         loop {
             let remaining = config_deadline
@@ -6318,26 +6389,11 @@ impl ProtocolClient {
                     client.parse_registry_data(&body)?;
                 }
                 Some("select_known_packs") => {
-                    if !sent_client_info {
-                        client.send_named(
-                            PacketPhase::Configuration,
-                            "client_information",
-                            &client_info_payload,
-                        )?;
-                        sent_client_info = true;
-                    }
                     let mut packs = Vec::new();
                     write_varint(&mut packs, 0);
                     client.send_named(PacketPhase::Configuration, "select_known_packs", &packs)?;
                 }
                 Some("finish_configuration") => {
-                    if !sent_client_info {
-                        client.send_named(
-                            PacketPhase::Configuration,
-                            "client_information",
-                            &client_info_payload,
-                        )?;
-                    }
                     client.send_named(PacketPhase::Configuration, "finish_configuration", &[])?;
                     break;
                 }
@@ -6881,8 +6937,13 @@ impl ProtocolClient {
     /// locale, ...) after the configuration-phase copy; vanilla emits
     /// this whenever a broadcast-visible setting like view distance
     /// changes so the server re-centers the client's chunk view.
-    pub fn send_client_information(&mut self, view_distance: i8) -> Result<(), String> {
-        let payload = build_client_information(view_distance, self.codec.capabilities());
+    pub fn send_client_information(
+        &mut self,
+        view_distance: i8,
+        options: &ClientInformationOptions,
+    ) -> Result<(), String> {
+        let payload =
+            build_client_information(view_distance, self.codec.capabilities(), options);
         self.send_named(PacketPhase::Play, "client_information", &payload)
     }
 
@@ -7521,16 +7582,55 @@ impl ProtocolClient {
     }
 }
 
-fn build_client_information(view_distance: i8, caps: &megu_proto::VersionCapabilities) -> Vec<u8> {
-    let mut out = Vec::with_capacity(18);
-    write_string(&mut out, "en_us");
+/// The `client_information` fields beyond view distance that the vanilla
+/// options sub-screens own: locale, chat visibility/colors, the
+/// `cmy` model-part bitmask, `btg` main hand, and the server-listing
+/// flag. `enable_text_filtering` stays `false` — vanilla gates it on the
+/// server's secure-chat enforcement, which Megu does not implement.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClientInformationOptions {
+    /// Locale tag sent as the packet's first string (`en_us`, `ja_jp`).
+    pub language: String,
+    /// `cmv` chat visibility: `0` shown, `1` commands only, `2` hidden.
+    pub chat_visibility: i32,
+    /// `options.chat.color`.
+    pub chat_colors: bool,
+    /// `Options.ax()` model-part bitmask (`cmy` `1 << ordinal`).
+    pub skin_parts: u8,
+    /// `btg` main hand: `0` left, `1` right.
+    pub main_hand: i32,
+    /// `options.allowServerListing`.
+    pub allow_server_listings: bool,
+}
+
+impl Default for ClientInformationOptions {
+    /// The values vanilla ships and older builds always announced.
+    fn default() -> Self {
+        Self {
+            language: "en_us".to_string(),
+            chat_visibility: 0,
+            chat_colors: true,
+            skin_parts: 0x7f,
+            main_hand: 1,
+            allow_server_listings: true,
+        }
+    }
+}
+
+fn build_client_information(
+    view_distance: i8,
+    caps: &megu_proto::VersionCapabilities,
+    options: &ClientInformationOptions,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(24);
+    write_string(&mut out, &options.language);
     out.push(view_distance as u8);
-    write_varint(&mut out, 0); // chat_mode: enabled
-    out.push(1); // chat_colors: true
-    out.push(0x7f); // skin_parts: all
-    write_varint(&mut out, 1); // main_hand: right
-    out.push(0); // enable_text_filtering: false
-    out.push(1); // allow_server_listings: true
+    write_varint(&mut out, options.chat_visibility);
+    out.push(u8::from(options.chat_colors));
+    out.push(options.skin_parts);
+    write_varint(&mut out, options.main_hand);
+    out.push(0); // enable_text_filtering: vanilla gates on secure chat
+    out.push(u8::from(options.allow_server_listings));
     if caps.split_particle_status {
         write_varint(&mut out, 0); // particle_status: all (1.21.2+)
     }
