@@ -354,8 +354,11 @@ class MockProtocolServer:
         elif text.startswith("gamerule doDaylightCycle"):
             link.send(lvd.PLAY_S2C_SYSTEM_CHAT,
                       system_chat_body(spec["gamerule_query"]))
-        elif text.startswith("scoreboard objectives add "):
-            objective = text.split()[-2]  # `scoreboard objectives add <name> <type>`
+        elif text.startswith("scoreboard objectives setdisplay "):
+            # Vanilla only emits objective/score packets for objectives bound
+            # to a display slot, so the fixture answers on setdisplay like the
+            # real server does — `objectives add` alone stays silent.
+            objective = text.split()[-1]
             link.send(lvd.PLAY_S2C_SET_OBJECTIVE,
                       lvd.mc_string(objective) + b"\x00")
         elif text.startswith("scoreboard players set "):

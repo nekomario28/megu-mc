@@ -9540,6 +9540,20 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                 megu_core::gamerules::GameruleKind::Bool => (value != 0).to_string(),
                 megu_core::gamerules::GameruleKind::Int => value.to_string(),
             };
+            // Vanilla `GameRuleCommand` reports `commands.gamerule.set` /
+            // `commands.gamerule.query` — translatable components whose `with`
+            // args are the canonical rule name and the value as literal text.
+            command_feedback_translate(
+                if args.len() == 2 {
+                    "commands.gamerule.set"
+                } else {
+                    "commands.gamerule.query"
+                },
+                vec![
+                    literal_text_component(canonical),
+                    literal_text_component(&value),
+                ],
+            );
             if args.len() == 2 { format!("Gamerule {canonical} is now set to: {value}") }
             else { format!("{canonical} = {value}") }
         }
@@ -9661,11 +9675,25 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             exec_p3b_command(ctx, cmd, &args, s)
         }
         "recipe" => run_recipe_command(ctx, &args),
-        "seed" => WORLD_SEED.load(Ordering::Relaxed).to_string(),
+        "seed" => {
+            // Vanilla `SeedCommand` answers `commands.seed.success` with the
+            // seed wrapped as a literal text component — a translatable 0x6c,
+            // not the flat {"text": ...} `system_chat` would build.
+            let seed = WORLD_SEED.load(Ordering::Relaxed);
+            command_feedback_translate(
+                "commands.seed.success",
+                vec![literal_text_component(&seed.to_string())],
+            );
+            seed.to_string()
+        }
         "" => "".into(),
         _ => format!("Unknown command: {}", cmd),
         }
     };
+    // A command arm can pin the exact Vanilla feedback component for the wire
+    // (`commands.seed.success`, `commands.gamerule.*`); the String reply stays
+    // the console and `/execute store` view either way.
+    let wire_component = COMMAND_CHAT_COMPONENT.with(|cell| cell.take());
     if !reply.is_empty() {
         if let Some(client) = s {
             // sendCommandFeedback suppresses success output to the executor —
@@ -9673,7 +9701,14 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             if GR_SEND_COMMAND_FEEDBACK.load(Ordering::Relaxed) != 0
                 || command_reply_is_error(&reply)
             {
-                let _ = send_packet(&mut client.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x6c, system_chat(&reply));
+                let payload = match wire_component {
+                    Some(mut nbt) => {
+                        nbt.push(0);
+                        nbt
+                    }
+                    None => system_chat(&reply),
+                };
+                let _ = send_packet(&mut client.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x6c, payload);
             }
         } else {
             eprintln!("[cmd] {}", reply);
@@ -9767,6 +9802,44 @@ thread_local! {
 /// report no count of their own keep Vanilla's default result of `1`.
 fn record_command_result(result: i32) {
     COMMAND_RESULT.with(|cell| cell.set(Some(result)));
+}
+
+thread_local! {
+    /// The anonymous-NBT text component a command arm pinned for the 0x6c
+    /// feedback packet about to be sent. Vanilla `sendSuccess` carries
+    /// `{"translate": ...}` compounds for `/seed` and `/gamerule`; the flat
+    /// `{"text": ...}` `system_chat` builds stays the fallback for every
+    /// other command and the console view.
+    static COMMAND_CHAT_COMPONENT: std::cell::RefCell<Option<Vec<u8>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A `{"text": "<literal>"}` component — the shape a translatable `with`
+/// argument takes on the wire when the command passes a plain string.
+fn literal_text_component(text: &str) -> ExecTag {
+    let mut fields = std::collections::BTreeMap::new();
+    fields.insert(
+        NbtString::text("text"),
+        ExecTag::String(NbtString::text(text)),
+    );
+    ExecTag::Compound(fields)
+}
+
+/// Pin the Vanilla translatable feedback component for the command currently
+/// dispatching: `{"translate": "<key>", "with": [<args>]}` serialized as the
+/// anonymous NBT protocol 767's 0x6c `system_chat` carries.
+fn command_feedback_translate(key: &str, args: Vec<ExecTag>) {
+    let mut fields = std::collections::BTreeMap::new();
+    fields.insert(
+        NbtString::text("translate"),
+        ExecTag::String(NbtString::text(key)),
+    );
+    if !args.is_empty() {
+        fields.insert(NbtString::text("with"), exec_tag_homogeneous_list(args));
+    }
+    if let Ok(nbt) = nbt::write_network_nbt(&ExecTag::Compound(fields)) {
+        COMMAND_CHAT_COMPONENT.with(|cell| *cell.borrow_mut() = Some(nbt));
+    }
 }
 
 /// `run_command_ctx_level` with Vanilla's typed result attached — the channel
@@ -13010,5 +13083,257 @@ mod stage12_lane1_gamerule_tests {
         *weather_state().lock().unwrap_or_else(|e| e.into_inner()) = saved_state;
         RAINING.store(saved_rain, Ordering::Relaxed);
         THUNDERING.store(saved_thunder, Ordering::Relaxed);
+    }
+}
+
+/// Live-diff lane: `/seed` and `/gamerule` must answer on 0x6c with the
+/// Vanilla `commands.*` translatable components, and `/scoreboard` must emit
+/// the 0x5e/0x61 pair once the objective is bound to a display slot — the
+/// wire shape `tools/live_vanilla_diff.py` records against real 1.21.1.
+#[cfg(test)]
+mod vanilla_command_feedback_tests {
+    use super::*;
+    use std::io::Read;
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    fn feedback_client(eid: i32, name: &str) -> (Arc<Client>, TcpStream) {
+        let (mut client, receiver) = crate::effect_tests::client_pair_with_eid(eid);
+        client.name = name.into();
+        ops_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set(name, 4, false);
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        (Arc::new(client), receiver)
+    }
+
+    fn drop_feedback_client(eid: i32, name: &str) {
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|client| client.eid != eid);
+        ops_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .retain(|entry| entry.name != name);
+    }
+
+    fn varint_stream(r: &mut TcpStream) -> Option<i64> {
+        let mut value = 0i64;
+        for i in 0..5 {
+            let mut b = [0u8; 1];
+            r.read_exact(&mut b).ok()?;
+            value |= ((b[0] & 0x7f) as i64) << (7 * i);
+            if b[0] & 0x80 == 0 {
+                return Some(value);
+            }
+        }
+        None
+    }
+
+    /// One uncompressed frame: varint length, varint packet id, payload.
+    fn read_frame(r: &mut TcpStream) -> Option<(i64, Vec<u8>)> {
+        let len = usize::try_from(varint_stream(r)?).ok()?;
+        let mut body = vec![0u8; len];
+        r.read_exact(&mut body).ok()?;
+        let mut cursor = body.as_slice();
+        let id = read_varint(&mut cursor)?;
+        Some((id, cursor.to_vec()))
+    }
+
+    /// Run `msg` for `client` and return `(reply, next 0x6c payload)`.
+    fn chat_payload(client: &Arc<Client>, rx: &mut TcpStream, msg: &str) -> (String, Vec<u8>) {
+        let ctx = CmdCtx {
+            me: Some(client.clone()),
+            x: 0.5,
+            y: 16.0,
+            z: 0.5,
+        };
+        let mut s = Some(client.as_ref() as &Client);
+        let reply = run_command_ctx(&ctx, msg, &mut s);
+        for _ in 0..64 {
+            let (id, payload) = read_frame(rx).expect("timed out waiting for a packet");
+            if id == 0x6c {
+                return (reply, payload);
+            }
+        }
+        panic!("{msg} sent no 0x6c system_chat");
+    }
+
+    /// Decode the anonymous-NBT component + overlay flag of a 0x6c payload.
+    fn system_chat_component(payload: &[u8]) -> (ExecTag, u8) {
+        let mut body = payload;
+        let tag = nbt::read_network_nbt(&mut body).expect("0x6c carries NBT");
+        assert_eq!(body.len(), 1, "0x6c ends with the overlay flag");
+        (tag, body[0])
+    }
+
+    fn with_texts(tag: &ExecTag) -> Vec<String> {
+        tag.get("with")
+            .and_then(ExecTag::list)
+            .map(|args| {
+                args.iter()
+                    .filter_map(|arg| arg.get("text"))
+                    .filter_map(|text| match text {
+                        ExecTag::String(s) => s.to_utf8().ok(),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn translate_key(tag: &ExecTag) -> String {
+        match tag.get("translate") {
+            Some(ExecTag::String(key)) => key.to_utf8().expect("utf8 key"),
+            other => panic!("expected a translate component, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn seed_answers_with_the_vanilla_translatable_component() {
+        let _world = world_guard();
+        let (client, mut rx) = feedback_client(19190, "lv19_seed");
+        let (reply, payload) = chat_payload(&client, &mut rx, "/seed");
+        drop_feedback_client(client.eid, "lv19_seed");
+        let (tag, overlay) = system_chat_component(&payload);
+        assert_eq!(overlay, 0);
+        assert_eq!(translate_key(&tag), "commands.seed.success");
+        assert_eq!(with_texts(&tag), vec![reply]);
+    }
+
+    #[test]
+    fn gamerule_set_and_query_answer_with_vanilla_translatable_components() {
+        let _world = world_guard();
+        let (client, mut rx) = feedback_client(19191, "lv19_gamerule");
+        let (_, payload) = chat_payload(&client, &mut rx, "/gamerule doDaylightCycle false");
+        let (tag, overlay) = system_chat_component(&payload);
+        assert_eq!(overlay, 0);
+        assert_eq!(translate_key(&tag), "commands.gamerule.set");
+        assert_eq!(with_texts(&tag), vec!["doDaylightCycle", "false"]);
+
+        // The query's value arg mirrors live rule state, which sibling tests
+        // mutate — pin the wire shape, not the instant's value.
+        let (_, payload) = chat_payload(&client, &mut rx, "/gamerule doDaylightCycle");
+        let (tag, overlay) = system_chat_component(&payload);
+        assert_eq!(overlay, 0);
+        assert_eq!(translate_key(&tag), "commands.gamerule.query");
+        let args = with_texts(&tag);
+        assert_eq!(args.len(), 2);
+        assert_eq!(args[0], "doDaylightCycle");
+        assert!(matches!(args[1].as_str(), "true" | "false"));
+        drop_feedback_client(client.eid, "lv19_gamerule");
+    }
+
+    /// `(string, bytes consumed)` for a protocol `write_str` field.
+    fn packet_string(payload: &[u8], at: usize) -> (String, usize) {
+        let mut cursor = &payload[at..];
+        let len = read_varint(&mut cursor).expect("string length") as usize;
+        let used = payload.len() - at - cursor.len() + len;
+        let text = String::from_utf8(cursor[..len].to_vec()).expect("utf8 string");
+        (text, used)
+    }
+
+    /// The objective name a 0x5e/0x61 payload carries (offset 0 for 0x5e,
+    /// second string for 0x61), so parallel tests' scoreboard traffic cannot
+    /// be mistaken for this objective's packets.
+    fn packet_objective_name(id: i64, payload: &[u8]) -> Option<String> {
+        match id {
+            0x5e => Some(packet_string(payload, 0).0),
+            0x61 => {
+                let (_, used) = packet_string(payload, 0);
+                Some(packet_string(payload, used).0)
+            }
+            _ => None,
+        }
+    }
+
+    /// Read frames until a `want` packet for `objective` arrives; the executor's
+    /// 0x6c replies and other objectives' traffic are skipped like the live
+    /// probe skips everything that is not the packet it waits for.
+    fn packet_until(rx: &mut TcpStream, want: i64, objective: &str) -> Vec<u8> {
+        for _ in 0..256 {
+            let (id, payload) = read_frame(rx).expect("timed out waiting for a packet");
+            if id == want && packet_objective_name(id, &payload).as_deref() == Some(objective) {
+                return payload;
+            }
+        }
+        panic!("no packet 0x{want:02x} for {objective} observed");
+    }
+
+    #[test]
+    fn scoreboard_emits_objective_and_score_packets_once_display_bound() {
+        let _world = world_guard();
+        let objective = "lv19_wire_obj";
+        let (client, mut rx) = feedback_client(19192, "lv19probe");
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(client.clone());
+        let ctx = CmdCtx {
+            me: Some(client.clone()),
+            x: 0.5,
+            y: 16.0,
+            z: 0.5,
+        };
+        let mut s = Some(client.as_ref() as &Client);
+
+        // `objectives add` alone must stay silent on the scoreboard wire:
+        // Vanilla only tracks objectives bound to a display slot, so the only
+        // packet allowed before the executor's 0x6c reply is nothing at all.
+        let reply = run_command_ctx(
+            &ctx,
+            &format!("/scoreboard objectives add {objective} dummy"),
+            &mut s,
+        );
+        assert_eq!(reply, format!("Added objective {objective}"));
+        let mut scoreboard_wire = false;
+        loop {
+            let (id, payload) = read_frame(&mut rx).expect("timed out waiting for a packet");
+            if id == 0x6c {
+                break;
+            }
+            if packet_objective_name(id, &payload).as_deref() == Some(objective) {
+                scoreboard_wire = true;
+            }
+        }
+        assert!(
+            !scoreboard_wire,
+            "objectives add stays silent until a display slot binds it"
+        );
+
+        run_command_ctx(
+            &ctx,
+            &format!("/scoreboard objectives setdisplay sidebar {objective}"),
+            &mut s,
+        );
+        let objective_packet = packet_until(&mut rx, 0x5e, objective);
+        let (_, used) = packet_string(&objective_packet, 0);
+        assert_eq!(objective_packet[used], 0, "0x5e mode 0 = create");
+
+        run_command_ctx(
+            &ctx,
+            &format!("/scoreboard players set lv19probe {objective} 7"),
+            &mut s,
+        );
+        let score_packet = packet_until(&mut rx, 0x61, objective);
+        let (owner, used) = packet_string(&score_packet, 0);
+        let (obj, used) = packet_string(&score_packet, used);
+        let mut cursor = &score_packet[used..];
+        let value = read_varint(&mut cursor).expect("score value");
+        assert_eq!(owner, "lv19probe");
+        assert_eq!(obj, objective);
+        assert_eq!(value, 7);
+
+        run_command_ctx(
+            &ctx,
+            &format!("/scoreboard objectives remove {objective}"),
+            &mut s,
+        );
+        drop_feedback_client(client.eid, "lv19probe");
     }
 }

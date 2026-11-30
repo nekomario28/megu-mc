@@ -913,6 +913,11 @@ class ProbeClient:
         observation["gamerule_query"] = collect("commands.gamerule",
                                                 command_timeout)
         run("/scoreboard objectives add " + objective + " dummy")
+        # Vanilla `ServerScoreboard` only tracks — and therefore only sends
+        # 0x5e/0x61 for — objectives bound to a display slot
+        # (`startTrackingObjective` runs from `setDisplayObjective`). Without
+        # this step both servers correctly emit nothing.
+        run("/scoreboard objectives setdisplay sidebar " + objective)
         run("/scoreboard players set " + self.name + " " + objective + " 7")
         deadline = time.monotonic() + command_timeout
         while observation["objective_packet"] is None or \
