@@ -26883,6 +26883,8 @@ mod tick_persistence;
 mod tick_queue;
 #[cfg(all(test, megu_vanilla_data))]
 mod tick_tests;
+#[cfg(test)]
+mod villager_type_facts_tests;
 mod voxel_faces;
 
 

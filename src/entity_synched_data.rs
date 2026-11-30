@@ -250,12 +250,40 @@ fn villager_kind_at(dim: DimId, x: f64, y: f64, z: f64) -> i32 {
         .unwrap_or(2)
 }
 
+/// The pinned `assets/villager_type_facts_1211.json` document: both registry
+/// orders, the `VillagerType.BY_BIOME` table and the default kind, as
+/// `tools/villager_type_facts.py` read them from the pinned server jar.
+///
+/// The generated file is a local input, so a checkout or install without it is
+/// a preparation problem rather than "no villager has a kind": the absent and
+/// unparsable cases are logged once here (the `OnceLock` runs this body exactly
+/// once) naming the file, the generator and what degrades, instead of silently
+/// defaulting every spawn to plains with no trace of why.
 fn villager_type_facts() -> Option<&'static J> {
+    const DATA: &str = "assets/villager_type_facts_1211.json";
+    const GENERATOR: &str = "tools/villager_type_facts.py";
+    const DEGRADE: &str = "every villager spawns with the plains type (id 2) \
+                          regardless of biome";
     static FACTS: OnceLock<Option<J>> = OnceLock::new();
     FACTS
         .get_or_init(|| {
-            crate::structure_transform::pinned_data_bytes("assets/villager_type_facts_1211.json")
-                .and_then(|bytes| jparse(&bytes))
+            let Some(bytes) = crate::structure_transform::pinned_data_bytes(DATA) else {
+                eprintln!(
+                    "megu-server: villager type facts: {DATA} not found (run \
+                     `python3 {GENERATOR} --write`); {DEGRADE}"
+                );
+                return None;
+            };
+            match jparse(&bytes) {
+                Some(facts) => Some(facts),
+                None => {
+                    eprintln!(
+                        "megu-server: villager type facts: {DATA} is not JSON (regenerate with \
+                         `python3 {GENERATOR} --write`); {DEGRADE}"
+                    );
+                    None
+                }
+            }
         })
         .as_ref()
 }

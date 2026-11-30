@@ -14,12 +14,14 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/block_states_1211.json");
     println!("cargo:rerun-if-changed=datapacks/vanilla");
 
-    // `assets/block_behaviour_facts_1211.json` and
-    // `assets/block_entity_facts_1211.json` are deliberately not part of the
+    // `assets/block_behaviour_facts_1211.json`,
+    // `assets/block_entity_facts_1211.json` and
+    // `assets/villager_type_facts_1211.json` are deliberately not part of the
     // condition above: they are separately pinned local artifacts, and the tests
     // that read them through the production loaders guard on
     // `datapack::block_behaviour_facts_test_ready()` /
-    // `block_registry::block_entity_facts_test_ready()` instead. Folding them in
-    // would silently de-gate every world fixture in a checkout that carries the
-    // committed data but has not generated these artifacts yet.
+    // `block_registry::block_entity_facts_test_ready()` /
+    // `villager_type_facts_tests::villager_type_facts_test_ready()` instead.
+    // Folding them in would silently de-gate every world fixture in a checkout
+    // that carries the committed data but has not generated these artifacts yet.
 }
