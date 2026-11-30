@@ -729,3 +729,68 @@ fn heart_styles_map_to_distinct_colors() {
         assert_commands_in_viewport(&list, 1280, 720);
     }
 }
+
+/// Vanilla `LevelRenderer.getSectionStatistics` (`gex.g`): the C line is
+/// `C: %d/%d %sD: %d, %s` — rendered/total, `(s)` while smart culling is
+/// on, last view distance, dispatcher stats. Megu counters ride separate
+/// opt-in lines.
+#[test]
+fn f3_c_line_matches_vanilla_section_statistics_format() {
+    let snapshot = HudSnapshot {
+        debug: F3DebugOverlay {
+            enabled: true,
+            visible_sections: Some(40),
+            total_sections: Some(50),
+            section_smart_cull: Some(true),
+            section_dispatch_stats: Some("pC: 001, pU: 02, aB: 04".into()),
+            render_distance: Some(12),
+            megu_debug_lines: vec!["Megu cull: 10 (hiz 3, subpixel 2)".into()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (list, report) = render(&snapshot, 1920, 1080);
+    assert!(report.is_disjoint());
+    let all_text: String = list
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            UiCommand::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        all_text.contains("C: 40/50 (s)D: 12, pC: 001, pU: 02, aB: 04"),
+        "vanilla C line missing: {all_text}"
+    );
+    assert!(all_text.contains("Megu cull: 10 (hiz 3, subpixel 2)"));
+}
+
+#[test]
+fn f3_c_line_omits_smart_cull_marker_when_off() {
+    let snapshot = HudSnapshot {
+        debug: F3DebugOverlay {
+            enabled: true,
+            visible_sections: Some(7),
+            total_sections: Some(9),
+            section_smart_cull: Some(false),
+            section_dispatch_stats: Some("pC: 000, pU: 00, aB: 02".into()),
+            render_distance: Some(8),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (list, _) = render(&snapshot, 1920, 1080);
+    let all_text: String = list
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            UiCommand::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(all_text.contains("C: 7/9 D: 8, pC: 000, pU: 00, aB: 02"));
+    assert!(!all_text.contains("(s)"));
+}

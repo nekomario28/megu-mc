@@ -16658,6 +16658,52 @@ impl GpuRenderer {
         &self.cull_result
     }
 
+    /// F3 `getSectionStatistics` (`gex.g`) inputs plus Megu's renderer
+    /// counters. Vanilla counts *rendered* sections as dispatcher
+    /// entries whose render chunk is not culled (`k()`), *total* as the
+    /// whole tracked-section array, and appends the dispatcher's
+    /// `pC/pU/aB` pending-compile/upload/arena counts (`gia.a()`).
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct F3SectionStats {
+        /// Sections the composed pass will draw — tracked minus culled.
+        pub rendered: usize,
+        /// Every section tracked in the view area.
+        pub total: usize,
+        /// Sections the CPU cull marked invisible this frame.
+        pub culled: usize,
+        /// Lifetime Hi-Z depth-test culls.
+        pub hiz_culled: u64,
+        /// Lifetime sub-pixel fast-reject culls.
+        pub subpixel_culled: u64,
+        /// Mesh jobs in flight (submitted minus completed).
+        pub mesh_jobs_pending: u64,
+        /// Section uploads awaiting budget admission.
+        pub pending_uploads: usize,
+        /// Upload admissions the budget deferred, cumulative.
+        pub deferred_uploads: u64,
+        /// Mesh worker threads (`aB` analogue: live mesh capacity).
+        pub mesh_workers: u32,
+    }
+
+    /// Snapshot the section/culling counters behind the F3 `C:` line.
+    pub fn f3_section_stats(&self) -> F3SectionStats {
+        let total = self.live_sections.len();
+        let culled = self.cull_result.len();
+        F3SectionStats {
+            rendered: total.saturating_sub(culled),
+            total,
+            culled,
+            hiz_culled: self.hiz_culled_sections,
+            subpixel_culled: self.subpixel_culled_sections,
+            mesh_jobs_pending: self
+                .bg_mesh_jobs_submitted
+                .saturating_sub(self.bg_mesh_jobs_completed),
+            pending_uploads: self.pending_uploads.len(),
+            deferred_uploads: self.deferred_uploads,
+            mesh_workers: self.mesh_worker_threads,
+        }
+    }
+
     /// Update the `section` uniform (world origin + biome tint).
     pub fn set_section_origin(&mut self, origin: [f32; 3]) {
         let uniforms = SectionUniforms {

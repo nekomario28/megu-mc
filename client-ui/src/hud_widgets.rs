@@ -748,9 +748,18 @@ pub struct F3DebugOverlay {
     pub client_version: Option<String>,
     pub fps: Option<f32>,
     pub frame_ms: Option<f32>,
-    /// `C:` line: rendered sections / loaded sections.
+    /// `C:` line: rendered sections / tracked sections.
     pub visible_sections: Option<u32>,
     pub total_sections: Option<u32>,
+    /// Vanilla `fgo.D` smart-cull flag: renders the `(s)` marker inside
+    /// the `C:` line.
+    pub section_smart_cull: Option<bool>,
+    /// Vanilla `gia.a()` dispatcher stats (`pC: %03d, pU: %02d, aB: %02d`).
+    pub section_dispatch_stats: Option<String>,
+    /// Megu-only renderer counters appended below the vanilla lines —
+    /// culled/Hi-Z/sub-pixel sections, pending mesh jobs, deferred
+    /// uploads. Empty keeps the overlay purely vanilla.
+    pub megu_debug_lines: Vec<String>,
     /// `L:` loaded chunk count, when known.
     pub loaded_chunks: Option<u32>,
     /// `D:` render distance in chunks.
@@ -1493,7 +1502,23 @@ fn debug_left_lines(d: &F3DebugOverlay) -> Vec<String> {
         }
         lines.push(line);
     }
-    if d.visible_sections.is_some() || d.total_sections.is_some() {
+    if let (Some(rendered), Some(total)) = (d.visible_sections, d.total_sections) {
+        // Vanilla `LevelRenderer.getSectionStatistics` (`gex.g`):
+        // `String.format("C: %d/%d %sD: %d, %s", rendered, total,
+        // smartCull ? "(s)" : "", lastViewDistance, dispatcherStats)`.
+        let smart = if d.section_smart_cull.unwrap_or(false) {
+            "(s)"
+        } else {
+            ""
+        };
+        let dist = d.render_distance.map_or("?".to_string(), |v| v.to_string());
+        let stats = d.section_dispatch_stats.as_deref().unwrap_or("null");
+        lines.push(format!("C: {rendered}/{total} {smart}D: {dist}, {stats}"));
+        // `L:` is not part of vanilla's C line; keep it as its own line.
+        if let Some(loaded) = d.loaded_chunks {
+            lines.push(format!("L: {loaded}"));
+        }
+    } else if d.visible_sections.is_some() || d.total_sections.is_some() {
         let mut line = format!(
             "C: {} / {}",
             d.visible_sections
@@ -1594,6 +1619,11 @@ fn debug_left_lines(d: &F3DebugOverlay) -> Vec<String> {
             "Targeted Entity: {}",
             clip_cells(target, 32)
         ));
+    }
+    // Megu-only renderer diagnostics — only populated by embedders that
+    // opt in, so the vanilla preset stays byte-identical.
+    for line in &d.megu_debug_lines {
+        lines.push(clip_cells(line, 48));
     }
     lines
 }

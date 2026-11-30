@@ -4228,10 +4228,33 @@ impl GpuApp {
             os: Some(std::env::consts::OS.to_owned()),
             render_scale: Some(active.renderer.render_scale.percent() as f32 / 100.0),
             shadows: Some(user_shadow_quality != BuiltinShadowQuality::Off),
-            visible_sections: Some(active.renderer.live_section_count() as u32),
-            total_sections: Some(active.renderer.live_section_count() as u32),
             ..Default::default()
         };
+        // Vanilla `getSectionStatistics` (`gex.g`): rendered = tracked
+        // sections minus the CPU cull's verdicts, total = every tracked
+        // section, `(s)` while smart culling is on, `D:` the last view
+        // distance, and `gia.a()`'s dispatcher counters mapped onto our
+        // mesh/upload queues.
+        let stats = active.renderer.f3_section_stats();
+        overlay.visible_sections = Some(stats.rendered as u32);
+        overlay.total_sections = Some(stats.total as u32);
+        overlay.section_smart_cull = Some(true);
+        overlay.section_dispatch_stats = Some(format!(
+            "pC: {:03}, pU: {:02}, aB: {:02}",
+            stats.mesh_jobs_pending.min(999),
+            stats.pending_uploads.min(99),
+            stats.mesh_workers.min(99),
+        ));
+        overlay.megu_debug_lines = vec![
+            format!(
+                "Megu cull: {} (hiz {}, subpixel {})",
+                stats.culled, stats.hiz_culled, stats.subpixel_culled
+            ),
+            format!(
+                "Megu mesh: {} pending, {} uploads, {} deferred",
+                stats.mesh_jobs_pending, stats.pending_uploads, stats.deferred_uploads
+            ),
+        ];
         let host = sample_host_metrics(metrics_probe);
         overlay.memory_used_mb = host.process_rss_mib.or(host.mem_used_mib);
         overlay.memory_total_mb = host.mem_total_mib;
