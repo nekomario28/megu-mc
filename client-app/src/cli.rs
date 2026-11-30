@@ -1283,7 +1283,7 @@ PLAYER SETTINGS:
                                    (runs as usual when a server is also given)
   --write-default-settings <path>  Save the default settings to a TOML file
   --fov <deg>                      Field of view, 30..=110
-  --distant-horizon <mode>         Far terrain beyond view distance: off|medium|far
+  --distant-horizon <mode>         Far-plane/haze distance beyond view distance: off|medium|far
   --clouds <mode>                  Clouds: off|fast|fancy
   --particles <level>              Particles: minimal|decreased|all
   --smooth-lighting <on|off>       Smooth lighting

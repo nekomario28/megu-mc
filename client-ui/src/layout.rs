@@ -3394,7 +3394,7 @@ fn video_megu_rows(ctx: &mut Ctx, y0: i32) {
         ctx,
         row(13, 1),
         OptSlot::Live(WidgetId::VideoLod, SettingKey::VideoLod),
-        ("LOD", "遠景LOD"),
+        ("Far Plane", "遠方距離"),
         v.lod.label(lang),
     );
     opt_cycle(

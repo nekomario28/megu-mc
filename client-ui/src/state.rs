@@ -365,15 +365,21 @@ impl VideoPreset {
     }
 }
 
-/// Distant-horizon LOD tier beyond full-detail view distance.
+/// Far-plane/haze tier beyond full-detail view distance.
+///
+/// TODO(W12-LOD): this currently only widens `camera.far` (and the
+/// matching haze falloff) — it draws no LOD geometry. Real LOD columns
+/// should come from `client-port/src/lod.rs` `summarize_column` output
+/// (already summarized by `client-app`'s `LodManager`); wire those cells
+/// into the renderer before re-advertising this as "LOD".
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LodMode {
-    /// No LOD drawing.
+    /// No extended far plane.
     #[default]
     Off,
-    /// LOD columns out to 64 chunks.
+    /// Far plane out to 64 chunks.
     Medium,
-    /// LOD columns out to 128 chunks.
+    /// Far plane out to 128 chunks.
     Far,
 }
 

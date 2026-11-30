@@ -60,8 +60,8 @@ pub enum QualityPreset {
     /// The default everyday profile — comfortable 60+ fps on typical
     /// desktop GPUs with all readability features on.
     Balanced,
-    /// Maximum beauty for showcases and screenshots: far LOD, shaders
-    /// on, high-resolution shadows, uncapped frame rate.
+    /// Maximum beauty for showcases and screenshots: extended far plane,
+    /// shaders on, high-resolution shadows, uncapped frame rate.
     Cinematic,
     /// Tuned for the Steam Deck (and similar handhelds): locked 60 fps,
     /// medium draw distance, modest shadows — smooth without cooking
@@ -102,7 +102,7 @@ impl QualityPreset {
                 "Everyday default: 12 chunks, smooth lighting, VSync, all comfort effects on."
             }
             (Self::Cinematic, UiLang::En) => {
-                "Maximum beauty: 32 chunks + far LOD, shaders, 2048px shadows, uncapped fps."
+                "Maximum beauty: 32 chunks + extended far plane, shaders, 2048px shadows, uncapped fps."
             }
             (Self::SteamDeck60, UiLang::En) => {
                 "Handheld sweet spot: 10 chunks, modest shadows, locked 60 fps."
@@ -114,7 +114,7 @@ impl QualityPreset {
                 "日常プレイの標準: 12チャンク・スムースライティング・垂直同期あり。"
             }
             (Self::Cinematic, UiLang::Ja) => {
-                "最高画質: 32チャンク+遠景LOD・シェーダー・2048px影・fps無制限。"
+                "最高画質: 32チャンク+遠方距離・シェーダー・2048px影・fps無制限。"
             }
             (Self::SteamDeck60, UiLang::Ja) => {
                 "携帯機向け最適化: 10チャンク・控えめな影・60fps固定。"
@@ -215,7 +215,7 @@ impl QualityPreset {
 pub struct QualityPresetSpec {
     /// View/render distance in chunks (`6..=32`).
     pub render_distance_chunks: u8,
-    /// Distant-LOD column drawing.
+    /// Extended camera far plane / haze distance.
     pub lod: LodMode,
     /// GPU pipeline the renderer should negotiate.
     pub gpu_backend: GpuBackend,

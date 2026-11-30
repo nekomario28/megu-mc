@@ -14358,6 +14358,11 @@ fn mouse_pitch_delta(delta_y: f64, invert_y: bool) -> f64 {
     }
 }
 
+/// Camera far plane for the video settings: `LodMode` only extends the
+/// far plane (and haze falloff) — it does not draw LOD geometry.
+/// TODO(W12-LOD): real LOD cells should come from `client-port/src/lod.rs`
+/// `summarize_column` via `client-app`'s `LodManager`; until then this is
+/// a far-plane/haze control only.
 fn effective_camera_far(view_distance: u8, lod: LodMode) -> f32 {
     let chunks = match lod {
         LodMode::Off => i32::from(view_distance),
