@@ -1789,6 +1789,7 @@ mod entity_fluid_tests {
             inv_state_id: AtomicI32::new(0),
             generic_kill_pending: AtomicBool::new(false),
             use_on_resend: Mutex::new(None),
+            chunk_warm: Mutex::new(HashMap::new()),
         });
         let old_clients = std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner()));
         clients().lock().unwrap_or_else(|e| e.into_inner()).push(dummy_client);

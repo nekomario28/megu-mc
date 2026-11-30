@@ -2248,7 +2248,25 @@ struct Client {
     // cell and `clicked + face` at the end of every use_on; the next queued
     // flush emits them so they carry post-write states like vanilla's tail.
     use_on_resend: UseOnResend,
+    // Warm-pass state for the chunk sender: per-column frame-build tickets
+    // still in flight and the tick of the last lookup, so a tick never
+    // recomputes a revision for a build already queued (vanilla's ChunkMap
+    // keeps the same "already scheduled" knowledge in its chunk futures).
+    chunk_warm: Mutex<HashMap<(i32, i32), ChunkWarmEntry>>,
 }
+
+/// One column's warm-pass record: the delivery-pool ticket when a frame
+/// build is queued, and the tick the last cache probe ran (a declined or
+/// failed build is retried after `WARM_RETRY_TICKS`, not every tick).
+struct ChunkWarmEntry {
+    attempted: u64,
+    ticket: Option<async_chunk_delivery::Ticket<FrameOutcome>>,
+}
+
+/// Ticks between warm-pass retries for a column whose build could not be
+/// queued (pool full) or resolved without caching — 10 ticks = 0.5 s at the
+/// vanilla 20 TPS cadence.
+const WARM_RETRY_TICKS: u64 = 10;
 
 // Per-player bed occupancy: the bed position, game ticks slept so far and the
 // `last_hurt` watermark at sleep entry so damage wakes the player.
@@ -4341,6 +4359,13 @@ fn interest_tick() {
     for client in &cls {
         sync_entity_interest_indexed(client, &ents, &index);
     }
+    // Publish for chunk pairing: vanilla's `ServerEntity.sendPairingData`
+    // fires when the chunk is sent — between interest sweeps — so the chunk
+    // sender reads this snapshot instead of waiting for the next sweep.
+    *INTEREST_SNAPSHOT
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(InterestSnapshot { ents, index }));
     dig_progress_tick(&cls);
     combat_tick(&cls);
     flight_kick_tick(&cls);
@@ -8878,7 +8903,6 @@ fn stream_chunks(
     ack: &mut ChunkFeedback,
     dim: DimId,
     window: ChunkWindow,
-    yaw: f32,
     // the centre is announced when the window moves (spawn, view request,
     // player crossing a chunk) - not on every batch, or a client pacing its own
     // batches would see the centre move while nothing did
@@ -8895,17 +8919,27 @@ fn stream_chunks(
     allow_generate: bool,
 ) {
     let tick = TICK_IDX.load(Ordering::Relaxed);
-    let select = |delivery: &mut connection_limits::ChunkDelivery| {
-        let previous = delivery.window();
-        let news = delivery.next_batch(window, sent, yaw, ack, tick);
-        (previous, news)
-    };
-    let (previous, news) = if let Some(delivery) = initial_delivery {
-        select(delivery)
+    // This is the synchronous arm — the pre-play initial stream on the raw
+    // login socket, where the caller waits on builds inline. Pending is fed
+    // with every admissible unsent chunk and selection runs the same vanilla
+    // `PlayerChunkSender` machine the per-tick play pass drives.
+    let previous = if let Some(delivery) = initial_delivery {
+        delivery.note_window(window)
     } else {
-        sock.with(|s| with_play_wire(s, |play| select(&mut play.chunk_delivery)))
-            .unwrap_or_else(|| select(&mut connection_limits::ChunkDelivery::default()))
+        sock.with(|s| with_play_wire(s, |play| play.chunk_delivery.note_window(window)))
+            .flatten()
     };
+    ack.retain_pending(|c| window.contains(c) && !sent.contains(&c));
+    for c in window.unsent(sent) {
+        if allow_generate || spectator_chunk_allowed(dim, c.0, c.1) {
+            ack.mark_pending(c);
+        }
+    }
+    let news: Vec<(i32, i32)> = ack
+        .select_batch(window.center, tick, |_| Some(()))
+        .into_iter()
+        .map(|(c, _)| c)
+        .collect();
     let news = if allow_generate {
         news
     } else {
@@ -9029,7 +9063,9 @@ fn stream_chunks(
             cx,
             cz,
             gen,
-            occluded.then(|| underground_occlude_ceil(dim, cx, cz)).flatten(),
+            occluded
+                .then(|| underground_occlude_ceil(dim, cx, cz))
+                .flatten(),
         );
         if let Some(t) = __t {
             use std::sync::atomic::Ordering;
@@ -10288,6 +10324,22 @@ fn update_underground_lane(me: &Client) -> bool {
 }
 
 fn pump_client_chunks(client: &Client, announce_center: bool) -> bool {
+    chunk_send_for_client(client, announce_center)
+}
+
+/// Vanilla `MinecraftServer.tickChildren`'s "send chunks" phase calls
+/// `PlayerChunkSender.sendNextChunks` for every player every tick. The port
+/// splits that into a warm pass — queue frame builds for everything the
+/// sender may pick — and a locked select+send that only writes frames the
+/// shared cache already holds, so a send never waits on a build and the
+/// connection thread only ever owns writes.
+fn chunk_send_tick() {
+    for client in client_snapshot() {
+        chunk_send_for_client(&client, false);
+    }
+}
+
+fn chunk_send_for_client(client: &Client, announce_center: bool) -> bool {
     let __t = Instant::now();
     let occluded = update_underground_lane(client);
     let __t0 = __t.elapsed();
@@ -10295,38 +10347,435 @@ fn pump_client_chunks(client: &Client, announce_center: bool) -> bool {
     // Read it before the batch guards: `client_dim_pos` takes `dim`/`pos`,
     // and holding `chunks`/`gen` across that acquisition would invert the
     // `dim → chunks` order other readers use.
-    let (dim, x, _, z, yaw, _) = client_dim_pos(client);
-    let mut ack = client.chunk_ack.lock().unwrap_or_else(|e| e.into_inner());
+    let (dim, x, _, z, ..) = client_dim_pos(client);
     let view = *client.view.lock().unwrap_or_else(|e| e.into_inner());
+    let window = ChunkWindow::at(x, z, view);
+    let player = (x, z);
+    let allow_generate =
+        !client.is_spectator() || gamerule_live_value("spectatorsGenerateChunks") != 0;
+    warm_chunk_frames(client, dim, window, occluded, allow_generate);
+    // `seen` precedes `ack` here for the same reason `switch_client_dimension`
+    // takes it first: entity pairing inside the batch mutates `seen`, and the
+    // interest sweep holds `seen → chunks`.
+    let mut seen = client.seen.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ack = client.chunk_ack.lock().unwrap_or_else(|e| e.into_inner());
     let mut chunks = client.chunks.lock().unwrap_or_else(|e| e.into_inner());
     let mut gen = client.gen_sources.lock().unwrap_or_else(|e| e.into_inner());
     let __t1 = __t.elapsed();
-    // `client.sock` is deliberately NOT held here: `stream_chunks` locks it
-    // per wire operation so a delivery wait on `SAVE_LOCK`/worldgen never
-    // parks the mutex a tick-side block-entity send needs.
+    // `client.sock` is deliberately NOT held here: sends lock it per wire
+    // operation so a delivery wait on `SAVE_LOCK`/worldgen never parks the
+    // mutex a tick-side block-entity send needs.
     let mut csock = ChunkSock::Locked(&client.sock);
-    stream_chunks(
+    let pending = chunk_send_pass_locked(
+        client,
         &mut csock,
+        &mut seen,
+        &mut ack,
         &mut chunks,
         &mut gen,
-        &mut ack,
         dim,
-        ChunkWindow::at(x, z, view),
-        yaw,
-        announce_center,
-        None,
+        window,
         occluded,
-        !client.is_spectator() || gamerule_live_value("spectatorsGenerateChunks") != 0,
+        allow_generate,
+        announce_center,
+        player,
+        view,
     );
     let __t2 = __t.elapsed();
     if conn_prof() && __t2 > Duration::from_millis(50) {
-        eprintln!("[conn-prof] pump stages lane={__t0:?} locks={:?} stream={:?}", __t1 - __t0, __t2 - __t1);
+        eprintln!(
+            "[conn-prof] pump stages lane={__t0:?} locks={:?} stream={:?}",
+            __t1 - __t0,
+            __t2 - __t1
+        );
     }
-    !ack.awaiting()
-        && with_sock(&client.sock, |s| {
-            with_play_wire(s, |play| play.chunk_delivery.has_pending())
+    pending
+}
+
+/// Vanilla `ChunkMap.updateChunkTracking`'s FULL marking, run ahead of
+/// `sendNextChunks`: for every unsent window chunk and the one-chunk halo its
+/// light reads, make sure a frame build is queued on the delivery pool and —
+/// once it lands — that the chunk's own emitters are recorded in `gen`.
+///
+/// Runs without the sender locks and never waits on a build:
+/// `chunk_frame_pool` dedups repeat requests, `stream_gen` dedups generation
+/// tickets, `chunk_warm` remembers which columns already have a build in
+/// flight so a tick never recomputes a revision for queued work, and
+/// `Ticket::poll` harvests `own_emitters` into `gen` as workers finish —
+/// the same bookkeeping `stream_chunk_frames_async` does for chunks it
+/// sends, done here for chunks still waiting on their light.
+fn warm_chunk_frames(
+    client: &Client,
+    dim: DimId,
+    window: ChunkWindow,
+    occluded: bool,
+    allow_generate: bool,
+) {
+    let tick = TICK_IDX.load(Ordering::Relaxed);
+    // `sent` is sampled and released before `gen`/`chunk_warm` are taken: the
+    // send pass holds `chunks → gen`, so nesting them here in the other order
+    // could deadlock a tick-side warm against a connection-side send.
+    let sent = client.chunks.lock().unwrap_or_else(|e| e.into_inner());
+    let mut warm: std::collections::HashSet<(i32, i32)> = std::collections::HashSet::new();
+    for c in window.unsent(&sent) {
+        // The halo is the 3x3 emitter neighbourhood `block_light_sections_dim`
+        // and `light_dirty_for_dim` read: a chunk's light is only final once
+        // every neighbour that can contribute has recorded emitters.
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                let n = (c.0 + dx, c.1 + dz);
+                if allow_generate || spectator_chunk_allowed(dim, n.0, n.1) {
+                    warm.insert(n);
+                }
+            }
+        }
+    }
+    drop(sent);
+    let mut warm_state = client.chunk_warm.lock().unwrap_or_else(|e| e.into_inner());
+    let mut gen = client.gen_sources.lock().unwrap_or_else(|e| e.into_inner());
+    // Harvest resolved builds first: `FrameOutcome::Uncached` carries the
+    // chunk's own emitters — the same insert the send loop performs — while
+    // `Cached` outcomes need nothing (the shared cache already holds the
+    // frame the sender's own lookup will hit).
+    let resolved: Vec<((i32, i32), Option<Arc<FrameOutcome>>)> = warm_state
+        .iter()
+        .filter_map(|(c, e)| {
+            e.ticket
+                .as_ref()
+                .and_then(|t| t.poll())
+                .map(|outcome| (*c, outcome))
         })
-        .unwrap_or(false)
+        .collect();
+    for (c, outcome) in resolved {
+        warm_state.remove(&c);
+        if let Some(outcome) = outcome {
+            if let FrameOutcome::Uncached { own_emitters, .. } = &*outcome {
+                gen.insert(c, own_emitters.clone());
+            }
+        }
+    }
+    // Bound the state map to the live warm set: columns that left the window
+    // (or whose lane flipped) are re-probed fresh if they ever return.
+    warm_state.retain(|c, _| warm.contains(c));
+    if warm.is_empty() {
+        return;
+    }
+    let compression = with_sock(&client.sock, |s| socket_compression(s));
+    for (cx, cz) in warm {
+        if gen.contains_key(&(cx, cz)) {
+            warm_state.remove(&(cx, cz));
+            continue;
+        }
+        if let Some(entry) = warm_state.get(&(cx, cz)) {
+            // A queued build is already on its way; a declined one retries on
+            // the `WARM_RETRY_TICKS` cadence instead of every tick.
+            if entry.ticket.is_some() || tick.saturating_sub(entry.attempted) < WARM_RETRY_TICKS {
+                continue;
+            }
+        }
+        match chunk_frame_lookup(compression, &mut gen, dim, cx, cz, occluded) {
+            ChunkFrameLookup::Hit(_) => {
+                warm_state.remove(&(cx, cz));
+            }
+            ChunkFrameLookup::Miss(plan) => {
+                let gen_ticket = allow_generate
+                    .then(|| stream_gen::request(dim, cx, cz))
+                    .flatten();
+                let job = FrameJob {
+                    plan: *plan,
+                    gen: gen_neighborhood(&gen, cx, cz),
+                    compression,
+                    gen_ticket,
+                };
+                let ticket =
+                    chunk_frame_pool().request((dim, cx, cz, occluded, plan.revision), job);
+                warm_state.insert(
+                    (cx, cz),
+                    ChunkWarmEntry {
+                        attempted: tick,
+                        ticket,
+                    },
+                );
+            }
+        }
+    }
+}
+
+/// The locked half of `sendNextChunks`: window reconcile, pending feed,
+/// vanilla quota selection, and the batch write. `resolve` inside
+/// `select_batch` is the port's `ChunkMap.getChunk` — a cache `Hit` is a
+/// `LevelChunk` that can go out now, a `Miss` stays pending exactly like a
+/// chunk that has not reached FULL.
+#[allow(clippy::too_many_arguments)]
+fn chunk_send_pass_locked(
+    client: &Client,
+    sock: &mut ChunkSock<'_>,
+    seen: &mut HashSet<i32>,
+    ack: &mut ChunkFeedback,
+    sent: &mut HashSet<(i32, i32)>,
+    gen: &mut GenSources,
+    dim: DimId,
+    window: ChunkWindow,
+    occluded: bool,
+    allow_generate: bool,
+    announce_center: bool,
+    // Entity pairing reads both while the sender locks are held; they are
+    // sampled before the locks so the pass never nests `pos`/`view` inside
+    // `seen → ack → chunks → gen`.
+    player: (f64, f64),
+    view: i32,
+) -> bool {
+    let tick = TICK_IDX.load(Ordering::Relaxed);
+    let compression = sock.with(|s| socket_compression(s));
+    let previous = sock
+        .with(|s| with_play_wire(s, |play| play.chunk_delivery.note_window(window)))
+        .flatten();
+    // chunks leaving the window get an explicit unload — vanilla keeps
+    // client memory bounded and the set now means exactly "chunks the
+    // client holds" (updates must only target holders).
+    for c in window.leaving(previous, sent) {
+        let mut p = Vec::with_capacity(8);
+        p.extend_from_slice(&c.1.to_be_bytes()); // wire order: chunkZ, chunkX
+        p.extend_from_slice(&c.0.to_be_bytes());
+        if sock.with(|s| send_packet(s, 0x21, p)).is_err() {
+            return true;
+        }
+        sent.remove(&c);
+    }
+    // `gen` keeps the window plus a one-chunk halo: a held chunk's light
+    // still reads neighbour emitters after that neighbour leaves the send
+    // window, and dropping the entry would make the next rebuild wrong.
+    let keep = i64::from(window.radius) + 2;
+    let (wx, wz) = (i64::from(window.center.0), i64::from(window.center.1));
+    gen.retain(|&(x, z), _| (i64::from(x) - wx).abs() <= keep && (i64::from(z) - wz).abs() <= keep);
+    // Defense-in-depth bound: `sent` may never hold more than one window
+    // bounding box. The prune above already enforces it exactly; this retain
+    // is the explicit invariant against any path that could insert outside
+    // the window without pruning.
+    if sent.len() > sent_chunks_bound(window.radius) {
+        sent.retain(|&c| window.contains(c));
+    }
+    // The centre update is not part of a batch, but it is the answer a view
+    // request waits for even when nothing new is to be sent.
+    if announce_center || previous.is_some_and(|old| old != window) {
+        let mut vp = Vec::new();
+        write_varint(&mut vp, i64::from(window.center.0));
+        write_varint(&mut vp, i64::from(window.center.1));
+        if sock.with(|s| send_packet(s, 0x54, vp)).is_err() {
+            return true;
+        }
+    }
+    // Feed `pendingChunks`: vanilla's ChunkMap marks a chunk when it reaches
+    // FULL; here the equivalent is light-final — every emitter the frame's
+    // light fallback can read is already recorded in `gen`, so the bytes it
+    // sends need no relight (F7).
+    for c in window.unsent(sent) {
+        if ack.pending_contains(c) {
+            continue;
+        }
+        if !allow_generate && !spectator_chunk_allowed(dim, c.0, c.1) {
+            continue;
+        }
+        if chunk_light_settled(dim, c.0, c.1, gen, allow_generate) {
+            ack.mark_pending(c);
+        }
+    }
+    ack.retain_pending(|c| window.contains(c) && !sent.contains(&c));
+    ack.retain_gated_sent(|c| window.contains(c));
+    let batch = ack.select_batch(window.center, tick, |c| {
+        match chunk_frame_lookup(compression, gen, dim, c.0, c.1, occluded) {
+            ChunkFrameLookup::Hit(frame) => Some(frame),
+            // Not built yet: the chunk stays pending and the warm pass keeps
+            // its build queued — a send never waits on one.
+            ChunkFrameLookup::Miss(_) => None,
+        }
+    });
+    if !batch.is_empty() {
+        if sock.with(|s| send_packet(s, 0x0d, vec![])).is_err() {
+            return true;
+        }
+        let player_chunk = (spatial_chunk_coord(player.0), spatial_chunk_coord(player.1));
+        // One snapshot read per batch — the interest sweep republishes it
+        // every tick, and pairing must not re-lock per chunk.
+        let interest = INTEREST_SNAPSHOT
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        // Chunks delivered under the light-settled gate encode final light;
+        // `note_chunk_delivered` still collects dirty neighbours for the
+        // ungated sends (pre-play initial stream, lane resends) that may
+        // genuinely need a relight.
+        let mut dirty: std::collections::HashSet<(i32, i32)> = std::collections::HashSet::new();
+        let mut delivered = 0usize;
+        for ((cx, cz), frame) in &batch {
+            if sock
+                .with(|s| write_shared_frame_arc(s, frame.clone()))
+                .is_err()
+            {
+                return true;
+            }
+            delivered += 1;
+            note_chunk_delivered(sock, sent, gen, &mut dirty, dim, *cx, *cz);
+            ack.mark_gated_sent((*cx, *cz));
+            // Vanilla `ServerEntity.sendPairingData`: entities whose chunk
+            // just went out spawn in the same batch, spawn + data +
+            // equipment bundled, instead of waiting for the interest sweep.
+            pair_chunk_entities(
+                client,
+                seen,
+                sock,
+                dim,
+                *cx,
+                *cz,
+                player,
+                player_chunk,
+                view,
+                interest.as_deref(),
+            );
+        }
+        // A neighbour lit before this batch could not see the emitters
+        // generated now, so its light is recomputed and re-sent — but only
+        // for chunks that were NOT themselves sent under the settled gate:
+        // a gated chunk's neighbours already had its emitters recorded when
+        // they went out, so resending them would repeat identical bytes.
+        for (cx, cz) in dirty {
+            if !sent.contains(&(cx, cz)) || ack.gated_sent_contains(&(cx, cz)) {
+                continue;
+            }
+            let __t = chunkprof::enabled().then(std::time::Instant::now);
+            let pkt = update_light_packet_lane(
+                dim,
+                cx,
+                cz,
+                gen,
+                occluded
+                    .then(|| underground_occlude_ceil(dim, cx, cz))
+                    .flatten(),
+            );
+            if let Some(t) = __t {
+                use std::sync::atomic::Ordering;
+                chunkprof::add(&chunkprof::RE_LIGHT, t);
+                chunkprof::RE_LIGHT_N.fetch_add(1, Ordering::Relaxed);
+            }
+            if sock.with(|s| send_packet(s, 0x2a, pkt)).is_err() {
+                return true;
+            }
+        }
+        let mut bf = Vec::new();
+        write_varint(&mut bf, delivered as i64);
+        if sock.with(|s| send_packet(s, 0x0c, bf)).is_ok() {
+            ack.sent_batch(Instant::now(), delivered);
+        }
+    }
+    ack.has_pending() || window.unsent(sent).next().is_some()
+}
+
+/// F7 gate: a chunk may enter `pendingChunks` only when the light its frame
+/// will encode is final — the port's `FULL`. Vanilla reaches that state when
+/// the chunk and its neighbourhood are generated and lit; here the proofs
+/// are:
+///
+/// - the live-light engine holds a settled, version-current result for it, or
+/// - every chunk in its 3x3 emitter neighbourhood already has recorded
+///   emitters in `gen` — or can never produce any for this client (an
+///   ungenerated neighbour under `spectatorsGenerateChunks=off` legitimately
+///   contributes nothing).
+///
+/// `gen` is checked before `settled_live_light` because the common case is
+/// the cheap hashmap scan; the settled lookup is the fallback for chunks the
+/// live engine already owns.
+fn chunk_light_settled(
+    dim: DimId,
+    cx: i32,
+    cz: i32,
+    gen: &GenSources,
+    allow_generate: bool,
+) -> bool {
+    let mut gen_complete = true;
+    for dx in -1..=1 {
+        for dz in -1..=1 {
+            let (nx, nz) = (cx + dx, cz + dz);
+            if gen.contains_key(&(nx, nz)) {
+                continue;
+            }
+            if allow_generate || spectator_chunk_allowed(dim, nx, nz) {
+                gen_complete = false;
+                break;
+            }
+        }
+        if !gen_complete {
+            break;
+        }
+    }
+    gen_complete || settled_live_light(dim, cx, cz).is_some()
+}
+
+/// The entity interest snapshot `interest_tick` publishes for chunk
+/// pairing: vanilla's `ServerEntity.sendPairingData` fires when the chunk is
+/// sent, which is earlier than the next interest sweep. Global, not
+/// thread-local: the tick thread publishes it and both the tick sender and
+/// connection-thread pumps read it.
+static INTEREST_SNAPSHOT: OnceLock<Mutex<Option<Arc<InterestSnapshot>>>> = OnceLock::new();
+
+struct InterestSnapshot {
+    ents: Vec<TrackedSpawn>,
+    index: InterestChunkIndex,
+}
+
+fn pair_chunk_entities(
+    client: &Client,
+    seen: &mut HashSet<i32>,
+    sock: &mut ChunkSock<'_>,
+    dim: DimId,
+    cx: i32,
+    cz: i32,
+    player: (f64, f64),
+    player_chunk: (i32, i32),
+    view: i32,
+    snapshot: Option<&InterestSnapshot>,
+) {
+    let Some(snapshot) = snapshot else {
+        return;
+    };
+    let Some(&(start, end)) = snapshot.index.ranges.get(&(dim, cx, cz)) else {
+        return;
+    };
+    for &entity_index in &snapshot.index.order[start..end] {
+        let entity = &snapshot.ents[entity_index];
+        let eid = entity.eid;
+        if seen.contains(&eid)
+            || !interest_entity_eligible(client, entity, dim, player, player_chunk, view)
+        {
+            continue;
+        }
+        // The same bundle `sync_entity_interest_indexed_inner` emits:
+        // spawn + data + equipment inside one bundle delimiter pair.
+        let packets = entity.spawn.packets();
+        let bundled = packets.len() > 1;
+        let mut delivered = true;
+        sock.with(|s| {
+            if bundled && send_packet(s, 0x00, encode_play_bundle_delimiter().1).is_err() {
+                delivered = false;
+                return;
+            }
+            for (id, body) in packets {
+                if id == 0x01 {
+                    with_play_wire(s, |play| play.remember_spawn(&body));
+                }
+                if send_packet(s, id, body).is_err() {
+                    delivered = false;
+                    return;
+                }
+            }
+            if bundled && send_packet(s, 0x00, encode_play_bundle_delimiter().1).is_err() {
+                delivered = false;
+            }
+        });
+        if delivered {
+            seen.insert(eid);
+        }
+    }
 }
 
 /// Skip one **unnamed-root** network NBT value (the shape carried inside a
@@ -10637,27 +11086,12 @@ fn switch_client_dimension(
     }
     // The new level's border, before any destination chunk reaches the client.
     send_initialize_border(me);
-    // A dimension hop re-derives the lane from scratch: Nether/End always get
-    // the real lane, and the hysteresis restarts on the new surface.
-    let dim_occluded = update_underground_lane(me);
-    {
-        let mut ch = me.chunks.lock().unwrap_or_else(|e| e.into_inner());
-        let mut gen = me.gen_sources.lock().unwrap_or_else(|e| e.into_inner());
-        let mut csock = ChunkSock::Locked(&me.sock);
-        stream_chunks(
-            &mut csock,
-            &mut ch,
-            &mut gen,
-            &mut ack,
-            new_dim,
-            ChunkWindow::at(target.0, target.2, view),
-            target.3,
-            true,
-            None,
-            dim_occluded,
-            !me.is_spectator() || gamerule_live_value("spectatorsGenerateChunks") != 0,
-        );
-    }
+    // The new level's chunks stream through the same per-tick sender every
+    // player uses: `sendNextChunks` announces the respawn centre on its
+    // first pass (`announce_center`), warms the destination frames, and the
+    // sender locks were released above so this re-enters them cleanly.
+    drop(ack);
+    chunk_send_for_client(me, true);
 }
 
 /// The registry name of the block a nether portal's interior is made of.
@@ -21167,18 +21601,34 @@ mod connection_limits_wire_tests {
         gone.sort();
         assert_eq!(gone, [(-3, -3), (-3, 3)]);
         sent.retain(|&c| window.contains(c));
+        // Vanilla `PlayerChunkSender` picks the nearest `floor(quota)` pending
+        // chunks by squared chunk distance — there is no yaw term.
         let mut feedback = connection_limits::chunk_feedback(25);
         feedback.acknowledge(&25.0f32.to_be_bytes()).unwrap();
-        let south = connection_limits::ChunkDelivery::default()
-            .next_batch(window, &sent, 0.0, &feedback, 0);
+        let window_chunks: Vec<(i32, i32)> = (-4..=4)
+            .flat_map(|x| (-4..=4).map(move |z| (x, z)))
+            .filter(|&c| window.contains(c) && !sent.contains(&c))
+            .collect();
+        for &c in &window_chunks {
+            feedback.mark_pending(c);
+        }
+        let south = feedback.select_batch(window.center, 0, |c| Some(c));
         assert_eq!(south.len(), 25);
-        assert_eq!(south[0], (1, 0));
-        assert!(south[1].1 > 0);
+        assert_eq!(south[0].0, window.center);
+        let center = window.center;
+        let dist = |c: (i32, i32)| {
+            let dx = i64::from(c.0) - i64::from(center.0);
+            let dz = i64::from(c.1) - i64::from(center.1);
+            dx * dx + dz * dz
+        };
+        assert!(south.windows(2).all(|w| dist(w[0].0) <= dist(w[1].0)));
+        assert!(south
+            .iter()
+            .all(|(c, _)| window.contains(*c) && !sent.contains(c)));
         assert_eq!(
-            south.iter().copied().collect::<HashSet<_>>().len(),
+            south.iter().map(|(c, _)| *c).collect::<HashSet<_>>().len(),
             south.len()
         );
-        assert!(south.iter().all(|c| !sent.contains(c)));
         assert_eq!(window.leaving(Some(window), &sent), []);
         let smaller = ChunkWindow {
             center: (5, 0),
@@ -21189,43 +21639,62 @@ mod connection_limits_wire_tests {
 
     #[test]
     fn chunk_feedback_seeds_the_vanilla_nine_per_tick_pace_and_backpressures() {
-        // `PlayerChunkSender` opens at 9.0 chunks/tick; `set_window` widens the
-        // ceiling without lifting the seeded rate.
+        // `PlayerChunkSender` opens at 9.0 chunks/tick; the view window only
+        // bounds `pendingChunks`, it does not lift the seeded rate.
         let mut feedback = ChunkFeedback::new(VANILLA_SEED_CHUNKS_PER_TICK);
         connection_limits::set_chunk_feedback_window(&mut feedback, window_batch(10));
-        assert_eq!(feedback.batch_size(), VANILLA_SEED_CHUNKS_PER_TICK);
 
         let window = ChunkWindow {
             center: (0, 0),
             radius: 2,
         };
-        let sent = HashSet::new();
-        let now = Instant::now();
-        // First batch is ungated (no ack seen yet) and trickles at the seed.
-        let mut delivery = connection_limits::ChunkDelivery::default();
-        let first = delivery.next_batch(window, &sent, 0.0, &feedback, 0);
-        assert_eq!(first.len(), VANILLA_SEED_CHUNKS_PER_TICK);
-        feedback.sent_batch(now, first.len());
-
-        // The client acks once, then the next batch must pause until its ack —
-        // backpressure, never a disconnect.
-        feedback.acknowledge(&30.0f32.to_be_bytes()).unwrap();
-        let second = delivery.next_batch(window, &sent, 0.0, &feedback, 1);
-        assert_eq!(second.len(), 30);
-        feedback.sent_batch(now, second.len());
-        assert!(feedback.awaiting());
-        for tick in 2..10 {
-            assert!(
-                delivery
-                    .next_batch(window, &sent, 0.0, &feedback, tick)
-                    .is_empty(),
-                "an unacknowledged batch pauses sending at tick {tick}"
-            );
+        let window_chunks: Vec<(i32, i32)> = (-4..=4)
+            .flat_map(|x| (-4..=4).map(move |z| (x, z)))
+            .filter(|&c| window.contains(c))
+            .collect();
+        for &c in &window_chunks {
+            feedback.mark_pending(c);
         }
+        // First batch is ungated (no ack seen yet) and trickles at the seed.
+        let first = feedback.select_batch(window.center, 0, |c| Some(c));
+        assert_eq!(first.len(), VANILLA_SEED_CHUNKS_PER_TICK);
+        // One `sendNextChunks` per tick: the same tick cannot send twice.
+        assert!(feedback
+            .select_batch(window.center, 0, |c| Some(c))
+            .is_empty());
+        // `maxUnacknowledgedBatches` is still 1: the next tick waits for the ack.
+        assert!(feedback
+            .select_batch(window.center, 1, |c| Some(c))
+            .is_empty());
+        // The ack lands `unacked` on 0, resetting quota to 1.0 and arming the
+        // 10-batch cap; desired becomes the client's 30.
         feedback.acknowledge(&30.0f32.to_be_bytes()).unwrap();
+        let second = feedback.select_batch(window.center, 2, |c| Some(c));
+        assert_eq!(second.len(), 30);
+        // Batches keep going out at the client pace until ten are outstanding.
+        let mut tick = 3u64;
+        while !feedback.awaiting() && tick < 40 {
+            for i in 0..40 {
+                feedback.mark_pending((200 + i as i32, tick as i32));
+            }
+            feedback.select_batch(window.center, tick, |c| Some(c));
+            tick += 1;
+        }
         assert!(
-            !delivery
-                .next_batch(window, &sent, 0.0, &feedback, 10)
+            feedback.awaiting(),
+            "ten unacked batches fill the armed cap"
+        );
+        assert!(feedback
+            .select_batch(window.center, tick, |c| Some(c))
+            .is_empty());
+        // The next ack drops one slot and the gate reopens.
+        feedback.acknowledge(&30.0f32.to_be_bytes()).unwrap();
+        for i in 0..40 {
+            feedback.mark_pending((300 + i as i32, tick as i32));
+        }
+        assert!(
+            !feedback
+                .select_batch(window.center, tick, |c| Some(c))
                 .is_empty(),
             "the ack reopens the gate"
         );
@@ -21636,6 +22105,102 @@ mod sleep_protocol_parity_tests {
         assert_eq!(read_varint(&mut sl), Some(1), "incremented stateId");
         assert_eq!(read_varint(&mut sl), Some(46), "slot count");
         assert!(!container_state_stale(&client, 0, 1));
+    }
+
+    #[test]
+    fn chunk_pairing_spawns_eligible_entities_with_their_chunk() {
+        let (client, mut peer) = effect_tests::client_pair();
+        client.enter_play_wire(None, Default::default());
+        // One mob standing in chunk (0, 0), inside the player's view.
+        let entity = TrackedSpawn {
+            dim: DimId::Overworld,
+            range: 64,
+            eid: 777,
+            x: 8.5,
+            z: 8.5,
+            cx: 0,
+            cz: 0,
+            spawn: SpawnDescriptor::Typed {
+                eid: 777,
+                etype: 0,
+                x: 8.5,
+                y: 64.0,
+                z: 8.5,
+            },
+        };
+        let index = InterestChunkIndex::new(std::slice::from_ref(&entity));
+        let snapshot = InterestSnapshot {
+            ents: vec![entity],
+            index,
+        };
+        let mut seen = client.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let mut csock = ChunkSock::Locked(&client.sock);
+        pair_chunk_entities(
+            &client,
+            &mut seen,
+            &mut csock,
+            DimId::Overworld,
+            0,
+            0,
+            (0.0, 0.0),
+            (0, 0),
+            8,
+            Some(&snapshot),
+        );
+        drop(csock);
+        drop(seen);
+        // Vanilla `ServerEntity.sendPairingData`: the spawn rides the chunk's
+        // batch, so the entity is on the wire before `seen` even marks it.
+        assert_eq!(
+            read_packet(&mut peer, deadline()).map(|(id, _)| id),
+            Some(0x01)
+        );
+        assert!(client
+            .seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&777));
+        // A second delivery of the same column does not respawn it.
+        let mut csock = ChunkSock::Locked(&client.sock);
+        let mut seen = client.seen.lock().unwrap_or_else(|e| e.into_inner());
+        pair_chunk_entities(
+            &client,
+            &mut seen,
+            &mut csock,
+            DimId::Overworld,
+            0,
+            0,
+            (0.0, 0.0),
+            (0, 0),
+            8,
+            Some(&snapshot),
+        );
+        drop(csock);
+        drop(seen);
+        assert_eq!(
+            read_packet(&mut peer, Instant::now() + Duration::from_millis(200)),
+            None,
+            "an already-seen entity must not spawn twice"
+        );
+    }
+
+    #[test]
+    fn light_gate_waits_for_the_three_by_three_emitters() {
+        let gen = GenSources::new();
+        // Every 3x3 neighbour recorded: the chunk's fallback light is final.
+        let mut full = GenSources::new();
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                full.insert((dx, dz), Vec::new());
+            }
+        }
+        assert!(chunk_light_settled(DimId::Overworld, 0, 0, &full, true));
+        // One missing neighbour keeps the chunk out of `pendingChunks` — the
+        // warm pass keeps its build queued until the emitters land.
+        let mut hole = full.clone();
+        hole.remove(&(1, 1));
+        assert!(!chunk_light_settled(DimId::Overworld, 0, 0, &hole, true));
+        assert!(!chunk_light_settled(DimId::Overworld, 0, 0, &gen, true));
     }
 
     static SLEEP_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -23964,6 +24529,7 @@ mod p5c_live_tests {
             inv_state_id: AtomicI32::new(0),
             generic_kill_pending: AtomicBool::new(false),
             use_on_resend: Mutex::new(None),
+            chunk_warm: Mutex::new(HashMap::new()),
         });
         (me, peer)
     }
@@ -27650,6 +28216,7 @@ mod p8a_parity_protocol_tests {
             inv_state_id: AtomicI32::new(0),
             generic_kill_pending: AtomicBool::new(false),
             use_on_resend: Mutex::new(None),
+            chunk_warm: Mutex::new(HashMap::new()),
         });
         (me, peer)
     }
@@ -28295,6 +28862,7 @@ mod parity_58_c2s_tests {
             inv_state_id: AtomicI32::new(0),
             generic_kill_pending: AtomicBool::new(false),
             use_on_resend: Mutex::new(None),
+            chunk_warm: Mutex::new(HashMap::new()),
         });
         (me, peer)
     }

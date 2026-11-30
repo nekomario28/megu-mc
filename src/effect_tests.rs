@@ -164,6 +164,7 @@ pub(super) fn client_pair_with_eid(eid: i32) -> (Client, TcpStream) {
         inv_state_id: AtomicI32::new(0),
         generic_kill_pending: AtomicBool::new(false),
         use_on_resend: Mutex::new(None),
+        chunk_warm: Mutex::new(HashMap::new()),
     };
     (client, receiver)
 }

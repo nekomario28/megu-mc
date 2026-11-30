@@ -503,11 +503,15 @@ fn entity_update_interval_ticks(entity_id: &str) -> u32 {
 
 /// A bounded queue of not-yet-serialized chunks. The supplied window is a
 /// scheduling constraint, not a substitute for vanilla's tracked chunk set.
+/// Test-only since the `PlayerChunkSender` port moved pacing into
+/// `crate::ChunkFeedback`.
+#[cfg(test)]
 struct ChunkSendBudget {
     queued: Vec<(i32, i32)>,
     max_chunks_per_tick: usize,
 }
 
+#[cfg(test)]
 impl ChunkSendBudget {
     fn new(max_chunks_per_tick: usize) -> Self {
         Self { queued: Vec::new(), max_chunks_per_tick }
@@ -581,6 +585,9 @@ fn chunk_view_diff(old: (i32, i32), new: (i32, i32), radius: u32)
 
 /// Reorder the complete queue by horizontal look direction, keeping every entry.
 /// Center first, then forward/side/behind; ties use distance and coordinates.
+/// Test-only: production chunk order is vanilla's nearest-by-distance pick in
+/// `ChunkFeedback::select_batch`.
+#[cfg(test)]
 fn prioritize_chunks(chunks: &mut [(i32, i32)], center: (i32, i32), look: (f64, f64)) {
     let valid = look.0.is_finite() && look.1.is_finite();
     // Scale first to avoid overflow with large finite look vectors.

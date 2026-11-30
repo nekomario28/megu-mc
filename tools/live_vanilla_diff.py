@@ -1714,7 +1714,7 @@ class ProbeClient:
         return observation
 
     def play_start(self, chunk_goal=1, chunk_radius=DEFAULT_CHUNK_RADIUS,
-                   entity_listen=DEFAULT_ENTITY_LISTEN, quiet=2.0):
+                   entity_listen=DEFAULT_ENTITY_LISTEN, quiet=5.0):
         """Read play packets through the join burst and the spawn-area chunks.
 
         The observation has three layers: `burst` (every packet id in wire order
@@ -1753,6 +1753,9 @@ class ProbeClient:
         deadline = time.monotonic() + self.timeout
         last_progress = time.monotonic()
         entity_deadline = None
+        chunk_arrivals = []
+        first_chunk_at = None
+        full_window_at = None
         for _ in range(200000):
             now = time.monotonic()
             complete = expected is not None and expected <= set(
@@ -1774,8 +1777,16 @@ class ProbeClient:
                     break
                 raise
             last_progress = time.monotonic()
+            arrived = time.monotonic()
+            if packet_id == PLAY_S2C_LEVEL_CHUNK_WITH_LIGHT:
+                chunk_arrivals.append(arrived)
+                if first_chunk_at is None:
+                    first_chunk_at = arrived
             self._answer_play(packet_id, body)
             self._observe_play(observation, packet_id, body, chunk_radius)
+            if full_window_at is None and expected is not None and \
+                    expected <= set(observation["chunks_seen"]):
+                full_window_at = arrived
             if observation["spawn_position"] is not None and expected is None:
                 spawn = observation["spawn_position"]
                 center = (spawn["x"] >> 4, spawn["z"] >> 4)
@@ -1794,6 +1805,20 @@ class ProbeClient:
         if observation["login"] is None or \
                 observation["chunk_count"] < chunk_goal:
             raise ProbeError("play login or spawn chunk never arrived")
+        # Chunk-stream pacing: the widest silence between two level chunks and
+        # the time from the first chunk to the complete spawn window. A sender
+        # that stalls mid-burst reports its gap here even when the quiet
+        # cutoff ended the observation before the window filled.
+        gaps = [later - earlier
+                for earlier, later in zip(chunk_arrivals, chunk_arrivals[1:])]
+        observation["chunk_stream"] = {
+            "chunks": len(chunk_arrivals),
+            "max_gap_s": round(max(gaps), 3) if gaps else None,
+            "time_to_full_window": (
+                round(full_window_at - first_chunk_at, 3)
+                if full_window_at is not None and first_chunk_at is not None
+                else None),
+        }
         return observation
 
     def _observe_play(self, observation, packet_id, body, chunk_radius):
@@ -2444,6 +2469,18 @@ def _diff_burst(diff, reference, candidate):
                  and candidate_burst.get("first_chunk_index") is not None
                  and candidate_burst["first_chunk_batch_index"]
                  <= candidate_burst["first_chunk_index"])
+    # Chunk-stream pacing rows: vanilla's PlayerChunkSender streams
+    # continuously, so the widest inter-chunk silence and the time to a full
+    # spawn window are the metrics a stalled sender cannot hide behind the
+    # probe's quiet cutoff.
+    reference_stream = reference.get("chunk_stream") or {}
+    candidate_stream = candidate.get("chunk_stream") or {}
+    diff.compare("chunk_stream", "max_gap_s",
+                 reference_stream.get("max_gap_s"),
+                 candidate_stream.get("max_gap_s"))
+    diff.compare("chunk_stream", "time_to_full_window",
+                 reference_stream.get("time_to_full_window"),
+                 candidate_stream.get("time_to_full_window"))
     # The teleport target is where `adjustSpawnLocation` scattered the player,
     # so only "was a teleport sent" and its relative flags are invariants.
     diff.compared += 1

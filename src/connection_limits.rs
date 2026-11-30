@@ -413,19 +413,18 @@ pub(crate) fn set_chunk_feedback_window(feedback: &mut crate::ChunkFeedback, siz
     feedback.set_window(size.min(MAX_CHUNKS_PER_TICK));
 }
 
+/// The per-connection window memory for chunk delivery. Vanilla's
+/// `PlayerChunkSender` keeps no window of its own — `ChunkMap` feeds
+/// `pendingChunks` and the sender paces them — so this type only remembers
+/// the last window for centre-announced and leaving-chunk bookkeeping; the
+/// pending set and quota live in [`crate::ChunkFeedback`].
 pub(crate) struct ChunkDelivery {
-    budget: crate::ChunkSendBudget,
     window: Option<crate::ChunkWindow>,
-    last_batch_tick: Option<u64>,
 }
 
 impl Default for ChunkDelivery {
     fn default() -> Self {
-        Self {
-            budget: crate::ChunkSendBudget::new(MAX_CHUNKS_PER_TICK),
-            window: None,
-            last_batch_tick: None,
-        }
+        Self { window: None }
     }
 }
 
@@ -434,51 +433,16 @@ impl ChunkDelivery {
         self.window
     }
 
-    pub(crate) fn has_pending(&self) -> bool {
-        !self.budget.queued.is_empty()
+    /// Record the window the next stream pass computed; returns the previous
+    /// one so the caller can announce a centre change exactly once.
+    pub(crate) fn note_window(&mut self, window: crate::ChunkWindow) -> Option<crate::ChunkWindow> {
+        let previous = self.window;
+        self.window = Some(window);
+        previous
     }
 
     pub(crate) fn reset_window(&mut self) {
         self.window = None;
-        self.budget.queued.clear();
-    }
-
-    pub(crate) fn next_batch(
-        &mut self,
-        window: crate::ChunkWindow,
-        sent: &HashSet<(i32, i32)>,
-        yaw: f32,
-        feedback: &crate::ChunkFeedback,
-        tick: u64,
-    ) -> Vec<(i32, i32)> {
-        if self.window != Some(window) {
-            self.window = Some(window);
-            // Keep the queue bounded even when the ACK gate is closed.
-            self.budget.queued.retain(|&chunk| window.contains(chunk));
-            for chunk in window.unsent(sent) {
-                self.budget.enqueue(chunk);
-            }
-        }
-        if feedback.awaiting() || self.last_batch_tick == Some(tick) || !self.has_pending() {
-            return Vec::new();
-        }
-        self.budget.max_chunks_per_tick = feedback.batch_size();
-        let (sin, cos) = f64::from(yaw).rem_euclid(360.0).to_radians().sin_cos();
-        // Keep a cardinal side chunk from sorting ahead of a forward chunk.
-        let snap = |component: f64| {
-            if component.abs() < f64::EPSILON {
-                0.0
-            } else {
-                component
-            }
-        };
-        let batch =
-            self.budget
-                .drain_tick(window.center, window.radius as u32, (snap(-sin), snap(cos)));
-        if !batch.is_empty() {
-            self.last_batch_tick = Some(tick);
-        }
-        batch
     }
 }
 
@@ -488,100 +452,17 @@ mod chunk_delivery_tests {
     use crate::ChunkWindow;
 
     #[test]
-    fn chunk_delivery_obeys_the_tick_budget_even_after_an_ack() {
+    fn chunk_delivery_remembers_only_the_window() {
         let mut delivery = ChunkDelivery::default();
-        let mut feedback = chunk_feedback(289);
-        let window = ChunkWindow::at(0.0, 0.0, 8);
-        let mut sent = HashSet::new();
-        let initial = delivery.next_batch(window, &sent, 0.0, &feedback, 10);
-        assert_eq!(initial.len(), 64);
-        assert_eq!(initial[0], (0, 0));
-        assert!(initial[1..].iter().all(|&(_, z)| z > 0));
-        sent.extend(initial);
-
-        feedback.acknowledge(&1000.0f32.to_be_bytes()).unwrap();
-        assert!(delivery
-            .next_batch(window, &sent, 0.0, &feedback, 10)
-            .is_empty());
-        // Reverse the look: the remaining chunks are prioritized at drain time.
-        let turn = delivery.next_batch(window, &sent, 180.0, &feedback, 11);
-        assert_eq!(turn.len(), 64);
-        assert!(turn
-            .iter()
-            .all(|chunk| window.contains(*chunk) && !sent.contains(chunk)));
-        assert_eq!(turn[0], (0, -1));
-        sent.extend(turn);
-        feedback.sent_batch(Instant::now(), 64);
-        assert!(delivery
-            .next_batch(window, &sent, 180.0, &feedback, 12)
-            .is_empty());
-        feedback.acknowledge(&2.0f32.to_be_bytes()).unwrap();
-        assert_eq!(
-            delivery.next_batch(window, &sent, 180.0, &feedback, 12).len(),
-            2
-        );
-    }
-
-    #[test]
-    fn chunk_delivery_discards_unsent_chunks_when_the_window_moves() {
-        let mut delivery = ChunkDelivery::default();
-        let mut feedback = chunk_feedback(25);
-        feedback.acknowledge(&1.0f32.to_be_bytes()).unwrap();
-        let old = ChunkWindow::at(-32.0, -32.0, 2);
-        let mut sent = HashSet::new();
-        assert_eq!(
-            delivery.next_batch(old, &sent, 0.0, &feedback, 20),
-            [(-2, -2)]
-        );
-        sent.insert((-2, -2));
-        assert!(delivery.has_pending());
-        feedback.sent_batch(Instant::now(), 1);
-
-        let new = ChunkWindow::at(160.0, 160.0, 1);
-        assert_eq!(new.leaving(Some(old), &sent), [(-2, -2)]);
-        sent.clear();
-        assert!(delivery
-            .next_batch(new, &sent, 0.0, &feedback, 21)
-            .is_empty());
-        feedback.acknowledge(&25.0f32.to_be_bytes()).unwrap();
-        let selected = delivery.next_batch(new, &sent, 0.0, &feedback, 21);
-        // A d=1 vanilla window tracks 21 chunks (cross shape), not 9.
-        assert_eq!(selected.len(), 21);
-        assert_eq!(selected[0], (10, 10));
-        assert!(selected
-            .iter()
-            .all(|&chunk| new.contains(chunk) && !old.contains(chunk)));
-        assert!(!delivery.has_pending());
-        assert!(delivery
-            .next_batch(new, &sent, 0.0, &feedback, 22)
-            .is_empty());
-    }
-
-    #[test]
-    fn view_expansion_during_initial_ack_wait_preserves_pending_chunks() {
-        let mut delivery = ChunkDelivery::default();
-        let mut feedback = chunk_feedback(9);
-        feedback.acknowledge(&9.0f32.to_be_bytes()).unwrap();
-        let initial_window = ChunkWindow::at(0.0, 0.0, 0);
-        let mut sent = HashSet::new();
-        let initial = delivery.next_batch(initial_window, &sent, 0.0, &feedback, 1);
-        assert_eq!(initial.len(), 9);
-        sent.extend(initial.iter().copied());
-        feedback.sent_batch(Instant::now(), initial.len());
-        assert!(feedback.awaiting());
-
-        let expanded_window = ChunkWindow::at(0.0, 0.0, 2);
-        set_chunk_feedback_window(&mut feedback, 45);
-        assert!(delivery
-            .next_batch(expanded_window, &sent, 0.0, &feedback, 2)
-            .is_empty());
-        assert!(delivery.has_pending(), "the ACK gate retains queued work");
-
-        feedback.acknowledge(&45.0f32.to_be_bytes()).unwrap();
-        let expanded = delivery.next_batch(expanded_window, &sent, 0.0, &feedback, 3);
-        assert_eq!(expanded.len(), 36);
-        assert!(expanded.iter().all(|chunk| expanded_window.contains(*chunk)));
-        assert!(expanded.iter().all(|chunk| !sent.contains(chunk)));
+        assert_eq!(delivery.window(), None);
+        let first = ChunkWindow::at(0.0, 0.0, 2);
+        assert_eq!(delivery.note_window(first), None);
+        assert_eq!(delivery.window(), Some(first));
+        let second = ChunkWindow::at(160.0, 160.0, 1);
+        assert_eq!(delivery.note_window(second), Some(first));
+        assert_eq!(delivery.window(), Some(second));
+        delivery.reset_window();
+        assert_eq!(delivery.window(), None);
     }
 }
 

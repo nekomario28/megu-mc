@@ -1819,6 +1819,7 @@ mod mod_offload_bridge_tests {
             inv_state_id: AtomicI32::new(0),
             generic_kill_pending: AtomicBool::new(false),
             use_on_resend: Mutex::new(None),
+            chunk_warm: Mutex::new(HashMap::new()),
             pearl_cd: Mutex::new(Instant::now() - Duration::from_secs(10)),
             xp: Mutex::new(0),
             skin: Mutex::new(None),

@@ -697,7 +697,6 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
             &mut chunk_ack,
             saved_dim,
             initial_window,
-            syaw,
             true,
             Some(&mut chunk_delivery),
             initial_occluded,
@@ -808,6 +807,7 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
         inv_state_id: join_inv_state,
         generic_kill_pending: AtomicBool::new(false),
         use_on_resend: Mutex::new(None),
+        chunk_warm: Mutex::new(HashMap::new()),
     });
     // Published to the panic cleanup in `handle` before the client list sees
     // the player, so a panic anywhere below still unregisters this eid.
@@ -815,7 +815,11 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
     if authenticated {
         mark_authenticated(me.eid);
     }
-    let retry_chunks = chunk_delivery.has_pending();
+    let retry_chunks = me
+        .chunk_ack
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .has_pending();
     if !me.enter_play_wire(compression, chunk_delivery) {
         return None;
     }

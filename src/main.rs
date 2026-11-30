@@ -24417,6 +24417,10 @@ fn game_tick(mut step: impl FnMut(&'static str, fn())) {
     run("villager_raid", villager_raid_tick);
     run("generated_content", materialize_pending_generation);
     run("interest", interest_tick);
+    // Vanilla `MinecraftServer.tickChildren` "send chunks": every player's
+    // `PlayerChunkSender.sendNextChunks` runs once per tick, right after the
+    // interest sweep has refreshed the entity pairing snapshot.
+    run("chunk_send", chunk_send_tick);
     // Vanilla `ChunkMap.tick` evicts chunks whose tickets lapsed; the sweep is
     // opt-in (`MEGU_AUTO_UNLOAD_TICKS`), so the default stage is a no-op.
     run("auto_unload", auto_unload_tick);

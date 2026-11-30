@@ -561,6 +561,7 @@ mod entity_push_tests {
             inv_state_id: AtomicI32::new(0),
             generic_kill_pending: AtomicBool::new(false),
             use_on_resend: Mutex::new(None),
+            chunk_warm: Mutex::new(HashMap::new()),
         });
         (client, peer)
     }

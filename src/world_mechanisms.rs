@@ -11073,6 +11073,7 @@ fn world_mechanism_test_client(name: &str, eid: i32, uuid: [u8; 16], game_mode: 
         inv_state_id: AtomicI32::new(0),
         generic_kill_pending: AtomicBool::new(false),
         use_on_resend: Mutex::new(None),
+        chunk_warm: Mutex::new(HashMap::new()),
     })
 }
 

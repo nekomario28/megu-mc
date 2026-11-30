@@ -89,6 +89,19 @@ impl<R> Ticket<R> {
         }
     }
 
+    /// The resolved outcome without blocking: `Some(inner)` mirrors `wait`'s
+    /// result once the job resolves, `None` while it is still running. The
+    /// chunk warm pass polls enqueued builds this way so a send never parks
+    /// on a worker.
+    pub(crate) fn poll(&self) -> Option<Option<Arc<R>>> {
+        self.0
+            .outcome
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .map(|done| done.ok())
+    }
+
     /// The resolved outcome without blocking, for tests and counters.
     /// `None` while the job is still running.
     #[cfg(test)]
