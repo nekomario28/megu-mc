@@ -1808,12 +1808,17 @@ class ProbeClient:
         # Chunk-stream pacing: the widest silence between two level chunks and
         # the time from the first chunk to the complete spawn window. A sender
         # that stalls mid-burst reports its gap here even when the quiet
-        # cutoff ended the observation before the window filled.
+        # cutoff ended the observation before the window filled: while the
+        # window is incomplete the trailing silence after the last chunk is
+        # part of the gap. A complete one-chunk window has no inter-chunk pair,
+        # so its widest gap is zero rather than an unobserved invariant.
         gaps = [later - earlier
                 for earlier, later in zip(chunk_arrivals, chunk_arrivals[1:])]
+        if full_window_at is None and chunk_arrivals:
+            gaps.append(time.monotonic() - chunk_arrivals[-1])
         observation["chunk_stream"] = {
             "chunks": len(chunk_arrivals),
-            "max_gap_s": round(max(gaps), 3) if gaps else None,
+            "max_gap_s": round(max(gaps), 3) if gaps else 0.0,
             "time_to_full_window": (
                 round(full_window_at - first_chunk_at, 3)
                 if full_window_at is not None and first_chunk_at is not None

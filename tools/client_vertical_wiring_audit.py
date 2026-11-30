@@ -678,7 +678,7 @@ LIVE_CLIENT_MODULE_CONTRACTS = {
         "viewmodel geometry builder with face UVs",
     "builtin_entity_mesh": "builtin entity held-item mesh",
     "third_person_held_item_chain": "third-person held-item chain",
-    "lightning_bolt_quads": "lightning bolt quad emission",
+    "lightning_bolt_quads_into": "lightning bolt quad emission",
     "end_crystal_beam_quads": "end crystal beam quad emission",
     "step_particle_20hz_with_collision": "20 Hz step particle emission",
     "cape_visible": "cape visibility predicate",

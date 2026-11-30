@@ -17,7 +17,7 @@
 //! billboards on the soft particle sprite — a different shape (billboards
 //! instead of the seeded quad strip) and a different blend. The geometry
 //! itself was already a faithful `glj` port in
-//! `megu_client_mesh::entity_aux_visuals::lightning_bolt_quads`; this pass is
+//! `megu_client_mesh::entity_aux_visuals::lightning_bolt_quads_into`; this pass is
 //! the render-type-faithful consumer of those [`EntityAuxQuad`]s.
 //!
 //! Deferred: `energy_swirl` (charged creeper) rides the additive lane in
