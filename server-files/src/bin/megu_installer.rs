@@ -825,6 +825,10 @@ const BLOCK_STATE_FACTS_ORACLE_JAVA: &str =
     include_str!("../../../tools/block-state-facts-oracle/BlockStateFactsOracle.java");
 const BLOCK_BEHAVIOUR_FACTS_ORACLE_JAVA: &str =
     include_str!("../../../tools/block-behaviour-facts-oracle/BlockBehaviourFactsOracle.java");
+const BLOCK_ENTITY_FACTS_FROM_JAR_PY: &str =
+    include_str!("../../../tools/block_entity_facts_from_jar.py");
+const BLOCK_ENTITY_FACTS_ORACLE_JAVA: &str =
+    include_str!("../../../tools/block-entity-facts-oracle/BlockEntityFactsOracle.java");
 const MINESHAFT_SUPPORT_ORACLE_JAVA: &str =
     include_str!("../../../tools/structure-oracle/MineshaftSupportOracle.java");
 const NATIVE_HARNESS_JAVA: &str = include_str!("../../../tools/structure-oracle/NativeHarness.java");
@@ -835,13 +839,14 @@ const STRUCTURE_TRANSFORM_ORACLE_JAVA: &str =
 const FEATURE_ORDER_ORACLE_JAVA: &str =
     include_str!("../../../tools/structure-oracle/FeatureOrderOracle.java");
 
-const RUNTIME_REQUIRED: [&str; 23] = [
+const RUNTIME_REQUIRED: [&str; 24] = [
     "config_packets.bin",
     "assets/block_states_1211.json",
     "assets/blocks_1211.json",
     "assets/block_predicates_1211.bin",
     "assets/block_state_facts_1211.bin",
     "assets/block_behaviour_facts_1211.json",
+    "assets/block_entity_facts_1211.json",
     "assets/collision_shape_full_1211.bin",
     "assets/mineshaft_support_1211.bin",
     "assets/multiface_support_1211.bin",
@@ -871,6 +876,18 @@ const ITEM_COUNT: usize = 1_333;
 /// The only producer whose artifact is read as data (`src/datapack.rs` rejects
 /// any other `generated_by`), recorded in the header.
 const BEHAVIOUR_FACTS_GENERATOR: &str = "tools/block_behaviour_facts.py";
+/// The `BLOCK_ENTITY_TYPE` registry size and the number of protocol states that
+/// carry a block-entity row in the pinned 1.21.1 build. `src/block_registry.rs`
+/// reads the same table, and a short one installs and silently drops block
+/// entities from every chunk packet, which is the defect class the artifact
+/// exists to remove.
+const BLOCK_ENTITY_TYPE_COUNT: usize = 44;
+const BLOCK_ENTITY_STATE_COUNT: usize = 3_455;
+/// The only producer `src/block_registry.rs` accepts, recorded in the header.
+const BLOCK_ENTITY_FACTS_GENERATOR: &str = "tools/block_entity_facts_from_jar.py";
+/// `NbtIo.writeTag`'s compound type byte: the first byte of every deduplicated
+/// `getUpdateTag` payload (an empty compound is that byte followed by `TAG_End`).
+const NBT_TAG_COMPOUND: u8 = 10;
 
 fn json_u64(value: &Json) -> Option<u64> {
     let n = value.as_f64()?;
@@ -1287,6 +1304,137 @@ fn behaviour_facts_asset_valid(path: &Path) -> bool {
     true
 }
 
+/// `assets/block_entity_facts_1211.json`: the pinned per-state block-entity
+/// wire facts (`src/block_registry.rs`): the `BLOCK_ENTITY_TYPE` registry order,
+/// the deduplicated `getUpdateTag` payloads and one `(type index, tag index)`
+/// pair per protocol state whose block has a block entity.
+///
+/// The header is provenance, not decoration: an artifact from another generator
+/// or another jar is not read as data. The registry and state row counts, and the
+/// index ranges inside every row, are checked because a truncated section would
+/// otherwise install and silently drop block entities from every chunk packet.
+fn block_entity_facts_asset_valid(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let limits = megu_core::json::JsonLimits {
+        max_nodes: 2_000_000,
+        max_bytes: 64 * 1024 * 1024,
+        ..Default::default()
+    };
+    let Ok(asset) = megu_core::json::parse_json_with_limits(&text, limits, false) else {
+        return false;
+    };
+    if asset.get("extractor_version").and_then(Json::as_f64) != Some(1.0)
+        || asset.get("extractor").and_then(Json::as_str) != Some(BLOCK_ENTITY_FACTS_GENERATOR)
+        || asset.get("minecraft").and_then(Json::as_str) != Some("1.21.1")
+        || asset.get("jar_sha1").and_then(Json::as_str) != Some(VANILLA_SERVER_SHA1)
+    {
+        return false;
+    }
+    let Some(types) = asset.get("types").and_then(Json::as_array) else {
+        return false;
+    };
+    if types.len() != BLOCK_ENTITY_TYPE_COUNT {
+        return false;
+    }
+    let mut type_names = std::collections::HashSet::new();
+    for name in types {
+        let Some(name) = name.as_str() else {
+            return false;
+        };
+        if !valid_namespaced_name(name) || !type_names.insert(name) {
+            return false;
+        }
+    }
+    let Some(tags) = asset.get("tags").and_then(Json::as_array) else {
+        return false;
+    };
+    for tag in tags {
+        let Some(payload) = tag.as_str() else {
+            return false;
+        };
+        if base64_first_byte(payload) != Some(NBT_TAG_COMPOUND) {
+            return false;
+        }
+    }
+    let Some(states) = asset.get("states").and_then(Json::as_object) else {
+        return false;
+    };
+    if states.len() != BLOCK_ENTITY_STATE_COUNT {
+        return false;
+    }
+    for (key, value) in states {
+        // The key is a protocol state id in the block pack's numbering.
+        let Ok(state) = key.parse::<usize>() else {
+            return false;
+        };
+        if state >= BLOCK_STATE_COUNT {
+            return false;
+        }
+        let Some(pair) = value.as_array() else {
+            return false;
+        };
+        if pair.len() != 2 {
+            return false;
+        }
+        let (Some(type_index), Some(tag_index)) =
+            (json_u64(&pair[0]), pair[1].as_f64())
+        else {
+            return false;
+        };
+        // -1 is the empty `getUpdateTag` compound; any other index names a row
+        // of the base64 table.
+        if type_index >= BLOCK_ENTITY_TYPE_COUNT as u64
+            || tag_index < -1.0
+            || tag_index >= tags.len() as f64
+            || (tag_index != -1.0 && tag_index.fract() != 0.0)
+        {
+            return false;
+        }
+    }
+    let Some(blocks) = asset.get("blocks").and_then(Json::as_array) else {
+        return false;
+    };
+    let mut previous: Option<&str> = None;
+    for block in blocks {
+        let Some(name) = block.as_str() else {
+            return false;
+        };
+        // Sorted and unique: `BlockEntityFacts::block_has_block_entity` binary
+        // searches this list, so an unsorted one answers wrongly.
+        if !valid_minecraft_name(name) || previous.is_some_and(|last| last >= name) {
+            return false;
+        }
+        previous = Some(name);
+    }
+    true
+}
+
+/// The first decoded byte of a base64 payload, after the charset and padding
+/// rules every `NbtIo.writeTag` payload in this artifact satisfies.
+fn base64_first_byte(text: &str) -> Option<u8> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || bytes.len() % 4 != 0 {
+        return None;
+    }
+    let value = |c: u8| -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some(u32::from(c - b'A')),
+            b'a'..=b'z' => Some(u32::from(c - b'a') + 26),
+            b'0'..=b'9' => Some(u32::from(c - b'0') + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let padding = bytes.iter().rev().take_while(|&&c| c == b'=').count();
+    if padding > 2 || bytes[..bytes.len() - padding].iter().any(|&c| c == b'=') {
+        return None;
+    }
+    Some(((value(bytes[0])? << 2) | (value(bytes[1])? >> 4)) as u8)
+}
+
 fn binary_runtime_asset_valid(path: &Path, rel: &str) -> bool {
     let Ok(data) = std::fs::read(path) else {
         return false;
@@ -1347,6 +1495,7 @@ fn runtime_asset_file_valid(path: &Path, rel: &str) -> bool {
         "assets/blocks_1211.json" => canonical_blocks_asset_valid(path),
         "assets/feature_order_1211.json" => feature_order_asset_valid(path),
         "assets/block_behaviour_facts_1211.json" => behaviour_facts_asset_valid(path),
+        "assets/block_entity_facts_1211.json" => block_entity_facts_asset_valid(path),
         _ => binary_runtime_asset_valid(path, rel),
     }
 }
@@ -1565,6 +1714,7 @@ fn write_embedded_python_tools(dir: &Path) -> io::Result<PathBuf> {
         ("block_predicate_oracle.py", BLOCK_PREDICATE_ORACLE_PY),
         ("block_state_facts_from_jar.py", BLOCK_STATE_FACTS_FROM_JAR_PY),
         ("block_behaviour_facts.py", BLOCK_BEHAVIOUR_FACTS_PY),
+        ("block_entity_facts_from_jar.py", BLOCK_ENTITY_FACTS_FROM_JAR_PY),
         ("data_v767.rs", PROTO_DATA_V767_RS),
         ("structure_transform_oracle.py", STRUCTURE_TRANSFORM_ORACLE_PY),
         ("BlockPredicateOracle.java", BLOCK_PREDICATE_ORACLE_JAVA),
@@ -1572,6 +1722,10 @@ fn write_embedded_python_tools(dir: &Path) -> io::Result<PathBuf> {
         (
             "BlockBehaviourFactsOracle.java",
             BLOCK_BEHAVIOUR_FACTS_ORACLE_JAVA,
+        ),
+        (
+            "BlockEntityFactsOracle.java",
+            BLOCK_ENTITY_FACTS_ORACLE_JAVA,
         ),
         ("MineshaftSupportOracle.java", MINESHAFT_SUPPORT_ORACLE_JAVA),
         ("NativeHarness.java", NATIVE_HARNESS_JAVA),
@@ -1647,7 +1801,7 @@ fn run_python_script(script: &Path, args: &[&str]) -> io::Result<()> {
     )))
 }
 
-const RUNTIME_OUTPUT_MAPPINGS: [(&str, &str); 13] = [
+const RUNTIME_OUTPUT_MAPPINGS: [(&str, &str); 14] = [
     ("datapacks/vanilla", "datapacks/vanilla"),
     (
         "assets/block_states_1211.json",
@@ -1660,6 +1814,10 @@ const RUNTIME_OUTPUT_MAPPINGS: [(&str, &str); 13] = [
     (
         "assets/block_behaviour_facts_1211.json",
         "assets/block_behaviour_facts_1211.json",
+    ),
+    (
+        "assets/block_entity_facts_1211.json",
+        "assets/block_entity_facts_1211.json",
     ),
     ("assets/collision_shape_full_1211.bin", "assets/collision_shape_full_1211.bin"),
     ("assets/mineshaft_support_1211.bin", "assets/mineshaft_support_1211.bin"),
@@ -3460,6 +3618,34 @@ mod tests {
         out
     }
 
+    /// A structurally valid block-entity-facts artifact: the header pins the
+    /// generator and jar, the type table carries the registry size and every
+    /// state row indexes inside both tables.
+    fn block_entity_facts_json() -> String {
+        let mut out = String::from(
+            "{\"extractor\":\"tools/block_entity_facts_from_jar.py\",\
+             \"extractor_version\":1,\"minecraft\":\"1.21.1\",\"jar_sha1\":\"",
+        );
+        out.push_str(VANILLA_SERVER_SHA1);
+        out.push_str("\",\"types\":[");
+        for index in 0..BLOCK_ENTITY_TYPE_COUNT {
+            if index != 0 {
+                out.push(',');
+            }
+            out.push_str(&format!("\"minecraft:type{index}\""));
+        }
+        // The one deduplicated `getUpdateTag` payload: `TAG_Compound` + `TAG_End`.
+        out.push_str("],\"tags\":[\"CgA=\"],\"states\":{");
+        for index in 0..BLOCK_ENTITY_STATE_COUNT {
+            if index != 0 {
+                out.push(',');
+            }
+            out.push_str(&format!("\"{}\":[0,-1]", index * 7 + 1));
+        }
+        out.push_str("},\"blocks\":[\"chest\",\"furnace\"]}");
+        out
+    }
+
     fn write_valid_binary_assets(root: &Path) {
         let assets = root.join("assets");
         let mut predicates = vec![31u8; 26_684];
@@ -3539,6 +3725,11 @@ mod tests {
         std::fs::write(
             root.join("assets/block_behaviour_facts_1211.json"),
             behaviour_facts_json(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("assets/block_entity_facts_1211.json"),
+            block_entity_facts_json(),
         )
         .unwrap();
         std::fs::write(
@@ -3641,6 +3832,56 @@ mod tests {
         assert_eq!(
             missing_runtime_data(&root),
             vec!["assets/block_behaviour_facts_1211.json"]
+        );
+    }
+
+    #[test]
+    fn runtime_data_detection_rejects_a_foreign_block_entity_facts_artifact() {
+        let root = scratch_dir("block-entity-facts");
+        write_minimal_runtime_tree(&root);
+        assert!(
+            missing_runtime_data(&root).is_empty(),
+            "missing {:?}",
+            missing_runtime_data(&root)
+        );
+
+        // A hand-written table is not data: the header names the only producer
+        // `src/block_registry.rs` accepts.
+        let path = root.join("assets/block_entity_facts_1211.json");
+        let hand_written = block_entity_facts_json().replacen(
+            "tools/block_entity_facts_from_jar.py",
+            "a hand-written table",
+            1,
+        );
+        std::fs::write(&path, hand_written).unwrap();
+        assert_eq!(
+            missing_runtime_data(&root),
+            vec!["assets/block_entity_facts_1211.json"]
+        );
+
+        // A state row naming a tag index past the payload table cannot be
+        // encoded into a chunk packet, so the index range is checked too.
+        std::fs::write(
+            &path,
+            block_entity_facts_json().replacen("\"8\":[0,-1]", "\"8\":[0,3]", 1),
+        )
+        .unwrap();
+        assert_eq!(
+            missing_runtime_data(&root),
+            vec!["assets/block_entity_facts_1211.json"]
+        );
+
+        // A truncated state table installs and then silently omits the missing
+        // block entities from every chunk packet, so the count is part of the
+        // install contract.
+        std::fs::write(
+            &path,
+            block_entity_facts_json().replacen("\"1\":[0,-1],", "", 1),
+        )
+        .unwrap();
+        assert_eq!(
+            missing_runtime_data(&root),
+            vec!["assets/block_entity_facts_1211.json"]
         );
     }
 
