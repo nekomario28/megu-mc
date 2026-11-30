@@ -88,13 +88,22 @@ def pin_document(extractor, artifact, payload, version=1, jar_sha1=None,
     return json.dumps(document, indent=2, sort_keys=True) + '\n'
 
 
-def entry(name='unit', depends_on=(), requires=()):
-    return prepare.Entry(id=name,
-                         extractor=f'tools/{name}.py',
-                         artifact=f'assets/{name}_1211.json',
-                         pin=f'tools/{name}.pin.json',
-                         requires=requires,
-                         depends_on=depends_on)
+def entry(name='unit', depends_on=(), requires=(), jar=None, mappings=None):
+    fields = {'id': name,
+              'extractor': f'tools/{name}.py',
+              'artifact': f'assets/{name}_1211.json',
+              'pin': f'tools/{name}.pin.json',
+              'requires': requires,
+              'depends_on': depends_on}
+    if jar is not None:
+        fields['jar'] = jar
+    if mappings is not None:
+        fields['mappings'] = mappings
+    return prepare.Entry(**fields)
+
+
+def server_entry(name='unit'):
+    return entry(name, jar=prepare.SERVER_JAR, mappings=False)
 
 
 class Tree:
@@ -357,6 +366,40 @@ class PinBooks(TreeCase):
         self.assertEqual(report['counts'], {'artifacts': 1, 'present': 1,
                                             'matching': 1})
 
+    def test_a_server_tier_pin_needs_no_mappings(self):
+        """A live-registry extractor records one jar and no mappings input."""
+        tree = self.tree()
+        payload = '{"unit": 1}\n'
+        tree.write('tools/unit.py', EXTRACTOR_SOURCE.format(version=1))
+        tree.write('assets/unit_1211.json', payload)
+        document = json.loads(pin_document(
+            'tools/unit.py', 'assets/unit_1211.json', payload,
+            jar_sha1=prepare.SERVER_JAR_SHA1))
+        del document['mappings_sha256']
+        tree.write('tools/unit.pin.json',
+                   json.dumps(document, indent=2, sort_keys=True) + '\n')
+        tree.stage('tools/unit.py', 'tools/unit.pin.json')
+        report = self.inspect_tree(tree, (server_entry(),))
+        self.assertTrue(report['ok'], report['findings'])
+        self.assertEqual(report['artifacts'][0]['state'], prepare.STATE_OK)
+
+    def test_a_server_tier_pin_records_the_server_jar(self):
+        tree = self.tree()
+        payload = '{"unit": 1}\n'
+        tree.write('tools/unit.py', EXTRACTOR_SOURCE.format(version=1))
+        tree.write('assets/unit_1211.json', payload)
+        document = json.loads(pin_document(
+            'tools/unit.py', 'assets/unit_1211.json', payload))
+        del document['mappings_sha256']
+        tree.write('tools/unit.pin.json',
+                   json.dumps(document, indent=2, sort_keys=True) + '\n')
+        tree.stage('tools/unit.py', 'tools/unit.pin.json')
+        report = self.inspect_tree(tree, (server_entry(),))
+        self.assertFalse(report['ok'])
+        self.assertTrue(any('server' in text and 'jar_sha1' in text
+                            for text in report['findings']),
+                        report['findings'])
+
     def test_a_changed_artifact_is_drift_and_fails(self):
         tree = self.prepared_tree()
         tree.write('assets/unit_1211.json', '{"unit": 2}\n')
@@ -522,9 +565,11 @@ class Recording:
         self.version = version
         self.exit_code = exit_code
         self.order = []
+        self.jars = []
 
     def __call__(self, root, item, jar, mappings):
         self.order.append(item.id)
+        self.jars.append((item.id, Path(jar)))
         if self.exit_code:
             return subprocess.CompletedProcess([], self.exit_code, '',
                                                f'{item.id} is unhappy')
@@ -532,8 +577,11 @@ class Recording:
         path = Path(root) / item.artifact
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(payload)
+        jar_sha1 = (prepare.SERVER_JAR_SHA1 if item.jar == prepare.SERVER_JAR
+                    else prepare.CLIENT_JAR_SHA1)
         (Path(root) / item.pin).write_text(
-            pin_document(item.extractor, item.artifact, payload, self.version))
+            pin_document(item.extractor, item.artifact, payload, self.version,
+                         jar_sha1=jar_sha1))
         return subprocess.CompletedProcess([], 0, f'wrote {item.id}', '')
 
 
@@ -551,6 +599,24 @@ class WriteOrder(TreeCase):
             prepare,
             CLIENT_JAR_SHA1=prepare.sha1_file(jar),
             MAPPINGS_SHA256=prepare.sha256_file(mappings))
+
+    def test_write_gives_a_server_tier_entry_the_server_jar(self):
+        tree = self.tree()
+        server_jar = tree.write('inputs/server.jar', 'a cooperating server jar')
+        client_jar = tree.write('inputs/client.jar', 'a cooperating client jar')
+        mappings = tree.write('inputs/client.txt', 'cooperating mappings')
+        tree.write('tools/unit.py', EXTRACTOR_SOURCE.format(version=1))
+        recorder = Recording(tree.root)
+        with mock.patch.multiple(
+                prepare,
+                SERVER_JAR_SHA1=prepare.sha1_file(server_jar),
+                CLIENT_JAR_SHA1=prepare.sha1_file(client_jar),
+                MAPPINGS_SHA256=prepare.sha256_file(mappings)):
+            report = prepare.write_all(tree.root, registry=(server_entry(),),
+                                       jar=client_jar, mappings=mappings,
+                                       server_jar=server_jar, runner=recorder)
+        self.assertTrue(report['ok'], report['findings'])
+        self.assertEqual(recorder.jars, [('unit', server_jar)])
 
     def test_write_regenerates_in_dependency_order(self):
         tree = self.tree()
@@ -717,6 +783,23 @@ class ChildEnvironment(TreeCase):
         self.assertIn(str(argv), result.stdout,
                       'a path with a space is passed as one argument')
         self.assertIn(str(mappings), result.stdout)
+
+    def test_run_extractor_gives_a_server_tier_entry_no_mappings(self):
+        """The server-tier extractor rejects `--mappings`; the argv must omit it."""
+        tree = self.tree()
+        argv = tree.path('inputs/server.jar')
+        argv.parent.mkdir(parents=True, exist_ok=True)
+        argv.write_text('jar')
+        mappings = tree.write('inputs/client.txt', 'mappings')
+        tree.write('tools/probe.py', (
+            'import sys\n'
+            'print("argv", *sys.argv[1:])\n'))
+        result = prepare.run_extractor(tree.root, server_entry('probe'),
+                                       argv, mappings)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(str(argv), result.stdout)
+        self.assertNotIn('--mappings', result.stdout)
+        self.assertNotIn(str(mappings), result.stdout)
 
 
 # --------------------------------------------------------------------------- #

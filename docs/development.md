@@ -50,7 +50,14 @@ python3 tools/vanilla_data/export_block_registry_assets.py \
   --out-dir assets
 ```
 
-`export_block_registry_assets.py` は pinned jar の sha1 と blocks json の sha256 を検証し、物理事実 table を利用者の jar から生成します。installer は明示的な EULA/runtime-data 同意後にこの取得・生成経路を自動実行し、不完全な runtime を fail-closed で拒否します。
+`export_block_registry_assets.py` は pinned jar の sha1 と blocks json の sha256 を検証し、物理事実 table と per-block/item の behaviour fact（`assets/block_behaviour_facts_1211.json`）を利用者の jar から生成します。installer は明示的な EULA/runtime-data 同意後にこの取得・生成経路を自動実行し、不完全な runtime を fail-closed で拒否します。
+
+同じ behaviour fact は開発ツリーでは `tools/block_behaviour_facts.py` が単体でも生成でき、`tools/prepare_vanilla_1211.py --write` が server jar tier（`behaviour_facts`）として digest pin と一緒に再生成・照合します。
+
+```sh
+python3 tools/block_behaviour_facts.py --write --jar /path/to/server.jar
+python3 tools/prepare_vanilla_1211.py --status   # artifact と pin の一致
+```
 
 ### 2.2.1 描画側の visual fact
 

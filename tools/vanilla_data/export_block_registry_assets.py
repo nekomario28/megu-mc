@@ -3,10 +3,11 @@
 
 The block topology/gameplay metadata input (`blocks_1211.json`) is the pinned MIT
 PrismarineJS minecraft-data file documented in NOTICE/THIRD_PARTY.md. Every binary
-physical-fact table is measured from the user's own pinned vanilla server jar at install
-time; no generated output is committed. The complete pack needs a JDK with both java
-and javac on PATH: the mineshaft support probe is multi-source, and the pinned Java 21
-runtime's source-file launcher cannot compile that shape without javac.
+physical-fact table and the per-block/item behaviour facts are measured from the
+user's own pinned vanilla server jar at install time; no generated output is
+committed. The complete pack needs a JDK with both java and javac on PATH: the
+mineshaft support probe is multi-source, and the pinned Java 21 runtime's
+source-file launcher cannot compile that shape without javac.
 
 Usage:
   export_block_registry_assets.py --jar server.jar --blocks-json blocks.json --out-dir assets
@@ -26,6 +27,10 @@ for candidate in (HERE, HERE.parent):
         sys.path.insert(0, str(candidate))
 
 from vanilla_java import JAR_SHA1, pinned_runtime, require_jdk, run_probe  # noqa: E402
+from block_behaviour_facts import (  # noqa: E402
+    collect as collect_behaviour_facts,
+    read_proto_items,
+)
 from block_predicate_oracle import encode as encode_predicates  # noqa: E402
 from structure_transform_oracle import encode as encode_transforms  # noqa: E402
 
@@ -36,6 +41,7 @@ REQUIRED_BLOCK_FIELDS = {
 }
 OUTPUTS = (
     "blocks_1211.json",
+    "block_behaviour_facts_1211.json",
     "block_predicates_1211.bin",
     "block_state_facts_1211.bin",
     "collision_shape_full_1211.bin",
@@ -58,6 +64,24 @@ def probe_source(repo_relative, flat_name):
         if path.is_file():
             return path
     raise FileNotFoundError(f"missing block-registry probe {flat_name}")
+
+
+def proto_source():
+    """The tracked protocol item table, in the source tree or embedded flat.
+
+    `block_behaviour_facts.py` emits items in `Item.getId` order and cross-checks
+    that order against `proto/src/data_v767.rs`'s `V767_ITEMS`; the installer
+    embeds that tracked file beside these tools because it does not ship the
+    Rust crate's source tree.
+    """
+    candidates = (
+        HERE / "data_v767.rs",
+        HERE.parent.parent / "proto/src/data_v767.rs",
+    )
+    for path in candidates:
+        if path.is_file():
+            return path
+    raise FileNotFoundError("missing protocol item table proto/src/data_v767.rs")
 
 
 def atomic_write(path, data):
@@ -109,8 +133,10 @@ def export_assets(jar, blocks_json, out_dir):
     require_jdk("block registry asset generation")
     raw_blocks = blocks_json.read_bytes()
     blocks = validate_blocks(raw_blocks)
-    if hashlib.sha1(jar.read_bytes()).hexdigest() != JAR_SHA1:
+    jar_sha1 = hashlib.sha1(jar.read_bytes()).hexdigest()
+    if jar_sha1 != JAR_SHA1:
         raise ValueError("not the pinned 1.21.1 server jar: " + str(jar))
+    proto_items = read_proto_items(proto_source())
     out_dir = out_dir.resolve()
     written = {}
     with pinned_runtime(jar) as (work, classpath, inner):
@@ -135,6 +161,12 @@ def export_assets(jar, blocks_json, out_dir):
         from block_state_facts_from_jar import encode as encode_facts
         written["block_state_facts_1211.bin"] = encode_facts(
             facts_out.read_text(), blocks)
+
+        written["block_behaviour_facts_1211.json"] = collect_behaviour_facts(
+            work, classpath,
+            [block["name"] for block in blocks], proto_items, jar_sha1,
+            oracle=probe_source("block-behaviour-facts-oracle/BlockBehaviourFactsOracle.java",
+                                "BlockBehaviourFactsOracle.java"))
 
         support_out = work / "mineshaft-support.tsv"
         run_probe(work, classpath,
@@ -191,6 +223,8 @@ def export_assets(jar, blocks_json, out_dir):
     for name, size in expected_sizes.items():
         if len(written[name]) != size:
             raise ValueError(f"{name}: generated {len(written[name])} bytes, expected {size}")
+    if not written["block_behaviour_facts_1211.json"]:
+        raise ValueError("block_behaviour_facts_1211.json is empty")
     for name in OUTPUTS:
         atomic_write(out_dir / name, written[name])
     return {name: len(written[name]) for name in OUTPUTS}

@@ -99,33 +99,35 @@ def fail(message):
     raise SystemExit(f"block behaviour facts: {message}")
 
 
-def read_blocks():
-    raw = json.loads(BLOCKS.read_text(encoding="utf-8"))
+def read_blocks(path=None):
+    path = BLOCKS if path is None else Path(path)
+    raw = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(raw, list) or len(raw) != BLOCK_COUNT:
-        fail(f"{BLOCKS.name} must carry {BLOCK_COUNT} blocks")
+        fail(f"{path.name} must carry {BLOCK_COUNT} blocks")
     names = []
     for entry in raw:
         name = entry.get("name") if isinstance(entry, dict) else None
         if not isinstance(name, str) or not name:
-            fail(f"{BLOCKS.name} carries a block without a name")
+            fail(f"{path.name} carries a block without a name")
         names.append(name)
     if len(set(names)) != len(names):
-        fail(f"{BLOCKS.name} repeats a block name")
+        fail(f"{path.name} repeats a block name")
     return names
 
 
-def read_proto_items():
-    source = PROTO.read_text(encoding="utf-8")
+def read_proto_items(path=None):
+    path = PROTO if path is None else Path(path)
+    source = path.read_text(encoding="utf-8")
     start = source.find("V767_ITEMS:")
     if start < 0:
-        fail(f"{PROTO} has no V767_ITEMS table")
+        fail(f"{path.name} has no V767_ITEMS table")
     start = source.find("[", start)
     end = source.find("];", start)
     if start < 0 or end < 0:
-        fail(f"{PROTO} V767_ITEMS table is unterminated")
+        fail(f"{path.name} V767_ITEMS table is unterminated")
     names = re.findall(r'"([^"]+)"', source[start:end])
     if len(names) != ITEM_COUNT:
-        fail(f"{PROTO} V767_ITEMS has {len(names)} names, expected {ITEM_COUNT}")
+        fail(f"{path.name} V767_ITEMS has {len(names)} names, expected {ITEM_COUNT}")
     return [name.removeprefix(PREFIX) for name in names]
 
 
@@ -200,18 +202,30 @@ def render(facts, jar_sha1):
     return json.dumps(artifact, indent=1, ensure_ascii=False) + "\n"
 
 
-def generate(jar):
+def collect(work, classpath, blocks, proto_items, jar_sha1, oracle=None):
+    """Run the oracle in an already-open pinned runtime and render the artifact.
+
+    Split out so the installer's `export_block_registry_assets.py` can reuse the
+    one extraction step with the runtime it already opened, instead of unpacking
+    the jar a second time. The caller supplies the block-name list (its order is
+    the artifact's block numbering) and the protocol item order.
+    """
+    rows = work / "block-behaviour-facts.tsv"
+    run_probe(work, classpath, ORACLE if oracle is None else oracle, MAIN, rows)
+    facts = parse(rows.read_text(encoding="utf-8"), blocks, proto_items)
+    return render(facts, jar_sha1).encode("utf-8")
+
+
+def generate(jar, blocks_path=None, proto_path=None):
     if not ORACLE.is_file():
         fail(f"missing oracle {ORACLE}")
-    payload = jar.read_bytes()
+    payload = Path(jar).read_bytes()
     jar_sha1 = hashlib.sha1(payload).hexdigest()
-    blocks = read_blocks()
-    proto_items = read_proto_items()
-    with pinned_runtime(jar) as (work, classpath, _):
-        rows = work / "block-behaviour-facts.tsv"
-        run_probe(work, classpath, ORACLE, MAIN, rows)
-        facts = parse(rows.read_text(encoding="utf-8"), blocks, proto_items)
-    return render(facts, jar_sha1).encode("utf-8"), jar_sha1
+    blocks = read_blocks(blocks_path)
+    proto_items = read_proto_items(proto_path)
+    with pinned_runtime(Path(jar)) as (work, classpath, _):
+        data = collect(work, classpath, blocks, proto_items, jar_sha1)
+    return data, jar_sha1
 
 
 def manifest(data, jar_sha1):

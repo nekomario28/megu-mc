@@ -4,7 +4,8 @@
 
     prepare_vanilla_1211.py --status [--json]
     prepare_vanilla_1211.py --verify [--json]
-    prepare_vanilla_1211.py --write [--jar PATH] [--mappings PATH] [--json]
+    prepare_vanilla_1211.py --write [--jar PATH] [--server-jar PATH]
+                            [--mappings PATH] [--json]
 
 This is the single entrypoint for the generated facts Megu's Rust reads. Before
 it, each artifact had its own generator and its own command, and a contributor
@@ -18,6 +19,13 @@ Two halves, split the way `.gitignore` splits the tree:
              only: no Mojang content, so they can live in the index.
   local      `assets/**/*_1211*`, the artifacts themselves. Regenerable local
              outputs, kept out of the index, never redistributed.
+
+Two pinned jars, split by what the extractor reads: the client jar for the
+visual/resource tier (`graphics_facts`, `world_facts`) and the bundler server jar
+for the live-registry tier (`behaviour_facts`, whose oracle boots the server's
+`Bootstrap` and reads `BlockStateBase`/`Item`/`BlockEntityType` objects). A
+server-tier extractor takes no `--mappings`: it resolves names through the jar's
+own registries, not through obfuscated class names.
 
 Modes:
 
@@ -76,9 +84,18 @@ REFERENCE_BLOCKS = 'assets/blocks_1211.json'
 REFERENCE_BLOCKS_SHA256 = \
     '7d1d95c4e0255f9f269293e8077c7923c9ec0ff902a9a475ed131da8b26bc654'
 
+# The bundler server jar `tools/vanilla_java.py` pins, and the tier marker an
+# Entry carries. A server-tier extractor reads the jar's live registries, so it
+# needs no official mappings: there is nothing obfuscated to resolve.
+SERVER_JAR_SHA1 = '59353fb40c36d304f2035d51e7d6e6baa98dc05c'
+CLIENT_JAR = 'client'
+SERVER_JAR = 'server'
 DEFAULT_JAR = Path(os.environ.get(
     'MEGU_VANILLA_CLIENT_JAR',
     str(Path.home() / '.minecraft/versions/megu-1.21.1/megu-1.21.1.jar')))
+DEFAULT_SERVER_JAR = Path(os.environ.get(
+    'MEGU_VANILLA_SERVER_JAR',
+    str(Path.home() / '.cache/megu-audit/load/vanilla/server.jar')))
 DEFAULT_MAPPINGS = Path(os.environ.get(
     'MEGU_VANILLA_MAPPINGS',
     str(Path.home() / '.cache/megu-audit/client-1.21.1.txt')))
@@ -109,11 +126,19 @@ class Entry(NamedTuple):
     extractor: str
     artifact: str
     pin: str
-    # User-supplied inputs the extractor reads besides the jar and mappings.
+    # Inputs the extractor reads besides its jar: a pinned reference table
+    # (`assets/blocks_1211.json`) or a tracked source (`proto/src/data_v767.rs`).
+    # Presence is required under `--write`; `assets/blocks_1211.json` is also
+    # digest-pinned because a substituted table would renumber every row.
     requires: tuple
     # Ids that must be prepared first: this extractor reads their module (the
     # shared javap/mappings tier) or their artifact.
     depends_on: tuple
+    # Which pinned jar the extractor reads, and whether it also takes the
+    # official mappings. A server-tier extractor reads live registries, so it
+    # resolves no obfuscated name and gets no `--mappings` argument.
+    jar: str = CLIENT_JAR
+    mappings: bool = True
 
 
 # Dependency order is declared, not discovered: `world_facts` imports
@@ -133,6 +158,18 @@ REGISTRY = (
           pin='tools/vanilla_world_facts.pin.json',
           requires=(),
           depends_on=('graphics_facts',)),
+    # The server jar's own registries answer these; nothing here is a transcription.
+    # `assets/blocks_1211.json` fixes the block order and `proto/src/data_v767.rs`
+    # the protocol item order, and the extractor fails when either disagrees with
+    # the jar instead of writing a plausible table.
+    Entry(id='behaviour_facts',
+          extractor='tools/block_behaviour_facts.py',
+          artifact='assets/block_behaviour_facts_1211.json',
+          pin='tools/block_behaviour_facts.pin.json',
+          requires=(REFERENCE_BLOCKS, 'proto/src/data_v767.rs'),
+          depends_on=(),
+          jar=SERVER_JAR,
+          mappings=False),
 )
 
 # Tracked-path classes `.gitignore` keeps out of the index. A tracked match means
@@ -297,10 +334,26 @@ def read_pin(root, entry):
     return pin, None
 
 
+def pin_required_fields(entry):
+    """The fields this entry's pin must carry.
+
+    `mappings_sha256` is required only for an extractor that resolves names
+    through the official mappings; a server-tier extractor reads the live
+    registries and has no mappings input to record.
+    """
+    return tuple(field for field in PIN_FIELDS
+                 if entry.mappings or field != 'mappings_sha256')
+
+
+def entry_jar_sha1(entry):
+    """The digest of the jar an entry's extractor reads."""
+    return SERVER_JAR_SHA1 if entry.jar == SERVER_JAR else CLIENT_JAR_SHA1
+
+
 def pin_problems(entry, pin):
     """Every way the recorded manifest can disagree with what we know."""
     problems = []
-    missing = [field for field in PIN_FIELDS if field not in pin]
+    missing = [field for field in pin_required_fields(entry) if field not in pin]
     if missing:
         problems.append(f'{entry.pin} misses {", ".join(missing)}')
         return problems
@@ -326,10 +379,11 @@ def pin_problems(entry, pin):
     if pin['format'] != FORMAT:
         problems.append(f'{entry.pin} names pin format {pin["format"]!r}, '
                         f'not {FORMAT}')
-    if pin['jar_sha1'] != CLIENT_JAR_SHA1:
+    expected_jar = entry_jar_sha1(entry)
+    if pin['jar_sha1'] != expected_jar:
         problems.append(f'{entry.pin} names jar_sha1 {pin["jar_sha1"]!r}, not '
-                        f'the pinned client jar {CLIENT_JAR_SHA1}')
-    if pin['mappings_sha256'] != MAPPINGS_SHA256:
+                        f'the pinned {entry.jar} jar {expected_jar}')
+    if entry.mappings and pin['mappings_sha256'] != MAPPINGS_SHA256:
         problems.append(f'{entry.pin} names mappings_sha256 '
                         f'{pin["mappings_sha256"]!r}, not the pinned mappings')
     return problems
@@ -418,7 +472,8 @@ def block(report, text):
 
 
 def inspect(root, registry=REGISTRY, jar=DEFAULT_JAR, mappings=DEFAULT_MAPPINGS,
-            tracked=None, require_tracked_pins=True):
+            tracked=None, require_tracked_pins=True,
+            server_jar=DEFAULT_SERVER_JAR):
     """The one place both --status and --verify get their answer from.
 
     `require_tracked_pins` is off only under `--write`: that mode cannot commit,
@@ -428,6 +483,10 @@ def inspect(root, registry=REGISTRY, jar=DEFAULT_JAR, mappings=DEFAULT_MAPPINGS,
     root = Path(root).resolve()
     jar = Path(jar)
     mappings = Path(mappings)
+    server_jar = Path(server_jar)
+    uses_client_jar = any(entry.jar == CLIENT_JAR for entry in registry)
+    uses_server_jar = any(entry.jar == SERVER_JAR for entry in registry)
+    uses_mappings = any(entry.mappings for entry in registry)
     report = {
         'ok': True,
         'format': FORMAT,
@@ -449,34 +508,48 @@ def inspect(root, registry=REGISTRY, jar=DEFAULT_JAR, mappings=DEFAULT_MAPPINGS,
     if not root.is_dir():
         raise PrepareError(f'root is not a directory: {root}')
 
-    # ---- the pinned jar and the mappings: inputs, not outputs ---------------
+    # ---- the pinned jars and the mappings: inputs, not outputs --------------
     jar_report = target_state(jar, digest_sha1=True, pinned_sha1=CLIENT_JAR_SHA1)
+    server_jar_report = target_state(server_jar, digest_sha1=True,
+                                     pinned_sha1=SERVER_JAR_SHA1)
     mappings_report = target_state(mappings, digest_sha256=True,
                                    pinned_sha256=MAPPINGS_SHA256)
-    references = []
+    references = {}
     for entry in registry:
         for name in entry.requires:
+            if name in references:
+                references[name]['required_by'] += ', ' + entry.id
+                continue
             pinned = REFERENCE_BLOCKS_SHA256 if name == REFERENCE_BLOCKS else None
-            references.append(dict(target_state(root / name,
-                                                digest_sha256=bool(pinned),
-                                                pinned_sha256=pinned),
-                                   required_by=entry.id))
-    report['inputs'] = {'jar': jar_report, 'mappings': mappings_report,
-                        'references': references}
+            references[name] = dict(target_state(root / name,
+                                                 digest_sha256=bool(pinned),
+                                                 pinned_sha256=pinned),
+                                    required_by=entry.id)
+    references = list(references.values())
+    report['inputs'] = {'jar': jar_report, 'server_jar': server_jar_report,
+                        'mappings': mappings_report, 'references': references}
 
-    if jar_report['state'] == STATE_MISSING:
-        report['notes'].append(
-            f'pinned client jar absent ({jar}), so regeneration cannot run here')
-    elif jar_report['state'] == STATE_DRIFT:
-        block(report,
-              f'{jar} is sha1 {jar_report["sha1"]}, not the pinned client jar '
-              f'{CLIENT_JAR_SHA1}: every artifact regenerated from it would be '
-              'unpinnable')
+    for name, report_row, present, path, drift in (
+        ('client', jar_report, uses_client_jar, jar,
+         'every artifact regenerated from it would be unpinnable'),
+        ('server', server_jar_report, uses_server_jar, server_jar,
+         'every registry fact regenerated from it would be unpinnable'),
+    ):
+        if report_row['state'] == STATE_MISSING:
+            if present:
+                report['notes'].append(
+                    f'pinned {name} jar absent ({path}), so regeneration '
+                    'cannot run here')
+        elif report_row['state'] == STATE_DRIFT:
+            block(report,
+                  f'{path} is sha1 {report_row["sha1"]}, not the pinned '
+                  f'{name} jar {report_row["pinned"]}: {drift}')
     if mappings_report['state'] == STATE_MISSING:
-        report['notes'].append(
-            f'official mappings absent ({mappings}); --write needs them '
-            '(set MEGU_VANILLA_MAPPINGS)')
-    elif mappings_report['state'] == STATE_DRIFT:
+        if uses_mappings:
+            report['notes'].append(
+                f'official mappings absent ({mappings}); --write needs them '
+                '(set MEGU_VANILLA_MAPPINGS)')
+    elif mappings_report['state'] == STATE_DRIFT and uses_mappings:
         block(report,
               f'{mappings} is sha256 {mappings_report["sha256"]}, not the pinned '
               'mappings; official names would resolve differently')
@@ -546,9 +619,17 @@ def inspect(root, registry=REGISTRY, jar=DEFAULT_JAR, mappings=DEFAULT_MAPPINGS,
 
 
 def run_extractor(root, entry, jar, mappings):
-    """Run one extractor's `--write` against the pinned inputs."""
+    """Run one extractor's `--write` against the pinned inputs.
+
+    `jar` is the entry's own jar: the caller resolves which of the two pinned
+    jars this entry reads. Only a mappings-tier extractor is given the official
+    mappings; a server-tier one would otherwise reject the unknown argument,
+    and it has nothing obfuscated to resolve.
+    """
     command = [sys.executable, str(Path(root) / entry.extractor), '--write',
-               '--jar', str(jar), '--mappings', str(mappings)]
+               '--jar', str(jar)]
+    if entry.mappings:
+        command.extend(['--mappings', str(mappings)])
     return subprocess.run(command, cwd=str(root), env=child_env(),
                           capture_output=True, text=True, check=False)
 
@@ -560,11 +641,13 @@ def tail(text, lines=12):
 
 
 def write_all(root, registry=REGISTRY, jar=DEFAULT_JAR, mappings=DEFAULT_MAPPINGS,
-              runner=run_extractor, tracked=None):
+              runner=run_extractor, tracked=None,
+              server_jar=DEFAULT_SERVER_JAR):
     """Regenerate every artifact in dependency order, then prove it matches."""
     root = Path(root).resolve()
     report = inspect(root, registry=registry, jar=jar, mappings=mappings,
-                     tracked=tracked, require_tracked_pins=False)
+                     tracked=tracked, require_tracked_pins=False,
+                     server_jar=server_jar)
     report['mode'] = 'write'
     report['runs'] = []
     # A pin that disagrees with its extractor is not blocking: re-recording it is
@@ -575,17 +658,25 @@ def write_all(root, registry=REGISTRY, jar=DEFAULT_JAR, mappings=DEFAULT_MAPPING
         report['aborted'] = 'the inputs are not ready; nothing was regenerated'
         return report
     inputs = report['inputs']
-    for name, key, hint in (('jar', 'jar', 'MEGU_VANILLA_CLIENT_JAR'),
-                            ('mappings', 'mappings', 'MEGU_VANILLA_MAPPINGS')):
-        if inputs[key]['state'] == STATE_MISSING:
+    uses_client_jar = any(entry.jar == CLIENT_JAR for entry in registry)
+    uses_server_jar = any(entry.jar == SERVER_JAR for entry in registry)
+    uses_mappings = any(entry.mappings for entry in registry)
+    for needed, name, key, hint in (
+        (uses_client_jar, 'jar', 'jar', 'MEGU_VANILLA_CLIENT_JAR'),
+        (uses_server_jar, 'server jar', 'server_jar', 'MEGU_VANILLA_SERVER_JAR'),
+        (uses_mappings, 'mappings', 'mappings', 'MEGU_VANILLA_MAPPINGS'),
+    ):
+        if needed and inputs[key]['state'] == STATE_MISSING:
             block(report, f'missing {name}: {inputs[key]["path"]} '
                           f'(set {hint})')
     for reference in inputs['references']:
         if reference['state'] == STATE_MISSING:
+            hint = ('supply the pinned PrismarineJS table (tools/vanilla_data/'
+                    'export_block_registry_assets.py --blocks-json)'
+                    if Path(reference['path']).name == Path(REFERENCE_BLOCKS).name
+                    else 'restore the tracked protocol item table')
             block(report, f'{reference["path"]} is missing, required by '
-                          f'{reference["required_by"]}: supply the pinned '
-                          'PrismarineJS table (tools/vanilla_data/'
-                          'export_block_registry_assets.py --blocks-json)')
+                          f'{reference["required_by"]}: {hint}')
     if report['blocking']:
         report['ok'] = False
         # Report the reasons the run did not start, not the pin findings it was
@@ -596,8 +687,10 @@ def write_all(root, registry=REGISTRY, jar=DEFAULT_JAR, mappings=DEFAULT_MAPPING
 
     before = {row['id']: row for row in report['artifacts']}
     runs = {}
+    server_jar = Path(server_jar)
     for entry in prepare_order(registry):
-        result = runner(root, entry, Path(jar), Path(mappings))
+        entry_jar = server_jar if entry.jar == SERVER_JAR else Path(jar)
+        result = runner(root, entry, entry_jar, Path(mappings))
         run = {
             'id': entry.id,
             'exit': result.returncode,
@@ -620,7 +713,8 @@ def write_all(root, registry=REGISTRY, jar=DEFAULT_JAR, mappings=DEFAULT_MAPPING
     # Re-read everything from disk: the extractors wrote both halves, so this is
     # the check that the run produced the pins it now claims.
     after = inspect(root, registry=registry, jar=jar, mappings=mappings,
-                    tracked=tracked, require_tracked_pins=False)
+                    tracked=tracked, require_tracked_pins=False,
+                    server_jar=server_jar)
     report['artifacts'] = after['artifacts']
     report['counts'] = after['counts']
     report['clean_room'] = after['clean_room']
@@ -669,7 +763,7 @@ def render_table(report):
         lines.append(f'  {row["state"]:<11} {row["artifact"]:<44} {size:>10} '
                      f'sha256 {digest} pin {pinned}')
     inputs = report.get('inputs') or {}
-    for name in ('jar', 'mappings'):
+    for name in ('jar', 'server_jar', 'mappings'):
         entry = inputs.get(name)
         if not entry:
             continue
@@ -718,6 +812,8 @@ def main(argv=None):
                         help='repository root to read the pins and the index from')
     parser.add_argument('--jar', type=Path, default=DEFAULT_JAR,
                         help='the pinned 1.21.1 client jar')
+    parser.add_argument('--server-jar', type=Path, default=DEFAULT_SERVER_JAR,
+                        help='the pinned 1.21.1 bundler server jar')
     parser.add_argument('--mappings', type=Path, default=DEFAULT_MAPPINGS,
                         help='official (Mojang) client mappings for 1.21.1')
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -734,9 +830,11 @@ def main(argv=None):
     name = 'status' if args.status else 'verify' if args.verify else 'write'
     try:
         if args.write:
-            report = write_all(args.root, jar=args.jar, mappings=args.mappings)
+            report = write_all(args.root, jar=args.jar, mappings=args.mappings,
+                               server_jar=args.server_jar)
         else:
-            report = inspect(args.root, jar=args.jar, mappings=args.mappings)
+            report = inspect(args.root, jar=args.jar, mappings=args.mappings,
+                             server_jar=args.server_jar)
             report['mode'] = name
     except PrepareError as error:
         print(f'prepare_vanilla_1211: {error}', file=sys.stderr)
