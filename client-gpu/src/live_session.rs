@@ -1147,6 +1147,10 @@ pub struct LiveEntityMeta {
     /// Index-8 item-entity stack decoded through
     /// [`decode_item_stack_components`].
     pub item_stack: Option<ItemStackComponents>,
+    /// Guardian index-17 attack-target entity id (`cjz.e`,
+    /// `DATA_ID_ATTACK_TARGET`); `0` means no synced target — the raw varint
+    /// is kept so the attack-clock reset sees the transition.
+    pub guardian_attack_target: Option<i32>,
 }
 
 /// Per-entity motion facts vanilla derives locally on the game-tick
@@ -1159,6 +1163,13 @@ struct EntityMotionFacts {
     fall_fly_ticks: f32,
     /// `Entity.swimAmount` — chases `1.0` while visually swimming.
     swim_amount: f32,
+    /// `Guardian.ci` — attack clock in ticks; advances while the synced
+    /// target id is nonzero and resets when that id changes
+    /// (`cjz.a(ajw)` -> `onSyncedDataUpdated`).
+    guardian_attack_clock: i32,
+    /// Target id the clock last advanced for; `0` before the first sync —
+    /// a synced target of `0` means "no attack" and never advances anyway.
+    guardian_attack_clock_target: i32,
 }
 
 /// One active mob-effect instance on a tracked entity
@@ -5884,8 +5895,32 @@ impl LiveSession {
             for _ in 0..ticks {
                 facts.swim_amount += (target - facts.swim_amount) * 0.2;
             }
+            // `cjz.m_()`: `ci` only ticks while `gm()` (target id != 0) and
+            // caps at `t() = 80`; `a(ajw)` zeroes it whenever the synced
+            // target accessor changes value.
+            let attack_target = meta.guardian_attack_target.unwrap_or(0);
+            if facts.guardian_attack_clock_target != attack_target {
+                facts.guardian_attack_clock = 0;
+                facts.guardian_attack_clock_target = attack_target;
+            }
+            if attack_target != 0 {
+                facts.guardian_attack_clock = (facts.guardian_attack_clock + ticks as i32)
+                    .min(megu_client_mesh::entity_aux_visuals::GUARDIAN_BEAM_DURATION as i32);
+            }
         }
         self.entity_motion = motion;
+    }
+
+    /// `Guardian.ci` attack clock plus the synced target id for the
+    /// `entity_cutout_no_cull` beam (`gkx`/`cjz`), when the entity is a
+    /// tracked guardian.
+    pub fn entity_guardian_attack_state(&self, eid: i32) -> Option<(i32, i32)> {
+        let target = self.entity_metadata.get(&eid)?.guardian_attack_target?;
+        let clock = self
+            .entity_motion
+            .get(&eid)
+            .map_or(0, |facts| facts.guardian_attack_clock);
+        Some((clock, target))
     }
 
     /// Drain the sections whose meshes finished VRAM upload and release
@@ -11776,6 +11811,9 @@ impl LiveSession {
                         }
                         (14, EntityMetaValue::Float(absorption)) => {
                             meta.absorption = Some(absorption);
+                        }
+                        (17, EntityMetaValue::VarInt(target)) => {
+                            meta.guardian_attack_target = Some(target);
                         }
                         _ => {}
                     }

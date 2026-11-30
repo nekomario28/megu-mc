@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,16 +20,16 @@ struct BlockInspectorHudCache {
 
 use megu_client::audio_out::AudioCmd;
 use megu_client::audio_qol::{
-    DEFAULT_ZOOM_SMOOTHING_RATE, ToolDurability, ZoomState, check_tool_durability_warning,
+    check_tool_durability_warning, ToolDurability, ZoomState, DEFAULT_ZOOM_SMOOTHING_RATE,
 };
 use megu_client::friend_client::{FriendGuestBridge, FriendHostEvent, FriendHostSession};
 use megu_client::friends_store::{
-    FriendShareMode as StoreShareMode, FriendsStore, load_or_create_identity,
+    load_or_create_identity, FriendShareMode as StoreShareMode, FriendsStore,
 };
 use megu_client::integrated;
 use megu_client::protocol::{
-    ItemStackComponents, NbtValue, WireReader, decode_item_stack_components,
-    encode_item_stack_components, encode_slot_stack,
+    decode_item_stack_components, encode_item_stack_components, encode_slot_stack,
+    ItemStackComponents, NbtValue, WireReader,
 };
 use megu_client::render::{FrameBudgetGovernor, RenderConfig, ThrottleStage};
 use megu_client::server_list::{ServerEntry, ServerListStore};
@@ -44,69 +44,72 @@ use megu_client::world::{TrackedBlockEntity, TrackedEntity, protocol_767_entity_
 use megu_client::zsh_command_bar::{ZshCommandBar, is_allowed_chat_character};
 use megu_client_mesh::{entity_passes_render_gate, ChunkUploadBudget};
 use megu_client_mesh::ber_instancing::{
-    BeamSection, BerBellMount, BerChestKind, BerDyeColor, MAX_BEACON_BEAM_SECTIONS,
-    VANILLA_EXTENDED_BER_KINDS, VanillaBerExtendedKind, VanillaBerExtendedState, VanillaBerFacing,
-    VanillaParticleQuad, VanillaParticleWorld, beacon_beam_yaw, build_extended_ber_mesh,
-    classify_vanilla_ber_extended, default_extended_ber_state,
+    beacon_beam_yaw, build_extended_ber_mesh, classify_vanilla_ber_extended,
+    default_extended_ber_state, BeamSection, BerBellMount, BerChestKind, BerDyeColor,
+    VanillaBerExtendedKind, VanillaBerExtendedState, VanillaBerFacing, VanillaParticleQuad,
+    VanillaParticleWorld, MAX_BEACON_BEAM_SECTIONS, VANILLA_EXTENDED_BER_KINDS,
 };
 use megu_client_mesh::builtin_shadow_wgsl::{BuiltinShadowQuality, RenderScalePreset};
+use megu_client_mesh::entity_aux_visuals::{
+    end_crystal_beam_height, end_crystal_beam_quads, guardian_beam_quads, lightning_bolt_quads,
+    EntityAuxQuad, GUARDIAN_BEAM_DURATION,
+};
 #[cfg(test)]
 use megu_client_mesh::entity_rig::build_entity_rig_mesh_with_mouth_item;
 use megu_client_mesh::entity_rig::{
-    ARMOR_SLOT_CHEST, ARMOR_SLOT_FEET, ARMOR_SLOT_HEAD, ARMOR_SLOT_LEGS, EntityPose, EntityRigArchetype,
-    EntityRigPose, EntityRigSpec, build_entity_rig_mesh_with_pose, armor_shell_mesh,
-    classify_entity_rig_or_fallback, dropped_item_layer_count, dropped_item_layer_offsets,
-    dropped_item_pose, dropped_item_seed, entity_rig_orientation, rotation_y, vanilla_cape_angles,
+    armor_shell_mesh, build_entity_rig_mesh_with_pose, classify_entity_rig_or_fallback,
+    dropped_item_layer_count, dropped_item_layer_offsets, dropped_item_pose, dropped_item_seed,
+    entity_rig_orientation, rotation_y, translucent_shell_slot, vanilla_cape_angles, EntityPose,
+    EntityRigArchetype, EntityRigPose, EntityRigSpec, ARMOR_SLOT_CHEST, ARMOR_SLOT_FEET,
+    ARMOR_SLOT_HEAD, ARMOR_SLOT_LEGS,
+};
+use megu_client_mesh::firework_particles::{
+    pack_vanilla_particle_light, step_particle_20hz_with_collision, VanillaParticleLight,
+    VanillaParticleStep,
 };
 use megu_client_mesh::tactile_effects::{
     TactileEffectsConfig, TactileParticle, TactileParticleKind, TactilePreset,
 };
-use megu_client_mesh::entity_aux_visuals::{
-    EntityAuxQuad, end_crystal_beam_height, end_crystal_beam_quads, lightning_bolt_quads,
-};
-use megu_client_mesh::firework_particles::{
-    VanillaParticleLight, VanillaParticleStep, pack_vanilla_particle_light,
-    step_particle_20hz_with_collision,
-};
 use megu_client_mesh::vanilla_plus_3d::{ExtrudedMesh, ExtrudedQuad};
 use megu_client_mesh::vanilla_plus_nature::{
-    AmbientParticle, AmbientParticleKind, AmbientSeasonSignal, AmbientVfxDirector, AmbientVfxPreset,
-    LeafCanopySite, NatureParticle, NatureParticleKind, SeasonAmbienceInput, SunbeamCell,
-    VfxBudgetTier, WeatherKind,
+    AmbientParticle, AmbientParticleKind, AmbientSeasonSignal, AmbientVfxDirector,
+    AmbientVfxPreset, LeafCanopySite, NatureParticle, NatureParticleKind, SeasonAmbienceInput,
+    SunbeamCell, VfxBudgetTier, WeatherKind,
 };
 use megu_client_mesh::vfx_engine::{ParticleDraw, ParticleOrientation, VfxFrameOutput};
-use megu_core::hash::{FNV1A64_OFFSET_BASIS, FNV1A64_PRIME, Fnv1a64};
+use megu_client_mesh::{entity_passes_render_gate, ChunkUploadBudget};
+use megu_core::hash::{Fnv1a64, FNV1A64_OFFSET_BASIS, FNV1A64_PRIME};
 use megu_core::math::Mth;
 use megu_core::math_opt_foundation::exp_decay_exact;
 use megu_core::rev::UiLayer;
-use megu_core::sys_metrics::{CpuSampler, HostMetricsSnapshot, sample_host_metrics};
+use megu_core::sys_metrics::{sample_host_metrics, CpuSampler, HostMetricsSnapshot};
 use megu_kernel::debug_chords::{
-    DebugChordAction, DebugChordContext, DebugChordState, DebugLine, DebugTarget, F3Chord,
-    GameMode as DebugGameMode, PlayerDebugInfo, build_chunk_border_lines,
-    build_entity_hitbox_lines, finish_gamemode_switcher, format_advanced_tooltip_lines,
-    handle_f3_chord,
+    build_chunk_border_lines, build_entity_hitbox_lines, finish_gamemode_switcher,
+    format_advanced_tooltip_lines, handle_f3_chord, DebugChordAction, DebugChordContext,
+    DebugChordState, DebugLine, DebugTarget, F3Chord, GameMode as DebugGameMode, PlayerDebugInfo,
 };
 use megu_kernel::entity_interp::SkyFogOutput;
 use megu_kernel::Aabb;
-use megu_proto::frl_e2ee::{FriendAllowlist, Frl3GuestToken, Frl3Identity, parse_friend_id};
+use megu_proto::frl_e2ee::{parse_friend_id, FriendAllowlist, Frl3GuestToken, Frl3Identity};
 use megu_proto::seamless_portal::{
-    SEAMLESS_PORTAL_CHANNEL, PortalChunkPayload, SeamlessDimTransitionState, SeamlessGateSpec,
-    SeamlessPortalPacket, cross_portal_step, decode_seamless_portal_packet,
+    cross_portal_step, decode_seamless_portal_packet, PortalChunkPayload,
+    SeamlessDimTransitionState, SeamlessGateSpec, SeamlessPortalPacket, SEAMLESS_PORTAL_CHANNEL,
 };
 use megu_ui::container_screen::{
-    ContainerScreenState, ContainerSlotHotkey, DragState, GuiSpace, InventorySortState,
-    MenuScreenKind, MenuScreenSchema, MerchantOfferView, SlotDef, SlotKind, UiItemStack,
-    WorkstationAction, menu_schema_or_generic,
+    menu_schema_or_generic, ContainerScreenState, ContainerSlotHotkey, DragState, GuiSpace,
+    InventorySortState, MenuScreenKind, MenuScreenSchema, MerchantOfferView, SlotDef, SlotKind,
+    UiItemStack, WorkstationAction,
 };
 use megu_ui::draw::tessellate_draw_list;
-use megu_ui::draw::{UiColor, UiCommand, UiDrawList, UiRect, text_width};
-use megu_ui::gui_bridge::{GuiBridgeBatch, lower_bridge_batch_to_draw_list};
+use megu_ui::draw::{text_width, UiColor, UiCommand, UiDrawList, UiRect};
+use megu_ui::gui_bridge::{lower_bridge_batch_to_draw_list, GuiBridgeBatch};
 use megu_ui::hud_widgets::{F3DebugOverlay, ScoreboardEntry};
 use megu_ui::magic_hud::LookingAtBlockState;
 use megu_ui::recipe_browser::{
     BrowserTab, DetailMode, ItemEntry, RecipeBrowserAction, RecipeBrowserState,
 };
 use megu_ui::sign_and_chat::SignEditorState;
+use megu_ui::state::{invite_code_display, tr, HudNametag, ScoreboardState, TitleOverlayState};
 use megu_ui::state::{
     CrashReportMode as UiCrashReportMode, DisconnectedScreenState, FriendListEntry,
     FriendShareMode as UiShareMode, FriendsScreenState, GpuBackend, LodMode, MinimapMode,
@@ -114,7 +117,6 @@ use megu_ui::state::{
     UiAction, UiInputEvent, UiKey, UiSettings, UiState, VideoPreset, VisualStylePreset,
     VisualStyleSettings, WorldLaunchOptions,
 };
-use megu_ui::state::{HudNametag, ScoreboardState, TitleOverlayState, invite_code_display, tr};
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{DeviceEvent, DeviceId, ElementState, Ime, MouseButton, WindowEvent};
@@ -127,13 +129,14 @@ use winit::platform::x11::WindowAttributesExtX11;
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowAttributes, WindowId};
 
 use crate::atmosphere::{
-    BiomeAtmosphereBlender, CameraFluid, ChunkFadeTracker, blend_dimension_crossfade,
+    blend_dimension_crossfade, BiomeAtmosphereBlender, CameraFluid, ChunkFadeTracker,
 };
 use crate::clipboard::{ClipboardOutcome, SystemClipboard};
 use crate::entity_appearance::{
-    EntityAppearanceQuery, EntityEquipmentSlots, EquipmentItem, EntityOverlayKind,
+    EntityAppearanceQuery, EntityEquipmentSlots, EntityOverlayKind, EquipmentItem,
     RuntimeEntityAppearanceAtlas,
 };
+use crate::entity_fx_pass::{EntityFxLitGeometry, EntityFxLitLane};
 use crate::held_item_model::HeldItemModelIndex;
 use crate::item_visuals_3d::{
     BLOCK_THIRD_PERSON_RIGHT_HAND, SpriteRgba, builtin_entity_mesh, build_winit_window_icon,
@@ -159,13 +162,16 @@ use crate::renderer::{
 };
 use crate::subworld_sync::SubWorldHelmCmd;
 use crate::title_branding::{
-    TitleBrandingAssets, configured_title_jar, resolve_title_jar, title_mod_jars,
+    configured_title_jar, resolve_title_jar, title_mod_jars, TitleBrandingAssets,
 };
-use crate::vanilla_official_extras::{VanillaOfficialExtras, default_skin_for_uuid};
+use crate::vanilla_official_extras::{default_skin_for_uuid, VanillaOfficialExtras};
+use crate::viewmodel_pass::{
+    third_person_held_item_chain, viewmodel_transform_chain_with, ArmModel, HandArm, HandTransform,
+};
 use crate::{
-    Camera, DisplayPresentationPolicy, GpuCliConfig, MoveInput, build_demo_scene,
-    detect_display_server_kind, fingerprint_draw_list, preferred_alpha_mode, present_mode_for,
-    select_display_presentation_policy, vanilla_mouse_deg_per_px,
+    build_demo_scene, detect_display_server_kind, fingerprint_draw_list, preferred_alpha_mode,
+    present_mode_for, select_display_presentation_policy, vanilla_mouse_deg_per_px, Camera,
+    DisplayPresentationPolicy, GpuCliConfig, MoveInput,
 };
 
 /// Window title.
@@ -442,9 +448,9 @@ fn lectern_book_pages(stack: Option<&ItemStackComponents>) -> Vec<String> {
         }
         Some("minecraft:writable_book") => {
             match decode_stack_component(stack, "minecraft:writable_book_content") {
-                Some(megu_proto::item_components::VerifiedComponent::WritableBookContent(pages)) => {
-                    pages.into_iter().map(|page| page.text).collect()
-                }
+                Some(megu_proto::item_components::VerifiedComponent::WritableBookContent(
+                    pages,
+                )) => pages.into_iter().map(|page| page.text).collect(),
                 _ => Vec::new(),
             }
         }
@@ -508,9 +514,7 @@ fn offhand_first_person_viewmodel(
         visible: main.visible,
         held_item_name: offhand_name.clone(),
         held_color_rgb: main.held_color_rgb,
-        is_block: offhand_name
-            .as_deref()
-            .is_some_and(viewmodel_held_is_block),
+        is_block: offhand_name.as_deref().is_some_and(viewmodel_held_is_block),
         swing_progress: if swing_hand == LiveSession::OFF_HAND {
             main.swing_progress
         } else {
@@ -1009,10 +1013,8 @@ fn camera_max_zoom(
     if !max_dist.is_finite() || max_dist <= 0.0 || eye.iter().any(|axis| !axis.is_finite()) {
         return 0.0;
     }
-    let length = (back_dir[0] * back_dir[0]
-        + back_dir[1] * back_dir[1]
-        + back_dir[2] * back_dir[2])
-        .sqrt();
+    let length =
+        (back_dir[0] * back_dir[0] + back_dir[1] * back_dir[1] + back_dir[2] * back_dir[2]).sqrt();
     if !length.is_finite() || length <= f32::EPSILON {
         return max_dist;
     }
@@ -1287,11 +1289,7 @@ impl CameraController {
     /// `thirdPersonReverse` mirror first (180° yaw, negated pitch), then
     /// move backwards along the mirrored view axis by `Camera.getMaxZoom`
     /// so the camera stops at the wall instead of phasing through it.
-    pub fn clip_view_camera(
-        &self,
-        player: &Camera,
-        is_solid: impl Fn([i32; 3]) -> bool,
-    ) -> Camera {
+    pub fn clip_view_camera(&self, player: &Camera, is_solid: impl Fn([i32; 3]) -> bool) -> Camera {
         let mut camera = *player;
         camera.fov_deg = self.effective_fov_deg();
         if self.mode == CameraMode::FirstPerson {
@@ -2872,6 +2870,10 @@ struct CachedEntityMesh {
     key: u64,
     mesh: ExtrudedMesh,
     armor_shells: ExtrudedMesh,
+    /// The slime's `TRANSLUCENT_SHELL_TINT_INDEX` quads, split out at rig
+    /// rebuild — `SlimeOuterLayer` (`gpa`) paints exactly these through
+    /// `entity_translucent` while `mesh` keeps the opaque inner model.
+    translucent_shell: ExtrudedMesh,
 }
 
 /// Live entity + block-entity render cache: rig meshes keyed by entity
@@ -2943,6 +2945,11 @@ struct LiveEntityRenderCache {
     /// [`megu_client::world::TrackedMap`] is unchanged — rebuilding it
     /// every frame would re-upload the 128×128 composed texture.
     map_snapshots: std::collections::HashMap<i32, Arc<megu_ui::state::HudMap>>,
+    /// Per-refresh facts for the `entity_translucent` slime shell lane:
+    /// `(eid, origin, tint, packed light, atlas window)` for every staged
+    /// entity whose rig emitted `TRANSLUCENT_SHELL_TINT_INDEX` quads. The
+    /// per-frame lit pass re-reads the shell mesh from `entity_meshes`.
+    translucent_shell_refs: Vec<(i32, [f32; 3], [f32; 3], u32, [f32; 4])>,
 }
 
 impl Default for LiveEntityRenderCache {
@@ -2966,6 +2973,7 @@ impl Default for LiveEntityRenderCache {
             held_item_meshes: Vec::new(),
             held_item_models: HeldItemModelIndex::new(),
             map_snapshots: std::collections::HashMap::new(),
+            translucent_shell_refs: Vec::new(),
         }
     }
 }
@@ -3093,8 +3101,7 @@ fn interpolate_entity(
         sample.head_yaw = interpolate_angle(sample.head_yaw, target.head_yaw, amount);
         sample.pitch += (target.pitch - sample.pitch) * amount;
         sample.hurt_ticks += (target.hurt_ticks - sample.hurt_ticks) * amount;
-        sample.limb_swing_amount +=
-            (target.limb_swing_amount - sample.limb_swing_amount) * amount;
+        sample.limb_swing_amount += (target.limb_swing_amount - sample.limb_swing_amount) * amount;
     }
     if sample.first_seen.is_none() {
         sample.first_seen = Some(Instant::now());
@@ -4422,10 +4429,7 @@ impl GpuApp {
         if self.active_title_jar().is_none() {
             return;
         }
-        let Some(version_id) = jar_version_ids(&self.session_paths)
-            .last()
-            .cloned()
-        else {
+        let Some(version_id) = jar_version_ids(&self.session_paths).last().cloned() else {
             return;
         };
         self.vanilla_assets_bootstrap_attempted = true;
@@ -4446,7 +4450,10 @@ impl GpuApp {
         };
         use crate::vanilla_bootstrap::AssetBootstrapProgress as P;
         match progress {
-            P::Ready { assets_dir, index_id } => {
+            P::Ready {
+                assets_dir,
+                index_id,
+            } => {
                 self.vanilla_assets_bootstrap = None;
                 if self.session_paths.assets_dir.is_none() {
                     self.session_paths.assets_dir = Some(assets_dir);
@@ -5043,6 +5050,7 @@ impl GpuApp {
         // Only entities this refresh actually staged may ground a shadow.
         cache.staged_entity_ids.clear();
         cache.held_item_meshes.clear();
+        cache.translucent_shell_refs.clear();
         cache
             .staged_entity_ids
             .extend(entity_refs.iter().map(|(eid, _, _, _)| *eid));
@@ -5077,12 +5085,11 @@ impl GpuApp {
                 continue;
             };
             let be_uv = vanilla_ber_appearance_uv(appearance, kind, be_visual.as_ref());
-            let materials = vanilla_ber_material_slots(appearance, kind, be_visual.as_ref()).map(
-                |slots| {
+            let materials =
+                vanilla_ber_material_slots(appearance, kind, be_visual.as_ref()).map(|slots| {
                     material_arena.push(slots);
                     material_arena.len() - 1
-                },
-            );
+                });
             if let Some(visual) = be_visual {
                 if let Some(state) = live_animated_ber_state(
                     live,
@@ -5135,6 +5142,10 @@ impl GpuApp {
         // and both render types write additively without a light map.
         let mut additive_overlays: Vec<crate::entity_overlay_pass::EntityAdditiveOverlay<'_>> =
             Vec::new();
+        // `SlimeOuterLayer` (`gpa`) facts for the `entity_translucent` lit
+        // lane — collected beside the loop because `cached`/`layers` hold
+        // immutable borrows of `cache` for its whole body.
+        let mut translucent_shell_refs: Vec<(i32, [f32; 3], [f32; 3], u32, [f32; 4])> = Vec::new();
         for (eid, origin, tint, light) in entity_refs {
             if let Some(cached) = cache.entity_meshes.get(&eid) {
                 let mesh = &cached.mesh;
@@ -5162,16 +5173,46 @@ impl GpuApp {
                             None,
                         ));
                     }
+                    // `gny`/`gog`: the charge texture scrolls at
+                    // `(age * 0.01) % 1` on both axes where `age` is the
+                    // creeper's own `tickCount + partial` — the
+                    // interpolation sample's `first_seen` is the wire's
+                    // closest stand-in (same clock the dropped-item spin
+                    // uses), so each creeper's swirl phase follows its own
+                    // spawn, not the session clock.
+                    let swirl_age_ticks = cache
+                        .entity_interpolation
+                        .get(&eid)
+                        .and_then(|sample| sample.first_seen)
+                        .map_or(0.0, |first_seen| first_seen.elapsed().as_secs_f32() * 20.0);
+                    let swirl_scroll = (swirl_age_ticks * 0.01).rem_euclid(1.0);
                     stage_additive_overlays(
                         layers,
                         cached,
                         origin,
                         glint_enabled,
+                        swirl_scroll,
                         &mut additive_overlays,
                     );
+                    // `gpa` re-renders the outer cube through
+                    // `entity_translucent` with the entity's own packed
+                    // light and the slime sheet's atlas window — the same
+                    // facts the lit stream forwards to the inner model.
+                    if !cached.translucent_shell.quads.is_empty() {
+                        if let Some(uv) = base_uv {
+                            translucent_shell_refs.push((
+                                eid,
+                                origin,
+                                tint,
+                                pack_vanilla_particle_light(light.0, light.1),
+                                uv,
+                            ));
+                        }
+                    }
                 }
             }
         }
+        cache.translucent_shell_refs = translucent_shell_refs;
         for (shadow_mesh, tint) in &cache.contact_shadow_quads {
             // Positions are already world-space (`floor_top + 0.015`), so
             // the staging origin stays at zero. A shadow has no entity to
@@ -7540,7 +7581,6 @@ impl GpuApp {
             let excess = self.debug_messages.len() - 100;
             self.debug_messages.drain(..excess);
         }
-
     }
 
     /// Spawn a session against `host:port` and switch the UI into gameplay.
@@ -9210,7 +9250,9 @@ impl GpuApp {
                         }
                     }
                     if self.vanilla_bootstrap.is_none() {
-                        self.status_line("Vanilla client assets not found — using fallback textures");
+                        self.status_line(
+                            "Vanilla client assets not found — using fallback textures",
+                        );
                     }
                 }
                 None => {}
@@ -9834,8 +9876,7 @@ impl GpuApp {
                 // station controls, the slot hit test and the click routing
                 // all resolve in `GuiSpace`'s GUI units, so a click lands on
                 // the well it visually points at at every gui scale.
-                let Some(space) =
-                    GuiSpace::from_physical(w, h, self.ui.effective_scale(h as u32))
+                let Some(space) = GuiSpace::from_physical(w, h, self.ui.effective_scale(h as u32))
                 else {
                     return true;
                 };
@@ -10090,9 +10131,8 @@ impl GpuApp {
     /// bow-draw FOV row, the ordered `FovPipeline` environment, and the
     /// `GameRenderer.bobHurt` tilt.
     fn advance_camera_effects(&mut self, dt: f32, gameplay_modal_open: bool) {
-        let use_held = self.right_mouse_held
-            && self.ui.screen == Screen::InGameHud
-            && !gameplay_modal_open;
+        let use_held =
+            self.right_mouse_held && self.ui.screen == Screen::InGameHud && !gameplay_modal_open;
         self.use_hold_secs = if use_held {
             (self.use_hold_secs + dt.clamp(0.0, 0.25)).min(MAX_USE_HOLD_SECS)
         } else {
@@ -10102,8 +10142,7 @@ impl GpuApp {
         // which is what `GameRenderer.getFov`'s death zoom reads.
         let dead = self.live.as_ref().is_some_and(LiveSession::is_dead);
         self.death_clock_secs = if dead {
-            (self.death_clock_secs + dt.clamp(0.0, 0.25))
-                .min(DEATH_FOV_MAX_TICKS * GAME_TICK_SECS)
+            (self.death_clock_secs + dt.clamp(0.0, 0.25)).min(DEATH_FOV_MAX_TICKS * GAME_TICK_SECS)
         } else {
             0.0
         };
@@ -10587,18 +10626,16 @@ impl GpuApp {
                     None => {}
                 }
             }
-            PhysicalKey::Code(KeyCode::ArrowDown) => {
-                match self.chat_bar.as_mut() {
-                    Some(bar) if bar.completion_menu_active() => {
-                        bar.move_completion_selection(1);
-                    }
-                    Some(bar) => {
-                        bar.history_next();
-                        self.refresh_chat_suggestions();
-                    }
-                    None => {}
+            PhysicalKey::Code(KeyCode::ArrowDown) => match self.chat_bar.as_mut() {
+                Some(bar) if bar.completion_menu_active() => {
+                    bar.move_completion_selection(1);
                 }
-            }
+                Some(bar) => {
+                    bar.history_next();
+                    self.refresh_chat_suggestions();
+                }
+                None => {}
+            },
             PhysicalKey::Code(KeyCode::Home) => {
                 if let Some(bar) = &mut self.chat_bar {
                     bar.move_cursor_home();
@@ -11001,8 +11038,7 @@ impl GpuApp {
         // `Player.getActiveEffects()` for the inventory screen's column.
         let named = |effect: &LiveStatusEffectView| {
             let mut row = effect.as_hud_state();
-            row.display_name =
-                effect_instance_name(assets, &effect.name, row.amplifier);
+            row.display_name = effect_instance_name(assets, &effect.name, row.amplifier);
             row
         };
         ui.hud.status_effects.clear();
@@ -11471,11 +11507,9 @@ impl GpuApp {
         // Darkness remaining ticks plus the darkness `getBlendFactor` ramp
         // the session ticks at 20 Hz.
         let (blindness_ticks, darkness_ticks, darkness_blend) = live.fog_mob_effect_state();
-        active.renderer.set_fog_mob_effects(
-            blindness_ticks,
-            darkness_ticks,
-            darkness_blend,
-        );
+        active
+            .renderer
+            .set_fog_mob_effects(blindness_ticks, darkness_ticks, darkness_blend);
         // `ClientLevel.getSkyColor`/`FogRenderer.setupColor` read the biome
         // `SpecialEffects` at the camera: `biome_visuals` in
         // `assets/vanilla_world_facts_1211.json` carries the sky, fog and
@@ -11491,10 +11525,12 @@ impl GpuApp {
         // vanilla climate temperature — the same
         // `VANILLA_BIOME_CLIMATES_1_21_1` table the tint resolver installs.
         // `None` (no resident chunk) fails closed to warm/`0`.
-        active.renderer.set_world_env_cold_biome(live_cold_biome_amount(
-            live,
-            Some(camera_position.map(f64::from)),
-        ));
+        active
+            .renderer
+            .set_world_env_cold_biome(live_cold_biome_amount(
+                live,
+                Some(camera_position.map(f64::from)),
+            ));
         // `ItemInHandRenderer`/`LevelRenderer` glint uniforms: vanilla has
         // no speed/strength settings, so the pinned defaults are the live
         // values `GpuRenderer::set_glint_options` forwards to every glint
@@ -11570,12 +11606,12 @@ impl GpuApp {
         // `Gui.renderCameraOverlays` needs the camera type and the spyglass
         // scope, which are window state rather than session state, so the
         // overlay is projected here once both are known.
-        active.renderer.set_gameplay_screen_overlay(
-            live.gameplay_screen_overlay(
+        active
+            .renderer
+            .set_gameplay_screen_overlay(live.gameplay_screen_overlay(
                 self.camera_controller.mode == CameraMode::FirstPerson,
                 spyglass_active,
-            ),
-        );
+            ));
         active.renderer.set_first_person_viewmodel(vm);
         // Slot-45 (`OFF_HAND`) mirror of the main-hand extras: same icon
         // atlas UVs and the same glint rule, keyed to the offhand stack.
@@ -11664,11 +11700,7 @@ impl GpuApp {
             &mut self.title_tick_accum,
             dt,
         );
-        Self::sync_live_hud_effects(
-            &mut self.ui,
-            live,
-            self.vanilla_runtime_assets.as_ref(),
-        );
+        Self::sync_live_hud_effects(&mut self.ui, live, self.vanilla_runtime_assets.as_ref());
         Self::sync_looking_at_hud(&mut self.ui, live);
         self.live_hud_metadata
     }
@@ -11699,9 +11731,8 @@ impl GpuApp {
                 return Some(cache.list.clone());
             }
         }
-        let list = megu_ui::block_inspector_hud::BlockInspectorHudLayout::build(
-            &telemetry, w, h, locale,
-        );
+        let list =
+            megu_ui::block_inspector_hud::BlockInspectorHudLayout::build(&telemetry, w, h, locale);
         self.inspector_hud_cache = Some(Box::new(BlockInspectorHudCache {
             telemetry,
             viewport: [w, h],
@@ -11937,16 +11968,19 @@ impl GpuApp {
                 &planes,
             );
         }
-        // `LightningBoltRenderer`'s seeded sheets stage into the untextured
-        // `RenderType.lightning()` lane (`entity_fx_pass`); the
-        // `EndCrystalRenderer` beam still stages as a particle billboard
-        // until its textured lane lands (see `stage_live_entity_aux_quads`).
-        // Per-frame like the flames — the beam phase advances on the render
-        // clock.
+        // `LightningBoltRenderer`'s seeded sheets, `EndCrystalRenderer`'s
+        // beam and `GuardianRenderer`'s attack beam are entity-space quads;
+        // the bolt rides the untextured `RenderType.lightning()` lane and
+        // both beams ride the lit `entity_smooth_cutout` /
+        // `entity_cutout_no_cull` lanes (`entity_fx_pass`), with the slime's
+        // `entity_translucent` shell beside them (see
+        // `stage_live_entity_aux_quads`). Per-frame like the flames — the
+        // beam phases advance on the render clock.
         {
             let aspect = viewport[0].max(1) as f32 / viewport[1].max(1) as f32;
             let planes =
                 crate::renderer::frustum_planes_from_view_proj(&camera.view_projection(aspect));
+            let mut fx_lit = EntityFxLitGeometry::default();
             stage_live_entity_aux_quads(
                 live,
                 camera.position.map(f64::from),
@@ -11954,10 +11988,35 @@ impl GpuApp {
                 aux_partial_tick,
                 &mut self.entity_render_cache.entity_aux_quads,
                 &mut self.entity_render_cache.entity_fx_quads,
+                &mut fx_lit,
+                self.entity_appearance.as_ref(),
             );
+            // `SlimeOuterLayer` (`gpa`): the translucent shell mesh was
+            // split from the rig at the 20 Hz refresh; it re-stages every
+            // frame with the beams so one `EntityFxLitGeometry` feeds the
+            // pass.
+            for (eid, origin, tint, packed_light, uv) in
+                &self.entity_render_cache.translucent_shell_refs
+            {
+                if let Some(cached) = self.entity_render_cache.entity_meshes.get(eid) {
+                    if cached.translucent_shell.quads.is_empty() {
+                        continue;
+                    }
+                    fx_lit.build_mesh(
+                        EntityFxLitLane::Translucent,
+                        &cached.translucent_shell,
+                        *origin,
+                        *tint,
+                        &|index, base| crate::renderer::entity_quad_tint(index, base),
+                        *uv,
+                        *packed_light,
+                    );
+                }
+            }
             active
                 .renderer
                 .stage_entity_fx_lightning(&self.entity_render_cache.entity_fx_quads);
+            active.renderer.stage_entity_fx_lit(&fx_lit);
         }
         // `setupGlintTexturing` scrolls on `Util.getMillis()`, so the matrix
         // is rewritten every frame while the geometry above is only restaged
@@ -12222,10 +12281,7 @@ impl GpuApp {
             // `EffectRenderingInventoryScreen.getScreenEffects` reads the
             // player's live instances; the inventory column paints them,
             // unfiltered, in the world's tick-rate units.
-            screen.set_active_effects(
-                &self.ui.hud.active_effects,
-                self.ui.hud.server_tick_rate,
-            );
+            screen.set_active_effects(&self.ui.hud.active_effects, self.ui.hud.server_tick_rate);
             screen.render_device(
                 space,
                 self.own_inventory_open.then_some(u32::MAX),
@@ -13295,9 +13351,17 @@ impl GpuApp {
             }
             _ => None,
         };
-        let permitted = self.live.as_ref().is_some_and(|live| live.permission_level >= 2);
+        let permitted = self
+            .live
+            .as_ref()
+            .is_some_and(|live| live.permission_level >= 2);
         for event in self.input_router.route_key_with_context(
-            code, state, self.keys.sprint, player, target, permitted,
+            code,
+            state,
+            self.keys.sprint,
+            player,
+            target,
+            permitted,
         ) {
             if !self.paused
                 || matches!(
@@ -14281,7 +14345,11 @@ fn toggle_fullscreen_setting(settings: &mut UiSettings) {
 }
 
 fn mouse_pitch_delta(delta_y: f64, invert_y: bool) -> f64 {
-    if invert_y { -delta_y } else { delta_y }
+    if invert_y {
+        -delta_y
+    } else {
+        delta_y
+    }
 }
 
 fn effective_camera_far(view_distance: u8, lod: LodMode) -> f32 {
@@ -14308,7 +14376,11 @@ fn resolve_shaderpack_path(game_dir: Option<&std::path::Path>, pack: &str) -> St
 }
 
 fn retained_chat_on_reconnect(retain: bool, chat: &[String]) -> Vec<String> {
-    if retain { chat.to_vec() } else { Vec::new() }
+    if retain {
+        chat.to_vec()
+    } else {
+        Vec::new()
+    }
 }
 
 fn ui_key(code: KeyCode) -> Option<UiKey> {
@@ -14595,8 +14667,9 @@ impl ApplicationHandler for GpuApp {
                     // Same `GuiSpace` the bed overlay paints through, so the
                     // leave-bed control is where it is drawn at every scale.
                     let overlay = megu_ui::gameplay_screens::BedSleepOverlay { visible: true };
-                    let leave = GuiSpace::from_physical(w as f32, h as f32, self.ui.effective_scale(h))
-                        .is_some_and(|space| overlay.click_device(space, x, y));
+                    let leave =
+                        GuiSpace::from_physical(w as f32, h as f32, self.ui.effective_scale(h))
+                            .is_some_and(|space| overlay.click_device(space, x, y));
                     if leave {
                         self.leave_bed();
                     }
@@ -15077,14 +15150,22 @@ fn apply_client_settings_to_ui(src: &ClientSettings, ui: &mut UiSettings) {
 /// `1/true/yes/on` alphabet, but the env pair stays canonical `"1"` /
 /// `"0"` like the other boot switches.
 fn directional_shadow_light_env_value(on: bool) -> &'static str {
-    if on { "1" } else { "0" }
+    if on {
+        "1"
+    } else {
+        "0"
+    }
 }
 
 /// `MEGU_LAZY_CATCHUP` value for the integrated/hosted server spawn —
 /// the same canonical `"1"` / `"0"` pair the server-side `ops_bool_str`
 /// reader resolves.
 fn lazy_catchup_env_value(on: bool) -> &'static str {
-    if on { "1" } else { "0" }
+    if on {
+        "1"
+    } else {
+        "0"
+    }
 }
 
 /// Logical-px hotbar slot edge, matching `client-ui`'s `layout.rs`
@@ -15835,10 +15916,15 @@ const FOX_ENTITY_TYPE_ID: u16 = 42;
 
 /// Vanilla dropped-item entity type id (`minecraft:item`, protocol 767).
 const ITEM_ENTITY_TYPE_ID: u16 = 58;
-/// Canonical 1.21.1 `EntityType` ids for the two entities whose vanilla
+/// Canonical 1.21.1 `EntityType` ids for the entities whose vanilla
 /// renderers emit `EntityAuxQuad` geometry (`entity_aux_visuals`).
 const END_CRYSTAL_ENTITY_TYPE_ID: u16 = 30;
 const LIGHTNING_BOLT_ENTITY_TYPE_ID: u16 = 64;
+/// `minecraft:guardian` / `minecraft:elder_guardian` — both render through
+/// `gkx` (`GuardianRenderer` / `ElderGuardianRenderer` extends it), so the
+/// `entity_cutout_no_cull` beam applies to either.
+const GUARDIAN_ENTITY_TYPE_ID: u16 = 50;
+const ELDER_GUARDIAN_ENTITY_TYPE_ID: u16 = 29;
 
 /// Vanilla `ItemEntity.<init>`: `random.nextFloat() * 2PI` from the entity's
 /// own random source, which the server never sends. The golden-ratio walk
@@ -15959,10 +16045,11 @@ fn entity_rig_pose(live: &LiveSession, eid: i32, tracked: Option<&TrackedEntity>
     const COMP_TRIM: i32 = 35;
     let trim = |wire_slot: u8, slot_bit: u8| {
         u8::from(
-            live.entity_equipment_stack(eid, wire_slot).is_some_and(|stack| {
-                !stack.removed.contains(&COMP_TRIM)
-                    && stack.added.iter().any(|patch| patch.type_id == COMP_TRIM)
-            }),
+            live.entity_equipment_stack(eid, wire_slot)
+                .is_some_and(|stack| {
+                    !stack.removed.contains(&COMP_TRIM)
+                        && stack.added.iter().any(|patch| patch.type_id == COMP_TRIM)
+                }),
         ) * slot_bit
     };
     pose.armor_trim_slots = trim(EQUIPMENT_SLOT_HEAD, ARMOR_SLOT_HEAD)
@@ -16012,10 +16099,9 @@ fn biome_id_at_position(world: &megu_client::world::WorldState, position: [f64; 
         position[1].floor() as i32,
         position[2].floor() as i32,
     );
-    let column = world
-        .columns
-        .get(&(bx.div_euclid(16), bz.div_euclid(16)))?;
-    let section_index = usize::try_from(by.div_euclid(16) - world.dimension.min_section_y()).ok()?;
+    let column = world.columns.get(&(bx.div_euclid(16), bz.div_euclid(16)))?;
+    let section_index =
+        usize::try_from(by.div_euclid(16) - world.dimension.min_section_y()).ok()?;
     let section = column.sections.get(section_index)?;
     // Quart cells are 4 per block; `StoredSection::biomes` lays them out
     // `(quart_y * 16) + (quart_z * 4) + quart_x`.
@@ -16356,7 +16442,11 @@ fn vanilla_villager_profession_name(index: i32) -> Option<&'static str> {
 // `Rabbit.Variant`/`Horse.Variant`/`FrogVariant` enums. `chest_boat` shares
 // the boat table.
 fn vanilla_mob_variant_name(entity: &str, id: i32) -> Option<&'static str> {
-    let kind = if entity == "chest_boat" { "boat" } else { entity };
+    let kind = if entity == "chest_boat" {
+        "boat"
+    } else {
+        entity
+    };
     world_facts::active()?.mob_variant_name(kind, id)
 }
 
@@ -16651,8 +16741,7 @@ fn extended_entity_pose_key(mut key: u64, pose: &EntityRigPose) -> u64 {
     // both change emitted geometry, so they fingerprint like the rest.
     let mut cape_trim = u64::from(pose.cape_visible) | u64::from(pose.armor_trim_slots) << 8;
     for angle in [pose.cape_pitch_deg, pose.cape_roll_deg, pose.cape_yaw_deg] {
-        cape_trim = cape_trim
-            .wrapping_mul(FNV1A64_PRIME)
+        cape_trim = cape_trim.wrapping_mul(FNV1A64_PRIME)
             ^ ((f64::from(angle) * 16.0).round() as i64 as u64);
     }
     (key ^ flags ^ equipment ^ cape_trim).wrapping_mul(FNV1A64_PRIME)
@@ -16740,12 +16829,8 @@ fn stage_live_entity(
             (sample.position[2] - sample.target_position[2]) as f32,
         ];
         let walk_bob = (sample.limb_swing * 6.0).sin() * 32.0 * sample.limb_swing_amount;
-        let [pitch, roll, yaw] = vanilla_cape_angles(
-            delta,
-            sample.body_yaw,
-            pose.base.sneaking,
-            walk_bob,
-        );
+        let [pitch, roll, yaw] =
+            vanilla_cape_angles(delta, sample.body_yaw, pose.base.sneaking, walk_bob);
         pose.cape_visible = true;
         pose.cape_pitch_deg = pitch;
         pose.cape_roll_deg = roll;
@@ -16803,17 +16888,14 @@ fn stage_live_entity(
         // and the rig only grows the armor shells when it does. The bit comes
         // from the resolved overlay stack, so a piece whose layer texture did
         // not resolve adds no shell either.
-        pose.armor_visible = cache
-            .entity_visuals
-            .get(&eid)
-            .is_some_and(|(_, layers)| {
-                layers.overlays.iter().any(|layer| {
-                    matches!(
-                        layer.kind,
-                        EntityOverlayKind::ArmorLayer1 | EntityOverlayKind::ArmorLayer2
-                    )
-                })
-            });
+        pose.armor_visible = cache.entity_visuals.get(&eid).is_some_and(|(_, layers)| {
+            layers.overlays.iter().any(|layer| {
+                matches!(
+                    layer.kind,
+                    EntityOverlayKind::ArmorLayer1 | EntityOverlayKind::ArmorLayer2
+                )
+            })
+        });
     }
     let mut key = extended_entity_pose_key(entity_pose_key(spec, &pose.base, mouth_item_id), &pose);
     key ^= (f64::from(sample.body_yaw) * 64.0).round() as i64 as u64;
@@ -16836,12 +16918,31 @@ fn stage_live_entity(
         } else {
             ExtrudedMesh::new()
         };
+        // `SlimeOuterLayer` (`gpa`): the rig stamps the outer gel cube with
+        // `TRANSLUCENT_SHELL_TINT_INDEX`; those quads belong to the
+        // `entity_translucent` lit lane, never the opaque entity stream, so
+        // they split out here exactly like the armor shells above.
+        let (mesh, translucent_shell) = if spec.translucent_shell {
+            let mut inner = ExtrudedMesh::new();
+            let mut shell = ExtrudedMesh::new();
+            for quad in mesh.quads {
+                if translucent_shell_slot(quad.tint_index) {
+                    shell.quads.push(quad);
+                } else {
+                    inner.quads.push(quad);
+                }
+            }
+            (inner, shell)
+        } else {
+            (mesh, ExtrudedMesh::new())
+        };
         cache.entity_meshes.insert(
             eid,
             CachedEntityMesh {
                 key,
                 mesh,
                 armor_shells,
+                translucent_shell,
             },
         );
     }
@@ -16896,8 +16997,11 @@ fn stage_live_entity(
 /// Turn one staged entity's additive facts into overlay draws.
 ///
 /// The two vanilla owners are `HumanoidArmorLayer`'s foil pass
-/// (`RenderType.armorEntityGlint` over [`ARMOR_SHELL_TINT_INDEX`] quads only)
-/// and `EyesLayer` (`RenderType.eyes` over the whole rig). Both paint facts the
+/// (`RenderType.armorEntityGlint` over [`ARMOR_SHELL_TINT_INDEX`] quads only),
+/// `EyesLayer` (`RenderType.eyes` over the whole rig), and
+/// `EnergySwirlLayer`/`CreeperPowerLayer` (`RenderType.energy_swirl` over the
+/// whole creeper model with the `(age * 0.01) % 1` texture scroll).
+/// `swirl_scroll` is that scroll for this staging pass. All paint facts the
 /// appearance atlas resolved; this function never synthesises an overlay from
 /// an entity's identity, so a bare mob stages nothing.
 fn stage_additive_overlays<'a>(
@@ -16905,10 +17009,12 @@ fn stage_additive_overlays<'a>(
     cached: &'a CachedEntityMesh,
     origin: [f32; 3],
     glint_enabled: bool,
+    swirl_scroll: f32,
     out: &mut Vec<crate::entity_overlay_pass::EntityAdditiveOverlay<'a>>,
 ) {
     use crate::entity_overlay_pass::{
-        armor_glint_requested, emissive_overlays, EntityAdditiveOverlay, EntityOverlayLane,
+        armor_glint_requested, emissive_overlays, energy_swirl_overlays, EntityAdditiveOverlay,
+        EntityOverlayLane,
     };
     if glint_enabled && armor_glint_requested(layers) && !cached.armor_shells.quads.is_empty() {
         out.push(EntityAdditiveOverlay {
@@ -16919,6 +17025,7 @@ fn stage_additive_overlays<'a>(
             uv: None,
             // `rendertype_armor_entity_glint.fsh` never reads `vertexColor`.
             tint: [1.0; 3],
+            scroll: [0.0; 2],
             lane: EntityOverlayLane::ArmorGlint,
         });
     }
@@ -16928,7 +17035,20 @@ fn stage_additive_overlays<'a>(
             origin,
             uv: Some(overlay.uv),
             tint: overlay.tint,
+            scroll: [0.0; 2],
             lane: EntityOverlayLane::Emissive,
+        });
+    }
+    for overlay in energy_swirl_overlays(layers) {
+        // `gfh.b(tex, u, v)` — `u` and `v` are the same scroll for creeper
+        // (`gny.a(x) = x * 0.01` applied to both arguments upstream).
+        out.push(EntityAdditiveOverlay {
+            mesh: &cached.mesh,
+            origin,
+            uv: Some(overlay.uv),
+            tint: overlay.tint,
+            scroll: [swirl_scroll, swirl_scroll],
+            lane: EntityOverlayLane::EnergySwirl,
         });
     }
 }
@@ -17432,14 +17552,18 @@ fn push_tactile_particle(
 }
 
 /// Vanilla `EntityRenderer` auxiliary quads — `LightningBoltRenderer`'s
-/// seeded bolt sheets and `EndCrystalRenderer`'s beam. The bolt's
-/// `RenderType.lightning()` quads collect into `fx_out` for the dedicated
-/// untextured additive lane (`entity_fx_pass`); the beam's dedicated
-/// `entity_smooth_cutout` texture is not packed into the uploaded atlases
-/// yet, so each [`EntityAuxQuad`] becomes a
-/// [`VanillaParticleQuad`] on the soft particle sprite tinted by the quad's
-/// vertex colour; per-vertex light/colour detail beyond the first vertex is
-/// the documented loss until an aux-texture lane exists.
+/// seeded bolt sheets, `EndCrystalRenderer`'s beam and `GuardianRenderer`'s
+/// attack beam. The bolt's `RenderType.lightning()` quads collect into
+/// `fx_out` for the untextured additive lane; both beams ride the lit
+/// textured lanes of `entity_fx_pass` — `entity_smooth_cutout` for the
+/// crystal beam (`gke.a`/`gkd`, texture
+/// `textures/entity/end_crystal/end_crystal_beam.png`) and
+/// `entity_cutout_no_cull` for the guardian beam (`gkx`, texture
+/// `textures/entity/guardian_beam.png`), the two vanilla render types the
+/// [`EntityFxLitLane::Cutout`] pipeline state covers. When the appearance
+/// atlas cannot resolve a beam's texture window the quads keep the old
+/// camera-billboard path — an observable degradation, never a substitute
+/// texture.
 fn stage_live_entity_aux_quads(
     live: &LiveSession,
     eye: [f64; 3],
@@ -17447,9 +17571,12 @@ fn stage_live_entity_aux_quads(
     partial_tick: f32,
     out: &mut Vec<VanillaParticleQuad>,
     fx_out: &mut Vec<EntityAuxQuad>,
+    lit_out: &mut EntityFxLitGeometry,
+    appearance: Option<&RuntimeEntityAppearanceAtlas>,
 ) {
     out.clear();
     fx_out.clear();
+    *lit_out = EntityFxLitGeometry::default();
     for (eid, spec, pos, _) in live.entity_render_entries() {
         if Some(eid) == live.world.camera_entity_id
             || !entity_passes_render_gate(eye, pos, spec.width, spec.height, planes)
@@ -17488,9 +17615,79 @@ fn stage_live_entity_aux_quads(
                     target[2] - origin[2],
                 ];
                 let packed = pack_vanilla_particle_light(block_light, sky_light);
-                for quad in end_crystal_beam_quads(origin, vector, age_ticks, partial_tick, packed)
+                let quads = end_crystal_beam_quads(origin, vector, age_ticks, partial_tick, packed);
+                // `gfh.k`/`gkd`: `entity_smooth_cutout` over
+                // `end_crystal_beam.png` — lit, `a < 0.1` discard, depth
+                // written, no cull.
+                match appearance
+                    .and_then(|atlas| atlas.texture_uv("end_crystal/end_crystal_beam.png"))
                 {
-                    push_entity_aux_particle_quad(out, &quad);
+                    Some(uv) => lit_out.build_aux(EntityFxLitLane::Cutout, &quads, uv),
+                    None => {
+                        for quad in &quads {
+                            push_entity_aux_particle_quad(out, quad);
+                        }
+                    }
+                }
+            }
+            GUARDIAN_ENTITY_TYPE_ID | ELDER_GUARDIAN_ENTITY_TYPE_ID => {
+                // `gkx.a`: the beam exists only while `cjz.gm()` — the synced
+                // attack-target id (`DATA_ID_ATTACK_TARGET`, metadata index
+                // 17) is nonzero and resolves to a live entity.
+                let Some((clock, target_eid)) = live.entity_guardian_attack_state(eid) else {
+                    continue;
+                };
+                if target_eid == 0 {
+                    continue;
+                }
+                let Some(target) = live.world.entities.get(&target_eid) else {
+                    continue;
+                };
+                // `a(btn, dk() * 0.5, partial)`: the target's interpolated
+                // position lifted by half its bounding width. The tracked
+                // `pos` is the latest sample (the wire's interpolation
+                // mirror is per-rig, not per-target); `entity_rig_size`
+                // answers the collision width vanilla `dk()` reads.
+                let target_lift = u16::try_from(target.entity_type)
+                    .ok()
+                    .and_then(megu_client_mesh::entity_rig::entity_rig_size)
+                    .map_or(0.0, |(width, _)| width * 0.5);
+                let target_anchor = [
+                    target.pos[0] as f32,
+                    target.pos[1] as f32 + target_lift,
+                    target.pos[2] as f32,
+                ];
+                let eye_height = live
+                    .world
+                    .entity_eye_height(eid)
+                    .unwrap_or(spec.height * 0.5);
+                // `go() + partial` — the attack clock plus this frame's
+                // sub-tick; `J(partial) = clock / t()` is the colour ramp.
+                let clock_ticks = clock as f32 + partial_tick;
+                let attack_progress = clock_ticks / GUARDIAN_BEAM_DURATION;
+                // `tickCount % 2` flips the inner cap's V half; the session
+                // anim clock is the same 20 Hz stand-in the crystal beam
+                // age uses.
+                let tick_count_even = live.atlas_anim_tick() % 2 == 0;
+                let quads = guardian_beam_quads(
+                    origin,
+                    eye_height,
+                    target_anchor,
+                    clock_ticks,
+                    attack_progress,
+                    tick_count_even,
+                );
+                // `gfh.e`/`gkx.j`: `entity_cutout_no_cull` over
+                // `guardian_beam.png` — same lit cutout pipeline as the
+                // crystal beam (both emit `NO_OVERLAY`), fullbright packed
+                // light baked into the vertices.
+                match appearance.and_then(|atlas| atlas.texture_uv("guardian_beam.png")) {
+                    Some(uv) => lit_out.build_aux(EntityFxLitLane::Cutout, &quads, uv),
+                    None => {
+                        for quad in &quads {
+                            push_entity_aux_particle_quad(out, quad);
+                        }
+                    }
                 }
             }
             _ => {}
@@ -18073,15 +18270,19 @@ fn push_ambient_vfx_particle(
         AmbientParticleKind::SunbeamMote { rgb, .. } => {
             ([rgb[0], rgb[1], rgb[2], particle.base_alpha], 0.04, false)
         }
-        AmbientParticleKind::WaterfallMist { mist_alpha } => {
-            ([0.9, 0.93, 1.0, mist_alpha.clamp(0.0, 1.0) * 0.6], 0.15, false)
-        }
+        AmbientParticleKind::WaterfallMist { mist_alpha } => (
+            [0.9, 0.93, 1.0, mist_alpha.clamp(0.0, 1.0) * 0.6],
+            0.15,
+            false,
+        ),
         AmbientParticleKind::CaveDrip { rgb } => {
             ([rgb[0], rgb[1], rgb[2], particle.base_alpha], 0.03, false)
         }
-        AmbientParticleKind::ValleyMist { rgb, .. } => {
-            ([rgb[0], rgb[1], rgb[2], particle.base_alpha * 0.5], 0.4, true)
-        }
+        AmbientParticleKind::ValleyMist { rgb, .. } => (
+            [rgb[0], rgb[1], rgb[2], particle.base_alpha * 0.5],
+            0.4,
+            true,
+        ),
         AmbientParticleKind::SnowMote { .. } => {
             ([0.92, 0.95, 1.0, particle.base_alpha], 0.03, false)
         }
@@ -18124,9 +18325,7 @@ fn tint_terrain_particle_quads_with_world_light(
         let size = particle.billboard_half_size();
         // Same skip predicate `append_billboard_quads_with_uvs` applies:
         // non-positive/non-finite size or non-finite positions emit nothing.
-        let emits = size.is_finite()
-            && size > 0.0
-            && particle.pos.iter().all(|v| v.is_finite());
+        let emits = size.is_finite() && size > 0.0 && particle.pos.iter().all(|v| v.is_finite());
         if !emits {
             continue;
         }
@@ -18136,22 +18335,14 @@ fn tint_terrain_particle_quads_with_world_light(
                 fullbright: false,
                 world_light: 0,
             };
-            step_particle_20hz_with_collision(
-                &mut step,
-                0,
-                &mut |_| Vec::new(),
-                &mut |x, y, z| {
-                    let (block_light, sky_light) = live.sample_block_and_sky_light(
-                        x as f32,
-                        y as f32,
-                        z as f32,
-                    );
-                    Some(VanillaParticleLight {
-                        block_light,
-                        sky_light,
-                    })
-                },
-            );
+            step_particle_20hz_with_collision(&mut step, 0, &mut |_| Vec::new(), &mut |x, y, z| {
+                let (block_light, sky_light) =
+                    live.sample_block_and_sky_light(x as f32, y as f32, z as f32);
+                Some(VanillaParticleLight {
+                    block_light,
+                    sky_light,
+                })
+            });
             // `VanillaParticleLight::pack`: `block << 4 | sky << 20`.
             let word = step.world_light;
             let block_light = ((word >> 4) & 0xF) as u8;
@@ -18526,7 +18717,7 @@ mod world_facts {
     use std::path::{Path, PathBuf};
     use std::sync::OnceLock;
 
-    use megu_core::json::{JsonLimits, JsonValue, parse_json_with_limits};
+    use megu_core::json::{parse_json_with_limits, JsonLimits, JsonValue};
 
     /// Artifact file name, inside the host's `assets/` directory.
     pub const ARTIFACT: &str = "vanilla_world_facts_1211.json";
@@ -18577,10 +18768,13 @@ mod world_facts {
         /// Parse and validate one artifact file. Exposed for tests; runtime
         /// consumers go through [`active`]/[`install_from_assets_dir`].
         pub(crate) fn load(path: &Path) -> Result<Self, String> {
-            let bytes = std::fs::read(path)
-                .map_err(|error| format!("{}: {error}", path.display()))?;
+            let bytes =
+                std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
             if bytes.len() > MAX_BYTES {
-                return Err(format!("{}: artifact exceeds {MAX_BYTES} bytes", path.display()));
+                return Err(format!(
+                    "{}: artifact exceeds {MAX_BYTES} bytes",
+                    path.display()
+                ));
             }
             let text = std::str::from_utf8(&bytes)
                 .map_err(|error| format!("{}: {error}", path.display()))?;
@@ -18678,9 +18872,7 @@ mod world_facts {
         /// palette ids index — verified against `VANILLA_BIOME_CLIMATES`'s
         /// pinned positions (`end_midlands` = 18, `the_void` = 56).
         pub fn biome_sky_fog(&self, biome_id: u32) -> Option<BiomeSkyFog> {
-            let entry = self
-                .biome_visuals
-                .get(usize::try_from(biome_id).ok()?)?;
+            let entry = self.biome_visuals.get(usize::try_from(biome_id).ok()?)?;
             Some(BiomeSkyFog {
                 sky: entry.sky,
                 fog: entry.fog,
@@ -18898,7 +19090,10 @@ mod tests {
             live_entity_tint_interpolated(spec, 0.0),
             live_entity_tint(spec, None)
         );
-        assert_eq!(live_entity_tint_interpolated(spec, 0.4), live_entity_tint(spec, None));
+        assert_eq!(
+            live_entity_tint_interpolated(spec, 0.4),
+            live_entity_tint(spec, None)
+        );
     }
 
     /// The generated world-facts artifact the wave pipeline drops into
@@ -18953,8 +19148,14 @@ mod tests {
         assert_eq!(vanilla_horse_marking_name(4), Some("blackdots"));
         assert_eq!(vanilla_horse_marking_name(5), None);
 
-        assert_eq!(horse_armor_material("minecraft:diamond_horse_armor"), Some("diamond"));
-        assert_eq!(horse_armor_material("minecraft:iron_horse_armor"), Some("iron"));
+        assert_eq!(
+            horse_armor_material("minecraft:diamond_horse_armor"),
+            Some("diamond")
+        );
+        assert_eq!(
+            horse_armor_material("minecraft:iron_horse_armor"),
+            Some("iron")
+        );
         assert_eq!(horse_armor_material("minecraft:diamond_chestplate"), None);
     }
 
@@ -18970,7 +19171,9 @@ mod tests {
         // `VANILLA_BIOME_CLIMATES_1_21_1`'s positions).
         let plains = facts.biome_sky_fog(39).expect("plains biome visuals");
         let swamp = facts.biome_sky_fog(53).expect("swamp biome visuals");
-        let nether = facts.biome_sky_fog(34).expect("nether_wastes biome visuals");
+        let nether = facts
+            .biome_sky_fog(34)
+            .expect("nether_wastes biome visuals");
         // Swamp shares plains' sky/fog but not its water-fog; the Nether
         // biome differs on sky and fog.
         assert_ne!(swamp.water_fog, plains.water_fog);
@@ -18990,8 +19193,8 @@ mod tests {
     #[test]
     fn rig_pose_carries_exact_armor_slots_and_elytra() {
         use megu_client::protocol::{
-            ClientPlayEvent, ItemComponentPatch, ItemStackComponents, PlayEvent,
-            encode_item_stack_components,
+            encode_item_stack_components, ClientPlayEvent, ItemComponentPatch, ItemStackComponents,
+            PlayEvent,
         };
         let mut live = LiveSession::offline_with_null_audio();
         window_test_add_entity(&mut live, 61, 128, [0.0, 64.0, 0.0]);
@@ -19019,7 +19222,10 @@ mod tests {
         .unwrap();
         let tracked = live.world.entities.get(&61);
         let pose = entity_rig_pose(&live, 61, tracked);
-        assert_eq!(pose.armor_slots, megu_client_mesh::entity_rig::ARMOR_SLOT_HEAD);
+        assert_eq!(
+            pose.armor_slots,
+            megu_client_mesh::entity_rig::ARMOR_SLOT_HEAD
+        );
         assert!(!pose.elytra_equipped);
 
         live.apply_event(ClientPlayEvent::Play(PlayEvent::SetEquipment {
@@ -19035,7 +19241,10 @@ mod tests {
         // The elytra equips the chest slot but is not a wearable armor
         // piece, so the armor mask stays head-only while `elytra_equipped`
         // opens `ElytraLayer.render`.
-        assert_eq!(pose.armor_slots, megu_client_mesh::entity_rig::ARMOR_SLOT_HEAD);
+        assert_eq!(
+            pose.armor_slots,
+            megu_client_mesh::entity_rig::ARMOR_SLOT_HEAD
+        );
         assert!(pose.elytra_equipped, "chest-slot elytra opens ElytraLayer");
     }
 
@@ -19056,8 +19265,16 @@ mod tests {
         live.world.entities.get_mut(&wide_eid).unwrap().uuid = wide_uuid;
         let slim_tracked = live.world.entities.get(&slim_eid);
         let wide_tracked = live.world.entities.get(&wide_eid);
-        assert!(entity_rig_pose(&live, slim_eid, slim_tracked).base.slim_arms);
-        assert!(!entity_rig_pose(&live, wide_eid, wide_tracked).base.slim_arms);
+        assert!(
+            entity_rig_pose(&live, slim_eid, slim_tracked)
+                .base
+                .slim_arms
+        );
+        assert!(
+            !entity_rig_pose(&live, wide_eid, wide_tracked)
+                .base
+                .slim_arms
+        );
     }
 
     #[test]
@@ -19360,11 +19577,10 @@ mod tests {
             status.contains("Singleplayer") && status.contains("New World"),
             "title_status did not capture the failure: {status:?}"
         );
-        assert!(
-            app.status_messages()
+        assert!(app
+            .status_messages()
             .iter()
-                .any(|m| m.contains("Singleplayer"))
-        );
+            .any(|m| m.contains("Singleplayer")));
     }
 
     #[test]
@@ -19856,14 +20072,16 @@ mod tests {
         let mut app = GpuApp::new(GpuCliConfig::default());
         app.clipboard = SystemClipboard::in_memory();
         app.attach_live(live);
-        app.dispatch_input(WindowInputEvent::DebugChord(DebugChordAction::ClipboardCommand(
-            "/tp @s 1 2 3".to_owned(),
-        )));
+        app.dispatch_input(WindowInputEvent::DebugChord(
+            DebugChordAction::ClipboardCommand("/tp @s 1 2 3".to_owned()),
+        ));
         assert_eq!(app.clipboard.get_text().as_deref(), Some("/tp @s 1 2 3"));
-        app.dispatch_input(WindowInputEvent::DebugChord(DebugChordAction::SendGameModeCommand(
-            DebugGameMode::Spectator,
-        )));
-        assert!(matches!(rx.try_recv(), Ok(WorkerCommand::Chat(text)) if text == "/gamemode spectator"));
+        app.dispatch_input(WindowInputEvent::DebugChord(
+            DebugChordAction::SendGameModeCommand(DebugGameMode::Spectator),
+        ));
+        assert!(
+            matches!(rx.try_recv(), Ok(WorkerCommand::Chat(text)) if text == "/gamemode spectator")
+        );
     }
 
     #[test]
@@ -19890,14 +20108,24 @@ mod tests {
         let mut live = LiveSession::offline_with_null_audio();
         live.status = SessionStatus::Playing;
         live.apply_event(ClientPlayEvent::Play(PlayEvent::Teleport(TeleportSync {
-            x: 0.0, y: 64.0, z: 0.0, yaw: 0.0, pitch: 0.0, flags: 0, teleport_id: 1,
-        }))).unwrap();
+            x: 0.0,
+            y: 64.0,
+            z: 0.0,
+            yaw: 0.0,
+            pitch: 0.0,
+            flags: 0,
+            teleport_id: 1,
+        })))
+        .unwrap();
         let mut app = GpuApp::new(GpuCliConfig::default());
         app.attach_live(live);
         app.camera.position = [0.0, 65.27, 0.0];
         app.advance_frame_movement(0.01, true);
         let feet = app.live.as_ref().unwrap().pose.unwrap().feet;
-        assert!((feet[1] - 64.0).abs() < 0.01, "modal changed simulation feet: {feet:?}");
+        assert!(
+            (feet[1] - 64.0).abs() < 0.01,
+            "modal changed simulation feet: {feet:?}"
+        );
     }
 
     #[test]
@@ -19908,13 +20136,20 @@ mod tests {
         app.status_line("settings saved");
         assert!(app.ui.hud.chat_lines.is_empty());
         assert!(app.live.as_ref().unwrap().hud.chat_lines.is_empty());
-        assert!(app.debug_messages.iter().any(|line| line == "asset loading"));
+        assert!(app
+            .debug_messages
+            .iter()
+            .any(|line| line == "asset loading"));
     }
 
     #[test]
     fn hotbar_metadata_scales_with_slot_geometry() {
         use megu_ui::draw::UiCommand;
-        let stack = LiveHotbarOverlayMeta { count: 12, damage: Some(3), max_damage: Some(10) };
+        let stack = LiveHotbarOverlayMeta {
+            count: 12,
+            damage: Some(3),
+            max_damage: Some(10),
+        };
         for scale in 1..=4 {
             let mut list = UiDrawList::new();
             let mut hotbar = [None; 9];
@@ -20011,8 +20246,14 @@ mod tests {
         };
         let cases = [
             ("minecraft:conduit", VanillaBerExtendedKind::Conduit),
-            ("minecraft:piston_head", VanillaBerExtendedKind::MovingPiston),
-            ("minecraft:moving_piston", VanillaBerExtendedKind::MovingPiston),
+            (
+                "minecraft:piston_head",
+                VanillaBerExtendedKind::MovingPiston,
+            ),
+            (
+                "minecraft:moving_piston",
+                VanillaBerExtendedKind::MovingPiston,
+            ),
             ("minecraft:piston", VanillaBerExtendedKind::MovingPiston),
             ("minecraft:end_portal", VanillaBerExtendedKind::EndPortal),
             ("minecraft:end_gateway", VanillaBerExtendedKind::EndGateway),
@@ -20046,10 +20287,7 @@ mod tests {
             sign_hanging: false,
         };
         let cases = [
-            (
-                V::Conduit { active: true },
-                VanillaBerExtendedKind::Conduit,
-            ),
+            (V::Conduit { active: true }, VanillaBerExtendedKind::Conduit),
             (
                 V::Piston {
                     extending: true,
@@ -20132,7 +20370,13 @@ mod tests {
         );
         // A campfire's food count is decoded state, so it owns an arm.
         assert!(matches!(
-            animated_ber_state(V::Campfire { item_count: 3 }, [0; 3], 0.0, &inputs, identity),
+            animated_ber_state(
+                V::Campfire { item_count: 3 },
+                [0; 3],
+                0.0,
+                &inputs,
+                identity
+            ),
             Some(VanillaBerExtendedState::Campfire { item_count: 3, .. })
         ));
         // A bed owns its dye through the animated path (the material slot
@@ -20153,9 +20397,7 @@ mod tests {
     /// carried.
     #[test]
     fn animated_ber_state_consumes_visual_snapshots() {
-        use megu_client::world::{
-            BlockEntityVisualSnapshot as S, BlockEntityVisualState as V,
-        };
+        use megu_client::world::{BlockEntityVisualSnapshot as S, BlockEntityVisualState as V};
         let identity = &mut |_: [i32; 3], target: f32| target;
         let sign_snapshot = S::Sign {
             front_lines: ["hi".to_owned(), String::new(), String::new(), String::new()],
@@ -20228,7 +20470,7 @@ mod tests {
             &beacon_inputs,
             identity,
         )
-            .expect("beacon snapshot state");
+        .expect("beacon snapshot state");
         assert!(matches!(
             state,
             VanillaBerExtendedState::BeaconSections { count: 2, beam_yaw, .. }
@@ -20547,12 +20789,11 @@ mod tests {
         };
         click(megu_ui::state::WidgetId::CrashCopyReport);
         click(megu_ui::state::WidgetId::CrashReturnTitle);
-        assert!(
-            app.clipboard
+        assert!(app
+            .clipboard
             .get_text()
             .unwrap()
-                .contains("map patch outside")
-        );
+            .contains("map patch outside"));
         assert_eq!(app.ui.screen, Screen::Title);
     }
 
@@ -20804,13 +21045,12 @@ mod tests {
         // No hosted world → armed, not a bogus "live" claim.
         assert!(!app.ui.friends.sharing_active);
         assert!(app.friend_share.is_none());
-        assert!(
-            app.ui
+        assert!(app
+            .ui
             .friends
             .status
             .as_deref()
-                .is_some_and(|s| s.contains("armed"))
-        );
+            .is_some_and(|s| s.contains("armed")));
 
         app.dispatch_ui_action(&UiAction::SaveRelayAddr {
             addr: "relay.example.org:7777".into(),
@@ -20912,12 +21152,11 @@ mod tests {
         app.clipboard = SystemClipboard::in_memory();
         app.dispatch_ui_action(&UiAction::CopyText("megu-id:ABCDEF".into()));
         assert_eq!(app.clipboard.get_text().as_deref(), Some("megu-id:ABCDEF"));
-        assert!(
-            app.ui
+        assert!(app
+            .ui
             .title_status
             .as_deref()
-                .is_some_and(|s| s.starts_with("Copied"))
-        );
+            .is_some_and(|s| s.starts_with("Copied")));
     }
     /// `UiAction::CopyInvite` writes through the clipboard backend and
     /// the status line honestly reports which store took the text —
@@ -20951,11 +21190,10 @@ mod tests {
 
         app.clipboard_copy();
         assert_eq!(app.clipboard.get_text().as_deref(), Some("/say hi"));
-        assert!(
-            app.status_messages()
+        assert!(app
+            .status_messages()
             .iter()
-                .any(|m| m.contains("in-app buffer"))
-        );
+            .any(|m| m.contains("in-app buffer")));
     }
 
     /// `Ctrl`+`A` then `Ctrl`+`X`: vanilla `EditBox` cuts the selected range
@@ -21256,11 +21494,10 @@ mod tests {
         let path = std::path::Path::new("/tmp/worlds/cool-pack.zip");
         app.record_dropped_file(path);
         assert_eq!(app.last_dropped_file.as_deref(), Some(path));
-        assert!(
-            app.status_messages()
+        assert!(app
+            .status_messages()
             .iter()
-                .any(|m| m.contains("cool-pack.zip") && m.contains("rejected"))
-        );
+            .any(|m| m.contains("cool-pack.zip") && m.contains("rejected")));
 
         // A second drop replaces the staged payload.
         let other = std::path::Path::new("/tmp/shader");
@@ -21401,7 +21638,10 @@ mod tests {
         let mut app = GpuApp::new(GpuCliConfig::default());
         app.chat_bar = Some(ZshCommandBar::new());
         app.dispatch_committed_text("\u{a7}cRED\ttext\u{7f}");
-        assert_eq!(app.chat_bar.as_ref().map(|bar| bar.text()), Some("cREDtext"));
+        assert_eq!(
+            app.chat_bar.as_ref().map(|bar| bar.text()),
+            Some("cREDtext")
+        );
     }
 
     /// IME-committed Japanese text lands in the active sign line, then
@@ -21711,12 +21951,27 @@ mod tests {
             }
         }
 
-        assert!(crate::live_session::item_stack_has_foil(&stack(Some((9, vec![1, 1, 1])))));
-        assert!(crate::live_session::item_stack_has_foil(&stack(Some((23, vec![1, 1, 1])))));
-        assert!(crate::live_session::item_stack_has_foil(&stack(Some((18, vec![1])))));
-        assert!(!crate::live_session::item_stack_has_foil(&stack(Some((9, vec![0, 1])))));
+        assert!(crate::live_session::item_stack_has_foil(&stack(Some((
+            9,
+            vec![1, 1, 1]
+        )))));
+        assert!(crate::live_session::item_stack_has_foil(&stack(Some((
+            23,
+            vec![1, 1, 1]
+        )))));
+        assert!(crate::live_session::item_stack_has_foil(&stack(Some((
+            18,
+            vec![1]
+        )))));
+        assert!(!crate::live_session::item_stack_has_foil(&stack(Some((
+            9,
+            vec![0, 1]
+        )))));
         assert!(!crate::live_session::item_stack_has_foil(&stack(None)));
-        assert!(!crate::live_session::item_stack_has_foil(&stack(Some((18, vec![0])))));
+        assert!(!crate::live_session::item_stack_has_foil(&stack(Some((
+            18,
+            vec![0]
+        )))));
     }
 
     /// Test-local `add_entity` wire path — mirrors the live_session
@@ -21728,15 +21983,16 @@ mod tests {
     #[test]
     fn the_appearance_query_carries_decoded_equipment() {
         use megu_client::protocol::{
-            ClientPlayEvent, ItemComponentPatch, ItemStackComponents, PlayEvent,
-            encode_item_stack_components,
+            encode_item_stack_components, ClientPlayEvent, ItemComponentPatch, ItemStackComponents,
+            PlayEvent,
         };
         let mut live = LiveSession::offline_with_null_audio();
         // A zombie wearing a dyed, glinting diamond chestplate and plain boots.
         window_test_add_entity(&mut live, 60, 124, [0.0, 64.0, 0.0]);
         let spec = *live.entity_rig(60).unwrap();
         // The appearance key the cache holds while nothing is equipped.
-        let bare_key = entity_appearance_cache_key(&live, 60, spec, live.world.entities.get(&60), 0);
+        let bare_key =
+            entity_appearance_cache_key(&live, 60, spec, live.world.entities.get(&60), 0);
         let item = |name: &str| {
             megu_proto::table::ProtocolTable::v767_builtin()
                 .registry_id("minecraft:item", name)
@@ -21792,7 +22048,11 @@ mod tests {
         let tint = chest.tint.expect("the dye component travels as a fact");
         assert!((tint[0] - 64.0 / 255.0).abs() < 1e-6);
         assert!((tint[1] - 128.0 / 255.0).abs() < 1e-6);
-        let feet = query.equipment.feet.as_ref().expect("boots reach the query");
+        let feet = query
+            .equipment
+            .feet
+            .as_ref()
+            .expect("boots reach the query");
         assert_eq!(feet.item_name, "minecraft:iron_boots");
         assert!(!feet.glint);
         assert!(query.equipment.head.is_none());
@@ -21840,9 +22100,17 @@ mod tests {
                 key: 0,
                 mesh,
                 armor_shells,
+                translucent_shell: ExtrudedMesh::new(),
             };
             let mut out = Vec::new();
-            stage_additive_overlays(layers, &cached, [0.0, 64.0, 0.0], glint_enabled, &mut out);
+            stage_additive_overlays(
+                layers,
+                &cached,
+                [0.0, 64.0, 0.0],
+                glint_enabled,
+                0.25,
+                &mut out,
+            );
             // Snapshot the staged set: the overlays borrow `cached`, which this
             // closure owns, so only their data may escape.
             let staged: Vec<StagedOverlayFacts> = out
@@ -21851,6 +22119,7 @@ mod tests {
                     lane: overlay.lane,
                     uv: overlay.uv,
                     tint: overlay.tint,
+                    scroll: overlay.scroll,
                     quads: overlay.mesh.quads.len(),
                     origin: overlay.origin,
                 })
@@ -21956,17 +22225,162 @@ mod tests {
         );
     }
 
+    /// `gny`/`gog` (`CreeperPowerLayer`/`EnergySwirlLayer`): a powered
+    /// creeper's charge layer must stage onto the `energy_swirl` lane —
+    /// additive `ONE, ONE`, the `0xFF808080` tint and the armor sheet's
+    /// atlas window — never the lit stream or the eyes lane, and the
+    /// `TextureMat` scroll rides both UV axes at the per-entity age the
+    /// caller computed.
+    #[test]
+    fn charged_creeper_stages_the_energy_swirl_lane() {
+        use crate::entity_appearance::{EntityOverlayKind, EntityOverlayLayer, EntityVisualLayers};
+        use crate::entity_overlay_pass::EntityOverlayLane;
+
+        let creeper = classify_entity_rig_or_fallback(23, None);
+        let armor_uv = [0.30, 0.30, 0.50, 0.50];
+        let layers = EntityVisualLayers {
+            base_uv: Some([0.0, 0.0, 0.5, 0.5]),
+            overlays: vec![EntityOverlayLayer {
+                uv: armor_uv,
+                tint: [128.0 / 255.0; 3],
+                emissive: false,
+                inflated: 0.0,
+                kind: EntityOverlayKind::CreeperCharge,
+            }],
+            slim_arms: false,
+            armor_glint: false,
+        };
+        let pose = EntityRigPose::default();
+        let mesh = build_entity_rig_mesh_with_pose(creeper, pose);
+        let cached = CachedEntityMesh {
+            key: 0,
+            mesh,
+            armor_shells: ExtrudedMesh::new(),
+            translucent_shell: ExtrudedMesh::new(),
+        };
+        let mut out = Vec::new();
+        stage_additive_overlays(&layers, &cached, [0.0, 64.0, 0.0], true, 0.37, &mut out);
+
+        let swirl: Vec<&crate::entity_overlay_pass::EntityAdditiveOverlay<'_>> = out
+            .iter()
+            .filter(|overlay| overlay.lane == EntityOverlayLane::EnergySwirl)
+            .collect();
+        assert_eq!(swirl.len(), 1, "one charged creeper, one swirl draw");
+        assert_eq!(swirl[0].uv, Some(armor_uv), "the armor sheet window");
+        assert_eq!(
+            swirl[0].tint,
+            [128.0 / 255.0; 3],
+            "gog's -8355712 = 0xFF808080 charge tint"
+        );
+        assert_eq!(
+            swirl[0].scroll,
+            [0.37, 0.37],
+            "u = v = (age * 0.01) % 1 on both axes"
+        );
+        assert!(
+            out.iter()
+                .all(|overlay| overlay.lane != EntityOverlayLane::Emissive),
+            "the charge layer is not an eyes-layer draw"
+        );
+        assert_eq!(
+            crate::entity_overlay_pass::lit_overlays(&layers).count(),
+            0,
+            "the charge layer must not also ride the lit stream"
+        );
+    }
+
+    /// The two deferred beam render types' production staging path: an end
+    /// crystal's beam (`entity_smooth_cutout`, `gke.a`) and an attacking
+    /// guardian's beam (`entity_cutout_no_cull`, `gkx.a` — gated on the
+    /// index-17 attack-target metadata) must land on the lit fx lane with
+    /// the vanilla atlas windows, never the particle billboard fallback.
+    #[test]
+    fn beams_stage_onto_the_lit_fx_lane_with_vanilla_textures() {
+        use megu_client::protocol::{ClientPlayEvent, PlayEvent};
+
+        let base = crate::vanilla_jar::load_vanilla_entity_atlas_from_jar_bytes(&[], &[]);
+        let atlas = RuntimeEntityAppearanceAtlas::new_with_atlas_extras(
+            &base,
+            &crate::vanilla_official_extras::VanillaOfficialExtras::default(),
+            None,
+        );
+        let crystal_uv = atlas
+            .texture_uv("end_crystal/end_crystal_beam.png")
+            .expect("the entity catalog must carry end_crystal_beam.png");
+        let guardian_uv = atlas
+            .texture_uv("guardian_beam.png")
+            .expect("the entity catalog must carry guardian_beam.png");
+        assert_ne!(crystal_uv, guardian_uv, "distinct beam sheets");
+
+        let mut live = LiveSession::offline_with_null_audio();
+        window_test_seed_floor_column(&mut live);
+        window_test_add_entity(&mut live, 60, 30, [0.5, 66.0, 0.5]); // end crystal
+        window_test_add_entity(&mut live, 61, 50, [3.5, 66.0, 0.5]); // guardian
+        window_test_add_entity(&mut live, 62, 1, [5.5, 66.0, 0.5]); // attack target
+                                                                    // `cjz` `DATA_ID_ATTACK_TARGET`: metadata index 17, VarInt serializer
+                                                                    // (kind 1), plain protocol varint — eid 62 encodes as one byte.
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::SetEntityData {
+            eid: 61,
+            raw_entries: vec![17, 1, 62, 0xFF],
+        }))
+        .unwrap();
+        assert_eq!(
+            live.entity_guardian_attack_state(61),
+            Some((0, 62)),
+            "index-17 VarInt decodes into the guardian attack state"
+        );
+
+        let mut particles = Vec::new();
+        let mut lightning = Vec::new();
+        let mut lit = crate::entity_fx_pass::EntityFxLitGeometry::default();
+        stage_live_entity_aux_quads(
+            &live,
+            [0.5, 70.0, 12.5],
+            &[],
+            0.5,
+            &mut particles,
+            &mut lightning,
+            &mut lit,
+            Some(&atlas),
+        );
+
+        let (cutout, translucent) = lit.quad_counts();
+        assert!(cutout > 0, "both beams must stage lit cutout quads");
+        assert_eq!(translucent, 0);
+        assert!(
+            particles.is_empty(),
+            "a resolved atlas window must never fall back to billboards"
+        );
+        assert!(lightning.is_empty(), "no lightning entity staged");
+        // The crystal beam's quads stage first (eid order): every staged UV
+        // must sit inside one of the two vanilla beam windows.
+        for vertex in &lit.cutout_vertices {
+            let [u, v] = vertex.uv;
+            let in_window = |w: [f32; 4]| u >= w[0] && u <= w[2] && v >= w[1] && v <= w[3];
+            assert!(
+                in_window(crystal_uv) || in_window(guardian_uv),
+                "beam UV {u},{v} escaped both atlas windows"
+            );
+        }
+    }
+
     /// Owned snapshot of one staged additive overlay, so a test can assert on
     /// what the production seam produced without borrowing the cache.
     struct StagedOverlayFacts {
         lane: crate::entity_overlay_pass::EntityOverlayLane,
         uv: Option<[f32; 4]>,
         tint: [f32; 3],
+        scroll: [f32; 2],
         quads: usize,
         origin: [f32; 3],
     }
 
-    pub(super) fn window_test_add_entity(live: &mut LiveSession, eid: i32, entity_type: i32, pos: [f64; 3]) {
+    pub(super) fn window_test_add_entity(
+        live: &mut LiveSession,
+        eid: i32,
+        entity_type: i32,
+        pos: [f64; 3],
+    ) {
         use megu_client::protocol::{ClientPlayEvent, PlayEvent};
         live.apply_event(ClientPlayEvent::Play(PlayEvent::AddEntity {
             eid,
@@ -22106,9 +22520,9 @@ mod tests {
         // Toggle on + Vanilla preset -> the block-scan quads.
         stage_vanilla_entity_shadow_quads(&live, &stock, true, &staged, eye, &mut out);
         assert!(!out.is_empty(), "Vanilla preset + toggle must shadow");
-        assert!(out.iter().all(|(mesh, tint)| {
-            mesh.quads.len() == 1 && tint == &[1.0; 3]
-        }));
+        assert!(out
+            .iter()
+            .all(|(mesh, tint)| { mesh.quads.len() == 1 && tint == &[1.0; 3] }));
         // `MeguNatural` keeps its invented contact shadows instead — the
         // vanilla scan must not double-darken the style's own answer.
         let megu = VisualStyleSettings {
@@ -22171,11 +22585,8 @@ mod tests {
         stack.push_pack(models);
 
         // Stock settings: no configuration at all.
-        let stock = stage_item_icon_atlas_pixels(
-            &mut atlas,
-            Some(&stack),
-            &VisualStyleSettings::default(),
-        );
+        let stock =
+            stage_item_icon_atlas_pixels(&mut atlas, Some(&stack), &VisualStyleSettings::default());
         assert_eq!(stock.replaced, 0, "no opt-in means no icon rewrite");
         assert_eq!(atlas.rgba, vanilla, "the stock atlas must stay untouched");
         assert_eq!(
@@ -22307,7 +22718,7 @@ mod tests {
     /// centred on the entity origin, while a single item draws one.
     #[test]
     fn staged_dropped_stack_spreads_into_vanilla_layer_count() {
-        use megu_client::protocol::{ClientPlayEvent, PlayEvent, write_varint};
+        use megu_client::protocol::{write_varint, ClientPlayEvent, PlayEvent};
         let item_id = megu_proto::table::ProtocolTable::v767_builtin()
             .registry_id("minecraft:item", "minecraft:stone")
             .unwrap() as i32;
@@ -22376,7 +22787,9 @@ mod tests {
         }
         // The whole stack shares one entity id and one packed light — the
         // ENTL-1 single-sample contract, in an unlit offline world (sky 15).
-        assert!(stack.iter().all(|(eid, _, _, light)| *eid == 70 && *light == (0, 15)));
+        assert!(stack
+            .iter()
+            .all(|(eid, _, _, light)| *eid == 70 && *light == (0, 15)));
     }
 
     /// ENTP-4 / ENTP-5 through the real staging path: the `animate` packet's
@@ -22465,7 +22878,7 @@ mod tests {
     /// layer.
     #[test]
     fn staged_entity_tint_does_not_carry_the_glint() {
-        use megu_client::protocol::{ClientPlayEvent, PlayEvent, write_varint};
+        use megu_client::protocol::{write_varint, ClientPlayEvent, PlayEvent};
         let mut live = LiveSession::offline_with_null_audio();
         window_test_add_entity(&mut live, 40, 58, [0.0, 64.0, 0.0]);
         let item_id = megu_proto::table::ProtocolTable::v767_builtin()
@@ -22571,7 +22984,7 @@ mod tests {
     #[test]
     fn seamless_portal_channel_drives_crossfade_and_suppression() {
         use megu_proto::seamless_portal::{
-            PortalPrefetchHint, SeamlessDimCommit, encode_seamless_portal_packet,
+            encode_seamless_portal_packet, PortalPrefetchHint, SeamlessDimCommit,
         };
         let mut app = GpuApp::new(GpuCliConfig::default());
         app.attach_live(LiveSession::offline_with_null_audio());
@@ -22822,10 +23235,10 @@ mod tests {
         assert!(lines.iter().any(|line| line.rgba == [255, 0, 0, 128]));
         // Borders are clamped to the dimension's Y span.
         assert!(lines.iter().all(|line| {
-            [line.start[1], line.end[1]]
-                .iter()
-                .all(|y| (live.world.dimension.min_y as f32) <= *y
-                    && *y <= (live.world.dimension.min_y + live.world.dimension.height) as f32)
+            [line.start[1], line.end[1]].iter().all(|y| {
+                (live.world.dimension.min_y as f32) <= *y
+                    && *y <= (live.world.dimension.min_y + live.world.dimension.height) as f32
+            })
         }));
 
         assert_eq!(
@@ -23079,7 +23492,6 @@ mod tests {
             full.position[0]
         );
     }
-
 }
 
 #[cfg(test)]
@@ -23106,8 +23518,17 @@ mod title_text_filter_tests {
         // with a real launcher install legitimately ingest the full vanilla
         // recipe set on top of the one datapack recipe.
         assert!(app.recipe_ingest_report().recipes_loaded >= 1);
-        assert!(app.ui.title_status.as_deref().is_none_or(|line| !line.starts_with("Recipe ingest:")));
-        assert!(app.ui.hud.chat_lines.iter().all(|line| !line.starts_with("Recipe ingest:")));
+        assert!(app
+            .ui
+            .title_status
+            .as_deref()
+            .is_none_or(|line| !line.starts_with("Recipe ingest:")));
+        assert!(app
+            .ui
+            .hud
+            .chat_lines
+            .iter()
+            .all(|line| !line.starts_with("Recipe ingest:")));
     }
 
     #[test]
@@ -23372,10 +23793,7 @@ mod viewmodel_wiring_tests {
         // Degenerate input stays bounded rather than producing NaN.
         assert_eq!(camera_max_zoom(eye, [0.0; 3], 4.0, |_| false), 4.0);
         assert_eq!(camera_max_zoom(eye, back, f32::NAN, |_| false), 0.0);
-        assert_eq!(
-            camera_max_zoom([f32::NAN; 3], back, 4.0, |_| false),
-            0.0
-        );
+        assert_eq!(camera_max_zoom([f32::NAN; 3], back, 4.0, |_| false), 0.0);
 
         let mut controller = CameraController::default();
         let player = Camera {
@@ -23612,10 +24030,7 @@ mod viewmodel_wiring_tests {
     fn bob_hurt_tilt_peaks_and_decays_cleanly() {
         // Zero at the instant of the hit (`f = 1`) and once it ends.
         assert!(compute_hurt_tilt(1.0, 0.0, 0.0, 1.0).roll_rad.abs() < 1e-4);
-        assert_eq!(
-            compute_hurt_tilt(0.0, 0.0, 0.0, 1.0),
-            HurtTilt::default()
-        );
+        assert_eq!(compute_hurt_tilt(0.0, 0.0, 0.0, 1.0), HurtTilt::default());
         let peak_progress = 0.5f32.powf(0.25);
         let peak = compute_hurt_tilt(peak_progress, 0.0, 0.0, 1.0);
         assert!(
@@ -23635,9 +24050,15 @@ mod viewmodel_wiring_tests {
         // `damageTiltStrength` scales linearly and 0 disables the effect.
         let half = compute_hurt_tilt(peak_progress, 0.0, 0.0, 0.5);
         assert!((half.roll_rad - peak.roll_rad * 0.5).abs() < 1e-4);
-        assert_eq!(compute_hurt_tilt(peak_progress, 0.0, 0.0, 0.0), HurtTilt::default());
+        assert_eq!(
+            compute_hurt_tilt(peak_progress, 0.0, 0.0, 0.0),
+            HurtTilt::default()
+        );
         // Degenerate inputs never reach the camera.
-        assert_eq!(compute_hurt_tilt(f32::NAN, 0.0, 0.0, 1.0), HurtTilt::default());
+        assert_eq!(
+            compute_hurt_tilt(f32::NAN, 0.0, 0.0, 1.0),
+            HurtTilt::default()
+        );
         assert_eq!(compute_hurt_tilt(-1.0, 0.0, 0.0, 1.0), HurtTilt::default());
         assert_eq!(
             compute_hurt_tilt(peak_progress, 0.0, f32::INFINITY, 1.0),
@@ -23901,10 +24322,7 @@ mod movement_wiring_tests {
             app.advance_frame_movement(1.0 / 60.0, false);
         }
         let end = app.camera.position;
-        [
-            f64::from(end[0] - start[0]),
-            f64::from(end[2] - start[2]),
-        ]
+        [f64::from(end[0] - start[0]), f64::from(end[2] - start[2])]
     }
 
     #[test]
@@ -23970,7 +24388,9 @@ mod movement_wiring_tests {
     /// drives the other input→world entry points over the same grid.
     fn yaw_grid() -> Vec<f32> {
         let mut grid: Vec<f32> = (0..8).map(|step| step as f32 * 45.0).collect();
-        grid.extend([33.7, 78.9, 123.4, 168.75, 216.3, 271.6, 301.25, 359.9, -22.5]);
+        grid.extend([
+            33.7, 78.9, 123.4, 168.75, 216.3, 271.6, 301.25, 359.9, -22.5,
+        ]);
         grid
     }
 
@@ -24102,8 +24522,13 @@ mod entity_flame_staging_tests {
         live_entity_flame_meshes(&live, cells(), billboard(), eye, &[], &mut meshes);
         assert_eq!(meshes.len(), 1, "one burning entity, one flame stack");
         assert!(live_has_burning_entities(&live, eye, &[]));
-        let expected =
-            entity_flame_quads(spec.width, spec.height, [0.0, 64.0, 0.0], billboard(), cells());
+        let expected = entity_flame_quads(
+            spec.width,
+            spec.height,
+            [0.0, 64.0, 0.0],
+            billboard(),
+            cells(),
+        );
         assert_eq!(meshes[0].quads.len(), expected.quads.len());
         assert!(
             meshes[0].quads.len() >= 5,
@@ -24153,7 +24578,10 @@ mod entity_flame_staging_tests {
         assert_ne!(facing_z, facing_x, "the sheet must re-bake with the camera");
         let span = |p: [[f32; 3]; 4], axis: usize| (p[1][axis] - p[0][axis]).abs();
         assert!(span(facing_z, 0) > 0.1, "flat view spans camera right");
-        assert!(span(facing_x, 2) > 0.1, "turned view spans camera right (Z)");
+        assert!(
+            span(facing_x, 2) > 0.1,
+            "turned view spans camera right (Z)"
+        );
     }
 
     // -----------------------------------------------------------------
@@ -24204,7 +24632,13 @@ mod entity_flame_staging_tests {
         assert_eq!(view.chunk_count(8), 1);
         // A slice naming another dimension, or an unknown gate, drops.
         view.insert_chunk_slice(8, "minecraft:overworld", 1, 0, PortalChunkPayload::empty());
-        view.insert_chunk_slice(99, "minecraft:the_nether", 0, 0, PortalChunkPayload::empty());
+        view.insert_chunk_slice(
+            99,
+            "minecraft:the_nether",
+            0,
+            0,
+            PortalChunkPayload::empty(),
+        );
         assert_eq!(view.chunk_count(8), 1);
         for i in 1..=30 {
             view.insert_chunk_slice(8, "minecraft:the_nether", i, 0, PortalChunkPayload::empty());
@@ -24268,7 +24702,11 @@ mod entity_flame_staging_tests {
     #[test]
     fn portal_world_view_overworld_gate_crossing_stays_two_way() {
         let mut view = PortalWorldView::new();
-        view.register_gate(portal_gate(3, "minecraft:overworld", "minecraft:the_nether"));
+        view.register_gate(portal_gate(
+            3,
+            "minecraft:overworld",
+            "minecraft:the_nether",
+        ));
         let crossing = view
             .detect_crossing("minecraft:overworld", [0.0, 64.0, 0.6], [0.0, 64.0, -0.4])
             .expect("segment crosses the gate plane inside the rectangle");
@@ -24301,7 +24739,11 @@ mod entity_flame_staging_tests {
         spec.half_height = 2.0;
         let mut view = PortalWorldView::new();
         view.register_gate(spec);
-        view.register_gate(portal_gate(10, "minecraft:overworld", "minecraft:the_nether"));
+        view.register_gate(portal_gate(
+            10,
+            "minecraft:overworld",
+            "minecraft:the_nether",
+        ));
 
         let crossing = view
             .detect_crossing("minecraft:overworld", [0.0, 64.0, 0.6], [0.0, 64.0, -0.4])

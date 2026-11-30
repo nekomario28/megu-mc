@@ -11,18 +11,18 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use megu_client::visual_facts;
 use megu_client_mesh::entity_rig::{
-    ARMOR_SLOT_CHEST, ARMOR_SLOT_FEET, ARMOR_SLOT_HEAD, ARMOR_SLOT_LEGS, classify_entity_rig,
+    classify_entity_rig, ARMOR_SLOT_CHEST, ARMOR_SLOT_FEET, ARMOR_SLOT_HEAD, ARMOR_SLOT_LEGS,
 };
-use megu_core::dye_and_items::{EquipSlot, equip_slot};
+use megu_core::dye_and_items::{equip_slot, EquipSlot};
 use megu_core::hash::crc32_ieee;
 
-use crate::player_skins::{ResolvedPlayerSkin, normalize_skin_to_64x64};
+use crate::player_skins::{normalize_skin_to_64x64, ResolvedPlayerSkin};
 use crate::vanilla_atlas_extras::VanillaAtlasExtras;
 use crate::vanilla_jar::{
-    VanillaEntityTextureAtlas, ber_texture_path_for_name, entity_texture_path_for_id,
-    load_vanilla_entity_atlas_from_jar_bytes,
+    ber_texture_path_for_name, entity_texture_path_for_id,
+    load_vanilla_entity_atlas_from_jar_bytes, VanillaEntityTextureAtlas,
 };
-use crate::vanilla_official_extras::{VanillaOfficialExtras, default_skin_for_uuid};
+use crate::vanilla_official_extras::{default_skin_for_uuid, VanillaOfficialExtras};
 
 const TEXTURE_PREFIX: &str = "assets/minecraft/textures/";
 const COMPOSITE_NOMINAL_WIDTH: u32 = 1024;
@@ -152,11 +152,7 @@ impl EquipmentItem {
 /// Vanilla's default tint for a dyed armor layer whose stack has no
 /// `minecraft:dyed_color` component: `HumanoidArmorLayer` calls
 /// `DyedItemColor.getOrDefault(stack, -6265536)`.
-pub const VANILLA_DYED_ARMOR_DEFAULT_TINT: [f32; 3] = [
-    160.0 / 255.0,
-    101.0 / 255.0,
-    64.0 / 255.0,
-];
+pub const VANILLA_DYED_ARMOR_DEFAULT_TINT: [f32; 3] = [160.0 / 255.0, 101.0 / 255.0, 64.0 / 255.0];
 
 /// Vanilla equipment slots relevant to armor-layer rendering, in the armor
 /// pass order `CHEST, LEGS, FEET, HEAD` that `HumanoidArmorLayer` walks.
@@ -185,9 +181,10 @@ impl EntityEquipmentSlots {
     /// `0` when nothing wearable is worn.
     pub fn armor_slot_mask(&self) -> u8 {
         let armor = |item: &Option<EquipmentItem>, suffix: &str| {
-            u8::from(item.as_ref().is_some_and(|item| {
-                normalize_token(&item.item_name).ends_with(suffix)
-            }))
+            u8::from(
+                item.as_ref()
+                    .is_some_and(|item| normalize_token(&item.item_name).ends_with(suffix)),
+            )
         };
         (armor(&self.head, "_helmet") * ARMOR_SLOT_HEAD)
             | (armor(&self.chest, "_chestplate") * ARMOR_SLOT_CHEST)
@@ -198,9 +195,9 @@ impl EntityEquipmentSlots {
     /// Vanilla `ElytraLayer.render`'s chest-slot predicate (`goe` 22-32):
     /// the chest equipment stack's item is `minecraft:elytra`.
     pub fn chest_slot_has_elytra(&self) -> bool {
-        self.chest.as_ref().is_some_and(|item| {
-            item.item_name == "elytra" || item.item_name.ends_with(":elytra")
-        })
+        self.chest
+            .as_ref()
+            .is_some_and(|item| item.item_name == "elytra" || item.item_name.ends_with(":elytra"))
     }
 }
 
@@ -526,9 +523,13 @@ impl RuntimeEntityAppearanceAtlas {
             // `megu_client::visual_facts`, so the dye set and the stem layout
             // come from the jar rather than from a name table here.
             "bed" => {
-                let dye = if variant.is_empty() { "red" } else { variant.as_str() };
-                let stem =
-                    visual_facts::active().and_then(|facts| facts.dyed_entity_texture("bed", dye))?;
+                let dye = if variant.is_empty() {
+                    "red"
+                } else {
+                    variant.as_str()
+                };
+                let stem = visual_facts::active()
+                    .and_then(|facts| facts.dyed_entity_texture("bed", dye))?;
                 format!("{stem}.png")
             }
             "shulker" | "shulker_box" | "shulkerbox" => {
@@ -754,7 +755,10 @@ impl RuntimeEntityAppearanceAtlas {
                     out,
                     "entity/creeper/creeper_armor.png",
                     EntityOverlayKind::CreeperCharge,
-                    [1.0, 1.0, 1.0],
+                    // `gog`/`gny` pass `-8355712` = `0xFF808080` as the layer
+                    // colour — the vertex colour the `energy_swirl` stage
+                    // multiplies into the charge texel.
+                    [128.0 / 255.0; 3],
                     false,
                     0.2,
                 );
@@ -947,14 +951,7 @@ impl RuntimeEntityAppearanceAtlas {
                 (None, true) => VANILLA_DYED_ARMOR_DEFAULT_TINT,
                 (None, false) => [1.0, 1.0, 1.0],
             };
-            self.push_overlay(
-                out,
-                &base_key,
-                kind,
-                tint,
-                false,
-                inflate,
-            );
+            self.push_overlay(out, &base_key, kind, tint, false, inflate);
             if dyed {
                 self.push_overlay(
                     out,
@@ -1228,7 +1225,11 @@ pub fn resolve_armor_trim_sprite_id(pattern: &str, material: &str, leggings: boo
 }
 
 fn armor_inflation(layer: u8) -> f32 {
-    if layer == 2 { 0.08 } else { 0.06 }
+    if layer == 2 {
+        0.08
+    } else {
+        0.06
+    }
 }
 
 /// Decode the packed `cge.d` `DATA_VARIANT` word into
@@ -1432,6 +1433,12 @@ fn entity_catalog_keys() -> Vec<String> {
         "banner_base.png".to_owned(),
         "shulker/shulker.png".to_owned(),
         "shulker/spark.png".to_owned(),
+        // `EndCrystalRenderer`/`EnderDragonRenderer.renderCrystalBeams`
+        // (`gkd`/`gke.a`) beam sheet and `GuardianRenderer`'s
+        // `entity_cutout_no_cull` beam (`gkx.i`) — dedicated render-type
+        // textures the base entity atlas does not carry.
+        "end_crystal/end_crystal_beam.png".to_owned(),
+        "guardian_beam.png".to_owned(),
     ];
     for color in [
         "white",

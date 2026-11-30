@@ -29,12 +29,12 @@ pub mod hdr_tonemap;
 pub mod held_item_model;
 pub mod item_visuals_3d;
 pub mod lightmap;
-pub mod live_session;
 pub mod linux_desktop;
+pub mod live_session;
 pub mod menu_blur;
 pub mod mesh_pool;
-pub mod mod_sync_auto;
 pub mod mod_profile_tx;
+pub mod mod_sync_auto;
 pub mod mod_translator;
 pub mod panorama_pass;
 pub mod pipeline_cache_store;
@@ -47,15 +47,15 @@ pub mod replay_ring;
 pub mod subworld_render;
 pub mod subworld_sync;
 pub mod title_branding;
-pub mod vanilla_bootstrap;
-pub mod vanilla_atlas_extras;
-pub mod vanilla_font;
-pub mod vanilla_i18n_data;
-pub mod vanilla_gui_sprites;
 pub mod vanilla_assets_bridge;
+pub mod vanilla_atlas_extras;
+pub mod vanilla_bootstrap;
+pub mod vanilla_font;
+pub mod vanilla_gui_sprites;
+pub mod vanilla_i18n_data;
 pub mod vanilla_jar;
-pub mod vanilla_world_assets;
 pub mod vanilla_official_extras;
+pub mod vanilla_world_assets;
 pub mod viewmodel_pass;
 pub mod window;
 pub mod world_env_pass;
@@ -622,8 +622,10 @@ impl Camera {
         cross(self.right_vector(), self.forward_vector())
     }
 
-    /// World-to-view matrix (column-major for WGSL upload).
-    pub fn view_matrix(&self) -> Mat4 {
+    /// Orthonormal view basis `(right, up, back)` — `back` is the view
+    /// matrix's third axis (`-forward`), roll included. World-space vectors
+    /// transform into view space by dotting against these.
+    pub fn view_basis(&self) -> ([f32; 3], [f32; 3], [f32; 3]) {
         let f = self.forward_vector();
         let mut s = self.right_vector();
         let mut u = cross(s, f);
@@ -643,11 +645,18 @@ impl Camera {
             ];
             s = s2;
         }
+        (s, u, [-f[0], -f[1], -f[2]])
+    }
+
+    /// World-to-view matrix (column-major for WGSL upload).
+    pub fn view_matrix(&self) -> Mat4 {
+        let f = self.forward_vector();
+        let (s, u, back) = self.view_basis();
         let e = self.position;
         [
-            [s[0], u[0], -f[0], 0.0],
-            [s[1], u[1], -f[1], 0.0],
-            [s[2], u[2], -f[2], 0.0],
+            [s[0], u[0], back[0], 0.0],
+            [s[1], u[1], back[1], 0.0],
+            [s[2], u[2], back[2], 0.0],
             [-dot(s, e), -dot(u, e), dot(f, e), 1.0],
         ]
     }
@@ -1528,7 +1537,10 @@ mod tests {
             camera.near_plane_offsets(f32::NAN),
             camera.near_plane_offsets(1.0)
         );
-        assert_eq!(camera.near_plane_offsets(0.0), camera.near_plane_offsets(1.0));
+        assert_eq!(
+            camera.near_plane_offsets(0.0),
+            camera.near_plane_offsets(1.0)
+        );
     }
 
     #[test]

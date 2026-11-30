@@ -49,7 +49,7 @@ use megu_client_mesh::glint::{
 };
 use megu_client_mesh::vanilla_plus_3d::ExtrudedMesh;
 
-use crate::entity_appearance::{EntityOverlayLayer, EntityVisualLayers};
+use crate::entity_appearance::{EntityOverlayKind, EntityOverlayLayer, EntityVisualLayers};
 use crate::gpu_texture::{
     create_linear_data_texture, create_srgb_color_texture, linear_color_sampler, pixel_art_sampler,
     write_rgba8_subresource,
@@ -104,17 +104,22 @@ pub enum EntityOverlayLane {
     ArmorGlint,
     /// `RenderType.eyes(...)` — an emissive layer over the entity model.
     Emissive,
+    /// `RenderType.energy_swirl` (`gfh.b(tex, u, v)`) — the charged-creeper
+    /// `EnergySwirlLayer` (`gny`/`gog`). Same `ONE, ONE` blend as the emissive
+    /// lane but *does* write depth (the composite state's default
+    /// `write_mask_state` is `aA` = colour+depth) and discards `a < 0.1`.
+    EnergySwirl,
 }
 
 impl EntityOverlayLane {
     /// Every lane, in draw order.
-    pub const ALL: [Self; 2] = [Self::ArmorGlint, Self::Emissive];
+    pub const ALL: [Self; 3] = [Self::ArmorGlint, Self::Emissive, Self::EnergySwirl];
 
     /// The blend state the vanilla render type binds.
     pub const fn blend(self) -> wgpu::BlendState {
         match self {
             Self::ArmorGlint => ARMOR_GLINT_BLEND,
-            Self::Emissive => EMISSIVE_BLEND,
+            Self::Emissive | Self::EnergySwirl => EMISSIVE_BLEND,
         }
     }
 
@@ -123,6 +128,7 @@ impl EntityOverlayLane {
         match self {
             Self::ArmorGlint => "glint_fs",
             Self::Emissive => "emissive_fs",
+            Self::EnergySwirl => "energy_swirl_fs",
         }
     }
 
@@ -131,6 +137,7 @@ impl EntityOverlayLane {
         match self {
             Self::ArmorGlint => "entity-overlay-armor-glint",
             Self::Emissive => "entity-overlay-emissive",
+            Self::EnergySwirl => "entity-overlay-energy-swirl",
         }
     }
 
@@ -138,6 +145,7 @@ impl EntityOverlayLane {
         match self {
             Self::ArmorGlint => 0,
             Self::Emissive => 1,
+            Self::EnergySwirl => 2,
         }
     }
 
@@ -148,9 +156,12 @@ impl EntityOverlayLane {
     pub const fn pipeline_state(self) -> EntityOverlayPipelineState {
         EntityOverlayPipelineState {
             blend: self.blend(),
-            // `RenderStateShard.COLOR_WRITE` for both render types: the layer
-            // is depth-tested against the base pass and never writes depth.
-            depth_write: false,
+            // `RenderStateShard.COLOR_WRITE` for the glint and eyes render
+            // types: depth-tested against the base pass, never written.
+            // `energy_swirl` carries no write-mask shard, so the composite
+            // default `aA` (`write_color + write_depth`) applies — the swirl
+            // writes depth exactly like vanilla.
+            depth_write: matches!(self, Self::EnergySwirl),
             depth_compare: wgpu::CompareFunction::LessEqual,
             // The lit entity stream is double-sided, so the overlay is too.
             cull: None,
@@ -183,8 +194,16 @@ pub struct EntityAdditiveOverlay<'a> {
     /// standalone in model-UV space, so an atlas window would offset it.
     pub uv: Option<[f32; 4]>,
     /// Vertex colour factor. The armor glint fragment stage ignores it
-    /// (vanilla never reads `vertexColor` there), the eyes stage multiplies.
+    /// (vanilla never reads `vertexColor` there); the eyes and energy-swirl
+    /// stages multiply by it — for the swirl that carries vanilla's
+    /// `-8355712` (`0xFF808080`) charge tint.
     pub tint: [f32; 3],
+    /// `TextureMat` translation for `energy_swirl` — vanilla binds
+    /// `gfg.j(u, v)` with `u = v = (age * 0.01) % 1`. Applied to the model UV
+    /// and wrapped (`fract`) before the atlas window, matching the shader's
+    /// `(TextureMat * UV0).xy` on a `REPEAT` sampler. `[0, 0]` on every other
+    /// lane.
+    pub scroll: [f32; 2],
     pub lane: EntityOverlayLane,
 }
 
@@ -203,11 +222,29 @@ pub fn emissive_overlays(layers: &EntityVisualLayers) -> impl Iterator<Item = &E
     layers.overlays.iter().filter(|layer| layer.emissive)
 }
 
-/// The lit-stream overlays of a resolved layer stack — every layer that is not
-/// emissive. This is the complement of [`emissive_overlays`], so one layer is
-/// never painted by both streams.
+/// The lit-stream overlays of a resolved layer stack — every layer that is
+/// not emissive and not routed to a dedicated additive lane. This is the
+/// complement of [`emissive_overlays`] and [`energy_swirl_overlays`], so one
+/// layer is never painted by two streams.
 pub fn lit_overlays(layers: &EntityVisualLayers) -> impl Iterator<Item = &EntityOverlayLayer> {
-    layers.overlays.iter().filter(|layer| !layer.emissive)
+    layers
+        .overlays
+        .iter()
+        .filter(|layer| !layer.emissive && layer.kind != EntityOverlayKind::CreeperCharge)
+}
+
+/// The `energy_swirl` overlays of a resolved layer stack — vanilla's
+/// `EnergySwirlLayer`/`CreeperPowerLayer` (`gny`/`gog`), which the
+/// [`EntityOverlayKind::CreeperCharge`] fact transports. The kind — not a
+/// texture-path guess — selects the render type, exactly like the emissive
+/// flag selects `eyes`.
+pub fn energy_swirl_overlays(
+    layers: &EntityVisualLayers,
+) -> impl Iterator<Item = &EntityOverlayLayer> {
+    layers
+        .overlays
+        .iter()
+        .filter(|layer| layer.kind == EntityOverlayKind::CreeperCharge)
 }
 
 /// One vertex of an overlay lane: world position, model-space UV, vertex
@@ -245,27 +282,32 @@ pub const ENTITY_OVERLAY_VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> =
         ],
     };
 
-/// Two vertex streams, one per lane.
+/// Three vertex streams, one per lane.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EntityOverlayGeometry {
     pub glint_vertices: Vec<EntityOverlayVertex>,
     pub glint_indices: Vec<u32>,
     pub emissive_vertices: Vec<EntityOverlayVertex>,
     pub emissive_indices: Vec<u32>,
+    pub energy_swirl_vertices: Vec<EntityOverlayVertex>,
+    pub energy_swirl_indices: Vec<u32>,
 }
 
 impl EntityOverlayGeometry {
-    /// Quad counts `(armor glint, emissive)`.
-    pub fn quad_counts(&self) -> (usize, usize) {
+    /// Quad counts `(armor glint, emissive, energy swirl)`.
+    pub fn quad_counts(&self) -> (usize, usize, usize) {
         (
             self.glint_vertices.len() / 4,
             self.emissive_vertices.len() / 4,
+            self.energy_swirl_vertices.len() / 4,
         )
     }
 
-    /// `true` when neither lane staged a single quad.
+    /// `true` when no lane staged a single quad.
     pub fn is_empty(&self) -> bool {
-        self.glint_indices.is_empty() && self.emissive_indices.is_empty()
+        self.glint_indices.is_empty()
+            && self.emissive_indices.is_empty()
+            && self.energy_swirl_indices.is_empty()
     }
 
     /// The mutable stream pair of one lane.
@@ -278,6 +320,10 @@ impl EntityOverlayGeometry {
             EntityOverlayLane::Emissive => {
                 (&mut self.emissive_vertices, &mut self.emissive_indices)
             }
+            EntityOverlayLane::EnergySwirl => (
+                &mut self.energy_swirl_vertices,
+                &mut self.energy_swirl_indices,
+            ),
         }
     }
 
@@ -308,17 +354,30 @@ impl EntityOverlayGeometry {
                 if !positions.iter().flatten().all(|v| v.is_finite()) {
                     continue;
                 }
-                let uv = overlay.uv.map_or(quad.uv, |[u0, v0, u1, v1]| {
+                // `energy_swirl`'s `TextureMat` scroll runs in texture space
+                // on a `REPEAT` sampler: translate the model UV, wrap it back
+                // into `[0, 1)`, then resolve the atlas window — the same
+                // order `rendertype_energy_swirl.vsh` applies.
+                let model_uv = if overlay.lane == EntityOverlayLane::EnergySwirl {
+                    quad.uv.map(|[u, v]| {
+                        [
+                            (u + overlay.scroll[0]).rem_euclid(1.0),
+                            (v + overlay.scroll[1]).rem_euclid(1.0),
+                        ]
+                    })
+                } else {
                     quad.uv
-                        .map(|[u, v]| [u0 + (u1 - u0) * u, v0 + (v1 - v0) * v])
+                };
+                let uv = overlay.uv.map_or(model_uv, |[u0, v0, u1, v1]| {
+                    model_uv.map(|[u, v]| [u0 + (u1 - u0) * u, v0 + (v1 - v0) * v])
                 });
-                // `armorEntityGlint` never reads `vertexColor`; the eyes stage
-                // multiplies by it. Baking white into the glint stream states
-                // that difference instead of handing the shader a colour it is
-                // expected to ignore.
+                // `armorEntityGlint` never reads `vertexColor`; the eyes and
+                // energy-swirl stages multiply by it. Baking white into the
+                // glint stream states that difference instead of handing the
+                // shader a colour it is expected to ignore.
                 let tint = match overlay.lane {
                     EntityOverlayLane::ArmorGlint => [1.0, 1.0, 1.0, 1.0],
-                    EntityOverlayLane::Emissive => {
+                    EntityOverlayLane::Emissive | EntityOverlayLane::EnergySwirl => {
                         [overlay.tint[0], overlay.tint[1], overlay.tint[2], 1.0]
                     }
                 };
@@ -532,6 +591,21 @@ fn emissive_fs(in: OverlayFragment) -> @location(0) vec4<f32> {
     let fade = linear_fog_fade(in.distance, frame.fog.x, frame.fog.y);
     return vec4<f32>(texel.rgb * in.tint.rgb * fade, texel.a * in.tint.a);
 }
+
+@fragment
+fn energy_swirl_fs(in: OverlayFragment) -> @location(0) vec4<f32> {
+    // `rendertype_energy_swirl.fsh`: `texture * vertexColor *
+    // ColorModulator`, `a < 0.1` discard, then `* linear_fog_fade` on all
+    // four channels. `texCoord0` already carries the `TextureMat` scroll the
+    // vertex stage would have applied (`build` wraps it into `[0, 1)`).
+    let texel = textureSample(lane_tex, lane_sampler, in.uv);
+    var color = texel * in.tint;
+    if (color.a < 0.1) {
+        discard;
+    }
+    let fade = linear_fog_fade(in.distance, frame.fog.x, frame.fog.y);
+    return color * fade;
+}
 "#
 );
 
@@ -582,7 +656,7 @@ impl OverlayRing {
 /// geometry rings.
 pub struct EntityOverlayPass {
     layout: wgpu::BindGroupLayout,
-    pipelines: [wgpu::RenderPipeline; 2],
+    pipelines: [wgpu::RenderPipeline; 3],
     uniform_buffer: wgpu::Buffer,
     uniforms: EntityOverlayUniforms,
     glint_sampler: wgpu::Sampler,
@@ -592,8 +666,8 @@ pub struct EntityOverlayPass {
     atlas_resident: bool,
     glint_bind_group: wgpu::BindGroup,
     atlas_bind_group: wgpu::BindGroup,
-    rings: [Option<OverlayRing>; 2],
-    quad_counts: (usize, usize),
+    rings: [Option<OverlayRing>; 3],
+    quad_counts: (usize, usize, usize),
     /// `Options.glintSpeed` — the `setupGlintTexturing` clock scale.
     glint_speed: f32,
     /// `Options.glintStrength` — `GlintAlpha`, the fragment fade.
@@ -754,8 +828,8 @@ impl EntityOverlayPass {
             atlas_resident: false,
             glint_bind_group,
             atlas_bind_group,
-            rings: [None, None],
-            quad_counts: (0, 0),
+            rings: [None, None, None],
+            quad_counts: (0, 0, 0),
             glint_speed: DEFAULT_GLINT_SPEED,
             glint_strength: DEFAULT_GLINT_STRENGTH,
         }
@@ -848,16 +922,17 @@ impl EntityOverlayPass {
         self.uniforms
     }
 
-    /// Quad counts currently staged, `(armor glint, emissive)`.
-    pub fn quad_counts(&self) -> (usize, usize) {
+    /// Quad counts currently staged, `(armor glint, emissive, energy swirl)`.
+    pub fn quad_counts(&self) -> (usize, usize, usize) {
         self.quad_counts
     }
 
-    /// Index counts currently staged, `(armor glint, emissive)`.
-    pub fn index_counts(&self) -> (u32, u32) {
+    /// Index counts currently staged, `(armor glint, emissive, energy swirl)`.
+    pub fn index_counts(&self) -> (u32, u32, u32) {
         (
             self.rings[0].as_ref().map_or(0, |ring| ring.index_count),
             self.rings[1].as_ref().map_or(0, |ring| ring.index_count),
+            self.rings[2].as_ref().map_or(0, |ring| ring.index_count),
         )
     }
 
@@ -880,6 +955,10 @@ impl EntityOverlayPass {
                 EntityOverlayLane::Emissive => {
                     (&geometry.emissive_vertices, &geometry.emissive_indices)
                 }
+                EntityOverlayLane::EnergySwirl => (
+                    &geometry.energy_swirl_vertices,
+                    &geometry.energy_swirl_indices,
+                ),
             };
             if indices.is_empty() {
                 if let Some(ring) = self.rings[lane.slot()].as_mut() {
@@ -963,7 +1042,11 @@ impl EntityOverlayPass {
             // fallback texel is not a substitute for a missing vanilla asset.
             let bind_group = match lane {
                 EntityOverlayLane::ArmorGlint if self.glint_resident => &self.glint_bind_group,
-                EntityOverlayLane::Emissive if self.atlas_resident => &self.atlas_bind_group,
+                EntityOverlayLane::Emissive | EntityOverlayLane::EnergySwirl
+                    if self.atlas_resident =>
+                {
+                    &self.atlas_bind_group
+                }
                 _ => continue,
             };
             pass.set_pipeline(&self.pipelines[lane.slot()]);
@@ -1032,5 +1115,94 @@ mod tests {
         // Strength cannot exceed one: `GlintAlpha` is a fade.
         let clamped = overlay_uniforms(IDENTITY, [0.0; 3], 1.0, (0.0, 0.0), (0.5, 4.0));
         assert!((clamped.glint[3] - 1.0).abs() < 1e-6);
+    }
+
+    /// `RenderType.energy_swirl` (`gfh.b(tex, u, v)`): `additive_transparency`
+    /// is `blendFunc(ONE, ONE)`, the composite write-mask default `aA` keeps
+    /// colour *and* depth writes on (unlike the eyes/glint lanes whose
+    /// `COLOR_WRITE` shard drops depth), the default `LEQUAL` depth test
+    /// stays, and `av` disables culling.
+    #[test]
+    fn energy_swirl_lane_matches_vanilla_render_type() {
+        let state = EntityOverlayLane::EnergySwirl.pipeline_state();
+        assert_eq!(state.blend.color.src_factor, wgpu::BlendFactor::One);
+        assert_eq!(state.blend.color.dst_factor, wgpu::BlendFactor::One);
+        assert_eq!(state.blend.alpha.src_factor, wgpu::BlendFactor::One);
+        assert_eq!(state.blend.alpha.dst_factor, wgpu::BlendFactor::One);
+        assert!(
+            state.depth_write,
+            "energy_swirl carries no write-mask shard, so the default aA writes depth"
+        );
+        assert_eq!(state.depth_compare, wgpu::CompareFunction::LessEqual);
+        assert_eq!(state.cull, None);
+        assert_eq!(
+            EntityOverlayLane::EnergySwirl.fragment_entry(),
+            "energy_swirl_fs"
+        );
+        // The eyes lane keeps its own contract: additive but depth-read-only.
+        assert!(!EntityOverlayLane::Emissive.pipeline_state().depth_write);
+    }
+
+    /// `EntityOverlayKind::CreeperCharge` is the only kind the energy-swirl
+    /// lane paints: the powered-creeper fact must not also ride the lit
+    /// entity stream or the eyes lane.
+    #[test]
+    fn creeper_charge_routes_only_to_the_energy_swirl_lane() {
+        let layers = EntityVisualLayers {
+            overlays: vec![EntityOverlayLayer {
+                uv: [0.1, 0.1, 0.2, 0.2],
+                tint: [128.0 / 255.0; 3],
+                emissive: false,
+                inflated: 0.0,
+                kind: EntityOverlayKind::CreeperCharge,
+            }],
+            ..EntityVisualLayers::default()
+        };
+        assert_eq!(energy_swirl_overlays(&layers).count(), 1);
+        assert_eq!(emissive_overlays(&layers).count(), 0);
+        assert_eq!(lit_overlays(&layers).count(), 0);
+    }
+
+    /// `gog.a`: the charge re-renders the creeper model through
+    /// `RenderType.energy_swirl` with `TextureMat` scroll
+    /// `u = v = (age * 0.01) % 1` — `build` must translate the model UV,
+    /// wrap it back into `[0, 1)` (the vanilla `REPEAT` sampler), then
+    /// resolve the armor sheet's atlas window, and bake vanilla's
+    /// `-8355712` (`0xFF808080`) vertex tint on all four channels' alpha.
+    #[test]
+    fn energy_swirl_geometry_scrolls_wraps_and_tints() {
+        use megu_client_mesh::vanilla_plus_3d::ExtrudedQuad;
+        let mesh = ExtrudedMesh {
+            quads: vec![ExtrudedQuad {
+                positions: [
+                    [0.0, 0.0, 0.0],
+                    [1.0, 0.0, 0.0],
+                    [1.0, 1.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                ],
+                normal: [0.0, 1.0, 0.0],
+                uv: [[0.5, 0.5], [0.9, 0.5], [0.9, 0.9], [0.5, 0.9]],
+                tint_index: 0,
+            }],
+        };
+        let overlay = EntityAdditiveOverlay {
+            mesh: &mesh,
+            origin: [10.0, 64.0, -2.0],
+            uv: Some([0.2, 0.2, 0.4, 0.4]),
+            tint: [128.0 / 255.0; 3],
+            scroll: [0.6, 0.6],
+            lane: EntityOverlayLane::EnergySwirl,
+        };
+        let geometry = EntityOverlayGeometry::build(&[overlay]);
+        assert_eq!(geometry.quad_counts(), (0, 0, 1));
+        // Vertex 1: model uv (0.9, 0.5) + scroll 0.6 -> (0.5, 0.1) after
+        // `rem_euclid`; window [0.2, 0.2]-[0.4, 0.4] -> (0.3, 0.22).
+        let staged = geometry.energy_swirl_vertices[1];
+        assert_eq!(staged.position, [11.0, 64.0, -2.0]);
+        assert!((staged.uv[0] - 0.3).abs() < 1e-6, "uv {:?}", staged.uv);
+        assert!((staged.uv[1] - 0.22).abs() < 1e-6, "uv {:?}", staged.uv);
+        let expected_tint = [128.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0, 1.0];
+        assert_eq!(staged.tint, expected_tint);
+        assert_eq!(geometry.energy_swirl_indices.len(), 6);
     }
 }

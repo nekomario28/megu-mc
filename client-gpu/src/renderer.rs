@@ -11913,8 +11913,12 @@ impl GpuRenderer {
             &ctx.queue,
             target_format,
         );
-        let entity_fx_pass =
-            crate::entity_fx_pass::EntityFxPass::new(&ctx.device, &ctx.queue, target_format);
+        let entity_fx_pass = crate::entity_fx_pass::EntityFxPass::new(
+            &ctx.device,
+            &ctx.queue,
+            target_format,
+            &composite.lightmap_view,
+        );
         Self {
             ctx,
             target_format,
@@ -12605,8 +12609,11 @@ impl GpuRenderer {
                 &self.entity_atlas_texture,
             );
             // The additive emissive lane samples the same atlas the lit
-            // overlay stream used to, so a re-upload must rebind it too.
+            // overlay stream used to, so a re-upload must rebind it too —
+            // and the fx pass's lit beam/shell lanes sample it as well.
             self.entity_overlay_pass
+                .set_entity_atlas(&self.ctx.device, &self.entity_atlas_texture);
+            self.entity_fx_pass
                 .set_entity_atlas(&self.ctx.device, &self.entity_atlas_texture);
         }
     }
@@ -12920,6 +12927,21 @@ impl GpuRenderer {
     /// Lightning quads currently staged in the fx lane.
     pub fn entity_fx_lightning_quad_count(&self) -> usize {
         self.entity_fx_pass.quad_count()
+    }
+
+    /// Stage this frame's lit textured lanes — the end-crystal and guardian
+    /// beams (`entity_smooth_cutout` / `entity_cutout_no_cull`) and the
+    /// slime outer shell (`entity_translucent`). Called every frame beside
+    /// [`Self::stage_entity_fx_lightning`]: the beam phases advance on the
+    /// render clock.
+    pub fn stage_entity_fx_lit(&mut self, geometry: &crate::entity_fx_pass::EntityFxLitGeometry) {
+        self.entity_fx_pass
+            .stage_lit(&self.ctx.device, &self.ctx.queue, geometry);
+    }
+
+    /// Lit-lane quad counts currently staged, `(cutout, translucent)`.
+    pub fn entity_fx_lit_quad_counts(&self) -> (usize, usize) {
+        self.entity_fx_pass.lit_quad_counts()
     }
 
     /// Forward the item glint settings (`Options.glintSpeed` /
@@ -20464,13 +20486,15 @@ impl GpuRenderer {
         );
         // The lightning lane fades with the same `linear_fog_fade` span and
         // shares the overlay lane's wall clock (it has no scroll of its own,
-        // but the uniform layout is identical).
+        // but the uniform layout is identical). The lit beam/shell lanes mix
+        // toward the same linear fog colour the terrain stream uses.
         self.entity_fx_pass.write_frame_uniforms(
             &self.ctx.queue,
+            camera,
             view_proj,
-            camera.position,
             self.entity_overlay_clock,
             (fog_start, fog_end),
+            srgb_rgb_to_linear(fog_rgb),
         );
     }
 

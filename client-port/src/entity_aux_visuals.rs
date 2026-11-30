@@ -294,12 +294,7 @@ pub fn entity_shadow_scan(
 /// entity Y, `scan_y` the cell's Y, `brightness` the
 /// `LightTexture.getBrightness(dimension, rawLight)` factor. Vanilla skips
 /// the cell when the result is negative and clamps it to `1.0`.
-pub fn entity_shadow_part_alpha(
-    opacity: f32,
-    entity_y: f64,
-    scan_y: i32,
-    brightness: f32,
-) -> f32 {
+pub fn entity_shadow_part_alpha(opacity: f32, entity_y: f64, scan_y: i32, brightness: f32) -> f32 {
     // `h = opacity - (entityY - scanY) * 0.5`, then `g = h * 0.5 * brightness`.
     let falloff = opacity - (entity_y - f64::from(scan_y)) as f32 * 0.5;
     falloff * 0.5 * brightness
@@ -880,6 +875,176 @@ pub fn end_crystal_beam_quads(
     quads
 }
 
+/// Guardian beam constants from `GuardianRenderer` (`gkx`) and `Guardian`
+/// (`cjz`): the beam spans `eye height → target centre`, has outer radius
+/// `0.2` blades plus an inner `0.282` end cap, runs for `t() = 80` attack
+/// ticks, and pins packed light `15728880` (`LightTexture.FULL_BRIGHT`).
+pub const GUARDIAN_BEAM_DURATION: f32 = 80.0;
+const GUARDIAN_BEAM_OUTER_RADIUS: f32 = 0.2;
+const GUARDIAN_BEAM_INNER_RADIUS: f32 = 0.282;
+pub const GUARDIAN_BEAM_LIGHT: u32 = crate::firework_particles::VANILLA_PARTICLE_FULL_BRIGHT_LIGHT;
+
+fn guardian_beam_vertex(
+    frame_origin: [f32; 3],
+    rotation: Mat3,
+    local: [f32; 3],
+    uv: [f32; 2],
+    color: [f32; 4],
+) -> EntityAuxVertex {
+    aux_vertex(
+        vec_add(frame_origin, mat3_vec(rotation, local)),
+        mat3_vec(rotation, [0.0, 1.0, 0.0]),
+        uv,
+        color,
+        GUARDIAN_BEAM_LIGHT,
+    )
+}
+
+fn guardian_beam_quad(
+    out: &mut Vec<EntityAuxQuad>,
+    frame_origin: [f32; 3],
+    rotation: Mat3,
+    corners: [([f32; 2], f32, [f32; 2]); 4],
+    color: [f32; 4],
+) {
+    let vertices = corners.map(|(radial, y, uv)| {
+        guardian_beam_vertex(frame_origin, rotation, [radial[0], y, radial[1]], uv, color)
+    });
+    out.push(EntityAuxQuad { vertices });
+}
+
+/// `GuardianRenderer.render` beam geometry (`gkx.a(cjz, F, F, ...)`), ported
+/// verbatim from the decompiled bytecode.
+///
+/// Vanilla builds the beam in a pose translated to the guardian's eye and
+/// rotated so local +Y points from guardian to target; this helper returns
+/// the same three quads already in world space. `origin` is the guardian's
+/// interpolated feet position and `eye_height` its `getEyeHeight()`;
+/// `target_anchor` is the target's interpolated position lifted by
+/// `bbWidth * 0.5` (the `a(btn, dk()*0.5, partial)` helper). `clock` is
+/// `ci + partial` — the attack clock `go() + partial` — and `attack_progress`
+/// is `J(partial) = clock / 80` (the same value; pass `clock / 80` precomputed
+/// is *not* done here so callers cannot desync the two).
+/// `tick_count_even` is `entity.tickCount % 2 == 0`, which flips the inner
+/// cap's V half.
+pub fn guardian_beam_quads(
+    origin: [f32; 3],
+    eye_height: f32,
+    target_anchor: [f32; 3],
+    clock: f32,
+    attack_progress: f32,
+    tick_count_even: bool,
+) -> Vec<EntityAuxQuad> {
+    let self_anchor = vec_add(origin, [0.0, eye_height, 0.0]);
+    let delta = [
+        target_anchor[0] - self_anchor[0],
+        target_anchor[1] - self_anchor[1],
+        target_anchor[2] - self_anchor[2],
+    ];
+    let distance = vec_dot(delta, delta).sqrt();
+    let beam_length = distance + 1.0;
+    let direction = if distance > 1e-4 {
+        vec_scale(delta, 1.0 / distance)
+    } else {
+        [0.0, 0.0, 0.0]
+    };
+    // `acos`/`atan2` on the *normalised* delta — vanilla normalises first.
+    let tilt = direction[1].clamp(-1.0, 1.0).acos();
+    let heading = direction[2].atan2(direction[0]);
+    // `mulPose(YP.rotationDegrees(90 - heading))` then
+    // `mulPose(XP.rotationDegrees(tilt))`: column-vector composition `Ry*Rx`.
+    let rotation = mat3_mul(
+        axis_rotation([0.0, 1.0, 0.0], core::f32::consts::FRAC_PI_2 - heading),
+        axis_rotation([1.0, 0.0, 0.0], tilt),
+    );
+    let progress_sq = attack_progress * attack_progress;
+    let ramp = |channel: f32| -> f32 {
+        // `setColor(r, g, b, 255)` int channels -> /255 floats; vanilla does
+        // not clamp, so values past 255 stay past 1.0 exactly like the bytecode.
+        channel as f32 / 255.0
+    };
+    let color = [
+        ramp(64.0 + (progress_sq * 191.0) as i32 as f32),
+        ramp(32.0 + (progress_sq * 191.0) as i32 as f32),
+        ramp(128.0 - (progress_sq * 64.0) as i32 as f32),
+        1.0,
+    ];
+    let theta = clock * 0.05 * -1.5;
+    let radial =
+        |angle: f32, radius: f32| -> [f32; 2] { [angle.cos() * radius, angle.sin() * radius] };
+    let outer_pi = radial(theta + core::f32::consts::PI, GUARDIAN_BEAM_OUTER_RADIUS);
+    let outer_zero = radial(theta, GUARDIAN_BEAM_OUTER_RADIUS);
+    let outer_half = radial(
+        theta + core::f32::consts::FRAC_PI_2,
+        GUARDIAN_BEAM_OUTER_RADIUS,
+    );
+    let outer_three_half = radial(
+        theta + core::f32::consts::PI * 1.5,
+        GUARDIAN_BEAM_OUTER_RADIUS,
+    );
+    let inner_3q = radial(
+        theta + core::f32::consts::PI * 0.75,
+        GUARDIAN_BEAM_INNER_RADIUS,
+    );
+    let inner_q = radial(
+        theta + core::f32::consts::FRAC_PI_4,
+        GUARDIAN_BEAM_INNER_RADIUS,
+    );
+    let inner_5q = radial(
+        theta + core::f32::consts::PI * 1.25,
+        GUARDIAN_BEAM_INNER_RADIUS,
+    );
+    let inner_7q = radial(
+        theta + core::f32::consts::PI * 1.75,
+        GUARDIAN_BEAM_INNER_RADIUS,
+    );
+    let v_lo = -1.0 + (clock * 0.5) % 1.0;
+    let v_hi = beam_length * 2.5 + v_lo;
+    let inner_v_hi = if tick_count_even { 0.5 } else { 0.0 } + 0.5;
+    let inner_v_lo = if tick_count_even { 0.5 } else { 0.0 };
+    let mut quads = Vec::with_capacity(3);
+    // Two crossed outer blades at radius 0.2 (u 0 / 0.4999).
+    guardian_beam_quad(
+        &mut quads,
+        self_anchor,
+        rotation,
+        [
+            (outer_pi, beam_length, [0.4999, v_hi]),
+            (outer_pi, 0.0, [0.4999, v_lo]),
+            (outer_zero, 0.0, [0.0, v_lo]),
+            (outer_zero, beam_length, [0.0, v_hi]),
+        ],
+        color,
+    );
+    guardian_beam_quad(
+        &mut quads,
+        self_anchor,
+        rotation,
+        [
+            (outer_half, beam_length, [0.4999, v_hi]),
+            (outer_half, 0.0, [0.4999, v_lo]),
+            (outer_three_half, 0.0, [0.0, v_lo]),
+            (outer_three_half, beam_length, [0.0, v_hi]),
+        ],
+        color,
+    );
+    // Inner end cap at radius 0.282, all four vertices at y = beam_length
+    // (u 0.5 / 1.0, v alternates between the parity-selected half).
+    guardian_beam_quad(
+        &mut quads,
+        self_anchor,
+        rotation,
+        [
+            (inner_3q, beam_length, [0.5, inner_v_hi]),
+            (inner_q, beam_length, [1.0, inner_v_hi]),
+            (inner_7q, beam_length, [1.0, inner_v_lo]),
+            (inner_5q, beam_length, [0.5, inner_v_lo]),
+        ],
+        color,
+    );
+    quads
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1084,5 +1249,72 @@ mod tests {
                 .quads
                 .is_empty()
         );
+    }
+
+    /// `gkx.a(cjz,...)`: a guardian at the origin aiming at +X produces two
+    /// crossed outer blades and one inner end cap — 3 quads, 12 vertices —
+    /// with the vanilla colour ramp at `attack_progress = 0` and the
+    /// fullbright packed-light word on every vertex.
+    #[test]
+    fn guardian_beam_matches_the_bytecode_ladder() {
+        // eye height 0.5 (spec), target 4 blocks along +X at y=0.5 lift.
+        let quads = guardian_beam_quads(
+            [0.0, 0.0, 0.0],
+            0.5,
+            [5.0, 0.5, 0.0],
+            10.0,
+            10.0 / GUARDIAN_BEAM_DURATION,
+            true,
+        );
+        assert_eq!(quads.len(), 3);
+        assert!(quads.iter().all(|q| q
+            .vertices
+            .iter()
+            .all(|v| v.light == crate::firework_particles::VANILLA_PARTICLE_FULL_BRIGHT_LIGHT)));
+        // progress = 0.125 -> p^2 = 0.015625: r = 64+2 = 66, g = 32+2 = 34,
+        // b = 128-1 = 127 -> /255.
+        let expected = [66.0 / 255.0, 34.0 / 255.0, 127.0 / 255.0, 1.0];
+        for quad in &quads {
+            for v in &quad.vertices {
+                for (got, want) in v.color.iter().zip(expected) {
+                    assert!((got - want).abs() < 1e-6, "color {got} != {want}");
+                }
+            }
+        }
+        // The beam axis is local +Y rotated onto +X: every quad spans x 0→6
+        // and every normal points along +X.
+        for quad in &quads {
+            let xs: Vec<f32> = quad.vertices.iter().map(|v| v.position[0]).collect();
+            assert!(xs.iter().any(|x| *x < 0.5) && xs.iter().any(|x| *x > 5.5));
+            for v in &quad.vertices {
+                assert!((v.normal[0] - 1.0).abs() < 1e-5, "normal {:?}", v.normal);
+            }
+        }
+        // v scroll: clock=10 -> v_lo = -1 + (5 % 1) = -1, v_hi = (dist+1)*2.5-1.
+        let dist = (5.0f32 * 5.0 + 0.0).sqrt();
+        let v_lo = -1.0 + (10.0 * 0.5) % 1.0;
+        let v_hi = (dist + 1.0) * 2.5 + v_lo;
+        let outer = &quads[0].vertices;
+        assert!((outer[0].uv[1] - v_hi).abs() < 1e-5);
+        assert!((outer[1].uv[1] - v_lo).abs() < 1e-5);
+        // Inner cap sits at y = beam_length and uses u 0.5/1.0.
+        let cap = &quads[2].vertices;
+        for v in cap {
+            assert!((v.position[0] - (dist + 1.0)).abs() < 0.35);
+        }
+        assert_eq!(cap[0].uv[0], 0.5);
+        assert_eq!(cap[1].uv[0], 1.0);
+        // tick_count even -> inner v_hi = 1.0, v_lo = 0.5.
+        assert!((cap[0].uv[1] - 1.0).abs() < 1e-6);
+        assert!((cap[2].uv[1] - 0.5).abs() < 1e-6);
+    }
+
+    /// `tick_count % 2 == 1` flips the inner cap's V half.
+    #[test]
+    fn guardian_beam_inner_cap_parity() {
+        let even = guardian_beam_quads([0.0; 3], 0.5, [4.0, 0.5, 0.0], 4.0, 0.05, true);
+        let odd = guardian_beam_quads([0.0; 3], 0.5, [4.0, 0.5, 0.0], 4.0, 0.05, false);
+        assert_eq!(even[2].vertices[0].uv[1], 1.0);
+        assert_eq!(odd[2].vertices[0].uv[1], 0.5);
     }
 }

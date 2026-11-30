@@ -816,7 +816,13 @@ pub fn classify_entity_rig(entity_type_id: u16) -> Option<EntityRigSpec> {
         height,
         proportions: archetype.proportions(),
         is_player: entity_type_id == 128,
-        translucent_shell: entity_type_id == 93,
+        // `minecraft:slime` (93) and `minecraft:magma_cube` (67): both render
+        // through `SlimeRenderer`, whose constructor adds `SlimeOuterLayer`
+        // (`gpa`) — the `entity_translucent` shell. `minecraft:shulker` (88)
+        // shares the `SlimeCube` archetype but has its own renderer and no
+        // translucent layer, so the flag keys off the type id, not the
+        // archetype.
+        translucent_shell: matches!(entity_type_id, 67 | 93),
     })
 }
 
@@ -978,7 +984,9 @@ fn modded_spec(
         height,
         proportions: archetype.proportions(),
         is_player: false,
-        translucent_shell: matches!(archetype, EntityRigArchetype::SlimeCube),
+        // Modded cube-like proxies have no vanilla renderer owner, so they
+        // never claim the slime's `SlimeOuterLayer` translucent shell.
+        translucent_shell: false,
     }
 }
 
@@ -1407,6 +1415,20 @@ pub fn armor_shell_slot(tint_index: i32) -> Option<u8> {
     } else {
         None
     }
+}
+
+/// Palette slot the rig stamps on the slime's **outer-shell** quads — the
+/// `Shell` box `add_vanilla_slime_like` emits for `EntityRigSpec::
+/// translucent_shell`. Vanilla `SlimeOuterLayer` (`gpa`) re-renders the outer
+/// model through `RenderType.entity_translucent`, so the lit translucent
+/// lane needs exactly these quads and never the inner core. Like the
+/// armor-shell marker the value is structural, not a colour: it resolves to
+/// the default entity tint.
+pub const TRANSLUCENT_SHELL_TINT_INDEX: i32 = 22;
+
+/// `true` when `tint_index` is the [`TRANSLUCENT_SHELL_TINT_INDEX`] marker.
+pub fn translucent_shell_slot(tint_index: i32) -> bool {
+    tint_index == TRANSLUCENT_SHELL_TINT_INDEX
 }
 
 /// [`armor_shell_mesh`] restricted to shells whose packed slot mask intersects
@@ -2869,11 +2891,13 @@ fn emit_box(mesh: &mut ExtrudedMesh, spec: EntityRigSpec, pose: EntityRigPose, s
     if half.iter().any(|v| !v.is_finite() || *v <= 0.0) {
         return;
     }
-    let tint_index = if armor_shell_slot(shape.tint).is_some() {
-        // The armor-shell marker survives the hurt flash: it names the quads
-        // the additive glint lane paints and already resolves to the default
-        // entity tint, so overriding it would erase the shells' identity
-        // without changing a single pixel of the hurt colour.
+    let tint_index = if armor_shell_slot(shape.tint).is_some()
+        || translucent_shell_slot(shape.tint)
+    {
+        // The armor-shell and translucent-shell markers survive the hurt
+        // flash: they name the quads a dedicated lane paints and already
+        // resolve to the default entity tint, so overriding them would
+        // erase the shells' identity without changing a single pixel.
         shape.tint
     } else if pose.base.hurt_flash {
         1
@@ -3602,8 +3626,17 @@ fn add_vanilla_slime_like(mesh: &mut ExtrudedMesh, spec: EntityRigSpec, pose: En
         add_tinted(mesh, spec, pose, Core, [0.0, h * 0.43, 0.0], [w * 0.48, h * 0.42, w * 0.48],
             [0.0; 3], [0.0; 3], 0.0, 6);
     } else {
-        add(mesh, spec, pose, Shell, [0.0, h * 0.5, 0.0], [w * squash, h, w * squash], [0.0; 3],
-            [0.0; 3], 0.0);
+        // `SlimeOuterLayer` (`gpa`): the big outer cube draws through
+        // `entity_translucent` while the inner core stays on the opaque lit
+        // path — the shell marker splits the two at staging time.
+        if spec.translucent_shell {
+            add_tinted(mesh, spec, pose, Shell, [0.0, h * 0.5, 0.0],
+                [w * squash, h, w * squash], [0.0; 3], [0.0; 3], 0.0,
+                TRANSLUCENT_SHELL_TINT_INDEX);
+        } else {
+            add(mesh, spec, pose, Shell, [0.0, h * 0.5, 0.0], [w * squash, h, w * squash], [0.0; 3],
+                [0.0; 3], 0.0);
+        }
         add_tinted(mesh, spec, pose, Core, [0.0, h * 0.45, 0.0], [w * 0.54, h * 0.50, w * 0.54],
             [0.0; 3], [0.0; 3], 0.0, 15);
         for side in [-1.0_f32, 1.0] {
