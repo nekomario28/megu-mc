@@ -45,7 +45,19 @@ pub(crate) type GenKey = (DimId, i32, i32);
 trait StreamJob: Send + Sync + 'static {
     type Prepared: Send + 'static;
     fn prepare(&self, key: GenKey) -> Result<Self::Prepared, ()>;
-    fn commit(&self, key: GenKey, prepared: Self::Prepared);
+    /// Run the ordered half. `Resolve(ok)` lets the committer settle the
+    /// ticket itself; `Deferred` hands settlement to work the job queued
+    /// elsewhere (it was given the `Ticket` to resolve when that work lands).
+    fn commit(&self, key: GenKey, prepared: Self::Prepared, ticket: Ticket) -> CommitDisposition;
+}
+
+/// How a commit leaves its ticket.
+enum CommitDisposition {
+    /// The committer writes the outcome and wakes waiters, in sequence order.
+    Resolve(bool),
+    /// The job parked the ticket on asynchronous work it owns; the committer
+    /// only advances `commit_next` and the job resolves the ticket itself.
+    Deferred,
 }
 
 struct TicketInner {
@@ -58,9 +70,18 @@ struct TicketInner {
 
 /// One streamed chunk's generation, shared by every requester that asked for
 /// the same `(dim, cx, cz)` before it finished.
+#[derive(Clone)]
 pub(crate) struct Ticket(Arc<TicketInner>);
 
 impl Ticket {
+    /// Write the outcome and wake every waiter. The committer calls this for
+    /// commits that settle in-line; a job that deferred its commit calls it
+    /// from whatever worker finishes the deferred half.
+    fn resolve(&self, ok: bool) {
+        *self.0.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(ok);
+        self.0.ready.notify_all();
+    }
+
     /// Block until the queued generation resolves. `true` when the committer
     /// generated it; `false` on any failure — the caller then runs the same
     /// inline path it would have without a ticket.
@@ -304,6 +325,9 @@ impl<J: StreamJob> Queue<J> {
     /// Committer loop: the only thread that runs `commit`, and only ever the
     /// next sequence in line. A stale-generation or failed prepare still
     /// resolves its ticket (as failed) so waiters fall back instead of hanging.
+    /// A `Deferred` commit advances the sequence the same way but leaves the
+    /// outcome to the job's own asynchronous tail — populate order, the
+    /// determinism contract, is complete either way.
     fn commit_loop(self: &Arc<Self>) {
         loop {
             let (ticket, prepared) = {
@@ -317,25 +341,37 @@ impl<J: StreamJob> Queue<J> {
                 }
             };
             let current = self.lock().generation;
-            let ok = ticket.generation == current
-                && match prepared {
-                    Ok(p) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        self.job.commit(ticket.key, p)
-                    }))
-                    .is_ok(),
-                    Err(()) => false,
-                };
-            {
-                let mut st = self.lock();
-                st.commit_next += 1;
-                *ticket.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(ok);
-            }
-            ticket.ready.notify_all();
-            if ok {
-                STREAMGEN_COMMITTED.fetch_add(1, Ordering::Relaxed);
-                prof_note();
+            let disposition = if ticket.generation != current {
+                CommitDisposition::Resolve(false)
             } else {
-                STREAMGEN_FAILED.fetch_add(1, Ordering::Relaxed);
+                match prepared {
+                    Ok(p) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        self.job.commit(ticket.key, p, ticket.clone())
+                    }))
+                    .unwrap_or(CommitDisposition::Resolve(false)),
+                    Err(()) => CommitDisposition::Resolve(false),
+                }
+            };
+            match disposition {
+                CommitDisposition::Resolve(ok) => {
+                    {
+                        let mut st = self.lock();
+                        st.commit_next += 1;
+                    }
+                    ticket.resolve(ok);
+                    if ok {
+                        STREAMGEN_COMMITTED.fetch_add(1, Ordering::Relaxed);
+                        prof_note();
+                    } else {
+                        STREAMGEN_FAILED.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                CommitDisposition::Deferred => {
+                    // The job owns settlement from here; the sequence still
+                    // advances so the ordered lane never waits on it.
+                    let mut st = self.lock();
+                    st.commit_next += 1;
+                }
             }
         }
     }
@@ -381,13 +417,23 @@ impl StreamJob for WorldGenJob {
             }))
     }
 
-    /// The lock half: install the worker's rows and columns, run the populate
-    /// pass for this chunk's demand box (a no-op on `pop_done`), then build and
-    /// publish every section. Sections are asked for one at a time through
-    /// `terrain_section_dim` — a fresh short acquisition per section, exactly
-    /// like the send loop's own calls, so tick-side reads can interleave
-    /// instead of queuing behind one long hold.
-    fn commit(&self, key: GenKey, prepared: PreparedChunk) {
+    /// The lock half, split at the point where order stops mattering.
+    ///
+    /// **Ordered (this thread, request sequence):** install the worker's rows
+    /// and columns, then `ensure_populated` — the FEATURES pass. `pop_done`,
+    /// `feat_c`, `shape_marks`, staged payloads and generated ticks append in
+    /// request order here, which is the determinism contract the whole queue
+    /// exists for; a chunk's feature result depends on which neighbours were
+    /// decorated first, so this half must never run concurrently.
+    ///
+    /// **Unordered (section workers):** once the chunk's own populate pass
+    /// returned it is promoted — later FEATURES writes into it are refused —
+    /// so its section rows are a settled function of the generator. Building,
+    /// packing and publishing them touches per-chunk stores only and can run
+    /// on any worker in any order; the ticket resolves when they land, which
+    /// keeps the "published before the frame build asks" guarantee the
+    /// synchronous commit gave.
+    fn commit(&self, key: GenKey, prepared: PreparedChunk, ticket: Ticket) -> CommitDisposition {
         let (dim, cx, cz) = key;
         let _ = worldgen::with_gen_dim(dim, |g| {
             if let Some(chunk) = prepared {
@@ -395,21 +441,180 @@ impl StreamJob for WorldGenJob {
             }
             g.ensure_populated(cx, cz, crate::feature::populate);
         });
-        let mut sy = dim.min_y();
-        let top = dim.min_y() + dim.height();
-        while sy < top {
+        if section_pool().submit(dim, cx, cz, ticket) {
+            CommitDisposition::Deferred
+        } else {
+            // No section lane (spawn failure or a full queue): settle failed
+            // so the waiter takes the inline path, which publishes the same
+            // sections itself.
+            CommitDisposition::Resolve(false)
+        }
+    }
+}
+
+// ---------- the section pool ----------
+//
+// Vanilla runs a chunk's post-FEATURES work (heightmaps, light, the proto ->
+// full transition and the packet build) on the Worker-Main pool, not on the
+// one thread that ran its FEATURES pass. The ordered committer above is the
+// FEATURES half; this pool is the rest: `terrain_section_dim` per section
+// (each call its own short generator-lock acquisition, exactly like the send
+// loop's), `pack_section`, the surface-band rows and `publish_section` — all
+// per-`(dim, cx, cz, sy)` stores, so completion order cannot change content.
+
+/// One committed chunk's section publication, settled by the worker that
+/// finishes it.
+struct SectionTask {
+    dim: DimId,
+    cx: i32,
+    cz: i32,
+    ticket: Ticket,
+}
+
+struct SectionState {
+    queue: VecDeque<SectionTask>,
+    /// Queued plus in-flight: the bound `submit` checks, so a stalled pool
+    /// declines rather than growing without limit.
+    outstanding: usize,
+}
+
+/// The section lane: a small FIFO of committed chunks drained by worker
+/// threads. Same shape and bounds discipline as the generation queue — the
+/// ticket map above already caps how many commits can be outstanding, so the
+/// queue itself only needs the same cap for the declined-spawn case.
+struct SectionPool {
+    inner: Mutex<SectionState>,
+    cv: Condvar,
+    spawned: OnceLock<bool>,
+    workers: usize,
+    cap: usize,
+}
+
+fn section_pool() -> &'static SectionPool {
+    static POOL: OnceLock<SectionPool> = OnceLock::new();
+    POOL.get_or_init(|| SectionPool {
+        inner: Mutex::new(SectionState {
+            queue: VecDeque::new(),
+            outstanding: 0,
+        }),
+        cv: Condvar::new(),
+        spawned: OnceLock::new(),
+        workers: stream_gen_jobs(),
+        cap: STREAM_GEN_CAP,
+    })
+}
+
+impl SectionPool {
+    /// Park `(dim, cx, cz)`'s section publication for the workers. `false`
+    /// when the lanes could not start or the queue is at its bound — the
+    /// caller then resolves its ticket failed and the waiter builds inline.
+    fn submit(&self, dim: DimId, cx: i32, cz: i32, ticket: Ticket) -> bool {
+        if !self.ensure_spawned() {
+            return false;
+        }
+        {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if st.outstanding >= self.cap {
+                return false;
+            }
+            st.outstanding += 1;
+            st.queue.push_back(SectionTask {
+                dim,
+                cx,
+                cz,
+                ticket,
+            });
+        }
+        self.cv.notify_one();
+        true
+    }
+
+    fn ensure_spawned(&self) -> bool {
+        *self.spawned.get_or_init(|| {
+            let mut ok = true;
+            for i in 0..self.workers {
+                ok &= spawn_named(&format!("streamgen-sect{i}"), || section_worker_loop());
+            }
+            ok
+        })
+    }
+}
+
+/// Worker loop for the section lane: build, pack and publish every section of
+/// the chunk, then settle its ticket. A panic anywhere in the pass resolves
+/// the ticket failed — the waiter regenerates inline, the same fallback a
+/// failed prepare takes.
+fn section_worker_loop() {
+    let _m3w = worldgen::M3WorkerScope::enter();
+    loop {
+        let task = {
+            let mut st = section_pool()
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(t) = st.queue.pop_front() {
+                    break t;
+                }
+                st = section_pool()
+                    .cv
+                    .wait(st)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            publish_chunk_sections(task.dim, task.cx, task.cz)
+        }))
+        .unwrap_or(false);
+        // `NoiseBasedChunkGenerator.spawnOriginalMobs`: the first-visit
+        // creature herd is part of generation, so it runs here on the section
+        // worker — off the tick thread, whose `block_at` reads used to
+        // generate whole chunks synchronously. A panic in the pass must not
+        // fail the chunk's ticket: the sections are already published.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::chunkgen_spawn_committed(task.dim, task.cx, task.cz);
+        }));
+        {
+            let mut st = section_pool()
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.outstanding = st.outstanding.saturating_sub(1);
+        }
+        if ok {
+            STREAMGEN_COMMITTED.fetch_add(1, Ordering::Relaxed);
+            prof_note();
+        } else {
+            STREAMGEN_FAILED.fetch_add(1, Ordering::Relaxed);
+        }
+        task.ticket.resolve(ok);
+    }
+}
+
+/// The per-section half of the old serial commit, unchanged in what it
+/// publishes: `terrain_section_dim` asked for one section at a time (a fresh
+/// short generator-lock acquisition per call, exactly like the send loop's
+/// own), then pack, band rows and the section store — band first because it
+/// borrows the packed section.
+fn publish_chunk_sections(dim: DimId, cx: i32, cz: i32) -> bool {
+    let mut sy = dim.min_y();
+    let top = dim.min_y() + dim.height();
+    while sy < top {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if let Some(rows) =
                 worldgen::terrain_section_dim(dim, cx, sy, cz, crate::feature::populate)
             {
                 let sec = crate::pack_section(&rows);
-                // Band first: it borrows the packed section, publishing moves it
-                // into the store's Arc.
                 crate::install_band_rows(dim, cx, cz, sy, &sec);
                 crate::publish_section(dim, cx, cz, sy, std::sync::Arc::new(sec));
             }
-            sy += 16;
+        }));
+        if r.is_err() {
+            return false;
         }
+        sy += 16;
     }
+    true
 }
 
 // ---------- the global queue + counters ----------
@@ -545,11 +750,12 @@ mod tests {
             }
             Ok(key)
         }
-        fn commit(&self, key: GenKey, _prepared: GenKey) {
+        fn commit(&self, key: GenKey, _prepared: GenKey, _ticket: Ticket) -> CommitDisposition {
             self.committed
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push((key, std::thread::current().id()));
+            CommitDisposition::Resolve(true)
         }
     }
 

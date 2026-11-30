@@ -2099,9 +2099,6 @@ fn tick_environment_spawns(t: u64) {
         if t % cycle == cycle / 4 + 1 && mob_spawn_permitted(4, mob_scale) {
             spawn_end_natural(t);
         }
-        if t % cycle == cycle - 1 && mob_spawn_permitted(5, mob_scale) {
-            spawn_chunkgen_creatures(t);
-        }
     }
 }
 
@@ -3287,7 +3284,9 @@ impl spawner::ChunkGenerationWorld for LiveChunkGenWorld {
 /// call runs at most once per dimension+chunk, recorded in
 /// `spawned_creature_chunks` before the gamerule gate — a chunk created while
 /// `doMobSpawning` was off does not retroactively spawn a herd, matching the
-/// vanilla chunk-creation attachment. Returns whether the pass ran.
+/// vanilla chunk-creation attachment. The mark is claimed by the generation
+/// commit (`chunkgen_spawn_committed`), which is the chunk-creation event
+/// vanilla hangs `spawnOriginalMobs` on; returns whether the pass ran.
 fn live_chunkgen_visit(dim: DimId, cx: i32, cz: i32) -> bool {
     if !spawned_creature_chunks()
         .lock()
@@ -3372,43 +3371,18 @@ mod chunk_decoration_seed_tests {
     }
 }
 
-/// First-visit creature herds for visible chunks in each vanilla dimension.
-/// Each dimension+chunk runs `spawn_mobs_for_chunk_generation` once;
-/// `doMobSpawning` gates the pass inside `live_chunkgen_run`.
-fn spawn_chunkgen_creatures(_tick: u64) {
-    let mut overworld_chunks = HashSet::new();
-    let mut other_dimension_chunks: HashMap<DimId, HashSet<(i32, i32)>> = HashMap::new();
-    for client in client_snapshot() {
-        if client.is_spectator() {
-            continue;
-        }
-        let dim = *client.dim.lock().unwrap_or_else(|e| e.into_inner());
-        let (x, _, z, ..) = *client.pos.lock().unwrap_or_else(|e| e.into_inner());
-        let chunks = if dim == DimId::Overworld {
-            &mut overworld_chunks
-        } else {
-            other_dimension_chunks.entry(dim).or_default()
-        };
-        extend_chunk_square(
-            chunks,
-            (
-                (x.floor() as i32).div_euclid(16),
-                (z.floor() as i32).div_euclid(16),
-            ),
-            4,
-        );
-    }
-    // Keep the historical Overworld iteration and per-chunk path intact.
-    for (cx, cz) in overworld_chunks {
-        live_chunkgen_visit(DimId::Overworld, cx, cz);
-    }
-    for dim in [DimId::Nether, DimId::End] {
-        if let Some(chunks) = other_dimension_chunks.remove(&dim) {
-            for (cx, cz) in chunks {
-                live_chunkgen_visit(dim, cx, cz);
-            }
-        }
-    }
+/// `NoiseBasedChunkGenerator.spawnOriginalMobs` attached to the streamed
+/// generation commit: the first-visit creature herd runs once per
+/// `(dim, cx, cz)`, on the section worker that published the chunk — never on
+/// the tick thread, whose `block_at` reads used to generate whole chunks
+/// synchronously (the measured 34-42 s ticks behind `doMobSpawning`). The
+/// once-mark is claimed at the generation event itself: vanilla attaches the
+/// pass to chunk creation, so a re-committed or re-sent chunk cannot herd
+/// twice, and a chunk generated while `doMobSpawning` was off does not spawn
+/// a herd later (`live_chunkgen_run`'s gamerule gate is inside the pass, as
+/// vanilla's is inside `spawnMobsForChunkGeneration`).
+pub(crate) fn chunkgen_spawn_committed(dim: DimId, cx: i32, cz: i32) {
+    live_chunkgen_visit(dim, cx, cz);
 }
 
 // ~1/30 chance per real second, with the per-tick denominator scaled to TPS.
@@ -17991,6 +17965,13 @@ fn block_light_sections_dim(dim: DimId, cx: i32, cz: i32, gen: &GenSources) -> V
     if let Some(light) = settled_live_light(dim, cx, cz) {
         return light.block.clone();
     }
+    // Stored generation light, same contract as the sky half: valid while the
+    // 3x3 opacity versions, the `gen` emitter signature and the generated
+    // layer's settlement all still match.
+    if let Some(block) = stored_gen_block_light(dim, cx, cz, gen) {
+        return block;
+    }
+    let versions = chunk_light_versions_3x3(dim, cx, cz);
     let light_sections = dim.light_sections();
     let Some(reg) = crate::block_registry::breg() else {
         return vec![[0u8; 2048]; light_sections];
@@ -18081,7 +18062,19 @@ fn block_light_sections_dim(dim: DimId, cx: i32, cz: i32, gen: &GenSources) -> V
         // the reason the early return is here rather than inside the spread.
         if sources.is_empty() {
             drop(guard);
-            return vec![[0u8; 2048]; light_sections];
+            let out = vec![[0u8; 2048]; light_sections];
+            if gen_light_settled(dim, cx, cz) && chunk_light_versions_3x3(dim, cx, cz) == versions {
+                store_gen_light(
+                    dim,
+                    cx,
+                    cz,
+                    versions,
+                    gen_emitters_sig_3x3(gen, cx, cz),
+                    None,
+                    Some(out.clone()),
+                );
+            }
+            return out;
         }
         for dx in -1..=1 {
             for dz in -1..=1 {
@@ -18115,7 +18108,7 @@ fn block_light_sections_dim(dim: DimId, cx: i32, cz: i32, gen: &GenSources) -> V
             height_at_dim(dim, x, z)
         }
     };
-    block_light_sections_from_dim(dim, cx, cz, &sources, |x, y, z| {
+    let out = block_light_sections_from_dim(dim, cx, cz, &sources, |x, y, z| {
         let h = height_of(x, z);
         let st = w
             .get(&(dim, x >> 4, z >> 4))
@@ -18130,7 +18123,22 @@ fn block_light_sections_dim(dim: DimId, cx: i32, cz: i32, gen: &GenSources) -> V
         // The shared `LightBlock` keeps the occlusion shape, so the spread's
         // `transmitted` step seals slab/stair faces exactly like live light.
         light_properties(reg, st)
-    })
+    });
+    // Same store contract as the sky half, plus the emitter signature: the
+    // arrays are a function of the 3x3 opacity versions and of exactly the
+    // `gen` lists this call was given.
+    if gen_light_settled(dim, cx, cz) && chunk_light_versions_3x3(dim, cx, cz) == versions {
+        store_gen_light(
+            dim,
+            cx,
+            cz,
+            versions,
+            gen_emitters_sig_3x3(gen, cx, cz),
+            None,
+            Some(out.clone()),
+        );
+    }
+    out
 }
 
 #[cfg(all(test, megu_vanilla_data))]
@@ -19559,9 +19567,18 @@ fn sky_light_sections_dim(dim: DimId, cx: i32, cz: i32) -> Vec<[u8; 2048]> {
     if let Some(light) = settled_live_light(dim, cx, cz) {
         return light.sky.clone();
     }
+    // Stored generation light: the arrays are a pure function of the 3x3
+    // opacity versions, so a frame rebuild that only moved non-light inputs
+    // (the join burst's scheduled-tick writes) reuses them instead of paying
+    // the floor scan and spill BFS again — vanilla's chunk keeps the same
+    // arrays on its light engine once `ChunkStatus.LIGHT` ran.
+    if let Some(sky) = stored_gen_sky_light(dim, cx, cz) {
+        return sky;
+    }
     if crate::block_registry::breg().is_none() {
         return vec![[0u8; 2048]; dim.light_sections()];
     }
+    let versions = chunk_light_versions_3x3(dim, cx, cz);
     let lb = |x: i32, y: i32, z: i32| light_block_windowed_dim(dim, x, y, z);
     let floors = sky_floors_dim(dim, cx, cz, &lb);
     // Floors for the 3x3 window: a margin cell (a neighbour chunk) must be tested against its own
@@ -19584,6 +19601,14 @@ fn sky_light_sections_dim(dim: DimId, cx: i32, cz: i32) -> Vec<[u8; 2048]> {
     // columns instead of replacing them; a map is never built.
     let mut out = sky_light_sections_from_dim(dim, cx, cz, &floors);
     sky_spill_apply(dim, cx, cz, floor_of, lb, &mut out);
+    // Store only when the input versions did not move during the pass and the
+    // generated layer is settled: a mid-compute write would otherwise pin
+    // mixed cells to a version tuple they do not describe, and an unsettled
+    // `feat_c` can still change under the same tuple (feature writes never
+    // bump chunk versions).
+    if gen_light_settled(dim, cx, cz) && chunk_light_versions_3x3(dim, cx, cz) == versions {
+        store_gen_light(dim, cx, cz, versions, 0, Some(out.clone()), None);
+    }
     out
 }
 
@@ -20634,6 +20659,7 @@ fn clear_chunk_caches_for_tests() {
         .order
         .clear();
     *live_light_cache().lock().unwrap_or_else(|e| e.into_inner()) = LiveLightCache::default();
+    *gen_light_cache().lock().unwrap_or_else(|e| e.into_inner()) = GenLightCache::default();
     live_light_engines()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -21558,6 +21584,209 @@ fn settled_live_light(dim: DimId, cx: i32, cz: i32) -> Option<Arc<SettledLiveLig
         cache.chunks.get(&(dim, cx, cz))?.clone()
     };
     (light.versions == chunk_versions_3x3(dim, cx, cz)).then_some(light)
+}
+
+/// The light-relevant write version of the 3x3 around `(cx, cz)`: the
+/// opacity/emission version of **all nine** chunks, centre included.
+/// `chunk_versions_3x3` mixes in the centre's full write version, which moves
+/// on writes that cannot change either light array (a leaf `distance` tick, a
+/// crop age — `bump_world_epoch_dim_opts` only sets the opacity version when
+/// `light_properties` or world-surface membership moved). Stored generation
+/// light is keyed on this tuple instead, so those writes do not evict it.
+fn chunk_light_versions_3x3(dim: DimId, cx: i32, cz: i32) -> [u64; 9] {
+    let guard = chunk_opacity_versions()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut out = [0u64; 9];
+    let mut i = 0;
+    for dx in -1..=1 {
+        for dz in -1..=1 {
+            out[i] = guard.get(&(dim, cx + dx, cz + dz)).copied().unwrap_or(0);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Order-independent signature of the generated emitters `gen` carries for the
+/// 3x3 around `(cx, cz)`. `gen` is per-connection fill state, so the signature
+/// — not the map — is the block-light cache key's second half; two callers with
+/// different fill states simply miss and recompute, exactly as the unsettled
+/// `map_chunk_sig` path already treats them as connection-local.
+fn gen_emitters_sig_3x3(gen: &GenSources, cx: i32, cz: i32) -> u64 {
+    const OFFSET: u64 = megu_core::hash::FNV1A64_OFFSET_BASIS;
+    const PRIME: u64 = megu_core::hash::FNV1A64_PRIME;
+    let mut acc = 0u64;
+    let mut count = 0u64;
+    for dx in -1..=1 {
+        for dz in -1..=1 {
+            if let Some(list) = gen.get(&(cx + dx, cz + dz)) {
+                for ((x, y, z), lum) in list {
+                    let mut h = OFFSET;
+                    for v in [*x as u64, *y as u64, *z as u64, *lum as u64] {
+                        h = (h ^ v).wrapping_mul(PRIME);
+                    }
+                    acc = acc.wrapping_add(h);
+                    count += 1;
+                }
+            }
+        }
+    }
+    acc.wrapping_add(count.wrapping_mul(PRIME))
+}
+
+/// Light arrays computed by the generation fallback passes
+/// (`sky_light_sections_dim` / `block_light_sections_dim`), stored so a frame
+/// rebuild that only changed non-light inputs reuses them instead of paying
+/// the 3x3 light pass again. Vanilla keeps these arrays on the chunk's light
+/// engine (`LevelLightEngine` fills `LevelChunkSection` data once at
+/// `ChunkStatus.LIGHT`); this is the same stored-product shape, keyed by the
+/// inputs the arrays actually depend on: the 3x3 opacity versions plus, for
+/// block light, the generated-emitter signature. Sky light never reads `gen`,
+/// so its validity is the version tuple alone.
+struct GenLightEntry {
+    versions: [u64; 9],
+    /// Emitter signature `block` was computed against; meaningless while
+    /// `block` is `None`.
+    emitters: u64,
+    sky: Option<Vec<[u8; 2048]>>,
+    block: Option<Vec<[u8; 2048]>>,
+}
+
+#[derive(Default)]
+struct GenLightCache {
+    generation: u64,
+    chunks: HashMap<DimChunkKey, GenLightEntry>,
+    order: VecDeque<DimChunkKey>,
+}
+
+/// Stored light entries retained; each holds up to two full section vectors.
+const GEN_LIGHT_CACHE_CAP: usize = 256;
+
+fn gen_light_cache() -> &'static Mutex<GenLightCache> {
+    static LIGHT: OnceLock<Mutex<GenLightCache>> = OnceLock::new();
+    LIGHT.get_or_init(Mutex::default)
+}
+
+/// Whether the generated block layer the light passes read — the `feat_c` /
+/// carve buckets behind `Gen::block_state_at` — is frozen for the whole 3x3
+/// around `(cx, cz)`. A bucket stops changing once its chunk is promoted
+/// (`ChunkMap`'s proto -> full: later FEATURES writes are refused) *and* stays
+/// resident: `pop_done` falls with `feat_c` on eviction, after which the next
+/// read repopulates the bucket. Published sections and bands answer through
+/// `cell_source` and move only with `store_patch`'s version bump, and overlay
+/// edits move the opacity versions — both already inside the store key. A
+/// dimension with no generator has no lazy layer at all.
+fn gen_light_settled(dim: DimId, cx: i32, cz: i32) -> bool {
+    if !worldgen::enabled() {
+        return true;
+    }
+    worldgen::with_gen_dim(dim, |g| {
+        (-1..=1).all(|dx| {
+            (-1..=1).all(|dz| {
+                let (nx, nz) = (cx + dx, cz + dz);
+                g.chunk_promoted(nx, nz) && g.pop_done.contains(&(nx, nz))
+            })
+        })
+    })
+    .unwrap_or(true)
+}
+
+/// The stored sky arrays for `(dim, cx, cz)` while the 3x3 opacity versions
+/// still match and the generated layer cannot move under them. `None` on any
+/// miss — the caller then runs the fallback pass.
+fn stored_gen_sky_light(dim: DimId, cx: i32, cz: i32) -> Option<Vec<[u8; 2048]>> {
+    if !gen_light_settled(dim, cx, cz) {
+        return None;
+    }
+    let versions = chunk_light_versions_3x3(dim, cx, cz);
+    let cache = gen_light_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if cache.generation != current_gen_seq() {
+        return None;
+    }
+    let entry = cache.chunks.get(&(dim, cx, cz))?;
+    if entry.versions != versions {
+        return None;
+    }
+    entry.sky.clone()
+}
+
+/// The stored block arrays for `(dim, cx, cz)` while the 3x3 opacity versions,
+/// the caller's `gen` emitter signature and the generated layer's settlement
+/// all still match.
+fn stored_gen_block_light(
+    dim: DimId,
+    cx: i32,
+    cz: i32,
+    gen: &GenSources,
+) -> Option<Vec<[u8; 2048]>> {
+    if !gen_light_settled(dim, cx, cz) {
+        return None;
+    }
+    let versions = chunk_light_versions_3x3(dim, cx, cz);
+    let cache = gen_light_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if cache.generation != current_gen_seq() {
+        return None;
+    }
+    let entry = cache.chunks.get(&(dim, cx, cz))?;
+    if entry.versions != versions {
+        return None;
+    }
+    if entry.emitters != gen_emitters_sig_3x3(gen, cx, cz) {
+        return None;
+    }
+    entry.block.clone()
+}
+
+/// Record freshly computed arrays under the version tuple observed across the
+/// compute (`versions` must be identical before and after, so a mid-pass write
+/// cannot pin mixed cells to a version they do not describe).
+fn store_gen_light(
+    dim: DimId,
+    cx: i32,
+    cz: i32,
+    versions: [u64; 9],
+    emitters: u64,
+    sky: Option<Vec<[u8; 2048]>>,
+    block: Option<Vec<[u8; 2048]>>,
+) {
+    let mut cache = gen_light_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let seq = current_gen_seq();
+    if cache.generation != seq {
+        cache.chunks.clear();
+        cache.order.clear();
+        cache.generation = seq;
+    }
+    let key = (dim, cx, cz);
+    let is_new = !cache.chunks.contains_key(&key);
+    let entry = cache.chunks.entry(key).or_insert_with(|| GenLightEntry {
+        versions,
+        emitters,
+        sky: None,
+        block: None,
+    });
+    if entry.versions != versions {
+        // A different input state owns the slot now; the older arrays are dead.
+        entry.versions = versions;
+        entry.emitters = emitters;
+        entry.sky = None;
+        entry.block = None;
+    }
+    if let Some(sky) = sky {
+        entry.sky = Some(sky);
+    }
+    if let Some(block) = block {
+        entry.block = Some(block);
+        entry.emitters = emitters;
+    }
+    if is_new {
+        cache.order.push_back(key);
+    }
+    while cache.order.len() > GEN_LIGHT_CACHE_CAP {
+        if let Some(old) = cache.order.pop_front() {
+            cache.chunks.remove(&old);
+        }
+    }
 }
 
 fn light_halo(chunks: impl IntoIterator<Item = Chunk>) -> impl Iterator<Item = Chunk> {

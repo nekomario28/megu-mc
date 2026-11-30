@@ -15642,6 +15642,13 @@ impl Gen {
         self.promoted_chunks.insert((cx, cz));
     }
 
+    /// Whether `(cx, cz)` crossed the proto -> full boundary: later FEATURES
+    /// passes refuse writes into it, so its feature/carve bucket can no longer
+    /// change. Promotion is permanent for the generator's lifetime.
+    pub(crate) fn chunk_promoted(&self, cx: i32, cz: i32) -> bool {
+        self.promoted_chunks.contains(&(cx, cz))
+    }
+
     pub(crate) fn feature_write_allowed(&self, x: i32, z: i32) -> bool {
         let Some((px, pz)) = self.pop_active else {
             // Not inside a FEATURES pass (unit tests, template post-processing):
