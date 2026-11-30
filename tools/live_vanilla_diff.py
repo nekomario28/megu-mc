@@ -2772,7 +2772,8 @@ def boot_vanilla(jar, seed, world_type, java="java",
 
 WORLDGEN_ACTIVE_MARKER = b"[wg] vanilla datapack worldgen active"
 # Boot lines that name a non-vanilla substitute for a vanilla worldgen input.
-WORLDGEN_FALLBACK_MARKERS = (b"biome tree unavailable", b"flat generator")
+WORLDGEN_FALLBACK_MARKERS = (b"biome tree unavailable", b"flat generator",
+                             b"spawn_target is malformed")
 
 
 def require_megu_vanilla_worldgen(log_path):
