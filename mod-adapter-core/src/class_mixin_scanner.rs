@@ -568,29 +568,22 @@ fn read_annotation_attributes(
 // Mixin annotation semantics
 // ---------------------------------------------------------------------------
 
-/// Map an annotation type descriptor under `org/spongepowered/asm/mixin/`
-/// to its [`MixinAnnotationKind`], or `None` for unrelated annotations.
+/// Map an annotation type descriptor to its [`MixinAnnotationKind`], or
+/// `None` for unrelated annotations.
+///
+/// The classification itself lives in
+/// [`crate::mixin_lifter::mixin_annotation_kind_from_descriptor`]: the
+/// scanner and the lifter must never disagree about what a site is, and a
+/// second copy of the descriptor table here is exactly how MixinExtras
+/// `@ModifyReturnValue` used to be dropped on the floor (a real
+/// `Lcom/llamalad7/mixinextras/injector/ModifyReturnValue;` produced no
+/// [`MixinSite`] at all). That single classifier already spells the
+/// MixinExtras family as [`MixinAnnotationKind::ModifyReturnValue`] for the
+/// one liftable member and as a fail-closed
+/// [`MixinAnnotationKind::Unknown`] for every other MixinExtras injector, so
+/// forwarding keeps the scanner's "record, never guess" contract intact.
 fn mixin_annotation_kind(desc: &str) -> Option<MixinAnnotationKind> {
-    let path = desc
-        .strip_prefix('L')?
-        .strip_suffix(';')?
-        .strip_prefix("org/spongepowered/asm/mixin/")?;
-    Some(match path {
-        "injection/Inject" => MixinAnnotationKind::Inject,
-        "Overwrite" => MixinAnnotationKind::Overwrite,
-        "injection/Redirect" => MixinAnnotationKind::Redirect,
-        "injection/ModifyVariable" => MixinAnnotationKind::ModifyVariable,
-        "injection/ModifyArg" => MixinAnnotationKind::ModifyArg,
-        "injection/ModifyConstant" => MixinAnnotationKind::ModifyConstant,
-        "gen/Accessor" => MixinAnnotationKind::Accessor,
-        "gen/Invoker" => MixinAnnotationKind::Invoker,
-        "Shadow" => MixinAnnotationKind::Shadow,
-        "Unique" => MixinAnnotationKind::Unique,
-        other => MixinAnnotationKind::Unknown(format!(
-            "@{}",
-            other.rsplit('/').next().unwrap_or(other)
-        )),
-    })
+    crate::mixin_lifter::mixin_annotation_kind_from_descriptor(desc)
 }
 
 /// Flatten a string (`s`) element value or an array of them to owned
@@ -1266,4 +1259,174 @@ pub fn scan_jar_path_with_options(
     let bytes = std::fs::read(path)
         .map_err(|e| ClassScanError::Io(format!("{display}: cannot read JAR: {e}")))?;
     scan_jar(&bytes, &display, opts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Minimal constant pool: `CONSTANT_Utf8` + `CONSTANT_Class`, which is
+    /// everything a method-annotation fixture needs.
+    #[derive(Default)]
+    struct Pool {
+        entries: Vec<Vec<u8>>,
+    }
+
+    impl Pool {
+        fn push(&mut self, entry: Vec<u8>) -> u16 {
+            self.entries.push(entry);
+            self.entries.len() as u16
+        }
+
+        fn utf8(&mut self, text: &str) -> u16 {
+            let mut entry = vec![1u8];
+            entry.extend_from_slice(&(text.len() as u16).to_be_bytes());
+            entry.extend_from_slice(text.as_bytes());
+            self.push(entry)
+        }
+
+        fn class(&mut self, internal: &str) -> u16 {
+            let name_index = self.utf8(internal);
+            let mut entry = vec![7u8];
+            entry.extend_from_slice(&name_index.to_be_bytes());
+            self.push(entry)
+        }
+    }
+
+    /// `@Mixin(FarmlandBlock.class)` on the class plus exactly one
+    /// annotation on its single method. Only `RuntimeVisibleAnnotations`
+    /// and no `Code` attribute — the scanner reads annotations, not bodies.
+    fn mixin_class_with_method_annotation(annotation: &str) -> Vec<u8> {
+        let mut pool = Pool::default();
+        let this_index = pool.class("net/example/mixin/FarmlandMixin");
+        let super_index = pool.class("java/lang/Object");
+
+        // @Mixin(value = { FarmlandBlock.class })
+        let mixin_type = pool.utf8("Lorg/spongepowered/asm/mixin/Mixin;");
+        let value_name = pool.utf8("value");
+        let target_descriptor = pool.utf8("Lnet/minecraft/world/level/block/FarmlandBlock;");
+        let mut mixin_annotation = Vec::new();
+        mixin_annotation.extend_from_slice(&mixin_type.to_be_bytes());
+        mixin_annotation.extend_from_slice(&1u16.to_be_bytes());
+        mixin_annotation.extend_from_slice(&value_name.to_be_bytes());
+        mixin_annotation.push(b'[');
+        mixin_annotation.extend_from_slice(&1u16.to_be_bytes());
+        mixin_annotation.push(b'c');
+        mixin_annotation.extend_from_slice(&target_descriptor.to_be_bytes());
+
+        let method_annotation_type = pool.utf8(annotation);
+        let mut method_annotation = Vec::new();
+        method_annotation.extend_from_slice(&method_annotation_type.to_be_bytes());
+        method_annotation.extend_from_slice(&0u16.to_be_bytes());
+
+        let method_name = pool.utf8("onUpdateShape");
+        let method_descriptor = pool.utf8(
+            "(Lnet/minecraft/world/level/block/state/BlockState;)\
+             Lnet/minecraft/world/level/block/state/BlockState;",
+        );
+        let annotations_attr = pool.utf8("RuntimeVisibleAnnotations");
+        let cp_count = (pool.entries.len() + 1) as u16;
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0xCA, 0xFE, 0xBA, 0xBE]);
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&61u16.to_be_bytes());
+        out.extend_from_slice(&cp_count.to_be_bytes());
+        for entry in &pool.entries {
+            out.extend_from_slice(entry);
+        }
+        out.extend_from_slice(&0x0021u16.to_be_bytes());
+        out.extend_from_slice(&this_index.to_be_bytes());
+        out.extend_from_slice(&super_index.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes()); // interfaces
+        out.extend_from_slice(&0u16.to_be_bytes()); // fields
+        out.extend_from_slice(&1u16.to_be_bytes()); // methods
+        out.extend_from_slice(&0x0001u16.to_be_bytes());
+        out.extend_from_slice(&method_name.to_be_bytes());
+        out.extend_from_slice(&method_descriptor.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes()); // method attributes
+        let mut method_body = Vec::new();
+        method_body.extend_from_slice(&1u16.to_be_bytes()); // one annotation
+        method_body.extend_from_slice(&method_annotation);
+        out.extend_from_slice(&annotations_attr.to_be_bytes());
+        out.extend_from_slice(&(method_body.len() as u32).to_be_bytes());
+        out.extend_from_slice(&method_body);
+        out.extend_from_slice(&1u16.to_be_bytes()); // class attributes
+        let mut class_body = Vec::new();
+        class_body.extend_from_slice(&1u16.to_be_bytes());
+        class_body.extend_from_slice(&mixin_annotation);
+        out.extend_from_slice(&annotations_attr.to_be_bytes());
+        out.extend_from_slice(&(class_body.len() as u32).to_be_bytes());
+        out.extend_from_slice(&class_body);
+        out
+    }
+
+    #[test]
+    fn mixin_extras_descriptors_are_classified() {
+        assert_eq!(
+            mixin_annotation_kind("Lcom/llamalad7/mixinextras/injector/ModifyReturnValue;"),
+            Some(MixinAnnotationKind::ModifyReturnValue)
+        );
+        assert_eq!(
+            mixin_annotation_kind("@ModifyReturnValue"),
+            Some(MixinAnnotationKind::ModifyReturnValue)
+        );
+        // Every other MixinExtras injector is recorded but never lifted.
+        for descriptor in [
+            "Lcom/llamalad7/mixinextras/injector/WrapOperation;",
+            "Lcom/llamalad7/mixinextras/injector/WrapMethod;",
+            "Lcom/llamalad7/mixinextras/sugar/Local;",
+            "Lcom/llamalad7/mixinextras/injector/ModifyExpressionValue;",
+        ] {
+            assert!(
+                matches!(
+                    mixin_annotation_kind(descriptor),
+                    Some(MixinAnnotationKind::Unknown(_))
+                ),
+                "{descriptor} must stay fail-closed as Unknown"
+            );
+        }
+        // Sponge descriptors keep their exact kinds.
+        assert_eq!(
+            mixin_annotation_kind("Lorg/spongepowered/asm/mixin/injection/Inject;"),
+            Some(MixinAnnotationKind::Inject)
+        );
+        assert_eq!(
+            mixin_annotation_kind("Lorg/spongepowered/asm/mixin/Overwrite;"),
+            Some(MixinAnnotationKind::Overwrite)
+        );
+        // An unrelated annotation is not a mixin site at all.
+        assert_eq!(
+            mixin_annotation_kind("Lnet/neoforged/bus/api/SubscribeEvent;"),
+            None
+        );
+    }
+
+    #[test]
+    fn mixin_extras_modify_return_value_reaches_the_scanner_as_a_site() {
+        let bytes = mixin_class_with_method_annotation(
+            "Lcom/llamalad7/mixinextras/injector/ModifyReturnValue;",
+        );
+        let scan = parse_mixin_class_full(&bytes).expect("scan");
+        assert_eq!(scan.sites.len(), 1, "the site must not be dropped");
+        let site = &scan.sites[0];
+        assert_eq!(site.annotation, MixinAnnotationKind::ModifyReturnValue);
+        assert_eq!(
+            site.target_class,
+            "net/minecraft/world/level/block/FarmlandBlock"
+        );
+        assert_eq!(site.handler_name, "onUpdateShape");
+        assert_eq!(site.at, None, "no @At means the lifter fails closed");
+
+        // An unliftable MixinExtras injector is still recorded, never dropped.
+        let bytes = mixin_class_with_method_annotation(
+            "Lcom/llamalad7/mixinextras/injector/WrapOperation;",
+        );
+        let scan = parse_mixin_class_full(&bytes).expect("scan");
+        assert_eq!(scan.sites.len(), 1);
+        assert!(matches!(
+            &scan.sites[0].annotation,
+            MixinAnnotationKind::Unknown(_)
+        ));
+    }
 }

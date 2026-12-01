@@ -277,6 +277,7 @@ pub mod season_primitives;
 pub mod spine_bridge;
 pub mod structural_compat;
 pub mod tier2_arena_cache;
+pub mod tier2_wasm_pipeline;
 pub mod unified_bundle;
 pub mod unified_tags;
 pub mod vanilla_qol_and_holidays;
