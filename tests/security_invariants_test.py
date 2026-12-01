@@ -12,6 +12,10 @@ sys.path.insert(0, str(ROOT))
 from tools.security_invariants_audit import FILES, PLAY, SESSION
 
 AUDIT = ROOT / "tools/security_invariants_audit.py"
+# `sys.executable` is `/proc/self/exe`, which reports the launcher rather than the
+# interpreter when this file runs under one (an AppImage exporting `APPIMAGE`), so
+# fall back to the interpreter name on `PATH` instead of spawning the launcher.
+PYTHON = sys.executable if Path(sys.executable).name.lower().startswith("python") else "python3"
 EXEC = "wasm-mod-runtime/src/exec.rs"
 CAP_CHECK = "if len > self.max_string"
 UNCAPPED_CHECK = "if false && len > self.max_string"
@@ -27,7 +31,17 @@ MUTATIONS = {
     "integrated loopback ephemeral port": [("client-app/src/integrated.rs", "Ipv4Addr::LOCALHOST", "Ipv4Addr::UNSPECIFIED")],
     "canonical protocol 767 frame cap": [
         ("proto/src/wire.rs", "PROTOCOL_767_MAX_FRAME_BYTES: usize = 2 * 1024 * 1024 - 1", "PROTOCOL_767_MAX_FRAME_BYTES: usize = 2 * 1024 * 1024")],
-    "pre-login frame cap before allocation": [(PLAY, "const MAX_LOGIN_FRAME: usize = 64 * 1024;", "const MAX_LOGIN_FRAME: usize = 64 * 1024 * 1024;")],
+    "pre-login frame cap before allocation": [
+        # Widen the pre-play caller's ceiling: the bound is still applied, but
+        # to a value that is not vanilla's 64 KiB.
+        (PLAY, "read_login_frame_cap(s, deadline, compression, 64 * 1024)",
+               "read_login_frame_cap(s, deadline, compression, 64 * 1024 * 1024)"),
+        # Drop the bound itself and keep the allocation: the shape the rule
+        # exists for. `d03d69a2d` moved the ceiling to a parameter, so the
+        # mutation has to target the check, not the removed constant.
+        (PLAY, "if !done || len == 0 || len > max_login_frame as u64 {",
+               "if !done || len == 0 {"),
+    ],
     "absolute 8 MiB decompression ceiling": [
         ("src/connection_limits.rs", "MAX_UNCOMPRESSED_PACKET_BYTES: usize = 8 * 1024 * 1024", "MAX_UNCOMPRESSED_PACKET_BYTES: usize = 64 * 1024 * 1024")],
     "pre-login packet rate and slowloris deadlines": [
@@ -63,7 +77,7 @@ MUTATIONS = {
 
 
 def invoke(root):
-    result = subprocess.run([sys.executable, str(AUDIT), "--root", str(root), "--json"],
+    result = subprocess.run([PYTHON, str(AUDIT), "--root", str(root), "--json"],
                             capture_output=True, text=True, check=False)
     return result, json.loads(result.stdout)
 

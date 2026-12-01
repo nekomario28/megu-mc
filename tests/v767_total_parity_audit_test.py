@@ -57,7 +57,7 @@ def fixture(root, *, duplicate_packet=False, commented_handler=False):
         ];
     ''')
     write(root, "client-port/src/entity_rig.rs", '''
-        const ENTITIES: [(&str, f32, f32); 1] = [("minecraft:allay", 1.0, 2.0)];
+        const ENTITY_IDS: [&str; 1] = ["minecraft:allay"];
     ''')
     write(root, "client-ui/src/container_screen.rs", '''
         const VANILLA_MENU_COUNT: usize = 1;
@@ -109,7 +109,11 @@ class AuthorityTests(unittest.TestCase):
     def test_real_repository_tables_have_no_registry_corruption(self):
         packets, registries = AUDIT.parse_authority(ROOT)
         self.assertEqual(AUDIT.validate_authority(packets, registries), [])
-        self.assertEqual(len(packets), 226)
+        # 224 rows: 2 handshake + 2 status + 11 login + 25 configuration +
+        # 182 play. The configuration block is 8 serverbound + 17 clientbound as
+        # the 1.21.1 template defines it; the two rows this table used to carry
+        # were not vanilla packets (`1d3a3a2a2`).
+        self.assertEqual(len(packets), 224)
         self.assertEqual({name: len(rows) for name, rows in registries.items()}, {
             "block": 1060, "item": 1333, "entity_type": 130,
             "menu": 25, "data_component_type": 57,
@@ -161,6 +165,81 @@ class AuthorityTests(unittest.TestCase):
             with redirect_stdout(output):
                 self.assertEqual(AUDIT.main(["--root", str(root), "--json", "--verify-registry-integrity"]), 0)
             self.assertEqual(json.loads(output.getvalue())["tables"]["Play/Clientbound"]["gap_count"], 0)
+
+    def test_a_guarded_arm_is_a_decoded_packet(self):
+        """`Some("x") if cond =>` decodes `x`; the guard is not a non-arm."""
+        source = '''
+            fn decode_play_event(&mut self, pid: i32, body: &[u8]) {
+                match self.s2c_name(PacketPhase::Play, pid).as_deref() {
+                    Some("ping") if !self.wire_26x() => { decode_ping(body); }
+                    Some("bundle_delimiter") | Some("pong") => { decode_id(body); }
+                    Some(name) => { decode_extended_play_event(name, body); }
+                    _ => {}
+                }
+            }
+        '''
+        _, receives = AUDIT._client_packets(source)
+        self.assertEqual(receives, {("Play", "ping"), ("Play", "bundle_delimiter"),
+                                    ("Play", "pong")})
+
+    def test_the_play_family_dispatch_arms_are_decoded_packets(self):
+        """`decode_extended_play_event` owns no arms; its families do."""
+        source = '''
+            fn decode_play_event(&mut self, pid: i32, body: &[u8]) {
+                match self.s2c_name(PacketPhase::Play, pid).as_deref() {
+                    Some(name) => { decode_extended_play_event(name, body); }
+                    _ => {}
+                }
+            }
+            pub fn decode_extended_play_event(name: &str, body: &[u8]) -> Result<Option<PlayEvent>, String> {
+                let mut r = WireReader::new(body);
+                if let Some(event) = decode_world_play_event(name, &mut r)? { return Ok(Some(event)); }
+                decode_hud_play_event(name, &mut r)
+            }
+            fn decode_world_play_event(name: &str, r: &mut WireReader<'_>) -> Result<Option<PlayEvent>, String> {
+                Ok(Some(match name {
+                    "block_changed_ack" => PlayEvent::BlockAcknowledged,
+                    "explode" => PlayEvent::Explode,
+                    _ => return Ok(None),
+                }))
+            }
+            fn decode_hud_play_event(name: &str, r: &mut WireReader<'_>) -> Result<Option<PlayEvent>, String> {
+                Ok(Some(match name {
+                    "set_action_bar_text" => PlayEvent::ActionBar,
+                    _ => return Ok(None),
+                }))
+            }
+        '''
+        _, receives = AUDIT._client_packets(source)
+        self.assertEqual(receives, {("Play", "block_changed_ack"), ("Play", "explode"),
+                                    ("Play", "set_action_bar_text")})
+
+    def test_the_retired_entities_table_is_reported_not_scored_as_zero(self):
+        """A moved anchor has to fail loudly, not read as 0% client coverage."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixture(root)
+            write(root, "client-port/src/entity_rig.rs", '''
+                const ENTITIES: [(&str, f32, f32); 1] = [("minecraft:allay", 1.0, 2.0)];
+            ''')
+            report = AUDIT.audit(root)
+            self.assertTrue(any("ENTITY_IDS" in error for error in report["asset_errors"]))
+            self.assertEqual(report["tables"]["minecraft:entity_type"]["client_covered"], 0)
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(AUDIT.main(["--root", str(root), "--verify-registry-integrity"]), 1)
+
+    def test_the_real_client_decodes_almost_every_clientbound_play_packet(self):
+        """The rule has to see the family decoders the client really uses.
+
+        Pinning a floor, not the count: the two families without a shape owner
+        (`commands`, `update_recipes`) are meant to be closed by later lanes.
+        The shape this replaced read 19/124 (15.32%) because it followed neither
+        `decode_extended_play_event`'s dispatch nor the guarded arms.
+        """
+        table = AUDIT.audit(ROOT)["tables"]["Play/Clientbound"]
+        self.assertGreaterEqual(table["client_percent"], 95.0)
+        missing = {entry["name"] for entry in table["missing_client"]}
+        self.assertLessEqual(missing, {"commands", "update_recipes"})
 
     def test_rust_raw_strings_and_nested_comments_are_not_code(self):
         source = '''

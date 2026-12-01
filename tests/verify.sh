@@ -25,6 +25,12 @@ mkdir -p target/tmp
 export TMPDIR="${TMPDIR:-$PWD/target/tmp}"
 export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:--Djava.io.tmpdir=$TMPDIR -XX:-UsePerfData}"
 export PYTHONDONTWRITEBYTECODE=1
+# A launcher-backed checkout exports APPIMAGE pointing at the launcher, and CPython
+# then reports that path as `sys.executable`. Every stage below that spawns
+# `sys.executable` would run the launcher instead of the interpreter. The variable
+# means nothing to these gates; `tools/cargo_memsafe.sh` and
+# `tools/prepare_vanilla_1211.py` strip it for the same reason.
+unset APPIMAGE
 # The wire tests generate spawn chunks before the play phase. On a shared host the
 # 10s default can expire under load without a code failure (observed: the mutation
 # check's baseline control failed twice in one run and passed when re-run alone).
@@ -67,6 +73,22 @@ python3 tests/vanilla_graphics_facts_test.py
 python3 tests/item_color_providers_test.py
 python3 tests/vanilla_graphics_facts_gate_test.py
 python3 tests/vanilla_world_facts_test.py
+# The per-column facts suites: each one pins a vanilla registry/behaviour column
+# against the generated artifact and its own oracle, and skips with a printed
+# reason when the gitignored artifact is absent. A column that lands without a
+# suite here is a fact nothing verifies.
+python3 tests/block_behaviour_facts_test.py
+python3 tests/item_facts_test.py
+python3 tests/potion_facts_test.py
+python3 tests/sound_facts_test.py
+python3 tests/mod_tier_classifier_test.py
+# The two mesh/lightmap oracles read the pinned client jar's bytecode constants
+# and are hermetic: they parse the extracted oracle dumps, never spawn Java.
+python3 tests/vanilla_mesh_shadow_oracle_test.py
+python3 tests/vanilla_lightmap_sky_oracle_test.py
+# The pixel-parity comparator is only trustworthy if a broken one cannot read as
+# green, so its fail-closed self-test is a gate and not a manual check.
+python3 tests/pixel_parity_gate.py --self-test
 python3 tests/prepare_vanilla_1211_test.py
 python3 tests/parity_corpus_test.py
 python3 tests/port_ledger_test.py

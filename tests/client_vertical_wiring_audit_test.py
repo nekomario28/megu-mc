@@ -18,6 +18,14 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 AUDIT = ROOT / "tools/client_vertical_wiring_audit.py"
 WAIVERS = ROOT / "specs/client-vertical-wiring-waivers.json"
+sys.path.insert(0, str(ROOT / "tools"))
+
+import client_vertical_wiring_audit as audit  # noqa: E402  (path set above)
+
+# `sys.executable` is `/proc/self/exe`, which reports the launcher rather than the
+# interpreter when this file runs under one (an AppImage exporting `APPIMAGE`), so
+# fall back to the interpreter name on `PATH` instead of spawning the launcher.
+PYTHON = sys.executable if Path(sys.executable).name.lower().startswith("python") else "python3"
 
 
 def put(root, name, content):
@@ -28,7 +36,7 @@ def put(root, name, content):
 
 def run(root, *args):
     return subprocess.run(
-        [sys.executable, str(AUDIT), "--root", str(root), *args],
+        [PYTHON, str(AUDIT), "--root", str(root), *args],
         text=True, capture_output=True, check=False, timeout=60,
     )
 
@@ -231,6 +239,13 @@ class FixtureTests(unittest.TestCase):
                 {"check": "live_session_latest_getters_consumed",
                  "id": "latest_orphan", "priority": "P2",
                  "reason": "fixture gap"},
+                # The module contracts name real client subsystems; the fixture
+                # carries none of them, so every one is a fixture gap. Read the
+                # list from the audit so a contract added there cannot leave
+                # this fixture half-waived.
+                *({"check": audit.CHECK_LIVE_MODULES, "id": name,
+                   "priority": "P2", "reason": "the fixture carries no client module"}
+                  for name in audit.LIVE_CLIENT_MODULE_CONTRACTS),
             ]
             result = run(root, *waivers_file(root, entries))
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -260,6 +275,9 @@ fn hijack(ui: &mut UiState) {
                  "priority": "P2", "reason": "gap"},
                 {"check": "live_session_latest_getters_consumed",
                  "id": "latest_orphan", "priority": "P2", "reason": "gap"},
+                *({"check": audit.CHECK_LIVE_MODULES, "id": name,
+                   "priority": "P2", "reason": "the fixture carries no client module"}
+                  for name in audit.LIVE_CLIENT_MODULE_CONTRACTS),
             ]
             result, data = report(
                 root, *waivers_file(root, entries), "--report-only")
@@ -314,6 +332,9 @@ fn hijack(ui: &mut UiState) {
                  "priority": "P2", "reason": "gap"},
                 {"check": "live_session_latest_getters_consumed",
                  "id": "latest_orphan", "priority": "P2", "reason": "gap"},
+                *({"check": audit.CHECK_LIVE_MODULES, "id": name,
+                   "priority": "P2", "reason": "the fixture carries no client module"}
+                  for name in audit.LIVE_CLIENT_MODULE_CONTRACTS),
             ]
             result = run(root, *waivers_file(root, entries))
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -333,14 +354,14 @@ fn hijack(ui: &mut UiState) {
 class RealRepoTests(unittest.TestCase):
     def test_current_tree_passes_with_committed_waivers(self):
         result = subprocess.run(
-            [sys.executable, str(AUDIT)],
+            [PYTHON, str(AUDIT)],
             text=True, capture_output=True, check=False, timeout=120, cwd=ROOT)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("0 unwaived", result.stdout)
 
     def test_json_counts_cover_every_item(self):
         result = subprocess.run(
-            [sys.executable, str(AUDIT), "--json"],
+            [PYTHON, str(AUDIT), "--json"],
             text=True, capture_output=True, check=False, timeout=120, cwd=ROOT)
         self.assertEqual(result.returncode, 0, result.stderr)
         data = json.loads(result.stdout)

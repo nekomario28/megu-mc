@@ -135,9 +135,21 @@ def audit(root):
             and has("proto/src/wire.rs", r"MAX_FRAME_LENGTH:\s*usize\s*=\s*PROTOCOL_767_MAX_FRAME_BYTES\s*;")
             and has("proto/src/wire.rs", r"VANILLA_FRAME_BYTES:\s*usize\s*=\s*PROTOCOL_767_MAX_FRAME_BYTES\s*;")
             and has("proto/src/wire.rs", r"MAX_STRING_BYTES:\s*usize\s*=\s*MAX_STRING_CHARS\s*\*\s*4\s*;")),
+        # The invariant is "the declared length is bounded before the body is
+        # allocated", not the spelling of one constant. `d03d69a2d` generalized
+        # the reader to `read_login_frame_cap(.., max_login_frame)` and the
+        # production pre-play caller still passes vanilla's 64 KiB — the old
+        # rule pinned the removed `const MAX_LOGIN_FRAME`, so it failed a
+        # refactor that kept the property. Bound-then-allocate is what is
+        # checked below, plus the 64 KiB call-site ceiling that makes the bound
+        # vanilla's rather than any value the caller happens to pass.
         "pre-login frame cap before allocation": (
-            has(play, r"MAX_LOGIN_FRAME:\s*usize\s*=\s*64\s*\*\s*1024\s*;")
-            and has(play, r"len\s*>\s*MAX_LOGIN_FRAME as u64[\s\S]{0,180}?vec!\[0u8; len as usize\]")
+            has(play, r"fn read_login_frame\(\s*s:\s*&mut TcpStream,[\s\S]{0,200}?\)\s*->"
+                      r"[\s\S]{0,80}?\{\s*read_login_frame_cap\(\s*s,\s*deadline,\s*compression,\s*"
+                      r"(?:connection_limits::MAX_PRELOGIN_FRAME_BYTES|64\s*\*\s*1024)\s*\)")
+            and has(play, r"fn read_login_frame_cap\([\s\S]{0,200}?max_login_frame:\s*usize")
+            and has(play, r"if\s+!done\s*\|\|\s*len\s*==\s*0\s*\|\|\s*len\s*>\s*max_login_frame as u64"
+                          r"[\s\S]{0,240}?vec!\[0u8; len as usize\]")
             and has(limits, r"MAX_PRELOGIN_FRAME_BYTES:\s*usize\s*=\s*64\s*\*\s*1024\s*;")),
         "absolute 8 MiB decompression ceiling": (
             has(limits, r"MAX_UNCOMPRESSED_PACKET_BYTES:\s*usize\s*=\s*8\s*\*\s*1024\s*\*\s*1024\s*;")

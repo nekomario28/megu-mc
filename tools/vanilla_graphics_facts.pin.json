@@ -1,7 +1,7 @@
 {
   "artifact": "assets/vanilla_graphics_facts_1211.json",
-  "artifact_bytes": 85861,
-  "artifact_sha256": "925ee2c44ca74e61807d9fc22e60982caba6ece57ea57f10415588f2a3a7c59b",
+  "artifact_bytes": 115648,
+  "artifact_sha256": "12c02bc4ba14b3eb7405ea673e1c2ae6341db2a684ff59003e81d99c4d1a9807",
   "extractor": "tools/vanilla_graphics_facts.py",
   "extractor_version": 4,
   "format": 1,

@@ -39,6 +39,11 @@ ITEMS_ASSET = ROOT / "assets/item_facts_1211.json"
 GRAPHICS_ASSET = ROOT / "assets/vanilla_graphics_facts_1211.json"
 RUNTIME = ROOT / "src/menus_and_items.rs"
 
+# `sys.executable` is `/proc/self/exe`, which reports the launcher rather than the
+# interpreter when this file runs under one (an AppImage exporting `APPIMAGE`), so
+# fall back to the interpreter name on `PATH` instead of spawning the launcher.
+PYTHON = sys.executable if Path(sys.executable).name.lower().startswith("python") else "python3"
+
 SCHEMA = "megu.potion_facts.v1"
 MINECRAFT_VERSION = "1.21.1"
 PROTOCOL_VERSION = 767
@@ -240,7 +245,7 @@ class Pipeline(unittest.TestCase):
 
     def build(self):
         return subprocess.run(
-            [sys.executable, str(BUILD), "--potions-only", str(self.extract),
+            [PYTHON, str(BUILD), "--potions-only", str(self.extract),
              str(self.reports), str(self.out), PINNED_JAR_SHA1],
             capture_output=True, text=True)
 

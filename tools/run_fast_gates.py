@@ -8,6 +8,11 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+# `sys.executable` is `/proc/self/exe`, which reports the launcher rather than the
+# interpreter when this script runs under one (an AppImage exporting `APPIMAGE`),
+# so every gate would be spawned as `<launcher> tests/x.py` and fail on the node
+# side instead of running. Fall back to the interpreter name on `PATH`.
+PYTHON = sys.executable if Path(sys.executable).name.lower().startswith("python") else "python3"
 # Keep this list in sync with the former fast step in ci.yml. Shell ratchets and
 # the node check remain in the workflow; live E2E is conditional on its file.
 GATES = (
@@ -36,6 +41,20 @@ GATES = (
     "tests/cargo_test_contract_test.py",
     "tests/vanilla_graphics_facts_test.py",
     "tests/item_color_providers_test.py",
+    # The per-column facts suites. Each pins a vanilla registry/behaviour column
+    # against the generated artifact and its own oracle, and skips with a printed
+    # reason when the gitignored artifact is absent, so they are safe on a
+    # stripped checkout and green on one that carries the data.
+    "tests/block_behaviour_facts_test.py",
+    "tests/item_facts_test.py",
+    "tests/potion_facts_test.py",
+    "tests/sound_facts_test.py",
+    "tests/mod_tier_classifier_test.py",
+    "tests/vanilla_mesh_shadow_oracle_test.py",
+    "tests/vanilla_lightmap_sky_oracle_test.py",
+    # A broken pixel comparator must not read as green, so the fail-closed
+    # self-test is a gate rather than a manual step.
+    "tests/pixel_parity_gate.py --self-test",
     "tools/cfg_fork_audit.py",
     "tests/cfg_fork_audit_test.py",
     "tools/lock_order_audit.py",
@@ -73,6 +92,12 @@ GATES = (
     "tests/strict_vanilla_parity_audit_test.py",
     "tests/vanilla_mechanics_coverage_audit_test.py",
     "tests/payload_wiring_audit_test.py",
+    # The 767 source-of-truth audit was red-free but nobody ran it, so its
+    # coverage rule rotted to 15% while the client decoded 122 of 124 packets
+    # and its client entity-table anchor stopped matching the code. Both the
+    # registry integrity check and the audit itself are gates from here on.
+    "tools/v767_total_parity_audit.py --verify-registry-integrity",
+    "tests/v767_total_parity_audit_test.py",
     "tools/payload_wiring_audit.py --strict",
     "tools/strict_vanilla_parity_audit.py --strict",
     "tests/megu_port_mod_test.py",
@@ -82,10 +107,26 @@ GATES = (
 )
 
 
+def gate_environment():
+    """The environment a gate runs in: `APPIMAGE` stripped.
+
+    A launcher-backed checkout exports `APPIMAGE` pointing at the launcher, and
+    CPython then reports that path as `sys.executable`. Every gate that spawns
+    `sys.executable` (most of them run one audit script or reuse the module) runs
+    the launcher instead of the interpreter and fails on a node stack trace, so
+    the run reports a red that says nothing about the tree. `tools/cargo_memsafe.sh`
+    and `tools/prepare_vanilla_1211.py` strip the same variable for the same
+    reason.
+    """
+    env = dict(os.environ)
+    env.pop("APPIMAGE", None)
+    return env
+
+
 def run(command):
     start = time.perf_counter()
     try:
-        result = subprocess.run([sys.executable, *command.split()], cwd=ROOT,
+        result = subprocess.run([PYTHON, *command.split()], cwd=ROOT, env=gate_environment(),
                                 text=True, capture_output=True, check=False)
         return command, result.returncode, time.perf_counter() - start, result.stdout, result.stderr
     except OSError as exc:

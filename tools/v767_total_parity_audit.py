@@ -308,6 +308,29 @@ def _literal_arms(source, match_expression, kind="name"):
     return values
 
 
+SOME_LITERAL = re.compile(r'\bSome\s*\(\s*(' + STRING + r')\s*\)')
+# An arm's pattern and its `=>` are separated by nothing but `|` alternatives and
+# an optional `if` guard; a `{`, `;` or `}` before the arrow means the literal was
+# not an arm pattern at all (a nested call, a closure body, a statement).
+ARM_LEAD = re.compile(r'[^={};]*=>')
+
+
+def _some_arms(block):
+    """Named `Some("packet")` arms of a match block, guarded arms included.
+
+    `Some("x") if !cond =>` puts a guard between the pattern and the arrow, so a
+    rule that only accepts `=>` directly after the literal silently skips every
+    guarded arm — which is how the six validated-but-guarded Play families
+    (`bundle_delimiter`, `debug_sample`, `recipe`, ...) read as undecoded.
+    """
+    names = set()
+    for match in SOME_LITERAL.finditer(block):
+        lead = ARM_LEAD.match(block, match.end(), match.end() + 240)
+        if lead:
+            names.add(_literal(match.group(1)))
+    return names
+
+
 def _split_arguments(code, opening):
     """Top-level comma-separated arguments of the call starting at `(` opening."""
     end = _brace_end(code, opening, "(", ")")
@@ -365,12 +388,23 @@ def _client_packets(source):
                 opening = source.find("{", found.end())
                 if opening != -1:
                     end = _brace_end(rust_code(source), opening)
-                    for arm in re.finditer(r'\bSome\s*\(\s*(' + STRING + r')\s*\)\s*(?:\||=>)', source[opening:end]):
-                        client_receives.add((phase, _literal(arm.group(1))))
-    if len(re.findall(r'\bdecode_extended_play_event\s*\(', rust_code(source))) > 1:
+                    client_receives.update(
+                        (phase, name) for name in _some_arms(source[opening:end]))
+    # `decode_extended_play_event` is the production Play decoder: the match in
+    # `decode_play_event` hands it the packet name for every packet it does not
+    # read inline. It owns no arms itself — it dispatches the name to one family
+    # decoder per packet family, and each family matches `name` against the
+    # packet names it decodes. Counting only the entry point read 3 of the 100
+    # names the client actually decodes, which is the false "15% covered" this
+    # rule used to report. The families are read from the dispatch body, so a
+    # renamed or newly split family is followed without a list here.
+    if re.search(r'\bdecode_extended_play_event\s*\(', rust_code(source)):
         decoder = _function(source, "decode_extended_play_event")
-        # The body has `Ok(Some(match name { ... }))`; only named arm cases count.
         client_receives.update(("Play", name) for name in _literal_arms(decoder, r'name'))
+        families = sorted(set(re.findall(r'\b(decode_[a-z0-9_]+)\s*\(\s*name\b', decoder)))
+        for family in families:
+            client_receives.update(
+                ("Play", name) for name in _literal_arms(_function(source, family), r'name'))
     return client_sends, client_receives
 
 
@@ -871,9 +905,10 @@ def _registry_evidence(root, registries):
         for name in sorted(spawn_names - registered_names):
             errors.append(f"natural spawner references unknown entity type: {name}")
     try:
-        body, _ = _static_body(client_entity, "ENTITIES")
-        for index, match in enumerate(re.finditer(r'\(\s*(' + STRING + r')\s*,\s*[-\d.]+\s*,\s*[-\d.]+\s*\)', body)):
-            if index < len(registries["entity_type"]) and registries["entity_type"][index]["name"] == _literal(match.group(1)):
+        names = _entries(client_entity, "ENTITY_IDS", STRING,
+                         lambda entry: _literal(entry.group(0)))
+        for index, name in enumerate(names):
+            if index < len(registries["entity_type"]) and registries["entity_type"][index]["name"] == name:
                 evidence["entity_type"]["client"].add(index)
     except AuditError as exc:
         errors.append(str(exc))
