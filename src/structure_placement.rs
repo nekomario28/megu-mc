@@ -62,12 +62,13 @@ impl RandomSpread {
     }
 }
 
-/// `StructurePlacement.ExclusionZone`: a structure set may not place a chunk when
-/// another set places one within `chunk_count` chunks of it.
+/// `StructurePlacement.ExclusionZone`, whose `isPlacementForbidden` is
+/// `ChunkGeneratorStructureState.hasStructureChunkInRange(otherSet, x, z, chunkCount)`.
 ///
-/// `ChunkGeneratorStructureState.hasStructureChunkInRange` scans the closed square
-/// `[x-n, x+n] x [z-n, z+n]` and asks the *other* set's `isStructureChunk`, so the
-/// other set's own frequency reducer and exclusion zone apply too.
+/// The scan is the closed square `[x-n, x+n] x [z-n, z+n]`, `x` outer and `z` inner
+/// (`dva.a(Ljm;III)Z` in the pinned jar), and it asks the *other* set's
+/// `StructurePlacement.isStructureChunk` — so the other set's own frequency reducer and
+/// exclusion zone apply too, and the predicate is recursive.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ExclusionZone {
     pub(crate) chunk_count: i32,
@@ -92,11 +93,30 @@ impl ExclusionZone {
     }
 }
 
+/// `StructurePlacement$FrequencyReductionMethod`, in the pinned class's ordinal order:
+/// `eko$c`'s `static {}` builds `DEFAULT`(0), `LEGACY_TYPE_1`(1), `LEGACY_TYPE_2`(2),
+/// `LEGACY_TYPE_3`(3), and its `BootstrapMethods` binds those four lambdas to `eko.a`,
+/// `eko.d`, `eko.c` and `eko.b` respectively — so `legacy_type_1` is the *pillager*
+/// reducer and `legacy_type_3` the double-precision one, which is the pairing that
+/// `minecraft:pillager_outposts.json` (`"frequency_reduction_method": "legacy_type_1"`)
+/// confirms from the data side.
+///
+/// All four are pinned against the native `applyAdditionalChunkRestrictions` output in
+/// `tests/data/structure_placement_1211.tsv` (4 256 rows per reducer).
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum FrequencyReduction {
+    /// `eko.a` `probabilityReducer`:
+    /// `setLargeFeatureWithSalt(seed, salt, chunkX, chunkZ)`, `nextFloat() < frequency`.
     Default,
+    /// `eko.d` `legacyPillagerOutpostReducer`:
+    /// `setSeed(((chunkX >> 4) ^ (chunkZ >> 4) << 4) ^ seed)`, one `nextInt()`, then
+    /// `nextInt((int) (1.0F / frequency)) == 0`.
     LegacyType1,
+    /// `eko.c` `legacyArbitrarySaltProbabilityReducer`:
+    /// `setLargeFeatureWithSalt(seed, chunkX, chunkZ, 10387320)`, `nextFloat() < frequency`.
     LegacyType2,
+    /// `eko.b` `legacyProbabilityReducerWithDouble`:
+    /// `setLargeFeatureSeed(seed, chunkX, chunkZ)`, `nextDouble() < (double) frequency`.
     LegacyType3,
 }
 
@@ -262,9 +282,10 @@ pub(crate) fn concentric_rings_target<B: Copy>(
 }
 
 impl FrequencyReduction {
-    /// StructurePlacement.applyAdditionalChunkRestrictions. The DEFAULT reducer
-    /// passes (seed, salt, chunkX, chunkZ) straight to the salted RNG in 1.21.1;
-    /// keep that bytecode argument order even though it differs from candidates.
+    /// `StructurePlacement.applyAdditionalChunkRestrictions`: only when
+    /// `frequency < 1.0F`, and with the argument order the enum holds
+    /// `(seed, salt, chunkX, chunkZ, frequency)` — the reverse of the candidate generator's
+    /// `(seed, cellX, cellZ, salt)`, which is why both call shapes live here.
     pub(crate) fn allows(self, seed: u64, salt: i32, x: i32, z: i32, frequency: f32) -> bool {
         if frequency >= 1.0 {
             return true;
@@ -288,6 +309,43 @@ impl FrequencyReduction {
 #[cfg(all(test, megu_vanilla_data))]
 mod tests {
     use super::*;
+
+    /// `hasStructureChunkInRange`: the closed square, `x` outer and `z` inner, stopping at
+    /// the first hit. `chunk_count` is `Codec.intRange(1, 16)` in vanilla data, so the
+    /// centre chunk is always in range — a zone of 0 would not exist.
+    #[test]
+    fn exclusion_zone_scans_the_closed_square() {
+        let zone = ExclusionZone { chunk_count: 3 };
+        // A hit on the far corner is reached last: seven rows of seven.
+        let mut seen = Vec::new();
+        assert!(zone.forbids(5, -4, |x, z| {
+            seen.push((x, z));
+            (x, z) == (8, -1)
+        }));
+        assert_eq!(seen.len(), 49, "every chunk of the 7x7 square was consulted");
+        assert_eq!(*seen.last().expect("last visited chunk"), (8, -1));
+        // A hit at the centre stops the scan inside the fourth row.
+        let mut calls = 0;
+        assert!(zone.forbids(5, -4, |x, z| {
+            calls += 1;
+            (x, z) == (5, -4)
+        }));
+        assert_eq!(calls, 25, "the scan stops at the first match, not at the last row");
+        // One past each edge is outside the square; on each edge is inside it.
+        for (x, z) in [(9, -4), (1, -4), (5, -8), (5, 0)] {
+            assert!(
+                !zone.forbids(5, -4, |ox, oz| (ox, oz) == (x, z)),
+                "({x}, {z}) is outside the 3-chunk zone of (5, -4)"
+            );
+        }
+        for (x, z) in [(8, -4), (2, -4), (5, -7), (5, -1)] {
+            assert!(
+                zone.forbids(5, -4, |ox, oz| (ox, oz) == (x, z)),
+                "({x}, {z}) is on the edge of the 3-chunk zone of (5, -4)"
+            );
+        }
+    }
+
     #[test]
     fn rings_and_fixed_biome_relocation_match_native() {
         let mut cases = 0;

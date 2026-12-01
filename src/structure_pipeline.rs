@@ -138,6 +138,9 @@ struct StructureDef {
 
 struct SetMeta {
     all_mineshaft: bool,
+    /// `base().exclusion`'s `other_set`, resolved to a `Defs.sets` index. `None` when the
+    /// set declares no zone; a set whose zone did not resolve is dropped at load, so this
+    /// never records a dangling reference.
     exclusion_idx: Option<usize>,
     /// Loaded entries as `(structure_idx, weight)` in set order.
     resolved_entries: Vec<(usize, i32)>,
@@ -222,24 +225,55 @@ fn preset_masks<'a>(d: &'a Defs, g: &Gen) -> Option<&'a PresetMasks> {
     }))
 }
 
+/// `StructurePlacement`'s base codec record, which **every** placement type composes:
+/// `locate_offset`, `frequency_reduction_method`, `frequency`, `salt`, `exclusion_zone`.
+/// `StructurePlacement.placementCodec` builds that group once and
+/// `RandomSpreadStructurePlacement` / `ConcentricRingsStructurePlacement` each `.and` it
+/// with their own fields.
+///
+/// The two restrictions it carries are the base class's, not the subclass's:
+/// `eko.b` (`isStructureChunk`) calls `isPlacementChunk` (the only method either
+/// subclass overrides) and then `applyAdditionalChunkRestrictions` /
+/// `applyInteractionsWithOtherStructures`, which neither overrides. So a
+/// `concentric_rings` set's `frequency` and `exclusion_zone` apply exactly like a
+/// `random_spread` one's — which is why they live here instead of on the spread arm.
+///
+/// `locate_offset` is the `/locate` display offset (`eko.a(dcd)`), not an admission
+/// input; it is deliberately not carried until a caller needs it.
+struct PlacementBase {
+    salt: i32,
+    frequency: f32,
+    /// `FrequencyReductionMethod` ordinal (`0` default, `1` legacy_type_1,
+    /// `2` legacy_type_2, `3` legacy_type_3).
+    reducer: u8,
+    /// `ExclusionZone`: (other set registry id, chunk count).
+    exclusion: Option<(String, i32)>,
+}
+
 enum PlacementDef {
     Spread {
+        base: PlacementBase,
         spacing: i32,
         separation: i32,
-        salt: i32,
         triangular: bool,
-        frequency: f32,
-        reducer: u8,
-        /// `ExclusionZone`: (other set id, chunk count).
-        exclusion: Option<(String, i32)>,
     },
     /// `ConcentricRingsStructurePlacement`: strongholds.
     Rings {
+        base: PlacementBase,
         distance: i32,
         spread: i32,
         count: i32,
         preferred_biomes: HashSet<String>,
     },
+}
+
+impl PlacementDef {
+    /// The base record, the single read path for salt, frequency, reducer and zone.
+    fn base(&self) -> &PlacementBase {
+        match self {
+            PlacementDef::Spread { base, .. } | PlacementDef::Rings { base, .. } => base,
+        }
+    }
 }
 
 struct SetDef {
@@ -312,47 +346,93 @@ fn parse_set(bytes: &[u8]) -> Result<SetDef, String> {
     let j = crate::json::jparse(bytes).ok_or("not valid JSON")?;
     let p = j.get("placement").ok_or("missing `placement`")?;
     let placement_type = p.get("type").map(|v| v.str()).unwrap_or_default();
+    // The base record is read once, before the type arm, because both placement types
+    // compose it. Each bound is the codec's own (`Codec.floatRange`/`Codec.intRange` in
+    // `eko.a`, `ekm.b` and `ekl.b`). A value outside its bound fails
+    // `RegistryDataLoader` for the whole structure_set, so it has to fail the parse here
+    // rather than load into a set that silently never places.
+    let number = |k: &str| p.get(k).map(|v| v.num());
+    let ranged = |k: &str, lo: i32, hi: i32| -> Result<i32, String> {
+        let v = number(k).ok_or_else(|| format!("missing `{k}`"))? as i32;
+        if !(lo..=hi).contains(&v) {
+            return Err(format!("`{k}` {v} outside {lo}..={hi}"));
+        }
+        Ok(v)
+    };
+    let salt = number("salt").ok_or("missing `salt`")? as i32;
+    let frequency = match number("frequency") {
+        None => 1.0_f32,
+        Some(v) => {
+            let value = v as f32;
+            if !(0.0..=1.0).contains(&value) {
+                return Err(format!("`frequency` {value} outside 0..=1"));
+            }
+            value
+        }
+    };
+    let reducer = match p
+        .get("frequency_reduction_method")
+        .map(|v| v.str())
+        .unwrap_or("default")
+    {
+        "default" => 0,
+        "legacy_type_1" => 1,
+        "legacy_type_2" => 2,
+        "legacy_type_3" => 3,
+        other => return Err(format!("unknown frequency reducer {other}")),
+    };
+    // The zone names another set by id; the index is resolved in a second pass, because
+    // the sets are enumerated in registry order and the referenced set may not have been
+    // parsed yet. `ExclusionZone.chunk_count` is `Codec.intRange(1, 16)`.
+    let exclusion = match p.get("exclusion_zone") {
+        None => None,
+        Some(z) => {
+            let other = z.get("other_set").map(|v| v.str()).unwrap_or_default();
+            if other.is_empty() {
+                return Err("`exclusion_zone` has no `other_set`".into());
+            }
+            let count = z.get("chunk_count").map(|v| v.num()).unwrap_or(0.0) as i32;
+            if !(1..=16).contains(&count) {
+                return Err(format!("`chunk_count` {count} outside 1..=16"));
+            }
+            Some((ns(other), count))
+        }
+    };
+    let base = PlacementBase {
+        salt,
+        frequency,
+        reducer,
+        exclusion,
+    };
     let placement = match placement_type {
         "minecraft:random_spread" => {
-            let number = |k: &str, d: f64| p.get(k).map(|v| v.num()).unwrap_or(d);
-            let reducer_name = p
-                .get("frequency_reduction_method")
-                .map(|v| v.str())
-                .unwrap_or("default");
-            let reducer = match reducer_name {
-                "default" => 0,
-                "legacy_type_1" => 1,
-                "legacy_type_2" => 2,
-                "legacy_type_3" => 3,
-                other => return Err(format!("unknown frequency reducer {other}")),
-            };
-            // The zone names another set by id; the index is resolved in a second
-            // pass, because the sets are enumerated in registry order and the
-            // referenced set may not have been parsed yet.
-            let exclusion = p.get("exclusion_zone").map(|z| {
-                (
-                    ns(z.get("other_set").map(|v| v.str()).unwrap_or_default()),
-                    z.get("chunk_count").map(|v| v.num()).unwrap_or(0.0) as i32,
-                )
-            });
+            let spacing = ranged("spacing", 0, 4096)?;
+            let separation = ranged("separation", 0, 4096)?;
+            // `RandomSpreadStructurePlacement.validate`: "Spacing has to be larger than
+            // separation".
+            if spacing <= separation {
+                return Err("`spacing` has to be larger than `separation`".into());
+            }
             PlacementDef::Spread {
-                spacing: number("spacing", 0.0) as i32,
-                separation: number("separation", 0.0) as i32,
-                salt: number("salt", 0.0) as i32,
-                triangular: p.get("spread_type").map(|v| v.str()) == Some("triangular"),
-                frequency: number("frequency", 1.0) as f32,
-                reducer,
-                exclusion,
+                base,
+                spacing,
+                separation,
+                triangular: match p.get("spread_type").map(|v| v.str()).unwrap_or("linear") {
+                    "linear" => false,
+                    "triangular" => true,
+                    other => return Err(format!("unknown spread_type {other}")),
+                },
             }
         }
         "minecraft:concentric_rings" => PlacementDef::Rings {
-            distance: p.get("distance").map(|v| v.num()).unwrap_or(0.0) as i32,
-            spread: p.get("spread").map(|v| v.num()).unwrap_or(0.0) as i32,
-            count: p.get("count").map(|v| v.num()).unwrap_or(0.0) as i32,
+            base,
+            distance: ranged("distance", 0, 1023)?,
+            spread: ranged("spread", 0, 1023)?,
+            count: ranged("count", 1, 4095)?,
             preferred_biomes: p
                 .get("preferred_biomes")
-                .map(|v| biome_set(v, &mut HashSet::new()))
-                .unwrap_or_default(),
+                .ok_or("missing `preferred_biomes`")
+                .map(|v| biome_set(v, &mut HashSet::new()))?,
         },
         other => return Err(format!("unknown placement {other}")),
     };
@@ -468,16 +548,45 @@ fn load_defs_from_files(
         );
     }
     // Structure sets, in the same registry enumeration order.
-    let mut sets = Vec::new();
-    let mut by_id = HashMap::new();
+    let mut parsed: Vec<(String, SetDef)> = Vec::new();
     for (id, bytes) in set_files {
         match parse_set(bytes) {
-            Ok(set) => {
-                by_id.insert(id.clone(), sets.len());
-                sets.push(set);
-            }
+            Ok(set) => parsed.push((id.clone(), set)),
             Err(why) => eprintln!("SPIPE skipping malformed structure_set {id}: {why}"),
         }
+    }
+    // `ExclusionZone.otherSet` is a `ResourceKey<StructureSet>` the registry resolves
+    // while loading, so a set naming a set the registry does not hold never joins it.
+    // Dropping one set can orphan another, so this resolves to a fixpoint instead of
+    // once — and each drop is reported, because the alternative is an exclusion zone
+    // that silently forbids every chunk the referring set could ever place.
+    loop {
+        let known: HashSet<String> = parsed.iter().map(|(id, _)| id.clone()).collect();
+        let mut orphaned = false;
+        parsed.retain(|(id, set)| {
+            let unresolved = set
+                .placement
+                .base()
+                .exclusion
+                .as_ref()
+                .is_some_and(|(other, _)| !known.contains(other));
+            if unresolved {
+                eprintln!(
+                    "SPIPE skipping structure_set {id}: `exclusion_zone` names no loaded set"
+                );
+                orphaned = true;
+            }
+            !unresolved
+        });
+        if !orphaned {
+            break;
+        }
+    }
+    let mut sets = Vec::new();
+    let mut by_id = HashMap::new();
+    for (id, set) in parsed {
+        by_id.insert(id, sets.len());
+        sets.push(set);
     }
     if crate::trace_env::env_flag!("SPIPE_TRACE") {
         eprintln!(
@@ -519,13 +628,12 @@ fn load_defs_from_files(
                     .get(id)
                     .is_some_and(|def| def.kick == Kick::Mineshaft)
             });
-            let exclusion_idx = match &set.placement {
-                PlacementDef::Spread {
-                    exclusion: Some((other, _)),
-                    ..
-                } => by_id.get(other).copied(),
-                _ => None,
-            };
+            let exclusion_idx = set
+                .placement
+                .base()
+                .exclusion
+                .as_ref()
+                .and_then(|(other, _)| by_id.get(other).copied());
             let resolved_entries: Vec<(usize, i32)> = set
                 .entries
                 .iter()
@@ -621,6 +729,7 @@ fn ring_params<'a>(d: &'a Defs, g: &Gen, set: usize) -> Option<(i32, i32, i32, &
             spread,
             count,
             preferred_biomes,
+            ..
         } => Some((*distance, *spread, *count, preferred_biomes)),
         _ => None,
     }
@@ -794,6 +903,7 @@ fn ring_chunks_uncached(d: &Defs, g: &mut Gen, set: usize) -> HashSet<(i32, i32)
         spread,
         count,
         preferred_biomes,
+        ..
     } = &d.sets[set].placement
     {
         let preferred: HashSet<u16> = preferred_biomes
@@ -876,14 +986,14 @@ fn candidate_admits(d: &Defs, set: usize, seed: u64, x: i32, z: i32) -> bool {
     let PlacementDef::Spread {
         spacing,
         separation,
-        salt,
         triangular,
         ..
     } = &d.sets[set].placement
     else {
         return false;
     };
-    let Some(spread) = mineshaft::spread_placement(*spacing, *separation, *salt, *triangular) else {
+    let salt = d.sets[set].placement.base().salt;
+    let Some(spread) = mineshaft::spread_placement(*spacing, *separation, salt, *triangular) else {
         return false;
     };
     // Native `isPlacementChunk`: floor the chunk into its cell, recompute that cell's one
@@ -904,20 +1014,16 @@ fn placement_chunk_admits(d: &Defs, g: &mut Gen, set: usize, seed: u64, x: i32, 
 }
 
 /// `isPlacementChunk` + `applyAdditionalChunkRestrictions`: the candidate test and the
-/// frequency reducer, before any exclusion zone. A concentric-rings placement overrides
-/// the restriction to `true`, so its ring relocation is already the whole answer.
+/// frequency reducer, before any exclusion zone.
+///
+/// The reducer is the base `StructurePlacement` field, and neither placement type
+/// overrides `applyAdditionalChunkRestrictions` (`javap ekl` and `javap ekm` declare only
+/// `isPlacementChunk`), so a `concentric_rings` set's `frequency` /
+/// `frequency_reduction_method` apply exactly as a `random_spread` one's do.
 fn placement_admits(d: &Defs, g: &mut Gen, set: usize, seed: u64, x: i32, z: i32) -> bool {
-    let PlacementDef::Spread {
-        salt,
-        frequency,
-        reducer,
-        ..
-    } = &d.sets[set].placement
-    else {
-        return placement_chunk_admits(d, g, set, seed, x, z);
-    };
-    candidate_admits(d, set, seed, x, z)
-        && mineshaft::frequency_allows(*reducer, seed, *salt, x, z, *frequency)
+    let base = d.sets[set].placement.base();
+    placement_chunk_admits(d, g, set, seed, x, z)
+        && mineshaft::frequency_allows(base.reducer, seed, base.salt, x, z, base.frequency)
 }
 
 /// `StructurePlacement.isStructureChunk` for one set, including the exclusion zone.
@@ -933,21 +1039,18 @@ fn set_admits(d: &Defs, g: &mut Gen, set: usize, seed: u64, x: i32, z: i32, dept
     if !placement_admits(d, g, set, seed, x, z) {
         return false;
     }
-    let PlacementDef::Spread { exclusion, .. } = &d.sets[set].placement else {
+    let Some((_, count)) = d.sets[set].placement.base().exclusion.as_ref() else {
         return true;
     };
-    match exclusion {
-        None => true,
-        Some((_, count)) => {
-            let count = *count;
-            let Some(other) = d.set_meta[set].exclusion_idx else {
-                return false;
-            };
-            !mineshaft::exclusion_forbids(count, x, z, |ox, oz| {
-                set_admits(d, g, other, seed, ox, oz, depth + 1)
-            })
-        }
-    }
+    let count = *count;
+    let Some(other) = d.set_meta[set].exclusion_idx else {
+        // A zone naming an unloaded set is dropped at load (`load_defs_from_files`), so
+        // this arm is the fail-closed reading of a load that should not have happened.
+        return false;
+    };
+    !mineshaft::exclusion_forbids(count, x, z, |ox, oz| {
+        set_admits(d, g, other, seed, ox, oz, depth + 1)
+    })
 }
 
 /// The chunks in the ±8 window of `(cx, cz)` admitted by any of `sets`, as a (possibly
@@ -965,11 +1068,11 @@ fn window_admitted_chunks(
     let mut out = Vec::new();
     let seed = g.wseed();
     for &set in sets {
+        let salt = d.sets[set].placement.base().salt;
         match &d.sets[set].placement {
             PlacementDef::Spread {
                 spacing,
                 separation,
-                salt,
                 triangular,
                 ..
             } => {
@@ -977,7 +1080,7 @@ fn window_admitted_chunks(
                     continue;
                 }
                 let Some(spread) =
-                    mineshaft::spread_placement(*spacing, *separation, *salt, *triangular)
+                    mineshaft::spread_placement(*spacing, *separation, salt, *triangular)
                 else {
                     continue;
                 };
@@ -1004,7 +1107,13 @@ fn window_admitted_chunks(
                 let candidates = ring_candidates_cached(d, g, set);
                 for i in ring_candidate_indices(candidates.as_slice(), cx, cz, 8) {
                     let (rx, rz) = ring_chunk_i(d, g, set, i);
-                    if (rx - cx).abs() <= 8 && (rz - cz).abs() <= 8 {
+                    // `set_admits`, not the bare ring chunk: a `concentric_rings` set can
+                    // carry a base frequency reducer or exclusion zone too, and this list
+                    // is read as "the chunks this set admits".
+                    if (rx - cx).abs() <= 8
+                        && (rz - cz).abs() <= 8
+                        && set_admits(d, g, set, seed, rx, rz, 0)
+                    {
                         out.push((rx, rz));
                     }
                 }
@@ -2537,6 +2646,26 @@ pub(crate) fn register_beard_resolver() {
 
 // ---------------------------------------------------------------- tests
 
+#[cfg(test)]
+/// A `worldgen/structure` payload the placement tests hang a synthetic set off.
+const SYNTHETIC_STRUCTURE: &str =
+    r#"{"type":"minecraft:buried_treasure","step":"surface_structures","biomes":["minecraft:plains"]}"#;
+
+#[cfg(all(test, megu_vanilla_data))]
+/// A synthetic pack loaded through the production loader, so a placement test exercises
+/// the same parse and admission path a datapack does.
+fn synthetic_defs(structures: &[(&str, &str)], sets: &[(&str, &str)]) -> Defs {
+    let structures: Vec<(String, Vec<u8>)> = structures
+        .iter()
+        .map(|(id, json)| ((*id).to_owned(), json.as_bytes().to_vec()))
+        .collect();
+    let sets: Vec<(String, Vec<u8>)> = sets
+        .iter()
+        .map(|(id, json)| ((*id).to_owned(), json.as_bytes().to_vec()))
+        .collect();
+    load_defs_from_files(&structures, &sets).expect("synthetic defs load")
+}
+
 #[cfg(all(test, megu_vanilla_data))]
 mod pipeline_tests {
     use super::*;
@@ -2592,6 +2721,46 @@ mod pipeline_tests {
         let d = defs()?;
         let &set = d.by_id.get(set_id)?;
         Some(candidate_admits(d, set, seed, x, z))
+    }
+
+    /// `(spacing, separation, salt, triangular)` of a spread set, read back from its
+    /// loaded placement.
+    ///
+    /// The exclusion tests measure a zone against the *other* set's candidate chunks, and
+    /// those chunks have to come from the same placement data the pipeline uses rather
+    /// than a restatement of it in the test.
+    fn spread_params(d: &Defs, set: usize) -> (i32, i32, i32, bool) {
+        let PlacementDef::Spread {
+            spacing,
+            separation,
+            triangular,
+            ..
+        } = &d.sets[set].placement
+        else {
+            panic!("set {set} is not a random_spread set");
+        };
+        (
+            *spacing,
+            *separation,
+            d.sets[set].placement.base().salt,
+            *triangular,
+        )
+    }
+
+    /// Every candidate chunk of a spread set within `radius` cells of the origin.
+    fn candidate_chunks(d: &Defs, set: usize, seed: u64, radius: i32) -> HashSet<(i32, i32)> {
+        let (spacing, separation, salt, triangular) = spread_params(d, set);
+        let spread = mineshaft::spread_placement(spacing, separation, salt, triangular)
+            .expect("spread parameters");
+        let mut out = HashSet::new();
+        for cell_x in -radius..=radius {
+            for cell_z in -radius..=radius {
+                out.insert(potential_chunk_from_cell(
+                    cell_x, cell_z, spacing, spread, seed,
+                ));
+            }
+        }
+        out
     }
 
     /// The lazy per-index path and the eager all-128 path must pick the exact same
@@ -2931,17 +3100,32 @@ mod pipeline_tests {
         }
         // The exclusion zone is resolved by name; the pillager set must keep it.
         let pillager = &d.sets[*d.by_id.get("minecraft:pillager_outposts").expect("pillager set")];
-        assert!(matches!(
-            &pillager.placement,
-            PlacementDef::Spread { exclusion: Some((other, 10)), .. } if other == "minecraft:villages"
-        ));
+        assert_eq!(
+            pillager
+                .placement
+                .base()
+                .exclusion
+                .as_ref()
+                .map(|(other, count)| (other.as_str(), *count)),
+            Some(("minecraft:villages", 10))
+        );
+        assert_eq!(pillager.placement.base().reducer, 1, "legacy_type_1");
         assert!(!d.monument_surrounding.is_empty());
         let strongholds = &d.sets[*d.by_id.get("minecraft:strongholds").expect("strongholds set")];
         assert!(matches!(
             &strongholds.placement,
-            PlacementDef::Rings { distance: 32, spread: 3, count: 128, preferred_biomes }
+            PlacementDef::Rings { distance: 32, spread: 3, count: 128, preferred_biomes, .. }
             if !preferred_biomes.is_empty()
         ));
+        // Vanilla declares no restrictions on the stronghold set, so the rings arm must
+        // read the base record's defaults rather than a vanished field.
+        let rings_base = strongholds.placement.base();
+        assert!(
+            (rings_base.frequency - 1.0).abs() < 1e-6,
+            "the stronghold set has no frequency reduction, got {}",
+            rings_base.frequency
+        );
+        assert!(rings_base.exclusion.is_none());
     }
 
     #[test]
@@ -3061,19 +3245,18 @@ mod pipeline_tests {
         ];
         for (set_id, spacing, separation, salt, triangular, cells) in pinned {
             let &set = d.by_id.get(set_id).expect("structure set");
+            let base = d.sets[set].placement.base();
             let PlacementDef::Spread {
                 spacing: got_spacing,
                 separation: got_separation,
-                salt: got_salt,
                 triangular: got_triangular,
-                frequency,
                 ..
             } = &d.sets[set].placement
             else {
                 panic!("{set_id} is not a random_spread set");
             };
             assert_eq!(
-                (*got_spacing, *got_separation, *got_salt, *got_triangular),
+                (*got_spacing, *got_separation, base.salt, *got_triangular),
                 (spacing, separation, salt, triangular),
                 "{set_id}: the pinned chunks assume the vanilla placement parameters"
             );
@@ -3082,14 +3265,15 @@ mod pipeline_tests {
             } else {
                 1.0_f32
             };
+            let frequency = base.frequency;
             assert!(
-                (*frequency - expected_freq).abs() < 1e-6,
+                (frequency - expected_freq).abs() < 1e-6,
                 "{set_id}: expected vanilla frequency {expected_freq}, got {frequency}"
             );
             let spread = mineshaft::spread_placement(
                 *got_spacing,
                 *got_separation,
-                *got_salt,
+                base.salt,
                 *got_triangular,
             )
             .expect("spread parameters");
@@ -3111,17 +3295,17 @@ mod pipeline_tests {
         }
         for (set_id, want_x, want_z, want_dist) in nearest {
             let &set = d.by_id.get(set_id).expect("structure set");
+            let salt = d.sets[set].placement.base().salt;
             let PlacementDef::Spread {
                 spacing,
                 separation,
-                salt,
                 triangular,
                 ..
             } = &d.sets[set].placement
             else {
                 panic!("{set_id} is not a random_spread set");
             };
-            let spread = mineshaft::spread_placement(*spacing, *separation, *salt, *triangular)
+            let spread = mineshaft::spread_placement(*spacing, *separation, salt, *triangular)
                 .expect("spread parameters");
             // `/locate structure` in miniature: cells outward from the origin, nearest
             // admitted chunk by Chebyshev distance.
@@ -3260,23 +3444,261 @@ mod pipeline_tests {
         );
         // And the cycle terminates: the placement chunk still answers, with its zone
         // consulted one level deep.
+        let salt = d.sets[0].placement.base().salt;
         let PlacementDef::Spread {
             spacing,
             separation,
-            salt,
             triangular,
             ..
         } = &d.sets[0].placement
         else {
             panic!("the synthetic set is a random_spread set");
         };
-        let spread = mineshaft::spread_placement(*spacing, *separation, *salt, *triangular)
+        let spread = mineshaft::spread_placement(*spacing, *separation, salt, *triangular)
             .expect("spread parameters");
         let (cx, cz) = potential_chunk_from_cell(0, 0, *spacing, spread, 4242);
         assert!(candidate_admits(&d, 0, 4242, cx, cz));
         assert!(
             set_admits(&d, &mut g, 0, 4242, cx, cz, 0),
             "the cyclic zone must terminate on its placement chunk"
+        );
+    }
+
+    /// `exclusion_zone` is data, not a vanilla name check: a datapack set `zzzmod:fort` is
+    /// suppressed by `zzzmod:town` exactly as `minecraft:pillager_outposts` is by
+    /// `minecraft:villages`, over the `chunk_count` the JSON declares (4, not 10).
+    ///
+    /// The three loads below make each direction deterministic instead of hoping a random
+    /// geometry produces it: identical placement parameters put a `zzzmod:town` chunk on
+    /// every fort candidate (always refused), a neighbour whose own reducer refuses
+    /// everything leaves every fort candidate admitted, and the third load measures the
+    /// zone against the neighbour's candidate chunks directly.
+    #[test]
+    fn a_datapack_exclusion_zone_gates_its_own_set() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
+
+        let seed = 4242u64;
+        let fort = |salt: i32| {
+            format!(
+                r#"{{"placement":{{"type":"minecraft:random_spread","spacing":24,"separation":4,"salt":{salt},"exclusion_zone":{{"other_set":"zzzmod:town","chunk_count":4}}}},"structures":[{{"structure":"zzzmod:fort","weight":1}}]}}"#
+            )
+        };
+        let town = |salt: i32, extra: &str| {
+            format!(
+                r#"{{"placement":{{"type":"minecraft:random_spread","spacing":24,"separation":4,"salt":{salt}{extra}}},"structures":[{{"structure":"zzzmod:town","weight":1}}]}}"#
+            )
+        };
+        let load = |fort_json: &str, town_json: &str| {
+            reset_cache();
+            synthetic_defs(
+                &[
+                    ("zzzmod:fort", SYNTHETIC_STRUCTURE),
+                    ("zzzmod:town", SYNTHETIC_STRUCTURE),
+                ],
+                &[
+                    ("zzzmod:fort", fort_json),
+                    ("zzzmod:town", town_json),
+                ],
+            )
+        };
+        // The packed zone is resolved by name, with the count the JSON declared.
+        let same = load(&fort(11), &town(11, ""));
+        assert_eq!(same.set_meta[0].exclusion_idx, Some(1));
+        assert_eq!(
+            same.sets[0]
+                .placement
+                .base()
+                .exclusion
+                .as_ref()
+                .map(|(other, count)| (other.as_str(), *count)),
+            Some(("zzzmod:town", 4))
+        );
+        let (spacing, separation, fort_salt, triangular) = spread_params(&same, 0);
+        let fort_spread = mineshaft::spread_placement(spacing, separation, fort_salt, triangular)
+            .expect("fort spread parameters");
+        let window: Vec<(i32, i32)> = (-6..=6)
+            .flat_map(|cell_x| (-6..=6).map(move |cell_z| (cell_x, cell_z)))
+            .map(|(cell_x, cell_z)| {
+                potential_chunk_from_cell(cell_x, cell_z, spacing, fort_spread, seed)
+            })
+            .collect();
+        let mut g = Gen::load(seed, crate::name_to_state).expect("overworld gen");
+        // Same salt for both sets: every fort candidate chunk is also a town candidate
+        // chunk, i.e. distance zero, so the 4-chunk zone must refuse all of them.
+        for &(x, z) in &window {
+            assert!(candidate_admits(&same, 0, seed, x, z));
+            assert!(
+                !set_admits(&same, &mut g, 0, seed, x, z, 0),
+                "({x}, {z}) is a zzzmod:town chunk too, so the zone must refuse it"
+            );
+        }
+        // The same geometry, with the neighbour's own reducer refusing everything: the
+        // zone must not fire, which is what proves it consults the other set's
+        // `isStructureChunk` and not merely its placement parameters.
+        let silent = load(&fort(11), &town(11, r#","frequency":0.0"#));
+        for &(x, z) in &window {
+            assert!(
+                set_admits(&silent, &mut g, 0, seed, x, z, 0),
+                "({x}, {z}): a neighbour that admits nothing cannot forbid the fort"
+            );
+        }
+        // Distinct salts: the answer is exactly "is a town candidate within 4 chunks",
+        // measured from the town set's own candidate generator.
+        let apart = load(&fort(11), &town(21, ""));
+        let town_chunks = candidate_chunks(&apart, 1, seed, 16);
+        let mut refused = 0;
+        let mut admitted = 0;
+        for cell_x in -12..=12 {
+            for cell_z in -12..=12 {
+                let (x, z) = potential_chunk_from_cell(cell_x, cell_z, spacing, fort_spread, seed);
+                let near_town = town_chunks
+                    .iter()
+                    .any(|&(tx, tz)| (x - tx).abs() <= 4 && (z - tz).abs() <= 4);
+                assert_eq!(
+                    set_admits(&apart, &mut g, 0, seed, x, z, 0),
+                    !near_town,
+                    "zzzmod:fort candidate ({x}, {z}) against the declared 4-chunk zone"
+                );
+                if near_town {
+                    refused += 1;
+                } else {
+                    admitted += 1;
+                }
+            }
+        }
+        assert!(refused > 0 && admitted > 0, "both answers must appear");
+    }
+
+    /// Vanilla data carries exactly one exclusion edge,
+    /// `minecraft:pillager_outposts` → `minecraft:villages` over 10 chunks, so this pins
+    /// the shipped artifact the brief's outposts-inside-villages report is about.
+    #[test]
+    fn pillager_outposts_are_gated_by_the_village_zone_both_ways() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
+
+        reset_cache();
+        let seed = 4242u64;
+        let d = defs().expect("structure definitions load");
+        let outposts = *d.by_id.get("minecraft:pillager_outposts").expect("outposts set");
+        let villages = *d.by_id.get("minecraft:villages").expect("villages set");
+        let base = d.sets[outposts].placement.base();
+        assert_eq!(
+            base.exclusion
+                .as_ref()
+                .map(|(other, count)| (other.as_str(), *count)),
+            Some(("minecraft:villages", 10))
+        );
+        let village_chunks = candidate_chunks(d, villages, seed, 12);
+        let (spacing, separation, outpost_salt, triangular) = spread_params(d, outposts);
+        let outpost_spread =
+            mineshaft::spread_placement(spacing, separation, outpost_salt, triangular)
+                .expect("outpost spread parameters");
+        let mut g = Gen::load(seed, crate::name_to_state).expect("overworld gen");
+        let (mut by_zone, mut by_frequency, mut admitted) = (0, 0, 0);
+        for cell_x in -10..=10 {
+            for cell_z in -10..=10 {
+                let (x, z) =
+                    potential_chunk_from_cell(cell_x, cell_z, spacing, outpost_spread, seed);
+                assert!(candidate_admits(d, outposts, seed, x, z));
+                let near_village = village_chunks
+                    .iter()
+                    .any(|&(vx, vz)| (x - vx).abs() <= 10 && (z - vz).abs() <= 10);
+                let frequency = mineshaft::frequency_allows(
+                    base.reducer,
+                    seed,
+                    base.salt,
+                    x,
+                    z,
+                    base.frequency,
+                );
+                assert_eq!(
+                    set_admits(d, &mut g, outposts, seed, x, z, 0),
+                    frequency && !near_village,
+                    "outpost candidate ({x}, {z}): frequency {frequency}, village {near_village}"
+                );
+                if !frequency {
+                    by_frequency += 1;
+                } else if near_village {
+                    by_zone += 1;
+                } else {
+                    admitted += 1;
+                }
+            }
+        }
+        assert!(by_zone > 0, "the village zone must suppress an outpost candidate");
+        assert!(
+            by_frequency > 0,
+            "vanilla `frequency` 0.2 must also suppress candidates"
+        );
+        assert!(admitted > 0, "outposts clear of both must still be admitted");
+    }
+
+    /// `javap ekl` declares only `isPlacementChunk`, so a `concentric_rings` set's
+    /// `frequency` and `exclusion_zone` are the base `StructurePlacement` restriction and
+    /// must gate ring chunks exactly as they gate a spread set's candidate chunks.
+    #[test]
+    fn concentric_rings_honour_the_base_frequency_and_exclusion_zone() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
+
+        let seed = 4242u64;
+        let rings = |base: &str| {
+            format!(
+                r#"{{"placement":{{"type":"minecraft:concentric_rings","distance":1,"spread":3,"count":4,"salt":0{base}}},"structures":[{{"structure":"zzzmod:tower","weight":1}}]}}"#
+            )
+        };
+        // `spacing` 1 with no separation makes every chunk this set's candidate chunk, so
+        // the neighbour a zone is measured against is deterministic.
+        let town = |extra: &str| {
+            format!(
+                r#"{{"placement":{{"type":"minecraft:random_spread","spacing":1,"separation":0,"salt":1{extra}}},"structures":[{{"structure":"zzzmod:town","weight":1}}]}}"#
+            )
+        };
+        let structures = [
+            ("zzzmod:tower", SYNTHETIC_STRUCTURE),
+            ("zzzmod:town", SYNTHETIC_STRUCTURE),
+        ];
+        // The ring chunk a set actually admits, plus everything needed to judge it.
+        let ring_chunk = |rings_json: &str, town_json: &str| -> ((Defs, Gen), (i32, i32)) {
+            reset_cache();
+            let d = synthetic_defs(
+                &structures,
+                &[("zzzmod:rings", rings_json), ("zzzmod:town", town_json)],
+            );
+            let mut g = Gen::load(seed, crate::name_to_state).expect("overworld gen");
+            let chunk = ring_chunk_i(&d, &mut g, 0, 0);
+            assert!(
+                ring_admit(&d, &mut g, 0, chunk.0, chunk.1),
+                "the ring chunk is a `isPlacementChunk` chunk"
+            );
+            ((d, g), chunk)
+        };
+        let admitted = |rings_json: &str, town_json: &str| -> bool {
+            let ((d, mut g), (cx, cz)) = ring_chunk(rings_json, town_json);
+            set_admits(&d, &mut g, 0, seed, cx, cz, 0)
+        };
+        let plain_town = town("");
+        let unrestricted = rings("");
+        assert!(
+            admitted(unrestricted.as_str(), plain_town.as_str()),
+            "an unrestricted rings set admits its ring chunk"
+        );
+        let no_frequency = rings(r#","frequency":0.0"#);
+        assert!(
+            !admitted(no_frequency.as_str(), plain_town.as_str()),
+            "the base frequency reducer must apply to a rings placement"
+        );
+        let zoned = rings(r#","exclusion_zone":{"other_set":"zzzmod:town","chunk_count":16}"#);
+        assert!(
+            !admitted(zoned.as_str(), plain_town.as_str()),
+            "the base exclusion zone must apply to a rings placement"
+        );
+        let silent_town = town(r#","frequency":0.0"#);
+        assert!(
+            admitted(zoned.as_str(), silent_town.as_str()),
+            "a neighbour whose own reducer refuses everything must not forbid the ring"
         );
     }
 
@@ -4349,7 +4771,6 @@ mod window_tests {
 
 #[cfg(test)]
 mod defs_loader_tests {
-    #[cfg(megu_vanilla_data)]
     use super::*;
 
     #[cfg(megu_vanilla_data)]
@@ -4394,20 +4815,24 @@ mod defs_loader_tests {
                 PlacementDef::Spread {
                     spacing,
                     separation,
-                    salt,
                     triangular,
-                    frequency,
-                    reducer,
-                    exclusion,
-                } => format!(
-                    "spread|{spacing}|{separation}|{salt}|{triangular}|{}|{reducer}|{exclusion:?}",
-                    frequency.to_bits()
-                ),
+                    ..
+                } => {
+                    let base = set.placement.base();
+                    format!(
+                        "spread|{spacing}|{separation}|{}|{triangular}|{}|{}|{:?}",
+                        base.salt,
+                        base.frequency.to_bits(),
+                        base.reducer,
+                        base.exclusion
+                    )
+                }
                 PlacementDef::Rings {
                     distance,
                     spread,
                     count,
                     preferred_biomes,
+                    ..
                 } => {
                     let mut bs: Vec<_> = preferred_biomes.iter().collect();
                     bs.sort();
@@ -4535,15 +4960,121 @@ mod defs_loader_tests {
         }
         // The pillager exclusion zone and the stronghold rings still resolve.
         let pillager = &d.sets[*d.by_id.get("minecraft:pillager_outposts").expect("pillager")];
-        assert!(matches!(
-            &pillager.placement,
-            PlacementDef::Spread { exclusion: Some((other, 10)), .. }
-                if other == "minecraft:villages"
-        ));
+        assert_eq!(
+            pillager
+                .placement
+                .base()
+                .exclusion
+                .as_ref()
+                .map(|(other, count)| (other.as_str(), *count)),
+            Some(("minecraft:villages", 10))
+        );
         let strongholds = &d.sets[*d.by_id.get("minecraft:strongholds").expect("strongholds")];
         assert!(matches!(
             &strongholds.placement,
             PlacementDef::Rings { distance: 32, spread: 3, count: 128, .. }
         ));
+    }
+
+    /// The placement codec's bounds are `RegistryDataLoader`'s: a value outside one fails
+    /// the whole structure_set, so the port drops the set instead of loading a set whose
+    /// admission can never match the native answer.
+    ///
+    /// `eko.a` gives `frequency` `Codec.floatRange(0, 1)` and `ExclusionZone` an
+    /// `intRange(1, 16)` `chunk_count`; `ekm.b`/`ekl.b` give `spacing`/`separation`
+    /// `intRange(0, 4096)`, `distance`/`spread` `0..=1023` and `count` `1..=4095`.
+    #[test]
+    fn placement_codec_range_violations_drop_the_set() {
+        let entry = r#""structures":[{"structure":"zzzmod:tower","weight":1}]"#;
+        let spread = |extra: &str| {
+            format!(
+                r#"{{"placement":{{"type":"minecraft:random_spread","spacing":32,"separation":8,"salt":1{extra}}},{entry}}}"#
+            )
+        };
+        let cases: [(&str, String); 7] = [
+            ("zzzmod:ok", spread("")),
+            ("zzzmod:frequency", spread(r#","frequency":1.5"#)),
+            (
+                "zzzmod:chunk_count",
+                spread(r#","exclusion_zone":{"other_set":"zzzmod:ok","chunk_count":17}"#),
+            ),
+            (
+                "zzzmod:no_separation",
+                format!(
+                    r#"{{"placement":{{"type":"minecraft:random_spread","spacing":32,"salt":1}},{entry}}}"#
+                ),
+            ),
+            (
+                "zzzmod:no_salt",
+                format!(
+                    r#"{{"placement":{{"type":"minecraft:random_spread","spacing":32,"separation":8}},{entry}}}"#
+                ),
+            ),
+            (
+                "zzzmod:spacing_not_larger",
+                format!(
+                    r#"{{"placement":{{"type":"minecraft:random_spread","spacing":8,"separation":8,"salt":1}},{entry}}}"#
+                ),
+            ),
+            (
+                "zzzmod:rings_count",
+                format!(
+                    r#"{{"placement":{{"type":"minecraft:concentric_rings","distance":32,"spread":3,"count":0,"salt":0,"preferred_biomes":"minecraft:plains"}},{entry}}}"#
+                ),
+            ),
+        ];
+        let structures: Vec<(String, Vec<u8>)> =
+            vec![("zzzmod:tower".to_owned(), SYNTHETIC_STRUCTURE.as_bytes().to_vec())];
+        let sets: Vec<(String, Vec<u8>)> = cases
+            .iter()
+            .map(|(id, json)| ((*id).to_owned(), json.as_bytes().to_vec()))
+            .collect();
+        let d = load_defs_from_files(&structures, &sets)
+            .expect("the pipeline must survive a set that violates the codec");
+        assert_eq!(d.sets.len(), 1, "only the well-formed set loads");
+        assert_eq!(d.set_meta.len(), 1);
+        // The survivor is the unrestricted one, so its base record is the codec default.
+        let base = d.sets[0].placement.base();
+        assert!(
+            (base.frequency - 1.0).abs() < 1e-6,
+            "an absent `frequency` is the codec default 1.0, got {}",
+            base.frequency
+        );
+        assert!(base.exclusion.is_none());
+    }
+
+    /// `ExclusionZone.other_set` is a registry key resolved at load. A set naming a set
+    /// the registry does not hold never loads — and dropping it orphans its own
+    /// referrers, which is why the loader resolves to a fixpoint rather than once.
+    #[test]
+    fn an_unresolvable_exclusion_other_set_drops_the_set_and_its_referrers() {
+        let entry = r#""structures":[{"structure":"zzzmod:tower","weight":1}]"#;
+        let zone = |other: &str| {
+            format!(
+                r#"{{"placement":{{"type":"minecraft:random_spread","spacing":24,"separation":4,"salt":7,"exclusion_zone":{{"other_set":"{other}","chunk_count":4}}}},{entry}}}"#
+            )
+        };
+        let structures: Vec<(String, Vec<u8>)> =
+            vec![("zzzmod:tower".to_owned(), SYNTHETIC_STRUCTURE.as_bytes().to_vec())];
+        let sets: Vec<(String, Vec<u8>)> = vec![
+            (
+                "zzzmod:keep".to_owned(),
+                format!(
+                    r#"{{"placement":{{"type":"minecraft:random_spread","spacing":24,"separation":4,"salt":7}},{entry}}}"#
+                )
+                .into_bytes(),
+            ),
+            ("zzzmod:orphan".to_owned(), zone("zzzmod:missing").into_bytes()),
+            (
+                "zzzmod:downstream".to_owned(),
+                zone("zzzmod:orphan").into_bytes(),
+            ),
+        ];
+        let d = load_defs_from_files(&structures, &sets).expect("the loader survives");
+        // `zzzmod:orphan` names a set nothing provides; `zzzmod:downstream` then names a
+        // set the loader dropped. Both are gone, the independent set is not.
+        assert_eq!(d.sets.len(), 1);
+        assert_eq!(d.set_meta.len(), 1);
+        assert!(d.sets[0].placement.base().exclusion.is_none());
     }
 }
