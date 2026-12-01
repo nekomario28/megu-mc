@@ -672,28 +672,74 @@ pub enum LogisticsResourceKind {
     EnergyFe,
 }
 
-/// A single resource and the resolved item tags supplied by the caller.
+/// A single resource and the resolved item facts supplied by the caller.
+///
+/// Item identity in modern stacks is id + data-component patch, so a stack whose
+/// components the caller resolved uses [`Self::ItemStack`]; a caller that only
+/// knows registry id and tags uses [`Self::Item`] and cannot satisfy a
+/// [`RoutingFilter::HasComponent`] predicate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LogisticsResource {
-    Item { item_id: String, tags: Vec<String> },
-    Fluid { fluid_id: String },
+    Item {
+        item_id: String,
+        tags: Vec<String>,
+    },
+    ItemStack {
+        item_id: String,
+        tags: Vec<String>,
+        component_keys: Vec<String>,
+    },
+    Fluid {
+        fluid_id: String,
+    },
     EnergyFe,
 }
 
 impl LogisticsResource {
     pub fn kind(&self) -> LogisticsResourceKind {
         match self {
-            Self::Item { .. } => LogisticsResourceKind::Item,
+            Self::Item { .. } | Self::ItemStack { .. } => LogisticsResourceKind::Item,
             Self::Fluid { .. } => LogisticsResourceKind::Fluid,
             Self::EnergyFe => LogisticsResourceKind::EnergyFe,
         }
     }
 }
 
+/// Endpoint whitelist for a collapsed transfer.
+///
+/// The generic vocabulary is [`Self::ItemTag`], [`Self::HasComponent`] and
+/// [`Self::AnyItem`]: they compare registry facts the caller extracted from the
+/// loaded data. [`Self::ItemPrefix`] is name-prefix matching, kept only so an
+/// existing caller keeps compiling — it is legacy compatibility, not a routing
+/// vocabulary, and [`Self::to_filter_predicate`] refuses to promote it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RoutingFilter {
+    /// Legacy: accept any item id that starts with this string.
     ItemPrefix(String),
+    /// Accept items carrying this data tag; a leading `#` is optional.
     ItemTag(String),
+    /// Accept item stacks whose component patch sets this component key.
+    HasComponent(String),
+    /// Accept every item.
+    AnyItem,
+}
+
+impl RoutingFilter {
+    /// Promote this filter to the generic predicate vocabulary owned by
+    /// `mod-offload`'s logistics graph.
+    ///
+    /// [`Self::ItemPrefix`] has no generic equivalent — prefix matching is the
+    /// heuristic this promotion removes — so it returns `None` instead of
+    /// widening into a tag or an exact id.
+    pub fn to_filter_predicate(&self) -> Option<mod_offload::logistics_graph::FilterPredicate> {
+        use mod_offload::logistics_graph::FilterPredicate;
+        match self {
+            Self::ItemPrefix(_) => None,
+            Self::ItemTag(tag) => Some(FilterPredicate::ItemTag(tag.clone())),
+            Self::HasComponent(key) => Some(FilterPredicate::HasComponent(key.clone())),
+            Self::AnyItem => Some(FilterPredicate::Any),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -726,12 +772,24 @@ impl InserterEndpoint {
         }
         match (&self.filter, resource) {
             (None, _) => true,
-            (Some(RoutingFilter::ItemPrefix(prefix)), LogisticsResource::Item { item_id, .. }) => {
-                item_id.starts_with(prefix)
-            }
-            (Some(RoutingFilter::ItemTag(tag)), LogisticsResource::Item { tags, .. }) => tags
+            (Some(RoutingFilter::AnyItem), _) => true,
+            (
+                Some(RoutingFilter::ItemPrefix(prefix)),
+                LogisticsResource::Item { item_id, .. }
+                | LogisticsResource::ItemStack { item_id, .. },
+            ) => item_id.starts_with(prefix),
+            (
+                Some(RoutingFilter::ItemTag(tag)),
+                LogisticsResource::Item { tags, .. } | LogisticsResource::ItemStack { tags, .. },
+            ) => tags
                 .iter()
                 .any(|item_tag| item_tag.trim_start_matches('#') == tag.trim_start_matches('#')),
+            // Only a stack whose component patch the caller resolved can match a
+            // component predicate; a tag-only item carries no component facts.
+            (
+                Some(RoutingFilter::HasComponent(key)),
+                LogisticsResource::ItemStack { component_keys, .. },
+            ) => component_keys.iter().any(|entry| entry == key),
             _ => false,
         }
     }
@@ -984,5 +1042,121 @@ pub fn classify_perf_or_render_mod_compat(mod_id: &str) -> EngineCompatDispositi
             bridge: "audio_occlusion_bridge",
         },
         _ => StandardModAdapter,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inserter(
+        endpoint_id: u64,
+        x: i32,
+        filter: RoutingFilter,
+        capacity: u64,
+    ) -> InserterEndpoint {
+        InserterEndpoint {
+            endpoint_id,
+            position: [x, 64, 0],
+            accepted_kind: LogisticsResourceKind::Item,
+            remaining_capacity: capacity,
+            filter: Some(filter),
+        }
+    }
+
+    fn extractor(resource: LogisticsResource, available: u64) -> ExtractorEndpoint {
+        ExtractorEndpoint {
+            endpoint_id: 1,
+            position: [0, 64, 0],
+            resource,
+            available,
+        }
+    }
+
+    fn charged_stack() -> LogisticsResource {
+        LogisticsResource::ItemStack {
+            item_id: "testmod:cell".into(),
+            tags: vec!["testmod:cells".into()],
+            component_keys: vec!["testmod:charge".into()],
+        }
+    }
+
+    #[test]
+    fn component_predicate_only_matches_resolved_item_stacks() {
+        let mut network = CollapsedLogisticsNetwork::new();
+        network
+            .add_extractor(extractor(charged_stack(), 5))
+            .unwrap();
+        network
+            .add_inserter(inserter(
+                2,
+                5,
+                RoutingFilter::HasComponent("testmod:charge".into()),
+                4,
+            ))
+            .unwrap();
+        network
+            .add_inserter(inserter(3, 9, RoutingFilter::AnyItem, 10))
+            .unwrap();
+        let receipt = network.route(1, RoutingMode::NearestFirst).unwrap();
+        // The component-filtered endpoint takes its capacity first, the plain
+        // endpoint takes the remainder, and nothing is lost.
+        assert_eq!(receipt.inserted, vec![(2, 4), (3, 1)]);
+        assert_eq!(
+            receipt.extracted,
+            receipt.total_inserted() + receipt.returned_to_source
+        );
+        assert_eq!(network.inserter_remaining_capacity(2), Some(0));
+
+        // A tag-only item carries no component facts, so the component endpoint
+        // must reject it instead of matching on the id.
+        let mut plain = CollapsedLogisticsNetwork::new();
+        plain
+            .add_extractor(extractor(
+                LogisticsResource::Item {
+                    item_id: "testmod:cell".into(),
+                    tags: vec!["testmod:cells".into()],
+                },
+                3,
+            ))
+            .unwrap();
+        plain
+            .add_inserter(inserter(
+                2,
+                5,
+                RoutingFilter::HasComponent("testmod:charge".into()),
+                4,
+            ))
+            .unwrap();
+        plain
+            .add_inserter(inserter(3, 9, RoutingFilter::AnyItem, 10))
+            .unwrap();
+        let receipt = plain.route(1, RoutingMode::NearestFirst).unwrap();
+        assert_eq!(receipt.inserted, vec![(3, 3)]);
+        assert_eq!(plain.inserter_remaining_capacity(2), Some(4));
+        assert_eq!(plain.extractor_available(1), Some(0));
+    }
+
+    #[test]
+    fn generic_filters_promote_to_the_logistics_graph_vocabulary() {
+        use mod_offload::logistics_graph::FilterPredicate;
+        assert_eq!(
+            RoutingFilter::ItemTag("#testmod:ingot".into()).to_filter_predicate(),
+            Some(FilterPredicate::ItemTag("#testmod:ingot".into()))
+        );
+        assert_eq!(
+            RoutingFilter::HasComponent("testmod:charge".into()).to_filter_predicate(),
+            Some(FilterPredicate::HasComponent("testmod:charge".into()))
+        );
+        assert_eq!(
+            RoutingFilter::AnyItem.to_filter_predicate(),
+            Some(FilterPredicate::Any)
+        );
+        // The legacy prefix heuristic has no generic equivalent and must not be
+        // silently widened into a tag or an exact id.
+        assert_eq!(
+            RoutingFilter::ItemPrefix("testmod:cel".into()).to_filter_predicate(),
+            None
+        );
     }
 }

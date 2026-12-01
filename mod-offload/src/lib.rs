@@ -11,6 +11,7 @@ pub mod ffi;
 pub mod fluid_network;
 pub mod kinetic_graph;
 pub mod lazy_catchup;
+pub mod logistics_graph;
 pub mod kernel_router;
 pub mod me_network;
 pub mod party_storage;
@@ -62,7 +63,13 @@ pub use lazy_catchup::{
     TICKS_PER_HOUR,
 };
 pub use kernel_router::{
-    DeclarativeProfile, FeatureProfile, GraphDomain, KernelRouteReport, ModFeatureDescriptor,
-    ModKernelRouter, RouteHandle, RoutedBinding, RoutingBudget, RouterError, RouterTickStats,
-    UniversalKernelKind, UnroutedFeature,
+    CapabilityFeature, CapabilityProfile, DeclarativeProfile, FeatureProfile, GraphCapability,
+    GraphDomain, KernelRouteReport, ModFeatureDescriptor, ModKernelRouter, RouteHandle,
+    RoutedBinding, RoutingBudget, RouterError, RouterTickStats, UniversalKernelKind,
+    UnroutedFeature,
+};
+pub use logistics_graph::{
+    glob_matches, ConservationSnapshot, DestinationSpec, DispatchOutcome, FilterPredicate, ItemKey,
+    LogisticsError, LogisticsGraph, LogisticsNodeId, LogisticsNodeKind, Package, PackageId,
+    RelaySpec, RouteFacts, StockAmount, TickReport,
 };
