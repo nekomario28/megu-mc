@@ -43,6 +43,18 @@
 //! does, but both beams emit `NO_OVERLAY` coordinates — the overlay texel is
 //! `(0, 0)` = white either way, so one `lit_fs` serves both pipelines. The
 //! vanilla owners stay named per lane above; the Megu owner is this module.
+//!
+//! ## Frame lighting
+//!
+//! The two `Light0/1_Direction` lanes are frame state, not geometry: vanilla
+//! re-binds them per frame from `com.mojang.blaze3d.platform.Lighting`, and
+//! `LevelRenderer.renderLevel` picks the pair from
+//! `level.effects().constantAmbientLight()` — `Lighting.setupNetherLevel()`
+//! when set, `Lighting.setupLevel()` otherwise. The pairs live in
+//! [`ENTITY_DIFFUSE_LIGHT_0`]/[`ENTITY_DIFFUSE_LIGHT_1`] and
+//! [`ENTITY_NETHER_DIFFUSE_LIGHT_0`]/[`ENTITY_NETHER_DIFFUSE_LIGHT_1`];
+//! [`entity_light_directions`] is the single selector and
+//! [`EntityFxPass::set_constant_ambient_light`] carries the frame's bit.
 
 use megu_client_mesh::entity_aux_visuals::EntityAuxQuad;
 use megu_client_mesh::vanilla_plus_3d::ExtrudedMesh;
@@ -269,6 +281,12 @@ pub struct EntityFxPass {
     atlas_resident: bool,
     lightmap_bind_group: wgpu::BindGroup,
     lightmap_resident: bool,
+    // The frame's `level.effects().constantAmbientLight()` bit — selects
+    // between vanilla's level and Nether diffuse-light pairs. Frame state,
+    // not per-vertex state, exactly like the `env.atmo.w` lane. Starts on the
+    // level pair; `Renderer::set_world_env_frame` is the producer that flips
+    // it for the Nether.
+    constant_ambient_light: bool,
     // Retained CPU-side scratch for the lightning staging path — taking
     // and restoring these keeps their capacity across frames so a
     // steady-state `stage` allocates nothing.
@@ -543,6 +561,7 @@ impl EntityFxPass {
             atlas_resident: false,
             lightmap_bind_group,
             lightmap_resident: true,
+            constant_ambient_light: false,
             scratch_vertices: Vec::new(),
             scratch_indices: Vec::new(),
             sort_order: Vec::new(),
@@ -689,6 +708,12 @@ impl EntityFxPass {
     /// fog fade still needs this frame's span — rewritten every frame beside
     /// the overlay lane's uniform for the same reason. `fog_color` is the
     /// linear fog colour + alpha the lit lanes' `linear_fog` mixes toward.
+    ///
+    /// The two `Light0/1_Direction` lanes carry the pair the frame's
+    /// [`Self::constant_ambient_light`] selects — `Lighting.setupLevel()`'s
+    /// `(0.2, 1, -0.7)` / `(-0.2, 1, 0.7)` for every dimension except the
+    /// Nether, whose `Lighting.setupNetherLevel()` flips the *second* light's
+    /// `y` to `-1` so undersides are lit from below.
     pub fn write_frame_uniforms(
         &mut self,
         queue: &wgpu::Queue,
@@ -698,38 +723,43 @@ impl EntityFxPass {
         fog: (f32, f32),
         fog_color: [f32; 3],
     ) {
-        let base = overlay_uniforms(
+        let uniforms = entity_fx_uniforms(
+            camera,
             view_proj,
-            camera.position,
             clock_secs,
             fog,
-            DEFAULT_GLINT_OPTIONS,
+            fog_color,
+            self.constant_ambient_light,
         );
-        // Vanilla's `Light0/1_Direction` uniforms live in view space; the
-        // staged normals are world space, so the directions rotate by the
-        // camera basis once per frame — `world = s*x + u*y + back*z` for an
-        // orthonormal view basis `(s, u, back)`.
-        let (s, u, back) = camera.view_basis();
-        let to_world = |dir: [f32; 3]| {
-            [
-                s[0] * dir[0] + u[0] * dir[1] + back[0] * dir[2],
-                s[1] * dir[0] + u[1] * dir[1] + back[1] * dir[2],
-                s[2] * dir[0] + u[2] * dir[1] + back[2] * dir[2],
-            ]
-        };
-        let light0 = to_world(ENTITY_LIGHT0_DIRECTION);
-        let light1 = to_world(ENTITY_LIGHT1_DIRECTION);
-        let uniforms = EntityFxUniforms {
-            view_proj: base.view_proj,
-            camera_pos: base.camera_pos,
-            glint: base.glint,
-            glint_roll: base.glint_roll,
-            fog: base.fog,
-            fog_color: [fog_color[0], fog_color[1], fog_color[2], 1.0],
-            light0: [light0[0], light0[1], light0[2], 0.0],
-            light1: [light1[0], light1[1], light1[2], 0.0],
-        };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+    }
+
+    /// `level.effects().constantAmbientLight()` for the frame being drawn —
+    /// the same bit `Renderer` folds into `env.atmo.w` and into the terrain
+    /// face shade.
+    ///
+    /// Vanilla consumes it in `LevelRenderer.renderLevel` (bytecode offsets
+    /// 574–596): `constantAmbientLight()` selects
+    /// `Lighting.setupNetherLevel()` (`faf.a:()V`, fields `c`/`d`) over
+    /// `Lighting.setupLevel()` (`faf.b:()V`, fields `a`/`b`). The two pairs
+    /// differ only in the second light's `y` sign, so a frame that keeps the
+    /// level pair in the Nether loses the vanilla underside lighting.
+    ///
+    /// Defaults to `false` — the level pair, which is what the Overworld and
+    /// the End bind. The frame's real bit is
+    /// `Renderer::set_world_env_frame`'s `dimension_kind`; wiring that one
+    /// call is what makes the Nether pair reachable in production, so until
+    /// it lands [`Self::constant_ambient_light`] is the observable record of
+    /// which pair the pass uploaded.
+    pub fn set_constant_ambient_light(&mut self, constant_ambient_light: bool) {
+        self.constant_ambient_light = constant_ambient_light;
+    }
+
+    /// The `constantAmbientLight` state the next [`Self::write_frame_uniforms`]
+    /// uploads (`true` = the Nether pair). Exposed so a diagnostics readout
+    /// can observe the selection instead of trusting the default.
+    pub fn constant_ambient_light(&self) -> bool {
+        self.constant_ambient_light
     }
 
     /// Record the lanes into the composed world pass. Returns how many draws
@@ -889,15 +919,54 @@ pub const ENTITY_FX_LIT_VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> =
         ],
     };
 
-/// `Light0_Direction` / `Light1_Direction` as the entity render types bind
-/// them (`setShaderLights(0.2, -1, 1, -0.2, -1, 0)` normalized): unit
-/// vectors in *view* space — vanilla transforms entity normals into view
-/// space, so these directions stay constant on screen while the camera
-/// turns. [`EntityFxPass::write_frame_uniforms`] rotates them into world
-/// space once per frame so the lit lanes can dot them against the
-/// world-space normals the staged geometry carries.
-pub const ENTITY_LIGHT0_DIRECTION: [f32; 3] = [0.14002801, -0.70014004, 0.70014004];
-pub const ENTITY_LIGHT1_DIRECTION: [f32; 3] = [-0.19611614, -0.98058068, 0.0];
+/// `com.mojang.blaze3d.platform.Lighting.<clinit>` (`faf.<clinit>`, bytecode
+/// offsets 0–106): the six unit vectors vanilla binds as
+/// `Light0_Direction` / `Light1_Direction`, each
+/// `new Vector3f(x, y, z).normalize()` on the literal below.
+///
+/// They are *view space* vectors: vanilla transforms entity normals into view
+/// space and binds the directions unchanged, so they stay put on screen while
+/// the camera turns. [`EntityFxPass::write_frame_uniforms`] rotates them into
+/// world space once per frame (see [`entity_light_world_direction`]) so the
+/// lit lanes can dot them against the world-space normals the staged geometry
+/// carries — the same dot products vanilla forms in view space.
+///
+/// * `DIFFUSE_LIGHT_0` — field `a`, `(0.2, 1, -0.7)`: `Lighting.setupLevel()`.
+/// * `DIFFUSE_LIGHT_1` — field `b`, `(-0.2, 1, 0.7)`: `Lighting.setupLevel()`.
+/// * `NETHER_DIFFUSE_LIGHT_0` — field `c`, `(0.2, 1, -0.7)` (identical to
+///   `DIFFUSE_LIGHT_0`): `Lighting.setupNetherLevel()`.
+/// * `NETHER_DIFFUSE_LIGHT_1` — field `d`, `(-0.2, -1, 0.7)`: the Nether's
+///   *second* light points down, so undersides receive its diffuse term.
+///
+/// The former values here (`[0.14002801, -0.70014004, 0.70014004]` /
+/// `[-0.19611614, -0.98058068, 0.0]`) were `INVENTORY_DIFFUSE_LIGHT_0/1`
+/// (fields `e`/`f`, `Lighting.setupForEntityInInventory()`) — the GUI entity
+/// preview pair, which lights every in-world entity from *below*.
+///
+/// Provenance debt: these four triples are bytecode-verified (`javap -p -c
+/// -constants` against the pinned 1.21.1 jar, sha1
+/// `30c73b1c5da787909b2f73340419fdf13b9def88`, normalized with JOML
+/// 1.10.5's `Math.fma` + `Math.invsqrt`), but they are still literals here
+/// rather than a loaded fact. The `Lighting.<clinit>` extractor belongs in
+/// `tools/vanilla_graphics_facts.py` →
+/// `assets/vanilla_graphics_facts_1211.json`; when it lands, this block must
+/// read that artifact instead of keeping its own copy.
+pub const ENTITY_DIFFUSE_LIGHT_0: [f32; 3] = [0.16169041, 0.80845207, -0.56591642];
+pub const ENTITY_DIFFUSE_LIGHT_1: [f32; 3] = [-0.16169041, 0.80845207, 0.56591642];
+pub const ENTITY_NETHER_DIFFUSE_LIGHT_0: [f32; 3] = [0.16169041, 0.80845207, -0.56591642];
+pub const ENTITY_NETHER_DIFFUSE_LIGHT_1: [f32; 3] = [-0.16169041, -0.80845207, 0.56591642];
+
+/// The `(Light0_Direction, Light1_Direction)` pair vanilla binds for a frame:
+/// `Lighting.setupNetherLevel()` when
+/// `level.effects().constantAmbientLight()` is set, `Lighting.setupLevel()`
+/// otherwise (`LevelRenderer.renderLevel`, offsets 574–596).
+pub const fn entity_light_directions(constant_ambient_light: bool) -> ([f32; 3], [f32; 3]) {
+    if constant_ambient_light {
+        (ENTITY_NETHER_DIFFUSE_LIGHT_0, ENTITY_NETHER_DIFFUSE_LIGHT_1)
+    } else {
+        (ENTITY_DIFFUSE_LIGHT_0, ENTITY_DIFFUSE_LIGHT_1)
+    }
+}
 
 /// Frame uniform of the lit lanes: the shared [`EntityOverlayUniforms`]
 /// prefix (so the lightning lane's `FxFrame` keeps reading the same buffer)
@@ -933,6 +1002,76 @@ impl Default for EntityFxUniforms {
             light0: [0.0; 4],
             light1: [0.0; 4],
         }
+    }
+}
+
+/// One vanilla view-space light direction carried into the world space the
+/// staged entity normals live in: `world = s*x + u*y + back*z` for the
+/// camera's orthonormal view basis `(s, u, back)`
+/// ([`crate::Camera::view_basis`]).
+///
+/// [`crate::Camera::view_matrix`] dots world vectors against the same basis
+/// (`view = (dot(s, p), dot(u, p), dot(back, p))`), so this is the exact
+/// inverse of the transform vanilla applies to entity normals through
+/// `ModelViewMat` — same handedness, no sign flip. `minecraft_mix_light`
+/// (`shaders/include/light.glsl`) only ever sees `dot(LightN_Direction,
+/// Normal)`, and a rotation preserves that dot product, so the two spaces
+/// agree.
+pub fn entity_light_world_direction(camera: &crate::Camera, view: [f32; 3]) -> [f32; 3] {
+    let (s, u, back) = camera.view_basis();
+    [
+        s[0] * view[0] + u[0] * view[1] + back[0] * view[2],
+        s[1] * view[0] + u[1] * view[1] + back[1] * view[2],
+        s[2] * view[0] + u[2] * view[1] + back[2] * view[2],
+    ]
+}
+
+/// [`entity_light_directions`] carried into world space for `camera`.
+pub fn entity_light_world_directions(
+    camera: &crate::Camera,
+    constant_ambient_light: bool,
+) -> ([f32; 3], [f32; 3]) {
+    let (light0, light1) = entity_light_directions(constant_ambient_light);
+    (
+        entity_light_world_direction(camera, light0),
+        entity_light_world_direction(camera, light1),
+    )
+}
+
+/// Assemble the lit lanes' frame uniform.
+///
+/// Pure — no device, no queue — so the light-pair selection and the
+/// view-space → world-space rotation are testable on their own, and so
+/// [`EntityFxPass::write_frame_uniforms`] cannot upload a pair that no test
+/// pins. `constant_ambient_light` is the frame's
+/// `level.effects().constantAmbientLight()` bit.
+fn entity_fx_uniforms(
+    camera: &crate::Camera,
+    view_proj: [[f32; 4]; 4],
+    clock_secs: f32,
+    fog: (f32, f32),
+    fog_color: [f32; 3],
+    constant_ambient_light: bool,
+) -> EntityFxUniforms {
+    let base = overlay_uniforms(
+        view_proj,
+        camera.position,
+        clock_secs,
+        fog,
+        DEFAULT_GLINT_OPTIONS,
+    );
+    let (light0, light1) = entity_light_world_directions(camera, constant_ambient_light);
+    EntityFxUniforms {
+        view_proj: base.view_proj,
+        camera_pos: base.camera_pos,
+        glint: base.glint,
+        glint_roll: base.glint_roll,
+        fog: base.fog,
+        fog_color: [fog_color[0], fog_color[1], fog_color[2], 1.0],
+        // Vanilla binds `vec3` uniforms, so the fourth lane is unused and
+        // stays neutral.
+        light0: [light0[0], light0[1], light0[2], 0.0],
+        light1: [light1[0], light1[1], light1[2], 0.0],
     }
 }
 
@@ -1075,8 +1214,12 @@ impl EntityFxLitGeometry {
 /// The lit lanes' WGSL: `entity.vsh`/`entity.fsh` reduced to the inputs the
 /// staged geometry carries.
 ///
-/// `minecraft_mix_light` ports `light.glsl` (`MINECRAFT_LIGHT_POWER = 0.6`,
-/// `MINECRAFT_AMBIENT_LIGHT = 0.4`); `lightMapColor` is vanilla's
+/// `minecraft_mix_light` ports `light.glsl` verbatim: each dot is clamped at
+/// `0.0` (`max(0.0, dot(lightDirN, normal))`), the sum scales by
+/// `MINECRAFT_LIGHT_POWER = 0.6` and adds `MINECRAFT_AMBIENT_LIGHT = 0.4`, and
+/// the total saturates at `1.0` — so an unlit face keeps the `0.4` ambient
+/// floor and a fully lit face reaches `1.0`, exactly like vanilla.
+/// `lightMapColor` is vanilla's
 /// `texelFetch(Sampler2, UV2 / 16)` — the packed light word decodes to
 /// `(block, sky)` nibbles and `textureLoad`s the 16x16 table; the overlay
 /// stage is the identity because every staged draw emits `NO_OVERLAY`
@@ -1431,5 +1574,394 @@ mod tests {
         assert!((staged.uv[0] - 0.6).abs() < 1e-6);
         assert!((staged.uv[1] - 0.2).abs() < 1e-6);
         assert_eq!(geometry.translucent_indices.len(), 6);
+    }
+
+    // -----------------------------------------------------------------
+    // Entity two-light diffuse directions (`Lighting.<clinit>`)
+    // -----------------------------------------------------------------
+
+    /// The raw `new Vector3f(x, y, z)` literals `Lighting.<clinit>` feeds
+    /// `Vector3f.normalize()`, in bytecode order (`javap -p -c -constants`
+    /// against the pinned 1.21.1 jar, sha1
+    /// `30c73b1c5da787909b2f73340419fdf13b9def88`, class `faf`, offsets
+    /// 0–106). Kept here as the *oracle input*, never as production data.
+    const VANILLA_LIGHTING_CLINIT_LITERALS: [(&str, [f32; 3]); 4] = [
+        ("DIFFUSE_LIGHT_0 (field a)", [0.2, 1.0, -0.7]),
+        ("DIFFUSE_LIGHT_1 (field b)", [-0.2, 1.0, 0.7]),
+        ("NETHER_DIFFUSE_LIGHT_0 (field c)", [0.2, 1.0, -0.7]),
+        ("NETHER_DIFFUSE_LIGHT_1 (field d)", [-0.2, -1.0, 0.7]),
+    ];
+
+    /// `java.lang.Math.fma` on f32 — `org.joml.Math.fma` delegates to it when
+    /// `Runtime.HAS_Math_fma` is set, which it is on every JDK 9+ runtime
+    /// 1.21.1 supports. An exact f32 product plus an f32 addend fits a
+    /// `double` without rounding, so widening is a faithful fma.
+    fn fma32(a: f32, b: f32, c: f32) -> f32 {
+        (f64::from(a) * f64::from(b) + f64::from(c)) as f32
+    }
+
+    /// `org.joml.Vector3f.normalize()`: `1.0f / (float) Math.sqrt(lengthSquared())`
+    /// (`org.joml.Math.invsqrt`) times each component, with
+    /// `lengthSquared() = Math.fma(x, x, Math.fma(y, y, z * z))`.
+    fn joml_normalize(v: [f32; 3]) -> [f32; 3] {
+        let [x, y, z] = v;
+        let length_sq = fma32(x, x, fma32(y, y, z * z));
+        let inv = 1.0f32 / (length_sq as f64).sqrt() as f32;
+        [x * inv, y * inv, z * inv]
+    }
+
+    /// `shaders/include/light.glsl` `minecraft_mix_light` — the CPU oracle for
+    /// the `lit_fs` formula. `mix_light_formula_matches_vanilla_light_glsl`
+    /// pins the WGSL source to the same expression so this port cannot drift
+    /// away from the shader it stands in for.
+    fn mix_light(dir0: [f32; 3], dir1: [f32; 3], normal: [f32; 3]) -> f32 {
+        let dot = |d: [f32; 3], n: [f32; 3]| d[0] * n[0] + d[1] * n[1] + d[2] * n[2];
+        let light0 = dot(dir0, normal).max(0.0);
+        let light1 = dot(dir1, normal).max(0.0);
+        ((light0 + light1) * 0.6 + 0.4).min(1.0)
+    }
+
+    fn bits(v: [f32; 3]) -> [u32; 3] {
+        [v[0].to_bits(), v[1].to_bits(), v[2].to_bits()]
+    }
+
+    /// The four production constants are exactly
+    /// `Lighting.<clinit>`'s `new Vector3f(...).normalize()` results — bit for
+    /// bit, under JOML 1.10.5's `fma`/`invsqrt` normalization, not a
+    /// re-derived approximation. The Nether's first light is the *same*
+    /// object value as the level's first light (vanilla constructs it twice
+    /// from the same literal) and only the second light's `y` flips.
+    #[test]
+    fn entity_light_directions_are_lighting_clinit_values() {
+        let rows = [
+            (
+                "DIFFUSE_LIGHT_0 (field a)",
+                VANILLA_LIGHTING_CLINIT_LITERALS[0].1,
+                ENTITY_DIFFUSE_LIGHT_0,
+            ),
+            (
+                "DIFFUSE_LIGHT_1 (field b)",
+                VANILLA_LIGHTING_CLINIT_LITERALS[1].1,
+                ENTITY_DIFFUSE_LIGHT_1,
+            ),
+            (
+                "NETHER_DIFFUSE_LIGHT_0 (field c)",
+                VANILLA_LIGHTING_CLINIT_LITERALS[2].1,
+                ENTITY_NETHER_DIFFUSE_LIGHT_0,
+            ),
+            (
+                "NETHER_DIFFUSE_LIGHT_1 (field d)",
+                VANILLA_LIGHTING_CLINIT_LITERALS[3].1,
+                ENTITY_NETHER_DIFFUSE_LIGHT_1,
+            ),
+        ];
+        for (name, literal, actual) in rows {
+            assert_eq!(bits(actual), bits(joml_normalize(literal)), "{name}");
+        }
+        assert_eq!(
+            ENTITY_DIFFUSE_LIGHT_0, ENTITY_NETHER_DIFFUSE_LIGHT_0,
+            "both dimensions share the first light"
+        );
+        assert_eq!(
+            [
+                ENTITY_DIFFUSE_LIGHT_1[0],
+                -ENTITY_DIFFUSE_LIGHT_1[1],
+                ENTITY_DIFFUSE_LIGHT_1[2]
+            ],
+            ENTITY_NETHER_DIFFUSE_LIGHT_1,
+            "the Nether pair differs only in the second light's y sign"
+        );
+        for (name, v) in [
+            ("DIFFUSE_LIGHT_0", ENTITY_DIFFUSE_LIGHT_0),
+            ("DIFFUSE_LIGHT_1", ENTITY_DIFFUSE_LIGHT_1),
+            ("NETHER_DIFFUSE_LIGHT_1", ENTITY_NETHER_DIFFUSE_LIGHT_1),
+        ] {
+            let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            assert!((len - 1.0).abs() < 1e-6, "{name} is unit length: {len}");
+        }
+        // The pair that was here before this fix: vanilla's *inventory*
+        // (GUI entity preview) lights, which point down.
+        let inventory = [
+            joml_normalize([0.2, -1.0, 1.0]),
+            joml_normalize([-0.2, -1.0, 0.0]),
+        ];
+        assert!(inventory[0][1] < 0.0 && inventory[1][1] < 0.0);
+        assert!(
+            bits(ENTITY_DIFFUSE_LIGHT_0) != bits(inventory[0]),
+            "the level pair must not be the inventory pair"
+        );
+    }
+
+    /// The selection helper follows the frame's `constantAmbientLight` bit:
+    /// `false` → `Lighting.setupLevel()` (both lights above the horizon),
+    /// `true` → `Lighting.setupNetherLevel()` (the second light points down).
+    #[test]
+    fn entity_light_pair_selection_follows_constant_ambient_light() {
+        let level = entity_light_directions(false);
+        assert_eq!(
+            level,
+            (ENTITY_DIFFUSE_LIGHT_0, ENTITY_DIFFUSE_LIGHT_1),
+            "overworld/end bind DIFFUSE_LIGHT_0/1"
+        );
+        assert!(level.0[1] > 0.0 && level.1[1] > 0.0);
+
+        let nether = entity_light_directions(true);
+        assert_eq!(
+            nether,
+            (ENTITY_NETHER_DIFFUSE_LIGHT_0, ENTITY_NETHER_DIFFUSE_LIGHT_1),
+            "the Nether binds NETHER_DIFFUSE_LIGHT_0/1"
+        );
+        assert!(nether.0[1] > 0.0 && nether.1[1] < 0.0);
+        assert_ne!(level, nether);
+    }
+
+    /// Overworld/End: an upward-facing normal is fully lit (`1.0`) and a
+    /// downward-facing one falls to the `0.4` ambient floor. The old
+    /// inventory pair inverts this — top faces at `0.4`, undersides at `1.0`
+    /// — so this test fails against the pre-fix constants (asserted below as
+    /// an explicit negative control).
+    #[test]
+    fn overworld_up_face_is_brighter_than_down_face() {
+        let (light0, light1) = entity_light_directions(false);
+        let up = mix_light(light0, light1, [0.0, 1.0, 0.0]);
+        let down = mix_light(light0, light1, [0.0, -1.0, 0.0]);
+        assert!((up - 1.0).abs() < 1e-6, "up face saturates: {up}");
+        assert!((down - 0.4).abs() < 1e-6, "down face keeps ambient: {down}");
+        assert!(up > down, "{up} must exceed {down}");
+
+        // Negative control: the retired inventory pair (vanilla's GUI entity
+        // preview lights) produces the inverted result this fix removes.
+        let inventory = [
+            joml_normalize([0.2, -1.0, 1.0]),
+            joml_normalize([-0.2, -1.0, 0.0]),
+        ];
+        let inventory_up = mix_light(inventory[0], inventory[1], [0.0, 1.0, 0.0]);
+        let inventory_down = mix_light(inventory[0], inventory[1], [0.0, -1.0, 0.0]);
+        assert!(
+            inventory_up < inventory_down,
+            "inventory lights lit from below: up {inventory_up} down {inventory_down}"
+        );
+    }
+
+    /// Nether: the second light's `-1` y makes the response symmetric —
+    /// upward and downward normals both receive one light's full diffuse
+    /// term — so undersides are strictly brighter than the Overworld's `0.4`
+    /// ambient floor while tops stay lit.
+    #[test]
+    fn nether_second_light_lights_undersides() {
+        let (nether0, nether1) = entity_light_directions(true);
+        let up = mix_light(nether0, nether1, [0.0, 1.0, 0.0]);
+        let down = mix_light(nether0, nether1, [0.0, -1.0, 0.0]);
+        assert!(
+            (up - down).abs() < 1e-6,
+            "the Nether's up/down response is symmetric: up {up} down {down}"
+        );
+
+        let (level0, level1) = entity_light_directions(false);
+        let overworld_down = mix_light(level0, level1, [0.0, -1.0, 0.0]);
+        assert!(
+            down > overworld_down,
+            "Nether underside {down} must beat the Overworld floor {overworld_down}"
+        );
+        assert!(
+            up < mix_light(level0, level1, [0.0, 1.0, 0.0]),
+            "one light per side is dimmer than the Overworld's two"
+        );
+    }
+
+    /// The uniform the lit lanes upload carries the selected pair, rotated
+    /// into world space. Two properties matter: the rotation preserves
+    /// `dot(light, normal)` (so a world-space normal grades exactly like
+    /// vanilla's view-space one), and the Nether bit really reaches the
+    /// uniform.
+    #[test]
+    fn frame_uniform_carries_the_selected_pair_in_world_space() {
+        let camera = crate::Camera {
+            position: [8.0, 70.0, 8.0],
+            yaw_deg: 35.0,
+            pitch_deg: -22.0,
+            roll_rad: 0.13,
+            ..crate::Camera::default()
+        };
+        let view_proj = camera.view_matrix();
+        let level = entity_fx_uniforms(
+            &camera,
+            view_proj,
+            1.5,
+            (32.0, 96.0),
+            [0.5, 0.6, 0.9],
+            false,
+        );
+        let nether =
+            entity_fx_uniforms(&camera, view_proj, 1.5, (32.0, 96.0), [0.5, 0.6, 0.9], true);
+
+        let expected = entity_light_world_directions(&camera, false);
+        assert_eq!(
+            [level.light0[0], level.light0[1], level.light0[2]],
+            expected.0
+        );
+        assert_eq!(
+            [level.light1[0], level.light1[1], level.light1[2]],
+            expected.1
+        );
+        assert_eq!(level.light0[3], 0.0, "vanilla binds a vec3 uniform");
+        assert_eq!(level.light1[3], 0.0, "vanilla binds a vec3 uniform");
+
+        let expected_nether = entity_light_world_directions(&camera, true);
+        assert_eq!(
+            [nether.light0[0], nether.light0[1], nether.light0[2]],
+            expected_nether.0
+        );
+        assert_eq!(
+            [nether.light1[0], nether.light1[1], nether.light1[2]],
+            expected_nether.1
+        );
+        assert_ne!(
+            level.light1, nether.light1,
+            "the Nether bit reaches the UBO"
+        );
+
+        // World-space normal of the world "up" axis, expressed in the view
+        // space the vanilla directions live in.
+        let (s, u, back) = camera.view_basis();
+        let world_up = [0.0, 1.0, 0.0];
+        let view_up = [
+            s[0] * world_up[0] + s[1] * world_up[1] + s[2] * world_up[2],
+            u[0] * world_up[0] + u[1] * world_up[1] + u[2] * world_up[2],
+            back[0] * world_up[0] + back[1] * world_up[1] + back[2] * world_up[2],
+        ];
+        let view_accum = mix_light(ENTITY_DIFFUSE_LIGHT_0, ENTITY_DIFFUSE_LIGHT_1, view_up);
+        let world_accum = mix_light(
+            [level.light0[0], level.light0[1], level.light0[2]],
+            [level.light1[0], level.light1[1], level.light1[2]],
+            world_up,
+        );
+        assert!(
+            (view_accum - world_accum).abs() < 1e-6,
+            "view-space {view_accum} and world-space {world_accum} agree"
+        );
+
+        // With the camera looking level (view basis = world basis), a
+        // world-up face is fully lit — vanilla's directions are view-space,
+        // so this is the frame where the two spaces coincide exactly.
+        let level_camera = crate::Camera {
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            roll_rad: 0.0,
+            ..crate::Camera::default()
+        };
+        let level_uniforms = entity_fx_uniforms(
+            &level_camera,
+            view_proj,
+            1.5,
+            (32.0, 96.0),
+            [0.5, 0.6, 0.9],
+            false,
+        );
+        let level_dirs = entity_light_world_directions(&level_camera, false);
+        for (actual, expected) in [
+            (
+                [
+                    level_uniforms.light0[0],
+                    level_uniforms.light0[1],
+                    level_uniforms.light0[2],
+                ],
+                ENTITY_DIFFUSE_LIGHT_0,
+            ),
+            (
+                [
+                    level_uniforms.light1[0],
+                    level_uniforms.light1[1],
+                    level_uniforms.light1[2],
+                ],
+                ENTITY_DIFFUSE_LIGHT_1,
+            ),
+        ] {
+            for lane in 0..3 {
+                assert!(
+                    (actual[lane] - expected[lane]).abs() < 1e-6,
+                    "a level camera leaves the view-space directions untouched: {actual:?} vs {expected:?}"
+                );
+            }
+        }
+        assert_eq!(
+            level_dirs,
+            entity_light_directions(false),
+            "the world-space pair is the selected pair under a level camera"
+        );
+        let up = mix_light(
+            [
+                level_uniforms.light0[0],
+                level_uniforms.light0[1],
+                level_uniforms.light0[2],
+            ],
+            [
+                level_uniforms.light1[0],
+                level_uniforms.light1[1],
+                level_uniforms.light1[2],
+            ],
+            world_up,
+        );
+        assert!(
+            (up - 1.0).abs() < 1e-6,
+            "a world-up face is fully lit: {up}"
+        );
+    }
+
+    /// `lit_fs` reads exactly the two uniform lanes the builder writes, and
+    /// its `mix_light` is vanilla `light.glsl` — per-light `max(0, dot)`
+    /// clamps, `0.6` power, `0.4` ambient, `min(1.0)` saturation. This pins
+    /// the CPU oracle above to the shader it stands in for.
+    #[test]
+    fn mix_light_formula_matches_vanilla_light_glsl() {
+        let wgsl = ENTITY_FX_LIT_WGSL;
+        for needle in [
+            "let l0 = max(dot(dir0, normal), 0.0);",
+            "let l1 = max(dot(dir1, normal), 0.0);",
+            "let accum = min(1.0, (l0 + l1) * 0.6 + 0.4);",
+            "mix_light(frame.light0.xyz, frame.light1.xyz, in.normal, in.color)",
+        ] {
+            assert!(wgsl.contains(needle), "WGSL lost `{needle}`");
+        }
+    }
+
+    /// Production wiring: `write_frame_uniforms` uploads the uniform built by
+    /// [`entity_fx_uniforms`] from `self.constant_ambient_light`, and the
+    /// builder takes the pair from [`entity_light_world_directions`]. The
+    /// pass itself needs a `wgpu` device, so this is the static half of the
+    /// proof; `frame_uniform_carries_the_selected_pair_in_world_space` is the
+    /// behavioural half.
+    #[test]
+    fn write_frame_uniforms_uploads_the_selected_light_pair() {
+        let source = include_str!("entity_fx_pass.rs");
+        let body = source
+            .split("pub fn write_frame_uniforms(")
+            .nth(1)
+            .expect("write_frame_uniforms exists");
+        let body = body
+            .split("pub fn set_constant_ambient_light")
+            .next()
+            .unwrap();
+        assert!(
+            body.contains("entity_fx_uniforms("),
+            "write_frame_uniforms must upload the tested builder"
+        );
+        assert!(
+            body.contains("self.constant_ambient_light,"),
+            "write_frame_uniforms must pass the frame's constantAmbientLight bit"
+        );
+        assert!(
+            body.contains("bytemuck::bytes_of(&uniforms)"),
+            "the built uniform is what reaches the buffer"
+        );
+        let builder = source
+            .split("fn entity_fx_uniforms(")
+            .nth(1)
+            .expect("entity_fx_uniforms exists");
+        let builder = builder.split("/// CPU-side staging").next().unwrap();
+        assert!(
+            builder.contains("entity_light_world_directions(camera, constant_ambient_light)"),
+            "the builder must select the pair from the frame bit"
+        );
     }
 }
